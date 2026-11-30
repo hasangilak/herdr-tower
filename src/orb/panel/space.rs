@@ -16,8 +16,9 @@
 //!   the goal is achieved. It asks first, listing what it would end (`tower
 //!   space resolve --dry-run`): every session and open terminal there, the
 //!   worktrees it removes and those it keeps (work not committed or pushed),
-//!   whether Herdr's space goes. A session at work or waiting for the user
-//!   is named, and the button is "Close anyway". Then `tower space resolve`:
+//!   whether Herdr's space goes. A session at work or waiting for the user,
+//!   or a task still in flight there (the one it was launched with, until
+//!   it is verified), is named, and the button is "Close anyway". Then `tower space resolve`:
 //!   the goal is marked achieved and the space closed as a close closes it.
 //! - **Needs you**: its own queue, the open card answered by the number keys.
 //! - **Requests**, each with how far it is; **Sessions**, each with its
@@ -94,13 +95,15 @@ pub(super) fn resolve_lines(v: &serde_json::Value) -> (Vec<String>, Vec<String>)
         Some("kept") => lines.push("Herdr’s space stays: it holds the tower’s own terminal.".to_string()),
         _ => {}
     }
-    let held = list("busy")
+    let mut held: Vec<String> = list("busy")
         .iter()
         .map(|t| {
             let doing = if t["status"] == "blocked" { "waits for you" } else { "is still working" };
             format!("{} {doing}", name_of(t))
         })
         .collect();
+    // Its tasks in flight (the one it was launched with, until it is verified) hold it too: Close anyway.
+    held.extend(list("tasks").iter().filter_map(|t| t["why"].as_str().map(String::from)));
     (lines, held)
 }
 
@@ -1482,6 +1485,16 @@ mod tests {
         assert_eq!(held, ["clips (t9) is still working", "docs (t11) waits for you"]);
         let (lines, held) = resolve_lines(&serde_json::json!({ "ends": [], "herdr_space": "closed" }));
         assert_eq!((lines, held), (vec!["No session or terminal is open there.".to_string(), "Herdr’s space closes.".to_string()], vec![]));
+        // A task in flight there (the one it was launched with) holds it as a session at work does,
+        // though Herdr doesn't read its young session as one yet: the card says why, and it is Close anyway.
+        let launched = serde_json::json!({
+            "ends": [{ "address": "t9", "name": "app", "status": "", "agent": false, "busy": false }],
+            "busy": [],
+            "tasks": [{ "task": "a1.1", "title": "Fix: the smoke suite fails on the rate limit", "state": "running", "session": "t9", "why": "Task a1.1 (Fix: the smoke suite fails on the rate limit) is still running" }],
+            "herdr_space": "closed"
+        });
+        let (_, held) = resolve_lines(&launched);
+        assert_eq!(held, ["Task a1.1 (Fix: the smoke suite fails on the rate limit) is still running"]);
         // A refusal names the way round it.
         assert!(refused_close("tower space: \"isa\" isn't closed: clips (t9) is working. Wait for them, or close it anyway with --force (their work in progress is cut off)."));
         assert!(!refused_close("tower space: no space called \"isa\""));

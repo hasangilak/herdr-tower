@@ -1186,6 +1186,48 @@ fn busy(list: &[Target]) -> Vec<&Target> {
     list.iter().filter(|t| t.agent && !t.own && !t.brain && t.status.passing()).collect()
 }
 
+/// The tasks still in flight in `name` (`Ledger::in_flight`: queued,
+/// running, blocked, claimed done but not verified, or stalled), the task
+/// it was launched with among them until it is verified. A close cuts
+/// their work off, so it needs `--force` ("Close anyway") as a session at
+/// work does, whatever Herdr says the sessions are doing (a session seconds
+/// old may not read as one yet). `list`: its terminals.
+fn tasks_held(ledger: &crate::agenda::Ledger, name: &str, list: &[Target]) -> Vec<Value> {
+    let here: Vec<&str> = list.iter().filter(|t| !t.own).map(|t| t.address.as_str()).collect();
+    ledger
+        .in_flight_tasks(name, &here)
+        .iter()
+        .map(|t| json!({ "task": t.id, "title": t.title, "state": t.state.word(), "session": t.session, "why": task_held_line(&t.id, &t.title, t.state.word()) }))
+        .collect()
+}
+
+/// Why a task in flight holds a close, in a sentence's words.
+pub fn task_held_line(id: &str, title: &str, state: &str) -> String {
+    let doing = match state {
+        "queued" => "still waits to be handed out",
+        "running" => "is still running",
+        "blocked" => "is blocked",
+        "done-claimed" => "is said done but not verified",
+        "stalled" => "has stalled, unfinished",
+        _ => "isn't finished",
+    };
+    let title = crate::agenda::clip(title.trim(), 80);
+    if title.is_empty() { format!("Task {id} {doing}") } else { format!("Task {id} ({title}) {doing}") }
+}
+
+/// What holds a close of `name` back (without `--force`), each in words:
+/// its sessions at work or waiting for the user, then its tasks in flight.
+fn held_lines(held: &[&Target], tasks: &[Value]) -> Vec<String> {
+    held.iter()
+        .map(|t| format!("{} ({}) is {}", t.name, t.address, t.status))
+        .chain(tasks.iter().map(|t| t["why"].as_str().unwrap_or("").to_string()))
+        .collect()
+}
+
+fn ledger_now() -> crate::agenda::Ledger {
+    crate::agenda::Ledger::load_from(&crate::agenda::path())
+}
+
 /// Herdr may close the whole space: nothing of the tower's own is in it.
 fn whole(list: &[Target]) -> bool {
     !list.iter().any(|t| t.own)
@@ -1236,7 +1278,12 @@ fn end_sessions(window: Option<&spaces::Window>, list: &[Target]) -> (Vec<Target
 pub fn holding(space: &str) -> Result<Vec<Value>> {
     let name = named(space)?;
     let (_, list) = targets(&name);
-    Ok(busy(&list).iter().map(|t| json!({ "address": t.address, "name": t.name, "status": t.status.to_string() })).collect())
+    let sessions = busy(&list).into_iter().map(|t| json!({ "address": t.address, "name": t.name, "status": t.status.to_string(), "why": format!("{} ({}) is {}", t.name, t.address, t.status) }));
+    // Its tasks in flight hold it too (`tasks_held`).
+    let tasks = tasks_held(&ledger_now(), &name, &list).into_iter().map(|t| {
+        json!({ "address": "", "name": format!("task {}", t["task"].as_str().unwrap_or("")), "status": t["state"], "task": t["task"], "title": t["title"], "why": t["why"] })
+    });
+    Ok(sessions.chain(tasks).collect())
 }
 
 /// The space a close was asked for by what someone called it (`tower space
@@ -1320,6 +1367,7 @@ pub fn preview(space: &str) -> Result<Value> {
         })
         .collect();
     let held = busy(&list);
+    let tasks = tasks_held(&ledger_now(), &name, &list);
     let ends: Vec<Value> = list
         .iter()
         .filter(|t| !t.own)
@@ -1340,6 +1388,8 @@ pub fn preview(space: &str) -> Result<Value> {
         "ends": ends,
         "stays": list.iter().filter(|t| t.own).map(|t| json!({ "address": t.address, "name": t.name })).collect::<Vec<_>>(),
         "busy": held.iter().map(|t| json!({ "address": t.address, "name": t.name, "status": t.status.to_string() })).collect::<Vec<_>>(),
+        // Its tasks in flight: they hold it as a session at work does.
+        "tasks": tasks,
         "worktrees": worktrees,
         "herdr_space": herdr_space,
     }))
@@ -1356,7 +1406,7 @@ pub fn close(space: &str, force: bool, tell_voice: bool) -> Result<Value> {
 /// Closes the space of exactly that name: ends its sessions, removes the
 /// clean worktrees the tower made for it, puts its closing report into the
 /// record, and archives it. Refused while a session there works or waits
-/// for the user, unless `force`. `tell_voice`: have the running voice look
+/// for the user, or a task there is in flight (`tasks_held`), unless `force`. `tell_voice`: have the running voice look
 /// at once (not when the voice itself closes it).
 pub fn close_named(space: &str, force: bool, tell_voice: bool) -> Result<Value> {
     close_as(space, force, tell_voice, false)
@@ -1373,7 +1423,7 @@ pub fn resolve(space: &str, force: bool, tell_voice: bool) -> Result<Value> {
 /// The user's word that the goal of the space of exactly that name is
 /// achieved: it is marked so, and the space is closed as `close_named`
 /// closes it (refused the same way while a session there works or waits
-/// for the user, unless `force`). Only a space with a goal: one without has
+/// for the user, or a task there is in flight, unless `force`). Only a space with a goal: one without has
 /// nothing to achieve (close it instead).
 pub fn resolve_named(space: &str, force: bool, tell_voice: bool) -> Result<Value> {
     let name = named(space)?;
@@ -1395,16 +1445,16 @@ fn close_as(space: &str, force: bool, tell_voice: bool, resolved: bool) -> Resul
     let name = named(space)?;
     let (window, list) = targets(&name);
     let held = busy(&list);
-    if !held.is_empty() && !force {
-        let who: Vec<String> = held.iter().map(|t| format!("{} ({}) is {}", t.name, t.address, t.status)).collect();
-        bail!("\"{name}\" isn't closed: {}. Wait for them, or close it anyway with --force (their work in progress is cut off).", who.join(", "));
+    let ledger = ledger_now();
+    let tasks = tasks_held(&ledger, &name, &list);
+    if (!held.is_empty() || !tasks.is_empty()) && !force {
+        bail!("\"{name}\" isn't closed: {}. Wait for them, or close it anyway with --force (their work in progress is cut off).", held_lines(&held, &tasks).join(", "));
     }
     // Under way from here: no look takes what the close ends (its sessions, its requests) for work finished.
     spaces::update(|s| closing_in(s, &name, history::now_ms()));
     // Its own brain goes first: it has nothing to say about sessions that end with their space.
     let brain_ended = end_brain(&name, tell_voice);
     // What was still asked for there is dropped with it (before its sessions end: none is told as stalled).
-    let ledger = crate::agenda::Ledger::load_from(&crate::agenda::path());
     let mut dropped = vec![];
     for id in ledger.only_in(&name) {
         let cmd = crate::agenda::Cmd { action: "close".into(), target: id.clone(), force: true, text: "its space was closed".into(), ..Default::default() };
@@ -1577,9 +1627,12 @@ pub fn preview_text(v: &Value) -> String {
             out.push(format!("Keeps the worktree {what}: {}.", w["why"].as_str().unwrap_or("it has work in it").trim_end_matches('.')));
         }
     }
-    let busy = list("busy");
-    if !busy.is_empty() {
-        let who: Vec<String> = busy.iter().map(|t| format!("{} is {}", t["name"].as_str().unwrap_or(""), t["status"].as_str().unwrap_or(""))).collect();
+    let who: Vec<String> = list("busy")
+        .iter()
+        .map(|t| format!("{} is {}", t["name"].as_str().unwrap_or(""), t["status"].as_str().unwrap_or("")))
+        .chain(list("tasks").iter().map(|t| t["why"].as_str().unwrap_or("").to_string()))
+        .collect();
+    if !who.is_empty() {
         out.push(format!("Not without --force: {}.", who.join(", ")));
     }
     out.join("\n")
@@ -2015,6 +2068,47 @@ mod tests {
         s.missions.insert("Shop".into(), Mission::born(HOUR));
         closing_in(&mut s, "shop", t);
         assert_eq!((s.missions.len(), s.missions["Shop"].closing_ms), (1, Some(t)));
+    }
+
+    /// 2026-11-30: Resolve was pressed on bug spaces opened seconds before,
+    /// their sessions at work on the task they were launched with. Herdr
+    /// doesn't read a session that young as one yet, so nothing held the
+    /// close and the card offered a plain "Resolve and close". The task in
+    /// flight now holds it: the card says so and offers "Close anyway".
+    #[test]
+    fn a_space_whose_launch_task_is_in_flight_is_closed_only_anyway() {
+        let space = "app \u{203a} bug-rate-limit";
+        let now = 100 * HOUR;
+        let mut l = Ledger::default();
+        let a = l.open("Fix: smoke suite fails on 429s", "", "user", 0, &[space.to_string()], now);
+        let tag = Tag { agenda: Some(a), space: Some(space.into()), ..Default::default() };
+        let task = l.register(&Reg { queue_id: 1, session: "t9".into(), name: "app".into(), text: "Fix: smoke suite fails on 429s".into(), tag, session_space: None }, &Default::default(), now).unwrap().task;
+        let delivered = TaskEv::Delivered { session: "t9".into(), name: "app".into(), created_ms: Some(now), space: Some(space.into()), at_ms: now, fresh: true };
+        l.apply(&task, delivered, now).unwrap();
+        // Its session, seconds old: Herdr names no program for it yet, so it isn't "busy".
+        let young = Target { address: "t9".into(), name: "app".into(), status: SessionStatus::parse(""), agent: false, own: false, brain: false, given: None };
+        let list = vec![young];
+        assert!(busy(&list).is_empty());
+        let tasks = tasks_held(&l, space, &list);
+        let line = format!("Task {task} (Fix: smoke suite fails on 429s) is still running");
+        assert_eq!(tasks.iter().map(|t| t["why"].as_str().unwrap()).collect::<Vec<_>>(), [line.as_str()]);
+        // A close without --force is refused with that reason (the CLI, the orb's Close and the phone).
+        assert_eq!(held_lines(&busy(&list), &tasks), std::slice::from_ref(&line));
+        let v = json!({ "space": space, "ends": [{ "address": "t9", "name": "app", "status": "", "agent": false, "busy": false }], "busy": [], "tasks": tasks, "worktrees": [] });
+        assert!(preview_text(&v).ends_with(&format!("Not without --force: {line}.")), "{}", preview_text(&v));
+        // Claimed done (its turn ended): not verified, so it still holds.
+        l.apply(&task, TaskEv::Claimed { said: "Fixed.".into() }, now + MIN).unwrap();
+        assert_eq!(tasks_held(&l, space, &list)[0]["why"], format!("Task {task} (Fix: smoke suite fails on 429s) is said done but not verified"));
+        // Verified: nothing holds it.
+        l.apply(&task, TaskEv::Verify { how: "checked".into() }, now + 2 * MIN).unwrap();
+        assert!(tasks_held(&l, space, &list).is_empty());
+        // A task of its session counts even when it was handed out without the space.
+        let b = l.open("Look at the logs", "", "user", 0, &[], now);
+        let tag = Tag { agenda: Some(b), ..Default::default() };
+        l.register(&Reg { queue_id: 2, session: "t9".into(), name: "app".into(), text: "look".into(), tag, session_space: None }, &Default::default(), now).unwrap();
+        assert_eq!(tasks_held(&l, space, &list).len(), 1);
+        assert!(tasks_held(&l, space, &[]).is_empty(), "not with no session of the space");
+        assert_eq!(task_held_line("a2.1", "", "queued"), "Task a2.1 still waits to be handed out");
     }
 
     /// `HERDER_TOWER_SPACES_COPY=<a copy of ui/spaces.json>`, `…_SPACE=<name>`:
