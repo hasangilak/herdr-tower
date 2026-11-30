@@ -9,13 +9,16 @@
 //!   a PR that waits for a merge: see `decisions`). After a day quiet it is
 //!   archived: kept in the file, out of the listings.
 //! - **ready**: it has a goal, isn't standing, every request about it is
-//!   finished and nothing there waits for the user. The tower asks the brain
-//!   once for a closing report (`tower space report`). A new request or a
-//!   new decision takes it back to open.
+//!   finished, no session there works and nothing there waits for the
+//!   user. The tower asks the brain once for a closing report (`tower space
+//!   report`). A new request, a new decision or a session at work again
+//!   takes it back to open.
 //! - **closed**: `tower space close` (the user's word), or by itself once it
 //!   has been ready with every session idle for `[spaces] auto_close_hours`.
 //!   Its sessions are ended, the clean worktrees the tower made for it are
 //!   removed, its report goes into the record, and it is archived.
+//!   While a close is under way (`Mission::closing_ms`) no look moves it:
+//!   the sessions and requests the close ends are no work finished.
 //!   `tower space resolve` is the user's word that its goal is achieved: the
 //!   same close, with the goal marked achieved (`achieved_ms`) and the
 //!   record saying so. `--dry-run` (`preview`) says first what either would
@@ -55,6 +58,9 @@ pub const ARCHIVE_MS: u64 = 24 * 3_600_000;
 /// A space just made (or just given a goal) may be without a session this
 /// long before it counts as quiet.
 pub const GRACE_MS: u64 = 10 * 60_000;
+/// A close under way (`Mission::closing_ms`) for longer than this died
+/// midway: the space moves again.
+pub const CLOSING_MS: u64 = 5 * 60_000;
 /// A session's last words in the missions are cut to this.
 const SAID_CHARS: usize = 240;
 
@@ -133,6 +139,13 @@ pub struct Mission {
     pub wait_until_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub closed_ms: Option<u64>,
+    /// A close (the user's word: `tower space close` or `resolve`) is under
+    /// way since then: its sessions are ending and its requests are being
+    /// dropped, and it is marked closed only once its worktrees are removed.
+    /// Meanwhile no look moves it: what the close ends is no work finished
+    /// (`step`). One older than `CLOSING_MS` is a close that died midway.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub closing_ms: Option<u64>,
     /// Out of the listings since then: quiet for a day, or closed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub archived_ms: Option<u64>,
@@ -229,6 +242,7 @@ impl Default for Mission {
             idle_since_ms: None,
             wait_until_ms: None,
             closed_ms: None,
+            closing_ms: None,
             archived_ms: None,
             worktrees: vec![],
             setup: String::new(),
@@ -436,6 +450,12 @@ pub fn step(s: &mut Spaces, facts: &BTreeMap<String, Facts>, now: u64, auto_clos
         if m.state == State::Closed {
             continue;
         }
+        // Being closed: its sessions end and its requests are dropped by the
+        // close itself, which is no work finished (it isn't ready, nor quiet).
+        if m.closing_ms.is_some_and(|at| now.saturating_sub(at) < CLOSING_MS) {
+            continue;
+        }
+        m.closing_ms = None;
         if f.sessions.is_empty() {
             match m.state {
                 State::Open | State::Ready if m.seen_ms > 0 || now.saturating_sub(m.born_ms) >= GRACE_MS => {
@@ -469,7 +489,8 @@ pub fn step(s: &mut Spaces, facts: &BTreeMap<String, Facts>, now: u64, auto_clos
             (m.quiet_since_ms, m.archived_ms, m.ready_since_ms, m.idle_since_ms, m.wait_until_ms) = (None, None, None, None, None);
             out.push(Effect::Reopened(name.clone()));
         }
-        let settled = f.settled();
+        // A session at work (or waiting on the user) there: not finished, whatever its requests say.
+        let settled = f.settled() && !f.sessions.iter().any(SessionStatus::passing);
         let may_end = m.may_end(has_goal);
         match m.state {
             State::Open if may_end && settled && f.finished_requests > 0 => {
@@ -1363,6 +1384,12 @@ pub fn resolve_named(space: &str, force: bool, tell_voice: bool) -> Result<Value
     close_as(&name, force, tell_voice, true)
 }
 
+/// A close of `name` is under way in `s` from `now` (`Mission::closing_ms`).
+pub fn closing_in(s: &mut Spaces, name: &str, now: u64) {
+    let key = of(s, name).map(|(k, _)| k.clone()).unwrap_or_else(|| name.trim().to_string());
+    s.missions.entry(key).or_insert_with(|| Mission::born(now)).closing_ms = Some(now);
+}
+
 /// `close_named`; `resolved`: the user said its goal is achieved.
 fn close_as(space: &str, force: bool, tell_voice: bool, resolved: bool) -> Result<Value> {
     let name = named(space)?;
@@ -1372,6 +1399,8 @@ fn close_as(space: &str, force: bool, tell_voice: bool, resolved: bool) -> Resul
         let who: Vec<String> = held.iter().map(|t| format!("{} ({}) is {}", t.name, t.address, t.status)).collect();
         bail!("\"{name}\" isn't closed: {}. Wait for them, or close it anyway with --force (their work in progress is cut off).", who.join(", "));
     }
+    // Under way from here: no look takes what the close ends (its sessions, its requests) for work finished.
+    spaces::update(|s| closing_in(s, &name, history::now_ms()));
     // Its own brain goes first: it has nothing to say about sessions that end with their space.
     let brain_ended = end_brain(&name, tell_voice);
     // What was still asked for there is dropped with it (before its sessions end: none is told as stalled).
@@ -1432,7 +1461,7 @@ fn close_as(space: &str, force: bool, tell_voice: bool, resolved: bool) -> Resul
         if resolved {
             m.achieved_ms = Some(now);
         }
-        (m.closed_ms, m.archived_ms) = (Some(now), Some(now));
+        (m.closed_ms, m.archived_ms, m.closing_ms) = (Some(now), Some(now), None);
         (m.quiet_since_ms, m.idle_since_ms, m.wait_until_ms) = (None, None, None);
         m.worktrees = kept.iter().map(|(p, _)| p.clone()).collect();
         s.read_ms.insert(name.clone(), now);
@@ -1916,13 +1945,20 @@ mod tests {
         // Something still waits for the user: not ready.
         assert!(step(&mut s, &at("Shop", Facts { decisions: 1, ..done(&["idle"]) }), HOUR + 2 * MIN, 24).is_empty());
         assert_eq!(s.missions["Shop"].state, State::Open);
-        // Every request finished, nothing waiting: ready.
+        // Every request finished, but a session still works (or waits on the user): not ready.
         let t = HOUR + 3 * MIN;
-        assert_eq!(step(&mut s, &at("Shop", done(&["working", "idle"])), t, 24), [Effect::Ready("Shop".into())]);
+        assert!(step(&mut s, &at("Shop", done(&["working", "idle"])), t - MIN / 2, 24).is_empty());
+        assert!(step(&mut s, &at("Shop", done(&["blocked"])), t - MIN / 4, 24).is_empty());
+        assert_eq!(s.missions["Shop"].state, State::Open);
+        // Nothing waiting and nobody at work: ready.
+        assert_eq!(step(&mut s, &at("Shop", done(&["idle", "done"])), t, 24), [Effect::Ready("Shop".into())]);
         let m = &s.missions["Shop"];
-        assert_eq!((m.state, m.ready_since_ms, m.idle_since_ms), (State::Ready, Some(t), None), "one still works: not idle yet");
+        assert_eq!((m.state, m.ready_since_ms, m.idle_since_ms), (State::Ready, Some(t), Some(t)));
         assert!(step(&mut s, &at("Shop", done(&["idle", "done"])), t + MIN, 24).is_empty(), "ready once");
-        assert_eq!(s.missions["Shop"].idle_since_ms, Some(t + MIN));
+        assert_eq!(s.missions["Shop"].idle_since_ms, Some(t));
+        // A session there goes to work again: open (it isn't finished while one works).
+        assert_eq!(step(&mut s, &at("Shop", done(&["working"])), t + MIN + 1, 24), [Effect::Reopened("Shop".into())]);
+        assert_eq!(step(&mut s, &at("Shop", done(&["idle"])), t + MIN + 2, 24), [Effect::Ready("Shop".into())]);
         // Its report is written.
         s.missions.get_mut("Shop").unwrap().report = "The checkout shipped.".into();
         s.missions.get_mut("Shop").unwrap().report_asked_ms = t;
@@ -1945,6 +1981,40 @@ mod tests {
         step(&mut s, &at("Shop", done(&["idle"])), HOUR, 24);
         s.missions.get_mut("Shop").unwrap().standing = true;
         assert_eq!(step(&mut s, &at("Shop", done(&["idle"])), HOUR + MIN, 24), [Effect::Reopened("Shop".into())]);
+    }
+
+    /// 2026-11-30: a bug spun out to its own space was resolved while its
+    /// session worked. The close ended the session and dropped the space's
+    /// request ("its space was closed"), and only seconds later, its
+    /// worktrees removed, marked it closed. A look in between saw a request
+    /// finished and nothing open: "looks finished", and the brain was asked
+    /// for the closing report of a space that was going.
+    #[test]
+    fn a_space_being_closed_is_never_ready_nor_quiet() {
+        let name = "app \u{203a} bug-rate-limit";
+        let mut s = with_goal(name, "Fix: the smoke suite reports the chat rate limit as failures");
+        s.missions.insert(name.into(), Mission::born(HOUR));
+        // Launched: its session works on its request.
+        assert!(step(&mut s, &at(name, Facts { tasks: 1, open_requests: 1, ..live(&["working"]) }), HOUR + MIN, 0).is_empty());
+        // The user's Resolve begins: the close is under way before it ends anything.
+        let t = HOUR + 6 * MIN;
+        closing_in(&mut s, name, t);
+        // Its session ended (Herdr still lists it, idle, for a look) and its request dropped:
+        // what the close did is no work finished.
+        let dropped = Facts { finished_requests: 1, ..live(&["idle"]) };
+        assert!(step(&mut s, &at(name, dropped.clone()), t + 70, 0).is_empty());
+        // Gone the next look: not quiet either (the close says what it ended).
+        assert!(step(&mut s, &BTreeMap::new(), t + 20_000, 0).is_empty());
+        let m = &s.missions[name];
+        assert_eq!((m.state, m.ready_since_ms, m.quiet_since_ms, m.closing_ms), (State::Open, None, None, Some(t)));
+        // A close that died midway doesn't hold it: it moves again after CLOSING_MS.
+        assert_eq!(step(&mut s, &at(name, dropped), t + CLOSING_MS, 0), [Effect::Ready(name.into())]);
+        assert_eq!(s.missions[name].closing_ms, None);
+        // `closing_in` names the mission as `of` finds it (any case).
+        let mut s = with_goal("Shop", "Ship it");
+        s.missions.insert("Shop".into(), Mission::born(HOUR));
+        closing_in(&mut s, "shop", t);
+        assert_eq!((s.missions.len(), s.missions["Shop"].closing_ms), (1, Some(t)));
     }
 
     /// `HERDER_TOWER_SPACES_COPY=<a copy of ui/spaces.json>`, `…_SPACE=<name>`:
@@ -2032,19 +2102,20 @@ mod tests {
         let done = |sessions: &[&str]| at("Shop", Facts { finished_requests: 2, ..live(sessions) });
         assert_eq!(step(&mut s, &done(&["idle"]), HOUR, 24), [Effect::Ready("Shop".into())]);
         assert_eq!(s.missions["Shop"].idle_since_ms, Some(HOUR));
-        // A session works again for a while: the wait starts over when it stops.
-        assert!(step(&mut s, &done(&["working"]), 10 * HOUR, 24).is_empty());
+        // A session works again for a while: open (not finished while one works); ready
+        // again when it stops, and the wait starts over.
+        assert_eq!(step(&mut s, &done(&["working"]), 10 * HOUR, 24), [Effect::Reopened("Shop".into())]);
         assert_eq!(s.missions["Shop"].idle_since_ms, None);
-        assert!(step(&mut s, &done(&["done"]), 11 * HOUR, 24).is_empty());
+        assert_eq!(step(&mut s, &done(&["done"]), 11 * HOUR, 24), [Effect::Ready("Shop".into())]);
         assert!(step(&mut s, &done(&["idle"]), 34 * HOUR, 24).is_empty(), "23 hours idle");
         assert_eq!(step(&mut s, &done(&["idle"]), 35 * HOUR, 24), [Effect::AutoClose("Shop".into())]);
         // The hours are the user's; 0 is never.
         assert_eq!(step(&mut s.clone(), &done(&["idle"]), 13 * HOUR, 2), [Effect::AutoClose("Shop".into())]);
         assert!(step(&mut s, &done(&["idle"]), 1000 * HOUR, 0).is_empty());
-        // Blocked is not idle.
+        // Blocked waits on the user: not ready, so never closed by itself.
         let mut s = with_goal("Shop", "Ship it");
         step(&mut s, &done(&["blocked"]), HOUR, 1);
-        assert_eq!((s.missions["Shop"].state, s.missions["Shop"].idle_since_ms), (State::Ready, None));
+        assert_eq!((s.missions["Shop"].state, s.missions["Shop"].idle_since_ms), (State::Open, None));
         assert!(step(&mut s, &done(&["blocked"]), 50 * HOUR, 1).is_empty());
         // Ready when its sessions left: after its day quiet it is closed, not only archived.
         let mut s = with_goal("Shop", "Ship it");
