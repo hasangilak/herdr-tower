@@ -1486,7 +1486,7 @@ mod tests {
         let (lines, held) = resolve_lines(&serde_json::json!({ "ends": [], "herdr_space": "closed" }));
         assert_eq!((lines, held), (vec!["No session or terminal is open there.".to_string(), "Herdr’s space closes.".to_string()], vec![]));
         // A task in flight there (the one it was launched with) holds it as a session at work does,
-        // though Herdr doesn't read its young session as one yet: the card says why, and it is Close anyway.
+        // whatever Herdr reads its session as: the card says why, and it is Close anyway.
         let launched = serde_json::json!({
             "ends": [{ "address": "t9", "name": "app", "status": "", "agent": false, "busy": false }],
             "busy": [],

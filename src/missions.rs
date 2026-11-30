@@ -2070,11 +2070,12 @@ mod tests {
         assert_eq!((s.missions.len(), s.missions["Shop"].closing_ms), (1, Some(t)));
     }
 
-    /// 2026-11-30: Resolve was pressed on bug spaces opened seconds before,
-    /// their sessions at work on the task they were launched with. Herdr
-    /// doesn't read a session that young as one yet, so nothing held the
-    /// close and the card offered a plain "Resolve and close". The task in
-    /// flight now holds it: the card says so and offers "Close anyway".
+    /// 2026-11-30: bug spaces opened minutes or seconds before were resolved
+    /// while their sessions worked on the task they were launched with. The
+    /// close is held only by sessions Herdr reads as at work, and a session
+    /// it doesn't read so (a young one may show no program yet) holds
+    /// nothing. The task in flight now holds it, whatever Herdr says: the
+    /// card names it and offers "Close anyway".
     #[test]
     fn a_space_whose_launch_task_is_in_flight_is_closed_only_anyway() {
         let space = "app \u{203a} bug-rate-limit";
@@ -2085,7 +2086,7 @@ mod tests {
         let task = l.register(&Reg { queue_id: 1, session: "t9".into(), name: "app".into(), text: "Fix: smoke suite fails on 429s".into(), tag, session_space: None }, &Default::default(), now).unwrap().task;
         let delivered = TaskEv::Delivered { session: "t9".into(), name: "app".into(), created_ms: Some(now), space: Some(space.into()), at_ms: now, fresh: true };
         l.apply(&task, delivered, now).unwrap();
-        // Its session, seconds old: Herdr names no program for it yet, so it isn't "busy".
+        // Its session, as Herdr may show one seconds old: no program yet, so it isn't "busy".
         let young = Target { address: "t9".into(), name: "app".into(), status: SessionStatus::parse(""), agent: false, own: false, brain: false, given: None };
         let list = vec![young];
         assert!(busy(&list).is_empty());
