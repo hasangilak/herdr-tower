@@ -31,7 +31,7 @@ pub fn mark(step: &'static str) {
 }
 
 /// Local wall-clock time, to line the log up with the brain's transcript.
-fn wall() -> String {
+pub(crate) fn wall() -> String {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
     let secs = now.as_secs() as libc::time_t;
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };

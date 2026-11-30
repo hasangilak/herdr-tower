@@ -465,6 +465,8 @@ impl Panel {
         if force {
             args.push("--force".into());
         }
+        // (Said in the orb's log, with the time: who closed a space is then on record.)
+        eprintln!("[orb] {} Close pressed for \"{space}\"{}", crate::daemon::timing::wall(), if force { " (Close anyway)" } else { "" });
         // (Where it was pressed: the window goes to every space only if it is still there.)
         let from = self.tower.read(cx).nav.scope.clone();
         self.run(&format!("space:{space}"), args, cx, move |this, result, cx| {
@@ -505,6 +507,7 @@ impl Panel {
         if force {
             args.push("--force".into());
         }
+        eprintln!("[orb] {} Resolve pressed for \"{space}\"{}", crate::daemon::timing::wall(), if force { " (Close anyway)" } else { "" });
         let from = self.tower.read(cx).nav.scope.clone();
         self.run(&format!("space:{space}"), args, cx, move |this, result, cx| {
             let Ok(out) = result else { return };

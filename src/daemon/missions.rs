@@ -515,6 +515,52 @@ mod tests {
         let _ = std::fs::remove_dir_all(ui.parent().unwrap());
     }
 
+    /// 2026-11-30: a launched bug space was resolved while its session
+    /// worked. The close dropped its request and ended the session before it
+    /// marked the space closed; the look in between told the brain the space
+    /// "looks finished" and asked for a closing report.
+    #[test]
+    fn a_space_being_closed_isnt_told_as_finished() {
+        let now = 100 * HOUR;
+        let space = "app \u{203a} bug-rate-limit";
+        // Its launch request, handed to its session t9.
+        let mut l = Ledger::default();
+        let a = l.open("Fix: the smoke suite reports the chat rate limit as failures", "", "launch", 0, &[space.to_string()], now);
+        let tag = Tag { agenda: Some(a.clone()), space: Some(space.into()), ..Default::default() };
+        l.register(&Reg { queue_id: 1, session: "t9".into(), name: "app".into(), text: "fix it".into(), tag, session_space: None }, &Default::default(), now).unwrap();
+        let (m, _shared, ui, told) = missions("closing", &l);
+        let agendas = ui.parent().unwrap().join("agendas.json");
+        spaces::update_in(&ui, |s| {
+            s.agendas.insert(space.into(), "Fix: the smoke suite reports the chat rate limit as failures".into());
+            s.missions.insert(space.into(), missions::Mission::born(now - 6 * 60_000));
+        });
+        let v = m.settle(Some(vec![seen(space, "t9", "working")]), &ui, now, 0);
+        assert_eq!(v["spaces"][0]["state"], "open");
+        // The user's Resolve: under way, then its request dropped with it, as `close_as` does.
+        let t = now + 5 * 60_000;
+        spaces::update_in(&ui, |s| missions::closing_in(s, space, t));
+        l.close(&a, true, "its space was closed", t + 50).unwrap();
+        l.save_to(&agendas).unwrap();
+        let m = Missions { agendas: super::super::agendas::Agendas::at(agendas.clone()), ..m };
+        // Its session is ended: Herdr shows it idle for a look, then not at all.
+        let v = m.settle(Some(vec![seen(space, "t9", "idle")]), &ui, t + 70, 0);
+        assert_eq!(v["spaces"][0]["state"], "open", "{}", v["spaces"][0]);
+        m.settle(Some(vec![]), &ui, t + 20_000, 0);
+        m.settle(Some(vec![]), &ui, t + 40_000, 0);
+        assert!(lock(&told).is_empty(), "nothing told: {:?}", lock(&told));
+        let s = spaces::load_from(&ui);
+        assert_eq!((s.missions[space].ready_since_ms, s.missions[space].report_asked_ms), (None, 0));
+        // Closed: out of the missions, still nothing told.
+        spaces::update_in(&ui, |s| {
+            let x = s.missions.get_mut(space).unwrap();
+            (x.state, x.closed_ms, x.archived_ms, x.closing_ms) = (State::Closed, Some(t + 8_000), Some(t + 8_000), None);
+        });
+        let v = m.settle(Some(vec![]), &ui, t + 60_000, 0);
+        assert_eq!(v["closed_today"], serde_json::json!([space]));
+        assert!(lock(&told).is_empty());
+        let _ = std::fs::remove_dir_all(ui.parent().unwrap());
+    }
+
     #[test]
     fn a_ready_space_asks_the_brain_once_for_its_closing_report() {
         let now = 100 * HOUR;

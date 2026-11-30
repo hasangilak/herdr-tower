@@ -90,7 +90,7 @@ A space with a goal is not a place that stays forever: it is a mission. It has a
 
 - **open**: it has sessions at work (or was just made).
 - **quiet**: its last session is gone. Nothing there waits for the user any more (a PR that waits for their merge still does). After a day quiet it is archived: out of the listings, back when a session opens there again.
-- **ready**: it has a goal, every request about it is finished and nothing there waits for the user. You get a `[space]` note once and write its closing report. A new request or a new decision there makes it open again.
+- **ready**: it has a goal, every request about it is finished, no session there works and nothing there waits for the user. You get a `[space]` note once and write its closing report. A new request, a new decision or a session at work again there makes it open again.
 - **closed**: its sessions are ended, the worktrees the tower made for it are removed (only clean ones: one with uncommitted or unpushed work is kept and named; branches always stay), its report is in the record, and it is archived.
 
 What you do:
