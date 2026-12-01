@@ -1719,13 +1719,18 @@ impl Ledger {
     /// claimed but not checked, or stalled, for one of its `sessions` or
     /// handed out in it. A space with one isn't finished.
     pub fn in_flight(&self, space: &str, sessions: &[&str]) -> usize {
+        self.in_flight_tasks(space, sessions).len()
+    }
+
+    /// `in_flight`, the tasks themselves.
+    pub fn in_flight_tasks(&self, space: &str, sessions: &[&str]) -> Vec<&Task> {
         self.agendas
             .iter()
             .filter(|a| a.live())
             .flat_map(|a| a.tasks.iter())
             .filter(|t| matches!(t.state, TaskState::Queued | TaskState::Running | TaskState::Blocked | TaskState::DoneClaimed | TaskState::Stalled))
             .filter(|t| t.space.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(space.trim())) || (!t.session.is_empty() && sessions.contains(&t.session.as_str())))
-            .count()
+            .collect()
     }
 
     /// The open requests that are about `space` and no other: closed with it.

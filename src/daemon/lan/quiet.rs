@@ -277,13 +277,14 @@ impl Lan {
             if !held.is_empty() {
                 let who: Vec<String> = held
                     .iter()
-                    .map(|s| {
-                        format!(
+                    .map(|s| match s["why"].as_str() {
+                        Some(why) => why.to_string(),
+                        None => format!(
                             "{} ({}) is {}",
                             s["name"].as_str().unwrap_or(""),
                             s["address"].as_str().unwrap_or(""),
                             s["status"].as_str().unwrap_or("")
-                        )
+                        ),
                     })
                     .collect();
                 let message = format!(
