@@ -1,0 +1,38 @@
+ ▐▛███▜▌   Claude Code v2.1.322
+▝▜█████▛▘  Opus 5.5 · Claude Max
+  ▘▘ ▝▝    ~/Work/shop
+
+⏺ Bash(M="{home}/Library/Application Support/orca/claude-profiles/4c1e9b2a-0000-4000-8000-000000000001/home/projects/-Users-me-Work-shop/memory"; cat >> "$M/shop-release.md" <<'E'…)
+  ⎿  Running…
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Bash command
+ Save the chosen list and the catalogue facts to memory
+ │ M="{home}/Library/Application
+ │ Support/orca/claude-profiles/4c1e9b2a-0000-4000-8000-000000000001/home/projects/-Users-me-Work-shop/memory"; cat >>
+ │ "$M/shop-release.md" <<'E'
+ │
+ │ **2026-12-03, 14:37: the one list is chosen and checked (REPORT §3.1).** The chosen list puts a right item first in 92.6% against 79.5% today;
+ │ the design is one request in the new service, so the release needs no backend deploy. Ships with PR #21 once it is merged into main and pushed;
+ │ never call the list endpoint in production with sort=popularity (each page cost the live database about 22 s).
+ │
+ │ **How to apply:** no merge, no push, no deploy to the server until the user says so.
+ │ E
+ │ python3 - <<'E'
+ │ p="{home}/Library/Application
+ │ Support/orca/claude-profiles/4c1e9b2a-0000-4000-8000-000000000001/home/projects/-Users-me-Work-shop/memory/MEMORY.md"
+ │ s=open(p).read(); a="- [shop release](shop-release.md) — user 2026-12-03: full replacement, new service on the GPU server, test page first;
+ │ draft PR #21; no merge, no server contact until the key is in"
+ │ assert s.count(a)==1
+ │ s=s.replace(a,a+"; the one list is chosen, next: the release to production")
+ │ open(p,'w').write(s); print('index updated')
+ │ E
+ │ Claude requested permissions to edit {home}/.claude/projects/-Users-me-Work-shop/memory/shop-release.md which is a
+ │ sensitive file. {home}/Library/Application
+ │ Support/orca/claude-profiles/4c1e9b2a-0000-4000-8000-000000000001/home/projects/-Users-me-Work-shop/me… [+25 chars] resolves through
+ │ a symlink to {home}/.claude/projects/-Users-me-Work-shop/memory/shop-release.md.
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. No
+
+ Esc to cancel · Tab to amend
