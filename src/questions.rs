@@ -2235,6 +2235,14 @@ const SENSITIVE: &str = "Claude requested permissions to ";
 /// (`Allow Bash: <cmd>?`, `Run <cmd>?`) and the detail's, out of the `│`
 /// gutter, up to Claude Code's reason. None for any other prompt.
 pub fn shell_command(set: &QuestionSet) -> Option<String> {
+    shell_command_of(set, true)
+}
+
+/// `shell_command`, with or without what Claude Code says the command is
+/// for: the plain line under its "Bash command" header, above the command
+/// in its `│` gutter. Only a prompt that draws its command in that gutter
+/// has such a line apart.
+fn shell_command_of(set: &QuestionSet, described: bool) -> Option<String> {
     if set.kind == "claude-permission" && !set.command.is_empty() {
         return Some(set.command.clone());
     }
@@ -2244,9 +2252,17 @@ pub fn shell_command(set: &QuestionSet) -> Option<String> {
     }
     let title = set.title.strip_prefix("Allow Bash:").or_else(|| set.title.strip_prefix("Run ")).map(|c| c.trim().trim_end_matches('?').to_string());
     let mut lines: Vec<String> = title.into_iter().collect();
-    for l in set.detail.lines().map(ungutter) {
+    let guttered = |l: &str| l.trim_start().starts_with('│');
+    let gutter = set.detail.lines().any(guttered);
+    let mut in_gutter = false;
+    for raw in set.detail.lines() {
+        let l = ungutter(raw);
         if l.starts_with(SENSITIVE) || claude_notice(l) {
             break;
+        }
+        in_gutter |= guttered(raw);
+        if !described && gutter && !in_gutter {
+            continue;
         }
         if l != "Bash command" {
             lines.push(l.strip_prefix("$ ").unwrap_or(l).to_string());
@@ -2386,18 +2402,25 @@ pub fn command_shown(detail: &str, command: &str) -> bool {
     !shown.is_empty() && shown.iter().all(|l| whole.contains(l.as_str()))
 }
 
-/// Whether a heredoc's `<<` (at byte `at` of `line`) feeds what is only
-/// written: `cat` or `tee` (file content), or a git message read from it
-/// (`git commit -F -`, `git tag -F -`, `git notes add -F -`). The command is
-/// its first word past assignments (`M=…`) and `sudo`, `env`, `command`, `exec`.
-fn feeds_data(line: &str, at: usize) -> bool {
-    let head = &line[..at];
+/// The command a shell segment runs (its first word, as a name: `cat`,
+/// `python3`), past assignments (`M=…`) and `sudo`, `env`, `command`,
+/// `exec`, and its words from there. `head`: the text up to a point of it.
+fn segment_command(head: &str) -> (&str, Vec<&str>) {
     let seg = head.rsplit([';', '|', '&', '(', '{']).next().unwrap_or(head);
     let words: Vec<&str> = seg
         .split_whitespace()
         .skip_while(|w| (w.contains('=') && !w.starts_with(['"', '\'', '-'])) || matches!(*w, "sudo" | "env" | "command" | "exec" | "nohup" | "time" | "then" | "do" | "else"))
         .collect();
     let first = words.first().map(|w| w.trim_matches(['"', '\'']).rsplit('/').next().unwrap_or("")).unwrap_or("");
+    (first, words)
+}
+
+/// Whether a heredoc whose command reads `head` (up to its `<<`,
+/// `heredoc_head`) feeds what is only written: `cat` or `tee` (file
+/// content), or a git message read from it (`git commit -F -`, `git tag -F
+/// -`, `git notes add -F -`).
+fn feeds_data(head: &str) -> bool {
+    let (first, words) = segment_command(head);
     match first {
         "cat" | "tee" => true,
         "git" => {
@@ -2408,21 +2431,79 @@ fn feeds_data(line: &str, at: usize) -> bool {
     }
 }
 
+/// The command a heredoc's `<<` (at byte `at` of line `n`) belongs to, as
+/// the screen shows it: that line up to the `<<`, after the lines before
+/// it that the screen's wrap plainly split it from (`wrapped_into`): a
+/// long `cat >>⏎"$M/note.md" <<'E'` is `cat`'s.
+fn heredoc_head(lines: &[&str], n: usize, at: usize) -> String {
+    let mut head = lines[n][..at].to_string();
+    let mut j = n;
+    while j > 0 && wrapped_into(lines[j - 1], &head) {
+        head = format!("{} {head}", lines[j - 1]);
+        j -= 1;
+    }
+    head
+}
+
+/// Whether screen line `line` and the text after it (`next`) are one
+/// command the wrap split, plainly: `line` ends in a redirection (`cat
+/// >>`) or leaves a quote open, or `next` has no command of its own
+/// (empty, or starting with a redirection: `>> "$M" <<'EOF'`). Never on a
+/// line end alone: `cat notes.md⏎python3 - <<'E'` is python's.
+fn wrapped_into(line: &str, next: &str) -> bool {
+    let end = line.trim_end();
+    let next = next.trim_start();
+    let redirect_end = (end.ends_with('>') || end.ends_with('<')) && !end.ends_with("<<");
+    let redirect_start = next.is_empty() || next.starts_with(['>', '<']) || next.starts_with("2>") || next.starts_with("&>");
+    redirect_end || redirect_start || quote_left_open(line)
+}
+
+/// A shell line that leaves a quote open (a long quoted path the screen
+/// wrapped); a comment's apostrophe isn't one.
+fn quote_left_open(line: &str) -> bool {
+    let mut quote: Option<char> = None;
+    let mut chars = line.chars();
+    let mut after_space = true;
+    while let Some(c) = chars.next() {
+        if quote.is_none() && c == '#' && after_space {
+            break;
+        }
+        after_space = c.is_whitespace();
+        match (quote, c) {
+            (Some('\''), '\'') => quote = None,
+            (Some('\''), _) => {}
+            (_, '\\') => {
+                chars.next();
+            }
+            (Some('"'), '"') => quote = None,
+            (None, '"' | '\'') => quote = Some(c),
+            _ => {}
+        }
+    }
+    quote.is_some()
+}
+
 /// `command` without what it only writes: the body of each heredoc fed to
 /// `cat` or `tee` (file content) or read as a git message (`feeds_data`),
 /// and the words of each `echo` and `printf`.
 /// A heredoc fed to anything else (`python3 -`, `bash`, a script) is code,
 /// and stays; one whose end isn't shown stays too.
 pub fn without_data(command: &str) -> String {
+    without_data_and(command, &|_, body| body.join("\n"))
+}
+
+/// `without_data`, each heredoc of code read as `code` gives it (from its
+/// command up to the `<<`, and its lines).
+fn without_data_and(command: &str, code: &dyn Fn(&str, &[&str]) -> String) -> String {
     let lines: Vec<&str> = command.lines().collect();
-    let mut kept: Vec<&str> = vec![];
+    let mut kept: Vec<String> = vec![];
     let mut i = 0;
     while i < lines.len() {
-        let line = lines[i];
-        kept.push(line);
+        let (n, line) = (i, lines[i]);
+        kept.push(line.to_string());
         i += 1;
-        // Each heredoc this line opens, in order: (its end word, whether it is data).
-        let mut opens: Vec<(String, bool)> = vec![];
+        // Each heredoc this line opens, in order: (its end word, its command, whether it is data).
+        let mut opens: Vec<(String, String, bool)> = vec![];
         let mut from = 0;
         while let Some(k) = line[from..].find("<<").map(|k| from + k) {
             let rest = line[k + 2..].trim_start_matches('-').trim_start();
@@ -2432,16 +2513,18 @@ pub fn without_data(command: &str) -> String {
             }
             let tag: String = rest.trim_start_matches(['\'', '"']).chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
             if !tag.is_empty() {
-                opens.push((tag, feeds_data(line, k)));
+                let head = heredoc_head(&lines, n, k);
+                let data = feeds_data(&head);
+                opens.push((tag, head, data));
             }
             from = k + 2;
         }
-        for (tag, data) in opens {
+        for (tag, head, data) in opens {
             let Some(end) = lines[i..].iter().position(|l| l.trim() == tag).map(|n| i + n) else { break };
-            if !data {
-                kept.extend(&lines[i..end]);
+            if !data && end > i {
+                kept.push(code(&head, &lines[i..end]));
             }
-            kept.push(lines[end]);
+            kept.push(lines[end].to_string());
             i = end + 1;
         }
     }
@@ -3411,8 +3494,10 @@ pub fn file_write_targets(set: &QuestionSet) -> Option<Vec<String>> {
 ///   not its settings, credentials, hooks or plugins);
 /// - a prompt whose only sensitive target is Claude's own memory or notes
 ///   (`claude_memory`, every file its reason names), and whose command does
-///   nothing the 90/10 rule names when what it writes is left out
-///   (`without_data`; the session's task is no part of it).
+///   nothing the 90/10 rule names when what it writes there is left out
+///   (`memory_command`: the note, the names of the memory files, a python
+///   heredoc's text for them; never the line saying what it is for, nor
+///   the session's task).
 ///
 /// That yes (its option's place), or None.
 pub fn memory_yes(set: &QuestionSet) -> Option<usize> {
@@ -3430,14 +3515,199 @@ pub fn memory_yes(set: &QuestionSet) -> Option<usize> {
     if targets.is_empty() || !targets.iter().all(|p| claude_memory(p, &home)) {
         return None;
     }
-    let command = match shell_command(set) {
-        Some(c) => without_data(&c),
+    let shell = shell_command_of(set, false);
+    let command = match &shell {
+        Some(c) => memory_command(c, &home),
         None => set.detail.lines().map(ungutter).take_while(|l| !l.starts_with(SENSITIVE)).collect::<Vec<_>>().join("\n"),
     };
-    if reason_of(&command, shell_command(set).is_some().then_some(command.as_str())).is_some() {
+    if reason_of(&command, shell.is_some().then_some(command.as_str())).is_some() {
         return None;
     }
     set.tabs.first()?.options.iter().position(plain_yes)
+}
+
+/// A shell command that writes Claude's own memory, as the 90/10 rule reads
+/// it there: what it writes left out (`without_data`); so too the text a
+/// python heredoc only writes into that memory (`memory_python`), and the
+/// names of its memory files and folders (`without_memory_paths`). A note
+/// called `shop-release.md`, or one that says "before the release", is no
+/// release; a `git push`, `vercel deploy` or `./release.sh` beside it is
+/// still read as it is.
+fn memory_command(command: &str, home: &str) -> String {
+    let code = |head: &str, body: &[&str]| memory_python(head, body, home).unwrap_or_else(|| body.join("\n"));
+    without_memory_paths(&without_data_and(command, &code), home)
+}
+
+/// A place of Claude's own memory: a memory or notes file (`claude_memory`),
+/// or the folder that holds them. `path` as written, the screen's wrap in it.
+fn memory_place(path: &str, home: &str) -> bool {
+    let p: String = path.chars().filter(|c| !c.is_whitespace()).collect();
+    let p = p.trim_end_matches('/');
+    !p.is_empty() && (claude_memory(p, home) || claude_memory(&format!("{p}/note.md"), home))
+}
+
+/// The quoted strings of shell or python `text`, in order: (from, to: the
+/// byte span with its quotes, its value). A quote left open ends the list.
+fn quoted(text: &str, python: bool) -> Vec<(usize, usize, String)> {
+    let mut out = vec![];
+    let b = text.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'#' && (i == 0 || b[i - 1].is_ascii_whitespace()) {
+            // A comment, to its line end.
+            i = text[i..].find('\n').map_or(b.len(), |n| i + n);
+            continue;
+        }
+        if c == b'\\' {
+            i += 2;
+            continue;
+        }
+        if c != b'"' && c != b'\'' {
+            i += 1;
+            continue;
+        }
+        let triple = python && text[i..].starts_with(if c == b'"' { "\"\"\"" } else { "'''" });
+        let q = if triple { 3 } else { 1 };
+        let mut j = i + q;
+        let end = loop {
+            if j >= b.len() {
+                return out;
+            }
+            if b[j] == b'\\' && (python || c == b'"') {
+                j += 2;
+                continue;
+            }
+            if b[j] == c && (!triple || text[j..].starts_with(&text[i..i + 3])) {
+                break j;
+            }
+            j += 1;
+        };
+        out.push((i, end + q, text[i + q..end].to_string()));
+        i = end + q;
+    }
+    out
+}
+
+/// `command` with each quoted string that names a place of Claude's own
+/// memory (`memory_place`) as `""`: a `$NAME` at its start read from the
+/// one `NAME="…"` the command sets. A name set more than once, or not at
+/// all, is read as written.
+fn without_memory_paths(command: &str, home: &str) -> String {
+    let strings = quoted(command, false);
+    let mut set_to: std::collections::HashMap<String, Vec<String>> = Default::default();
+    for (from, _, value) in &strings {
+        if let Some(head) = command[..*from].strip_suffix('=') {
+            let name: String = head.chars().rev().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect::<Vec<_>>().into_iter().rev().collect();
+            if !name.is_empty() {
+                set_to.entry(name).or_default().push(value.clone());
+            }
+        }
+    }
+    let resolved = |v: &str| -> Option<String> {
+        let Some(rest) = v.strip_prefix('$') else { return Some(v.to_string()) };
+        let (name, tail) = match rest.strip_prefix('{') {
+            Some(r) => r.split_once('}')?,
+            None => rest.split_at(rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(rest.len())),
+        };
+        match set_to.get(name).map(Vec::as_slice) {
+            Some([one]) if !one.contains('$') => Some(format!("{one}{tail}")),
+            _ => None,
+        }
+    };
+    let mut out = String::new();
+    let mut at = 0;
+    for (from, to, value) in &strings {
+        if resolved(value).is_some_and(|p| memory_place(&p, home)) {
+            out.push_str(&command[at..*from]);
+            out.push_str("\"\"");
+            at = *to;
+        }
+    }
+    out.push_str(&command[at..]);
+    out
+}
+
+/// A python heredoc (`python3 - <<'E'`, from its command `head`) that does
+/// nothing but read and write Claude's own memory, with its strings left
+/// out: what it writes there, or looks for. Only one with no `import` (so
+/// no `os`, `subprocess`, network), nothing that runs code from text
+/// (`exec`, `eval`, `compile`, `getattr`, any `__`), no f-string, and whose
+/// every `open(…)` is of a memory file (`memory_place`): named there, or by
+/// a name set once to one. Anything else: None, and it is read as code.
+fn memory_python(head: &str, body: &[&str], home: &str) -> Option<String> {
+    let (first, words) = segment_command(head);
+    let python = first == "python" || first.strip_prefix("python3").is_some_and(|v| v.is_empty() || v.starts_with('.'));
+    if !python || words.get(1) != Some(&"-") {
+        return None;
+    }
+    let text = body.join("\n");
+    let strings = quoted(&text, true);
+    // The code alone, each string a mark (`\u{1}n\u{1}`); a string with a prefix is refused if it is an f-string.
+    let mut code = String::new();
+    let mut at = 0;
+    for (n, (from, to, _)) in strings.iter().enumerate() {
+        let before = &text[at..*from];
+        let prefix: String = before.chars().rev().take_while(|c| c.is_ascii_alphabetic()).collect();
+        if prefix.to_lowercase().contains('f') {
+            return None;
+        }
+        code.push_str(before);
+        code.push_str(&format!("\u{1}{n}\u{1}"));
+        at = *to;
+    }
+    let rest = &text[at..];
+    if rest.contains(['"', '\'']) {
+        return None;
+    }
+    code.push_str(rest);
+    let flat = format!(" {} ", code.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).collect::<Vec<_>>().join(" "));
+    let barred = ["import", "from", "exec", "eval", "compile", "getattr", "setattr", "delattr", "globals", "locals", "vars", "breakpoint", "input"];
+    if code.contains("__") || barred.iter().any(|w| flat.contains(&format!(" {w} "))) {
+        return None;
+    }
+    let literal = |s: &str| -> Option<&str> {
+        let n: usize = s.trim().strip_prefix('\u{1}')?.strip_suffix('\u{1}')?.parse().ok()?;
+        Some(strings[n].2.as_str())
+    };
+    // What a name is set to: its one assignment (`p = "…"`), a string.
+    let set_once = |name: &str| -> Option<&str> {
+        let mut found = vec![];
+        for (k, _) in code.match_indices(name) {
+            let before = code[..k].chars().next_back();
+            let after = &code[k + name.len()..];
+            if before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.') {
+                continue;
+            }
+            let after = after.trim_start();
+            if let Some(v) = after.strip_prefix('=').filter(|v| !v.starts_with('=')) {
+                found.push(v.split(['\n', ';']).next().unwrap_or(""));
+            }
+        }
+        match found.as_slice() {
+            [one] => literal(one),
+            _ => None,
+        }
+    };
+    for (k, _) in code.match_indices("open(") {
+        if code[..k].chars().next_back().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.') {
+            return None;
+        }
+        let arg = code[k + 5..].split([',', ')']).next().unwrap_or("").trim();
+        let path = literal(arg).or_else(|| (!arg.is_empty() && arg.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')).then(|| set_once(arg)).flatten())?;
+        if !claude_memory(&path.chars().filter(|c| !c.is_whitespace()).collect::<String>(), home) {
+            return None;
+        }
+    }
+    let mut out = String::new();
+    let mut at = 0;
+    for (from, to, _) in &strings {
+        out.push_str(&text[at..*from]);
+        out.push_str("\"\"");
+        at = *to;
+    }
+    out.push_str(&text[at..]);
+    Some(out)
 }
 
 /// A menu option that answers more than this once: it turns on auto mode,
@@ -3575,6 +3845,8 @@ pub fn decide_scored(
             None if memory_yes(set).is_some() => (Risk::Low, "it writes Claude's own files".into()),
             None => file_floor(&f, cwd),
         },
+        // A shell command that only writes Claude's own memory (`memory_yes`).
+        None if memory_yes(set).is_some() => (Risk::Low, "it writes Claude's own memory".into()),
         None => {
             let (text, command) = prompt_text(set, false, false);
             floor(hard, &text, command.as_deref(), cwd)
@@ -4759,6 +5031,88 @@ mod tests {
         assert_eq!((memory_yes(&wordy), must_escalate(&wordy)), (Some(0), None));
         // A dialog that isn't a permission prompt never is.
         assert_eq!(memory_yes(&QuestionSet { kind: "claude-ask".into(), ..set.clone() }), None);
+    }
+
+    /// One of the three memory-note prompts below, its screen as `edit` makes it.
+    fn release_note(name: &str, edit: impl Fn(String) -> String) -> QuestionSet {
+        let home = crate::config::home().to_string_lossy().into_owned();
+        let screen = parse_screen(&edit(fixture(&format!("claude-permission-memory-release-{name}.txt")).replace("{home}", &home))).unwrap();
+        build("t12", "shop", false, &screen, None, "", "Get the new search ready for its release")
+    }
+
+    /// How the tower decides `set` when the brain says auto, low, 0.95: (its decision, risk, why).
+    fn scored(set: &QuestionSet) -> (String, crate::scoring::Risk, String) {
+        let said = Said { risk: Some(crate::scoring::Risk::Low), risk_why: "a memory note".into(), confidence: Some(0.95), confidence_why: "the memory-writes behaviour".into() };
+        let (d, _, s) = decide_scored(set, Some("auto"), "routine", "normal", &said, &crate::scoring::Thresholds::default(), &Default::default(), Some("/Users/me/Work/shop"));
+        (d, s.floor, s.floor_why)
+    }
+
+    /// q4ab16a55dac0, q41c30300ad0c, qc2ff3a314632 (2026-12-03/04, their text
+    /// made neutral): a session appending to its memory note `…-release.md`
+    /// in an orca profile's Claude folder went to the user three times as
+    /// "it deploys or releases". The screen wrapped `cat >>` (or `cat`) away
+    /// from its `<<'E'`, so the note was read as code; the line saying what
+    /// the command is for ("…the release memory note") and the note's own
+    /// name were read as words; and a python heredoc's text for MEMORY.md
+    /// too. Each gets the tower's plain yes now, low, without the user.
+    #[test]
+    fn a_memory_note_about_a_release_is_answered_yes_by_the_tower() {
+        for name in ["list", "evening", "state"] {
+            let set = release_note(name, |s| s);
+            assert_eq!(sensitive_targets(&set).len(), 2, "{name}");
+            assert_eq!(memory_yes(&set), Some(0), "{name}: its plain Yes");
+            assert_eq!(must_escalate(&set), None, "{name}");
+            assert_eq!(scored(&set), ("auto".into(), crate::scoring::Risk::Low, "it writes Claude's own memory".into()), "{name}");
+        }
+        // The note's text, its name and the python's strings are what is left out; its commands stay.
+        let set = release_note("list", |s| s);
+        let home = crate::config::home().to_string_lossy().into_owned();
+        let read = memory_command(&shell_command_of(&set, false).unwrap(), &home);
+        assert!(!read.contains("release") && !read.contains("Save the chosen"), "{read}");
+        assert!(read.contains("cat >>") && read.contains("python3 - <<'E'") && read.contains("s=s.replace(a,a+\"\")") && read.contains("open(p,\"\").write(s)"), "{read}");
+        // Outside the memory rule the wrapped note is data too: only its name and its line of purpose are words.
+        assert!(!without_data(&shell_command(&release_note("state", |s| s)).unwrap()).contains("NOT ACCEPTED"));
+    }
+
+    /// The same three prompts with a real command in them: it is read as it is,
+    /// and the prompt is the user's.
+    #[test]
+    fn a_memory_note_beside_a_real_push_deploy_or_release_still_escalates() {
+        let cases: Vec<(&str, QuestionSet)> = vec![
+            ("a push on the line after the note", release_note("evening", |s| s.replace("| cut -c1-150\n", "| cut -c1-150 && git push origin main\n"))),
+            ("a deploy on the wrapped cat's line", release_note("state", |s| s.replace("shop-release.md\"; cat\n", "shop-release.md\"; vercel deploy --prod; cat\n"))),
+            ("a release script after it", release_note("state", |s| s.replace(" │ echo ok\n", " │ echo ok && ./scripts/release.sh\n"))),
+            ("a python heredoc that runs a deploy", release_note("list", |s| s.replace(" │ assert s.count(a)==1\n", " │ import subprocess; subprocess.run([\"vercel\", \"deploy\", \"--prod\"])\n │ assert s.count(a)==1\n"))),
+            ("a python heredoc that writes outside memory", release_note("list", |s| s.replace("open(p,'w').write(s)", "open('deploy.yml','w').write(s)"))),
+            ("a python f-string", release_note("list", |s| s.replace("print('index updated')", "print(f'{a} release')"))),
+        ];
+        for (what, set) in cases {
+            assert_eq!(memory_yes(&set), None, "{what}");
+            assert!(must_escalate(&set).is_some(), "{what}");
+            let (d, risk, _) = scored(&set);
+            assert_eq!((d.as_str(), risk), ("escalate", crate::scoring::Risk::High), "{what}");
+        }
+        let push = release_note("evening", |s| s.replace("| cut -c1-150\n", "| cut -c1-150 && git push origin main\n"));
+        assert!(pushes_or_merges(&without_data(&shell_command(&push).unwrap())));
+    }
+
+    /// A heredoc's command is read across the screen's wrap only where the
+    /// wrap is plain (a redirection, a quote left open): a line that ends a
+    /// command is never joined to the next one's.
+    #[test]
+    fn a_heredoc_is_read_across_a_wrap_only_where_it_plainly_is_one() {
+        let data = ["cat >>\n\"$M/note.md\" <<'E'\ndeploy to production\nE", "M=\"/x\"; cat\n>> \"$M\" <<'EOF'\ngit push origin main\nEOF", "tee -a \"/a/long\npath/note.md\" <<'E'\nrelease it\nE"];
+        for c in data {
+            assert!(!without_data(c).contains("deploy") && !without_data(c).contains("push") && !without_data(c).contains("release"), "{c}");
+        }
+        let code = [
+            "cat notes.md\npython3 - <<'E'\nprint('deploy')\nE",
+            "python3 - >>\n\"$M/log\" <<'E'\nprint('deploy')\nE",
+            "cat a.md # it's mine\npython3 - <<'E'\nprint('deploy')\nE",
+        ];
+        for c in code {
+            assert!(without_data(c).contains("print('deploy')"), "{c}");
+        }
     }
 
     #[test]
