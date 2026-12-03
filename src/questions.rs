@@ -2253,7 +2253,8 @@ fn shell_command_of(set: &QuestionSet, described: bool) -> Option<String> {
     let title = set.title.strip_prefix("Allow Bash:").or_else(|| set.title.strip_prefix("Run ")).map(|c| c.trim().trim_end_matches('?').to_string());
     let mut lines: Vec<String> = title.into_iter().collect();
     let guttered = |l: &str| l.trim_start().starts_with('│');
-    let gutter = set.detail.lines().any(guttered);
+    // Only the command's lines say whether it is drawn in the gutter: not Claude Code's reason under it.
+    let gutter = set.detail.lines().take_while(|l| !ungutter(l).starts_with(SENSITIVE) && !claude_notice(l)).any(guttered);
     let mut in_gutter = false;
     for raw in set.detail.lines() {
         let l = ungutter(raw);
@@ -2268,7 +2269,11 @@ fn shell_command_of(set: &QuestionSet, described: bool) -> Option<String> {
             lines.push(l.strip_prefix("$ ").unwrap_or(l).to_string());
         }
     }
-    Some(lines.join("\n"))
+    let command = lines.join("\n");
+    if !described && command.trim().is_empty() {
+        return shell_command_of(set, true);
+    }
+    Some(command)
 }
 
 /// Claude Code's own words in a permission prompt: its warnings about the
@@ -2489,12 +2494,12 @@ fn quote_left_open(line: &str) -> bool {
 /// A heredoc fed to anything else (`python3 -`, `bash`, a script) is code,
 /// and stays; one whose end isn't shown stays too.
 pub fn without_data(command: &str) -> String {
-    without_data_and(command, &|_, body| body.join("\n"))
+    without_data_and(command, &|_, _, body| body.join("\n"))
 }
 
 /// `without_data`, each heredoc of code read as `code` gives it (from its
-/// command up to the `<<`, and its lines).
-fn without_data_and(command: &str, code: &dyn Fn(&str, &[&str]) -> String) -> String {
+/// command up to the `<<`, what follows its end word on that line, and its lines).
+fn without_data_and(command: &str, code: &dyn Fn(&str, &str, &[&str]) -> String) -> String {
     let lines: Vec<&str> = command.lines().collect();
     let mut kept: Vec<String> = vec![];
     let mut i = 0;
@@ -2502,8 +2507,8 @@ fn without_data_and(command: &str, code: &dyn Fn(&str, &[&str]) -> String) -> St
         let (n, line) = (i, lines[i]);
         kept.push(line.to_string());
         i += 1;
-        // Each heredoc this line opens, in order: (its end word, its command, whether it is data).
-        let mut opens: Vec<(String, String, bool)> = vec![];
+        // Each heredoc this line opens, in order: (its end word, its command, the line after it, whether it is data).
+        let mut opens: Vec<(String, String, String, bool)> = vec![];
         let mut from = 0;
         while let Some(k) = line[from..].find("<<").map(|k| from + k) {
             let rest = line[k + 2..].trim_start_matches('-').trim_start();
@@ -2514,15 +2519,16 @@ fn without_data_and(command: &str, code: &dyn Fn(&str, &[&str]) -> String) -> St
             let tag: String = rest.trim_start_matches(['\'', '"']).chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
             if !tag.is_empty() {
                 let head = heredoc_head(&lines, n, k);
+                let after = rest.trim_start_matches(['\'', '"'])[tag.len()..].trim_start_matches(['\'', '"']).to_string();
                 let data = feeds_data(&head);
-                opens.push((tag, head, data));
+                opens.push((tag, head, after, data));
             }
             from = k + 2;
         }
-        for (tag, head, data) in opens {
+        for (tag, head, after, data) in opens {
             let Some(end) = lines[i..].iter().position(|l| l.trim() == tag).map(|n| i + n) else { break };
             if !data && end > i {
-                kept.push(code(&head, &lines[i..end]));
+                kept.push(code(&head, &after, &lines[i..end]));
             }
             kept.push(lines[end].to_string());
             i = end + 1;
@@ -3534,7 +3540,7 @@ pub fn memory_yes(set: &QuestionSet) -> Option<usize> {
 /// release; a `git push`, `vercel deploy` or `./release.sh` beside it is
 /// still read as it is.
 fn memory_command(command: &str, home: &str) -> String {
-    let code = |head: &str, body: &[&str]| memory_python(head, body, home).unwrap_or_else(|| body.join("\n"));
+    let code = |head: &str, after: &str, body: &[&str]| memory_python(head, after, body, home).unwrap_or_else(|| body.join("\n"));
     without_memory_paths(&without_data_and(command, &code), home)
 }
 
@@ -3595,14 +3601,17 @@ fn quoted(text: &str, python: bool) -> Vec<(usize, usize, String)> {
 /// all, is read as written.
 fn without_memory_paths(command: &str, home: &str) -> String {
     let strings = quoted(command, false);
-    let mut set_to: std::collections::HashMap<String, Vec<String>> = Default::default();
-    for (from, _, value) in &strings {
-        if let Some(head) = command[..*from].strip_suffix('=') {
-            let name: String = head.chars().rev().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect::<Vec<_>>().into_iter().rev().collect();
-            if !name.is_empty() {
-                set_to.entry(name).or_default().push(value.clone());
-            }
+    // Every `NAME=` in it, quoted or not (`None`: a value not in quotes).
+    let mut set_to: std::collections::HashMap<String, Vec<Option<String>>> = Default::default();
+    for (k, _) in command.match_indices('=') {
+        let head = &command[..k];
+        let name: String = head.chars().rev().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect::<Vec<_>>().into_iter().rev().collect();
+        let before = head[..head.len() - name.len()].chars().next_back();
+        if name.is_empty() || name.starts_with(|c: char| c.is_ascii_digit()) || before.is_some_and(|c| !(c.is_whitespace() || ";&|(".contains(c))) || command[k + 1..].starts_with('=') {
+            continue;
         }
+        let value = strings.iter().find(|(from, _, _)| *from == k + 1).map(|(_, _, v)| v.clone());
+        set_to.entry(name).or_default().push(value);
     }
     let resolved = |v: &str| -> Option<String> {
         let Some(rest) = v.strip_prefix('$') else { return Some(v.to_string()) };
@@ -3611,14 +3620,16 @@ fn without_memory_paths(command: &str, home: &str) -> String {
             None => rest.split_at(rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(rest.len())),
         };
         match set_to.get(name).map(Vec::as_slice) {
-            Some([one]) if !one.contains('$') => Some(format!("{one}{tail}")),
+            Some([Some(one)]) if !one.contains('$') => Some(format!("{one}{tail}")),
             _ => None,
         }
     };
+    // A path, nothing that runs: no `;`, `&`, `|`, `<`, `>`, backtick or `$(` in it.
+    let plain = |p: &str| !p.contains([';', '&', '|', '<', '>', '`']) && !p.contains("$(");
     let mut out = String::new();
     let mut at = 0;
     for (from, to, value) in &strings {
-        if resolved(value).is_some_and(|p| memory_place(&p, home)) {
+        if resolved(value).is_some_and(|p| plain(&p) && memory_place(&p, home)) {
             out.push_str(&command[at..*from]);
             out.push_str("\"\"");
             at = *to;
@@ -3634,11 +3645,13 @@ fn without_memory_paths(command: &str, home: &str) -> String {
 /// no `os`, `subprocess`, network), nothing that runs code from text
 /// (`exec`, `eval`, `compile`, `getattr`, any `__`), no f-string, and whose
 /// every `open(…)` is of a memory file (`memory_place`): named there, or by
-/// a name set once to one. Anything else: None, and it is read as code.
-fn memory_python(head: &str, body: &[&str], home: &str) -> Option<String> {
+/// a name set once to one, by `=` and nothing else (no loop, `with … as`,
+/// `def`, `lambda`, `:=`, `+=`); nor one whose output goes on (`<<'E' | sh`:
+/// nothing may follow its end word). Anything else: None, and it is read as code.
+fn memory_python(head: &str, after: &str, body: &[&str], home: &str) -> Option<String> {
     let (first, words) = segment_command(head);
     let python = first == "python" || first.strip_prefix("python3").is_some_and(|v| v.is_empty() || v.starts_with('.'));
-    if !python || words.get(1) != Some(&"-") {
+    if !python || words.get(1) != Some(&"-") || !after.trim().is_empty() {
         return None;
     }
     let text = body.join("\n");
@@ -3662,10 +3675,23 @@ fn memory_python(head: &str, body: &[&str], home: &str) -> Option<String> {
     }
     code.push_str(rest);
     let flat = format!(" {} ", code.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).collect::<Vec<_>>().join(" "));
-    let barred = ["import", "from", "exec", "eval", "compile", "getattr", "setattr", "delattr", "globals", "locals", "vars", "breakpoint", "input"];
-    if code.contains("__") || barred.iter().any(|w| flat.contains(&format!(" {w} "))) {
+    let barred = [
+        "import", "from", "exec", "eval", "compile", "getattr", "setattr", "delattr", "globals", "locals", "vars", "breakpoint", "input", "def", "lambda", "class",
+        "global", "nonlocal", "for", "while", "with", "as", "del",
+    ];
+    if code.contains("__") || code.contains(":=") || barred.iter().any(|w| flat.contains(&format!(" {w} "))) {
         return None;
     }
+    // A name for what is opened, or `open` itself, bound by anything but one plain `=` (`p+=…`) is refused below.
+    let rebinds = |name: &str| {
+        code.match_indices(name).any(|(k, _)| {
+            let before = code[..k].chars().next_back();
+            let after = code[k + name.len()..].trim_start();
+            !before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+                && !code[k + name.len()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                && ["+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "@=", "<<=", ">>=", "//=", "**="].iter().any(|op| after.starts_with(op))
+        })
+    };
     let literal = |s: &str| -> Option<&str> {
         let n: usize = s.trim().strip_prefix('\u{1}')?.strip_suffix('\u{1}')?.parse().ok()?;
         Some(strings[n].2.as_str())
@@ -3689,12 +3715,22 @@ fn memory_python(head: &str, body: &[&str], home: &str) -> Option<String> {
             _ => None,
         }
     };
-    for (k, _) in code.match_indices("open(") {
-        if code[..k].chars().next_back().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.') {
+    // Every `open` is a call, there and then: never `w=open`, nor `open (`.
+    for (k, _) in code.match_indices("open") {
+        let before = code[..k].chars().next_back();
+        let next = code[k + 4..].chars().next();
+        if before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') || next.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
+            continue;
+        }
+        if before == Some('.') || next != Some('(') {
             return None;
         }
         let arg = code[k + 5..].split([',', ')']).next().unwrap_or("").trim();
-        let path = literal(arg).or_else(|| (!arg.is_empty() && arg.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')).then(|| set_once(arg)).flatten())?;
+        let name = (!arg.is_empty() && arg.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')).then_some(arg);
+        if name.is_some_and(rebinds) {
+            return None;
+        }
+        let path = literal(arg).or_else(|| name.and_then(set_once))?;
         if !claude_memory(&path.chars().filter(|c| !c.is_whitespace()).collect::<String>(), home) {
             return None;
         }
@@ -5085,6 +5121,19 @@ mod tests {
             ("a python heredoc that runs a deploy", release_note("list", |s| s.replace(" │ assert s.count(a)==1\n", " │ import subprocess; subprocess.run([\"vercel\", \"deploy\", \"--prod\"])\n │ assert s.count(a)==1\n"))),
             ("a python heredoc that writes outside memory", release_note("list", |s| s.replace("open(p,'w').write(s)", "open('deploy.yml','w').write(s)"))),
             ("a python f-string", release_note("list", |s| s.replace("print('index updated')", "print(f'{a} release')"))),
+            // What the reading must not let through, though it looks like the note.
+            ("a command drawn out of the gutter", release_note("evening", |s| {
+                let s = s.replace("| cut -c1-150\n", "| cut -c1-150 && git push origin main\n");
+                let (top, rest) = s.split_once(" │ Claude requested").unwrap();
+                format!("{} │ Claude requested{rest}", top.replace(" │ ", " ").replace(" │\n", " \n"))
+            })),
+            ("open called with a space", release_note("list", |s| s.replace("open(p,'w').write(s)", "open ('deploy.yml','w').write(s)"))),
+            ("open under another name", release_note("list", |s| s.replace("open(p,'w').write(s)", "w=open; w('deploy.yml','w').write(s)"))),
+            ("the opened name changed again", release_note("list", |s| s.replace("open(p,'w').write(s)", "p+='.d/../../deploy.yml'; open(p,'w').write(s)"))),
+            ("the opened name set by a loop", release_note("list", |s| s.replace("open(p,'w').write(s)", "for p in ['deploy.yml']: open(p,'w').write(s)"))),
+            ("python's output run by a shell", release_note("list", |s| s.replace(" │ python3 - <<'E'\n", " │ python3 - <<'E' | sh\n"))),
+            ("a memory path with a command in it", release_note("evening", |s| s.replace("tail -3 \"$M/shop-release.md\"", "tail -3 \"$M/shop-release.md;vercel deploy\""))),
+            ("the memory folder's name set twice", release_note("evening", |s| s.replace(" │ tail -3 ", " │ M=/tmp; tail -3 "))),
         ];
         for (what, set) in cases {
             assert_eq!(memory_yes(&set), None, "{what}");
