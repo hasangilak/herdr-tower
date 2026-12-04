@@ -1315,7 +1315,14 @@ pub fn published_in(p: &Path, w: &mut dyn World, id: &str, url: &str, now: u64) 
                 false
             };
             return Ok(json!({ "id": f.id, "state": f.state, "queued": true, "place": place, "why": why, "url": f.url, "finder_told": told,
-                "next": format!("Waiting in line for a space, number {place} ({why}). Its space opens by itself when there is room, with the same goal, worktree and write-up, and the session that found it was told to carry on. Don't publish it again or launch it yourself, and say nothing about it.") }));
+                "next": format!(
+                    "Waiting in line for a space, number {place} ({why}). Its space opens by itself when there is room, with the same goal, worktree and write-up{}. Don't publish it again or launch it yourself, and say nothing about it.",
+                    match (joined, told) {
+                        (true, true) => ", and the session that found it was told to carry on",
+                        (true, false) => "; the session that found it couldn't be told: tell it to note it and carry on",
+                        (false, _) => "",
+                    }
+                ) }));
         }
     };
     let r = open_claimed(p, w, &f, now);
