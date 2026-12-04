@@ -80,7 +80,7 @@ fn bug_cap_line(cap: u64) -> String {
 fn bug_sessions_line(n: u64) -> String {
     match n {
         0 => "No bug space waits for the number of live sessions.".to_string(),
-        n => format!("And none opens while {n} or more Claude sessions are live on this Mac, the towers’ own included."),
+        n => format!("None opens while {n} or more Claude sessions are live on this Mac, the towers’ own included."),
     }
 }
 
@@ -517,6 +517,7 @@ impl Panel {
         let mut bug_items = vec![
             at_once.into_any_element(),
             para(bug_cap_line(cap_now)),
+            para("Also wait while this many Claude sessions are live:"),
             live.into_any_element(),
             para(bug_sessions_line(sessions_now)),
         ];

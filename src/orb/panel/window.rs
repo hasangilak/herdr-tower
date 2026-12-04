@@ -738,6 +738,12 @@ impl Panel {
 // ---------------------------------------------------------------------------
 // Drawing it.
 
+/// `text` with its first letter a capital.
+fn capitalized(text: &str) -> String {
+    let mut c = text.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+}
+
 /// The sidebar's open spaces in a lasting order: those it listed before
 /// (`kept`) where they were, those gone left out, new ones (as `now` lists
 /// them) after.
@@ -1104,7 +1110,7 @@ impl Panel {
                     .hover(|s| s.bg(rgba(SOFT)))
                     .text_size(px(13.0))
                     .text_color(g.faint)
-                    .child(div().flex_1().min_w_0().truncate().child(format!("{n} bug{} waiting for a space", if n == 1 { "" } else { "s" })))
+                    .child(div().flex_1().min_w_0().truncate().child(format!("{n} bug{} in line for a space", if n == 1 { "" } else { "s" })))
                     .on_click(cx.listener(|this, _, _, cx| this.nav_to(Scope::All, cx))),
             );
         }
@@ -1318,13 +1324,13 @@ impl Panel {
             rows.push(lrow(number, title, None, under).id(SharedString::from(format!("line-{id}"))).into_any_element());
         }
         let why = match &line.full {
-            Some(why) => format!("Each opens by itself when a bug space closes, goes quiet or ready ({why})."),
-            None => "The first opens at the tower’s next look.".to_string(),
+            Some(why) => format!("{}. Each opens by itself, first first, when a bug space closes, goes quiet or ready.", capitalized(why)),
+            None => format!("{}: the first opens at the tower’s next look.", line.room()),
         };
         Some(
             v_flex()
                 .gap(px(8.0))
-                .child(bay_label(&format!("Waiting for a bug space · {} · {}", line.queued.len(), line.room())))
+                .child(bay_label(&format!("Waiting for a bug space · {}", line.queued.len())))
                 .child(div().px(px(4.0)).text_size(px(12.0)).line_height(px(16.0)).text_color(g.faint).child(why))
                 .child(v_flex().gap(px(2.0)).children(rows))
                 .into_any_element(),
