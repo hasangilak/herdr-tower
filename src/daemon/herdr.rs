@@ -297,6 +297,22 @@ mod tests {
         }
         assert_eq!(decisions.list(None, false)["count"], 0, "not raised again in the same hang");
 
+        // Put on hold: still one card, kept on hold while Herdr stays hung, stopped when it answers.
+        check(&mut w, &mut id, &decisions, || Probe::Answers, || None);
+        for _ in 0..3 {
+            check(&mut w, &mut id, &decisions, fails, || Some(828));
+        }
+        let held = id.clone().expect("raised after Herdr answered once");
+        decisions.hold(&held, "", "user").unwrap();
+        for _ in 0..3 {
+            check(&mut w, &mut id, &decisions, fails, || Some(828));
+        }
+        assert_eq!(id.as_deref(), Some(held.as_str()));
+        let d = decisions.get(&held).unwrap();
+        assert!(d.held() && d.closed_ms.is_none(), "{d:?}");
+        check(&mut w, &mut id, &decisions, || Probe::Answers, || None);
+        assert!(decisions.get(&held).unwrap().closed_ms.is_some());
+
         // A card left open by a daemon before this one: the new one's first check that answers stops it.
         let (mut old, mut old_id) = (Watch::default(), None);
         for _ in 0..3 {
