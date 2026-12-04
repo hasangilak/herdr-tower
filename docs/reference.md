@@ -685,7 +685,8 @@ not quiet, ready, closed or archived, and those opening. With
 `[findings] max_open_sessions` set (0, off, by default), none opens either
 while that many Claude Code and Codex sessions are live on the Mac, the
 towers' own included. A finding published while they are full doesn't
-open its space: it waits in line (`queued` in `findings.json`, kept across
+open its space, nor does one published while others wait (first come,
+first opened): it waits in line (`queued` in `findings.json`, kept across
 restarts with everything its space needs: its id, title, write-up file,
 Artifact link, repo, places, repro, evidence, the space it was found in and
 its finder), with no space and no tower of its own. Its finder is still
@@ -695,7 +696,9 @@ archived (or the cap is raised), the daemon opens the first in line, once
 there has been room for 40 s, one a look: the same goal, worktree and
 handoff as `published`, its session given the write-up and the link, its
 finder and whoever found it again told where it went, the user told once.
-A space that doesn't open puts its finding back in line, last, with why.
+A space that doesn't open is closed (a space with no session would hold a
+slot) and puts its finding back in line, last, with why; after three such
+tries it waits for the user (`bump`), and the others go ahead of it.
 
 ```
 tower finding queue          # or `tower findings`: the room, and what waits, numbered

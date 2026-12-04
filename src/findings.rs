@@ -1280,6 +1280,11 @@ impl World for Live {
         let space = r["space"].as_str().unwrap_or("").to_string();
         let opened = r["sessions"].as_array().is_some_and(|a| a.iter().any(|s| s["error"].is_null()));
         if space.is_empty() || !opened {
+            // A space with no session in it would hold a slot of the line as
+            // a bug space at work, and its next try would make another: closed.
+            if !space.is_empty() {
+                let _ = crate::missions::close_named(&space, true, false);
+            }
             bail!("its space didn't open: {}", r);
         }
         // As a fork of the space it was found in would be: right after it, linked to it.
