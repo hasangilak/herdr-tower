@@ -11,6 +11,7 @@ pub mod decisions;
 mod desk;
 pub mod failover;
 pub mod goals;
+pub mod herdr;
 pub mod hotkey;
 pub mod introduce;
 pub mod lan;
@@ -339,6 +340,8 @@ pub fn run() -> Result<()> {
     missions.start();
     // What a restart of the Mac or Herdr closes, kept with the missions' looks and offered back.
     reopen::Reopen::open(decisions.clone()).start();
+    // Herdr's window, checked every minute: hung while Herdr runs, the user is told on one card.
+    herdr::start(decisions.clone());
     // A session or a tower at its Claude account's usage limit, moved to the next account with usage.
     let failover = failover::Failover::open(decisions.clone(), sendq.clone());
     failover.start();

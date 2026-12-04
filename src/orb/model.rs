@@ -330,9 +330,11 @@ impl Decision {
         (!matches!(self.kind, Kind::Merge | Kind::Failed | Kind::Blocked) && why != crate::questions::WAITS && why.chars().count() > 24).then(|| why.to_string())
     }
 
-    /// `3 sessions wait`, `1 session waits`, `Nothing is blocked`.
+    /// `3 sessions wait`, `1 session waits`, `Nothing is blocked`; Herdr
+    /// not answering blocks the tower itself.
     pub fn stake(&self) -> String {
         match (self.kind, self.waiting) {
+            (_, 0) if self.why == crate::decisions::HERDR_WHY => "The tower can't reach Herdr".into(),
             (_, 0) => "Nothing is blocked".into(),
             (Kind::Failed, 1) => "1 session stopped".into(),
             (Kind::Failed, n) => format!("{n} sessions stopped"),
@@ -1780,6 +1782,9 @@ mod tests {
         assert_eq!((d.stake(), d.waited(now)), ("Nothing is blocked".to_string(), "3 h".to_string()));
         let failed = Decision { kind: Kind::Failed, ..decision("a", "s", 1, 0) };
         assert_eq!(failed.stake(), "1 session stopped");
+        // Herdr not answering: no session waits, the tower itself is stuck.
+        let herdr = Decision { why: crate::decisions::HERDR_WHY.into(), ..decision("a", "s", 0, 0) };
+        assert_eq!(herdr.stake(), "The tower can't reach Herdr");
     }
 
     #[test]

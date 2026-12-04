@@ -17,7 +17,7 @@ const OLD_KEYS: &[(&str, &str)] =
     &[("cmd-shift-k", "mod.open:tower"), ("cmd-shift-space", "tower.talk"), ("cmd-shift-escape", "tower.hush")];
 
 /// Herdr's settings folder.
-fn herdr_app_dir() -> PathBuf {
+pub fn herdr_app_dir() -> PathBuf {
     std::env::var_os("HERDR_APP_HOME").map(PathBuf::from).unwrap_or_else(|| config::home().join(".config/herdr-app"))
 }
 
