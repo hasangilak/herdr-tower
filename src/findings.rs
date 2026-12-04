@@ -225,18 +225,22 @@ fn same_file(a: &str, b: &str) -> bool {
 }
 
 /// The names in code a text gives: `pickProfileFields`, `marketing_email_opt_in`,
-/// `RegisterForm`, `lib/functions/user.js`. Plain words aren't.
+/// `RegisterForm`, `lib/functions/user.js`, `@sentry/nextjs`. Plain words
+/// aren't, and nor is a folder (`src/core/agent-harness`): every file of
+/// that part of a repo is in it, whatever its bug. A path is read whole,
+/// hyphens too: `agent-harness/item-filter-tool.ts` gives no `src/core/agent`.
 fn code_names(text: &str) -> BTreeSet<String> {
-    text.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.' || c == '/'))
-        .map(|w| w.trim_matches(|c: char| c == '.' || c == '/'))
+    text.split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '.' | '/' | '-' | '@')))
+        .map(|w| w.trim_matches(|c: char| matches!(c, '.' | '/' | '-')))
         .filter(|w| w.chars().count() >= 4 && w.chars().any(|c| c.is_alphabetic()))
         .filter(|w| {
             let camel = w.chars().zip(w.chars().skip(1)).any(|(x, y)| x.is_lowercase() && y.is_uppercase());
             let snake = w.contains('_') && !w.starts_with('_');
-            let path = w.contains('/') || w.rsplit_once('.').is_some_and(|(a, ext)| !a.is_empty() && (1..=4).contains(&ext.len()) && ext.chars().all(|c| c.is_ascii_alphabetic()));
-            camel || snake || path
+            let file = w.rsplit('/').next().unwrap_or(w).rsplit_once('.').is_some_and(|(a, ext)| !a.is_empty() && (1..=4).contains(&ext.len()) && ext.chars().all(|c| c.is_ascii_alphabetic()));
+            let package = w.starts_with('@') && w.matches('/').count() == 1;
+            camel || snake || file || package
         })
-        .map(|w| w.to_lowercase())
+        .map(|w| w.trim_start_matches('@').to_lowercase())
         .collect()
 }
 
@@ -1305,5 +1309,81 @@ mod tests {
         assert!(told_finder(&f, false).contains("carry on with your own goal") && told_finder(&f, false).contains("\"fix-video\""));
         let line = told_user(&f);
         assert!(line.contains("\"fix-video\"") && line.contains("https://claude.ai/artifact/x") && !line.contains('\n'), "{line}");
+    }
+
+    /// f102 and the bug folded into it (f130): the same tool in their
+    /// accounts and files under one folder, nothing else. Neutral copies.
+    fn naming_bug() -> Report {
+        rep(
+            "Harness scenario changes/04-find-items fails on dev: AI's item_filter answer doesn't name the item it found",
+            "The harness scenario changes/04-find-items fails on dev. AI filters correctly (1 found) but answers 'One draft item matches … The list below shows it' without naming the item, and the scenario wants '[test] Harness item' in the reply. The meta loop passes the same task, so its grader and the scenario disagree.",
+            "/w/shop-api",
+            &["scripts/harness/scenarios/changes/04-find-items.yaml", "src/core/agent-harness/item-filter-tool.ts (the item_filter answer, results under the answer)"],
+        )
+    }
+
+    fn wrong_tool_bug() -> Report {
+        rep(
+            "AI answers an item ID lookup on /items with item_find instead of item_filter, so the dashboard draws no row",
+            "On an items list question on /items, AI still sometimes answers with item_find alone instead of item_filter, so the dashboard draws no row. item_find is offered on every chat turn through the reads bundle (READ_TOOL_NAMES), beside item_filter. Over 30 days of item-request:items questions without the catalogue's filter beside it, 11 of 291 called item_find alone: 10 ID lookups on /items, where item-filter.by-id asks for item_filter id EQ, and 'What stage is this item in?'. A deterministic fix would withhold item_find on a turn with item-filter + list-results that asks for items with nothing attached (new state, bundle split), keeping it for change turns and attached items ('Is this item on the X shop?' uses it daily). Found while fixing PR #52.",
+            "/w/shop-api",
+            &["src/core/agent-harness/instructions/info-chat.ts:260", "src/core/agent-harness/agent-harness.service.ts:3009"],
+        )
+    }
+
+    #[test]
+    fn bugs_that_share_a_tool_and_a_folder_are_two_findings() {
+        let (f102, f130) = (naming_bug(), wrong_tool_bug());
+        // What once folded them: no file in common, a title a quarter alike
+        // (answer, filter, item, AI), and two "names in code": item_filter and
+        // the folder fragment src/core/agent, cut from agent-harness at its hyphen.
+        assert_eq!(compare_spots(&f102, &f130), Spots::Elsewhere);
+        assert!(overlap(&words(&f102.title), &words(&f130.title)) >= 0.25);
+        let names = |r: &Report| code_names(&format!("{} {} {}", r.title, r.what, r.places.join(" ")));
+        assert_eq!(names(&f102).intersection(&names(&f130)).collect::<Vec<_>>(), ["item_filter"]);
+        assert!(!same_bug(&f102, &f130) && !same_bug(&f130, &f102));
+
+        // Filed one after the other, each is its own finding.
+        let mut b = Book { next: 102, ..Default::default() };
+        let Filed::New(first) = file(&mut b, f102.clone(), 1) else { panic!("new") };
+        let mut other = f130.clone();
+        other.space = "bug-items".into();
+        let Filed::New(second) = file(&mut b, other, 2) else { panic!("f130 folded into {}", first.id) };
+        assert_ne!(first.id, second.id);
+
+        // The wrong-tool bug filed again by hand, worded anew (it names f102
+        // to say it isn't that one): the same bug, folded.
+        let mut again = rep(
+            "AI picks the item_find tool instead of item_filter for item ID lookups on /items (reads bundle items both), so no row is drawn",
+            "Not the changes/04 naming bug (f102): there item_filter is called but its answer doesn't name the item. Here item_filter is never called. item_find is offered on every chat turn through the reads bundle (READ_TOOL_NAMES) beside item_filter, and AI sometimes calls item_find alone on an items list question, so the dashboard draws no row. Over 30 days, 11 of 291 item-request:items questions without the catalogue filter beside it called item_find alone: 10 ID lookups on /items (where item-filter.by-id asks for item_filter id EQ) and 'What stage is this item in?'.",
+            "/w/shop-api",
+            &["src/core/agent-harness/instructions/info-chat.ts:260", "src/core/agent-harness/agent-harness.service.ts:3009"],
+        );
+        again.space = "bug-tools".into();
+        assert!(same_bug(&f130, &again) && !same_bug(&f102, &again));
+        match file(&mut b, again, 3) {
+            Filed::Again(f) => assert_eq!(f.id, second.id),
+            Filed::New(f) => panic!("a true repeat filed new as {}", f.id),
+        }
+        // And the naming bug found again by another session, in its file: folded.
+        let mut naming = rep(
+            "changes/04-find-items still fails: the item_filter reply names no item",
+            "Scenario changes/04-find-items fails on dev: the item_filter answer says one item matches but never names '[test] Harness item', which the scenario asks for.",
+            "/w/shop-api",
+            &["src/core/agent-harness/item-filter-tool.ts"],
+        );
+        naming.space = "bug-scenarios".into();
+        match file(&mut b, naming, 4) {
+            Filed::Again(f) => assert_eq!(f.id, first.id),
+            Filed::New(f) => panic!("a true repeat filed new as {}", f.id),
+        }
+        assert_eq!(b.findings.len(), 2);
+    }
+
+    #[test]
+    fn a_folder_is_no_name_in_code_but_a_file_or_package_is() {
+        let n = code_names("see src/core/agent-harness/item-filter-tool.ts, the src/core/agent-harness folder, @sentry/nextjs and tsc --noEmit");
+        assert!(n.contains("src/core/agent-harness/item-filter-tool.ts") && n.contains("sentry/nextjs") && n.contains("noemit"), "{n:?}");
+        assert!(!n.contains("src/core/agent-harness") && !n.contains("src/core/agent") && !n.contains("harness/item"), "{n:?}");
     }
 }
