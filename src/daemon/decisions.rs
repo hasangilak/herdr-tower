@@ -1066,6 +1066,10 @@ impl Decisions {
                 let state = self.get(id).map(|d| d.state).unwrap_or(State::Open);
                 Ok(json!({ "ok": true, "id": id, "state": state.word(), "note": text, "prs": prs, "to": reached, "sent": sent, "errors": errors }))
             }
+            Act::Noted { label } => {
+                self.answered(id, &label);
+                Ok(json!({ "ok": true, "id": id, "state": "answered", "answer": label }))
+            }
             Act::Accounts { wait, label } => {
                 self.answered(id, &label);
                 let done = match (with.accounts)(wait) {
@@ -1152,7 +1156,26 @@ impl Decisions {
     /// it should stand now (None: nothing waits, an open one stops). Its id,
     /// and whether the user is told now (the first time, as a raise is).
     pub fn offer_accounts(&self, card: Option<crate::failover::Card>) -> Option<(String, bool)> {
-        let had = lock(&self.book).open.iter().find(|d| d.key == decisions::ACCOUNTS_KEY).map(|d| (d.title.clone(), d.detail.clone(), d.options.clone()));
+        self.offer_own(decisions::ACCOUNTS_KEY, card, "accounts", "every Claude account is out of usage", |b, c, now| b.accounts_out(c, now))
+    }
+
+    /// The card saying Herdr's window isn't answering though Herdr runs
+    /// (`super::herdr`), as it should stand now (None: an open one stops).
+    /// Its id, and whether the user is told now (the first time).
+    pub fn offer_herdr(&self, card: Option<crate::failover::Card>) -> Option<(String, bool)> {
+        self.offer_own(decisions::HERDR_KEY, card, "herdr", "Herdr's window isn't answering", |b, c, now| b.herdr_hung(c, now))
+    }
+
+    /// A card of the tower's own (`key`), changed only when its words or options did.
+    fn offer_own(
+        &self,
+        key: &str,
+        card: Option<crate::failover::Card>,
+        kind: &str,
+        what: &str,
+        put: impl FnOnce(&mut decisions::Book, Option<crate::failover::Card>, u64) -> Option<Raised>,
+    ) -> Option<(String, bool)> {
+        let had = lock(&self.book).open.iter().find(|d| d.key == key).map(|d| (d.title.clone(), d.detail.clone(), d.options.clone()));
         let same = match (&had, &card) {
             (None, None) => return None,
             (Some((title, detail, options)), Some(c)) => {
@@ -1161,13 +1184,13 @@ impl Decisions {
             _ => false,
         };
         let raised = if same {
-            lock(&self.book).open.iter().find(|d| d.key == decisions::ACCOUNTS_KEY).map(|d| Raised { id: d.id.clone(), fresh: false, folded: false, count: d.count, waiting: 0 })
+            lock(&self.book).open.iter().find(|d| d.key == key).map(|d| Raised { id: d.id.clone(), fresh: false, folded: false, count: d.count, waiting: 0 })
         } else {
-            self.change(|b, now| b.accounts_out(card, now))
+            self.change(|b, now| put(b, card, now))
         };
         let raised = raised?;
         if raised.fresh {
-            eprintln!("[decisions] {} (accounts) for the user: every Claude account is out of usage", raised.id);
+            eprintln!("[decisions] {} ({kind}) for the user: {what}", raised.id);
         }
         let told = raised.fresh && self.tells(std::slice::from_ref(&raised.id), true);
         Some((raised.id, told))
