@@ -679,6 +679,38 @@ placed right after it in Herdr's list, and linked to it: its mission keeps
 Herdr has no fork of a space; this is the closest it allows. A finding from
 a muted space isn't said.
 
+**Bug spaces wait in line.** At most `[findings] max_open_spaces` (4 by
+default; 0: no cap) bug spaces work at once: those whose space is open,
+not quiet, ready, closed or archived, and those opening. With
+`[findings] max_open_sessions` set (0, off, by default), none opens either
+while that many Claude Code and Codex sessions are live on the Mac, the
+towers' own included. A finding published while they are full doesn't
+open its space: it waits in line (`queued` in `findings.json`, kept across
+restarts with everything its space needs: its id, title, write-up file,
+Artifact link, repo, places, repro, evidence, the space it was found in and
+its finder), with no space and no tower of its own. Its finder is still
+told to note it and carry on (with its number in line), and a repeat of it
+joins it there. When a bug space closes, goes quiet or ready, or is
+archived (or the cap is raised), the daemon opens the first in line, once
+there has been room for 40 s, one a look: the same goal, worktree and
+handoff as `published`, its session given the write-up and the link, its
+finder and whoever found it again told where it went, the user told once.
+A space that doesn't open puts its finding back in line, last, with why.
+
+```
+tower finding queue          # or `tower findings`: the room, and what waits, numbered
+tower finding bump f12       # first in line (a dropped one comes back in)
+tower finding drop f12       # out of the line: its space never opens
+tower finding next           # opens the first now, if there is room
+tower finding cap 4 --sessions 120   # the caps (config.toml [findings])
+```
+
+`tower missions`, the state's `missions.findings` (the panel's All view and
+Settings, the phone) and `GET /v1/findings/queue` carry the line. The cap
+bounds the bug spaces at work, not processes: a ready bug space keeps its
+sessions (and its tower) until it closes; the session cap is the bound on
+those.
+
 #### MCP servers by account
 
 Each account has MCP servers of its own, and they differ: its claude.ai

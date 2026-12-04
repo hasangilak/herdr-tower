@@ -180,6 +180,9 @@ pub(super) struct FullUi {
     pub todo_tools: Option<bool>,
     /// The scoring preset just picked here (until config.toml says it too).
     pub scoring: Option<String>,
+    /// The bug spaces' caps just picked here: at once, and live sessions (until config.toml says them too).
+    pub bug_cap: Option<u64>,
+    pub bug_sessions: Option<u64>,
     /// The window is being moved by its header or the sidebar's top.
     pub drag: Option<Drag>,
     /// The widths the user dragged the sidebar and the conversation's
@@ -259,6 +262,8 @@ impl FullUi {
             auto_merge: None,
             todo_tools: None,
             scoring: None,
+            bug_cap: None,
+            bug_sessions: None,
             voice: None,
             drag: None,
             side_w: cols.0,
@@ -1084,6 +1089,25 @@ impl Panel {
                 list = list.child(names);
             }
         }
+        // Bugs waiting for a space of their own: one line, to All, where they are listed.
+        if !missions.line.queued.is_empty() {
+            let n = missions.line.queued.len();
+            list = list.child(
+                h_flex()
+                    .id("side-line")
+                    .w_full()
+                    .pl(px(40.0))
+                    .pr(px(8.0))
+                    .py(px(6.0))
+                    .rounded(px(12.0))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgba(SOFT)))
+                    .text_size(px(13.0))
+                    .text_color(g.faint)
+                    .child(div().flex_1().min_w_0().truncate().child(format!("{n} bug{} waiting for a space", if n == 1 { "" } else { "s" })))
+                    .on_click(cx.listener(|this, _, _, cx| this.nav_to(Scope::All, cx))),
+            );
+        }
         let hint = self.phone_hint(cx);
         // Each Claude account's usage, live; a click shows who runs on which.
         let accounts = self.accounts_strip(here == Side::Accounts, cx);
@@ -1224,7 +1248,11 @@ impl Panel {
         let pending = self.waiting_to_send(None, cx);
         let waiting = self.waiting_bay(&pending, true, cx).map(|b| div().pt(px(12.0)).child(b));
         let queue_col = v_flex().gap(px(10.0)).child(bay_label("Your queue · most waiting work first")).children(cards).children(held).children(waiting);
-        let missions_col = v_flex().min_w_0().gap(px(8.0)).child(bay_label("Missions")).child(v_flex().gap(px(2.0)).children(rows));
+        let mut missions_col = v_flex().min_w_0().gap(px(8.0)).child(bay_label("Missions")).child(v_flex().gap(px(2.0)).children(rows));
+        // Bugs found off a goal that wait for a space of their own, under the missions.
+        if let Some(line) = self.bug_line(&missions.line, cx) {
+            missions_col = missions_col.child(div().pt(px(14.0)).child(line));
+        }
         // Side by side when both have room; else the missions under the queue, each the pane's width.
         let cols = if pane_w >= QUEUE_W + 22.0 + 300.0 {
             h_flex().w_full().gap(px(22.0)).items_start().child(queue_col.w(px(QUEUE_W)).flex_none()).child(missions_col.flex_1()).into_any_element()
@@ -1232,6 +1260,80 @@ impl Panel {
             v_flex().w_full().gap(px(22.0)).child(queue_col.w_full()).child(missions_col.w_full()).into_any_element()
         };
         (head, vec![cols])
+    }
+
+    /// The bugs waiting in line for a space (`crate::findings`): each with its
+    /// number, what it is, where it was found, and First, Drop and its
+    /// write-up. None: nothing waits.
+    fn bug_line(&mut self, line: &model::BugLine, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if line.queued.is_empty() {
+            return None;
+        }
+        let g = glass();
+        let now = history::now_ms();
+        let mut rows: Vec<AnyElement> = vec![];
+        for q in &line.queued {
+            let (id, place) = (q.id.clone(), q.place);
+            let key = format!("finding:{id}");
+            let busy = self.running(&key);
+            let number = div()
+                .size(px(22.0))
+                .flex_none()
+                .rounded_full()
+                .border(px(1.5))
+                .border_color(rgba(LINE))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(11.0))
+                .text_color(g.muted)
+                .child(place.to_string())
+                .into_any_element();
+            let title = div().min_w_0().text_size(px(14.0)).line_height(px(18.0)).line_clamp(2).child(q.title.clone()).into_any_element();
+            let mut under = vec![div().text_size(px(12.0)).line_height(px(16.0)).text_color(g.faint).truncate().child(q.line(now)).into_any_element()];
+            if !q.error.is_empty() {
+                under.push(div().text_size(px(12.0)).line_height(px(16.0)).text_color(g.faint).line_clamp(2).child(format!("Didn’t open last time: {}", q.error)).into_any_element());
+            }
+            let (bump_id, drop_id, url) = (id.clone(), id.clone(), q.url.clone());
+            let mut acts = h_flex().gap(px(6.0)).pt(px(4.0));
+            if place > 1 {
+                acts = acts.child(
+                    mbtn(SharedString::from(format!("line-first-{id}")), "First", false, None)
+                        .when(busy, |el| el.opacity(0.5))
+                        .when(!busy, |el| el.on_click(cx.listener(move |this, _, _, cx| this.move_finding(&bump_id, "bump", cx)))),
+                );
+            }
+            acts = acts.child(
+                mbtn(SharedString::from(format!("line-drop-{id}")), "Drop", false, None)
+                    .when(busy, |el| el.opacity(0.5))
+                    .when(!busy, |el| el.on_click(cx.listener(move |this, _, _, cx| this.move_finding(&drop_id, "drop", cx)))),
+            );
+            if !url.is_empty() {
+                acts = acts.child(
+                    mbtn(SharedString::from(format!("line-doc-{id}")), "Write-up", false, None).on_click(cx.listener(move |_, _, _, cx| super::talk::open_web_link(url.clone(), None, None, cx))),
+                );
+            }
+            under.push(acts.into_any_element());
+            under.extend(self.said(&key));
+            rows.push(lrow(number, title, None, under).id(SharedString::from(format!("line-{id}"))).into_any_element());
+        }
+        let why = match &line.full {
+            Some(why) => format!("Each opens by itself when a bug space closes, goes quiet or ready ({why})."),
+            None => "The first opens at the tower’s next look.".to_string(),
+        };
+        Some(
+            v_flex()
+                .gap(px(8.0))
+                .child(bay_label(&format!("Waiting for a bug space · {} · {}", line.queued.len(), line.room())))
+                .child(div().px(px(4.0)).text_size(px(12.0)).line_height(px(16.0)).text_color(g.faint).child(why))
+                .child(v_flex().gap(px(2.0)).children(rows))
+                .into_any_element(),
+        )
+    }
+
+    /// `tower finding bump|drop <id>`: First or Drop on a bug waiting for a space.
+    fn move_finding(&mut self, id: &str, how: &'static str, cx: &mut Context<Self>) {
+        self.run(&format!("finding:{id}"), vec!["finding".into(), how.into(), id.into()], cx, |_, _, _| {});
     }
 
     /// The screenshots (W15): the gallery, newest first; a click shows one

@@ -545,6 +545,9 @@ each have their own call and their own event (`GET /v1/decisions`,
 | `POST /v1/ask` | `{"text": "what's everyone doing?"}`, or multipart with images (below). Optional `"space": "B2C support"` (a field named `space` in the form): asked in that space's view | Sends it to the tower like typing in the panel (it arrives as `[voice] …`). With `space`, to that space's own tower when it has one that can take it, else to the main tower with the space named in front (`In B2C support: …`); `404 no_space` for a name no space has (nothing is sent, no file saved). `202 {"sent": text, "attachments": [paths]}`, with `"space": name` when one was given. The canned "Okay." is played (on the phone when it's the voice). |
 | `POST /v1/agents/{address}/answer` | `{"decision": "approve"\|"refuse", "note": "only the read"}` | Tells the tower, as the user would: "Approve what t22 is asking for. only the read". The tower reads the session's screen and answers it, as today. `202`. |
 | `POST /v1/links/open` | `{"url": "https://…", "session": "t5"}` (`session` optional: the session the link came with) | Opens a web link on the Mac (feature `open-on-mac`), in the browser of the Claude account it is of: an Artifact in the account that published it (the tower notes each one a session publishes), else the account `session` runs on, else the default account's (`tower accounts browser`: Chrome for the default account, Brave for orca). For "Open on Mac" next to an Artifact link the phone's own browser isn't signed in to. Towers with it list `open-on-mac` in `features`. `200 {"opened": url, "browser": "Brave", "account": "orca"}` (`account` null: not known), `400 bad_url` (not one web link), `400 bad_address`, `503 not_opened`. |
+| `GET /v1/findings/queue` | | The bug spaces' line (also in every `missions` value as `findings`, see A mission): `{"cap": 4, "session_cap": 0, "sessions": null, "at_work": 5, "spaces": ["…"], "full": "5 bug spaces at work, at most 4 at once", "queued": [{"place": 1, "id": "f12", "title": "…", "repo": "…", "places": ["src/x.ts:10"], "space": "the space it was found in", "session": "t3", "session_name": "…", "url": "https://claude.ai/…", "writeup": "…/f12.md", "queued_at": ms, "again": 0, "follows": "", "error": ""}]}`. `full` is null when one may open; `cap` 0: no cap. `503 no_line` when it can't be read. |
+| `POST /v1/findings/{id}/bump` | | That finding first in line for a space (as `tower finding bump`; a dropped one comes back in). `200 {"id", "state": "queued", "line": {…}}`, `404 no_finding`, `409 not_in_line` (spun out already, or never published), `400 bad_finding` (an id is `f` and a number). The next `missions` event carries the new order. |
+| `POST /v1/findings/{id}/drop` | | That finding out of the line: its space never opens (as `tower finding drop`). `200 {"id", "state": "dropped", "line": {…}}`, `404 no_finding`, `409 not_in_line`, `400 bad_finding`. |
 | `POST /v1/sessions/{address}/show` | | Brings that session on screen in the Mac's Herdr window (as `tower show <t>`: focuses its tab, or gives it one, and brings Herdr in front of the app the Mac shows). `200 {"shown": address}`, `404 no_session`, `400 bad_address`, `503 herdr` (the window isn't open). |
 | `POST /v1/focus` | `{"space": "B2C support"}` or `{"space": null}` | Focuses a space (its news is spoken, others held) or clears focus. `200 {"focus": name or null}`; `404 no_space`. |
 | `GET /v1/device/audio` | | `200 {"route": "phone"\|"mac"}`: where this phone's replies are heard (below). |
@@ -1520,6 +1523,17 @@ goal, not standing, not closed. Each version is in `goal_history`:
 - A ready space whose goal grows is `open` again, and only what is
   finished after the change makes it ready.
 - A change is a `missions` event like any other.
+
+**Bugs waiting for a space** (`findings`, beside `spaces`): bug spaces work
+a few at a time (`[findings] max_open_spaces`); a finding published while
+they are full waits in line, with no space yet. `findings.queued` is the
+line, first first (as `GET /v1/findings/queue` has it); `at_work` and `cap`
+say how full it is, `full` why none opens now (null: one may). **What the
+Android app needs for it**: under the spaces, "Waiting for a bug space (N)
+· 5 at work, at most 4", each finding with its number, title, the space it
+was found in and its write-up link (`url`), and two actions: "First"
+(`POST /v1/findings/{id}/bump`) and "Drop" (`POST /v1/findings/{id}/drop`).
+A tower without it sends no `findings`: show nothing.
 
 **What the Android app needs for it**: show the goal on the space's Goal
 card with how it was set, from the last version: "Goal, updated by your

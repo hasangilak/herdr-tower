@@ -372,11 +372,18 @@ enum Cmd {
     /// the space's goal and files it once (the same bug found again is told where it went;
     /// `--not-same f102`: it isn't that one, whatever it shares with it); then publish its
     /// write-up as an artifact and `tower finding published <id> --url <link>` opens its space
-    /// and tells the session that found it and the user. `tower finding list|show <id>`.
+    /// and tells the session that found it and the user. While as many bug spaces work as
+    /// `[findings] max_open_spaces` allows, it waits in line instead, with no space and no tower,
+    /// and opens when one closes, goes quiet or ready: `tower finding queue` (or `tower findings`)
+    /// lists the line, `bump <id>` puts one first, `drop <id>` takes it out, `next` opens the first
+    /// when there is room, `cap [<n>] [--sessions <n>]` sets the caps. `tower finding list|show <id>`.
+    #[command(visible_alias = "findings")]
     Finding {
-        /// report, published, list or show.
-        action: String,
-        /// The finding (published, show): f1.
+        /// report, published, list, show, queue (the default: what waits
+        /// for a space, and the room), next, bump, drop or cap.
+        action: Option<String>,
+        /// The finding (published, show, bump, drop): f1; for cap, the most
+        /// bug spaces at work at once (0: no cap).
         id: Option<String>,
         /// The session that found it (its address).
         #[arg(long)]
@@ -410,6 +417,9 @@ enum Cmd {
         /// What it would be filed as (new, or again as which finding), changing nothing.
         #[arg(long)]
         dry_run: bool,
+        /// cap: no bug space opens while this many sessions are live, the towers' included (0: no such cap).
+        #[arg(long)]
+        sessions: Option<u64>,
         #[arg(long)]
         json: bool,
     },
@@ -1194,8 +1204,9 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Advisor { model } => advisor_cmd(&model),
         Cmd::Scoring { action, value, low, medium, json } => scoring_cmd(&action, value.as_deref(), low, medium, json),
         Cmd::Releases { space, json } => releases_cmd(space.as_deref(), json),
-        Cmd::Finding { action, id, from, title, what, repo, places, repro, evidence, url, off_goal, not_same, new, dry_run, json } => {
-            findings::cmd(findings::Args { action, id, from, title, what, repo, places, repro, evidence, url, off_goal, not_same, new, dry_run, json })
+        Cmd::Finding { action, id, from, title, what, repo, places, repro, evidence, url, off_goal, not_same, new, dry_run, sessions, json } => {
+            let action = action.unwrap_or_else(|| "queue".into());
+            findings::cmd(findings::Args { action, id, from, title, what, repo, places, repro, evidence, url, off_goal, not_same, new, dry_run, sessions, json })
         }
         Cmd::Impact { pr, verdict, text, json } => impact_cmd(&pr, verdict.as_deref(), &text.join(" "), json),
         Cmd::Pr { action, pr, why } => pr_cmd(&action, &pr, &why.join(" ")),
