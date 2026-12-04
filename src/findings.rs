@@ -87,6 +87,11 @@ pub struct Finding {
     pub follows_space: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub follows_url: String,
+    /// The findings this one was told apart from (`--not-same`, `--new`):
+    /// alike enough to be taken for it, but judged another bug. A report
+    /// like both is this one's.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub not_same: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -343,7 +348,69 @@ fn overlap(a: &BTreeSet<String>, b: &BTreeSet<String>) -> f32 {
 /// `Footer.js:95` and `Footer.js:110`) are other code in those files: a
 /// title and account somewhat alike (both about German labels) aren't
 /// enough then, only a title or account all but the same.
+#[cfg(test)]
 pub fn same_bug(a: &Report, b: &Report) -> bool {
+    same_bug_in(a, b, &BTreeSet::new())
+}
+
+/// How alike two reports in the same files (or naming the same names in
+/// code) must be in what they say is wrong (`defect_words`): their titles
+/// this alike, or this many words of their accounts in common, a third or
+/// more of the shorter one's.
+pub const DEFECT_TITLE: f32 = 0.2;
+pub const DEFECT_SHARED: usize = 3;
+
+/// A repo's findings this many or more: the words a third of them use
+/// (`repo_words`) say what the repo is about, not what is wrong.
+pub const REPO_WORDS_MIN: usize = 8;
+
+/// The words a third or more of a repo's findings use (`AI`, `answer`,
+/// `harness` in a chat bot's repo): what the repo is about. None until it
+/// has `REPO_WORDS_MIN` findings.
+pub fn repo_words(book: &Book, repo: &str) -> BTreeSet<String> {
+    let key = repo_key(repo);
+    let of_repo: Vec<BTreeSet<String>> = book.findings.iter().filter(|f| !key.is_empty() && repo_key(&f.report.repo) == key).map(|f| words(&f.report.title).into_iter().chain(words(&f.report.what)).collect()).collect();
+    if of_repo.len() < REPO_WORDS_MIN {
+        return BTreeSet::new();
+    }
+    let mut count: std::collections::BTreeMap<&String, usize> = Default::default();
+    for w in of_repo.iter().flatten() {
+        *count.entry(w).or_default() += 1;
+    }
+    count.into_iter().filter(|(_, n)| n * 3 >= of_repo.len()).map(|(w, _)| w.clone()).collect()
+}
+
+/// What two reports say is wrong, each: their words but those of where
+/// they both are (the names of the files both give and their folders, the
+/// names in code both give, the repo's name) and those the repo's findings
+/// all use (`repo_words`). A file only one gives is part of what it says.
+/// `item-filter-tool.ts`, `item_filter`, `AI`: where, not what.
+fn defect_words(a: &Report, b: &Report, common: &BTreeSet<String>) -> [(BTreeSet<String>, BTreeSet<String>); 2] {
+    let names = |r: &Report| -> BTreeSet<String> { code_names(&format!("{} {} {}", r.title, r.what, r.places.join(" "))) };
+    let shared = |x: &Report, y: &Report| -> Vec<String> { x.places.iter().filter(|p| y.places.iter().any(|q| same_file(&file_of(p), &file_of(q)))).cloned().collect() };
+    let mut place: BTreeSet<String> = place_words(&shared(a, b)).into_iter().chain(place_words(&shared(b, a))).collect();
+    for n in names(a).intersection(&names(b)) {
+        place.extend(words(&n.replace(['/', '.', '_', '-'], " ")));
+    }
+    place.extend(words(&repo_key(&a.repo).replace(['-', '_', '.'], " ")));
+    let keep = |text: &str| -> BTreeSet<String> { words(text).into_iter().filter(|w| !common.contains(w) && !place.iter().any(|p| alike(w, p))).collect() };
+    let of = |r: &Report| {
+        let title = keep(&r.title);
+        let all = title.iter().cloned().chain(keep(&r.what)).collect();
+        (title, all)
+    };
+    [of(a), of(b)]
+}
+
+/// `same_bug`, with the words the repo's findings all use (`repo_words`).
+///
+/// In the same files, or naming the same names in code, two reports
+/// somewhat alike are one bug only when what they say is wrong is alike
+/// too (`defect_words`): an
+/// answer that doesn't name the item it found and a shop name cut
+/// short, both in `item-filter-tool.ts`, both about `item_filter` and AI,
+/// are two bugs.
+pub fn same_bug_in(a: &Report, b: &Report, common: &BTreeSet<String>) -> bool {
     let (ra, rb) = (repo_key(&a.repo), repo_key(&b.repo));
     if !ra.is_empty() && !rb.is_empty() && ra != rb {
         return false;
@@ -359,7 +426,13 @@ pub fn same_bug(a: &Report, b: &Report) -> bool {
     // Two names in code in common (what it said, its places): as the same files.
     let names = |r: &Report| -> BTreeSet<String> { code_names(&format!("{} {} {}", r.title, r.what, r.places.join(" "))) };
     let same_names = names(a).intersection(&names(b)).count() >= 2;
-    ((same_files || same_names) && (overlap(&ta, &tb) >= 0.25 || overlap(&all_a, &all_b) >= 0.25)) || overlap(&ta, &tb) >= 0.6 || overlap(&all_a, &all_b) >= 0.5
+    // Somewhat alike, and alike in what is wrong.
+    let same_defect = || {
+        let [(da, all_da), (db, all_db)] = defect_words(a, b, common);
+        let shared = all_da.intersection(&all_db).count();
+        overlap(&da, &db) >= DEFECT_TITLE || (shared >= DEFECT_SHARED && shared * 3 >= all_da.len().min(all_db.len()))
+    };
+    ((same_files || same_names) && (overlap(&ta, &tb) >= 0.25 || overlap(&all_a, &all_b) >= 0.25) && same_defect()) || overlap(&ta, &tb) >= 0.6 || overlap(&all_a, &all_b) >= 0.5
 }
 
 // ---- the write-up ----
@@ -385,6 +458,9 @@ pub fn writeup(f: &Finding) -> String {
             f.follows_space,
             if f.follows_url.is_empty() { String::new() } else { format!(" ({})", f.follows_url) }
         );
+    }
+    if !f.not_same.is_empty() {
+        s += &format!("## Not {}\n\nAlike enough to be taken for {}, but judged another bug by the tower that filed it.\n\n", f.not_same.join(", "), f.not_same.join(", "));
     }
     s += &format!("## What was found\n\n{}\n\n", or(&r.what, "(not given)"));
     s += &format!("## Where\n\n- Repo: `{}`\n{places}\n\n", tilde(&or(&r.repo, "(not given)")));
@@ -570,11 +646,64 @@ pub fn file(book: &mut Book, r: Report, now: u64) -> Filed {
 /// space that has closed since is nobody's work any more: the same bug
 /// found again is filed new, following it (the latest such one), and
 /// opens a space of its own.
+#[cfg(test)]
 pub fn file_with(book: &mut Book, r: Report, now: u64, open: impl Fn(&str) -> bool) -> Filed {
+    file_apart(book, r, now, open, &Apart::default())
+}
+
+/// The findings a report is judged not to be (`--not-same <id>`, `--new`):
+/// whoever reports it has read them and says it is another bug.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Apart {
+    /// Not any finding there is (`--new`).
+    pub all: bool,
+    /// Not these (`--not-same f102`).
+    pub from: Vec<String>,
+}
+
+impl Apart {
+    fn excludes(&self, id: &str) -> bool {
+        self.all || self.from.iter().any(|f| f.eq_ignore_ascii_case(id))
+    }
+}
+
+/// How alike two reports are, all their words: of several findings a
+/// report is the same bug as, the likest is the one it is.
+fn likeness(a: &Report, b: &Report) -> f32 {
+    let all = |r: &Report| -> BTreeSet<String> { words(&r.title).into_iter().chain(words(&r.what)).collect() };
+    overlap(&all(a), &all(b))
+}
+
+/// `file_with`, told which findings it isn't (`Apart`). The same bug as
+/// one of them is filed new all the same, and says it was told apart
+/// from it (`Finding::not_same`). Of several findings a report is like,
+/// it is the likest (`likeness`): a repeat of a bug told apart from an
+/// older one is that bug, not the older one again.
+pub fn file_apart(book: &mut Book, r: Report, now: u64, open: impl Fn(&str) -> bool, apart: &Apart) -> Filed {
     let own_space = |f: &Finding| !f.spun_to.is_empty() && f.spun_to == r.space;
     let closed = |f: &Finding| f.state == "spun-out" && !open(&f.spun_to);
-    let follows = book.findings.iter().rev().find(|f| !own_space(f) && closed(f) && same_bug(&f.report, &r)).map(|f| (f.id.clone(), f.spun_to.clone(), f.url.clone()));
-    if let Some(f) = book.findings.iter_mut().find(|f| !own_space(f) && !closed(f) && same_bug(&f.report, &r)) {
+    let common = repo_words(book, &r.repo);
+    let like = |f: &Finding| !own_space(f) && same_bug_in(&f.report, &r, &common);
+    let not_same: Vec<String> = book.findings.iter().filter(|f| like(f) && apart.excludes(&f.id)).map(|f| f.id.clone()).collect();
+    let alike: Vec<usize> = (0..book.findings.len()).filter(|&i| like(&book.findings[i]) && !apart.excludes(&book.findings[i].id)).collect();
+    // The likest; of two as alike, the latest closed one (follows) and the first open one (again).
+    let likest = |closed_ones: bool| {
+        let mut best: Option<(usize, f32)> = None;
+        for &i in alike.iter().filter(|&&i| closed(&book.findings[i]) == closed_ones) {
+            let l = likeness(&book.findings[i].report, &r);
+            if best.is_none_or(|(_, b)| l > b || (closed_ones && l == b)) {
+                best = Some((i, l));
+            }
+        }
+        best.map(|(i, _)| i)
+    };
+    let follows = likest(true).map(|i| {
+        let f = &book.findings[i];
+        (f.id.clone(), f.spun_to.clone(), f.url.clone())
+    });
+    let again = likest(false);
+    if let Some(i) = again {
+        let f = &mut book.findings[i];
         let who = format!("{} › {} ({})", r.space, or_name(&r), r.session);
         let first = format!("{} › {} ({})", f.report.space, or_name(&f.report), f.report.session);
         if who != first && !f.again.contains(&who) {
@@ -584,7 +713,7 @@ pub fn file_with(book: &mut Book, r: Report, now: u64, open: impl Fn(&str) -> bo
     }
     book.next += 1;
     let (follows, follows_space, follows_url) = follows.unwrap_or_default();
-    let f = Finding { id: format!("f{}", book.next), report: r, at: now, state: "drafted".into(), follows, follows_space, follows_url, ..Default::default() };
+    let f = Finding { id: format!("f{}", book.next), report: r, at: now, state: "drafted".into(), follows, follows_space, follows_url, not_same, ..Default::default() };
     book.findings.push(f.clone());
     Filed::New(f)
 }
@@ -655,6 +784,12 @@ pub struct Args {
     pub evidence: Option<String>,
     pub url: Option<String>,
     pub off_goal: bool,
+    /// Not these findings (`--not-same f102`): judged another bug.
+    pub not_same: Vec<String>,
+    /// Not any finding there is (`--new`).
+    pub new: bool,
+    /// What it would be filed as, changing nothing and telling no one.
+    pub dry_run: bool,
     pub json: bool,
 }
 
@@ -738,7 +873,22 @@ pub fn report(a: &Args, now: u64) -> Result<Value> {
         return Ok(json!({ "filed": "on-goal", "space": space, "goal": goal, "done_when": done_when, "why": why,
             "next": format!("Not spun out ({why}). If it is the session's own work, let it fix it; if you judge it off goal, run this again with --off-goal.") }));
     }
-    let filed = update_at(&path(), |b| file_with(b, r, now, |space| space_open(&s, space)));
+    let apart = Apart { all: a.new, from: a.not_same.iter().flat_map(|i| i.split(',')).map(|i| i.trim().to_lowercase()).filter(|i| !i.is_empty()).collect() };
+    let known = load_from(&path());
+    if let Some(id) = apart.from.iter().find(|id| !known.findings.iter().any(|f| f.id == **id)) {
+        bail!("--not-same {id}: no such finding (tower finding list)");
+    }
+    if a.dry_run {
+        let mut b = known;
+        let filed = file_apart(&mut b, r, now, |space| space_open(&s, space), &apart);
+        return Ok(match filed {
+            Filed::Again(f) => json!({ "dry_run": true, "filed": "again", "id": f.id, "title": f.report.title, "space": f.spun_to,
+                "next": format!("Would be filed as {} again (\"{}\"); nothing was changed. If it is another bug, file it with --not-same {}.", f.id, f.report.title, f.id) }),
+            Filed::New(f) => json!({ "dry_run": true, "filed": "new", "id": f.id, "not_same": f.not_same, "follows": f.follows,
+                "next": format!("Would be filed new, as {}; nothing was changed.", f.id) }),
+        });
+    }
+    let filed = update_at(&path(), |b| file_apart(b, r, now, |space| space_open(&s, space), &apart));
     match filed {
         Filed::Again(f) => {
             // Found before: told where it went, once more for this one.
@@ -746,6 +896,7 @@ pub fn report(a: &Args, now: u64) -> Result<Value> {
                 queue_to(from, &told_finder(&f, true))?;
             }
             Ok(json!({ "filed": "again", "id": f.id, "state": f.state, "space": f.spun_to, "url": f.url,
+                "title": f.report.title, "other_bug": format!("If it is another bug than {} (\"{}\"), file it again with --not-same {}.", f.id, f.report.title, f.id),
                 "next": if f.state == "spun-out" { format!("Found before ({}): {from} is told it is in \"{}\". Nothing new opens; nothing to tell the user.", f.id, f.spun_to) }
                         else if f.state == "publishing" || now.saturating_sub(f.at) < CLAIM_MS {
                             format!("Found before ({}, filed {} s ago): its space is opening or about to, by whoever filed it first, and {from} is told where it went when it opens. Nothing new opens: don't publish it again. Only if you filed {} yourself and haven't published it: publish {} and run `tower finding published {} --url <link>`.", f.id, now.saturating_sub(f.at) / 1000, f.id, dir().join(format!("{}.md", f.id)).display(), f.id)
@@ -760,7 +911,7 @@ pub fn report(a: &Args, now: u64) -> Result<Value> {
             } else {
                 format!("Found before as {}, but its space \"{}\" has closed since, so nobody works on it: filed as a new finding, {}, that follows {} (its write-up says so). ", f.follows, f.follows_space, f.id, f.follows)
             };
-            Ok(json!({ "filed": "new", "id": f.id, "judged": judged_line(&j), "writeup": md, "follows": f.follows, "follows_space": f.follows_space,
+            Ok(json!({ "filed": "new", "id": f.id, "judged": judged_line(&j), "writeup": md, "follows": f.follows, "follows_space": f.follows_space, "not_same": f.not_same,
                 "next": format!("{before}Publish {} as an HTML page Artifact with your Artifact tool (its words as they are: what was found, where, how to reproduce, evidence, who found it), then run `tower finding published {} --url <its link>`: that opens its space and tells the session and the user.", md.display(), f.id) }))
         }
     }
@@ -1385,5 +1536,129 @@ mod tests {
         let n = code_names("see src/core/agent-harness/item-filter-tool.ts, the src/core/agent-harness folder, @sentry/nextjs and tsc --noEmit");
         assert!(n.contains("src/core/agent-harness/item-filter-tool.ts") && n.contains("sentry/nextjs") && n.contains("noemit"), "{n:?}");
         assert!(!n.contains("src/core/agent-harness") && !n.contains("src/core/agent") && !n.contains("harness/item"), "{n:?}");
+    }
+
+    /// f102 (an answer that doesn't name the one item it found) and the bug
+    /// filed into it three times (a shop name cut short): both in
+    /// item-filter-tool.ts, both about item_filter and AI. Neutral copies.
+    fn names_no_item() -> Report {
+        let mut r = rep(
+            "Harness scenario changes/04-find-items fails on dev: AI's item_filter answer doesn't name the item it found",
+            "The harness scenario changes/04-find-items fails on dev. AI filters correctly (1 found) but answers 'One draft item matches … The list below shows it' without naming the item, and the scenario wants '[test] Harness item' in the reply. The meta loop passes the same task, so its grader and the scenario disagree.",
+            "/w/shop-api",
+            &["scripts/harness/scenarios/changes/04-find-items.yaml", "src/core/agent-harness/item-filter-tool.ts (the item_filter answer, results under the answer)"],
+        );
+        r.space = "bug-scenario".into();
+        r
+    }
+
+    fn shop_name_cut() -> Report {
+        let mut r = rep(
+            "item_filter's shop name match: AI passes a partial shop name ('Harness'), gets 'fits more than one', then answers empty or asks which shop",
+            "On /items, asked 'Which items are on the [test] Harness shop?', AI sometimes calls item_filter with shops='Harness' instead of the shop's full name '[test] Harness'. the shop lookup answers that the name fits more than one shop, and AI then filters again and replies with an empty answer, or asks the person which shop they meant, though they named it in full. Not the f102 bug (an answer that doesn't name the one item found): this is the shop name resolution in item_filter, or AI shortening the name it passes.",
+            "/w/shop-api",
+            &["src/core/agent-harness/item-filter-tool.ts:100-185"],
+        );
+        r.space = "bug-miscounts".into();
+        r
+    }
+
+    /// Findings of the same repo, about the same bot (AI), its answers and names.
+    fn shop_api_book() -> Book {
+        let found = [
+            ("AI's answer gives the wrong stage for a draft item", "Asked which stage an item is in, AI answers with the stage of the item before it."),
+            ("AI answers a price question with the list price, not the sale price", "The answer gives the list price though a sale is on; the sale price is in the record."),
+            ("Search results page shows no owner for shared items", "Shared items show no owner in the results, so AI's answer can't say whose they are."),
+            ("AI's answer about a bundle repeats each item twice", "A bundle question gets an answer listing every item twice."),
+            ("Export job times out on large catalogues", "The nightly export of a catalogue over 10k items times out after 15 minutes."),
+            ("AI answers in English on German pages", "On a German page AI's answer is in English though the page language is German."),
+            ("Upload of a cover image over 5 MB fails silently", "Covers over 5 MB are dropped with no error; AI then answers that the item has no cover."),
+            ("Webhook retries never back off", "Failed webhooks are retried every second forever instead of backing off."),
+        ];
+        let findings = found
+            .iter()
+            .enumerate()
+            .map(|(i, (title, what))| Finding { id: format!("f{}", 90 + i), report: rep(title, what, "/w/shop-api", &[]), state: "spun-out".into(), spun_to: format!("bug-{i}"), ..Default::default() })
+            .collect();
+        Book { findings, next: 101 }
+    }
+
+    #[test]
+    fn a_bug_that_only_shares_a_file_tool_and_the_repos_words_is_its_own_finding() {
+        let mut b = shop_api_book();
+        let Filed::New(f102) = file(&mut b, names_no_item(), 1) else { panic!("new") };
+        assert_eq!(f102.id, "f102");
+        // The same file (f102 gives no lines), item_filter and the file in
+        // both, and AI and answer, which a third or more of the repo's
+        // findings say. What is wrong: an item not named, a name cut short.
+        assert_eq!(compare_spots(&f102.report, &shop_name_cut()), Spots::Same);
+        assert!(same_bug(&f102.report, &shop_name_cut()), "alike, but for the repo's words");
+        let common = repo_words(&b, "/w/shop-api");
+        assert!(common.contains("ai") && common.contains("answer") && !common.contains("name"), "{common:?}");
+        let [(da, _), (db, _)] = defect_words(&f102.report, &shop_name_cut(), &common);
+        assert!(overlap(&da, &db) < DEFECT_TITLE, "{da:?} {db:?}");
+        match file(&mut b, shop_name_cut(), 2) {
+            Filed::New(f) => assert!(f.id == "f103" && f.not_same.is_empty(), "{f:?}"),
+            Filed::Again(f) => panic!("filed again as {}", f.id),
+        }
+        // Each of the other two ways it was worded.
+        for title in [
+            "AI shortens a shop name to 'Harness' in item_filter, then hits an ambiguous match",
+            "AI truncates a shop name the person gave in full ('[test] Harness shop' becomes 'Harness') when it calls item_filter, then asks which shop they meant",
+        ] {
+            let mut r = shop_name_cut();
+            r.title = title.into();
+            assert!(!same_bug_in(&f102.report, &r, &common), "{title}");
+        }
+
+        // A true repeat of f102, from another space, in its file: found again.
+        let mut again = rep(
+            "changes/04-find-items still fails: the item_filter reply names no item",
+            "Scenario changes/04-find-items fails on dev: the item_filter answer says one item matches but never names '[test] Harness item', which the scenario asks for.",
+            "/w/shop-api",
+            &["src/core/agent-harness/item-filter-tool.ts"],
+        );
+        again.space = "bug-scenarios".into();
+        match file(&mut b, again, 3) {
+            Filed::Again(f) => assert_eq!(f.id, "f102"),
+            Filed::New(f) => panic!("a true repeat filed new as {}", f.id),
+        }
+    }
+
+    #[test]
+    fn a_finding_told_apart_is_filed_new_and_its_repeats_are_its_own() {
+        // A young repo (no words of its own yet): the shop bug is taken for f102.
+        let mut b = Book { next: 101, ..Default::default() };
+        let Filed::New(f102) = file(&mut b, names_no_item(), 1) else { panic!("new") };
+        assert!(repo_words(&b, "/w/shop-api").is_empty());
+        let Filed::Again(f) = file(&mut b.clone(), shop_name_cut(), 2) else { panic!("taken for f102 in a young repo") };
+        assert_eq!(f.id, "f102");
+
+        // Told it isn't f102: new, and says so.
+        let apart = Apart { all: false, from: vec!["f102".into()] };
+        let Filed::New(f103) = file_apart(&mut b, shop_name_cut(), 2, |_| true, &apart) else { panic!("told apart: new") };
+        assert_eq!((f103.id.as_str(), f103.not_same.clone()), ("f103", vec!["f102".to_string()]));
+        assert!(b.findings[0].again.is_empty(), "nothing added to f102");
+        assert!(writeup(&f103).contains("## Not f102"), "{}", writeup(&f103));
+
+        // The shop bug again, worded anew by another session: the one told apart, not f102.
+        let mut repeat = shop_name_cut();
+        repeat.title = "AI truncates a shop name the person gave in full ('[test] Harness shop' becomes 'Harness') when it calls item_filter, then asks which shop they meant".into();
+        (repeat.space, repeat.session) = ("bug-other".into(), "t12".into());
+        match file(&mut b, repeat, 3) {
+            Filed::Again(f) => assert_eq!(f.id, "f103"),
+            Filed::New(f) => panic!("filed new as {}", f.id),
+        }
+        // And f102 found again is still f102.
+        let mut again = names_no_item();
+        (again.space, again.session) = ("bug-scenarios".into(), "t13".into());
+        match file(&mut b, again, 4) {
+            Filed::Again(f) => assert_eq!(f.id, f102.id),
+            Filed::New(f) => panic!("a true repeat filed new as {}", f.id),
+        }
+        // --new: not any finding there is; it names all it was alike to.
+        let all = Apart { all: true, from: vec![] };
+        let Filed::New(f104) = file_apart(&mut b, names_no_item(), 5, |_| true, &all) else { panic!("--new: new") };
+        assert_eq!(f104.not_same, ["f102", "f103"]);
     }
 }

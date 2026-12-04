@@ -368,8 +368,9 @@ enum Cmd {
     /// A bug found off its space's goal, spun out to a space of its own (a space's tower runs
     /// it when a session reports one): `tower finding report --from <session> --title "<what is
     /// wrong>" --what "<what was found>" [--repo <folder>] [--place <file:lines>]… [--repro
-    /// "<how>"] [--evidence "<what shows it>"] [--off-goal]` judges it against the space's goal
-    /// and files it once (the same bug found again is told where it went); then publish its
+    /// "<how>"] [--evidence "<what shows it>"] [--off-goal] [--not-same <id>]… [--new] [--dry-run]` judges it against
+    /// the space's goal and files it once (the same bug found again is told where it went;
+    /// `--not-same f102`: it isn't that one, whatever it shares with it); then publish its
     /// write-up as an artifact and `tower finding published <id> --url <link>` opens its space
     /// and tells the session that found it and the user. `tower finding list|show <id>`.
     Finding {
@@ -400,6 +401,15 @@ enum Cmd {
         /// Judged off its space's goal by the tower, whatever words it shares with it.
         #[arg(long)]
         off_goal: bool,
+        /// Not this finding, though alike (f102; again for more): judged another bug, filed new.
+        #[arg(long = "not-same")]
+        not_same: Vec<String>,
+        /// Not any finding there is: filed new.
+        #[arg(long)]
+        new: bool,
+        /// What it would be filed as (new, or again as which finding), changing nothing.
+        #[arg(long)]
+        dry_run: bool,
         #[arg(long)]
         json: bool,
     },
@@ -1184,8 +1194,8 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Advisor { model } => advisor_cmd(&model),
         Cmd::Scoring { action, value, low, medium, json } => scoring_cmd(&action, value.as_deref(), low, medium, json),
         Cmd::Releases { space, json } => releases_cmd(space.as_deref(), json),
-        Cmd::Finding { action, id, from, title, what, repo, places, repro, evidence, url, off_goal, json } => {
-            findings::cmd(findings::Args { action, id, from, title, what, repo, places, repro, evidence, url, off_goal, json })
+        Cmd::Finding { action, id, from, title, what, repo, places, repro, evidence, url, off_goal, not_same, new, dry_run, json } => {
+            findings::cmd(findings::Args { action, id, from, title, what, repo, places, repro, evidence, url, off_goal, not_same, new, dry_run, json })
         }
         Cmd::Impact { pr, verdict, text, json } => impact_cmd(&pr, verdict.as_deref(), &text.join(" "), json),
         Cmd::Pr { action, pr, why } => pr_cmd(&action, &pr, &why.join(" ")),
