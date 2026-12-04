@@ -1037,6 +1037,8 @@ pub struct Waiting {
     pub again: u64,
     /// Why its space didn't open, the last time it was its turn.
     pub error: String,
+    /// Its space didn't open too many times: skipped until bumped.
+    pub stuck: bool,
 }
 
 impl Waiting {

@@ -1298,11 +1298,12 @@ impl Panel {
             let title = div().min_w_0().text_size(px(14.0)).line_height(px(18.0)).line_clamp(2).child(q.title.clone()).into_any_element();
             let mut under = vec![div().text_size(px(12.0)).line_height(px(16.0)).text_color(g.faint).truncate().child(q.line(now)).into_any_element()];
             if !q.error.is_empty() {
-                under.push(div().text_size(px(12.0)).line_height(px(16.0)).text_color(g.faint).line_clamp(2).child(format!("Didn’t open last time: {}", q.error)).into_any_element());
+                let said = if q.stuck { format!("Didn’t open three times, so it waits for First: {}", q.error) } else { format!("Didn’t open last time: {}", q.error) };
+                under.push(div().text_size(px(12.0)).line_height(px(16.0)).text_color(g.faint).line_clamp(2).child(said).into_any_element());
             }
             let (bump_id, drop_id, url) = (id.clone(), id.clone(), q.url.clone());
             let mut acts = h_flex().gap(px(6.0)).pt(px(4.0));
-            if place > 1 {
+            if place > 1 || q.stuck {
                 acts = acts.child(
                     mbtn(SharedString::from(format!("line-first-{id}")), "First", false, None)
                         .when(busy, |el| el.opacity(0.5))

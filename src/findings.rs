@@ -123,7 +123,19 @@ pub struct Finding {
     /// Why its space didn't open, the last time it was its turn.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub open_error: String,
+    /// How many times its space didn't open in its turn: after `MAX_TRIES`
+    /// its turn is skipped until the user bumps it.
+    #[serde(skip_serializing_if = "is_zero_u32")]
+    pub open_tries: u32,
 }
+
+fn is_zero_u32(n: &u32) -> bool {
+    *n == 0
+}
+
+/// A finding whose space didn't open this many times waits for the user
+/// (`bump`): the daemon doesn't launch it again and again.
+pub const MAX_TRIES: u32 = 3;
 
 fn is_zero(n: &u64) -> bool {
     *n == 0
@@ -824,11 +836,14 @@ pub fn claim(book: &mut Book, id: &str, url: &str, now: u64) -> Option<Claim> {
 }
 
 /// `claim`, with a cap: `full` says why no bug space may open now (None:
-/// one may). A finding that may not open waits in line, its link kept.
+/// one may). A finding that may not open waits in line, its link kept; so
+/// does one published while others wait (first come, first opened).
 /// One in line stays there (it opens in its turn, `take_next`), and one
 /// the user dropped stays out (`bump` puts it back).
 pub fn claim_or_queue(book: &mut Book, id: &str, url: &str, now: u64, full: &dyn Fn(&Book) -> Option<String>) -> Option<Claim> {
-    let why = full(book);
+    // Full, or others already waiting (room a moment ago is theirs first: `take_next` opens them in turn).
+    let ahead = line(book).iter().filter(|f| f.id != id && f.open_tries < MAX_TRIES).count();
+    let why = full(book).or_else(|| (ahead > 0).then(|| format!("{ahead} waiting ahead of it")));
     let i = book.findings.iter().position(|f| f.id == id)?;
     let f = &mut book.findings[i];
     Some(match f.state.as_str() {
@@ -963,7 +978,8 @@ pub fn take_next(book: &mut Book, now: u64, full: &dyn Fn(&Book) -> Option<Strin
     if full(book).is_some() {
         return None;
     }
-    let id = line(book).first()?.id.clone();
+    // (One that failed too often waits for the user's bump.)
+    let id = line(book).iter().find(|f| f.open_tries < MAX_TRIES)?.id.clone();
     let f = book.findings.iter_mut().find(|f| f.id == id)?;
     (f.state, f.publishing_at) = ("publishing".into(), now);
     Some(f.clone())
@@ -981,7 +997,7 @@ pub fn bump(book: &mut Book, id: &str) -> Result<Finding> {
     if f.queued_at == 0 {
         f.queued_at = f.dropped_at.max(f.at);
     }
-    (f.state, f.dropped_at) = ("queued".into(), 0);
+    (f.state, f.dropped_at, f.open_tries) = ("queued".into(), 0, 0);
     if let Some(front) = front
         && front <= line_key(f)
     {
@@ -1003,11 +1019,13 @@ pub fn drop_from_line(book: &mut Book, id: &str, now: u64) -> Result<Finding> {
 }
 
 /// A finding whose space didn't open when its turn came: back in line,
-/// last (one that fails again doesn't hold up the others), with why.
+/// last (one that fails again doesn't hold up the others), with why. After
+/// `MAX_TRIES` its turn is skipped until the user bumps it.
 pub fn back_in_line(book: &mut Book, id: &str, error: &str) {
     let last = line(book).iter().filter(|f| f.id != id).map(|f| line_key(f)).max();
     if let Some(f) = book.findings.iter_mut().find(|f| f.id == id && f.state == "publishing") {
         (f.state, f.publishing_at, f.open_error) = ("queued".into(), 0, error.chars().take(300).collect());
+        f.open_tries += 1;
         if f.queued_at == 0 {
             f.queued_at = f.at;
         }
@@ -1362,7 +1380,7 @@ pub fn open_next_in(p: &Path, w: &mut dyn World, now: u64) -> Result<Option<Valu
 /// daemon's look, before `open_next`).
 pub fn due() -> bool {
     let b = load_from(&path());
-    !line(&b).is_empty() && Live::now().full(&b, history::now_ms()).is_none()
+    line(&b).iter().any(|f| f.open_tries < MAX_TRIES) && Live::now().full(&b, history::now_ms()).is_none()
 }
 
 /// Opens a claimed finding's space and tells its finders and the user.
@@ -1372,7 +1390,7 @@ fn open_claimed(p: &Path, w: &mut dyn World, f: &Finding, now: u64) -> Result<Va
     let space = r["space"].as_str().unwrap_or("").to_string();
     let f = update_at(p, |b| {
         let f = b.findings.iter_mut().find(|f| f.id == id)?;
-        (f.state, f.spun_to, f.opened_at, f.open_error) = ("spun-out".into(), space.clone(), now, String::new());
+        (f.state, f.spun_to, f.opened_at, f.open_error, f.open_tries) = ("spun-out".into(), space.clone(), now, String::new(), 0);
         Some(f.clone())
     })
     .context("the finding went while its space opened")?;
@@ -1422,6 +1440,9 @@ pub fn line_view(book: &Book, room: &Room, p: &Path) -> Value {
                 "again": f.again.len(),
                 "follows": f.follows,
                 "error": f.open_error,
+                "tries": f.open_tries,
+                // Its turn is skipped until the user bumps it (`MAX_TRIES`).
+                "stuck": f.open_tries >= MAX_TRIES,
             })
         })
         .collect();
@@ -1503,6 +1524,9 @@ fn print_line(v: &Value) {
         );
         if let Some(e) = f["error"].as_str().filter(|e| !e.is_empty()) {
             println!("       last try: {e}");
+        }
+        if f["stuck"] == true {
+            println!("       its space didn't open {} times: skipped until `tower finding bump {}`", f["tries"], f["id"].as_str().unwrap_or(""));
         }
     }
 }
@@ -2399,6 +2423,60 @@ mod tests {
         w.fail = false;
         assert_eq!(open_next_in(&p, &mut w, 70_000).unwrap().unwrap()["id"], "f4");
         assert!(line(&load_from(&p)).is_empty());
+    }
+
+    /// Room a moment ago is the line's first: one published while others
+    /// wait goes behind them, though a slot is free.
+    #[test]
+    fn a_finding_published_while_others_wait_goes_behind_them() {
+        let p = book_file("fifo");
+        let filed = four_bugs(&p);
+        let mut w = Fake { limits: Limits { spaces: 2, sessions: 0 }, ..Default::default() };
+        for f in &filed[..3] {
+            published_in(&p, &mut w, &f.id, &url(&f.id), 10_000).unwrap();
+        }
+        assert_eq!(line(&load_from(&p)).iter().map(|f| f.id.as_str()).collect::<Vec<_>>(), ["f3"]);
+        // A bug space goes ready: a slot is free, and f3 waits for the daemon's next look.
+        let first = load_from(&p).findings[0].spun_to.clone();
+        w.at_work.remove(&first);
+        let v = published_in(&p, &mut w, "f4", &url("f4"), 20_000).unwrap();
+        assert_eq!((v["queued"].as_bool(), v["place"].as_u64(), v["why"].as_str()), (Some(true), Some(2), Some("1 waiting ahead of it")));
+        assert_eq!(w.launched.len(), 2, "f4 didn't jump the line");
+        assert_eq!(open_next_in(&p, &mut w, 30_000).unwrap().unwrap()["id"], "f3");
+    }
+
+    /// A finding whose space doesn't open isn't launched again and again:
+    /// after `MAX_TRIES` its turn is skipped until the user bumps it.
+    #[test]
+    fn a_space_that_never_opens_is_tried_three_times_then_waits_for_the_user() {
+        let p = book_file("tries");
+        let filed = four_bugs(&p);
+        let mut w = Fake { limits: Limits { spaces: 1, sessions: 0 }, ..Default::default() };
+        for f in &filed[..2] {
+            published_in(&p, &mut w, &f.id, &url(&f.id), 10_000).unwrap();
+        }
+        w.at_work.clear();
+        w.fail = true;
+        for t in 0..MAX_TRIES as u64 {
+            assert!(open_next_in(&p, &mut w, 20_000 + t).is_err());
+        }
+        let b = load_from(&p);
+        let f2 = b.findings.iter().find(|f| f.id == "f2").unwrap();
+        assert_eq!((f2.state.as_str(), f2.open_tries), ("queued", MAX_TRIES));
+        // Skipped now: nothing is launched, and the line says why.
+        w.fail = false;
+        assert_eq!(open_next_in(&p, &mut w, 30_000).unwrap(), None);
+        assert!(w.launched.len() == 1);
+        let room = room_in(&b, &|_| false, None, w.limits, 30_000);
+        assert_eq!(line_view(&b, &room, &p)["queued"][0]["stuck"], true);
+        // One published after it isn't held up by it.
+        let v = published_in(&p, &mut w, "f3", &url("f3"), 31_000).unwrap();
+        assert_eq!(v["space"].as_str().map(|s| s.contains("bug-")), Some(true), "{v}");
+        // The user bumps it: tried again, in its turn.
+        w.at_work.clear();
+        update_at(&p, |b| bump(b, "f2")).unwrap();
+        assert_eq!(load_from(&p).findings[1].open_tries, 0);
+        assert_eq!(open_next_in(&p, &mut w, 40_000).unwrap().unwrap()["id"], "f2");
     }
 
     #[test]
