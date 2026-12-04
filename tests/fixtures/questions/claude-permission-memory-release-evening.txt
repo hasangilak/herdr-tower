@@ -1,0 +1,29 @@
+ ▐▛███▜▌   Claude Code v2.1.322
+▝▜█████▛▘  Opus 5.5 · Claude Max
+  ▘▘ ▝▝    ~/Work/shop
+
+⏺ Bash(M="{home}/Library/Application Support/orca/claude-profiles/4c1e9b2a-0000-4000-8000-000000000001/home/projects/-Users-me-Work-shop/memory"; cat >> "$M/shop-release.md" <<'E'…)
+  ⎿  Running…
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Bash command
+ Add today's evening state to the release memory note
+ │ M="{home}/Library/Application
+ │ Support/orca/claude-profiles/4c1e9b2a-0000-4000-8000-000000000001/home/projects/-Users-me-Work-shop/memory"; cat >>
+ │ "$M/shop-release.md" <<'E'
+ │
+ │ **2026-12-03, 20:50: before the release (REPORT §3.8).** The build that ships is `bin/final`; the checks are unchanged. Fixed in PR #21:
+ │ no replay on the search page. Deploy to production waits for the user; then git push origin main and publish the release notes.
+ │
+ │ **How to apply:** if the check fails, the numbers go to the user before any release.
+ │ E
+ │ tail -3 "$M/shop-release.md" | cut -c1-150
+ │ Claude requested permissions to edit {home}/.claude/projects/-Users-me-Work-shop/memory/shop-release.md which is a
+ │ sensitive file. {home}/Library/Application
+ │ Support/orca/claude-profiles/4c1e9b2a-0000-4000-8000-000000000001/home/projects/-Users-me-Work-shop/me… [+25 chars] resolves through
+ │ a symlink to {home}/.claude/projects/-Users-me-Work-shop/memory/shop-release.md.
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. No
+
+ Esc to cancel · Tab to amend
