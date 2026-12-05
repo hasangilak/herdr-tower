@@ -1705,9 +1705,12 @@ mod tests {
         let state = json!({ "missions": { "spaces": [], "quiet": [], "closed_today": [], "findings": {
             "cap": 4, "session_cap": 0, "sessions": null, "at_work": 5, "spaces": ["a"], "full": "5 bug spaces at work, at most 4 at once",
             "queued": [{ "place": 1, "id": "f12", "title": "Totals in the wrong currency", "repo": "/w/shop", "places": [], "space": "checkout", "session": "t3",
-                "session_name": "", "url": "https://claude.ai/artifact/f12", "writeup": "/s/findings/f12.md", "queued_at": 0, "again": 2, "follows": "", "error": "" }] } } });
+                "session_name": "", "url": "https://claude.ai/artifact/f12", "writeup": "/s/findings/f12.md", "queued_at": 0, "again": 2, "follows": "", "error": "" },
+                { "place": 2, "id": "f13", "title": "Login loops", "space": "checkout", "queued_at": 0, "error": "no session", "tries": 3, "stuck": true }] } } });
         let m = missions_from_state(&state).unwrap();
-        assert_eq!((m.line.cap, m.line.at_work, m.line.queued.len(), m.line.room()), (4, 5, 1, "5 at work, at most 4".to_string()));
+        assert_eq!((m.line.cap, m.line.at_work, m.line.queued.len(), m.line.room()), (4, 5, 2, "5 at work, at most 4".to_string()));
+        // One whose space didn't open three times waits for First.
+        assert_eq!((m.line.queued[0].stuck, m.line.queued[1].stuck, m.line.queued[1].error.as_str()), (false, true, "no session"));
         assert_eq!(m.line.queued[0].line(90 * 60_000), "from checkout · f12 · waiting 1h 30m · found 2× more");
         // A tower from before the line: nothing waits.
         let old = missions_from_state(&json!({ "missions": { "spaces": [], "quiet": [], "closed_today": [] } })).unwrap();

@@ -1533,7 +1533,10 @@ Android app needs for it**: under the spaces, "Waiting for a bug space (N)
 · 5 at work, at most 4", each finding with its number, title, the space it
 was found in and its write-up link (`url`), and two actions: "First"
 (`POST /v1/findings/{id}/bump`) and "Drop" (`POST /v1/findings/{id}/drop`).
-A tower without it sends no `findings`: show nothing.
+A finding's `error` says why its space didn't open the last time it was its
+turn, `tries` how many times that happened; `stuck: true` (three tries)
+means the tower skips it until the user presses First, so show First for it
+even when it is first. A tower without it sends no `findings`: show nothing.
 
 **What the Android app needs for it**: show the goal on the space's Goal
 card with how it was set, from the last version: "Goal, updated by your

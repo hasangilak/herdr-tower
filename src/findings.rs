@@ -1273,7 +1273,9 @@ impl World for Live {
     fn launch(&mut self, f: &Finding) -> Result<Value> {
         let (goal, done_when) = goal_of(f);
         let repos: Vec<String> = if f.report.repo.is_empty() { vec![] } else { vec![f.report.repo.clone()] };
-        let taken = crate::launch::world_now().map(|w| w.spaces.into_iter().chain(w.open).collect::<Vec<_>>()).unwrap_or_default();
+        let seen = crate::launch::world_now().map(|w| w.spaces.into_iter().chain(w.open).collect::<Vec<_>>());
+        let read = seen.is_ok();
+        let taken = seen.unwrap_or_default();
         let name = space_for(f, &taken);
         let ask = crate::launch::Ask { name: Some(&name), title: Some(&goal), done_when: Some(&done_when), repos: &repos, ..Default::default() };
         let r = crate::launch::launch(&ticket(f), &ask, false)?;
@@ -1281,8 +1283,10 @@ impl World for Live {
         let opened = r["sessions"].as_array().is_some_and(|a| a.iter().any(|s| s["error"].is_null()));
         if space.is_empty() || !opened {
             // A space with no session in it would hold a slot of the line as
-            // a bug space at work, and its next try would make another: closed.
-            if !space.is_empty() {
+            // a bug space at work, and its next try would make another: closed,
+            // but only one this launch made (the name it asked for, which no
+            // space had when the spaces were read), never one already there.
+            if read && space.eq_ignore_ascii_case(&name) && !taken.iter().any(|t| t.eq_ignore_ascii_case(&space)) {
                 let _ = crate::missions::close_named(&space, true, false);
             }
             bail!("its space didn't open: {}", r);
