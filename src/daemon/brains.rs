@@ -46,6 +46,8 @@ struct Inner {
     /// The brains this daemon restarted to run them in the user's login
     /// shell (`brains::to_restart_for_shell`): each once.
     reshelled: BTreeSet<String>,
+    /// Since when memory has been too tight for bug work, while it is.
+    tight_since: Option<u64>,
 }
 
 static RUNNING: OnceLock<Brains> = OnceLock::new();
@@ -505,6 +507,32 @@ impl Brains {
         }
         let main_up = known.iter().any(|k| k.space.is_none() && k.live) || hc::is_live(brain::NAME);
         let per_space = cfg.brains.per_space;
+        // Bug spaces: their own brains wait for room and memory, and stop when memory stays tight.
+        if per_space && let Some(bug) = crate::findings::bug_now() {
+            let tight_long = {
+                let mut inner = lock(&self.inner);
+                match bug.room.tight() {
+                    Some(_) => now.saturating_sub(*inner.tight_since.get_or_insert(now)) >= bug.room.limits.stop_towers_s * 1000,
+                    None => {
+                        inner.tight_since = None;
+                        false
+                    }
+                }
+            };
+            let stop_on = bug.room.limits.stop_towers_s > 0 && tight_long;
+            for (name, n) in now_spaces.iter_mut().filter(|(name, _)| bug.spaces.iter().any(|b| b.eq_ignore_ascii_case(name))) {
+                let runs = known.iter().find(|k| k.live && k.space.as_deref() == Some(name.as_str()));
+                match runs {
+                    None => n.held = bug.room.hold_for(name),
+                    Some(k) => {
+                        // Never in a turn of its own, nor while one of its space's sessions works.
+                        let idle = !matches!(k.status, hc::SessionStatus::Working)
+                            && sessions.iter().filter(|x| x.space.eq_ignore_ascii_case(name)).all(|x| x.status != "working" && x.job.is_none());
+                        n.shed = stop_on && idle;
+                    }
+                }
+            }
+        }
         let todo = {
             let mut inner = lock(&self.inner);
             let todo = brains::step(&mut inner.lives, &now_spaces, &up, per_space, main_up, now);

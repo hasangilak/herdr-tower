@@ -53,6 +53,11 @@ pub trait Hands: Send + Sync {
     fn space(&self, space: &str) -> SpaceNow;
     /// `tower start` with these arguments: what it printed.
     fn start(&self, args: &[String]) -> Result<Value>;
+    /// Why one more Claude process in `space` waits now (a bug space's room
+    /// or memory, `findings::hold_for_space`); None: it may start.
+    fn room(&self, _space: &str) -> Option<String> {
+        None
+    }
     fn label(&self, address: &str, labels: &[String]);
     /// Ends a terminal (`hc kill`, then `hc rm`).
     fn end(&self, address: &str);
@@ -389,7 +394,26 @@ impl Reviews {
     }
 
     /// Opens the reviewer of `key`: its checkout, its name, `tower start`.
+    /// In a bug space without room (or with memory tight) it waits instead,
+    /// under review, and the sweep opens it once there is room.
     pub fn open_reviewer(&self, key: &str) {
+        if let Some(space) = self.get(key).map(|r| r.space)
+            && let Some(why) = self.hands.room(&space)
+        {
+            lock(&self.opening).remove(key);
+            let first = {
+                let mut b = lock(&self.book);
+                let was = b.get(key).map(|r| r.waits.is_empty()).unwrap_or(true);
+                b.waits(key, &why, crate::history::now_ms());
+                self.save(&b);
+                was
+            };
+            if first {
+                eprintln!("[reviews] {key}: its reviewer waits to open ({why})");
+            }
+            self.publish(key);
+            return;
+        }
         let res = self.try_open(key);
         lock(&self.opening).remove(key);
         if let Err(e) = res {
@@ -453,6 +477,9 @@ impl Reviews {
         let sp = self.hands.space(&r.space);
         let task = reviews::instructions(&r, &sp.goal, &sp.done_when, !of.is_empty());
         let mut args: Vec<String> = ["start", "--no-act", "--no-watch", "--no-track", "--no-worktree", "--name", &name, "--cwd", &folder_s, "--space", &r.space].map(String::from).to_vec();
+        // Its room was asked before its checkout was made (`open_reviewer`): `tower start`
+        // doesn't ask again, so a change in those seconds never ends the review.
+        args.push("--force".into());
         if let Some(a) = &r.account {
             args.extend(["--account".into(), a.clone()]);
         }
@@ -550,6 +577,14 @@ impl Reviews {
                 self.follow(&pr);
             }
         }
+        // Reviewers waiting for their bug space's room: opened once there is room (one per sweep).
+        let waiting: Vec<Review> = lock(&self.book).active().filter(|r| r.waiting()).cloned().collect();
+        if let Some(r) = waiting.into_iter().find(|r| self.hands.room(&r.space).is_none()) {
+            lock(&self.opening).insert(r.key.clone());
+            eprintln!("[reviews] {}: room now, its reviewer opens", r.key);
+            let me = self.clone();
+            self.run(move || me.open_reviewer(&r.key));
+        }
         let now = crate::history::now_ms();
         let active: Vec<Review> = lock(&self.book).active().cloned().collect();
         let opening = lock(&self.opening).clone();
@@ -569,6 +604,8 @@ impl Reviews {
                     let since = *lock(&self.owner_gone).entry(r.key.clone()).or_insert(now);
                     (now.saturating_sub(since) >= self.owner_grace_ms).then(|| "the PR's own session ended".to_string())
                 }
+                // Waiting for room: under review all the while (its PR's merge waits for it too).
+                _ if r.waiting() => None,
                 _ if r.reviewer.is_empty() => self.unopened(&r, now),
                 _ => match self.hands.alive(&r.reviewer, r.reviewer_created_ms) {
                     Some(false) => Some("its reviewer session ended".to_string()),
@@ -746,6 +783,10 @@ impl Hands for Real {
         crate::hc::get(address)
     }
 
+    fn room(&self, space: &str) -> Option<String> {
+        crate::findings::hold_for_space(space)
+    }
+
     fn alive(&self, address: &str, created_ms: Option<u64>) -> Option<bool> {
         match crate::hc::lookup(address) {
             crate::hc::Lookup::Found(t) => Some(t["state"] == "live" && created_ms.is_none_or(|c| crate::hc::created_ms(&t).is_none_or(|x| x == c))),
@@ -873,9 +914,14 @@ mod tests {
         gone: Mutex<HashSet<String>>,
         owner: Mutex<Value>,
         open_decisions: Mutex<HashSet<String>>,
+        /// Why a new process in a bug space waits now (None: room).
+        room: Mutex<Option<String>>,
     }
 
     impl Hands for Fake {
+        fn room(&self, _space: &str) -> Option<String> {
+            lock(&self.room).clone()
+        }
         fn terminal(&self, address: &str) -> Option<Value> {
             match address {
                 "t9" => Some(json!({ "address": "t9", "created_ms": 900, "labels": { "tower.role": "reviewer" } })),
@@ -1099,6 +1145,36 @@ mod tests {
         prs.found(&[("o/app".into(), 12)], "t3", "shop", Some("fix-login"), true);
         assert!(reviews.found(&prs.get("o/app#12").unwrap()).is_none());
         assert_eq!(lock(&hands.started).len(), 1);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// A bug space with no room (or memory tight): its PR's reviewer waits,
+    /// under review all the while (never ended for not having opened, its
+    /// chip says why), and opens once there is room.
+    #[test]
+    fn a_reviewer_waits_for_its_bug_spaces_room_and_opens_once_there_is_some() {
+        let (reviews, hands, prs, base) = setup("waits");
+        *lock(&hands.room) = Some("memory is tight: macOS reports memory pressure warning".into());
+        found(&prs, &reviews, "t3", "fix-login");
+        assert!(lock(&hands.started).is_empty(), "no reviewer while there is no room");
+        let r = reviews.get("o/app#12").unwrap();
+        assert!(r.waiting() && r.status == reviews::Status::Reviewing && r.reviewer.is_empty(), "{r:?}");
+        assert_eq!(prs.get("o/app#12").unwrap().review.unwrap().line, "Review waits to open: memory is tight: macOS reports memory pressure warning");
+        // Long past the time a reviewer has to open: still under review, nothing ended.
+        for r in lock(&reviews.book).reviews.iter_mut() {
+            r.created_ms = 0;
+        }
+        assert!(reviews.sweep().is_empty());
+        assert!(reviews.get("o/app#12").unwrap().waiting());
+        // Room again: the sweep opens it (its start doesn't ask for room a second time).
+        *lock(&hands.room) = None;
+        reviews.sweep();
+        assert_eq!(lock(&hands.started).len(), 1);
+        assert!(lock(&hands.started)[0].iter().any(|a| a == "--force"));
+        let r = reviews.get("o/app#12").unwrap();
+        assert!(!r.waiting() && r.waits.is_empty() && r.reviewer == "t9", "{r:?}");
+        assert_eq!(prs.get("o/app#12").unwrap().review.unwrap().line, "Reviewing…");
+        assert!(r.steps.iter().any(|s| s.what == "waits"));
         let _ = std::fs::remove_dir_all(base);
     }
 

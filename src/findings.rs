@@ -38,7 +38,7 @@
 //!   the line (`tower finding queue`, `tower missions`, the panel, the
 //!   phone), and can bump one to the front or drop it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::IsTerminal as _;
 use std::path::{Path, PathBuf};
 
@@ -46,7 +46,7 @@ use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::memory::{Guard, Memory};
+use crate::memory::{Guard, Memory, Thresholds};
 use crate::{config, history};
 
 /// What a session found: the tower's words for it.
@@ -877,31 +877,52 @@ pub fn claim_or_queue(book: &mut Book, id: &str, url: &str, now: u64, full: &dyn
 /// The caps on bug spaces (`[findings]` in config.toml). 0: none.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Limits {
-    /// Bug spaces at work at once.
+    /// Bug spaces at once.
     pub spaces: u64,
+    /// Claude processes for bug work: the bug spaces' sessions, reviewers and towers.
+    pub bug_sessions: u64,
     /// Live Claude Code and Codex sessions on this Mac, the towers' included.
     pub sessions: u64,
-    /// None opens while macOS reports memory pressure this bad (`[findings] memory`).
-    pub memory: Guard,
-    /// Nor while this many GB of swap are in use.
-    pub swap_gb: u64,
+    /// When memory is too tight for more bug work.
+    pub memory: Thresholds,
+    /// Memory tight this many seconds: idle bug spaces' towers stop (0: never).
+    pub stop_towers_s: u64,
 }
 
 impl Limits {
     /// As config.toml says now.
     pub fn now() -> Limits {
         let c = config::Config::live().findings;
-        Limits { spaces: c.max_open_spaces, sessions: c.max_open_sessions, memory: Guard::of(&c.memory), swap_gb: c.max_swap_gb }
+        Limits {
+            spaces: c.max_open_spaces,
+            bug_sessions: c.max_bug_sessions,
+            sessions: c.max_open_sessions,
+            memory: Thresholds { pressure: Guard::of(&c.memory), min_free_percent: c.min_free_percent, max_swap_gb: c.max_swap_gb },
+            stop_towers_s: c.stop_idle_towers_after_s,
+        }
     }
 }
 
-/// How full the bug spaces are.
+/// Each bug space counts as at least this many Claude processes: its
+/// session, its own tower and its reviewer to come.
+pub const SPACE_FOOTPRINT: usize = 3;
+
+/// How full bug work is.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Room {
-    /// The bug spaces at work (`at_work`), and those opening.
+    /// The bug spaces holding their place (`bug_space_holds`), and those opening.
     pub at_work: Vec<String>,
     pub opening: Vec<String>,
-    /// The live sessions, when they were counted (a session cap is set).
+    /// The live Claude processes of each bug space holding its place (its
+    /// sessions, reviewers and own tower), when Herdr was asked.
+    pub procs: BTreeMap<String, usize>,
+    /// Those holding it only because something of theirs still runs
+    /// (ready or quiet): closing them makes room.
+    pub still_running: Vec<String>,
+    /// Herdr's terminals couldn't be listed: what runs isn't known, so
+    /// nothing new starts.
+    pub unlisted: bool,
+    /// The live sessions on this Mac, when they were counted (a session cap is set).
     pub sessions: Option<usize>,
     pub limits: Limits,
     /// What macOS says about memory, when it was read.
@@ -916,22 +937,56 @@ impl Room {
         self.at_work.len() + self.opening.len()
     }
 
+    /// One bug space's count: its live processes, at least `SPACE_FOOTPRINT`.
+    fn footprint(&self, space: &str) -> usize {
+        self.procs.get(space).copied().unwrap_or(0).max(SPACE_FOOTPRINT)
+    }
+
+    /// The Claude processes bug work counts: each bug space its own (at
+    /// least 3), each one opening 3.
+    pub fn bug_sessions(&self) -> usize {
+        self.at_work.iter().map(|s| self.footprint(s)).sum::<usize>() + SPACE_FOOTPRINT * self.opening.len()
+    }
+
+    /// The Claude processes of bug work that run now.
+    pub fn bug_processes(&self) -> usize {
+        self.procs.values().sum()
+    }
+
+    /// Why memory is too tight for more bug work (None: it isn't).
+    pub fn tight(&self) -> Option<String> {
+        let m = self.memory.as_ref()?;
+        self.limits.memory.tight(m).map(|w| format!("memory is tight: {w}"))
+    }
+
     /// Why no bug space may open now (None: one may).
     pub fn full(&self) -> Option<String> {
         if self.herdr_down {
             return Some("Herdr's window isn't answering".into());
         }
+        if self.unlisted {
+            return Some("Herdr's terminals couldn't be listed: what bug work runs isn't known".into());
+        }
         let n = self.taken();
         if self.limits.spaces > 0 && n as u64 >= self.limits.spaces {
-            return Some(format!("{n} bug space{} at work, at most {} at once", if n == 1 { "" } else { "s" }, self.limits.spaces));
+            return Some(match self.still_running.len() {
+                0 => format!("{n} bug space{} at work, at most {} at once", if n == 1 { "" } else { "s" }, self.limits.spaces),
+                k => format!(
+                    "{n} bug spaces hold their places, at most {} at once: {k} of them ready or quiet with a session still running ({}), closing one makes room",
+                    self.limits.spaces,
+                    self.still_running.iter().map(|s| s.rsplit(" › ").next().unwrap_or(s)).collect::<Vec<_>>().join(", ")
+                ),
+            });
         }
-        if let Some(m) = &self.memory {
-            if self.limits.memory.holds(m) {
-                return Some(format!("memory is tight: macOS reports {}", m.said()));
-            }
-            if self.limits.swap_gb > 0 && m.swap_used_gb() >= self.limits.swap_gb as f64 {
-                return Some(format!("memory is tight: {:.1} GB of swap in use, at most {} before a bug space opens", m.swap_used_gb(), self.limits.swap_gb));
-            }
+        let counted = self.bug_sessions();
+        if self.limits.bug_sessions > 0 && (counted + SPACE_FOOTPRINT) as u64 > self.limits.bug_sessions {
+            return Some(format!(
+                "bug work counts {counted} Claude processes (sessions, reviewers, towers), at most {}: a new bug space needs room for {SPACE_FOOTPRINT}",
+                self.limits.bug_sessions
+            ));
+        }
+        if let Some(why) = self.tight() {
+            return Some(why);
         }
         match self.sessions {
             Some(live) if self.limits.sessions > 0 && live as u64 >= self.limits.sessions => {
@@ -940,34 +995,92 @@ impl Room {
             _ => None,
         }
     }
+
+    /// Why one more Claude process for the bug space `space` (its tower, a
+    /// reviewer, a session) must wait now (None: it may start). Within its
+    /// space's 3 it waits only for memory; past them, for room too.
+    pub fn hold_for(&self, space: &str) -> Option<String> {
+        if self.unlisted {
+            return Some("Herdr's terminals couldn't be listed: what bug work runs isn't known".into());
+        }
+        if let Some(why) = self.tight() {
+            return Some(why);
+        }
+        let cap = self.limits.bug_sessions as usize;
+        if cap == 0 {
+            return None;
+        }
+        let held = self.at_work.iter().any(|s| s == space);
+        let was = if held { self.footprint(space) } else { 0 };
+        let after = self.bug_sessions() - was + (self.procs.get(space).copied().unwrap_or(0) + 1).max(SPACE_FOOTPRINT);
+        (after > cap).then(|| format!("bug work would count {after} Claude processes (sessions, reviewers, towers), at most {cap}"))
+    }
 }
 
-/// The bug spaces in `book` that count against the cap: those whose space
-/// is at work (`at_work`), and those opening (claimed a moment ago).
-pub fn room_in(book: &Book, at_work: &dyn Fn(&Finding) -> bool, sessions: Option<usize>, limits: Limits, now: u64) -> Room {
-    let mut work: BTreeSet<String> = BTreeSet::new();
+/// The bug spaces in `book` that count against the cap: those holding
+/// their place (`holds`: its live processes, and whether it is open, when
+/// it does), and those opening (claimed a moment ago).
+pub fn room_in(book: &Book, holds: &dyn Fn(&Finding) -> Option<(usize, bool)>, sessions: Option<usize>, limits: Limits, now: u64) -> Room {
+    let mut procs: BTreeMap<String, usize> = BTreeMap::new();
+    let mut still_running: Vec<String> = vec![];
     let mut opening: Vec<String> = vec![];
     for f in &book.findings {
         match f.state.as_str() {
-            "spun-out" if !f.spun_to.trim().is_empty() && at_work(f) => {
-                work.insert(f.spun_to.clone());
+            "spun-out" if !f.spun_to.trim().is_empty() => {
+                if let Some((n, open)) = holds(f) {
+                    if procs.insert(f.spun_to.clone(), n).is_none() && !open {
+                        still_running.push(f.spun_to.clone());
+                    }
+                }
             }
             "publishing" if now.saturating_sub(f.publishing_at) < CLAIM_MS => opening.push(f.id.clone()),
             _ => {}
         }
     }
-    Room { at_work: work.into_iter().collect(), opening, sessions, limits, ..Default::default() }
+    Room { at_work: procs.keys().cloned().collect(), opening, procs, still_running, sessions, limits, ..Default::default() }
 }
 
-/// Whether a spun-out finding's space is at work, by the tower's missions:
-/// open (not quiet, ready, closed, closing or archived). One the missions
-/// don't have yet counts while it is new (`missions::GRACE_MS`).
-pub fn bug_space_at_work(s: &crate::spaces::Spaces, f: &Finding, now: u64) -> bool {
+/// Whether a spun-out finding's space holds its place, by the tower's
+/// missions and its live Claude processes (`procs`): open (not quiet,
+/// ready, closed, closing or archived), or not closed and still running
+/// any (a ready space woken by a note was never out). One the missions
+/// don't have yet counts while it is new (`missions::GRACE_MS`) or runs any.
+pub fn bug_space_holds(s: &crate::spaces::Spaces, f: &Finding, procs: usize, now: u64) -> bool {
     use crate::missions::State;
     match crate::missions::of(s, &f.spun_to) {
-        Some((_, m)) => m.state == State::Open && m.archived_ms.is_none() && m.closed_ms.is_none() && m.closing_ms.is_none(),
-        None => f.opened_at > 0 && now.saturating_sub(f.opened_at) < crate::missions::GRACE_MS,
+        Some((_, m)) => {
+            let over = m.state == State::Closed || m.archived_ms.is_some() || m.closed_ms.is_some() || m.closing_ms.is_some();
+            !over && (m.state == State::Open || procs > 0)
+        }
+        None => procs > 0 || (f.opened_at > 0 && now.saturating_sub(f.opened_at) < crate::missions::GRACE_MS),
     }
+}
+
+/// The live Claude processes of each space in `spaces`, from `hc ls`'s
+/// terminals (`list`): the sessions in it, its own tower
+/// (`brains::name_for`), and the reviewers the reviews book has for it
+/// (`reviewers`: their space and address).
+pub fn procs_in(list: &[Value], spaces: &[String], reviewers: &[(String, String)]) -> BTreeMap<String, usize> {
+    let live: Vec<&Value> = list.iter().filter(|t| matches!(t["agent"].as_str(), Some("claude-code" | "codex")) && t["state"].as_str().is_none_or(|s| s == "live")).collect();
+    let mut out = BTreeMap::new();
+    for space in spaces {
+        let tower = crate::brains::name_for(space);
+        let mut at: BTreeSet<&str> = BTreeSet::new();
+        for t in &live {
+            let here = t["where"].as_str().and_then(|w| w.split(" / ").next()).is_some_and(|w| w.trim().eq_ignore_ascii_case(space));
+            if here || t["name"].as_str() == Some(tower.as_str()) {
+                at.insert(t["address"].as_str().unwrap_or(""));
+            }
+        }
+        for (sp, address) in reviewers {
+            if sp.eq_ignore_ascii_case(space) && live.iter().any(|t| t["address"].as_str() == Some(address.as_str())) {
+                at.insert(address.as_str());
+            }
+        }
+        at.remove("");
+        out.insert(space.clone(), at.len());
+    }
+    out
 }
 
 /// Where a finding stands in line: its rank when moved, else when it
@@ -1092,11 +1205,15 @@ pub struct Args {
     pub new: bool,
     /// What it would be filed as, changing nothing and telling no one.
     pub dry_run: bool,
-    /// `cap --sessions <n>`: the session cap.
+    /// `cap --bug-sessions <n>`: the cap on bug work's Claude processes.
+    pub bug_sessions: Option<u64>,
+    /// `cap --sessions <n>`: the cap on all live sessions.
     pub sessions: Option<u64>,
     /// `cap --memory warning|critical|off`: waiting for memory pressure.
     pub memory: Option<String>,
-    /// `cap --swap-gb <n>`: waiting while that much swap is in use.
+    /// `cap --free-percent <n>`: waiting while less of the RAM is free.
+    pub free_percent: Option<u64>,
+    /// `cap --swap-gb <n>`: waiting while that much swap is in use (and little is free).
     pub swap_gb: Option<u64>,
     pub json: bool,
 }
@@ -1261,6 +1378,10 @@ pub trait World {
     fn launch(&mut self, f: &Finding) -> Result<Value>;
     /// A message to a session, queued (true: it was).
     fn tell(&mut self, session: &str, text: &str) -> bool;
+    /// Whether a session is in a turn now: a note only for its information
+    /// (its finding waits in line) goes only to one that is, never waking an
+    /// idle one (in a ready bug space, a turn there is bug work again).
+    fn working(&mut self, session: &str) -> bool;
     /// A line for the user: into the record, and said when `say`.
     fn tell_user(&mut self, f: &Finding, text: &str, say: bool);
     /// Whether Herdr's window answers now (after a space didn't open: when
@@ -1272,6 +1393,8 @@ pub trait World {
 pub struct Live {
     spaces: crate::spaces::Spaces,
     sessions: Option<usize>,
+    /// Each bug space's live Claude processes (None: Herdr didn't answer).
+    procs: Option<BTreeMap<String, usize>>,
     limits: Limits,
     memory: Option<Memory>,
     herdr_down: bool,
@@ -1288,31 +1411,85 @@ impl Live {
         w
     }
 
-    /// The world as the tower's files and macOS say, Herdr's window not
-    /// asked (for showing the line: the daemon's look already asked it).
-    /// `listed`: the live sessions, when known.
+    /// The world as the tower's files, Herdr's terminals (`hc ls`) and macOS
+    /// say, Herdr's window not asked (for showing the line: the daemon's look
+    /// already asked it). `listed`: the live sessions, when known.
     pub fn seen(listed: Option<usize>) -> Live {
         let limits = Limits::now();
-        // Counted only when a session cap is set (`hc ls`).
-        let sessions = if limits.sessions > 0 { listed.or_else(live_sessions) } else { None };
+        let list = crate::hc::list_on(None).ok();
+        let sessions = if limits.sessions > 0 { listed.or_else(|| list.as_deref().map(sessions_in)) } else { None };
+        let procs = list.as_deref().map(|l| procs_in(l, &bug_spaces(&load_from(&path())), &reviewers()));
         // Read only when something waits on it (a sysctl).
-        let memory = if limits.memory != Guard::Off || limits.swap_gb > 0 { Memory::now() } else { None };
-        Live { spaces: crate::spaces::load(), sessions, limits, memory, herdr_down: false }
+        let memory = if limits.memory.on() { Memory::now() } else { None };
+        Live { spaces: crate::spaces::load(), sessions, procs, limits, memory, herdr_down: false }
     }
 
     pub fn room(&self, book: &Book, now: u64) -> Room {
-        let mut r = room_in(book, &|f| bug_space_at_work(&self.spaces, f, now), self.sessions, self.limits, now);
-        (r.memory, r.herdr_down) = (self.memory, self.herdr_down);
+        let procs = |f: &Finding| self.procs.as_ref().and_then(|p| p.get(&f.spun_to).copied()).unwrap_or(0);
+        let open = |f: &Finding| crate::missions::of(&self.spaces, &f.spun_to).is_some_and(|(_, m)| m.state == crate::missions::State::Open);
+        let holds = |f: &Finding| {
+            let n = procs(f);
+            bug_space_holds(&self.spaces, f, n, now).then(|| (n, open(f) || n == 0))
+        };
+        let mut r = room_in(book, &holds, self.sessions, self.limits, now);
+        (r.memory, r.herdr_down, r.unlisted) = (self.memory, self.herdr_down, self.procs.is_none());
         r
     }
 }
 
-/// The live Claude Code and Codex sessions on this Mac, the towers' own
-/// included (None: Herdr didn't answer).
-pub fn live_sessions() -> Option<usize> {
-    crate::hc::list_on(None).ok().map(|l| sessions_in(&l))
+/// The spaces findings were spun out to (any state but closed: the
+/// missions say which hold their place).
+pub fn bug_spaces(book: &Book) -> Vec<String> {
+    let mut out: Vec<String> = book.findings.iter().filter(|f| f.state == "spun-out" && !f.spun_to.trim().is_empty()).map(|f| f.spun_to.clone()).collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
+/// Bug work as it stands now, for the daemon's look: the bug spaces and
+/// the room (None in tests: they never read the user's files).
+pub struct BugNow {
+    pub spaces: Vec<String>,
+    pub room: Room,
+}
+
+pub fn bug_now() -> Option<BugNow> {
+    if cfg!(test) {
+        return None;
+    }
+    let b = load_from(&path());
+    let room = Live::seen(None).room(&b, history::now_ms());
+    Some(BugNow { spaces: bug_spaces(&b), room })
+}
+
+/// Whether `space` is a bug space (a finding was spun out to it).
+pub fn is_bug_space(book: &Book, space: &str) -> bool {
+    book.findings.iter().any(|f| f.state == "spun-out" && f.spun_to.trim().eq_ignore_ascii_case(space.trim()))
+}
+
+/// The reviewers the reviews book has under way: their space and address.
+fn reviewers() -> Vec<(String, String)> {
+    crate::reviews::Book::load_from(&crate::reviews::path())
+        .active()
+        .filter(|r| !r.reviewer.is_empty())
+        .map(|r| (r.space.clone(), r.reviewer.clone()))
+        .collect()
+}
+
+/// Why one more Claude process for `space` must wait now, when it is a bug
+/// space (None: it isn't one, or it may start): the bug spaces' towers,
+/// reviewers and extra sessions ask this before they start.
+pub fn hold_for_space(space: &str) -> Option<String> {
+    if cfg!(test) {
+        return None;
+    }
+    let b = load_from(&path());
+    if !is_bug_space(&b, space) {
+        return None;
+    }
+    let world = Live::seen(None);
+    world.room(&b, history::now_ms()).hold_for(space)
+}
 
 /// The live Claude Code and Codex sessions among `hc ls`'s terminals.
 fn sessions_in(list: &[Value]) -> usize {
@@ -1345,6 +1522,10 @@ impl World for Live {
 
     fn tell(&mut self, session: &str, text: &str) -> bool {
         queue_to(session, text).is_ok()
+    }
+
+    fn working(&mut self, session: &str) -> bool {
+        crate::hc::get(session).is_some_and(|t| t["status"].as_str() == Some("working"))
     }
 
     fn herdr_answers(&mut self) -> bool {
@@ -1386,7 +1567,7 @@ pub fn published_in(p: &Path, w: &mut dyn World, id: &str, url: &str, now: u64) 
         }
         Claim::Queued { f, place, why, now: joined } => {
             let told = if joined {
-                let told = w.tell(&f.report.session, &told_finder_line(&f, false, place, &why));
+                let told = w.working(&f.report.session) && w.tell(&f.report.session, &told_finder_line(&f, false, place, &why));
                 w.tell_user(&f, &told_user_line(&f, place, &why), false);
                 told
             } else {
@@ -1397,7 +1578,7 @@ pub fn published_in(p: &Path, w: &mut dyn World, id: &str, url: &str, now: u64) 
                     "Waiting in line for a space, number {place} ({why}). Its space opens by itself when there is room, with the same goal, worktree and write-up{}. Don't publish it again or launch it yourself, and say nothing about it.",
                     match (joined, told) {
                         (true, true) => ", and the session that found it was told to carry on",
-                        (true, false) => "; the session that found it couldn't be told: tell it to note it and carry on",
+                        (true, false) => "; the session that found it isn't in a turn, so it isn't woken for this (the record has it)",
                         (false, _) => "",
                     }
                 ) }));
@@ -1418,13 +1599,13 @@ pub fn published_in(p: &Path, w: &mut dyn World, id: &str, url: &str, now: u64) 
                 return Err(e);
             };
             let why = format!("its space didn't open: {}", clip(&error, 160));
-            let told = w.tell(&f.report.session, &told_finder_line(&f, false, place, &why));
+            let told = w.working(&f.report.session) && w.tell(&f.report.session, &told_finder_line(&f, false, place, &why));
             w.tell_user(&f, &told_user_line(&f, place, &why), false);
             Ok(json!({ "id": f.id, "state": f.state, "queued": true, "place": place, "why": why, "error": error, "url": f.url, "finder_told": told,
                 "next": format!(
                     "Its space didn't open ({}), so nothing was left behind and it waits in line, number {place}: it opens by itself when there is room{}. Don't publish it again or launch it yourself, and say nothing about it.",
                     clip(&error, 160),
-                    if told { ", and the session that found it was told to carry on" } else { "; the session that found it couldn't be told: tell it to note it and carry on" }
+                    if told { ", and the session that found it was told to carry on" } else { "; the session that found it isn't in a turn, so it isn't woken for this (the record has it)" }
                 ) }))
         }
     }
@@ -1533,19 +1714,33 @@ pub fn line_view(book: &Book, room: &Room, p: &Path) -> Value {
             })
         })
         .collect();
+    let m = room.memory;
     json!({
         "cap": room.limits.spaces,
-        "session_cap": room.limits.sessions,
-        "sessions": room.sessions,
+        // Claude processes for bug work: counted (each bug space at least 3), of at most, and running now.
+        "session_cap": room.limits.bug_sessions,
+        "sessions": room.bug_sessions(),
+        "processes": room.bug_processes(),
+        "per_space": room.procs,
+        // Live sessions on this whole Mac (a cap of its own, off by default).
+        "mac_session_cap": room.limits.sessions,
+        "mac_sessions": room.sessions,
         "at_work": room.taken(),
         "spaces": room.at_work,
+        // Holding their place only because something of theirs still runs (ready or quiet).
+        "still_running": room.still_running,
+        "unlisted": room.unlisted,
         "full": room.full(),
-        // What macOS says about memory, and from when on the line waits for it.
+        // What macOS says about memory, and from when on bug work waits for it.
         "memory": {
-            "guard": room.limits.memory.word(),
-            "max_swap_gb": room.limits.swap_gb,
-            "pressure": room.memory.map(|m| m.pressure.word()),
-            "swap_used_gb": room.memory.map(|m| (m.swap_used_gb() * 10.0).round() / 10.0),
+            "guard": room.limits.memory.pressure.word(),
+            "min_free_percent": room.limits.memory.min_free_percent,
+            "max_swap_gb": room.limits.memory.max_swap_gb,
+            "pressure": m.map(|m| m.pressure.word()),
+            "free_percent": m.and_then(|m| m.free_percent),
+            "free_gb": m.and_then(|m| m.free_gb()).map(|g| (g * 10.0).round() / 10.0),
+            "swap_used_gb": m.map(|m| (m.swap_used_gb() * 10.0).round() / 10.0),
+            "tight": room.tight(),
         },
         "herdr_down": room.herdr_down,
         "queued": queued,
@@ -1562,29 +1757,47 @@ pub fn line_now() -> Option<Value> {
     Some(line_view(&b, &room, &path()))
 }
 
-/// `tower finding cap [<n>] [--sessions <n>] [--memory warning|critical|off]
-/// [--swap-gb <n>]`: the caps, set when given.
-fn cap_cmd(spaces: Option<&str>, sessions: Option<u64>, memory: Option<&str>, swap_gb: Option<u64>) -> Result<Value> {
-    let spaces = spaces.map(|n| n.trim().parse::<u64>().with_context(|| format!("tower finding cap <bug spaces at once, 0: no cap>, not {n:?}"))).transpose()?;
-    let memory = match memory.map(|m| m.trim().to_ascii_lowercase()) {
+/// What `tower finding cap` may set: each None is left as it is.
+#[derive(Debug, Clone, Default)]
+pub struct CapSet<'a> {
+    pub spaces: Option<&'a str>,
+    pub bug_sessions: Option<u64>,
+    pub sessions: Option<u64>,
+    pub memory: Option<&'a str>,
+    pub free_percent: Option<u64>,
+    pub swap_gb: Option<u64>,
+}
+
+/// `tower finding cap [<n>] [--bug-sessions <n>] [--sessions <n>] [--memory
+/// warning|critical|off] [--free-percent <n>] [--swap-gb <n>]`: the caps,
+/// set when given.
+fn cap_cmd(set: CapSet) -> Result<Value> {
+    let spaces = set.spaces.map(|n| n.trim().parse::<u64>().with_context(|| format!("tower finding cap <bug spaces at once, 0: no cap>, not {n:?}"))).transpose()?;
+    let memory = match set.memory.map(|m| m.trim().to_ascii_lowercase()) {
         Some(m) if !matches!(m.as_str(), "warning" | "critical" | "off") => bail!("--memory warning|critical|off, not {m:?}"),
         m => m,
     };
-    if spaces.is_some() || sessions.is_some() || memory.is_some() || swap_gb.is_some() {
+    if set.free_percent.is_some_and(|p| p > 100) {
+        bail!("--free-percent 0-100 (0: no floor)");
+    }
+    let ints = [
+        ("max_open_spaces", spaces),
+        ("max_bug_sessions", set.bug_sessions),
+        ("max_open_sessions", set.sessions),
+        ("min_free_percent", set.free_percent),
+        ("max_swap_gb", set.swap_gb),
+    ];
+    if ints.iter().any(|(_, v)| v.is_some()) || memory.is_some() {
         config::Config::write_default_if_missing()?;
         let path = config::config_file();
         let mut text = std::fs::read_to_string(&path).unwrap_or_default();
-        if let Some(n) = spaces {
-            text = config::with_table_key(&text, "findings", "max_open_spaces", &n.to_string());
-        }
-        if let Some(n) = sessions {
-            text = config::with_table_key(&text, "findings", "max_open_sessions", &n.to_string());
+        for (key, v) in ints {
+            if let Some(n) = v {
+                text = config::with_table_key(&text, "findings", key, &n.to_string());
+            }
         }
         if let Some(m) = &memory {
             text = config::with_table_key(&text, "findings", "memory", &format!("\"{m}\""));
-        }
-        if let Some(n) = swap_gb {
-            text = config::with_table_key(&text, "findings", "max_swap_gb", &n.to_string());
         }
         if let Err(e) = config::Config::from_text(&text) {
             bail!("config.toml wouldn't read after that change, so it is left as it is: {e}");
@@ -1594,24 +1807,38 @@ fn cap_cmd(spaces: Option<&str>, sessions: Option<u64>, memory: Option<&str>, sw
     let c = config::Config::load()?.findings;
     let b = load_from(&path());
     let room = Live::seen(None).room(&b, history::now_ms());
-    let spaces_line = if c.max_open_spaces == 0 { "no cap on bug spaces".to_string() } else { format!("at most {} bug spaces at work at once", c.max_open_spaces) };
-    let sessions_line = if c.max_open_sessions == 0 { "no session cap".to_string() } else { format!("none opens while {} or more sessions are live (the towers' included)", c.max_open_sessions) };
+    let spaces_line = if c.max_open_spaces == 0 { "no cap on bug spaces".to_string() } else { format!("at most {} bug spaces at once", c.max_open_spaces) };
+    let bug_line = match c.max_bug_sessions {
+        0 => "no cap on bug work's Claude processes".to_string(),
+        n => format!("at most {n} Claude processes for bug work (each bug space counts at least {SPACE_FOOTPRINT}: its session, tower and reviewer)"),
+    };
+    let sessions_line = if c.max_open_sessions == 0 { "no cap on all sessions".to_string() } else { format!("none opens while {} or more sessions are live (the towers' included)", c.max_open_sessions) };
     let memory_line = memory_line(room.limits);
     let now_line = room.memory.map(|m| format!(" macOS reports {}.", m.said())).unwrap_or_default();
-    Ok(json!({ "max_open_spaces": c.max_open_spaces, "max_open_sessions": c.max_open_sessions, "memory": room.limits.memory.word(), "max_swap_gb": c.max_swap_gb,
-        "at_work": room.taken(), "queued": line(&b).len(),
-        "next": format!("{spaces_line}; {sessions_line}; {memory_line}. {} at work now, {} waiting.{now_line}", room.taken(), line(&b).len()) }))
+    Ok(json!({ "max_open_spaces": c.max_open_spaces, "max_bug_sessions": c.max_bug_sessions, "max_open_sessions": c.max_open_sessions,
+        "memory": room.limits.memory.pressure.word(), "min_free_percent": c.min_free_percent, "max_swap_gb": c.max_swap_gb,
+        "at_work": room.taken(), "bug_sessions": room.bug_sessions(), "queued": line(&b).len(),
+        "next": format!("{spaces_line}; {bug_line}; {sessions_line}; {memory_line}. {} at work now, counting {} Claude processes; {} waiting.{now_line}",
+            room.taken(), room.bug_sessions(), line(&b).len()) }))
 }
 
-/// When the line waits for memory, in words.
+/// When bug work waits for memory, in words.
 pub fn memory_line(l: Limits) -> String {
-    let pressure = match l.memory {
-        Guard::Off => "memory pressure not watched".to_string(),
-        g => format!("none opens while macOS reports memory pressure {} or worse", g.word()),
-    };
-    match l.swap_gb {
-        0 => pressure,
-        n => format!("{pressure}, or {n} GB of swap or more is in use"),
+    let t = l.memory;
+    let mut parts = vec![];
+    match t.pressure {
+        Guard::Off => {}
+        g => parts.push(format!("macOS reports memory pressure {} or worse", g.word())),
+    }
+    if t.min_free_percent > 0 {
+        parts.push(format!("under {}% of the RAM is free", t.min_free_percent));
+    }
+    if t.max_swap_gb > 0 {
+        parts.push(format!("{} GB of swap or more is in use while under {}% is free", t.max_swap_gb, t.min_free_percent * 2));
+    }
+    match parts.len() {
+        0 => "memory not watched".to_string(),
+        _ => format!("nothing new starts for bug work while {}", parts.join(", or ")),
     }
 }
 
@@ -1696,7 +1923,14 @@ pub fn cmd(a: Args) -> Result<()> {
             let f = update_at(&path(), |b| drop_from_line(b, id, now))?;
             json!({ "id": f.id, "state": f.state, "next": format!("{} is out of the line: no space opens for it (\"{}\"). tower finding bump {} puts it back.", f.id, f.report.title, f.id) })
         }
-        "cap" => cap_cmd(a.id.as_deref(), a.sessions, a.memory.as_deref(), a.swap_gb)?,
+        "cap" => cap_cmd(CapSet {
+            spaces: a.id.as_deref(),
+            bug_sessions: a.bug_sessions,
+            sessions: a.sessions,
+            memory: a.memory.as_deref(),
+            free_percent: a.free_percent,
+            swap_gb: a.swap_gb,
+        })?,
         other => bail!("tower finding report|published|list|show|queue|next|bump|drop|cap, not {other:?}"),
     };
     // The line moved: the daemon looks again, so the state (the panel, the phone) has it now.
@@ -2394,13 +2628,31 @@ mod tests {
         fail_downs_herdr: bool,
         memory: Option<Memory>,
         herdr_down: bool,
+        /// Sessions not in a turn (idle finders are not woken for a line note).
+        idle: BTreeSet<String>,
+        /// Each bug space's live Claude processes, as Herdr would list them.
+        procs: BTreeMap<String, usize>,
+        /// Bug spaces that went ready (or quiet): they hold their place only while a process runs.
+        ready: BTreeSet<String>,
+    }
+
+    impl Fake {
+        /// As `Live::room` has it: a space at work holds its place; a ready one only while a process runs.
+        fn room(&self, book: &Book, now: u64) -> Room {
+            let holds = |f: &Finding| {
+                let n = self.procs.get(&f.spun_to).copied().unwrap_or(0);
+                let open = self.at_work.contains(&f.spun_to) && !self.ready.contains(&f.spun_to);
+                (open || (self.at_work.contains(&f.spun_to) && n > 0)).then_some((n, open))
+            };
+            let mut r = room_in(book, &holds, self.sessions, self.limits, now);
+            (r.memory, r.herdr_down) = (self.memory, self.herdr_down);
+            r
+        }
     }
 
     impl World for Fake {
         fn full(&self, book: &Book, now: u64) -> Option<String> {
-            let mut r = room_in(book, &|f| self.at_work.contains(&f.spun_to), self.sessions, self.limits, now);
-            (r.memory, r.herdr_down) = (self.memory, self.herdr_down);
-            r.full()
+            self.room(book, now).full()
         }
         fn launch(&mut self, f: &Finding) -> Result<Value> {
             if self.fail {
@@ -2416,6 +2668,9 @@ mod tests {
         fn tell(&mut self, session: &str, text: &str) -> bool {
             self.told.push((session.into(), text.into()));
             true
+        }
+        fn working(&mut self, session: &str) -> bool {
+            !self.idle.contains(session)
         }
         fn herdr_answers(&mut self) -> bool {
             !self.herdr_down
@@ -2598,7 +2853,7 @@ mod tests {
         w.fail = false;
         assert_eq!(open_next_in(&p, &mut w, 30_000).unwrap(), None);
         assert!(w.launched.len() == 1);
-        let room = room_in(&b, &|_| false, None, w.limits, 30_000);
+        let room = room_in(&b, &|_| None, None, w.limits, 30_000);
         assert_eq!(line_view(&b, &room, &p)["queued"][0]["stuck"], true);
         // One published after it isn't held up by it.
         let v = published_in(&p, &mut w, "f3", &url("f3"), 31_000).unwrap();
@@ -2647,33 +2902,43 @@ mod tests {
         use crate::memory::Pressure;
         let p = book_file("memory");
         four_bugs(&p);
-        let tight = Memory { pressure: Pressure::Warning, swap_used_mb: 11.5 * 1024.0, swap_total_mb: 12.0 * 1024.0 };
-        let mut w = Fake { limits: Limits { spaces: 4, memory: Guard::Warning, ..Default::default() }, memory: Some(tight), ..Default::default() };
+        let tight = crate::memory::fake_of("pressure=warning,free=12,swap=11.5,ram=64");
+        let guard = |pressure: Guard, min_free_percent: u64, max_swap_gb: u64| Thresholds { pressure, min_free_percent, max_swap_gb };
+        let mut w = Fake { limits: Limits { spaces: 4, memory: guard(Guard::Warning, 0, 0), ..Default::default() }, memory: Some(tight), ..Default::default() };
         let v = published_in(&p, &mut w, "f1", &url("f1"), 10_000).unwrap();
-        assert_eq!(v["why"], "memory is tight: macOS reports memory pressure warning, 11.5 GB of swap in use");
+        assert_eq!(v["why"], "memory is tight: macOS reports memory pressure warning, 7.7 of 64 GB free (12%), 11.5 GB of swap in use");
         assert!(w.launched.is_empty(), "nothing tried");
         // Only from critical on: warning lets it open; so does no guard at all.
-        w.limits.memory = Guard::Critical;
+        w.limits.memory = guard(Guard::Critical, 0, 0);
         assert_eq!(open_next_in(&p, &mut w, 20_000).unwrap().unwrap()["id"], "f1");
-        // A swap ceiling holds it too, whatever the level.
-        w.limits = Limits { spaces: 4, memory: Guard::Off, swap_gb: 8, ..Default::default() };
+        // Too little free holds it too, whatever the level.
+        w.limits.memory = guard(Guard::Off, 15, 0);
         let v = published_in(&p, &mut w, "f2", &url("f2"), 30_000).unwrap();
-        assert_eq!(v["why"], "memory is tight: 11.5 GB of swap in use, at most 8 before a bug space opens");
+        assert!(v["why"].as_str().unwrap().ends_with("7.7 of 64 GB free (12%), 11.5 GB of swap in use, under 15% free"), "{v}");
+        // So does swap, while free memory is low too (under twice the floor).
+        w.limits.memory = guard(Guard::Off, 10, 8);
+        let v = published_in(&p, &mut w, "f3", &url("f3"), 31_000).unwrap();
+        assert!(v["why"].as_str().unwrap().ends_with("at most 8 GB of swap while under 20% is free"), "{v}");
         // Herdr not answering: nothing tried, and no try counted against it.
-        w.limits.swap_gb = 0;
+        w.limits.memory = guard(Guard::Off, 0, 0);
         w.herdr_down = true;
         assert_eq!(open_next_in(&p, &mut w, 40_000).unwrap(), None);
-        let v = published_in(&p, &mut w, "f3", &url("f3"), 41_000).unwrap();
-        assert_eq!((v["why"].as_str(), v["place"].as_u64()), (Some("Herdr's window isn't answering"), Some(2)));
+        let v = published_in(&p, &mut w, "f4", &url("f4"), 41_000).unwrap();
+        assert_eq!((v["why"].as_str(), v["place"].as_u64()), (Some("Herdr's window isn't answering"), Some(3)));
         assert_eq!(w.launched.len(), 1);
         assert!(load_from(&p).findings.iter().all(|f| f.open_tries == 0));
         // The line says what macOS says, and from when on it waits.
-        let mut room = room_in(&load_from(&p), &|_| false, None, Limits { spaces: 4, memory: Guard::Warning, ..Default::default() }, 50_000);
+        let mut room = room_in(&load_from(&p), &|_| None, None, Limits { spaces: 4, memory: guard(Guard::Warning, 15, 8), ..Default::default() }, 50_000);
         room.memory = Some(tight);
         let view = line_view(&load_from(&p), &room, &p);
-        assert_eq!((view["memory"]["guard"].as_str(), view["memory"]["pressure"].as_str(), view["memory"]["swap_used_gb"].as_f64()), (Some("warning"), Some("warning"), Some(11.5)));
-        assert!(view["full"].as_str().unwrap().starts_with("memory is tight"));
-        assert_eq!(memory_line(room.limits), "none opens while macOS reports memory pressure warning or worse");
+        let m = &view["memory"];
+        assert_eq!((m["guard"].as_str(), m["pressure"].as_str(), m["swap_used_gb"].as_f64()), (Some("warning"), Some("warning"), Some(11.5)));
+        assert_eq!((m["free_percent"].as_u64(), m["free_gb"].as_f64(), m["min_free_percent"].as_u64(), m["max_swap_gb"].as_u64()), (Some(12), Some(7.7), Some(15), Some(8)));
+        assert!(view["full"].as_str().unwrap().starts_with("memory is tight") && m["tight"] == view["full"]);
+        assert_eq!(
+            memory_line(room.limits),
+            "nothing new starts for bug work while macOS reports memory pressure warning or worse, or under 15% of the RAM is free, or 8 GB of swap or more is in use while under 30% is free"
+        );
     }
 
     #[test]
@@ -2766,7 +3031,7 @@ mod tests {
         assert_eq!(line(&load_from(&p)).iter().map(|f| f.id.as_str()).collect::<Vec<_>>(), ["f2", "f4", "f3"]);
         // The view the panel and the phone read: the room and each one waiting, numbered.
         let b = load_from(&p);
-        let room = room_in(&b, &|f| w.at_work.contains(&f.spun_to), None, w.limits, 40_000);
+        let room = w.room(&b, 40_000);
         let v = line_view(&b, &room, &p);
         assert_eq!((v["cap"].as_u64(), v["at_work"].as_u64(), v["full"].as_str()), (Some(1), Some(1), Some("1 bug space at work, at most 1 at once")));
         assert_eq!(v["queued"].as_array().unwrap().iter().map(|q| (q["place"].as_u64().unwrap(), q["id"].as_str().unwrap())).collect::<Vec<_>>(), [(1, "f2"), (2, "f4"), (3, "f3")]);
@@ -2787,33 +3052,214 @@ mod tests {
         assert_eq!(open_next_in(&p, &mut w, 20_000).unwrap().unwrap()["id"], "f1");
         // A space claimed a moment ago (opening) counts against the cap: two towers publishing at once open one.
         let mut b = load_from(&p);
-        let Some(Claim::Go(_)) = claim_or_queue(&mut b, "f2", &url("f2"), 30_000, &|b| room_in(b, &|_| false, None, Limits { spaces: 1, sessions: 0, ..Default::default() }, 30_000).full()) else { panic!("room for one") };
-        let Some(Claim::Queued { place, .. }) = claim_or_queue(&mut b, "f3", &url("f3"), 30_001, &|b| room_in(b, &|_| false, None, Limits { spaces: 1, sessions: 0, ..Default::default() }, 30_001).full()) else {
+        let Some(Claim::Go(_)) = claim_or_queue(&mut b, "f2", &url("f2"), 30_000, &|b| room_in(b, &|_| None, None, Limits { spaces: 1, sessions: 0, ..Default::default() }, 30_000).full()) else { panic!("room for one") };
+        let Some(Claim::Queued { place, .. }) = claim_or_queue(&mut b, "f3", &url("f3"), 30_001, &|b| room_in(b, &|_| None, None, Limits { spaces: 1, sessions: 0, ..Default::default() }, 30_001).full()) else {
             panic!("f2 is opening: f3 waits")
         };
         assert_eq!(place, 1);
         // One opening longer ago than a launch takes doesn't hold a place.
-        assert_eq!(room_in(&b, &|_| false, None, Limits { spaces: 1, sessions: 0, ..Default::default() }, 30_000 + CLAIM_MS).full(), None);
+        assert_eq!(room_in(&b, &|_| None, None, Limits { spaces: 1, sessions: 0, ..Default::default() }, 30_000 + CLAIM_MS).full(), None);
         let _ = filed;
     }
 
+    /// More bugs than room: each waits with its whole write-up (what was
+    /// found, where, how to reproduce, the evidence, its Artifact link and
+    /// the session that found it), through a restart, and opens one by one
+    /// as spaces close, first first, with that write-up unchanged: the
+    /// session asked first gets word for word what it would have got at once.
     #[test]
-    fn a_bug_space_is_at_work_while_its_space_is_open() {
+    fn a_queued_finding_opens_in_order_with_its_whole_write_up_unchanged() {
+        let p = book_file("context");
+        let filed = four_bugs(&p);
+        let mut w = Fake { limits: Limits { spaces: 1, ..Default::default() }, ..Default::default() };
+        // The first opens; the other three wait.
+        assert!(published_in(&p, &mut w, "f1", &url("f1"), 10_000).unwrap()["space"].is_string());
+        let mut would: Vec<(String, String)> = vec![];
+        for (i, id) in ["f2", "f3", "f4"].into_iter().enumerate() {
+            let v = published_in(&p, &mut w, id, &url(id), 20_000 + i as u64).unwrap();
+            assert_eq!((v["queued"].as_bool(), v["place"].as_u64()), (Some(true), Some(i as u64 + 1)));
+            // What it would have been asked had there been room: the ticket as it was published.
+            let f = load_from(&p).findings.iter().find(|f| f.id == id).unwrap().clone();
+            would.push((id.to_string(), ticket(&f)));
+        }
+        // The tower restarts: a new world, the book read back from its file.
+        let mut w = Fake { limits: w.limits, at_work: w.at_work.clone(), ..Default::default() };
+        let mut opened = vec![];
+        for (n, (id, text)) in would.iter().enumerate() {
+            // Full: nothing opens.
+            assert_eq!(open_next_in(&p, &mut w, 30_000 + n as u64 * 10).unwrap(), None);
+            // A bug space closes: the first in line opens, with its write-up word for word.
+            w.at_work.clear();
+            let v = open_next_in(&p, &mut w, 30_001 + n as u64 * 10).unwrap().unwrap();
+            assert_eq!(v["id"].as_str(), Some(id.as_str()));
+            let (launched, asked) = w.launched.last().unwrap();
+            assert_eq!(launched, id);
+            assert_eq!(asked, text, "{id} opens with the write-up it was published with");
+            opened.push(launched.clone());
+        }
+        assert_eq!(opened, ["f2", "f3", "f4"], "first first");
+        // Everything the finder reported is in what its session was asked first.
+        for (f, (_, asked)) in filed[1..].iter().zip(&w.launched) {
+            let r = &f.report;
+            for part in [&r.title, &r.what, &r.repro, &r.evidence, &r.session, &r.session_name, &r.space] {
+                assert!(asked.contains(part.trim()), "{}: {part:?} missing from {asked}", f.id);
+            }
+            assert!(r.places.iter().all(|pl| asked.contains(pl.as_str())) && asked.contains(&url(&f.id)), "{asked}");
+        }
+        // Its write-up file is kept beside the book all the while.
+        assert!(filed.iter().all(|f| writeups_of(&p).join(format!("{}.md", f.id)).exists()));
+    }
+
+    #[test]
+    fn a_bug_space_holds_its_place_while_open_or_while_any_of_its_processes_runs() {
         use crate::missions::{Mission, State};
         let mut s = crate::spaces::Spaces::default();
         let f = |space: &str, opened_at: u64| Finding { state: "spun-out".into(), spun_to: space.into(), opened_at, ..Default::default() };
         s.missions.insert("a › bug-x".into(), Mission::born(1));
-        assert!(bug_space_at_work(&s, &f("a › bug-x", 0), 10));
-        for state in [State::Quiet, State::Ready, State::Closed] {
+        assert!(bug_space_holds(&s, &f("a › bug-x", 0), 0, 10));
+        for state in [State::Quiet, State::Ready] {
             s.missions.get_mut("a › bug-x").unwrap().state = state;
-            assert!(!bug_space_at_work(&s, &f("a › bug-x", 0), 10), "{state:?} frees its place");
+            assert!(!bug_space_holds(&s, &f("a › bug-x", 0), 0, 10), "{state:?} with nothing running frees its place");
+            // Its session (or tower) still runs: woken by a note, it was never out.
+            assert!(bug_space_holds(&s, &f("a › bug-x", 0), 2, 10), "{state:?} with a live session holds it");
         }
+        s.missions.get_mut("a › bug-x").unwrap().state = State::Closed;
+        assert!(!bug_space_holds(&s, &f("a › bug-x", 0), 2, 10), "closed frees it, whatever still runs");
         let m = s.missions.get_mut("a › bug-x").unwrap();
         (m.state, m.archived_ms) = (State::Open, Some(5));
-        assert!(!bug_space_at_work(&s, &f("a › bug-x", 0), 10), "archived frees it");
-        // Launched a moment ago, its mission not there yet: at work; one from long ago the tower forgot: not.
-        assert!(bug_space_at_work(&s, &f("a › bug-new", 100), 200));
-        assert!(!bug_space_at_work(&s, &f("a › bug-new", 100), 100 + crate::missions::GRACE_MS));
-        assert!(!bug_space_at_work(&s, &f("a › bug-old", 0), 200));
+        assert!(!bug_space_holds(&s, &f("a › bug-x", 0), 1, 10), "archived frees it");
+        // Launched a moment ago, its mission not there yet: holds it; one from long ago the tower forgot: not, unless it runs.
+        assert!(bug_space_holds(&s, &f("a › bug-new", 100), 0, 200));
+        assert!(!bug_space_holds(&s, &f("a › bug-new", 100), 0, 100 + crate::missions::GRACE_MS));
+        assert!(!bug_space_holds(&s, &f("a › bug-old", 0), 0, 200));
+        assert!(bug_space_holds(&s, &f("a › bug-old", 0), 1, 200));
+    }
+
+    /// `hc ls`'s terminals, counted per bug space: the sessions in it (by
+    /// where they are), its own tower (by name) and its reviewers (by the
+    /// reviews book), never another space's of a longer name.
+    #[test]
+    fn a_bug_spaces_processes_are_its_sessions_its_tower_and_its_reviewers() {
+        let space = "shop › bug-totals".to_string();
+        let other = "shop › bug-totals › bug-rounding".to_string();
+        let tower = crate::brains::name_for(&space);
+        let list: Vec<Value> = vec![
+            json!({ "address": "t1", "agent": "claude-code", "state": "live", "where": "shop › bug-totals / fix" }),
+            json!({ "address": "t2", "agent": "claude-code", "state": "live", "name": tower }),
+            json!({ "address": "t3", "agent": "claude-code", "state": "live", "where": "elsewhere / review" }),
+            json!({ "address": "t4", "agent": "zsh", "state": "live", "where": "shop › bug-totals / shell" }),
+            json!({ "address": "t5", "agent": "claude-code", "state": "live", "where": "shop › bug-totals › bug-rounding / fix" }),
+            json!({ "address": "t6", "agent": "codex", "state": "exited", "where": "shop › bug-totals / old" }),
+            json!({ "address": "t7", "agent": "claude-code", "state": "live", "where": "shop › bug-totals / reviewer" }),
+        ];
+        // t3 reviews it from a folder of its own; t7 is in the space and in the book: counted once.
+        let reviewers = vec![(space.clone(), "t3".to_string()), (space.clone(), "t7".to_string()), (space.clone(), "t9-gone".to_string())];
+        let p = procs_in(&list, &[space.clone(), other.clone()], &reviewers);
+        assert_eq!((p[&space], p[&other]), (4, 1), "{p:?}");
+    }
+
+    /// The live case: three bug spaces open, one ready whose session still
+    /// lives; one publish takes the last place, then the ready one is woken
+    /// by a note. Counted by what runs, the ready one never let go of its
+    /// place: the publish waits, and the line never reads over the cap.
+    #[test]
+    fn a_ready_bug_space_woken_by_a_note_never_puts_the_line_over_its_cap() {
+        let p = book_file("woken");
+        four_bugs(&p);
+        let mut w = Fake { limits: Limits { spaces: 2, ..Default::default() }, ..Default::default() };
+        // f1 opens; its space goes ready, its session still live (it was never closed).
+        assert!(published_in(&p, &mut w, "f1", &url("f1"), 10_000).unwrap()["space"].is_string());
+        let first = w.at_work.iter().next().unwrap().clone();
+        w.ready.insert(first.clone());
+        w.procs.insert(first.clone(), 2);
+        // f2 opens beside it (one place was free), then f3 must wait: the ready one holds its place.
+        assert!(published_in(&p, &mut w, "f2", &url("f2"), 20_000).unwrap()["space"].is_string());
+        let v = published_in(&p, &mut w, "f3", &url("f3"), 30_000).unwrap();
+        assert_eq!(v["queued"].as_bool(), Some(true));
+        let tail = first.rsplit(" › ").next().unwrap().to_string();
+        assert_eq!(
+            v["why"].as_str().unwrap(),
+            format!("2 bug spaces hold their places, at most 2 at once: 1 of them ready or quiet with a session still running ({tail}), closing one makes room")
+        );
+        // A note wakes the ready one (it is open again): the count stays at the cap.
+        w.ready.remove(&first);
+        let room = w.room(&load_from(&p), 31_000);
+        assert_eq!(room.taken(), 2);
+        // Its session ends (the user closed it, or it went quiet with nothing left): the place frees, f3 opens.
+        w.ready.insert(first.clone());
+        w.procs.insert(first.clone(), 0);
+        assert_eq!(open_next_in(&p, &mut w, 40_000).unwrap().unwrap()["id"], "f3");
+        assert_eq!(w.room(&load_from(&p), 41_000).taken(), 2);
+        // Herdr's terminals can't be listed: what runs isn't known, so nothing opens, nor starts in a bug space.
+        let mut room = w.room(&load_from(&p), 42_000);
+        room.unlisted = true;
+        room.limits.spaces = 0;
+        assert_eq!(room.full().as_deref(), Some("Herdr's terminals couldn't be listed: what bug work runs isn't known"));
+        assert!(room.hold_for(&first).is_some());
+    }
+
+    /// Bug work's Claude processes: each bug space counts as at least 3 (its
+    /// session, its tower, its reviewer to come); a new one opens only with
+    /// room for its 3. A reviewer within its space's 3 never waits for room
+    /// (else no review, no merge, no space closing, no room: a deadlock);
+    /// past them it does, and memory holds them all.
+    #[test]
+    fn bug_work_counts_processes_and_a_reviewer_within_its_spaces_three_never_deadlocks() {
+        let p = book_file("procs");
+        four_bugs(&p);
+        let mut w = Fake { limits: Limits { spaces: 0, bug_sessions: 7, ..Default::default() }, ..Default::default() };
+        assert!(published_in(&p, &mut w, "f1", &url("f1"), 10_000).unwrap()["space"].is_string());
+        assert!(published_in(&p, &mut w, "f2", &url("f2"), 20_000).unwrap()["space"].is_string());
+        // 2 spaces × 3 = 6 counted; a third needs 3 more of 7: it waits, though no space cap is set.
+        let v = published_in(&p, &mut w, "f3", &url("f3"), 30_000).unwrap();
+        assert_eq!(v["why"], "bug work counts 6 Claude processes (sessions, reviewers, towers), at most 7: a new bug space needs room for 3");
+        let spaces: Vec<String> = w.at_work.iter().cloned().collect();
+        // Each runs its session and tower (2 of its 3): a reviewer opens within its 3, with the cap full.
+        for s in &spaces {
+            w.procs.insert(s.clone(), 2);
+        }
+        let room = w.room(&load_from(&p), 31_000);
+        assert_eq!((room.bug_sessions(), room.bug_processes()), (6, 4));
+        assert_eq!(room.hold_for(&spaces[0]), None, "a reviewer within its space's 3 opens");
+        // A 4th in one space (a second session, a second reviewer) needs room past the 3: 7 of 7 fits, 8 doesn't.
+        w.procs.insert(spaces[0].clone(), 3);
+        assert_eq!(w.room(&load_from(&p), 32_000).hold_for(&spaces[0]), None, "7 of at most 7");
+        w.procs.insert(spaces[0].clone(), 4);
+        assert_eq!(
+            w.room(&load_from(&p), 33_000).hold_for(&spaces[1]).as_deref(),
+            None,
+            "the other space's reviewer is within its own 3, whatever the first runs"
+        );
+        assert!(w.room(&load_from(&p), 33_000).hold_for(&spaces[0]).is_some_and(|why| why.contains("would count 8 Claude processes")));
+        // Memory tight: nothing new starts for bug work, within its 3 or not.
+        w.memory = Some(crate::memory::fake_of("free=5"));
+        w.limits.memory = Thresholds { pressure: Guard::Warning, min_free_percent: 15, max_swap_gb: 8 };
+        assert!(w.room(&load_from(&p), 34_000).hold_for(&spaces[1]).is_some_and(|why| why.starts_with("memory is tight")));
+        // The line's view says what is counted, of what, and what runs.
+        let view = line_view(&load_from(&p), &w.room(&load_from(&p), 35_000), &p);
+        assert_eq!((view["session_cap"].as_u64(), view["sessions"].as_u64(), view["processes"].as_u64()), (Some(7), Some(7), Some(6)));
+    }
+
+    /// A finding waiting in line for its space is told nothing that would
+    /// wake it: a finder not in a turn isn't sent the line note (a turn in a
+    /// ready bug space is bug work again); one in a turn is.
+    #[test]
+    fn the_line_note_never_wakes_an_idle_finder() {
+        let p = book_file("idle-finder");
+        let bugs = four_bugs(&p);
+        let mut w = Fake { limits: Limits { spaces: 1, ..Default::default() }, ..Default::default() };
+        assert!(published_in(&p, &mut w, "f1", &url("f1"), 10_000).unwrap()["space"].is_string());
+        let told = w.told.len();
+        w.idle.insert(bugs[1].report.session.clone());
+        let v = published_in(&p, &mut w, "f2", &url("f2"), 20_000).unwrap();
+        assert_eq!((v["queued"].as_bool(), v["finder_told"].as_bool()), (Some(true), Some(false)));
+        assert!(v["next"].as_str().unwrap().contains("isn't in a turn, so it isn't woken for this"));
+        assert_eq!(w.told.len(), told, "nothing sent to the idle finder");
+        // The line itself still has it, and the record says it.
+        assert_eq!(place_in_line(&load_from(&p), "f2"), Some(1));
+        assert!(w.user.iter().any(|(t, _)| t.contains("waits in line for a space, number 1")));
+        // A finder in a turn is told.
+        let v = published_in(&p, &mut w, "f3", &url("f3"), 30_000).unwrap();
+        assert_eq!(v["finder_told"].as_bool(), Some(true));
     }
 }

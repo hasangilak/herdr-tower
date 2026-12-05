@@ -679,32 +679,66 @@ placed right after it in Herdr's list, and linked to it: its mission keeps
 Herdr has no fork of a space; this is the closest it allows. A finding from
 a muted space isn't said.
 
-**Bug spaces wait in line.** At most `[findings] max_open_spaces` (4 by
-default; 0: no cap) bug spaces work at once: those whose space is open,
-not quiet, ready, closed or archived, and those opening. With
-`[findings] max_open_sessions` set (0, off, by default), none opens either
-while that many Claude Code and Codex sessions are live on the Mac, the
-towers' own included. Nor while memory is tight: macOS reports memory
-pressure at `[findings] memory` or worse (`"warning"` by default,
-`"critical"`, or `"off"`), or `[findings] max_swap_gb` of swap is in use
-(0, off, by default: macOS keeps pages in swap long after the pressure is
-gone, so its level is the signal that eases). Nor while Herdr doesn't
-answer. A finding published while they are full doesn't
-open its space, nor does one published while others wait (first come,
-first opened): it waits in line (`queued` in `findings.json`, kept across
-restarts with everything its space needs: its id, title, write-up file,
-Artifact link, repo, places, repro, evidence, the space it was found in and
-its finder), with no space and no tower of its own. Its finder is still
-told to note it and carry on (with its number in line), and a repeat of it
-joins it there. When a bug space closes, goes quiet or ready, or is
-archived (or the cap is raised), the daemon opens the first in line, once
-there has been room for 40 s, one a look: the same goal, worktree and
-handoff as `published`, its session given the write-up and the link, its
-finder and whoever found it again told where it went, the user told once.
-A space that doesn't open leaves nothing behind (see below) and puts its
-finding in line, last, with why, its finder told to carry on, as if it had
-been full: a publish never falls back to a draft. After three such tries
-it waits for the user (`bump`), and the others go ahead of it.
+**Bug spaces wait in line.** Bug work has two caps and a memory guard,
+all in `[findings]`, and every way bug work starts goes through them:
+
+- **Spaces.** At most `max_open_spaces` (4 by default; 0: no cap) bug
+  spaces at once, those opening counted. A bug space holds its place while
+  it is open (not quiet, ready, closed or archived) or while any of its
+  Claude processes still runs: a ready space whose session lives keeps its
+  place, so a note or the user's words waking it never put the count over
+  the cap.
+- **Claude processes.** At most `max_bug_sessions` (12 by default; 0: no
+  cap) Claude processes for bug work: each bug space's sessions, its own
+  tower and its reviewers (by the reviews book), each space counted as at
+  least 3 (its session, tower and reviewer to come: about 1.1 GB, and 0.5 GB
+  more for the reviewer, on an M-series Mac). A new space opens only with
+  room for its 3. A space's tower or reviewer within its 3 never waits for
+  room (no review, no merge, no space closing: a deadlock); past them (a
+  fourth process: a second session, a fix session) it does. `[findings]
+  max_open_sessions` (0, off) is a cap on every live session on the Mac.
+- **Memory.** Nothing new starts for bug work (no space, session, reviewer
+  or tower) while macOS reports memory pressure at `memory` or worse
+  (`"warning"` by default, `"critical"`, `"off"`), while less than
+  `min_free_percent` of the RAM is free (15 by default: macOS's "memory free
+  percentage", `kern.memorystatus_level`), or while `max_swap_gb` of swap is
+  in use (8 by default) and under twice that floor is free (swap alone
+  doesn't hold: macOS keeps pages in swap long after the pressure is gone).
+  When memory stays tight `stop_idle_towers_after_s` (120 s; 0: never), the
+  own towers of bug spaces whose sessions and tower are idle stop, and start
+  again once it eases (their questions go to the main tower meanwhile).
+  `HERDER_TOWER_MEMORY="pressure=warning,free=8,swap=12,ram=64"` stands in
+  for macOS (tests, live checks).
+- **Herdr.** Nor while Herdr's window doesn't answer.
+
+The paths: `tower finding published` and the daemon's next both wait in
+line; a bug space's own tower waits (`brains`); its PR's reviewer waits
+under review (`waits` in `reviews.json`, its chip "Review waits to open:
+…", never ended for not having opened, opened by the sweep once there is
+room); `tower start --space <bug space>` (a fix session, a helper, the
+user) is refused with why unless `--force`. A re-filed finding of a closed
+space is a new finding and waits like any other. `tower launch` opens no
+bug space (no finding behind it, nothing counts it), and a restart's
+reopen offer is the user's to press.
+
+A finding published while they are full doesn't open its space, nor does
+one published while others wait (first come, first opened): it waits in
+line (`queued` in `findings.json`, kept across restarts with everything its
+space needs: its id, title, write-up file, Artifact link, repo, places,
+repro, evidence, the space it was found in and its finder), with no space
+and no tower of its own. Its finder is told to note it and carry on (with
+its number in line) only while it is in a turn: an idle one isn't woken
+for it (a turn in a ready bug space is bug work again); the record has it.
+A repeat of it joins it there. When a bug space closes, or goes quiet or
+ready with nothing of it left running, or is archived (or a cap is
+raised), the daemon opens the first in line, once there has been room for
+40 s, one a look: the same goal, worktree and handoff as `published`, its
+session given the write-up (word for word what it would have got at once)
+and the link, its finder and whoever found it again told where it went, the
+user told once. A space that doesn't open leaves nothing behind (see below)
+and puts its finding in line, last, with why, its finder told to carry on,
+as if it had been full: a publish never falls back to a draft. After three
+such tries it waits for the user (`bump`), and the others go ahead of it.
 
 **A launch that opens no session keeps nothing.** When none of a launch's
 sessions opens (Herdr's window hung, say), the space it made is taken back:
@@ -719,16 +753,17 @@ tower finding queue          # or `tower findings`: the room, and what waits, nu
 tower finding bump f12       # first in line (a dropped one comes back in)
 tower finding drop f12       # out of the line: its space never opens
 tower finding next           # opens the first now, if there is room
-tower finding cap 4 --sessions 120   # the caps (config.toml [findings])
-tower finding cap --memory critical  # wait only for critical memory pressure (warning|critical|off)
-tower finding cap --swap-gb 8        # and while 8 GB of swap or more is in use (0: off)
+tower finding cap 4 --bug-sessions 12  # the caps (config.toml [findings]); --sessions: all live sessions
+tower finding cap --memory critical    # wait only for critical memory pressure (warning|critical|off)
+tower finding cap --free-percent 15    # and while under 15% of the RAM is free (0: off)
+tower finding cap --swap-gb 8          # and while 8 GB of swap is in use and under 30% free (0: off)
 ```
 
 `tower missions`, the state's `missions.findings` (the panel's All view and
-Settings, the phone) and `GET /v1/findings/queue` carry the line. The cap
-bounds the bug spaces at work, not processes: a ready bug space keeps its
-sessions (and its tower) until it closes; the session cap is the bound on
-those.
+Settings, the phone) and `GET /v1/findings/queue` carry the line: the
+spaces holding their place, the Claude processes counted (`sessions`, of
+`session_cap`) and running (`processes`, `per_space`), and what macOS says
+(`memory`: pressure, free share and GB, swap, `tight`).
 
 #### MCP servers by account
 

@@ -670,6 +670,12 @@ pub struct SpaceNow {
     pub over: bool,
     /// Herdr's window is open and no longer has it.
     pub gone: bool,
+    /// A bug space whose own brain waits for room or memory
+    /// (`findings::Room::hold_for`): not started while it says why.
+    pub held: Option<String>,
+    /// A bug space whose own brain stops now: memory has stayed tight a
+    /// while, and its sessions and its brain are idle.
+    pub shed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -711,6 +717,12 @@ pub fn step(lives: &mut BTreeMap<String, Life>, spaces: &BTreeMap<String, SpaceN
             if now.saturating_sub(since) >= STEADY_MS {
                 (life.tries, life.next_try_ms) = (0, 0);
             }
+            if s.shed {
+                // Started again once memory eases (`held` keeps it off till then), no try counted.
+                out.push(Do::Stop { space: name.clone(), why: "memory stays tight and its space is idle" });
+                life.up_since_ms = None;
+                continue;
+            }
             if !wanted && (s.gone || idle_long) {
                 out.push(Do::Stop { space: name.clone(), why: if s.gone { "its space is gone" } else { "no session there for a few minutes" } });
                 lives.remove(&name);
@@ -718,7 +730,8 @@ pub fn step(lives: &mut BTreeMap<String, Life>, spaces: &BTreeMap<String, SpaceN
             continue;
         }
         life.up_since_ms = None;
-        if wanted && main_up && now >= life.held_until_ms && now >= life.next_try_ms {
+        // A bug space's waits for room or memory: its questions go to the main one meanwhile.
+        if wanted && main_up && s.held.is_none() && now >= life.held_until_ms && now >= life.next_try_ms {
             life.tries += 1;
             life.next_try_ms = now + backoff_ms(life.tries);
             out.push(Do::Start(name));
@@ -1142,12 +1155,12 @@ mod tests {
         let t0 = 1_000_000;
         assert_eq!(look(&mut lives, &[("Shop", space(1))], &[], t0), [Do::Start("Shop".into())]);
         // Closed (or archived) with a session still listed for a moment: stopped, and not started again.
-        let over = SpaceNow { sessions: 1, over: true, gone: false };
+        let over = SpaceNow { sessions: 1, over: true, ..Default::default() };
         assert_eq!(look(&mut lives, &[("Shop", over.clone())], &["Shop"], t0 + 1), [Do::Stop { space: "Shop".into(), why: "its space is closed" }]);
         assert!(look(&mut lives, &[("Shop", over)], &[], t0 + 2).is_empty());
         // Herdr closed the space itself: its sessions are gone and so is the space.
         assert_eq!(look(&mut lives, &[("Docs", space(1))], &[], t0), [Do::Start("Docs".into())]);
-        let gone = SpaceNow { sessions: 0, over: false, gone: true };
+        let gone = SpaceNow { sessions: 0, gone: true, ..Default::default() };
         assert_eq!(look(&mut lives, &[("Docs", gone)], &["Docs"], t0 + 5_000), [Do::Stop { space: "Docs".into(), why: "its space is gone" }]);
         // A brain that runs for a space the tower no longer knows at all: after the grace.
         assert!(look(&mut lives, &[], &["Old"], t0).is_empty());
@@ -1166,6 +1179,26 @@ mod tests {
         assert!(step(&mut lives, &spaces, &[], true, false, 40).is_empty());
         assert!(step(&mut lives, &spaces, &strings(&["Shop"]), true, false, 50).is_empty());
         assert_eq!(step(&mut lives, &spaces, &[], true, true, 60), [Do::Start("Shop".into())]);
+    }
+
+    #[test]
+    fn a_bug_spaces_own_brain_waits_for_room_and_stops_when_memory_stays_tight() {
+        let mut lives = BTreeMap::new();
+        let t0 = 1_000_000;
+        let held = SpaceNow { sessions: 1, held: Some("memory is tight".into()), ..Default::default() };
+        // No room (or memory): not started, and no try counted.
+        assert!(look(&mut lives, &[("Bug", held.clone())], &[], t0).is_empty());
+        assert!(look(&mut lives, &[("Bug", held)], &[], t0 + 60_000).is_empty());
+        assert_eq!(lives["Bug"].tries, 0);
+        // Room again: started at once (its questions went to the main one meanwhile).
+        assert_eq!(look(&mut lives, &[("Bug", space(1))], &[], t0 + 61_000), [Do::Start("Bug".into())]);
+        // Memory stays tight and the space is idle: stopped, and kept off while it is held.
+        let shed = SpaceNow { sessions: 1, shed: true, ..Default::default() };
+        assert_eq!(look(&mut lives, &[("Bug", shed)], &["Bug"], t0 + 200_000), [Do::Stop { space: "Bug".into(), why: "memory stays tight and its space is idle" }]);
+        let held = SpaceNow { sessions: 1, held: Some("memory is tight".into()), ..Default::default() };
+        assert!(look(&mut lives, &[("Bug", held)], &[], t0 + 220_000).is_empty());
+        // Memory eased: back.
+        assert_eq!(look(&mut lives, &[("Bug", space(1))], &[], t0 + 400_000), [Do::Start("Bug".into())]);
     }
 
     #[test]
