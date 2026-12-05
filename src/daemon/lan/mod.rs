@@ -1530,6 +1530,34 @@ impl Lan {
                     Err(e) => Response::error(503, "not_opened", &format!("{e:#}")),
                 }
             }
+            // The bug spaces' line (as `tower finding queue`): the room, and each
+            // finding waiting for a space of its own, numbered. (The missions carry it too: `findings`.)
+            ("GET", ["findings", "queue"]) => match crate::findings::line_now() {
+                Some(v) => Response::json(200, &v),
+                None => Response::error(503, "no_line", "the line isn't read here"),
+            },
+            // A finding to the front of the line, or out of it (as `tower finding bump|drop <id>`).
+            ("POST", ["findings", id, action @ ("bump" | "drop")]) => {
+                if !valid_finding(id) {
+                    return Some(Response::error(400, "bad_finding", "a finding looks like f12"));
+                }
+                let now = crate::history::now_ms();
+                let done = crate::findings::update_at(&crate::findings::path(), |b| match *action {
+                    "bump" => crate::findings::bump(b, id),
+                    _ => crate::findings::drop_from_line(b, id, now),
+                });
+                match done {
+                    Ok(f) => {
+                        // The missions (and so the phone) carry the line as it is now.
+                        crate::daemon::missions::kick();
+                        Response::json(200, &json!({ "id": f.id, "state": f.state, "line": crate::findings::line_now() }))
+                    }
+                    Err(e) => {
+                        let msg = format!("{e:#}");
+                        if msg.starts_with("no finding") { Response::error(404, "no_finding", &msg) } else { Response::error(409, "not_in_line", &msg) }
+                    }
+                }
+            }
             // Bring a session on screen in Herdr (as `tower show <t>`).
             ("POST", ["sessions", address, "show"]) => {
                 if !valid_address(address) {
@@ -2513,6 +2541,11 @@ fn decisions_event(list: &[Value], count: usize, held: &[Value]) -> Value {
 
 /// `t3`, `vps/t3`, a name: letters, digits, `-`, `_`, one `/`, starting
 /// with a letter or digit (never `-`, which a command would take as an option).
+/// A finding's id: `f12`.
+fn valid_finding(id: &str) -> bool {
+    id.len() >= 2 && id.len() <= 12 && id.starts_with('f') && id[1..].chars().all(|c| c.is_ascii_digit())
+}
+
 fn valid_address(a: &str) -> bool {
     a.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
         && a.len() <= 64
@@ -2740,6 +2773,10 @@ mod tests {
         assert_eq!(call(addr, &fp, "POST", "/v1/sessions/qnope-no-such-terminal/show", Some(&token), "").unwrap().0, 404);
         assert_eq!(call(addr, &fp, "POST", "/v1/sessions/a%3Bb/show", Some(&token), "").unwrap().0, 400);
         assert_eq!(call(addr, &fp, "POST", "/v1/sessions/t1/show", None, "").unwrap().0, 401);
+        // The bug spaces' line: a finding is f and a number, and only the owner moves one.
+        assert_eq!(call(addr, &fp, "POST", "/v1/findings/x%3B1/bump", Some(&token), "").unwrap().0, 400);
+        assert_eq!(call(addr, &fp, "POST", "/v1/findings/f1/drop", None, "").unwrap().0, 401);
+        assert!(valid_finding("f12") && !valid_finding("f") && !valid_finding("12") && !valid_finding("f1a"));
         // A link opened on the Mac (tests open none): only a web link, only with the token.
         let (code, body) = call(addr, &fp, "POST", "/v1/links/open", Some(&token), r#"{"url":"https://claude.ai/artifact/x","session":"t1"}"#).unwrap();
         assert_eq!(code, 200, "{body}");

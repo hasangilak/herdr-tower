@@ -679,6 +679,57 @@ placed right after it in Herdr's list, and linked to it: its mission keeps
 Herdr has no fork of a space; this is the closest it allows. A finding from
 a muted space isn't said.
 
+**Bug spaces wait in line.** At most `[findings] max_open_spaces` (4 by
+default; 0: no cap) bug spaces work at once: those whose space is open,
+not quiet, ready, closed or archived, and those opening. With
+`[findings] max_open_sessions` set (0, off, by default), none opens either
+while that many Claude Code and Codex sessions are live on the Mac, the
+towers' own included. Nor while memory is tight: macOS reports memory
+pressure at `[findings] memory` or worse (`"warning"` by default,
+`"critical"`, or `"off"`), or `[findings] max_swap_gb` of swap is in use
+(0, off, by default: macOS keeps pages in swap long after the pressure is
+gone, so its level is the signal that eases). Nor while Herdr doesn't
+answer. A finding published while they are full doesn't
+open its space, nor does one published while others wait (first come,
+first opened): it waits in line (`queued` in `findings.json`, kept across
+restarts with everything its space needs: its id, title, write-up file,
+Artifact link, repo, places, repro, evidence, the space it was found in and
+its finder), with no space and no tower of its own. Its finder is still
+told to note it and carry on (with its number in line), and a repeat of it
+joins it there. When a bug space closes, goes quiet or ready, or is
+archived (or the cap is raised), the daemon opens the first in line, once
+there has been room for 40 s, one a look: the same goal, worktree and
+handoff as `published`, its session given the write-up and the link, its
+finder and whoever found it again told where it went, the user told once.
+A space that doesn't open leaves nothing behind (see below) and puts its
+finding in line, last, with why, its finder told to carry on, as if it had
+been full: a publish never falls back to a draft. After three such tries
+it waits for the user (`bump`), and the others go ahead of it.
+
+**A launch that opens no session keeps nothing.** When none of a launch's
+sessions opens (Herdr's window hung, say), the space it made is taken back:
+its mission and goal (a goal it had before comes back), its request, and
+the worktrees made for it, each taken away when nothing on it would be lost
+(no change and no commit only there) with the branch made with it. `tower
+start` takes back the fresh worktree it made the same way when its session
+doesn't open. The receipt says `"kept": false` and what was taken back.
+
+```
+tower finding queue          # or `tower findings`: the room, and what waits, numbered
+tower finding bump f12       # first in line (a dropped one comes back in)
+tower finding drop f12       # out of the line: its space never opens
+tower finding next           # opens the first now, if there is room
+tower finding cap 4 --sessions 120   # the caps (config.toml [findings])
+tower finding cap --memory critical  # wait only for critical memory pressure (warning|critical|off)
+tower finding cap --swap-gb 8        # and while 8 GB of swap or more is in use (0: off)
+```
+
+`tower missions`, the state's `missions.findings` (the panel's All view and
+Settings, the phone) and `GET /v1/findings/queue` carry the line. The cap
+bounds the bug spaces at work, not processes: a ready bug space keeps its
+sessions (and its tower) until it closes; the session cap is the bound on
+those.
+
 #### MCP servers by account
 
 Each account has MCP servers of its own, and they differ: its claude.ai

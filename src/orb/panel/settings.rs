@@ -66,6 +66,38 @@ pub(super) fn auto_merge_line(on: bool) -> &'static str {
 }
 
 /// What a questions policy means, in a line.
+/// What the bug spaces' cap does.
+fn bug_cap_line(cap: u64) -> String {
+    match cap {
+        0 => "Every bug found off a goal opens its own space at once, with its session and its tower.".to_string(),
+        n => format!(
+            "At most {n} bug spaces at work at once. The rest wait in line, with no space and no tower yet, and open as one closes, goes quiet or ready. A ready space keeps its sessions until it closes."
+        ),
+    }
+}
+
+/// What the session cap does.
+fn bug_sessions_line(n: u64) -> String {
+    match n {
+        0 => "No bug space waits for the number of live sessions.".to_string(),
+        n => format!("None opens while {n} or more Claude sessions are live on this Mac, the towers’ own included."),
+    }
+}
+
+/// What waiting for memory does, and what macOS says now.
+fn bug_memory_line(guard: &str, now: &crate::orb::model::LineMemory) -> String {
+    let rule = match guard {
+        "off" => "Memory pressure doesn’t hold bug spaces back.".to_string(),
+        "critical" => "None opens while macOS reports critical memory pressure.".to_string(),
+        _ => "None opens while macOS reports memory pressure (warning or critical).".to_string(),
+    };
+    match (now.pressure.as_deref(), now.swap_used_gb) {
+        (Some(p), Some(gb)) => format!("{rule} Now: {p}, {gb:.1} GB of swap in use."),
+        (Some(p), None) => format!("{rule} Now: {p}."),
+        _ => rule,
+    }
+}
+
 fn policy_line(policy: &str) -> &'static str {
     match policy {
         "keep-moving" => "It answers the borderline ones too.",
@@ -189,6 +221,49 @@ impl Panel {
                 && let Some(full) = this.full.as_mut()
             {
                 full.todo_tools = None;
+            }
+        });
+    }
+
+    /// `tower finding cap <n>` or `tower finding cap --sessions <n>`: chosen
+    /// at once, and back if the tower refuses.
+    fn set_bug_cap(&mut self, spaces: Option<u64>, sessions: Option<u64>, cx: &mut Context<Self>) {
+        if self.running("bug-cap") {
+            return;
+        }
+        if let Some(full) = self.full.as_mut() {
+            full.bug_cap = spaces.or(full.bug_cap);
+            full.bug_sessions = sessions.or(full.bug_sessions);
+        }
+        let mut args = vec!["finding".to_string(), "cap".to_string()];
+        args.extend(spaces.map(|n| n.to_string()));
+        if let Some(n) = sessions {
+            args.extend(["--sessions".to_string(), n.to_string()]);
+        }
+        self.run("bug-cap", args, cx, |this, result, _| {
+            if result.is_err()
+                && let Some(full) = this.full.as_mut()
+            {
+                (full.bug_cap, full.bug_sessions) = (None, None);
+            }
+        });
+    }
+
+    /// `tower finding cap --memory <warning|critical|off>`: chosen at once,
+    /// and back if the tower refuses.
+    fn set_bug_memory(&mut self, guard: &'static str, cx: &mut Context<Self>) {
+        if self.running("bug-cap") {
+            return;
+        }
+        if let Some(full) = self.full.as_mut() {
+            full.bug_memory = Some(guard.to_string());
+        }
+        let args = ["finding", "cap", "--memory", guard].map(String::from).to_vec();
+        self.run("bug-cap", args, cx, |this, result, _| {
+            if result.is_err()
+                && let Some(full) = this.full.as_mut()
+            {
+                full.bug_memory = None;
             }
         });
     }
@@ -451,6 +526,51 @@ impl Panel {
             .collect(),
         );
 
+        // Bug spaces: how many spaces bugs found off a goal work in at once; the rest wait in line.
+        let caps = crate::config::Config::load().map(|c| c.findings).unwrap_or_default();
+        if let Some(full) = self.full.as_mut() {
+            if full.bug_cap == Some(caps.max_open_spaces) {
+                full.bug_cap = None;
+            }
+            if full.bug_sessions == Some(caps.max_open_sessions) {
+                full.bug_sessions = None;
+            }
+            if full.bug_memory.as_deref() == Some(crate::memory::Guard::of(&caps.memory).word()) {
+                full.bug_memory = None;
+            }
+        }
+        let cap_now = self.full.as_ref().and_then(|f| f.bug_cap).unwrap_or(caps.max_open_spaces);
+        let sessions_now = self.full.as_ref().and_then(|f| f.bug_sessions).unwrap_or(caps.max_open_sessions);
+        let mut at_once = seg();
+        for (n, label) in [(2u64, "2"), (4, "4"), (8, "8"), (0, "No cap")] {
+            at_once = at_once.child(tg(SharedString::from(format!("bug-cap-{n}")), label, cap_now == n).on_click(cx.listener(move |this, _, _, cx| this.set_bug_cap(Some(n), None, cx))));
+        }
+        let mut live = seg();
+        for (n, label) in [(0u64, "Off"), (60, "60"), (90, "90"), (120, "120")] {
+            live = live.child(tg(SharedString::from(format!("bug-sessions-{n}")), label, sessions_now == n).on_click(cx.listener(move |this, _, _, cx| this.set_bug_cap(None, Some(n), cx))));
+        }
+        let memory_now = self.full.as_ref().and_then(|f| f.bug_memory.clone()).unwrap_or_else(|| crate::memory::Guard::of(&caps.memory).word().to_string());
+        let mut tight = seg();
+        for (g, label) in [("warning", "Warning"), ("critical", "Critical"), ("off", "Off")] {
+            tight = tight.child(tg(SharedString::from(format!("bug-memory-{g}")), label, memory_now == g).on_click(cx.listener(move |this, _, _, cx| this.set_bug_memory(g, cx))));
+        }
+        let line = &missions.line;
+        let mut bug_items = vec![
+            at_once.into_any_element(),
+            para(bug_cap_line(cap_now)),
+            para("Also wait while macOS reports memory pressure:"),
+            tight.into_any_element(),
+            para(bug_memory_line(&memory_now, &line.memory)),
+            para("Also wait while this many Claude sessions are live:"),
+            live.into_any_element(),
+            para(bug_sessions_line(sessions_now)),
+        ];
+        bug_items.push(para(match line.queued.len() {
+            0 => format!("{} now; none waiting.", line.room()),
+            n => format!("{} now; {n} waiting, listed under All spaces.", line.room()),
+        }));
+        let bugs = card("Bug spaces", bug_items.into_iter().chain(self.said("bug-cap")).collect());
+
         // Risk and confidence: when the tower answers a question for you.
         let t = crate::config::Config::load().map(|c| c.scoring).unwrap_or_default();
         let said_preset = t.preset_name().map(String::from);
@@ -545,7 +665,7 @@ impl Panel {
         // Two by two when the pane has room, else one under another.
         let cols = if self.full.as_ref().map(|f| f.pane_w).unwrap_or(900.0) >= super::window::TWO_COLS_W { 2 } else { 1 };
         let grid = |cards: Vec<AnyElement>| div().w_full().grid().grid_cols(cols).gap(px(12.0)).children(cards).into_any_element();
-        (head, vec![v_flex().w_full().gap(px(12.0)).child(grid(vec![tell, brain, voice, questions, scoring, prs, sessions, follow, behaviors])).child(phone).child(grid(vec![accounts, setups])).into_any_element()])
+        (head, vec![v_flex().w_full().gap(px(12.0)).child(grid(vec![tell, brain, voice, questions, scoring, prs, sessions, bugs, follow, behaviors])).child(phone).child(grid(vec![accounts, setups])).into_any_element()])
     }
 }
 
