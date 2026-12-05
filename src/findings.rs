@@ -1885,6 +1885,8 @@ pub fn cmd(a: Args) -> Result<()> {
         "report" => report(&a, now)?,
         "published" => published(a.id.as_deref().context("tower finding published <id> --url <link>")?, a.url.as_deref().unwrap_or(""))?,
         "list" => json!(load_from(&path()).findings),
+        // Each bug space, and whether the tower closes it now its fix is merged (`crate::merged`).
+        "merged" => return crate::merged::cmd(a.json),
         "show" => {
             let id = a.id.as_deref().context("tower finding show <id>")?;
             let b = load_from(&path());
@@ -1931,7 +1933,7 @@ pub fn cmd(a: Args) -> Result<()> {
             free_percent: a.free_percent,
             swap_gb: a.swap_gb,
         })?,
-        other => bail!("tower finding report|published|list|show|queue|next|bump|drop|cap, not {other:?}"),
+        other => bail!("tower finding report|published|list|show|merged|queue|next|bump|drop|cap, not {other:?}"),
     };
     // The line moved: the daemon looks again, so the state (the panel, the phone) has it now.
     if matches!(a.action.as_str(), "bump" | "drop" | "cap") && crate::protocol::is_running() {

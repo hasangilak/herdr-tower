@@ -13,13 +13,18 @@
 //! - ready and left alone for `[spaces] auto_close_hours`: closed, as
 //!   `tower space close` does it.
 //!
+//! After each look, a finding's bug space whose fix is merged into dev and
+//! where nothing works or waits on the user is closed (`crate::merged`,
+//! `[findings] close_when_merged`): once it has stayed so for
+//! `merged::CLOSE_AFTER_MS`, one a look; a merge looks at once (`merged`).
+//!
 //! And after each look, the bug spaces' line (`crate::findings`): once they
 //! have had room for `ROOM_MS` (a bug space closed, quiet, ready or
 //! archived, or the cap raised), the first finding in line opens its space,
 //! one a look, in a thread of its own. The line goes into the missions as
 //! they are published (`findings`).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -68,6 +73,62 @@ pub struct Missions {
     room_since: Arc<Mutex<Option<u64>>>,
     /// A finding's space is opening (one at a time).
     opening: Arc<AtomicBool>,
+    /// The bug spaces closed once their fix is merged, as the looks follow them.
+    merged: Arc<Mutex<MergedWatch>>,
+    /// How a bug space whose fix is merged is closed (`missions::close_named`,
+    /// never forced). (Tests have their own.)
+    close: Arc<dyn Fn(&str) -> anyhow::Result<Value> + Send + Sync>,
+    /// The findings and the PRs, as they are now (tests have their own).
+    fixes: Arc<dyn Fn() -> (crate::findings::Book, Vec<crate::prs::Pr>) + Send + Sync>,
+    /// `[findings] close_when_merged`, as the config reads now (tests: on, unless turned off).
+    close_on: Arc<AtomicBool>,
+}
+
+/// The bug spaces whose fix is merged (`crate::merged`), look after look.
+#[derive(Debug, Default)]
+struct MergedWatch {
+    /// Since when each has been ready to close.
+    since: BTreeMap<String, u64>,
+    /// What was last said of each (said again once it changes).
+    said: BTreeMap<String, String>,
+    /// The spaces a merge just touched: what the next look finds is said.
+    due: BTreeSet<String>,
+}
+
+impl MergedWatch {
+    /// One look's verdicts (each bug space, its findings, its verdict):
+    /// the one to close now (the first that has been ready to close for
+    /// `CLOSE_AFTER_MS`), and the lines to log (what changed, and what a
+    /// merge just touched).
+    fn step(&mut self, verdicts: Vec<(String, Vec<String>, crate::merged::Verdict)>, now: u64) -> (Option<(String, Vec<String>)>, Vec<String>) {
+        use crate::merged::{CLOSE_AFTER_MS, Verdict};
+        // Those no longer the tower's to close (closed, standing, ...) are let go.
+        self.since.retain(|k, _| verdicts.iter().any(|(s, _, _)| s == k));
+        self.said.retain(|k, _| verdicts.iter().any(|(s, _, _)| s == k));
+        let (mut close, mut lines) = (None, vec![]);
+        for (space, findings, v) in verdicts {
+            let due = self.due.iter().any(|d| d.eq_ignore_ascii_case(&space));
+            let line = match v {
+                Verdict::Close(prs) => {
+                    let since = *self.since.entry(space.clone()).or_insert(now);
+                    if close.is_none() && now.saturating_sub(since) >= CLOSE_AFTER_MS {
+                        close = Some((space.clone(), prs.clone()));
+                    }
+                    format!("its fix is merged into dev ({}) and nothing there works or waits: it closes once that has held {} s", prs.join(", "), CLOSE_AFTER_MS / 1000)
+                }
+                Verdict::Hold(why) => {
+                    self.since.remove(&space);
+                    format!("stays open: {why}")
+                }
+            };
+            if due || self.said.get(&space) != Some(&line) {
+                lines.push(format!("{space} ({}): {line}", findings.join(", ")));
+                self.said.insert(space, line);
+            }
+        }
+        self.due.clear();
+        (close, lines)
+    }
 }
 
 /// A session's labels are read again this long after they were read.
@@ -107,6 +168,17 @@ pub fn kick() {
     }
 }
 
+/// A PR was merged: the next look comes now, and says what it finds of
+/// the PR's space, should it be a bug space (`Missions::close_merged`).
+pub fn merged(pr: &crate::prs::Pr) {
+    if let Some(m) = RUNNING.get() {
+        if let Some(space) = pr.space.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            lock(&m.merged).due.insert(space.to_string());
+        }
+        kick();
+    }
+}
+
 /// A line for the record about a space.
 fn record(space: &str, status: &str, text: String) {
     // Tests never write the history.
@@ -139,7 +211,27 @@ impl Missions {
             findings: Arc::new(|open| !cfg!(test) && findings_line(open)),
             room_since: Arc::default(),
             opening: Arc::default(),
+            merged: Arc::default(),
+            // (Tests never close a real space.)
+            close: Arc::new(|space| if cfg!(test) { anyhow::bail!("tests close no space") } else { missions::close_named(space, false, false) }),
+            close_on: Arc::new(AtomicBool::new(true)),
+            // (Tests never read the user's findings or PRs.)
+            fixes: Arc::new(|| match cfg!(test) {
+                true => Default::default(),
+                false => (crate::findings::load_from(&crate::findings::path()), crate::prs::daemon().map(|p| p.list()).unwrap_or_default()),
+            }),
         }
+    }
+
+    /// With the findings and PRs from `fixes`, and bug spaces closed by `close` (tests).
+    #[cfg(test)]
+    pub fn with_fixes(
+        mut self,
+        fixes: impl Fn() -> (crate::findings::Book, Vec<crate::prs::Pr>) + Send + Sync + 'static,
+        close: impl Fn(&str) -> anyhow::Result<Value> + Send + Sync + 'static,
+    ) -> Missions {
+        (self.fixes, self.close) = (Arc::new(fixes), Arc::new(close));
+        self
     }
 
     /// With the line run by `f` (tests).
@@ -323,7 +415,73 @@ impl Missions {
             view["findings"] = line;
         }
         self.shared.update(|st| st.missions = view.clone());
+        // A bug space whose fix is merged, nothing at work or waiting there: closed (one a look).
+        if asked && !away {
+            self.close_merged(&sessions, ui, now);
+        }
         view
+    }
+
+    /// The bug spaces whose fix is merged into dev and where nothing works
+    /// or waits on the user (`crate::merged`): the first that has stayed so
+    /// for `merged::CLOSE_AFTER_MS` is closed, as `tower space close`
+    /// closes it (never forced). What holds the others is said once it
+    /// changes, and at once after a merge (`merged`).
+    fn close_merged(&self, sessions: &[missions::Seen], ui: &Path, now: u64) {
+        // (Tests never read the user's config.)
+        let on = if cfg!(test) { self.close_on.load(Ordering::SeqCst) } else { crate::config::Config::live().findings.close_when_merged };
+        if !on {
+            *lock(&self.merged) = MergedWatch::default();
+            return;
+        }
+        let (book, prs) = (self.fixes)();
+        let s = spaces::load_from(ui);
+        let bugs = crate::merged::bug_spaces(&book, &s);
+        let verdicts = if bugs.is_empty() {
+            vec![]
+        } else {
+            let waiting = super::sendq::waiting_counts();
+            let mut here: BTreeMap<String, Vec<crate::merged::Here>> = BTreeMap::new();
+            for x in sessions {
+                let jobs = super::running::jobs_of(&x.address);
+                here.entry(x.space.clone()).or_default().push(crate::merged::Here {
+                    address: x.address.clone(),
+                    name: x.name.clone(),
+                    status: x.status.clone(),
+                    job: crate::running::main_job(&jobs).map(|j| j.what.clone()),
+                    queued: waiting.get(&x.address).copied().unwrap_or(0),
+                });
+            }
+            let decisions = self.shared.with(|s| s.decisions.clone());
+            let ledger = self.agendas.ledger();
+            let tasks = |space: &str, here: &[&str]| ledger.in_flight(space, here);
+            let towers = super::brains::towers();
+            let look = crate::merged::Look { book: &book, spaces: &s, prs: &prs, here: &here, decisions: &decisions, tasks: &tasks, towers: &towers };
+            bugs.into_iter().map(|(space, findings)| (space.clone(), findings, crate::merged::verdict(&look, &space))).collect()
+        };
+        let (close, lines) = lock(&self.merged).step(verdicts, now);
+        for l in lines {
+            eprintln!("[missions] {l}");
+        }
+        let Some((space, prs)) = close else { return };
+        match (self.close)(&space) {
+            Ok(v) => {
+                let line = crate::merged::closed_line(&prs, &v);
+                eprintln!("[missions] {space}: {line}");
+                record(&space, "fixed", line);
+                self.decisions.space_over(&space, true);
+                let mut w = lock(&self.merged);
+                (w.since.remove(&space), w.said.remove(&space));
+                drop(w);
+                // The look after it sees it closed (and the line its room).
+                kick();
+            }
+            Err(e) => {
+                eprintln!("[missions] {space} wasn't closed, though its fix is merged: {e:#}");
+                // Not again before it has held as long once more.
+                lock(&self.merged).since.insert(space, now);
+            }
+        }
     }
 
     /// Each space's and each of its sessions' brief (`crate::briefs`), into
@@ -550,6 +708,127 @@ mod tests {
         let notes = told.clone();
         let m = Missions::new(shared.clone(), decisions, super::super::agendas::Agendas::at(dir.join("agendas.json")), move |n| lock(&notes).push(n.msg));
         (m, shared, dir.join("ui"), told)
+    }
+
+    /// A finding's bug space whose fix is merged into dev closes by itself
+    /// once nothing there has worked or waited for `CLOSE_AFTER_MS`, one a
+    /// look; one with an open PR, a working session or a card for the user
+    /// stays, as does any space no finding was spun out to.
+    #[test]
+    fn a_bug_space_closes_by_itself_once_its_fix_is_merged_and_nothing_there_works_or_waits() {
+        use crate::merged::CLOSE_AFTER_MS;
+        const FIXED: &str = "Shop › bug-cart";
+        const ALSO: &str = "Shop › bug-coupon";
+        const OPEN_PR: &str = "Shop › bug-tax";
+        const BUSY: &str = "Shop › bug-ship";
+        const NOT_A_FINDING: &str = "Docs › bug-like";
+        let book = crate::findings::Book {
+            findings: [("f1", FIXED), ("f2", ALSO), ("f3", OPEN_PR), ("f4", BUSY)]
+                .iter()
+                .map(|(id, to)| crate::findings::Finding { id: id.to_string(), state: "spun-out".into(), spun_to: to.to_string(), ..Default::default() })
+                .collect(),
+            ..Default::default()
+        };
+        let merged = |n: u64, space: &str| crate::prs::Pr { state: "merged".into(), waiting: false, ..pr(n, "", space) };
+        let prs = vec![merged(1, FIXED), merged(2, FIXED), merged(3, ALSO), merged(4, OPEN_PR), pr(5, "", OPEN_PR), merged(6, BUSY), merged(7, NOT_A_FINDING)];
+        let (m, _shared, ui, _) = missions("merged", &Ledger::default());
+        let closed: Arc<Mutex<Vec<String>>> = Arc::default();
+        let (c, ui2) = (closed.clone(), ui.clone());
+        let m = m.with_fixes(
+            move || (book.clone(), prs.clone()),
+            move |space| {
+                lock(&c).push(space.to_string());
+                // As the real close does: its mission is closed.
+                spaces::update_in(&ui2, |s| s.missions.get_mut(space).unwrap().state = State::Closed);
+                Ok(serde_json::json!({ "sessions_ended": [{ "address": "t1" }], "tower_ended": [] }))
+            },
+        );
+        let all = |fixed: &str| vec![seen(FIXED, "t1", fixed), seen(ALSO, "t2", "idle"), seen(OPEN_PR, "t3", "idle"), seen(BUSY, "t4", "working"), seen(NOT_A_FINDING, "t5", "idle")];
+        let now = 100 * HOUR;
+        // The first look of a run is a look after a while away: nothing closes.
+        m.settle(Some(all("working")), &ui, now, 0);
+        assert!(lock(&closed).is_empty());
+        // Its session still works: it stays; the other merged one starts its minute.
+        m.settle(Some(all("working")), &ui, now + 20_000, 0);
+        assert_eq!(lock(&m.merged).said.get(FIXED).map(String::as_str), Some("stays open: t1 is working"));
+        // Herdr can't be asked: nothing moves.
+        m.settle(None, &ui, now + 20_000 + CLOSE_AFTER_MS, 0);
+        assert!(lock(&closed).is_empty());
+        // Its session idle now: ready to close, not yet closed (a session told of the merge reads idle for a moment).
+        m.settle(Some(all("idle")), &ui, now + 30_000 + CLOSE_AFTER_MS, 0);
+        assert_eq!(*lock(&closed), [ALSO.to_string()], "the other has held a minute: it goes first, alone");
+        m.settle(Some(all("idle")), &ui, now + 40_000 + CLOSE_AFTER_MS, 0);
+        assert_eq!(lock(&closed).len(), 1);
+        // Working again within the minute: its minute starts over.
+        m.settle(Some(all("working")), &ui, now + 50_000 + CLOSE_AFTER_MS, 0);
+        m.settle(Some(all("idle")), &ui, now + 60_000 + CLOSE_AFTER_MS, 0);
+        m.settle(Some(all("idle")), &ui, now + 60_000 + 2 * CLOSE_AFTER_MS - 1, 0);
+        assert_eq!(lock(&closed).len(), 1);
+        m.settle(Some(all("idle")), &ui, now + 60_000 + 2 * CLOSE_AFTER_MS, 0);
+        assert_eq!(*lock(&closed), [ALSO.to_string(), FIXED.to_string()]);
+        // Looks on: the space with an open PR, the one at work and the space no finding made stay.
+        for i in 1..=10 {
+            m.settle(Some(all("idle")), &ui, now + 60_000 + 2 * CLOSE_AFTER_MS + i * 20_000, 0);
+        }
+        assert_eq!(lock(&closed).len(), 2);
+        let said = lock(&m.merged).said.clone();
+        assert_eq!(said.get(OPEN_PR).map(String::as_str), Some("stays open: o/app#5 is still open"));
+        assert_eq!(said.get(BUSY).map(String::as_str), Some("stays open: t4 is working"));
+        assert!(!said.contains_key(NOT_A_FINDING) && !said.contains_key(FIXED), "{said:?}");
+    }
+
+    #[test]
+    fn a_card_for_the_user_or_the_switch_off_keeps_a_merged_bug_space_open() {
+        use crate::merged::CLOSE_AFTER_MS;
+        const FIXED: &str = "Shop › bug-cart";
+        let book = crate::findings::Book {
+            findings: vec![crate::findings::Finding { id: "f1".into(), state: "spun-out".into(), spun_to: FIXED.into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let prs = vec![crate::prs::Pr { state: "merged".into(), waiting: false, ..pr(1, "", FIXED) }];
+        let (m, shared, ui, _) = missions("merged-card", &Ledger::default());
+        let closed: Arc<Mutex<Vec<String>>> = Arc::default();
+        let c = closed.clone();
+        let m = m.with_fixes(move || (book.clone(), prs.clone()), move |space| {
+            lock(&c).push(space.to_string());
+            anyhow::bail!("\"{space}\" isn't closed: t1 is working")
+        });
+        shared.update(|s| s.decisions = vec![serde_json::json!({ "state": "open", "space": FIXED, "title": "Deploy it to dev?" })]);
+        let looks = |at: u64| m.settle(Some(vec![seen(FIXED, "t1", "idle")]), &ui, at, 0);
+        let now = 100 * HOUR;
+        for at in [now, now + 20_000, now + 20_000 + CLOSE_AFTER_MS, now + 40_000 + CLOSE_AFTER_MS] {
+            looks(at);
+        }
+        assert!(lock(&closed).is_empty());
+        assert_eq!(lock(&m.merged).said.get(FIXED).map(String::as_str), Some("stays open: a card waits for the user there: Deploy it to dev?"));
+        // The card answered: its minute, then the close; refused by the close itself, it waits a minute more.
+        shared.update(|s| s.decisions.clear());
+        looks(now + 3 * CLOSE_AFTER_MS);
+        looks(now + 4 * CLOSE_AFTER_MS);
+        assert_eq!(lock(&closed).len(), 1);
+        looks(now + 4 * CLOSE_AFTER_MS + 20_000);
+        assert_eq!(lock(&closed).len(), 1);
+        looks(now + 5 * CLOSE_AFTER_MS);
+        assert_eq!(lock(&closed).len(), 2);
+        // A merge says what it finds at once, though nothing changed.
+        lock(&m.merged).due.insert(FIXED.to_lowercase());
+        let (_, lines) = lock(&m.merged).step(vec![(FIXED.into(), vec!["f1".into()], crate::merged::Verdict::Hold("t1 is working".into()))], now);
+        let (_, again) = lock(&m.merged).step(vec![(FIXED.into(), vec!["f1".into()], crate::merged::Verdict::Hold("t1 is working".into()))], now);
+        assert_eq!((lines.len(), again.len()), (1, 0));
+        // Switched off: nothing is followed, nothing closes, though it would.
+        assert!(crate::config::Config::default().findings.close_when_merged, "on by default");
+        spaces::update_in(&ui, |s| s.missions.get_mut(FIXED).unwrap().state = State::Ready);
+        m.close_on.store(false, Ordering::SeqCst);
+        for i in 0..6 {
+            looks(now + 6 * CLOSE_AFTER_MS + i * 20_000);
+        }
+        assert_eq!(lock(&closed).len(), 2);
+        assert!(lock(&m.merged).since.is_empty());
+        // On again: its minute, then the close.
+        m.close_on.store(true, Ordering::SeqCst);
+        looks(now + 9 * CLOSE_AFTER_MS);
+        looks(now + 10 * CLOSE_AFTER_MS);
+        assert_eq!(lock(&closed).len(), 3);
     }
 
     /// The bug spaces' line: its first finding opens once there has been

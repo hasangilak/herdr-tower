@@ -315,6 +315,11 @@ pub struct FindingsCfg {
     /// spaces whose sessions are all idle stop (and start again once it
     /// eases). 0: never.
     pub stop_idle_towers_after_s: u64,
+    /// A finding's bug space is closed by the tower once every PR of it is
+    /// merged into dev and nothing there works or waits on the user: its
+    /// sessions, reviewer and own tower end, its clean worktrees go (as
+    /// `tower space close`, never forced). See `crate::merged`.
+    pub close_when_merged: bool,
 }
 
 impl Default for FindingsCfg {
@@ -327,6 +332,7 @@ impl Default for FindingsCfg {
             min_free_percent: 15,
             max_swap_gb: 8,
             stop_idle_towers_after_s: 120,
+            close_when_merged: true,
         }
     }
 }
