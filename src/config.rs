@@ -284,23 +284,50 @@ impl Default for Brains {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FindingsCfg {
-    /// At most this many bug spaces at work at once (open: not quiet, ready,
-    /// closed or archived), those opening counted. 0: no cap.
+    /// At most this many bug spaces at once, those opening counted. A bug
+    /// space holds its place while it is at work (open: not quiet, ready,
+    /// closed or archived) or any of its Claude processes still runs (a
+    /// ready space whose session lives, woken by a note, holds it too).
+    /// 0: no cap.
     pub max_open_spaces: u64,
+    /// At most this many Claude processes for bug work: the bug spaces'
+    /// sessions, their reviewers and their own towers. Each bug space counts
+    /// as at least 3 (its session, its tower, its reviewer to come); a new
+    /// one opens only with room for its 3, and a reviewer or a space's tower
+    /// past its space's 3 waits for room. 0: no such cap. (12: four bug
+    /// spaces of about 1.1 GB each, their reviewers' 0.5 GB more.)
+    pub max_bug_sessions: u64,
     /// And a bug space opens only while fewer Claude Code and Codex sessions
     /// than this are live on this Mac, the towers' own included. 0: no such cap.
     pub max_open_sessions: u64,
-    /// And only while macOS doesn't report memory pressure at this level or
-    /// worse: "warning" (the default), "critical", or "off".
+    /// No bug work starts (no space, session, reviewer or tower) while macOS
+    /// reports memory pressure at this level or worse: "warning" (the
+    /// default), "critical", or "off".
     pub memory: String,
-    /// And only while less swap than this many GB is in use. 0: no such cap
-    /// (macOS keeps pages in swap long after the pressure is gone).
+    /// Nor while less than this share of the RAM is free (macOS's "memory
+    /// free percentage"). 0: no such floor.
+    pub min_free_percent: u64,
+    /// Nor while this many GB of swap or more are in use and under twice
+    /// `min_free_percent` is free (macOS keeps pages in swap long after the
+    /// pressure is gone: swap alone doesn't hold). 0: no such cap.
     pub max_swap_gb: u64,
+    /// While memory stays tight this many seconds, the own towers of bug
+    /// spaces whose sessions are all idle stop (and start again once it
+    /// eases). 0: never.
+    pub stop_idle_towers_after_s: u64,
 }
 
 impl Default for FindingsCfg {
     fn default() -> Self {
-        Self { max_open_spaces: 4, max_open_sessions: 0, memory: "warning".into(), max_swap_gb: 0 }
+        Self {
+            max_open_spaces: 4,
+            max_bug_sessions: 12,
+            max_open_sessions: 0,
+            memory: "warning".into(),
+            min_free_percent: 15,
+            max_swap_gb: 8,
+            stop_idle_towers_after_s: 120,
+        }
     }
 }
 

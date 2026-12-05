@@ -1017,6 +1017,11 @@ pub struct BugLine {
     /// At most this many bug spaces at work at once (0: no cap).
     pub cap: u64,
     pub at_work: u64,
+    /// At most this many Claude processes for bug work (0: no cap), how
+    /// many are counted (each bug space at least 3), and how many run.
+    pub session_cap: u64,
+    pub sessions: u64,
+    pub processes: u64,
     /// Why none opens now (None: one may).
     pub full: Option<String>,
     pub queued: Vec<Waiting>,
@@ -1033,6 +1038,14 @@ pub struct LineMemory {
     /// What macOS reports now: "normal", "warning", "critical" (None: not read).
     pub pressure: Option<String>,
     pub swap_used_gb: Option<f64>,
+    /// The share of the RAM free, and in GB (None: not read).
+    pub free_percent: Option<u64>,
+    pub free_gb: Option<f64>,
+    /// The floors: under this share free, from this much swap (0: off).
+    pub min_free_percent: u64,
+    pub max_swap_gb: u64,
+    /// Why memory holds bug work now (None: it doesn't).
+    pub tight: Option<String>,
 }
 
 /// A finding waiting for a space.
@@ -1079,11 +1092,16 @@ impl Waiting {
 }
 
 impl BugLine {
-    /// "5 at work, at most 4": how full the bug spaces are.
+    /// "4 at work, at most 4; 12 Claude processes counted of 12 (8 running)":
+    /// how full bug work is.
     pub fn room(&self) -> String {
-        match self.cap {
+        let spaces = match self.cap {
             0 => format!("{} at work, no cap", self.at_work),
             c => format!("{} at work, at most {c}", self.at_work),
+        };
+        match self.session_cap {
+            0 => spaces,
+            c => format!("{spaces}; {} Claude processes counted of {c} ({} running)", self.sessions, self.processes),
         }
     }
 }
@@ -1718,13 +1736,17 @@ mod tests {
     #[test]
     fn the_missions_carry_the_bugs_waiting_for_a_space() {
         let state = json!({ "missions": { "spaces": [], "quiet": [], "closed_today": [], "findings": {
-            "cap": 4, "session_cap": 0, "sessions": null, "at_work": 5, "spaces": ["a"], "full": "5 bug spaces at work, at most 4 at once",
+            "cap": 4, "session_cap": 12, "sessions": 12, "processes": 8, "at_work": 4, "spaces": ["a"], "full": "4 bug spaces at work, at most 4 at once",
             "queued": [{ "place": 1, "id": "f12", "title": "Totals in the wrong currency", "repo": "/w/shop", "places": [], "space": "checkout", "session": "t3",
                 "session_name": "", "url": "https://claude.ai/artifact/f12", "writeup": "/s/findings/f12.md", "queued_at": 0, "again": 2, "follows": "", "error": "" },
                 { "place": 2, "id": "f13", "title": "Login loops", "space": "checkout", "queued_at": 0, "error": "no session", "tries": 3, "stuck": true }],
-            "memory": { "guard": "warning", "max_swap_gb": 0, "pressure": "warning", "swap_used_gb": 11.5 }, "herdr_down": false } } });
+            "memory": { "guard": "warning", "min_free_percent": 15, "max_swap_gb": 8, "pressure": "warning", "free_percent": 12, "free_gb": 7.7, "swap_used_gb": 11.5,
+                "tight": "memory is tight: macOS reports memory pressure warning" }, "herdr_down": false } } });
         let m = missions_from_state(&state).unwrap();
-        assert_eq!((m.line.cap, m.line.at_work, m.line.queued.len(), m.line.room()), (4, 5, 2, "5 at work, at most 4".to_string()));
+        assert_eq!((m.line.cap, m.line.at_work, m.line.queued.len()), (4, 4, 2));
+        assert_eq!(m.line.room(), "4 at work, at most 4; 12 Claude processes counted of 12 (8 running)");
+        assert_eq!((m.line.memory.free_percent, m.line.memory.free_gb, m.line.memory.min_free_percent, m.line.memory.max_swap_gb), (Some(12), Some(7.7), 15, 8));
+        assert!(m.line.memory.tight.as_deref().is_some_and(|t| t.starts_with("memory is tight")));
         // One whose space didn't open three times waits for First.
         assert_eq!((m.line.queued[0].stuck, m.line.queued[1].stuck, m.line.queued[1].error.as_str()), (false, true, "no session"));
         assert_eq!((m.line.memory.guard.as_str(), m.line.memory.pressure.as_deref(), m.line.memory.swap_used_gb), ("warning", Some("warning"), Some(11.5)));

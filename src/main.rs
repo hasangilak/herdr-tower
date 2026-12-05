@@ -418,13 +418,20 @@ enum Cmd {
         /// What it would be filed as (new, or again as which finding), changing nothing.
         #[arg(long)]
         dry_run: bool,
-        /// cap: no bug space opens while this many sessions are live, the towers' included (0: no such cap).
+        /// cap: at most this many Claude processes for bug work: the bug spaces' sessions, reviewers and
+        /// own towers, each space counted as at least 3 (default 12; 0: no such cap).
+        #[arg(long)]
+        bug_sessions: Option<u64>,
+        /// cap: no bug space opens while this many sessions are live on this Mac, the towers' included (0: no such cap).
         #[arg(long)]
         sessions: Option<u64>,
-        /// cap: no bug space opens while macOS reports memory pressure this bad: warning (default), critical, off.
+        /// cap: nothing new starts for bug work while macOS reports memory pressure this bad: warning (default), critical, off.
         #[arg(long)]
         memory: Option<String>,
-        /// cap: no bug space opens while this many GB of swap are in use (0: no such cap).
+        /// cap: nor while less than this share of the RAM is free, in percent (default 15; 0: no such floor).
+        #[arg(long)]
+        free_percent: Option<u64>,
+        /// cap: nor while this many GB of swap are in use and under twice --free-percent is free (default 8; 0: no such cap).
         #[arg(long)]
         swap_gb: Option<u64>,
         #[arg(long)]
@@ -532,6 +539,10 @@ enum Cmd {
         /// Not kept as an act of its own: `tower launch` keeps one for the whole space.
         #[arg(long, hide = true)]
         no_act: bool,
+        /// Start it even in a bug space that has no room for it now (`[findings]`: bug work's
+        /// process cap, or memory too tight): by default it waits, and says why.
+        #[arg(long)]
+        force: bool,
         /// An MCP server its task needs (Figma, Sentry, YouTrack, or a server's own name; repeat it, or
         /// separate several with commas): it starts on an account that has it connected, and says which
         /// and why, or that none has it. The services the task's words name count too. `--account` wins.
@@ -1211,9 +1222,9 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Advisor { model } => advisor_cmd(&model),
         Cmd::Scoring { action, value, low, medium, json } => scoring_cmd(&action, value.as_deref(), low, medium, json),
         Cmd::Releases { space, json } => releases_cmd(space.as_deref(), json),
-        Cmd::Finding { action, id, from, title, what, repo, places, repro, evidence, url, off_goal, not_same, new, dry_run, sessions, memory, swap_gb, json } => {
+        Cmd::Finding { action, id, from, title, what, repo, places, repro, evidence, url, off_goal, not_same, new, dry_run, bug_sessions, sessions, memory, free_percent, swap_gb, json } => {
             let action = action.unwrap_or_else(|| "queue".into());
-            findings::cmd(findings::Args { action, id, from, title, what, repo, places, repro, evidence, url, off_goal, not_same, new, dry_run, sessions, memory, swap_gb, json })
+            findings::cmd(findings::Args { action, id, from, title, what, repo, places, repro, evidence, url, off_goal, not_same, new, dry_run, bug_sessions, sessions, memory, free_percent, swap_gb, json })
         }
         Cmd::Impact { pr, verdict, text, json } => impact_cmd(&pr, verdict.as_deref(), &text.join(" "), json),
         Cmd::Pr { action, pr, why } => pr_cmd(&action, &pr, &why.join(" ")),
@@ -1271,10 +1282,10 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Agents { all } => agents(all),
-        Cmd::Start { account, name, cwd, on, space, new_space, no_watch, agenda, title, plan_id, plan_stage, no_track, no_worktree, no_act, needs_mcp, task } => {
+        Cmd::Start { account, name, cwd, on, space, new_space, no_watch, agenda, title, plan_id, plan_stage, no_track, no_worktree, no_act, force, needs_mcp, task } => {
             let tag = (!no_track).then(|| agenda::Tag { agenda, title: title.unwrap_or_default(), plan_id: plan_id.unwrap_or_default(), stage: plan_stage.unwrap_or_default(), ..Default::default() });
             let space = space.map(|s| spaces::Asked { name: s, new: new_space });
-            start(account.as_deref(), &name, cwd, on.as_deref(), space.as_ref(), no_watch, tag, &task.join(" "), no_worktree, !no_act, &needs_mcp)
+            start(account.as_deref(), &name, cwd, on.as_deref(), space.as_ref(), no_watch, tag, &task.join(" "), no_worktree, !no_act, force, &needs_mcp)
         }
         Cmd::Launch { goal, setup, name, dry_run, draft, adjust, prior, repo, title, done_when, account, plan, review, no_review, story_file, needs_mcp, json } => {
             let goal = goal.join(" ");
@@ -2671,6 +2682,7 @@ fn start(
     task: &str,
     no_worktree: bool,
     keep_act: bool,
+    force: bool,
     needs_mcp: &[String],
 ) -> Result<()> {
     // `tower` and `tower-…` are the towers' own terminals: a session called so would be taken for one.
@@ -2783,6 +2795,15 @@ fn start(
     // space with no goal, not on another machine, not in a folder that is no
     // git checkout.
     let space_name = target.as_ref().map(|t| t.name.clone()).or_else(|| new_space.clone());
+    // A bug space's room: one more Claude process there (a reviewer, a fix,
+    // a helper) waits for bug work's process cap and for memory, as its
+    // tower does (`findings::hold_for_space`), unless --force.
+    if !force
+        && let Some(sp) = &space_name
+        && let Some(why) = findings::hold_for_space(sp)
+    {
+        bail!("not started: {sp} is a bug space and {why}; it waits for room (a bug space closing, memory easing), or --force starts it anyway");
+    }
     let project = cwd.clone();
     let mut made: Option<worktrees::Made> = None;
     let mut port: Option<u16> = None;
