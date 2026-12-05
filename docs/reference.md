@@ -748,7 +748,30 @@ the worktrees made for it, each taken away when nothing on it would be lost
 start` takes back the fresh worktree it made the same way when its session
 doesn't open. The receipt says `"kept": false` and what was taken back.
 
+**A bug space closes by itself once its fix is merged.** With `[findings]
+close_when_merged` (on by default), the daemon closes a finding's bug space
+as `tower space close` does, never forced: its sessions, its reviewer and
+its own tower end, its clean worktrees go (their branches stay), and a
+worktree with work in it (a change, or a commit on no remote and no other
+branch) is kept. It does so when every PR of the space (filed under it, or
+made by one of its sessions) is merged into dev (`dev`, `develop` or
+`development`), there is at least one, and none is open; and nothing there
+works or waits on the user: no session working or blocked, no job left
+running, no instruction waiting to be sent, no card open for the user
+(held ones too), no task in flight. A PR closed without a merge holds the
+space, as one merged into another branch does. Only a bug space: the space a
+finding was spun out to (`findings.json` says so), never a standing one, nor
+one closed, archived or closing; a space merely named like one is never
+closed. It closes once it has stayed so for a minute (a session told of
+the merge reads idle for a moment before its turn starts), one a look. A
+merge looks at once; every look (each 20 s) looks at every bug space too,
+so one merged while the daemon was down closes as well. The daemon's log
+says what holds each (once, when it changes) and what a close ended,
+removed and kept; the record says it (`fixed`). Its place in the line goes
+to the next finding.
+
 ```
+tower finding merged         # each bug space: does it close (its fix is merged), or what holds it
 tower finding queue          # or `tower findings`: the room, and what waits, numbered
 tower finding bump f12       # first in line (a dropped one comes back in)
 tower finding drop f12       # out of the line: its space never opens
