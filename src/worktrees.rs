@@ -502,6 +502,15 @@ pub fn remove(place: &Place) -> Removal {
 /// nothing would be lost (`remove`), and with it its branch when
 /// `branch_too` (made with it): `dirty` found no commit only there.
 pub fn take_back(place: &Place, branch_too: bool) -> Removal {
+    take_back_among(place, branch_too, &hc::list_on(None).unwrap_or_default())
+}
+
+/// `take_back`, `terminals` being the live ones (`hc ls`): one working in
+/// it keeps it (Herdr made its session after all, late).
+pub fn take_back_among(place: &Place, branch_too: bool, terminals: &[serde_json::Value]) -> Removal {
+    if let Some(who) = used_by(place, terminals) {
+        return Removal::Kept(format!("{who} works in it"));
+    }
     let r = remove(place);
     if r == Removal::Removed && branch_too && !place.branch.is_empty() {
         let _ = git(Path::new(&place.repo), &["branch", "-D", &place.branch]);
@@ -710,7 +719,10 @@ pub(crate) mod tests {
         let repo = repo(&base, "shop");
         let made = ensure(&repo, "Bug totals").unwrap().unwrap();
         assert!(made.fresh && made.branch_made);
-        assert_eq!(take_back(&made.place, made.branch_made), Removal::Removed);
+        // A session working in it after all (Herdr made it late): kept.
+        let late = [serde_json::json!({ "address": "t9", "name": "bug-totals-shop", "cwd": made.place.path })];
+        assert_eq!(take_back_among(&made.place, true, &late), Removal::Kept("bug-totals-shop works in it".into()));
+        assert_eq!(take_back_among(&made.place, made.branch_made, &[]), Removal::Removed);
         assert!(!Path::new(&made.place.path).exists(), "its folder is gone");
         assert!(!branch_exists(&repo, &made.place.branch), "and the branch made with it");
         assert!(!base.join(".tower-worktrees/bug-totals").exists(), "and the space's folder, empty");
@@ -718,14 +730,14 @@ pub(crate) mod tests {
         sh(&repo, &["branch", "bug-coupons/shop"]);
         let made = ensure(&repo, "Bug coupons").unwrap().unwrap();
         assert!(made.fresh && !made.branch_made);
-        assert_eq!(take_back(&made.place, made.branch_made), Removal::Removed);
+        assert_eq!(take_back_among(&made.place, made.branch_made, &[]), Removal::Removed);
         assert!(branch_exists(&repo, "bug-coupons/shop"));
         // Work on it: kept, branch and all.
         let made = ensure(&repo, "Bug refunds").unwrap().unwrap();
         std::fs::write(Path::new(&made.place.path).join("fix.txt"), "fix\n").unwrap();
         sh(Path::new(&made.place.path), &["add", "."]);
         sh(Path::new(&made.place.path), &["commit", "-q", "-m", "fix"]);
-        assert!(matches!(take_back(&made.place, true), Removal::Kept(_)));
+        assert!(matches!(take_back_among(&made.place, true, &[]), Removal::Kept(_)));
         assert!(Path::new(&made.place.path).exists() && branch_exists(&repo, &made.place.branch));
         let _ = std::fs::remove_dir_all(&base);
     }

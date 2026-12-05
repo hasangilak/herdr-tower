@@ -919,7 +919,7 @@ impl Room {
     /// Why no bug space may open now (None: one may).
     pub fn full(&self) -> Option<String> {
         if self.herdr_down {
-            return Some("Herdr isn't answering".into());
+            return Some("Herdr's window isn't answering".into());
         }
         let n = self.taken();
         if self.limits.spaces > 0 && n as u64 >= self.limits.spaces {
@@ -1041,11 +1041,14 @@ pub fn drop_from_line(book: &mut Book, id: &str, now: u64) -> Result<Finding> {
 /// A finding whose space didn't open when its turn came: back in line,
 /// last (one that fails again doesn't hold up the others), with why. After
 /// `MAX_TRIES` its turn is skipped until the user bumps it.
-pub fn back_in_line(book: &mut Book, id: &str, error: &str) {
+pub fn back_in_line(book: &mut Book, id: &str, error: &str, counted: bool) {
     let last = line(book).iter().filter(|f| f.id != id).map(|f| line_key(f)).max();
     if let Some(f) = book.findings.iter_mut().find(|f| f.id == id && f.state == "publishing") {
         (f.state, f.publishing_at, f.open_error) = ("queued".into(), 0, error.chars().take(300).collect());
-        f.open_tries += 1;
+        // (Herdr down isn't the finding's fault: no try counted.)
+        if counted {
+            f.open_tries += 1;
+        }
         if f.queued_at == 0 {
             f.queued_at = f.at;
         }
@@ -1260,6 +1263,9 @@ pub trait World {
     fn tell(&mut self, session: &str, text: &str) -> bool;
     /// A line for the user: into the record, and said when `say`.
     fn tell_user(&mut self, f: &Finding, text: &str, say: bool);
+    /// Whether Herdr's window answers now (after a space didn't open: when
+    /// it doesn't, Herdr was why, and the try isn't counted against it).
+    fn herdr_answers(&mut self) -> bool;
 }
 
 /// The world as it is: the tower's missions, Herdr's sessions, config.toml.
@@ -1272,21 +1278,22 @@ pub struct Live {
 }
 
 impl Live {
-    /// The world as it is now, Herdr asked (`hc ls`): before a space opens.
-    /// A Herdr that doesn't answer opens nothing, and nothing is tried.
+    /// The world as it is now, Herdr's window asked (`herdr-app ls`, what
+    /// makes a space: `hc ls` can answer while it is hung or gone): before a
+    /// space opens. A window that doesn't answer opens nothing, and nothing
+    /// is tried.
     pub fn now() -> Live {
-        let listed = crate::hc::list_on(None);
-        let mut w = Live::seen(listed.as_ref().ok().map(|l| sessions_in(l)));
-        w.herdr_down = listed.is_err();
+        let mut w = Live::seen(None);
+        w.herdr_down = crate::spaces::windows_open().is_none();
         w
     }
 
-    /// The world as the tower's files and macOS say, Herdr not asked (for
-    /// showing the line: the daemon's look already asked it). `listed`: the
-    /// live sessions, when known.
+    /// The world as the tower's files and macOS say, Herdr's window not
+    /// asked (for showing the line: the daemon's look already asked it).
+    /// `listed`: the live sessions, when known.
     pub fn seen(listed: Option<usize>) -> Live {
         let limits = Limits::now();
-        // Counted only when a session cap is set.
+        // Counted only when a session cap is set (`hc ls`).
         let sessions = if limits.sessions > 0 { listed.or_else(live_sessions) } else { None };
         // Read only when something waits on it (a sysctl).
         let memory = if limits.memory != Guard::Off || limits.swap_gb > 0 { Memory::now() } else { None };
@@ -1305,6 +1312,7 @@ impl Live {
 pub fn live_sessions() -> Option<usize> {
     crate::hc::list_on(None).ok().map(|l| sessions_in(&l))
 }
+
 
 /// The live Claude Code and Codex sessions among `hc ls`'s terminals.
 fn sessions_in(list: &[Value]) -> usize {
@@ -1337,6 +1345,10 @@ impl World for Live {
 
     fn tell(&mut self, session: &str, text: &str) -> bool {
         queue_to(session, text).is_ok()
+    }
+
+    fn herdr_answers(&mut self) -> bool {
+        crate::spaces::windows_open().is_some()
     }
 
     fn tell_user(&mut self, f: &Finding, text: &str, said: bool) {
@@ -1397,8 +1409,9 @@ pub fn published_in(p: &Path, w: &mut dyn World, id: &str, url: &str, now: u64) 
         // with why, as if it had been full, and opens when there is room.
         Err(e) => {
             let error = format!("{e:#}");
+            let counted = w.herdr_answers();
             let Some((f, place)) = update_at(p, |b| {
-                back_in_line(b, id, &error);
+                back_in_line(b, id, &error, counted);
                 let f = b.findings.iter().find(|f| f.id == id && f.state == "queued")?.clone();
                 Some((f, place_in_line(b, id).unwrap_or(1)))
             }) else {
@@ -1443,7 +1456,8 @@ pub fn open_next_in(p: &Path, w: &mut dyn World, now: u64) -> Result<Option<Valu
     match open_claimed(p, w, &f, now) {
         Ok(v) => Ok(Some(v)),
         Err(e) => {
-            update_at(p, |b| back_in_line(b, &f.id, &format!("{e:#}")));
+            let counted = w.herdr_answers();
+            update_at(p, |b| back_in_line(b, &f.id, &format!("{e:#}"), counted));
             Err(e.context(format!("{}'s space didn't open: back in line, last", f.id)))
         }
     }
@@ -2376,6 +2390,8 @@ mod tests {
         told: Vec<(String, String)>,
         user: Vec<(String, bool)>,
         fail: bool,
+        /// A failed launch takes Herdr's window down with it (it hung).
+        fail_downs_herdr: bool,
         memory: Option<Memory>,
         herdr_down: bool,
     }
@@ -2388,6 +2404,7 @@ mod tests {
         }
         fn launch(&mut self, f: &Finding) -> Result<Value> {
             if self.fail {
+                self.herdr_down |= self.fail_downs_herdr;
                 bail!("Herdr didn't answer");
             }
             let taken: Vec<String> = self.launched.iter().map(|(_, _)| String::new()).chain(self.at_work.iter().cloned()).collect();
@@ -2399,6 +2416,9 @@ mod tests {
         fn tell(&mut self, session: &str, text: &str) -> bool {
             self.told.push((session.into(), text.into()));
             true
+        }
+        fn herdr_answers(&mut self) -> bool {
+            !self.herdr_down
         }
         fn tell_user(&mut self, _: &Finding, text: &str, say: bool) {
             self.user.push((text.into(), say));
@@ -2606,8 +2626,14 @@ mod tests {
         assert_eq!((f.state.as_str(), f.url.as_str(), f.open_tries), ("queued", url("f1").as_str(), 1), "not drafted, its link kept");
         assert!(f.open_error.contains("Herdr didn't answer"));
         assert!(w.told.iter().any(|(_, t)| t.contains("number 1 in line") && t.contains("carry on")), "{:?}", w.told);
+        // Herdr's window hung during the try: it waits all the same, and the
+        // try isn't counted against it (Herdr was why).
+        w.fail_downs_herdr = true;
+        let v = published_in(&p, &mut w, "f2", &url("f2"), 11_000).unwrap();
+        assert_eq!((v["queued"].as_bool(), v["place"].as_u64()), (Some(true), Some(2)), "{v}");
+        assert_eq!(load_from(&p).findings.iter().find(|f| f.id == "f2").unwrap().open_tries, 0);
         // Herdr is back: it opens, its session given the write-up.
-        w.fail = false;
+        (w.fail, w.herdr_down) = (false, false);
         let opened = open_next_in(&p, &mut w, 20_000).unwrap().unwrap();
         assert_eq!(opened["id"], "f1");
         assert!(w.launched[0].1.contains("Its write-up: https://claude.ai/artifact/f1") && w.launched[0].1.contains("totals in the wrong currency"), "{:?}", w.launched);
@@ -2638,7 +2664,7 @@ mod tests {
         w.herdr_down = true;
         assert_eq!(open_next_in(&p, &mut w, 40_000).unwrap(), None);
         let v = published_in(&p, &mut w, "f3", &url("f3"), 41_000).unwrap();
-        assert_eq!((v["why"].as_str(), v["place"].as_u64()), (Some("Herdr isn't answering"), Some(2)));
+        assert_eq!((v["why"].as_str(), v["place"].as_u64()), (Some("Herdr's window isn't answering"), Some(2)));
         assert_eq!(w.launched.len(), 1);
         assert!(load_from(&p).findings.iter().all(|f| f.open_tries == 0));
         // The line says what macOS says, and from when on it waits.

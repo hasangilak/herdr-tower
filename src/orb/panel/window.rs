@@ -1327,7 +1327,11 @@ impl Panel {
             rows.push(lrow(number, title, None, under).id(SharedString::from(format!("line-{id}"))).into_any_element());
         }
         let why = match &line.full {
-            Some(why) => format!("{}. Each opens by itself, first first, when a bug space closes, goes quiet or ready.", capitalized(why)),
+            Some(why) if why.contains("at work") || why.contains("sessions live") => {
+                format!("{}. Each opens by itself, first first, when a bug space closes, goes quiet or ready.", capitalized(why))
+            }
+            // Memory, or Herdr's window: once that eases.
+            Some(why) => format!("{}. Each opens by itself, first first, once that eases.", capitalized(why)),
             None => format!("{}: the first opens at the tower’s next look.", line.room()),
         };
         Some(
