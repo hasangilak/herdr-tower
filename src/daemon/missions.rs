@@ -12,9 +12,16 @@
 //!   through the radar's outbox, so it waits for a brain that's away);
 //! - ready and left alone for `[spaces] auto_close_hours`: closed, as
 //!   `tower space close` does it.
+//!
+//! And after each look, the bug spaces' line (`crate::findings`): once they
+//! have had room for `ROOM_MS` (a bug space closed, quiet, ready or
+//! archived, or the cap raised), the first finding in line opens its space,
+//! one a look, in a thread of its own. The line goes into the missions as
+//! they are published (`findings`).
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
@@ -53,10 +60,41 @@ pub struct Missions {
     /// last session may have moved to another space's tab, its decisions
     /// going with it once its conversation goes on there (`Decisions::carry_over`).
     quiet_grace_ms: u64,
+    /// The bug spaces' line: `false` asks whether a finding waits and may
+    /// open now (`findings::due`), `true` opens the first (`findings::open_next`):
+    /// whether one opened. (Tests have their own, or none.)
+    findings: Arc<dyn Fn(bool) -> bool + Send + Sync>,
+    /// Since when the line has had room, look after look.
+    room_since: Arc<Mutex<Option<u64>>>,
+    /// A finding's space is opening (one at a time).
+    opening: Arc<AtomicBool>,
 }
 
 /// A session's labels are read again this long after they were read.
 const FULL_MS: u64 = 30_000;
+
+/// The line's first finding opens once the bug spaces have had room this
+/// long, over two looks at least: a space ready for one look, then at work
+/// again, lets none in.
+pub const ROOM_MS: u64 = 40_000;
+
+/// The line as the daemon runs it (`Missions::findings`).
+fn findings_line(open: bool) -> bool {
+    if !open {
+        return crate::findings::due();
+    }
+    match crate::findings::open_next() {
+        Ok(Some(v)) => {
+            eprintln!("[missions] {} waited in line and opened its space: {}", v["id"].as_str().unwrap_or("?"), v["space"].as_str().unwrap_or("?"));
+            true
+        }
+        Ok(None) => false,
+        Err(e) => {
+            eprintln!("[missions] the first finding in line didn't open: {e:#}");
+            false
+        }
+    }
+}
 
 static RUNNING: OnceLock<Missions> = OnceLock::new();
 
@@ -97,7 +135,46 @@ impl Missions {
             briefs: Arc::new(Mutex::new(if cfg!(test) { crate::briefs::History::default() } else { crate::briefs::History::load(crate::config::state_dir().join("briefs.json")) })),
             // (Tests see what a quiet space closes at once.)
             quiet_grace_ms: if cfg!(test) { 0 } else { crate::reopen::GRACE_MS },
+            // (Tests never open a space: none waits.)
+            findings: Arc::new(|open| !cfg!(test) && findings_line(open)),
+            room_since: Arc::default(),
+            opening: Arc::default(),
         }
+    }
+
+    /// With the line run by `f` (tests).
+    #[cfg(test)]
+    pub fn with_findings(mut self, f: impl Fn(bool) -> bool + Send + Sync + 'static) -> Missions {
+        self.findings = Arc::new(f);
+        self
+    }
+
+    /// After a look: the line's first finding opens its space once the bug
+    /// spaces have had room for `ROOM_MS`, one a look, in a thread of its own
+    /// (it launches a space, which takes a while, and asks the daemon things).
+    fn next_finding(&self, now: u64) {
+        if self.opening.load(Ordering::SeqCst) {
+            return;
+        }
+        let mut since = lock(&self.room_since);
+        if !(self.findings)(false) {
+            *since = None;
+            return;
+        }
+        let from = *since.get_or_insert(now);
+        if now.saturating_sub(from) < ROOM_MS || self.opening.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        // The next waits for room as long again.
+        *since = None;
+        let (line, opening) = (self.findings.clone(), self.opening.clone());
+        thread::spawn(move || {
+            let opened = line(true);
+            opening.store(false, Ordering::SeqCst);
+            if opened {
+                kick();
+            }
+        });
     }
 
     pub fn start(&self) {
@@ -237,6 +314,14 @@ impl Missions {
         let mut view = missions::view(&s, &Sources { decisions: &decisions, ..src });
         // Where each space and session is at, in a few sentences.
         self.brief(&mut view, &ledger, &decisions, now);
+        // The bug spaces' line: its first opens when there has been room a while
+        // (not while Herdr can't be asked, nor at the first look after a while away).
+        if asked && !away {
+            self.next_finding(now);
+        }
+        if let Some(line) = crate::findings::line_now() {
+            view["findings"] = line;
+        }
         self.shared.update(|st| st.missions = view.clone());
         view
     }
@@ -465,6 +550,68 @@ mod tests {
         let notes = told.clone();
         let m = Missions::new(shared.clone(), decisions, super::super::agendas::Agendas::at(dir.join("agendas.json")), move |n| lock(&notes).push(n.msg));
         (m, shared, dir.join("ui"), told)
+    }
+
+    /// The bug spaces' line: its first finding opens once there has been
+    /// room over two looks and `ROOM_MS`, one at a time, never while Herdr
+    /// can't be asked or at the first look after a while away.
+    #[test]
+    fn the_first_finding_in_line_opens_once_the_bug_spaces_have_had_room_a_while() {
+        use std::sync::atomic::AtomicUsize;
+        let room = Arc::new(AtomicBool::new(false));
+        let opened = Arc::new(AtomicUsize::new(0));
+        let (r, o) = (room.clone(), opened.clone());
+        let (m, _shared, ui, _) = missions("line", &Ledger::default());
+        let m = m.with_findings(move |open| {
+            if open {
+                o.fetch_add(1, Ordering::SeqCst);
+                r.store(false, Ordering::SeqCst);
+                true
+            } else {
+                r.load(Ordering::SeqCst)
+            }
+        });
+        let looks = |at: u64| m.settle(Some(vec![seen("Shop", "t1", "working")]), &ui, at, 0);
+        let now = 100 * HOUR;
+        let wait = || {
+            for _ in 0..200 {
+                if !m.opening.load(Ordering::SeqCst) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        // The first look of a run is a look after a while away: nothing opens, whatever the room.
+        room.store(true, Ordering::SeqCst);
+        looks(now);
+        assert!(lock(&m.room_since).is_none());
+        // Room on the next look: noted, not yet opened (a space ready for one look lets none in).
+        looks(now + 20_000);
+        wait();
+        assert_eq!(opened.load(Ordering::SeqCst), 0);
+        // Herdr can't be asked: nothing moves.
+        m.settle(None, &ui, now + 70_000, 0);
+        wait();
+        assert_eq!(opened.load(Ordering::SeqCst), 0);
+        // Room for ROOM_MS: the first opens, once.
+        looks(now + 20_000 + ROOM_MS);
+        wait();
+        assert_eq!(opened.load(Ordering::SeqCst), 1);
+        // The line is full again: nothing more, and the wait starts over.
+        looks(now + 30_000 + ROOM_MS);
+        wait();
+        assert_eq!(opened.load(Ordering::SeqCst), 1);
+        assert!(lock(&m.room_since).is_none());
+        // Room that comes and goes between looks starts its wait again.
+        room.store(true, Ordering::SeqCst);
+        looks(now + 200_000);
+        room.store(false, Ordering::SeqCst);
+        looks(now + 220_000);
+        room.store(true, Ordering::SeqCst);
+        looks(now + 200_000 + ROOM_MS);
+        wait();
+        assert_eq!(opened.load(Ordering::SeqCst), 1, "the room was gone a look in between");
+        let _ = std::fs::remove_dir_all(ui.parent().unwrap());
     }
 
     #[test]

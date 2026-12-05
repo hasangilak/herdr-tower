@@ -180,6 +180,9 @@ pub struct Config {
     pub prs: PrsCfg,
     /// YouTrack tickets for the PRs sessions open (`[youtrack]`, `tower youtrack`): off unless turned on.
     pub youtrack: YoutrackCfg,
+    /// The spaces bugs found off a goal are spun out to (`[findings]`): how
+    /// many work at once, the rest waiting in line (`crate::findings`).
+    pub findings: FindingsCfg,
     /// What `tower launch` opens (`[[setups]]`, `tower setups`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub setups: Vec<Setup>,
@@ -270,6 +273,34 @@ impl Default for Brains {
             model_from_old_key: false,
             effort_from_old_key: false,
         }
+    }
+}
+
+/// `[findings]` in config.toml: how many spaces a bug found off its goal
+/// is spun out to at once (`crate::findings`). A finding published while
+/// they are full waits in line, with no space and no tower of its own, and
+/// its space opens when one of them closes, goes quiet or ready, or is
+/// archived (`tower finding cap`, the panel's Settings).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FindingsCfg {
+    /// At most this many bug spaces at work at once (open: not quiet, ready,
+    /// closed or archived), those opening counted. 0: no cap.
+    pub max_open_spaces: u64,
+    /// And a bug space opens only while fewer Claude Code and Codex sessions
+    /// than this are live on this Mac, the towers' own included. 0: no such cap.
+    pub max_open_sessions: u64,
+    /// And only while macOS doesn't report memory pressure at this level or
+    /// worse: "warning" (the default), "critical", or "off".
+    pub memory: String,
+    /// And only while less swap than this many GB is in use. 0: no such cap
+    /// (macOS keeps pages in swap long after the pressure is gone).
+    pub max_swap_gb: u64,
+}
+
+impl Default for FindingsCfg {
+    fn default() -> Self {
+        Self { max_open_spaces: 4, max_open_sessions: 0, memory: "warning".into(), max_swap_gb: 0 }
     }
 }
 
@@ -466,6 +497,7 @@ impl Default for Config {
             brains: Brains::default(),
             prs: PrsCfg::default(),
             youtrack: YoutrackCfg::default(),
+            findings: FindingsCfg::default(),
             setups: vec![],
         }
     }

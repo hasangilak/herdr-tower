@@ -869,7 +869,12 @@ fn from_files() -> Value {
         true => crate::daemon::brains::towers_of(&crate::brains::known_from_herdr(), &Default::default()),
         false => BTreeMap::new(),
     };
-    view(&spaces::load(), &Sources { sessions: sessions.as_deref(), decisions: &decisions, ledger: &ledger, threads: &threads, towers: &towers, now: history::now_ms(), auto_close_hours, active: None, waiting: None, plans: &[], prs: &[] })
+    let mut v = view(&spaces::load(), &Sources { sessions: sessions.as_deref(), decisions: &decisions, ledger: &ledger, threads: &threads, towers: &towers, now: history::now_ms(), auto_close_hours, active: None, waiting: None, plans: &[], prs: &[] });
+    // The bug spaces' line (`crate::findings`).
+    if let Some(line) = crate::findings::line_now() {
+        v["findings"] = line;
+    }
+    v
 }
 
 /// The missions now: the voice's (it looks again first), or from the files.
@@ -1699,6 +1704,16 @@ pub fn opened(space: &str, worktree: Option<&Place>) {
     });
 }
 
+/// A worktree `opened` remembered with `space`, forgotten again: it was
+/// taken back (its session never opened).
+pub fn forget_worktree(space: &str, path: &str) {
+    spaces::update(|s| {
+        if let Some((_, m)) = s.missions.iter_mut().find(|(k, _)| k.trim().eq_ignore_ascii_case(space.trim())) {
+            m.worktrees.retain(|w| w.path != path);
+        }
+    });
+}
+
 /// `tower missions [--json]`.
 pub fn cmd_missions(as_json: bool) -> Result<()> {
     let v = current();
@@ -1741,6 +1756,21 @@ pub fn cmd_missions(as_json: bool) -> Result<()> {
     let closed: Vec<&str> = v["closed_today"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     if !closed.is_empty() {
         println!("Closed today: {}.", closed.join(", "));
+    }
+    // Bugs waiting in line for a space of their own (`tower finding queue`).
+    let line = &v["findings"];
+    let queued = line["queued"].as_array().cloned().unwrap_or_default();
+    if !queued.is_empty() {
+        let cap = line["cap"].as_u64().unwrap_or(0);
+        println!(
+            "Waiting for a bug space: {} ({} at work{}):",
+            queued.len(),
+            line["at_work"].as_u64().unwrap_or(0),
+            if cap == 0 { String::new() } else { format!(", at most {cap}") }
+        );
+        for q in &queued {
+            println!("    {}. {:<5} {}  (from {})", q["place"], q["id"].as_str().unwrap_or(""), q["title"].as_str().unwrap_or(""), q["space"].as_str().unwrap_or(""));
+        }
     }
     Ok(())
 }

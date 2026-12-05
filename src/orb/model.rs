@@ -1005,6 +1005,87 @@ pub struct Missions {
     pub closed_today: Vec<String>,
     /// The quiet ones as the daemon describes them (their goal, since when).
     pub resting: Vec<Mission>,
+    /// The bugs waiting in line for a space of their own (`crate::findings`).
+    pub line: BugLine,
+}
+
+/// The bug spaces' line, as the missions carry it (`findings`):
+/// how many work, of how many, and the findings waiting, first first.
+#[derive(Debug, Clone, Default, PartialEq, serde::Deserialize)]
+#[serde(default)]
+pub struct BugLine {
+    /// At most this many bug spaces at work at once (0: no cap).
+    pub cap: u64,
+    pub at_work: u64,
+    /// Why none opens now (None: one may).
+    pub full: Option<String>,
+    pub queued: Vec<Waiting>,
+    /// What macOS says about memory, and from when on the line waits for it.
+    pub memory: LineMemory,
+}
+
+/// The memory the line waits for (`findings.memory`).
+#[derive(Debug, Clone, Default, PartialEq, serde::Deserialize)]
+#[serde(default)]
+pub struct LineMemory {
+    /// "warning", "critical" or "off".
+    pub guard: String,
+    /// What macOS reports now: "normal", "warning", "critical" (None: not read).
+    pub pressure: Option<String>,
+    pub swap_used_gb: Option<f64>,
+}
+
+/// A finding waiting for a space.
+#[derive(Debug, Clone, Default, PartialEq, serde::Deserialize)]
+#[serde(default)]
+pub struct Waiting {
+    pub place: usize,
+    pub id: String,
+    pub title: String,
+    /// The space it was found in.
+    pub space: String,
+    pub repo: String,
+    /// Its write-up's artifact.
+    pub url: String,
+    pub queued_at: u64,
+    /// How many more found it.
+    pub again: u64,
+    /// Why its space didn't open, the last time it was its turn.
+    pub error: String,
+    /// Its space didn't open too many times: skipped until bumped.
+    pub stuck: bool,
+}
+
+impl Waiting {
+    /// "from checkout · f12 · waiting 14m · found 2× more".
+    pub fn line(&self, now: u64) -> String {
+        let mut parts = vec![];
+        if !self.space.is_empty() {
+            parts.push(format!("from {}", self.space));
+        }
+        parts.push(self.id.clone());
+        let mins = now.saturating_sub(self.queued_at) / 60_000;
+        parts.push(match mins {
+            0 => "just now".to_string(),
+            m if m < 60 => format!("waiting {m}m"),
+            m if m < 24 * 60 => format!("waiting {}h {}m", m / 60, m % 60),
+            m => format!("waiting {}d", m / (24 * 60)),
+        });
+        if self.again > 0 {
+            parts.push(format!("found {}× more", self.again));
+        }
+        parts.join(" · ")
+    }
+}
+
+impl BugLine {
+    /// "5 at work, at most 4": how full the bug spaces are.
+    pub fn room(&self) -> String {
+        match self.cap {
+            0 => format!("{} at work, no cap", self.at_work),
+            c => format!("{} at work, at most {c}", self.at_work),
+        }
+    }
 }
 
 impl Missions {
@@ -1086,7 +1167,8 @@ pub fn missions_from_state(state: &Value) -> Option<Missions> {
             Phase::Closed => {}
         }
     }
-    Some(Missions { open, quiet, closed_today, resting })
+    let line = serde_json::from_value::<BugLine>(v["findings"].clone()).unwrap_or_default();
+    Some(Missions { open, quiet, closed_today, resting, line })
 }
 
 /// An older daemon's data as missions: a space of Herdr's with a live
@@ -1632,6 +1714,25 @@ pub fn receipt_text(what: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_missions_carry_the_bugs_waiting_for_a_space() {
+        let state = json!({ "missions": { "spaces": [], "quiet": [], "closed_today": [], "findings": {
+            "cap": 4, "session_cap": 0, "sessions": null, "at_work": 5, "spaces": ["a"], "full": "5 bug spaces at work, at most 4 at once",
+            "queued": [{ "place": 1, "id": "f12", "title": "Totals in the wrong currency", "repo": "/w/shop", "places": [], "space": "checkout", "session": "t3",
+                "session_name": "", "url": "https://claude.ai/artifact/f12", "writeup": "/s/findings/f12.md", "queued_at": 0, "again": 2, "follows": "", "error": "" },
+                { "place": 2, "id": "f13", "title": "Login loops", "space": "checkout", "queued_at": 0, "error": "no session", "tries": 3, "stuck": true }],
+            "memory": { "guard": "warning", "max_swap_gb": 0, "pressure": "warning", "swap_used_gb": 11.5 }, "herdr_down": false } } });
+        let m = missions_from_state(&state).unwrap();
+        assert_eq!((m.line.cap, m.line.at_work, m.line.queued.len(), m.line.room()), (4, 5, 2, "5 at work, at most 4".to_string()));
+        // One whose space didn't open three times waits for First.
+        assert_eq!((m.line.queued[0].stuck, m.line.queued[1].stuck, m.line.queued[1].error.as_str()), (false, true, "no session"));
+        assert_eq!((m.line.memory.guard.as_str(), m.line.memory.pressure.as_deref(), m.line.memory.swap_used_gb), ("warning", Some("warning"), Some(11.5)));
+        assert_eq!(m.line.queued[0].line(90 * 60_000), "from checkout · f12 · waiting 1h 30m · found 2× more");
+        // A tower from before the line: nothing waits.
+        let old = missions_from_state(&json!({ "missions": { "spaces": [], "quiet": [], "closed_today": [] } })).unwrap();
+        assert!(old.line.queued.is_empty());
+    }
 
     const MIN: u64 = 60_000;
 
