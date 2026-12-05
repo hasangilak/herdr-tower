@@ -83,6 +83,10 @@ pub struct PlanAsk {
 /// The card saying every Claude account is out of usage (`Book::accounts_out`): its key, and its `why`.
 pub const ACCOUNTS_KEY: &str = "accounts-out";
 pub const ACCOUNTS_WHY: &str = "accounts";
+/// The card saying Herdr's window isn't answering though Herdr runs
+/// (`Book::herdr_hung`): its key, and its `why`.
+pub const HERDR_KEY: &str = "herdr-hung";
+pub const HERDR_WHY: &str = "herdr";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -683,7 +687,7 @@ pub fn rule_for(kind: Kind, why: &str, title: &str, space: Option<&str>, answer:
         return None;
     }
     // What to put back after a restart, and waiting for an account's reset, are asked each time.
-    if why == REOPEN_WHY || why == ACCOUNTS_WHY || why == PLAN_WHY {
+    if why == REOPEN_WHY || why == ACCOUNTS_WHY || why == PLAN_WHY || why == HERDR_WHY {
         return None;
     }
     if always_yours(title) || always_yours(why) || always_yours(answer) {
@@ -1784,7 +1788,20 @@ impl Book {
     /// in place as what waits changes. None: nothing waits, and an open one
     /// stops. What it is now (None: none).
     pub fn accounts_out(&mut self, card: Option<crate::failover::Card>, now: u64) -> Option<Raised> {
-        let at = self.open.iter().position(|d| d.key == ACCOUNTS_KEY);
+        self.own_card(ACCOUNTS_KEY, ACCOUNTS_WHY, card, now)
+    }
+
+    /// The card saying Herdr's window isn't answering though Herdr runs
+    /// (`daemon::herdr`), as it should stand now (None: it answers, or is
+    /// closed: an open one stops).
+    pub fn herdr_hung(&mut self, card: Option<crate::failover::Card>, now: u64) -> Option<Raised> {
+        self.own_card(HERDR_KEY, HERDR_WHY, card, now)
+    }
+
+    /// A card of the tower's own, one of its kind (`key`): raised, changed
+    /// in place, or stopped (None).
+    fn own_card(&mut self, key: &str, why: &str, card: Option<crate::failover::Card>, now: u64) -> Option<Raised> {
+        let at = self.open.iter().position(|d| d.key == key);
         let Some(c) = card else {
             if let Some(i) = at {
                 let id = self.open[i].id.clone();
@@ -1801,15 +1818,7 @@ impl Book {
             }
             return Some(Raised { id: d.id.clone(), fresh: false, folded: false, count: d.count, waiting: 0 });
         }
-        let d = Decision {
-            key: ACCOUNTS_KEY.into(),
-            kind: Kind::Choice,
-            title: c.title,
-            detail: detail_cut(&c.detail, false),
-            why: ACCOUNTS_WHY.into(),
-            options,
-            ..Default::default()
-        };
+        let d = Decision { key: key.into(), kind: Kind::Choice, title: c.title, detail: detail_cut(&c.detail, false), why: why.into(), options, ..Default::default() };
         Some(Raised { id: self.add(d, now), fresh: true, folded: false, count: 1, waiting: 0 })
     }
 
@@ -2353,6 +2362,8 @@ pub enum Act {
     Reopen { pick: crate::reopen::Pick, label: String },
     /// The sessions waiting for an account go on at the reset (`wait`), or are let go.
     Accounts { wait: bool, label: String },
+    /// Taken in, nothing to do (Herdr not answering: the user restarts it).
+    Noted { label: String },
     /// A plan's question is answered: written into the plan.
     Plan { plan: String, question: String, answer: String, label: String },
     /// Each session its own words (an account-wide decision settled: each re-runs its own PR's CI).
@@ -2500,6 +2511,15 @@ pub fn act(d: &Decision, body: &Value, submit: bool) -> Result<Act> {
                 (None, None) => bail!("give {{\"choice\": n}} or {{\"other\": \"wait\" or \"leave them stopped\"}}"),
             };
             Ok(Act::Accounts { wait, label })
+        }
+        // Herdr not answering: the user restarts it; nothing is sent, nothing done.
+        Kind::Choice if d.why == HERDR_WHY => {
+            let label = match (choice, other) {
+                (Some(n), _) => option(n)?.label.trim().to_string(),
+                (None, Some(text)) => text.to_string(),
+                (None, None) => bail!("give {{\"choice\": 0}} (`tower dismiss {}`: the same)", d.id),
+            };
+            Ok(Act::Noted { label })
         }
         // A plan's question: the answer goes into the plan, nothing is sent to a session.
         Kind::Choice if d.why == PLAN_WHY => {
