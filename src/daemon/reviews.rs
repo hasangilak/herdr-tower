@@ -477,6 +477,9 @@ impl Reviews {
         let sp = self.hands.space(&r.space);
         let task = reviews::instructions(&r, &sp.goal, &sp.done_when, !of.is_empty());
         let mut args: Vec<String> = ["start", "--no-act", "--no-watch", "--no-track", "--no-worktree", "--name", &name, "--cwd", &folder_s, "--space", &r.space].map(String::from).to_vec();
+        // Its room was asked before its checkout was made (`open_reviewer`): `tower start`
+        // doesn't ask again, so a change in those seconds never ends the review.
+        args.push("--force".into());
         if let Some(a) = &r.account {
             args.extend(["--account".into(), a.clone()]);
         }
@@ -1163,10 +1166,11 @@ mod tests {
         }
         assert!(reviews.sweep().is_empty());
         assert!(reviews.get("o/app#12").unwrap().waiting());
-        // Room again: the sweep opens it.
+        // Room again: the sweep opens it (its start doesn't ask for room a second time).
         *lock(&hands.room) = None;
         reviews.sweep();
         assert_eq!(lock(&hands.started).len(), 1);
+        assert!(lock(&hands.started)[0].iter().any(|a| a == "--force"));
         let r = reviews.get("o/app#12").unwrap();
         assert!(!r.waiting() && r.waits.is_empty() && r.reviewer == "t9", "{r:?}");
         assert_eq!(prs.get("o/app#12").unwrap().review.unwrap().line, "Reviewing…");
