@@ -1704,6 +1704,16 @@ pub fn opened(space: &str, worktree: Option<&Place>) {
     });
 }
 
+/// A worktree `opened` remembered with `space`, forgotten again: it was
+/// taken back (its session never opened).
+pub fn forget_worktree(space: &str, path: &str) {
+    spaces::update(|s| {
+        if let Some((_, m)) = s.missions.iter_mut().find(|(k, _)| k.trim().eq_ignore_ascii_case(space.trim())) {
+            m.worktrees.retain(|w| w.path != path);
+        }
+    });
+}
+
 /// `tower missions [--json]`.
 pub fn cmd_missions(as_json: bool) -> Result<()> {
     let v = current();

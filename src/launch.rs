@@ -807,7 +807,7 @@ pub fn said(r: &Value) -> String {
     let space = r["space"].as_str().unwrap_or("");
     let mut out = format!(
         "{} \"{space}\"{}: {}\n",
-        if dry { "Would launch" } else { "Launched" },
+        if dry { "Would launch" } else if r["kept"] == false { "Didn't launch" } else { "Launched" },
         if r["made"] == true { "" } else { " (a space that is there already)" },
         r["goal"].as_str().unwrap_or("")
     );
@@ -825,6 +825,13 @@ pub fn said(r: &Value) -> String {
             (None, Some(a)) => out += &format!("  {} ({a}) {place}{port}\n", s["name"].as_str().unwrap_or("")),
             (None, None) => out += &format!("  {} {place}{}\n", s["name"].as_str().unwrap_or(""), if dry { ", with a dev port of its own" } else { "" }),
         }
+    }
+    if r["kept"] == false {
+        out += "No session opened, so nothing was kept: the space, its request and the worktrees made for it were taken back.\n";
+        for w in r["taken_back"]["worktrees"].as_array().into_iter().flatten().filter(|w| w["kept"].is_string()) {
+            out += &format!("  The worktree {} stays: {}\n", w["path"].as_str().unwrap_or(""), w["kept"].as_str().unwrap_or(""));
+        }
+        return out;
     }
     match r["agenda"].as_str() {
         Some(a) => out += &format!("The goal is its first request ({a}): one task per session. They are introduced to each other as they join.\n"),
@@ -912,14 +919,16 @@ pub fn open(p: &Plan, by: Option<&str>, each: &mut dyn FnMut(&Value)) -> Result<
     let now = crate::history::now_ms();
     // The space is a mission from now on, with its goal: its sessions get worktrees.
     // Its goal is the title, and what counts as done is set as `tower space goal --done-when` sets it.
-    crate::spaces::update(|s| {
+    // (Whether this made the mission, and the goal it had: taken back should no session open.)
+    let (made_mission, was_goal) = crate::spaces::update(|s| {
         // Launched by its own tower into its space: the space stays what it is for.
         if p.keeps_goal {
             if let Some(m) = s.missions.get_mut(&p.space).filter(|m| m.state == crate::missions::State::Closed || m.archived_ms.is_some()) {
                 m.reopen(now);
             }
-            return;
+            return (false, String::new());
         }
+        let made = !s.missions.contains_key(&p.space);
         let was = s.agendas.get(&p.space).cloned().unwrap_or_default();
         s.agendas.insert(p.space.clone(), p.goal.clone());
         let m = s.missions.entry(p.space.clone()).or_insert_with(|| crate::missions::Mission::born(now));
@@ -939,6 +948,7 @@ pub fn open(p: &Plan, by: Option<&str>, each: &mut dyn FnMut(&Value)) -> Result<
         }
         // Whether its PRs get a reviewer: as asked, else as it was (on for a new space).
         m.review = p.review;
+        (made, was)
     });
     // One request: the whole ticket, under its title; each session's first task joins it.
     let agenda = match crate::protocol::is_running() {
@@ -976,6 +986,13 @@ pub fn open(p: &Plan, by: Option<&str>, each: &mut dyn FnMut(&Value)) -> Result<
         each(&receipt(p, &started, agenda.as_deref(), false));
     }
     let mut r = receipt(p, &started, agenda.as_deref(), false);
+    // No session opened in a space it made (Herdr hung, say): nothing is
+    // kept, so no empty space waits with a goal, a worktree and a request.
+    if made_mission && none_opened(&started) {
+        r["kept"] = json!(false);
+        r["taken_back"] = take_back(p, &was_goal, agenda.as_deref());
+        return Ok(r);
+    }
     // What it opened is one act: shown with the reply, and undone in one go.
     let what = act_of(p, &started, by);
     if what["sessions"].as_array().is_some_and(|s| !s.is_empty()) && crate::protocol::is_running() {
@@ -984,6 +1001,43 @@ pub fn open(p: &Plan, by: Option<&str>, each: &mut dyn FnMut(&Value)) -> Result<
         r["act"] = kept.ok().filter(|k| k.ok).and_then(|k| k.state).map(|v| v["id"].clone()).unwrap_or(Value::Null);
     }
     Ok(r)
+}
+
+/// What a launch made for a space none of whose sessions opened, taken
+/// back: the mission (with the worktrees remembered with it, taken away
+/// when nothing would be lost), its goal (the one it had before, if any)
+/// and its request.
+fn take_back(p: &Plan, was_goal: &str, agenda: Option<&str>) -> Value {
+    let places = crate::spaces::update(|s| forget_made(s, &p.space, was_goal));
+    let worktrees: Vec<Value> = places
+        .iter()
+        .map(|place| match crate::worktrees::take_back(place, true) {
+            crate::worktrees::Removal::Kept(why) => json!({ "path": place.path, "kept": why }),
+            _ => json!({ "path": place.path, "removed": true }),
+        })
+        .collect();
+    let request = agenda.filter(|_| crate::protocol::is_running()).and_then(|id| {
+        let forget = crate::agenda::Cmd { action: "forget".into(), target: id.to_string(), ..Default::default() };
+        crate::agenda_do(&forget).ok().map(|_| id.to_string())
+    });
+    json!({ "space": p.space, "worktrees": worktrees, "request": request })
+}
+
+/// Whether a launch's sessions all failed to open (each `tower start`'s answer).
+pub fn none_opened(started: &[Value]) -> bool {
+    !started.is_empty() && started.iter().all(|s| !s["error"].is_null())
+}
+
+/// The mission a launch made for `space`, forgotten, and its goal back to
+/// `was_goal` (none: gone): the worktrees remembered with it, to take back.
+pub fn forget_made(s: &mut crate::spaces::Spaces, space: &str, was_goal: &str) -> Vec<crate::worktrees::Place> {
+    let m = s.missions.remove(space);
+    if was_goal.trim().is_empty() {
+        s.agendas.remove(space);
+    } else {
+        s.agendas.insert(space.to_string(), was_goal.to_string());
+    }
+    m.map(|m| m.worktrees).unwrap_or_default()
 }
 
 /// What a launch would do, as things stand now (`plan`, of the world as it is).
@@ -1032,6 +1086,7 @@ pub fn launch(goal: &str, ask: &Ask, dry_run: bool) -> Result<Value> {
     }
     // Planned and launched: the plan is done, and its planner ends.
     if let Some(b) = &p.plan
+        && r["kept"] != false
         && crate::protocol::is_running()
     {
         let close = crate::plans::Args { action: "close".into(), id: Some(b.id.clone()), launched: Some(p.space.clone()), ..Default::default() };
@@ -1247,6 +1302,36 @@ mod tests {
         let gone = World { setups: vec![setup("x", "orca", &["/no/such/folder"])], ..w.clone() };
         assert!(plan("Fix it", None, None, &gone).unwrap_err().to_string().contains("isn't a folder"));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A launch none of whose sessions opened (Herdr hung) leaves nothing:
+    /// the mission it made goes, with its goal and the worktrees it remembers.
+    #[test]
+    fn a_launch_whose_sessions_all_failed_takes_back_the_space_it_made() {
+        let failed = [json!({ "error": "herdr-app space.new: herdr-app: the window hung up" })];
+        assert!(none_opened(&failed));
+        assert!(!none_opened(&[failed[0].clone(), json!({ "address": "t9" })]), "one opened: kept");
+        assert!(!none_opened(&[]), "nothing was tried");
+        let mut s = crate::spaces::Spaces::default();
+        let mut m = crate::missions::Mission::born(1);
+        let place = crate::worktrees::Place { repo: "/w/shop".into(), path: "/w/.tower-worktrees/bug-totals/shop".into(), branch: "bug-totals/shop".into() };
+        m.worktrees.push(place.clone());
+        s.missions.insert("checkout › bug-totals".into(), m);
+        s.agendas.insert("checkout › bug-totals".into(), "Fix: totals".into());
+        s.agendas.insert("checkout".into(), "Ship checkout".into());
+        assert_eq!(forget_made(&mut s, "checkout › bug-totals", ""), vec![place]);
+        assert!(!s.missions.contains_key("checkout › bug-totals") && !s.agendas.contains_key("checkout › bug-totals"));
+        assert_eq!(s.agendas.get("checkout").map(String::as_str), Some("Ship checkout"), "others untouched");
+        // A goal it had before the launch comes back.
+        s.agendas.insert("notes".into(), "New goal".into());
+        assert!(forget_made(&mut s, "notes", "Old goal").is_empty());
+        assert_eq!(s.agendas.get("notes").map(String::as_str), Some("Old goal"));
+        // Its receipt says so, and no "Launched".
+        let r = json!({ "space": "checkout › bug-totals", "made": true, "goal": "Fix: totals", "kept": false,
+            "sessions": [{ "name": "bug-totals-shop", "error": "herdr-app space.new: herdr-app: the window hung up" }],
+            "taken_back": { "worktrees": [{ "path": "/w/.tower-worktrees/bug-totals/shop", "removed": true }] } });
+        let text = said(&r);
+        assert!(text.starts_with("Didn't launch \"checkout › bug-totals\"") && text.contains("didn't open: herdr-app space.new") && text.contains("nothing was kept"), "{text}");
     }
 
     #[test]

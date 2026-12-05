@@ -684,7 +684,12 @@ default; 0: no cap) bug spaces work at once: those whose space is open,
 not quiet, ready, closed or archived, and those opening. With
 `[findings] max_open_sessions` set (0, off, by default), none opens either
 while that many Claude Code and Codex sessions are live on the Mac, the
-towers' own included. A finding published while they are full doesn't
+towers' own included. Nor while memory is tight: macOS reports memory
+pressure at `[findings] memory` or worse (`"warning"` by default,
+`"critical"`, or `"off"`), or `[findings] max_swap_gb` of swap is in use
+(0, off, by default: macOS keeps pages in swap long after the pressure is
+gone, so its level is the signal that eases). Nor while Herdr doesn't
+answer. A finding published while they are full doesn't
 open its space, nor does one published while others wait (first come,
 first opened): it waits in line (`queued` in `findings.json`, kept across
 restarts with everything its space needs: its id, title, write-up file,
@@ -696,9 +701,18 @@ archived (or the cap is raised), the daemon opens the first in line, once
 there has been room for 40 s, one a look: the same goal, worktree and
 handoff as `published`, its session given the write-up and the link, its
 finder and whoever found it again told where it went, the user told once.
-A space that doesn't open is closed (a space with no session would hold a
-slot) and puts its finding back in line, last, with why; after three such
-tries it waits for the user (`bump`), and the others go ahead of it.
+A space that doesn't open leaves nothing behind (see below) and puts its
+finding in line, last, with why, its finder told to carry on, as if it had
+been full: a publish never falls back to a draft. After three such tries
+it waits for the user (`bump`), and the others go ahead of it.
+
+**A launch that opens no session keeps nothing.** When none of a launch's
+sessions opens (Herdr's window hung, say), the space it made is taken back:
+its mission and goal (a goal it had before comes back), its request, and
+the worktrees made for it, each taken away when nothing on it would be lost
+(no change and no commit only there) with the branch made with it. `tower
+start` takes back the fresh worktree it made the same way when its session
+doesn't open. The receipt says `"kept": false` and what was taken back.
 
 ```
 tower finding queue          # or `tower findings`: the room, and what waits, numbered
@@ -706,6 +720,8 @@ tower finding bump f12       # first in line (a dropped one comes back in)
 tower finding drop f12       # out of the line: its space never opens
 tower finding next           # opens the first now, if there is room
 tower finding cap 4 --sessions 120   # the caps (config.toml [findings])
+tower finding cap --memory critical  # wait only for critical memory pressure (warning|critical|off)
+tower finding cap --swap-gb 8        # and while 8 GB of swap or more is in use (0: off)
 ```
 
 `tower missions`, the state's `missions.findings` (the panel's All view and

@@ -183,6 +183,7 @@ pub(super) struct FullUi {
     /// The bug spaces' caps just picked here: at once, and live sessions (until config.toml says them too).
     pub bug_cap: Option<u64>,
     pub bug_sessions: Option<u64>,
+    pub bug_memory: Option<String>,
     /// The window is being moved by its header or the sidebar's top.
     pub drag: Option<Drag>,
     /// The widths the user dragged the sidebar and the conversation's
@@ -264,6 +265,7 @@ impl FullUi {
             scoring: None,
             bug_cap: None,
             bug_sessions: None,
+            bug_memory: None,
             voice: None,
             drag: None,
             side_w: cols.0,

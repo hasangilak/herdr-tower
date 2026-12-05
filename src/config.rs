@@ -290,11 +290,17 @@ pub struct FindingsCfg {
     /// And a bug space opens only while fewer Claude Code and Codex sessions
     /// than this are live on this Mac, the towers' own included. 0: no such cap.
     pub max_open_sessions: u64,
+    /// And only while macOS doesn't report memory pressure at this level or
+    /// worse: "warning" (the default), "critical", or "off".
+    pub memory: String,
+    /// And only while less swap than this many GB is in use. 0: no such cap
+    /// (macOS keeps pages in swap long after the pressure is gone).
+    pub max_swap_gb: u64,
 }
 
 impl Default for FindingsCfg {
     fn default() -> Self {
-        Self { max_open_spaces: 4, max_open_sessions: 0 }
+        Self { max_open_spaces: 4, max_open_sessions: 0, memory: "warning".into(), max_swap_gb: 0 }
     }
 }
 

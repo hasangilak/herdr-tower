@@ -47,6 +47,7 @@ mod launch;
 mod links;
 mod mcps;
 mod merges;
+mod memory;
 mod missions;
 mod names;
 mod orb;
@@ -420,6 +421,12 @@ enum Cmd {
         /// cap: no bug space opens while this many sessions are live, the towers' included (0: no such cap).
         #[arg(long)]
         sessions: Option<u64>,
+        /// cap: no bug space opens while macOS reports memory pressure this bad: warning (default), critical, off.
+        #[arg(long)]
+        memory: Option<String>,
+        /// cap: no bug space opens while this many GB of swap are in use (0: no such cap).
+        #[arg(long)]
+        swap_gb: Option<u64>,
         #[arg(long)]
         json: bool,
     },
@@ -1204,9 +1211,9 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Advisor { model } => advisor_cmd(&model),
         Cmd::Scoring { action, value, low, medium, json } => scoring_cmd(&action, value.as_deref(), low, medium, json),
         Cmd::Releases { space, json } => releases_cmd(space.as_deref(), json),
-        Cmd::Finding { action, id, from, title, what, repo, places, repro, evidence, url, off_goal, not_same, new, dry_run, sessions, json } => {
+        Cmd::Finding { action, id, from, title, what, repo, places, repro, evidence, url, off_goal, not_same, new, dry_run, sessions, memory, swap_gb, json } => {
             let action = action.unwrap_or_else(|| "queue".into());
-            findings::cmd(findings::Args { action, id, from, title, what, repo, places, repro, evidence, url, off_goal, not_same, new, dry_run, sessions, json })
+            findings::cmd(findings::Args { action, id, from, title, what, repo, places, repro, evidence, url, off_goal, not_same, new, dry_run, sessions, memory, swap_gb, json })
         }
         Cmd::Impact { pr, verdict, text, json } => impact_cmd(&pr, verdict.as_deref(), &text.join(" "), json),
         Cmd::Pr { action, pr, why } => pr_cmd(&action, &pr, &why.join(" ")),
@@ -2832,35 +2839,55 @@ fn start(
     // Its advisor (`[sessions] advisor`, fable unless set): as `/advisor fable` in it.
     let advisor = config::advisor();
     let how = accounts::Start { name, cwd: cwd.as_deref(), on, task: &first, account: account.as_deref(), cca: &cca, todo_tools, advisor: advisor.as_deref() };
-    let (address, placed) = match (&target, &new_space) {
-        (Some(sp), _) => (start_in_space(sp, &how, &spaces)?, Some(sp.name.clone())),
-        (None, Some(name)) => {
-            notes.push(format!("made the space \"{name}\""));
-            // In a worktree: the space opens on a home tab beside its worktrees, so
-            // Herdr shows it as a space of its own, never nested under the repo's.
-            let home = made.as_ref().filter(|_| on.is_none()).and_then(|m| worktrees::home_of(&m.place.path));
-            let address = match home {
-                Some(home) => new_space_at_home(name, &home, &how, &spaces)?,
-                None => new_space_with(name, &how, &spaces)?,
-            };
-            (address, Some(name.clone()))
-        }
-        (None, None) => {
-            let args = accounts::hc_run_args(&how);
-            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-            let out = hc::run(&refs)?;
-            if out.code != 0 {
-                bail!("hc run: {}{}", out.stderr.trim(), out.stdout.trim());
+    let opened = (|| -> Result<(String, Option<String>)> {
+        Ok(match (&target, &new_space) {
+            (Some(sp), _) => (start_in_space(sp, &how, &spaces)?, Some(sp.name.clone())),
+            (None, Some(name)) => {
+                notes.push(format!("made the space \"{name}\""));
+                // In a worktree: the space opens on a home tab beside its worktrees, so
+                // Herdr shows it as a space of its own, never nested under the repo's.
+                let home = made.as_ref().filter(|_| on.is_none()).and_then(|m| worktrees::home_of(&m.place.path));
+                let address = match home {
+                    Some(home) => new_space_at_home(name, &home, &how, &spaces)?,
+                    None => new_space_with(name, &how, &spaces)?,
+                };
+                (address, Some(name.clone()))
             }
-            let v: Value = serde_json::from_str(out.stdout.trim()).unwrap_or_default();
-            let address = v["address"].as_str().or_else(|| v["terminal"]["address"].as_str()).map(String::from).unwrap_or_else(|| name.to_string());
-            let address = match on {
-                Some(m) if !address.contains('/') => format!("{m}/{address}"),
-                _ => address,
+            (None, None) => {
+                let args = accounts::hc_run_args(&how);
+                let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                let out = hc::run(&refs)?;
+                if out.code != 0 {
+                    bail!("hc run: {}{}", out.stderr.trim(), out.stdout.trim());
+                }
+                let v: Value = serde_json::from_str(out.stdout.trim()).unwrap_or_default();
+                let address = v["address"].as_str().or_else(|| v["terminal"]["address"].as_str()).map(String::from).unwrap_or_else(|| name.to_string());
+                let address = match on {
+                    Some(m) if !address.contains('/') => format!("{m}/{address}"),
+                    _ => address,
+                };
+                // The voice puts it in a tab of the space the window shows; say which.
+                let placed = placed_space(&address);
+                (address, placed)
+            }
+        })
+    })();
+    // No session: the worktree made for it is taken back (nothing is lost:
+    // it was made a moment ago), so nothing is left with no session in it.
+    let (address, placed) = match opened {
+        Ok(o) => o,
+        Err(e) => {
+            let Some(m) = made.as_ref().filter(|m| m.fresh) else { return Err(e) };
+            let undone = match worktrees::take_back(&m.place, m.branch_made) {
+                worktrees::Removal::Removed | worktrees::Removal::Gone => {
+                    if let Some(sp) = space_name.as_deref() {
+                        missions::forget_worktree(sp, &m.place.path);
+                    }
+                    format!("the worktree made for it ({}) was taken back", m.place.path)
+                }
+                worktrees::Removal::Kept(why) => format!("the worktree made for it ({}) stays: {why}", m.place.path),
             };
-            // The voice puts it in a tab of the space the window shows; say which.
-            let placed = placed_space(&address);
-            (address, placed)
+            return Err(e.context(format!("no session opened, and {undone}")));
         }
     };
     // What it was given stays on its terminal, and its space is a mission the tower knows (open again, if it was closed).

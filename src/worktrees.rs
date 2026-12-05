@@ -135,6 +135,8 @@ pub struct Made {
     pub place: Place,
     /// Made now (false: it was there already and is used as it is).
     pub fresh: bool,
+    /// Its branch was made with it (not there before).
+    pub branch_made: bool,
     /// The `.env*` files copied from the repo.
     pub copied: Vec<String>,
     /// The folder the session starts in: the worktree, or the same folder
@@ -150,10 +152,11 @@ pub fn ensure(folder: &Path, space: &str) -> Result<Option<Made>> {
     if let Some((repo, wt)) = repo_of(&top) {
         let branch = current_branch(&wt).unwrap_or_default();
         let place = Place { repo: repo.to_string_lossy().into_owned(), path: wt.to_string_lossy().into_owned(), branch };
-        return Ok(Some(Made { place, fresh: false, copied: vec![], cwd: folder.to_string_lossy().into_owned() }));
+        return Ok(Some(Made { place, fresh: false, branch_made: false, copied: vec![], cwd: folder.to_string_lossy().into_owned() }));
     }
     let place = place(&top, space);
     let path = PathBuf::from(&place.path);
+    let branch_made = !path.exists() && !branch_exists(&top, &place.branch);
     let fresh = if path.exists() {
         if toplevel(&path).as_deref().map(canon) != Some(canon(&path)) {
             bail!("{} is there already and isn't a git worktree", path.display());
@@ -167,7 +170,7 @@ pub fn ensure(folder: &Path, space: &str) -> Result<Option<Made>> {
     // The same folder inside the worktree as inside the repo.
     let sub = canon(folder).strip_prefix(canon(&top)).map(Path::to_path_buf).unwrap_or_default();
     let cwd = if sub.as_os_str().is_empty() || !path.join(&sub).is_dir() { path.clone() } else { path.join(sub) };
-    Ok(Some(Made { place, fresh, copied, cwd: cwd.to_string_lossy().into_owned() }))
+    Ok(Some(Made { place, fresh, branch_made, copied, cwd: cwd.to_string_lossy().into_owned() }))
 }
 
 fn canon(p: &Path) -> PathBuf {
@@ -495,6 +498,17 @@ pub fn remove(place: &Place) -> Removal {
     }
 }
 
+/// Takes back a worktree made for a session that never opened: away when
+/// nothing would be lost (`remove`), and with it its branch when
+/// `branch_too` (made with it): `dirty` found no commit only there.
+pub fn take_back(place: &Place, branch_too: bool) -> Removal {
+    let r = remove(place);
+    if r == Removal::Removed && branch_too && !place.branch.is_empty() {
+        let _ = git(Path::new(&place.repo), &["branch", "-D", &place.branch]);
+    }
+    r
+}
+
 /// The live terminal among `terminals` (each as `hc get` or `hc ls` has it)
 /// that works in a worktree: it runs in that folder or under it, or was
 /// given it by the tower (its label). Its name, else its address.
@@ -685,6 +699,34 @@ pub(crate) mod tests {
         assert_eq!(home_of(&base.join(".tower-worktrees/fix-login/eyzflow/src").to_string_lossy()), Some(home));
         assert_eq!(home_of("/w/eyz/.tower-worktrees/fix-login/eyzflow"), None, "not there");
         assert_eq!(home_of(&base.to_string_lossy()), None, "no worktree of the tower's");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A worktree made for a session that never opened leaves nothing: its
+    /// folder and the branch made with it go; one with work on it stays.
+    #[test]
+    fn a_worktree_made_for_a_session_that_never_opened_is_taken_back() {
+        let base = temp("worktree-take-back");
+        let repo = repo(&base, "shop");
+        let made = ensure(&repo, "Bug totals").unwrap().unwrap();
+        assert!(made.fresh && made.branch_made);
+        assert_eq!(take_back(&made.place, made.branch_made), Removal::Removed);
+        assert!(!Path::new(&made.place.path).exists(), "its folder is gone");
+        assert!(!branch_exists(&repo, &made.place.branch), "and the branch made with it");
+        assert!(!base.join(".tower-worktrees/bug-totals").exists(), "and the space's folder, empty");
+        // A branch that was there before stays, though its worktree goes.
+        sh(&repo, &["branch", "bug-coupons/shop"]);
+        let made = ensure(&repo, "Bug coupons").unwrap().unwrap();
+        assert!(made.fresh && !made.branch_made);
+        assert_eq!(take_back(&made.place, made.branch_made), Removal::Removed);
+        assert!(branch_exists(&repo, "bug-coupons/shop"));
+        // Work on it: kept, branch and all.
+        let made = ensure(&repo, "Bug refunds").unwrap().unwrap();
+        std::fs::write(Path::new(&made.place.path).join("fix.txt"), "fix\n").unwrap();
+        sh(Path::new(&made.place.path), &["add", "."]);
+        sh(Path::new(&made.place.path), &["commit", "-q", "-m", "fix"]);
+        assert!(matches!(take_back(&made.place, true), Removal::Kept(_)));
+        assert!(Path::new(&made.place.path).exists() && branch_exists(&repo, &made.place.branch));
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -916,6 +958,7 @@ pub(crate) mod tests {
         let made = Made {
             place: Place { repo: "/w/api".into(), path: "/w/.tower-worktrees/shop/api".into(), branch: "shop/api".into() },
             fresh: true,
+            branch_made: true,
             copied: vec![],
             cwd: "/w/.tower-worktrees/shop/api".into(),
         };
