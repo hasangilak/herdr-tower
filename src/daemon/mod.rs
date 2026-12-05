@@ -285,6 +285,8 @@ pub fn run() -> Result<()> {
         prs.on_merged(Box::new(move |pr, by| {
             // Its questions ("merge it, or leave it open?") are settled by the merge.
             asks.settled_by_merge(pr, by);
+            // Its space, should it be a bug space whose fix is now all in dev: closed once nothing there works or waits.
+            missions::merged(pr);
             after_merge(&sendq, &watches, pr, by)
         }));
         // Open PRs looked at gently; those the tower may merge itself (`[prs]

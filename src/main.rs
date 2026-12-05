@@ -46,6 +46,7 @@ mod introduce;
 mod launch;
 mod links;
 mod mcps;
+mod merged;
 mod merges;
 mod memory;
 mod missions;
