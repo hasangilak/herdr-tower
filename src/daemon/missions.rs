@@ -455,7 +455,8 @@ impl Missions {
             let decisions = self.shared.with(|s| s.decisions.clone());
             let ledger = self.agendas.ledger();
             let tasks = |space: &str, here: &[&str]| ledger.in_flight(space, here);
-            let look = crate::merged::Look { book: &book, spaces: &s, prs: &prs, here: &here, decisions: &decisions, tasks: &tasks };
+            let towers = super::brains::towers();
+            let look = crate::merged::Look { book: &book, spaces: &s, prs: &prs, here: &here, decisions: &decisions, tasks: &tasks, towers: &towers };
             bugs.into_iter().map(|(space, findings)| (space.clone(), findings, crate::merged::verdict(&look, &space))).collect()
         };
         let (close, lines) = lock(&self.merged).step(verdicts, now);

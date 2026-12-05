@@ -756,9 +756,9 @@ worktree with work in it (a change, or a commit on no remote and no other
 branch) is kept. It does so when every PR of the space (filed under it, or
 made by one of its sessions) is merged into dev (`dev`, `develop` or
 `development`), there is at least one, and none is open; and nothing there
-works or waits on the user: no session working or blocked, no job left
-running, no instruction waiting to be sent, no card open for the user
-(held ones too), no task in flight. A PR closed without a merge holds the
+works or waits on the user: no session working, blocked or starting, no
+job left running, no instruction waiting to be sent, no card open for the
+user (held ones too), no task in flight, and its own tower not in a turn. A PR closed without a merge holds the
 space, as one merged into another branch does. Only a bug space: the space a
 finding was spun out to (`findings.json` says so), never a standing one, nor
 one closed, archived or closing; a space merely named like one is never
