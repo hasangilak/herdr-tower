@@ -162,6 +162,11 @@ pub struct Review {
     pub updated_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ended_ms: Option<u64>,
+    /// Its reviewer waits to open, and why: its bug space's room or memory
+    /// (`findings::hold_for_space`). "" when it doesn't. Kept under review
+    /// meanwhile, never ended for not having opened.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub waits: String,
     pub steps: Vec<Step>,
 }
 
@@ -177,8 +182,16 @@ impl Review {
             line: String::new(),
             sha: if self.status == Status::Agreed { self.agreed_on().to_string() } else { String::new() },
         };
-        b.line = chip_line(&b);
+        b.line = match self.waiting() {
+            true => format!("Review waits to open: {}", self.waits),
+            false => chip_line(&b),
+        };
         b
+    }
+
+    /// Its reviewer waits for room to open (`waits`).
+    pub fn waiting(&self) -> bool {
+        self.status == Status::Reviewing && self.reviewer.is_empty() && !self.waits.is_empty()
     }
 
     /// As `tower review --json`, the state and the phone carry it.
@@ -681,8 +694,21 @@ impl Book {
     }
 
     /// Its reviewer opened at `address`.
+    /// `key`'s reviewer waits to open (`why`); "" when it no longer does.
+    /// The first wait is a step of its own; the reason may change after.
+    pub fn waits(&mut self, key: &str, why: &str, now: u64) -> Option<Review> {
+        let r = self.get_mut(key)?;
+        if r.waits.is_empty() && !why.is_empty() {
+            r.step("waits", "tower", None, why, now);
+        }
+        r.waits = why.into();
+        r.updated_ms = now;
+        Some(r.clone())
+    }
+
     pub fn started(&mut self, key: &str, address: &str, created_ms: Option<u64>, now: u64) -> Option<Review> {
         let r = self.get_mut(key)?;
+        r.waits.clear();
         r.reviewer = address.into();
         r.reviewer_created_ms = created_ms;
         let line = format!("{} ({address}) reviews it", r.reviewer_name);

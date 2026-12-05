@@ -71,29 +71,43 @@ fn bug_cap_line(cap: u64) -> String {
     match cap {
         0 => "Every bug found off a goal opens its own space at once, with its session and its tower.".to_string(),
         n => format!(
-            "At most {n} bug spaces at work at once. The rest wait in line, with no space and no tower yet, and open as one closes, goes quiet or ready. A ready space keeps its sessions until it closes."
+            "At most {n} bug spaces at once. The rest wait in line, with no space and no tower yet, and open as one closes, or goes quiet or ready with nothing of it left running: a ready space whose session still runs keeps its place."
         ),
     }
 }
 
-/// What the session cap does.
+/// What the cap on bug work's Claude processes does.
 fn bug_sessions_line(n: u64) -> String {
     match n {
-        0 => "No bug space waits for the number of live sessions.".to_string(),
-        n => format!("None opens while {n} or more Claude sessions are live on this Mac, the towers’ own included."),
+        0 => "Bug work’s Claude processes aren’t counted.".to_string(),
+        n => format!(
+            "At most {n} Claude processes for bug work: each bug space’s session, its tower and its reviewer, counted as at least 3 a space. A new space opens only with room for its 3; a reviewer or tower past its space’s 3 waits too."
+        ),
     }
 }
 
 /// What waiting for memory does, and what macOS says now.
 fn bug_memory_line(guard: &str, now: &crate::orb::model::LineMemory) -> String {
-    let rule = match guard {
-        "off" => "Memory pressure doesn’t hold bug spaces back.".to_string(),
-        "critical" => "None opens while macOS reports critical memory pressure.".to_string(),
-        _ => "None opens while macOS reports memory pressure (warning or critical).".to_string(),
+    let pressure = match guard {
+        "off" => "Memory pressure doesn’t hold bug work back".to_string(),
+        "critical" => "Nothing new starts for bug work (no space, session, reviewer or tower) while macOS reports critical memory pressure".to_string(),
+        _ => "Nothing new starts for bug work (no space, session, reviewer or tower) while macOS reports memory pressure".to_string(),
+    };
+    let mut rule = pressure;
+    if now.min_free_percent > 0 {
+        rule += &format!(", while under {}% of the RAM is free", now.min_free_percent);
+    }
+    if now.max_swap_gb > 0 {
+        rule += &format!(", or while {} GB of swap is in use and under {}% is free", now.max_swap_gb, now.min_free_percent * 2);
+    }
+    rule += ". When it stays tight, idle bug spaces’ towers stop until it eases.";
+    let free = match (now.free_gb, now.free_percent) {
+        (Some(gb), Some(p)) => format!(", {gb:.1} GB free ({p}%)"),
+        _ => String::new(),
     };
     match (now.pressure.as_deref(), now.swap_used_gb) {
-        (Some(p), Some(gb)) => format!("{rule} Now: {p}, {gb:.1} GB of swap in use."),
-        (Some(p), None) => format!("{rule} Now: {p}."),
+        (Some(p), Some(gb)) => format!("{rule} Now: {p}{free}, {gb:.1} GB of swap in use."),
+        (Some(p), None) => format!("{rule} Now: {p}{free}."),
         _ => rule,
     }
 }
@@ -225,8 +239,8 @@ impl Panel {
         });
     }
 
-    /// `tower finding cap <n>` or `tower finding cap --sessions <n>`: chosen
-    /// at once, and back if the tower refuses.
+    /// `tower finding cap <n>` or `tower finding cap --bug-sessions <n>`:
+    /// chosen at once, and back if the tower refuses.
     fn set_bug_cap(&mut self, spaces: Option<u64>, sessions: Option<u64>, cx: &mut Context<Self>) {
         if self.running("bug-cap") {
             return;
@@ -238,7 +252,7 @@ impl Panel {
         let mut args = vec!["finding".to_string(), "cap".to_string()];
         args.extend(spaces.map(|n| n.to_string()));
         if let Some(n) = sessions {
-            args.extend(["--sessions".to_string(), n.to_string()]);
+            args.extend(["--bug-sessions".to_string(), n.to_string()]);
         }
         self.run("bug-cap", args, cx, |this, result, _| {
             if result.is_err()
@@ -532,7 +546,7 @@ impl Panel {
             if full.bug_cap == Some(caps.max_open_spaces) {
                 full.bug_cap = None;
             }
-            if full.bug_sessions == Some(caps.max_open_sessions) {
+            if full.bug_sessions == Some(caps.max_bug_sessions) {
                 full.bug_sessions = None;
             }
             if full.bug_memory.as_deref() == Some(crate::memory::Guard::of(&caps.memory).word()) {
@@ -540,13 +554,13 @@ impl Panel {
             }
         }
         let cap_now = self.full.as_ref().and_then(|f| f.bug_cap).unwrap_or(caps.max_open_spaces);
-        let sessions_now = self.full.as_ref().and_then(|f| f.bug_sessions).unwrap_or(caps.max_open_sessions);
+        let sessions_now = self.full.as_ref().and_then(|f| f.bug_sessions).unwrap_or(caps.max_bug_sessions);
         let mut at_once = seg();
         for (n, label) in [(2u64, "2"), (4, "4"), (8, "8"), (0, "No cap")] {
             at_once = at_once.child(tg(SharedString::from(format!("bug-cap-{n}")), label, cap_now == n).on_click(cx.listener(move |this, _, _, cx| this.set_bug_cap(Some(n), None, cx))));
         }
         let mut live = seg();
-        for (n, label) in [(0u64, "Off"), (60, "60"), (90, "90"), (120, "120")] {
+        for (n, label) in [(6u64, "6"), (12, "12"), (24, "24"), (0, "No cap")] {
             live = live.child(tg(SharedString::from(format!("bug-sessions-{n}")), label, sessions_now == n).on_click(cx.listener(move |this, _, _, cx| this.set_bug_cap(None, Some(n), cx))));
         }
         let memory_now = self.full.as_ref().and_then(|f| f.bug_memory.clone()).unwrap_or_else(|| crate::memory::Guard::of(&caps.memory).word().to_string());
@@ -558,10 +572,10 @@ impl Panel {
         let mut bug_items = vec![
             at_once.into_any_element(),
             para(bug_cap_line(cap_now)),
-            para("Also wait while macOS reports memory pressure:"),
+            para("Also wait while macOS reports memory pressure, or memory runs low:"),
             tight.into_any_element(),
             para(bug_memory_line(&memory_now, &line.memory)),
-            para("Also wait while this many Claude sessions are live:"),
+            para("Claude processes for bug work, at most:"),
             live.into_any_element(),
             para(bug_sessions_line(sessions_now)),
         ];
