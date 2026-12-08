@@ -69,6 +69,11 @@ pub struct Score {
     /// The head commit whose files were read (empty: the prediction alone).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub sha: String,
+    /// Its breaking reason is what the search for dependents found
+    /// (`crate::impact`): dropped when a clean check at its head clears
+    /// that, or a search by newer rules finds nothing (`without_impact`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub from_impact: bool,
 }
 
 impl Score {
@@ -753,6 +758,7 @@ pub fn combine(predicted: Option<&Score>, real: &Score, sha: &str) -> Score {
             s.flags.push(k.clone());
             s.reasons.push(r.clone());
             unplanned.push(r.clone());
+            s.from_impact |= k == "breaking" && real.from_impact;
         }
     }
     // Heaviest first, as `hits` orders them.
@@ -797,6 +803,7 @@ pub fn union(a: &Score, b: &Score) -> Score {
         if !s.flags.contains(k) {
             s.flags.push(k.clone());
             s.reasons.push(r.clone());
+            s.from_impact |= k == "breaking" && b.from_impact;
         }
     }
     let mut both: Vec<(String, String)> = s.flags.iter().cloned().zip(s.reasons.iter().cloned()).collect();
@@ -805,6 +812,27 @@ pub fn union(a: &Score, b: &Score) -> Score {
     s.needs_review = !s.reasons.is_empty();
     s.line = if s.needs_review { format!("Needs review: {}", reasons_line(&s.reasons)) } else { LOW_LINE.to_string() };
     s
+}
+
+/// Its score without the breaking reason the search for dependents gave
+/// it (a clean check at its head cleared that, or a search by newer rules
+/// found nothing); its other reasons as they were. A score from before that
+/// was marked is known by the reason's words: `legacy`, what the search
+/// said then. A breaking reason of its plan, files or title stays.
+pub fn without_impact(s: &Score, legacy: Option<&str>) -> Score {
+    let mut out = s.clone();
+    let Some(i) = out.flags.iter().position(|f| f == "breaking") else { return out };
+    if !(out.from_impact || legacy.is_some_and(|l| out.reasons.get(i).is_some_and(|r| r == l))) {
+        return out;
+    }
+    out.flags.remove(i);
+    if i < out.reasons.len() {
+        out.reasons.remove(i);
+    }
+    out.from_impact = false;
+    out.needs_review = !out.reasons.is_empty();
+    out.line = if out.needs_review { format!("Needs review: {}", reasons_line(&out.reasons)) } else { LOW_LINE.to_string() };
+    out
 }
 
 // ---- reading the planner's list ----
@@ -1374,6 +1402,38 @@ pub(crate) mod tests {
         assert!(said.contains("\n  edge case: Rolling back after rows exist (covered by c1)"), "{said}");
         assert!(said.contains("PR 1 · eyz-customer-support → dev: Store each message's translation\n  Needs review: a database migration"), "{said}");
         assert!(said.contains("PR 2 · eyzflow-admin-dashboard → dev: Show translated messages in the inbox\n  Low risk:") && said.contains("after PR 1"), "{said}");
+    }
+
+    #[test]
+    fn the_searchs_breaking_reason_goes_once_cleared_and_every_other_reason_stays() {
+        let found = Score {
+            needs_review: true,
+            line: "Needs review: a breaking change (removes x, used by web a.ts:1)".into(),
+            reasons: vec!["a breaking change (removes x, used by web a.ts:1)".into()],
+            flags: vec!["breaking".into()],
+            from_impact: true,
+            ..Default::default()
+        };
+        let files = real_score("Pace the model calls", &[".github/workflows/release.yml".into(), "src/pace.go".into()]);
+        assert!(files.needs_review && !files.flags.contains(&"breaking".to_string()), "{files:?}");
+        // Marked as the search's through a union and a combine; gone without it, the rest as it was.
+        let s = combine(None, &union(&files, &found), "h1");
+        assert!(s.from_impact && s.flags.contains(&"breaking".to_string()), "{s:?}");
+        let w = without_impact(&s, None);
+        assert_eq!((w.flags.clone(), w.reasons.clone(), w.needs_review, w.from_impact), (files.flags.clone(), files.reasons.clone(), true, false));
+        assert!(!w.line.contains("breaking change") && w.line.starts_with("Needs review: "), "{}", w.line);
+        // Nothing else left: low risk.
+        assert_eq!(without_impact(&found, None).line, LOW_LINE);
+        // A score from before the mark: known by what the search said then, else kept.
+        let mut old = s.clone();
+        old.from_impact = false;
+        assert_eq!(without_impact(&old, None), old);
+        assert_eq!(without_impact(&old, Some("a breaking change (something else)")), old);
+        assert_eq!(without_impact(&old, Some("a breaking change (removes x, used by web a.ts:1)")).flags, files.flags);
+        // A breaking reason its files give (an API contract) is theirs: it stays.
+        let proto = union(&real_score("Orders v2", &["proto/orders.proto".into()]), &found);
+        assert!(!proto.from_impact && proto.flags == ["breaking"], "{proto:?}");
+        assert_eq!(without_impact(&proto, None), proto);
     }
 
     #[test]

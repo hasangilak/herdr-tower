@@ -21,6 +21,13 @@
 //!
 //! The search is by name, so it can find a same-named thing that isn't the
 //! same one: a false alarm sends the PR to the user, never the other way.
+//! What can't be the same one isn't counted: a function or type used from
+//! code in another language (a Go function's name in TypeScript), a Go
+//! name under `internal/` used from another repo (Go lets only its own
+//! module import it), and a local variable (Go's `x := …`), which isn't a
+//! field at all. And a clean check made at the PR's head (`tower impact
+//! <pr> clean "…"`) clears what the search by name found; a break someone
+//! reported stands.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -99,10 +106,33 @@ pub struct Report {
     pub text: String,
     pub by: String,
     pub at_ms: u64,
+    /// The PR's head commit when it was made (empty: recorded before the
+    /// tower kept it, which clears nothing).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub sha: String,
 }
 
+impl Report {
+    /// " by t9", or nothing.
+    fn by(&self) -> String {
+        if self.by.is_empty() { String::new() } else { format!(" by {}", self.by) }
+    }
+}
+
+/// A commit as people read it: its first 7 characters.
+fn short(sha: &str) -> &str {
+    &sha[..sha.len().min(7)]
+}
+
+/// The rules the search reads a diff and its uses by. A PR's impact found
+/// under older ones is read again (`automerge`).
+/// - 1: a local variable (`x := …`) and Go's unquoted keys aren't fields; a
+///   function or type is used only from code in its own language; a Go
+///   name under `internal/` only from its own repo.
+pub const RULES: u32 = 1;
+
 /// What depends on a PR's changes, as the tower found it.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Impact {
     /// The PR's repo, by its folder name (its own uses are named after the others').
@@ -116,6 +146,15 @@ pub struct Impact {
     /// The head commit whose diff was read.
     pub sha: String,
     pub checked_ms: u64,
+    /// The rules it was found by (`RULES`; 0: before they were counted).
+    #[serde(default)]
+    pub rules: u32,
+}
+
+impl Default for Impact {
+    fn default() -> Self {
+        Impact { repo: String::new(), things: vec![], dependents: vec![], searched: vec![], reports: vec![], sha: String::new(), checked_ms: 0, rules: RULES }
+    }
 }
 
 /// How many dependents are kept, per thing and in all.
@@ -123,9 +162,50 @@ const PER_THING: usize = 8;
 const ALL: usize = 40;
 
 impl Impact {
-    /// Something outside uses what it changes, or a break was reported.
+    /// The clean check that clears what the search by name found: one
+    /// made at the head commit whose diff the search read.
+    pub fn cleared(&self) -> Option<&Report> {
+        if self.sha.is_empty() {
+            return None;
+        }
+        self.reports.iter().rev().find(|r| r.verdict == "clean" && r.sha == self.sha)
+    }
+
+    /// The uses the search found that still count: none once a clean check at its head cleared them.
+    fn counted(&self) -> &[Dependent] {
+        if self.cleared().is_some() { &[] } else { &self.dependents }
+    }
+
+    /// Something outside uses what it changes (and no clean check at its
+    /// head cleared that), or a break was reported.
     pub fn breaks(&self) -> bool {
-        !self.dependents.is_empty() || self.reports.iter().any(|r| r.verdict == "breaks")
+        !self.counted().is_empty() || self.reports.iter().any(|r| r.verdict == "breaks")
+    }
+
+    /// Why a clean check given doesn't clear it, while it still breaks:
+    /// none when no clean check was given. `head`: the PR's head commit as the tower knows it.
+    pub fn uncleared(&self, head: &str) -> Option<String> {
+        if !self.breaks() {
+            return None;
+        }
+        let clean = self.reports.iter().rev().find(|r| r.verdict == "clean")?;
+        if let Some(b) = self.reports.iter().rev().find(|r| r.verdict == "breaks") {
+            return Some(format!("a break reported{} stands ({}): a clean check clears only what the search by name found", b.by(), b.text));
+        }
+        if self.sha.is_empty() {
+            return Some("the tower hasn't read its diff at a head commit yet: a clean check at the commit it reads clears it".into());
+        }
+        if clean.sha.is_empty() {
+            return Some(format!(
+                "the clean check{} was recorded before the tower kept the commit a check is made at: say it again (tower impact <pr> clean \"…\") to clear it at {}",
+                clean.by(),
+                short(&self.sha)
+            ));
+        }
+        if clean.sha == head && head != self.sha {
+            return Some(format!("the clean check{} is at its head {}, which the search hasn't read yet (it read {}): once it has, the check clears it", clean.by(), short(head), short(&self.sha)));
+        }
+        Some(format!("the clean check{} was made at {}, not at {}, the commit whose diff the search read: check again at it", clean.by(), short(&clean.sha), short(&self.sha)))
     }
 
     /// Each changed thing that something uses, with who uses it: "renames
@@ -136,7 +216,7 @@ impl Impact {
             .things
             .iter()
             .filter_map(|t| {
-                let mut users: Vec<&Dependent> = self.dependents.iter().filter(|d| d.uses == t.name).collect();
+                let mut users: Vec<&Dependent> = self.counted().iter().filter(|d| d.uses == t.name).collect();
                 // Another repo's use first, then a use inside a function (a call, not an import).
                 users.sort_by_key(|d| (d.repo.eq_ignore_ascii_case(&self.repo), d.within.is_empty()));
                 let first = users.first()?;
@@ -158,6 +238,24 @@ impl Impact {
             }
             return s;
         }
+        // What the search by name found, cleared by a clean check at its head.
+        if let Some(r) = self.cleared().filter(|_| !self.dependents.is_empty()) {
+            let mut names: Vec<&str> = vec![];
+            for d in &self.dependents {
+                if !names.contains(&d.uses.as_str()) {
+                    names.push(&d.uses);
+                }
+            }
+            let n = self.dependents.len();
+            return format!(
+                "Nothing outside breaks (checked at its head {}{}: {}; the search by name found {n} use{} of {} elsewhere)",
+                short(&self.sha),
+                r.by(),
+                r.text,
+                if n == 1 { "" } else { "s" },
+                names.join(", ")
+            );
+        }
         let what = match self.things.len() {
             0 => "no name others can use changes".to_string(),
             1 => self.things[0].said(),
@@ -178,11 +276,12 @@ impl Impact {
             what += &format!("; and {} more", breaking.len() - 2);
         }
         let reason = format!("a breaking change ({what})");
-        crate::prscore::Score { needs_review: true, line: format!("Needs review: {reason}"), reasons: vec![reason], flags: vec!["breaking".into()], ..Default::default() }
+        crate::prscore::Score { needs_review: true, line: format!("Needs review: {reason}"), reasons: vec![reason], flags: vec!["breaking".into()], from_impact: true, ..Default::default() }
     }
 
-    /// A break, or that nothing breaks, reported by the reviewer or the PR's session.
-    pub fn report(&mut self, verdict: &str, text: &str, by: &str, now: u64) -> anyhow::Result<()> {
+    /// A break, or that nothing breaks, reported by the reviewer or the
+    /// PR's session at the PR's head commit `sha`.
+    pub fn report(&mut self, verdict: &str, text: &str, by: &str, sha: &str, now: u64) -> anyhow::Result<()> {
         let verdict = match verdict.trim().to_lowercase().as_str() {
             "breaks" | "break" | "broken" => "breaks",
             "clean" | "none" | "ok" => "clean",
@@ -192,7 +291,7 @@ impl Impact {
         if text.is_empty() {
             anyhow::bail!("say what: breaks \"<what breaks, and who uses it: repo, file, function>\", clean \"<what you compiled, type-checked or ran>\"");
         }
-        self.reports.push(Report { verdict: verdict.into(), text: text.chars().take(600).collect(), by: by.into(), at_ms: now });
+        self.reports.push(Report { verdict: verdict.into(), text: text.chars().take(600).collect(), by: by.into(), at_ms: now, sha: sha.into() });
         Ok(())
     }
 }
@@ -385,7 +484,58 @@ fn key_of(line: &str) -> Option<String> {
     let after = t[k.len()..].trim_start();
     let after = if quoted { after.strip_prefix(['"', '\'']).unwrap_or("").trim_start() } else { after };
     let after = after.strip_prefix('?').unwrap_or(after);
-    (after.starts_with(':') && !after.starts_with("::")).then_some(k)
+    // `x := …` declares a local (Go); `a::b` is a path.
+    (after.starts_with(':') && !after.starts_with("::") && !after.starts_with(":=")).then_some(k)
+}
+
+/// A field of what an API sends or takes, at the start of this line of
+/// `path`. In Go only a quoted key (a map's): an unquoted one sets a
+/// struct's field in a literal, which changes no type, and a lowercase one
+/// isn't exported at all.
+fn field_of(path: &str, line: &str) -> Option<String> {
+    if lang(path) == Some("go") && !line.trim_start().starts_with('"') {
+        return None;
+    }
+    key_of(line)
+}
+
+/// The language a file's code is in, by its extension: what can call a
+/// function or use a type of it. None: no code, or one not told apart
+/// (YAML, JSON, shell), which may still name it.
+fn lang(path: &str) -> Option<&'static str> {
+    let ext = path.rsplit_once('.').map(|(_, e)| e.to_lowercase()).unwrap_or_default();
+    Some(match ext.as_str() {
+        "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts" | "vue" | "svelte" | "astro" => "js",
+        "go" => "go",
+        "rs" => "rust",
+        "py" | "pyi" => "python",
+        "java" | "kt" | "kts" | "scala" | "groovy" => "jvm",
+        "swift" | "m" | "mm" => "apple",
+        "rb" => "ruby",
+        "php" => "php",
+        "cs" => "csharp",
+        "dart" => "dart",
+        _ => return None,
+    })
+}
+
+/// Whether a use on a line of `file` in a repo (`own`: the PR's) can be a
+/// use of `t`, by where each is: a function or type only from code in its
+/// own language (or a file that isn't told apart), and a Go one under
+/// `internal/` only from its own repo. Routes, fields, columns, config keys
+/// and events cross languages: they are what one program sends another.
+fn can_use(t: &Thing, file: &str, own: bool) -> bool {
+    if !matches!(t.kind.as_str(), "function" | "type") {
+        return true;
+    }
+    let of = lang(&t.file);
+    if of == Some("go") && !own && t.file.split('/').any(|d| d == "internal") {
+        return false;
+    }
+    match (of, lang(file)) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    }
 }
 
 /// A key worth searching for: not common, not short.
@@ -535,8 +685,8 @@ pub fn things(files: &[FileDiff]) -> Vec<Thing> {
         }
         // Fields of what an API sends or takes.
         if api_file(&f.path) {
-            let added_keys: Vec<String> = f.added.iter().filter_map(|l| key_of(l)).collect();
-            let removed_keys: Vec<String> = f.removed.iter().filter_map(|l| key_of(l)).collect();
+            let added_keys: Vec<String> = f.added.iter().filter_map(|l| field_of(&f.path, l)).collect();
+            let removed_keys: Vec<String> = f.removed.iter().filter_map(|l| field_of(&f.path, l)).collect();
             let fresh: Vec<&String> = added_keys.iter().filter(|k| !removed_keys.contains(k)).collect();
             for k in removed_keys.iter().filter(|k| !added_keys.contains(k) && distinctive(k)) {
                 let (change, to) = if fresh.len() == 1 { ("renamed", Some(fresh[0].clone())) } else { ("removed", None) };
@@ -703,6 +853,7 @@ pub fn scan(files: &[FileDiff], pr_repo: &str, roots: &[PathBuf]) -> Impact {
         repo: crate::prscore::folder_name(pr_repo).to_string(),
         things: things.clone(),
         searched: repos.iter().map(|r| r.name.clone()).collect(),
+        rules: RULES,
         ..Default::default()
     };
     if things.is_empty() {
@@ -723,7 +874,7 @@ pub fn scan(files: &[FileDiff], pr_repo: &str, roots: &[PathBuf]) -> Impact {
             }
             for t in &things {
                 let used = if t.kind == "route" { text.contains(&route_key(t)) } else { uses_word(&text, &t.name) };
-                if !used || definition(&text).is_some_and(|(_, n)| n == t.name) {
+                if !used || definition(&text).is_some_and(|(_, n)| n == t.name) || !can_use(t, &file, own) {
                     continue;
                 }
                 if impact.dependents.len() >= ALL || impact.dependents.iter().filter(|d| d.uses == t.name).count() >= PER_THING {
@@ -847,6 +998,107 @@ diff --git a/src/api/messages.ts b/src/api/messages.ts
 +export const clean = (s: string) => squeeze(s);
 ";
 
+    /// The scratch repos of a Go module's PR: the module (the PR's repo), a
+    /// TypeScript API with a config key of the same name as its locals, and
+    /// another Go module with a struct field of that name.
+    pub(crate) fn go_scratch(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("tower-impact-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        repo(
+            &root,
+            "clip-analyzer",
+            &[
+                ("go.mod", "module example.com/clip-analyzer\n"),
+                ("internal/bedrock/client.go", "package bedrock\n\nfunc (c *Client) retry(call func() error) error {\n\tfor attempt := 0; ; attempt++ {\n\t\tif attempt >= c.pace.Retries(err)-1 {\n\t\t\treturn err\n\t\t}\n\t}\n}\n"),
+                ("cmd/clips/main.go", "package main\n\nfunc run(ctx context.Context) error {\n\tout, err := client.InvokeModel(ctx, body)\n\treturn use(out, err)\n}\n"),
+                ("deploy/job.yaml", "command: [\"clips\"]\n"),
+            ],
+        );
+        repo(
+            &root,
+            "media-api",
+            &[
+                ("src/settings/retry.ts", "export default () => ({\n  upstream: {\n    maxRetries: numberFrom('RETRY_LIMIT', 2),\n  },\n});\n"),
+                ("src/answers/picker.ts", "export class Picker {\n  private readonly maxRetries: number;\n  async pick() {\n    return this.ask({ maxRetries: this.maxRetries });\n  }\n}\n"),
+                ("src/calls/model.ts", "export async function callModel(input: Input) {\n  return bedrock.InvokeModel(input);\n}\nexport async function download(url: string) {\n  return Fetch(url);\n}\n"),
+                ("src/clips/api.ts", "export async function loadSummary(id: string) {\n  const body = await get(`/clips/${id}`);\n  return body.scene_summary;\n}\n"),
+                ("serverless.yml", "functions:\n  download:\n    handler: Fetch\n"),
+            ],
+        );
+        repo(
+            &root,
+            "file-fetcher",
+            &[
+                ("internal/fetch/web/web.go", "package web\n\ntype Getter struct {\n\tmaxRetries int\n}\n\nfunc New() *Getter {\n\treturn &Getter{\n\t\tmaxRetries: retryLimit,\n\t}\n}\n"),
+                ("internal/fetch/describe/describe.go", "package describe\n\nfunc (m *Model) Describe(ctx context.Context, b []byte) ([]byte, error) {\n\treturn m.c.InvokeModel(ctx, b)\n}\n"),
+                ("cmd/fetch/main.go", "package main\n\nfunc main() {\n\tb, err := sdk.Fetch(os.Args[1])\n\tcheck(b, err)\n}\n"),
+            ],
+        );
+        root
+    }
+
+    /// A Go module's retry loop loses two locals (`x := …`) in a client file
+    /// under `internal/`: the shape of a PR the search once called breaking,
+    /// by a TypeScript config key and another Go module's struct field of
+    /// the same name.
+    pub(crate) const GO_LOCALS: &str = "diff --git a/internal/bedrock/client.go b/internal/bedrock/client.go
+--- a/internal/bedrock/client.go
++++ b/internal/bedrock/client.go
+@@ -40,22 +40,10 @@ func (c *Client) retry(call func() error) error {
+-\tthrottleBackoff := firstWait
+ \tfor attempt := 0; ; attempt++ {
+ \t\terr := call()
+-\t\tmaxRetries := baseRetries
+-\t\tif busy(err) {
+-\t\t\tmaxRetries = busyRetries
+-\t\t}
+-\t\tif attempt >= maxRetries-1 {
++\t\tif attempt >= c.pace.Retries(err)-1 {
+ \t\t\treturn err
+ \t\t}
+-\t\twait = throttleBackoff
+-\t\tthrottleBackoff = min(throttleBackoff*2, longestWait)
++\t\twait = c.pace.Wait(attempt)
+";
+
+    #[test]
+    fn go_locals_a_ts_config_key_and_another_modules_field_only_share_the_name() {
+        let root = go_scratch("go-locals");
+        let i = scan(&parse_diff(GO_LOCALS), "acme/clip-analyzer", &[root]);
+        // `maxRetries := …` is a local: no field, nothing to search for.
+        assert!(i.things.is_empty(), "{:?}", i.things);
+        assert!(i.dependents.is_empty() && !i.breaks(), "{:?}", i.dependents);
+        assert_eq!(i.line(), "Nothing outside depends on what it changes (no name others can use changes; searched 3 repos)");
+        assert!(!i.score().needs_review);
+        assert_eq!(i.rules, RULES);
+    }
+
+    #[test]
+    fn a_go_name_is_used_only_from_go_and_one_under_internal_only_from_its_own_module() {
+        let root = go_scratch("go-names");
+        let diff = "diff --git a/internal/bedrock/client.go b/internal/bedrock/client.go\n--- a/internal/bedrock/client.go\n+++ b/internal/bedrock/client.go\n@@\n-func (c *Client) InvokeModel(ctx context.Context, body []byte) ([]byte, error) {\n+func (c *Client) Invoke(ctx context.Context, body []byte) ([]byte, error) {\ndiff --git a/pkg/sdk/fetch.go b/pkg/sdk/fetch.go\n--- a/pkg/sdk/fetch.go\n+++ b/pkg/sdk/fetch.go\n@@\n-func Fetch(url string) ([]byte, error) {\n+func Get(url string) ([]byte, error) {\ndiff --git a/internal/api/handlers.go b/internal/api/handlers.go\n--- a/internal/api/handlers.go\n+++ b/internal/api/handlers.go\n@@\n \treturn gin.H{\n-\t\t\"scene_summary\": s.Summary,\n+\t\t\"summary\": s.Summary,\n-\t\tSceneCount: n,\n \t}\n";
+        let i = scan(&parse_diff(diff), "acme/clip-analyzer", &[root]);
+        let things: Vec<(&str, &str)> = i.things.iter().map(|t| (t.kind.as_str(), t.name.as_str())).collect();
+        // An unquoted Go key sets a struct's field in a literal: no field of an API.
+        assert_eq!(things, [("function", "InvokeModel"), ("function", "Fetch"), ("field", "scene_summary")]);
+        let deps: Vec<String> = i.dependents.iter().map(|d| format!("{} {}", d.uses, d.said())).collect();
+        // Its own module's Go call of the internal function; another module's Go call of the public
+        // one, and a YAML naming it; the field another language reads from what the API sends.
+        assert_eq!(
+            deps,
+            [
+                "InvokeModel clip-analyzer cmd/clips/main.go:4 in run",
+                "Fetch file-fetcher cmd/fetch/main.go:4 in main",
+                "Fetch media-api serverless.yml:3",
+                "scene_summary media-api src/clips/api.ts:3 in loadSummary",
+            ],
+            "{:#?}",
+            i.dependents
+        );
+        // Not: TypeScript calling a same-named function, nor another module's Go calling into this one's internal/.
+        assert!(!i.dependents.iter().any(|d| d.file.ends_with("calls/model.ts") || d.file.ends_with("describe.go")), "{:#?}", i.dependents);
+    }
+
     #[test]
     fn a_renamed_function_and_an_api_field_another_repo_reads_are_breaking_changes() {
         let root = scratch("breaking");
@@ -887,11 +1139,60 @@ diff --git a/src/api/messages.ts b/src/api/messages.ts
         assert_eq!(i.line(), "Nothing outside depends on what it changes (removes clean; searched 3 repos)");
         // A reviewer's word: a break it found by running the dependents' tests counts; a clean run is said.
         let mut i = i;
-        i.report("clean", "tsc --noEmit in shop-web: no errors", "t9", 1).unwrap();
+        i.report("clean", "tsc --noEmit in shop-web: no errors", "t9", "", 1).unwrap();
         assert!(!i.breaks() && i.line().ends_with("checked: tsc --noEmit in shop-web: no errors)"), "{}", i.line());
-        i.report("breaks", "the mobile app's sync job reads clean from the SDK (shop-mobile src/sync.kt in syncAll)", "t9", 2).unwrap();
+        i.report("breaks", "the mobile app's sync job reads clean from the SDK (shop-mobile src/sync.kt in syncAll)", "t9", "", 2).unwrap();
         assert!(i.breaks() && i.line() == "Breaking change: the mobile app's sync job reads clean from the SDK (shop-mobile src/sync.kt in syncAll)", "{}", i.line());
-        assert!(i.report("maybe", "x", "t9", 3).is_err() && i.report("breaks", " ", "t9", 3).is_err());
+        assert!(i.report("maybe", "x", "t9", "", 3).is_err() && i.report("breaks", " ", "t9", "", 3).is_err());
+    }
+
+    #[test]
+    fn a_clean_check_at_its_head_clears_what_the_search_by_name_found_and_says_why_when_it_cant() {
+        let root = scratch("cleared");
+        let mut i = scan(&parse_diff(BREAKING), "acme/shop-api", &[root]);
+        i.sha = "h2".into();
+        let found = i.dependents.len();
+        assert!(i.breaks() && found == 5 && i.uncleared("h2").is_none(), "no clean check given, nothing to explain: {found}");
+        // Recorded before the tower kept the commit a check is made at: clears nothing, and says so.
+        i.reports.push(Report { verdict: "clean".into(), text: "tsc in shop-web".into(), by: "t9".into(), at_ms: 1, sha: String::new() });
+        assert!(i.breaks());
+        assert_eq!(
+            i.uncleared("h2").unwrap(),
+            "the clean check by t9 was recorded before the tower kept the commit a check is made at: say it again (tower impact <pr> clean \"…\") to clear it at h2"
+        );
+        // Made at an older commit: which, and which the search read.
+        i.report("clean", "tsc in shop-web", "t9", "h1", 2).unwrap();
+        assert!(i.breaks());
+        assert_eq!(i.uncleared("h2").unwrap(), "the clean check by t9 was made at h1, not at h2, the commit whose diff the search read: check again at it");
+        // At the PR's head, which the search hasn't read yet: it counts once the search has.
+        let mut ahead = i.clone();
+        ahead.report("clean", "tsc in shop-web", "t9", "h3", 3).unwrap();
+        assert!(ahead.breaks() && ahead.uncleared("h3").unwrap().contains("is at its head h3, which the search hasn't read yet (it read h2)"), "{:?}", ahead.uncleared("h3"));
+        // At the head the search read: what it found by name no longer counts, and the line says why.
+        i.report("clean", "tsc --noEmit and npm test in shop-web pass against it", "t9", "h2", 4).unwrap();
+        assert!(!i.breaks() && i.breaking().is_empty() && i.uncleared("h2").is_none());
+        assert_eq!(i.dependents.len(), found, "what it found is kept, cleared");
+        assert_eq!(
+            i.line(),
+            "Nothing outside breaks (checked at its head h2 by t9: tsc --noEmit and npm test in shop-web pass against it; the search by name found 5 uses of formatTotal, translated_text elsewhere)"
+        );
+        assert!(!i.score().needs_review && i.score().line == crate::prscore::LOW_LINE);
+        // A break someone reported stands: a clean check clears only what the search by name found.
+        i.report("breaks", "shop-mobile's sync reads translated_text (src/sync.kt in syncAll)", "t4", "h2", 5).unwrap();
+        assert!(i.breaks());
+        assert_eq!(i.breaking(), ["shop-mobile's sync reads translated_text (src/sync.kt in syncAll)"]);
+        assert!(i.uncleared("h2").unwrap().starts_with("a break reported by t4 stands (shop-mobile's sync reads"), "{:?}", i.uncleared("h2"));
+    }
+
+    #[test]
+    fn an_impact_stored_before_rules_and_heads_were_kept_reads_as_old() {
+        let old: Impact = serde_json::from_str(r#"{"sha":"h1","dependents":[{"repo":"web","file":"a.ts","line":1,"uses":"x"}],"reports":[{"verdict":"clean","text":"ran it","by":"t9","at_ms":1}]}"#).unwrap();
+        assert_eq!((old.rules, old.reports[0].sha.as_str()), (0, ""));
+        assert!(old.breaks() && old.cleared().is_none());
+        // What the tower makes now, found or not, is by the rules it has.
+        assert_eq!(Impact::default().rules, RULES);
+        let back: Impact = serde_json::from_str(&serde_json::to_string(&Impact::default()).unwrap()).unwrap();
+        assert_eq!(back.rules, RULES);
     }
 
     #[test]
@@ -926,6 +1227,14 @@ diff --git a/src/api/messages.ts b/src/api/messages.ts
         );
         assert_eq!(t[5].renamed_to.as_deref(), Some("shipping_cents"));
         assert_eq!(t[0].said(), "changes the signature of createOrder");
+        // A local (`:=`) isn't a key; in Go only a quoted key is an API's field; a file's language by its extension.
+        assert_eq!(key_of("\t\tmaxRetries := baseRetries"), None);
+        assert_eq!(key_of("  maxRetries: 3,"), Some("maxRetries".into()));
+        assert_eq!(key_of("std::env::var"), None);
+        assert_eq!(field_of("internal/api/handlers.go", "\t\tmaxRetries: 3,"), None);
+        assert_eq!(field_of("internal/api/handlers.go", "\t\t\"max_retries\": 3,"), Some("max_retries".into()));
+        assert_eq!(field_of("src/api/handlers.ts", "  maxRetries: 3,"), Some("maxRetries".into()));
+        assert_eq!((lang("a/b.go"), lang("a/b.tsx"), lang("serverless.yml"), lang("Makefile")), (Some("go"), Some("js"), None, None));
         // A field of a file that isn't an API's, or a common key: not searched for.
         let ui = "diff --git a/src/components/Card.tsx b/src/components/Card.tsx\n--- a/src/components/Card.tsx\n+++ b/src/components/Card.tsx\n@@\n-  translated_text: t,\n";
         assert!(things(&parse_diff(ui)).is_empty());

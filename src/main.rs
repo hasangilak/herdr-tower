@@ -366,7 +366,9 @@ enum Cmd {
     /// …), as the tower found it: `tower impact <pr>`. The reviewer or the PR's session reports
     /// what compiling, type-checking or running the dependents' tests showed: `tower impact <pr>
     /// breaks "<what breaks, and who uses it: repo, file, function>"` or `tower impact <pr> clean
-    /// "<what you compiled or ran>"`. A break makes it a breaking change, for the user to review.
+    /// "<what you compiled or ran>"`. A break makes it a breaking change, for the user to review;
+    /// a clean check made at the PR's head clears what the search by name found (a break
+    /// reported stands), and the answer says why one can't.
     /// A bug found off its space's goal, spun out to a space of its own (a space's tower runs
     /// it when a session reports one): `tower finding report --from <session> --title "<what is
     /// wrong>" --what "<what was found>" [--repo <folder>] [--place <file:lines>]… [--repro
@@ -1818,6 +1820,9 @@ fn impact_cmd(pr: &str, verdict: Option<&str>, text: &str, as_json: bool) -> Res
         return Ok(());
     }
     println!("{}: {}", v["pr"].as_str().unwrap_or(""), v["line"].as_str().unwrap_or("who depends on it wasn't checked"));
+    if let Some(why) = v["uncleared"].as_str() {
+        println!("A clean check doesn't clear it: {why}.");
+    }
     for d in v["impact"]["dependents"].as_array().into_iter().flatten() {
         let within = d["within"].as_str().filter(|w| !w.is_empty()).map(|w| format!(" in {w}")).unwrap_or_default();
         println!("  {} uses {}: {} {}:{}{within}", d["repo"].as_str().unwrap_or(""), d["uses"].as_str().unwrap_or(""), d["repo"].as_str().unwrap_or(""), d["file"].as_str().unwrap_or(""), d["line"]);

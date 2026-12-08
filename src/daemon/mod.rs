@@ -703,6 +703,18 @@ fn remap_plan_pr(plans: &plans::Plans, prs: &crate::prs::Prs, id: &str, body: Op
     Ok(serde_json::json!({ "plan": id, "n": n, "pr": key, "was": was, "validation": now.validation, "line": now.validation.as_ref().map(|v| v.line()) }))
 }
 
+/// `tower impact` as asked: a PR whose record older rules made is read
+/// again first (open or not), so what it says is by the rules the search has now.
+fn impact_request(prs: &crate::prs::Prs, pr: &str, verdict: &str, text: &str, from: Option<&str>, roots: &dyn Fn() -> Vec<std::path::PathBuf>) -> anyhow::Result<serde_json::Value> {
+    let key = pr_key(prs, pr, from)?;
+    if let Some(p) = prs.get(&key).filter(|p| p.impact.as_ref().is_some_and(|i| i.rules < crate::impact::RULES)) {
+        if automerge::read_again(prs, &p, &roots()).is_some() {
+            eprintln!("[prs] {key}: read again by the search's newer rules, as asked");
+        }
+    }
+    impact_report(prs, &key, verdict, text, from)
+}
+
 /// `tower impact`: who depends on a PR's changes (with no verdict), or a
 /// break found, or none, by compiling, type-checking or running the dependents' tests.
 fn impact_report(prs: &crate::prs::Prs, pr: &str, verdict: &str, text: &str, from: Option<&str>) -> anyhow::Result<serde_json::Value> {
@@ -714,7 +726,15 @@ fn impact_report(prs: &crate::prs::Prs, pr: &str, verdict: &str, text: &str, fro
         eprintln!("[prs] {key}: impact {verdict} (by {}): {text}", from.unwrap_or("?"));
         p
     };
-    Ok(serde_json::json!({ "pr": pr.key(), "impact": pr.impact, "line": pr.impact.as_ref().map(|i| i.line()), "breaks": pr.impact.as_ref().is_some_and(|i| i.breaks()) }))
+    Ok(serde_json::json!({
+        "pr": pr.key(),
+        "impact": pr.impact,
+        "line": pr.impact.as_ref().map(|i| i.line()),
+        "breaks": pr.impact.as_ref().is_some_and(|i| i.breaks()),
+        // Why a clean check given doesn't clear it (none: it does, or none was given).
+        "uncleared": pr.impact.as_ref().and_then(|i| i.uncleared(&pr.head_sha)),
+        "head": pr.head_sha,
+    }))
 }
 
 /// A PR as a session names it (its key, its link, or `#12`: the caller's
@@ -976,7 +996,7 @@ impl Daemon {
                 };
             }
             Request::Impact { pr, verdict, text, from } => {
-                return match impact_report(&self.prs, &pr, &verdict, &text, from.as_deref()) {
+                return match impact_request(&self.prs, &pr, &verdict, &text, from.as_deref(), &crate::impact::roots) {
                     Ok(v) => Response { ok: true, error: None, state: Some(v) },
                     Err(e) => Response::err(format!("{e:#}")),
                 };
