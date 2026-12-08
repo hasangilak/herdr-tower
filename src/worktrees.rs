@@ -305,26 +305,147 @@ pub fn add_detached(repo: &Path, path: &Path, rev: &str) -> Result<()> {
 }
 
 /// What a checkout needs to build and run its tests that git doesn't hold:
-/// the repo's installed dependencies, linked into it, never copied.
+/// the repo's installed dependencies, linked into it, never copied
+/// (`dependencies_for`), so a reviewer runs the PR's tests there without
+/// making a link itself, or removing one (an `rm` in its command sent its
+/// verdict to the user's queue: 13 Nov).
 pub const DEPENDENCY_LINKS: &[&str] = &["node_modules"];
 
-/// Links each of `repo`'s installed dependency folders (`DEPENDENCY_LINKS`)
-/// into the checkout at `path` that has none of its own, so a reviewer runs
-/// the PR's tests there without making a link itself, or removing one (an
-/// `rm` in its command sent its verdict to the user's queue: 13 Nov). The
-/// names linked.
-pub fn link_dependencies(repo: &Path, path: &Path) -> Vec<String> {
-    DEPENDENCY_LINKS
-        .iter()
-        .filter(|n| {
-            let (from, to) = (repo.join(n), path.join(n));
-            from.is_dir() && std::fs::symlink_metadata(&to).is_err() && std::os::unix::fs::symlink(&from, &to).is_ok()
-        })
-        .map(|n| n.to_string())
-        .collect()
+/// How a reviewer's checkout got the dependencies its tests run with
+/// (`dependencies_for`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Deps {
+    /// None: the repo has none installed.
+    None,
+    /// The repo's own, linked: the versions the checkout's lockfile asks for.
+    Linked,
+    /// The repo's own, linked: whether they are the versions the checkout's
+    /// lockfile asks for, the tower can't read (it has no npm
+    /// `package-lock.json`: yarn's, bun's, pnpm's, or none).
+    Unchecked,
+    /// Its own, installed from its lockfile (`npm ci`), as the repo's are
+    /// other versions (`differ`: the first few; none when it had its own
+    /// already).
+    Installed { differ: Vec<String> },
+    /// None: the repo's are other versions (`differ`), and installing its
+    /// own failed (`why`).
+    Failed { differ: Vec<String>, why: String },
 }
 
-/// Takes away the links `link_dependencies` made: only links, so a folder
+/// How many differing packages a `Deps` names.
+const DIFFER_SHOWN: usize = 5;
+
+/// Gives a reviewer's checkout at `path` the dependencies its tests run
+/// with: the repo's installed `node_modules`, linked, when they are the
+/// versions the checkout's lockfile asks for (or when that can't be read);
+/// else its own, installed from that lockfile by `install` (`npm_ci`). 7
+/// Dec: the repo's own checkout had next 16.2.4 installed while its lockfile,
+/// and the PR's, asked for 16.4.6 (pulled, never installed); linked, the old
+/// lint plugin lacked rules the code names, and lint failed in files the PR
+/// never touched. A link left at `path` is judged again; the repo's own
+/// folder is never touched.
+pub fn dependencies_for(repo: &Path, path: &Path, install: &dyn Fn(&Path) -> Result<()>) -> Deps {
+    let n = "node_modules";
+    let (from, to) = (repo.join(n), path.join(n));
+    let meta = std::fs::symlink_metadata(&to).ok();
+    if meta.as_ref().is_some_and(|m| m.file_type().is_symlink()) {
+        let _ = std::fs::remove_file(&to);
+    } else if meta.is_some() {
+        // Its own already (the tower installed it for an earlier head here).
+        return match npm_differs(&to, path) {
+            None => Deps::Unchecked,
+            Some(d) if d.is_empty() => Deps::Installed { differ: vec![] },
+            Some(d) => install_own(path, d, install),
+        };
+    }
+    if !from.is_dir() {
+        return Deps::None;
+    }
+    match npm_differs(&from, path) {
+        Some(d) if !d.is_empty() => install_own(path, d, install),
+        how => match std::os::unix::fs::symlink(&from, &to) {
+            Ok(()) if how.is_some() => Deps::Linked,
+            Ok(()) => Deps::Unchecked,
+            Err(_) => Deps::None,
+        },
+    }
+}
+
+/// Installs the checkout's own dependencies (`install`), as the repo's are
+/// other versions (`differ`), and checks it got what its lockfile asks for.
+/// A failed install leaves none: half a folder would fail as the old ones did.
+fn install_own(path: &Path, differ: Vec<String>, install: &dyn Fn(&Path) -> Result<()>) -> Deps {
+    let to = path.join("node_modules");
+    let why = match install(path) {
+        Ok(()) => match npm_differs(&to, path) {
+            Some(d) if d.is_empty() => return Deps::Installed { differ },
+            Some(d) => format!("after it, still other versions: {}", d.join("; ")),
+            None => "its lockfile couldn't be read after it".to_string(),
+        },
+        Err(e) => format!("{e:#}"),
+    };
+    if std::fs::symlink_metadata(&to).is_ok_and(|m| m.is_dir()) {
+        let _ = std::fs::remove_dir_all(&to);
+    }
+    Deps::Failed { differ, why }
+}
+
+/// The packages installed in `installed` (a `node_modules` folder) that
+/// aren't the versions the npm lockfile at `checkout` asks for, each as
+/// "<name> <installed>, not <wanted>" ("<name> <wanted> isn't installed"):
+/// the checkout's own (its package.json's) first, then the other top-level
+/// ones, at most `DIFFER_SHOWN` and a count of the rest.
+/// Empty: they all are. None: `checkout` has no npm lockfile the tower reads
+/// (v2 or v3, with `packages`). An optional package that isn't installed
+/// (another platform's binary) is no difference, nor is a workspace link.
+pub fn npm_differs(installed: &Path, checkout: &Path) -> Option<Vec<String>> {
+    let lock: Value = serde_json::from_slice(&std::fs::read(checkout.join("package-lock.json")).ok()?).ok()?;
+    let packages = lock["packages"].as_object()?;
+    let root = &packages.get("").cloned().unwrap_or_default();
+    let direct = |name: &str| ["dependencies", "devDependencies", "optionalDependencies"].iter().any(|k| root[k].get(name).is_some());
+    let mut differ: Vec<(u8, String)> = vec![];
+    for (key, e) in packages {
+        let (Some(rel), Some(want)) = (key.strip_prefix("node_modules/"), e["version"].as_str()) else { continue };
+        if e["link"] == true {
+            continue;
+        }
+        let name = rel.rsplit("/node_modules/").next().unwrap_or(rel);
+        let rank = if rel.contains("/node_modules/") { 2 } else if direct(name) { 0 } else { 1 };
+        let has = std::fs::read(installed.join(rel).join("package.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+        match has.as_ref().map(|p| p["version"].as_str().unwrap_or("")) {
+            Some(v) if v == want => {}
+            Some(v) => differ.push((rank, format!("{name} {v}, not {want}"))),
+            None if e["optional"] == true || e["devOptional"] == true => {}
+            None => differ.push((rank, format!("{name} {want} isn't installed"))),
+        }
+    }
+    differ.sort_by_key(|(rank, _)| *rank);
+    let more = differ.len().saturating_sub(DIFFER_SHOWN);
+    let mut out: Vec<String> = differ.into_iter().take(DIFFER_SHOWN).map(|(_, d)| d).collect();
+    if more > 0 {
+        out.push(format!("{more} more"));
+    }
+    Some(out)
+}
+
+/// How long installing a checkout's dependencies may take.
+const INSTALL_LIMIT: Duration = Duration::from_secs(15 * 60);
+
+/// `npm ci` in `dir`: its dependencies, exactly as its lockfile has them.
+/// Run in the user's login shell, which has their npm (nvm's) on its PATH.
+pub fn npm_ci(dir: &Path) -> Result<()> {
+    let argv = crate::accounts::in_login_shell(&crate::accounts::login_shell(), ["npm", "ci", "--no-audit", "--no-fund"].map(String::from).to_vec());
+    let mut cmd = Command::new(&argv[0]);
+    cmd.args(&argv[1..]).current_dir(dir).env("npm_config_update_notifier", "false");
+    let out = hc::output_within(cmd, "npm ci", INSTALL_LIMIT)?;
+    if out.code != 0 {
+        let said: Vec<&str> = out.stderr.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        bail!("npm ci exited {}: {}", out.code, said[said.len().saturating_sub(3)..].join(" "));
+    }
+    Ok(())
+}
+
+/// Takes away the links `dependencies_for` made: only links, so a folder
 /// the checkout has of its own stays, and the repo's own is never touched.
 pub fn unlink_dependencies(path: &Path) {
     for n in DEPENDENCY_LINKS {
@@ -645,6 +766,7 @@ pub fn briefing(made: &Made, port: Option<u16>) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use serde_json::json;
 
     /// git, for a throwaway repo: nobody's own settings, nothing signed.
     pub(crate) fn sh(dir: &Path, args: &[&str]) -> String {
@@ -798,33 +920,176 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// Installs a checkout's dependencies as `npm ci` would: the folder made
+    /// anew, each package of its lockfile at its version, but the optional
+    /// ones (another platform's binaries).
+    pub(crate) fn fake_npm_ci(dir: &Path) -> Result<()> {
+        let lock: Value = serde_json::from_slice(&std::fs::read(dir.join("package-lock.json"))?)?;
+        let _ = std::fs::remove_dir_all(dir.join("node_modules"));
+        for (key, e) in lock["packages"].as_object().into_iter().flatten() {
+            if key.starts_with("node_modules/") && e["optional"] != true && e["link"] != true {
+                std::fs::create_dir_all(dir.join(key))?;
+                std::fs::write(dir.join(key).join("package.json"), serde_json::to_vec(&json!({ "version": e["version"] }))?)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// An npm lockfile (v3) of these packages (path under node_modules, version).
+    fn npm_lock(packages: &[(&str, &str)]) -> String {
+        let mut p = serde_json::Map::new();
+        // The checkout's own: what its package.json names (the rest come with them).
+        let own: serde_json::Map<String, Value> = packages.iter().filter(|(p, _)| ["next", "@next/eslint-plugin-next", "z"].contains(p)).map(|(p, v)| (p.to_string(), json!(v))).collect();
+        p.insert(String::new(), json!({ "name": "shop", "devDependencies": own }));
+        for (path, v) in packages {
+            p.insert(format!("node_modules/{path}"), json!({ "version": v }));
+        }
+        // Another platform's binary, never installed here; a workspace's link.
+        p.insert("node_modules/@next/swc-linux-x64-gnu".into(), json!({ "version": "16.4.6", "optional": true }));
+        p.insert("node_modules/@shop/ui".into(), json!({ "resolved": "packages/ui", "link": true }));
+        serde_json::to_string_pretty(&json!({ "name": "shop", "lockfileVersion": 3, "packages": p })).unwrap()
+    }
+
+    /// Writes `packages` (path under node_modules, version) installed at `dir`.
+    fn installed(dir: &Path, packages: &[(&str, &str)]) {
+        for (path, v) in packages {
+            std::fs::create_dir_all(dir.join("node_modules").join(path)).unwrap();
+            std::fs::write(dir.join("node_modules").join(path).join("package.json"), json!({ "version": v }).to_string()).unwrap();
+        }
+    }
+
+    fn commit_lock(repo: &Path, packages: &[(&str, &str)], msg: &str) -> String {
+        std::fs::write(repo.join("package-lock.json"), npm_lock(packages)).unwrap();
+        sh(repo, &["add", "package-lock.json"]);
+        sh(repo, &["commit", "-q", "-m", msg]);
+        sh(repo, &["rev-parse", "HEAD"])
+    }
+
+    fn is_link(p: &Path) -> bool {
+        std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink())
+    }
+
     /// A reviewer's checkout gets the repo's dependencies as a link the tower
-    /// made, and taking the checkout away takes only the link: the repo's own
-    /// folder and what is in it stay.
+    /// made, when they are the versions its lockfile asks for (or it has no
+    /// npm lockfile to say), and taking the checkout away takes only the
+    /// link: the repo's own folder and what is in it stay.
     #[test]
     fn a_review_checkout_links_the_repos_dependencies_and_leaves_them_when_it_goes() {
         let base = temp("review-deps");
         let repo = repo(&base, "shop");
+        let never = |_: &Path| -> Result<()> { panic!("nothing to install") };
         std::fs::create_dir_all(repo.join("node_modules/left-pad")).unwrap();
         std::fs::write(repo.join("node_modules/left-pad/index.js"), "module.exports = 1\n").unwrap();
         let place = base.join(".tower-worktrees/fix/review-shop-12");
         let head = sh(&repo, &["rev-parse", "HEAD"]);
         add_detached(&repo, &place, &head).unwrap();
-        assert_eq!(link_dependencies(&repo, &place), ["node_modules"]);
+        // No npm lockfile (yarn's, bun's, or none): linked, the tower can't tell more.
+        assert_eq!(dependencies_for(&repo, &place, &never), Deps::Unchecked);
         let link = place.join("node_modules");
-        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert!(is_link(&link));
         assert!(link.join("left-pad/index.js").exists(), "the tests run with them");
-        assert!(link_dependencies(&repo, &place).is_empty(), "linked once");
+        assert_eq!(dependencies_for(&repo, &place, &never), Deps::Unchecked, "a link there is judged again, and made again");
+        assert!(is_link(&link));
         remove_detached(&repo, &place).unwrap();
         assert!(!place.exists());
         assert!(repo.join("node_modules/left-pad/index.js").exists(), "the repo's own dependencies stay");
+        // An npm lockfile whose versions are installed: linked, and said so.
+        let head = commit_lock(&repo, &[("left-pad", "1.3.0"), ("next", "16.4.6"), ("eslint-config-next/node_modules/semver", "7.6.0")], "lock");
+        installed(&repo, &[("left-pad", "1.3.0"), ("next", "16.4.6"), ("eslint-config-next/node_modules/semver", "7.6.0")]);
+        add_detached(&repo, &place, &head).unwrap();
+        assert_eq!(dependencies_for(&repo, &place, &never), Deps::Linked, "the optional binary of another platform and a workspace link are no difference");
+        assert!(is_link(&link));
+        remove_detached(&repo, &place).unwrap();
         // A checkout with a folder of its own keeps it: only a link is taken away.
         let other = base.join(".tower-worktrees/fix/review-shop-13");
         add_detached(&repo, &other, &head).unwrap();
-        std::fs::create_dir_all(other.join("node_modules/own")).unwrap();
-        assert!(link_dependencies(&repo, &other).is_empty());
+        installed(&other, &[("left-pad", "1.3.0"), ("next", "16.4.6"), ("eslint-config-next/node_modules/semver", "7.6.0")]);
+        assert_eq!(dependencies_for(&repo, &other, &never), Deps::Installed { differ: vec![] });
         unlink_dependencies(&other);
-        assert!(other.join("node_modules/own").exists());
+        assert!(other.join("node_modules/next").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 7 Dec: a review checkout linked the repo's node_modules, where next
+    /// and its lint plugin were 16.2.4 while the lockfile (the repo's own,
+    /// pulled and never installed, and the PR's) asked for 16.4.6: lint
+    /// failed on rules the old plugin didn't have, in files the PR never
+    /// touched. Installed versions other than the checkout's lockfile's get
+    /// it its own install instead, whether the repo's install lags its own
+    /// lockfile or the PR's lockfile is newer; the repo's folder is never
+    /// touched, and the install goes with the checkout.
+    #[test]
+    fn a_review_checkout_whose_lockfile_the_repos_dependencies_arent_gets_its_own_install() {
+        let base = temp("review-deps-stale");
+        let repo = repo(&base, "shop");
+        let calls = std::sync::Mutex::new(Vec::<PathBuf>::new());
+        let install = |dir: &Path| {
+            calls.lock().unwrap().push(dir.to_path_buf());
+            fake_npm_ci(dir)
+        };
+        let new = [("next", "16.4.6"), ("@next/eslint-plugin-next", "16.4.6"), ("left-pad", "1.3.0")];
+        let old = [("next", "16.2.4"), ("@next/eslint-plugin-next", "16.2.4"), ("left-pad", "1.3.0")];
+        // The repo's install lags its own lockfile (pulled, not installed); the PR's lockfile is the same.
+        let head = commit_lock(&repo, &new, "next 16.4.6");
+        installed(&repo, &old);
+        let place = base.join(".tower-worktrees/fix/review-shop-12");
+        add_detached(&repo, &place, &head).unwrap();
+        let deps = dependencies_for(&repo, &place, &install);
+        assert_eq!(deps, Deps::Installed { differ: vec!["next 16.2.4, not 16.4.6".into(), "@next/eslint-plugin-next 16.2.4, not 16.4.6".into()] });
+        assert_eq!(*calls.lock().unwrap(), std::slice::from_ref(&place), "installed in the checkout");
+        let own = place.join("node_modules");
+        assert!(!is_link(&own) && own.join("@next/eslint-plugin-next/package.json").exists());
+        assert_eq!(npm_differs(&own, &place), Some(vec![]), "the lockfile's versions");
+        assert_eq!(npm_differs(&repo.join("node_modules"), &repo), Some(vec!["next 16.2.4, not 16.4.6".into(), "@next/eslint-plugin-next 16.2.4, not 16.4.6".into()]), "the repo's own are as they were");
+        remove_detached(&repo, &place).unwrap();
+        assert!(!place.exists(), "its own install goes with it");
+        assert!(repo.join("node_modules/next/package.json").exists());
+        // The repo's install is its lockfile's; the PR's lockfile is newer.
+        sh(&repo, &["checkout", "-q", "-b", "older", "HEAD~1"]);
+        let at_old = commit_lock(&repo, &old, "next 16.2.4");
+        let pr = {
+            sh(&repo, &["checkout", "-q", "-b", "pr"]);
+            commit_lock(&repo, &new, "the PR: next 16.4.6")
+        };
+        sh(&repo, &["checkout", "-q", "older"]);
+        assert_eq!(npm_differs(&repo.join("node_modules"), &repo), Some(vec![]), "the repo's install is its own lockfile's");
+        add_detached(&repo, &place, &pr).unwrap();
+        assert!(matches!(dependencies_for(&repo, &place, &install), Deps::Installed { differ } if differ.len() == 2));
+        assert!(!is_link(&place.join("node_modules")));
+        // A link left from an earlier head here is judged again: the head moved to a newer lockfile.
+        remove_detached(&repo, &place).unwrap();
+        add_detached(&repo, &place, &at_old).unwrap();
+        let never = |_: &Path| -> Result<()> { panic!("nothing to install") };
+        assert_eq!(dependencies_for(&repo, &place, &never), Deps::Linked);
+        add_detached(&repo, &place, &pr).unwrap();
+        assert!(matches!(dependencies_for(&repo, &place, &install), Deps::Installed { .. }));
+        assert!(!is_link(&place.join("node_modules")), "the stale link is gone");
+        remove_detached(&repo, &place).unwrap();
+        // The install fails: none, not half a folder, and not the old ones linked.
+        add_detached(&repo, &place, &pr).unwrap();
+        let fails = |dir: &Path| -> Result<()> {
+            std::fs::create_dir_all(dir.join("node_modules/next")).unwrap();
+            bail!("npm ci exited 1: ERESOLVE could not resolve")
+        };
+        let Deps::Failed { differ, why } = dependencies_for(&repo, &place, &fails) else { panic!("failed") };
+        assert_eq!((differ.len(), why.as_str()), (2, "npm ci exited 1: ERESOLVE could not resolve"));
+        assert!(std::fs::symlink_metadata(place.join("node_modules")).is_err(), "no dependencies at all");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn npm_differs_names_the_top_level_packages_first_and_counts_the_rest() {
+        let base = temp("npm-differs");
+        let lock: Vec<(String, String)> = (0..8).map(|i| (format!("a/node_modules/p{i}"), "2.0.0".to_string())).chain(["b", "z"].map(|n| (n.to_string(), "2.0.0".to_string()))).collect();
+        let lock: Vec<(&str, &str)> = lock.iter().map(|(p, v)| (p.as_str(), v.as_str())).collect();
+        std::fs::write(base.join("package-lock.json"), npm_lock(&lock)).unwrap();
+        installed(&base, &[("b", "1.0.0"), ("z", "1.0.0")]);
+        let d = npm_differs(&base.join("node_modules"), &base).unwrap();
+        assert_eq!(d[..3], ["z 1.0.0, not 2.0.0", "b 1.0.0, not 2.0.0", "p0 2.0.0 isn't installed"], "its package.json's own (z), the other top-level ones (b), then nested");
+        assert_eq!((d.len(), d.last().unwrap().as_str()), (DIFFER_SHOWN + 1, "5 more"));
+        // A lockfile of npm 6 (no `packages`), or none: the tower can't tell.
+        std::fs::write(base.join("package-lock.json"), r#"{"lockfileVersion":1,"dependencies":{}}"#).unwrap();
+        assert_eq!(npm_differs(&base.join("node_modules"), &base), None);
         let _ = std::fs::remove_dir_all(&base);
     }
 

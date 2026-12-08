@@ -73,6 +73,9 @@ pub trait Hands: Send + Sync {
     fn settle(&self, id: &str);
     /// A line in the record (history kind `review`).
     fn record(&self, r: &Review, text: &str);
+    /// Installs a reviewer's checkout's own dependencies from its lockfile
+    /// (`worktrees::npm_ci`), when the repo's aren't the versions it asks for.
+    fn install(&self, dir: &Path) -> Result<()>;
 }
 
 #[derive(Clone)]
@@ -439,20 +442,30 @@ impl Reviews {
         let made = repo.as_ref().map(|repo| {
             let place = reviews::checkout_place(repo, &r.space, r.number);
             crate::worktrees::pr_commit(repo, &r.repo, r.number, &r.head, &r.head_sha).and_then(|rev| crate::worktrees::add_detached(repo, &place, &rev)).map(|_| {
-                // Its dependencies, to run the tests with: linked by the tower, taken away with the checkout.
-                crate::worktrees::link_dependencies(repo, &place);
-                (place, repo.clone())
+                // Its dependencies, to run the tests with: the repo's linked when they are what its
+                // lockfile asks for, else its own installed; taken away with the checkout.
+                let deps = crate::worktrees::dependencies_for(repo, &place, &|dir| self.hands.install(dir));
+                match &deps {
+                    crate::worktrees::Deps::Installed { differ } if !differ.is_empty() => {
+                        eprintln!("[reviews] {key}: the repo's dependencies aren't its lockfile's ({}): its own installed", differ.join("; "))
+                    }
+                    crate::worktrees::Deps::Failed { differ, why } => {
+                        eprintln!("[reviews] {key}: the repo's dependencies aren't its lockfile's ({}), and installing its own failed: {why}", differ.join("; "))
+                    }
+                    _ => {}
+                }
+                (place, repo.clone(), deps)
             })
         });
-        let (folder, of) = match made {
-            Some(Ok((place, repo))) => (place, repo.to_string_lossy().into_owned()),
+        let (folder, of, deps) = match made {
+            Some(Ok((place, repo, deps))) => (place, repo.to_string_lossy().into_owned(), Some(deps)),
             other => {
                 if let Some(Err(e)) = other {
                     eprintln!("[reviews] {key}: no checkout of the PR ({e:#}); it reads the PR with gh");
                 }
                 let dir = self.dir.join(&name);
                 std::fs::create_dir_all(&dir)?;
-                (dir, String::new())
+                (dir, String::new(), None)
             }
         };
         // What it may do there: read and comment; never push, merge or edit.
@@ -475,7 +488,7 @@ impl Reviews {
             return Ok(());
         }
         let sp = self.hands.space(&r.space);
-        let task = reviews::instructions(&r, &sp.goal, &sp.done_when, !of.is_empty());
+        let task = reviews::instructions(&r, &sp.goal, &sp.done_when, deps.as_ref());
         let mut args: Vec<String> = ["start", "--no-act", "--no-watch", "--no-track", "--no-worktree", "--name", &name, "--cwd", &folder_s, "--space", &r.space].map(String::from).to_vec();
         // Its room was asked before its checkout was made (`open_reviewer`): `tower start`
         // doesn't ask again, so a change in those seconds never ends the review.
@@ -896,6 +909,10 @@ impl Hands for Real {
         };
         crate::history::later(move || crate::history::append(entry));
     }
+
+    fn install(&self, dir: &Path) -> Result<()> {
+        crate::worktrees::npm_ci(dir)
+    }
 }
 
 #[cfg(test)]
@@ -916,6 +933,8 @@ mod tests {
         open_decisions: Mutex<HashSet<String>>,
         /// Why a new process in a bug space waits now (None: room).
         room: Mutex<Option<String>>,
+        /// Run once while a checkout's dependencies install (what happens meanwhile).
+        during_install: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
     impl Hands for Fake {
@@ -969,6 +988,14 @@ mod tests {
         }
         fn record(&self, _: &Review, text: &str) {
             lock(&self.calls).push(format!("record {text}"));
+        }
+        fn install(&self, dir: &Path) -> Result<()> {
+            lock(&self.calls).push(format!("install {}", dir.display()));
+            let meanwhile = lock(&self.during_install).take();
+            if let Some(f) = meanwhile {
+                f();
+            }
+            crate::worktrees::tests::fake_npm_ci(dir)
         }
     }
 
@@ -1145,6 +1172,78 @@ mod tests {
         prs.found(&[("o/app".into(), 12)], "t3", "shop", Some("fix-login"), true);
         assert!(reviews.found(&prs.get("o/app#12").unwrap()).is_none());
         assert_eq!(lock(&hands.started).len(), 1);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// 7 Dec: the reviewer's checkout had the repo's node_modules linked,
+    /// older than the PR's lockfile asked for, and lint failed for that, in
+    /// files the PR never touched. Now the checkout gets its own install from
+    /// its lockfile, the reviewer is told so, and the repo's stay as they are.
+    #[test]
+    fn a_reviewer_whose_repo_has_other_dependency_versions_than_the_prs_lockfile_gets_its_own() {
+        let (reviews, hands, prs, base) = setup("stale-deps");
+        let repo = base.join("shop");
+        let sh = |args: &[&str]| crate::worktrees::tests::sh(&repo, args);
+        let npm_lock = json!({ "lockfileVersion": 3, "packages": { "": {}, "node_modules/next": { "version": "16.4.6" } } });
+        std::fs::write(repo.join("package-lock.json"), npm_lock.to_string()).unwrap();
+        sh(&["add", "package-lock.json"]);
+        sh(&["commit", "-q", "-m", "next 16.4.6"]);
+        let head = sh(&["rev-parse", "HEAD"]);
+        serve(prs.gh(), 12, "OPEN", json!([]), &head);
+        // Pulled, never installed: the repo's own are older than its lockfile.
+        std::fs::create_dir_all(repo.join("node_modules/next")).unwrap();
+        std::fs::write(repo.join("node_modules/next/package.json"), r#"{"version":"16.2.4"}"#).unwrap();
+        found(&prs, &reviews, "t3", "fix-login");
+        let place = base.join(".tower-worktrees/fix-login/review-shop-12");
+        assert!(lock(&hands.calls).contains(&format!("install {}", place.display())), "{:?}", lock(&hands.calls));
+        let own = place.join("node_modules");
+        assert!(!std::fs::symlink_metadata(&own).unwrap().file_type().is_symlink(), "its own, not the repo's linked");
+        assert!(std::fs::read_to_string(own.join("next/package.json")).unwrap().contains("16.4.6"));
+        let task = lock(&hands.started)[0].last().unwrap().clone();
+        assert!(task.contains("aren't the versions the PR's lockfile asks for (next 16.2.4, not 16.4.6), so the tower installed your checkout's own from it (npm ci"), "{task}");
+        assert!(task.contains("is the dependencies', not the PR's: not critical"), "{task}");
+        // Its review over: the checkout goes with its install; the repo's own stay.
+        reviews.end_review("o/app#12", "test over");
+        assert!(!place.exists());
+        assert!(std::fs::read_to_string(repo.join("node_modules/next/package.json")).unwrap().contains("16.2.4"));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// A review begun again (commits after its agreement) opens a new
+    /// reviewer, whose checkout may take minutes to install its dependencies:
+    /// a sweep meanwhile doesn't end it as a reviewer that never opened (it
+    /// is `opening` from `reopen` on).
+    #[test]
+    fn a_sweep_while_a_reviewer_begun_again_installs_its_dependencies_leaves_it_opening() {
+        let (reviews, hands, prs, base) = setup("again-installs");
+        let repo = base.join("shop");
+        let sh = |args: &[&str]| crate::worktrees::tests::sh(&repo, args);
+        let npm_lock = json!({ "lockfileVersion": 3, "packages": { "": {}, "node_modules/next": { "version": "16.4.6" } } });
+        std::fs::write(repo.join("package-lock.json"), npm_lock.to_string()).unwrap();
+        sh(&["add", "package-lock.json"]);
+        sh(&["commit", "-q", "-m", "next 16.4.6"]);
+        serve(prs.gh(), 12, "OPEN", json!([]), &sh(&["rev-parse", "HEAD"]));
+        std::fs::create_dir_all(repo.join("node_modules/next")).unwrap();
+        std::fs::write(repo.join("node_modules/next/package.json"), r#"{"version":"16.2.4"}"#).unwrap();
+        found(&prs, &reviews, "t3", "fix-login");
+        reviews.request("agree", "#12", None, "approved", Some("t9")).unwrap();
+        // Begun long ago: a reviewer not open by now would count as never opening.
+        for r in lock(&reviews.book).reviews.iter_mut() {
+            r.created_ms = 0;
+        }
+        let (me, ended) = (reviews.clone(), Arc::new(Mutex::new(vec![])));
+        let seen = ended.clone();
+        *lock(&hands.during_install) = Some(Box::new(move || *lock(&seen) = me.sweep()));
+        std::fs::write(repo.join("src/demo.txt"), "a demo").unwrap();
+        sh(&["add", "."]);
+        sh(&["commit", "-q", "-m", "a demo"]);
+        serve(prs.gh(), 12, "OPEN", json!([]), &sh(&["rev-parse", "HEAD"]));
+        prs.poll("o/app#12");
+        assert!(lock(&hands.during_install).is_none(), "the sweep ran while it installed");
+        assert!(lock(&ended).is_empty(), "nothing ended: {:?}", lock(&ended));
+        let r = reviews.get("o/app#12").unwrap();
+        assert_eq!((r.status, r.reviewer.as_str()), (reviews::Status::Reviewing, "t9"));
+        assert_eq!(lock(&hands.started).len(), 2, "the new reviewer opened");
         let _ = std::fs::remove_dir_all(base);
     }
 
