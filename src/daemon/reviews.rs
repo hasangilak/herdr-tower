@@ -933,6 +933,8 @@ mod tests {
         open_decisions: Mutex<HashSet<String>>,
         /// Why a new process in a bug space waits now (None: room).
         room: Mutex<Option<String>>,
+        /// Run once while a checkout's dependencies install (what happens meanwhile).
+        during_install: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
     impl Hands for Fake {
@@ -989,6 +991,10 @@ mod tests {
         }
         fn install(&self, dir: &Path) -> Result<()> {
             lock(&self.calls).push(format!("install {}", dir.display()));
+            let meanwhile = lock(&self.during_install).take();
+            if let Some(f) = meanwhile {
+                f();
+            }
             crate::worktrees::tests::fake_npm_ci(dir)
         }
     }
@@ -1200,6 +1206,44 @@ mod tests {
         reviews.end_review("o/app#12", "test over");
         assert!(!place.exists());
         assert!(std::fs::read_to_string(repo.join("node_modules/next/package.json")).unwrap().contains("16.2.4"));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// A review begun again (commits after its agreement) opens a new
+    /// reviewer, whose checkout may take minutes to install its dependencies:
+    /// a sweep meanwhile doesn't end it as a reviewer that never opened (it
+    /// is `opening` from `reopen` on).
+    #[test]
+    fn a_sweep_while_a_reviewer_begun_again_installs_its_dependencies_leaves_it_opening() {
+        let (reviews, hands, prs, base) = setup("again-installs");
+        let repo = base.join("shop");
+        let sh = |args: &[&str]| crate::worktrees::tests::sh(&repo, args);
+        let npm_lock = json!({ "lockfileVersion": 3, "packages": { "": {}, "node_modules/next": { "version": "16.4.6" } } });
+        std::fs::write(repo.join("package-lock.json"), npm_lock.to_string()).unwrap();
+        sh(&["add", "package-lock.json"]);
+        sh(&["commit", "-q", "-m", "next 16.4.6"]);
+        serve(prs.gh(), 12, "OPEN", json!([]), &sh(&["rev-parse", "HEAD"]));
+        std::fs::create_dir_all(repo.join("node_modules/next")).unwrap();
+        std::fs::write(repo.join("node_modules/next/package.json"), r#"{"version":"16.2.4"}"#).unwrap();
+        found(&prs, &reviews, "t3", "fix-login");
+        reviews.request("agree", "#12", None, "approved", Some("t9")).unwrap();
+        // Begun long ago: a reviewer not open by now would count as never opening.
+        for r in lock(&reviews.book).reviews.iter_mut() {
+            r.created_ms = 0;
+        }
+        let (me, ended) = (reviews.clone(), Arc::new(Mutex::new(vec![])));
+        let seen = ended.clone();
+        *lock(&hands.during_install) = Some(Box::new(move || *lock(&seen) = me.sweep()));
+        std::fs::write(repo.join("src/demo.txt"), "a demo").unwrap();
+        sh(&["add", "."]);
+        sh(&["commit", "-q", "-m", "a demo"]);
+        serve(prs.gh(), 12, "OPEN", json!([]), &sh(&["rev-parse", "HEAD"]));
+        prs.poll("o/app#12");
+        assert!(lock(&hands.during_install).is_none(), "the sweep ran while it installed");
+        assert!(lock(&ended).is_empty(), "nothing ended: {:?}", lock(&ended));
+        let r = reviews.get("o/app#12").unwrap();
+        assert_eq!((r.status, r.reviewer.as_str()), (reviews::Status::Reviewing, "t9"));
+        assert_eq!(lock(&hands.started).len(), 2, "the new reviewer opened");
         let _ = std::fs::remove_dir_all(base);
     }
 
