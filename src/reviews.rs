@@ -32,6 +32,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::prs::Pr;
+use crate::worktrees::Deps;
 
 /// Rounds with critical issues and no agreement before the user decides.
 pub const ROUNDS: u32 = 3;
@@ -379,8 +380,35 @@ pub fn reviewer_settings() -> Value {
     })
 }
 
-/// The reviewer's first task: who it is, where, and the review, critical issues only.
-pub fn instructions(r: &Review, goal: &str, done_when: &str, checkout: bool) -> String {
+/// What a reviewer is told of the dependencies in its checkout (`deps`),
+/// and what it may do with them: nothing.
+fn deps_line(deps: &Deps) -> String {
+    let differ = |d: &[String]| if d.is_empty() { String::new() } else { format!(" ({})", d.join("; ")) };
+    let said = match deps {
+        Deps::None => String::new(),
+        Deps::Linked => "The tower linked the repo's installed dependencies (node_modules) into your checkout, and they are the versions its lockfile asks for: run the tests with them as they are. ".into(),
+        Deps::Unchecked => "The tower linked the repo's installed dependencies (node_modules) into your checkout; whether they are the versions its lockfile asks for, it can't tell. ".into(),
+        Deps::Installed { differ: d } if d.is_empty() => "Your checkout has dependencies of its own (node_modules), installed by the tower from its lockfile: run the tests with them as they are. ".into(),
+        Deps::Installed { differ: d } => format!(
+            "The repo's installed dependencies aren't the versions the PR's lockfile asks for{}, so the tower installed your checkout's own from it (npm ci, node_modules): run the tests with them as they are. ",
+            differ(d)
+        ),
+        Deps::Failed { differ: d, why } => format!(
+            "The repo's installed dependencies aren't the versions the PR's lockfile asks for{}, and the tower couldn't install your checkout's own ({why}): it has none, so the tests can't run here; say so in your report, and judge the PR by reading it. ",
+            differ(d)
+        ),
+    };
+    let after = match deps {
+        Deps::Linked | Deps::Unchecked | Deps::Installed { .. } => " After a gh pr checkout to a newer head they may not be what its lockfile asks for any more. A failure from a module or a lint rule that isn't found, in files the PR doesn't touch, is the dependencies', not the PR's: not critical.",
+        Deps::None | Deps::Failed { .. } => "",
+    };
+    format!("{said}Never link, copy, install or remove dependencies yourself, and never put rm in a command (rm is refused here): the tower takes them away with the checkout.{after}")
+}
+
+/// The reviewer's first task: who it is, where, and the review, critical
+/// issues only. `checkout`: how its checkout of the PR got its dependencies
+/// (None: it has no checkout, only a folder of its own).
+pub fn instructions(r: &Review, goal: &str, done_when: &str, checkout: Option<&Deps>) -> String {
     let (n, repo, key) = (r.number, r.repo.as_str(), r.key.as_str());
     let title = if r.title.trim().is_empty() { String::new() } else { format!(" \"{}\"", r.title.trim()) };
     let branches = match (r.head.as_str(), r.base.as_str()) {
@@ -392,10 +420,11 @@ pub fn instructions(r: &Review, goal: &str, done_when: &str, checkout: bool) -> 
         (g, "") => format!(" The space's goal: \"{g}\"."),
         (g, d) => format!(" The space's goal: \"{g}\". It is done when: {}.", d.trim_end_matches('.')),
     };
-    let place = if checkout {
+    let place = if let Some(deps) = checkout {
         format!(
-            "You work in a checkout of the PR's head at {}, detached: it is no branch of anyone's. To see the PR as it is now: gh pr checkout {n} --repo {repo} --detach (or gh pr diff {n} --repo {repo}). Where the repo has its dependencies installed (node_modules), the tower linked them into your checkout: run the tests with them as they are. Never link, copy or remove them yourself, and never put rm in a command (rm is refused here): the tower takes the link away with the checkout.",
-            r.folder
+            "You work in a checkout of the PR's head at {}, detached: it is no branch of anyone's. To see the PR as it is now: gh pr checkout {n} --repo {repo} --detach (or gh pr diff {n} --repo {repo}). {}",
+            r.folder,
+            deps_line(deps)
         )
     } else {
         format!("You work in {}, a folder of your own: read the PR with gh pr diff {n} --repo {repo} and gh pr view {n} --repo {repo}.", r.folder)
@@ -959,7 +988,7 @@ mod tests {
         assert_eq!(r.line, "pushed to during the review: reviewed again at 7ebff09, not abc123");
         assert!(row(&r).ends_with(": pushed to during the review: reviewed again at 7ebff09, not abc123"), "{}", row(&r));
         assert!(b.follow(&at("7ebff09"), 32).is_none(), "its short form is the same commit");
-        assert!(instructions(&r, "", "", true).contains("git rev-parse HEAD in your checkout, 7ebff09ae925f6fe as this begins"), "its comments go on the commit it reviewed, the new head as it begins");
+        assert!(instructions(&r, "", "", Some(&Deps::Linked)).contains("git rev-parse HEAD in your checkout, 7ebff09ae925f6fe as this begins"), "its comments go on the commit it reviewed, the new head as it begins");
         assert!(pushed_note(&r, &was).contains("its head is now 7ebff09, not abc123"));
         // Its reviewer agrees on what it reviewed, the old head: refused, and the review's head is GitHub's.
         let err = b.agree_at(&k, "fine", "t9", "abc123", "7ebff09ae925f6fe", 33).unwrap_err().to_string();
@@ -999,8 +1028,8 @@ mod tests {
         let (was, now) = b.reopen(&at("def4567"), 60).unwrap();
         assert_eq!((was.status, was.reviewer.as_str()), (Status::Agreed, "t9"));
         assert_eq!((now.status, now.head_sha.as_str(), now.again_from.as_str(), now.reviewer.as_str(), now.folder.as_str(), now.ended_ms), (Status::Reviewing, "def4567", "abc123", "", "", None));
-        assert!(instructions(&now, "", "", true).contains("An earlier review agreed on it at abc123; commits were pushed since"));
-        assert!(!instructions(&was, "", "", true).contains("An earlier review"));
+        assert!(instructions(&now, "", "", Some(&Deps::Linked)).contains("An earlier review agreed on it at abc123; commits were pushed since"));
+        assert!(!instructions(&was, "", "", Some(&Deps::Linked)).contains("An earlier review"));
         assert!(b.reopen(&at("def4567"), 70).is_none(), "once");
         // One agreed before the tower kept the commit: the head it began at counts.
         let mut old = Book::default();
@@ -1146,7 +1175,7 @@ mod tests {
         let mut b = Book::default();
         let k = begun(&mut b, 12);
         let r = b.get(&k).unwrap().clone();
-        let t = instructions(&r, "Fix the login redirect", "users land on their dashboard", true);
+        let t = instructions(&r, "Fix the login redirect", "users land on their dashboard", Some(&Deps::Linked));
         for want in [
             "You are the reviewer of PR #12 in acme/shop \"Cart totals\", fix-login/shop into dev: https://github.com/acme/shop/pull/12",
             "its owner: shop (t3), in the space \"fix-login\"",
@@ -1180,7 +1209,7 @@ mod tests {
             assert!(t.contains(want), "missing {want:?} in:\n{t}");
         }
         // No checkout: it reads the PR with gh.
-        assert!(instructions(&r, "", "", false).contains("read the PR with gh pr diff 12 --repo acme/shop"));
+        assert!(instructions(&r, "", "", None).contains("read the PR with gh pr diff 12 --repo acme/shop"));
         // It may comment, never push, merge or edit.
         let s = reviewer_settings();
         let deny: Vec<&str> = s["permissions"]["deny"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
@@ -1191,7 +1220,38 @@ mod tests {
         assert!(deny.contains(&"Bash(git push:*)") && deny.contains(&"Bash(gh pr merge:*)") && deny.contains(&"Edit"));
         // 13 Nov: `rm node_modules && gh pr review --approve` put five reviewers' verdicts in the user's queue.
         assert!(deny.contains(&"Bash(rm:*)"));
-        assert!(t.contains("the tower linked them into your checkout") && t.contains("never put rm in a command"));
+        assert!(t.contains("The tower linked the repo's installed dependencies (node_modules) into your checkout") && t.contains("never put rm in a command"));
+    }
+
+    /// 7 Dec: a reviewer ran lint with the repo's dependencies, linked though
+    /// they were older than the PR's lockfile asked for, and it failed on
+    /// lint rules that weren't found, in files the PR never touched. It is
+    /// told what it has: linked and the lockfile's versions, linked and
+    /// unknown, its own installed (and why), or none (and why); and that a
+    /// failure of the dependencies' isn't the PR's.
+    #[test]
+    fn the_reviewer_is_told_whether_its_dependencies_are_what_the_prs_lockfile_asks_for() {
+        let mut b = Book::default();
+        let k = begun(&mut b, 12);
+        let r = b.get(&k).unwrap().clone();
+        let at = |d: Deps| instructions(&r, "", "", Some(&d));
+        let linked = at(Deps::Linked);
+        assert!(linked.contains("linked the repo's installed dependencies (node_modules) into your checkout, and they are the versions its lockfile asks for: run the tests with them as they are"), "{linked}");
+        let unchecked = at(Deps::Unchecked);
+        assert!(unchecked.contains("whether they are the versions its lockfile asks for, it can't tell") && !unchecked.contains("run the tests with them as they are"), "{unchecked}");
+        let installed = at(Deps::Installed { differ: vec!["next 16.2.4, not 16.4.6".into(), "@next/eslint-plugin-next 16.2.4, not 16.4.6".into()] });
+        assert!(installed.contains("aren't the versions the PR's lockfile asks for (next 16.2.4, not 16.4.6; @next/eslint-plugin-next 16.2.4, not 16.4.6), so the tower installed your checkout's own from it (npm ci"), "{installed}");
+        assert!(!installed.contains("linked"), "nothing of the repo's is linked: {installed}");
+        for t in [&linked, &unchecked, &installed] {
+            assert!(t.contains("a lint rule that isn't found, in files the PR doesn't touch, is the dependencies', not the PR's: not critical"), "{t}");
+            assert!(t.contains("After a gh pr checkout to a newer head they may not be what its lockfile asks for any more"), "{t}");
+        }
+        let failed = at(Deps::Failed { differ: vec!["next 16.2.4, not 16.4.6".into()], why: "npm ci exited 1: ERESOLVE".into() });
+        assert!(failed.contains("couldn't install your checkout's own (npm ci exited 1: ERESOLVE): it has none, so the tests can't run here; say so in your report"), "{failed}");
+        for t in [&linked, &unchecked, &installed, &failed, &at(Deps::None)] {
+            assert!(t.contains("Never link, copy, install or remove dependencies yourself, and never put rm in a command"), "{t}");
+        }
+        assert!(!at(Deps::None).contains("node_modules"), "a repo with none hears nothing of them");
     }
 
     #[test]
