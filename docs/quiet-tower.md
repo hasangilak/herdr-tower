@@ -2014,7 +2014,10 @@ functionality (`src/impact.rs`):
   in Go, a module-level name in Python, what isn't `private` in
   Kotlin/Java/Swift); API routes it no longer has; fields of what an API
   sends or takes (in API-like files: `api/`, `routes/`, `handlers/`,
-  `serverless`, `schema`, `types`, `dto`, …; distinctive keys only); DB
+  `serverless`, `schema`, `types`, `dto`, …; distinctive keys only; not a
+  local declared with `x := …`, and in Go only a quoted key: an unquoted
+  one sets a struct's field in a literal, and a lowercase one isn't
+  exported); DB
   columns a migration drops or renames; config keys it stops reading;
   events it stops sending.
 - **Who uses it**: every git checkout under `[prs] impact_roots` (default
@@ -2022,13 +2025,29 @@ functionality (`src/impact.rs`):
   words; a route by its fixed part): the PR's own repo outside the files
   the PR changes, and every other repo (the dashboard that calls a
   serverless API, the SDK, the mobile app). Docs, lockfiles and built
-  files don't count; nor does a definition of the same name. Each use is
-  named: repo, file, line, and the function it is in.
+  files don't count; nor does a definition of the same name. Nor what
+  can't be the same one: a function or type used from code in another
+  language (a Go function's name in TypeScript; YAML, JSON and shell still
+  count, as a `serverless.yml` names a handler), or a Go one under
+  `internal/` used from another repo (Go lets only its own module import
+  it). Routes, fields, columns, config keys and events cross languages.
+  Each use is named: repo, file, line, and the function it is in.
 - **The reviewer** (when the space has one) is told to check them: compile
   or type-check them, run their tests against the change, search for what
   the tower missed, and report: `tower impact <pr> breaks "<what breaks,
   who uses it>"` or `tower impact <pr> clean "<what it ran>"`. `tower
-  impact <pr>` lists what the tower found.
+  impact <pr>` lists what the tower found. A report keeps the PR's head
+  commit it was made at: a clean check at the head the search read clears
+  what the search by name found ("Nothing outside breaks (checked at its
+  head …)"), and its "a breaking change" leaves the PR's score; a break
+  someone reported stands. A clean check that can't clear it says why
+  (made at another commit, recorded before the commit was kept, a break
+  reported stands). After a push the search reads the new head, and a
+  check at the old one no longer counts there.
+- **Its rules** have a number (`impact::RULES`): a PR's record found by
+  older ones is read again, at the next look for an open PR and when
+  `tower impact <pr>` asks for any PR, and the score's "a breaking change"
+  the older rules gave it goes when the newer ones find nothing.
 - **A breaking change** (anything found, or a break reported) makes the PR
   "Needs review: a breaking change (renames formatTotal to formatAmount,
   used by shop-web src/cart/Total.tsx:4 in renderTotal)", with the warning

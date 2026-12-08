@@ -649,6 +649,11 @@ pub fn is_prod(base: &str) -> bool {
     matches!(base.to_lowercase().as_str(), "main" | "master" | "prod" | "production" | "release" | "live")
 }
 
+/// Whether a `tower impact` verdict says nothing breaks.
+fn verdict_is_clean(v: &str) -> bool {
+    matches!(v.trim().to_lowercase().as_str(), "clean" | "none" | "ok")
+}
+
 pub fn gate(pr: &Pr) -> Gate {
     let mut g = Gate {
         blocked: match () {
@@ -965,8 +970,15 @@ impl Prs {
     /// (`tower impact`). The PR as it is now.
     pub fn report_impact(&self, k: &str, verdict: &str, text: &str, by: &str) -> Result<Pr> {
         let mut pr = self.get(k).with_context(|| format!("the tower doesn't know {k}"))?;
+        let head = pr.head_sha.clone();
         let impact = pr.impact.get_or_insert_with(Default::default);
-        impact.report(verdict, text, by, crate::history::now_ms())?;
+        // What the search said before it: the words of its breaking reason in a score from before that was marked.
+        let said = impact.score().reasons.into_iter().next();
+        impact.report(verdict, text, by, &head, crate::history::now_ms())?;
+        // A clean check at its head clears what the search by name found, in its score too.
+        if verdict_is_clean(verdict) && impact.cleared().is_some() {
+            pr.score = pr.score.as_ref().map(|s| crate::prscore::without_impact(s, said.as_deref()));
+        }
         // A break makes it a breaking change in its score too.
         if impact.breaks() {
             let more = impact.score();

@@ -59,7 +59,8 @@ impl AutoMerger {
         let mut merged = vec![];
         for pr in self.prs.list().into_iter().filter(Pr::open) {
             let k = pr.key();
-            let stale = pr.score.as_ref().is_some_and(|s| s.sha != pr.head_sha) || pr.impact.as_ref().is_some_and(|i| i.sha != pr.head_sha);
+            // Read at an older commit, or by older rules than the search's now.
+            let stale = pr.score.as_ref().is_some_and(|s| s.sha != pr.head_sha) || pr.impact.as_ref().is_some_and(|i| i.sha != pr.head_sha || i.rules < crate::impact::RULES);
             if stale && !pr.head_sha.is_empty() {
                 self.rescore(&pr);
             }
@@ -82,33 +83,7 @@ impl AutoMerger {
     /// Its score with what its files at its head show now (GitHub asked).
     /// None when GitHub couldn't say.
     fn rescore(&self, pr: &Pr) -> Option<(prscore::Score, String)> {
-        let k = pr.key();
-        let (files, sha) = match crate::prs::fetch_files(self.prs.gh(), &pr.repo, pr.number) {
-            Ok(x) => x,
-            Err(e) => {
-                eprintln!("[automerge] {k}: couldn't read its files: {e:#}");
-                return None;
-            }
-        };
-        // Who depends on what it changes, at that commit (the reports given before stay).
-        let mut real = prscore::real_score(&pr.title, &files);
-        match crate::impact::of_pr(self.prs.gh(), &pr.repo, pr.number, &sha, &(self.roots)()) {
-            Ok(mut i) => {
-                i.reports = pr.impact.as_ref().map(|o| o.reports.clone()).unwrap_or_default();
-                real = prscore::union(&real, &i.score());
-                self.prs.set_impact(&k, Some(i));
-            }
-            Err(e) => {
-                eprintln!("[automerge] {k}: couldn't read its diff: {e:#}");
-                return None;
-            }
-        }
-        let s = prscore::combine(pr.score.as_ref(), &real, &sha);
-        if pr.score.as_ref().is_some_and(|old| !old.needs_review) && s.needs_review {
-            eprintln!("[automerge] {k}: at {sha} it {}", s.line.to_lowercase());
-        }
-        self.prs.set_score(&k, Some(s.clone()));
-        Some((s, sha))
+        read_again(&self.prs, pr, &(self.roots)())
     }
 
     /// Merges a ready PR: its files read once more at its head, then the
@@ -145,6 +120,64 @@ impl AutoMerger {
 
 fn auto_path(pr: &Pr, on: bool) -> Path {
     prscore::auto_path(pr, on)
+}
+
+/// A PR's score with what its files at its head show now (GitHub asked),
+/// and who depends on what it changes, searched again under `roots`. None
+/// when GitHub couldn't say. Any PR: an open one before a merge, or one
+/// whose record older rules made, when it is asked for (`tower impact`).
+pub(crate) fn read_again(prs: &Prs, pr: &Pr, roots: &[std::path::PathBuf]) -> Option<(prscore::Score, String)> {
+    let k = pr.key();
+    let (files, sha) = match crate::prs::fetch_files(prs.gh(), &pr.repo, pr.number) {
+        Ok(x) => x,
+        Err(e) => {
+            eprintln!("[automerge] {k}: couldn't read its files: {e:#}");
+            return None;
+        }
+    };
+    // Who depends on what it changes, at that commit (the reports given before stay).
+    let own = prscore::real_score(&pr.title, &files);
+    let mut real = own.clone();
+    let impact = match crate::impact::of_pr(prs.gh(), &pr.repo, pr.number, &sha, roots) {
+        Ok(mut i) => {
+            i.reports = pr.impact.as_ref().map(|o| o.reports.clone()).unwrap_or_default();
+            real = prscore::union(&real, &i.score());
+            prs.set_impact(&k, Some(i.clone()));
+            i
+        }
+        Err(e) => {
+            eprintln!("[automerge] {k}: couldn't read its diff: {e:#}");
+            return None;
+        }
+    };
+    let mut s = prscore::combine(pr.score.as_ref(), &real, &sha);
+    // Its breaking reason, once found, stays across a push (the user's now); unless what found it
+    // was older rules, or a clean check at this head clears it: then what the search says now.
+    let outdated = pr.impact.as_ref().is_some_and(|o| o.rules < crate::impact::RULES);
+    if outdated || impact.cleared().is_some() {
+        // A score from before the search's reason was marked: that reason is known by what the search
+        // said; or, with no plan and nothing breaking by its own title and files, whatever its words
+        // (they may be from an earlier push's search): only the search, or a break reported, gave it.
+        let only_search = s.planned.is_none() && !own.flags.iter().any(|f| f == "breaking");
+        let said = if only_search {
+            s.flags.iter().position(|f| f == "breaking").and_then(|i| s.reasons.get(i).cloned())
+        } else {
+            pr.impact.as_ref().and_then(|o| o.score().reasons.into_iter().next())
+        };
+        s = prscore::without_impact(&s, said.as_deref());
+        if impact.breaks() {
+            s = prscore::union(&s, &impact.score());
+        }
+        s.sha = sha.clone();
+        if outdated {
+            eprintln!("[automerge] {k}: read again by the search's newer rules: {}", impact.line());
+        }
+    }
+    if pr.score.as_ref().is_some_and(|old| !old.needs_review) && s.needs_review {
+        eprintln!("[automerge] {k}: at {sha} it {}", s.line.to_lowercase());
+    }
+    prs.set_score(&k, Some(s.clone()));
+    Some((s, sha))
 }
 
 #[cfg(test)]
@@ -541,6 +574,144 @@ mod tests {
         // (Its score keeps what it once found: the user's now, as a once-breaking PR should be.)
         assert!(m.tick().is_empty());
         assert!(matches!(prscore::auto_path(&prs.get(k).unwrap(), true), Path::Yours(_)));
+    }
+
+    /// A PR's record as the search's older rules left it, for one whose
+    /// removed Go locals (`x := …`) they took for API fields: what it found,
+    /// two clean checks recorded before the tower kept their commit, and its
+    /// score with the search's reason unmarked. Returns what its files alone give.
+    fn as_old_rules_left_it(prs: &Prs, k: &str, files: &[&str; 2], drifted: bool) -> prscore::Score {
+        let field = |name: &str| crate::impact::Thing { kind: "field".into(), name: name.into(), change: "removed".into(), file: files[0].into(), ..Default::default() };
+        let dep = |repo: &str, file: &str, line: u32| crate::impact::Dependent { repo: repo.into(), file: file.into(), line, uses: "maxRetries".into(), ..Default::default() };
+        let clean = |by: &str| crate::impact::Report { verdict: "clean".into(), text: "go build, vet and test pass; the hits only share the name".into(), by: by.into(), at_ms: 1, sha: String::new() };
+        let old = crate::impact::Impact {
+            repo: "shop-api".into(),
+            things: vec![field("throttleBackoff"), field("maxRetries")],
+            dependents: vec![dep("media-api", "src/settings/retry.ts", 3), dep("media-api", "src/answers/picker.ts", 2), dep("file-fetcher", "internal/fetch/web/web.go", 4)],
+            searched: vec!["clip-analyzer".into(), "file-fetcher".into(), "media-api".into()],
+            reports: vec![clean("t1"), clean("t2")],
+            sha: "g1".into(),
+            rules: 0,
+            ..Default::default()
+        };
+        // Its score as it was made then: the search's reason, unmarked.
+        let mut said = old.score();
+        said.from_impact = false;
+        // Its words from an earlier push's search, which found more.
+        if drifted {
+            said.reasons[0] = said.reasons[0].replace(" and 2 more", " and 6 more");
+            assert!(said.reasons[0].ends_with(" and 6 more)"), "{said:?}");
+        }
+        let real = prscore::real_score("Release the model pacing", &files.map(String::from));
+        let s = prscore::combine(None, &prscore::union(&real, &said), "g1");
+        assert!(s.flags.contains(&"breaking".to_string()) && s.flags.len() > 1 && !s.from_impact, "{s:?}");
+        prs.set_impact(k, Some(old));
+        prs.set_score(k, Some(s));
+        real
+    }
+
+    #[test]
+    fn a_pr_found_breaking_by_older_rules_is_read_again_and_its_breaking_reason_goes() {
+        // The shape of one the old rules got wrong: a Go module's PR whose removed locals (`x := …`)
+        // were taken for API fields, used by a TypeScript config key and another module's struct field
+        // of the same name; two clean checks recorded before the tower kept their commit; its score
+        // needs review for that, its workflow and its release.
+        let root = crate::impact::tests::go_scratch("auto-go-locals");
+        let gh = fake_gh("auto-go-locals");
+        let files = ["internal/bedrock/client.go", ".github/workflows/release.yml"];
+        serve_api(&gh, 64, &files, "g1");
+        let prs = found_with_diff(&gh, 64, crate::impact::tests::GO_LOCALS, &root);
+        let k = "o/shop-api#64";
+        let real = as_old_rules_left_it(&prs, k, &files, false);
+        let pr = prs.get(k).unwrap();
+        assert!(crate::prs::gate(&pr).warnings.iter().any(|w| w.starts_with("Breaking change: removes the field maxRetries")), "{:?}", crate::prs::gate(&pr).warnings);
+        // One look: read again by the newer rules, at the same head.
+        let m = AutoMerger::new(prs.clone(), || true).with_roots({
+            let root = root.clone();
+            move || vec![root.clone()]
+        });
+        assert!(m.tick().is_empty(), "still needs review for its workflow: never the tower's merge");
+        let pr = prs.get(k).unwrap();
+        let i = pr.impact.clone().unwrap();
+        assert!(i.things.is_empty() && i.dependents.is_empty() && !i.breaks() && i.rules == crate::impact::RULES && i.sha == "g1", "{i:?}");
+        assert_eq!(i.reports.len(), 2, "its reports stay");
+        let s = pr.score.clone().unwrap();
+        assert!(s.needs_review && !s.flags.contains(&"breaking".to_string()) && !s.line.contains("a breaking change") && s.sha == "g1", "{s:?}");
+        assert_eq!(s.flags, real.flags, "its other reasons as they were");
+        let warnings = crate::prs::gate(&pr).warnings;
+        assert!(!warnings.iter().any(|w| w.to_lowercase().contains("a breaking change") || w.starts_with("Breaking change")), "{warnings:?}");
+        // Read once: the next look leaves it.
+        let read = calls(&gh).matches("pr diff").count();
+        m.tick();
+        assert_eq!(calls(&gh).matches("pr diff").count(), read);
+    }
+
+    #[test]
+    fn a_merged_pr_found_breaking_by_older_rules_is_read_again_when_asked() {
+        let root = crate::impact::tests::go_scratch("asked-go-locals");
+        let gh = fake_gh("asked-go-locals");
+        let files = ["internal/bedrock/client.go", ".github/workflows/release.yml"];
+        serve_api(&gh, 66, &files, "m1");
+        let prs = found_with_diff(&gh, 66, crate::impact::tests::GO_LOCALS, &root);
+        let k = "o/shop-api#66";
+        let real = as_old_rules_left_it(&prs, k, &files, true);
+        // Merged meanwhile: no look reads it again.
+        let f = gh.with_file_name("pr-66.json");
+        std::fs::write(&f, std::fs::read_to_string(&f).unwrap().replace("\"OPEN\"", "\"MERGED\"")).unwrap();
+        assert!(prs.merged(k, "mac").is_some_and(|p| p.state == "merged"));
+        let roots = {
+            let root = root.clone();
+            move || vec![root.clone()]
+        };
+        // Asked by its key (`tower impact`): read again first, so it says what the rules now find.
+        let v = super::super::impact_request(&prs, k, "", "", Some("t7"), &roots).unwrap();
+        assert_eq!((v["breaks"].as_bool(), v["impact"]["dependents"].as_array().map(Vec::len), v["impact"]["rules"].as_u64()), (Some(false), Some(0), Some(crate::impact::RULES as u64)), "{v}");
+        assert_eq!(v["line"], "Nothing outside depends on what it changes (no name others can use changes; searched 3 repos; checked: go build, vet and test pass; the hits only share the name)");
+        let pr = prs.get(k).unwrap();
+        let s = pr.score.clone().unwrap();
+        assert!(pr.state == "merged" && s.flags == real.flags && !s.line.contains("a breaking change"), "{s:?}");
+        // Asked again: by the rules it has now, not read again.
+        let read = calls(&gh).matches("pr diff").count();
+        super::super::impact_request(&prs, k, "", "", Some("t7"), &roots).unwrap();
+        assert_eq!(calls(&gh).matches("pr diff").count(), read);
+    }
+
+    #[test]
+    fn a_clean_check_at_its_head_clears_what_the_search_found_and_its_breaking_reason() {
+        let root = crate::impact::tests::scratch("impact-cleared");
+        let gh = fake_gh("impact-cleared");
+        serve_api(&gh, 65, &["src/money.ts", "src/api/messages.ts"], "c1");
+        let prs = found_with_diff(&gh, 65, crate::impact::tests::BREAKING, &root);
+        let report = super::super::impact_report;
+        let k = "o/shop-api#65";
+        let s = prs.get(k).unwrap().score.unwrap();
+        assert!(s.from_impact && s.line.contains("a breaking change"), "{s:?}");
+        // The reviewer type-checked and tested the dependents at its head: nothing breaks.
+        let v = report(&prs, k, "clean", "tsc --noEmit and npm test in shop-web pass against it", Some("t9")).unwrap();
+        assert_eq!((v["breaks"].as_bool(), v["uncleared"].is_null()), (Some(false), true), "{v}");
+        assert!(v["line"].as_str().unwrap().starts_with("Nothing outside breaks (checked at its head c1 by t9: tsc --noEmit"), "{v}");
+        let pr = prs.get(k).unwrap();
+        let s = pr.score.clone().unwrap();
+        assert!(!s.flags.contains(&"breaking".to_string()) && !s.line.contains("a breaking change"), "{s:?}");
+        assert!(!crate::prs::gate(&pr).warnings.iter().any(|w| w.to_lowercase().contains("a breaking change") || w.starts_with("Breaking change")), "{:?}", crate::prs::gate(&pr).warnings);
+        // Low risk into dev, its checks passed and its reviewer agreed: the tower's own merge may take it now.
+        assert_eq!(prscore::auto_path(&pr, true), Path::Ready);
+        // A push: read again at its new head, where the check at c1 doesn't count; the answer says why.
+        serve_api(&gh, 65, &["src/money.ts", "src/api/messages.ts"], "c2");
+        prs.poll(k);
+        let m = AutoMerger::new(prs.clone(), || true).with_roots({
+            let root = root.clone();
+            move || vec![root.clone()]
+        });
+        assert!(m.tick().is_empty());
+        let v = report(&prs, k, "", "", Some("t7")).unwrap();
+        assert_eq!(v["breaks"], true);
+        assert_eq!(v["uncleared"], "the clean check by t9 was made at c1, not at c2, the commit whose diff the search read: check again at it");
+        assert!(prs.get(k).unwrap().score.unwrap().line.contains("a breaking change"));
+        // Checked again at c2: cleared there.
+        let v = report(&prs, k, "clean", "tsc --noEmit and npm test in shop-web pass at c2", Some("t9")).unwrap();
+        assert_eq!(v["breaks"], false, "{v}");
+        assert!(!prs.get(k).unwrap().score.unwrap().line.contains("a breaking change"));
     }
 
     #[test]
