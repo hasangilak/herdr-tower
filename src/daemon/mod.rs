@@ -420,6 +420,12 @@ pub fn run() -> Result<()> {
         let _ = std::thread::Builder::new().name("pr-owners".into()).spawn(move || {
             let moved = p.reown(&owners.everyone());
             eprintln!("[prs] owners checked: {} moved to the session that opened them", moved.len());
+            // Then every minute: PRs sessions opened that no turn's end showed (GitHub's API, a pushed branch).
+            let mut sweep = owners::Sweep::default();
+            loop {
+                thread::sleep(owners::SWEEP_EVERY);
+                sweep.run(&owners, &p);
+            }
         });
         // A session that finished its turn on a PR without reporting its planned checks: told once, quietly.
         let sendq = sendq.clone();
@@ -764,6 +770,66 @@ fn pr_key(prs: &crate::prs::Prs, pr: &str, from: Option<&str>) -> anyhow::Result
     Ok(key)
 }
 
+/// A PR's review as `tower pr track` says it: (status, reviewer, its last word).
+type ReviewOf<'a> = dyn Fn(&crate::prs::Pr) -> Option<(String, String, String)> + 'a;
+
+/// `tower pr track <pr> [--session <address>] [--space <space>]`: a PR the
+/// tower didn't see opened (GitHub's API, a web page) becomes `session`'s
+/// (the caller's when none is given), in `space` (else the session's own),
+/// as at its turn's end (`Prs::track`). `#12` is in the session's repo.
+/// `terminal`: a session's terminal as Herdr has it; `review`: the PR's
+/// review (begun when it has none yet), as (status, reviewer, its last word).
+fn track_request(
+    prs: &crate::prs::Prs,
+    pr: &str,
+    session: Option<&str>,
+    space: Option<&str>,
+    from: Option<&str>,
+    terminal: &dyn Fn(&str) -> Option<serde_json::Value>,
+    review: &ReviewOf<'_>,
+) -> anyhow::Result<serde_json::Value> {
+    let Some(session) = session.or(from).map(str::trim).filter(|s| !s.is_empty()) else {
+        anyhow::bail!("say whose it is: tower pr track {pr} --session <the address of the session that opened it>")
+    };
+    let t = terminal(session).ok_or_else(|| anyhow::anyhow!("no session {session} here"))?;
+    let name = crate::hc::spoken_name(&t);
+    let space = space.map(str::trim).filter(|s| !s.is_empty()).map(String::from).or_else(|| crate::spaces::space_of(&t));
+    let Some(space) = space else { anyhow::bail!("{session} is in no space: say which (--space <space>)") };
+    let (repo, n) = match crate::reviews::pr_of(pr) {
+        Some((Some(repo), n)) => (repo, n),
+        Some((None, n)) => {
+            let repo = reviews::repo_of_terminal(&t).and_then(|d| crate::prs::repo_at(&d));
+            (repo.ok_or_else(|| anyhow::anyhow!("{session}'s folder has no GitHub origin: give the PR's key (owner/repo#{n})"))?, n)
+        }
+        None => anyhow::bail!("give the PR: its key (owner/repo#12), its link, or #12"),
+    };
+    let (p, how) = prs.track(&repo, n, session, &name, Some(&space))?;
+    let r = review(&p);
+    let whose = format!("{} ({session})'s, in {space}", if p.name.is_empty() { session } else { &p.name });
+    let mut line = match how {
+        "tracked" => format!("tracked as {whose}"),
+        "moved" => format!("moved: now {whose}"),
+        _ => format!("tracked already as {whose}"),
+    };
+    line.push_str(&match &r {
+        Some((status, reviewer, _)) if status == "reviewing" && reviewer.is_empty() => "; its reviewer is opening".to_string(),
+        Some((status, reviewer, _)) if !reviewer.is_empty() => format!("; its review: {status} ({reviewer})"),
+        Some((status, _, _)) => format!("; its review: {status}"),
+        None => "; no review (its space has review off)".to_string(),
+    });
+    line.push_str(if p.waiting { "; its merge card follows once it is reviewed" } else { "" });
+    Ok(serde_json::json!({
+        "pr": p.key(),
+        "how": how,
+        "session": p.session,
+        "name": p.name,
+        "space": p.space,
+        "waiting": p.waiting,
+        "review": r.map(|(status, reviewer, line)| serde_json::json!({ "status": status, "reviewer": reviewer, "line": line })),
+        "line": line,
+    }))
+}
+
 /// `[prs] auto_merge_low_risk` as config.toml has it now.
 fn auto_merge_on() -> bool {
     crate::config::Config::live().prs.auto_merge_low_risk
@@ -1004,6 +1070,19 @@ impl Daemon {
             Request::ResolvePr { pr, by } => {
                 let by = if by.trim().is_empty() { "cli".to_string() } else { by };
                 return match pr_key(&self.prs, &pr, None).and_then(|k| self.resolve_pr(&k, &by)) {
+                    Ok(v) => Response { ok: true, error: None, state: Some(v) },
+                    Err(e) => Response::err(format!("{e:#}")),
+                };
+            }
+            Request::TrackPr { pr, session, space, from } => {
+                let r = track_request(&self.prs, &pr, session.as_deref(), space.as_deref(), from.as_deref(), &crate::hc::get, &|p| {
+                    // Its review, when it has none yet (one tracked new got its own as it was stored).
+                    if self.reviews.get(&p.key()).is_none() {
+                        self.reviews.pr_changed("open", p);
+                    }
+                    self.reviews.get(&p.key()).map(|r| (r.status.word().to_string(), r.reviewer.clone(), r.line.clone()))
+                });
+                return match r {
                     Ok(v) => Response { ok: true, error: None, state: Some(v) },
                     Err(e) => Response::err(format!("{e:#}")),
                 };

@@ -1072,7 +1072,9 @@ impl Asks {
                 (true, Some(store)) => crate::prs::named_in(&store.list(), waits.as_deref().unwrap_or(""), &address, space.as_deref()),
                 _ => vec![],
             };
-            for pr in by_number {
+            // PRs it opened that the tower found while this turn went on (`owners::Sweep`): its turn ends on them.
+            let mid_turn = crate::prs::daemon().map(|s| s.take_mid_turn(&address)).unwrap_or_default();
+            for pr in by_number.into_iter().chain(mid_turn) {
                 if !found.contains(&pr) {
                     found.push(pr);
                 }

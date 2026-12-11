@@ -2,13 +2,21 @@
 //!
 //! - **Found** at a session's turn end: a `github.com/<owner>/<repo>/pull/<n>`
 //!   link in what it said, or in what its turn printed (`gh pr create`
-//!   prints the link). Tied to the session that opened it and its space:
-//!   the one whose `gh pr create` opened it, else the one working on its
-//!   branch in its repo (`opener`), never one that only mentions it (a
+//!   prints the link, and so does a call to GitHub's API that opens one:
+//!   `gh api …/pulls -f head=…`, `curl -X POST …/pulls`). Tied to the
+//!   session that opened it and its space: the one whose transcript opened
+//!   it, else the one working on its branch in its repo, else the one that
+//!   pushed its branch there (`opener`), never one that only mentions it (a
 //!   session telling another about a PR, an orchestrator reporting on
 //!   others' PRs). A PR mentioned that no session here opened is no chip
 //!   (unless the session that mentions it can't be read: a remote one).
 //!   Only a PR that is open when first looked at becomes a chip.
+//! - **Swept** every minute too (`daemon::owners::Sweep`): a PR a session in
+//!   a space opened that no turn's end showed (opened mid-turn, its link
+//!   never printed, or opened from a branch it pushed some other way: a web
+//!   page) is found as its session's; its turn's end is on it.
+//! - **Tracked** by hand (`tower pr track <pr> --session <address>`,
+//!   `Prs::track`): as that session's, waiting for the user's merge.
 //! - **Polled** with `gh pr view --json …` while open (every 30 s while
 //!   checks run or while it waits for the user's merge, 90 s otherwise, 15
 //!   min once it's days old), again at once when the queue is looked at
@@ -325,13 +333,13 @@ pub fn named_in(all: &[Pr], text: &str, session: &str, space: Option<&str>) -> V
     out
 }
 
-/// What a Claude Code turn said, and what its `gh pr create` printed, from
-/// its transcript: after the last prompt, every message's text and the
-/// output of each command that creates a PR (where its link is). Other
-/// commands' output isn't: `gh pr list` names PRs it didn't make.
+/// What a Claude Code turn said, and what its PR-opening calls printed, from
+/// its transcript: after the last prompt, every message's text and the PRs
+/// each command that opens one printed (`opened_by`: where its link is).
+/// Other commands' output isn't: `gh pr list` names PRs it didn't make.
 pub fn turn_text(jsonl: &str) -> String {
     let mut out = String::new();
-    let mut creates: Vec<String> = vec![];
+    let mut creates: Vec<(String, Option<String>)> = vec![];
     for line in jsonl.lines() {
         let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
         let c = &v["message"]["content"];
@@ -344,15 +352,10 @@ pub fn turn_text(jsonl: &str) -> String {
                     creates.clear();
                 }
                 for b in c.as_array().into_iter().flatten().filter(|b| b["type"] == "tool_result") {
-                    if !creates.iter().any(|id| b["tool_use_id"].as_str() == Some(id)) {
-                        continue;
+                    let Some((_, repo)) = creates.iter().find(|(id, _)| b["tool_use_id"].as_str() == Some(id)) else { continue };
+                    for (r, n) in opened_by(&result_text(&b["content"]), repo.as_deref()) {
+                        out.push_str(&format!("https://github.com/{r}/pull/{n}\n"));
                     }
-                    match &b["content"] {
-                        Value::String(s) => out.push_str(s),
-                        Value::Array(parts) => parts.iter().filter_map(|p| p["text"].as_str()).for_each(|t| out.push_str(t)),
-                        _ => {}
-                    }
-                    out.push('\n');
                 }
             }
             Some("assistant") => {
@@ -362,7 +365,7 @@ pub fn turn_text(jsonl: &str) -> String {
                             out.push_str(b["text"].as_str().unwrap_or(""));
                             out.push('\n');
                         }
-                        Some("tool_use") if creates_pr(&b["input"]) => creates.push(b["id"].as_str().unwrap_or("").to_string()),
+                        Some("tool_use") if creates_pr(&b["input"]) => creates.push((b["id"].as_str().unwrap_or("").to_string(), rest_repo(&b["input"]))),
                         _ => {}
                     }
                 }
@@ -373,40 +376,388 @@ pub fn turn_text(jsonl: &str) -> String {
     out
 }
 
-/// A tool call that opens a PR: `gh pr create`, or GitHub's own tool for it.
-fn creates_pr(input: &Value) -> bool {
-    let cmd = input["command"].as_str().unwrap_or("");
-    cmd.contains("gh pr create") || cmd.contains("hub pull-request") || input.get("head").is_some() && input.get("base").is_some() && input.get("title").is_some()
+/// A tool result's text.
+fn result_text(content: &Value) -> String {
+    match content {
+        Value::String(s) => s.clone(),
+        Value::Array(parts) => parts.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join("\n"),
+        _ => String::new(),
+    }
 }
 
-/// The PRs a transcript opened (`gh pr create` or GitHub's own tool, and the
-/// link its output printed), read a line at a time (the daemon feeds it
-/// what a transcript grew by).
+/// A tool call that opens a PR: `gh pr create`, GitHub's own tool for it,
+/// or GitHub's API (`rest_opens_pr`: `gh api`, `curl`), as a session does
+/// when `gh pr create` times out.
+fn creates_pr(input: &Value) -> bool {
+    let cmd = input["command"].as_str().unwrap_or("");
+    cmd.contains("gh pr create")
+        || cmd.contains("hub pull-request")
+        || (cmd.contains("pulls") || cmd.contains("createPullRequest")) && simple_commands(cmd).iter().any(|w| rest_opens_pr(w))
+        || input.get("head").is_some() && input.get("base").is_some() && input.get("title").is_some()
+}
+
+/// The repo an API call that opens a PR names (`repos/<owner>/<name>/pulls`),
+/// for an answer that gives only the new PR's number (`--jq .number`).
+fn rest_repo(input: &Value) -> Option<String> {
+    let cmd = input["command"].as_str()?;
+    if !cmd.contains("pulls") {
+        return None;
+    }
+    simple_commands(cmd).iter().filter(|w| rest_opens_pr(w)).find_map(|w| {
+        w.iter().find_map(|a| pulls_endpoint(a)).filter(|(o, n)| ![o, n].iter().any(|x| x.contains(['{', '$']))).map(|(o, n)| format!("{o}/{n}"))
+    })
+}
+
+/// The PRs a call that opens one printed: the one GitHub's JSON answer is
+/// (`html_url`: its body may link others), else every link in it, else (a
+/// number alone, as `--jq .number` prints it) that number in `repo`.
+pub fn opened_by(text: &str, repo: Option<&str>) -> Vec<(String, u64)> {
+    if let Ok(v) = serde_json::from_str::<Value>(text.trim())
+        && let Some(u) = v["html_url"].as_str()
+    {
+        return links(u);
+    }
+    let found = links(text);
+    if !found.is_empty() {
+        return found;
+    }
+    let first = text.split_whitespace().next().unwrap_or("");
+    match (repo, first.parse::<u64>()) {
+        (Some(r), Ok(n)) if !first.starts_with(['+', '-']) => vec![(r.to_string(), n)],
+        _ => vec![],
+    }
+}
+
+/// A shell command line's simple commands, each as its words (quotes taken
+/// off), read leniently for what it runs: split at `;`, `&&`, `||`, `|`,
+/// `&`, line ends, parentheses, backticks and `$(`; redirections and the
+/// bodies of heredocs left out (a PR's body names commands nobody runs).
+pub fn simple_commands(cmd: &str) -> Vec<Vec<String>> {
+    fn end(out: &mut [Vec<String>], word: &mut String, in_word: &mut bool) {
+        if std::mem::take(in_word) {
+            out.last_mut().expect("one at least").push(std::mem::take(word));
+        }
+    }
+    fn next(out: &mut Vec<Vec<String>>) {
+        if out.last().is_some_and(|w| !w.is_empty()) {
+            out.push(vec![]);
+        }
+    }
+    let c: Vec<char> = cmd.chars().collect();
+    let mut out: Vec<Vec<String>> = vec![vec![]];
+    let (mut word, mut in_word) = (String::new(), false);
+    // The heredocs this line starts: their bodies follow its end.
+    let mut docs: Vec<String> = vec![];
+    let mut i = 0;
+    while i < c.len() {
+        match c[i] {
+            '\'' => {
+                let close = c[i + 1..].iter().position(|x| *x == '\'').map_or(c.len(), |p| p + i + 1);
+                word.extend(&c[i + 1..close]);
+                in_word = true;
+                i = close + 1;
+            }
+            '"' => {
+                in_word = true;
+                i += 1;
+                while i < c.len() && c[i] != '"' {
+                    if c[i] == '\\' && i + 1 < c.len() {
+                        i += 1;
+                    }
+                    word.push(c[i]);
+                    i += 1;
+                }
+                i += 1;
+            }
+            '\\' => {
+                // A line that goes on, or a character as it is.
+                if let Some(x) = c.get(i + 1).filter(|x| **x != '\n') {
+                    word.push(*x);
+                    in_word = true;
+                }
+                i += 2;
+            }
+            '$' if c.get(i + 1) == Some(&'{') => {
+                let close = c[i..].iter().position(|x| *x == '}').map_or(c.len() - 1, |p| p + i);
+                word.extend(&c[i..=close]);
+                in_word = true;
+                i = close + 1;
+            }
+            '$' if c.get(i + 1) == Some(&'(') => {
+                end(&mut out, &mut word, &mut in_word);
+                next(&mut out);
+                i += 2;
+            }
+            '<' if c.get(i + 1) == Some(&'<') && c.get(i + 2) != Some(&'<') => {
+                end(&mut out, &mut word, &mut in_word);
+                i += 2;
+                if c.get(i) == Some(&'-') {
+                    i += 1;
+                }
+                while c.get(i) == Some(&' ') {
+                    i += 1;
+                }
+                let mut marker = String::new();
+                while let Some(&x) = c.get(i).filter(|x| !x.is_whitespace() && !";&|)".contains(**x)) {
+                    if x != '\'' && x != '"' {
+                        marker.push(x);
+                    }
+                    i += 1;
+                }
+                if !marker.is_empty() {
+                    docs.push(marker);
+                }
+            }
+            '>' | '<' => {
+                // A redirection (`2>&1`, `> out.log`, `< in`): it and its target go.
+                if word.chars().all(|d| d.is_ascii_digit()) {
+                    word.clear();
+                    in_word = false;
+                }
+                end(&mut out, &mut word, &mut in_word);
+                i += 1;
+                while c.get(i).is_some_and(|x| "<>&|".contains(*x)) {
+                    i += 1;
+                }
+                while c.get(i) == Some(&' ') {
+                    i += 1;
+                }
+                let mut quote: Option<char> = None;
+                while let Some(&x) = c.get(i) {
+                    match quote {
+                        Some(q) if x == q => quote = None,
+                        Some(_) => {}
+                        None if x == '\'' || x == '"' => quote = Some(x),
+                        None if x.is_whitespace() || ";&|()".contains(x) => break,
+                        None => {}
+                    }
+                    i += 1;
+                }
+            }
+            '\n' => {
+                end(&mut out, &mut word, &mut in_word);
+                next(&mut out);
+                i += 1;
+                // The bodies of the heredocs this line started, each up to its marker's line.
+                for marker in std::mem::take(&mut docs) {
+                    while i < c.len() {
+                        let stop = c[i..].iter().position(|x| *x == '\n').map_or(c.len(), |p| p + i);
+                        let line: String = c[i..stop].iter().collect();
+                        i = stop + 1;
+                        if line.trim() == marker {
+                            break;
+                        }
+                    }
+                }
+            }
+            ';' | '&' | '|' | '(' | ')' | '`' => {
+                end(&mut out, &mut word, &mut in_word);
+                next(&mut out);
+                i += 1;
+            }
+            x if x.is_whitespace() => {
+                end(&mut out, &mut word, &mut in_word);
+                i += 1;
+            }
+            x => {
+                word.push(x);
+                in_word = true;
+                i += 1;
+            }
+        }
+    }
+    end(&mut out, &mut word, &mut in_word);
+    out.retain(|w| !w.is_empty());
+    out
+}
+
+/// A simple command's words from its program on: past settings (`GH_TOKEN=…`),
+/// a group's brace, `!`, and the words that only run what follows.
+fn program(words: &[String]) -> &[String] {
+    let setting = |w: &str| w.split_once('=').is_some_and(|(k, _)| !k.is_empty() && k.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_'));
+    let skip = words.iter().take_while(|w| matches!(w.as_str(), "{" | "}" | "!" | "then" | "do" | "else" | "time" | "command" | "exec" | "nohup" | "env") || setting(w)).count();
+    &words[skip..]
+}
+
+/// A call to GitHub's API that opens a PR: `gh api repos/<o>/<r>/pulls` sent
+/// as a POST (fields given, or `-X POST`), `curl` POSTing to
+/// `api.github.com/repos/<o>/<r>/pulls`, or GraphQL's `createPullRequest`.
+/// Not a look at them (`pulls?head=…`, `-X GET`), nor at one (`pulls/12`).
+fn rest_opens_pr(words: &[String]) -> bool {
+    let Some((prog, args)) = program(words).split_first() else { return false };
+    let graphql = |e: &str| e.trim_end_matches('/').ends_with("graphql") && args.iter().any(|a| a.contains("createPullRequest"));
+    match prog.rsplit('/').next().unwrap_or(prog) {
+        "gh" if args.first().is_some_and(|a| a == "api") => {
+            let (mut method, mut fields, mut endpoint): (Option<String>, bool, Option<&str>) = (None, false, None);
+            let mut it = args[1..].iter();
+            while let Some(a) = it.next() {
+                match a.as_str() {
+                    "-X" | "--method" => method = it.next().cloned(),
+                    "-f" | "-F" | "--field" | "--raw-field" | "--input" => {
+                        fields = true;
+                        it.next();
+                    }
+                    "-H" | "--header" | "-q" | "--jq" | "-t" | "--template" | "--hostname" | "--cache" | "-p" | "--preview" => {
+                        it.next();
+                    }
+                    x if x.starts_with("--method=") => method = Some(x["--method=".len()..].to_string()),
+                    x if x.starts_with("-X") => method = Some(x[2..].to_string()),
+                    x if ["--field=", "--raw-field=", "--input="].iter().any(|p| x.starts_with(p)) || (x.starts_with("-f") || x.starts_with("-F")) && x.len() > 2 => fields = true,
+                    x if x.starts_with('-') => {}
+                    x => {
+                        endpoint.get_or_insert(x);
+                    }
+                }
+            }
+            // gh sends a call with fields as a POST unless told otherwise.
+            let post = method.map_or(fields, |m| m.eq_ignore_ascii_case("POST"));
+            post && endpoint.is_some_and(|e| pulls_endpoint(e).is_some() || graphql(e))
+        }
+        "curl" => {
+            let (mut method, mut data, mut url): (Option<String>, bool, Option<&str>) = (None, false, None);
+            let mut it = args.iter();
+            while let Some(a) = it.next() {
+                match a.as_str() {
+                    "-X" | "--request" => method = it.next().cloned(),
+                    "-d" | "--data" | "--data-raw" | "--data-binary" | "--data-urlencode" | "--json" | "-F" | "--form" => {
+                        data = true;
+                        it.next();
+                    }
+                    "-H" | "--header" | "-o" | "--output" | "-u" | "--user" | "-w" | "--write-out" | "-A" | "--user-agent" | "-m" | "--max-time" | "--retry" | "--connect-timeout" | "-K" | "--config" => {
+                        it.next();
+                    }
+                    x if x.starts_with("--request=") => method = Some(x["--request=".len()..].to_string()),
+                    x if x.starts_with("-X") && x.len() > 2 => method = Some(x[2..].to_string()),
+                    x if x.starts_with("-d") && x.len() > 2 || x.starts_with("--data") && x.contains('=') || x.starts_with("--json=") => data = true,
+                    // `-sSX POST`: its method follows.
+                    x if x.starts_with('-') && !x.starts_with("--") && x.ends_with('X') => method = it.next().cloned(),
+                    x if x.starts_with('-') => {}
+                    x if x.contains("api.github.com/") => {
+                        url.get_or_insert(x);
+                    }
+                    _ => {}
+                }
+            }
+            // curl sends data as a POST unless told otherwise.
+            let post = method.map_or(data, |m| m.eq_ignore_ascii_case("POST"));
+            post && url.is_some_and(|u| pulls_endpoint(u).is_some() || graphql(u))
+        }
+        _ => false,
+    }
+}
+
+/// `repos/<owner>/<name>/pulls` (under `https://api.github.com/` too, with or
+/// without a query): GitHub's endpoint that opens a PR when POSTed to. Its
+/// owner and name, as written (`{owner}`: gh's own for the folder's repo).
+fn pulls_endpoint(e: &str) -> Option<(String, String)> {
+    let e = e.split(['?', '#']).next().unwrap_or("");
+    let e = e.split_once("api.github.com/").map_or(e, |(_, rest)| rest);
+    match e.trim_matches('/').split('/').collect::<Vec<_>>()[..] {
+        ["repos", owner, name, "pulls"] if !owner.is_empty() && !name.is_empty() => Some((owner.to_string(), name.to_string())),
+        _ => None,
+    }
+}
+
+/// The branches a `git push` names (`git push -u origin feat/x`, `origin
+/// HEAD:feat/x`, `+feat/x`): none for one that names no branch (`git push`,
+/// `origin HEAD`: its branch is the folder's), deletes or pushes tags.
+pub fn pushed_branches(words: &[String]) -> Vec<String> {
+    let w = program(words);
+    if w.first().is_none_or(|p| p.rsplit('/').next() != Some("git")) {
+        return vec![];
+    }
+    // git's own options before its command: `-C <dir>`, `-c k=v`.
+    let mut i = 1;
+    while let Some(a) = w.get(i) {
+        match a.as_str() {
+            "-C" | "-c" | "--git-dir" | "--work-tree" => i += 2,
+            x if x.starts_with('-') => i += 1,
+            _ => break,
+        }
+    }
+    if w.get(i).is_none_or(|c| c != "push") {
+        return vec![];
+    }
+    let mut named: Vec<&str> = vec![];
+    let mut it = w[i + 1..].iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "-d" | "--delete" | "--tags" | "--all" | "--mirror" | "--prune" => return vec![],
+            "-o" | "--push-option" | "--repo" | "--receive-pack" | "--exec" => {
+                it.next();
+            }
+            x if x.starts_with('-') => {}
+            x => named.push(x),
+        }
+    }
+    // The first is the remote; each after it a refspec, its branch the one it pushes to.
+    named
+        .iter()
+        .skip(1)
+        .filter_map(|r| {
+            let r = r.trim_start_matches('+');
+            let to = match r.split_once(':') {
+                Some(("", _)) => return None,
+                Some((_, to)) => to,
+                None => r,
+            };
+            let to = to.trim_start_matches("refs/heads/");
+            (!to.is_empty() && to != "HEAD" && !to.starts_with("refs/") && !to.contains(['$', '*'])).then(|| to.to_string())
+        })
+        .collect()
+}
+
+/// What a transcript line says happened when (unix ms; 0: it doesn't say).
+fn line_ms(v: &Value) -> u64 {
+    v["timestamp"].as_str().and_then(crate::releases::ms_of_iso).unwrap_or(0)
+}
+
+/// The PRs a transcript opened (any way `creates_pr` knows, and the link or
+/// number its output printed), and the branches it pushed: read a line at
+/// a time (the daemon feeds it what a transcript grew by).
 #[derive(Debug, Clone, Default)]
 pub struct Creates {
-    ids: Vec<String>,
+    /// The calls that open a PR whose output isn't read yet, and the repo each names.
+    ids: Vec<(String, Option<String>)>,
     pub made: Vec<(String, u64)>,
+    /// When each of `made` was opened (unix ms), by its key.
+    pub made_ms: BTreeMap<String, u64>,
+    /// The branches its `git push`es named (`pushed_branches`), each with when it was last pushed (unix ms).
+    pub pushed: BTreeMap<String, u64>,
 }
 
 impl Creates {
     pub fn line(&mut self, line: &str) {
         // Most lines can't be either: no JSON parsed for them.
-        let call = line.contains("\"tool_use\"") && (line.contains("gh pr create") || line.contains("hub pull-request") || line.contains("\"head\""));
-        let result = !self.ids.is_empty() && line.contains("tool_use_id") && line.contains("/pull/");
+        let call = line.contains("\"tool_use\"") && (["gh pr create", "hub pull-request", "\"head\"", "pulls", "createPullRequest"].iter().any(|w| line.contains(w)) || line.contains("git") && line.contains("push"));
+        let result = line.contains("tool_use_id") && self.ids.iter().any(|(id, _)| !id.is_empty() && line.contains(id.as_str()));
         if !call && !result {
             return;
         }
         let Ok(v) = serde_json::from_str::<Value>(line) else { return };
+        // The conversation's own lines: a request's copy of it (`api-request-blob`) says no time.
+        if !matches!(v["type"].as_str(), Some("assistant" | "user")) {
+            return;
+        }
         for b in v["message"]["content"].as_array().into_iter().flatten() {
             match b["type"].as_str() {
-                Some("tool_use") if creates_pr(&b["input"]) => self.ids.push(b["id"].as_str().unwrap_or("").to_string()),
-                Some("tool_result") if self.ids.iter().any(|id| b["tool_use_id"].as_str() == Some(id)) => {
-                    let text = match &b["content"] {
-                        Value::String(s) => s.clone(),
-                        Value::Array(parts) => parts.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join("\n"),
-                        _ => String::new(),
-                    };
-                    for pr in links(&text) {
+                Some("tool_use") => {
+                    if creates_pr(&b["input"]) {
+                        self.ids.push((b["id"].as_str().unwrap_or("").to_string(), rest_repo(&b["input"])));
+                    }
+                    if let Some(cmd) = b["input"]["command"].as_str().filter(|c| c.contains("push")) {
+                        for branch in simple_commands(cmd).iter().flat_map(|w| pushed_branches(w)) {
+                            let at = self.pushed.entry(branch).or_default();
+                            *at = (*at).max(line_ms(&v));
+                        }
+                    }
+                }
+                Some("tool_result") => {
+                    let Some(at) = self.ids.iter().position(|(id, _)| b["tool_use_id"].as_str() == Some(id)) else { continue };
+                    let (_, repo) = self.ids.remove(at);
+                    for pr in opened_by(&result_text(&b["content"]), repo.as_deref()) {
+                        let at = self.made_ms.entry(key(&pr.0, pr.1)).or_default();
+                        *at = (*at).max(line_ms(&v));
                         if !self.made.contains(&pr) {
                             self.made.push(pr);
                         }
@@ -436,13 +787,20 @@ pub struct Claimant {
     pub branch: Option<String>,
     /// The PRs its transcript opened; None: it can't be read (a remote session, Codex).
     pub created: Option<Vec<(String, u64)>>,
+    /// When each of `created` was opened (unix ms), by its key.
+    pub created_ms: BTreeMap<String, u64>,
+    /// The branches its transcript pushed (`git push … <branch>`), each with when it last did (unix ms).
+    pub pushed: BTreeMap<String, u64>,
+    /// It is in a turn now (a PR it opens is its turn's to end on).
+    pub working: bool,
 }
 
 /// Who opened `pr`: of the session that mentions it (when one does) and the
-/// others here, the one whose `gh pr create` opened it, else the one working
-/// on its branch in its repo. Nobody shown to: the one that mentions it only
-/// if it can't be read (nothing says it didn't); else nobody, it only
-/// mentions it.
+/// others here, the one whose transcript opened it (`gh pr create`, GitHub's
+/// API), else the one working on its branch in its repo, else the one that
+/// pushed its branch there (however the PR was then opened: a web page).
+/// Nobody shown to: the one that mentions it only if it can't be read
+/// (nothing says it didn't); else nobody, it only mentions it.
 pub fn opener<'a>(pr: &Pr, mentions: Option<&'a Claimant>, others: &'a [Claimant]) -> Option<&'a Claimant> {
     let me = (pr.repo.clone(), pr.number);
     let all = || mentions.into_iter().chain(others.iter());
@@ -450,16 +808,37 @@ pub fn opener<'a>(pr: &Pr, mentions: Option<&'a Claimant>, others: &'a [Claimant
         return Some(c);
     }
     let name = crate::prscore::folder_name(&pr.repo).to_lowercase();
-    let on_branch = |c: &&Claimant| {
-        !pr.head.is_empty()
-            && pr.head != pr.base
-            && c.branch.as_deref() == Some(pr.head.as_str())
-            && c.repo.as_deref().and_then(|r| Path::new(r).file_name()).is_some_and(|f| f.to_string_lossy().to_lowercase() == name)
-    };
-    if let Some(c) = all().find(on_branch) {
+    let its_branch = !pr.head.is_empty() && pr.head != pr.base;
+    let in_repo = |c: &Claimant| c.repo.as_deref().and_then(|r| Path::new(r).file_name()).is_some_and(|f| f.to_string_lossy().to_lowercase() == name);
+    if let Some(c) = all().find(|c| its_branch && c.branch.as_deref() == Some(pr.head.as_str()) && in_repo(c)) {
+        return Some(c);
+    }
+    if let Some(c) = all().find(|c| its_branch && !is_base_branch(&pr.head) && c.pushed.contains_key(&pr.head) && in_repo(c)) {
         return Some(c);
     }
     mentions.filter(|c| c.created.is_none())
+}
+
+/// `owner/name` of a GitHub remote's URL (`git@github.com:o/r.git`,
+/// `https://github.com/o/r`, `ssh://git@github.com/o/r.git`).
+pub fn github_repo(url: &str) -> Option<String> {
+    let u = url.trim();
+    let rest = u.split_once("github.com").map(|(_, r)| r.trim_start_matches([':', '/']))?;
+    let mut parts = rest.trim_end_matches('/').trim_end_matches(".git").splitn(3, '/');
+    let (owner, name) = (parts.next()?, parts.next()?);
+    let ok = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    (ok(owner) && ok(name)).then(|| format!("{owner}/{name}"))
+}
+
+/// The GitHub repo (`owner/name`) of the checkout at `dir`: its `origin`.
+pub fn repo_at(dir: &Path) -> Option<String> {
+    let o = Command::new("git").arg("-C").arg(dir).args(["remote", "get-url", "origin"]).stderr(Stdio::null()).output().ok()?;
+    o.status.success().then(|| github_repo(&String::from_utf8_lossy(&o.stdout))).flatten()
+}
+
+/// Branch names that are a base, never a PR's own: pushing one opens nothing.
+pub fn is_base_branch(b: &str) -> bool {
+    matches!(b, "main" | "master" | "dev" | "develop" | "development" | "staging" | "stage" | "prod" | "production" | "release" | "gh-pages")
 }
 
 // ---- what GitHub says ----
@@ -728,6 +1107,19 @@ pub fn fetch(bin: &Path, repo: &str, number: u64) -> Result<Value> {
     serde_json::from_str(&out).context("reading gh's answer")
 }
 
+/// The open PRs of `repo` from its own branches (not forks'), as
+/// (number, head branch): `gh pr list`.
+pub fn open_heads(bin: &Path, repo: &str) -> Result<Vec<(u64, String)>> {
+    let out = gh(bin, &["pr", "list", "--repo", repo, "--state", "open", "--limit", "200", "--json", "number,headRefName,isCrossRepository"])?;
+    let v: Value = serde_json::from_str(&out).context("reading gh's answer")?;
+    Ok(v.as_array()
+        .into_iter()
+        .flatten()
+        .filter(|p| p["isCrossRepository"] != true)
+        .filter_map(|p| Some((p["number"].as_u64()?, p["headRefName"].as_str()?.to_string())))
+        .collect())
+}
+
 /// Brings a PR's branch up to date with its base on GitHub (a merge of the
 /// base into it, `gh pr update-branch`): for one that fell behind.
 pub fn update_branch(bin: &Path, repo: &str, number: u64) -> Result<()> {
@@ -844,6 +1236,9 @@ pub type OnOwner = Box<dyn Fn(&Pr, &str, bool) -> Option<Claimant> + Send + Sync
 /// A phone's confirmation: the PR's key, the device, the head commit, until when.
 type Token = (String, String, String, u64);
 
+/// PRs found while their session's turn went on, by session (`Prs::opened_mid_turn`).
+type MidTurn = BTreeMap<String, Vec<(String, u64)>>;
+
 /// The PRs the tower knows, kept in `prs.json`; the daemon's is the only one writing.
 #[derive(Clone)]
 pub struct Prs {
@@ -858,6 +1253,9 @@ pub struct Prs {
     on_owner: Arc<OnceLock<OnOwner>>,
     /// Phone confirmations: token → (key, device, head sha, until).
     tokens: Arc<Mutex<BTreeMap<String, Token>>>,
+    /// PRs found while their session was in a turn (`opened_mid_turn`), by
+    /// session: that turn's end is on them, as if it had named them.
+    mid_turn: Arc<Mutex<MidTurn>>,
     /// Chat entries are written to the history (the daemon's; tests keep none).
     chat: bool,
 }
@@ -920,6 +1318,7 @@ impl Prs {
             on_unreported: Arc::default(),
             on_owner: Arc::default(),
             tokens: Arc::default(),
+            mid_turn: Arc::default(),
             chat: false,
         }
     }
@@ -1336,6 +1735,58 @@ impl Prs {
             open.push(pr);
         }
         open
+    }
+
+    /// A PR a session opened where the tower couldn't see it (`tower pr
+    /// track`): `session`'s, in `space`, waiting for the user's merge as if
+    /// its turn had ended on it (so its merge card follows its review),
+    /// with nothing said to the session (its checks aren't taken as
+    /// unreported: it may still be at work on them). One the tower doesn't
+    /// know is asked of GitHub now, and must be open; one it knows as
+    /// another's (or in another space) is moved. The PR, and what was done:
+    /// `tracked`, `moved` or `already`.
+    pub fn track(&self, repo: &str, n: u64, session: &str, name: &str, space: Option<&str>) -> Result<(Pr, &'static str)> {
+        let k = key(repo, n);
+        let how = match self.get(&k) {
+            Some(pr) if !pr.open() => bail!("{k} is {} already: the tower follows only an open PR's way to its merge", if pr.state.is_empty() { "closed" } else { &pr.state }),
+            Some(pr) if pr.session == session && (space.is_none() || pr.space.as_deref() == space) => "already",
+            Some(pr) => {
+                let o = Claimant { address: session.into(), name: if name.is_empty() { pr.name.clone() } else { name.into() }, space: space.map(String::from).or(pr.space.clone()), ..Default::default() };
+                self.own(pr, &o);
+                "moved"
+            }
+            None => {
+                if self.found(&[(repo.to_string(), n)], session, name, space, false).is_empty() {
+                    let v = fetch(&self.gh, repo, n).with_context(|| format!("GitHub can't say what {k} is"))?;
+                    bail!("{k} is {}: only an open PR is tracked", v["state"].as_str().unwrap_or("not open").to_lowercase());
+                }
+                "tracked"
+            }
+        };
+        let mut pr = self.get(&k).context("it went from the store")?;
+        if !pr.waiting {
+            pr.waiting = true;
+            self.store(pr.clone(), "update", true);
+        }
+        eprintln!("[prs] {k}: {how} by hand, as {} ({})'s in {}", pr.session, pr.name, pr.space.as_deref().unwrap_or("no space"));
+        Ok((pr, how))
+    }
+
+    /// PRs found while `session` was in a turn: its turn's end is on them
+    /// (`take_mid_turn` hands them to it), as if it had named them.
+    pub fn opened_mid_turn(&self, session: &str, found: &[(String, u64)]) {
+        let mut m = self.mid_turn.lock().unwrap_or_else(|e| e.into_inner());
+        let mine = m.entry(session.to_string()).or_default();
+        for pr in found {
+            if !mine.contains(pr) {
+                mine.push(pr.clone());
+            }
+        }
+    }
+
+    /// The PRs found while `session`'s turn went on (`opened_mid_turn`), once: its turn ended.
+    pub fn take_mid_turn(&self, session: &str) -> Vec<(String, u64)> {
+        self.mid_turn.lock().unwrap_or_else(|e| e.into_inner()).remove(session).unwrap_or_default()
     }
 
     /// Its session finished its turn on a low-risk PR into dev that no plan
@@ -1771,6 +2222,7 @@ case "$1 $2" in
   "repo view") echo '{"viewerDefaultMergeMethod":"SQUASH"}' ;;
   "pr diff") f="$D/diff-$3.patch"; [ -f "$f" ] && cat "$f"; true ;;
   "pr merge") sed -i '' 's/"state":"OPEN"/"state":"MERGED"/' "$D/pr-$3.json" ;;
+  "pr list") f="$D/list.json"; [ -f "$f" ] && cat "$f" || echo '[]' ;;
   *) echo "fake gh: $*" >&2; exit 1 ;;
 esac
 "#,
@@ -1965,8 +2417,8 @@ esac
     fn sandbox() -> Vec<Claimant> {
         let made = |ns: &[u64]| Some(ns.iter().map(|n| ("eyzhub/eyzflow".to_string(), *n)).collect::<Vec<_>>());
         vec![
-            Claimant { address: "t18f".into(), name: "orchestrator".into(), space: Some("sandbox".into()), repo: Some("/w/eyz/eyzflow".into()), branch: Some("feat/live-editor-switch".into()), created: made(&[]) },
-            Claimant { address: "t7h".into(), name: "eyzflow".into(), space: Some("sandbox".into()), repo: Some("/w/eyz/eyzflow".into()), branch: Some("test/theme-settings".into()), created: made(&[879, 880, 884]) },
+            Claimant { address: "t18f".into(), name: "orchestrator".into(), space: Some("sandbox".into()), repo: Some("/w/eyz/eyzflow".into()), branch: Some("feat/live-editor-switch".into()), created: made(&[]), ..Default::default() },
+            Claimant { address: "t7h".into(), name: "eyzflow".into(), space: Some("sandbox".into()), repo: Some("/w/eyz/eyzflow".into()), branch: Some("test/theme-settings".into()), created: made(&[879, 880, 884]), ..Default::default() },
         ]
     }
 
@@ -2009,6 +2461,126 @@ esac
         ];
         let jsonl: String = lines.iter().map(|l| format!("{l}\n")).collect();
         assert_eq!(created_in(&jsonl), [("eyzhub/eyzflow".to_string(), 879), ("eyzhub/eyzflow".to_string(), 880)]);
+    }
+
+    /// A session whose `gh pr create` timed out opened its two PRs through
+    /// GitHub's REST API (`gh api …/pulls -f base= -f head=`), printing only
+    /// `<number> <link>`: the tower never saw either. Every way of opening
+    /// one through the API is read as opening it (and what it printed as
+    /// the PR it opened: GitHub's JSON answer is that PR, whatever its body
+    /// links), never a look at PRs (`?head=`, `-X GET`, `pulls/12`) nor a
+    /// PR body (a heredoc) that names such a command. Its pushes name the
+    /// branches it pushed.
+    #[test]
+    fn a_pr_opened_through_githubs_api_is_the_transcripts_own_and_its_pushes_name_their_branches() {
+        let call = |id: &str, cmd: &str, at: &str| json!({"type":"assistant","timestamp":at,"message":{"content":[{"type":"tool_use","id":id,"name":"Bash","input":{"command":cmd}}]}});
+        let out = |id: &str, text: &str, at: &str| json!({"type":"user","timestamp":at,"message":{"content":[{"type":"tool_result","tool_use_id":id,"content":text}]}});
+        let answer = json!({"number": 43, "html_url": "https://github.com/acme/shop/pull/43", "body": "Follows https://github.com/acme/shop/pull/7", "head": {"repo": {"html_url": "https://github.com/acme/shop"}}}).to_string();
+        let lines = [
+            json!({"type":"user","message":{"content":"open the two PRs"}}),
+            call("p", "S=/tmp/s; cd $S/titles-wt && git push -q -u origin feat/titles 2>&1 | tail -3; cd ../note-wt && git push origin HEAD:feat/note; git push origin HEAD; git push origin --delete old/branch; git -C /tmp/wt push -u origin +feat/forced", "2026-12-11T10:55:22.000Z"),
+            out("p", "remote: Create a pull request for 'feat/titles' on GitHub by visiting:
+remote:   https://github.com/acme/shop/pull/new/feat/titles", "2026-12-11T10:55:30.000Z"),
+            call("a", r#"gh api repos/acme/shop/pulls -f base=dev -f head=feat/titles -f "title=Scenarios (titles)" -F body=@/tmp/s/body.md --jq '"\(.number) \(.html_url)"' 2>&1 | tail -1"#, "2026-12-11T10:56:13.000Z"),
+            out("a", "41 https://github.com/acme/shop/pull/41", "2026-12-11T10:56:15.000Z"),
+            call("b", "gh api repos/acme/shop/pulls -f base=dev -f head=feat/note -f title=Note --jq .number", "2026-12-11T10:57:36.000Z"),
+            out("b", "42\n", "2026-12-11T10:57:38.000Z"),
+            call("c", r#"curl -sS -X POST -H "Authorization: token $T" https://api.github.com/repos/acme/shop/pulls -d @/tmp/s/pr.json"#, "2026-12-11T10:58:00.000Z"),
+            out("c", &answer, "2026-12-11T10:58:01.000Z"),
+            call("d", r#"gh api graphql -f query='mutation { createPullRequest(input: {repositoryId: "R", baseRefName: "dev", headRefName: "feat/x", title: "X"}) { pullRequest { url } } }'"#, "2026-12-11T10:59:00.000Z"),
+            out("d", "{\"data\":{\"createPullRequest\":{\"pullRequest\":{\"url\":\"https://github.com/acme/shop/pull/44\"}}}}", "2026-12-11T10:59:01.000Z"),
+            // Looks, not opens.
+            call("e", "gh api \"repos/acme/shop/pulls?head=acme:feat/titles&state=all\" --jq '.[] | .html_url'", "2026-12-11T11:00:00.000Z"),
+            out("e", "https://github.com/acme/shop/pull/30", "2026-12-11T11:00:01.000Z"),
+            call("f", "gh api -X GET repos/acme/shop/pulls -f head=acme:feat/note --jq '.[].html_url'; gh api repos/acme/shop/pulls/41 --jq .html_url; curl -s https://api.github.com/repos/acme/shop/pulls", "2026-12-11T11:01:00.000Z"),
+            out("f", "https://github.com/acme/shop/pull/31\nhttps://github.com/acme/shop/pull/41", "2026-12-11T11:01:01.000Z"),
+            call("g", "gh api repos/acme/shop/pulls/41/comments -f body='Critical: x' -f path=a.ts -F line=3", "2026-12-11T11:02:00.000Z"),
+            out("g", "{\"html_url\":\"https://github.com/acme/shop/pull/41#discussion_r1\"}", "2026-12-11T11:02:01.000Z"),
+            // A PR body that names the command, written to a file: nothing is opened.
+            call("h", "cat > /tmp/s/body.md <<'EOF'\ngh api repos/acme/shop/pulls -f head=feat/y opens it (as #2 was)\nEOF\necho https://github.com/acme/shop/pull/50", "2026-12-11T11:03:00.000Z"),
+            out("h", "https://github.com/acme/shop/pull/50", "2026-12-11T11:03:01.000Z"),
+            // A request's copy of the conversation (no time): not the transcript's own line.
+            json!({"type":"api-request-blob","message":{"content":[{"type":"tool_use","id":"p2","name":"Bash","input":{"command":"git push -u origin feat/titles"}}]}}),
+        ];
+        let jsonl: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        let shop = |n: u64| ("acme/shop".to_string(), n);
+        let mut c = Creates::default();
+        jsonl.lines().for_each(|l| c.line(l));
+        assert_eq!(c.made, [shop(41), shop(42), shop(43), shop(44)], "every API call that opens one, and only those");
+        assert_eq!(c.made_ms.get("acme/shop#41").copied(), crate::releases::ms_of_iso("2026-12-11T10:56:15.000Z"), "when its answer came");
+        assert_eq!(c.pushed.keys().map(String::as_str).collect::<Vec<_>>(), ["feat/forced", "feat/note", "feat/titles"], "HEAD alone and a delete name no branch");
+        assert_eq!(c.pushed.get("feat/titles").copied(), crate::releases::ms_of_iso("2026-12-11T10:55:22.000Z"));
+        // The turn's end reads the same: the PRs it opened, not those it looked at or a body linked.
+        let said = links(&turn_text(&jsonl));
+        assert_eq!(said, [shop(41), shop(42), shop(43), shop(44)]);
+    }
+
+    #[test]
+    fn a_shell_lines_commands_are_read_past_quotes_redirections_and_heredocs() {
+        let w = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            simple_commands("cd \"$S/wt\" && gh api repos/o/r/pulls -f 'title=a (b); c' 2>&1 | tail -1"),
+            [w(&["cd", "$S/wt"]), w(&["gh", "api", "repos/o/r/pulls", "-f", "title=a (b); c"]), w(&["tail", "-1"])]
+        );
+        assert_eq!(simple_commands("{ cat <<'EOF'\ngh api repos/o/r/pulls -f head=x\nEOF\n} > body.md; git push -u origin feat/a"), [w(&["{", "cat"]), w(&["}"]), w(&["git", "push", "-u", "origin", "feat/a"])]);
+        assert_eq!(simple_commands("echo $(git rev-parse HEAD) ${S}/x"), [w(&["echo"]), w(&["git", "rev-parse", "HEAD"]), w(&["${S}/x"])]);
+        for (url, repo) in [("git@github.com:acme/shop.git", Some("acme/shop")), ("https://github.com/acme/shop", Some("acme/shop")), ("ssh://git@github.com/acme/shop.git\n", Some("acme/shop")), ("https://gitlab.com/acme/shop.git", None)] {
+            assert_eq!(github_repo(url).as_deref(), repo, "{url}");
+        }
+    }
+
+    /// A PR opened from a pushed branch some other way (a web page, a tool
+    /// the tower doesn't know) is the session's that pushed its branch in its
+    /// repo, when no transcript opened it and nobody works on its branch;
+    /// never for a base branch, nor a push in another repo.
+    #[test]
+    fn a_pr_from_a_branch_a_session_pushed_is_that_sessions() {
+        let pushed = |b: &[&str]| b.iter().map(|b| (b.to_string(), 1)).collect::<BTreeMap<_, _>>();
+        let all = vec![
+            Claimant { address: "t3".into(), repo: Some("/w/shop".into()), branch: Some("feat/other".into()), created: Some(vec![]), pushed: pushed(&["feat/note", "dev"]), ..Default::default() },
+            Claimant { address: "t4".into(), repo: Some("/w/billing".into()), branch: Some("main".into()), created: Some(vec![]), pushed: pushed(&["feat/note"]), ..Default::default() },
+        ];
+        let pr = |head: &str, repo: &str| Pr { repo: repo.into(), number: 42, head: head.into(), base: "dev".into(), state: "open".into(), ..Default::default() };
+        assert_eq!(opener(&pr("feat/note", "acme/shop"), None, &all).map(|c| c.address.as_str()), Some("t3"));
+        assert_eq!(opener(&pr("feat/note", "acme/billing"), None, &all).map(|c| c.address.as_str()), Some("t4"), "its own repo's");
+        assert_eq!(opener(&pr("dev", "acme/shop"), None, &all), None, "a base branch is nobody's own");
+        assert_eq!(opener(&pr("feat/note", "acme/web"), None, &all), None, "pushed in another repo");
+        // One working on its branch comes first.
+        let mut on = all.clone();
+        on.push(Claimant { address: "t5".into(), repo: Some("/w/shop".into()), branch: Some("feat/note".into()), created: Some(vec![]), ..Default::default() });
+        assert_eq!(opener(&pr("feat/note", "acme/shop"), None, &on).map(|c| c.address.as_str()), Some("t5"));
+    }
+
+    /// `tower pr track`: a PR the tower didn't see opened becomes the given
+    /// session's, in its space, waiting for the user's merge (its card
+    /// follows its review), with nothing said to the session; again: already;
+    /// for another session or space: moved; a merged one: refused.
+    #[test]
+    fn a_pr_tracked_by_hand_is_its_sessions_and_waits_for_the_users_merge() {
+        let gh = fake_gh("track");
+        serve(&gh, 41, "OPEN", passing(), "aaa");
+        serve(&gh, 43, "MERGED", passing(), "ccc");
+        let prs = Prs::at(gh.with_file_name("prs.json"), gh.clone());
+        let ops = Arc::new(Mutex::new(vec![]));
+        let o2 = ops.clone();
+        prs.on_change(Box::new(move |op, pr| o2.lock().unwrap().push(format!("{op} {} {}", pr.key(), pr.session))));
+        let told = Arc::new(Mutex::new(0));
+        let t2 = told.clone();
+        prs.on_unreported(Box::new(move |_, _| *t2.lock().unwrap() += 1));
+        let (pr, how) = prs.track("o/app", 41, "t3", "api", Some("ctx")).unwrap();
+        assert_eq!((how, pr.session.as_str(), pr.name.as_str(), pr.space.as_deref(), pr.waiting), ("tracked", "t3", "api", Some("ctx"), true));
+        assert_eq!(ops.lock().unwrap()[0], "open o/app#41 t3", "stored as found: its review begins");
+        assert_eq!(*told.lock().unwrap(), 0, "its session, maybe still at work, isn't told its checks are unreported");
+        assert_eq!(prs.track("o/app", 41, "t3", "api", Some("ctx")).unwrap().1, "already");
+        let (pr, how) = prs.track("o/app", 41, "t9", "web", Some("other")).unwrap();
+        assert_eq!((how, pr.session.as_str(), pr.space.as_deref(), pr.waiting), ("moved", "t9", Some("other"), true));
+        let e = prs.track("o/app", 43, "t3", "api", Some("ctx")).unwrap_err().to_string();
+        assert!(e.contains("merged"), "{e}");
+        assert!(prs.get("o/app#43").is_none());
+        // Found while its session's turn went on: that turn's end is on it, once.
+        prs.opened_mid_turn("t3", &[("o/app".into(), 41)]);
+        assert_eq!(prs.take_mid_turn("t3"), [("o/app".to_string(), 41)]);
+        assert!(prs.take_mid_turn("t3").is_empty());
     }
 
     fn serve_eyzflow(gh: &Path, n: u64, head: &str) {

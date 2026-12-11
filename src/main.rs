@@ -453,15 +453,26 @@ enum Cmd {
     /// About your PR the tower follows: `tower pr cant-fix <pr> "<why>"` when you were asked to
     /// resolve its conflicts with its base (or bring it up to date) and can't. It then goes to
     /// the user, with your words. `tower pr resolve <pr>` (the user's "Resolve conflicts"): its
-    /// session is asked to merge the latest base in, resolve, re-run its checks and push. A PR is
-    /// its key (owner/repo#12), its link, or #12 (yours).
+    /// session is asked to merge the latest base in, resolve, re-run its checks and push.
+    /// `tower pr track <pr> [--session <address>] [--space <space>]`: a PR the tower didn't see
+    /// opened (opened through GitHub's API or a web page) becomes that session's (yours when
+    /// none is given), in its space: its chip, its review, its release line, and once reviewed
+    /// its merge card. A PR is its key (owner/repo#12), its link, or #12 (in the session's repo).
     Pr {
-        /// cant-fix or resolve.
+        /// cant-fix, resolve or track.
         action: String,
         /// The PR: owner/repo#12, its link, or #12.
         pr: String,
         /// Why it can't be resolved.
         why: Vec<String>,
+        /// track: the session that opened it (its address, as `t12`); you when not given.
+        #[arg(long)]
+        session: Option<String>,
+        /// track: the space it is in; the session's own when not given.
+        #[arg(long)]
+        space: Option<String>,
+        #[arg(long)]
+        json: bool,
     },
     /// Report one of the planned checks of your PR (its plan lists them: what it shows, how, the
     /// evidence): `tower validate <pr> <check> passed|failed|not-run --evidence "<test output, a
@@ -1230,7 +1241,8 @@ fn run(cli: Cli) -> Result<()> {
             findings::cmd(findings::Args { action, id, from, title, what, repo, places, repro, evidence, url, off_goal, not_same, new, dry_run, bug_sessions, sessions, memory, free_percent, swap_gb, json })
         }
         Cmd::Impact { pr, verdict, text, json } => impact_cmd(&pr, verdict.as_deref(), &text.join(" "), json),
-        Cmd::Pr { action, pr, why } => pr_cmd(&action, &pr, &why.join(" ")),
+        Cmd::Pr { action, pr, why, session, space, json } if action == "track" => track_cmd(&pr, session.as_deref(), space.as_deref(), json && why.is_empty()),
+        Cmd::Pr { action, pr, why, .. } => pr_cmd(&action, &pr, &why.join(" ")),
         Cmd::Validate { pr, check, status, evidence, json } => validate_cmd(&pr, check.as_deref(), status.as_deref(), evidence.as_deref(), json),
         Cmd::MacVoice { action } => {
             let on = if protocol::is_running() {
@@ -1774,6 +1786,22 @@ fn releases_cmd(space: Option<&str>, as_json: bool) -> Result<()> {
     Ok(())
 }
 
+/// `tower pr track <pr> [--session <address>] [--space <space>]`.
+fn track_cmd(pr: &str, session: Option<&str>, space: Option<&str>, as_json: bool) -> Result<()> {
+    let clean = |s: Option<&str>| s.map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+    let r = protocol::send(&Request::TrackPr { pr: pr.trim().to_string(), session: clean(session), space: clean(space), from: peers::caller() })?;
+    if !r.ok {
+        bail!("{}", r.error.unwrap_or_default());
+    }
+    let v = r.state.unwrap_or_default();
+    if as_json || !std::io::stdout().is_terminal() {
+        print_json(&v);
+        return Ok(());
+    }
+    println!("{}: {}", v["pr"].as_str().unwrap_or(pr), v["line"].as_str().unwrap_or("tracked"));
+    Ok(())
+}
+
 /// `tower pr cant-fix <pr> "<why>"`, `tower pr resolve <pr>`.
 fn pr_cmd(action: &str, pr: &str, why: &str) -> Result<()> {
     if action == "resolve" {
@@ -1790,7 +1818,7 @@ fn pr_cmd(action: &str, pr: &str, why: &str) -> Result<()> {
         return Ok(());
     }
     if action != "cant-fix" {
-        bail!("tower pr cant-fix <pr> \"<why you can't resolve its conflicts>\", or tower pr resolve <pr>");
+        bail!("tower pr cant-fix <pr> \"<why you can't resolve its conflicts>\", tower pr resolve <pr>, or tower pr track <pr> --session <address>");
     }
     if why.trim().is_empty() {
         bail!("say why: tower pr cant-fix {pr} \"<why you can't resolve its conflicts>\"");

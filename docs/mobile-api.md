@@ -756,7 +756,10 @@ prefix in the space's own conversation. Which tower a space has is in
 Every PR the tower's sessions open is a chip in the chat (a message of
 `role` `pr`), the same on the Mac and every phone, from when it's found
 (a `github.com/…/pull/N` link in what a session says at the end of a turn,
-or what its `gh pr create` printed) until it's merged or closed. The Mac
+or what its `gh pr create` or a call to GitHub's API that opened it printed;
+an open PR from a branch a session in a space pushed, looked for every
+minute; or `tower pr track <pr> --session <address>`) until it's merged or
+closed. The Mac
 asks GitHub about each open one every 30 s while its checks run or while it
 waits for the user's merge (however old: it is often merged on GitHub), every
 90 s otherwise, and again at once when the queue is looked at (`GET
