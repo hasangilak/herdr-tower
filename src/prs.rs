@@ -148,7 +148,8 @@ pub struct Pr {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub space: Option<String>,
-    /// The session finished its turn on it, or asked the user to merge it.
+    /// The session finished its turn on it, or asked the user to merge it,
+    /// or its reviewer agreed at its head (`agreed_at_head`).
     pub waiting: bool,
     pub found_ms: u64,
     pub checked_ms: u64,
@@ -226,6 +227,16 @@ impl Pr {
 
     pub fn open(&self) -> bool {
         self.state == "open"
+    }
+
+    /// Open, no draft, and its reviewer agreed at its head commit: it waits
+    /// for the user's merge as if its session had finished its turn on it.
+    /// That turn's end may never be seen: a session kept at work by a Stop
+    /// hook, or a turn whose text doesn't link it (11 Dec: one registered by
+    /// `tower validate` mid-turn stayed out of the queue, reviewed, green and
+    /// mergeable, for hours).
+    pub fn agreed_at_head(&self) -> bool {
+        self.open() && !self.draft && self.review.as_ref().is_some_and(|r| r.agreed_at(&self.head_sha))
     }
 
     /// Ready for the user's merge: not a draft, and no review of it still
@@ -907,7 +918,8 @@ impl Prs {
         Prs {
             path,
             gh,
-            inner: Arc::new(Mutex::new(f.prs.into_iter().map(|p| (p.key(), p)).collect())),
+            // One its reviewer agreed to waits for the user's merge (a store from before that rule, too).
+            inner: Arc::new(Mutex::new(f.prs.into_iter().map(|p| (p.key(), waits_once_agreed(p))).collect())),
             version: Arc::default(),
             on_change: Arc::default(),
             on_merged: Arc::default(),
@@ -1157,6 +1169,10 @@ impl Prs {
             if !own && let Some(old) = all.get(&pr.key()) {
                 keep_own(&mut pr, old);
             }
+            if !pr.waiting && pr.agreed_at_head() {
+                eprintln!("[prs] {}: its reviewer agreed at its head: it waits for the user's merge", pr.key());
+            }
+            pr = waits_once_agreed(pr);
             all.insert(pr.key(), pr.clone());
             self.save(&all);
         }
@@ -1501,6 +1517,14 @@ fn planned_onto(pr: &mut Pr, planned: Option<String>, validation: Option<crate::
     let mut score = pr.score.clone().unwrap_or_default();
     score.planned = planned;
     pr.score = Some(score);
+}
+
+/// `pr`, waiting for the user's merge once its reviewer agreed at its head
+/// (`Pr::agreed_at_head`): its merge card follows the agreement, whether or
+/// not its session's turn's end on it was seen.
+fn waits_once_agreed(mut pr: Pr) -> Pr {
+    pr.waiting |= pr.agreed_at_head();
+    pr
 }
 
 /// The tower's own fields of `old` onto `pr` (a look at GitHub knows none of them).
