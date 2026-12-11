@@ -369,6 +369,84 @@ mod tests {
     }
 
     #[test]
+    fn a_review_agreed_at_its_head_brings_up_its_merge_card_though_its_sessions_turn_never_ended() {
+        // 11 Dec: its session named it mid-turn (`tower validate`), and a Stop hook kept that turn
+        // from ending. Reviewed, green and mergeable, it had no merge card for hours.
+        let gh = fake_gh("auto-agreed-card");
+        serve(&gh, 71, "dev", &["src/Cart.tsx"], "h1");
+        let prs = Prs::at(gh.with_file_name("prs-71.json"), gh.clone());
+        let gh2 = gh.clone();
+        prs.on_score(Box::new(move |pr| {
+            // No plan predicted it, and nothing outside depends on it: low risk.
+            let (files, sha) = crate::prs::fetch_files(&gh2, &pr.repo, pr.number).unwrap();
+            let s = prscore::combine(None, &prscore::real_score(&pr.title, &files), &sha);
+            prscore::Scored { score: Some(s), validation: None, impact: Some(crate::impact::Impact { sha, ..Default::default() }) }
+        }));
+        // The daemon's merge cards: synced at each change of the store, auto-merge on.
+        let book = Arc::new(std::sync::Mutex::new(crate::decisions::Book::default()));
+        let (b2, all) = (book.clone(), prs.clone());
+        prs.on_change(Box::new(move |_, _| {
+            b2.lock().unwrap().sync_merges(&prscore::for_the_user(&all.list(), true), 1);
+        }));
+        let cards = || -> Vec<String> { book.lock().unwrap().open.iter().filter(|d| d.kind == crate::decisions::Kind::Merge).flat_map(|d| d.prs.iter().map(|p| p.key.clone())).collect() };
+        let brief = |status: &str, sha: &str| Some(crate::reviews::Brief { status: status.into(), reviewer: "t9".into(), sha: sha.into(), ..Default::default() });
+        // Named mid-turn: the tower's, its checks reported, one of them only after the merge.
+        prs.found(&[("o/app".into(), 71)], "t7", "api", Some("shop"), false);
+        let k = "o/app#71";
+        for c in ["Specs", "Types and lint"] {
+            prs.report_check(k, c, "passed", "6522 passed", "t7").unwrap();
+        }
+        prs.report_check(k, "Live on dev after the user's merge", "not_run", "waits for the merge and a dev deploy", "t7").unwrap();
+        prs.set_review(k, brief("reviewing", ""));
+        assert!(!prs.get(k).unwrap().waiting);
+        assert!(cards().is_empty(), "under review: nobody's yet");
+        // Its reviewer agrees at its head; its session's turn still hasn't ended.
+        prs.set_review(k, brief("agreed", "h1"));
+        let pr = prs.get(k).unwrap();
+        assert!(pr.waiting, "it waits for the user's merge");
+        assert!(matches!(prscore::auto_path(&pr, true), Path::Yours(w) if w.contains("didn't all pass")), "{:?}", prscore::auto_path(&pr, true));
+        let m = AutoMerger::new(prs.clone(), || true);
+        assert!(m.tick().is_empty(), "a check not run: never the tower's merge");
+        assert_eq!(cards(), [k], "its merge card, at once");
+        // Its session's turn ends on it after all: the same card.
+        prs.found(&[("o/app".into(), 71)], "t7", "api", Some("shop"), true);
+        assert_eq!(cards(), [k]);
+        // A push past the agreement: out of the queue until its reviewer agrees again.
+        serve(&gh, 71, "dev", &["src/Cart.tsx"], "h2");
+        prs.poll(k);
+        assert!(cards().is_empty(), "the agreement is on an older commit");
+        prs.set_review(k, brief("agreed", "h2"));
+        // (Read again at its new head by the tower's next look, as for any push.)
+        assert_eq!(prscore::auto_path(&prs.get(k).unwrap(), true), Path::Waits("its dependents checked at its head commit".into()));
+        assert!(m.tick().is_empty());
+        assert_eq!(cards(), [k]);
+
+        // An agreement on an older commit than the one the tower knows: not yet.
+        serve(&gh, 72, "dev", &["src/Cart.tsx"], "n2");
+        prs.found(&[("o/app".into(), 72)], "t7", "api", Some("shop"), false);
+        prs.set_review("o/app#72", brief("agreed", "n1"));
+        assert!(!prs.get("o/app#72").unwrap().waiting);
+        assert_eq!(cards(), [k]);
+        // A draft waits for nobody.
+        let mut draft = prs.get("o/app#72").unwrap();
+        (draft.draft, draft.review) = (true, brief("agreed", "n2"));
+        assert!(!draft.agreed_at_head());
+
+        // A store from before this rule: agreed at its head, never waiting. Read again, it waits,
+        // and the first sync (as the daemon's start makes) brings its card; auto-merge off too.
+        let mut stuck = prs.get("o/app#72").unwrap();
+        (stuck.review, stuck.waiting) = (brief("agreed", "n2"), false);
+        let path = gh.with_file_name("prs-before.json");
+        std::fs::write(&path, json!({ "prs": [stuck] }).to_string()).unwrap();
+        let again = Prs::at(path, gh.clone());
+        assert!(again.get("o/app#72").unwrap().waiting);
+        let mut b = crate::decisions::Book::default();
+        let fresh = b.sync_merges(&prscore::for_the_user(&again.list(), false), 1).fresh;
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(b.find(&fresh[0]).unwrap().prs[0].key, "o/app#72");
+    }
+
+    #[test]
     fn a_pr_whose_planned_checks_did_not_all_pass_never_merges_by_itself_and_its_card_says_which() {
         let gh = fake_gh("auto-checks");
         serve(&gh, 41, "dev", &["src/Cart.tsx"], "v1");
