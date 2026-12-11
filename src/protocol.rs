@@ -209,6 +209,18 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         by: String,
     },
+    /// A PR the tower didn't see opened (`tower pr track <pr> --session
+    /// <address>`): that session's (the caller's when none is given), in
+    /// `space` (else the session's), as one found at its turn's end.
+    TrackPr {
+        pr: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        space: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+    },
     /// A PR's session can't resolve its conflicts with its base (`tower pr
     /// cant-fix <pr> "<why>"`): it goes to the user, once (`crate::fixes`).
     CantFix {
@@ -507,6 +519,8 @@ fn wait_for(req: &Request) -> Duration {
         Request::Validate { .. } | Request::Impact { .. } | Request::CantFix { .. } => Duration::from_secs(30),
         // A session may be started for it (`tower start` takes a while).
         Request::ResolvePr { .. } => Duration::from_secs(200),
+        // GitHub asked, its files read and who depends on it searched.
+        Request::TrackPr { .. } => Duration::from_secs(300),
         Request::Youtrack { .. } => Duration::from_secs(180),
         _ => Duration::from_secs(10),
     }
