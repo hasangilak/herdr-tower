@@ -306,11 +306,12 @@ pub fn block_kind(t: &Value) -> BlockKind {
 /// The agent status word a terminal reports (`idle`, `working`, `blocked`,
 /// `done`, `error`), or None for a plain program.
 ///
-/// A Claude Code session whose turn is over but that left a background
-/// shell running stays `working` in Herdr for as long as the shell runs (a
-/// dev server: for hours), its status line saying "1 shell still running".
-/// That is a finished turn at its prompt: `done`, so its turn's end is
-/// looked at, its PRs found, and what waits in the queue goes in.
+/// A Claude Code session whose turn is over but that left background work
+/// running (a shell, a monitor, a subagent) stays `working` in Herdr for as
+/// long as it runs (a dev server: for hours), its status line saying "1
+/// shell still running", or "1 shell, 1 monitor still running". That is a
+/// finished turn at its prompt: `done`, so its turn's end is looked at, its
+/// PRs found, and what waits in the queue goes in.
 pub fn status_word(t: &Value) -> Option<String> {
     match &t["status"] {
         Value::String(s) => Some(s.clone()),
@@ -325,14 +326,22 @@ pub fn status_word(t: &Value) -> Option<String> {
 
 /// Claude Code's line for a turn that is over with background work left
 /// ("1 shell still running", "2 shells still running", "1 background task
-/// still running"): nothing of the turn itself is working.
+/// still running", "1 shell, 1 monitor still running"): a count and a kind
+/// of background work for each, and nothing of the turn itself working.
 pub fn background_only(msg: &str) -> bool {
     let low = msg.trim().trim_end_matches('.').to_lowercase();
     let Some(rest) = low.strip_suffix(" still running") else { return false };
-    let mut words = rest.split_whitespace();
-    let count = words.next().is_some_and(|n| n.parse::<u32>().is_ok_and(|n| n > 0));
-    let what: Vec<&str> = words.collect();
-    count && matches!(what.as_slice(), ["shell" | "shells"] | ["background", "task" | "tasks" | "shell" | "shells"] | ["task" | "tasks"])
+    rest.split(',').flat_map(|part| part.split(" and ")).all(|part| {
+        let mut words = part.split_whitespace();
+        let count = words.next().is_some_and(|n| n.parse::<u32>().is_ok_and(|n| n > 0));
+        let what: Vec<&str> = words.collect();
+        let kind = |w: &str| matches!(w, "shell" | "shells" | "task" | "tasks" | "monitor" | "monitors" | "agent" | "agents" | "subagent" | "subagents");
+        count && match what.as_slice() {
+            [w] => kind(w),
+            ["background" | "local", w] => kind(w),
+            _ => false,
+        }
+    })
 }
 
 /// The program that reported the status (`claude-code`, `codex`, ...).
@@ -428,9 +437,17 @@ mod tests {
         assert_eq!(status(&t("working", "1 shell still running")), SessionStatus::Done);
         assert_eq!(status(&t("working", "2 shells still running")), SessionStatus::Done);
         assert_eq!(status(&t("working", "1 background task still running")), SessionStatus::Done);
+        // Several kinds at once: a turn that ended with a background shell and a monitor (a
+        // session's turn over at its prompt, 11 Dec), and with subagents left.
+        assert_eq!(status(&t("working", "1 shell, 1 monitor still running")), SessionStatus::Done);
+        assert_eq!(status(&t("working", "2 shells, 1 agent still running")), SessionStatus::Done);
+        assert_eq!(status(&t("working", "2 background agents still running")), SessionStatus::Done);
         // At work: its own activity line.
         assert_eq!(status(&t("working", "Running m=$(gh pr view 963 --json mergedAt -q…")), SessionStatus::Working);
         assert_eq!(status(&t("working", "Checks are still running")), SessionStatus::Working);
+        assert_eq!(status(&t("working", "1 shell, the build still running")), SessionStatus::Working);
+        assert_eq!(status(&t("working", "0 shells still running")), SessionStatus::Working);
+        assert_eq!(status(&t("working", ", still running")), SessionStatus::Working);
         assert_eq!(status(&t("working", "")), SessionStatus::Working);
         // Only a working one: blocked on a dialog stays blocked.
         assert_eq!(status(&t("blocked", "1 shell still running")), SessionStatus::Blocked);
