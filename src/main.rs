@@ -457,7 +457,8 @@ enum Cmd {
     /// `tower pr track <pr> [--session <address>] [--space <space>]`: a PR the tower didn't see
     /// opened (opened through GitHub's API or a web page) becomes that session's (yours when
     /// none is given), in its space: its chip, its review, its release line, and once reviewed
-    /// its merge card. A PR is its key (owner/repo#12), its link, or #12 (in the session's repo).
+    /// its merge card (one merged already: its release line only). A PR is its key
+    /// (owner/repo#12), its link, or #12 (in the session's repo).
     Pr {
         /// cant-fix, resolve or track.
         action: String,
