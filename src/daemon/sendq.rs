@@ -35,9 +35,15 @@
 //! A Claude Code session that has been working longer than `[queue]
 //! busy_deliver_minutes` (background agents keep one "working" for hours)
 //! gets such a message typed in anyway, one at a time: Claude Code keeps
-//! what is typed while it works and sends it as its next message when its
-//! turn ends (`hc send` pastes and presses Enter, nothing that interrupts).
-//! The user's and the brains' instructions always wait for the turn to end.
+//! what is typed while it works and reads it at its next step, or as its
+//! next message when its turn ends (`hc send` pastes and presses Enter,
+//! nothing that interrupts). The user's and the brains' instructions always
+//! wait for the turn to end. What waits behind such a message goes once the
+//! session is free again after it: Herdr's turn count moved past the turn
+//! it was typed into, or its hooks said its turn stopped after it was typed
+//! (read at its next step, it is no turn of its own; and a turn that ends
+//! with background work running, a shell, a monitor, a subagent, is no turn
+//! in Herdr's count either until that work ends).
 //!
 //! A Claude Code or Codex session in `error` (its turn ended on an API
 //! error) sits at its prompt: it takes an instruction as idle or done would.
@@ -360,7 +366,8 @@ pub struct Delivered {
     /// ended on.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub busy: bool,
-    /// When its session was first seen free after the turn it was typed into.
+    /// When its session was first seen free after the turn it was typed into
+    /// (Herdr's count moved past it, or its hooks said its turn stopped since).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub free_ms: Option<u64>,
 }
@@ -741,8 +748,13 @@ impl Book {
 fn follow_one(d: &mut Delivered, s: &Session, now: u64) -> bool {
     let moved = matches!((s.turn, d.turn_before), (Some(n), Some(before)) if n > before);
     let mut changed = moved && d.take();
-    // Typed in while it worked: the turn under way is over, and it is free.
-    if d.busy && !moved && d.free_ms.is_none() && s.ready() && matches!((s.turn, d.turn_before), (Some(n), Some(b)) if n >= b) {
+    // Typed in while it worked: the turn under way is over, and it is free. Herdr's count says so
+    // when that turn ended as one; the hooks when they said its turn stopped after it was typed
+    // (Claude Code read it at its next step, a turn of no count of its own; or that turn ended with
+    // background work running, which Herdr counts as no turn until it ends: 11 Dec, a session took
+    // nothing for hours, at its prompt, behind one such message).
+    let over = matches!((s.turn, d.turn_before), (Some(n), Some(b)) if n >= b) || s.stopped_ms.is_some_and(|t| t > d.at_ms);
+    if d.busy && !moved && d.free_ms.is_none() && s.ready() && over {
         d.free_ms = Some(now);
         changed = true;
     }
@@ -1976,6 +1988,10 @@ pub struct Session {
     pub status_ms: Option<u64>,
     /// It is a brain (the main one, a space's own).
     pub brain: bool,
+    /// When its hooks last said its turn stopped, after its last prompt
+    /// (`sessions::registry`). None while a turn runs, or when nothing says
+    /// (Codex hooks aside, a session on another machine).
+    pub stopped_ms: Option<u64>,
 }
 
 impl Session {
@@ -2183,7 +2199,14 @@ fn session_of(t: &Value, asked: &str) -> Session {
         app: hc::agent_app(t),
         status_ms: t["status_ms"].as_u64(),
         brain: crate::brain::brain_of(t).is_some(),
+        stopped_ms: stopped_at(t["address"].as_str().unwrap_or(asked)),
     }
+}
+
+/// When the hooks of the session at `address` last said its turn stopped,
+/// after its last prompt (None: a turn runs, or they never said).
+fn stopped_at(address: &str) -> Option<u64> {
+    super::sessions::registry().get(address).filter(|h| h.state == SessionStatus::Done && h.event_ms > 0 && h.event_ms >= h.prompt_ms).map(|h| h.event_ms)
 }
 
 /// One line per instruction waiting, for `tower queue list`.
@@ -2237,6 +2260,8 @@ mod tests {
         checks: Mutex<Vec<Check>>,
         /// Sessions on a folder-trust question, and how each was answered.
         trust: Mutex<BTreeMap<String, Option<bool>>>,
+        /// When each session's hooks last said its turn stopped (`Session::stopped_ms`).
+        stops: Mutex<BTreeMap<String, u64>>,
     }
     /// A tower that tells everything, as it always did: what these tests
     /// were written for. The quiet levels are set by the tests about them.
@@ -2263,7 +2288,15 @@ mod tests {
                 busy_sent: Default::default(),
                 checks: Default::default(),
                 trust: Default::default(),
+                stops: Default::default(),
             }
+        }
+        /// `s`'s hooks say its turn stopped at `at` (none: a turn of it runs).
+        fn stopped(&self, s: &str, at: Option<u64>) {
+            match at {
+                Some(t) => self.stops.lock().unwrap().insert(s.into(), t),
+                None => self.stops.lock().unwrap().remove(s),
+            };
         }
         /// `s` runs `app` (`claude-code`, `codex`), its status set at `since_ms`.
         fn runs(&self, s: &str, app: &str, since_ms: u64) {
@@ -2322,6 +2355,7 @@ mod tests {
                     app: self.apps.lock().unwrap().get(session).cloned(),
                     status_ms: self.since.lock().unwrap().get(session).copied(),
                     brain: false,
+                    stopped_ms: self.stops.lock().unwrap().get(session).copied(),
                 }),
                 None => Look::Gone,
             }
@@ -3353,6 +3387,73 @@ mod tests {
         q.tick(&h);
         assert_eq!(h.notes().iter().filter(|n| n.contains("t7") && n.contains("is error")).count(), 1);
         assert!(!h.sent().contains(&"rerun it".to_string()));
+    }
+
+    /// 11 Dec: a Claude Code session took nothing in for hours, eleven
+    /// instructions waiting, though it sat at its prompt again and again. A
+    /// message from another session had been typed in while it worked;
+    /// Claude Code read it at its next step (no turn of its own), and its
+    /// turns ended with a background shell running, which Herdr counts as no
+    /// turn ("working", "1 shell still running": done for the tower). So
+    /// Herdr's count never passed the turn it was typed into, and all behind
+    /// it waited. Its hooks said its turn stopped after it was typed: free
+    /// after it then, and what waits goes in, one per turn.
+    #[test]
+    fn what_waits_behind_a_message_typed_in_while_it_worked_goes_in_once_its_turn_stops_with_a_background_shell_running() {
+        let (q, _d) = queue();
+        let h = Fake::at(crate::tell::Level::Decisions);
+        let now = crate::history::now_ms();
+        h.set("t2", "working");
+        h.runs("t2", "claude-code", now - 11 * 60_000);
+        h.sessions.lock().unwrap().get_mut("t2").unwrap().2 = Some(108);
+        // Working for long: another session's message is typed in, to be read when the turn under way ends.
+        let (Added::Sent { id: typed }, ..) = q.add_with(&h, "t2", "the check passed on dev", &[], Some(&orb())).unwrap() else { panic!("typed in while it works") };
+        let at = {
+            let b = q.lock();
+            let d = b.delivered.iter().find(|d| d.id == typed).unwrap();
+            assert_eq!((d.busy, d.turn_before), (true, Some(109)));
+            d.at_ms
+        };
+        // The user's instructions wait for its turn's end.
+        let (Added::Queued { .. }, ..) = q.add_with(&h, "t2", "fix the login", &[], None).unwrap() else { panic!("waits") };
+        let (Added::Queued { .. }, ..) = q.add_with(&h, "t2", "then the signup", &[], None).unwrap() else { panic!("waits") };
+        // It read the message at its next step, and its turn ended with a background shell running:
+        // done for the tower, and Herdr's count stays where it was.
+        let herdr = serde_json::json!({"address": "t2", "state": "live", "status": {"app": "claude-code", "state": "working", "msg": "1 shell still running"}, "turn": 108});
+        assert_eq!(hc::status(&herdr), SessionStatus::Done);
+        h.set("t2", "done");
+        // A stop its hooks said before the message went in is none after it.
+        h.stopped("t2", Some(at - 1));
+        for _ in 0..3 {
+            q.tick(&h);
+        }
+        assert_eq!(h.sent().len(), 1, "nothing behind it yet: {:?}", h.sent());
+        assert!(q.lock().delivered.iter().find(|d| d.id == typed).unwrap().free_ms.is_none());
+        // Its hooks say its turn stopped after it was typed: free after it, and once it has been so a
+        // while with no turn of its own (it went into the turn it was typed into), the next goes in.
+        h.stopped("t2", Some(at + 1_000));
+        q.tick(&h);
+        assert_eq!(h.sent().len(), 1, "a moment free: it may be starting on the message");
+        // (Its clock a while on: typed in, and free since, both that much earlier.)
+        for d in q.lock().delivered.iter_mut().filter(|d| d.id == typed) {
+            d.free_ms = d.free_ms.map(|f| f - TAKE_MS - 1);
+            d.at_ms -= TAKE_MS + 1;
+        }
+        q.tick(&h);
+        assert_eq!(h.sent().last().map(String::as_str), Some("fix the login"));
+        assert!(q.lock().delivered.iter().find(|d| d.id == typed).unwrap().finished);
+        // It takes that one (Herdr counts it), works, stops: the next.
+        h.stopped("t2", None);
+        h.set("t2", "working");
+        h.turn("t2");
+        settle(&q);
+        q.tick(&h);
+        assert_eq!(h.sent().len(), 2);
+        h.set("t2", "done");
+        h.stopped("t2", Some(crate::history::now_ms()));
+        q.tick(&h);
+        assert_eq!(h.sent().last().map(String::as_str), Some("then the signup"));
+        assert!(q.items().is_empty());
     }
 
     /// A Claude Code session that has worked longer than `busy_deliver_minutes`
