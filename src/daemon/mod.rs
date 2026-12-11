@@ -808,6 +808,7 @@ fn track_request(
     let whose = format!("{} ({session})'s, in {space}", if p.name.is_empty() { session } else { &p.name });
     let mut line = match how {
         "tracked" => format!("tracked as {whose}"),
+        "recorded" => format!("merged already, so kept as {whose} for its release track only"),
         "moved" => format!("moved: now {whose}"),
         _ => format!("tracked already as {whose}"),
     };
@@ -815,6 +816,7 @@ fn track_request(
         Some((status, reviewer, _)) if status == "reviewing" && reviewer.is_empty() => "; its reviewer is opening".to_string(),
         Some((status, reviewer, _)) if !reviewer.is_empty() => format!("; its review: {status} ({reviewer})"),
         Some((status, _, _)) => format!("; its review: {status}"),
+        None if !p.open() => format!("; no review: it is {}", p.state),
         None => "; no review (its space has review off)".to_string(),
     });
     line.push_str(if p.waiting { "; its merge card follows once it is reviewed" } else { "" });
@@ -1076,8 +1078,8 @@ impl Daemon {
             }
             Request::TrackPr { pr, session, space, from } => {
                 let r = track_request(&self.prs, &pr, session.as_deref(), space.as_deref(), from.as_deref(), &crate::hc::get, &|p| {
-                    // Its review, when it has none yet (one tracked new got its own as it was stored).
-                    if self.reviews.get(&p.key()).is_none() {
+                    // Its review, when it is open and has none yet (one tracked new got its own as it was stored).
+                    if p.open() && self.reviews.get(&p.key()).is_none() {
                         self.reviews.pr_changed("open", p);
                     }
                     self.reviews.get(&p.key()).map(|r| (r.status.word().to_string(), r.reviewer.clone(), r.line.clone()))

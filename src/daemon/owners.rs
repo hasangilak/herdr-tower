@@ -315,6 +315,12 @@ mod tests {
         assert!(e.contains("--session"), "{e}");
         let e = super::super::track_request(&prs, "o/app#41", Some("t99"), None, None, &terminal, &opening).unwrap_err().to_string();
         assert!(e.contains("no session t99"), "{e}");
+        // One its session merged before the tower saw it: on the release track, no review.
+        serve(&gh, 47, "feat/old", "MERGED");
+        let v = super::super::track_request(&prs, "o/app#47", Some("t3"), None, None, &terminal, &|_| None).unwrap();
+        let line = v["line"].as_str().unwrap();
+        assert_eq!(v["how"].as_str(), Some("recorded"));
+        assert!(line.contains("release track only") && line.contains("no review: it is merged") && !line.contains("merge card"), "{line}");
     }
 
     /// What a real transcript opened and pushed, read as the daemon reads it (read only):

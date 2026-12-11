@@ -1742,29 +1742,38 @@ impl Prs {
     /// its turn had ended on it (so its merge card follows its review),
     /// with nothing said to the session (its checks aren't taken as
     /// unreported: it may still be at work on them). One the tower doesn't
-    /// know is asked of GitHub now, and must be open; one it knows as
-    /// another's (or in another space) is moved. The PR, and what was done:
-    /// `tracked`, `moved` or `already`.
+    /// know is asked of GitHub now; one it knows as another's (or in another
+    /// space) is moved. One merged already is kept for its space's release
+    /// track only: no chip, no review, no merge card, never looked at again,
+    /// nobody told it merged. The PR, and what was done: `tracked`,
+    /// `recorded` (merged), `moved` or `already`.
     pub fn track(&self, repo: &str, n: u64, session: &str, name: &str, space: Option<&str>) -> Result<(Pr, &'static str)> {
         let k = key(repo, n);
         let how = match self.get(&k) {
-            Some(pr) if !pr.open() => bail!("{k} is {} already: the tower follows only an open PR's way to its merge", if pr.state.is_empty() { "closed" } else { &pr.state }),
+            Some(pr) if !pr.open() && pr.state != "merged" => bail!("{k} is {}: only an open or merged PR is tracked", if pr.state.is_empty() { "closed" } else { &pr.state }),
             Some(pr) if pr.session == session && (space.is_none() || pr.space.as_deref() == space) => "already",
             Some(pr) => {
                 let o = Claimant { address: session.into(), name: if name.is_empty() { pr.name.clone() } else { name.into() }, space: space.map(String::from).or(pr.space.clone()), ..Default::default() };
                 self.own(pr, &o);
                 "moved"
             }
+            None if !self.found(&[(repo.to_string(), n)], session, name, space, false).is_empty() => "tracked",
             None => {
-                if self.found(&[(repo.to_string(), n)], session, name, space, false).is_empty() {
-                    let v = fetch(&self.gh, repo, n).with_context(|| format!("GitHub can't say what {k} is"))?;
-                    bail!("{k} is {}: only an open PR is tracked", v["state"].as_str().unwrap_or("not open").to_lowercase());
+                let v = fetch(&self.gh, repo, n).with_context(|| format!("GitHub can't say what {k} is"))?;
+                let state = v["state"].as_str().unwrap_or("").to_lowercase();
+                if state != "merged" {
+                    bail!("{k} is {}: only an open or merged PR is tracked", if state.is_empty() { "not a PR GitHub knows" } else { &state });
                 }
-                "tracked"
+                let now = crate::history::now_ms();
+                let mut pr = Pr { repo: repo.into(), number: n, session: session.into(), name: name.into(), space: space.map(String::from), found_ms: now, checked_ms: now, ..Default::default() };
+                apply_gh(&mut pr, &v);
+                (pr.closed_ms, pr.merged_by, pr.settled) = (pr.merged_ms.or(Some(now)), Some("github".into()), true);
+                self.store(pr, "update", true);
+                "recorded"
             }
         };
         let mut pr = self.get(&k).context("it went from the store")?;
-        if !pr.waiting {
+        if pr.open() && !pr.waiting {
             pr.waiting = true;
             self.store(pr.clone(), "update", true);
         }
@@ -2574,9 +2583,14 @@ remote:   https://github.com/acme/shop/pull/new/feat/titles", "2026-12-11T10:55:
         assert_eq!(prs.track("o/app", 41, "t3", "api", Some("ctx")).unwrap().1, "already");
         let (pr, how) = prs.track("o/app", 41, "t9", "web", Some("other")).unwrap();
         assert_eq!((how, pr.session.as_str(), pr.space.as_deref(), pr.waiting), ("moved", "t9", Some("other"), true));
-        let e = prs.track("o/app", 43, "t3", "api", Some("ctx")).unwrap_err().to_string();
-        assert!(e.contains("merged"), "{e}");
-        assert!(prs.get("o/app#43").is_none());
+        // Merged already (its session merged it before the tower saw it): on its space's release track only.
+        let (pr, how) = prs.track("o/app", 43, "t3", "api", Some("ctx")).unwrap();
+        assert_eq!((how, pr.state.as_str(), pr.space.as_deref(), pr.waiting, pr.settled), ("recorded", "merged", Some("ctx"), false, true));
+        assert_eq!(ops.lock().unwrap().last().unwrap(), "update o/app#43 t3", "not stored as found: no review begins");
+        assert_eq!(next_check(&pr), None, "never looked at again");
+        serve(&gh, 44, "CLOSED", passing(), "ddd");
+        let e = prs.track("o/app", 44, "t3", "api", Some("ctx")).unwrap_err().to_string();
+        assert!(e.contains("closed") && prs.get("o/app#44").is_none(), "{e}");
         // Found while its session's turn went on: that turn's end is on it, once.
         prs.opened_mid_turn("t3", &[("o/app".into(), 41)]);
         assert_eq!(prs.take_mid_turn("t3"), [("o/app".to_string(), 41)]);
