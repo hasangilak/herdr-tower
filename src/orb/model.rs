@@ -193,7 +193,18 @@ pub struct Decision {
     pub sessions: Vec<SessionRef>,
     /// How many sessions can't go on until it is answered.
     pub waiting: usize,
+    /// What is asked, in a line short enough for a headline.
     pub title: String,
+    /// The whole of it, as it was asked (`headline`).
+    #[serde(deserialize_with = "or_default")]
+    pub title_full: String,
+    /// What it is about in a sentence or two (`crate::gist`): shown whole.
+    /// "" for a command or a plan, which `detail` shows as it is.
+    #[serde(deserialize_with = "or_default")]
+    pub summary: String,
+    /// All there is to read, when the card shows less of it.
+    #[serde(deserialize_with = "or_default")]
+    pub full: String,
     /// What it is about, to read before deciding (the command, the plan, the
     /// message that asks; `tower raise --detail`), "" when it has none.
     #[serde(deserialize_with = "or_default")]
@@ -324,6 +335,18 @@ impl Decision {
         }
     }
 
+    /// The question as the card's headline: never one cut short ("…"), which is shown whole.
+    pub fn headline(&self) -> &str {
+        if self.title.ends_with('…') && !self.title_full.is_empty() { &self.title_full } else { &self.title }
+    }
+
+    /// What the card doesn't show but has: the question as it was asked
+    /// (when the headline is shorter), and the whole text.
+    pub fn unshown(&self) -> Option<(&str, &str)> {
+        let asked = if self.title_full.is_empty() || self.title_full == self.headline() { "" } else { self.title_full.as_str() };
+        (!asked.is_empty() || !self.full.is_empty()).then_some((asked, self.full.as_str()))
+    }
+
     /// The reason in full, when `badge` was too short for it.
     pub fn reason(&self) -> Option<String> {
         let why = self.why.trim();
@@ -448,6 +471,9 @@ pub fn adapt(sets: &[QuestionSet], prs: &BTreeMap<String, Pr>, agents: &Value, s
             space,
             sessions: vec![SessionRef { question_id: Some(set.id.clone()), ..SessionRef::new(&set.session, &set.name) }],
             waiting: 1,
+            summary: if set.kind == "text" { crate::gist::opening(&set.detail, &title, true) } else { String::new() },
+            title_full: title.clone(),
+            full: if set.message.is_empty() { set.detail.clone() } else { set.message.clone() },
             title,
             detail: crate::decisions::detail_of(set),
             why: why_of(&set.kind, set.tabs.len()).into(),
@@ -519,6 +545,9 @@ pub fn adapt(sets: &[QuestionSet], prs: &BTreeMap<String, Pr>, agents: &Value, s
             waiting: sessions.iter().filter(|s| s.waiting).count(),
             sessions,
             title: merge_title(refs.len()),
+            title_full: String::new(),
+            summary: String::new(),
+            full: String::new(),
             detail: String::new(),
             why: "Merge".into(),
             pick: Some(merge_label(&refs, refs.len())),

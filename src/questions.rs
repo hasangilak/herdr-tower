@@ -89,6 +89,10 @@ pub struct QuestionSet {
     pub title: String,
     /// More to read: the command, the plan.
     pub detail: String,
+    /// A message's whole text (kind `text`), when `detail` holds only its
+    /// end: what the card shows when the user asks for all of it.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub message: String,
     /// What a permission prompt asks to use, as Herdr says it in full
     /// (`Update: /path/to/file`, `Bash: touch /tmp/x`; the screen may cut a
     /// long path): empty for the other kinds.
@@ -1812,6 +1816,9 @@ pub fn text_set(session: &str, name: &str, message: &str, context: &str) -> Ques
         ..Default::default()
     };
     q.id = id_of(session, "text", &[], &q.detail, "");
+    if message.trim().chars().count() > q.detail.chars().count() {
+        q.message = crate::gist::end_of(message, crate::decisions::READ);
+    }
     q
 }
 

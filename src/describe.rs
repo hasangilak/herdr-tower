@@ -87,24 +87,56 @@ pub fn about(pr: &Pr) -> About {
     }
 }
 
-/// A description's first paragraph of prose (headings skipped), its markdown marks left out, cut short.
+/// A description's first paragraph of prose (headings skipped), its
+/// markdown marks left out: whole sentences of it, short enough to show whole.
 pub fn opening(body: &str) -> String {
-    // Headings ("## Summary") aren't prose: the paragraph under one is.
-    let para: Vec<String> = body
+    // Headings ("## Summary") aren't prose: the paragraph under one is. Nor is a table.
+    let body = shown(body);
+    let lines = body
         .lines()
         .filter(|l| !l.trim_start().starts_with('#'))
-        .map(plain)
-        .skip_while(|l| l.is_empty())
-        .take_while(|l| !l.is_empty())
-        .collect();
-    clip(&para.join(" "), 220)
+        .map(|l| if l.trim_start().starts_with('|') { (false, String::new()) } else { (listed(l), plain(l)) })
+        .skip_while(|(_, l)| l.is_empty())
+        .take_while(|(_, l)| !l.is_empty());
+    let mut para = String::new();
+    for (item, line) in lines {
+        // A list's items are sentences of their own.
+        if item && para.ends_with(|c: char| c.is_alphanumeric() || c == ')' || c == '"') {
+            para.push('.');
+        }
+        if !para.is_empty() {
+            para.push(' ');
+        }
+        para.push_str(&line);
+    }
+    crate::gist::cut_at_sentence(&para, 220)
+}
+
+/// A description as GitHub shows it: its hidden comments (`<!-- … -->`) left out.
+pub fn shown(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut rest = body;
+    while let Some(i) = rest.find("<!--") {
+        out.push_str(&rest[..i]);
+        rest = rest[i..].find("-->").map_or("", |j| &rest[i + j + 3..]);
+    }
+    out.push_str(rest);
+    out
 }
 
 /// A line of markdown as plain words: no heading, list or quote marks, no emphasis or code ticks.
 pub fn plain(line: &str) -> String {
     let t = line.trim().trim_start_matches(['#', '>', ' ']);
     let t = t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")).unwrap_or(t);
+    let t = ["[x] ", "[X] ", "[ ] "].iter().find_map(|b| t.strip_prefix(b)).unwrap_or(t);
     t.replace("**", "").replace('`', "").trim().to_string()
+}
+
+/// A line that is a list's item ("- x", "* x", "1. x", "2) x").
+pub fn listed(line: &str) -> bool {
+    let t = line.trim_start();
+    let digits = t.chars().take_while(|c| c.is_ascii_digit()).count();
+    t.starts_with("- ") || t.starts_with("* ") || ((1..=3).contains(&digits) && (t[digits..].starts_with(". ") || t[digits..].starts_with(") ")))
 }
 
 /// What the model is asked.
@@ -134,8 +166,8 @@ fn parse(out: &str) -> Result<String> {
     if s.is_empty() {
         bail!("the answer has no \"summary\"");
     }
-    // Two sentences are short: one that ran on is cut, never left half a page long.
-    Ok(if s.chars().count() > 320 { format!("{}…", s.chars().take(319).collect::<String>().trim_end()) } else { s })
+    // Two sentences are short: one that ran on ends at a whole sentence, never left half a page long.
+    Ok(crate::gist::cut_at_sentence(&s, 320))
 }
 
 #[cfg(test)]
@@ -144,6 +176,14 @@ mod tests {
 
     fn pr(body: Option<&str>) -> Pr {
         Pr { repo: "eyzhub/eyzflow".into(), number: 839, base: "dev".into(), title: "Support Studio".into(), session: "t13x".into(), body: body.map(String::from), ..Default::default() }
+    }
+
+    #[test]
+    fn an_opening_skips_tables_and_hidden_comments() {
+        let body = "<!-- say what\nchanges -->\n## Before and after\n\n| | a | b |\n|---|---|---|\n| Price | 1 | 2 |\n\nShoppers see **one** price.\n\nMore.";
+        assert_eq!(opening(body), "Shoppers see one price.");
+        assert_eq!(opening("<!-- nothing here"), "");
+        assert_eq!(opening("- [x] Adds the price (14 tests)\n- Opened it in three shops:\n  - one without it"), "Adds the price (14 tests). Opened it in three shops: one without it");
     }
 
     #[test]

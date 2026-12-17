@@ -140,7 +140,8 @@ pub struct Acts {
     chain: HashSet<String>,
     /// Where each PR's merge stands (by the PR's key).
     steps: HashMap<String, prchip::Step>,
-    /// The PRs whose full description is open on their merge card (by key).
+    /// What is open to read whole on a card: a PR's description (by the PR's
+    /// key), a question's message or a command (`text:<decision id>`).
     bodies: HashSet<String>,
     /// PRs whose "Resolve conflicts" is on its way to the daemon (by key).
     resolving: HashSet<String>,
@@ -159,7 +160,12 @@ impl Acts {
     /// starts with that PR's merge step taken (as "Checks fail: continue…"
     /// or the card's Merge would), for looking at a card in that step, and
     /// at what it does when the PR changes, without the pointer.
+    /// `HERDER_TOWER_ORB_OPEN=<key>[,<key>]` starts with those texts open
+    /// to read whole (`bodies`: a PR's key, `text:<decision id>`).
     pub fn step_from_start(&mut self) {
+        if let Ok(open) = std::env::var("HERDER_TOWER_ORB_OPEN") {
+            self.bodies.extend(open.split(',').map(|k| k.trim().to_string()).filter(|k| !k.is_empty()));
+        }
         let Ok(v) = std::env::var("HERDER_TOWER_ORB_MERGE_STEP") else { return };
         let Some((key, step)) = v.rsplit_once(':') else { return };
         let step = match step {
