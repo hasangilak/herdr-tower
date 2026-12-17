@@ -311,7 +311,7 @@ the menu check run on what it shows now; if one fails, it escalates instead.
      follows `cd`, variables, loops, functions, `bash -c`, `xargs`, `find
      -exec`, and reads the project's own scripts it runs. It says no to
      anything that removes a file (its own temporary ones too), writes over
-     one of the project's, moves files out of it or applies a patch, that
+     one of the project's that is there already, moves files out of it or applies a patch, that
      pushes, merges, deploys or opens a PR, reaches another machine or a
      paid service, reads a secret or a `.env`, stops a program, installs,
      runs as root, names production, changes what runs by itself (hooks,
