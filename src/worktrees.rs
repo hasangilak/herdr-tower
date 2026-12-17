@@ -239,6 +239,43 @@ fn remote_for(repo: &Path, slug: &str) -> Option<String> {
     })
 }
 
+/// How deep under a root a clone is looked for (`clones_of`).
+const CLONE_DEPTH: usize = 4;
+
+/// The clones of the GitHub repo `slug` (`owner/name`) under `roots`, the
+/// best to check out `sha` from first: one that has that commit, then one
+/// whose `origin` it is, then by path. Known by their remotes, never by
+/// their folder's name (a clone may be called anything, and another repo may
+/// have the name). A clone inside another repo's folder counts; a worktree
+/// (its `.git` is a file) is its repo's. It asks git about every clone there
+/// (a second for fifty).
+pub fn clones_of(slug: &str, sha: &str, roots: &[PathBuf]) -> Vec<PathBuf> {
+    fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+        if dir.join(".git").is_dir() {
+            out.push(dir.to_path_buf());
+        }
+        if depth == 0 {
+            return;
+        }
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        // Never through a link: a clone is found where it is.
+        for e in rd.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())) {
+            if !crate::impact::never_holds_repos(&e.file_name().to_string_lossy()) {
+                walk(&e.path(), depth - 1, out);
+            }
+        }
+    }
+    let mut all = vec![];
+    for r in roots {
+        walk(r, CLONE_DEPTH, &mut all);
+    }
+    let mut found: Vec<(bool, bool, PathBuf)> =
+        all.into_iter().filter_map(|p| remote_for(&p, slug).map(|name| (!has_commit(&p, sha), name != "origin", p))).collect();
+    found.sort();
+    found.dedup();
+    found.into_iter().map(|(_, _, p)| p).collect()
+}
+
 /// The commit a reviewer's checkout is made at: the PR's head commit when
 /// the repo has it (a session's worktree pushed it from here), else
 /// fetched from the remote that is the PR's repo (its `pull/<n>/head`, then
@@ -268,6 +305,18 @@ pub fn pr_commit(repo: &Path, slug: &str, number: u64, head: &str, sha: &str) ->
         }
     }
     bail!("couldn't fetch PR #{number} from {remote}")
+}
+
+/// Brings `repo`'s `<remote>/<base>` up to GitHub's, so the diff against it
+/// is the PR's own: a clone no session works in is as old as its last fetch,
+/// and everything merged since then would show as the PR's changes. Only
+/// that remote branch moves; best effort.
+pub fn fetch_base(repo: &Path, slug: &str, base: &str) {
+    if let Some(remote) = remote_for(repo, slug).filter(|_| !base.is_empty())
+        && !git(repo, &["fetch", "--quiet", &remote, base]).is_ok_and(|o| o.code == 0)
+    {
+        eprintln!("[worktrees] couldn't fetch {base} from {remote} in {}", repo.display());
+    }
 }
 
 /// A worktree of `repo` at `path`, detached at `rev` (no branch: nothing
@@ -1160,6 +1209,43 @@ pub(crate) mod tests {
         assert!(matches!(remove(&made.place), Removal::Kept(_)) && wt.join("notes.txt").exists());
         std::fs::remove_file(wt.join("notes.txt")).unwrap();
         assert_eq!(remove(&made.place), Removal::Removed);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A repo's clones, found by their remotes: two of the three a reviewer
+    /// had no checkout of (17 Dec) were a clone with another folder name
+    /// and one inside another repo's folder.
+    #[test]
+    fn a_repos_clones_are_found_by_their_remotes_wherever_they_are() {
+        let base = temp("clones-of");
+        let clone = |at: &str, name: &str, url: &str| {
+            let d = repo(&base, at);
+            std::fs::write(d.join("which.txt"), at).unwrap();
+            sh(&d, &["add", "."]);
+            sh(&d, &["commit", "-q", "-m", at]);
+            sh(&d, &["remote", "add", name, url]);
+            d
+        };
+        let outer = clone("group/outer", "origin", "https://github.com/o/outer.git");
+        let inner = clone("group/outer/inner", "origin", "git@github.com:O/App.git");
+        let renamed = clone("stuff/site-redesign", "origin", "https://github.com/o/app");
+        let fork = clone("a-fork", "upstream", "https://github.com/o/app.git");
+        // Not it: another repo of that name, one whose name only ends alike, a hidden one, an installed one, one out of the roots.
+        clone("app", "origin", "https://github.com/else/app.git");
+        clone("my-app", "origin", "https://github.com/o/my-app.git");
+        clone(".cache/app", "origin", "https://github.com/o/app.git");
+        clone("group/node_modules/app", "origin", "https://github.com/o/app.git");
+        // Its worktree is the clone's, and a link to it the clone again.
+        sh(&renamed, &["worktree", "add", "-q", "--detach", base.join("wt-app").to_str().unwrap()]);
+        std::os::unix::fs::symlink(&renamed, base.join("linked")).unwrap();
+        let roots = [base.clone()];
+        // `origin` before another remote's name, then by path.
+        assert_eq!(clones_of("o/app", "", &roots), [inner.clone(), renamed.clone(), fork.clone()]);
+        // The one that has the PR's commit before all others.
+        let head = sh(&fork, &["rev-parse", "HEAD"]);
+        assert_eq!(clones_of("O/App", &head, &roots), [fork, inner, renamed]);
+        assert_eq!(clones_of("o/outer", "", &roots), [outer]);
+        assert!(clones_of("o/none", "", &roots).is_empty() && clones_of("o/app", "", &[base.join("nowhere")]).is_empty());
         let _ = std::fs::remove_dir_all(&base);
     }
 
