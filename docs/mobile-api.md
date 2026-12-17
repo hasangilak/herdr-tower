@@ -833,7 +833,8 @@ command or live step, the evidence it produces) and `edge_cases`
 (`[{case, checks: [ids]}]`). A PR a plan predicted carries `validation`:
 `{checks: [{id, what, how, evidence, status: planned | passed | failed |
 not_run, proof, by, at_ms}], edge_cases}` (`proof`: the evidence its
-session gave), on the PR wherever `score` is and in a merge decision's
+session gave; a check of the session's own, on a PR no plan predicted, has
+its name as both `id` and `what`: show it once, not as a number), on the PR wherever `score` is and in a merge decision's
 `prs[]`. Show under each PR's row how many planned checks passed and which
 are missing (amber; rose when one failed), and the plan's checks and edge
 cases under each predicted PR. A PR whose planned checks haven't all
@@ -1233,11 +1234,14 @@ On a `merge` card, offer a text field under its PRs ("Ask for a change to this P
   (no markdown, at most 320 characters): show it whole, never cut. It is
   whole sentences of the text itself until the tower's own summary takes
   their place, in place (a `decisions` event). `""` when there is nothing
-  more than the title, and always for a command or a plan (`permission`):
-  show that as it is, never a retelling of it.
+  more than the title, and for a plan or an edit (`permission`): show that as
+  it is, never a retelling of it. A `permission` that would run a shell
+  command has one a few seconds after it opens, what the command will do, and
+  its `title` is that in one line ("Run the cart tests?"): show those, and
+  the command (`full`, code, not markdown) on request only.
 - `full`: the whole text in markdown (up to 6000 characters), when the card
-  shows less of it: a message behind a `summary`, or a command whose `detail`
-  is cut. Show it on request, under `title_full` when that is longer than the
+  shows less of it: a message or a command behind a `summary`, or a command
+  whose `detail` is cut. Show it on request, under `title_full` when that is longer than the
   title. It is left out of a list's `closed` ones (`GET /v1/decisions/<id>` has
   it). A tower from before this has neither `summary` nor `full`: show
   `detail`.

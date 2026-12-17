@@ -14,9 +14,12 @@
 //!   the text itself (`opening`), its markdown marks left out.
 //! - **The whole text** (`Decision::read`) on request, never cut.
 //!
-//! Only for what is written in prose: a question, and what the tower raises
-//! (`prose`). A permission's command and a plan to approve are shown as they
-//! are: the user approves exactly those words, never a retelling of them.
+//! For what is written in prose: a question, and what the tower raises
+//! (`prose`). And for a shell command a session wants to run
+//! (`Decision::run`): it is code, which says little to who reads the card,
+//! so the card says what it will do (`crate::command`) and has the command
+//! on request. A plan to approve and a file's new text are shown as they
+//! are: the user approves exactly those words.
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
@@ -51,9 +54,10 @@ pub fn prose(d: &Decision) -> bool {
         && !d.key.starts_with(PLAN_KEY)
 }
 
-/// The fingerprint of what a card asks and says (FNV-1a).
+/// The fingerprint of what a card asks and says (FNV-1a). Not of Claude
+/// Code's countdown, which ticks on a prompt shown as it is.
 pub fn hash(d: &Decision) -> u64 {
-    crate::describe::hash(&format!("{}\n{}", d.title.trim(), d.read().trim()))
+    crate::describe::hash(&format!("{}\n{}", d.title.trim(), crate::questions::steady(d.read().trim())))
 }
 
 /// The gist made of the words the card has now.
@@ -61,15 +65,23 @@ pub fn of(d: &Decision) -> Option<&Gist> {
     d.gist.as_ref().filter(|g| g.of == hash(d) && !g.summary.is_empty())
 }
 
-/// It has more to say than a glance takes, and nothing short made of it yet.
+/// It has more to say than a glance takes, and nothing short made of it
+/// yet. A command always has (its own reader may be at it: `reading`).
 pub fn needed(d: &Decision) -> bool {
+    if d.run.is_some() {
+        return !d.reading && of(d).is_none();
+    }
     let long = d.title.trim().chars().count() > TITLE_CHARS || plain(d.read()).chars().count() > SHORT;
     prose(d) && long && of(d).is_none()
 }
 
 /// What the card says under its question, whole: the summary, else whole
-/// sentences of its text. Empty when the text says nothing more, or isn't prose.
+/// sentences of its text. Empty when the text says nothing more, or isn't
+/// prose; a command's, until it is read.
 pub fn summary(d: &Decision) -> String {
+    if d.run.is_some() {
+        return of(d).map(|g| g.summary.clone()).unwrap_or_default();
+    }
     if !prose(d) {
         return String::new();
     }
@@ -80,18 +92,22 @@ pub fn summary(d: &Decision) -> String {
 }
 
 /// The question as the card's headline: the short line made of it, when its
-/// own words are too long for one.
+/// own words are too long for one; a command's always (what it will do).
 pub fn ask(d: &Decision) -> Option<String> {
-    if d.title.trim().chars().count() <= TITLE_CHARS {
+    if d.run.is_none() && d.title.trim().chars().count() <= TITLE_CHARS {
         return None;
     }
     of(d).map(|g| g.ask.trim()).filter(|a| !a.is_empty() && a.chars().count() <= TITLE_CHARS).map(String::from)
 }
 
 /// The text to read whole, on request: empty when the card shows all of it
-/// already (a permission's: when `detail` holds all of it).
+/// already (a permission's: when `detail` holds all of it). A command's,
+/// once the card says what it does instead.
 pub fn more(d: &Decision) -> String {
     let text = d.read().trim();
+    if d.run.is_some() && of(d).is_some() {
+        return text.to_string();
+    }
     let all_shown = match prose(d) {
         false => text == d.detail.trim(),
         // The question and the summary, in either order, say every word of it (its marks aside).
@@ -233,6 +249,10 @@ pub fn end_of(s: &str, n: usize) -> String {
 /// asked, or said nothing usable.
 pub fn make(d: &Decision) -> Result<Gist> {
     let of = hash(d);
+    if let Some(r) = &d.run {
+        let says = crate::command::parse(&crate::covered::ask(&crate::command::question(&r.command, r.whole, &r.dir, "").1)?)?;
+        return Ok(Gist { ask: says.ask, summary: says.summary, of });
+    }
     let (ask, summary) = parse(&crate::covered::ask(&prompt(d))?)?;
     Ok(Gist { ask, summary, of })
 }
@@ -321,6 +341,27 @@ mod tests {
         // One sentence longer than that: cut at a word, and said so.
         let long = opening(&"word ".repeat(100), "", true);
         assert!(long.ends_with("word…") && long.chars().count() <= SHORT, "{long}");
+    }
+
+    /// A command is code: never shown as if it were words, and always told in some.
+    #[test]
+    fn a_command_is_told_in_words_and_shown_on_request() {
+        let run = |command: &str| Some(crate::decisions::Run { command: command.into(), ..Default::default() });
+        let mut d = Decision { kind: Kind::Permission, title: "Run make?".into(), detail: "$ make".into(), run: run("make"), ..Default::default() };
+        assert_eq!((summary(&d).as_str(), ask(&d), needed(&d)), ("", None, true), "until it is read: as it is");
+        d.reading = true;
+        assert!(!needed(&d), "its session's prompt has it read already");
+        d.gist = Some(Gist { ask: "Build the app?".into(), summary: "Builds it in its folder.".into(), of: hash(&d) });
+        assert_eq!((summary(&d).as_str(), ask(&d).as_deref(), more(&d).as_str(), needed(&d)), ("Builds it in its folder.", Some("Build the app?"), "$ make", false));
+        // Another command: those words are no longer its own.
+        d.set_detail("$ make clean", false);
+        assert_eq!((summary(&d).as_str(), ask(&d)), ("", None));
+        // Claude Code's countdown ticks: the same prompt, not told again each second.
+        let at = |time: &str| Decision { detail: format!("│ make\n⚠ Claude Code will automatically block this request in {time}, to avoid holding up an unattended session"), ..d.clone() };
+        assert_eq!(hash(&at("2:00")), hash(&at("1:41")));
+        // A plan is what the user approves, word for word.
+        let plan = Decision { run: None, reading: false, title: "Approve the plan?".into(), ..d };
+        assert_eq!((summary(&plan).as_str(), needed(&plan)), ("", false));
     }
 
     #[test]

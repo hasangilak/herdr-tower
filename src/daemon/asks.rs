@@ -15,6 +15,7 @@
 //! asked by several sessions of a space is one, told once.
 
 use std::collections::{HashMap, HashSet}; use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, bail};
@@ -43,6 +44,10 @@ type Choices = Arc<dyn Fn(&str, &str, &str) -> Result<Vec<questions::Rec>> + Sen
 /// Whether a message the tower passed on answers a question: (the session's
 /// name, what it asked, the user's words to the tower, the message).
 type Relays = Arc<dyn Fn(&str, &str, &str, &str) -> Result<bool> + Send + Sync>;
+
+/// Reads a shell command a prompt asks to run (`crate::command::question`):
+/// what the model answers. Tests give their own.
+type Reader = Arc<dyn Fn(&str) -> Result<String> + Send + Sync>;
 
 /// A queued reply drops after this long (its question is stale by then).
 const REPLY_TTL_MS: u64 = 30 * 60 * 1000;
@@ -179,6 +184,12 @@ impl Default for Waits {
 
 /// How long a dialog waits for the brain's recommendation before it goes to the user.
 const DIALOG_MS: u64 = 40_000;
+/// How long a command's reader has before the brain is asked as for any
+/// other prompt (Claude Code blocks a prompt nobody answers after two minutes).
+const READER_MS: u64 = 20_000;
+/// So many commands' readings are kept: the same one asked again (its
+/// session started anew, its prompt drawn again) costs no second call.
+const READINGS: usize = 60;
 /// The same for a question at the end of a turn: the brain reads a whole
 /// message, and may be busy with the user. Never longer: a question nobody
 /// decides on is the user's, never nothing (14 Nov: some waited for hours).
@@ -400,6 +411,15 @@ pub struct Asks {
     /// Answers a set the tower decided to answer itself (`auto_answer`,
     /// in a thread of its own); tests keep which ones it would have.
     answers: Auto,
+    /// What a command does (`read_command`), and what was read so far: by
+    /// the whole question (its command, its scripts, its folder), so that
+    /// another text of any of them is another reading.
+    reader: Reader,
+    readings: Arc<Mutex<Vec<(String, crate::command::Says)>>>,
+    /// Two threads can publish at once, and the one with the older sets be
+    /// the last to write them: the turns taken, the latest one in the
+    /// state, the latest one in the decisions.
+    turns: Arc<[AtomicU64; 3]>,
 }
 
 /// How the tower goes on to answer a set it decided to answer itself.
@@ -455,6 +475,9 @@ struct DeployTold {
 /// Why the tower said yes itself to a prompt that only writes Claude's memory.
 pub const MEMORY_YES: &str = "it only writes Claude's own memory, notes or files in its own folder (a plain yes, this once)";
 
+/// Why the tower said yes itself to a shell command (what it does follows).
+pub const COMMAND_YES: &str = "a harmless command (a plain yes, this once)";
+
 impl Asks {
     pub fn new(shared: Shared, hub: Arc<Hub>, policy: &str) -> Asks {
         // To the brain of the asking session's space, when it has one (the note names the session).
@@ -492,6 +515,9 @@ impl Asks {
             // (Tests never ask the model: they give their own, else the generic buttons stay.)
             choices: if cfg!(test) { Arc::new(|_: &str, _: &str, _: &str| -> Result<Vec<questions::Rec>> { bail!("no model in tests") }) } else { Arc::new(crate::choices::derive) },
             relays: Arc::new(crate::covered::answers_question),
+            reader: if cfg!(test) { Arc::new(|_: &str| -> Result<String> { bail!("no model in tests") }) } else { Arc::new(|q: &str| crate::covered::ask_in(q, std::time::Duration::from_millis(READER_MS))) },
+            readings: Arc::default(),
+            turns: Arc::default(),
             answers: Arc::new(|a: &Asks, id: &str| {
                 let (me, id) = (a.clone(), id.to_string());
                 std::thread::spawn(move || me.auto_answer(&id));
@@ -870,13 +896,19 @@ impl Asks {
 
     fn publish(&self) {
         self.save();
-        let (sets, past) = {
+        let [taken, in_state, in_decisions] = &*self.turns;
+        let (sets, past, turn) = {
             let i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let past: Vec<(String, crate::decisions::State)> = i.past.iter().map(|p| (p.id.clone(), ended_as(p))).collect();
-            (i.sets.clone(), past)
+            (i.sets.clone(), past, taken.fetch_add(1, Ordering::SeqCst) + 1)
         };
+        // (Asked where they are written, under its lock: nothing newer is there.)
+        let newest = |of: &AtomicU64| of.fetch_max(turn, Ordering::SeqCst) < turn;
         let by_session: HashMap<String, String> = sets.iter().map(|s| (s.session.clone(), s.id.clone())).collect();
         self.shared.update(|st| {
+            if !newest(in_state) {
+                return;
+            }
             st.questions = sets.iter().map(|s| serde_json::to_value(s).unwrap_or_default()).collect();
             for a in st.agents.iter_mut() {
                 a.question = by_session.get(&a.address).cloned();
@@ -884,7 +916,7 @@ impl Asks {
         });
         // The sets that are the user's, as decisions: one per key.
         if let Some(d) = self.decisions.get() {
-            d.sync_questions(&sets, &|id| past.iter().rev().find(|(p, _)| p == id).map(|(_, s)| *s).unwrap_or(crate::decisions::State::Stopped));
+            d.sync_questions(&sets, &|id| past.iter().rev().find(|(p, _)| p == id).map(|(_, s)| *s).unwrap_or(crate::decisions::State::Stopped), &|| newest(in_decisions));
         }
     }
 
@@ -1389,6 +1421,10 @@ impl Asks {
                     set.created_ms = set.created_ms.or(o.created_ms);
                     set.space = set.space.take().or_else(|| o.space.clone());
                     set.state = o.state.clone();
+                    if set.command.is_empty() {
+                        (set.command, set.dir, set.held) = (o.command.clone(), o.dir.clone(), o.held.clone());
+                    }
+                    (set.does, set.reading) = (o.does.clone(), o.reading);
                     // What a tab was answered with stays known after the screen stops showing it.
                     for (t, was) in set.tabs.iter_mut().zip(&o.tabs) {
                         if t.answered && t.answer.is_empty() && was.answered {
@@ -1464,22 +1500,16 @@ impl Asks {
         if note && self.own_yes(&set) {
             return self.get(&set.id).unwrap_or(set);
         }
-        if note {
-            eprintln!("[questions] {} ({}) asks: {} ({} tab(s), id {})", set.session, set.kind, set.title, set.tabs.len(), set.id);
-            // The brain recommends answers and decides, quietly.
-            let text = if set.kind == "text" { questions::text_note(&set) } else { questions::brain_note(&set) };
-            // (What it may call this, so that the same thing asked twice has one name: `--asks`.)
-            let names = self.standing.lock().unwrap_or_else(|e| e.into_inner()).0.names();
-            let names = if names.is_empty() { String::new() } else { format!(" asks_names={}", json!(names)) };
-            let text = format!("{text}{names} policy={}", self.policy());
-            let brain = self.brain.clone();
-            std::thread::spawn(move || brain(&text));
+        // A command the rule finds nothing in is read before anybody is asked about it.
+        let first = note && self.read_command(&set);
+        if note && !first {
+            self.ask_brain(&set);
         }
         // No word from the brain in time: a newly shown dialog goes to the user as it is; so does a
         // question at the end of a turn (the brain may be busy, out of usage, or restarting).
         if new && set.state.decision == Decision::Deciding {
             let (me, id) = (self.clone(), set.id.clone());
-            let wait = if set.kind == "text" { self.waits.brain_ms } else { DIALOG_MS };
+            let wait = if set.kind == "text" { self.waits.brain_ms } else { DIALOG_MS } + if first { READER_MS } else { 0 };
             std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_millis(wait));
                 if me.get(&id).is_some_and(|s| s.state == card::SetState::default()) {
@@ -1488,6 +1518,90 @@ impl Asks {
             });
         }
         set
+    }
+
+    /// The brain recommends answers to a new set and decides, quietly.
+    fn ask_brain(&self, set: &QuestionSet) {
+        eprintln!("[questions] {} ({}) asks: {} ({} tab(s), id {})", set.session, set.kind, set.title, set.tabs.len(), set.id);
+        let text = if set.kind == "text" { questions::text_note(set) } else { questions::brain_note(set) };
+        // (What it may call this, so that the same thing asked twice has one name: `--asks`.)
+        let names = self.standing.lock().unwrap_or_else(|e| e.into_inner()).0.names();
+        let names = if names.is_empty() { String::new() } else { format!(" asks_names={}", json!(names)) };
+        let text = format!("{text}{names} policy={}", self.policy());
+        let brain = self.brain.clone();
+        std::thread::spawn(move || brain(&text));
+    }
+
+    /// Has the shell command of `set` read (`crate::command`), in a thread of
+    /// its own: what it does, for its card. Whether the rest waits for it:
+    /// its shell lines hold nothing that is the user's, so when the reader
+    /// finds nothing either, the tower says yes itself; else (or with no
+    /// answer in time) the brain is asked, as for any other prompt.
+    fn read_command(&self, set: &QuestionSet) -> bool {
+        let Some((doubt, question)) = command_question(set) else { return false };
+        if let Some(says) = self.reading_of(&question) {
+            self.command_is(&set.id, Some(says));
+            return false;
+        }
+        let first = doubt.is_none() && self.policy() != "ask-everything";
+        if let Some(s) = self.inner.lock().unwrap_or_else(|e| e.into_inner()).sets.iter_mut().find(|s| s.id == set.id) {
+            s.reading = true;
+        }
+        if let Some(why) = &doubt {
+            eprintln!("[questions] {} ({}): not the tower's own yes: {why}", set.session, set.id);
+        }
+        let (me, id, session) = (self.clone(), set.id.clone(), set.session.clone());
+        std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let says = (me.reader)(&question).and_then(|r| crate::command::parse(&r));
+            let took = started.elapsed().as_millis();
+            match &says {
+                Ok(s) if s.harmless() => eprintln!("[questions] {session} ({id}): its command read in {took} ms, nothing speaks against it"),
+                Ok(s) => eprintln!("[questions] {session} ({id}): its command read in {took} ms: {}", s.against()),
+                Err(e) => eprintln!("[questions] {session} ({id}): its command couldn't be read ({took} ms): {e:#}"),
+            }
+            let says = says.ok();
+            if let Some(s) = &says {
+                let mut r = me.readings.lock().unwrap_or_else(|e| e.into_inner());
+                r.push((question, s.clone()));
+                let over = r.len().saturating_sub(READINGS);
+                r.drain(..over);
+            }
+            let Some(set) = me.command_is(&id, says) else { return };
+            // Still nobody's: the tower's own yes, else the brain's to look at.
+            if first && set.state == card::SetState::default() && !me.own_yes(&set) {
+                me.ask_brain(&set);
+            }
+        });
+        first
+    }
+
+    /// What the command of the set `id` does is known now (or can't be): its card says it. The set, while it is open.
+    fn command_is(&self, id: &str, says: Option<crate::command::Says>) -> Option<QuestionSet> {
+        let set = {
+            let mut i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let s = i.sets.iter_mut().find(|s| s.id == id)?;
+            (s.reading, s.does) = (false, says);
+            s.clone()
+        };
+        self.publish();
+        self.event("update", Some(&set), id);
+        Some(set)
+    }
+
+    fn reading_of(&self, question: &str) -> Option<crate::command::Says> {
+        self.readings.lock().unwrap_or_else(|e| e.into_inner()).iter().rev().find(|(q, _)| q == question).map(|(_, s)| s.clone())
+    }
+
+    /// The tower's own yes to a shell command: all of it is known, the rule
+    /// finds nothing in it that is the user's, and neither did its reader.
+    /// Both looked at what it is now: its scripts are read from the disk again.
+    fn command_yes(&self, set: &QuestionSet) -> Option<questions::RuleYes> {
+        let (doubt, question) = command_question(set)?;
+        let says = self.reading_of(&question).filter(|s| doubt.is_none() && s.harmless())?;
+        let tab = set.tabs.first().filter(|_| set.tabs.len() == 1)?;
+        let yes = tab.options.iter().position(questions::plain_yes)?;
+        Some(questions::RuleYes { label: tab.options[yes].label.clone(), choice: json!(yes), why: format!("{COMMAND_YES}: {}", says.summary) })
     }
 
     /// Closes a session's sets that `which` picks, each for the reason `why`
@@ -2111,6 +2225,9 @@ impl Asks {
         if let Some(crate::deploys::Read::Yes(yes)) = self.deploy_read(set) {
             return Some(yes);
         }
+        if let Some(yes) = self.command_yes(set) {
+            return Some(yes);
+        }
         if !questions::may_open_pr(set) {
             return None;
         }
@@ -2269,7 +2386,7 @@ impl Asks {
     /// One sentence: what is asked, and what the tower would pick.
     fn tell_escalated(&self, set: &QuestionSet) {
         let what = match set.kind.as_str() {
-            "claude-permission" | "codex-menu" => set.title.trim_end_matches('?').to_string(),
+            "claude-permission" | "codex-menu" => set.does.as_ref().map_or(&set.title, |d| &d.ask).trim_end_matches('?').to_string(),
             "claude-plan" => "approval for its plan".to_string(),
             _ => set.tabs.first().map(|t| t.question.clone()).unwrap_or_default(),
         };
@@ -2397,6 +2514,10 @@ impl Asks {
         }
         if let Some(why) = questions::nothing_to_type(&now, &answers, &skipped, submit) {
             bail!("{why}");
+        }
+        // A yes to what its command was read to do: the one on screen now, with its scripts as they are now.
+        if auto && known.as_ref().is_some_and(|k| k.reason.starts_with(COMMAND_YES)) && self.command_yes(&now).is_none() {
+            bail!(Held("its command, or a script it runs, changed since the tower read it".into()));
         }
         let answers = if auto { self.recheck(&now, &answers).map_err(Held)? } else { answers };
         // Checked and marked at once: a second answer (the phone, the panel, the tower) waits its turn.
@@ -2693,6 +2814,17 @@ fn last_message(address: &str, t: &Value) -> Option<String> {
     questions::message_from_screen(&screen)
 }
 
+/// A Bash prompt whose whole command is known: what speaks against a yes
+/// of the tower's (its shell lines, what Claude Code says of it), and what
+/// its reader is asked.
+fn command_question(set: &QuestionSet) -> Option<(Option<String>, String)> {
+    if set.kind != "claude-permission" || set.command.is_empty() {
+        return None;
+    }
+    let (doubt, question) = crate::command::question(&set.command, true, &set.dir, &crate::calls::notes(&set.detail));
+    Some((Some(set.held.clone()).filter(|h| !h.is_empty()).or(doubt), question))
+}
+
 /// What the session `address` asks now, read from its screen (and its
 /// transcript for Claude's questions). None: not blocked on a dialog it reads.
 /// A question set's id (`q` and 12 hex digits, see `questions::id_of`), not a session's address.
@@ -2723,10 +2855,10 @@ pub fn detect(address: &str) -> Option<QuestionSet> {
     // have scrolled its start away), when it is the one the screen shows.
     if set.kind == "claude-permission"
         && app == "claude-code"
-        && let Some(command) = t["foreground"]["pid"].as_u64().and_then(|p| questions::transcript_of(p as u32)).and_then(|j| questions::pending_bash(&j))
-        && questions::command_shown(&set.detail, &command)
+        && let Some(path) = t["foreground"]["pid"].as_u64().and_then(|p| questions::transcript_path_of(p as u32))
+        && let Some(call) = crate::calls::asked(&path, &set.detail)
     {
-        set.command = command;
+        questions::set_command(&mut set, call);
     }
     set.at_ms = read_ms;
     set.created_ms = hc::created_ms(&t);
@@ -3171,7 +3303,7 @@ mod tests {
     }
 
     /// Asks that keeps what it would tell the brain (nothing goes to a real session).
-    fn asks() -> (Asks, Arc<Mutex<Vec<String>>>) {
+    pub(super) fn asks() -> (Asks, Arc<Mutex<Vec<String>>>) {
         let shared = Shared::new(super::super::state::State::new("ptt", "af_bella", "test"));
         let mut a = Asks::new(shared, Arc::new(Hub::default()), "normal");
         let told = Arc::new(Mutex::new(vec![]));
@@ -3853,7 +3985,7 @@ mod tests {
 
     /// Asks whose sets that are the user's become decisions, in a tower that
     /// tells `level`; and what the user is told.
-    fn deciding(level: fn() -> crate::tell::Level) -> (Asks, super::super::decisions::Decisions, Arc<Mutex<Vec<String>>>) {
+    pub(super) fn deciding(level: fn() -> crate::tell::Level) -> (Asks, super::super::decisions::Decisions, Arc<Mutex<Vec<String>>>) {
         let (a, _) = asks();
         let d = super::super::decisions::Decisions::telling(a.shared.clone(), level);
         let a = a.with_decisions(d.clone());
@@ -5355,5 +5487,212 @@ mod tests {
         assert_eq!((now.current_tab, now.tabs[1].answer.as_str()), (2, "Search (full text)"));
         assert_eq!(user.lock().unwrap().len(), 1, "nothing said again");
         assert_eq!(d.get(&id).unwrap().state, crate::decisions::State::Open);
+    }
+}
+
+/// A shell command in front of the tower: read first (`crate::command`), its own yes when it does no harm.
+#[cfg(test)]
+mod command_tests {
+    use super::tests::{asks, deciding};
+    use super::*;
+    use crate::questions::{Opt, Tab};
+
+    const HARMLESS: &str = r#"{"ask": "Run the cart tests?", "summary": "Runs the project's cart tests and shows the last lines.", "effects": {"deletes": "", "production": "", "shared": "", "money": "", "secrets": "", "machine": "", "outside": "", "unsure": ""}}"#;
+
+    fn prompt(session: &str, command: &str) -> QuestionSet {
+        let opt = |label: &str, key: &str| Opt { label: label.into(), key: key.into(), ..Default::default() };
+        let mut set = QuestionSet {
+            id: format!("q{session}"),
+            session: session.into(),
+            name: "Shop".into(),
+            kind: "claude-permission".into(),
+            title: "Allow this?".into(),
+            detail: format!("{}\nThis command requires approval", command.lines().map(|l| format!("│ {l}")).collect::<Vec<_>>().join("\n")),
+            tabs: vec![Tab { title: "Permission".into(), question: "Do you want to proceed?".into(), options: vec![opt("Yes", "1"), opt("Yes, and don't ask again for npx commands", "2"), opt("No", "3")], ..Default::default() }],
+            submit_state: "single".into(),
+            at_ms: 1,
+            ..Default::default()
+        };
+        questions::set_command(&mut set, crate::calls::Call { command: command.into(), what: "Run the cart tests.".into(), dir: "/tmp/shop".into(), unboxed: false });
+        set
+    }
+
+    /// The keeper, what its brain heard, what it went on to answer, and what its reader was asked.
+    #[allow(clippy::type_complexity)]
+    fn reading(reply: impl Fn(&str) -> Result<String> + Send + Sync + 'static) -> (Asks, Arc<Mutex<Vec<String>>>, Arc<Mutex<Vec<String>>>, Arc<Mutex<Vec<String>>>) {
+        let (mut a, told) = asks();
+        let (answered, asked) = (Arc::new(Mutex::new(vec![])), Arc::new(Mutex::new(vec![])));
+        let (l, q) = (answered.clone(), asked.clone());
+        a.answers = Arc::new(move |_: &Asks, id: &str| l.lock().unwrap().push(id.to_string()));
+        a.reader = Arc::new(move |question: &str| {
+            q.lock().unwrap().push(question.to_string());
+            reply(question)
+        });
+        (a, told, answered, asked)
+    }
+
+    fn until(what: impl Fn() -> bool) {
+        for _ in 0..300 {
+            if what() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("it never came");
+    }
+
+    const TESTS: &str = "cd /tmp/shop && npx vitest run src/cart 2>&1 | tail -5";
+
+    #[test]
+    fn a_harmless_command_gets_the_plain_yes_and_nobody_is_asked() {
+        let (a, told, answered, asked) = reading(|_| Ok(HARMLESS.into()));
+        assert_eq!(a.upsert(prompt("t1", TESTS)).state.decision, Decision::Deciding);
+        until(|| !answered.lock().unwrap().is_empty());
+        let s = a.get("qt1").unwrap();
+        assert_eq!((s.state.decision, s.reason.as_str()), (Decision::Auto, "a harmless command (a plain yes, this once): Runs the project's cart tests and shows the last lines."));
+        assert_eq!(questions::first_picks(&s).unwrap()[0].choice, json!(0), "never the one that stops asking");
+        assert!(told.lock().unwrap().is_empty(), "the brain isn't asked");
+        // On the screen as it is now the yes holds, for this command only.
+        let yes = vec![Answer { tab: 0, choice: json!(0), attachments: vec![] }];
+        assert!(a.recheck(&prompt("t1", TESTS), &yes).is_ok());
+        assert!(a.command_yes(&prompt("t1", &format!("{TESTS}; ls"))).is_none(), "another command, not read yet");
+        // The same one again in a session started anew: no second call.
+        a.upsert(prompt("t2", TESTS));
+        assert_eq!((answered.lock().unwrap().clone(), asked.lock().unwrap().len()), (vec!["qt1".to_string(), "qt2".into()], 1));
+    }
+
+    /// Claude Code warns of a removal it can't rule out in commands that have
+    /// none: read whole by both, such a one is harmless. One that removes isn't.
+    #[test]
+    fn a_warning_that_something_may_be_removed_is_settled_by_reading_it() {
+        let warned = |command: &str, warning: &str| {
+            let mut set = prompt("t1", command);
+            set.detail = set.detail.replace("This command requires approval", &format!("│ {warning}\n⚠ Claude Code will automatically block this request in 1:41, to avoid holding up an unattended session"));
+            questions::set_command(&mut set, crate::calls::Call { command: command.into(), dir: "/tmp/shop".into(), ..Default::default() });
+            set
+        };
+        let (a, told, answered, asked) = reading(|_| Ok(HARMLESS.into()));
+        a.upsert(warned(TESTS, "Dangerous rm operation not ruled out"));
+        until(|| !answered.lock().unwrap().is_empty());
+        assert!(told.lock().unwrap().is_empty() && asked.lock().unwrap()[0].contains("not ruled out"), "its reader is told of the warning");
+        let (a, _, answered, _) = reading(|_| Ok(HARMLESS.into()));
+        a.upsert(warned("B=/tmp/shop/out; rm \"$B/a.txt\"", "Dangerous rm operation on possibly-empty variable path: \"$B/a.txt\""));
+        until(|| a.get("qt1").is_some_and(|s| s.does.is_some()));
+        assert!(answered.lock().unwrap().is_empty() && a.own_yes_of(&a.get("qt1").unwrap()).is_none());
+    }
+
+    /// Either key alone opens nothing: the brain is asked, and the card has the words.
+    #[test]
+    fn one_word_against_it_and_the_brain_is_asked_as_before() {
+        let pays = HARMLESS.replace(r#""money": """#, r#""money": "calls a paid model""#);
+        for (command, reply) in [(TESTS, pays.as_str()), ("cd /tmp/shop && rm -rf build", HARMLESS), ("cd /tmp/shop && ./what-is-this", HARMLESS)] {
+            let r = reply.to_string();
+            let (a, told, answered, _) = reading(move |_| Ok(r.clone()));
+            a.upsert(prompt("t1", command));
+            until(|| !told.lock().unwrap().is_empty() && a.get("qt1").is_some_and(|s| s.does.is_some()));
+            let s = a.get("qt1").unwrap();
+            assert_eq!((s.state.decision, s.reading, told.lock().unwrap().len()), (Decision::Deciding, false, 1), "{command}");
+            assert!(answered.lock().unwrap().is_empty() && a.own_yes_of(&s).is_none(), "{command}");
+        }
+        // With no answer from the reader, or one that says nothing of a harm: the same, without the words.
+        for reply in [None, Some(HARMLESS.replace(r#""unsure": """#, r#""x": """#))] {
+            let (a, told, answered, _) = reading(move |_| reply.clone().ok_or_else(|| anyhow::anyhow!("no model")));
+            a.upsert(prompt("t1", TESTS));
+            until(|| !told.lock().unwrap().is_empty());
+            let s = a.get("qt1").unwrap();
+            assert!(s.does.is_none() && !s.reading && s.state.decision == Decision::Deciding && answered.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn what_somebody_wants_asked_is_asked() {
+        let say = |change: &dyn Fn(&mut QuestionSet), policy: &str| {
+            let (a, told, answered, _) = reading(|_| Ok(HARMLESS.into()));
+            a.set_policy(policy);
+            let mut set = prompt("t1", TESTS);
+            change(&mut set);
+            a.upsert(set);
+            until(|| !told.lock().unwrap().is_empty() && a.get("qt1").is_some_and(|s| s.does.is_some()));
+            assert!(answered.lock().unwrap().is_empty());
+        };
+        // The user, who asked to decide everything; a permission rule; a call that isn't the one on screen.
+        say(&|_| (), "ask-everything");
+        let call = || crate::calls::Call { command: TESTS.into(), dir: "/tmp/shop".into(), ..Default::default() };
+        say(&|s| { s.detail += "\nPermission rule Bash(npx:*) requires approval for this command"; questions::set_command(s, call()); }, "normal");
+        say(&|s| { s.detail = "Bash command\nRun it\n│ npx vitest run src/cart".into(); questions::set_command(s, call()); }, "normal");
+        say(&|s| questions::set_command(s, crate::calls::Call { unboxed: true, ..call() }), "normal");
+    }
+
+    /// The answer waits for its turn: what it runs then is what was read.
+    #[test]
+    fn a_script_that_changed_since_it_was_read_is_another_command() {
+        let dir = std::env::temp_dir().join(format!("tower-command-yes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("count.mjs"), "console.log(1)\n").unwrap();
+        let (a, _, answered, asked) = reading(|_| Ok(HARMLESS.into()));
+        let set = prompt("t1", &format!("node {}/count.mjs", dir.display()));
+        a.upsert(set.clone());
+        until(|| !answered.lock().unwrap().is_empty());
+        assert!(asked.lock().unwrap()[0].contains("console.log(1)") && a.command_yes(&set).is_some());
+        std::fs::write(dir.join("count.mjs"), "console.log(2)\n").unwrap();
+        assert!(a.command_yes(&set).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_prompt_answered_while_it_is_read_is_left_alone() {
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let wait = Mutex::new(wait);
+        let (a, told, answered, asked) = reading(move |_| {
+            let _ = wait.lock().unwrap().recv();
+            Ok(HARMLESS.into())
+        });
+        a.upsert(prompt("t1", TESTS));
+        until(|| !asked.lock().unwrap().is_empty());
+        assert!(a.get("qt1").unwrap().reading);
+        a.close_where("t1", |_| true, |_| CloseWhy::Unblocked, true);
+        go.send(()).unwrap();
+        until(|| !a.readings.lock().unwrap().is_empty());
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(told.lock().unwrap().is_empty() && answered.lock().unwrap().is_empty());
+    }
+
+    /// Its reader is done while something else changes: what is shown is
+    /// what is known last, whoever of the two writes it last.
+    #[test]
+    fn what_is_known_last_is_what_is_shown() {
+        let (mut a, _, _) = deciding(|| crate::tell::Level::Decisions);
+        a.reader = Arc::new(|_: &str| anyhow::bail!("no model"));
+        a.upsert(prompt("t1", "cd /tmp/shop\nrm -rf build"));
+        a.escalate("qt1", "it deletes or overwrites");
+        until(|| a.get("qt1").is_some_and(|s| !s.reading));
+        for round in 0..40 {
+            std::thread::scope(|s| {
+                for n in 0..4 {
+                    let a = &a;
+                    s.spawn(move || a.command_is("qt1", Some(crate::command::Says { ask: format!("Delete build {round}-{n}?"), summary: format!("Deletes build {round}-{n}."), ..Default::default() })));
+                }
+            });
+            let (known, st) = (a.get("qt1").unwrap().does.unwrap(), a.shared.get());
+            assert_eq!((st.questions[0]["does"]["ask"].as_str(), st.decisions[0]["summary"].as_str()), (Some(known.ask.as_str()), Some(known.summary.as_str())), "round {round}");
+        }
+    }
+
+    /// The card the user gets: what it does in words, the command on request.
+    #[test]
+    fn its_card_says_what_it_does_and_has_the_command() {
+        let (mut a, _, user) = deciding(|| crate::tell::Level::Decisions);
+        let deletes = HARMLESS.replace("Run the cart tests?", "Delete the old build?").replace("Runs the project's cart tests and shows the last lines.", "Deletes the build folder. The next build makes it again.").replace(r#""deletes": """#, r#""deletes": "the build folder""#);
+        a.reader = Arc::new(move |_: &str| Ok(deletes.clone()));
+        let set = prompt("t1", "cd /tmp/shop\nrm -rf build");
+        assert_eq!(set.title, "Allow: Run the cart tests?", "its agent's words, not a line of the code");
+        a.upsert(set);
+        a.escalate("qt1", "it deletes or overwrites");
+        until(|| a.shared.get().decisions.first().is_some_and(|d| d["summary"].as_str().is_some_and(|s| !s.is_empty())));
+        let v = a.shared.get().decisions[0].clone();
+        assert!(!user.lock().unwrap().is_empty(), "told of it");
+        assert_eq!((v["title"].as_str(), v["summary"].as_str()), (Some("Delete the old build?"), Some("Deletes the build folder. The next build makes it again.")));
+        assert_eq!(v["full"], "cd /tmp/shop\nrm -rf build");
+        assert_eq!(v["kind"], "permission");
     }
 }
