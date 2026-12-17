@@ -218,8 +218,8 @@ With its recommendations the brain gives a decision: `tower recommend <id>
 
 The brain's prompt has both lists (routine: naming, which of two reasonable
 implementations, proceed, run the tests, edits and commands inside the
-project, lint, local commits, the safe default; for the user: deploys,
-pushes, merges to main or prod, deleting or overwriting, infrastructure,
+project, lint, local commits, the safe default, a dev deploy; for the user:
+production deploys, pushes, merges to main or prod, deleting or overwriting, infrastructure,
 secrets, money, outside the project, security, big scope or product
 decisions, anything surprising or uncertain). The daemon enforces the hard
 part whatever the brain says (`questions::must_escalate`, on the title, the
@@ -236,6 +236,30 @@ infrastructure, secrets or money always escalates. Right before an answer is
 typed for the user the dialog is read again, and the policy, this rule and
 the menu check run on what it shows now; if one fails, it escalates instead.
 
+- **A dev deploy, or the deploy label on a PR into dev, is the tower's yes**
+  (`src/deploys.rs`): asked in a dialog, at the end of a turn, as a Bash prompt
+  (`gh workflow run <file> --ref dev`, `gh pr edit <n> --add-label deploy`) or
+  raised by a brain, the tower says yes itself, in its own words: dev only,
+  merge nothing, stop if a migration would go out. It reads the question clause
+  by clause and takes it only when the deploy (or label) is all it asks. The
+  label needs a PR the tower follows with dev as its base. Still the user's: a
+  deploy that would carry a database migration (the PR's review score, and what
+  is merged into dev but not deployed), production, an amount or a spending
+  cap anywhere in it, anything else asked beside it, and one the user said to
+  wait with. That last is kept (`deploys.json`): "not yet" on such a card, "don't
+  deploy dev until …" typed in a session, or `tower deploys wait`; it ends with
+  their next go ("wait for the nightly", after a day).
+- **"Always do this?"** (`src/standing.rs`, `standing.json`): the user's own
+  answers are also kept by what is asked, in any space, as the brain names it
+  (`tower recommend --asks "create a ticket"`). Five in a row that mean the same
+  (yes, no, or the same pick) and the tower asks once, on a card: "Always do
+  this" adds a behavior, and while that behavior is there and on the tower
+  answers that kind itself when the brain's first pick is that answer; "Keep
+  asking me" isn't asked again. Never counted: permission prompts and several
+  questions at once. Never offered, nor answered by such a rule: production,
+  releases, merges, pushes, spending, secrets, deletions, accounts and other
+  people (`standing::theirs`, `must_escalate` and high risk, read again each
+  time). `tower scoring` lists them.
 - **A shell command pushes or merges only by its git and gh commands**
   (`questions::shell_command`, `without_data`, `pushes_or_merges`): for a
   Claude Code "Bash command" prompt or a Codex menu, the push/merge part of

@@ -98,6 +98,9 @@ pub struct QuestionSet {
     /// long path): empty for the other kinds.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub target: String,
+    /// What it asks, in a few general words, as the brain named it (`tower recommend --asks`).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub asks: String,
     /// What the session was asked to do (its open job), for context.
     pub context: String,
     /// A Bash prompt's whole command, from the session's transcript (its
@@ -1722,7 +1725,7 @@ fn split_sentences(text: &str) -> Vec<String> {
 }
 
 /// One sentence hands something to the user.
-fn asks_the_user(sentence: &str) -> bool {
+pub(crate) fn asks_the_user(sentence: &str) -> bool {
     let l = format!(" {} ", sentence.to_lowercase().replace([',', ';', ':', '(', ')', '"', '\''], " "));
     // Outright: it's the user's move.
     let outright = [
@@ -1771,6 +1774,11 @@ pub fn wait_set(session: &str, name: &str, message: &str, request: &str, context
 
 /// A wait set's `reason`: what the card says about why it's the user's.
 pub const WAITS: &str = "it waits for you to do this";
+
+/// A wait set's reason: `WAITS`, maybe with why the tower doesn't do it itself ("…: a database migration would go out with it").
+pub fn is_wait(reason: &str) -> bool {
+    reason.starts_with(WAITS)
+}
 
 /// The `reason` of a question asked at the end of a turn the user typed in
 /// the session's own terminal: theirs, as it is, with no note to the brain.
@@ -2038,7 +2046,7 @@ fn removes_files(raw: &str) -> bool {
 
 /// The 90/10 rule over `text`; `command`: the shell command it asks to run
 /// (its data left out), whose pushes and merges are its git and gh commands.
-fn reason_of(text: &str, command: Option<&str>) -> Option<&'static str> {
+pub(crate) fn reason_of(text: &str, command: Option<&str>) -> Option<&'static str> {
     let raw = text.to_lowercase();
     let flat = norm(text);
     let ws: Vec<&str> = flat.split(' ').collect();
@@ -3041,7 +3049,7 @@ fn safe_pr_create(args: &[&str], at: &PrPlace) -> Option<String> {
 /// a redirection left out; a `$(cat <<'EOF' … EOF)` body as one word):
 /// split at `;`, `&&`, `||`, `|`, `&` and line ends. None: a command it
 /// can't read for sure (an open quote, a backtick, another substitution).
-fn shell_segments(command: &str) -> Option<Vec<Vec<String>>> {
+pub(crate) fn shell_segments(command: &str) -> Option<Vec<Vec<String>>> {
     let c: Vec<char> = command.chars().collect();
     let mut segs: Vec<Vec<String>> = vec![vec![]];
     let mut word = String::new();
@@ -3780,7 +3788,7 @@ pub fn widens(o: &Opt) -> bool {
 }
 
 /// A plain one-time yes: "Yes", "Yes, proceed (y)", "Yes, manually approve edits".
-fn plain_yes(o: &Opt) -> bool {
+pub(crate) fn plain_yes(o: &Opt) -> bool {
     let l = norm(&o.label);
     (l == "yes" || l.starts_with("yes ")) && !widens(o)
 }
@@ -3854,6 +3862,8 @@ pub struct Said {
     pub risk_why: String,
     pub confidence: Option<f64>,
     pub confidence_why: String,
+    /// What the question asks, in a few general words ("create a ticket"; `crate::standing`).
+    pub asks: String,
 }
 
 /// The kind of question `set` is, for learning (`scoring::kind_of`), with its space.
@@ -4921,7 +4931,7 @@ mod tests {
         set.tabs = tabs;
         set.recommendations = Some(recs);
         assert_eq!(must_escalate(&set), None);
-        let said = Said { risk: Some(crate::scoring::Risk::Low), risk_why: "agenda bookkeeping".into(), confidence: Some(0.9), confidence_why: "the fix says so".into() };
+        let said = Said { risk: Some(crate::scoring::Risk::Low), risk_why: "agenda bookkeeping".into(), confidence: Some(0.9), confidence_why: "the fix says so".into(), ..Default::default() };
         let t = crate::scoring::Thresholds::default();
         let (decision, why, scores) = decide_scored(&set, Some("auto"), "routine", "normal", &said, &t, &Default::default(), None);
         assert_eq!((decision.as_str(), scores.risk), ("auto", crate::scoring::Risk::Low), "{why}: {scores:?}");
@@ -5085,7 +5095,7 @@ mod tests {
 
     /// How the tower decides `set` when the brain says auto, low, 0.95: (its decision, risk, why).
     fn scored(set: &QuestionSet) -> (String, crate::scoring::Risk, String) {
-        let said = Said { risk: Some(crate::scoring::Risk::Low), risk_why: "a memory note".into(), confidence: Some(0.95), confidence_why: "the memory-writes behaviour".into() };
+        let said = Said { risk: Some(crate::scoring::Risk::Low), risk_why: "a memory note".into(), confidence: Some(0.95), confidence_why: "the memory-writes behaviour".into(), ..Default::default() };
         let (d, _, s) = decide_scored(set, Some("auto"), "routine", "normal", &said, &crate::scoring::Thresholds::default(), &Default::default(), Some("/Users/me/Work/shop"));
         (d, s.floor, s.floor_why)
     }
@@ -5785,7 +5795,7 @@ mod risk_floor {
 
     /// Scored as the space's tower scored it: low risk, routine, auto.
     fn scored(set: &QuestionSet, confidence: f64) -> (String, String, crate::scoring::Scores) {
-        let said = Said { risk: Some(Risk::Low), risk_why: "stays in its checkout".into(), confidence: Some(confidence), confidence_why: "routine".into() };
+        let said = Said { risk: Some(Risk::Low), risk_why: "stays in its checkout".into(), confidence: Some(confidence), confidence_why: "routine".into(), ..Default::default() };
         decide_scored(set, Some("auto"), "routine", "normal", &said, &Thresholds::default(), &Learned::default(), Some("/Users/me/Work"))
     }
 
@@ -5933,7 +5943,7 @@ mod file_risk {
     }
 
     fn scored(set: &QuestionSet) -> (String, crate::scoring::Scores) {
-        let said = Said { risk: Some(Risk::Low), risk_why: "a docs edit".into(), confidence: Some(0.9), confidence_why: "routine".into() };
+        let said = Said { risk: Some(Risk::Low), risk_why: "a docs edit".into(), confidence: Some(0.9), confidence_why: "routine".into(), ..Default::default() };
         let (d, _, s) = decide_scored(set, Some("auto"), "routine", "normal", &said, &Thresholds::default(), &Learned::default(), Some(CWD));
         (d, s)
     }

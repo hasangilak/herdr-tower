@@ -89,6 +89,10 @@ pub const ACCOUNTS_WHY: &str = "accounts";
 /// (`Book::herdr_hung`): its key, and its `why`.
 pub const HERDR_KEY: &str = "herdr-hung";
 pub const HERDR_WHY: &str = "herdr";
+/// "Always do this?" (`crate::standing`): a card per kind of question
+/// (`always:<kind>`), and its `why`.
+pub const ALWAYS_KEY: &str = "always:";
+pub const ALWAYS_WHY: &str = "always";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -503,6 +507,11 @@ pub struct PrNote {
 }
 
 impl Decision {
+    /// `tower raise`d by a brain: not a question's card, nor one of the tower's own.
+    pub fn raised_by_a_brain(&self) -> bool {
+        matches!(self.kind, Kind::Raised | Kind::Choice) && ![REOPEN_WHY, ACCOUNTS_WHY, HERDR_WHY, PLAN_WHY, ALWAYS_WHY, "review"].contains(&self.why.as_str())
+    }
+
     /// On hold: out of the count and never told (see `Hold`).
     pub fn held(&self) -> bool {
         self.hold.is_some()
@@ -711,7 +720,7 @@ pub fn rule_for(kind: Kind, why: &str, title: &str, space: Option<&str>, answer:
         return None;
     }
     // What to put back after a restart, and waiting for an account's reset, are asked each time.
-    if why == REOPEN_WHY || why == ACCOUNTS_WHY || why == PLAN_WHY || why == HERDR_WHY {
+    if why == REOPEN_WHY || why == ACCOUNTS_WHY || why == PLAN_WHY || why == HERDR_WHY || why == ALWAYS_WHY {
         return None;
     }
     if always_yours(title) || always_yours(why) || always_yours(answer) {
@@ -1839,6 +1848,11 @@ impl Book {
         self.own_card(HERDR_KEY, HERDR_WHY, card, now)
     }
 
+    /// "Always do this?" for the kind of question `kind`.
+    pub fn always(&mut self, kind: &str, card: crate::failover::Card, now: u64) -> Option<Raised> {
+        self.own_card(&format!("{ALWAYS_KEY}{kind}"), ALWAYS_WHY, Some(card), now)
+    }
+
     /// A card of the tower's own, one of its kind (`key`): raised, changed
     /// in place, or stopped (None).
     fn own_card(&mut self, key: &str, why: &str, card: Option<crate::failover::Card>, now: u64) -> Option<Raised> {
@@ -2405,6 +2419,8 @@ pub enum Act {
     Reopen { pick: crate::reopen::Pick, label: String },
     /// The sessions waiting for an account go on at the reset (`wait`), or are let go.
     Accounts { wait: bool, label: String },
+    /// "Always do this?" for a kind of question: yes (a standing rule), or keep asking.
+    Always { kind: String, yes: bool, label: String },
     /// Taken in, nothing to do (Herdr not answering: the user restarts it).
     Noted { label: String },
     /// A plan's question is answered: written into the plan.
@@ -2554,6 +2570,27 @@ pub fn act(d: &Decision, body: &Value, submit: bool) -> Result<Act> {
                 (None, None) => bail!("give {{\"choice\": n}} or {{\"other\": \"wait\" or \"leave them stopped\"}}"),
             };
             Ok(Act::Accounts { wait, label })
+        }
+        // "Always do this?": a rule, or nothing. Only a plain yes makes one.
+        Kind::Choice if d.why == ALWAYS_WHY => {
+            let kind = d.key.strip_prefix(ALWAYS_KEY).unwrap_or("").to_string();
+            let (yes, label) = match (choice, other) {
+                (Some(n), _) => {
+                    let o = option(n)?;
+                    (o.text == "always", o.label.trim().to_string())
+                }
+                (None, Some(text)) => {
+                    let l = text.to_lowercase();
+                    let ws: Vec<&str> = l.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+                    let plain = ws.len() <= 4 && ws.first().is_some_and(|w| matches!(*w, "yes" | "yep" | "ok" | "okay" | "sure" | "always" | "ja" | "do")) && !ws.iter().any(|w| matches!(*w, "not" | "don" | "no" | "never" | "ask" | "but"));
+                    if !plain && !ws.first().is_some_and(|w| matches!(*w, "no" | "nope" | "keep" | "ask" | "don" | "never" | "not" | "nein")) {
+                        bail!("{}: say \"always\" or \"keep asking me\" (it becomes a behavior you can edit afterwards)", d.id);
+                    }
+                    (plain, text.to_string())
+                }
+                (None, None) => bail!("give {{\"choice\": 0}} (always do this) or {{\"choice\": 1}} (keep asking me)"),
+            };
+            Ok(Act::Always { kind, yes, label })
         }
         // Herdr not answering: the user restarts it; nothing is sent, nothing done.
         Kind::Choice if d.why == HERDR_WHY => {
