@@ -250,7 +250,7 @@ pub fn end_of(s: &str, n: usize) -> String {
 pub fn make(d: &Decision) -> Result<Gist> {
     let of = hash(d);
     if let Some(r) = &d.run {
-        let says = crate::command::parse(&crate::covered::ask(&crate::command::question(&r.command, r.whole, &r.dir, "").1)?)?;
+        let says = crate::command::parse(&crate::covered::ask(&crate::command::question(&r.command, r.whole, &r.dir, "", &Default::default()).1)?)?;
         return Ok(Gist { ask: says.ask, summary: says.summary, of });
     }
     let (ask, summary) = parse(&crate::covered::ask(&prompt(d))?)?;

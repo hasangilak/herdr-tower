@@ -3,7 +3,9 @@
 //! agents' (subagents and workflows write their own), that the prompt shows
 //! on screen. The screen alone holds a long command's end only, wrapped.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use serde_json::Value;
@@ -26,6 +28,8 @@ pub struct Call {
     pub dir: String,
     /// It asks to run outside the agent's sandbox.
     pub unboxed: bool,
+    /// The transcript it is in: its session's, or a helper agent's.
+    pub transcript: PathBuf,
 }
 
 /// The Bash calls of a transcript's last step that have no result yet (an
@@ -52,6 +56,7 @@ pub fn pending(jsonl: &str) -> Vec<Call> {
                         what: text("description").split_whitespace().collect::<Vec<_>>().join(" "),
                         dir: v["cwd"].as_str().unwrap_or("").to_string(),
                         unboxed: input["dangerouslyDisableSandbox"] == true,
+                        ..Default::default()
                     });
                     open.push((c["id"].as_str().unwrap_or("").to_string(), call));
                 }
@@ -67,10 +72,123 @@ pub fn pending(jsonl: &str) -> Vec<Call> {
 /// `path`. None: none of them, or more than one it could be.
 pub fn asked(path: &Path, detail: &str) -> Option<Call> {
     let own = std::fs::read(path).map(|b| String::from_utf8_lossy(&b[b.len().saturating_sub(2 * HELPER_TAIL as usize)..]).into_owned()).unwrap_or_default();
-    if let Some(c) = one_of(pending(&own), detail) {
+    let of = |calls: Vec<Call>, p: &Path| calls.into_iter().map(|c| Call { transcript: p.to_path_buf(), ..c }).collect::<Vec<_>>();
+    if let Some(c) = one_of(of(pending(&own), path), detail) {
         return Some(c);
     }
-    one_of(helpers(&path.with_extension("").join("subagents")).iter().filter_map(|p| tail(p)).flat_map(|t| pending(&t)).collect(), detail)
+    one_of(helpers(&path.with_extension("").join("subagents")).iter().filter_map(|p| tail(p).map(|t| of(pending(&t), p))).flatten().collect(), detail)
+}
+
+// ---- what a session made ----
+
+/// How far a transcript was read, and what it said so far.
+#[derive(Debug, Clone, Default)]
+struct Ledger {
+    read: u64,
+    /// The scratchpad Claude Code recorded last.
+    scratch: Option<String>,
+    /// Calls that make temporary files, by id, until their result says they
+    /// ran: what they name, and when they began (ms).
+    pending: HashMap<String, (Vec<String>, u64)>,
+    /// What calls that ran named there, with when they began and ended.
+    made: Vec<(String, u64, u64)>,
+}
+
+/// What is a session's own in the temporary folders (`crate::command::Own`),
+/// from its transcript at `path` and a helper agent's (`helper`): the
+/// scratchpad Claude Code recorded for it last, what its calls that ran made
+/// there (a file it wrote, what its shell lines made: `command::creates`),
+/// with when each ran, and when its transcript began. Read on from where it
+/// was read last.
+pub fn own(path: &Path, helper: Option<&Path>) -> crate::command::Own {
+    static LEDGERS: OnceLock<Mutex<HashMap<PathBuf, Ledger>>> = OnceLock::new();
+    let all = LEDGERS.get_or_init(Default::default);
+    let mut own = crate::command::Own::default();
+    for (i, p) in std::iter::once(path).chain(helper.filter(|h| *h != path)).enumerate() {
+        // (Read without the lock: a long transcript takes a while the first time.)
+        let mut l = all.lock().unwrap_or_else(|e| e.into_inner()).get(p).cloned().unwrap_or_default();
+        read_on(p, &mut l);
+        if i == 0 {
+            own.scratch = l.scratch.clone();
+            own.since_ms = std::fs::metadata(p).and_then(|m| m.created()).map(|t| t.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_millis() as u64).unwrap_or(u64::MAX);
+        }
+        own.made.extend(l.made.iter().cloned());
+        all.lock().unwrap_or_else(|e| e.into_inner()).insert(p.to_path_buf(), l);
+    }
+    own
+}
+
+/// Reads the whole lines `path` has after where `l` was read to.
+fn read_on(path: &Path, l: &mut Ledger) {
+    use std::io::{BufRead, BufReader, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(path) else { return };
+    if f.metadata().map(|m| m.len()).unwrap_or(0) < l.read {
+        *l = Ledger::default();
+    }
+    if f.seek(SeekFrom::Start(l.read)).is_err() {
+        return;
+    }
+    let (mut r, mut line) = (BufReader::new(f), Vec::new());
+    loop {
+        line.clear();
+        match r.read_until(b'\n', &mut line) {
+            // (A line still being written is read next time.)
+            Ok(n) if n > 0 && line.ends_with(b"\n") => {
+                l.read += n as u64;
+                note(&String::from_utf8_lossy(&line), l);
+            }
+            _ => return,
+        }
+    }
+}
+
+/// What one line of a transcript says of what its session has.
+fn note(line: &str, l: &mut Ledger) {
+    use crate::command::{on_disk, temporary};
+    let has = |s: &str| line.contains(s);
+    let parse = || serde_json::from_str::<Value>(line).ok();
+    // Claude Code's own record of the session (tool output can name the key too).
+    if has("\"scratchpadDirectory\"")
+        && let Some(v) = parse()
+        && v["type"] == "attachment"
+        && v["attachment"]["type"] == "environment"
+        && let Some(s) = v["attachment"]["snapshot"]["scratchpadDirectory"].as_str()
+        && s.ends_with("/scratchpad")
+        && temporary(&on_disk(s))
+    {
+        l.scratch = Some(s.to_string());
+    }
+    if has("\"tool_use\"")
+        && (has("/tmp") || has("/var/folders"))
+        && let Some(v) = parse()
+        && v["type"] == "assistant"
+    {
+        let home = crate::config::home().to_string_lossy().into_owned();
+        for c in v["message"]["content"].as_array().into_iter().flatten().filter(|c| c["type"] == "tool_use") {
+            let made = match c["name"].as_str() {
+                Some("Bash") => crate::command::creates(c["input"]["command"].as_str().unwrap_or(""), &crate::command::Place { dir: v["cwd"].as_str().unwrap_or("").into(), home: home.clone(), ..Default::default() }),
+                Some("Write") => c["input"]["file_path"].as_str().map(on_disk).filter(|p| temporary(p)).into_iter().collect(),
+                _ => vec![],
+            };
+            // (When it began: one not born since isn't its.)
+            if let Some(id) = c["id"].as_str().filter(|_| !made.is_empty())
+                && let Some(from) = v["timestamp"].as_str().and_then(crate::releases::ms_of_iso)
+            {
+                l.pending.insert(id.to_string(), (made, from));
+            }
+        }
+    }
+    // What ran: a result that isn't an error (refused, failed: nothing is counted).
+    if !l.pending.is_empty() && has("\"tool_result\"") && let Some(v) = parse() {
+        for c in v["message"]["content"].as_array().into_iter().flatten().filter(|c| c["type"] == "tool_result") {
+            if let Some((made, from)) = c["tool_use_id"].as_str().and_then(|id| l.pending.remove(id))
+                && c["is_error"] != true
+                && let Some(to) = v["timestamp"].as_str().and_then(crate::releases::ms_of_iso)
+            {
+                l.made.extend(made.into_iter().map(|m| (m, from, to)));
+            }
+        }
+    }
 }
 
 /// The one call of `calls` that `detail` shows: all of it, else a part that is no other's.
@@ -178,9 +296,14 @@ pub fn notes(detail: &str) -> String {
 /// Claude Code asks because somebody wants to be asked about such a command
 /// (a permission rule, an organization's policy, a guard, a hook), or because it
 /// writes to a place it guards itself: never the tower's to wave through.
+/// (Its warnings of a removal speak of rules and guards too, and are none.)
 pub fn wanted(detail: &str) -> Option<&'static str> {
     const WANTED: &[&str] = &["permission rule", "update rules", "organization", "organisation", "guard", "monitor", "policy", "the setting", "hook pretooluse", "requested permissions to", "outside of the sandbox"];
-    let notes = format!(" {} ", notes(detail).to_lowercase().split_whitespace().collect::<Vec<_>>().join(" "));
+    const ITS_OWN: &[&str] = &["cannot be auto-allowed by permission rules", "guard does not help", "guard would not stop this", "guard on it would not stop this", "guard the value with"];
+    let mut notes = format!(" {} ", notes(detail).to_lowercase().split_whitespace().collect::<Vec<_>>().join(" "));
+    for own in ITS_OWN {
+        notes = notes.replace(own, " ");
+    }
     WANTED.iter().any(|w| notes.contains(w)).then_some("Claude Code says a rule wants it asked about")
 }
 
@@ -209,7 +332,7 @@ mod tests {
     #[test]
     fn the_calls_without_a_result_are_the_pending_ones() {
         let mut t = vec![line("m1", "/w", &bash("a", "ls", "List it")), result("a"), line("m2", "/w/shop", &bash("b", "python3 - <<'EOF'\nprint(1)\nEOF", " Count \n it "))];
-        assert_eq!(pending(&t.join("\n")), [Call { command: "python3 - <<'EOF'\nprint(1)\nEOF".into(), what: "Count it".into(), dir: "/w/shop".into(), unboxed: false }]);
+        assert_eq!(pending(&t.join("\n")), [Call { command: "python3 - <<'EOF'\nprint(1)\nEOF".into(), what: "Count it".into(), dir: "/w/shop".into(), unboxed: false, ..Default::default() }]);
         // Several at once, a line each; a step later only its own count.
         t.push(line("m2", "/w/shop", &bash("c", "make", "")));
         assert_eq!(commands(&t).len(), 2);
@@ -273,4 +396,66 @@ mod tests {
             assert!(wanted(&detail(under)).is_some(), "{under}");
         }
     }
+
+    /// What a session made in the temporary folders, read from its transcript
+    /// as it grows: only calls that ran, only Claude Code's own record of its
+    /// scratchpad.
+    #[test]
+    fn a_sessions_own_temporary_files_are_read_from_its_transcript() {
+        let dir = std::env::temp_dir().join(format!("tower-ledger-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s1.jsonl");
+        let said = |id: &str, content: &str| format!(r#"{{"type":"assistant","cwd":"/w/shop","timestamp":"2026-03-02T10:00:00.250Z","message":{{"id":"{id}","content":[{content}]}}}}"#);
+        let result = |id: &str| format!(r#"{{"type":"user","timestamp":"2026-03-02T10:00:03.500Z","message":{{"content":[{{"type":"tool_result","tool_use_id":"{id}","content":"x"}}]}}}}"#);
+        let (from, to) = (crate::releases::ms_of_iso("2026-03-02T10:00:00.250Z").unwrap(), crate::releases::ms_of_iso("2026-03-02T10:00:03.500Z").unwrap());
+        let write = |id: &str, file: &str| serde_json::json!({ "type": "tool_use", "id": id, "name": "Write", "input": { "file_path": file, "content": "x" } }).to_string();
+        let failed = |id: &str| format!(r#"{{"type":"user","message":{{"content":[{{"type":"tool_result","tool_use_id":"{id}","is_error":true,"content":"refused"}}]}}}}"#);
+        let env = |s: &str| format!(r#"{{"type":"attachment","attachment":{{"type":"environment","snapshot":{{"workingDirectory":"/w/shop","scratchpadDirectory":"{s}"}}}}}}"#);
+        let lines = [
+            env("/private/tmp/claude-9/s/111/scratchpad"),
+            said("m1", &bash("a", "mkdir -p /tmp/cart-run && echo 1 > /tmp/cart-run/n.txt", "Make it")),
+            result("a"),
+            said("m2", &bash("b", "mkdir /tmp/cart-other", "Try")),
+            failed("b"),
+            said("m3", &write("c", "/tmp/cart-notes.md")),
+            result("c"),
+            said("m4", &write("d", "/w/shop/notes.md")),
+            result("d"),
+            // A copy of a request, and tool output that names the key: neither is the session's record.
+            format!(r#"{{"type":"api-request-blob","message":{{"content":[{}]}}}}"#, bash("e", "mkdir /tmp/cart-blob", "x")),
+            result("e"),
+            format!(r#"{{"type":"user","message":{{"content":[{{"type":"tool_result","tool_use_id":"z","content":"\"scratchpadDirectory\": \"/private/tmp/claude-9/s/999/scratchpad\""}}]}}}}"#),
+        ];
+        std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+        let own = own(&path, None);
+        assert_eq!(own.scratch.as_deref(), Some("/private/tmp/claude-9/s/111/scratchpad"));
+        let made = |p: &str| (p.to_string(), from, to);
+        assert_eq!(own.made, [made("/private/tmp/cart-run"), made("/private/tmp/cart-run/n.txt"), made("/private/tmp/cart-notes.md")], "each with when its call ran");
+        assert!(own.since_ms > 0 && own.since_ms < u64::MAX);
+        // Read on: a later record and a later call; a line still being written waits.
+        let more = [env("/private/tmp/claude-9/s/222/scratchpad"), said("m5", &bash("f", "touch /tmp/cart-late.txt", "Note")), result("f")].join("\n") + "\n" + &said("m6", &bash("g", "touch /tmp/cart-half", "x"));
+        std::fs::OpenOptions::new().append(true).open(&path).and_then(|mut f| std::io::Write::write_all(&mut f, more.as_bytes())).unwrap();
+        let own = super::own(&path, None);
+        assert_eq!(own.scratch.as_deref(), Some("/private/tmp/claude-9/s/222/scratchpad"), "the last one it recorded");
+        assert_eq!(own.made.last().map(|m| m.0.as_str()), Some("/private/tmp/cart-late.txt"));
+        // A helper agent's calls are the session's too.
+        let helper = dir.join("agent-1.jsonl");
+        std::fs::write(&helper, [said("h1", &bash("h", "mkdir /tmp/cart-helper", "Make")), result("h")].join("\n") + "\n").unwrap();
+        assert!(super::own(&path, Some(&helper)).made.contains(&made("/private/tmp/cart-helper")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Claude Code's warnings of a removal speak of rules and guards: they are none.
+    #[test]
+    fn a_removal_warning_is_no_rule_of_somebodys() {
+        let detail = |under: &str| format!("Bash command\nTidy up\n│ rm -rf \"$OUT/a\"\n{under}");
+        for own in [
+            "│ Dangerous rm operation on possibly-empty variable path: \"$OUT/a\" in `rm -rf \"$OUT/a\"`. This requires explicit approval and cannot be\n│ auto-allowed by permission rules. Pass a literal path, or guard the value with ${NAME:?}.",
+            "│ Dangerous rm operation: when $OUT is normally set, so a guard would not stop this",
+        ] {
+            assert_eq!(wanted(&detail(own)), None, "{own}");
+        }
+        assert!(wanted(&detail("A permission rule denies a command inside this shell -c script")).is_some());
+    }
+
 }

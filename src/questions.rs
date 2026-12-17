@@ -113,6 +113,10 @@ pub struct QuestionSet {
     pub dir: String,
     #[serde(skip)]
     pub held: String,
+    /// What is its session's own in the temporary folders (`crate::calls::own`):
+    /// read for a command that removes something.
+    #[serde(skip)]
+    pub own: crate::command::Own,
     /// What its command does, in plain words (`crate::command`), once read.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub does: Option<crate::command::Says>,
@@ -5980,7 +5984,7 @@ mod risk_floor {
         let mut set = build("t1", "Shop", false, &screen("│ const open = carts.filter((c) => c.open)\n│ console.log(open.length)\n│ EOF"), None, "", "");
         let id = set.id.clone();
         let command = "node - <<'EOF'\nconst carts = all()\nconst open = carts.filter((c) => c.open)\nconsole.log(open.length)\nEOF";
-        set_command(&mut set, crate::calls::Call { command: command.into(), what: "Count the open carts.".into(), dir: "/w".into(), unboxed: false });
+        set_command(&mut set, crate::calls::Call { command: command.into(), what: "Count the open carts.".into(), dir: "/w".into(), unboxed: false, ..Default::default() });
         assert_eq!((set.title.as_str(), set.held.as_str(), set.id), ("Allow: Count the open carts?", "", id));
         let asked = crate::decisions::asked(&QuestionSet { state: crate::daemon::card::SetState { decision: crate::daemon::card::Decision::Escalated, ..Default::default() }, command: set.command, ..build("t1", "Shop", false, &screen("│ EOF"), None, "", "") }).unwrap();
         assert_eq!(asked.run.map(|r| (r.command, r.whole)), Some((command.to_string(), true)));
