@@ -188,7 +188,7 @@ pub fn wanted(detail: &str) -> Option<&'static str> {
 mod tests {
     use super::*;
 
-    const SHADOW: &str = "grep -n \"^export\" published-copy-shadow.service.ts";
+    const EXPORTS: &str = "grep -n \"^export\" cart-totals-by-region.ts";
 
     fn line(id: &str, dir: &str, content: &str) -> String {
         format!(r#"{{"cwd":"{dir}","message":{{"id":"{id}","content":[{content}]}}}}"#)
@@ -221,9 +221,9 @@ mod tests {
 
     #[test]
     fn a_prompt_shows_its_command_however_it_is_wrapped_or_rewritten() {
-        assert!(shows("│ grep -n \"^export\" published-copy-\n│ shadow.service.ts\n│ Dangerous rm operation not ruled out", SHADOW));
+        assert!(shows("│ grep -n \"^export\" cart-totals-\n│ by-region.ts\n│ Dangerous rm operation not ruled out", EXPORTS));
         for (screen, command) in [
-            ("Bash command\nFind it\n│ grep -n \"^export\" published-copy-\n│ shadow.service.ts", SHADOW),
+            ("Bash command\nFind it\n│ grep -n \"^export\" cart-totals-\n│ by-region.ts", EXPORTS),
             ("Bash command · from the \"shop-review\" workflow\nLook\n│ cd /w && rtk git log -3; (rtk ls)", "cd /w && git log -3; (ls)"),
             ("Bash command\nLook\n│ rtk read a.txt | rtk grep x\nThis command requires approval", "cat a.txt | grep x"),
             // Only its end is left on screen.
@@ -233,15 +233,15 @@ mod tests {
         }
         for (screen, command) in [
             // Lines of it, and not all: another command may have them too.
-            ("Bash command\nFind it\n│ grep -n \"^export\" published-copy-", SHADOW),
-            ("Bash command\nFind it\n│ shadow.service.ts", SHADOW),
+            ("Bash command\nFind it\n│ grep -n \"^export\" cart-totals-", EXPORTS),
+            ("Bash command\nFind it\n│ by-region.ts", EXPORTS),
             ("│ EOF", "cat <<'EOF'\nx\nEOF"),
             // A program of that name is no prefix.
             ("Bash command\nRun\n│ ./rtk git status", "./git status"),
         ] {
             assert!(!shows_all(screen, command), "{screen}");
         }
-        assert!(!shows("Bash command\nFind it\n│ rm x", SHADOW) && !shows("Bash command\nFind it", SHADOW));
+        assert!(!shows("Bash command\nFind it\n│ rm x", EXPORTS) && !shows("Bash command\nFind it", EXPORTS));
     }
 
     #[test]

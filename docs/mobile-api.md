@@ -833,7 +833,8 @@ command or live step, the evidence it produces) and `edge_cases`
 (`[{case, checks: [ids]}]`). A PR a plan predicted carries `validation`:
 `{checks: [{id, what, how, evidence, status: planned | passed | failed |
 not_run, proof, by, at_ms}], edge_cases}` (`proof`: the evidence its
-session gave), on the PR wherever `score` is and in a merge decision's
+session gave; a check of the session's own, on a PR no plan predicted, has
+its name as both `id` and `what`: show it once, not as a number), on the PR wherever `score` is and in a merge decision's
 `prs[]`. Show under each PR's row how many planned checks passed and which
 are missing (amber; rose when one failed), and the plan's checks and edge
 cases under each predicted PR. A PR whose planned checks haven't all
