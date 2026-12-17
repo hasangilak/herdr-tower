@@ -488,7 +488,13 @@ turn prints the link), the tower opens one reviewer session for it: same
 space, repo and account, named `<space>-review-<repo>-<n>`, in a checkout
 of its own detached at the PR's head
 (`.tower-worktrees/<space>/review-<repo>-<n>`, where it may read and comment
-but never push, merge or edit). It looks for **critical issues only**
+but never push, merge or edit). A PR in another repo than its session works
+in gets its checkout from that repo's clone under `~/Work`
+(`HERDER_TOWER_PROJECTS` for other roots), up to four folders deep, found by
+its remotes whatever its folder is called (the PR's head and its base branch
+are fetched there, nothing else of it changes); with no clone there, the
+reviewer reads the PR with `gh` from a folder of its own. It looks for
+**critical issues only**
 (wrong behaviour against the goal, a crash, security, data loss, a build or
 test failure, a contract broken with another repo; never style or nits),
 posts each as a `Critical:` comment on the PR, messages the PR's session
