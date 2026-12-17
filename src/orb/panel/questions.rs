@@ -729,10 +729,15 @@ impl Panel {
             return out;
         }
         let question = if tab.question.is_empty() { set.title.clone() } else { tab.question.clone() };
-        out.push(card_title(&question));
+        // A question too long for a headline has a short line made of it (`crate::gist`).
+        let shorter = n == 1 && !d.summary.trim().is_empty() && d.title_full.trim() == question.trim();
+        out.push(card_title(if shorter { d.headline() } else { &question }));
         // A permission is a short card: its answers as buttons, as the dialog has them.
         let short = n == 1 && matches!(set.kind.as_str(), "claude-permission" | "codex-menu");
         if t == 0 {
+            // What it is about: in a sentence or two (a question), or the command or plan itself.
+            let text = if set.detail.trim().is_empty() { &d.detail } else { &set.detail };
+            out.extend(self.about(d, text, if short { 4 } else { 8 }, cx));
             // Who asks (every session that asks the same), and about what.
             let who = asking(d, set);
             let line = if set.context.is_empty() { who } else { format!("{who} · {}", set.context) };
@@ -740,14 +745,6 @@ impl Panel {
             // Why it came to the user, when that takes more than the card's word for it.
             out.extend(d.reason().map(|why| cstat(sentence(&why), false)));
             out.extend(set.scores.as_ref().or(d.scores.as_ref()).map(super::home::scores_stat));
-            if !set.detail.is_empty() {
-                out.push(
-                    div().px_2().py_1().rounded(px(8.0)).bg(rgba(0x0000002e)).font_family("Menlo").text_xs().line_clamp(if short { 4 } else { 8 }).child(set.detail.clone()).into_any_element(),
-                );
-            } else if !d.detail.trim().is_empty() {
-                // The set says nothing more (read before its detail came): the decision's.
-                out.push(super::home::detail_block(&d.detail, if short { 4 } else { 8 }));
-            }
         }
         // The dialog's own options a short card's buttons don't already stand
         // for: folded away until asked for (or one of them is chosen).
@@ -829,7 +826,7 @@ impl Panel {
                                     .child(div().flex_1().min_w_0().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).child(rec.label.clone()))
                                     .when(i == 0, |el| el.child(div().flex_none().text_size(px(11.0)).font_weight(FontWeight::BOLD).child("tower’s pick"))),
                             )
-                            .when(!rec.why.is_empty(), |el| el.child(div().text_size(px(12.0)).opacity(0.82).line_clamp(2).child(rec.why.clone())))
+                            .when(!rec.why.is_empty(), |el| el.child(div().text_size(px(12.0)).opacity(0.82).child(rec.why.clone())))
                             .when(!busy, |el| el.on_click(cx.listener(move |this, _, _, cx| this.tap(&s, t, Choice::Rec(i), cx)))),
                     );
                 }

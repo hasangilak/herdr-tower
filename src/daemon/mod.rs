@@ -29,6 +29,7 @@ pub mod reviews;
 pub mod running;
 pub mod sendq;
 mod describe;
+mod gist;
 pub mod fixes;
 pub mod sessions;
 pub mod state;
@@ -366,6 +367,8 @@ pub fn run() -> Result<()> {
     merges::Merges::new(shared.clone(), prs.clone(), sendq.clone()).start();
     // What each PR in the merge queue does, in words (its description summarized); one without asks its session for one.
     describe::start(prs.clone(), sendq.clone());
+    // What each question in front of the user is about, in a sentence or two.
+    gist::start(decisions.clone());
     // A YouTrack ticket for each PR sessions open in the owners' repos (`[youtrack]`, off unless turned on).
     youtrack::start(prs.clone());
     // A PR in the user's merge queue that conflicts with its base (or fell behind it): its session fixes it first.

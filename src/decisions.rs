@@ -50,6 +50,8 @@ const KEEP_CLOSED: usize = 50;
 const KEY_TEXT: usize = 300;
 /// A decision's `detail` is cut to about this many characters.
 pub const DETAIL: usize = 600;
+/// Its whole text is kept up to this long (`Decision::full`).
+pub const READ: usize = 6000;
 /// The card that offers back what a restart closed (`Book::reopen`): its key, and its `why`.
 pub const REOPEN_KEY: &str = "reopen";
 pub const REOPEN_WHY: &str = "reopen";
@@ -421,6 +423,12 @@ pub struct Decision {
     /// None for a merge (its PRs say it).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub detail: String,
+    /// All of what `detail` is cut from, when it is (see `read`).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub full: String,
+    /// What it asks and says, in short (`crate::gist`): made once, for the words it has.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gist: Option<crate::gist::Gist>,
     /// Why it is the user's: the rule or reason that sent a question to
     /// them, `merge`, the category `tower raise` gave, how a task failed.
     pub why: String,
@@ -500,6 +508,16 @@ impl Decision {
         self.hold.is_some()
     }
 
+    /// What it is about, all of it.
+    pub fn read(&self) -> &str {
+        if self.full.is_empty() { &self.detail } else { &self.full }
+    }
+
+    /// What it is about is `text` now (`end`: as `detail_cut` takes it).
+    pub fn set_detail(&mut self, text: &str, end: bool) {
+        (self.detail, self.full) = (detail_cut(text, end), full_cut(text, end));
+    }
+
     /// How it stands now, as far as a hold minds (`Hold::seen`).
     pub fn seen(&self) -> Seen {
         Seen { prs: self.prs.iter().map(|p| (p.key.clone(), p.sha.clone(), p.checks.clone())).collect(), count: self.count, title: self.title.clone(), detail: self.detail.clone() }
@@ -574,8 +592,12 @@ impl Decision {
             })
             .collect();
         let options: Vec<Value> = self.options.iter().map(|o| json!({ "label": o.label, "why": o.why, "pick": o.pick })).collect();
-        // A long title shows its decision; the rest leads the detail.
-        let (title, rest) = short_title(&self.title);
+        // A long title shows its decision, in the short line made of it, else as much of it as
+        // reads whole; the rest (all of it, when the headline is other words) leads the detail.
+        let (title, rest) = match crate::gist::ask(self) {
+            Some(ask) => (ask, self.title.trim().to_string()),
+            None => short_title(&self.title),
+        };
         let detail = match (rest.is_empty(), self.detail.trim().is_empty()) {
             (true, _) => self.detail.clone(),
             (false, true) => rest,
@@ -591,6 +613,8 @@ impl Decision {
             "title": title,
             "title_full": self.title,
             "detail": detail,
+            "summary": crate::gist::summary(self),
+            "full": crate::gist::more(self),
             "why": self.why,
             "options": options,
             "scores": self.scores,
@@ -731,6 +755,17 @@ pub fn detail_cut(text: &str, end: bool) -> String {
     }
 }
 
+/// All of a text `detail_cut` cuts, up to `READ` characters; empty when it cuts nothing.
+pub fn full_cut(text: &str, end: bool) -> String {
+    let t = text.trim();
+    match t.chars().count() {
+        n if n <= DETAIL => String::new(),
+        n if n <= READ => t.to_string(),
+        _ if end => crate::gist::end_of(t, READ),
+        _ => clip(t, READ),
+    }
+}
+
 /// What a question set's decision shows as its detail: the command a
 /// permission or an approval would run, the plan to approve, the message
 /// that asks (its end).
@@ -855,6 +890,8 @@ pub struct Asked {
     pub title: String,
     /// The set's detail, as the decision shows it (`detail_of`).
     pub detail: String,
+    /// All of it, when that is cut (a message whole, not only its end).
+    pub full: String,
     pub why: String,
     pub options: Vec<Opt>,
     pub tabs: usize,
@@ -964,6 +1001,7 @@ pub fn asked(set: &QuestionSet) -> Option<Asked> {
         who: Who { address: set.session.clone(), name: set.name.clone(), waiting: true, question_id: Some(set.id.clone()) },
         title,
         detail: detail_of(set),
+        full: full_cut(if set.message.is_empty() { &set.detail } else { &set.message }, set.kind == "text"),
         why: set.reason.clone(),
         options: options_of(set),
         tabs: set.tabs.len(),
@@ -1414,7 +1452,7 @@ impl Book {
                     k.kind = Kind::Choice;
                 }
                 if k.detail.trim().is_empty() && !o.detail.trim().is_empty() {
-                    k.detail = o.detail.clone();
+                    (k.detail, k.full) = (o.detail.clone(), o.full.clone());
                 }
                 if space_part(k.space.as_deref()) != space_part(o.space.as_deref()) {
                     k.space = None;
@@ -1562,6 +1600,7 @@ impl Book {
                 d.kind = lead.kind;
                 d.title = lead.title.clone();
                 d.detail = lead.detail.clone();
+                d.full = lead.full.clone();
                 d.why = lead.why.clone();
                 d.options = lead.options.clone();
                 d.scores = lead.scores.clone();
@@ -1681,12 +1720,12 @@ impl Book {
             }
         }
         for (id, state, why, into) in over {
-            let said = self.open.iter().find(|d| d.id == id).map(|d| if d.detail.trim().is_empty() { d.title.clone() } else { d.detail.clone() });
+            let said = self.open.iter().find(|d| d.id == id).map(|d| if d.detail.trim().is_empty() { d.title.clone() } else { d.read().to_string() });
             if let (Some(into), Some(said)) = (into, said)
                 && let Some(m) = self.open.iter_mut().find(|m| m.id == into)
                 && m.detail.trim().is_empty()
             {
-                m.detail = said;
+                m.set_detail(&said, false);
             }
             if self.close(&id, state, now).is_some()
                 && let Some(d) = self.closed.iter_mut().rev().find(|c| c.id == id)
@@ -1755,6 +1794,7 @@ impl Book {
             if d.title != o.title || d.detail != detail || d.options != options {
                 (d.title, d.detail, d.options, d.last_ms) = (o.title, detail, options, now);
             }
+            d.full = full_cut(&o.detail, false);
             return Some(Raised { id: d.id.clone(), fresh: false, folded: false, count: d.count, waiting: 0 });
         }
         let d = Decision {
@@ -1762,6 +1802,7 @@ impl Book {
             kind: Kind::Choice,
             title: o.title,
             detail: detail_cut(&o.detail, false),
+            full: full_cut(&o.detail, false),
             why: REOPEN_WHY.into(),
             options,
             ..Default::default()
@@ -1774,12 +1815,12 @@ impl Book {
     pub fn plan_question(&mut self, a: PlanAsk, now: u64) -> Raised {
         let key = plan_key(&a.plan, &a.question);
         let options: Vec<Opt> = a.options.into_iter().map(|(label, why, pick)| Opt { label, why, pick, ..Default::default() }).collect();
-        let detail = detail_cut(&a.detail, false);
+        let (detail, full) = (detail_cut(&a.detail, false), full_cut(&a.detail, false));
         if let Some(d) = self.open.iter_mut().find(|d| d.key == key) {
-            (d.title, d.detail, d.options, d.last_ms) = (a.title, detail, options, now);
+            (d.title, d.detail, d.full, d.options, d.last_ms) = (a.title, detail, full, options, now);
             return Raised { id: d.id.clone(), fresh: false, folded: false, count: d.count, waiting: 0 };
         }
-        let d = Decision { key, kind: Kind::Choice, space: a.space, title: a.title, detail, why: PLAN_WHY.into(), options, ..Default::default() };
+        let d = Decision { key, kind: Kind::Choice, space: a.space, title: a.title, detail, full, why: PLAN_WHY.into(), options, ..Default::default() };
         Raised { id: self.add(d, now), fresh: true, folded: false, count: 1, waiting: 0 }
     }
 
@@ -1816,9 +1857,10 @@ impl Book {
             if d.title != c.title || d.detail != detail || d.options != options {
                 (d.title, d.detail, d.options, d.last_ms) = (c.title, detail, options, now);
             }
+            d.full = full_cut(&c.detail, false);
             return Some(Raised { id: d.id.clone(), fresh: false, folded: false, count: d.count, waiting: 0 });
         }
-        let d = Decision { key: key.into(), kind: Kind::Choice, title: c.title, detail: detail_cut(&c.detail, false), why: why.into(), options, ..Default::default() };
+        let d = Decision { key: key.into(), kind: Kind::Choice, title: c.title, detail: detail_cut(&c.detail, false), full: full_cut(&c.detail, false), why: why.into(), options, ..Default::default() };
         Some(Raised { id: self.add(d, now), fresh: true, folded: false, count: 1, waiting: 0 })
     }
 
@@ -1863,7 +1905,7 @@ impl Book {
             // but a merge card with nothing to read takes what its session says of it).
             let reads = matches!(d.kind, Kind::Raised | Kind::Choice) || (d.kind == Kind::Merge && d.detail.trim().is_empty());
             if reads && !r.detail.trim().is_empty() {
-                d.detail = detail_cut(&r.detail, false);
+                d.set_detail(&r.detail, false);
             }
             return Raised { id: d.id.clone(), fresh: false, folded: by_key.is_none(), count: d.count, waiting: d.waiting() };
         }
@@ -1884,6 +1926,7 @@ impl Book {
             sessions: r.who.into_iter().collect(),
             title: r.text.trim().to_string(),
             detail: detail_cut(&r.detail, false),
+            full: full_cut(&r.detail, false),
             why: r.why.trim().to_string(),
             options: r.options,
             ..Default::default()
@@ -2646,6 +2689,40 @@ mod tests {
     /// three cards (d7ad277fbca3a, d1c9e62997319, d40d95d8e4dcd). One
     /// account-wide cause is one decision, with every waiting session on it,
     /// whatever space raised it; cards open from before are folded on load.
+    #[test]
+    fn a_long_question_shows_a_short_line_and_a_summary_and_keeps_all_of_it_to_read() {
+        let message = format!("Dev is ahead of production.\n\n{}\n\nMay I open the release PR now? The merge stays yours.", "- **One** change, tested on staging.\n".repeat(60));
+        let question = format!("May I open the release PR from dev into main now, carrying {}and leaving the merge to you?", "the cache switch that stays off, ".repeat(4));
+        let mut set = questions::text_set("t5", "web", &message, "release it");
+        assert!(set.detail.chars().count() == 1500 && set.message == message, "the set keeps the message whole");
+        set.tabs[0].question = question.clone();
+        set.title = question.clone();
+        set.state.decision = crate::daemon::card::Decision::Escalated;
+        let mut b = Book::default();
+        let id = b.sync_questions(&[asked(&set).unwrap()], &|_| State::Stopped, 5).fresh[0].clone();
+        let d = b.find(&id).unwrap().clone();
+        assert!(d.detail.chars().count() <= DETAIL && d.read() == message);
+        // Until its words are made: whole sentences of it, the question as it was asked.
+        let v = d.view(false);
+        assert!(v["summary"].as_str().unwrap().ends_with("The merge stays yours."), "{v}");
+        assert!(!v["summary"].as_str().unwrap().contains(['*', '…']));
+        assert_eq!((v["full"].as_str().unwrap(), v["title_full"].as_str().unwrap()), (message.as_str(), question.as_str()));
+        // Made: its headline and its summary; the question whole leads the detail, for an app that knows neither.
+        let of = crate::gist::hash(&d);
+        b.open[0].gist = Some(crate::gist::Gist { ask: "Open the release PR from dev into main now?".into(), summary: "It carries one switch, still off.".into(), of });
+        let v = b.find(&id).unwrap().view(false);
+        assert_eq!((v["title"].as_str().unwrap(), v["summary"].as_str().unwrap()), ("Open the release PR from dev into main now?", "It carries one switch, still off."));
+        assert!(v["detail"].as_str().unwrap().starts_with(&question));
+        // The same set seen again keeps them; they survive the file.
+        b.sync_questions(&[asked(&set).unwrap()], &|_| State::Stopped, 9);
+        assert!(crate::gist::of(b.find(&id).unwrap()).is_some());
+        let back: Book = serde_json::from_str(&serde_json::to_string(&b).unwrap()).unwrap();
+        assert_eq!(back, b);
+        // A book from before has neither, and reads the same.
+        let old: Decision = serde_json::from_value(json!({ "id": "d1", "kind": "question", "title": "Ship it?", "detail": "The flag is in." })).unwrap();
+        assert_eq!((old.read(), old.view(false)["summary"].as_str().unwrap(), old.view(false)["full"].as_str().unwrap()), ("The flag is in.", "The flag is in.", ""));
+    }
+
     #[test]
     fn one_account_wide_cause_raised_in_several_spaces_is_one_decision() {
         let raise = |space: &str, who: &str, text: &str, detail: &str, options: Vec<Opt>| Raise {

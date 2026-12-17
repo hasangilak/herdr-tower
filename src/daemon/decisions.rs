@@ -137,6 +137,26 @@ impl Decisions {
         crate::config::state_dir().join("decisions.json")
     }
 
+    /// The open ones whose words are too long to read at a glance, with
+    /// nothing short made of them yet (`crate::gist`), in queue order.
+    pub fn without_gist(&self) -> Vec<Decision> {
+        let b = lock(&self.book);
+        b.ordered(crate::history::now_ms()).into_iter().filter(|d| crate::gist::needed(d)).cloned().collect()
+    }
+
+    /// What was made of a decision's words. False: it is over, or says
+    /// something else by now. It is no update to it: one on hold stays
+    /// held, and nobody is told again.
+    pub fn set_gist(&self, id: &str, gist: crate::gist::Gist) -> bool {
+        self.change(|b, _| match b.open.iter_mut().find(|d| d.id == id && crate::gist::hash(d) == gist.of) {
+            Some(d) => {
+                d.gist = Some(gist);
+                true
+            }
+            None => false,
+        })
+    }
+
     fn save(&self, book: &Book) {
         if let Some(path) = &self.path
             && let Err(e) = book.save(path)
@@ -791,7 +811,13 @@ impl Decisions {
         let held: Vec<Value> = held_views(&b, &muted).into_iter().filter(|v| b.find(v["id"].as_str().unwrap_or("")).is_some_and(wanted)).collect();
         let mut v = json!({ "space": space, "count": list.len(), "decisions": list, "on_hold": held });
         if all {
-            v["closed"] = Value::Array(b.closed.iter().rev().filter(|d| wanted(d)).map(|d| d.view(in_muted(d, &muted))).collect());
+            // Those that are over go without all there was to read (each may be pages long): one of them by its id has it.
+            let over = |d: &Decision| {
+                let mut v = d.view(in_muted(d, &muted));
+                v["full"] = json!("");
+                v
+            };
+            v["closed"] = Value::Array(b.closed.iter().rev().filter(|d| wanted(d)).map(over).collect());
         }
         v
     }
