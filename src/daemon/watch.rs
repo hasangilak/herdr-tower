@@ -999,8 +999,8 @@ impl Radar {
         }
         let name = hc::spoken_name(&t);
         let folder = t["cwd"].as_str().unwrap_or("its folder");
-        // A worktree the tower made for it: the tower's to say yes to, nobody is asked.
-        if super::asks::trust_prompt(&shown, folder) == Some(super::asks::Trust::Answer) && super::asks::trust_worktree(address, &name, &shown, folder) {
+        // A folder the tower made for it: the tower's to say yes to, nobody is asked.
+        if super::asks::trust_prompt(&shown, folder) == Some(super::asks::Trust::Answer) && super::asks::trust_ours(address, &name, &shown, folder) {
             return true;
         }
         let report = Pending {

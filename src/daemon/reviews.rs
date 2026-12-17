@@ -151,7 +151,7 @@ pub fn labelled_reviewer(t: &Value) -> bool {
 
 impl Reviews {
     pub fn open(prs: Prs, shared: Shared, hands: Arc<dyn Hands>) -> Reviews {
-        let mut r = Reviews::at(reviews::path(), crate::config::state_dir().join("reviews"), prs, Some(shared), hands);
+        let mut r = Reviews::at(reviews::path(), reviews::folders_dir(), prs, Some(shared), hands);
         r.background = true;
         r
     }

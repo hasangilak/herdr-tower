@@ -581,6 +581,12 @@ pub fn path() -> PathBuf {
     crate::config::state_dir().join("reviews.json")
 }
 
+/// Where a reviewer without a checkout of its PR gets a folder of its own
+/// (`<here>/<its name>`): only the tower makes folders here.
+pub fn folders_dir() -> PathBuf {
+    crate::config::state_dir().join("reviews")
+}
+
 /// A PR as `tower review` is given it: its key (`owner/name#12`), its link,
 /// or its number (`#12`, `12`).
 pub fn pr_of(text: &str) -> Option<(Option<String>, u64)> {
