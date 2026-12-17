@@ -20,6 +20,7 @@ mod briefs;
 mod brain;
 mod brains;
 mod browsers;
+mod calls;
 mod progress;
 mod relay;
 mod scoring;

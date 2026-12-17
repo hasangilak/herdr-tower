@@ -192,19 +192,30 @@ fn parse_reply(out: &str, said: &[Said], items: &[(u64, String)]) -> Result<Vec<
 /// Asks the model once: what it printed. On the default account, else
 /// (it answered that its usage is spent) on each other account in turn.
 pub(crate) fn ask(prompt: &str) -> Result<String> {
+    ask_within(prompt, LIMIT, None)
+}
+
+/// `ask`, all of it (the other accounts too) over in `limit`.
+pub(crate) fn ask_in(prompt: &str, limit: Duration) -> Result<String> {
+    ask_within(prompt, limit, Some(std::time::Instant::now() + limit))
+}
+
+/// `limit`: how long each try has; `until`: when the last one is over.
+fn ask_within(prompt: &str, limit: Duration, until: Option<std::time::Instant>) -> Result<String> {
+    let left = || until.map_or(limit, |u| u.saturating_duration_since(std::time::Instant::now()));
     let list = crate::accounts::list().unwrap_or_default();
     let first = crate::accounts::default_of(&list);
     let mut tried = vec![first.clone()];
-    let mut got = ask_on(prompt, first.as_deref());
+    let mut got = ask_on(prompt, first.as_deref(), left());
     for other in list.iter().map(|a| Some(a.name.clone())) {
-        if !spent(&got) {
+        if !spent(&got) || left().is_zero() {
             break;
         }
         if tried.contains(&other) {
             continue;
         }
         eprintln!("[ask] {} is out of usage: asking on {}", tried.last().cloned().flatten().unwrap_or_default(), other.as_deref().unwrap_or(""));
-        got = ask_on(prompt, other.as_deref());
+        got = ask_on(prompt, other.as_deref(), left());
         tried.push(other);
     }
     got
@@ -220,7 +231,7 @@ fn spent(got: &Result<String>) -> bool {
 }
 
 /// Asks the model once on `account` (None: Claude Code's own login).
-fn ask_on(prompt: &str, account: Option<&str>) -> Result<String> {
+fn ask_on(prompt: &str, account: Option<&str>, limit: Duration) -> Result<String> {
     let cfg = crate::config::Config::load()?;
     let cca = crate::accounts::cca_bin();
     let argv = crate::ticket::argv(cca.as_deref().filter(|_| account.is_some()), account, &cfg.brains.model);
@@ -231,7 +242,7 @@ fn ask_on(prompt: &str, account: Option<&str>) -> Result<String> {
             cmd.env_remove(&key);
         }
     }
-    let (code, out, err) = crate::ticket::run_with_input(cmd, prompt, LIMIT)?;
+    let (code, out, err) = crate::ticket::run_with_input(cmd, prompt, limit)?;
     if code != 0 && !out.trim_start().starts_with('{') {
         let why = err.lines().chain(out.lines()).map(str::trim).find(|l| !l.is_empty()).unwrap_or("it failed");
         bail!("{}: {why}", argv[0].rsplit('/').next().unwrap_or("claude"));

@@ -1455,9 +1455,10 @@ impl Panel {
     }
 
     /// What a card is about, under its headline. A question's: its summary,
-    /// whole, and the whole message on request. A command's or a plan's
-    /// (`verbatim`, the text as it is): its first `lines` lines, the rest
-    /// on request: the user approves those words, so never a retelling.
+    /// whole, and the whole message on request. A command's: what it will
+    /// do, and the command on request. A plan's or an edit's, and a
+    /// command's until it is read (`verbatim`, the text as it is): its first
+    /// `lines` lines, the rest on request.
     pub(super) fn about(&mut self, d: &Decision, text: &str, lines: usize, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let key = format!("text:{}", d.id);
         let open = self.acts(cx).bodies.contains(&key);
@@ -1466,7 +1467,12 @@ impl Panel {
             if !d.summary.trim().is_empty() {
                 out.push(summary_line(d.summary.trim()));
             }
-            if let Some((asked, full)) = d.unshown() {
+            if d.kind == Kind::Permission {
+                out.push(self.read_more(&key, open, "Show the command", cx));
+                if open {
+                    out.push(verbatim(if d.full.trim().is_empty() { text } else { &d.full }.trim().to_string()));
+                }
+            } else if let Some((asked, full)) = d.unshown() {
                 out.push(self.read_more(&key, open, "Full message", cx));
                 if open {
                     let text = [asked, full].iter().filter(|t| !t.is_empty()).copied().collect::<Vec<_>>().join("\n\n");

@@ -107,6 +107,18 @@ pub struct QuestionSet {
     /// pending call), when the screen shows it with its start scrolled away.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub command: String,
+    /// The folder that command runs in, and why the tower never says yes to
+    /// it by itself, whatever it does (empty: nothing speaks against it).
+    #[serde(skip)]
+    pub dir: String,
+    #[serde(skip)]
+    pub held: String,
+    /// What its command does, in plain words (`crate::command`), once read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub does: Option<crate::command::Says>,
+    /// Its command is being read now.
+    #[serde(skip)]
+    pub reading: bool,
     pub tabs: Vec<Tab>,
     /// The tab the dialog shows (`tabs.len()`: the review/submit tab).
     pub current_tab: usize,
@@ -376,7 +388,7 @@ fn tab_bar(l: &str) -> Option<(Vec<(String, bool)>, bool)> {
 }
 
 /// A line of the question without the `│ ` gutter Claude Code draws it behind.
-fn ungutter(l: &str) -> &str {
+pub(crate) fn ungutter(l: &str) -> &str {
     let t = l.trim();
     t.strip_prefix('│').map(str::trim).unwrap_or(t)
 }
@@ -677,6 +689,23 @@ pub fn build(session: &str, name: &str, codex: bool, screen: &Screen, transcript
     q
 }
 
+/// `set` is the prompt of `call`: its whole command, where it runs, and
+/// what its agent says it is for when the prompt's start has scrolled away
+/// (the title was a line from the middle of the code then).
+pub fn set_command(set: &mut QuestionSet, call: crate::calls::Call) {
+    set.held = if !crate::calls::shows_all(&set.detail, &call.command) {
+        "the screen shows another command than the transcript's, or only a part of it".into()
+    } else if call.unboxed {
+        "it asks to run outside its sandbox".into()
+    } else {
+        crate::calls::wanted(&set.detail).unwrap_or_default().into()
+    };
+    if !call.what.is_empty() && !set.detail.lines().next().is_some_and(crate::calls::bash_header) {
+        set.title = format!("Allow: {}?", crate::gist::cut_at_word(call.what.trim_end_matches(['.', ':', '?']), 90));
+    }
+    (set.command, set.dir) = (call.command, call.dir);
+}
+
 /// A permission prompt's title, as the user reads it on a card (on a phone,
 /// often without the dialog): the command (`Allow Bash: touch /tmp/x?`); a
 /// file by its name, in Claude Code's own words ("Do you want to make this
@@ -735,7 +764,7 @@ fn file_name(path: &str) -> &str {
 /// /tmp"); a dialog without one shows the command there instead.
 fn command_purpose(detail: &str) -> Option<String> {
     let mut lines = detail.lines().map(str::trim).filter(|l| !l.is_empty());
-    if lines.next()? != "Bash command" {
+    if !crate::calls::bash_header(lines.next()?) {
         return None;
     }
     let line = lines.find(|l| !l.starts_with("Tip:"))?;
@@ -2047,6 +2076,8 @@ fn removes_files(raw: &str) -> bool {
 /// The 90/10 rule over `text`; `command`: the shell command it asks to run
 /// (its data left out), whose pushes and merges are its git and gh commands.
 pub(crate) fn reason_of(text: &str, command: Option<&str>) -> Option<&'static str> {
+    // (`docker run --rm` takes away only the container it makes itself.)
+    let text = &text.split(' ').filter(|w| *w != "--rm").collect::<Vec<_>>().join(" ");
     let raw = text.to_lowercase();
     let flat = norm(text);
     let ws: Vec<&str> = flat.split(' ').collect();
@@ -2270,7 +2301,7 @@ pub fn whole_command(set: &QuestionSet) -> Option<String> {
         return None;
     }
     let mut lines = set.detail.lines().map(ungutter).filter(|l| !l.is_empty());
-    if lines.next()? != "Bash command" {
+    if !crate::calls::bash_header(lines.next()?) {
         return None;
     }
     let note = |l: &str| l.starts_with("Hook PreToolUse:") || l.ends_with("settings.json to update hooks") || l == "This command requires approval" || countdown_line(l);
@@ -2308,7 +2339,7 @@ fn shell_command_of(set: &QuestionSet, described: bool) -> Option<String> {
         if !described && gutter && !in_gutter {
             continue;
         }
-        if l != "Bash command" {
+        if !crate::calls::bash_header(l) {
             lines.push(l.strip_prefix("$ ").unwrap_or(l).to_string());
         }
     }
@@ -2339,7 +2370,7 @@ fn notice_text(line: &str) -> String {
 }
 
 /// Claude Code's countdown line ("⚠ Claude Code will automatically block this request in 1:41, …").
-fn countdown_line(line: &str) -> bool {
+pub(crate) fn countdown_line(line: &str) -> bool {
     notice_text(line).contains("will automatically block this request")
 }
 
@@ -2347,6 +2378,11 @@ fn countdown_line(line: &str) -> bool {
 /// second: what its id and the screen it is typed into are matched by.
 pub fn steady(detail: &str) -> String {
     detail.lines().map(|l| if countdown_line(l) { "⚠ (it blocks itself after a countdown)" } else { l }).collect::<Vec<_>>().join("\n")
+}
+
+/// The line where Claude Code says why a prompt is sensitive.
+pub(crate) fn sensitive_line(line: &str) -> bool {
+    ungutter(line).starts_with(SENSITIVE)
 }
 
 /// A line of Claude Code's own (`CLAUDE_NOTICES`, or its `⚠` lines).
@@ -2363,7 +2399,7 @@ fn shell_notice(line: &str) -> bool {
 /// The prompt shows its command from the start: Claude Code's "Bash
 /// command" header, or the command in its title (`Allow Bash: …?`).
 fn shows_command_start(set: &QuestionSet) -> bool {
-    set.title.starts_with("Allow Bash") || set.detail.lines().next().is_some_and(|l| l.trim() == "Bash command")
+    set.title.starts_with("Allow Bash") || set.detail.lines().next().is_some_and(crate::calls::bash_header)
 }
 
 /// A Bash prompt whose command's start has scrolled away (no header, no
@@ -2412,42 +2448,6 @@ fn prompt_text(set: &QuestionSet, context: bool, options: bool) -> (String, Opti
         }
     }
     (text, command)
-}
-
-/// The command of the latest Bash call in a transcript that has no result
-/// yet: the one a permission prompt waits on.
-pub fn pending_bash(jsonl: &str) -> Option<String> {
-    let mut pending: Option<(String, String)> = None;
-    for line in jsonl.lines() {
-        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
-        let Some(content) = v["message"]["content"].as_array() else { continue };
-        for c in content {
-            match c["type"].as_str() {
-                Some("tool_use") => {
-                    pending = (c["name"] == "Bash").then(|| (c["id"].as_str().unwrap_or("").to_string(), c["input"]["command"].as_str().unwrap_or("").to_string()));
-                }
-                Some("tool_result") if pending.as_ref().is_some_and(|(id, _)| c["tool_use_id"].as_str() == Some(id)) => pending = None,
-                _ => {}
-            }
-        }
-    }
-    pending.map(|(_, c)| c).filter(|c| !c.is_empty())
-}
-
-/// The transcript's `command` is the one a prompt's detail shows: each
-/// command line on screen (wrapped, so spaces don't count; a cut `…` taken
-/// off) is in it.
-pub fn command_shown(detail: &str, command: &str) -> bool {
-    let flat = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
-    let whole = flat(command);
-    let shown: Vec<String> = detail
-        .lines()
-        .take_while(|l| !claude_notice(l) && !ungutter(l).starts_with(SENSITIVE))
-        .filter(|l| l.trim_start().starts_with('│'))
-        .map(|l| flat(ungutter(l).trim_end_matches('…')))
-        .filter(|l| !l.is_empty())
-        .collect();
-    !shown.is_empty() && shown.iter().all(|l| whole.contains(l.as_str()))
 }
 
 /// The command a shell segment runs (its first word, as a name: `cat`,
@@ -5815,7 +5815,7 @@ mod risk_floor {
         );
         let mut set = prompt(id, "Allow this?", detail, "Make the shadow read follow the published_copy setting");
         if from_transcript {
-            assert!(command_shown(&set.detail, EDIT_COMMAND), "the screen shows the transcript's pending call");
+            assert!(crate::calls::shows_all(&set.detail, EDIT_COMMAND), "the screen shows the transcript's pending call");
             set.command = EDIT_COMMAND.into();
         }
         set
@@ -5845,7 +5845,7 @@ mod risk_floor {
         let (text, command) = prompt_text(&review("q8545a444cee7", "2:00"), true, true);
         assert!(command.is_some() && !text.contains("rule out") && !text.contains("publish") && text.contains("eslint -f json"), "{text}");
         // Another pending call than the one on screen isn't taken.
-        assert!(!command_shown(&edit("q6fab9782c26d", "2:00", false).detail, "python3 other.py"));
+        assert!(!crate::calls::shows(&edit("q6fab9782c26d", "2:00", false).detail, "python3 other.py"));
     }
 
     #[test]
@@ -5921,18 +5921,33 @@ mod risk_floor {
         assert_eq!(must_escalate(&words), Some("it deploys or releases"));
     }
 
+    /// `--rm` takes away the container that very command makes; `rm` is still `rm`.
     #[test]
-    fn a_permission_prompts_command_is_its_pending_bash_call() {
-        let jsonl = [
-            r#"{"message":{"content":[{"type":"tool_use","id":"a","name":"Bash","input":{"command":"ls"}}]}}"#,
-            r#"{"message":{"content":[{"type":"tool_result","tool_use_id":"a","content":"x"}]}}"#,
-            r#"{"message":{"content":[{"type":"text","text":"Now the edit."},{"type":"tool_use","id":"b","name":"Bash","input":{"command":"python3 - <<'EOF'\nprint(1)\nEOF"}}]}}"#,
-        ]
-        .join("\n");
-        assert_eq!(pending_bash(&jsonl).as_deref(), Some("python3 - <<'EOF'\nprint(1)\nEOF"));
-        assert_eq!(pending_bash(&format!("{jsonl}\n{}", r#"{"message":{"content":[{"type":"tool_result","tool_use_id":"b","content":"1"}]}}"#)), None);
-        // A wrapped line on screen is still the transcript's.
-        assert!(command_shown("│ grep -n \"^export\" published-copy-\n│ shadow.service.ts\n│ Dangerous rm operation not ruled out", "grep -n \"^export\" published-copy-shadow.service.ts"));
+    fn a_container_that_goes_away_with_its_command_deletes_nothing() {
+        let why = |c: &str| reason_of(c, Some(c));
+        assert_eq!(why("docker run --rm -p 5599:5432 alpine true"), None);
+        assert_eq!(why("docker run --rm alpine rm x"), Some("it deletes or overwrites"));
+        assert_eq!(why("docker rm shop-db"), Some("it deletes or overwrites"));
+    }
+
+    /// A helper agent's prompt is a Bash prompt like its session's own.
+    #[test]
+    fn a_helper_agents_bash_prompt_is_titled_by_what_it_is_for() {
+        let screen = |detail: &str| Screen { kind: "permission".into(), question: "Do you want to proceed?".into(), detail: detail.into(), ..Default::default() };
+        let title = |detail: &str| build("t1", "Shop", false, &screen(detail), None, "", "").title;
+        assert_eq!(title("Bash command · from the \"shop-review\" workflow\nCount the open carts\n│ node count.mjs"), "Allow: Count the open carts?");
+        // Its start scrolled away: what its agent called it, not a line of the code.
+        let mut set = build("t1", "Shop", false, &screen("│ const open = carts.filter((c) => c.open)\n│ console.log(open.length)\n│ EOF"), None, "", "");
+        let id = set.id.clone();
+        let command = "node - <<'EOF'\nconst carts = all()\nconst open = carts.filter((c) => c.open)\nconsole.log(open.length)\nEOF";
+        set_command(&mut set, crate::calls::Call { command: command.into(), what: "Count the open carts.".into(), dir: "/w".into(), unboxed: false });
+        assert_eq!((set.title.as_str(), set.held.as_str(), set.id), ("Allow: Count the open carts?", "", id));
+        let asked = crate::decisions::asked(&QuestionSet { state: crate::daemon::card::SetState { decision: crate::daemon::card::Decision::Escalated, ..Default::default() }, command: set.command, ..build("t1", "Shop", false, &screen("│ EOF"), None, "", "") }).unwrap();
+        assert_eq!(asked.run.map(|r| (r.command, r.whole)), Some((command.to_string(), true)));
+    }
+
+    #[test]
+    fn claude_codes_notices_are_no_command() {
         assert!(claude_notice("│ Dangerous rm operation not ruled out — the shell may read this command differently than it was parsed"));
         assert!(claude_notice("│ Claude Code can’t be sure it read this command the way the shell will"));
         assert!(!claude_notice("│ rm -rf build"));
