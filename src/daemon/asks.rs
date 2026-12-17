@@ -14,7 +14,7 @@
 //! A set that is the user's is a decision (`decisions`): the same thing
 //! asked by several sessions of a space is one, told once.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet}; use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, bail};
@@ -1005,7 +1005,7 @@ impl Asks {
                     let screen = if cfg!(test) { String::new() } else { hc::run(&["read", address, "--lines", "0"]).map(|o| o.stdout).unwrap_or_default() };
                     let (mut notice, mut title) = read_blocked(&name, &t["status"], &screen, || super::reviews::account_of_terminal(&t));
                     match trust_prompt(&screen, folder_of(&t)) {
-                        Some(Trust::Answer) if trust_worktree(address, &name, &screen, folder_of(&t)) => return None,
+                        Some(Trust::Answer) if trust_ours(address, &name, &screen, folder_of(&t)) => return None,
                         Some(_) => {
                             title = trust_line(folder_of(&t));
                             notice = said_by(&name, &title);
@@ -2579,8 +2579,7 @@ fn edited(path: &str) -> String {
 /// A first-run question on a session's screen: may it trust its folder?
 #[derive(Debug, Clone, PartialEq)]
 pub enum Trust {
-    /// Its folder is a worktree the tower made for it (`worktrees::repo_of`,
-    /// of a repo the user gave a space): the tower says yes itself.
+    /// The tower made its folder for it (`made_for`): the tower says yes itself.
     Answer,
     /// Any other folder: the user's to answer, named plainly (`trust_line`).
     Ask,
@@ -2592,8 +2591,33 @@ pub enum Trust {
 /// waiting for you" and "it shows something the tower can't read" before
 /// the brain said yes.
 pub fn trust_prompt(screen: &str, folder: &str) -> Option<Trust> {
+    trust_prompt_in(screen, folder, &crate::reviews::folders_dir())
+}
+
+/// `trust_prompt`, with the reviewers' own folders in `reviews`.
+fn trust_prompt_in(screen: &str, folder: &str, reviews: &Path) -> Option<Trust> {
     crate::brain::trust_keys(screen, true)?;
-    Some(if crate::worktrees::repo_of(std::path::Path::new(folder)).is_some() { Trust::Answer } else { Trust::Ask })
+    Some(if made_for(folder, reviews).is_some() { Trust::Answer } else { Trust::Ask })
+}
+
+/// What the tower made `folder` as, in the words its yes is recorded with;
+/// None: it didn't make it, and trusting it is the user's to say.
+///
+/// - A space's worktree of a repo the user gave it (`worktrees::repo_of`).
+/// - A reviewer's own folder, right in `reviews` (`reviews::folders_dir`):
+///   what it may do there is the tower's own file (`reviewer_settings`). 17
+///   Dec: 28 reviewers asked the user about theirs, one by one. Told by the
+///   folder, not by the reviewer's label: that is set once `tower start` is
+///   back, and the question can be read before. What a reviewer puts inside
+///   (a clone of a repo) isn't the tower's.
+fn made_for(folder: &str, reviews: &Path) -> Option<&'static str> {
+    let folder = Path::new(folder);
+    if crate::worktrees::repo_of(folder).is_some() {
+        return Some("it is the worktree the tower made for it");
+    }
+    // Herdr gives the folder as the system has it, past any link in the way to the state folder.
+    let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    (real(folder).parent()? == real(reviews)).then_some("it is the folder the tower made for its review")
 }
 
 /// What a session that asks to trust its folder asks, in a card's words:
@@ -2655,21 +2679,45 @@ fn folder_of(t: &Value) -> &str {
     t["foreground"]["cwd"].as_str().or_else(|| t["cwd"].as_str()).unwrap_or("")
 }
 
-/// Says yes to the folder-trust question on `address`'s screen (a worktree
-/// the tower made for it), and writes it down. False: it couldn't.
-pub fn trust_worktree(address: &str, name: &str, screen: &str, folder: &str) -> bool {
-    let Some(keys) = crate::brain::trust_keys(screen, true) else { return false };
-    let mut args = vec!["keys", address];
-    args.extend(keys);
-    if let Err(e) = hc::run(&args) {
-        eprintln!("[questions] {address}: couldn't answer its folder-trust question ({e:#})");
+/// Says yes to the folder-trust question on `address`'s screen (its folder
+/// is one the tower made for it, `made_for`), and writes it down. False: it
+/// couldn't, or the question is still there: the user's to answer then.
+pub fn trust_ours(address: &str, name: &str, screen: &str, folder: &str) -> bool {
+    let Some(why) = made_for(folder, &crate::reviews::folders_dir()) else { return false };
+    let press = |keys: &[&str]| {
+        let mut args = vec!["keys", address];
+        args.extend(keys);
+        hc::run(&args).map(|_| ()).map_err(|e| eprintln!("[questions] {address}: couldn't answer its folder-trust question ({e:#})")).is_ok()
+    };
+    let look = || {
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        hc::run(&["read", address, "--lines", "0"]).map(|o| o.stdout).unwrap_or_default()
+    };
+    if !said_yes(screen, press, look) {
+        eprintln!("[questions] {address}: its folder-trust question is still there: the user's to answer");
         return false;
     }
     let shown = std::path::Path::new(folder.trim_end_matches('/')).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let line = format!("{name} asked whether to trust its folder {shown}; the tower said yes: it is the worktree the tower made for it");
+    let line = format!("{name} asked whether to trust its folder {shown}; the tower said yes: {why}");
     eprintln!("[questions] {address}: {line}");
     crate::history::record_session_as("answered", address, &line, None, true);
     true
+}
+
+/// Presses yes on the folder-trust question on `screen` until it is gone
+/// (`look`: the screen a moment later), from where its cursor is each time,
+/// up to three times: keys that came before the dialog took any are lost,
+/// and nothing would ask again. False: it is still there.
+fn said_yes(screen: &str, press: impl Fn(&[&str]) -> bool, look: impl Fn() -> String) -> bool {
+    let mut screen = screen.to_string();
+    for _ in 0..3 {
+        let Some(keys) = crate::brain::trust_keys(&screen, true) else { return true };
+        if !press(&keys) {
+            return false;
+        }
+        screen = look();
+    }
+    crate::brain::trust_keys(&screen, true).is_none()
 }
 
 /// The same as a decision's title, which names no session (its card shows
@@ -2686,6 +2734,69 @@ pub fn blocked_title(status: &Value) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Claude Code's folder-trust question as a reviewer's own folder gets
+    /// it (both accounts, 17 Dec), its cursor on "No, exit".
+    const REVIEWER_TRUST: &str = " Accessing workspace:\n\n /s/reviews/shop-review-web-12\n\n Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source project, or work from your team).\n\n Claude Code'll be able to read, edit, and execute files here.\n\n \u{26a0} This folder pre-approves 32 tool permissions in .claude/settings.local.json:\n   Bash(gh pr view:*), Bash(gh pr diff:*), Bash(gh pr checkout:*)\n\n These will apply without asking. Only proceed if you trust this configuration.\n\n Trusting this folder loads .claude/settings.local.json.\n Files here can run code and change settings without asking. Security guide\n\n \u{276f} No, exit\n   Yes, I trust this folder\n\n enter to confirm \u{b7} esc to cancel";
+
+    /// 17 Dec: every reviewer without a checkout of its PR asked the user
+    /// whether to trust the folder the tower had just made for it (28 times
+    /// in twelve days); only worktrees got the tower's own yes.
+    #[test]
+    fn the_tower_says_yes_itself_to_trusting_a_folder_it_made() {
+        let of = |folder: &str| trust_prompt_in(REVIEWER_TRUST, folder, Path::new("/s/reviews"));
+        assert_eq!(of("/s/reviews/shop-review-web-12"), Some(Trust::Answer));
+        assert_eq!(of("/s/reviews/shop-review-web-12/"), Some(Trust::Answer));
+        assert_eq!(of("/w/.tower-worktrees/shop/web"), Some(Trust::Answer), "a space's worktree, as before");
+        assert_eq!(of("/w/.tower-worktrees/shop/review-web-12"), Some(Trust::Answer), "a reviewer's checkout");
+        // What the tower didn't make stays the user's: a clone inside, the folders around, a look-alike.
+        for folder in ["/s/reviews/shop-review-web-12/repo", "/s/reviews", "/s", "/w/reviews/shop-review-web-12", "/s/reviews/../web", "/w/web", ""] {
+            assert_eq!(of(folder), Some(Trust::Ask), "{folder}");
+        }
+        assert_eq!(trust_prompt_in("Which database?\n \u{276f} 1. Postgres", "/s/reviews/shop-review-web-12", Path::new("/s/reviews")), None);
+    }
+
+    /// The folder as the system has it (Herdr's), and the state folder
+    /// behind a link: the same one.
+    #[test]
+    fn a_reviewers_folder_is_known_behind_a_link() {
+        let base = std::env::temp_dir().join(format!("tower-trust-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("state/reviews/shop-review-web-12")).unwrap();
+        std::os::unix::fs::symlink(base.join("state"), base.join("link")).unwrap();
+        let real = base.join("state/reviews/shop-review-web-12").canonicalize().unwrap();
+        assert!(made_for(&real.to_string_lossy(), &base.join("link/reviews")).is_some_and(|w| w.contains("review")));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Keys the dialog didn't take are pressed again, from where its cursor
+    /// is; one that never goes is the user's, not a session stuck in silence.
+    #[test]
+    fn a_yes_that_didnt_go_in_is_pressed_again_and_then_asked() {
+        use std::cell::{Cell, RefCell};
+        let on_yes = REVIEWER_TRUST.replace(" \u{276f} No, exit\n   Yes", "   No, exit\n \u{276f} Yes");
+        let run = |screens: Vec<String>, works: bool| {
+            let (pressed, at) = (RefCell::new(Vec::<String>::new()), Cell::new(0));
+            let done = said_yes(
+                REVIEWER_TRUST,
+                |k| {
+                    pressed.borrow_mut().push(k.join(" "));
+                    works
+                },
+                || {
+                    at.set(at.get() + 1);
+                    screens[(at.get() - 1).min(screens.len() - 1)].clone()
+                },
+            );
+            (done, pressed.into_inner())
+        };
+        let gone = "\u{276f} \n  \u{23f5}\u{23f5} auto mode on".to_string();
+        assert_eq!(run(vec![gone.clone()], true), (true, vec!["down enter".to_string()]));
+        // The cursor moved, the enter was lost: only enter the second time.
+        assert_eq!(run(vec![on_yes, gone], true), (true, vec!["down enter".to_string(), "enter".to_string()]));
+        assert_eq!(run(vec![REVIEWER_TRUST.to_string()], true), (false, vec!["down enter".to_string(); 3]));
+        assert_eq!(run(vec![REVIEWER_TRUST.to_string()], false), (false, vec!["down enter".to_string()]));
+    }
 
     fn fixture(name: &str) -> String {
         std::fs::read_to_string(format!("{}/tests/fixtures/questions/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap()
