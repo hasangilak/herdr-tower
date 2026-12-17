@@ -612,6 +612,8 @@ impl Daemon {
         self.sendq.user_said(address, &words, ev.at_ms);
         // A card a brain raised that it waits on may be settled by these words ("i labeled all").
         self.decisions.typed_in(address, &name, &words);
+        // "Don't deploy dev until I've merged the rest": the tower's own yes to dev deploys waits too.
+        self.asks.heard_on_deploys(space.as_deref(), &words, &[], false);
         if self.asks.typed_there(address, &words, ev.at_ms) {
             // An answer to its question, not new work: no agenda, but what the
             // user said there is written down (their conversation with it shows it).
@@ -1217,8 +1219,8 @@ impl Daemon {
                 }
                 self.asks.set_policy(&policy);
             }
-            Request::Recommend { id, recs, decision, reason, none, risk, risk_why, confidence, confidence_why } => {
-                let said = crate::questions::Said { risk: risk.as_deref().and_then(crate::scoring::Risk::parse), risk_why, confidence, confidence_why };
+            Request::Recommend { id, recs, decision, reason, none, risk, risk_why, confidence, confidence_why, asks } => {
+                let said = crate::questions::Said { risk: risk.as_deref().and_then(crate::scoring::Risk::parse), risk_why, confidence, confidence_why, asks };
                 return match self.asks.recommend_scored(&id, &recs, decision.as_deref(), &reason, none, &said) {
                     Ok(set) => Response { ok: true, error: None, state: Some(serde_json::to_value(set).unwrap_or_default()) },
                     Err(e) => Response::err(format!("{e:#}")),
@@ -1583,6 +1585,25 @@ impl Daemon {
         // It waits on this unless it works on something else meanwhile.
         let waiting = t.as_ref().is_none_or(|t| crate::hc::status(t) != crate::hc::SessionStatus::Working);
         let who = live.then(|| crate::decisions::Who { waiting, ..crate::decisions::Who::new(&address, &name) });
+        // A dev deploy, or the deploy label on a PR into dev: the tower says yes to that itself
+        // (`deploys`), and tells the session; nothing is raised. Held back by a migration or the
+        // user's word to wait, the card says so.
+        let mut detail = detail.to_string();
+        if let Some(set) = crate::deploys::raised(&address, space.as_deref(), &text, &detail, &choices).filter(|_| live && self.asks.policy() != "ask-everything") {
+            match self.asks.deploy_read(&set) {
+                Some(crate::deploys::Read::Yes(yes)) => match self.deploy_yes(&address, &name, space.as_deref(), &text, &yes, t.as_ref().and_then(crate::hc::turn)) {
+                    Ok(told) => return told,
+                    // It can't be told: the user's after all, never lost.
+                    Err(e) => {
+                        eprintln!("[deploys] {address}: the tower's yes couldn't be sent, so it is raised: {e:#}");
+                        detail = format!("{}couldn't tell {name}: {e:#}.\n\n{detail}", crate::deploys::HELD).trim().to_string();
+                    }
+                },
+                Some(crate::deploys::Read::Held(held)) => detail = format!("{}{held}.\n\n{detail}", crate::deploys::HELD).trim().to_string(),
+                None => {}
+            }
+        }
+        let detail = detail.as_str();
         // A merge it asks for of a PR it links to: that PR is the tower's to track (as its turn's end
         // would have found it; a session that keeps a background shell never seemed to end one), so
         // the user gets its merge card, and the raise goes into it or ends with the PR.
@@ -1652,6 +1673,34 @@ impl Daemon {
         }
     }
 
+    /// The tower's own yes to a dev deploy (or the deploy label) a brain
+    /// raised about `address`: the session is told, it is written down as
+    /// answered for the user, and whoever raised it hears so. Told a moment
+    /// ago already (its own question, another raise): not sent again.
+    fn deploy_yes(&self, address: &str, name: &str, space: Option<&str>, text: &str, yes: &crate::questions::RuleYes, turn: Option<u64>) -> Result<Response> {
+        let say = yes.choice["other"].as_str().unwrap_or(&yes.label).to_string();
+        let again = self.asks.deploy_told_lately(address, turn, text);
+        if !again {
+            let (added, to, named) = self.sendq.add(address, &format!("[tower] {say}"), &[])?;
+            let (sendq::Added::Sent { id } | sendq::Added::Queued { id, .. }) = added;
+            self.ledger(id, &to, &named, &say, None);
+            self.asks.deploy_told(address, turn, text);
+            let line = format!("answered for you: {text} -> {}, because {}", yes.label, yes.why);
+            eprintln!("[deploys] raised about {address}{}: {line}", space.map(|s| format!(" in {s}")).unwrap_or_default());
+            let record = crate::tell::for_record(crate::tell::level(), "auto");
+            let a = address.to_string();
+            crate::history::later(move || crate::history::record_session_as("answered", &a, &line, Some("auto"), record));
+        }
+        Ok(Response {
+            ok: true,
+            error: None,
+            state: Some(serde_json::json!({
+                "raised": false, "new": false, "answered": true, "answer": say, "session": address, "name": name, "space": space,
+                "next": format!("Nothing was raised: {}. {name} was told{}: \"{say}\" Don't raise or say it.", yes.why, if again { " already" } else { "" }),
+            })),
+        })
+    }
+
     /// `tower answer <decision>` (see `decisions::Decisions::answer_with`),
     /// carried out with this daemon's question sets, queue and ledger. The
     /// Mac's cards and the phone come through here alike.
@@ -1679,7 +1728,18 @@ impl Daemon {
             }
         };
         let plan = |plan: &str, what: &str, answer: &str| self.plans.from_card(plan, what, answer);
-        self.decisions.answer_with(id, body, submit, &decisions::Carry { asks: &self.asks, send: &send, agenda: &agenda, reopen: &reopen, accounts: &accounts, plan: &plan })
+        let was = self.decisions.get(id);
+        let done = self.decisions.answer_with(id, body, submit, &decisions::Carry { asks: &self.asks, send: &send, agenda: &agenda, reopen: &reopen, accounts: &accounts, plan: &plan })?;
+        // What they say on a card a brain raised counts as an answer to what it asks (`standing`), and
+        // about a dev deploy as their word to wait or go. (A question's own card: `Asks::answer_as`.)
+        if let Some(d) = was.filter(crate::decisions::Decision::raised_by_a_brain)
+            && let Some(answer) = done["answer"].as_str()
+        {
+            let agreed = body["choice"].as_u64().and_then(|n| d.options.get(n as usize)).is_some_and(|o| o.pick);
+            let session = d.sessions.first().map(|w| w.address.clone()).unwrap_or_default();
+            self.asks.raised_answered(&session, d.space.as_deref(), &d.title, &d.detail, answer, agreed);
+        }
+        Ok(done)
     }
 
     fn answer_decision(&self, id: &str, body: &serde_json::Value, submit: bool) -> Response {

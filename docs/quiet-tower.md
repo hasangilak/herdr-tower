@@ -17,7 +17,7 @@ brain and narrated.
 
 | Lane | What | How it reaches the user |
 |---|---|---|
-| Yours | A decision only the user can make: merges, deploys, deletes, production data, secrets, money, design choices, a task that failed twice | One card per decision, the orb's amber count, one spoken sentence (if voice is on) |
+| Yours | A decision only the user can make: merges, production deploys, deletes, production data, secrets, money, design choices, a task that failed twice | One card per decision, the orb's amber count, one spoken sentence (if voice is on) |
 | Asked | The answer to something the user said or typed | One reply, where they asked. A command gets a receipt, never a question |
 | Record | Everything else: starts, deliveries, finishes, messages between sessions, routine answers, retries | Written to the record. Never spoken, never pushed |
 
@@ -796,7 +796,7 @@ Make this a rule: when a session in <space> asks "<the decision's title>", answe
   `permission`, a `failed` task or a plain `raised`, and never when the
   title, the reason or the answer is about what the user always decides
   (`decisions::always_yours`: a deploy or release, a delete or overwrite,
-  production, secrets, money).
+  production, secrets, money), nor on the tower's own "Always do this?".
 - The tower's existing behavior flow does the rest: it adds a behavior
   (`tower behavior add`, category "Questions 90/10"), which shows in the
   chat with what changed and can be undone there. The core prompt tells it

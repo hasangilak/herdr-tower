@@ -1254,6 +1254,11 @@ On a `merge` card, offer a text field under its PRs ("Ask for a change to this P
 - `why`: the reason a question went to the user (the tower's words), the
   category a raise gave (`merge`, `deploy`, `delete`, `data`, `secrets`,
   `money`, `design`, `failed`, `waiting`, …), `merge`, or `failed`.
+  `always`: the tower's own "Always do this?", after five same answers in a
+  row to one kind of question. It is a `choice` like any other (two
+  `options`, `sessions` empty, `space` null): show and answer it as one.
+  Words it can't read as yes or no are refused with an error to show. It
+  never offers a rule.
 - `state`: `open` is a card. `answering`: its answer is going in (keys
   into a dialog, or a reply waiting for its session to stop): show
   "Sending your answer", and don't count it. `answered`, `stopped` (over

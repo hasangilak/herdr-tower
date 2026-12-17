@@ -1017,12 +1017,18 @@ answers per question, the best first, and decides by the **90/10 rule**:
 routine questions (naming, which of two reasonable ways, proceed, run the
 tests, edits and commands inside the project, local commits) it answers
 itself, once, with its first recommendation, and the record keeps an
-"Answered for you" line; the rest (deploys, pushes and merges to shared
-branches, deleting, infrastructure, secrets, money, anything outside the
-project or surprising) come to you as a card in the queue, and you hear one
-sentence with what is asked and what the tower would pick. Deploys, pushes, deletes,
+"Answered for you" line; the rest (production deploys, pushes and merges to
+shared branches, deleting, infrastructure, secrets, money, anything outside
+the project or surprising) come to you as a card in the queue, and you hear one
+sentence with what is asked and what the tower would pick. Production deploys, pushes, deletes,
 infrastructure, secrets and money always come to you, whatever the brain
-thinks. Answer with a tap, your own words (typed or spoken, with files), and
+thinks. **Dev deploys** the tower starts itself (and the deploy label on a
+PR into dev), unless a database migration would go out or you said to wait:
+`tower deploys` shows it, `tower deploys wait "not until Monday"` keeps them
+yours and `tower deploys go` gives them back (`--space` for one space).
+After five same answers in a row to one kind of question, in any space, it
+asks once: **Always do this?** A yes writes a behavior you can change or
+remove; `tower scoring` lists them. Answer with a tap, your own words (typed or spoken, with files), and
 the tower types it into the session for you, checking the screen after every
 step and stopping on any surprise. `tower policy keep-moving` lets it answer
 more, `ask-everything` none, `normal` is the default. The design, and what

@@ -744,6 +744,12 @@ impl Decisions {
         lock(&self.book).find(id).cloned()
     }
 
+    /// The open decision kept under `key`.
+    #[cfg(test)]
+    pub fn open_by_key(&self, key: &str) -> Option<Decision> {
+        lock(&self.book).open.iter().find(|d| d.key == key).cloned()
+    }
+
     /// The user answered it (`with`: the option's label, or their words).
     pub fn answered(&self, id: &str, with: &str) -> Option<Decision> {
         let d = self.change(|b, now| b.answered(id, with, now))?;
@@ -1092,6 +1098,15 @@ impl Decisions {
                 let state = self.get(id).map(|d| d.state).unwrap_or(State::Open);
                 Ok(json!({ "ok": true, "id": id, "state": state.word(), "note": text, "prs": prs, "to": reached, "sent": sent, "errors": errors }))
             }
+            Act::Always { kind, yes, label } => {
+                // (Written before the card closes: one that couldn't be stays to be tried again.)
+                let rule = match with.asks.always(&kind, yes) {
+                    Ok(v) => v,
+                    Err(e) => return Err(Refused::Failed(format!("{e:#}"))),
+                };
+                self.answered(id, &label);
+                Ok(json!({ "ok": true, "id": id, "state": "answered", "answer": label, "behavior": rule }))
+            }
             Act::Noted { label } => {
                 self.answered(id, &label);
                 Ok(json!({ "ok": true, "id": id, "state": "answered", "answer": label }))
@@ -1190,6 +1205,12 @@ impl Decisions {
     /// Its id, and whether the user is told now (the first time).
     pub fn offer_herdr(&self, card: Option<crate::failover::Card>) -> Option<(String, bool)> {
         self.offer_own(decisions::HERDR_KEY, card, "herdr", "Herdr's window isn't answering", |b, c, now| b.herdr_hung(c, now))
+    }
+
+    /// "Always do this?" (`crate::standing`) for a kind of question: its
+    /// card's id. Shown in the queue; nothing is said about it.
+    pub fn offer_always(&self, kind: &str, card: crate::failover::Card) -> Option<String> {
+        self.offer_own(&format!("{}{kind}", decisions::ALWAYS_KEY), Some(card), "always", "always do this?", |b, c, now| b.always(kind, c?, now)).map(|(id, _)| id)
     }
 
     /// A card of the tower's own (`key`), changed only when its words or options did.
