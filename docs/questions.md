@@ -338,7 +338,9 @@ the menu check run on what it shows now; if one fails, it escalates instead.
   after it: the user's), and so must all a recursive removal would take
   with it: born since (since the session began, in its scratchpad), no
   `.git` anywhere in it, at most 50,000 things to look through. A command
-  that makes a git work tree deletes nothing of its own. The reader is told
+  that makes a git work tree, moves, links or unpacks things (`mv`, `ln`,
+  `cp -R`, `tar`, `rsync`…) or runs code of another language deletes
+  nothing of its own: what that puts there isn't on the disk yet to look at. The reader is told
   exactly which ones, and only those aren't "deletes". `find -delete`, a
   script that deletes, `$TMPDIR` and a folder an earlier `mktemp` made (its
   name is only known when it runs) are still the user's.

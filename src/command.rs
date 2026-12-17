@@ -91,11 +91,12 @@ pub struct Reading {
 pub fn read(command: &str, place: &Place) -> Reading {
     let home = place.home.trim_end_matches('/').to_string();
     let repo = repo_of(&place.dir, &home);
-    let mut w = Walk { home, repo, start: place.dir.clone(), functions: vec![], made: HashMap::new(), code: vec![], depth: 0, own: place.own.clone(), removes: vec![], makes_git: false };
+    let mut w = Walk { home, repo, start: place.dir.clone(), functions: vec![], made: HashMap::new(), code: vec![], depth: 0, own: place.own.clone(), removes: vec![], makes_git: false, brings: false };
     let mut at = Here { dirs: vec![place.dir.trim_end_matches('/').to_string()], vars: HashMap::new(), contained: false, cd_may_fail: false, moved: false };
     let mut doubt = if command.chars().count() > COMMAND_CHARS { Some("it is too long to read whole".into()) } else { w.script(command, &mut at).err() };
-    // (A git work tree it makes may be in what it deletes, wherever that is in it.)
-    if doubt.is_none() && w.makes_git && !w.removes.is_empty() {
+    // (A git work tree it makes, or what it moves or links there, may be in
+    // what it deletes, wherever that is in it: not on the disk yet to look at.)
+    if doubt.is_none() && (w.makes_git || w.brings) && !w.removes.is_empty() {
         doubt = Some(DELETES.into());
     }
     w.removes.sort();
@@ -109,7 +110,7 @@ pub fn read(command: &str, place: &Place) -> Reading {
 /// session made (`crate::calls::own`); nothing is judged here.
 pub fn creates(command: &str, place: &Place) -> Vec<String> {
     let home = place.home.trim_end_matches('/').to_string();
-    let mut w = Walk { home, repo: None, start: place.dir.clone(), functions: vec![], made: HashMap::new(), code: vec![], depth: 0, own: Own::default(), removes: vec![], makes_git: false };
+    let mut w = Walk { home, repo: None, start: place.dir.clone(), functions: vec![], made: HashMap::new(), code: vec![], depth: 0, own: Own::default(), removes: vec![], makes_git: false, brings: false };
     let mut at = Here { dirs: vec![place.dir.trim_end_matches('/').to_string()], vars: HashMap::new(), contained: false, cd_may_fail: false, moved: false };
     let Some(script) = shell::parse(command) else { return vec![] };
     let (mut out, mut outer) = (vec![], vec![]);
@@ -315,6 +316,9 @@ struct Walk {
     removes: Vec<String>,
     /// It makes a git work tree somewhere (`git worktree add`, `clone`, `init`).
     makes_git: bool,
+    /// It moves, links or unpacks things somewhere (`mv`, `ln`, `cp -R`,
+    /// `tar`), or runs code of another language that may.
+    brings: bool,
 }
 
 /// What a word may be. `known` false: `text` is only how it begins.
@@ -669,6 +673,9 @@ impl Walk {
             return self.own_script(&first, args, None, at);
         }
         let prog = prog.as_str();
+        // (What it moves, links or unpacks somewhere isn't on the disk yet to be looked at.)
+        let recursive = |a: &&str| matches!(*a, "--recursive" | "--archive" | "--no-dereference") || (a.starts_with('-') && !a.starts_with("--") && a.contains(['R', 'r', 'a', 'P']));
+        self.brings |= matches!(prog, "mv" | "ln" | "link" | "tar" | "bsdtar" | "gtar" | "unzip" | "ditto" | "rsync" | "cpio" | "pax" | "7z" | "7za") || (prog == "cp" && strs.iter().any(recursive));
         if READERS.contains(&prog) {
             return self.plain(prog, &strs, args, s, at);
         }
@@ -828,8 +835,8 @@ impl Walk {
             p if p.starts_with("python3.") => self.python(&strs, args, s, &all, at),
             "perl" | "ruby" => {
                 self.names_no_production(&all)?;
-                removes(&strs.join("\n"))?;
-                removes(s.body.as_deref().unwrap_or(""))?;
+                self.unread(&strs.join("\n"))?;
+                self.unread(s.body.as_deref().unwrap_or(""))?;
                 let inline = strs.iter().any(|a| a.starts_with('-') && a.ends_with('e'));
                 if !inline {
                     return match strs.iter().position(|a| !a.starts_with('-')) {
@@ -983,6 +990,15 @@ impl Walk {
         Ok(())
     }
 
+    /// Code the rule doesn't read itself, of another language than the
+    /// shell's: no removal said in it (the reader reads the rest). What it
+    /// does to the disk isn't known, so nothing deleted beside it is known
+    /// to be the session's own.
+    fn unread(&mut self, code: &str) -> Judged {
+        self.brings = true;
+        removes(code)
+    }
+
     /// `abs` is a temporary file or folder of the session's own (`Own`),
     /// where it is written and where it really is, in no git work tree. Its
     /// path as shown to the reader.
@@ -1001,6 +1017,10 @@ impl Walk {
             return ok.then(shown);
         }
         // Where it really is: its folder's real path, and itself when a slash after its name follows a link.
+        // (A slash after what isn't there yet: what it will be isn't known.)
+        if slash && std::fs::symlink_metadata(&lex).is_err() {
+            return None;
+        }
         let real = if slash && Path::new(&lex).is_symlink() { std::fs::canonicalize(&lex).ok().map(|p| p.to_string_lossy().into_owned()) } else { real_place(&lex) }?;
         let (Some(a), Some(b)) = (self.owns(&lex), self.owns(&real)) else { return None };
         // And all it would take with it: made since then too, in no git work tree.
@@ -1267,7 +1287,7 @@ impl Walk {
             // (`source`: in this very shell.)
             Some("here") => self.script(text, at),
             _ if shell => self.script(text, &mut at.clone()),
-            _ => removes(text),
+            _ => self.unread(text),
         }
     }
 
@@ -1378,7 +1398,7 @@ impl Walk {
             match o {
                 // The code stands in the command.
                 "-e" | "--eval" | "-p" | "--print" | "-pe" => {
-                    removes(&strs.join("\n"))?;
+                    self.unread(&strs.join("\n"))?;
                     return args.iter().try_for_each(|a| self.reads(a, at));
                 }
                 "--check" | "-c" | "--version" | "-v" => return Ok(()),
@@ -1402,7 +1422,7 @@ impl Walk {
             k += 1;
         }
         match strs.get(k) {
-            Some(&"-") | None if s.body.is_some() => removes(s.body.as_deref().unwrap_or("")),
+            Some(&"-") | None if s.body.is_some() => self.unread(s.body.as_deref().unwrap_or("")),
             Some(&"-") | None => doubt("the code it runs isn't shown"),
             Some(f) if f.contains("node_modules/.bin/") || f.contains("node_modules/vitest/") || f.contains("node_modules/typescript/") => Ok(()),
             // A test runner's own files are its project's tests.
@@ -1420,7 +1440,7 @@ impl Walk {
                 return if o == "--version" { Ok(()) } else { doubt("how it starts python isn't plain") };
             }
             if o.ends_with('c') {
-                removes(&strs.join("\n"))?;
+                self.unread(&strs.join("\n"))?;
                 return args.iter().try_for_each(|a| self.reads(a, at));
             }
             if o.ends_with('m') {
@@ -1440,7 +1460,7 @@ impl Walk {
         }
         match strs.get(k) {
             Some(&"-") | None if s.body.is_some() => {
-                removes(s.body.as_deref().unwrap_or(""))?;
+                self.unread(s.body.as_deref().unwrap_or(""))?;
                 args.iter().try_for_each(|a| self.reads(a, at))
             }
             Some(&"-") | None => doubt("the code it runs isn't shown"),
@@ -2143,6 +2163,17 @@ mod tests {
             format!("rm -rf {sc}/new && git init -q {sc}/new"),
             format!("git -C {sc} init -q new && rm -rf {sc}/new"),
             format!("mkdir -p {bs}/fresh2 && mv /Users/someone/Downloads/a.txt {bs}/fresh2/ && rm -rf {bs}/fresh2"),
+            // Moved or linked there by the same command: not on the disk yet when it is read.
+            format!("mv {ot}/a.txt {sc}/moved.txt && rm -f {sc}/moved.txt"),
+            format!("mv {ot} {bs}/fresh3 && rm -rf {bs}/fresh3"),
+            format!("ln -s {} {sc}/l2 && rm -rf {sc}/l2/", s(&project)),
+            format!("ln -s {} {sc}/l2 && rm -rf {sc}/l2/build", s(&project)),
+            format!("D=$(mktemp -d) && ln -s {} \"$D/l\" && rm -rf \"$D/l/\"", s(&project)),
+            // Or by code it runs of another language.
+            format!("python3 -c \"import os; os.symlink('{}', '{sc}/l3')\" && rm -rf {sc}/l3/build", s(&project)),
+            format!("node -e \"require('fs').renameSync('{ot}/a.txt', '{sc}/n.txt')\" && rm -f {sc}/n.txt"),
+            // A new folder in the project.
+            "D=$(mktemp -d ./x.XXXX) && rm -rf \"$D\"".into(),
             format!("rm -rf {sc}/shop"),
             format!("rm -f {sc}/shop/a.txt"),
             format!("cd {sc}; rm -rf out"),
