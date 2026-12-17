@@ -388,6 +388,17 @@ pub fn short_title(title: &str) -> (String, String) {
     (head, rest)
 }
 
+/// A shell command a decision is about.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Run {
+    pub command: String,
+    /// All of it is known, not only what its prompt still shows.
+    pub whole: bool,
+    /// The folder it runs in (empty: not known).
+    pub dir: String,
+}
+
 /// What of a decision counts as an update to one on hold.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -430,6 +441,13 @@ pub struct Decision {
     /// All of what `detail` is cut from, when it is (see `read`).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub full: String,
+    /// The shell command it would run (a session's permission prompt, a
+    /// Codex menu): the card says what it does, and has it on request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run: Option<Run>,
+    /// Its command is being read for its session's prompt: its summary comes with it.
+    #[serde(skip)]
+    pub reading: bool,
     /// What it asks and says, in short (`crate::gist`): made once, for the words it has.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gist: Option<crate::gist::Gist>,
@@ -901,6 +919,10 @@ pub struct Asked {
     pub detail: String,
     /// All of it, when that is cut (a message whole, not only its end).
     pub full: String,
+    /// The shell command it would run, what it does (once read), and whether it is being read.
+    pub run: Option<Run>,
+    pub does: Option<crate::command::Says>,
+    pub reading: bool,
     pub why: String,
     pub options: Vec<Opt>,
     pub tabs: usize,
@@ -1002,6 +1024,19 @@ pub fn asked(set: &QuestionSet) -> Option<Asked> {
         Kind::Question => question_title(set),
         _ => set.title.clone(),
     };
+    let run = match set.command.is_empty() {
+        false => Some(Run { command: set.command.clone(), whole: true, dir: set.dir.clone() }),
+        // (Codex asks about edits in such a menu too: only its `$ ` line is a command.)
+        true if set.kind == "codex-menu" && !set.detail.lines().any(|l| l.trim_start().starts_with("$ ")) => None,
+        true => crate::questions::shell_command(set).filter(|c| !c.trim().is_empty()).map(|command| Run { command, ..Default::default() }),
+    };
+    // What the card shows on request: the command itself when all of it is known, else what its prompt shows.
+    let text = match &run {
+        Some(r) if r.whole => &r.command,
+        _ if set.message.is_empty() => &set.detail,
+        _ => &set.message,
+    };
+    let detail = if run.as_ref().is_some_and(|r| r.whole) { detail_cut(text, false) } else { detail_of(set) };
     Some(Asked {
         key: ask_key(set.space.as_deref(), &question_text(set)),
         scores: set.scores.clone(),
@@ -1009,8 +1044,11 @@ pub fn asked(set: &QuestionSet) -> Option<Asked> {
         space: set.space.clone(),
         who: Who { address: set.session.clone(), name: set.name.clone(), waiting: true, question_id: Some(set.id.clone()) },
         title,
-        detail: detail_of(set),
-        full: full_cut(if set.message.is_empty() { &set.detail } else { &set.message }, set.kind == "text"),
+        detail,
+        full: full_cut(text, set.kind == "text"),
+        run,
+        does: set.does.clone(),
+        reading: set.reading,
         why: set.reason.clone(),
         options: options_of(set),
         tabs: set.tabs.len(),
@@ -1610,6 +1648,10 @@ impl Book {
                 d.title = lead.title.clone();
                 d.detail = lead.detail.clone();
                 d.full = lead.full.clone();
+                (d.run, d.reading) = (lead.run.clone(), lead.reading);
+                if let Some(s) = &lead.does {
+                    d.gist = Some(crate::gist::Gist { ask: s.ask.clone(), summary: s.summary.clone(), of: crate::gist::hash(d) });
+                }
                 d.why = lead.why.clone();
                 d.options = lead.options.clone();
                 d.scores = lead.scores.clone();

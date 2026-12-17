@@ -303,6 +303,45 @@ the menu check run on what it shows now; if one fails, it escalates instead.
   it is the user's like every other prompt. Any other target, a second
   target that isn't memory, a reason it doesn't know, or a command that also
   pushes, deletes or the like: as before.
+- **A harmless shell command gets the plain yes** (`src/command.rs`,
+  `Asks::read_command`, `Asks::command_yes`). Two keys, and both must turn:
+  1. **A rule** reads the command's shell lines for sure (`src/shell.rs`: a
+     parser of what zsh, bash and sh agree on; what it can't read is a no)
+     and knows every program in it and what it does with its words. It
+     follows `cd`, variables, loops, functions, `bash -c`, `xargs`, `find
+     -exec`, and reads the project's own scripts it runs. It says no to
+     anything that removes a file (its own temporary ones too), writes over
+     one of the project's that is there already, moves files out of it or applies a patch, that
+     pushes, merges, deploys or opens a PR, reaches another machine or a
+     paid service, reads a secret or a `.env`, stops a program, installs,
+     runs as root, names production, changes what runs by itself (hooks,
+     CI, an agent's settings), or writes outside the project (its worktrees
+     too), the temporary folders and Claude's own notes. An unknown program
+     or option is a no as well.
+  2. **A reader** (one headless call, 20 seconds at most) gets the command,
+     the scripts it runs and what Claude Code wrote under it, and says what
+     it does and which of those harms it may do, each by name. A harm it
+     left out of its answer is no answer.
+
+  Claude Code's warning that it can't rule out a removal ("Dangerous rm
+  operation not ruled out") doesn't make such a command the user's by
+  itself any more: both keys read the command for a removal, and the reader
+  is told of the warning. With either key against it, it counts as before.
+
+  Only a command whose whole text is known: the pending call in the
+  session's transcript, or in a helper agent's (`src/calls.rs`), that is the
+  one on screen. Never one Claude Code asks about because a permission rule,
+  an organization or a guard wants it asked. Both are looked at again right
+  before the yes is typed, with the scripts as they are on the disk then.
+  Otherwise the brain is asked as before, and with `ask-everything` it is
+  the user's like every other.
+- **What the reader says is the card's words too.** A command is code, and
+  its title was often a line of it. The card now says what it will do, in a
+  headline and a sentence or two, and has the command behind "Show the
+  command". It takes a few seconds; until then, and when it can't be made,
+  the card shows the command as before. One known only in part (a Codex
+  menu, a prompt whose transcript can't be read) is told from what is there
+  (`crate::gist`).
 - `cargo test replay_a_captured_prompt -- --ignored --nocapture` with
   `HERDER_TOWER_REPLAY=<a screen>` (and `HERDER_TOWER_REPLAY_CONTEXT=<what
   the session was asked>`) reads a captured screen through the question

@@ -227,11 +227,13 @@ impl Check {
         }
     }
 
-    /// "c2 Shows translated messages on dev", its words cut to a line.
+    /// "c2 Shows translated messages on dev", its words cut to a line. (A
+    /// session's own check is named by its words: said once.)
     pub fn short(&self) -> String {
         let what: String = self.what.chars().take(60).collect();
         let cut = if self.what.chars().count() > 60 { "…" } else { "" };
-        format!("{} {}{cut}", self.id, what.trim_end())
+        let id = if self.id.trim() == self.what.trim() { String::new() } else { format!("{} ", self.id) };
+        format!("{id}{}{cut}", what.trim_end())
     }
 }
 
@@ -1685,5 +1687,15 @@ pub(crate) mod tests {
         assert_eq!(auto_line(&low_pr("main"), true).as_deref(), Some("Yours to merge: it merges into main: that ships to production."));
         let migration = Pr { score: Some(score(&ev("x", "", &["db/migrations/1.sql"]))), ..low_pr("dev") };
         assert_eq!(auto_line(&migration, true), None, "its score says it");
+    }
+
+    /// A check of the session's own is named by its words: the line that says it is missing says them once.
+    #[test]
+    fn a_check_named_by_its_words_is_said_once() {
+        let mut v = Validation::default();
+        v.report_own("Carts keep their delivery", "failed", "two of five lost it", "t1", 1).unwrap();
+        assert_eq!(v.line(), "Checks missing: Carts keep their delivery (failed) (0 of 1 passed)");
+        v.checks[0].id = "c1".into();
+        assert_eq!(v.checks[0].short(), "c1 Carts keep their delivery");
     }
 }

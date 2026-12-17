@@ -311,14 +311,20 @@ impl Decisions {
     }
 
     /// The question sets as they are now: those that are the user's are
-    /// decisions, one per key (`ended`: how a set that is over ended).
-    pub fn sync_questions(&self, sets: &[QuestionSet], ended: &dyn Fn(&str) -> State) {
+    /// decisions, one per key (`ended`: how a set that is over ended;
+    /// `newest`: none newer than these were given yet, asked with the book
+    /// locked).
+    pub fn sync_questions(&self, sets: &[QuestionSet], ended: &dyn Fn(&str) -> State, newest: &dyn Fn() -> bool) {
         let asked: Vec<decisions::Asked> = sets.iter().filter_map(decisions::asked).collect();
         // Nothing asked and nothing open that asks: the usual case, left alone.
-        if asked.is_empty() && !lock(&self.book).open.iter().any(|d| d.kind.asks()) {
-            return;
+        {
+            let b = lock(&self.book);
+            if asked.is_empty() && !b.open.iter().any(|d| d.kind.asks()) {
+                newest();
+                return;
+            }
         }
-        self.round("a question", |b, now| b.sync_questions(&asked, ended, now));
+        self.round("a question", |b, now| if newest() { b.sync_questions(&asked, ended, now) } else { Default::default() });
     }
 
     /// The PRs as they are now: those waiting for a merge are one decision per repo and space.

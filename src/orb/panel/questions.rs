@@ -731,9 +731,10 @@ impl Panel {
         let question = if tab.question.is_empty() { set.title.clone() } else { tab.question.clone() };
         // A question too long for a headline has a short line made of it (`crate::gist`).
         let shorter = n == 1 && !d.summary.trim().is_empty() && d.title_full.trim() == question.trim();
-        out.push(card_title(if shorter { d.headline() } else { &question }));
-        // A permission is a short card: its answers as buttons, as the dialog has them.
+        // A permission is a short card: its answers as buttons, as the dialog has them, and what
+        // it would allow as its headline (the dialog only asks "Do you want to proceed?").
         let short = n == 1 && matches!(set.kind.as_str(), "claude-permission" | "codex-menu");
+        out.push(card_title(if shorter || short && !d.headline().trim().is_empty() { d.headline() } else { &question }));
         if t == 0 {
             // What it is about: in a sentence or two (a question), or the command or plan itself.
             let text = if set.detail.trim().is_empty() { &d.detail } else { &set.detail };
