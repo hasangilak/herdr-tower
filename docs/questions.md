@@ -330,12 +330,18 @@ the menu check run on what it shows now; if one fails, it escalates instead.
   folder itself), what the same command makes first and isn't there yet
   (`mktemp` too), and what an earlier call of the session made there, a
   call that ran (`calls::own`: its `Write`s and what its shell lines made,
-  read on from its transcript and a helper agent's, and younger than the
-  transcript). Each place a target may be must be one, where it is written
-  and where it really is (a link that leads out, a `cd` that may have
-  failed, a git work tree, a temporary folder's own root: the user's). The
-  reader is told exactly which ones, and only those aren't "deletes". `find
-  -delete`, a script that deletes and `$TMPDIR` are still the user's.
+  read on from its transcript and a helper agent's), born while that call
+  ran: one that was there already, or was moved there, keeps its older
+  birth. Each place a target may be must be one, where it is written and
+  where it really is (a link that leads out, a `cd` that may have failed, a
+  git work tree, a temporary folder's own root, a pattern with a slash
+  after it: the user's), and so must all a recursive removal would take
+  with it: born since (since the session began, in its scratchpad), no
+  `.git` anywhere in it, at most 50,000 things to look through. A command
+  that makes a git work tree deletes nothing of its own. The reader is told
+  exactly which ones, and only those aren't "deletes". `find -delete`, a
+  script that deletes, `$TMPDIR` and a folder an earlier `mktemp` made (its
+  name is only known when it runs) are still the user's.
 
   Claude Code's warning that it can't rule out a removal ("Dangerous rm
   operation not ruled out") doesn't make such a command the user's by

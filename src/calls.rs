@@ -87,16 +87,19 @@ struct Ledger {
     read: u64,
     /// The scratchpad Claude Code recorded last.
     scratch: Option<String>,
-    /// Calls that make temporary files, by id, until their result says they ran.
-    pending: HashMap<String, Vec<String>>,
-    made: Vec<String>,
+    /// Calls that make temporary files, by id, until their result says they
+    /// ran: what they name, and when they began (ms).
+    pending: HashMap<String, (Vec<String>, u64)>,
+    /// What calls that ran named there, with when they began and ended.
+    made: Vec<(String, u64, u64)>,
 }
 
 /// What is a session's own in the temporary folders (`crate::command::Own`),
 /// from its transcript at `path` and a helper agent's (`helper`): the
 /// scratchpad Claude Code recorded for it last, what its calls that ran made
 /// there (a file it wrote, what its shell lines made: `command::creates`),
-/// and when its transcript began. Read on from where it was read last.
+/// with when each ran, and when its transcript began. Read on from where it
+/// was read last.
 pub fn own(path: &Path, helper: Option<&Path>) -> crate::command::Own {
     static LEDGERS: OnceLock<Mutex<HashMap<PathBuf, Ledger>>> = OnceLock::new();
     let all = LEDGERS.get_or_init(Default::default);
@@ -167,18 +170,22 @@ fn note(line: &str, l: &mut Ledger) {
                 Some("Write") => c["input"]["file_path"].as_str().map(on_disk).filter(|p| temporary(p)).into_iter().collect(),
                 _ => vec![],
             };
-            if let Some(id) = c["id"].as_str().filter(|_| !made.is_empty()) {
-                l.pending.insert(id.to_string(), made);
+            // (When it began: one not born since isn't its.)
+            if let Some(id) = c["id"].as_str().filter(|_| !made.is_empty())
+                && let Some(from) = v["timestamp"].as_str().and_then(crate::releases::ms_of_iso)
+            {
+                l.pending.insert(id.to_string(), (made, from));
             }
         }
     }
     // What ran: a result that isn't an error (refused, failed: nothing is counted).
     if !l.pending.is_empty() && has("\"tool_result\"") && let Some(v) = parse() {
         for c in v["message"]["content"].as_array().into_iter().flatten().filter(|c| c["type"] == "tool_result") {
-            if let Some(made) = c["tool_use_id"].as_str().and_then(|id| l.pending.remove(id))
+            if let Some((made, from)) = c["tool_use_id"].as_str().and_then(|id| l.pending.remove(id))
                 && c["is_error"] != true
+                && let Some(to) = v["timestamp"].as_str().and_then(crate::releases::ms_of_iso)
             {
-                l.made.extend(made);
+                l.made.extend(made.into_iter().map(|m| (m, from, to)));
             }
         }
     }
@@ -398,7 +405,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tower-ledger-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("s1.jsonl");
-        let said = |id: &str, content: &str| format!(r#"{{"type":"assistant","cwd":"/w/shop","message":{{"id":"{id}","content":[{content}]}}}}"#);
+        let said = |id: &str, content: &str| format!(r#"{{"type":"assistant","cwd":"/w/shop","timestamp":"2026-03-02T10:00:00.250Z","message":{{"id":"{id}","content":[{content}]}}}}"#);
+        let result = |id: &str| format!(r#"{{"type":"user","timestamp":"2026-03-02T10:00:03.500Z","message":{{"content":[{{"type":"tool_result","tool_use_id":"{id}","content":"x"}}]}}}}"#);
+        let (from, to) = (crate::releases::ms_of_iso("2026-03-02T10:00:00.250Z").unwrap(), crate::releases::ms_of_iso("2026-03-02T10:00:03.500Z").unwrap());
         let write = |id: &str, file: &str| serde_json::json!({ "type": "tool_use", "id": id, "name": "Write", "input": { "file_path": file, "content": "x" } }).to_string();
         let failed = |id: &str| format!(r#"{{"type":"user","message":{{"content":[{{"type":"tool_result","tool_use_id":"{id}","is_error":true,"content":"refused"}}]}}}}"#);
         let env = |s: &str| format!(r#"{{"type":"attachment","attachment":{{"type":"environment","snapshot":{{"workingDirectory":"/w/shop","scratchpadDirectory":"{s}"}}}}}}"#);
@@ -420,18 +429,19 @@ mod tests {
         std::fs::write(&path, lines.join("\n") + "\n").unwrap();
         let own = own(&path, None);
         assert_eq!(own.scratch.as_deref(), Some("/private/tmp/claude-9/s/111/scratchpad"));
-        assert_eq!(own.made, ["/private/tmp/cart-run", "/private/tmp/cart-run/n.txt", "/private/tmp/cart-notes.md"]);
+        let made = |p: &str| (p.to_string(), from, to);
+        assert_eq!(own.made, [made("/private/tmp/cart-run"), made("/private/tmp/cart-run/n.txt"), made("/private/tmp/cart-notes.md")], "each with when its call ran");
         assert!(own.since_ms > 0 && own.since_ms < u64::MAX);
         // Read on: a later record and a later call; a line still being written waits.
         let more = [env("/private/tmp/claude-9/s/222/scratchpad"), said("m5", &bash("f", "touch /tmp/cart-late.txt", "Note")), result("f")].join("\n") + "\n" + &said("m6", &bash("g", "touch /tmp/cart-half", "x"));
         std::fs::OpenOptions::new().append(true).open(&path).and_then(|mut f| std::io::Write::write_all(&mut f, more.as_bytes())).unwrap();
         let own = super::own(&path, None);
         assert_eq!(own.scratch.as_deref(), Some("/private/tmp/claude-9/s/222/scratchpad"), "the last one it recorded");
-        assert_eq!(own.made.last().map(String::as_str), Some("/private/tmp/cart-late.txt"));
+        assert_eq!(own.made.last().map(|m| m.0.as_str()), Some("/private/tmp/cart-late.txt"));
         // A helper agent's calls are the session's too.
         let helper = dir.join("agent-1.jsonl");
         std::fs::write(&helper, [said("h1", &bash("h", "mkdir /tmp/cart-helper", "Make")), result("h")].join("\n") + "\n").unwrap();
-        assert!(super::own(&path, Some(&helper)).made.contains(&"/private/tmp/cart-helper".to_string()));
+        assert!(super::own(&path, Some(&helper)).made.contains(&made("/private/tmp/cart-helper")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

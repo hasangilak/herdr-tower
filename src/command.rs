@@ -30,7 +30,7 @@
 //! of the session that ran (`crate::calls::own`).
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -60,11 +60,20 @@ pub struct Place {
 pub struct Own {
     /// Its scratchpad, as Claude Code recorded it: all in it is the session's.
     pub scratch: Option<String>,
-    /// Files and folders its earlier calls made there, calls that ran.
-    pub made: Vec<String>,
-    /// When its transcript began (ms): what is older isn't its own.
+    /// Files and folders its earlier calls that ran named there, each with
+    /// when that call began and ended (ms): one is made by it only when it
+    /// was born then (one that was there already, or moved there, keeps its
+    /// older birth).
+    pub made: Vec<(String, u64, u64)>,
+    /// When its transcript began (ms): what is older in its scratchpad was
+    /// moved there, not made.
     pub since_ms: u64,
 }
+
+/// How long after a call's end its result is written, at most (ms).
+const CALL_SLACK_MS: u64 = 2_000;
+/// The most a recursive removal is looked through for what it would take with it.
+const SCAN_MAX: usize = 50_000;
 
 /// What the shell part of a command is, by rule.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -82,9 +91,13 @@ pub struct Reading {
 pub fn read(command: &str, place: &Place) -> Reading {
     let home = place.home.trim_end_matches('/').to_string();
     let repo = repo_of(&place.dir, &home);
-    let mut w = Walk { home, repo, start: place.dir.clone(), functions: vec![], made: HashMap::new(), code: vec![], depth: 0, own: place.own.clone(), removes: vec![] };
+    let mut w = Walk { home, repo, start: place.dir.clone(), functions: vec![], made: HashMap::new(), code: vec![], depth: 0, own: place.own.clone(), removes: vec![], makes_git: false };
     let mut at = Here { dirs: vec![place.dir.trim_end_matches('/').to_string()], vars: HashMap::new(), contained: false, cd_may_fail: false, moved: false };
-    let doubt = if command.chars().count() > COMMAND_CHARS { Some("it is too long to read whole".into()) } else { w.script(command, &mut at).err() };
+    let mut doubt = if command.chars().count() > COMMAND_CHARS { Some("it is too long to read whole".into()) } else { w.script(command, &mut at).err() };
+    // (A git work tree it makes may be in what it deletes, wherever that is in it.)
+    if doubt.is_none() && w.makes_git && !w.removes.is_empty() {
+        doubt = Some(DELETES.into());
+    }
     w.removes.sort();
     w.removes.dedup();
     Reading { doubt, code: w.code, removes: w.removes }
@@ -96,7 +109,7 @@ pub fn read(command: &str, place: &Place) -> Reading {
 /// session made (`crate::calls::own`); nothing is judged here.
 pub fn creates(command: &str, place: &Place) -> Vec<String> {
     let home = place.home.trim_end_matches('/').to_string();
-    let mut w = Walk { home, repo: None, start: place.dir.clone(), functions: vec![], made: HashMap::new(), code: vec![], depth: 0, own: Own::default(), removes: vec![] };
+    let mut w = Walk { home, repo: None, start: place.dir.clone(), functions: vec![], made: HashMap::new(), code: vec![], depth: 0, own: Own::default(), removes: vec![], makes_git: false };
     let mut at = Here { dirs: vec![place.dir.trim_end_matches('/').to_string()], vars: HashMap::new(), contained: false, cd_may_fail: false, moved: false };
     let Some(script) = shell::parse(command) else { return vec![] };
     let (mut out, mut outer) = (vec![], vec![]);
@@ -300,6 +313,8 @@ struct Walk {
     own: Own,
     /// The session's own temporary files and folders it deletes (`removes`).
     removes: Vec<String>,
+    /// It makes a git work tree somewhere (`git worktree add`, `clone`, `init`).
+    makes_git: bool,
 }
 
 /// What a word may be. `known` false: `text` is only how it begins.
@@ -978,36 +993,39 @@ impl Walk {
         }
         let shown = || lex.replace(FRESH, "a new temporary folder (mktemp)").replace(&on_disk(FRESH), "a new temporary folder (mktemp)");
         // A pattern: only in its last part, right in its scratchpad or below.
+        // (Not with a slash after it: through the links it may match. All in its folder new.)
         if lex.contains(['*', '?', '[', '{']) {
             let (dir, last) = lex.rsplit_once('/')?;
             let scratch = on_disk(self.own.scratch.as_deref()?);
-            let ok = !dir.contains(['*', '?', '[', '{']) && !last.is_empty() && (dir == scratch || inside(dir, &scratch)) && real_place(dir).is_some_and(|r| r == dir) && !in_git(dir);
+            let ok = !slash && !dir.contains(['*', '?', '[', '{']) && !last.is_empty() && (dir == scratch || inside(dir, &scratch)) && real_place(dir).is_some_and(|r| r == dir) && !in_git(dir) && all_new(dir, self.own.since_ms, false);
             return ok.then(shown);
         }
         // Where it really is: its folder's real path, and itself when a slash after its name follows a link.
         let real = if slash && Path::new(&lex).is_symlink() { std::fs::canonicalize(&lex).ok().map(|p| p.to_string_lossy().into_owned()) } else { real_place(&lex) }?;
-        ([&lex, &real].iter().all(|p| self.owns(p)) && !in_git(&lex) && !in_git(&real)).then(shown)
+        let (Some(a), Some(b)) = (self.owns(&lex), self.owns(&real)) else { return None };
+        // And all it would take with it: made since then too, in no git work tree.
+        (!in_git(&lex) && !in_git(&real) && all_new(&real, a.max(b), true)).then(shown)
     }
 
     /// `p` (a path on the disk) is in the session's scratchpad, is made by
-    /// this command and isn't there yet, or was made by an earlier call of it.
-    fn owns(&self, p: &str) -> bool {
+    /// this command and isn't there yet, or was made by an earlier call of
+    /// it: since when (ms) all in it is new.
+    fn owns(&self, p: &str) -> Option<u64> {
         let under = |m: &str| p == m || inside(p, m);
         // Its scratchpad: all in it, never the folder itself.
         if self.own.scratch.as_deref().is_some_and(|s| inside(p, &on_disk(s))) {
-            return true;
-        }
-        if under(&on_disk(FRESH)) {
-            return true;
+            return Some(self.own.since_ms);
         }
         // Made by this command, before: only what isn't there now is new.
-        if self.made.keys().map(|m| on_disk(m)).any(|m| under(&m) && made_place(&m) && !Path::new(&m).exists()) {
-            return true;
+        if under(&on_disk(FRESH)) || self.made.keys().map(|m| on_disk(m)).any(|m| under(&m) && made_place(&m) && !Path::new(&m).exists()) {
+            return Some(0);
         }
-        // Made by an earlier call of the session, after it began.
-        self.own.made.iter().map(|m| on_disk(m)).any(|m| {
-            let born = std::fs::symlink_metadata(&m).ok().and_then(|x| x.created().ok()).map(|t| t.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64);
-            under(&m) && made_place(&m) && born.is_none_or(|b| b >= self.own.since_ms) && self.own.scratch.as_deref().is_none_or(|s| !inside(&on_disk(s), &m))
+        // Made by an earlier call of the session: born while that call ran.
+        let mine = |m: &str| under(m) && made_place(m) && self.own.scratch.as_deref().is_none_or(|s| !inside(&on_disk(s), m));
+        self.own.made.iter().map(|(m, from, to)| (on_disk(m), *from, *to)).filter(|(m, ..)| mine(m)).find_map(|(m, from, to)| match born_ms(&m) {
+            Some(b) => (b >= from && b <= to.saturating_add(CALL_SLACK_MS)).then_some(from),
+            // (Gone: nothing of it is left to remove.)
+            None => (!Path::new(&m).exists()).then_some(from),
         })
     }
 
@@ -1276,6 +1294,7 @@ impl Walk {
             k += 1;
         }
         let Some(sub) = strs.get(k) else { return Ok(()) };
+        self.makes_git |= matches!(*sub, "worktree" | "clone" | "init" | "submodule");
         let at = &there;
         if matches!(*sub, "add" | "init" | "mv" | "apply" | "commit" | "fetch" | "branch" | "tag" | "stash" | "worktree" | "checkout" | "switch") && !self.at_home(at) {
             return doubt("it changes a repository that isn't its own");
@@ -1768,6 +1787,39 @@ fn real_place(p: &str) -> Option<String> {
     }
 }
 
+/// When `p` was born (ms): the thing itself, not what a link points to.
+fn born_ms(p: &str) -> Option<u64> {
+    std::fs::symlink_metadata(p).ok()?.created().ok().map(|t| t.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64)
+}
+
+/// `p` and all a recursive removal of it would take with it (not following
+/// links) was born at `since` (ms) or after, and none of it is a git work
+/// tree's: nothing moved there from elsewhere, and not too much to look
+/// through. Nothing there: so. `itself`: `p` too, not only what is in it.
+fn all_new(p: &str, since: u64, itself: bool) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(p) else { return !Path::new(p).exists() };
+    if itself && born_ms(p).is_none_or(|b| b < since) {
+        return false;
+    }
+    let (mut dirs, mut left) = (if meta.is_dir() { vec![PathBuf::from(p)] } else { vec![] }, SCAN_MAX);
+    while let Some(d) = dirs.pop() {
+        let Ok(entries) = std::fs::read_dir(&d) else { return false };
+        for e in entries {
+            let Ok(e) = e else { return false };
+            let Some(l) = left.checked_sub(1) else { return false };
+            left = l;
+            let path = e.path();
+            if e.file_name() == ".git" || born_ms(&path.to_string_lossy()).is_none_or(|b| b < since) {
+                return false;
+            }
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                dirs.push(path);
+            }
+        }
+    }
+    true
+}
+
 /// `p` is in a git work tree, or is one: a project's, never temporary to delete.
 fn in_git(p: &str) -> bool {
     let mut at = Some(Path::new(p));
@@ -2019,20 +2071,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         let s = |p: &std::path::Path| p.to_string_lossy().into_owned();
         let (scratch, theirs, made, other, project) = (base.join("s/1234/scratchpad"), base.join("s/5678/scratchpad"), base.join("run-a"), base.join("cart-cache"), base.join("work/shop"));
-        for d in [scratch.join("out"), theirs.join("out"), made.join("sub"), other.clone(), project.join("build"), scratch.join("shop/.git")] {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+        for d in [scratch.join("out"), theirs.join("out"), made.join("sub"), other.clone(), project.join("build"), scratch.join("shop/.git"), scratch.join("runs/wt"), scratch.join("tree"), scratch.join("links")] {
             std::fs::create_dir_all(d).unwrap();
         }
-        for f in [scratch.join("out/a.json"), made.join("sub/a.txt"), other.join("a.txt"), project.join("notes.txt")] {
+        // (A linked worktree has a `.git` file, deep in a folder or right in it.)
+        for f in [scratch.join("out/a.json"), made.join("sub/a.txt"), other.join("a.txt"), project.join("notes.txt"), scratch.join("runs/wt/.git"), scratch.join("tree/.git")] {
             std::fs::write(f, "x").unwrap();
         }
         std::os::unix::fs::symlink(&project, scratch.join("link")).unwrap();
-        let own = Own { scratch: Some(s(&scratch)), made: vec![on_disk(&s(&made))], since_ms: 0 };
+        std::os::unix::fs::symlink(&project, scratch.join("links/shop")).unwrap();
+        // Its earlier call that made `run-a` ran a minute around now.
+        let own = Own { scratch: Some(s(&scratch)), made: vec![(on_disk(&s(&made)), now - 60_000, now + 60_000)], since_ms: now - 60_000 };
         let place = Place { dir: s(&project), home: "/Users/someone".into(), own: own.clone() };
         let (sc, md, ot, bs) = (s(&scratch), s(&made), s(&other), s(&base));
         for c in [
             format!("rm -rf {sc}/out"),
             format!("S={sc}; rm -rf \"$S/out\" && ls \"$S\""),
             format!("rm -f {sc}/out/*.json"),
+            format!("rm -f {sc}/links/*"),
             format!("for d in out gone; do rm -rf \"{sc}/$d\"; done"),
             format!("cd {sc} && rm -rf out"),
             format!("rm -rf {md}/sub"),
@@ -2046,8 +2103,22 @@ mod tests {
             assert_eq!(r.doubt, None, "{c}");
             assert!(!r.removes.is_empty(), "{c}");
         }
-        let older = Place { own: Own { since_ms: u64::MAX, ..own.clone() }, ..place.clone() };
-        assert_eq!(read(&format!("rm -rf {md}/sub"), &older).doubt.as_deref(), Some(DELETES), "made before the session began: not its own");
+        // A folder that was there before the call that named it (`mkdir -p`, `cp` onto it, `mv` there): not its own.
+        let later = Place { own: Own { made: vec![(on_disk(&md), now + 60_000, now + 120_000)], ..own.clone() }, ..place.clone() };
+        assert_eq!(read(&format!("rm -rf {md}/sub"), &later).doubt.as_deref(), Some(DELETES), "there before the call that named it");
+        // Nor what was put in such a folder since.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+        std::fs::write(made.join("late.txt"), "x").unwrap();
+        let named = Place { own: Own { made: vec![(on_disk(&md), since, since + 60_000)], ..own.clone() }, ..place.clone() };
+        assert_eq!(read(&format!("rm -f {md}/late.txt"), &named).doubt.as_deref(), Some(DELETES), "in a folder that was there before");
+        assert_eq!(read(&format!("rm -f {md}/late.txt"), &place).doubt, None, "in one its call made");
+        // In its scratchpad, but older than the session: moved there, not made.
+        let moved = Place { own: Own { since_ms: now + 60_000, ..own.clone() }, ..place.clone() };
+        for c in [format!("rm -f {sc}/out/a.json"), format!("rm -rf {sc}/out"), format!("rm -f {sc}/out/*.json")] {
+            assert_eq!(read(&c, &moved).doubt.as_deref(), Some(DELETES), "{c}");
+        }
+        assert_eq!(read(&format!("rm -rf {sc}/gone"), &moved).doubt, None, "nothing there: nothing to lose");
         for c in [
             // In a temporary folder, but not made by it.
             format!("rm -f {ot}/a.txt"),
@@ -2065,6 +2136,13 @@ mod tests {
             // Out through a link, a project's work tree, a folder a cd may not have reached.
             format!("rm -rf {sc}/link/"),
             format!("rm -rf {sc}/link/build"),
+            format!("rm -rf {sc}/links/*/"),
+            // A git work tree in what it deletes, or made by the same command.
+            format!("rm -rf {sc}/runs"),
+            format!("rm -rf {sc}/tree"),
+            format!("rm -rf {sc}/new && git init -q {sc}/new"),
+            format!("git -C {sc} init -q new && rm -rf {sc}/new"),
+            format!("mkdir -p {bs}/fresh2 && mv /Users/someone/Downloads/a.txt {bs}/fresh2/ && rm -rf {bs}/fresh2"),
             format!("rm -rf {sc}/shop"),
             format!("rm -f {sc}/shop/a.txt"),
             format!("cd {sc}; rm -rf out"),
