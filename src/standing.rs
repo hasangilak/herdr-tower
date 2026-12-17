@@ -537,7 +537,7 @@ mod tests {
             ("commit+open PR dev", &["Commit this and open a PR into dev?", "Commit, then open the PR into dev?"]),
             ("run tests", &["Should I run the full test suite again?", "Re-run the tests now?"]),
             ("check dev page", &["Should I check the page on dev?", "Verify the two pages on dev now?"]),
-            ("where: ticket", &["Where should the ticket go?", "Where should the new 'Dates' ticket go?"]),
+            ("where: ticket", &["Where should this ticket go?", "Where should the new 'Oven' ticket go?"]),
         ] {
             for q in all {
                 assert_eq!(kind(q).as_deref(), Some(want), "{q}");
@@ -675,7 +675,7 @@ mod tests {
             ("The lockfile changed. Shall I run npm ci before the tests?", "install dependencies", Some("install dependencies")),
             ("Two tests fail on dev only. Look at them there?", "run tests", Some("run dev tests")),
             ("Current sprint, or the next one?", "which sprint for the ticket", Some("which: sprint ticket")),
-            ("Keep the commit and open a PR with it, as before?", "commit and open a PR", Some("commit+open PR")),
+            ("Keep the oven commit and open a PR with it?", "commit and open a PR", Some("commit+open PR")),
             // It leaves out an action the question has.
             ("The date bug is clear now: create a ticket for it and close the old PR?", "create a ticket", None),
             // It says too little, or nothing.

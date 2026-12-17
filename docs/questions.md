@@ -241,7 +241,8 @@ the menu check run on what it shows now; if one fails, it escalates instead.
   (`gh workflow run <file> --ref dev`, `gh pr edit <n> --add-label deploy`) or
   raised by a brain, the tower says yes itself, in its own words: dev only,
   merge nothing, stop if a migration would go out. It reads the question clause
-  by clause and takes it only when the deploy (or label) is all it asks. The
+  by clause and takes it only when the deploy (or label) is all it asks; after
+  "and" or "then" it knows only a look at the result, and anything else is the user's. The
   label needs a PR the tower follows with dev as its base. Still the user's: a
   deploy that would carry a database migration (the PR's review score, and what
   was merged into dev since its last known deploy, or in the last day when none

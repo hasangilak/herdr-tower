@@ -452,13 +452,6 @@ struct DeployTold {
     text: String,
 }
 
-/// What `a` and `b` ask is the same deploy: the same words, or the same PRs named.
-fn same_deploy(a: &str, b: &str) -> bool {
-    let words = |t: &str| t.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect::<Vec<_>>();
-    let prs = crate::deploys::numbers_in(a);
-    words(a) == words(b) || (!prs.is_empty() && prs == crate::deploys::numbers_in(b))
-}
-
 /// Why the tower said yes itself to a prompt that only writes Claude's memory.
 pub const MEMORY_YES: &str = "it only writes Claude's own memory, notes or files in its own folder (a plain yes, this once)";
 
@@ -2050,14 +2043,19 @@ impl Asks {
         self.deploys_told.lock().unwrap_or_else(|e| e.into_inner()).insert(session.to_string(), DeployTold { at_ms: crate::history::now_ms(), turn, text: text.into() });
     }
 
-    /// It was told so a moment ago (`DEPLOY_TOLD_MS`), about what `text`
-    /// asks: the same deploy in its words, or asked before that yes was
-    /// taken in (`turn`: the session's now). Another deploy, asked after it,
-    /// is told on its own.
+    /// It was told so a moment ago (`DEPLOY_TOLD_MS`), and `text` asks for
+    /// nothing else: a dev deploy takes out everything on dev, so another
+    /// raise is the same one in other words, until the session is past the
+    /// turn that yes started (`turn`: its count now). Another PR than the
+    /// one that yes named is another ask.
     pub fn deploy_told_lately(&self, session: &str, turn: Option<u64>, text: &str) -> bool {
         let told = self.deploys_told.lock().unwrap_or_else(|e| e.into_inner());
         let Some(t) = told.get(session).filter(|t| crate::history::now_ms().saturating_sub(t.at_ms) < DEPLOY_TOLD_MS) else { return false };
-        same_deploy(&t.text, text) || t.turn.zip(turn).is_some_and(|(then, now)| now <= then)
+        let (before, now) = (crate::deploys::numbers_in(&t.text), crate::deploys::numbers_in(text));
+        if !before.is_empty() && !now.is_empty() {
+            return now.iter().all(|n| before.contains(n));
+        }
+        t.turn.zip(turn).is_none_or(|(then, now)| now <= then + 1)
     }
 
     /// The user answered `set` on its card: on one that asks for a dev
@@ -3253,7 +3251,8 @@ mod tests {
         assert!(a.deploy_told_lately("t3da", None, "Should I start the dev deploy now?"));
         a.deploy_told("t3da", Some(4), "Should I start the dev deploy now?");
         assert!(a.deploy_told_lately("t3da", Some(4), "Deploy dev now so the date fix goes live?"), "that yes isn't taken in yet");
-        assert!(!a.deploy_told_lately("t3da", Some(5), "Deploy dev now so the filter goes live?"));
+        assert!(a.deploy_told_lately("t3da", Some(5), "Deploy dev now so the date fix goes live?"), "it is on that yes's turn");
+        assert!(!a.deploy_told_lately("t3da", Some(6), "Deploy dev now so the filter goes live?"), "it is past it");
         a.deploy_told("t3da", Some(4), "PR #12 needs your deploy label");
         assert!(a.deploy_told_lately("t3da", Some(5), "Add the deploy label to #12 into dev?"));
         assert!(!a.deploy_told_lately("t3da", Some(5), "Add the deploy label to #14 into dev?"));

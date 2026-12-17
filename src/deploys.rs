@@ -262,7 +262,7 @@ const NEVER: &[&str] = &[
     "prod", "production", "main", "master", "trunk", "release", "releases", "releasing", "promote", "promotes", "promoting", "customers", "staging", "hotfix", "failed", "fails", "failing", "failure",
     "broke", "broken", "breaks", "crashed", "crashes", "rollback", "rolled", "revert", "reverts", "again", "retry", "cancelled", "canceled", "stuck",
     // Something to decide or do beside it.
-    "decide", "decision", "choose", "separate", "yourself",
+    "decide", "decision", "choose", "pick", "separate", "yourself",
 ];
 
 /// Actions beside the deploy that make an ask more than one, and what costs money.
@@ -334,7 +334,7 @@ pub fn ask_of(text: &str) -> Option<Ask> {
                 Some((deploy, label)) => {
                     let merge = merges(&ws);
                     // A merge that has to come first ("merge it and deploy dev?") is more than a deploy.
-                    if !asks_plainly(&clause, &ws) || (merge && !label) || (question && !orders(&ws)) || names_more(&clause) {
+                    if !asks_plainly(&clause, &ws) || (merge && !label) || (question && !orders(&ws)) || names_more(&clause) || joins_more(&ws) {
                         return None;
                     }
                     ask.deploy |= deploy;
@@ -398,6 +398,7 @@ fn starts(ws: &[String]) -> bool {
 
 /// "I'd wait for the nightly", "I recommend waiting": who asks would rather not.
 fn advises_waiting(ws: &[String]) -> bool {
+    let ws = words(&not_waiting(&ws.join(" ")));
     let flat = format!(" {} ", ws.join(" "));
     (ws.iter().any(|w| matches!(w.as_str(), "recommend" | "recommended" | "suggest" | "advise" | "prefer" | "rather" | "better")) || [" i d ", " i'd ", " i would "].iter().any(|p| flat.contains(p)))
         && ws.iter().any(|w| matches!(w.as_str(), "wait" | "waiting" | "hold" | "nightly" | "later"))
@@ -409,7 +410,7 @@ fn says_more(text: &str) -> bool {
     clauses(&t).iter().any(|(c, _)| {
         let ws = words(c);
         let rest: String = ws.iter().filter(|w| !is_act(w) && *w != "live").cloned().collect::<Vec<_>>().join(" ");
-        does_more(c) || merges(&ws) || ws.iter().any(|w| NEVER.contains(&w.as_str())) || questions::reason_of(&rest, None).is_some()
+        does_more(c) || joins_more(&ws) || merges(&ws) || ws.iter().any(|w| NEVER.contains(&w.as_str())) || questions::reason_of(&rest, None).is_some()
     })
 }
 
@@ -442,6 +443,32 @@ fn names_more(clause: &str) -> bool {
             && !ws[i + 1..].iter().take(6).any(|n| is_act(n) || is_merge(n) || matches!(*n, "yes" | "go" | "ok" | "okay" | "approval"))
     });
     listed || yes_to_a_list || needs
+}
+
+/// Something joined to the deploy or the label with "and", "then" or
+/// "plus" that isn't known to be harmless: after it, only a look at what was
+/// deployed (or the label, the merge, another PR's number); before it,
+/// nothing. An action the lists above don't know is the user's as well.
+/// (What follows "so" is what it is for.)
+fn joins_more(ws: &[String]) -> bool {
+    let joins = |w: &String| matches!(w.as_str(), "and" | "then" | "plus" | "also");
+    let Some(act) = ws.iter().position(|w| is_act(w)) else { return false };
+    // "Let the account write there and deploy dev?" (not "may I go ahead and start it").
+    let asking = |w: &String| matches!(w.as_str(), "may" | "shall" | "should" | "can" | "could" | "would" | "do" | "i" | "we" | "you" | "want" | "me" | "to" | "go" | "ahead" | "please" | "ok" | "so");
+    let first = ws[..act].iter().enumerate().any(|(i, w)| {
+        joins(w) && matches!(ws[i + 1].as_str(), "deploy" | "redeploy" | "start" | "trigger" | "run" | "add" | "label") && !ws[..i].iter().all(asking)
+    });
+    let end = ws[act..].iter().position(|w| matches!(w.as_str(), "so" | "because" | "since")).map_or(ws.len(), |e| act + e);
+    let after = (act..end).filter(|i| joins(&ws[*i])).any(|i| {
+        let mut rest = ws[i + 1..end].iter().skip_while(|w| joins(w) || matches!(w.as_str(), "i" | "ll" | "will" | "it" | "can" | "the" | "a" | "its" | "your" | "let" | "session" | "me"));
+        // ("…and let the account write there": whoever it lets, it lets them do something.)
+        let lets = ws[i + 1..end].iter().take(3).any(|w| w == "let");
+        let fine = rest.next().is_none_or(|w| {
+            is_act(w) || is_merge(w) || is_dev(w) || AFTER.contains(&w.as_str()) || w.chars().all(|c| c.is_ascii_digit()) || matches!(w.as_str(), "watch" | "checking" | "smoke" | "no" | "pr" | "prs" | "add" | "adding" | "start" | "carries" | "ships")
+        });
+        lets || !fine
+    });
+    first || after
 }
 
 /// A clause with no `?` that hands the user something.
@@ -569,11 +596,16 @@ pub fn workflow_in(command: &str) -> Option<String> {
 }
 
 /// The workflow file (`text`) deploys, and not only to production: one that
-/// names production and never dev is the user's, whatever branch it runs on.
+/// names production and never dev is the user's, whatever branch it runs on,
+/// and so is one whose input is production when none is given.
 fn workflow_deploys(text: &str) -> bool {
     let t = text.to_lowercase();
     let ws = words(&t);
-    t.contains("deploy") && (ws.iter().any(|w| is_dev(w)) || !ws.iter().any(|w| is_prod(w)))
+    let defaults = t.lines().any(|l| {
+        let value = l.trim().strip_prefix("default:").or_else(|| l.split_once("||").map(|(_, v)| v));
+        value.is_some_and(|v| words(v).iter().any(|w| is_prod(w)))
+    });
+    t.contains("deploy") && !defaults && (ws.iter().any(|w| is_dev(w)) || !ws.iter().any(|w| is_prod(w)))
 }
 
 fn is_prod(w: &str) -> bool {
@@ -692,10 +724,10 @@ pub fn read(set: &QuestionSet, at: &Place) -> Option<Read> {
 /// to wait, or does more than deploy.
 pub fn raised(session: &str, space: Option<&str>, text: &str, detail: &str, options: &[crate::decisions::Opt]) -> Option<QuestionSet> {
     let ask = ask_of(text)?;
-    if let Some(pick) = options.iter().find(|o| o.pick).or(options.first()) {
-        if said(&pick.label, true) != Some(Said::Go) || says_more(&pick.label) || says_more(&pick.text) {
-            return None;
-        }
+    if let Some(pick) = options.iter().find(|o| o.pick).or(options.first())
+        && (said(&pick.label, true) != Some(Said::Go) || says_more(&pick.label) || says_more(&pick.text))
+    {
+        return None;
     }
     // (What the tower wrote there itself isn't the brain's.)
     let detail = if detail.starts_with(HELD) { detail.split_once("\n\n").map(|(_, d)| d).unwrap_or("") } else { detail };
@@ -950,37 +982,39 @@ mod tests {
         }
     }
 
-    /// The ways sessions and brains ask for it (17 Dec's two weeks of cards, reworded).
+    /// The ways sessions and brains ask for it (invented, as everything here).
     #[test]
     fn a_dev_deploy_or_the_deploy_label_is_read_as_one() {
         for t in [
             "Start the dev deploy now?",
-            "Deploy dev now so the merged rate fix (#12) goes live there?",
-            "#12 is merged into dev but goes out only with tonight's nightly; deploy dev now, or wait?",
-            "PR #12 is merged into dev but not deployed there yet: run the dev deploy now, or let the nightly carry it?",
-            "Start a dev deploy now, so #12 (the voucher page) and #14 go live on dev and #14's dev check can run?",
-            "Start the dev deploy now for #12, #14 and #15, then check every fix on dev?",
-            "May the backend session start the dev deploy of #12 now?",
-            "I won't start one myself, since a dev deploy needs your go-ahead or the nightly.",
-            "Waiting on you: a yes to deploy dev now.",
-            "Start a dev deploy now? It ships only #12 and #14, with no migration.",
-            "Deploy the backend to dev now, so it can be tried today?",
-            "#12 is merged into dev but not deployed: wait for tonight's dev deploy, or deploy dev now?",
-            "Deploy dev now (it carries only this fix), or leave it to the nightly?",
-            "Do you want a dev deploy for the four new merges?",
-            "Do you want me to start that dev deploy now, instead of waiting for tonight's run?",
-            "Deploy dev so the fix goes live and the session can run the smoke test there?",
+            "May I go ahead and start the dev deploy?",
+            "Start the dev deploy now and watch it until it's up?",
+            "Deploy dev now so the oven timer (#12) shows up there?",
+            "#12 landed this morning and leaves with the nightly; deploy dev now, or wait?",
+            "PR #12 sits on dev undeployed: run the dev deploy now, or let the nightly take it?",
+            "Start a dev deploy now, so #12 (the cake page) and #14 show up on dev and #14's dev check can begin?",
+            "Start the dev deploy with #12, #14 and #15, then check each cake on dev?",
+            "May the kitchen session start the dev deploy of #12?",
+            "I'm leaving it alone, since a dev deploy needs your go-ahead or the nightly.",
+            "Waiting on you: your yes to deploy dev.",
+            "Start a dev deploy now? Only #12 and #14 are in it, and no migration.",
+            "Deploy the oven service to dev now, so the bakers can try it this afternoon?",
+            "#12 is on dev, not deployed: wait for the evening's dev deploy, or deploy dev now?",
+            "Deploy dev now (only the oven timer is in it), or leave it to the nightly?",
+            "Do you want a dev deploy for this week's cakes?",
+            "Shall I start that dev deploy now, rather than waiting for the night run?",
+            "Deploy dev so the timer shows up and the session can try its smoke test there?",
         ] {
             let a = ask_of(t).unwrap_or_else(|| panic!("not read as a dev deploy: {t}"));
             assert!(a.deploy && !a.migration, "{t}: {a:?}");
         }
         for t in [
-            "PR #12 into dev needs your deploy label before it can go out; merging it is also yours.",
-            "PR #12 (the date fix, into dev) needs the deploy label from you, besides its merge; the smoke tests couldn't run because the test budget is spent until January.",
-            "The PR still needs your merge and the deploy label.",
-            "Add the deploy label to #12 so it reaches dev today?",
-            "The PR needs your deploy label before it goes to dev, and merging it is up to you.",
-            "PR #12 needs the deploy label from you to reach dev, then your merge.",
+            "PR #12 into dev needs your deploy label first; merging it is also yours.",
+            "PR #12 (the oven timer, into dev) needs the deploy label from you, next to its merge; the browser tests are off until the test budget is back.",
+            "The timer PR needs your merge and the deploy label.",
+            "Add the deploy label to #12 so the bakers see it on dev?",
+            "The PR needs your deploy label to get onto dev, and the merge is yours too.",
+            "PR #12 needs the deploy label from you for dev, then your merge.",
         ] {
             let a = ask_of(t).unwrap_or_else(|| panic!("not read as the label: {t}"));
             assert!(a.label && !a.deploy, "{t}: {a:?}");
@@ -992,44 +1026,46 @@ mod tests {
         for t in [
             // Production and releases.
             "Deploy prod from main now?",
-            "Deploy dev first, then release?",
-            "The fix running on dev or prod: nothing is deployed, and each deploy needs your yes.",
+            "Deploy dev, and release it after that?",
+            "Neither dev nor prod has the timer, and each deploy wants your yes.",
             "Deploy the backend now?",
-            "Deploying it to dev, then a release and a production deploy, each needs your yes.",
+            "The dev deploy, the release and the production deploy each need your yes.",
             // Another action, or a second question.
-            "Start the dev deploy of #12 now, then switch dev's queue to the new engine?",
-            "Start the dev deploy now and give the deploy account permission to publish?",
+            "Start the dev deploy of #12 now, then move dev's orders to the new printer?",
+            "Start the dev deploy now and let the deploy account write to the bucket?",
             "Deploy dev and delete the old test rows?",
-            "Start a dev deploy now, so #12 (the $5 voucher) goes live on dev?",
-            "#12 is merged, but dev still has the old spending caps until the next deploy. Deploy dev now?",
+            "Start a dev deploy now, so #12 (the $5 cake) shows up on dev?",
+            "Dev keeps last week's spending caps without #12. Deploy dev now?",
             "Deploy dev, then run the import?",
+            "Deploy dev now and hand the keys to the new baker?",
+            "Let the new baker order flour and deploy dev?",
             "Deploy dev now? I'd wait for the nightly.",
             "Deploy dev and update the help page?",
             "Deploy dev now? And which colour should the button have?",
             "Merge #12 and deploy dev?",
             // Money and secrets.
-            "Start the dev deploy, then run the checks against dev (about $2)?",
+            "Start the dev deploy, then order a test cake there (about $2)?",
             "Deploy dev now with logging on (a few cents a month)?",
             "Deploy dev with the new API token?",
-            "The pilot still needs your yes to the new key, the dev deploy and a test file.",
-            "#12 is merged into dev without its deploy label, and its ticket still needs adding to the sprint by hand.",
-            "#12 waits for your merge and the deploy label. Decide first which of the two times it uses.",
-            "#14 is built on #12, so merging it lands both. #14 also needs your deploy label.",
+            "The trial needs your yes to a fresh key, the dev deploy and a sample menu.",
+            "#12 landed without its deploy label, and someone has to put its ticket on the board.",
+            "#12 waits for your merge and the deploy label. First pick one of its two opening times.",
+            "#14 sits on top of #12, so merging it takes #12 along. #14 also needs your deploy label.",
             "Deploy dev now? The check in the app is still yours.",
-            "Merge PR #12 into dev: it fixes the date. Deploying it is a separate yes.",
+            "Merge PR #12 into dev: it repairs the timer. Deploying it takes its own yes.",
             // It is no ask for one.
-            "Run a short look at dev once the deployment is ready?",
-            "Should the tower learn about starting dev deploys and adding the deploy label?",
-            "Open a PR into dev, without deploying?",
-            "Which state should the ticket have: to be deployed, or done?",
-            "I'm still waiting for your merge, then I'll deploy dev and run the checks.",
-            "Once you've merged and dev has deployed, I'll send one test message.",
-            "The PR is ready for you to merge into dev.",
+            "Have a quick look at dev when the deployment is through?",
+            "Should the handbook explain dev deploys and the deploy label?",
+            "Open the timer PR into dev, without deploying?",
+            "Is the ticket to be deployed, or finished?",
+            "After your merge I'll deploy dev and try the cake page.",
+            "Once dev has deployed your merge, I'll order one test cake.",
+            "The timer PR is yours to merge into dev.",
             "Wait with the dev deploy?",
             "After tonight's deploy, look at the dev page with me?",
             // One that went wrong is news.
             "The dev deploy failed: start it again?",
-            "The nightly's dev deploy was cancelled while it was building. Re-run that dev deploy?",
+            "Last night's dev deploy was cancelled half way. Re-run that dev deploy?",
         ] {
             assert_eq!(ask_of(t), None, "{t}");
         }
@@ -1064,7 +1100,7 @@ mod tests {
 
     #[test]
     fn the_answer_is_the_towers_own_words_and_the_records_can_hold_it() {
-        let set = questions::wait_set("t9", "api", "The fix is in.\n\nPR #12 needs your deploy label before it goes to dev, and merging it is up to you.", "PR #12 needs your deploy label before it goes to dev, and merging it is up to you.", "");
+        let set = questions::wait_set("t9", "api", "The timer works.\n\nPR #12 needs your deploy label to get onto dev, and the merge is yours too.", "PR #12 needs your deploy label to get onto dev, and the merge is yours too.", "");
         let at = Place { prs: vec![dev(12)], ..Default::default() };
         let say = yes(&set, &at).unwrap();
         assert!(say.starts_with("Yes: add the deploy label to #12 yourself. Don't merge") && say.contains("migration"), "{say}");
@@ -1074,12 +1110,12 @@ mod tests {
         // It carries a migration: held, and said so.
         assert_eq!(read(&set, &Place { prs: vec![Known { migration: true, ..dev(12) }], ..Default::default() }), Some(Read::Held("a database migration would go out with it (#12)".into())));
 
-        let ask = questions::text_set("t9", "api", "Both are merged into dev.\n\nStart the dev deploy now, or wait for the nightly?", "");
+        let ask = questions::text_set("t9", "api", "Both timers are on dev.\n\nStart the dev deploy now, or leave it to the nightly?", "");
         assert!(yes(&ask, &Place::default()).unwrap().starts_with("Yes: start the dev deploy now. Dev only: nothing to production, no merge."));
         // Another PR merged into dev carries one: a deploy takes it out too.
         assert_eq!(read(&ask, &Place { migrations: vec![15], ..Default::default() }), Some(Read::Held("a database migration would go out with it (#15)".into())));
         // Merged without its label: a deploy is what gets it onto dev.
-        let late = questions::text_set("t9", "api", "#12 is merged into dev without it.\n\nAdd the deploy label to #12 now?", "");
+        let late = questions::text_set("t9", "api", "#12 landed without it.\n\nAdd the deploy label to #12?", "");
         assert!(yes(&late, &Place { prs: vec![Known { merged: true, ..dev(12) }], ..Default::default() }).unwrap().starts_with("Yes: start the dev deploy now. Dev only"));
         // The user said to wait.
         let hold = Hold::new(Some("Shop"), "not until the three PRs are in", &[], 1);
@@ -1149,13 +1185,13 @@ mod tests {
         let o = |l: &str| Opt { label: l.into(), ..Default::default() };
         let mut set = QuestionSet {
             kind: "claude-ask".into(),
-            tabs: vec![Tab { question: "Start the dev deploy now, or wait for the nightly?".into(), options: vec![o("Wait for the nightly"), o("Deploy dev now")], allows_other: true, ..Default::default() }],
+            tabs: vec![Tab { question: "Deploy dev now, or leave it to the nightly?".into(), options: vec![o("Leave it to the nightly"), o("Deploy dev now")], allows_other: true, ..Default::default() }],
             ..Default::default()
         };
         assert!(yes(&set, &Place::default()).unwrap().starts_with("Yes: start the dev deploy"));
         set.tabs[0].allows_other = false;
         assert_eq!(yes(&set, &Place::default()).as_deref(), Some("1"));
-        set.tabs[0].options = vec![o("Wait for the nightly"), o("Deploy dev and merge the rest")];
+        set.tabs[0].options = vec![o("Leave it to the nightly"), o("Deploy dev and merge the rest")];
         assert_eq!(read(&set, &Place::default()), None);
 
         let prompt = |c: &str| QuestionSet {
@@ -1168,6 +1204,11 @@ mod tests {
         assert_eq!(yes(&run, &Place { workflow: "name: Deploy\non: workflow_dispatch".into(), ..Default::default() }).as_deref(), Some("0"));
         assert_eq!(read(&run, &Place { workflow: "name: Nightly report".into(), ..Default::default() }), None, "a workflow that deploys nothing");
         assert_eq!(read(&run, &Place::default()), None, "one it couldn't read");
+        // Run with no inputs, it would go to production: the user's.
+        let with = |stage: &str| format!("name: Deploy\non:\n  workflow_dispatch:\n    inputs:\n      stage:\n        default: {stage}\n        options: [dev, production]\n");
+        assert_eq!(yes(&run, &Place { workflow: with("dev"), ..Default::default() }).as_deref(), Some("0"));
+        assert_eq!(read(&run, &Place { workflow: with("production"), ..Default::default() }), None);
+        assert_eq!(read(&run, &Place { workflow: "name: Deploy dev\nenv:\n  STAGE: ${{ inputs.stage || 'prod' }}".into(), ..Default::default() }), None);
         assert_eq!(yes(&prompt("gh pr edit 12 --add-label deploy"), &Place { prs: vec![dev(12)], ..Default::default() }).as_deref(), Some("0"));
         assert_eq!(read(&prompt("gh pr edit 12 --add-label deploy"), &Place::default()), None);
     }
@@ -1178,17 +1219,17 @@ mod tests {
         let one = |text: &str, detail: &str| raised("t9", Some("Shop"), text, detail, &[]).and_then(|s| yes(&s, &Place { prs: vec![dev(12)], ..Default::default() }));
         assert!(one("PR #12 into dev needs your deploy label", "").is_some());
         assert!(one("Deploy dev now so #12 is live there?", "The tests pass. It ships #12 only.").is_some());
-        assert!(one("Deploy dev now so #12 is live there?", "It goes to production with the next release.").is_none());
+        assert!(one("Deploy dev now so #12 is live there?", "Production gets it with the release after this one.").is_none());
         assert!(one("Deploy dev now so #12 is live there?", "It adds a migration with two columns.").is_none());
         assert!(one("Deploy prod now?", "").is_none());
         // The brain's own choices: its pick is to wait, or does more.
         let opt = |label: &str, pick: bool, text: &str| crate::decisions::Opt { label: label.into(), pick, text: text.into(), ..Default::default() };
-        let with = |options: &[crate::decisions::Opt]| raised("t9", Some("Shop"), "Deploy dev now, or wait for the nightly?", "", options).and_then(|s| yes(&s, &place()));
-        assert!(with(&[opt("Deploy dev now", true, ""), opt("Wait for the nightly", false, "")]).is_some());
-        assert!(with(&[opt("Deploy dev now", false, ""), opt("Wait for the nightly", true, "")]).is_none());
-        assert!(with(&[opt("Wait for the nightly", false, ""), opt("Deploy dev now", false, "")]).is_none(), "its pick comes first");
+        let with = |options: &[crate::decisions::Opt]| raised("t9", Some("Shop"), "Deploy dev now, or with the nightly?", "", options).and_then(|s| yes(&s, &place()));
+        assert!(with(&[opt("Deploy dev now", true, ""), opt("Leave it to the nightly", false, "")]).is_some());
+        assert!(with(&[opt("Deploy dev now", false, ""), opt("Leave it to the nightly", true, "")]).is_none());
+        assert!(with(&[opt("Leave it to the nightly", false, ""), opt("Deploy dev now", false, "")]).is_none(), "its pick comes first");
         assert!(with(&[opt("Deploy dev now", true, "Deploy dev, then delete the old test rows."), opt("Wait", false, "")]).is_none());
-        assert!(with(&[opt("Deploy dev now", true, "Start the dev deploy with the workflow."), opt("Wait", false, "")]).is_some());
+        assert!(with(&[opt("Deploy dev now", true, "Deploy dev with the workflow."), opt("Wait", false, "")]).is_some());
         // The tower's own words on top of a card it held back aren't the brain's.
         assert!(one("Deploy dev now so #12 is live there?", &format!("{HELD}a database migration would go out with it (#14).\n\nThe tests pass.")).is_some());
         // A dialog that recommends waiting isn't overruled.
@@ -1197,50 +1238,50 @@ mod tests {
             tabs: vec![questions::Tab { question: "Deploy dev now?".into(), options: ["Deploy dev now", second].iter().map(|l| questions::Opt { label: (*l).into(), ..Default::default() }).collect(), allows_other: true, ..Default::default() }],
             ..Default::default()
         };
-        assert!(yes(&ask("Wait for the nightly"), &place()).is_some());
-        assert!(yes(&ask("Wait for the nightly (Recommended)"), &place()).is_none());
+        assert!(yes(&ask("Leave it to the nightly"), &place()).is_some());
+        assert!(yes(&ask("Leave it to the nightly (Recommended)"), &place()).is_none());
     }
 
     #[test]
     fn the_users_word_to_wait_stands_until_they_say_go() {
         for (t, want) in [
-            ("Wait for the nightly", Some(Said::Wait)),
+            ("Leave it to the nightly", Some(Said::Wait)),
             ("not yet", Some(Said::Wait)),
             ("don't add the deploy label", Some(Said::Wait)),
             ("No, leave it", Some(Said::Wait)),
             ("Deploy dev now", Some(Said::Go)),
-            ("label it bro", Some(Said::Go)),
+            ("label it, thanks", Some(Said::Go)),
             ("yes", Some(Said::Go)),
             ("what does it change?", None),
             ("which PRs would this deploy?", None),
             ("what does the label do?", None),
             ("the deploy label", None),
-            ("Merged, deploy dev now", Some(Said::Go)),
+            ("It's in, deploy dev now", Some(Said::Go)),
             ("lets deploy it", Some(Said::Go)),
             ("Deploy dev now, don't wait for the nightly", Some(Said::Go)),
             ("Don't wait for the nightly, hold it until Monday", Some(Said::Wait)),
-            ("Go ahead and start a dev deploy now so the filter goes out, then keep watching until it's live", Some(Said::Go)),
-            ("Yes, deploy dev now. Report back when it's done, but don't deploy prod yet.", Some(Said::Go)),
-            ("Deploy dev now: run the workflow, wait for it, then run the smoke test", Some(Said::Go)),
-            ("Run the full test suite on the branch first", None),
-            ("Merge it into dev, then deploy dev and test it there", Some(Said::Go)),
-            ("Ok, wait for the nightly", Some(Said::Wait)),
+            ("Go ahead and start the dev deploy so the cake page shows, then stay on it until it's up", Some(Said::Go)),
+            ("Yes, deploy dev now. Write when it's up, and don't deploy prod with it.", Some(Said::Go)),
+            ("Deploy dev now: start it, wait until it ends, then order a test cake", Some(Said::Go)),
+            ("Run every oven test first", None),
+            ("Take the merge, then deploy dev and order a cake there", Some(Said::Go)),
+            ("Ok, wait for tonight's run", Some(Said::Wait)),
             ("Yes, but hold it until the import is done", Some(Said::Wait)),
-            ("Do not deploy now: let it go out with the nightly", Some(Said::Wait)),
+            ("Do not deploy today: the nightly can take it", Some(Said::Wait)),
             ("Merge it without the deploy label", Some(Said::Wait)),
-            ("Yes, deploy prod", None),
-            ("Yes, deploy prod from main now. Verify it the way you checked dev.", None),
-            ("Deploy it, then check live", Some(Said::Go)),
-            ("Ride with the next labelled merge", Some(Said::Wait)),
+            ("Yes, deploy prod today", None),
+            ("Yes, deploy prod today. Try the same cake as on dev.", None),
+            ("Deploy it, then see it live", Some(Said::Go)),
+            ("The next labelled merge can take it along", Some(Said::Wait)),
         ] {
             assert_eq!(said(t, true), want, "{t}");
         }
         for (t, want) in [
-            ("Deploy this fix to dev now. Stop after the dev deploy and report back before any release or prod deploy.", Some(Said::Go)),
-            ("Start the dev deploy of the merged PRs now instead of waiting for tonight's run.", Some(Said::Go)),
-            ("Deploy dev now. Tell the tower once dev is updated, so other sessions don't deploy from an older branch.", Some(Said::Go)),
+            ("Deploy the timer to dev now. Stop after that dev deploy and ask me ahead of a prod deploy.", Some(Said::Go)),
+            ("Start the dev deploy with both cakes now instead of waiting for tonight.", Some(Said::Go)),
+            ("Deploy dev now. Put a note in the chat, so the kitchen sessions don't deploy over it.", Some(Said::Go)),
             ("Yes, deploy dev now, but don't deploy prod yet.", Some(Said::Go)),
-            ("Keep the dev server running and don't commit or deploy anything until I send my pick, dev too.", Some(Said::Wait)),
+            ("Leave dev as it is and don't bake or deploy anything this week.", Some(Said::Wait)),
             ("Merge it into dev, don't add the deploy label", Some(Said::Wait)),
             ("It's merged, so don't deploy dev yet", Some(Said::Wait)),
             ("don't deploy dev until I've merged the last three", Some(Said::Wait)),
@@ -1267,7 +1308,7 @@ mod tests {
         assert!(h.over(Some("Docs"), &other, 2_000).is_none());
         assert_eq!(h.go(Some("Shop"), &repo, 3_000), 1);
         assert!(h.over(Some("Shop"), &repo, 3_000).is_none());
-        // "Wait for the nightly" is over once the night is.
+        // "Leave it to the nightly" is over once the night is.
         h.wait(Hold::new(Some("Shop"), "wait for the nightly", &repo, 1_000), 1_000);
         assert!(h.over(Some("Shop"), &repo, DAY_MS).is_some());
         assert!(h.over(Some("Shop"), &repo, DAY_MS + 1_001).is_none());
