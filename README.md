@@ -72,7 +72,8 @@ flowchart LR
   your answers on cards teach it per kind of question (`tower scoring`). Five
   answers the same in a row, and it asks once: "Always do this?". It starts dev
   deploys itself (`tower deploys wait` to hold them); production, spending,
-  secrets and deletions always come to you.
+  secrets and deletions always come to you, but for a session's own
+  temporary files.
 
 ## Spaces and briefs
 

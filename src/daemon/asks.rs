@@ -1538,7 +1538,7 @@ impl Asks {
     /// finds nothing either, the tower says yes itself; else (or with no
     /// answer in time) the brain is asked, as for any other prompt.
     fn read_command(&self, set: &QuestionSet) -> bool {
-        let Some((doubt, question)) = command_question(set) else { return false };
+        let Some((doubt, question, _)) = command_question(set) else { return false };
         if let Some(says) = self.reading_of(&question) {
             self.command_is(&set.id, Some(says));
             return false;
@@ -1597,11 +1597,12 @@ impl Asks {
     /// finds nothing in it that is the user's, and neither did its reader.
     /// Both looked at what it is now: its scripts are read from the disk again.
     fn command_yes(&self, set: &QuestionSet) -> Option<questions::RuleYes> {
-        let (doubt, question) = command_question(set)?;
+        let (doubt, question, removes) = command_question(set)?;
         let says = self.reading_of(&question).filter(|s| doubt.is_none() && s.harmless())?;
         let tab = set.tabs.first().filter(|_| set.tabs.len() == 1)?;
         let yes = tab.options.iter().position(questions::plain_yes)?;
-        Some(questions::RuleYes { label: tab.options[yes].label.clone(), choice: json!(yes), why: format!("{COMMAND_YES}: {}", says.summary) })
+        let own = if removes.is_empty() { "" } else { ", deleting only temporary files of its own" };
+        Some(questions::RuleYes { label: tab.options[yes].label.clone(), choice: json!(yes), why: format!("{COMMAND_YES}{own}: {}", says.summary) })
     }
 
     /// Closes a session's sets that `which` picks, each for the reason `why`
@@ -2817,12 +2818,15 @@ fn last_message(address: &str, t: &Value) -> Option<String> {
 /// A Bash prompt whose whole command is known: what speaks against a yes
 /// of the tower's (its shell lines, what Claude Code says of it), and what
 /// its reader is asked.
-fn command_question(set: &QuestionSet) -> Option<(Option<String>, String)> {
+/// What the rule says of a set's command (None: harmless as far as it
+/// goes), what its reader is asked, and the temporary files of its
+/// session's own that it deletes.
+fn command_question(set: &QuestionSet) -> Option<(Option<String>, String, Vec<String>)> {
     if set.kind != "claude-permission" || set.command.is_empty() {
         return None;
     }
-    let (doubt, question) = crate::command::question(&set.command, true, &set.dir, &crate::calls::notes(&set.detail));
-    Some((Some(set.held.clone()).filter(|h| !h.is_empty()).or(doubt), question))
+    let (r, question) = crate::command::question(&set.command, true, &set.dir, &crate::calls::notes(&set.detail), &set.own);
+    Some((Some(set.held.clone()).filter(|h| !h.is_empty()).or(r.doubt), question, r.removes))
 }
 
 /// What the session `address` asks now, read from its screen (and its
@@ -2858,7 +2862,12 @@ pub fn detect(address: &str) -> Option<QuestionSet> {
         && let Some(path) = t["foreground"]["pid"].as_u64().and_then(|p| questions::transcript_path_of(p as u32))
         && let Some(call) = crate::calls::asked(&path, &set.detail)
     {
+        let helper = call.transcript.clone();
         questions::set_command(&mut set, call);
+        // What it may delete without asking: its own temporary files.
+        if crate::command::may_remove(&set.command) {
+            set.own = crate::calls::own(&path, Some(&helper));
+        }
     }
     set.at_ms = read_ms;
     set.created_ms = hc::created_ms(&t);
@@ -5513,7 +5522,7 @@ mod command_tests {
             at_ms: 1,
             ..Default::default()
         };
-        questions::set_command(&mut set, crate::calls::Call { command: command.into(), what: "Run the cart tests.".into(), dir: "/tmp/shop".into(), unboxed: false });
+        questions::set_command(&mut set, crate::calls::Call { command: command.into(), what: "Run the cart tests.".into(), dir: "/tmp/shop".into(), unboxed: false, ..Default::default() });
         set
     }
 
@@ -5579,6 +5588,36 @@ mod command_tests {
         a.upsert(warned("B=/tmp/shop/out; rm \"$B/a.txt\"", "Dangerous rm operation on possibly-empty variable path: \"$B/a.txt\""));
         until(|| a.get("qt1").is_some_and(|s| s.does.is_some()));
         assert!(answered.lock().unwrap().is_empty() && a.own_yes_of(&a.get("qt1").unwrap()).is_none());
+    }
+
+    /// Its own temporary files are the session's to delete: the tower says
+    /// yes, and its reader is told which. Anything else it deletes is the user's.
+    #[test]
+    fn its_own_temporary_files_get_the_yes_and_nothing_else_does() {
+        let base = std::env::temp_dir().join(format!("tower-own-yes-{}", std::process::id()));
+        let (scratch, other) = (base.join("s/1/scratchpad"), base.join("cart-cache"));
+        for d in [scratch.join("out"), other.clone()] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(other.join("a.txt"), "x").unwrap();
+        let own = crate::command::Own { scratch: Some(scratch.to_string_lossy().into_owned()), ..Default::default() };
+        let tidy = |command: &str| QuestionSet { own: own.clone(), ..prompt("t1", command) };
+        let (a, told, answered, asked) = reading(|_| Ok(HARMLESS.into()));
+        let mine = format!("rm -rf {}/out", scratch.display());
+        a.upsert(tidy(&mine));
+        until(|| !answered.lock().unwrap().is_empty());
+        let s = a.get("qt1").unwrap();
+        assert!(s.reason.starts_with(&format!("{COMMAND_YES}, deleting only temporary files of its own: ")), "{}", s.reason);
+        assert!(told.lock().unwrap().is_empty());
+        assert!(asked.lock().unwrap()[0].contains(&format!("{}/out. Removing exactly these", crate::command::on_disk(&scratch.to_string_lossy()))), "its reader is told which");
+        // Another's in the temporary folder, or its own with something else: the user's.
+        for theirs in [format!("rm -f {}/a.txt", other.display()), format!("{mine} && rm -rf build")] {
+            let (a, told, answered, _) = reading(|_| Ok(HARMLESS.into()));
+            a.upsert(tidy(&theirs));
+            until(|| !told.lock().unwrap().is_empty() && a.get("qt1").is_some_and(|s| s.does.is_some()));
+            assert!(answered.lock().unwrap().is_empty() && a.own_yes_of(&a.get("qt1").unwrap()).is_none(), "{theirs}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// Either key alone opens nothing: the brain is asked, and the card has the words.

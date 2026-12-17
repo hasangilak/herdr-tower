@@ -310,8 +310,9 @@ the menu check run on what it shows now; if one fails, it escalates instead.
      and knows every program in it and what it does with its words. It
      follows `cd`, variables, loops, functions, `bash -c`, `xargs`, `find
      -exec`, and reads the project's own scripts it runs. It says no to
-     anything that removes a file (its own temporary ones too), writes over
-     one of the project's that is there already, moves files out of it or applies a patch, that
+     anything that removes a file but for the session's own temporary ones
+     (below), writes over one of the project's that is there already, moves
+     files out of it or applies a patch, that
      pushes, merges, deploys or opens a PR, reaches another machine or a
      paid service, reads a secret or a `.env`, stops a program, installs,
      runs as root, names production, changes what runs by itself (hooks,
@@ -322,6 +323,19 @@ the menu check run on what it shows now; if one fails, it escalates instead.
      the scripts it runs and what Claude Code wrote under it, and says what
      it does and which of those harms it may do, each by name. A harm it
      left out of its answer is no answer.
+
+  **The session's own temporary files** are its to delete (`rm`, `rmdir`,
+  `unlink`, and nothing else in the command the user's): what is in its
+  scratchpad (as Claude Code recorded it in its transcript, never the
+  folder itself), what the same command makes first and isn't there yet
+  (`mktemp` too), and what an earlier call of the session made there, a
+  call that ran (`calls::own`: its `Write`s and what its shell lines made,
+  read on from its transcript and a helper agent's, and younger than the
+  transcript). Each place a target may be must be one, where it is written
+  and where it really is (a link that leads out, a `cd` that may have
+  failed, a git work tree, a temporary folder's own root: the user's). The
+  reader is told exactly which ones, and only those aren't "deletes". `find
+  -delete`, a script that deletes and `$TMPDIR` are still the user's.
 
   Claude Code's warning that it can't rule out a removal ("Dangerous rm
   operation not ruled out") doesn't make such a command the user's by
