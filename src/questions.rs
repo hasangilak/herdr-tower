@@ -3371,7 +3371,7 @@ fn file_hard(f: &FileWrite) -> Option<&'static str> {
 }
 
 /// `path` as an absolute path, from `cwd` when relative (`..` taken up).
-fn absolute(path: &str, cwd: Option<&str>) -> Option<String> {
+pub(crate) fn absolute(path: &str, cwd: Option<&str>) -> Option<String> {
     let joined = if path.starts_with('/') {
         path.to_string()
     } else if let Some(rest) = path.strip_prefix("~/") {
