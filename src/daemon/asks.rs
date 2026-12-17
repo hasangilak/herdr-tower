@@ -2506,7 +2506,8 @@ impl Asks {
             type_into(&set.session, &text)?;
         }
         // Words of the user's own in it: their request in that session (what it works on now).
-        if let Some(words) = questions::users_words(answers) {
+        // (The tower's own answer is nobody's request.)
+        if by_user && let Some(words) = questions::users_words(answers) {
             super::agendas::answered_on_card(&set.session, &words);
         }
         // The user's answer: a card a brain raised about this session that it settles closes with

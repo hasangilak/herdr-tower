@@ -1591,7 +1591,14 @@ impl Daemon {
         let mut detail = detail.to_string();
         if let Some(set) = crate::deploys::raised(&address, space.as_deref(), &text, &detail).filter(|_| live && self.asks.policy() != "ask-everything") {
             match self.asks.deploy_read(&set) {
-                Some(crate::deploys::Read::Yes(yes)) => return self.deploy_yes(&address, &name, space.as_deref(), &text, &yes),
+                Some(crate::deploys::Read::Yes(yes)) => match self.deploy_yes(&address, &name, space.as_deref(), &text, &yes) {
+                    Ok(told) => return told,
+                    // It can't be told: the user's after all, never lost.
+                    Err(e) => {
+                        eprintln!("[deploys] {address}: the tower's yes couldn't be sent, so it is raised: {e:#}");
+                        detail = format!("The tower would say yes to this itself, but couldn't tell {name}: {e:#}.\n\n{detail}").trim().to_string();
+                    }
+                },
                 Some(crate::deploys::Read::Held(held)) => detail = format!("The tower would say yes to this itself, but {held}.\n\n{detail}").trim().to_string(),
                 None => {}
             }
@@ -1670,17 +1677,13 @@ impl Daemon {
     /// raised about `address`: the session is told, it is written down as
     /// answered for the user, and whoever raised it hears so. Told a moment
     /// ago already (its own question, another raise): not sent again.
-    fn deploy_yes(&self, address: &str, name: &str, space: Option<&str>, text: &str, yes: &crate::questions::RuleYes) -> Response {
+    fn deploy_yes(&self, address: &str, name: &str, space: Option<&str>, text: &str, yes: &crate::questions::RuleYes) -> Result<Response> {
         let say = yes.choice["other"].as_str().unwrap_or(&yes.label).to_string();
         let again = self.asks.deploy_told_lately(address);
         if !again {
-            match self.sendq.add(address, &format!("[tower] {say}"), &[]) {
-                Ok((added, address, name)) => {
-                    let (sendq::Added::Sent { id } | sendq::Added::Queued { id, .. }) = added;
-                    self.ledger(id, &address, &name, &say, None);
-                }
-                Err(e) => return Response::err(format!("the tower says yes to that itself, but couldn't tell {name}: {e:#}")),
-            }
+            let (added, to, named) = self.sendq.add(address, &format!("[tower] {say}"), &[])?;
+            let (sendq::Added::Sent { id } | sendq::Added::Queued { id, .. }) = added;
+            self.ledger(id, &to, &named, &say, None);
             self.asks.deploy_told(address);
             let line = format!("answered for you: {text} -> {}, because {}", yes.label, yes.why);
             eprintln!("[deploys] raised about {address}{}: {line}", space.map(|s| format!(" in {s}")).unwrap_or_default());
@@ -1688,14 +1691,14 @@ impl Daemon {
             let a = address.to_string();
             crate::history::later(move || crate::history::record_session_as("answered", &a, &line, Some("auto"), record));
         }
-        Response {
+        Ok(Response {
             ok: true,
             error: None,
             state: Some(serde_json::json!({
                 "raised": false, "new": false, "answered": true, "answer": say, "session": address, "name": name, "space": space,
                 "next": format!("Nothing was raised: {}. {name} was told{}: \"{say}\" Don't raise or say it.", yes.why, if again { " already" } else { "" }),
             })),
-        }
+        })
     }
 
     /// `tower answer <decision>` (see `decisions::Decisions::answer_with`),
