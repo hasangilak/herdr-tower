@@ -170,8 +170,8 @@ pub fn bash_header(line: &str) -> bool {
 /// What Claude Code wrote under the command, its countdown left out.
 pub fn notes(detail: &str) -> String {
     let all: Vec<&str> = detail.lines().collect();
-    // (Its notices can stand in the gutter too.)
-    let end = all.iter().rposition(|l| l.trim_start().starts_with('│') && !claude_notice(l)).map_or(0, |i| i + 1);
+    // (Its notices can stand in the gutter too, over several lines.)
+    let end = all.iter().position(|l| claude_notice(l)).unwrap_or(usize::MAX).min(all.iter().rposition(|l| l.trim_start().starts_with('│')).map_or(0, |i| i + 1));
     all[end..].iter().filter(|l| !countdown_line(l)).map(|l| ungutter(l)).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("\n")
 }
 
@@ -266,6 +266,9 @@ mod tests {
         let plain = detail("│ Dangerous rm operation not ruled out\nThis command requires approval\n⚠ Claude Code will automatically block this request in 1:41, to avoid holding up an unattended session");
         assert_eq!(notes(&plain), "Dangerous rm operation not ruled out\nThis command requires approval");
         assert_eq!(wanted(&plain), None, "words of the command are no rule");
+        // A warning wrapped over two lines: no part of it is the command.
+        let wrapped = detail("│ Dangerous rm operation on possibly-empty variable path: \"$OUT/a\" in `rm \"$OUT/a\"` (rewrite it as\n│ \"${OUT:?}/a\" or use a literal path)");
+        assert!(shows_all(&wrapped, "grep -c policy docs/guard.md") && notes(&wrapped).ends_with("\"${OUT:?}/a\" or use a literal path)") && notes(&wrapped).starts_with("Dangerous rm operation on"));
         for under in ["Permission rule Bash(grep:*) requires approval for this command\n\n/permissions to update rules", "Your organization\nrequires approval for this tool", "Hook PreToolUse:Bash requires confirmation for this command: look first", "Claude requested permissions to write to /w/.git/config, which is a sensitive file."] {
             assert!(wanted(&detail(under)).is_some(), "{under}");
         }

@@ -2377,6 +2377,8 @@ fn shell_command_of(set: &QuestionSet, described: bool) -> Option<String> {
 /// ("Dangerous rm operation not ruled out" holds no rm).
 const CLAUDE_NOTICES: &[&str] = &[
     "operation not ruled out",
+    "dangerous rm operation",
+    "dangerous rmdir operation",
     "the shell may read this command differently",
     "can't be sure it read this command",
     "can't rule out a dangerous",
@@ -2384,8 +2386,8 @@ const CLAUDE_NOTICES: &[&str] = &[
     "will automatically block this request",
 ];
 
-/// Its notices that it can't rule out a removal.
-const RM_NOTICES: &[&str] = &["rm operation not ruled out", "can't rule out a dangerous removal"];
+/// Its notices of a removal, or that it can't rule one out.
+const RM_NOTICES: &[&str] = &["dangerous rm operation", "dangerous rmdir operation", "rm operation not ruled out", "can't rule out a dangerous removal"];
 
 fn notice_text(line: &str) -> String {
     ungutter(line).to_lowercase().replace('\u{2019}', "'")

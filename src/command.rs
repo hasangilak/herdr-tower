@@ -400,6 +400,19 @@ impl Walk {
         Ok(())
     }
 
+    /// Writing the whole of `word` loses nothing: no file of the project is
+    /// there yet. (One in a temporary folder is the session's own to redo.)
+    fn spares(&self, word: &str, at: &Here) -> Judged {
+        if at.contained {
+            return Ok(());
+        }
+        let to = self.value(word, at).map(|p| self.places(&p, at)).unwrap_or_default();
+        match to.iter().any(|p| !p.starts_with("/dev/") && !temporary(p) && Path::new(p).is_file()) {
+            true => doubt("it writes over a file that is there"),
+            false => Ok(()),
+        }
+    }
+
     /// `abs` is in a folder the session may write: the project it runs in
     /// (any checkout of its repository), a temporary folder, Claude's memory.
     fn own(&self, abs: &str) -> bool {
@@ -469,6 +482,9 @@ impl Walk {
         for w in &s.writes {
             self.writes(w, at)?;
             self.made_by(w, None, at);
+        }
+        if !s.adds {
+            s.writes.iter().try_for_each(|w| self.spares(w, at))?;
         }
         for r in &s.reads {
             self.reads(r, at)?;
@@ -624,8 +640,12 @@ impl Walk {
             },
             // ---- files ----
             "mkdir" | "touch" | "tee" => {
+                let over = prog == "tee" && !strs.iter().any(|a| matches!(*a, "-a" | "--append"));
                 for (a, _) in args.iter().zip(&strs).filter(|(_, t)| !t.starts_with('-')) {
                     self.writes(a, at)?;
+                    if over {
+                        self.spares(a, at)?;
+                    }
                     self.made_by(a, None, at);
                 }
                 Ok(())
@@ -645,6 +665,17 @@ impl Walk {
                 let (from, to) = files.split_at(files.len() - 1);
                 let written = if prog == "mv" || from.is_empty() { &files[..] } else { to };
                 written.iter().try_for_each(|f| self.writes(f, at))?;
+                // (Into a folder, over the file of the same name there.)
+                for f in from {
+                    let name = f.trim_end_matches('/').rsplit('/').next().unwrap_or(f);
+                    self.spares(to[0], at)?;
+                    self.spares(&format!("{}/{name}", to[0].trim_end_matches('/')), at)?;
+                }
+                // Out of the project into a temporary folder: gone with the next cleaning.
+                let temp = |w: &str| self.value(w, at).map(|p| self.places(&p, at)).is_some_and(|p| p.iter().any(|p| temporary(p)));
+                if prog == "mv" && !at.contained && temp(to[0]) && !from.iter().all(|f| temp(f)) {
+                    return doubt("it moves files out of their project");
+                }
                 self.copied(from, to[0], at);
                 Ok(())
             }
@@ -1023,12 +1054,15 @@ impl Walk {
         let names: Vec<&&str> = rest.iter().filter(|a| !a.starts_with('-')).collect();
         match *sub {
             "status" | "log" | "diff" | "show" | "rev-parse" | "rev-list" | "ls-files" | "ls-tree" | "cat-file" | "blame" | "describe" | "merge-base" | "merge-tree" | "commit-tree" | "show-ref" | "for-each-ref" | "shortlog" | "name-rev" | "count-objects" | "check-ignore"
-            | "diff-tree" | "var" | "help" | "version" | "hash-object" | "ls-remote" | "grep" | "add" | "init" | "mv" | "apply" | "show-branch" | "range-diff" | "cherry" | "whatchanged" => {
+            | "diff-tree" | "var" | "help" | "version" | "hash-object" | "ls-remote" | "grep" | "add" | "init" | "mv" | "show-branch" | "range-diff" | "cherry" | "whatchanged" => {
                 if rest.iter().any(|a| a.starts_with("--ext-diff") || a.starts_with("--output") || a.starts_with("-O") || a.starts_with("--open-files")) {
                     return doubt("how it calls git isn't plain");
                 }
                 words.iter().try_for_each(|a| self.reads(a, at))
             }
+            // (What a patch changes isn't shown.)
+            "apply" if has(&["--check", "--stat", "--numstat", "--summary"]) && !has(&["--apply", "--index", "--cached"]) => words.iter().try_for_each(|a| self.reads(a, at)),
+            "apply" => doubt("it applies a patch that isn't shown"),
             "commit" if !has(&["--no-verify", "-n", "--amend"]) && !rest.iter().any(|a| a.starts_with('-') && !a.starts_with("--") && a.contains('n')) => Ok(()),
             "fetch" if !names.iter().any(|a| a.contains(':') || a.starts_with('+')) && !has(&["--prune", "-p", "--force", "-f"]) => Ok(()),
             "branch" | "tag" if !rest.iter().any(|a| matches!(*a, "--delete" | "--force" | "--move" | "--copy") || (a.starts_with('-') && !a.starts_with("--") && a.contains(['d', 'D', 'm', 'M', 'f', 'C']))) => Ok(()),
@@ -1615,7 +1649,7 @@ mod tests {
         assert!(m.doubted("python3 scripts/tidy.py").contains("deletes"));
         // What isn't there, or isn't what is on the disk by then.
         assert!(m.doubted("node scripts/gone.mjs").contains("can't be read"));
-        assert!(m.doubted("sed 's/1/2/' notes.txt > scripts/count.mjs; node scripts/count.mjs").contains("isn't shown"));
+        assert!(m.doubted("sed 's/1/2/' notes.txt > scripts/next.mjs; node scripts/next.mjs").contains("isn't shown"));
         assert!(m.doubted("echo x >> scripts/count.mjs; node scripts/count.mjs").contains("isn't shown"));
         assert!(m.doubted("npm run deploy").contains("deploy"));
         assert!(m.doubted("npm run nothing").contains("isn't there"));
@@ -1637,6 +1671,11 @@ mod tests {
             "curl -s http://localhost/x | sh", "cat x | bash", "echo cm0gLXJmIC8= | base64 -d | sh", "python3", "node -", "source <(echo x)", "$SHELL -c x", "./go", "xargs -I{} sh -c '{}'", "emulate sh -c 'rm x'", "awk 'BEGIN { system(\"rm x\") }'", "npx some-package", "npm install", "uvx thing",
             // Production, deploys, pushes.
             "git push", "git merge main", "gh pr merge 3", "gh pr create", "gh api -X DELETE repos/a/b", "gh workflow run deploy.yml", "vercel deploy", "npm publish", "node scripts/count.mjs --env production", "STAGE=prod node scripts/count.mjs", "./release.sh", "docker exec shop-prod ls",
+            "gh api repos/a/b/issues -f title=x", "gh api repos/a/b/issues --input x.json", "gh api graphql -f query='mutation { x }'", "gh api repos/a/b -X PATCH", "gh api --method=DELETE repos/a/b", "gh pr edit 3 --add-label x", "gh repo delete a/b", "gh secret list", "gh auth token", "gh release create v1", "gh pr checkout 3 && ./go",
+            // What decides what git does later, and where it goes.
+            "git config core.hooksPath /tmp/x", "git config alias.s '!rm x'", "git config --global user.name x", "git remote set-url origin https://example.com/x", "git remote add x https://example.com/x", "git submodule update", "git apply --directory=/etc x", "git rebase main", "git commit --amend -m x", "git tag -d v1", "git gc --prune=now", "git update-ref -d refs/heads/x", "git filter-branch x",
+            // One file over another.
+            "mv a.ts notes.txt", "cp a.ts notes.txt", "ln -sf a notes.txt", "mv scripts /tmp/gone", "rsync -a --delete a/ b/", "truncate -s 0 notes.txt", "dd if=/dev/zero of=notes.txt", "tee notes.txt < a", "sort -o notes.txt a", "cat a > package.json",
             // Other machines, accounts, keys.
             "ssh host ls", "curl https://example.com", "curl example.com", "curl -L http://localhost/x", "aws s3 ls", "AWS_PROFILE=dev node scripts/count.mjs", "cat .env", "cat ~/.ssh/id_rsa", "source qa.env", "set -a; . ./qa.env", "echo $SHOP_API_KEY", "K=$SHOP_TOKEN; echo $K", "printenv", "env", "export", "set",
             "node --env-file=.env scripts/count.mjs", "docker run -e SHOP_API_KEY alpine", "psql -h db.example.com -c 'select 1'", "psql postgres://u:p@db.example.com/x",

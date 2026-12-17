@@ -310,7 +310,8 @@ the menu check run on what it shows now; if one fails, it escalates instead.
      and knows every program in it and what it does with its words. It
      follows `cd`, variables, loops, functions, `bash -c`, `xargs`, `find
      -exec`, and reads the project's own scripts it runs. It says no to
-     anything that removes or overwrites (its own temporary files too),
+     anything that removes a file (its own temporary ones too), writes over
+     one of the project's, moves files out of it or applies a patch, that
      pushes, merges, deploys or opens a PR, reaches another machine or a
      paid service, reads a secret or a `.env`, stops a program, installs,
      runs as root, names production, changes what runs by itself (hooks,
@@ -321,6 +322,11 @@ the menu check run on what it shows now; if one fails, it escalates instead.
      the scripts it runs and what Claude Code wrote under it, and says what
      it does and which of those harms it may do, each by name. A harm it
      left out of its answer is no answer.
+
+  Claude Code's warning that it can't rule out a removal ("Dangerous rm
+  operation not ruled out") doesn't make such a command the user's by
+  itself any more: both keys read the command for a removal, and the reader
+  is told of the warning. With either key against it, it counts as before.
 
   Only a command whose whole text is known: the pending call in the
   session's transcript, or in a helper agent's (`src/calls.rs`), that is the

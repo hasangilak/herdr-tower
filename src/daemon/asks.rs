@@ -5549,6 +5549,26 @@ mod command_tests {
         assert_eq!((answered.lock().unwrap().clone(), asked.lock().unwrap().len()), (vec!["qt1".to_string(), "qt2".into()], 1));
     }
 
+    /// Claude Code warns of a removal it can't rule out in commands that have
+    /// none: read whole by both, such a one is harmless. One that removes isn't.
+    #[test]
+    fn a_warning_that_something_may_be_removed_is_settled_by_reading_it() {
+        let warned = |command: &str, warning: &str| {
+            let mut set = prompt("t1", command);
+            set.detail = set.detail.replace("This command requires approval", &format!("│ {warning}\n⚠ Claude Code will automatically block this request in 1:41, to avoid holding up an unattended session"));
+            questions::set_command(&mut set, crate::calls::Call { command: command.into(), dir: "/tmp/shop".into(), ..Default::default() });
+            set
+        };
+        let (a, told, answered, asked) = reading(|_| Ok(HARMLESS.into()));
+        a.upsert(warned(TESTS, "Dangerous rm operation not ruled out"));
+        until(|| !answered.lock().unwrap().is_empty());
+        assert!(told.lock().unwrap().is_empty() && asked.lock().unwrap()[0].contains("not ruled out"), "its reader is told of the warning");
+        let (a, _, answered, _) = reading(|_| Ok(HARMLESS.into()));
+        a.upsert(warned("B=/tmp/shop/out; rm \"$B/a.txt\"", "Dangerous rm operation on possibly-empty variable path: \"$B/a.txt\""));
+        until(|| a.get("qt1").is_some_and(|s| s.does.is_some()));
+        assert!(answered.lock().unwrap().is_empty() && a.own_yes_of(&a.get("qt1").unwrap()).is_none());
+    }
+
     /// Either key alone opens nothing: the brain is asked, and the card has the words.
     #[test]
     fn one_word_against_it_and_the_brain_is_asked_as_before() {

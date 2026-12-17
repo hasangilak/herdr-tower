@@ -54,9 +54,10 @@ pub fn prose(d: &Decision) -> bool {
         && !d.key.starts_with(PLAN_KEY)
 }
 
-/// The fingerprint of what a card asks and says (FNV-1a).
+/// The fingerprint of what a card asks and says (FNV-1a). Not of Claude
+/// Code's countdown, which ticks on a prompt shown as it is.
 pub fn hash(d: &Decision) -> u64 {
-    crate::describe::hash(&format!("{}\n{}", d.title.trim(), d.read().trim()))
+    crate::describe::hash(&format!("{}\n{}", d.title.trim(), crate::questions::steady(d.read().trim())))
 }
 
 /// The gist made of the words the card has now.
@@ -355,6 +356,9 @@ mod tests {
         // Another command: those words are no longer its own.
         d.set_detail("$ make clean", false);
         assert_eq!((summary(&d).as_str(), ask(&d)), ("", None));
+        // Claude Code's countdown ticks: the same prompt, not told again each second.
+        let at = |time: &str| Decision { detail: format!("│ make\n⚠ Claude Code will automatically block this request in {time}, to avoid holding up an unattended session"), ..d.clone() };
+        assert_eq!(hash(&at("2:00")), hash(&at("1:41")));
         // A plan is what the user approves, word for word.
         let plan = Decision { run: None, reading: false, title: "Approve the plan?".into(), ..d };
         assert_eq!((summary(&plan).as_str(), needed(&plan)), ("", false));
