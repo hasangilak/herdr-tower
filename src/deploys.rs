@@ -325,6 +325,9 @@ pub fn ask_of(text: &str) -> Option<Ask> {
             return None;
         }
         dev |= ws.iter().any(|w| is_dev(w));
+        if advises_waiting(&ws) {
+            return None;
+        }
         let acts = acts_in(&ws);
         if question || hands(&clause, &ws, acts) {
             match acts {
@@ -391,6 +394,23 @@ fn acts_in(ws: &[String]) -> Option<(bool, bool)> {
 /// It speaks of starting a deploy itself, not only of the label for one.
 fn starts(ws: &[String]) -> bool {
     ws.iter().any(|w| matches!(w.as_str(), "start" | "starts" | "starting" | "trigger" | "run" | "now"))
+}
+
+/// "I'd wait for the nightly", "I recommend waiting": who asks would rather not.
+fn advises_waiting(ws: &[String]) -> bool {
+    let flat = format!(" {} ", ws.join(" "));
+    (ws.iter().any(|w| matches!(w.as_str(), "recommend" | "recommended" | "suggest" | "advise" | "prefer" | "rather" | "better")) || [" i d ", " i'd ", " i would "].iter().any(|p| flat.contains(p)))
+        && ws.iter().any(|w| matches!(w.as_str(), "wait" | "waiting" | "hold" | "nightly" | "later"))
+}
+
+/// What an option that should only deploy dev (or add the label) has beside that.
+fn says_more(text: &str) -> bool {
+    let t = without_no_migration(&plain(text));
+    clauses(&t).iter().any(|(c, _)| {
+        let ws = words(c);
+        let rest: String = ws.iter().filter(|w| !is_act(w) && *w != "live").cloned().collect::<Vec<_>>().join(" ");
+        does_more(c) || merges(&ws) || ws.iter().any(|w| NEVER.contains(&w.as_str())) || questions::reason_of(&rest, None).is_some()
+    })
 }
 
 /// A question that asks to do it ("deploy dev now?", "may I start …?"), not one about deploys.
@@ -509,7 +529,8 @@ fn workflow_run(args: &[&str]) -> Option<String> {
         }
         i += 1;
     }
-    name.filter(|_| on_dev)
+    // "deploy-prod.yml" on dev is production all the same.
+    name.filter(|n| on_dev && !words(&n.to_lowercase()).iter().any(|w| is_prod(w) || w == "live"))
 }
 
 /// `gh pr edit <n> --add-label deploy`, and nothing else it edits: the PR's number.
@@ -547,9 +568,16 @@ pub fn workflow_in(command: &str) -> Option<String> {
     })
 }
 
-/// The workflow file deploys, and its text asks for nothing the user keeps.
+/// The workflow file (`text`) deploys, and not only to production: one that
+/// names production and never dev is the user's, whatever branch it runs on.
 fn workflow_deploys(text: &str) -> bool {
-    text.to_lowercase().contains("deploy")
+    let t = text.to_lowercase();
+    let ws = words(&t);
+    t.contains("deploy") && (ws.iter().any(|w| is_dev(w)) || !ws.iter().any(|w| is_prod(w)))
+}
+
+fn is_prod(w: &str) -> bool {
+    matches!(w, "prod" | "production" | "main" | "master" | "release")
 }
 
 // ---- a question set ----
@@ -561,10 +589,12 @@ fn workflow_deploys(text: &str) -> bool {
 /// behind the yes.
 pub fn asked(set: &QuestionSet) -> Option<Ask> {
     match set.kind.as_str() {
-        "claude-permission" => command_of(&questions::shell_command(set)?),
+        "claude-permission" => command_of(&questions::whole_command(set)?),
         "claude-ask" => {
             let [tab] = set.tabs.as_slice() else { return None };
-            (!tab.multi).then(|| ask_of(&tab.question)).flatten()
+            // Its own recommendation is to wait: not for the tower to overrule.
+            let waits = tab.options.iter().any(|o| o.label.to_lowercase().contains("(recommended)") && said(&o.label, true) == Some(Said::Wait));
+            (!tab.multi && !waits).then(|| ask_of(&tab.question)).flatten()
         }
         "text" => {
             let [tab] = set.tabs.as_slice() else { return None };
@@ -592,6 +622,9 @@ pub fn asked(set: &QuestionSet) -> Option<Ask> {
         _ => None,
     }
 }
+
+/// How the tower opens the detail of a raised card it would have said yes to.
+pub const HELD: &str = "The tower would say yes to this itself, but ";
 
 /// The tower's reading of `set`, with what its records say (`at`): its own
 /// yes, or what makes it the user's after all. None: it asks for something else.
@@ -655,9 +688,17 @@ pub fn read(set: &QuestionSet, at: &Place) -> Option<Read> {
 
 /// A card a brain raises (`tower raise`), as a question set the tower can
 /// read: its line, its choices, and what it is about (`detail`), whose words
-/// may make it more than a dev deploy.
-pub fn raised(session: &str, space: Option<&str>, text: &str, detail: &str) -> Option<QuestionSet> {
+/// may make it more than a dev deploy. None too when the brain's own pick is
+/// to wait, or does more than deploy.
+pub fn raised(session: &str, space: Option<&str>, text: &str, detail: &str, options: &[crate::decisions::Opt]) -> Option<QuestionSet> {
     let ask = ask_of(text)?;
+    if let Some(pick) = options.iter().find(|o| o.pick).or(options.first()) {
+        if said(&pick.label, true) != Some(Said::Go) || says_more(&pick.label) || says_more(&pick.text) {
+            return None;
+        }
+    }
+    // (What the tower wrote there itself isn't the brain's.)
+    let detail = if detail.starts_with(HELD) { detail.split_once("\n\n").map(|(_, d)| d).unwrap_or("") } else { detail };
     // The detail explains; it may name what the line left out.
     let d = without_no_migration(&plain(detail));
     let ws = words(&d);
@@ -692,22 +733,72 @@ pub enum Said {
 pub fn said(text: &str, asked: bool) -> Option<Said> {
     let t = without_no_migration(&plain(text));
     if !asked {
-        return clauses(&t).into_iter().filter(|(_, question)| !question).filter_map(|(c, _)| said_of_itself(&words(&c))).next_back();
+        return clauses(&t).into_iter().filter(|(_, question)| !question).filter_map(|(c, _)| said_of_itself(&words(&not_waiting(&c)))).next_back();
     }
-    let ws = words(&t);
-    let has = |list: &[&str]| ws.iter().any(|w| list.contains(&w.as_str()));
-    let flat = format!(" {} ", ws.join(" "));
+    // A question back ("what does the label do?") answers nothing. "Don't wait" is no wait.
+    let said: String = clauses(&t).into_iter().filter(|(_, question)| !question).map(|(c, _)| c + ". ").collect();
     // Words about production say nothing of dev.
-    if has(&["prod", "production", "release", "main"]) && !ws.iter().any(|w| is_dev(w)) {
+    let prod_only = |ws: &[String]| ws.iter().any(|w| is_prod(w)) && !ws.iter().any(|w| is_dev(w));
+    if prod_only(&words(&said)) {
         return None;
     }
-    let wait = [" wait ", " hold ", " not yet ", " later ", " nightly ", " tonight ", " not now ", " hold off ", " until "].iter().any(|p| flat.contains(p));
-    let first = ws.first().map(String::as_str).unwrap_or("");
-    if wait || refuses(&ws) || matches!(first, "no" | "nope" | "skip" | "leave" | "don" | "not") {
-        return Some(Said::Wait);
+    // Part by part: the first that decides it is the answer ("yes, deploy
+    // dev now and watch it until it's live, but don't deploy prod yet" is a
+    // go; "ok, wait for the nightly" isn't).
+    let said = not_waiting(&said);
+    let short = words(&said).len() <= 8;
+    let mut yes = false;
+    for part in said.split([',', '.', ':', ';']) {
+        let ws = words(part);
+        if prod_only(&ws) && orders_it(&ws) {
+            return None;
+        }
+        if ws.is_empty() || prod_only(&ws) {
+            continue;
+        }
+        if orders_it(&ws) {
+            return Some(Said::Go);
+        }
+        if puts_off(&ws, short) {
+            return Some(Said::Wait);
+        }
+        yes |= matches!(ws[0].as_str(), "yes" | "yep" | "ok" | "okay" | "go" | "do" | "sure" | "ja");
     }
-    let yes = ws.iter().any(|w| deploying(w)) || matches!(first, "yes" | "yep" | "ok" | "okay" | "go" | "do" | "sure" | "start" | "ja");
     yes.then_some(Said::Go)
+}
+
+/// Not now: "wait for the nightly", "not yet", "no", "leave it". `short`:
+/// the whole answer is a few words, so a "hold" or "until" in it is about
+/// the deploy; in a longer one it says so, or opens with it.
+fn puts_off(ws: &[String], short: bool) -> bool {
+    let flat = format!(" {} ", ws.join(" "));
+    let first = ws.iter().map(String::as_str).find(|w| !matches!(*w, "ok" | "okay" | "yes" | "but" | "and" | "then" | "please" | "so" | "just" | "let" | "s")).unwrap_or("");
+    let later = [" not yet ", " not now ", " later ", " nightly ", " tonight ", " next labelled ", " next labeled "].iter().any(|p| flat.contains(p));
+    let holds = ws.iter().any(|w| matches!(w.as_str(), "wait" | "hold" | "until"));
+    later || refuses(ws) || matches!(first, "wait" | "hold" | "no" | "nope" | "skip" | "leave" | "don" | "dont" | "not") || (holds && (short || ws.iter().any(|w| deploying(w))))
+}
+
+/// `text` without its "don't wait for the nightly" (to the end of that part).
+fn not_waiting(text: &str) -> String {
+    let mut t = text.to_string();
+    for p in ["don't wait", "dont wait", "do not wait", "no need to wait", "instead of waiting", "rather than waiting", "rather than wait"] {
+        while let Some(i) = t.find(p) {
+            let end = t[i..].find([',', '.', ';', ':', '\n']).map_or(t.len(), |e| i + e);
+            t.replace_range(i..end, " ");
+        }
+    }
+    t
+}
+
+/// "Deploy it", "please start the deploy", "and label it": the part begins with the order.
+fn orders_it(ws: &[String]) -> bool {
+    let start = ws.iter().find(|w| !matches!(w.as_str(), "ok" | "okay" | "yes" | "yep" | "please" | "now" | "then" | "so" | "and" | "just" | "you" | "can" | "also" | "ja" | "go" | "ahead" | "bro" | "lets" | "let" | "s" | "us"));
+    match start.map(String::as_str) {
+        Some("deploy" | "redeploy" | "label") => true,
+        // ("Run the full test suite" is no order to deploy.)
+        Some("start" | "add" | "run" | "trigger") => ws.iter().any(|w| w == "it" || deploying(w)),
+        _ => false,
+    }
 }
 
 fn deploying(w: &str) -> bool {
@@ -716,7 +807,17 @@ fn deploying(w: &str) -> bool {
 
 /// "Don't deploy", "no dev deploys", "stop deploying".
 fn refuses(ws: &[String]) -> bool {
-    ws.iter().enumerate().any(|(i, x)| deploying(x) && ws[i.saturating_sub(5)..i].iter().any(|b| matches!(b.as_str(), "don" | "dont" | "not" | "no" | "never" | "stop" | "without")))
+    ws.iter().enumerate().any(|(i, x)| {
+        let from = i.saturating_sub(5);
+        let near = &ws[from..i];
+        let Some(no) = near.iter().rposition(|b| matches!(b.as_str(), "don" | "dont" | "not" | "no" | "never" | "stop" | "without")) else { return false };
+        // "Stop after the dev deploy", "don't merge before the deploy": the deploy itself goes ahead. Nor is "don't deploy prod" about dev.
+        let goes = near[no..].iter().any(|b| matches!(b.as_str(), "after" | "before" | "when" | "once"));
+        let prod = near[no..].iter().chain(ws.get(i + 1)).any(|w| is_prod(w)) || (ws.get(i + 1).is_some_and(|w| w == "to") && ws.get(i + 2).is_some_and(|w| is_prod(w)));
+        // "…, so other sessions don't deploy an older branch": why, not what.
+        let so = (from + no).checked_sub(1).is_some_and(|end| ws[end.saturating_sub(3)..end].iter().any(|b| b == "so"));
+        deploying(x) && !goes && !prod && !so
+    })
 }
 
 /// One sentence nobody asked for: an order to deploy dev, or not to.
@@ -732,8 +833,7 @@ fn said_of_itself(ws: &[String]) -> Option<Said> {
         return Some(Said::Wait);
     }
     // An order or a permission, not a remark ("the dev deploy is through").
-    let start = ws.iter().find(|w| !matches!(w.as_str(), "ok" | "okay" | "yes" | "yep" | "please" | "now" | "then" | "so" | "and" | "just" | "you" | "can" | "also" | "ja" | "go" | "ahead" | "bro"));
-    if !matches!(start.map(String::as_str), Some("deploy" | "redeploy" | "start" | "label" | "add")) {
+    if !orders_it(ws) {
         return None;
     }
     // "Once the checks pass": the session's to follow, it neither holds nor ends a hold.
@@ -903,6 +1003,7 @@ mod tests {
             "Start a dev deploy now, so #12 (the $5 voucher) goes live on dev?",
             "#12 is merged, but dev still has the old spending caps until the next deploy. Deploy dev now?",
             "Deploy dev, then run the import?",
+            "Deploy dev now? I'd wait for the nightly.",
             "Deploy dev and update the help page?",
             "Deploy dev now? And which colour should the button have?",
             "Merge #12 and deploy dev?",
@@ -1073,12 +1174,31 @@ mod tests {
 
     #[test]
     fn a_raised_card_reads_like_a_question_and_its_detail_can_make_it_more() {
-        let one = |text: &str, detail: &str| raised("t9", Some("Shop"), text, detail).and_then(|s| yes(&s, &Place { prs: vec![dev(12)], ..Default::default() }));
+        let place = || Place { prs: vec![dev(12)], ..Default::default() };
+        let one = |text: &str, detail: &str| raised("t9", Some("Shop"), text, detail, &[]).and_then(|s| yes(&s, &Place { prs: vec![dev(12)], ..Default::default() }));
         assert!(one("PR #12 into dev needs your deploy label", "").is_some());
         assert!(one("Deploy dev now so #12 is live there?", "The tests pass. It ships #12 only.").is_some());
         assert!(one("Deploy dev now so #12 is live there?", "It goes to production with the next release.").is_none());
         assert!(one("Deploy dev now so #12 is live there?", "It adds a migration with two columns.").is_none());
         assert!(one("Deploy prod now?", "").is_none());
+        // The brain's own choices: its pick is to wait, or does more.
+        let opt = |label: &str, pick: bool, text: &str| crate::decisions::Opt { label: label.into(), pick, text: text.into(), ..Default::default() };
+        let with = |options: &[crate::decisions::Opt]| raised("t9", Some("Shop"), "Deploy dev now, or wait for the nightly?", "", options).and_then(|s| yes(&s, &place()));
+        assert!(with(&[opt("Deploy dev now", true, ""), opt("Wait for the nightly", false, "")]).is_some());
+        assert!(with(&[opt("Deploy dev now", false, ""), opt("Wait for the nightly", true, "")]).is_none());
+        assert!(with(&[opt("Wait for the nightly", false, ""), opt("Deploy dev now", false, "")]).is_none(), "its pick comes first");
+        assert!(with(&[opt("Deploy dev now", true, "Deploy dev, then delete the old test rows."), opt("Wait", false, "")]).is_none());
+        assert!(with(&[opt("Deploy dev now", true, "Start the dev deploy with the workflow."), opt("Wait", false, "")]).is_some());
+        // The tower's own words on top of a card it held back aren't the brain's.
+        assert!(one("Deploy dev now so #12 is live there?", &format!("{HELD}a database migration would go out with it (#14).\n\nThe tests pass.")).is_some());
+        // A dialog that recommends waiting isn't overruled.
+        let ask = |second: &str| QuestionSet {
+            kind: "claude-ask".into(),
+            tabs: vec![questions::Tab { question: "Deploy dev now?".into(), options: ["Deploy dev now", second].iter().map(|l| questions::Opt { label: (*l).into(), ..Default::default() }).collect(), allows_other: true, ..Default::default() }],
+            ..Default::default()
+        };
+        assert!(yes(&ask("Wait for the nightly"), &place()).is_some());
+        assert!(yes(&ask("Wait for the nightly (Recommended)"), &place()).is_none());
     }
 
     #[test]
@@ -1092,10 +1212,37 @@ mod tests {
             ("label it bro", Some(Said::Go)),
             ("yes", Some(Said::Go)),
             ("what does it change?", None),
+            ("which PRs would this deploy?", None),
+            ("what does the label do?", None),
+            ("the deploy label", None),
+            ("Merged, deploy dev now", Some(Said::Go)),
+            ("lets deploy it", Some(Said::Go)),
+            ("Deploy dev now, don't wait for the nightly", Some(Said::Go)),
+            ("Don't wait for the nightly, hold it until Monday", Some(Said::Wait)),
+            ("Go ahead and start a dev deploy now so the filter goes out, then keep watching until it's live", Some(Said::Go)),
+            ("Yes, deploy dev now. Report back when it's done, but don't deploy prod yet.", Some(Said::Go)),
+            ("Deploy dev now: run the workflow, wait for it, then run the smoke test", Some(Said::Go)),
+            ("Run the full test suite on the branch first", None),
+            ("Merge it into dev, then deploy dev and test it there", Some(Said::Go)),
+            ("Ok, wait for the nightly", Some(Said::Wait)),
+            ("Yes, but hold it until the import is done", Some(Said::Wait)),
+            ("Do not deploy now: let it go out with the nightly", Some(Said::Wait)),
+            ("Merge it without the deploy label", Some(Said::Wait)),
+            ("Yes, deploy prod", None),
+            ("Yes, deploy prod from main now. Verify it the way you checked dev.", None),
+            ("Deploy it, then check live", Some(Said::Go)),
+            ("Ride with the next labelled merge", Some(Said::Wait)),
         ] {
             assert_eq!(said(t, true), want, "{t}");
         }
         for (t, want) in [
+            ("Deploy this fix to dev now. Stop after the dev deploy and report back before any release or prod deploy.", Some(Said::Go)),
+            ("Start the dev deploy of the merged PRs now instead of waiting for tonight's run.", Some(Said::Go)),
+            ("Deploy dev now. Tell the tower once dev is updated, so other sessions don't deploy from an older branch.", Some(Said::Go)),
+            ("Yes, deploy dev now, but don't deploy prod yet.", Some(Said::Go)),
+            ("Keep the dev server running and don't commit or deploy anything until I send my pick, dev too.", Some(Said::Wait)),
+            ("Merge it into dev, don't add the deploy label", Some(Said::Wait)),
+            ("It's merged, so don't deploy dev yet", Some(Said::Wait)),
             ("don't deploy dev until I've merged the last three", Some(Said::Wait)),
             ("deploy dev now", Some(Said::Go)),
             ("you can deploy dev again", Some(Said::Go)),

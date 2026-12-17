@@ -2253,6 +2253,34 @@ pub fn shell_command(set: &QuestionSet) -> Option<String> {
     shell_command_of(set, true)
 }
 
+/// A Bash prompt's command and nothing else, for a rule that says yes to it
+/// word by word: what Herdr says it asks to run (`target`), which the
+/// screen shows too, between at most one line above it (what Claude Code
+/// says it is for) and its own notes under it. None: another line there
+/// (more of the command), a command cut short, a warning of Claude Code's.
+pub fn whole_command(set: &QuestionSet) -> Option<String> {
+    if set.kind != "claude-permission" {
+        return None;
+    }
+    if !set.command.is_empty() {
+        return Some(set.command.clone());
+    }
+    let said = set.target.strip_prefix("Bash:")?.trim();
+    if said.is_empty() || said.contains('…') {
+        return None;
+    }
+    let mut lines = set.detail.lines().map(ungutter).filter(|l| !l.is_empty());
+    if lines.next()? != "Bash command" {
+        return None;
+    }
+    let note = |l: &str| l.starts_with("Hook PreToolUse:") || l.ends_with("settings.json to update hooks") || l == "This command requires approval" || countdown_line(l);
+    let lines: Vec<&str> = lines.filter(|l| !l.starts_with("Tip:")).collect();
+    let end = lines.iter().rposition(|l| !note(l))? + 1;
+    let squeezed = |ls: &[&str]| ls.concat().split_whitespace().collect::<String>();
+    let want = squeezed(&[said]);
+    (0..end.min(2)).any(|from| squeezed(&lines[from..end]) == want).then(|| said.to_string())
+}
+
 /// `shell_command`, with or without what Claude Code says the command is
 /// for: the plain line under its "Bash command" header, above the command
 /// in its `│` gutter. Only a prompt that draws its command in that gutter

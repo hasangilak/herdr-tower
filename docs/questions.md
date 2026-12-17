@@ -244,7 +244,8 @@ the menu check run on what it shows now; if one fails, it escalates instead.
   by clause and takes it only when the deploy (or label) is all it asks. The
   label needs a PR the tower follows with dev as its base. Still the user's: a
   deploy that would carry a database migration (the PR's review score, and what
-  is merged into dev but not deployed), production, an amount or a spending
+  was merged into dev since its last known deploy, or in the last day when none
+  is known), production, an amount or a spending
   cap anywhere in it, anything else asked beside it, and one the user said to
   wait with. That last is kept (`deploys.json`): "not yet" on such a card, "don't
   deploy dev until …" typed in a session, or `tower deploys wait`; it ends with
