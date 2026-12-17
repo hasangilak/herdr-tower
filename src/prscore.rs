@@ -1218,6 +1218,27 @@ pub fn for_the_user(prs: &[Pr], on: bool) -> Vec<Pr> {
         .collect()
 }
 
+/// A score's line as a card says it: what it needs the user's eyes for,
+/// without the files in brackets ("Needs review: a database migration;
+/// infrastructure; and 1 more"). The files are in the warning of the merge itself.
+pub fn short(line: &str) -> String {
+    let (mut out, mut depth) = (String::new(), 0usize);
+    for c in line.chars() {
+        match c {
+            '(' => {
+                depth += 1;
+                if depth == 1 {
+                    out.truncate(out.trim_end().len());
+                }
+            }
+            ')' if depth > 0 => depth -= 1,
+            c if depth == 0 => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
 /// What a PR's card says of the tower's auto-merge, when there is
 /// anything to say: it was merged by the tower, it will be, or why not.
 pub fn auto_line(pr: &Pr, on: bool) -> Option<String> {
@@ -1240,6 +1261,13 @@ pub(crate) mod tests {
 
     fn ev(title: &str, changes: &str, files: &[&str]) -> Evidence {
         Evidence { title: title.into(), changes: changes.into(), files: files.iter().map(|f| f.to_string()).collect(), ..Default::default() }
+    }
+
+    #[test]
+    fn a_score_is_said_on_a_card_without_its_files() {
+        assert_eq!(short("Needs review: a database migration (src/migrations/0042-x.ts); infrastructure (.github/workflows/a.yml and 2 more); and 1 more"), "Needs review: a database migration; infrastructure; and 1 more");
+        assert_eq!(short("Low risk: no migration, breaking change, secrets, infrastructure or auth"), "Low risk: no migration, breaking change, secrets, infrastructure or auth");
+        assert_eq!(short("Needs review: a release (dev (3 PRs) into main)"), "Needs review: a release");
     }
 
     #[test]

@@ -341,7 +341,7 @@ pub(super) fn when(at: u64) -> String {
 }
 
 /// A color at alpha `a` (0-255).
-fn faded(color: u32, a: u32) -> gpui::Rgba {
+pub(super) fn faded(color: u32, a: u32) -> gpui::Rgba {
     rgba((color << 8) | (a & 0xff))
 }
 

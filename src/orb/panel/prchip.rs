@@ -28,7 +28,7 @@ use gpui::{AnyElement, Context, FontWeight, SharedString, div, prelude::*, px, r
 use gpui_kit::component::input::Textarea;
 use gpui_kit::component::{Icon, IconName, Sizable as _, h_flex, v_flex};
 
-use super::home::{LINE, SOFT, acts_row, card_box, card_title, cstat, cstat_busy, mbtn, meta_row};
+use super::home::{LINE, SOFT, acts_row, card_box, card_title, cstat, cstat_busy, markdown, mbtn, meta_row};
 use super::{AMBER, CYAN, Panel, ROSE, glass};
 use crate::orb::model::{self, Decision, PrRef};
 use crate::describe::About;
@@ -515,7 +515,7 @@ impl Panel {
                             .child(div().flex_1().min_w_0().truncate().text_color(g.muted).child(format!("into {}", l.pr.base)))
                             .child(div().flex_none().text_color(rgb(color)).child(word)),
                     )
-                    .when(!l.pr.title.is_empty(), |el| el.child(div().text_size(px(12.0)).text_color(g.faint).truncate().child(l.pr.title.clone())))
+                    .when(!l.pr.title.is_empty(), |el| el.child(div().text_size(px(12.0)).line_height(px(16.0)).text_color(g.faint).child(l.pr.title.clone())))
                     // What it does: its description in a sentence or two, the whole of it on request.
                     .children(about_line(&l.pr))
                     .when(l.pr.body.as_deref().is_some_and(|b| !b.trim().is_empty()), |el| {
@@ -535,9 +535,9 @@ impl Panel {
                                     this.act(cx, |a| if !a.bodies.remove(&key) { a.bodies.insert(key); });
                                 })),
                         )
-                        .when(open, |el| el.child(full_body(l.pr.body.as_deref().unwrap_or(""), g.muted)))
+                        .when(open, |el| el.child(div().mt(px(4.0)).child(markdown(&l.key, l.pr.body.as_deref().unwrap_or("")))))
                     })
-                    .children(l.review().map(|(line, color)| div().text_size(px(12.0)).text_color(rgb(color)).truncate().child(line)))
+                    .children(l.review().map(|(line, color)| div().text_size(px(12.0)).line_height(px(16.0)).text_color(rgb(color)).child(line)))
                     .when(!l.breaking().is_empty(), |el| {
                         el.child(
                             v_flex()
@@ -553,9 +553,9 @@ impl Panel {
                                 .children(l.breaking().into_iter().map(|b| div().text_size(px(12.0)).line_height(px(16.0)).text_color(rgb(ROSE)).child(format!("• {b}")))),
                         )
                     })
-                    .children(l.score_shown().map(|(line, color)| div().text_size(px(12.0)).line_height(px(16.0)).text_color(rgb(color)).line_clamp(2).child(line)))
-                    .children(l.validation().map(|(line, color)| div().text_size(px(12.0)).line_height(px(16.0)).text_color(rgb(color)).line_clamp(3).child(line)))
-                    .children(l.impact().filter(|(_, breaks)| !*breaks).map(|(line, _)| div().text_size(px(12.0)).line_height(px(16.0)).text_color(g.faint).line_clamp(2).child(line)))
+                    .children(l.score_shown().map(|(line, color)| div().text_size(px(12.0)).line_height(px(16.0)).text_color(rgb(color)).child(crate::prscore::short(&line))))
+                    .children(l.validation().map(|(line, color)| div().text_size(px(12.0)).line_height(px(16.0)).text_color(rgb(color)).child(line)))
+                    .children(l.impact().filter(|(_, breaks)| !*breaks).map(|(line, _)| div().text_size(px(12.0)).line_height(px(16.0)).text_color(g.faint).child(line)))
                     // Its conflicts came back to the user: why (its session couldn't, or nobody could be asked).
                     .children(crate::fixes::line(&l.pr).map(|line| div().text_size(px(12.0)).line_height(px(16.0)).text_color(rgb(ROSE)).child(line)))
                     // Conflicts (or behind its base), nobody on them: the user has its session resolve them.
@@ -571,7 +571,7 @@ impl Panel {
                                 }))),
                         )
                     }))
-                    .children(crate::prscore::auto_line(&l.pr, auto_on).map(|line| div().text_size(px(12.0)).text_color(g.faint).truncate().child(line)))
+                    .children(crate::prscore::auto_line(&l.pr, auto_on).map(|line| div().text_size(px(12.0)).line_height(px(16.0)).text_color(g.faint).child(line)))
                     // Where the tower's chain has it.
                     .children(running.and_then(|r| r.line(&l.key)).map(|line| {
                         let color = if line.starts_with("back to you") { ROSE } else if line == "merged" { CYAN } else { AMBER };
@@ -730,22 +730,13 @@ fn about_line(pr: &Pr) -> Option<AnyElement> {
         match crate::describe::about(pr) {
             // At most two sentences (`describe::parse` cuts one that ran on): shown whole.
             About::Summary(s) => el.text_color(g.text).child(s),
-            About::Opening(s) => el.text_color(g.muted).line_clamp(2).child(s),
+            About::Opening(s) => el.text_color(g.muted).child(s),
             About::Missing { asked: true } => el.text_color(rgb(AMBER)).child("No description on GitHub. The tower asked its session to write one."),
             About::Missing { asked: false } => el.text_color(rgb(AMBER)).child("No description on GitHub."),
             About::Unknown => return None,
         }
         .into_any_element(),
     )
-}
-
-/// A PR's description in full, as plain paragraphs (its markdown marks left out).
-fn full_body(body: &str, color: gpui::Hsla) -> AnyElement {
-    let mut col = v_flex().mt(px(4.0)).px(px(10.0)).py(px(8.0)).gap(px(4.0)).rounded(px(8.0)).bg(rgba(0x0000001f)).text_size(px(12.0)).line_height(px(17.0)).text_color(color);
-    for line in body.lines().map(crate::describe::plain).filter(|l| !l.is_empty()) {
-        col = col.child(div().child(line));
-    }
-    col.into_any_element()
 }
 
 /// A PR known only from its decision: enough to show its row.

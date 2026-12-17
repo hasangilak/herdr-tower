@@ -111,13 +111,101 @@ pub(super) fn meta_row(tag: Option<&str>, space: &str, why: &str, rest: String) 
         .when(!rest.is_empty(), |el| el.child(div().child(rest)))
 }
 
-/// A card's question or headline.
-/// More to read on a card: the command, the plan, the message that asks,
-/// in the small monospace block, `lines` at most.
-pub(super) fn detail_block(text: &str, lines: usize) -> AnyElement {
-    div().px_2().py_1().rounded(px(8.0)).bg(rgba(0x0000002e)).font_family("Menlo").text_xs().line_clamp(lines).child(text.trim().to_string()).into_any_element()
+/// A command or a plan on a card, as it is, in the small monospace block.
+fn verbatim(text: String) -> AnyElement {
+    div().px_2().py_1().rounded(px(8.0)).bg(rgba(0x0000002e)).font_family("Menlo").text_xs().child(text).into_any_element()
 }
 
+/// The first `lines` lines of a command or a plan, and whether that is all
+/// of it. Counted in the text (a long line as the rows it wraps to): what
+/// doesn't fit is left out here, never cut by the box's edge.
+pub(super) fn first_lines(text: &str, lines: usize) -> (String, bool) {
+    const ROW: usize = 56;
+    let text = text.trim();
+    let (mut out, mut rows): (Vec<&str>, usize) = (vec![], 0);
+    for l in text.lines() {
+        let takes = l.chars().count().div_ceil(ROW).max(1);
+        if rows + takes > lines {
+            // Its first line alone is longer than all of that: its start.
+            if out.is_empty() {
+                return (crate::gist::cut_at_word(l, ROW * lines), false);
+            }
+            return (out.join("\n").trim_end().to_string(), false);
+        }
+        rows += takes;
+        out.push(l);
+    }
+    (text.to_string(), true)
+}
+
+/// What a card is about, in a sentence or two: whole, never cut.
+pub(super) fn summary_line(text: &str) -> AnyElement {
+    div().text_size(px(14.0)).line_height(px(20.0)).text_color(glass().text).child(text.to_string()).into_any_element()
+}
+
+/// A markdown text as it reads (bold, lists, tables, code), in a quiet box:
+/// a PR's description, a session's whole message. Pictures are links (none
+/// is fetched), and only web links open.
+pub(super) fn markdown(key: &str, text: &str) -> AnyElement {
+    use gpui_kit::base::text::{TextView, TextViewStyle};
+    let g = glass();
+    // For light text on the glass: without these a table and inline code keep a white ground.
+    let code: gpui::Hsla = rgba(0x00000038).into();
+    let ground = |c: gpui::Hsla| gpui::StyleRefinement::default().bg(c);
+    // A table's cells wrap, so all of it is in view; one of many columns
+    // would break its words for that, and scrolls sideways instead.
+    let mut table = ground(gpui::transparent_black());
+    if columns(text) > 4 {
+        table.overflow.x = Some(gpui::Overflow::Scroll);
+    }
+    let style = TextViewStyle::default()
+        .with_dark(true)
+        .with_foreground(g.muted)
+        .with_muted_foreground(g.faint)
+        .with_link(rgb(CYAN).into())
+        .with_selection(super::talk::faded(CYAN, 0x66).into())
+        .with_border(rgba(LINE).into())
+        .with_code_background(code)
+        .with_inline_code_style(ground(code))
+        .with_table(table)
+        .with_table_cell(gpui::StyleRefinement::default().px(px(5.0)).py(px(4.0)))
+        .with_table_head(ground(code).font_weight(FontWeight::SEMIBOLD))
+        .with_paragraph_gap(gpui::rems(0.5))
+        .with_heading(|_| gpui::StyleRefinement::default().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD));
+    div()
+        .px(px(10.0))
+        .py(px(8.0))
+        .rounded(px(8.0))
+        .bg(rgba(0x0000001f))
+        .text_size(px(12.0))
+        .line_height(px(17.0))
+        .text_color(g.muted)
+        .child(
+            TextView::markdown(SharedString::from(format!("md-{key}")), readable(text))
+                .style(style)
+                .selectable(true)
+                .on_link_click(|url, _, _, cx| {
+                    if url.starts_with("https://") || url.starts_with("http://") {
+                        cx.open_url(url);
+                    }
+                }),
+        )
+        .into_any_element()
+}
+
+/// The columns of the widest table in a markdown text (0: it has none).
+fn columns(text: &str) -> usize {
+    let rule = |l: &&str| l.contains('|') && l.contains('-') && l.chars().all(|c| matches!(c, '|' | '-' | ':' | ' '));
+    text.lines().map(str::trim).filter(rule).map(|l| l.trim_matches('|').split('|').count()).max().unwrap_or(0)
+}
+
+/// A description's markdown as a person reads it: GitHub's hidden comments
+/// out, a picture as a link to it.
+fn readable(text: &str) -> String {
+    crate::describe::shown(text).replace("![](", "![picture](").replace("![", "[").trim().to_string()
+}
+
+/// A card's question or headline.
 pub(super) fn card_title(text: &str) -> AnyElement {
     div().text_size(px(16.0)).line_height(px(21.0)).font_weight(FontWeight::SEMIBOLD).child(text.to_string()).into_any_element()
 }
@@ -1344,6 +1432,7 @@ impl Panel {
             }
         };
         let d2 = d.clone();
+        let about = self.about(d, &d.detail, 8, cx);
         card_box(true)
             .child(
                 h_flex()
@@ -1353,15 +1442,68 @@ impl Panel {
                     .child(self.hold_mark(d, cx))
                     .child(dismiss_mark(format!("dismiss-{id}")).on_click(cx.listener(move |this, _, _, cx| this.dismiss_card(&d2, cx)))),
             )
-            .child(card_title(&d.title))
+            .child(card_title(d.headline()))
+            // What it is about, as a question's card shows it: in a sentence or two, all of it on request.
+            .children(about)
             .when(!who.is_empty(), |el| el.child(div().text_size(px(12.0)).text_color(g.faint).truncate().child(who.join(", "))))
             .children(d.reason().map(|why| cstat(why, false)))
             .children(d.scores.as_ref().map(scores_stat))
-            // What it is about (the command, the plan), as a question's card shows its dialog's.
-            .when(!d.detail.trim().is_empty(), |el| el.child(detail_block(&d.detail, 6)))
             .children(d.options.iter().find(|o| o.pick && !o.why.is_empty()).map(|o| cstat(format!("The tower would pick {}: {}", o.label, o.why), false)))
             .when(!d.options.is_empty(), |el| el.child(acts))
             .child(other)
+            .into_any_element()
+    }
+
+    /// What a card is about, under its headline. A question's: its summary,
+    /// whole, and the whole message on request. A command's or a plan's
+    /// (`verbatim`, the text as it is): its first `lines` lines, the rest
+    /// on request: the user approves those words, so never a retelling.
+    pub(super) fn about(&mut self, d: &Decision, text: &str, lines: usize, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let key = format!("text:{}", d.id);
+        let open = self.acts(cx).bodies.contains(&key);
+        let mut out = vec![];
+        if !d.summary.trim().is_empty() || d.unshown().is_some_and(|_| d.detail.trim().is_empty()) {
+            if !d.summary.trim().is_empty() {
+                out.push(summary_line(d.summary.trim()));
+            }
+            if let Some((asked, full)) = d.unshown() {
+                out.push(self.read_more(&key, open, "Full message", cx));
+                if open {
+                    let text = [asked, full].iter().filter(|t| !t.is_empty()).copied().collect::<Vec<_>>().join("\n\n");
+                    out.push(markdown(&key, &text));
+                }
+            }
+            return out;
+        }
+        // The whole of it, when what came with the card is cut.
+        let whole = if d.full.chars().count() > text.chars().count() { d.full.as_str() } else { text };
+        // Nothing but the question itself: the headline says it.
+        if whole.trim().is_empty() || crate::decisions::normalise(whole) == crate::decisions::normalise(&d.title_full) {
+            return out;
+        }
+        let (first, all) = first_lines(whole, lines);
+        out.push(verbatim(if open { whole.trim().to_string() } else { first }));
+        if !all {
+            out.push(self.read_more(&key, open, "Show all of it", cx));
+        }
+        out
+    }
+
+    /// The line that opens what a card has more of (`Acts::bodies`), and folds it again.
+    pub(super) fn read_more(&mut self, key: &str, open: bool, what: &str, cx: &mut Context<Self>) -> AnyElement {
+        let k = key.to_string();
+        div()
+            .id(SharedString::from(format!("more-{key}")))
+            .text_size(px(12.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(CYAN))
+            .cursor_pointer()
+            .child(if open { "Hide it ▴".to_string() } else { format!("{what} ▾") })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                let k = k.clone();
+                this.act(cx, |a| if !a.bodies.remove(&k) { a.bodies.insert(k); });
+            }))
             .into_any_element()
     }
 
@@ -1457,6 +1599,24 @@ pub(super) fn empty_box(text: &str) -> AnyElement {
 mod tests {
     use super::*;
     use crate::orb::model::SessionRef;
+
+    #[test]
+    fn a_long_command_shows_its_first_lines_and_says_there_is_more() {
+        assert_eq!(first_lines("npm run build\nnpm test", 4), ("npm run build\nnpm test".to_string(), true));
+        let many = (1..=9).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+        assert_eq!(first_lines(&many, 4), ("line 1\nline 2\nline 3\nline 4".to_string(), false));
+        // One line that wraps counts as the rows it takes.
+        let long = format!("short\n{}", "word ".repeat(60));
+        assert_eq!(first_lines(&long, 4), ("short".to_string(), false));
+        let (one, all) = first_lines(&"word ".repeat(100), 4);
+        assert!(!all && one.ends_with("word…") && one.chars().count() <= 224, "{one}");
+    }
+
+    #[test]
+    fn a_description_reads_without_githubs_hidden_parts() {
+        assert_eq!(readable("<!-- fill this in -->\nAdds x.\n\n![shot](https://a.b/c.png) ![](https://a.b/d.png)\n<!-- open"), "Adds x.\n\n[shot](https://a.b/c.png) [picture](https://a.b/d.png)");
+        assert_eq!((columns("| | a | b |\n|---|:-:|---|\n| 1 | 2 | 3 |"), columns("a | b\n--- | ---"), columns("no table, a | b\n---")), (3, 2, 0));
+    }
 
     #[test]
     fn a_bare_digit_answers_the_open_card() {

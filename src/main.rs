@@ -32,6 +32,7 @@ mod decisions;
 mod describe;
 mod dispatch;
 mod failover;
+mod gist;
 mod goals;
 mod draft;
 mod findings;

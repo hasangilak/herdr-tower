@@ -1178,6 +1178,9 @@ of one repo waiting for a merge in one space are one decision.
   ],
   "waiting": 2,                      // how many of them are blocked on it now
   "title": "Tabs or a sidebar for the settings?",
+  "title_full": "Tabs or a sidebar for the settings?", // the question as it was asked, however long
+  "summary": "",                     // what it is about in a sentence or two: show it whole, under the title
+  "full": "",                        // all there is to read, when the card shows less of it: offer it ("Full message")
   "detail": "",                      // more to read before deciding: the command, the plan; "" when none
   "why": "design",
   "options": [
@@ -1225,6 +1228,22 @@ On a `merge` card, offer a text field under its PRs ("Ask for a change to this P
   set to show as the card's steps (`GET /v1/questions/{id}`, or
   `questions` in the state) when it has several questions, more than its
   options say, or a dialog to follow.
+- `title`: short enough for a headline (110 characters). A longer question
+  gets a short line of its own a few seconds after it opens; until then it is
+  cut at a sentence, or ends with "…": show `title_full` then, never the cut
+  one.
+- `summary`: what a `question`, `choice` or `raised` is about, in plain words
+  (no markdown, at most 320 characters): show it whole, never cut. It is
+  whole sentences of the text itself until the tower's own summary takes
+  their place, in place (a `decisions` event). `""` when there is nothing
+  more than the title, and always for a command or a plan (`permission`):
+  show that as it is, never a retelling of it.
+- `full`: the whole text in markdown (up to 6000 characters), when the card
+  shows less of it: a message behind a `summary`, or a command whose `detail`
+  is cut. Show it on request, under `title_full` when that is longer than the
+  title. It is left out of a list's `closed` ones (`GET /v1/decisions/<id>` has
+  it). A tower from before this has neither `summary` nor `full`: show
+  `detail`.
 - `detail`: what the `title` can't say, to show under it (monospace keeps
   a command readable; it can have line breaks), cut to about 600
   characters with an ellipsis. For a `permission`, the command it would run
