@@ -326,7 +326,7 @@ impl Decision {
         };
         match self.kind {
             Kind::Merge | Kind::Failed | Kind::Blocked => kind.into(),
-            _ if why == crate::questions::WAITS => "Waits for you".into(),
+            _ if crate::questions::is_wait(why) => "Waits for you".into(),
             _ if why.is_empty() || why.chars().count() > 24 => kind.into(),
             _ => {
                 let mut c = why.chars();
@@ -350,7 +350,9 @@ impl Decision {
     /// The reason in full, when `badge` was too short for it.
     pub fn reason(&self) -> Option<String> {
         let why = self.why.trim();
-        (!matches!(self.kind, Kind::Merge | Kind::Failed | Kind::Blocked) && why != crate::questions::WAITS && why.chars().count() > 24).then(|| why.to_string())
+        // ("Waits for you" is its badge: only what comes after it is a reason.)
+        let why = why.strip_prefix(crate::questions::WAITS).map_or(why, |w| w.trim_start_matches(':').trim());
+        (!matches!(self.kind, Kind::Merge | Kind::Failed | Kind::Blocked) && why.chars().count() > 24).then(|| why.to_string())
     }
 
     /// `3 sessions wait`, `1 session waits`, `Nothing is blocked`; Herdr

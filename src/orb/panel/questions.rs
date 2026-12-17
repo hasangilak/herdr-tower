@@ -761,7 +761,7 @@ impl Panel {
         // The tower's three.
         match &recs {
             // No answers are asked for: say what it waits on, and reply when it's done.
-            None if set.reason == crate::questions::WAITS => {
+            None if crate::questions::is_wait(&set.reason) => {
                 out.push(cstat("It waits for you to do this. Reply when it's done (\"merged, go on\").", false))
             }
             None => {

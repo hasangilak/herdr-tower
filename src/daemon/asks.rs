@@ -383,6 +383,20 @@ pub struct Asks {
     /// Where a session's PR would go (`questions::open_pr_yes`): its
     /// branch, its plan's base or dev, its default branch (tests give their own).
     pr_place: PrPlaceOf,
+    /// What the tower's records say of a dev deploy a session asks for
+    /// (`deploys::read`): its PRs, the migrations waiting, the repos (tests
+    /// give their own).
+    deploy_place: DeployPlaceOf,
+    /// The user's answers by what is asked, and what they said to always do
+    /// (`crate::standing`), with its file (none: tests).
+    standing: Arc<Mutex<(crate::standing::Standing, Option<std::path::PathBuf>)>>,
+    /// Writes a standing rule as a behavior, and says whether one still stands (tests give their own).
+    rules: Rules,
+    /// Where the user's "wait" with dev deploys is kept (`deploys::Holds`; none: tests).
+    holds: Option<std::path::PathBuf>,
+    /// Sessions the tower told to deploy dev (or add the label) lately, and when:
+    /// a brain that raises the same thing meanwhile gets it told once.
+    deploys_told: Arc<Mutex<HashMap<String, DeployTold>>>,
     /// Answers a set the tower decided to answer itself (`auto_answer`,
     /// in a thread of its own); tests keep which ones it would have.
     answers: Auto,
@@ -393,6 +407,50 @@ type Auto = Arc<dyn Fn(&Asks, &str) + Send + Sync>;
 
 /// Where a session's PR would go, read from its folder and its plan.
 type PrPlaceOf = Arc<dyn Fn(&QuestionSet) -> Option<questions::PrPlace> + Send + Sync>;
+
+/// What the tower's records say of a dev deploy a set asks for.
+type DeployPlaceOf = Arc<dyn Fn(&QuestionSet) -> crate::deploys::Place + Send + Sync>;
+
+/// The behaviors a standing rule is kept as.
+#[derive(Clone)]
+struct Rules {
+    /// Adds one (title, summary, text): its id.
+    #[allow(clippy::type_complexity)]
+    add: Arc<dyn Fn(&str, &str, &str) -> Result<String> + Send + Sync>,
+    /// It is there and on.
+    live: Arc<dyn Fn(&str) -> bool + Send + Sync>,
+}
+
+impl Default for Rules {
+    fn default() -> Rules {
+        Rules {
+            add: Arc::new(|title: &str, summary: &str, text: &str| {
+                if cfg!(test) {
+                    bail!("tests write no behavior");
+                }
+                let op = crate::behaviors::Op::Add { title: title.into(), category: "Questions 90/10".into(), summary: summary.into(), text: text.into() };
+                let (b, c) = crate::behaviors::apply(op, "user")?;
+                // (From a thread of its own: this one may be answering for the daemon.)
+                let change = c.view();
+                std::thread::spawn(move || crate::protocol::send(&crate::protocol::Request::BehaviorsChanged { by: "user".into(), change, from: None }));
+                b.map(|b| b.id).ok_or_else(|| anyhow::anyhow!("the behavior wasn't kept"))
+            }),
+            live: Arc::new(|id: &str| crate::standing::live(id)),
+        }
+    }
+}
+
+/// How long a dev deploy the tower said yes to counts as told: a brain's
+/// raise about it in that time sends nothing again.
+const DEPLOY_TOLD_MS: u64 = 15 * 60_000;
+
+/// A dev deploy the tower said yes to: when, at which turn of the session's, and what asked for it.
+#[derive(Debug, Clone, Default)]
+struct DeployTold {
+    at_ms: u64,
+    turn: Option<u64>,
+    text: String,
+}
 
 /// Why the tower said yes itself to a prompt that only writes Claude's memory.
 pub const MEMORY_YES: &str = "it only writes Claude's own memory, notes or files in its own folder (a plain yes, this once)";
@@ -406,7 +464,13 @@ impl Asks {
             }
         });
         let plans = shared.clone();
+        let tracks = shared.clone();
         let me = Asks {
+            deploy_place: Arc::new(move |set: &QuestionSet| deploy_place_of(set, &tracks.with(|s| s.releases.clone()))),
+            standing: Arc::default(),
+            rules: Rules::default(),
+            holds: None,
+            deploys_told: Arc::default(),
             pr_place: Arc::new(move |set: &QuestionSet| pr_place_of(set, &plans.with(|s| s.plans_live.clone()))),
             inner: Arc::new(Mutex::new(Inner::default())),
             learning: Arc::new(Mutex::new((crate::scoring::Learned::default(), None))),
@@ -441,7 +505,10 @@ impl Asks {
     pub fn stored_at(mut self, path: std::path::PathBuf) -> Asks {
         let learned_at = path.with_file_name("learning.json");
         let learned: crate::scoring::Learned = std::fs::read_to_string(&learned_at).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        let standing_at = path.with_file_name("standing.json");
+        self.standing = Arc::new(Mutex::new((crate::standing::Standing::load(&standing_at, &learned), Some(standing_at))));
         self.learning = Arc::new(Mutex::new((learned, Some(learned_at))));
+        self.holds = Some(path.with_file_name("deploys.json"));
         self.store = Some(Arc::new((path, Mutex::new(()))));
         self
     }
@@ -454,8 +521,17 @@ impl Asks {
     /// The user answered `set` (`answers`) on its card: with the tower's
     /// first pick (agreed), or another (overrode it). Kept by its kind.
     fn learn(&self, set: &QuestionSet, answers: &[Answer]) {
-        let (Some(first), Some(_)) = (questions::first_picks(set), set.recommendations.as_ref()) else { return };
-        let agreed = answers.iter().all(|a| first.iter().any(|f| f.tab == a.tab && f.choice == a.choice));
+        let first = set.recommendations.as_ref().and_then(|_| questions::first_picks(set));
+        let agreed = first.is_some_and(|first| answers.iter().all(|a| first.iter().any(|f| f.tab == a.tab && f.choice == a.choice)));
+        // By what it asks, in any space: five the same in a row, and the user is asked once.
+        // (A permission prompt is asked each time; several questions at once are no one kind.)
+        // Counted too when they answered before the brain recommended anything.
+        if set.tabs.len() == 1 && set.kind != "claude-permission" && set.target.is_empty() && set.scores.as_ref().is_none_or(|s| s.risk != crate::scoring::Risk::High) {
+            self.answered_so(&set.tabs[0].question, &set.asks, &chosen(set, answers).join("; "), agreed);
+        }
+        if set.recommendations.is_none() || questions::first_picks(set).is_none() {
+            return;
+        }
         let recommended = questions::picked_line(set);
         let chose = answers
             .iter()
@@ -465,11 +541,76 @@ impl Asks {
         let key = set.scores.as_ref().map(|s| s.kind.clone()).filter(|k| !k.is_empty()).unwrap_or_else(|| questions::learn_key(set));
         let seen = crate::scoring::Seen { at_ms: crate::history::now_ms(), agreed, question: crate::agenda::clip(&set.title, 160), recommended, chose };
         eprintln!("[questions] {}: the user {} the tower's pick ({key})", set.id, if agreed { "chose" } else { "overrode" });
-        let mut l = self.learning.lock().unwrap_or_else(|e| e.into_inner());
-        l.0.learn(&key, seen);
-        if let Some(p) = l.1.clone() {
-            let _ = std::fs::write(&p, serde_json::to_string_pretty(&l.0).unwrap_or_default());
+        {
+            let mut l = self.learning.lock().unwrap_or_else(|e| e.into_inner());
+            l.0.learn(&key, seen);
+            if let Some(p) = l.1.clone() {
+                let _ = std::fs::write(&p, serde_json::to_string_pretty(&l.0).unwrap_or_default());
+            }
         }
+    }
+
+    /// The user answered `question` (`asks`: what it asks, as the brain
+    /// named it) with `answer`: kept by what is asked, and "always do this?"
+    /// offered when it was the fifth in a row that means the same.
+    pub fn answered_so(&self, question: &str, asks: &str, answer: &str, agreed: bool) {
+        let now = crate::history::now_ms();
+        let offer = {
+            let mut s = self.standing.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(key) = s.0.learn(question, asks, answer, agreed, now) else { return };
+            let offer = s.0.ripe(&key).map(|said| crate::standing::card(&key, &s.0.kinds[&key], said));
+            keep_standing(&s);
+            offer.map(|c| (key, c))
+        };
+        let (Some((key, card)), Some(d)) = (offer, self.decisions.get()) else { return };
+        if let Some(id) = d.offer_always(&key, card) {
+            eprintln!("[questions] {id}: five answers the same in a row to \"{key}\": always do this?");
+            let mut s = self.standing.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(r) = s.0.kinds.get_mut(&key) {
+                r.offered_ms = now;
+            }
+            keep_standing(&s);
+        }
+    }
+
+    /// The user's answer to "always do this?" for `key`: a behavior that
+    /// says so (its id), and the tower answers that kind from now on; or
+    /// nothing, and they aren't asked again.
+    pub fn always(&self, key: &str, yes: bool) -> Result<Value> {
+        let Some(row) = self.standing.lock().unwrap_or_else(|e| e.into_inner()).0.kinds.get(key).cloned() else { bail!("the tower no longer keeps your answers to that") };
+        if !yes {
+            return Ok(Value::Null);
+        }
+        let Some(said) = row.last.iter().rev().find(|s| !s.meaning.is_empty() && !s.theirs) else { bail!("the tower no longer keeps your answers to that") };
+        let (title, summary, text) = crate::standing::behavior(key, &row, said);
+        let id = (self.rules.add)(&title, &summary, &text)?;
+        let mut s = self.standing.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(r) = s.0.kinds.get_mut(key) {
+            (r.behavior, r.meaning) = (id.clone(), said.meaning.clone());
+        }
+        keep_standing(&s);
+        eprintln!("[questions] the user said to always do this: {title} ({id})");
+        Ok(json!(id))
+    }
+
+    /// The user's standing answer to `set` is the tower's first pick too, and
+    /// nothing about it is always theirs: why the tower answers it itself.
+    fn standing_yes(&self, set: &QuestionSet, scores: &crate::scoring::Scores) -> Option<String> {
+        if set.tabs.len() != 1 || set.kind == "claude-permission" || !set.target.is_empty() || scores.risk == crate::scoring::Risk::High || questions::must_escalate(set).is_some() {
+            return None;
+        }
+        let pick = set.recommendations.as_ref()?.first()?.options.first()?;
+        let question = &set.tabs[0].question;
+        let reply = pick.choice["other"].as_str().unwrap_or("");
+        if [question.as_str(), &set.asks, &pick.label, reply].iter().any(|t| crate::standing::theirs(t)) {
+            return None;
+        }
+        let s = self.standing.lock().unwrap_or_else(|e| e.into_inner());
+        let (key, row) = s.0.rule(question, &set.asks)?;
+        if crate::standing::meaning(&key, &pick.label, true).as_deref() != Some(row.meaning.as_str()) || !(self.rules.live)(&row.behavior) {
+            return None;
+        }
+        Some(format!("you said to always do this: {}", crate::standing::said_as(&key, row)))
     }
 
     pub fn path() -> std::path::PathBuf {
@@ -569,7 +710,7 @@ impl Asks {
                 // Idle is not blocked: a card that only said its session was ready (an older tower made those).
                 // By the whole message it kept, not the one sentence in its title: "The build failed.
                 // I'm waiting for your instructions." is a real wait.
-                _ if older && set.reason == questions::WAITS && questions::ready_only(if set.detail.trim().is_empty() { &set.title } else { &set.detail }) && !asked(&set.session) => {
+                _ if older && questions::is_wait(&set.reason) && questions::ready_only(if set.detail.trim().is_empty() { &set.title } else { &set.detail }) && !asked(&set.session) => {
                     Some(CloseWhy::NothingAsked)
                 }
                 Terminal::Live { status, .. } if set.kind != "text" && *status != SessionStatus::Blocked => Some(over_why(&set, false)),
@@ -715,7 +856,7 @@ impl Asks {
 
     /// The session waits for the user to act (an open wait card: `waiting`).
     pub fn waits_on(&self, address: &str) -> bool {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).sets.iter().any(|s| s.session == address && s.reason == questions::WAITS)
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).sets.iter().any(|s| s.session == address && questions::is_wait(&s.reason))
     }
 
     pub fn get(&self, id: &str) -> Option<QuestionSet> {
@@ -1079,6 +1220,25 @@ impl Asks {
                     found.push(pr);
                 }
             }
+            // It waits for a yes to a dev deploy, or for the deploy label on its PR into dev: the tower's
+            // own yes (the PR's merge, when it waits for that too, has its card from its chip).
+            if let Some(request) = waits.as_deref().filter(|_| !ready && !own && me.policy() != "ask-everything") {
+                let mut set = questions::wait_set(&address, &name, &message, request, &context);
+                set.space = space.clone();
+                if crate::deploys::asked(&set).is_some() {
+                    if !found.is_empty()
+                        && let Some(store) = crate::prs::daemon()
+                    {
+                        store.mentioned(&found, &address, &name, space.as_deref(), true);
+                    }
+                    if let Some(crate::deploys::Read::Yes(_)) = me.deploy_read(&set) {
+                        set.at_ms = crate::history::now_ms();
+                        set.created_ms = hc::created_ms(&t);
+                        me.deploy_wait(set);
+                        return;
+                    }
+                }
+            }
             if !found.is_empty()
                 && let Some(store) = crate::prs::daemon()
             {
@@ -1138,6 +1298,15 @@ impl Asks {
         self.upsert(set)
     }
 
+    /// A turn that ended waiting for a yes the tower gives itself (a dev
+    /// deploy, the deploy label): its set is for the tower to decide, not the
+    /// user's from the start, so `own_yes` answers it and nobody is told.
+    fn deploy_wait(&self, mut set: QuestionSet) -> QuestionSet {
+        set.state.decision = Decision::Deciding;
+        set.reason = String::new();
+        self.upsert(set)
+    }
+
     /// A turn that ended waiting for the user to act: a card that goes
     /// straight to them (the brain can't merge or test for them, so it isn't
     /// asked to answer it), the session's open job blocked on it, and the
@@ -1160,6 +1329,10 @@ impl Asks {
         set.at_ms = crate::history::now_ms();
         set.created_ms = created_ms;
         set.space = space;
+        // A dev deploy the tower would say yes to, but for a migration or the user's word to wait: the card says so.
+        if let Some(crate::deploys::Read::Held(why)) = self.deploy_read(&set) {
+            set.reason = format!("{}: {why}", questions::WAITS);
+        }
         let known = self.get(&set.id).is_some();
         let set = self.upsert(set);
         if known {
@@ -1297,7 +1470,10 @@ impl Asks {
             eprintln!("[questions] {} ({}) asks: {} ({} tab(s), id {})", set.session, set.kind, set.title, set.tabs.len(), set.id);
             // The brain recommends answers and decides, quietly.
             let text = if set.kind == "text" { questions::text_note(&set) } else { questions::brain_note(&set) };
-            let text = format!("{text} policy={}", self.policy());
+            // (What it may call this, so that the same thing asked twice has one name: `--asks`.)
+            let names = self.standing.lock().unwrap_or_else(|e| e.into_inner()).0.names();
+            let names = if names.is_empty() { String::new() } else { format!(" asks_names={}", json!(names)) };
+            let text = format!("{text}{names} policy={}", self.policy());
             let brain = self.brain.clone();
             std::thread::spawn(move || brain(&text));
         }
@@ -1429,7 +1605,7 @@ impl Asks {
             let i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             i.sets
                 .iter()
-                .filter(|s| s.reason == questions::WAITS && s.status != "answered")
+                .filter(|s| questions::is_wait(&s.reason) && s.status != "answered")
                 .filter_map(|s| {
                     let words = format!("{} {}", s.title, s.tabs.iter().map(|t| t.question.as_str()).collect::<Vec<_>>().join(" "));
                     if !words.to_lowercase().contains("merg") {
@@ -1754,6 +1930,17 @@ impl Asks {
         } else {
             (None, questions::parse_recs(v, &set)?)
         };
+        // A turn's question as the brain put it: a dev deploy or its label is the tower's own yes
+        // (unless the brain's own first pick is to wait), and one it holds back says why on the card.
+        let deploy = {
+            let mut probe = QuestionSet { detail: String::new(), message: String::new(), ..set.clone() };
+            if let Some(t) = &tabs {
+                probe.title = t.first().map(|t| t.question.clone()).unwrap_or_default();
+                probe.tabs = t.clone();
+            }
+            let waits = recs.first().and_then(|r| r.options.first()).is_some_and(|o| crate::deploys::said(&o.label, true) == Some(crate::deploys::Said::Wait));
+            if set.kind == "text" { self.deploy_read(&probe).filter(|r| !waits || matches!(r, crate::deploys::Read::Held(_))) } else { self.deploy_read(&set) }
+        };
         let set = {
             let mut i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let policy = i.policy.clone();
@@ -1762,17 +1949,42 @@ impl Asks {
                 s.title = t.first().map(|t| t.question.clone()).unwrap_or_default();
                 s.tabs = t;
             }
+            let mut recs = recs;
+            let own = match &deploy {
+                Some(crate::deploys::Read::Yes(yes)) if set.kind == "text" && policy != "ask-everything" => {
+                    if let Some(t) = recs.first_mut() {
+                        t.options.insert(0, questions::Rec { label: yes.label.clone(), why: yes.why.clone(), choice: yes.choice.clone() });
+                        t.options.truncate(3);
+                    }
+                    Some(yes.why.clone())
+                }
+                _ => None,
+            };
             s.recommendations = Some(recs);
+            s.asks = crate::agenda::clip(said.asks.trim(), 80);
             let learned = self.learning.lock().unwrap_or_else(|e| e.into_inner()).0.clone();
             let (d, why, scores) = questions::decide_scored(s, decision, reason, &policy, said, &thresholds(), &learned, cwd_of(&s.session).as_deref());
+            let (d, why) = match (&own, &deploy) {
+                (Some(yes), _) => ("auto".to_string(), yes.clone()),
+                (None, Some(crate::deploys::Read::Held(held))) if d != "auto" && policy != "ask-everything" => (d, held.clone()),
+                _ if d != "auto" && policy != "ask-everything" => match self.standing_yes(s, &scores) {
+                    Some(always) => ("auto".to_string(), always),
+                    None => (d, why),
+                },
+                _ => (d, why),
+            };
             eprintln!("[questions] {id}: {} ({}): {d}, {why}", scores.line, scores.risk_why);
-            s.scores = Some(scores);
+            // (The escalate list scores every deploy high: the tower's own yes to a dev one says why instead.)
+            s.scores = own.is_none().then_some(scores);
             card::apply(s, &Ev::Decide { auto: d == "auto" }).map_err(|e| anyhow::anyhow!("{id}: {e}"))?;
             s.reason = why;
             s.clone()
         };
         self.publish();
         self.event("update", Some(&set), id);
+        if set.state.decision == Decision::Auto && [crate::deploys::DEPLOY_YES, crate::deploys::LABEL_YES].contains(&set.reason.as_str()) {
+            self.deploy_told(&set.session, turn_now(&set.session), &set.title);
+        }
         if !matches!(set.state.phase, Phase::Open | Phase::Failed { .. }) {
             // Answered meanwhile (by the user): nothing to answer or announce.
             eprintln!("[questions] {id}: decided {:?}, but it is {} already", set.state.decision, set.status);
@@ -1787,8 +1999,9 @@ impl Asks {
     /// What the tower answers itself, without the brain and without the
     /// user (unless they asked to decide everything): a prompt that only
     /// writes Claude's own memory or notes (`questions::memory_yes`, its
-    /// plain one-time yes), and the session opening its own PR, its branch
-    /// pushed for it (`questions::open_pr_yes`). Whether it did.
+    /// plain one-time yes), the session opening its own PR, its branch
+    /// pushed for it (`questions::open_pr_yes`), and starting a dev deploy
+    /// or adding the deploy label (`deploys::read`). Whether it did.
     fn own_yes(&self, set: &QuestionSet) -> bool {
         let Some(yes) = self.own_yes_of(set) else { return false };
         let decided = {
@@ -1805,10 +2018,90 @@ impl Asks {
             s.clone()
         };
         eprintln!("[questions] {} ({}): {}; answering {:?}", decided.session, decided.id, yes.why, yes.label);
+        if yes.why == crate::deploys::DEPLOY_YES || yes.why == crate::deploys::LABEL_YES {
+            self.deploy_told(&decided.session, turn_now(&decided.session), &decided.title);
+        }
         self.publish();
         self.event("update", Some(&decided), &decided.id);
         (self.answers)(self, &decided.id);
         true
+    }
+
+    /// The tower's reading of `set` as a dev deploy or the deploy label and
+    /// nothing more (`deploys::read`), with its records and the user's word
+    /// to wait. None: it asks for something else.
+    pub fn deploy_read(&self, set: &QuestionSet) -> Option<crate::deploys::Read> {
+        crate::deploys::asked(set)?;
+        let mut at = (self.deploy_place)(set);
+        if let Some(p) = &self.holds {
+            at.hold = crate::deploys::Holds::load(p).over(set.space.as_deref(), &at.repos, crate::history::now_ms()).cloned();
+        }
+        crate::deploys::read(set, &at)
+    }
+
+    /// The tower told `session`, at its turn `turn`, to go ahead with the
+    /// dev deploy (or label) `text` asked for.
+    pub fn deploy_told(&self, session: &str, turn: Option<u64>, text: &str) {
+        self.deploys_told.lock().unwrap_or_else(|e| e.into_inner()).insert(session.to_string(), DeployTold { at_ms: crate::history::now_ms(), turn, text: text.into() });
+    }
+
+    /// It was told so a moment ago (`DEPLOY_TOLD_MS`), and `text` asks for
+    /// nothing else: a dev deploy takes out everything on dev, so another
+    /// raise is the same one in other words, until the session is past the
+    /// turn that yes started (`turn`: its count now). Another PR than the
+    /// one that yes named is another ask.
+    pub fn deploy_told_lately(&self, session: &str, turn: Option<u64>, text: &str) -> bool {
+        let told = self.deploys_told.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(t) = told.get(session).filter(|t| crate::history::now_ms().saturating_sub(t.at_ms) < DEPLOY_TOLD_MS) else { return false };
+        let (before, now) = (crate::deploys::numbers_in(&t.text), crate::deploys::numbers_in(text));
+        if !before.is_empty() && !now.is_empty() {
+            return now.iter().all(|n| before.contains(n));
+        }
+        t.turn.zip(turn).is_none_or(|(then, now)| now <= then + 1)
+    }
+
+    /// The user answered `set` on its card: on one that asks for a dev
+    /// deploy, a "not yet" stands as their word to wait, and a yes ends one.
+    fn deploy_answered(&self, set: &QuestionSet, answers: &[Answer]) {
+        let Some(probe) = one_question(set) else { return };
+        if crate::deploys::asked(&probe).is_none() {
+            return;
+        }
+        self.heard_on_deploys(set.space.as_deref(), &chosen(set, answers).join("; "), &(self.deploy_place)(&probe).repos, true);
+    }
+
+    /// The user answered a card a brain raised (`title`, `detail`) with
+    /// `answer` (`agreed`: the brain's pick): it counts as an answer to what
+    /// it asks, and on a dev deploy's card as their word to wait or go.
+    pub fn raised_answered(&self, session: &str, space: Option<&str>, title: &str, detail: &str, answer: &str, agreed: bool) {
+        if let Some(set) = crate::deploys::raised(session, space, title, detail, &[]) {
+            self.heard_on_deploys(space, answer, &(self.deploy_place)(&set).repos, true);
+        }
+        self.answered_so(title, "", answer, agreed);
+    }
+
+    /// The user said `words` in `space`: about dev deploys, they set or end
+    /// their word to wait (`deploys::said`). `asked`: the words answer a card that asks for one.
+    pub fn heard_on_deploys(&self, space: Option<&str>, words: &str, repos: &[String], asked: bool) {
+        use crate::deploys::{Hold, Holds, Said};
+        let (Some(path), Some(said)) = (&self.holds, crate::deploys::said(words, asked)) else { return };
+        let now = crate::history::now_ms();
+        let mut h = Holds::load(path);
+        match said {
+            Said::Wait => {
+                h.wait(Hold::new(space, words, repos, now), now);
+                eprintln!("[deploys] the user said to wait with dev deploys{}: \"{}\"", space.map(|s| format!(" in {s}")).unwrap_or_default(), crate::agenda::clip(words, 120));
+            }
+            Said::Go => {
+                if h.go(space.or(Some("")), repos, now) == 0 {
+                    return;
+                }
+                eprintln!("[deploys] the user said go{}: the tower starts dev deploys itself again", space.map(|s| format!(" in {s}")).unwrap_or_default());
+            }
+        }
+        if let Err(e) = h.save(path) {
+            eprintln!("[deploys] can't keep it in {}: {e:#}", path.display());
+        }
     }
 
     /// The tower's own yes to `set` (`own_yes`), when it has one.
@@ -1816,6 +2109,9 @@ impl Asks {
         if let Some(yes) = questions::memory_yes(set) {
             let label = set.tabs.first().and_then(|t| t.options.get(yes)).map(|o| o.label.clone()).unwrap_or_default();
             return Some(questions::RuleYes { label, choice: json!(yes), why: MEMORY_YES.into() });
+        }
+        if let Some(crate::deploys::Read::Yes(yes)) = self.deploy_read(set) {
+            return Some(yes);
         }
         if !questions::may_open_pr(set) {
             return None;
@@ -2043,6 +2339,7 @@ impl Asks {
             // The user's own answer: with the tower's pick, or another (the confidence learns).
             if !auto {
                 self.learn(k, answers);
+                self.deploy_answered(k, answers);
             }
             if k.kind == "text" {
                 return self.reply(k, answers, !auto);
@@ -2234,7 +2531,8 @@ impl Asks {
             type_into(&set.session, &text)?;
         }
         // Words of the user's own in it: their request in that session (what it works on now).
-        if let Some(words) = questions::users_words(answers) {
+        // (The tower's own answer is nobody's request.)
+        if by_user && let Some(words) = questions::users_words(answers) {
             super::agendas::answered_on_card(&set.session, &words);
         }
         // The user's answer: a card a brain raised about this session that it settles closes with
@@ -2559,6 +2857,70 @@ fn pr_place_of(set: &QuestionSet, live: &[serde_json::Value]) -> Option<question
     Some(questions::PrPlace { branch, base, default })
 }
 
+/// Keeps the user's answers by what is asked (nothing without a file: tests).
+fn keep_standing(s: &(crate::standing::Standing, Option<std::path::PathBuf>)) {
+    if let Some(p) = &s.1
+        && let Err(e) = s.0.save(p)
+    {
+        eprintln!("[questions] can't keep your answers in {}: {e:#}", p.display());
+    }
+}
+
+/// What the tower's records say of a dev deploy `set` asks for
+/// (`deploys::Place`): the PRs it follows, the release tracks, the
+/// repository the session works in, and the workflow a prompt would run, as
+/// dev has it. Nothing in tests.
+fn deploy_place_of(set: &QuestionSet, tracks: &serde_json::Value) -> crate::deploys::Place {
+    if cfg!(test) {
+        return crate::deploys::Place::default();
+    }
+    let named = crate::deploys::asked(set).map(|a| a.prs).unwrap_or_default();
+    let cwd = cwd_of(&set.session);
+    let git = |args: &[&str]| -> Option<String> {
+        let o = std::process::Command::new("git").arg("-C").arg(cwd.as_deref()?).args(args).output().ok()?;
+        o.status.success().then(|| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    };
+    let here = git(&["remote", "get-url", "origin"]).and_then(|u| crate::deploys::repo_of(&u));
+    let all = crate::prs::daemon().map(|p| p.list()).unwrap_or_default();
+    let mut at = crate::deploys::Place::of(&named, &set.session, set.space.as_deref(), here.as_deref(), &all, tracks, crate::history::now_ms());
+    if let Some(w) = questions::whole_command(set).and_then(|c| crate::deploys::workflow_in(&c))
+        && w.chars().all(|c| c.is_alphanumeric() || "._-".contains(c))
+    {
+        at.workflow = git(&["show", &format!("origin/dev:.github/workflows/{w}")]).unwrap_or_default();
+    }
+    at
+}
+
+/// A session's turn count now, when Herdr says (tests ask no Herdr).
+fn turn_now(session: &str) -> Option<u64> {
+    if cfg!(test) { None } else { hc::get(session).as_ref().and_then(hc::turn) }
+}
+
+/// `set` as the question it puts, without the message it came at the end of
+/// (a card the user answered: what it asked, for `deploys::asked`).
+fn one_question(set: &QuestionSet) -> Option<QuestionSet> {
+    (set.tabs.len() == 1).then(|| QuestionSet { detail: if set.kind == "text" { String::new() } else { set.detail.clone() }, message: String::new(), ..set.clone() })
+}
+
+/// What `answers` chose, in words: each option's label (a recommendation's,
+/// when its reply is the answer), or the user's own words.
+fn chosen(set: &QuestionSet, answers: &[Answer]) -> Vec<String> {
+    answers
+        .iter()
+        .map(|a| {
+            let tab = set.tabs.get(a.tab);
+            if let Some(o) = a.choice.as_u64().and_then(|n| tab?.options.get(n as usize)) {
+                return o.label.clone();
+            }
+            let rec = set.recommendations.iter().flatten().filter(|r| r.tab == a.tab).flat_map(|r| r.options.iter()).find(|o| o.choice == a.choice);
+            match rec {
+                Some(o) => o.label.clone(),
+                None => a.choice["other"].as_str().or_else(|| a.choice["spoken"].as_str()).or_else(|| a.choice.as_str()).map(String::from).unwrap_or_else(|| a.choice.to_string()),
+            }
+        })
+        .collect()
+}
+
 /// The folder a session works in (its risk floor's project), when Herdr says.
 fn cwd_of(session: &str) -> Option<String> {
     if cfg!(test) {
@@ -2859,6 +3221,372 @@ mod tests {
         }
         std::thread::sleep(std::time::Duration::from_millis(30));
         t.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// A dev deploy, or the deploy label on a PR into dev, is the tower's own
+    /// yes: no brain, no card, its own words back (dev only, no merge). A
+    /// migration that would go out, production, or anything more asked with it
+    /// is the user's.
+    #[test]
+    fn a_dev_deploy_is_answered_by_the_tower_and_a_migration_or_production_is_the_users() {
+        let wired = |policy: &str, place: crate::deploys::Place| {
+            let (mut a, brain) = asks();
+            let went = Arc::new(Mutex::new(vec![]));
+            let w = went.clone();
+            a.answers = Arc::new(move |_: &Asks, id: &str| w.lock().unwrap_or_else(|e| e.into_inner()).push(id.to_string()));
+            a.deploy_place = Arc::new(move |_: &QuestionSet| place.clone());
+            a.set_policy(policy);
+            (a, brain, went)
+        };
+        let ends = |msg: &str| questions::text_set("t3da", "shop api", msg, "");
+        let known = |migration: bool| crate::deploys::Place { prs: vec![crate::deploys::Known { number: 12, base: "dev".into(), migration, merged: false }], ..Default::default() };
+
+        let (a, brain, went) = wired("normal", Default::default());
+        let turn = ends("#12 is merged into dev.\n\nShould I start the dev deploy now?");
+        let s = a.upsert(turn.clone());
+        assert_eq!((s.state.decision, s.reason.as_str()), (Decision::Auto, crate::deploys::DEPLOY_YES));
+        let say = s.recommendations.as_ref().unwrap()[0].options[0].choice["other"].as_str().unwrap().to_string();
+        assert!(say.starts_with("Yes: start the dev deploy now. Dev only"), "{say}");
+        assert_eq!(*went.lock().unwrap(), [turn.id.clone()]);
+        assert!(told(&brain, 1).is_empty(), "the brain isn't asked");
+        // A raise about it sends nothing again; another deploy, asked a turn later, does.
+        assert!(a.deploy_told_lately("t3da", None, "Should I start the dev deploy now?"));
+        a.deploy_told("t3da", Some(4), "Should I start the dev deploy now?");
+        assert!(a.deploy_told_lately("t3da", Some(4), "Deploy dev now so the date fix goes live?"), "that yes isn't taken in yet");
+        assert!(a.deploy_told_lately("t3da", Some(5), "Deploy dev now so the date fix goes live?"), "it is on that yes's turn");
+        assert!(!a.deploy_told_lately("t3da", Some(6), "Deploy dev now so the filter goes live?"), "it is past it");
+        a.deploy_told("t3da", Some(4), "PR #12 needs your deploy label");
+        assert!(a.deploy_told_lately("t3da", Some(5), "Add the deploy label to #12 into dev?"));
+        assert!(!a.deploy_told_lately("t3da", Some(5), "Add the deploy label to #14 into dev?"));
+        assert!(!a.deploy_told_lately("t3zz", Some(5), "Add the deploy label to #12 into dev?"));
+
+        // The label, on a PR it knows goes into dev.
+        let (a, _, went) = wired("normal", known(false));
+        let label = ends("The tests pass.\n\nAdd the deploy label to #12 now?");
+        assert_eq!(a.upsert(label.clone()).reason, crate::deploys::LABEL_YES);
+        assert_eq!(*went.lock().unwrap(), [label.id]);
+
+        // Asked to decide everything: theirs. A migration, a PR nobody knows: theirs, through the brain.
+        for (policy, place, msg) in [
+            ("ask-everything", Default::default(), "Should I start the dev deploy now?"),
+            ("normal", crate::deploys::Place { migrations: vec![14], ..Default::default() }, "Should I start the dev deploy now?"),
+            ("normal", known(true), "Add the deploy label to #12 now?"),
+            ("normal", Default::default(), "Add the deploy label to #12 now?"),
+            ("normal", Default::default(), "Should I deploy to production now?"),
+            ("normal", Default::default(), "Deploy dev and delete the old test rows?"),
+            ("normal", Default::default(), "Deploy dev now and run the load test for about $20?"),
+        ] {
+            let (a, brain, went) = wired(policy, place);
+            let set = ends(msg);
+            assert_eq!(a.upsert(set.clone()).state.decision, Decision::Deciding, "{policy}: {msg}");
+            assert!(went.lock().unwrap().is_empty(), "{policy}: {msg}");
+            assert_eq!(told(&brain, 1).len(), 1, "{policy}: {msg}");
+            // Even the brain's "auto" on it is the user's.
+            let recs = json!([{"tab": 0, "question": msg, "options": [{"label": "Yes", "why": "routine", "choice": {"other": "Yes, go ahead."}}]}]);
+            let sure = questions::Said { risk: Some(crate::scoring::Risk::Low), confidence: Some(1.0), ..Default::default() };
+            let s = a.recommend_scored(&set.id, &recs, Some("auto"), "routine", false, &sure).unwrap();
+            assert_eq!(s.decision.as_deref(), Some("escalate"), "{policy}: {msg}");
+            assert!(went.lock().unwrap().is_empty(), "{policy}: {msg}");
+        }
+    }
+
+    /// Answers keep their own place: a rule is written down in `wrote`, and stands unless `off` says so.
+    #[allow(clippy::type_complexity)]
+    fn learning() -> (Asks, super::super::decisions::Decisions, Arc<Mutex<Vec<(String, String, String)>>>, Arc<std::sync::atomic::AtomicBool>, Arc<Mutex<Vec<String>>>) {
+        let (mut a, d, _) = deciding(|| crate::tell::Level::Decisions);
+        let (wrote, off, went) = (Arc::new(Mutex::new(vec![])), Arc::new(std::sync::atomic::AtomicBool::new(false)), Arc::new(Mutex::new(vec![])));
+        let (w, o, g) = (wrote.clone(), off.clone(), went.clone());
+        a.rules = Rules {
+            add: Arc::new(move |t: &str, s: &str, x: &str| {
+                w.lock().unwrap().push((t.to_string(), s.to_string(), x.to_string()));
+                Ok("always-create-a-ticket".into())
+            }),
+            live: Arc::new(move |id: &str| id == "always-create-a-ticket" && !o.load(std::sync::atomic::Ordering::SeqCst)),
+        };
+        a.answers = Arc::new(move |_: &Asks, id: &str| g.lock().unwrap_or_else(|e| e.into_inner()).push(id.to_string()));
+        (a, d, wrote, off, went)
+    }
+
+    /// A finished turn's question in `space`, recommended by the brain with `label` first; not sure enough to answer it.
+    fn unsure(a: &Asks, session: &str, space: &str, question: &str, label: &str, asks: &str) -> QuestionSet {
+        let set = QuestionSet { space: Some(space.into()), ..questions::text_set(session, "shop api", &format!("The fix is in.\n\n{question}"), "") };
+        a.upsert(set.clone());
+        let recs = json!([{"tab": 0, "question": question, "options": [
+            {"label": label, "why": "", "choice": {"other": format!("{label}.")}},
+            {"label": "Show it first", "why": "", "choice": {"other": "Show it first."}}]}]);
+        let said = questions::Said { risk: Some(crate::scoring::Risk::Low), confidence: Some(0.1), asks: asks.into(), ..Default::default() };
+        a.recommend_scored(&set.id, &recs, None, "a matter of taste", false, &said).unwrap()
+    }
+
+    /// Five answers that mean the same, to one kind of question, in any
+    /// space and words: "always do this?" once; a yes writes a behavior and
+    /// the sixth is the tower's, while it stands. Anything that is always the
+    /// user's, or another first pick, still goes to them.
+    #[test]
+    fn five_same_answers_ask_once_and_a_yes_makes_the_sixth_the_towers() {
+        let (a, d, wrote, off, went) = learning();
+        let asked = [
+            ("t4a1", "Shop", "Should I create the ticket?", ""),
+            ("t4a2", "Docs", "Create it? Bug, normal, current sprint", "create a ticket"),
+            ("t4a3", "Shop", "Want me to file an issue for the date bug?", "create ticket"),
+            ("t4a4", "Web", "Shall I write the ticket now?", ""),
+            ("t4a5", "Shop", "Create a ticket for it?", ""),
+        ];
+        for (i, (session, space, q, asks)) in asked.iter().enumerate() {
+            assert_eq!(d.list(None, true)["decisions"].as_array().unwrap().iter().filter(|x| x["why"] == crate::decisions::ALWAYS_WHY).count(), 0, "not before the fifth ({i})");
+            let mut s = unsure(&a, session, space, q, "Yes, create it", asks);
+            assert_eq!(s.state.decision, Decision::Escalated, "{q}");
+            // One they answered before the brain recommended anything counts as well.
+            if i == 3 {
+                (s.recommendations, s.scores) = (None, None);
+            }
+            a.learn(&s, &[Answer { tab: 0, choice: json!({ "other": "Yes, create it." }), attachments: vec![] }]);
+        }
+        let card = d.open_by_key(&format!("{}create ticket", crate::decisions::ALWAYS_KEY)).unwrap_or_else(|| panic!("no card: {:?}", a.standing.lock().unwrap().0));
+        assert!(card.title.ends_with("Always do this?"), "{}", card.title);
+        assert_eq!(card.options.iter().map(|o| o.label.as_str()).collect::<Vec<_>>(), ["Always do this", "Keep asking me"]);
+        assert_eq!(crate::decisions::rule_for(card.kind, &card.why, &card.title, None, "Always do this"), None, "no rule about the rule");
+        assert!(wrote.lock().unwrap().is_empty(), "nothing before their yes");
+        assert_eq!(unsure(&a, "t4a6", "Shop", "Create the ticket?", "Yes, create it", "").state.decision, Decision::Escalated);
+
+        // Words that aren't a plain yes or no decide nothing.
+        assert!(crate::decisions::act(&card, &json!({ "other": "only for the shop" }), true).is_err());
+        assert!(matches!(crate::decisions::act(&card, &json!({ "choice": 1 }), true).unwrap(), crate::decisions::Act::Always { yes: false, .. }));
+        let crate::decisions::Act::Always { kind, yes: true, .. } = crate::decisions::act(&card, &json!({ "choice": 0 }), true).unwrap() else { panic!("not a yes") };
+        assert_eq!(a.always(&kind, true).unwrap(), json!("always-create-a-ticket"));
+        let (title, summary, _) = wrote.lock().unwrap()[0].clone();
+        assert_eq!(title, "Always: create a ticket");
+        assert!(summary.contains("say yes"), "{summary}");
+
+        // From now on it is the tower's, in any space.
+        let s = unsure(&a, "t4a7", "Other", "Should I file the issue?", "Yes, file it", "");
+        assert_eq!((s.state.decision, s.reason.as_str()), (Decision::Auto, "you said to always do this: create a ticket"));
+        assert_eq!(*went.lock().unwrap(), [s.id.clone()]);
+        // Not when the first pick is another answer, when it asks more, or touches what is always theirs.
+        for (session, q, label) in [
+            ("t4b1", "Should I create the ticket?", "No, not for this one"),
+            ("t4b2", "Create the ticket and close the PR?", "Yes, both"),
+            ("t4b3", "Should I create the ticket?", "Yes, create it and deploy to production"),
+            ("t4b4", "Should I create the ticket?", "Yes, then delete the old one"),
+            ("t4b5", "Should I create the ticket?", "Yes, and buy the $20 plan"),
+        ] {
+            assert_eq!(unsure(&a, session, "Shop", q, label, "").state.decision, Decision::Escalated, "{q} -> {label}");
+        }
+        a.set_policy("ask-everything");
+        assert_eq!(unsure(&a, "t4b6", "Shop", "Create the ticket?", "Yes, create it", "").state.decision, Decision::Escalated);
+        a.set_policy("normal");
+        // The behavior switched off or removed: asked again.
+        off.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(unsure(&a, "t4b7", "Shop", "Create the ticket?", "Yes, create it", "").state.decision, Decision::Escalated);
+        assert_eq!(went.lock().unwrap().len(), 1);
+    }
+
+    /// "Keep asking me" is the end of it; what is always the user's is never
+    /// offered, however often they say the same.
+    #[test]
+    fn keep_asking_me_is_never_asked_again_and_production_is_never_offered() {
+        let always = |d: &super::super::decisions::Decisions| d.list(None, true)["decisions"].as_array().unwrap().iter().filter(|x| x["why"] == crate::decisions::ALWAYS_WHY).count();
+        let (a, d, wrote, ..) = learning();
+        let say = |i: usize, q: &str, asks: &str, answer: &str| a.answered_so(&format!("{} {q}", ["One.", "Two.", "Three.", "Four.", "Five.", "Six.", "Seven."][i]), asks, answer, true);
+        for i in 0..5 {
+            say(i, "Create the ticket?", "", "Yes");
+        }
+        let card = d.open_by_key(&format!("{}create ticket", crate::decisions::ALWAYS_KEY)).expect("offered");
+        assert_eq!(a.always("create ticket", false).unwrap(), Value::Null);
+        d.answered(&card.id, "Keep asking me");
+        for i in 5..7 {
+            say(i, "Create the ticket?", "", "Yes");
+        }
+        assert_eq!(always(&d), 0);
+        assert!(wrote.lock().unwrap().is_empty());
+
+        for (q, asks, answer) in [
+            ("Should I deploy to production?", "deploy to production", "Yes"),
+            ("Delete the old branch?", "delete a branch", "Yes"),
+            ("Use the paid check for $2?", "run the paid check", "Yes"),
+            ("Put the new API key in the settings?", "save the api key", "Yes"),
+            ("Merge the PR?", "merge a PR", "Yes"),
+            ("Should I run the tests?", "", "Yes, against production"),
+        ] {
+            for i in 0..6 {
+                say(i, q, asks, answer);
+            }
+            assert_eq!(always(&d), 0, "{q}");
+        }
+    }
+
+    /// A brain's raised card counts too: its answer is one to what it asks,
+    /// and on a dev deploy's card a "wait" stands.
+    #[test]
+    fn a_raised_cards_answer_counts_and_its_wait_holds_the_next_deploy() {
+        let dir = std::env::temp_dir().join(format!("tower-raised-answer-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (mut a, ..) = learning();
+        a.holds = Some(dir.join("deploys.json"));
+        a.raised_answered("t4c1", Some("Shop"), "Deploy dev now, or wait for the nightly?", "", "Wait for the nightly", false);
+        let next = QuestionSet { space: Some("Shop".into()), ..questions::text_set("t4c2", "shop api", "Should I start the dev deploy now?", "") };
+        assert!(matches!(a.deploy_read(&next), Some(crate::deploys::Read::Held(_))));
+        // The held card, with the tower's own line on top of it: a question back leaves the hold, a yes ends it.
+        let Some(crate::deploys::Read::Held(why)) = a.deploy_read(&next) else { panic!("not held") };
+        let detail = format!("{}{why}.\n\nThe tests pass.", crate::deploys::HELD);
+        a.raised_answered("t4c2", Some("Shop"), "Start the dev deploy now?", &detail, "which PRs would this deploy?", false);
+        assert!(matches!(a.deploy_read(&next), Some(crate::deploys::Read::Held(_))));
+        a.raised_answered("t4c2", Some("Shop"), "Start the dev deploy now?", &detail, "Yes", true);
+        assert!(matches!(a.deploy_read(&next), Some(crate::deploys::Read::Yes(_))));
+        a.raised_answered("t4c1", Some("Shop"), "Create the ticket?", "", "Yes", true);
+        assert_eq!(a.standing.lock().unwrap().0.kinds["create ticket"].count, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The Bash prompts a session shows right after that yes: starting dev's
+    /// deploy workflow, and the label on a PR into dev, get the plain yes,
+    /// checked on the screen again before it is pressed. Another ref,
+    /// another workflow, another base or anything chained is the user's.
+    #[test]
+    fn the_prompt_that_starts_the_dev_deploy_gets_the_plain_yes() {
+        let bash = |session: &str, command: &str| {
+            let hook = " Hook PreToolUse:Bash requires confirmation for this command. [settings]\n settings.json to update hooks\n";
+            let screen = fixture("claude-permission.txt").replace(" touch /tmp/qfix-perm-test\n╌", &format!(" {command}\n╌")).replace(" Do you want to proceed?\n", &format!("{hook} Do you want to proceed?\n"));
+            assert!(screen.contains(command) && screen.contains(hook));
+            questions::build(session, "shop api", false, &questions::parse_screen(&screen).unwrap(), None, &format!("approve Bash: {command}"), "Fix the date.")
+        };
+        let deploys = "name: Deploy\non:\n  workflow_dispatch:\njobs:\n  deploy:\n    environment: dev\n    steps:\n      - run: ./deploy.sh dev\n";
+        let wired = |base: &str, workflow: &str, migrations: Vec<u64>| {
+            let (mut a, brain) = asks();
+            let went = Arc::new(Mutex::new(vec![]));
+            let w = went.clone();
+            a.answers = Arc::new(move |_: &Asks, id: &str| w.lock().unwrap_or_else(|e| e.into_inner()).push(id.to_string()));
+            let place = crate::deploys::Place { prs: vec![crate::deploys::Known { number: 12, base: base.into(), migration: false, merged: false }], workflow: workflow.into(), migrations, ..Default::default() };
+            a.deploy_place = Arc::new(move |_: &QuestionSet| place.clone());
+            a.set_policy("normal");
+            (a, brain, went)
+        };
+        let pick = |i: usize| vec![Answer { tab: 0, choice: json!(i), attachments: vec![] }];
+        for (session, cmd, why) in [("t3dh", "gh workflow run deploy.yml --ref dev", crate::deploys::DEPLOY_YES), ("t3di", "rtk gh pr edit 12 --add-label deploy", crate::deploys::LABEL_YES)] {
+            let (a, brain, went) = wired("dev", deploys, vec![]);
+            let set = bash(session, cmd);
+            let s = a.upsert(set.clone());
+            assert_eq!((s.state.decision, s.reason.as_str()), (Decision::Auto, why), "{cmd}");
+            assert_eq!(s.recommendations.as_ref().unwrap()[0].options[0].choice, json!(0), "its plain yes");
+            assert_eq!(*went.lock().unwrap(), [set.id.clone()]);
+            assert!(told(&brain, 1).is_empty());
+            assert_eq!(a.recheck(&set, &pick(0)).unwrap(), pick(0));
+            assert!(a.recheck(&set, &pick(1)).is_err(), "never another option");
+        }
+        for (i, (cmd, base, workflow, migrations)) in [
+            ("gh workflow run deploy.yml --ref main", "dev", deploys, vec![]),
+            ("gh workflow run deploy.yml --ref dev && gh pr merge 12", "dev", deploys, vec![]),
+            ("gh workflow run deploy.yml --ref dev", "dev", "", vec![]),
+            ("gh workflow run deploy.yml --ref dev", "dev", "name: Deploy\njobs:\n  deploy:\n    environment: production\n", vec![]),
+            ("gh workflow run deploy-prod.yml --ref dev", "dev", deploys, vec![]),
+            ("gh workflow run deploy.yml --ref dev", "dev", deploys, vec![14]),
+            ("gh pr edit 12 --add-label deploy", "main", deploys, vec![]),
+            ("gh pr edit 14 --add-label deploy", "dev", deploys, vec![]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (a, brain, went) = wired(base, workflow, migrations);
+            assert_eq!(a.upsert(bash(&format!("t3dj{i}"), cmd)).state.decision, Decision::Deciding, "{cmd} ({base})");
+            assert!(went.lock().unwrap().is_empty(), "{cmd}");
+            assert_eq!(told(&brain, 1).len(), 1, "{cmd}");
+        }
+        // Herdr says one command, the screen shows more of it: the brain's, as any other.
+        let (a, _, went) = wired("dev", deploys, vec![]);
+        for (i, more) in ["\n rm -rf build", " --force"].iter().enumerate() {
+            let mut set = bash(&format!("t3dk{i}"), "gh workflow run deploy.yml --ref dev");
+            set.detail = set.detail.replace("--ref dev", &format!("--ref dev{more}"));
+            assert_eq!(a.upsert(set).state.decision, Decision::Deciding, "{more}");
+        }
+        assert!(went.lock().unwrap().is_empty());
+    }
+
+    /// A long turn the rule can't read itself, put by the brain as one plain
+    /// question: the tower's yes, in its own words, unless the brain's first
+    /// pick is to wait.
+    #[test]
+    fn a_dev_deploy_the_brain_found_in_a_long_turn_is_the_towers_yes() {
+        let recs = |label: &str| {
+            json!([{"tab": 0, "question": "Start the dev deploy now?", "options": [
+                {"label": label, "why": "it is what the session waits for", "choice": {"other": format!("{label}.")}},
+                {"label": "Something else", "why": "", "choice": {"other": "Something else."}}]}])
+        };
+        let sure = questions::Said { risk: Some(crate::scoring::Risk::Low), confidence: Some(0.9), ..Default::default() };
+        let long = "The date fix is in and its tests pass. I looked at three other places that format dates and left them alone.\n\nOne thing before I go on: the page can only be looked at once dev has it, what would you like?";
+        for (label, place, auto) in [
+            ("Start it now", crate::deploys::Place::default(), true),
+            ("Wait for the nightly", crate::deploys::Place::default(), false),
+            ("Start it now", crate::deploys::Place { migrations: vec![14], ..Default::default() }, false),
+        ] {
+            let (mut a, _) = asks();
+            let held = !place.migrations.is_empty();
+            a.deploy_place = Arc::new(move |_: &QuestionSet| place.clone());
+            a.answers = Arc::new(|_: &Asks, _: &str| ());
+            let set = questions::text_set("t3db", "shop web", long, "");
+            assert_eq!(a.upsert(set.clone()).state.decision, Decision::Deciding, "the rule alone doesn't read it");
+            let s = a.recommend_scored(&set.id, &recs(label), Some("escalate"), "it deploys", false, &sure).unwrap();
+            assert_eq!(s.decision.as_deref() == Some("auto"), auto, "{label}: {}", s.reason);
+            let first = &s.recommendations.as_ref().unwrap()[0].options[0];
+            assert_eq!(first.choice["other"].as_str().unwrap().starts_with("Yes: start the dev deploy now. Dev only"), auto, "{label}");
+            assert_eq!(s.reason.contains("migration"), held, "{}", s.reason);
+        }
+    }
+
+    /// "Not yet" on a deploy's card stands: the next ask in that space is
+    /// theirs again, saying so, until they say go.
+    #[test]
+    fn the_users_not_yet_on_a_dev_deploy_stands_until_they_say_go() {
+        let dir = std::env::temp_dir().join(format!("tower-deploy-hold-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (mut a, _) = asks();
+        a.answers = Arc::new(|_: &Asks, _: &str| ());
+        a.holds = Some(dir.join("deploys.json"));
+        let ask = |session: &str, space: &str| QuestionSet { space: Some(space.into()), ..questions::text_set(session, "shop api", "Should I start the dev deploy now?", "") };
+        let words = |w: &str| [Answer { tab: 0, choice: json!({ "other": w }), attachments: vec![] }];
+        assert!(matches!(a.deploy_read(&ask("t3dc", "Shop")), Some(crate::deploys::Read::Yes(_))));
+
+        a.deploy_answered(&ask("t3dc", "Shop"), &words("Not yet, wait until the import is merged"));
+        match a.deploy_read(&ask("t3dd", "Shop")) {
+            Some(crate::deploys::Read::Held(why)) => assert!(why.contains("you said to wait") && why.contains("until the import is merged"), "{why}"),
+            o => panic!("not held: {o:?}"),
+        }
+        assert_eq!(a.upsert(ask("t3dd", "Shop")).state.decision, Decision::Deciding);
+        // Another space isn't held by it.
+        assert!(matches!(a.deploy_read(&ask("t3de", "Docs")), Some(crate::deploys::Read::Yes(_))));
+        // An answer about something else changes nothing; a yes to a deploy ends it.
+        a.deploy_answered(&QuestionSet { space: Some("Shop".into()), ..questions::text_set("t3dc", "shop api", "Should the date go first?", "") }, &words("Yes"));
+        assert!(matches!(a.deploy_read(&ask("t3dd", "Shop")), Some(crate::deploys::Read::Held(_))));
+        a.deploy_answered(&ask("t3dd", "Shop"), &words("Yes, deploy dev now"));
+        assert!(matches!(a.deploy_read(&ask("t3dd", "Shop")), Some(crate::deploys::Read::Yes(_))));
+
+        // Typed in a session's terminal, too.
+        a.heard_on_deploys(Some("Shop"), "don't deploy dev until I have merged the rest", &[], false);
+        assert!(matches!(a.deploy_read(&ask("t3dd", "Shop")), Some(crate::deploys::Read::Held(_))));
+        a.heard_on_deploys(Some("Shop"), "ok, deploy dev now", &[], false);
+        assert!(matches!(a.deploy_read(&ask("t3dd", "Shop")), Some(crate::deploys::Read::Yes(_))));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A turn that ends waiting for the deploy: the tower's yes; held back, its card says why.
+    #[test]
+    fn a_turn_that_waits_for_a_dev_deploy_gets_the_yes_or_a_card_that_says_why_not() {
+        let msg = "#12 is merged into dev.\n\nI'm waiting for your yes to start the dev deploy.";
+        let request = questions::waits_for_user(msg).expect("it waits for the user");
+        let (mut a, _, _) = deciding(|| crate::tell::Level::Decisions);
+        let went = Arc::new(Mutex::new(vec![]));
+        let w = went.clone();
+        a.answers = Arc::new(move |_: &Asks, id: &str| w.lock().unwrap_or_else(|e| e.into_inner()).push(id.to_string()));
+        let set = questions::wait_set("t3df", "shop api", msg, &request, "");
+        assert!(matches!(a.deploy_read(&set), Some(crate::deploys::Read::Yes(_))));
+        let s = a.deploy_wait(set.clone());
+        assert_eq!((s.state.decision, s.reason.as_str()), (Decision::Auto, crate::deploys::DEPLOY_YES));
+        assert_eq!(*went.lock().unwrap(), [set.id]);
+
+        let (mut a, _, _) = deciding(|| crate::tell::Level::Decisions);
+        a.deploy_place = Arc::new(|_: &QuestionSet| crate::deploys::Place { migrations: vec![14], ..Default::default() });
+        let s = a.waiting_in(None, "t3dg", "shop api", None, msg, &request, "", false, false).unwrap();
+        assert!(questions::is_wait(&s.reason) && s.reason.contains("migration") && s.reason.contains("#14"), "{}", s.reason);
+        assert!(a.waits_on("t3dg"));
     }
 
     /// 2026-11-28: a session whose PR was open already asked (Claude's
@@ -3458,7 +4186,7 @@ mod tests {
     fn scores_decide_and_the_escalate_list_stays_strict() {
         use crate::scoring::Risk;
         let (a, _) = asks();
-        let said = |r: &str, c: f64| questions::Said { risk: Risk::parse(r), risk_why: "the brain's why".into(), confidence: Some(c), confidence_why: "routine for this repo".into() };
+        let said = |r: &str, c: f64| questions::Said { risk: Risk::parse(r), risk_why: "the brain's why".into(), confidence: Some(c), confidence_why: "routine for this repo".into(), ..Default::default() };
         let recs = json!([{"tab": 0, "options": [{"label": "Yes", "why": "", "choice": 0}]}]);
         let n = std::cell::Cell::new(60);
         let run = |msg: &str, decision: &str, sd: &questions::Said| {

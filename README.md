@@ -69,7 +69,10 @@ flowchart LR
   recommendation carries a **risk** (how far it reaches, whether it can be
   undone) and a **confidence** (how sure the tower is of its pick), with
   why: low risk it is sure of is answered for you, high risk never is, and
-  your answers on cards teach it per kind of question (`tower scoring`).
+  your answers on cards teach it per kind of question (`tower scoring`). Five
+  answers the same in a row, and it asks once: "Always do this?". It starts dev
+  deploys itself (`tower deploys wait` to hold them); production, spending,
+  secrets and deletions always come to you.
 
 ## Spaces and briefs
 
@@ -213,7 +216,7 @@ The brain uses the same commands you do. `tower <command> --help` says more.
 | Sessions | `start`, `dispatch`, `queue`, `agents`, `sessions`, `progress`, `thread`, `introduce`, `show`, `reopen` |
 | Work | `agenda`, `job-running`, `history`, `summary`, `screenshot`, `screenshots` |
 | Decisions | `decisions`, `answer`, `hold`, `unhold`, `dismiss`, `questions`, `policy`, `raise`, `undo`, `acts` |
-| PRs | `review`, `pr`, `automerge`, `validate`, `impact`, `releases` |
+| PRs | `review`, `pr`, `automerge`, `deploys`, `validate`, `impact`, `releases` |
 | Accounts | `accounts --usage`, `failover`, `todo-tools` |
 | Run | `up`, `down`, `restart`, `status`, `doctor`, `orb`, `install`, `model` |
 | Talk | `ask`, `tell`, `say`, `talk`, `hush`, `mode`, `mute`, `mac-voice` |

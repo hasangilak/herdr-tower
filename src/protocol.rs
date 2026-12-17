@@ -369,6 +369,9 @@ pub enum Request {
         confidence: Option<f64>,
         #[serde(default, skip_serializing_if = "String::is_empty")]
         confidence_why: String,
+        /// What the question asks, in a few general words (`crate::standing`).
+        #[serde(default)]
+        asks: String,
     },
     /// The behaviors changed (`change`: `behaviors::Change::view`; `by`:
     /// user or brain; `from`: the terminal the command ran in, so the

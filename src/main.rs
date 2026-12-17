@@ -29,6 +29,7 @@ mod config;
 mod covered;
 mod daemon;
 mod decisions;
+mod deploys;
 mod describe;
 mod dispatch;
 mod failover;
@@ -71,6 +72,7 @@ mod setups;
 mod space_drafts;
 mod spaces;
 mod split;
+mod standing;
 mod tell;
 mod text;
 mod unsent;
@@ -303,6 +305,20 @@ enum Cmd {
         /// on, off or status (default).
         #[arg(default_value = "status")]
         action: String,
+    },
+    /// Dev deploys: the tower starts them, and adds the deploy label to PRs into dev, without asking
+    /// (production, and a deploy that carries a database migration, stay yours). `wait` makes them
+    /// yours again until `go`: in one space, or everywhere.
+    Deploys {
+        /// status (default), wait or go.
+        #[arg(default_value = "status")]
+        action: String,
+        /// With wait: your words, shown on the cards it leads to ("not until the import is merged").
+        #[arg(trailing_var_arg = true)]
+        words: Vec<String>,
+        /// Only in this space (without it: everywhere).
+        #[arg(long)]
+        space: Option<String>,
     },
     /// YouTrack tickets for the PRs sessions open in the `[youtrack] github_owners` repos (eyzhub):
     /// `status` (default), `on`, `off`, `set url|project|type|owners|link-pr <value>`, `token`
@@ -861,6 +877,12 @@ enum Cmd {
         /// Why that confidence, in a few words.
         #[arg(long, default_value = "")]
         confidence_why: String,
+        /// What it asks, in two to six general words, with no names or numbers ("create a ticket",
+        /// "commit and open a PR", "which sprint for the ticket"): the user's answers are kept by it,
+        /// and five the same in a row become "always do this?". Use a name the note lists when it asks
+        /// the same. Leave it out for a real choice (design, wording, scope).
+        #[arg(long, default_value = "")]
+        asks: String,
     },
     /// Dismiss a question set, or a decision (it shows no more; nothing is sent).
     Dismiss { id: String },
@@ -1233,6 +1255,7 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Automerge { action } => automerge_cmd(&action),
+        Cmd::Deploys { action, words, space } => deploys_cmd(&action, &words.join(" "), space.as_deref(), &deploys::path(), history::now_ms()).map(|l| println!("{l}")),
         Cmd::Youtrack { action, args } => youtrack_cmd(&action, &args),
         Cmd::TodoTools { action } => todo_tools_cmd(&action),
         Cmd::Advisor { model } => advisor_cmd(&model),
@@ -1432,7 +1455,7 @@ fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Recommend { id, json, decision, reason, none, risk, risk_why, confidence, confidence_why } => {
+        Cmd::Recommend { id, json, decision, reason, none, risk, risk_why, confidence, confidence_why, asks } => {
             if let Some(r) = &risk
                 && scoring::Risk::parse(r).is_none()
             {
@@ -1451,7 +1474,7 @@ fn run(cli: Cli) -> Result<()> {
             {
                 bail!("--decision is auto or escalate");
             }
-            let r = protocol::send(&Request::Recommend { id: id.clone(), recs, decision, reason, none, risk, risk_why, confidence, confidence_why })?;
+            let r = protocol::send(&Request::Recommend { id: id.clone(), recs, decision, reason, none, risk, risk_why, confidence, confidence_why, asks })?;
             if !r.ok {
                 bail!("{}", r.error.unwrap_or_default());
             }
@@ -1891,6 +1914,46 @@ fn validate_cmd(pr: &str, check: Option<&str>, status: Option<&str>, evidence: O
     Ok(())
 }
 
+/// `tower deploys [status] | wait [--space S] ["words"] | go [--space S]`: the
+/// user's word to wait with dev deploys (`deploys::Holds`). What it says.
+fn deploys_cmd(action: &str, words: &str, space: Option<&str>, path: &std::path::Path, now: u64) -> Result<String> {
+    let mut holds = deploys::Holds::load(path);
+    let space = space.map(str::trim).filter(|s| !s.is_empty());
+    let place = space.map(|s| format!("in {s}")).unwrap_or_else(|| "everywhere".into());
+    match action.trim() {
+        "wait" | "hold" => {
+            let hold = deploys::Hold::new(space, words, &[], now);
+            let until = if hold.until_ms.is_some() { "for a day" } else { "until you say go (tower deploys go)" };
+            holds.wait(hold, now);
+            holds.save(path)?;
+            Ok(format!("Dev deploys {place} are yours to decide {until}."))
+        }
+        "go" => {
+            let ended = holds.go(space, &[], now);
+            holds.save(path)?;
+            let left = holds.over(space, &[], now).map(|_| " You said to wait everywhere, and that still stands: tower deploys go, without a space, ends it.").unwrap_or("");
+            Ok(match ended {
+                0 => format!("Nothing was on hold {place}.{left}"),
+                _ => format!("The tower starts dev deploys itself again {place}.{left}"),
+            })
+        }
+        "status" | "" => {
+            if !std::io::stdout().is_terminal() {
+                return Ok(holds.view(now).to_string());
+            }
+            let view = holds.view(now);
+            let on_hold = view["on_hold"].as_array().cloned().unwrap_or_default();
+            let mut out = "The tower starts dev deploys and adds the deploy label itself. Production, and a deploy that carries a database migration, are yours.".to_string();
+            for h in on_hold {
+                let at = h["space"].as_str().filter(|s| !s.is_empty()).map(|s| format!("in {s}")).unwrap_or_else(|| "everywhere".into());
+                out.push_str(&format!("\nOn hold {at}: \"{}\"{}", h["words"].as_str().unwrap_or(""), if h["until_ms"].is_null() { ", until you say go" } else { ", for a day" }));
+            }
+            Ok(out)
+        }
+        _ => bail!("tower deploys [status] | wait [--space <space>] [\"<your words>\"] | go [--space <space>]"),
+    }
+}
+
 /// `tower automerge on|off|status`: `[prs] auto_merge_low_risk` in config.toml,
 /// which the daemon reads as it goes (no restart).
 fn automerge_cmd(action: &str) -> Result<()> {
@@ -2219,8 +2282,9 @@ fn scoring_cmd(action: &str, value: Option<&str>, low: Option<f64>, medium: Opti
     };
     let t = changed.clone().unwrap_or(now);
     let learned: scoring::Learned = std::fs::read_to_string(config::state_dir().join("learning.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    let standing = standing::Standing::load(&standing::path(), &learned);
     if plain {
-        print_json(&json!({ "scoring": t, "preset": t.preset_name(), "changed": changed.is_some(), "learned": learned }));
+        print_json(&json!({ "scoring": t, "preset": t.preset_name(), "changed": changed.is_some(), "learned": learned, "always": standing.kinds }));
         return Ok(());
     }
     println!("{}", said(&t));
@@ -2231,6 +2295,13 @@ fn scoring_cmd(action: &str, value: Option<&str>, low: Option<f64>, medium: Opti
             println!("What your answers taught it (agreed with its pick / overrode it):");
             for (k, v) in &learned.kinds {
                 println!("  {:<60} {} / {}", k, v.agreed, v.overridden);
+            }
+        }
+        let rules: Vec<(&String, &standing::Row)> = standing.kinds.iter().filter(|(_, r)| !r.behavior.is_empty()).collect();
+        if !rules.is_empty() {
+            println!("What you said to always do (tower behavior remove <id> ends one):");
+            for (k, r) in rules {
+                println!("  {:<60} {} ({})", standing::said_as(k, r), r.meaning, if standing::live(&r.behavior) { r.behavior.as_str() } else { "its behavior is off or removed: you're asked again" });
             }
         }
         println!("What it answered for you lately: tower scoring answered");
