@@ -15,6 +15,7 @@
 //! asked by several sessions of a space is one, told once.
 
 use std::collections::{HashMap, HashSet}; use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, bail};
@@ -415,6 +416,10 @@ pub struct Asks {
     /// another text of any of them is another reading.
     reader: Reader,
     readings: Arc<Mutex<Vec<(String, crate::command::Says)>>>,
+    /// Two threads can publish at once, and the one with the older sets be
+    /// the last to write them: the turns taken, the latest one in the
+    /// state, the latest one in the decisions.
+    turns: Arc<[AtomicU64; 3]>,
 }
 
 /// How the tower goes on to answer a set it decided to answer itself.
@@ -512,6 +517,7 @@ impl Asks {
             relays: Arc::new(crate::covered::answers_question),
             reader: if cfg!(test) { Arc::new(|_: &str| -> Result<String> { bail!("no model in tests") }) } else { Arc::new(|q: &str| crate::covered::ask_in(q, std::time::Duration::from_millis(READER_MS))) },
             readings: Arc::default(),
+            turns: Arc::default(),
             answers: Arc::new(|a: &Asks, id: &str| {
                 let (me, id) = (a.clone(), id.to_string());
                 std::thread::spawn(move || me.auto_answer(&id));
@@ -890,13 +896,19 @@ impl Asks {
 
     fn publish(&self) {
         self.save();
-        let (sets, past) = {
+        let [taken, in_state, in_decisions] = &*self.turns;
+        let (sets, past, turn) = {
             let i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let past: Vec<(String, crate::decisions::State)> = i.past.iter().map(|p| (p.id.clone(), ended_as(p))).collect();
-            (i.sets.clone(), past)
+            (i.sets.clone(), past, taken.fetch_add(1, Ordering::SeqCst) + 1)
         };
+        // (Asked where they are written, under its lock: nothing newer is there.)
+        let newest = |of: &AtomicU64| of.fetch_max(turn, Ordering::SeqCst) < turn;
         let by_session: HashMap<String, String> = sets.iter().map(|s| (s.session.clone(), s.id.clone())).collect();
         self.shared.update(|st| {
+            if !newest(in_state) {
+                return;
+            }
             st.questions = sets.iter().map(|s| serde_json::to_value(s).unwrap_or_default()).collect();
             for a in st.agents.iter_mut() {
                 a.question = by_session.get(&a.address).cloned();
@@ -904,7 +916,7 @@ impl Asks {
         });
         // The sets that are the user's, as decisions: one per key.
         if let Some(d) = self.decisions.get() {
-            d.sync_questions(&sets, &|id| past.iter().rev().find(|(p, _)| p == id).map(|(_, s)| *s).unwrap_or(crate::decisions::State::Stopped));
+            d.sync_questions(&sets, &|id| past.iter().rev().find(|(p, _)| p == id).map(|(_, s)| *s).unwrap_or(crate::decisions::State::Stopped), &|| newest(in_decisions));
         }
     }
 
@@ -5645,6 +5657,27 @@ mod command_tests {
         assert!(told.lock().unwrap().is_empty() && answered.lock().unwrap().is_empty());
     }
 
+    /// Its reader is done while something else changes: what is shown is
+    /// what is known last, whoever of the two writes it last.
+    #[test]
+    fn what_is_known_last_is_what_is_shown() {
+        let (mut a, _, _) = deciding(|| crate::tell::Level::Decisions);
+        a.reader = Arc::new(|_: &str| anyhow::bail!("no model"));
+        a.upsert(prompt("t1", "cd /tmp/shop\nrm -rf build"));
+        a.escalate("qt1", "it deletes or overwrites");
+        until(|| a.get("qt1").is_some_and(|s| !s.reading));
+        for round in 0..40 {
+            std::thread::scope(|s| {
+                for n in 0..4 {
+                    let a = &a;
+                    s.spawn(move || a.command_is("qt1", Some(crate::command::Says { ask: format!("Delete build {round}-{n}?"), summary: format!("Deletes build {round}-{n}."), ..Default::default() })));
+                }
+            });
+            let (known, st) = (a.get("qt1").unwrap().does.unwrap(), a.shared.get());
+            assert_eq!((st.questions[0]["does"]["ask"].as_str(), st.decisions[0]["summary"].as_str()), (Some(known.ask.as_str()), Some(known.summary.as_str())), "round {round}");
+        }
+    }
+
     /// The card the user gets: what it does in words, the command on request.
     #[test]
     fn its_card_says_what_it_does_and_has_the_command() {
@@ -5655,7 +5688,7 @@ mod command_tests {
         assert_eq!(set.title, "Allow: Run the cart tests?", "its agent's words, not a line of the code");
         a.upsert(set);
         a.escalate("qt1", "it deletes or overwrites");
-        until(|| a.get("qt1").is_some_and(|s| s.does.is_some()));
+        until(|| a.shared.get().decisions.first().is_some_and(|d| d["summary"].as_str().is_some_and(|s| !s.is_empty())));
         let v = a.shared.get().decisions[0].clone();
         assert!(!user.lock().unwrap().is_empty(), "told of it");
         assert_eq!((v["title"].as_str(), v["summary"].as_str()), (Some("Delete the old build?"), Some("Deletes the build folder. The next build makes it again.")));
