@@ -76,6 +76,9 @@ pub trait Hands: Send + Sync {
     /// Installs a reviewer's checkout's own dependencies from its lockfile
     /// (`worktrees::npm_ci`), when the repo's aren't the versions it asks for.
     fn install(&self, dir: &Path) -> Result<()>;
+    /// The folders a PR's repo is looked for in, when its session works in
+    /// another repo (`projects::roots`).
+    fn roots(&self) -> Vec<PathBuf>;
 }
 
 #[derive(Clone)]
@@ -438,31 +441,25 @@ impl Reviews {
         let taken: Vec<String> = self.hands.names().unwrap_or_default().into_iter().map(|(_, n)| n).collect();
         let name = reviews::reviewer_name(&r.space, &r.repo, r.number, &taken);
         // Its own checkout of the PR's head, beside the space's worktrees; else a folder of its own.
-        let repo = owner.as_ref().and_then(repo_of_terminal);
-        let made = repo.as_ref().map(|repo| {
-            let place = reviews::checkout_place(repo, &r.space, r.number);
-            crate::worktrees::pr_commit(repo, &r.repo, r.number, &r.head, &r.head_sha).and_then(|rev| crate::worktrees::add_detached(repo, &place, &rev)).map(|_| {
-                // Its dependencies, to run the tests with: the repo's linked when they are what its
-                // lockfile asks for, else its own installed; taken away with the checkout.
-                let deps = crate::worktrees::dependencies_for(repo, &place, &|dir| self.hands.install(dir));
-                match &deps {
-                    crate::worktrees::Deps::Installed { differ } if !differ.is_empty() => {
-                        eprintln!("[reviews] {key}: the repo's dependencies aren't its lockfile's ({}): its own installed", differ.join("; "))
-                    }
-                    crate::worktrees::Deps::Failed { differ, why } => {
-                        eprintln!("[reviews] {key}: the repo's dependencies aren't its lockfile's ({}), and installing its own failed: {why}", differ.join("; "))
-                    }
-                    _ => {}
+        let made = self.checkout(&r, owner.as_ref().and_then(repo_of_terminal)).map(|(place, repo)| {
+            // Its dependencies, to run the tests with: the repo's linked when they are what its
+            // lockfile asks for, else its own installed; taken away with the checkout.
+            let deps = crate::worktrees::dependencies_for(&repo, &place, &|dir| self.hands.install(dir));
+            match &deps {
+                crate::worktrees::Deps::Installed { differ } if !differ.is_empty() => {
+                    eprintln!("[reviews] {key}: the repo's dependencies aren't its lockfile's ({}): its own installed", differ.join("; "))
                 }
-                (place, repo.clone(), deps)
-            })
+                crate::worktrees::Deps::Failed { differ, why } => {
+                    eprintln!("[reviews] {key}: the repo's dependencies aren't its lockfile's ({}), and installing its own failed: {why}", differ.join("; "))
+                }
+                _ => {}
+            }
+            (place, repo, deps)
         });
         let (folder, of, deps) = match made {
-            Some(Ok((place, repo, deps))) => (place, repo.to_string_lossy().into_owned(), Some(deps)),
-            other => {
-                if let Some(Err(e)) = other {
-                    eprintln!("[reviews] {key}: no checkout of the PR ({e:#}); it reads the PR with gh");
-                }
+            Ok((place, repo, deps)) => (place, repo.to_string_lossy().into_owned(), Some(deps)),
+            Err(e) => {
+                eprintln!("[reviews] {key}: no checkout of the PR ({e:#}); it reads the PR with gh");
                 let dir = self.dir.join(&name);
                 std::fs::create_dir_all(&dir)?;
                 (dir, String::new(), None)
@@ -526,6 +523,42 @@ impl Reviews {
         }
         self.publish(key);
         Ok(())
+    }
+
+    /// The checkout of `r`'s PR at its head, and the clone it is made from:
+    /// the repo its session works in (`own`) when the PR is that repo's,
+    /// else a clone of the PR's repo on this Mac. Until 17 Dec a session that
+    /// worked in one repo and opened its PR in another got its reviewer no
+    /// checkout (the seven reviews without one then were all that): it read
+    /// the PR with gh, or cloned the repo itself.
+    fn checkout(&self, r: &Review, own: Option<PathBuf>) -> Result<(PathBuf, PathBuf)> {
+        let from = |repo: &Path| {
+            let place = reviews::checkout_place(repo, &r.space, r.number);
+            let rev = crate::worktrees::pr_commit(repo, &r.repo, r.number, &r.head, &r.head_sha)?;
+            crate::worktrees::add_detached(repo, &place, &rev).map(|_| place)
+        };
+        let mut why = match &own {
+            Some(repo) => match from(repo) {
+                Ok(place) => return Ok((place, repo.clone())),
+                Err(e) => format!("{e:#}"),
+            },
+            None => "its session works in no repo".into(),
+        };
+        let clones = crate::worktrees::clones_of(&r.repo, &r.head_sha, &self.hands.roots());
+        if clones.is_empty() {
+            why += &format!("; no clone of {} in the projects folders", r.repo);
+        }
+        for repo in clones.into_iter().filter(|c| own.as_ref() != Some(c)) {
+            match from(&repo) {
+                Ok(place) => {
+                    crate::worktrees::fetch_base(&repo, &r.repo, &r.base);
+                    eprintln!("[reviews] {}: its checkout is made from {} ({why})", r.key, repo.display());
+                    return Ok((place, repo));
+                }
+                Err(e) => why += &format!("; {}: {e:#}", repo.display()),
+            }
+        }
+        bail!(why)
     }
 
     /// Ends `key`'s review without agreement (`why`), its reviewer and its checkout.
@@ -913,6 +946,10 @@ impl Hands for Real {
     fn install(&self, dir: &Path) -> Result<()> {
         crate::worktrees::npm_ci(dir)
     }
+
+    fn roots(&self) -> Vec<PathBuf> {
+        crate::projects::roots()
+    }
 }
 
 #[cfg(test)]
@@ -935,6 +972,8 @@ mod tests {
         room: Mutex<Option<String>>,
         /// Run once while a checkout's dependencies install (what happens meanwhile).
         during_install: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        /// Where a PR's repo is looked for when its session works in another.
+        roots: Mutex<Vec<PathBuf>>,
     }
 
     impl Hands for Fake {
@@ -996,6 +1035,9 @@ mod tests {
                 f();
             }
             crate::worktrees::tests::fake_npm_ci(dir)
+        }
+        fn roots(&self) -> Vec<PathBuf> {
+            lock(&self.roots).clone()
         }
     }
 
@@ -1173,6 +1215,113 @@ mod tests {
         assert!(reviews.found(&prs.get("o/app#12").unwrap()).is_none());
         assert_eq!(lock(&hands.started).len(), 1);
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// A PR of `o/app` whose session works in another repo (`shop`, with
+    /// no remote): its head is on GitHub (`o/app.git`) as `pull/12/head`,
+    /// and no clone here has it. Returns that head.
+    fn pr_elsewhere(base: &Path) -> String {
+        use crate::worktrees::tests::{repo, sh};
+        let github = base.join("github/o/app.git");
+        std::fs::create_dir_all(&github).unwrap();
+        sh(&github, &["init", "-q", "--bare"]);
+        let first = repo(base, "first");
+        std::fs::write(first.join("app.txt"), "the app\n").unwrap();
+        sh(&first, &["add", "."]);
+        sh(&first, &["commit", "-q", "-m", "the app"]);
+        sh(&first, &["push", "-q", github.to_str().unwrap(), "HEAD:refs/heads/main"]);
+        std::fs::write(first.join("fix.txt"), "the fix\n").unwrap();
+        sh(&first, &["add", "."]);
+        sh(&first, &["commit", "-q", "-m", "the fix"]);
+        sh(&first, &["push", "-q", github.to_str().unwrap(), "HEAD:refs/pull/12/head"]);
+        let head = sh(&first, &["rev-parse", "HEAD"]);
+        std::fs::remove_dir_all(&first).unwrap();
+        head
+    }
+
+    /// 17 Dec: a session worked in one repo and opened its PR in another,
+    /// cloned here too. Its reviewer got no checkout ("… has no remote for
+    /// …"), and read the PR with gh from an empty folder. Now the checkout
+    /// is made from that repo's clone, found by its remote: here under
+    /// another name and inside another repo's folder, and without the PR's
+    /// head yet or the newest of its base branch. The clone stays as it was
+    /// (its `origin/main` is brought up to date), and the checkout goes with
+    /// the review.
+    #[test]
+    fn a_pr_in_another_repo_than_its_sessions_gets_its_checkout_from_that_repos_clone() {
+        use crate::worktrees::tests::{repo, sh};
+        let (reviews, hands, prs, base) = setup("elsewhere");
+        let head = pr_elsewhere(&base);
+        let work = base.join("work");
+        // A folder with the repo's name that is another repo: never taken.
+        let named = repo(&work, "app");
+        sh(&named, &["remote", "add", "origin", "https://github.com/o/other.git"]);
+        let outer = repo(&work, "outer");
+        sh(&outer, &["clone", "-q", base.join("github/o/app.git").to_str().unwrap(), "old-name"]);
+        let clone = outer.join("old-name");
+        // Since the clone was last fetched, its base branch moved on and the PR was rebased onto it.
+        let head = {
+            sh(&base, &["clone", "-q", base.join("github/o/app.git").to_str().unwrap(), "on"]);
+            let on = base.join("on");
+            std::fs::write(on.join("merged-since.txt"), "someone else's\n").unwrap();
+            sh(&on, &["add", "."]);
+            sh(&on, &["commit", "-q", "-m", "merged since"]);
+            sh(&on, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+            sh(&on, &["fetch", "-q", "origin", "pull/12/head"]);
+            sh(&on, &["cherry-pick", &head]);
+            sh(&on, &["push", "-q", "-f", "origin", "HEAD:refs/pull/12/head"]);
+            sh(&on, &["rev-parse", "HEAD"])
+        };
+        *lock(&hands.roots) = vec![work.clone()];
+        serve(prs.gh(), 12, "OPEN", json!([]), &head);
+        let state = |r: &Path| [sh(r, &["status", "--porcelain"]), sh(r, &["rev-parse", "HEAD"]), sh(r, &["branch", "-a"])];
+        let (was, outer_was, shop_was) = (state(&clone), state(&outer), state(&base.join("shop")));
+
+        found(&prs, &reviews, "t3", "fix-login");
+        let place = outer.join(".tower-worktrees/fix-login/review-old-name-12");
+        let started = lock(&hands.started).clone();
+        assert_eq!(started.len(), 1, "one reviewer");
+        let cwd = started[0].iter().position(|a| a == "--cwd").unwrap();
+        assert_eq!(started[0][cwd + 1], place.to_string_lossy());
+        assert!(started[0].last().unwrap().contains("You work in a checkout of the PR's head"), "{}", started[0].last().unwrap());
+        assert_eq!(sh(&place, &["rev-parse", "HEAD"]), head, "at the PR's head, fetched");
+        assert!(place.join("fix.txt").exists() && place.join(".claude/settings.local.json").exists());
+        assert_eq!(sh(&place, &["diff", "--name-only", "origin/main...HEAD"]), "fix.txt", "the PR's own changes, not what was merged since the clone's last fetch");
+        let r = reviews.get("o/app#12").unwrap();
+        assert_eq!((r.folder.as_str(), r.checkout_of.as_str()), (&*place.to_string_lossy(), &*clone.to_string_lossy()));
+        // Nobody's own folder changed: not the clone, the repo around it, or the session's.
+        assert_eq!((state(&clone), state(&outer), state(&base.join("shop"))), (was, outer_was, shop_was));
+
+        // The review over, its checkout goes, and the clone knows of none.
+        reviews.end_review("o/app#12", "the PR was merged");
+        assert!(!place.exists());
+        assert_eq!(sh(&clone, &["worktree", "list"]).lines().count(), 1);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// No clone of the PR's repo here, or none that can fetch its head: the
+    /// reviewer opens all the same, in a folder of its own, and reads the PR
+    /// with gh.
+    #[test]
+    fn a_pr_whose_repo_isnt_cloned_here_is_still_reviewed() {
+        use crate::worktrees::tests::{repo, sh};
+        for broken in [false, true] {
+            let (reviews, hands, prs, base) = setup(&format!("nowhere-{broken}"));
+            let head = pr_elsewhere(&base);
+            let work = base.join("work");
+            let other = repo(&work, "app");
+            let gone = base.join(if broken { "gone/o/app.git" } else { "gone/o/other.git" });
+            sh(&other, &["remote", "add", "origin", gone.to_str().unwrap()]);
+            *lock(&hands.roots) = vec![work];
+            serve(prs.gh(), 12, "OPEN", json!([]), &head);
+            found(&prs, &reviews, "t3", "fix-login");
+            let r = reviews.get("o/app#12").unwrap();
+            assert_eq!((r.reviewer.as_str(), r.checkout_of.as_str()), ("t9", ""));
+            assert_eq!(r.folder, base.join("own/fix-login-review-app-12").to_string_lossy());
+            assert!(lock(&hands.started)[0].last().unwrap().contains("a folder of your own: read the PR with gh pr diff 12"));
+            assert_eq!(sh(&other, &["worktree", "list"]).lines().count(), 1);
+            let _ = std::fs::remove_dir_all(base);
+        }
     }
 
     /// 7 Dec: the reviewer's checkout had the repo's node_modules linked,

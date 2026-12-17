@@ -715,6 +715,11 @@ pub struct Repo {
     pub path: PathBuf,
 }
 
+/// A folder no one keeps a repo of theirs in: hidden, built or installed.
+pub fn never_holds_repos(name: &str) -> bool {
+    name.starts_with('.') || matches!(name, "node_modules" | "target" | "build" | "dist" | "vendor" | "Pods")
+}
+
 /// The git checkouts under `roots` (their own `.git` folder: a worktree of
 /// another is that one's), three folders deep at most, without what is
 /// hidden, built or installed.
@@ -733,7 +738,7 @@ pub fn repos_under(roots: &[PathBuf]) -> Vec<Repo> {
         subs.sort();
         for p in subs {
             let n = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            if n.starts_with('.') || matches!(n.as_str(), "node_modules" | "target" | "build" | "dist" | "vendor" | "Pods") {
+            if never_holds_repos(&n) {
                 continue;
             }
             walk(&p, depth - 1, out);
