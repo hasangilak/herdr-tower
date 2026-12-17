@@ -1255,6 +1255,9 @@ for **Herdr Core**, because the voice runs in a Herdr terminal.
 - `tower watch <t>` (the brain calls it after handing off work) makes the
   daemon send the brain a `[watch]` message when that session stops working,
   is blocked, or sits on a first-run "trust this folder?" question.
+  (In a folder the tower made itself, a space's worktree or a reviewer's
+  own folder in `<state>/reviews/`, the tower answers that question with
+  yes, on every account, and nobody is asked.)
   Watches survive restarts: `~/.local/state/herder-tower/watches.json` keeps
   them, the last status of every agent, and reports the brain hasn't taken
   yet. On start the voice compares that with what Herdr says now and reports
