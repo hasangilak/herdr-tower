@@ -456,7 +456,7 @@ pub fn parse_screen(screen: &str) -> Option<Screen> {
     if Some(best) == perm {
         let (question, first) = question_then_options(&lines, best)?;
         let start = lines[..best].iter().rposition(|l| l.trim_start().starts_with("────")).map(|i| i + 1).unwrap_or(0);
-        let detail = block(start, best);
+        let detail = bash_block(&lines[start..best]).unwrap_or_else(|| block(start, best));
         let options = options_from(&lines, first);
         return (!options.is_empty()).then(|| Screen { kind: "permission".into(), question, detail, options, ..Default::default() });
     }
@@ -480,6 +480,28 @@ pub fn parse_screen(screen: &str) -> Option<Screen> {
         options: options_from(&lines, first),
         ..Default::default()
     })
+}
+
+/// A Bash prompt's text, when its header is on screen: the command is what
+/// stands between its dashed lines, each line of it behind a `│`. Claude
+/// Code draws that gutter for a command of several lines only; one of a
+/// single line looked like its description, or its notes.
+fn bash_block(lines: &[&str]) -> Option<String> {
+    let mut lines = lines.iter().map(|l| l.trim()).filter(|l| !l.is_empty());
+    // (At its right end: "ctrl+x r to report unwanted prompt".)
+    let header = lines.next().and_then(|l| l.split("   ").next()).filter(|l| crate::calls::bash_header(l))?;
+    let mut out = vec![header.to_string()];
+    let mut inside = false;
+    for l in lines {
+        if l.chars().count() > 10 && l.chars().all(|c| c == '╌') {
+            inside = !inside;
+        } else if inside && !l.starts_with('│') {
+            out.push(format!("│ {l}"));
+        } else if inside || !is_rule(l) {
+            out.push(l.to_string());
+        }
+    }
+    Some(out.join("\n"))
 }
 
 // ---- the session's transcript ----
@@ -5928,6 +5950,22 @@ mod risk_floor {
         assert_eq!(why("docker run --rm -p 5599:5432 alpine true"), None);
         assert_eq!(why("docker run --rm alpine rm x"), Some("it deletes or overwrites"));
         assert_eq!(why("docker rm shop-db"), Some("it deletes or overwrites"));
+    }
+
+    /// Claude Code 2.1.352, 2026-12-17: a command of one line has no gutter of its own.
+    #[test]
+    fn a_one_line_command_stands_between_its_dashed_lines() {
+        let (rule, dash) = ("─".repeat(120), "╌".repeat(120));
+        let screen = |header: &str, command: &str, note: &str| format!("⏺ Bash(it)\n  ⎿  Running…\n{rule}\n Bash command{header}\n Run the count script, last lines only\n\n{dash}\n {command}\n{dash}\n{note}\n Do you want to proceed?\n ❯ 1. Yes\n   2. Yes, and don’t ask again for: node scripts/count.mjs\n   3. Yes, and switch to auto mode · auto mode handles these prompts for you\n   4. No\n\n tab to amend · ctrl+x r to report unwanted prompt · esc to cancel\n");
+        let detail = |s: &str| parse_screen(s).unwrap().detail;
+        let one = detail(&screen("", "node scripts/count.mjs 2>&1 | tail -3", ""));
+        assert_eq!(one, "Bash command\nRun the count script, last lines only\n│ node scripts/count.mjs 2>&1 | tail -3");
+        assert!(crate::calls::shows_all(&one, "node scripts/count.mjs 2>&1 | tail -3"));
+        let helper = detail(&screen(&format!(" · from the general-purpose agent{}ctrl+x r to report unwanted prompt", " ".repeat(40)), "rtk node scripts/count.mjs", " This command requires approval"));
+        assert_eq!(helper, "Bash command · from the general-purpose agent\nRun the count script, last lines only\n│ rtk node scripts/count.mjs\nThis command requires approval");
+        assert!(crate::calls::shows_all(&helper, "node scripts/count.mjs") && crate::calls::wanted(&helper).is_none());
+        // What a hook put behind it is on the screen, and not in the transcript.
+        assert!(!crate::calls::shows_all(&detail(&screen("", "node scripts/count.mjs\n ls", "")), "node scripts/count.mjs"));
     }
 
     /// A helper agent's prompt is a Bash prompt like its session's own.
