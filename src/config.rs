@@ -183,6 +183,9 @@ pub struct Config {
     /// The spaces bugs found off a goal are spun out to (`[findings]`): how
     /// many work at once, the rest waiting in line (`crate::findings`).
     pub findings: FindingsCfg,
+    /// The Claude Code watch (`[claude_code]`, `tower claude-code`): what
+    /// of an update may touch the tower, on a card.
+    pub claude_code: ClaudeCodeCfg,
     /// What `tower launch` opens (`[[setups]]`, `tower setups`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub setups: Vec<Setup>,
@@ -334,6 +337,25 @@ impl Default for FindingsCfg {
             stop_idle_towers_after_s: 120,
             close_when_merged: true,
         }
+    }
+}
+
+/// `[claude_code]` in config.toml: when Claude Code updates, the tower
+/// reads what changed (its changelog, and the text new in its binary) for
+/// what touches what it reads, and says so on a card (`crate::claude_code`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClaudeCodeCfg {
+    /// Look at each update (on by default). Off: no card, no fetch.
+    pub watch: bool,
+    /// The tower's own checkout, where "Look into it" files a finding
+    /// (empty: the checkout this tower was built from).
+    pub repo: String,
+}
+
+impl Default for ClaudeCodeCfg {
+    fn default() -> Self {
+        Self { watch: true, repo: String::new() }
     }
 }
 
@@ -531,6 +553,7 @@ impl Default for Config {
             prs: PrsCfg::default(),
             youtrack: YoutrackCfg::default(),
             findings: FindingsCfg::default(),
+            claude_code: ClaudeCodeCfg::default(),
             setups: vec![],
         }
     }

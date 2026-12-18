@@ -1126,6 +1126,22 @@ impl Decisions {
                 self.answered(id, &label);
                 Ok(json!({ "ok": true, "id": id, "state": "answered", "answer": label }))
             }
+            Act::ClaudeCode { look: false, .. } => match self.dismiss(id) {
+                Ok(d) => Ok(json!({ "ok": true, "id": id, "state": d.state.word() })),
+                Err(e) => Err(Refused::Failed(format!("{e:#}"))),
+            },
+            Act::ClaudeCode { version, look: true, label } => {
+                // A finding in the tower's own repo, which the main tower publishes and opens a space for.
+                let note = |text: &str| super::brains::note(None, text, true);
+                let book = crate::findings::path();
+                let s = crate::spaces::load();
+                let filed = match crate::claude_code::look_into_at(&book, &version, d.read(), crate::claude_code::own_repo(), |space| crate::findings::space_open(&s, space), &note, crate::history::now_ms()) {
+                    Ok(v) => v,
+                    Err(e) => return Err(Refused::Failed(format!("{e:#}"))),
+                };
+                self.answered(id, &label);
+                Ok(json!({ "ok": true, "id": id, "state": "answered", "answer": label, "finding": filed }))
+            }
             Act::Accounts { wait, label } => {
                 self.answered(id, &label);
                 let done = match (with.accounts)(wait) {
@@ -1226,6 +1242,14 @@ impl Decisions {
     /// card's id. Shown in the queue; nothing is said about it.
     pub fn offer_always(&self, kind: &str, card: crate::failover::Card) -> Option<String> {
         self.offer_own(&format!("{}{kind}", decisions::ALWAYS_KEY), Some(card), "always", "always do this?", |b, c, now| b.always(kind, c?, now)).map(|(id, _)| id)
+    }
+
+    /// What of Claude Code `version` may touch the tower (`super::claude_code`):
+    /// its card, raised, or changed in place while it is open. Its id, and
+    /// whether the user is told now (the first time).
+    pub fn offer_claude_code(&self, version: &str, card: crate::failover::Card) -> Option<(String, bool)> {
+        let key = format!("{}{}", decisions::CLAUDE_CODE_KEY, version.trim());
+        self.offer_own(&key, Some(card), "claude-code", "Claude Code changed what the tower reads", |b, c, now| b.claude_code(version, c?, now))
     }
 
     /// A card of the tower's own (`key`), changed only when its words or options did.
