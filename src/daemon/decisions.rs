@@ -378,7 +378,8 @@ impl Decisions {
             let b = lock(&self.book);
             let mut todo = vec![];
             for d in &b.open {
-                let Some(h) = d.hold.as_ref().filter(|h| !h.reason.is_empty()) else { continue };
+                // The user's words, not the tower's own holds: those come back by their own rules (a merge card, a review over, a merge).
+                let Some(h) = d.hold.as_ref().filter(|h| !h.reason.is_empty() && h.by != "tower") else { continue };
                 for p in prs {
                     let key = p.key();
                     if p.state == "merged"
@@ -1616,6 +1617,33 @@ mod tests {
         let back = d.get(&id).unwrap();
         assert!(!back.held());
         assert_eq!(back.back.unwrap().why, "PR #831 \"Ingest page list filters\" merged, which looks like what it waited for");
+    }
+
+    /// The tower's own hold of a merge wait under review is no user's words
+    /// to weigh: PRs that merge in its space (another one, or its own on
+    /// GitHub) never bring it back through the judge, whatever it says.
+    #[test]
+    fn a_merge_in_the_space_never_wakes_the_towers_hold_of_a_merge_wait() {
+        let s = shared();
+        let mut d = Decisions::telling(s.clone(), || Level::Decisions);
+        d.judge = Some(|_, _| Some(true));
+        let under = Pr { review: Some(crate::reviews::Brief { status: "reviewing".into(), ..Default::default() }), ..pr(41, "dev", "t1") };
+        d.sync_prs(std::slice::from_ref(&under));
+        let mut set = crate::questions::wait_set("t1", "s-t1", "Over to you for the merge of #41 now.", "Over to you for the merge of #41 now.", "");
+        set.space = Some("Shop".into());
+        crate::daemon::card::sync(&mut set);
+        d.sync_questions(std::slice::from_ref(&set), &|_| State::Stopped, &|| true);
+        let id = d.for_question(&set.id).first().cloned().expect("its decision");
+        let hold = d.get(&id).unwrap().hold.expect("held as it came");
+        assert_eq!((hold.by.as_str(), hold.reason.as_str()), ("tower", crate::decisions::REVIEW_WAITS));
+        let merged = |n: u64, title: &str| Pr { state: "merged".into(), waiting: false, title: title.into(), closed_ms: Some(hold.since_ms + 1), ..pr(n, "dev", "t2") };
+        // Another PR merges in the space, then its own on GitHub: the judge says yes to each, and is never asked.
+        d.sync_prs(&[under.clone(), merged(40, "Cart totals")]);
+        d.sync_prs(&[Pr { review: Some(crate::reviews::Brief { status: "ended".into(), ..Default::default() }), ..merged(41, "Release") }, merged(40, "Cart totals")]);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let now = d.get(&id).unwrap();
+        assert!(now.held(), "{:?}", now.back);
+        assert!(now.hold.unwrap().weighed.is_empty(), "never weighed");
     }
 
     #[test]

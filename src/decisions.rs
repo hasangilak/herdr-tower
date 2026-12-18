@@ -1254,8 +1254,8 @@ pub fn merge_ask(request: &str, message: &str, repo: &str, number: u64) -> bool 
 /// the session does itself after it ("I'll check the deploy"). Not a
 /// question, not an offer ("if you want, I'll open …"), not a merge said
 /// with "don't", "not" or "without", nothing more beside it ("… and the
-/// deploy label", "reply yes", "test the login", "confirm …", "reviewing
-/// and merging …"), nothing it only mentions ("the merge I did", "before
+/// release tag", "reply yes", "test the login", "confirm …", "checking
+/// over and merging …"), nothing it only mentions ("the merge I did", "before
 /// merging").
 fn merge_request(request: &str) -> bool {
     // Said in so many words: the user's merge asked.
@@ -1317,12 +1317,12 @@ fn merge_request(request: &str) -> bool {
                     if !(plain || first == "merge" || first == "merging" || w.starts_with(" please merge ")) {
                         return false;
                     }
-                    // "… when you merge a PR labelled deploy": any PR, a fact about merges, no ask.
+                    // "… whenever you merge a branch with the ship tag": any PR, a fact about merges, no ask.
                     let rest = &w[after.saturating_sub(1)..];
                     if [" a ", " an ", " any ", " anything ", " the next ", " one of "].iter().any(|g| rest.starts_with(g)) {
                         return false;
                     }
-                    // "… your merge and the deploy label": more beside it, unless the session's own ("and I deploy it").
+                    // "… your merge and the release tag": more beside it, unless the session's own ("and I deploy it").
                     if rest.split(" and ").skip(1).any(|r| !["i ", "i'll ", "we ", "we'll ", "then "].iter().any(|o| r.starts_with(o))) {
                         return false;
                     }
@@ -4284,7 +4284,7 @@ mod tests {
             "The description notes your pick and asks you to confirm it as you merge.",
             "The sandbox stays up for you to look at before merging.",
             "That was the merge I made at noon, after your go.",
-            "If you like, I can run the read-merge-write once you paste the key.",
+            "If you like, I can patch the config once you send the key.",
             "Test the login on staging and merge #41.",
             "Rebase onto dev and merge #41.",
             "Rebase onto dev, then merge #41.",
