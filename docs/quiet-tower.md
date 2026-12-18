@@ -2073,9 +2073,22 @@ worked out from GitHub and git, never from what sessions say:
 
 - **Its changes**: the PRs the tower tracks in that space (found in the
   last two weeks). Each one's stage: `open`; `merged` into dev (when); `deployed`
-  on dev (dev's last successful GitHub deployment, its ref the dev branch or
-  its environment dev, development or staging, has the PR's merge commit);
-  `released` to prod (a release PR that landed has it); `closed` without merging.
+  on dev (dev's last successful deploy has the PR's merge commit, whatever
+  started it); `released` to prod (a release PR that landed has it); `closed`
+  without merging. Dev's last deploy is the newest of:
+  - a GitHub deployment whose ref is the dev branch or whose environment is
+    dev, development or staging; or one in any environment but production
+    of a commit dev pointed at (the merge commit of a PR into dev, or dev's
+    head): a host that deploys dev as a "Preview". A preview of a PR's
+    branch doesn't count: it holds what that branch holds.
+  - a successful run on dev of a deploy workflow, started by a push, by hand
+    (`gh workflow run … --ref dev`), on a schedule or by another workflow (a
+    deploy label's, the nightly's). A deploy workflow's name or file says
+    deploy, and its file deploys dev, not only prod (the rule the tower's
+    own deploy yes reads); the list is looked for once an hour. A
+    `pull_request` run is a PR's check, never dev's deploy, and a run whose
+    job that says deploy was skipped or failed deployed nothing (its jobs
+    read once per run). When it finished is the run's last update.
 - **Its releases**: the repo's release PRs, from a dev branch into a prod
   one (`gh pr list`, and the release PRs the tower tracks), what of the
   space each carried and when it landed. A change is on prod since the first

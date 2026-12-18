@@ -77,7 +77,8 @@ impl Place {
     /// is in (`owner/name`); `all`, the PRs the tower follows; `tracks`, the
     /// release tracks (`state.releases`). A PR merged into dev with a
     /// migration waits to go out until its track says it was deployed; where
-    /// GitHub lists no deployments, for a day (the nightly has taken it by then).
+    /// the track finds no deploy of dev at all (no deployment, no deploy
+    /// workflow run on dev), for a day (the nightly has taken it by then).
     pub fn of(named: &[u64], session: &str, space: Option<&str>, here: Option<&str>, all: &[Pr], tracks: &Value, now: u64) -> Place {
         let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
         let in_space = |p: &Pr| p.space.as_deref().zip(space).is_some_and(|(a, b)| same(a, b));
@@ -598,7 +599,7 @@ pub fn workflow_in(command: &str) -> Option<String> {
 /// The workflow file (`text`) deploys, and not only to production: one that
 /// names production and never dev is the user's, whatever branch it runs on,
 /// and so is one whose input is production when none is given.
-fn workflow_deploys(text: &str) -> bool {
+pub(crate) fn workflow_deploys(text: &str) -> bool {
     let t = text.to_lowercase();
     let ws = words(&t);
     let defaults = t.lines().any(|l| {

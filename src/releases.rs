@@ -8,7 +8,9 @@
 //! release PRs of each repo (`dev` into `main`, listed from GitHub), whether
 //! a PR's merge commit is in a release's head (`Git::contains`: GitHub's
 //! compare, or `git merge-base --is-ancestor`), and the last successful
-//! deployment of dev (GitHub's deployments).
+//! deploy of dev, whatever started it: a GitHub deployment of dev, or a
+//! deploy workflow's run on dev (`daemon::releases`). A change merged into
+//! dev is deployed once that deploy's commit has its merge commit.
 //!
 //! The user's rule is dev first, then dev into prod: a change into dev is on
 //! prod once a release that contains it has landed; one merged straight
@@ -79,13 +81,18 @@ impl ReleasePr {
     }
 }
 
-/// The last successful deployment of a repo's dev.
+/// The last successful deploy of a repo's dev.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Deployed {
+    /// The commit it deployed.
     pub sha: String,
+    /// When it finished.
     pub at_ms: u64,
     pub environment: String,
+    /// What it was: "<environment> deployment", or "<workflow>, run <id> (<event>)".
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub via: String,
 }
 
 /// One change (a PR) of a space, and where it stands.
@@ -532,7 +539,7 @@ pub(crate) mod tests {
         assert_eq!(lines[1], "On dev, not on main: #830");
         assert_eq!(lines[2], "Open: #831");
         // Dev is deployed with #830 in it: on dev, deployed.
-        let deployed = BTreeMap::from([("eyzhub/shop-api".to_string(), Deployed { sha: m830.clone(), at_ms: t0 + 35 * MIN, environment: "dev".into() })]);
+        let deployed = BTreeMap::from([("eyzhub/shop-api".to_string(), Deployed { sha: m830.clone(), at_ms: t0 + 35 * MIN, environment: "dev".into(), ..Default::default() })]);
         let t = track("checkout", &prs, &first, &deployed, &g, now);
         assert_eq!((t.repos[0].changes[1].stage.as_str(), t.repos[0].changes[1].deployed_ms), ("deployed", Some(t0 + 35 * MIN)));
         assert_eq!(t.repos[0].on_dev_not_prod().len(), 1, "deployed on dev is still not on prod");
