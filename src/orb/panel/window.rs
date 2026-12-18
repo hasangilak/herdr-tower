@@ -741,11 +741,6 @@ impl Panel {
 // Drawing it.
 
 /// `text` with its first letter a capital.
-fn capitalized(text: &str) -> String {
-    let mut c = text.chars();
-    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
-}
-
 /// The sidebar's open spaces in a lasting order: those it listed before
 /// (`kept`) where they were, those gone left out, new ones (as `now` lists
 /// them) after.
@@ -1097,8 +1092,9 @@ impl Panel {
                 list = list.child(names);
             }
         }
-        // Bugs waiting for a space of their own: one line, to All, where they are listed.
-        if !missions.line.queued.is_empty() {
+        // Bugs waiting for a space of their own: one line, to All, where they are
+        // listed (and paused or played).
+        if !missions.line.queued.is_empty() || missions.line.paused {
             let n = missions.line.queued.len();
             list = list.child(
                 h_flex()
@@ -1112,7 +1108,7 @@ impl Panel {
                     .hover(|s| s.bg(rgba(SOFT)))
                     .text_size(px(13.0))
                     .text_color(g.faint)
-                    .child(div().flex_1().min_w_0().truncate().child(format!("{n} bug{} in line for a space", if n == 1 { "" } else { "s" })))
+                    .child(div().flex_1().min_w_0().truncate().child(missions.line.side()))
                     .on_click(cx.listener(|this, _, _, cx| this.nav_to(Scope::All, cx))),
             );
         }
@@ -1272,9 +1268,10 @@ impl Panel {
 
     /// The bugs waiting in line for a space (`crate::findings`): each with its
     /// number, what it is, where it was found, and First, Drop and its
-    /// write-up. None: nothing waits.
+    /// write-up; Pause or Play for the whole line. None: nothing waits, and
+    /// it plays.
     fn bug_line(&mut self, line: &model::BugLine, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if line.queued.is_empty() {
+        if line.queued.is_empty() && !line.paused {
             return None;
         }
         let g = glass();
@@ -1326,19 +1323,22 @@ impl Panel {
             under.extend(self.said(&key));
             rows.push(lrow(number, title, None, under).id(SharedString::from(format!("line-{id}"))).into_any_element());
         }
-        let why = match &line.full {
-            Some(why) if why.contains("at work") || why.contains("sessions live") => {
-                format!("{}. Each opens by itself, first first, when a bug space closes, goes quiet or ready.", capitalized(why))
-            }
-            // Memory, or Herdr's window: once that eases.
-            Some(why) => format!("{}. Each opens by itself, first first, once that eases.", capitalized(why)),
-            None => format!("{}: the first opens at the tower’s next look.", line.room()),
+        // Pause or Play, for the whole line (`tower finding pause|play`).
+        let busy = self.running("finding:queue");
+        let (label, how) = if line.paused { ("Play", "play") } else { ("Pause", "pause") };
+        let toggle = mbtn("line-pause-play", label, line.paused, None)
+            .when(busy, |el| el.opacity(0.5))
+            .when(!busy, |el| el.on_click(cx.listener(move |this, _, _, cx| this.run("finding:queue", vec!["finding".into(), how.into()], cx, |_, _, _| {}))));
+        let head = match (line.queued.len(), line.paused) {
+            (0, _) => "Bug queue · paused".to_string(),
+            (n, true) => format!("Waiting for a bug space · {n} · paused"),
+            (n, false) => format!("Waiting for a bug space · {n}"),
         };
         Some(
             v_flex()
                 .gap(px(8.0))
-                .child(bay_label(&format!("Waiting for a bug space · {}", line.queued.len())))
-                .child(div().px(px(4.0)).text_size(px(12.0)).line_height(px(16.0)).text_color(g.faint).child(why))
+                .child(h_flex().w_full().justify_between().items_center().gap(px(8.0)).child(bay_label(&head)).child(toggle))
+                .child(div().px(px(4.0)).text_size(px(12.0)).line_height(px(16.0)).text_color(g.faint).child(line.why()))
                 .child(v_flex().gap(px(2.0)).children(rows))
                 .into_any_element(),
         )

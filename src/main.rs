@@ -400,11 +400,12 @@ enum Cmd {
     /// `[findings] max_open_spaces` allows, it waits in line instead, with no space and no tower,
     /// and opens when one closes, goes quiet or ready: `tower finding queue` (or `tower findings`)
     /// lists the line, `bump <id>` puts one first, `drop <id>` takes it out, `next` opens the first
-    /// when there is room, `cap [<n>] [--sessions <n>]` sets the caps. `tower finding list|show <id>`.
+    /// when there is room, `pause` holds the whole line (no bug space opens by itself, those at work
+    /// go on) until `play`, `cap [<n>] [--sessions <n>]` sets the caps. `tower finding list|show <id>`.
     #[command(visible_alias = "findings")]
     Finding {
         /// report, published, list, show, queue (the default: what waits
-        /// for a space, and the room), next, bump, drop or cap.
+        /// for a space, and the room), next, bump, drop, pause, play or cap.
         action: Option<String>,
         /// The finding (published, show, bump, drop): f1; for cap, the most
         /// bug spaces at work at once (0: no cap).

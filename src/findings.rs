@@ -147,6 +147,27 @@ fn is_zero(n: &u64) -> bool {
 pub struct Book {
     pub findings: Vec<Finding>,
     pub next: u64,
+    /// The user paused the line: no bug space opens by itself, nor for a
+    /// finding published now, until they play it again (`tower finding
+    /// pause|play`, the panel's and the phone's Pause and Play). Bug spaces
+    /// at work go on.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub paused: bool,
+    /// Since when it is paused (ms; 0: it plays).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub paused_at: u64,
+}
+
+/// Why nothing opens while the user paused the line.
+pub const PAUSED: &str = "the bug queue is paused";
+
+/// Pauses the line (`on`) or plays it again. Whether that changed it.
+pub fn set_paused(book: &mut Book, on: bool, now: u64) -> bool {
+    if book.paused == on {
+        return false;
+    }
+    (book.paused, book.paused_at) = (on, if on { now } else { 0 });
+    true
 }
 
 // ---- the judgment ----
@@ -929,6 +950,8 @@ pub struct Room {
     pub memory: Option<Memory>,
     /// Herdr didn't answer when asked just now: a space can't open.
     pub herdr_down: bool,
+    /// The user paused the line (`Book::paused`).
+    pub paused: bool,
 }
 
 impl Room {
@@ -959,8 +982,18 @@ impl Room {
         self.limits.memory.tight(m).map(|w| format!("memory is tight: {w}"))
     }
 
-    /// Why no bug space may open now (None: one may).
+    /// Why no bug space may open now (None: one may): first of all, that
+    /// the user paused the line.
     pub fn full(&self) -> Option<String> {
+        if self.paused {
+            return Some(PAUSED.into());
+        }
+        self.room_full()
+    }
+
+    /// Why none may open by the room alone (Herdr, the caps, memory), a
+    /// pause aside: what still holds the line once it plays.
+    pub fn room_full(&self) -> Option<String> {
         if self.herdr_down {
             return Some("Herdr's window isn't answering".into());
         }
@@ -1037,7 +1070,7 @@ pub fn room_in(book: &Book, holds: &dyn Fn(&Finding) -> Option<(usize, bool)>, s
             _ => {}
         }
     }
-    Room { at_work: procs.keys().cloned().collect(), opening, procs, still_running, sessions, limits, ..Default::default() }
+    Room { at_work: procs.keys().cloned().collect(), opening, procs, still_running, sessions, limits, paused: book.paused, ..Default::default() }
 }
 
 /// Whether a spun-out finding's space holds its place, by the tower's
@@ -1743,6 +1776,11 @@ pub fn line_view(book: &Book, room: &Room, p: &Path) -> Value {
             "tight": room.tight(),
         },
         "herdr_down": room.herdr_down,
+        // Paused by the user: nothing opens by itself until they play it.
+        // `room_full`: what holds it besides (after Play), as `full` says it.
+        "paused": book.paused,
+        "paused_at": book.paused_at,
+        "room_full": room.room_full(),
         "queued": queued,
     })
 }
@@ -1910,6 +1948,7 @@ pub fn cmd(a: Args) -> Result<()> {
                 let why = Live::now().full(&b, now);
                 json!({ "opened": null, "next": match (line(&b).len(), why) {
                     (0, _) => "Nothing waits for a space.".to_string(),
+                    (n, _) if b.paused => format!("{n} waiting, and the bug queue is paused: tower finding play opens them again."),
                     (n, Some(why)) => format!("{n} waiting, and no room ({why})."),
                     (n, None) => format!("{n} waiting, but none was taken: try again."),
                 } })
@@ -1925,6 +1964,24 @@ pub fn cmd(a: Args) -> Result<()> {
             let f = update_at(&path(), |b| drop_from_line(b, id, now))?;
             json!({ "id": f.id, "state": f.state, "next": format!("{} is out of the line: no space opens for it (\"{}\"). tower finding bump {} puts it back.", f.id, f.report.title, f.id) })
         }
+        // The user's: no bug space opens by itself while it is paused.
+        "pause" | "play" | "resume" => {
+            let on = a.action == "pause";
+            let changed = update_at(&path(), |b| set_paused(b, on, now));
+            let b = load_from(&path());
+            let n = line(&b).len();
+            let waiting = match n {
+                0 => "nothing waits".to_string(),
+                n => format!("{n} waiting"),
+            };
+            let still = if on { None } else { Live::now().room(&b, now).room_full() };
+            json!({ "paused": on, "changed": changed, "waiting": n, "room_full": still, "next": match (on, changed, still) {
+                (true, true, _) => format!("The bug queue is paused ({waiting}): no bug space opens by itself until tower finding play. Bug spaces at work go on."),
+                (true, false, _) => format!("The bug queue was paused already ({waiting})."),
+                (false, _, Some(why)) => format!("The bug queue plays{} ({waiting}), but none opens yet: {why}.", if changed { " again" } else { " already" }),
+                (false, _, None) => format!("The bug queue plays{} ({waiting}): the first opens at the tower's next look.", if changed { " again" } else { " already" }),
+            } })
+        }
         "cap" => cap_cmd(CapSet {
             spaces: a.id.as_deref(),
             bug_sessions: a.bug_sessions,
@@ -1933,10 +1990,10 @@ pub fn cmd(a: Args) -> Result<()> {
             free_percent: a.free_percent,
             swap_gb: a.swap_gb,
         })?,
-        other => bail!("tower finding report|published|list|show|merged|queue|next|bump|drop|cap, not {other:?}"),
+        other => bail!("tower finding report|published|list|show|merged|queue|next|bump|drop|pause|play|cap, not {other:?}"),
     };
     // The line moved: the daemon looks again, so the state (the panel, the phone) has it now.
-    if matches!(a.action.as_str(), "bump" | "drop" | "cap") && crate::protocol::is_running() {
+    if matches!(a.action.as_str(), "bump" | "drop" | "cap" | "pause" | "play" | "resume") && crate::protocol::is_running() {
         let _ = crate::protocol::send(&crate::protocol::Request::Missions);
     }
     if a.json || !std::io::stdout().is_terminal() {
@@ -2176,7 +2233,7 @@ mod tests {
         let f56 = logo_finding();
         for (i, r) in nav_and_footer_reports().into_iter().enumerate() {
             // From f56's own space: a new finding, f57, and f56 doesn't list t224 as finding it again.
-            let mut b = Book { findings: vec![f56.clone()], next: 56 };
+            let mut b = Book { findings: vec![f56.clone()], next: 56, ..Default::default() };
             match file(&mut b, r.clone(), 2) {
                 Filed::New(f) => assert_eq!(f.id, "f57", "report {i}"),
                 Filed::Again(f) => panic!("report {i} filed again as {}", f.id),
@@ -2198,7 +2255,7 @@ mod tests {
         let mut nav = nav_and_footer_reports().remove(1);
         nav.places = vec!["components/client/Navbar.js".into()];
         assert!(same_bug(&f56.report, &nav));
-        let mut b = Book { findings: vec![f56.clone()], next: 56 };
+        let mut b = Book { findings: vec![f56.clone()], next: 56, ..Default::default() };
         assert!(matches!(file(&mut b, nav, 2), Filed::New(ref f) if f.id == "f57"));
         assert_eq!(compare_spots(&f56.report, first), Spots::Apart);
     }
@@ -2222,12 +2279,12 @@ mod tests {
         // Its lines moved on another branch, its words all but the same.
         let r = elsewhere("Logo link's screen-reader label stays English on German pages", "", &["components/client/Navbar.js:162"]);
         assert!(same_bug(&f56.report, &r));
-        let mut b = Book { findings: vec![f56.clone()], next: 56 };
+        let mut b = Book { findings: vec![f56.clone()], next: 56, ..Default::default() };
         assert!(matches!(file(&mut b, r, 2), Filed::Again(ref f) if f.id == "f56"));
 
         // A session of f56's own space that finds another finding's bug: that one, found again.
         let (sign_up, _) = sign_up_reports();
-        let mut b = Book { findings: vec![f56.clone(), Finding { id: "f31".into(), report: sign_up.clone(), state: "spun-out".into(), ..Default::default() }], next: 56 };
+        let mut b = Book { findings: vec![f56.clone(), Finding { id: "f31".into(), report: sign_up.clone(), state: "spun-out".into(), ..Default::default() }], next: 56, ..Default::default() };
         let mut again = sign_up;
         (again.space, again.session) = (f56.spun_to.clone(), "t224".into());
         assert!(matches!(file(&mut b, again, 2), Filed::Again(ref f) if f.id == "f31"));
@@ -2304,7 +2361,7 @@ mod tests {
         let (f56, f57) = (logo_finding(), nav_finding());
         for (i, r) in menu_and_skip_link_reports().into_iter().enumerate() {
             // From f57's own space, with f56 (its parent's finding) in the book too: f58.
-            let mut b = Book { findings: vec![f56.clone(), f57.clone()], next: 57 };
+            let mut b = Book { findings: vec![f56.clone(), f57.clone()], next: 57, ..Default::default() };
             match file(&mut b, r.clone(), 3) {
                 Filed::New(f) => assert_eq!(f.id, "f58", "report {i}"),
                 Filed::Again(f) => panic!("report {i} filed again as {}", f.id),
@@ -2321,7 +2378,7 @@ mod tests {
         assert_eq!(compare_spots(&f57.report, &menu_and_skip_link_reports()[2]), Spots::Apart);
         // And f57's own reports from f56's space are still new beside f56.
         for r in nav_and_footer_reports() {
-            let mut b = Book { findings: vec![f56.clone()], next: 56 };
+            let mut b = Book { findings: vec![f56.clone()], next: 56, ..Default::default() };
             assert!(matches!(file(&mut b, r, 2), Filed::New(_)));
         }
     }
@@ -2530,7 +2587,7 @@ mod tests {
             .enumerate()
             .map(|(i, (title, what))| Finding { id: format!("f{}", 90 + i), report: rep(title, what, "/w/shop-api", &[]), state: "spun-out".into(), spun_to: format!("bug-{i}"), ..Default::default() })
             .collect();
-        Book { findings, next: 101 }
+        Book { findings, next: 101, ..Default::default() }
     }
 
     #[test]
@@ -2765,6 +2822,57 @@ mod tests {
             published_in(&p0, &mut free, &f.id, &url(&f.id), 10_000).unwrap();
         }
         assert_eq!(free.launched.len(), 4);
+    }
+
+    /// The user pauses the line: nothing opens by itself, nor for a finding
+    /// published now, whatever room there is; First and Drop still order
+    /// it; bug spaces at work go on. Play lets the first in at the next
+    /// look, the caps still holding.
+    #[test]
+    fn a_paused_line_opens_nothing_until_it_plays() {
+        let p = book_file("paused");
+        let filed = four_bugs(&p);
+        let mut w = Fake { limits: Limits { spaces: 2, sessions: 0, bug_sessions: 12, ..Default::default() }, ..Default::default() };
+        published_in(&p, &mut w, "f1", &url("f1"), 10_000).unwrap();
+        assert_eq!(w.launched.len(), 1, "room: it opens");
+        let first = load_from(&p).findings[0].spun_to.clone();
+        assert!(update_at(&p, |b| set_paused(b, true, 11_000)));
+        assert!(!update_at(&p, |b| set_paused(b, true, 11_500)), "paused already");
+        // Room for one more, but paused: the rest wait in line, each finder told why.
+        for f in &filed[1..] {
+            let v = published_in(&p, &mut w, &f.id, &url(&f.id), 12_000).unwrap();
+            assert_eq!(v["queued"], true, "{v}");
+        }
+        assert_eq!(w.launched.len(), 1);
+        assert!(w.told.iter().any(|(a, t)| a == "t32" && t.contains(PAUSED)), "{:?}", w.told);
+        let ids = |p: &Path| line(&load_from(p)).iter().map(|f| f.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&p), ["f2", "f3", "f4"]);
+        // The daemon's look opens nothing, nor does `next`.
+        assert_eq!(open_next_in(&p, &mut w, 60_000).unwrap(), None);
+        // First and Drop still order it.
+        update_at(&p, |b| bump(b, "f4")).unwrap();
+        update_at(&p, |b| drop_from_line(b, "f3", 61_000)).unwrap();
+        assert_eq!(ids(&p), ["f4", "f2"]);
+        // The view says it is paused, and that nothing else holds it.
+        let b = load_from(&p);
+        let room = w.room(&b, 62_000);
+        let v = line_view(&b, &room, &p);
+        assert_eq!((v["paused"].as_bool(), v["paused_at"].as_u64(), v["full"].as_str(), v["room_full"].is_null()), (Some(true), Some(11_000), Some(PAUSED), true));
+        // A bug space at work isn't held by it.
+        assert_eq!(room.hold_for(&first), None);
+        // Play: the first in line opens at the next look...
+        assert!(update_at(&p, |b| set_paused(b, false, 63_000)));
+        assert_eq!(open_next_in(&p, &mut w, 64_000).unwrap().unwrap()["id"], "f4");
+        // ...and the caps still hold: two at work, at most two.
+        assert_eq!(open_next_in(&p, &mut w, 65_000).unwrap(), None);
+        let b = load_from(&p);
+        assert_eq!((b.paused, b.paused_at, ids(&p)), (false, 0, vec!["f2".to_string()]));
+        let v = line_view(&b, &w.room(&b, 66_000), &p);
+        assert_eq!((v["paused"].as_bool(), v["full"].as_str(), v["room_full"].as_str()), (Some(false), Some("2 bug spaces at work, at most 2 at once"), Some("2 bug spaces at work, at most 2 at once")));
+        // A book from before plays; a playing one writes no such key.
+        let old: Book = serde_json::from_str(r#"{"findings": [], "next": 3}"#).unwrap();
+        assert!(!old.paused);
+        assert!(!serde_json::to_string(&old).unwrap().contains("paused"));
     }
 
     #[test]

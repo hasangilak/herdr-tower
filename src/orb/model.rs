@@ -1059,6 +1059,10 @@ pub struct BugLine {
     pub processes: u64,
     /// Why none opens now (None: one may).
     pub full: Option<String>,
+    /// The user paused it: nothing opens by itself until Play.
+    pub paused: bool,
+    /// What holds it besides a pause (the caps, memory, Herdr): None, nothing.
+    pub room_full: Option<String>,
     pub queued: Vec<Waiting>,
     /// What macOS says about memory, and from when on the line waits for it.
     pub memory: LineMemory,
@@ -1127,6 +1131,42 @@ impl Waiting {
 }
 
 impl BugLine {
+    /// The sidebar's line: "3 bugs in line for a space", and whether the
+    /// user paused it.
+    pub fn side(&self) -> String {
+        let n = self.queued.len();
+        let line = format!("{n} bug{} in line for a space", if n == 1 { "" } else { "s" });
+        match (self.paused, n) {
+            (true, 0) => "Bug queue paused".to_string(),
+            (true, _) => format!("{line} · paused"),
+            (false, _) => line,
+        }
+    }
+
+    /// Why the first in line doesn't open now, in words: the user paused it
+    /// (and what still holds it after Play), the room is full (until a bug
+    /// space closes, or something eases), or it opens soon.
+    pub fn why(&self) -> String {
+        let cap = |s: &str| {
+            let mut c = s.chars();
+            c.next().map(|f| f.to_uppercase().chain(c).collect::<String>()).unwrap_or_default()
+        };
+        if self.paused {
+            return match &self.room_full {
+                Some(why) => format!("Paused: no bug space opens by itself until you press Play. After that it still waits: {why}."),
+                None => "Paused: no bug space opens by itself until you press Play. Bug spaces at work go on.".to_string(),
+            };
+        }
+        match &self.full {
+            Some(why) if why.contains("at work") || why.contains("hold their places") || why.contains("sessions live") => {
+                format!("{}. Each opens by itself, first first, when a bug space closes, goes quiet or ready.", cap(why))
+            }
+            // Memory, or Herdr's window: once that eases.
+            Some(why) => format!("{}. Each opens by itself, first first, once that eases.", cap(why)),
+            None => format!("{}: the first opens at the tower’s next look.", self.room()),
+        }
+    }
+
     /// "4 at work, at most 4; 12 Claude processes counted of 12 (8 running)":
     /// how full bug work is.
     pub fn room(&self) -> String {
@@ -1766,6 +1806,28 @@ pub fn receipt_text(what: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Paused, the line says so and what still holds it after Play; else
+    /// why the room is full, or that the first opens soon.
+    #[test]
+    fn the_bug_line_says_why_it_waits() {
+        let full = |why: &str| BugLine { full: Some(why.into()), cap: 2, at_work: 2, ..Default::default() };
+        assert_eq!(full("2 bug spaces at work, at most 2 at once").why(), "2 bug spaces at work, at most 2 at once. Each opens by itself, first first, when a bug space closes, goes quiet or ready.");
+        assert!(full("memory is tight: 9% free").why().ends_with("once that eases."));
+        assert_eq!(BugLine { cap: 2, at_work: 1, ..Default::default() }.why(), "1 at work, at most 2: the first opens at the tower’s next look.");
+        let paused = BugLine { paused: true, full: Some("the bug queue is paused".into()), ..Default::default() };
+        assert_eq!(paused.why(), "Paused: no bug space opens by itself until you press Play. Bug spaces at work go on.");
+        let held = BugLine { room_full: Some("20 sessions live on this Mac, the towers' included, at most 1 before a bug space opens".into()), ..paused };
+        assert_eq!(held.why(), "Paused: no bug space opens by itself until you press Play. After that it still waits: 20 sessions live on this Mac, the towers' included, at most 1 before a bug space opens.");
+        // From the missions' `findings`, as the tower sends it.
+        let v: BugLine = serde_json::from_value(serde_json::json!({ "paused": true, "paused_at": 5, "room_full": null, "full": "the bug queue is paused", "queued": [] })).unwrap();
+        assert!(v.paused && v.room_full.is_none());
+        // The sidebar's line says it too; paused with nothing in line, it still shows.
+        assert_eq!(v.side(), "Bug queue paused");
+        let three = BugLine { queued: vec![Waiting::default(), Waiting::default(), Waiting::default()], ..Default::default() };
+        assert_eq!(three.side(), "3 bugs in line for a space");
+        assert_eq!(BugLine { paused: true, ..three }.side(), "3 bugs in line for a space · paused");
+    }
     use serde_json::json;
 
     #[test]
