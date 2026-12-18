@@ -465,7 +465,11 @@ A table from before, with no `about` or `roles`, reads as it always did.
 
 **Worktrees.** A session the tower opens for a mission (`tower launch`,
 `tower start --space <space>`) works in a git worktree of its repo,
-`<repo>/../.tower-worktrees/<space>/<repo>` on a branch `<space>/<repo>`,
+`<repo>/../.tower-worktrees/<space>/<repo>` on a branch `<space>/<repo>`
+(a space's name over 64 characters gives a short part instead, the words
+of its last part and a hash of the whole: `bug-cache-warmup-3fa29c/<repo>`,
+so a branch stays far under GitHub's 255 bytes; a worktree or branch made
+before that is kept as it is),
 with the repo's untracked `.env*` files copied over and a dev port of its
 own from `[spaces] port_range` ("3000-3050"). Both are said in its first
 instruction, kept on its terminal's labels and shown in its space's view.
@@ -681,7 +685,10 @@ review whose PR's session is gone wait three minutes before they end.
 A bug found off a space's goal and spun out (`tower finding published`)
 opens a space named after the one it was found in (`support › bug-x`),
 placed right after it in Herdr's list, and linked to it: its mission keeps
-`spun_from`, which the missions and its own tower's instructions show.
+`spun_from`, which the missions and its own tower's instructions show. One
+found in a bug space is named after the space the line began in, never the
+whole chain (`support › bug-y`, not `support › bug-x › bug-y`); `spun_from`
+still says the bug space it was found in.
 Herdr has no fork of a space; this is the closest it allows. A finding from
 a muted space isn't said.
 

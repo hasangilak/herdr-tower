@@ -1656,7 +1656,8 @@ worktree with the same `worktrees::add`).
   runs in a git worktree: `<repo>/../.tower-worktrees/<space-slug>/<repo-name>`
   on the branch `<space-slug>/<repo-name>`, made from the repo's HEAD
   (`<space-slug>`: the space's name lower-cased, anything but `a-z 0-9 _`
-  a dash). A worktree or a branch that is there already is used as it is,
+  a dash; past 64 characters, the slug of its last part and a hash of the
+  whole name, as is a repo name that long: a branch GitHub takes). A worktree or a branch that is there already is used as it is,
   so a second session for the same repo in the same space shares the
   worktree. `--cwd` inside the repo starts the session in the same folder
   inside the worktree. `.tower-worktrees/` ignores itself (its own

@@ -348,10 +348,11 @@ pub fn reviewer_name(space: &str, repo: &str, number: u64, taken: &[String]) -> 
 }
 
 /// Where a reviewer's checkout of a PR's head goes, beside the space's own
-/// worktrees: `<repo>/../.tower-worktrees/<space>/review-<repo>-<n>`.
+/// worktrees: `<repo>/../.tower-worktrees/<space>/review-<repo>-<n>` (the
+/// space's folder as `worktrees::folder` has it: short for a long name).
 pub fn checkout_place(repo_dir: &Path, space: &str, number: u64) -> PathBuf {
     let name = repo_dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "repo".into());
-    repo_dir.parent().unwrap_or(repo_dir).join(crate::worktrees::DIR).join(crate::worktrees::slug(space)).join(format!("review-{}-{number}", crate::worktrees::slug(&name)))
+    repo_dir.parent().unwrap_or(repo_dir).join(crate::worktrees::DIR).join(crate::worktrees::folder(space)).join(format!("review-{}-{number}", crate::worktrees::slug(&name)))
 }
 
 /// What the reviewer may and may not do in its checkout, as Claude Code

@@ -1324,9 +1324,9 @@ fn named(space: &str) -> Result<String> {
 /// sessions (`list`) say they were given in its own folder.
 fn places_of(name: &str, mission: &Mission, list: &[Target]) -> Vec<Place> {
     let mut places = mission.worktrees.clone();
-    let folder = worktrees::slug(name);
+    let folders = worktrees::folders(name);
     for p in list.iter().filter_map(|t| t.given.as_ref()) {
-        let own = std::path::Path::new(&p.path).parent().and_then(|d| d.file_name()).is_some_and(|d| d.to_string_lossy() == folder.as_str());
+        let own = std::path::Path::new(&p.path).parent().and_then(|d| d.file_name()).is_some_and(|d| folders.iter().any(|f| d.to_string_lossy() == f.as_str()));
         if own && !places.iter().any(|w| w.path == p.path) {
             places.push(p.clone());
         }
