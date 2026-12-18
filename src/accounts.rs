@@ -449,6 +449,14 @@ pub fn with_advisor(mut flags: Vec<String>, advisor: Option<&str>) -> Vec<String
 /// What turns a session's task list on (`Start::todo_tools`).
 pub const TODO_TOOLS: &str = "CLAUDE_CODE_ENABLE_TODO_TOOLS=1";
 
+/// What lets a conversation go on in place on another account than the one
+/// it started on. Without it Claude Code stops such a resume at "This
+/// session belongs to another account" (exit, change login, or copy it to
+/// this account and go on), and only a copy goes on, under a new session
+/// id. The tower moves sessions between the user's own accounts on purpose
+/// (`failover`, `reopen`), so every resume it types carries it.
+pub const NO_ACCOUNT_DIALOG: &str = "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1";
+
 /// The program a command line runs, past an `env VAR=value …` before it:
 /// `env CLAUDE_CODE_ENABLE_TODO_TOOLS=1 claude …` runs `claude`. Past the
 /// login shell it is started in, too (`in_login_shell`, or Herdr's own for

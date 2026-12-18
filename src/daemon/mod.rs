@@ -530,7 +530,8 @@ impl Daemon {
     /// and its decisions are `to`'s, and none of them ends for `from`
     /// having gone. Not while `from` still runs (two terminals on one
     /// conversation: which one is it is not known, so nothing moves).
-    fn carry_over(&self, from: &str, to: &str, t: Option<&serde_json::Value>) {
+    /// `origin`: the conversation `to`'s is a copy of, if it is one (`AgentEvent::forked_from`).
+    fn carry_over(&self, from: &str, to: &str, t: Option<&serde_json::Value>, origin: &str) {
         if from == to || crate::hc::get(from).is_some_and(|f| f["state"] == "live") {
             return;
         }
@@ -539,7 +540,7 @@ impl Daemon {
         let prs = self.prs.carry_over(from, to, &name, space.as_deref());
         let reviews = self.reviews.carry_over(from, to, t.and_then(crate::hc::created_ms));
         self.decisions.carry_over(from, to, space.as_deref());
-        sessions::registry().moved(from, to);
+        sessions::registry().moved(from, to, origin);
         eprintln!(
             "[sessions] {to} goes on with {from}'s conversation: {} PR(s) and {} review(s) are its now{}",
             prs.len(),
@@ -1190,11 +1191,18 @@ impl Daemon {
                 if event.event == "stop-failed" && crate::failover::limit_of(&event.error, &event.text, crate::history::now_ms()).is_some() {
                     event.event = "limited".into();
                 }
+                // A copy of a conversation (Claude Code's "copy to this account and continue"): which one, by its transcript.
+                if event.event == "start" && event.forked_from.is_empty() {
+                    event.forked_from = sessions::copy_of(&event.transcript).unwrap_or_default();
+                    if !event.forked_from.is_empty() {
+                        eprintln!("[sessions] {}: {} goes on as a copy of {}", event.terminal, event.session_id, event.forked_from);
+                    }
+                }
                 // The same conversation resumed in another terminal: where it was before.
                 let before = sessions::registry().predecessor(&event);
                 let change = sessions::registry().apply(&event);
                 if let Some(from) = before {
-                    self.carry_over(&from, &event.terminal, terminal.as_ref());
+                    self.carry_over(&from, &event.terminal, terminal.as_ref(), &event.forked_from);
                 }
                 if let sessions::Change::Limited(text) = &change {
                     let hit = failover::Hit {
