@@ -641,8 +641,10 @@ impl Failover {
                     ..Default::default()
                 });
                 // Claude Code goes on by itself at the reset: a note of the tower's would be a second turn.
-                let itself = hc::status(&t) == crate::hc::SessionStatus::Working
-                    || (w.limit.resets_ms.is_some_and(|r| now >= r) && failover::continues_itself(&self.hands.screen(&w.address)));
+                // A tower's note is the user's own request, which its own continue may not answer: it goes in.
+                let itself = w.tower.is_none()
+                    && (hc::status(&t) == crate::hc::SessionStatus::Working
+                        || (w.limit.resets_ms.is_some_and(|r| now >= r) && failover::continues_itself(&self.hands.screen(&w.address))));
                 if itself {
                     eprintln!("[failover] {} ({}) goes on by itself at the reset: nothing sent", w.address, w.name);
                 }
@@ -1595,9 +1597,13 @@ mod tests {
         let waits = format!("{limit}\n     Continuing automatically 3pm{foot}");
         let wont = format!("{limit}\n     Automatic continue was turned off · this task will not resume on its own{foot}");
         // At the reset, as the session's screen and status are then: the calls made.
-        let at_reset = |screen: &str, state: &str| -> Vec<String> {
+        let at_reset = |screen: &str, state: &str, tower: Option<&str>| -> Vec<String> {
             let (f, _, decisions, dir) = setup(Fake { t: Mutex::new(session("t5", "fix-login")), accounts: vec![acc("default")], now, ..Default::default() });
-            assert_eq!(f.limited(hit("t5"))["waiting"], true);
+            let mut h = hit("t5");
+            if let Some(prompt) = tower {
+                (h.tower, h.prompt) = (Some("tower-sandbox".into()), prompt.into());
+            }
+            assert_eq!(f.limited(h)["waiting"], true);
             let resets = lock(&f.book).waiting[0].limit.resets_ms.expect("the reset is read");
             let mut t = session("t5", "fix-login");
             t["status"]["state"] = state.into();
@@ -1612,16 +1618,20 @@ mod tests {
         let noted = |calls: &[String]| calls.iter().any(|c| c.starts_with("note t5 The Claude account default has usage again after its 5-hour limit. Carry on"));
         let told = |calls: &[String]| calls.iter().any(|c| c == "tell back fix-login goes on: the default account has usage again.");
         // Claude Code says it goes on at the reset: the tower sends nothing.
-        let calls = at_reset(&waits, "idle");
+        let calls = at_reset(&waits, "idle", None);
         assert!(!calls.iter().any(|c| c.starts_with("note t5")) && told(&calls), "{calls:?}");
         // It went on already, and works: nothing either.
-        let calls = at_reset("", "working");
+        let calls = at_reset("", "working", None);
         assert!(!calls.iter().any(|c| c.starts_with("note t5")) && told(&calls), "{calls:?}");
         // Turned off, or a screen that says nothing of it: the tower's note, as before.
         for screen in [wont.as_str(), limit, ""] {
-            let calls = at_reset(screen, "idle");
+            let calls = at_reset(screen, "idle", None);
             assert!(noted(&calls) && told(&calls), "{screen}: {calls:?}");
         }
+        // A tower waiting: its note is the user's own request, which Claude Code's continue
+        // may not answer, so it goes in whatever its screen says.
+        let calls = at_reset(&waits, "idle", Some("[voice] how is the sandbox doing?"));
+        assert!(calls.iter().any(|c| c == "tower tower-sandbox t5 [voice] how is the sandbox doing?"), "{calls:?}");
         // Back before the reset (`tower failover clear` after a limit reset): Claude Code still
         // waits for 3pm, so the tower's note goes in, whatever its screen says.
         let (f, fake, _, dir) =

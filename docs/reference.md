@@ -1012,10 +1012,13 @@ isn't one.
   at usage limit" in its /config, on unless turned off). Once the reset
   has come, a session whose screen says so ("Continuing automatically
   3pm", "continuing now"), or that already works, is told nothing: a note
-  of the tower's would be a second turn. One whose screen says it won't
-  ("this task will not resume on its own") gets the tower's note as
-  before. An account back before its reset (below) has Claude Code still
-  waiting for that time, so its sessions get the tower's note.
+  of the tower's would be a second turn. The latest such line on its
+  screen decides: one that says it won't ("this task will not resume on
+  its own", "Automatic continue cancelled", "your login changed or
+  ended"), or a screen that says nothing of it, gets the tower's note as
+  before. A tower waiting gets its note (the user's own request) whatever
+  its screen says. An account back before its reset (below) has Claude
+  Code still waiting for that time, so its sessions get the tower's note.
 - **Back before its reset: a limit reset.** Claude Code's limit resets
   (5-hour, weekly, a model's, full) refill an account's usage and keep its
   reset day, so the reset time says nothing of one, and cca keeps the
