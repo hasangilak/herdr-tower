@@ -1131,15 +1131,15 @@ impl Waiting {
 }
 
 impl BugLine {
-    /// The sidebar's line: "3 bugs in line for a space", and whether the
-    /// user paused it.
+    /// The sidebar's line: "3 bugs in line for a space"; paused, shorter,
+    /// so a narrow sidebar still shows that it is ("3 bugs in line · paused").
     pub fn side(&self) -> String {
         let n = self.queued.len();
-        let line = format!("{n} bug{} in line for a space", if n == 1 { "" } else { "s" });
+        let bugs = format!("{n} bug{}", if n == 1 { "" } else { "s" });
         match (self.paused, n) {
             (true, 0) => "Bug queue paused".to_string(),
-            (true, _) => format!("{line} · paused"),
-            (false, _) => line,
+            (true, _) => format!("{bugs} in line · paused"),
+            (false, _) => format!("{bugs} in line for a space"),
         }
     }
 
@@ -1826,7 +1826,7 @@ mod tests {
         assert_eq!(v.side(), "Bug queue paused");
         let three = BugLine { queued: vec![Waiting::default(), Waiting::default(), Waiting::default()], ..Default::default() };
         assert_eq!(three.side(), "3 bugs in line for a space");
-        assert_eq!(BugLine { paused: true, ..three }.side(), "3 bugs in line for a space · paused");
+        assert_eq!(BugLine { paused: true, ..three }.side(), "3 bugs in line · paused");
     }
     use serde_json::json;
 
