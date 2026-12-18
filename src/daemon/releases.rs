@@ -25,7 +25,8 @@
 //!     says deploy and whose file deploys dev, `deploys::workflow_deploys`;
 //!     the list of them kept an hour), started by a push, by hand
 //!     (`workflow_dispatch`), on a schedule or by another workflow (a label's).
-//!     A `pull_request` run is a PR's check, never dev's deploy.
+//!     A `pull_request` run is a PR's check, never dev's deploy; nor a run
+//!     whose job that says deploy was skipped or failed (`deploy_ran`).
 //!
 //! What can't change (a commit in another's history, a merged PR's merge
 //! commit) is kept in `releases-cache.json` in the state folder, so a
@@ -78,6 +79,8 @@ pub struct Github {
     tips: Mutex<HashMap<(String, String), Vec<String>>>,
     /// repo: when its deploy workflows were looked for, and them (id, name).
     flows: Mutex<HashMap<String, (u64, Vec<(u64, String)>)>>,
+    /// (repo, run): its deploy ran (`deploy_ran`), once its jobs were read.
+    ran: Mutex<HashMap<(String, u64), bool>>,
     /// Something new to write.
     dirty: Mutex<bool>,
 }
@@ -107,14 +110,29 @@ fn says_deploy(name: &str, path: &str) -> bool {
     format!("{name} {file}").to_lowercase().contains("deploy")
 }
 
-/// The newest successful run of a deploy workflow (`name`) on `dev`, from
-/// `actions/workflows/<id>/runs`: whatever started it, but a `pull_request`
-/// run, which checks a PR whose head is dev and deploys nothing. When it
-/// finished: its last update.
-pub fn dev_run(runs: &Value, dev: &str, name: &str) -> Option<Deployed> {
-    let r = runs["workflow_runs"].as_array()?.iter().find(|r| {
-        r["head_branch"].as_str() == Some(dev) && r["status"] == "completed" && r["conclusion"] == "success" && !r["event"].as_str().unwrap_or("").starts_with("pull_request")
-    })?;
+/// The successful runs of a deploy workflow on `dev` that may be its
+/// deploy, newest first, from `actions/workflows/<id>/runs`: whatever started
+/// them, but a `pull_request` run, which checks a PR whose head is dev and
+/// deploys nothing.
+pub fn dev_runs<'a>(runs: &'a Value, dev: &str) -> Vec<&'a Value> {
+    runs["workflow_runs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| r["head_branch"].as_str() == Some(dev) && r["status"] == "completed" && r["conclusion"] == "success" && !r["event"].as_str().unwrap_or("").starts_with("pull_request"))
+        .filter(|r| r["head_sha"].as_str().is_some_and(|s| !s.is_empty()))
+        .collect()
+}
+
+/// Its deploy ran, by its jobs (`actions/runs/<id>/jobs`): none that says
+/// deploy was skipped or failed. A workflow that tests on every push and
+/// deploys only from one branch succeeds with its deploy job skipped.
+pub fn deploy_ran(jobs: &Value) -> bool {
+    jobs["jobs"].as_array().is_some_and(|js| js.iter().filter(|j| j["name"].as_str().unwrap_or("").to_lowercase().contains("deploy")).all(|j| j["conclusion"] == "success"))
+}
+
+/// Dev's deploy by a run of the workflow `name`. When it finished: its last update.
+fn deploy_by(r: &Value, dev: &str, name: &str) -> Option<Deployed> {
     Some(Deployed {
         sha: r["head_sha"].as_str().filter(|s| !s.is_empty())?.to_string(),
         at_ms: r["updated_at"].as_str().and_then(releases::ms_of_iso).unwrap_or(0),
@@ -138,6 +156,7 @@ impl Github {
             merges: Mutex::new(cache.merges.into_iter().map(|(r, n, c, at)| ((r, n), (c, at))).collect()),
             tips: Mutex::new(HashMap::new()),
             flows: Mutex::new(HashMap::new()),
+            ran: Mutex::new(HashMap::new()),
             dirty: Mutex::new(false),
         }
     }
@@ -251,15 +270,29 @@ impl Github {
         v["commit"]["sha"].as_str().filter(|s| !s.is_empty()).map(String::from)
     }
 
-    /// The newest successful run on `dev` of the repo's deploy workflows (`dev_run`).
+    /// The newest successful run on `dev` of the repo's deploy workflows
+    /// (`dev_runs`) whose deploy ran (`ran`).
     fn deploy_run(&self, repo: &str, dev: &str) -> Option<Deployed> {
         self.deploy_flows(repo, dev)
             .iter()
             .filter_map(|(id, name)| {
                 let runs = gh_json(&self.gh, &["api", &format!("repos/{repo}/actions/workflows/{id}/runs?branch={dev}&status=success&per_page=10&exclude_pull_requests=true")])?;
-                dev_run(&runs, dev, name)
+                dev_runs(&runs, dev).into_iter().take(3).find(|r| r["id"].as_u64().is_some_and(|run| self.ran(repo, run))).and_then(|r| deploy_by(r, dev, name))
             })
             .max_by_key(|d| d.at_ms)
+    }
+
+    /// A run's deploy ran (`deploy_ran`), its jobs read once. Not when they
+    /// can't be read: asked again at the next refresh.
+    fn ran(&self, repo: &str, run: u64) -> bool {
+        let k = (repo.to_string(), run);
+        if let Some(b) = lock(&self.ran).get(&k) {
+            return *b;
+        }
+        let Some(jobs) = gh_json(&self.gh, &["api", &format!("repos/{repo}/actions/runs/{run}/jobs?per_page=100")]) else { return false };
+        let b = deploy_ran(&jobs);
+        lock(&self.ran).insert(k, b);
+        b
     }
 
     /// The repo's active workflows that deploy dev (`deploys_dev`, each file
@@ -640,18 +673,23 @@ echo "fake gh: $*" >&2; exit 1
         answer(&gh, &format!("{api}/actions/workflows?per_page=100"), serde_json::json!({ "workflows": [
             { "id": 11, "name": "Deploy dev", "path": ".github/workflows/ship.yml", "state": "active" },
             { "id": 12, "name": "Smoke", "path": ".github/workflows/smoke.yml", "state": "active" },
-            { "id": 13, "name": "Deploy dev on label", "path": ".github/workflows/label.yml", "state": "active" },
+            { "id": 13, "name": "Deploy when tagged", "path": ".github/workflows/tagged.yml", "state": "active" },
             { "id": 14, "name": "Deploy prod", "path": ".github/workflows/prod.yml", "state": "active" },
             { "id": 15, "name": "Deploy old", "path": ".github/workflows/old.yml", "state": "disabled_manually" },
         ] }));
         let file = |name: &str| format!("{api}/contents/.github/workflows/{name}?ref=dev");
         answer(&gh, &file("ship.yml"), "on:\n  push:\n    branches: [main]\n  workflow_dispatch:\njobs:\n  deploy:\n    if: github.ref == 'refs/heads/dev'\n    steps:\n      - run: ./deploy.sh\n");
         answer(&gh, &file("smoke.yml"), "on:\n  schedule:\njobs:\n  smoke:\n    steps:\n      - run: ./check.sh the deployed dev stack\n");
-        answer(&gh, &file("label.yml"), "on:\n  pull_request:\n    types: [labeled]\n    branches: [dev]\njobs:\n  start:\n    steps:\n      - run: gh workflow run ship.yml --ref dev\n");
+        answer(&gh, &file("tagged.yml"), "on:\n  pull_request:\n    types: [labeled]\n    branches: [dev]\njobs:\n  start:\n    steps:\n      - run: gh workflow run ship.yml --ref dev\n");
         answer(&gh, &file("prod.yml"), "on:\n  workflow_dispatch:\n    inputs:\n      stage:\n        default: prod\njobs:\n  deploy:\n    steps:\n      - run: ./deploy.sh $STAGE\n");
         let runs = |id: u64| format!("{api}/actions/workflows/{id}/runs?branch=dev&status=success&per_page=10&exclude_pull_requests=true");
-        // Newest first: a check of a PR whose head is dev (no deploy), the deploy started by hand, one by a push.
-        answer(&gh, &runs(11), serde_json::json!({ "workflow_runs": [run(105, "pull_request", "dev", &m3, &iso(45)), run(104, "workflow_dispatch", "dev", &m2, &iso(30)), run(103, "push", "dev", &m1, &iso(15))] }));
+        // Newest first: a push whose deploy job was skipped, a check of a PR whose head is dev (no deploy),
+        // the deploy started by hand, one by a push.
+        answer(&gh, &runs(11), serde_json::json!({ "workflow_runs": [run(106, "push", "dev", &m3, &iso(46)), run(105, "pull_request", "dev", &m3, &iso(45)), run(104, "workflow_dispatch", "dev", &m2, &iso(30)), run(103, "push", "dev", &m1, &iso(15))] }));
+        let jobs = |run: u64, list: Value| answer(&gh, &format!("{api}/actions/runs/{run}/jobs?per_page=100"), serde_json::json!({ "jobs": list }));
+        jobs(106, serde_json::json!([{ "name": "test", "conclusion": "success" }, { "name": "deploy", "conclusion": "skipped" }]));
+        jobs(104, serde_json::json!([{ "name": "test", "conclusion": "success" }, { "name": "deploy", "conclusion": "success" }]));
+        jobs(103, serde_json::json!([{ "name": "deploy", "conclusion": "success" }]));
         // What would count #3 wrongly: a smoke on dev, a label's run, a deploy to prod.
         answer(&gh, &runs(12), serde_json::json!({ "workflow_runs": [run(205, "schedule", "dev", &m3, &iso(46))] }));
         answer(&gh, &runs(13), serde_json::json!({ "workflow_runs": [run(305, "pull_request", "dev", &m3, &iso(47))] }));
@@ -707,17 +745,24 @@ echo "fake gh: $*" >&2; exit 1
     fn a_dev_deploy_is_a_successful_run_on_dev_never_a_prs_check_and_never_a_workflow_that_does_not_deploy_dev() {
         let runs = |event: &str, branch: &str, conclusion: &str| serde_json::json!({ "workflow_runs": [{ "id": 7, "event": event, "head_branch": branch, "head_sha": "abc", "status": "completed", "conclusion": conclusion, "updated_at": iso(5) }] });
         for event in ["push", "workflow_dispatch", "schedule", "workflow_run", "repository_dispatch"] {
-            assert_eq!(dev_run(&runs(event, "dev", "success"), "dev", "Ship").map(|d| d.sha), Some("abc".into()), "{event}");
+            assert_eq!(dev_runs(&runs(event, "dev", "success"), "dev").len(), 1, "{event}");
         }
         for (event, branch, conclusion) in [("pull_request", "dev", "success"), ("pull_request_target", "dev", "success"), ("push", "main", "success"), ("push", "dev", "failure"), ("workflow_dispatch", "dev", "cancelled")] {
-            assert_eq!(dev_run(&runs(event, branch, conclusion), "dev", "Ship"), None, "{event} on {branch}, {conclusion}");
+            assert!(dev_runs(&runs(event, branch, conclusion), "dev").is_empty(), "{event} on {branch}, {conclusion}");
         }
         let running = serde_json::json!({ "workflow_runs": [{ "event": "push", "head_branch": "dev", "head_sha": "abc", "status": "in_progress", "conclusion": null }] });
-        assert_eq!(dev_run(&running, "dev", "Ship"), None);
+        assert!(dev_runs(&running, "dev").is_empty());
+        // Its deploy ran: no job that says deploy was skipped or failed; a deploy job named otherwise is not asked.
+        let jobs = |list: Value| serde_json::json!({ "jobs": list });
+        assert!(deploy_ran(&jobs(serde_json::json!([{ "name": "deploy", "conclusion": "success" }]))));
+        assert!(deploy_ran(&jobs(serde_json::json!([{ "name": "Build and push images", "conclusion": "success" }]))));
+        assert!(!deploy_ran(&jobs(serde_json::json!([{ "name": "test", "conclusion": "success" }, { "name": "Deploy to dev", "conclusion": "skipped" }]))));
+        assert!(!deploy_ran(&jobs(serde_json::json!([{ "name": "deploy", "conclusion": "failure" }]))));
+        assert!(!deploy_ran(&serde_json::json!({ "message": "Not Found" })), "jobs that can't be read");
         let ships = "on:\n  workflow_dispatch:\njobs:\n  deploy:\n    steps:\n      - run: ./deploy.sh dev\n";
         assert!(deploys_dev("Ship to dev", ".github/workflows/deploy.yml", ships), "its file is named deploy");
-        assert!(deploys_dev("Deploy functions", ".github/workflows/push-images.yml", ships), "its name says deploy");
-        assert!(!deploys_dev("Nightly", ".github/workflows/nightly.yml", ships), "a smoke or a test that talks of deploys is none");
+        assert!(deploys_dev("Deploy images", ".github/workflows/push-images.yml", ships), "its name says deploy");
+        assert!(!deploys_dev("Overnight checks", ".github/workflows/overnight.yml", ships), "a smoke or a test that talks of deploys is none");
         assert!(!deploys_dev("Deploy", ".github/workflows/deploy.yml", "on:\n  workflow_dispatch:\n    inputs:\n      stage:\n        default: production\njobs:\n  deploy:\n    steps:\n      - run: ./deploy.sh\n"), "production when no input is given");
         assert!(!deploys_dev("Deploy", ".github/workflows/deploy.yml", "on:\n  push:\n    branches: [main]\njobs:\n  deploy:\n    steps:\n      - run: ./deploy.sh\n"), "main only");
     }

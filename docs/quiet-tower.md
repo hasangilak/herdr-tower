@@ -2086,8 +2086,9 @@ worked out from GitHub and git, never from what sessions say:
     deploy label's, the nightly's). A deploy workflow's name or file says
     deploy, and its file deploys dev, not only prod (the rule the tower's
     own deploy yes reads); the list is looked for once an hour. A
-    `pull_request` run is a PR's check, never dev's deploy. When it finished
-    is the run's last update.
+    `pull_request` run is a PR's check, never dev's deploy, and a run whose
+    job that says deploy was skipped or failed deployed nothing (its jobs
+    read once per run). When it finished is the run's last update.
 - **Its releases**: the repo's release PRs, from a dev branch into a prod
   one (`gh pr list`, and the release PRs the tower tracks), what of the
   space each carried and when it landed. A change is on prod since the first
