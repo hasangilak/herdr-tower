@@ -1250,11 +1250,13 @@ pub fn merge_ask(request: &str, message: &str, repo: &str, number: u64) -> bool 
 
 /// What a wait asks is the user's merge and nothing else: one of its parts
 /// asks the merge in so many words (`MERGE_ASKS`), and every other part is
-/// a plain statement or what the session does itself after it ("I'll
-/// check the deploy"). Not a question, not a merge said with "don't",
-/// "not" or "without", nothing more beside it ("… and the deploy label",
-/// "reply yes", "test the login", "confirm …"), nothing it only mentions
-/// ("the merge I did", "before merging").
+/// a plain statement ("#41 is green", "the release, PR #41, …") or what
+/// the session does itself after it ("I'll check the deploy"). Not a
+/// question, not an offer ("if you want, I'll open …"), not a merge said
+/// with "don't", "not" or "without", nothing more beside it ("… and the
+/// deploy label", "reply yes", "test the login", "confirm …", "reviewing
+/// and merging …"), nothing it only mentions ("the merge I did", "before
+/// merging").
 fn merge_request(request: &str) -> bool {
     // Said in so many words: the user's merge asked.
     const MERGE_ASKS: &[&str] = &[
@@ -1267,22 +1269,35 @@ fn merge_request(request: &str) -> bool {
         "pr", "prs", "release", "once", "when", "whenever", "after", "afterwards", "before", "if", "as", "now", "here", "there", "nothing", "everything", "all", "both", "my", "our", "waiting",
         "ready", "over", "up", "until", "while", "since", "because", "only", "still", "they", "there's", "here's", "every", "each", "ci", "checks", "either", "which", "who", "no",
     ];
+    // A part that starts with one of these asks the user to do something.
+    const TASK_VERBS: &[&str] = &[
+        "test", "check", "approve", "add", "put", "label", "review", "rebase", "run", "start", "open", "close", "sign", "log", "read", "look", "confirm", "reply", "paste", "decide", "answer", "tell",
+        "say", "click", "press", "deploy", "release", "install", "restart", "update", "set", "create", "delete", "remove", "push", "pull", "try", "verify", "accept", "choose", "pick", "send", "upload",
+        "share", "give", "let", "write", "move", "copy", "fix", "ask", "bump", "publish", "tag", "rerun", "enable", "disable", "turn", "switch", "rotate", "grant", "revoke", "invite", "pay", "call",
+        "email", "ping", "wait", "go", "make", "keep", "use", "do",
+    ];
+    // "-ing" words that are no task for the user.
+    const NOT_A_TASK: &[&str] = &["waiting", "pending", "nothing", "everything", "something", "anything", "being", "going", "according", "including", "during", "remaining", "outstanding", "following", "carrying", "missing"];
+    // A part with one of these states something.
+    const STATES: &[&str] = &[" is ", " are ", " was ", " were ", " has ", " have ", " had ", " stays ", " sits ", " waits ", " remains ", " needs ", " goes ", " lands ", " carries "];
     // Words that say the merge is not asked (or is held off).
-    const NOT: &[&str] = &["don't", "dont", "not", "never", "won't", "wont", "aren't", "isn't", "haven't", "shouldn't", "can't", "cannot", "without", "hold"];
+    const NOT: &[&str] = &["don't", "dont", "not", "never", "won't", "wont", "aren't", "isn't", "haven't", "hasn't", "shouldn't", "can't", "cannot", "without", "hold"];
     // More for the user to do beside the merge.
-    const TASKS: &[&str] = &[" confirm ", " approve ", " label ", " reply ", " paste ", " decide ", " look at ", " read ", " test ", " sign in ", " log in ", " go ahead ", " go-ahead ", " your yes ", " answer ", " try "];
+    const TASKS: &[&str] = &[" confirm ", " approve ", " label ", " reply ", " paste ", " decide ", " look at ", " read ", " test ", " sign in ", " log in ", " go ahead ", " go-ahead ", " your yes ", " answer ", " try ", " give the word "];
+    // An offer of something else, the merge only after it.
+    const OFFERS: &[&str] = &[" if you want ", " if you like ", " say so ", " say the word ", " when you want ", " whenever you want ", " do you want ", " want me to ", " shall i ", " should i ", " may i "];
     let words = |t: &str| {
         let w: String = t.to_lowercase().replace('\u{2019}', "'").chars().map(|c| if c.is_alphanumeric() || c == '#' || c == '\'' { c } else { ' ' }).collect();
         format!(" {} ", w.split_whitespace().collect::<Vec<_>>().join(" "))
     };
     let mut asked = false;
     for sentence in request.split_inclusive(['.', '?', '!', ';', '\n']).map(str::trim).filter(|s| !s.is_empty()) {
-        if sentence.ends_with('?') {
+        if sentence.ends_with('?') || OFFERS.iter().any(|o| words(sentence).contains(o)) {
             return false;
         }
         for part in sentence.split([',', ':', '(', ')']).flat_map(|p| p.split(" then ")) {
             let w = words(part);
-            let w = ["so", "and", "but", "also", "just", "then"].iter().fold(w, |w, lead| w.strip_prefix(&format!(" {lead} ")).map(|r| format!(" {r}")).unwrap_or(w));
+            let w = ["so", "and", "but", "also", "just", "then", "or"].iter().fold(w, |w, lead| w.strip_prefix(&format!(" {lead} ")).map(|r| format!(" {r}")).unwrap_or(w));
             let Some(first) = w.split_whitespace().next() else { continue };
             let own = ["i", "i'll", "i'm", "i've", "i'd", "we", "we'll", "afterwards", "after"].contains(&first);
             if NOT.iter().any(|n| w.contains(&format!(" {n} "))) && says_merge(&w) {
@@ -1291,20 +1306,29 @@ fn merge_request(request: &str) -> bool {
             if !own && (TASKS.iter().any(|t| w.contains(t)) || w.split(" you to ").skip(1).any(|r| !r.starts_with("merge "))) {
                 return false;
             }
-            let start_ok = STARTS.contains(&first) || first.starts_with('#') || first.chars().next().is_some_and(|c| c.is_ascii_digit());
+            // A plain start, or a statement (a fragment beside it: "#41's fix", "trunk into stable") that is no task.
+            let task = TASK_VERBS.contains(&first) || (first.ends_with("ing") && first != "merging" && !NOT_A_TASK.contains(&first));
+            let plain = STARTS.contains(&first)
+                || first.starts_with('#')
+                || first.chars().next().is_some_and(|c| c.is_ascii_digit())
+                || (!task && (STATES.iter().any(|v| w.contains(v)) || w.split_whitespace().count() <= 4));
             match MERGE_ASKS.iter().filter_map(|m| w.find(m).map(|i| i + m.len())).min() {
                 Some(after) => {
-                    if !(start_ok || first == "merge" || first == "merging" || w.starts_with(" please merge ")) {
+                    if !(plain || first == "merge" || first == "merging" || w.starts_with(" please merge ")) {
                         return false;
                     }
-                    // "… your merge and the release tag": more beside it, unless the session's own ("and I deploy it").
+                    // "… when you merge a PR labelled deploy": any PR, a fact about merges, no ask.
                     let rest = &w[after.saturating_sub(1)..];
+                    if [" a ", " an ", " any ", " anything ", " the next ", " one of "].iter().any(|g| rest.starts_with(g)) {
+                        return false;
+                    }
+                    // "… your merge and the deploy label": more beside it, unless the session's own ("and I deploy it").
                     if rest.split(" and ").skip(1).any(|r| !["i ", "i'll ", "we ", "we'll ", "then "].iter().any(|o| r.starts_with(o))) {
                         return false;
                     }
                     asked = true;
                 }
-                None if start_ok => {}
+                None if plain => {}
                 None => return false,
             }
         }
@@ -4233,7 +4257,7 @@ mod tests {
     #[test]
     fn a_wait_is_a_merge_ask_only_when_it_asks_the_merge_and_nothing_else() {
         for merge in [
-            "This one is ready for you to merge into the trunk.",
+            "This one is good to go for you to merge.",
             "#41 got a thumbs-up from its reviewer and sits waiting for your merge.",
             "Once you merge, I'll compare the totals on the sandbox and write them up.",
             "Merging is yours. When you merge it, the sandbox rebuild kicks in; no schema change rides along.",
@@ -4242,6 +4266,10 @@ mod tests {
             "Please merge #41 when you're ready.",
             "Nothing holds it up: the lint run is clean, the reviewer signed off, so it's ready for you to merge.",
             "It still needs two things: a second look from the reviewer, which has started, and your merge.",
+                    "Our cart patch, #41, still sits there for you to merge it.",
+            "Shop release #41 (trunk into stable, carrying #12) is waiting for your merge.",
+            "#41 (two currencies) stays open for you to merge; its currency check follows once the build is out.",
+            "Cart: I'll recount the basket after you merge, and I keep polling meanwhile.",
         ] {
             assert!(merge_request(merge), "a merge ask: {merge}");
         }
@@ -4259,12 +4287,20 @@ mod tests {
             "If you like, I can run the read-merge-write once you paste the key.",
             "Test the login on staging and merge #41.",
             "Rebase onto dev and merge #41.",
+            "Rebase onto dev, then merge #41.",
             "Still waiting on you: testing the login, then merging #41.",
             "Merge #41, and which colour should the new button be?",
             "Open a new thread for it. When you're set, tell me and I'll merge it.",
             "When the fixes should reach the sandbox, put the tag on the next PR you merge.",
             "This is an emergency: approve the hotfix deploy.",
             "#41 has a merge conflict with dev; which side wins?",
+            "Checking over and merging #41 is your job.",
+            "If you like, I can cut a release branch for you to merge.",
+            "Bump the version and merge #41.",
+            "Merging it, and putting the build on the tablet, is yours.",
+            "The wiki pages sit until you merge #41 and give the word.",
+            "You can merge now, or wait for the January run.",
+            "Our image rebuilds whenever you merge a branch with the ship tag, or by hand.",
         ] {
             assert!(!merge_request(other), "not only the merge: {other}");
         }

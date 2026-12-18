@@ -1909,10 +1909,12 @@ Review { "key": "owner/repo#12", "repo", "number", "url", "title", "base", "head
   and nothing else, and that PR's alone (`decisions::merge_request`): the
   merge asked in so many words ("waiting for your merge", "once you
   merge, I'll …", "merging #41 into dev, then I …"), every other part a
-  plain statement or the session's own next step; no question, no
-  "don't"/"not"/"without", nothing more beside it ("… and the deploy
-  label", "reply yes", "confirm …"), nothing it only mentions ("the merge
-  I did", "before merging"); the PR named in what it asks, else the one
+  plain statement or the session's own next step; no question, no offer
+  ("if you want, I'll open …"), no "don't"/"not"/"without", nothing more
+  beside it ("… and the deploy label", "reply yes", "confirm …", "rebase
+  onto dev, then merge"), no merge of any PR ("when you merge a PR
+  labelled …"), nothing it only mentions ("the merge I did", "before
+  merging"); the PR named in what it asks, else the one
   its message names first where it speaks of the merge, else the only one
   it names. When unsure, it is shown: a merge ask shown is a bother, one
   hidden is lost. A wait that asks more than the merge, a
