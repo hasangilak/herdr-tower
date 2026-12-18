@@ -104,15 +104,17 @@ pub fn planner_tab_name(planned: &str) -> String {
 }
 
 /// A space of Herdr's (its `name`, and the names of the terminals in it)
-/// that is the planner's own: it holds the planner, and nothing else or is
-/// called as the planner's tab (`planner_tab_name`). The tower's, never a
-/// space of the user's work: `crate::spaces` leaves it out of the spaces it
-/// lists and places sessions in. A space planned that has the planner's tab
-/// (the planner in a space that was there) is the user's still.
+/// that is the planner's own: called as the planner's tab
+/// (`planner_tab_name`: `space.new --name` made it so, and Herdr keeps a
+/// name given) and holding the planner. The tower's, never a space of the
+/// user's work: `crate::spaces` leaves it out of the spaces it lists and
+/// places sessions in. A space planned that has the planner's tab (the
+/// planner in a space that was there) is the user's still, even when the
+/// planner's tab is all that is left in it.
 pub fn is_planner_space(name: &str, terminals: &[&str]) -> bool {
     let name = name.trim();
     let named = name == "planner" || name.starts_with("planner: ");
-    terminals.iter().any(|t| is_planner(t)) && (named || terminals.iter().all(|t| is_planner(t)))
+    named && terminals.iter().any(|t| is_planner(t))
 }
 
 /// Where the planner (`address`, run in `dir`) of a plan for `planned` is

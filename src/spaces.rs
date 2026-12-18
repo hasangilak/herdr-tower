@@ -1096,7 +1096,7 @@ fn the_planner_is_in_no_space_of_the_users() {
 /// The planner's own space (`crate::plans::planner_tab`) is the tower's:
 /// never a space a session opens in (a launch of the space it plans makes
 /// that space), never listed. A space of the user's with the planner's tab
-/// in it is theirs still.
+/// in it is theirs still, even when nothing else is left in it.
 #[test]
 fn the_planners_own_space_is_never_a_space_to_open_in() {
     let tab = |names: &[Option<&str>]| json!({ "id": "tb", "terminals": names.iter().map(|n| json!({ "terminal": "t1", "name": n })).collect::<Vec<_>>() });
@@ -1107,12 +1107,18 @@ fn the_planners_own_space_is_never_a_space_to_open_in() {
         { "id": "sp4", "name": "planner notes", "tabs": [tab(&[None])] },
         { "id": "sp5", "name": "planner: ideas", "tabs": [tab(&[None])] },
         { "id": "sp6", "name": "recipe-search-old", "tabs": [] },
+        // A space planned that was there, its shell closed: the planner's tab is all that is left.
+        { "id": "sp7", "name": "billing-report", "tabs": [tab(&[Some(crate::plans::PLANNER)])] },
+        // A plan with no space named: its own space is called "planner".
+        { "id": "sp8", "name": "planner", "tabs": [tab(&[Some(crate::plans::PLANNER)])] },
     ]});
     let ids = |l: Vec<Window>| l.into_iter().map(|w| w.id).collect::<Vec<_>>();
-    assert_eq!(ids(windows_from(&v)), ["sp1", "sp4", "sp5", "sp6"], "the planner alone, or named as its tab with its shell still open: the tower's");
-    assert_eq!(ids(windows_all_from(&v)), ["sp1", "sp2", "sp3", "sp4", "sp5", "sp6"]);
-    assert_eq!(live_from(&v).iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["M5 Pro", "planner notes", "planner: ideas", "recipe-search-old"]);
-    assert_eq!(tree_from(&v).iter().map(|t| t.window.id.as_str()).collect::<Vec<_>>(), ["sp1", "sp4", "sp5", "sp6"]);
+    assert_eq!(ids(windows_from(&v)), ["sp1", "sp4", "sp5", "sp6", "sp7"], "named as its tab and holding the planner, its shell closed or not: the tower's");
+    assert_eq!(ids(windows_all_from(&v)), ["sp1", "sp2", "sp3", "sp4", "sp5", "sp6", "sp7", "sp8"]);
+    assert_eq!(live_from(&v).iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["M5 Pro", "planner notes", "planner: ideas", "recipe-search-old", "billing-report"]);
+    assert_eq!(tree_from(&v).iter().map(|t| t.window.id.as_str()).collect::<Vec<_>>(), ["sp1", "sp4", "sp5", "sp6", "sp7"]);
+    // The user's space with only the planner's tab left is theirs still: a launch of it opens there, no second one.
+    assert!(matches!(best_window("billing-report", &windows_from(&v)), Placing::One(w) if w.id == "sp7"));
     // Launching the space planned while its planner runs: a new space, not the planner's.
     let l = windows_from(&v);
     assert!(matches!(best_window("recipe-search", &l), Placing::One(w) if w.id == "sp6"));

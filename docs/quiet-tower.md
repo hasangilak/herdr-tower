@@ -1514,8 +1514,9 @@ written by one the tower owns: **the planner**.
   shows: that is other work. No tab in 5 s (20 looks, 250 ms apart), or a
   tab in another space (`terminal.park` takes it away): the label off, the
   space made for it closed, and it runs hidden. Its own space is the
-  tower's (`plans::is_planner_space`: it holds the planner, and nothing
-  else or is named as its tab): `spaces::windows`, `spaces::tree` and
+  tower's (`plans::is_planner_space`: named as its tab, and holding the
+  planner; a space planned that was there is the user's still, even with
+  only the planner's tab left): `spaces::windows`, `spaces::tree` and
   `spaces::live` leave it out, so no session opens in it (a launch of the
   space planned makes that space) and no list of spaces shows it (`tower
   spaces`, the panel, the phone). The planner itself is in no space of
