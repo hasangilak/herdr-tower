@@ -264,11 +264,6 @@ impl Pr {
         self.review.as_ref().is_some_and(|r| matches!(r.status.as_str(), "reviewing" | "changes") || r.outdated(&self.head_sha))
     }
 
-    /// Open, and a reviewer opens for it or is at work on it: not one stuck
-    /// or over, nor one whose reviewer waits for room to open.
-    pub fn review_at_work(&self) -> bool {
-        self.open() && self.under_review() && !self.review.as_ref().is_some_and(|r| r.waits_to_open)
-    }
 
     /// As the chat, the panel and the phone show it: the PR and whether
     /// (and why not) it can be merged now.

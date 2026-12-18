@@ -1900,10 +1900,22 @@ Review { "key": "owner/repo#12", "repo", "number", "url", "title", "base", "head
   record. Once the review agrees, the PR's merge card asks the merge and
   takes the wait in (`fold_waits_into_merges`, which reads it the same
   way). A merge on GitHub meanwhile settles it (`settled_by_merge` reads
-  it the same way too). It comes back to the user only when the review is
-  over without a merge card: its reviewer waits for room to open, the PR
-  is followed no more, closed unmerged, or merged a minute ago and its
-  merge didn't settle it. A wait that asks more than the merge, a
+  it the same way too). It is held exactly while the merge card is (its
+  reviewer reading, waiting for room to open, or its session fixing what
+  the review found), and comes back to the user only when the review is
+  over without a merge card (its PR doesn't wait, or its card was
+  dismissed), the PR is followed no more, closed unmerged, or merged a
+  minute ago and its merge didn't settle it. The wait is that PR's merge
+  and nothing else, and that PR's alone (`decisions::merge_request`): the
+  merge asked in so many words ("waiting for your merge", "once you
+  merge, I'll …", "merging #41 into dev, then I …"), every other part a
+  plain statement or the session's own next step; no question, no
+  "don't"/"not"/"without", nothing more beside it ("… and the deploy
+  label", "reply yes", "confirm …"), nothing it only mentions ("the merge
+  I did", "before merging"); the PR named in what it asks, else the one
+  its message names first where it speaks of the merge, else the only one
+  it names. When unsure, it is shown: a merge ask shown is a bother, one
+  hidden is lost. A wait that asks more than the merge, a
   session's dialog, and a wait about a PR with no review are shown as
   before. A space's tower raising a choice about the merge (merge without
   the review, since production waits on it?) is a trade-off and stays the

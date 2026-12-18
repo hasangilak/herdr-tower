@@ -182,7 +182,6 @@ impl Review {
             reviewer_name: self.reviewer_name.clone(),
             line: String::new(),
             sha: if self.status == Status::Agreed { self.agreed_on().to_string() } else { String::new() },
-            waits_to_open: self.waiting(),
         };
         b.line = match self.waiting() {
             true => format!("Review waits to open: {}", self.waits),
@@ -255,9 +254,6 @@ pub struct Brief {
     /// The head commit an agreement is on ("": not agreed).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub sha: String,
-    /// Its reviewer waits for room to open (`Review::waiting`): no review is at work.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub waits_to_open: bool,
 }
 
 impl Brief {

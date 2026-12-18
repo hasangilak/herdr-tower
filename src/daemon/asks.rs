@@ -3916,7 +3916,7 @@ mod tests {
             ..Default::default()
         };
         d.sync_prs(&[pr("reviewing")]);
-        let msg = "Release PR #41 (dev into main) has passed its checks. Over to you for the merge now; afterwards I watch the rollout and post once production is live.";
+        let msg = "Release PR #41 (trunk into stable) is green. Over to you for the merge now; afterwards I keep an eye on the sandbox and write up what I see.";
         assert!(!questions::waits_for_user(msg).unwrap().contains("#41"), "what it asks names no PR: only its message does");
         let req = questions::waits_for_user(msg).unwrap();
         let set = a.waiting_in(Some(space.into()), "tw-r1", "shop", None, msg, &req, "", watched, false).unwrap();
@@ -3963,11 +3963,11 @@ mod tests {
         };
         let held = |id: &str| d.list(None, false)["count"] == 0 && a.get(id).is_some();
         d.sync_prs(&[pr("open", "reviewing")]);
-        let first = end_turn("Release PR #41 (dev into main) has passed its checks. Over to you for the merge now; afterwards I watch the rollout and post once production is live.");
+        let first = end_turn("Release PR #41 (trunk into stable) is green. Over to you for the merge now; afterwards I keep an eye on the sandbox and write up what I see.");
         assert!(held(&first.id));
         // A round: the reviewer found something, the session fixed it and ended its turn again.
         d.sync_prs(&[pr("open", "changes")]);
-        let second = end_turn("Fixed the two findings on #41 and pushed. Over to you for the merge once the reviewer agrees; afterwards I watch the rollout.");
+        let second = end_turn("Both review notes on #41 are fixed and pushed. Over to you for the merge once the reviewer agrees; afterwards I keep an eye on the sandbox.");
         d.sync_prs(&[pr("open", "reviewing")]);
         assert!(held(&second.id), "still held through the rounds");
         assert!(user.lock().unwrap().is_empty(), "nothing said: {:?}", user.lock().unwrap());
@@ -3990,6 +3990,44 @@ mod tests {
         d.sync_prs(&[pr("closed", "ended")]);
         assert_eq!(d.list(None, false)["count"], 1, "back: the PR closed and it still waits");
         assert!(a.get(&w.id).is_some());
+    }
+
+    /// A held wait whose message names another PR beside the one it asks
+    /// merged, one with a merge card of its own in the space: it is the
+    /// first one's (the one its message speaks of merging), so the other's
+    /// card doesn't take it in and the other's merge doesn't settle it.
+    #[test]
+    fn a_held_merge_wait_is_its_own_prs_not_another_named_beside_it() {
+        let (a, d, user) = deciding(|| crate::tell::Level::Decisions);
+        let space = "checkout-flow";
+        let review = |status: &str| crate::reviews::Brief { status: status.into(), ..Default::default() };
+        let pr = |n: u64, state: &str, status: &str| crate::prs::Pr {
+            repo: "acme/shop-api".into(),
+            number: n,
+            base: "main".into(),
+            state: state.into(),
+            mergeable: "mergeable".into(),
+            session: "tw-r1".into(),
+            space: Some(space.into()),
+            waiting: state == "open",
+            found_ms: 1_000,
+            closed_ms: (state != "open").then(crate::history::now_ms),
+            review: Some(review(status)),
+            ..Default::default()
+        };
+        d.sync_prs(&[pr(41, "open", "reviewing"), pr(12, "open", "agreed")]);
+        assert_eq!(d.list(None, false)["count"], 1, "#12's merge card");
+        let msg = "PR #41 sits waiting for your merge; #12 rides along with it. Over to you for the merge now; afterwards I keep an eye on the sandbox.";
+        let req = questions::waits_for_user(msg).unwrap();
+        let w = a.waiting_in(Some(space.into()), "tw-r1", "shop", None, msg, &req, "", false, false).unwrap();
+        assert_eq!(d.list(None, false)["count"], 1, "held: only #12's merge card");
+        assert!(a.fold_waits_into_merges().is_empty(), "not #12's card's");
+        let merged = pr(12, "merged", "agreed");
+        d.sync_prs(&[pr(41, "open", "reviewing"), merged.clone()]);
+        assert!(!a.settled_by_merge(&merged, "github").contains(&w.id), "#12's merge doesn't settle it");
+        assert!(a.get(&w.id).is_some());
+        assert_eq!(d.list(None, false)["count"], 0, "still held while #41's review runs");
+        assert!(user.lock().unwrap().iter().all(|l| !l.contains("sandbox")), "never said: {:?}", user.lock().unwrap());
     }
 
     /// The report: two decisions in one space, one a PR's merge card. The
