@@ -1502,18 +1502,28 @@ written by one the tower owns: **the planner**.
   note or request is routed to it, `tower model --restart` leaves it), and
   a space called "planner" has the brain `tower-planner-space`.
 - **Its tab** (`plans::planner_tab`, `plans::drive`): once it runs, the
-  daemon gives it a tab called `planner: <the space planned>`
-  (`herdr-app do terminal.keep`, which puts it in the space the window
-  shows, so that space is shown for it and the window given back). In the
-  space planned when Herdr has it; else in a space of its own made for it
-  (`space.new --focus false`, in its folder, the name of its tab), whose
-  first tab (a shell) is closed, so the space goes with the planner's tab
-  when it is stopped. Never in the space the window shows: that is other
-  work. Its own space is the tower's (`plans::is_planner_space`: it holds
-  the planner, and nothing else or is named as its tab): `spaces::windows`
-  and `spaces::live` leave it out, so no session opens in it (a launch of
-  the space planned makes that space) and it isn't listed. Herdr's window
-  not open: it runs hidden.
+  daemon gives it a tab called `planner: <the space planned>`, the window
+  never moved for it (nothing the user types meanwhile goes to it): the
+  planner is labelled with the space (`hc label <it> herdr.space=<id>`),
+  and Herdr adopts a running terminal so labelled as a tab of that space
+  (`adopt:tb:<terminal>`), wherever the window is. In the space planned
+  when Herdr has it; else in a space of its own made for it (`space.new
+  --focus false`, in its folder, the name of its tab), whose first tab (a
+  shell) is closed once the planner's tab is there, so the space goes with
+  the planner's tab when it is stopped. Never in the space the window
+  shows: that is other work. No tab in 5 s (20 looks, 250 ms apart), or a
+  tab in another space (`terminal.park` takes it away): the label off, the
+  space made for it closed, and it runs hidden. Its own space is the
+  tower's (`plans::is_planner_space`: it holds the planner, and nothing
+  else or is named as its tab): `spaces::windows`, `spaces::tree` and
+  `spaces::live` leave it out, so no session opens in it (a launch of the
+  space planned makes that space) and no list of spaces shows it (`tower
+  spaces`, the panel, the phone). The planner itself is in no space of
+  the user's, wherever its tab is (`spaces::space_of`): what is written
+  about it names none. What needs Herdr's own state reads every space: the
+  space the window shows, given back after `tower start` and `tower
+  reopen` (`spaces::windows_shown_open`), and a bug space's position
+  (`findings::fork_move`). Herdr's window not open: it runs hidden.
 - **Its folder** is `<state dir>/plans/<id>/`: `ticket.md`, `draft.json`
   (the draft, as the planner last revised it), `instructions.md` (also its
   `CLAUDE.md`), the `plan.md` it writes, and `.claude/settings.json`: it
