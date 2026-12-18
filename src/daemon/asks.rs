@@ -1696,7 +1696,7 @@ impl Asks {
             i.sets
                 .iter()
                 .filter(|s| s.session == pr.session || (pr.space.is_some() && s.space == pr.space))
-                .filter(|s| about_pr(s, &pr.repo, pr.number))
+                .filter(|s| about_pr(s, &pr.repo, pr.number) || (s.status != "answered" && merge_wait(s, &pr.repo, pr.number)))
                 .map(|s| (s.session.clone(), s.id.clone()))
                 .collect()
         };
@@ -1722,12 +1722,8 @@ impl Asks {
                 .iter()
                 .filter(|s| questions::is_wait(&s.reason) && s.status != "answered")
                 .filter_map(|s| {
-                    let words = format!("{} {}", s.title, s.tabs.iter().map(|t| t.question.as_str()).collect::<Vec<_>>().join(" "));
-                    if !words.to_lowercase().contains("merg") {
-                        return None;
-                    }
                     let space = |m: &Option<String>| m.as_deref().map(str::to_lowercase) == s.space.as_deref().map(str::to_lowercase);
-                    let (id, ..) = merges.iter().find(|(_, sp, prs)| space(sp) && prs.iter().any(|(repo, n)| names_pr(&words, repo, *n)))?;
+                    let (id, ..) = merges.iter().find(|(_, sp, prs)| space(sp) && prs.iter().any(|(repo, n)| merge_wait(s, repo, *n)))?;
                     Some((s.session.clone(), s.id.clone(), id.clone()))
                 })
                 .collect()
@@ -2895,6 +2891,19 @@ pub fn about_pr(set: &QuestionSet, repo: &str, number: u64) -> bool {
     open.iter().all(|q| names_pr(q, repo, number))
 }
 
+/// A "waits for you" set that is wholly the merge of `repo`#`number`, as
+/// the tower's hold of a wait under review reads it (`decisions::merge_ask`):
+/// the PR may be named in its message only. Its merge card takes it in, and
+/// its merge settles it.
+pub fn merge_wait(set: &QuestionSet, repo: &str, number: u64) -> bool {
+    if !questions::is_wait(&set.reason) {
+        return false;
+    }
+    let request = format!("{} {}", set.title, set.tabs.iter().map(|t| t.question.as_str()).collect::<Vec<_>>().join(" "));
+    let message = if set.message.is_empty() { &set.detail } else { &set.message };
+    crate::decisions::merge_ask(&request, message, repo, number)
+}
+
 pub fn names_pr(text: &str, repo: &str, number: u64) -> bool {
     let n = number.to_string();
     if text.contains(&format!("github.com/{repo}/pull/{n}")) && !text.contains(&format!("github.com/{repo}/pull/{n}0")) {
@@ -3872,6 +3881,153 @@ mod tests {
         assert_eq!(open.iter().filter(|k| *k == "merge").count(), 1);
         assert_eq!(open.len(), 3, "the merge card, #932's wait, and the sign-in");
         assert!(a.get(&merge.id).is_none() && a.get(&other.id).is_some() && a.get(&sign.id).is_some());
+    }
+
+    /// 18 Dec: a release PR's reviewer was at work when its session ended
+    /// its turn waiting for the user to merge it, to watch the rollout
+    /// after: the wait was said and counted at once, and the user merged
+    /// before the review was over. Now it is
+    /// held, unsaid and uncounted, while the review runs; once the review
+    /// agrees, its PR's merge card asks the merge and the wait goes into it
+    /// (the PR named only in its message, not in what it asks).
+    #[test]
+    fn a_wait_to_merge_a_pr_under_review_waits_for_the_review_then_goes_into_its_merge_card() {
+        // Watched or not (a watched one's turn also goes to its space's tower): the same.
+        for watched in [false, true] {
+            merge_wait_under_review(watched);
+        }
+    }
+
+    fn merge_wait_under_review(watched: bool) {
+        let (a, d, user) = deciding(|| crate::tell::Level::Decisions);
+        let space = "checkout-flow";
+        let review = |status: &str| crate::reviews::Brief { status: status.into(), ..Default::default() };
+        let pr = |status: &str| crate::prs::Pr {
+            repo: "acme/shop-api".into(),
+            number: 41,
+            base: "main".into(),
+            state: "open".into(),
+            mergeable: "mergeable".into(),
+            session: "tw-r1".into(),
+            space: Some(space.into()),
+            waiting: true,
+            found_ms: 1_000,
+            review: Some(review(status)),
+            ..Default::default()
+        };
+        d.sync_prs(&[pr("reviewing")]);
+        let msg = "Release PR #41 (trunk into stable) is green. Over to you for the merge now; afterwards I keep an eye on the sandbox and write up what I see.";
+        assert!(!questions::waits_for_user(msg).unwrap().contains("#41"), "what it asks names no PR: only its message does");
+        let req = questions::waits_for_user(msg).unwrap();
+        let set = a.waiting_in(Some(space.into()), "tw-r1", "shop", None, msg, &req, "", watched, false).unwrap();
+        assert!(user.lock().unwrap().is_empty(), "nothing said while its review runs: {:?}", user.lock().unwrap());
+        assert_eq!(d.list(None, false)["count"], 0, "not counted");
+        let st = a.shared.get();
+        assert!(st.decisions.iter().all(|v| v["hold"].is_object()), "no card in the queue: {:?}", st.decisions);
+        // The review agrees: one merge card, the wait in it.
+        d.sync_prs(&[pr("agreed")]);
+        assert_eq!(a.fold_waits_into_merges(), vec![set.id.clone()]);
+        let open: Vec<String> = d.list(None, false)["decisions"].as_array().unwrap().iter().map(|c| c["kind"].as_str().unwrap().to_string()).collect();
+        assert_eq!(open, ["merge"], "only its merge card");
+        assert!(a.get(&set.id).is_none());
+    }
+
+    /// The review's rounds go on: its session fixes what the reviewer found
+    /// and ends its turn waiting for the merge again, in other words. Still
+    /// held, nothing said, nothing back. Then the user merges it on GitHub
+    /// while the review runs: its merge settles the wait (named only in its
+    /// message), nothing comes back. A PR closed unmerged lets its wait
+    /// come back at once, said why.
+    #[test]
+    fn a_held_merge_wait_stays_through_the_rounds_and_its_merge_settles_it() {
+        let (a, d, user) = deciding(|| crate::tell::Level::Decisions);
+        let space = "checkout-flow";
+        let review = |status: &str| crate::reviews::Brief { status: status.into(), ..Default::default() };
+        let pr = |state: &str, status: &str| crate::prs::Pr {
+            repo: "acme/shop-api".into(),
+            number: 41,
+            base: "main".into(),
+            state: state.into(),
+            mergeable: "mergeable".into(),
+            session: "tw-r1".into(),
+            space: Some(space.into()),
+            waiting: state == "open",
+            found_ms: 1_000,
+            closed_ms: (state != "open").then(crate::history::now_ms),
+            review: Some(review(status)),
+            ..Default::default()
+        };
+        let end_turn = |msg: &str| {
+            let req = questions::waits_for_user(msg).unwrap();
+            a.waiting_in(Some(space.into()), "tw-r1", "shop", None, msg, &req, "", false, false).unwrap()
+        };
+        let held = |id: &str| d.list(None, false)["count"] == 0 && a.get(id).is_some();
+        d.sync_prs(&[pr("open", "reviewing")]);
+        let first = end_turn("Release PR #41 (trunk into stable) is green. Over to you for the merge now; afterwards I keep an eye on the sandbox and write up what I see.");
+        assert!(held(&first.id));
+        // A round: the reviewer found something, the session fixed it and ended its turn again.
+        d.sync_prs(&[pr("open", "changes")]);
+        let second = end_turn("Both review notes on #41 are fixed and pushed. Over to you for the merge once the reviewer agrees; afterwards I keep an eye on the sandbox.");
+        d.sync_prs(&[pr("open", "reviewing")]);
+        assert!(held(&second.id), "still held through the rounds");
+        assert!(user.lock().unwrap().is_empty(), "nothing said: {:?}", user.lock().unwrap());
+        // Merged on GitHub while the review runs: the store closes it, then its merge settles what asked it.
+        let merged = pr("merged", "ended");
+        d.sync_prs(std::slice::from_ref(&merged));
+        assert_eq!(d.list(None, false)["count"], 0, "not back before its merge settles it");
+        let settled = a.settled_by_merge(&merged, "github");
+        assert!(settled.contains(&second.id), "{settled:?}");
+        assert!(a.get(&second.id).is_none());
+        assert_eq!(d.list(None, false)["count"], 0, "nothing back after the merge");
+        assert!(user.lock().unwrap().is_empty(), "nothing said: {:?}", user.lock().unwrap());
+
+        // Closed unmerged: back at once, said why.
+        let (a, d, _) = deciding(|| crate::tell::Level::Decisions);
+        d.sync_prs(&[pr("open", "reviewing")]);
+        let req = questions::waits_for_user("Over to you for the merge of #41 now.").unwrap();
+        let w = a.waiting_in(Some(space.into()), "tw-r1", "shop", None, "Over to you for the merge of #41 now.", &req, "", false, false).unwrap();
+        assert_eq!(d.list(None, false)["count"], 0);
+        d.sync_prs(&[pr("closed", "ended")]);
+        assert_eq!(d.list(None, false)["count"], 1, "back: the PR closed and it still waits");
+        assert!(a.get(&w.id).is_some());
+    }
+
+    /// A held wait whose message names another PR beside the one it asks
+    /// merged, one with a merge card of its own in the space: it is the
+    /// first one's (the one its message speaks of merging), so the other's
+    /// card doesn't take it in and the other's merge doesn't settle it.
+    #[test]
+    fn a_held_merge_wait_is_its_own_prs_not_another_named_beside_it() {
+        let (a, d, user) = deciding(|| crate::tell::Level::Decisions);
+        let space = "checkout-flow";
+        let review = |status: &str| crate::reviews::Brief { status: status.into(), ..Default::default() };
+        let pr = |n: u64, state: &str, status: &str| crate::prs::Pr {
+            repo: "acme/shop-api".into(),
+            number: n,
+            base: "main".into(),
+            state: state.into(),
+            mergeable: "mergeable".into(),
+            session: "tw-r1".into(),
+            space: Some(space.into()),
+            waiting: state == "open",
+            found_ms: 1_000,
+            closed_ms: (state != "open").then(crate::history::now_ms),
+            review: Some(review(status)),
+            ..Default::default()
+        };
+        d.sync_prs(&[pr(41, "open", "reviewing"), pr(12, "open", "agreed")]);
+        assert_eq!(d.list(None, false)["count"], 1, "#12's merge card");
+        let msg = "PR #41 sits waiting for your merge; #12 rides along with it. Over to you for the merge now; afterwards I keep an eye on the sandbox.";
+        let req = questions::waits_for_user(msg).unwrap();
+        let w = a.waiting_in(Some(space.into()), "tw-r1", "shop", None, msg, &req, "", false, false).unwrap();
+        assert_eq!(d.list(None, false)["count"], 1, "held: only #12's merge card");
+        assert!(a.fold_waits_into_merges().is_empty(), "not #12's card's");
+        let merged = pr(12, "merged", "agreed");
+        d.sync_prs(&[pr(41, "open", "reviewing"), merged.clone()]);
+        assert!(!a.settled_by_merge(&merged, "github").contains(&w.id), "#12's merge doesn't settle it");
+        assert!(a.get(&w.id).is_some());
+        assert_eq!(d.list(None, false)["count"], 0, "still held while #41's review runs");
+        assert!(user.lock().unwrap().iter().all(|l| !l.contains("sandbox")), "never said: {:?}", user.lock().unwrap());
     }
 
     /// The report: two decisions in one space, one a PR's merge card. The
