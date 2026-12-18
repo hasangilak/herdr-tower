@@ -409,11 +409,11 @@ pub fn route_with(plan: &Plan, order: &[usize], live: &[Live], fit: Fit) -> Resu
         // (`worktrees`) is in the project too: any of them when the task
         // names no space, its space's own when it does. A task for a space
         // goes to that space's worktree before the project's own checkout.
-        let slug = t.space.as_deref().map(crate::worktrees::slug);
+        let slug = t.space.as_deref().map(crate::worktrees::folders);
         let in_worktree = |l: &Live| {
             crate::worktrees::repo_of(Path::new(&l.cwd)).is_some_and(|(repo, top)| {
                 same_folder(&repo.to_string_lossy(), &cwd)
-                    && slug.as_ref().is_none_or(|s| top.parent().and_then(|p| p.file_name()).is_some_and(|d| d.to_string_lossy() == s.as_str()))
+                    && slug.as_ref().is_none_or(|s| top.parent().and_then(|p| p.file_name()).is_some_and(|d| s.iter().any(|f| d.to_string_lossy() == f.as_str())))
             })
         };
         let here = live

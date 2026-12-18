@@ -3,8 +3,10 @@
 //! A session the tower opens for a space that isn't standing (`tower
 //! launch`, `tower start --space …`, a dispatch into a space) doesn't work
 //! in the repo's own checkout: it gets a worktree of it,
-//! `<repo>/../.tower-worktrees/<space-slug>/<repo-name>`, on a branch
-//! `<space-slug>/<repo-name>` made from the repo's HEAD. Two spaces working
+//! `<repo>/../.tower-worktrees/<space-folder>/<repo-name>`, on a branch
+//! `<space-folder>/<repo-name>` made from the repo's HEAD (`folder`: the
+//! space's slug, or for a very long name a short slug of its last part and
+//! a hash, so the branch stays far under GitHub's 255-byte limit). Two spaces working
 //! on one repo never edit the same files, and closing a space can take its
 //! worktrees away again (`remove`: only a clean one; a branch is never
 //! deleted). A worktree or branch that is there already is used as it is.
@@ -60,15 +62,66 @@ pub fn slug(space: &str) -> String {
         return out;
     }
     // A name with none of those letters: still its own folder.
-    let hash = space.trim().bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100000001b3));
-    format!("space-{:04x}", hash & 0xffff)
+    format!("space-{:04x}", fnv(space.trim()) & 0xffff)
+}
+
+/// FNV-1a: the same short hash of a name on every call and every build.
+fn fnv(text: &str) -> u64 {
+    text.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100000001b3))
+}
+
+/// Past this many characters a space's slug, or a repo's name, is too long
+/// for a branch: each part of `<space-folder>/<repo-name>` is cut to it,
+/// so a branch is at most about 130 characters (GitHub takes 255 bytes).
+pub const MAX_PART: usize = 64;
+/// The longest ref name GitHub takes, in bytes (`refs/heads/…` counted).
+const GITHUB_REF_MAX: usize = 255;
+/// The words kept of a long name's last part, before its hash.
+const SHORT_WORDS: usize = 40;
+
+/// `text` cut to at most `max` characters at a dash, then a dash and a
+/// 6-digit hash of `whole` (what tells two such names apart).
+fn shortened(text: &str, max: usize, whole: &str) -> String {
+    let mut cut: String = text.chars().take(max).collect();
+    if text.chars().count() > max {
+        if let Some(i) = cut.rfind('-').filter(|i| *i >= max / 2) {
+            cut.truncate(i);
+        }
+    }
+    let cut = cut.trim_matches(|c| c == '-' || c == '.' || c == '_');
+    let cut = cut.strip_suffix(".lock").unwrap_or(cut);
+    format!("{}{}{:06x}", cut, if cut.is_empty() { "" } else { "-" }, fnv(whole.trim()) & 0xff_ffff)
+}
+
+/// A space's worktree folder and branch prefix: its slug, as it always
+/// was, while that is at most `MAX_PART` long. A longer name (a bug space
+/// found in a bug space found in another, "shop › bug-a › bug-b › …")
+/// gives a short slug of its last part and a hash of the whole name
+/// ("bug-b-3fa29c"): readable, its own, and a branch GitHub takes.
+/// (`slug` stays the space's whole slug: its tower's name is made of it.)
+pub fn folder(space: &str) -> String {
+    let whole = slug(space);
+    if whole.chars().count() <= MAX_PART {
+        return whole;
+    }
+    let last = space.rsplit(crate::findings::FORK_MARK).find(|p| !p.trim().is_empty()).unwrap_or(space);
+    // The hash of the slug: a name typed in other case or spacing is the same space.
+    shortened(&slug(last), SHORT_WORDS, &whole)
+}
+
+/// The folders a space's worktrees may be in: `folder`'s, and the whole
+/// slug's when that differs (worktrees made before names were cut).
+pub fn folders(space: &str) -> Vec<String> {
+    let (now, before) = (folder(space), slug(space));
+    if now == before { vec![now] } else { vec![now, before] }
 }
 
 /// A repo's folder name as the last part of a branch name.
 fn branch_part(name: &str) -> String {
     let s: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '-' }).collect();
     let s = s.trim_matches(|c| c == '.' || c == '-').trim_end_matches(".lock").to_string();
-    if s.is_empty() { "repo".into() } else { s }
+    let s = if s.is_empty() { "repo".to_string() } else { s };
+    if s.chars().count() <= MAX_PART { s } else { shortened(&s, SHORT_WORDS, name) }
 }
 
 /// A worktree the tower made (or would make) for a space.
@@ -84,10 +137,42 @@ pub struct Place {
 
 /// Where a space's worktree of `repo` (its top folder) is, and its branch.
 pub fn place(repo: &Path, space: &str) -> Place {
+    place_in(repo, &folder(space))
+}
+
+/// As `place`, in the space's folder `folder`.
+fn place_in(repo: &Path, folder: &str) -> Place {
     let name = repo.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "repo".into());
-    let slug = slug(space);
-    let path = repo.parent().unwrap_or(repo).join(DIR).join(&slug).join(&name);
-    Place { repo: repo.to_string_lossy().into_owned(), path: path.to_string_lossy().into_owned(), branch: format!("{slug}/{}", branch_part(&name)) }
+    let path = repo.parent().unwrap_or(repo).join(DIR).join(folder).join(&name);
+    Place { repo: repo.to_string_lossy().into_owned(), path: path.to_string_lossy().into_owned(), branch: format!("{folder}/{}", branch_part(&name)) }
+}
+
+/// The space's worktree of `repo` as it is to be used, and what a new
+/// branch of it starts from (None: the repo's HEAD). One made before names
+/// were cut (in the whole slug's folder) is kept where it is, on the branch
+/// it is on. A branch of that time whose worktree is gone is used again
+/// (it may have its PR open) while GitHub takes it; one too long for
+/// GitHub stays as it is, and the new, short branch starts from it, so its
+/// work goes on, pushable. Else `place`.
+fn place_now(repo: &Path, space: &str) -> (Place, Option<String>) {
+    let new = place(repo, space);
+    let whole = slug(space);
+    if whole == folder(space) {
+        return (new, None);
+    }
+    let old = place_in(repo, &whole);
+    let path = Path::new(&old.path);
+    if path.exists() {
+        let branch = current_branch(path).unwrap_or(old.branch.clone());
+        return (Place { branch, ..old }, None);
+    }
+    if branch_exists(repo, &new.branch) || !branch_exists(repo, &old.branch) {
+        return (new, None);
+    }
+    if format!("refs/heads/{}", old.branch).len() <= GITHUB_REF_MAX {
+        return (Place { branch: old.branch, ..new }, None);
+    }
+    (new, Some(old.branch))
 }
 
 /// The home tab of a space the tower makes (see the module's notes): its
@@ -154,7 +239,7 @@ pub fn ensure(folder: &Path, space: &str) -> Result<Option<Made>> {
         let place = Place { repo: repo.to_string_lossy().into_owned(), path: wt.to_string_lossy().into_owned(), branch };
         return Ok(Some(Made { place, fresh: false, branch_made: false, copied: vec![], cwd: folder.to_string_lossy().into_owned() }));
     }
-    let place = place(&top, space);
+    let (place, from) = place_now(&top, space);
     let path = PathBuf::from(&place.path);
     let branch_made = !path.exists() && !branch_exists(&top, &place.branch);
     let fresh = if path.exists() {
@@ -163,7 +248,7 @@ pub fn ensure(folder: &Path, space: &str) -> Result<Option<Made>> {
         }
         false
     } else {
-        add(&top, &place)?;
+        add_from(&top, &place, from.as_deref())?;
         true
     };
     let copied = if fresh { copy_env(&top, &path) } else { vec![] };
@@ -190,6 +275,11 @@ fn branch_exists(repo: &Path, branch: &str) -> bool {
 /// `git worktree add`: on the branch when it exists, else on a new one from
 /// HEAD. (`tower dispatch` makes a task's own worktree with it too.)
 pub fn add(repo: &Path, place: &Place) -> Result<()> {
+    add_from(repo, place, None)
+}
+
+/// As `add`, a new branch starting from `from` (None: HEAD).
+fn add_from(repo: &Path, place: &Place, from: Option<&str>) -> Result<()> {
     let path = Path::new(&place.path);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
@@ -205,7 +295,9 @@ pub fn add(repo: &Path, place: &Place) -> Result<()> {
         if branch_exists(repo, &place.branch) {
             git(repo, &["worktree", "add", &place.path, &place.branch])
         } else {
-            git(repo, &["worktree", "add", "-b", &place.branch, &place.path])
+            let mut args = vec!["worktree", "add", "-b", &place.branch, &place.path];
+            args.extend(from);
+            git(repo, &args)
         }
     };
     let mut out = run()?;
@@ -853,6 +945,122 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::canonicalize(&dir).unwrap()
+    }
+
+    /// A space nested twelve deep, as bug spaces were named before: the
+    /// branch its whole name gives is one GitHub refuses.
+    fn twelve_deep() -> String {
+        [
+            "shop-checkout-redesign",
+            "bug-cart-total-skips",
+            "bug-coupon-negative",
+            "bug-refunds-twice",
+            "bug-refund-mail-date",
+            "bug-date-picker-sunday",
+            "bug-week-view-drops-day",
+            "bug-export-zones",
+            "bug-zone-list-offsets",
+            "bug-offset-parser-plus",
+            "bug-search-plus-query",
+            "bug-cache-warmup",
+        ]
+        .join(" \u{203a} ")
+    }
+
+    /// Its worktree's branch, cut: under 100 characters, it pushes to a
+    /// remote that refuses ref names over 255 bytes, as GitHub does, which
+    /// refuses the branch its whole name made.
+    #[test]
+    fn a_space_nested_twelve_deep_gets_a_short_branch_that_pushes() {
+        let base = temp("deep");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let r = repo(&base, "shop-api");
+        let remote = base.join("remote.git");
+        sh(&base, &["init", "-q", "--bare", remote.to_str().unwrap()]);
+        let hook = remote.join("hooks/pre-receive");
+        std::fs::write(&hook, "#!/bin/sh\nwhile read old new ref; do\n  if [ ${#ref} -gt 255 ]; then echo \"ref name over 255 bytes: $ref\" >&2; exit 1; fi\ndone\n").unwrap();
+        std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let push = |dir: &Path, branch: &str| {
+            Command::new("git").arg("-C").arg(dir).args(["push", "-q", remote.to_str().unwrap(), branch]).env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap()
+        };
+        let chain = twelve_deep();
+        // What it was: one folder name short of the file system's 255, a ref over GitHub's.
+        let whole = format!("{}/shop-api", slug(&chain));
+        assert!(slug(&chain).len() < 255 && format!("refs/heads/{whole}").len() > 255, "{}", whole.len());
+        // What it is: the last part's words and a hash of the whole name.
+        let made = ensure(&r, &chain).unwrap().unwrap();
+        assert!(made.fresh && made.branch_made);
+        assert_eq!(made.place.branch, format!("{}/shop-api", folder(&chain)));
+        assert!(made.place.branch.starts_with("bug-cache-warmup-") && made.place.branch.len() < 100, "{}", made.place.branch);
+        assert!(made.place.path.ends_with(&format!("/.tower-worktrees/{}/shop-api", folder(&chain))), "{}", made.place.path);
+        // Work there pushes.
+        let wt = PathBuf::from(&made.place.path);
+        std::fs::write(wt.join("fix.txt"), "fixed\n").unwrap();
+        sh(&wt, &["add", "fix.txt"]);
+        sh(&wt, &["commit", "-q", "-m", "fix"]);
+        let out = push(&wt, &made.place.branch);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(sh(&remote, &["rev-parse", &made.place.branch]), sh(&wt, &["rev-parse", "HEAD"]));
+        // The branch the whole name made is refused, as GitHub refused it.
+        sh(&r, &["branch", &whole]);
+        let out = push(&r, &whole);
+        assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("over 255 bytes"), "{}", String::from_utf8_lossy(&out.stderr));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A worktree made before names were cut stays where it is, on its
+    /// branch; a branch of that time whose worktree is gone stays as it is,
+    /// and the new short branch starts from it. Short names are as before.
+    #[test]
+    fn worktrees_and_branches_made_before_names_were_cut_are_kept() {
+        let base = temp("kept-long");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let chain = twelve_deep();
+        assert_eq!(folders(&chain), vec![folder(&chain), slug(&chain)]);
+        // Its worktree, made then in the whole name's folder: used as it is.
+        let web = repo(&base, "web");
+        let old = place_in(&web, &slug(&chain));
+        add(&web, &old).unwrap();
+        let made = ensure(&web, &chain).unwrap().unwrap();
+        assert_eq!((made.place.path.as_str(), made.place.branch.as_str(), made.fresh), (old.path.as_str(), old.branch.as_str(), false));
+        // A branch of then with work on it, its worktree gone.
+        let api = repo(&base, "api");
+        let then = place_in(&api, &slug(&chain));
+        sh(&api, &["checkout", "-q", "-b", &then.branch]);
+        std::fs::write(api.join("work.txt"), "half done\n").unwrap();
+        sh(&api, &["add", "work.txt"]);
+        sh(&api, &["commit", "-q", "-m", "half done"]);
+        sh(&api, &["checkout", "-q", "main"]);
+        let tip = sh(&api, &["rev-parse", &then.branch]);
+        let made = ensure(&api, &chain).unwrap().unwrap();
+        assert_eq!(made.place.branch, format!("{}/api", folder(&chain)));
+        assert_eq!(sh(&api, &["rev-parse", &made.place.branch]), tip, "the new branch starts where the old one is");
+        assert_eq!(sh(&api, &["rev-parse", &then.branch]), tip, "the old branch is as it was");
+        // A branch of then that GitHub takes (three deep, say) is used again as
+        // it is: its PR may be open. In the short folder, on that branch.
+        let three = "shop-checkout-redesign \u{203a} bug-cart-total-skips \u{203a} bug-coupon-negative-totals";
+        assert!(slug(three).len() > MAX_PART && slug(three).len() < 200);
+        let app = repo(&base, "app");
+        let then3 = place_in(&app, &slug(three));
+        sh(&app, &["branch", &then3.branch]);
+        let tip3 = sh(&app, &["rev-parse", &then3.branch]);
+        let made = ensure(&app, three).unwrap().unwrap();
+        assert_eq!((made.place.branch.as_str(), made.branch_made), (then3.branch.as_str(), false));
+        assert!(made.place.path.ends_with(&format!("/{}/app", folder(three))), "{}", made.place.path);
+        assert_eq!(sh(&PathBuf::from(&made.place.path), &["rev-parse", "HEAD"]), tip3);
+        // The same name gives the same folder every time, typed in any case; two chains ending alike, two.
+        assert_eq!(folder(&chain), folder(&chain.clone()));
+        assert_eq!(folder(&chain), folder(&chain.to_uppercase().replace(" \u{203a} ", "  \u{203a}  ")));
+        assert_ne!(folder(&chain), folder(&chain.replace("shop-checkout-redesign", "shop-mobile-app")));
+        // A name of today's lengths: as it always was.
+        assert_eq!(folder("Fix login"), "fix-login");
+        assert_eq!(folders("Fix login"), vec!["fix-login".to_string()]);
+        assert_eq!(folder("shop \u{203a} bug-cart-total"), "shop-bug-cart-total");
+        // A repo's name too long for a branch is cut the same way.
+        assert!(place(Path::new(&format!("/w/{}", "a".repeat(90))), "Shop").branch.len() < 60);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

@@ -571,9 +571,19 @@ pub fn goal_of(f: &Finding) -> (String, String) {
 pub fn space_for(f: &Finding, taken: &[String]) -> String {
     let base = crate::launch::space_name(f.report.title.trim());
     let base = if base.is_empty() { "bug".to_string() } else { format!("bug-{base}") };
-    let from = f.report.space.trim();
+    // Under the space the line began in, never the whole chain: a bug found
+    // in a bug space ("shop › bug-a") is "shop › bug-b", not "shop › bug-a ›
+    // bug-b" (twelve deep made a branch GitHub refused). Where it came from
+    // is kept on its mission (`Mission::spun_from`, `place_after`).
+    let from = root_of(&f.report.space);
     let base = if from.is_empty() { base } else { format!("{from} {FORK_MARK} {base}") };
     crate::launch::unique(&base, taken)
+}
+
+/// The space a line of spun-out spaces began in: `space`'s name up to the
+/// first `FORK_MARK` ("shop › bug-a › bug-b" is "shop").
+pub fn root_of(space: &str) -> &str {
+    space.split(FORK_MARK).next().unwrap_or(space).trim()
 }
 
 /// Between a spun-out space's source and its own name.
@@ -2873,6 +2883,51 @@ mod tests {
         let old: Book = serde_json::from_str(r#"{"findings": [], "next": 3}"#).unwrap();
         assert!(!old.paused);
         assert!(!serde_json::to_string(&old).unwrap().contains("paused"));
+    }
+
+    /// A bug found in a bug space found in another, twelve deep: each space
+    /// is named under the space the line began in, never the whole chain,
+    /// and its worktree's branch stays far under GitHub's 255 bytes.
+    #[test]
+    fn a_bug_found_in_a_bug_space_is_named_under_the_first_space_not_the_chain() {
+        let p = book_file("chain");
+        let titles = [
+            "Cart total skips the coupon",
+            "Coupon field accepts negative amounts",
+            "Negative refunds post twice",
+            "Refund mail shows the wrong date",
+            "Date picker starts on Sunday",
+            "Week view drops the last day",
+            "Calendar export loses time zones",
+            "Time zone list misses half-hour offsets",
+            "Offset parser rejects plus signs",
+            "Plus sign in search breaks the query",
+            "Query cache never expires",
+            "Cache warmup runs twice on deploy",
+        ];
+        let mut w = Fake::default();
+        let (mut from, mut names) = ("checkout".to_string(), vec![]);
+        for (i, title) in titles.iter().enumerate() {
+            let mut r = rep(title, "It does.", "/w/shop-api", &["src/a.ts:1"]);
+            (r.space, r.session) = (from.clone(), format!("t{}", 40 + i));
+            let Filed::New(f) = update_at(&p, |b| file_apart(b, r, 1_000 + i as u64, |_| true, &Apart { all: true, from: vec![] })) else { panic!("new") };
+            published_in(&p, &mut w, &f.id, &url(&f.id), 10_000 + i as u64).unwrap();
+            let space = load_from(&p).findings.iter().find(|x| x.id == f.id).unwrap().spun_to.clone();
+            assert_eq!(space.matches(FORK_MARK).count(), 1, "one level, whatever it was found in: {space:?}");
+            assert_eq!(root_of(&space), "checkout");
+            names.push(space.clone());
+            from = space;
+        }
+        assert_eq!(names[0], "checkout \u{203a} bug-cart-total");
+        assert_eq!(names[11], "checkout \u{203a} bug-cache-warmup");
+        // Each its own, and each a branch far under GitHub's limit.
+        assert_eq!(names.iter().collect::<BTreeSet<_>>().len(), 12);
+        for n in &names {
+            let b = crate::worktrees::place(Path::new("/w/shop-api"), n).branch;
+            assert!(b.len() < 100, "{b}");
+        }
+        assert_eq!(root_of("shop"), "shop");
+        assert_eq!(root_of(" shop \u{203a} bug-a \u{203a} bug-b"), "shop");
     }
 
     #[test]
