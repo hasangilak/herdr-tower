@@ -1008,6 +1008,14 @@ isn't one.
   **Leave them stopped**. The tower looks every 30 seconds. A session
   whose own account is back is told to carry on where it is, one that can
   move to another is moved, and the card follows what still waits.
+- **Claude Code goes on by itself at the reset** ("Continue automatically
+  at usage limit" in its /config, on unless turned off). Once the reset
+  has come, a session whose screen says so ("Continuing automatically
+  3pm", "continuing now"), or that already works, is told nothing: a note
+  of the tower's would be a second turn. One whose screen says it won't
+  ("this task will not resume on its own") gets the tower's note as
+  before. An account back before its reset (below) has Claude Code still
+  waiting for that time, so its sessions get the tower's note.
 - **Back before its reset: a limit reset.** Claude Code's limit resets
   (5-hour, weekly, a model's, full) refill an account's usage and keep its
   reset day, so the reset time says nothing of one, and cca keeps the

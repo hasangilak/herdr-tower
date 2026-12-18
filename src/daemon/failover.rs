@@ -92,6 +92,8 @@ pub trait Hands: Send + Sync {
     fn mcps(&self) -> crate::mcps::Map;
     /// The MCP servers a session used, by tool key: from `transcript`, else its registry's.
     fn used_mcps(&self, address: &str, transcript: &str) -> Vec<String>;
+    /// The last lines of a session's screen.
+    fn screen(&self, address: &str) -> String;
 }
 
 /// A turn that went through (`stop`), as `Failover::worked` reads it.
@@ -638,7 +640,14 @@ impl Failover {
                     account: Some(own.clone()),
                     ..Default::default()
                 });
+                // Claude Code goes on by itself at the reset: a note of the tower's would be a second turn.
+                let itself = hc::status(&t) == crate::hc::SessionStatus::Working
+                    || (w.limit.resets_ms.is_some_and(|r| now >= r) && failover::continues_itself(&self.hands.screen(&w.address)));
+                if itself {
+                    eprintln!("[failover] {} ({}) goes on by itself at the reset: nothing sent", w.address, w.name);
+                }
                 let note = match &w.tower {
+                    _ if itself => String::new(),
                     Some(_) => w.prompt.clone(),
                     None => failover::carry_back(&own, &w.limit, &w.prompt),
                 };
@@ -1041,6 +1050,10 @@ impl Hands for Real {
     fn left_alone(&self, t: &Value) -> bool {
         super::watch::left_alone(t)
     }
+
+    fn screen(&self, address: &str) -> String {
+        hc::run(&["read", address, "--lines", "15"]).ok().filter(|o| o.code == 0).map(|o| o.stdout).unwrap_or_default()
+    }
 }
 
 #[cfg(test)]
@@ -1062,6 +1075,8 @@ mod tests {
         used: Vec<String>,
         /// More terminals, as they are.
         others: Vec<Value>,
+        /// What the session's screen shows at its bottom.
+        screen: String,
     }
 
     impl Fake {
@@ -1139,6 +1154,9 @@ mod tests {
         }
         fn used_mcps(&self, _: &str, _: &str) -> Vec<String> {
             self.used.clone()
+        }
+        fn screen(&self, _: &str) -> String {
+            self.screen.clone()
         }
     }
 
@@ -1561,6 +1579,64 @@ mod tests {
         assert!(calls.iter().any(|c| c.starts_with("note t6 The Claude account default has usage again after its 5-hour limit. Carry on")), "{calls:?}");
         assert!(calls.iter().any(|c| c == "tell back docs goes on: the default account has usage again."), "{calls:?}");
         assert_eq!(decisions.list(None, false)["count"], 0, "nothing waits: the card is gone");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every account out, one session waiting: at the reset Claude Code goes
+    /// on by itself ("Continue automatically at usage limit", on unless
+    /// turned off), and a note of the tower's would be a second turn. Before
+    /// the reset (a limit reset used) it still waits for that time: the
+    /// tower's note goes in.
+    #[test]
+    fn a_session_claude_code_goes_on_with_at_the_reset_isnt_told_again() {
+        let now = 1_794_580_600_000;
+        let limit = "● Running the tests.\n  ⎿  You've hit your 5-hour limit · resets 3pm";
+        let foot = "\n\n╭──────────────────────╮\n│ >                    │\n╰──────────────────────╯";
+        let waits = format!("{limit}\n     Continuing automatically 3pm{foot}");
+        let wont = format!("{limit}\n     Automatic continue was turned off · this task will not resume on its own{foot}");
+        // At the reset, as the session's screen and status are then: the calls made.
+        let at_reset = |screen: &str, state: &str| -> Vec<String> {
+            let (f, _, decisions, dir) = setup(Fake { t: Mutex::new(session("t5", "fix-login")), accounts: vec![acc("default")], now, ..Default::default() });
+            assert_eq!(f.limited(hit("t5"))["waiting"], true);
+            let resets = lock(&f.book).waiting[0].limit.resets_ms.expect("the reset is read");
+            let mut t = session("t5", "fix-login");
+            t["status"]["state"] = state.into();
+            let later = Arc::new(Fake { t: Mutex::new(t), accounts: vec![acc("default")], now: resets + 1_000, screen: screen.into(), ..Default::default() });
+            let f2 = Failover::with(dir.join("failover.json"), decisions.clone(), later.clone());
+            f2.tick();
+            assert!(!f2.holding("t5"), "it waits no more");
+            assert_eq!(decisions.list(None, false)["count"], 0, "the card is gone");
+            let _ = std::fs::remove_dir_all(&dir);
+            later.calls()
+        };
+        let noted = |calls: &[String]| calls.iter().any(|c| c.starts_with("note t5 The Claude account default has usage again after its 5-hour limit. Carry on"));
+        let told = |calls: &[String]| calls.iter().any(|c| c == "tell back fix-login goes on: the default account has usage again.");
+        // Claude Code says it goes on at the reset: the tower sends nothing.
+        let calls = at_reset(&waits, "idle");
+        assert!(!calls.iter().any(|c| c.starts_with("note t5")) && told(&calls), "{calls:?}");
+        // It went on already, and works: nothing either.
+        let calls = at_reset("", "working");
+        assert!(!calls.iter().any(|c| c.starts_with("note t5")) && told(&calls), "{calls:?}");
+        // Turned off, or a screen that says nothing of it: the tower's note, as before.
+        for screen in [wont.as_str(), limit, ""] {
+            let calls = at_reset(screen, "idle");
+            assert!(noted(&calls) && told(&calls), "{screen}: {calls:?}");
+        }
+        // Back before the reset (`tower failover clear` after a limit reset): Claude Code still
+        // waits for 3pm, so the tower's note goes in, whatever its screen says.
+        let (f, fake, _, dir) =
+            setup(Fake { t: Mutex::new(session("t5", "fix-login")), accounts: vec![acc("default")], now, screen: waits.clone(), ..Default::default() });
+        assert_eq!(f.limited(hit("t5"))["waiting"], true);
+        assert!(lock(&f.book).waiting[0].limit.resets_ms.is_some_and(|r| r > now));
+        assert_eq!(f.clear()["going_on"], 1);
+        for _ in 0..300 {
+            if !f.holding("t5") {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!f.holding("t5"));
+        assert!(noted(&fake.calls()), "{:?}", fake.calls());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
