@@ -242,15 +242,21 @@ impl Sessions {
 
     /// A conversation went on in `to`: the terminal it was in (`from`) is no
     /// longer its own (its entry goes, so it is never taken for it again).
-    pub fn moved(&self, from: &str, to: &str) {
+    /// `origin`: the conversation `to`'s is a copy of (`forked_from`), if it is one.
+    pub fn moved(&self, from: &str, to: &str, origin: &str) {
         let mut b = self.lock();
         let id = b.sessions.get(to).map(|s| s.session_id.clone()).unwrap_or_default();
+        let ours = |s: &str| s == id || (!origin.is_empty() && s == origin);
         let mut changed = false;
-        if b.sessions.get(from).is_some_and(|s| id.is_empty() || s.session_id == id) {
+        if b.sessions.get(from).is_some_and(|s| id.is_empty() || ours(&s.session_id)) {
             b.sessions.remove(from);
             changed = true;
         }
         if !id.is_empty() && b.ended.remove(&id).is_some() {
+            changed = true;
+        }
+        if !origin.is_empty() && b.ended.get(origin).is_some_and(|(t, _)| t == from) {
+            b.ended.remove(origin);
             changed = true;
         }
         if changed {
@@ -469,7 +475,7 @@ mod tests {
         let resumed = at("start", "t9", "s1", 300);
         assert_eq!(r.predecessor(&resumed).as_deref(), Some("t5"));
         r.apply(&resumed);
-        r.moved("t5", "t9");
+        r.moved("t5", "t9", "");
         assert_eq!(r.predecessor(&resumed), None, "taken once: t9 is its terminal now");
         // Still listed under its old terminal (its end not seen yet): that one.
         r.apply(&at("start", "t6", "s2", 400));
@@ -636,13 +642,18 @@ mod tests {
         };
         r.apply(&at("t5", "s1", "", 100));
         r.forget("t5");
-        assert_eq!(r.predecessor(&at("t9", "s2", "s1", 200)).as_deref(), Some("t5"));
-        // Its own id, where known, first.
-        r.apply(&at("t6", "s2", "", 300));
-        r.forget("t6");
-        assert_eq!(r.predecessor(&at("t9", "s2", "s1", 400)).as_deref(), Some("t6"));
+        let copy = at("t9", "s2", "s1", 200);
+        assert_eq!(r.predecessor(&copy).as_deref(), Some("t5"));
+        r.apply(&copy);
+        r.moved("t5", "t9", "s1");
+        assert_eq!(r.predecessor(&at("t10", "s3", "s1", 250)), None, "taken once: its original went on in t9");
+        // Its own id, where known, first: a copy whose original ran in t6 that was itself resumed in t7.
+        r.apply(&at("t6", "s4", "", 300));
+        r.apply(&at("t7", "s5", "", 310));
+        r.forget("t7");
+        assert_eq!(r.predecessor(&at("t8", "s5", "s4", 400)).as_deref(), Some("t7"));
         // A copy of nothing known: none.
-        assert_eq!(r.predecessor(&at("t9", "s7", "s8", 500)), None);
+        assert_eq!(r.predecessor(&at("t8", "s7", "s8", 500)), None);
         let _ = std::fs::remove_file(p);
     }
 
