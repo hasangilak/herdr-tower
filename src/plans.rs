@@ -175,13 +175,18 @@ pub fn planner_tab(planned: &str, address: &str, dir: &str, windows: &[crate::sp
 /// Runs `t`'s steps, each through `herdr` (a `herdr-app do …`, its
 /// answer), the stand-ins filled in from Herdr's answers: `space.new`'s
 /// `space` and `tab` (`NEW_SPACE`, `NEW_HOME`), `terminal.keep`'s `tab`
-/// (`KEPT_TAB`), else `kept` (the planner terminal's `herdr.tab` label,
-/// once it has its tab). A step whose stand-in Herdr never gave is passed.
-/// `terminal.keep` is tried `tries` times, `pause` between (Herdr knows the
-/// terminal a moment after `hc run`). If no space is made, or the planner
-/// gets no tab, `undo` puts things back and the error is returned. Any
-/// other step that fails is passed, and said in what is returned.
-pub fn drive(t: &PlannerTab, herdr: &mut dyn FnMut(&[String]) -> Result<Value>, kept: &dyn Fn() -> Option<String>, tries: usize, pause: &dyn Fn()) -> Result<Vec<String>> {
+/// (`KEPT_TAB`), else the planner terminal's `herdr.tab` label (`label`:
+/// its labels as `hc get` has them). A step whose stand-in Herdr never gave
+/// is passed. `terminal.keep` is tried `tries` times, `pause` between (Herdr
+/// knows the terminal a moment after `hc run`), the space it goes in shown
+/// again before each try (the user may have looked elsewhere meanwhile).
+/// Its tab must be in that space (its `herdr.space` label, when Herdr has
+/// set it): else it is taken away again (`terminal.park`: the planner runs
+/// on, hidden). If no space is made, a step before the tab fails, the
+/// planner gets no tab or a tab elsewhere, `undo` puts things back and the
+/// error is returned: never a tab in a space the plan isn't for. A step
+/// after it that fails is passed, and said in what is returned.
+pub fn drive(t: &PlannerTab, herdr: &mut dyn FnMut(&[String]) -> Result<Value>, label: &dyn Fn(&str) -> Option<String>, tries: usize, pause: &dyn Fn()) -> Result<Vec<String>> {
     let mut known: Vec<(&str, String)> = vec![];
     let fill = |step: &[String], known: &[(&str, String)]| -> Option<Vec<String>> {
         step.iter()
@@ -197,6 +202,9 @@ pub fn drive(t: &PlannerTab, herdr: &mut dyn FnMut(&[String]) -> Result<Value>, 
         }
     };
     let mut notes = vec![];
+    // The space shown for the planner's tab, and whether it has its tab yet.
+    let mut select: Option<Vec<String>> = None;
+    let mut kept = false;
     for step in &t.steps {
         let Some(step) = fill(step, &known) else { continue };
         match step[0].as_str() {
@@ -217,11 +225,17 @@ pub fn drive(t: &PlannerTab, herdr: &mut dyn FnMut(&[String]) -> Result<Value>, 
                 for i in 0..tries.max(1) {
                     if i > 0 {
                         pause();
+                        if let Some(sel) = &select
+                            && let Err(e) = herdr(sel)
+                        {
+                            put_back(&known, herdr);
+                            return Err(e);
+                        }
                     }
                     match herdr(&step) {
                         Ok(v) => {
                             last = None;
-                            if let Some(tab) = v["tab"].as_str().filter(|s| !s.is_empty()).map(String::from).or_else(kept) {
+                            if let Some(tab) = v["tab"].as_str().filter(|s| !s.is_empty()).map(String::from).or_else(|| label("herdr.tab")) {
                                 known.push((KEPT_TAB, tab));
                             }
                             break;
@@ -233,9 +247,26 @@ pub fn drive(t: &PlannerTab, herdr: &mut dyn FnMut(&[String]) -> Result<Value>, 
                     put_back(&known, herdr);
                     return Err(e);
                 }
+                kept = true;
+                let want = fill(std::slice::from_ref(&t.space), &known).and_then(|v| v.into_iter().next());
+                if let (Some(want), Some(at)) = (want, label("herdr.space"))
+                    && want != at
+                {
+                    let address = step.iter().position(|a| a == "--terminal").and_then(|i| step.get(i + 1)).cloned().unwrap_or_default();
+                    let _ = herdr(&["terminal.park".to_string(), "--terminal".into(), address]);
+                    put_back(&known, herdr);
+                    bail!("the planner's tab went to another space ({at}, not {want}): taken away again");
+                }
             }
             _ => {
+                if step[0] == "space.select" && !kept {
+                    select = Some(step.clone());
+                }
                 if let Err(e) = herdr(&step) {
+                    if !kept {
+                        put_back(&known, herdr);
+                        return Err(e);
+                    }
                     notes.push(format!("{e:#}"));
                 }
             }
