@@ -2804,7 +2804,8 @@ fn start(
     let asked_account = account.map(str::trim).filter(|a| !a.is_empty()).map(String::from);
     // The space first: it may say which machine the session runs on. One
     // that doesn't exist yet is made below; of several, the closest is taken.
-    let spaces = if space.is_some() || on.is_none() { spaces::windows() } else { vec![] };
+    // (And the space the window shows, to give it back: whichever it is, the planner's own too.)
+    let (spaces, shown) = if space.is_some() || on.is_none() { spaces::windows_shown_open().unwrap_or_default() } else { (vec![], None) };
     let mut notes: Vec<String> = vec![];
     // None named: the space of whoever runs it (a space's tower: its own,
     // never the one the window happens to show), else the window's.
@@ -2973,15 +2974,15 @@ fn start(
     let how = accounts::Start { name, cwd: cwd.as_deref(), on, task: &first, account: account.as_deref(), cca: &cca, todo_tools, advisor: advisor.as_deref() };
     let opened = (|| -> Result<(String, Option<String>)> {
         Ok(match (&target, &new_space) {
-            (Some(sp), _) => (start_in_space(sp, &how, &spaces)?, Some(sp.name.clone())),
+            (Some(sp), _) => (start_in_space(sp, &how, shown.as_ref())?, Some(sp.name.clone())),
             (None, Some(name)) => {
                 notes.push(format!("made the space \"{name}\""));
                 // In a worktree: the space opens on a home tab beside its worktrees, so
                 // Herdr shows it as a space of its own, never nested under the repo's.
                 let home = made.as_ref().filter(|_| on.is_none()).and_then(|m| worktrees::home_of(&m.place.path));
                 let address = match home {
-                    Some(home) => new_space_at_home(name, &home, &how, &spaces)?,
-                    None => new_space_with(name, &how, &spaces)?,
+                    Some(home) => new_space_at_home(name, &home, &how, shown.as_ref())?,
+                    None => new_space_with(name, &how, shown.as_ref())?,
                 };
                 (address, Some(name.clone()))
             }
@@ -3580,8 +3581,8 @@ fn list_line(what: &str, v: &Value) {
 }
 
 /// A new tab in `sp` running the session (Herdr's `tab.new`), and the window
-/// left on the space it showed. Returns the terminal's address.
-fn start_in_space(sp: &spaces::Window, how: &accounts::Start, all: &[spaces::Window]) -> Result<String> {
+/// left on the space it showed (`shown`). Returns the terminal's address.
+fn start_in_space(sp: &spaces::Window, how: &accounts::Start, shown: Option<&spaces::Window>) -> Result<String> {
     let argv = serde_json::to_string(&accounts::command(how))?;
     let folder = how.cwd.map(String::from).unwrap_or_else(|| sp.folder.clone());
     let mut args = vec!["do", "tab.new", "--space", &sp.id, "--name", how.name, "--argv", &argv];
@@ -3604,7 +3605,7 @@ fn start_in_space(sp: &spaces::Window, how: &accounts::Start, all: &[spaces::Win
     let label = format!("tower.name={}", how.name);
     let _ = hc::run(&["label", &address, &label]);
     // tab.new shows the new tab; give the window back to the space it showed.
-    if let Some(was) = all.iter().find(|s| s.active)
+    if let Some(was) = shown
         && was.id != sp.id
     {
         let _ = std::process::Command::new(config::herdr_app_bin()).args(["do", "space.select", "--id", &was.id]).output();
@@ -3614,7 +3615,7 @@ fn start_in_space(sp: &spaces::Window, how: &accounts::Start, all: &[spaces::Win
 
 /// A new space called `name`, its first tab the session (as `tab.new` would
 /// make it in a space that exists): its address.
-fn new_space_with(name: &str, how: &accounts::Start, all: &[spaces::Window]) -> Result<String> {
+fn new_space_with(name: &str, how: &accounts::Start, shown: Option<&spaces::Window>) -> Result<String> {
     let argv = serde_json::to_string(&accounts::command(how))?;
     let folder = how.cwd.map(String::from).unwrap_or_default();
     let mut args = vec!["do", "space.new", "--name", name, "--tab", how.name, "--argv", &argv];
@@ -3639,7 +3640,7 @@ fn new_space_with(name: &str, how: &accounts::Start, all: &[spaces::Window]) -> 
     let label = format!("tower.name={}", how.name);
     let _ = hc::run(&["label", &address, &label]);
     // space.new shows the new space; give the window back to the one it showed.
-    if let Some(was) = all.iter().find(|s| s.active) {
+    if let Some(was) = shown {
         let _ = std::process::Command::new(config::herdr_app_bin()).args(["do", "space.select", "--id", &was.id]).output();
     }
     Ok(address)
@@ -3650,7 +3651,7 @@ fn new_space_with(name: &str, how: &accounts::Start, all: &[spaces::Window]) -> 
 /// tab after it: the session's address. Herdr's sidebar places a space by
 /// its first terminal's folder and nests one in a worktree under the
 /// space that holds the repo's own checkout; the home tab is in none.
-fn new_space_at_home(name: &str, home: &str, how: &accounts::Start, all: &[spaces::Window]) -> Result<String> {
+fn new_space_at_home(name: &str, home: &str, how: &accounts::Start, shown: Option<&spaces::Window>) -> Result<String> {
     let args = ["do", "space.new", "--name", name, "--tab", name, "--folder", home];
     let out = match std::process::Command::new(config::herdr_app_bin()).args(args).stdin(std::process::Stdio::null()).output() {
         Ok(o) => o,
@@ -3664,11 +3665,11 @@ fn new_space_at_home(name: &str, home: &str, how: &accounts::Start, all: &[space
     let _ = hc::run(&["label", terminal, worktrees::LABEL_HOME, &format!("tower.name={name}")]);
     let made = spaces::windows().into_iter().find(|w| w.name == name && w.machine.is_none());
     let address = match made {
-        Some(sp) => start_in_space(&sp, how, all),
+        Some(sp) => start_in_space(&sp, how, shown),
         None => Err(anyhow::anyhow!("herdr-app made the space \"{name}\", but its window doesn't list it")),
     };
     // space.new shows the new space; give the window back to the one it showed.
-    if let Some(was) = all.iter().find(|s| s.active) {
+    if let Some(was) = shown {
         let _ = std::process::Command::new(config::herdr_app_bin()).args(["do", "space.select", "--id", &was.id]).output();
     }
     address

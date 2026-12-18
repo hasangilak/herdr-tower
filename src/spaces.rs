@@ -272,7 +272,12 @@ pub fn needs_you_line(space: &str, text: &str) -> String {
 }
 
 /// The space a terminal is in: Herdr's `where` label reads "<space> / <tab>".
+/// The planner is in none, wherever its tab is (`crate::plans::planner_tab`):
+/// it is the tower's, and its own space is no space of the user's.
 pub fn space_of(t: &Value) -> Option<String> {
+    if crate::hc::name(t).is_some_and(crate::plans::is_planner) {
+        return None;
+    }
     t["labels"]["where"].as_str().and_then(|w| w.split(" / ").next()).map(str::trim).filter(|s| !s.is_empty()).map(String::from)
 }
 
@@ -476,6 +481,19 @@ pub fn windows_open() -> Option<Vec<Window>> {
 pub fn windows_all() -> Vec<Window> {
     let Ok(out) = std::process::Command::new(config::herdr_app_bin()).arg("ls").stdin(std::process::Stdio::null()).output() else { return vec![] };
     windows_all_from(&serde_json::from_slice(&out.stdout).unwrap_or_default())
+}
+
+/// `windows_open`, and the space the window shows, whichever it is (the
+/// planner's own too: the window is given back to it), from one look.
+pub fn windows_shown_open() -> Option<(Vec<Window>, Option<Window>)> {
+    let out = std::process::Command::new(config::herdr_app_bin()).arg("ls").stdin(std::process::Stdio::null()).output().ok()?;
+    let v: Value = serde_json::from_slice(&out.stdout).ok()?;
+    v["spaces"].is_array().then(|| windows_shown_from(&v))
+}
+
+/// `windows_from`, and the space `herdr-app ls` (`v`) shows.
+pub fn windows_shown_from(v: &Value) -> (Vec<Window>, Option<Window>) {
+    (windows_from(v), windows_all_from(v).into_iter().find(|w| w.active))
 }
 
 /// Herdr's spaces (`herdr-app ls`), but the planner's own
@@ -1042,6 +1060,37 @@ fn starting_in_a_space_never_stops_to_ask() {
     }
     assert_eq!(best_window(" sandbox ", &l), Placing::New("sandbox".into()));
     assert_eq!(best_window("sandbox", &[]), Placing::New("sandbox".into()));
+}
+
+/// The planner is in no space of the user's, wherever its tab is: what is
+/// written about it (a failover's account line, a note) names none, so no
+/// list of spaces gets its own; and the window is given back to whichever
+/// space it showed, the planner's own too.
+#[test]
+fn the_planner_is_in_no_space_of_the_users() {
+    let term = |name: Option<&str>, place: &str| json!({ "address": "t9", "name": name, "labels": { "where": place } });
+    assert_eq!(space_of(&term(Some(crate::plans::PLANNER), "planner: recipe-search / planner: recipe-search")), None);
+    assert_eq!(space_of(&term(Some(crate::plans::PLANNER), "sandbox / planner: sandbox")), None, "in a space of the user's too: it is the tower's");
+    assert_eq!(space_of(&term(None, "sandbox / api")), Some("sandbox".into()));
+    assert_eq!(space_of(&term(Some("api-tests"), " sandbox / api-tests")), Some("sandbox".into()));
+    let mut labelled = term(None, "sandbox / x");
+    labelled["labels"]["tower.name"] = crate::plans::PLANNER.into();
+    assert_eq!(space_of(&labelled), None, "known by its tower name too");
+    // Every space the tower knows: Herdr's (the planner's own left out) and the history's.
+    let tab = |n: Option<&str>| json!({ "id": "tb", "terminals": [{ "terminal": "t1", "name": n }] });
+    let v = json!({ "spaces": [
+        { "id": "sp1", "name": "sandbox", "tabs": [tab(None)] },
+        { "id": "sp2", "name": "planner: recipe-search", "active": true, "tabs": [tab(Some(crate::plans::PLANNER))] },
+    ]});
+    let entries = vec![Entry { kind: "account".into(), space: space_of(&term(Some(crate::plans::PLANNER), "planner: recipe-search / planner: recipe-search")), ..Default::default() }];
+    assert_eq!(known(&live_from(&v), &entries, &Spaces::default()), ["sandbox"]);
+    // The window shows the planner's space: it is no space to place in, and still the one to give back.
+    let (list, shown) = windows_shown_from(&v);
+    assert_eq!((list.iter().map(|w| w.id.as_str()).collect::<Vec<_>>(), shown.map(|w| w.id)), (vec!["sp1"], Some("sp2".to_string())));
+    let mut v2 = v.clone();
+    (v2["spaces"][0]["active"], v2["spaces"][1]["active"]) = (true.into(), false.into());
+    assert_eq!(windows_shown_from(&v2).1.map(|w| w.id), Some("sp1".to_string()));
+    assert_eq!(windows_shown_from(&json!({ "spaces": [] })), (vec![], None));
 }
 
 /// The planner's own space (`crate::plans::planner_tab`) is the tower's:

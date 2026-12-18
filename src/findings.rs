@@ -602,6 +602,17 @@ pub fn fork_position(order: &[String], source: &str, new: &str) -> Option<usize>
     Some(if me < src { src + 1 } else { src + 2 })
 }
 
+/// The `space.move` that puts `new` right after `source` (its id and
+/// position), from `herdr-app ls` (`v`): Herdr's own order, every space in
+/// it (the planner's own too: `space.move` counts them all). None: nothing
+/// to move.
+pub fn fork_move(v: &Value, source: &str, new: &str) -> Option<(String, usize)> {
+    let list = crate::spaces::windows_all_from(v);
+    let order: Vec<String> = list.iter().map(|w| w.name.clone()).collect();
+    let to = fork_position(&order, source, new)?;
+    Some((list.iter().find(|w| w.name.eq_ignore_ascii_case(new.trim()))?.id.clone(), to))
+}
+
 /// The spun-out space `new` right after `source` in Herdr's window, and the
 /// link kept on its mission (`Mission::spun_from`). Says what it did.
 fn place_after(source: &str, new: &str) -> String {
@@ -614,14 +625,16 @@ fn place_after(source: &str, new: &str) -> String {
             m.spun_from = Some(source.to_string());
         }
     });
-    let Some(list) = crate::spaces::windows_open() else { return "Herdr's window didn't answer: not placed".into() };
-    let order: Vec<String> = list.iter().map(|w| w.name.clone()).collect();
-    let (Some(to), Some(me)) = (fork_position(&order, source, new), list.iter().find(|w| w.name.eq_ignore_ascii_case(new))) else {
+    let ls = std::process::Command::new(crate::config::herdr_app_bin()).arg("ls").stdin(std::process::Stdio::null()).output();
+    let Some(v) = ls.ok().and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok()).filter(|v| v["spaces"].is_array()) else {
+        return "Herdr's window didn't answer: not placed".into();
+    };
+    let Some((id, to)) = fork_move(&v, source, new) else {
         return format!("right after {source}");
     };
     let index = to.to_string();
     let ok = std::process::Command::new(crate::config::herdr_app_bin())
-        .args(["do", "space.move", "--id", &me.id, "--index", &index])
+        .args(["do", "space.move", "--id", &id, "--index", &index])
         .stdin(std::process::Stdio::null())
         .output()
         .is_ok_and(|o| o.status.success());
@@ -2428,6 +2441,23 @@ mod tests {
         let mut f = b.findings[0].clone();
         f.again.push("s › first (t1pd)".into());
         assert_eq!(again_addresses(&f), ["t1pm"]);
+    }
+
+    /// Herdr's `space.move` counts every space in its window, the planner's
+    /// own too (which the tower lists as none of the user's): the position
+    /// is counted in Herdr's own list.
+    #[test]
+    fn a_spun_out_space_is_placed_by_herdrs_own_order_the_planners_space_counted() {
+        let sp = |id: &str, name: &str, terminal: Option<&str>| json!({ "id": id, "name": name, "tabs": [{ "id": format!("tb-{id}"), "terminals": [{ "terminal": "t1", "name": terminal }] }] });
+        let v = json!({ "spaces": [
+            sp("sp-plan", "planner: recipe-search", Some(crate::plans::PLANNER)),
+            sp("sp-src", "support", None),
+            sp("sp-b", "billing-report", None),
+            sp("sp-new", "support \u{203a} bug-x", None),
+        ]});
+        assert_eq!(fork_move(&v, "support", "support \u{203a} bug-x"), Some(("sp-new".into(), 3)), "third in Herdr's list: right after support");
+        assert_eq!(fork_move(&v, "support", "billing-report"), None, "right after it already");
+        assert_eq!(fork_move(&v, "nowhere", "support \u{203a} bug-x"), None);
     }
 
     #[test]
