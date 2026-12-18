@@ -1891,6 +1891,23 @@ Review { "key": "owner/repo#12", "repo", "number", "url", "title", "base", "head
   isn't agreed: 2 critical issues open, round 2.", "… the reviewer and the
   owner disagree after 3 rounds.", "Its review ended without agreement."
   The merge stays the user's: it never blocks it.
+- **Its merge comes after its review.** No merge card while the review
+  is at work, and no other card asking the merge either: a session's
+  turn-end wait that is wholly the merge of a PR whose review is at work
+  ("it needs your merge; after that I watch the rollout", the PR named in it or only
+  in its message; `decisions::merge_ask`) is held by the tower as it comes
+  (`REVIEW_WAITS`): out of the queue, never said, written down in the
+  record. Once the review agrees, the PR's merge card asks the merge and
+  takes the wait in (`fold_waits_into_merges`, which reads it the same
+  way). It comes back to the user only when the review is over without a
+  merge card: its reviewer waits for room to open, the PR is followed no
+  more, or the PR closed a minute ago and its merge didn't settle it. A
+  wait that asks more than the merge, a session's dialog, and a wait
+  about a PR with no review are shown as before. A new PR found as its
+  session's turn ends on it waits for the user only once its review has
+  begun (`Prs::found_as`): a merge card synced in between (another PR's
+  change, while Herdr is asked for the reviewer's terminal) never asks a
+  merge no review has seen.
 - **The state** has `reviews`: every review not over and those over in the
   last day, the latest first (`Review` + `chip`).
 

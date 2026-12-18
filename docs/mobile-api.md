@@ -518,7 +518,9 @@ The state (`GET /v1/state`, event `state`):
 one not over and those over in the last day, the latest first (`status`:
 `reviewing`, `changes`, `agreed`, `stuck`, `ended`; `line`: the last word
 on it, a report's, the owner's, the agreement's or why it ended; `chip`:
-what the PR's chip says). The PR itself carries the short form (`review`).
+what the PR's chip says). The PR itself carries the short form (`review`),
+with `"waits_to_open": true` while its reviewer waits for room to open (left
+out otherwise).
 
 `work` is what the brain is doing right now, as the panel's working line shows
 it ("Delegating to orb-rust · 12s"): `{"word": "Delegating", "detail": "to

@@ -1722,12 +1722,11 @@ impl Asks {
                 .iter()
                 .filter(|s| questions::is_wait(&s.reason) && s.status != "answered")
                 .filter_map(|s| {
-                    let words = format!("{} {}", s.title, s.tabs.iter().map(|t| t.question.as_str()).collect::<Vec<_>>().join(" "));
-                    if !words.to_lowercase().contains("merg") {
-                        return None;
-                    }
+                    // As the tower's hold of a wait under review reads it (`decisions::merge_ask`): the PR may be named in its message only.
+                    let request = format!("{} {}", s.title, s.tabs.iter().map(|t| t.question.as_str()).collect::<Vec<_>>().join(" "));
+                    let message = if s.message.is_empty() { &s.detail } else { &s.message };
                     let space = |m: &Option<String>| m.as_deref().map(str::to_lowercase) == s.space.as_deref().map(str::to_lowercase);
-                    let (id, ..) = merges.iter().find(|(_, sp, prs)| space(sp) && prs.iter().any(|(repo, n)| names_pr(&words, repo, *n)))?;
+                    let (id, ..) = merges.iter().find(|(_, sp, prs)| space(sp) && prs.iter().any(|(repo, n)| crate::decisions::merge_ask(&request, message, repo, *n)))?;
                     Some((s.session.clone(), s.id.clone(), id.clone()))
                 })
                 .collect()
@@ -3872,6 +3871,48 @@ mod tests {
         assert_eq!(open.iter().filter(|k| *k == "merge").count(), 1);
         assert_eq!(open.len(), 3, "the merge card, #932's wait, and the sign-in");
         assert!(a.get(&merge.id).is_none() && a.get(&other.id).is_some() && a.get(&sign.id).is_some());
+    }
+
+    /// 18 Dec: a release PR's reviewer was at work when its session ended
+    /// its turn waiting for the user to merge it, to watch the rollout
+    /// after: the wait was said and counted at once, and the user merged
+    /// before the review was over. Now it is
+    /// held, unsaid and uncounted, while the review runs; once the review
+    /// agrees, its PR's merge card asks the merge and the wait goes into it
+    /// (the PR named only in its message, not in what it asks).
+    #[test]
+    fn a_wait_to_merge_a_pr_under_review_waits_for_the_review_then_goes_into_its_merge_card() {
+        let (a, d, user) = deciding(|| crate::tell::Level::Decisions);
+        let space = "checkout-flow";
+        let review = |status: &str| crate::reviews::Brief { status: status.into(), ..Default::default() };
+        let pr = |status: &str| crate::prs::Pr {
+            repo: "acme/shop-api".into(),
+            number: 41,
+            base: "main".into(),
+            state: "open".into(),
+            mergeable: "mergeable".into(),
+            session: "tw-r1".into(),
+            space: Some(space.into()),
+            waiting: true,
+            found_ms: 1_000,
+            review: Some(review(status)),
+            ..Default::default()
+        };
+        d.sync_prs(&[pr("reviewing")]);
+        let msg = "Release PR #41 (dev into main) has passed its checks. Over to you for the merge now; afterwards I watch the rollout and post once production is live.";
+        assert!(!questions::waits_for_user(msg).unwrap().contains("#41"), "what it asks names no PR: only its message does");
+        let req = questions::waits_for_user(msg).unwrap();
+        let set = a.waiting_in(Some(space.into()), "tw-r1", "shop", None, msg, &req, "", false, false).unwrap();
+        assert!(user.lock().unwrap().is_empty(), "nothing said while its review runs: {:?}", user.lock().unwrap());
+        assert_eq!(d.list(None, false)["count"], 0, "not counted");
+        let st = a.shared.get();
+        assert!(st.decisions.iter().all(|v| v["hold"].is_object()), "no card in the queue: {:?}", st.decisions);
+        // The review agrees: one merge card, the wait in it.
+        d.sync_prs(&[pr("agreed")]);
+        assert_eq!(a.fold_waits_into_merges(), vec![set.id.clone()]);
+        let open: Vec<String> = d.list(None, false)["decisions"].as_array().unwrap().iter().map(|c| c["kind"].as_str().unwrap().to_string()).collect();
+        assert_eq!(open, ["merge"], "only its merge card");
+        assert!(a.get(&set.id).is_none());
     }
 
     /// The report: two decisions in one space, one a PR's merge card. The

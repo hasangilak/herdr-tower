@@ -1218,6 +1218,52 @@ pub fn merge_links(text: &str, detail: &str) -> Vec<(String, u64)> {
 /// Why the tower holds a merge raise itself.
 pub const MERGE_RAISE_WAITS: &str = "until its PR's merge card: the merge is asked there";
 
+/// Why the tower holds a session's wait for the user to merge a PR whose
+/// review is at work: the merge is the user's only once the review agrees,
+/// on its merge card, which the wait goes into (`questions::fold_waits_into_merges`).
+pub const REVIEW_WAITS: &str = "until its PR's review is over: the merge is asked on its merge card, once the review agrees";
+
+/// How long a held wait about a PR that merged or closed stays held: the
+/// merge settles the waits wholly about it (`settled_by_merge`), just after.
+const CLOSED_GRACE_MS: u64 = 60_000;
+
+/// A "waits for you" ask that is the merge of `repo`#`number`: every part
+/// of its request (`request`: its title and questions) that asks the user
+/// something says merge, and it names that PR there, or names no PR there
+/// and that one in its message (`message`). "It needs your merge; then I watch
+/// the rollout" with "PR #41 is ready" in its message is; "merge #41, and which
+/// colour?" isn't (it asks more than the merge). Both the tower's hold of a
+/// wait under review and its fold into the merge card read it this way.
+pub fn merge_ask(request: &str, message: &str, repo: &str, number: u64) -> bool {
+    let low = request.to_lowercase();
+    if !low.contains("merg") {
+        return false;
+    }
+    // Each sentence that asks the user something (a question, or an ask) is
+    // about the merge, and so is each part of a question that is one of its
+    // own ("merge #41, and which colour should the button be?").
+    const ASKING: [&str; 16] = ["which", "what", "when", "where", "who", "why", "how", "should", "shall", "can", "could", "do", "does", "is", "are", "would"];
+    let own_question = |part: &str| !part.contains("merg") && part.split_whitespace().next().is_some_and(|w| ASKING.contains(&w));
+    let asks_more = low.split_inclusive(['.', '?', '!', ';', '\n']).map(str::trim).any(|s| {
+        (!s.contains("merg") && (s.ends_with('?') || crate::questions::asks_the_user(s)))
+            || (s.ends_with('?') && s.replace(" and ", ",").replace(" or ", ",").split(',').map(str::trim).any(own_question))
+    });
+    if asks_more {
+        return false;
+    }
+    let names = |t: &str| crate::daemon::asks::names_pr(t, repo, number);
+    names(request) || (pr_numbers(request).is_empty() && crate::prs::links(request).is_empty() && names(message))
+}
+
+/// A PR whose review is at work, as the book keeps it for the waits that
+/// ask its merge (`Book::at_review`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AtReview {
+    pub repo: String,
+    pub number: u64,
+    pub space: Option<String>,
+}
+
 /// What a merge raise (`tower raise --why merge`) came to, in words for
 /// whoever raised it and the session it is about: the tower doesn't put a
 /// PR's merge to the user on its own, but on the PR's merge card, made once
@@ -1315,6 +1361,13 @@ pub struct Book {
     /// daemon to tell once (`Decisions::change` takes them).
     #[serde(skip)]
     pub came_back: Vec<(String, String)>,
+    /// The open PRs whose review is at work, as the PRs last stood (`sync_merges`).
+    #[serde(skip)]
+    pub at_review: Vec<AtReview>,
+    /// Waits the tower held in this change because their PR's review is at
+    /// work (id, `owner/name#n`), for the daemon to write down (`Decisions::change`).
+    #[serde(skip)]
+    pub review_held: Vec<(String, String)>,
 }
 
 impl Book {
@@ -1666,7 +1719,65 @@ impl Book {
         for (id, state) in over {
             ch.closed.extend(self.close(&id, state, now));
         }
+        // A wait for a merge under review is held as it comes: never shown, never said.
+        self.hold_merge_waits(now);
         ch
+    }
+
+    /// The PRs a wait asks the user to merge (`merge_ask`), of `prs` (repo,
+    /// number, space): those in the wait's space. Its message may name
+    /// more than one ("release PR #41 … after #12 went out").
+    fn merge_wait_prs<'a, T>(d: &Decision, prs: &'a [T], of: impl Fn(&T) -> (&str, u64, Option<&str>)) -> Vec<&'a T> {
+        if d.kind != Kind::Question || !crate::questions::is_wait(&d.why) {
+            return vec![];
+        }
+        prs.iter()
+            .filter(|p| {
+                let (repo, n, space) = of(p);
+                space_part(space) == space_part(d.space.as_deref()) && merge_ask(&d.title, d.read(), repo, n)
+            })
+            .collect()
+    }
+
+    /// Waits that ask the user to merge a PR whose review is at work
+    /// (`at_review`) go on hold, the tower's: out of the queue and unsaid
+    /// until the review is over (`free_merge_waits`), or its merge card
+    /// takes them in.
+    fn hold_merge_waits(&mut self, now: u64) {
+        let at = std::mem::take(&mut self.at_review);
+        for d in self.open.iter_mut().filter(|d| d.hold.is_none()) {
+            let Some(p) = Self::merge_wait_prs(d, &at, |p| (p.repo.as_str(), p.number, p.space.as_deref())).into_iter().next() else { continue };
+            d.hold = Some(Hold { reason: REVIEW_WAITS.into(), by: "tower".into(), since_ms: now, until_prs: vec![], weighed: vec![], seen: d.seen(), expires_ms: None });
+            self.review_held.push((d.id.clone(), format!("{}#{}", p.repo, p.number)));
+        }
+        self.at_review = at;
+    }
+
+    /// Waits held for their PR's review come back once it is over and no
+    /// merge card took them in: the review stuck or ended, its reviewer
+    /// waiting for room, its PR closed a minute ago (one the merge didn't
+    /// settle), or gone. One whose PR has its merge card stays: that card is
+    /// where it goes. Of the PRs it names, any one still under way keeps it
+    /// (one merged long ago, named beside it, doesn't let it go).
+    fn free_merge_waits(&mut self, prs: &[Pr], now: u64) {
+        let in_card = |b: &Book, key: &str| b.open.iter().any(|m| m.kind == Kind::Merge && m.prs.iter().any(|r| r.key.eq_ignore_ascii_case(key)));
+        let mut back = vec![];
+        for d in self.open.iter().filter(|d| d.hold.as_ref().is_some_and(|h| h.by == "tower" && h.reason == REVIEW_WAITS)) {
+            let named = Self::merge_wait_prs(d, prs, |p| (p.repo.as_str(), p.number, p.space.as_deref()));
+            let just_closed = |p: &Pr| !p.open() && p.closed_ms.is_some_and(|c| now.saturating_sub(c) < CLOSED_GRACE_MS);
+            if named.iter().any(|p| p.review_at_work() || in_card(self, &p.key()) || just_closed(p)) {
+                continue;
+            }
+            let why = match named.iter().find(|p| p.open()).or(named.first()).copied() {
+                Some(p) if !p.open() => format!("PR #{} was {}, and this still waits for you", p.number, if p.state == "merged" { "merged" } else { "closed" }),
+                Some(p) => format!("PR #{}'s review is over without its merge card ({})", p.number, p.review.as_ref().map(|r| if r.waits_to_open { "its reviewer waits for room" } else { r.status.as_str() }).unwrap_or("no review")),
+                None => "the PR it waits on isn't followed any more".into(),
+            };
+            back.push((d.id.clone(), why));
+        }
+        for (id, why) in back {
+            let _ = self.unhold(&id, &why, now);
+        }
     }
 
     /// The PRs (`owner/name#n`) whose merge card the user put on hold:
@@ -1736,6 +1847,10 @@ impl Book {
         for (id, state) in over {
             ch.closed.extend(if state == State::Answered { self.answered(&id, "merged", now) } else { self.close(&id, state, now) });
         }
+        // Waits that ask a merge: held while its PR's review is at work, back when it is over without a card.
+        self.at_review = prs.iter().filter(|p| p.review_at_work()).map(|p| AtReview { repo: p.repo.clone(), number: p.number, space: p.space.clone() }).collect();
+        self.hold_merge_waits(now);
+        self.free_merge_waits(prs, now);
         self.settle_merge_raises(prs, now, &mut ch);
         // What a decision on hold waits for merged: it comes back.
         self.wake_on_merged(prs, now);
@@ -3985,6 +4100,127 @@ mod tests {
         assert!(card.options.iter().any(|o| o.label.starts_with("Merge ")), "{:?}", card.options);
         assert_eq!(b.closed.iter().find(|c| c.id == r.id).map(|c| (c.state, c.answer.starts_with("in the merge card"))), Some((State::Stopped, true)));
         assert_eq!(b.open.len(), 1);
+    }
+
+    /// 18 Dec: a release PR's reviewer was at work when its session ended
+    /// its turn waiting for the user's merge, to watch the rollout after (the
+    /// PR named only in its message): that wait was shown and said at once,
+    /// and the user merged before the review was over. A wait that is the
+    /// merge of a PR whose review is at work is now held by the tower as it
+    /// comes (never in the queue, never said), stays held while the review
+    /// runs, and its PR's merge card, once the review agrees, is where the
+    /// merge is asked.
+    #[test]
+    fn a_wait_to_merge_a_pr_under_review_is_held_until_its_merge_card() {
+        const SHOP: &str = "checkout-flow";
+        let review = |status: &str| crate::reviews::Brief { status: status.into(), ..Default::default() };
+        let release = |status: &str| Pr { repo: "acme/shop-api".into(), review: Some(review(status)), ..pr(41, "main", "t7", SHOP, "passing") };
+        let wait = |request: &str, message: &str| {
+            let mut set = questions::wait_set("t7", "s-t7", message, request, "");
+            set.space = Some(SHOP.into());
+            crate::daemon::card::sync(&mut set);
+            set
+        };
+        let merge_wait = wait("It needs your merge; after that I watch the rollout and post when it is live.", "Release PR #41 (dev into main) has passed its checks. It needs your merge; after that I watch the rollout and post when it is live.");
+        let mut b = Book::default();
+        assert!(b.sync_merges(&[release("reviewing")], MIN).fresh.is_empty(), "under review: no merge card");
+        let ch = b.sync_questions(&asked_all(std::slice::from_ref(&merge_wait)), &|_| State::Stopped, MIN + 1_000);
+        assert_eq!(ch.fresh.len(), 1);
+        let id = ch.fresh[0].clone();
+        let d = b.find(&id).unwrap();
+        assert_eq!(d.hold.as_ref().map(|h| (h.by.as_str(), h.reason.as_str())), Some(("tower", REVIEW_WAITS)), "held as it comes");
+        assert_eq!(b.review_held, [(id.clone(), "acme/shop-api#41".to_string())], "written down once");
+        assert_eq!(b.open.iter().filter(|d| !d.held()).count(), 0, "nothing in the queue while the review runs");
+        // The review takes its rounds: still held, however long (no expiry, no wake).
+        b.sync_merges(&[release("changes")], 5 * MIN);
+        b.sync_merges(&[release("reviewing")], 30 * MIN);
+        assert!(b.wake(3 * 60 * MIN).is_empty());
+        assert!(b.find(&id).unwrap().held());
+        // The review agrees: the merge card, and the wait stays held for it to take in (`fold_waits_into_merges`).
+        let ch = b.sync_merges(&[release("agreed")], 40 * MIN);
+        assert_eq!(ch.fresh.len(), 1);
+        assert_eq!(b.find(&ch.fresh[0]).unwrap().kind, Kind::Merge);
+        assert!(b.find(&id).unwrap().held(), "its card asks the merge, not the wait");
+        assert!(b.came_back.is_empty());
+    }
+
+    /// A held wait comes back to the user when its PR's review is over and no
+    /// merge card took it in: its reviewer waits for room to open, the PR
+    /// merged or closed (after the minute its merge has to settle it), or
+    /// it isn't followed any more. Never held: a wait that asks more than
+    /// the merge, one about another PR or one in another space, and one
+    /// about a PR with no review.
+    #[test]
+    fn a_held_merge_wait_comes_back_when_the_review_ends_without_a_merge_card() {
+        const SHOP: &str = "checkout-flow";
+        let review = |status: &str| crate::reviews::Brief { status: status.into(), ..Default::default() };
+        let under = |n: u64| Pr { repo: "acme/shop-api".into(), review: Some(review("reviewing")), ..pr(n, "dev", "t7", SHOP, "passing") };
+        let wait = |request: &str, space: &str| {
+            let mut set = questions::wait_set("t7", "s-t7", request, request, "");
+            set.space = Some(space.into());
+            crate::daemon::card::sync(&mut set);
+            set
+        };
+        let held_in = |prs: &[Pr], request: &str, space: &str| {
+            let mut b = Book::default();
+            b.sync_merges(prs, MIN);
+            let ch = b.sync_questions(&asked_all(&[wait(request, space)]), &|_| State::Stopped, 2 * MIN);
+            let id = ch.fresh[0].clone();
+            (b, id)
+        };
+        let ask = "Please merge #41 when you're ready.";
+        // Never held.
+        for (prs, request, space, why) in [
+            (vec![under(41)], "Merge #41, and which colour should the new button be?", SHOP, "asks more than the merge"),
+            (vec![under(41)], "Please merge #42 when you're ready.", SHOP, "another PR"),
+            (vec![under(41)], ask, "billing", "another space"),
+            (vec![Pr { review: None, ..under(41) }], ask, SHOP, "no review"),
+            (vec![Pr { review: Some(crate::reviews::Brief { waits_to_open: true, ..review("reviewing") }), ..under(41) }], ask, SHOP, "its reviewer waits for room"),
+            (vec![under(41)], "Can you check the staging login works?", SHOP, "no merge asked"),
+        ] {
+            let (b, id) = held_in(&prs, request, space);
+            assert!(!b.find(&id).unwrap().held(), "{why}: shown");
+        }
+        // A session's question that isn't a wait (its dialog blocks it, and no merge card takes it in): shown.
+        let mut dialog = questions::text_set("t7", "s-t7", "The fix is pushed. Should I merge #41 now?", "");
+        (dialog.state.decision, dialog.reason, dialog.space) = (crate::daemon::card::Decision::Escalated, "it asks you".into(), Some(SHOP.into()));
+        crate::daemon::card::sync(&mut dialog);
+        let mut b = Book::default();
+        b.sync_merges(&[under(41)], MIN);
+        let ch = b.sync_questions(&asked_all(&[dialog]), &|_| State::Stopped, 2 * MIN);
+        assert!(!b.find(&ch.fresh[0]).unwrap().held(), "a dialog: shown");
+        // Its reviewer then waits for room to open (review switched off for the space): back, said why.
+        let (mut b, id) = held_in(&[under(41)], ask, SHOP);
+        assert!(b.find(&id).unwrap().held());
+        b.sync_merges(&[Pr { review: Some(crate::reviews::Brief { waits_to_open: true, ..review("reviewing") }), ..under(41) }], 3 * MIN);
+        assert!(!b.find(&id).unwrap().held());
+        assert!(b.came_back.iter().any(|(i, why)| *i == id && why.contains("its reviewer waits for room")), "{:?}", b.came_back);
+        // Merged on GitHub: a minute for its merge to settle it, then back if it still waits.
+        let (mut b, id) = held_in(&[under(41)], ask, SHOP);
+        let merged = Pr { state: "merged".into(), closed_ms: Some(5 * MIN), review: Some(review("ended")), ..under(41) };
+        b.sync_merges(std::slice::from_ref(&merged), 5 * MIN + 10_000);
+        assert!(b.find(&id).unwrap().held(), "its merge settles it first");
+        b.sync_merges(std::slice::from_ref(&merged), 6 * MIN + 1_000);
+        assert!(b.came_back.iter().any(|(i, why)| *i == id && why.contains("was merged")), "{:?}", b.came_back);
+        // Its message also names a PR merged long ago: still held while #41's review runs.
+        let mut b = Book::default();
+        let old = Pr { state: "merged".into(), closed_ms: Some(MIN / 2), number: 12, ..under(41) };
+        b.sync_merges(&[old.clone(), under(41)], MIN);
+        let both = questions::wait_set("t7", "s-t7", "Release PR #41 carries #12's fix. It needs your merge; then I watch the rollout.", "It needs your merge; then I watch the rollout.", "");
+        let both = QuestionSet { space: Some(SHOP.into()), ..both };
+        let ch = b.sync_questions(&asked_all(&[both]), &|_| State::Stopped, 2 * MIN);
+        b.sync_merges(&[old, under(41)], 10 * MIN);
+        assert!(b.find(&ch.fresh[0]).unwrap().held(), "{:?}", b.came_back);
+        // No longer followed: back.
+        let (mut b, id) = held_in(&[under(41)], ask, SHOP);
+        b.sync_merges(&[], 3 * MIN);
+        assert!(!b.find(&id).unwrap().held());
+        // The user's own hold is theirs: never let go of by the review (here: no merge card, nor a review at work).
+        let room = Pr { review: Some(crate::reviews::Brief { waits_to_open: true, ..review("reviewing") }), ..under(41) };
+        let (mut b, id) = held_in(std::slice::from_ref(&room), ask, SHOP);
+        b.hold(&id, "after the demo", "user", 3 * MIN).unwrap();
+        b.sync_merges(&[room], 4 * MIN);
+        assert_eq!(b.find(&id).unwrap().hold.as_ref().map(|h| h.reason.as_str()), Some("after the demo"));
     }
 
     /// 19 Nov 12:46–12:47 (found by t13z): the space's tower raised the

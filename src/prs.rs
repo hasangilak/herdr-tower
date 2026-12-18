@@ -255,9 +255,19 @@ impl Pr {
     /// fixing (`crate::fixes::with_user`): it comes when it merges cleanly,
     /// or when the fix came back to the user.
     pub fn ready_for_user(&self) -> bool {
-        !self.draft
-            && !self.review.as_ref().is_some_and(|r| matches!(r.status.as_str(), "reviewing" | "changes") || r.outdated(&self.head_sha))
-            && crate::fixes::with_user(self)
+        !self.draft && !self.under_review() && crate::fixes::with_user(self)
+    }
+
+    /// Its review isn't over: its reviewer reads it, or its session fixes
+    /// what the review found, or commits came after the agreement.
+    pub fn under_review(&self) -> bool {
+        self.review.as_ref().is_some_and(|r| matches!(r.status.as_str(), "reviewing" | "changes") || r.outdated(&self.head_sha))
+    }
+
+    /// Open, and a reviewer opens for it or is at work on it: not one stuck
+    /// or over, nor one whose reviewer waits for room to open.
+    pub fn review_at_work(&self) -> bool {
+        self.open() && self.under_review() && !self.review.as_ref().is_some_and(|r| r.waits_to_open)
     }
 
     /// As the chat, the panel and the phone show it: the PR and whether
@@ -1743,7 +1753,18 @@ impl Prs {
                     ..Default::default()
                 });
             }
+            // It waits for the user only once its "open" has run, where its
+            // review begins: a merge card made in between (another PR's
+            // change syncing the cards while Herdr is asked for the
+            // reviewer's terminal) asked a merge no review had seen, said it,
+            // and stopped it seconds later.
+            let waits = std::mem::replace(&mut pr.waiting, false);
             self.put(pr.clone(), "open");
+            if waits && let Some(mut now) = self.get(&k).filter(|p| !p.waiting) {
+                now.waiting = true;
+                self.put(now.clone(), "update");
+                pr = now;
+            }
             self.told_unreported(&pr, &unreported);
             if ask {
                 self.told_unvalidated(&pr);
@@ -2308,6 +2329,41 @@ esac
         assert!(!calls(&gh).contains("pr merge"), "nothing merged");
     }
 
+    /// 18 Dec: a session's turn ended on a PR it had just opened. Its
+    /// reviewer began in the PR's "open", which asks Herdr for terminals (a
+    /// few seconds); meanwhile another PR's change synced the merge cards,
+    /// saw this one waiting with no review yet and made its merge card, said
+    /// it, and stopped it when the review was published. Now a new PR waits
+    /// for the user only once its "open" has run: whatever looks in between
+    /// sees it not waiting, and after it its review is there with it.
+    #[test]
+    fn a_new_pr_waits_for_the_users_merge_only_once_its_review_has_begun() {
+        let gh = fake_gh("waits-after-review");
+        serve(&gh, 31, "OPEN", passing(), "c0ffee");
+        let prs = Prs::at(gh.with_file_name("prs.json"), gh.clone());
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (s2, me) = (seen.clone(), prs.clone());
+        prs.on_change(Box::new(move |op, pr| {
+            // What a merge card sync running now would read.
+            let now = me.get(&pr.key()).unwrap();
+            s2.lock().unwrap().push(format!("{op} waiting={} review={}", now.waiting, now.review.as_ref().map_or("none", |r| r.status.as_str())));
+            if op == "open" {
+                // Its reviewer begins here, as the daemon's listener does.
+                me.set_review(&pr.key(), Some(crate::reviews::Brief { status: "reviewing".into(), ..Default::default() }));
+            }
+        }));
+        let open = prs.found(&[("o/app".to_string(), 31)], "t7", "shop", Some("checkout"), true);
+        assert_eq!(open.len(), 1);
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen[0], "open waiting=false review=none", "nothing waits on the user before its review: {seen:?}");
+        assert!(!seen.iter().any(|l| l.contains("waiting=true review=none")), "never waiting without its review: {seen:?}");
+        let pr = prs.get("o/app#31").unwrap();
+        assert!(pr.waiting, "its turn ended on it: it waits for the user");
+        assert_eq!(pr.review.as_ref().map(|r| r.status.as_str()), Some("reviewing"), "its review kept");
+        assert!(!pr.ready_for_user(), "under review: no merge card");
+        assert!(open[0].waiting, "the PR handed back is the waiting one");
+    }
+
     #[test]
     fn a_plans_checks_added_after_its_pr_opened_reach_the_pr_and_can_be_reported() {
         use crate::prscore::{Check, Validation, PASSED, PLANNED};
@@ -2379,7 +2435,8 @@ esac
         assert_eq!(prs.poll("o/app#12"), None);
         let pr = prs.get("o/app#12").unwrap();
         assert!(pr.settled && next_check(&pr).is_none());
-        assert_eq!(*seen.lock().unwrap(), ["open open pending", "update open passing", "closed merged passing"]);
+        // Found as its turn ended on it: open (its review begins there), then waiting for the user.
+        assert_eq!(*seen.lock().unwrap(), ["open open pending", "update open pending", "update open passing", "closed merged passing"]);
     }
 
     #[test]

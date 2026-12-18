@@ -180,13 +180,14 @@ impl Decisions {
     /// never leave the older queue in the state.
     fn change<R>(&self, f: impl FnOnce(&mut Book, u64) -> R) -> R {
         let now = crate::history::now_ms();
-        let (r, back) = {
+        let (r, back, review_held) = {
             let mut b = lock(&self.book);
             let before = b.clone();
             let r = f(&mut b, now);
             // On hold and updated since: back in the queue.
             b.wake(now);
             let back = std::mem::take(&mut b.came_back);
+            let review_held = std::mem::take(&mut b.review_held);
             if *b != before {
                 self.save(&b);
             }
@@ -203,10 +204,17 @@ impl Decisions {
             if open(&b) != open(&before) {
                 super::missions::kick();
             }
-            (r, back)
+            (r, back, review_held)
         };
         for (id, why) in back {
             self.came_back(&id, &why);
+        }
+        // Held as it came, never said: written down, so the record shows where it went.
+        for (id, pr) in review_held {
+            if let Some(d) = self.get(&id) {
+                eprintln!("[decisions] {id} held: it asks the merge of {pr}, whose review is at work: {}", d.title);
+                record_hold(&d, "");
+            }
         }
         r
     }
