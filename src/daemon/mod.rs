@@ -1190,6 +1190,13 @@ impl Daemon {
                 if event.event == "stop-failed" && crate::failover::limit_of(&event.error, &event.text, crate::history::now_ms()).is_some() {
                     event.event = "limited".into();
                 }
+                // A copy of a conversation (Claude Code's "copy to this account and continue"): which one, by its transcript.
+                if event.event == "start" && event.forked_from.is_empty() {
+                    event.forked_from = sessions::copy_of(&event.transcript).unwrap_or_default();
+                    if !event.forked_from.is_empty() {
+                        eprintln!("[sessions] {}: {} goes on as a copy of {}", event.terminal, event.session_id, event.forked_from);
+                    }
+                }
                 // The same conversation resumed in another terminal: where it was before.
                 let before = sessions::registry().predecessor(&event);
                 let change = sessions::registry().apply(&event);

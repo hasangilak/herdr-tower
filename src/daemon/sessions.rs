@@ -54,6 +54,39 @@ pub struct AgentEvent {
     /// `claude -p` run inside a session inherits its terminal, but isn't it.
     #[serde(default)]
     pub pid: u32,
+    /// The conversation this one is a copy of, for a `start` whose
+    /// transcript says so (`forkedFrom`: Claude Code's "copy to this
+    /// account and continue", `/branch`, `--fork-session`). Filled in by
+    /// the daemon from the transcript (`copy_of`), not by the hook.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub forked_from: String,
+}
+
+/// How many of a transcript's first lines are read for the conversation it
+/// was copied from: a copy's first copied entry is its third or fourth line
+/// (after its account and request-route lines, maybe a compaction's).
+const COPY_HEAD_LINES: usize = 16;
+
+/// The conversation the transcript at `path` was copied from (the session
+/// id its first copied entry's `forkedFrom` names). None: it is no copy, or
+/// it can't be read. Claude Code writes a copy's entries before its
+/// SessionStart hook runs (source `fork`), so its `start` can tell.
+pub fn copy_of(path: &str) -> Option<String> {
+    use std::io::{BufRead, BufReader, Read};
+    if path.is_empty() {
+        return None;
+    }
+    let f = std::fs::File::open(path).ok()?;
+    BufReader::new(f.take(4 << 20)).lines().take(COPY_HEAD_LINES).map_while(Result::ok).find_map(|l| forked_from_line(&l))
+}
+
+/// The session id a transcript line's `forkedFrom` names.
+fn forked_from_line(line: &str) -> Option<String> {
+    if !line.contains("\"forkedFrom\"") {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_str(line).ok()?;
+    v["forkedFrom"]["sessionId"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from)
 }
 
 /// Whether an event comes from the terminal's own agent: the hook's agent
@@ -180,7 +213,9 @@ impl Sessions {
     /// The terminal a conversation was in before the one `ev` comes from,
     /// when `ev` is its start in another terminal: the same conversation
     /// (session id) resumed elsewhere (moved to another space's tab, put
-    /// back after a restart). That terminal's work is this one's now
+    /// back after a restart), or a copy of it going on there (`forked_from`:
+    /// a resume Claude Code made a copy of, on another account). That
+    /// terminal's work is this one's now
     /// (`daemon::Daemon::carry_over`). None: a new conversation, or one
     /// going on in the same terminal (a failover types its resume into the
     /// terminal it was in). Asked before `apply` takes the event in.
@@ -193,12 +228,16 @@ impl Sessions {
             return None;
         }
         // Still listed under another terminal (its end not seen yet), else gone from one lately.
-        b.sessions
-            .values()
-            .filter(|s| s.session_id == ev.session_id && s.terminal != ev.terminal)
-            .max_by_key(|s| s.event_ms)
-            .map(|s| s.terminal.clone())
-            .or_else(|| b.ended.get(&ev.session_id).filter(|(t, _)| *t != ev.terminal).map(|(t, _)| t.clone()))
+        let was_in = |id: &str| {
+            b.sessions
+                .values()
+                .filter(|s| s.session_id == id && s.terminal != ev.terminal)
+                .max_by_key(|s| s.event_ms)
+                .map(|s| s.terminal.clone())
+                .or_else(|| b.ended.get(id).filter(|(t, _)| *t != ev.terminal).map(|(t, _)| t.clone()))
+        };
+        // A copy of a conversation goes on with it: where the one it was copied from was.
+        was_in(&ev.session_id).or_else(|| Some(ev.forked_from.as_str()).filter(|f| !f.is_empty()).and_then(was_in))
     }
 
     /// A conversation went on in `to`: the terminal it was in (`from`) is no
@@ -227,6 +266,13 @@ impl Sessions {
         let now = if ev.at_ms > 0 { ev.at_ms } else { crate::history::now_ms() };
         let mut b = self.lock();
         let s = b.sessions.entry(ev.terminal.clone()).or_default();
+        // A copy of the conversation it had (Claude Code went on with it under
+        // a new id, as on another account): the same conversation, so what it
+        // asked and said stays.
+        let copy = ev.event == "start" && !ev.session_id.is_empty() && !ev.forked_from.is_empty() && ev.forked_from == s.session_id;
+        if copy {
+            s.session_id = ev.session_id.clone();
+        }
         // Another agent session in the same terminal starts over.
         if !ev.session_id.is_empty() && s.session_id != ev.session_id {
             // Where it works is its terminal's, not the agent session's.
@@ -354,7 +400,10 @@ impl Sessions {
         let _ = std::fs::remove_file(path);
         let mut n = 0;
         for line in text.lines() {
-            if let Ok(ev) = serde_json::from_str::<AgentEvent>(line) {
+            if let Ok(mut ev) = serde_json::from_str::<AgentEvent>(line) {
+                if ev.event == "start" && ev.forked_from.is_empty() {
+                    ev.forked_from = copy_of(&ev.transcript).unwrap_or_default();
+                }
                 self.apply(&ev);
                 n += 1;
             }
@@ -512,6 +561,88 @@ mod tests {
         assert_eq!((s.session_id.as_str(), s.said.as_str()), ("s2", ""));
         r.forget("t5");
         assert!(r.get("t5").is_none());
+        let _ = std::fs::remove_file(p);
+    }
+
+    /// A copy's transcript as Claude Code writes it when a conversation goes
+    /// on on another account as a copy: its account and request-route lines
+    /// first, then the copied entries, each naming the one it came from.
+    fn copy_transcript(from: &str, to: &str) -> String {
+        [
+            format!(r#"{{"type":"session-owner","accountUuid":"a-2","organizationUuid":"o-2","via":"login","sessionId":"{to}"}}"#),
+            format!(r#"{{"type":"api-request-route","provider":"anthropic","credential":"login","sessionId":"{to}"}}"#),
+            format!(r#"{{"parentUuid":null,"type":"user","message":{{"role":"user","content":"fix the login bug"}},"uuid":"m-1","sessionId":"{to}","forkedFrom":{{"sessionId":"{from}","messageUuid":"m-1"}}}}"#),
+            format!(r#"{{"parentUuid":"m-1","type":"assistant","message":{{"role":"assistant","content":[{{"type":"text","text":"Looking."}}]}},"uuid":"m-2","sessionId":"{to}","forkedFrom":{{"sessionId":"{from}","messageUuid":"m-2"}}}}"#),
+        ]
+        .join("\n")
+            + "\n"
+    }
+
+    #[test]
+    fn a_copy_names_the_conversation_it_was_copied_from() {
+        let dir = std::env::temp_dir().join(format!("tower-copy-of-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let copy = dir.join("s2.jsonl");
+        std::fs::write(&copy, copy_transcript("s1", "s2")).unwrap();
+        assert_eq!(copy_of(copy.to_str().unwrap()).as_deref(), Some("s1"));
+        // Its own conversation (no entry was copied), none, or one that isn't there: no copy.
+        let own = dir.join("s1.jsonl");
+        std::fs::write(&own, "{\"type\":\"session-owner\",\"sessionId\":\"s1\"}\n{\"type\":\"user\",\"sessionId\":\"s1\"}\n").unwrap();
+        assert_eq!(copy_of(own.to_str().unwrap()), None);
+        assert_eq!(copy_of(""), None);
+        assert_eq!(copy_of(dir.join("gone.jsonl").to_str().unwrap()), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// At a usage limit the tower resumes a session on another account in its
+    /// own terminal. A Claude Code that stops at its account dialog goes on
+    /// in a copy there (a new session id whose entries name the old one): the
+    /// same conversation, so what it asked and said stays its own. A new
+    /// conversation in that terminal still starts clean.
+    #[test]
+    fn a_copy_of_the_conversation_in_its_own_terminal_goes_on_as_it() {
+        let (r, p) = reg();
+        let t0 = crate::history::now_ms();
+        r.apply(&ev("start", "", t0));
+        r.apply(&ev("prompt", "fix the login bug", t0 + 1));
+        r.apply(&ev("stop", "Looked at the login form.", t0 + 2));
+        let started = r.get("t5").unwrap().started_ms;
+        let copy = AgentEvent { session_id: "s2".into(), forked_from: "s1".into(), ..ev("start", "", t0 + 3) };
+        assert_eq!(r.predecessor(&copy), None, "it stays in its terminal: nothing to carry over");
+        assert_eq!(r.apply(&copy), Change::Started, "its terminal's label follows the new id");
+        let s = r.get("t5").unwrap();
+        assert_eq!(
+            (s.session_id.as_str(), s.prompt.as_str(), s.said.as_str(), s.started_ms),
+            ("s2", "fix the login bug", "Looked at the login form.", started)
+        );
+        // A copy of another conversation than the one here, or a new one: clean.
+        let other = AgentEvent { session_id: "s3".into(), forked_from: "s9".into(), ..ev("start", "", t0 + 4) };
+        r.apply(&other);
+        assert_eq!(r.get("t5").map(|s| (s.session_id, s.said)), Some(("s3".to_string(), String::new())));
+        let _ = std::fs::remove_file(p);
+    }
+
+    /// A copy that goes on in another terminal (a resume put back on another
+    /// account, in a new tab) carries the work of the terminal its original
+    /// was in, as a resume of the same id does.
+    #[test]
+    fn a_copy_in_another_terminal_knows_where_its_original_was() {
+        let (r, p) = reg();
+        let at = |terminal: &str, session: &str, from: &str, t: u64| AgentEvent {
+            terminal: terminal.into(),
+            session_id: session.into(),
+            forked_from: from.into(),
+            ..ev("start", "", t)
+        };
+        r.apply(&at("t5", "s1", "", 100));
+        r.forget("t5");
+        assert_eq!(r.predecessor(&at("t9", "s2", "s1", 200)).as_deref(), Some("t5"));
+        // Its own id, where known, first.
+        r.apply(&at("t6", "s2", "", 300));
+        r.forget("t6");
+        assert_eq!(r.predecessor(&at("t9", "s2", "s1", 400)).as_deref(), Some("t6"));
+        // A copy of nothing known: none.
+        assert_eq!(r.predecessor(&at("t9", "s7", "s8", 500)), None);
         let _ = std::fs::remove_file(p);
     }
 
