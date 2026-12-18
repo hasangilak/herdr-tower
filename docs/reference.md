@@ -782,6 +782,8 @@ tower finding queue          # or `tower findings`: the room, and what waits, nu
 tower finding bump f12       # first in line (a dropped one comes back in)
 tower finding drop f12       # out of the line: its space never opens
 tower finding next           # opens the first now, if there is room
+tower finding pause          # no bug space opens by itself (those at work go on), nor for one published now
+tower finding play           # opens them again: the first at the next look, when the caps allow
 tower finding cap 4 --bug-sessions 12  # the caps (config.toml [findings]); --sessions: all live sessions
 tower finding cap --memory critical    # wait only for critical memory pressure (warning|critical|off)
 tower finding cap --free-percent 15    # and while under 15% of the RAM is free (0: off)
@@ -792,7 +794,10 @@ tower finding cap --swap-gb 8          # and while 8 GB of swap is in use and un
 Settings, the phone) and `GET /v1/findings/queue` carry the line: the
 spaces holding their place, the Claude processes counted (`sessions`, of
 `session_cap`) and running (`processes`, `per_space`), and what macOS says
-(`memory`: pressure, free share and GB, swap, `tight`).
+(`memory`: pressure, free share and GB, swap, `tight`), and whether the
+user paused it (`paused`, since `paused_at`; `room_full`: what still holds
+it after Play). The panel's and the phone's Pause and Play do as `tower
+finding pause|play`; while it is paused, `full` says so first.
 
 #### MCP servers by account
 

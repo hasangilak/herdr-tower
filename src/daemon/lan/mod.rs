@@ -1536,6 +1536,14 @@ impl Lan {
                 Some(v) => Response::json(200, &v),
                 None => Response::error(503, "no_line", "the line isn't read here"),
             },
+            // The line paused or played (as `tower finding pause|play`): while it is
+            // paused no bug space opens by itself; those at work go on.
+            ("POST", ["findings", "queue", action @ ("pause" | "play")]) => {
+                let on = *action == "pause";
+                let changed = crate::findings::update_at(&crate::findings::path(), |b| crate::findings::set_paused(b, on, crate::history::now_ms()));
+                crate::daemon::missions::kick();
+                Response::json(200, &json!({ "paused": on, "changed": changed, "line": crate::findings::line_now() }))
+            }
             // A finding to the front of the line, or out of it (as `tower finding bump|drop <id>`).
             ("POST", ["findings", id, action @ ("bump" | "drop")]) => {
                 if !valid_finding(id) {
@@ -2776,6 +2784,8 @@ mod tests {
         // The bug spaces' line: a finding is f and a number, and only the owner moves one.
         assert_eq!(call(addr, &fp, "POST", "/v1/findings/x%3B1/bump", Some(&token), "").unwrap().0, 400);
         assert_eq!(call(addr, &fp, "POST", "/v1/findings/f1/drop", None, "").unwrap().0, 401);
+        assert_eq!(call(addr, &fp, "POST", "/v1/findings/queue/pause", None, "").unwrap().0, 401);
+        assert_eq!(call(addr, &fp, "POST", "/v1/findings/queue/play", None, "").unwrap().0, 401);
         assert!(valid_finding("f12") && !valid_finding("f") && !valid_finding("12") && !valid_finding("f1a"));
         // A link opened on the Mac (tests open none): only a web link, only with the token.
         let (code, body) = call(addr, &fp, "POST", "/v1/links/open", Some(&token), r#"{"url":"https://claude.ai/artifact/x","session":"t1"}"#).unwrap();
