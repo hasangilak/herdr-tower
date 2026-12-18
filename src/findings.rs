@@ -519,7 +519,12 @@ pub fn writeup(f: &Finding) -> String {
     let or = |t: &str, none: &str| if t.trim().is_empty() { none.to_string() } else { t.trim().to_string() };
     let places = if r.places.is_empty() { "- (not given)".to_string() } else { r.places.iter().map(|p| format!("- `{p}`")).collect::<Vec<_>>().join("\n") };
     let mut s = format!("# {}\n\n", r.title.trim());
-    s += &format!("Found {} by {} ({}) in the space \"{}\", while it worked on that space's own goal. Spun out by the tower ({}).\n\n", when(f.at), or(&r.session_name, &r.session), r.session, r.space, f.id);
+    if r.session.is_empty() && r.space.is_empty() {
+        // Found by the tower itself (its Claude Code watch): no session, no space.
+        s += &format!("Found {} by {}. Spun out by the tower ({}).\n\n", when(f.at), or(&r.session_name, "the tower"), f.id);
+    } else {
+        s += &format!("Found {} by {} ({}) in the space \"{}\", while it worked on that space's own goal. Spun out by the tower ({}).\n\n", when(f.at), or(&r.session_name, &r.session), r.session, r.space, f.id);
+    }
     if !f.follows.is_empty() {
         s += &format!(
             "## Found before\n\nThe same bug, or the same symptom, was found before as {} and spun out to the space \"{}\"{}, which has closed since: fixed for the cause found then, resolved, or left. This report is what was found now: check it against that one's fix first.\n\n",
@@ -686,14 +691,19 @@ pub fn told_finder_dropped(f: &Finding) -> String {
 /// the panel, the phone and `tower finding queue`).
 pub fn told_user_line(f: &Finding, place: usize, why: &str) -> String {
     let title = f.report.title.trim().trim_end_matches('.');
-    format!("A bug {} found off its goal in {} waits in line for a space, number {place} ({why}): {title} ({}, {}).", or_name(&f.report), f.report.space, f.id, f.url)
+    format!("A bug {} found{} waits in line for a space, number {place} ({why}): {title} ({}, {}).", or_name(&f.report), found_in(&f.report), f.id, f.url)
 }
 
 /// The user's one line.
 pub fn told_user(f: &Finding) -> String {
     let title = f.report.title.trim().trim_end_matches('.');
     let before = if f.follows.is_empty() { String::new() } else { format!(" It was found before as {}, whose space \"{}\" has closed since.", f.follows, f.follows_space) };
-    format!("A bug {} found off its goal in {} is spun out to the new space \"{}\": {title} ({}).{before}", or_name(&f.report), f.report.space, f.spun_to, f.url)
+    format!("A bug {} found{} is spun out to the new space \"{}\": {title} ({}).{before}", or_name(&f.report), found_in(&f.report), f.spun_to, f.url)
+}
+
+/// " off its goal in <space>", or nothing for what the tower found itself (no space).
+fn found_in(r: &Report) -> String {
+    if r.space.trim().is_empty() { String::new() } else { format!(" off its goal in {}", r.space) }
 }
 
 fn or_name(r: &Report) -> String {
@@ -1409,6 +1419,21 @@ pub fn report(a: &Args, now: u64) -> Result<Value> {
     }
 }
 
+/// Files a finding the tower made itself (its Claude Code watch: no
+/// session found it, in no space) in book `p`, and writes it up beside it:
+/// always a new one (`Apart::all`: a report like an older one is another
+/// release's), to publish (`published`). `open`: as `file_apart` takes it.
+pub fn file_own(p: &Path, r: Report, now: u64, open: impl Fn(&str) -> bool) -> Result<Value> {
+    let filed = update_at(p, |b| file_apart(b, r, now, open, &Apart { all: true, from: vec![] }));
+    let (Filed::New(f) | Filed::Again(f)) = filed;
+    let dir = writeups_of(p);
+    std::fs::create_dir_all(&dir)?;
+    let md = dir.join(format!("{}.md", f.id));
+    std::fs::write(&md, writeup(&f))?;
+    Ok(json!({ "filed": "new", "id": f.id, "writeup": md, "title": f.report.title,
+        "next": format!("Publish {} as an HTML page Artifact (its words as they are), then run `tower finding published {} --url <its link>`: that opens its space.", md.display(), f.id) }))
+}
+
 // ---- opening spaces ----
 
 /// What opening a finding's space touches: Herdr, the sessions, the user
@@ -1709,7 +1734,8 @@ fn open_claimed(p: &Path, w: &mut dyn World, f: &Finding, now: u64) -> Result<Va
     let dir = writeups_of(p);
     let _ = std::fs::create_dir_all(&dir);
     let _ = std::fs::write(dir.join(format!("{}.md", f.id)), format!("{}\nArtifact: {}\n", writeup(&f), f.url));
-    let told = w.tell(&f.report.session, &told_finder(&f, false));
+    // (The tower's own findings have no session to tell.)
+    let told = !f.report.session.is_empty() && w.tell(&f.report.session, &told_finder(&f, false));
     // Whoever found it again before it opened: where it went.
     for addr in again_addresses(&f) {
         let _ = w.tell(&addr, &told_finder(&f, true));
