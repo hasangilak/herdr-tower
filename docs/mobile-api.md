@@ -864,7 +864,8 @@ Track { "space", "summary": "prod 14:20 · 1 on dev", "checked_ms",
                    "skipped_dev": merged straight into prod, "stage_line": "on main since 14:20 (release #840)" } ],
     "releases": [ { "number", "title", "url", "head", "base", "state": "open" | "merged",
                     "merged_ms": when it landed, "carried": [829, 830] } ],   (newest first)
-    "deployed": { "sha", "at_ms", "environment" } } ] }
+    "deployed": { "sha", "at_ms", "environment",
+                  "via": "Preview deployment" | "<workflow>, run <id> (<event>)" } } ] }
 ```
 
 What the Android app needs: on each space (its row in Spaces, and its
