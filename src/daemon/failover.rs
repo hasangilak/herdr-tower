@@ -840,6 +840,7 @@ impl Failover {
         let name = hc::name(&t).unwrap_or(&address).to_string();
         // Out as the tower found it (its limit), else as the mod records it (since the tower first saw that).
         let found = lock(&self.book).out.get(&account).filter(|o| failover::out_until(o, now).is_some()).cloned();
+        let by_record = found.is_none();
         let out = match found {
             Some(o) => o,
             None => {
@@ -851,6 +852,12 @@ impl Failover {
                 failover::Out { since_ms: since, until_ms: Some(until), limit: Limit { what: what.into(), ..Default::default() } }
             }
         };
+        // At its limit by the record alone, no limit message seen: a turn may go
+        // through billed to usage credits. Only one right after a limit says the
+        // limit is lifted (with usage credits on, none comes).
+        if by_record && !turn.was_limited {
+            return json!({ "back": false, "why": "no limit seen: it may be billed to usage credits" });
+        }
         if !turn.was_limited && turn.prompted_ms <= out.since_ms {
             return json!({ "back": false, "why": "the turn began before the account was found out" });
         }
@@ -1642,12 +1649,14 @@ mod tests {
         // Not looked at yet: nothing to go by.
         assert_eq!(f.worked(&turn("t7", now + 1, false))["why"], "no account is out");
         assert_eq!(f.board().unwrap().list[0].out_until_ms, Some(reset), "out by the record");
-        assert_eq!(f.worked(&turn("t7", now, false))["why"], "the turn began before the account was found out");
+        // No limit seen: a turn that goes through may be billed to usage credits, not a reset.
+        assert_eq!(f.worked(&turn("t7", now + 1, false))["why"], "no limit seen: it may be billed to usage credits");
         // A terminal Herdr (here) doesn't know, but the hook had it: that is the one read.
-        assert_eq!(f.worked(&turn("t8", now + 1, false))["why"], "no live terminal of this machine");
+        assert_eq!(f.worked(&turn("t8", now + 1, true))["why"], "no live terminal of this machine");
         let mut handed = session("t8", "release-notes");
         handed["account"] = "default".into();
-        let v = f.worked(&Turn { t: Some(handed), ..turn("t8", now + 1, false) });
+        // The next turn of a session whose turn ended on the limit: it is lifted.
+        let v = f.worked(&Turn { t: Some(handed), ..turn("t8", now - 600_000, true) });
         assert_eq!(v["back"], true, "{v}");
         let b = f.board().unwrap();
         assert_eq!((b.list[0].out_until_ms, b.list[0].seven_day.as_ref(), b.starts_on.as_deref()), (None, None, Some("default")));

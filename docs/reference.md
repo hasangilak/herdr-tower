@@ -1012,11 +1012,14 @@ isn't one.
   (5-hour, weekly, a model's, full) refill an account's usage and keep its
   reset day, so the reset time says nothing of one, and cca keeps the
   window's highest percent (99% or 100%) until it resets. A turn that
-  goes through on an account the tower holds out does: out by what the
-  tower found, or by what cca records at 100% since the tower first saw
-  it so. The turn counts when it began after that, or when it is the next
-  turn of a session whose turn had ended on the limit (a turn already
-  under way when the limit came proves nothing). For a model's limit
+  goes through on an account the tower holds out does. Usage credits
+  look the same: a turn billed to them goes through too, and the tower
+  can't tell them apart. So it counts a turn only where the limit was
+  seen: on an account out by a limit message, a turn that began after
+  it, or the next turn of a session whose turn had ended on the limit;
+  on one out only by what cca records at 100% (no limit message, as with
+  usage credits on), only that next turn. A turn already under way when
+  the limit came proves nothing. For a model's limit
   ("You've reached your Fable limit for this week") only a turn on that
   model counts, by the transcript's last reply. The account is out no
   more: new sessions start on it again, the sessions waiting for it go on
