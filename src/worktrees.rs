@@ -74,6 +74,8 @@ fn fnv(text: &str) -> u64 {
 /// for a branch: each part of `<space-folder>/<repo-name>` is cut to it,
 /// so a branch is at most about 130 characters (GitHub takes 255 bytes).
 pub const MAX_PART: usize = 64;
+/// The longest ref name GitHub takes, in bytes (`refs/heads/…` counted).
+const GITHUB_REF_MAX: usize = 255;
 /// The words kept of a long name's last part, before its hash.
 const SHORT_WORDS: usize = 40;
 
@@ -103,7 +105,8 @@ pub fn folder(space: &str) -> String {
         return whole;
     }
     let last = space.rsplit(crate::findings::FORK_MARK).find(|p| !p.trim().is_empty()).unwrap_or(space);
-    shortened(&slug(last), SHORT_WORDS, space)
+    // The hash of the slug: a name typed in other case or spacing is the same space.
+    shortened(&slug(last), SHORT_WORDS, &whole)
 }
 
 /// The folders a space's worktrees may be in: `folder`'s, and the whole
@@ -147,9 +150,10 @@ fn place_in(repo: &Path, folder: &str) -> Place {
 /// The space's worktree of `repo` as it is to be used, and what a new
 /// branch of it starts from (None: the repo's HEAD). One made before names
 /// were cut (in the whole slug's folder) is kept where it is, on the branch
-/// it is on. A branch of that time whose worktree is gone stays as it is:
-/// the new, short branch starts from it, so its work goes on, pushable.
-/// Else `place`.
+/// it is on. A branch of that time whose worktree is gone is used again
+/// (it may have its PR open) while GitHub takes it; one too long for
+/// GitHub stays as it is, and the new, short branch starts from it, so its
+/// work goes on, pushable. Else `place`.
 fn place_now(repo: &Path, space: &str) -> (Place, Option<String>) {
     let new = place(repo, space);
     let whole = slug(space);
@@ -162,8 +166,13 @@ fn place_now(repo: &Path, space: &str) -> (Place, Option<String>) {
         let branch = current_branch(path).unwrap_or(old.branch.clone());
         return (Place { branch, ..old }, None);
     }
-    let from = (!branch_exists(repo, &new.branch) && branch_exists(repo, &old.branch)).then_some(old.branch);
-    (new, from)
+    if branch_exists(repo, &new.branch) || !branch_exists(repo, &old.branch) {
+        return (new, None);
+    }
+    if format!("refs/heads/{}", old.branch).len() <= GITHUB_REF_MAX {
+        return (Place { branch: old.branch, ..new }, None);
+    }
+    (new, Some(old.branch))
 }
 
 /// The home tab of a space the tower makes (see the module's notes): its
@@ -1029,8 +1038,21 @@ pub(crate) mod tests {
         assert_eq!(made.place.branch, format!("{}/api", folder(&chain)));
         assert_eq!(sh(&api, &["rev-parse", &made.place.branch]), tip, "the new branch starts where the old one is");
         assert_eq!(sh(&api, &["rev-parse", &then.branch]), tip, "the old branch is as it was");
-        // The same name gives the same folder every time; two chains ending alike, two.
+        // A branch of then that GitHub takes (three deep, say) is used again as
+        // it is: its PR may be open. In the short folder, on that branch.
+        let three = "shop-checkout-redesign \u{203a} bug-cart-total-skips \u{203a} bug-coupon-negative-totals";
+        assert!(slug(three).len() > MAX_PART && slug(three).len() < 200);
+        let app = repo(&base, "app");
+        let then3 = place_in(&app, &slug(three));
+        sh(&app, &["branch", &then3.branch]);
+        let tip3 = sh(&app, &["rev-parse", &then3.branch]);
+        let made = ensure(&app, three).unwrap().unwrap();
+        assert_eq!((made.place.branch.as_str(), made.branch_made), (then3.branch.as_str(), false));
+        assert!(made.place.path.ends_with(&format!("/{}/app", folder(three))), "{}", made.place.path);
+        assert_eq!(sh(&PathBuf::from(&made.place.path), &["rev-parse", "HEAD"]), tip3);
+        // The same name gives the same folder every time, typed in any case; two chains ending alike, two.
         assert_eq!(folder(&chain), folder(&chain.clone()));
+        assert_eq!(folder(&chain), folder(&chain.to_uppercase().replace(" \u{203a} ", "  \u{203a}  ")));
         assert_ne!(folder(&chain), folder(&chain.replace("shop-checkout-redesign", "shop-mobile-app")));
         // A name of today's lengths: as it always was.
         assert_eq!(folder("Fix login"), "fix-login");
