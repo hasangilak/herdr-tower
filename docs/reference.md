@@ -1028,15 +1028,19 @@ isn't one.
   it stay where they are. You're told in one line: "The default account
   has usage again before its weekly limit reset (it was out until Sun
   02:00): a turn of fix-login went through at 19:20. A limit reset, most
-  likely." The tower learns of a reset only from such a turn: while no
-  session it runs works on that account, it stays out. `tower failover
-  clear` brings every account back at once: it forgets what the tower
-  found and reads what cca records as spent as refilled.
+  likely." The tower learns of a reset only from such a turn: after a
+  limit it moves its sessions off the account, so often nothing runs
+  there, and it stays out. Then prompt a session on it, or run `tower
+  failover clear`: it brings every account back at once (it forgets what
+  the tower found and reads what cca records as spent as refilled), and
+  the sessions waiting go on where they are, each told to. An account
+  that is really still out comes back too: the next session sent there
+  hits its limit and is found out again.
 
 ```sh
 tower failover                          # each account: has usage, or out until when; what moved (and any MCP server it lost); what waits
 tower failover move fix-login [--to orca]   # move one now (else to the next account with usage)
-tower failover clear                    # forget what is out and what waits (after a limit reset: every account has usage again)
+tower failover clear                    # every account has usage again (after a limit reset): the waiting go on
 ```
 
 Claude Code drops a conversation's earlier thinking when it is resumed

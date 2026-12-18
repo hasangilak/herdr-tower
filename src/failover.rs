@@ -448,6 +448,17 @@ pub fn refilled_window(book: &Book, account: &str, resets_ms: Option<u64>) -> bo
 
 /// The model families a limit can be of ("You've reached your Fable limit
 /// for this week").
+/// Who brought accounts back when the user said they have usage again.
+pub const BY_CLEAR: &str = "tower failover clear";
+
+/// `tower failover`, of an account back before its reset: since when, and by what.
+pub fn said_back(at: &str, by: &str) -> String {
+    match by {
+        BY_CLEAR => format!("has usage again since {at}, before its reset (you said so: {BY_CLEAR})"),
+        _ => format!("has usage again since {at}, before its reset (a turn of {by} went through)"),
+    }
+}
+
 const FAMILIES: [&str; 4] = ["fable", "opus", "sonnet", "haiku"];
 
 /// Whether a turn that went through on `model` (asked only for a model's

@@ -902,26 +902,31 @@ impl Failover {
         let now = self.hands.now();
         // The user says the accounts have usage (a limit reset, say): what the mod records as spent reads as refilled too.
         let usage = self.hands.accounts().map(|(_, u)| u).unwrap_or_default();
-        let mut b = lock(&self.book);
-        let n = (b.out.len(), b.waiting.len());
-        let names: BTreeSet<String> = b.out.keys().chain(usage.keys()).cloned().collect();
-        for a in names {
-            let spent = usage.get(&a).map(|u| u.spent(now)).unwrap_or_default();
-            b.found_back(&a, "tower failover clear", &spent, now);
+        let (n, waiting) = {
+            let mut b = lock(&self.book);
+            let n = b.out.len();
+            let names: BTreeSet<String> = b.out.keys().chain(usage.keys()).cloned().collect();
+            for a in names {
+                let spent = usage.get(&a).map(|u| u.spent(now)).unwrap_or_default();
+                b.found_back(&a, failover::BY_CLEAR, &spent, now);
+            }
+            lock(&self.seen).clear();
+            b.out.clear();
+            b.hold = false;
+            let mut card = None;
+            std::mem::swap(&mut card, &mut b.decision);
+            if card.is_some() {
+                let _ = self.decisions.offer_accounts(None);
+            }
+            self.save(&b);
+            (n, b.waiting.len())
+        };
+        // Those that waited go on where they are, each told to (`tick`): not dropped.
+        if waiting > 0 {
+            let me = self.clone();
+            let _ = thread::Builder::new().name("failover-clear".into()).spawn(move || me.tick());
         }
-        lock(&self.seen).clear();
-        b.out.clear();
-        for w in b.waiting.drain(..) {
-            self.hands.released(&w.address);
-        }
-        b.hold = false;
-        let mut card = None;
-        std::mem::swap(&mut card, &mut b.decision);
-        if card.is_some() {
-            let _ = self.decisions.offer_accounts(None);
-        }
-        self.save(&b);
-        json!({ "forgot_out": n.0, "forgot_waiting": n.1 })
+        json!({ "forgot_out": n, "going_on": waiting })
     }
 }
 
@@ -1549,6 +1554,36 @@ mod tests {
         assert!(calls.iter().any(|c| c.starts_with("note t6 The Claude account default has usage again after its 5-hour limit. Carry on")), "{calls:?}");
         assert!(calls.iter().any(|c| c == "tell back docs goes on: the default account has usage again."), "{calls:?}");
         assert_eq!(decisions.list(None, false)["count"], 0, "nothing waits: the card is gone");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every account out, one session waiting, the mod recording the week
+    /// spent: `tower failover clear` (after a limit reset) brings the
+    /// account back, and the one waiting goes on, told to: it isn't dropped.
+    #[test]
+    fn failover_clear_brings_the_accounts_back_and_the_waiting_go_on() {
+        let now = 1_794_580_600_000;
+        let mut usage = BTreeMap::new();
+        usage.insert("default".to_string(), Usage { five_hour: None, seven_day: Some(crate::accounts::Window { used: 100.0, resets_ms: Some(now + 30 * 3_600_000) }) });
+        let (f, fake, decisions, dir) = setup(Fake { t: Mutex::new(session("t5", "fix-login")), accounts: vec![acc("default")], usage, now, ..Default::default() });
+        assert_eq!(f.limited(hit("t5"))["waiting"], true);
+        assert_eq!(decisions.list(None, false)["count"], 1);
+        assert_eq!(f.clear()["going_on"], 1);
+        for _ in 0..300 {
+            if !f.holding("t5") {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!f.holding("t5"), "it goes on");
+        let calls = fake.calls();
+        assert!(calls.iter().any(|c| c.starts_with("note t5 The Claude account default has usage again after its 5-hour limit. Carry on")), "{calls:?}");
+        assert_eq!(decisions.list(None, false)["count"], 0, "the card is gone");
+        let b = f.board().unwrap();
+        assert_eq!((b.list[0].out_until_ms, b.list[0].seven_day.as_ref()), (None, None), "{b:?}");
+        assert_eq!(f.status()["accounts"][0]["back"]["by"], failover::BY_CLEAR);
+        assert_eq!(failover::said_back("19:20", failover::BY_CLEAR), "has usage again since 19:20, before its reset (you said so: tower failover clear)");
+        assert_eq!(failover::said_back("19:20", "fix-login"), "has usage again since 19:20, before its reset (a turn of fix-login went through)");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

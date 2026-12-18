@@ -3305,12 +3305,12 @@ fn failover_cmd(action: &str, target: &str, to: &str, json_out: bool) -> Result<
     let s = |v: &Value, k: &str| v[k].as_str().unwrap_or("").to_string();
     match action {
         "move" => println!("Moving {} from the {} account to {}: its conversation resumes in its own terminal.", s(&v, "moving"), s(&v, "from"), s(&v, "to")),
-        "clear" => println!("Forgot {} account(s) out of usage and {} session(s) waiting for one.", v["forgot_out"], v["forgot_waiting"]),
+        "clear" => println!("Every account has usage again: forgot {} found out of usage; {} session(s) waiting for one go on.", v["forgot_out"], v["going_on"]),
         _ => {
             for a in v["accounts"].as_array().into_iter().flatten() {
                 let out = match (a["out_until"].as_str(), a["back"]["at"].as_str()) {
                     (Some(u), _) => format!("out of usage until {u}"),
-                    (None, Some(at)) => format!("has usage again since {at}, before its reset (a turn of {} went through)", s(&a["back"], "by")),
+                    (None, Some(at)) => failover::said_back(at, &s(&a["back"], "by")),
                     (None, None) => "has usage".to_string(),
                 };
                 println!("{} ({}): {out}", s(a, "name"), s(a, "email"));
