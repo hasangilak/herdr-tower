@@ -422,7 +422,7 @@ const SUFFIXES: &[&str] = &["", "s", "es", "ed", "d", "ing"];
 /// an event) and anywhere in the changelog, it ends one too (`changelog`:
 /// a plural or past ending may follow). A phrase in a binary's text may
 /// run into the next string with nothing between them ("esc to
-/// cancelalready_on"): only where it begins counts there.
+/// cancelnot_yet"): only where it begins counts there.
 fn at_word(text: &[u8], lower: &[u8], pattern: &str, i: usize, changelog: bool) -> bool {
     let p = pattern.as_bytes();
     let dash = pattern.starts_with("--");
@@ -1467,13 +1467,13 @@ mod tests {
 
     #[test]
     fn a_binary_s_new_prose_that_touches_the_tower_and_nothing_else() {
-        let new = "xYz123abcdefghijk\n^(?:multi|foreach)$esc to cancelalready_on Enter to selectsomethingElse\nYou have hit your plan limit for now.\nGarden mode is now on for each view\nresetStyleresetSheetx\nWait here, then continue automatically when the limit resets to keep going\nhook_event_name\n";
+        let new = "xYz123abcdefghijk\n^(?:one|two)$esc to cancelnot_yet Enter to selectsomethingElse\nYou have hit your plan limit for now.\nGarden mode is now on for each view\nresetStyleresetSheetx\nHold on, then continue automatically when the limit resets to keep going\nhook_event_name\n";
         let got = binary_changes(OLD_BIN, new, "9.4.12");
         let texts: Vec<&str> = got.iter().map(|c| c.text.as_str()).collect();
         // The footer's lower case is new; the limit wording was there already; the garden isn't the tower's.
         assert!(got.iter().any(|c| c.text.contains("esc to cancel") && c.surfaces == ["dialog footers"]), "{texts:?}");
         assert!(
-            got.iter().any(|c| c.text.starts_with("Wait here, then continue automatically") && c.surfaces == ["auto-continue at a limit"]),
+            got.iter().any(|c| c.text.starts_with("Hold on, then continue automatically") && c.surfaces == ["auto-continue at a limit"]),
             "{texts:?}"
         );
         assert!(!texts.iter().any(|t| t.contains("plan limit") || t.contains("Garden") || t.contains("resetStyle")), "{texts:?}");
@@ -1485,7 +1485,7 @@ mod tests {
         // Nor names that the changelog has when they change (hooks, flags):
         // a binary names them in prose about everything.
         assert!(binary_changes(OLD_BIN, "aaaaaaaaaaaaa\nThe --settings this thread started with is gone\n", "9.4.12").is_empty());
-        assert!(binary_changes(OLD_BIN, "aaaaaaaaaaaaa\nA PreToolUse hook deferred this call\n", "9.4.12").is_empty());
+        assert!(binary_changes(OLD_BIN, "aaaaaaaaaaaaa\nA PreToolUse hook paused this one\n", "9.4.12").is_empty());
         assert_eq!(got.len(), 2, "{texts:?}");
         assert!(got.iter().all(|c| c.source == "binary" && c.version == "9.4.12"));
         // Nothing new: nothing.
@@ -1519,6 +1519,30 @@ mod tests {
     }
 
     #[test]
+    fn the_installed_versions_are_files_by_number_and_settled() {
+        let dir = std::env::temp_dir().join(format!("tower-cc-installed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("bundles/9.4.11")).unwrap();
+        let old = |p: &Path| {
+            std::fs::write(p, "bin").unwrap();
+            let f = std::fs::File::options().write(true).open(p).unwrap();
+            f.set_modified(std::time::SystemTime::now() - Duration::from_secs(7200)).unwrap();
+        };
+        old(&dir.join("9.4.9"));
+        old(&dir.join("bundles/b8"));
+        std::os::unix::fs::symlink(dir.join("bundles/b8"), dir.join("9.4.8")).unwrap();
+        std::fs::write(dir.join("9.4.10"), "bin").unwrap();
+        std::os::unix::fs::symlink(dir.join("bundles/9.4.11"), dir.join("9.4.11")).unwrap();
+        std::fs::write(dir.join("notes.txt"), "x").unwrap();
+        let names = |settle: Duration| -> Vec<String> { installed(&dir, settle).into_iter().map(|(v, _)| v.to_string()).collect() };
+        // Files and links to them, by number; not a folder, nor a name that isn't a version.
+        assert_eq!(names(Duration::ZERO), ["9.4.8", "9.4.9", "9.4.10"]);
+        // One still being written (newer than `settle`) waits.
+        assert_eq!(names(Duration::from_secs(3600)), ["9.4.8", "9.4.9"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_binary_s_text_is_its_printable_runs() {
         let dir = std::env::temp_dir().join(format!("tower-cc-text-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1526,11 +1550,11 @@ mod tests {
         let p = dir.join("bin");
         let mut bytes: Vec<u8> = vec![0, 1, 2];
         bytes.extend_from_slice(b"short\0");
-        bytes.extend_from_slice(b"Do you want to proceed?\x7fnext");
+        bytes.extend_from_slice(b"Do you want to go on with it?\x7fnext");
         bytes.extend_from_slice(&[0xe2, 0x80, 0x99]);
         bytes.extend_from_slice(b"\tTab to amend here\nsecond line long enough\x00");
         std::fs::write(&p, &bytes).unwrap();
-        assert_eq!(text_of(&p).unwrap(), "Do you want to proceed?\n\tTab to amend here\nsecond line long enough\n");
+        assert_eq!(text_of(&p).unwrap(), "Do you want to go on with it?\n\tTab to amend here\nsecond line long enough\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1559,6 +1583,9 @@ mod tests {
         assert_eq!((seen.version.as_str(), seen.changelog.as_str(), seen.at_ms), ("9.4.10", "9.4.10", 1000));
         // Looked again, nothing newer: nothing, and nothing read.
         assert_eq!(look(&mut seen, &world(&["9.4.9", "9.4.10"], &log, &text, 2000)), Found::Nothing);
+        // Gone back to an older one: noted, nothing read or said.
+        assert_eq!(look(&mut seen, &world(&["9.4.9"], &log, &text, 3000)), Found::Nothing);
+        assert_eq!(seen.version, "9.4.9");
         // Nothing installed: nothing recorded.
         let mut none = Seen::default();
         assert_eq!(look(&mut none, &world(&[], &log, &text, 1000)), Found::Nothing);
