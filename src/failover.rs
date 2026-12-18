@@ -685,6 +685,33 @@ pub fn told(who: &str, from: &str, to: &str, limit: &Limit, until_ms: Option<u64
     format!("{who} moved from the {from} account to {to}: {from} hit its {}{back}.", limit.what)
 }
 
+/// Claude Code goes on by itself at a usage limit's reset ("Continue
+/// automatically at usage limit", on unless turned off in /config): the
+/// last lines of its screen say it will, or does ("Continuing automatically
+/// 3pm", "Usage limit has reset · Continuing automatically", "Usage limit
+/// available again · continuing now"). The latest such line decides: one
+/// that says it won't ends it ("this task will not resume on its own",
+/// "Automatic continue cancelled", "… was cancelled", "… stopped", "… was
+/// turned off", "your login changed or ended"). Its words read in Claude
+/// Code 2.1.352 and 2.1.353.
+///
+/// It goes on at the reset only: an account back before (a limit reset
+/// used, `tower failover clear`) has it still waiting for that time.
+pub fn continues_itself(screen: &str) -> bool {
+    let lines: Vec<String> = screen.lines().map(|l| l.trim().to_lowercase()).filter(|l| !l.is_empty()).collect();
+    let wont = |l: &str| {
+        l.contains("will not resume on its own")
+            || l.contains("login changed or ended")
+            || (l.contains("automatic continue") && (l.contains("cancel") || l.contains("stopped") || l.contains("turned off")))
+    };
+    let will = |l: &str| l.contains("continuing automatically") || l.contains("continue automatically") || l.contains("continuing now");
+    lines[lines.len().saturating_sub(12)..]
+        .iter()
+        .rev()
+        .find_map(|l| if wont(l) { Some(false) } else if will(l) { Some(true) } else { None })
+        .unwrap_or(false)
+}
+
 /// What a session that waited on its own account is told once that one is back.
 pub fn carry_back(account: &str, limit: &Limit, prompt: &str) -> String {
     let mut s = format!(
@@ -801,6 +828,37 @@ mod tests {
         assert_eq!(limit_of("server_error", "API Error: 500", now), None);
         assert_eq!(limit_of("", "I raised the upload size limit to 10 MB.", now), None);
         assert_eq!(limit_of("", "You've hit your stride, nice", now), None);
+    }
+
+    #[test]
+    fn claude_code_going_on_by_itself_at_the_reset_is_read_off_its_screen() {
+        let foot = "\n\n╭──────╮\n│ >    │\n╰──────╯";
+        let at = |line: &str| format!("  ⎿  You've hit your weekly limit · resets Mon 9am\n     {line}{foot}");
+        // Its words, as Claude Code 2.1.352 and 2.1.353 have them.
+        for line in ["Continuing automatically Mon 9am", "Usage limit reached again · set to continue automatically Mon 9am", "Usage limit has reset · Continuing automatically", "Usage limit available again · continuing now"] {
+            assert!(continues_itself(&at(line)), "{line}");
+        }
+        for line in [
+            "Automatic continue was turned off · this task will not resume on its own",
+            "Automatic continue stopped after repeated usage limit hits\n     This task will not resume on its own (/rate-limit-options to try again)",
+            "Automatic continue stopped · the usage limit now resets more than 24 hours out, so this task will not resume on its own (/rate-limit-options to wait anyway)",
+            "/rate-limit-options to see what you can do",
+            // It said it would, then was turned off while it waited.
+            "Continuing automatically Mon 9am\n     Automatic continue was turned off · this task will not resume on its own",
+            "Continuing automatically Mon 9am\n     The automatic continue at the usage-limit reset was cancelled (/rate-limit-options to wait again)",
+            "Continuing automatically Mon 9am\n     Automatic continue cancelled · your login changed or ended",
+            "Continuing automatically Mon 9am\n     Automatic continue cancelled",
+            "Continuing automatically Mon 9am\n     Automatic continue stopped",
+            "Continuing automatically Mon 9am\n     Claude Code exited during the wait, so the task will not resume on its own when the usage limit resets (send a prompt after the reset to continue)",
+            "Continuing automatically Mon 9am\n     your login changed or ended",
+        ] {
+            assert!(!continues_itself(&at(line)), "{line}");
+        }
+        assert!(!continues_itself(""));
+        // A wait cancelled earlier, then a new one it will go on from: the latest says.
+        assert!(continues_itself(&at("Automatic continue cancelled\n     Usage limit reached again · set to continue automatically Mon 9am")));
+        let old = format!("{}\n{}", at("Continuing automatically Mon 9am"), "a later line\n".repeat(20));
+        assert!(!continues_itself(&old), "what scrolled up doesn't count");
     }
 
     #[test]
