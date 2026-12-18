@@ -3149,21 +3149,52 @@ pub fn trust_line(folder: &str) -> String {
 /// said "it shows something the tower can't read".
 pub fn read_blocked(name: &str, status: &Value, screen: &str, account: impl FnOnce() -> Option<String>) -> (String, String) {
     let (notice, title) = (blocked_notice(name, status), blocked_title(status));
-    if notice != format!("{name} needs you") || !login_expired(screen) {
+    if notice != format!("{name} needs you") {
         return (notice, title);
     }
-    let title = login_line(account().as_deref());
-    (said_by(name, &title), title)
+    read_failed(name, screen, account).unwrap_or((notice, title))
 }
 
-/// Claude Code's expired-login screen, in its last lines ("Login reached
-/// its time limit · Please run /login", an expired OAuth token). What
-/// scrolled up from the conversation doesn't count.
+/// A session whose turn ended on an error, or that is blocked on what its
+/// status doesn't say: when its `screen` shows a login it can't use any
+/// more (`login_expired`), the notice and the card's title that say so,
+/// with the account it runs on (`account`, asked only then). None: its
+/// screen says nothing of a login ("hit an error", as before). A failed
+/// sign-in ends the turn: Herdr calls the session's status an error, and
+/// the user heard only "hit an error" of it.
+pub fn read_failed(name: &str, screen: &str, account: impl FnOnce() -> Option<String>) -> Option<(String, String)> {
+    login_expired(screen).then(|| {
+        let title = login_line(account().as_deref());
+        (said_by(name, &title), title)
+    })
+}
+
+/// A session whose turn ended on an error, as the user hears it: that it
+/// needs them to log in again (`read_failed`), else "<name> hit an error".
+pub fn error_notice(name: &str, screen: &str, account: impl FnOnce() -> Option<String>) -> String {
+    read_failed(name, screen, account).map_or_else(|| format!("{name} hit an error"), |(notice, _)| notice)
+}
+
+/// Claude Code's expired-login screen, in its last lines. What scrolled up
+/// from the conversation doesn't count.
+/// - "Login reached its time limit · Please run /login", "Not logged in ·
+///   Please run /login", an expired OAuth token.
+/// - What it says now, after "Failed to authenticate:" (read in Claude
+///   Code 2.1.352 and 2.1.353): "OAuth token revoked. Log in again.",
+///   "your claude.ai login expired", "this login reached its time limit
+///   and cannot be renewed".
+///
+/// "Log in again" alone isn't it: the account dialog of a session resumed
+/// under another login says "log in again as the account that started
+/// it", and a locked keychain "unlock it and log in again".
 pub fn login_expired(screen: &str) -> bool {
     let lines: Vec<String> = screen.lines().map(|l| l.trim().to_lowercase()).filter(|l| !l.is_empty()).collect();
-    lines[lines.len().saturating_sub(12)..]
-        .iter()
-        .any(|l| l.contains("login reached its time limit") || l.contains("please run /login") || (l.contains("oauth token") && l.contains("expired")))
+    lines[lines.len().saturating_sub(12)..].iter().any(|l| {
+        l.contains("login reached its time limit")
+            || l.contains("please run /login")
+            || (l.contains("oauth token") && (l.contains("expired") || l.contains("revoked")))
+            || (l.contains("failed to authenticate") && l.contains("login expired"))
+    })
 }
 
 /// What a session whose login expired needs, in a card's words, with the
@@ -5127,6 +5158,51 @@ mod tests {
         assert_eq!(n("", ""), "The orb session needs you", "nothing to say: the bare notice");
         let long = format!("approve Bash: {}", "x".repeat(200));
         assert!(n("permission", &long).chars().count() < 120);
+    }
+
+    #[test]
+    fn a_login_claude_code_can_no_longer_use_says_to_log_in_again() {
+        // Claude Code's words after a failed sign-in, read in 2.1.352 and 2.1.353,
+        // on a screen as it ends: the turn is over, the prompt waits below.
+        let foot = "\n\n╭──────────────────────╮\n│ >                    │\n╰──────────────────────╯\n  ? for shortcuts";
+        let failed = |words: &str| format!("● Let me run the tests again.\n  ⎿  {words}{foot}");
+        for words in [
+            "Failed to authenticate: OAuth token revoked. Log in again.",
+            "Failed to authenticate: OAuth token revoked. Set CLAUDE_CODE_OAUTH_TOKEN to a new token from `claude setup-token`, or unset it and run `claude auth login`.",
+            "Failed to authenticate: your claude.ai login expired.",
+            "Failed to authenticate: this login reached its time limit and cannot be renewed. Run `claude auth login` to sign in again",
+            "Login reached its time limit · Please run /login",
+            "Not logged in · Please run /login",
+        ] {
+            let screen = failed(words);
+            assert!(login_expired(&screen), "{words}");
+            // Herdr calls a turn that ended so an error: the user hears what to do, not "hit an error".
+            assert_eq!(
+                error_notice("t1wc", &screen, || Some("work".into())),
+                "t1wc needs you to log in again: its login to the account work expired. Run /login in the session",
+                "{words}"
+            );
+            // Blocked on it, with a status that says nothing: the card says it too.
+            let (_, title) = read_blocked("t1wc", &json!({ "kind": "", "msg": "" }), &screen, || Some("work".into()));
+            assert_eq!(title, "Needs you to log in again: its login to the account work expired. Run /login in the session", "{words}");
+            assert!(!super::super::failover::limit_on_screen(&screen), "no usage limit: the failover doesn't take it ({words})");
+        }
+        // "Log in again" in other words is no failed sign-in.
+        for words in [
+            // A session resumed under another login (the account dialog).
+            "This session belongs to another account\n  To continue this session, log in again as the account that started it.\n  Started as    another account\n  Logged in as  someone@example.com\n  ❯ Exit Claude Code\n    Change login\n    Copy to someone@example.com and continue\n  enter to confirm · esc to exit",
+            "Couldn't save your login. If your Mac's keychain is locked, unlock it and log in again.",
+            "Failed to authenticate through the broker: ClientAssertionCredential: clientId is a required parameter.",
+            "API Error: 500 · the server had an error",
+        ] {
+            let screen = failed(words);
+            assert!(!login_expired(&screen), "{words}");
+            assert_eq!(error_notice("t1wc", &screen, || panic!("no account asked")), "t1wc hit an error", "{words}");
+        }
+        // A failed sign-in that scrolled up long ago: its turn's error is another one.
+        let old = format!("{}\n{}", failed("Failed to authenticate: OAuth token revoked. Log in again."), "work line\n".repeat(20));
+        assert_eq!(error_notice("t1wc", &old, || panic!("no account asked")), "t1wc hit an error");
+        assert_eq!(error_notice("t1wc", "", || panic!("no account asked")), "t1wc hit an error");
     }
 
     // ---- answered in the session's own terminal ----
