@@ -353,8 +353,18 @@ pub struct Book {
 impl Book {
     /// An account found out (again): until the later of what is known.
     pub fn mark_out(&mut self, account: &str, limit: &Limit, until_ms: Option<u64>, now_ms: u64) {
-        // Spent again: what the mod records of it counts again.
-        self.back.remove(account);
+        // That window spent again (any, when its reset isn't known): what the mod records of it counts again.
+        match (until_ms, self.back.get_mut(account)) {
+            (Some(u), Some(b)) => {
+                b.windows.retain(|w| w.abs_diff(u) > SAME_WINDOW_MS);
+                if b.windows.is_empty() {
+                    self.back.remove(account);
+                }
+            }
+            _ => {
+                self.back.remove(account);
+            }
+        }
         let o = self.out.entry(account.to_string()).or_default();
         if o.until_ms.is_none_or(|u| u <= now_ms) || o.since_ms == 0 {
             o.since_ms = now_ms;
@@ -366,18 +376,25 @@ impl Book {
         o.limit = limit.clone();
     }
 
-    /// A turn on `account` went through while the tower had it out (`by`:
-    /// the session's; `spent`: the windows the mod records as spent now,
-    /// `Usage::spent`): it has usage again, before its reset. What it was
-    /// out for (None: it wasn't out).
+    /// `account` has usage again (`by`: whose turn went through, or who
+    /// said so; `spent`: the windows the mod records as spent now,
+    /// `Usage::spent`): what the tower found is forgotten, and those
+    /// windows and the one its limit named read as refilled. What the
+    /// tower had found (None: it hadn't, or it was over).
     pub fn found_back(&mut self, account: &str, by: &str, spent: &[u64], now_ms: u64) -> Option<Out> {
-        let o = self.out.get(account).filter(|o| out_until(o, now_ms).is_some())?.clone();
-        self.out.remove(account);
-        let mut windows: Vec<u64> = o.until_ms.into_iter().chain(spent.iter().copied()).collect();
+        let o = self.out.remove(account).filter(|o| out_until(o, now_ms).is_some());
+        let mut windows: Vec<u64> = o.as_ref().and_then(|o| o.until_ms).into_iter().chain(spent.iter().copied()).collect();
         windows.sort_unstable();
         windows.dedup();
-        self.back.insert(account.to_string(), Back { at_ms: now_ms, by: by.to_string(), windows });
-        Some(o)
+        if !windows.is_empty() {
+            let b = self.back.entry(account.to_string()).or_default();
+            b.at_ms = now_ms;
+            b.by = by.to_string();
+            b.windows.extend(windows);
+            b.windows.sort_unstable();
+            b.windows.dedup();
+        }
+        o
     }
 
     /// What is over: accounts back, the windows refilled early that have
@@ -932,6 +949,18 @@ mod tests {
         // Only this account's.
         b.mark_out("spare", &weekly, Some(reset), now);
         assert_eq!(account_out(&b, Some(&full), "spare", now + 180_000), Some(reset));
+        // A 5-hour limit since: that window counts, the refilled week still doesn't.
+        let mut b3 = Book::default();
+        b3.mark_out("default", &weekly, Some(reset), now);
+        b3.found_back("default", "fix-login", &five.spent(now + 120_000), now + 120_000).unwrap();
+        b3.mark_out("default", &Limit { what: "5-hour limit".into(), ..Default::default() }, Some(now + 3_600_000), now + 300_000);
+        assert_eq!(b3.back["default"].windows, [reset]);
+        assert_eq!(account_out(&b3, Some(&full), "default", now + 3_600_000), None, "past the 5-hour reset, the week still refilled");
+        // Out only by what the mod records (no limit the tower saw): the windows alone are refilled.
+        let mut b4 = Book::default();
+        assert_eq!(b4.found_back("default", "fix-login", &full.spent(now), now), None);
+        assert_eq!(b4.back["default"].windows, [reset]);
+        assert_eq!(account_out(&b4, Some(&full), "default", now + 60_000), None);
         // At its next limit it is out again, the window as recorded with it.
         b.mark_out("default", &weekly, None, now + 600_000);
         assert!(!b.back.contains_key("default"));
@@ -941,7 +970,7 @@ mod tests {
         b.mark_out("default", &Limit { what: "usage limit".into(), ..Default::default() }, None, now);
         b.found_back("default", "fix-login", &[], now + 60_000).unwrap();
         assert_eq!(account_out(&b, None, "default", now + 120_000), None);
-        assert!(b.tidy(now + 120_000) && b.back.is_empty());
+        assert!(b.out.is_empty() && b.back.is_empty(), "nothing to keep: {b:?}");
         // Past the reset its limit named, the window would have reset anyway: forgotten.
         let mut b = Book::default();
         b.mark_out("default", &weekly, Some(reset), now);
