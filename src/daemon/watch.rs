@@ -864,7 +864,13 @@ impl Radar {
         };
         let (notice, notice_said) = named(plain);
         let (finished, finished_said) = named(format!("{name} finished"));
-        let (error, error_said) = named(format!("{name} hit an error"));
+        // A turn that ended on an error: a login it can't use any more says what to do.
+        let error = if status == SessionStatus::Error {
+            super::asks::error_notice(&name, &screen(), || super::reviews::account_of_terminal(t))
+        } else {
+            format!("{name} hit an error")
+        };
+        let (error, error_said) = named(error);
         let news = match status {
             SessionStatus::Blocked if self.alerts.blocked && !handled => Some(notice.clone()),
             SessionStatus::Done | SessionStatus::Idle if stopped_working && self.alerts.done => Some(finished.clone()),
