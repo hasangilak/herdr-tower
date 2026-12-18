@@ -65,12 +65,17 @@ impl Usage {
     /// Until when the account has no usage left: a window at 100% that
     /// hasn't reset yet (the later of two). None: it has some.
     pub fn spent_until(&self, now_ms: u64) -> Option<u64> {
+        self.spent(now_ms).into_iter().max()
+    }
+
+    /// Until when each window that is spent now (at 100 %, not reset yet) is.
+    pub fn spent(&self, now_ms: u64) -> Vec<u64> {
         [&self.five_hour, &self.seven_day]
             .into_iter()
             .flatten()
             .filter(|w| w.used >= 100.0 && w.resets_ms.is_none_or(|r| r > now_ms))
             .map(|w| w.resets_ms.unwrap_or(now_ms + crate::failover::UNKNOWN_OUT_MS))
-            .max()
+            .collect()
     }
 }
 

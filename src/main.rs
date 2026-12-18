@@ -3308,9 +3308,10 @@ fn failover_cmd(action: &str, target: &str, to: &str, json_out: bool) -> Result<
         "clear" => println!("Forgot {} account(s) out of usage and {} session(s) waiting for one.", v["forgot_out"], v["forgot_waiting"]),
         _ => {
             for a in v["accounts"].as_array().into_iter().flatten() {
-                let out = match a["out_until"].as_str() {
-                    Some(u) => format!("out of usage until {u}"),
-                    None => "has usage".to_string(),
+                let out = match (a["out_until"].as_str(), a["back"]["at"].as_str()) {
+                    (Some(u), _) => format!("out of usage until {u}"),
+                    (None, Some(at)) => format!("has usage again since {at}, before its reset (a turn of {} went through)", s(&a["back"], "by")),
+                    (None, None) => "has usage".to_string(),
                 };
                 println!("{} ({}): {out}", s(a, "name"), s(a, "email"));
             }

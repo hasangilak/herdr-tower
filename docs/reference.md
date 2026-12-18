@@ -1008,6 +1008,26 @@ isn't one.
   **Leave them stopped**. The tower looks every 30 seconds. A session
   whose own account is back is told to carry on where it is, one that can
   move to another is moved, and the card follows what still waits.
+- **Back before its reset: a limit reset.** Claude Code's limit resets
+  (5-hour, weekly, a model's, full) refill an account's usage and keep its
+  reset day, so the reset time says nothing of one, and cca keeps the
+  window's highest percent (99% or 100%) until it resets. A turn that
+  goes through on an account the tower has out does: one that began after
+  the account was found out, or the next turn of a session whose turn had
+  ended on the limit (a turn already under way when the limit came proves
+  nothing). For a model's limit ("You've reached your Fable limit for this
+  week") only a turn on that model counts, by the transcript's last
+  reply. The account is out no more: new sessions start on it again, the
+  sessions waiting for it go on at once (the one whose turn went through
+  already does, so nothing is typed into it), and the card goes when
+  nothing waits. What cca recorded as spent then, and the window the limit
+  named, read as not known ("–") and don't hold it out until they reset or
+  the account hits a limit again. Sessions moved off it stay where they
+  are. You're told in one line: "The default account has usage again
+  before its weekly limit reset (it was out until Sun 02:00): a turn of
+  fix-login went through at 19:20. A limit reset, most likely." Until a
+  turn goes through on it, `tower failover clear` forgets what the tower
+  found.
 
 ```sh
 tower failover                          # each account: has usage, or out until when; what moved (and any MCP server it lost); what waits
