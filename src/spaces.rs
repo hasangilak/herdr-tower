@@ -471,21 +471,38 @@ pub fn windows_open() -> Option<Vec<Window>> {
     v["spaces"].is_array().then(|| windows_from(&v))
 }
 
+/// Every space of Herdr's window, the planner's own too (`windows` leaves
+/// it out): where the planner's tab goes, and what the window shows.
+pub fn windows_all() -> Vec<Window> {
+    let Ok(out) = std::process::Command::new(config::herdr_app_bin()).arg("ls").stdin(std::process::Stdio::null()).output() else { return vec![] };
+    windows_all_from(&serde_json::from_slice(&out.stdout).unwrap_or_default())
+}
+
+/// Herdr's spaces (`herdr-app ls`), but the planner's own
+/// (`crate::plans::is_planner_space`): never a space to place a session in.
 pub fn windows_from(v: &Value) -> Vec<Window> {
-    v["spaces"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|s| {
-            Some(Window {
-                id: s["id"].as_str()?.to_string(),
-                name: s["name"].as_str()?.to_string(),
-                folder: s["folder"].as_str().unwrap_or("").to_string(),
-                machine: s["machine"].as_str().filter(|m| !m.is_empty()).map(String::from),
-                active: s["active"].as_bool().unwrap_or(false),
-            })
-        })
-        .collect()
+    v["spaces"].as_array().into_iter().flatten().filter(|s| !planners(s)).filter_map(window_of).collect()
+}
+
+/// Every space of `herdr-app ls`, the planner's own too.
+pub fn windows_all_from(v: &Value) -> Vec<Window> {
+    v["spaces"].as_array().into_iter().flatten().filter_map(window_of).collect()
+}
+
+fn window_of(s: &Value) -> Option<Window> {
+    Some(Window {
+        id: s["id"].as_str()?.to_string(),
+        name: s["name"].as_str()?.to_string(),
+        folder: s["folder"].as_str().unwrap_or("").to_string(),
+        machine: s["machine"].as_str().filter(|m| !m.is_empty()).map(String::from),
+        active: s["active"].as_bool().unwrap_or(false),
+    })
+}
+
+/// A space of `herdr-app ls` that is the planner's own (`crate::plans::is_planner_space`).
+fn planners(s: &Value) -> bool {
+    let terminals: Vec<&str> = s["tabs"].as_array().into_iter().flatten().flat_map(|t| t["terminals"].as_array().into_iter().flatten()).map(|t| t["name"].as_str().unwrap_or("")).collect();
+    crate::plans::is_planner_space(s["name"].as_str().unwrap_or(""), &terminals)
 }
 
 /// The space `want` names: its whole name, or else a part of it (any case).
@@ -562,12 +579,17 @@ pub struct Live {
 /// Herdr's spaces, from `herdr-app ls` (empty when Herdr isn't open).
 pub fn live() -> Vec<Live> {
     let Ok(out) = std::process::Command::new(config::herdr_app_bin()).arg("ls").stdin(std::process::Stdio::null()).output() else { return vec![] };
-    let v: Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+    live_from(&serde_json::from_slice(&out.stdout).unwrap_or_default())
+}
+
+/// The spaces of `herdr-app ls`, but the planner's own (the tower's: see `windows_from`).
+pub fn live_from(v: &Value) -> Vec<Live> {
     v["spaces"]
         .as_array()
         .map(|spaces| {
             spaces
                 .iter()
+                .filter(|s| !planners(s))
                 .map(|s| Live {
                     name: s["name"].as_str().unwrap_or("").to_string(),
                     sessions: s["tabs"]
@@ -1020,6 +1042,35 @@ fn starting_in_a_space_never_stops_to_ask() {
     }
     assert_eq!(best_window(" sandbox ", &l), Placing::New("sandbox".into()));
     assert_eq!(best_window("sandbox", &[]), Placing::New("sandbox".into()));
+}
+
+/// The planner's own space (`crate::plans::planner_tab`) is the tower's:
+/// never a space a session opens in (a launch of the space it plans makes
+/// that space), never listed. A space of the user's with the planner's tab
+/// in it is theirs still.
+#[test]
+fn the_planners_own_space_is_never_a_space_to_open_in() {
+    let tab = |names: &[Option<&str>]| json!({ "id": "tb", "terminals": names.iter().map(|n| json!({ "terminal": "t1", "name": n })).collect::<Vec<_>>() });
+    let v = json!({ "spaces": [
+        { "id": "sp1", "name": "M5 Pro", "active": true, "tabs": [tab(&[None]), tab(&[Some(crate::plans::PLANNER)])] },
+        { "id": "sp2", "name": "planner: recipe-search", "tabs": [tab(&[Some(crate::plans::PLANNER)])] },
+        { "id": "sp3", "name": "planner: sandbox", "tabs": [tab(&[None]), tab(&[Some(crate::plans::PLANNER)])] },
+        { "id": "sp4", "name": "planner notes", "tabs": [tab(&[None])] },
+        { "id": "sp5", "name": "planner: ideas", "tabs": [tab(&[None])] },
+        { "id": "sp6", "name": "recipe-search-old", "tabs": [] },
+    ]});
+    let ids = |l: Vec<Window>| l.into_iter().map(|w| w.id).collect::<Vec<_>>();
+    assert_eq!(ids(windows_from(&v)), ["sp1", "sp4", "sp5", "sp6"], "the planner alone, or named as its tab with its shell still open: the tower's");
+    assert_eq!(ids(windows_all_from(&v)), ["sp1", "sp2", "sp3", "sp4", "sp5", "sp6"]);
+    assert_eq!(live_from(&v).iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["M5 Pro", "planner notes", "planner: ideas", "recipe-search-old"]);
+    assert_eq!(tree_from(&v).iter().map(|t| t.window.id.as_str()).collect::<Vec<_>>(), ["sp1", "sp4", "sp5", "sp6"]);
+    // Launching the space planned while its planner runs: a new space, not the planner's.
+    let l = windows_from(&v);
+    assert!(matches!(best_window("recipe-search", &l), Placing::One(w) if w.id == "sp6"));
+    let only_planner = json!({ "spaces": [{ "id": "sp2", "name": "planner: recipe-search", "tabs": [tab(&[Some(crate::plans::PLANNER)])] }] });
+    assert_eq!(best_window("recipe-search", &windows_from(&only_planner)), Placing::New("recipe-search".into()));
+    assert!(pick_window("planner", &windows_from(&only_planner)).is_err());
+    assert!(matches!(best_window("recipe-search", &windows_all_from(&only_planner)), Placing::One(w) if w.id == "sp2"), "what it would take, unfiltered");
 }
 
 #[test]

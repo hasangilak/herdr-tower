@@ -1501,6 +1501,19 @@ written by one the tower owns: **the planner**.
   space's brain (`brains::is_space_brain` and `brains::is_ours` say no: no
   note or request is routed to it, `tower model --restart` leaves it), and
   a space called "planner" has the brain `tower-planner-space`.
+- **Its tab** (`plans::planner_tab`, `plans::drive`): once it runs, the
+  daemon gives it a tab called `planner: <the space planned>`
+  (`herdr-app do terminal.keep`, which puts it in the space the window
+  shows, so that space is shown for it and the window given back). In the
+  space planned when Herdr has it; else in a space of its own made for it
+  (`space.new --focus false`, in its folder, the name of its tab), whose
+  first tab (a shell) is closed, so the space goes with the planner's tab
+  when it is stopped. Never in the space the window shows: that is other
+  work. Its own space is the tower's (`plans::is_planner_space`: it holds
+  the planner, and nothing else or is named as its tab): `spaces::windows`
+  and `spaces::live` leave it out, so no session opens in it (a launch of
+  the space planned makes that space) and it isn't listed. Herdr's window
+  not open: it runs hidden.
 - **Its folder** is `<state dir>/plans/<id>/`: `ticket.md`, `draft.json`
   (the draft, as the planner last revised it), `instructions.md` (also its
   `CLAUDE.md`), the `plan.md` it writes, and `.claude/settings.json`: it

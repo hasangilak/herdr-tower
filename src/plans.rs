@@ -71,19 +71,37 @@ pub fn is_planner(name: &str) -> bool {
 }
 
 /// Where the planner's tab goes in Herdr: the space being planned when
-/// Herdr has it already (a plan for a space that is there), else the space
-/// the window shows as the plan starts: where it is planned from, where
-/// the user is looking. None: Herdr's window isn't open (it stays hidden).
+/// Herdr has it already (a plan for a space that is there), else a space of
+/// its own, made for it and called as its tab (`planner: <the space
+/// planned>`). Never the space the window shows: that is other work, the
+/// plan isn't for it. The planner's space holds its tab only (the shell
+/// Herdr opens a new space with is closed), so it goes with the planner:
+/// Herdr closes a space with its last tab, and the planner's tab goes when
+/// it is stopped (a new plan, Start over, Launch, closing it). None:
+/// Herdr's window isn't open (it stays hidden).
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlannerTab {
-    /// Herdr's id of the space.
+    /// Herdr's id of the space (`NEW_SPACE` for the one made for it).
     pub space: String,
     pub space_name: String,
+    /// A space made for it (none was the space planned).
+    pub own_space: bool,
     /// The tab's name: `planner: <the space planned>`.
     pub name: String,
-    /// The `herdr-app do …` steps, in order (`tab` stands for the new tab's id).
+    /// The `herdr-app do …` steps, in order (with the stand-ins `NEW_SPACE`,
+    /// `NEW_HOME` and `KEPT_TAB` for what Herdr answers on the way: see `drive`).
     pub steps: Vec<Vec<String>>,
+    /// What puts things back when the planner can't be given its tab: the
+    /// space made for it closed, the window back on the space it showed.
+    pub undo: Vec<Vec<String>>,
 }
+
+/// In `PlannerTab`'s steps: the space `space.new` made for the planner,
+/// that space's first tab (a shell, closed once the planner has its tab),
+/// and the planner's tab (`terminal.keep` makes it).
+pub const NEW_SPACE: &str = "{space}";
+pub const NEW_HOME: &str = "{home}";
+pub const KEPT_TAB: &str = "{tab}";
 
 /// The tab's name of the planner of a plan for `planned`.
 pub fn planner_tab_name(planned: &str) -> String {
@@ -91,30 +109,139 @@ pub fn planner_tab_name(planned: &str) -> String {
     if planned.is_empty() { "planner".into() } else { format!("planner: {planned}") }
 }
 
-/// Where the planner (`address`) of a plan for `planned` is shown, and
-/// how: `windows`: Herdr's spaces (`herdr-app ls`), each with the tab it
-/// shows (`shown_tab`). Herdr's `terminal.keep` gives the hidden terminal
-/// a tab in the space the window shows and shows it; the window is given
-/// back as it was (the space it showed, and that space's tab).
-pub fn planner_tab(planned: &str, address: &str, windows: &[crate::spaces::Window], shown_tab: &dyn Fn(&str) -> Option<String>) -> Option<PlannerTab> {
+/// A space of Herdr's (its `name`, and the names of the terminals in it)
+/// that is the planner's own: it holds the planner, and nothing else or is
+/// called as the planner's tab (`planner_tab_name`). The tower's, never a
+/// space of the user's work: `crate::spaces` leaves it out of the spaces it
+/// lists and places sessions in. A space planned that has the planner's tab
+/// (the planner in a space that was there) is the user's still.
+pub fn is_planner_space(name: &str, terminals: &[&str]) -> bool {
+    let name = name.trim();
+    let named = name == "planner" || name.starts_with("planner: ");
+    terminals.iter().any(|t| is_planner(t)) && (named || terminals.iter().all(|t| is_planner(t)))
+}
+
+/// Where the planner (`address`, run in `dir`) of a plan for `planned` is
+/// shown, and how: `windows`: Herdr's spaces (`herdr-app ls`, all of them:
+/// `crate::spaces::windows_all`), each with the tab it shows (`shown_tab`).
+/// Herdr's `terminal.keep` gives the hidden terminal a tab in the space the
+/// window shows and shows it, so the space it goes in is shown for it, and
+/// the window is given back as it was (the space it showed, and that
+/// space's tab).
+pub fn planner_tab(planned: &str, address: &str, dir: &str, windows: &[crate::spaces::Window], shown_tab: &dyn Fn(&str) -> Option<String>) -> Option<PlannerTab> {
     let active = windows.iter().find(|w| w.active && w.machine.is_none())?;
-    let target = windows.iter().find(|w| w.machine.is_none() && !planned.trim().is_empty() && w.name.trim().eq_ignore_ascii_case(planned.trim())).unwrap_or(active);
+    let planned = planned.trim();
+    let target = windows.iter().find(|w| w.machine.is_none() && !planned.is_empty() && w.name.trim().eq_ignore_ascii_case(planned));
     let name = planner_tab_name(planned);
     let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<String>>();
+    let back = s(&["space.select", "--id", &active.id]);
+    let Some(target) = target else {
+        // No space planned yet: one of its own, made beside the others and not
+        // shown (the user stays where they are), its terminals in the plan's
+        // folder (in no repo: Herdr nests a space by its first terminal's).
+        let mut new = s(&["space.new", "--name", &name, "--focus", "false"]);
+        if !dir.trim().is_empty() {
+            new.extend(s(&["--folder", dir]));
+        }
+        let close_home = s(&["tab.close", "--id", NEW_HOME, "--confirmed", "true"]);
+        let steps = vec![
+            new,
+            s(&["space.select", "--id", NEW_SPACE]),
+            s(&["terminal.keep", "--terminal", address, "--place", "tab"]),
+            s(&["tab.rename", "--id", KEPT_TAB, "--name", &name]),
+            close_home.clone(),
+            back.clone(),
+        ];
+        return Some(PlannerTab { space: NEW_SPACE.into(), space_name: name.clone(), own_space: true, name, steps, undo: vec![close_home, back] });
+    };
     let mut steps = vec![];
     if target.id != active.id {
         steps.push(s(&["space.select", "--id", &target.id]));
     }
     let back_tab = shown_tab(&target.id);
     steps.push(s(&["terminal.keep", "--terminal", address, "--place", "tab"]));
-    steps.push(s(&["tab.rename", "--id", "tab", "--name", &name]));
+    steps.push(s(&["tab.rename", "--id", KEPT_TAB, "--name", &name]));
+    let mut undo = vec![];
     if target.id != active.id {
-        steps.push(s(&["space.select", "--id", &active.id]));
+        steps.push(back.clone());
+        undo.push(back);
     } else if let Some(t) = back_tab {
         // Not taken from what the user looks at: the tab they had stays shown.
         steps.push(s(&["tab.select", "--id", &t]));
     }
-    Some(PlannerTab { space: target.id.clone(), space_name: target.name.clone(), name, steps })
+    Some(PlannerTab { space: target.id.clone(), space_name: target.name.clone(), own_space: false, name, steps, undo })
+}
+
+/// Runs `t`'s steps, each through `herdr` (a `herdr-app do …`, its
+/// answer), the stand-ins filled in from Herdr's answers: `space.new`'s
+/// `space` and `tab` (`NEW_SPACE`, `NEW_HOME`), `terminal.keep`'s `tab`
+/// (`KEPT_TAB`), else `kept` (the planner terminal's `herdr.tab` label,
+/// once it has its tab). A step whose stand-in Herdr never gave is passed.
+/// `terminal.keep` is tried `tries` times, `pause` between (Herdr knows the
+/// terminal a moment after `hc run`). If no space is made, or the planner
+/// gets no tab, `undo` puts things back and the error is returned. Any
+/// other step that fails is passed, and said in what is returned.
+pub fn drive(t: &PlannerTab, herdr: &mut dyn FnMut(&[String]) -> Result<Value>, kept: &dyn Fn() -> Option<String>, tries: usize, pause: &dyn Fn()) -> Result<Vec<String>> {
+    let mut known: Vec<(&str, String)> = vec![];
+    let fill = |step: &[String], known: &[(&str, String)]| -> Option<Vec<String>> {
+        step.iter()
+            .map(|a| match [NEW_SPACE, NEW_HOME, KEPT_TAB].contains(&a.as_str()) {
+                true => known.iter().find(|(k, _)| *k == a.as_str()).map(|(_, v)| v.clone()),
+                false => Some(a.clone()),
+            })
+            .collect()
+    };
+    let put_back = |known: &[(&str, String)], herdr: &mut dyn FnMut(&[String]) -> Result<Value>| {
+        for step in t.undo.iter().filter_map(|s| fill(s, known)) {
+            let _ = herdr(&step);
+        }
+    };
+    let mut notes = vec![];
+    for step in &t.steps {
+        let Some(step) = fill(step, &known) else { continue };
+        match step[0].as_str() {
+            "space.new" => {
+                let v = herdr(&step)?;
+                let id = |k: &str| v[k].as_str().filter(|s| !s.is_empty()).map(String::from);
+                if let Some(home) = id("tab") {
+                    known.push((NEW_HOME, home));
+                }
+                let Some(space) = id("space") else {
+                    put_back(&known, herdr);
+                    bail!("herdr-app space.new named no space: {v}");
+                };
+                known.push((NEW_SPACE, space));
+            }
+            "terminal.keep" => {
+                let mut last = None;
+                for i in 0..tries.max(1) {
+                    if i > 0 {
+                        pause();
+                    }
+                    match herdr(&step) {
+                        Ok(v) => {
+                            last = None;
+                            if let Some(tab) = v["tab"].as_str().filter(|s| !s.is_empty()).map(String::from).or_else(kept) {
+                                known.push((KEPT_TAB, tab));
+                            }
+                            break;
+                        }
+                        Err(e) => last = Some(e),
+                    }
+                }
+                if let Some(e) = last {
+                    put_back(&known, herdr);
+                    return Err(e);
+                }
+            }
+            _ => {
+                if let Err(e) = herdr(&step) {
+                    notes.push(format!("{e:#}"));
+                }
+            }
+        }
+    }
+    Ok(notes)
 }
 
 /// The form a plan is published in.
