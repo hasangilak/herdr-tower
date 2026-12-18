@@ -21,6 +21,10 @@ use serde::{Deserialize, Serialize};
 use crate::config;
 use crate::hc::SessionStatus;
 
+fn is_zero_ms(n: &u64) -> bool {
+    *n == 0
+}
+
 /// One hook call, as `tower hook agent` hands it over.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct AgentEvent {
@@ -93,6 +97,11 @@ pub struct AgentSession {
     pub notice: String,
     #[serde(default)]
     pub notice_ms: u64,
+    /// When its last turn ended on the account's usage limit, until a turn
+    /// ends again (0: it didn't): the next that goes through shows the
+    /// limit lifted (`crate::daemon::failover::Turn`).
+    #[serde(default, skip_serializing_if = "is_zero_ms")]
+    pub limited_ms: u64,
     pub event: String,
     pub event_ms: u64,
     #[serde(default)]
@@ -261,6 +270,7 @@ impl Sessions {
         let change = match ev.event.as_str() {
             "start" => {
                 s.state = SessionStatus::Idle;
+                s.limited_ms = 0;
                 if s.started_ms == 0 {
                     s.started_ms = now;
                 }
@@ -285,6 +295,7 @@ impl Sessions {
             }
             "stop" | "stop-failed" => {
                 s.state = SessionStatus::Done;
+                s.limited_ms = 0;
                 if !text.is_empty() {
                     s.said = text.clone();
                     s.said_ms = now;
@@ -294,6 +305,7 @@ impl Sessions {
             // What it said before stays its last words: the limit's message is none.
             "limited" => {
                 s.state = SessionStatus::Done;
+                s.limited_ms = now;
                 Change::Limited(text)
             }
             "end" => {
@@ -449,6 +461,15 @@ mod tests {
         assert_eq!(change, Change::Limited("You've hit your 5-hour limit · resets 3pm".into()));
         let s = r.get("t5").unwrap();
         assert_eq!((s.event.as_str(), s.said.as_str(), s.state), ("limited", "Looked at the login form.", SessionStatus::Done), "its last words stay its own");
+        // It stays a session whose last turn ended on the limit through a notice, until a turn ends again.
+        assert_eq!(s.limited_ms, t0 + 20);
+        r.apply(&ev("permission", "Claude needs your permission to use Bash", t0 + 30));
+        assert_eq!(r.get("t5").unwrap().limited_ms, t0 + 20);
+        r.apply(&ev("stop", "Fixed it.", t0 + 40));
+        assert_eq!(r.get("t5").unwrap().limited_ms, 0);
+        r.apply(&ev("limited", "You've hit your 5-hour limit · resets 3pm", t0 + 50));
+        r.apply(&ev("start", "", t0 + 60));
+        assert_eq!(r.get("t5").unwrap().limited_ms, 0, "a new conversation in the terminal: its own");
     }
 
     #[test]

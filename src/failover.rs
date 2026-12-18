@@ -36,6 +36,8 @@ use crate::accounts::{Account, Usage};
 
 /// An account out of usage whose reset isn't known is tried again after this long.
 pub const UNKNOWN_OUT_MS: u64 = 60 * 60_000;
+/// Two resets this close are one window's (as the mod reads them).
+const SAME_WINDOW_MS: u64 = 60 * 60_000;
 /// The moves kept for `tower failover`.
 const KEEP_MOVES: usize = 50;
 /// The longest instruction carried over into the note a moved session gets.
@@ -244,6 +246,24 @@ pub struct Out {
     pub limit: Limit,
 }
 
+/// An account found with usage again before the reset its limit named:
+/// a turn on it went through (a limit reset the user used, most likely,
+/// which refills the usage and keeps the reset day). What held it out
+/// then was refilled: what the mod still records of those windows (a
+/// window's percent only ever goes up there until it resets) doesn't hold
+/// it out any more.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Back {
+    pub at_ms: u64,
+    /// The session whose turn went through.
+    pub by: String,
+    /// The windows refilled, by their reset (Unix ms): the one its limit
+    /// named, and those the mod recorded as spent then.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub windows: Vec<u64>,
+}
+
 /// A session moved to another account.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -314,6 +334,9 @@ pub struct Book {
     /// By account name.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub out: BTreeMap<String, Out>,
+    /// Accounts found with usage again before their reset, by name (`Back`).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub back: BTreeMap<String, Back>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub moves: Vec<Moved>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -330,6 +353,18 @@ pub struct Book {
 impl Book {
     /// An account found out (again): until the later of what is known.
     pub fn mark_out(&mut self, account: &str, limit: &Limit, until_ms: Option<u64>, now_ms: u64) {
+        // That window spent again (any, when its reset isn't known): what the mod records of it counts again.
+        match (until_ms, self.back.get_mut(account)) {
+            (Some(u), Some(b)) => {
+                b.windows.retain(|w| w.abs_diff(u) > SAME_WINDOW_MS);
+                if b.windows.is_empty() {
+                    self.back.remove(account);
+                }
+            }
+            _ => {
+                self.back.remove(account);
+            }
+        }
         let o = self.out.entry(account.to_string()).or_default();
         if o.until_ms.is_none_or(|u| u <= now_ms) || o.since_ms == 0 {
             o.since_ms = now_ms;
@@ -341,15 +376,38 @@ impl Book {
         o.limit = limit.clone();
     }
 
-    /// What is over: accounts back, moves past `KEEP_MOVES`.
+    /// `account` has usage again (`by`: whose turn went through, or who
+    /// said so; `spent`: the windows the mod records as spent now,
+    /// `Usage::spent`): what the tower found is forgotten, and those
+    /// windows and the one its limit named read as refilled. What the
+    /// tower had found (None: it hadn't, or it was over).
+    pub fn found_back(&mut self, account: &str, by: &str, spent: &[u64], now_ms: u64) -> Option<Out> {
+        let o = self.out.remove(account).filter(|o| out_until(o, now_ms).is_some());
+        let mut windows: Vec<u64> = o.as_ref().and_then(|o| o.until_ms).into_iter().chain(spent.iter().copied()).collect();
+        windows.sort_unstable();
+        windows.dedup();
+        if !windows.is_empty() {
+            let b = self.back.entry(account.to_string()).or_default();
+            b.at_ms = now_ms;
+            b.by = by.to_string();
+            b.windows.extend(windows);
+            b.windows.sort_unstable();
+            b.windows.dedup();
+        }
+        o
+    }
+
+    /// What is over: accounts back, the windows refilled early that have
+    /// reset since, moves past `KEEP_MOVES`.
     pub fn tidy(&mut self, now_ms: u64) -> bool {
-        let before = (self.out.len(), self.moves.len());
+        let before = (self.out.len(), self.back.len(), self.moves.len());
         self.out.retain(|_, o| out_until(o, now_ms).is_some());
+        self.back.retain(|_, b| b.windows.iter().any(|w| *w > now_ms));
         if self.moves.len() > KEEP_MOVES {
             let cut = self.moves.len() - KEEP_MOVES;
             self.moves.drain(..cut);
         }
-        before != (self.out.len(), self.moves.len())
+        before != (self.out.len(), self.back.len(), self.moves.len())
     }
 
     pub fn moved(&mut self, m: Moved) {
@@ -365,11 +423,84 @@ pub fn out_until(o: &Out, now_ms: u64) -> Option<u64> {
 }
 
 /// Until when an account has no usage: what the tower found, or what the
-/// mod recorded (the later). None: it has usage.
+/// mod recorded (the later). None: it has usage. A window the mod records
+/// as spent doesn't count once the account was found with usage again
+/// before that window's reset (`Back`): the mod keeps a window's highest
+/// percent until it resets, so a refilled one still reads as spent there.
 pub fn account_out(book: &Book, usage: Option<&Usage>, name: &str, now_ms: u64) -> Option<u64> {
     let found = book.out.get(name).and_then(|o| out_until(o, now_ms));
-    let recorded = usage.and_then(|u| u.spent_until(now_ms));
+    let back = book.back.get(name);
+    let recorded = usage.and_then(|u| u.spent(now_ms).into_iter().filter(|r| !refilled(back, *r)).max());
     found.max(recorded)
+}
+
+/// Whether a spent window resetting at `resets_ms` is one found refilled
+/// (within the hour the mod reads as one window).
+fn refilled(back: Option<&Back>, resets_ms: u64) -> bool {
+    back.is_some_and(|b| b.windows.iter().any(|w| w.abs_diff(resets_ms) <= SAME_WINDOW_MS))
+}
+
+/// Whether `account`'s window resetting at `resets_ms` was refilled since
+/// the mod recorded it: its percent there is from before (`Back`).
+pub fn refilled_window(book: &Book, account: &str, resets_ms: Option<u64>) -> bool {
+    resets_ms.is_some_and(|r| refilled(book.back.get(account), r))
+}
+
+/// The model families a limit can be of ("You've reached your Fable limit
+/// for this week").
+/// Who brought accounts back when the user said they have usage again.
+pub const BY_CLEAR: &str = "tower failover clear";
+
+/// `tower failover`, of an account back before its reset: since when, and by what.
+pub fn said_back(at: &str, by: &str) -> String {
+    match by {
+        BY_CLEAR => format!("has usage again since {at}, before its reset (you said so: {BY_CLEAR})"),
+        _ => format!("has usage again since {at}, before its reset (a turn of {by} went through)"),
+    }
+}
+
+const FAMILIES: [&str; 4] = ["fable", "opus", "sonnet", "haiku"];
+
+/// Whether a turn that went through on `model` (asked only for a model's
+/// limit) shows a limit lifted: any model does for the account's own
+/// limits, only that model for one of a model's ("Fable limit for this
+/// week"; a model not known: no).
+pub fn lifted_by(limit: &Limit, model: &dyn Fn() -> Option<String>) -> bool {
+    let what = limit.what.to_lowercase();
+    match FAMILIES.iter().find(|f| what.contains(*f)) {
+        None => true,
+        Some(f) => model().is_some_and(|m| m.to_lowercase().contains(f)),
+    }
+}
+
+/// The model of the last reply in a Claude Code transcript (its last
+/// lines: a reply's `message.model`, not Claude Code's own `<synthetic>`).
+pub fn last_model(transcript: &str) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    const TAIL: u64 = 256 * 1024;
+    let mut f = std::fs::File::open(transcript).ok()?;
+    let len = f.metadata().ok()?.len();
+    f.seek(SeekFrom::Start(len.saturating_sub(TAIL))).ok()?;
+    let mut bytes = vec![];
+    f.take(TAIL).read_to_end(&mut bytes).ok()?;
+    String::from_utf8_lossy(&bytes).lines().rev().filter(|l| l.contains("\"assistant\"")).find_map(|l| {
+        let v: serde_json::Value = serde_json::from_str(l).ok()?;
+        let m = v["message"]["model"].as_str()?;
+        (v["type"] == "assistant" && !m.starts_with('<')).then(|| m.to_string())
+    })
+}
+
+/// What the user is told when an account they used a limit reset on is
+/// found with usage again: "The default account has usage again before
+/// its reset (Sun 02:00): a turn of fix-login went through at 19:20. A
+/// limit reset, most likely."
+pub fn told_reset(account: &str, who: &str, out: &Out, now_ms: u64) -> String {
+    let reset = out.until_ms.map(|u| format!(" (it was out until {})", when(u, now_ms))).unwrap_or_default();
+    format!(
+        "The {account} account has usage again before its {} reset{reset}: a turn of {who} went through at {}. A limit reset, most likely.",
+        out.limit.what,
+        when(now_ms, now_ms)
+    )
 }
 
 pub fn path() -> PathBuf {
@@ -790,5 +921,119 @@ mod tests {
         assert_eq!((of_code(WAIT), of_code(STOP), of_code("reopen:*")), (Some(true), Some(false), None));
         let unknown = card(&[w("fix-login", None)], None, &[("default".into(), None)], now).unwrap();
         assert!(unknown.title.ends_with("fix-login (sandbox) waits. When the first one resets isn't known."), "{}", unknown.title);
+    }
+
+    /// A limit reset refills an account's usage and keeps its reset day:
+    /// the mod still records that window at its highest (99 % or 100 %),
+    /// and the tower had it out until the reset its limit named. Once a
+    /// turn went through on it, neither holds it out; a new hit does again.
+    #[test]
+    fn an_account_found_with_usage_again_is_out_no_more_until_its_next_hit() {
+        let now = 1_000_000_000_000;
+        let reset = now + 30 * 3_600_000;
+        let weekly = Limit { what: "weekly limit".into(), resets: "Sun 2am".into(), resets_ms: Some(reset) };
+        let window = |used: f64, resets_ms: u64| Usage { five_hour: None, seven_day: Some(crate::accounts::Window { used, resets_ms: Some(resets_ms) }) };
+        let mut b = Book::default();
+        assert_eq!(b.found_back("default", "fix-login", &[], now), None, "not out: nothing to bring back");
+        b.mark_out("default", &weekly, Some(reset), now);
+        let full = window(100.0, reset);
+        assert_eq!(account_out(&b, Some(&full), "default", now + 60_000), Some(reset));
+        assert_eq!(account_out(&b, Some(&window(99.0, reset)), "default", now + 60_000), Some(reset), "99 %: out by what the tower found");
+        // A turn went through: out no more, though the mod still reads that window as spent.
+        let o = b.found_back("default", "fix-login", &[], now + 120_000).unwrap();
+        assert_eq!((o.limit.what.as_str(), o.until_ms), ("weekly limit", Some(reset)));
+        assert!(b.out.is_empty());
+        assert_eq!(b.back["default"], Back { at_ms: now + 120_000, by: "fix-login".into(), windows: vec![reset] });
+        assert_eq!(account_out(&b, Some(&full), "default", now + 180_000), None, "the refilled window, at its highest");
+        assert_eq!(account_out(&b, Some(&window(100.0, reset + 1_800_000)), "default", now + 180_000), None, "the same window, as the mod reads one");
+        // Another window spent since: that counts.
+        assert_eq!(account_out(&b, Some(&window(100.0, reset + 7 * 86_400_000)), "default", now + 180_000), Some(reset + 7 * 86_400_000));
+        let five = Usage { five_hour: Some(crate::accounts::Window { used: 100.0, resets_ms: Some(now + 3_600_000) }), seven_day: full.seven_day.clone() };
+        assert_eq!(account_out(&b, Some(&five), "default", now + 180_000), Some(now + 3_600_000), "its 5-hour window spent since");
+        // One recorded as spent when the turn went through was refilled with it.
+        let mut b2 = Book::default();
+        b2.mark_out("default", &weekly, Some(reset), now);
+        b2.found_back("default", "fix-login", &five.spent(now + 120_000), now + 120_000).unwrap();
+        assert_eq!(b2.back["default"].windows, [now + 3_600_000, reset]);
+        assert_eq!(account_out(&b2, Some(&five), "default", now + 180_000), None);
+        assert!(!b2.tidy(now + 3_600_000) && b2.tidy(reset) && b2.back.is_empty(), "kept until the last of them resets");
+        // Only this account's.
+        b.mark_out("spare", &weekly, Some(reset), now);
+        assert_eq!(account_out(&b, Some(&full), "spare", now + 180_000), Some(reset));
+        // A 5-hour limit since: that window counts, the refilled week still doesn't.
+        let mut b3 = Book::default();
+        b3.mark_out("default", &weekly, Some(reset), now);
+        b3.found_back("default", "fix-login", &five.spent(now + 120_000), now + 120_000).unwrap();
+        b3.mark_out("default", &Limit { what: "5-hour limit".into(), ..Default::default() }, Some(now + 3_600_000), now + 300_000);
+        assert_eq!(b3.back["default"].windows, [reset]);
+        assert_eq!(account_out(&b3, Some(&full), "default", now + 3_600_000), None, "past the 5-hour reset, the week still refilled");
+        // Out only by what the mod records (no limit the tower saw): the windows alone are refilled.
+        let mut b4 = Book::default();
+        assert_eq!(b4.found_back("default", "fix-login", &full.spent(now), now), None);
+        assert_eq!(b4.back["default"].windows, [reset]);
+        assert_eq!(account_out(&b4, Some(&full), "default", now + 60_000), None);
+        // At its next limit it is out again, the window as recorded with it.
+        b.mark_out("default", &weekly, None, now + 600_000);
+        assert!(!b.back.contains_key("default"));
+        assert_eq!(account_out(&b, Some(&full), "default", now + 660_000), Some(reset));
+        // A reset not known and nothing recorded: out no more, nothing to keep.
+        let mut b = Book::default();
+        b.mark_out("default", &Limit { what: "usage limit".into(), ..Default::default() }, None, now);
+        b.found_back("default", "fix-login", &[], now + 60_000).unwrap();
+        assert_eq!(account_out(&b, None, "default", now + 120_000), None);
+        assert!(b.out.is_empty() && b.back.is_empty(), "nothing to keep: {b:?}");
+        // Past the reset its limit named, the window would have reset anyway: forgotten.
+        let mut b = Book::default();
+        b.mark_out("default", &weekly, Some(reset), now);
+        b.found_back("default", "fix-login", &[], now + 60_000).unwrap();
+        assert!(!b.tidy(reset - 1) && b.tidy(reset) && b.back.is_empty());
+        // Kept in failover.json.
+        let mut b = Book::default();
+        b.mark_out("default", &weekly, Some(reset), now);
+        b.found_back("default", "fix-login", &[], now + 60_000).unwrap();
+        let read: Book = serde_json::from_str(&serde_json::to_string(&b).unwrap()).unwrap();
+        assert_eq!(read, b);
+    }
+
+    #[test]
+    fn a_limit_of_a_model_is_lifted_only_by_a_turn_on_that_model() {
+        let now = 1_000_000_000_000;
+        let fable = limit_of("rate_limit", "You've reached your Fable limit for this week. Switch models?", now).unwrap();
+        assert_eq!(fable.what, "Fable limit for this week");
+        assert!(lifted_by(&fable, &|| Some("claude-fable-5-2".into())));
+        assert!(!lifted_by(&fable, &|| Some("claude-opus-5-5".into())), "another model's turn says nothing of Fable's limit");
+        assert!(!lifted_by(&fable, &|| None), "a model not known: no");
+        // The account's own limits: any turn, the transcript not even read.
+        for what in ["weekly limit", "5-hour limit", "usage limit", "session limit", "usage credits"] {
+            assert!(lifted_by(&Limit { what: what.into(), ..Default::default() }, &|| panic!("read for {what}")));
+        }
+    }
+
+    #[test]
+    fn the_model_is_the_last_replys() {
+        let dir = std::env::temp_dir().join(format!("tower-last-model-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("t.jsonl");
+        let line = |kind: &str, model: &str| serde_json::json!({ "type": kind, "message": { "role": kind, "model": model, "content": "ok" } }).to_string();
+        let lines = [line("assistant", "claude-fable-5-2"), line("assistant", "claude-opus-5-5"), line("user", "claude-haiku-5-5"), line("assistant", "<synthetic>"), "{not json".into()];
+        std::fs::write(&path, lines.join("\n")).unwrap();
+        assert_eq!(last_model(path.to_str().unwrap()).as_deref(), Some("claude-opus-5-5"));
+        std::fs::write(&path, line("user", "x")).unwrap();
+        assert_eq!(last_model(path.to_str().unwrap()), None);
+        assert_eq!(last_model(dir.join("none.jsonl").to_str().unwrap()), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_user_is_told_the_account_is_back_and_by_which_turn() {
+        let now = 1_000_000_000_000;
+        let out = Out { since_ms: now - 3_600_000, until_ms: Some(now + 3_600_000), limit: Limit { what: "weekly limit".into(), ..Default::default() } };
+        let line = told_reset("default", "fix-login (sandbox)", &out, now);
+        assert_eq!(
+            line,
+            format!("The default account has usage again before its weekly limit reset (it was out until {}): a turn of fix-login (sandbox) went through at {}. A limit reset, most likely.", when(now + 3_600_000, now), when(now, now))
+        );
+        let unknown = Out { until_ms: None, ..out };
+        assert!(told_reset("default", "fix-login", &unknown, now).starts_with("The default account has usage again before its weekly limit reset: a turn of fix-login"));
     }
 }

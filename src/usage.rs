@@ -137,12 +137,14 @@ pub fn board(list: &[Account], usage: &BTreeMap<String, Usage>, book: &Book, mov
         .map(|(i, a)| {
             let u = usage.get(&a.name);
             let out = failover::account_out(book, u, &a.name, now_ms);
+            // A window refilled by a limit reset reads as not known ("–"), not as the percent it had before.
+            let shown = |w: &Option<Window>| live(w, now_ms).filter(|w| !failover::refilled_window(book, &a.name, w.resets_ms));
             Line {
                 name: a.name.clone(),
                 email: a.email.clone(),
                 default: i == 0,
-                five_hour: u.and_then(|u| live(&u.five_hour, now_ms)),
-                seven_day: u.and_then(|u| live(&u.seven_day, now_ms)),
+                five_hour: u.and_then(|u| shown(&u.five_hour)),
+                seven_day: u.and_then(|u| shown(&u.seven_day)),
                 out_until_ms: out,
                 out_why: if out.is_some() { out_why(book, u, &a.name, now_ms) } else { String::new() },
                 browser: a.browser.clone(),

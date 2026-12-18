@@ -1192,6 +1192,7 @@ impl Daemon {
                 }
                 // The same conversation resumed in another terminal: where it was before.
                 let before = sessions::registry().predecessor(&event);
+                let was = sessions::registry().get(&event.terminal);
                 let change = sessions::registry().apply(&event);
                 if let Some(from) = before {
                     self.carry_over(&from, &event.terminal, terminal.as_ref());
@@ -1208,6 +1209,13 @@ impl Daemon {
                     };
                     let v = self.failover.limited(hit);
                     eprintln!("[failover] {}: {v}", event.terminal);
+                }
+                // A turn that went through on an account the tower has out: it has usage again (a limit reset).
+                if let Some(turn) = failover::Turn::of(&event, &change, was.as_ref(), sessions::registry().get(&event.terminal).as_ref()) {
+                    let v = self.failover.worked(&failover::Turn { t: terminal.clone(), ..turn });
+                    if v["back"] == true {
+                        eprintln!("[failover] {}: {v}", event.terminal);
+                    }
                 }
                 // A prompt beyond its first instruction: the act that opened it is no longer undone lightly.
                 if change == sessions::Change::Prompted {
