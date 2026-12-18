@@ -1892,18 +1892,22 @@ Review { "key": "owner/repo#12", "repo", "number", "url", "title", "base", "head
   owner disagree after 3 rounds.", "Its review ended without agreement."
   The merge stays the user's: it never blocks it.
 - **Its merge comes after its review.** No merge card while the review
-  is at work, and no other card asking the merge either: a session's
+  is at work, and no session's wait asking the merge either: a session's
   turn-end wait that is wholly the merge of a PR whose review is at work
   ("it needs your merge; after that I watch the rollout", the PR named in it or only
   in its message; `decisions::merge_ask`) is held by the tower as it comes
   (`REVIEW_WAITS`): out of the queue, never said, written down in the
   record. Once the review agrees, the PR's merge card asks the merge and
   takes the wait in (`fold_waits_into_merges`, which reads it the same
-  way). It comes back to the user only when the review is over without a
-  merge card: its reviewer waits for room to open, the PR is followed no
-  more, or the PR closed a minute ago and its merge didn't settle it. A
-  wait that asks more than the merge, a session's dialog, and a wait
-  about a PR with no review are shown as before. A new PR found as its
+  way). A merge on GitHub meanwhile settles it (`settled_by_merge` reads
+  it the same way too). It comes back to the user only when the review is
+  over without a merge card: its reviewer waits for room to open, the PR
+  is followed no more, closed unmerged, or merged a minute ago and its
+  merge didn't settle it. A wait that asks more than the merge, a
+  session's dialog, and a wait about a PR with no review are shown as
+  before. A space's tower raising a choice about the merge (merge without
+  the review, since production waits on it?) is a trade-off and stays the
+  user's; its rule only asks it not to pass on a session's merge wait. A new PR found as its
   session's turn ends on it waits for the user only once its review has
   begun (`Prs::found_as`): a merge card synced in between (another PR's
   change, while Herdr is asked for the reviewer's terminal) never asks a

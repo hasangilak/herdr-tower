@@ -1696,7 +1696,7 @@ impl Asks {
             i.sets
                 .iter()
                 .filter(|s| s.session == pr.session || (pr.space.is_some() && s.space == pr.space))
-                .filter(|s| about_pr(s, &pr.repo, pr.number))
+                .filter(|s| about_pr(s, &pr.repo, pr.number) || (s.status != "answered" && merge_wait(s, &pr.repo, pr.number)))
                 .map(|s| (s.session.clone(), s.id.clone()))
                 .collect()
         };
@@ -1722,11 +1722,8 @@ impl Asks {
                 .iter()
                 .filter(|s| questions::is_wait(&s.reason) && s.status != "answered")
                 .filter_map(|s| {
-                    // As the tower's hold of a wait under review reads it (`decisions::merge_ask`): the PR may be named in its message only.
-                    let request = format!("{} {}", s.title, s.tabs.iter().map(|t| t.question.as_str()).collect::<Vec<_>>().join(" "));
-                    let message = if s.message.is_empty() { &s.detail } else { &s.message };
                     let space = |m: &Option<String>| m.as_deref().map(str::to_lowercase) == s.space.as_deref().map(str::to_lowercase);
-                    let (id, ..) = merges.iter().find(|(_, sp, prs)| space(sp) && prs.iter().any(|(repo, n)| crate::decisions::merge_ask(&request, message, repo, *n)))?;
+                    let (id, ..) = merges.iter().find(|(_, sp, prs)| space(sp) && prs.iter().any(|(repo, n)| merge_wait(s, repo, *n)))?;
                     Some((s.session.clone(), s.id.clone(), id.clone()))
                 })
                 .collect()
@@ -2894,6 +2891,19 @@ pub fn about_pr(set: &QuestionSet, repo: &str, number: u64) -> bool {
     open.iter().all(|q| names_pr(q, repo, number))
 }
 
+/// A "waits for you" set that is wholly the merge of `repo`#`number`, as
+/// the tower's hold of a wait under review reads it (`decisions::merge_ask`):
+/// the PR may be named in its message only. Its merge card takes it in, and
+/// its merge settles it.
+pub fn merge_wait(set: &QuestionSet, repo: &str, number: u64) -> bool {
+    if !questions::is_wait(&set.reason) {
+        return false;
+    }
+    let request = format!("{} {}", set.title, set.tabs.iter().map(|t| t.question.as_str()).collect::<Vec<_>>().join(" "));
+    let message = if set.message.is_empty() { &set.detail } else { &set.message };
+    crate::decisions::merge_ask(&request, message, repo, number)
+}
+
 pub fn names_pr(text: &str, repo: &str, number: u64) -> bool {
     let n = number.to_string();
     if text.contains(&format!("github.com/{repo}/pull/{n}")) && !text.contains(&format!("github.com/{repo}/pull/{n}0")) {
@@ -3882,6 +3892,13 @@ mod tests {
     /// (the PR named only in its message, not in what it asks).
     #[test]
     fn a_wait_to_merge_a_pr_under_review_waits_for_the_review_then_goes_into_its_merge_card() {
+        // Watched or not (a watched one's turn also goes to its space's tower): the same.
+        for watched in [false, true] {
+            merge_wait_under_review(watched);
+        }
+    }
+
+    fn merge_wait_under_review(watched: bool) {
         let (a, d, user) = deciding(|| crate::tell::Level::Decisions);
         let space = "checkout-flow";
         let review = |status: &str| crate::reviews::Brief { status: status.into(), ..Default::default() };
@@ -3902,7 +3919,7 @@ mod tests {
         let msg = "Release PR #41 (dev into main) has passed its checks. Over to you for the merge now; afterwards I watch the rollout and post once production is live.";
         assert!(!questions::waits_for_user(msg).unwrap().contains("#41"), "what it asks names no PR: only its message does");
         let req = questions::waits_for_user(msg).unwrap();
-        let set = a.waiting_in(Some(space.into()), "tw-r1", "shop", None, msg, &req, "", false, false).unwrap();
+        let set = a.waiting_in(Some(space.into()), "tw-r1", "shop", None, msg, &req, "", watched, false).unwrap();
         assert!(user.lock().unwrap().is_empty(), "nothing said while its review runs: {:?}", user.lock().unwrap());
         assert_eq!(d.list(None, false)["count"], 0, "not counted");
         let st = a.shared.get();
@@ -3913,6 +3930,66 @@ mod tests {
         let open: Vec<String> = d.list(None, false)["decisions"].as_array().unwrap().iter().map(|c| c["kind"].as_str().unwrap().to_string()).collect();
         assert_eq!(open, ["merge"], "only its merge card");
         assert!(a.get(&set.id).is_none());
+    }
+
+    /// The review's rounds go on: its session fixes what the reviewer found
+    /// and ends its turn waiting for the merge again, in other words. Still
+    /// held, nothing said, nothing back. Then the user merges it on GitHub
+    /// while the review runs: its merge settles the wait (named only in its
+    /// message), nothing comes back. A PR closed unmerged lets its wait
+    /// come back at once, said why.
+    #[test]
+    fn a_held_merge_wait_stays_through_the_rounds_and_its_merge_settles_it() {
+        let (a, d, user) = deciding(|| crate::tell::Level::Decisions);
+        let space = "checkout-flow";
+        let review = |status: &str| crate::reviews::Brief { status: status.into(), ..Default::default() };
+        let pr = |state: &str, status: &str| crate::prs::Pr {
+            repo: "acme/shop-api".into(),
+            number: 41,
+            base: "main".into(),
+            state: state.into(),
+            mergeable: "mergeable".into(),
+            session: "tw-r1".into(),
+            space: Some(space.into()),
+            waiting: state == "open",
+            found_ms: 1_000,
+            closed_ms: (state != "open").then(crate::history::now_ms),
+            review: Some(review(status)),
+            ..Default::default()
+        };
+        let end_turn = |msg: &str| {
+            let req = questions::waits_for_user(msg).unwrap();
+            a.waiting_in(Some(space.into()), "tw-r1", "shop", None, msg, &req, "", false, false).unwrap()
+        };
+        let held = |id: &str| d.list(None, false)["count"] == 0 && a.get(id).is_some();
+        d.sync_prs(&[pr("open", "reviewing")]);
+        let first = end_turn("Release PR #41 (dev into main) has passed its checks. Over to you for the merge now; afterwards I watch the rollout and post once production is live.");
+        assert!(held(&first.id));
+        // A round: the reviewer found something, the session fixed it and ended its turn again.
+        d.sync_prs(&[pr("open", "changes")]);
+        let second = end_turn("Fixed the two findings on #41 and pushed. Over to you for the merge once the reviewer agrees; afterwards I watch the rollout.");
+        d.sync_prs(&[pr("open", "reviewing")]);
+        assert!(held(&second.id), "still held through the rounds");
+        assert!(user.lock().unwrap().is_empty(), "nothing said: {:?}", user.lock().unwrap());
+        // Merged on GitHub while the review runs: the store closes it, then its merge settles what asked it.
+        let merged = pr("merged", "ended");
+        d.sync_prs(std::slice::from_ref(&merged));
+        assert_eq!(d.list(None, false)["count"], 0, "not back before its merge settles it");
+        let settled = a.settled_by_merge(&merged, "github");
+        assert!(settled.contains(&second.id), "{settled:?}");
+        assert!(a.get(&second.id).is_none());
+        assert_eq!(d.list(None, false)["count"], 0, "nothing back after the merge");
+        assert!(user.lock().unwrap().is_empty(), "nothing said: {:?}", user.lock().unwrap());
+
+        // Closed unmerged: back at once, said why.
+        let (a, d, _) = deciding(|| crate::tell::Level::Decisions);
+        d.sync_prs(&[pr("open", "reviewing")]);
+        let req = questions::waits_for_user("Over to you for the merge of #41 now.").unwrap();
+        let w = a.waiting_in(Some(space.into()), "tw-r1", "shop", None, "Over to you for the merge of #41 now.", &req, "", false, false).unwrap();
+        assert_eq!(d.list(None, false)["count"], 0);
+        d.sync_prs(&[pr("closed", "ended")]);
+        assert_eq!(d.list(None, false)["count"], 1, "back: the PR closed and it still waits");
+        assert!(a.get(&w.id).is_some());
     }
 
     /// The report: two decisions in one space, one a PR's merge card. The

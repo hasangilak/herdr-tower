@@ -1223,8 +1223,8 @@ pub const MERGE_RAISE_WAITS: &str = "until its PR's merge card: the merge is ask
 /// on its merge card, which the wait goes into (`questions::fold_waits_into_merges`).
 pub const REVIEW_WAITS: &str = "until its PR's review is over: the merge is asked on its merge card, once the review agrees";
 
-/// How long a held wait about a PR that merged or closed stays held: the
-/// merge settles the waits wholly about it (`settled_by_merge`), just after.
+/// How long a held wait about a PR that merged stays held: the merge
+/// settles the waits wholly about it (`settled_by_merge`), just after.
 const CLOSED_GRACE_MS: u64 = 60_000;
 
 /// A "waits for you" ask that is the merge of `repo`#`number`: every part
@@ -1754,17 +1754,18 @@ impl Book {
     }
 
     /// Waits held for their PR's review come back once it is over and no
-    /// merge card took them in: the review stuck or ended, its reviewer
-    /// waiting for room, its PR closed a minute ago (one the merge didn't
-    /// settle), or gone. One whose PR has its merge card stays: that card is
-    /// where it goes. Of the PRs it names, any one still under way keeps it
-    /// (one merged long ago, named beside it, doesn't let it go).
+    /// merge card took them in: its reviewer waiting for room, its PR
+    /// closed unmerged, merged a minute ago (one its merge didn't settle),
+    /// or gone. One whose PR has its merge card stays: that card is where
+    /// it goes. Of the PRs it names, any one still under way keeps it (one
+    /// merged long ago, named beside it, doesn't let it go).
     fn free_merge_waits(&mut self, prs: &[Pr], now: u64) {
         let in_card = |b: &Book, key: &str| b.open.iter().any(|m| m.kind == Kind::Merge && m.prs.iter().any(|r| r.key.eq_ignore_ascii_case(key)));
         let mut back = vec![];
         for d in self.open.iter().filter(|d| d.hold.as_ref().is_some_and(|h| h.by == "tower" && h.reason == REVIEW_WAITS)) {
             let named = Self::merge_wait_prs(d, prs, |p| (p.repo.as_str(), p.number, p.space.as_deref()));
-            let just_closed = |p: &Pr| !p.open() && p.closed_ms.is_some_and(|c| now.saturating_sub(c) < CLOSED_GRACE_MS);
+            // Merged a moment ago: its merge settles it (`settled_by_merge`). One closed unmerged comes back at once.
+            let just_closed = |p: &Pr| p.state == "merged" && p.closed_ms.is_some_and(|c| now.saturating_sub(c) < CLOSED_GRACE_MS);
             if named.iter().any(|p| p.review_at_work() || in_card(self, &p.key()) || just_closed(p)) {
                 continue;
             }
