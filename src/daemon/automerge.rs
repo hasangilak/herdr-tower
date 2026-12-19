@@ -529,7 +529,10 @@ mod tests {
         assert!(m.tick().is_empty());
         // A report needs its evidence and a check the plan has.
         assert!(prs.report_check(k, "c2", "passed", "  ", "t7").is_err());
-        assert!(prs.report_check(k, "c9", "passed", "x", "t7").unwrap_err().to_string().contains("its checks are c1, c2"));
+        let wrong = prs.report_check(k, "c9", "passed", "x", "t7").unwrap_err().to_string();
+        assert!(wrong.contains("its checks are c1, c2"), "{wrong}");
+        // A check of another of its plan's PRs: it is told which it is, and how to say it is another.
+        assert!(wrong.contains(&format!("{k} is plan p1's PR 2; if it is another PR of that plan, say which: tower validate {k} --predicted p1:<n>")), "{wrong}");
         assert!(prs.report_check(k, "c2", "maybe", "x", "t7").is_err());
         // Fixed and passed, with its evidence: now it merges by itself.
         prs.report_check(k, "c2", "passed", "/tmp/cart-dev.png", "t7").unwrap();

@@ -40,6 +40,15 @@ pub type PrChecks = Arc<dyn Fn(&str) -> Option<crate::prscore::Validation> + Sen
 /// A plan's checks for the PR that took one of its predictions: (the PR's
 /// key, the prediction `p7#3`, the checks it plans now).
 pub type PlannedChecks = Arc<dyn Fn(&str, &str, crate::prscore::Validation) + Send + Sync>;
+
+/// The PR store's door for a late link (`plans::Book::late_link`): the PRs
+/// of a space that took no prediction (open or merged), and one that takes
+/// its prediction now (its key, the plan's `p3#2`, the checks it plans).
+#[derive(Clone)]
+pub struct PrDoor {
+    pub unmatched: Arc<dyn Fn(&str) -> Vec<plans::Unmatched> + Send + Sync>,
+    pub link: PlannedChecks,
+}
 /// Hands a note to the tower's brain.
 pub type BrainNote = Arc<dyn Fn(&str) + Send + Sync>;
 /// The critic: one headless call with its prompt, its answer back.
@@ -61,6 +70,7 @@ pub struct Plans {
     pr_checks: Option<PrChecks>,
     /// Where a revised prediction's checks go: the PR that took it.
     planned_checks: Option<PlannedChecks>,
+    pr_door: Option<PrDoor>,
     /// The brain, for the questions it may answer itself.
     brain: Option<BrainNote>,
     /// How long the brain has before a question goes to the user.
@@ -90,7 +100,7 @@ impl Plans {
 
     pub fn at(path: PathBuf, shared: Shared, sendq: SendQueue) -> Plans {
         let book: Book = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-        let plans = Plans { book: Arc::new(Mutex::new(book)), path, shared, sendq, hands: Arc::default(), decisions: None, pr_checks: None, planned_checks: None, brain: None, brain_ms: BRAIN_MS, critic: None, stage_tasks: None, handoffs: Arc::default() };
+        let plans = Plans { book: Arc::new(Mutex::new(book)), path, shared, sendq, hands: Arc::default(), decisions: None, pr_checks: None, planned_checks: None, pr_door: None, brain: None, brain_ms: BRAIN_MS, critic: None, stage_tasks: None, handoffs: Arc::default() };
         plans.publish(&lock(&plans.book));
         plans
     }
@@ -108,6 +118,38 @@ impl Plans {
     pub fn giving_checks(mut self, f: PlannedChecks) -> Plans {
         self.planned_checks = Some(f);
         self
+    }
+
+    /// With the PR store's door for PRs found before their plan predicted them.
+    pub fn linking(mut self, door: PrDoor) -> Plans {
+        self.pr_door = Some(door);
+        self
+    }
+
+    /// The PRs of plan `p`'s space that took no prediction take one this
+    /// revision adds for them (`Book::late_link`), with its checks. Not at
+    /// the start: older plans keep the PRs they have (the PR store is
+    /// asked outside the plans' lock: it calls in here).
+    fn late_link(&self, p: &Plan) {
+        let Some(door) = &self.pr_door else { return };
+        let Some(space) = p.launched.as_deref().filter(|s| !s.trim().is_empty()) else { return };
+        let unmatched = (door.unmatched)(space);
+        if unmatched.is_empty() {
+            return;
+        }
+        let linked = {
+            let mut b = lock(&self.book);
+            let linked = b.late_link(&p.id, &unmatched, now());
+            if !linked.is_empty() {
+                self.save(&b);
+                self.publish(&b);
+            }
+            linked
+        };
+        for (key, x) in linked {
+            eprintln!("[plans] {}: {key}, found before PR {} was predicted, is PR {} now", p.id, x.n, x.n);
+            (door.link)(&key, &format!("{}#{}", p.id, x.n), x.validation());
+        }
     }
 
     /// Each opened PR of plan `p` gets the checks its prediction plans
@@ -589,6 +631,8 @@ impl Plans {
         eprintln!("[plans] {id}: {} PR(s) predicted, {} needing review", p.prs.len(), p.prs.iter().filter(|x| x.score.needs_review).count());
         // The PRs already open take the checks as they are now (not the plan's own lock: the store calls in here).
         self.give_checks(&p);
+        // And a PR found before this revision predicted it takes its prediction.
+        self.late_link(&p);
         Ok(p)
     }
 
@@ -830,9 +874,10 @@ impl Plans {
 
     /// `tower plan remap`: the plan's predicted PR `n` is the real PR `key`
     /// (`plans::Book::remap_pr`). The prediction, and the PR it had before.
-    pub fn remap(&self, id: &str, n: u32, key: &str) -> Result<(crate::prscore::Predicted, Option<String>)> {
+    /// `free_only`: a prediction another PR has already is refused (a session's `--predicted`).
+    pub fn remap(&self, id: &str, n: u32, key: &str, free_only: bool) -> Result<(crate::prscore::Predicted, Option<String>)> {
         let mut b = lock(&self.book);
-        let r = b.remap_pr(id, n, key, now())?;
+        let r = b.remap_pr(id, n, key, free_only, now())?;
         self.save(&b);
         self.publish(&b);
         Ok(r)
@@ -1018,7 +1063,7 @@ mod tests {
         translation_plan(&plans, &dir);
         assert!(lock(&given).is_empty(), "no PR opened yet");
         // PR 3 opened as #5, with the one check it had then.
-        plans.remap("p1", 3, "eyz/eyz-customer-support-dashboard#5").unwrap();
+        plans.remap("p1", 3, "eyz/eyz-customer-support-dashboard#5", false).unwrap();
         // The planner revises: PR 3 checks more (c2), after the PR opened.
         let mut v = translation_prs();
         v["prs"][2]["checks"].as_array_mut().unwrap().push(json!({ "what": "The toggle fits a small screen", "how": "open /inbox at 1280x720", "evidence": "a screenshot" }));
@@ -1034,6 +1079,66 @@ mod tests {
         plans.give_all_checks();
         assert_eq!(lock(&given).last(), Some(&want));
         assert_eq!(lock(&given).len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The planner's revision predicts a PR the tower found before it (and
+    /// names it): through the PR store's door, that PR takes the prediction
+    /// and its checks. One its words don't name is left as it is.
+    #[test]
+    fn a_revision_that_names_a_pr_found_before_it_gives_that_pr_its_prediction() {
+        let dir = std::env::temp_dir().join(format!("tower-plans-late-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let linked: Arc<Mutex<Vec<(String, String, Vec<String>)>>> = Arc::default();
+        let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+        let (l, a) = (linked.clone(), asked.clone());
+        let found = |key: &str, title: &str| plans::Unmatched { key: key.into(), space: "caption-lanes".into(), repo: "acme/web".into(), base: "dev".into(), title: title.into() };
+        let unmatched = vec![found("acme/web#5", "Player: the caption fade toggle"), found("acme/web#6", "Player: caption fade toggle styles")];
+        let door = PrDoor {
+            unmatched: Arc::new(move |space: &str| {
+                a.lock().unwrap().push(space.to_string());
+                unmatched.clone()
+            }),
+            link: Arc::new(move |k: &str, planned: &str, v: crate::prscore::Validation| l.lock().unwrap().push((k.into(), planned.into(), v.checks.iter().map(|c| format!("{} {}", c.id, c.what)).collect()))),
+        };
+        let plans = Plans::at(dir.join("plans.json"), Shared::new(State::new("off", "test", "test")), SendQueue::open()).linking(door);
+        let draft = json!({ "space": "caption-lanes", "goal": "Captions follow speakers", "sessions": [{ "repo": "/w/acme/web", "why": "the player" }] });
+        plans.change(|b| Ok(b.add(Form::Page, "Captions follow speakers", draft, |id| dir.join(id), 1).0)).unwrap();
+        std::fs::create_dir_all(dir.join("p1")).unwrap();
+        let prs = |changes: &str| {
+            json!({ "prs": [
+                { "repo": "web", "title": "Caption lanes per speaker", "files": ["src/player/lanes.ts"],
+                  "checks": [{ "what": "Each speaker gets a lane", "how": "npm test -- lanes.test.ts", "evidence": "the test output" }],
+                  "edge_cases": [{ "case": "One speaker only", "checks": ["c1"] }], "outside": "nothing else draws captions" },
+                { "repo": "web", "title": "The caption fade toggle in the player", "changes": changes, "files": ["src/player/fade.ts"], "after": [1],
+                  "checks": [{ "what": "The toggle turns the fade off", "how": "open the player on dev and toggle it", "evidence": "a screenshot" }],
+                  "edge_cases": [{ "case": "No captions", "checks": ["c1"] }], "outside": "a new setting" } ] })
+        };
+        let revise = |v: Value| {
+            let mut r = ask("prs", "p1");
+            if let Request::Plan { prs, .. } = &mut r {
+                *prs = Some(v);
+            }
+            let r = plans.request(&r);
+            assert!(r.ok, "{:?}", r.error);
+        };
+        revise(prs("A toggle for the fade."));
+        assert!(lock(&asked).is_empty(), "not launched yet: no space's PRs to ask for");
+        plans.change(|b| {
+            let p = b.plans.iter_mut().find(|p| p.id == "p1").unwrap();
+            p.launched = Some("caption-lanes".into());
+            Ok(p.clone())
+        })
+        .unwrap();
+        // A revision that names no PR: nothing taken.
+        revise(prs("A toggle for the fade."));
+        assert_eq!((lock(&asked).clone(), lock(&linked).len()), (vec!["caption-lanes".to_string()], 0));
+        // One that names #5 in PR 2's words: #5 takes it, and #6 (its words don't name it) doesn't.
+        revise(prs("web #5: the toggle, opened before this revision."));
+        assert_eq!(*lock(&linked), [("acme/web#5".to_string(), "p1#2".to_string(), vec!["c1 The toggle turns the fade off".to_string()])]);
+        let b = lock(&plans.book);
+        assert_eq!(b.get("p1").unwrap().prs[1].pr.as_deref(), Some("acme/web#5"));
+        drop(b);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

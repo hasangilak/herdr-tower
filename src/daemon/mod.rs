@@ -406,7 +406,13 @@ pub fn run() -> Result<()> {
         // A revision's checks reach the PRs that opened already (each keeps what it reported).
         let store = prs.clone();
         let planned_checks: plans::PlannedChecks = std::sync::Arc::new(move |key: &str, planned: &str, v| drop(store.follow_plan(key, planned, v)));
-        plans::Plans::open(shared.clone(), sendq.clone()).wired(decisions.clone(), pr_checks, brain).reviewed(critic, stage_tasks).giving_checks(planned_checks)
+        // A PR found before the planner predicted it takes the prediction a revision names it in.
+        let (store, linker) = (prs.clone(), prs.clone());
+        let door = plans::PrDoor {
+            unmatched: std::sync::Arc::new(move |space: &str| unmatched_of(&store.list(), space)),
+            link: std::sync::Arc::new(move |key: &str, planned: &str, v| drop(linker.set_planned(key, Some(planned.to_string()), Some(v)))),
+        };
+        plans::Plans::open(shared.clone(), sendq.clone()).wired(decisions.clone(), pr_checks, brain).reviewed(critic, stage_tasks).giving_checks(planned_checks).linking(door)
     };
     plans.start();
     plans.give_all_checks();
@@ -680,7 +686,19 @@ fn validate(prs: &crate::prs::Prs, pr: &str, check: &str, status: &str, evidence
         let _ = std::thread::Builder::new().name("validate-poll".into()).spawn(move || drop(store.poll(&k)));
         p
     };
-    Ok(serde_json::json!({ "pr": pr.key(), "validation": pr.validation, "line": pr.validation.as_ref().map(|v| v.line()) }))
+    Ok(serde_json::json!({ "pr": pr.key(), "planned": pr.score.as_ref().and_then(|s| s.planned.clone()), "validation": pr.validation, "line": pr.validation.as_ref().map(|v| v.line()) }))
+}
+
+/// The PRs of `space` that took no prediction when they were found, open
+/// or merged (closed unmerged ones were no one's), for a late link
+/// (`crate::plans::Book::late_link`). Not one still being scored: it is matched as it is found.
+fn unmatched_of(prs: &[crate::prs::Pr], space: &str) -> Vec<crate::plans::Unmatched> {
+    prs.iter()
+        .filter(|p| p.space.as_deref().is_some_and(|s| s.trim().eq_ignore_ascii_case(space.trim())))
+        .filter(|p| p.open() || p.state == "merged")
+        .filter(|p| p.score.as_ref().is_some_and(|s| s.planned.is_none()))
+        .map(|p| crate::plans::Unmatched { key: p.key(), space: space.to_string(), repo: p.repo.clone(), base: p.base.clone(), title: p.title.clone() })
+        .collect()
 }
 
 /// `tower plan remap <id> <n> <pr>`: the plan's predicted PR `n` is that
@@ -699,10 +717,12 @@ fn remap_plan_pr(plans: &plans::Plans, prs: &crate::prs::Prs, id: &str, body: Op
         eprintln!("[plans] {id}: PR {n} is no PR's now{}", was.as_ref().map(|w| format!(" (it was {w})")).unwrap_or_default());
         return Ok(serde_json::json!({ "plan": id, "n": n, "pr": null, "was": was }));
     }
-    let key = pr_key(prs, b["pr"].as_str().unwrap_or(""), None)?;
+    // From a session (`tower validate <pr> --predicted <plan>:<n>`): its own `#12`, and only a prediction no other PR has.
+    let key = pr_key(prs, b["pr"].as_str().unwrap_or(""), b["from"].as_str())?;
     let pr = prs.get(&key).ok_or_else(|| anyhow::anyhow!("the tower doesn't know {key} yet"))?;
     let id = if id.trim().is_empty() { anyhow::bail!("tower plan remap <id> <n> <pr>: give the plan") } else { id.trim() };
-    let (p, was) = plans.remap(id, n, &key)?;
+    let had = pr.score.as_ref().and_then(|s| s.planned.clone());
+    let (p, was) = plans.remap(id, n, &key, b["free_only"].as_bool().unwrap_or(false))?;
     if !p.base.trim().is_empty() && !p.base.eq_ignore_ascii_case(&pr.base) {
         eprintln!("[plans] {id}: PR {n} predicted into {}, {key} is into {}", p.base, pr.base);
     }
@@ -710,8 +730,8 @@ fn remap_plan_pr(plans: &plans::Plans, prs: &crate::prs::Prs, id: &str, body: Op
         prs.set_planned(old, None, None);
     }
     let now = prs.set_planned(&key, Some(format!("{id}#{n}")), Some(p.validation())).ok_or_else(|| anyhow::anyhow!("{key} went meanwhile"))?;
-    eprintln!("[plans] {id}: PR {n} is {key} now{}", was.as_ref().map(|w| format!(", not {w}")).unwrap_or_default());
-    Ok(serde_json::json!({ "plan": id, "n": n, "pr": key, "was": was, "validation": now.validation, "line": now.validation.as_ref().map(|v| v.line()) }))
+    eprintln!("[plans] {id}: PR {n} is {key} now{}{}", was.as_ref().map(|w| format!(", not {w}")).unwrap_or_default(), had.as_ref().map(|h| format!(" (it was {h})")).unwrap_or_default());
+    Ok(serde_json::json!({ "plan": id, "n": n, "pr": key, "was": was, "had": had, "title": p.title, "validation": now.validation, "line": now.validation.as_ref().map(|v| v.line()) }))
 }
 
 /// `tower impact` as asked: a PR whose record older rules made is read
@@ -1963,4 +1983,37 @@ fn relay_target(space: Option<&str>, who: &str, me: &str) -> Option<String> {
         }).and_then(|t| t["address"].as_str().map(String::from))
     };
     found.filter(|a| a != me)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The PRs a revision may give a prediction late: those of its space
+    /// that took none, open or merged. Not one closed unmerged, one another
+    /// prediction has, one still being scored, or another space's.
+    #[test]
+    fn a_late_link_is_offered_the_spaces_prs_that_took_no_prediction() {
+        let pr = |n: u64, space: &str, state: &str, planned: Option<&str>, scored: bool| crate::prs::Pr {
+            repo: "acme/web".into(),
+            number: n,
+            title: format!("PR {n}"),
+            base: "dev".into(),
+            state: state.into(),
+            space: Some(space.into()),
+            score: scored.then(|| crate::prscore::Score { planned: planned.map(String::from), ..Default::default() }),
+            ..Default::default()
+        };
+        let prs = [
+            pr(1, "caption-lanes", "open", None, true),
+            pr(2, "Caption-Lanes", "merged", None, true),
+            pr(3, "caption-lanes", "closed", None, true),
+            pr(4, "caption-lanes", "open", Some("p1#1"), true),
+            pr(5, "caption-lanes", "open", None, false),
+            pr(6, "elsewhere", "open", None, true),
+        ];
+        let got = unmatched_of(&prs, "caption-lanes");
+        assert_eq!(got.iter().map(|u| u.key.as_str()).collect::<Vec<_>>(), ["acme/web#1", "acme/web#2"]);
+        assert_eq!((got[1].space.as_str(), got[1].repo.as_str(), got[1].base.as_str(), got[1].title.as_str()), ("caption-lanes", "acme/web", "dev", "PR 2"));
+    }
 }

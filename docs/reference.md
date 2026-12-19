@@ -532,7 +532,13 @@ produces) and the edge cases each check covers, shown beside its score. The
 PR's session reports each check with its evidence (`tower validate`); what
 it doesn't report counts as not run. A PR whose planned checks haven't all
 passed is never merged by the tower, and its merge card says which are
-missing.
+missing. A PR found before the planner predicted it (a follow-up opened
+while the plan is revised) takes the prediction a later revision adds for
+it, when that prediction's words name it (`web #11`) and its title fits; a
+prediction another PR has is never given to a second one. A PR that took
+the wrong prediction says which it is: `tower validate <pr> --predicted
+p3:2` (one another PR has is refused; `tower plan remap <plan> <n> <pr>`
+moves it).
 
 **Every PR is checked for what it breaks.** The tower reads each PR's diff,
 finds what it removes, renames or changes that others use (functions,
