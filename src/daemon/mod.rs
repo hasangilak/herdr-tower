@@ -884,8 +884,6 @@ fn score_found(plans: &plans::Plans, gh: &std::path::Path, pr: &crate::prs::Pr, 
             (vec![], String::new())
         }
     };
-    // Its prediction, by its title and its files: none when it shows it is none.
-    let predicted = plans.match_pr(pr, &files);
     let impact = match crate::impact::of_pr(gh, &pr.repo, pr.number, &sha, roots) {
         Ok(i) => {
             eprintln!("[prs] {}: {}", pr.key(), i.line());
@@ -896,6 +894,10 @@ fn score_found(plans: &plans::Plans, gh: &std::path::Path, pr: &crate::prs::Pr, 
             None
         }
     };
+    // Its prediction, by its title and its files: none when it shows it is none. Matched last,
+    // just before it is kept: a revision while its diff was read (a second or two) is seen here,
+    // and one after it is kept offers it its predictions (`Plans::late_link`).
+    let predicted = plans.match_pr(pr, &files);
     let mut real = crate::prscore::real_score(&pr.title, &files);
     if let Some(i) = &impact {
         real = crate::prscore::union(&real, &i.score());
