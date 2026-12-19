@@ -1064,6 +1064,40 @@ pub const MATCH_WORDS: usize = 2;
 /// most of; then the first in order. None: no plan predicted it (a later PR
 /// in the same repo never takes a prediction it merely shares a repo with).
 pub fn best_match(prs: &[Predicted], repo: &str, base: &str, title: &str, files: &[String]) -> Option<usize> {
+    matched(prs, repo, base, title, files, |_| true)
+}
+
+/// The prediction a PR found before its plan predicted it is, once a
+/// revision does (`plans::Book::late_link`): a free one of its repo and
+/// base, as `best_match` takes them, whose own words also name the PR
+/// (`names_pr`). Words alone are not enough here: a later prediction of
+/// work not opened yet shares its ticket and its scope with every earlier
+/// PR of the plan.
+pub fn late_match(prs: &[Predicted], repo: &str, base: &str, title: &str, number: u64) -> Option<usize> {
+    matched(prs, repo, base, title, &[], |p| names_pr(p, number))
+}
+
+/// Whether the prediction's own words (its title, what it changes) name
+/// real PR `number` of its repo: `web #41`, `web#41`, `acme/web#41`,
+/// `PR #41`, or a bare `(#41)`. After another word (`api #41`) it is
+/// another repo's PR, and `#410` is no `#41`.
+pub fn names_pr(p: &Predicted, number: u64) -> bool {
+    let want = number.to_string();
+    let folder = folder_name(&p.repo).to_lowercase();
+    let text = format!("{} {}", p.title, p.changes);
+    text.match_indices('#').any(|(at, _)| {
+        let digits: String = text[at + 1..].chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits != want {
+            return false;
+        }
+        let before = text[..at].trim_end();
+        let word: String = before.chars().rev().take_while(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '/')).collect::<Vec<_>>().into_iter().rev().collect();
+        let word = word.rsplit('/').next().unwrap_or("").to_lowercase();
+        word.is_empty() || word == folder || word == "pr"
+    })
+}
+
+fn matched(prs: &[Predicted], repo: &str, base: &str, title: &str, files: &[String], also: impl Fn(&Predicted) -> bool) -> Option<usize> {
     let name = folder_name(repo);
     let words = title_words(title);
     // Only into the branch it predicts: a release into main is never taken by a PR into dev.
@@ -1075,7 +1109,7 @@ pub fn best_match(prs: &[Predicted], repo: &str, base: &str, title: &str, files:
     };
     prs.iter()
         .enumerate()
-        .filter(|(_, p)| p.pr.is_none() && p.repo.eq_ignore_ascii_case(name) && same_base(p))
+        .filter(|(_, p)| p.pr.is_none() && p.repo.eq_ignore_ascii_case(name) && same_base(p) && also(p))
         .map(|(i, p)| (i, p, evidence(p, &words, files)))
         .filter(|(_, p, (shared, covered))| *shared >= MATCH_WORDS || (*covered > 0 && covered * 2 >= files.len()) || release(p))
         .max_by(|a, b| (a.2.0 + 2 * a.2.1).cmp(&(b.2.0 + 2 * b.2.1)).then(b.0.cmp(&a.0)))
@@ -1697,5 +1731,32 @@ pub(crate) mod tests {
         assert_eq!(v.line(), "Checks missing: Carts keep their delivery (failed) (0 of 1 passed)");
         v.checks[0].id = "c1".into();
         assert_eq!(v.checks[0].short(), "c1 Carts keep their delivery");
+    }
+
+    /// A prediction a revision adds for a PR found before it names it:
+    /// `web #11`, and the late link (`late_match`) needs that as well as its title.
+    #[test]
+    fn a_prediction_names_its_pr_in_its_own_words_and_only_then_takes_it_late() {
+        let p = |title: &str, changes: &str| Predicted { n: 2, repo: "web".into(), base: "dev".into(), title: title.into(), changes: changes.into(), ..Default::default() };
+        let fade = p("ABC-7 fix(player): a pinned caption skips its fade", "Follow-up to PR 1 (web #11): a pinned caption gets no fade.");
+        assert!(names_pr(&fade, 11));
+        for named in ["web#11 does it", "acme/web#11", "PR #11, the follow-up", "the follow-up (#11)", "#11"] {
+            assert!(names_pr(&p("T:", named), 11), "{named}");
+        }
+        for not in ["api #11, the backend's", "web #110", "web #1", "issue #11", "no number"] {
+            assert!(!names_pr(&p("T:", not), 11), "{not}");
+        }
+        let prs = vec![Predicted { pr: Some("acme/web#10".into()), ..p("ABC-7 feat(player): pin the caption lane to the speaker", "") }, fade.clone()];
+        assert_eq!(late_match(&prs, "acme/web", "dev", "ABC-7 fix(player): a pinned caption skips its fade", 11), Some(1));
+        // Named, but its title shares nothing with it: a PR it mentions as context.
+        assert_eq!(late_match(&prs, "acme/web", "dev", "ABC-9 chore(settings): a switch in preferences", 11), None);
+        // Its title fits, but it names another PR (or none): not this one.
+        assert_eq!(late_match(&prs, "acme/web", "dev", "ABC-7 fix(player): a pinned caption skips its fade", 12), None);
+        // Into another branch, or of another repo: not it.
+        assert_eq!(late_match(&prs, "acme/web", "main", "ABC-7 fix(player): a pinned caption skips its fade", 11), None);
+        assert_eq!(late_match(&prs, "acme/api", "dev", "ABC-7 fix(player): a pinned caption skips its fade", 11), None);
+        // Taken already: never a second PR's.
+        let taken = vec![Predicted { pr: Some("acme/web#9".into()), ..fade }];
+        assert_eq!(late_match(&taken, "acme/web", "dev", "ABC-7 fix(player): a pinned caption skips its fade", 11), None);
     }
 }

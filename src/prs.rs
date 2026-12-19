@@ -1413,7 +1413,12 @@ impl Prs {
             pr.validation.get_or_insert_with(Default::default).report_own(check, status, proof, by, crate::history::now_ms())?;
         } else {
             let Some(v) = pr.validation.as_mut() else { bail!("{k} has no planned checks") };
-            v.report(check, status, proof, by, crate::history::now_ms())?;
+            // A check of another of its plan's PRs: it may have taken the wrong prediction, and can say which it is.
+            v.report(check, status, proof, by, crate::history::now_ms()).map_err(|e| {
+                let planned = pr.score.as_ref().and_then(|s| s.planned.clone()).unwrap_or_default();
+                let (plan, n) = planned.split_once('#').unwrap_or((planned.as_str(), "?"));
+                anyhow::anyhow!("{e:#}. {k} is plan {plan}'s PR {n}; if it is another PR of that plan, say which: tower validate {k} --predicted {plan}:<n>")
+            })?;
         }
         self.store(pr.clone(), "update", true);
         Ok(pr)

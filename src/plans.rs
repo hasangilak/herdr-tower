@@ -900,6 +900,34 @@ pub struct Book {
     pub next: u64,
 }
 
+/// A PR of a space that took no prediction when it was found, open or
+/// merged (`Book::late_link`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Unmatched {
+    /// `owner/name#12`.
+    pub key: String,
+    pub space: String,
+    /// `owner/name`.
+    pub repo: String,
+    pub base: String,
+    pub title: String,
+}
+
+/// A plan's predicted PR as a session names it (`tower validate <pr>
+/// --predicted p3:2`): `p3:2`, `p3:PR 2`, `p3:PR2`, `p3#2` or
+/// `p3 2`. The plan's id and the PR's number in it.
+pub fn predicted_of(s: &str) -> Result<(String, u32)> {
+    let usage = || anyhow::anyhow!("--predicted <plan>:<n>, the plan's id and its PR's number (p3:2), not {s:?}");
+    let s = s.trim();
+    let (id, n) = s.split_once([':', '#', ' ']).ok_or_else(usage)?;
+    let n = n.trim().trim_start_matches(['P', 'p']).trim_start_matches(['R', 'r']).trim().trim_start_matches('#');
+    let id = id.trim();
+    if !is_id(id) {
+        return Err(usage());
+    }
+    Ok((id.to_string(), n.parse::<u32>().ok().filter(|n| *n > 0).ok_or_else(usage)?))
+}
+
 /// A plan's id: `p` and a number.
 pub fn is_id(word: &str) -> bool {
     word.strip_prefix('p').is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
@@ -1333,10 +1361,49 @@ impl Book {
         Some((p.id.clone(), p.prs[i].clone()))
     }
 
+    /// PRs found before their plan predicted them take the predictions a
+    /// revision of plan `id` adds for them (a follow-up PR found ten seconds
+    /// before the planner predicted it left its prediction free, and the next
+    /// PR of the repo took it, with its checks). Only a free
+    /// prediction whose own words name the PR and fit its title
+    /// (`prscore::late_match`), only PRs of the space the plan was launched
+    /// as (and the plan that space's PRs take: its latest), each PR and each
+    /// prediction once, oldest PR first; nothing linked already moves. The
+    /// PRs linked, with their prediction.
+    pub fn late_link(&mut self, id: &str, unmatched: &[Unmatched], now: u64) -> Vec<(String, crate::prscore::Predicted)> {
+        let Some(space) = self.plans.iter().find(|p| p.id == id).and_then(|p| p.launched.clone()) else { return vec![] };
+        let of_space = |p: &Plan| p.launched.as_deref().is_some_and(|l| l.trim().eq_ignore_ascii_case(space.trim())) && !p.prs.is_empty();
+        if self.plans.iter().rev().find(|p| of_space(p)).is_none_or(|p| p.id != id) {
+            return vec![];
+        }
+        let Some(p) = self.plans.iter_mut().find(|p| p.id == id) else { return vec![] };
+        let number = |k: &str| k.rsplit_once('#').and_then(|(_, n)| n.parse::<u64>().ok());
+        let mut found: Vec<&Unmatched> = unmatched.iter().filter(|u| u.space.trim().eq_ignore_ascii_case(space.trim())).collect();
+        found.sort_by_key(|u| number(&u.key));
+        let mut linked = vec![];
+        for u in found {
+            let Some(n) = number(&u.key) else { continue };
+            if p.prs.iter().any(|x| x.pr.as_deref() == Some(u.key.as_str())) {
+                continue;
+            }
+            if let Some(i) = crate::prscore::late_match(&p.prs, &u.repo, &u.base, &u.title, n) {
+                p.prs[i].pr = Some(u.key.clone());
+                linked.push((u.key.clone(), p.prs[i].clone()));
+            }
+        }
+        if !linked.is_empty() {
+            p.updated_ms = now;
+        }
+        linked
+    }
+
     /// The plan's predicted PR `n` is the real PR `key` (`tower plan remap`):
     /// another prediction of the plan that had it lets it go. The
     /// prediction, and the PR it had before (whose planned checks go).
-    pub fn remap_pr(&mut self, id: &str, n: u32, key: &str, now: u64) -> Result<(crate::prscore::Predicted, Option<String>)> {
+    /// `free_only` (a session's `tower validate <pr> --predicted`): a
+    /// prediction another PR has already is refused, never given to a
+    /// second one; the user's `tower plan remap` moves it.
+    pub fn remap_pr(&mut self, id: &str, n: u32, key: &str, free_only: bool, now: u64) -> Result<(crate::prscore::Predicted, Option<String>)> {
         let p = self.plans.iter_mut().find(|p| p.id == id).ok_or_else(|| anyhow::anyhow!("no plan {id}"))?;
         let ns: Vec<String> = p.prs.iter().map(|x| x.n.to_string()).collect();
         let at = p.prs.iter().position(|x| x.n == n).ok_or_else(|| anyhow::anyhow!("plan {id} has no PR {n}: its PRs are {}", if ns.is_empty() { "none".into() } else { ns.join(", ") }))?;
@@ -1344,6 +1411,9 @@ impl Book {
         let folder = repo.rsplit('/').next().unwrap_or(repo);
         if !p.prs[at].repo.eq_ignore_ascii_case(folder) {
             bail!("plan {id}'s PR {n} is one of {}, not of {repo}", p.prs[at].repo);
+        }
+        if let Some(other) = p.prs[at].pr.as_deref().filter(|w| free_only && *w != key) {
+            bail!("plan {id}'s PR {n} is {other}'s already: a predicted PR is one real PR's. If that is wrong, the user moves it: tower plan remap {id} {n} <pr>");
         }
         for x in p.prs.iter_mut().filter(|x| x.n != n && x.pr.as_deref() == Some(key)) {
             x.pr = None;
@@ -2648,6 +2718,103 @@ mod tests {
         assert_eq!(v["thread"][0]["from"], "user");
     }
 
+    /// A follow-up PR was found ten seconds before the planner predicted it,
+    /// so it took no prediction; its prediction stayed free, and the next PR
+    /// of the repo took it on its ticket and its scope alone, with the
+    /// follow-up's checks. A prediction a revision adds that names a PR found
+    /// before it is that PR's; nothing linked moves, and nothing else is taken.
+    #[test]
+    fn a_pr_found_before_its_prediction_takes_it_once_predicted_and_the_next_pr_does_not() {
+        let mut b = Book::default();
+        let (p, _) = b.add(Form::Page, "Captions follow speakers", draft(), |id| PathBuf::from(format!("/s/{id}")), 1);
+        let (sp, repo) = ("caption-lanes", "acme/web");
+        b.plans.iter_mut().find(|x| x.id == p.id).unwrap().launched = Some(sp.into());
+        let check = |id: &str, what: &str| crate::prscore::Check { id: id.into(), what: what.into(), ..Default::default() };
+        let pred = |n: u32, title: &str, changes: &str, checks: &[(&str, &str)]| crate::prscore::Predicted {
+            n,
+            repo: "web".into(),
+            base: "dev".into(),
+            title: title.into(),
+            changes: changes.into(),
+            checks: checks.iter().map(|(i, w)| check(i, w)).collect(),
+            ..Default::default()
+        };
+        let keep = pred(1, "ABC-7 feat(player): pin the caption lane to the speaker", "Draws each caption in its speaker's lane.", &[("c1", "caption lane geometry is right")]);
+        let fade = pred(2, "ABC-7 fix(player): a pinned caption skips its fade", "Follow-up to PR 1 (web #11): a pinned caption gets no fade.", &[("c1", "a pinned caption has no fade")]);
+        let share = pred(3, "ABC-7 feat(player): captions stay pinned in the embed view", "web #12: the embed view turns pinning on.", &[("c1", "only the embed view turns it on"), ("c4", "live: captions stay pinned in the embed view")]);
+        let cut = pred(4, "ABC-7 fix(player): captions change at the cue end on files without lanes", "Reads the cue on the media clock, where web#9's toggle allows, as web #10 does.", &[("c1", "captions change at the cue end")]);
+        let found = |key: &str, title: &str| Unmatched { key: key.into(), space: sp.into(), repo: repo.into(), base: "dev".into(), title: title.into() };
+        let held = |b: &Book| b.get(&p.id).unwrap().prs.iter().map(|x| (x.n, x.pr.clone())).collect::<Vec<_>>();
+        b.set_prs(&p.id, vec![keep.clone()], 2).unwrap();
+        assert_eq!(b.match_pr(sp, repo, "dev", "ABC-7 feat(player): pin the caption lane to the speaker", &[], "acme/web#10", 3).unwrap().1.n, 1);
+        // The follow-up is found before the planner predicts it: nothing is free for it.
+        let fade_title = "ABC-7 fix(player): a pinned caption skips its fade";
+        assert!(b.match_pr(sp, repo, "dev", fade_title, &[], "acme/web#11", 4).is_none());
+        // Ten seconds later the planner predicts it (PR 2, naming web #11): the follow-up takes it.
+        b.set_prs(&p.id, vec![keep.clone(), fade.clone()], 5).unwrap();
+        let linked = b.late_link(&p.id, &[found("acme/web#11", fade_title)], 6);
+        assert_eq!(linked.iter().map(|(k, x)| (k.as_str(), x.n)).collect::<Vec<_>>(), [("acme/web#11", 2)]);
+        // The next PR shares the ticket and the scope with PR 2 ("abc", "player"), and doesn't take it: it is #11's.
+        let share_title = "ABC-7 feat(player): captions stay pinned in the embed view";
+        assert!(b.match_pr(sp, repo, "dev", share_title, &[], "acme/web#12", 7).is_none(), "PR 2 is #11's: {:?}", held(&b));
+        // Predicted a minute later (PR 3, naming web #12): it takes that one, with PR 3's checks.
+        b.set_prs(&p.id, vec![keep.clone(), fade.clone(), share.clone(), cut.clone()], 8).unwrap();
+        assert!(b.late_link(&p.id, &[Unmatched { space: "elsewhere".into(), ..found("acme/web#12", share_title) }], 9).is_empty(), "another space's PR is no PR of this plan");
+        let unmatched = [
+            // Named by PR 4 as context only: its title shares one word ("abc").
+            found("acme/web#9", "ABC-9 feat(settings): a switch in preferences"),
+            // Shares the ticket, the scope and "captions" with PR 4, work not opened yet: not named, so not it.
+            found("acme/web#13", "ABC-7 fix(player): the overlay captions flicker"),
+            found("acme/web#12", share_title),
+            // Linked already (PR 1), and named by PR 4 with a title that fits it: it stays where it is.
+            found("acme/web#10", "ABC-7 fix(player): captions change at the cue end"),
+        ];
+        let linked = b.late_link(&p.id, &unmatched, 10);
+        let ids = |x: &crate::prscore::Predicted| x.checks.iter().map(|c| c.id.clone()).collect::<Vec<_>>();
+        assert_eq!(linked.iter().map(|(k, x)| (k.as_str(), x.n, ids(x))).collect::<Vec<_>>(), [("acme/web#12", 3, vec!["c1".to_string(), "c4".into()])]);
+        let s = |k: &str| Some(k.to_string());
+        assert_eq!(held(&b), [(1, s("acme/web#10")), (2, s("acme/web#11")), (3, s("acme/web#12")), (4, None)], "PR 4, for work not opened yet, stays free");
+        // The same again: nothing more.
+        assert!(b.late_link(&p.id, &unmatched, 11).is_empty());
+        // A newer plan of the space is the one its PRs take: the older one links nothing.
+        let (newer, _) = b.add(Form::Page, "Captions follow speakers, again", draft(), |id| PathBuf::from(format!("/s/{id}")), 12);
+        b.plans.iter_mut().find(|x| x.id == newer.id).unwrap().launched = Some(sp.into());
+        b.set_prs(&newer.id, vec![cut.clone()], 13).unwrap();
+        b.plans.iter_mut().find(|x| x.id == p.id).unwrap().prs[3].changes = "web #13 is it.".into();
+        assert!(b.late_link(&p.id, &[found("acme/web#13", "ABC-7 fix(player): captions change at the cue end")], 14).is_empty());
+    }
+
+    /// A session's `tower validate <pr> --predicted p3:2` takes a free
+    /// prediction only: one another PR has is refused, and the user's `tower
+    /// plan remap` still moves it.
+    #[test]
+    fn a_session_re_links_its_pr_only_onto_a_prediction_no_other_pr_has() {
+        let mut b = Book::default();
+        let (p, _) = b.add(Form::Page, "Captions follow speakers", draft(), |id| PathBuf::from(format!("/s/{id}")), 1);
+        let pred = |n: u32| crate::prscore::Predicted { n, repo: "web".into(), base: "dev".into(), title: format!("PR {n}"), ..Default::default() };
+        b.set_prs(&p.id, vec![pred(1), pred(2), pred(3)], 2).unwrap();
+        b.remap_pr(&p.id, 2, "acme/web#11", false, 3).unwrap();
+        b.remap_pr(&p.id, 3, "acme/web#12", false, 4).unwrap();
+        // #12 took PR 3 by mistake and says it is PR 2: that is #11's.
+        let e = b.remap_pr(&p.id, 2, "acme/web#12", true, 5).unwrap_err().to_string();
+        assert!(e.contains("plan p1's PR 2 is acme/web#11's already") && e.contains("tower plan remap p1 2 <pr>"), "{e}");
+        // PR 1 is free: it takes it, and PR 3 lets it go.
+        let (x, was) = b.remap_pr(&p.id, 1, "acme/web#12", true, 6).unwrap();
+        assert_eq!((x.n, was), (1, None));
+        assert_eq!(b.get(&p.id).unwrap().prs.iter().map(|x| x.pr.as_deref()).collect::<Vec<_>>(), [Some("acme/web#12"), Some("acme/web#11"), None]);
+        // The same again is no error; the user moves a taken one.
+        assert!(b.remap_pr(&p.id, 1, "acme/web#12", true, 7).is_ok());
+        assert_eq!(b.remap_pr(&p.id, 2, "acme/web#12", false, 8).unwrap().1.as_deref(), Some("acme/web#11"));
+        // As a session writes it.
+        for (w, want) in [("p4:6", ("p4", 6)), ("p4:PR 6", ("p4", 6)), ("p4:PR6", ("p4", 6)), ("p4#6", ("p4", 6)), ("p4 6", ("p4", 6)), (" p3:#2 ", ("p3", 2))] {
+            let (id, n) = predicted_of(w).unwrap();
+            assert_eq!((id.as_str(), n), want, "{w}");
+        }
+        for w in ["p4", "4:6", "p4:", "p4:0", "p4:six", "plan:6"] {
+            assert!(predicted_of(w).is_err(), "{w}");
+        }
+    }
+
     /// p5 (2026-11-23): eyzhub/sooner-app-web#139, the Help Center (SOO-490,
     /// no plan), took prediction 11, the stale-cache fix that shipped as
     /// #125, with its checks c1–c4: it shared only the repo with it.
@@ -2742,14 +2909,14 @@ mod tests {
         assert!(parse_args(&words(&["prs", "p3"])).is_err(), "prs needs its file");
 
         // `tower plan remap`: PR 2 is #9, not #7, which lets it go; the one before comes back.
-        let (x, was) = b.remap_pr("p1", 2, "eyzhub/eyzflow-admin-dashboard#9", 12).unwrap();
+        let (x, was) = b.remap_pr("p1", 2, "eyzhub/eyzflow-admin-dashboard#9", false, 12).unwrap();
         assert_eq!((x.n, x.pr.as_deref(), was.as_deref()), (2, Some("eyzhub/eyzflow-admin-dashboard#9"), Some("eyzhub/eyzflow-admin-dashboard#7")));
         // The same again: nothing it had before.
-        assert_eq!(b.remap_pr("p1", 2, "eyzhub/eyzflow-admin-dashboard#9", 13).unwrap().1, None);
+        assert_eq!(b.remap_pr("p1", 2, "eyzhub/eyzflow-admin-dashboard#9", false, 13).unwrap().1, None);
         // PR 1 taking #9: PR 2 lets it go.
-        b.remap_pr("p1", 1, "eyzhub/eyz-customer-support#9", 14).unwrap();
-        assert!(b.remap_pr("p1", 1, "eyzhub/eyzflow-admin-dashboard#9", 15).unwrap_err().to_string().contains("one of eyz-customer-support"), "another repo's PR isn't it");
-        assert!(b.remap_pr("p1", 7, "eyzhub/eyzflow-admin-dashboard#9", 15).unwrap_err().to_string().contains("its PRs are 1, 2"));
+        b.remap_pr("p1", 1, "eyzhub/eyz-customer-support#9", false, 14).unwrap();
+        assert!(b.remap_pr("p1", 1, "eyzhub/eyzflow-admin-dashboard#9", false, 15).unwrap_err().to_string().contains("one of eyz-customer-support"), "another repo's PR isn't it");
+        assert!(b.remap_pr("p1", 7, "eyzhub/eyzflow-admin-dashboard#9", false, 15).unwrap_err().to_string().contains("its PRs are 1, 2"));
         let a = parse_args(&words(&["remap", "p6", "3", "eyzhub/eyz-mediaroom-serverless#1594"])).unwrap();
         assert_eq!(body_of(&a), Some(json!({ "n": 3, "pr": "eyzhub/eyz-mediaroom-serverless#1594" })));
         assert!(parse_args(&words(&["remap", "p6", "#1594"])).is_err(), "remap needs the plan's PR number and the real PR");

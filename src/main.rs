@@ -500,7 +500,8 @@ enum Cmd {
     /// evidence): `tower validate <pr> <check> passed|failed|not-run --evidence "<test output, a
     /// screenshot's path, a log, or why it wasn't run>"`. `tower validate <pr>` shows its checks.
     /// A PR is its key (owner/repo#12), its link, or #12 (yours). Until every planned check
-    /// passed, the PR is never merged without the user.
+    /// passed, the PR is never merged without the user. A PR that took the wrong one of its plan's
+    /// predicted PRs says which it is: `tower validate <pr> --predicted p3:2`.
     Validate {
         /// The PR: owner/repo#12, its link, or #12.
         pr: String,
@@ -511,6 +512,10 @@ enum Cmd {
         /// What shows it: the test output, a screenshot's path, a log, or why it wasn't run.
         #[arg(long)]
         evidence: Option<String>,
+        /// The plan's predicted PR it is (`p3:2`): it takes that one's checks, and lets go of the
+        /// one it had. One another PR has already is refused.
+        #[arg(long)]
+        predicted: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -1272,7 +1277,9 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Impact { pr, verdict, text, json } => impact_cmd(&pr, verdict.as_deref(), &text.join(" "), json),
         Cmd::Pr { action, pr, why, session, space, json } if action == "track" => track_cmd(&pr, session.as_deref(), space.as_deref(), json && why.is_empty()),
         Cmd::Pr { action, pr, why, .. } => pr_cmd(&action, &pr, &why.join(" ")),
-        Cmd::Validate { pr, check, status, evidence, json } => validate_cmd(&pr, check.as_deref(), status.as_deref(), evidence.as_deref(), json),
+        Cmd::Validate { pr, check, status, evidence, predicted: Some(predicted), json } if check.is_none() && status.is_none() && evidence.is_none() => predicted_cmd(&pr, &predicted, json),
+        Cmd::Validate { predicted: Some(_), .. } => bail!("tower validate <pr> --predicted <plan>:<n> takes no check: re-link it first, then report"),
+        Cmd::Validate { pr, check, status, evidence, json, .. } => validate_cmd(&pr, check.as_deref(), status.as_deref(), evidence.as_deref(), json),
         Cmd::MacVoice { action } => {
             let on = if protocol::is_running() {
                 let r = protocol::send(&Request::MacVoice { action })?;
@@ -1887,6 +1894,39 @@ fn impact_cmd(pr: &str, verdict: Option<&str>, text: &str, as_json: bool) -> Res
     Ok(())
 }
 
+/// `tower validate <pr> --predicted <plan>:<n>`: the PR is that predicted
+/// PR of its plan (`tower plan remap`, but only onto one no other PR has).
+fn predicted_cmd(pr: &str, predicted: &str, as_json: bool) -> Result<()> {
+    let (id, n) = plans::predicted_of(predicted)?;
+    let r = protocol::send(&Request::Plan {
+        action: "remap".into(),
+        id: id.clone(),
+        form: String::new(),
+        ticket: String::new(),
+        draft: None,
+        text: String::new(),
+        url: String::new(),
+        who: String::new(),
+        launched: None,
+        prs: None,
+        body: Some(serde_json::json!({ "n": n, "pr": pr.trim(), "free_only": true, "from": peers::caller() })),
+    })?;
+    if !r.ok {
+        bail!("{}", r.error.unwrap_or_default());
+    }
+    let v = r.state.unwrap_or_default();
+    if as_json || !std::io::stdout().is_terminal() {
+        print_json(&v);
+        return Ok(());
+    }
+    let had = v["had"].as_str().filter(|h| *h != format!("{id}#{n}")).map(|h| format!(" (it was {})", h.replace('#', "'s PR "))).unwrap_or_default();
+    println!("{} is plan {id}'s PR {n} now{had}: {}", v["pr"].as_str().unwrap_or(""), v["title"].as_str().unwrap_or(""));
+    for c in v["validation"]["checks"].as_array().into_iter().flatten() {
+        println!("  {} {}: {}", c["id"].as_str().unwrap_or(""), c["status"].as_str().unwrap_or(""), c["what"].as_str().unwrap_or(""));
+    }
+    Ok(())
+}
+
 /// `tower validate <pr> [<check> <status> --evidence "…"]`.
 fn validate_cmd(pr: &str, check: Option<&str>, status: Option<&str>, evidence: Option<&str>, as_json: bool) -> Result<()> {
     let (check, status) = (check.unwrap_or("").trim(), status.unwrap_or("").trim());
@@ -1911,7 +1951,8 @@ fn validate_cmd(pr: &str, check: Option<&str>, status: Option<&str>, evidence: O
         print_json(&v);
         return Ok(());
     }
-    println!("{}: {}", v["pr"].as_str().unwrap_or(""), v["line"].as_str().unwrap_or("no planned checks"));
+    let of = v["planned"].as_str().and_then(|p| p.split_once('#')).map(|(id, n)| format!(" (plan {id}'s PR {n})")).unwrap_or_default();
+    println!("{}{of}: {}", v["pr"].as_str().unwrap_or(""), v["line"].as_str().unwrap_or("no planned checks"));
     for c in v["validation"]["checks"].as_array().into_iter().flatten() {
         println!("  {} {}: {}", c["id"].as_str().unwrap_or(""), c["status"].as_str().unwrap_or(""), c["what"].as_str().unwrap_or(""));
     }
