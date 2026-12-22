@@ -1363,7 +1363,7 @@ tower review fixed <pr> "…"          # the PR's own session: it fixed what was
 tower review flag <pr> <kind> clear|real "…"   # the reviewer: whether the change really does what was flagged, and why (auth, security: or checked; infrastructure, deploy: or dev-only)
 tower impact <pr> clean|breaks "…"   # the reviewer: whether what uses it still works, each repo by name (anyone may report a break)
 tower impact <pr> adapted --by <pr> "…"   # it does once that PR is in: the tower merges that one right before
-tower dev [status] | ok <repo> "…"   # whether the devs the tower merged into still work; ok: what fails there needs no repair (yours, or a space's tower's)
+tower dev [status] | ok <repo>[#<pr>] "…"   # whether the devs the tower merged into still work; ok: what fails there needs no repair (yours, or a space's tower's)
 tower review holds <pr> <check> "…"  # the reviewer: a check left for dev can run before the merge, and how; it holds the merge again
 tower pr hold <pr> ["…"] | go <pr>   # a PR's merge waits for you, until you say go
 tower thread [<space>] [-n 50]       # what the sessions of a space wrote to each other

@@ -336,7 +336,7 @@ enum Cmd {
     },
     /// Whether the devs the tower merged into still work. One that a merge of the tower's broke (a
     /// deploy or a check that passed before) gets nothing else merged into it by the tower until it
-    /// is repaired. `status [<repo>]` (default); `ok <repo> "<why>"`: what fails there needs no
+    /// is repaired. `status [<repo>]` (default); `ok <repo>[#<pr>] "<why>"`: what fails there needs no
     /// repair, the merges go on (yours to say, or a space's tower's).
     Dev {
         #[arg(default_value = "status")]
@@ -1966,7 +1966,7 @@ fn pr_cmd(action: &str, pr: &str, why: &str) -> Result<()> {
     Ok(())
 }
 
-/// `tower dev [status [<repo>]]`, `tower dev ok <repo> "<why>"`.
+/// `tower dev [status [<repo>]]`, `tower dev ok <repo>[#<pr>] "<why>"`.
 fn dev_cmd(action: &str, repo: &str, why: &str, as_json: bool) -> Result<()> {
     let r = protocol::send(&Request::Dev { action: action.trim().into(), repo: repo.trim().into(), text: why.trim().into(), from: peers::caller() })?;
     if !r.ok {

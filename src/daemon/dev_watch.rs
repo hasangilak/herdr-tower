@@ -408,10 +408,11 @@ impl DevWatch {
         })
     }
 
-    /// `tower dev [status]`, and `tower dev ok <repo> "<why>"`: what fails
+    /// `tower dev [status]`, and `tower dev ok <repo>[#<pr>] "<why>"`: what fails
     /// on it holds nothing, until it passes again.
     pub fn request(&self, action: &str, repo: &str, why: &str, now: u64) -> Result<Value> {
-        let repo = repo.trim().trim_start_matches("https://github.com/").trim_end_matches('/');
+        let repo = repo.trim().trim_start_matches("https://github.com/").trim_end_matches('/').replace("/pull/", "#");
+        let (repo, pr) = repo.split_once('#').unwrap_or((&repo, ""));
         let named = |d: &Dev| repo.is_empty() || d.repo.eq_ignore_ascii_case(repo) || d.repo.rsplit('/').next().is_some_and(|n| n.eq_ignore_ascii_case(repo));
         match action {
             "status" | "" => {}
@@ -419,29 +420,31 @@ impl DevWatch {
                 let mut all = self.lock();
                 let why = why.trim();
                 if repo.is_empty() || why.is_empty() {
-                    bail!("tower dev ok <owner/repo> \"<why what fails there needs no repair>\"");
+                    bail!("tower dev ok <owner/repo>#<the PR it fails since> \"<why what fails there needs no repair>\"");
                 }
                 let broken: Vec<usize> = (0..all.len()).filter(|i| named(&all[*i]) && !all[*i].broken.is_empty()).collect();
                 let [i] = broken[..] else {
                     bail!("{}", if broken.is_empty() { format!("no dev of {repo} is broken by a merge of the tower's") } else { format!("{repo} is more than one repo here: name it whole, owner/repo") });
                 };
                 let d = &mut all[i];
+                // Of one break only: another PR's may be real, and its revert is closed for good.
+                let of: Vec<String> = d.broken.iter().map(|b| b.pr.clone()).filter(|k| pr.is_empty() || k.rsplit('#').next() == Some(pr)).collect();
+                let [of] = &of[..] else {
+                    bail!("{}: say which one needs no repair, tower dev ok {repo}#<the PR> \"<why>\"", if of.is_empty() { format!("nothing fails there since #{pr} ({})", health::lines(&d.broken)) } else { health::lines(&d.broken) });
+                };
                 let why = format!("what fails there needs no repair ({})", why.split_whitespace().collect::<Vec<_>>().join(" ").trim_end_matches('.'));
-                let of: Vec<String> = d.broken.iter().map(|b| b.pr.clone()).collect();
-                let left: Vec<Broken> = of.iter().filter_map(|k| d.leave(k, &why, now)).collect();
+                let Some(b) = d.leave(of, &why, now) else { bail!("nothing fails there since {of} any more") };
                 d.looked_ms = now;
-                eprintln!("[dev] {} of {}: {} holds nothing: {why}", d.base, d.repo, health::lines(&left));
+                eprintln!("[dev] {} of {}: {} holds nothing: {why}", d.base, d.repo, b.line());
                 let (r, base) = (d.repo.clone(), d.base.clone());
                 self.save(&all);
                 drop(all);
                 self.close_reverts(&r, &base, now);
-                for b in left {
-                    if let Act::Tell(k, text) = fine(&b, &r, &base, &why) {
-                        self.prs.get(&k).map(|p| (self.after.tell)(&p, &text));
-                    }
-                    if !b.card.is_empty() {
-                        (self.after.settle)(&b.card);
-                    }
+                if let Act::Tell(k, text) = fine(&b, &r, &base, &why) {
+                    self.prs.get(&k).map(|p| (self.after.tell)(&p, &text));
+                }
+                if !b.card.is_empty() {
+                    (self.after.settle)(&b.card);
                 }
             }
             a => bail!("tower dev status or ok, not {a:?}"),
@@ -484,6 +487,8 @@ mod tests {
             for f in s.failing(&[]) {
                 println!("  fails now: {f:?}");
             }
+            let from_elsewhere: std::collections::BTreeSet<&str> = s.verdicts.iter().map(|v| v.file.as_str()).filter(|f| !f.is_empty() && !s.files.iter().flatten().any(|x| x == f)).collect();
+            println!("  {} workflow files; runs of files dev hasn't now: {from_elsewhere:?}", s.files.as_ref().map_or("no list of".into(), |f| f.len().to_string()));
             // As it stands, and as it would with every merge the tower's.
             let all: Vec<Pr> = prs.iter().cloned().map(|p| Pr { merged_by: Some("tower".into()), ..p }).collect();
             for (who, prs) in [("the tower's merges", &prs), ("were all merges the tower's", &all)] {

@@ -2628,8 +2628,8 @@ dev; a cancelled or running one says nothing.
   own 45 minutes, revert and card. A further check that fails since the same
   PR is told to its session too.
 - **A check that is gone clears by itself**, once GitHub's list of dev's
-  workflow files, read at every look, shows that its file isn't there any
-  more. An answer without that list, or with errors in it, clears nothing. A
+  workflow files, read at every look, hasn't its file any more, which an
+  earlier look had listed (`Dev::files`). An answer without that list, or with errors in it, clears nothing. A
   workflow that only got another name is the same check.
 - **Nothing else goes into that dev** by the tower until the check passes
   there again (`Pr::dev_broken`; the PR says it waits for dev). What goes in:
@@ -2656,7 +2656,8 @@ dev; a cancelled or running one says nothing.
   right before its merge has to find it so; with GitHub silent it waits. The
   user's answer on the card is read once more right before that merge,
   whether GitHub answers or not.
-- `tower dev` shows it. `tower dev ok <repo> "<why>"` says that what fails
+- `tower dev` shows it. `tower dev ok <repo>#<pr> "<why>"` (without the
+  number while only one PR broke something there) says that what fails
   needs no repair, for the user or a space's tower, never for the session
   whose PR broke it: that check then holds nothing until it passed again.
 

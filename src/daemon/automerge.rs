@@ -4184,6 +4184,15 @@ pub(super) mod tests {
         assert_eq!(m.tick_at(now + 3 * MIN), [fix], "the other PR waits for both");
         assert_eq!(prs.get(&other).unwrap().dev_broken, "CI fails since #13 and Deploy fails since #12");
         assert_eq!(d.request("status", "", "", 1).unwrap()[0]["breaks"].as_array().unwrap().len(), 2);
+        // That one of them needs no repair says nothing of the other: it has to be named.
+        for which in ["o/app", "app", "o/app#14"] {
+            let e = d.request("ok", which, "a flaky check", now + 3 * MIN).unwrap_err().to_string();
+            assert!(e.contains("CI fails since #13 and Deploy fails since #12") && e.contains("tower dev ok"), "{which}: {e}");
+        }
+        let left = d.request("ok", "o/app#13", "a flaky check", now + 3 * MIN).unwrap();
+        assert_eq!((left[0]["line"].as_str(), left[0]["works"].as_bool()), (Some("Deploy fails since #12"), Some(false)));
+        revert_of_12(&gh, &prs, 30, Some("t7"));
+        assert_eq!(d.stays(&prs.get("o/app#30").unwrap()), None, "#12's revert is still wanted");
     }
 
     /// #12 breaks another check later: the tower doesn't revert it over the
@@ -4366,7 +4375,7 @@ pub(super) mod tests {
         for (item, theirs) in [
             ("the wording of the welcome mail", true),
             ("notifies subscribers when a price they follow drops", true),
-            ("sends new emails to organisations' staff through the live mail account", true),
+            ("mails every shop a summary on Mondays", true),
             ("an SMS on every login", true),
             ("one more model call for each message", false),
             ("the user's email address is shown in the header", false),
