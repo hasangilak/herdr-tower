@@ -291,7 +291,7 @@ folded into one line, and **Record**, **Shots**, **Projects** and
   restarting the tower loses none.
   **Plan as a page** or **Plan as a whiteboard**, under the draft, shows
   you the plan before anything opens: the tower's planner (a Claude Code
-  terminal of the tower's, `tower-planner`, on your default account and the
+  terminal of the tower's, `tower-planner-p7`, on your default account and the
   brains' model) reads the ticket, the draft and the repos, writes the full
   plan (each session's part and its order, how the repos fit together, the
   risks, the open questions, how it is tested) and publishes it to your
@@ -421,7 +421,7 @@ the new space's own conversation opens with how it was created.
 **A draft is planned before it opens.** `tower plan new --form
 page|whiteboard --draft '<the draft's JSON>' --ticket-file <file>` (New
 space's **Plan as a page** / **Plan as a whiteboard**) starts the tower's
-planner: one Claude Code terminal the tower owns (`tower-planner`, shown in
+planner: one Claude Code terminal the tower owns (`tower-planner-p7`, shown in
 a tab called `planner: <space>`: in that space when Herdr has it, else in
 a space of its own of that name, which goes when the planner ends, never
 in the space the window shows; on the default account and the `[brains]` model and effort, in
@@ -909,6 +909,12 @@ reopens after a restart or moves to another account; never its own brains):
 todo_tools = false` in config.toml (`tower todo-tools off`, or Sessions in
 the panel's Settings) turns that off, for sessions started from then on.
 Without a task list, the line is the call at work, else its latest words.
+
+Claude Code turns its advisor off on 5 January 2027, and from then on the
+tower starts sessions without `--advisor`. To keep it, start the tower with
+Claude Code's own switch, `CLAUDE_CODE_ENABLE_DEPRECATED_ADVISOR=1`, in its
+environment: the tower passes it on to every session it opens, reopens or
+moves, and to its own terminals.
 
 `tower progress <session> [question]` (and How is it going? in a session's
 view, and the phone) asks the session itself without stopping it. A working

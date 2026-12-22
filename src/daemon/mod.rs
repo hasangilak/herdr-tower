@@ -146,6 +146,8 @@ pub fn run() -> Result<()> {
     // The PRs sessions open: every change goes to the phones (`pr` event),
     // and those that wait for a merge are one decision per repo and space.
     let prs = crate::prs::Prs::open_daemon();
+    // Before anyone hears of them: a review's word kept by an older tower lacks what this one reads of it.
+    reviews::bring(&prs, &crate::reviews::path());
     {
         let (hub, decisions, all, waits) = (hub.clone(), decisions.clone(), prs.clone(), asks.clone());
         prs.on_change(Box::new(move |op, pr| {
@@ -386,9 +388,7 @@ pub fn run() -> Result<()> {
         let store = prs.clone();
         let pr_checks: plans::PrChecks = std::sync::Arc::new(move |key: &str| store.get(key).and_then(|p| p.validation));
         let brain: plans::BrainNote = std::sync::Arc::new(|text: &str| {
-            if let Err(e) = brains::note_about(text, false) {
-                eprintln!("[plans] the brain can't take it: {e:#}");
-            }
+            brains::note_about(text, false).inspect_err(|e| eprintln!("[plans] the brain can't take it: {e:#}")).is_ok()
         });
         // A draft is read by a critic before its questions go out; each stage shows its agenda tasks.
         let critic: plans::CriticCall = std::sync::Arc::new(|prompt: &str| crate::covered::ask(prompt));

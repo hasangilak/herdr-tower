@@ -1232,6 +1232,13 @@ pub fn auto_path(pr: &Pr, on: bool) -> Path {
         None => return yours("no reviewer looked at it"),
         // Agreed on an older commit: what was pushed since waits for its review.
         Some(r) if r.outdated(&pr.head_sha) => return Path::Waits("its reviewer, for the commits pushed since it agreed".into()),
+        // Agreed on for another branch (its base was changed since), or for one not known: not this merge.
+        Some(r) if r.status == "agreed" && r.base != pr.base => {
+            return Path::Yours(match r.base.as_str() {
+                "" => format!("whether it was reviewed for {} isn't known", pr.base),
+                was => format!("it was reviewed for merging into {was}, and merges into {} now", pr.base),
+            });
+        }
         Some(r) if r.status == "agreed" && r.rounds == 0 && r.critical == 0 => {}
         Some(r) if r.status == "reviewing" && r.rounds == 0 => return Path::Waits("its reviewer".into()),
         Some(r) if r.status == "agreed" => return Path::Yours(format!("its reviewer found critical issues first ({} round{})", r.rounds, if r.rounds == 1 { "" } else { "s" })),
@@ -1606,7 +1613,7 @@ pub(crate) mod tests {
             mergeable: "mergeable".into(),
             waiting: true,
             checks: crate::prs::Checks { state: "passing".into(), passed: 1, total: 1, ..Default::default() },
-            review: Some(crate::reviews::Brief { status: "agreed".into(), ..Default::default() }),
+            review: Some(crate::reviews::Brief { status: "agreed".into(), base: "dev".into(), ..Default::default() }),
             score: Some(Score { line: LOW_LINE.into(), planned: Some("p1#2".into()), sha: "abc".into(), ..Default::default() }),
             validation: Some(Validation {
                 checks: vec![Check { id: "c1".into(), what: "It works".into(), how: "npm test".into(), evidence: "test output".into(), status: PASSED.into(), ..Default::default() }],
@@ -1669,7 +1676,7 @@ pub(crate) mod tests {
         assert_eq!(with_checks(Pr { checks: crate::prs::Checks { state: "none".into(), ..Default::default() }, ..unplanned("dev", &files) }), Path::Yours("no checks ran on it".into()));
         // No reviewer, or one that found something; a breaking change: the user's.
         assert_eq!(with_checks(Pr { review: None, ..unplanned("dev", &files) }), Path::Yours("no reviewer looked at it".into()));
-        assert!(matches!(with_checks(Pr { review: Some(crate::reviews::Brief { status: "agreed".into(), rounds: 1, critical: 1, ..Default::default() }), ..unplanned("dev", &files) }), Path::Yours(_)));
+        assert!(matches!(with_checks(Pr { review: Some(crate::reviews::Brief { status: "agreed".into(), base: "dev".into(), rounds: 1, critical: 1, ..Default::default() }), ..unplanned("dev", &files) }), Path::Yours(_)));
         // New dependencies, auth, secrets: needs review.
         assert!(matches!(with_checks(unplanned("dev", &["package.json"])), Path::Yours(w) if w.starts_with("Needs review")));
     }

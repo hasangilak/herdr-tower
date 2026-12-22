@@ -26,15 +26,17 @@ use std::time::{Duration, Instant};
 use gpui::{
     AnyElement, App, AppContext as _, AsyncApp, Bounds, Context, Entity, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Pixels,
     SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, canvas, div, point, prelude::FluentBuilder as _, px,
-    rgb, rgba, size,
+    size,
 };
+use crate::orb::look::{fill, rgb, rgba};
 use gpui_kit::component::input::{InputEvent, RopeExt as _, TextareaState};
 use gpui_kit::component::{Icon, IconName, Sizable as _, h_flex, v_flex};
 use serde_json::Value;
 
+use super::home::Once as _;
 use super::home::{CARD, LINE, SOFT, acts_row, bay_label, mbtn, tg};
 use super::launch::field;
-use super::{AMBER, CYAN, NAVY, PALE, Panel, ROSE, glass};
+use super::{AMBER, CYAN, DONE, NAVY, PALE, Panel, ROSE, glass};
 use crate::daemon::lan::network::{self, Reach};
 use crate::phone::Status;
 
@@ -513,6 +515,9 @@ impl Panel {
                     .child(div().flex_1().min_w_0().text_size(px(13.0)).line_height(px(18.0)).text_color(g.muted).child(line))
                     .when(open, |el| {
                         el.child(mbtn("open-tailscale", "Open Tailscale", false, None).on_click(cx.listener(|_, _, _, cx| {
+                            if cfg!(test) {
+                                return;
+                            }
                             cx.background_executor().spawn(async { std::process::Command::new("open").args(["-a", "Tailscale"]).status() }).detach();
                         })))
                     })
@@ -618,7 +623,7 @@ impl Panel {
                 .bg(rgba(CARD))
                 .border_1()
                 .border_color(rgb(CYAN))
-                .child(div().flex_none().text_color(rgb(CYAN)).font_weight(FontWeight::BOLD).child("✓"))
+                .child(div().flex_none().text_color(rgb(DONE)).font_weight(FontWeight::BOLD).child("✓"))
                 .child(div().flex_1().min_w_0().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).child(done.clone()))
                 .child(mbtn("pair-another", "Pair another", false, None).on_click(cx.listener(|this, _, _, cx| this.phone_pair(cx))))
                 .child(mbtn("pair-done", "Done", false, None).on_click(cx.listener(|this, _, _, cx| {
@@ -761,7 +766,7 @@ impl Panel {
                 .py(px(2.0))
                 .rounded_full()
                 .text_size(px(12.0))
-                .when(on, |el| el.bg(rgb(PALE)).text_color(rgb(NAVY)).font_weight(FontWeight::SEMIBOLD))
+                .when(on, |el| el.bg(fill(PALE)).text_color(rgb(NAVY)).font_weight(FontWeight::SEMIBOLD))
                 .when(!on, |el| {
                     el.text_color(g.muted).cursor_pointer().hover(|s| s.bg(rgba(SOFT))).on_click(cx.listener(move |this, _, _, cx| this.phone_route(id.clone(), route, cx)))
                 })
@@ -769,16 +774,17 @@ impl Panel {
         };
         let remove = div()
             .id(SharedString::from(format!("revoke-{}", d.id)))
+            .debug_selector(|| format!("revoke-{}", d.id))
             .flex_none()
             .px(px(10.0))
             .py(px(3.0))
             .rounded_full()
             .cursor_pointer()
             .text_size(px(12.0))
-            .when(asking, |el| el.bg(rgb(ROSE)).text_color(rgb(NAVY)).font_weight(FontWeight::SEMIBOLD))
+            .when(asking, |el| el.bg(fill(ROSE)).text_color(rgb(NAVY)).font_weight(FontWeight::SEMIBOLD))
             .when(!asking, |el| el.text_color(g.faint).hover(|s| s.bg(rgba(SOFT)).text_color(g.text)))
             .child(if asking { "Remove it?" } else { "Remove" })
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_press(cx.listener(move |this, _, _, cx| {
                 if this.phone.revoking.as_deref() == Some(id.as_str()) {
                     this.phone_revoke(id.clone(), cx);
                 } else {
@@ -994,6 +1000,7 @@ mod tests {
             last_seen_ms: 0,
             audio_route: "phone".into(),
             install_id: None,
+            tells: false,
             networks: vec![],
         }
     }

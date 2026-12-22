@@ -1137,6 +1137,10 @@ pub fn gh_bin() -> PathBuf {
     if let Some(p) = std::env::var_os("HERDER_TOWER_GH") {
         return PathBuf::from(p);
     }
+    // Tests bring their own: none asks GitHub, or merges there.
+    if cfg!(test) {
+        return PathBuf::from("/nonexistent/gh");
+    }
     for p in ["/opt/homebrew/bin/gh", "/usr/local/bin/gh", "/usr/bin/gh"] {
         if Path::new(p).exists() {
             return PathBuf::from(p);
@@ -1234,6 +1238,20 @@ impl Refusal {
 /// default method, never `--admin`, pinned to `sha`. Returns the PR as
 /// GitHub has it afterwards.
 pub fn merge(bin: &Path, repo: &str, number: u64, sha: &str, override_failing: bool) -> Result<Pr, Refusal> {
+    merge_when(bin, repo, number, sha, override_failing, None)
+}
+
+/// The tower's own merge of `number`, which nobody confirms: only into
+/// `base` (GitHub pins a merge to the head, never to the base), at `sha`,
+/// with every check finished and passed as GitHub has it right before the
+/// merge. `Refusal::Changed` else: it is looked at again.
+pub fn merge_own(bin: &Path, repo: &str, number: u64, sha: &str, base: &str) -> Result<Pr, Refusal> {
+    merge_when(bin, repo, number, sha, false, Some(base))
+}
+
+fn merge_when(bin: &Path, repo: &str, number: u64, sha: &str, override_failing: bool, own: Option<&str>) -> Result<Pr, Refusal> {
+    // Asked first for the tower's own, so nothing stands between its look and its merge.
+    let method = own.map(|_| merge_method(bin, repo));
     let mut pr = Pr { repo: repo.into(), number, ..Default::default() };
     let v = fetch(bin, repo, number).map_err(|e| Refusal::Failed(format!("Couldn't look at it: {e:#}")))?;
     apply_gh(&mut pr, &v);
@@ -1244,12 +1262,20 @@ pub fn merge(bin: &Path, repo: &str, number: u64, sha: &str, override_failing: b
     if !sha.is_empty() && pr.head_sha != sha {
         return Err(Refusal::Changed("It has new commits since you confirmed: look at it again.".into()));
     }
+    if let Some(base) = own {
+        if sha.is_empty() || base.is_empty() || pr.base != base {
+            return Err(Refusal::Changed(format!("it merges into {} now, not {base}", if pr.base.is_empty() { "?" } else { &pr.base })));
+        }
+        if pr.checks.state != "passing" {
+            return Err(Refusal::Changed(format!("its checks don't all pass now: {}", pr.checks_line())));
+        }
+    }
     if let Some(o) = g.needs_override
         && !override_failing
     {
         return Err(Refusal::NeedsOverride(o));
     }
-    let method = merge_method(bin, repo);
+    let method = method.unwrap_or_else(|| merge_method(bin, repo));
     let n = number.to_string();
     gh(bin, &["pr", "merge", &n, "--repo", repo, &method, "--match-head-commit", &pr.head_sha]).map_err(|e| Refusal::Failed(format!("{e:#}")))?;
     if let Ok(v) = fetch(bin, repo, number) {
@@ -1287,6 +1313,8 @@ pub type OnUnreported = Box<dyn Fn(&Pr, &[crate::prscore::Check]) -> bool + Send
 /// opened it, nobody else looked at (Some(it) if so).
 pub type OnOwner = Box<dyn Fn(&Pr, &str, bool) -> Option<Claimant> + Send + Sync>;
 
+/// How long a phone's merge token is good.
+const TOKEN_MS: u64 = 2 * MIN;
 /// A phone's confirmation: the PR's key, the device, the head commit, until when.
 type Token = (String, String, String, u64);
 
@@ -2101,14 +2129,21 @@ impl Prs {
         };
         let pr = self.change(k, look).context("no such PR")?;
         let g = gate(&pr);
+        let method = merge_method(&self.gh, &pr.repo).trim_start_matches("--").to_string();
+        // (Last: how old it is says how long its button can have been there, `token_age`.)
         let token = token();
-        let until = crate::history::now_ms() + 2 * MIN;
+        let until = crate::history::now_ms() + TOKEN_MS;
         let mut t = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
         let now = crate::history::now_ms();
         t.retain(|_, (_, _, _, u)| *u > now);
         t.insert(token.clone(), (k.into(), device.into(), pr.head_sha.clone(), until));
-        let method = merge_method(&self.gh, &pr.repo).trim_start_matches("--").to_string();
         Ok((token, pr, g, method))
+    }
+
+    /// How long ago a phone got this token: the button it confirms with can't have been there for longer.
+    pub fn token_age(&self, token: &str) -> Option<u64> {
+        let t = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
+        t.get(token).map(|(.., until)| (crate::history::now_ms() + TOKEN_MS).saturating_sub(*until))
     }
 
     /// Takes a phone's token (once): the head commit it was given for.
@@ -2672,6 +2707,7 @@ esac
         assert_eq!((pr.head_sha.as_str(), g.blocked.is_none(), method.as_str()), ("abc", true, "squash"));
         assert_eq!(prs.take_token(&token, "o/app#12", "d_other"), None, "another device can't use it");
         let (token, ..) = prs.confirm("o/app#12", "d_phone").unwrap();
+        assert!(prs.token_age(&token).is_some_and(|ms| ms < 60_000) && prs.token_age("another").is_none());
         assert_eq!(prs.take_token(&token, "o/app#12", "d_phone").as_deref(), Some("abc"));
         assert_eq!(prs.take_token(&token, "o/app#12", "d_phone"), None, "once");
         // Not merged yet: nothing to report.
@@ -2923,5 +2959,42 @@ remote:   https://github.com/acme/shop/pull/new/feat/titles", "2026-12-11T10:55:
         assert_eq!((moved.session.as_str(), moved.name.as_str(), moved.space.as_deref()), ("t20", "eyzflow", Some("support")));
         assert_eq!(prs.get("eyzhub/eyzflow#879").unwrap().session, "t18f");
         assert!(prs.carry_over("t7h", "t20", "eyzflow", Some("support")).is_empty(), "once");
+    }
+
+    /// The look `merge_own` takes right before the merge: another base, a
+    /// check not finished or not there, or another head, and nothing is
+    /// merged. The user's own merge (`merge`) asks none of that.
+    #[test]
+    fn the_towers_own_merge_is_for_one_base_with_every_check_passed() {
+        let gh = fake_gh("merge-own");
+        let running = json!([{"__typename":"CheckRun","name":"test","status":"IN_PROGRESS"}]);
+        for (n, base, checks, sha, says) in [
+            (1, "main", passing(), "h1", "it merges into main now, not dev"),
+            (2, "develop", passing(), "h1", "it merges into develop now, not dev"),
+            (3, "dev", running.clone(), "h1", "its checks don't all pass now: checks running (0 of 1 done)"),
+            (4, "dev", json!([]), "h1", "its checks don't all pass now: no checks"),
+            (5, "dev", passing(), "h2", "It has new commits"),
+        ] {
+            serve(&gh, n, "OPEN", checks, sha);
+            let f = gh.with_file_name(format!("pr-{n}.json"));
+            let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+            v["baseRefName"] = json!(base);
+            std::fs::write(&f, v.to_string()).unwrap();
+            let e = merge_own(&gh, "o/app", n, "h1", "dev").unwrap_err();
+            assert!(matches!(&e, Refusal::Changed(m) if m.contains(says)), "{n}: {e:?}");
+        }
+        assert!(!calls(&gh).contains("pr merge"), "{}", calls(&gh));
+        // The user confirmed PR 3 with its checks running: theirs to say.
+        assert_eq!(merge(&gh, "o/app", 3, "h1", false).unwrap().state, "merged");
+        // As it was looked at: merged, with nothing asked of GitHub between the look and the merge.
+        let f = gh.with_file_name("pr-6.json");
+        std::fs::copy(gh.with_file_name("pr-5.json"), &f).unwrap();
+        std::fs::write(&f, std::fs::read_to_string(&f).unwrap().replace("\"h2\"", "\"h1\"")).unwrap();
+        assert_eq!(merge_own(&gh, "o/app", 6, "h1", "dev").unwrap().state, "merged");
+        let log = calls(&gh);
+        let mine: Vec<&str> = log.lines().filter(|l| l.contains(" 6 ")).collect();
+        assert!(mine[0].starts_with("pr view 6") && mine[1].starts_with("pr merge 6") && mine[1].ends_with("--match-head-commit h1"), "{mine:?}");
+        let at = log.lines().position(|l| l.starts_with("pr view 6")).unwrap();
+        assert!(log.lines().nth(at + 1).unwrap().starts_with("pr merge 6"), "{log}");
     }
 }

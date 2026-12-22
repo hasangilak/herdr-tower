@@ -270,6 +270,15 @@ fn with_mcp(radar: String, text: &str) -> String {
     }
 }
 
+/// The radar line, with the plans' findings that wait for the user
+/// (`plans::waiting`): told once the brain has the request (`plans::told`).
+fn with_findings(radar: String, waits: &Option<(String, super::plans::Waiting)>) -> String {
+    match waits {
+        Some((note, _)) => format!("{radar} {note}"),
+        None => radar,
+    }
+}
+
 /// The radar line a space's brain gets: its own sessions only.
 fn radar_of(shared: &Shared, space: &str) -> String {
     let (mine, agents) = shared.with(|s| {
@@ -294,15 +303,21 @@ fn radar_of(shared: &Shared, space: &str) -> String {
 /// space named in front).
 pub fn ask(space: Option<&str>, text: &str, shared: &Shared, source: &str) -> Result<()> {
     let Some(asked) = space.map(str::trim).filter(|s| !s.is_empty()) else {
-        return brain::ask(text, &with_mcp(super::stt::radar(shared), text), source);
+        let waits = super::plans::waiting(None);
+        brain::ask(text, &with_findings(with_mcp(super::stt::radar(shared), text), &waits), source)?;
+        waits.iter().for_each(|(_, w)| super::plans::told(w));
+        return Ok(());
     };
     let name = space_named(shared, asked);
     // The request is that space's, by its whole name (the agenda reads it so).
     shared.update(|s| s.heard_space = Some(name.clone()));
     let to = target(Some(&name));
+    // The user is in that space now: its plan's findings with it, muted or not.
+    let waits = super::plans::waiting(Some(&name));
     if let Some(own) = to.space.clone() {
-        match brain::ask_as(&to, text, &with_mcp(radar_of(shared, &own), text), source) {
+        match brain::ask_as(&to, text, &with_findings(with_mcp(radar_of(shared, &own), text), &waits), source) {
             Ok(()) => {
+                waits.iter().for_each(|(_, w)| super::plans::told(w));
                 eprintln!("[brains] asked of {} ({own})", to.name);
                 // A request there: it may add to what the space is for.
                 super::goals::heard(&own, text, crate::history::now_ms(), "its tower");
@@ -311,7 +326,8 @@ pub fn ask(space: Option<&str>, text: &str, shared: &Shared, source: &str) -> Re
             Err(e) => eprintln!("[brains] {} can't take the request ({e:#}): to the main brain", to.name),
         }
     }
-    brain::ask(&in_space(&name, text), &with_mcp(super::stt::radar(shared), text), source)?;
+    brain::ask(&in_space(&name, text), &with_findings(with_mcp(super::stt::radar(shared), text), &waits), source)?;
+    waits.iter().for_each(|(_, w)| super::plans::told(w));
     super::goals::heard(&name, text, crate::history::now_ms(), "the main tower");
     Ok(())
 }

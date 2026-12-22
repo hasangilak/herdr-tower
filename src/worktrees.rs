@@ -575,6 +575,9 @@ const INSTALL_LIMIT: Duration = Duration::from_secs(15 * 60);
 /// `npm ci` in `dir`: its dependencies, exactly as its lockfile has them.
 /// Run in the user's login shell, which has their npm (nvm's) on its PATH.
 pub fn npm_ci(dir: &Path) -> Result<()> {
+    if cfg!(test) {
+        bail!("tests never run npm");
+    }
     let argv = crate::accounts::in_login_shell(&crate::accounts::login_shell(), ["npm", "ci", "--no-audit", "--no-fund"].map(String::from).to_vec());
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..]).current_dir(dir).env("npm_config_update_notifier", "false");

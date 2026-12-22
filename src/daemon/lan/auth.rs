@@ -81,6 +81,11 @@ pub struct Device {
     /// adding another. None for an older app.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub install_id: Option<String>,
+    /// Its app sends the words of a tapped answer, or how long its card stood
+    /// (noted at the first that did, for good): how close its answers come
+    /// says nothing about how long they were read (`crate::pressed`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tells: bool,
     /// The networks it was paired on or connected from (see `network`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub networks: Vec<Known>,
@@ -185,6 +190,8 @@ impl Devices {
                 d.name = n;
             }
             d.last_seen_ms = now_ms;
+            // (Another app may stand there now: its first answer says.)
+            d.tells = false;
             return (d.clone(), token, true);
         }
         let d = Device {
@@ -195,6 +202,7 @@ impl Devices {
             last_seen_ms: now_ms,
             audio_route: phone_route(),
             install_id: install_id.map(String::from),
+            tells: false,
             networks: vec![],
         };
         self.devices.push(d.clone());
@@ -217,6 +225,13 @@ impl Devices {
     pub fn saw(&mut self, id: &str, range: &str, name: Option<&str>, host: &str, port: u16, now_ms: u64) {
         if let Some(d) = self.devices.iter_mut().find(|d| d.id == id) {
             super::network::saw(&mut d.networks, range, name, host, port, now_ms);
+        }
+    }
+
+    /// Notes that a device's app says what was tapped (`Device::tells`).
+    pub fn tells(&mut self, id: &str) {
+        if let Some(d) = self.devices.iter_mut().find(|d| d.id == id) {
+            d.tells = true;
         }
     }
 
@@ -516,7 +531,7 @@ mod tests {
         assert_eq!((d.devices[0].install_id.clone(), d.devices[0].networks.len(), d.devices[0].audio_route.as_str()), (None, 0, "mac"));
         // Written back unchanged: no new keys for a device that has none.
         let text = serde_json::to_string(&d).unwrap();
-        assert!(!text.contains("install_id") && !text.contains("networks"), "{text}");
+        assert!(!text.contains("install_id") && !text.contains("networks") && !text.contains("tells"), "{text}");
         // The new file, read by an older build's `Device` (no install_id, no networks).
         #[derive(Deserialize)]
         #[allow(dead_code)]
