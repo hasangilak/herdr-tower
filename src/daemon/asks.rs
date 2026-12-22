@@ -1461,7 +1461,8 @@ impl Asks {
         let card = self.decisions.get().and_then(|d| d.get(id));
         let (own, at_ms, answer) = match (&waits, &card) {
             (Some(w), _) => (w["own"] == true, w["at_ms"].as_u64().unwrap_or(0), w["answer"].as_str().unwrap_or_default().to_string()),
-            (None, Some(d)) => (false, d.closed_ms.unwrap_or(0), d.answer.clone()),
+            // (Typed on it and still being read, or over with its answer in the queue.)
+            (None, Some(d)) => d.being_read().map_or_else(|| (false, d.closed_ms.unwrap_or(0), d.answer.clone()), |(at, words)| (false, at, words)),
             (None, None) => (false, 0, String::new()),
         };
         let Some((said, full)) = since(&heard, at_ms).find_map(|said| Some((said.to_string(), in_full(said, &words)?))).filter(|_| !own) else {
@@ -4979,7 +4980,7 @@ pub(super) mod tests {
 
     /// Asks whose sets that are the user's become decisions, in a tower that
     /// tells `level`; and what the user is told.
-    pub(super) fn deciding(level: fn() -> crate::tell::Level) -> (Asks, super::super::decisions::Decisions, Arc<Mutex<Vec<String>>>) {
+    pub fn deciding(level: fn() -> crate::tell::Level) -> (Asks, super::super::decisions::Decisions, Arc<Mutex<Vec<String>>>) {
         let (a, _) = asks();
         let d = super::super::decisions::Decisions::telling(a.shared.clone(), level);
         let a = a.with_decisions(d.clone());
@@ -6275,6 +6276,12 @@ pub(super) mod tests {
         let saved = Saved { replies: HashMap::from([("t5".to_string(), waits(now - 3_600_000, false))]), ..Default::default() };
         a.restore_from(saved, &mut |_: &str| Terminal::Unknown, &|_| false, now);
         assert!(a.inner.lock().unwrap().replies.contains_key("t5") && heard.lock().unwrap().is_empty());
+    }
+
+    /// A question `session` ends its turn on, the user's to answer: its id and its decision's.
+    pub fn open_question(a: &Asks, d: &super::super::decisions::Decisions, session: &str) -> (String, String) {
+        let q = a.asked_after(text_q(session, "shop"), true);
+        (q.id.clone(), d.for_question(&q.id)[0].clone())
     }
 
     /// An answer of the user's that waits in `session`: its question's id and its decision's (the phone's tests).

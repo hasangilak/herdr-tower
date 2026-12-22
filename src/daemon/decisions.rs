@@ -268,6 +268,17 @@ impl Decisions {
         }
     }
 
+    /// Says `line` about `d`, what the user themselves asked for: at every
+    /// level, though they were told of `d` before. Not in a muted space, nor on hold.
+    pub(super) fn say(&self, d: &Decision, line: &str) {
+        if !d.held()
+            && !in_muted(d, &(self.muted)())
+            && let Some(say) = self.back.get()
+        {
+            say(d, line);
+        }
+    }
+
     /// How a decision that comes back from hold is said (the daemon's).
     pub fn on_back(&self, say: impl Fn(&Decision, &str) + Send + Sync + 'static) {
         let _ = self.back.set(Box::new(say));
@@ -1435,6 +1446,26 @@ impl Decisions {
         use super::asks::NotBack;
         let Some(d) = self.get(id) else { return Err(Refused::Unknown(id.to_string())) };
         let refused = |why: NotBack| Refused::NotBack { id: id.to_string(), why };
+        // Its words are still being read: nothing of them went anywhere. They are the user's all
+        // the same. (Whose word it is and the end of the reading are one step.)
+        let unread = self.change(|b, now| {
+            let (typed, words) = b.open.iter().find(|d| d.id == id)?.being_read()?;
+            if let Err(why) = word.allows(false, typed) {
+                return Some(Err(why));
+            }
+            b.stop_reading(id);
+            if *word != super::asks::Word::Tap {
+                b.say_taken(id, &word.why(&words), now);
+            }
+            Some(Ok(words))
+        });
+        if let Some(words) = unread {
+            let words = words.map_err(refused)?;
+            let who: Vec<&str> = d.sessions.iter().map(|w| if w.name.is_empty() { w.address.as_str() } else { w.name.as_str() }).collect();
+            let to = if who.is_empty() { format!("\"{}\"", crate::gist::cut_at_word(d.title.trim(), 100)) } else { who.join(" and ") };
+            asks.told_back(word, d.sessions.first().map_or("", |w| w.address.as_str()), &to, &words);
+            return Ok(json!({ "ok": true, "id": id, "state": "open", "taken_back": [], "went_in": [] }));
+        }
         let (mut back, mut waits, mut went) = (vec![], vec![], None);
         let mut words = d.answer.clone();
         for v in &d.via {
@@ -1767,7 +1798,7 @@ pub(super) mod tests {
         assert_eq!(d.get(&card).unwrap().notes.len(), 3);
     }
 
-    fn pr(n: u64, base: &str, session: &str) -> Pr {
+    pub fn pr(n: u64, base: &str, session: &str) -> Pr {
         Pr {
             repo: "o/app".into(),
             number: n,

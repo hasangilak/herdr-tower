@@ -445,8 +445,9 @@ pub fn is_note_prompt(text: &str) -> bool {
 }
 
 /// What a note starts with (`[space]`: a space is ready to close and wants
-/// its closing report, see `missions`).
-const NOTE_TAGS: [&str; 6] = ["[watch]", "[queue]", "[agenda]", "[session]", "[space]", DISK_TAG];
+/// its closing report, see `missions`; `[card]`: the user asks something on
+/// a card, see `asked_back`).
+const NOTE_TAGS: [&str; 7] = ["[watch]", "[queue]", "[agenda]", "[session]", "[space]", "[card]", DISK_TAG];
 
 /// The Mac's disk gets full: whose folders are big (`crate::disk`). About no
 /// one session, though it names some.

@@ -1549,6 +1549,50 @@ whom, when it wasn't done on a card), and
 when. It isn't new: don't notify it. On `409 went_in`, say that it went in,
 and when (`at_ms`). It goes in or it is taken back, never both.
 
+### A question typed on a card
+
+Typed words that may ask something back ("is it tested?") are read first, a
+few seconds. `POST …/answer` returns at once: `200 {"ok": true, "id", "state":
+"answering", "reading": true}` (`"state": "open"` for a merge card, which
+stays as it is). Then one of three things happens:
+
+- They settle the card ("yes, why not?"): it closes as answered, as ever.
+- They are a question: the card is `open` again with its choices, and its
+  `asked_back` has it. The tower looks for the answer and puts it there.
+- They would settle it, but the card was put on hold meanwhile (or the answer
+  couldn't be carried out): the card is `open`, nothing new is in `asked_back`,
+  and `again` says that the answer didn't go in, with the user's words. (After a
+  hold its `at_ms` is when they typed them: tell it by a change of `again`, not
+  by a later time.)
+
+A session can take the words back while they are read, only when the user told
+it so. The card is `open` then, and `again` says who did it and with which words
+(while a question of theirs waits on the card, `again` keeps that one).
+
+```json
+"asked_back": [{                    // what the user asked on this card, oldest first; [] when nothing
+  "n": 1,                           // its number on this card, also in the lines of `again`
+  "words": "is it tested?",
+  "at_ms": 1794171202515,
+  "answer": "Yes, on two phones.",  // "" while it waits
+  "by": "the tower",                // who answered: "the tower", or a session's name; "" while it waits
+  "answered_ms": 1794171290000      // null while it waits
+}]
+```
+
+**What the app needs for it:** nothing to be safe: `again` carries a line to
+show as it stands, "Waiting for the answer to …", then "You asked …: …" (with
+more than one question a line each, with its number: keep the line breaks; all
+that still wait are there, and the newest answer). An
+answer comes with a new `again.at_ms`, the same as its `answered_ms`, in the
+same event; a card's answers can come in any order. Better
+is to show `asked_back` as a short exchange above the choices. When `answer`
+appears, notify it once: the user asked for it. The question going out isn't
+news. Don't say "answered" for a reply with `"reading": true`; it isn't known
+yet. Undo (`take-back`) works while it is read. `POST
+/v1/questions/{id}/answer` does the same for its card; its own reply is
+unchanged.
+
 ### A mission
 
 Every space is a mission: what it is for, who is in it, what it asks of the

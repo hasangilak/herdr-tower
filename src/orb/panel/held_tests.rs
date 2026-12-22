@@ -4,7 +4,7 @@
 use gpui::TestAppContext;
 use serde_json::{Value, json};
 
-use super::clicks::{EVERY, READ, Win, asked, merge, pr, question, set, stalled, wait};
+use super::clicks::{EVERY, READ, Win, asked, merge, pr, question, set, wait};
 use super::held::News;
 use super::over::SAYS;
 use super::still::No;
@@ -52,6 +52,49 @@ fn what_came_late_waits_behind_a_word(cx: &mut TestAppContext) {
         let spot = w.answer("d1");
         w.click(spot, 1, 0);
         assert!(w.answered("d1"), "{look:?} {full}: {:?}", told(&mut w));
+    }
+}
+
+/// The answer to what the user asked on the card moves nothing under their
+/// hand: a word says that it is there, a click shows it, and the card's own
+/// answers still take a press meanwhile. A question they add is their own
+/// doing: that one shows at once.
+#[gpui::test]
+fn the_answer_to_a_question_on_the_card_waits_behind_a_word(cx: &mut TestAppContext) {
+    let line = |why: &str, asked: Value| {
+        let mut d = question("d1");
+        (d["again"], d["asked_back"]) = (json!({ "why": why, "at_ms": 1_700_000_000_000u64 }), asked);
+        d
+    };
+    let waits = line("Waiting for the answer to \"is it tested?\", asked", json!([{ "n": 1, "words": "is it tested?", "answer": "" }]));
+    let told = line(&format!("You asked \"is it tested?\": {LONG} Answered by the tower"), json!([{ "n": 1, "words": "is it tested?", "answer": LONG }]));
+    let two = line("1. Waiting for the answer to \"is it tested?\"\n2. Waiting for the answer to \"who made it?\", asked", json!([{ "n": 1, "answer": "" }, { "n": 2, "answer": "" }]));
+    for (look, full) in EVERY {
+        for click in [true, false] {
+            let mut w = Win::open(cx, "asked", look, full, vec![waits.clone()], vec![]);
+            w.here();
+            wait(READ);
+            let was = w.answer("d1");
+            w.now_has(vec![told.clone()], vec![]);
+            w.draw();
+            assert_eq!((w.answer("d1"), news(&mut w)), (was, News::Answer), "{look:?} {full}");
+            if click {
+                let word = w.at("card-news").expect("the word").center();
+                w.click(word, 1, 0);
+                w.draw();
+                assert!(w.answer("d1").y > was.y + gpui::px(15.0), "{look:?} {full}: it doesn't show");
+                assert_eq!(news(&mut w), News::None, "{look:?} {full}");
+                wait(READ);
+            }
+            let spot = w.answer("d1");
+            w.click(spot, 1, 0);
+            assert!(w.answered("d1"), "{look:?} {full} {click}");
+        }
+        let mut w = Win::open(cx, "asked-two", look, full, vec![waits.clone()], vec![]);
+        w.here();
+        w.now_has(vec![two.clone()], vec![]);
+        w.draw();
+        assert_eq!(news(&mut w), News::None, "{look:?} {full}: their own second question");
     }
 }
 
@@ -169,6 +212,14 @@ fn drawn(w: &mut Win, id: &str) -> bool {
 /// one before stood, and takes a press once it stood too.
 #[gpui::test]
 fn the_next_card_is_there_at_once_and_waits_for_its_press(cx: &mut TestAppContext) {
+    // On a machine that stalled, the card had stood for long enough by the time it was pressed.
+    let stood = |at: std::time::Instant| {
+        let stood = at.elapsed().as_millis() as u64 >= super::still::STOOD_MS;
+        if stood {
+            eprintln!("[held] this machine stalled: not told");
+        }
+        stood
+    };
     'looks: for (look, full) in EVERY {
         let mut w = Win::open(cx, "next", look, full, vec![question("d1"), question("d2"), question("d3")], vec![]);
         real(&mut w);
@@ -187,12 +238,12 @@ fn the_next_card_is_there_at_once_and_waits_for_its_press(cx: &mut TestAppContex
             assert_eq!(there, spot, "{look:?} {full}: where the one before stood");
             // The same spot and key 1, right away: nothing goes, and nothing is typed.
             w.click(there, 1, 0);
-            if stalled(at) {
+            if sent(&mut w, next) && stood(at) {
                 continue 'looks;
             }
             assert_eq!((sent(&mut w, next), told(&mut w)), (false, Some(No::New)), "{look:?} {full}: it had only just come up");
             w.key_1();
-            if stalled(at) {
+            if sent(&mut w, next) && stood(at) {
                 continue 'looks;
             }
             assert!(!sent(&mut w, next), "{look:?} {full}");

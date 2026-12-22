@@ -669,8 +669,8 @@ impl Panel {
             self.send_pr_words(id, history::compose(&text, &kept), cx);
             return;
         }
-        // Words with files are for this once; plain words can be a rule.
-        let answer = if kept.is_empty() { text.trim().to_string() } else { String::new() };
+        // Words with files are for this once, and what may be a question is no rule; plain words can be one.
+        let answer = if kept.is_empty() && !crate::asked_back::may_ask(&text) { text.trim().to_string() } else { String::new() };
         if !look::before() {
             let rule = self.decisions(cx).iter().find(|d| d.id == id).and_then(|d| model::rule_offer(d, &answer));
             let body = json!({ "other": history::compose(&text, &kept), "by": "mac" });
@@ -693,6 +693,8 @@ impl Panel {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
                 this.status = Some(match result {
+                    // It may ask something: the card says so in a moment, or its session has it.
+                    Ok(v) if v["reading"] == true => (true, format!("Reading “{short}”: a question goes to the tower and stays on the card, a change goes to the PR's session")),
                     Ok(v) => {
                         let to: Vec<&str> = v["to"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
                         (true, format!("Sent to {}: it makes the change on the PR, and the card stays for the merge", if to.is_empty() { "its session".to_string() } else { to.join(", ") }))
