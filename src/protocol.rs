@@ -80,7 +80,8 @@ pub enum Request {
         account: Option<String>,
     },
     /// The send queue: `add` (`session`, `text`, `after`, `from`), `list`, `cancel`
-    /// (`id`), `retarget` (`id` to `session`), `track` (`session`, `text`:
+    /// (`id`), `retarget` (`id` to `session`), `force` (`id`: a start that
+    /// waits opens also with little room on the disk), `track` (`session`, `text`:
     /// a session started with that task, for `after`).
     Queue {
         action: String,

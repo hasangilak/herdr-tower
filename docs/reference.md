@@ -605,10 +605,15 @@ card_under_gb = 5    # you get one card
   with a store, so clearing it frees less than it seems to weigh.
 - **What waits.** `tower start`, `launch`, `dispatch` and `plan new`, run by a
   tower or a session, are refused with why, before anything is made. With
-  `--force` they open it anyway: for what you asked for. What you press on
-  the Mac or the phone, or type in a shell of your own, opens. A reviewer
-  waits under its review, a bug space in its line, a start that waits for
-  another task in the queue. Each opens by itself once there is room.
+  `--force` they open it anyway: only for your own wish to have it now. What
+  you press on the Mac or the phone, or type in a shell of your own, opens,
+  in a bug space too (its own room and memory count there as before). A
+  reviewer waits under its review, a bug space in its line, a session for a
+  PR's conflicts until there is room (*Resolve conflicts* opens it at once),
+  a planner for new findings with them, and a start that waits for another
+  task in the queue: once it could go, its space's tower hears of it one
+  time, and `tower queue force <id>` opens it when you want it now. Each
+  opens by itself once there is room.
 - **The card** closes by itself.
 
 A stretch of little room ends a tenth above its limit (22 GB for the note),
@@ -619,7 +624,8 @@ with the number in it).
 
 **Its own files survive a full disk.** Everything the tower keeps is written
 beside and swapped in (`crate::save`): one that can't be written leaves the
-old one whole. A line of a record (`history.jsonl`) the disk had no room for
+old one whole. One you closed (`chmod a-w`) stays as it is, and a link stays
+a link, also to a file that isn't there yet. A line of a record (`history.jsonl`) the disk had no room for
 is lost, the ones before and after it aren't.
 
 ### A tower per space, and the model they run on
@@ -1390,6 +1396,7 @@ tower summary <t> "…"                # record what a session has done (the bra
 tower queue <t> "…"                  # an instruction for a session: now if it's free, else the moment it stops working; watched
 tower queue <t> --after 3 "…"        # ... once instruction #3 (on any session) is done
 tower queue list | cancel <id> | retarget <id> <t>   # what waits (in order, kept across restarts, sent once)
+tower queue force <id>               # a start that waits for room on the disk: opened all the same
 tower dispatch --json '{"request":"…","tasks":[…]}'   # several tasks: each to its project's session or a new one (--dry-run)
 tower agenda [--all] | tasks         # what the user asked for and isn't finished: each request, its tasks and their state
 tower agenda show|close|abandon|verify|fail|requeue <id> …   # one request (a3) or task (a3.2); close --force drops what's left

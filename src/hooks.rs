@@ -362,7 +362,7 @@ fn handoff_text(command: &str) -> Option<String> {
         let words = shell_words(part.trim());
         let w: Vec<&str> = words.iter().map(String::as_str).collect();
         let rest = match w.as_slice() {
-            ["tower", "queue", s, rest @ ..] if !["list", "cancel", "retarget"].contains(s) => rest,
+            ["tower", "queue", s, rest @ ..] if !["list", "cancel", "retarget", "force"].contains(s) => rest,
             ["hc", "send", rest @ ..] => {
                 // Options, then the terminal, then the text.
                 let mut r = rest;

@@ -13,8 +13,8 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// `path`'s new content, whole or not at all. A link is followed, and a file
-/// that was there keeps its mode.
+/// `path`'s new content, whole or not at all. A link is followed, a file
+/// that was there keeps its mode, and one that is closed to writing is refused.
 pub fn whole(path: impl AsRef<Path>, bytes: impl AsRef<[u8]>) -> Result<()> {
     with_mode(path.as_ref(), bytes.as_ref(), None)
 }
@@ -26,7 +26,14 @@ pub fn secret(path: impl AsRef<Path>, bytes: impl AsRef<[u8]>) -> Result<()> {
 
 fn with_mode(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<()> {
     // (A config.toml that is a link into a folder of the user's stays one.)
-    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    // (One to a file that isn't there yet too: that file is made.)
+    let path = std::fs::canonicalize(path)
+        .or_else(|_| std::fs::read_link(path).map(|to| path.parent().unwrap_or(Path::new("")).join(to)))
+        .unwrap_or_else(|_| path.to_path_buf());
+    // One the user has closed (`chmod a-w`) stays as it is: swapping would get past that.
+    if path.exists() {
+        std::fs::OpenOptions::new().write(true).open(&path)?;
+    }
     let was = std::fs::metadata(&path).ok().map(|m| m.mode() & 0o7777);
     let tmp = beside(&path)?;
     let done = (|| {
@@ -138,6 +145,31 @@ pub mod tests {
         let key = d.join("key.pem");
         secret(&key, "k").unwrap();
         assert_eq!(std::fs::metadata(&key).unwrap().mode() & 0o777, 0o600);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_file_closed_to_writing_stays_as_it_is_and_a_link_to_none_yet_stays_a_link() {
+        let d = folder("closed");
+        let p = d.join("config.toml");
+        whole(&p, "a = 1\n").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o444)).unwrap();
+        for wrote in [whole(&p, "a = 2\n"), secret(&p, "a = 2\n")] {
+            assert_eq!(wrote.unwrap_err().kind(), ErrorKind::PermissionDenied);
+        }
+        assert_eq!((std::fs::read_to_string(&p).unwrap().as_str(), std::fs::metadata(&p).unwrap().mode() & 0o777), ("a = 1\n", 0o444));
+        // Opened again: written.
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        whole(&p, "a = 2\n").unwrap();
+        // A link whose file isn't there yet, by a path of its own folder's and by a whole one.
+        std::fs::create_dir_all(d.join("dotfiles")).unwrap();
+        for (name, to) in [("near.toml", PathBuf::from("dotfiles/near.toml")), ("far.toml", d.join("dotfiles/far.toml"))] {
+            std::os::unix::fs::symlink(&to, d.join(name)).unwrap();
+            whole(d.join(name), "b = 1\n").unwrap();
+            assert!(std::fs::symlink_metadata(d.join(name)).unwrap().file_type().is_symlink());
+            assert_eq!(std::fs::read_to_string(d.join("dotfiles").join(name)).unwrap(), "b = 1\n");
+        }
+        assert_eq!(names(&d), ["config.toml", "dotfiles", "far.toml", "near.toml"]);
         let _ = std::fs::remove_dir_all(&d);
     }
 

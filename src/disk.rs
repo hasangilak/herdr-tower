@@ -4,8 +4,9 @@
 //!
 //! - **Under `note_under_gb`** (20): each space's tower gets one note with the
 //!   biggest build and temporary folders of its sessions, and whose they are.
-//! - **Under `hold_under_gb`** (10): no session, reviewer or bug space opens
-//!   by itself (`hold`), and what waits says why.
+//! - **Under `hold_under_gb`** (10): no session, reviewer, planner or bug
+//!   space opens by itself (`hold`), and what waits says why. What the user
+//!   presses, or types in a shell of their own, opens.
 //! - **Under `card_under_gb`** (5): the user gets one card.
 //!
 //! The room is one system call (`free`), asked every minute and before
@@ -99,7 +100,7 @@ fn by_itself(who: &crate::peers::Caller) -> bool {
 }
 
 fn refusal(why: &str) -> String {
-    format!("not started: {why}: no session opens by itself until there is room again. When the user asked for this one, --force opens it anyway; else give the work to a session that runs, or wait")
+    format!("not started: {why}: no session opens by itself until there is room again. Give the work to a session that runs, or wait. --force opens it anyway: only for the user's own wish to have this one now")
 }
 
 // ---- one stretch of little room ----

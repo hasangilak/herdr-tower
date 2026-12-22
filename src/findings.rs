@@ -1568,7 +1568,9 @@ fn reviewers() -> Vec<(String, String)> {
 
 /// Why one more Claude process for `space` must wait now, when it is a bug
 /// space (None: it isn't one, or it may start): the bug spaces' towers,
-/// reviewers and extra sessions ask this before they start.
+/// reviewers and extra sessions ask this before they start. The disk isn't
+/// in it: who asks here has asked for that (`crate::disk`), and a start of
+/// the user's own opens in spite of it.
 pub fn hold_for_space(space: &str) -> Option<String> {
     if cfg!(test) {
         return None;
@@ -1578,7 +1580,7 @@ pub fn hold_for_space(space: &str) -> Option<String> {
         return None;
     }
     let world = Live::seen(None);
-    world.room(&b, history::now_ms()).hold_for(space)
+    Room { disk: None, ..world.room(&b, history::now_ms()) }.hold_for(space)
 }
 
 /// The live Claude Code and Codex sessions among `hc ls`'s terminals.

@@ -1524,6 +1524,11 @@ impl Daemon {
                 Some(Err(e)) => Response::err(format!("{e:#}")),
                 None => Response::err("retarget needs an id and a session"),
             },
+            "force" => match id.map(|id| self.sendq.force(id)) {
+                Some(Ok(item)) => ok(serde_json::json!({ "forced": item })),
+                Some(Err(e)) => Response::err(format!("{e:#}")),
+                None => Response::err("force needs an id"),
+            },
             "track" => match self.sendq.track(session, text) {
                 Ok(id) => {
                     let name = crate::hc::get(session).map(|t| crate::hc::spoken_name(&t)).unwrap_or_default();
@@ -1614,7 +1619,7 @@ impl Daemon {
                 Some(Err(e)) => Response::err(format!("{e:#}")),
                 None => Response::err("cancel needs an id"),
             },
-            _ => Response::err("queue is add, list, cancel or retarget"),
+            _ => Response::err("queue is add, list, cancel, retarget or force"),
         }
     }
 }

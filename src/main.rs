@@ -2702,10 +2702,11 @@ fn queue_cmd(args: &[String]) -> Result<()> {
         tag: None,
         from: None,
     };
-    let usage = "usage: tower queue <session> [--after <id>[,<id>]] [--agenda <id>] \"<instruction>\" | list | cancel <id> | retarget <id> <session>";
+    let usage = "usage: tower queue <session> [--after <id>[,<id>]] [--agenda <id>] \"<instruction>\" | list | cancel <id> | retarget <id> <session> | force <id>";
     let req = match args.first().map(String::as_str) {
         Some("list") if args.len() == 1 => q("list", "", String::new(), None, vec![]),
         Some("cancel") if args.len() == 2 => q("cancel", "", String::new(), Some(queue_id(&args[1])?), vec![]),
+        Some("force") if args.len() == 2 => q("force", "", String::new(), Some(queue_id(&args[1])?), vec![]),
         Some("retarget") if args.len() == 3 => q("retarget", &args[2], String::new(), Some(queue_id(&args[1])?), vec![]),
         Some(session) if args.len() >= 2 => {
             let mut rest = &args[1..];
@@ -2773,6 +2774,7 @@ fn queue_cmd(args: &[String]) -> Result<()> {
             v["name"].as_str().unwrap_or(""),
             agenda_said(&v)
         ),
+        "force" => println!("#{} opens as soon as what it waits for is done, also with little room on the disk.", v["forced"]["id"]),
         "retarget" => println!("#{} now waits for {}.", v["retargeted"]["id"], v["retargeted"]["session"].as_str().unwrap_or("")),
         "add" => println!(
             "Queued #{} for {} ({}, {}): position {}. It goes in when the session stops working and is watched then; the brain hears \"[queue] delivered to {}\".{}",
