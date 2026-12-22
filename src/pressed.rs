@@ -256,4 +256,14 @@ mod tests {
         }
         assert!(refused > 10_000, "{refused}");
     }
+
+    /// The same without a tap in between: the first refusal still counts, or b would be 1 s behind c and refused again.
+    #[test]
+    fn an_answer_on_another_card_wipes_no_refusal() {
+        let mut p = Presses::default();
+        assert!(p.take(&tap("a", "0"), 10_000).is_ok());
+        assert!(p.take(&tap("b", "0"), 11_000).is_err());
+        assert!(p.take(&tap("c", "0"), 12_000).is_ok());
+        assert_eq!(p.take(&tap("b", "0"), 13_000), Ok(()));
+    }
 }
