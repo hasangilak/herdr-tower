@@ -799,10 +799,12 @@ impl Decisions {
         }
     }
 
-    /// What it asked needs no answer any more (`crate::drive`: the space went on): closed as that. (Closed already: nothing.)
+    /// What it asked needs no answer any more (`crate::drive`: the space went on): over,
+    /// with why, and no answer of the user's. (Closed already: nothing.)
     pub fn over(&self, id: &str, why: &str) {
-        if self.change(|b, now| b.answered(id, why, now)).is_some() {
+        if let Some(d) = self.change(|b, now| b.over(id, why, now)) {
             eprintln!("[decisions] {id}: {why}");
+            record(&d);
         }
     }
 

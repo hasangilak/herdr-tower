@@ -1966,8 +1966,9 @@ fn print_line(v: &Value) {
     }
 }
 
-/// Whether whoever runs this may start the paused line: anybody but a brain
-/// on a note of the tower's (the daemon knows its turns).
+/// Whether whoever runs this may start the paused line: the user, or a brain
+/// on their words, not on a note of the tower's (the daemon knows its
+/// turns), nor an agent session.
 fn may_play() -> bool {
     let from = crate::peers::caller();
     if from.is_none() || !crate::protocol::is_running() {
@@ -2027,7 +2028,7 @@ pub fn cmd(a: Args) -> Result<()> {
         // The user's: no bug space opens by itself while it is paused.
         "pause" | "play" | "resume" => {
             let on = a.action == "pause";
-            // Started again by the user's word only: a tower on a note of its own (driving a space, say) may not.
+            // Started again by the user's word only: a tower on a note of its own (driving a space, say) may not, nor a session.
             if !on && !may_play() {
                 bail!("the user paused the bug queue: it starts again on their word only, and this turn isn't theirs");
             }

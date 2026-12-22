@@ -261,6 +261,18 @@ impl Default for Mission {
 }
 
 impl Mission {
+    fn drop_report(&mut self) {
+        self.report.clear();
+        (self.report_ms, self.report_asked_ms) = (0, 0);
+    }
+
+    /// Ready to close, and the user wants it driven on (`tower drive go`): open, its report written anew at the end.
+    pub fn reopen_ready(&mut self) {
+        self.state = State::Open;
+        (self.ready_since_ms, self.idle_since_ms, self.wait_until_ms) = (None, None, None);
+        self.drop_report();
+    }
+
     pub fn born(now: u64) -> Mission {
         Mission { born_ms: now, ..Default::default() }
     }
@@ -509,8 +521,7 @@ pub fn step(s: &mut Spaces, facts: &BTreeMap<String, Facts>, now: u64, auto_clos
         let short = f.driven && !m.done_when.trim().is_empty() && !met;
         // Its goal grew after it was met: the closing report is of the smaller one, a new one is written at the end.
         if short && m.drive.finished.is_some() {
-            m.report.clear();
-            (m.report_ms, m.report_asked_ms) = (0, 0);
+            m.drop_report();
         }
         match m.state {
             State::Open if may_end && settled && !short && (f.finished_requests > 0 || met) => {

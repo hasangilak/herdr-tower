@@ -474,6 +474,10 @@ impl Driver {
             }
             "go" => {
                 self.unraise(&m.drive, "you said to go on");
+                // Ready to close, and they want more of it: open again, or the look would leave it alone.
+                if m.state == State::Ready && !done_when.trim().is_empty() {
+                    spaces::update_in(&self.ui, |s| s.missions.get_mut(&name).map(|m| m.reopen_ready()));
+                }
                 self.update(&name, |d| d.go(now));
                 lock(&self.inner).esc.remove(&name);
                 self.hands.record(&name, "drive-go", text.trim());
@@ -680,6 +684,13 @@ pub(super) mod tests {
             s.settle(now + h * 3_600_000);
         }
         assert_eq!((s.notes(), s.view()["state"].as_str()), (2, Some("finished")), "met: no more notes");
+        // "Drive it again" (its view's button): it is, though it was ready to close.
+        spaces::update_in(&s.d.ui, |x| x.missions.get_mut("shop").unwrap().state = State::Ready);
+        s.look(now + 5 * 3_600_000);
+        assert_eq!(s.view()["state"].as_str(), Some("finished"));
+        s.ask("go", None, "", now + 5 * 3_600_000).unwrap();
+        s.settle(now + 6 * 3_600_000);
+        assert_eq!((s.notes(), s.view()["state"].as_str()), (3, Some("driving")));
         // Not a session's to say, whatever it found.
         assert!(s.d.request("done", "shop", None, "x", Some("t5"), now).unwrap_err().to_string().contains("only the space's tower or the user"));
     }

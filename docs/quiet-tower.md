@@ -981,19 +981,26 @@ question, or with `tower drive met` / `done` / `wait`.
 - **The same step** handed out twice with nothing moved since is refused
   the third time and raised to the user, once. Four different steps with
   nothing moved are raised too. "Moved" is a done-when shown, a PR opened,
-  pushed to, merged or with a check passed, a plan's stage done, or the
-  step's own task verified.
+  pushed to, merged or with a check passed, a plan's stage done, or another
+  task there verified (the step being done once more is no progress). The
+  card goes by itself once something moves, the goal is met, or the user
+  says "go on". What the tower hands out on the user's own words is shown
+  as the step, and never counted.
 - **The cap**: `notes_per_day` (24) a space. None while any account is at
   `usage_stop` (90) percent of its 5-hour or weekly limit, or out of usage.
 - **The paused bug queue** stays paused: `tower finding play` is refused to
-  a tower on a note.
+  a tower on a note and to an agent session. So are `tower drive stop` and
+  `go`: they are the user's word.
 - A note not answered is sent again after 15 minutes. One the space's tower
   can't take isn't counted, and never goes to the main tower.
 
 A step is what the space's tower queues or starts on such a note; the
 latest is shown in the space's view as the next step. `tower drive done` is
 refused while a done-when isn't shown or anything there is still open. When
-the goal or its done-when changes, it is driven again.
+the goal or its done-when changes after that, the space is open again, its
+closing report is dropped (a new one is written at the end), what was shown
+stays shown, and it is driven on. "Drive it again" in the view (`tower
+drive go`) opens it too, with every done-when to be shown anew.
 
 In `spaces.json` a mission keeps it as `drive`; in `missions` of
 `state.json` it reads:

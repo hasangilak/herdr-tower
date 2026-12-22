@@ -1731,6 +1731,14 @@ impl Book {
         Some(d.clone())
     }
 
+    /// It needs no answer any more, because of `why`.
+    pub fn over(&mut self, id: &str, why: &str, now: u64) -> Option<Decision> {
+        self.close(id, State::Stopped, now)?;
+        let d = self.closed.iter_mut().rev().find(|c| c.id == id)?;
+        d.answer = why.trim().to_string();
+        Some(d.clone())
+    }
+
     /// What an open decision is being answered with (a question's answer
     /// goes in through its dialog, and the decision closes when that does):
     /// kept, so the answer can be made a rule afterwards.

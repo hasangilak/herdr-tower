@@ -752,6 +752,19 @@ mod tests {
         assert_eq!((state(&s), s.missions["shop"].report.as_str()), (State::Open, ""), "the report was of the smaller goal");
         missions::step(&mut s, &facts(false, 1), 5_000, 24);
         assert_eq!(state(&s), State::Ready);
+        // Met and ready, and the user says "drive it again": open and driven, its proofs to be shown anew.
+        let m = s.missions.get_mut("shop").unwrap();
+        (m.state, m.report) = (State::Ready, "Done.".into());
+        for n in 1..=2 {
+            m.drive.show("Gift cards", "They pay an order; refunds work", n, "seen", 5_000).unwrap();
+        }
+        m.drive.finish("Gift cards", "They pay an order; refunds work", "all of it", &[], 5_000).unwrap();
+        m.reopen_ready();
+        m.drive.go(5_500);
+        assert!(m.report.is_empty() && m.drive.met.is_empty() && !m.drive.is_finished("Gift cards", "They pay an order; refunds work"));
+        missions::step(&mut s, &facts(true, 1), 5_600, 24);
+        assert_eq!(state(&s), State::Open);
+        missions::step(&mut s, &facts(false, 1), 5_700, 24);
         // One that was ready before the tower drove (nothing said its goal was met) stays ready.
         s.missions.get_mut("shop").unwrap().drive = Default::default();
         missions::step(&mut s, &facts(true, 0), 6_000, 24);

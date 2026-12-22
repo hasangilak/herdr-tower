@@ -1212,11 +1212,16 @@ impl Daemon {
             }
             Request::Drive { action, space, item, text, from } => {
                 // The bug queue the user paused is started by their word only: not by a brain on a note.
+                // Nor by a session, which a step of the tower's may have told to. The same holds for their stop and their go.
+                let session = session_of(from.as_deref());
+                let theirs = Self::users_word(Self::brain_tag(from.as_deref(), None).as_ref(), session.as_deref());
                 if action == "may-play" {
-                    let note = Self::brain_tag(from.as_deref(), None).is_some_and(|t| t.brain.is_some() && t.relay);
-                    return Response { ok: true, error: None, state: Some(serde_json::json!({ "may": !note })) };
+                    return Response { ok: true, error: None, state: Some(serde_json::json!({ "may": theirs })) };
                 }
-                return match self.missions.driver().request(&action, &space, item, &text, session_of(from.as_deref()).as_deref(), crate::history::now_ms()) {
+                if matches!(action.as_str(), "stop" | "go") && !theirs {
+                    return Response::err("stopping a space, or driving it again, is the user's word, and this turn isn't theirs");
+                }
+                return match self.missions.driver().request(&action, &space, item, &text, session.as_deref(), crate::history::now_ms()) {
                     Ok(v) => {
                         if action != "status" {
                             missions::kick();
@@ -1608,26 +1613,36 @@ impl Daemon {
             return None;
         }
         // What a brain hands out is the space's next step (`crate::drive`).
-        if let Some((t, space)) = tag.as_ref().and_then(|t| Some((t, Self::step_space(t, session)?))) {
+        if let Some((t, space)) = tag.as_ref().and_then(|t| Some((t, Self::step_space(t, Self::space_at(session))?))) {
             self.missions.driver().handed(&space, text, session, name, !t.relay, crate::history::now_ms());
             missions::kick();
         }
         self.agendas.register(crate::agenda::Reg { queue_id, session: session.into(), name: name.into(), text: text.into(), tag: tag.unwrap_or_default(), session_space: None })
     }
 
-    /// The space `tag`'s work is a step of: a brain's, for a session of a
+    /// A command that only the user's word allows: typed by the user (or
+    /// pressed), or run by a brain on their words. Not on a note of the
+    /// tower's, nor by an agent session.
+    fn users_word(brain: Option<&crate::agenda::Tag>, session: Option<&str>) -> bool {
+        session.is_none() && !brain.is_some_and(|t| t.brain.is_some() && t.relay)
+    }
+
+    fn space_at(session: &str) -> Option<String> {
+        Some(session).filter(|s| !s.is_empty()).and_then(crate::hc::get).as_ref().and_then(crate::spaces::space_of)
+    }
+
+    /// The space `tag`'s work is a step of: a brain's, for a session `at` a
     /// space (or one it starts in its own). None: a session's, or typed by the user.
-    fn step_space(tag: &crate::agenda::Tag, session: &str) -> Option<String> {
+    fn step_space(tag: &crate::agenda::Tag, at: Option<String>) -> Option<String> {
         tag.brain.as_ref()?;
-        let of = || crate::hc::get(session).as_ref().and_then(crate::spaces::space_of);
-        Some(session).filter(|s| !s.is_empty()).and_then(|_| of()).or_else(|| tag.space.clone()).or_else(|| tag.brain_space.clone())
+        at.or_else(|| tag.space.clone()).or_else(|| tag.brain_space.clone())
     }
 
     /// Why a brain's instruction isn't sent: the same step a third time with nothing moved.
     fn refused_step(&self, from: Option<&str>, tag: Option<&crate::agenda::Tag>, session: &str, text: &str) -> Option<String> {
         // (What the user asks for goes out however often they ask.)
         let tag = Self::brain_tag(from, tag.cloned()).filter(|t| t.relay)?;
-        let space = Self::step_space(&tag, session)?;
+        let space = Self::step_space(&tag, Self::space_at(session))?;
         self.missions.driver().refuses(&space, text).err()
     }
 
@@ -2163,6 +2178,26 @@ fn relay_target(space: Option<&str>, who: &str, me: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_paused_bug_queue_a_stop_and_a_go_take_the_users_word() {
+        let brain = |relay: bool| crate::agenda::Tag { brain: Some("tower-shop".into()), brain_space: Some("shop".into()), relay, ..Default::default() };
+        assert!(Daemon::users_word(None, None), "typed or pressed by the user");
+        assert!(Daemon::users_word(Some(&brain(false)), None), "a tower on their words");
+        assert!(!Daemon::users_word(Some(&brain(true)), None), "a tower on a note, a drive note too");
+        assert!(!Daemon::users_word(None, Some("t5")), "a session, whatever step it was handed");
+    }
+
+    #[test]
+    fn a_step_is_of_the_space_its_session_is_in() {
+        let mut tag = crate::agenda::Tag { brain: Some("tower-shop".into()), brain_space: Some("shop".into()), relay: true, ..Default::default() };
+        assert_eq!(Daemon::step_space(&tag, Some("billing".into())).as_deref(), Some("billing"));
+        assert_eq!(Daemon::step_space(&tag, None).as_deref(), Some("shop"), "one it starts: its own space");
+        tag.space = Some("cards".into());
+        assert_eq!(Daemon::step_space(&tag, None).as_deref(), Some("cards"), "or the one it names");
+        tag.brain = None;
+        assert_eq!(Daemon::step_space(&tag, Some("billing".into())), None, "what the user or a session queues is no step");
+    }
 
     /// The PRs a revision may give a prediction late: those of its space
     /// that took none, open or merged. Not one closed unmerged, one another

@@ -423,6 +423,10 @@ impl Drive {
 
     /// The user's go: whatever held it is over, and a goal said to be met is looked at again.
     pub fn go(&mut self, now: u64) {
+        // (They say it isn't met after all: each done-when is shown anew.)
+        if self.finished.is_some() {
+            self.met.clear();
+        }
         (self.stopped, self.note, self.waits, self.raised, self.finished) = (None, None, None, None, None);
         self.steps.clear();
         self.go_ms = now;
