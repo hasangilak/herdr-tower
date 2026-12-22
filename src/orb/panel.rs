@@ -73,6 +73,8 @@ const ACCOUNT_HUES: [u32; 8] = [0x6eeaa8, 0xf0a6ff, 0xffb98a, 0xc8f06e, 0xc9b3ff
 mod accounts;
 mod behaviors;
 mod card;
+#[cfg(test)]
+mod clicks;
 mod day;
 mod cli;
 mod gallery;
@@ -204,6 +206,10 @@ pub struct Panel {
     /// The open card's answers that are in view, by their number key: the
     /// keys answer no other (`card::marks_view`).
     in_view: card::InView,
+    /// "As before": the merge question the open card shows (its first
+    /// button), and since when: a yes counts only once it was there a while
+    /// (`prchip::too_soon`).
+    merge_face: Option<(String, Instant)>,
     /// When a number key last answered: the next card is not answered by
     /// the same press held down, or a second one right behind it.
     keyed: Option<Instant>,
@@ -429,6 +435,7 @@ impl Panel {
             full: None,
             shown_open: None,
             shown_face: None,
+            merge_face: None,
             arrived: false,
             day: day::DayUi::default(),
             picked: false,
@@ -983,6 +990,8 @@ impl Render for Panel {
             let (header, list, foot) = (self.home_header(&all, &missions, cx), self.home_view(&all, &missions, cx), self.home_foot(None, cx));
             v_flex().size_full().child(header).child(list).children(foot).child(self.input(window, cx)).into_any_element()
         };
+        #[cfg(test)]
+        clicks::hang();
         talk::on_copy(div().id("tower-panel"))
             .size_full()
             .rounded(px(RADIUS))

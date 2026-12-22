@@ -80,6 +80,12 @@ struct Kept {
     look: Choice,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The look one test's window has, whatever the others have.
+    pub(crate) static TESTS: std::cell::Cell<Option<Choice>> = const { std::cell::Cell::new(None) };
+}
+
 /// The choice and the Mac's appearance, as `now` needs them at every colour.
 static CHOICE: AtomicU8 = AtomicU8::new(UNREAD);
 static DARK: AtomicU8 = AtomicU8::new(1);
@@ -91,6 +97,10 @@ fn file() -> std::path::PathBuf {
 
 /// What the user chose (`look.json`; read once).
 pub fn choice() -> Choice {
+    #[cfg(test)]
+    if let Some(c) = TESTS.get() {
+        return c;
+    }
     let kept = CHOICE.load(Ordering::Relaxed);
     if let Some(c) = Choice::ALL.get(kept as usize) {
         return *c;

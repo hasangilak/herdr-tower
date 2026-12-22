@@ -360,7 +360,8 @@ impl Panel {
     }
 
     pub(super) fn merge_act(&mut self, d: &Decision, act: MergeAct, cx: &mut Context<Self>) {
-        if too_soon(&act, self.acts(cx).asked.map(|at| at.elapsed())) {
+        let shown = self.merge_face.as_ref().map(|(_, at)| at.elapsed());
+        if too_soon(&act, self.acts(cx).asked.map(|at| at.elapsed())) || too_soon(&act, shown) {
             return;
         }
         if matches!(act, MergeAct::Start(_) | MergeAct::Ask(_) | MergeAct::Override(_)) {
@@ -644,7 +645,12 @@ impl Panel {
         let mut buttons = acts_row();
         for (i, (label, primary, act)) in acts.iter().enumerate() {
             let (d2, act) = (d.clone(), act.clone());
-            buttons = buttons.child(mbtn(format!("merge-{}-{i}", d.id), label, *primary, Some(i)).on_click(cx.listener(move |this, _, _, cx| this.merge_act(&d2, act.clone(), cx))));
+            buttons = buttons.child(mbtn(format!("merge-{}-{i}", d.id), label, *primary, Some(i)).on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _, cx| {
+                // Never by the second click of a double one, however late it is handled (macOS counts them by when they were made).
+                if ev.click_count() < 2 || !too_soon(&act, Some(std::time::Duration::ZERO)) {
+                    this.merge_act(&d2, act.clone(), cx)
+                }
+            })));
         }
         card_box(true)
             .child(

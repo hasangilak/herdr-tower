@@ -277,8 +277,10 @@ pub(super) fn kbd(n: usize) -> gpui::Div {
 
 /// A card's button: amber when it is the main one, with its number key.
 pub(super) fn mbtn(id: impl Into<SharedString>, label: &str, primary: bool, key: Option<usize>) -> gpui::Stateful<gpui::Div> {
+    let id = id.into();
     h_flex()
-        .id(id.into())
+        .id(id.clone())
+        .debug_selector(|| id.to_string())
         .flex_none()
         .max_w_full()
         .gap(px(8.0))
@@ -1105,6 +1107,11 @@ impl Panel {
         if self.shown_face.as_ref().map(|(f, _)| f) != now_face.as_ref() {
             self.shown_face = now_face.map(|f| (f, std::time::Instant::now()));
         }
+        // The same for what a merge card asks: another card, another step or another set of PRs is a new question.
+        let asks = open.as_ref().filter(|d| d.kind == Kind::Merge && !d.prs.is_empty()).and_then(|d| Some(format!("{}|{:?}", d.id, self.merge_acts(d, cx).first()?.2)));
+        if self.merge_face.as_ref().map(|(f, _)| f) != asks.as_ref() {
+            self.merge_face = asks.map(|f| (f, std::time::Instant::now()));
+        }
         let mut items: Vec<AnyElement> = vec![];
         if !receipts.is_empty() {
             self.tick_receipts(cx);
@@ -1194,6 +1201,7 @@ impl Panel {
                 items.push(
                     v_flex()
                         .id(SharedString::from(format!("queue-{id}")))
+                        .debug_selector(|| format!("queue-{id}"))
                         .w_full()
                         .gap(px(2.0))
                         .px(px(14.0))
