@@ -799,6 +799,13 @@ impl Decisions {
         }
     }
 
+    /// What it asked needs no answer any more (`crate::drive`: the space went on): closed as that. (Closed already: nothing.)
+    pub fn over(&self, id: &str, why: &str) {
+        if self.change(|b, now| b.answered(id, why, now)).is_some() {
+            eprintln!("[decisions] {id}: {why}");
+        }
+    }
+
     /// The user dismissed it.
     pub fn dismiss(&self, id: &str) -> Result<Decision> {
         let d = self.change(|b, now| b.dismiss(id, now))?;

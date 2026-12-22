@@ -507,6 +507,11 @@ pub fn step(s: &mut Spaces, facts: &BTreeMap<String, Facts>, now: u64, auto_clos
         // changed since: then there is more to do.)
         let met = m.drive.is_finished(&goal, &m.done_when);
         let short = f.driven && !m.done_when.trim().is_empty() && !met;
+        // Its goal grew after it was met: the closing report is of the smaller one, a new one is written at the end.
+        if short && m.drive.finished.is_some() {
+            m.report.clear();
+            (m.report_ms, m.report_asked_ms) = (0, 0);
+        }
         match m.state {
             State::Open if may_end && settled && !short && (f.finished_requests > 0 || met) => {
                 m.state = State::Ready;

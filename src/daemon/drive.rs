@@ -26,6 +26,8 @@ pub trait Hands: Send + Sync {
     fn note(&self, space: &str, text: &str) -> Result<()>;
     /// Raises it to the user: the decision's id.
     fn raise(&self, space: &str, text: &str, detail: &str) -> String;
+    /// What was raised needs no answer any more: closed, with why.
+    fn withdraw(&self, id: &str, why: &str);
     /// What a session said last, whole.
     fn said(&self, address: &str) -> String;
     /// The user stopped its latest turn (Esc), after `since_ms`.
@@ -232,7 +234,12 @@ impl Driver {
         for (name, m) in s.missions.iter().filter(|(n, _)| live.contains(n.as_str())) {
             seen.insert(name.clone());
             let space = space_of(&s, name, m);
-            let f = facts(l, name, m, &*self.hands, &mut lock(&self.inner).waiting);
+            let mut f = facts(l, name, m, &*self.hands, &mut lock(&self.inner).waiting);
+            // It was stuck, and moved since: how to go on is no question any more.
+            if let Some(r) = m.drive.raised.as_ref().filter(|r| r.mark != f.mark && f.waits.iter().any(|(id, _)| *id == r.id)) {
+                self.hands.withdraw(&r.id, "the work there went on");
+                f.waits.retain(|(id, _)| *id != r.id);
+            }
             let still = {
                 let mut inner = lock(&self.inner);
                 if drive::still(&f) && l.act {
@@ -316,8 +323,16 @@ impl Driver {
         let steps: Vec<String> = d.steps.iter().rev().take(4).map(|s| format!("- to {}: {}", s.name, s.text)).collect();
         let detail = format!("Goal: {}\nDone when: {}\n\nThe latest steps:\n{}", space.goal, space.done_when, if steps.is_empty() { "- none".into() } else { steps.join("\n") });
         let id = self.hands.raise(&space.name, words, &detail);
-        self.update(&space.name, |d| d.raised = Some(id));
+        let mark = lock(&self.inner).facts.get(&space.name).map(|f| f.mark.clone()).unwrap_or_default();
+        self.update(&space.name, |d| d.raised = Some(drive::Raised { id, mark }));
         self.hands.record(&space.name, "drive-stuck", words);
+    }
+
+    /// The question how `d` goes on is answered by what happens now.
+    fn unraise(&self, d: &Drive, why: &str) {
+        if let Some(r) = &d.raised {
+            self.hands.withdraw(&r.id, why);
+        }
     }
 
     /// The space's row in the missions (`drive`).
@@ -347,16 +362,19 @@ impl Driver {
         Err("not sent: this step went out twice already and nothing moved since. It is raised to the user; go on with another step, or another approach, if there is one".into())
     }
 
-    /// A brain handed out `text` on a note of the tower's.
-    pub fn handed(&self, space: &str, text: &str, session: &str, name: &str, now: u64) {
+    /// A brain handed out `text`: on a note of the tower's, or (`asked`) on the user's words.
+    pub fn handed(&self, space: &str, text: &str, session: &str, name: &str, asked: bool, now: u64) {
         let s = spaces::load_from(&self.ui);
         let Some((key, m)) = missions::of(&s, space) else { return };
         if missions::goal_of(&s, key).is_empty() || m.standing {
             return;
         }
         let mark = lock(&self.inner).facts.get(key).map(|f| f.mark.clone()).unwrap_or_default();
-        self.update(key, |d| d.handed(text, session, name, &mark, now));
-        self.hands.record(key, "drive-step", &format!("{name}: {text}"));
+        self.update(key, |d| d.handed(text, session, name, &mark, asked, now));
+        // (What the user asked for is in the record as their request.)
+        if !asked {
+            self.hands.record(key, "drive-step", &format!("{name}: {text}"));
+        }
     }
 
     /// The user's words to a space's tower: a plain stop or go is kept at
@@ -369,7 +387,8 @@ impl Driver {
                 self.update(key, |d| d.stop(words, now));
                 eprintln!("[drive] {key}: stopped by the user: {words}");
             }
-            Some(drive::Word::Go) if m.drive.stopped.is_some() => {
+            Some(drive::Word::Go) if m.drive.stopped.is_some() || m.drive.raised.is_some() => {
+                self.unraise(&m.drive, "you said to go on");
                 self.update(key, |d| d.go(now));
                 eprintln!("[drive] {key}: the user says go");
             }
@@ -440,6 +459,7 @@ impl Driver {
             "done" => {
                 let open: Vec<String> = f.moving.iter().chain(&f.left).cloned().collect();
                 say(self.update(&name, |d| d.finish(&goal, &done_when, text, &open, now).map(|_| String::new())))?;
+                self.unraise(&m.drive, "its goal is met");
                 self.hands.record(&name, "drive-done", text.trim());
                 "Its goal is met: no more notes. The space is ready to close once nothing there is open.".into()
             }
@@ -453,6 +473,7 @@ impl Driver {
                 format!("Not driven until the user says go: tower drive go \"{name}\"")
             }
             "go" => {
+                self.unraise(&m.drive, "you said to go on");
                 self.update(&name, |d| d.go(now));
                 lock(&self.inner).esc.remove(&name);
                 self.hands.record(&name, "drive-go", text.trim());
@@ -490,6 +511,10 @@ impl Hands for Live {
         raised.id
     }
 
+    fn withdraw(&self, id: &str, why: &str) {
+        self.decisions.over(id, why);
+    }
+
     fn said(&self, address: &str) -> String {
         super::sessions::registry().get(address).map(|s| s.said).unwrap_or_default()
     }
@@ -521,6 +546,7 @@ pub(super) mod tests {
     pub struct Fake {
         pub notes: Mutex<Vec<(String, String)>>,
         pub raised: Mutex<Vec<String>>,
+        pub withdrawn: Mutex<Vec<String>>,
         /// It can't take a note now.
         pub deaf: Mutex<bool>,
         pub esc: Mutex<Vec<String>>,
@@ -542,6 +568,9 @@ pub(super) mod tests {
             let mut r = lock(&self.raised);
             r.push(text.into());
             format!("d{}", r.len())
+        }
+        fn withdraw(&self, id: &str, why: &str) {
+            lock(&self.withdrawn).push(format!("{id}: {why}"));
         }
         fn said(&self, address: &str) -> String {
             format!("{address} did its part.\n\n**Left:** the tests.")
@@ -635,7 +664,7 @@ pub(super) mod tests {
         s.look(T + STILL + 20_000);
         s.tower = "working";
         s.look(T + STILL + 40_000);
-        s.d.handed("shop", "Write the gift card tests and run them", "t5", "web", T + STILL + 50_000);
+        s.d.handed("shop", "Write the gift card tests and run them", "t5", "web", false, T + STILL + 50_000);
         (s.tower, s.status) = ("ready", "working");
         s.look(T + 300_000);
         assert_eq!((s.notes(), s.view()["state"].as_str(), s.view()["next"].as_str()), (1, Some("driving"), Some("Write the gift card tests and run them")));
@@ -662,12 +691,44 @@ pub(super) mod tests {
         let step = "Fix the failing gift card test in cart.test.ts";
         for i in 0..2 {
             assert!(s.d.refuses("shop", step).is_ok());
-            s.d.handed("shop", step, "t5", "web", T + i);
+            s.d.handed("shop", step, "t5", "web", false, T + i);
         }
         let why = s.d.refuses("shop", step).unwrap_err();
         assert!(why.contains("not sent") && why.contains("raised"), "{why}");
         assert!(s.d.refuses("shop", step).is_err());
         assert_eq!(lock(&s.hands.raised).len(), 1, "one card, however often it is tried");
+        // Stuck, and then it moves (a done-when shown), or its goal is met: nobody has to answer the card.
+        let mut moved = Shop::new("moved");
+        moved.look(T);
+        for i in 0..2 {
+            moved.d.handed("shop", step, "t5", "web", false, T + i);
+        }
+        assert!(moved.d.refuses("shop", step).is_err());
+        moved.waits = vec![("d1".into(), "How should it go on?".into())];
+        moved.look(T + 1_000);
+        assert_eq!((moved.view()["state"].as_str(), lock(&moved.hands.withdrawn).len()), (Some("yours"), 0));
+        moved.ask("met", Some(1), "order 12 paid with a gift card", T + 2_000).unwrap();
+        moved.look(T + 3_000);
+        assert_eq!((moved.view()["state"].as_str(), lock(&moved.hands.withdrawn).clone()), (Some("driving"), vec!["d1: the work there went on".to_string()]));
+        // "Go on" is its answer too.
+        for i in 0..2 {
+            moved.d.handed("shop", step, "t5", "web", false, T + 4_000 + i);
+        }
+        assert!(moved.d.refuses("shop", step).is_err());
+        moved.d.heard("shop", "go on", T + 5_000);
+        assert_eq!(lock(&moved.hands.withdrawn).last().unwrap(), "d2: you said to go on");
+        assert!(moved.d.refuses("shop", step).is_ok());
+        // What the user themself keeps asking for is shown as the step, and never held against it.
+        let theirs = Shop::new("asked");
+        theirs.look(T);
+        for i in 0..5 {
+            theirs.d.handed("shop", step, "t5", "web", true, T + i);
+        }
+        assert!(theirs.d.refuses("shop", step).is_ok());
+        theirs.look(T + 1_000);
+        assert_eq!(theirs.view()["next"].as_str(), Some(step));
+        theirs.settle(T + 60_000);
+        assert_eq!((theirs.notes(), lock(&theirs.hands.raised).len()), (1, 0));
         // While its card is open, no note; once answered, it goes on.
         s.waits = vec![("d1".into(), "The same step went out twice".into())];
         let now = s.settle(T + 600_000);

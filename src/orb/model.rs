@@ -887,9 +887,10 @@ impl Mission {
         }
     }
 
-    /// Its goal is met: the state says so, or its closing report is in.
+    /// Its goal is met: the state says so, or its closing report is in. (A
+    /// report from before its goal grew says nothing while the tower drives it on.)
     pub fn ready(&self) -> bool {
-        self.state == Phase::Ready || !self.report.trim().is_empty()
+        self.state == Phase::Ready || (!self.report.trim().is_empty() && self.drive.as_ref().is_none_or(|d| d.state == "finished"))
     }
 
     /// The sessions that do its work (not its tower's own terminal).

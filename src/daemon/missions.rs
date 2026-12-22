@@ -747,8 +747,9 @@ mod tests {
         assert_eq!(state(&s), State::Ready, "shown to be met, with no request of its own");
         // Its goal is asked for more: open again, and driven. Not driven (off, muted, no tower): as it always was.
         missions::goal_by(&mut s, "shop", None, Some("They pay an order; refunds work"), &missions::Change::by("you"), 4_000);
+        s.missions.get_mut("shop").unwrap().report = "They pay an order.".into();
         missions::step(&mut s, &facts(true, 1), 4_000, 24);
-        assert_eq!(state(&s), State::Open);
+        assert_eq!((state(&s), s.missions["shop"].report.as_str()), (State::Open, ""), "the report was of the smaller goal");
         missions::step(&mut s, &facts(false, 1), 5_000, 24);
         assert_eq!(state(&s), State::Ready);
         // One that was ready before the tower drove (nothing said its goal was met) stays ready.

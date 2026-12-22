@@ -76,7 +76,7 @@ pub struct Drive {
     pub waits: Option<Waits>,
     /// The card that says it is stuck (its decision's id): no note while it is open.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub raised: Option<String>,
+    pub raised: Option<Raised>,
 }
 
 /// The user's stop, in their words.
@@ -106,7 +106,16 @@ pub struct Finished {
     pub at_ms: u64,
 }
 
-/// A step the space's tower handed out on a note of the tower's.
+/// The decision that asks the user how a stuck space goes on.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Raised {
+    pub id: String,
+    /// How the space stood then (`Facts::mark`): once it moves, nobody has to answer it.
+    pub mark: String,
+}
+
+/// A step the space's tower handed out.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Step {
@@ -116,6 +125,10 @@ pub struct Step {
     pub at_ms: u64,
     /// How the space stood then (`Facts::mark`).
     pub mark: String,
+    /// Handed out on the user's own words ("go on", or a request there), not
+    /// on a note: shown, but it never counts as a step tried in vain.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub asked: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -425,9 +438,9 @@ impl Drive {
         Ok(())
     }
 
-    /// Its tower handed out a step.
-    pub fn handed(&mut self, text: &str, session: &str, name: &str, mark: &str, now: u64) {
-        self.steps.push(Step { text: clip(text, 600), session: session.into(), name: name.into(), at_ms: now, mark: mark.into() });
+    /// Its tower handed out a step (`asked`: on the user's words).
+    pub fn handed(&mut self, text: &str, session: &str, name: &str, mark: &str, asked: bool, now: u64) {
+        self.steps.push(Step { text: clip(text, 600), session: session.into(), name: name.into(), at_ms: now, mark: mark.into(), asked });
         if self.steps.len() > STEPS_KEPT {
             self.steps.remove(0);
         }
@@ -442,13 +455,13 @@ impl Drive {
 
     /// `text` was handed out twice already and nothing moved since the first: not a third time.
     pub fn refuses(&self, text: &str, f: &Facts) -> bool {
-        self.steps.iter().filter(|s| same_step(&s.text, text) && !f.moved_since(s)).count() >= 2
+        self.steps.iter().filter(|s| !s.asked && same_step(&s.text, text) && !f.moved_since(s)).count() >= 2
     }
 
     /// The step it is stuck on, and how often that went out.
     fn stuck(&self, f: &Facts) -> Option<(&Step, usize)> {
-        let last = self.steps.last()?;
-        let still: Vec<&Step> = self.steps.iter().filter(|s| !f.moved_since(s)).collect();
+        let last = self.steps.last().filter(|s| !s.asked)?;
+        let still: Vec<&Step> = self.steps.iter().filter(|s| !s.asked && !f.moved_since(s)).collect();
         let again = still.iter().filter(|s| same_step(&s.text, &last.text)).count();
         if again >= 2 || still.len() >= NO_PROGRESS { Some((last, again.max(1))) } else { None }
     }
@@ -461,7 +474,7 @@ impl Drive {
         if self.waits.as_ref().is_some_and(|w| w.mark != f.mark || !w.on.iter().all(open)) {
             (self.waits, self.note) = (None, None);
         }
-        if self.raised.as_ref().is_some_and(|id| !open(id)) {
+        if self.raised.as_ref().is_some_and(|r| !open(&r.id)) {
             // Answered: what was tried before it doesn't count against what comes now.
             (self.raised, self.note) = (None, None);
             self.steps.clear();
@@ -876,15 +889,15 @@ mod tests {
     fn a_step_out_twice_with_nothing_moved_is_refused_the_third_time_and_raised() {
         let (s, mut d, mut f) = (space(), Drive::default(), facts());
         let step = "Fix the failing gift card test in checkout.test.ts and run it";
-        d.handed(step, "t-web", "web", "m0", T);
+        d.handed(step, "t-web", "web", "m0", false, T);
         assert!(!d.refuses(step, &f));
         assert_eq!(look(&s, &mut d, &f, T + 600_000), Verdict::Note, "once is no loop");
-        d.handed("Try again: fix the failing gift card test in checkout.test.ts, and run it", "t-web", "web", "m0", T + 700_000);
+        d.handed("Try again: fix the failing gift card test in checkout.test.ts, and run it", "t-web", "web", "m0", false, T + 700_000);
         assert!(d.refuses(step, &f) && !d.refuses("Rewrite the gift card service without the cache", &f));
         let Verdict::Raise(words) = look(&s, &mut d, &f, T + 1_400_000) else { panic!("not raised") };
         assert!(words.contains("went out 2 times") && words.contains("checkout.test.ts"), "{words}");
         // On its card: nothing more until the user answers it.
-        d.raised = Some("d9".into());
+        d.raised = Some(Raised { id: "d9".into(), mark: "m0".into() });
         f.waits = vec![("d9".into(), words)];
         assert_eq!(held(look(&s, &mut d, &f, T + 9_000_000)), Hold::Stuck);
         f.waits.clear();
@@ -894,8 +907,8 @@ mod tests {
         // The same words with progress between are no loop: a PR moved, or other work was checked.
         let again = |f: &Facts| {
             let mut d = Drive::default();
-            d.handed(step, "t-web", "web", "m0", T);
-            d.handed(step, "t-web", "web", "m0", T + 1);
+            d.handed(step, "t-web", "web", "m0", false, T);
+            d.handed(step, "t-web", "web", "m0", false, T + 1);
             d.refuses(step, f)
         };
         assert!(again(&facts()));
@@ -908,7 +921,7 @@ mod tests {
     fn many_steps_with_nothing_moved_and_notes_nobody_acts_on_are_raised_too() {
         let (s, mut d, f) = (space(), Drive::default(), facts());
         for (i, t) in ["read the cart code", "profile checkout with a card", "rewrite provider client", "swap the test database"].iter().enumerate() {
-            d.handed(t, "t-web", "web", "m0", T + i as u64);
+            d.handed(t, "t-web", "web", "m0", false, T + i as u64);
         }
         assert!(matches!(look(&s, &mut d, &f, T + 600_000), Verdict::Raise(w) if w.contains("Nothing has moved")));
         let mut d = Drive::default();
@@ -925,7 +938,7 @@ mod tests {
         let set = Settings { notes_per_day: 3, ..Default::default() };
         for i in 0..3 {
             d.noted(T + i);
-            d.handed(&format!("step number {i} about thing{i}"), "t-web", "web", &format!("m{i}x"), T + i);
+            d.handed(&format!("step number {i} about thing{i}"), "t-web", "web", &format!("m{i}x"), false, T + i);
         }
         let mut v = |day: u64, now: u64| {
             d.follow(&f, day);
@@ -980,7 +993,7 @@ mod tests {
     #[test]
     fn its_view_says_the_state_the_next_step_and_each_done_when() {
         let (s, mut d, f) = (space(), Drive::default(), facts());
-        d.handed("Write the gift card tests", "t-web", "web", "m0", T);
+        d.handed("Write the gift card tests", "t-web", "web", "m0", false, T);
         d.show(&s.goal, &s.done_when, 1, "order 12", T).unwrap();
         let v = view(&s, &d, &Verdict::Hold(Hold::Moving("web is working".into())), &Settings::default()).unwrap();
         assert_eq!((v["state"].as_str(), v["next"].as_str(), v["next_to"].as_str()), (Some("driving"), Some("Write the gift card tests"), Some("web")));

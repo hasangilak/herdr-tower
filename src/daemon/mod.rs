@@ -1607,27 +1607,26 @@ impl Daemon {
         if queue_id == 0 {
             return None;
         }
-        // What a brain hands out on a note of the tower's is the space's next step (`crate::drive`).
-        if let Some(space) = tag.as_ref().and_then(|t| Self::step_space(t, session)) {
-            self.missions.driver().handed(&space, text, session, name, crate::history::now_ms());
+        // What a brain hands out is the space's next step (`crate::drive`).
+        if let Some((t, space)) = tag.as_ref().and_then(|t| Some((t, Self::step_space(t, session)?))) {
+            self.missions.driver().handed(&space, text, session, name, !t.relay, crate::history::now_ms());
+            missions::kick();
         }
         self.agendas.register(crate::agenda::Reg { queue_id, session: session.into(), name: name.into(), text: text.into(), tag: tag.unwrap_or_default(), session_space: None })
     }
 
-    /// The space `tag`'s work is a step of: a brain's, on a note of the
-    /// tower's, for a session of a space (or one it starts in its own). None:
-    /// the user's own words, or a session's.
+    /// The space `tag`'s work is a step of: a brain's, for a session of a
+    /// space (or one it starts in its own). None: a session's, or typed by the user.
     fn step_space(tag: &crate::agenda::Tag, session: &str) -> Option<String> {
-        if tag.brain.is_none() || !tag.relay {
-            return None;
-        }
+        tag.brain.as_ref()?;
         let of = || crate::hc::get(session).as_ref().and_then(crate::spaces::space_of);
         Some(session).filter(|s| !s.is_empty()).and_then(|_| of()).or_else(|| tag.space.clone()).or_else(|| tag.brain_space.clone())
     }
 
     /// Why a brain's instruction isn't sent: the same step a third time with nothing moved.
     fn refused_step(&self, from: Option<&str>, tag: Option<&crate::agenda::Tag>, session: &str, text: &str) -> Option<String> {
-        let tag = Self::brain_tag(from, tag.cloned())?;
+        // (What the user asks for goes out however often they ask.)
+        let tag = Self::brain_tag(from, tag.cloned()).filter(|t| t.relay)?;
         let space = Self::step_space(&tag, session)?;
         self.missions.driver().refuses(&space, text).err()
     }
