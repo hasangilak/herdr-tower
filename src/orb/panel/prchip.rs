@@ -87,6 +87,17 @@ impl Panel {
 // ---------------------------------------------------------------------------
 // The PRs of a merge decision, as one card in the queue.
 
+/// How long a merge's next question takes no yes. Its button comes up where
+/// the one before was, so the second click of a double click would answer
+/// it unread ("Checks fail: continue…", then "Merge anyway").
+const UNREAD: std::time::Duration = std::time::Duration::from_millis(600);
+
+/// Whether `act` says yes to a question that came up only just now
+/// (`asked`: how long ago). Cancel and Stop always go.
+fn too_soon(act: &MergeAct, asked: Option<std::time::Duration>) -> bool {
+    matches!(act, MergeAct::Override(_) | MergeAct::Go(..) | MergeAct::GoAll(_)) && asked.is_some_and(|ago| ago < UNREAD)
+}
+
 /// One PR of a merge card: where its merge stands and whether it may go.
 #[derive(Debug, Clone)]
 pub(super) struct Line {
@@ -338,6 +349,12 @@ impl Panel {
     }
 
     pub(super) fn merge_act(&mut self, d: &Decision, act: MergeAct, cx: &mut Context<Self>) {
+        if too_soon(&act, self.acts(cx).asked.map(|at| at.elapsed())) {
+            return;
+        }
+        if matches!(act, MergeAct::Start(_) | MergeAct::Ask(_) | MergeAct::Override(_)) {
+            self.act(cx, |a| a.asked = Some(std::time::Instant::now()));
+        }
         let card = d.id.clone();
         match act {
             MergeAct::Start(k) => self.act(cx, |a| {
@@ -430,7 +447,10 @@ impl Panel {
         let Some(d) = card.filter(|d| self.acts(cx).chain.contains(&d.id)) else { return };
         let next = self.merge_lines(&d, cx).into_iter().find(|l| l.key != key && l.clean());
         self.act(cx, |a| match next {
-            Some(l) => drop(a.steps.insert(l.key, Step::Confirm)),
+            Some(l) => {
+                a.asked = Some(std::time::Instant::now());
+                a.steps.insert(l.key, Step::Confirm);
+            }
             None => drop(a.chain.remove(&d.id)),
         });
     }
@@ -859,6 +879,19 @@ mod tests {
     /// "Merge all 3" is confirmed once, for the whole chain, which the tower
     /// then merges in order; while it does, the card can only stop it, and
     /// each row says where its PR stands.
+    #[test]
+    fn a_double_click_doesnt_answer_the_question_it_brought_up() {
+        let ms = std::time::Duration::from_millis;
+        let key = || "acme/shop#57".to_string();
+        for act in [MergeAct::Override(key()), MergeAct::Go(key(), true), MergeAct::Go(key(), false), MergeAct::GoAll(vec![key()])] {
+            assert!(too_soon(&act, Some(ms(10))) && too_soon(&act, Some(ms(500))), "{act:?}");
+            assert!(!too_soon(&act, Some(ms(600))) && !too_soon(&act, None), "{act:?}");
+        }
+        for act in [MergeAct::Start(key()), MergeAct::Ask(key()), MergeAct::Cancel(key()), MergeAct::Stop("m1".into())] {
+            assert!(!too_soon(&act, Some(ms(10))), "{act:?}");
+        }
+    }
+
     #[test]
     fn merge_all_is_confirmed_once_and_the_tower_merges_the_chain() {
         let k = |n: u64| format!("acme/shop#{n}");
