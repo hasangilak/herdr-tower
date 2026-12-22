@@ -90,6 +90,9 @@ pub struct QuestionSet {
     pub title: String,
     /// More to read: the command, the plan.
     pub detail: String,
+    /// Only a part of the prompt could be read from its screen (`unread`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub cut: bool,
     /// A message's whole text (kind `text`), when `detail` holds only its
     /// end: what the card shows when the user asks for all of it.
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -114,9 +117,6 @@ pub struct QuestionSet {
     pub dir: String,
     #[serde(skip)]
     pub held: String,
-    /// Only a part of the prompt could be read from its screen (`unread`).
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub cut: bool,
     /// What is its session's own in the temporary folders (`crate::calls::own`):
     /// read for a command that removes something.
     #[serde(skip)]
@@ -2230,8 +2230,8 @@ pub fn compose_reply(set: &QuestionSet, answers: &[Answer]) -> Result<String> {
 /// Claude's settings, hooks or plugins; never the text it writes. A prompt
 /// that only writes Claude's own memory or notes (`memory_yes`) is none of
 /// these.
-/// (Before all that: what can't be read whole, `unread`.)
 pub fn must_escalate(set: &QuestionSet) -> Option<&'static str> {
+    // Before all that: what can't be read whole.
     if unread(set) {
         return Some(UNREAD);
     }
@@ -3826,10 +3826,14 @@ pub fn file_write_targets(set: &QuestionSet) -> Option<Vec<String>> {
 ///
 /// That yes (its option's place), or None.
 pub fn memory_yes(set: &QuestionSet) -> Option<usize> {
-    if set.kind != "claude-permission" || unread(set) {
+    if set.kind != "claude-permission" {
         return None;
     }
     let home = crate::config::home().to_string_lossy().into_owned();
+    // (Of a part of a prompt nobody knows what else it writes.)
+    if unread(set) {
+        return None;
+    }
     if let Some(files) = file_write_targets(set) {
         if files.is_empty() || !files.iter().all(|p| claude_folder_file(p, &home)) {
             return None;
