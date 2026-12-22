@@ -70,6 +70,16 @@ next "Allow Bash: npm test?") is a new question: told to the brain again,
 with its own 40-second timer. A dialog the user dismissed stays away while
 the session still shows it.
 
+What a turn ended on is different: when nobody answered it (its session only
+went on, after a note or a job that ended) and the same session ends a turn
+on it again within an hour, in the same or like words, it is the same card
+again. It keeps its id, says "Asked again: its session went on without an
+answer", shows the new words, and isn't told or notified a second time
+(`AGAIN_UNANSWERED_MS`). One the user answered is a new question.
+
+A turn the user stopped with Esc asks nothing: Claude Code's own line under
+it ("Interrupted · What should Claude do instead?") makes no card.
+
 ## The question set
 
 ```json
