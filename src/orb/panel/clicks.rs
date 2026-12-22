@@ -646,9 +646,14 @@ fn a_double_click_on_a_projects_remove_only_asks(cx: &mut TestAppContext) {
     assert!(w.at("project-remove-yes-0").is_none(), "its yes is dead");
 }
 
+/// The tests that write the paired phones, one at a time.
+static PHONES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[gpui::test]
 fn a_double_click_on_a_phones_remove_only_asks(cx: &mut TestAppContext) {
     use crate::daemon::lan::auth::Devices;
+    // (One file for the whole run.)
+    let _alone = PHONES.lock().unwrap_or_else(|e| e.into_inner());
     let path = Devices::path();
     assert!(path.starts_with(std::env::temp_dir()), "not this run's own devices");
     let mut d = Devices::default();
@@ -1456,4 +1461,41 @@ fn enter_twice_doesnt_merge(cx: &mut TestAppContext) {
         key(&mut w, "enter");
         assert!(w.merges(), "{look:?} {full}: a calm second one is dead");
     }
+}
+
+/// Enter twice on "Remove" of a paired phone only asks.
+#[gpui::test]
+fn enter_twice_on_a_phones_remove_only_asks(cx: &mut TestAppContext) {
+    use crate::daemon::lan::auth::Devices;
+    // (One file for the whole run.)
+    let _alone = PHONES.lock().unwrap_or_else(|e| e.into_inner());
+    let path = Devices::path();
+    assert!(path.starts_with(std::env::temp_dir()), "not this run's own devices");
+    let mut d = Devices::default();
+    d.add("A phone", 1);
+    d.save_to(&path).unwrap();
+    let there = || Devices::load_from(&path).unwrap().devices.len();
+    let mut w = Win::open(cx, "k-phone", Choice::Night, true, vec![], vec![]);
+    go(&mut w, crate::orb::nav::Scope::Phone);
+    tab_to(&mut w, &format!("revoke-{}", d.devices[0].id));
+    key(&mut w, "enter");
+    key(&mut w, "enter");
+    assert_eq!(there(), 1, "it was removed, unasked");
+    wait(READ);
+    key(&mut w, "enter");
+    assert_eq!(there(), 0, "a calm Enter on \"Remove it?\" is dead");
+}
+
+/// Enter twice on "Delete" of a rule only asks.
+#[gpui::test]
+fn enter_twice_on_a_rules_delete_only_asks(cx: &mut TestAppContext) {
+    add_rule("Key rule");
+    let mut w = rules_page(cx, "Key rule");
+    tab_to(&mut w, "behavior-delete");
+    key(&mut w, "enter");
+    key(&mut w, "enter");
+    assert_eq!(rules_named("Key rule"), 1, "it was deleted, unasked");
+    wait(READ);
+    key(&mut w, "enter");
+    assert_eq!(rules_named("Key rule"), 0, "a calm Enter on \"Delete it?\" is dead");
 }

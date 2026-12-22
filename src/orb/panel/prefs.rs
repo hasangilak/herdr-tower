@@ -291,10 +291,10 @@ impl Panel {
         let how = self.choices("sure", &[("fewer", "Fairly sure"), ("balanced", "Sure"), ("careful", "Very sure")], preset.as_deref().and_then(|p| ["fewer", "balanced", "careful"].into_iter().find(|x| *x == p)).as_ref(), cx, |this, p, _, cx| this.set_scoring(p, cx));
         let mut list = vec![
             setting("What it tells you", tells_line(level.as_deref())).set(tell).under(self.said("tell")),
-            setting("Questions it answers for you", format!("{} What deploys, deletes or costs money always comes to you.", policy_line(&policy))).set(ask).under(self.said("policy")),
+            setting("Questions it answers for you", format!("{} What ships to production, deletes your data or costs money always comes to you.", policy_line(&policy))).set(ask).under(self.said("policy")),
             setting("How sure it has to be", sure_line(preset.as_deref()))
                 .more(format!(
-                    "Every question gets a risk and a confidence from 0 to 1. Low risk is answered for you from {:.2}, medium risk from {:.2}. High risk always comes to you, and so do deploys, pushes, merges, deletes, secrets, infrastructure and money. {}",
+                    "Every question gets a risk and a confidence from 0 to 1. Low risk is answered for you from {:.2}, medium risk from {:.2}. High risk always comes to you: what ships to production, deletes your data, touches secrets or infrastructure, or costs money. {}",
                     sure.low,
                     sure.medium,
                     if sure.learn { "Your answers move the confidence for that kind of question." } else { "Your answers don't change the confidence." }
