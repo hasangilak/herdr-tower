@@ -36,6 +36,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::questions::{FileKind, absolute, claude_folder_file, file_kind};
+use crate::search;
 use crate::shell::{self, CLOSE, OPEN, Simple, Step, close_of, is_name, written};
 
 /// The longest command, and the most code of its scripts, the reader is given.
@@ -94,7 +95,7 @@ pub struct Reading {
 pub fn read(command: &str, place: &Place) -> Reading {
     let home = place.home.trim_end_matches('/').to_string();
     let repo = repo_of(&place.dir, &home);
-    let mut w = Walk { home, repo, start: place.dir.clone(), functions: vec![], made: HashMap::new(), code: vec![], depth: 0, own: place.own.clone(), removes: vec![], makes_git: false, brings: false, looks: 0, given: vec![] };
+    let mut w = Walk { home, repo, start: place.dir.clone(), functions: vec![], made: HashMap::new(), code: vec![], depth: 0, own: place.own.clone(), removes: vec![], makes_git: false, brings: false, looks: 0, arrives: false, look: search::Budget::default(), given: vec![] };
     let mut at = Here { dirs: vec![place.dir.trim_end_matches('/').to_string()], vars: HashMap::new(), contained: false, cd_may_fail: false, moved: false, scope: vec![], until: vec![] };
     let mut doubt = if command.chars().count() > COMMAND_CHARS { Some("it is too long to read whole".into()) } else { w.script(command, &mut at).err() };
     // (A git work tree it makes, or what it moves or links there, may be in
@@ -113,7 +114,7 @@ pub fn read(command: &str, place: &Place) -> Reading {
 /// session made (`crate::calls::own`); nothing is judged here.
 pub fn creates(command: &str, place: &Place) -> Vec<String> {
     let home = place.home.trim_end_matches('/').to_string();
-    let mut w = Walk { home, repo: None, start: place.dir.clone(), functions: vec![], made: HashMap::new(), code: vec![], depth: 0, own: Own::default(), removes: vec![], makes_git: false, brings: false, looks: 0, given: vec![] };
+    let mut w = Walk { home, repo: None, start: place.dir.clone(), functions: vec![], made: HashMap::new(), code: vec![], depth: 0, own: Own::default(), removes: vec![], makes_git: false, brings: false, looks: 0, arrives: false, look: search::Budget::default(), given: vec![] };
     let mut at = Here { dirs: vec![place.dir.trim_end_matches('/').to_string()], vars: HashMap::new(), contained: false, cd_may_fail: false, moved: false, scope: vec![], until: vec![] };
     let Some(script) = shell::parse_first(command) else { return vec![] };
     w.given = gives_another(command);
@@ -153,7 +154,7 @@ pub fn without_own_removals(command: &str, place: &Place) -> Option<(String, Vec
     }
     let script = shell::parse_first(command)?;
     let home = place.home.trim_end_matches('/').to_string();
-    let mut w = Walk { home, repo: None, start: place.dir.clone(), functions: script.functions.clone(), made: HashMap::new(), code: vec![], depth: 0, own: place.own.clone(), removes: vec![], makes_git: false, brings: false, looks: 0, given: vec![] };
+    let mut w = Walk { home, repo: None, start: place.dir.clone(), functions: script.functions.clone(), made: HashMap::new(), code: vec![], depth: 0, own: place.own.clone(), removes: vec![], makes_git: false, brings: false, looks: 0, arrives: false, look: search::Budget::default(), given: vec![] };
     w.given = gives_another(command);
     let names = Names::of(&script, &w);
     let mut at = Here { dirs: vec![place.dir.trim_end_matches('/').to_string()], vars: HashMap::new(), contained: false, cd_may_fail: false, moved: false, scope: vec![], until: vec![] };
@@ -492,6 +493,11 @@ struct Walk {
     removes: Vec<String>,
     /// It makes a git work tree somewhere (`git worktree add`, `clone`, `init`).
     makes_git: bool,
+    /// Files come to where they weren't: moved, copied, linked, unpacked,
+    /// fetched, or of another commit. A search after that isn't told by the disk.
+    arrives: bool,
+    /// How much it may still look through for what its searches read.
+    look: search::Budget,
     /// It moves, links or unpacks things somewhere (`mv`, `ln`, `cp -R`,
     /// `tar`), or runs code of another language that may.
     brings: bool,
@@ -1000,6 +1006,9 @@ impl Walk {
         // (What it moves, links or unpacks somewhere isn't on the disk yet to be looked at.)
         let recursive = |a: &&str| matches!(*a, "--recursive" | "--archive" | "--no-dereference") || (a.starts_with('-') && !a.starts_with("--") && a.contains(['R', 'r', 'a', 'P']));
         self.brings |= matches!(prog, "mv" | "ln" | "link" | "tar" | "bsdtar" | "gtar" | "unzip" | "ditto" | "rsync" | "cpio" | "pax" | "7z" | "7za") || (prog == "cp" && strs.iter().any(recursive));
+        // (One file copied under a name it says: what it is, is known.)
+        self.arrives |= prog == "cp" && (strs.iter().any(recursive) || args.iter().any(|a| self.value(a, at).is_none_or(|v| secret_file(&v) || v.contains(['*', '?', '[', '{']))));
+        self.arrives |= matches!(prog, "mv" | "ln" | "link" | "tar" | "bsdtar" | "gtar" | "unzip" | "ditto" | "rsync" | "cpio" | "pax" | "7z" | "7za") || (matches!(prog, "curl" | "wget") && strs.iter().any(|a| a.starts_with("--output") || a.starts_with("--remote-name") || !a.starts_with("--") && a.starts_with('-') && a.contains(['o', 'O'])));
         if READERS.contains(&prog) {
             return self.plain(prog, &strs, args, s, at);
         }
@@ -1249,6 +1258,7 @@ impl Walk {
             "sort" if strs.iter().any(|a| a.starts_with("-o") || a.starts_with("--output")) => doubt("where its sort writes isn't plain"),
             "uniq" if strs.iter().filter(|a| !a.starts_with('-')).count() > 1 => doubt("where its uniq writes isn't plain"),
             "rg" if strs.iter().any(|a| a.starts_with("--pre")) => doubt("its search runs a program"),
+            "grep" | "egrep" | "fgrep" | "rg" => self.searches(prog, strs, args, at),
             "awk" | "gawk" if strs.iter().any(|a| a.contains("system(") || a.contains('|') && (a.contains("getline") || a.contains("| \"")) || a.contains("> \"") || a.contains(">\"") || a.contains("close(") || *a == "inplace") => {
                 doubt("its awk runs or writes something")
             }
@@ -1266,6 +1276,36 @@ impl Walk {
             "sort" if strs.iter().any(|a| a.starts_with("--compress-program")) => doubt("its sort runs a program"),
             "awk" | "gawk" if strs.iter().any(|a| a.starts_with("-f") || a.starts_with("--file")) => doubt("its awk script isn't shown"),
             _ => Ok(()),
+        }
+    }
+
+    /// A search through whole folders reads every file there, a key file too.
+    fn searches(&mut self, prog: &str, strs: &[&str], args: &[String], at: &Here) -> Judged {
+        let Some(s) = search::read(prog, strs).filter(|s| (s.unknown || s.shows()) && !at.contained) else { return Ok(()) };
+        if s.unknown {
+            return doubt("how it searches isn't plain");
+        }
+        let mut places = if s.here() { at.dirs.clone() } else { vec![] };
+        let mut all = !at.dirs.is_empty() || !s.places.is_empty();
+        for i in &s.places {
+            for v in self.values(&args[*i], at) {
+                // (Not known: how it begins is no place.)
+                let Some(paths) = search::braces(&v.text) else { return doubt("where it searches isn't known") };
+                for p in paths {
+                    let at_it = if v.known { self.places(&p, at) } else { vec![] };
+                    all &= !at_it.is_empty();
+                    places.extend(at_it);
+                }
+            }
+        }
+        if s.through && self.arrives {
+            return doubt("it searches among files that aren't there yet");
+        }
+        match s.reaches(places, &self.home, &mut self.look, secret_file) {
+            Ok(false) if all || !s.through => Ok(()),
+            Ok(false) => doubt("where it searches isn't known"),
+            Ok(true) => doubt("its search would show a secret or a key file"),
+            Err(why) => doubt(why),
         }
     }
 
@@ -1747,6 +1787,10 @@ impl Walk {
         }
         let Some(sub) = strs.get(k) else { return Ok(()) };
         self.makes_git |= matches!(*sub, "worktree" | "clone" | "init" | "submodule");
+        // (A new branch from where it is brings nothing.)
+        let said: Vec<&str> = strs[k + 1..].iter().copied().filter(|a| !matches!(*a, "-q" | "--quiet")).collect();
+        let branches = said.len() == 2 && matches!(said[0], "-b" | "-c");
+        self.arrives |= matches!(*sub, "clone" | "submodule") || matches!(*sub, "checkout" | "switch") && !branches || matches!(*sub, "worktree" | "stash") && strs.iter().any(|a| matches!(*a, "add" | "pop" | "apply" | "branch"));
         let at = &there;
         if matches!(*sub, "add" | "init" | "mv" | "apply" | "commit" | "fetch" | "branch" | "tag" | "stash" | "worktree" | "checkout" | "switch") && !self.at_home(at) {
             return doubt("it changes a repository that isn't its own");
@@ -2731,6 +2775,42 @@ mod tests {
             "echo 'open", "ls *(.N)", "cat <<E\nno end",
         ] {
             m.doubted(c);
+        }
+    }
+
+    /// A search through a folder prints a key file that is really there, though the command names none.
+    #[test]
+    fn a_search_through_a_folder_with_a_key_file_is_a_doubt() {
+        let m = Mac::new("search-keys");
+        for c in ["grep -rn cart .", "grep -rn cart", "rg --hidden cart", "rg -uu cart ."] {
+            m.clear(c);
+        }
+        m.file("home/work/shop/scripts/.env", "CART=1\n");
+        for c in [
+            "grep -rn cart .", "grep -rn cart", "cd scripts && grep -rn cart .", "ls; grep -rn cart . | head -5", "grep -rn cart s*", "D=scripts; grep -rn cart $D", "for d in notes.txt scripts; do grep -rn cart $d; done", "rg --hidden cart", "rg -uu cart .",
+            "grep -rn --exclude-dir='.*' cart .", "grep cart scripts",
+        ] {
+            assert!(m.doubted(c).contains("a secret or a key file"), "{c}");
+        }
+        // Where it searches isn't known, or how.
+        m.doubted("grep -rn cart $(cat notes.txt)");
+        m.doubted("grep --dir=recurse cart scripts");
+        // What the command itself brings there isn't there yet to be seen.
+        for c in ["tar xf cart.tar -C /tmp/cart && grep -rn cart /tmp/cart", "git switch cart-fix && grep -rn cart src", "git stash pop; grep -rn cart src", "cp -R /tmp/cart src; grep -rn cart src", "cp notes.txt $X; grep -rn cart src", "git switch -c cart-fix main; grep -rn cart src"] {
+            m.doubted(c);
+        }
+        for c in ["cp notes.txt /tmp/cart.txt; grep -rn cart notes.txt", "git switch -q -c cart-fix; grep -rn cart notes.txt"] {
+            m.clear(c);
+        }
+        // Where macOS asks the user first nothing is looked at, whatever is there.
+        std::fs::create_dir_all(m.root.join("home/Documents/cart")).unwrap();
+        std::os::unix::fs::symlink(m.root.join("home/Documents/cart"), m.root.join("home/work/shop/papers")).unwrap();
+        for c in ["grep -rn cart ~/Documents/cart", "grep -rn cart ~", "grep -rn cart papers", "grep -n cart ~/Documents/cart/*", "grep -rn cart /Volumes/disk", "rg cart ~/Library", "cd ~/Documents && rg cart", "grep -n cart ~/Documents/cart"] {
+            assert!(m.doubted(c).contains("macOS may ask"), "{c}: {}", m.doubted(c));
+        }
+        // It doesn't get there, or prints none of it.
+        for c in ["F=$(grep -rl cart scripts | head -1); grep -n cart $F", "grep -n cart ~/Documents/cart/notes.txt", "rg cart", "rg cart scripts", "grep -rln cart .", "grep -rn --include='*.ts' cart .", "grep -rn cart notes.txt package.json", "grep -n cart notes.txt", "ls | grep cart"] {
+            m.clear(c);
         }
     }
 

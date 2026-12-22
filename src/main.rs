@@ -76,6 +76,7 @@ mod questions;
 mod reviews;
 mod running;
 mod screenshots;
+mod search;
 mod selftest;
 mod setups;
 mod shell;
