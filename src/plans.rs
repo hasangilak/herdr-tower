@@ -2547,6 +2547,8 @@ pub struct Args {
     pub launched: Option<String>,
     /// `answer`: who answers (`tower`: the brain; else the user).
     pub by: Option<String>,
+    /// `answer`, for a tower or a session: the user's words it goes by, when the question is on their card.
+    pub user_said: String,
     /// `check`, `assume`: the evidence of its result.
     pub evidence: Option<String>,
     /// `finding`: what it is about; its stage, assumption and session.
@@ -2595,6 +2597,7 @@ pub fn parse_args(raw: &[String]) -> Result<Args> {
             "--as" => a.who = Some(Who::parse(&value("--as")?)?),
             "--launched" => a.launched = Some(value("--launched")?),
             "--by" => a.by = Some(value("--by")?),
+            "--user-said" => a.user_said = value("--user-said")?,
             "--evidence" => a.evidence = Some(value("--evidence")?),
             "--kind" => a.kind = Some(value("--kind")?),
             "--stage" => a.stage = Some(value("--stage")?),
@@ -2626,7 +2629,7 @@ pub fn parse_args(raw: &[String]) -> Result<Args> {
         "prs" if a.id.is_none() || a.json_file.is_none() => bail!("tower plan prs <id> --json-file <the predicted PRs: {{\"prs\":[{{\"repo\",\"base\",\"title\",\"changes\",\"files\",\"migration\",\"breaking\",\"escalate\",\"after\"}}]}}>"),
         "published" if a.id.is_none() || a.url.is_none() => bail!("tower plan published <id> --url <the artifact's link>"),
         "stages" if a.id.is_none() || a.json_file.is_none() => bail!("tower plan stages <id> --json-file <the plan's stages, assumptions and questions>"),
-        "answer" if a.id.is_none() || a.words.split_whitespace().count() < 2 => bail!("tower plan answer <id> <question> \"<the answer>\" [--by tower|you]"),
+        "answer" if a.id.is_none() || a.words.split_whitespace().count() < 2 => bail!("tower plan answer <id> <question> \"<the answer>\" [--by tower|you] [--user-said \"<their words>\"]"),
         "ask" if a.id.is_none() || a.words.split_whitespace().count() != 1 => bail!("tower plan ask <id> <question>: it goes to the user's queue"),
         "remap" if a.id.is_none() || a.words.split_whitespace().count() != 2 || a.words.split_whitespace().next().is_none_or(|n| n.trim_start_matches('#').parse::<u32>().is_err()) => {
             bail!("tower plan remap <id> <n> <pr>: the plan's predicted PR n (1, 2, …) is that real PR (owner/repo#12 or its link)")
@@ -2687,7 +2690,7 @@ fn finding_ids(a: &Args) -> Vec<String> {
 fn body_of(a: &Args) -> Option<Value> {
     let w: Vec<&str> = a.words.split_whitespace().collect();
     match a.action.as_str() {
-        "answer" => Some(json!({ "question": w.first().copied().unwrap_or(""), "answer": w.get(1..).map(|r| r.join(" ")).unwrap_or_default(), "by": a.by.clone().unwrap_or_default() })),
+        "answer" => Some(json!({ "question": w.first().copied().unwrap_or(""), "answer": w.get(1..).map(|r| r.join(" ")).unwrap_or_default(), "by": a.by.clone().unwrap_or_default(), "from": crate::peers::caller(), "said": a.user_said })),
         "ask" => Some(json!({ "question": w.first().copied().unwrap_or("") })),
         "remap" => Some(json!({ "n": w.first().and_then(|n| n.trim_start_matches('#').parse::<u32>().ok()), "pr": w.get(1).copied().unwrap_or("") })),
         "check" => Some(json!({ "stage": w.first(), "check": w.get(1), "status": w.get(2), "evidence": a.evidence.clone().unwrap_or_default() })),

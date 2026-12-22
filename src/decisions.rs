@@ -2781,7 +2781,8 @@ impl Book {
         if d.state != State::Open {
             return no("the user's answer to it is on its way".into());
         }
-        if d.hold.as_ref().is_some_and(|h| h.by != "tower") {
+        // (The main tower's hold on the user's words is by "tower" as well: the tower's own are known by why.)
+        if d.hold.as_ref().is_some_and(|h| h.by != "tower" || ![MERGE_RAISE_WAITS, REVIEW_WAITS].contains(&h.reason.as_str())) {
             return no("the user put it on hold, so it stays there for them".into());
         }
         if why.is_empty() {
@@ -5103,6 +5104,20 @@ mod tests {
         b.note_raiser(&held, "tower-shop", false);
         b.hold(&held, "after the fair", "mac", 23).unwrap();
         assert!(no(&mut b, &held, "tower-shop", "it is moot").contains("on hold"));
+        // Told to the main tower, which held it: its name is the one the tower's own holds have.
+        let main = b.raise(raise("Which paper?"), 23).id;
+        b.note_raiser(&main, "tower", false);
+        b.hold(&main, "after the fair", "tower", 24).unwrap();
+        assert!(no(&mut b, &main, "tower", "it is moot").contains("on hold"));
+        // The tower's own wait for a merge card is none of theirs: taken back, and the PR's card comes all the same.
+        let merge = Raise { why: "merge".into(), text: "Merge PR #7 of o/app into dev?".into(), ..raise("") };
+        let m = b.raise(merge, 25).id;
+        b.note_raiser(&m, "tower-shop", false);
+        assert!(b.find(&m).unwrap().hold.is_some());
+        b.take_back(&m, "tower-shop", "it raised a merge itself", 26).unwrap();
+        b.sync_merges(&[pr(7, "dev", "t1", "Shop", "passing")], 27);
+        let card = b.open.iter().find(|d| d.kind == Kind::Merge).expect("the PR's merge card").id.clone();
+        assert!(no(&mut b, &card, "tower-shop", "it is moot").contains("merge card"));
         let going = b.raise(raise("Which size?"), 24).id;
         b.note_raiser(&going, "tower-shop", false);
         b.open.iter_mut().find(|d| d.id == going).unwrap().state = State::Answering;

@@ -1310,6 +1310,13 @@ impl Decisions {
         (raised.id, told)
     }
 
+    /// The open card of a plan's question (no plan named: of any).
+    pub fn plan_card(&self, plan: &str, question: &str) -> Option<String> {
+        let (plan, question) = (plan.trim(), question.trim());
+        let names = |d: &&Decision| decisions::plan_of_key(&d.key).is_some_and(|(p, q)| (plan.is_empty() || p == plan) && q.eq_ignore_ascii_case(question));
+        lock(&self.book).open.iter().find(names).map(|d| d.id.clone())
+    }
+
     /// A plan question's card is over: answered elsewhere (the brain, the
     /// CLI), with `with`. Nothing when it isn't open.
     pub fn plan_answered(&self, plan: &str, question: &str, with: &str) -> Option<Decision> {

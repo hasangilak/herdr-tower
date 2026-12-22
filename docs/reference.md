@@ -1301,7 +1301,7 @@ From a shell (or a Raycast/skhd hotkey outside Herdr):
 
 ```sh
 tower talk | tower hush | tower mode handsfree
-tower ask "what's waiting for me?"   # typed instead of spoken
+tower ask "what's waiting for me?"   # typed instead of spoken (run by a session: its own message)
 tower ask --space sandbox "what's left here?"   # ... asked of that space's own tower (the main one when it has none)
 tower say "hello"                    # speak anything
 tower agents                         # every agent on every machine, with its account (JSON when piped)
