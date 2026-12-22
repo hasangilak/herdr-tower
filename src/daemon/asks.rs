@@ -2929,7 +2929,7 @@ pub fn merge_wait(set: &QuestionSet, repo: &str, number: u64) -> bool {
     }
     let request = format!("{} {}", set.title, set.tabs.iter().map(|t| t.question.as_str()).collect::<Vec<_>>().join(" "));
     let message = if set.message.is_empty() { &set.detail } else { &set.message };
-    crate::decisions::merge_ask(&questions::request_of(&set.reason, &request), message, repo, number)
+    crate::decisions::merge_ask(&questions::request_of(&set.reason, &request, message, set.tabs.len()), message, repo, number)
 }
 
 pub fn names_pr(text: &str, repo: &str, number: u64) -> bool {
@@ -4867,6 +4867,72 @@ mod tests {
         d.sync_prs(&[pr(Some("reviewing"))]);
         read(&a, "Merge PR #12 into main?");
         assert_eq!((d.list(None, false)["count"].as_u64(), user.lock().unwrap().len()), (Some(0), 0), "its review runs: held, and unsaid");
+    }
+
+    fn shop_pr(n: u64, base: &str, status: Option<&str>) -> crate::prs::Pr {
+        crate::prs::Pr {
+            repo: "acme/shop".into(),
+            number: n,
+            base: base.into(),
+            state: "open".into(),
+            mergeable: "mergeable".into(),
+            session: "tw-x1".into(),
+            space: Some("Shop".into()),
+            waiting: true,
+            found_ms: 1_000,
+            review: status.map(|s| crate::reviews::Brief { status: s.into(), ..Default::default() }),
+            ..Default::default()
+        }
+    }
+
+    fn brain_reads(a: &Asks, message: &str, words: &[&str]) -> String {
+        let mut q = questions::turn_question("tw-x1", "web", message, "").unwrap_or_else(|| panic!("no question in it: {message}"));
+        q.at_ms = crate::history::now_ms();
+        q.space = Some("Shop".into());
+        let q = a.asked_after(q, false);
+        assert_eq!(a.get(&q.id).map(|s| s.state.decision), Some(Decision::Deciding), "{message}");
+        let v: Vec<Value> = words.iter().map(|w| json!({ "question": w, "options": [{ "label": "Yes", "why": "it is ready", "choice": { "other": "Yes." } }] })).collect();
+        a.recommend(&q.id, &json!(v), Some("escalate"), "", false).unwrap();
+        q.id
+    }
+
+    const ONE_PR: &str = "PR #12 has the price list: https://github.com/acme/shop/pull/12\n\nYou don't need to read all of it, just approve it.";
+    const TWO_PRS: &str = "You don't need to merge #12, but #13 waits for your yes.";
+
+    /// What the brain finds in such a turn beside the merge is never lost in
+    /// the merge card: not one of two questions, not a choice, not another
+    /// PR's merge. It has a card of its own, also while the PR's review runs.
+    /// (Most are worded as Opus 5.5 worded them with the brain's own rules.)
+    #[test]
+    fn what_may_wait_beside_a_merge_is_never_lost_in_its_card() {
+        for (m, words) in [
+            (ONE_PR, vec!["Merge PR #12 into main?", "Approve the price list?"]),
+            (ONE_PR, vec!["Merge PR #12 with the price list? You do not need to review its tests.", "Approve the new shop name?"]),
+            (ONE_PR, vec!["You do not need to test #12, but should it be merged now?", "Can the old prices be removed?"]),
+            (ONE_PR, vec!["Approve the price list?", "Merge PR #12 into main?"]),
+            (ONE_PR, vec!["Merge PR #12 or close it?"]),
+            (ONE_PR, vec!["No need to read all of PR #12 (the price list). Merge it or close it?"]),
+            (ONE_PR, vec!["Merge PR #12 now or after the nightly?"]),
+            (ONE_PR, vec!["Merge PR #12 into dev or into main?"]),
+            (TWO_PRS, vec!["Merge it now?"]),
+            (TWO_PRS, vec!["You need to do nothing for #12. Merge #13 now?"]),
+            (TWO_PRS, vec!["#12 needs nothing from you. Should #13 be merged now?"]),
+        ] {
+            for review in [None, Some("reviewing")] {
+                let (a, d, user) = deciding(|| crate::tell::Level::Decisions);
+                d.sync_prs(&[shop_pr(12, "main", review)]);
+                let id = brain_reads(&a, m, &words);
+                let shown = d.list(None, false)["count"].as_u64();
+                assert_eq!((a.get(&id).is_some(), shown, user.lock().unwrap().len()), (true, Some(if review.is_some() { 1 } else { 2 }), 1), "{review:?} {words:?}");
+            }
+        }
+        // Only the merge, though the PR is named in the message alone: in its card.
+        for words in ["Merge PR #12 into main?", "Merge it now?"] {
+            let (a, d, user) = deciding(|| crate::tell::Level::Decisions);
+            d.sync_prs(&[shop_pr(12, "main", None)]);
+            let id = brain_reads(&a, ONE_PR, &[words]);
+            assert_eq!((a.get(&id).is_none(), open_decisions(&a), user.lock().unwrap().len()), (true, 1, 0), "{words}");
+        }
     }
 
     /// A question at the end of a turn that waited on the brain when the

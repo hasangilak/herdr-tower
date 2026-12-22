@@ -1903,7 +1903,7 @@ impl Book {
         prs.iter()
             .filter(|p| {
                 let (repo, n, space) = of(p);
-                space_part(space) == space_part(d.space.as_deref()) && merge_ask(&crate::questions::request_of(&d.why, &d.title), d.read(), repo, n)
+                space_part(space) == space_part(d.space.as_deref()) && merge_ask(&crate::questions::request_of(&d.why, &d.title, d.read(), d.tabs), d.read(), repo, n)
             })
             .collect()
     }

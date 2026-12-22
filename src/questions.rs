@@ -2032,8 +2032,26 @@ pub const DOES_WAIT: &str = "it waits for you to do this: as the tower reads it"
 
 /// What a wait asks, for `decisions::merge_ask`: the brain puts a request as a
 /// question ("Merge PR #12 into dev?"), which says the same without its mark.
-pub fn request_of(reason: &str, asked: &str) -> String {
-    if reason == DOES_WAIT { asked.replace(['?', '？', '؟'], "") } else { asked.to_string() }
+/// Only when that is all it asks: not one of several `questions`, not a choice
+/// ("Merge #12 or close it?"), and about one PR: with two named, one may be the
+/// one it says not to merge ("Nothing to do for #12. Merge #13?", or "Merge
+/// it?" for a `message` that names both). Such a one stays a question, with a
+/// card of its own.
+pub fn request_of(reason: &str, asked: &str, message: &str, questions: usize) -> String {
+    let named = |t: &str| {
+        let mut n = crate::decisions::pr_numbers(t);
+        n.extend(crate::prs::links(t).into_iter().map(|(_, n)| n));
+        n.sort_unstable();
+        n.dedup();
+        n.len()
+    };
+    let l = asked.to_lowercase();
+    let choice = l.split(|c: char| !c.is_alphanumeric()).any(|w| matches!(w, "or" | "oder"));
+    let prs = Some(named(asked)).filter(|n| *n > 0).unwrap_or_else(|| named(message));
+    if reason != DOES_WAIT || questions > 1 || choice || prs > 1 {
+        return asked.to_string();
+    }
+    asked.replace(['?', '？', '؟'], "")
 }
 
 /// A set for a turn that may wait for the user (`may_wait`: `request`). The
