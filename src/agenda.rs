@@ -3689,6 +3689,11 @@ mod tests {
         // (In the space their sessions are in: `here` puts them there.)
         assert!(notes.len() == 1 && notes[0].space.as_deref() == Some("B2C"), "{notes:?}");
         assert!(l.news(at + GRACE_CLAIM_MS + 2_000).is_empty(), "once");
+        // What the user typed there and it couldn't do: they read that in its window.
+        let second = l.typed(&Typed { session: "t1".into(), name: "harbour tower".into(), created_ms: Some(1), space: Some("Harbour".into()), words: "and order two new oars".into(), at_ms: at + 1_000 }, at + 1_000);
+        l.apply(&second.task, TaskEv::Fail { why: "it says it couldn't: the shop is closed".into() }, at + 2_000).unwrap();
+        assert!(l.failures(true, at + 3_000).iter().all(|f| !matches!(f, FailedTask::Retry { task, .. } if *task == second.task)));
+        assert!(l.news(at + GRACE_TROUBLE_MS + GRACE_CLAIM_MS).iter().all(|n| !n.msg.contains(&second.task)), "{:?}", l.news(at));
         // All settled: the user was there for their own part; no note says it is all done.
         for id in [&boats, &tides] {
             l.apply(id, TaskEv::Verify { how: "checked by hand".into() }, at + 400_000).unwrap();

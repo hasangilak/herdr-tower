@@ -54,9 +54,10 @@ pub fn radar_note() -> Option<String> {
 /// (`questions::users_words`), and the tower typed them in: like what they
 /// type in its terminal, their request there (an agenda of origin
 /// `terminal`, and in the record), unless it only answers ("yes", "2").
-pub fn answered_on_card(session: &str, words: &str) {
+/// `at_ms`: as they went in, before the turn they begin.
+pub fn answered_on_card(session: &str, words: &str, at_ms: u64) {
     let Some(words) = crate::introduce::users_task(words) else { return };
-    let (session, at_ms) = (session.to_string(), now_ms());
+    let session = session.to_string();
     std::thread::spawn(move || {
         let Some(agendas) = RUNNING.get() else { return };
         let t = crate::hc::get(&session);

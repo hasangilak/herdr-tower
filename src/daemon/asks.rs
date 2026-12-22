@@ -37,8 +37,8 @@ type Record = Arc<dyn Fn(crate::history::Entry) + Send + Sync>;
 /// Types an answer into a session (its address, the text): `type_into`.
 type Types = Arc<dyn Fn(&str, &str) -> Result<()> + Send + Sync>;
 /// The user's own words in an answer became a request in a session (its
-/// address, the words): `agendas::answered_on_card`.
-type Requested = Arc<dyn Fn(&str, &str) + Send + Sync>;
+/// address, the words, when they went in): `agendas::answered_on_card`.
+type Requested = Arc<dyn Fn(&str, &str, u64) + Send + Sync>;
 /// Whether what the user typed in a session (its name, their words) answers
 /// what the reply the tower holds for it answers (that reply): then the
 /// reply is moot (`covered::answers_held`; tests give their own).
@@ -1217,13 +1217,14 @@ impl Asks {
                 self.inner.lock().unwrap_or_else(|e| e.into_inner()).went_on.remove(address);
             }
             if let Some(r) = self.due_reply(address, status, turn_of(t), hc::created_ms(t), t["status_ms"].as_u64(), crate::history::now_ms()) {
+                let at_ms = crate::history::now_ms();
                 match (self.types)(address, &r.words()) {
                     Ok(()) => {
                         eprintln!("[questions] {address}: the waiting reply to {} went in", r.set);
                         self.inner.lock().unwrap_or_else(|e| e.into_inner()).replied(&r.set);
                         // The session works on it from now on.
                         if let Some(words) = &r.request {
-                            (self.requested)(address, words);
+                            (self.requested)(address, words, at_ms);
                         }
                     }
                     Err(e) => {
@@ -3057,10 +3058,12 @@ impl Asks {
             let r = Reply { request, ..Reply::to(set, &text, t.as_ref(), &status, by_user, crate::history::now_ms()) };
             self.inner.lock().unwrap_or_else(|e| e.into_inner()).replies.insert(set.session.clone(), r);
         } else {
+            // (Its turn begins while that is typed: when it went in is before.)
+            let at_ms = crate::history::now_ms();
             (self.types)(&set.session, &text)?;
             self.inner.lock().unwrap_or_else(|e| e.into_inner()).replied(&set.id);
             if let Some(words) = &request {
-                (self.requested)(&set.session, words);
+                (self.requested)(&set.session, words, at_ms);
             }
         }
         // The user's answer: a card a brain raised about this session that it settles closes with
@@ -5736,14 +5739,22 @@ pub(super) mod tests {
             let (mut a, _) = asks();
             let seen = Arc::new(Mutex::new(Vec::<String>::new()));
             let (t, r) = (seen.clone(), seen.clone());
+            // (Typing takes a while, and the session begins on it before that is over.)
+            let begun = Arc::new(AtomicU64::new(0));
+            let b = begun.clone();
             a.types = Arc::new(move |to: &str, text: &str| {
                 if fails {
                     bail!("the terminal is closed");
                 }
+                b.store(crate::history::now_ms(), Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(20));
                 t.lock().unwrap().push(format!("{to} got: {text}"));
                 Ok(())
             });
-            a.requested = Arc::new(move |to: &str, words: &str| r.lock().unwrap().push(format!("{to} works on: {words}")));
+            a.requested = Arc::new(move |to: &str, words: &str, at_ms: u64| {
+                let late = at_ms.saturating_sub(begun.load(Ordering::SeqCst));
+                r.lock().unwrap().push(if late > 0 { format!("{late} ms after its turn began") } else { format!("{to} works on: {words}") });
+            });
             (a, seen)
         };
         let words = "Paint the boat shed green.";
