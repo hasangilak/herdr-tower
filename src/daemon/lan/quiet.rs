@@ -1026,18 +1026,23 @@ mod tests {
     impl Events {
         /// The next event called `name` (others before it are passed over): its data.
         fn next(&mut self, name: &str) -> Value {
+            self.next_of(&[name]).1
+        }
+
+        /// The next event called one of `names`, and which it is: for events that come in either order.
+        fn next_of(&mut self, names: &[&str]) -> (String, Value) {
             loop {
                 while let Some(end) = self.buf.windows(2).position(|w| w == b"\n\n") {
                     let block: Vec<u8> = self.buf.drain(..end + 2).collect();
                     let block = String::from_utf8_lossy(&block).into_owned();
                     let line = |k: &str| block.lines().find_map(|l| l.strip_prefix(k).map(String::from));
-                    if line("event: ").as_deref() == Some(name) {
-                        return serde_json::from_str(&line("data: ").unwrap_or_default()).unwrap_or(Value::Null);
+                    if let Some(name) = line("event: ").filter(|n| names.contains(&n.as_str())) {
+                        return (name, serde_json::from_str(&line("data: ").unwrap_or_default()).unwrap_or(Value::Null));
                     }
                 }
                 let mut b = [0u8; 8192];
-                let n = self.s.read(&mut b).unwrap_or_else(|e| panic!("no {name:?} event came: {e}"));
-                assert!(n > 0, "the stream ended before a {name:?} event");
+                let n = self.s.read(&mut b).unwrap_or_else(|e| panic!("no {names:?} event came: {e}"));
+                assert!(n > 0, "the stream ended before a {names:?} event");
                 self.buf.extend_from_slice(&b[..n]);
             }
         }
@@ -1766,12 +1771,16 @@ mod tests {
             "{step}"
         );
         r.go.send(()).unwrap();
-        let end = loop {
-            let e = ev.next("action");
-            if e["state"] != "running" {
-                break e;
+        // Its end, and the space among the missions: the stream sends each when it sees it, in either order.
+        let (mut end, mut listed) = (Value::Null, false);
+        while end.is_null() || !listed {
+            let (name, e) = ev.next_of(&["action", "missions"]);
+            if name == "missions" {
+                listed |= e["spaces"].as_array().unwrap().iter().any(|s| s["name"] == "Login fix");
+            } else if e["state"] != "running" {
+                end = e;
             }
-        };
+        }
         assert_eq!(
             (
                 end["state"].as_str(),
@@ -1783,7 +1792,6 @@ mod tests {
             "{end}"
         );
         assert_eq!(r.finished(&id), end, "the same by its id");
-        assert!(ev.next("missions")["spaces"].as_array().unwrap().iter().any(|s| s["name"] == "Login fix"), "and the space is a mission");
         // No session opens: the launch failed, and its receipt says why for each.
         r.tower.fails.store(true, Ordering::SeqCst);
         let (_, v) = r.post("/v1/launch", r#"{"goal":"Ship checkout v2"}"#);
