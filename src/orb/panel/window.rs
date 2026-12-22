@@ -1222,9 +1222,11 @@ impl Panel {
             sub.push(format!("{} quiet", missions.quiet.len()));
         }
         sub.push("the main tower".into());
+        sub.extend(self.waits_words(cx));
         let head = whead(
             "All spaces",
-            vec![div().child(sub.join(" · ")).into_any_element()],
+            // (One line, always: what comes and goes on it moves no card.)
+            vec![div().truncate().child(sub.join(" · ")).into_any_element()],
             Some(mbtn("new-space", "+ New space", true, None).on_click(cx.listener(|this, _, _, cx| this.nav_to(Scope::New, cx))).into_any_element()),
         );
         let queue = model::main_queue(all, &missions.muted());

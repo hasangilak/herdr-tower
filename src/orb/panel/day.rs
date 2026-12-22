@@ -28,6 +28,7 @@ pub(super) struct DayUi {
     pub scroll: gpui::ScrollHandle,
     /// The space showing in the full window, and how far its view is scrolled.
     space: (String, gpui::ScrollHandle),
+    pub answers: gpui::ScrollAnchor,
     pub moving: gpui::ScrollAnchor,
     pub finished: gpui::ScrollAnchor,
 }
@@ -35,7 +36,8 @@ pub(super) struct DayUi {
 impl Default for DayUi {
     fn default() -> Self {
         let scroll = gpui::ScrollHandle::new();
-        Self { moving: gpui::ScrollAnchor::for_handle(scroll.clone()), finished: gpui::ScrollAnchor::for_handle(scroll.clone()), scroll, space: Default::default() }
+        let anchor = || gpui::ScrollAnchor::for_handle(scroll.clone());
+        Self { answers: anchor(), moving: anchor(), finished: anchor(), scroll, space: Default::default() }
     }
 }
 
@@ -250,7 +252,7 @@ impl Panel {
         finished(&self.entries, &self.tower.read(cx).prs, history::now_ms())
     }
 
-    /// "3 moving · 5 finished": what else goes on, each a way to it.
+    /// "3 moving · 1 answer waits · 5 finished": what else goes on, each a way to it.
     pub(super) fn glance(&mut self, missions: &Missions, cx: &mut Context<Self>) -> AnyElement {
         let moving = missions.working();
         let done: usize = self.finished_now(cx).iter().map(Finished::count).sum();
@@ -268,6 +270,12 @@ impl Panel {
         // What can't go on by itself is said before what got finished, in amber.
         if let Some(text) = still_words(missions) {
             row = row.child("·").child(div().flex_none().text_color(rgb(AMBER)).child(text));
+        }
+        if let Some(text) = self.waits_words(cx) {
+            row = row.child("·").child(word("to-answers", text).debug_selector(|| "to-answers".into()).on_click(cx.listener(|this, _, window, cx| {
+                this.day.answers.scroll_to(window, cx);
+                cx.notify();
+            })));
         }
         if done > 0 {
             row = row.child("·").child(word("to-finished", format!("{done} finished")).on_click(cx.listener(|this, _, window, cx| {

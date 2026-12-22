@@ -981,6 +981,10 @@ impl Panel {
         if matches!(phase, "off" | "starting" | "listening" | "armed" | "idle") && !glance.is_empty() {
             glance.remove(0);
         }
+        if let Some(waits) = self.waits_words(cx) {
+            glance.insert(0, waits);
+        }
+        let t = self.tower.read(cx);
         let (alive, muted, open) = (t.alive, t.muted(), t.full.is_some() && !t.full_hidden);
         v_flex()
             .px(px(20.0))
@@ -1193,8 +1197,9 @@ impl Panel {
                     .into_any_element(),
             );
         }
-        // Answers on their way into a session.
-        for d in queue.iter().filter(|d| d.state == Stage::Answering) {
+        // Answers on their way into a session. (One that waits for a turn to end has its own line: `answers_waiting`.)
+        let waiting = model::waiting_answers(self.tower.read(cx).state.as_ref().unwrap_or(&serde_json::Value::Null), None);
+        for d in queue.iter().filter(|d| d.state == Stage::Answering && !waiting.iter().any(|w| w.target() == d.id)) {
             items.push(self.sending_card(d, cx));
         }
         if place {
@@ -1250,7 +1255,7 @@ impl Panel {
                         .hover(|s| s.bg(rgba(CARD)))
                         .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).map(look::lines(2)).child(r.title.clone()))
                         .child(div().text_size(px(13.0)).text_color(g.muted).child(sub.join(" · ")))
-                        .on_click(cx.listener(move |this, _, _, cx| this.pick(&id, cx)))
+                        .on_press(cx.listener(move |this, _, _, cx| this.pick(&id, cx)))
                         .into_any_element(),
                 );
             }
@@ -1566,7 +1571,7 @@ impl Panel {
                 None => self.plain_card(d, tag, now, cx),
             }
         };
-        let back = Panel::back_line(d);
+        let back = Panel::back_line(d, true);
         let strip = self.hold_strip(d, cx);
         // Its links (an Artifact a session made), each opened in its account's browser.
         let words = [d.title.as_str(), d.detail.as_str(), d.why.as_str()].join("\n");
@@ -1765,7 +1770,9 @@ impl Panel {
         } else {
             format!("Typing it into {place}…")
         };
+        let id = format!("sending-{}", d.id);
         card_box(false)
+            .debug_selector(move || id)
             .child(meta_row(None, &d.space, &d.badge(), "answering".into()))
             .child(card_title(&title))
             .child(cstat_busy(line))

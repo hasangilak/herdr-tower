@@ -497,7 +497,12 @@ impl Panel {
         let counts = counts.and_then(|()| if self.stale() && takes != Takes::Beside { Err(Some(No::Changed)) } else { Ok(()) });
         match counts {
             Err(Some(no)) => self.not_sent(id, no, cx),
-            Ok(()) => self.still.0.borrow_mut().said = None,
+            Ok(()) => {
+                self.still.0.borrow_mut().said = None;
+                if takes != Takes::Beside {
+                    self.tower.update(cx, |t, _| t.deck.stays());
+                }
+            }
             Err(None) => {}
         }
         counts.is_ok()

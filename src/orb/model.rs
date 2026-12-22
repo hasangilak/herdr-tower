@@ -1849,6 +1849,9 @@ impl Receipt {
 /// showing. Kept with the tower's state, so every view has the same.
 #[derive(Debug, Default)]
 pub struct Deck {
+    /// Taken back, and not in the queue yet: it opens once it is (`opens`). With when the tower
+    /// said yes (`u64::MAX`: not yet).
+    coming: Option<(String, u64)>,
     /// The decision picked to be the open card.
     pub focus: Option<String>,
     /// The request (its time) whose reply the user closed.
@@ -1874,6 +1877,8 @@ pub struct Deck {
 
 /// How long an answer given here waits for an Undo before it goes.
 pub const TAKE_BACK_MS: u64 = 4000;
+/// How long a card taken back may take to be in the queue again and still open by itself.
+const COMING_MS: u64 = 5000;
 
 /// What an answer sends to the daemon once it goes.
 #[derive(Debug, Clone, PartialEq)]
@@ -1959,7 +1964,7 @@ impl Deck {
 
     /// The queue was left (closed, another view): the next look starts at its first card.
     pub fn look_away(&mut self) {
-        (self.showing, self.focus) = (None, None);
+        (self.showing, self.focus, self.coming) = (None, None, None);
     }
 
     /// An answer was given to `id` here: it goes after `TAKE_BACK_MS`
@@ -2042,7 +2047,37 @@ impl Deck {
 
     /// Picks a card: it is the open one while it is the user's.
     pub fn pick(&mut self, id: &str) {
-        self.focus = Some(id.to_string());
+        (self.focus, self.coming) = (Some(id.to_string()), None);
+    }
+
+    /// Undo was pressed: that card opens as soon as it is the user's again. (Not much later than the
+    /// tower's yes, and not once they are at another: it would take the place of the card they read.)
+    pub fn opens(&mut self, id: &str) {
+        self.coming = Some((id.to_string(), u64::MAX));
+    }
+
+    /// The tower said yes: whether the card still opens by itself.
+    pub fn taken_back(&mut self, id: &str, now_ms: u64) -> bool {
+        if self.focus.as_deref() == Some(id) {
+            return true;
+        }
+        let opens = self.coming.as_ref().is_some_and(|(c, _)| c == id);
+        if opens {
+            (self.focus, self.coming) = (Some(id.to_string()), Some((id.to_string(), now_ms)));
+        }
+        opens
+    }
+
+    /// The tower said no: `id` doesn't come.
+    pub fn not_back(&mut self, id: &str) {
+        self.coming.take_if(|(c, _)| c == id);
+    }
+
+    /// The user is at the card in front (writes on it, pressed something on it): nothing takes its place.
+    pub fn stays(&mut self) {
+        if let Some((id, _)) = self.coming.take() && self.focus.as_ref() == Some(&id) {
+            self.focus = None;
+        }
     }
 
     /// The user answered `id` here; `text` is what its receipt will say.
@@ -2061,6 +2096,7 @@ impl Deck {
         if self.focus.as_deref() == Some(id) {
             self.focus = None;
         }
+        self.coming = None;
     }
 
     /// The user took a receipt's offer: it says so for a moment, and offers nothing more.
@@ -2106,6 +2142,10 @@ impl Deck {
         }
         if self.focus.as_ref().is_some_and(|f| !all.iter().any(|d| d.yours() && &d.id == f)) {
             self.focus = None;
+        }
+        self.coming = self.coming.take().filter(|(_, at)| now_ms.saturating_sub(*at) < COMING_MS);
+        if self.coming.as_ref().is_some_and(|(c, _)| all.iter().any(|d| d.yours() && &d.id == c)) {
+            self.focus = self.coming.take().map(|(c, _)| c);
         }
         self.trouble.retain(|id, _| live.contains(id));
         self.going = all.iter().filter(|d| d.state == Stage::Answering).map(|d| d.id.clone()).collect();
@@ -2720,6 +2760,49 @@ mod tests {
         assert_eq!(deck.at(&[d("d1"), d("d2")]).as_deref(), Some("d2"));
         deck.look_away();
         assert_eq!(deck.at(&[d("d1"), d("d2")]), None);
+        // Taken back, and in the queue only a moment later: it opens then, unless another was picked meanwhile.
+        for other in [false, true] {
+            deck.opens("d3");
+            assert!(deck.taken_back("d3", 0));
+            deck.sync(&[d("d1"), d("d2")], 0);
+            assert_eq!(deck.at(&[d("d1"), d("d2")]), None);
+            if other {
+                deck.pick("d2");
+            }
+            let all = [d("d1"), d("d2"), d("d3")];
+            deck.sync(&all, 0);
+            assert_eq!(deck.at(&all).as_deref(), Some(if other { "d2" } else { "d3" }));
+        }
+        // Not long after, and not once another card was answered meanwhile (in either look).
+        for (what, at) in [("late", COMING_MS), ("answered", 10), ("left", 10), ("written on", 10)] {
+            deck.look_away();
+            deck.opens("d3");
+            assert!(deck.taken_back("d3", 0));
+            deck.sync(&[d("d1"), d("d2")], 0);
+            match what {
+                "answered" => deck.answered("d1", "Answered: Yes".into()),
+                "left" => deck.look_away(),
+                "written on" => deck.stays(),
+                _ => {}
+            }
+            let all = [d("d2"), d("d3")];
+            deck.sync(&all, at);
+            assert_eq!(deck.at(&all), None, "{what}: it took the place of the card in front");
+        }
+        // The tower's no is about that one only.
+        deck.opens("d1");
+        deck.opens("d3");
+        deck.not_back("d1");
+        assert!(deck.taken_back("d3", 0));
+        // Another was picked before the tower's yes, however long that took: the yes changes nothing.
+        deck.look_away();
+        deck.opens("d3");
+        deck.sync(&[d("d1"), d("d2")], 60_000);
+        deck.pick("d2");
+        assert!(!deck.taken_back("d3", 60_000));
+        let all = [d("d1"), d("d2"), d("d3")];
+        deck.sync(&all, 60_000);
+        assert_eq!(deck.at(&all).as_deref(), Some("d2"));
     }
 
     #[test]
