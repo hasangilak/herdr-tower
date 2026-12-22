@@ -3226,6 +3226,45 @@ mod tests {
         assert_eq!(h.peers().len(), 1);
     }
 
+    /// 19 Dec: a PR's session was asked how it validated it while it worked;
+    /// its ten minutes ran out in the queue. They start as it goes in, and it
+    /// isn't put at all once the PR is merged.
+    #[test]
+    fn the_validation_question_starts_its_clock_as_it_goes_in() {
+        let ask = |tag: &str, n: u64, status: &str| {
+            let (h, (q, dir)) = (Fake::default(), queue());
+            h.set("t7", status);
+            let (gh, prs, _) = super::super::automerge::tests::unplanned(tag, n, "dev", &["src/Cart.tsx"]);
+            let p = prs.clone();
+            q.on_send(Arc::new(move |k: &str, _: &str| super::super::fresh_ask(&p, k)));
+            q.add_keyed_note_with(&h, "t7", "how did you validate it?", &format!("{}o/app#{n}", crate::prs::ASK_KEY)).unwrap();
+            (h, q, prs, gh, dir)
+        };
+        let told = |prs: &crate::prs::Prs, n: u64| prs.get(&format!("o/app#{n}")).unwrap().validation_told_ms;
+        let (h, q, prs, _, _dir) = ask("ask-busy", 21, "working");
+        q.tick(&h);
+        assert_eq!((h.sent().len(), told(&prs, 21)), (0, 0), "it works: not read yet");
+        h.set("t7", "done");
+        q.tick(&h);
+        q.tick(&h);
+        assert_eq!(h.sent().len(), 1);
+        let at = told(&prs, 21);
+        assert!(at > 0);
+        // Its asking, noted after a free session has read it, keeps when that was.
+        prs.ask_validation("o/app#21");
+        assert_eq!(told(&prs, 21), at);
+
+        // Merged while it waited: dropped.
+        let (h, q, prs, gh, _dir) = ask("ask-merged", 22, "working");
+        crate::prs::tests::serve(&gh, 22, "MERGED", serde_json::json!([]), "h1");
+        prs.poll("o/app#22");
+        assert_eq!(prs.get("o/app#22").unwrap().state, "merged");
+        h.set("t7", "done");
+        q.tick(&h);
+        q.tick(&h);
+        assert!(h.sent().is_empty() && q.lock().items.is_empty(), "{:?}", h.sent());
+    }
+
     /// 26 Nov (a launched film space): the bug rule, queued as a note
     /// when a launched session began its first task, waited out that whole
     /// turn (53 min) and went in alone the moment the session was done: it

@@ -295,7 +295,7 @@ pub(crate) fn read_again(prs: &Prs, pr: &Pr, roots: &[std::path::PathBuf]) -> Op
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::prs::tests::{calls, fake_gh};
     use serde_json::{Value, json};
@@ -1036,7 +1036,7 @@ mod tests {
 
     /// A store of one PR no plan predicted, its files `files`, asked and
     /// answered as the daemon would: (the store, how often its session was asked).
-    fn unplanned(tag: &str, n: u64, base: &str, files: &[&str]) -> (std::path::PathBuf, Prs, Arc<std::sync::Mutex<usize>>) {
+    pub(crate) fn unplanned(tag: &str, n: u64, base: &str, files: &[&str]) -> (std::path::PathBuf, Prs, Arc<std::sync::Mutex<usize>>) {
         let gh = fake_gh(tag);
         serve(&gh, n, base, files, "h1");
         let prs = Prs::at(gh.with_file_name("prs.json"), gh.clone());
@@ -1385,12 +1385,13 @@ mod tests {
     fn only_the_user_lets_a_held_pr_go() {
         let (_, prs, _) = unplanned("auto-pr-hold", 12, "dev", &["src/Cart.tsx"]);
         let k = "o/app#12";
-        let v = super::super::hold_pr(&prs, k, "not before the demo", false, None).unwrap();
+        let v = super::super::hold_pr(&prs, k, "not before the demo", false, None, None).unwrap();
         assert!(v["line"].as_str().unwrap().starts_with("on hold"), "{v}");
         assert_eq!(prs.get(k).unwrap().held.unwrap().words, "not before the demo");
-        assert!(super::super::hold_pr(&prs, k, "", true, Some("t7")).is_err(), "a session");
+        assert!(super::super::hold_pr(&prs, k, "", true, Some("t7"), Some("t7")).is_err(), "a session");
         assert!(prs.get(k).unwrap().held.is_some());
-        super::super::hold_pr(&prs, k, "", true, None).unwrap();
+        // From a shell of theirs in Herdr: a terminal, and no agent session.
+        super::super::hold_pr(&prs, k, "", true, Some("t80"), None).unwrap();
         assert!(prs.get(k).unwrap().held.is_none());
         // Held on its merge card, from the Mac or a phone: the PR is, until the card is let go. Another card's hold isn't its.
         let card = |kind: &str| json!({ "kind": kind, "prs": [{ "key": k }] });

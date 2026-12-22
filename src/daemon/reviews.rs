@@ -748,7 +748,10 @@ impl Reviews {
                     let reviewer = b.get(&key).map(|r| r.reviewer.clone()).unwrap_or_default();
                     (key, reviewer)
                 };
-                // The user's own word (a shell: no session) counts as well.
+                // The user's own word counts as well (a shell, in Herdr or not: no agent session).
+                // One the tower can't look at is taken for a session.
+                let theirs = !by.is_empty() && by != reviewer && self.hands.terminal(by).is_some_and(|t| crate::peers::sender_of(&t).is_none());
+                let by = if theirs { "" } else { by };
                 if !by.is_empty() && by != reviewer {
                     bail!("only the reviewer of {key} rules on it{}", if reviewer.is_empty() { String::new() } else { format!(" ({reviewer})") });
                 }
@@ -1793,6 +1796,7 @@ mod tests {
     fn a_reviewer_rules_on_what_a_path_flagged_before_it_agrees() {
         let (reviews, hands, prs, _) = setup("rulings");
         into_dev(&prs);
+        lock(&hands.owner)["status"] = json!({ "app": "claude" });
         hands.auto.store(true, std::sync::atomic::Ordering::SeqCst);
         prs.on_score(Box::new(|pr| {
             let s = crate::prscore::combine(None, &crate::prscore::real_score("Keep the token", &["scripts/harness/auth/store.ts".to_string()]), &pr.head_sha);

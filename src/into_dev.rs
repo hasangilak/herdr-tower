@@ -261,7 +261,7 @@ pub fn claim(c: &Check, why: &str) -> Result<()> {
     if says(why, SPENT) {
         bail!("{} waits for a budget, not for dev: it can run before the merge once there is one, so it holds it (report it not-run, with why)", c.short());
     }
-    let only_dev = says(why, &["only"]) && says(why, &["dev", "staging"]);
+    let only_dev = says(why, &["only dev", "only on dev", "only in dev", "only the dev", "dev only", "only staging", "only on staging"]);
     if !only_dev && !says(why, &["deploy", "deploys", "deployed", "deployment"]) {
         bail!("say what only dev has that {} needs, after its deploy: --evidence \"<why it can't run before the merge>\"", c.short());
     }
@@ -449,6 +449,7 @@ mod tests {
             (c("The smoke run", "scripts/smoke.sh"), "the test budget is spent"),
             (c("The smoke run", "scripts/smoke.sh"), "--target dev at the push: exit 4, over budget; only dev, after the deploy"),
             (c("The smoke run", "scripts/smoke.sh"), "I'd rather look on dev"),
+            (c("The rail highlights it", "open it"), "not looked at running; it changes only for one cue, none known on dev"),
             (c("A look at it running", "open it"), "nothing to look at"),
         ] {
             assert!(claim(&check, why).is_err(), "{check:?} {why}");
@@ -485,15 +486,18 @@ mod tests {
 
     /// What the rules make of PRs as the user got them, from a copy of a
     /// store given at run time (nothing is asked or merged):
-    /// `HERDER_TOWER_REPLAY=<prs.json> HERDER_TOWER_REPLAY_PRS="owner/repo#1 …" cargo test replay_from_a_store -- --ignored --nocapture`.
-    /// Each is put back to just before its merge: what was reported after it
-    /// goes. Where the answer turns on its reviewer's ruling, or on its
+    /// `HERDER_TOWER_REPLAY=<prs.json> HERDER_TOWER_REPLAY_CARDS=<decisions.json> HERDER_TOWER_REPLAY_PRS="owner/repo#1 …" cargo test replay_from_a_store -- --ignored --nocapture`.
+    /// Each is put back to just before its merge, its checks as its closed
+    /// merge card kept them (some were reported again after it). Where the answer turns on its reviewer's ruling, or on its
     /// session saying that only dev can show a check, both ways are shown.
     #[test]
     #[ignore = "reads a store given at run time"]
     fn replay_from_a_store() {
         use crate::prscore::{Path, auto_path};
-        let (Ok(store), Ok(keys)) = (std::env::var("HERDER_TOWER_REPLAY"), std::env::var("HERDER_TOWER_REPLAY_PRS")) else { panic!("give the store and the PRs") };
+        let var = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("give {k}"));
+        let (store, cards, keys) = (var("HERDER_TOWER_REPLAY"), var("HERDER_TOWER_REPLAY_CARDS"), var("HERDER_TOWER_REPLAY_PRS"));
+        let book: crate::decisions::Book = serde_json::from_str(&std::fs::read_to_string(cards).unwrap()).unwrap();
+        let card = |key: &str| book.closed.iter().rev().filter(|d| d.kind == crate::decisions::Kind::Merge).flat_map(|d| d.prs.iter()).find(|p| p.key == key).map(|p| p.validation.clone());
         let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(store).unwrap()).unwrap();
         let prs: Vec<Pr> = v["prs"].as_array().unwrap().iter().filter_map(|p| serde_json::from_value(p.clone()).ok()).collect();
         for key in keys.split_whitespace() {
@@ -502,18 +506,11 @@ mod tests {
                 continue;
             };
             let mut p = pr.clone();
-            let merged = p.merged_ms.unwrap_or(u64::MAX);
             println!("\n{key} into {} · merged by {} · CI {} · review {:?}", p.base, p.merged_by.as_deref().unwrap_or("?"), p.checks.state, p.review.as_ref().map(|r| (r.status.as_str(), r.rounds)));
             (p.state, p.waiting, p.auto, p.merged_ms, p.mergeable) = ("open".into(), true, None, None, "mergeable".into());
-            let unplanned = p.score.as_ref().is_some_and(|s| s.planned.is_none());
-            if let Some(v) = p.validation.as_mut() {
-                let late = v.checks.iter().filter(|c| c.at_ms.is_some_and(|t| t > merged)).count();
-                if late > 0 {
-                    println!("  ({late} of its checks were reported after the merge)");
-                }
-                if unplanned {
-                    v.checks.retain(|c| c.at_ms.is_none_or(|t| t <= merged));
-                }
+            match card(key) {
+                Some(v) => p.validation = v,
+                None => println!("  (no closed card kept: its checks as they are now)"),
             }
             for (k, st) in stands(&p) {
                 println!("  flag {k}: {st:?}");

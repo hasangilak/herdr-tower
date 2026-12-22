@@ -330,14 +330,7 @@ pub fn run() -> Result<()> {
     {
         let (r, p) = (reviews.clone(), prs.clone());
         sendq.on_send(std::sync::Arc::new(move |key: &str, session: &str| {
-            // The question how a PR was validated: its answer is waited for from now, or it isn't asked any more.
-            if key.starts_with(crate::prs::ASK_KEY) {
-                return match p.fresh_ask(key) {
-                    Ok(()) => sendq::Fresh::Keep,
-                    Err(why) => sendq::Fresh::Drop(why),
-                };
-            }
-            r.fresh_push(key, session)
+            if key.starts_with(crate::prs::ASK_KEY) { fresh_ask(&p, key) } else { r.fresh_push(key, session) }
         }));
     }
     // The agenda ledger: what the user asked for, followed until it's done.
@@ -887,6 +880,22 @@ fn auto_merge_on() -> bool {
     crate::config::Config::live().prs.auto_merge
 }
 
+/// The question how a PR was validated, as it goes in: its answer is waited
+/// for from now, or it isn't asked any more (`Prs::fresh_ask`).
+fn fresh_ask(prs: &crate::prs::Prs, key: &str) -> sendq::Fresh {
+    match prs.fresh_ask(key) {
+        Ok(()) => sendq::Fresh::Keep,
+        Err(why) => sendq::Fresh::Drop(why),
+    }
+}
+
+/// The agent session a command came from (`from`, `peers::caller`): none for
+/// the user, who may type in a Herdr shell of their own, and for a brain.
+fn session_of(from: Option<&str>) -> Option<String> {
+    let from = from.map(str::trim).filter(|f| !f.is_empty())?;
+    crate::hc::get(from).as_ref().and_then(crate::peers::sender_of).map(|s| s.address)
+}
+
 /// How a merged PR's checks on dev are followed: whether dev has it is the
 /// release track's word, its session is told as with any instruction, and
 /// its space's tower by a note.
@@ -941,14 +950,14 @@ fn hold_its_prs(prs: &crate::prs::Prs, v: &serde_json::Value, words: &str, unhol
 /// `tower pr hold` and `tower pr go`: the user's word on one PR's merge,
 /// theirs from a shell or a tower that heard it. A session can hold its PR
 /// (that only adds a wait), never let go what the user held.
-fn hold_pr(prs: &crate::prs::Prs, pr: &str, words: &str, go: bool, from: Option<&str>) -> anyhow::Result<serde_json::Value> {
+/// `session`: the caller, when it is an agent session (`session_of`).
+fn hold_pr(prs: &crate::prs::Prs, pr: &str, words: &str, go: bool, from: Option<&str>, session: Option<&str>) -> anyhow::Result<serde_json::Value> {
     let key = pr_key(prs, pr, from)?;
     let p = prs.get(&key).ok_or_else(|| anyhow::anyhow!("no PR {key}"))?;
-    let tower = from.and_then(brains::name_at);
-    if go && from.is_some() && tower.is_none() && p.held.is_some() {
+    if go && session.is_some() && p.held.is_some() {
         anyhow::bail!("the user holds {key}: only they let it go");
     }
-    let by = tower.or(from.map(String::from)).unwrap_or_else(|| "cli".into());
+    let by = session.map(String::from).or(from.and_then(brains::name_at)).unwrap_or_else(|| "cli".into());
     let held = (!go).then(|| crate::into_dev::Held { words: words.trim().to_string(), by, at_ms: crate::history::now_ms() });
     let line = match (go, p.held.is_some()) {
         (true, true) => "no longer on hold",
@@ -1201,7 +1210,7 @@ impl Daemon {
                 };
             }
             Request::HoldPr { pr, words, go, from } => {
-                return match hold_pr(&self.prs, &pr, &words, go, from.as_deref()) {
+                return match hold_pr(&self.prs, &pr, &words, go, from.as_deref(), session_of(from.as_deref()).as_deref()) {
                     Ok(v) => {
                         sync_merges(&self.decisions, &self.prs);
                         Response { ok: true, error: None, state: Some(v) }

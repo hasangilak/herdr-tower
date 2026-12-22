@@ -1925,9 +1925,9 @@ impl Prs {
         let told = self.on_unreported.get().is_some_and(|f| f(&pr, &[]));
         // (Its session may have reported meanwhile.)
         let Some(mut pr) = self.get(k) else { return told };
-        pr.validation_told_ms = 0;
+        // (A free one may have read it already: `fresh_ask` said when.)
         pr.asked_validation = true;
-        // Nobody to answer (its session is gone): nothing to wait for, the user's at once.
+        // Nobody to answer (its session is gone): nothing to wait for.
         pr.validation_wait_ms = if told && no_checks(&pr) { crate::history::now_ms() } else { 0 };
         self.store(pr, "update", true);
         told
