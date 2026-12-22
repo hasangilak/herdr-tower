@@ -18,7 +18,7 @@
 //!   it is in, written before each step, so a daemon that ends in between goes
 //!   on from there, and none is restarted twice for one update.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -35,6 +35,8 @@ pub const BACK_MS: u64 = 60_000;
 pub const OWED_MS: u64 = 30 * 60_000;
 /// When one that couldn't be restarted is tried again: nothing of it changed.
 const AGAIN_MS: [u64; 4] = [30 * 60_000, 2 * 3600_000, 6 * 3600_000, 24 * 3600_000];
+/// A wake-up or a scheduled prompt may come this much late.
+const LATE_MS: u64 = 2 * 60_000;
 /// An entry that is over is kept this long.
 const KEEP_MS: u64 = 30 * 24 * 3600_000;
 
@@ -338,8 +340,93 @@ pub fn wakes_itself(rows: &str, now_ms: u64) -> bool {
             };
         }
     }
-    // (A wake-up may come a little late.)
-    due > 0 && due + 2 * 60_000 > now_ms
+    due > 0 && due + LATE_MS > now_ms
+}
+
+/// The prompts scheduled in a session (`CronCreate`, which a `/loop` with a
+/// fixed interval uses too), as its transcript tells them row by row. They
+/// live in the session's program: whether `/restart` keeps them isn't known,
+/// and nobody would miss one that never comes. What can't be told counts as
+/// one that waits.
+#[derive(Debug, Default)]
+pub struct Planned {
+    /// The conversations `/clear` left for this one: what was scheduled in them goes on.
+    pub cleared: Vec<String>,
+    /// The jobs that were deleted, also some from before a `/clear`.
+    pub deleted: BTreeSet<String>,
+    /// All jobs were listed here, also those from before a `/clear`.
+    pub listed: bool,
+    /// Calls whose result isn't there yet, by their id.
+    asked: HashMap<String, Value>,
+    /// Until when each job may still come.
+    jobs: BTreeMap<String, u64>,
+}
+
+impl Planned {
+    pub fn row(&mut self, row: &str) {
+        if !row.contains("\"Cron") && !row.contains("\"derived-from\"") && !self.asked.keys().any(|id| row.contains(id.as_str())) {
+            return;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(row) else { return };
+        if v["type"] == "derived-from" {
+            let from = v["sessions"].as_array().into_iter().flatten().filter(|s| s["via"] == "clear");
+            self.cleared.extend(from.filter_map(|s| s["id"].as_str().map(String::from)));
+        }
+        // (Claude Code keeps copies of its requests there too.)
+        if !matches!(v["type"].as_str(), Some("assistant" | "user")) {
+            return;
+        }
+        let at = v["timestamp"].as_str().and_then(crate::releases::ms_of_iso);
+        for c in v["message"]["content"].as_array().into_iter().flatten() {
+            let text = |k: &str| c[k].as_str().unwrap_or_default();
+            if text("type") == "tool_use" && matches!(text("name"), "CronCreate" | "CronDelete" | "CronList") {
+                self.asked.insert(text("id").into(), c.clone());
+            } else if text("type") == "tool_result"
+                && let Some(call) = self.asked.remove(text("tool_use_id"))
+                && c["is_error"] != true
+            {
+                self.answered(&call, &v["toolUseResult"], at);
+            }
+        }
+    }
+
+    fn answered(&mut self, call: &Value, said: &Value, at: Option<u64>) {
+        let input = &call["input"];
+        match call["name"].as_str() {
+            Some("CronCreate") => {
+                let id = said["id"].as_str().or(call["id"].as_str()).unwrap_or_default();
+                let repeats = said["recurring"].as_bool().or(input["recurring"].as_bool()).unwrap_or(true);
+                self.jobs.insert(id.into(), comes_until(repeats, &said["nextFireAt"], at));
+            }
+            Some("CronDelete") => {
+                self.deleted.insert(input["id"].as_str().unwrap_or_default().into());
+            }
+            // All there are.
+            _ => {
+                let Some(all) = said["jobs"].as_array() else { return };
+                self.listed = true;
+                let had = std::mem::take(&mut self.jobs);
+                for j in all {
+                    let id = j["id"].as_str().unwrap_or_default();
+                    let until = had.get(id).copied().unwrap_or_else(|| comes_until(j["recurring"] == true, &j["nextFireAt"], at));
+                    self.jobs.insert(id.into(), until);
+                }
+            }
+        }
+    }
+
+    /// Whether a scheduled prompt may still come, but for the `deleted` ones.
+    pub fn waits(&self, deleted: &BTreeSet<String>, now_ms: u64) -> bool {
+        self.jobs.iter().any(|(id, until)| *until > now_ms && !deleted.contains(id))
+            || self.asked.values().any(|c| c["name"] == "CronCreate")
+    }
+}
+
+/// Until when a job made (or listed) at `at` may still come: one that repeats
+/// ends itself after 30 days, the others come once.
+fn comes_until(repeats: bool, next: &Value, at: Option<u64>) -> u64 {
+    let until = if repeats { at.map(|ms| ms + 31 * 24 * 3600_000) } else { next.as_f64().map(|ms| ms as u64 + LATE_MS) };
+    until.unwrap_or(u64::MAX)
 }
 
 // ---- as it was ----
@@ -948,6 +1035,72 @@ pub(crate) mod tests {
         let stopped = at("2026-01-05T10:05:00.000Z", json!({ "stop": true }));
         assert!(!wakes_itself(&format!("{set}\n{stopped}"), ms("2026-01-05T10:06:00.000Z")));
         assert!(!wakes_itself("", 1));
+    }
+
+    pub(crate) fn called(tool: &str, id: &str, input: Value) -> String {
+        json!({ "type": "assistant", "timestamp": "2026-01-05T10:00:00.000Z", "message": { "content": [{ "type": "tool_use", "id": id, "name": tool, "input": input }] } }).to_string()
+    }
+
+    pub(crate) fn gave(id: &str, wrong: bool, said: Value) -> String {
+        json!({ "type": "user", "timestamp": "2026-01-05T10:00:01.000Z", "message": { "content": [{ "type": "tool_result", "tool_use_id": id, "is_error": wrong, "content": "…" }] }, "toolUseResult": said }).to_string()
+    }
+
+    /// A prompt scheduled at 10:00 on 5 January 2026, as 2.1.354 writes it.
+    pub(crate) fn scheduled(job: &str, repeats: bool, next_ms: u64) -> Vec<String> {
+        let call = format!("toolu_{job}");
+        vec![
+            called("CronCreate", &call, json!({ "cron": "17 4 28 1 *", "prompt": "look again", "recurring": repeats })),
+            gave(&call, false, json!({ "id": job, "humanSchedule": "…", "nextFireAt": next_ms, "recurring": repeats, "durable": false })),
+        ]
+    }
+
+    #[test]
+    fn a_scheduled_prompt_waits_until_it_came_or_was_deleted() {
+        let ms = |t: &str| crate::releases::ms_of_iso(t).unwrap();
+        let waits = |rows: &[Vec<String>], now: &str| {
+            let mut p = Planned::default();
+            rows.iter().flatten().for_each(|r| p.row(r));
+            p.waits(&p.deleted, ms(now))
+        };
+        let (soon, next) = ("2026-01-05T10:06:00.000Z", ms("2026-01-28T04:17:00.000Z"));
+        assert!(!waits(&[], soon));
+
+        let once = scheduled("aaaa1111", false, next);
+        assert!(waits(std::slice::from_ref(&once), soon));
+        assert!(waits(std::slice::from_ref(&once), "2026-01-28T04:18:00.000Z"), "a little late");
+        assert!(!waits(std::slice::from_ref(&once), "2026-01-28T04:20:00.000Z"), "it came");
+
+        let every = scheduled("bbbb2222", true, ms("2026-01-05T10:10:00.000Z"));
+        assert!(waits(std::slice::from_ref(&every), "2026-02-03T10:00:00.000Z"), "it comes again and again");
+        assert!(!waits(std::slice::from_ref(&every), "2026-02-06T10:00:00.000Z"), "it ended itself after 30 days");
+
+        // Deleted: that one, and only once it is.
+        let delete =
+            |job: &str, wrong| vec![called("CronDelete", "toolu_d", json!({ "id": job })), gave("toolu_d", wrong, json!({ "id": job }))];
+        assert!(!waits(&[once.clone(), delete("aaaa1111", false)], soon));
+        assert!(waits(&[once.clone(), delete("bbbb2222", false)], soon));
+        assert!(waits(&[once.clone(), delete("aaaa1111", true)], soon));
+
+        // A list says all there are.
+        let list = |jobs: Value| vec![called("CronList", "toolu_l", json!({})), gave("toolu_l", false, json!({ "jobs": jobs }))];
+        let one = |job: &str| json!([{ "id": job, "cron": "17 4 28 1 *", "nextFireAt": next as f64 + 0.5, "durable": false }]);
+        assert!(!waits(&[once.clone(), list(json!([]))], soon));
+        assert!(waits(&[once.clone(), list(one("aaaa1111"))], soon));
+        assert!(waits(&[list(one("cccc3333"))], soon), "made where this transcript doesn't show it");
+        assert!(!waits(&[list(one("cccc3333"))], "2026-01-28T04:20:00.000Z"));
+        assert!(waits(&[once.clone(), vec![called("CronList", "toolu_l", json!({})), gave("toolu_l", false, json!("…"))]], soon));
+
+        // It was refused; it can't be told; nobody called it.
+        assert!(!waits(&[vec![once[0].clone(), gave("toolu_aaaa1111", true, json!("Error: …"))]], soon));
+        assert!(waits(&[vec![once[0].clone()]], "2027-01-05T10:00:00.000Z"), "no result");
+        assert!(waits(&[vec![once[0].clone(), gave("toolu_aaaa1111", false, Value::Null)]], "2027-01-05T10:00:00.000Z"), "no time in it");
+        // Where a `/clear` came from, as 2.1.356 writes it; not who started it.
+        let mut p = Planned::default();
+        p.row(r#"{"type":"derived-from","v":1,"sessionId":"new","sessions":[{"type":"claude_code_session","id":"old","via":"clear"},{"type":"claude_code_session","id":"starter","via":"subprocess"}]}"#);
+        assert_eq!((p.cleared.clone(), p.waits(&p.deleted, ms(soon))), (vec!["old".to_string()], false));
+
+        let copy = once[0].replace("\"type\":\"assistant\"", "\"type\":\"api-request-blob\"");
+        assert!(copy != once[0] && !waits(&[vec![copy]], soon));
     }
 
     #[test]

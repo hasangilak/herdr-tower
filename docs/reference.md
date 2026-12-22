@@ -1266,8 +1266,12 @@ it for you, in every Claude Code session on this Mac:
   then, and the tower asks again after half an hour, two, six and then every
   24 hours; not at all where the reason stays.
 - **Left alone:** the towers' own terminals, the planner and the reviewers,
-  Codex, other machines, and a `/loop` that paces itself, while it waits for
-  its next wake-up (a restart drops it).
+  Codex, other machines, a `/loop` that paces itself, while it waits for its
+  next wake-up (a restart drops it), and a session with a prompt scheduled in
+  it that hasn't come and wasn't deleted (`CronCreate`, or a `/loop` with a
+  fixed interval), also one from before a `/clear`: whether `/restart` keeps
+  those isn't known. Nor is a session restarted where that can't be told, as
+  after a `/resume` inside it.
 - One session at a time: while one waits for you, no other is restarted. One
   that went well is a line in the record (`tower history`), with no card and
   nothing said.

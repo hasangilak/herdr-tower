@@ -19,8 +19,8 @@
 //! - One session at a time, and none twice for one update. One that says no
 //!   ("work is running in the background") is asked again later.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -162,6 +162,8 @@ trait World: Send + Sync {
     fn file(&self, t: &Value) -> Option<File>;
     /// Its transcript from byte `from` on (None: its end), and how long it is.
     fn rows(&self, t: &Value, from: Option<u64>) -> Option<(String, u64)>;
+    /// Whether a prompt is scheduled in it that may still come (None: can't be said).
+    fn planned(&self, t: &Value) -> Option<bool>;
     fn known(&self, address: &str) -> Known;
     /// Whether a shell, a job or an agent of its own runs (None: can't be said).
     fn work(&self, t: &Value) -> Option<bool>;
@@ -206,6 +208,7 @@ enum Wait {
     GoingIn,
     Moves,
     Loop,
+    Planned,
     Unknown,
 }
 
@@ -226,7 +229,8 @@ impl Wait {
             Wait::GoingIn => "a message is going in",
             Wait::Moves => "it moves to another account, or waits for one",
             Wait::Loop => "it waits for a wake-up it set itself, which a restart would drop",
-            Wait::Unknown => "the tower can't tell whether something of its own runs",
+            Wait::Planned => "a prompt is scheduled in it, which a restart may drop",
+            Wait::Unknown => "the tower can't tell whether something of its own runs or is scheduled",
         })
     }
 }
@@ -283,7 +287,7 @@ struct Restarts {
 /// Looks every `EVERY`. (A test daemon too: it handles only test sessions.)
 pub fn start(decisions: super::decisions::Decisions, asks: super::asks::Asks, sendq: super::sendq::SendQueue) {
     let _ = std::thread::Builder::new().name("restart-updates".into()).spawn(move || {
-        let restarts = Restarts::open(restart::path(), Arc::new(Real { decisions, asks, sendq }));
+        let restarts = Restarts::open(restart::path(), Arc::new(Real { decisions, asks, sendq, plans: Default::default() }));
         std::thread::sleep(FIRST);
         loop {
             // (One that broke off must not keep a session's queue held for good.)
@@ -481,6 +485,9 @@ impl Restarts {
         let (rows, _) = w.rows(t, None).ok_or(Wait::Unknown)?;
         if restart::wakes_itself(&rows, now) {
             return Err(Wait::Loop);
+        }
+        if w.planned(t).ok_or(Wait::Unknown)? {
+            return Err(Wait::Planned);
         }
         // Last: it takes a look at every process.
         match w.work(t) {
@@ -945,6 +952,61 @@ struct Real {
     decisions: super::decisions::Decisions,
     asks: super::asks::Asks,
     sendq: super::sendq::SendQueue,
+    /// What each transcript says of scheduled prompts, and how far it was read.
+    plans: Mutex<HashMap<PathBuf, (u64, restart::Planned)>>,
+}
+
+/// Reads what a transcript has more of than `kept` knows: whole lines only.
+fn read_plans(path: &Path, kept: &mut (u64, restart::Planned)) -> std::io::Result<()> {
+    use std::io::{BufRead, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path)?;
+    if f.metadata()?.len() < kept.0 {
+        *kept = Default::default();
+    }
+    f.seek(SeekFrom::Start(kept.0))?;
+    let mut lines = std::io::BufReader::with_capacity(1 << 20, f);
+    let mut row = vec![];
+    loop {
+        row.clear();
+        let n = lines.read_until(b'\n', &mut row)?;
+        if row.last() != Some(&b'\n') {
+            return Ok(());
+        }
+        kept.0 += n as u64;
+        kept.1.row(&String::from_utf8_lossy(&row));
+    }
+}
+
+/// Whether a prompt that may still come is scheduled in the session whose
+/// transcript is at `own`: by itself, an agent of its own, or in a
+/// conversation before a `/clear`, as those go on with the program. None: it
+/// can't be told, as where the program had another conversation before
+/// (`switched`) and nothing says which.
+fn planned_in(own: PathBuf, switched: bool, plans: &mut HashMap<PathBuf, (u64, restart::Planned)>, now: u64) -> Option<bool> {
+    let (mut left, mut seen, mut deleted) = (vec![own.clone()], BTreeSet::new(), BTreeSet::new());
+    while let Some(conversation) = left.pop() {
+        if !seen.insert(conversation.clone()) {
+            continue;
+        }
+        let agents = crate::calls::helpers(&conversation, Duration::MAX);
+        for path in [conversation.clone()].into_iter().chain(agents) {
+            let kept = plans.entry(path.clone()).or_default();
+            read_plans(&path, kept).inspect_err(|e| eprintln!("[restart] {}: {e}", path.display())).ok()?;
+            deleted.extend(kept.1.deleted.iter().cloned());
+            if kept.1.waits(&deleted, now) {
+                return Some(true);
+            }
+        }
+        let plan = &plans[&conversation].1;
+        if plan.listed {
+            break;
+        }
+        if switched && conversation == own && plan.cleared.is_empty() {
+            return None;
+        }
+        left.extend(plan.cleared.iter().map(|id| conversation.with_file_name(format!("{id}.jsonl"))));
+    }
+    Some(false)
 }
 
 impl World for Real {
@@ -991,6 +1053,13 @@ impl World for Real {
         let mut bytes = vec![];
         f.take(2 * TAIL).read_to_end(&mut bytes).ok()?;
         Some((String::from_utf8_lossy(&bytes).into_owned(), len))
+    }
+
+    fn planned(&self, t: &Value) -> Option<bool> {
+        let pid = crate::accounts::claude_pid(t)?;
+        // (Claude Code writes since when it has this conversation only if it had another one before.)
+        let switched = !crate::questions::session_file_of(pid)?["sessionSince"].is_null();
+        planned_in(crate::questions::transcript_path_of(pid)?, switched, &mut lock(&self.plans), self.now())
     }
 
     fn known(&self, address: &str) -> Known {
@@ -1094,7 +1163,7 @@ impl World for Real {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::restart::tests::{FOOT, LINE, folder_question, how_to_resume, screen};
+    use crate::restart::tests::{FOOT, LINE, called, folder_question, gave, how_to_resume, scheduled, screen};
     use anyhow::bail;
     use serde_json::json;
 
@@ -1161,6 +1230,8 @@ mod tests {
         /// The line of the resume dialog its cursor stands on, and what was taken there.
         how: Option<usize>,
         took: Option<usize>,
+        /// Whether a prompt is scheduled in it can't be read.
+        unread: bool,
         /// The folder it asks about, and where the cursor stands.
         folder: Option<(&'static str, usize)>,
         /// It takes no key; how many it was given.
@@ -1244,6 +1315,7 @@ mod tests {
             dialog: false,
             how: None,
             took: None,
+            unread: false,
             folder: None,
             deaf: false,
             pressed: 0,
@@ -1395,6 +1467,14 @@ mod tests {
             let all = lock(&self.0);
             let rows = &all.sims[t["address"].as_str()?].rows;
             Some((rows[from.unwrap_or(0) as usize..].join("\n"), rows.len() as u64))
+        }
+        fn planned(&self, t: &Value) -> Option<bool> {
+            let now = self.now();
+            let all = lock(&self.0);
+            let s = &all.sims[t["address"].as_str()?];
+            let mut p = restart::Planned::default();
+            s.rows.iter().for_each(|r| p.row(r));
+            (!s.unread).then(|| p.waits(&p.deleted, now))
         }
         fn known(&self, address: &str) -> Known {
             lock(&self.0).sims[address].known.clone()
@@ -1666,6 +1746,8 @@ mod tests {
             ("the tower typed there", Wait::Typed, |s| s.known.typed = true),
             ("it moves to another account", Wait::Moves, |s| s.known.moves = true),
             ("a wake-up it set itself", Wait::Loop, wakes),
+            ("a scheduled prompt", Wait::Planned, |s| s.rows.extend(scheduled("aaaa1111", true, 0))),
+            ("its scheduled prompts can't be read", Wait::Unknown, |s| s.unread = true),
         ];
         for (i, (what, why, set)) in guards.into_iter().enumerate() {
             let a = format!("rsg{i}");
@@ -1686,6 +1768,69 @@ mod tests {
         let b = Bench::new("vps/t3");
         b.pass(20);
         assert!(b.sent().is_empty());
+    }
+
+    fn deletes(job: &str) -> [String; 2] {
+        [called("CronDelete", "toolu_d", json!({ "id": job })), gave("toolu_d", false, json!({ "id": job }))]
+    }
+
+    #[test]
+    fn a_transcript_is_read_whole_once_and_then_what_was_added() {
+        let path = std::env::temp_dir().join(format!("tower-restart-plans-{}.jsonl", std::process::id()));
+        let (rows, now) = (scheduled("aaaa1111", false, 2_000), 1_000);
+        let mut kept = Default::default();
+        let after = |text: &str, kept: &mut (u64, restart::Planned)| {
+            std::fs::write(&path, text).unwrap();
+            read_plans(&path, kept).unwrap();
+            (kept.0 as usize, kept.1.waits(&kept.1.deleted, now))
+        };
+        // Far before its end, and a row that is still being written.
+        let far = format!("{}\n{}\n", rows.join("\n"), "{}\n".repeat(400_000));
+        assert_eq!(after(&far, &mut kept), (far.len(), true));
+        let gone = deletes("aaaa1111").map(|r| format!("{r}\n")).concat();
+        let half = far.len() + gone.len() - 9;
+        assert!(after(&format!("{far}{gone}")[..half], &mut kept).1, "half a row says nothing");
+        assert_eq!(after(&format!("{far}{gone}"), &mut kept), (far.len() + gone.len(), false));
+        // Another one in its place.
+        assert!(after(&format!("{}\n", rows.join("\n")), &mut kept).1);
+        std::fs::remove_file(&path).unwrap();
+        assert!(read_plans(&path, &mut kept).is_err());
+    }
+
+    #[test]
+    fn what_was_scheduled_before_a_clear_or_by_an_agent_counts() {
+        let dir = std::env::temp_dir().join(format!("tower-restart-planned-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("agents/subagents")).unwrap();
+        let write = |name: &str, rows: &[String]| {
+            std::fs::write(dir.join(name), rows.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap()
+        };
+        let from = |id: &str| json!({ "type": "derived-from", "sessions": [{ "id": id, "via": "clear" }] }).to_string();
+        let plan = scheduled("aaaa1111", true, 0);
+        write("planned.jsonl", &plan);
+        write("once.jsonl", &[from("planned")]);
+        write("twice.jsonl", &[from("once")]);
+        write("agents.jsonl", &[]);
+        write("agents/subagents/agent-1.jsonl", &plan);
+        write("none.jsonl", &[]);
+        write("clear.jsonl", &[from("none")]);
+        write("lost.jsonl", &[from("deleted")]);
+        write("round.jsonl", &[from("round")]);
+        // Deleted, or listed, after the `/clear`: that says it for the conversation before it too.
+        let list = [called("CronList", "toolu_l", json!({})), gave("toolu_l", false, json!({ "jobs": [] }))];
+        write("deleted-after.jsonl", &[&[from("planned")], &deletes("aaaa1111")[..]].concat());
+        write("another-deleted.jsonl", &[&[from("planned")], &deletes("bbbb2222")[..]].concat());
+        write("listed-after.jsonl", &[&[from("planned")], &list[..]].concat());
+        write("only-listed.jsonl", &list);
+        let of = |name: &str, switched| planned_in(dir.join(format!("{name}.jsonl")), switched, &mut HashMap::new(), 1_000);
+        for name in ["planned", "once", "twice", "agents"] {
+            assert_eq!((of(name, true), of(name, false)), (Some(true), Some(true)), "{name}");
+        }
+        assert_eq!((of("clear", true), of("round", true), of("none", false)), (Some(false), Some(false), Some(false)));
+        assert_eq!((of("deleted-after", true), of("another-deleted", true)), (Some(false), Some(true)));
+        assert_eq!((of("listed-after", true), of("only-listed", true)), (Some(false), Some(false)));
+        assert_eq!((of("none", true), of("lost", true), of("not there", false)), (None, None, None), "it can't be told");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
