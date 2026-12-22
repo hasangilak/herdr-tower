@@ -1540,6 +1540,7 @@ impl Prs {
     }
 
     /// Who depends on what it changes, read again (at a new head commit).
+    #[cfg(test)]
     pub fn set_impact(&self, k: &str, impact: Option<crate::impact::Impact>) {
         self.change(k, |pr| {
             if pr.impact == impact {
@@ -1663,7 +1664,9 @@ impl Prs {
         });
     }
 
-    /// Its review score as it stands now (read again at a new head commit).
+    /// Its review score as it stands now. (A test's: what is read again goes
+    /// onto the PR as it is by then, `look_again`.)
+    #[cfg(test)]
     pub fn set_score(&self, k: &str, score: Option<crate::prscore::Score>) {
         self.change(k, |pr| {
             if pr.score == score {
