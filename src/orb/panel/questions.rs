@@ -22,6 +22,7 @@ use gpui_kit::component::{Icon, IconName, Sizable as _, h_flex, v_flex};
 use serde_json::{Value, json};
 
 use super::home::{LINE, SOFT, acts_row, card_box, card_title, cstat, dismiss_mark, kbd, mbtn, meta_row};
+use super::still::Takes;
 use super::{AMBER, NAVY, PALE, Panel, ROSE, glass, message_parts};
 use crate::orb::model::{self, Decision};
 use crate::questions::{QuestionSet, Tab, TabRecs};
@@ -759,7 +760,7 @@ impl Panel {
                 .items_start()
                 .child(meta_row(Some(&tag), &d.space, &d.badge(), rest).flex_1().min_w_0())
                 .child(self.hold_mark(d, cx))
-                .child(dismiss_mark(format!("dismiss-{id}")).on_click(cx.listener(move |this, ev, _, cx| if this.meant(ev) { this.dismiss_card(&d2, cx) })))
+                .child(self.stands(dismiss_mark(format!("dismiss-{id}")), format!("dismiss-{id}"), None, "Dismiss", cx, move |this, cx| this.dismiss_card(&d2, cx)))
                 .into_any_element(),
         ];
         if stopped {
@@ -770,8 +771,8 @@ impl Panel {
             body.push(cstat(format!("{} Nothing more was typed. Try again, or finish in the session.", sentence(&why)), true));
             body.push(
                 acts_row()
-                    .child(mbtn(format!("show-{id}"), "Open the session", true, key_of(Key::Show)).on_click(cx.listener(move |this, ev, _, cx| if this.meant(ev) { this.ask_key(&s1, Key::Show, cx) })))
-                    .child(mbtn(format!("again-{id}"), "Try again", false, key_of(Key::Again)).on_click(cx.listener(move |this, ev, _, cx| if this.meant(ev) { this.ask_key(&s2, Key::Again, cx) })))
+                    .child(self.stands(mbtn(format!("show-{id}"), "Open the session", true, key_of(Key::Show)), format!("show-{id}"), key_of(Key::Show), "Open the session", cx, move |this, cx| this.ask_key(&s1, Key::Show, cx)))
+                    .child(self.stands(mbtn(format!("again-{id}"), "Try again", false, key_of(Key::Again)), format!("again-{id}"), key_of(Key::Again), "Try again", cx, move |this, cx| this.ask_key(&s2, Key::Again, cx)))
                     .into_any_element(),
             );
             return card_box(true).children(body).into_any_element();
@@ -860,7 +861,7 @@ impl Panel {
                 for (i, rec) in r.options.iter().enumerate().take(3) {
                     let s = set.clone();
                     let mut b = mbtn(format!("pick-{id}-{t}-{i}"), &rec.label, now == Choice::Rec(i), key_of(Key::Rec(i)))
-                        .when(!busy, |el| el.on_click(cx.listener(move |this, ev, _, cx| if this.meant(ev) { this.tap(&s, t, Choice::Rec(i), cx) })));
+                        .when(!busy, |el| self.stands(el, format!("pick-{id}-{t}-{i}"), key_of(Key::Rec(i)), &rec.label, cx, move |this, cx| this.tap(&s, t, Choice::Rec(i), cx)));
                     if !rec.why.is_empty() {
                         let why = rec.why.clone();
                         b = b.tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(why.clone()).build(window, cx));
@@ -915,7 +916,7 @@ impl Panel {
                                     .when(i == 0, |el| el.child(div().flex_none().text_size(px(11.0)).font_weight(FontWeight::BOLD).child("tower’s pick"))),
                             )
                             .when(!rec.why.is_empty(), |el| el.child(div().text_size(px(12.0)).opacity(0.82).child(rec.why.clone())))
-                            .when(!busy, |el| el.on_click(cx.listener(move |this, ev, _, cx| if this.meant(ev) { this.tap(&s, t, Choice::Rec(i), cx) }))),
+                            .when(!busy, |el| self.stands(el, format!("pick-{id}-{t}-{i}"), key_of(Key::Rec(i)), &rec.label, cx, move |this, cx| this.tap(&s, t, Choice::Rec(i), cx))),
                     );
                 }
                 out.push(rows.into_any_element());
@@ -949,14 +950,11 @@ impl Panel {
                     .children(key_of(Key::Opt(i)).map(kbd))
                     .child(div().min_w_0().child(o.label.clone()))
                     .when(!busy, |el| {
-                        el.on_click(cx.listener(move |this, ev, _, cx| {
-                            // Ticks go on one after the other, however quick.
-                            if !(this.meant(ev) || multi && !this.fresh()) {
-                                return;
-                            }
+                        // Ticks go on one after the other, however quick.
+                        self.stands_for(if multi { Takes::Each } else { Takes::Once }, el, format!("own-{id}-{t}-{i}"), key_of(Key::Opt(i)), &o.label, cx, move |this, cx| {
                             let current = this.asks.cards.get(&s.id).and_then(|c| c.choices.get(t)).cloned().unwrap_or_default();
                             this.tap(&s, t, toggle(&current, multi, i), cx);
-                        }))
+                        })
                     });
                 if !o.description.is_empty() {
                     let about = o.description.clone();
@@ -1052,10 +1050,12 @@ impl Panel {
         if next {
             let label = if n == 1 { "Answer" } else if next_open(set, t) == n { "Review" } else { "Next" };
             let s = set.clone();
+            let typed = self.asks.other.as_ref().is_some_and(|(oid, ot, _)| *oid == id && *ot == t);
+            let takes = if typed { Takes::Typed } else { Takes::Once };
             row = row.child(
                 mbtn(format!("next-{id}"), label, n == 1, None)
                     .when(busy, |el| el.opacity(0.5))
-                    .when(!busy, |el| el.on_click(cx.listener(move |this, ev, _, cx| if this.meant(ev) { this.commit(&s, t, cx) }))),
+                    .when(!busy, |el| self.stands_for(takes, el, format!("next-{id}"), None, label, cx, move |this, cx| this.commit(&s, t, cx))),
             );
         }
         Some(row.into_any_element())
@@ -1098,10 +1098,10 @@ impl Panel {
                 .child(
                     mbtn(format!("submit-{}", set.id), "Submit", true, key_of(Key::Submit))
                         .when(busy, |el| el.opacity(0.5))
-                        .when(!busy, |el| el.on_click(cx.listener(move |this, ev, _, cx| if this.meant(ev) { this.ask_key(&s1, Key::Submit, cx) }))),
+                        .when(!busy, |el| self.stands(el, format!("submit-{}", set.id), key_of(Key::Submit), "Submit", cx, move |this, cx| this.ask_key(&s1, Key::Submit, cx))),
                 )
                 .when(change, |row| {
-                    row.child(mbtn(format!("change-{}", set.id), "Change", false, key_of(Key::Change)).on_click(cx.listener(move |this, ev, _, cx| if this.meant(ev) { this.ask_key(&s2, Key::Change, cx) })))
+                    row.child(self.stands(mbtn(format!("change-{}", set.id), "Change", false, key_of(Key::Change)), format!("change-{}", set.id), key_of(Key::Change), "Change", cx, move |this, cx| this.ask_key(&s2, Key::Change, cx)))
                 })
                 .into_any_element(),
         );

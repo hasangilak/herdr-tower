@@ -28,8 +28,8 @@ pub(super) fn hang() {
     }
 }
 
-/// Longer than a question takes no yes (`prchip::UNREAD`, `home::KEY_GAP_MS`).
-const READ: u64 = 650;
+/// Longer than an answer has to stand still (`still::STOOD_MS`).
+const READ: u64 = 760;
 
 /// Since `at` so much time went by that the question may count as read: this
 /// machine stalled, and what the test is about can't be told.
@@ -41,11 +41,11 @@ fn stalled(at: Instant) -> bool {
     long
 }
 
-fn wait(ms: u64) {
+pub(super) fn wait(ms: u64) {
     std::thread::sleep(Duration::from_millis(ms));
 }
 
-fn pr(n: u64, base: &str, checks: &str) -> Value {
+pub(super) fn pr(n: u64, base: &str, checks: &str) -> Value {
     let failing: &[&str] = if checks == "failing" { &["lint"] } else { &[] };
     json!({ "repo": "acme/shop", "number": n, "base": base, "head_sha": format!("sha{n}"), "title": format!("Change {n}"), "state": "open", "mergeable": "mergeable",
         "checks": { "state": checks, "failing": failing } })
@@ -88,11 +88,11 @@ fn set(id: &str, kind: &str, tabs: usize, multi: bool) -> Value {
         "tabs": (0..tabs).map(tab).collect::<Vec<_>>(), "recommendations": (0..tabs).map(recs).collect::<Vec<_>>(), "exact": true, "at_ms": 1 })
 }
 
-struct Win<'a> {
-    panel: Entity<Panel>,
+pub(super) struct Win<'a> {
+    pub(super) panel: Entity<Panel>,
     dir: std::path::PathBuf,
-    look: Choice,
-    cx: &'a mut VisualTestContext,
+    pub(super) look: Choice,
+    pub(super) cx: &'a mut VisualTestContext,
 }
 
 impl Drop for Win<'_> {
@@ -104,7 +104,7 @@ impl Drop for Win<'_> {
 
 impl Win<'_> {
     /// The small panel (or the full window) in `look`, on a state of its own.
-    fn open<'a>(cx: &'a mut TestAppContext, name: &str, look: Choice, full: bool, cards: Vec<Value>, prs: Vec<Value>) -> Win<'a> {
+    pub(super) fn open<'a>(cx: &'a mut TestAppContext, name: &str, look: Choice, full: bool, cards: Vec<Value>, prs: Vec<Value>) -> Win<'a> {
         TESTS.set(Some(look));
         // One of its own: the tests run side by side.
         static NTH: AtomicUsize = AtomicUsize::new(0);
@@ -128,7 +128,7 @@ impl Win<'_> {
         w
     }
 
-    fn draw(&mut self) {
+    pub(super) fn draw(&mut self) {
         self.cx.run_until_parked();
         self.cx.update(|window, cx| drop(window.draw(cx)));
     }
@@ -144,7 +144,7 @@ impl Win<'_> {
         self.draw();
     }
 
-    fn at(&mut self, id: &str) -> Option<Bounds<Pixels>> {
+    pub(super) fn at(&mut self, id: &str) -> Option<Bounds<Pixels>> {
         self.cx.debug_bounds(Box::leak(id.to_string().into_boxed_str()))
     }
 
@@ -159,7 +159,7 @@ impl Win<'_> {
 
     /// A click, the `count`th of a quick series as macOS counts them; the
     /// drawing after it hangs for `hang` ms.
-    fn click(&mut self, position: Point<Pixels>, count: usize, hang: u64) {
+    pub(super) fn click(&mut self, position: Point<Pixels>, count: usize, hang: u64) {
         let modifiers = Modifiers::default();
         self.cx.simulate_mouse_move(position, None, modifiers);
         self.cx.simulate_event(MouseDownEvent { position, modifiers, button: MouseButton::Left, click_count: count, first_mouse: false });
@@ -222,7 +222,7 @@ impl Win<'_> {
     }
 
     /// `state.json` and `prs.json` changed.
-    fn now_has(&mut self, cards: Vec<Value>, prs: Vec<Value>) {
+    pub(super) fn now_has(&mut self, cards: Vec<Value>, prs: Vec<Value>) {
         write(&self.dir, cards, prs);
         self.read_again();
     }
@@ -894,5 +894,102 @@ fn a_double_click_on_the_x_puts_one_card_away_on_a_spaces_page(cx: &mut TestAppC
         assert_eq!(w.place("dismiss-d2"), p);
         w.click(p, 1, 0);
         assert!(w.put_away("d2"), "{look:?}: its x is dead");
+    }
+}
+
+/// Every look and window: the small panel and the full one, new and as before.
+const EVERY: [(Choice, bool); 4] = [(Choice::Night, false), (Choice::Night, true), (Choice::Before, false), (Choice::Before, true)];
+
+/// The answer a card has only just put under the pointer takes no press:
+/// nothing is sent, it says so there, and the next calm press goes in.
+#[gpui::test]
+fn what_has_only_just_come_up_takes_no_press_and_says_so(cx: &mut TestAppContext) {
+    for (look, full) in EVERY {
+        let mut w = Win::open(cx, "just", look, full, vec![question("d1"), question("d2")], vec![]);
+        wait(READ);
+        // d1 was settled on the phone: d2 stands in its place.
+        let at = Instant::now();
+        w.now_has(vec![question("d2")], vec![]);
+        let spot = w.answer("d2");
+        w.click(spot, 1, 0);
+        if stalled(at) {
+            continue;
+        }
+        assert!(!w.answered("d2"), "{look:?} {full}: a press right after it came up went in");
+        assert!(w.panel.read_with(w.cx, |p, _| p.still.told()).is_some() && w.at("not-sent").is_some(), "{look:?} {full}: it doesn't say so");
+        w.key_1();
+        assert!(!w.answered("d2") || stalled(at), "{look:?} {full}: a number key right after it came up went in");
+        wait(READ);
+        w.click(spot, 1, 0);
+        assert!(w.answered("d2"), "{look:?} {full}: the calm press is dead");
+        assert!(w.at("not-sent").is_none(), "{look:?} {full}: it is still said of an answer that went in");
+    }
+}
+
+/// A text that comes late pushes the answers down: a press then does nothing until they stood still again.
+#[gpui::test]
+fn an_answer_that_moved_takes_no_press_until_it_stood_still(cx: &mut TestAppContext) {
+    for (look, full) in EVERY {
+        let mut w = Win::open(cx, "moved", look, full, vec![question("d1")], vec![]);
+        wait(READ);
+        let before = w.answer("d1");
+        let mut late = question("d1");
+        late["summary"] = json!("Both were drawn on Monday. The blue one is on the old site, the red one was asked for by two people who test it.");
+        late["detail"] = late["summary"].clone();
+        let at = Instant::now();
+        w.now_has(vec![late], vec![]);
+        let spot = w.answer("d1");
+        assert!(spot.y - before.y > px(4.0), "{look:?} {full}: the test is about nothing, the answers stand where they did");
+        w.click(spot, 1, 0);
+        if stalled(at) {
+            continue;
+        }
+        assert!(!w.answered("d1"), "{look:?} {full}: a press on an answer that had just moved went in");
+        assert_eq!(w.panel.read_with(w.cx, |p, _| p.still.told()), Some(crate::orb::panel::still::No::Moved), "{look:?} {full}");
+        wait(READ);
+        w.click(spot, 1, 0);
+        assert!(w.answered("d1"), "{look:?} {full}: the calm press is dead");
+    }
+}
+
+/// The card changes while the button is down: what stands there when it comes up isn't what was pressed.
+#[gpui::test]
+fn a_card_that_changes_under_a_held_button_takes_nothing(cx: &mut TestAppContext) {
+    for (look, full) in EVERY {
+        let mut w = Win::open(cx, "held", look, full, vec![question("d1")], vec![]);
+        wait(READ);
+        let position = w.answer("d1");
+        let modifiers = Modifiers::default();
+        w.cx.simulate_mouse_move(position, None, modifiers);
+        w.cx.simulate_event(MouseDownEvent { position, modifiers, button: MouseButton::Left, click_count: 1, first_mouse: false });
+        let mut other = question("d1");
+        other["options"] = json!([{ "label": "Delete both", "why": "", "pick": true }, { "label": "Keep both", "why": "" }]);
+        w.now_has(vec![other], vec![]);
+        // Held for as long as an answer has to stand.
+        wait(READ);
+        w.draw();
+        w.cx.simulate_event(MouseUpEvent { position, modifiers, button: MouseButton::Left, click_count: 1 });
+        w.draw();
+        assert!(!w.answered("d1"), "{look:?} {full}: an answer nobody pressed went in");
+    }
+}
+
+/// A merge goes by the same rule: one that has just come up isn't confirmed.
+#[gpui::test]
+fn a_merge_that_has_only_just_come_up_isnt_pressed(cx: &mut TestAppContext) {
+    for (look, full) in EVERY {
+        let mut w = Win::open(cx, "justmerge", look, full, vec![question("d1"), merge(&[57])], vec![pr(57, "dev", "passing")]);
+        wait(READ);
+        let at = Instant::now();
+        w.now_has(vec![merge(&[57])], vec![pr(57, "dev", "passing")]);
+        let spot = w.button();
+        w.click(spot, 1, 0);
+        if stalled(at) {
+            continue;
+        }
+        assert!(!w.merges() && matches!(w.step(57), Step::Idle), "{look:?} {full}: a merge that had just come up took the press");
+        wait(READ);
+        w.click(spot, 1, 0);
+        assert!(w.merges() || !matches!(w.step(57), Step::Idle), "{look:?} {full}: the calm press is dead");
     }
 }

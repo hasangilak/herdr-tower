@@ -412,7 +412,7 @@ pub(super) fn face(d: &Decision) -> String {
 /// A card has shown the same answers for long enough (`shown_ms`) that a
 /// number key is meant for it, not for the one whose place it just took.
 pub(super) fn settled(shown_ms: u64) -> bool {
-    shown_ms >= KEY_GAP_MS
+    shown_ms >= super::still::STOOD_MS
 }
 
 /// The option a key answers: a bare digit (1 is the first; a Persian or
@@ -746,8 +746,8 @@ impl Panel {
         if !look::before() {
             let Some(a) = self.card_answers(d, cx).into_iter().nth(n) else { return false };
             // Out of view, or not what is drawn any more: nobody read it there. The key does nothing.
-            if self.in_view.borrow().contains(&n) && self.as_drawn(&id, cx) {
-                self.do_press(d, a.press, cx);
+            if self.in_view.borrow().contains(&n) {
+                self.press_answer(d, n, a.press, cx);
             }
             return true;
         }
@@ -1565,10 +1565,8 @@ impl Panel {
         let mut acts = acts_row();
         for (i, o) in d.options.iter().enumerate() {
             let (id2, label) = (d.id.clone(), o.label.clone());
-            acts = acts.child(
-                mbtn(format!("act-{id}-{i}"), &o.label, o.pick, (i < 9).then_some(i))
-                    .on_click(cx.listener(move |this, ev, _, cx| if this.meant(ev) { this.answer_plain(&id2, i, &label, cx) })),
-            );
+            let (bid, key) = (format!("act-{id}-{i}"), (i < 9).then_some(i));
+            acts = acts.child(self.stands(mbtn(bid.clone(), &o.label, o.pick, key), bid, key, &o.label, cx, move |this, cx| this.answer_plain(&id2, i, &label, cx)));
         }
         // Who it is about: its sessions, those that wait first.
         let mut who: Vec<&str> = d.sessions.iter().filter(|s| s.waiting).map(|s| s.label()).collect();
@@ -1605,7 +1603,7 @@ impl Panel {
                             gpui_kit::component::input::Textarea::new(&field).appearance(false).bordered(false).small().w_full().text_size(px(14.0)).text_color(g.pill_text),
                         ),
                     )
-                    .child(acts_row().child(mbtn(format!("send-{id}"), "Answer", true, None).on_click(cx.listener(move |this, ev, _, cx| if this.meant(ev) { this.answer_words(&id2, cx) }))))
+                    .child(acts_row().child(self.sends_words(mbtn(format!("send-{id}"), "Answer", true, None), format!("send-{id}"), cx, move |this, cx| this.answer_words(&id2, cx))))
                     .into_any_element()
             }
         };
@@ -1618,7 +1616,7 @@ impl Panel {
                     .items_start()
                     .child(meta_row(Some(tag), &d.space, &d.badge(), format!("{} · {}", d.stake(), d.waited(now))).flex_1().min_w_0())
                     .child(self.hold_mark(d, cx))
-                    .child(dismiss_mark(format!("dismiss-{id}")).on_click(cx.listener(move |this, ev, _, cx| if this.meant(ev) { this.dismiss_card(&d2, cx) }))),
+                    .child(self.stands(dismiss_mark(format!("dismiss-{id}")), format!("dismiss-{id}"), None, "Dismiss", cx, move |this, cx| this.dismiss_card(&d2, cx))),
             )
             .child(card_title(d.headline()))
             // What it is about, as a question's card shows it: in a sentence or two, all of it on request.
@@ -1702,7 +1700,7 @@ impl Panel {
         let note = address.as_deref().and_then(|a| self.show_note(a));
         let mut acts = acts_row();
         if let Some(a) = address {
-            acts = acts.child(mbtn(format!("show-{id}"), "Show in Herdr", true, Some(0)).on_click(cx.listener(move |this, ev, _, cx| if this.meant(ev) { this.show_in_herdr(&a, cx) })));
+            acts = acts.child(self.stands(mbtn(format!("show-{id}"), "Show in Herdr", true, Some(0)), format!("show-{id}"), Some(0), "Show in Herdr", cx, move |this, cx| this.show_in_herdr(&a, cx)));
         }
         let d2 = d.clone();
         card_box(true)
@@ -1712,7 +1710,7 @@ impl Panel {
                     .items_start()
                     .child(meta_row(Some(tag), &d.space, &d.badge(), format!("{} · {}", d.stake(), d.waited(now))).flex_1().min_w_0())
                     .child(self.hold_mark(d, cx))
-                    .child(dismiss_mark(format!("dismiss-{id}")).on_click(cx.listener(move |this, ev, _, cx| if this.meant(ev) { this.dismiss_card(&d2, cx) }))),
+                    .child(self.stands(dismiss_mark(format!("dismiss-{id}")), format!("dismiss-{id}"), None, "Dismiss", cx, move |this, cx| this.dismiss_card(&d2, cx))),
             )
             .child(card_title(&d.title))
             .when(!who.is_empty(), |el| el.child(div().text_size(px(12.0)).text_color(g.faint).truncate().child(who.join(", "))))
@@ -1851,7 +1849,7 @@ mod tests {
         assert_ne!(face(&a), face(&card("d1", "qb", &["Keep the table", "Drop the table"])));
         assert_ne!(face(&a), face(&card("d1", "qa", &["Drop the table", "Keep the table"])));
         // A key that comes right behind the change is for what was there before; half a second on, it counts.
-        assert!(!settled(0) && !settled(KEY_GAP_MS - 1) && settled(KEY_GAP_MS) && settled(5_000));
+        assert!(!settled(0) && !settled(super::super::still::STOOD_MS - 1) && settled(super::super::still::STOOD_MS) && settled(5_000));
     }
 
     fn entry(kind: &str, text: &str, at: u64) -> Entry {
