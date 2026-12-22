@@ -624,6 +624,23 @@ pub mod tests {
         assert!(is_why(&held(Some(8.0), 10).unwrap()) && !is_why("memory is tight: macOS reports memory pressure warning"));
     }
 
+    /// Put away, and the PR it came for is merged; ten minutes later the next
+    /// one has waited 30 minutes. The disk never had room meanwhile.
+    #[test]
+    fn a_card_that_was_put_away_stays_away_until_there_is_room_again() {
+        let (mut s, at) = (Stretch { noted: true, ..Default::default() }, || "14:32".to_string());
+        let card_due = Due { card: true, ..Default::default() };
+        assert_eq!(s.step(Some(8.5), &L, false, 1, at), card_due);
+        assert_eq!(s.step(Some(8.4), &L, false, 1, at), Due::default(), "put away");
+        s.step(Some(8.4), &L, false, 0, at);
+        assert_eq!(s.step(Some(8.3), &L, false, 1, at), Due::default(), "the same little room: they know");
+        assert_eq!(s.step(Some(4.4), &L, false, 1, at), card_due, "almost full: once more");
+        // Room, and then none again: a new one.
+        s.step(Some(30.0), &L, false, 0, at);
+        s.step(Some(9.0), &L, false, 0, at);
+        assert_eq!(s.step(Some(9.0), &L, false, 1, at), card_due);
+    }
+
     fn place(path: &str, whose: &[&str], spaces: &[&str], gb: Option<f64>) -> Place {
         Place { path: path.into(), whose: whose.iter().map(|s| s.to_string()).collect(), spaces: spaces.iter().map(|s| s.to_string()).collect(), gb, ..Default::default() }
     }
