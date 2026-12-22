@@ -3,7 +3,7 @@
 use gpui::TestAppContext;
 use serde_json::{Value, json};
 
-use super::clicks::{EVERY, READ, Win, asked, question, set, wait};
+use super::clicks::{EVERY, READ, Win, asked, merge, pr, question, set, wait};
 use crate::orb::look::Choice;
 
 /// Everything that went out, or waits for its Undo to pass, in words.
@@ -189,5 +189,63 @@ fn a_card_that_isnt_drawn_takes_no_number_key(cx: &mut TestAppContext) {
         number(&mut w, 1);
         assert!(w.answered("d1") || !went(&mut w).is_empty(), "{look:?}: its answers are dead");
         crate::protocol::SENT.set(None);
+    }
+}
+
+/// A failed check is read while its merge card is open (the repair comes first now), or a new commit isn't read yet (it goes again). A key or a
+/// click at that moment never does what only just came there; once that was on the screen, it does what the card says.
+#[gpui::test]
+fn a_press_meant_for_the_old_order_of_a_merge_card_counts_for_no_other(cx: &mut TestAppContext) {
+    use crate::failed::{Came, tests::run};
+    let told = |read: bool| {
+        let mut p = pr(1, "dev", "failing");
+        if read {
+            p["failed"] = json!({ "sha": "sha1", "runs": [run("lint", Came::Failed, "Run lint")] });
+        }
+        p
+    };
+    // (The repair was asked for, the merge anyway is asked about.)
+    let did = |w: &mut Win| {
+        let repair = crate::protocol::SENT.with_borrow(|s| s.iter().flatten().any(|r| r["cmd"] == "resolve_pr"));
+        (repair, w.panel.read_with(w.cx, |p, cx| p.tower.read(cx).acts.steps.contains_key("acme/shop#1")))
+    };
+    let first = |w: &mut Win| -> String {
+        w.panel.update(w.cx, |p, cx| {
+            let d = p.drawn_card(cx).expect("the open card");
+            p.card_answers(&d, cx)[0].label.clone()
+        })
+    };
+    for (look, full) in EVERY.into_iter().filter(|(look, _)| *look != Choice::Before) {
+        for read in [true, false] {
+            for by_key in [true, false] {
+                let what = format!("{look:?} {full}: read {read}, by key {by_key}");
+                let press = |w: &mut Win| {
+                    if by_key {
+                        w.cx.simulate_keystrokes("1");
+                        w.draw();
+                    } else {
+                        let at = w.button();
+                        w.click(at, 1, 0);
+                    }
+                };
+                let mut w = Win::open(cx, "order", look, full, vec![merge(&[1])], vec![told(!read)]);
+                crate::protocol::SENT.set(Some(vec![]));
+                w.here();
+                w.draw();
+                assert_eq!(first(&mut w), if read { "Merge into dev anyway…" } else { "Have it repaired" }, "{what}");
+                wait(READ);
+                w.now_has(vec![merge(&[1])], vec![told(read)]);
+                press(&mut w);
+                let (repair, merge) = did(&mut w);
+                assert!(!if read { repair } else { merge }, "{what}: a press for the old order did the new one's first");
+                if !repair && !merge {
+                    wait(READ);
+                    let says = first(&mut w);
+                    press(&mut w);
+                    assert_eq!(did(&mut w), (says == "Have it repaired", says == "Merge into dev anyway…"), "{what}: {says}");
+                }
+                crate::protocol::SENT.set(None);
+            }
+        }
     }
 }

@@ -2421,9 +2421,10 @@ by GitHub's words: it had a machine, and one of its steps ended in failure.
   as before. For another service's check GitHub doesn't show whether it ran;
   the card says that. Run again on the same commit, a check is read again.
 - **"Have it repaired"** is there when a check really failed (`tower pr
-  resolve <pr>`): the PR's session is told which check, in which step, and
-  the lines of its log that say what failed. It goes through the session's
-  queue. Is that session gone, another one of the space in the PR's repo has
+  resolve <pr>`), as the first answer and the suggested one; merging anyway
+  stands below it and is never suggested. The PR's session is told which
+  check, in which step, and the lines of its log that say what failed. It
+  goes through the session's queue. Is that session gone, another one of the space in the PR's repo has
   it that is free: at its prompt, nothing running or waiting for it, no
   reviewer and no planner. Else a new one is started. Meanwhile the PR is on
   no merge card.
