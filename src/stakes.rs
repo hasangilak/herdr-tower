@@ -198,9 +198,9 @@ mod tests {
             // A thing, not what is asked.
             ("Should the delete button be red?", vec![]),
             ("Put this in the release notes?", vec![]),
-            ("Measure the start times on production again (read-only)?", vec![]),
+            ("Look up the opening hours on production first (read-only)?", vec![]),
             // What something else does.
-            ("A rerun would show whether a full transcript still makes it drop objects.", vec![]),
+            ("A second print would show whether thick paper makes it drop commas.", vec![]),
             // Said on the way to the question.
             ("We could delete the cache. Which database should keep the log?", vec![]),
         ] {
