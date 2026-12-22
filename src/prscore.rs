@@ -787,9 +787,11 @@ const DECLARED: &[(&str, &[&str])] = &[
     ),
     (
         "data",
-        &["delete", "deletes", "deleted", "deleting", "deletion", "erase", "erases", "erased", "erasing", "remove", "removes", "removed", "removing", "removal"],
+        // (Not "remove": plans remove switches and routes.)
+        &["delete", "deletes", "deleted", "deleting", "deletion", "erase", "erases", "erased", "erasing"],
     ),
-    ("secrets", &["token", "tokens", "certificate", "certificates"]),
+    // (Not "tokens": a model's output has them too.)
+    ("secrets", &["certificate", "certificates"]),
     ("migration", &["schema"]),
 ];
 

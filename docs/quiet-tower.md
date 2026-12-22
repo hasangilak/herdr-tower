@@ -2548,7 +2548,7 @@ or `checked` without naming any code, is refused.
 **The plan's escalate list.** The planner wanted a decision on each item. One
 that names a kind the tower knows counts as that kind, under every kind it
 names (`prscore::declared_kinds`, with more words than a title is searched
-for: price, cost, paid, delete, remove, token), and money, deleting, secrets
+for: price, cost, paid, delete, erase), and money, deleting, secrets
 and a migration are then the user's whatever the reviewer says. Any other
 item is the reviewer's to judge, and only into dev: it writes one line per
 item, after the item's words, on why the merge is none of money, customers,

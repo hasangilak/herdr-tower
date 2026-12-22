@@ -4204,13 +4204,17 @@ pub(super) mod tests {
             assert!(s.flags.len() == 1 && items.iter().all(|i| s.reasons[0].contains(i)), "{:?}", s.reasons);
         }
         // Words only a plan's item is searched for: a title that says them flags nothing.
-        for (item, kind) in [("raises the price of the Pro plan", "money"), ("a live test that costs about 5 euros", "money"), ("removes orders older than a year", "data"), ("new tokens for the partner", "secrets")] {
+        for (item, kind) in [("raises the price of the Pro plan", "money"), ("a live test that costs about 5 euros", "money"), ("erases orders older than a year", "data"), ("new certificates for the partner", "secrets")] {
             let s = plan(&[item], false);
             assert_eq!(s.flags, [kind], "{item}");
             assert_eq!(prscore::real_score(item, &[]).flags, Vec::<String>::new(), "{item}, as a title");
             for clear in [true, false] {
                 assert!(matches!(rule(&s, clear), Path::Yours(_)), "{item}, cleared: {clear}");
             }
+        }
+        // Words that say one of these only now and then are its reviewer's to judge.
+        for item in ["removes the off switch of the old editor", "answers may have 1,500 output tokens instead of 900"] {
+            assert_eq!(plan(&[item], false).flags, ["escalate"], "{item}");
         }
     }
 
