@@ -2061,7 +2061,10 @@ impl Asks {
             let first = set.first.clone().unwrap_or_default();
             if let Err(e) = me.take(set, &first, false) {
                 eprintln!("[questions] {id}: nor do its first ones ({e:#})");
-                me.escalate(&id, "no recommendation came in time");
+                // (Unless its other words were taken just now.)
+                if me.get(&id).is_some_and(|s| s.state == card::SetState::default()) {
+                    me.escalate(&id, "no recommendation came in time");
+                }
             }
         });
     }
@@ -4445,6 +4448,18 @@ mod tests {
             let s = a.recommend(&set.id, &code_recs(new, "Keep it"), Some("escalate"), "yours", false).unwrap();
             assert_eq!(code_labels(&s), [stands, "Keep it"]);
             assert_eq!(s.state.decision, Decision::Escalated);
+        }
+        // A step's number in the question, letters on its answers: the brain is told to keep the number, and with it the new words stand.
+        let asks = |q: &str, x: &str, y: &str| json!([{"tab": 0, "question": q, "options": [
+            {"label": x, "why": "simpler", "choice": {"other": "(b)."}}, {"label": y, "why": "smaller", "choice": {"other": "(d)."}}]}]);
+        let old = ("S2-04 as (b) or (d)?", "(b)", "(d)");
+        let new = ("Everyone", "Members only");
+        for (n, question, stands) in [("step", "Who gets the gift note (S2-04)?", true), ("stepless", "Who gets the gift note?", false)] {
+            let set = code_text(&a, n);
+            let why = a.recommend(&set.id, &asks(old.0, old.1, old.2), Some("escalate"), "yours", false).unwrap_err().to_string();
+            assert!(why.contains("number stays, in brackets"), "{why}");
+            let s = a.recommend(&set.id, &asks(question, new.0, new.1), Some("escalate"), "yours", false).unwrap();
+            assert_eq!((s.title.as_str(), code_labels(&s)), if stands { (question, vec![new.0.into(), new.1.into()]) } else { (old.0, vec![old.1.into(), old.2.into()]) });
         }
     }
 

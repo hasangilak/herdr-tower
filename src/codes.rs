@@ -132,9 +132,9 @@ pub fn send_back(texts: &[&str]) -> Option<String> {
     Some(format!(
         "\"{}\" has the code {code} in it. The person who decides sees only the card, not the session's message, so a code says nothing to them. \
          Write each question and each option's label in words that say what it is or does (\"Gift note for everyone, prices first\", not \"(d) and (c)\"). \
-         A bug's or step's number may stand in brackets behind its words (\"the gift note (S2-04)\"). Every file, branch, ticket, PR and amount stays \
-         exactly as you wrote it, and so does the name of whatever would be deleted, merged or deployed. Keep the codes in the reply the session gets, \
-         and run the command again now.",
+         A bug's or step's number stays, in brackets behind its words (\"the gift note (S2-04)\"). Every file, branch, ticket, PR and amount stays \
+         exactly as you wrote it, and so does the name of whatever would be deleted, merged or deployed: words that lose one are not taken. \
+         Keep the codes in the reply the session gets, and run the command again now.",
         crate::agenda::clip(text, 120)
     ))
 }
