@@ -861,6 +861,15 @@ pub struct Real {
     pub watches: super::watch::Watches,
 }
 
+/// The user's card for a review that is stuck: one for its session and its
+/// reviewer (those `who` finds alive), who both hear the answer.
+fn raise_stuck(decisions: &super::decisions::Decisions, r: &Review, who: impl Fn(&str, &str) -> Option<crate::decisions::Who>) -> (crate::decisions::Raised, crate::decisions::Decision, bool) {
+    let (text, detail, options) = reviews::stuck_decision(r);
+    let both = [who(&r.owner, &r.owner_name), who(&r.reviewer, &r.reviewer_name)];
+    let raise = crate::decisions::Raise { space: Some(r.space.clone()), who: None, why: "review".into(), text, detail, options, by_tower: true };
+    decisions.raise_for(raise, both.into_iter().flatten().collect())
+}
+
 impl Hands for Real {
     fn terminal(&self, address: &str) -> Option<Value> {
         crate::hc::get(address)
@@ -926,18 +935,13 @@ impl Hands for Real {
     }
 
     fn raise(&self, r: &Review) -> Option<String> {
-        let (title, detail, options) = reviews::stuck_decision(r);
+        let title = reviews::stuck_decision(r).0;
         let who = |address: &str, name: &str| -> Option<crate::decisions::Who> {
             let t = crate::hc::get(address).filter(|t| t["state"] == "live")?;
             let name = if name.is_empty() { crate::hc::spoken_name(&t) } else { name.to_string() };
             Some(crate::decisions::Who::new(address, &name))
         };
-        let base = crate::decisions::Raise { space: Some(r.space.clone()), who: who(&r.owner, &r.owner_name), why: "review".into(), text: title.clone(), detail, options, by_tower: true };
-        let (raised, _, told) = self.decisions.raise(base.clone());
-        // The reviewer is in it too: the answer goes to both.
-        if let Some(w) = who(&r.reviewer, &r.reviewer_name) {
-            self.decisions.raise(crate::decisions::Raise { who: Some(w), ..base });
-        }
+        let (raised, _, told) = raise_stuck(&self.decisions, r, who);
         let entry = crate::history::Entry {
             kind: "raised".into(),
             id: Some(raised.id.clone()),
@@ -1797,5 +1801,26 @@ mod tests {
         bring(&prs, &reviews.path);
         assert_eq!(prs.get(k).unwrap().review.unwrap().base, "dev");
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// The user's answer on a stuck review reaches its session and its
+    /// reviewer: one card, put for them both. One of them gone, it is the
+    /// other's; and raised again, it is that card.
+    #[test]
+    fn a_stuck_reviews_answer_reaches_both_its_session_and_its_reviewer() {
+        let r = Review { key: "acme/shop#12".into(), repo: "acme/shop".into(), number: 12, space: "Shop".into(), owner: "t1".into(), reviewer: "t2".into(), rounds: 3, critical: 1, line: "totals lose cents".into(), ..Default::default() };
+        for (alive, hear) in [(vec!["t1", "t2"], vec!["t1", "t2"]), (vec!["t2"], vec!["t2"]), (vec!["t1"], vec!["t1"])] {
+            let decisions = super::super::decisions::Decisions::new(crate::daemon::state::Shared::new(crate::daemon::state::State::new("ptt", "test", "test")));
+            let put = || raise_stuck(&decisions, &r, |a, n| alive.contains(&a).then(|| crate::decisions::Who::new(a, n)));
+            let (raised, d, _) = put();
+            assert!(raised.fresh && !put().0.fresh);
+            match crate::decisions::act(&d, &serde_json::json!({ "choice": 1 }), true).unwrap() {
+                crate::decisions::Act::Send { to, text, .. } => {
+                    assert_eq!(to.iter().map(|w| w.address.as_str()).collect::<Vec<_>>(), hear);
+                    assert!(text.contains("the user sides with the reviewer"), "{text}");
+                }
+                other => panic!("{other:?}"),
+            }
+        }
     }
 }

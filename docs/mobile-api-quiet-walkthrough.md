@@ -402,7 +402,7 @@ GET /v1/decisions
 }
 ```
 
-The same thing raised again about the other session is the same decision (section 10 shows the two events):
+The same thing raised again about the other session was the same decision when this was recorded (section 10 shows the two events). Since December 2026 it is a decision of its own, with its own id, and its answer goes to its own session; only the very same raise about the same session still counts up:
 
 ```
 on the Mac$ tower raise t4 --why design "tabs or a sidebar for the settings"

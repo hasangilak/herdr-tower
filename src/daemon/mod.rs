@@ -1703,11 +1703,10 @@ impl Daemon {
     }
 
     /// `tower raise`: a decision for the user (`decisions`), kept in the
-    /// history (kind `raised`). One decision per space and line: the first
-    /// raise is shown and said once, as a session that needs the user is;
-    /// the same thing raised again (or one the tower already shows: a merge,
-    /// a session's own wait) joins that decision and says nothing, unless
-    /// the tower tells everything.
+    /// history (kind `raised`), shown and said once, as a session that needs
+    /// the user is. The very same raise while its card is open (or a merge
+    /// whose card the tower shows) is that card and says nothing, unless the
+    /// tower tells everything (`decisions::Book::raise`).
     fn raise(&self, session: &str, why: &str, text: &str, detail: &str, options: Option<serde_json::Value>, from: Option<&str>) -> Response {
         let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
         if text.is_empty() {
@@ -1761,7 +1760,7 @@ impl Daemon {
                 store.mentioned(&linked, &address, &name, space.as_deref(), true);
             }
         }
-        // (Who raised it isn't known: the session itself, so a card of its own.)
+        // (Who raised it isn't known: the session itself, so never on a card for the whole account.)
         let by_tower = from.and_then(crate::hc::get).is_some_and(|t| brain::brain_of(&t).is_some());
         let (raised, d, told) =
             self.decisions.raise(crate::decisions::Raise { space: space.clone(), who, why: why.trim().to_string(), text: text.clone(), detail: crate::hc::clean(detail), options: choices, by_tower });

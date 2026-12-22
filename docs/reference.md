@@ -136,8 +136,8 @@ own view, off the orb's number and out of the main queue (`unfollow`,
 asks that the tower leaves to you, a turn that ended waiting for you, the
 pull requests of one repo waiting for your merge in one space, something
 the brain raised (`tower raise`), or a task that failed again after the
-tower sent it once more. The same thing from several sessions of a space is
-one decision with all of them waiting, told once. They form **the queue**,
+tower sent it once more. Each session's question and each raise is a decision
+of its own; your answer goes to who is on its card. They form **the queue**,
 ordered by sessions waiting × how long they have waited, heaviest first.
 `tower decisions` lists it; `tower answer <id> --choice <n>` or `--other
 "<your words>"` answers one, `tower dismiss <id>` takes one off. A decision
@@ -1501,9 +1501,9 @@ for **Herdr Core**, because the voice runs in a Herdr terminal.
   you, a session whose turn ended waiting for you, the PRs of a repo
   waiting for your merge (one decision per repo and space, into dev before
   into main), what the brain raised, a task that failed again after the
-  tower sent it once more. The same thing from several sessions of a space
-  is one decision with all of them waiting, told once; they are ordered by
-  sessions waiting × how long. A merge outlives the session that opened
+  tower sent it once more. Each session's question and each raise is a
+  decision of its own, told once; they are ordered by sessions waiting ×
+  how long. A merge outlives the session that opened
   its PR: it goes when the PR no longer waits, or with its space. A
   session that only says it is ready or
   waiting for instructions, with nothing asked of it, is none. `tower space
