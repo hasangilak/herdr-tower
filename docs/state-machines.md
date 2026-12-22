@@ -242,12 +242,12 @@ pub enum ItemState {
     WaitingFor(Vec<u64>),
     /// Waits for its session to be ready (idle/done, gap and take rules).
     Waiting,
-    /// Claimed on disk before typing; `turn_before` decides after a crash.
+    /// Claimed on disk before typing; the transcript, else `turn_before`, decides after a crash.
     Claimed { since_ms: u64, turn_before: Option<u64> },
     /// Won't go on its own; the brain was told once.
     Parked(ParkWhy),
 }
-pub enum ParkWhy { Gone, Replaced, AfterCancelled, StartFailed }
+pub enum ParkWhy { Gone, Replaced, AfterCancelled, StartFailed, NotTaken }
 
 pub enum DeliveryState { Sent, Taken, Finished }   // Delivered{taken, finished}
 // Removed from `items`: Delivered (moved to `delivered`) or Cancelled (id in `cancelled`).
@@ -262,9 +262,12 @@ pub enum DeliveryState { Sent, Taken, Finished }   // Delivered{taken, finished}
 | ToStart | ToStart | too little room on the disk, without `--force` (`tower queue force`): it waits, its space's tower is told once | `start_round` |
 | ToStart | Delivered / Parked(StartFailed) | started, or `tower start` failed | `start_round` |
 | Waiting | Claimed | the session is ready and may take it (`may_send`) | `deliver` |
-| Claimed | Delivered(Sent) | `hc send` succeeded | `went_in` |
+| Claimed | Delivered(Sent) | typed, and it is in the session's transcript (`arrived`); where no transcript can say: `hc send` succeeded and saw a turn start | `went_in` |
 | Claimed | Waiting (tries+1) | `hc send` failed | `deliver` |
-| Claimed | Delivered / Waiting | at start: did the turn count move? | `recover` |
+| Claimed | Waiting (`lost`+1) | typed, and it didn't reach the session | `lost` |
+| Claimed | Delivered / Waiting | at start: is it in the transcript? (none to ask: did the turn count move?) | `recover` |
+| Waiting (tried before) | Delivered(Sent) | before it is typed again: it is in the transcript after all | `deliver` |
+| Waiting | Parked(NotTaken) | lost three times (a message goes back to its sender, a note is let go) | `lost` |
 | Waiting / WaitingFor | Parked(Gone) | the session is exited or gone | `session_round` → `park` |
 | Waiting / WaitingFor | Parked(Replaced) | same address, other `created_ms` | `session_round` |
 | Parked | Waiting | `tower queue retarget <id> <session>` | `retarget_with` |

@@ -2,6 +2,7 @@
 
 pub mod acts;
 pub mod agendas;
+mod arrived;
 pub mod automerge;
 pub mod askback;
 pub mod asks;

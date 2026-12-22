@@ -2559,6 +2559,7 @@ fn parked_why(why: &str, session: &str) -> String {
         "replaced" => format!("{session} is another terminal now; the instruction is parked in the queue"),
         "after-cancelled" => "what it waited for was cancelled; it's parked in the queue".into(),
         "start-failed" => "its session couldn't be started; it's parked in the queue".into(),
+        "not-taken" => format!("it was typed into {session} and never reached it; it's parked in the queue"),
         other => format!("parked in the queue ({other})"),
     }
 }

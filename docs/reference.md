@@ -1513,8 +1513,13 @@ for **Herdr Core**, because the voice runs in a Herdr terminal.
   queued instructions don't follow). A turn counted by Herdr that ended
   since the last look is a finish, even if nobody saw it working.
 - The send queue (`tower queue`) claims an instruction on disk before it
-  types it, and after a restart checks Herdr's turn count: moved means it
-  went in, so nothing is typed twice. A session that ends parks what waits
+  types it, and counts it as delivered once it is in the session's
+  transcript (`src/daemon/arrived.rs`): what a session shows in place of its
+  input box can take the keys. What didn't arrive is typed again when the
+  session is free, after one more look whether it came late, so nothing is
+  typed twice; after three times it is parked and its tower told. Where no
+  transcript can be read (Codex, another machine, a `/command`), Herdr's
+  word and its turn count say so. A session that ends parks what waits
   for it (`retarget` or `cancel`); a machine out of reach is waited for,
   not given up on. What you type in a session's own terminal is checked
   against what waits for it, and a message your words already cover ("merged

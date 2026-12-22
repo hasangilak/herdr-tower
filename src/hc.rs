@@ -405,6 +405,12 @@ pub fn send(terminal: &str, text: &str) -> Result<()> {
 /// `send`, only while the terminal's status is exactly `status` (`idle`,
 /// `working`): hc looks again as it types, and refuses otherwise.
 pub fn send_if(terminal: &str, text: &str, status: Option<&str>) -> Result<()> {
+    send_started(terminal, text, status).map(drop)
+}
+
+/// `send_if`, and whether hc saw the program start on it (it waits a few
+/// seconds for that). While the program works it can't tell, and says yes.
+pub fn send_started(terminal: &str, text: &str, status: Option<&str>) -> Result<bool> {
     let text = clean(text);
     let _typing = typing(terminal);
     let mut args = vec!["send", "--json"];
@@ -417,7 +423,12 @@ pub fn send_if(terminal: &str, text: &str, status: Option<&str>) -> Result<()> {
         let msg = if out.stderr.trim().is_empty() { out.stdout.trim() } else { out.stderr.trim() };
         bail!("{msg}");
     }
-    Ok(())
+    Ok(started(&out.stdout))
+}
+
+/// What `hc send --json` printed says a turn started (an hc that doesn't say: yes).
+fn started(printed: &str) -> bool {
+    serde_json::from_str::<Value>(printed.trim()).ok().and_then(|v| v["started"].as_bool()).unwrap_or(true)
 }
 
 /// Text fit to type into a terminal: no control characters (an escape or a
@@ -430,6 +441,13 @@ pub fn clean(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_hc_says_of_a_start_is_read() {
+        assert!(!started(r#"{"started":false,"status":"done","turn":4}"#));
+        assert!(started(r#"{"started":true,"status":"working","turn":2}"#));
+        assert!(started("") && started("sent") && started("{}"), "an hc that doesn't say");
+    }
 
     #[test]
     fn a_turn_over_with_a_shell_left_running_is_done() {
