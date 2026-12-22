@@ -680,10 +680,32 @@ pub fn transcript_of(pid: u32) -> Option<String> {
     Some(tail.split_once('\n').map(|(_, rest)| rest.to_string()).filter(|_| start > 0).unwrap_or(tail))
 }
 
-/// `CLAUDE_CONFIG_DIR` in a process's environment (its value may have spaces).
-fn config_dir_of(pid: u32) -> Option<std::path::PathBuf> {
+/// A process's command and its environment, as `ps` shows them.
+fn command_and_env(pid: u32) -> Option<String> {
     let out = std::process::Command::new("ps").args(["-E", "-ww", "-p", &pid.to_string(), "-o", "command="]).output().ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn config_dir_of(pid: u32) -> Option<std::path::PathBuf> {
+    config_dir_in(&command_and_env(pid)?)
+}
+
+/// The `.claude.json` a running Claude Code keeps its account's things in.
+pub fn claude_json_of(pid: u32) -> Option<std::path::PathBuf> {
+    claude_json_in(&command_and_env(pid)?, &dirs::home_dir()?)
+}
+
+/// In its config folder; in `home` itself when it has none set. None when
+/// its environment can't be seen: that isn't one without a folder set.
+fn claude_json_in(text: &str, home: &std::path::Path) -> Option<std::path::PathBuf> {
+    if !text.contains(" HOME=") {
+        return None;
+    }
+    Some(config_dir_in(text).unwrap_or_else(|| home.to_path_buf()).join(".claude.json"))
+}
+
+/// `CLAUDE_CONFIG_DIR` in a process's environment (its value may have spaces).
+fn config_dir_in(text: &str) -> Option<std::path::PathBuf> {
     let i = text.find(" CLAUDE_CONFIG_DIR=")? + " CLAUDE_CONFIG_DIR=".len();
     let rest = &text[i..];
     // Up to the next ` NAME=` (variables are upper-case words).
@@ -4634,6 +4656,19 @@ mod tests {
 
     /// A turn end that asks the user outright is theirs, never "asks nothing"
     /// (the eight of 14 Nov's audit, and the Android session's "Want me to do both?").
+    /// Whose usage is read hangs on this folder: a process whose environment
+    /// can't be seen isn't taken for one on the default account.
+    #[test]
+    fn the_file_claude_code_keeps_its_account_in_is_its_own_folders() {
+        let home = std::path::Path::new("/Users/me");
+        let at = |text: &str| claude_json_in(text, home).map(|p| p.display().to_string());
+        assert_eq!(at("claude -n app HOME=/Users/me TERM=xterm").as_deref(), Some("/Users/me/.claude.json"));
+        assert_eq!(at("claude HOME=/Users/me CLAUDE_CONFIG_DIR=/Users/me/.claude-accounts/work TERM=xterm").as_deref(), Some("/Users/me/.claude-accounts/work/.claude.json"));
+        assert_eq!(at("claude CLAUDE_CONFIG_DIR=/Users/me/Library/Application Support/x/home HOME=/Users/me").as_deref(), Some("/Users/me/Library/Application Support/x/home/.claude.json"));
+        assert_eq!(at("claude -n app"), None, "its environment isn't shown");
+        assert_eq!(at(""), None, "it is gone");
+    }
+
     #[test]
     fn a_message_that_asks_the_user_outright() {
         assert!(asks_directly("I can close 2, 3 and 4 now.\n\nThat's the herder-tower session's code (`t12w`), so I'd ask it to add one rather than edit its repo. Want me to do both?"));

@@ -144,7 +144,7 @@ fn on_available_account(argv: Vec<String>) -> Vec<String> {
 
 fn on_account(argv: Vec<String>) -> Vec<String> {
     let (Ok(list), Some(cca)) = (crate::accounts::list(), crate::accounts::cca_bin()) else { return argv };
-    match (list.first(), crate::failover::first_available(&list, crate::history::now_ms())) {
+    match (list.first(), crate::accounts::default_of(&list)) {
         (Some(first), Some(other)) if first.name != other => {
             eprintln!("[brains] the {} account is out of usage: a brain starts on {other}", first.name);
             [cca.to_string_lossy().into_owned(), other].into_iter().chain(argv.into_iter().skip(1)).collect()

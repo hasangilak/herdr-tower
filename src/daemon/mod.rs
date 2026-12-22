@@ -1299,7 +1299,7 @@ impl Daemon {
                     let v = self.failover.limited(hit);
                     eprintln!("[failover] {}: {v}", event.terminal);
                 }
-                // A turn that went through on an account the tower has out: it has usage again (a limit reset).
+                // A turn that went through on an account that is out: a limit reset used, or paid usage credits.
                 if let Some(turn) = failover::Turn::of(&event, &change, was.as_ref(), sessions::registry().get(&event.terminal).as_ref()) {
                     let v = self.failover.worked(&failover::Turn { t: terminal.clone(), ..turn });
                     if v["back"] == true {
@@ -1354,7 +1354,7 @@ impl Daemon {
                 let v = match action.as_str() {
                     "" | "status" | "list" => Ok(self.failover.status()),
                     "move" => self.failover.move_by_hand(target.trim(), Some(account.trim()).filter(|a| !a.is_empty())),
-                    "clear" => Ok(self.failover.clear()),
+                    "clear" => self.failover.clear(&target),
                     other => Err(anyhow::anyhow!("tower failover {other}: use status, move or clear")),
                 };
                 return match v {
