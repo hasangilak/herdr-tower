@@ -7,6 +7,7 @@ pub mod asks;
 pub mod brains;
 pub mod card;
 mod book;
+pub mod claude_code;
 pub mod decisions;
 mod desk;
 pub mod failover;
@@ -345,6 +346,8 @@ pub fn run() -> Result<()> {
     reopen::Reopen::open(decisions.clone()).start();
     // Herdr's window, checked every minute: hung while Herdr runs, the user is told on one card.
     herdr::start(decisions.clone());
+    // Claude Code updates: what of each may touch what the tower reads, on one card per version.
+    claude_code::start(decisions.clone());
     // A session or a tower at its Claude account's usage limit, moved to the next account with usage.
     let failover = failover::Failover::open(decisions.clone(), sendq.clone());
     failover.start();

@@ -26,6 +26,7 @@ mod relay;
 mod scoring;
 mod chat;
 mod choices;
+mod claude_code;
 mod command;
 mod config;
 mod covered;
@@ -402,6 +403,29 @@ enum Cmd {
     /// lists the line, `bump <id>` puts one first, `drop <id>` takes it out, `next` opens the first
     /// when there is room, `pause` holds the whole line (no bug space opens by itself, those at work
     /// go on) until `play`, `cap [<n>] [--sessions <n>]` sets the caps. `tower finding list|show <id>`.
+    /// Claude Code updates, read for what the tower reads. When the newest installed Claude Code
+    /// changes, the daemon matches its changelog lines (since the last version read) and the text
+    /// new in its binary against what the tower parses (hook events and fields, dialog footers,
+    /// usage-limit wording, launch flags, transcript fields, /btw, the status line's rate_limits),
+    /// and raises one card per version when anything matches: "Look into it" files a finding in
+    /// the tower's own repo, "Dismiss" does nothing. `status` (default): what was handled;
+    /// `changes [--since <version>] [--to <version>] [--changelog <file>] [--json]`: the matches
+    /// for a range, printed, no card (`--changelog`: a copy of the changelog instead of fetching it).
+    ClaudeCode {
+        #[arg(default_value = "status")]
+        action: String,
+        /// From after this version (default: the installed one before `--to`).
+        #[arg(long)]
+        since: Option<String>,
+        /// Up to this version (default: the newest installed).
+        #[arg(long)]
+        to: Option<String>,
+        /// The changelog from this file (markdown), not fetched.
+        #[arg(long)]
+        changelog: Option<std::path::PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
     #[command(visible_alias = "findings")]
     Finding {
         /// report, published, list, show, queue (the default: what waits
@@ -1266,6 +1290,7 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Automerge { action } => automerge_cmd(&action),
         Cmd::Deploys { action, words, space } => deploys_cmd(&action, &words.join(" "), space.as_deref(), &deploys::path(), history::now_ms()).map(|l| println!("{l}")),
         Cmd::Youtrack { action, args } => youtrack_cmd(&action, &args),
+        Cmd::ClaudeCode { action, since, to, changelog, json } => claude_code::cmd(&action, since.as_deref(), to.as_deref(), changelog.as_deref(), json),
         Cmd::TodoTools { action } => todo_tools_cmd(&action),
         Cmd::Advisor { model } => advisor_cmd(&model),
         Cmd::Scoring { action, value, low, medium, json } => scoring_cmd(&action, value.as_deref(), low, medium, json),

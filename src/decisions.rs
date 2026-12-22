@@ -93,6 +93,10 @@ pub const HERDR_WHY: &str = "herdr";
 /// (`always:<kind>`), and its `why`.
 pub const ALWAYS_KEY: &str = "always:";
 pub const ALWAYS_WHY: &str = "always";
+/// What of a Claude Code update may touch the tower (`crate::claude_code`):
+/// a card per version (`claude-code:<version>`), and its `why`.
+pub const CLAUDE_CODE_KEY: &str = "claude-code:";
+pub const CLAUDE_CODE_WHY: &str = "claude-code";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -527,7 +531,7 @@ pub struct PrNote {
 impl Decision {
     /// `tower raise`d by a brain: not a question's card, nor one of the tower's own.
     pub fn raised_by_a_brain(&self) -> bool {
-        matches!(self.kind, Kind::Raised | Kind::Choice) && ![REOPEN_WHY, ACCOUNTS_WHY, HERDR_WHY, PLAN_WHY, ALWAYS_WHY, "review"].contains(&self.why.as_str())
+        matches!(self.kind, Kind::Raised | Kind::Choice) && ![REOPEN_WHY, ACCOUNTS_WHY, HERDR_WHY, PLAN_WHY, ALWAYS_WHY, CLAUDE_CODE_WHY, "review"].contains(&self.why.as_str())
     }
 
     /// On hold: out of the count and never told (see `Hold`).
@@ -738,7 +742,7 @@ pub fn rule_for(kind: Kind, why: &str, title: &str, space: Option<&str>, answer:
         return None;
     }
     // What to put back after a restart, and waiting for an account's reset, are asked each time.
-    if why == REOPEN_WHY || why == ACCOUNTS_WHY || why == PLAN_WHY || why == HERDR_WHY || why == ALWAYS_WHY {
+    if why == REOPEN_WHY || why == ACCOUNTS_WHY || why == PLAN_WHY || why == HERDR_WHY || why == ALWAYS_WHY || why == CLAUDE_CODE_WHY {
         return None;
     }
     if always_yours(title) || always_yours(why) || always_yours(answer) {
@@ -2116,6 +2120,12 @@ impl Book {
         self.own_card(&format!("{ALWAYS_KEY}{kind}"), ALWAYS_WHY, Some(card), now)
     }
 
+    /// What of Claude Code `version` may touch the tower (`crate::claude_code::card`):
+    /// its card, raised or changed in place while it is open.
+    pub fn claude_code(&mut self, version: &str, card: crate::failover::Card, now: u64) -> Option<Raised> {
+        self.own_card(&format!("{CLAUDE_CODE_KEY}{}", version.trim()), CLAUDE_CODE_WHY, Some(card), now)
+    }
+
     /// A card of the tower's own, one of its kind (`key`): raised, changed
     /// in place, or stopped (None).
     fn own_card(&mut self, key: &str, why: &str, card: Option<crate::failover::Card>, now: u64) -> Option<Raised> {
@@ -2692,6 +2702,8 @@ pub enum Act {
     SendEach { to: Vec<(Who, String)>, label: String },
     /// More for a merge card's PRs: each session gets its PRs' message (address, text); the card stays open for the merge.
     PrNote { to: Vec<(String, String)>, prs: Vec<String>, text: String },
+    /// A Claude Code update's changes: looked into (a finding in the tower's own repo), or dismissed.
+    ClaudeCode { version: String, look: bool, label: String },
 }
 
 /// What a PR's session is sent when the user asks for more on its merge
@@ -2854,6 +2866,28 @@ pub fn act(d: &Decision, body: &Value, submit: bool) -> Result<Act> {
                 (None, None) => bail!("give {{\"choice\": 0}} (always do this) or {{\"choice\": 1}} (keep asking me)"),
             };
             Ok(Act::Always { kind, yes, label })
+        }
+        // A Claude Code update's changes: a finding for the tower's own repo, or nothing.
+        Kind::Choice if d.why == CLAUDE_CODE_WHY => {
+            let version = d.key.strip_prefix(CLAUDE_CODE_KEY).unwrap_or("").to_string();
+            let (look, label) = match (choice, other) {
+                (Some(n), _) => {
+                    let o = option(n)?;
+                    (o.text == crate::claude_code::LOOK, o.label.trim().to_string())
+                }
+                (None, Some(text)) => {
+                    let l = text.to_lowercase();
+                    let ws: Vec<&str> = l.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+                    let no = ws.iter().any(|w| matches!(*w, "dismiss" | "no" | "nothing" | "ignore" | "skip" | "don" | "not" | "never"));
+                    let yes = ws.iter().any(|w| matches!(*w, "look" | "yes" | "check" | "investigate" | "fix" | "finding" | "do"));
+                    if no == yes {
+                        bail!("{}: say \"look into it\" or \"dismiss\"", d.id);
+                    }
+                    (yes, text.to_string())
+                }
+                (None, None) => bail!("give {{\"choice\": 0}} (look into it) or {{\"choice\": 1}} (dismiss)"),
+            };
+            Ok(Act::ClaudeCode { version, look, label })
         }
         // Herdr not answering: the user restarts it; nothing is sent, nothing done.
         Kind::Choice if d.why == HERDR_WHY => {
