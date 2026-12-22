@@ -4349,16 +4349,20 @@ mod tests {
             let set = QuestionSet { id: id.into(), recommendations: Some(vec![crate::questions::TabRecs { tab: 0, options: vec![rec] }]), ..ends("t1", "Shall I sort the list by name?") };
             asked(&set).unwrap()
         };
-        for over in [State::Answered, State::Stopped] {
+        // (Stopped with its session still on it: it went into the PR's merge card.)
+        for (over, on_it) in [(State::Answered, false), (State::Stopped, false), (State::Stopped, true)] {
             for (label, sends, same) in [("Sort it", "Sort it.", true), ("Keep it", "Keep it.", false), ("Sort it", "Sort it by date.", false)] {
                 let mut b = Book::default();
                 let id = b.sync_questions(&[asks("Sort it", "Sort it.", "q1")], &|_| State::Stopped, MIN).fresh[0].clone();
                 b.claim_told(&id);
-                b.sync_questions(&[], &|_| over, 2 * MIN);
+                if on_it {
+                    b.close(&id, over, 2 * MIN);
+                } else {
+                    b.sync_questions(&[], &|_| over, 2 * MIN);
+                }
                 let again = b.sync_questions(&[asks(label, sends, "q2")], &|_| State::Stopped, 3 * MIN).fresh[0].clone();
-                // (One that only stopped had left its session by then: a new card, as before.)
-                let back = same && over == State::Answered;
-                assert_eq!((again == id, b.open[0].told), (back, back), "{over:?}, {label}: {sends}");
+                let back = same && (over == State::Answered || on_it);
+                assert_eq!((again == id, b.open[0].told), (back, back), "{over:?}, on it: {on_it}, {label}: {sends}");
                 assert_eq!((b.open.len(), b.open[0].options[0].label.as_str()), (1, label));
             }
         }
