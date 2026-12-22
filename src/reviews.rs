@@ -588,7 +588,7 @@ pub fn untouched_decision(r: &Review) -> (String, String, Vec<crate::decisions::
     let title = format!("For a day nobody has fixed what the reviewer found in PR #{} ({}): {on}", r.number, r.repo);
     let detail = format!("{}\nIts session, {}, has stopped without a fix or a word. The reviewer is {}. The PR isn't merged meanwhile.", r.url, name(&r.owner_name, &r.owner), name(&r.reviewer_name, &r.reviewer));
     let about = format!("About the review of PR #{} ({})", r.number, r.repo);
-    let opt = |label: &str, why: &str, pick: bool, text: String| crate::decisions::Opt { label: label.into(), why: why.into(), pick, answers: Value::Null, text };
+    let opt = |label: &str, why: &str, pick: bool, text: String| crate::decisions::Opt { label: label.into(), why: why.into(), pick, text, ..Default::default() };
     let (n, repo, key) = (r.number, &r.repo, &r.key);
     let options = vec![
         opt("Have it fixed", "its session fixes it now, and its reviewer looks again", true, format!("{about}: the user wants it fixed. Fix what the reviewer found, push, and run tower review fixed {key} \"<what you changed>\".")),
