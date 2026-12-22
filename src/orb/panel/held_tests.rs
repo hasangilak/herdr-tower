@@ -590,7 +590,7 @@ fn what_stands_above_the_card_stays_in_reach(cx: &mut TestAppContext) {
             // The wheel goes back up to its first line.
             for _ in 0..5 {
                 let position = gpui::point(gpui::px(500.0), gpui::px(300.0));
-                w.cx.simulate_event(gpui::ScrollWheelEvent { position, delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(200.0))), ..Default::default() });
+                w.cx.simulate_event(gpui::ScrollEvent { position, delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(200.0))), ..Default::default() });
                 w.draw();
             }
             assert!(top(&mut w) >= was - 1.0, "{look:?} {high}: {was} {}", top(&mut w));
