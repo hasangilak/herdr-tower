@@ -2663,6 +2663,7 @@ pub(super) mod tests {
         let id = say(true).expect("said");
         let card = d.get(&id).unwrap();
         assert!(card.title.contains("more than low-risk PRs") && card.detail.contains("a database migration") && card.detail.contains("main or prod"), "{card:?}");
+        assert!(card.detail.starts_with("Until you answer, it merges low-risk PRs only, as before."), "{card:?}");
         assert!(say(true).is_none(), "once");
         // What each answer does; words that don't plainly say which do nothing.
         let act = |body: Value| crate::decisions::act(&card, &body, true);
@@ -2677,7 +2678,7 @@ pub(super) mod tests {
         let (none, said) = (dir.join("none.toml"), |n: &str| dir.join(format!("said-{n}")));
         d.dismiss(&id).unwrap();
         let id = say_wider(&d, &none, &said("a"), true).expect("said");
-        assert!(d.get(&id).unwrap().detail.starts_with("Until this update every merge was yours."));
+        assert!(d.get(&id).unwrap().detail.starts_with("Until you answer, every merge stays yours, as before."));
         d.dismiss(&id).unwrap();
         // A fresh install, one that set it since, and an old off: never.
         std::fs::write(&config, "[prs]\nauto_merge = true\n").unwrap();
