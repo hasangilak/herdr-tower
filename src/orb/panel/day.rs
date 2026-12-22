@@ -13,6 +13,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, Context, FontWeight, SharedString, Window, div, px};
 
 use super::home::{CARD, LINE, SOFT, sign};
+use super::keys::Reach as _;
 use super::{AMBER, CYAN, DONE, Panel, card, clock, day_label};
 use crate::history::{self, Entry};
 use crate::orb::look::{self, fill, glass, rgb, rgba, track};
@@ -257,7 +258,7 @@ impl Panel {
         let moving = missions.working();
         let done: usize = self.finished_now(cx).iter().map(Finished::count).sum();
         let word = |id: &'static str, text: String| {
-            div().id(id).flex_none().cursor_pointer().rounded(px(6.0)).hover(|s| s.text_color(glass().text)).child(text)
+            div().id(id).reach().flex_none().cursor_pointer().rounded(px(6.0)).hover(|s| s.text_color(glass().text)).child(text)
         };
         let mut row = h_flex().gap(px(6.0)).items_center();
         row = match moving {
@@ -344,6 +345,7 @@ impl Panel {
             rows = rows.child(
                 h_flex()
                     .id(SharedString::from(format!("moving-{}", m.name)))
+                    .reach()
                     .w_full()
                     .gap(px(9.0))
                     .items_start()
@@ -407,6 +409,7 @@ impl Panel {
             rows = rows.child(
                 h_flex()
                     .id(SharedString::from(key.clone()))
+                    .reach()
                     .w_full()
                     .gap(px(9.0))
                     .items_start()
@@ -437,6 +440,7 @@ impl Panel {
                             .children(changes.into_iter().map(|(n, title, url)| {
                                 h_flex()
                                     .id(SharedString::from(format!("{key}-{n}")))
+                                    .reach()
                                     .w_full()
                                     .gap(px(7.0))
                                     .items_start()
@@ -469,6 +473,7 @@ impl Panel {
     pub(super) fn more_line(&mut self, key: &'static str, all: bool, more: String, cx: &mut Context<Self>) -> AnyElement {
         div()
             .id(key)
+            .reach()
             .px(px(12.0))
             .py(px(4.0))
             .rounded(px(10.0))
@@ -496,6 +501,7 @@ impl Panel {
             .child(
                 h_flex()
                     .id(key)
+                    .reach()
                     .gap(px(6.0))
                     .px(px(4.0))
                     .py(px(3.0))

@@ -24,6 +24,7 @@ use serde_json::json;
 
 use super::home::Once as _;
 use super::home::{CARD, LINE, SOFT, cstat, cstat_busy, dismiss_mark, kbd, markdown, mbtn, verbatim};
+use super::keys::Reach as _;
 use super::prchip::{Line, MergeAct, Step};
 use super::questions::{Choice, Key, answered_there_line, sentence, there, unread};
 use super::still::{No, Takes};
@@ -816,6 +817,7 @@ impl Panel {
                 .debug_selector(|| format!("answer-{}-{i}", d.id))
                 .relative()
                 .child(marks_view(i, &self.in_view))
+                .reach_filled(a.pick && !ticked)
                 .min_h(px(38.0))
                 .justify_center()
                 .px(px(12.0))
@@ -966,6 +968,7 @@ impl Panel {
             let key = format!("text:{}", d.id);
             div()
                 .id(SharedString::from(format!("details-{}", d.id)))
+                .reach()
                 .flex_none()
                 .h(px(34.0))
                 .px(px(10.0))
@@ -978,11 +981,7 @@ impl Panel {
                 .text_color(g.muted)
                 .hover(|s| s.bg(rgba(SOFT)).text_color(glass().text))
                 .child(if open { "Less" } else { "Details" })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let k = key.clone();
-                    this.act(cx, |a| if !a.bodies.remove(&k) { a.bodies.insert(k); });
-                    cx.notify();
-                }))
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle_body(&key, cx)))
         };
         if let Some(field) = field {
             let (id2, d2, s2) = (id.clone(), d.clone(), set.map(|(s, t)| (s.clone(), t)));
@@ -1045,6 +1044,7 @@ impl Panel {
             let el = div()
                     .id(SharedString::from(format!("ticks-{id}")))
                     .debug_selector(|| format!("ticks-{id}"))
+                    .reach_filled(true)
                     .w_full()
                     .h(px(38.0))
                     .flex()
@@ -1076,6 +1076,7 @@ impl Panel {
             row = row.child(
                 div()
                     .id(SharedString::from(format!("other-{id}")))
+                    .reach_filled(true)
                     .flex_1()
                     .min_w(px(120.0))
                     .h(px(34.0))
@@ -1212,6 +1213,7 @@ impl Panel {
         }
         let open = self.holds(open, cx);
         self.shown_open = open.as_ref().map(|d| d.id.clone());
+        self.shown_queue = queue.iter().filter(|d| d.yours()).map(|d| d.id.clone()).collect();
         let face = open.as_ref().map(|d| self.offer_of(d, cx));
         self.in_view.borrow_mut().clear();
         if self.shown_face.as_ref().map(|(f, _)| f) != face.as_ref() {
@@ -1245,6 +1247,7 @@ impl Panel {
                     v_flex()
                         .id(SharedString::from(format!("queue-{id}")))
                         .debug_selector(|| format!("queue-{id}"))
+                        .reach()
                         .w_full()
                         .px(px(14.0))
                         .py(px(8.0))
@@ -1289,6 +1292,7 @@ impl Panel {
             h_flex()
                 .id("more-urgent")
                 .debug_selector(|| "more-urgent".into())
+                .reach()
                 .w_full()
                 .gap(px(7.0))
                 .cursor_pointer()
@@ -1312,8 +1316,21 @@ impl Panel {
         v_flex().w_full().gap(px(8.0)).children(back.map(|b| div().px(px(4.0)).child(b))).child(card).children(links).children(strip).into_any_element()
     }
 
+    /// Shows the rest of a card, or less of it (`Acts::bodies`).
+    fn toggle_body(&mut self, key: &str, cx: &mut Context<Self>) {
+        self.act(cx, |a| if !a.bodies.remove(key) { a.bodies.insert(key.to_string()); });
+        cx.notify();
+    }
+
+    /// The same for the card showing. False: there is none.
+    pub(super) fn toggle_details(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(id) = self.shown_open.clone() else { return false };
+        self.toggle_body(&format!("text:{id}"), cx);
+        true
+    }
+
     /// Picked from the rest: it is the card showing, at once.
-    fn pick_card(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub(super) fn pick_card(&mut self, id: &str, cx: &mut Context<Self>) {
         self.day.to_top();
         self.pick(id, cx);
     }
@@ -1466,6 +1483,7 @@ impl Panel {
             div()
                 .id(SharedString::from(id.clone()))
                 .debug_selector(|| id.clone())
+                .reach()
                 .flex_none()
                 .px(px(9.0))
                 .rounded_full()

@@ -145,6 +145,9 @@ struct Tower {
     /// The window of the two that last had the keyboard: what is dictated is
     /// written there.
     keyed: Option<AnyWindowHandle>,
+    /// When Enter or Space last pressed a button or sent a field, in either
+    /// window, with no other key since (`panel::keys`, `second_press`).
+    entered: Option<Instant>,
     /// Herdr's spaces as a panel last saw them, so the next one opens with them.
     live: Vec<crate::spaces::Live>,
     /// Decisions that are the user's, outside muted spaces, as last read.
@@ -176,6 +179,7 @@ impl Tower {
             orb: None,
             pinned: None,
             keyed: None,
+            entered: None,
             live: vec![],
             count: 0,
             alive: false,

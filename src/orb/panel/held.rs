@@ -24,6 +24,7 @@ use gpui_kit::component::{h_flex, v_flex};
 
 use super::card::{pr_facts, stake_word};
 use super::home::{Once as _, meta_row};
+use super::keys::Reach as _;
 use super::prchip::Line;
 use super::still::No;
 use super::{CYAN, Panel, ROSE};
@@ -327,6 +328,7 @@ impl Panel {
             div()
                 .id("card-news")
                 .debug_selector(|| "card-news".into())
+                .reach()
                 .flex_none()
                 .cursor_pointer()
                 .text_size(px(12.5))

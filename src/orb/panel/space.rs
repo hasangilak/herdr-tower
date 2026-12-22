@@ -38,6 +38,7 @@ use gpui_kit::component::{h_flex, v_flex};
 
 use super::home::Once as _;
 use super::home::{CARD, LINE, SOFT, acts_row, bay_label, cstat, empty_box, mbtn, sign, tg};
+use super::keys::Reach as _;
 use super::launch::field;
 use super::session::last_words;
 use super::window::{bay, eff, lrow, mark_box, nm, pg, whead};
@@ -998,6 +999,7 @@ impl Panel {
                         under,
                     )
                         .id(SharedString::from(format!("session-{}", s.address)))
+                        .reach()
                         .cursor_pointer()
                         .hover(|st| st.bg(rgba(SOFT)))
                         .on_click(cx.listener(move |this, _, _, cx| this.nav_to(to.clone(), cx)))
@@ -1148,6 +1150,7 @@ impl Panel {
         let a = address.to_string();
         let head = div()
             .id(SharedString::from(format!("tasks-{address}")))
+            .reach()
             .cursor_pointer()
             .text_size(px(12.5))
             .line_height(px(17.0))
@@ -1202,6 +1205,7 @@ impl Panel {
         let to = Scope::Session { space: space.to_string(), addr: s.address.clone() };
         h_flex()
             .id(SharedString::from(format!("session-{}", s.address)))
+            .reach()
             .w_full()
             .gap(px(9.0))
             .px(px(12.0))
@@ -1250,6 +1254,7 @@ impl Panel {
         let a = address.to_string();
         let toggle = div()
             .id(SharedString::from(format!("brief-{address}")))
+            .reach()
             .flex_none()
             .cursor_pointer()
             .text_size(px(12.0))

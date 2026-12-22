@@ -489,7 +489,11 @@ fn typed_words_go_by_the_same_rule_with_enter(cx: &mut TestAppContext) {
             assert!(!w.answered("typed1"), "{what}: they answer what it said before");
             assert_eq!((told(&mut w), news(&mut w), words(&mut w).as_deref()), (Some(No::Changed), News::None, Some("Yes, take that one")), "{what}");
             assert!(w.at("not-sent").is_some(), "{what}: it isn't said");
-            // Read: the same Enter sends them.
+            // A quick second one is no answer to what it says now; read, the same Enter sends them.
+            w.cx.simulate_keystrokes("enter");
+            w.draw();
+            assert!(!w.answered("typed1"), "{what}: nobody has read it yet");
+            wait(super::clicks::KEYS);
             w.cx.simulate_keystrokes("enter");
             w.draw();
             assert!(w.answered("typed1"), "{what}: {:?}", told(&mut w));

@@ -75,14 +75,18 @@ mod behaviors;
 mod card;
 #[cfg(test)]
 mod clicks;
-mod day;
 mod cli;
+mod day;
+mod find;
 mod gallery;
 mod held;
 #[cfg(test)]
 mod held_tests;
 mod hold;
 mod home;
+#[cfg(test)]
+mod key_tests;
+mod keys;
 mod launch;
 mod over;
 mod phone;
@@ -105,6 +109,7 @@ mod window;
 mod worst;
 
 use crate::orb::shots::{self, Shot};
+use keys::Reach as _;
 
 /// A screenshot's thumbnail: being made, made (its file), or it can't be.
 #[derive(Clone)]
@@ -199,6 +204,10 @@ pub struct Panel {
     full: Option<window::FullUi>,
     /// The open card as last drawn: the one the number keys answer.
     shown_open: Option<String>,
+    /// The queue as last drawn, for the arrows.
+    shown_queue: Vec<String>,
+    /// The record's field and what it found.
+    find: find::FindUi,
     /// What that card offers (`card::offer_face`; `home::face` as before),
     /// and since when it shows just that: a card that only now took the place of another (or whose
     /// answers changed under the eye) isn't answered by a key already on
@@ -335,6 +344,9 @@ impl Panel {
         }
         let text = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 6).submit_on_enter(true).placeholder("Tell the tower…"));
         let subs = vec![
+            Self::listen_keys(window, cx),
+            // What had the keyboard is gone (a button that was pressed, a field of another view): the message has it.
+            cx.on_focus_lost(window, |this, window, cx| this.focus_field(window, cx)),
             cx.subscribe_in(&text, window, |this, _, ev: &InputEvent, window, cx| match ev {
                 InputEvent::PressEnter { shift: false, .. } => this.send(window, cx),
                 InputEvent::Change => {
@@ -449,6 +461,8 @@ impl Panel {
             peek,
             full: None,
             shown_open: None,
+            shown_queue: vec![],
+            find: Default::default(),
             shown_face: None,
             taking_back: Default::default(),
             held: None,
@@ -941,6 +955,8 @@ impl Panel {
     fn show_full(&mut self, to: super::nav::Scope, window: &mut Window, cx: &mut Context<Self>) {
         let beside = super::mac::Win::of(window).map(|w| w.frame());
         super::open_full(&self.tower.clone(), Some(to), beside, None, true, true, cx);
+        // Opened by Enter: the second of a quick two counts from when it is there.
+        self.tower.update(cx, |t, _| t.entered = t.entered.map(|_| Instant::now()));
     }
 
     /// A bare digit answers the open card of the view showing (1 is its
@@ -1019,11 +1035,12 @@ impl Render for Panel {
         let body: AnyElement = if self.full.is_some() {
             self.full_view(window, cx)
         } else {
+            keys::show_went(std::slice::from_ref(&self.day.scroll), &self.still, window);
             // The queue, the spaces, and above the input the tower's last reply.
             let all = self.decisions(cx);
             let missions = self.missions(&all, cx);
             let (header, list, foot) = (self.home_header(&all, &missions, cx), self.home_view(&all, &missions, cx), self.home_foot(None, cx));
-            v_flex().size_full().child(header).child(list).children(foot).child(self.input(window, cx)).into_any_element()
+            v_flex().size_full().child(header).child(list).children(foot).child(keys::part(div(), keys::MESSAGE).child(self.input(window, cx))).into_any_element()
         };
         #[cfg(test)]
         clicks::hang();
@@ -1039,7 +1056,9 @@ impl Render for Panel {
             // A bare digit answers the open card, before the message field takes it.
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| this.number_key(ev, window, cx)))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                if ev.keystroke.key == "escape" {
+                if this.type_on(ev, window, cx) {
+                    cx.stop_propagation();
+                } else if ev.keystroke.key == "escape" && !this.find_escape(window, cx) {
                     // The full window goes into the orb as it is; the floating panel closes.
                     if this.full.is_some() {
                         super::minimize_full(&this.tower.clone(), window, cx);
@@ -1067,6 +1086,7 @@ impl Panel {
         let round = |id: &'static str, icon: IconName| {
             div()
                 .id(id)
+                .reach()
                 .size(px(32.0))
                 .flex_none()
                 .flex()
