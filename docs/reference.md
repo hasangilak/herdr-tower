@@ -603,9 +603,20 @@ card_under_gb = 5    # you get one card (earlier when a PR has waited 30 minutes
   and the sessions' scratchpads, from 1 GB up. Each folder is told to one
   tower, with the sessions that work there. Where none does, it says what is
   known: the space it was made for, or the PR its branch belongs to. The
-  tower asks the sessions to clear their own. What isn't measured in time is
-  named as such. A note no tower can take just then goes out later. `node_modules` isn't counted: most of it is usually shared
-  with a store, so clearing it frees less than it seems to weigh.
+  tower asks the sessions to clear their own. What sessions that have ended
+  left in their scratchpads is counted too, each from 1 GB up and all of them
+  together; clearing it is up to you, and the card has it once the disk is
+  almost full. What somebody may still need isn't called left over: the files
+  of a session you can still reopen, of a Claude Code outside the tower, of a
+  conversation whose copy still runs, or a folder another session works in. A
+  folder that takes long is measured
+  again after the others, and what isn't measured in time is named as such;
+  the next time those and the new ones come first, then what has grown. That
+  no folder is big is only said when every one of these was found and
+  measured. A session's builds outside a git checkout aren't looked at.
+  A note no tower can take just then goes out later. `node_modules` isn't
+  counted: most of it is usually shared with a store, so clearing it frees
+  less than it seems to weigh.
 - **What waits.** `tower start`, `launch`, `dispatch` and `plan new`, run by a
   tower or a session, are refused with why, before anything is made. With
   `--force` they open it anyway: only for your own wish to have it now. What

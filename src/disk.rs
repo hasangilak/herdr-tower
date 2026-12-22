@@ -18,7 +18,8 @@
 
 use crate::config;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -130,6 +131,18 @@ pub struct Stretch {
     pub card: Option<Said>,
     /// The card has said that the disk is almost full (not only that PRs wait).
     pub full_said: bool,
+    /// What each folder weighed when they were measured last, over the stretches.
+    pub weighed: BTreeMap<PathBuf, Weighed>,
+}
+
+/// What a folder weighed when it was measured last.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Weighed {
+    /// None: not measured in time.
+    pub gb: Option<f64>,
+    /// How much more than the time before.
+    pub grew: f64,
 }
 
 /// What the card says, the same for the whole stretch.
@@ -251,9 +264,10 @@ pub fn card(s: &Said) -> crate::failover::Card {
 
 // ---- the folders ----
 
-/// How long measuring may take in all, and one folder of it.
+/// How long finding and measuring them may take in all, and one folder at
+/// first: one that takes longer is measured again after the others.
 pub const MEASURE_LIMIT: Duration = Duration::from_secs(120);
-const FOLDER_LIMIT: Duration = Duration::from_secs(30);
+const FOLDER_LIMIT: Duration = Duration::from_secs(10);
 /// Smaller ones aren't worth a word; and no more than this many in one note.
 const WORTH_GB: f64 = 1.0;
 const IN_ONE_NOTE: usize = 8;
@@ -265,8 +279,8 @@ pub struct Working {
     pub name: String,
     pub space: Option<String>,
     pub cwd: String,
-    /// Its scratchpad, as Claude Code recorded it.
-    pub scratch: Option<String>,
+    /// Its scratchpads, as Claude Code recorded them (an earlier one too, when it was taken up again).
+    pub scratch: Vec<String>,
 }
 
 impl Working {
@@ -290,6 +304,44 @@ pub struct Place {
     pub gb: Option<f64>,
 }
 
+impl Place {
+    /// A scratchpad whose session is over, as far as is known.
+    fn is_left(&self) -> bool {
+        self.whose.is_empty() && [LEFT_BEHIND, NOT_KNOWN].contains(&self.hint.as_str())
+    }
+}
+
+/// The time finding the folders has, and whether something was left out for it.
+pub struct Time {
+    until: Instant,
+    short: Cell<bool>,
+}
+
+impl Time {
+    pub fn until(until: Instant) -> Time {
+        Time { until, short: Cell::new(false) }
+    }
+
+    /// What is left of it. None: nothing, and what comes now is left out.
+    pub fn left(&self) -> Option<Duration> {
+        let left = self.until.checked_duration_since(Instant::now()).filter(|d| !d.is_zero());
+        self.short.set(self.short.get() || left.is_none());
+        left
+    }
+
+    pub fn was_short(&self) -> bool {
+        self.short.get()
+    }
+}
+
+/// The folders, measured.
+#[derive(Debug, Clone, Default)]
+pub struct Looked {
+    pub places: Vec<Place>,
+    /// Not everything could be looked at: there may be more than these.
+    pub partly: bool,
+}
+
 /// Folders builds write into. They count when git ignores them (a project's
 /// own `build/` can be source), or mark themselves as a cache. Not
 /// `node_modules`: what is in it is shared with a store as a rule, so
@@ -297,10 +349,10 @@ pub struct Place {
 const BUILDS: [&str; 10] = ["target", ".next", "build", "dist", "out", ".gradle", ".turbo", ".nuxt", ".build", "DerivedData"];
 
 /// The build folders in `root`, down to those of its packages.
-fn builds_in(root: &Path, others: &BTreeSet<PathBuf>, until: Instant) -> Vec<PathBuf> {
+fn builds_in(root: &Path, others: &BTreeSet<PathBuf>, time: &Time) -> Vec<PathBuf> {
     let (mut found, mut left) = (vec![], vec![(root.to_path_buf(), 0)]);
     while let Some((dir, deep)) = left.pop() {
-        if Instant::now() >= until {
+        if time.left().is_none() {
             break;
         }
         for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
@@ -318,26 +370,34 @@ fn builds_in(root: &Path, others: &BTreeSet<PathBuf>, until: Instant) -> Vec<Pat
     }
     let marked = |p: &PathBuf| p.join("CACHEDIR.TAG").exists();
     let ask: Vec<&PathBuf> = found.iter().filter(|p| !marked(p)).collect();
-    let ignored = ignored(root, &ask, until);
+    let ignored = ignored(root, &ask, time);
     found.iter().filter(|p| marked(p) || ignored.contains(*p)).cloned().collect()
 }
 
-fn git(dir: &Path, args: &[&str], until: Instant) -> Option<String> {
-    let limit = until.checked_duration_since(Instant::now())?.min(Duration::from_secs(10));
+fn git(dir: &Path, args: &[&str], time: &Time) -> Option<String> {
+    let limit = time.left()?.min(Duration::from_secs(10));
     let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(dir).args(args);
-    crate::hc::output_within(cmd, "git", limit).ok().filter(|o| o.code == 0).map(|o| o.stdout)
+    // (Paths as they are, not `"Men\303\274"`.)
+    cmd.arg("-C").arg(dir).args(["-c", "core.quotePath=false"]).args(args);
+    match crate::hc::output_within(cmd, "git", limit) {
+        Ok(o) => (o.code == 0).then_some(o.stdout),
+        // (It took too long: that is no answer.)
+        Err(_) => {
+            time.short.set(true);
+            None
+        }
+    }
 }
 
 /// Those of `paths` that git ignores.
-fn ignored(root: &Path, paths: &[&PathBuf], until: Instant) -> BTreeSet<PathBuf> {
+fn ignored(root: &Path, paths: &[&PathBuf], time: &Time) -> BTreeSet<PathBuf> {
     if paths.is_empty() {
         return BTreeSet::new();
     }
     let mut args = vec!["check-ignore", "--"];
     let named: Vec<String> = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
     args.extend(named.iter().map(String::as_str));
-    git(root, &args, until).unwrap_or_default().lines().map(PathBuf::from).collect()
+    git(root, &args, time).unwrap_or_default().lines().map(PathBuf::from).collect()
 }
 
 /// A checkout of a repo: its folder, and the branch it is on.
@@ -390,7 +450,7 @@ fn unused(c: &Checkout, repo: &str, near: &BTreeSet<String>, sessions: &[Working
 
 /// The build folders of the checkouts the sessions work in, those of the same
 /// repos no session works in, and the sessions' scratchpads; none measured yet.
-pub fn places(sessions: &[Working], knows: &Knows, until: Instant) -> Vec<Place> {
+pub fn places(sessions: &[Working], knows: &Knows, time: &Time) -> Vec<Place> {
     let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     let mut repos: Vec<(Vec<Checkout>, BTreeSet<String>)> = vec![];
     let mut places: Vec<Place> = vec![];
@@ -408,7 +468,7 @@ pub fn places(sessions: &[Working], knows: &Knows, until: Instant) -> Vec<Place>
             // (Never the home folder, or what holds it: no checkout, and no end to walk.)
             None if s.cwd.is_empty() || config::home().starts_with(&cwd) => None,
             None => {
-                let mut c = checkouts(&git(&cwd, &["worktree", "list", "--porcelain"], until).unwrap_or_default());
+                let mut c = checkouts(&git(&cwd, &["worktree", "list", "--porcelain"], time).unwrap_or_default());
                 c.iter_mut().for_each(|c| c.top = real(&c.top));
                 let top = holds(&c, &cwd);
                 if top.is_some() {
@@ -418,20 +478,26 @@ pub fn places(sessions: &[Working], knows: &Knows, until: Instant) -> Vec<Place>
             }
         };
         at.push(top);
-        if let Some(p) = s.scratch.as_deref().map(PathBuf::from).filter(|p| p.is_dir()) {
-            places.push(Place { path: p, temporary: true, whose: vec![s.said()], spaces: s.space.iter().cloned().collect(), ..Default::default() });
+        for p in s.scratch.iter().map(PathBuf::from).filter(|p| p.is_dir()) {
+            match places.iter_mut().find(|x| real(&x.path) == real(&p)) {
+                Some(x) => {
+                    x.whose.push(s.said());
+                    x.spaces.extend(s.space.clone());
+                }
+                None => places.push(Place { path: p, temporary: true, whose: vec![s.said()], spaces: s.space.iter().cloned().collect(), ..Default::default() }),
+            }
         }
     }
     for (all, spaces) in &repos {
         let tops: BTreeSet<PathBuf> = all.iter().map(|c| c.top.clone()).collect();
-        let repo = all.first().and_then(|c| git(&c.top, &["remote", "get-url", "origin"], until)).and_then(|u| crate::deploys::repo_of(u.trim())).unwrap_or_default();
+        let repo = all.first().and_then(|c| git(&c.top, &["remote", "get-url", "origin"], time)).and_then(|u| crate::deploys::repo_of(u.trim())).unwrap_or_default();
         for c in all {
             let here: Vec<&Working> = sessions.iter().zip(&at).filter(|(_, t)| t.as_ref() == Some(&c.top)).map(|(s, _)| s).collect();
             let (hint, hear) = match here.is_empty() {
                 true => unused(c, &repo, spaces, sessions, knows),
                 false => (String::new(), here.iter().filter_map(|s| s.space.clone()).collect()),
             };
-            for path in builds_in(&c.top, &tops, until) {
+            for path in builds_in(&c.top, &tops, time) {
                 places.push(Place {
                     path,
                     whose: here.iter().map(|s| s.said()).collect(),
@@ -445,19 +511,135 @@ pub fn places(sessions: &[Working], knows: &Knows, until: Instant) -> Vec<Place>
     places
 }
 
-/// Measures each, those sessions work in first, until the time is up.
-pub fn measure(places: &mut [Place], until: Instant) {
-    places.sort_by_key(|p| p.whose.is_empty());
-    for p in places {
-        let Some(left) = until.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) else { return };
-        let mut cmd = Command::new("nice");
-        cmd.args(["-n", "19", "du", "-skx", "--"]).arg(&p.path);
-        // (A file that went meanwhile makes `du` complain: what it counted still stands.)
-        p.gb = crate::hc::output_within(cmd, "du", left.min(FOLDER_LIMIT))
-            .ok()
-            .and_then(|o| o.stdout.split_whitespace().next().and_then(|n| n.parse::<f64>().ok()))
-            .map(|kb| kb / (1024.0 * 1024.0));
+/// The folder Claude Code keeps every session's temporary files in.
+pub fn scratch_root() -> PathBuf {
+    PathBuf::from(format!("/private/tmp/claude-{}", unsafe { libc::getuid() }))
+}
+
+/// The scratchpads in `root` (`s/<number>/scratchpad`; an older Claude Code's
+/// `<project>/<session>/scratchpad`) with something in them.
+pub fn scratchpads(root: &Path) -> Vec<PathBuf> {
+    let dirs = |p: &Path| -> Vec<PathBuf> { std::fs::read_dir(p).into_iter().flatten().flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.path()).collect() };
+    let filled = |p: &PathBuf| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir()) && std::fs::read_dir(p).is_ok_and(|mut d| d.next().is_some());
+    dirs(root).iter().flat_map(|p| dirs(p)).map(|p| p.join("scratchpad")).filter(filled).collect()
+}
+
+/// Whose the scratchpads can be that no session of the tower has (real paths).
+#[derive(Default)]
+pub struct Others {
+    /// Those of every Claude Code that runs on this Mac.
+    pub running: BTreeSet<PathBuf>,
+    /// Those of a conversation one of these was copied from: it can refer to them.
+    pub copied: BTreeSet<PathBuf>,
+    /// Those of the sessions the user can still reopen (`crate::reopen`).
+    pub lost: BTreeSet<PathBuf>,
+    /// Nothing that runs is missing from those.
+    pub sure: bool,
+}
+
+/// Adds the scratchpads among `all` (real paths) that none of `sessions` has
+/// to `places`, with what is known of each.
+pub fn add_others(places: &mut Vec<Place>, all: Vec<PathBuf>, sessions: &[Working], others: &Others) {
+    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let known: BTreeSet<PathBuf> = places.iter().filter(|p| p.temporary).map(|p| real(&p.path)).collect();
+    let folders: Vec<PathBuf> = sessions.iter().map(|s| real(Path::new(&s.cwd))).collect();
+    let all: BTreeSet<PathBuf> = all.into_iter().chain(others.running.iter().filter(|p| p.is_dir()).cloned()).filter(|p| !known.contains(p)).collect();
+    for path in all {
+        let inside: Vec<&Working> = sessions.iter().zip(&folders).filter(|(_, f)| f.starts_with(&path)).map(|(s, _)| s).collect();
+        let hint = match () {
+            _ if others.running.contains(&path) => "another running Claude Code uses it",
+            _ if others.copied.contains(&path) => "a running copy of its session can still need it",
+            _ if others.lost.contains(&path) => "its session was lost and can still be reopened",
+            _ if others.sure => LEFT_BEHIND,
+            _ => NOT_KNOWN,
+        };
+        places.push(Place {
+            path,
+            temporary: true,
+            whose: inside.iter().map(|s| s.said()).collect(),
+            hint: hint.into(),
+            spaces: inside.iter().filter_map(|s| s.space.clone()).collect(),
+            gb: None,
+        });
     }
+    // A build in one of them is part of what that weighs.
+    let whole: Vec<PathBuf> = places.iter().filter(|p| p.temporary).map(|p| real(&p.path)).collect();
+    places.retain(|p| p.temporary || !whole.iter().any(|w| p.path.starts_with(w)));
+}
+
+/// What is said of a scratchpad whose session is over.
+const LEFT_BEHIND: &str = "its session has ended, no running one uses it";
+/// The same when not every running session's could be told.
+const NOT_KNOWN: &str = "no running session is known to use it";
+
+/// What all of those weigh together.
+struct Left {
+    gb: f64,
+    n: usize,
+    /// Their sessions have ended for certain.
+    sure: bool,
+}
+
+impl Left {
+    fn said(&self) -> String {
+        let root = scratch_root();
+        let whose = match (self.n, self.sure) {
+            (1, true) => "one session that has ended".to_string(),
+            (1, false) => "one session that doesn't seem to run any more".to_string(),
+            (n, true) => format!("{n} sessions that have ended"),
+            (n, false) => format!("{n} sessions that don't seem to run any more"),
+        };
+        format!("the temporary files of {whose}, in {}", root.display())
+    }
+}
+
+fn left_in_all(places: &[Place]) -> Option<Left> {
+    let of: Vec<&Place> = places.iter().filter(|p| p.is_left() && p.gb.is_some()).collect();
+    let gb: f64 = of.iter().filter_map(|p| p.gb).sum();
+    (gb >= WORTH_GB).then(|| Left { gb, n: of.len(), sure: of.iter().all(|p| p.hint == LEFT_BEHIND) })
+}
+
+/// Measures each until the time is up. First what wasn't measured the last
+/// time (`weighed`) or wasn't there, then what grew most since, then the
+/// biggest, then those sessions work in. One that takes long is left for the
+/// end: what time there is then is shared among those.
+pub fn measure(places: &mut Vec<Place>, time: &Time, weighed: &BTreeMap<PathBuf, Weighed>) {
+    let rank = |p: &Place| {
+        let w = weighed.get(&p.path).cloned().unwrap_or(Weighed { gb: weighed.is_empty().then_some(0.0), grew: 0.0 });
+        (w.gb.is_some(), -w.grew.max(0.0), -w.gb.unwrap_or(0.0), p.whose.is_empty())
+    };
+    places.sort_by(|a, b| rank(a).partial_cmp(&rank(b)).unwrap_or(std::cmp::Ordering::Equal));
+    for p in places.iter_mut() {
+        let Some(left) = time.left() else { return };
+        p.gb = weigh(&p.path, left.min(FOLDER_LIMIT));
+    }
+    let mut slow: Vec<&mut Place> = places.iter_mut().filter(|p| p.gb.is_none()).collect();
+    let mut n = slow.len() as u32;
+    for p in &mut slow {
+        let Some(left) = time.left() else { return };
+        p.gb = weigh(&p.path, left / n);
+        n -= 1;
+    }
+    // (One that is gone by now isn't one that took too long.)
+    places.retain(|p| p.gb.is_some() || p.path.is_dir());
+}
+
+/// The GB in a folder. None: not measured in `limit`.
+fn weigh(path: &Path, limit: Duration) -> Option<f64> {
+    let mut cmd = Command::new("nice");
+    cmd.args(["-n", "19", "du", "-skx", "--"]).arg(path);
+    // (A file that went meanwhile makes `du` complain: what it counted still stands.)
+    let out = crate::hc::output_within(cmd, "du", limit).ok()?;
+    out.stdout.split_whitespace().next()?.parse::<f64>().ok().map(|kb| kb / (1024.0 * 1024.0))
+}
+
+/// What to remember of a measurement for the next one (`was`: what was
+/// remembered before). One that wasn't found this time, but is still there, keeps what it had.
+pub fn weights(places: &[Place], was: &BTreeMap<PathBuf, Weighed>) -> BTreeMap<PathBuf, Weighed> {
+    let grew = |p: &Place| Some(p.gb? - was.get(&p.path)?.gb?);
+    let mut all: BTreeMap<PathBuf, Weighed> = was.iter().filter(|(p, _)| p.is_dir()).map(|(p, w)| (p.clone(), w.clone())).collect();
+    all.extend(places.iter().map(|p| (p.path.clone(), Weighed { gb: p.gb, grew: grew(p).unwrap_or(0.0) })));
+    all
 }
 
 fn line_of(p: &Place) -> String {
@@ -481,25 +663,38 @@ fn biggest<'a>(places: impl Iterator<Item = &'a Place>, n: usize) -> Vec<&'a Pla
 }
 
 /// The biggest, for the card.
-pub fn for_card(places: &[Place]) -> Vec<String> {
-    biggest(places.iter(), 3).into_iter().map(line_of).collect()
+pub fn for_card(looked: &Looked) -> Vec<String> {
+    let top = biggest(looked.places.iter(), 3);
+    let named = top.iter().filter(|p| p.is_left()).count();
+    let mut v: Vec<String> = top.into_iter().map(line_of).collect();
+    if let Some(left) = left_in_all(&looked.places).filter(|l| l.n > named) {
+        v.push(format!("{:.1} GB in all in {}{}", left.gb, left.said(), if named > 0 { ", these included" } else { "" }));
+    }
+    let late = looked.places.iter().filter(|p| p.gb.is_none()).count();
+    if late > 0 || looked.partly {
+        v.push("there may be more, not every folder could be measured in time".into());
+    }
+    v
 }
 
 /// The note of each tower that gets one: the space it goes to (None: the main
 /// tower) and its words. `tower` says which space's own tower takes what is
 /// about a space (None: the main one, which hears of all of those in one
 /// note). A tower whose sessions have nothing big gets none; when none has,
-/// the main one hears that.
-pub fn notes(places: &[Place], tower: &dyn Fn(&str) -> Option<String>, free: f64, l: &Limits) -> Vec<(Option<String>, String)> {
+/// the main one hears that, or that it couldn't be told.
+pub fn notes(looked: &Looked, tower: &dyn Fn(&str) -> Option<String>, free: f64, l: &Limits) -> Vec<(Option<String>, String)> {
+    let places = &looked.places;
     let takes = |p: &Place| -> BTreeSet<Option<String>> { if p.spaces.is_empty() { [None].into() } else { p.spaces.iter().map(|s| tower(s)).collect() } };
     let all: BTreeSet<Option<String>> = places.iter().flat_map(takes).collect();
+    let over = left_in_all(places);
     let told: Vec<(Option<String>, String)> = all
         .into_iter()
         .filter_map(|to| {
             let mine: Vec<&Place> = places.iter().filter(|p| takes(p).contains(&to)).collect();
             let top = biggest(mine.iter().copied(), IN_ONE_NOTE);
-            let late: Vec<String> = mine.iter().filter(|p| p.gb.is_none()).take(IN_ONE_NOTE).map(|p| line_of(p)).collect();
-            if top.is_empty() && late.is_empty() {
+            let late: Vec<String> = mine.iter().filter(|p| p.gb.is_none()).map(|p| line_of(p)).collect();
+            let over = over.as_ref().filter(|_| to.is_none());
+            if top.is_empty() && late.is_empty() && over.is_none() {
                 return None;
             }
             let mut t = format!("{} The Mac's disk has {free:.1} GB left, under {}. ", crate::brain::DISK_TAG, l.note);
@@ -507,13 +702,26 @@ pub fn notes(places: &[Place], tower: &dyn Fn(&str) -> Option<String>, free: f64
                 Some(s) => format!("The biggest build and temporary folders of the sessions of \"{s}\":"),
                 None => "The biggest build and temporary folders where no space's own tower sees to it:".to_string(),
             };
-            for p in top {
+            for p in &top {
                 t += &format!("\n- {}", line_of(p));
             }
+            if top.is_empty() {
+                t += " none over 1 GB was measured.";
+            }
+            if let Some(left) = over {
+                t += &format!("\n{:.1} GB in all in {}.", left.gb, left.said());
+            }
             if !late.is_empty() {
-                t += &format!("\nNot measured in time: {}.", late.join("; "));
+                let more = if late.len() > IN_ONE_NOTE { format!("; and {} more", late.len() - IN_ONE_NOTE) } else { String::new() };
+                t += &format!("\nNot measured in time: {}{more}.", late[..late.len().min(IN_ONE_NOTE)].join("; "));
+            }
+            if looked.partly {
+                t += "\nNot every session's folders could be found: there may be more.";
             }
             t += "\nAsk each session named here, with `tower queue`, to clear its own folder when it can do without it. Where none is named, ask who uses it first. Delete nothing yourself.";
+            if over.is_some_and(|l| l.sure) {
+                t += " What sessions that have ended left behind only the user can clear: they hear of it on their card when the disk is almost full, and from you when they ask.";
+            }
             if l.hold > 0 {
                 t += &format!(" Under {} GB no session, reviewer or bug space opens by itself.", l.hold);
             }
@@ -522,7 +730,11 @@ pub fn notes(places: &[Place], tower: &dyn Fn(&str) -> Option<String>, free: f64
         })
         .collect();
     if told.is_empty() {
-        let t = format!("{} The Mac's disk has {free:.1} GB left, under {}. No build or temporary folder of a session is over {WORTH_GB:.0} GB: the room went elsewhere. This is the only note until there is room again.", crate::brain::DISK_TAG, l.note);
+        let found = match looked.partly {
+            false => format!("No build or temporary folder of a session is over {WORTH_GB:.0} GB: the room went elsewhere."),
+            true => format!("What takes the room couldn't be told: not every session's folders could be found, and none of those that were is over {WORTH_GB:.0} GB."),
+        };
+        let t = format!("{} The Mac's disk has {free:.1} GB left, under {}. {found} This is the only note until there is room again.", crate::brain::DISK_TAG, l.note);
         return vec![(None, t)];
     }
     told
@@ -669,7 +881,8 @@ pub mod tests {
         let all: Vec<Place> = all.into_iter().map(|p| if p.whose.is_empty() { Place { hint: "no session's working folder; its branch is cart, of a PR of t9 fix login".into(), ..p } } else { p }).collect();
         // Shop and Small have a tower of their own.
         let own = |s: &str| ["Shop", "Small"].contains(&s).then(|| s.to_string());
-        let n = notes(&all, &own, 18.42, &L);
+        let looked = |places: &[Place]| Looked { places: places.to_vec(), partly: false };
+        let n = notes(&looked(&all), &own, 18.42, &L);
         assert_eq!(n.iter().map(|(to, _)| to.as_deref()).collect::<Vec<_>>(), [None, Some("Shop")], "Small's has nothing big");
         let shop = &n[1].1;
         assert!(shop.starts_with("[disk] The Mac's disk has 18.4 GB left, under 20. The biggest build and temporary folders of the sessions of \"Shop\":\n- 31.2 GB in /w/shop/target (build): t5 checkout, t9 fix login\n- 7.7 GB in /w/shop-b/target (build): no session's working folder; its branch is cart, of a PR of t9 fix login\n- 2.0 GB in /tmp/s/1/scratchpad (temporary files): t5 checkout\n- 1.0 GB in /w/both/target"), "{shop}");
@@ -679,9 +892,102 @@ pub mod tests {
         assert!(main.contains("- 4.0 GB in /w/menu/target (build): t7 menu") && main.contains("Not measured in time: /w/docs/dist (build): t8 docs."), "{main}");
         assert!(crate::brain::is_note_prompt(shop), "a note turn: nothing of it is said to the user");
         assert_eq!(crate::brain::note_session(shop), None, "about none of the sessions it names");
-        let none = notes(&[place("/w/small/dist", &["t4 small"], &["Small"], Some(0.1))], &own, 18.42, &L);
+        let small = looked(&[place("/w/small/dist", &["t4 small"], &["Small"], Some(0.1))]);
+        let none = notes(&small, &own, 18.42, &L);
         assert!(none.len() == 1 && none[0].0.is_none() && none[0].1.contains("is over 1 GB: the room went elsewhere"), "{none:?}");
-        assert_eq!(for_card(&all).len(), 3);
+        assert_eq!(for_card(&looked(&all)).last().unwrap(), "there may be more, not every folder could be measured in time");
+        assert_eq!(for_card(&small).len(), 0);
+        // Not every session's folder could be found: nobody says that none is big.
+        for (places, says) in [(vec![], "What takes the room couldn't be told"), (small.places, "What takes the room couldn't be told"), (all.to_vec(), "there may be more.")] {
+            let n = notes(&Looked { places, partly: true }, &own, 18.42, &L);
+            assert!(n.iter().all(|(_, t)| t.contains(says) && !t.contains("went elsewhere")), "{n:?}");
+        }
+    }
+
+    /// What a session that has ended left in its scratchpad counts, wherever
+    /// Claude Code kept it; what a running one has is never called that.
+    #[test]
+    fn scratchpads_nobody_uses_any_more_are_found_and_added_up() {
+        let base = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("tower-disk-ended-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        for (d, file) in [("s/1", true), ("s/2", true), ("s/3", false), ("-w-shop/0a1b", true), ("-w-shop/0a1b/tasks", true)] {
+            std::fs::create_dir_all(base.join(d).join("scratchpad")).unwrap();
+            if file {
+                std::fs::write(base.join(d).join("scratchpad/a"), vec![1u8; 200 * 1024]).unwrap();
+            }
+        }
+        // (A link leads to somebody else's folder.)
+        std::os::unix::fs::symlink(base.join("s/1"), base.join("s/4")).unwrap();
+        let mut all = scratchpads(&base);
+        all.sort();
+        assert_eq!(all, ["-w-shop/0a1b", "s/1", "s/2"].map(|d| base.join(d).join("scratchpad")), "none that is empty");
+        let pad = |d: &str| base.join(d).join("scratchpad");
+        let others = |running: &[PathBuf], lost: &[PathBuf], sure: bool| Others { running: running.iter().cloned().collect(), lost: lost.iter().cloned().collect(), sure, ..Default::default() };
+        let found = |sessions: &[Working], o: Others| {
+            let mut v: Vec<Place> = sessions.iter().flat_map(|s| s.scratch.iter().map(|p| Place { path: p.into(), temporary: true, whose: vec![s.said()], ..Default::default() })).collect();
+            add_others(&mut v, all.clone(), sessions, &o);
+            v
+        };
+        let w = |cwd: PathBuf, scratch: &[PathBuf]| Working { address: "t5".into(), name: "menu".into(), space: Some("Shop".into()), cwd: cwd.display().to_string(), scratch: scratch.iter().map(|p| p.display().to_string()).collect() };
+        let said = |v: &[Place]| v.iter().map(|p| (p.path.clone(), p.whose.join(", "), p.hint.clone())).collect::<Vec<_>>();
+        let row = |d: &str, whose: &str, hint: &str| (pad(d), whose.to_string(), hint.to_string());
+        let mine = [w(base.clone(), &[pad("s/2")])];
+        let mut left = found(&mine, others(&[pad("s/2")], &[], true));
+        assert_eq!(said(&left), [row("s/2", "t5 menu", ""), row("-w-shop/0a1b", "", LEFT_BEHIND), row("s/1", "", LEFT_BEHIND)]);
+        left.remove(0);
+        // One another Claude Code uses, one that can still be reopened, one a session works in: none of them is left behind.
+        let kept = found(&[w(pad("-w-shop/0a1b").join("tree"), &[])], others(&[pad("s/2")], &[pad("s/1")], true));
+        assert!(kept.iter().all(|p| !p.is_left()), "{kept:?}");
+        assert_eq!((kept[1].hint.as_str(), kept[2].hint.as_str()), ("its session was lost and can still be reopened", "another running Claude Code uses it"));
+        // Not every running session's is known: it says so, and they are added up all the same.
+        let mut maybe = found(&mine, others(&[], &[], false));
+        maybe.iter_mut().for_each(|p| p.gb = Some(0.7));
+        assert!(maybe[1..].iter().all(|p| p.hint == NOT_KNOWN));
+        let n = notes(&Looked { places: maybe, partly: false }, &|_| None, 18.42, &L);
+        assert!(n[0].1.contains("1.4 GB in all in the temporary files of 2 sessions that don't seem to run any more, in ") && !n[0].1.contains("only the user can clear"), "{n:?}");
+        // A build in a scratchpad isn't told a second time.
+        let mut twice = vec![place(pad("s/1").join("shop/target").to_str().unwrap(), &[], &[], None), place("/w/shop/target", &[], &[], None)];
+        add_others(&mut twice, all.clone(), &[], &others(&[], &[], true));
+        // What a copy that runs can refer to isn't left behind, though its own session has ended.
+        let mut of_a_copy = vec![];
+        add_others(&mut of_a_copy, all.clone(), &[], &Others { copied: all.iter().cloned().collect(), sure: true, ..Default::default() });
+        assert!(!of_a_copy.is_empty() && of_a_copy.iter().all(|p| p.hint == "a running copy of its session can still need it" && !p.is_left()));
+        assert_eq!(twice.iter().filter(|p| !p.temporary).map(|p| p.path.to_str().unwrap()).collect::<Vec<_>>(), ["/w/shop/target"]);
+        // Together they are worth a word, though neither is; the main tower hears it, and the user on the card.
+        measure(&mut left, &Time::until(Instant::now() + Duration::from_secs(20)), &BTreeMap::new());
+        assert!(left.iter().all(|p| p.gb.is_some_and(|g| g > 0.0)));
+        left.iter_mut().for_each(|p| p.gb = Some(0.7));
+        let looked = Looked { places: left, partly: false };
+        let n = notes(&looked, &|_| None, 18.42, &L);
+        assert!(n.len() == 1 && n[0].0.is_none() && n[0].1.contains("1.4 GB in all in the temporary files of 2 sessions that have ended, in /private/tmp/claude-"), "{n:?}");
+        assert!(n[0].1.contains("only the user can clear: they hear of it on their card"), "{n:?}");
+        let card = for_card(&looked);
+        assert!(card.len() == 1 && card[0].starts_with("1.4 GB in all in the temporary files of 2 sessions that have ended, in "), "{card:?}");
+        // One the card names already isn't said twice.
+        let mut looked = looked;
+        looked.places[0].gb = Some(5.0);
+        assert!(for_card(&looked)[1].ends_with(", these included"), "{:?}", for_card(&looked));
+        looked.places.truncate(1);
+        assert_eq!(for_card(&looked).len(), 1);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Measured first: what wasn't in time the last time, then what grew.
+    #[test]
+    fn what_was_not_measured_or_grew_comes_first_the_next_time() {
+        let base = std::env::temp_dir().join(format!("tower-disk-order-{}", std::process::id()));
+        for d in ["a", "b", "c", "d", "e"] {
+            std::fs::create_dir_all(base.join(d)).unwrap();
+        }
+        let at = |d: &str, whose: &[&str], gb: Option<f64>| place(base.join(d).to_str().unwrap(), whose, &[], gb);
+        let first = weights(&[at("b", &[], Some(3.0)), at("c", &[], Some(9.0)), at("d", &[], None), at("e", &[], Some(0.01))], &BTreeMap::new());
+        assert_eq!(first.len(), 4);
+        let was = weights(&[at("b", &[], Some(7.0)), at("c", &[], Some(9.0)), at("d", &[], None)], &first);
+        assert_eq!(was[&base.join("b")], Weighed { gb: Some(7.0), grew: 4.0 });
+        let mut all = vec![at("gone", &[], None), at("e", &[], None), at("a", &["t5"], None), at("c", &[], None), at("b", &[], None), at("d", &[], None)];
+        measure(&mut all, &Time::until(Instant::now() + Duration::from_secs(20)), &was);
+        assert_eq!(all.iter().map(|p| p.path.file_name().unwrap().to_str().unwrap()).collect::<Vec<_>>(), ["a", "d", "b", "c", "e"], "one that is new, one that wasn't measured; one that is gone isn't one that took too long");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -719,12 +1025,13 @@ pub mod tests {
         }
         let scratch = base.join("s/1/scratchpad");
         std::fs::create_dir_all(&scratch).unwrap();
-        let w = |a: &str, n: &str, cwd: &Path, scratch: Option<&Path>| Working { address: a.into(), name: n.into(), space: Some("Shop".into()), cwd: cwd.display().to_string(), scratch: scratch.map(|s| s.display().to_string()) };
+        let w = |a: &str, n: &str, cwd: &Path, scratch: Option<&Path>| Working { address: a.into(), name: n.into(), space: Some("Shop".into()), cwd: cwd.display().to_string(), scratch: scratch.iter().map(|s| s.display().to_string()).collect() };
         let sessions = [w("t5", "checkout", &repo.join("web"), Some(&scratch)), w("t9", "", &repo, None), w("t8", "docs", &base, None)];
-        let until = Instant::now() + Duration::from_secs(60);
+        let time = Time::until(Instant::now() + Duration::from_secs(60));
         let knows = Knows { pr_of: &|repo, b| (repo == "acme/shop" && ["cart", "menu"].contains(&b)).then(|| if b == "cart" { "t9" } else { "t77" }.to_string()), space_in: &|f| (f == "docs").then(|| "Docs".to_string()) };
-        let mut found = places(&sessions, &knows, until);
-        measure(&mut found, until);
+        let mut found = places(&sessions, &knows, &time);
+        assert!(!time.was_short());
+        measure(&mut found, &time, &BTreeMap::new());
         let mut seen: Vec<(String, String, bool)> = found.iter().map(|p| (p.path.strip_prefix(&base).unwrap().display().to_string(), if p.whose.is_empty() { p.hint.clone() } else { p.whose.join(", ") }, p.gb.is_some_and(|g| g > 0.0002))).collect();
         seen.sort();
         let row = |p: &str, w: &str, measured: bool| (p.to_string(), w.to_string(), measured);
@@ -745,13 +1052,15 @@ pub mod tests {
         assert_eq!((hears(".tower-worktrees/docs/shop/target"), hears(".tower-worktrees/old/shop/target"), hears("shop/trees/menu/dist")), (vec!["Docs".to_string()], vec![], vec!["Shop".to_string()]));
         // Two spaces in one repo: a folder nobody works in goes to neither, but to the main tower.
         let two = [sessions[0].clone(), Working { space: Some("Menu".into()), ..sessions[1].clone() }];
-        let shared = places(&two, &knows, until);
+        let shared = places(&two, &knows, &time);
         let of = |p: &str| shared.iter().find(|x| x.path == base.join(p)).unwrap().spaces.len();
         assert_eq!((of("shop/target"), of("shop/trees/menu/dist"), of("shop-cart/target")), (2, 0, 1));
         // No time left: nothing is walked, and none counts as measured.
         let mut late = found.clone();
         late.iter_mut().for_each(|p| p.gb = None);
-        measure(&mut late, Instant::now());
+        let over = Time::until(Instant::now());
+        measure(&mut late, &over, &BTreeMap::new());
+        assert!(places(&sessions, &knows, &over).iter().all(|p| p.temporary) && over.was_short());
         assert!(late.iter().all(|p| p.gb.is_none()));
         let _ = std::fs::remove_dir_all(&base);
     }
