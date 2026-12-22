@@ -2676,12 +2676,12 @@ test, a build or a type check can't be put off so, whatever else it says
 playwright test`, `yarn e2e`, `cargo build`), a local run (`npm run dev`, a
 dev container, localhost), nor one not run for what it costs (time, a
 budget), and the reviewer can take one back, which its session can't undo:
-`tower review holds <pr> <check> "<how it can run now>"`. One that points a
-tool at dev (`yarn smoke --target dev`) needs no merge: wherever its session
-is told that it is missing, it is told to run it now from its branch, and
-only when all it does on dev is read (a check's name may
+`tower review holds <pr> <check> "<how it can run now>"` (a check's name may
 have several words). A plain `not-run` holds the merge,
-and the session is told how to say that only dev can show it.
+and the session is told how to say that only dev can show it. A check that
+points a tool at dev (`yarn smoke --target dev`) needs no merge: its session
+is told to run it now from its branch, and only when all it does there is
+read.
 
 After the merge, whoever made it, the tower follows those checks
 (`into_dev::step`, `Pr::follow`): once the release track says dev has the
