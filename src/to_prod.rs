@@ -209,7 +209,7 @@ impl Point {
 
 /// The kinds of `Out::missing`, as the card says them, worst first.
 pub const FAILED: &str = "a planned check failed";
-pub const REVIEW: &str = "no review that stands for what was merged";
+pub const REVIEW: &str = "no agreed review";
 pub const UNSEEN: &str = "nobody has looked at what it changes";
 pub const OPEN: &str = "planned checks aren't done";
 pub const UNPLANNED: &str = "no checks were planned";
@@ -275,6 +275,16 @@ fn by_author(list: &[&Out]) -> String {
     format!("{}{more}", out.join("; "))
 }
 
+/// A reason as the card has it: the whole of it is under Details.
+fn short(text: &str) -> String {
+    const MOST: usize = 140;
+    if text.chars().count() <= MOST {
+        return text.into();
+    }
+    let cut: String = text.chars().take(MOST).collect();
+    format!("{}\u{2026}", cut.rsplit_once(' ').map_or(cut.as_str(), |(whole, _)| whole).trim_end_matches([',', ';', ':']))
+}
+
 fn changes(n: usize) -> String {
     if n == 1 { "1 change".into() } else { format!("{n} changes") }
 }
@@ -338,17 +348,20 @@ impl GoesOut {
         let ready = self.changes.iter().filter(|o| o.in_place()).count();
         // One line for each change that is the user's, while that leaves room for the others.
         if out.len() + yours.len() + kinds.len() + usize::from(ready > 0) <= LINES {
-            out.extend(yours.iter().map(|o| format!("Yours to decide: {}: {}.", o.named(false), o.yours.iter().map(Point::whole).collect::<Vec<_>>().join("; "))));
+            out.extend(yours.iter().map(|o| format!("Yours to decide: {}: {}.", o.named(false), short(&o.yours.iter().map(Point::whole).collect::<Vec<_>>().join("; ")))));
         } else if !yours.is_empty() {
-            let mut each: Vec<String> = yours.iter().take(NAMED).map(|o| {
-                let mut k: Vec<&str> = o.yours.iter().map(|p| p.kind.as_str()).collect();
-                k.dedup();
-                format!("{} ({})", o.id(), k.join(", "))
-            }).collect();
+            // Their numbers first: a line that is cut on a small card loses its end.
+            let mut each: Vec<String> = yours.iter().take(NAMED).map(|o| o.id()).collect();
             if yours.len() > NAMED {
                 each.push(format!("{} more", yours.len() - NAMED));
             }
-            out.push(format!("Yours to decide in {}: {}.", changes(yours.len()), each.join(", ")));
+            let mut what: Vec<&str> = vec![];
+            for p in yours.iter().flat_map(|o| &o.yours) {
+                if !what.contains(&p.kind.as_str()) {
+                    what.push(&p.kind);
+                }
+            }
+            out.push(format!("Yours to decide: {} ({}).", each.join(", "), what.join(", ")));
         }
         if out.len() + kinds.len() + usize::from(ready > 0) <= LINES {
             out.extend(kinds.iter().map(|(k, n)| format!("{}: {k}.", changes(*n))));
@@ -800,7 +813,7 @@ pub(crate) mod tests {
         assert_eq!(g.lines("m4"), [
             "Somebody else's change goes out with it: #2 \u{201c}change 2\u{201d} (ann).",
             "A commit in it that no PR explains: m4 \u{201c}a hotfix\u{201d} (bob).",
-            "1 change: no review that stands for what was merged.",
+            "1 change: no agreed review.",
             "Everything else in it is in place: 1 change, reviewed and checked on dev, nothing for you to decide.",
         ]);
         assert_eq!(g.each("m4"), [
@@ -831,7 +844,7 @@ pub(crate) mod tests {
         assert_eq!(release(all.clone()).lines("h"), [
             "3 changes of others go out with it: #9, #11 (ann); #10 (ben).",
             "Yours to decide: #7 \u{201c}change 7\u{201d}: a database migration (db/7.sql).",
-            "1 change: no review that stands for what was merged.",
+            "1 change: no agreed review.",
             "2 changes: planned checks aren't done.",
             "5 changes: nothing checked on dev after the merge.",
             "Everything else in it is in place: 1 change, reviewed and checked on dev, nothing for you to decide.",
@@ -840,7 +853,11 @@ pub(crate) mod tests {
         // One more that is the user's: no line of its own any more, but still by its number and what it is.
         all.push(change(12, &[], &[("auth", "auth (src/login.ts)"), ("auth", "auth (src/token.ts)"), (LEFT, "its plan leaves to you: the font licence")]));
         let l = release(all).lines("h");
-        assert_eq!((l.len(), l[1].as_str()), (6, "Yours to decide in 2 changes: #7 (a database migration), #12 (auth, what its plan leaves to you)."));
+        assert_eq!((l.len(), l[1].as_str()), (6, "Yours to decide: #7, #12 (a database migration, auth, what its plan leaves to you)."));
+        // A long reason is cut on the card, never under Details.
+        let long = format!("money ({})", "a longer answer may cost more, ".repeat(20));
+        let g = release(vec![change(1, &[], &[("money or billing", &long)])]);
+        assert!(g.lines("h")[0].chars().count() < 200 && g.lines("h")[0].ends_with("\u{2026}.") && g.each("h")[0].contains(&long), "{:?}", g.lines("h"));
     }
 
     #[test]
