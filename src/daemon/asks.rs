@@ -1984,7 +1984,7 @@ impl Asks {
     /// state), or another in its place (the old one closes: replaced when it
     /// is the same dialog read again). A set being answered isn't replaced:
     /// the answer reads the screen again when its keys are in.
-    fn upsert(&self, mut set: QuestionSet) -> QuestionSet {
+    pub(super) fn upsert(&self, mut set: QuestionSet) -> QuestionSet {
         // The user's from the start, at the end of a turn: its card comes with its answers.
         if set.kind == "text" && set.state.decision == Decision::Escalated {
             set.coming.get_or_insert_default().until_ms = self.clock.now() + self.waits.own_ms;
@@ -4318,7 +4318,7 @@ pub(super) mod tests {
     }
 
     /// The permission prompt in `t37`, for `msg` (herdr-core's status line).
-    fn perm(msg: &str) -> QuestionSet {
+    pub fn perm(msg: &str) -> QuestionSet {
         let screen = questions::parse_screen(&fixture("claude-permission.txt")).unwrap();
         questions::build("t37", "qfix perm", false, &screen, None, msg, "")
     }
@@ -5581,6 +5581,25 @@ pub(super) mod tests {
         other.id = "qother".into();
         let shown = a.upsert(other);
         assert!(shown.replaces.is_none() && shown.decision.is_none());
+    }
+
+    /// A prompt read again under another id before anybody decided (its
+    /// status line comes a moment later): the user has heard nothing of it,
+    /// so its card is said. Read again after that, it keeps the card.
+    #[test]
+    fn a_dialog_read_again_before_it_had_a_card_is_said_once() {
+        let (a, d, user) = deciding(|| crate::tell::Level::Decisions);
+        let said = || user.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let [first, then, last] = ["", "approve Bash: ls", "approve Bash: ls -l"].map(perm);
+        a.upsert(first.clone());
+        let shown = a.upsert(then.clone());
+        assert_eq!((shown.id.as_str(), shown.replaces.as_deref(), said()), (then.id.as_str(), Some(first.id.as_str()), 0));
+        let recs = json!([{ "tab": 0, "options": [{ "label": "Yes", "why": "", "choice": 0 }] }]);
+        a.recommend(&then.id, &recs, Some("escalate"), "the user decides", false).unwrap();
+        let card = d.for_question(&then.id);
+        assert_eq!((card.len(), said()), (1, 1));
+        let shown = a.upsert(last.clone());
+        assert_eq!((shown.replaces.as_deref(), d.for_question(&last.id), said()), (Some(then.id.as_str()), card, 1));
     }
 
     #[test]

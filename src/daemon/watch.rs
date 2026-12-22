@@ -28,6 +28,8 @@ struct Seen {
     created_ms: Option<u64>,
     /// Its turn count.
     turn: Option<u64>,
+    /// When this look at it was.
+    at_ms: u64,
     /// The folder it works in.
     cwd: String,
     app: String,
@@ -97,6 +99,7 @@ impl Seen {
             account,
             live: t["state"].as_str().is_none_or(|s| s == "live"),
             space,
+            at_ms: crate::history::now_ms(),
         }
     }
 }
@@ -333,8 +336,13 @@ impl Watches {
     }
 
     /// A session's report went out while it stands at a prompt (`Stand`).
-    fn stands(&self, address: &str, stand: Stand) {
+    /// Reported again at the same one (watched once more): it stands there
+    /// since the first.
+    fn stands(&self, address: &str, mut stand: Stand) {
         let mut b = lock(&self.book);
+        if let Some(s) = b.stands.get(address) {
+            stand.since_ms = stand.since_ms.min(s.since_ms);
+        }
         b.stands.insert(address.to_string(), stand);
         Self::save(&b);
     }
@@ -572,12 +580,14 @@ impl Radar {
     /// only shows whether a terminal moved, and one that did (or that the
     /// radar doesn't know) is read whole, as after an event.
     fn resync_local(&self) {
+        let at_ms = crate::history::now_ms();
         match hc::list_on(None) {
             Ok(list) => {
                 for row in &list {
                     let Some(address) = row["address"].as_str() else { continue };
                     let known = lock(&self.seen).get(address).cloned();
                     if !read_whole(known.as_ref(), row, self.asks.answer_waits(address)) {
+                        self.as_known(address, at_ms);
                         continue;
                     }
                     match hc::lookup(address) {
@@ -603,6 +613,13 @@ impl Radar {
                 self.publish();
             }
             Err(e) => eprintln!("[radar] hc ls: {e:#}"),
+        }
+    }
+
+    /// A look at `at_ms` found the session as the radar knows it.
+    fn as_known(&self, address: &str, at_ms: u64) {
+        if let Some(s) = lock(&self.seen).get_mut(address) {
+            s.at_ms = s.at_ms.max(at_ms);
         }
     }
 
@@ -1239,8 +1256,8 @@ impl Radar {
             // plain line is told when it still stands there in a while, and nobody was asked (`tell_stands`).
             let prompt = at_prompt(level, p);
             let record = crate::tell::for_record(level, &p.status) || decided || prompt;
-            // (Not seen yet, just after a start: the next look says whether it stands there.)
-            if prompt && !p.spoken && self.blocked_now(&p.address) != Some(false) {
+            // (Not looked at since: the next look says whether it stands there.)
+            if prompt && !p.spoken && self.blocked_now(&p.address, p.at_ms) != Some(false) {
                 let line = format!("{} is {}", crate::names::shown(p.space.as_deref(), &p.name), say_status(&p.status));
                 let said = crate::names::notice(&p.speech, p.space.as_deref(), &p.name).1;
                 let stand = Stand { name: p.name.clone(), space: p.space.clone(), line, said, since_ms: p.at_ms };
@@ -1280,9 +1297,14 @@ impl Radar {
         });
     }
 
-    /// Whether a session is blocked, as this run last saw it (None: not seen yet).
-    fn blocked_now(&self, address: &str) -> Option<bool> {
-        lock(&self.seen).get(address).map(|s| s.live && s.status == SessionStatus::Blocked)
+    /// Whether a session is blocked, as this run last saw it. None: nobody
+    /// looked since `since_ms`, when it was reported as blocked (a report
+    /// can come before the radar's own look, which follows within a minute).
+    fn blocked_now(&self, address: &str, since_ms: u64) -> Option<bool> {
+        let seen = lock(&self.seen);
+        let s = seen.get(address)?;
+        let blocked = s.live && s.status == SessionStatus::Blocked;
+        (blocked || s.at_ms >= since_ms).then_some(blocked)
     }
 
     /// Watched sessions that stopped at a prompt a few seconds ago and still
@@ -1291,7 +1313,7 @@ impl Radar {
     fn fire_prompts(&self, now_ms: u64) {
         let stands: Vec<(String, u64)> = lock(&self.prompts).iter().map(|(a, at)| (a.clone(), *at)).collect();
         for (a, at) in stands {
-            let gone = self.blocked_now(&a) != Some(true);
+            let gone = self.blocked_now(&a, 0) != Some(true);
             if !gone && now_ms.saturating_sub(at) < PROMPT_STANDS_MS {
                 continue;
             }
@@ -1315,7 +1337,7 @@ impl Radar {
     fn tell_stands(&self, now_ms: u64) {
         let told = self.watches.still_stand(|a, s| {
             let dialogs: Vec<String> = self.asks.list().into_iter().filter(|q| q.session == a && q.kind != "text").map(|q| q.id).collect();
-            book::stand_now(s, now_ms, self.blocked_now(a), self.decisions.asks_about_prompt(a, &dialogs, s.since_ms))
+            book::stand_now(s, now_ms, self.blocked_now(a, s.since_ms), self.decisions.asks_about_prompt(a, &dialogs, s.since_ms))
         });
         for (a, s) in told {
             eprintln!("[radar] {a} ({}) still stands at its prompt, and no card asks about it: told", s.name);
@@ -1698,7 +1720,8 @@ mod tests {
         use crate::hc::SessionStatus;
         use crate::tell::Level::{Decisions, Everything};
         let see = |r: &super::Radar, a: &str, status: &str| {
-            let s = super::Seen { name: "menu".into(), live: true, app: "claude-code".into(), status: status.into(), ..Default::default() };
+            let at_ms = crate::history::now_ms();
+            let s = super::Seen { name: "menu".into(), live: true, app: "claude-code".into(), status: status.into(), at_ms, ..Default::default() };
             super::lock(&r.seen).insert(a.into(), s);
             r.watches.seen(a, &SessionStatus::from(status));
         };
@@ -1766,6 +1789,56 @@ mod tests {
         r.decisions.blocked(Some("shop".into()), crate::decisions::Who::new("tw-p2", "menu"), "Needs you: it shows a menu");
         r.tell_stands(later);
         assert_eq!(shown(&r), line("tw-p1"));
+
+        // Its dialog's own card, once the user was asked: that is what they hear.
+        let (r, _) = radar();
+        let dialog = |a: &str| crate::questions::QuestionSet { session: a.into(), ..crate::daemon::asks::tests::perm("approve Bash: ls") };
+        for a in ["tw-p1", "tw-p2"] {
+            stops(&r, a, Decisions, true);
+            r.asks.upsert(dialog(a));
+        }
+        let set = r.asks.list().into_iter().find(|q| q.session == "tw-p2").unwrap();
+        r.asks.recommend(&set.id, &json!([{ "tab": 0, "options": [{ "label": "Yes", "why": "", "choice": 0 }] }]), Some("escalate"), "the user decides", false).unwrap();
+        r.tell_stands(later);
+        assert_eq!(shown(&r), line("tw-p1"), "the other one's dialog has no card yet");
+
+        // Reported as blocked before the radar's own look, which still has it at work: the next look says.
+        for (next, told) in [("blocked", 1), ("working", 0)] {
+            let (r, _) = radar();
+            see(&r, "tw-p1", "working");
+            super::lock(&r.seen).get_mut("tw-p1").unwrap().at_ms = 1;
+            super::lock(&r.watches.book).watches.insert("tw-p1".into(), super::Watch::default());
+            assert!(r.fire_watch("tw-p1", "menu", Some("shop".into()), &SessionStatus::Blocked, ""));
+            r.deliver_with(Decisions, &|_, _, _| Ok(()));
+            r.tell_stands(later);
+            assert!(shown(&r).is_empty() && super::lock(&r.watches.book).stands.len() == 1, "nobody looked since");
+            // (A look that finds it as it was known counts as one.)
+            if next == "working" { r.as_known("tw-p1", crate::history::now_ms()) } else { see(&r, "tw-p1", next) }
+            r.tell_stands(later);
+            assert_eq!((shown(&r).len(), super::lock(&r.watches.book).stands.len()), (told, 0), "{next}");
+        }
+
+        // Watched once more at the same prompt: it stands there since the first report.
+        let (r, _) = radar();
+        stops(&r, "tw-p1", Decisions, true);
+        super::lock(&r.watches.book).stands.get_mut("tw-p1").unwrap().since_ms = 5;
+        stops(&r, "tw-p1", Decisions, true);
+        assert_eq!(super::lock(&r.watches.book).stands["tw-p1"].since_ms, 5);
+
+        // The first-run question: nobody could tell whether it still stands, so it is told at once.
+        let (r, _) = radar();
+        r.watches.owe(super::Pending {
+            address: "tw-p1".into(),
+            name: "menu".into(),
+            space: Some("shop".into()),
+            status: "blocked".into(),
+            msg: "[watch] tw-p1 (menu) is waiting on its first-run question.".into(),
+            kind: "alert".into(),
+            at_ms: now,
+            ..Default::default()
+        });
+        r.deliver_with(Decisions, &|_, _, _| Ok(()));
+        assert_eq!((shown(&r), super::lock(&r.watches.book).stands.len()), (line("tw-p1"), 0));
 
         // A question from the end of an earlier turn is still open: it isn't about the prompt either.
         let (r, _) = radar();
