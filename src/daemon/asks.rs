@@ -34,6 +34,11 @@ type Note = Arc<dyn Fn(&str) + Send + Sync>;
 type Screen = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 /// Writes a line in the history.
 type Record = Arc<dyn Fn(crate::history::Entry) + Send + Sync>;
+/// Types an answer into a session (its address, the text): `type_into`.
+type Types = Arc<dyn Fn(&str, &str) -> Result<()> + Send + Sync>;
+/// The user's own words in an answer became a request in a session (its
+/// address, the words): `agendas::answered_on_card`.
+type Requested = Arc<dyn Fn(&str, &str) + Send + Sync>;
 /// Whether what the user typed in a session (its name, their words) answers
 /// what the reply the tower holds for it answers (that reply): then the
 /// reply is moot (`covered::answers_held`; tests give their own).
@@ -610,6 +615,9 @@ pub struct Asks {
     screen: Screen,
     /// Writes a line in the history (tests keep what it would have been).
     record: Record,
+    /// Types an answer in, and what of it is a request there (tests keep both).
+    types: Types,
+    requested: Requested,
     waits: Waits,
     covers: Covers,
     /// The buttons of a card that is the user's with nothing to tap (`give_buttons`).
@@ -735,6 +743,8 @@ impl Asks {
                     crate::history::later(move || crate::history::append(e));
                 }
             }),
+            types: Arc::new(type_into),
+            requested: Arc::new(super::agendas::answered_on_card),
             waits: Waits::default(),
             covers: Arc::new(crate::covered::answers_held),
             // (Tests never ask the model: they give their own, else the generic buttons stay.)
@@ -1203,7 +1213,7 @@ impl Asks {
                 self.inner.lock().unwrap_or_else(|e| e.into_inner()).went_on.remove(address);
             }
             if let Some(r) = self.due_reply(address, status, turn_of(t), hc::created_ms(t), t["status_ms"].as_u64(), crate::history::now_ms()) {
-                match type_into(address, &r.words()) {
+                match (self.types)(address, &r.words()) {
                     Ok(()) => {
                         eprintln!("[questions] {address}: the waiting reply to {} went in", r.set);
                         self.inner.lock().unwrap_or_else(|e| e.into_inner()).replied(&r.set);
@@ -3035,13 +3045,13 @@ impl Asks {
             let r = Reply::to(set, &text, t.as_ref(), &status, by_user, crate::history::now_ms());
             self.inner.lock().unwrap_or_else(|e| e.into_inner()).replies.insert(set.session.clone(), r);
         } else {
-            type_into(&set.session, &text)?;
+            (self.types)(&set.session, &text)?;
             self.inner.lock().unwrap_or_else(|e| e.into_inner()).replied(&set.id);
         }
         // Words of the user's own in it: their request in that session (what it works on now).
         // (The tower's own answer is nobody's request.)
         if by_user && let Some(words) = questions::users_words(answers) {
-            super::agendas::answered_on_card(&set.session, &words);
+            (self.requested)(&set.session, &words);
         }
         // The user's answer: a card a brain raised about this session that it settles closes with
         // it, as when they type in its terminal: the session got the answer once, and nothing sends
@@ -5701,6 +5711,72 @@ pub(super) mod tests {
                 assert!(matches!(a.take_back(&q.id, &Word::Tap), Err(NotBack::WentIn(None))), "{at}: once");
             }
         }
+    }
+
+    /// The user's words in an answer are a request in that session once they
+    /// are in: while they wait for a turn to end, that turn is about
+    /// something else, and its end would tick them off. Never there when the
+    /// answer never goes in, nor for the tower's own.
+    #[test]
+    fn an_answer_that_waits_is_no_request_before_it_goes_in() {
+        let (working, idle) = (SessionStatus::parse("working"), SessionStatus::parse("idle"));
+        let free = |turn: u64| json!({ "terminal_id": "x", "state": "live", "status": { "state": "idle" }, "turn": turn, "created_ms": 1 });
+        // (Typed in, the requests), in the order they came.
+        let watched = |fails: bool| {
+            let (mut a, _) = asks();
+            let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+            let (t, r) = (seen.clone(), seen.clone());
+            a.types = Arc::new(move |to: &str, text: &str| {
+                if fails {
+                    bail!("the terminal is closed");
+                }
+                t.lock().unwrap().push(format!("{to} got: {text}"));
+                Ok(())
+            });
+            a.requested = Arc::new(move |to: &str, words: &str| r.lock().unwrap().push(format!("{to} works on: {words}")));
+            (a, seen)
+        };
+        let words = "Paint the boat shed green.";
+        // It waits: nothing yet, however often the session is looked at; then it goes in, and is a request from then on.
+        for restarted in [false, true] {
+            let (a, seen) = watched(false);
+            answered_at_work(&a, "t5", words, true);
+            a.seen("t5", &at_work(4), &working);
+            assert!(seen.lock().unwrap().is_empty(), "still at work on something else: {:?}", seen.lock().unwrap());
+            if restarted {
+                let mut i = a.inner.lock().unwrap();
+                let kept = serde_json::to_string(&i.replies).unwrap();
+                i.replies = serde_json::from_str(&kept).unwrap();
+            }
+            a.seen("t5", &free(5), &idle);
+            let got = seen.lock().unwrap().clone();
+            assert_eq!(got.len(), 2, "restarted {restarted}: {got:?}");
+            assert!(got[0].starts_with("t5 got: ") && got[0].contains(words), "{got:?}");
+            assert_eq!(got[1], format!("t5 works on: {words}"));
+            a.seen("t5", &free(5), &idle);
+            assert_eq!(seen.lock().unwrap().len(), 2, "once");
+        }
+        // Taken back, or not to be typed in: nobody works on it.
+        let (a, seen) = watched(false);
+        let q = answered_at_work(&a, "t5", words, true);
+        a.take_back(&q.id, &Word::Tap).unwrap();
+        a.seen("t5", &free(5), &idle);
+        assert!(seen.lock().unwrap().is_empty(), "{:?}", seen.lock().unwrap());
+        let (a, seen) = watched(true);
+        answered_at_work(&a, "t5", words, true);
+        a.seen("t5", &free(5), &idle);
+        assert!(seen.lock().unwrap().is_empty(), "{:?}", seen.lock().unwrap());
+        // The tower's own answer is nobody's request.
+        let (a, seen) = watched(false);
+        answered_at_work(&a, "t5", words, false);
+        a.seen("t5", &free(5), &idle);
+        assert_eq!(seen.lock().unwrap().len(), 1, "typed in, no request: {:?}", seen.lock().unwrap());
+        // A free session has it at once.
+        let (a, seen) = watched(false);
+        let q = a.asked_after(text_q("t5", "shop"), true);
+        let answer = [Answer { tab: 0, choice: json!({ "options": [], "other": words }), attachments: vec![] }];
+        a.reply_to(&a.get(&q.id).unwrap(), &answer, true, Some(free(4))).unwrap();
+        assert_eq!(seen.lock().unwrap()[1..], [format!("t5 works on: {words}")]);
     }
 
     /// The turn ends in the moment the answer is taken back: it goes in, or

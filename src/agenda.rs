@@ -3590,6 +3590,96 @@ mod tests {
         assert!(l.unfinished_handed("t5").is_some_and(|t| t.id == theirs.task));
     }
 
+    /// The words at a turn's end are about what that turn was about: one that
+    /// was under way before the task went in settles nothing of it, whatever
+    /// it says and however late its end is told.
+    #[test]
+    fn a_turn_that_began_before_a_task_says_nothing_about_it() {
+        let now = 10_000_000;
+        let words = "Paint the boat shed green, and hang the oars on the north wall.";
+        let about = "Done: the boat shed's roof is fixed. Next I paint the boat shed green and hang the oars on the north wall.";
+        let turn = |began: u64, said: &str, at: u64| Some(HookFact { prompt_ms: began, ..hook_said(said, at).unwrap() });
+        for handed in [false, true] {
+            let mut l = Ledger::default();
+            let (task, queue) = if handed {
+                let reg = Reg { queue_id: 7, session: "t5".into(), name: "shed".into(), text: words.into(), tag: Tag::default(), session_space: None };
+                (l.register(&reg, &Heard::default(), now).unwrap().task, delivered("t5", now))
+            } else {
+                let t = Typed { session: "t5".into(), name: "shed".into(), created_ms: Some(1), space: None, words: words.into(), at_ms: now };
+                (l.typed(&t, now).task, QueueFact::Unknown)
+            };
+            let mut look = |hook: Option<HookFact>, at: u64| {
+                l.step(&[(task.clone(), Facts { queue: queue.clone(), live: here(SessionStatus::Idle), hook, ..Default::default() })].into(), at);
+                let t = l.task(&task).unwrap();
+                (t.state, t.said.clone())
+            };
+            assert_eq!(look(turn(now - 60_000, about, now + 300), now + 400), (TaskState::Running, String::new()), "handed {handed}: the turn before it");
+            // Its own turn, begun a moment before the tower wrote down that it went in.
+            let own = "Done: the boat shed is green, and the oars hang on the north wall.";
+            assert_eq!(look(turn(now - 200, own, now + 90_000), now + 91_000), (TaskState::Verified, own.to_string()), "handed {handed}: its own");
+        }
+        // When the turn began isn't known (its hook was missed): the words count, as they did.
+        let mut l = Ledger::default();
+        let reg = Reg { queue_id: 7, session: "t5".into(), name: "shed".into(), text: words.into(), tag: Tag::default(), session_space: None };
+        let task = l.register(&reg, &Heard::default(), now).unwrap().task;
+        l.step(&[(task.clone(), Facts { queue: delivered("t5", now), live: here(SessionStatus::Idle), hook: turn(0, about, now + 90_000), ..Default::default() })].into(), now + 91_000);
+        assert_eq!(l.task(&task).unwrap().state, TaskState::Verified);
+    }
+
+    /// The user asks a space's tower for something in its own terminal, and
+    /// it hands that out to other sessions: the user saw none of those turns
+    /// end. What was handed out is checked, sent again and told as anywhere
+    /// else; only what they typed is theirs to have seen.
+    #[test]
+    fn what_is_handed_out_for_words_typed_in_a_terminal_is_checked_like_the_rest() {
+        let now = 10_000_000;
+        let mut l = Ledger::default();
+        let t = Typed { session: "t1".into(), name: "harbour tower".into(), created_ms: Some(1), space: Some("Harbour".into()), words: "get the boat list and the tide table in order".into(), at_ms: now };
+        let mine = l.typed(&t, now);
+        let mut hand = |l: &mut Ledger, id: u64, to: &str, text: &str| {
+            let tag = Tag { agenda: Some(mine.agenda.clone()), space: Some("Harbour".into()), ..Default::default() };
+            let r = l.register(&Reg { queue_id: id, session: to.into(), name: to.into(), text: text.into(), tag, session_space: None }, &Heard::default(), now + 1_000).unwrap();
+            assert_eq!(r.agenda, mine.agenda);
+            r.task
+        };
+        let boats = hand(&mut l, 11, "t2", "Sort the boat list by length and drop the sold ones.");
+        let tides = hand(&mut l, 12, "t3", "Rebuild the tide table for January.");
+        let at = now + 60_000;
+        let facts: BTreeMap<String, Facts> = [
+            (mine.task.clone(), Facts { live: here(SessionStatus::Done), hook: hook_said("Both are handed out.", at), ..Default::default() }),
+            // A report on something else.
+            (boats.clone(), Facts { queue: delivered("t2", now + 2_000), live: here(SessionStatus::Done), hook: hook_said("The jetty photos are uploaded.", at), ..Default::default() }),
+            (tides.clone(), Facts { queue: delivered("t3", now + 2_000), live: here(SessionStatus::Done), hook: hook_said("I couldn't rebuild it: the station's file is empty.", at), ..Default::default() }),
+        ]
+        .into();
+        l.step(&facts, at);
+        let state = |l: &Ledger, id: &str| l.task(id).unwrap().state;
+        assert_eq!(state(&l, &mine.task), TaskState::Verified, "what they typed: they saw it");
+        assert_eq!(state(&l, &boats), TaskState::DoneClaimed, "{}", l.task(&boats).unwrap().why);
+        assert_eq!(state(&l, &tides), TaskState::Failed);
+        assert_eq!(l.agenda(&mine.agenda).unwrap().state, AgendaState::Open);
+        // The one that failed is sent once more by the tower itself.
+        assert!(matches!(&l.failures(true, at + 1_000)[..], [FailedTask::Retry { task, .. }] if *task == tides), "{:?}", l.failures(true, at + 1_000));
+        // Both sessions are at work for the tower, the user's own terminal isn't.
+        assert!(l.at_work_on("t2", at, 600_000).is_some() && l.at_work_on("t1", at, 600_000).is_none());
+        // More for a session whose task waits is that task again.
+        assert_eq!(l.unfinished_handed("t2").map(|t| t.id.as_str()), Some(boats.as_str()));
+        // Its space's tower is asked to look, about what was handed out and nothing else.
+        let notes = l.news(at + GRACE_CLAIM_MS + 1_000);
+        let all: String = notes.iter().map(|n| n.msg.clone()).collect();
+        assert!(all.contains(&format!("{boats} ")) && all.contains(&format!("{tides} ")) && !all.contains(&format!("{} \"", mine.task)), "{all}");
+        assert!(notes.iter().all(|n| n.space.as_deref() == Some("Harbour")), "{notes:?}");
+        assert!(l.news(at + GRACE_CLAIM_MS + 2_000).is_empty(), "once");
+        // All settled: the user was there for their own part; no note says it is all done.
+        for id in [&boats, &tides] {
+            l.apply(id, TaskEv::Verify { how: "checked by hand".into() }, at + 400_000).unwrap();
+        }
+        let a = l.agenda_mut(&mine.agenda).unwrap();
+        a.settle(at + 400_000);
+        assert_eq!(a.state, AgendaState::Done);
+        assert!(l.news(at + 500_000).is_empty());
+    }
+
     /// Agendas shaped like those an older tower kept (when a session's
     /// message to another was a task): a request of the user's whose tasks
     /// are mostly such messages, in two spaces; agendas made of messages
