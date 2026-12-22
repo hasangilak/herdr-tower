@@ -416,6 +416,8 @@ pub(super) fn pr_facts(l: &Line) -> (Vec<(Tone, String)>, Vec<(Tone, String)>) {
         "failing" => mind.push((
             Tone::Bad,
             match pr.checks.failing.as_slice() {
+                // One of them never really ran: which, and why.
+                _ if crate::failed::words(pr).is_some() => sentence(&pr.checks_line()),
                 [] => "A check fails".into(),
                 [one] => format!("A check fails: {one}"),
                 many => format!("{} checks fail: {}", many.len(), many.join(", ")),

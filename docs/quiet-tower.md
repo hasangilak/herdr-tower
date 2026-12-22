@@ -2314,6 +2314,38 @@ worked out from GitHub and git, never from what sessions say:
   restart starts warm. Measured on the user's tracked PRs (9 spaces, 3
   repos): about 12 s the first time, about 4 s after a restart.
 
+### A check that failed
+
+GitHub calls two different things a failed check: one that ran and found
+something, and one that never ran at all (no test minutes left, no free
+machine, cancelled, stopped because its time was up). The tower reads once
+for each commit which it was (`crate::failed`), by what the job did and not
+by GitHub's words: it had a machine, and one of its steps ended in failure.
+
+- **The card says it**: "CI / test never ran: GitHub never started it",
+  with GitHub's own reason when there is one. A check that never ran is
+  still no pass: merging takes the same extra step as before. For another
+  service's check GitHub doesn't show whether it ran; the card says that.
+- **"Have it repaired"** is there when a check really failed (`tower pr
+  resolve <pr>`): the PR's session is told which check, in which step, and
+  the lines of its log that say what failed. As with conflicts it goes
+  through the session's queue, to another session of the space when its own
+  is gone, else to a new one. Meanwhile the PR is on no merge card.
+- **Two tries**, once for each commit. The card comes back once the checks
+  passed (not while they run again), or after the second try, or an hour
+  without a push, or when the session says it can't (`tower pr cant-fix`),
+  each with the reason on it.
+- **By itself** the tower asks the session only with `[prs]
+  repair_failed_checks = true` in config.toml. Off (the default) nobody is
+  asked unless you press, and no card waits for anything. Switched off
+  while a repair of its own goes on, the card is there again within seconds
+  and a notice not read yet is taken back; one you pressed for goes on.
+- **Never asked**: about a check that never ran or that it can't read, a
+  draft, or a PR whose branch is `dev` or `main` itself (a release), where a
+  repair would be a push straight to it. If GitHub doesn't answer, the card
+  comes as it always did.
+- A "Merge all" chain asks for repairs itself, as before.
+
 ### Merging without asking
 
 `[prs] auto_merge_low_risk` (off by default; `tower automerge on|off|status`,

@@ -205,7 +205,9 @@ its checks and where its review stands ("Review: 2 critical, round 2",
 in amber until it is agreed); its button asks about one (a review that
 isn't agreed is said among what to mind, and the merge is still yours), "Confirm" merges it (a PR whose
 checks fail takes a third step, from its own row; a draft or a conflict is
-held back). "Merge all 3" is confirmed once for the whole chain, and the
+held back). A check that never really ran says so, with the reason; one that
+did fail can be repaired by the PR's session at a press (`tower pr resolve`),
+or by itself with `[prs] repair_failed_checks = true`. "Merge all 3" is confirmed once for the whole chain, and the
 tower merges the PRs in order by itself: it waits for GitHub between
 them, has a PR that fell behind or conflicts fixed by its session, and
 only hands one back to you (once, saying why) when it can't be fixed. What the brain raised shows its choices as buttons, the
