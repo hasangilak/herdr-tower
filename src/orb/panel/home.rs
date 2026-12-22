@@ -660,7 +660,13 @@ impl Panel {
             self.asks.forget_typed(id);
             // A change asked for (a fix): what was asked before it on this card is over.
             self.forget_merge_steps(&d, cx);
-            self.send_pr_words(id, history::compose(&text, &kept), cx);
+            self.send_pr_words(id, history::compose(&text, &kept), "it makes the change on the PR, and the card stays for the merge", cx);
+            return;
+        }
+        // What auto-merge covers: only its buttons switch it, so words leave the card where it is.
+        if self.decisions(cx).iter().any(|d| d.id == id && d.why == crate::decisions::AUTO_MERGE_WHY) {
+            self.asks.forget_typed(id);
+            self.send_pr_words(id, history::compose(&text, &kept), "nothing is switched until you press one of the card's buttons", cx);
             return;
         }
         // Words with files are for this once; plain words can be a rule.
@@ -676,9 +682,10 @@ impl Panel {
 
     /// Sends words typed on merge card `id` to its PRs' sessions (the
     /// daemon's `Act::PrNote`): the card stays open, and shows them as sent.
-    fn send_pr_words(&mut self, id: &str, words: String, cx: &mut Context<Self>) {
+    /// `then`: what comes of it, for the line that says it went.
+    fn send_pr_words(&mut self, id: &str, words: String, then: &'static str, cx: &mut Context<Self>) {
         let short: String = words.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(60).collect();
-        self.status = Some((true, format!("Sending to the PR's session: “{short}”")));
+        self.status = Some((true, format!("Sending: “{short}”")));
         let task = cx.background_executor().spawn({
             let id = id.to_string();
             async move { crate::answers::answer(&id, json!({ "other": words, "by": "mac" }), true) }
@@ -689,7 +696,7 @@ impl Panel {
                 this.status = Some(match result {
                     Ok(v) => {
                         let to: Vec<&str> = v["to"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-                        (true, format!("Sent to {}: it makes the change on the PR, and the card stays for the merge", if to.is_empty() { "its session".to_string() } else { to.join(", ") }))
+                        (true, format!("Sent to {}: {then}", if to.is_empty() { "its session".to_string() } else { to.join(", ") }))
                     }
                     Err(e) => (false, format!("Not sent: {e:#}")),
                 });
