@@ -66,6 +66,77 @@ pub struct Checks {
     pub off: Vec<String>,
 }
 
+/// The checks a PR's head commit has had, by name, so that one gone from
+/// GitHub's list is missed: those left may all have passed without it. It
+/// waits for it to come back (a workflow run again makes its later jobs'
+/// checks as it reaches them); a quarter of an hour with nothing running and
+/// without it, and the merge is the user's (`Prs::checks_waited`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Had {
+    pub sha: String,
+    pub names: Vec<String>,
+    /// Those not there now.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub gone: Vec<String>,
+    /// Since when one is gone and no other is running (unix ms; 0: not so).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub since_ms: u64,
+    /// It was waited for long enough.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub late: bool,
+}
+
+/// How long a check that is gone is waited for.
+pub const GONE_MS: u64 = 15 * 60_000;
+
+impl Had {
+    /// As of a look at GitHub: `there`, the checks of `sha` it lists now.
+    fn after(was: Option<Had>, sha: &str, there: Vec<String>, checks: &Checks, now: u64) -> Had {
+        let was = was.filter(|h| h.sha == sha).unwrap_or_default();
+        // A workflow switched off since is no check of the PR any more.
+        let off = |n: &str| checks.off.iter().any(|w| n == w || n.strip_prefix(w.as_str()).is_some_and(|r| r.starts_with(" / ")));
+        let gone: Vec<String> = was.names.iter().filter(|n| !there.contains(n) && !off(n)).cloned().collect();
+        let since_ms = match () {
+            _ if gone.is_empty() || !checks.pending.is_empty() => 0,
+            _ if was.since_ms > 0 => was.since_ms,
+            _ => now,
+        };
+        let names = there.into_iter().chain(gone.iter().cloned()).collect();
+        Had { sha: sha.to_string(), names, gone, since_ms, late: was.late && since_ms > 0 }
+    }
+
+    fn due(&self, now: u64) -> bool {
+        !self.late && self.since_ms > 0 && now.saturating_sub(self.since_ms) >= GONE_MS
+    }
+}
+
+/// The names of the checks in a rollup, each once, but those of the workflows in `off`.
+fn check_names(v: &Value, off: &[String]) -> Vec<String> {
+    let mut names: Vec<String> = v
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| !c["workflowName"].as_str().is_some_and(|w| off.iter().any(|o| o.eq_ignore_ascii_case(w))))
+        .map(check_name)
+        .filter(|n| !n.is_empty())
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// How a check of a rollup is named: a status by its context, a run by its workflow and its own name.
+fn check_name(c: &Value) -> String {
+    if c["__typename"] == "StatusContext" || c.get("context").is_some() {
+        return c["context"].as_str().unwrap_or("").to_string();
+    }
+    match (c["workflowName"].as_str().filter(|w| !w.is_empty()), c["name"].as_str().unwrap_or("")) {
+        (Some(w), n) if w != n => format!("{w} / {n}"),
+        (_, n) => n.to_string(),
+    }
+}
+
 /// The `gh` the tower asks about a repo's workflows (the real tower's: set by `Prs::at`).
 static GH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
@@ -114,13 +185,15 @@ pub fn set_disabled_workflows(repo: &str, names: &[&str]) {
     DISABLED.lock().unwrap_or_else(|e| e.into_inner()).insert(repo.to_string(), (0, names.iter().map(|n| n.to_string()).collect()));
 }
 
-/// A low-risk PR into dev that no plan predicted, its session asked nothing
-/// yet, with none of its own checks reported: what auto-merge waits for.
+/// A PR into dev that no plan predicted and nothing makes the user's, its
+/// session asked nothing yet, with none of its own checks reported: what
+/// auto-merge waits for. (One that is theirs anyway isn't asked about.)
 fn unvalidated(pr: &Pr) -> bool {
     pr.open()
         && !pr.asked_validation
         && crate::prscore::is_dev(&pr.base)
-        && pr.score.as_ref().is_some_and(|s| !s.needs_review && s.planned.is_none())
+        && pr.score.as_ref().is_some_and(|s| s.planned.is_none())
+        && !crate::into_dev::stands(pr).iter().any(|(_, s)| matches!(s, crate::into_dev::Stand::Users(_)))
         && no_checks(pr)
 }
 
@@ -133,6 +206,15 @@ fn no_checks(pr: &Pr) -> bool {
 /// how it validated it. Of the 58 answers from 25 Nov to 21 Dec, half came
 /// within 46 seconds and 51 within this.
 pub const VALIDATION_WAIT_MS: u64 = 10 * 60_000;
+
+/// The same, from when it was asked, while the question still waits for its
+/// session to be free: one at work for a quarter of an hour would have used
+/// up its ten minutes before it read a word.
+pub const VALIDATION_QUEUED_MS: u64 = 30 * 60_000;
+
+/// What the question to a PR's session stands for in the send queue, so it
+/// is dropped when it is no longer one as it goes in (`Prs::fresh_ask`).
+pub const ASK_KEY: &str = "validate-ask:";
 
 fn is_zero(n: &u64) -> bool {
     *n == 0
@@ -202,7 +284,7 @@ pub struct Pr {
     /// its plan's prediction, read again on its own files at its head.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub score: Option<crate::prscore::Score>,
-    /// The tower's own merge of it (`[prs] auto_merge_low_risk`): merged, or why it couldn't.
+    /// The tower's own merge of it (`[prs] auto_merge`): merged, or why it couldn't.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto: Option<crate::prscore::Auto>,
     /// Its session was told once to report how it validated it (a low-risk PR
@@ -215,6 +297,22 @@ pub struct Pr {
     /// 0: nothing is waited for.
     #[serde(skip_serializing_if = "is_zero")]
     pub validation_wait_ms: u64,
+    /// When the question reached it (unix ms): it waits in the queue while
+    /// the session works. 0: not yet.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub validation_told_ms: u64,
+    /// Its reviewer's rulings on what a word or a path flagged (`crate::into_dev`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub rulings: Vec<crate::into_dev::Ruling>,
+    /// The user said to wait with its merge (`tower hold`, `tower pr hold`): theirs until they say go.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub held: Option<crate::into_dev::Held>,
+    /// The checks its head commit has had, and which of them is gone now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub had: Option<Had>,
+    /// Merged into dev: the checks it still owes there, as they go (`crate::into_dev::step`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub follow: Option<crate::into_dev::Follow>,
     /// How its plan said it is validated (its checks and edge cases), and
     /// where each check stands (`tower validate`); none when no plan predicted it.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -290,7 +388,10 @@ impl Pr {
     /// As the chat, the panel and the phone show it: the PR and whether
     /// (and why not) it can be merged now.
     pub fn view(&self) -> Value {
-        let mut v = serde_json::to_value(self).unwrap_or_default();
+        let mut shown = self.clone();
+        shown.score = self.score.as_ref().map(crate::prscore::Score::shown);
+        shown.rulings.iter_mut().for_each(|r| r.files.clear());
+        let mut v = serde_json::to_value(&shown).unwrap_or_default();
         v["key"] = json!(self.key());
         v["merge"] = gate(self).view();
         v
@@ -943,6 +1044,8 @@ fn apply_gh_without(pr: &mut Pr, v: &Value, off: &[String]) {
     }
     // A workflow the repo switched off: its runs (an old failure among them) are no check of the PR.
     pr.checks = rollup_without(&v["statusCheckRollup"], off);
+    let names = check_names(&v["statusCheckRollup"], off);
+    pr.had = pr.open().then(|| Had::after(pr.had.take(), &pr.head_sha, names, &pr.checks, crate::history::now_ms()));
     if let Some(b) = v.get("body").and_then(Value::as_str) {
         pr.body = Some(b.trim().to_string());
     }
@@ -972,7 +1075,7 @@ pub fn rollup_without(v: &Value, off: &[String]) -> Checks {
                 "PENDING" | "EXPECTED" => 1,
                 _ => 2,
             };
-            (c["context"].as_str().unwrap_or("").to_string(), c["startedAt"].as_str().or(c["createdAt"].as_str()).unwrap_or("").to_string(), outcome)
+            (check_name(c), c["startedAt"].as_str().or(c["createdAt"].as_str()).unwrap_or("").to_string(), outcome)
         } else {
             let outcome = if c["status"].as_str().unwrap_or("") != "COMPLETED" {
                 1
@@ -982,11 +1085,7 @@ pub fn rollup_without(v: &Value, off: &[String]) -> Checks {
                     _ => 2,
                 }
             };
-            let name = match (c["workflowName"].as_str().filter(|w| !w.is_empty()), c["name"].as_str().unwrap_or("")) {
-                (Some(w), n) if w != n => format!("{w} / {n}"),
-                (_, n) => n.to_string(),
-            };
-            (name, c["startedAt"].as_str().unwrap_or("").to_string(), outcome)
+            (check_name(c), c["startedAt"].as_str().unwrap_or("").to_string(), outcome)
         };
         if name.is_empty() {
             continue;
@@ -1087,7 +1186,7 @@ pub fn held_back(blocked: Option<&str>, needs_override: bool) -> Option<String> 
 
 /// Branches whose merge ships to production.
 pub fn is_prod(base: &str) -> bool {
-    matches!(base.to_lowercase().as_str(), "main" | "master" | "prod" | "production" | "release" | "live")
+    PROD_BRANCHES.contains(&base.to_lowercase().as_str())
 }
 
 /// Whether a `tower impact` verdict says nothing breaks.
@@ -1128,13 +1227,17 @@ pub fn gate(pr: &Pr) -> Gate {
     // Its score says a person must read it: said before the merge too.
     if let Some(s) = pr.score.as_ref().filter(|s| s.needs_review) {
         g.warnings.push(format!("{}.", s.line.trim_end_matches('.')));
+        // What its reviewer cleared of that, and why.
+        for (kind, why) in crate::into_dev::cleared(pr) {
+            g.warnings.push(format!("Its reviewer cleared {kind}: {}.", why.trim_end_matches('.')));
+        }
     }
     // What it breaks for others, and who uses it.
     if let Some(i) = pr.impact.as_ref().filter(|i| i.breaks()) {
         g.warnings.push(format!("{}.", i.line().trim_end_matches('.')));
     }
     // Its plan's checks that haven't passed: which, and how they stand.
-    if let Some(v) = pr.validation.as_ref().filter(|v| !v.checks.is_empty() && !v.all_passed()) {
+    if let Some(v) = pr.validation.as_ref().filter(|v| !v.missing().is_empty()) {
         g.warnings.push(format!("Planned checks not all passed: {}.", v.missing_line()));
     }
     g
@@ -1281,6 +1384,10 @@ pub struct Merging {
     /// Its head commit, and its base's newest one: what was compared.
     pub head: String,
     pub base: String,
+    /// GitHub gives no diff of a change this large: `files` are only their names.
+    pub too_large: bool,
+    /// How many it changes, where GitHub doesn't even list them all (0: it does).
+    pub of: usize,
 }
 
 impl Merging {
@@ -1305,8 +1412,9 @@ state mergeable headRefOid baseRef{target{oid}} potentialMergeCommit{oid parents
 ///   has. That is never less than what the merge changes.
 ///
 /// A merged one: what its merge commit changed; closed, or merged another
-/// way: its diff, as GitHub keeps it. Err: GitHub couldn't say (or
-/// the diff is too large for it), and then nobody knows what it changes.
+/// way: its diff, as GitHub keeps it. Err: GitHub couldn't say, and then nobody
+/// knows what it changes. A diff too large for GitHub stays so at that commit:
+/// that is an answer (`too_large`), with the names of its files.
 pub fn fetch_merging(bin: &Path, repo: &str, number: u64) -> Result<Merging> {
     let (owner, name) = repo.split_once('/').with_context(|| format!("{repo} is no owner/repo"))?;
     let out = gh(
@@ -1321,23 +1429,41 @@ pub fn fetch_merging(bin: &Path, repo: &str, number: u64) -> Result<Merging> {
         let files = crate::impact::parse_diff(&text);
         if files.is_empty() { bail!("GitHub shows no change in it") } else { Ok(files) }
     };
+    let merging = |files, base| Merging { files, head: head.clone(), base, ..Default::default() };
+    let whole = |diff: Result<Vec<crate::impact::FileDiff>>, base: String| match diff {
+        Ok(files) => Ok(merging(files, base)),
+        Err(e) if crate::impact::refused(&format!("{e:#}")) => {
+            let l = list_files(bin, repo, number)?;
+            if l.sha != head {
+                bail!("a new commit ({}) came while its files were read", l.sha);
+            }
+            eprintln!("[prs] {repo}#{number}: only the names of its files: {e:#}");
+            let files = l.files.into_iter().map(|path| crate::impact::FileDiff { path, ..Default::default() }).collect();
+            Ok(Merging { too_large: true, of: l.of, ..merging(files, base) })
+        }
+        Err(e) => Err(e),
+    };
     let diff = |of: &str| gh(bin, &["api", &format!("repos/{repo}/{of}"), "-H", "Accept: application/vnd.github.diff"]).and_then(read);
     let parents = |c: &Value| c["parents"]["nodes"].as_array().into_iter().flatten().filter_map(|p| word(&p["oid"])).collect::<Vec<_>>();
     if pr["state"].as_str().is_some_and(|s| s != "OPEN") {
         let made = &pr["mergeCommit"];
         if let Some(m) = word(&made["oid"]).filter(|_| parents(made).get(1) == Some(&head)) {
-            return Ok(Merging { files: diff(&format!("commits/{m}"))?, head, base: String::new() });
+            return whole(diff(&format!("commits/{m}")), String::new());
         }
-        return Ok(Merging { files: read(gh(bin, &["pr", "diff", &number.to_string(), "--repo", repo])?)?, head, base: String::new() });
+        return whole(gh(bin, &["pr", "diff", &number.to_string(), "--repo", repo]).and_then(read), String::new());
     }
     let base = word(&pr["baseRef"]["target"]["oid"]).context("its base branch is gone")?;
     let made = &pr["potentialMergeCommit"];
     if let Some(m) = word(&made["oid"]).filter(|_| parents(made) == [base.clone(), head.clone()]) {
-        return Ok(Merging { files: diff(&format!("commits/{m}"))?, head, base });
+        return whole(diff(&format!("commits/{m}")), base);
     }
-    let mut files = diff(&format!("compare/{base}...{head}"))?;
+    let mut m = whole(diff(&format!("compare/{base}...{head}")), base)?;
+    if m.too_large {
+        return Ok(m);
+    }
+    let (files, base) = (&mut m.files, &m.base);
     // (One that can't be read, or is too long to be whole: every file stays.)
-    if let (Some(ours), Some(theirs)) = (tree(bin, repo, &base), tree(bin, repo, &head)) {
+    if let (Some(ours), Some(theirs)) = (tree(bin, repo, base), tree(bin, repo, &head)) {
         // (A path in neither, of a file the diff doesn't delete, was read wrong: it stays.)
         files.retain(|f| std::iter::once(&f.path).chain(&f.was).any(|p| ours.get(p) != theirs.get(p) || p.contains('\\') || (!f.gone && !theirs.contains_key(&f.path))));
         if pr["mergeable"] == "MERGEABLE" {
@@ -1351,7 +1477,7 @@ pub fn fetch_merging(bin: &Path, repo: &str, number: u64) -> Result<Merging> {
             }
         }
     }
-    Ok(Merging { files, head, base })
+    Ok(m)
 }
 
 /// Every file of a commit, with its mode and its content's id.
@@ -1370,15 +1496,75 @@ pub fn fetch_tip(bin: &Path, repo: &str, branch: &str) -> Result<String> {
     if tip.is_empty() { bail!("GitHub gives no commit for {branch}") } else { Ok(tip) }
 }
 
+/// The names of the files a PR changes, as GitHub lists them now.
+struct Listed {
+    files: Vec<String>,
+    /// Its head commit.
+    sha: String,
+    /// How many it changes, where GitHub doesn't list them all (0: it does).
+    of: usize,
+}
+
+/// `gh pr view` names the first hundred files only, GitHub's paged list three thousand.
+const FIRST_FILES: usize = 100;
+
+/// The files a PR changes and its head commit (`gh pr view --json
+/// files,headRefOid`): what is known of one too large for a diff. All of
+/// them: those after the first hundred from GitHub's paged list, unless a
+/// push came between the two (Err: read again at the next look).
+fn list_files(bin: &Path, repo: &str, number: u64) -> Result<Listed> {
+    let view = |fields: &str| -> Result<Value> { serde_json::from_str(&gh(bin, &["pr", "view", &number.to_string(), "--repo", repo, "--json", fields])?).context("reading gh's answer") };
+    let head = |v: &Value| v["headRefOid"].as_str().unwrap_or("").to_string();
+    let v = view("files,headRefOid,changedFiles")?;
+    let (mut files, sha) = (crate::prscore::files_of(&v), head(&v));
+    let all = v["changedFiles"].as_u64().map(|n| n as usize);
+    if all.map_or(files.len() >= FIRST_FILES, |n| files.len() < n) {
+        let out = gh(bin, &["api", "--paginate", &format!("repos/{repo}/pulls/{number}/files?per_page=100"), "--jq", ".[].filename"])?;
+        files = out.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect();
+        let now = head(&view("headRefOid")?);
+        if now != sha {
+            bail!("a new commit ({now}) came while its files were read");
+        }
+    }
+    let of = all.filter(|n| files.len() < *n).unwrap_or(0);
+    Ok(Listed { files, sha, of })
+}
+
 /// The repo's default merge method for this user: `--merge`, `--squash` or `--rebase`.
 pub fn merge_method(bin: &Path, repo: &str) -> String {
     let v: Value = gh(bin, &["repo", "view", repo, "--json", "viewerDefaultMergeMethod"]).ok().and_then(|o| serde_json::from_str(&o).ok()).unwrap_or_default();
+    method_flag(&v)
+}
+
+fn method_flag(v: &Value) -> String {
     match v["viewerDefaultMergeMethod"].as_str().unwrap_or("") {
         "SQUASH" => "--squash",
         "REBASE" => "--rebase",
         _ => "--merge",
     }
     .into()
+}
+
+/// The repo's default merge method (as `merge_method`), and its default branch.
+fn repo_facts(bin: &Path, repo: &str) -> Result<(String, String)> {
+    let v: Value = serde_json::from_str(&gh(bin, &["repo", "view", repo, "--json", "viewerDefaultMergeMethod,defaultBranchRef"])?).context("reading gh's answer")?;
+    let main = v["defaultBranchRef"]["name"].as_str().filter(|n| !n.is_empty()).context("it named none")?;
+    Ok((method_flag(&v), main.to_string()))
+}
+
+/// The names a branch that ships to production has (`is_prod`).
+const PROD_BRANCHES: [&str; 6] = ["main", "master", "prod", "production", "release", "live"];
+
+/// Whether the repo has a branch of one of those names. Each is asked for by
+/// name: a list of its branches comes a page at a time.
+fn has_prod_branch(bin: &Path, repo: &str) -> Result<bool> {
+    let (owner, name) = repo.split_once('/').context("not an owner/name")?;
+    let refs: String = PROD_BRANCHES.iter().map(|b| format!(" {b}: ref(qualifiedName: \"refs/heads/{b}\") {{ name }}")).collect();
+    let query = format!("query=query($owner: String!, $name: String!) {{ repository(owner: $owner, name: $name) {{{refs} }} }}");
+    let out = gh(bin, &["api", "graphql", "-f", &query, "-f", &format!("owner={owner}"), "-f", &format!("name={name}")])?;
+    let v: Value = serde_json::from_str(&out).context("reading gh's answer")?;
+    let found = v["data"]["repository"].as_object().context("it said nothing of the repo")?;
+    Ok(found.values().any(|r| r["name"].is_string()))
 }
 
 /// What merging changes on the way: why it didn't go ahead.
@@ -1423,20 +1609,37 @@ pub fn merge(bin: &Path, repo: &str, number: u64, sha: &str, override_failing: b
 /// The tower's own merge of `number`, which nobody confirms: only into
 /// `base` (GitHub pins a merge to the head, never to the base), at `sha`,
 /// with every check finished and passed as GitHub has it right before the
-/// merge. `still` is asked last, when nothing stands between it and the
+/// merge, and none gone that it had (`had`). `still` is asked last, when nothing stands between it and the
 /// merge: what the tower was told while GitHub answered (a break) stops it
 /// (Err: why). `Refusal::Changed` else: it is looked at again.
-pub fn merge_own(bin: &Path, repo: &str, number: u64, sha: &str, base: &str, still: Still) -> Result<Pr, Refusal> {
-    merge_when(bin, repo, number, sha, false, Some((base, still)))
+pub fn merge_own(bin: &Path, repo: &str, number: u64, sha: &str, base: &str, had: Option<&Had>, still: Still) -> Result<Pr, Refusal> {
+    merge_when(bin, repo, number, sha, false, Some(Own { base, had, still }))
 }
 
 /// Whether the tower still wants to merge it, by all it knows now.
 pub type Still<'a> = &'a dyn Fn() -> Result<(), String>;
 
-fn merge_when(bin: &Path, repo: &str, number: u64, sha: &str, override_failing: bool, own: Option<(&str, Still)>) -> Result<Pr, Refusal> {
+/// A merge of the tower's own (`merge_own`).
+#[derive(Clone, Copy)]
+struct Own<'a> {
+    base: &'a str,
+    had: Option<&'a Had>,
+    still: Still<'a>,
+}
+
+fn merge_when(bin: &Path, repo: &str, number: u64, sha: &str, override_failing: bool, own: Option<Own>) -> Result<Pr, Refusal> {
     // Asked first for the tower's own, so nothing stands between its look and its merge.
-    let method = own.map(|_| merge_method(bin, repo));
-    let mut pr = Pr { repo: repo.into(), number, ..Default::default() };
+    let method = match own {
+        Some(Own { base, .. }) => {
+            let (method, main) = repo_facts(bin, repo).map_err(|e| Refusal::Changed(format!("GitHub couldn't say what the repo's main branch is: {e:#}")))?;
+            if main == base && !has_prod_branch(bin, repo).map_err(|e| Refusal::Changed(format!("GitHub couldn't say which branches the repo has: {e:#}")))? {
+                return Err(Refusal::Blocked(format!("{base} is the only branch it ships from (no main or prod branch), so a merge there may be a release")));
+            }
+            Some(method)
+        }
+        None => None,
+    };
+    let mut pr = Pr { repo: repo.into(), number, had: own.and_then(|o| o.had.cloned()), ..Default::default() };
     let v = fetch(bin, repo, number).map_err(|e| Refusal::Failed(format!("Couldn't look at it: {e:#}")))?;
     apply_gh(&mut pr, &v);
     let g = gate(&pr);
@@ -1446,12 +1649,15 @@ fn merge_when(bin: &Path, repo: &str, number: u64, sha: &str, override_failing: 
     if !sha.is_empty() && pr.head_sha != sha {
         return Err(Refusal::Changed("It has new commits since you confirmed: look at it again.".into()));
     }
-    if let Some((base, _)) = own {
+    if let Some(Own { base, .. }) = own {
         if sha.is_empty() || base.is_empty() || pr.base != base {
             return Err(Refusal::Changed(format!("it merges into {} now, not {base}", if pr.base.is_empty() { "?" } else { &pr.base })));
         }
         if pr.checks.state != "passing" {
             return Err(Refusal::Changed(format!("its checks don't all pass now: {}", pr.checks_line())));
+        }
+        if let Some(h) = pr.had.as_ref().filter(|h| !h.gone.is_empty()) {
+            return Err(Refusal::Changed(format!("a check it had is gone ({})", h.gone.join(", "))));
         }
     }
     if let Some(o) = g.needs_override
@@ -1461,7 +1667,7 @@ fn merge_when(bin: &Path, repo: &str, number: u64, sha: &str, override_failing: 
     }
     let method = method.unwrap_or_else(|| merge_method(bin, repo));
     let n = number.to_string();
-    if let Some((_, still)) = own {
+    if let Some(Own { still, .. }) = own {
         still().map_err(Refusal::Changed)?;
     }
     let made = gh_within(bin, &["pr", "merge", &n, "--repo", repo, &method, "--match-head-commit", &pr.head_sha], MERGE_LIMIT);
@@ -1523,6 +1729,7 @@ pub struct Prs {
     on_merged: Arc<OnceLock<OnMerged>>,
     on_score: Arc<OnceLock<OnScore>>,
     on_unreported: Arc<OnceLock<OnUnreported>>,
+    asks_when: Arc<OnceLock<Box<dyn Fn() -> bool + Send + Sync>>>,
     on_owner: Arc<OnceLock<OnOwner>>,
     /// Phone confirmations: token → (key, device, head sha, until).
     tokens: Arc<Mutex<BTreeMap<String, Token>>>,
@@ -1590,6 +1797,7 @@ impl Prs {
             on_merged: Arc::default(),
             on_score: Arc::default(),
             on_unreported: Arc::default(),
+            asks_when: Arc::default(),
             on_owner: Arc::default(),
             tokens: Arc::default(),
             mid_turn: Arc::default(),
@@ -1621,6 +1829,11 @@ impl Prs {
     /// How the session that opened a PR is found (else it is the one that names it).
     pub fn on_owner(&self, f: OnOwner) {
         let _ = self.on_owner.set(f);
+    }
+
+    /// Whether the tower merges on what a session says of its own checks now (`ask_validation`).
+    pub fn asks_when(&self, f: Box<dyn Fn() -> bool + Send + Sync>) {
+        let _ = self.asks_when.set(f);
     }
 
     /// Who is told when a session finished its turn on a PR with planned checks unreported.
@@ -1677,6 +1890,9 @@ impl Prs {
     /// passed, failed or not run, with its evidence. The PR as it is now.
     pub fn report_check(&self, k: &str, check: &str, status: &str, proof: &str, by: &str) -> Result<Pr> {
         let report = |pr: &mut Pr| -> Result<Change> {
+            if !pr.open() && status.to_lowercase().replace('-', "_").starts_with("after") {
+                bail!("{k} is {}: run it on dev now, and report it passed, failed or not-run", pr.state);
+            }
             // No plan predicted it: the session's own checks (what it ran, with its evidence).
             if pr.score.as_ref().is_none_or(|s| s.planned.is_none()) {
                 pr.validation.get_or_insert_with(Default::default).report_own(check, status, proof, by, crate::history::now_ms())?;
@@ -2206,12 +2422,19 @@ impl Prs {
     /// the user until 09:45 because nobody had asked. True when it was told.
     pub fn ask_validation(&self, k: &str) -> bool {
         let Some(pr) = self.get(k).filter(unvalidated) else { return false };
+        // The tower is starting: nobody can be asked yet, which is no answer. The next look asks.
+        let Some(ask) = self.on_unreported.get() else { return false };
+        // Nor while its answer would merge nothing (auto-merge off): it is asked once it would.
+        if self.asks_when.get().is_some_and(|f| !f()) {
+            return false;
+        }
         eprintln!("[prs] {k}: no validation reported by its session: asking it once");
-        let told = self.on_unreported.get().is_some_and(|f| f(&pr, &[]));
+        let told = ask(&pr, &[]);
         // (Its session may have reported meanwhile.)
         self.change(k, |pr| {
+            // (A free one may have read it already: `fresh_ask` said when.)
             pr.asked_validation = true;
-            // Nobody to answer (its session is gone): nothing to wait for, the user's at once.
+            // Nobody to answer (its session is gone): nothing to wait for.
             pr.validation_wait_ms = if told && no_checks(pr) { crate::history::now_ms() } else { 0 };
             Change::Told("update")
         });
@@ -2222,14 +2445,107 @@ impl Prs {
     /// any more, and what is the user's by now gets its merge card.
     pub fn validation_waited(&self, k: &str, now: u64) {
         self.change(k, |pr| {
-            let late = now.saturating_sub(pr.validation_wait_ms) >= VALIDATION_WAIT_MS;
+            let late = match pr.validation_told_ms {
+                0 => now.saturating_sub(pr.validation_wait_ms) >= VALIDATION_QUEUED_MS,
+                told => now.saturating_sub(told) >= VALIDATION_WAIT_MS,
+            };
             if pr.validation_wait_ms == 0 || !late && no_checks(pr) {
                 return Change::None;
             }
             if no_checks(pr) {
-                eprintln!("[prs] {k}: its session didn't say how it validated it in {} minutes: the user's", VALIDATION_WAIT_MS / 60_000);
+                eprintln!("[prs] {k}: its session didn't say how it validated it in time: its review and its CI decide");
             }
             pr.validation_wait_ms = 0;
+            Change::Told("update")
+        });
+    }
+
+    /// A check its head commit had is gone for good (`Had`), as GitHub says
+    /// once more: what is left isn't merged on, the PR is the user's.
+    pub fn checks_waited(&self, k: &str, now: u64) {
+        let due = |p: &Pr| p.open() && p.had.as_ref().is_some_and(|h| h.due(now));
+        if !self.get(k).is_some_and(|p| due(&p)) {
+            return;
+        }
+        self.poll(k);
+        self.change(k, |pr| {
+            if pr.error.is_some() || !due(pr) {
+                return Change::None;
+            }
+            if let Some(h) = pr.had.as_mut() {
+                eprintln!("[prs] {k}: {} didn't come back: the user's to merge", h.gone.join(", "));
+                h.late = true;
+            }
+            Change::Told("update")
+        });
+    }
+
+    /// The question how `key`'s PR was validated (`ASK_KEY`) as it goes in to
+    /// its session: its answer is waited for from now, or nothing is asked,
+    /// when the PR closed or was reported on while it waited in the queue
+    /// (else a session is asked about a PR the user merged long ago).
+    pub fn fresh_ask(&self, key: &str) -> Result<(), String> {
+        let k = key.strip_prefix(ASK_KEY).unwrap_or(key);
+        let told = self.try_change(k, |pr| {
+            if !pr.open() {
+                bail!("{k} is {} already", pr.state);
+            }
+            if !no_checks(pr) {
+                bail!("its session reported on {k} meanwhile");
+            }
+            pr.validation_told_ms = crate::history::now_ms();
+            Ok(Change::Told("update"))
+        });
+        told.map_err(|e| e.to_string())?.map(drop).ok_or(format!("the tower doesn't know {k} any more"))
+    }
+
+    /// Its reviewer ruled on one of its flags (`tower review flag`): kept
+    /// beside its score, which is read again at every look. The PR as it is now.
+    pub fn rule(&self, k: &str, text: &str, by: &str) -> Result<Pr> {
+        let ruled = self.try_change(k, |pr| {
+            let r = crate::into_dev::read_ruling(pr, text, by, crate::history::now_ms())?;
+            eprintln!("[prs] {k}: {} is {} ({by}): {}", r.kind, if r.real { "real" } else { "cleared" }, r.reason);
+            // The latest one of a kind at a commit; those of earlier commits stay, as the record.
+            pr.rulings.retain(|x| !(x.kind == r.kind && x.sha == r.sha));
+            pr.rulings.push(r);
+            Ok(Change::Told("update"))
+        });
+        ruled?.with_context(|| format!("the tower doesn't know {k}"))
+    }
+
+    /// Its reviewer says a check put off until dev could have run before the
+    /// merge (`tower review holds`): not run, and holding the merge again.
+    pub fn holds_after_all(&self, k: &str, check: &str, why: &str, by: &str) -> Result<Pr> {
+        let held = self.try_change(k, |pr| {
+        let Some(c) = pr.validation.iter_mut().flat_map(|v| v.checks.iter_mut()).find(|c| c.on_dev() && c.id.eq_ignore_ascii_case(check.trim())) else {
+            bail!("{k} has no check {check:?} left for dev (tower validate {k} shows its checks)");
+        };
+        (c.status, c.when, c.overruled) = (crate::prscore::NOT_RUN.into(), String::new(), why.trim().into());
+        (c.proof, c.by, c.at_ms) = (format!("{} ({})", crate::prscore::OVERRULED, why.trim()), by.into(), Some(crate::history::now_ms()));
+            Ok(Change::Told("update"))
+        });
+        held?.with_context(|| format!("the tower doesn't know {k}"))
+    }
+
+    /// The user's hold on its merge, or that it is over (None).
+    pub fn set_held(&self, k: &str, held: Option<crate::into_dev::Held>) -> Option<Pr> {
+        self.change(k, |pr| {
+            if pr.held == held {
+                return Change::None;
+            }
+            pr.held = held;
+            Change::Told("update")
+        });
+        self.get(k)
+    }
+
+    /// Where its checks on dev stand after its merge.
+    pub fn set_follow(&self, k: &str, follow: crate::into_dev::Follow) {
+        self.change(k, |pr| {
+            if pr.follow.as_ref() == Some(&follow) {
+                return Change::None;
+            }
+            pr.follow = Some(follow);
             Change::Told("update")
         });
     }
@@ -2404,6 +2720,9 @@ fn planned_onto(pr: &mut Pr, planned: Option<String>, validation: Option<crate::
             let found = reported.clone().find(|o| o.id == c.id && same(o, c)).or_else(|| reported.clone().find(|o| same(o, c)));
             if let Some(o) = found {
                 (c.status, c.proof, c.by, c.at_ms) = (o.status.clone(), o.proof.clone(), o.by.clone(), o.at_ms);
+                if o.on_dev() || o.overruled() {
+                    (c.when, c.overruled) = (o.when.clone(), o.overruled.clone());
+                }
             }
         }
         v
@@ -2450,7 +2769,10 @@ fn keep_own(pr: &mut Pr, old: &Pr) {
     pr.impact = old.impact.clone();
     pr.described = old.described.clone();
     pr.asked_body = old.asked_body;
-    (pr.asked_validation, pr.validation_wait_ms) = (old.asked_validation, old.validation_wait_ms);
+    (pr.asked_validation, pr.validation_wait_ms, pr.validation_told_ms) = (old.asked_validation, old.validation_wait_ms, old.validation_told_ms);
+    pr.rulings = old.rulings.clone();
+    pr.held = old.held.clone();
+    pr.follow = old.follow.clone();
     pr.fix = old.fix.clone();
     pr.ticket = old.ticket.clone();
     pr.look = old.look;
@@ -2698,18 +3020,21 @@ echo "$*" >> "$D/calls.log"
 while [ -f "$D/hold" ]; do sleep 0.02; done
 case "$1 $2" in
   "pr view") f="$D/pr-$3.json"; [ -f "$f" ] && cat "$f" || { echo "no pull requests found" >&2; exit 1; } ;;
-  "repo view") echo '{"viewerDefaultMergeMethod":"SQUASH"}' ;;
+  "repo view") cat "$D/repo.json" 2>/dev/null || echo '{"viewerDefaultMergeMethod":"SQUASH","defaultBranchRef":{"name":"main"}}' ;;
+  "api --paginate") cat "$D/files.txt" 2>/dev/null || exit 1 ;;
   "pr diff") f="$D/diff-$3.patch"; [ -f "$f" ] && cat "$f"; true ;;
   "pr merge") sed -i '' 's/"state":"OPEN"/"state":"MERGED"/' "$D/pr-$3.json" ;;
   "pr list") f="$D/list.json"; [ -f "$f" ] && cat "$f" || echo '[]' ;;
   "api graphql")
-    # What merging it would change: `merging-N.json`, or a test merge of its head into the base's newest commit (`tip`, else "base0").
+    # Which branches a repo has; else what merging a PR would change: `merging-N.json`, or a test merge of its head into the base's newest commit (`tip`, else "base0").
+    case "$*" in *qualifiedName*) cat "$D/branches.json" 2>/dev/null; exit ;; esac
     a="$*"; n="${a##*number=}"; f="$D/pr-$n.json"; [ -f "$f" ] || { echo "no pull requests found" >&2; exit 1; }
     [ -f "$D/merging-$n.json" ] && { cat "$D/merging-$n.json"; exit; }
     h="$(sed -n 's/.*"headRefOid":"\([^"]*\)".*/\1/p' "$f")"; s="$(sed -n 's/.*"state":"\([^"]*\)".*/\1/p' "$f")"; t="$(cat "$D/tip" 2>/dev/null || echo base0)"
     echo '{"data":{"repository":{"pullRequest":{"state":"'"$s"'","headRefOid":"'"$h"'","baseRef":{"target":{"oid":"'"$t"'"}},"potentialMergeCommit":{"oid":"made-'"$n"'","parents":{"nodes":[{"oid":"'"$t"'"},{"oid":"'"$h"'"}]}}}}}}' ;;
   "api repos/"*/commits/made-*)
-    # Its diff, and its files the diff doesn't have.
+    # Refused as `refuses` says, else its diff, and its files the diff doesn't have.
+    [ -f "$D/refuses" ] && { cat "$D/refuses" >&2; exit 1; }
     n="${2##*made-}"; f="$D/diff-$n.patch"; [ -f "$f" ] && cat "$f"
     grep -o '"path":"[^"]*"' "$D/pr-$n.json" | cut -d'"' -f4 | while read -r p; do grep -qsF " b/$p" "$f" || echo "diff --git a/$p b/$p"; done ;;
   "api repos/"*/git/ref/heads/*) cat "$D/tip" 2>/dev/null || echo base0 ;;
@@ -3459,7 +3784,7 @@ remote:   https://github.com/acme/shop/pull/new/feat/titles", "2026-12-11T10:55:
             let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
             v["baseRefName"] = json!(base);
             std::fs::write(&f, v.to_string()).unwrap();
-            let e = merge_own(&gh, "o/app", n, "h1", "dev", &|| Ok(())).unwrap_err();
+            let e = merge_own(&gh, "o/app", n, "h1", "dev", None, &|| Ok(())).unwrap_err();
             assert!(matches!(&e, Refusal::Changed(m) if m.contains(says)), "{n}: {e:?}");
         }
         assert!(!calls(&gh).contains("pr merge"), "{}", calls(&gh));
@@ -3469,11 +3794,31 @@ remote:   https://github.com/acme/shop/pull/new/feat/titles", "2026-12-11T10:55:
         let f = gh.with_file_name("pr-6.json");
         std::fs::copy(gh.with_file_name("pr-5.json"), &f).unwrap();
         std::fs::write(&f, std::fs::read_to_string(&f).unwrap().replace("\"h2\"", "\"h1\"")).unwrap();
-        assert_eq!(merge_own(&gh, "o/app", 6, "h1", "dev", &|| Ok(())).unwrap().state, "merged");
+        assert_eq!(merge_own(&gh, "o/app", 6, "h1", "dev", None, &|| Ok(())).unwrap().state, "merged");
         let log = calls(&gh);
         let mine: Vec<&str> = log.lines().filter(|l| l.contains(" 6 ")).collect();
         assert!(mine[0].starts_with("pr view 6") && mine[1].starts_with("pr merge 6") && mine[1].ends_with("--match-head-commit h1"), "{mine:?}");
         let at = log.lines().position(|l| l.starts_with("pr view 6")).unwrap();
         assert!(log.lines().nth(at + 1).unwrap().starts_with("pr merge 6"), "{log}");
+    }
+
+    /// Between the last look and the merge a check goes from GitHub's list
+    /// (its workflow is run again): those left have passed, and it isn't merged on them.
+    #[test]
+    fn a_check_gone_since_the_last_look_stops_the_towers_own_merge() {
+        let gh = fake_gh("merge-own-had");
+        let had = |sha: &str| Had { sha: sha.into(), names: vec!["e2e".into(), "test".into()], ..Default::default() };
+        for n in [1, 2] {
+            serve(&gh, n, "OPEN", passing(), "h1");
+            let f = gh.with_file_name(format!("pr-{n}.json"));
+            let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+            v["baseRefName"] = json!("dev");
+            std::fs::write(&f, v.to_string()).unwrap();
+        }
+        let e = merge_own(&gh, "o/app", 1, "h1", "dev", Some(&had("h1")), &|| Ok(())).unwrap_err();
+        assert!(matches!(&e, Refusal::Changed(m) if m == "a check it had is gone (e2e)"), "{e:?}");
+        assert!(!calls(&gh).contains("pr merge"));
+        // What an earlier commit had is no matter of this one.
+        assert_eq!(merge_own(&gh, "o/app", 2, "h1", "dev", Some(&had("h0")), &|| Ok(())).unwrap().state, "merged");
     }
 }

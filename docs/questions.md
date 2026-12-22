@@ -402,7 +402,7 @@ the menu check run on what it shows now; if one fails, it escalates instead.
   was merged into dev since its last known deploy, or in the last day when none
   is known), production, an amount or a spending
   cap anywhere in it, anything else asked beside it, and one the user said to
-  wait with. That last is kept (`deploys.json`): "not yet" on such a card, "don't
+  wait with. That last is kept (`deploys.json`; while that file can't be read, all of them wait): "not yet" on such a card, "don't
   deploy dev until …" typed in a session, or `tower deploys wait`; it ends with
   their next go ("wait for the nightly", after a day).
 - **"Always do this?"** (`src/standing.rs`, `standing.json`): the user's own

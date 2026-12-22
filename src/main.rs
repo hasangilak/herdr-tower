@@ -50,6 +50,7 @@ mod history;
 mod home;
 mod hooks;
 mod impact;
+mod into_dev;
 mod install;
 mod introduce;
 mod launch;
@@ -313,10 +314,12 @@ enum Cmd {
         #[arg(default_value = "status")]
         action: String,
     },
-    /// Whether the tower merges low-risk PRs into dev itself (`[prs] auto_merge_low_risk`, off
-    /// unless you turn it on): a PR a plan predicted, scored low risk on its own files too, its
-    /// checks passing and its reviewer agreeing without finding anything. Anything that needs
-    /// review, and every merge into main or prod, stays yours.
+    /// Whether the tower merges PRs into dev itself (`[prs] auto_merge`, on unless you turn it
+    /// off): each whose reviewer agrees and whose CI passes. Yours stay a database migration,
+    /// secrets, money, deleting data, a real infrastructure or deploy change, a real auth or
+    /// security change, a confirmed break for someone else's code, one you hold (`tower pr hold`),
+    /// one with a check that failed or could have run and didn't, and every merge into main or prod.
+    /// `on` takes your word; `off` is anyone's.
     Automerge {
         /// on, off or status (default).
         #[arg(default_value = "status")]
@@ -533,8 +536,9 @@ enum Cmd {
     /// none is given), in its space: its chip, its review, its release line, and once reviewed
     /// its merge card (one merged already: its release line only). A PR is its key
     /// (owner/repo#12), its link, or #12 (in the session's repo).
+    /// `tower pr hold <pr> ["<your words>"]`: its merge waits for you until `tower pr go <pr>`.
     Pr {
-        /// cant-fix, resolve or track.
+        /// cant-fix, resolve, track, hold or go.
         action: String,
         /// The PR: owner/repo#12, its link, or #12.
         pr: String,
@@ -552,15 +556,17 @@ enum Cmd {
     /// Report one of the planned checks of your PR (its plan lists them: what it shows, how, the
     /// evidence): `tower validate <pr> <check> passed|failed|not-run --evidence "<test output, a
     /// screenshot's path, a log, or why it wasn't run>"`. `tower validate <pr>` shows its checks.
-    /// A PR is its key (owner/repo#12), its link, or #12 (yours). Until every planned check
-    /// passed, the PR is never merged without the user. A PR that took the wrong one of its plan's
+    /// A check only dev can show, once the PR is merged and deployed there: `after-merge`, with why;
+    /// it doesn't hold the merge, and the tower asks for it once dev has the PR. Any other that
+    /// didn't pass leaves the merge to the user.
+    /// A PR is its key (owner/repo#12), its link, or #12 (yours). A PR that took the wrong one of its plan's
     /// predicted PRs says which it is: `tower validate <pr> --predicted p3:2`.
     Validate {
         /// The PR: owner/repo#12, its link, or #12.
         pr: String,
         /// The check's id (c1, c2, …).
         check: Option<String>,
-        /// passed, failed or not-run.
+        /// passed, failed, not-run or after-merge.
         status: Option<String>,
         /// What shows it: the test output, a screenshot's path, a log, or why it wasn't run.
         #[arg(long)]
@@ -1196,9 +1202,12 @@ enum Cmd {
     /// which looks for critical issues only and agrees with the PR's session before you merge.
     /// `tower review [list]`, `show <pr>` (JSON when piped, or `--json`). The reviewer's `report
     /// <pr> --critical <n> "<one line>"` and `agree <pr> ["<one line>"]`; the owner's `fixed <pr>
-    /// "<one line>"`. A PR is its key (owner/repo#12), its link, or #12.
+    /// "<one line>"`. The reviewer of a PR into dev also rules on what only a word or a file's name
+    /// flagged (`flag <pr> <kind> real|clear "<why>"`: a cleared one doesn't hold the merge), and on
+    /// a check left for dev that can run before the merge (`holds <pr> <check> "<how>"`). A PR is its
+    /// key (owner/repo#12), its link, or #12.
     Review {
-        /// list | show | report | agree | fixed
+        /// list | show | report | agree | flag | holds | fixed
         action: Option<String>,
         /// The PR: owner/repo#12, its link, or #12.
         pr: Option<String>,
@@ -1281,6 +1290,7 @@ enum Cmd {
 }
 
 fn main() {
+    peers::take_pressed();
     if let Err(e) = run(Cli::parse()) {
         eprintln!("tower: {e:#}");
         std::process::exit(1);
@@ -1370,6 +1380,8 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Automerge { action } => automerge_cmd(&action),
+        // Merges into dev wait with dev deploys: only the user's word ends that.
+        Cmd::Deploys { action, .. } if action.trim() == "go" && let Err(e) = users_word(peers::caller()) => bail!("the user said to wait with dev deploys, and only they end that. {e}"),
         Cmd::Deploys { action, words, space } => deploys_cmd(&action, &words.join(" "), space.as_deref(), &deploys::path(), history::now_ms()).map(|l| println!("{l}")),
         Cmd::Youtrack { action, args } => youtrack_cmd(&action, &args),
         Cmd::ClaudeCode { action, since, to, changelog, json } => claude_code::cmd(&action, since.as_deref(), to.as_deref(), changelog.as_deref(), json),
@@ -1813,8 +1825,8 @@ fn run(cli: Cli) -> Result<()> {
 /// and the owner's word on one.
 fn review_cmd(action: &str, pr: &str, critical: Option<u32>, text: &str, as_json: bool) -> Result<()> {
     let action = action.trim().to_lowercase();
-    if !["list", "show", "report", "agree", "fixed"].contains(&action.as_str()) {
-        bail!("tower review {action}: use list, show <pr>, report <pr> --critical <n> \"<one line>\", agree <pr> [\"<one line>\"] or fixed <pr> \"<one line>\"");
+    if !["list", "show", "report", "agree", "fixed", "flag", "holds"].contains(&action.as_str()) {
+        bail!("tower review {action}: use list, show <pr>, report <pr> --critical <n> \"<one line>\", agree <pr> [\"<one line>\"], flag <pr> <kind> real|clear \"<why>\", holds <pr> <check> \"<how it can run now>\" or fixed <pr> \"<one line>\"");
     }
     if action != "list" && pr.trim().is_empty() {
         bail!("tower review {action} <pr>: the PR's key (owner/repo#12), its link, or #12");
@@ -1845,6 +1857,10 @@ fn review_cmd(action: &str, pr: &str, critical: Option<u32>, text: &str, as_json
     }
     let read = |r: &Value| serde_json::from_value::<reviews::Review>(r.clone()).unwrap_or_default();
     match action.as_str() {
+        "flag" | "holds" => {
+            let left: Vec<&str> = v["to_rule"].as_array().into_iter().flatten().filter_map(|k| k.as_str()).collect();
+            println!("{}: noted.{}", v["pr"].as_str().unwrap_or(pr), if left.is_empty() { String::new() } else { format!(" Still to rule on: {}", left.join(", ")) });
+        }
         "list" => {
             let list = v["reviews"].as_array().cloned().unwrap_or_default();
             if list.is_empty() {
@@ -1862,6 +1878,12 @@ fn review_cmd(action: &str, pr: &str, critical: Option<u32>, text: &str, as_json
                 let n = s.critical.map(|n| format!(" {n} critical")).unwrap_or_default();
                 let by = if s.by.is_empty() { String::new() } else { format!(" by {}", s.by) };
                 println!("  {} {}{n}{by}{}", phone::ago(s.at_ms), s.what, if s.text.is_empty() { String::new() } else { format!(": {}", s.text) });
+            }
+            for f in v["to_rule"].as_array().into_iter().flatten() {
+                println!("  to rule on: {}: {}", f["what"].as_str().unwrap_or(""), f["how"].as_str().unwrap_or(""));
+            }
+            for c in v["on_dev"].as_array().into_iter().flatten() {
+                println!("  on dev after the merge: {} {}", c["check"].as_str().unwrap_or(""), c["what"].as_str().unwrap_or(""));
             }
         }
         "report" => {
@@ -1984,6 +2006,15 @@ fn pr_cmd(action: &str, pr: &str, why: &str) -> Result<()> {
         );
         return Ok(());
     }
+    if matches!(action, "hold" | "go") {
+        let r = protocol::send(&Request::HoldPr { pr: pr.trim().to_string(), words: why.trim().to_string(), go: action == "go", from: peers::caller() })?;
+        if !r.ok {
+            bail!("{}", r.error.unwrap_or_default());
+        }
+        let v = r.state.unwrap_or_default();
+        println!("{}: {}", v["pr"].as_str().unwrap_or(pr), v["line"].as_str().unwrap_or(""));
+        return Ok(());
+    }
     if action != "cant-fix" {
         bail!("tower pr cant-fix <pr> \"<why you can't resolve its conflicts>\", tower pr resolve <pr>, or tower pr track <pr> --session <address>");
     }
@@ -2062,10 +2093,10 @@ fn predicted_cmd(pr: &str, predicted: &str, as_json: bool) -> Result<()> {
 fn validate_cmd(pr: &str, check: Option<&str>, status: Option<&str>, evidence: Option<&str>, as_json: bool) -> Result<()> {
     let (check, status) = (check.unwrap_or("").trim(), status.unwrap_or("").trim());
     if !check.is_empty() && status.is_empty() {
-        bail!("tower validate <pr> {check} passed|failed|not-run --evidence \"<what shows it>\"");
+        bail!("tower validate <pr> {check} passed|failed|not-run|after-merge --evidence \"<what shows it>\"");
     }
     if !check.is_empty() && evidence.is_none_or(|e| e.trim().is_empty()) {
-        bail!("give its evidence: --evidence \"<the test output, a screenshot's path, a log, or why it wasn't run>\"");
+        bail!("give its evidence: --evidence \"<the test output, a screenshot's path, a log, why it wasn't run, or why only dev can show it>\"");
     }
     let r = protocol::send(&Request::Validate {
         pr: pr.trim().to_string(),
@@ -2087,6 +2118,9 @@ fn validate_cmd(pr: &str, check: Option<&str>, status: Option<&str>, evidence: O
     for c in v["validation"]["checks"].as_array().into_iter().flatten() {
         println!("  {} {}: {}", c["id"].as_str().unwrap_or(""), c["status"].as_str().unwrap_or(""), c["what"].as_str().unwrap_or(""));
     }
+    if let Some(h) = v["hint"].as_str() {
+        println!("{h}");
+    }
     Ok(())
 }
 
@@ -2106,8 +2140,14 @@ fn deploys_cmd(action: &str, words: &str, space: Option<&str>, path: &std::path:
         }
         "go" => {
             let ended = holds.go(space, &[], now);
-            holds.save(path)?;
-            let left = holds.over(space, &[], now).map(|_| " You said to wait everywhere, and that still stands: tower deploys go, without a space, ends it.").unwrap_or("");
+            if ended > 0 {
+                holds.save(path)?;
+            }
+            let left = match holds.over(space, &[], now) {
+                None => "",
+                Some(h) if h.unread => " The file with your word on dev deploys can't be read, so they wait everywhere: tower deploys go, without a space, ends it.",
+                Some(_) => " You said to wait everywhere, and that still stands: tower deploys go, without a space, ends it.",
+            };
             Ok(match ended {
                 0 => format!("Nothing was on hold {place}.{left}"),
                 _ => format!("The tower starts dev deploys itself again {place}.{left}"),
@@ -2122,6 +2162,10 @@ fn deploys_cmd(action: &str, words: &str, space: Option<&str>, path: &std::path:
             let mut out = "The tower starts dev deploys and adds the deploy label itself. Production, and a deploy that carries a database migration, are yours.".to_string();
             for h in on_hold {
                 let at = h["space"].as_str().filter(|s| !s.is_empty()).map(|s| format!("in {s}")).unwrap_or_else(|| "everywhere".into());
+                if h["unread"] == true {
+                    out.push_str("\nOn hold everywhere: the file with your word on dev deploys can't be read. They go on once it reads again, or with tower deploys go.");
+                    continue;
+                }
                 out.push_str(&format!("\nOn hold {at}: \"{}\"{}", h["words"].as_str().unwrap_or(""), if h["until_ms"].is_null() { ", until you say go" } else { ", for a day" }));
             }
             Ok(out)
@@ -2130,31 +2174,29 @@ fn deploys_cmd(action: &str, words: &str, space: Option<&str>, path: &std::path:
     }
 }
 
-/// `tower automerge on|off|status`: `[prs] auto_merge_low_risk` in config.toml,
-/// which the daemon reads as it goes (no restart).
+/// `tower automerge on|off|status`: `[prs] auto_merge` in config.toml,
+/// which the daemon reads as it goes (no restart). `on` takes the user's word; `off`, and asking, anyone's.
 fn automerge_cmd(action: &str) -> Result<()> {
     let path = config::config_file();
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
-    let now = config::Config::from_text(&text)?.prs.auto_merge_low_risk;
-    let on = match action.trim() {
-        "on" => true,
-        "off" => false,
-        "status" | "" => now,
+    let said = config::state_dir().join("auto-merge-wider-said");
+    let reach = config::Config::from_text(&config::read_text(&path)?)?.prs.reach(daemon::automerge::nobody_to_ask(&said));
+    let (now, changed) = match action.trim() {
+        "on" => {
+            users_word(peers::giver()).map_err(|e| anyhow::anyhow!("auto-merge is switched on by the user. {e}"))?;
+            let changed = config::set_auto_merge(&path, true)? || reach.asked();
+            (prscore::Reach::On, changed)
+        }
+        "off" => (prscore::Reach::Off, config::set_auto_merge(&path, false)?),
+        "status" | "" => (reach, false),
         _ => bail!("tower automerge on|off|status"),
     };
-    if on != now {
-        let new = config::with_table_key(&text, "prs", "auto_merge_low_risk", if on { "true" } else { "false" });
-        // Kept only once it reads back as asked.
-        if config::Config::from_text(&new)?.prs.auto_merge_low_risk != on {
-            bail!("couldn't set [prs] auto_merge_low_risk in {}", path.display());
-        }
-        std::fs::create_dir_all(config::config_dir())?;
-        crate::save::whole(&path, new)?;
-    }
     if !std::io::stdout().is_terminal() {
-        println!("{}", serde_json::json!({ "auto_merge_low_risk": on, "changed": on != now }));
-    } else if on {
-        println!("Auto-merge is on: the tower merges a low-risk PR into dev itself once its validation passed (its plan's checks, or those its session reported), its CI checks pass, its reviewer found nothing and nothing outside breaks. Anything that needs review, failing or missing checks, and every merge into main or prod, is still yours.");
+        println!("{}", serde_json::json!({ "auto_merge": now.merges(), "asked": now.asked(), "changed": changed }));
+    } else if now.asked() {
+        let until = if now.merges() { "until then it merges low-risk PRs only, as before" } else { "until then every merge is yours" };
+        println!("Auto-merge waits for you to say whether the tower may merge every reviewed PR into dev: {until}. Answer its card (tower decisions), or tower automerge on|off.");
+    } else if now.merges() {
+        println!("Auto-merge is on: the tower merges a PR into dev itself once its reviewer agrees and its CI passes. Yours: a database migration, secrets, money, deleting data, a real infrastructure or deploy change, a real auth or security change, a confirmed break for someone else's code, a PR you hold, one with a check that failed or could have run and didn't, and every merge into main or prod.");
     } else {
         println!("Auto-merge is off: every PR is yours to merge.");
     }
@@ -2166,13 +2208,12 @@ fn automerge_cmd(action: &str) -> Result<()> {
 fn youtrack_cmd(action: &str, args: &[String]) -> Result<()> {
     use anyhow::Context as _;
     let path = config::config_file();
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let text = config::read_text(&path)?;
     let now = config::Config::from_text(&text)?.youtrack;
     let write = |key: &str, value: String| -> Result<config::YoutrackCfg> {
         let new = config::with_table_key(&text, "youtrack", key, &value);
         let read = config::Config::from_text(&new).with_context(|| format!("setting [youtrack] {key}"))?.youtrack;
-        std::fs::create_dir_all(config::config_dir())?;
-        crate::save::whole(&path, new)?;
+        config::write_text(&path, &new)?;
         Ok(read)
     };
     let quoted = |v: &str| toml::Value::String(v.trim().to_string()).to_string();
@@ -2221,7 +2262,7 @@ fn youtrack_cmd(action: &str, args: &[String]) -> Result<()> {
                     let table = config::with_table_key(&text, "youtrack.repo_projects", &quoted(repo), &quoted(project));
                     let table = if project.trim() == "none" { text.lines().filter(|l| l.split('=').next().map(str::trim) != Some(quoted(repo).as_str())).collect::<Vec<_>>().join("\n") + "\n" } else { table };
                     let read = config::Config::from_text(&table)?.youtrack;
-                    crate::save::whole(&path, table)?;
+                    config::write_text(&path, &table)?;
                     read
                 }
                 "type" | "issue_type" => write("issue_type", quoted(&v))?,
@@ -2380,7 +2421,7 @@ fn read_hidden() -> Result<String> {
 /// `tower scoring [show|preset|set|learn|answered]`: `[scoring]` in config.toml.
 fn scoring_cmd(action: &str, value: Option<&str>, low: Option<f64>, medium: Option<f64>, json_out: bool) -> Result<()> {
     let path = config::config_file();
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let text = config::read_text(&path)?;
     let now = config::Config::from_text(&text)?.scoring;
     let write = |set: &[(&str, String)]| -> Result<scoring::Thresholds> {
         let mut new = text.clone();
@@ -2388,8 +2429,7 @@ fn scoring_cmd(action: &str, value: Option<&str>, low: Option<f64>, medium: Opti
             new = config::with_table_key(&new, "scoring", k, v);
         }
         let read = config::Config::from_text(&new)?.scoring;
-        std::fs::create_dir_all(config::config_dir())?;
-        crate::save::whole(&path, new)?;
+        config::write_text(&path, &new)?;
         Ok(read)
     };
     let plain = json_out || !std::io::stdout().is_terminal();
@@ -2500,7 +2540,7 @@ fn chrono_hm(ms: u64) -> String {
 /// `tower todo-tools on|off|status`: `[sessions] todo_tools` in config.toml.
 fn todo_tools_cmd(action: &str) -> Result<()> {
     let path = config::config_file();
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let text = config::read_text(&path)?;
     let now = config::Config::from_text(&text)?.sessions.todo_tools;
     let on = match action.trim() {
         "on" => true,
@@ -2514,8 +2554,7 @@ fn todo_tools_cmd(action: &str) -> Result<()> {
         if config::Config::from_text(&new)?.sessions.todo_tools != on {
             bail!("couldn't set [sessions] todo_tools in {}", path.display());
         }
-        std::fs::create_dir_all(config::config_dir())?;
-        crate::save::whole(&path, new)?;
+        config::write_text(&path, &new)?;
     }
     if !std::io::stdout().is_terminal() {
         println!("{}", serde_json::json!({ "todo_tools": on, "changed": on != now }));
@@ -2548,12 +2587,11 @@ fn with_session_model(text: &str, model: Option<&str>, effort: Option<&str>) -> 
 /// `tower session-model [<model>] [--effort <level>]`.
 fn session_model_cmd(model: Option<&str>, effort: Option<&str>, as_json: bool) -> Result<()> {
     let path = config::config_file();
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let text = config::read_text(&path)?;
     let was = config::Config::from_text(&text)?.sessions.runs_on();
     let new = with_session_model(&text, model, effort)?;
     if new != text {
-        std::fs::create_dir_all(config::config_dir())?;
-        crate::save::whole(&path, &new)?;
+        config::write_text(&path, &new)?;
     }
     let now = config::Config::from_text(&new)?.sessions.runs_on();
     let changed = now != was;
@@ -2569,7 +2607,7 @@ fn session_model_cmd(model: Option<&str>, effort: Option<&str>, as_json: bool) -
 /// `tower advisor <model>|off|status`: `[sessions] advisor` in config.toml.
 fn advisor_cmd(model: &str) -> Result<()> {
     let path = config::config_file();
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let text = config::read_text(&path)?;
     let was = config::Config::from_text(&text)?.sessions.advisor;
     let want = match model.trim() {
         "status" | "" => was.clone(),
@@ -2584,8 +2622,7 @@ fn advisor_cmd(model: &str) -> Result<()> {
         if config::Config::from_text(&new)?.sessions.advisor != want {
             bail!("couldn't set [sessions] advisor in {}", path.display());
         }
-        std::fs::create_dir_all(config::config_dir())?;
-        crate::save::whole(&path, new)?;
+        config::write_text(&path, &new)?;
     }
     let now = config::advisor_of(&want);
     let over = now.is_some() && config::advisor_is_over();
@@ -2689,6 +2726,16 @@ fn ok(req: Request) -> Result<()> {
         bail!("{}", r.error.unwrap_or_default());
     }
     Ok(())
+}
+
+/// Whether a command of `from`'s carries the user's word (`peers::Caller`): asked of
+/// the daemon, which knows what a tower is working on.
+fn users_word(from: Option<String>) -> Result<(), String> {
+    match protocol::is_running() {
+        true => protocol::send(&Request::UsersWord { from }).map_err(|e| format!("{e:#}")).and_then(|r| if r.ok { Ok(()) } else { Err(r.error.unwrap_or_default()) }),
+        false if peers::by_button(from.as_deref()) => Ok(()),
+        false => peers::who(from.as_deref()).users_word(),
+    }
 }
 
 /// An id as `tower queue list` prints it (`#3` or `3`).
@@ -4291,6 +4338,18 @@ pub(crate) fn parse_args(args: &[&str]) -> Result<Cmd, clap::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The user said to wait until they say go; later a session says "wait, not today".
+    #[test]
+    fn r47b_a_later_wait_doesnt_end_the_users_open_one() {
+        let f = std::env::temp_dir().join(format!("r47b-deploys-{}.json", std::process::id()));
+        let day = 24 * 60 * 60_000;
+        deploys_cmd("wait", "until I say go", Some("shop"), &f, 1_000).unwrap();
+        deploys_cmd("wait", "not today", Some("shop"), &f, 2_000).unwrap();
+        let on = |now| deploys::Holds::load(&f).over(Some("shop"), &[], now).is_some();
+        assert!(on(3_000));
+        assert!(on(2_000 + 2 * day), "gone after a day, and nobody said go");
+    }
 
     /// "Show in Herdr" brought Herdr nowhere: the window switched to the
     /// session behind the app in front. What brings it forward is the app

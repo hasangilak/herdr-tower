@@ -148,8 +148,11 @@ Every PR a space's sessions open is followed through to production:
   breaking change, secrets, infrastructure, auth, money…) or is low risk;
   **validation** lists the plan's checks for it with their proof; **impact**
   names who outside depends on what it changes.
-- The merge card merges it, or a **chain** of PRs in order; with `tower
-  automerge on` the tower merges low-risk PRs into dev itself. A PR whose
+- The merge card merges it, or a **chain** of PRs in order. A PR into dev
+  the tower merges itself once its reviewer agrees and its CI passes
+  (`tower automerge off` stops that); migrations, secrets, money, deleted
+  data, infrastructure, auth, a confirmed break, a PR you hold, and every
+  merge into main or prod stay yours. A PR whose
   conflicts its session can't resolve comes back to you.
 - The **release track** shows where each change stands, repo by repo: open,
   on dev, on prod.
@@ -240,7 +243,7 @@ picks up a change). The main settings:
 | `[spaces]` | Worktrees per space, dev ports, when a quiet space closes |
 | `[sessions] introduce`, `todo_tools` | Sessions in a space introduced to each other; a task list for the sessions it starts |
 | `[queue]`, `[agenda]` | Delivering to busy sessions, re-trying failed tasks |
-| `[prs] auto_merge_low_risk` | The tower merges low-risk PRs into dev itself (off) |
+| `[prs] auto_merge` | The tower merges reviewed PRs into dev itself (on) |
 | `[lan]` | The phone API (off until `tower phone enable`) |
 | `voice`, `mode`, `talk_key`, `wake_words`, `language` | How it speaks and hears |
 

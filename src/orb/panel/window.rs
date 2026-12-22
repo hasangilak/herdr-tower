@@ -179,7 +179,7 @@ pub(super) struct FullUi {
     pub tell: Option<String>,
     /// What it says out loud (`off`, `decisions`, `replies`), as just chosen here.
     pub voice: Option<String>,
-    /// Auto-merge of low-risk PRs into dev, as just switched here, until the state says it too.
+    /// Auto-merge of PRs into dev, as just switched here, until the state says it too.
     pub auto_merge: Option<bool>,
     /// Task lists for the sessions the tower starts, as just switched here (until config.toml says it too).
     pub todo_tools: Option<bool>,

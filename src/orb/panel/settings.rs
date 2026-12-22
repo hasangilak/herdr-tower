@@ -16,7 +16,7 @@
 //!   (`tower mac-voice`).
 //! - **Questions it answers for you**: the policy, as before.
 //! - **Pull requests** (`tower automerge`): whether the tower merges
-//!   low-risk PRs into dev itself (off unless the user switches it on).
+//!   reviewed PRs into dev itself (on unless the user switches it off).
 //! - **Follow and Mute**, per open space (the switches each space has at
 //!   its top).
 //! - **Behaviors**: a line, and the way to its view.
@@ -60,12 +60,22 @@ pub(super) fn todo_tools_line(on: bool) -> &'static str {
     }
 }
 
+/// The same, while the user hasn't answered what it covers now
+/// (`prscore::Reach::Asked`; `low_risk`: low-risk PRs are merged meanwhile).
+pub(super) fn auto_merge_asked_line(low_risk: bool) -> &'static str {
+    if low_risk {
+        "Waiting for you: the tower merges low-risk PRs into dev, as before. Switch it on and it merges every PR into dev once its reviewer agrees and its CI passes; what only you decide (a migration, secrets, money, deleted data, infrastructure, auth, a confirmed break), and every merge into main or prod, still comes to you."
+    } else {
+        "Waiting for you: every PR comes to you to merge. Switch it on and the tower merges PRs into dev itself once their reviewer agrees and their CI passes; what only you decide (a migration, secrets, money, deleted data, infrastructure, auth, a confirmed break), and every merge into main or prod, still comes to you."
+    }
+}
+
 /// What the auto-merge switch means, in a line.
 pub(super) fn auto_merge_line(on: bool) -> &'static str {
     if on {
-        "The tower merges a PR into dev itself when it is scored low risk (no migration, no breaking change, nothing on the escalate list, read again on its own files), its validation passed (its plan's checks, or those its session reported), its CI checks pass and its reviewer found nothing. Anything that needs review, failing or missing checks, and every merge into main or prod, still comes to you."
+        "The tower merges a PR into dev itself once its reviewer agrees and its CI passes. These still come to you: a database migration, secrets, money, deleting data, a real infrastructure or deploy change, a real auth or security change, a confirmed break for someone else's code, a PR you hold, a check that failed or could have run and didn't, and every merge into main or prod."
     } else {
-        "Off: every PR comes to you to merge. On, the tower merges low-risk PRs into dev itself once their checks pass and their reviewer found nothing; anything that needs review, and every merge into main or prod, still comes to you."
+        "Off: every PR comes to you to merge. On, the tower merges PRs into dev itself once their reviewer agrees and their CI passes; what only you decide (a migration, secrets, money, deleted data, infrastructure, auth, a confirmed break), and every merge into main or prod, still comes to you."
     }
 }
 
@@ -600,8 +610,11 @@ impl Panel {
             .collect(),
         );
 
-        // Pull requests: whether the tower merges low-risk ones into dev itself.
-        let said_auto = self.tower.read(cx).s("auto_merge").as_bool().unwrap_or(false);
+        // Pull requests: whether the tower merges reviewed ones into dev itself.
+        // (Asked and not answered: shown off, so that one tap switches on all it covers now.)
+        let merges = self.tower.read(cx).s("auto_merge").as_bool().unwrap_or(false);
+        let asked = self.tower.read(cx).s("auto_merge_asked").as_bool().unwrap_or(false);
+        let said_auto = merges && !asked;
         if let Some(full) = self.full.as_mut()
             && full.auto_merge == Some(said_auto)
         {
@@ -612,9 +625,9 @@ impl Panel {
             "Pull requests",
             vec![
                 seg()
-                    .child(tg("automerge", "Merge low-risk PRs into dev myself", auto_on).on_click(cx.listener(move |this, _, _, cx| this.set_auto_merge(!auto_on, cx))))
+                    .child(tg("automerge", "Merge reviewed PRs into dev for you", auto_on).on_click(cx.listener(move |this, _, _, cx| this.set_auto_merge(!auto_on, cx))))
                     .into_any_element(),
-                para(auto_merge_line(auto_on)),
+                para(if asked && !auto_on { auto_merge_asked_line(merges) } else { auto_merge_line(auto_on) }),
             ]
             .into_iter()
             .chain(self.said("automerge"))

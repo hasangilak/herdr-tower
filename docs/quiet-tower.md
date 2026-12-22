@@ -2065,7 +2065,12 @@ Review { "key": "owner/repo#12", "repo", "number", "url", "title", "base", "head
   "noted_owner": bool, "decision": id or null}`; `agree <pr> ["<line>"]`:
   `{"review", "ends": the reviewer's address}`; `fixed <pr> "<line>"`:
   `{"review"}`. A review that is over refuses them.
-- The socket: `{"cmd":"review","action":"list"|"show"|"report"|"agree"|"fixed"|"sweep","pr","critical","text","from"}`.
+- `tower review flag <pr> <kind> real|clear "<why>"` and `tower review holds
+  <pr> <check> "<how it can run now>"` (the reviewer of a PR into dev; see
+  "Merging without asking"): `{"pr", "to_rule": [kind], "rulings", "line"}`.
+  `show` has what it still rules on (`to_rule`: `{kind, what, how}`) and the
+  checks left for dev (`on_dev`: `{check, what, how, why}`).
+- The socket: `{"cmd":"review","action":"list"|"show"|"report"|"agree"|"flag"|"holds"|"fixed"|"sweep","pr","critical","text","from"}`.
 - History: kind `review` (`id` the PR's key, `status`, `record: true`):
   opened, each round, fixed, agreed, ended. Never a chat message.
 
@@ -2218,8 +2223,9 @@ release, so it is part of every PR from the plan on (`prscore::Validation`):
   to report each (`plans::checks_text`).
 - **On the real PR.** The PR matched to its prediction carries them
   (`validation`: each check `planned`, until reported). Its session reports
-  each with `tower validate <pr> <check> passed|failed|not-run --evidence
-  "<the test output, a screenshot's path, a log, or why it wasn't run>"`
+  each with `tower validate <pr> <check> passed|failed|not-run|after-merge
+  --evidence "<the test output, a screenshot's path, a log, why it wasn't
+  run, or why only dev can show it>"`
   (`<pr>`: its key, its link, or `#12`, its own; a PR the tower doesn't know
   yet is looked up on GitHub first, as the caller's). `tower validate <pr>`
   shows where they stand. When the session finishes its turn on the PR
@@ -2386,38 +2392,151 @@ worked out from GitHub and git, never from what sessions say:
 
 ### Merging without asking
 
-`[prs] auto_merge_low_risk` (off by default; `tower automerge on|off|status`,
-Settings → Pull requests). While it is off every merge is the user's, as
-before. While it is on, the tower merges a PR itself (`prscore::auto_path`)
-only when all of these hold:
+`[prs] auto_merge` (on by default; `tower automerge on|off|status`,
+Settings → Pull requests; `auto_merge_low_risk`, its name until December
+2026, is still read, so an off set then stays off). While it is off every
+merge is the user's. While it is on, the tower merges a PR into dev itself
+(`prscore::auto_path`) once **its reviewer agreed** at its head commit
+(one kept without its commit doesn't count), after however many rounds, and **its CI passes**. The rules on what holds
+one are in `src/into_dev.rs`.
 
-- a plan predicted it (`score.planned`), and it is scored low risk, read on
-  its own files at its head commit;
-- who depends on what it changes was checked at its head commit, and
-  nothing breaks (no breaking change);
-- every check its plan lists for it passed, with its evidence: one not
-  reported yet is waited for (no decision meanwhile), one failed or not run
-  makes it the user's, and a planned PR with no checks is the user's;
-- it merges into dev (`dev`, `develop`, `development`): never main or prod;
-- it is open, no draft, without conflicts, and GitHub says it merges
-  cleanly;
-- its checks pass (none running, none failing; a PR with no checks is the
-  user's);
-- its reviewer agreed without finding anything critical (agreed in round
-  0), for the branch it merges into: a PR with no reviewer, one whose
-  reviewer found something (even if fixed since), a review that ended
-  without agreement, or one for another branch is the user's;
-- the tower hasn't failed to merge it at this commit.
+**What stays the user's:**
 
-A PR no plan predicted needs the checks its session ran, reported with
-evidence. A session that reported none is asked once
-(`Prs::ask_validation`): at its turn's end on the PR, or at the next look
-once the PR waits for its merge (no turn end is seen while monitors run or
-a Stop hook holds the turn). Its answer is waited for, ten minutes at most
-(`VALIDATION_WAIT_MS`), and only where it decides: a PR that is the user's
-anyway (no reviewer, failing checks) has its card at once, and so has one
-whose session is gone. Its session reports check by check, so the merge
-waits until nothing more was reported for 45 seconds.
+- a database migration (a PR that adds or changes a migration file always:
+  no reviewer can clear it; nor what its plan declares), secrets, money, deleting data, a real
+  infrastructure or deploy change, a real auth or security change, and a
+  confirmed break for someone else's code (new dependencies aren't on this
+  list);
+- a check that failed, or that could have run before the merge and didn't;
+- a hold they set: on the merge card (`tower hold`), on the PR (`tower pr
+  hold <pr> "<words>"`, until `tower pr go <pr>`), a merge card held before
+  its hold was kept with the PR included, or on dev deploys
+  (`tower deploys wait`), since a merge into dev deploys it in most repos;
+- a PR with no reviewer, or whose review ended or got stuck; failing CI, or
+  none; conflicts; a draft; a merge GitHub refused at this commit;
+- a check its head commit had that is gone from GitHub's list and isn't back
+  after fifteen minutes with nothing else running (`prs::Had`): the merge
+  waits for it until then, across restarts, and is never made on the checks
+  that are left. A new commit starts afresh;
+- a PR whose files GitHub doesn't list in full (`prs::read_files` reads all
+  pages; `prscore::UNLISTED`): nobody can clear that. When the list couldn't
+  be read, or a push came between, it is read again instead;
+- a PR that changes more than 300 files (`prscore::MOST_FILES`), whatever
+  GitHub shows of it: nobody reads that many well. Docs, lock files and built
+  ones don't count (`impact::ignored`), and no reviewer clears it;
+- a PR GitHub gives no diff of (`Impact::too_large`): who depends on it
+  can't be searched, so it is the user's with that reason, until a smaller
+  commit. Any other failure to read a diff is tried again;
+- a PR into dev in a repo that ships from nowhere else: dev is its main
+  branch and it has no branch named main, master, prod, production, release
+  or live (`prs::has_prod_branch`), so a merge may be a release;
+- every merge into main or prod, always.
+
+**Who is calling** (`peers::who`, `peers::Caller`). Letting go what the user
+holds (`tower pr go`, `tower unhold` on a merge card, `tower deploys go`)
+takes their word: a shell of their own in Herdr, or a tower working on what
+they said (one the daemon knows, on a turn known to have begun with their
+words). A session, anything a session started, and a tower on a note of the
+tower's are refused, and so is a caller the tower can't name (no
+`HC_TERMINAL_ID`, or Herdr doesn't answer): it isn't taken for the user.
+The card's buttons on the Mac and the phone are the user's as ever. Anyone
+may hold a PR. Switching auto-merge on (`tower automerge on`, or a yes on its
+card) takes their word too; switching it off is anyone's.
+
+**Holds don't undo each other.** A merge card's hold (`Held::card`) neither
+replaces nor ends one set on the PR itself, and letting the card go ends only
+the card's own. A later `tower deploys wait` doesn't shorten one that lasts
+longer or stands until "go", and keeps the repos of the one it replaces.
+
+**Asked once, and waited for.** `[prs] auto_merge` covers more than the older
+`auto_merge_low_risk` did, and is on by default. So the first start after
+the update asks on a card, with "Turn it on" and "Turn it off"
+(`daemon::automerge::say_wider`), and until it is answered nothing wider is
+merged (`prscore::Reach::Asked`): low-risk PRs as before where they were
+merged before, else none. Only a button's own words press it: anything more
+typed on it ("ok, later", "on Monday") goes to the main tower as the user's
+words, and the card stays. Dismissing the card is no yes; Settings and `tower
+automerge on|off` answer it too, and close it. Nobody is asked on a fresh
+install, nor when `auto_merge` is already set or an old off stands. A PR's
+session is asked how it validated it only while its answer could lead to a
+merge.
+
+**Only an "on" in the file switches it on** (`PrsCfg::reach`). A fresh
+install's config.toml has one. A file without one, empty, cut off or with a
+mistake in it merges nothing: the "off" may be what is missing. While the
+file can't be read, or is empty or gone all at once, the daemon keeps every
+other setting as it last read it (`Config::live`), and auto-merge stops until
+it reads again. The tower changes config.toml in one step
+(`config::write_text`: a new file, then a rename), so nobody reads half of
+one, and it writes nothing over a file it can't read.
+
+**A wait that can't be read stands.** `deploys.json` keeps the user's word to
+wait with dev deploys. When it is there and can't be read, everything waits,
+in every space (`Holds::load`), and the PR says so; it goes on once the file
+reads again, or with `tower deploys go`.
+
+**A flag from a word or a path is a guess.** Each reason of a score has a
+source (`Score::from`): `word` (its title says "aws"), `path` (a file
+under `auth/`), `search` (something uses a name it removes) or `plan` (its
+plan declares it). The first three are ruled on by the PR's reviewer
+before it agrees: `tower review flag <pr> <kind> real|clear "<why>"`, and a
+break by `tower impact <pr> breaks|clean "<what it ran>"`. The ruling is
+kept with its reason, the commit it was made at and the files it was about
+(`Pr::rulings`), beside the score, which is read again at every push; it
+counts at that commit only, and a "clear" only for those files as they were.
+The same commit can change more once its base goes on (the PR it was stacked
+on is taken back): another file of that kind, or one the merge changes
+otherwise by now, needs a look of its own, and the card names it. Fewer
+files, or the same ones, ask nobody. A break is cleared by building what
+depends on it against that commit, so the base changes nothing there. After a push the reviewer is asked again, about the file the PR has
+now, and told what was found real before and why. What the diff does and
+the tower didn't find, the reviewer adds: `tower review flag <pr> <kind>
+real "<why>"` with any kind that is the user's (its task says so). Only the PR's reviewer rules,
+or the user from a shell of theirs in Herdr. Real: the user's, with the reason. Cleared: it holds nothing, and the
+reason is in the merge's note. `tower review agree` is refused while one is
+open, and says how to rule on it. A flag that turns up after the agreement
+is the user's. What the plan declares is no guess: the reviewer can't clear it.
+
+**Checks only dev can run.** A planned check with `"when": "after_merge"`,
+or one its session reports `after-merge` with why, doesn't hold the merge
+(`prscore::AFTER`). Each needs its reason, in the words "only dev has …" and
+with what that is (its data, its keys, the deployed app); in a plan that is
+the check's `"why"`. "After the deploy" and "it isn't deployed yet" say when,
+not why, and "only dev has it" names nothing: refused. A check that names a
+test, a build or a type check can't be put off so, whatever else it says
+(`into_dev::claim`), nor one that names a program any checkout runs (`npx
+playwright test`, `yarn e2e`, `cargo build`), a local run (`npm run dev`, a
+dev container, localhost), nor one not run for what it costs (time, a
+budget), and the reviewer can take one back, which its session can't undo:
+`tower review holds <pr> <check> "<how it can run now>"` (a check's name may
+have several words). A plain `not-run` holds the merge,
+and the session is told how to say that only dev can show it.
+
+After the merge, whoever made it, the tower follows those checks
+(`into_dev::step`, `Pr::follow`): once the release track says dev has the
+PR, its session is asked, once, to run them there and report. (Where the
+tower sees no deploys of that repo it asks after 15 minutes and says so;
+where it does and none came, after two hours.) One that fails: its session
+fixes it in a new PR, or reverts. A second failure, one it can't run, no
+answer in four hours, or a session that has ended goes to its space's
+tower, once, and once more after a day (`into_dev::SILENT_MS`); that tower
+settles one without a run by reporting it `not-run` with why. When a check
+still fails on dev a day after that, the user decides on a card: revert it,
+keep it and fix it, or leave it. Until then the space is neither ready nor closed.
+
+**How its session validated it.** A PR no plan predicted needs no checks
+to merge, but its session is asked once what it ran (`Prs::ask_validation`):
+at its turn's end on the PR, or at the next look once the PR waits for its
+merge (no turn end is seen while monitors run or a Stop hook holds the
+turn). The merge waits for the answer, ten minutes from when the session
+read the question (`VALIDATION_WAIT_MS`), at most half an hour from when it
+was asked (`VALIDATION_QUEUED_MS`: a session at work reads it when its turn
+ends). With no answer, or its session gone, its review and its CI decide, and
+the merge's record says that no check of it was reported. A
+question whose PR has merged or was reported on meanwhile isn't put any
+more (`Prs::fresh_ask`). Its session reports check by check, so the merge
+waits until nothing more was reported for 45 seconds. A planned PR whose
+plan lists no checks is the user's.
 
 Every ten seconds the daemon's PR thread looks (`AutoMerger::tick`): a
 ready PR's files are read once more right before the merge (a migration
@@ -2432,13 +2551,14 @@ merge to the head only: a base changed in the instant between that look and
 the merge isn't seen.)
 GitHub is asked, `merged_by` is `tower`, `auto` says how it went, and the
 session and the brain are told as after any merge ("The tower merged PR #N
-(…) into dev itself: low risk, into dev; its checks passed and its
-reviewer found nothing."). A merge GitHub refuses (branch protection, a
-required review) is kept as `auto: failed` with why: the PR is the user's
-from then on, until a new commit. While a PR is on its way (checks
-running, its reviewer reading, or ready) it is no merge decision: it waits
-for nobody; once it falls off the way (checks fail, the reviewer finds
-something, its files need review), its decision comes as before.
+(…) into dev itself: its reviewer agreed, its CI passes and nothing of it
+is yours to decide", with what its reviewer cleared and the checks left for
+dev). A merge GitHub refuses (branch protection, a required review) is kept
+as `auto: failed` with why: the PR is the user's from then on, until a new
+commit. While a PR is on its way (checks running, its reviewer reading, its
+session fixing what the reviewer found, or ready) it is no merge decision:
+it waits for nobody. What makes one the user's is said before what it still
+waits for, so its decision comes at once.
 
 ## What you type in a session and what the tower queues for it
 

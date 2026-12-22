@@ -503,7 +503,7 @@ mod tests {
         let source = include_str!("mod.rs");
         let ask = &source[source.find("Request::Ask {").unwrap()..];
         assert!(ask.find("self.asked_by_another(").unwrap() < ask.find("stt::deliver_to(").unwrap(), "before it is heard as theirs");
-        assert!(include_str!("../orb/panel/cli.rs").contains("env_remove(\"HC_TERMINAL_ID\")"), "a window's is the user's");
+        assert!(include_str!("../orb/panel/cli.rs").contains("crate::peers::pressed(Command::new("), "a window's is the user's");
     }
 
     #[test]
