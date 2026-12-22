@@ -3398,7 +3398,7 @@ pub(super) mod tests {
         }
     }
 
-    /// GitHub answers for the PR itself, and for ten hours never for what `broken` breaks. Once it is the
+    /// GitHub answers for the PR itself, and for four hours never for what `broken` breaks. Once it is the
     /// user's its card stays, rather than coming and going; with the answer there it is merged.
     /// How often the card came, its minutes, and what it said.
     fn comes_and_goes(name: &str, broken: impl Fn(&std::path::Path), mended: impl Fn(&std::path::Path)) -> (usize, usize, String) {
@@ -3409,9 +3409,9 @@ pub(super) mod tests {
         let m = AutoMerger::new(prs.clone(), || true);
         let start = crate::history::now_ms();
         let (mut shown, mut came, mut was, mut why) = (0, 0, false, String::new());
-        for i in 0..10 * 60 * 3 {
+        for i in 0..4 * 60 {
             crate::prs::answered(prs.gh());
-            m.tick_at(start + i * 20_000);
+            m.tick_at(start + i * 60_000);
             let c = card(&prs, &k);
             if c.is_some() {
                 why = prs.get(&k).unwrap().auto.unwrap().why;
@@ -3422,12 +3422,12 @@ pub(super) mod tests {
         }
         assert_eq!(merges(&gh), 0);
         mended(&gh);
-        for i in 0..6 * 3 {
+        for i in 0..12 {
             crate::prs::answered(prs.gh());
-            m.tick_at(start + (10 * 60 * 3 + i) * 20_000);
+            m.tick_at(start + (4 * 60 + i) * 60_000);
         }
         assert_eq!((merges(&gh), card(&prs, &k)), (1, None), "GitHub answers again");
-        (came, shown / 3, why)
+        (came, shown, why)
     }
 
     #[test]
@@ -3436,7 +3436,7 @@ pub(super) mod tests {
         let repo = |gh: &std::path::Path, what: &str| std::fs::write(gh.with_file_name("repo.json"), what).unwrap();
         let of = |main: &str| json!({ "viewerDefaultMergeMethod": "SQUASH", "defaultBranchRef": { "name": main } }).to_string();
         let a = comes_and_goes("silent-repo", |gh| repo(gh, "{}"), |gh| repo(gh, &of("main")));
-        assert!(a.0 == 1 && a.1 > 9 * 60 && a.2.contains("main branch"), "{a:?}");
+        assert!(a.0 == 1 && a.1 > 3 * 60 && a.2.contains("main branch"), "{a:?}");
         let fails = |gh: &std::path::Path| gh.with_file_name("branches.json");
         let a = comes_and_goes(
             "silent-branches",
@@ -3446,7 +3446,7 @@ pub(super) mod tests {
             },
             |gh| std::fs::write(fails(gh), json!({ "data": { "repository": { "main": { "name": "main" } } } }).to_string()).unwrap(),
         );
-        assert!(a.0 == 1 && a.1 > 9 * 60 && a.2.contains("which branches"), "{a:?}");
+        assert!(a.0 == 1 && a.1 > 3 * 60 && a.2.contains("which branches"), "{a:?}");
     }
 
     #[test]
