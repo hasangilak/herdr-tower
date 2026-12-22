@@ -325,7 +325,7 @@ fn release_card(t: &crate::releases::Track, now: u64) -> AnyElement {
         for l in r.lines(now) {
             let color = match () {
                 _ if l.starts_with(&format!("On {} since", r.prod)) => rgb(CYAN),
-                _ if l.starts_with(&format!("On {},", r.dev)) => rgb(AMBER),
+                _ if l.starts_with(&format!("On {},", r.dev)) || l.starts_with(&format!("{} has been held since", r.dev)) => rgb(AMBER),
                 _ if l.contains("against the dev-then-prod rule") => rgb(0xff8f8f),
                 _ => g.muted.into(),
             };

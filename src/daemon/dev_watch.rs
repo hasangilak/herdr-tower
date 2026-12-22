@@ -5,7 +5,7 @@
 //! goes on where it was.
 
 use super::automerge::Aftercare;
-use crate::dev_health::{self as health, Act, Broken, Dev, Out, Seen};
+use crate::dev_health::{self as health, Act, Broken, Dev, Hold, Out, Seen};
 use crate::prs::{Pr, Prs};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -177,6 +177,9 @@ impl DevWatch {
                 eprintln!("[dev] {base} of {repo}: nothing fails since {k} any more");
             }
             self.save(&all);
+            drop(all);
+            // (Only of what is still broken at this look.)
+            acts.extend(self.let_go(repo, base, &tower, now));
         }
         self.close_reverts(repo, base, now);
         while let Some(act) = acts.pop_front() {
@@ -345,6 +348,17 @@ impl DevWatch {
         said.collect::<Vec<_>>().into_iter().flat_map(|(k, said)| self.answered(repo, base, &k, &said, now)).collect()
     }
 
+    /// The cards that closed without an answer since the last look: that
+    /// dev stays held, and its space's tower hears once that the repair is its work.
+    fn let_go(&self, repo: &str, base: &str, tower: &str, now: u64) -> Vec<Act> {
+        let mut acts = vec![];
+        for (k, _) in self.cards(repo, base).into_iter().filter(|(_, card)| (self.after.let_go)(card)) {
+            let session = self.prs.get(&k).map(|p| p.name).unwrap_or_default();
+            acts.extend(self.change(repo, base, &k, |b| (b.let_go_ms == 0).then(|| health::let_go(b, repo, base, &session, tower, now))).flatten());
+        }
+        acts
+    }
+
     /// The user's answer about what `pr` broke.
     fn answered(&self, repo: &str, base: &str, pr: &str, said: &str, now: u64) -> Vec<Act> {
         let n = pr.rsplit_once('#').map(|(_, n)| n).unwrap_or("");
@@ -361,7 +375,7 @@ impl DevWatch {
         let out: Vec<String> = self.lock().iter().flat_map(|d| &d.out).map(|o| o.pr.clone()).collect();
         let closed = |k: &str| out.iter().any(|o| o == k) || self.prs.get(k).is_none_or(|p| p.state == "closed");
         let Some(b) = self.change(repo, base, pr, |b| {
-            b.answered = true;
+            (b.answered, b.let_go_ms) = (true, 0);
             b.wanted = to_revert;
             if !b.revert.is_empty() && closed(&b.revert) {
                 b.revert.clear();
@@ -398,6 +412,19 @@ impl DevWatch {
         let all = self.lock();
         let Some(d) = all.iter().find(|d| d.repo == pr.repo && d.base == pr.base) else { return String::new() };
         d.holds(pr, &|k| self.prs.get(k).map(|p| p.session).unwrap_or_default())
+    }
+
+    /// Why `pr`, which the tower would merge, is the user's instead: its dev
+    /// is held, and they let the card about that go (`Dev::left`). Empty: it isn't.
+    pub fn left(&self, pr: &Pr, now: u64) -> String {
+        let all = self.lock();
+        let Some(d) = all.iter().find(|d| d.repo == pr.repo && d.base == pr.base) else { return String::new() };
+        d.left(pr, &|k| self.prs.get(k).map(|p| p.session).unwrap_or_default()).map(|h| h.line(&d.base, now)).unwrap_or_default()
+    }
+
+    /// Since when `base` of `repo` is held, and why; None: it isn't.
+    pub fn held(&self, repo: &str, base: &str) -> Option<Hold> {
+        self.lock().iter().find(|d| d.repo.eq_ignore_ascii_case(repo) && d.base == base).and_then(Dev::hold)
     }
 
     /// Why `pr` isn't the tower's to merge at all: it takes out what stays
@@ -459,6 +486,7 @@ impl DevWatch {
         Ok(json!(all.iter().filter(|d| named(d)).map(|d| json!({
             "repo": d.repo, "base": d.base, "works": d.broken.is_empty(), "looked_ms": d.looked_ms,
             "broken": d.broken.first(), "breaks": d.broken, "line": (!d.broken.is_empty()).then(|| health::lines(&d.broken)),
+            "held": d.hold().map(|h| h.line(&format!("{} of {}", d.base, d.repo), now)),
             "closed": d.out,
             "holds_nothing": d.fine.iter().map(|(c, w)| json!({ "check": c, "why": w })).collect::<Vec<_>>(),
         })).collect::<Vec<_>>()))

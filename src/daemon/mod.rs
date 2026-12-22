@@ -427,7 +427,7 @@ pub fn run() -> Result<()> {
     // What the tower opened for the user lately, to show with the reply and to undo.
     let acts = acts::Acts::open(shared.clone(), hub.clone());
     // Where each space's changes stand: open, on dev, on prod (from GitHub, never from what sessions say).
-    releases::Releases::new(prs.clone(), shared.clone(), prs.gh().to_path_buf(), Some(releases::cache_path())).start();
+    releases::Releases::new(prs.clone(), shared.clone(), prs.gh().to_path_buf(), Some(releases::cache_path())).with_held(|repo, dev| DEV_WATCH.get().and_then(|d| d.held(repo, dev))).start();
     // A space's plan before it is launched, and its planner (`tower plan`).
     let plans = {
         // A stage sees its PRs' checks; the plan's questions go to the brain or the user's queue.
@@ -1123,7 +1123,7 @@ fn space_tower(pr: &crate::prs::Pr) -> Option<crate::decisions::Who> {
 /// release track's word, its session is told as with any instruction, and
 /// its space's tower by a note.
 fn aftercare(sendq: sendq::SendQueue, shared: state::Shared, decisions: decisions::Decisions, watches: watch::Watches) -> automerge::Aftercare {
-    let (settled, asked) = (decisions.clone(), decisions.clone());
+    let (settled, asked, closed) = (decisions.clone(), decisions.clone(), decisions.clone());
     let ask = {
         move |pr: &crate::prs::Pr, title: &str, raise: crate::decisions::Raise| {
             let why = raise.why.clone();
@@ -1154,6 +1154,7 @@ fn aftercare(sendq: sendq::SendQueue, shared: state::Shared, decisions: decision
         raise: std::sync::Arc::new(move |pr, title, detail| ask(pr, title, automerge::broken_raise(pr, live_session(pr).or_else(|| space_tower(pr)).or_else(main_tower), title, detail, &bin))),
         raise_dev: std::sync::Arc::new(move |pr, title, detail| ask_dev(pr, title, automerge::dev_raise(pr, title, detail))),
         answer: std::sync::Arc::new(move |id| asked.get(id).filter(|d| d.state == crate::decisions::State::Answered).map(|d| d.answer)),
+        let_go: std::sync::Arc::new(move |id| closed_unanswered(&closed, id)),
         settle: std::sync::Arc::new(move |id| drop(settled.dismiss(id))),
         on_dev: std::sync::Arc::new(move |pr| on_dev(&shared.with(|s| s.releases.clone()), pr)),
         tell: std::sync::Arc::new(move |pr, text| {
@@ -1172,6 +1173,12 @@ fn aftercare(sendq: sendq::SendQueue, shared: state::Shared, decisions: decision
             }
         }),
     }
+}
+
+/// Whether that decision is over and the user never answered it: they let it go, or it closed with its space.
+fn closed_unanswered(decisions: &decisions::Decisions, id: &str) -> bool {
+    use crate::decisions::State;
+    decisions.get(id).is_some_and(|d| matches!(d.state, State::Dismissed | State::Stopped))
 }
 
 /// The watch on the devs the tower merged into, for `tower dev`.

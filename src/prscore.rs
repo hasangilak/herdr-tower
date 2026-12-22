@@ -1474,7 +1474,8 @@ pub fn auto_path(pr: &Pr, reach: impl Into<Reach>) -> Path {
 /// GitHub refused at this commit. Into main or prod: always the user's.
 /// PRs that adapt what it breaks go in first (`into_dev::group`), and
 /// nothing but a repair goes into a dev the tower's last merges broke
-/// (`crate::dev_health`).
+/// (`crate::dev_health`): a PR waits for that, and is the user's, with why,
+/// once they let the card about it go.
 ///
 /// What makes it the user's is said before what it still waits for: a PR
 /// waited for is out of their queue, and one that ends up theirs anyway
@@ -1580,7 +1581,7 @@ fn path_on(pr: &Pr) -> Path {
     if !pr.undoes.is_empty() {
         mine(pr.undoes.clone());
     }
-    if !pr.dev_broken.is_empty() {
+    if !pr.dev_broken.is_empty() && pr.dev_held.is_empty() {
         wait(format!("{} to work again ({})", pr.base, pr.dev_broken));
     }
     if pr.draft {
@@ -1615,6 +1616,8 @@ fn path_on(pr: &Pr) -> Path {
     match (yours, waits) {
         (Some(y), _) => Path::Yours(y),
         (None, Some(w)) => Path::Waits(w),
+        // The tower would merge it now, and nobody is to say when that dev works again.
+        (None, None) if !pr.dev_held.is_empty() => Path::Yours(pr.dev_held.clone()),
         (None, None) => Path::Ready,
     }
 }

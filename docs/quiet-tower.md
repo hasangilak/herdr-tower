@@ -2673,6 +2673,20 @@ dev; a cancelled or running one says nothing.
   right before its merge has to find it so; with GitHub silent it waits. The
   user's answer on the card is read once more right before that merge,
   whether GitHub answers or not.
+- **A card about it that is let go** (dismissed, or closed with its space)
+  decides nothing: dev stays held, but not in silence. Its space's tower gets
+  one note, that the repair is work and no decision, and has the session whose
+  PR broke it repair it (`dev_health::let_go`). Every PR the tower would have
+  merged meanwhile is the user's, with the reason "dev has been held since
+  14:05, because #12 broke it (Deploy fails)" (`Pr::dev_held`); one that isn't
+  ready yet waits for what it lacks. The same line stands in `tower dev`, in
+  the release track (`tower releases`) and among the risks in the brief of
+  each space with a change there; those three show it from the first minute of
+  a break. There is no second card for the same break, and it all ends by
+  itself when dev works again.
+- Only a button's own words press it on that card. Anything more ("Merge on
+  Monday, first find out what broke it") goes to the space's tower as the
+  user's words, and dev stays held.
 - `tower dev` shows it. `tower dev ok <repo>#<pr> "<why>"` (without the
   number while only one PR broke something there) says that what fails
   needs no repair, for the user or a space's tower, never for the session

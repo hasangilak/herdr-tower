@@ -1984,7 +1984,7 @@ fn dev_cmd(action: &str, repo: &str, why: &str, as_json: bool) -> Result<()> {
     for d in devs {
         let s = |k: &str| d[k].as_str().unwrap_or("").to_string();
         match d["line"].as_str() {
-            Some(line) => println!("{} of {}: broken, {line}. The tower merges only its repair into it until that passes again.", s("base"), s("repo")),
+            Some(line) => println!("{} of {}: broken, {line}. The tower merges only its repair into it until that passes again.{}", s("base"), s("repo"), d["held"].as_str().map(|h| format!("\n  {h}.")).unwrap_or_default()),
             None => println!("{} of {}: works.", s("base"), s("repo")),
         }
         for f in d["holds_nothing"].as_array().into_iter().flatten() {

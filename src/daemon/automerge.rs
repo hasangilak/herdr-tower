@@ -70,6 +70,8 @@ pub struct Aftercare {
     pub raise_dev: Arc<dyn Fn(&Pr, &str, &str) -> Option<String> + Send + Sync>,
     /// What the user answered to that decision, once they did.
     pub answer: Arc<dyn Fn(&str) -> Option<String> + Send + Sync>,
+    /// Whether that decision closed without an answer.
+    pub let_go: Arc<dyn Fn(&str) -> bool + Send + Sync>,
     /// That decision isn't needed any more.
     pub settle: Arc<dyn Fn(&str) + Send + Sync>,
 }
@@ -474,7 +476,8 @@ impl AutoMerger {
         let Some(pr) = self.prs.get(k).filter(|p| prscore::is_dev(&p.base)) else { return };
         let broken = self.dev.as_ref().map(|d| d.holds(&pr)).unwrap_or_default();
         let undoes = self.dev.as_ref().and_then(|d| d.stays(&pr)).unwrap_or_default();
-        self.prs.set_behind(k, into_dev::group(&pr, all, &|p| Self::alone(p, on)), &broken, &undoes);
+        let left = self.dev.as_ref().map(|d| d.left(&pr, crate::history::now_ms())).unwrap_or_default();
+        self.prs.set_behind(k, into_dev::group(&pr, all, &|p| Self::alone(p, on)), (&broken, &left), &undoes);
     }
 
     /// The first of PRs that go in together: each of the others as GitHub
@@ -1703,6 +1706,7 @@ pub(super) mod tests {
                 Some("d2".into())
             }),
             answer: Arc::new(|_| None),
+            let_go: Arc::new(|_| false),
             settle: Arc::new(move |id| s4.lock().unwrap().push(format!("settled: {id}"))),
         }
     }
@@ -3100,10 +3104,11 @@ pub(super) mod tests {
     fn queue(gh: &std::path::Path, file: &str, said: &Said) -> (super::super::decisions::Decisions, Aftercare) {
         let shared = super::super::state::Shared::new(super::super::state::State::new("ptt", "test", "test"));
         let q = super::super::decisions::Decisions::at(shared, gh.with_file_name(file));
-        let (r, a, s) = (q.clone(), q.clone(), q.clone());
+        let (r, a, s, g) = (q.clone(), q.clone(), q.clone(), q.clone());
         let after = Aftercare {
             raise_dev: Arc::new(move |pr, title, detail| Some(r.raise(dev_raise(pr, title, detail)).0.id)),
             answer: Arc::new(move |id| a.get(id).filter(|d| d.state == crate::decisions::State::Answered).map(|d| d.answer)),
+            let_go: Arc::new(move |id| super::super::closed_unanswered(&g, id)),
             settle: Arc::new(move |id| drop(s.dismiss(id))),
             ..aftercare(Arc::new(std::sync::Mutex::new(OnDev::NotYet)), said.clone(), false)
         };
@@ -3191,6 +3196,76 @@ pub(super) mod tests {
         answers(&q, &id, json!({ "other": "ask Jo, the queue was moved today" }));
         d.tick(now);
         assert!(said.lock().unwrap().last().unwrap().contains("ask Jo, the queue was moved today"), "{said:?}");
+    }
+
+    /// The user lets the card go without an answer: dev stays held, but not in silence.
+    #[test]
+    fn a_dev_whose_card_is_let_go_stays_held_and_says_so() {
+        const MIN: u64 = 60_000;
+        for (tag, closes) in [("dev-let-go", false), ("dev-space-over", true)] {
+            let (gh, prs, q, d, id, said, now) = dev_card(tag, false);
+            let (other, reading) = (another(&gh, &prs, 20, "t30", "c5"), another(&gh, &prs, 22, "t31", "c6"));
+            prs.change(&reading, |p| {
+                p.review.as_mut().unwrap().status = "reviewing".into();
+                true
+            });
+            let m = AutoMerger::new(prs.clone(), || true).with_dev_watch(d.clone());
+            let path = |k: &str| prscore::auto_path(&prs.get(k).unwrap(), true);
+            // With the card open they wait for dev, and are nobody's decision.
+            assert!(m.tick_at(now).is_empty());
+            assert!(matches!(path(&other), Path::Waits(w) if w.starts_with("dev to work again")));
+            let before = said.lock().unwrap().len();
+            if closes {
+                assert_eq!(q.space_over("shop", false), 1);
+            } else {
+                q.dismiss(&id).unwrap();
+            }
+            for i in 1..=150 {
+                assert!(m.tick_at(now + i * 2 * MIN).is_empty(), "held");
+            }
+            // One note, that says whose work it is; another start says nothing again.
+            let d = d.again();
+            d.tick(now + 302 * MIN);
+            let notes = said.lock().unwrap()[before..].to_vec();
+            assert_eq!(notes.len(), 1, "{notes:?}");
+            assert!(notes[0].starts_with("tower: dev of o/app is still broken (Deploy fails since #12") && notes[0].contains("closed without an answer") && notes[0].contains("don't raise it again"), "{notes:?}");
+            assert!(notes[0].contains(&format!("Have the session of PR #12 ({}) repair it", prs.get("o/app#12").unwrap().name)), "{notes:?}");
+            // No second card, nothing reverted on that, and each PR the tower would have merged is theirs with why.
+            assert!(dev_cards(&q).is_empty() && !calls(&gh).contains("pr revert"));
+            let Path::Yours(why) = path(&other) else { panic!("{:?}", path(&other)) };
+            assert!(why.starts_with("dev has been held since ") && why.ends_with(", because it has been broken since #12 went in (Deploy fails)"), "{why}");
+            assert!(card(&prs, &other).is_some() && card(&prs, &reading).is_none());
+            assert_eq!(path(&reading), Path::Waits("its reviewer".into()), "one that isn't ready yet waits for that");
+            assert!(crate::prs::gate(&prs.get(&other).unwrap()).warnings.iter().any(|w| w.starts_with("Dev has been held since")));
+            assert!(d.request("status", "", "", now).unwrap()[0]["held"].as_str().unwrap().starts_with("dev of o/app has been held since"));
+            assert_eq!(d.held("o/app", "dev").unwrap().since_ms, d.held("O/App", "dev").unwrap().since_ms);
+            assert!(d.held("o/app", "main").is_none() && d.held("o/api", "dev").is_none());
+            // What repairs it isn't held, and it ends by itself.
+            let fix = another(&gh, &prs, 21, "t7", "c4");
+            prs.change(&fix, |p| {
+                (p.title, p.found_ms) = ("Repair the deploy #12 broke".into(), now + 304 * MIN);
+                true
+            });
+            assert_eq!((d.holds(&prs.get(&fix).unwrap()), d.left(&prs.get(&fix).unwrap(), now)), (String::new(), String::new()));
+            dev_shows(&gh, &["c4", "c3", "c2", "c1"], &[("c4", true), ("c3", false), ("c1", true)]);
+            d.tick(now + 310 * MIN);
+            assert!(d.held("o/app", "dev").is_none() && d.left(&prs.get(&other).unwrap(), now).is_empty());
+            let m = AutoMerger::new(prs.clone(), || true).with_dev_watch(d.clone());
+            assert!(m.tick_at(now + 312 * MIN).contains(&other), "the tower merges it now: {:?}", path(&other));
+            assert_eq!(said.lock().unwrap()[before..].iter().filter(|s| s.starts_with("tower: dev of o/app is still broken")).count(), 1);
+        }
+    }
+
+    /// Let go while GitHub shows that dev works again: nothing is said of a break that is over.
+    #[test]
+    fn a_card_let_go_as_dev_works_again_makes_no_work() {
+        let (gh, _, q, d, id, said, now) = dev_card("dev-let-go-late", true);
+        let before = said.lock().unwrap().len();
+        q.dismiss(&id).unwrap();
+        dev_shows(&gh, &["c3", "c2", "c1"], &[("c3", true), ("c2", false), ("c1", true)]);
+        d.tick(now);
+        assert!(!said.lock().unwrap()[before..].iter().any(|s| s.contains("still broken")), "{said:?}");
+        assert!(d.held("o/app", "dev").is_none());
     }
 
     /// Its card and the one about the same PR's checks on dev are two.

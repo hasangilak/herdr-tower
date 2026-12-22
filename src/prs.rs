@@ -318,6 +318,10 @@ pub struct Pr {
     /// that isn't repaired (`crate::dev_health`); empty: it works, or this is the repair.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub dev_broken: String,
+    /// That dev stays held and the user let the card about it go: since when, and why
+    /// (`dev_health::Dev::left`). It is theirs then, once nothing else is left.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub dev_held: String,
     /// Why it isn't the tower's to merge at all, though it may read like a
     /// repair: it reverts what stays in dev (`dev_health::Dev::stays`); empty: it doesn't.
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -1268,7 +1272,9 @@ pub fn gate(pr: &Pr) -> Gate {
     if pr.open() && !pr.undoes.is_empty() {
         g.warnings.push(format!("{}.", capital(pr.undoes.trim_end_matches('.'))));
     }
-    if pr.open() && !pr.dev_broken.is_empty() {
+    if pr.open() && !pr.dev_held.is_empty() {
+        g.warnings.push(format!("{}.", capital(&pr.dev_held)));
+    } else if pr.open() && !pr.dev_broken.is_empty() {
         g.warnings.push(format!("{} is broken since the tower's last merges: {}.", capital(&pr.base), pr.dev_broken));
     }
     // What it breaks for others, and who uses it.
@@ -1712,11 +1718,12 @@ impl Prs {
         self.try_change(k, |pr| impact_onto(pr, "adapted", text, with, by).map(|_| true))
     }
 
-    /// The PRs it goes in with, and whether its dev works, as of this look.
-    pub fn set_behind(&self, k: &str, behind: Option<crate::into_dev::Behind>, dev_broken: &str, undoes: &str) {
+    /// The PRs it goes in with, and whether its dev works (what is broken
+    /// there, and that hold when the user let it go), as of this look.
+    pub fn set_behind(&self, k: &str, behind: Option<crate::into_dev::Behind>, (dev_broken, dev_held): (&str, &str), undoes: &str) {
         self.change(k, |pr| {
             let was = set(&mut pr.behind, behind);
-            set(&mut pr.dev_broken, dev_broken.to_string()) | set(&mut pr.undoes, undoes.to_string()) | was
+            set(&mut pr.dev_broken, dev_broken.to_string()) | set(&mut pr.dev_held, dev_held.to_string()) | set(&mut pr.undoes, undoes.to_string()) | was
         });
     }
 
@@ -2519,7 +2526,7 @@ fn keep_own(pr: &mut Pr, old: &Pr) {
     pr.asked_body = old.asked_body;
     (pr.asked_validation, pr.validation_wait_ms, pr.validation_told_ms) = (old.asked_validation, old.validation_wait_ms, old.validation_told_ms);
     pr.rulings = old.rulings.clone();
-    (pr.behind, pr.dev_broken, pr.undoes) = (old.behind.clone(), old.dev_broken.clone(), old.undoes.clone());
+    (pr.behind, pr.dev_broken, pr.dev_held, pr.undoes) = (old.behind.clone(), old.dev_broken.clone(), old.dev_held.clone(), old.undoes.clone());
     pr.held = old.held.clone();
     pr.follow = old.follow.clone();
     pr.fix = old.fix.clone();

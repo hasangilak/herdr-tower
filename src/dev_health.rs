@@ -295,6 +295,34 @@ pub struct Broken {
     /// The user's decision about it, once raised; and that what they answered was done.
     pub card: String,
     pub answered: bool,
+    /// When that card closed without an answer: dev stays held, and the repair is its space's tower's.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub let_go_ms: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+/// A dev the tower merges nothing but a repair into: since when, and why.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Hold {
+    pub since_ms: u64,
+    pub why: String,
+}
+
+impl Hold {
+    fn of<'a>(broken: impl Iterator<Item = &'a Broken>) -> Option<Hold> {
+        let all: Vec<&Broken> = broken.collect();
+        let since_ms = all.iter().map(|b| b.since_ms).min()?;
+        Some(Hold { since_ms, why: all.iter().map(|b| b.because()).collect::<Vec<_>>().join(", and ") })
+    }
+
+    /// "dev has been held since 14:05, because #12 broke it (Deploy fails)"; `dev`: how it is called there.
+    pub fn line(&self, dev: &str, now: u64) -> String {
+        format!("{dev} has been held since {}, because {}", crate::releases::when(self.since_ms, now), self.why)
+    }
 }
 
 /// A dev branch the tower merged into.
@@ -480,6 +508,22 @@ impl Dev {
     }
 }
 
+impl Dev {
+    /// While something is broken on it: since when nothing but a repair goes in, and why.
+    pub fn hold(&self) -> Option<Hold> {
+        Hold::of(self.broken.iter())
+    }
+
+    /// The part of it the user let go without an answer, when it holds `pr`:
+    /// nobody decides any more when that ends, so `pr` is theirs, with why.
+    pub fn left(&self, pr: &Pr, session: &dyn Fn(&str) -> String) -> Option<Hold> {
+        if self.holds(pr, session).is_empty() || self.broken.iter().any(|b| b.undone_by(pr)) {
+            return None;
+        }
+        Hold::of(self.broken.iter().filter(|b| b.let_go_ms > 0))
+    }
+}
+
 /// "Deploy fails since #12 and CI fails since #13"; empty: nothing is broken.
 pub fn lines(broken: &[Broken]) -> String {
     broken.iter().map(Broken::line).collect::<Vec<_>>().join(" and ")
@@ -488,7 +532,19 @@ pub fn lines(broken: &[Broken]) -> String {
 impl Broken {
     /// "Deploy fails since #12".
     pub fn line(&self) -> String {
-        format!("{} fail{} since #{}", self.checks.join(" and "), if self.checks.len() == 1 { "s" } else { "" }, number(&self.pr))
+        format!("{} since #{}", self.fails(), number(&self.pr))
+    }
+
+    fn fails(&self) -> String {
+        format!("{} fail{}", self.checks.join(" and "), if self.checks.len() == 1 { "s" } else { "" })
+    }
+
+    /// "#12 broke it (Deploy fails)", and no more than is known when it may have been another.
+    fn because(&self) -> String {
+        match self.sure {
+            true => format!("#{} broke it ({})", number(&self.pr), self.fails()),
+            false => format!("it has been broken since #{} went in ({})", number(&self.pr), self.fails()),
+        }
     }
 
     /// Whether `pr` takes out the PR it is put on.
@@ -701,6 +757,27 @@ pub fn hand(b: &mut Broken, repo: &str, base: &str, why: &str, tower: &str) -> A
     )
 }
 
+/// The user's card about it closed without an answer. That decides nothing:
+/// dev stays held, and its repair is work for the space, told to its tower once.
+pub fn let_go(b: &mut Broken, repo: &str, base: &str, session: &str, tower: &str, now: u64) -> Act {
+    b.let_go_ms = now;
+    let n = number(&b.pr).to_string();
+    let whose = if session.is_empty() { format!("the session of PR #{n}") } else { format!("the session of PR #{n} ({session})") };
+    let on_its_way = match (b.untold, b.revert.as_str()) {
+        (true, _) => format!(" {} is in, and no check has said yet whether it helped: look at that first.", b.repair),
+        (_, r) if !r.is_empty() => format!(" {r} reverts it and isn't in yet: see to its review, unless the repair is quicker."),
+        _ => String::new(),
+    };
+    Act::Hand(
+        b.pr.clone(),
+        format!(
+            "{base} of {repo} is still broken ({}: {}), and the user's card about it closed without an answer. That decides nothing: {base} stays held, and the tower merges only the repair into it. The repair is work, not a decision: don't raise it again. Have {whose} repair it now, or another session of the space when that one has ended: a PR into {base} with \"#{n}\" in its title, which goes in ahead of everything else.{on_its_way} When it isn't a PR's doing, have that check run again; when it needs no repair, say why: {tower} dev ok {repo}#{n} \"<why>\".",
+            b.line(),
+            b.url
+        ),
+    )
+}
+
 /// What the session of the PR that broke it is told.
 fn told(b: &Broken, pr: &Pr, tower: &str) -> String {
     let others = if b.others.is_empty() { String::new() } else { format!(" (It may also be one merged in the same stretch: {}.)", b.others.join(", ")) };
@@ -723,6 +800,26 @@ fn told(b: &Broken, pr: &Pr, tower: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn why_a_dev_is_held_says_no_more_than_is_known() {
+        let b = |pr: &str, sure: bool, at: u64| Broken { pr: pr.into(), checks: vec!["Deploy".into()], sure, since_ms: at, ..Default::default() };
+        let mut d = Dev { repo: "o/app".into(), base: "dev".into(), ..Default::default() };
+        assert!(d.hold().is_none());
+        d.broken = vec![b("o/app#12", true, 2_000), b("o/app#13", false, 1_000)];
+        let h = d.hold().unwrap();
+        assert_eq!((h.since_ms, h.why.as_str()), (1_000, "#12 broke it (Deploy fails), and it has been broken since #13 went in (Deploy fails)"));
+        assert_eq!(h.line("dev", 1_000), format!("dev has been held since {}, because {}", crate::releases::when(1_000, 1_000), h.why));
+        // Only what the user let go makes a PR theirs, and never what reverts or repairs one of them.
+        let pr = |n: u64, title: &str| Pr { repo: "o/app".into(), number: n, base: "dev".into(), title: title.into(), state: "open".into(), found_ms: 5_000, ..Default::default() };
+        let left = |d: &Dev, p: &Pr| d.left(p, &|_| String::new()).map(|h| h.why);
+        assert_eq!(left(&d, &pr(20, "Totals")), None);
+        d.broken[0].let_go_ms = 3_000;
+        assert_eq!(left(&d, &pr(20, "Totals")).as_deref(), Some("#12 broke it (Deploy fails)"));
+        assert_eq!((left(&d, &pr(21, "Repair #12")), left(&d, &pr(22, "Repair #13"))), (None, None));
+        (d.broken[0].untold, d.broken[0].repair) = (true, "o/app#21".into());
+        assert_eq!(left(&d, &Pr { head: "revert-12-x".into(), ..pr(23, "Revert") }), None, "it waits for a check, not for the user");
+    }
 
     /// Dev's commits, newest first, each with what its host said of it.
     fn commits(list: &[(&str, Value)]) -> Value {
