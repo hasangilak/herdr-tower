@@ -1530,9 +1530,12 @@ for **Herdr Core**, because the voice runs in a Herdr terminal.
   transcript (`src/daemon/arrived.rs`): what a session shows in place of its
   input box can take the keys. What didn't arrive is typed again when the
   session is free, after one more look whether it came late, so nothing is
-  typed twice; after three times it is parked and its tower told. Where no
-  transcript can be read (Codex, another machine, a `/command`), Herdr's
-  word and its turn count say so. A session that ends parks what waits
+  typed twice; after three times it is parked and its tower told. Which
+  transcript a session writes now, Claude Code says itself (its
+  `sessions/<pid>.json`), so this holds for the towers too, which have no
+  hooks. Where no transcript can say (Codex, another machine, a `/command`,
+  a text Claude Code writes down in other words, such as a picture's path),
+  Herdr's word and its turn count do. A session that ends parks what waits
   for it (`retarget` or `cancel`); reopened in another terminal, it gets
   that after all, what had reached it left out. A machine out of reach is waited for,
   not given up on. What you type in a session's own terminal is checked
