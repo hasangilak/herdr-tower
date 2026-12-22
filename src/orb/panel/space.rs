@@ -586,8 +586,19 @@ impl Panel {
         }
         eprintln!("[orb] {} Resolve pressed for \"{space}\"{}", crate::daemon::timing::wall(), if force { " (Close anyway)" } else { "" });
         let from = self.tower.read(cx).nav.scope.clone();
+        if let Some(full) = self.full.as_mut() {
+            full.notes.remove(&format!("resolve:{space}"));
+        }
         self.run(&format!("space:{space}"), args, cx, move |this, result, cx| {
-            let Ok(out) = result else { return };
+            let Ok(out) = result else {
+                // Said in its box, and only there; with the box put away meanwhile, in the space.
+                if let Some(full) = this.full.as_mut().filter(|f| f.resolve.as_ref().is_some_and(|r| r.space == name))
+                    && let Some(why) = full.notes.remove(&format!("space:{name}"))
+                {
+                    full.notes.insert(format!("resolve:{name}"), why);
+                }
+                return;
+            };
             if let Some(full) = this.full.as_mut() {
                 full.resolve = None;
             }
@@ -624,7 +635,7 @@ impl Panel {
         let place = format!("space:{name}");
         let busy = self.running(&place);
         // The tower refused (something started there since it was read): say so, and offer it anyway.
-        let refused = self.full.as_ref().and_then(|f| f.notes.get(&place)).is_some_and(|(ok, text)| !ok && refused_close(text));
+        let refused = self.full.as_ref().and_then(|f| f.notes.get(&format!("resolve:{name}"))).is_some_and(|(ok, text)| !ok && refused_close(text));
         let (lines, held) = preview.as_ref().map(resolve_lines).unwrap_or_default();
         let force = refused || !held.is_empty();
         let (n1, n2) = (name.to_string(), name.to_string());
@@ -658,8 +669,7 @@ impl Panel {
                         held.join("; ")
                     )))
                 })
-                .children(self.said(&format!("resolve:{name}")))
-                .children(self.said(&place))
+                .children(self.said(&format!("resolve:{name}")).map(|why| div().debug_selector(|| "resolve-said".into()).child(why)))
                 .child(
                     acts_row()
                         .child(
@@ -670,7 +680,7 @@ impl Panel {
                         .child(mbtn("resolve-cancel", "Cancel", false, None).on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(full) = this.full.as_mut() {
                                 full.resolve = None;
-                                full.notes.remove(&format!("space:{n2}"));
+                                full.notes.remove(&format!("resolve:{n2}"));
                             }
                             cx.notify();
                         }))),

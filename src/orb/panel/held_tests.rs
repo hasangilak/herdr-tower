@@ -614,3 +614,31 @@ fn another_view_begins_anew(cx: &mut TestAppContext) {
         assert_eq!(told(&mut w), None, "{look:?}");
     }
 }
+
+/// A Resolve that didn't go is said once, in its box; with the box put away meanwhile, in the space.
+#[gpui::test]
+fn a_refused_resolve_is_said_once(cx: &mut TestAppContext) {
+    for look in [Choice::Night, Choice::Before] {
+        for away in [false, true] {
+            let mut w = Win::open(cx, "refused", look, true, vec![question("d1")], vec![]);
+            w.has(two_spaces(&[question("d1")]), &[]);
+            let panel = w.panel.clone();
+            panel.update(w.cx, |p, cx| p.nav_to(Scope::Space("shop".into()), cx));
+            w.draw();
+            panel.update(w.cx, |p, cx| p.asks_to_resolve("shop", Some(json!({ "ends": [], "herdr_space": "closed" })), cx));
+            w.draw();
+            // (There is no tower in a test: every command is refused.)
+            panel.update(w.cx, |p, cx| {
+                p.resolve_go_from_start("shop", cx);
+                if away {
+                    p.full.as_mut().unwrap().resolve = None;
+                }
+            });
+            w.cx.run_until_parked();
+            w.draw();
+            let said: Vec<String> = w.panel.read_with(w.cx, |p, _| p.full.as_ref().unwrap().notes.keys().cloned().collect());
+            assert_eq!(said, [if away { "space:shop" } else { "resolve:shop" }], "{look:?}");
+            assert_eq!(w.at("resolve-said").is_some(), !away, "{look:?}");
+        }
+    }
+}
