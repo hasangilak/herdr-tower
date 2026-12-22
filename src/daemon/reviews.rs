@@ -315,6 +315,16 @@ impl Reviews {
         let space = pr.space.clone().filter(|s| !s.trim().is_empty()).or_else(|| self.get(&pr.key()).map(|r| r.space))?;
         let sp = self.hands.space(&space);
         if sp.closed || !sp.review {
+            // Nobody reads what was pushed: the user decides on it, not a reviewer who never comes.
+            let why = if sp.closed { "new commits since the agreement, and its space is closed" } else { "new commits since the agreement, and reviews are off in its space" };
+            let mut b = lock(&self.book);
+            let lapsed = b.unread(&pr.key(), why);
+            self.save(&b);
+            drop(b);
+            if let Some(r) = lapsed {
+                self.hands.record(&r, &format!("The agreement on {} no longer counts: {why}", r.short()));
+                self.publish(&r.key);
+            }
             return None;
         }
         let (was, r) = {

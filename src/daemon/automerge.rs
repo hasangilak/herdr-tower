@@ -148,6 +148,8 @@ pub struct AutoMerger {
     unsaid: Arc<std::sync::Mutex<std::collections::HashMap<String, Unsaid>>>,
     /// What GitHub last said to each question about each open PR (`Asked`).
     asked: Arc<std::sync::Mutex<std::collections::HashMap<(Part, String), Asked>>>,
+    /// When another PR was last asked about, to tell whose trouble it is (`ask_another`).
+    probed: Arc<std::sync::Mutex<std::collections::HashMap<Part, u64>>>,
 }
 
 /// What is asked of GitHub about a PR. Each part of it can be down alone.
@@ -199,7 +201,7 @@ const ANSWERING_MS: u64 = 5 * 60_000;
 
 impl AutoMerger {
     pub fn new<R: Into<Reach>>(prs: Prs, on: impl Fn() -> R + Send + Sync + 'static) -> AutoMerger {
-        AutoMerger { prs, on: Arc::new(move || on().into()), roots: Arc::new(Vec::new), deploys_wait: Arc::new(|_| None), after: None, unsaid: Arc::default(), asked: Arc::default() }
+        AutoMerger { prs, on: Arc::new(move || on().into()), roots: Arc::new(Vec::new), deploys_wait: Arc::new(|_| None), after: None, unsaid: Arc::default(), asked: Arc::default(), probed: Arc::default() }
     }
 
     /// The user's word to wait with dev deploys, for a PR (its words).
@@ -320,22 +322,29 @@ impl AutoMerger {
         self.prs.set_auto(&k, Some(Auto { state: "failed".into(), why, sha: pr.head_sha.clone(), at_ms: now }));
     }
 
-    /// Asks GitHub the same about another PR, a merged one too, when nobody
-    /// was in the last five minutes: whether that part of it is down can't be
-    /// told from `pr` alone. Each time the one asked longest ago, so that one
-    /// with trouble of its own doesn't decide it for good.
+    /// Asks GitHub the same about another PR, a merged one too, when it
+    /// answered for none in the last five minutes: whether that part of it is
+    /// down can't be told from `pr` alone. Once in five minutes, and each time
+    /// the one asked longest ago, so that one with trouble of its own doesn't
+    /// decide it for good.
     fn ask_another(&self, part: Part, pr: &Pr, now: u64) {
         let k = pr.key();
-        let last: std::collections::HashMap<String, u64> = {
+        let lately = |at: u64| now.saturating_sub(at) <= ANSWERING_MS;
+        let last: std::collections::HashMap<String, (u64, bool)> = {
             let asked = self.asked.lock().unwrap_or_else(|e| e.into_inner());
-            asked.iter().filter(|((p, x), _)| *p == part && *x != k).map(|((_, x), a)| (x.clone(), a.at_ms)).collect()
+            asked.iter().filter(|((p, x), _)| *p == part && *x != k).map(|((_, x), a)| (x.clone(), (a.at_ms, a.ok))).collect()
         };
+        // (One that fails as well is no answer: it may have trouble of its own, with `pr` as its proof.)
+        let answered = last.values().any(|(at, ok)| *ok && lately(*at));
+        let mut probed = self.probed.lock().unwrap_or_else(|e| e.into_inner());
         // (Whether one merges cleanly GitHub says of open ones only: those are looked at anyway.)
-        if part == Part::Merges || last.values().any(|at| now.saturating_sub(*at) <= ANSWERING_MS) {
+        if part == Part::Merges || answered || probed.get(&part).is_some_and(|at| lately(*at)) {
             return;
         }
+        probed.insert(part, now);
+        drop(probed);
         let all = self.prs.list();
-        let Some(other) = all.iter().filter(|p| p.key() != k).min_by_key(|p| (last.get(&p.key()).copied().unwrap_or(0), p.repo != pr.repo, std::cmp::Reverse(p.number))) else { return };
+        let Some(other) = all.iter().filter(|p| p.key() != k).min_by_key(|p| (last.get(&p.key()).map_or(0, |(at, _)| *at), p.repo != pr.repo, std::cmp::Reverse(p.number))) else { return };
         let gh = self.prs.gh();
         let said = match part {
             Part::Look | Part::Merges => crate::prs::fetch(gh, &other.repo, other.number).map(drop),

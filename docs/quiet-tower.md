@@ -2350,7 +2350,9 @@ one are in `src/into_dev.rs`.
   hold <pr> "<words>"`, until `tower pr go <pr>`), a merge card held before
   its hold was kept with the PR included, or on dev deploys
   (`tower deploys wait`), since a merge into dev deploys it in most repos;
-- a PR with no reviewer, or whose review ended or got stuck; failing CI, or
+- a PR with no reviewer, or whose review ended or got stuck, or that was
+  pushed to after its agreement in a space that is closed or no longer
+  reviews (`Review::unread`; the review opens again once it does); failing CI, or
   none (CI where every check was skipped or neutral is none: it says nothing
   of the PR); conflicts; a draft; a merge GitHub refused at this commit;
 - a PR GitHub can't answer for (its diff is too long to read, whether it
@@ -2360,9 +2362,10 @@ one are in `src/into_dev.rs`.
   nothing counts, nor with that part of it down: how a PR stands, whether it
   merges and its files are each asked apart, and the trouble is the PR's own
   only when GitHub says so (a diff that is too long) or answers the same
-  about another PR (`its_own`). It asks about another one itself when none
-  was asked about for five minutes, a merged one too (`ask_another`); with
-  no other PR at all, GitHub's words decide;
+  about another PR (`its_own`). It asks about another one itself when it had
+  no answer about any for five minutes, a merged one too (`ask_another`):
+  another that fails as well is no answer. With no other PR at all,
+  GitHub's words decide;
 - a check its head commit had that is gone from GitHub's list and isn't back
   after fifteen minutes with nothing else running (`prs::Had`): the merge
   waits for it until then, across restarts, and is never made on the checks
