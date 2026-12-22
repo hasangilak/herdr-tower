@@ -162,6 +162,10 @@ pub struct QuestionSet {
     /// space (`decisions`).
     #[serde(skip)]
     pub space: Option<String>,
+    /// The repo its session works in (empty: not known): "PR #12" is another
+    /// PR in another repo (`shared_ask`).
+    #[serde(skip)]
+    pub place: String,
 }
 
 /// The same question on both: its title, wording, kind and options (a
@@ -1886,6 +1890,47 @@ pub fn is_wait(reason: &str) -> bool {
 /// The `reason` of a question asked at the end of a turn the user typed in
 /// the session's own terminal: theirs, as it is, with no note to the brain.
 pub const TYPED_THERE: &str = "asked at the end of a turn you typed in its terminal";
+
+/// What two sessions must have in common to share a card, and with it the
+/// user's one answer. None: in doubt, so a card of its own. 22 Dec: two
+/// sessions ended on "Shall I delete the old backups?", one about staging and
+/// one about production; they were one card, and one yes went to both.
+///
+/// Only a question at the end of a turn has it: its whole message (the
+/// sentence that asks, what stands before it, the choices), in the same repo,
+/// when it names a PR or a link. A dialog doesn't show what its session said
+/// before it; "Shall I go ahead?" says nothing of what it goes ahead with; and
+/// a command, a file or a folder is each session's own.
+pub fn shared_ask(set: &QuestionSet) -> Option<String> {
+    let said = message_of(set).split_whitespace().collect::<Vec<_>>().join(" ");
+    // (A message too long to keep whole starts with `…`: what was cut isn't known.)
+    if set.kind != "text" || set.place.is_empty() || said.starts_with('…') {
+        return None;
+    }
+    let low = said.to_lowercase();
+    let named = low.contains("://") || !crate::decisions::pr_numbers(&low).is_empty();
+    let code = ["`dev`", "`main`", "`master`"].iter().fold(low.clone(), |t, b| t.replace(b, "")).contains('`');
+    let path = low.split(' ').any(|w| w.contains('/') && !w.contains("://") && !w.contains('#'));
+    let own = ["worktree", "folder", "directory", "this branch", "my branch", "locally"].iter().any(|w| low.contains(w));
+    (named && !code && !path && !own).then(|| format!("{}\n{said}", set.place))
+}
+
+/// All a turn's end said, as far as it is kept.
+fn message_of(set: &QuestionSet) -> &str {
+    if set.message.is_empty() { &set.detail } else { &set.message }
+}
+
+/// What a turn's end asks and the sentence before it, which says of what
+/// ("The staging database is full. Shall I delete the old backups?"): what
+/// its card says for each session, when more than one asks in the same words.
+pub fn asks_line(set: &QuestionSet) -> String {
+    let Some(asked) = set.tabs.first().map(|t| t.question.trim()).filter(|q| set.kind == "text" && !q.is_empty()) else { return String::new() };
+    let words = |t: &str| t.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect::<Vec<_>>().join(" ");
+    let sentences = split_sentences(&plain_words(message_of(set)));
+    let (first, all) = (split_sentences(&plain_words(asked)).first().map(|s| words(s)).unwrap_or_default(), words(asked));
+    let before = sentences.iter().rposition(|s| words(s) == first).and_then(|i| i.checked_sub(1)).map(|i| sentences[i].as_str()).filter(|b| !all.contains(&words(b)));
+    before.map(|b| format!("{b} {asked}")).unwrap_or_else(|| asked.to_string())
+}
 
 /// What is said of a turn that waits on the user.
 pub fn wait_line(name: &str, request: &str) -> String {

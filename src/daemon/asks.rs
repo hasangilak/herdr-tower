@@ -32,6 +32,11 @@ type Notify = Box<dyn Fn(&str, &str) + Send + Sync>;
 type Note = Arc<dyn Fn(&str) + Send + Sync>;
 /// A session's screen as it is now (None: it couldn't be read).
 type Screen = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+/// How a session is now, and a reply typed into it.
+type StatusOf = Arc<dyn Fn(&str) -> SessionStatus + Send + Sync>;
+type Types = Arc<dyn Fn(&str, &str) -> Result<()> + Send + Sync>;
+/// The repo a session works in (empty: not known).
+type RepoOf = Arc<dyn Fn(&str) -> String + Send + Sync>;
 /// Writes a line in the history.
 type Record = Arc<dyn Fn(crate::history::Entry) + Send + Sync>;
 /// Whether what the user typed in a session (its name, their words) answers
@@ -309,6 +314,8 @@ struct SavedSet {
     created_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     space: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    place: String,
 }
 
 impl Saved {
@@ -383,6 +390,10 @@ pub struct Asks {
     decisions: Arc<std::sync::OnceLock<super::decisions::Decisions>>,
     /// A session's screen as it is now (`hc read`); tests give their own.
     screen: Screen,
+    /// A reply's way into its session, and the repo a session works in; tests give their own.
+    status_of: StatusOf,
+    types: Types,
+    repo_of: RepoOf,
     /// Writes a line in the history (tests keep what it would have been).
     record: Record,
     waits: Waits,
@@ -504,6 +515,9 @@ impl Asks {
             brain,
             decisions: Arc::default(),
             screen: Arc::new(|address: &str| hc::run(&["read", address, "--lines", "60"]).ok().filter(|o| o.code == 0).map(|o| o.stdout)),
+            status_of: Arc::new(|address: &str| hc::get(address).map(|t| hc::status_live(&t)).unwrap_or(SessionStatus::Gone)),
+            types: Arc::new(type_into),
+            repo_of: Arc::new(|address: &str| hc::get(address).and_then(|t| super::reviews::repo_of_terminal(&t)).map(|p| p.display().to_string()).unwrap_or_default()),
             record: Arc::new(|e: crate::history::Entry| {
                 // Tests never write the history.
                 if !cfg!(test) {
@@ -674,7 +688,7 @@ impl Asks {
         let saved = {
             let i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             Saved {
-                sets: i.sets.iter().map(|s| SavedSet { set: s.clone(), created_ms: s.created_ms, space: s.space.clone() }).collect(),
+                sets: i.sets.iter().map(|s| SavedSet { set: s.clone(), created_ms: s.created_ms, space: s.space.clone(), place: s.place.clone() }).collect(),
                 dismissed: i.dismissed.clone(),
                 replies: i.replies.clone(),
                 noted: i.noted.clone(),
@@ -728,6 +742,8 @@ impl Asks {
             let mut set = s.set;
             set.created_ms = s.created_ms;
             set.space = s.space;
+            // (An older tower didn't keep it: a card its sessions really share stays one.)
+            set.place = if s.place.is_empty() && set.kind == "text" { (self.repo_of)(&set.session) } else { s.place };
             set.state = card::SetState::from_wire(&set.status, set.decision.as_deref(), set.error.as_deref());
             card::sync(&mut set);
             let t = look(&set.session);
@@ -963,7 +979,7 @@ impl Asks {
                 self.inner.lock().unwrap_or_else(|e| e.into_inner()).went_on.remove(address);
             }
             if let Some(r) = self.due_reply(address, status, turn_of(t), hc::created_ms(t), crate::history::now_ms()) {
-                match type_into(address, &r.text) {
+                match (self.types)(address, &r.text) {
                     Ok(()) => eprintln!("[questions] {address}: the waiting reply to {} went in", r.set),
                     Err(e) => eprintln!("[questions] {address}: the waiting reply to {} didn't go in: {e:#}", r.set),
                 }
@@ -1386,6 +1402,10 @@ impl Asks {
     /// is the same dialog read again). A set being answered isn't replaced:
     /// the answer reads the screen again when its keys are in.
     fn upsert(&self, mut set: QuestionSet) -> QuestionSet {
+        // Where it asks: the same words in another repo are about another thing (`questions::shared_ask`).
+        if set.kind == "text" && set.place.is_empty() {
+            set.place = (self.repo_of)(&set.session);
+        }
         let (new, note, closed) = {
             let mut i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             // Dismissed while the session still shows it: it stays away.
@@ -2619,7 +2639,7 @@ impl Asks {
     /// `by_user`: the user's answer (not one the tower gave itself).
     fn reply(&self, set: &QuestionSet, answers: &[Answer], by_user: bool) -> Result<QuestionSet> {
         let text = questions::compose_reply(set, answers)?;
-        let status = hc::get(&set.session).map(|t| hc::status_live(&t)).unwrap_or(SessionStatus::Gone);
+        let status = (self.status_of)(&set.session);
         let queued = !status.ready();
         if queued && (status.ended() || status == SessionStatus::Starting) {
             self.close_where(&set.session, |s| s.id == set.id, |_| CloseWhy::SessionGone, true);
@@ -2646,7 +2666,7 @@ impl Asks {
             };
             self.inner.lock().unwrap_or_else(|e| e.into_inner()).replies.insert(set.session.clone(), r);
         } else {
-            type_into(&set.session, &text)?;
+            (self.types)(&set.session, &text)?;
         }
         // Words of the user's own in it: their request in that session (what it works on now).
         // (The tower's own answer is nobody's request.)
@@ -4231,7 +4251,8 @@ mod tests {
     /// they are answered, dismissed, or gone.
     #[test]
     fn the_same_wait_from_three_sessions_is_one_decision_said_once() {
-        let (a, d, user) = deciding(|| crate::tell::Level::Decisions);
+        let (mut a, d, user) = deciding(|| crate::tell::Level::Decisions);
+        a.repo_of = Arc::new(|_: &str| "/w/shop".to_string());
         let said = || user.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let msg = "PR #1273 is ready. Still waiting on you: merging #1273 into dev.";
         let req = questions::waits_for_user(msg).unwrap();
@@ -4270,11 +4291,11 @@ mod tests {
         assert_eq!(d.list(None, true)["closed"][0]["state"], "dismissed");
     }
 
-    /// The same permission asked in two sessions: one decision with the
-    /// tower's pick, said once. While the tower tells everything, each is
-    /// said, as before; the decision is still one.
+    /// The same permission asked in two sessions: two decisions, each with the
+    /// tower's pick and each said. A dialog doesn't say what its session is
+    /// at, or where.
     #[test]
-    fn a_repeat_is_not_said_at_decisions_but_still_is_at_everything() {
+    fn a_permission_is_each_sessions_own_card() {
         let ask = |a: &Asks, n: u64, session: &str, name: &str| {
             let mut p = perm("approve Bash: git push origin main");
             (p.id, p.session, p.name) = (format!("q{n:012x}"), session.into(), name.into());
@@ -4282,7 +4303,7 @@ mod tests {
             let recs = json!([{"tab": 0, "options": [{"label": "Yes", "why": "the tests pass", "choice": 0}, {"label": "No", "why": "", "choice": 2}]}]);
             a.recommend(&p.id, &recs, Some("auto"), "routine", false).unwrap()
         };
-        for (level, alerts) in [(|| crate::tell::Level::Decisions, 1), (|| crate::tell::Level::Results, 1), (|| crate::tell::Level::Everything, 2)] as [(fn() -> crate::tell::Level, usize); 3] {
+        for (level, alerts) in [(|| crate::tell::Level::Decisions, 2), (|| crate::tell::Level::Results, 2), (|| crate::tell::Level::Everything, 2)] as [(fn() -> crate::tell::Level, usize); 3] {
             let (a, _, user) = deciding(level);
             ask(&a, 1, "tw-p1", "web");
             ask(&a, 2, "tw-p2", "api");
@@ -4290,9 +4311,9 @@ mod tests {
             assert_eq!(said.len(), alerts, "{said:?}");
             assert!(said[0].starts_with("tw-p1: web asks: Allow Bash: git push origin main") && said[0].ends_with("I'd say: Yes."), "{said:?}");
             let st = a.shared.get();
-            assert_eq!((st.decisions.len(), st.questions.len()), (1, 2));
+            assert_eq!((st.decisions.len(), st.questions.len()), (2, 2));
             let v = &st.decisions[0];
-            assert_eq!((v["kind"].as_str(), v["waiting"].as_u64(), v["pick"].as_str(), v["why"].as_str()), (Some("permission"), Some(2), Some("Yes"), Some("it pushes or merges to a shared branch")), "why: the rule that made it the user's");
+            assert_eq!((v["kind"].as_str(), v["waiting"].as_u64(), v["pick"].as_str(), v["why"].as_str()), (Some("permission"), Some(1), Some("Yes"), Some("it pushes or merges to a shared branch")), "why: the rule that made it the user's");
             assert_eq!(v["options"][0], json!({ "label": "Yes", "why": "the tests pass", "pick": true }));
         }
     }
@@ -5306,11 +5327,11 @@ mod tests {
         assert_eq!(a.list().len(), 1);
     }
 
-    /// Three sessions ask the same; the user answers one in its terminal: that
-    /// session leaves the decision (its line is in the record), the others
-    /// still wait on theirs, and the decision ends with the last of them.
+    /// Two sessions show the same prompt; the user answers one in its
+    /// terminal: that card is over (its line is in the record), the other
+    /// session still waits on its own.
     #[test]
-    fn one_session_answered_in_its_terminal_leaves_a_decision_others_still_wait_on() {
+    fn one_session_answered_in_its_terminal_leaves_the_others_card() {
         let (a, d, _user, record) = recording(None);
         let other = |session: &str| {
             let screen = questions::parse_screen(&fixture("claude-permission.txt")).unwrap();
@@ -5323,17 +5344,172 @@ mod tests {
             a.upsert(s.clone());
             escalate_perm(&a, s);
         }
-        let id = d.for_question(&one.id)[0].clone();
-        assert_eq!(d.get(&id).unwrap().sessions.len(), 2, "one decision");
+        let (first, id) = (d.for_question(&one.id)[0].clone(), d.for_question(&two.id)[0].clone());
+        assert_ne!(first, id, "each its card");
         a.seen("t37", &Value::Null, &SessionStatus::parse("idle"));
         let open = d.get(&id).unwrap();
-        assert!(open.closed_ms.is_none() && open.sessions.len() == 1 && open.sessions[0].address == "t38");
+        assert!(d.get(&first).unwrap().closed_ms.is_some() && open.closed_ms.is_none() && open.sessions.len() == 1 && open.sessions[0].address == "t38");
         assert_eq!(open_decisions(&a), 1);
         assert_eq!(lines(&record, 1)[0].text, "Allow Bash: touch /tmp/qfix-perm-test? -> Answered in its terminal", "nothing on the screen says what");
         a.seen("t38", &Value::Null, &SessionStatus::parse("working"));
         assert_eq!(d.get(&id).unwrap().state, crate::decisions::State::Answered);
         assert_eq!(open_decisions(&a), 0);
         assert_eq!(lines(&record, 2).len(), 2);
+    }
+
+    /// Asks that type nowhere: what would go into which session, all of them idle, in the repo `repo` says.
+    #[allow(clippy::type_complexity)]
+    fn typing(repo: fn(&str) -> &'static str) -> (Asks, super::super::decisions::Decisions, Arc<Mutex<Vec<String>>>, Arc<Mutex<Vec<(String, String)>>>) {
+        let (mut a, d, user) = deciding(|| crate::tell::Level::Decisions);
+        let typed = Arc::new(Mutex::new(vec![]));
+        let t = typed.clone();
+        a.types = Arc::new(move |to: &str, text: &str| {
+            t.lock().unwrap().push((to.to_string(), text.to_string()));
+            Ok(())
+        });
+        a.status_of = Arc::new(|_: &str| SessionStatus::Idle);
+        a.repo_of = Arc::new(move |s: &str| repo(s).to_string());
+        (a, d, user, typed)
+    }
+
+    /// `session`'s turn ends on `message`, and what it asks is the user's.
+    fn ends_on(a: &Asks, session: &str, message: &str) -> String {
+        if let Some(request) = questions::waits_for_user(message) {
+            return a.waiting_in(Some("Shop".into()), session, &format!("s-{session}"), None, message, &request, "", false, false).unwrap().id;
+        }
+        let mut set = questions::text_set(session, &format!("s-{session}"), message, "");
+        set.at_ms = crate::history::now_ms();
+        set.space = Some("Shop".into());
+        let id = a.upsert(set).id;
+        a.escalate(&id, "the user's to say");
+        id
+    }
+
+    /// The user's yes to card `id`, the way every screen sends it.
+    fn says_yes(a: &Asks, d: &super::super::decisions::Decisions, id: &str) -> serde_json::Value {
+        let carry = super::super::decisions::Carry {
+            asks: a,
+            send: &|_, _| bail!("nothing is queued for a question"),
+            agenda: &|_| unreachable!(),
+            reopen: &|_| unreachable!(),
+            accounts: &|_| unreachable!(),
+            plan: &|_, _, _| unreachable!(),
+        };
+        d.answer_with(id, &json!({ "other": "Yes, go ahead" }), true, &carry).unwrap()
+    }
+
+    fn cards(d: &super::super::decisions::Decisions) -> Vec<serde_json::Value> {
+        d.list(None, false)["decisions"].as_array().unwrap().clone()
+    }
+
+    /// 22 Dec: two sessions of a space ended on the same last question, one
+    /// about staging and one about production. They were one card, and the one
+    /// yes was typed into both.
+    #[test]
+    fn a_yes_goes_only_to_the_session_whose_question_was_answered() {
+        for (what, staging, production) in [
+            ("a delete", "The staging database is full. Shall I delete the old backups?", "The production database is full. Shall I delete the old backups?"),
+            ("a deploy", "The build for staging is green. Shall I roll it out now?", "The build for production is green. Shall I roll it out now?"),
+            ("a harmless one", "The price list has two columns. Shall I sort it by name?", "The order list has two columns. Shall I sort it by name?"),
+            ("a wait", "The test orders are in the archive. Please confirm that I delete them tonight.", "The paid orders are in the archive. Please confirm that I delete them tonight."),
+            ("two PRs", "PR #12 is green. Shall I merge it now?", "PR #14 is green. Shall I merge it now?"),
+            ("said two sentences before", "PR #12 empties the staging database. It has 40 GB. Shall I go ahead?", "PR #12 empties the production database. It has 40 GB. Shall I go ahead?"),
+        ] {
+            let (a, d, user, typed) = typing(|_| "/w/shop");
+            ends_on(&a, "tw-y1", staging);
+            ends_on(&a, "tw-y2", production);
+            let open = cards(&d);
+            assert_eq!(open.len(), 2, "{what}: {open:?}");
+            assert_eq!(user.lock().unwrap().len(), 2, "{what}: the user is told of both");
+            assert!(open.iter().all(|c| c["sessions"].as_array().unwrap().len() == 1));
+            // Side by side they don't look the same.
+            let shown = |c: &serde_json::Value| format!("{}\n{}", c["title"], c["detail"]);
+            assert_ne!(shown(&open[0]), shown(&open[1]), "{what}");
+            let second = open.iter().find(|c| c["sessions"][0]["address"] == "tw-y2").unwrap();
+            says_yes(&a, &d, second["id"].as_str().unwrap());
+            assert_eq!(*typed.lock().unwrap(), [("tw-y2".to_string(), "Yes, go ahead".to_string())], "{what}: into that session only");
+            let left = open.iter().find(|c| c["sessions"][0]["address"] == "tw-y1").unwrap();
+            assert_eq!(d.get(left["id"].as_str().unwrap()).unwrap().state, crate::decisions::State::Open, "{what}: the other still waits for its own");
+        }
+    }
+
+    #[test]
+    fn two_cards_with_the_same_last_question_say_what_each_is_about() {
+        let (a, d, ..) = typing(|_| "/w/shop");
+        ends_on(&a, "tw-t1", "The staging database is full. Shall I delete the old backups?");
+        assert_eq!(cards(&d)[0]["title"], "Shall I delete the old backups?", "alone it is only its question");
+        ends_on(&a, "tw-t2", "The production database is full. Shall I delete the old backups?");
+        let mut titles: Vec<String> = cards(&d).iter().map(|c| c["title"].as_str().unwrap().to_string()).collect();
+        titles.sort();
+        assert_eq!(titles, ["The production database is full. Shall I delete the old backups?", "The staging database is full. Shall I delete the old backups?"]);
+    }
+
+    /// The other way round: they really ask the same, so it is one card, said once, and one yes for all.
+    #[test]
+    fn three_sessions_that_ask_the_same_stay_one_card_and_one_yes_answers_them_all() {
+        for message in ["PR #12 adds the price list. Its checks are green. Shall I merge it into dev?", "PR #12 adds the price list. Still waiting on you: signing in once for #12's check."] {
+            // The fourth works in another repo: its #12 is another PR.
+            let (a, d, user, typed) = typing(|s| if s == "tw-s4" { "/w/menu" } else { "/w/shop" });
+            for s in ["tw-s1", "tw-s2", "tw-s3"] {
+                ends_on(&a, s, message);
+            }
+            let open = cards(&d);
+            assert_eq!((open.len(), open[0]["waiting"].as_u64(), user.lock().unwrap().len()), (1, Some(3), 1), "{open:?}");
+            // It says for each of them what it asks.
+            for w in open[0]["sessions"].as_array().unwrap() {
+                let asks = w["asks"].as_str().unwrap();
+                assert!(message.contains(asks) && asks.contains(if message.contains('?') { "Its checks are green. Shall I merge it into dev?" } else { "signing in once for #12's check" }), "{asks}");
+            }
+            ends_on(&a, "tw-s4", message);
+            assert_eq!(cards(&d).len(), 2, "the same words in another repo are its own card");
+            says_yes(&a, &d, open[0]["id"].as_str().unwrap());
+            let mut to: Vec<String> = typed.lock().unwrap().iter().map(|(s, _)| s.clone()).collect();
+            to.sort();
+            assert_eq!(to, ["tw-s1", "tw-s2", "tw-s3"]);
+        }
+    }
+
+    /// Its words changed after the card was drawn: looked at again as the answer goes out.
+    #[test]
+    fn a_shared_yes_stays_out_of_a_session_whose_repo_or_words_are_others_by_then() {
+        let (a, d, _, typed) = typing(|_| "/w/shop");
+        let message = "PR #12 adds the price list. Shall I merge it into dev?";
+        ends_on(&a, "tw-r1", message);
+        let second = ends_on(&a, "tw-r2", message);
+        let card = cards(&d)[0]["id"].as_str().unwrap().to_string();
+        a.inner.lock().unwrap().sets.iter_mut().find(|s| s.id == second).unwrap().detail = "PR #14 drops the price list. Shall I merge it into dev?".into();
+        let v = says_yes(&a, &d, &card);
+        assert_eq!(typed.lock().unwrap().iter().map(|(s, _)| s.as_str()).collect::<Vec<_>>(), ["tw-r1"]);
+        assert!(v["errors"][0].as_str().unwrap().starts_with("tw-r2: it may ask about something else"), "{v}");
+    }
+
+    /// The repo is kept over a restart, and read again for the cards of a
+    /// tower that didn't keep it: the card stays shared, and nobody is told again.
+    #[test]
+    fn a_shared_card_is_still_shared_after_a_restart() {
+        let dir = tmp("shared-restart");
+        let path = dir.0.join("questions.json");
+        let repo: RepoOf = Arc::new(|_: &str| "/w/shop".to_string());
+        let mut a = stored(&path).0;
+        a.repo_of = repo.clone();
+        let message = "PR #12 adds the price list. Shall I merge it into dev?";
+        for s in ["tw-k1", "tw-k2"] {
+            ends_on(&a, s, message);
+        }
+        let kept = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(kept.matches("\"place\": \"/w/shop\"").count(), 2, "{kept}");
+        for (older, repo) in [(false, Arc::new(|_: &str| String::new()) as RepoOf), (true, repo)] {
+            let mut saved = Saved::load(&path);
+            if older {
+                saved.sets.iter_mut().for_each(|s| s.place.clear());
+            }
+            let (mut b, d, user) = deciding(|| crate::tell::Level::Decisions);
+            b.repo_of = repo;
+            b.restore_from(saved, &mut |_| Terminal::Live { created_ms: None, status: SessionStatus::Idle }, &|_| true, crate::history::now_ms());
+            b.publish();
+            let open = cards(&d);
+            assert_eq!((open.len(), open[0]["waiting"].as_u64(), user.lock().unwrap().len()), (1, Some(2), 0), "an older tower's: {older}, {open:?}");
+        }
     }
 
     fn text_q(session: &str, name: &str) -> QuestionSet {
@@ -5386,15 +5562,15 @@ mod tests {
         assert!(a.relayed("tw-rl2", "is the import done?", q2.at_ms + 1000, "For your information: the import ran.").is_empty());
         assert!(a.get(&q2.id).is_some() && open_decisions(&a) == 1, "still waits for the user");
 
-        // Another session asks the same (one card, two waiting): the answer passed on to
-        // one leaves the card to the other, who still waits.
+        // Another session asks in the same words, of a change of its own: the answer passed on to
+        // one leaves the other's card, who still waits.
         let q3 = a.asked_after(text_q("tw-rl3", "docs"), false);
         a.escalate(&q3.id, "the user decides");
-        let shared = d.for_question(&q3.id)[0].clone();
-        assert_eq!(d.for_question(&q2.id), vec![shared.clone()], "the same question: one card");
+        let theirs = d.for_question(&q2.id)[0].clone();
+        assert_ne!(d.for_question(&q3.id), vec![theirs.clone()], "each its card");
         assert_eq!(a.relayed("tw-rl3", "go ahead", q3.at_ms + 1000, "go ahead with it"), vec![q3.id.clone()]);
         assert!(a.get(&q3.id).is_none() && a.get(&q2.id).is_some());
-        let card = d.get(&shared).unwrap();
+        let card = d.get(&theirs).unwrap();
         assert!(card.closed_ms.is_none() && card.sessions.iter().all(|w| w.address == "tw-rl2"), "the other session still waits on it");
 
         // The user spoke before the session asked: whatever the brain sends, it isn't their answer to it.

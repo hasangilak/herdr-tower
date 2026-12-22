@@ -92,11 +92,14 @@ pub struct SessionRef {
     pub waiting: bool,
     /// Its own question set, for a decision that stands for question sets.
     pub question_id: Option<String>,
+    /// What it asks, when more than one session is on the card.
+    #[serde(deserialize_with = "or_default")]
+    pub asks: String,
 }
 
 impl Default for SessionRef {
     fn default() -> Self {
-        Self { address: String::new(), name: String::new(), waiting: yes(), question_id: None }
+        Self { address: String::new(), name: String::new(), waiting: yes(), question_id: None, asks: String::new() }
     }
 }
 

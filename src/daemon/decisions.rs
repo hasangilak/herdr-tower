@@ -1407,7 +1407,7 @@ mod tests {
 
     fn raise(space: &str, session: &str, text: &str) -> Raise {
         Raise {
-            detail: String::new(),
+            detail: "What it is about, in the tower's words.".into(),
             space: Some(space.into()),
             who: Some(Who::new(session, &format!("s-{session}"))),
             why: "design".into(),
@@ -1440,7 +1440,7 @@ mod tests {
         r.options = vec![crate::decisions::Opt { label: "I will label them".into(), pick: true, ..Default::default() }, crate::decisions::Opt { label: "Later".into(), ..Default::default() }];
         let (card, ..) = d.raise(r);
         let (other, ..) = d.raise(raise("search-llm", "t12t", "Ship the ranker to 10% first?"));
-        assert_eq!(card_text(&d.get(&card.id).unwrap()), "Check 4 fresh search labels (group F) on the labelling page\nAnswers: I will label them / Later");
+        assert_eq!(card_text(&d.get(&card.id).unwrap()), "Check 4 fresh search labels (group F) on the labelling page\nWhat it is about, in the tower's words.\nAnswers: I will label them / Later");
         // Words about something else: it stays.
         let asked = std::sync::Mutex::new(vec![]);
         let judge = |c: &Decision, w: &str| -> anyhow::Result<bool> {
