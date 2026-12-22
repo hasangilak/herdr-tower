@@ -16,7 +16,7 @@
 //! | queued, running, blocked, stalled | the session works on it | running |
 //! | any open | the session asks something (dialog, or a turn that ends asking) | blocked |
 //! | any open | its turn ends with a message | done-claimed |
-//! | done-claimed (or any open, by hand) | the message matches what was asked, or `tower agenda verify`, `tower job done` | verified |
+//! | done-claimed (or any open, by hand) | the message its own turn ended with (not the turn before it) matches what was asked, or `tower agenda verify`, `tower job done` | verified |
 //! | any but verified, abandoned | it says it couldn't, its turn failed, `tower agenda fail`, `tower job failed` | failed |
 //! | any open | parked, expired, the session exited, vanished, errored, never took it, no progress | stalled |
 //! | any | `tower agenda requeue`, a re-prompt, a follow-up for a session that waits | queued |
@@ -321,6 +321,14 @@ impl Task {
     }
 }
 
+/// Whether the user typed `t` themselves, in its session's own terminal, in
+/// an agenda of `origin`: they were there to see its turn end. What the
+/// tower handed out for such a request (it has a queue id) went to sessions
+/// nobody was looking at.
+fn typed_there(origin: &str, t: &Task) -> bool {
+    origin == TERMINAL && t.queue_ids.is_empty()
+}
+
 fn is_zero_ms(n: &u64) -> bool {
     *n == 0
 }
@@ -598,6 +606,10 @@ impl Agenda {
         self.origin == "user" || self.origin == TERMINAL
     }
 }
+
+/// How much earlier than a task went in its own turn may have begun, by the
+/// clocks of the two that say so (the turn's hook, and the tower as it typed).
+const TURN_SLACK_MS: u64 = 1_000;
 
 /// The origin of the user's own work typed in a session's terminal (see `Ledger::typed`).
 pub const TERMINAL: &str = "terminal";
@@ -1010,10 +1022,8 @@ impl Ledger {
     /// whose turn just ended. None: nothing was asked of it lately (what
     /// the user typed in its terminal is their own conversation there).
     pub fn at_work_on(&self, session: &str, now: u64, within: u64) -> Option<&Task> {
-        self.agendas
-            .iter()
-            .filter(|a| a.origin != TERMINAL)
-            .flat_map(|a| a.tasks.iter())
+        self.handed()
+            .map(|(_, t)| t)
             .filter(|t| !session.is_empty() && t.session == session)
             .filter(|t| matches!(t.state, TaskState::Queued | TaskState::Running | TaskState::Blocked) || now.saturating_sub(t.since_ms) < within)
             .max_by_key(|t| (t.delivered_ms, t.created_at_ms))
@@ -1027,7 +1037,7 @@ impl Ledger {
     /// user's to decide, once.
     pub fn failures(&self, retry: bool, now: u64) -> Vec<FailedTask> {
         let mut out = vec![];
-        for t in self.agendas.iter().filter(|a| a.live() && a.origin != TERMINAL).flat_map(|a| a.tasks.iter()).filter(|t| t.state == TaskState::Failed) {
+        for t in self.handed().filter(|(a, t)| a.live() && t.state == TaskState::Failed).map(|(_, t)| t) {
             if t.retries == 0 {
                 if retry && !t.session.is_empty() && now.saturating_sub(t.since_ms) <= AUTO_RETRY_MS {
                     out.push(FailedTask::Retry {
@@ -1160,12 +1170,16 @@ impl Ledger {
     /// a session's terminal (origin `terminal`) is theirs, and what the
     /// tower sends that session is never more of it.
     fn unfinished_handed(&self, session: &str) -> Option<&Task> {
-        self.agendas
-            .iter()
-            .filter(|a| a.live() && a.origin != TERMINAL)
-            .flat_map(|a| a.tasks.iter())
-            .filter(|t| !session.is_empty() && t.session == session && !t.state.settled())
+        self.handed()
+            .filter(|(a, t)| a.live() && !session.is_empty() && t.session == session && !t.state.settled())
+            .map(|(_, t)| t)
             .max_by_key(|t| (t.delivered_ms, t.created_at_ms))
+    }
+
+    /// Every task the tower handed out, wherever it is listed: all but what
+    /// the user typed (`typed_there`).
+    fn handed(&self) -> impl Iterator<Item = (&Agenda, &Task)> {
+        self.agendas.iter().flat_map(|a| a.tasks.iter().map(move |t| (a, t))).filter(|(a, t)| !typed_there(&a.origin, t))
     }
 
     /// The user typed `words` into `session`'s own terminal (its prompt hook
@@ -1181,8 +1195,8 @@ impl Ledger {
         let open = self
             .agendas
             .iter()
-            .filter(|a| a.live() && a.origin == TERMINAL)
-            .flat_map(|a| a.tasks.iter())
+            .filter(|a| a.live())
+            .flat_map(|a| a.tasks.iter().filter(|k| typed_there(&a.origin, k)))
             .filter(|k| k.session == t.session && !k.state.settled() && !matches!((k.created_ms, t.created_ms), (Some(a), Some(b)) if a != b))
             .max_by_key(|k| k.created_at_ms)
             .map(|k| k.id.clone());
@@ -1542,9 +1556,9 @@ impl Ledger {
     pub fn step(&mut self, facts: &BTreeMap<String, Facts>, now: u64) -> Vec<Action> {
         let mut actions = vec![];
         for a in self.agendas.iter_mut().filter(|a| a.live()) {
-            let typed = a.origin == TERMINAL;
             for t in a.tasks.iter_mut().filter(|t| t.state.open()) {
                 let Some(f) = facts.get(&t.id) else { continue };
+                let typed = typed_there(&a.origin, t);
                 notice_progress(t, f, now);
                 for act in assess(t, f, now) {
                     match act {
@@ -1576,11 +1590,9 @@ impl Ledger {
     pub fn news(&mut self, now: u64) -> Vec<Note> {
         let mut out = vec![];
         for a in self.agendas.iter_mut() {
-            // The user's own work in a terminal: the brain hears nothing of it.
-            if a.origin == TERMINAL {
-                a.told_done |= a.state == AgendaState::Done;
-                continue;
-            }
+            // The user's own work in a terminal: the brain hears nothing of it, nor that all of
+            // such a request is done. (Of what was handed out for it, it hears what went wrong.)
+            a.told_done |= a.origin == TERMINAL && a.state == AgendaState::Done;
             if a.state == AgendaState::Done && !a.told_done {
                 a.told_done = true;
                 if a.tasks.len() >= 2 {
@@ -1605,7 +1617,7 @@ impl Ledger {
             }
             // Each to its own task's space: a note per space (per session, for a task with none known).
             let mut groups: Vec<NoteGroup> = vec![];
-            for t in a.tasks.iter_mut().filter(|t| t.state.trouble()) {
+            for t in a.tasks.iter_mut().filter(|t| t.state.trouble() && !typed_there(&a.origin, t)) {
                 let key = format!("{}:{}", t.state.word(), if t.state == TaskState::Blocked { &t.question } else { &t.why });
                 let grace = match t.state {
                     TaskState::Blocked => GRACE_BLOCKED_MS,
@@ -1639,7 +1651,7 @@ impl Ledger {
                 continue;
             }
             // Told already and still unfinished: a reminder now and then (to each task's own space).
-            let stuck: Vec<&Task> = a.tasks.iter().filter(|t| t.state.trouble() && !t.told.is_empty()).collect();
+            let stuck: Vec<&Task> = a.tasks.iter().filter(|t| t.state.trouble() && !t.told.is_empty() && !typed_there(&a.origin, t)).collect();
             let last = a.reminded_ms.max(stuck.iter().map(|t| t.told_ms).max().unwrap_or(0));
             if !stuck.is_empty() && a.reminded < MAX_REMINDERS && now.saturating_sub(last) >= REMIND_MS {
                 let mut groups: Vec<NoteGroup> = vec![];
@@ -2141,8 +2153,11 @@ fn assess(t: &Task, f: &Facts, now: u64) -> Vec<Assessed> {
     let from = if fresh { since.saturating_sub(60_000) } else { since };
     let until = next_ms.unwrap_or(u64::MAX);
     let hook = f.hook.as_ref();
-    let claim = hook.filter(|h| !h.said.trim().is_empty() && h.said_ms >= from && h.said_ms < until).map(|h| h.said.clone());
-    let failed_turn = hook.filter(|h| h.event == "stop-failed" && h.event_ms >= from && h.event_ms < until);
+    // What a turn ends with is about that turn: one under way before this went in says nothing
+    // about it. (When it began isn't known: its hook was missed. Then its words count.)
+    let own = hook.filter(|h| fresh || h.prompt_ms == 0 || h.prompt_ms + TURN_SLACK_MS >= since);
+    let claim = own.filter(|h| !h.said.trim().is_empty() && h.said_ms >= from && h.said_ms < until).map(|h| h.said.clone());
+    let failed_turn = own.filter(|h| h.event == "stop-failed" && h.event_ms >= from && h.event_ms < until);
     let taken = taken_q || hook.is_some_and(|h| h.prompt_ms >= from || h.said_ms >= from);
     let replaced = matches!(&f.live, Some(Live::Here { created_ms: Some(c), .. }) if t.created_ms.is_some_and(|was| was != *c));
     // Its turn ended with a message: what that says decides.
@@ -3636,7 +3651,7 @@ mod tests {
         let mut l = Ledger::default();
         let t = Typed { session: "t1".into(), name: "harbour tower".into(), created_ms: Some(1), space: Some("Harbour".into()), words: "get the boat list and the tide table in order".into(), at_ms: now };
         let mine = l.typed(&t, now);
-        let mut hand = |l: &mut Ledger, id: u64, to: &str, text: &str| {
+        let hand = |l: &mut Ledger, id: u64, to: &str, text: &str| {
             let tag = Tag { agenda: Some(mine.agenda.clone()), space: Some("Harbour".into()), ..Default::default() };
             let r = l.register(&Reg { queue_id: id, session: to.into(), name: to.into(), text: text.into(), tag, session_space: None }, &Heard::default(), now + 1_000).unwrap();
             assert_eq!(r.agenda, mine.agenda);
@@ -3660,6 +3675,9 @@ mod tests {
         assert_eq!(l.agenda(&mine.agenda).unwrap().state, AgendaState::Open);
         // The one that failed is sent once more by the tower itself.
         assert!(matches!(&l.failures(true, at + 1_000)[..], [FailedTask::Retry { task, .. }] if *task == tides), "{:?}", l.failures(true, at + 1_000));
+        // What the user types in such a session is a request of its own, not more of what was handed out.
+        let theirs = l.typed(&Typed { session: "t2".into(), name: "t2".into(), created_ms: Some(1), space: None, words: "what does the winch cost".into(), at_ms: at }, at);
+        assert_eq!((theirs.how, theirs.agenda == mine.agenda), ("new", false));
         // Both sessions are at work for the tower, the user's own terminal isn't.
         assert!(l.at_work_on("t2", at, 600_000).is_some() && l.at_work_on("t1", at, 600_000).is_none());
         // More for a session whose task waits is that task again.
@@ -3668,7 +3686,8 @@ mod tests {
         let notes = l.news(at + GRACE_CLAIM_MS + 1_000);
         let all: String = notes.iter().map(|n| n.msg.clone()).collect();
         assert!(all.contains(&format!("{boats} ")) && all.contains(&format!("{tides} ")) && !all.contains(&format!("{} \"", mine.task)), "{all}");
-        assert!(notes.iter().all(|n| n.space.as_deref() == Some("Harbour")), "{notes:?}");
+        // (In the space their sessions are in: `here` puts them there.)
+        assert!(notes.len() == 1 && notes[0].space.as_deref() == Some("B2C"), "{notes:?}");
         assert!(l.news(at + GRACE_CLAIM_MS + 2_000).is_empty(), "once");
         // All settled: the user was there for their own part; no note says it is all done.
         for id in [&boats, &tides] {

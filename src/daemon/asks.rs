@@ -86,6 +86,9 @@ struct Reply {
     /// Its card, to put back when it is taken back (`Asks::take_back`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     card: Option<Box<SavedSet>>,
+    /// The user's own words in it: their request in that session once it is in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    request: Option<String>,
 }
 
 /// An answer that was still on its way, taken back.
@@ -247,6 +250,7 @@ impl Reply {
             asked: set.title.clone(),
             own: !by_user,
             card: Some(Box::new(SavedSet::of(set))),
+            request: None,
         }
     }
 
@@ -1217,6 +1221,10 @@ impl Asks {
                     Ok(()) => {
                         eprintln!("[questions] {address}: the waiting reply to {} went in", r.set);
                         self.inner.lock().unwrap_or_else(|e| e.into_inner()).replied(&r.set);
+                        // The session works on it from now on.
+                        if let Some(words) = &r.request {
+                            (self.requested)(address, words);
+                        }
                     }
                     Err(e) => {
                         eprintln!("[questions] {address}: typing it failed: {e:#}");
@@ -3041,17 +3049,19 @@ impl Asks {
                 e => anyhow::Error::new(e).context(set.id.clone()),
             });
         }
+        // Words of the user's own in it: their request in that session (what it works on once they
+        // are in: until then its turn is about something else, and would tick them off as it ends).
+        // (The tower's own answer is nobody's request.)
+        let request = questions::users_words(answers).filter(|_| by_user);
         if queued {
-            let r = Reply::to(set, &text, t.as_ref(), &status, by_user, crate::history::now_ms());
+            let r = Reply { request, ..Reply::to(set, &text, t.as_ref(), &status, by_user, crate::history::now_ms()) };
             self.inner.lock().unwrap_or_else(|e| e.into_inner()).replies.insert(set.session.clone(), r);
         } else {
             (self.types)(&set.session, &text)?;
             self.inner.lock().unwrap_or_else(|e| e.into_inner()).replied(&set.id);
-        }
-        // Words of the user's own in it: their request in that session (what it works on now).
-        // (The tower's own answer is nobody's request.)
-        if by_user && let Some(words) = questions::users_words(answers) {
-            (self.requested)(&set.session, &words);
+            if let Some(words) = &request {
+                (self.requested)(&set.session, words);
+            }
         }
         // The user's answer: a card a brain raised about this session that it settles closes with
         // it, as when they type in its terminal: the session got the answer once, and nothing sends
@@ -5195,7 +5205,7 @@ pub(super) mod tests {
             for (addr, created) in [("t39", 1), ("t40", 1)] {
                 a.inner.lock().unwrap().replies.insert(
                     addr.into(),
-                    Reply { set: format!("q-{addr}"), text: "yes".into(), at_ms: now, turn: Some(3), last: SessionStatus::Working, created_ms: Some(created), name: format!("{addr} name"), asked: String::new(), own: false, card: None },
+                    Reply { set: format!("q-{addr}"), text: "yes".into(), at_ms: now, turn: Some(3), last: SessionStatus::Working, created_ms: Some(created), name: format!("{addr} name"), asked: String::new(), own: false, card: None, request: None },
                 );
             }
             // t41: open when the tower stopped, idle by its start (answered in the terminal meanwhile).
@@ -5506,7 +5516,7 @@ pub(super) mod tests {
 
     #[test]
     fn waiting_replies_expire() {
-        let r = Reply { set: "q1".into(), text: "yes".into(), at_ms: 1_000, turn: Some(4), last: SessionStatus::Working, created_ms: None, name: String::new(), asked: String::new(), own: false, card: None };
+        let r = Reply { set: "q1".into(), text: "yes".into(), at_ms: 1_000, turn: Some(4), last: SessionStatus::Working, created_ms: None, name: String::new(), asked: String::new(), own: false, card: None, request: None };
         assert_eq!(r.stale(2_000, Some(4), &SessionStatus::parse("working"), None), None, "still on the turn it waits for");
         assert_eq!(r.stale(2_000, Some(5), &SessionStatus::parse("idle"), None), None, "that turn ended: it goes in");
         assert!(r.stale(2_000, Some(5), &SessionStatus::parse("working"), None).is_some(), "stopped and started again on its own");
@@ -6605,7 +6615,7 @@ pub(super) mod tests {
     #[test]
     fn a_reply_the_tower_held_is_not_sent_once_the_user_answers_in_the_terminal() {
         let (a, _d, user, record) = recording(None);
-        let r = Reply { set: "q1".into(), text: "Yes, open the PR.".into(), at_ms: 1_000, turn: Some(4), last: SessionStatus::Blocked, created_ms: None, name: "web".into(), asked: String::new(), own: false, card: None };
+        let r = Reply { set: "q1".into(), text: "Yes, open the PR.".into(), at_ms: 1_000, turn: Some(4), last: SessionStatus::Blocked, created_ms: None, name: "web".into(), asked: String::new(), own: false, card: None, request: None };
         a.inner.lock().unwrap_or_else(|e| e.into_inner()).replies.insert("tw-r1".into(), r);
         assert!(a.typed_there("tw-r1", "no, wait", crate::history::now_ms()));
         assert!(a.inner.lock().unwrap_or_else(|e| e.into_inner()).replies.is_empty());
@@ -6621,7 +6631,7 @@ pub(super) mod tests {
     #[test]
     fn words_about_something_else_leave_the_held_reply_to_go() {
         let (a, _d, _user, record) = recording(None);
-        let r = Reply { set: "q1".into(), text: "Yes, open the release PR.".into(), at_ms: 1_000, turn: Some(4), last: SessionStatus::Blocked, created_ms: None, name: "shop".into(), asked: String::new(), own: false, card: None };
+        let r = Reply { set: "q1".into(), text: "Yes, open the release PR.".into(), at_ms: 1_000, turn: Some(4), last: SessionStatus::Blocked, created_ms: None, name: "shop".into(), asked: String::new(), own: false, card: None, request: None };
         a.inner.lock().unwrap_or_else(|e| e.into_inner()).replies.insert("tw-r2".into(), r);
         assert!(!a.typed_there("tw-r2", "https://claude.ai/artifact/X keep in mind to update this artifact", crate::history::now_ms()), "new work, not an answer");
         assert!(a.inner.lock().unwrap_or_else(|e| e.into_inner()).replies.contains_key("tw-r2"), "the card's answer still waits");
@@ -6629,14 +6639,14 @@ pub(super) mod tests {
         // A check that fails keeps it too.
         let (mut b, _d, _user, _record) = recording(None);
         b.covers = Arc::new(|_: &str, _: &str, _: &str| Err(anyhow::anyhow!("claude: timed out")));
-        let r = Reply { set: "q2".into(), text: "Yes, open the release PR.".into(), at_ms: 1_000, turn: Some(4), last: SessionStatus::Blocked, created_ms: None, name: "shop".into(), asked: String::new(), own: false, card: None };
+        let r = Reply { set: "q2".into(), text: "Yes, open the release PR.".into(), at_ms: 1_000, turn: Some(4), last: SessionStatus::Blocked, created_ms: None, name: "shop".into(), asked: String::new(), own: false, card: None, request: None };
         b.inner.lock().unwrap_or_else(|e| e.into_inner()).replies.insert("tw-r3".into(), r);
         assert!(!b.typed_there("tw-r3", "yes do it", crate::history::now_ms()));
         assert!(b.inner.lock().unwrap_or_else(|e| e.into_inner()).replies.contains_key("tw-r3"));
         // The very words of the reply need no model.
         let (mut c, _d, _user, _record) = recording(None);
         c.covers = Arc::new(|_: &str, _: &str, _: &str| Err(anyhow::anyhow!("not asked")));
-        let r = Reply { set: "q3".into(), text: "Yes, open the release PR.".into(), at_ms: 1_000, turn: Some(4), last: SessionStatus::Blocked, created_ms: None, name: "shop".into(), asked: String::new(), own: false, card: None };
+        let r = Reply { set: "q3".into(), text: "Yes, open the release PR.".into(), at_ms: 1_000, turn: Some(4), last: SessionStatus::Blocked, created_ms: None, name: "shop".into(), asked: String::new(), own: false, card: None, request: None };
         c.inner.lock().unwrap_or_else(|e| e.into_inner()).replies.insert("tw-r4".into(), r);
         assert!(c.typed_there("tw-r4", "yes, open the release PR.", crate::history::now_ms()));
         assert!(!c.inner.lock().unwrap_or_else(|e| e.into_inner()).replies.contains_key("tw-r4"));
