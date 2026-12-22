@@ -2463,7 +2463,9 @@ merged before, else none. Only a button's own words press it: anything more
 typed on it ("ok, later", "on Monday") goes to the main tower as the user's
 words, and the card stays. Dismissing the card is no yes; Settings and `tower
 automerge on|off` answer it too, and close it. Nobody is asked on a fresh
-install, nor when `auto_merge` is already set or an old off stands. A PR's
+install without a config.toml (merging is off there until `tower automerge
+on`), nor when `auto_merge` is already set or an old off stands. A config.toml
+that doesn't say it, as a new one, brings the card. A PR's
 session is asked how it validated it only while its answer could lead to a
 merge.
 
