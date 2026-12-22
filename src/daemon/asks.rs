@@ -3449,6 +3449,28 @@ mod tests {
         assert_eq!(user.lock().unwrap().len(), 2);
     }
 
+    /// Its session works on and nobody says whose prompt that was: it was
+    /// answered in its terminal, so the same asked again is a new question.
+    #[test]
+    fn a_turn_end_answered_in_its_terminal_and_asked_again_is_told_again() {
+        let ask = "Please sign in to the label printer.";
+        let (a, d, user, _) = recording(None);
+        let one = a.waiting("tw-there", "shop", None, ask, ask, "", false).unwrap();
+        let card = d.for_question(&one.id);
+        a.seen("tw-there", &Value::Null, &SessionStatus::parse("working"));
+        for _ in 0..100 {
+            if d.get(&card[0]).is_some_and(|c| !c.answer.is_empty()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_eq!(d.get(&card[0]).unwrap().answer, "in its terminal");
+        a.seen("tw-there", &Value::Null, &SessionStatus::parse("idle"));
+        let two = a.waiting("tw-there", "shop", None, ask, ask, "", false).unwrap();
+        assert_ne!(d.for_question(&two.id), card);
+        assert_eq!(user.lock().unwrap().len(), 2, "told");
+    }
+
     /// The record's lines, once its thread has written `n`.
     fn lines(l: &Arc<Mutex<Vec<crate::history::Entry>>>, n: usize) -> Vec<crate::history::Entry> {
         for _ in 0..300 {

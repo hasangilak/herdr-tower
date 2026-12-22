@@ -347,10 +347,10 @@ pub const ANSWERED_LATELY_MS: u64 = 30 * 60_000;
 /// key by the same session (or a merge card for the same PRs), is the same
 /// card again (its id), not a new one.
 pub const AGAIN_MS: u64 = 10 * 60_000;
-/// One the user answered this recently, asked again by the same session, is
-/// the same card again, told again. Not what a session stands at (a
-/// question, a prompt): that is a new card, or the phone, which goes by the
-/// id, would say nothing.
+/// One the user answered this recently, asked again by the same session
+/// (a dialog that came straight back), is the same card again, told again.
+/// Not a prompt the tower can't read: that is a new card, or the phone,
+/// which goes by the id, would say nothing.
 pub const AGAIN_ANSWERED_MS: u64 = 2 * 60_000;
 /// What a session's turn ended on that nobody answered (the session only
 /// went on: a note of the tower's, a job that ended), asked again by it this
@@ -1165,16 +1165,24 @@ fn telling_words(t: &str) -> std::collections::BTreeSet<String> {
         .collect()
 }
 
-/// `new` asks what `old` asked, so surely that nothing need be said of it:
+/// `new` says more than `old` did of what the user decides ("the page on
+/// staging", then "on production"), or turns it round (a "not"): never
+/// `old` again, however alike the words.
+fn weightier(old: &str, new: &str) -> bool {
+    let reason = |t: &str| crate::questions::reason_of(t, None);
+    let (x, y) = (telling_words(old), telling_words(new));
+    let more = y.difference(&x);
+    more.clone().any(|w| reason(w).is_some() || ["not", "don't", "never", "without", "instead", "stop", "cancel"].contains(&w.as_str())) || (reason(new).is_some() && reason(new) != reason(old))
+}
+
+/// `new` asks what `old` asked, so surely that it takes its place unsaid:
 /// like words, the one's all in the other (a word in another's place is
 /// another thing: the spring sale, the summer sale), no number `old` didn't
-/// have, and no word more that makes it the user's (`questions::reason_of`:
-/// "deploy the page", then "to production"). In doubt it isn't.
+/// have, and nothing `weightier`. In doubt it isn't.
 fn same_again(old: &str, new: &str) -> bool {
     let numbers = |t: &str| -> Vec<String> { t.split(|c: char| !c.is_ascii_digit()).filter(|n| !n.is_empty()).map(String::from).collect() };
     let (x, y, had) = (telling_words(old), telling_words(new), numbers(old));
-    let more: Vec<&str> = y.difference(&x).map(String::as_str).collect();
-    like_words(old, new) && (x.is_subset(&y) || y.is_subset(&x)) && numbers(new).iter().all(|n| had.contains(n)) && more.iter().all(|w| crate::questions::reason_of(w, None).is_none())
+    like_words(old, new) && (x.is_subset(&y) || y.is_subset(&x)) && numbers(new).iter().all(|n| had.contains(n)) && !weightier(old, new)
 }
 
 /// Two lines that ask the same thing in other words: most of their words
@@ -1563,8 +1571,8 @@ impl Book {
 
     fn add(&mut self, mut d: Decision, now: u64) -> String {
         // Closed minutes ago and asked again under its key (a merge card that
-        // stopped, or came back after its answer): the same card, which says
-        // so, not a new one beside the old.
+        // stopped, a dialog that came back after its answer): the same card,
+        // which says so, not a new one beside the old.
         if !d.key.is_empty()
             && let Some(i) = self.closed.iter().rposition(|c| {
                 let ago = c.closed_ms.map(|t| now.saturating_sub(t)).unwrap_or(u64::MAX);
@@ -1575,8 +1583,8 @@ impl Book {
                     && !self.open.iter().any(|o| o.id == c.id)
                     && match c.state {
                         State::Stopped => ago < AGAIN_MS && (c.kind == Kind::Merge || same_who),
-                        // (Not what a session stands at: it is said again, so under an id the phone has not seen.)
-                        State::Answered => ago < AGAIN_ANSWERED_MS && same_who && !c.kind.asks() && c.kind != Kind::Blocked,
+                        // (Not a prompt the tower can't read: it may be another one, and is said, so under an id the phone has not seen.)
+                        State::Answered => ago < AGAIN_ANSWERED_MS && same_who && c.kind != Kind::Blocked,
                         _ => false,
                     }
             })
@@ -1628,7 +1636,7 @@ impl Book {
                 && c.space == a.space
                 && c.closed_ms.is_some_and(|t| now.saturating_sub(t) < AGAIN_UNANSWERED_MS)
                 && c.is_of(&a.who.address)
-                && (c.key == a.key || same_again(&c.title, &a.title))
+                && (c.key == a.key || (like_words(&c.title, &a.title) && !weightier(&c.title, &a.title)))
                 && !self.open.iter().any(|o| o.id == c.id)
         })
     }
@@ -3522,12 +3530,17 @@ mod tests {
         ] {
             assert!(like_words(old, new) && !same_again(old, new), "{new}");
         }
+        // Of a card that is over, like words are enough, but never for more than it asked.
+        assert!(!weightier(list, "Waiting for you: the price list for the spring sale, please confirm it."));
+        for new in ["Shall I put the new menu page on production?", "Shall I not put the new menu page on staging?"] {
+            assert!(weightier("Shall I put the new menu page on staging?", new), "{new}");
+        }
     }
 
-    /// A prompt that was over and is there again is said on the Mac: under an
-    /// id the phone has not seen, or the phone stays silent.
+    /// A second prompt the tower can't read is said on the Mac: under an id
+    /// the phone has not seen, or the phone stays silent.
     #[test]
-    fn a_prompt_that_was_over_comes_back_as_a_card_the_phone_notifies() {
+    fn a_second_prompt_the_tower_cant_read_is_a_card_the_phone_notifies() {
         // One the tower can't read, then another in the same session.
         let mut b = Book::default();
         let one = b.blocked(Some("Shop".into()), Who::new("t1", "web"), "Asks to use the label printer", MIN);
@@ -3535,14 +3548,14 @@ mod tests {
         assert_eq!(b.sync_blocked("t1", false, MIN + 10_000).closed.len(), 1);
         let two = b.blocked(Some("Shop".into()), Who::new("t1", "web"), "Asks to use the stamp machine", MIN + 20_000);
         assert!(two.fresh && two.id != one.id && !b.find(&two.id).unwrap().told);
-        // One settled while it was still on the screen (its pull request was merged).
+        // A wait that went into its merge card, and the turn ends on it again: the phone isn't rung for it each time.
         let mut set = waits("t2", "shop api", "Shop", "Shall I merge the price list?");
         set.id = "q1".into();
         let id = b.sync_questions(&asked_all(std::slice::from_ref(&set)), &|_| State::Answered, 2 * MIN).fresh[0].clone();
         b.claim_told(&id);
-        assert!(b.answered(&id, "merged", 2 * MIN + 1).is_some());
+        assert!(b.answered(&id, "in the merge card d7", 2 * MIN + 1).is_some());
         let again = b.sync_questions(&asked_all(std::slice::from_ref(&set)), &|_| State::Answered, 2 * MIN + 5_000).fresh;
-        assert!(again.len() == 1 && again[0] != id && !b.find(&again[0]).unwrap().told);
+        assert_eq!(again, [id]);
     }
 
     /// 13 Nov: the brain raised "build the search layer?" for t12v, then
