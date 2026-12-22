@@ -1279,6 +1279,8 @@ impl Panel {
 
     /// The user's answers that wait for their session's turn to end: a line
     /// each with Undo, for as long as they wait. `space`: that one's only.
+    /// (Below the queue: they come and go by themselves, and above it that
+    /// would move the cards under a tap.)
     pub(super) fn answers_waiting(&mut self, space: Option<&str>, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let t = self.tower.read(cx);
         let leaving = t.deck.leaving_ids();
