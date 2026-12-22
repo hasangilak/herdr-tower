@@ -568,6 +568,9 @@ impl Panel {
         if let Some(why) = self.tower.read(cx).deck.trouble(&d.id) {
             let id = format!("trouble-{}", d.id);
             body.push(div().debug_selector(move || id).child(cstat(sentence(why), true)).into_any_element());
+        } else if let Some(word) = self.tower.read(cx).deck.word(&d.id) {
+            let id = format!("word-{}", d.id);
+            body.push(div().debug_selector(move || id).child(cstat(word.to_string(), false)).into_any_element());
         }
         if !answers.is_empty() {
             body.push(self.answers_el(d, &answers, cx));
@@ -925,7 +928,8 @@ impl Panel {
     #[cfg(test)]
     pub(super) fn drawn_card(&mut self, cx: &mut Context<Self>) -> Option<Decision> {
         let id = self.shown_open.clone()?;
-        self.decisions(cx).into_iter().find(|d| d.id == id)
+        let live = self.decisions(cx).into_iter().find(|d| d.id == id)?;
+        Some(self.as_held(&live, cx).map_or(live, |(d, _)| d))
     }
 
     /// `offer_face` of `d` as it is now.

@@ -481,8 +481,17 @@ What the tower counts by (`q14`, `s5 p2`, `c2`) is left out of a headline
   the tower's own answers) wait behind "New details" in its first line. When
   what it says isn't so any more (another text, another pick, something new
   to mind) that word is "This changed", and a press then sends nothing and
-  shows what is. With nobody at the window for a minute everything shows at
-  once (`orb/panel/held.rs`, `stay.rs`).
+  shows what is. Its question and its answers stay too: a number or a place
+  never comes to mean another answer than the one that was read there, by its
+  label and by the words behind it. A card that is gone for a moment and back
+  is the same one. With nobody at the window for a minute everything shows at
+  once; for whoever sat there reading, the first press on other answers, or on
+  another card, only shows them (`orb/panel/held.rs`, `over.rs`, `stay.rs`).
+- **A merge card merges what it showed.** A PR that becomes ready while the
+  card is open is named in its first line ("#58 came since"); the button is
+  about the others until that word is clicked. Another commit, or another
+  branch to merge into, is "This changed". What the tower leaves out of a
+  merge because GitHub knows better stands on the card that is left.
 - **The next card waits.** After your own answer the next card stands there at
   once, and the line over it says what you did. Its answers are paler until
   they take a press: once they have stood still for 0.7 s, for a click and a

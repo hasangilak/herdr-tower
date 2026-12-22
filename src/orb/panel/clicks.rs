@@ -140,10 +140,15 @@ impl Win<'_> {
     /// Number key 1, with nothing in the message field: with words in it a
     /// number is typed, not an answer.
     pub(super) fn key_1(&mut self) {
+        self.number(1);
+    }
+
+    /// Number key `n`, with nothing typed in the field at the bottom.
+    pub(super) fn number(&mut self, n: usize) {
         let text = self.panel.read_with(self.cx, |p, _| p.text.clone());
         self.cx.update(|window, cx| text.update(cx, |t, cx| t.set_value("", window, cx)));
         self.draw();
-        self.cx.simulate_keystrokes("1");
+        self.cx.simulate_keystrokes(&n.to_string());
         self.draw();
     }
 
@@ -184,6 +189,28 @@ impl Win<'_> {
             cx.notify();
         });
         self.draw();
+    }
+
+    /// The PRs that the first button of the open merge card merges (as before: once it is confirmed), by number.
+    pub(super) fn about(&mut self) -> Vec<u64> {
+        use super::prchip::MergeAct::*;
+        let before = self.look == Choice::Before;
+        let keys = self.panel.update(self.cx, |p, cx| {
+            let Some(d) = p.drawn_card(cx).filter(|d| d.kind == crate::orb::model::Kind::Merge) else { return vec![] };
+            let act = if before {
+                p.merge_acts(&d, cx).into_iter().next().map(|a| a.2)
+            } else {
+                p.card_answers(&d, cx).into_iter().next().and_then(|a| if let super::card::Press::Merge(act) = a.press { Some(act) } else { None })
+            };
+            match act {
+                Some(GoAll(keys)) => keys,
+                // (It asks about all of them next.)
+                Some(Start(_)) => p.merge_lines(&d, cx).into_iter().filter(|l| l.clean()).map(|l| l.key).collect(),
+                Some(Ask(k) | Go(k, _)) => vec![k],
+                _ => vec![],
+            }
+        });
+        keys.iter().filter_map(|k| k.rsplit('#').next()?.parse().ok()).collect()
     }
 
     /// A merge was sent off: in the new card on its way (Undo takes it back),

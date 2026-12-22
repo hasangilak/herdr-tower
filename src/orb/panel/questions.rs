@@ -397,6 +397,9 @@ impl Panel {
 
     /// The question of `set` its card shows (`tabs.len()`: the review).
     pub(super) fn step_of(&mut self, set: &QuestionSet) -> usize {
+        if let Some(step) = self.step_kept(&set.id) {
+            return step.min(set.tabs.len());
+        }
         let n = set.tabs.len();
         let c = self.asks.cards.entry(set.id.clone()).or_default();
         follow_dialog(c, set);
@@ -422,7 +425,9 @@ impl Panel {
 
     /// (Its answer goes in, why it didn't, what to say of it.)
     pub(super) fn card_notes(&self, id: &str) -> (bool, Option<String>, Option<String>) {
-        self.asks.cards.get(id).map(|c| (c.sending, c.error.clone(), c.note.clone())).unwrap_or_default()
+        // (What is said of the questions read again comes with them.)
+        let note = |c: &Card| c.note.clone().filter(|_| self.step_kept(id).is_none());
+        self.asks.cards.get(id).map(|c| (c.sending, c.error.clone(), note(c))).unwrap_or_default()
     }
 
     /// Opens "Other" on a question, or on a decision's card (`tab` 0),
@@ -437,15 +442,16 @@ impl Panel {
         // What it held (kept, or from before a restart), the caret at its end: what is typed next goes on from there.
         let end = content.text().len();
         self.set_content(&field, content, end, window, cx);
-        let (id2, tab2) = (id.to_string(), tab);
-        cx.subscribe_in(&field, window, move |this, field, ev: &InputEvent, _, cx| match ev {
-            InputEvent::PressEnter { shift: false, .. } => this.other_entered(&id2, tab2, cx),
-            // Kept as it stands: it comes back after a restart, or with the window opened again.
-            // (Only while it is the open field: an answer that went closed it, and its words with it.)
-            InputEvent::Change if this.asks.other.as_ref().is_some_and(|(oid, ot, f)| *oid == id2 && *ot == tab2 && f == field) => {
-                crate::unsent::put(&crate::unsent::Key::other(&id2, tab2), super::typed::draft_of(&field.read(cx).content()))
+        cx.subscribe_in(&field, window, move |this, field, ev: &InputEvent, _, cx| {
+            // Only while it is the open field (an answer that went closed it, and its words with it),
+            // and for what it is open on now: a dialog read again has another id.
+            let Some((id, tab)) = this.asks.other.as_ref().filter(|(_, _, f)| f == field).map(|(id, tab, _)| (id.clone(), *tab)) else { return };
+            match ev {
+                InputEvent::PressEnter { shift: false, .. } => this.other_entered(&id, tab, cx),
+                // Kept as it stands: it comes back after a restart, or with the window opened again.
+                InputEvent::Change => crate::unsent::put(&crate::unsent::Key::other(&id, tab), super::typed::draft_of(&field.read(cx).content())),
+                _ => {}
             }
-            _ => {}
         })
         .detach();
         let card = self.asks.cards.entry(id.to_string()).or_default();

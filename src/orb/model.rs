@@ -1884,6 +1884,8 @@ pub struct Deck {
     given: u64,
     /// Cards whose answer didn't go, and why.
     trouble: HashMap<String, String>,
+    /// Cards whose answer went, and what the tower said to it (a PR of the card that it left out).
+    word: HashMap<String, String>,
 }
 
 /// How long an answer given here waits for an Undo before it goes.
@@ -1905,16 +1907,16 @@ pub enum Send {
 }
 
 impl Send {
-    /// Sends it (blocking: from the background).
-    pub fn go(self) -> anyhow::Result<()> {
+    /// Sends it (blocking: from the background). What the tower says to it, if anything.
+    pub fn go(self) -> anyhow::Result<String> {
         match self {
-            Send::Answer { target, body } => crate::answers::answer(&target, body, true).map(|_| ()),
+            Send::Answer { target, body } => crate::answers::answer(&target, body, true).map(|_| String::new()),
             Send::Merge { card, prs, shown } => {
                 let r = crate::protocol::send(&crate::protocol::Request::MergeChain { action: "start".into(), id: String::new(), card, prs, shown, by: "mac".into() })?;
                 if !r.ok {
                     anyhow::bail!("{}", r.error.unwrap_or_else(|| "the tower said no".into()));
                 }
-                Ok(())
+                Ok(r.says())
             }
             Send::MergeOne { key, repo, number, sha, base, anyway } => {
                 if sha.is_empty() {
@@ -1925,7 +1927,7 @@ impl Send {
                 }
                 // The daemon asks GitHub too, then tells the session and the brain.
                 let _ = crate::protocol::send(&crate::protocol::Request::PrMerged { pr: key, by: "mac".into() });
-                Ok(())
+                Ok(String::new())
             }
         }
     }
@@ -1985,7 +1987,7 @@ impl Deck {
         for l in &mut self.left {
             l.rule = None;
         }
-        self.trouble.remove(id);
+        self.settle(id);
         self.look_away();
         self.given += 1;
         self.left.push(Left { id: id.to_string(), n: self.given, said, rule, at_ms: now_ms, send: Some(send) });
@@ -2017,9 +2019,22 @@ impl Deck {
         self.trouble.get(id).map(String::as_str)
     }
 
-    /// A new try: what went wrong before is over.
+    /// It went, and the tower had a word to say to it: that is on its card while the card stays.
+    pub fn told(&mut self, id: &str, word: String) {
+        if !word.is_empty() {
+            self.word.insert(id.to_string(), word);
+        }
+    }
+
+    /// What the tower said to the last answer to `id`.
+    pub fn word(&self, id: &str) -> Option<&str> {
+        self.word.get(id).map(String::as_str)
+    }
+
+    /// A new try: what went wrong before is over, and what was said to it.
     pub fn settle(&mut self, id: &str) {
         self.trouble.remove(id);
+        self.word.remove(id);
     }
 
     /// The answer to `id` that waits for its Undo to pass, as it will be sent.
@@ -2159,6 +2174,7 @@ impl Deck {
             self.focus = self.coming.take().map(|(c, _)| c);
         }
         self.trouble.retain(|id, _| live.contains(id));
+        self.word.retain(|id, _| live.contains(id));
         self.going = all.iter().filter(|d| d.state == Stage::Answering).map(|d| d.id.clone()).collect();
         self.seen = live;
         added

@@ -18,7 +18,7 @@ use gpui_kit::component::{h_flex, v_flex};
 use serde_json::Value;
 
 use super::card::plain;
-use super::held::AWAY;
+use super::held::{AWAY, Held};
 use super::home::{CARD, LINE};
 use super::{DONE, Panel, glass};
 use crate::orb::look::{self, rgb, rgba};
@@ -40,6 +40,9 @@ pub(super) struct Over {
     high: f32,
     since: Instant,
     long: Duration,
+    /// The card as it was held: it goes on as that when it is back meanwhile
+    /// (a dialog that is read again can be gone for a moment).
+    was: Option<Held>,
 }
 
 /// What became of `d`, in a line.
@@ -86,7 +89,10 @@ impl Panel {
         // (One picked and answered is no pick any more.)
         let picked = self.tower.read(cx).deck.focus.as_deref().is_some_and(open);
         // (Undo ends it itself: `undo_answer`.)
-        self.over.take_if(|o| picked || o.scope != scope || o.since.elapsed() >= o.long || open(&o.id));
+        let ends = self.over.take_if(|o| picked || o.scope != scope || o.since.elapsed() >= o.long || open(&o.id));
+        if let Some(o) = ends.filter(|o| o.scope == scope && open(&o.id)) {
+            self.held = o.was;
+        }
         if self.over.is_none() {
             let gone = self.held.as_ref().filter(|h| !picked && h.scope == scope && !open(&h.d.id)).map(|h| h.d.clone())?;
             // (With nobody at the window it is no news: whoever comes back sees the next card.)
@@ -95,7 +101,7 @@ impl Panel {
                 return None;
             }
             let line = self.what_became(&gone, queue, cx)?;
-            self.over = Some(Over { id: gone.id.clone(), scope, line, title: plain(gone.headline()), high: self.kept.high(), since: Instant::now(), long });
+            self.over = Some(Over { id: gone.id.clone(), scope, line, title: plain(gone.headline()), high: self.kept.high(), since: Instant::now(), long, was: self.held.take() });
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(long + Duration::from_millis(10)).await;
                 let _ = this.update(cx, |_, cx| cx.notify());
