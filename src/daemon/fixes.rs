@@ -365,7 +365,7 @@ mod tests {
         let told = hands.told.lock().unwrap().clone();
         assert_eq!(told.len(), 1);
         assert_eq!(told[0].0, "t13y");
-        for words in ["merge origin/dev into it", "resolve the conflicts", "run its checks and tests again, and push", "No force push, no rebase, and merge nothing"] {
+        for words in ["merge the latest dev into it", "resolve the conflicts", "run its checks and tests again, and push", "No force push, no rebase, and merge nothing"] {
             assert!(told[0].1.contains(words), "{words}: {}", told[0].1);
         }
         assert!(!told[0].1.contains("didn't fix it"), "a fresh try: {}", told[0].1);
@@ -419,7 +419,7 @@ mod tests {
         let told = hands.told.lock().unwrap().clone();
         assert_eq!(told.len(), 1, "once: {told:?}");
         assert_eq!(told[0].0, "t13y");
-        assert!(told[0].1.starts_with("Your PR #841") && !told[0].1.contains("worktree"), "{told:?}");
+        assert!(told[0].1.starts_with("Your PR #841") && told[0].1.contains("branch feat/answers)") && told[0].1.contains("`git branch --show-current`"), "{told:?}");
         let f = prs.get("eyzhub/eyzflow#841").unwrap().fix.unwrap();
         assert_eq!((f.what.as_str(), f.to.as_str(), f.head_asked.as_str(), f.tries, f.back), ("conflicts", "t13y", "a1", 1, None));
 
@@ -509,7 +509,7 @@ mod tests {
         }
         let told = hands.told.lock().unwrap().clone();
         assert_eq!(told.len(), 1, "told once: {told:?}");
-        assert!(told[0].0 == "t13y" && told[0].1.starts_with("Your PR #841 (eyzhub/eyzflow) conflicts with dev"), "{told:?}");
+        assert!(told[0].0 == "t13y" && told[0].1.starts_with("Your PR #841 (") && told[0].1.contains(", branch gaps-draft) conflicts with dev"), "{told:?}");
         assert_eq!(crate::fixes::line(&prs.get(k).unwrap()).as_deref(), Some("Being fixed by sooner eyzflow: resolving its conflicts with dev."));
         // It pushed; GitHub works it out: still not the user's.
         serve("UNKNOWN", "UNKNOWN", "a2");

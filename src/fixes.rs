@@ -149,27 +149,49 @@ pub fn step(pr: &Pr, now: u64, unread: bool) -> Act {
 /// What no session asked to repair a PR may do, whoever it is.
 pub const NEVER: &str = "No force push, no rebase, and merge nothing into the base yourself";
 
-/// What a session that isn't the PR's own is told of where to
-/// work. Without it, it merged the base into the branch it was on, its own,
-/// and pushed that.
-fn own_worktree(pr: &Pr) -> String {
-    let (n, repo) = (pr.number, &pr.repo);
-    let folder = format!("../{}-pr-{n}", crate::prscore::folder_name(repo));
-    let (first, head) = match pr.head.trim() {
-        "" => (format!(" Its branch is what `gh pr view {n} --repo {repo} --json headRefName` says."), "<branch>"),
-        h => (String::new(), h),
+/// The names of a PR's branch and base, as its texts have them, and how to
+/// find what the tower doesn't know yet ("" when it knows both).
+fn names(pr: &Pr) -> (&str, &str, String) {
+    let or = |name: &'static str, known: &str| if known.trim().is_empty() { Some(name) } else { None };
+    let (head, base) = (or("<branch>", &pr.head), or("<base>", &pr.base));
+    let find = match (head, base) {
+        (None, None) => String::new(),
+        _ => format!(" (`gh pr view {} --repo {} --json headRefName,baseRefName` says what {} is.)", pr.number, pr.repo, [head, base].into_iter().flatten().collect::<Vec<_>>().join(" and ")),
     };
+    (head.unwrap_or(pr.head.trim()), base.unwrap_or(pr.base.trim()), find)
+}
+
+/// How to work on a PR's branch beside the branch a session is on: in a
+/// folder of its own, and never by a bare `git merge`. A session's shell goes
+/// back to its own folder between two commands: "do it all in that folder"
+/// put the base into the session's own branch.
+fn beside(pr: &Pr) -> String {
+    let (head, base, _) = names(pr);
+    let name = format!("{}-pr-{}", crate::prscore::folder_name(&pr.repo), pr.number);
     format!(
-        " It isn't your PR: its own session is gone, and you take it over.{first} Work on it in a worktree of its own: `git fetch origin {head}`, \
-         then `git worktree add -b fix-pr-{n} {folder} origin/{head}`, and do everything below in that folder. \
-         Leave the branch you are on and your uncommitted work as they are. Push only to the PR's branch: `git push origin HEAD:{head}`."
+        "leave that branch and your uncommitted work as they are, and work in a folder of its own. `<folder>` is its full path: `{name}` next to the top folder of your checkout of {repo} \
+         (what `git rev-parse --show-toplevel` says, then `/../{name}`). \
+         Make it: `git fetch origin {head} && git worktree add --detach \"<folder>\" FETCH_HEAD`. \
+         If it is there from last time: `cd \"<folder>\" && git fetch origin {head} && git checkout --detach FETCH_HEAD`, but with anything uncommitted or unpushed in it, leave it and take another name. \
+         Then begin every command with `cd \"<folder>\" &&`, the tests too: your shell can go back to your own folder in between, and a merge there changes your own branch. \
+         To bring in the base: `cd \"<folder>\" && git fetch origin {base} && git merge FETCH_HEAD`. \
+         To push: `cd \"<folder>\" && git push origin HEAD:{head}`.",
+        repo = pr.repo,
     )
+}
+
+/// Where the PR's own session works: on its branch, when it is on it. It may
+/// be on another by now (it has several PRs, or it took this one over from a
+/// session that is gone, see `Prs::reown`).
+pub fn on_its_branch(pr: &Pr) -> String {
+    let (head, _, find) = names(pr);
+    format!("Look first which branch you are on (`git branch --show-current`): this is about {head}, and only about it.{find} If you are on another one, {}", beside(pr))
 }
 
 /// What a session is told (`tries`: this is the second time). `own`: it is
 /// the PR's own session, on its branch.
 pub fn ask_text(pr: &Pr, what: &str, tries: u32, key: &str, own: bool) -> String {
-    let base = if pr.base.is_empty() { "its base" } else { &pr.base };
+    let (head, base, find) = names(pr);
     let why = match what {
         "conflicts" => format!("conflicts with {base}"),
         _ => format!("is behind {base}, and the repo wants branches up to date before they merge"),
@@ -180,11 +202,16 @@ pub fn ask_text(pr: &Pr, what: &str, tries: u32, key: &str, own: bool) -> String
         (_, false) => " The last update didn't fix it: GitHub still says so.",
     };
     let resolve = if what == "conflicts" { format!(", resolve the conflicts keeping what both sides meant ({} and what landed on the base)", if own { "yours" } else { "the PR's" }) } else { String::new() };
-    let (whose, place) = if own { ("Your PR", String::new()) } else { ("PR", own_worktree(pr)) };
-    let branch = if own || pr.head.trim().is_empty() { String::new() } else { format!(", branch {}", pr.head.trim()) };
+    let (whose, place) = if own {
+        ("Your PR", on_its_branch(pr))
+    } else {
+        ("PR", format!("It isn't your PR: its own session is gone, and you take it over.{find} Whatever branch you are on, {}", beside(pr)))
+    };
     format!(
-        "{whose} #{n} ({repo}{branch}) {why}, so it can't be merged.{again}{place} Bring the branch up to date: fetch and merge origin/{base} into it{resolve}, \
-         run its checks and tests again, and push. {NEVER}: once GitHub sees the PR merging cleanly, it goes to the user to merge. \
+        "{whose} #{n} ({repo}, branch {head}) {why}, so it can't be merged.{again} {place} \
+         There, bring {head} up to date: fetch and merge the latest {base} into it{resolve}, \
+         run its checks and tests again, and push it to origin/{head}. \
+         If the push is refused, somebody else pushed: fetch and merge {head} too, then push again. {NEVER}: once GitHub sees the PR merging cleanly, it goes to the user to merge. \
          If you can't resolve it, say so and why with `tower pr cant-fix {key} \"<why>\"`, and end your turn.",
         n = pr.number,
         repo = pr.repo,
@@ -291,38 +318,130 @@ mod tests {
         assert_eq!(step(&Pr { fix: None, ..resolved }, 130_000, false), Act::Nothing);
     }
 
+    /// A PR of a made-up shop.
+    fn photos() -> Pr {
+        Pr { repo: "acme/shop".into(), number: 12, head: "menu-photos".into(), ..pr("conflicting", "dirty", "a1") }
+    }
+
     #[test]
     fn its_session_is_told_what_to_do_and_how_to_say_it_cant() {
-        let t = ask_text(&pr("conflicting", "dirty", "a1"), "conflicts", 1, "eyzhub/eyzflow#841", true);
-        assert!(t.starts_with("Your PR #841 (eyzhub/eyzflow) conflicts with dev, so it can't be merged. Bring the branch up to date: fetch and merge origin/dev into it, resolve the conflicts keeping what both sides meant"), "{t}");
-        assert!(t.contains("run its checks and tests again, and push") && t.contains("`tower pr cant-fix eyzhub/eyzflow#841 \"<why>\"`"), "{t}");
-        let t2 = ask_text(&pr("mergeable", "behind", "a1"), "behind", 2, "k", true);
+        let t = ask_text(&photos(), "conflicts", 1, "acme/shop#12", true);
+        assert!(
+            t.starts_with(
+                "Your PR #12 (acme/shop, branch menu-photos) conflicts with dev, so it can't be merged. \
+                 Look first which branch you are on (`git branch --show-current`): this is about menu-photos, and only about it. If you are on another one, leave"
+            ),
+            "{t}"
+        );
+        assert!(
+            t.contains(
+                "There, bring menu-photos up to date: fetch and merge the latest dev into it, resolve the conflicts keeping what both sides meant \
+                 (yours and what landed on the base), run its checks and tests again, and push it to origin/menu-photos."
+            ),
+            "{t}"
+        );
+        assert!(t.contains("`tower pr cant-fix acme/shop#12 \"<why>\"`") && t.contains("it goes to the user to merge"), "{t}");
+        let t2 = ask_text(&Pr { mergeable: "mergeable".into(), merge_state: "behind".into(), ..photos() }, "behind", 2, "k", true);
         assert!(t2.contains("is behind dev, and the repo wants branches up to date") && t2.contains("Your last update didn't fix it") && !t2.contains("resolve the conflicts"), "{t2}");
-        assert!([&t, &t2].iter().all(|t| t.contains("No force push, no rebase, and merge nothing") && !t.contains("worktree")), "{t}");
     }
 
     /// Another session of the space was told "fetch and merge origin/dev into
     /// it" and nothing of which branch: it was on its own.
     #[test]
     fn another_session_is_told_whose_branch_it_is_and_to_keep_off_its_own() {
-        let p = Pr { repo: "acme/shop".into(), number: 12, head: "menu-photos".into(), ..pr("conflicting", "dirty", "a1") };
-        let t = ask_text(&p, "conflicts", 1, "acme/shop#12", false);
-        assert!(t.starts_with("PR #12 (acme/shop, branch menu-photos) conflicts with dev, so it can't be merged. It isn't your PR: its own session is gone"), "{t}");
-        for words in [
-            "`git fetch origin menu-photos`",
-            "`git worktree add -b fix-pr-12 ../shop-pr-12 origin/menu-photos`",
-            "Leave the branch you are on and your uncommitted work as they are.",
-            "Push only to the PR's branch: `git push origin HEAD:menu-photos`.",
-            "fetch and merge origin/dev into it",
-            "No force push, no rebase, and merge nothing",
-            "`tower pr cant-fix acme/shop#12",
-        ] {
-            assert!(t.contains(words), "{words}: {t}");
+        let t = ask_text(&photos(), "conflicts", 1, "acme/shop#12", false);
+        assert!(t.starts_with("PR #12 (acme/shop, branch menu-photos) conflicts with dev, so it can't be merged."), "{t}");
+        assert!(t.contains("It isn't your PR: its own session is gone") && t.contains("`tower pr cant-fix acme/shop#12"), "{t}");
+        let again = ask_text(&photos(), "behind", 2, "k", false);
+        assert!(again.contains("The last update didn't fix it"), "{again}");
+    }
+
+    /// The PR's own session may be on another branch: it has two PRs, or the
+    /// tower gave it the PR of a session that is gone, at its start.
+    #[test]
+    fn every_text_names_the_branch_and_what_to_do_from_another_one() {
+        let texts = [
+            ask_text(&photos(), "conflicts", 1, "k", true),
+            ask_text(&photos(), "behind", 2, "k", true),
+            ask_text(&photos(), "conflicts", 1, "k", false),
+            crate::merges::fix_request(&photos(), "conflicts", None),
+            crate::merges::fix_request(&photos(), "behind", Some(11)),
+            crate::merges::fix_request(&photos(), "checks", None),
+        ];
+        for (i, t) in texts.iter().enumerate() {
+            for words in [
+                "#12 (acme/shop, branch menu-photos)",
+                "leave that branch and your uncommitted work as they are",
+                "`git fetch origin menu-photos && git worktree add --detach \"<folder>\" FETCH_HEAD`",
+                "begin every command with `cd \"<folder>\" &&`",
+                "`cd \"<folder>\" && git push origin HEAD:menu-photos`",
+                "No force push, no rebase",
+            ] {
+                assert!(t.contains(words), "{i}: {words}: {t}");
+            }
+            assert_eq!(t.contains("`git branch --show-current`"), i != 2, "its own session may be on it: {t}");
         }
-        let again = ask_text(&p, "behind", 2, "k", false);
-        assert!(again.contains("The last update didn't fix it") && again.contains("HEAD:menu-photos"), "{again}");
-        // Its branch not known yet: it finds that out first.
-        let t = ask_text(&Pr { head: String::new(), ..p }, "conflicts", 1, "k", false);
-        assert!(t.contains("`gh pr view 12 --repo acme/shop --json headRefName`") && t.contains("HEAD:<branch>") && !t.contains("branch )"), "{t}");
+        // Not known yet: it finds that out first.
+        for own in [true, false] {
+            let t = ask_text(&Pr { head: String::new(), ..photos() }, "conflicts", 1, "k", own);
+            assert!(t.contains("`gh pr view 12 --repo acme/shop --json headRefName,baseRefName` says what <branch> is") && t.contains("HEAD:<branch>"), "{t}");
+            let t = ask_text(&Pr { base: String::new(), ..photos() }, "conflicts", 1, "k", own);
+            assert!(t.contains("says what <base> is") && t.contains("git fetch origin <base> &&"), "{t}");
+        }
+    }
+
+    /// The text's own commands, each run from the session's own folder, as
+    /// its shell does: the PR's branch gets the base, the session's stays.
+    #[test]
+    fn the_texts_commands_leave_the_sessions_own_branch_alone() {
+        let root = std::env::temp_dir().join(format!("tower-fix-beside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let sh = |at: &std::path::Path, run: &str| {
+            let mut c = std::process::Command::new("sh");
+            for (k, v) in [("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_SYSTEM", "/dev/null"), ("GIT_AUTHOR_NAME", "t"), ("GIT_AUTHOR_EMAIL", "t@t"), ("GIT_COMMITTER_NAME", "t"), ("GIT_COMMITTER_EMAIL", "t@t")] {
+                c.env(k, v);
+            }
+            let o = c.arg("-c").arg(run).current_dir(at).output().unwrap();
+            assert!(o.status.success(), "{run}: {}", String::from_utf8_lossy(&o.stderr));
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+        // dev moved on after menu-photos; the session is on a branch built on menu-photos (where a push would go through).
+        sh(&root, "git init -q --bare -b dev origin.git && git clone -q origin.git first 2>/dev/null");
+        let first = root.join("first");
+        sh(&first, "git checkout -q -b dev && echo a > a && git add a && git commit -qm a && git push -q origin dev");
+        sh(&first, "git checkout -q -b menu-photos && echo p > p && git add p && git commit -qm p && git push -q origin menu-photos");
+        sh(&first, "git checkout -q dev && echo b > b && git add b && git commit -qm b && git push -q origin dev");
+        // (A clone of one branch only: it has no origin/menu-photos.)
+        sh(&root, "git clone -q --single-branch -b dev \"file://$PWD/origin.git\" shop");
+        let shop = root.join("shop");
+        sh(&shop, "git fetch -q origin menu-photos && git checkout -q -b half-done FETCH_HEAD && mkdir sub && echo h > sub/h && git add sub && git commit -qm h && echo unsaved > p");
+        let own = |what: &str| sh(&shop, what);
+        let before = (own("git rev-parse HEAD"), own("git status --porcelain"));
+
+        let text = ask_text(&photos(), "conflicts", 1, "k", false);
+        let folder = format!("{}/../shop-pr-12", own("git rev-parse --show-toplevel"));
+        let command = |begins: &str| {
+            let c = text.split('`').find(|c| c.starts_with(begins)).unwrap_or_else(|| panic!("{begins}: {text}"));
+            c.replace("<folder>", &folder)
+        };
+        let (make, base, push) = (command("git fetch origin menu-photos"), command("cd \"<folder>\" && git fetch origin dev"), command("cd \"<folder>\" && git push"));
+        // From a subfolder: the folder is still made next to the checkout, not in it.
+        for run in [&make, &base, &push] {
+            sh(&shop.join("sub"), run);
+        }
+        let there = |what: &str| sh(&root.join("origin.git"), what);
+        assert_eq!(there("git log --format=%s menu-photos --no-merges | sort | tr '\\n' ' '"), "a b p", "the base is in, and nothing of the session's own");
+        assert_eq!((own("git rev-parse HEAD"), own("git status --porcelain")), before, "its own branch and its unsaved work");
+        assert_eq!(there("git for-each-ref --format='%(refname:short)' refs/heads | tr '\\n' ' '"), "dev menu-photos");
+        // The next time the folder is there: the branch as it is by then.
+        sh(&first, "git checkout -q menu-photos && git pull -q origin menu-photos && echo q > q && git add q && git commit -qm q && git push -q origin menu-photos");
+        sh(&first, "git checkout -q dev && echo c > c && git add c && git commit -qm c && git push -q origin dev");
+        for run in [&command("cd \"<folder>\" && git fetch origin menu-photos"), &base, &push] {
+            sh(&shop, run);
+        }
+        assert_eq!(there("git log --format=%s menu-photos --no-merges | sort | tr '\\n' ' '"), "a b c p q");
+        assert_eq!((own("git rev-parse HEAD"), own("git status --porcelain")), before);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
