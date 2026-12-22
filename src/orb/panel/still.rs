@@ -433,6 +433,17 @@ impl Still {
         Some(div().absolute().size_0().when(!matches!(no, No::Hidden | No::Gone), |el| el.child(deferred(ring).with_priority(2))).child(deferred(word).with_priority(3)).into_any_element())
     }
 
+    /// The last press was refused with `no`.
+    pub(super) fn just_said(&self, no: No) -> bool {
+        self.0.borrow().said.as_ref().is_some_and(|s| s.no == no && s.at.elapsed() < SAID)
+    }
+
+    /// The one of these buttons that is drawn.
+    pub(super) fn one_of(&self, ids: impl IntoIterator<Item = String>) -> Option<SharedString> {
+        let p = self.0.borrow();
+        ids.into_iter().map(SharedString::from).find(|id| p.there(id).is_some())
+    }
+
     /// Whether the button `id` was drawn in view.
     #[cfg(test)]
     pub(super) fn shown(&self, id: &str) -> bool {

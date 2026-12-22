@@ -4,7 +4,7 @@
 use gpui::TestAppContext;
 use serde_json::{Value, json};
 
-use super::clicks::{EVERY, READ, Win, asked, question, set, wait};
+use super::clicks::{EVERY, READ, Win, asked, merge, pr, question, set, wait};
 use super::held::News;
 use super::over::Pauses;
 use super::still::No;
@@ -400,5 +400,149 @@ fn what_the_user_does_next_doesnt_wait_for_it(cx: &mut TestAppContext) {
         w.click(row, 1, 0);
         w.draw();
         assert!(over(&mut w).is_none() && drawn(&mut w, "d3"), "{full}: picked");
+    }
+}
+
+/// Enter sends typed words by the same rule as the Send button: when what the
+/// card says isn't so any more it shows what is, and the words stay.
+/// (A card of its own: what is typed is kept for all tests of a run.)
+#[gpui::test]
+fn typed_words_go_by_the_same_rule_with_enter(cx: &mut TestAppContext) {
+    let says = |s: &str, dialog: bool| {
+        let mut d = if dialog { asked("typed1", "choice") } else { question("typed1") };
+        (d["summary"], d["detail"]) = (json!(s), json!(s));
+        let mut set = set("typed1", "claude-ask", 1, false);
+        set["detail"] = json!(s);
+        json!({ "running": true, "decisions": [d], "questions": if dialog { json!([set]) } else { json!([]) } })
+    };
+    for (look, full) in EVERY {
+        for dialog in [false, true] {
+            let what = format!("{look:?} {full} dialog {dialog}");
+            let mut w = Win::open(cx, "typed", look, full, vec![question("typed1")], vec![]);
+            w.has(says("Both are ready.", dialog), &[]);
+            w.here();
+            let (panel, id) = (w.panel.clone(), if dialog { "q-typed1" } else { "typed1" });
+            w.cx.update(|window, cx| panel.update(cx, |p, cx| p.open_other(id, 0, "", window, cx)));
+            w.draw();
+            // (The test's Enter also types its line break; the key itself doesn't.)
+            let words = |w: &mut Win| w.panel.read_with(w.cx, |p, cx| p.asks.other_of_card(id).map(|f| f.read(cx).value().trim().to_string()));
+            let field = w.panel.read_with(w.cx, |p, _| p.asks.other_of_card(id)).expect("the field");
+            w.cx.update(|window, cx| field.update(cx, |t, cx| t.set_value("Yes, take that one", window, cx)));
+            w.draw();
+            w.has(says("The red one was withdrawn this morning.", dialog), &[]);
+            assert_eq!(news(&mut w), News::Changed, "{what}");
+            w.cx.simulate_keystrokes("enter");
+            w.draw();
+            assert!(!w.answered("typed1"), "{what}: they answer what it said before");
+            assert_eq!((told(&mut w), news(&mut w), words(&mut w).as_deref()), (Some(No::Changed), News::None, Some("Yes, take that one")), "{what}");
+            assert!(w.at("not-sent").is_some(), "{what}: it isn't said");
+            // Read: the same Enter sends them.
+            w.cx.simulate_keystrokes("enter");
+            w.draw();
+            assert!(w.answered("typed1"), "{what}: {:?}", told(&mut w));
+        }
+    }
+}
+
+/// Another commit, or another description than the one it showed: that isn't what the user read. One that comes only now is more to read.
+#[gpui::test]
+fn a_push_to_an_open_merge_card_isnt_merged_unseen(cx: &mut TestAppContext) {
+    let had = |sha: &str, does: &str| {
+        let mut p = pr(57, "dev", "passing");
+        p["head_sha"] = json!(sha);
+        if !does.is_empty() {
+            (p["body"], p["described"]) = (json!(does), json!({ "summary": does, "of": 0 }));
+        }
+        p
+    };
+    let first = "Adds a second logo.";
+    for (look, full) in EVERY {
+        for (was, now, is) in [
+            (had("a", first), had("b", "Deletes the old orders."), News::Changed),
+            (had("a", first), had("b", first), News::Changed),
+            (had("a", first), had("a", "Adds a third logo too."), News::Changed),
+            (had("a", ""), had("a", first), News::More),
+        ] {
+            let mut w = Win::open(cx, "pushed", look, full, vec![merge(&[57])], vec![was]);
+            w.here();
+            wait(READ);
+            w.now_has(vec![merge(&[57])], vec![now.clone()]);
+            w.draw();
+            assert_eq!(news(&mut w), is, "{look:?} {full} {now}");
+            if is == News::More {
+                continue;
+            }
+            let spot = w.button();
+            w.click(spot, 1, 0);
+            assert!(!w.merges() && told(&mut w) == Some(No::Changed) && news(&mut w) == News::None, "{look:?} {full} {now}");
+            // Read, it merges (as before, it asks first).
+            for _ in 0..2 {
+                wait(READ);
+                if !w.merges() {
+                    let spot = w.button();
+                    w.click(spot, 1, 0);
+                }
+            }
+            assert!(w.merges(), "{look:?} {full}: its button is dead");
+        }
+    }
+}
+
+/// Answered here, asked again later under the same id, and then answered on the phone: that one is named.
+#[gpui::test]
+fn a_receipt_names_the_answer_that_ended_the_card(cx: &mut TestAppContext) {
+    for full in [false, true] {
+        let mut w = Win::open(cx, "again", Choice::Night, full, vec![question("d1"), question("d2")], vec![]);
+        wait(READ);
+        let spot = w.answer("d1");
+        w.click(spot, 1, 0);
+        let tower = w.panel.read_with(w.cx, |p, _| p.tower.clone());
+        tower.update(w.cx, |t, cx| {
+            let n = t.deck.last_left(crate::history::now_ms()).map(|l| l.n).unwrap();
+            assert!(t.deck.goes("d1", n).is_some());
+            t.acts.sent_over("d1");
+            cx.notify();
+        });
+        w.now_has(vec![question("d2")], vec![]);
+        w.now_has(vec![question("d1")], vec![]);
+        w.here();
+        w.draw();
+        assert!(drawn(&mut w, "d1"), "{full}");
+        real(&mut w);
+        w.has(json!({ "running": true, "decisions": [], "questions": [], "decisions_over": [{ "id": "d1", "state": "answered", "by": "phone:p1", "answer": "The red one", "closed_ms": crate::history::now_ms() }] }), &[]);
+        assert_eq!(over(&mut w).as_deref(), Some("Answered on your phone: The red one"), "{full}");
+    }
+}
+
+/// A merge that fails once another card is open: the line over the queue says so, and leads to why.
+#[gpui::test]
+fn what_didnt_go_through_is_said_behind_another_card(cx: &mut TestAppContext) {
+    for full in [false, true] {
+        let mut m = merge(&[57]);
+        m["first_ms"] = json!(crate::history::now_ms() - 900_000);
+        let mut w = Win::open(cx, "failed", Choice::Night, full, vec![m, question("d1"), question("d2")], vec![pr(57, "dev", "passing")]);
+        w.here();
+        let row = w.at("queue-m1").map(|b| b.center());
+        if let Some(row) = row {
+            w.click(row, 1, 0);
+        }
+        wait(READ);
+        let spot = w.button();
+        w.click(spot, 1, 0);
+        assert!(w.merges() && w.at("more-urgent").is_none(), "{full}");
+        let tower = w.panel.read_with(w.cx, |p, _| p.tower.clone());
+        tower.update(w.cx, |t, cx| {
+            let n = t.deck.last_left(crate::history::now_ms()).map(|l| l.n).unwrap();
+            assert!(t.deck.goes("m1", n).is_some());
+            t.acts.sent_over("m1");
+            t.deck.failed("m1", "Not merged: a check fails".into());
+            cx.notify();
+        });
+        w.draw();
+        assert!(w.at("trouble-m1").is_none(), "{full}: the card in view stays");
+        let line = w.at("more-urgent").expect("the line").center();
+        w.click(line, 1, 0);
+        w.draw();
+        assert!(w.at("trouble-m1").is_some(), "{full}: its card says why");
     }
 }
