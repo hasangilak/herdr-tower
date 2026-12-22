@@ -198,8 +198,10 @@ id> --choice <n>` answers every set in it. It closes with its sets.
 an open one again only when it says the same to the letter about the same
 session: line, detail, options and the words behind them. With anything else
 in it, it gets another card, also when its session has one in like words, and
-the open one stays as the user read it. One about a session that has
-ended never joins a living session's card. A card has several sessions only
+the open one stays as the user read it. A question its session asks itself
+never takes its place either: both are cards, both are told, and an answer to
+the question that settles the raise too (a model reads that) closes it. One
+about a session that has ended never joins a living session's card. A card has several sessions only
 when the tower opens it for all of them at once (a review its reviewer and its
 session don't agree on), or when towers raise one cause of the whole account
 (billing, an expired token, an outage). There every session hears the same: the
