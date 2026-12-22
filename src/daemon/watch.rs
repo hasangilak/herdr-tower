@@ -1779,7 +1779,8 @@ mod tests {
             super::lock(&r.watches.book).watches.insert(a.clone(), super::Watch { note: "the roof".into(), ..Default::default() });
             SCREENS.lock().unwrap().insert(a.clone(), screen.clone());
             assert_eq!(at("blocked"), SessionStatus::from(if blocked { "blocked" } else { was }), "{screen}");
-            assert_eq!(!r.watches.watched(&a), blocked, "its report waits for its end: {screen}");
+            let owed = !super::lock(&r.watches.book).outbox.is_empty() || super::lock(&r.prompts).contains_key(&a);
+            assert_eq!((owed, r.watches.watched(&a)), (blocked, true), "a panel is not reported, and its watch goes on either way: {screen}");
             // The same from a row of `hc ls`, which says only the word.
             r.observe(&json!({ "address": a, "name": "roof", "state": "live", "turn": 3, "created_ms": 1, "status": "blocked" }), None, true);
             assert_eq!(super::lock(&r.seen)[&a].status, SessionStatus::from(if blocked { "blocked" } else { was }), "a row: {screen}");
