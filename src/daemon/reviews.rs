@@ -1469,6 +1469,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(base);
     }
 
+    /// Its reviewer waited for room, there is some now, and its checkout takes
+    /// longer than a sweep's round to install its dependencies: the sweeps
+    /// meanwhile open no second one.
+    #[test]
+    fn a_reviewer_that_waited_opens_once_though_its_dependencies_take_long() {
+        let (reviews, hands, prs, base) = setup("waited-installs");
+        let repo = base.join("shop");
+        let sh = |args: &[&str]| crate::worktrees::tests::sh(&repo, args);
+        let npm_lock = json!({ "lockfileVersion": 3, "packages": { "": {}, "node_modules/next": { "version": "16.4.6" } } });
+        std::fs::write(repo.join("package-lock.json"), npm_lock.to_string()).unwrap();
+        sh(&["add", "package-lock.json"]);
+        sh(&["commit", "-q", "-m", "next 16.4.6"]);
+        serve(prs.gh(), 12, "OPEN", json!([]), &sh(&["rev-parse", "HEAD"]));
+        std::fs::create_dir_all(repo.join("node_modules/next")).unwrap();
+        std::fs::write(repo.join("node_modules/next/package.json"), r#"{"version":"16.2.4"}"#).unwrap();
+        *lock(&hands.room) = Some("the disk has 8.5 GB left, under 10".into());
+        found(&prs, &reviews, "t3", "fix-login");
+        assert!(reviews.get("o/app#12").unwrap().waiting() && lock(&hands.started).is_empty());
+        let me = reviews.clone();
+        *lock(&hands.during_install) = Some(Box::new(move || drop(me.sweep())));
+        *lock(&hands.room) = None;
+        reviews.sweep();
+        assert!(lock(&hands.during_install).is_none(), "the sweep ran while it installed");
+        assert_eq!(lock(&hands.started).len(), 1, "one reviewer for one PR");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
     /// A bug space with no room (or memory tight): its PR's reviewer waits,
     /// under review all the while (never ended for not having opened, its
     /// chip says why), and opens once there is room.
