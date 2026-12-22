@@ -178,7 +178,7 @@ don't change in step 1.
 |---|---|---|---|
 | (none) | Reading | the radar sees the session blocked with a new status line | `seen` → spawned thread |
 | Reading | Deciding | the set is whole (`exact`), or ~8 s passed | the re-read loop in `seen` (today's fix), then `refresh` → `upsert` |
-| Deciding | Escalated | the brain says `escalate`, the 90/10 rule or policy says so, or no word in 40 s | `recommend` + `questions::decide`, the timer in `upsert` |
+| Deciding | Escalated | the brain says `escalate`, the 90/10 rule or policy says so, or no word in time (a dialog 40 s; what is asked of the tower that gave the work, ten minutes) | `recommend` + `questions::decide`, the timer in `upsert` |
 | Deciding | Auto | the brain says `auto` and the rules allow it | `recommend` |
 | Auto | Answering{Tower} | auto-answer starts | `auto_answer` → `answer_as(auto)` |
 | Auto / Answering{Tower} | Escalated | the screen now needs the user (`Held`), or typing failed | `escalate` |

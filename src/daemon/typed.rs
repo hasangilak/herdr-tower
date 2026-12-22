@@ -66,6 +66,44 @@ impl Typed {
     }
 }
 
+/// What typed a text (`Typed::by`): an instruction the user gave in the
+/// panel, on the phone or in a shell of theirs.
+pub const QUEUE: &str = "queue";
+/// A note of the tower's own, or a message from another session: nobody's order.
+pub const NOTE: &str = "note";
+/// An instruction of a tower's (its name follows).
+const TOWERS: &str = "the queue, for ";
+
+/// `Typed::by` for an instruction `tower` gave.
+pub fn by_tower(tower: &str) -> String {
+    format!("{TOWERS}{tower}")
+}
+
+/// Whose word a session works on from a prompt on.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Order {
+    User,
+    /// A tower's, by its name.
+    Tower(String),
+    /// Nobody's: it goes on with what it had (its own background work came
+    /// back, another session wrote to it, a note of the tower's; and an
+    /// answer or a first task, which are said where they are given).
+    Same,
+}
+
+impl Whose {
+    /// Whose order it is. `brain_at`: the tower whose terminal has that address.
+    pub fn order(&self, brain_at: impl Fn(&str) -> Option<String>) -> Order {
+        match self {
+            Whose::User => Order::User,
+            Whose::Tower(by) if by == QUEUE => Order::User,
+            Whose::Tower(by) => by.strip_prefix(TOWERS).map_or(Order::Same, |t| Order::Tower(t.to_string())),
+            Whose::Terminal(at) => brain_at(at).map_or(Order::Same, Order::Tower),
+            Whose::Session => Order::Same,
+        }
+    }
+}
+
 /// Whose a prompt is.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Whose {
@@ -314,6 +352,21 @@ mod tests {
     use super::*;
 
     const T0: u64 = 1_000_000;
+
+    /// Whose word a session works on: the user's (typed there, or given in the panel), a tower's
+    /// (its instruction through the queue, or handed over in Herdr), or whose it was before.
+    #[test]
+    fn a_prompt_says_whose_order_it_is() {
+        let brains = |at: &str| (at == "t2").then(|| "tower-harbour".to_string());
+        let order = |w: Whose| w.order(brains);
+        assert_eq!(order(Whose::User), Order::User);
+        assert_eq!(order(Whose::Tower(QUEUE.into())), Order::User, "the panel's, the phone's");
+        assert_eq!(order(Whose::Tower(by_tower("tower-harbour"))), Order::Tower("tower-harbour".into()));
+        assert_eq!(order(Whose::Terminal("t2".into())), Order::Tower("tower-harbour".into()));
+        for same in [Whose::Terminal("t7h".into()), Whose::Session, Whose::Tower(NOTE.into()), Whose::Tower("reply".into()), Whose::Tower("start".into())] {
+            assert_eq!(order(same.clone()), Order::Same, "{same:?}");
+        }
+    }
 
     #[test]
     fn an_agents_own_message_from_another_session_is_never_the_users() {

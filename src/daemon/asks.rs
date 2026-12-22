@@ -396,13 +396,53 @@ struct Waits {
     /// A question at the end of a turn that the brain didn't decide on in
     /// this long goes to the user as it is (a dialog waits `DIALOG_MS`).
     brain_ms: u64,
+    /// One put to the tower whose instruction its turn was on, that this
+    /// tower didn't answer in this long, goes to the user as well.
+    tower_ms: u64,
     /// An answered card is there this long, then it goes.
     card_ms: u64,
 }
 
 impl Default for Waits {
     fn default() -> Waits {
-        Waits { screen_ms: 700, words_ms: 6_000, brain_ms: TEXT_BRAIN_MS, card_ms: 3_000 }
+        Waits { screen_ms: 700, words_ms: 6_000, brain_ms: TEXT_BRAIN_MS, tower_ms: TOWER_MS, card_ms: 3_000 }
+    }
+}
+
+/// How long the tower whose instruction started a turn has to answer what
+/// the session asks at its end, before the user is asked.
+const TOWER_MS: u64 = 10 * 60_000;
+
+/// The time the waits here go by: the Mac's, or one that a test sets forward
+/// itself, so that nothing in it depends on how busy the Mac is.
+#[derive(Debug, Clone, Default)]
+struct Clock(Option<Arc<AtomicU64>>);
+
+impl Clock {
+    fn now(&self) -> u64 {
+        self.0.as_ref().map_or_else(crate::history::now_ms, |t| t.load(Ordering::SeqCst))
+    }
+
+    /// Until `until` (a time of its own `now`).
+    fn wait(&self, until: u64) {
+        let nap = |ms| std::thread::sleep(std::time::Duration::from_millis(ms));
+        let Some(t) = &self.0 else { return nap(until.saturating_sub(self.now())) };
+        let began = std::time::Instant::now();
+        // (Its test is over long since: nobody sets it forward any more.)
+        while t.load(Ordering::SeqCst) < until && began.elapsed().as_secs() < 120 {
+            nap(2);
+        }
+    }
+
+    /// One that stands still until it is set `forward`.
+    #[cfg(test)]
+    fn still() -> Clock {
+        Clock(Some(Arc::new(AtomicU64::new(crate::history::now_ms()))))
+    }
+
+    #[cfg(test)]
+    fn forward(&self, ms: u64) {
+        self.0.as_ref().expect("a clock that stands still").fetch_add(ms, Ordering::SeqCst);
     }
 }
 
@@ -633,6 +673,8 @@ pub struct Asks {
     notify: Arc<std::sync::OnceLock<Notify>>,
     /// Tells the brain (`[question] …`); tests keep what it would have been told.
     brain: Note,
+    /// Hands a note to one tower, by its name (an error: it isn't there, or can't take one).
+    towers: Arc<dyn Fn(&str, &str) -> Result<()> + Send + Sync>,
     /// What needs the user, one decision per key: the sets that are theirs
     /// go there (none: tests that keep no decisions).
     decisions: Arc<std::sync::OnceLock<super::decisions::Decisions>>,
@@ -646,6 +688,7 @@ pub struct Asks {
     /// What of an answer is a request there; tests keep it.
     requested: Requested,
     waits: Waits,
+    clock: Clock,
     covers: Covers,
     /// The buttons of a card that is the user's with nothing to tap (`give_buttons`).
     choices: Choices,
@@ -768,6 +811,7 @@ impl Asks {
             hub,
             notify: Arc::new(std::sync::OnceLock::new()),
             brain,
+            towers: Arc::new(|tower: &str, text: &str| super::brains::note_named(tower, text)),
             decisions: Arc::default(),
             screen: Arc::new(|address: &str| hc::run(&["read", address, "--lines", "60"]).ok().filter(|o| o.code == 0).map(|o| o.stdout)),
             status_of: Arc::new(|address: &str| hc::get(address).map(|t| hc::status_live(&t)).unwrap_or(SessionStatus::Gone)),
@@ -780,6 +824,7 @@ impl Asks {
             }),
             requested: Arc::new(super::agendas::answered_on_card),
             waits: Waits::default(),
+            clock: Clock::default(),
             covers: Arc::new(crate::covered::answers_held),
             // (Tests never ask the model: they give their own, else the generic buttons stay.)
             choices: if cfg!(test) { Arc::new(|_: &str, _: &str, _: &str| -> Result<Vec<questions::Rec>> { bail!("no model in tests") }) } else { Arc::new(crate::choices::derive) },
@@ -1062,7 +1107,7 @@ impl Asks {
                 // The brain was told, and may never answer now: the usual wait, from when it was read.
                 // A question at the end of a turn too: never left with nobody to decide it.
                 Decision::Deciding => {
-                    let limit = if set.kind == "text" { self.waits.brain_ms } else { DIALOG_MS };
+                    let limit = self.word_ms(&set);
                     self.left_to_the_user(&set, limit.saturating_sub(now_ms.saturating_sub(set.at_ms)).max(5_000));
                 }
                 // The tower was to answer it, and stopped first: not typed after a
@@ -1263,6 +1308,9 @@ impl Asks {
                 match (self.types)(address, &r.words()) {
                     Ok(()) => {
                         eprintln!("[questions] {address}: the waiting reply to {} went in", r.set);
+                        if !r.own {
+                            spoke_in(address, Some(t));
+                        }
                         self.inner.lock().unwrap_or_else(|e| e.into_inner()).replied(&r.set);
                         // The session works on it from now on.
                         if let Some(words) = &r.request {
@@ -1330,7 +1378,7 @@ impl Asks {
         if !self.list().iter().any(|s| s.session == address && s.kind == "text") {
             return;
         }
-        let seen_ms = crate::history::now_ms();
+        let seen_ms = self.clock.now();
         {
             let mut i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if i.went_on.contains_key(address) {
@@ -1360,7 +1408,7 @@ impl Asks {
                     }
                     return;
                 }
-                let now = crate::history::now_ms();
+                let now = me.clock.now();
                 if not_the_users(&i, &address, turn, now) {
                     i.went_on.insert(address.clone(), WentOn::Kept);
                     eprintln!("[questions] {address} works on a prompt that isn't the user's: its question stays open");
@@ -1564,7 +1612,7 @@ impl Asks {
         }
         self.event("update", set.as_ref(), id);
         if let Some(s) = set.filter(|s| s.state.decision == Decision::Deciding) {
-            self.left_to_the_user(&s, self.waits.brain_ms);
+            self.left_to_the_user(&s, self.word_ms(&s));
         }
         (self.record)(crate::history::Entry {
             kind: "queue".into(),
@@ -1603,7 +1651,16 @@ impl Asks {
 
     /// `set` is the user's after `wait` ms, unless it is decided by then.
     fn left_to_the_user(&self, set: &QuestionSet, wait: u64) {
-        self.left_undecided(&set.id, wait);
+        self.left_undecided(set, wait);
+    }
+
+    /// How long whoever is asked about `set` first has to say something.
+    fn word_ms(&self, set: &QuestionSet) -> u64 {
+        match set.kind.as_str() {
+            "text" if !set.asks_tower.is_empty() => self.waits.tower_ms,
+            "text" => self.waits.brain_ms,
+            _ => DIALOG_MS,
+        }
     }
 
     /// Reads a session's dialog again (after an answer, or a new status line).
@@ -1679,97 +1736,159 @@ impl Asks {
             };
             // A turn the user started in its own terminal: the user is in that conversation.
             let own = super::typed::users_turn(&address);
-            let context = crate::history::jobs(&crate::history::load()).into_iter().find(|j| j.session == address).map(|j| j.title).unwrap_or_default();
-            let waits = questions::waits_for_user(&message);
+            // One a tower's instruction started: that tower is in it, and what it asks is its to answer first.
+            let tower = if own { None } else { me.asked_first(&address, &message) };
+            let was = crate::history::jobs(&crate::history::load()).into_iter().find(|j| j.session == address).map(|j| j.title).unwrap_or_default();
             let watched = reported.lock().unwrap_or_else(|e| e.into_inner()).contains(&address);
             let (name, space) = (hc::spoken_name(&t), crate::spaces::space_of(&t));
-            // Its last step was a command Claude Code refused by itself: a card says so.
-            let context = me.after_refusal(&address, &name, space.clone(), &t, &message, waits.is_some(), context, watched, own);
-            // A merge on hold whose PR it names: the session posted something new about it.
-            if let Some(d) = me.decisions.get() {
-                d.posted(space.as_deref(), &address, &name, &message);
-            }
-            // It only says it is ready: that hands the user nothing.
-            let ready = questions::ready_only(&message);
-            // PRs it opened (or ends on): chips in the chat, waiting for the user's merge.
-            let mut found = crate::prs::links(&format!("{message}\n{}", turn_transcript(&address, &t)));
-            // Its wait asks for a merge of a PR it names only by number ("My PR #1398 is still waiting for
-            // your merge"): that PR's merge card is what the user acts on, never a second card (13 Nov: six).
-            let asks_merge = waits.as_deref().filter(|_| !ready).is_some_and(|r| r.to_lowercase().contains("merg"));
-            let by_number = match (asks_merge, crate::prs::daemon()) {
-                (true, Some(store)) => crate::prs::named_in(&store.list(), waits.as_deref().unwrap_or(""), &address, space.as_deref()),
-                _ => vec![],
+            // Its last step was a command Claude Code refused by itself: a card says so, and it is the
+            // user's, whoever gave the session its work (that nobody answered in time is why it stopped).
+            let waits = questions::waits_for_user(&message).is_some();
+            let context = me.after_refusal(&address, &name, space.clone(), &t, &message, waits, was.clone(), watched, own);
+            let tower = tower.filter(|_| context == was);
+            let end = TurnEnd {
+                own,
+                tower,
+                context,
+                watched,
+                name,
+                space,
+                created_ms: hc::created_ms(&t),
+                turn: turn_transcript(&address, &t),
+                message,
+                address,
             };
-            // PRs it opened that the tower found while this turn went on (`owners::Sweep`): its turn ends on them.
-            let mid_turn = crate::prs::daemon().map(|s| s.take_mid_turn(&address)).unwrap_or_default();
-            for pr in by_number.into_iter().chain(mid_turn) {
-                if !found.contains(&pr) {
-                    found.push(pr);
+            me.ended(end, crate::prs::daemon());
+        });
+    }
+
+    /// What a turn's end comes to (`finished`), with the tower's PRs (`store`).
+    fn ended(&self, end: TurnEnd, store: Option<&crate::prs::Prs>) {
+        let TurnEnd { address, name, space, message, turn, context, created_ms, watched, own, tower } = end;
+        let waits = questions::waits_for_user(&message);
+        // A merge on hold whose PR it names: the session posted something new about it.
+        if let Some(d) = self.decisions.get() {
+            d.posted(space.as_deref(), &address, &name, &message);
+        }
+        // It only says it is ready: that hands the user nothing.
+        let ready = questions::ready_only(&message);
+        // PRs it opened (or ends on): chips in the chat, waiting for the user's merge.
+        let mut found = crate::prs::links(&format!("{message}\n{turn}"));
+        // Its wait asks for a merge of a PR it names only by number ("My PR #1398 is still waiting for
+        // your merge"): that PR's merge card is what the user acts on, never a second card (13 Nov: six).
+        let asks_merge = waits.as_deref().filter(|_| !ready).is_some_and(|r| r.to_lowercase().contains("merg"));
+        let by_number = match (asks_merge, store) {
+            (true, Some(store)) => crate::prs::named_in(&store.list(), waits.as_deref().unwrap_or(""), &address, space.as_deref()),
+            _ => vec![],
+        };
+        // PRs it opened that the tower found while this turn went on (`owners::Sweep`): its turn ends on them.
+        let mid_turn = store.map(|s| s.take_mid_turn(&address)).unwrap_or_default();
+        for pr in by_number.into_iter().chain(mid_turn) {
+            if !found.contains(&pr) {
+                found.push(pr);
+            }
+        }
+        // It waits for a yes to a dev deploy, or for the deploy label on its PR into dev: the tower's
+        // own yes (the PR's merge, when it waits for that too, has its card from its chip).
+        if let Some(request) = waits.as_deref().filter(|_| !ready && !own && self.policy() != "ask-everything") {
+            let mut set = questions::wait_set(&address, &name, &message, request, &context);
+            set.space = space.clone();
+            if crate::deploys::asked(&set).is_some() {
+                if !found.is_empty()
+                    && let Some(store) = store
+                {
+                    store.mentioned(&found, &address, &name, space.as_deref(), true);
                 }
-            }
-            // It waits for a yes to a dev deploy, or for the deploy label on its PR into dev: the tower's
-            // own yes (the PR's merge, when it waits for that too, has its card from its chip).
-            if let Some(request) = waits.as_deref().filter(|_| !ready && !own && me.policy() != "ask-everything") {
-                let mut set = questions::wait_set(&address, &name, &message, request, &context);
-                set.space = space.clone();
-                if crate::deploys::asked(&set).is_some() {
-                    if !found.is_empty()
-                        && let Some(store) = crate::prs::daemon()
-                    {
-                        store.mentioned(&found, &address, &name, space.as_deref(), true);
-                    }
-                    if let Some(crate::deploys::Read::Yes(_)) = me.deploy_read(&set) {
-                        set.at_ms = crate::history::now_ms();
-                        set.created_ms = hc::created_ms(&t);
-                        me.deploy_wait(set);
-                        return;
-                    }
-                }
-            }
-            if !found.is_empty()
-                && let Some(store) = crate::prs::daemon()
-            {
-                let open = store.mentioned(&found, &address, &name, space.as_deref(), true);
-                // Its wait is the merge (or it just ended on the PR): the chip is what the user acts on.
-                let on_merge = waits.as_deref().filter(|_| !ready).is_none_or(|r| r.to_lowercase().contains("merg"));
-                if !open.is_empty() && on_merge {
-                    // One merge decision per repo and space: said when it first appears.
-                    let tells = match me.decisions.get() {
-                        Some(d) => d.tells_merge(&open, !watched),
-                        None => !watched,
-                    };
-                    if tells {
-                        me.tell(&address, &pr_line(&name, &open));
-                    }
-                    // (What may be asked beside the merge is read all the same.)
-                    if waits.is_some() || questions::may_wait(&message).is_none() {
-                        return;
-                    }
-                }
-            }
-            // Idle is not blocked: no card, no alert, no decision.
-            if idle_ready(&address, &message) {
-                eprintln!("[questions] {address} ({name}) is ready: it only says it waits for instructions, and nothing was asked of it");
-                me.shared.record(&address, &format!("{name} is ready"), "ready");
-                return;
-            }
-            if let Some(request) = waits {
-                // What the brain raised about this session already is what it waits for: that card, not a second one.
-                if !own && let Some(id) = me.decisions.get().and_then(|d| d.waits_on_raised(&address)) {
-                    eprintln!("[questions] {address} ({name}) waits for the user, on {id} (raised already): {request}");
-                    let (a, r) = (address.clone(), request.clone());
-                    crate::history::later(move || crate::history::job_follow(&a, crate::history::JobState::Blocked, &r));
+                if let Some(crate::deploys::Read::Yes(_)) = self.deploy_read(&set) {
+                    set.at_ms = crate::history::now_ms();
+                    set.created_ms = created_ms;
+                    self.deploy_wait(set);
                     return;
                 }
-                me.waiting_in(space, &address, &name, hc::created_ms(&t), &message, &request, &context, watched, own);
+            }
+        }
+        let (mut waits, mut maybe) = (waits, None);
+        if !found.is_empty()
+            && let Some(store) = store
+        {
+            let open = store.mentioned(&found, &address, &name, space.as_deref(), true);
+            // Its wait is the merge (or it just ended on the PR): the chip is what the user acts on.
+            let on_merge = waits.as_deref().filter(|_| !ready).is_none_or(|r| r.to_lowercase().contains("merg"));
+            if !open.is_empty() && on_merge {
+                // One merge decision per repo and space: said when it first appears.
+                let tells = match self.decisions.get() {
+                    Some(d) => d.tells_merge(&open, !watched),
+                    None => !watched,
+                };
+                if tells {
+                    self.tell(&address, &pr_line(&name, &open));
+                }
+                match beside_merges(&message, waits.as_deref().filter(|_| !ready), &open) {
+                    Beside::Nothing => return,
+                    // (The merge is asked on its card: what the brain reads is the whole message.)
+                    Beside::Question => waits = None,
+                    Beside::Maybe(r) => (waits, maybe) = (None, Some(r)),
+                }
+            }
+        }
+        // Idle is not blocked: no card, no alert, no decision.
+        if idle_ready(&address, &message) {
+            eprintln!("[questions] {address} ({name}) is ready: it only says it waits for instructions, and nothing was asked of it");
+            self.shared.record(&address, &format!("{name} is ready"), "ready");
+            return;
+        }
+        if let Some(request) = waits {
+            // What the brain raised about this session already is what it waits for: that card, not a second one.
+            if !own && let Some(id) = self.decisions.get().and_then(|d| d.waits_on_raised(&address)) {
+                eprintln!("[questions] {address} ({name}) waits for the user, on {id} (raised already): {request}");
+                let (a, r) = (address.clone(), request.clone());
+                crate::history::later(move || crate::history::job_follow(&a, crate::history::JobState::Blocked, &r));
                 return;
             }
-            let Some(mut set) = questions::turn_question(&address, &name, &message, &context) else { return };
-            set.at_ms = crate::history::now_ms();
-            set.created_ms = hc::created_ms(&t);
-            set.space = space;
-            me.asked_after(set, own);
-        });
+            if let Some(tower) = tower {
+                let mut set = questions::wait_set(&address, &name, &message, &request, &context);
+                (set.at_ms, set.created_ms, set.space) = (self.clock.now(), created_ms, space);
+                self.put_to(set, &tower);
+                return;
+            }
+            self.waiting_in(space, &address, &name, created_ms, &message, &request, &context, watched, own);
+            return;
+        }
+        let read = match maybe {
+            Some(r) => Some(questions::doubt_set(&address, &name, &message, &r, &context)),
+            None => questions::turn_question(&address, &name, &message, &context),
+        };
+        let Some(mut set) = read else { return };
+        set.at_ms = self.clock.now();
+        set.created_ms = created_ms;
+        set.space = space;
+        match tower {
+            Some(tower) => self.put_to(set, &tower),
+            None => self.asked_after(set, own),
+        };
+    }
+
+    /// The tower that is asked first what `session` asks at the end of its
+    /// turn (`message`): the one whose instruction it works on. None: the
+    /// user spoke there, or nobody knows whose word it works on; it asks
+    /// something that is the user's whoever asked for the work
+    /// (`questions::the_users`); or they decide everything themselves.
+    pub fn asked_first(&self, session: &str, message: &str) -> Option<String> {
+        let tower = super::sessions::registry().get(session).map(|s| s.works_for).filter(|t| !t.is_empty())?;
+        (self.policy() != "ask-everything" && !questions::the_users(message)).then_some(tower)
+    }
+
+    /// A question or a wait at the end of a turn that `tower`'s instruction
+    /// started: "your answer" there means that tower's, not the user's. It is
+    /// put to that tower, as the quiet note any question is, with the end of
+    /// the message whole; only what it passes on, or doesn't answer in ten
+    /// minutes (`Waits::tower_ms`), is the user's.
+    fn put_to(&self, mut set: QuestionSet, tower: &str) -> QuestionSet {
+        set.state.decision = Decision::Deciding;
+        set.reason = questions::ASKED_TOWER.into();
+        set.asks_tower = tower.into();
+        eprintln!("[questions] {} ({}) asks at the end of a turn {tower} started: that tower first: {}", set.session, set.name, set.title);
+        self.upsert(set)
     }
 
     /// A question a session's message asks at the end of its turn: a card,
@@ -1813,7 +1932,7 @@ impl Asks {
     #[allow(clippy::too_many_arguments)]
     fn waiting_in(&self, space: Option<String>, address: &str, name: &str, created_ms: Option<u64>, message: &str, request: &str, context: &str, watched: bool, own: bool) -> Option<QuestionSet> {
         let mut set = questions::wait_set(address, name, message, request, context);
-        set.at_ms = crate::history::now_ms();
+        set.at_ms = self.clock.now();
         set.created_ms = created_ms;
         set.space = space;
         // A dev deploy the tower would say yes to, but for a migration or the user's word to wait: the card says so.
@@ -1873,6 +1992,8 @@ impl Asks {
                     i.came.entry(set.id.clone()).or_insert(read);
                     let o = &i.sets[k];
                     set.recommendations = o.recommendations.clone();
+                    set.asks_tower = o.asks_tower.clone();
+                    set.passed_on = o.passed_on;
                     set.reason = o.reason.clone();
                     set.scores = o.scores.clone();
                     set.answered_with = o.answered_with.clone();
@@ -1990,13 +2111,13 @@ impl Asks {
         }
         // A command the rule finds nothing in is read before anybody is asked about it.
         let first = note && self.read_command(&set);
-        if note && !first {
-            self.ask_brain(&set);
-        }
         // No word from the brain in time: a newly shown dialog goes to the user as it is; so does a
         // question at the end of a turn (the brain may be busy, out of usage, or restarting).
         if new && set.state.decision == Decision::Deciding {
-            self.left_undecided(&set.id, if set.kind == "text" { self.waits.brain_ms } else { DIALOG_MS } + if first { READER_MS } else { 0 });
+            self.left_to_the_user(&set, self.word_ms(&set) + if first { READER_MS } else { 0 });
+        }
+        if note && !first {
+            self.ask_brain(&set);
         }
         set
     }
@@ -2011,6 +2132,16 @@ impl Asks {
         // (It is refused by itself when nobody answers: looked at as any other, and no card.)
         let passes = if self.passing(set).is_some() { " withdraws=yes" } else { "" };
         let text = format!("{text}{names}{passes} policy={}", self.policy());
+        if !set.asks_tower.is_empty() {
+            let (me, set) = (self.clone(), set.clone());
+            std::thread::spawn(move || {
+                if let Err(e) = (me.towers)(&set.asks_tower, &text) {
+                    eprintln!("[questions] {}: {} can't take it: {e:#}", set.id, set.asks_tower);
+                    me.escalate(&set.id, &after_all(&set, questions::NO_TOWER));
+                }
+            });
+            return;
+        }
         let brain = self.brain.clone();
         std::thread::spawn(move || brain(&text));
     }
@@ -2147,7 +2278,7 @@ impl Asks {
     /// record follows in a moment with what was chosen: what the screen shows
     /// for a dialog, the words the user typed for a text question.
     fn answered_there(&self, sets: Vec<QuestionSet>) {
-        let now = crate::history::now_ms();
+        let now = self.clock.now();
         for set in sets {
             let decided = self.decisions.get().map(|d| d.answered_in_terminal(&set.id)).unwrap_or_default();
             let (decision, over) = match decided.first() {
@@ -2253,15 +2384,49 @@ impl Asks {
                         continue;
                     }
                     let what = format!("answered through the tower: {}", clip(message.trim(), 200));
-                    // Its session leaves its decision (over when nobody else asks the same), answered with it.
-                    let left = self.decisions.get().map(|d| d.passed_on(&s.id, &what)).unwrap_or_default();
-                    self.close_where(session, |x| x.id == s.id, |_| CloseWhy::Settled { what: what.clone() }, true);
-                    let cards: Vec<String> = left.iter().map(|(d, over)| format!("{d}{}", if *over { " (over)" } else { " (others still wait)" })).collect();
-                    eprintln!("[questions] {} ({session}): {what}: settled; its card: {}", s.id, if cards.is_empty() { "none".to_string() } else { cards.join(", ") });
+                    self.passed_on(&s, &what);
                     out.push(s.id.clone());
                 }
                 Ok(false) => eprintln!("[questions] {} ({session}): what the tower passed on doesn't answer it: it stays open", s.id),
                 Err(e) => eprintln!("[questions] {} ({session}): couldn't tell whether what the tower passed on answers it ({e:#}): it stays open", s.id),
+            }
+        }
+        out
+    }
+
+    /// What was typed into its session answers `s` (`what`): settled, and its decision with it.
+    fn passed_on(&self, s: &QuestionSet, what: &str) {
+        // Its session leaves its decision (over when nobody else asks the same), answered with it.
+        let left = self.decisions.get().map(|d| d.passed_on(&s.id, what)).unwrap_or_default();
+        self.close_where(&s.session, |x| x.id == s.id, |_| CloseWhy::Settled { what: what.to_string() }, true);
+        let cards: Vec<String> = left.iter().map(|(d, over)| format!("{d}{}", if *over { " (over)" } else { " (others still wait)" })).collect();
+        eprintln!("[questions] {} ({}): {what}: settled; its card: {}", s.id, s.session, if cards.is_empty() { "none".to_string() } else { cards.join(", ") });
+    }
+
+    /// The user did nothing yet with the card `set` stands in (`Decision::touched`).
+    fn untouched(&self, set: &QuestionSet) -> bool {
+        self.decisions.get().is_none_or(|d| d.for_question(&set.id).iter().filter_map(|c| d.get(c)).all(|c| !c.touched()))
+    }
+
+    /// `tower` gave `session` another instruction (`message`, `tower queue`):
+    /// what the session had asked that tower at the end of its turn is
+    /// answered by it, when the message answers it (`relays`: one headless
+    /// call). Also when the card came up because the tower took longer than
+    /// it had: it was never the user's question. One the tower passed on is
+    /// theirs, and any other message leaves it open. The sets settled.
+    pub fn told_by_tower(&self, tower: &str, session: &str, message: &str) -> Vec<String> {
+        let its = |s: &QuestionSet| s.session == session && s.asks_tower == tower && s.state.phase == Phase::Open && (s.state.decision == Decision::Deciding || late(s) && self.untouched(s));
+        let mut out = vec![];
+        for s in self.list().into_iter().filter(its) {
+            match (self.relays)(&s.name, &format!("{}\n\n(The end of its message:) {}", s.title, s.detail), "", message) {
+                // (Passed on, or answered by the user, while the model was asked: theirs.)
+                Ok(true) if self.get(&s.id).is_some_and(|now| its(&now)) => {
+                    self.passed_on(&s, &format!("answered by the tower that gave it the work: {}", clip(message.trim(), 200)));
+                    out.push(s.id.clone());
+                }
+                Ok(true) => eprintln!("[questions] {} ({session}): {tower} answered it, but it was over (or the user's) already", s.id),
+                Ok(false) => eprintln!("[questions] {} ({session}): what {tower} wrote doesn't answer it: it stays open", s.id),
+                Err(e) => eprintln!("[questions] {} ({session}): couldn't tell whether what {tower} wrote answers it ({e:#}): it stays open", s.id),
             }
         }
         out
@@ -2282,12 +2447,12 @@ impl Asks {
             }
             let chosen = if x.set.kind == "text" {
                 // The words come with the prompt hook, which may be a moment behind the radar.
-                let until = crate::history::now_ms() + me.waits.words_ms;
+                let until = me.clock.now() + me.waits.words_ms;
                 loop {
                     match me.there(&id) {
                         Some(x) if x.words.is_some() || x.not_users => break x.words,
                         None => return,
-                        Some(_) if crate::history::now_ms() >= until => break None,
+                        Some(_) if me.clock.now() >= until => break None,
                         Some(_) => std::thread::sleep(std::time::Duration::from_millis(100)),
                     }
                 }
@@ -2436,7 +2601,7 @@ impl Asks {
     /// turn stays open while it works on it (`went_on`), and one the radar
     /// closed a moment ago was not the user's to have answered there.
     pub fn typed_by_tower(&self, address: &str, turn: Option<u64>) {
-        let now = crate::history::now_ms();
+        let now = self.clock.now();
         let mut i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         i.not_users.insert(address.to_string(), (now, turn));
         if matches!(i.went_on.get(address), Some(WentOn::Waiting(_))) {
@@ -2492,13 +2657,33 @@ impl Asks {
     /// `recommend`, with the brain's risk and confidence (`said`): scored,
     /// floored by the tower, decided by `[scoring]` (`questions::decide_scored`).
     pub fn recommend_scored(&self, id: &str, v: &Value, decision: Option<&str>, reason: &str, none: bool, said: &questions::Said) -> Result<QuestionSet> {
+        self.recommend_from(None, id, v, decision, reason, none, said)
+    }
+
+    /// `recommend_scored`, by the tower called `who` (None: no tower's
+    /// terminal). What a session asked that very tower at the end of a turn
+    /// it started is its to take back (`none`) also when it is a card by now:
+    /// one it was late for, or passed on itself though no rule kept it for the
+    /// user, as long as the user did nothing with it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn recommend_from(&self, who: Option<&str>, id: &str, v: &Value, decision: Option<&str>, reason: &str, none: bool, said: &questions::Said) -> Result<QuestionSet> {
         let Some(set) = self.get(id) else {
             match self.past(id) {
                 Some(p) => bail!("{id} is over: {}", late_of(&p)),
                 None => bail!("no open question set {id}"),
             }
         };
-        if set.state.decision != Decision::Deciding {
+        // A card of the user's, that this tower was asked first.
+        let its_card = !set.asks_tower.is_empty() && who == Some(set.asks_tower.as_str()) && (&set.state.phase, set.state.decision) == (&Phase::Open, Decision::Escalated);
+        if its_card && !self.untouched(&set) {
+            bail!("{id} is the user's card by now, and they have done something with it (typed on it, or put it on hold): it stays theirs");
+        }
+        // (What a rule or its scores left to the user isn't this tower's to close.)
+        let late_word = its_card && (late(&set) || (none && set.passed_on));
+        if its_card && none && !late_word {
+            bail!("{id} is the user's to decide ({}), so it stays theirs", set.reason);
+        }
+        if set.state.decision != Decision::Deciding && !late_word {
             bail!("{id} is decided already ({})", set.decision.unwrap_or_default());
         }
         if none {
@@ -2506,12 +2691,20 @@ impl Asks {
                 bail!("--none is for a message that turned out to ask nothing; a dialog always asks");
             }
             // It asks the user outright ("Want me to …?"): theirs, whatever the brain read in it.
-            if questions::asks_directly(if set.detail.trim().is_empty() { &set.title } else { &set.detail }) {
+            // (Asked of a tower, that "you" is the tower: its word is enough.)
+            if set.asks_tower.is_empty() && questions::asks_directly(if set.detail.trim().is_empty() { &set.title } else { &set.detail }) {
                 eprintln!("[questions] {id}: the brain says {} asks nothing, but it asks the user outright: theirs", set.session);
                 self.escalate(id, "it asks you directly");
                 return Ok(self.get(id).unwrap_or(set));
             }
-            self.close_where(&set.session, |s| s.id == id, |_| CloseWhy::NothingAsked, true);
+            if late_word {
+                self.passed_on(&set, "the tower that gave it the work saw to it");
+            } else {
+                self.close_where(&set.session, |s| s.id == id, |_| CloseWhy::NothingAsked, true);
+            }
+            if !set.asks_tower.is_empty() {
+                super::agendas::seen_to(&set.session);
+            }
             eprintln!("[questions] {id}: the brain says {} asks nothing", set.session);
             // Written down all the same, so a question read as none is never gone without a trace.
             (self.record)(crate::history::Entry {
@@ -2520,7 +2713,12 @@ impl Asks {
                 name: Some(set.name.clone()).filter(|n| !n.is_empty()),
                 space: set.space.clone(),
                 status: Some("nothing-asked".into()),
-                text: format!("{} ended its turn on what reads as a question; the tower found nothing for you in it: {}", if set.name.is_empty() { &set.session } else { &set.name }, crate::agenda::clip(&set.title, 200)),
+                text: format!(
+                    "{} ended its turn on what reads as a question; {}: {}",
+                    if set.name.is_empty() { &set.session } else { &set.name },
+                    if set.asks_tower.is_empty() { "the tower found nothing for you in it" } else { "it was for the tower that gave it the work, which saw to it" },
+                    crate::agenda::clip(&set.title, 200)
+                ),
                 record: true,
                 ..Default::default()
             });
@@ -2552,6 +2750,7 @@ impl Asks {
             let mut i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let policy = i.policy.clone();
             let Some(s) = i.sets.iter_mut().find(|s| s.id == id) else { bail!("no open question set {id}") };
+            let was = s.clone();
             if let Some(t) = tabs {
                 s.title = t.first().map(|t| t.question.clone()).unwrap_or_default();
                 s.tabs = t;
@@ -2570,7 +2769,14 @@ impl Asks {
             s.recommendations = Some(recs);
             s.asks = crate::agenda::clip(said.asks.trim(), 80);
             let learned = self.learning.lock().unwrap_or_else(|e| e.into_inner()).0.clone();
-            let (d, why, scores) = questions::decide_scored(s, decision, reason, &policy, said, &thresholds(), &learned, cwd_of(&s.session).as_deref());
+            let (d, why, mut scores) = questions::decide_scored(s, decision, reason, &policy, said, &thresholds(), &learned, cwd_of(&s.session).as_deref());
+            // The tower that was asked passes it on, or it is on the user's list: theirs, however sure that tower is of its answer.
+            let (d, why) = match (s.asks_tower.is_empty() || d != "auto", decision == Some("escalate"), questions::kept(s)) {
+                (false, true, _) => ("escalate".to_string(), if reason.trim().is_empty() { questions::PASSED_ON.to_string() } else { reason.trim().to_string() }),
+                (false, _, true) => ("escalate".to_string(), questions::ON_THE_LIST.to_string()),
+                _ => (d, why),
+            };
+            (scores.decided, scores.decided_why) = (d.clone(), why.clone());
             let (d, why) = match (&own, &deploy) {
                 _ if theirs => ("escalate".to_string(), questions::DOES_WAIT.to_string()),
                 (Some(yes), _) => ("auto".to_string(), yes.clone()),
@@ -2584,8 +2790,22 @@ impl Asks {
             eprintln!("[questions] {id}: {} ({}): {d}, {why}", scores.line, scores.risk_why);
             // (The escalate list scores every deploy high: the tower's own yes to a dev one says why instead.)
             s.scores = own.is_none().then_some(scores);
+            if late_word {
+                // The user has its card by now: the tower's answer takes it away, anything else leaves it as it is.
+                if d != "auto" || !late(&was) {
+                    *s = was;
+                    bail!("{id} is the user's card by now (it had no word in ten minutes), and stays theirs: {why}");
+                }
+                s.state.decision = Decision::Deciding;
+            }
+            // Passed on by the tower that was asked, and only by it: even sure of its answer, no rule would have held that back.
+            let own_accord = !s.asks_tower.is_empty() && decision == Some("escalate") && d == "escalate" && !questions::kept(s) && {
+                let sure = questions::Said { confidence: said.confidence.map(|_| 1.0), ..said.clone() };
+                questions::decide_scored(s, Some("auto"), reason, &policy, &sure, &thresholds(), &learned, cwd_of(&s.session).as_deref()).0 == "auto"
+            };
             if !passes || d == "auto" {
                 card::apply(s, &Ev::Decide { auto: d == "auto" }).map_err(|e| anyhow::anyhow!("{id}: {e}"))?;
+                s.passed_on = own_accord;
                 s.reason = why;
             }
             s.clone()
@@ -2593,6 +2813,9 @@ impl Asks {
         // It waits for the merge of a PR that has its card: asked there, once, and nothing said of this one.
         if theirs && self.fold_waits_into_merges().iter().any(|f| f == id) {
             return Ok(set);
+        }
+        if late_word && let Some(d) = self.decisions.get() {
+            d.passed_on(id, "answered by the tower that gave it the work");
         }
         self.publish();
         self.event("update", Some(&set), id);
@@ -2810,6 +3033,11 @@ impl Asks {
         eprintln!("[questions] {id} goes to the user: {why}");
         self.publish();
         self.event("update", Some(&set), id);
+        // It waits for them now, as a wait that was theirs from the start does (`waiting_in`).
+        if questions::is_wait(why) {
+            let (a, r) = (set.session.clone(), set.title.clone());
+            crate::history::later(move || crate::history::job_follow(&a, crate::history::JobState::Blocked, &r));
+        }
         self.tell_escalated(&set);
         // Read, but with nothing to tap: buttons all the same.
         self.give_buttons(id);
@@ -3137,6 +3365,22 @@ fn clip(s: &str, n: usize) -> String {
     if flat.chars().count() <= n { flat } else { format!("{}…", flat.chars().take(n).collect::<String>().trim_end()) }
 }
 
+/// `s` was put to a tower, and is a card of the user's only because no word
+/// came from it in time: it was never their question, so that tower still answers it.
+fn late(s: &QuestionSet) -> bool {
+    !s.asks_tower.is_empty()
+        && s.state.phase == Phase::Open
+        && s.state.decision == Decision::Escalated
+        && (s.reason.contains(questions::NO_WORD) || s.reason.contains(questions::NO_TOWER))
+}
+
+/// Why `set`, put to a tower first, is the user's after all (`what`): a wait
+/// of its session's is one like any other from then on (`questions::is_wait`).
+fn after_all(set: &QuestionSet, what: &str) -> String {
+    let waits = questions::waits_for_user(&set.detail).is_some();
+    if waits { format!("{}: {what}", questions::WAITS) } else { what.to_string() }
+}
+
 /// What a late action on a set that is over is told.
 fn late_of(p: &QuestionSet) -> String {
     let who = if p.name.is_empty() { &p.session } else { &p.name };
@@ -3183,6 +3427,9 @@ impl Asks {
             // (Its turn begins while that is typed: when it went in is before.)
             let at_ms = crate::history::now_ms();
             (self.types)(&set.session, &text)?;
+            if by_user {
+                spoke_in(&set.session, t.as_ref());
+            }
             self.inner.lock().unwrap_or_else(|e| e.into_inner()).replied(&set.id);
             if let Some(words) = &request {
                 (self.requested)(&set.session, words, at_ms);
@@ -3224,6 +3471,11 @@ impl Asks {
         });
         Ok(done)
     }
+}
+
+/// The user's answer went into `session` (`t`: its terminal): the turn it starts is on their word.
+fn spoke_in(session: &str, t: Option<&Value>) {
+    super::sessions::registry().given(session, None, t.and_then(turn_of));
 }
 
 /// Types a reply into a session as the user would (no note saying who sent
@@ -3308,6 +3560,60 @@ fn turn_transcript(address: &str, t: &Value) -> String {
         return crate::prs::turn_text(&j);
     }
     String::new()
+}
+
+/// A turn that ended (`Asks::finished`): whose it was, and what it said.
+struct TurnEnd {
+    address: String,
+    name: String,
+    space: Option<String>,
+    /// Its last message, and all the turn said with the PRs it opened (`turn_transcript`).
+    message: String,
+    turn: String,
+    context: String,
+    created_ms: Option<u64>,
+    /// A watch's report told the brain of its wait.
+    watched: bool,
+    /// The user typed the turn in the session's own terminal.
+    own: bool,
+    /// The tower whose instruction started it (`Asks::asked_first`).
+    tower: Option<String>,
+}
+
+/// What the end of a turn asks beside the merge of its open PRs.
+#[derive(Debug, PartialEq)]
+enum Beside {
+    /// Nothing: their merge card is all of it.
+    Nothing,
+    /// A question: the brain reads the message.
+    Question,
+    /// This sentence asks for something, or may: the brain reads whether it
+    /// is more than the merge.
+    Maybe(String),
+}
+
+/// What `message` asks beside the merge of the PRs its turn ended on
+/// (`open`); `waits`: the request heard in it. Their merge card stands for the
+/// merge of one of them and for nothing else, so a PR in a message never
+/// keeps a question from the user: "PR #12 is open. Should the old prices
+/// stay?" asks, and "Please merge dev into main" is not #12's merge. In doubt
+/// there is something, and the brain reads it before the user gets a card: one
+/// too many costs a look, one too few a question nobody hears.
+fn beside_merges(message: &str, waits: Option<&str>, open: &[crate::prs::Pr]) -> Beside {
+    let asks = |r: &str, p: &crate::prs::Pr| crate::decisions::merge_ask(r, message, &p.repo, p.number, &p.base);
+    // ("Please review and merge #12": they look at it on its merge card, which a draft doesn't have.)
+    let looks = |r: &str, p: &crate::prs::Pr| !p.draft && crate::decisions::review_and_merge(r).is_some_and(|r| asks(&r, p));
+    let theirs = |r: &str| open.iter().any(|p| asks(r, p) || looks(r, p));
+    if let Some(r) = waits.filter(|r| !theirs(r)) {
+        return Beside::Maybe(r.to_string());
+    }
+    if questions::looks_like_question(message) {
+        return Beside::Question;
+    }
+    // Asked before the merge: "Please confirm the price list. Please merge #12."
+    let other = |all: Vec<String>| all.into_iter().find(|r| !theirs(r));
+    let asked = waits.and_then(|_| other(questions::waits_all(message)));
+    asked.or_else(|| questions::may_wait(message)).or_else(|| other(questions::may_wait_all(message))).map_or(Beside::Nothing, Beside::Maybe)
 }
 
 /// What is said of a session's turn that ended on open PRs: they wait for
@@ -3933,10 +4239,11 @@ pub(super) mod tests {
         let told = Arc::new(Mutex::new(vec![]));
         let t = told.clone();
         a.brain = Arc::new(move |text: &str| t.lock().unwrap_or_else(|e| e.into_inner()).push(text.to_string()));
-        // No screen is read (no hc), nothing is written, nobody waits long.
+        // No screen is read (no hc), no tower is written to, nothing is written, nobody waits long.
+        a.towers = Arc::new(|_: &str, _: &str| Ok(()));
         a.screen = Arc::new(|_: &str| None);
         a.record = Arc::new(|_: crate::history::Entry| ());
-        a.waits = Waits { screen_ms: 0, words_ms: 1_500, brain_ms: 400, card_ms: 3_000 };
+        a.waits = Waits { screen_ms: 0, words_ms: 1_500, brain_ms: 400, tower_ms: 1_500, card_ms: 3_000 };
         // No model: words that open with "no" or "yes" answer the reply the tower holds.
         a.covers = Arc::new(|_: &str, words: &str, _: &str| Ok(["no", "yes"].iter().any(|w| words.to_lowercase().starts_with(w))));
         (a, told)
@@ -3959,20 +4266,12 @@ pub(super) mod tests {
     #[test]
     fn a_turn_end_repeated_is_told_once_through_the_daemon() {
         let ask = "Please confirm the price list for the spring sale.";
-        let (a, d, user, _) = recording(None);
+        let (mut a, d, user, _) = recording(None);
+        a.clock = Clock::still();
         let one = a.waiting("tw-again", "shop", None, ask, ask, "", false).unwrap();
         let card = d.for_question(&one.id);
-        a.seen("tw-again", &Value::Null, &SessionStatus::parse("working"));
-        for _ in 0..100 {
-            if a.list().is_empty() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        a.typed_by_tower("tw-again", None);
-        std::thread::sleep(std::time::Duration::from_millis(1_800));
+        goes_on(&a, "tw-again");
         assert!(d.get(&card[0]).unwrap().unanswered(), "nobody answered it");
-        a.seen("tw-again", &Value::Null, &SessionStatus::parse("idle"));
         let two = a.waiting("tw-again", "shop", None, ask, ask, "", false).unwrap();
         assert_eq!(d.for_question(&two.id), card, "the same card: the phone stays silent");
         assert_eq!(user.lock().unwrap().len(), 1, "told once");
@@ -4047,7 +4346,8 @@ pub(super) mod tests {
     /// Two turns' ends after each other, the first over when the second comes, each
     /// read from its message as it is for real: (the same card, how often told).
     fn two_turn_ends(old: &str, new: &str, sessions: (&str, &str)) -> (bool, usize) {
-        let (a, d, user, _) = recording(None);
+        let (mut a, d, user, _) = recording(None);
+        a.clock = Clock::still();
         let ask = |s: &str, m: &str| {
             let r = questions::waits_for_user(m).expect("it waits for the user");
             a.waiting(s, "shop", None, m, &r, "", false)
@@ -4133,18 +4433,27 @@ pub(super) mod tests {
         id
     }
 
+    /// Until `it` is so: however busy the Mac is (a minute, then it never will be).
+    fn until(what: &str, it: impl Fn() -> bool) {
+        for _ in 0..6_000 {
+            if it() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("never: {what}");
+    }
+
     /// The session's turn is over with nobody's answer: its next one is the tower's note.
+    /// (`a`'s clock stands still.)
     fn goes_on(a: &Asks, session: &str) {
+        let there = |recorded: bool| a.inner.lock().unwrap().there.iter().any(|x| x.set.session == session && x.recorded == recorded);
         a.seen(session, &Value::Null, &SessionStatus::parse("working"));
         // Closed, and noted as answered there: only then can the note be said to be the tower's.
-        for _ in 0..100 {
-            if a.inner.lock().unwrap().there.iter().any(|x| x.set.session == session && !x.recorded) {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
+        a.clock.forward(a.waits.words_ms);
+        until("its question closes", || there(false));
         a.typed_by_tower(session, None);
-        std::thread::sleep(std::time::Duration::from_millis(1_800));
+        until("its end is written down", || there(true));
         a.seen(session, &Value::Null, &SessionStatus::parse("idle"));
     }
 
@@ -4172,7 +4481,8 @@ pub(super) mod tests {
                 .flat_map(|c| [("up", "tw-n1"), ("up", "tw-n2"), ("over", "tw-n1")].map(|(how, second)| (c, how, second)))
                 .map(|((old, new), how, second)| {
                     s.spawn(move || {
-                        let (a, d, user, _) = recording(None);
+                        let (mut a, d, user, _) = recording(None);
+                        a.clock = Clock::still();
                         let one = d.for_question(&ends_on(&a, "tw-n1", old.0, old.1));
                         assert_eq!((one.len(), user.lock().unwrap().len()), (1, 1), "{}", old.0);
                         if how == "over" {
@@ -4199,7 +4509,8 @@ pub(super) mod tests {
         let second = "Two pages are done. Shall I put the **menu page** online for the sale?";
         for read in [Some(again), None] {
             for up in [true, false] {
-                let (a, d, user, _) = recording(None);
+                let (mut a, d, user, _) = recording(None);
+                a.clock = Clock::still();
                 let one = d.for_question(&ends_on(&a, "tw-r1", first, read));
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 if !up {
@@ -5786,6 +6097,186 @@ pub(super) mod tests {
         }
     }
 
+    /// The end of a turn that opened acme/shop#12, on `message`.
+    fn shop_end(message: &str) -> TurnEnd {
+        TurnEnd {
+            address: "tw-x1".into(),
+            name: "web".into(),
+            space: Some("Shop".into()),
+            message: message.into(),
+            turn: "I opened https://github.com/acme/shop/pull/12".into(),
+            context: String::new(),
+            created_ms: None,
+            watched: false,
+            own: false,
+            tower: None,
+        }
+    }
+
+    /// A session of the space Shop ends a turn with `message`, the PRs `prs`
+    /// known to the tower: what is asked, how many cards are open once the
+    /// brain has had its time (it says nothing here), and what it was sent.
+    fn ends_on_prs(prs: &[crate::prs::Pr], message: &str) -> (Vec<String>, usize, usize) {
+        let (mut a, d, _user) = deciding(|| crate::tell::Level::Decisions);
+        let told = Arc::new(Mutex::new(vec![]));
+        let t = told.clone();
+        a.brain = Arc::new(move |text: &str| t.lock().unwrap().push(text.to_string()));
+        let dir = tmp("beside-merges");
+        let store = crate::prs::Prs::at(dir.0.join("prs.json"), "/nonexistent/gh".into());
+        prs.iter().for_each(|p| store.insert_for_test(p.clone()));
+        d.sync_prs(prs);
+        a.ended(shop_end(message), Some(&store));
+        // (The user's by its state a moment before its card is there.)
+        for _ in 0..800 {
+            if a.list().iter().all(|s| s.state.decision == Decision::Escalated && !d.for_question(&s.id).is_empty()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        d.sync_prs(prs);
+        a.fold_waits_into_merges();
+        let told = told.lock().unwrap().len();
+        (a.list().iter().map(|s| s.title.clone()).collect(), open_decisions(&a), told)
+    }
+
+    /// A question at the end of a turn that also ends on an open PR reaches
+    /// the user, whoever's PR it is and whether it has its merge card or is
+    /// only a draft: that card asks the merge and nothing else ("PR #12 is
+    /// open. Should the old prices stay?").
+    #[test]
+    fn a_question_at_the_end_of_a_turn_with_an_open_pr_always_has_a_card() {
+        const LINK: &str = "https://github.com/acme/shop/pull/12";
+        let ready = || shop_pr(12, "dev", None);
+        let kinds = [
+            ("ready", ready(), 1),
+            ("a draft", crate::prs::Pr { draft: true, ..ready() }, 0),
+            ("under review", shop_pr(12, "dev", Some("reviewing")), 0),
+            ("another session's", crate::prs::Pr { session: "tw-y2".into(), ..ready() }, 1),
+        ];
+        for (kind, pr, merges) in &kinds {
+            for (message, asked) in [
+                (format!("PR #12 is open: {LINK}\n\nShould the old prices stay or go?"), "Should the old prices stay or go?"),
+                // (Its PR is named in the turn, not in its last words.)
+                ("The price list is in the PR. Do you want me to tell the bakery too?".into(), "Do you want me to tell the bakery too?"),
+                (format!("{LINK} waits for your merge.\n\nShould the old prices stay or go?"), "Should the old prices stay or go?"),
+                ("Please merge #12. Once it's in, may I print the labels?".into(), "Once it's in, may I print the labels?"),
+                (format!("PR #12 is open: {LINK}. Two prices are left: let me know which one is right."), ""),
+                // (No question mark, and it says first what isn't asked: the brain tells.)
+                (format!("PR #12 is open: {LINK}\n\nYou don't need to look at the code, just confirm the price list."), ""),
+                // (The merge is what it is heard to wait for; the sentence before may ask for something else.)
+                ("You don't need to look at the code, just confirm the price list. Please merge PR #12.".into(), "just confirm the price list."),
+                ("There's nothing for you in the code, please confirm the price list. Please merge PR #12.".into(), "please confirm the price list."),
+            ] {
+                let (cards, open, told) = ends_on_prs(std::slice::from_ref(pr), &message);
+                assert_eq!((cards.len(), open, told), (1, merges + 1, 1), "{kind}: {message}: {cards:?}");
+                assert!(cards[0].ends_with(asked), "{kind}: {message}: {cards:?}");
+            }
+        }
+    }
+
+    /// The same in a turn a tower's instruction started: what stands beside the
+    /// merge is that tower's to answer first, unless it speaks of the merge
+    /// (`questions::the_users`). The merge card is the user's either way.
+    #[test]
+    fn what_a_turn_asks_beside_its_open_pr_is_first_for_the_tower_that_started_it() {
+        let pr = shop_pr(12, "dev", None);
+        for (message, towers) in [
+            ("PR #12 is open. Which font do the labels get?", true),
+            ("PR #12 is open.\n\nYou don't need to look at the code, just confirm the price list.", true),
+            ("Please confirm the price list. Please merge PR #12.", false),
+            ("Waiting for your OK on the new prices, then I merge #12.", false),
+        ] {
+            assert_eq!(!questions::the_users(message), towers, "{message}");
+            let (a, d, _user, _notes) = with_towers();
+            let dir = tmp("beside-merges-tower");
+            let store = crate::prs::Prs::at(dir.0.join("prs.json"), "/nonexistent/gh".into());
+            store.insert_for_test(pr.clone());
+            d.sync_prs(std::slice::from_ref(&pr));
+            let asked = if towers { "tower-harbour" } else { "" };
+            a.ended(TurnEnd { tower: Some(asked.to_string()).filter(|t| !t.is_empty()), ..shop_end(message) }, Some(&store));
+            let first: Vec<_> = a.list().iter().map(|s| (s.asks_tower.clone(), s.state.decision)).collect();
+            assert_eq!((first, open_decisions(&a)), (vec![(asked.to_string(), Decision::Deciding)], 1), "{message}");
+        }
+    }
+
+    /// What a turn waits for beside the merge of its open PR reaches the user
+    /// too, though it speaks of a merge: a release, another PR's, something to
+    /// do once this one is in, or a yes to something else before the session
+    /// merges it itself. The brain reads it first.
+    #[test]
+    fn a_wait_for_more_than_its_prs_merge_has_a_card_of_its_own() {
+        for draft in [false, true] {
+            let pr = crate::prs::Pr { draft, ..shop_pr(12, "dev", None) };
+            for (before, asked, after) in [
+                ("PR #12 has the price list. ", "Please merge dev into main.", ""),
+                ("", "Please confirm the price list.", " Please merge PR #12."),
+                ("", "Once you've merged PR #12, may I throw the old labels away?", ""),
+                ("", "Once you've merged PR #12, please print the new labels.", ""),
+                ("PR #12 is in review. ", "Please merge acme/bakery#7 first.", ""),
+                ("", "You need to say whether the merge has to wait for the last two prices.", ""),
+                ("", "Waiting for your OK on the new prices, then I merge #12.", ""),
+                ("", "I merge #12 once you say the prices are right.", ""),
+                ("", "Once you've checked the prices, I merge #12.", ""),
+                ("", "#12 can merge once you've seen the new prices.", ""),
+                ("", "If the new prices are fine with you, I merge #12.", ""),
+                ("", "Ich warte auf dein OK zu den neuen Preisen, dann merge ich #12.", ""),
+                ("", "Sobald du die Preise geprüft hast, merge ich #12.", ""),
+                ("", "Wenn die Preise für dich passen, werde ich #12 mergen.", ""),
+            ] {
+                let (cards, open, told) = ends_on_prs(std::slice::from_ref(&pr), &format!("{before}{asked}{after}"));
+                assert_eq!((cards, open, told), (vec![asked.to_string()], if draft { 1 } else { 2 }, 1), "draft {draft}");
+            }
+        }
+        // (Its PR isn't known here: the same.)
+        let asked = "If the new prices are fine with you, I merge #12.";
+        assert_eq!(ends_on_prs(&[], asked), (vec![asked.to_string()], 1, 1));
+    }
+
+    /// What the brain reads in such a wait: the PR's own merge is asked on its
+    /// merge card and nowhere else, nothing at all is no card, and anything
+    /// else is a card beside it.
+    #[test]
+    fn what_the_brain_reads_beside_a_merge_is_one_card_or_none() {
+        let pr = shop_pr(12, "dev", None);
+        for (asked, open) in [(Some("Merge PR #12?"), 1), (None, 1), (Some("Are the new prices right?"), 2)] {
+            let (mut a, d, _user) = deciding(|| crate::tell::Level::Decisions);
+            a.waits.brain_ms = 60_000;
+            let dir = tmp("beside-merges-read");
+            let store = crate::prs::Prs::at(dir.0.join("prs.json"), "/nonexistent/gh".into());
+            store.insert_for_test(pr.clone());
+            d.sync_prs(std::slice::from_ref(&pr));
+            a.ended(shop_end("Waiting for your OK on the new prices, then I merge #12."), Some(&store));
+            let id = a.list()[0].id.clone();
+            assert_eq!((a.get(&id).map(|s| s.state.decision), open_decisions(&a)), (Some(Decision::Deciding), 1), "it is read first");
+            let v = json!([{ "question": asked, "options": [{ "label": "Yes", "why": "it is ready", "choice": { "other": "Yes." } }] }]);
+            a.recommend(&id, &v, asked.map(|_| "escalate"), "", asked.is_none()).unwrap();
+            assert_eq!((a.get(&id).is_some(), open_decisions(&a)), (open == 2, open), "{asked:?}");
+        }
+    }
+
+    /// A turn that asks nothing but the merge of its open PR, or only ends on
+    /// it, has that PR's merge card and no second one, and the brain reads
+    /// nothing.
+    #[test]
+    fn a_turn_that_ends_on_its_prs_merge_alone_has_only_the_merge_card() {
+        for message in [
+            "PR #12 is open: https://github.com/acme/shop/pull/12",
+            "https://github.com/acme/shop/pull/12 has the price list. It waits for your merge.",
+            "The price list is ready, and #12 needs your merge.",
+            "Please merge #12.",
+            "Once you merge #12, I'll check the shop's page.",
+            "Please review and merge #12.",
+            "Please review PR #12 and merge it.",
+            "When you have a minute, please merge #12.",
+        ] {
+            let (cards, open, told) = ends_on_prs(&[shop_pr(12, "dev", None)], message);
+            assert_eq!((cards.len(), open, told), (0, 1, 0), "{message}: {cards:?}");
+        }
+        // (A draft has no merge card to look at it on.)
+        let draft = crate::prs::Pr { draft: true, ..shop_pr(12, "dev", None) };
+        assert_eq!(ends_on_prs(&[draft], "Please review and merge #12."), (vec!["Please review and merge #12.".to_string()], 1, 1));
+    }
+
     /// A question at the end of a turn that waited on the brain when the
     /// tower stopped is the user's once its wait is over after the start.
     #[test]
@@ -7351,6 +7842,372 @@ pub(super) mod tests {
         a.relays = Arc::new(|_: &str, _: &str, _: &str, _: &str| Err(anyhow::anyhow!("claude: timed out")));
         assert!(a.relayed("tw-rl2", "go ahead", q2.at_ms + 2000, "go ahead").is_empty());
         assert!(a.get(&q2.id).is_some());
+    }
+
+    /// Asks whose clock stands still, and every note it hands to somebody: `(who, the note)`
+    /// (`the brain` for the ones that go by the session's space).
+    #[allow(clippy::type_complexity)]
+    fn with_towers() -> (Asks, super::super::decisions::Decisions, Arc<Mutex<Vec<String>>>, Arc<Mutex<Vec<(String, String)>>>) {
+        let (mut a, d, user, _) = recording(None);
+        (a.clock, a.waits.tower_ms) = (Clock::still(), TOWER_MS);
+        let notes = Arc::new(Mutex::new(vec![]));
+        let (n, m) = (notes.clone(), notes.clone());
+        a.brain = Arc::new(move |text: &str| n.lock().unwrap().push(("the brain".to_string(), text.to_string())));
+        a.towers = Arc::new(move |tower: &str, text: &str| {
+            m.lock().unwrap().push((tower.to_string(), text.to_string()));
+            Ok(())
+        });
+        a.relays = Arc::new(|_: &str, question: &str, users: &str, message: &str| Ok(users.is_empty() && question.contains("label printer") && message.contains("A5")));
+        (a, d, user, notes)
+    }
+
+    /// `session` works on an instruction of `tower`'s (none: on the user's words) and ends that turn on `said`.
+    fn turn_ends(a: &Asks, session: &str, tower: Option<&str>, said: &str) {
+        let (r, at_ms) = (super::super::sessions::registry(), crate::history::now_ms());
+        let ev = |event: &str, text: &str| super::super::sessions::AgentEvent { event: event.into(), terminal: session.into(), session_id: format!("s-{session}"), text: text.into(), at_ms, ..Default::default() };
+        r.apply(&ev("start", ""));
+        r.apply(&ev("prompt", "Sort the boat list."));
+        r.given(session, tower, Some(1));
+        r.apply(&ev("stop", said));
+        a.finished(session, &json!({ "address": session, "name": "harbour", "state": "live" }), Arc::default());
+    }
+
+    const TWO_POINTS: &str = "The boat list is sorted. Once you have settled both points, I test the label printer again: A4 or A5? And with the number of the pier?";
+
+    /// A session ends its turn on a question to the tower whose instruction had started it: that
+    /// tower gets it, whole, and the user hears of it only when the tower passes it on or says nothing.
+    #[test]
+    fn what_a_session_asks_the_tower_it_works_for_is_that_towers_first() {
+        assert!(questions::waits_for_user(TWO_POINTS).is_some(), "by its words alone it waits for the user");
+        let told = |user: &Arc<Mutex<Vec<String>>>| user.lock().unwrap().len();
+        let put = |a: &Asks, session: &str, notes: &Arc<Mutex<Vec<(String, String)>>>| {
+            turn_ends(a, session, Some("tower-harbour"), TWO_POINTS);
+            until("that tower is asked", || notes.lock().unwrap().iter().any(|(_, n)| n.contains(session)));
+            let mine: Vec<(String, String)> = notes.lock().unwrap().iter().filter(|(_, n)| n.contains(session)).cloned().collect();
+            assert_eq!((mine.len(), mine[0].0.as_str()), (1, "tower-harbour"), "that tower, and only it: {mine:?}");
+            assert!(mine[0].1.starts_with(&format!("[question-text] {session} ")) && mine[0].1.contains("\"yours\":true") && mine[0].1.contains(TWO_POINTS), "{}", mine[0].1);
+            let set = a.list().into_iter().find(|s| s.session == session).unwrap();
+            assert_eq!((set.state.decision, set.reason.as_str(), set.asks_tower.as_str()), (Decision::Deciding, questions::ASKED_TOWER, "tower-harbour"));
+            assert!(!a.waits_on(session), "the user isn't waited for");
+            set.id
+        };
+
+        // It answers with its next instruction: over, and nobody else hears of it.
+        let (a, d, user, notes) = with_towers();
+        let id = put(&a, "tw-own1", &notes);
+        // The same words again, read by somebody who doesn't know whose turn it was: still that tower's, not told twice.
+        a.upsert(QuestionSet { asks_tower: String::new(), ..a.get(&id).unwrap() });
+        assert_eq!((a.get(&id).unwrap().asks_tower.as_str(), notes.lock().unwrap().len()), ("tower-harbour", 1));
+        assert!(a.told_by_tower("tower-harbour", "tw-own1", "For your information: pier 3 is closed.").is_empty() && a.get(&id).is_some(), "about something else");
+        assert!(a.told_by_tower("tower-shop", "tw-own1", "A5, with the number.").is_empty() && a.get(&id).is_some(), "another tower's word");
+        assert_eq!(a.told_by_tower("tower-harbour", "tw-own1", "A5, with the number."), vec![id.clone()]);
+        a.clock.forward(2 * TOWER_MS);
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        assert_eq!((a.get(&id).is_none(), told(&user), open_decisions(&a)), (true, 0, 0));
+
+        // It saw to it another way, also when the turn ended on a plain question.
+        let id = put(&a, "tw-own2", &notes);
+        a.recommend(&id, &Value::Null, None, "", true).unwrap();
+        assert_eq!((a.get(&id).is_none(), told(&user), open_decisions(&a)), (true, 0, 0), "its word is enough");
+
+        // It passes it on: the user's card, which its next instruction doesn't take away.
+        let id = put(&a, "tw-own3", &notes);
+        let v = json!([{ "question": "Which paper for the labels?", "options": [{ "label": "A5", "why": "it fits", "choice": { "other": "A5." } }] }]);
+        a.recommend(&id, &v, Some("escalate"), "a matter of taste", false).unwrap();
+        assert_eq!((told(&user), open_decisions(&a)), (1, 1));
+        assert!(a.told_by_tower("tower-harbour", "tw-own3", "A5 for now.").is_empty() && a.get(&id).is_some(), "it is theirs");
+
+        // Not a word in ten minutes: the user's, as a wait like any other.
+        let (a, d2, user, notes) = with_towers();
+        let id = put(&a, "tw-own4", &notes);
+        a.clock.forward(TOWER_MS - 1);
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        assert_eq!((a.get(&id).unwrap().state.decision, told(&user)), (Decision::Deciding, 0), "it still has a moment");
+        a.clock.forward(1);
+        until("the user is asked", || told(&user) == 1);
+        let set = a.get(&id).unwrap();
+        assert!(set.state.decision == Decision::Escalated && questions::is_wait(&set.reason) && set.reason.contains(questions::NO_WORD), "{}", set.reason);
+        assert!(a.waits_on("tw-own4") && open_decisions(&a) == 1);
+        // Late, but it answers: it was never the user's question.
+        let card = d2.for_question(&id)[0].clone();
+        assert_eq!(a.told_by_tower("tower-harbour", "tw-own4", "A5, with the number."), vec![id.clone()]);
+        assert_eq!((a.get(&id).is_none(), open_decisions(&a), d2.get(&card).unwrap().answer.as_str()), (true, 0, "answered by the tower that gave it the work: A5, with the number."));
+
+        // That tower isn't there: the user's at once.
+        let (mut a, _, user, _) = with_towers();
+        a.towers = Arc::new(|tower: &str, _: &str| bail!("no tower called {tower}"));
+        turn_ends(&a, "tw-own5", Some("tower-harbour"), TWO_POINTS);
+        until("the user is asked", || told(&user) == 1);
+        assert!(a.list()[0].reason.contains(questions::NO_TOWER), "{}", a.list()[0].reason);
+        let _ = d;
+    }
+
+    /// A turn that only may hand something over is that tower's to read as well: its answer goes
+    /// in, where one of the user's turns would be a card.
+    #[test]
+    fn what_may_be_asked_of_the_tower_it_works_for_is_that_towers_too() {
+        let said = "The number for the pier is chosen: 3. You don't need to read all of it, just approve it.";
+        assert!(questions::may_wait(said).is_some() && questions::waits_for_user(said).is_none());
+        let (mut a, _, user, notes) = with_towers();
+        turn_ends(&a, "tw-may1", Some("tower-harbour"), said);
+        until("that tower is asked", || !notes.lock().unwrap().is_empty());
+        let note = notes.lock().unwrap()[0].clone();
+        assert!(note.0 == "tower-harbour" && note.1.contains("\"yours\":true") && !note.1.contains("may_wait"), "{note:?}");
+        let id = a.list()[0].id.clone();
+        a.answers = Arc::new(|_: &Asks, _: &str| ());
+        let v = json!([{ "question": "Take number 3 for the pier?", "options": [{ "label": "Yes", "why": "it is free", "choice": { "other": "Yes, pier 3." } }] }]);
+        a.recommend(&id, &v, Some("auto"), "pier 3 is free", false).unwrap();
+        assert_eq!((a.get(&id).unwrap().state.decision, user.lock().unwrap().len(), open_decisions(&a)), (Decision::Auto, 0, 0));
+    }
+
+    /// The tower answers it with `tower recommend`, in time or late: its reply goes in, the session
+    /// stays on that tower's word, and no card is left. What it only passes on late, or what its
+    /// scores leave to the user, stays the card it is.
+    /// (All by the tower it was asked of: `tower recommend` in its own terminal.)
+    #[test]
+    fn the_towers_own_word_closes_what_it_was_asked_also_when_it_comes_late() {
+        let own = |a: &Asks, id: &str, v: &Value, decision: Option<&str>, none: bool| a.recommend_from(Some("tower-harbour"), id, v, decision, "", none, &questions::Said::default());
+        let v = json!([{ "question": "Which paper for the labels?", "options": [{ "label": "A5", "why": "it fits", "choice": { "other": "A5, with the number." } }] }]);
+        let ask = |session: &str, late: bool| {
+            let (mut a, d, user, _) = with_towers();
+            let typed = Arc::new(Mutex::new(vec![]));
+            let t = typed.clone();
+            a.types = Arc::new(move |to: &str, text: &str| {
+                t.lock().unwrap().push((to.to_string(), text.to_string()));
+                Ok(())
+            });
+            let at = session.to_string();
+            a.answers = Arc::new(move |a: &Asks, id: &str| {
+                let set = a.get(id).unwrap();
+                let first = questions::first_picks(&set).unwrap();
+                a.reply_to(&set, &first, false, Some(json!({ "address": at, "state": "live", "status": "idle", "turn": 7 }))).unwrap();
+            });
+            turn_ends(&a, session, Some("tower-harbour"), TWO_POINTS);
+            until("it is asked", || !a.list().is_empty());
+            if late {
+                a.clock.forward(TOWER_MS);
+                until("the user is asked", || user.lock().unwrap().len() == 1);
+            }
+            let id = a.list()[0].id.clone();
+            (a, d, user, typed, id)
+        };
+        for (n, late) in [(1, false), (2, true)] {
+            let told = usize::from(late);
+            let session = format!("tw-word{n}");
+            let (a, d, user, typed, id) = ask(&session, late);
+            let card = d.for_question(&id);
+            own(&a, &id, &v, Some("auto"), false).unwrap();
+            assert_eq!(typed.lock().unwrap().as_slice(), [(session.clone(), "A5, with the number.".to_string())], "late: {late}");
+            assert_eq!((user.lock().unwrap().len(), open_decisions(&a), card.len()), (told, 0, told), "late: {late}");
+            assert_eq!(super::super::sessions::registry().get(&session).unwrap().works_for, "tower-harbour");
+            assert!(card.iter().all(|c| d.get(c).unwrap().answer.starts_with("answered by the tower that gave it the work")));
+
+            let (a, d, user, typed, id) = ask(&format!("tw-none{n}"), late);
+            let card = d.for_question(&id);
+            own(&a, &id, &Value::Null, None, true).unwrap();
+            assert!(card.len() == told && card.iter().all(|c| d.get(c).unwrap().answer == "the tower that gave it the work saw to it"), "late: {late}");
+            assert_eq!((a.get(&id).is_none(), typed.lock().unwrap().len(), user.lock().unwrap().len(), open_decisions(&a)), (true, 0, told, 0), "late: {late}");
+        }
+        // Late, and its reply doesn't go in: nothing of it is lost, a card is open again and says why.
+        let (mut a, d, _, _, id) = ask("tw-word5", true);
+        let card = d.for_question(&id);
+        a.answers = Arc::new(|a: &Asks, id: &str| a.auto_answer(id));
+        a.types = Arc::new(|_: &str, _: &str| bail!("its terminal is gone"));
+        a.status_of = Arc::new(|_: &str| SessionStatus::Idle);
+        own(&a, &id, &v, Some("auto"), false).unwrap();
+        until("it is the user's again", || a.get(&id).is_some_and(|s| s.state.decision == Decision::Escalated));
+        let now = a.get(&id).unwrap();
+        assert!(now.state.decision == Decision::Escalated && now.reason.contains("answering it didn't work"), "{:?} {}", now.state, now.reason);
+        let open = d.for_question(&id);
+        assert!(open.len() == 1 && open_decisions(&a) == 1, "before {card:?}, now {open:?}: {}", now.reason);
+        // Late, and passed on: the card is there already, told once.
+        let (a, d, user, _, id) = ask("tw-word3", true);
+        let (card, was) = (d.for_question(&id), a.get(&id).unwrap());
+        assert!(own(&a, &id, &v, Some("escalate"), false).unwrap_err().to_string().contains("stays theirs"));
+        assert_eq!((d.for_question(&id), a.get(&id).unwrap().title, user.lock().unwrap().len()), (card, was.title, 1));
+    }
+
+    /// A card that came from what a session asked a tower is that tower's to take back with
+    /// `--none`, also when it passed it on itself: nobody else's, and not once the user did
+    /// something with it. A card that was the user's from the start is no tower's.
+    #[test]
+    fn a_tower_takes_back_only_what_it_was_asked_and_only_while_the_user_left_it_alone() {
+        let v = json!([{ "question": "Which paper for the labels?", "options": [{ "label": "A5", "why": "it fits", "choice": { "other": "A5." } }] }]);
+        let none = |a: &Asks, who: Option<&str>, id: &str| a.recommend_from(who, id, &Value::Null, None, "", true, &questions::Said::default()).map(|_| ()).map_err(|e| e.to_string());
+        let passed = |session: &str| {
+            let (a, d, user, _) = with_towers();
+            turn_ends(&a, session, Some("tower-harbour"), TWO_POINTS);
+            until("it is asked", || !a.list().is_empty());
+            let id = a.list()[0].id.clone();
+            a.recommend(&id, &v, Some("escalate"), "a matter of taste", false).unwrap();
+            assert_eq!((open_decisions(&a), user.lock().unwrap().len()), (1, 1));
+            let card = d.for_question(&id)[0].clone();
+            (a, d, id, card)
+        };
+        let (a, _, id, _) = passed("tw-back1");
+        for who in [None, Some("tower-shop"), Some("tower")] {
+            assert!(none(&a, who, &id).unwrap_err().contains("decided already") && open_decisions(&a) == 1, "{who:?}");
+        }
+        // (An answer of its own goes in no more: it passed that on.)
+        assert!(a.recommend_from(Some("tower-harbour"), &id, &v, Some("auto"), "", false, &questions::Said::default()).unwrap_err().to_string().contains("decided already"));
+        none(&a, Some("tower-harbour"), &id).unwrap();
+        assert_eq!((a.get(&id).is_none(), open_decisions(&a)), (true, 0));
+
+        // What a rule or the scores left to the user isn't, whatever that tower says after it.
+        for (n, (question, decision, risk)) in [
+            ("Which paper for the labels?", "auto", Some(crate::scoring::Risk::High)),
+            ("Which paper for the labels?", "escalate", Some(crate::scoring::Risk::High)),
+            ("Delete the old labels?", "escalate", None),
+            ("Reset the list of labels?", "escalate", None),
+            ("Reset the list of labels?", "auto", None),
+        ].into_iter().enumerate() {
+            let (a, _, user, _) = with_towers();
+            turn_ends(&a, &format!("tw-kept{n}"), Some("tower-harbour"), TWO_POINTS);
+            until("it is asked", || !a.list().is_empty());
+            let id = a.list()[0].id.clone();
+            let v = json!([{ "question": question, "options": [{ "label": "Yes", "why": "it fits", "choice": { "other": "Yes." } }] }]);
+            let said = questions::Said { risk, risk_why: "it can't be undone".into(), confidence: Some(0.99), ..Default::default() };
+            a.recommend_from(Some("tower-harbour"), &id, &v, Some(decision), "", false, &said).unwrap();
+            assert!(a.get(&id).unwrap().state.decision == Decision::Escalated, "{question} {decision}");
+            assert!(none(&a, Some("tower-harbour"), &id).unwrap_err().contains("stays theirs"), "{question} {decision}");
+            assert_eq!((a.get(&id).is_some(), open_decisions(&a), user.lock().unwrap().len()), (true, 1, 1), "{question}");
+        }
+
+        // What it passes on is a card, however sure it is of what it would pick; that one it may take back.
+        let (a, _, user, _) = with_towers();
+        turn_ends(&a, "tw-sure", Some("tower-harbour"), TWO_POINTS);
+        until("it is asked", || !a.list().is_empty());
+        let id = a.list()[0].id.clone();
+        let v = json!([{ "question": "Which paper for the labels?", "options": [{ "label": "A4", "why": "it fits", "choice": { "other": "A4." } }] }]);
+        let sure = questions::Said { risk: Some(crate::scoring::Risk::Low), confidence: Some(1.0), ..Default::default() };
+        a.recommend_from(Some("tower-harbour"), &id, &v, Some("escalate"), "", false, &sure).unwrap();
+        let set = a.get(&id).unwrap();
+        assert_eq!((set.state.decision, set.passed_on, set.reason.as_str(), user.lock().unwrap().len()), (Decision::Escalated, true, questions::PASSED_ON, 1));
+        // (Also once the same words were read again.)
+        a.upsert(QuestionSet { passed_on: false, ..set });
+        none(&a, Some("tower-harbour"), &id).unwrap();
+        assert_eq!((a.get(&id).is_none(), open_decisions(&a)), (true, 0));
+
+        let (a, d, id, card) = passed("tw-back2");
+        d.hold(&card, "until the paper is here", "mac").unwrap();
+        assert!(none(&a, Some("tower-harbour"), &id).unwrap_err().contains("stays theirs") && a.get(&id).is_some());
+
+        // Late, and on hold: neither its next instruction nor its answer takes the card.
+        let (a, d, user, _) = with_towers();
+        turn_ends(&a, "tw-back3", Some("tower-harbour"), TWO_POINTS);
+        until("it is asked", || !a.list().is_empty());
+        a.clock.forward(TOWER_MS);
+        until("the user is asked", || user.lock().unwrap().len() == 1);
+        let id = a.list()[0].id.clone();
+        d.hold(&d.for_question(&id)[0], "until the paper is here", "mac").unwrap();
+        assert!(a.told_by_tower("tower-harbour", "tw-back3", "A5, with the number.").is_empty() && a.get(&id).is_some());
+        assert!(a.recommend_from(Some("tower-harbour"), &id, &v, Some("auto"), "", false, &questions::Said::default()).is_err() && a.get(&id).is_some());
+
+        // What the fixed list gives the user never was a tower's.
+        let (a, _, user, _) = with_towers();
+        turn_ends(&a, "tw-back4", Some("tower-harbour"), "The boat list is sorted. Please approve that I delete the old list.");
+        until("the user is asked", || user.lock().unwrap().len() == 1);
+        let id = a.list()[0].id.clone();
+        assert!(none(&a, Some("tower-harbour"), &id).is_err() && open_decisions(&a) == 1);
+    }
+
+    /// A wish at the end of the turn, without a question: that tower's as well.
+    #[test]
+    fn a_wish_to_the_tower_it_works_for_is_no_card() {
+        let said = "The labels are drawn. Please keep the sheets in `print/release/labels/` until the new printer is installed. Then I print them all at once.";
+        assert!(questions::waits_for_user(said).is_some());
+        let (a, _, user, notes) = with_towers();
+        turn_ends(&a, "tw-wish1", Some("tower-harbour"), said);
+        until("that tower is asked", || !notes.lock().unwrap().is_empty());
+        assert_eq!((user.lock().unwrap().len(), open_decisions(&a), a.list().len()), (0, 0, 1));
+        a.recommend(&a.list()[0].id.clone(), &Value::Null, None, "", true).unwrap();
+        assert!(a.list().is_empty() && user.lock().unwrap().is_empty());
+    }
+
+    /// The user's answer on a card starts a turn on their word: what that one asks at its end is
+    /// theirs. The tower's own answer leaves the session on the tower's.
+    #[test]
+    fn a_turn_the_users_answer_starts_is_theirs() {
+        let of = |s: &str| super::super::sessions::registry().get(s).map(|s| s.works_for).unwrap();
+        let answer = [Answer { tab: 0, choice: json!({ "other": "A5, with the number." }), attachments: vec![] }];
+        for (session, by_user) in [("tw-own8", true), ("tw-own9", false)] {
+            let (a, _, _, typed) = typing();
+            turn_ends(&a, session, Some("tower-harbour"), TWO_POINTS);
+            until("the tower is asked", || !a.list().is_empty());
+            let t = json!({ "address": session, "state": "live", "status": "idle", "turn": 7 });
+            a.reply_to(&a.list()[0], &answer, by_user, Some(t)).unwrap();
+            assert_eq!(typed.lock().unwrap().as_slice(), [(session.to_string(), "A5, with the number.".to_string())]);
+            assert_eq!(of(session), if by_user { "" } else { "tower-harbour" }, "by the user: {by_user}");
+        }
+    }
+
+    /// The user's own turn, one nobody knows the giver of, whatever the fixed list gives
+    /// them, and everything when they decide everything: a card of theirs as before.
+    #[test]
+    fn what_is_the_users_never_waits_for_a_tower() {
+        let tower = Some("tower-harbour");
+        let cases = [
+            (None, "normal", TWO_POINTS),
+            (tower, "ask-everything", TWO_POINTS),
+            (tower, "normal", "The boat list is sorted. Once you have settled it, I test it again. Please approve that I delete the old list."),
+            (tower, "normal", "PR #41 is ready. As soon as you merge it, I test the label printer."),
+            (tower, "normal", "Once you approve it, I release the label printer to the shops."),
+        ];
+        for (i, (tower, policy, said)) in cases.into_iter().enumerate() {
+            let (a, _, user, notes) = with_towers();
+            a.set_policy(policy);
+            turn_ends(&a, &format!("tw-the{i}"), tower, said);
+            until("the user is asked", || user.lock().unwrap().len() == 1);
+            assert!(open_decisions(&a) == 1 && a.list()[0].asks_tower.is_empty() && notes.lock().unwrap().is_empty(), "{said}");
+        }
+        // A question, not a wait: by the brain, as before.
+        let (a, _, user, notes) = with_towers();
+        turn_ends(&a, "tw-the9", None, "The boat list is sorted. Shall I print it on A4 or on A5?");
+        until("the brain is asked", || notes.lock().unwrap().len() == 1);
+        assert_eq!((notes.lock().unwrap()[0].0.as_str(), user.lock().unwrap().len()), ("the brain", 0));
+        assert!(!notes.lock().unwrap()[0].1.contains("yours"));
+        a.clock.forward(a.waits.brain_ms);
+        until("the user is asked", || user.lock().unwrap().len() == 1);
+    }
+
+    /// A turn a tower's instruction started stopped on a removal that Claude Code refused by itself, as
+    /// nobody answered in time: what it asks then is the user's at once, and says what was refused.
+    #[test]
+    fn what_is_asked_after_a_refused_removal_is_the_users_whoever_gave_the_work() {
+        for refused in [true, false] {
+            let (mut a, _, user, notes) = with_towers();
+            a.transcripts.stopped_on = Arc::new(move |_: &str, _: &Value| refused.then(|| crate::calls::Call { command: "rm -r boats/old".into(), ..Default::default() }));
+            turn_ends(&a, &format!("tw-refused{refused}"), Some("tower-harbour"), TWO_POINTS);
+            until("somebody is asked", || user.lock().unwrap().len() + notes.lock().unwrap().iter().filter(|n| n.0 == "tower-harbour").count() == 1);
+            let set = a.list()[0].clone();
+            assert_eq!((set.asks_tower.is_empty(), set.context.contains("boats/old"), user.lock().unwrap().len()), (refused, refused, usize::from(refused)), "{refused}: {set:?}");
+        }
+    }
+
+    /// The tower restarts while one of the towers has a question: that one keeps the rest of its ten minutes.
+    #[test]
+    fn a_question_put_to_a_tower_keeps_its_ten_minutes_over_a_restart() {
+        let dir = tmp("own");
+        let path = dir.0.join("questions.json");
+        let session = "tw-own-r";
+        {
+            let (a, _) = stored(&path);
+            let mut set = questions::wait_set(session, "harbour", TWO_POINTS, "Once you have settled both points, I test the label printer again", "");
+            (set.at_ms, set.created_ms) = (crate::history::now_ms(), Some(1));
+            a.put_to(set, "tower-harbour");
+        }
+        let (mut b, _) = stored(&path);
+        (b.clock, b.waits.tower_ms) = (Clock::still(), TOWER_MS);
+        let mut look = |_: &str| Terminal::Live { created_ms: Some(1), status: SessionStatus::parse("done") };
+        let at_ms = Saved::load(&path).sets[0].set.at_ms;
+        b.restore_from(Saved::load(&path), &mut look, &|_| false, at_ms + 4 * 60_000);
+        let now = || b.list()[0].clone();
+        assert_eq!((now().state.decision, now().asks_tower.as_str()), (Decision::Deciding, "tower-harbour"));
+        b.clock.forward(6 * 60_000 - 1);
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        assert_eq!(now().state.decision, Decision::Deciding, "four minutes were gone: six are left");
+        b.clock.forward(1);
+        until("the user is asked", || now().state.decision == Decision::Escalated);
     }
 
     /// Waits until the set's buttons are no longer the generic ones (or a second has gone by).

@@ -137,17 +137,18 @@ impl Asks {
         i.withdrawn.iter().rev().find(soon).map(|w| format!("{SOON}: {}", in_words(&Call { command: w.command.clone(), ..Default::default() })))
     }
 
-    /// A dialog nobody has decided goes to the user after `wait` ms; one
+    /// What nobody has decided goes to the user after `wait` ms; a dialog
     /// that is taken back by itself only when it still stands there then.
-    pub(super) fn left_undecided(&self, id: &str, mut wait: u64) {
-        let (me, id) = (self.clone(), id.to_string());
+    pub(super) fn left_undecided(&self, set: &QuestionSet, wait: u64) {
+        let (me, id, mut until) = (self.clone(), set.id.clone(), self.clock.now() + wait);
+        let why = if set.asks_tower.is_empty() { "no recommendation came in time".to_string() } else { super::after_all(set, questions::NO_WORD) };
         std::thread::spawn(move || {
             loop {
-                std::thread::sleep(std::time::Duration::from_millis(wait));
+                me.clock.wait(until);
                 let Some(set) = me.get(&id).filter(|s| s.state == card::SetState::default()) else { return };
                 match me.passing(&set) {
-                    Some(until) => wait = until.saturating_sub(crate::history::now_ms()) + 1,
-                    None => return me.escalate(&id, if me.policy() != "ask-everything" && questions::passes(&set).is_some() { STANDS } else { "no recommendation came in time" }),
+                    Some(at) => until = me.clock.now() + at.saturating_sub(crate::history::now_ms()) + 1,
+                    None => return me.escalate(&id, if me.policy() != "ask-everything" && questions::passes(&set).is_some() { STANDS } else { &why }),
                 }
             }
         });
@@ -295,7 +296,7 @@ mod tests {
             let s = sure(&a, "qt1");
             assert_eq!((s.state.decision, s.reason.as_str(), s.recommendations.is_some()), (Decision::Deciding, "", true), "{command}");
             // The usual wait is over: still none. And read again a moment later neither.
-            a.left_undecided("qt1", 1);
+            a.left_undecided(&a.get("qt1").unwrap(), 1);
             a.upsert(counting("t1", command, now(), 100));
             // (Once its transcript couldn't be read: what was known of its command stays.)
             a.upsert(QuestionSet { command: String::new(), own: Default::default(), ..counting("t1", command, now(), 99) });
@@ -330,7 +331,7 @@ mod tests {
     fn a_prompt_that_outlives_its_countdown_is_the_users() {
         let (a, _, answered, user, _) = keeper();
         a.upsert(counting("t1", COUNT, now() - SLACK_MS - 3_500, 5));
-        a.left_undecided("qt1", 1);
+        a.left_undecided(&a.get("qt1").unwrap(), 1);
         std::thread::sleep(std::time::Duration::from_millis(100));
         assert_eq!(a.get("qt1").unwrap().state.decision, Decision::Deciding, "not before its time");
         until(|| a.get("qt1").unwrap().state.decision == Decision::Escalated);

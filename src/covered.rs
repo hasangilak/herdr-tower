@@ -62,7 +62,8 @@ pub fn answers_held(name: &str, words: &str, reply: &str) -> Result<bool> {
 /// user's behalf after they spoke to it (`users`: their words to the
 /// tower), answers `question`, what that session asked the user at the end
 /// of its turn: it gives the decision or the go-ahead, says what to do
-/// instead, or makes the question moot. One headless call, as `judge`'s.
+/// instead, or makes the question moot. No `users` words: the session asked
+/// the tower itself, whose instruction it works on. One headless call, as `judge`'s.
 pub fn answers_question(name: &str, question: &str, users: &str, message: &str) -> Result<bool> {
     let reply = ask(&question_prompt(name, question, users, message))?;
     let v: Value = crate::ticket::parse_reply(&reply)?;
@@ -146,6 +147,20 @@ fn back_prompt(answer: &str, said: &str) -> String {
 
 /// What the model is asked by `answers_question`.
 fn question_prompt(name: &str, question: &str, users: &str, message: &str) -> String {
+    let name = if name.is_empty() { "the session" } else { name };
+    if users.trim().is_empty() {
+        return format!(
+            "A coding agent's terminal session (\"{name}\") works on an instruction of a tower that runs such sessions. It ended its turn asking that tower \
+             something, and waits for the answer. The tower then typed a message into the session.\n\
+             Decide whether that message answers what the session asked: it gives the decision or the go-ahead, says what to do instead, \
+             or makes the question moot. When it asked several things, all of them are answered. A message about something else, or one that only informs \
+             without settling what was asked, does NOT answer it. When unsure, it does NOT.\n\n\
+             <session_question>{}</session_question>\n<tower_message>{}</tower_message>\n\n\
+             Answer with JSON only, no other words: {{\"answers\": true}} or {{\"answers\": false}}.",
+            clip(question, 3000),
+            clip(message, 3000)
+        );
+    }
     format!(
         "A coding agent's terminal session (\"{}\") ended its turn asking the user something, and waits for their answer. \
          The user then spoke to the tower that runs these sessions, and the tower typed a message into the session on the user's behalf.\n\
@@ -154,7 +169,7 @@ fn question_prompt(name: &str, question: &str, users: &str, message: &str) -> St
          without settling what was asked, does NOT answer it. When unsure, it does NOT.\n\n\
          <session_question>{}</session_question>\n<user_to_tower>{}</user_to_tower>\n<tower_message>{}</tower_message>\n\n\
          Answer with JSON only, no other words: {{\"answers\": true}} or {{\"answers\": false}}.",
-        if name.is_empty() { "the session" } else { name },
+        name,
         clip(question, 3000),
         clip(users, 2000),
         clip(message, 3000)

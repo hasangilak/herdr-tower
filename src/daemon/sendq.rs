@@ -271,9 +271,23 @@ pub struct Item {
     /// what it says is looked at again as it goes in (`on_send`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
+    /// The tower that gave it (`tower-shop`), when one did: what its session
+    /// asks at the end of the turn it starts is that tower's first. None:
+    /// the user (the panel, the phone, a shell of theirs), or no instruction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
 }
 
 impl Item {
+    /// What typed it, for the prompt its session's hook will report (`typed`).
+    fn typed_by(&self) -> String {
+        match &self.by {
+            Some(tower) => super::typed::by_tower(tower),
+            None if self.quiet || self.from.is_some() => super::typed::NOTE.into(),
+            None => super::typed::QUEUE.into(),
+        }
+    }
+
     /// Its state, as far as the item itself tells (`Book::state` also knows
     /// whether what it waits for is done).
     pub fn state(&self) -> ItemState {
@@ -874,7 +888,12 @@ impl SendQueue {
     /// An instruction for `session`: sent now if it's free (and nothing is
     /// queued before it), else kept until it is. `after`: ids to wait for.
     pub fn add(&self, session: &str, text: &str, after: &[u64]) -> Result<(Added, String, String)> {
-        self.add_with(&Herdr, session, text, after, None)
+        self.add_by(session, text, after, None)
+    }
+
+    /// `add`, by `tower` when a tower gave it (see `Item::by`).
+    pub fn add_by(&self, session: &str, text: &str, after: &[u64], tower: Option<&str>) -> Result<(Added, String, String)> {
+        self.add_as(&Herdr, session, text, after, None, tower)
     }
 
     /// A message for `session` from another session (see `Item::from`): the
@@ -996,6 +1015,10 @@ impl SendQueue {
     }
 
     fn add_with(&self, h: &dyn Sessions, session: &str, text: &str, after: &[u64], from: Option<&crate::peers::Sender>) -> Result<(Added, String, String)> {
+        self.add_as(h, session, text, after, from, None)
+    }
+
+    fn add_as(&self, h: &dyn Sessions, session: &str, text: &str, after: &[u64], from: Option<&crate::peers::Sender>, tower: Option<&str>) -> Result<(Added, String, String)> {
         let text = hc::clean(text.trim());
         if text.is_empty() {
             bail!("nothing to queue: give the instruction after the session");
@@ -1059,7 +1082,8 @@ impl SendQueue {
             let pos = b.items.len();
             let mut item = b.push(&s, &text, after, now);
             item.from = from.cloned();
-            b.items[pos].from = from.cloned();
+            item.by = tower.map(String::from);
+            b.items[pos] = item.clone();
             // On disk before the answer: a queued instruction survives anything after this.
             if let Err(e) = self.save(&b) {
                 b.items.retain(|i| i.id != item.id);
@@ -1863,7 +1887,7 @@ impl SendQueue {
             Some(r) => format!("{}\n\n{r}", item.text),
             None => item.text.clone(),
         };
-        let result = h.send(&s.address, &typed, busy);
+        let result = h.send_as(&s.address, &typed, busy, &item.typed_by());
         let mut b = self.lock();
         match result {
             Ok(()) => {
@@ -2089,6 +2113,10 @@ trait Sessions: Sync {
     fn look(&self, session: &str) -> Look;
     /// Types `text` in. `busy`: while the session works (only if it still does).
     fn send(&self, session: &str, text: &str, busy: bool) -> Result<()>;
+    /// `send`, with what types it (`typed::Typed::by`).
+    fn send_as(&self, session: &str, text: &str, busy: bool, _by: &str) -> Result<()> {
+        self.send(session, text, busy)
+    }
     /// A note for the brain, through the radar's outbox.
     fn tell(&self, note: Note);
     /// Watch the session: the brain hears when it stops.
@@ -2186,9 +2214,12 @@ impl Sessions for Herdr {
         }
     }
     fn send(&self, session: &str, text: &str, busy: bool) -> Result<()> {
+        self.send_as(session, text, busy, super::typed::QUEUE)
+    }
+    fn send_as(&self, session: &str, text: &str, busy: bool, by: &str) -> Result<()> {
         // Written down before it is typed: the prompt its hook reports is the
         // tower's, not the user's (typed in while it works: when that turn ends).
-        let id = super::typed::note_as(session, text, "queue", busy);
+        let id = super::typed::note_as(session, text, by, busy);
         // While it works: only if it still does as hc types (never into a dialog: hc refuses one).
         let sent = hc::send_if(session, text, busy.then_some("working"));
         super::typed::done(id, sent.is_ok());
@@ -2332,6 +2363,8 @@ mod tests {
     use super::*;
 
     struct Fake {
+        /// What typed each text (`Item::typed_by`).
+        by: Mutex<Vec<String>>,
         sessions: Mutex<BTreeMap<String, (String, Option<u64>, Option<u64>)>>,
         unreachable: Mutex<bool>,
         sent: Mutex<Vec<(String, String)>>,
@@ -2369,6 +2402,7 @@ mod tests {
     impl Fake {
         fn at(level: crate::tell::Level) -> Fake {
             Fake {
+                by: Default::default(),
                 sessions: Default::default(),
                 unreachable: Default::default(),
                 sent: Default::default(),
@@ -2456,6 +2490,10 @@ mod tests {
                 }),
                 None => Look::Gone,
             }
+        }
+        fn send_as(&self, session: &str, text: &str, busy: bool, by: &str) -> Result<()> {
+            self.by.lock().unwrap().push(by.into());
+            self.send(session, text, busy)
         }
         fn send(&self, session: &str, text: &str, busy: bool) -> Result<()> {
             if *self.send_fails.lock().unwrap() {
@@ -2562,6 +2600,30 @@ mod tests {
         assert_eq!(q.follow("t9", "t11"), 2);
         assert_eq!(q.moved_to("t5").as_deref(), Some("t11"));
         assert_eq!(q.follow("t11", "t11"), 0, "no move");
+    }
+
+    /// What a tower queued is typed as that tower's, at once or later, also after a restart; the
+    /// user's from the panel, a session's message and a note are not.
+    #[test]
+    fn what_a_tower_queued_is_typed_as_its_own() {
+        let (q, d) = queue();
+        let h = Fake::default();
+        h.sessions.lock().unwrap().insert("t5".into(), ("idle".into(), Some(5), Some(1)));
+        q.add_as(&h, "t5", "Sort the boat list.", &[], None, Some("tower-harbour")).unwrap();
+        assert_eq!(*h.by.lock().unwrap(), [super::super::typed::by_tower("tower-harbour")]);
+        h.sessions.lock().unwrap().insert("t6".into(), ("working".into(), Some(6), Some(1)));
+        q.add_as(&h, "t6", "Print the tide table.", &[], None, Some("tower-harbour")).unwrap();
+        drop(q);
+        let q = SendQueue::at(d.0.join("queue.json"));
+        let waits = q.items().into_iter().find(|i| i.session == "t6").unwrap();
+        assert_eq!((waits.by.as_deref(), waits.typed_by()), (Some("tower-harbour"), super::super::typed::by_tower("tower-harbour")));
+        let api = crate::peers::Sender { address: "t2".into(), name: "api".into(), space: Some("Shop".into()) };
+        q.add_with(&h, "t6", "which pier?", &[], Some(&api)).unwrap();
+        q.add_with(&h, "t6", "And the shop's hours.", &[], None).unwrap();
+        q.add_note_with(&h, "t6", "[tower] The pier is closed.", false).unwrap();
+        let by: Vec<String> = q.items().iter().filter(|i| i.session == "t6" && i.by.is_none()).map(Item::typed_by).collect();
+        use super::super::typed::{NOTE, QUEUE};
+        assert_eq!(by, [NOTE, QUEUE, NOTE]);
     }
 
     /// A session held on its first-run folder-trust question shows no

@@ -135,6 +135,15 @@ pub struct AgentSession {
     /// limit lifted (`crate::daemon::failover::Turn`).
     #[serde(default, skip_serializing_if = "is_zero_ms")]
     pub limited_ms: u64,
+    /// The tower on whose instruction it works (`tower-shop`), until the
+    /// user speaks there: what it asks at the end of a turn is that tower's
+    /// to answer first (`Asks::asked_first`). Empty: the user's words, or
+    /// nobody knows.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub works_for: String,
+    /// The turn (its count) the user spoke in last: theirs, whoever else writes into it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub users_turn: Option<u64>,
     pub event: String,
     pub event_ms: u64,
     #[serde(default)]
@@ -184,6 +193,10 @@ struct Book {
     /// gone (`forget`): by session id, the terminal and when it went.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     ended: BTreeMap<String, (String, u64)>,
+    /// The tower that opened a session with its first task, by the terminal,
+    /// until its first hook event is here (`given`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    opened: BTreeMap<String, String>,
 }
 
 pub struct Sessions {
@@ -258,7 +271,14 @@ impl Sessions {
         let ours = |s: &str| s == id || (!origin.is_empty() && s == origin);
         let mut changed = false;
         if b.sessions.get(from).is_some_and(|s| id.is_empty() || ours(&s.session_id)) {
-            b.sessions.remove(from);
+            // Whose word it works on goes with it, unless it has a new one there.
+            if let Some(was) = b.sessions.remove(from)
+                && let Some(s) = b.sessions.get_mut(to)
+                && s.works_for.is_empty()
+                && s.users_turn.is_none()
+            {
+                s.works_for = was.works_for;
+            }
             changed = true;
         }
         if !id.is_empty() && b.ended.remove(&id).is_some() {
@@ -273,6 +293,28 @@ impl Sessions {
         }
     }
 
+    /// Whose words the session in `terminal` works on from here: a tower's
+    /// (`Some`: its name) or the user's (`None`), in the turn it is on
+    /// (`turn`: its count). A turn the user spoke in stays theirs when a
+    /// tower's instruction comes into it as well.
+    pub fn given(&self, terminal: &str, tower: Option<&str>, turn: Option<u64>) {
+        let mut b = self.lock();
+        let Some(s) = b.sessions.get_mut(terminal) else {
+            // Just opened: none of its hooks has said a word yet.
+            if let Some(t) = tower {
+                b.opened.insert(terminal.to_string(), t.to_string());
+                self.save(&b);
+            }
+            return;
+        };
+        match tower {
+            Some(_) if turn.is_some() && s.users_turn == turn => return,
+            Some(t) => (s.works_for, s.users_turn) = (t.to_string(), None),
+            None => (s.works_for, s.users_turn) = (String::new(), turn),
+        }
+        self.save(&b);
+    }
+
     /// Takes in one event; says what changed.
     pub fn apply(&self, ev: &AgentEvent) -> Change {
         if ev.terminal.is_empty() {
@@ -280,6 +322,7 @@ impl Sessions {
         }
         let now = if ev.at_ms > 0 { ev.at_ms } else { crate::history::now_ms() };
         let mut b = self.lock();
+        let opened = b.opened.remove(&ev.terminal);
         let s = b.sessions.entry(ev.terminal.clone()).or_default();
         // A copy of the conversation it had (Claude Code went on with it under
         // a new id, as on another account): the same conversation, so what it
@@ -300,6 +343,9 @@ impl Sessions {
                 port: s.port.take(),
                 ..Default::default()
             };
+        }
+        if let Some(tower) = opened {
+            s.works_for = tower;
         }
         // An event older than what we have (a spooled one) only fills gaps.
         let stale = now < s.event_ms;
@@ -395,6 +441,7 @@ impl Sessions {
     /// terminal that later gets the same address starts clean.
     pub fn forget(&self, terminal: &str) {
         let mut b = self.lock();
+        b.opened.remove(terminal);
         if let Some(s) = b.sessions.remove(terminal) {
             // Its conversation may go on in another terminal: where it was is kept a while.
             let now = crate::history::now_ms();
@@ -500,6 +547,43 @@ mod tests {
         // Where an ended conversation was is kept in the file.
         r.forget("t6");
         assert_eq!(Sessions::at(p.clone()).predecessor(&at("start", "t7", "s2", 800)).as_deref(), Some("t6"));
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// Whose word a session works on: the tower's that opened it or told it something, until the
+    /// user speaks there, and then the user's for that whole turn. Kept in the file, and through
+    /// a move to another terminal; its own prompts and turns change nothing.
+    #[test]
+    fn a_session_works_for_whoever_spoke_to_it_last() {
+        let (r, p) = reg();
+        let of = |r: &Sessions, t: &str| r.get(t).map(|s| s.works_for).unwrap();
+        // Opened by a tower with its first task, before any of its hooks said a word.
+        r.given("t5", Some("tower-harbour"), None);
+        let r = { drop(r); Sessions::at(p.clone()) };
+        r.apply(&ev("start", "", 100));
+        r.apply(&ev("prompt", "Sort the boat list.", 110));
+        r.apply(&ev("stop", "Sorted.", 120));
+        assert_eq!(of(&r, "t5"), "tower-harbour");
+        // The user speaks there: theirs, also when the tower's instruction comes into that turn.
+        r.given("t5", None, Some(2));
+        r.given("t5", Some("tower-harbour"), Some(2));
+        assert_eq!(of(&r, "t5"), "");
+        // The tower's next instruction starts a turn of its own.
+        r.given("t5", Some("tower-harbour"), Some(3));
+        assert_eq!(of(&Sessions::at(p.clone()), "t5"), "tower-harbour", "also after a restart");
+        // The user joins in later in that turn: theirs.
+        r.given("t5", None, Some(3));
+        assert_eq!(of(&r, "t5"), "");
+        // It goes on in another terminal: with whose word it works on.
+        r.given("t5", Some("tower-harbour"), Some(4));
+        r.apply(&AgentEvent { terminal: "t9".into(), ..ev("start", "", 200) });
+        r.moved("t5", "t9", "");
+        assert_eq!(of(&r, "t9"), "tower-harbour");
+        // One that was opened and closed again before it said a word leaves nothing behind.
+        r.given("t12", Some("tower-harbour"), None);
+        r.forget("t12");
+        r.apply(&AgentEvent { terminal: "t12".into(), session_id: "s12".into(), ..ev("start", "", 300) });
+        assert_eq!(of(&r, "t12"), "");
         let _ = std::fs::remove_file(&p);
     }
 

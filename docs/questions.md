@@ -258,7 +258,49 @@ count as a question.
 On a card with several questions the whole card stays open, and its other
 answers are given again.
 
+## A turn that a tower started
+
+"Once you have settled this, I go on" at the end of a turn means whoever gave
+the session that turn's work. When that was a tower (it queued the instruction,
+or opened the session with it), the question or the wait goes to that tower
+first, not to the user: a `[question-text]` note with `"yours": true` and the
+end of the message whole, `reason` "put to the tower whose instruction it
+works on". No card, no "waits for you", nothing said.
+
+- **Whose turn it is:** each session keeps the tower it works for
+  (`AgentSession::works_for`, in `sessions.json`). It is the tower whose
+  instruction came last; from the moment the user speaks there (in its
+  terminal, from the panel or the phone, or with their answer on a card) it is
+  nobody, for that whole turn. Notes, messages between sessions and the
+  session's own prompts change nothing.
+- **It is over** when that tower's next instruction to the session answers it
+  (a model reads both), when the tower answers it with `tower recommend
+  --decision auto`, or when it says that nothing is open (`--none`).
+- **It becomes the user's card** when the tower passes it on (`--decision
+  escalate`, however sure that tower is of what it would pick: the scores don't
+  turn this one into an answer), when what it would answer is the user's after
+  all (`questions::kept`, also with `--decision auto`), when it says nothing for ten minutes (counted from when it was
+  asked, also over a restart), or at once when that tower can't be reached.
+  The card says which of these it was. One it didn't answer in time still
+  closes when the tower answers after all, in either way (its note can have
+  waited while it was busy). Its next instruction doesn't close one it passed
+  on.
+- **It takes the card back.** With `tower recommend <id> --none`, when it was
+  late, or passed it on itself though no rule kept it for the user
+  (`QuestionSet::passed_on`): that tower only, in its own terminal, and only
+  while the user has done nothing with the card (typed on it, put it on hold).
+  A card that was the user's from the start, or that a rule or the scores left
+  to them, is no tower's to take back.
+- **What stays the user's from the start** (`questions::the_users`): merging,
+  releasing, production, deleting, money, secrets, access, what goes to other
+  people, what stops or installs a program, also when that stands only in an
+  option or in the sentence after the question; and everything with `tower
+  policy ask-everything`. These are words. What they miss does reach the tower,
+  whose list of what to pass on (questions-90-10) is the same as ever.
+
 ## Waiting for you
+
+(For a turn the user started, or one nobody knows the giver of.)
 
 A turn can also end handing something to the user without asking a
 question: "PR #1250 is open; the merge command is blocked for me, so you need
@@ -299,6 +341,27 @@ card of its own.
 
 "… waits for your …" and "wartet auf dein …" are heard for such a merge and for
 a release (`decisions::no_prs_merge`), not for a PR's: its merge card asks it.
+
+A turn that ends on an open PR has that PR's merge card, and the card asks the
+merge and nothing else. What the turn asks beside it is never dropped for it
+(`beside_merges` in `src/daemon/asks.rs`), whether the PR has its card, is a
+draft, is under review or is another session's:
+
+- a question ("PR #12 is open. Should the old prices stay?") is read by the
+  brain like any other at the end of a turn, also beside "it waits for your
+  merge"; so is a sentence that may ask for something else;
+- a wait that isn't wholly the merge of one of those PRs (`merge_ask`: "Once
+  you've merged #12, may I throw the old labels away?", "Please merge dev into
+  main") is read by the brain too, before the user gets a card, also when the
+  merge is asked after it ("Please confirm the price list. Please merge #12.");
+- so is a yes to something else after which the session merges by itself
+  ("Waiting for your OK on the new prices, then I merge #12", "Wenn die Preise
+  für dich passen, werde ich #12 mergen"): that is no merge ask, though it
+  names the merge (`more_than_the_merge`).
+
+Only a turn that asks that merge ("Please review and merge #12" as well: the
+user looks at a PR on its merge card), or nothing, ends with the merge card
+alone. In doubt it is a card more.
 
 It needs the user as a blocked session does:
 
@@ -413,7 +476,15 @@ clean`, `git checkout -- .`, `git reset`, `git restore`, `docker rm`, `docker
 system prune`, `DROP`, `DELETE FROM`), rewriting git history (`git rebase`),
 running as root or changing permissions (`sudo`, `chmod -R`, `chown`), killing
 processes (`kill -9`, `pkill`), skipping the checks (`--no-verify`),
-infrastructure, secrets or money always escalates. Right before an answer is
+infrastructure, secrets or money always escalates. Money is read in a module of
+its own (`src/spend.rs`): buying, booking, ordering, renting, upgrading or
+renewing a plan, subscribing, paying, an answer with a price, in English and
+German, in the question, its options and the sentence before it. What has been
+paid already ("the run cost 2 dollars, shall I commit?") and what a shop's
+software is made of ("the buy button") doesn't count, nor what the session's
+task says. No yes of the tower's own (a PR, a dev deploy, "Always do this")
+covers such a question. Beside these words the brain reads each question
+itself, and money is the user's there as well. Right before an answer is
 typed for the user the dialog is read again, and the policy, this rule and
 the menu check run on what it shows now; if one fails, it escalates instead.
 
