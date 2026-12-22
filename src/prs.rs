@@ -1400,15 +1400,16 @@ pub fn merge(bin: &Path, repo: &str, number: u64, sha: &str, override_failing: b
 /// The tower's own merge of `number`, which nobody confirms: only into
 /// `base` (GitHub pins a merge to the head, never to the base), at `sha`,
 /// with every check finished and passed as GitHub has it right before the
-/// merge. `Refusal::Changed` else: it is looked at again.
-pub fn merge_own(bin: &Path, repo: &str, number: u64, sha: &str, base: &str) -> Result<Pr, Refusal> {
-    merge_when(bin, repo, number, sha, false, Some(base))
+/// merge, and none gone that it had (`had`). `Refusal::Changed` else: it is
+/// looked at again.
+pub fn merge_own(bin: &Path, repo: &str, number: u64, sha: &str, base: &str, had: Option<&Had>) -> Result<Pr, Refusal> {
+    merge_when(bin, repo, number, sha, false, Some((base, had)))
 }
 
-fn merge_when(bin: &Path, repo: &str, number: u64, sha: &str, override_failing: bool, own: Option<&str>) -> Result<Pr, Refusal> {
+fn merge_when(bin: &Path, repo: &str, number: u64, sha: &str, override_failing: bool, own: Option<(&str, Option<&Had>)>) -> Result<Pr, Refusal> {
     // Asked first for the tower's own, so nothing stands between its look and its merge.
     let method = match own {
-        Some(base) => {
+        Some((base, _)) => {
             let (method, main) = repo_facts(bin, repo).map_err(|e| Refusal::Changed(format!("GitHub couldn't say what the repo's main branch is: {e:#}")))?;
             if main == base && !has_prod_branch(bin, repo).map_err(|e| Refusal::Changed(format!("GitHub couldn't say which branches the repo has: {e:#}")))? {
                 return Err(Refusal::Blocked(format!("{base} is the only branch it ships from (no main or prod branch), so a merge there may be a release")));
@@ -1417,7 +1418,7 @@ fn merge_when(bin: &Path, repo: &str, number: u64, sha: &str, override_failing: 
         }
         None => None,
     };
-    let mut pr = Pr { repo: repo.into(), number, ..Default::default() };
+    let mut pr = Pr { repo: repo.into(), number, had: own.and_then(|(_, had)| had.cloned()), ..Default::default() };
     let v = fetch(bin, repo, number).map_err(|e| Refusal::Failed(format!("Couldn't look at it: {e:#}")))?;
     apply_gh(&mut pr, &v);
     let g = gate(&pr);
@@ -1427,12 +1428,15 @@ fn merge_when(bin: &Path, repo: &str, number: u64, sha: &str, override_failing: 
     if !sha.is_empty() && pr.head_sha != sha {
         return Err(Refusal::Changed("It has new commits since you confirmed: look at it again.".into()));
     }
-    if let Some(base) = own {
+    if let Some((base, _)) = own {
         if sha.is_empty() || base.is_empty() || pr.base != base {
             return Err(Refusal::Changed(format!("it merges into {} now, not {base}", if pr.base.is_empty() { "?" } else { &pr.base })));
         }
         if pr.checks.state != "passing" {
             return Err(Refusal::Changed(format!("its checks don't all pass now: {}", pr.checks_line())));
+        }
+        if let Some(h) = pr.had.as_ref().filter(|h| !h.gone.is_empty()) {
+            return Err(Refusal::Changed(format!("a check it had is gone ({})", h.gone.join(", "))));
         }
     }
     if let Some(o) = g.needs_override
@@ -3133,7 +3137,7 @@ remote:   https://github.com/acme/shop/pull/new/feat/titles", "2026-12-11T10:55:
             let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
             v["baseRefName"] = json!(base);
             std::fs::write(&f, v.to_string()).unwrap();
-            let e = merge_own(&gh, "o/app", n, "h1", "dev").unwrap_err();
+            let e = merge_own(&gh, "o/app", n, "h1", "dev", None).unwrap_err();
             assert!(matches!(&e, Refusal::Changed(m) if m.contains(says)), "{n}: {e:?}");
         }
         assert!(!calls(&gh).contains("pr merge"), "{}", calls(&gh));
@@ -3143,11 +3147,31 @@ remote:   https://github.com/acme/shop/pull/new/feat/titles", "2026-12-11T10:55:
         let f = gh.with_file_name("pr-6.json");
         std::fs::copy(gh.with_file_name("pr-5.json"), &f).unwrap();
         std::fs::write(&f, std::fs::read_to_string(&f).unwrap().replace("\"h2\"", "\"h1\"")).unwrap();
-        assert_eq!(merge_own(&gh, "o/app", 6, "h1", "dev").unwrap().state, "merged");
+        assert_eq!(merge_own(&gh, "o/app", 6, "h1", "dev", None).unwrap().state, "merged");
         let log = calls(&gh);
         let mine: Vec<&str> = log.lines().filter(|l| l.contains(" 6 ")).collect();
         assert!(mine[0].starts_with("pr view 6") && mine[1].starts_with("pr merge 6") && mine[1].ends_with("--match-head-commit h1"), "{mine:?}");
         let at = log.lines().position(|l| l.starts_with("pr view 6")).unwrap();
         assert!(log.lines().nth(at + 1).unwrap().starts_with("pr merge 6"), "{log}");
+    }
+
+    /// Between the last look and the merge a check goes from GitHub's list
+    /// (its workflow is run again): those left have passed, and it isn't merged on them.
+    #[test]
+    fn a_check_gone_since_the_last_look_stops_the_towers_own_merge() {
+        let gh = fake_gh("merge-own-had");
+        let had = |sha: &str| Had { sha: sha.into(), names: vec!["e2e".into(), "test".into()], ..Default::default() };
+        for n in [1, 2] {
+            serve(&gh, n, "OPEN", passing(), "h1");
+            let f = gh.with_file_name(format!("pr-{n}.json"));
+            let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+            v["baseRefName"] = json!("dev");
+            std::fs::write(&f, v.to_string()).unwrap();
+        }
+        let e = merge_own(&gh, "o/app", 1, "h1", "dev", Some(&had("h1"))).unwrap_err();
+        assert!(matches!(&e, Refusal::Changed(m) if m == "a check it had is gone (e2e)"), "{e:?}");
+        assert!(!calls(&gh).contains("pr merge"));
+        // What an earlier commit had is no matter of this one.
+        assert_eq!(merge_own(&gh, "o/app", 2, "h1", "dev", Some(&had("h0"))).unwrap().state, "merged");
     }
 }
