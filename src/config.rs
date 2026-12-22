@@ -631,9 +631,20 @@ pub fn advisor_over(now: u64, kept: bool) -> bool {
     now >= ADVISOR_ENDS_MS && !kept
 }
 
+/// Claude Code's own switch to keep its advisor (`advisor_over`).
+pub const KEEP_ADVISOR: &str = "CLAUDE_CODE_ENABLE_DEPRECATED_ADVISOR";
+
+/// Whether the tower's own environment has `KEEP_ADVISOR` on. Herdr starts
+/// what it opens in an environment of its own, so the tower puts the switch
+/// on each start line: a session's (`accounts::session_env`), and a tower's
+/// own (`brain`, `plans::tower_env`), whose `tower start` reads it here.
+pub fn advisor_kept() -> bool {
+    !cfg!(test) && std::env::var(KEEP_ADVISOR).is_ok_and(|v| v == "1")
+}
+
 /// `advisor_over` now, with the switch as the tower's own environment has it.
 pub fn advisor_is_over() -> bool {
-    !cfg!(test) && advisor_over(crate::history::now_ms(), std::env::var("CLAUDE_CODE_ENABLE_DEPRECATED_ADVISOR").is_ok_and(|v| v == "1"))
+    !cfg!(test) && advisor_over(crate::history::now_ms(), advisor_kept())
 }
 
 /// `[sessions] advisor` now (none once it is over; fable when config.toml can't be read; always
