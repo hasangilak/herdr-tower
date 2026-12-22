@@ -2,11 +2,13 @@
 //! and the list, by the same rules as a click (`still`, `stay`).
 
 use gpui::{KeyDownEvent, KeyUpEvent, Keystroke, TestAppContext, px};
+use serde_json::json;
 
 use super::clicks::{EVERY, READ, Win, question, wait};
 use super::keys::AT;
 use super::still::No;
 use crate::orb::look::Choice;
+use crate::orb::nav::Scope;
 
 /// `key` goes down and comes up.
 fn key(w: &mut Win, key: &'static str) {
@@ -156,5 +158,41 @@ fn command_z_takes_the_last_answer_back(cx: &mut TestAppContext) {
         w.draw();
         w.key_1();
         assert!(w.answered("d1"), "{full}: {:?}", told(&mut w));
+    }
+}
+
+/// Every view of the window is drawn, and Tab goes through its buttons: a
+/// space that is ready to close, and a session whose question waits, too.
+#[gpui::test]
+fn every_view_is_drawn_and_in_reach_of_tab(cx: &mut TestAppContext) {
+    let mut card = question("d1");
+    card["sessions"] = json!([{ "address": "t5", "name": "menu" }]);
+    let member = json!({ "address": "t5", "name": "menu", "status": "blocked", "said": "Asks which logo" });
+    let state = json!({ "running": true, "decisions": [card], "questions": [], "missions": { "spaces": [
+        { "name": "shop", "goal": "Customers can pay with a saved card", "done_when": "A saved card pays", "state": "ready", "review": true, "needs": 1, "follow": true, "sessions": [member], "tasks": [], "prs": [] },
+        { "name": "docs", "goal": "The guide is short", "state": "ready", "needs": 0, "sessions": [member], "tasks": [], "prs": [] },
+    ], "quiet": [], "closed_today": [] } });
+    let session = |space: &str| Scope::Session { space: space.into(), addr: "t5".into() };
+    for look in [Choice::Night, Choice::Before] {
+        let mut w = Win::open(cx, "views", look, true, vec![], vec![]);
+        w.has(state.clone(), &[]);
+        w.cx.simulate_resize(gpui::size(px(960.0), px(520.0)));
+        for to in [Scope::All, Scope::Space("shop".into()), Scope::Space("docs".into()), session("shop"), Scope::New, Scope::Record, Scope::Shots, Scope::Projects, Scope::Settings, Scope::Behaviors, Scope::Accounts] {
+            w.panel.update(w.cx, |p, cx| p.nav_to(to.clone(), cx));
+            w.draw();
+            // (The two amber ones, where they are what is waited for.)
+            match &to {
+                Scope::Space(s) if s == "docs" => assert!(w.at("space-close").is_some(), "{look:?}"),
+                Scope::Session { .. } => assert!(w.at("session-card").is_some(), "{look:?}"),
+                _ => {}
+            }
+            let mut went = std::collections::HashSet::new();
+            for _ in 0..12 {
+                key(&mut w, "tab");
+                let at = AT.get().center();
+                went.insert((f32::from(at.x) as i32, f32::from(at.y) as i32));
+            }
+            assert!(went.len() >= 6, "{look:?} {to:?}: {went:?}");
+        }
     }
 }

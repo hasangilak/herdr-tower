@@ -870,7 +870,7 @@ impl Panel {
                     .child(div().text_size(px(13.0)).line_height(px(19.0)).text_color(g.muted).child(closing_line(m.workers().len(), closes.as_deref())))
                     .child(
                         acts_row()
-                            .child(mbtn("space-close", if busy { "Closing…" } else { "Close this space" }, true, None).when(busy, |el| el.opacity(0.5)).when(!busy, |el| {
+                            .child(super::home::asking("space-close", if busy { "Closing…" } else { "Close this space" }).when(busy, |el| el.opacity(0.5)).when(!busy, |el| {
                                 el.on_press(cx.listener(move |this, _, _, cx| this.close_space(&n, false, cx)))
                             }))
                             .when(refused && !busy, |el| {
@@ -1106,6 +1106,7 @@ impl Panel {
                 el.child(
                     div()
                         .id(SharedString::from(format!("brief-history-{space}")))
+                        .reach()
                         .cursor_pointer()
                         .text_color(rgb(CYAN))
                         .child(if open { "Hide earlier ▴".to_string() } else { format!("{earlier} earlier ▾") })
@@ -1330,6 +1331,7 @@ impl Panel {
             });
             let body = div()
                 .id(SharedString::from(format!("thread-body-{key}")))
+                .reach()
                 .w_full()
                 .text_size(px(13.0))
                 .line_height(px(19.0))
