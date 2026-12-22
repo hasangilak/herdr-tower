@@ -2,27 +2,30 @@
 //! without the daemon.
 //!
 //! - **Folded, not filed** (`read_line`): a line of a session's Handoff
-//!   block that repeats a finding of the plan, or only points at one, goes
-//!   to that finding (its words are kept there). In doubt it is filed: one
-//!   finding too many costs less than one lost. `tower plan finding` is
-//!   always filed: a session wrote it on purpose.
+//!   block that repeats an open finding of the plan, or only points at one,
+//!   goes to that finding. With a word more it is filed: one finding too
+//!   many costs less than one lost. `tower plan finding` is always filed: a
+//!   session wrote it on purpose.
 //! - **A planner takes them** (`waits`): a live plan with findings and no
 //!   planner gets one, unless its space is muted, paused or closed, its
-//!   account is near its limit, or the last planner failed a while ago.
+//!   account is near its limit, or the last planner failed a while ago. One
+//!   after the other (`daemon::plans`), and `AT_ONCE` at most.
 //! - **Told once** (`summary`): what no planner took waits, and goes to the
 //!   tower as one summary with the user's next request. A muted space's only
-//!   with a request made in that space.
-//! - **Urgent, at once** (`urgent`): harm to production, data being lost,
-//!   a secret out, money going wrong.
+//!   with a request made in that space, until that space is closed.
+//! - **Urgent** (`urgent`): harm to production, data being lost, a secret
+//!   out, money going wrong. The planner's first; the tower's at once when
+//!   there is none, when it ends without taking it in, or after `TAKES_MS`.
 
 use crate::missions::State;
 use crate::plans::{Finding, Plan};
 
-/// A line that opens with a finding's id lists that finding when it was
-/// filed this shortly before: the same turn wrote both.
-const SAME_TURN_MS: u64 = 30 * 60_000;
-/// Such a line, at most: a longer one says more than which finding it is.
-const POINTER_CHARS: usize = 240;
+/// An urgent finding no planner took in this long after it was filed goes
+/// to the tower; and one that waits for its planner's turn this long goes
+/// to the user with their next request.
+pub const TAKES_MS: u64 = 10 * 60_000;
+/// This many planners run at once, at most, when one is started by itself.
+pub const AT_ONCE: usize = 2;
 /// A planner isn't started on an account that has used this much (percent).
 pub const NEAR_LIMIT: f64 = 90.0;
 /// How long a plan waits for its next planner after one, two, … that failed.
@@ -37,9 +40,8 @@ const LISTED: usize = 12;
 pub enum Part {
     /// It says something new: a finding of its own.
     File(String),
-    /// It repeats the finding `id`, or only points at it. `adds`: it has
-    /// words that one doesn't.
-    Fold { id: String, text: String, adds: bool },
+    /// It repeats the finding `id`, or only points at it.
+    Fold { id: String, text: String },
 }
 
 /// "none", "none new", "nothing else": a line that says there is nothing.
@@ -55,10 +57,10 @@ pub fn says_none(v: &str) -> bool {
 }
 
 /// A finding a session's Handoff lists for `p`, read beside those `p` has.
-pub fn read_line(p: &Plan, text: &str, now: u64) -> Vec<Part> {
+pub fn read_line(p: &Plan, text: &str) -> Vec<Part> {
     match text.trim().strip_prefix("Uncertain:") {
         Some(doubts) => read_doubts(p, doubts),
-        None => read_pointer(p, text.trim(), now).unwrap_or_else(|| vec![Part::File(text.trim().to_string())]),
+        None => read_pointer(p, text.trim()).unwrap_or_else(|| vec![Part::File(text.trim().to_string())]),
     }
 }
 
@@ -69,7 +71,7 @@ fn read_doubts(p: &Plan, doubts: &str) -> Vec<Part> {
     for d in doubts.split("; ").map(str::trim).filter(|d| !says_none(d)) {
         let same = p.findings.iter().rev().filter(|f| f.revision.is_none()).find(|f| f.text.strip_prefix("Uncertain:").is_some_and(|had| had.split("; ").any(|h| same_doubt(d, h))));
         match same {
-            Some(f) => out.push(Part::Fold { id: f.id.clone(), text: d.to_string(), adds: false }),
+            Some(f) => out.push(Part::Fold { id: f.id.clone(), text: d.to_string() }),
             None => left.push(d),
         }
     }
@@ -104,55 +106,51 @@ fn without_brackets(t: &str) -> String {
         .collect()
 }
 
-/// A line that opens with a finding's id (`f12, the queue drops …`): the
-/// session lists what it filed. None: it says more than that.
-fn read_pointer(p: &Plan, text: &str, now: u64) -> Option<Vec<Part>> {
-    let said = sentences(text);
-    let first = said.first()?.as_str();
-    let id = tokens(first).first().filter(|w| is_ref(w, 'f'))?.clone();
-    let about = p.findings.iter().find(|f| f.id == id)?;
-    if first.chars().count() > POINTER_CHARS {
-        return None;
-    }
+/// A line that opens with a finding's id (`f12, the queue drops …`) and
+/// says nothing beside it: the session lists what the plan has. None: it
+/// says more ("f12 also drops …"), and is a finding of its own; so is one
+/// about a finding that a revision took in: found again, it is news.
+fn read_pointer(p: &Plan, text: &str) -> Option<Vec<Part>> {
+    let ws = tokens(text);
+    let id = ws.first().filter(|w| is_ref(w, 'f'))?;
+    let about = p.findings.iter().find(|f| f.id == *id && f.revision.is_none())?;
     // Everything it names is in the plan (a finding, a question), with its words.
     let mut named: Vec<(String, String)> = vec![];
-    for w in tokens(first).into_iter().filter(|w| is_ref(w, 'f') || is_ref(w, 'q')) {
-        let words = match p.findings.iter().find(|f| f.id == w) {
+    for w in ws.iter().filter(|w| is_ref(w, 'f') || is_ref(w, 'q')) {
+        let words = match p.findings.iter().find(|f| f.id == *w) {
             Some(f) => f.text.clone(),
-            None => p.questions.iter().find(|q| q.id == w).map(|q| format!("{} {} {}", q.text, q.why, q.answer))?,
+            None => p.questions.iter().find(|q| q.id == *w).map(|q| format!("{} {} {}", q.text, q.why, q.answer))?,
         };
-        if !named.iter().any(|(n, _)| *n == w) {
-            named.push((w, words));
+        if !named.iter().any(|(n, _)| n == w) {
+            named.push((w.clone(), words));
         }
     }
-    let has: Vec<String> = named.iter().flat_map(|(_, t)| tokens(t)).map(stem).collect();
+    let telling = |t: &str| -> Vec<String> { tokens(t).into_iter().filter(|w| !is_ref(w, 'f') && !is_ref(w, 'q') && !SMALL.contains(&w.as_str())).collect() };
     // How two of them stand to each other is known when one names the other already.
     let linked = named.iter().any(|(n, _)| named.iter().any(|(m, t)| m != n && tokens(t).contains(n)));
-    let covered = |s: &str| {
-        tokens(s).into_iter().filter(|w| !is_ref(w, 'f') && !is_ref(w, 'q') && !SMALL.contains(&w.as_str())).all(|w| {
-            let stands = RELATES.contains(&w.as_str());
-            if stands && named.len() > 1 { linked } else { has.contains(&stem(w)) }
-        })
+    let old = |s: &String| {
+        let mut said = telling(s);
+        if linked {
+            said.retain(|w| !RELATES.contains(&w.as_str()));
+        }
+        // In one of them, in the same order ("a before b" isn't "b before a"),
+        // and none of its "not"s left out.
+        said.is_empty()
+            || named.iter().any(|(_, t)| {
+                let had = telling(t);
+                let mut rest = had.iter();
+                said.iter().all(|w| rest.any(|h| stem(h.clone()) == stem(w.clone()))) && had.iter().filter(|w| DENIES.contains(&w.as_str())).all(|w| said.contains(w))
+            })
     };
-    let first_covered = covered(first);
     // One it says is wrong, settled or worse than was filed is news.
-    let same_turn = about.revision.is_none() && now.saturating_sub(about.at_ms) <= SAME_TURN_MS;
-    let turned = tokens(first).iter().any(|w| TURNS.contains(&w.as_str())) || (urgent(first).is_some() && urgent(&about.text).is_none());
-    if turned || !(first_covered || same_turn) {
-        return None;
-    }
-    let (rest_old, rest_new): (Vec<&String>, Vec<&String>) = said[1..].iter().partition(|s| covered(s));
-    let mut kept = vec![first];
-    kept.extend(rest_old.into_iter().map(String::as_str));
-    let mut out = vec![Part::Fold { id: about.id.clone(), text: kept.join(" "), adds: !first_covered }];
-    if !rest_new.is_empty() {
-        out.push(Part::File(format!("About {}: {}", about.id, rest_new.into_iter().map(String::as_str).collect::<Vec<_>>().join(" "))));
-    }
-    Some(out)
+    let turned = ws.iter().any(|w| TURNS.contains(&w.as_str())) || (urgent(text).is_some() && urgent(&about.text).is_none());
+    (!turned && sentences(text).iter().all(old)).then(|| vec![Part::Fold { id: about.id.clone(), text: text.to_string() }])
 }
 
 /// Words that say nothing by themselves (never a "not", a "no", an "only").
 const SMALL: &[&str] = &["a", "an", "the", "is", "are", "was", "were", "be", "been", "it", "its", "this", "that", "these", "those", "of", "in", "on", "at", "to", "for", "and", "or", "as", "by", "with", "from"];
+/// Words that turn a sentence round: a line that leaves one out says something else.
+const DENIES: &[&str] = &["not", "no", "never", "only", "without", "cannot", "can't", "isn't", "aren't", "doesn't", "don't", "didn't", "wasn't", "won't", "unless", "except"];
 /// How one finding stands to another.
 const RELATES: &[&str] = &["replaces", "replaced", "overrides", "overridden", "supersedes", "superseded", "old", "earlier", "same"];
 /// A line about a finding with one of these changes what it says.
@@ -324,15 +322,16 @@ pub fn waits(p: &Plan, f: &Facts, now: u64) -> Option<String> {
 
 // ---- 2 and 3: told once ----
 
-/// What the tower is told at once of an urgent finding. A muted space's is
-/// for the tower alone: like its cards, the user isn't told.
-pub fn urgent_note(p: &Plan, f: &Finding, why: &str, muted: bool) -> String {
+/// What the tower is told at once of an urgent finding, and `because` of
+/// what. A muted space's is for the tower alone: like its cards, the user
+/// isn't told.
+pub fn urgent_note(p: &Plan, f: &Finding, why: &str, because: &str, muted: bool) -> String {
     let say = if muted {
         "Its space is muted: say nothing to the user, they find it when they open the space. If work under way there makes it worse, tell its session to hold that step. Change nothing yourself: production, data, secrets and money are the user's."
     } else {
         "Tell the user now, in a sentence. If work under way makes it worse, tell its session to hold that step. Change nothing yourself: production, data, secrets and money are the user's."
     };
-    format!("[plan-finding] {} {} {}: urgent, {why}, and no planner can take it now. {say}", p.id, f.id, serde_json::to_string(f).unwrap_or_default())
+    format!("[plan-finding] {} {} {}: urgent, {why}, and {because}. {say}", p.id, f.id, serde_json::to_string(f).unwrap_or_default())
 }
 
 /// The findings of `p` the user hasn't been told of, and no planner has:
@@ -386,19 +385,19 @@ mod tests {
         vec![Part::File(t.into())]
     }
 
-    fn fold(id: &str, t: &str, adds: bool) -> Part {
-        Part::Fold { id: id.into(), text: t.into(), adds }
+    fn fold(id: &str, t: &str) -> Part {
+        Part::Fold { id: id.into(), text: t.into() }
     }
 
     #[test]
     fn a_doubt_said_again_is_the_same_finding_and_a_new_one_beside_it_is_filed() {
         let p = plan(&[("risk", "Uncertain: Whether the search index is built now; the importer against the real shop (never run)")]);
-        let read = |t: &str| read_line(&p, t, NOW);
-        assert_eq!(read("Uncertain: whether the search index is built now."), [fold("f1", "whether the search index is built now.", false)]);
-        assert_eq!(read("Uncertain: The importer against the real shop"), [fold("f1", "The importer against the real shop", false)], "what was in brackets may be left out");
+        let read = |t: &str| read_line(&p, t);
+        assert_eq!(read("Uncertain: whether the search index is built now."), [fold("f1", "whether the search index is built now.")]);
+        assert_eq!(read("Uncertain: The importer against the real shop"), [fold("f1", "The importer against the real shop")], "what was in brackets may be left out");
         assert_eq!(
             read("Uncertain: Whether the search index is built now; how many recipes have no photo."),
-            [fold("f1", "Whether the search index is built now", false), Part::File("Uncertain: how many recipes have no photo.".into())]
+            [fold("f1", "Whether the search index is built now"), Part::File("Uncertain: how many recipes have no photo.".into())]
         );
         // Another doubt in nearly the same words is its own.
         for t in ["Uncertain: Whether the search index is not built now", "Uncertain: the importer against the real shop (never run on Sundays)", "Uncertain: the importer", "Uncertain: the search index now"] {
@@ -407,7 +406,7 @@ mod tests {
         // One the plan took in, uncertain again: news.
         let mut taken = p.clone();
         taken.findings[0].revision = Some(2);
-        assert_eq!(read_line(&taken, "Uncertain: Whether the search index is built now", NOW), file("Uncertain: Whether the search index is built now"));
+        assert_eq!(read_line(&taken, "Uncertain: Whether the search index is built now"), file("Uncertain: Whether the search index is built now"));
     }
 
     #[test]
@@ -416,20 +415,39 @@ mod tests {
             ("other", "s2: both kitchens go on the list, the user's decision."),
             ("other", "Replaces f1 and the commands in s2 p1. The script takes one kitchen by default and publishes the version."),
         ]);
-        let read = |t: &str| read_line(&p, t, NOW);
-        assert_eq!(read("f2 replaces f1, and the earlier commands of s2 p1."), [fold("f2", "f2 replaces f1, and the earlier commands of s2 p1.", false)]);
-        assert_eq!(read("f2, the version goes out without a warning."), [fold("f2", "f2, the version goes out without a warning.", true)], "its words are kept, and said to be more");
-        // A second sentence that says something else is filed, with what it is about.
-        assert_eq!(
-            read("f2 replaces the commands in s2 p1. The sample menu has no prices."),
-            [fold("f2", "f2 replaces the commands in s2 p1.", false), Part::File("About f2: The sample menu has no prices.".into())]
-        );
-        // A finding the plan took in long ago, overridden by a question that names it: the plan knows.
+        let read = |t: &str| read_line(&p, t);
+        assert_eq!(read("f2 replaces f1, and the earlier commands of s2 p1."), [fold("f2", "f2 replaces f1, and the earlier commands of s2 p1.")]);
+        assert_eq!(read("f2, the script publishes the version."), [fold("f2", "f2, the script publishes the version.")]);
+        // With anything more, in its sentence or in a second one, it is a finding, whole.
+        for t in ["f2, the version goes out without a warning.", "f2 replaces the commands in s2 p1. The sample menu has no prices."] {
+            assert_eq!(read(t), file(t));
+        }
+        // A finding overridden by a question that names it: the plan knows.
         let mut q = p.clone();
-        (q.findings[0].revision, q.findings[0].at_ms) = (Some(3), 1);
-        assert_eq!(read_line(&q, "f1 (both kitchens) is overridden by q4.", NOW), file("f1 (both kitchens) is overridden by q4."), "the plan has no q4");
+        assert_eq!(read_line(&q, "f1 (both kitchens) is overridden by q4."), file("f1 (both kitchens) is overridden by q4."), "the plan has no q4");
         q.questions = vec![Question { id: "q4".into(), text: "The session reports (f1) both: which?".into(), answer: "Only the first".into(), ..Default::default() }];
-        assert_eq!(read_line(&q, "f1 (both kitchens) is overridden by q4.", NOW), [fold("f1", "f1 (both kitchens) is overridden by q4.", false)]);
+        assert_eq!(read_line(&q, "f1 (both kitchens) is overridden by q4."), [fold("f1", "f1 (both kitchens) is overridden by q4.")]);
+        // One a revision took in, found again: news, never put into what is over.
+        q.findings[0].revision = Some(3);
+        for t in ["f1 (both kitchens) is overridden by q4.", "f1: both kitchens go on the list."] {
+            assert_eq!(read_line(&q, t), file(t));
+        }
+    }
+
+    /// "f1 also drops …" went into f1, which the user had been told of
+    /// already: its words reached nobody.
+    #[test]
+    fn a_line_with_a_word_more_is_a_finding_of_its_own() {
+        for (had, t) in [
+            ("The importer drops recipes with no photo", "f1 also drops every recipe that has two photos."),
+            ("The nightly job deletes the uploads", "f1 deletes the invoices of all customers too."),
+            ("The importer drops recipes with no photo", "f1 happens on the payment page as well, 40 orders a day are missing."),
+            // The same words, the other way round, or without their "not".
+            ("The import must run before the migration.", "f1: the migration must run before the import."),
+            ("The nightly job must not delete the uploads.", "f1: the nightly job must delete the uploads."),
+        ] {
+            assert_eq!(read_line(&plan(&[("risk", had)]), t), file(t), "{had}");
+        }
     }
 
     #[test]
@@ -447,12 +465,10 @@ mod tests {
             "The importer also drops recipes with no photo in the app (see f1).",
             "Correction to f1: only two recipes are dropped.",
         ] {
-            assert_eq!(read_line(&p, t, NOW), file(t));
+            assert_eq!(read_line(&p, t), file(t));
         }
-        // One filed long before is no list of this turn's: only what it covers folds.
-        let later = NOW + SAME_TURN_MS + 1;
-        assert_eq!(read_line(&p, "f2, and the shop's own come first.", later), file("f2, and the shop's own come first."));
-        assert_eq!(read_line(&p, "f2, the list is sorted by name.", later), [fold("f2", "f2, the list is sorted by name.", false)]);
+        assert_eq!(read_line(&p, "f2, and the shop's own come first."), file("f2, and the shop's own come first."));
+        assert_eq!(read_line(&p, "f2, the list is sorted by name."), [fold("f2", "f2, the list is sorted by name.")]);
     }
 
     #[test]
@@ -463,7 +479,7 @@ mod tests {
         for t in ["none of the tests ran", "nothing new, but the import is slow", "no photo in 12 recipes"] {
             assert!(!says_none(t), "{t}");
         }
-        assert_eq!(read_line(&plan(&[]), "Uncertain: none new", NOW), []);
+        assert_eq!(read_line(&plan(&[]), "Uncertain: none new"), []);
     }
 
     #[test]
@@ -606,12 +622,12 @@ mod tests {
                     tell(&mut p, *at, by);
                 }
                 // (A Handoff's findings carry their session; one filed on purpose, by command, didn't.)
-                let parts = if f.session.is_empty() { vec![Part::File(f.text.clone())] } else { read_line(&p, &f.text, f.at_ms) };
+                let parts = if f.session.is_empty() { vec![Part::File(f.text.clone())] } else { read_line(&p, &f.text) };
                 for part in parts {
                     match part {
-                        Part::Fold { id, adds, text } => {
+                        Part::Fold { id, text } => {
                             folded += 1;
-                            println!("{} {} goes to {id}{}: {text}", clock(f.at_ms), f.id, if adds { ", with its words" } else { "" });
+                            println!("{} {} goes to {id}: {text}", clock(f.at_ms), f.id);
                         }
                         Part::File(text) => {
                             filed += 1;
@@ -648,8 +664,8 @@ mod tests {
     #[test]
     fn an_urgent_finding_of_a_muted_space_is_for_the_tower_alone() {
         let p = plan(&[("risk", "The nightly job deletes the uploads.")]);
-        let (loud, quiet) = (urgent_note(&p, &p.findings[0], "data is lost", false), urgent_note(&p, &p.findings[0], "data is lost", true));
-        assert!(loud.starts_with("[plan-finding] p1 f1 {") && loud.contains("Tell the user now"));
+        let (loud, quiet) = (urgent_note(&p, &p.findings[0], "data is lost", "its planner ended", false), urgent_note(&p, &p.findings[0], "data is lost", "its planner ended", true));
+        assert!(loud.starts_with("[plan-finding] p1 f1 {") && loud.contains("urgent, data is lost, and its planner ended. Tell the user now"));
         assert!(quiet.contains("say nothing to the user") && !quiet.contains("Tell the user"));
     }
 }

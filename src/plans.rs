@@ -638,6 +638,9 @@ pub struct Finding {
     /// When the user was told of it, by the tower.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub told_ms: Option<u64>,
+    /// When the tower was told of it at once, as urgent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub urgent_ms: Option<u64>,
     /// When the plan's planner got it (one that ends without taking it in leaves it open).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub planner_ms: Option<u64>,
@@ -911,6 +914,11 @@ impl Plan {
     pub fn open_findings(&self) -> impl Iterator<Item = &Finding> {
         let proposed: Vec<String> = self.revisions.iter().filter(|r| r.status == "proposed").flat_map(|r| r.findings.iter().map(|f| f.to_lowercase())).collect();
         self.findings.iter().filter(move |f| f.revision.is_none() && !proposed.contains(&f.id.to_lowercase()))
+    }
+
+    /// A change or a question of its planner's waits for the user: what they say is for it.
+    pub fn waits_for_word(&self) -> bool {
+        self.revisions.iter().any(|r| r.status == "proposed") || !self.open_questions().is_empty()
     }
 
     /// Its questions not answered yet.
@@ -1310,6 +1318,14 @@ impl Book {
         let Some(p) = self.plans.iter_mut().find(|p| p.id == id) else { return };
         for f in p.findings.iter_mut().filter(|f| ids.contains(&f.id)) {
             f.told_ms.get_or_insert(now);
+        }
+    }
+
+    /// The tower was told at once of the urgent findings `ids` of plan `id`.
+    pub fn urged(&mut self, id: &str, ids: &[String], now: u64) {
+        let Some(p) = self.plans.iter_mut().find(|p| p.id == id) else { return };
+        for f in p.findings.iter_mut().filter(|f| ids.contains(&f.id)) {
+            f.urgent_ms.get_or_insert(now);
         }
     }
 

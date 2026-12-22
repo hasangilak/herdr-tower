@@ -39,6 +39,8 @@ use crate::{brain, config, hc};
 const LOOK: Duration = Duration::from_secs(2);
 /// A live plan's planner at rest this long is ended: the next finding starts one again.
 const RESTS_MS: u64 = 30 * 60_000;
+/// And this long when another plan waits for its planner's turn and nothing is left for this one.
+const MAKES_ROOM_MS: u64 = 60_000;
 /// A question with the brain this long without its word goes to the user.
 const BRAIN_MS: u64 = 2 * 60_000;
 
@@ -159,6 +161,19 @@ pub struct Plans {
 }
 
 static RUNNING: std::sync::OnceLock<Plans> = std::sync::OnceLock::new();
+
+/// Plan `p`'s planner takes one of the `AT_ONCE` places. (A draft's at
+/// rest doesn't: it waits for the user, for days maybe.)
+fn runs(p: &Plan) -> bool {
+    p.is_open() && p.address.is_some() && (p.status == plans::Status::Live || !matches!(p.planner.as_str(), "idle" | "done"))
+}
+
+/// No planner is started for a plan now: why, and whether only its `turn` hasn't come.
+#[derive(Debug)]
+struct Not {
+    why: String,
+    turn: bool,
+}
 
 /// Findings the user is about to be told of: (the plan, the findings).
 pub type Waiting = Vec<(String, Vec<String>)>;
@@ -453,14 +468,15 @@ impl Plans {
     /// stage, feeds what it found into the plan (once per block).
     pub fn handoff(&self, session: &str, said: &str) -> Option<Value> {
         let h = plans::parse_handoff(said)?;
-        {
+        // (The first one read of a session may be one the last run read too.)
+        let first = {
             let mut seen = lock(&self.handoffs);
             let key = said.chars().rev().take(2_000).collect::<String>();
             if seen.get(session) == Some(&key) {
                 return None;
             }
-            seen.insert(session.to_string(), key);
-        }
+            seen.insert(session.to_string(), key).is_none()
+        };
         let known = lock(&self.book).get(&h.plan).is_some_and(|p| p.is_open() && p.stages.iter().any(|s| s.id.eq_ignore_ascii_case(&h.stage)));
         if !known {
             eprintln!("[plans] {session}: a Handoff for {} {} the tower doesn't have", h.plan, h.stage);
@@ -480,8 +496,8 @@ impl Plans {
         for (kind, text) in found {
             // One that repeats a finding, or only points at it, goes to that one.
             let parts = match lock(&self.book).get(&h.plan) {
-                Some(p) if p.findings.iter().any(|f| f.text == text) => continue,
-                Some(p) => rules::read_line(p, &text, now()),
+                Some(p) if p.findings.iter().any(|f| f.text == text && (f.revision.is_none() || (first && f.session == session))) => continue,
+                Some(p) => rules::read_line(p, &text),
                 None => continue,
             };
             for part in parts {
@@ -490,8 +506,8 @@ impl Plans {
                         Ok(v) => ids.push(v["finding"]["id"].clone()),
                         Err(e) => eprintln!("[plans] {session}: a Handoff finding not kept: {e:#}"),
                     },
-                    rules::Part::Fold { id, text, adds } => {
-                        self.fold(&h.plan, &id, &text, adds, session);
+                    rules::Part::Fold { id, text } => {
+                        self.fold(&h.plan, &id, &text, session);
                         folded.push(id);
                     }
                 }
@@ -574,10 +590,21 @@ impl Plans {
         };
         // A live plan's planner that has rested a while goes: a program each, and nothing to do.
         // (Not while a change or a question of its waits for the user: what they say is for it.)
-        let waits_for_word = |p: &Plan| p.revisions.iter().any(|r| r.status == "proposed") || !p.open_questions().is_empty();
-        let rested = lock(&self.book).get(id).is_some_and(|p| p.status == plans::Status::Live && p.planner == word && matches!(word.as_str(), "idle" | "done") && now().saturating_sub(p.stands_ms) >= RESTS_MS && !waits_for_word(p));
+        let rested = {
+            let b = lock(&self.book);
+            // (Its place is needed: they are all taken, and another plan's findings wait.)
+            let needed = || b.plans.iter().filter(|p| runs(p)).count() >= rules::AT_ONCE && b.plans.iter().any(|p| p.status == plans::Status::Live && p.address.is_none() && p.open_findings().next().is_some());
+            b.get(id).is_some_and(|p| {
+                let rest = now().saturating_sub(p.stands_ms);
+                p.status == plans::Status::Live
+                    && p.planner == word
+                    && matches!(word.as_str(), "idle" | "done")
+                    && !p.waits_for_word()
+                    && (rest >= RESTS_MS || (rest >= MAKES_ROOM_MS && p.open_findings().next().is_none() && needed()))
+            })
+        };
         let word = if rested {
-            eprintln!("[plans] {id}: its planner ({address}) has rested for {} minutes: ended", RESTS_MS / 60_000);
+            eprintln!("[plans] {id}: its planner ({address}) is at rest: ended");
             (self.world.stop)(address);
             "gone".to_string()
         } else {
@@ -589,11 +616,13 @@ impl Plans {
             return;
         }
         if b.seen(id, &word, now()) {
-            if word == "gone" {
-                eprintln!("[plans] {id}: the planner ({address}) is gone");
-            }
             self.save(&b);
             self.publish(&b);
+            drop(b);
+            if word == "gone" {
+                eprintln!("[plans] {id}: the planner ({address}) is gone");
+                self.urgent_now(id, "its planner ended without taking it in", 0);
+            }
         }
     }
 
@@ -748,6 +777,7 @@ impl Plans {
                 eprintln!("[plans] {}: the planner didn't start: {e:#}", p.id);
                 // (A live plan stays live: its next planner is tried later.)
                 let _ = self.change(|b| if live { b.not_started(&p.id, &format!("it didn't start: {e:#}"), now()) } else { b.failed(&p.id, &format!("the planner didn't start: {e:#}"), now()) });
+                self.urgent_now(&p.id, "its planner didn't start", 0);
             }
         }
     }
@@ -933,7 +963,8 @@ impl Plans {
     /// Who revises the plan for a finding: its planner when it runs; else a
     /// planner started for it, when one may be (`plan_findings::waits`).
     /// Else it waits for the user's next request (`waiting`): only an urgent
-    /// one goes to the brain now.
+    /// one goes to the brain (`urgent_now`): now, or when that planner
+    /// doesn't take it in.
     fn tell_reviser(&self, p: &Plan, f: &plans::Finding) -> &'static str {
         // The plan as it is now, with the finding in it (a planner started for it reads its findings from it).
         let fresh = lock(&self.book).get(&p.id).cloned();
@@ -941,22 +972,51 @@ impl Plans {
         if self.give(p, f) {
             return "the planner";
         }
-        let muted = match self.start_for(&p.id) {
+        match self.start_for(&p.id) {
             Ok(()) => return "a planner started for it",
-            Err((why, muted)) => {
-                eprintln!("[plans] {} {}: no planner now ({why})", p.id, f.id);
-                muted
+            Err(Not { why, turn: true }) => {
+                eprintln!("[plans] {} {}: its planner comes later ({why})", p.id, f.id);
+                return "a planner, when it is its turn";
             }
-        };
-        let Some(brain) = self.brain.clone() else { return "nobody" };
-        let Some(why) = rules::urgent(&f.text) else { return "the user, with their next request" };
-        let note = rules::urgent_note(p, f, why, muted);
-        // A muted space's stays untold: the user finds it there.
-        if !muted {
-            self.told(&vec![(p.id.clone(), vec![f.id.clone()])]);
+            Err(Not { why, .. }) => {
+                eprintln!("[plans] {} {}: no planner now ({why})", p.id, f.id);
+                if self.urgent_now(&p.id, &format!("no planner can take it now ({why})"), 0) {
+                    return "the brain";
+                }
+            }
         }
-        thread::spawn(move || brain(&note));
-        "the brain"
+        if self.brain.is_none() { "nobody" } else { "the user, with their next request" }
+    }
+
+    /// The urgent findings of plan `id` that no planner took in, filed at
+    /// least `after_ms` ago, go to the brain, `because` of what: each once.
+    /// A muted space's stays untold to the user: they find it there. Whether
+    /// any did.
+    fn urgent_now(&self, id: &str, because: &str, after_ms: u64) -> bool {
+        let Some(brain) = self.brain.clone() else { return false };
+        let (p, list) = {
+            let b = lock(&self.book);
+            let Some(p) = b.get(id).filter(|p| p.is_open()).cloned() else { return false };
+            let due = |f: &&plans::Finding| f.at_ms >= b.collects_ms && f.urgent_ms.is_none() && now().saturating_sub(f.at_ms) >= after_ms;
+            let list: Vec<(plans::Finding, &str)> = p.open_findings().filter(due).filter_map(|f| Some((f.clone(), rules::urgent(&f.text)?))).collect();
+            (p, list)
+        };
+        if list.is_empty() {
+            return false;
+        }
+        let muted = (self.world.facts)(&p).muted;
+        let ids: Vec<String> = list.iter().map(|(f, _)| f.id.clone()).collect();
+        let _ = self.change(|b| {
+            b.urged(id, &ids, now());
+            if !muted {
+                b.told(id, &ids, now());
+            }
+            Ok(b.get(id).cloned().unwrap_or_default())
+        });
+        eprintln!("[plans] {id} {}: urgent, to the tower: {because}", ids.join(", "));
+        let notes: Vec<String> = list.iter().map(|(f, why)| rules::urgent_note(&p, f, why, because, muted)).collect();
+        thread::spawn(move || notes.iter().for_each(|n| brain(n)));
+        true
     }
 
     /// Finding `f` to the planner of `p`, when it has one that can be told.
@@ -979,10 +1039,25 @@ impl Plans {
         }
     }
 
+    /// Why no planner may be started for plan `id` yet, others being at
+    /// it (`starting`: those on their way): they start one at a time, the
+    /// next when the one before has taken its findings in, has ended, or
+    /// waits for the user's word; and `AT_ONCE` run at most.
+    fn turn(&self, id: &str, starting: &std::collections::BTreeSet<String>) -> Option<String> {
+        if let Some(x) = starting.iter().find(|x| *x != id) {
+            return Some(format!("the planner of {x} is being started"));
+        }
+        let b = lock(&self.book);
+        let run: Vec<&Plan> = b.plans.iter().filter(|p| p.id != id && runs(p)).collect();
+        if let Some(p) = run.iter().find(|p| p.status == plans::Status::Live && !p.waits_for_word() && p.open_findings().any(|f| f.planner_ms.is_some())) {
+            return Some(format!("the planner of {} is at work on its findings", p.id));
+        }
+        (run.len() >= rules::AT_ONCE).then(|| format!("{} other planners run", run.len()))
+    }
+
     /// A planner for the live plan `id`, started for the findings none has.
-    /// Err: why not now, and whether its space is muted.
-    fn start_for(&self, id: &str) -> std::result::Result<(), (String, bool)> {
-        let no = |why: &str| Err((why.to_string(), false));
+    fn start_for(&self, id: &str) -> std::result::Result<(), Not> {
+        let no = |why: &str| Err(Not { why: why.to_string(), turn: false });
         let Some(p) = lock(&self.book).get(id).cloned() else { return no("no such plan") };
         if p.status != plans::Status::Live {
             return no("it isn't live");
@@ -1001,11 +1076,18 @@ impl Plans {
         }
         let facts = (self.world.facts)(&p);
         if let Some(why) = rules::waits(&p, &facts, now()) {
-            return Err((why, facts.muted));
+            return no(&why);
         }
-        // One at a time: whoever puts it in the set starts it.
-        if !lock(&self.starting).insert(id.to_string()) {
-            return Ok(());
+        {
+            // One at a time: whoever puts it in the set starts it.
+            let mut starting = lock(&self.starting);
+            if starting.contains(id) {
+                return Ok(());
+            }
+            if let Some(why) = self.turn(id, &starting) {
+                return Err(Not { why, turn: true });
+            }
+            starting.insert(id.to_string());
         }
         let p = match self.change(|b| b.trying(id, now())) {
             Ok(p) => p,
@@ -1023,13 +1105,21 @@ impl Plans {
         Ok(())
     }
 
-    /// The live plans with findings no planner has: one is started for each
-    /// that may have it. A planner that runs and couldn't be told of one
-    /// (Herdr didn't answer) is told now.
+    /// The live plans with findings no planner has: one is started, for the
+    /// first that may have it (an urgent finding's before the others', then
+    /// the one that waits longest). A planner that runs and couldn't be told
+    /// of one (Herdr didn't answer) is told now. An urgent one that no
+    /// planner took in for `TAKES_MS` goes to the brain.
     fn revise_waiting(&self) {
+        let open: Vec<String> = lock(&self.book).plans.iter().filter(|p| p.is_open()).map(|p| p.id.clone()).collect();
+        for id in open {
+            self.urgent_now(&id, &format!("no planner has taken it in for {} minutes", rules::TAKES_MS / 60_000), rules::TAKES_MS);
+        }
         let (none, untold) = {
             let b = lock(&self.book);
-            let none: Vec<String> = b.live().iter().filter(|p| p.address.is_none() && p.open_findings().next().is_some()).map(|p| p.id.clone()).collect();
+            let mut none: Vec<&Plan> = b.plans.iter().filter(|p| p.status == plans::Status::Live && p.address.is_none() && p.open_findings().next().is_some()).collect();
+            none.sort_by_key(|p| (!p.open_findings().any(|f| f.at_ms >= b.collects_ms && rules::urgent(&f.text).is_some()), p.open_findings().map(|f| f.at_ms).min()));
+            let none: Vec<String> = none.into_iter().map(|p| p.id.clone()).collect();
             let of = |p: &&Plan| -> Vec<(Plan, plans::Finding)> { p.open_findings().filter(|f| f.at_ms >= b.collects_ms && f.planner_ms.is_none()).map(|f| ((*p).clone(), f.clone())).collect() };
             (none, b.plans.iter().filter(|p| p.is_open() && p.address.is_some()).flat_map(|p| of(&p)).collect::<Vec<_>>())
         };
@@ -1041,21 +1131,14 @@ impl Plans {
         }
     }
 
-    /// What `session` said again of finding `f`: kept there. A planner that
-    /// has that one hears it when it adds words.
-    fn fold(&self, id: &str, f: &str, text: &str, adds: bool, session: &str) {
+    /// What `session` said again of finding `f`: kept there.
+    fn fold(&self, id: &str, f: &str, text: &str, session: &str) {
         let done = self.change(|b| {
             b.also(id, f, text, session, now())?;
             Ok(b.get(id).cloned().unwrap_or_default())
         });
-        match done {
-            Ok(p) => {
-                let with = p.findings.iter().any(|x| x.id == f && x.revision.is_none() && x.planner_ms.is_some());
-                if let (true, true, Some(address)) = (adds, with, &p.address) {
-                    let _ = (self.world.tell)(address, &format!("[plan {id}] {session} says more of finding {f}: {text} Take it in with {f}; it is no finding of its own."));
-                }
-            }
-            Err(e) => eprintln!("[plans] {id}: what {session} said again of {f} isn't kept: {e:#}"),
+        if let Err(e) = done {
+            eprintln!("[plans] {id}: what {session} said again of {f} isn't kept: {e:#}");
         }
     }
 
@@ -1078,9 +1161,12 @@ impl Plans {
         for p in &list {
             let facts = (self.world.facts)(p);
             // (None: a planner takes them within the minute. Before its launch a plan's planner is the user's to start.)
-            let why = if p.status == plans::Status::Live { rules::waits(p, &facts, now()) } else { Some("its planner has ended".into()) };
+            // (One whose planner waits for its turn, and has for a while, isn't kept from the user.)
+            let long = |p: &Plan| rules::untold(p, from).iter().any(|f| now().saturating_sub(f.at_ms) >= rules::TAKES_MS);
+            let why = if p.status == plans::Status::Live { rules::waits(p, &facts, now()).or_else(|| self.turn(&p.id, &starting).filter(|_| long(p))) } else { Some("its planner has ended".into()) };
             let Some(why) = why else { continue };
-            if facts.muted && space.is_none() {
+            // (Nobody asks in a closed space: what is left there is told here, once.)
+            if facts.muted && space.is_none() && !matches!(facts.space, None | Some(crate::missions::State::Closed)) {
                 continue;
             }
             let waiting = rules::untold(p, from);
@@ -1342,12 +1428,13 @@ mod tests {
     fn each_live_plan_has_its_own_planner_and_every_one_is_followed() {
         let (plans, fake, notes, dir) = live_plans("own", &["recipes", "kitchen"]);
         assert_eq!(told_to(&plans, "p1", "The importer drops recipes with no photo"), "a planner started for it");
-        soon("p1's planner", || plan_of(&plans, "p1").address.is_some());
-        // Another plan's planner is no reason to wait, and doesn't end the first.
-        assert_eq!(told_to(&plans, "p2", "The oven has no timer"), "a planner started for it");
-        soon("p2's planner", || plan_of(&plans, "p2").address.is_some());
-        assert_eq!((fake.started(), lock(&fake.stopped).clone()), (vec!["p1".to_string(), "p2".into()], vec![]));
+        soon("p1's planner", || plan_of(&plans, "p1").address.is_some() && lock(&plans.starting).is_empty());
         assert!(plan_of(&plans, "p1").findings[0].planner_ms.is_some(), "its first task lists it");
+        plans.change(|b| b.keep("p1", "fine as it is", &[], now()).map(|_| b.get("p1").cloned().unwrap())).unwrap();
+        // Another plan's planner, done with its findings, is no reason to wait, and isn't ended for this one.
+        assert_eq!(told_to(&plans, "p2", "The oven has no timer"), "a planner started for it");
+        soon("p2's planner", || plan_of(&plans, "p2").address.is_some() && lock(&plans.starting).is_empty());
+        assert_eq!((fake.started(), lock(&fake.stopped).clone()), (vec!["p1".to_string(), "p2".into()], vec![]));
         // The next finding goes to the planner that runs.
         assert_eq!(told_to(&plans, "p1", "Two recipes share a name"), "the planner");
         assert_eq!(lock(&fake.told).iter().map(|(t, n)| (t.as_str(), n.contains("Finding f2") && n.contains("plan keep p1"))).collect::<Vec<_>>(), [("planner-of-p1", true)]);
@@ -1356,7 +1443,13 @@ mod tests {
         plans.look(true);
         let p1 = plan_of(&plans, "p1");
         assert_eq!((p1.address, p1.planner.as_str(), plan_of(&plans, "p2").planner.as_str()), (None, "gone", "working"));
-        assert!(notes.lock().unwrap().is_empty() && plans.waiting(None).is_some_and(|(n, _)| n.contains("didn't manage")), "no note of its own");
+        // Its next one waits for p2's to be done with its finding: no note, and nothing for the user.
+        plans.revise_waiting();
+        assert!(notes.lock().unwrap().is_empty() && plans.waiting(None).is_none() && fake.started().len() == 2);
+        plans.change(|b| b.keep("p2", "fine as it is", &[], now()).map(|_| b.get("p2").cloned().unwrap())).unwrap();
+        plans.revise_waiting();
+        soon("p1's next", || plan_of(&plans, "p1").address.is_some() && lock(&plans.starting).is_empty());
+        assert_eq!(fake.started(), ["p1", "p2", "p1"]);
         assert_eq!(plans::planner_name("p12"), "tower-planner-p12");
         assert!(plans::is_planner("tower-planner-p12") && plans::is_planner("tower-planner") && !plans::is_planner("tower-planner-space") && !plans::is_planner("tower-planner-p"));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1405,6 +1498,15 @@ mod tests {
         assert!(notes.lock().unwrap()[0].starts_with("[plan-finding] p1 f3 ") && notes.lock().unwrap()[0].contains("say nothing to the user"));
         plans.revise_waiting();
         assert!(fake.started().is_empty(), "no planner in a muted space");
+        // (Said once, however long it stays open.)
+        plans.change(|b| {
+            b.plans[0].findings.iter_mut().for_each(|f| f.at_ms -= 2 * rules::TAKES_MS);
+            b.collects_ms -= 2 * rules::TAKES_MS;
+            Ok(b.plans[0].clone())
+        }).unwrap();
+        plans.revise_waiting();
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(notes.lock().unwrap().len(), 1);
         // Asked of the tower, or in another space: nothing.
         assert_eq!((plans.waiting(None), plans.waiting(Some("kitchen"))), (None, None));
         // Asked there: all three in one line, once.
@@ -1423,6 +1525,131 @@ mod tests {
         lock(&fake.facts).space = Some(crate::missions::State::Closed);
         plans.revise_waiting();
         assert!(fake.started().is_empty(), "nor in a closed space");
+        // Muted when it was closed: nobody asks there any more, so what is left is told with the next request to the tower, once.
+        lock(&fake.facts).muted = true;
+        let (note, which) = plans.waiting(None).unwrap();
+        assert!(note.contains("has 1 finding ") && note.contains("(its space is closed)"), "{note}");
+        plans.told(&which);
+        assert_eq!(plans.waiting(None), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An urgent finding was a started planner's, and nobody's when that one
+    /// failed or ended: the user heard of it with their next request, hours later.
+    #[test]
+    fn an_urgent_finding_no_planner_takes_in_goes_to_the_tower_at_once() {
+        for how in ["didn't start", "ended", "takes too long"] {
+            let (plans, fake, notes, dir) = live_plans("urgent", &["recipes"]);
+            *lock(&fake.fails) = (how == "didn't start").then(|| "no terminal".to_string());
+            assert_eq!(told_to(&plans, "p1", "Production fails for every second import"), "a planner started for it");
+            soon("the start", || matches!(plan_of(&plans, "p1").planner.as_str(), "gone" | "working") && lock(&plans.starting).is_empty() || plan_of(&plans, "p1").address.is_some());
+            if how != "didn't start" {
+                plans.revise_waiting();
+                std::thread::sleep(Duration::from_millis(50));
+                assert!(notes.lock().unwrap().is_empty(), "its planner has it");
+            }
+            // Muted meanwhile: the tower hears it all the same, the user doesn't.
+            lock(&fake.facts).muted = how != "didn't start";
+            let because = match how {
+                "didn't start" => "its planner didn't start",
+                "ended" => {
+                    lock(&fake.stands).clear();
+                    plans.look(true);
+                    "its planner ended without taking it in"
+                }
+                _ => {
+                    plans.change(|b| {
+                        b.plans[0].findings[0].at_ms -= rules::TAKES_MS;
+                        b.collects_ms -= rules::TAKES_MS;
+                        Ok(b.plans[0].clone())
+                    }).unwrap();
+                    plans.revise_waiting();
+                    "no planner has taken it in for 10 minutes"
+                }
+            };
+            soon(how, || !notes.lock().unwrap().is_empty());
+            for _ in 0..3 {
+                plans.revise_waiting();
+                plans.look(true);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            let said = notes.lock().unwrap().clone();
+            assert!(said.len() == 1 && said[0].contains(&format!("production is in trouble, and {because}.")), "{said:?}");
+            let f = plan_of(&plans, "p1").findings[0].clone();
+            assert!(f.urgent_ms.is_some());
+            assert_eq!((f.told_ms.is_some(), said[0].contains("Tell the user now")), if how == "didn't start" { (true, true) } else { (false, false) });
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Six live plans with findings, right after an update: six planners
+    /// started in one look, each a whole program on the same account.
+    #[test]
+    fn planners_start_one_after_the_other_and_two_run_at_most() {
+        let (plans, fake, notes, dir) = live_plans("turns", &["a", "b", "c", "d", "e", "f"]);
+        lock(&fake.facts).out = true;
+        for i in 1..=6 {
+            told_to(&plans, &format!("p{i}"), "The importer drops recipes with no photo");
+        }
+        lock(&fake.facts).out = false;
+        let still = || lock(&plans.starting).is_empty();
+        let looks = || {
+            for _ in 0..3 {
+                plans.look(true);
+                plans.revise_waiting();
+                soon("the start", still);
+            }
+        };
+        looks();
+        assert_eq!(fake.started(), ["p1"], "the others wait while it is at work");
+        assert_eq!(told_to(&plans, "p2", "The oven has no timer"), "a planner, when it is its turn");
+        // They wait for their turn: not the user's yet, but not for long.
+        assert_eq!(plans.waiting(None), None);
+        plans.change(|b| {
+            b.plans.iter_mut().skip(1).flat_map(|p| p.findings.iter_mut()).for_each(|f| f.at_ms -= rules::TAKES_MS);
+            b.collects_ms -= rules::TAKES_MS;
+            Ok(b.plans[0].clone())
+        }).unwrap();
+        let (note, _) = plans.waiting(None).unwrap();
+        assert!(note.contains("(p2) has 2 findings") && note.contains("(the planner of p1 is at work on its findings)") && !note.contains("(p1)"), "{note}");
+        // It took them in: the next one starts; then two run, and that is all.
+        let takes = |id: &str| plans.change(|b| b.keep(id, "fine as it is", &[], now()).map(|_| b.get(id).cloned().unwrap())).unwrap();
+        takes("p1");
+        looks();
+        assert_eq!(fake.started(), ["p1", "p2"]);
+        takes("p2");
+        looks();
+        assert_eq!(fake.started().len(), 2, "two run");
+        // One with nothing left to do makes room, sooner than when nobody waits.
+        lock(&fake.stands).insert("planner-of-p1".into(), "idle".into());
+        looks();
+        assert_eq!(fake.started().len(), 2, "it rests since now");
+        plans.change(|b| {
+            b.plans[0].stands_ms -= MAKES_ROOM_MS;
+            Ok(b.plans[0].clone())
+        }).unwrap();
+        looks();
+        assert_eq!((lock(&fake.stopped).clone(), fake.started()), (vec!["planner-of-p1".to_string()], vec!["p1".to_string(), "p2".into(), "p3".into()]));
+        // A draft's planner takes a place while it works, not while it waits for the user.
+        takes("p3");
+        plans.change(|b| {
+            (b.plans[1].status, b.plans[1].planner) = (plans::Status::Ready, "idle".into());
+            Ok(b.plans[1].clone())
+        }).unwrap();
+        assert_eq!(plans.turn("p4", &Default::default()), None);
+        plans.change(|b| {
+            b.plans[1].planner = "working".into();
+            Ok(b.plans[1].clone())
+        }).unwrap();
+        assert_eq!(plans.turn("p4", &Default::default()).as_deref(), Some("2 other planners run"));
+        // An urgent finding's planner is the next.
+        lock(&fake.facts).out = true;
+        told_to(&plans, "p6", "Two customers were charged twice for one order");
+        soon("the note", || notes.lock().unwrap().len() == 1);
+        lock(&fake.facts).out = false;
+        lock(&fake.stands).clear();
+        looks();
+        assert_eq!(fake.started().last().map(String::as_str), Some("p6"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1552,6 +1779,37 @@ mod tests {
     }
 
     #[test]
+    fn a_planner_that_is_ended_leaves_the_others_and_its_findings_are_open_again() {
+        let (plans, fake, _, dir) = live_plans("names", &["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k"]);
+        // p11 has one from the older tower, under the name they shared.
+        lock(&fake.stands).insert("tower-planner".into(), "working".into());
+        plans.change(|b| b.started("p11", "tower-planner", now())).unwrap();
+        told_to(&plans, "p1", "The importer drops recipes with no photo");
+        soon("p1's", || plan_of(&plans, "p1").address.is_some() && lock(&plans.starting).is_empty());
+        assert_eq!(told_to(&plans, "p11", "Two recipes share a name"), "the planner");
+        plans.look(true);
+        assert!(lock(&fake.stopped).is_empty(), "{:?}", lock(&fake.stopped));
+        // p1's rests for long and is ended: p11's stays.
+        lock(&fake.stands).insert("planner-of-p1".into(), "idle".into());
+        plans.look(true);
+        plans.change(|b| {
+            b.plans[0].stands_ms -= RESTS_MS;
+            Ok(b.plans[0].clone())
+        }).unwrap();
+        plans.look(true);
+        assert_eq!(*lock(&fake.stopped), ["planner-of-p1"]);
+        assert_eq!(plan_of(&plans, "p11").address.as_deref(), Some("tower-planner"));
+        assert_eq!(plan_of(&plans, "p1").open_findings().filter(|f| f.planner_ms.is_none()).count(), 1, "what it left is open again");
+        // Restarted: nothing is started twice, and the user hears of it.
+        let again = Plans::at(dir.join("plans.json"), Shared::new(State::new("off", "test", "test")), SendQueue::open()).in_world(fake.world());
+        again.look(true);
+        again.revise_waiting();
+        assert_eq!(fake.started(), ["p1"], "its next one is tried an hour later");
+        assert!(again.waiting(None).is_some_and(|(n, _)| n.contains("didn't manage")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_paused_plan_has_no_planner_started_until_it_goes_on() {
         let (plans, fake, _, dir) = live_plans("paused", &["recipes"]);
         assert!(plans.request(&ask("pause", "p1")).ok);
@@ -1589,17 +1847,30 @@ mod tests {
         told_to(&plans, "p1", "Replaces the commands in s2 p1: the script takes one kitchen by default");
         soon("the planner", || plan_of(&plans, "p1").address.is_some() && lock(&plans.starting).is_empty());
         let said = |doubt: &str, line: &str| format!("Handoff a9.1 · plan p1 · stage s2\nStatus: done\nDone: it\nUncertain: {doubt}\nFindings: {line}\nNeeds: nothing\nNext: nothing");
-        let out = plans.handoff("t5", &said("whether the index is built now", "other: f1, one kitchen goes out without a warning")).unwrap();
+        let out = plans.handoff("t5", &said("whether the index is built now", "other: f1, the script takes one kitchen")).unwrap();
         assert_eq!((out["findings"].clone(), out["folded"].clone()), (json!(["f2"]), json!(["f1"])));
         let out = plans.handoff("t5", &said("Whether the index is built now.", "none new")).unwrap();
         assert_eq!((out["findings"].clone(), out["folded"].clone()), (json!([]), json!(["f2"])));
         let p = plan_of(&plans, "p1");
         assert_eq!(p.findings.len(), 2);
-        assert_eq!((p.findings[0].also[0].session.as_str(), p.findings[0].also[0].text.as_str()), ("t5", "f1, one kitchen goes out without a warning"), "its words are kept");
-        // The planner that has f1 hears what is said on top of it; a plain repeat costs it no turn.
-        let told: Vec<String> = lock(&fake.told).iter().map(|(_, n)| n.clone()).collect();
-        assert_eq!(told.len(), 2, "{told:?}");
-        assert!(told.iter().any(|n| n.starts_with("[plan p1] t5 says more of finding f1: f1, one kitchen goes out")) && told.iter().any(|n| n.contains("Finding f2")), "{told:?}");
+        assert_eq!((p.findings[0].also[0].session.as_str(), p.findings[0].also[0].text.as_str()), ("t5", "f1, the script takes one kitchen"), "its words are kept");
+        // A plain repeat costs the planner no turn: it heard of f2 alone.
+        assert!(matches!(&lock(&fake.told)[..], [(_, n)] if n.contains("Finding f2")));
+        // With a word more it is a finding, and the planner's.
+        let out = plans.handoff("t6", &said("none", "other: f1, one kitchen goes out without a warning")).unwrap();
+        assert_eq!((out["findings"].clone(), out["folded"].clone()), (json!(["f3"]), json!([])));
+        assert_eq!(lock(&fake.told).len(), 2);
+        // The plan took them in. Found again, in its words or the very same: filed.
+        plans.change(|b| b.keep("p1", "fine as it is", &[], now()).map(|_| b.get("p1").cloned().unwrap())).unwrap();
+        let out = plans.handoff("t6", &said("none", "other: f1: the script takes one kitchen")).unwrap();
+        assert_eq!(out["findings"], json!(["f4"]));
+        plans.change(|b| b.keep("p1", "fine as it is", &[], now()).map(|_| b.get("p1").cloned().unwrap())).unwrap();
+        let again = said("nothing", "other: f1, one kitchen goes out without a warning");
+        assert_eq!(plans.handoff("t6", &again).unwrap()["findings"], json!(["f5"]));
+        // But the turn an older run read too, read again after a restart, isn't.
+        plans.change(|b| b.keep("p1", "fine as it is", &[], now()).map(|_| b.get("p1").cloned().unwrap())).unwrap();
+        lock(&plans.handoffs).clear();
+        assert_eq!(plans.handoff("t6", &again).unwrap()["findings"], json!([]));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
