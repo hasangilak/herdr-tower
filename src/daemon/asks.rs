@@ -97,15 +97,14 @@ pub struct Pulled {
 /// On whose word an answer is taken back.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Word {
-    /// A session's own doing: only what is the tower's own.
+    /// Nobody's of the user's: a session on its own, or a terminal (whoever
+    /// types there). Only what is the tower's own.
     Tower,
     /// The user's own tap, on the Mac or the phone.
     Tap,
     /// A session (`who`) says the user told it so, in `words`; `heard`: what
     /// the user said to it lately, and when.
     Said { who: String, words: String, heard: Vec<(u64, String)> },
-    /// Typed in a terminal the tower knows no session in: most likely the user's own.
-    Terminal,
 }
 
 impl Word {
@@ -114,7 +113,7 @@ impl Word {
     pub fn allows(&self, own: bool, at_ms: u64) -> Result<(), NotBack> {
         match self {
             _ if own => Ok(()),
-            Word::Tap | Word::Terminal => Ok(()),
+            Word::Tap => Ok(()),
             Word::Tower => Err(NotBack::TheUsers),
             Word::Said { words, heard, .. } if heard.iter().any(|(at, said)| *at >= at_ms && quotes(said, words)) => Ok(()),
             Word::Said { .. } => Err(NotBack::NotTheirWords),
@@ -127,12 +126,11 @@ impl Word {
     }
 
     /// What the card says of the user's answer `text`: that it was taken
-    /// back, and by whom, unless they did it themselves right there.
+    /// back, and by whom with which words, unless it was their own tap.
     pub fn why(&self, text: &str) -> String {
         let text = crate::gist::cut_at_word(text.trim(), 160);
         match self {
             Word::Said { who, words, .. } => format!("Your answer was taken back before it went in: \"{text}\". By {who}, as you told it: \"{}\"", crate::gist::cut_at_word(words.trim(), 160)),
-            Word::Terminal => format!("Your answer was taken back before it went in: \"{text}\". It was done in a terminal, with `tower take-back`"),
             _ => format!("Your answer was taken back before it went in: \"{text}\""),
         }
     }
@@ -163,7 +161,7 @@ impl NotBack {
         match self {
             NotBack::WentIn(Some(at)) => format!("Not taken back: the answer to {id} went in already, at {}", crate::spaces::chrono_hm(*at)),
             NotBack::WentIn(None) => format!("Not taken back: no answer to {id} waits to go in. If it was answered, the answer went in already"),
-            NotBack::TheUsers => format!("Not taken back: the answer to {id} is the user's own. Take it back only when they say so, with their words: --user-said \"…\""),
+            NotBack::TheUsers => format!("Not taken back: the answer to {id} is the user's own. They have Undo on its card; a session takes it back only when they say so, with their words: --user-said \"…\""),
             NotBack::NotTheirWords => format!(
                 "Not taken back: the answer to {id} is the user's own, and those words aren't in what they told you since they gave it. Quote them as they said it (--user-said \"…\"), or leave it: they have Undo on its card"
             ),
@@ -1346,8 +1344,8 @@ impl Asks {
     /// turn to end is taken back: it never goes in, and its card is open
     /// again, saying so. The user's own only on their `word`; the tower may
     /// take back its own, and decide it anew (else it is the user's, as ever
-    /// when no word comes in time). Not done by them on a card: the card says
-    /// who did it, and from a terminal they are told as well.
+    /// when no word comes in time). When it wasn't their own tap, the card says
+    /// who did it, and they are told.
     /// One look and one step with `due_reply`: it goes in or it is taken back.
     pub fn take_back(&self, id: &str, word: &Word) -> Result<Pulled, NotBack> {
         let p = self.pull(id, word)?;
@@ -1357,11 +1355,12 @@ impl Asks {
         Ok(p)
     }
 
-    /// The user's answer `text` was taken back in a terminal, maybe not by
-    /// them: they are told, once for a card whoever it went to (`who`).
-    pub(super) fn told_back(&self, word: &Word, address: &str, who: &str, text: &str) {
-        if *word == Word::Terminal {
-            self.tell(address, &format!("Your answer to {who} was taken back in a terminal (`tower take-back`), before it went in. Its card is open again.\n\nYou wrote: \"{}\"", text.trim()));
+    /// The user's answer `text` was taken back, and not by their own tap:
+    /// they are told, once for a card whoever it went to (`to`).
+    pub(super) fn told_back(&self, word: &Word, address: &str, to: &str, text: &str) {
+        if let Word::Said { who, words, .. } = word {
+            let (words, text) = (crate::gist::cut_at_word(words.trim(), 160), text.trim());
+            self.tell(address, &format!("Your answer to {to} was taken back by {who} before it went in, as you told it: \"{words}\". Its card is open again.\n\nYou wrote: \"{text}\""));
         }
     }
 
@@ -5735,30 +5734,30 @@ pub(super) mod tests {
         let told = user.lock().unwrap().len();
         a.take_back(&q.id, &said("Take that answer back, please", &[(at - 9, "yes"), (at + 5, theirs), (at + 9, "and the footer?")])).unwrap();
         assert_eq!(d.get(&id).unwrap().again.unwrap().why, "Your answer was taken back before it went in: \"Yes, go ahead.\". By the tower, as you told it: \"Take that answer back, please\"");
-        assert_eq!(user.lock().unwrap().len(), told, "they said it themselves");
+        assert_eq!(
+            user.lock().unwrap()[told..],
+            ["tw-r86b: Your answer to shop was taken back by the tower before it went in, as you told it: \"Take that answer back, please\". Its card is open again.\n\nYou wrote: \"Yes, go ahead.\""]
+        );
         // A word is enough when it is all they said.
         assert!(said("Stop!", &[(at, "stop")]).allows(false, at).is_ok());
     }
 
-    /// Taken back in a terminal the tower knows no session in: the card says
-    /// so, and the user is told, once for a card, with what they had written.
+    /// One card, two sessions: the user is told once. Their own tap says nothing, and nobody else's word counts.
     #[test]
-    fn an_answer_taken_back_in_a_terminal_is_told() {
-        for by_card in [false, true] {
+    fn a_card_taken_back_by_a_session_is_told_once() {
+        for tap in [false, true] {
             let (a, d, user) = deciding(|| crate::tell::Level::Decisions);
             let (one, two) = (answered_at_work(&a, "tw-r86d", "Yes, go ahead.", true), answered_at_work(&a, "tw-r86e", "Yes, go ahead.", true));
             let id = d.for_question(&one.id)[0].clone();
+            d.change(|b, _| b.note_via(&id, vec![via(&one), via(&two)]));
             let told = user.lock().unwrap().len();
-            if by_card {
-                d.change(|b, _| b.note_via(&id, vec![via(&one), via(&two)]));
-                d.take_back_with(&id, &Word::Terminal, &a, &|_| panic!("nothing in the queue")).unwrap();
-            } else {
-                a.take_back(&one.id, &Word::Terminal).unwrap();
-            }
-            assert!(d.get(&id).unwrap().again.unwrap().why.ends_with("It was done in a terminal, with `tower take-back`"));
+            let none = |_: u64| -> Result<(), NotBack> { panic!("nothing in the queue") };
+            assert!(d.take_back_with(&id, &Word::Tower, &a, &none).is_err());
+            let word = if tap { Word::Tap } else { Word::Said { who: "the tower".into(), words: "stop that one".into(), heard: vec![(u64::MAX, "please stop that one".into())] } };
+            d.take_back_with(&id, &word, &a, &none).unwrap();
             let heard = user.lock().unwrap()[told..].to_vec();
-            assert!(heard.len() == 1 && heard[0].contains("was taken back in a terminal") && heard[0].contains("You wrote: \"Yes, go ahead.\""), "{by_card}: {heard:?}");
-            assert_eq!(heard[0].contains("shop and shop"), by_card);
+            assert_eq!(heard.len(), usize::from(!tap), "{heard:?}");
+            assert!(tap || heard[0].contains("Your answer to shop and shop was taken back by the tower"), "{heard:?}");
         }
     }
 

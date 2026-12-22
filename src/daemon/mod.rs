@@ -1927,18 +1927,24 @@ impl Daemon {
         self.decisions.take_back_with(id, word, &self.asks, &cancel)
     }
 
-    /// `take_back`, as a request asks for it: a session (a space's tower
-    /// too) takes back what is the user's only with words they said to it
-    /// since they answered.
+    /// `take_back`, as a request asks for it. The user's own answer only by
+    /// their tap (`by`: the Mac, a phone), or by a session (a space's tower
+    /// too) with words they said to it since they answered. A terminal the
+    /// tower knows no session in is nobody's word: a session may run there.
     fn take_back_said(&self, id: &str, said: &str, by: &str, from: Option<&str>) -> Response {
         let brain = from.and_then(brains::name_at);
-        // (By its name for a brain, by its terminal for any other session, as `brain::heard` has them.)
-        let session = brain.clone().or_else(|| from.filter(|f| self.shared.with(|s| s.agents.iter().any(|a| a.address == *f))).map(String::from));
-        let word = match session {
-            _ if !by.trim().is_empty() => asks::Word::Tap,
-            None => asks::Word::Terminal,
-            Some(_) if said.trim().is_empty() => asks::Word::Tower,
-            Some(s) => asks::Word::Said { who: if brain.is_some() { "the tower".into() } else { s.clone() }, words: said.trim().into(), heard: brain::heard(&s) },
+        // (What it heard is kept by its name for a brain, by its terminal for any other session.)
+        let session = || from.and_then(|f| self.shared.with(|s| s.agents.iter().find(|a| a.address == f).map(|a| (f.to_string(), if a.name.is_empty() { f.to_string() } else { a.name.clone() }))));
+        let (who, heard) = match brain {
+            Some(b) => ("the tower".to_string(), brain::heard(&b)),
+            None => session().map_or(("a terminal".to_string(), vec![]), |(at, name)| (name, brain::heard(&at))),
+        };
+        let word = if by == "mac" || by.starts_with("phone:") {
+            asks::Word::Tap
+        } else if said.trim().is_empty() {
+            asks::Word::Tower
+        } else {
+            asks::Word::Said { who, words: said.trim().into(), heard }
         };
         match self.take_back(id, &word) {
             Ok(v) => Response { ok: true, error: None, state: Some(v) },

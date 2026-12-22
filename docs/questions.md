@@ -132,9 +132,9 @@ its card is open again, saying so. It goes in or it is taken back, never
 both: both take it out of the same place, under one lock
 (`Asks::take_back`, `Asks::due_reply`). A session takes back the tower's own
 answers; the user's only with words they said to it since they answered
-(`--user-said`, compared with what they told it: `asks::Word`), and the card
-says who did it and with which words. Taken back in a terminal the tower knows
-no session in, the card says that, and the user is told. The tower's own
+(`--user-said`, compared with what they told it: `asks::Word`). Then the card
+says who did it and with which words, and they are told once. A terminal the
+tower knows no session in is not taken for the user. The tower's own
 taken back is undecided again, and the user's after the usual wait.
 
 A reply that waited says what it answers when it goes in: `About "Want me to

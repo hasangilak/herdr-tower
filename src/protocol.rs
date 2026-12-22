@@ -387,7 +387,8 @@ pub enum Request {
     /// An answer that is still on its way (to a question set, or a decision
     /// `d…`) taken back: it never goes in, and its card is open again.
     /// `said`: the user's words for it, from a session that asks for them.
-    /// `by`, `from`: as in `Hold`; with neither, the user typed it.
+    /// `by`: the user's own tap (`mac`). `from`: the caller's terminal; one
+    /// without a session isn't taken for the user.
     TakeBack {
         id: String,
         #[serde(default, skip_serializing_if = "String::is_empty")]

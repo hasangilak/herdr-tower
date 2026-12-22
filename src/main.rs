@@ -926,7 +926,8 @@ enum Cmd {
     /// Take back an answer that hasn't gone in yet (a question set's or a decision's id): it waits
     /// for its session's turn to end, or in the queue. It never goes in, and its card is open again
     /// with its choices. One that went in already says so, and when. A session takes back the
-    /// tower's own answers; the user's only on their word: `--user-said "<their words>"`.
+    /// tower's own answers; the user's only on their word, copied from what they told it since:
+    /// `--user-said "<their words>"`. The user has Undo on the card.
     TakeBack {
         id: String,
         #[arg(long, default_value = "")]
