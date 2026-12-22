@@ -1134,8 +1134,9 @@ impl Panel {
         for r in receipts {
             let rule = r.rule.clone().map(|offer| {
                 let id = r.id.clone();
-                div()
+                let el = div()
                     .id(SharedString::from(format!("rule-{}", r.id)))
+                    .debug_selector(|| format!("rule-{}", r.id))
                     .flex_none()
                     .px(px(10.0))
                     .py(px(2.0))
@@ -1147,8 +1148,8 @@ impl Panel {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(g.text)
                     .hover(|s| s.bg(rgba(CARD)))
-                    .child("Make it a rule")
-                    .on_click(cx.listener(move |this, _, _, cx| this.make_rule(&id, offer.clone(), cx)))
+                    .child("Make it a rule");
+                self.stands_for(super::still::Takes::Beside, el, format!("rule-{}", r.id), None, "Make it a rule", cx, move |this, cx| this.make_rule(&id, offer.clone(), cx))
             });
             items.push(
                 h_flex()

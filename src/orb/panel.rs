@@ -1021,7 +1021,7 @@ impl Render for Panel {
             }))
             .drag_over::<ExternalPaths>(|style, _, _, _| style.border_color(rgba(0xffffffcc)).bg(rgba(0x8fb0d84d)))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| this.attach(paths.paths().to_vec(), window, cx)))
-            .child(self.still.watch())
+            .child(self.still.watch(cx.weak_entity()))
             .child(body)
             .children(self.still.said(self.shown_open.as_deref()))
             // Timed only while a test drives it (`drive`).

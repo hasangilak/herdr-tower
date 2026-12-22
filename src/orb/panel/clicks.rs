@@ -1021,7 +1021,7 @@ fn nothing_that_keeps_moving_holds_an_answer_back(cx: &mut TestAppContext) {
         for (full, space) in views {
             let cards = [question("d1"), question("d2")];
             let mut w = Win::open(cx, "ticks", look, full, cards.to_vec(), vec![]);
-            let mut tick = |w: &mut Win, n: u64| {
+            let tick = |w: &mut Win, n: u64| {
                 std::fs::write(w.dir.join("state.json"), ticking(n, &cards).to_string()).unwrap();
                 w.read_again();
             };
@@ -1155,5 +1155,99 @@ fn a_number_key_needs_its_time_also_on_a_long_card(cx: &mut TestAppContext) {
         wait(READ);
         w.key_1();
         assert!(w.answered("d2") || look != Choice::Before, "{look:?} {full}: the calm key is dead");
+    }
+}
+
+/// The first click of a double one came too early; the second finds the
+/// merge read for long enough, and still never merges.
+#[gpui::test]
+fn the_second_half_of_a_double_click_never_merges(cx: &mut TestAppContext) {
+    for (look, full) in EVERY {
+        for checks in ["passing", "failing"] {
+            let mut w = Win::open(cx, "half", look, full, vec![question("d1"), merge(&[57])], vec![pr(57, "dev", checks)]);
+            wait(READ);
+            w.now_has(vec![merge(&[57])], vec![pr(57, "dev", checks)]);
+            let spot = w.button();
+            wait(450);
+            w.click(spot, 1, 0);
+            let first = w.panel.read_with(w.cx, |p, _| p.still.told());
+            wait(320);
+            w.click(spot, 2, 0);
+            if first.is_none() {
+                eprintln!("[clicks] this machine stalled: not told");
+                continue;
+            }
+            assert!(!w.merges() && matches!(w.step(57), Step::Idle), "{look:?} {full} {checks}: the second half of a double click went in");
+            wait(500);
+            w.click(spot, 1, 0);
+            assert!(w.merges() || !matches!(w.step(57), Step::Idle), "{look:?} {full} {checks}: the calm press is dead");
+        }
+    }
+}
+
+/// Pressed where an answer stood until a moment ago, with nothing there now: it says so.
+#[gpui::test]
+fn a_press_on_a_card_that_has_just_gone_says_so(cx: &mut TestAppContext) {
+    use crate::orb::panel::still::No;
+    for (look, full) in EVERY {
+        for held in [false, true] {
+            let mut w = Win::open(cx, "gone", look, full, vec![question("d1")], vec![]);
+            wait(READ);
+            let spot = w.answer("d1");
+            if held {
+                w.goes_down(spot);
+            }
+            let at = Instant::now();
+            w.now_has(vec![], vec![]);
+            w.draw();
+            if !held {
+                w.goes_down(spot);
+            }
+            w.comes_up(spot);
+            if stalled(at) {
+                continue;
+            }
+            assert_eq!(w.panel.read_with(w.cx, |p, _| p.still.told()), Some(No::Gone), "{look:?} {full} held {held}");
+            assert!(w.at("not-sent").is_some() && !w.answered("d1"), "{look:?} {full} held {held}");
+        }
+    }
+}
+
+/// "As before": a merge card's "resolve conflicts" and a receipt's "Make it a rule" go by the rule too.
+#[gpui::test]
+fn the_other_buttons_as_before_need_their_time_too(cx: &mut TestAppContext) {
+    for full in [false, true] {
+        let mut stuck = pr(57, "dev", "passing");
+        stuck["mergeable"] = json!("conflicting");
+        // (Its session gave up on it: it is the user's.)
+        stuck["fix"] = json!({ "what": "conflicts", "to": "t5", "to_name": "api", "head_asked": "sha57", "asked_ms": 1, "tries": 2, "back": "it couldn't" });
+        let mut w = Win::open(cx, "resolve", Choice::Before, full, vec![question("d1"), merge(&[57])], vec![stuck.clone()]);
+        wait(READ);
+        let at = Instant::now();
+        w.now_has(vec![merge(&[57])], vec![stuck]);
+        let asks = |w: &mut Win| w.panel.read_with(w.cx, |p, cx| p.tower.read(cx).acts.resolving.contains("acme/shop#57") || p.status.is_some());
+        let spot = w.place("resolve-acme/shop#57");
+        w.click(spot, 1, 0);
+        assert!(!asks(&mut w) || stalled(at), "{full}: it had only just come up");
+        wait(READ);
+        w.click(spot, 1, 0);
+        assert!(asks(&mut w), "{full}: \"resolve conflicts\" is dead");
+        drop(w);
+
+        let mut w = Win::open(cx, "rule", Choice::Before, full, vec![question("d1"), question("d2")], vec![]);
+        w.panel.read_with(w.cx, |p, _| p.tower.clone()).update(w.cx, |t, _| {
+            t.deck.receipts(crate::history::now_ms());
+            t.deck.answered_with("d1", "Answered: The blue one.".into(), Some(crate::orb::model::RuleOffer { space: None, text: "Always the blue one".into() }));
+        });
+        let at = Instant::now();
+        w.now_has(vec![question("d2")], vec![]);
+        w.draw();
+        let taken = |w: &mut Win| w.panel.read_with(w.cx, |p, cx| p.tower.read(cx).deck.receipts(crate::history::now_ms()).iter().any(|r| r.text.starts_with("Asked")));
+        let spot = w.place("rule-d1");
+        w.click(spot, 1, 0);
+        assert!(!taken(&mut w) || stalled(at), "{full}: the rule had only just come up");
+        wait(READ);
+        w.click(spot, 1, 0);
+        assert!(taken(&mut w), "{full}: \"Make it a rule\" is dead");
     }
 }

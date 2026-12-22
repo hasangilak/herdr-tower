@@ -30,6 +30,7 @@ use gpui_kit::component::input::Textarea;
 use gpui_kit::component::{Icon, IconName, Sizable as _, h_flex, v_flex};
 
 use super::home::{LINE, SOFT, acts_row, card_box, card_title, cstat, cstat_busy, markdown, mbtn, meta_row};
+use super::still::Takes;
 use super::{AMBER, CYAN, Panel, ROSE, glass};
 use crate::orb::model::{self, Decision, PrRef};
 use crate::describe::About;
@@ -597,10 +598,7 @@ impl Panel {
                         div().mt(px(4.0)).child(
                             mbtn(format!("resolve-{}", l.key), if sending { "Asking its session…" } else { label }, false, None)
                                 .when(sending, |el| el.opacity(0.6))
-                                .when(!sending, |el| el.on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.resolve_conflicts(&key, cx);
-                                }))),
+                                .when(!sending, |el| self.stands(el.on_click(|_, _, cx| cx.stop_propagation()), format!("resolve-{}", l.key), None, label, cx, move |this, cx| this.resolve_conflicts(&key, cx))),
                         )
                     }))
                     .children(crate::prscore::auto_line(&l.pr, auto_on).map(|line| div().text_size(px(12.0)).line_height(px(16.0)).text_color(g.faint).child(line)))
@@ -649,7 +647,7 @@ impl Panel {
             let el = mbtn(bid.clone(), label, *primary, Some(i));
             // Cancel and Stop always go: they send nothing.
             buttons = buttons.child(if too_soon(&act, Some(std::time::Duration::ZERO)) || matches!(act, MergeAct::Start(_) | MergeAct::Ask(_)) {
-                self.stands(el, bid, Some(i), what, cx, move |this, cx| this.merge_act(&d2, act.clone(), cx))
+                self.stands_for(Takes::First, el, bid, Some(i), what, cx, move |this, cx| this.merge_act(&d2, act.clone(), cx))
             } else {
                 el.on_click(cx.listener(move |this, _, _, cx| this.merge_act(&d2, act.clone(), cx)))
             });
