@@ -2487,7 +2487,11 @@ counts at that commit only, and a "clear" only for those files as they were.
 The same commit can change more once its base goes on (the PR it was stacked
 on is taken back): another file of that kind, or one the merge changes
 otherwise by now, needs a look of its own, and the card names it. Fewer
-files, or the same ones, ask nobody. A break is cleared by building what
+files, or the same ones, ask nobody. The base can go on while the reviewer
+still reads, too: the PR keeps which files it was last told of (`Pr::told`:
+its task, a refused `agree`, `tower review show`), and a "clear" that would
+count for another one, or for one that changed since, is refused once with
+that file's name. Said again, it counts (`into_dev::untold`). A break is cleared by building what
 depends on it against that commit, so the base changes nothing there. After a push the reviewer is asked again, about the file the PR has
 now, and told what was found real before and why. What the diff does and
 the tower didn't find, the reviewer adds: `tower review flag <pr> <kind>

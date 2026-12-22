@@ -499,10 +499,9 @@ impl Reviews {
         }
         let sp = self.hands.space(&r.space);
         let mut task = reviews::instructions(&r, &sp.goal, &sp.done_when, deps.as_ref());
-        if self.hands.auto_merge()
-            && let Some(pr) = self.prs.get(key).filter(|p| crate::prscore::is_dev(&p.base))
-        {
-            task += &reviews::into_dev_lines(&pr);
+        let as_told = self.prs.get(key).filter(|p| self.hands.auto_merge() && crate::prscore::is_dev(&p.base));
+        if let Some(pr) = &as_told {
+            task += &reviews::into_dev_lines(pr);
         }
         let mut args: Vec<String> = ["start", "--no-act", "--no-watch", "--no-track", "--no-worktree", "--name", &name, "--cwd", &folder_s, "--space", &r.space].map(String::from).to_vec();
         // Its room was asked before its checkout was made (`open_reviewer`): `tower start`
@@ -523,6 +522,9 @@ impl Reviews {
             self.take_checkout(&r);
             bail!("tower start printed no address ({v})");
         };
+        if let Some(pr) = &as_told {
+            self.prs.reviewer_told(pr, &address);
+        }
         let created = v["created_ms"].as_u64().or_else(|| self.hands.terminal(&address).as_ref().and_then(crate::hc::created_ms));
         self.hands.label(&address, &[format!("{}=reviewer", reviews::LABEL_ROLE), format!("{}={key}", reviews::LABEL_REVIEW)]);
         let r = {
@@ -744,8 +746,12 @@ impl Reviews {
                 let to_rule: Vec<Value> = pr
                     .iter()
                     .flat_map(crate::into_dev::to_rule)
-                    .map(|(kind, what)| json!({ "how": crate::into_dev::rule_how(&key, &kind, "tower"), "kind": kind, "what": what }))
+                    .map(|(kind, what)| json!({ "how": crate::into_dev::rule_how(&key, &kind, "tower"), "files": pr.iter().flat_map(|p| crate::into_dev::files_of(p, &kind)).collect::<Vec<_>>(), "kind": kind, "what": what }))
                     .collect();
+                // (Looked at by its reviewer: told of them by that.)
+                if let Some(pr) = pr.as_ref().filter(|_| !to_rule.is_empty() && !by.is_empty() && self.get(&key).is_some_and(|r| r.reviewer == by)) {
+                    self.prs.reviewer_told(pr, by);
+                }
                 let on_dev: Vec<Value> = pr.iter().flat_map(crate::into_dev::owed).map(|c| json!({ "check": c.id, "what": c.what, "how": c.how, "why": c.proof })).collect();
                 Ok(json!({ "review": view, "to_rule": to_rule, "on_dev": on_dev }))
             }
@@ -863,7 +869,7 @@ impl Reviews {
                 // Merged by the tower once it agrees: what only a word or a path says of it is ruled on
                 // first, at this commit (after it, its reviewer is gone and it would be the user's).
                 if let Some(p) = self.prs.get(&key).filter(|p| p.open() && self.hands.auto_merge()) {
-                    self.rulings_due(&p)?;
+                    self.rulings_due(&p, by)?;
                 }
                 // What its reviewer reviewed: its checkout's commit (where it checked the PR out), else the review's head.
                 let reviewed = self.get(&key).map(|r| r.folder).filter(|f| !f.is_empty()).and_then(|f| checkout_head(&f)).unwrap_or_default();
@@ -895,12 +901,14 @@ impl Reviews {
 
     /// Refused while its reviewer has flags of `pr` to rule on, with how: what
     /// it does is read at its head first, should it have been pushed to.
-    fn rulings_due(&self, pr: &crate::prs::Pr) -> Result<()> {
+    fn rulings_due(&self, pr: &crate::prs::Pr, by: &str) -> Result<()> {
         self.at_its_head(&pr.key());
-        let due = crate::into_dev::rule_lines(&self.prs.get(&pr.key()).unwrap_or_else(|| pr.clone()), "tower");
+        let pr = self.prs.get(&pr.key()).unwrap_or_else(|| pr.clone());
+        let due = crate::into_dev::rule_lines(&pr, "tower");
         if due.is_empty() {
             return Ok(());
         }
+        self.prs.reviewer_told(&pr, by);
         bail!("not agreed yet. {due}Then agree again.")
     }
 
@@ -1874,6 +1882,7 @@ mod tests {
         found(&prs, &reviews, "t3", "shop");
         let k = "o/app#12";
         let reviewer = reviews.get(k).unwrap().reviewer;
+        assert_eq!(prs.get(k).unwrap().told.unwrap().by, reviewer, "by its task");
         // Its task says so, with the command.
         let task = lock(&hands.started)[0].last().unwrap().clone();
         assert!(task.contains("tower review flag o/app#12 auth real|clear") && task.contains("nobody looks at it after you"), "{task}");
@@ -1891,8 +1900,33 @@ mod tests {
         // Its files weren't kept with the score yet (one from before that): read again first, so the word is about them.
         assert!(prs.get(k).unwrap().score.unwrap().files.is_empty());
         std::fs::write(prs.gh().with_file_name("diff-12.patch"), "diff --git a/scripts/harness/auth/store.ts b/scripts/harness/auth/store.ts\n--- a/scripts/harness/auth/store.ts\n+++ b/scripts/harness/auth/store.ts\n@@ -1 +1,2 @@\n one\n+two\n").unwrap();
+        // It wasn't told of them by name, so it is now, and its word counts when it says it again.
+        let clear = |n: usize| {
+            let e = reviews.request("flag", k, None, "auth clear Only the test harness reads it.", Some(&reviewer)).unwrap_err().to_string();
+            assert!(e.contains("not kept yet") && e.contains("scripts/harness/auth/store.ts"), "{n}: {e}");
+        };
+        clear(1);
+        // Whoever tells its reviewer of them counts: a refused agreement and its own look do, somebody else's look doesn't.
+        let changes = |mark: &str| {
+            let mut s = prs.get(k).unwrap().score.unwrap();
+            s.files.get_mut("auth").unwrap().insert("scripts/harness/auth/store.ts".into(), mark.into());
+            prs.set_score(k, Some(s));
+        };
+        let told = |mark: &str| prs.get(k).unwrap().told.is_some_and(|t| t.by == reviewer && t.files["auth"]["scripts/harness/auth/store.ts"] == mark);
+        changes("m1");
+        assert!(reviews.request("agree", k, None, "fine", Some(&reviewer)).is_err() && told("m1"));
+        changes("m2");
+        for by in [Some("t3"), None] {
+            assert_eq!(reviews.request("show", k, None, "", by).unwrap()["to_rule"][0]["files"], json!(["scripts/harness/auth/store.ts"]));
+        }
+        assert!(told("m1"), "what its reviewer knows is as it was");
+        clear(2);
+        changes("m3");
+        reviews.request("show", k, None, "", Some(&reviewer)).unwrap();
+        assert!(told("m3"));
         let v = reviews.request("flag", k, None, "auth clear Only the test harness reads it.", Some(&reviewer)).unwrap();
         assert_eq!(v["to_rule"], json!([]));
+        assert!(prs.get(k).unwrap().view().get("told").is_none(), "the tower's own");
         let pr = prs.get(k).unwrap();
         assert_eq!(pr.rulings[0].files.keys().collect::<Vec<_>>(), ["scripts/harness/auth/store.ts"]);
         // They are the tower's own: a PR of hundreds would send them all with every look at it.

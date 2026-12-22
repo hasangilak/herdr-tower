@@ -220,6 +220,34 @@ fn unseen<'a>(pr: &'a Pr, r: &Ruling) -> Vec<&'a str> {
     now.into_iter().flatten().filter(|(f, is)| r.files.get(*f) != Some(is)).map(|(f, _)| f.as_str()).collect()
 }
 
+/// What the reviewer of a PR was told of last: the files of each flag, and
+/// what merging changed in them then (`prscore::Score::files`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Told {
+    pub by: String,
+    pub files: std::collections::BTreeMap<String, prscore::Seen>,
+}
+
+/// The files `r` would count for and that who gives it wasn't told of, or
+/// that the merge changes otherwise by now: the base goes on while a reviewer
+/// reads. A flag found real asks for no more.
+pub fn untold(pr: &Pr, r: &Ruling) -> Vec<String> {
+    if r.real {
+        return vec![];
+    }
+    let told = pr.told.as_ref().filter(|t| t.by == r.by).and_then(|t| t.files.get(&r.kind));
+    r.files.iter().filter(|(f, is)| told.and_then(|t| t.get(*f)) != Some(is)).map(|(f, _)| f.clone()).collect()
+}
+
+/// `by` was told of the files of `kinds`, as they are now.
+pub fn tell(pr: &mut Pr, by: &str, kinds: &[String]) {
+    let files = pr.score.as_ref().map(|s| s.files.clone()).unwrap_or_default();
+    let mut told = pr.told.take().filter(|t| t.by == by).unwrap_or_else(|| Told { by: by.into(), ..Default::default() });
+    told.files.extend(files.into_iter().filter(|(k, _)| kinds.contains(k)));
+    pr.told = Some(told);
+}
+
 /// Whether the files behind each flag that a path gave are known: not in a score from before they were kept.
 pub fn files_known(s: &prscore::Score) -> bool {
     s.flags.iter().zip(&s.reasons).all(|(k, r)| k == "breaking" || from_of(s, k, r) != PATH || r.ends_with(prscore::GONE) || s.files.contains_key(k))
@@ -271,12 +299,17 @@ pub fn rule_lines(pr: &Pr, tower: &str) -> String {
     for (k, r) in &open {
         s += &format!("- {r}: {}\n", rule_how(&pr.key(), k, tower));
         // A ruling is about each of them, so each is named.
-        let files: Vec<&str> = pr.score.iter().filter_map(|s| s.files.get(k)).flat_map(|f| f.keys()).map(String::as_str).collect();
-        if files.len() > 1 {
+        let files = files_of(pr, k);
+        if files.len() > 1 || files.iter().any(|f| !r.contains(f)) {
             s += &format!("  Your word on it counts for all of these: {}\n", files.join(", "));
         }
     }
     s
+}
+
+/// The files that give the PR's flag `kind`.
+pub fn files_of<'a>(pr: &'a Pr, kind: &str) -> Vec<&'a str> {
+    pr.score.iter().filter_map(|s| s.files.get(kind)).flat_map(|f| f.keys()).map(String::as_str).collect()
 }
 
 /// Reads `<kind> real|clear <reason>` as a ruling on one of `pr`'s flags.

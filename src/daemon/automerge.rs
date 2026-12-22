@@ -768,7 +768,7 @@ pub(super) mod tests {
         // One whose path looks like auth is for its reviewer to rule on first; found real, it is the user's.
         let (prs, told) = asked(53);
         assert_eq!(told.lock().unwrap().len(), 1);
-        let pr = prs.rule("o/app#53", "auth real It lets a viewer edit orders.", "t9").unwrap();
+        let pr = prs.rule_as_told("o/app#53", "auth real It lets a viewer edit orders.", "t9").unwrap();
         assert!(matches!(prscore::auto_path(&pr, true), Path::Yours(w) if w.contains("confirmed by its reviewer: It lets a viewer")), "{:?}", prscore::auto_path(&pr, true));
     }
 
@@ -1631,14 +1631,14 @@ pub(super) mod tests {
         assert!(m.tick().is_empty());
         // A ruling needs a flag it has, real or clear, and why.
         for bad in ["money clear It touches no money at all.", "auth maybe It is a test harness only.", "auth clear ok", "breaking clear Nothing uses it anywhere."] {
-            assert!(prs.rule(k, bad, "t9").is_err(), "{bad}");
+            assert!(prs.rule_as_told(k, bad, "t9").is_err(), "{bad}");
         }
         // Real: the user's, with its reason.
-        prs.rule(k, "auth real It changes who may open the admin pages.", "t9").unwrap();
+        prs.rule_as_told(k, "auth real It changes who may open the admin pages.", "t9").unwrap();
         assert!(matches!(prscore::auto_path(&prs.get(k).unwrap(), true), Path::Yours(w) if w.contains("confirmed by its reviewer: It changes who may open the admin pages")));
         assert!(m.tick().is_empty());
         // Cleared, with why, which stays: on the card, and in the merge's word.
-        prs.rule(k, "auth clear Only the test harness keeps its token there.", "t9").unwrap();
+        prs.rule_as_told(k, "auth clear Only the test harness keeps its token there.", "t9").unwrap();
         let pr = prs.get(k).unwrap();
         assert_eq!(pr.rulings.len(), 1, "the last word on it");
         assert!(crate::prs::gate(&pr).warnings.iter().any(|w| w == "Its reviewer cleared auth: Only the test harness keeps its token there."), "{:?}", crate::prs::gate(&pr).warnings);
@@ -1649,7 +1649,7 @@ pub(super) mod tests {
         agreed(&prs, k, 1);
         assert!(m.tick().is_empty(), "read again at its new head");
         assert!(matches!(prscore::auto_path(&prs.get(k).unwrap(), true), Path::Yours(w) if w.contains("didn't say")));
-        prs.rule(k, "auth clear Still only the harness, and a comment in roles.ts.", "t9").unwrap();
+        prs.rule_as_told(k, "auth clear Still only the harness, and a comment in roles.ts.", "t9").unwrap();
         assert_eq!(m.tick(), [k]);
         let pr = prs.get(k).unwrap();
         assert_eq!(pr.rulings.iter().map(|r| r.sha.as_str()).collect::<Vec<_>>(), ["h1", "h2"], "both kept");
@@ -2105,7 +2105,7 @@ pub(super) mod tests {
     fn r47_its_reviewer_can_say_real_to_what_the_tower_didnt_find() {
         let (gh, prs, k) = ready("r47-unfound", 12, &["src/jobs/tidy.ts"]);
         assert!(into_dev::stands(&prs.get(&k).unwrap()).is_empty(), "nothing found by a word or a path");
-        let said = prs.rule(&k, "data real It deletes every order older than a year.", "t9").map(|_| ()).map_err(|e| e.to_string());
+        let said = prs.rule_as_told(&k, "data real It deletes every order older than a year.", "t9").map(|_| ()).map_err(|e| e.to_string());
         let done = AutoMerger::new(prs.clone(), || true).tick();
         assert_eq!((said, done, merges(&gh)), (Ok(()), vec![], 0));
     }
@@ -2114,7 +2114,7 @@ pub(super) mod tests {
     #[test]
     fn r47_after_a_push_its_reviewer_is_asked_about_the_file_the_pr_has_now() {
         let (gh, prs, k) = ready("r47-stale-reason", 12, &["scripts/harness/auth/store.ts"]);
-        prs.rule(&k, "auth clear Only the test harness keeps its token there.", "t9").unwrap();
+        prs.rule_as_told(&k, "auth clear Only the test harness keeps its token there.", "t9").unwrap();
         serve(&gh, 12, "dev", &["src/auth/roles.ts"], "h2");
         prs.poll(&k);
         AutoMerger::new(prs.clone(), || true).tick();
@@ -2201,7 +2201,7 @@ pub(super) mod tests {
     #[test]
     fn r47_after_a_push_its_next_reviewer_is_told_it_was_real_before() {
         let (gh, prs, k) = ready("r47-real-before", 12, &["src/auth/roles.ts"]);
-        prs.rule(&k, "auth real It drops the old totals column.", "t9").unwrap();
+        prs.rule_as_told(&k, "auth real It drops the old totals column.", "t9").unwrap();
         serve(&gh, 12, "dev", &["src/auth/roles.ts", "README.md"], "h2");
         prs.poll(&k);
         AutoMerger::new(prs.clone(), || true).tick();
@@ -2210,7 +2210,7 @@ pub(super) mod tests {
         agreed(&prs, &k, 0);
         // (Not said yet: the user's.)
         assert!(matches!(prscore::auto_path(&prs.get(&k).unwrap(), true), Path::Yours(_)));
-        prs.rule(&k, "auth clear Only the README changed since.", "t10").unwrap();
+        prs.rule_as_told(&k, "auth clear Only the README changed since.", "t10").unwrap();
         let done = AutoMerger::new(prs.clone(), || true).tick();
         assert!(asked.contains("drops the old totals column"), "merged {done:?}, after asking only: {asked}");
         // Told, and cleared at this commit: its word counts, and it is no longer "real before".
@@ -2222,7 +2222,7 @@ pub(super) mod tests {
     #[test]
     fn what_a_reviewer_found_is_asked_again_after_a_push() {
         let (gh, prs, k) = ready("auto-found-before", 12, &["src/jobs/tidy.ts"]);
-        prs.rule(&k, "data real It deletes every order older than a year.", "t9").unwrap();
+        prs.rule_as_told(&k, "data real It deletes every order older than a year.", "t9").unwrap();
         assert_eq!(prscore::auto_path(&prs.get(&k).unwrap(), true), Path::Yours("Needs review: deletes or overwrites data, found by its reviewer: It deletes every order older than a year.".into()));
         serve(&gh, 12, "dev", &["src/jobs/tidy.ts", "README.md"], "h2");
         prs.poll(&k);
@@ -2235,7 +2235,7 @@ pub(super) mod tests {
         assert_eq!((m.tick(), merges(&gh)), (vec![], 0));
         assert!(matches!(prscore::auto_path(&prs.get(&k).unwrap(), true), Path::Yours(w) if w.contains("deletes every order")));
         // Gone from it, and said so: the tower's again.
-        prs.rule(&k, "data clear The job only counts them now.", "t10").unwrap();
+        prs.rule_as_told(&k, "data clear The job only counts them now.", "t10").unwrap();
         assert_eq!(m.tick(), [k]);
     }
 
@@ -2244,7 +2244,7 @@ pub(super) mod tests {
     #[test]
     fn a_migration_file_cant_be_cleared() {
         let (gh, prs, k) = ready("auto-migration-file", 12, &["db/migrations/0042_orders.sql"]);
-        let e = prs.rule(&k, "migration clear It only adds an index.", "t9").unwrap_err().to_string();
+        let e = prs.rule_as_told(&k, "migration clear It only adds an index.", "t9").unwrap_err().to_string();
         assert!(e.contains("a migration file") && e.contains("the user's"), "{e}");
         assert!(into_dev::to_rule(&prs.get(&k).unwrap()).is_empty(), "nothing to ask its reviewer");
         // A ruling kept from before that counts for nothing either.
@@ -2301,7 +2301,7 @@ pub(super) mod tests {
     #[test]
     fn r47_ok_what_was_said_of_it_survives_a_restart_and_a_poll() {
         let (gh, prs, k) = ready("r47-ok-restart", 12, &["src/auth/roles.ts"]);
-        prs.rule(&k, "auth real It changes who may open the admin pages.", "t9").unwrap();
+        prs.rule_as_told(&k, "auth real It changes who may open the admin pages.", "t9").unwrap();
         prs.set_held(&k, Some(into_dev::Held { words: "not before the demo".into(), by: "mac".into(), at_ms: 1, card: false }));
         prs.report_check(&k, "Totals on dev", "after-merge", "only dev has the orders", "t7").unwrap();
         let again = Prs::at(gh.with_file_name("prs.json"), gh.clone());
@@ -2629,7 +2629,7 @@ pub(super) mod tests {
         };
         assert_eq!(why(&prs), "Needs review: it changes 130 files and GitHub lists only 120 of them");
         assert!(into_dev::to_rule(&prs.get(&k).unwrap()).is_empty(), "nothing its reviewer could rule on");
-        let e = prs.rule(&k, "unlisted clear \"I read them all in the checkout\"", "t9").unwrap_err().to_string();
+        let e = prs.rule_as_told(&k, "unlisted clear \"I read them all in the checkout\"", "t9").unwrap_err().to_string();
         assert!(e.contains("GitHub lists only 120 of them") && e.contains("that merge is the user's"), "{e}");
         // The rest is listed, but what it does with them isn't.
         std::fs::write(gh.with_file_name("files.txt"), (0..130).map(|i| format!("src/{i:03}.ts")).collect::<Vec<_>>().join("\n")).unwrap();
@@ -3013,7 +3013,7 @@ pub(super) mod tests {
         }
         assert!(pr.impact.as_ref().unwrap().line().starts_with("Not searched for who depends on it"));
         assert_eq!(prscore::for_the_user(std::slice::from_ref(&pr), true).iter().filter(|p| p.waiting).count(), 1);
-        assert!(prs.rule(&k, "unlisted clear I read all of it in the checkout", "t9").is_err());
+        assert!(prs.rule_as_told(&k, "unlisted clear I read all of it in the checkout", "t9").is_err());
         // Found at that size: the same, from the start.
         assert!(crate::impact::of_pr("o/app", &crate::prs::fetch_merging(&gh, "o/app", 12).unwrap(), &[]).too_large);
         // GitHub is only down: what it said of the commit before stands, and it is asked again a minute later.
@@ -3038,6 +3038,55 @@ pub(super) mod tests {
         std::fs::write(gh.with_file_name("diff-12.patch"), format!("diff --git a/{file} b/{file}\n--- a/{file}\n+++ b/{file}\n@@ -1 +1,2 @@\n one\n+{line}\n")).unwrap();
     }
 
+    /// Its reviewer was asked about one file and is still reading. The base goes on meanwhile, and the
+    /// same commit changes another file of that kind, or that one otherwise: its word is about what it
+    /// was told of, so it is refused once, with the file's name, and counts when it is said again.
+    #[test]
+    fn r47f_a_word_given_after_the_base_moved_is_about_the_files_it_was_asked_about() {
+        const TOOL: &str = "scripts/harness/auth/store.ts";
+        const REAL: &str = "src/auth/session.ts";
+        const CLEAR: &str = "auth clear Only the test harness keeps its token there.";
+        for how in ["another", "otherwise", "unlooked", "same", "real", "somebody else"] {
+            let (gh, prs, k) = ready(&format!("r47f-told-{}", how.replace(' ', "-")), 12, &[TOOL]);
+            adds(&gh, TOOL, "const token = read();");
+            read_again(&prs, &prs.get(&k).unwrap(), &[]).unwrap();
+            let was = prs.get(&k).unwrap();
+            assert!(into_dev::rule_lines(&was, "tower").contains(TOOL));
+            prs.reviewer_told(&was, "t9");
+            match how {
+                "otherwise" => adds(&gh, TOOL, "const token = await signIn();"),
+                "same" | "somebody else" => {}
+                _ => {
+                    let f = gh.with_file_name("diff-12.patch");
+                    let was = std::fs::read_to_string(&f).unwrap();
+                    adds(&gh, REAL, "export const ttl = 60;");
+                    std::fs::write(&f, was + &std::fs::read_to_string(&f).unwrap()).unwrap();
+                }
+            }
+            base_moves(&gh, if matches!(how, "another" | "unlooked" | "real") { &[TOOL, REAL] } else { &[TOOL] }, "base1");
+            if how != "unlooked" {
+                assert!(AutoMerger::new(prs.clone(), || true).tick().is_empty(), "{how}");
+            }
+            let by = if how == "somebody else" { "t10" } else { "t9" };
+            let said = prs.rule(&k, if how == "real" { "auth real It changes who may sign in." } else { CLEAR }, by);
+            match how {
+                "same" => assert_eq!((said.map(drop).map_err(|e| e.to_string()), AutoMerger::new(prs.clone(), || true).tick()), (Ok(()), vec![k])),
+                "real" => assert!(said.is_ok(), "the user's, whatever else it changes"),
+                // The tower knows of no other file yet: it does at the look before the merge.
+                "unlooked" => assert!(said.is_ok() && AutoMerger::new(prs.clone(), || true).tick().is_empty()),
+                _ => {
+                    let e = said.unwrap_err().to_string();
+                    assert!(e.starts_with("not kept yet") && e.contains(if how == "another" { REAL } else { TOOL }), "{how}: {e}");
+                    assert_eq!(e.contains(TOOL), how != "another", "{how}: only what it wasn't told of: {e}");
+                    assert!(prs.get(&k).unwrap().rulings.is_empty() && AutoMerger::new(prs.clone(), || true).tick().is_empty(), "{how}");
+                    // It looked at that as well.
+                    prs.rule(&k, CLEAR, by).unwrap();
+                    assert_eq!(AutoMerger::new(prs.clone(), || true).tick(), [k], "{how}");
+                }
+            }
+        }
+    }
+
     /// Its reviewer cleared a flag for the files that gave it then. The base went on, and the same
     /// commit changes something else of that kind now: nobody looked at that, so it isn't merged
     /// on the word about the others, and the card names the file. Less than before asks nobody.
@@ -3056,7 +3105,7 @@ pub(super) mod tests {
         ];
         for (how, was, now, new) in cases {
             let (gh, prs, k) = ready(&format!("r47e-{how}"), 12, was);
-            prs.rule(&k, "auth clear Only the test harness keeps its token there.", "t9").unwrap();
+            prs.rule_as_told(&k, "auth clear Only the test harness keeps its token there.", "t9").unwrap();
             assert_eq!(auto_path(&prs.get(&k).unwrap(), true), Path::Ready, "{how}");
             base_moves(&gh, now, "base1");
             let done = AutoMerger::new(prs.clone(), || true).tick();
@@ -3071,7 +3120,7 @@ pub(super) mod tests {
             // Looked at too: it is merged.
             let asked = into_dev::rule_lines(&pr, "tower");
             assert!(asked.contains(new) && asked.contains("tower review flag o/app#12 auth real|clear"), "{how}: {asked}");
-            prs.rule(&k, "auth clear It only renames a type there.", "t9").unwrap();
+            prs.rule_as_told(&k, "auth clear It only renames a type there.", "t9").unwrap();
             assert_eq!(AutoMerger::new(prs.clone(), || true).tick(), [k], "{how}");
         }
     }
@@ -3081,7 +3130,7 @@ pub(super) mod tests {
     fn r47e_what_its_reviewer_found_real_stays_so_when_another_file_joins() {
         const REAL: &str = "src/auth/session.ts";
         let (gh, prs, k) = ready("r47e-real", 12, &[REAL]);
-        prs.rule(&k, "auth real It changes how a session is kept.", "t9").unwrap();
+        prs.rule_as_told(&k, "auth real It changes how a session is kept.", "t9").unwrap();
         base_moves(&gh, &[REAL, "src/auth/clock.ts"], "base1");
         assert!(AutoMerger::new(prs.clone(), || true).tick().is_empty());
         let pr = prs.get(&k).unwrap();
@@ -3099,7 +3148,7 @@ pub(super) mod tests {
         base_moves(&gh, &[TOOL], "base1");
         let m = AutoMerger::new(prs.clone(), || true);
         assert!(m.tick().is_empty());
-        prs.rule(&k, "auth clear Only the test harness keeps its token there.", "t9").unwrap();
+        prs.rule_as_told(&k, "auth clear Only the test harness keeps its token there.", "t9").unwrap();
         adds(&gh, TOOL, "const token = await signIn(user)");
         base_moves(&gh, &[TOOL], "base2");
         assert!(AutoMerger::new(prs.clone(), || true).tick().is_empty());
@@ -3116,7 +3165,7 @@ pub(super) mod tests {
     fn r47e_a_word_kept_without_its_files_clears_none() {
         const TOOL: &str = "scripts/harness/auth/store.ts";
         let (gh, prs, k) = ready("r47e-older", 12, &[TOOL]);
-        prs.rule(&k, "auth clear Only the test harness keeps its token there.", "t9").unwrap();
+        prs.rule_as_told(&k, "auth clear Only the test harness keeps its token there.", "t9").unwrap();
         let store = gh.with_file_name("prs.json");
         let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&store).unwrap()).unwrap();
         let pr = v["prs"].as_array_mut().unwrap().iter_mut().find(|p| p["number"] == 12).unwrap();
@@ -3126,7 +3175,7 @@ pub(super) mod tests {
         assert!(AutoMerger::new(prs.clone(), || true).tick().is_empty());
         let why = format!("{:?}", auto_path(&prs.get(&k).unwrap(), true));
         assert!(why.contains(TOOL), "{why}");
-        prs.rule(&k, "auth clear Only the test harness keeps its token there.", "t9").unwrap();
+        prs.rule_as_told(&k, "auth clear Only the test harness keeps its token there.", "t9").unwrap();
         assert_eq!(AutoMerger::new(prs.clone(), || true).tick(), [k], "said again, with its files");
     }
 
@@ -3171,7 +3220,7 @@ pub(super) mod tests {
         assert!(prscore::for_the_user(std::slice::from_ref(&pr), true)[0].waiting);
         assert!(into_dev::to_rule(&pr).is_empty(), "nothing its reviewer could rule on");
         let kind = pr.score.unwrap().flags[0].clone();
-        let e = prs.rule(&k, &format!("{kind} clear I read all of them in the checkout"), "t9").unwrap_err().to_string();
+        let e = prs.rule_as_told(&k, &format!("{kind} clear I read all of them in the checkout"), "t9").unwrap_err().to_string();
         assert!(e.contains("301 files") && e.contains("that merge is the user's"), "{e}");
         serve(&gh, 12, "dev", &files(300), "h2");
         prs.poll(&k);

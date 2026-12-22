@@ -304,6 +304,9 @@ pub struct Pr {
     /// Its reviewer's rulings on what a word or a path flagged (`crate::into_dev`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub rulings: Vec<crate::into_dev::Ruling>,
+    /// The files of each flag its reviewer was last told of, and who that is (`crate::into_dev::untold`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub told: Option<crate::into_dev::Told>,
     /// The user said to wait with its merge (`tower hold`, `tower pr hold`): theirs until they say go.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub held: Option<crate::into_dev::Held>,
@@ -391,6 +394,7 @@ impl Pr {
         let mut shown = self.clone();
         shown.score = self.score.as_ref().map(crate::prscore::Score::shown);
         shown.rulings.iter_mut().for_each(|r| r.files.clear());
+        shown.told = None;
         let mut v = serde_json::to_value(&shown).unwrap_or_default();
         v["key"] = json!(self.key());
         v["merge"] = gate(self).view();
@@ -2501,16 +2505,47 @@ impl Prs {
 
     /// Its reviewer ruled on one of its flags (`tower review flag`): kept
     /// beside its score, which is read again at every look. The PR as it is now.
+    /// One that lets it in is refused once when `by` wasn't told of all the
+    /// files it would count for: the base may have gone on since it was asked.
     pub fn rule(&self, k: &str, text: &str, by: &str) -> Result<Pr> {
+        let mut untold = None;
         let ruled = self.try_change(k, |pr| {
             let r = crate::into_dev::read_ruling(pr, text, by, crate::history::now_ms())?;
+            let new = crate::into_dev::untold(pr, &r);
+            if !new.is_empty() {
+                untold = Some(format!(
+                    "not kept yet: your word on {} would also count for what you weren't told of, or what changed since: {}. Look at that in the diff at {}, then say it again.",
+                    r.kind,
+                    new.join(", "),
+                    r.sha.get(..7).unwrap_or(&r.sha)
+                ));
+                crate::into_dev::tell(pr, by, &[r.kind]);
+                return Ok(Change::Quiet);
+            }
             eprintln!("[prs] {k}: {} is {} ({by}): {}", r.kind, if r.real { "real" } else { "cleared" }, r.reason);
             // The latest one of a kind at a commit; those of earlier commits stay, as the record.
             pr.rulings.retain(|x| !(x.kind == r.kind && x.sha == r.sha));
             pr.rulings.push(r);
             Ok(Change::Told("update"))
         });
-        ruled?.with_context(|| format!("the tower doesn't know {k}"))
+        let pr = ruled?.with_context(|| format!("the tower doesn't know {k}"))?;
+        untold.map_or(Ok(pr), |why| bail!(why))
+    }
+
+    /// Its reviewer (`by`) was told what to rule on, as the PR was then
+    /// (`as_told`): its task, a refused agreement, `tower review show`.
+    pub fn reviewer_told(&self, as_told: &Pr, by: &str) {
+        let kinds: Vec<String> = as_told.score.iter().flat_map(|s| s.files.keys().cloned()).collect();
+        let mut told = as_told.clone();
+        crate::into_dev::tell(&mut told, by, &kinds);
+        self.change(&as_told.key(), |pr| if std::mem::replace(&mut pr.told, told.told.clone()) == told.told { Change::None } else { Change::Quiet });
+    }
+
+    /// `rule`, by a reviewer that was told of all it is about.
+    #[cfg(test)]
+    pub fn rule_as_told(&self, k: &str, text: &str, by: &str) -> Result<Pr> {
+        self.reviewer_told(&self.get(k).context("no such PR")?, by);
+        self.rule(k, text, by)
     }
 
     /// Its reviewer says a check put off until dev could have run before the

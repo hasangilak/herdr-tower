@@ -1881,6 +1881,10 @@ fn review_cmd(action: &str, pr: &str, critical: Option<u32>, text: &str, as_json
             }
             for f in v["to_rule"].as_array().into_iter().flatten() {
                 println!("  to rule on: {}: {}", f["what"].as_str().unwrap_or(""), f["how"].as_str().unwrap_or(""));
+                let files: Vec<&str> = f["files"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                if !files.is_empty() {
+                    println!("    your word counts for: {}", files.join(", "));
+                }
             }
             for c in v["on_dev"].as_array().into_iter().flatten() {
                 println!("  on dev after the merge: {} {}", c["check"].as_str().unwrap_or(""), c["what"].as_str().unwrap_or(""));
