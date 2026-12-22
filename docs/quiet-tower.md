@@ -2352,7 +2352,9 @@ one are in `src/into_dev.rs`.
   nothing counts, nor with that part of it down: how a PR stands, whether it
   merges and its files are each asked apart, and the trouble is the PR's own
   only when GitHub says so (a diff that is too long) or answers the same
-  about another PR (`its_own`; with one PR alone, its words decide);
+  about another PR (`its_own`). It asks about another one itself when none
+  was asked about for five minutes, a merged one too (`ask_another`); with
+  no other PR at all, GitHub's words decide;
 - a check its head commit had that is gone from GitHub's list and isn't back
   after fifteen minutes with nothing else running (`prs::Had`): the merge
   waits for it until then, across restarts, and is never made on the checks
