@@ -338,6 +338,7 @@ mod tests {
             last_seen_ms: seen,
             audio_route: "phone".into(),
             install_id: None,
+            tells: false,
             networks: known,
         };
         let office = here("10.10.30.116", 7843, false);

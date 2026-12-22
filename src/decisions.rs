@@ -211,6 +211,10 @@ pub struct Opt {
     /// A question's option: the answers that choose it (`[{"tab", "choice"}]`).
     #[serde(skip_serializing_if = "Value::is_null")]
     pub answers: Value,
+    /// What they pick in the session's dialog, when the tower's label says
+    /// it in other words ("None" for "Delete the page").
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub picks: String,
     /// A raised choice: the words sent to its sessions when it is chosen
     /// (none: a sentence made from the label).
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -669,6 +673,7 @@ impl Decision {
             "summary": crate::gist::summary(self),
             "full": crate::gist::more(self),
             "why": self.why,
+            "does": crate::stakes::does(self),
             "options": options,
             "scores": self.scores,
             "pick": self.pick().map(|o| o.label.clone()),
@@ -983,6 +988,11 @@ pub fn options_of(set: &QuestionSet) -> Vec<Opt> {
     if let Some(recs) = &set.recommendations {
         let of = |t: usize| recs.iter().find(|r| r.tab == t).map(|r| r.options.as_slice()).unwrap_or(&[]);
         let n = (0..tabs).map(|t| of(t).len()).min().unwrap_or(0);
+        // The dialog's own words for what a recommendation picks there (one number, or several to tick).
+        let picks = |t: usize, r: &crate::questions::Rec| -> Vec<String> {
+            let picked = r.choice.as_array().cloned().unwrap_or_else(|| vec![r.choice.clone()]);
+            picked.iter().filter_map(|c| set.tabs[t].options.get(c.as_u64()? as usize)).map(|o| o.label.trim().to_string()).filter(|l| l != r.label.trim()).collect()
+        };
         if n > 0 {
             return (0..n)
                 .map(|i| Opt {
@@ -990,6 +1000,7 @@ pub fn options_of(set: &QuestionSet) -> Vec<Opt> {
                     why: of(0)[i].why.clone(),
                     pick: i == 0,
                     answers: Value::Array((0..tabs).map(|t| json!({ "tab": t, "choice": of(t)[i].choice })).collect()),
+                    picks: (0..tabs).flat_map(|t| picks(t, &of(t)[i])).collect::<Vec<_>>().join(" · "),
                     text: String::new(),
                 })
                 .collect();
@@ -1146,7 +1157,7 @@ pub fn options_from(v: &Value) -> Result<Vec<Opt>> {
         if label.is_empty() {
             bail!("--options: choice {} has no label", i + 1);
         }
-        out.push(Opt { label, why, pick: i == 0, answers: Value::Null, text });
+        out.push(Opt { label, why, pick: i == 0, text, ..Default::default() });
     }
     Ok(out)
 }
@@ -3080,7 +3091,7 @@ pub fn takers<'a>(
     answers: &[crate::questions::Answer],
     open: &'a [QuestionSet],
 ) -> std::result::Result<(Vec<&'a QuestionSet>, Vec<(String, String)>), String> {
-    let changed = || format!("{} changed since it was shown (a session answered or moved on, or its answers were read again): look at the card again", d.id);
+    let changed = || "Not sent: this card changed since it was shown (a session answered or moved on, or its answers were read again). Please look again.".to_string();
     let shown = body.get("shown").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
     let card = match shown {
         Some(id) => open.iter().find(|s| s.id == id).filter(|_| d.sessions.iter().any(|w| w.question_id.as_deref() == Some(id))),

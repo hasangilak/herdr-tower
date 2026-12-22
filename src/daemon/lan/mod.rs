@@ -1336,11 +1336,17 @@ impl Lan {
                 Some(s) => Response::json(200, &serde_json::to_value(s).unwrap_or_default()),
                 None => Response::error(404, "no_question", "no open question set with that id"),
             },
-            ("POST", ["questions", id, "answer"]) => return Some(self.answer_questions(req, id)),
-            ("DELETE", ["questions", id]) => match self.ctx.asks.dismiss(id) {
-                Ok(()) => Response::json(200, &json!({ "dismissed": id })),
-                Err(_) => Response::error(404, "no_question", "no open question set with that id"),
-            },
+            ("POST", ["questions", id, "answer"]) => return Some(self.answer_questions(req, device, id)),
+            ("DELETE", ["questions", id]) => {
+                // (Before it goes: its card is found by it.)
+                if let Some(t) = self.tower() {
+                    t.left(id, &format!("phone:{}", device.id));
+                }
+                match self.ctx.asks.dismiss(id) {
+                    Ok(()) => Response::json(200, &json!({ "dismissed": id })),
+                    Err(_) => Response::error(404, "no_question", "no open question set with that id"),
+                }
+            }
             // How questions are handled: normal (90/10), keep-moving, ask-everything.
             ("GET", ["questions-policy"]) => Response::json(200, &json!({ "policy": self.ctx.asks.policy() })),
             ("PUT", ["questions-policy"]) => {
@@ -1450,7 +1456,11 @@ impl Lan {
             ("POST", ["prs", owner, repo, n, "merge"]) => {
                 let key = format!("{owner}/{repo}#{n}");
                 let body = req.json().unwrap_or_default();
+                // (Before the token is taken: the same tap again needs it.)
                 let token = body["token"].as_str().unwrap_or("");
+                if let Some(no) = self.not_meant(device, &key, json!({ "shown_ms": body["shown_ms"], "token_ms": self.ctx.prs.token_age(token) })) {
+                    return Some(no);
+                }
                 let Some(sha) = self.ctx.prs.take_token(token, &key, &device.id) else {
                     return Some(Response::error(403, "bad_token", "confirm first (POST …/confirm): the token is missing, used, for another PR or device, or older than two minutes"));
                 };
@@ -1927,7 +1937,7 @@ impl Lan {
     /// `POST /v1/questions/{id}/answer`: JSON `{answers, submit}`, or
     /// multipart with that JSON as a `json` part and files for a tab's typed
     /// answer as parts named `tab<N>` (saved like the panel's attachments).
-    fn answer_questions(&self, req: &Request, id: &str) -> Response {
+    fn answer_questions(&self, req: &Request, device: &auth::Device, id: &str) -> Response {
         let Some(set) = self.ctx.asks.get(id) else {
             return Response::error(404, "no_question", "no open question set with that id");
         };
@@ -1957,6 +1967,9 @@ impl Lan {
         if let Err(r) = attach_tab_files(&mut answers, &files) {
             return r;
         }
+        if let Some(no) = self.not_meant(device, id, json!({ "answers": body["answers"], "shown_ms": body["shown_ms"] })) {
+            return no;
+        }
         let submit = body["submit"].as_bool().unwrap_or(true);
         match self.ctx.asks.answer(id, &answers, submit) {
             Ok(set) => Response::json(200, &json!({ "ok": true, "id": set.id, "submitted": submit })),
@@ -1964,6 +1977,32 @@ impl Lan {
                 let msg = format!("{e:#}");
                 Response::error(409, question_code(&msg), &msg)
             }
+        }
+    }
+
+    /// Whether this phone's app says which words were tapped, or how long
+    /// their card stood: with this answer (`body`), or with one before.
+    fn tells(&self, device: &auth::Device, body: &Value) -> bool {
+        let says = |v: &Value| v["label"].is_string() || v["shown_ms"].is_u64();
+        if device.tells {
+            return true;
+        }
+        if !says(body) && !body["answers"].as_array().is_some_and(|a| a.iter().any(says)) {
+            return false;
+        }
+        if let Err(e) = self.devices.update(|d| d.tells(&device.id)) {
+            eprintln!("[phone] {}: not noted that its app says what was tapped: {e:#}", device.name);
+        }
+        true
+    }
+
+    /// The refusal of an answer that can't have been meant for its card (`crate::pressed`).
+    fn not_meant(&self, device: &auth::Device, target: &str, mut body: Value) -> Option<Response> {
+        body["tells"] = json!(self.tells(device, &body));
+        body["by"] = json!(format!("phone:{}", device.id));
+        match self.tower()?.meant(target, &body) {
+            Err(super::decisions::Refused::Soon(soon)) => Some(quiet::too_soon(&soon)),
+            _ => None,
         }
     }
 
@@ -3532,6 +3571,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Nothing answers at `at`, now or within two seconds: a program another test starts at that
+    /// moment holds a copy of every open socket until it runs, a few milliseconds.
+    fn closed(at: SocketAddr) -> bool {
+        let until = Instant::now() + Duration::from_secs(2);
+        while TcpStream::connect_timeout(&at, Duration::from_millis(300)).is_ok() {
+            if Instant::now() > until {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        true
+    }
+
     #[test]
     fn a_stopped_listener_has_closed_its_socket_when_unlisten_returns() {
         let (lan, dir, _, _) = test_lan("unlisten");
@@ -3541,16 +3593,24 @@ mod tests {
             (r.tls.clone(), r.stop.clone())
         };
         let ip: IpAddr = "127.0.0.1".parse().unwrap();
-        let mut port = 0;
+        let (mut port, mut late) = (0, 0);
         // Listened on, stopped, and the same address again at once, round after round:
         // the old socket is never still there (no "Address already in use").
         for _ in 0..20 {
             let l = lan.listen(Kind::Tailscale, ip, port, &tls, &api_stop).unwrap();
             let addr = l.addr;
             port = addr.port();
+            // Its loop runs: stopped before that, it closes the socket however `unlisten` ends.
+            TcpStream::connect_timeout(&addr, Duration::from_millis(300)).expect("it listens");
             Lan::unlisten(l);
-            assert!(TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_err(), "{addr} still answers");
+            // (Seldom one is, held by a program another test starts just then: `closed`.)
+            if TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok() {
+                late += 1;
+                assert!(closed(addr), "{addr} still answers");
+            }
         }
+        // (Were `unlisten` not to wait for the loop's end, nearly every round would be.)
+        assert!(late <= 10, "{late} of 20 still answered when unlisten returned");
         lan.stop();
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3606,18 +3666,6 @@ mod tests {
         let fp = lan.info()["fingerprint"].as_str().unwrap().to_string();
         let tail = SocketAddr::from(([127, 0, 0, 1], addr.port()));
         let tailnet = json!({"kind": "tailscale", "host": "127.0.0.1", "port": addr.port(), "dns_name": "mac.tail1234.ts.net"});
-        // Nothing answers there, now or within two seconds: a program another test starts at that
-        // moment holds a copy of every open socket until it runs, a few milliseconds.
-        let closed = |at: SocketAddr| {
-            let until = Instant::now() + Duration::from_secs(2);
-            while TcpStream::connect_timeout(&at, Duration::from_millis(300)).is_ok() {
-                if Instant::now() > until {
-                    return false;
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
-            true
-        };
         // Off and on again, as the user does: each time it's listened on, never "Address already in use".
         for round in 0..3 {
             *now.lock().unwrap() = ts(true, "127.0.0.1");

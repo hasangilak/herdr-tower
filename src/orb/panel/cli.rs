@@ -14,10 +14,23 @@ use std::process::{Command, Stdio};
 
 use crate::config;
 
+#[cfg(test)]
+thread_local! {
+    /// What a test's clicks told the tower, and what it says to each (None: it isn't there).
+    pub(super) static TOLD: std::cell::RefCell<(Vec<String>, Option<Result<String, String>>)> = const { std::cell::RefCell::new((vec![], None)) };
+}
+
 /// `tower <args>`: what it printed, or the line that says why not.
 pub(super) fn tower<S: AsRef<str>>(args: &[S]) -> Result<String, String> {
     let bin = config::tower_bin();
     let sub = args.first().map(|a| a.as_ref()).unwrap_or("");
+    #[cfg(test)]
+    if let Some(said) = TOLD.with_borrow_mut(|(told, says)| {
+        told.push(args.iter().map(|a| a.as_ref()).collect::<Vec<_>>().join(" "));
+        says.clone()
+    }) {
+        return said;
+    }
     match Command::new(&bin).args(args.iter().map(|a| a.as_ref())).stdin(Stdio::null()).output() {
         Ok(o) if o.status.success() => Ok(String::from_utf8_lossy(&o.stdout).trim().to_string()),
         Ok(o) => Err(error_line(sub, &String::from_utf8_lossy(&o.stderr), &String::from_utf8_lossy(&o.stdout))),

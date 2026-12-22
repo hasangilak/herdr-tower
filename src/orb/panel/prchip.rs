@@ -645,12 +645,14 @@ impl Panel {
         let mut buttons = acts_row();
         for (i, (label, primary, act)) in acts.iter().enumerate() {
             let (d2, act) = (d.clone(), act.clone());
-            buttons = buttons.child(mbtn(format!("merge-{}-{i}", d.id), label, *primary, Some(i)).on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _, cx| {
-                // Never by the second click of a double one, however late it is handled (macOS counts them by when they were made).
-                if ev.click_count() < 2 || !too_soon(&act, Some(std::time::Duration::ZERO)) {
-                    this.merge_act(&d2, act.clone(), cx)
-                }
-            })));
+            let (bid, what) = (format!("merge-{}-{i}", d.id), format!("{label}\u{1e}{act:?}"));
+            let el = mbtn(bid.clone(), label, *primary, Some(i));
+            // Cancel and Stop always go: they send nothing.
+            buttons = buttons.child(if too_soon(&act, Some(std::time::Duration::ZERO)) || matches!(act, MergeAct::Start(_) | MergeAct::Ask(_)) {
+                self.stands(el, bid, Some(i), what, cx, move |this, cx| this.merge_act(&d2, act.clone(), cx))
+            } else {
+                el.on_click(cx.listener(move |this, _, _, cx| this.merge_act(&d2, act.clone(), cx)))
+            });
         }
         card_box(true)
             .child(
@@ -721,7 +723,7 @@ impl Panel {
                         ),
                 );
                 let mut row = acts_row();
-                row = row.child(mbtn(format!("pr-words-send-{id}"), "Send to its session", false, None).on_click(cx.listener(move |this, _, _, cx| this.answer_words(&id2, cx))));
+                row = row.child(self.sends_words(mbtn(format!("pr-words-send-{id}"), "Send to its session", false, None), format!("pr-words-send-{id}"), cx, move |this, cx| this.answer_words(&id2, cx)));
                 row = row.child(mbtn(format!("pr-words-cancel-{id}"), "Cancel", false, None).on_click(cx.listener(move |this, _, _, cx| this.close_pr_words(&id3, cx))));
                 out = out.child(row);
             }
