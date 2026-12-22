@@ -272,7 +272,12 @@ pub fn needs_you_line(space: &str, text: &str) -> String {
 }
 
 /// The space a terminal is in: Herdr's `where` label reads "<space> / <tab>".
+/// The planner is in none, wherever its tab is (`crate::plans::planner_tab`):
+/// it is the tower's, and its own space is no space of the user's.
 pub fn space_of(t: &Value) -> Option<String> {
+    if crate::hc::name(t).is_some_and(crate::plans::is_planner) {
+        return None;
+    }
     t["labels"]["where"].as_str().and_then(|w| w.split(" / ").next()).map(str::trim).filter(|s| !s.is_empty()).map(String::from)
 }
 
@@ -471,21 +476,51 @@ pub fn windows_open() -> Option<Vec<Window>> {
     v["spaces"].is_array().then(|| windows_from(&v))
 }
 
+/// Every space of Herdr's window, the planner's own too (`windows` leaves
+/// it out): where the planner's tab goes, and what the window shows.
+pub fn windows_all() -> Vec<Window> {
+    let Ok(out) = std::process::Command::new(config::herdr_app_bin()).arg("ls").stdin(std::process::Stdio::null()).output() else { return vec![] };
+    windows_all_from(&serde_json::from_slice(&out.stdout).unwrap_or_default())
+}
+
+/// `windows_open`, and the space the window shows, whichever it is (the
+/// planner's own too: the window is given back to it), from one look.
+pub fn windows_shown_open() -> Option<(Vec<Window>, Option<Window>)> {
+    let out = std::process::Command::new(config::herdr_app_bin()).arg("ls").stdin(std::process::Stdio::null()).output().ok()?;
+    let v: Value = serde_json::from_slice(&out.stdout).ok()?;
+    v["spaces"].is_array().then(|| windows_shown_from(&v))
+}
+
+/// `windows_from`, and the space `herdr-app ls` (`v`) shows.
+pub fn windows_shown_from(v: &Value) -> (Vec<Window>, Option<Window>) {
+    (windows_from(v), windows_all_from(v).into_iter().find(|w| w.active))
+}
+
+/// Herdr's spaces (`herdr-app ls`), but the planner's own
+/// (`crate::plans::is_planner_space`): never a space to place a session in.
 pub fn windows_from(v: &Value) -> Vec<Window> {
-    v["spaces"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|s| {
-            Some(Window {
-                id: s["id"].as_str()?.to_string(),
-                name: s["name"].as_str()?.to_string(),
-                folder: s["folder"].as_str().unwrap_or("").to_string(),
-                machine: s["machine"].as_str().filter(|m| !m.is_empty()).map(String::from),
-                active: s["active"].as_bool().unwrap_or(false),
-            })
-        })
-        .collect()
+    v["spaces"].as_array().into_iter().flatten().filter(|s| !planners(s)).filter_map(window_of).collect()
+}
+
+/// Every space of `herdr-app ls`, the planner's own too.
+pub fn windows_all_from(v: &Value) -> Vec<Window> {
+    v["spaces"].as_array().into_iter().flatten().filter_map(window_of).collect()
+}
+
+fn window_of(s: &Value) -> Option<Window> {
+    Some(Window {
+        id: s["id"].as_str()?.to_string(),
+        name: s["name"].as_str()?.to_string(),
+        folder: s["folder"].as_str().unwrap_or("").to_string(),
+        machine: s["machine"].as_str().filter(|m| !m.is_empty()).map(String::from),
+        active: s["active"].as_bool().unwrap_or(false),
+    })
+}
+
+/// A space of `herdr-app ls` that is the planner's own (`crate::plans::is_planner_space`).
+fn planners(s: &Value) -> bool {
+    let terminals: Vec<&str> = s["tabs"].as_array().into_iter().flatten().flat_map(|t| t["terminals"].as_array().into_iter().flatten()).map(|t| t["name"].as_str().unwrap_or("")).collect();
+    crate::plans::is_planner_space(s["name"].as_str().unwrap_or(""), &terminals)
 }
 
 /// The space `want` names: its whole name, or else a part of it (any case).
@@ -562,12 +597,17 @@ pub struct Live {
 /// Herdr's spaces, from `herdr-app ls` (empty when Herdr isn't open).
 pub fn live() -> Vec<Live> {
     let Ok(out) = std::process::Command::new(config::herdr_app_bin()).arg("ls").stdin(std::process::Stdio::null()).output() else { return vec![] };
-    let v: Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+    live_from(&serde_json::from_slice(&out.stdout).unwrap_or_default())
+}
+
+/// The spaces of `herdr-app ls`, but the planner's own (the tower's: see `windows_from`).
+pub fn live_from(v: &Value) -> Vec<Live> {
     v["spaces"]
         .as_array()
         .map(|spaces| {
             spaces
                 .iter()
+                .filter(|s| !planners(s))
                 .map(|s| Live {
                     name: s["name"].as_str().unwrap_or("").to_string(),
                     sessions: s["tabs"]
@@ -1020,6 +1060,72 @@ fn starting_in_a_space_never_stops_to_ask() {
     }
     assert_eq!(best_window(" sandbox ", &l), Placing::New("sandbox".into()));
     assert_eq!(best_window("sandbox", &[]), Placing::New("sandbox".into()));
+}
+
+/// The planner is in no space of the user's, wherever its tab is: what is
+/// written about it (a failover's account line, a note) names none, so no
+/// list of spaces gets its own; and the window is given back to whichever
+/// space it showed, the planner's own too.
+#[test]
+fn the_planner_is_in_no_space_of_the_users() {
+    let term = |name: Option<&str>, place: &str| json!({ "address": "t9", "name": name, "labels": { "where": place } });
+    assert_eq!(space_of(&term(Some(crate::plans::PLANNER), "planner: recipe-search / planner: recipe-search")), None);
+    assert_eq!(space_of(&term(Some(crate::plans::PLANNER), "sandbox / planner: sandbox")), None, "in a space of the user's too: it is the tower's");
+    assert_eq!(space_of(&term(None, "sandbox / api")), Some("sandbox".into()));
+    assert_eq!(space_of(&term(Some("api-tests"), " sandbox / api-tests")), Some("sandbox".into()));
+    let mut labelled = term(None, "sandbox / x");
+    labelled["labels"]["tower.name"] = crate::plans::PLANNER.into();
+    assert_eq!(space_of(&labelled), None, "known by its tower name too");
+    // Every space the tower knows: Herdr's (the planner's own left out) and the history's.
+    let tab = |n: Option<&str>| json!({ "id": "tb", "terminals": [{ "terminal": "t1", "name": n }] });
+    let v = json!({ "spaces": [
+        { "id": "sp1", "name": "sandbox", "tabs": [tab(None)] },
+        { "id": "sp2", "name": "planner: recipe-search", "active": true, "tabs": [tab(Some(crate::plans::PLANNER))] },
+    ]});
+    let entries = vec![Entry { kind: "account".into(), space: space_of(&term(Some(crate::plans::PLANNER), "planner: recipe-search / planner: recipe-search")), ..Default::default() }];
+    assert_eq!(known(&live_from(&v), &entries, &Spaces::default()), ["sandbox"]);
+    // The window shows the planner's space: it is no space to place in, and still the one to give back.
+    let (list, shown) = windows_shown_from(&v);
+    assert_eq!((list.iter().map(|w| w.id.as_str()).collect::<Vec<_>>(), shown.map(|w| w.id)), (vec!["sp1"], Some("sp2".to_string())));
+    let mut v2 = v.clone();
+    (v2["spaces"][0]["active"], v2["spaces"][1]["active"]) = (true.into(), false.into());
+    assert_eq!(windows_shown_from(&v2).1.map(|w| w.id), Some("sp1".to_string()));
+    assert_eq!(windows_shown_from(&json!({ "spaces": [] })), (vec![], None));
+}
+
+/// The planner's own space (`crate::plans::planner_tab`) is the tower's:
+/// never a space a session opens in (a launch of the space it plans makes
+/// that space), never listed. A space of the user's with the planner's tab
+/// in it is theirs still, even when nothing else is left in it.
+#[test]
+fn the_planners_own_space_is_never_a_space_to_open_in() {
+    let tab = |names: &[Option<&str>]| json!({ "id": "tb", "terminals": names.iter().map(|n| json!({ "terminal": "t1", "name": n })).collect::<Vec<_>>() });
+    let v = json!({ "spaces": [
+        { "id": "sp1", "name": "M5 Pro", "active": true, "tabs": [tab(&[None]), tab(&[Some(crate::plans::PLANNER)])] },
+        { "id": "sp2", "name": "planner: recipe-search", "tabs": [tab(&[Some(crate::plans::PLANNER)])] },
+        { "id": "sp3", "name": "planner: sandbox", "tabs": [tab(&[None]), tab(&[Some(crate::plans::PLANNER)])] },
+        { "id": "sp4", "name": "planner notes", "tabs": [tab(&[None])] },
+        { "id": "sp5", "name": "planner: ideas", "tabs": [tab(&[None])] },
+        { "id": "sp6", "name": "recipe-search-old", "tabs": [] },
+        // A space planned that was there, its shell closed: the planner's tab is all that is left.
+        { "id": "sp7", "name": "billing-report", "tabs": [tab(&[Some(crate::plans::PLANNER)])] },
+        // A plan with no space named: its own space is called "planner".
+        { "id": "sp8", "name": "planner", "tabs": [tab(&[Some(crate::plans::PLANNER)])] },
+    ]});
+    let ids = |l: Vec<Window>| l.into_iter().map(|w| w.id).collect::<Vec<_>>();
+    assert_eq!(ids(windows_from(&v)), ["sp1", "sp4", "sp5", "sp6", "sp7"], "named as its tab and holding the planner, its shell closed or not: the tower's");
+    assert_eq!(ids(windows_all_from(&v)), ["sp1", "sp2", "sp3", "sp4", "sp5", "sp6", "sp7", "sp8"]);
+    assert_eq!(live_from(&v).iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["M5 Pro", "planner notes", "planner: ideas", "recipe-search-old", "billing-report"]);
+    assert_eq!(tree_from(&v).iter().map(|t| t.window.id.as_str()).collect::<Vec<_>>(), ["sp1", "sp4", "sp5", "sp6", "sp7"]);
+    // The user's space with only the planner's tab left is theirs still: a launch of it opens there, no second one.
+    assert!(matches!(best_window("billing-report", &windows_from(&v)), Placing::One(w) if w.id == "sp7"));
+    // Launching the space planned while its planner runs: a new space, not the planner's.
+    let l = windows_from(&v);
+    assert!(matches!(best_window("recipe-search", &l), Placing::One(w) if w.id == "sp6"));
+    let only_planner = json!({ "spaces": [{ "id": "sp2", "name": "planner: recipe-search", "tabs": [tab(&[Some(crate::plans::PLANNER)])] }] });
+    assert_eq!(best_window("recipe-search", &windows_from(&only_planner)), Placing::New("recipe-search".into()));
+    assert!(pick_window("planner", &windows_from(&only_planner)).is_err());
+    assert!(matches!(best_window("recipe-search", &windows_all_from(&only_planner)), Placing::One(w) if w.id == "sp2"), "what it would take, unfiltered");
 }
 
 #[test]

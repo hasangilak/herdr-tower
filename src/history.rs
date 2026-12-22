@@ -151,8 +151,8 @@ pub fn about(kind: &str, session: &str, text: &str) -> Entry {
     let mut e = Entry { kind: kind.into(), session: Some(session.into()), text: text.into(), ..Default::default() };
     if let Some(t) = hc::get(session) {
         e.name = t["name"].as_str().filter(|n| !n.is_empty()).map(String::from).or_else(|| Some(hc::spoken_name(&t)));
-        // `where` reads "<space> / <tab>".
-        e.space = t["labels"]["where"].as_str().and_then(|w| w.split(" / ").next()).map(String::from);
+        // `where` reads "<space> / <tab>" (the planner is in none: `spaces::space_of`).
+        e.space = crate::spaces::space_of(&t);
         if let Some(a) = t["address"].as_str() {
             e.session = Some(a.into());
         }
