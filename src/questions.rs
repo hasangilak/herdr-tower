@@ -5168,6 +5168,7 @@ mod tests {
             ("The old labels:\n\n- throw them away\n\n- none\n\nPlease confirm one of the options.", "The old labels:\n\n- keep them\n\n- none\n\nPlease confirm one of the options."),
             // A question in quotes isn't the message's own: that one stands before it, or behind.
             ("Please check the menu page.\n\nThe chat asks: \"Which size would you like?\"", "Please check the price list.\n\nThe chat asks: \"Which size would you like?\""),
+            ("The chat asks: \"Delete the old orders?\"\n\nPlease confirm the answer for the shop page.", "The chat asks: \"Print the old orders?\"\n\nPlease confirm the answer for the shop page."),
             ("The chat asks: \"Which size would you like?\"\n\nThe menu goes live once you say so.", "The chat asks: \"Which size would you like?\"\n\nThe old orders go once you say so."),
             ("Shall I call the page \"What is new?\"\n\nShall I print the labels?", "Shall I call the page \"What is hot?\"\n\nShall I print the labels?"),
             // A command as it is written.
