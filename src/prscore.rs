@@ -885,7 +885,8 @@ pub fn with_unlisted(mut s: Score, read: &crate::prs::Files) -> Score {
         s.reasons.push(if read.of > 0 {
             format!("it changes {} files and GitHub lists only {} of them", read.of, read.files.len())
         } else {
-            format!("it changes {} files, and GitHub gives no diff of a change that large, so nobody searched who depends on it", read.files.len())
+            let n = read.files.len();
+            format!("it changes {n} file{}, and GitHub gives no diff of a change that large, so nobody searched who depends on it", if n == 1 { "" } else { "s" })
         });
         s.from.insert(UNLISTED.into(), crate::into_dev::PLAN.into());
     }
