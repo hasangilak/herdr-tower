@@ -102,6 +102,9 @@ impl Acts {
         let brain = from.map(str::trim).filter(|f| !f.is_empty()).and_then(|f| {
             super::brains::name_at(f).or_else(|| hc::get(f).and_then(|t| crate::brain::brain_of(&t).map(String::from)))
         });
+        if let Some(tower) = &brain {
+            opened_by(tower, &sessions);
+        }
         let (by, request) = match &brain {
             Some(name) => {
                 let turn = crate::brain::turn_of(name);
@@ -314,6 +317,13 @@ impl Hands for Real<'_> {
     }
 }
 
+/// What a session was opened with is `tower`'s instruction: its first turn is on it.
+fn opened_by(tower: &str, sessions: &[Opened]) {
+    for s in sessions.iter().filter(|s| !s.first.trim().is_empty()) {
+        super::sessions::registry().given(&s.address, Some(tower), None);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -351,6 +361,17 @@ mod tests {
         }
         fn close_space(&self, space: &str) -> Result<Value, String> {
             Ok(json!({ "closed": space, "sessions_ended": [], "sessions_left": [] }))
+        }
+    }
+
+    /// One it opened with nothing to do works for nobody yet.
+    #[test]
+    fn a_session_a_tower_opened_with_a_task_works_for_that_tower() {
+        opened_by("tower-harbour", &[opened("tw-op1", "boats", "Sort the boat list."), opened("tw-op2", "idle", " ")]);
+        let r = super::super::sessions::registry();
+        for (at, tower) in [("tw-op1", "tower-harbour"), ("tw-op2", "")] {
+            r.apply(&super::super::sessions::AgentEvent { event: "start".into(), terminal: at.into(), session_id: format!("s-{at}"), at_ms: 100, ..Default::default() });
+            assert_eq!(r.get(at).unwrap().works_for, tower, "{at}");
         }
     }
 

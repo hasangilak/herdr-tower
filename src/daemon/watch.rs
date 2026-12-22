@@ -1094,6 +1094,10 @@ impl Radar {
                         .map(|(repo, n)| format!("Merge PR #{n} ({repo}), which it opened: the chat shows it with a Merge button"))
                 })
             });
+            // On a tower's instruction, and nothing of it the user's: that tower is asked first, and nothing says it waits for them.
+            let first = said.as_deref().filter(|_| waits.is_some() && !on_pr).and_then(|s| self.asks.asked_first(address, s));
+            let asks = waits.clone().filter(|_| first.is_some());
+            let waits = waits.filter(|_| first.is_none());
             // A status that says nothing for a job (none, a word not known): the turn is over, as the watch says.
             let job = match &waits {
                 Some(_) => crate::history::JobState::Blocked,
@@ -1106,9 +1110,10 @@ impl Radar {
             let mut p = report(address, name, space.clone(), status, &w.note, why, "watch");
             if let Some(said) = said {
                 let said: String = said.chars().take(1200).collect();
-                let ask = match &waits {
-                    Some(r) => wait_ask(crate::tell::level().quiet(), r, !on_pr),
-                    None => " Tell me what happened, briefly (read its screen only if that isn't enough).".to_string(),
+                let ask = match (&waits, &asks, &first) {
+                    (Some(r), ..) => wait_ask(crate::tell::level().quiet(), r, !on_pr),
+                    (None, Some(r), Some(tower)) => first_ask(r, tower),
+                    _ => " Tell me what happened, briefly (read its screen only if that isn't enough).".to_string(),
                 };
                 p.msg = p.msg.replace(
                     " Read its screen and tell me what happened, briefly.",
@@ -1383,6 +1388,15 @@ fn wait_ask(quiet: bool, request: &str, shown: bool) -> String {
     }
 }
 
+/// What the report says when `tower`'s instruction started the turn, so that
+/// what the session asks (`request`) is that tower's to answer first.
+fn first_ask(request: &str, tower: &str) -> String {
+    format!(
+        " It asks: \"{}\". This turn was on an instruction of {tower}, so that is asked of {tower}, not of the user: it gets it as [question-text]. Tell the user nothing of it.",
+        request.replace('"', "'")
+    )
+}
+
 /// A report that a session waits for the user (`blocked`), when its turn
 /// ended waiting for them (`waits`: that is a decision, which the tower
 /// tells them of once): at a quiet level the plain "is waiting for you" is
@@ -1461,6 +1475,14 @@ mod tests {
         let on_pr = super::wait_ask(true, "Merge PR #12 (o/app), which it opened", false);
         assert!(!on_pr.contains("don't raise it again") && on_pr.contains("tower decisions") && on_pr.contains("--why merge"), "{on_pr}");
         assert!(super::wait_ask(false, "Merge PR #12 (o/app), which it opened", false).contains("Tell the user plainly"));
+    }
+
+    /// A turn a tower's instruction started: its question is that tower's, and the report beside it says nothing to the user.
+    #[test]
+    fn a_report_of_what_a_tower_is_asked_is_nothing_to_tell_the_user() {
+        let ask = super::first_ask("Once you have \"settled\" both, I test it again", "tower-harbour");
+        assert!(ask.contains("It asks: \"Once you have 'settled' both, I test it again\"") && ask.contains("asked of tower-harbour, not of the user"));
+        assert!(ask.ends_with("Tell the user nothing of it.") && !ask.contains("waiting for the user"));
     }
 
     #[test]

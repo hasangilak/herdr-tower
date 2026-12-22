@@ -628,6 +628,10 @@ stays in step:
   tower held for that session (answered on the card while it was busy) is
   not typed: the record has a `queue` entry with `status: not-sent`, "Not
   sent: you answered it in the terminal (the reply was "…")". Never said.
+- **Whose question it is** follows from whose words the session works on
+  (`typed::Whose::order`): what it asks at the end of a turn a tower's
+  instruction started goes to that tower first (docs/questions.md, "A turn
+  that a tower started").
 - **Whose a prompt is** (`daemon::typed`): the tower writes down every
   text it types into a session (the send queue: instructions, messages
   between sessions, introductions; a reply to a question) before typing

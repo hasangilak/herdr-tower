@@ -231,7 +231,43 @@ count as a question.
 On a card with several questions the whole card stays open, and its other
 answers are given again.
 
+## A turn that a tower started
+
+"Once you have settled this, I go on" at the end of a turn means whoever gave
+the session that turn's work. When that was a tower (it queued the instruction,
+or opened the session with it), the question or the wait goes to that tower
+first, not to the user: a `[question-text]` note with `"yours": true` and the
+end of the message whole, `reason` "put to the tower whose instruction it
+works on". No card, no "waits for you", nothing said.
+
+- **Whose turn it is:** each session keeps the tower it works for
+  (`AgentSession::works_for`, in `sessions.json`). It is the tower whose
+  instruction came last; from the moment the user speaks there (in its
+  terminal, from the panel or the phone, or with their answer on a card) it is
+  nobody, for that whole turn. Notes, messages between sessions and the
+  session's own prompts change nothing.
+- **It is over** when that tower's next instruction to the session answers it
+  (a model reads both), when the tower answers it with `tower recommend
+  --decision auto`, or when it says that nothing is open (`--none`).
+- **It becomes the user's card** when the tower passes it on (`--decision
+  escalate`), when it says nothing for ten minutes (counted from when it was
+  asked, also over a restart), or at once when that tower can't be reached.
+  The card says which of these it was. One it didn't answer in time still
+  closes when the tower answers after all, in either way (its note can have
+  waited while it was busy). Its next instruction doesn't close one it passed
+  on.
+- **It takes the card back.** With `tower recommend <id> --none`, late or
+  after it passed it on: that tower only, in its own terminal, and only while
+  the user has done nothing with the card (typed on it, put it on hold). A card
+  that was the user's from the start is no tower's to take back.
+- **What stays the user's from the start** (`questions::the_users`): merging,
+  releasing, production, deleting, money, secrets, also when that stands only
+  in an option or in the sentence after the question; and everything with
+  `tower policy ask-everything`.
+
 ## Waiting for you
+
+(For a turn the user started, or one nobody knows the giver of.)
 
 A turn can also end handing something to the user without asking a
 question: "PR #1250 is open; the merge command is blocked for me, so you need

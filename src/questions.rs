@@ -150,6 +150,10 @@ pub struct QuestionSet {
     /// Its risk and confidence, and what they decided (`crate::scoring`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scores: Option<crate::scoring::Scores>,
+    /// The tower a text question is put to first (`tower-shop`): the one whose
+    /// instruction its turn was on (`Asks::put_to`). Empty: nobody's but the user's.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub asks_tower: String,
     /// The set this one replaces: the same dialog, read again (its question
     /// on a tab is known now, say). Its card carries on as this one.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1815,6 +1819,52 @@ fn requests_in(message: &str, asks: fn(&str) -> bool) -> Vec<String> {
     found
 }
 
+/// Whether what `message` asks at its end is the user's whoever gave the
+/// session its work: a merge, a release or a deploy, something deleted,
+/// money, secrets (`reason_of`). Read is what it says from the first sentence
+/// on that asks or hands over something ("Shall I? That would delete it."),
+/// what that refers back to, and what is listed to choose from; not the
+/// report before it ("I pushed the branch").
+pub fn the_users(message: &str) -> bool {
+    let plain = plain_words(message);
+    let chars: Vec<char> = plain.chars().collect();
+    let tail: String = chars[chars.len().saturating_sub(1500)..].iter().collect();
+    let sentences = split_sentences(&tail);
+    let asks = |s: &String| s.contains(QUESTION_MARKS) || asks_the_user(s);
+    // ("Let me know whether …": asked in other words, so its last sentences are read.)
+    let from = sentences.iter().position(asks).unwrap_or(sentences.len().saturating_sub(4));
+    // "It can be deleted. It's old. Shall I?": a question that names nothing is about what stands before it.
+    let bare = |s: &str| s.split_whitespace().count() <= 5 || ["go ahead", "proceed", "do so", "go on"].iter().any(|w| s.to_lowercase().contains(w));
+    let asked = sentences.iter().enumerate().skip(from).any(|(i, s)| {
+        let before = if bare(s) { 2 } else { usize::from(refers_back(s)) };
+        on_the_list(&sentences[i.saturating_sub(before)..=i].join(" "))
+    });
+    let listed = |l: &str| {
+        let mark = l.trim_start().split_whitespace().next().unwrap_or("");
+        matches!(mark, "-" | "•" | "–") || (mark.chars().count() <= 3 && mark.ends_with(['.', ')']))
+    };
+    asked || tail.lines().filter(|l| listed(l)).any(|l| reason_of(l, None).is_some())
+}
+
+/// `the_users`, for one of its sentences.
+fn on_the_list(sentence: &str) -> bool {
+    // A build in `target/release/`, a folder `shop-release`, a flag `--release`: a name, nothing that goes out.
+    let named = |w: &str| w.starts_with("--release") || (!w.contains("://") && (w.starts_with(['~', '/', '.']) || w.matches('/').count() > 1 || w.starts_with("target/")));
+    let l = sentence.to_lowercase().split_whitespace().map(|w| if named(w.trim_start_matches(['(', '"', '\'', '`'])) { w.replace("release", "") } else { w.to_string() }).collect::<Vec<_>>().join(" ");
+    // Said of it, too: "It can be deleted. Shall I?"
+    let said = ["merg", "delet", "deploy", "releas", "publish", "overwrit", "wipe", "erase", "purge", "go live", "goes live"];
+    // The push of its own branch is no question of the user's; one to a branch others share is.
+    let named = bare_words(&l);
+    let any = |of: &[&str]| named.iter().any(|w| of.contains(&w.as_str()));
+    let shared = any(&["main", "master", "dev", "develop", "prod", "production", "force"]);
+    // Money and secrets in more words than the rule for prompts has: a tower asked too seldom costs a card, one too often a yes.
+    let costs = any(&["buy", "buying", "order", "pay", "paying", "upgrade", "euro", "euros", "eur", "dollar", "dollars", "usd", "kaufen", "bezahlen", "passwort", "löschen", "lösche", "veröffentlichen"])
+        || l.contains('€')
+        || l.split('$').skip(1).any(|r| r.starts_with(|c: char| c.is_ascii_digit()));
+    let words: Vec<&str> = l.split_whitespace().filter(|w| shared || !w.starts_with("push")).collect();
+    costs || said.iter().any(|w| l.contains(w)) || reason_of(&words.join(" ").replace("removed", "remove").replace("dropped", "drop"), None).is_some()
+}
+
 /// A turn's end that only says the session is ready: it waits for
 /// instructions, has no task yet, stands by. Nothing in it is for the user
 /// to do or decide, so on its own it is no wait (`waits_for_user` takes
@@ -2184,6 +2234,14 @@ pub fn asks_line(set: &QuestionSet) -> String {
     before.map(|b| format!("{b} {asked}")).unwrap_or_else(|| asked.to_string())
 }
 
+/// The `reason` of a question put to the tower whose instruction its turn
+/// was on (`QuestionSet::asks_tower`), until that tower says a word.
+pub const ASKED_TOWER: &str = "put to the tower whose instruction it works on";
+
+/// Why it is the user's after all.
+pub const NO_WORD: &str = "the tower whose instruction it works on didn't answer in ten minutes";
+pub const NO_TOWER: &str = "the tower whose instruction it works on can't be reached";
+
 /// What is said of a turn that waits on the user.
 pub fn wait_line(name: &str, request: &str) -> String {
     format!("{name} waits for you: {}", request.trim_end_matches(['.', '!']))
@@ -2269,7 +2327,9 @@ pub fn turn_question(session: &str, name: &str, message: &str, context: &str) ->
 /// The one-line message the brain gets for a message that may ask the user something.
 pub fn text_note(set: &QuestionSet) -> String {
     let mut body = json!({ "id": set.id, "session": set.session, "name": set.name, "asked": set.context, "message": set.detail });
-    if in_doubt(set) {
+    if !set.asks_tower.is_empty() {
+        body["yours"] = json!(true);
+    } else if in_doubt(set) {
         body["may_wait"] = json!(set.title);
     }
     format!("[question-text] {} {} {}", set.session, set.id, serde_json::to_string(&body).unwrap_or_default())
@@ -4912,6 +4972,45 @@ mod tests {
         assert_eq!(users_words(&[a(json!("  "))]), None);
         // A bare yes is the user's, but no request: `introduce::users_task` leaves it out.
         assert_eq!(users_words(&[a(json!("yes"))]).as_deref().and_then(crate::introduce::users_task), None);
+    }
+
+    /// Merging, releasing, deleting, money, secrets: the user's, whoever gave the session its
+    /// work, in whichever sentence it stands. The report before the question is no part of it.
+    #[test]
+    fn what_is_the_users_whoever_gave_the_work() {
+        for theirs in [
+            "The menu page is ready. Shall I merge it?",
+            "Once you have decided, I go on: may the price list go live?",
+            "Everything is prepared. Once you approve, I deploy it to production.",
+            "The old list isn't used any more. It can be deleted. Shall I?",
+            "The old list can be deleted, nobody opens it any more. It's from last year. Shall I go ahead with it now?",
+            "Shall I go ahead? That would delete the old list.",
+            "The export works. Shall I buy the bigger plan for 40 euros a month?",
+            "The export works. Do you want the plan for $40 a month?",
+            "Please send me the API key of the label printer.",
+            "Which one do you want?\n\n1. Keep the old list\n2. Drop the table and start again",
+            "Two ways:\n\n1. Drop the table and start again\n2. Keep the old list\n\nWhich way should I take for the boats?",
+            "I'm done. Should I push it to main?",
+            "The branch is behind. Let me know whether a force push is fine.",
+            "Soll ich den Release PR mergen?",
+            "Shall I release/publish the price list now?",
+            "Please approve the release in deploy/prod/values.yaml.",
+            "Should I change deploy/prod/values.yaml for the new printer?",
+        ] {
+            assert!(the_users(theirs), "the user's: {theirs}");
+        }
+        for towers in [
+            "The boat list is sorted. Once you have settled both points, I test the label printer again: A4 or A5? And with the number of the pier?",
+            "I pushed the branch and deleted my temporary files. Which font do you want on the labels?",
+            "The PR is merged already. Shall I write the tests for the tide table as well?",
+            "Both ways work.\n\n1. One table for all piers\n2. A table for each pier\n\nWhich one do you want?",
+            "The tests pass. I'm waiting for your next instruction.",
+            "Should I push my branch, or first tidy up the commits?",
+            "Please keep the sheets in print/release/labels/ until the new printer is installed.",
+            "Shall I build the labels with --release, or is the slower program in ~/Work/labels-release/bin enough?",
+        ] {
+            assert!(!the_users(towers), "the tower's: {towers}");
+        }
     }
 
     #[test]
