@@ -1,6 +1,6 @@
 //! Where the tower keeps things, and the settings in `~/.config/herder-tower/config.toml`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -11,7 +11,7 @@ pub fn home() -> PathBuf {
 
 /// `~/.config/herder-tower`: config.toml and the brain's folder.
 pub fn config_dir() -> PathBuf {
-    std::env::var_os("HERDER_TOWER_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".config/herder-tower"))
+    std::env::var_os("HERDER_TOWER_HOME").map(PathBuf::from).unwrap_or_else(|| tests_own("config").unwrap_or_else(|| home().join(".config/herder-tower")))
 }
 
 /// The folder the tower's agent (the brain) runs in: its CLAUDE.md, AGENTS.md and hooks.
@@ -26,7 +26,13 @@ pub fn brains_dir() -> PathBuf {
 
 /// `~/.local/state/herder-tower`: the daemon's socket.
 pub fn state_dir() -> PathBuf {
-    std::env::var_os("HERDER_TOWER_STATE").map(PathBuf::from).unwrap_or_else(|| home().join(".local/state/herder-tower"))
+    std::env::var_os("HERDER_TOWER_STATE").map(PathBuf::from).unwrap_or_else(|| tests_own("state").unwrap_or_else(|| home().join(".local/state/herder-tower")))
+}
+
+/// Under test, a folder of the test run's own: no test reads or writes the
+/// user's files, and none reaches the running tower's socket.
+pub fn tests_own(name: &str) -> Option<PathBuf> {
+    cfg!(test).then(|| std::env::temp_dir().join(format!("herder-tower-test-{}", std::process::id())).join(name))
 }
 
 /// The folder the Herdr mod watches. Only `state.json` lives here, so the
@@ -41,17 +47,28 @@ pub fn socket_path() -> PathBuf {
 
 /// `~/.local/share/herder-tower`: Whisper models, the history, attached files.
 pub fn data_dir() -> PathBuf {
-    std::env::var_os("HERDER_TOWER_DATA").map(PathBuf::from).unwrap_or_else(|| home().join(".local/share/herder-tower"))
+    std::env::var_os("HERDER_TOWER_DATA").map(PathBuf::from).unwrap_or_else(|| tests_own("data").unwrap_or_else(|| home().join(".local/share/herder-tower")))
 }
 
 pub fn config_file() -> PathBuf {
     config_dir().join("config.toml")
 }
 
+/// Under test, where a program of the user's isn't: a click on a drawn panel
+/// runs `tower ask`, `tower answer` and more, and the installed `tower` hands
+/// them to the running one, whatever folders the test has. A test that means
+/// to start one brings a stand-in.
+pub fn tests_none(name: &str) -> Option<PathBuf> {
+    cfg!(test).then(|| PathBuf::from("/nonexistent").join(name))
+}
+
 /// The `hc` binary: on PATH, else where Herdr installs it.
 pub fn hc_bin() -> PathBuf {
     if let Some(p) = std::env::var_os("HERDER_TOWER_HC") {
         return PathBuf::from(p);
+    }
+    if let Some(none) = tests_none("hc") {
+        return none;
     }
     for dir in std::env::var("PATH").unwrap_or_default().split(':') {
         for name in ["hc", "herdr-core"] {
@@ -67,19 +84,34 @@ pub fn hc_bin() -> PathBuf {
 /// The `herdr-app` program (Herdr's window: its spaces and tabs): on PATH,
 /// or `HERDER_TOWER_HERDR_APP` (a stand-in, for trying things out).
 pub fn herdr_app_bin() -> PathBuf {
-    std::env::var_os("HERDER_TOWER_HERDR_APP").filter(|p| !p.is_empty()).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("herdr-app"))
+    std::env::var_os("HERDER_TOWER_HERDR_APP").filter(|p| !p.is_empty()).map(PathBuf::from).or_else(|| tests_none("herdr-app")).unwrap_or_else(|| PathBuf::from("herdr-app"))
 }
 
 /// This program, as installed (a stable path for hooks and the mod).
 pub fn tower_bin() -> PathBuf {
-    if let Some(p) = std::env::var_os("HERDER_TOWER_BIN") {
-        return PathBuf::from(p);
-    }
     let installed = home().join(".local/bin/tower");
+    let given = std::env::var_os("HERDER_TOWER_BIN").map(PathBuf::from);
+    if let Some(none) = tests_none("tower") {
+        return given.filter(|p| !same_program(p, &installed)).unwrap_or(none);
+    }
+    if let Some(p) = given {
+        return p;
+    }
     if installed.exists() {
         return installed;
     }
     std::env::current_exe().unwrap_or(installed)
+}
+
+/// `a` is `b`, also by a link or another way to it.
+fn same_program(a: &Path, b: &Path) -> bool {
+    a == b || a.canonicalize().is_ok_and(|a| b.canonicalize().is_ok_and(|b| a == b))
+}
+
+/// This program itself, to start again. Under test that is the test run, and
+/// it isn't started from inside one.
+pub fn this_program() -> std::io::Result<PathBuf> {
+    if cfg!(test) { Ok(tower_bin()) } else { std::env::current_exe() }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -925,5 +957,45 @@ mod tests {
         let f = with_table_key(other, "brains", "model", "\"y\"");
         assert_eq!(f, "[tell]\nlevel = \"results\"\n\n[brains] # the towers\n# model = \"old\"\neffort = \"low\"\nmodel = \"y\"\n");
         assert_eq!(with_table_key("", "brains", "per_space", "true"), "[brains]\nper_space = true\n");
+    }
+}
+
+#[cfg(test)]
+mod sealed_tests {
+    use super::*;
+
+    /// A click test once typed into the user's running tower, through the
+    /// installed `tower`. Whatever a test starts is a stand-in, or nowhere.
+    #[test]
+    fn no_test_starts_a_program_of_the_users_or_touches_their_folders() {
+        let installed = home().join(".local/bin/tower");
+        for (p, given) in [
+            (tower_bin(), "HERDER_TOWER_BIN"),
+            (this_program().unwrap(), "HERDER_TOWER_BIN"),
+            (hc_bin(), "HERDER_TOWER_HC"),
+            (herdr_app_bin(), "HERDER_TOWER_HERDR_APP"),
+            (crate::prs::gh_bin(), "HERDER_TOWER_GH"),
+            (crate::accounts::cca_bin().unwrap_or_else(|| "/nonexistent/cca".into()), "TOWER_CCA"),
+            (crate::daemon::lan::tailscale::find_cli().unwrap_or_else(|| "/nonexistent/tailscale".into()), "HERDER_TOWER_TAILSCALE"),
+        ] {
+            assert!(!same_program(&p, &installed), "{} is the installed tower", p.display());
+            assert!(std::env::var_os(given).is_some() || !p.exists(), "{} would really run", p.display());
+        }
+        for (dir, users) in [(state_dir(), ".local/state/herder-tower"), (data_dir(), ".local/share/herder-tower"), (config_dir(), ".config/herder-tower")] {
+            assert!(!same_program(&dir, &home().join(users)), "{} is the user's", dir.display());
+        }
+    }
+
+    #[test]
+    fn a_link_to_the_installed_tower_is_the_installed_tower() {
+        let dir = std::env::temp_dir().join(format!("herder-tower-same-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (real, link, other) = (dir.join("tower"), dir.join("link"), dir.join("other"));
+        std::fs::write(&real, "").unwrap();
+        std::fs::write(&other, "").unwrap();
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(same_program(&link, &real) && same_program(&real, &real));
+        assert!(!same_program(&other, &real) && !same_program(&dir.join("none"), &real));
     }
 }

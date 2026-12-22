@@ -2144,6 +2144,10 @@ pub fn write_folder(p: &Plan, tower: &str) -> Result<PathBuf> {
 /// plan …` reaches this daemon, not another. With them, Claude Code's switch
 /// to keep its advisor (`config::advisor_kept`), when this process has it.
 pub fn tower_env() -> Vec<(String, String)> {
+    // A test's command lines don't hang on what the test run was started with.
+    if cfg!(test) {
+        return vec![];
+    }
     ["HERDER_TOWER_HOME", "HERDER_TOWER_STATE", "HERDER_TOWER_DATA", "HERDER_TOWER_BIN", crate::config::KEEP_ADVISOR]
         .iter()
         .filter_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()).map(|v| (k.to_string(), v)))

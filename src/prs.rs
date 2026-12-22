@@ -1137,6 +1137,10 @@ pub fn gh_bin() -> PathBuf {
     if let Some(p) = std::env::var_os("HERDER_TOWER_GH") {
         return PathBuf::from(p);
     }
+    // Tests bring their own: none asks GitHub, or merges there.
+    if cfg!(test) {
+        return PathBuf::from("/nonexistent/gh");
+    }
     for p in ["/opt/homebrew/bin/gh", "/usr/local/bin/gh", "/usr/bin/gh"] {
         if Path::new(p).exists() {
             return PathBuf::from(p);

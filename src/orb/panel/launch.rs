@@ -71,7 +71,7 @@
 use std::time::Duration;
 
 use gpui::{AnyElement, AsyncApp, Context, Entity, FontWeight, SharedString, Task, Window, div, prelude::*, px};
-use crate::orb::look::{fill, rgb, rgba};
+use crate::orb::look::{self, fill, rgb, rgba};
 use gpui_kit::component::input::{Textarea, TextareaState};
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use serde_json::Value;
@@ -948,7 +948,7 @@ pub(super) fn field(state: &Entity<TextareaState>) -> AnyElement {
         .px(px(8.0))
         .py(px(7.0))
         .rounded(px(14.0))
-        .bg(g.pill).border_1().border_color(g.pill_edge)
+        .bg(g.pill).map(look::edged)
         .text_color(g.pill_text)
         .child(Textarea::new(state).appearance(false).bordered(false).small().w_full().text_size(px(15.0)).text_color(g.pill_text))
         .into_any_element()

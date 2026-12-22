@@ -72,6 +72,10 @@ const ACCOUNT_HUES: [u32; 8] = [0x6eeaa8, 0xf0a6ff, 0xffb98a, 0xc8f06e, 0xc9b3ff
 
 mod accounts;
 mod behaviors;
+mod card;
+#[cfg(test)]
+mod clicks;
+mod day;
 mod cli;
 mod gallery;
 mod hold;
@@ -90,6 +94,7 @@ pub(crate) use talk::words_at;
 mod typed;
 mod viewer;
 mod window;
+mod worst;
 
 use crate::orb::shots::{self, Shot};
 
@@ -116,6 +121,8 @@ pub struct Acts {
     chain: HashSet<String>,
     /// Where each PR's merge stands (by the PR's key).
     steps: HashMap<String, prchip::Step>,
+    /// When a merge last asked its next question (`prchip::too_soon`).
+    asked: Option<Instant>,
     /// What is open to read whole on a card: a PR's description (by the PR's
     /// key), a question's message or a command (`text:<decision id>`).
     bodies: HashSet<String>,
@@ -130,6 +137,21 @@ impl Acts {
     /// Put on hold here a moment ago: it counts nowhere, before the state says so.
     pub fn held_here(&self, id: &str) -> bool {
         self.held.contains(id)
+    }
+
+    /// `id`'s answer is on its way out. False when one is already.
+    pub fn sends(&mut self, id: &str) -> bool {
+        self.sent.insert(id.to_string())
+    }
+
+    /// It went, didn't go, or was taken back.
+    pub fn sent_over(&mut self, id: &str) {
+        self.sent.remove(id);
+    }
+
+    /// This PR was merged from here.
+    pub fn merged_one(&mut self, key: String) {
+        self.merged.insert(key);
     }
 
     /// `HERDER_TOWER_ORB_MERGE_STEP=<pr key>:override|confirm`: the window
@@ -169,11 +191,20 @@ pub struct Panel {
     full: Option<window::FullUi>,
     /// The open card as last drawn: the one the number keys answer.
     shown_open: Option<String>,
-    /// What that card offers (`home::face`), and since when it shows just
-    /// that: a card that only now took the place of another (or whose
+    /// What that card offers (`card::offer_face`; `home::face` as before),
+    /// and since when it shows just that: a card that only now took the place of another (or whose
     /// answers changed under the eye) isn't answered by a key already on
     /// its way.
     shown_face: Option<(String, Instant)>,
+    /// Where the first screen's sections are (`day`).
+    day: day::DayUi,
+    /// The open card's answers that are in view, by their number key: the
+    /// keys answer no other (`card::marks_view`).
+    in_view: card::InView,
+    /// "As before": the merge question the open card shows (its first
+    /// button), and since when: a yes counts only once it was there a while
+    /// (`prchip::too_soon`).
+    merge_face: Option<(String, Instant)>,
     /// When a number key last answered: the next card is not answered by
     /// the same press held down, or a second one right behind it.
     keyed: Option<Instant>,
@@ -249,6 +280,29 @@ pub struct Panel {
     _poll: Task<()>,
 }
 
+/// The history as a panel uses it: read whole, away from the UI thread.
+struct Read {
+    /// The file's time when it was read.
+    at: Option<SystemTime>,
+    entries: Vec<history::Entry>,
+    jobs: Vec<history::Job>,
+    shots: Vec<Shot>,
+    /// The full window's record.
+    record: Option<Vec<record::Row>>,
+}
+
+impl Read {
+    /// None while the file is as it was (`seen`). `record`: its rows too.
+    fn since(seen: Option<SystemTime>, record: bool) -> Option<Read> {
+        let at = std::fs::metadata(history::path()).and_then(|m| m.modified()).ok();
+        if at.is_some() && at == seen {
+            return None;
+        }
+        let entries = history::load();
+        Some(Read { at, jobs: history::jobs(&entries), shots: shots::load(), record: record.then(record::load), entries })
+    }
+}
+
 impl Panel {
     pub fn new(tower: Entity<Tower>, peek: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         // GPUI Kit's own controls (the text field, its tokens) sit on the white
@@ -256,7 +310,9 @@ impl Panel {
         // which would hide the glass.
         dress(window, cx);
         // The queue is looked at: the tower looks at the PRs that wait for a merge again (one merged on GitHub goes).
-        cx.background_executor().spawn(async { cli::tower(&["decisions", "--json"]) }).detach();
+        if !cfg!(test) {
+            cx.background_executor().spawn(async { cli::tower(&["decisions", "--json"]) }).detach();
+        }
         let text = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 6).submit_on_enter(true).placeholder("Tell the tower…"));
         let subs = vec![
             cx.subscribe_in(&text, window, |this, _, ev: &InputEvent, window, cx| match ev {
@@ -339,8 +395,13 @@ impl Panel {
                     }
                 }
                 tick += 1;
+                // Read away from the UI thread: a full history takes a tenth of a second.
+                let Ok((seen, rows)) = this.update(cx, |this, _| (this.loaded, this.full.is_some())) else { break };
+                let news = cx.background_executor().spawn(async move { Read::since(seen, rows) }).await;
                 let alive = this.update(cx, |this, cx| {
-                    this.reload(cx);
+                    if let Some(news) = news {
+                        this.take_read(news, cx);
+                    }
                     // What the view showing reads by itself (a session's screen, the phones).
                     this.full_tick(cx);
                     // The listening timer and how long decisions have waited tick.
@@ -369,6 +430,9 @@ impl Panel {
             full: None,
             shown_open: None,
             shown_face: None,
+            merge_face: None,
+            day: day::DayUi::default(),
+            in_view: Default::default(),
             keyed: None,
             receipt_tick: None,
             undoing: None,
@@ -611,18 +675,15 @@ impl Panel {
         }
     }
 
-    fn reload(&mut self, cx: &mut Context<Self>) {
-        let modified = std::fs::metadata(history::path()).and_then(|m| m.modified()).ok();
-        if modified.is_some() && modified == self.loaded {
-            return;
-        }
-        self.loaded = modified;
-        self.entries = history::load();
-        self.jobs = history::jobs(&self.entries);
-        self.shots = shots::load();
-        if let Some(full) = self.full.as_mut() {
-            full.record = record::load();
-        }
+    /// What was read of the history, in place of what was here.
+    fn take_read(&mut self, read: Read, cx: &mut Context<Self>) {
+        // (The full window opened while a panel's was read: its record is read with the next look.)
+        self.loaded = read.at.filter(|_| self.full.is_none() || read.record.is_some());
+        let old = (std::mem::replace(&mut self.entries, read.entries), std::mem::replace(&mut self.shots, read.shots));
+        self.jobs = read.jobs;
+        let rows = self.full.as_mut().zip(read.record).map(|(full, rows)| std::mem::replace(&mut full.record, rows));
+        // Tens of thousands of entries take a while to free, too.
+        cx.background_executor().spawn(async move { drop((old, rows)) }).detach();
         cx.notify();
     }
 
@@ -922,6 +983,8 @@ impl Render for Panel {
             let (header, list, foot) = (self.home_header(&all, &missions, cx), self.home_view(&all, &missions, cx), self.home_foot(None, cx));
             v_flex().size_full().child(header).child(list).children(foot).child(self.input(window, cx)).into_any_element()
         };
+        #[cfg(test)]
+        clicks::hang();
         talk::on_copy(div().id("tower-panel"))
             .size_full()
             .rounded(px(RADIUS))
@@ -981,7 +1044,7 @@ impl Panel {
                 .bg(g.pill_hover)
                 .text_sm()
                 .text_color(g.pill_muted)
-                .child(div().size(px(7.0)).rounded_full().bg(g.pill_muted))
+                .child(div().size(px(7.0)).rounded_full().bg(g.listening))
                 .child(format!("{:02}:{:02}", secs / 60, secs % 60))
                 .into_any_element(),
             None => h_flex()
@@ -1001,7 +1064,7 @@ impl Panel {
                         .rounded_full()
                         .bg(if can_send { g.send } else { g.send_off })
                         .text_color(g.on_send)
-                        .when(can_send, |el| el.cursor_pointer().hover(|s| s.opacity(0.85)))
+                        .when(can_send, |el| el.cursor_pointer().hover(look::send_under))
                         .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
                         .child(if self.sending {
                             Spinner::new().small().color(g.on_send).into_any_element()
@@ -1075,7 +1138,7 @@ impl Panel {
         // The floating panel's has its margins; the full window's pane has its own.
         div()
             .when(self.full.is_none(), |el| el.px_4().pb_4().pt_2())
-            .child(div().w_full().rounded(px(26.0)).bg(g.pill).border_1().border_color(g.pill_edge).shadow_lg().text_color(g.pill_text).child(pill))
+            .child(div().w_full().rounded(px(26.0)).bg(g.pill).map(look::edged).shadow_lg().text_color(g.pill_text).child(pill))
             .into_any_element()
     }
 }
@@ -1115,6 +1178,9 @@ fn account_hue(name: &str) -> u32 {
 /// The accounts sessions can run on, the default first (as the accounts mod
 /// lists them, and `tower accounts` has them); none without the mod.
 fn accounts() -> Vec<String> {
+    if cfg!(test) {
+        return vec![];
+    }
     crate::accounts::list().map(|l| l.into_iter().map(|a| a.name).collect()).unwrap_or_default()
 }
 

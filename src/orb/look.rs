@@ -17,7 +17,7 @@
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
-use gpui::{Hsla, Rgba, WindowAppearance};
+use gpui::{Hsla, Rgba, StyleRefinement, Styled, WindowAppearance};
 use serde::{Deserialize, Serialize};
 
 /// What is drawn now.
@@ -80,6 +80,12 @@ struct Kept {
     look: Choice,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The look one test's window has, whatever the others have.
+    pub(crate) static TESTS: std::cell::Cell<Option<Choice>> = const { std::cell::Cell::new(None) };
+}
+
 /// The choice and the Mac's appearance, as `now` needs them at every colour.
 static CHOICE: AtomicU8 = AtomicU8::new(UNREAD);
 static DARK: AtomicU8 = AtomicU8::new(1);
@@ -91,6 +97,10 @@ fn file() -> std::path::PathBuf {
 
 /// What the user chose (`look.json`; read once).
 pub fn choice() -> Choice {
+    #[cfg(test)]
+    if let Some(c) = TESTS.get() {
+        return c;
+    }
     let kept = CHOICE.load(Ordering::Relaxed);
     if let Some(c) = Choice::ALL.get(kept as usize) {
         return *c;
@@ -123,6 +133,11 @@ pub fn now() -> Look {
     choice().look(DARK.load(Ordering::Relaxed) == 1)
 }
 
+/// "As before" is chosen: the layout from before December 2026 too, not only its colours.
+pub fn before() -> bool {
+    choice() == Choice::Before
+}
+
 /// The glass itself, and what is written on it.
 pub struct Glass {
     pub tint: Hsla,
@@ -140,11 +155,15 @@ pub struct Glass {
     pub send: Hsla,
     pub on_send: Hsla,
     pub send_off: Hsla,
+    /// The dot beside the seconds while it listens.
+    pub listening: Hsla,
+    /// The small wheel of what is under way.
+    pub busy: Hsla,
 }
 
 pub fn glass() -> Glass {
     let c = |v: u32| Hsla::from(gpui::rgba(v));
-    let of = |t: [u32; 14]| Glass {
+    let of = |t: [u32; 16]| Glass {
         tint: c(t[0]),
         text: c(t[1]),
         muted: c(t[2]),
@@ -159,6 +178,8 @@ pub fn glass() -> Glass {
         on_send: c(t[11]),
         send_off: c(t[12]),
         pill_edge: c(t[13]),
+        listening: c(t[14]),
+        busy: c(t[15]),
     };
     of(match now() {
         Look::Night => NIGHT,
@@ -167,15 +188,46 @@ pub fn glass() -> Glass {
     })
 }
 
-const NIGHT: [u32; 14] = [
-    0x0e1624ee, 0xf3f6fbff, 0xc0cbdaff, 0xaab7c9ff, 0xd9e6ff17, 0xd9e6ff2b, 0x1d2a3cff, 0xf3f6fbff, 0xaab7c9ff, 0x2a394fff, 0xe6edf8ff, 0x141d2bff, 0x2a394fff, 0xd9e6ff1f,
+const NIGHT: [u32; 16] = [
+    0x0e1624ee, 0xf3f6fbff, 0xc0cbdaff, 0xaab7c9ff, 0xd9e6ff17, 0xd9e6ff2b, 0x1d2a3cff, 0xf3f6fbff, 0xaab7c9ff, 0x2a394fff, 0xe6edf8ff, 0x141d2bff, 0x2a394fff, 0xd9e6ff1f, 0xaab7c9ff, 0xc0cbdaff,
 ];
-const DAY: [u32; 14] = [
-    0xeef2f7f2, 0x141d2bff, 0x3b485bff, 0x4b586bff, 0xffffffd9, 0x1a2a4233, 0xffffffff, 0x141d2bff, 0x5b687bff, 0xe6ebf2ff, 0x1d2330ff, 0xffffffff, 0x8b96a6ff, 0x1a2a4229,
+const DAY: [u32; 16] = [
+    0xeef2f7f2, 0x141d2bff, 0x3b485bff, 0x4b586bff, 0xffffffd9, 0x1a2a4233, 0xffffffff, 0x141d2bff, 0x5b687bff, 0xe6ebf2ff, 0x1d2330ff, 0xffffffff, 0x8b96a6ff, 0x1a2a4229, 0x5b687bff, 0x3b485bff,
 ];
-const BEFORE: [u32; 14] = [
-    0x4a6280a6, 0xffffffff, 0xffffffcc, 0xffffffa3, 0xffffff26, 0xffffff4d, 0xfffffff0, 0x1d2330ff, 0x8a93a3ff, 0xeef1f5ff, 0x1d2330ff, 0xffffffff, 0xd5dae2ff, 0xffffff00,
+const BEFORE: [u32; 16] = [
+    0x4a6280a6, 0xffffffff, 0xffffffcc, 0xffffffa3, 0xffffff26, 0xffffff4d, 0xfffffff0, 0x1d2330ff, 0x8a93a3ff, 0xeef1f5ff, 0x1d2330ff, 0xffffffff, 0xd5dae2ff, 0xffffff00, 0x9aa3b2ff, 0xffffffff,
 ];
+
+/// A field one types in has a hairline around it, so that it is seen on a
+/// light card. "As before" had none, and its fields are as high as they were.
+pub fn edged<E: Styled>(el: E) -> E {
+    edged_in(now(), el)
+}
+
+fn edged_in<E: Styled>(look: Look, el: E) -> E {
+    if look == Look::Before { el } else { el.border_1().border_color(glass().pill_edge) }
+}
+
+/// At most `n` lines, with "…" where the rest is cut off: `line_clamp` alone
+/// cuts in the middle of a word, and nothing says that there is more. ("As
+/// before" cuts as it did.)
+pub fn lines<E: Styled>(n: usize) -> impl FnOnce(E) -> E {
+    move |el| lines_in(now(), n, el)
+}
+
+fn lines_in<E: Styled>(look: Look, n: usize, el: E) -> E {
+    let el = el.line_clamp(n);
+    if look == Look::Before { el } else { el.text_ellipsis() }
+}
+
+/// The button for sending, under the pointer.
+pub fn send_under(s: StyleRefinement) -> StyleRefinement {
+    send_under_in(now(), s)
+}
+
+fn send_under_in(look: Look, s: StyleRefinement) -> StyleRefinement {
+    if look == Look::Before { s.bg(gpui::rgb(0x2f3746)) } else { s.opacity(0.85) }
+}
 
 /// A named colour as text, a line or a mark, in the look showing. (On paper
 /// and in the pictures' own window a colour is `gpui::rgb`'s.)
@@ -202,6 +254,8 @@ fn ink(c: u32, look: Look) -> u32 {
     match look {
         Look::Night => night,
         Look::Day => day,
+        // A tick had the blue of what moves.
+        Look::Before if c == 0x59d9fe => 0x59d9ff,
         Look::Before => c,
     }
 }
@@ -329,6 +383,50 @@ mod tests {
         }
         for c in [0xffffff14, 0xffffff2e, 0x0000002e, 0xff8f8f26] {
             assert_eq!(veil(c, Look::Before), c);
+        }
+    }
+
+    /// What the windows had before December 2026, to the point and the shade.
+    #[test]
+    fn as_before_is_the_look_it_was() {
+        assert_eq!(ink(0x59d9fe, Look::Before), CYAN, "a tick");
+        let edge = |look| edged_in(look, gpui::div()).style().border_widths.top;
+        assert_eq!(edge(Look::Before), None, "a field without an edge isn't two points higher");
+        assert!(edge(Look::Day).is_some() && edge(Look::Night).is_some());
+        let under = send_under_in(Look::Before, StyleRefinement::default());
+        assert_eq!((under.background, under.opacity), (StyleRefinement::default().bg(gpui::rgb(0x2f3746)).background, None));
+        assert_eq!((BEFORE[14], BEFORE[15]), (0x9aa3b2ff, 0xffffffff), "the dot while it listens, the small wheel");
+    }
+
+    #[test]
+    fn text_that_is_cut_off_says_so() {
+        let ends = |look| {
+            let mut el = lines_in(look, 2, gpui::div());
+            assert_eq!(el.text_style().line_clamp, Some(2));
+            el.text_style().text_overflow.clone()
+        };
+        assert_eq!((ends(Look::Night), ends(Look::Day)), (Some(gpui::TextOverflow::Truncate("…".into())), Some(gpui::TextOverflow::Truncate("…".into()))));
+        assert_eq!(ends(Look::Before), None, "as it was");
+        // Nothing in the panels is cut without it.
+        for (f, text) in panels() {
+            for (i, l) in text.lines().enumerate().filter(|(_, l)| l.contains(".line_clamp(")) {
+                assert!(l.contains(").text_ellipsis()"), "{f}:{}: use look::lines", i + 1);
+            }
+        }
+    }
+
+    /// The panels' source: file and text.
+    fn panels() -> Vec<(String, String)> {
+        let orb = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/orb");
+        let files = std::fs::read_dir(orb.join("panel")).unwrap().flatten().map(|f| f.path()).chain([orb.join("panel.rs")]);
+        files.map(|f| (f.display().to_string(), std::fs::read_to_string(&f).unwrap())).collect()
+    }
+
+    /// A field's edge is drawn in one place, which knows that "As before" has none.
+    #[test]
+    fn every_field_has_its_edge_from_here() {
+        for (f, text) in panels() {
+            assert!(!text.contains("pill_edge"), "{f}: use look::edged");
         }
     }
 

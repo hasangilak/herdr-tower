@@ -5,7 +5,7 @@
 //! kept on disk.
 
 use gpui::{AnyElement, Context, FontWeight, ObjectFit, SharedString, StyledImage as _, div, img, prelude::*, px};
-use crate::orb::look::rgba;
+use crate::orb::look::{self, rgba};
 use gpui_kit::component::{h_flex, v_flex};
 
 use super::{Panel, Thumb, ago, badge, glass, viewer};
@@ -79,7 +79,7 @@ impl Panel {
                     .on_click(cx.listener(move |this, _, _, cx| this.open_viewer(all.clone(), i, cx)))
                     .child(thumb)
                     .when(!s.caption.is_empty(), |el| {
-                        el.child(div().text_size(px(13.0)).line_height(px(18.0)).font_weight(FontWeight::SEMIBOLD).line_clamp(2).child(s.caption.clone()))
+                        el.child(div().text_size(px(13.0)).line_height(px(18.0)).font_weight(FontWeight::SEMIBOLD).map(look::lines(2)).child(s.caption.clone()))
                     })
                     .child(
                         h_flex()

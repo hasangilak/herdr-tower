@@ -32,11 +32,23 @@
 //! and never key (`mac::ghost`): for a test window beside the real tower.
 //! `HERDER_TOWER_ORB_LOOK=mac|day|night|before` opens the windows in that look
 //! (`look`), whatever is kept; `HERDER_TOWER_ORB_DRIVE=<file>` uses a test
-//! copy's windows as a person would (`drive`).
+//! copy's windows as a person would (`drive`; a debug build only).
 //! `HERDER_TOWER_ORB_MINIMIZE=1` minimizes the full window once, as its
 //! button does, and brings it back with the orb's click.
 
+#[cfg(debug_assertions)]
 mod drive;
+/// The test driver is no part of a release build: nothing can press a
+/// button of the user's own orb through a file.
+#[cfg(not(debug_assertions))]
+mod drive {
+    pub fn file() -> Option<std::path::PathBuf> {
+        None
+    }
+    pub fn frame_begins() {}
+    pub fn frame_ends() {}
+    pub fn start(_: gpui::Entity<super::Tower>, _: &mut gpui::App) {}
+}
 mod liquid;
 mod look;
 mod mac;
@@ -105,6 +117,8 @@ struct Tower {
     /// What was done to the queue from a window (an answer on its way, a
     /// merge under way), until the state says so too.
     acts: panel::Acts,
+    /// Since when each session waits on its own screen.
+    stopped: model::Stopped,
     /// Follow and mute as the user just set them, until the state agrees.
     marks: std::collections::HashMap<String, model::Marks>,
     /// The spaces the user follows, and those muted (`follow` and `mute` in
@@ -150,6 +164,7 @@ impl Tower {
             prs: Default::default(),
             deck: Default::default(),
             acts: Default::default(),
+            stopped: Default::default(),
             marks: Default::default(),
             follows: vec![],
             mutes: vec![],
@@ -197,6 +212,7 @@ impl Tower {
             model::settle_marks(&mut self.marks, state, &all, &self.follows, &self.mutes);
             self.count = model::count(&all, &model::muted_spaces(&all, state, &self.mutes, &self.marks));
             self.deck.sync(&all, now);
+            self.stopped.sees(state, now);
         } else {
             self.count = 0;
         }
@@ -326,6 +342,44 @@ fn pid_alive(pid: i32) -> bool {
 // ---------------------------------------------------------------------------
 // Running `tower` and `hc`, off the UI thread.
 
+/// An answer given on a card (`model::Deck::leave`): the card goes at once,
+/// the answer after a moment in which it can be taken back. The tower's own
+/// entity keeps it, so it goes though the window it was given in closes; if
+/// the orb itself is stopped in that moment nothing was sent, and the card
+/// is back.
+pub(crate) fn leave(tower: &gpui::Entity<Tower>, id: &str, said: String, rule: Option<model::RuleOffer>, send: model::Send, cx: &mut gpui::App) {
+    tower.update(cx, |t, cx| {
+        if !t.acts.sends(id) {
+            return;
+        }
+        let merge = matches!(send, model::Send::Merge { .. });
+        let one = if let model::Send::MergeOne { key, .. } = &send { Some(key.clone()) } else { None };
+        let n = t.deck.leave(id, said, rule, send, crate::history::now_ms());
+        cx.notify();
+        let id = id.to_string();
+        cx.spawn(async move |tower, cx| {
+            cx.background_executor().timer(Duration::from_millis(model::TAKE_BACK_MS)).await;
+            let Ok(Some(send)) = tower.update(cx, |t, _| t.deck.goes(&id, n)) else { return };
+            let r = cx.background_executor().spawn(async move { send.go() }).await;
+            if merge && r.is_ok() {
+                // The daemon says it merges a moment later: the card stays away until then.
+                cx.background_executor().timer(Duration::from_millis(2500)).await;
+            }
+            let _ = tower.update(cx, |t, cx| {
+                t.acts.sent_over(&id);
+                match (r, one) {
+                    (Err(e), _) => t.deck.failed(&id, format!("{e:#}")),
+                    // Merged: off its card at once, before `prs.json` says so.
+                    (Ok(()), Some(key)) => t.acts.merged_one(key),
+                    (Ok(()), None) => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    });
+}
+
 /// Mutes the tower, or unmutes it.
 fn toggle_mute(cx: &mut App) {
     tower(&["mute", "toggle"], cx);
@@ -359,6 +413,9 @@ fn tower(args: &'static [&'static str], cx: &mut App) {
 /// A macOS notification (the orb has no room for errors).
 fn notify_error(msg: &str) {
     eprintln!("[orb] {msg}");
+    if cfg!(test) {
+        return;
+    }
     let quote = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
     let script = format!("display notification {} with title \"Tower\"", quote(&clip(msg, 200)));
     let _ = Command::new("osascript").args(["-e", &script]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
@@ -774,6 +831,8 @@ impl Orb {
         let Some(win) = self.win else { return };
         self.hover = None;
         self.close_caption(cx);
+        // Opened again: it starts at the first card.
+        self.tower.update(cx, |t, _| t.deck.look_away());
         let orb = win.frame();
         let Some(screen) = mac::screen_at(orb.x + orb.w / 2.0, orb.y + orb.h / 2.0) else { return };
         let (w, h) = (panel::W as f64, panel::H as f64);
@@ -2006,7 +2065,7 @@ pub fn spawn() -> Result<bool> {
     use std::os::unix::process::CommandExt;
     std::fs::create_dir_all(config::state_dir())?;
     let log = std::fs::OpenOptions::new().create(true).append(true).open(config::state_dir().join("orb.log"))?;
-    let mut cmd = Command::new(std::env::current_exe()?);
+    let mut cmd = Command::new(config::this_program()?);
     cmd.arg("orb").stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
     // Its own session: it outlives `tower up` and the terminal that ran it.
     // SAFETY: setsid is async-signal-safe.

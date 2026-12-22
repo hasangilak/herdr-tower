@@ -596,6 +596,9 @@ pub struct Live {
 
 /// Herdr's spaces, from `herdr-app ls` (empty when Herdr isn't open).
 pub fn live() -> Vec<Live> {
+    if cfg!(test) {
+        return vec![];
+    }
     let Ok(out) = std::process::Command::new(config::herdr_app_bin()).arg("ls").stdin(std::process::Stdio::null()).output() else { return vec![] };
     live_from(&serde_json::from_slice(&out.stdout).unwrap_or_default())
 }

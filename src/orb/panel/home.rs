@@ -31,7 +31,7 @@ use gpui::{
     Animation, AnimationExt as _, AnyElement, App, AsyncApp, Context, FontWeight, SharedString, div, prelude::*, pulsating_between,
     px,
 };
-use crate::orb::look::{fill, rgb, rgba};
+use crate::orb::look::{self, fill, rgb, rgba};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, IconName, Sizable as _, h_flex, v_flex};
 use serde_json::{Value, json};
@@ -57,8 +57,15 @@ pub(super) const KEY_GAP_MS: u64 = 500;
 // ---------------------------------------------------------------------------
 // Pieces every card is made of.
 
+/// Whether it speaks: a speaker with its sound, and one crossed out.
+const SPEAKER: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 9.5v5h3.5L11 19V5L6.5 9.5z"/><path d="M15 9a4.2 4.2 0 0 1 0 6"/><path d="M18 6a8.5 8.5 0 0 1 0 12"/></svg>"#;
+const SPEAKER_OFF: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 9.5v5h3.5L11 19V5L6.5 9.5z"/><path d="M15.5 9.5l5 5"/><path d="M20.5 9.5l-5 5"/></svg>"#;
+
 /// A section's heading: `SPACES`, `2 MORE WAITING`.
 pub(super) fn bay_label(text: &str) -> gpui::Div {
+    if !look::before() {
+        return div().px(px(4.0)).text_size(px(13.0)).line_height(px(18.0)).font_weight(FontWeight::SEMIBOLD).text_color(glass().muted).child(text.to_string());
+    }
     div().px(px(4.0)).text_size(px(11.0)).font_weight(FontWeight::SEMIBOLD).text_color(glass().faint).child(text.to_uppercase())
 }
 
@@ -113,7 +120,7 @@ pub(super) fn meta_row(tag: Option<&str>, space: &str, why: &str, rest: String) 
 }
 
 /// A command or a plan on a card, as it is, in the small monospace block.
-fn verbatim(text: String) -> AnyElement {
+pub(super) fn verbatim(text: String) -> AnyElement {
     div().px_2().py_1().rounded(px(8.0)).bg(rgba(0x0000002e)).font_family("Menlo").text_xs().child(text).into_any_element()
 }
 
@@ -212,8 +219,10 @@ pub(super) fn card_title(text: &str) -> AnyElement {
 }
 
 /// A line of how it stands, under a card's title; `bad`: something went wrong.
-/// A question's scores on its card: "Risk medium (it reaches a remote
-/// service) · confidence 0.62 · yours: …" (amber when high).
+/// A question's risk on its card: "Risk medium (it reaches a remote
+/// service)" (amber when high). How sure the tower was, as a number, says
+/// nothing to the user, and why it is theirs is the line above (`reason`)
+/// or the badge.
 pub(super) fn scores_stat(s: &crate::scoring::Scores) -> AnyElement {
     cstat(scores_text(s), s.risk == crate::scoring::Risk::High)
 }
@@ -223,17 +232,11 @@ pub(super) fn scores_text(s: &crate::scoring::Scores) -> String {
     if !s.risk_why.trim().is_empty() {
         out.push_str(&format!(" ({})", s.risk_why.trim()));
     }
-    if s.brain_confidence.is_some() {
-        out.push_str(&format!(" · confidence {:.2}", s.confidence));
-    }
-    if s.decided == "escalate" && !s.decided_why.trim().is_empty() && s.decided_why.trim() != s.risk_why.trim() {
-        out.push_str(&format!(" · yours: {}", s.decided_why.trim()));
-    }
     out
 }
 
 /// The session a blocked card's "Show in Herdr" shows: the one waiting, else its first.
-fn blocked_address(d: &Decision) -> Option<String> {
+pub(super) fn blocked_address(d: &Decision) -> Option<String> {
     d.sessions.iter().find(|s| s.waiting).or(d.sessions.first()).map(|s| s.address.clone())
 }
 
@@ -253,7 +256,7 @@ pub(super) fn cstat_busy(text: impl Into<SharedString>) -> AnyElement {
         .items_center()
         .text_size(px(13.0))
         .text_color(glass().muted)
-        .child(Spinner::new().xsmall().color(glass().muted))
+        .child(Spinner::new().xsmall().color(glass().busy))
         .child(div().min_w_0().child(text.into()))
         .into_any_element()
 }
@@ -274,8 +277,10 @@ pub(super) fn kbd(n: usize) -> gpui::Div {
 
 /// A card's button: amber when it is the main one, with its number key.
 pub(super) fn mbtn(id: impl Into<SharedString>, label: &str, primary: bool, key: Option<usize>) -> gpui::Stateful<gpui::Div> {
+    let id = id.into();
     h_flex()
-        .id(id.into())
+        .id(id.clone())
+        .debug_selector(|| id.to_string())
         .flex_none()
         .max_w_full()
         .gap(px(8.0))
@@ -344,6 +349,9 @@ pub(super) fn sign(chip: Chip, size: f32, key: impl Into<SharedString>) -> AnyEl
     match chip {
         Chip::Yours(n) => mark.bg(fill(AMBER)).text_color(rgb(NAVY)).child(n.to_string()).into_any_element(),
         Chip::Muted(n) => mark.border_1().border_color(rgb(AMBER)).text_color(rgb(AMBER)).child(n.to_string()).into_any_element(),
+        Chip::Stands => mark.child(div().size(px(9.0)).rounded_full().bg(rgb(AMBER))).into_any_element(),
+        // Still: a pulse redraws the whole window sixty times a second for as long as it is open.
+        Chip::Working if !look::before() => mark.child(div().size(px(9.0)).rounded_full().bg(rgb(CYAN))).into_any_element(),
         Chip::Working => mark
             .child(div().size(px(9.0)).rounded_full().bg(rgb(CYAN)).with_animation(
                 key.into(),
@@ -370,6 +378,12 @@ pub(super) fn tg(id: impl Into<SharedString>, text: &str, on: bool) -> gpui::Sta
         .when(on, |el| el.bg(fill(PALE)).border_color(fill(PALE)).text_color(rgb(NAVY)))
         .when(!on, |el| el.border_color(rgba(LINE)).text_color(glass().muted).hover(|s| s.bg(rgba(SOFT))))
         .child(text.to_string())
+}
+
+/// Whether the panel names a space under what goes on: one that rests, or a
+/// muted one with a card (its card is in no queue). The others have a row or a card.
+fn chip_shows(chip: Chip) -> bool {
+    matches!(chip, Chip::Done | Chip::Muted(_))
 }
 
 /// What a card offers, in one string: which decision it is, whose question
@@ -565,7 +579,9 @@ impl Panel {
                 d.title = model::merge_title(d.prs.len());
             }
             let sending = acts.sent.contains(&d.id) || d.question_id.as_ref().is_some_and(|q| acts.sent.contains(q));
-            if d.state == Stage::Open && sending {
+            // One the tower merges right now asks nothing either.
+            let merging = !look::before() && d.kind == Kind::Merge && super::prchip::Run::of(state, &d.id).is_some_and(|r| !r.over);
+            if d.state == Stage::Open && (sending || merging) {
                 d.state = Stage::Answering;
             }
             true
@@ -583,6 +599,11 @@ impl Panel {
         let state = t.state.as_ref().filter(|_| t.alive).unwrap_or(&Value::Null);
         let mut m = model::missions(state, &t.spaces, &self.live, &known, all);
         m.mark(&t.follows, &model::muted_spaces(all, state, &t.mutes, &t.marks), &t.marks);
+        if !look::before() {
+            let mut answering = super::questions::answered_by_tower(state);
+            answering.extend(t.stopped.just(history::now_ms()));
+            m.stand(all, &model::held(state), &answering, &model::asked(state));
+        }
         m
     }
 
@@ -630,6 +651,12 @@ impl Panel {
         }
         // Words with files are for this once; plain words can be a rule.
         let answer = if kept.is_empty() { text.trim().to_string() } else { String::new() };
+        if !look::before() {
+            let rule = self.decisions(cx).iter().find(|d| d.id == id).and_then(|d| model::rule_offer(d, &answer));
+            let body = json!({ "other": history::compose(&text, &kept), "by": "mac" });
+            self.leave(id, format!("“{said}”"), rule, model::Send::Answer { target: id.to_string(), body }, cx);
+            return;
+        }
         self.answer_decision(id, json!({ "other": history::compose(&text, &kept) }), &format!("“{said}”"), &answer, cx);
     }
 
@@ -702,6 +729,14 @@ impl Panel {
         let Some(id) = self.shown_open.clone() else { return false };
         let all = self.decisions(cx);
         let Some(d) = all.iter().find(|d| d.id == id && d.yours()) else { return false };
+        if !look::before() {
+            let Some(a) = self.card_answers(d, cx).into_iter().nth(n) else { return false };
+            // Out of view, or not what is drawn any more: nobody read it there. The key does nothing.
+            if self.in_view.borrow().contains(&n) && self.as_drawn(&id, cx) {
+                self.do_press(d, a.press, cx);
+            }
+            return true;
+        }
         if d.kind == Kind::Merge && !d.prs.is_empty() {
             let Some((_, _, act)) = self.merge_acts(d, cx).into_iter().nth(n) else { return false };
             self.merge_act(d, act, cx);
@@ -824,7 +859,7 @@ impl Panel {
     /// "Make it a rule" on a receipt: asks the tower of that space, as a
     /// typed request would, to make the answer a standing rule. The tower's
     /// own behavior flow does the rest (it shows what changed, and can be undone).
-    fn make_rule(&mut self, id: &str, offer: model::RuleOffer, cx: &mut Context<Self>) {
+    pub(super) fn make_rule(&mut self, id: &str, offer: model::RuleOffer, cx: &mut Context<Self>) {
         let now = history::now_ms();
         self.tower.update(cx, |t, cx| {
             t.deck.rule_asked(id, now);
@@ -877,7 +912,7 @@ impl Panel {
     }
 
     /// While a receipt shows: draw again soon, so it goes on time.
-    fn tick_receipts(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn tick_receipts(&mut self, cx: &mut Context<Self>) {
         if self.receipt_tick.is_some() {
             return;
         }
@@ -917,6 +952,9 @@ impl Panel {
 
     /// "Tower", Mute and Full window, and the status line.
     pub(super) fn home_header(&mut self, all: &[Decision], missions: &Missions, cx: &mut Context<Self>) -> AnyElement {
+        if !look::before() {
+            return self.home_head(all, missions, cx);
+        }
         let g = glass();
         let status = self.status_el(all, missions, cx);
         let t = self.tower.read(cx);
@@ -952,6 +990,94 @@ impl Panel {
             .into_any_element()
     }
 
+    /// The floating panel's head in two lines that never change their height:
+    /// how many need you, Mute and the full window; under it what was just
+    /// answered (with Undo), or what else goes on.
+    fn home_head(&mut self, all: &[Decision], missions: &Missions, cx: &mut Context<Self>) -> AnyElement {
+        let g = glass();
+        let t = self.tower.read(cx);
+        let (alive, muted, open) = (t.alive, t.muted(), t.full.is_some() && !t.full_hidden);
+        let (title, line) = self.head_words(all, missions, cx);
+        let round = |id: &'static str, icon: Icon, on: bool, tip: &'static str| {
+            div()
+                .id(id)
+                .size(px(30.0))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .cursor_pointer()
+                .text_color(if on { g.text } else { g.muted })
+                .when(on, |el| el.bg(rgba(CARD)))
+                .hover(|s| s.bg(rgba(SOFT)).text_color(glass().text))
+                .child(icon.small())
+                .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx))
+        };
+        v_flex()
+            .px(px(20.0))
+            .pt(px(14.0))
+            .pb(px(8.0))
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap(px(2.0))
+                    .child(title.flex_1())
+                    // The tower-wide mute (`tower mute`): nothing is said, on the Mac or a phone.
+                    .when(alive, |el| {
+                        let (icon, tip) = if muted { (Icon::default().data(SPEAKER_OFF), "Muted: it says nothing. Click to let it speak") } else { (Icon::default().data(SPEAKER), "Mute: it says nothing, here or on the phone") };
+                        el.child(round("mute", icon, muted, tip).on_click(cx.listener(|_, _, _, cx| crate::orb::toggle_mute(cx))))
+                    })
+                    .child(round("full-window", Icon::new(IconName::Maximize), open, "Full window").on_click(cx.listener(|this, _, window, cx| {
+                        let beside = crate::orb::mac::Win::of(window).map(|w| w.frame());
+                        crate::orb::toggle_full(&this.tower.clone(), beside, cx);
+                    }))),
+            )
+            .child(line)
+            .children(self.phone_hint(cx))
+            .into_any_element()
+    }
+
+    /// The first screen's two lines, the panel's and All spaces': how many
+    /// need you; under it what was just answered (with Undo), or what else
+    /// goes on. They never change their height.
+    pub(super) fn head_words(&mut self, all: &[Decision], missions: &Missions, cx: &mut Context<Self>) -> (gpui::Div, AnyElement) {
+        let phase = {
+            let t = self.tower.read(cx);
+            if t.starting.is_some() { "starting".to_string() } else { t.phase().to_string() }
+        };
+        let (n, _) = model::status_line(model::yours(&model::main_queue(all, &missions.muted())), 0);
+        let (title, amber) = match (phase.as_str(), n) {
+            ("off", _) => ("The tower is off".to_string(), false),
+            ("starting", _) => ("Starting…".into(), false),
+            ("listening" | "armed", _) => ("Listening…".into(), false),
+            (_, Some(n)) => (n, true),
+            (_, None) => ("Nothing needs you".into(), false),
+        };
+        let line = match self.answered_line(cx) {
+            Some(line) => line,
+            None if phase == "off" => div().truncate().child("Your sessions keep running").into_any_element(),
+            None => self.glance(missions, cx),
+        };
+        (
+            div().text_size(px(20.0)).line_height(px(28.0)).font_weight(FontWeight::SEMIBOLD).when(amber, |el| el.text_color(rgb(AMBER))).child(title),
+            div().h(px(22.0)).text_size(px(13.0)).line_height(px(20.0)).text_color(glass().muted).child(line).into_any_element(),
+        )
+    }
+
+    /// The label over a queue; in its place, while it shows, what was just answered.
+    pub(super) fn queue_label(&mut self, label: &str, cx: &mut Context<Self>) -> AnyElement {
+        if look::before() {
+            return bay_label(label).into_any_element();
+        }
+        let line = self.answered_line(cx);
+        div().h(px(22.0)).px(px(4.0)).child(match line {
+            Some(line) => line,
+            None => div().text_size(px(13.0)).line_height(px(20.0)).text_color(glass().muted).child(label.to_string()).into_any_element(),
+        })
+        .into_any_element()
+    }
+
     /// A queue as its cards: what was just answered (for a moment), the
     /// answers on their way into a session, the open card (tagged `Next` or
     /// `Picked` when `tagged`), and the rest as rows under `rest_label`.
@@ -965,6 +1091,9 @@ impl Panel {
         empty: &str,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
+        if !look::before() {
+            return self.cards(queue, !tagged, empty, cx);
+        }
         let g = glass();
         let now = history::now_ms();
         let (focus, receipts): (Option<String>, Vec<model::Receipt>) = {
@@ -977,6 +1106,11 @@ impl Panel {
         let now_face = open.as_ref().map(face);
         if self.shown_face.as_ref().map(|(f, _)| f) != now_face.as_ref() {
             self.shown_face = now_face.map(|f| (f, std::time::Instant::now()));
+        }
+        // The same for what a merge card asks: another card, another step or another set of PRs is a new question.
+        let asks = open.as_ref().filter(|d| d.kind == Kind::Merge && !d.prs.is_empty()).and_then(|d| Some(format!("{}|{:?}", d.id, self.merge_acts(d, cx).first()?.2)));
+        if self.merge_face.as_ref().map(|(f, _)| f) != asks.as_ref() {
+            self.merge_face = asks.map(|f| (f, std::time::Instant::now()));
         }
         let mut items: Vec<AnyElement> = vec![];
         if !receipts.is_empty() {
@@ -1067,6 +1201,7 @@ impl Panel {
                 items.push(
                     v_flex()
                         .id(SharedString::from(format!("queue-{id}")))
+                        .debug_selector(|| format!("queue-{id}"))
                         .w_full()
                         .gap(px(2.0))
                         .px(px(14.0))
@@ -1077,7 +1212,7 @@ impl Panel {
                         .border_color(rgba(LINE))
                         .cursor_pointer()
                         .hover(|s| s.bg(rgba(CARD)))
-                        .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).line_clamp(2).child(r.title.clone()))
+                        .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).map(look::lines(2)).child(r.title.clone()))
                         .child(div().text_size(px(13.0)).text_color(g.muted).child(sub.join(" · ")))
                         .on_click(cx.listener(move |this, _, _, cx| this.pick(&id, cx)))
                         .into_any_element(),
@@ -1118,8 +1253,28 @@ impl Panel {
         let queue = model::main_queue(all, &missions.muted());
         let items = match self.off_items(cx) {
             Some(off) => off,
-            None => self.queue_items(&queue, true, &|n| format!("{n} more waiting"), "Nothing needs you.", cx),
+            None => self.queue_items(&queue, true, &|n| format!("{n} more waiting"), if look::before() { "Nothing needs you." } else { "" }, cx),
         };
+        if !look::before() {
+            // What needs you, what is moving, what got finished, and the spaces that rest.
+            let alive = self.tower.read(cx).alive;
+            let mut parts: Vec<AnyElement> = vec![];
+            if !items.is_empty() {
+                parts.push(v_flex().w_full().gap(px(10.0)).children(items).into_any_element());
+            }
+            parts.extend(self.standing_bay(missions, cx).filter(|_| alive));
+            parts.extend(self.moving_bay(missions, cx).filter(|_| alive));
+            parts.extend(self.finished_bay(cx));
+            parts.extend(self.space_chips(missions, cx));
+            return div()
+                .id("home")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .track_scroll(&self.day.scroll)
+                .child(v_flex().w_full().px(px(16.0)).pb(px(8.0)).gap(px(18.0)).children(parts))
+                .into_any_element();
+        }
         let spaces = self.space_chips(missions, cx);
         div()
             .id("home")
@@ -1134,11 +1289,19 @@ impl Panel {
     /// the full window.
     fn space_chips(&mut self, missions: &Missions, cx: &mut Context<Self>) -> Option<AnyElement> {
         let g = glass();
-        if missions.open.is_empty() && missions.quiet.is_empty() {
+        // Those at work have their own rows (`moving_bay`), and what needs you is the queue;
+        // but a muted space's cards aren't in it: such a space is named here, first.
+        let chips: Vec<(&model::Mission, Chip)> = missions.chips().into_iter().filter(|(_, c)| look::before() || chip_shows(*c)).collect();
+        if (chips.is_empty() || missions.open.is_empty()) && missions.quiet.is_empty() {
             return None;
         }
+        let label = match () {
+            _ if look::before() => "Spaces",
+            _ if chips.iter().any(|(_, c)| matches!(c, Chip::Muted(_))) => "Muted with a card for you, and resting",
+            _ => "Resting",
+        };
         let mut row = h_flex().flex_wrap().gap(px(6.0)).items_center();
-        for (i, (m, chip)) in missions.chips().into_iter().enumerate() {
+        for (i, (m, chip)) in chips.into_iter().enumerate() {
             let name = m.name.clone();
             row = row.child(
                 h_flex()
@@ -1176,7 +1339,7 @@ impl Panel {
                     })),
             );
         }
-        Some(v_flex().gap(px(10.0)).child(bay_label("Spaces")).child(row).into_any_element())
+        Some(v_flex().gap(px(10.0)).child(bay_label(label)).child(row).into_any_element())
     }
 
     /// Above the input: the reply of the tower that was last asked (the
@@ -1215,7 +1378,7 @@ impl Panel {
                         h_flex()
                             .gap_2()
                             .items_start()
-                            .child(div().flex_1().min_w_0().text_size(px(12.0)).text_color(g.faint).line_clamp(2).child(to))
+                            .child(div().flex_1().min_w_0().text_size(px(12.0)).text_color(g.faint).map(look::lines(2)).child(to))
                             .child(dismiss_mark("reply-close").on_click(cx.listener(move |this, _, _, cx| {
                                 this.tower.update(cx, |t, cx| {
                                     t.deck.reply_closed = at;
@@ -1228,8 +1391,8 @@ impl Panel {
                     .children(r.reply.filter(|_| !undone).map(|text| {
                         div()
                             .id("reply-text")
-                            .when(!has_act, |el| el.text_sm().line_height(px(20.0)).line_clamp(6))
-                            .when(has_act, |el| el.text_size(px(12.5)).line_height(px(18.0)).line_clamp(3).text_color(g.muted))
+                            .when(!has_act, |el| el.text_sm().line_height(px(20.0)).map(look::lines(6)))
+                            .when(has_act, |el| el.text_size(px(12.5)).line_height(px(18.0)).map(look::lines(3)).text_color(g.muted))
                             .cursor_pointer()
                             .child(text)
                             .on_click(cx.listener(|this, _, window, cx| this.show_full(Scope::Record, window, cx)))
@@ -1405,7 +1568,7 @@ impl Panel {
                     .px(px(12.0))
                     .py(px(9.0))
                     .rounded(px(12.0))
-                    .bg(g.pill).border_1().border_color(g.pill_edge)
+                    .bg(g.pill).map(look::edged)
                     .cursor_pointer()
                     .text_size(px(13.0))
                     .text_color(if kept.is_some() { g.pill_text } else { g.pill_muted })
@@ -1424,7 +1587,7 @@ impl Panel {
                 v_flex()
                     .gap(px(8.0))
                     .child(
-                        div().px_2().py_1().rounded(px(12.0)).bg(g.pill).border_1().border_color(g.pill_edge).text_color(g.pill_text).child(
+                        div().px_2().py_1().rounded(px(12.0)).bg(g.pill).map(look::edged).text_color(g.pill_text).child(
                             gpui_kit::component::input::Textarea::new(&field).appearance(false).bordered(false).small().w_full().text_size(px(14.0)).text_color(g.pill_text),
                         ),
                     )
@@ -1605,6 +1768,21 @@ pub(super) fn empty_box(text: &str) -> AnyElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cards_risk_is_words_without_the_confidence_or_the_reason_again() {
+        let scores = crate::scoring::Scores {
+            risk: crate::scoring::Risk::Medium,
+            risk_why: "it reaches a remote service".into(),
+            confidence: 0.5,
+            brain_confidence: Some(0.5),
+            decided: "escalate".into(),
+            decided_why: "medium risk, and the tower isn't sure enough".into(),
+            ..Default::default()
+        };
+        assert_eq!(scores_text(&scores), "Risk medium (it reaches a remote service)");
+        assert_eq!(scores_text(&crate::scoring::Scores { risk_why: String::new(), ..scores }), "Risk medium");
+    }
     use crate::orb::model::SessionRef;
 
     #[test]
@@ -1814,6 +1992,16 @@ mod tests {
         assert_eq!(whereabouts(&d), "t3");
         d.sessions.clear();
         assert_eq!(whereabouts(&d), "");
+    }
+
+    /// Its card is in no queue: without its chip the panel would say that
+    /// nothing needs the user, and not name it anywhere.
+    #[test]
+    fn a_muted_space_with_a_card_is_named_in_the_panel() {
+        let m = |name: &str, needs, mute, at_work| model::Mission { name: name.into(), needs, mute, at_work, ..Default::default() };
+        let all = Missions { open: vec![m("rests", 0, false, false), m("works", 0, false, true), m("asks", 1, false, false), m("muted", 1, true, false)], ..Default::default() };
+        let shown: Vec<&str> = all.chips().into_iter().filter(|(_, c)| chip_shows(*c)).map(|(m, _)| m.name.as_str()).collect();
+        assert_eq!(shown, ["muted", "rests"]);
     }
 }
 

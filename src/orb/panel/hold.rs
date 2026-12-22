@@ -9,7 +9,7 @@
 //! says so (`HoldUi::pending`).
 
 use gpui::{AnyElement, App, Context, Entity, FontWeight, SharedString, Window, div, prelude::*, px};
-use crate::orb::look::{rgb, rgba};
+use crate::orb::look::{self, rgb, rgba};
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::{Sizable as _, v_flex};
 
@@ -182,7 +182,7 @@ impl Panel {
                         .px_2()
                         .py_1()
                         .rounded(px(12.0))
-                        .bg(g.pill).border_1().border_color(g.pill_edge)
+                        .bg(g.pill).map(look::edged)
                         .text_color(g.pill_text)
                         .child(Textarea::new(&field).appearance(false).bordered(false).small().w_full().text_size(px(14.0)).text_color(g.pill_text)),
                 )
