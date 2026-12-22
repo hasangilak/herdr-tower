@@ -814,6 +814,8 @@ mod tests {
                 s.missions.entry(plan.space.clone()).or_insert_with(|| Mission::born(now));
             });
             self.publish();
+            // Long enough that the stream says it before the launch is over: either may come first.
+            std::thread::sleep(Duration::from_millis(400));
             Ok(crate::launch::receipt(plan, &started, Some("a1"), false))
         }
         fn tell(&self, level: Option<&str>, voice: Option<&str>) -> Result<Value> {
@@ -1026,18 +1028,23 @@ mod tests {
     impl Events {
         /// The next event called `name` (others before it are passed over): its data.
         fn next(&mut self, name: &str) -> Value {
+            self.next_of(&[name]).1
+        }
+
+        /// The next event called one of `names`, for those that come in either order.
+        fn next_of(&mut self, names: &[&str]) -> (String, Value) {
             loop {
                 while let Some(end) = self.buf.windows(2).position(|w| w == b"\n\n") {
                     let block: Vec<u8> = self.buf.drain(..end + 2).collect();
                     let block = String::from_utf8_lossy(&block).into_owned();
                     let line = |k: &str| block.lines().find_map(|l| l.strip_prefix(k).map(String::from));
-                    if line("event: ").as_deref() == Some(name) {
-                        return serde_json::from_str(&line("data: ").unwrap_or_default()).unwrap_or(Value::Null);
+                    if let Some(name) = line("event: ").filter(|n| names.contains(&n.as_str())) {
+                        return (name, serde_json::from_str(&line("data: ").unwrap_or_default()).unwrap_or(Value::Null));
                     }
                 }
                 let mut b = [0u8; 8192];
-                let n = self.s.read(&mut b).unwrap_or_else(|e| panic!("no {name:?} event came: {e}"));
-                assert!(n > 0, "the stream ended before a {name:?} event");
+                let n = self.s.read(&mut b).unwrap_or_else(|e| panic!("no {names:?} event came: {e}"));
+                assert!(n > 0, "the stream ended before a {names:?} event");
                 self.buf.extend_from_slice(&b[..n]);
             }
         }
@@ -1396,22 +1403,22 @@ mod tests {
         let d = &r.tower.decisions;
         let id = d
             .raise(Raise {
-                detail: String::new(),
+                detail: "The settings page has nine groups.".into(),
                 space: Some("Shop".into()),
                 who: who("tw-q-a"),
                 why: "design".into(),
                 text: "Tabs or a sidebar?".into(),
-                options,
+                options: options.clone(),
             })
             .0
             .id;
         d.raise(Raise {
-            detail: String::new(),
+            detail: "The settings page has nine groups.".into(),
             space: Some("Shop".into()),
             who: who("tw-q-b"),
             why: "design".into(),
             text: "tabs or a sidebar".into(),
-            options: vec![],
+            options,
         });
         let (st, v) = r.post(&format!("/v1/decisions/{id}/answer"), r#"{"choice":0}"#);
         assert_eq!((st, v["state"].as_str(), v["sent"].as_array().map(Vec::len)), (200, Some("answered"), Some(2)), "{v}");
@@ -1471,26 +1478,25 @@ mod tests {
         assert_eq!(missions["spaces"].as_array().map(Vec::len), Some(SPACES.len()));
 
         // A new decision: an id the phone has not seen.
-        let ship = r.raise("B2C support", "Ship it on Friday?", &["Yes", "No"]);
+        let columns = |who: Option<crate::decisions::Who>, text: &str| Raise {
+            detail: "The two new columns.".into(),
+            space: Some("B2C support".into()),
+            who,
+            why: "deploy".into(),
+            text: text.into(),
+            options: ["Yes", "No"].map(|l| crate::decisions::Opt { label: l.into(), ..Default::default() }).into(),
+        };
+        let ship = r.tower.decisions.raise(columns(None, "Ship it on Friday?")).0.id;
         let e = ev.next("decisions");
         assert_eq!(e["count"], 2);
         let new: Vec<String> = ids(&e).into_iter().filter(|id| !ids(&first).contains(id)).collect();
         assert_eq!(new, [ship.clone()], "the one to notify for");
         let was = e["decisions"].as_array().unwrap().iter().find(|d| d["id"] == ship.as_str()).unwrap().clone();
         assert_eq!((was["count"].as_u64(), was["state"].as_str(), was["muted"].as_bool()), (Some(1), Some("open"), Some(false)));
-        // The same thing again (another session, the same line): the same id; `count` and `last_ms` move.
+        // The same thing again (another session, word for word): the same id; `count` and `last_ms` move.
         std::thread::sleep(Duration::from_millis(5));
         let d = &r.tower.decisions;
-        let again = d
-            .raise(Raise {
-                detail: String::new(),
-                space: Some("B2C support".into()),
-                who: Some(crate::decisions::Who::new("tw-q-c", "api")),
-                why: "deploy".into(),
-                text: "ship it on friday".into(),
-                options: vec![],
-            })
-            .0;
+        let again = d.raise(columns(Some(crate::decisions::Who::new("tw-q-c", "api")), "ship it on friday")).0;
         assert_eq!((again.id.as_str(), again.fresh), (ship.as_str(), false));
         let e2 = ev.next("decisions");
         assert_eq!(ids(&e2).iter().filter(|id| !ids(&e).contains(id)).count(), 0, "no new id: nothing to notify for");
@@ -1766,10 +1772,14 @@ mod tests {
             "{step}"
         );
         r.go.send(()).unwrap();
+        let is_mission = |m: &Value| m["spaces"].as_array().unwrap().iter().any(|s| s["name"] == "Login fix");
+        let mut mission = false;
         let end = loop {
-            let e = ev.next("action");
-            if e["state"] != "running" {
-                break e;
+            let (name, e) = ev.next_of(&["action", "missions"]);
+            match name.as_str() {
+                "missions" => mission |= is_mission(&e),
+                _ if e["state"] != "running" => break e,
+                _ => {}
             }
         };
         assert_eq!(
@@ -1783,7 +1793,7 @@ mod tests {
             "{end}"
         );
         assert_eq!(r.finished(&id), end, "the same by its id");
-        assert!(ev.next("missions")["spaces"].as_array().unwrap().iter().any(|s| s["name"] == "Login fix"), "and the space is a mission");
+        assert!(mission || is_mission(&ev.next("missions")), "and the space is a mission");
         // No session opens: the launch failed, and its receipt says why for each.
         r.tower.fails.store(true, Ordering::SeqCst);
         let (_, v) = r.post("/v1/launch", r#"{"goal":"Ship checkout v2"}"#);

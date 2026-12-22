@@ -1224,6 +1224,22 @@ mod tests {
     }
 
     #[test]
+    fn a_shared_card_says_for_each_session_what_it_asks() {
+        use crate::orb::model::SessionRef;
+        use crate::orb::panel::card::each_asks;
+        let on = |name: &str, asks: &str| SessionRef { asks: asks.into(), ..SessionRef::new(name, name) };
+        let mut d = Decision { sessions: vec![on("web", "PR #12 is green. Shall I merge it?")], ..Default::default() };
+        assert!(each_asks(&d).is_empty(), "one session: the card is its question");
+        d.sessions.extend([on("api", "PR #12 is green. Shall I merge it?"), on("docs", "PR #12 is green. Shall I merge it?")]);
+        assert_eq!(each_asks(&d), ["web, api and docs each ask, and each gets your answer: PR #12 is green. Shall I merge it?"]);
+        d.sessions[2].asks = "PR #14 is green. Shall I merge it?".into();
+        assert_eq!(each_asks(&d), ["web and api each ask, and each gets your answer: PR #12 is green. Shall I merge it?", "docs asks: PR #14 is green. Shall I merge it?"]);
+        // An older tower's card doesn't say.
+        d.sessions.iter_mut().for_each(|s| s.asks.clear());
+        assert!(each_asks(&d).is_empty());
+    }
+
+    #[test]
     fn a_card_names_every_session_that_asks_the_same() {
         use crate::orb::model::SessionRef;
         let set = QuestionSet { id: "q1".into(), session: "t1".into(), name: "eyzflow".into(), ..Default::default() };

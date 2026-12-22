@@ -455,12 +455,22 @@ pub(super) fn pr_facts(l: &Line) -> (Vec<(Tone, String)>, Vec<(Tone, String)>) {
     (good, mind)
 }
 
-/// Who gets the answer, when more than one session waits for it: each with what it asks.
+/// Who gets the answer, when more than one session waits for it, and what each
+/// asks: those with the same words in one line.
 pub(super) fn each_asks(d: &Decision) -> Vec<String> {
-    if d.sessions.len() < 2 {
-        return vec![];
+    let mut said: Vec<(&str, Vec<&str>)> = vec![];
+    for s in d.sessions.iter().filter(|s| d.sessions.len() > 1 && !s.asks.is_empty()) {
+        match said.iter_mut().find(|(asks, _)| *asks == s.asks) {
+            Some((_, who)) => who.push(s.label()),
+            None => said.push((&s.asks, vec![s.label()])),
+        }
     }
-    d.sessions.iter().filter(|s| !s.asks.is_empty()).map(|s| format!("{} asks: {}", s.label(), s.asks)).collect()
+    let line = |(asks, who): (&str, Vec<&str>)| match who.as_slice() {
+        [one] => format!("{one} asks: {asks}"),
+        [first @ .., last] => format!("{} and {last} each ask, and each gets your answer: {asks}", first.join(", ")),
+        [] => String::new(),
+    };
+    said.into_iter().map(line).collect()
 }
 
 /// A row of the queue behind the open card: what it is, in the words the card would use.
