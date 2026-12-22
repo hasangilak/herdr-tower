@@ -532,6 +532,15 @@ pub fn spoken_error(msg: &str) -> String {
     }
 }
 
+/// `hc run …` for the daemon. Herdr starts it in an environment of its own,
+/// so Claude Code's switch to keep its advisor goes on its line
+/// (`keep_advisor`): the daemon opens sessions too, and reads it there.
+fn voice_argv(tower: &str, home: &str, keep_advisor: bool) -> Vec<String> {
+    let mut a: Vec<String> = ["run", "--bg", "--json", "--name", VOICE_NAME, "--no-notify", "--no-parent", "--cwd", home, "--"].map(String::from).to_vec();
+    a.extend(crate::accounts::with_env(crate::accounts::session_env(false, keep_advisor), vec![tower.into(), "daemon".into()]));
+    a
+}
+
 /// Starts the voice daemon in a Herdr terminal (so it lives on after this
 /// command, and macOS asks once for the microphone on Herdr Core's behalf).
 pub fn launch_voice() -> Result<()> {
@@ -544,10 +553,9 @@ pub fn launch_voice() -> Result<()> {
     // One that ended keeps the name until it is removed: after a restart of
     // the Mac, the last run's voice (ended by the restart) still has it.
     let _ = hc::run(&["rm", VOICE_NAME]);
-    let tower = config::tower_bin().display().to_string();
     let home = config::home().display().to_string();
-    let out =
-        hc::run(&["run", "--bg", "--json", "--name", VOICE_NAME, "--no-notify", "--no-parent", "--cwd", &home, "--", &tower, "daemon"])?;
+    let args = voice_argv(&config::tower_bin().display().to_string(), &home, config::advisor_kept());
+    let out = hc::run(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
     if out.code != 0 {
         bail!("starting the voice: {}{}", out.stderr.trim(), out.stdout.trim());
     }
@@ -598,6 +606,17 @@ mod tests {
         assert_eq!(crate::accounts::program_of(&["env", "BROWSER=/m/cca-open", "claude", "-n", "tower"]), "claude", "still known as claude");
         assert_eq!(super::with_browser(s(&["claude"]), None), s(&["claude"]), "a mod without cca-open");
         assert_eq!(super::with_browser(s(&["/bin/cca", "orca"]), Some(opener)), s(&["/bin/cca", "orca"]), "cca sets it itself");
+    }
+
+    /// The daemon opens sessions too (reviewers, planners, those of a space):
+    /// without the switch on its line they lost the advisor `tower start` kept.
+    #[test]
+    fn the_daemon_starts_with_the_switch_that_keeps_the_advisor() {
+        let line = |keep: bool| super::voice_argv("/b/tower", "/h", keep);
+        let of = |a: &[String]| a[a.iter().position(|x| x == "--").unwrap() + 1..].join(" ");
+        assert_eq!(of(&line(true)), "env CLAUDE_CODE_ENABLE_DEPRECATED_ADVISOR=1 /b/tower daemon");
+        assert_eq!(of(&line(false)), "/b/tower daemon", "else its line is as it was");
+        assert_eq!(line(true)[..10].join(" "), format!("run --bg --json --name {} --no-notify --no-parent --cwd /h --", super::VOICE_NAME));
     }
 
     use super::{trust_answer, trust_keys, trust_reply};

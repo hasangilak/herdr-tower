@@ -538,7 +538,7 @@ pub fn stuck_decision(r: &Review) -> (String, String, Vec<crate::decisions::Opt>
         detail += &format!(" The owner said: {}", r.fixed);
     }
     let about = format!("About the review of PR #{} ({})", r.number, r.repo);
-    let opt = |label: &str, why: &str, text: String| crate::decisions::Opt { label: label.into(), why: why.into(), pick: false, answers: Value::Null, text };
+    let opt = |label: &str, why: &str, text: String| crate::decisions::Opt { label: label.into(), why: why.into(), text, ..Default::default() };
     let options = vec![
         opt(
             "Side with the owner",
