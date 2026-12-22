@@ -773,6 +773,87 @@ mod tests {
         assert_eq!(d.view(false)["prs"][0]["impact"]["dependents"][0]["repo"], "shop-api");
     }
 
+    /// A break is reported (`tower impact`) while the tower searches who
+    /// depends on the PR, right before it merges it itself: the report
+    /// stays, and stops the merge. (`roots` is asked for before the search.)
+    #[test]
+    fn a_break_reported_during_the_search_stops_the_towers_merge() {
+        let gh = fake_gh("auto-break-meanwhile");
+        serve(&gh, 12, "dev", &["src/Cart.tsx"], "abc");
+        let prs = found(&gh, 12, &ui(), true);
+        pass_all(&prs, "o/app#12");
+        assert_eq!(prscore::auto_path(&prs.get("o/app#12").unwrap(), true), Path::Ready);
+        let store = prs.clone();
+        let m = AutoMerger::new(prs.clone(), || true).with_roots(move || {
+            store.report_impact("o/app#12", "breaks", "the till reads the total this takes away", "t9").unwrap();
+            vec![]
+        });
+        assert!(m.tick().is_empty());
+        stopped_by_the_break(&prs, &gh);
+    }
+
+    /// It stands, open and the user's to decide, with what was reported on it.
+    fn stopped_by_the_break(prs: &Prs, gh: &std::path::Path) {
+        let pr = prs.get("o/app#12").unwrap();
+        let said: Vec<_> = pr.impact.iter().flat_map(|i| i.reports.iter().map(|r| r.verdict.as_str())).collect();
+        assert!(said.contains(&"breaks"), "the report is kept: {said:?}");
+        assert!(!calls(gh).contains("pr merge"), "{}", calls(gh));
+        assert_eq!((pr.state.as_str(), pr.auto.as_ref()), ("open", None), "stopped, not failed");
+        assert!(matches!(auto_path(&pr, true), Path::Yours(_)), "{:?}", auto_path(&pr, true));
+    }
+
+    /// The last moment there is: GitHub is asked once more at the merge
+    /// itself, and the break comes while it answers.
+    #[test]
+    fn a_break_reported_right_before_the_merge_stops_it_too() {
+        let gh = fake_gh("auto-break-last");
+        // The look after the merge method was asked is the merge's own: held while `last` is there.
+        let script = std::fs::read_to_string(&gh).unwrap();
+        let (view, repo) = ("  \"pr view\") ", "  \"repo view\") ");
+        assert!(script.contains(view) && script.contains(repo));
+        let script = script
+            .replace(view, &format!("{view}[ -f \"$D/next\" ] && touch \"$D/asked\" && while [ -f \"$D/last\" ]; do sleep 0.02; done; "))
+            .replace(repo, &format!("{repo}touch \"$D/next\"; "));
+        std::fs::write(&gh, script).unwrap();
+        serve(&gh, 12, "dev", &["src/Cart.tsx"], "abc");
+        let prs = found(&gh, 12, &ui(), true);
+        pass_all(&prs, "o/app#12");
+        let (last, asked) = (gh.with_file_name("last"), gh.with_file_name("asked"));
+        std::fs::write(&last, "").unwrap();
+        let m = AutoMerger::new(prs.clone(), || true);
+        std::thread::scope(|scope| {
+            let merging = scope.spawn(|| m.tick());
+            let t = std::time::Instant::now();
+            while !asked.exists() {
+                assert!(t.elapsed().as_secs() < 20 && !merging.is_finished(), "it never came to the merge: {}", calls(&gh));
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            prs.report_impact("o/app#12", "breaks", "the till reads the total this takes away", "t9").unwrap();
+            std::fs::remove_file(&last).unwrap();
+            assert!(merging.join().unwrap().is_empty());
+        });
+        stopped_by_the_break(&prs, &gh);
+    }
+
+    /// The plan's prediction is given to it (`tower plan remap`) while it is read again.
+    #[test]
+    fn a_prediction_given_during_the_search_stays() {
+        let gh = fake_gh("auto-remap-meanwhile");
+        serve(&gh, 12, "dev", &["src/Cart.tsx"], "abc");
+        let prs = found(&gh, 12, &ui(), false);
+        serve(&gh, 12, "dev", &["src/Cart.tsx"], "def");
+        prs.poll("o/app#12");
+        let store = prs.clone();
+        let m = AutoMerger::new(prs.clone(), || true).with_roots(move || {
+            store.set_planned("o/app#12", Some("p7#3".into()), Some(planned_checks()));
+            vec![]
+        });
+        m.tick();
+        let pr = prs.get("o/app#12").unwrap();
+        assert_eq!((pr.score.as_ref().unwrap().planned.as_deref(), pr.validation.unwrap().checks.len()), (Some("p7#3"), 2));
+        assert_eq!(pr.score.unwrap().sha, "def", "and it was read at its head");
+    }
+
     #[test]
     fn a_purely_internal_change_breaks_nothing_and_still_merges_by_itself() {
         let root = crate::impact::tests::scratch("auto-internal");

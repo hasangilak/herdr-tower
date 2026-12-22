@@ -2678,6 +2678,127 @@ esac
         }
     }
 
+    /// `gh` as slow as it can be: the first `pr view` once `old` is there has
+    /// its answer, says so (`asked`), and gives it only when `old` is gone.
+    fn gh_with_an_old_answer(name: &str) -> PathBuf {
+        let gh = fake_gh(name);
+        let view = "  \"pr view\") f=\"$D/pr-$3.json\"; ";
+        let old = "A=\"$(cat \"$f\" 2>/dev/null)\"; if [ -f \"$D/old\" ] && mkdir \"$D/first\" 2>/dev/null; then touch \"$D/asked\"; while [ -f \"$D/old\" ]; do sleep 0.02; done; echo \"$A\"; exit 0; fi; ";
+        let script = std::fs::read_to_string(&gh).unwrap();
+        assert!(script.contains(view));
+        std::fs::write(&gh, script.replace(view, &format!("{view}{old}"))).unwrap();
+        gh
+    }
+
+    /// `asks` begins to ask GitHub, `meanwhile` happens, then `asks` gets the answer from before it.
+    fn answered_late(gh: &Path, asks: impl FnOnce() + Send, meanwhile: impl FnOnce()) {
+        let (old, asked) = (gh.with_file_name("old"), gh.with_file_name("asked"));
+        let _ = (std::fs::remove_file(&asked), std::fs::remove_dir(gh.with_file_name("first")));
+        std::fs::write(&old, "").unwrap();
+        std::thread::scope(|scope| {
+            let asking = scope.spawn(asks);
+            let t = std::time::Instant::now();
+            while !asked.exists() {
+                assert!(t.elapsed().as_secs() < 20 && !asking.is_finished(), "GitHub was never asked");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            meanwhile();
+            std::fs::remove_file(&old).unwrap();
+        });
+    }
+
+    /// A look at GitHub that began before the merge and ends after it says
+    /// "open". The PR stays merged, and is looked at once more, as any that
+    /// closed; its merge card doesn't come back.
+    #[test]
+    fn an_answer_from_before_the_merge_doesnt_open_it_again() {
+        let gh = gh_with_an_old_answer("old-answer");
+        let prs = Prs::at(gh.with_file_name("prs.json"), gh.clone());
+        let new = |n: u64| {
+            serve(&gh, n, "OPEN", passing(), "abc");
+            prs.found(&[("o/app".to_string(), n)], "t58", "shop", Some("menu"), true);
+            prs.set_review(&key("o/app", n), Some(crate::reviews::Brief { status: "agreed".into(), sha: "abc".into(), ..Default::default() }));
+            key("o/app", n)
+        };
+        let merged = |k: &str, n: u64| {
+            serve(&gh, n, "MERGED", passing(), "abc");
+            assert_eq!(prs.merged(k, "mac").unwrap().state, "merged");
+        };
+        let after = |k: &str| {
+            let pr = prs.get(k).unwrap();
+            (pr.state.clone(), pr.waiting, pr.settled, next_check(&pr).is_some())
+        };
+        // The look the tower takes by itself, and a phone's before it confirms.
+        let k = new(12);
+        answered_late(&gh, || assert!(prs.poll("o/app#12").is_none()), || merged(&k, 12));
+        assert_eq!(after(&k), ("merged".into(), false, false, true), "state, waiting, settled, looked at once more");
+        let k = new(13);
+        answered_late(&gh, || assert_eq!(prs.confirm("o/app#13", "phone").unwrap().1.state, "merged"), || merged(&k, 13));
+        assert_eq!(after(&k), ("merged".into(), false, false, true));
+        // GitHub itself is behind, asked after the merge: it stays merged, and that was its last look.
+        serve(&gh, 13, "OPEN", passing(), "abc");
+        prs.poll(&k);
+        assert_eq!(after(&k), ("merged".into(), false, true, false));
+        // A new head is known, and an older look ends: its answer is from before the push.
+        let k = new(14);
+        answered_late(&gh, || drop(prs.poll("o/app#14")), || {
+            serve(&gh, 14, "OPEN", passing(), "def");
+            prs.poll(&k);
+        });
+        assert_eq!(prs.get(&k).unwrap().head_sha, "def");
+        // Closed, not merged, and opened again on GitHub: open here too, and looked at as any other.
+        serve(&gh, 14, "CLOSED", passing(), "def");
+        assert_eq!(prs.poll(&k).unwrap().state, "closed");
+        serve(&gh, 14, "OPEN", passing(), "def");
+        prs.poll(&k);
+        let pr = prs.get(&k).unwrap();
+        assert_eq!((pr.state.as_str(), next_check(&pr).is_some()), ("open", true));
+    }
+
+    /// Two hear of a new PR at once: its session, as its turn ends, and
+    /// another that only mentions it. The first one in stands, and what the
+    /// other knows is added to it.
+    #[test]
+    fn a_new_pr_found_twice_at_once_still_waits_for_the_user() {
+        let gh = fake_gh("found-twice");
+        serve(&gh, 12, "OPEN", passing(), "abc");
+        let prs = Prs::at(gh.with_file_name("prs.json"), gh.clone());
+        let opened = Arc::new(Mutex::new(vec![]));
+        let o = opened.clone();
+        prs.on_change(Box::new(move |op, pr| o.lock().unwrap().push(format!("{op} {}", pr.session))));
+        let (p2, once) = (prs.clone(), std::sync::atomic::AtomicBool::new(false));
+        prs.on_owner(Box::new(move |_, _, _| {
+            if !once.swap(true, Ordering::SeqCst) {
+                p2.found(&[("o/app".to_string(), 12)], "t58", "shop", Some("menu"), true);
+                p2.report_impact("o/app#12", "breaks", "the till reads the field this takes away", "t58").unwrap();
+            }
+            Some(Claimant { address: "t58".into(), name: "shop".into(), space: Some("menu".into()), ..Default::default() })
+        }));
+        assert_eq!(prs.mentioned(&[("o/app".to_string(), 12)], "t9", "other", Some("menu"), false).len(), 1, "it is open, and told as such");
+        let pr = prs.get("o/app#12").unwrap();
+        assert!(pr.waiting, "its session ended its turn on it: the user's to merge");
+        assert!(pr.impact.is_some_and(|i| i.breaks()), "and what was reported on it stays");
+        assert_eq!(opened.lock().unwrap().iter().filter(|o| o.starts_with("open")).count(), 1, "one new PR: {:?}", opened.lock());
+    }
+
+    /// It closes between the look at it and the mark that it waits.
+    #[test]
+    fn one_that_closed_meanwhile_doesnt_wait_for_the_user() {
+        let gh = fake_gh("closed-meanwhile");
+        serve(&gh, 12, "OPEN", passing(), "abc");
+        let prs = Prs::at(gh.with_file_name("prs.json"), gh.clone());
+        prs.found(&[("o/app".to_string(), 12)], "t58", "shop", Some("menu"), false);
+        let (p2, g2) = (prs.clone(), gh.clone());
+        prs.on_owner(Box::new(move |_, _, _| {
+            serve(&g2, 12, "MERGED", passing(), "abc");
+            p2.poll("o/app#12");
+            None
+        }));
+        prs.mentioned(&[("o/app".to_string(), 12)], "t9", "other", Some("menu"), true);
+        let pr = prs.get("o/app#12").unwrap();
+        assert_eq!((pr.state.as_str(), pr.waiting), ("merged", false));
+    }
+
     #[test]
     fn merging_asks_github_again_and_never_forces() {
         let gh = fake_gh("merge");
