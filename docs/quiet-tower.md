@@ -2522,8 +2522,9 @@ without a result. The card never waits for an answer.
   is broken by it: the session is told to fix or revert it, as for a planned
   check that fails there.
 - **On the card**, one line under what is missing: "#12 says “no test account
-  on dev”; asked, no answer yet: #14; its session has ended, nobody to ask:
-  #9". Under Details it stands with each change.
+  on dev”; no answer yet: #14; nobody left to ask: #9" (its session has
+  ended). When that gets too long, only the numbers, and then only how many.
+  Under Details it stands with each change.
 - **A bug space** whose fix is in dev closes itself a minute after the merge.
   For this it stays open until its session has answered, 45 minutes after the
   merge at most, and only while that session is there.

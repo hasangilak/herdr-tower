@@ -849,7 +849,7 @@ echo "fake gh: $*" >&2; exit 1
         assert_eq!(bare, ["1 change: nothing checked on dev after the merge."]);
         assert_eq!(lines(&r, NO_PR_MS), bare, "nobody was asked yet");
         hands.gone.lock().unwrap().push("t1".into());
-        assert_eq!(lines(&r, NO_PR_MS)[1], "Its session has ended, nobody to ask: #1.");
+        assert_eq!(lines(&r, NO_PR_MS)[1], "Nobody left to ask: #1.");
         prs.report_check("o/shop#1", "dev", "not-run", "no test account there", "t1").unwrap();
         assert_eq!(lines(&r, NO_PR_MS)[1], "#1 says \u{201c}no test account there\u{201d}.");
         *hands.on.lock().unwrap() = false;

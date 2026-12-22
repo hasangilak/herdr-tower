@@ -257,8 +257,8 @@ pub struct GoesOut {
 /// How many lines the card has for it, and how many changes one of them names.
 const LINES: usize = 6;
 const NAMED: usize = 12;
-/// How long the line about what was asked may get before it only counts.
-const ASKED_LINE: usize = 180;
+/// How long the line about what was asked may be: a small card cuts it after three rows.
+const ASKED_LINE: usize = 110;
 
 /// "#12, #13 (teammate-a); #14 (teammate-b)": all of them, by who they are from, up to `NAMED`.
 fn by_author(list: &[&Out]) -> String {
@@ -283,14 +283,11 @@ fn by_author(list: &[&Out]) -> String {
 
 /// A reason as the card has it: the whole of it is under Details.
 fn short(text: &str) -> String {
-    cut(text, 140)
-}
-
-fn cut(text: &str, most: usize) -> String {
-    if text.chars().count() <= most {
+    const MOST: usize = 140;
+    if text.chars().count() <= MOST {
         return text.into();
     }
-    let cut: String = text.chars().take(most).collect();
+    let cut: String = text.chars().take(MOST).collect();
     format!("{}\u{2026}", cut.rsplit_once(' ').map_or(cut.as_str(), |(whole, _)| whole).trim_end_matches([',', ';', ':']))
 }
 
@@ -396,33 +393,24 @@ impl GoesOut {
         self
     }
 
-    /// What became of asking for what is missing, in one line: an answer in
-    /// its own words while they are few.
+    /// What became of asking for what is missing, in one line the card shows
+    /// whole: with an answer in its own words, else which changes, else how many.
     fn asked(&self) -> Option<String> {
+        use crate::prod_ask::{ANSWERED, ASKED, ENDED};
         let of = |state: &str| self.changes.iter().filter(|o| o.asked.as_ref().is_some_and(|a| a.state == state)).collect::<Vec<_>>();
-        let ids = |list: &[&Out]| {
-            let more = if list.len() > NAMED { format!(", {} more", list.len() - NAMED) } else { String::new() };
-            format!("{}{more}", list.iter().take(NAMED).map(|o| o.id()).collect::<Vec<_>>().join(", "))
+        let which = |list: &[&Out]| list.iter().map(|o| o.id()).collect::<Vec<_>>().join(", ");
+        let count = |list: &[&Out]| list.len().to_string();
+        let line = |quote: bool, each: &dyn Fn(&[&Out]) -> String| {
+            let kinds = [(ANSWERED, "not looked at", " (why: Details)"), (ASKED, "no answer yet", ""), (ENDED, "nobody left to ask", "")];
+            let one = |(state, words, more): (&str, &str, &str)| match of(state).as_slice() {
+                [] => None,
+                [o] if quote && state == ANSWERED => Some(format!("{} says \u{201c}{}\u{201d}", o.id(), o.asked.as_ref().map_or("", |a| a.said.as_str()))),
+                list => Some(format!("{words}: {}{more}", each(list))),
+            };
+            kinds.into_iter().filter_map(one).collect::<Vec<_>>().join("; ")
         };
-        let mut out = vec![];
-        let said = of(crate::prod_ask::ANSWERED);
-        match said.as_slice() {
-            [] => {}
-            few if few.len() <= 2 => out.extend(few.iter().map(|o| format!("{} says \u{201c}{}\u{201d}", o.id(), cut(&o.asked.as_ref().map(|a| a.said.clone()).unwrap_or_default(), 90)))),
-            many => out.push(format!("not looked at, say their sessions (why: under Details): {}", ids(many))),
-        }
-        for (state, words) in [(crate::prod_ask::ASKED, "asked, no answer yet"), (crate::prod_ask::ENDED, "its session has ended, nobody to ask")] {
-            let list = of(state);
-            if !list.is_empty() {
-                out.push(format!("{words}: {}", ids(&list)));
-            }
-        }
-        let mut line = out.join("; ");
-        // Too much for a line of the card: how many of each, and which ones under Details.
-        if line.chars().count() > ASKED_LINE {
-            let many = [(crate::prod_ask::ANSWERED, "said why it wasn't looked at"), (crate::prod_ask::ASKED, "asked, no answer yet"), (crate::prod_ask::ENDED, "session ended, nobody to ask")];
-            line = many.iter().map(|(s, w)| (of(s).len(), w)).filter(|(n, _)| *n > 0).map(|(n, w)| format!("{n} {w}")).collect::<Vec<_>>().join("; ") + " (which: under Details)";
-        }
+        let fits = |l: &String| l.chars().count() < ASKED_LINE;
+        let line = Some(line(true, &which)).filter(fits).or_else(|| Some(line(false, &which)).filter(fits)).unwrap_or_else(|| line(false, &count));
         let first = line.chars().next()?;
         Some(format!("{}{}.", first.to_uppercase(), &line[first.len_utf8()..]))
     }
@@ -930,17 +918,20 @@ pub(crate) mod tests {
         let with = |n: u64, state: &str, said: &str| Out { asked: Some(Asked { state: state.into(), said: said.into() }), ..change(n, &[ON_DEV], &[]) };
         let g = release(vec![with(1, "answered", "no test account on dev"), with(2, "asked", ""), with(3, "asked", ""), with(4, "ended", ""), change(5, &[ON_DEV], &[]), change(6, &[], &[])]);
         let l = g.lines("h");
-        assert_eq!(l[..2], ["5 changes: nothing checked on dev after the merge.", "#1 says \u{201c}no test account on dev\u{201d}; asked, no answer yet: #2, #3; its session has ended, nobody to ask: #4."]);
+        assert_eq!(l[..2], ["5 changes: nothing checked on dev after the merge.", "#1 says \u{201c}no test account on dev\u{201d}; no answer yet: #2, #3; nobody left to ask: #4."]);
         assert!(l.len() == 3 && l[2].starts_with("Everything else in it is in place: 1 change"), "{l:?}");
         let d = g.each("h");
         assert!(d[0].ends_with("missing: nothing checked on dev after the merge (answered: \u{201c}no test account on dev\u{201d})."), "{d:?}");
         assert!(d[1].ends_with("(asked, no answer yet).") && d[3].ends_with("(its session has ended: nobody can bring it any more).") && d[4].ends_with("after the merge."), "{d:?}");
         // A release with a lot of it: how many of each.
         let long = |n: u64| with(n, ["answered", "asked", "ended"][n as usize % 3], &"a long reason ".repeat(9));
-        assert_eq!(release((1..=40).map(long).collect()).lines("h")[1], "13 said why it wasn't looked at; 14 asked, no answer yet; 13 session ended, nobody to ask (which: under Details).");
+        assert_eq!(release((1..=40).map(long).collect()).lines("h")[1], "Not looked at: 13 (why: Details); no answer yet: 14; nobody left to ask: 13.");
+        // One answer too long for the line: it is under Details.
+        let l = release(vec![with(1, "answered", &"a long reason ".repeat(9)), with(2, "asked", "")]).lines("h");
+        assert_eq!(l[1], "Not looked at: #1 (why: Details); no answer yet: #2.");
         // Many answers: which ones on the card, why under Details. Nothing asked: no line.
         let l = release((1..=3).map(|n| with(n, "answered", "no time")).collect()).lines("h");
-        assert_eq!(l[1], "Not looked at, say their sessions (why: under Details): #1, #2, #3.");
+        assert_eq!(l[1], "Not looked at: #1, #2, #3 (why: Details).");
         assert_eq!(release(vec![change(1, &[ON_DEV], &[])]).lines("h").len(), 1);
     }
 
@@ -965,7 +956,7 @@ pub(crate) mod tests {
                     let (l, whole) = (g.lines("h"), g.each("h"));
                     assert!((1..=LINES).contains(&l.len()), "{l:?}");
                     assert_eq!(whole.len(), g.changes.len());
-                    assert!(asked.is_none_or(|a| l.contains(&a) && a.chars().count() <= ASKED_LINE + 1), "{l:?}");
+                    assert!(asked.is_none_or(|a| l.contains(&a) && a.chars().count() <= ASKED_LINE), "{l:?}");
                     // Nothing of it is silent on the card, and each change is by name under Details.
                     assert_eq!(l[0].contains("of others go out") || l[0].contains("Somebody else's"), n > 0, "{l:?}");
                     assert_eq!(l.iter().any(|l| l.contains("Yours to decide")), n > 0, "{l:?}");
