@@ -3053,7 +3053,7 @@ pub fn takers<'a>(
     answers: &[crate::questions::Answer],
     open: &'a [QuestionSet],
 ) -> std::result::Result<(Vec<&'a QuestionSet>, Vec<(String, String)>), String> {
-    let changed = || format!("{} changed since it was shown (a session answered or moved on, or its answers were read again): look at the card again", d.id);
+    let changed = || "Not sent: this card changed since it was shown (a session answered or moved on, or its answers were read again). Please look again.".to_string();
     let shown = body.get("shown").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
     let card = match shown {
         Some(id) => open.iter().find(|s| s.id == id).filter(|_| d.sessions.iter().any(|w| w.question_id.as_deref() == Some(id))),

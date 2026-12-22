@@ -1138,7 +1138,7 @@ of them run with `curl` against a tower, with what came back.
 |---|---|---|
 | `GET /v1/decisions?space=<name>&all=1` | | `{"space": name or null, "count": n, "decisions": [Decision], "on_hold": [Decision]}` in queue order. Without `space`: the main queue, muted spaces left out. With it: that space's own, muted or not. `on_hold`: those the user put on hold there, newest hold first, not in `decisions` and not in `count` (see "On hold"). `all=1` adds `"closed": [Decision]`, the last 50 that closed, newest first. |
 | `GET /v1/decisions/{id}` | | `{"decision": Decision}`: an open one, or one that closed lately. `404 no_decision`. |
-| `POST /v1/decisions/{id}/answer` | `{"choice": n}`, `{"other": "text"}`, or a question's answers (below) | What the answer did (below). `409 closed` when it is over already. |
+| `POST /v1/decisions/{id}/answer` | `{"choice": n}`, `{"other": "text"}`, or a question's answers (below) | What the answer did (below). `409 closed` when it is over already; `409 changed` when the answer at that number is another one now; `409 too_soon` when its card had only just come up (see "An answer that was meant"). |
 | `POST /v1/decisions/{id}/hold` | `{"reason": "wait for the ingest filters, then we go for prod"}` (optional: the user's words) | Puts it on hold: `200 {"decision": Decision}` with its `hold`. Held again, the reason is the new one. `404 no_decision`, `409 closed` (it is over already). |
 | `POST /v1/decisions/{id}/unhold` | `{"why": "…"}` (optional; none: "you let it go from hold") | Back in the queue: `200 {"decision": Decision}` with `hold: null` and its `back`. `409 not_on_hold`, `404 no_decision`, `409 closed`. |
 | `DELETE /v1/decisions/{id}` | | Dismisses it: out of the queue, nothing sent (a question's sets are dismissed with it). `200 {"dismissed": id, "state": "dismissed"}`; for one that is over already, `200` with the `state` it ended in. `404 no_decision`; `409 cannot_dismiss` (it can't go now: its answer is going in, say). |
@@ -1207,6 +1207,41 @@ of one repo waiting for a merge in one space are one decision.
   "notes": []                        // a merge's: what the user asked to add to its PRs, as sent, oldest first: {"text", "prs", "to", "by", "at_ms"}
 }
 ```
+
+### An answer that was meant
+
+A card that comes up, or whose answers move, under a finger already on its
+way gets an answer nobody chose. So send with every tapped answer
+(`/v1/decisions/{id}/answer`, `/v1/questions/{id}/answer`) and with
+`/v1/prs/{owner}/{repo}/{number}/merge`:
+
+- `label` with `choice`: the words of that answer as the card showed them
+  (`shown`, the question set's id, with `answers`).
+- `shown_ms`: how long the card, with these answers in these places, had
+  stood still in view when the finger went **down**, by a clock that only
+  goes forward. From 0 again when another card or question takes its place,
+  an answer changes, or moves by anything but the user's own scroll, and
+  when the app comes to the front. Kept from the press when the app holds
+  the answer back for an Undo.
+
+Under 700 ms nothing is carried out and the card stays open: `409
+{"error": {"code": "too_soon", "message": "Not sent: the card had only just
+come up. Please look and tap again.", "shown_ms": 240, "need_ms": 700}}`.
+Show `message` on the card, where it moves no answer. A merge's token is
+still good. The same answer again, 700 ms or more after the refusal (and
+within a minute), always goes in. `409 changed`: the answer at that number is another one now; look
+again.
+
+A phone that never sent a `label` or a `shown_ms` runs an app from before
+them, which sends each answer the moment it is tapped. It is held to the
+longest its card can have been in view: since that phone's last answer,
+dismissal, hold or merge on another card, or since this card came up or its
+question or answers changed. Under 1.5 s (3 s for high risk, or an answer
+that can't be taken back) it is `too_soon` too. A merge without a
+`shown_ms` is held to 700 ms since its confirm's answer, for every phone. The first `label` or
+`shown_ms` a phone sends ends that for good (until it is paired anew): how
+close its answers come then says nothing. Words typed or said are never too
+soon.
 
 On a `merge` card, offer a text field under its PRs ("Ask for a change to this PR…"): what is typed is sent with `POST /v1/decisions/{id}/answer` `{"other": "…"}` and the card stays open for the merge. Show its `notes` on the card ("You asked: …", with when), so the user sees it went.
 
