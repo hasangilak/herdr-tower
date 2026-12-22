@@ -2878,6 +2878,12 @@ fn note_targets<'a>(d: &'a Decision, pick: &[String], text: &str) -> Vec<&'a PrR
     if in_words.is_empty() { d.prs.iter().collect() } else { in_words }
 }
 
+/// Whether words the user typed are that button's, and nothing else.
+pub fn presses(label: &str, text: &str) -> bool {
+    let plain = |s: &str| s.trim().trim_end_matches(['.', '!']).to_lowercase();
+    plain(label) == plain(text)
+}
+
 /// What answering `d` with `body` does: `{"choice": n}` (an option's index),
 /// `{"other": "text"}`, or for a question the answers a question set takes
 /// (`[{"tab", "choice"}]`, or `{"answers": […], "submit": bool}`).
@@ -3036,8 +3042,7 @@ pub fn act(d: &Decision, body: &Value, submit: bool) -> Result<Act> {
                     (o.text == "on", o.label.trim().to_string())
                 }
                 (None, Some(text)) => {
-                    let plain = |s: &str| s.trim().trim_end_matches(['.', '!']).to_lowercase();
-                    match d.options.iter().find(|o| plain(&o.label) == plain(text)) {
+                    match d.options.iter().find(|o| presses(&o.label, text)) {
                         Some(o) => (o.text == "on", o.label.trim().to_string()),
                         // Typed on the card: the main tower gets the words, and the card stays for its answer.
                         None if body.get("by").and_then(Value::as_str).is_some_and(|b| b == "mac" || b.starts_with("phone:")) => {

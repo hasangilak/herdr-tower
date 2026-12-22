@@ -235,6 +235,9 @@ struct Inner {
     /// stops showing it (answered, gone), so the same dialog asked again is
     /// told again.
     noted: Vec<String>,
+    /// When each set first showed what it asks now, by its id (`at_ms` is when
+    /// it was last read); none: before this run.
+    came: HashMap<String, u64>,
     /// Sets whose buttons were given (`give_buttons`): once each.
     buttoned: HashSet<String>,
     /// Dialogs the user dismissed (session, id): not shown again while the
@@ -889,6 +892,15 @@ impl Asks {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).sets.iter().find(|s| s.id == id).cloned()
     }
 
+    /// The set `target` names (its id, or a session's address: the dialog open
+    /// there), and since when it asks what it asks now.
+    pub fn asked_since(&self, target: &str) -> Option<(String, u64)> {
+        let i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let named = i.sets.iter().chain(i.past.iter().rev()).find(|s| s.id == target);
+        let set = named.or_else(|| i.sets.iter().find(|s| s.session == target && s.kind != "text"))?;
+        Some((set.id.clone(), i.came.get(&set.id).copied().unwrap_or(set.at_ms)))
+    }
+
     /// A set that is over (or dismissed), as it ended.
     fn past(&self, id: &str) -> Option<QuestionSet> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).past.iter().rev().find(|s| s.id == id).cloned()
@@ -1414,6 +1426,8 @@ impl Asks {
             let new = match old {
                 Some(k) if i.sets[k].id == set.id => {
                     // The same questions: keep what came for them, and where it stands.
+                    let read = i.sets[k].at_ms;
+                    i.came.entry(set.id.clone()).or_insert(read);
                     let o = &i.sets[k];
                     set.recommendations = o.recommendations.clone();
                     set.reason = o.reason.clone();
@@ -1475,6 +1489,11 @@ impl Asks {
                     true
                 }
             };
+            if new {
+                let i = &mut *i;
+                i.came.retain(|id, _| i.sets.iter().chain(&i.past).any(|s| s.id == *id));
+                i.came.insert(set.id.clone(), crate::history::now_ms());
+            }
             let note = new && !i.noted.contains(&set.id) && set.state.decision == Decision::Deciding;
             if note {
                 i.noted.push(set.id.clone());
@@ -2837,7 +2856,7 @@ fn command_question(set: &QuestionSet) -> Option<(Option<String>, String, Vec<St
 /// What the session `address` asks now, read from its screen (and its
 /// transcript for Claude's questions). None: not blocked on a dialog it reads.
 /// A question set's id (`q` and 12 hex digits, see `questions::id_of`), not a session's address.
-fn is_set_id(s: &str) -> bool {
+pub(super) fn is_set_id(s: &str) -> bool {
     s.len() == 13 && s.starts_with('q') && s[1..].chars().all(|c| c.is_ascii_hexdigit())
 }
 
@@ -5250,6 +5269,37 @@ mod tests {
 
     fn open_decisions(a: &Asks) -> usize {
         a.shared.get().decisions.len()
+    }
+
+    /// Since when a question asks what it asks: reading its dialog again
+    /// doesn't move it, another dialog there is another. By the session's
+    /// address it is the dialog open there.
+    #[test]
+    fn a_question_says_since_when_it_asks() {
+        let (a, ..) = recording(None);
+        let set = perm(PERM);
+        let t0 = crate::history::now_ms();
+        a.upsert(set.clone());
+        let (id, since) = a.asked_since(&set.id).unwrap();
+        assert!(id == set.id && since >= t0);
+        std::thread::sleep(std::time::Duration::from_millis(4));
+        let mut read_again = set.clone();
+        read_again.at_ms = crate::history::now_ms();
+        a.upsert(read_again);
+        assert_eq!(a.asked_since(&set.id), Some((set.id.clone(), since)));
+        assert_eq!(a.asked_since(&set.session), Some((set.id.clone(), since)));
+        // One of an earlier run: since that run last read it, however often this one reads it.
+        a.inner.lock().unwrap().came.clear();
+        let kept = a.asked_since(&set.id).unwrap().1;
+        let mut read_again = set.clone();
+        read_again.at_ms = kept + 60_000;
+        a.upsert(read_again);
+        assert_eq!(a.asked_since(&set.id), Some((set.id.clone(), kept)));
+        let other = perm("approve Bash: touch /tmp/another-one");
+        a.upsert(other.clone());
+        let (id, later) = a.asked_since(&set.session).unwrap();
+        assert!(id == other.id && later > since);
+        assert_eq!((a.asked_since("t9999"), a.asked_since("q000000000000")), (None, None));
     }
 
     /// The user answers a permission prompt in the session's terminal instead

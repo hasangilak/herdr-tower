@@ -921,6 +921,9 @@ enum Cmd {
         /// Fill in the answers but don't send them.
         #[arg(long)]
         no_submit: bool,
+        /// For a tower or a session: what the user said to it, word for word, that this answer goes by.
+        #[arg(long, default_value = "")]
+        user_said: String,
         /// Drive the dialog from this process, not the voice (for testing).
         #[arg(long, hide = true)]
         here: bool,
@@ -963,7 +966,12 @@ enum Cmd {
         asks: String,
     },
     /// Dismiss a question set, or a decision (it shows no more; nothing is sent).
-    Dismiss { id: String },
+    /// A tower or a session does it only when the user said so (`--user-said`: their words).
+    Dismiss {
+        id: String,
+        #[arg(long, default_value = "")]
+        user_said: String,
+    },
     /// Put a decision on hold (`tower decisions` has its id): it stays listed, under On hold with
     /// your words, but is not counted, not said and not reminded until it is updated (new commits
     /// or checks on its PRs, its session raises it again), what it waits for looks done (a PR
@@ -1500,7 +1508,7 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Decisions { space, json, all } => decisions_cmd(space, json, all),
-        Cmd::Answer { target, json, choice, other, no_submit, here } => {
+        Cmd::Answer { target, json, choice, other, no_submit, user_said, here } => {
             let decision = decisions::is_id(&target);
             let answers: Value = match (choice, other, json.trim()) {
                 // A decision takes its option's number or the user's words; a question set, the same for its one question.
@@ -1514,6 +1522,10 @@ fn run(cli: Cli) -> Result<()> {
                 (None, None, j) => serde_json::from_str(j).map_err(|e| anyhow::anyhow!("--json: {e}"))?,
             };
             if here {
+                // It types past the daemon, which knows on whose word: the user's own shell only.
+                if peers::who(peers::caller().as_deref()) != peers::Caller::User {
+                    bail!("--here is for a shell of the user's own in Herdr");
+                }
                 let Some(set) = daemon::asks::detect(&target) else { bail!("{target} isn't blocked on a dialog the tower can read") };
                 let answers: Vec<questions::Answer> = serde_json::from_value(answers)?;
                 let mut term = questions::Hc { address: set.session.clone() };
@@ -1530,7 +1542,7 @@ fn run(cli: Cli) -> Result<()> {
             if decision && let Some(o) = answers.as_object_mut() {
                 o.insert("by".into(), serde_json::json!(crate::peers::caller().map(|t| format!("terminal:{t}")).unwrap_or_else(|| "cli".into())));
             }
-            let v = answers::answer_as(&target, answers, !no_submit, peers::giver())?;
+            let v = answers::answer_as(&target, answers, !no_submit, peers::caller(), &user_said)?;
             if !decision {
                 println!("Answered{}.", if no_submit { " (filled in, not sent)" } else { "" });
             } else if std::io::stdout().is_terminal() {
@@ -1576,8 +1588,8 @@ fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Dismiss { id } => {
-            answers::dismiss(&id)?;
+        Cmd::Dismiss { id, user_said } => {
+            answers::dismiss_as(&id, peers::caller(), &user_said)?;
             println!("Dismissed {id}.");
             Ok(())
         }
