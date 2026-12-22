@@ -1484,13 +1484,29 @@ fn open_full(tower: &Entity<Tower>, to: Option<nav::Scope>, anchor: Option<mac::
     }
 }
 
-/// Where the full window was last put (beside `orb.json`). Under test, a
-/// scratch file of the test run's own: the tests never write the user's.
+/// Where the full window was last put (beside `orb.json`).
+#[cfg(not(test))]
 fn window_position_file() -> PathBuf {
-    if cfg!(test) {
-        return std::env::temp_dir().join(format!("herder-tower-test-window-{}.json", std::process::id()));
-    }
     config::state_dir().join("window.json")
+}
+
+/// Under test, a scratch file of each test's own (its thread's), gone with
+/// it: never the user's, and never one that another test writes to.
+#[cfg(test)]
+fn window_position_file() -> PathBuf {
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    thread_local!(static FILE: Scratch = {
+        let f = std::env::temp_dir().join(format!("herder-tower-test-window-{}-{:?}.json", std::process::id(), std::thread::current().id()));
+        // (An earlier run under the same process id may have left one.)
+        let _ = std::fs::remove_file(&f);
+        Scratch(f)
+    });
+    FILE.with(|f| f.0.clone())
 }
 
 /// What `window.json` holds (nothing yet: an empty object).
@@ -2085,7 +2101,7 @@ mod tests {
 
     #[test]
     fn the_window_file_keeps_the_frame_and_the_mode_apart() {
-        // A scratch file of this run's (never the user's window.json), and this test's alone.
+        // A scratch file (never the user's window.json), and this test's alone.
         assert!(window_position_file().starts_with(std::env::temp_dir()));
         let _ = std::fs::remove_file(window_position_file());
         assert!(!saved_full_mode(), "no file: the floating panel, as before");
@@ -2098,7 +2114,9 @@ mod tests {
         save_window_frame(30.0, 40.0, 1100.0, 700.0);
         assert!(saved_full_mode());
         assert_eq!(saved_window(), Some((30.0, 40.0, 1100.0, 700.0)));
-        // Where it was kept beside them: a restarted orb opens the window on that space.
+        // Where it was kept beside them: a restarted orb opens the window on that space. (Another test
+        // that goes to a space meanwhile writes to its own file.)
+        std::thread::spawn(|| save_window_view(&nav::Scope::Space("shop".into()))).join().unwrap();
         assert_eq!(saved_view(), None, "none kept yet: every space, as before");
         save_window_view(&nav::Scope::Space("M5 Pro".into()));
         assert_eq!(saved_view(), Some(nav::Scope::Space("M5 Pro".into())));
