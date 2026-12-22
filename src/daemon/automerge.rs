@@ -500,7 +500,7 @@ fn judge(pr: &mut Pr, m: &crate::prs::Merging, mut impact: crate::impact::Impact
     // then may be the changes of a PR it was stacked on. Its plan's prediction stays, the rest is read anew.
     let old = pr.impact.as_ref().filter(|o| o.sha == sha && o.base != m.base);
     let before = if old.is_some() { pr.score.as_ref().and_then(prscore::unread) } else { pr.score.clone() };
-    let mut s = prscore::with_unlisted(prscore::combine(before.as_ref(), &real, sha), m);
+    let mut s = prscore::as_read(prscore::combine(before.as_ref(), &real, sha), m);
     prscore::say_gone(&mut s, &real);
     // Its breaking reason, once found, stays across a push (the user's now); unless what found it
     // was older rules, or a clean check at this head clears it: then what the search says now.
@@ -1533,7 +1533,7 @@ pub(super) mod tests {
         prs.on_score(Box::new(move |pr| {
             // (Not read: scored without, to be read again, as the daemon does.)
             let m = crate::prs::fetch_merging(&gh2, &pr.repo, pr.number).unwrap_or_default();
-            let s = prscore::combine(None, &prscore::real_score(&pr.title, &m.paths()), &m.head);
+            let s = prscore::as_read(prscore::combine(None, &prscore::real_score(&pr.title, &m.paths()), &m.head), &m);
             prscore::Scored { score: Some(s), validation: None, impact: Some(crate::impact::Impact { sha: m.head, base: m.base, ..Default::default() }) }
         }));
         let asked = Arc::new(std::sync::Mutex::new(0));
@@ -1680,7 +1680,7 @@ pub(super) mod tests {
             }
         };
         let ruled = |mut p: Pr, kind: &str, real: bool| {
-            p.rulings.push(into_dev::Ruling { kind: kind.into(), real, reason: "as the diff shows".into(), by: "t9".into(), sha: "h1".into(), at_ms: 1 });
+            p.rulings.push(into_dev::Ruling { kind: kind.into(), real, reason: "as the diff shows".into(), by: "t9".into(), sha: "h1".into(), at_ms: 1, ..Default::default() });
             p
         };
         for kind in ["migration", "secrets", "money", "data", "infrastructure", "deploy", "auth", "security", "escalate"] {
@@ -2249,7 +2249,7 @@ pub(super) mod tests {
         assert!(into_dev::to_rule(&prs.get(&k).unwrap()).is_empty(), "nothing to ask its reviewer");
         // A ruling kept from before that counts for nothing either.
         let mut pr = prs.get(&k).unwrap();
-        pr.rulings = vec![into_dev::Ruling { kind: "migration".into(), real: false, reason: "It only adds an index.".into(), by: "t9".into(), sha: "h1".into(), at_ms: 1 }];
+        pr.rulings = vec![into_dev::Ruling { kind: "migration".into(), real: false, reason: "It only adds an index.".into(), by: "t9".into(), sha: "h1".into(), at_ms: 1, ..Default::default() }];
         assert_eq!(prscore::auto_path(&pr, true), Path::Yours("Needs review: a database migration (db/migrations/0042_orders.sql)".into()));
         assert!(AutoMerger::new(prs, || true).tick().is_empty() && merges(&gh) == 0);
         // Its title says so too, or its plan declared it: the same.
@@ -2261,7 +2261,7 @@ pub(super) mod tests {
             assert!(into_dev::read_ruling(&pr, "migration clear It only adds an index.", "t9", 1).is_err());
             // Found real first, then cleared: still the user's.
             let mut pr = pr;
-            pr.rulings = [true, false].map(|real| into_dev::Ruling { kind: "migration".into(), real, reason: "It only adds an index.".into(), by: "t9".into(), sha: "h1".into(), at_ms: 1 }).to_vec();
+            pr.rulings = [true, false].map(|real| into_dev::Ruling { kind: "migration".into(), real, reason: "It only adds an index.".into(), by: "t9".into(), sha: "h1".into(), at_ms: 1, ..Default::default() }).to_vec();
             assert!(matches!(prscore::auto_path(&pr, true), Path::Yours(w) if w.contains("a database migration")));
         }
         // A plan's word on anything else can't be cleared either, before or after it was found real.
@@ -2630,7 +2630,7 @@ pub(super) mod tests {
         assert_eq!(why(&prs), "Needs review: it changes 130 files and GitHub lists only 120 of them");
         assert!(into_dev::to_rule(&prs.get(&k).unwrap()).is_empty(), "nothing its reviewer could rule on");
         let e = prs.rule(&k, "unlisted clear \"I read them all in the checkout\"", "t9").unwrap_err().to_string();
-        assert!(e.contains("doesn't list all"), "{e}");
+        assert!(e.contains("GitHub lists only 120 of them") && e.contains("that merge is the user's"), "{e}");
         // The rest is listed, but what it does with them isn't.
         std::fs::write(gh.with_file_name("files.txt"), (0..130).map(|i| format!("src/{i:03}.ts")).collect::<Vec<_>>().join("\n")).unwrap();
         read_again(&prs, &prs.get(&k).unwrap(), &[]).unwrap();
@@ -2992,7 +2992,7 @@ pub(super) mod tests {
         std::fs::remove_file(&path).unwrap();
     }
 
-    /// GitHub refuses the diff of a PR over 300 files, at every try: it is the
+    /// GitHub gives no diff of a PR over its limits, at every try: it is the
     /// user's with that reason, nothing is asked again at that commit, and a
     /// smaller one pushed later is the tower's again. Any other failure is tried again.
     #[test]
@@ -3024,6 +3024,158 @@ pub(super) mod tests {
         let before = asked();
         assert!((0..3).all(|_| m.tick().is_empty()) && asked() > before);
         refuses(&gh, None);
+        assert_eq!(AutoMerger::new(prs.clone(), || true).tick(), [k]);
+    }
+
+    /// PR 12 changes these files at the same commit, now that its base went on to another one.
+    fn base_moves(gh: &std::path::Path, files: &[&str], tip: &str) {
+        serve(gh, 12, "dev", files, "h1");
+        std::fs::write(gh.with_file_name("tip"), tip).unwrap();
+    }
+
+    /// One line of a file of PR 12, as the merge would add it.
+    fn adds(gh: &std::path::Path, file: &str, line: &str) {
+        std::fs::write(gh.with_file_name("diff-12.patch"), format!("diff --git a/{file} b/{file}\n--- a/{file}\n+++ b/{file}\n@@ -1 +1,2 @@\n one\n+{line}\n")).unwrap();
+    }
+
+    /// Its reviewer cleared a flag for the files that gave it then. The base went on, and the same
+    /// commit changes something else of that kind now: nobody looked at that, so it isn't merged
+    /// on the word about the others, and the card names the file. Less than before asks nobody.
+    #[test]
+    fn r47e_a_cleared_flag_is_clear_only_for_what_its_reviewer_saw() {
+        const TOOL: &str = "scripts/harness/auth/store.ts";
+        const OTHER: &str = "scripts/harness/auth/clock.ts";
+        const REAL: &str = "src/auth/session.ts";
+        let cases: [(&str, &[&str], &[&str], Option<&str>); 6] = [
+            ("another", &[TOOL], &[TOOL, REAL], Some(REAL)),
+            ("before-it", &[TOOL], &["app/auth/a.ts", TOOL], Some("app/auth/a.ts")),
+            ("instead", &[TOOL], &[REAL], Some(REAL)),
+            ("same", &[TOOL], &[TOOL, "src/Cart.tsx"], None),
+            ("fewer", &[TOOL, OTHER], &[OTHER], None),
+            ("none", &[TOOL], &["src/Cart.tsx"], None),
+        ];
+        for (how, was, now, new) in cases {
+            let (gh, prs, k) = ready(&format!("r47e-{how}"), 12, was);
+            prs.rule(&k, "auth clear Only the test harness keeps its token there.", "t9").unwrap();
+            assert_eq!(auto_path(&prs.get(&k).unwrap(), true), Path::Ready, "{how}");
+            base_moves(&gh, now, "base1");
+            let done = AutoMerger::new(prs.clone(), || true).tick();
+            let pr = prs.get(&k).unwrap();
+            let Some(new) = new else {
+                assert_eq!(done, [k], "{how}: nothing its reviewer didn't see");
+                continue;
+            };
+            let why = format!("{:?}", auto_path(&pr, true));
+            assert!(done.is_empty() && why.contains(new) && !why.contains(TOOL), "{how}: {done:?} {why}");
+            assert!(prscore::for_the_user(std::slice::from_ref(&pr), true)[0].waiting, "{how}: in the user's queue");
+            // Looked at too: it is merged.
+            let asked = into_dev::rule_lines(&pr, "tower");
+            assert!(asked.contains(new) && asked.contains("tower review flag o/app#12 auth real|clear"), "{how}: {asked}");
+            prs.rule(&k, "auth clear It only renames a type there.", "t9").unwrap();
+            assert_eq!(AutoMerger::new(prs.clone(), || true).tick(), [k], "{how}");
+        }
+    }
+
+    /// Its reviewer found it real: that stands at this commit, whatever joins it, and is said as theirs.
+    #[test]
+    fn r47e_what_its_reviewer_found_real_stays_so_when_another_file_joins() {
+        const REAL: &str = "src/auth/session.ts";
+        let (gh, prs, k) = ready("r47e-real", 12, &[REAL]);
+        prs.rule(&k, "auth real It changes how a session is kept.", "t9").unwrap();
+        base_moves(&gh, &[REAL, "src/auth/clock.ts"], "base1");
+        assert!(AutoMerger::new(prs.clone(), || true).tick().is_empty());
+        let pr = prs.get(&k).unwrap();
+        assert!(into_dev::to_rule(&pr).is_empty(), "its reviewer is asked again: {:?}", into_dev::to_rule(&pr));
+        let why = format!("{:?}", auto_path(&pr, true));
+        assert!(why.contains("confirmed by its reviewer: It changes how a session is kept."), "{why}");
+    }
+
+    /// The same file, but merging the same commit changes something else in it now.
+    #[test]
+    fn r47e_a_file_that_changed_since_it_was_cleared_needs_a_new_look() {
+        const TOOL: &str = "scripts/harness/auth/store.ts";
+        let (gh, prs, k) = ready("r47e-changed", 12, &["src/Cart.tsx"]);
+        adds(&gh, TOOL, "const token = 'made up'");
+        base_moves(&gh, &[TOOL], "base1");
+        let m = AutoMerger::new(prs.clone(), || true);
+        assert!(m.tick().is_empty());
+        prs.rule(&k, "auth clear Only the test harness keeps its token there.", "t9").unwrap();
+        adds(&gh, TOOL, "const token = await signIn(user)");
+        base_moves(&gh, &[TOOL], "base2");
+        assert!(AutoMerger::new(prs.clone(), || true).tick().is_empty());
+        let why = format!("{:?}", auto_path(&prs.get(&k).unwrap(), true));
+        assert!(why.contains(TOOL) && why.contains("changed since its reviewer looked"), "{why}");
+        // As it was when it was cleared: nothing to look at again.
+        adds(&gh, TOOL, "const token = 'made up'");
+        base_moves(&gh, &[TOOL], "base3");
+        assert_eq!(AutoMerger::new(prs.clone(), || true).tick(), [k]);
+    }
+
+    /// A word given before the tower kept which files it was about: nobody knows what it clears, so it clears nothing.
+    #[test]
+    fn r47e_a_word_kept_without_its_files_clears_none() {
+        const TOOL: &str = "scripts/harness/auth/store.ts";
+        let (gh, prs, k) = ready("r47e-older", 12, &[TOOL]);
+        prs.rule(&k, "auth clear Only the test harness keeps its token there.", "t9").unwrap();
+        let store = gh.with_file_name("prs.json");
+        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&store).unwrap()).unwrap();
+        let pr = v["prs"].as_array_mut().unwrap().iter_mut().find(|p| p["number"] == 12).unwrap();
+        assert!(pr["rulings"][0].as_object_mut().unwrap().remove("files").is_some(), "{pr}");
+        std::fs::write(&store, v.to_string()).unwrap();
+        let prs = Prs::at(store, gh);
+        assert!(AutoMerger::new(prs.clone(), || true).tick().is_empty());
+        let why = format!("{:?}", auto_path(&prs.get(&k).unwrap(), true));
+        assert!(why.contains(TOOL), "{why}");
+        prs.rule(&k, "auth clear Only the test harness keeps its token there.", "t9").unwrap();
+        assert_eq!(AutoMerger::new(prs.clone(), || true).tick(), [k], "said again, with its files");
+    }
+
+    /// GitHub's test merge isn't made again at once when the base moves, so the same change is read
+    /// one way now and the other way a moment later: a file keeps its mark, or its reviewer would be asked for nothing.
+    #[test]
+    fn r47e_a_file_has_the_same_mark_whichever_way_the_pr_is_read() {
+        let s = Stacked::new("r47e-ways");
+        let marks = || prscore::as_read(prscore::Score::default(), &crate::prs::fetch_merging(&s.gh, "o/shop-api", 19).unwrap()).files;
+        s.answers(Some("main"), "MERGEABLE");
+        serve_api(&s.gh, 19, &["src/banner.ts"], &s.git(&["rev-parse", "upper"]));
+        let by_merge = marks();
+        assert!(by_merge["auth"].contains_key("src/auth/session.ts"), "{by_merge:?}");
+        s.answers(None, "MERGEABLE");
+        assert_eq!(marks(), by_merge, "compared with its base");
+        // Its base goes on in another file: read both ways again.
+        s.put(&[("src/price.ts", "export function price(item: Item) {\n  return 2;\n}\n")]);
+        for test_merge in [Some("main"), None] {
+            s.answers(test_merge, "MERGEABLE");
+            assert_eq!(marks(), by_merge, "{test_merge:?}");
+        }
+        // Read anew, it has the files of that reading only.
+        let one = |path: &str| crate::prs::Merging { files: vec![crate::impact::FileDiff { path: path.into(), ..Default::default() }], ..Default::default() };
+        let again = prscore::as_read(prscore::as_read(prscore::Score::default(), &one("src/auth/a.ts")), &one("src/auth/b.ts"));
+        assert_eq!(again.files["auth"].keys().collect::<Vec<_>>(), ["src/auth/b.ts"]);
+    }
+
+    /// Nobody reads that many files well: over 300 is the user's, though GitHub gives the whole diff.
+    /// Docs, lock files and built ones don't count, no reviewer clears it, and a smaller commit ends it.
+    #[test]
+    fn r47e_over_300_files_is_the_users_whatever_github_gives() {
+        let code: Vec<String> = (0..301).map(|i| format!("src/labels/l{i}.ts")).collect();
+        let built: Vec<String> = (0..60).map(|i| format!("dist/l{i}.js")).chain(["yarn.lock", "docs/labels.md"].map(String::from)).collect();
+        let files = |n: usize| code[..n].iter().chain(&built).map(String::as_str).collect::<Vec<_>>();
+        let (gh, prs, k) = ready("r47e-large", 12, &files(301));
+        assert!(AutoMerger::new(prs.clone(), || true).tick().is_empty());
+        let pr = prs.get(&k).unwrap();
+        assert!(!pr.impact.as_ref().unwrap().too_large, "GitHub gave its diff");
+        for said in [format!("{:?}", auto_path(&pr, true)), crate::prs::gate(&pr).warnings.join("\n")] {
+            assert!(said.contains("it changes 301 files") && said.contains("over 300"), "{said}");
+        }
+        assert!(prscore::for_the_user(std::slice::from_ref(&pr), true)[0].waiting);
+        assert!(into_dev::to_rule(&pr).is_empty(), "nothing its reviewer could rule on");
+        let kind = pr.score.unwrap().flags[0].clone();
+        let e = prs.rule(&k, &format!("{kind} clear I read all of them in the checkout"), "t9").unwrap_err().to_string();
+        assert!(e.contains("301 files") && e.contains("that merge is the user's"), "{e}");
+        serve(&gh, 12, "dev", &files(300), "h2");
+        prs.poll(&k);
+        agreed(&prs, &k, 0);
         assert_eq!(AutoMerger::new(prs.clone(), || true).tick(), [k]);
     }
 

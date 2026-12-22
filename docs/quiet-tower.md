@@ -2421,9 +2421,12 @@ one are in `src/into_dev.rs`.
 - a PR whose files GitHub doesn't list in full (`prs::read_files` reads all
   pages; `prscore::UNLISTED`): nobody can clear that. When the list couldn't
   be read, or a push came between, it is read again instead;
-- a PR GitHub gives no diff of (over 300 files; `Impact::too_large`): who
-  depends on it can't be searched, so it is the user's with that reason, until
-  a smaller commit. Any other failure to read a diff is tried again;
+- a PR that changes more than 300 files (`prscore::MOST_FILES`), whatever
+  GitHub shows of it: nobody reads that many well. Docs, lock files and built
+  ones don't count (`impact::ignored`), and no reviewer clears it;
+- a PR GitHub gives no diff of (`Impact::too_large`): who depends on it
+  can't be searched, so it is the user's with that reason, until a smaller
+  commit. Any other failure to read a diff is tried again;
 - a PR into dev in a repo that ships from nowhere else: dev is its main
   branch and it has no branch named main, master, prod, production, release
   or live (`prs::has_prod_branch`), so a merge may be a release;
@@ -2478,9 +2481,14 @@ under `auth/`), `search` (something uses a name it removes) or `plan` (its
 plan declares it). The first three are ruled on by the PR's reviewer
 before it agrees: `tower review flag <pr> <kind> real|clear "<why>"`, and a
 break by `tower impact <pr> breaks|clean "<what it ran>"`. The ruling is
-kept with its reason and the commit it was made at (`Pr::rulings`), beside
-the score, which is read again at every push; it counts at that commit
-only. After a push the reviewer is asked again, about the file the PR has
+kept with its reason, the commit it was made at and the files it was about
+(`Pr::rulings`), beside the score, which is read again at every push; it
+counts at that commit only, and a "clear" only for those files as they were.
+The same commit can change more once its base goes on (the PR it was stacked
+on is taken back): another file of that kind, or one the merge changes
+otherwise by now, needs a look of its own, and the card names it. Fewer
+files, or the same ones, ask nobody. A break is cleared by building what
+depends on it against that commit, so the base changes nothing there. After a push the reviewer is asked again, about the file the PR has
 now, and told what was found real before and why. What the diff does and
 the tower didn't find, the reviewer adds: `tower review flag <pr> <kind>
 real "<why>"` with any kind that is the user's (its task says so). Only the PR's reviewer rules,

@@ -88,9 +88,21 @@ pub struct Score {
     /// None for a score from before that was kept.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub from: BTreeMap<String, String>,
+    /// The files of each kind in what was read last, for its reviewer's
+    /// ruling (`crate::into_dev::Ruling::files`). Not in what is shown (`shown`).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub files: BTreeMap<String, Seen>,
 }
 
+/// Files, each with what merging changes in it, in short (`crate::impact::fingerprint`).
+pub type Seen = BTreeMap<String, String>;
+
 impl Score {
+    /// As the cards, the phone and the command line get it: without its files.
+    pub fn shown(&self) -> Score {
+        Score { files: BTreeMap::new(), ..self.clone() }
+    }
+
     /// "Needs review" or "Low risk", for a badge.
     pub fn word(&self) -> &'static str {
         if self.needs_review { "Needs review" } else { "Low risk" }
@@ -750,6 +762,15 @@ pub fn file_kind(path: &str) -> Option<&'static str> {
     None
 }
 
+/// The first of these files, and how many more.
+pub(crate) fn first_of(files: &[&str]) -> String {
+    match files {
+        [] => String::new(),
+        [one] => one.to_string(),
+        [first, more @ ..] => format!("{first} and {} more", more.len()),
+    }
+}
+
 /// Everything found in `e`, one reason per kind (the planner's own word
 /// first, then the files, then the words), heaviest first: (kind, reason,
 /// where it comes from: `crate::into_dev::source_of`).
@@ -771,12 +792,7 @@ pub fn hits(e: &Evidence) -> Vec<(&'static str, String, &'static str)> {
             }
         }
     }
-    let files_of = |k: &str| {
-        by_kind.iter().find(|(x, _)| *x == k).map(|(_, list)| match list.len() {
-            1 => list[0].to_string(),
-            n => format!("{} and {} more", list[0], n - 1),
-        })
-    };
+    let files_of = |k: &str| by_kind.iter().find(|(x, _)| *x == k).map(|(_, list)| first_of(list));
     if e.migration {
         add("migration", files_of("migration").unwrap_or_else(|| "the plan says so".into()), PLAN);
     }
@@ -872,15 +888,38 @@ pub fn real_score(title: &str, files: &[String]) -> Score {
     score(&Evidence { title: title.into(), files: files.to_vec(), ..Default::default() })
 }
 
-/// The flag of a PR GitHub doesn't show whole (it doesn't list all its files,
-/// or gives no diff of a change that large): what it does isn't all known, so
-/// its merge is the user's and no reviewer clears it.
+/// The flag of a PR nobody can vouch for whole, so its merge is the user's and
+/// no reviewer clears it: GitHub doesn't list all its files or gives no diff
+/// of a change that large, or it changes more of them than one reads well (`MOST_FILES`).
 pub const UNLISTED: &str = "unlisted";
 
-/// `s` with that flag, or without it, as its files were read just now.
-pub fn with_unlisted(mut s: Score, read: &crate::prs::Merging) -> Score {
+/// The most files a PR changes that its reviewer's word is enough for,
+/// whatever GitHub shows of a larger one. Docs, lock files and built ones
+/// don't count (`crate::impact::ignored`).
+pub const MOST_FILES: usize = 300;
+
+/// `s` as its files were read just now: with that flag or without it, and
+/// with the files of each kind.
+pub fn as_read(mut s: Score, read: &crate::prs::Merging) -> Score {
+    s.files.clear();
+    for f in &read.files {
+        if let Some(k) = file_kind(&f.path) {
+            s.files.entry(k.into()).or_default().insert(f.path.clone(), crate::impact::fingerprint(std::slice::from_ref(f)));
+        }
+    }
     let had = s.flags.iter().position(|f| f == UNLISTED);
-    if had.is_none() && read.of == 0 && !read.too_large {
+    let count = read.files.iter().filter(|f| !crate::impact::ignored(&f.path)).count();
+    let why = if read.of > 0 {
+        format!("it changes {} files and GitHub lists only {} of them", read.of, read.files.len())
+    } else if count > MOST_FILES {
+        format!("it changes {count} files (docs, lock files and built ones not counted), and over {MOST_FILES} nobody reads them all well")
+    } else if read.too_large {
+        let n = read.files.len();
+        format!("it changes {n} file{}, and GitHub gives no diff of a change that large, so nobody searched who depends on it", if n == 1 { "" } else { "s" })
+    } else {
+        String::new()
+    };
+    if had.is_none() && why.is_empty() {
         return s;
     }
     if let Some(i) = had {
@@ -889,15 +928,10 @@ pub fn with_unlisted(mut s: Score, read: &crate::prs::Merging) -> Score {
         s.from.remove(UNLISTED);
         s.read.retain(|f| f != UNLISTED);
     }
-    if read.of > 0 || read.too_large {
+    if !why.is_empty() {
         s.flags.push(UNLISTED.into());
         s.read.push(UNLISTED.into());
-        s.reasons.push(if read.of > 0 {
-            format!("it changes {} files and GitHub lists only {} of them", read.of, read.files.len())
-        } else {
-            let n = read.files.len();
-            format!("it changes {n} file{}, and GitHub gives no diff of a change that large, so nobody searched who depends on it", if n == 1 { "" } else { "s" })
-        });
+        s.reasons.push(why);
         s.from.insert(UNLISTED.into(), crate::into_dev::PLAN.into());
     }
     s.needs_review = !s.reasons.is_empty();

@@ -1113,7 +1113,7 @@ fn score_found(plans: &plans::Plans, gh: &std::path::Path, pr: &crate::prs::Pr, 
     if let Some(i) = &impact {
         real = crate::prscore::union(&real, &i.score());
     }
-    let mut s = crate::prscore::with_unlisted(crate::prscore::combine(predicted.as_ref().map(|(_, p)| &p.score), &real, &read.head), &read);
+    let mut s = crate::prscore::as_read(crate::prscore::combine(predicted.as_ref().map(|(_, p)| &p.score), &real, &read.head), &read);
     let validation = predicted.as_ref().map(|(_, p)| p.validation());
     s.planned = predicted.map(|(id, p)| format!("{id}#{}", p.n));
     crate::prscore::Scored { score: Some(s), validation, impact }

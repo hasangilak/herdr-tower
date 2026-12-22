@@ -388,7 +388,10 @@ impl Pr {
     /// As the chat, the panel and the phone show it: the PR and whether
     /// (and why not) it can be merged now.
     pub fn view(&self) -> Value {
-        let mut v = serde_json::to_value(self).unwrap_or_default();
+        let mut shown = self.clone();
+        shown.score = self.score.as_ref().map(crate::prscore::Score::shown);
+        shown.rulings.iter_mut().for_each(|r| r.files.clear());
+        let mut v = serde_json::to_value(&shown).unwrap_or_default();
         v["key"] = json!(self.key());
         v["merge"] = gate(self).view();
         v

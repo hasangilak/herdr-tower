@@ -769,6 +769,8 @@ impl Reviews {
                 }
                 let who = if theirs { "user" } else { by };
                 let pr = if action == "flag" {
+                    // (What its ruling is about is known first.)
+                    self.at_its_head(&key);
                     self.prs.rule(&key, text, who)?
                 } else {
                     // The command line joins its words, and a check a session named itself has several: the
@@ -894,18 +896,22 @@ impl Reviews {
     /// Refused while its reviewer has flags of `pr` to rule on, with how: what
     /// it does is read at its head first, should it have been pushed to.
     fn rulings_due(&self, pr: &crate::prs::Pr) -> Result<()> {
-        let mut pr = pr.clone();
-        if crate::prscore::is_dev(&pr.base) && pr.score.as_ref().is_some_and(|s| s.sha != pr.head_sha) {
-            // (Tests never search the user's checkouts.)
-            let roots = if cfg!(test) { vec![] } else { crate::impact::roots() };
-            super::automerge::read_again(&self.prs, &pr, &roots);
-            pr = self.prs.get(&pr.key()).unwrap_or(pr);
-        }
-        let due = crate::into_dev::rule_lines(&pr, "tower");
+        self.at_its_head(&pr.key());
+        let due = crate::into_dev::rule_lines(&self.prs.get(&pr.key()).unwrap_or_else(|| pr.clone()), "tower");
         if due.is_empty() {
             return Ok(());
         }
         bail!("not agreed yet. {due}Then agree again.")
+    }
+
+    /// What a PR into dev does is read at its head, with the files of each flag, where it isn't yet.
+    fn at_its_head(&self, key: &str) {
+        let unread = |p: &crate::prs::Pr| p.score.as_ref().is_some_and(|s| s.sha != p.head_sha || !crate::into_dev::files_known(s));
+        if let Some(pr) = self.prs.get(key).filter(|p| crate::prscore::is_dev(&p.base) && unread(p)) {
+            // (Tests never search the user's checkouts.)
+            let roots = if cfg!(test) { vec![] } else { crate::impact::roots() };
+            super::automerge::read_again(&self.prs, &pr, &roots);
+        }
     }
 
     /// The tower merges on an agreement (`daemon::automerge`), so only the
@@ -1858,6 +1864,7 @@ mod tests {
     fn a_reviewer_rules_on_what_a_path_flagged_before_it_agrees() {
         let (reviews, hands, prs, _) = setup("rulings");
         into_dev(&prs);
+        github_says(&prs, |v| v["title"] = json!("Keep the token"));
         lock(&hands.owner)["status"] = json!({ "app": "claude" });
         hands.auto.store(true, std::sync::atomic::Ordering::SeqCst);
         prs.on_score(Box::new(|pr| {
@@ -1881,8 +1888,19 @@ mod tests {
         assert!(prs.get(k).unwrap().rulings.is_empty());
         // Told that it may add what the tower didn't find.
         assert!(task.contains("tower review flag o/app#12 <") && task.contains("When the diff does one it didn't find"), "{task}");
+        // Its files weren't kept with the score yet (one from before that): read again first, so the word is about them.
+        assert!(prs.get(k).unwrap().score.unwrap().files.is_empty());
+        std::fs::write(prs.gh().with_file_name("diff-12.patch"), "diff --git a/scripts/harness/auth/store.ts b/scripts/harness/auth/store.ts\n--- a/scripts/harness/auth/store.ts\n+++ b/scripts/harness/auth/store.ts\n@@ -1 +1,2 @@\n one\n+two\n").unwrap();
         let v = reviews.request("flag", k, None, "auth clear Only the test harness reads it.", Some(&reviewer)).unwrap();
         assert_eq!(v["to_rule"], json!([]));
+        let pr = prs.get(k).unwrap();
+        assert_eq!(pr.rulings[0].files.keys().collect::<Vec<_>>(), ["scripts/harness/auth/store.ts"]);
+        // They are the tower's own: a PR of hundreds would send them all with every look at it.
+        assert!(!pr.score.as_ref().unwrap().files.is_empty());
+        let (view, card) = (pr.view(), serde_json::to_value(crate::decisions::PrRef::of(&pr)).unwrap());
+        for v in [&view["score"], &view["rulings"][0], &card["score"]] {
+            assert!(v.is_object() && v.get("files").is_none_or(|f| f == &json!({})), "{v}");
+        }
         assert_eq!(prs.get(k).unwrap().rulings[0].by, reviewer);
         // A check its session left for dev, taken back: its session is told, and it holds the merge.
         prs.report_check(k, "Totals on dev", "after-merge", "only dev has the orders", "t3").unwrap();

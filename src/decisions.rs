@@ -320,7 +320,7 @@ impl PrRef {
             sha: p.head_sha.clone(),
             merge: crate::prs::gate(p).view(),
             review: p.review.clone(),
-            score: p.score.clone(),
+            score: p.score.as_ref().map(crate::prscore::Score::shown),
             validation: p.validation.clone(),
             impact: p.impact.clone(),
             body: p.body.clone(),

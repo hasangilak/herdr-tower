@@ -13,8 +13,10 @@
 //!   a path or that search is a guess: the PR's reviewer rules on it
 //!   (`tower review flag <pr> <kind> real|clear "<reason>"`, `tower impact`
 //!   for a break), and its ruling (`Ruling`) is kept beside the score, which
-//!   is read again at every look, with the commit it was made at. A push
-//!   asks again. One the plan declares is no guess: it stays the user's.
+//!   is read again at every look, with the commit and the files it was made
+//!   at. A push asks again, and so does a file it wasn't about (its base went
+//!   on, and the same commit changes more). One the plan declares is no
+//!   guess: it stays the user's.
 //! - **Checks only dev can run** (`prscore::AFTER`): said so by the plan
 //!   (`"when": "after_merge"`, `"why"`) or by the PR's session, with why (`claim`).
 //!   They don't hold the merge. A check that runs on any checkout can't be
@@ -46,6 +48,9 @@ pub struct Ruling {
     /// The head commit it was made at: it counts at that one only.
     pub sha: String,
     pub at_ms: u64,
+    /// The files of its kind then (`prscore::Score::files`): "clear" counts for these as they were.
+    #[serde(skip_serializing_if = "prscore::Seen::is_empty")]
+    pub files: prscore::Seen,
 }
 
 /// The user said to wait with a PR's merge: it stands until they say go.
@@ -183,6 +188,10 @@ fn stand(pr: &Pr, kind: &str, reason: &str, from: &str) -> Stand {
         return Stand::Users(reason.to_string());
     }
     if let Some(r) = ruling(pr, kind) {
+        let new = if r.real || from == PLAN { vec![] } else { unseen(pr, r) };
+        if !new.is_empty() {
+            return Stand::Unruled(format!("{} ({}, new or changed since its reviewer looked)", prscore::kind_words(kind), prscore::first_of(&new)));
+        }
         return match r.real {
             true => Stand::Users(format!("{reason}, confirmed by its reviewer: {}", r.reason)),
             // What the plan declares is no guess for the reviewer to clear.
@@ -203,6 +212,17 @@ fn stand(pr: &Pr, kind: &str, reason: &str, from: &str) -> Stand {
 /// The reviewer's ruling on `kind` at the PR's head (the latest).
 pub fn ruling<'a>(pr: &'a Pr, kind: &str) -> Option<&'a Ruling> {
     pr.rulings.iter().rev().find(|r| r.kind == kind && !r.sha.is_empty() && r.sha == pr.head_sha)
+}
+
+/// The files that give `r`'s flag now and that it wasn't about: another one, or one the merge changes otherwise by now.
+fn unseen<'a>(pr: &'a Pr, r: &Ruling) -> Vec<&'a str> {
+    let now = pr.score.as_ref().and_then(|s| s.files.get(&r.kind));
+    now.into_iter().flatten().filter(|(f, is)| r.files.get(*f) != Some(is)).map(|(f, _)| f.as_str()).collect()
+}
+
+/// Whether the files behind each flag that a path gave are known: not in a score from before they were kept.
+pub fn files_known(s: &prscore::Score) -> bool {
+    s.flags.iter().zip(&s.reasons).all(|(k, r)| k == "breaking" || from_of(s, k, r) != PATH || r.ends_with(prscore::GONE) || s.files.contains_key(k))
 }
 
 /// What the PR's reviewer still has to rule on before it agrees: (kind,
@@ -250,6 +270,11 @@ pub fn rule_lines(pr: &Pr, tower: &str) -> String {
     );
     for (k, r) in &open {
         s += &format!("- {r}: {}\n", rule_how(&pr.key(), k, tower));
+        // A ruling is about each of them, so each is named.
+        let files: Vec<&str> = pr.score.iter().filter_map(|s| s.files.get(k)).flat_map(|f| f.keys()).map(String::as_str).collect();
+        if files.len() > 1 {
+            s += &format!("  Your word on it counts for all of these: {}\n", files.join(", "));
+        }
     }
     s
 }
@@ -280,7 +305,7 @@ pub fn read_ruling(pr: &Pr, text: &str, by: &str, now: u64) -> Result<Ruling> {
         && let Some((k, r)) = s.flags.iter().zip(&s.reasons).find(|(k, _)| **k == kind)
     {
         if k == prscore::UNLISTED {
-            bail!("GitHub doesn't list all of {}'s files, or gives no diff of it: that merge is the user's, so there is nothing to clear", pr.key());
+            bail!("{}: {r}: that merge is the user's, so there is nothing to clear", pr.key());
         }
         if migration_file(k, from_of(s, k, r), r) {
             bail!("{} adds or changes a migration file: that merge is always the user's, so there is nothing to clear", pr.key());
@@ -295,7 +320,8 @@ pub fn read_ruling(pr: &Pr, text: &str, by: &str, now: u64) -> Result<Ruling> {
     if pr.head_sha.is_empty() {
         bail!("the tower doesn't know {}'s head commit yet: try again in a moment", pr.key());
     }
-    Ok(Ruling { kind, real, reason: reason.chars().take(600).collect(), by: by.into(), sha: pr.head_sha.clone(), at_ms: now })
+    let files = pr.score.as_ref().and_then(|s| s.files.get(&kind)).cloned().unwrap_or_default();
+    Ok(Ruling { kind, real, reason: reason.chars().take(600).collect(), by: by.into(), sha: pr.head_sha.clone(), at_ms: now, files })
 }
 
 // ---- checks only dev can run ----
@@ -685,7 +711,7 @@ mod tests {
             let ruled = |real: bool| {
                 let mut p = answered.clone();
                 for (kind, _) in to_rule(&answered) {
-                    p.rulings.push(Ruling { kind, real, reason: "as ruled".into(), by: "reviewer".into(), sha: p.head_sha.clone(), at_ms: 1 });
+                    p.rulings.push(Ruling { kind, real, reason: "as ruled".into(), by: "reviewer".into(), sha: p.head_sha.clone(), at_ms: 1, ..Default::default() });
                 }
                 p
             };
