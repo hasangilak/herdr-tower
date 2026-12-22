@@ -24,6 +24,7 @@ pub mod missions;
 pub mod narrate;
 pub mod owners;
 pub mod plans;
+pub mod own_release;
 pub mod prod_ask;
 pub mod progress;
 pub mod queue;

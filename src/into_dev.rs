@@ -344,6 +344,27 @@ pub fn how(pr: &Pr, kind: &str, tower: &str) -> String {
 /// The reviewer's line on each of `items` in `text`: "<the item's words>:
 /// <why>", one after the other. Err: what is missing.
 fn lines_of(items: &[&str], text: &str) -> Result<Vec<Line>> {
+    let (mut lines, missing) = split_lines(items, text);
+    if let Some(item) = missing.first() {
+        bail!("there is no line on \u{201c}{item}\u{201d}");
+    }
+    for l in &mut lines {
+        let (item, why) = (&l.item, l.why.as_str());
+        if why.split_whitespace().count() < 5 || why.contains(FILL_IN) {
+            bail!("the line on \u{201c}{item}\u{201d} doesn't say why it is none of these: {NONE_OF}");
+        }
+        if let Some(w) = doubt(why) {
+            bail!("the line on \u{201c}{item}\u{201d} says {w:?}: in doubt it is the user's, so it is real");
+        }
+        l.why = why.chars().take(300).collect();
+    }
+    Ok(lines)
+}
+
+/// Each of `items` that `text` has a line on ("<the item's words>: <the
+/// line>"), as they come in it, and the items it has none on. One like
+/// "#12" is named with its mark.
+pub fn split_lines(items: &[&str], text: &str) -> (Vec<Line>, Vec<String>) {
     // Its words, each with where it ends.
     let mut words: Vec<(String, usize, usize)> = vec![];
     for (i, c) in text.char_indices() {
@@ -361,36 +382,37 @@ fn lines_of(items: &[&str], text: &str) -> Result<Vec<Line>> {
     by_length.sort_by_key(|x| std::cmp::Reverse(names(x).len()));
     // Where each item is named, with a colon after it: (the item, from, to). The longest
     // first: "a licence" isn't named by "a new font licence: …".
-    let mut at: Vec<(&str, usize, usize)> = vec![];
+    let (mut at, mut missing): (Vec<(&str, usize, usize)>, Vec<String>) = (vec![], vec![]);
     for item in by_length {
+        let mark = item.starts_with('#');
         let want = names(item);
         let found = (0..(words.len() + 1).saturating_sub(want.len())).filter(|_| !want.is_empty()).find_map(|i| {
             let here = &words[i..i + want.len()];
             let (from, to) = (here[0].1, here[want.len() - 1].2);
+            if mark && !text[..from].ends_with('#') {
+                return None;
+            }
+            let from = from - usize::from(mark);
             let colon = text[to..].char_indices().find(|(_, c)| !(c.is_whitespace() || matches!(c, '"' | '\'' | '\u{201c}' | '\u{201d}' | '`' | ')' | '.')))?;
             (here.iter().map(|w| &w.0).eq(want.iter()) && colon.1 == ':' && !at.iter().any(|(_, a, b)| from < *b && to > *a)).then_some((from, to + colon.0 + 1))
         });
-        let Some((from, to)) = found else { bail!("there is no line on \u{201c}{item}\u{201d}") };
-        at.push((item, from, to));
+        match found {
+            Some((from, to)) => at.push((item, from, to)),
+            None => missing.push(item.to_string()),
+        }
     }
     at.sort_by_key(|(_, from, _)| *from);
     let mut out = vec![];
     for (i, (item, _, to)) in at.iter().enumerate() {
         let end = at.get(i + 1).map_or(text.len(), |(_, from, _)| *from);
         let why = text[*to..end.max(*to)].trim_matches(|c: char| c.is_whitespace() || matches!(c, '|' | ';' | ',' | '-' | '"' | '\u{201c}' | '\u{201d}'));
-        if why.split_whitespace().count() < 5 || why.contains(FILL_IN) {
-            bail!("the line on \u{201c}{item}\u{201d} doesn't say why it is none of these: {NONE_OF}");
-        }
-        if let Some(w) = doubt(why) {
-            bail!("the line on \u{201c}{item}\u{201d} says {w:?}: in doubt it is the user's, so it is real");
-        }
-        out.push(Line { item: item.to_string(), why: why.chars().take(300).collect() });
+        out.push(Line { item: item.to_string(), why: why.to_string() });
     }
-    Ok(out)
+    (out, missing)
 }
 
 /// The words of somebody who isn't sure.
-fn doubt(why: &str) -> Option<&'static str> {
+pub fn doubt(why: &str) -> Option<&'static str> {
     let said = format!(" {} ", why.to_lowercase().split(|c: char| !(c.is_alphanumeric() || c == '\'')).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" "));
     ["not sure", "unsure", "unclear", "not clear", "in doubt", "probably", "presumably", "maybe", "perhaps", "i think", "i guess", "i assume", "seems", "can't tell", "cannot tell", "don't know", "should be fine"]
         .into_iter()
@@ -449,6 +471,9 @@ pub fn read_ruling(pr: &Pr, text: &str, by: &str, now: u64) -> Result<Ruling> {
     let kinds: Vec<String> = pr.score.as_ref().map(|s| s.flags.clone()).unwrap_or_default();
     if kind == "breaking" {
         bail!("a break is ruled on with {}", rule_how(&pr.key(), "breaking", "tower"));
+    }
+    if kind == crate::own_release::SHEET {
+        bail!("that is said line by line: tower review release {}", pr.key());
     }
     if !kinds.contains(&kind) {
         // Real: what the tower's words and file names didn't catch. Clear: only what was found before.
@@ -1001,6 +1026,9 @@ mod tests {
 
     #[test]
     fn only_a_pr_into_dev_has_flags_to_rule_on() {
+        // What the reviewer of a release says goes by lines of its own, never as a flag.
+        let e = read_ruling(&Pr { base: "dev".into(), state: "open".into(), head_sha: "h1".into(), score: Some(prscore::Score { sha: "h1".into(), ..Default::default() }), ..Default::default() }, "release clear It only reads the orders.", "t9", 1).unwrap_err().to_string();
+        assert!(e.contains("line by line"), "{e}");
         let score = crate::prscore::score(&crate::prscore::Evidence { title: "Move the aws job".into(), files: vec!["src/job.ts".into()], ..Default::default() });
         let pr = |base: &str| Pr { repo: "o/app".into(), number: 3, base: base.into(), head_sha: "h1".into(), state: "open".into(), score: Some(score.clone()), ..Default::default() };
         assert_eq!(to_rule(&pr("dev")).len(), 1);

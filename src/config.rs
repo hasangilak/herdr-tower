@@ -212,6 +212,8 @@ pub struct Config {
     pub prs: PrsCfg,
     /// The tower drives each space with a goal until it is met (`[drive]`, `tower drive`, `crate::drive`): off until the file says `enabled = true`.
     pub drive: crate::drive::Settings,
+    /// How prod is read, by repo (`[to_prod]`, `crate::own_release`), for `tower releases would`. It switches nothing on.
+    pub to_prod: crate::own_release::Settings,
     /// YouTrack tickets for the PRs sessions open (`[youtrack]`, `tower youtrack`): off unless turned on.
     pub youtrack: YoutrackCfg,
     /// The spaces bugs found off a goal are spun out to (`[findings]`): how
@@ -674,6 +676,7 @@ impl Default for Config {
             brains: Brains::default(),
             prs: PrsCfg::default(),
             drive: Default::default(),
+            to_prod: Default::default(),
             youtrack: YoutrackCfg::default(),
             findings: FindingsCfg::default(),
             claude_code: ClaudeCodeCfg::default(),

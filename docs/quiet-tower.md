@@ -2539,6 +2539,67 @@ It is off until config.toml says `[prs] evidence_for_prod = true`, and while
 the file can't be read: the card then says what is missing as before, no bug
 space waits, and an answer given anyway counts.
 
+### Would the tower release this by itself?
+
+`tower releases would <pr>` says for an open release PR what the tower would
+do with it: **"It would go by itself"**, or **"It stays yours, because …"** with
+one reason, the weightiest, and the others under it. It only says so. Nothing
+in the tower releases by itself; every release is the user's tap on its card,
+and no setting changes that (`src/own_release.rs`, read by
+`src/daemon/own_release.rs`).
+
+**Always the user's**, however well the rest stands:
+
+- a database migration, deleting or changing customers' data, anything about
+  personal data or the law, downtime, secrets, a new or higher cost, a break
+  for others;
+- somebody else's work in it, or any change the tower didn't follow;
+- no known way back;
+- a change customers notice that has no flag, one whose flag wasn't tested
+  both off and on, and one whose flag is on on prod already: switching it on
+  for customers is the user's word;
+- anything of this that can't be read. It counts as if it were there.
+
+**What else has to be in place**, each read at that moment from GitHub and the
+tower's record, never from what a session says of its release or who asks:
+
+- The release PR: open, no draft, its checks passed (one that is gone counts
+  against it), a review that agreed to this very commit, and nothing GitHub
+  still wants. Branch protection and a required approval are never got around.
+- Each change in it: its planned checks passed, a review agreed to the very
+  commit that was merged, and somebody saw it on dev after dev had it. A look
+  on dev alone is never enough, nor is one from before that deploy.
+- Dev runs this commit, its own checks pass at it, and nothing broke it.
+- How the repo gets to prod: the merge of its last release from the same
+  branch was deployed within the hour, by a workflow the push started or by its
+  host. A repo that ships by hand, or where nothing shows it, stays the user's.
+- Prod's errors can be read. Without that nobody would notice what a release breaks.
+- No word of the user's holds it (`tower deploys wait`, "hold this PR").
+
+What comes by itself (checks still running, a deploy to dev, a dev that is
+being repaired) is no reason to give it to the user: "It would go by itself
+once dev runs this very commit."
+
+**What no diff shows the release's reviewer says**, a line each:
+
+    tower review release <pr> "data: none, <why> | privacy: none, <why> | downtime: none, <why> | cost: none, <why> | breaks: none, <why> | way back: revert, <why> | #12: nobody notices it, <why> | #14: flag new_cart: <what it shows>"
+
+Several goes are fine; the command answers with what is still unsaid. A line
+that isn't there is no "none", one that says "probably" is refused, and what a
+line says instead of "none" goes to the user in its words. After a push all of
+it has to be said again. Reviewers aren't asked for it yet, so today most
+answers name it.
+
+**How prod is read** is said by repo in config.toml, a command each, run by `sh`
+for at most 30 seconds. It has to answer with one word; anything else counts as
+unread. These lines switch nothing on:
+
+```toml
+[to_prod.repos."acme/shop"]
+errors = "…"   # prints how many errors prod had in the last hour
+flags = "…"    # prints on or off: how the flag $FLAG stands for customers on prod
+```
+
 ### Merging without asking
 
 `[prs] auto_merge` (off until the user says so; `tower automerge on|off|status`,

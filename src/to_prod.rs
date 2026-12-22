@@ -206,7 +206,7 @@ impl Point {
         Point { kind: kind.into(), what: what.into() }
     }
 
-    fn whole(&self) -> &str {
+    pub fn whole(&self) -> &str {
         if self.what.is_empty() { &self.kind } else { &self.what }
     }
 }
@@ -227,12 +227,12 @@ impl Out {
         self.whose == FOLLOWED && self.missing.is_empty() && self.yours.is_empty()
     }
 
-    fn id(&self) -> String {
+    pub fn id(&self) -> String {
         if self.number > 0 { format!("#{}", self.number) } else { self.sha.chars().take(7).collect() }
     }
 
     /// "#12 “Faster search” (its author)", "a1b2c3d “hotfix”".
-    fn named(&self, by: bool) -> String {
+    pub fn named(&self, by: bool) -> String {
         let title: String = self.title.chars().take(70).collect();
         let cut = if self.title.chars().count() > 70 { "…" } else { "" };
         let id = self.id();
@@ -482,9 +482,15 @@ pub fn card(pr: &Pr) -> Option<Card> {
     Some(Card { mind, ready, each })
 }
 
-/// The open release PR that `text` names (its key, its link, "#12"), and what
-/// goes out with it. A number alone means the one release that has it.
+/// The open release PR that `text` names (`named`), and what goes out with it, as the tower last read it.
 pub fn find<'a>(all: &'a [Pr], text: &str) -> Result<(&'a Pr, &'a GoesOut)> {
+    let p = named(all, text)?;
+    Ok((p, p.goes_out.as_ref().context("the tower hasn't read yet what goes out with it: ask again in two minutes")?))
+}
+
+/// The open release PR that `text` names: its key, its link, or "#12", which
+/// means the one release that has that number.
+pub fn named<'a>(all: &'a [Pr], text: &str) -> Result<&'a Pr> {
     let (repo, n) = crate::reviews::pr_of(text).context("give the release PR: its key (owner/repo#12), its link, or #12")?;
     let found: Vec<&Pr> = all.iter().filter(|p| p.number == n && repo.as_ref().is_none_or(|r| p.repo.eq_ignore_ascii_case(r))).collect();
     if found.is_empty() {
@@ -493,7 +499,7 @@ pub fn find<'a>(all: &'a [Pr], text: &str) -> Result<(&'a Pr, &'a GoesOut)> {
     let open: Vec<&Pr> = found.into_iter().filter(|p| p.open() && crate::releases::ReleasePr::is_release(&p.head, &p.base)).collect();
     match open.as_slice() {
         [] => bail!("that is no open release PR (from a dev branch into a prod one): {text}"),
-        [p] => Ok((*p, p.goes_out.as_ref().context("the tower hasn't read yet what goes out with it: ask again in two minutes")?)),
+        [p] => Ok(p),
         many => bail!("more than one release has that number: {}", many.iter().map(|p| p.key()).collect::<Vec<_>>().join(", ")),
     }
 }
@@ -994,21 +1000,34 @@ pub(crate) mod tests {
     #[test]
     #[ignore = "reads real data"]
     fn real_releases() {
+        let (prs, me) = real_landings(|_| {}, |repo, l, kind| println!("LANDING {}", json!({ "repo": repo, "at": l["at"], "kind": kind })), |repo, l, own, g, prs, me| {
+            let known = prs.iter().any(|p| p.repo == repo && Some(p.number) == own["number"].as_u64());
+            println!("\n{repo}#{} {}", own["number"], l["at"].as_str().unwrap_or(""));
+            g.lines(&g.sha).iter().for_each(|l| println!("  {l}"));
+            println!("LANDING {}", json!({ "lines": g.lines(&g.sha), "repo": repo, "at": l["at"], "kind": "release", "number": own["number"], "mine": own["author"] == me, "known": known, "in_place": g.in_place(), "goes_out": g }));
+        });
+        println!("{} PRs in the store of {me}", prs.len());
+    }
+
+    /// Each landing on prod in RELEASES_JSON, with the store as `change` leaves each PR of it: `other` gets the ones that are no release PR, `release`
+    /// each release with its PR as GitHub has it, what went out with it, the store and whose it is.
+    pub fn real_landings(change: impl Fn(&mut Pr), other: impl Fn(&str, &Value, &str), mut release: impl FnMut(&str, &Value, &Value, GoesOut, &[Pr], &str)) -> (Vec<Pr>, String) {
         let read = |k: &str| std::fs::read_to_string(std::env::var(k).unwrap()).unwrap();
         let (all, me): (Value, String) = (serde_json::from_str(&read("RELEASES_JSON")).unwrap(), std::env::var("ME").unwrap());
-        let prs: Vec<Pr> = serde_json::from_value(serde_json::from_str::<Value>(&read("PRS_JSON")).unwrap()["prs"].clone()).unwrap();
+        let mut prs: Vec<Pr> = serde_json::from_value(serde_json::from_str::<Value>(&read("PRS_JSON")).unwrap()["prs"].clone()).unwrap();
+        prs.iter_mut().for_each(change);
         let s = |v: &Value| v.as_str().unwrap_or("").to_string();
         let commit = |c: &Value| Commit { sha: s(&c["sha"]), parents: c["parents"].as_array().unwrap().iter().map(s).collect(), subject: s(&c["subject"]), author: s(&c["author"]) };
         for (repo, v) in all["repos"].as_object().unwrap() {
             for l in v["landings"].as_array().unwrap() {
                 let own = l["prs"].as_array().into_iter().flatten().find(|p| p["is_merge"] == true);
                 let (Some(own), Some(commits)) = (own, l["range"].as_array()) else {
-                    println!("LANDING {}", json!({ "repo": repo, "at": l["at"], "kind": "straight push" }));
+                    other(repo, l, "straight push");
                     continue;
                 };
                 // As the card has it: only a PR from a dev branch is a release.
                 if !crate::releases::ReleasePr::is_release(own["head"].as_str().unwrap(), own["base"].as_str().unwrap()) {
-                    println!("LANDING {}", json!({ "repo": repo, "at": l["at"], "kind": "from another branch" }));
+                    other(repo, l, "from another branch");
                     continue;
                 }
                 let r = Range { prod: s(&l["parents"][0]), head: s(&l["parents"][1]), total: commits.len() as u64, commits: commits.iter().map(commit).collect() };
@@ -1020,11 +1039,9 @@ pub(crate) mod tests {
                     Ok(c) => goes_out(repo, own["head"].as_str().unwrap(), &r, &c, &prs, &me),
                     Err(e) => GoesOut::unread(&r.head, &e),
                 };
-                let known = prs.iter().any(|p| p.repo == *repo && Some(p.number) == own["number"].as_u64());
-                println!("\n{repo}#{} {}", own["number"], s(&l["at"]));
-                g.lines(&r.head).iter().for_each(|l| println!("  {l}"));
-                println!("LANDING {}", json!({ "lines": g.lines(&r.head), "repo": repo, "at": l["at"], "kind": "release", "number": own["number"], "mine": own["author"] == me.as_str(), "known": known, "in_place": g.in_place(), "goes_out": g }));
+                release(repo, l, own, g, &prs, &me);
             }
         }
+        (prs, me)
     }
 }

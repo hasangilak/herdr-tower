@@ -2327,6 +2327,18 @@ impl Prs {
         })
     }
 
+    /// What the reviewer of a release says of it that no diff shows (`tower
+    /// review release`, `crate::own_release`). It decides nothing. The PR as it is now.
+    pub fn say_of_release(&self, k: &str, text: &str, by: &str) -> Result<Pr> {
+        self.try_change(k, |pr| {
+            let r = crate::own_release::read_sheet(pr, text, by, crate::history::now_ms())?;
+            eprintln!("[prs] {k}: its reviewer ({by}) says {}", r.reason);
+            pr.rulings.retain(|x| !(x.kind == r.kind && x.sha == r.sha));
+            pr.rulings.push(r);
+            Ok(true)
+        })
+    }
+
     /// Its reviewer says a check put off until dev could have run before the
     /// merge (`tower review holds`): not run, and holding the merge again.
     pub fn holds_after_all(&self, k: &str, check: &str, why: &str, by: &str) -> Result<Pr> {

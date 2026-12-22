@@ -871,7 +871,8 @@ impl Reviews {
                 Ok(json!({ "review": view, "to_rule": to_rule, "on_dev": on_dev }))
             }
             // Its reviewer's ruling on what a word or a path flagged, or on a check left for dev (`crate::into_dev`).
-            "flag" | "holds" => {
+            // Or what it says of a release that no diff shows (`crate::own_release`).
+            "flag" | "holds" | "release" => {
                 let (key, reviewer) = {
                     let b = lock(&self.book);
                     let key = find(&b)?;
@@ -889,7 +890,9 @@ impl Reviews {
                     );
                 }
                 let who = if theirs { "user" } else { by };
-                let pr = if action == "flag" {
+                let pr = if action == "release" {
+                    self.prs.say_of_release(&key, text, who)?
+                } else if action == "flag" {
                     self.prs.rule(&key, text, who)?
                 } else {
                     // The command line joins its words, and a check a session named itself has several: the
@@ -914,7 +917,8 @@ impl Reviews {
                 if let Some(r) = self.get(&key) {
                     self.hands.record(&r, &format!("{} ruled on {}: {}", if r.reviewer_name.is_empty() { "Its reviewer" } else { &r.reviewer_name }, r.short(), text.trim()));
                 }
-                Ok(json!({ "pr": key, "to_rule": crate::into_dev::to_rule(&pr).into_iter().map(|(k, _)| k).collect::<Vec<_>>(), "rulings": pr.rulings, "line": pr.score.map(|s| s.line) }))
+                let to_say = pr.goes_out.as_ref().filter(|_| action == "release").map(|o| crate::own_release::how(&pr, o));
+                Ok(json!({ "pr": key, "to_say": to_say, "to_rule": crate::into_dev::to_rule(&pr).into_iter().map(|(k, _)| k).collect::<Vec<_>>(), "rulings": pr.rulings, "line": pr.score.map(|s| s.line) }))
             }
             "sweep" => Ok(json!({ "ended": self.sweep() })),
             "report" => {
@@ -2135,6 +2139,38 @@ mod tests {
         assert!(!lock(&hands.started)[0].last().unwrap().contains("tower review flag"));
         let reviewer = reviews.get(k).unwrap().reviewer;
         reviews.request("agree", k, None, "fine", Some(&reviewer)).unwrap();
+    }
+
+    /// What no diff shows of a release its own reviewer says, line by line (`crate::own_release`).
+    #[test]
+    fn a_releases_reviewer_says_what_no_diff_shows() {
+        use crate::to_prod::{FOLLOWED, GoesOut, Out};
+        let (reviews, hands, prs, _) = setup("release-sheet");
+        lock(&hands.owner)["status"] = json!({ "app": "claude" });
+        github_says(&prs, |v| v["headRefName"] = json!("dev"));
+        found(&prs, &reviews, "t3", "shop");
+        let k = "o/app#12";
+        let reviewer = reviews.get(k).unwrap().reviewer;
+        let say = |text: &str, by: Option<&str>| reviews.request("release", k, None, text, by);
+        assert!(say("cost: none, no more calls than before", Some(&reviewer)).unwrap_err().to_string().contains("hasn't read yet"));
+        prs.change(k, |p| {
+            p.goes_out = Some(GoesOut { sha: p.head_sha.clone(), changes: vec![Out { sha: "m1".into(), number: 1, whose: FOLLOWED.into(), ..Default::default() }], ..Default::default() });
+            true
+        });
+        for by in [Some("t3"), Some("t40"), None, Some("")] {
+            assert!(say("cost: none, no more calls than before", by).is_err(), "{by:?}: its own session, a tower, or nobody the tower can name");
+        }
+        assert!(prs.get(k).unwrap().rulings.is_empty());
+        let v = say("cost: none, no more calls than before | #1: nobody notices it, only a log line", Some(&reviewer)).unwrap();
+        let left = v["to_say"].as_str().unwrap();
+        assert!(left.contains("data: none") && left.contains("way back: revert") && !left.contains("cost:") && !left.contains("#1:"), "{left}");
+        // The rest later: one list, with what was said before in it.
+        let v = say("data: none, it only reads them | privacy: none, it shows nothing personal | downtime: none, both versions run | breaks: none, the API is as before | way back: revert is enough for it", Some(&reviewer)).unwrap();
+        assert_eq!(v["to_say"], "");
+        let rulings = prs.get(k).unwrap().rulings;
+        assert_eq!((rulings.len(), rulings[0].lines.len(), rulings[0].by.as_str()), (1, 7, reviewer.as_str()));
+        // It is no flag, which one word would clear.
+        assert!(reviews.request("flag", k, None, "release clear It only reads the orders.", Some(&reviewer)).is_err());
     }
 
     /// PR 12 as GitHub has it from now on, with `change` made to it.

@@ -428,6 +428,54 @@ impl Github {
         Ok(m)
     }
 
+    pub fn gh(&self) -> &Path {
+        &self.gh
+    }
+
+    /// How the last release of `repo` from `dev` into `prod` got to prod, as
+    /// GitHub shows it: its merge started a deploy, within the hour, that
+    /// went through. Err: why nothing shows that the merge alone does it.
+    pub fn ships(&self, repo: &str, dev: &str, prod: &str) -> Result<String, String> {
+        let newest = |list: Vec<ReleasePr>| list.into_iter().filter(|r| r.state == "merged" && r.head == dev && r.base == prod).max_by_key(|r| r.merged_ms);
+        // (Among the latest PRs of the repo there may be none.)
+        let its = || {
+            let v = gh_json(&self.gh, &["pr", "list", "--repo", repo, "--state", "merged", "--head", dev, "--base", prod, "--limit", "10", "--json", "number,title,url,headRefName,baseRefName,headRefOid,state,mergedAt"]);
+            newest(v.iter().filter_map(Value::as_array).flatten().filter_map(|x| ReleasePr::from_gh(repo, x)).collect())
+        };
+        let last = newest(self.repo_prs(repo)).or_else(its);
+        let last = last.ok_or_else(|| format!("GitHub shows no earlier release from {dev} into {prod}"))?;
+        let n = last.number;
+        let (Some(at), Some((sha, _))) = (last.merged_ms, self.merge_of(repo, n).filter(|(sha, _)| !sha.is_empty())) else { return Err(format!("GitHub doesn't say which commit the last release (#{n}) made")) };
+        let soon = |v: &Value| v["created_at"].as_str().and_then(releases::ms_of_iso).is_some_and(|ms| ms >= at.saturating_sub(60_000) && ms < at + 60 * 60_000);
+        // Its host's own word: a deployment to production of that very commit.
+        let host = gh_json(&self.gh, &["api", &format!("repos/{repo}/deployments?sha={sha}&per_page=20")]);
+        for d in host.iter().filter_map(Value::as_array).flatten().filter(|d| soon(d)) {
+            let env = d["environment"].as_str().unwrap_or("");
+            let Some(id) = d["id"].as_u64().filter(|_| env.to_lowercase().contains("prod") || d["production_environment"] == true) else { continue };
+            let status = gh_json(&self.gh, &["api", &format!("repos/{repo}/deployments/{id}/statuses?per_page=1")]);
+            if status.is_some_and(|s| s[0]["state"] == "success") {
+                return Ok(format!("the merge of #{n} was deployed to {env}"));
+            }
+        }
+        // Or a deploy workflow the push to prod started, whose deploy ran.
+        let runs = gh_json(&self.gh, &["api", &format!("repos/{repo}/actions/runs?head_sha={sha}&branch={prod}&event=push&per_page=50")]);
+        for r in runs.iter().flat_map(|v| v["workflow_runs"].as_array()).flatten() {
+            let (name, path) = (r["name"].as_str().unwrap_or(""), r["path"].as_str().unwrap_or(""));
+            let its = r["head_sha"] == sha.as_str() && r["head_branch"] == prod && r["event"] == "push" && r["conclusion"] == "success" && soon(r) && says_deploy(name, path);
+            let Some(id) = r["id"].as_u64().filter(|_| its) else { continue };
+            let jobs = gh_json(&self.gh, &["api", &format!("repos/{repo}/actions/runs/{id}/jobs?per_page=100")]);
+            // (None of its jobs may be called so: then each has to have passed, a skipped one may be the deploy.)
+            let shows = |v: &Value| {
+                let js: Vec<&Value> = v["jobs"].as_array().into_iter().flatten().collect();
+                js.iter().any(|j| j["name"].as_str().unwrap_or("").to_lowercase().contains("deploy")) || !js.is_empty() && js.iter().all(|j| j["conclusion"] == "success")
+            };
+            if jobs.is_some_and(|v| shows(&v) && deploy_ran(&v)) {
+                return Ok(format!("{name} deployed the merge of #{n}"));
+            }
+        }
+        Err(format!("GitHub shows no deploy that the merge of the last release (#{n}) started"))
+    }
+
     /// The account `gh` is signed in with; "": it couldn't be told.
     fn me(&self) -> String {
         let mut me = lock(&self.me);
@@ -612,7 +660,7 @@ impl Releases {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::daemon::state::State;
     use crate::prs::tests::fake_gh;
@@ -730,8 +778,8 @@ mod tests {
     }
 
     /// A fake `gh` for the deploy tests: `pr list --repo <r>` from `list-<r>.json`,
-    /// `api <path>` from `api/<path, its marks made _>`, compares from git in `scratch`.
-    fn deploys_gh(name: &str, scratch: &Path) -> PathBuf {
+    /// (`merged-<r>.json` when only the merged are asked for), `pr view <n>` from `view-<n>.json`, `api <path>` from `api/<path, its marks made _>`, compares from git in `scratch`.
+    pub fn deploys_gh(name: &str, scratch: &Path) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("tower-deploys-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("api")).unwrap();
@@ -741,7 +789,8 @@ mod tests {
 D="$(cd "$(dirname "$0")" && pwd)"
 echo "$*" >> "$D/calls.log"
 mark() {{ printf %s "$1" | LC_ALL=C tr -c 'A-Za-z0-9._-' '_'; }}
-if [ "$1 $2" = "pr list" ]; then all="$*"; r="${{all##*--repo }}"; f="$D/list-$(mark "${{r%% *}}").json"; [ -f "$f" ] && cat "$f" || echo '[]'; exit 0; fi
+if [ "$1 $2" = "pr list" ]; then all="$*"; r="${{all##*--repo }}"; f="$D/list-$(mark "${{r%% *}}").json"; [ "$6" = merged ] && f="$D/merged-$(mark "${{r%% *}}").json"; [ -f "$f" ] && cat "$f" || echo '[]'; exit 0; fi
+if [ "$1 $2" = "pr view" ] && [ -f "$D/view-$3.json" ]; then cat "$D/view-$3.json"; exit 0; fi
 if [ "$1" = api ]; then
   case "$2" in
     */compare/*) f="$D/api/$(mark "$2")"; [ -f "$f" ] && {{ cat "$f"; exit 0; }}; r="${{2##*/}}"; a="${{r%%...*}}"; b="${{r##*...}}"; if git -C '{}' merge-base --is-ancestor "$a" "$b"; then echo '{{"status":"ahead"}}'; else echo '{{"status":"diverged"}}'; fi; exit 0 ;;
@@ -759,7 +808,7 @@ echo "fake gh: $*" >&2; exit 1
     }
 
     /// What the fake `gh` answers to `api <path>`.
-    fn answer(gh: &Path, path: &str, body: impl ToString) {
+    pub fn answer(gh: &Path, path: &str, body: impl ToString) {
         let file: String = path.chars().map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c } else { '_' }).collect();
         std::fs::write(gh.with_file_name("api").join(file), body.to_string()).unwrap();
     }

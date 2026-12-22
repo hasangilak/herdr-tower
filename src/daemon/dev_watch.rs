@@ -38,7 +38,7 @@ fn gh(bin: &Path, args: &[&str]) -> Result<String> {
 }
 
 /// What GitHub shows of `base` of `repo` now. (The runs first: `health::read`.)
-fn look(bin: &Path, repo: &str, base: &str) -> Result<Seen> {
+pub fn look(bin: &Path, repo: &str, base: &str) -> Result<Seen> {
     let (owner, name) = repo.split_once('/').context("no owner/repo")?;
     let runs = |path: &str| -> Result<Value> { Ok(serde_json::from_str(&gh(bin, &["api", &format!("repos/{repo}/actions/{path}branch={base}&exclude_pull_requests=true")])?)?) };
     let recent = runs("runs?per_page=60&")?;

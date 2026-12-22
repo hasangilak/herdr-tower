@@ -596,6 +596,14 @@ it saw, or why it didn't look>"`. "I didn't look" is a full answer and
 stands on the card in its words; the card never waits for one. No session is
 opened or woken for it.
 
+`tower releases would <pr>` says whether the tower could take that release to
+prod by itself: "It would go by itself", or "It stays yours, because …". It only
+says so. **Every release stays your tap**, and no setting changes that. A
+migration, customers' data, privacy or law, downtime, secrets, cost, a break, somebody else's
+work, no way back, and anything customers notice without a flag are always
+yours, and so is what the tower can't read. `[to_prod.repos."owner/name"]` in
+config.toml says how it reads prod: `errors` and `flags`, a command each.
+
 **Every space has a release track.** Per repo, each of its PRs open,
 merged into dev, on dev (deployed) or on prod, with when, and each release
 to prod (dev into main) with what it carried, worked out from GitHub:
@@ -1386,6 +1394,7 @@ tower impact <pr> clean|breaks "…"   # the reviewer: whether what uses it stil
 tower impact <pr> adapted --by <pr> "…"   # it does once that PR is in: the tower merges that one right before
 tower dev [status] | ok <repo>[#<pr>] "…"   # whether the devs the tower merged into still work, and since when one is held; ok: what fails there needs no repair (yours, or a space's tower's)
 tower review holds <pr> <check> "…"  # the reviewer: a check left for dev can run before the merge, and how; it holds the merge again
+tower review release <pr> "data: none, … | #12: nobody notices it, …"   # the reviewer of a release: what no diff shows, a line each
 tower pr hold <pr> ["…"] | go <pr>   # a PR's merge waits for you, until you say go
 tower thread [<space>] [-n 50]       # what the sessions of a space wrote to each other
 tower raise <t> --why <kind> "<the decision>" [--options '[…]']   # put a decision to the user (the brain does this)

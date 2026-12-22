@@ -61,6 +61,7 @@ mod missions;
 mod names;
 mod orb;
 mod orders;
+mod own_release;
 mod peers;
 mod phone;
 mod plan_findings;
@@ -417,11 +418,12 @@ enum Cmd {
     /// (deployed) or on prod, with when, and each release to prod with what it carried. From
     /// GitHub, never from what sessions say. `tower releases [<space>]` (JSON when piped).
     /// `tower releases of <pr>`: everything that goes out with an open release PR, whose it is,
-    /// and what isn't in place yet.
+    /// and what isn't in place yet. `tower releases would <pr>`: whether it could go to prod by
+    /// itself, or stays yours, and why. It only says so: every release is yours to merge.
     Releases {
-        /// A space (a part of its name is enough), or `of`.
+        /// A space (a part of its name is enough), `of` or `would`.
         space: Option<String>,
-        /// After `of`: the release PR.
+        /// After `of` and `would`: the release PR.
         pr: Option<String>,
         #[arg(long)]
         json: bool,
@@ -1374,7 +1376,9 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Advisor { model } => advisor_cmd(&model),
         Cmd::Scoring { action, value, low, medium, json } => scoring_cmd(&action, value.as_deref(), low, medium, json),
         Cmd::Releases { space, pr: Some(pr), json } if space.as_deref() == Some("of") => goes_out_cmd(&pr, json),
-        Cmd::Releases { pr: Some(_), .. } => bail!("tower releases [<space>], or tower releases of <pr>"),
+        Cmd::Releases { space, pr: Some(pr), json } if space.as_deref() == Some("would") => would_cmd(&pr, json),
+        Cmd::Releases { space, pr: None, .. } if matches!(space.as_deref(), Some("of" | "would")) => bail!("which release? Its key (owner/repo#12), its link, or #12"),
+        Cmd::Releases { pr: Some(_), .. } => bail!("tower releases [<space>], tower releases of <pr>, or tower releases would <pr>"),
         Cmd::Releases { space, json, .. } => releases_cmd(space.as_deref(), json),
         Cmd::Finding { action, id, from, title, what, repo, places, repro, evidence, url, off_goal, not_same, new, dry_run, bug_sessions, sessions, memory, free_percent, swap_gb, json } => {
             let action = action.unwrap_or_else(|| "queue".into());
@@ -1802,8 +1806,8 @@ fn run(cli: Cli) -> Result<()> {
 /// and the owner's word on one.
 fn review_cmd(action: &str, pr: &str, critical: Option<u32>, text: &str, as_json: bool) -> Result<()> {
     let action = action.trim().to_lowercase();
-    if !["list", "show", "report", "agree", "fixed", "flag", "holds"].contains(&action.as_str()) {
-        bail!("tower review {action}: use list, show <pr>, report <pr> --critical <n> \"<one line>\", agree <pr> [\"<one line>\"], flag <pr> <kind> clear|checked|dev-only|real \"<why>\", holds <pr> <check> \"<how it can run now>\" or fixed <pr> \"<one line>\"");
+    if !["list", "show", "report", "agree", "fixed", "flag", "holds", "release"].contains(&action.as_str()) {
+        bail!("tower review {action}: use list, show <pr>, report <pr> --critical <n> \"<one line>\", agree <pr> [\"<one line>\"], flag <pr> <kind> clear|checked|dev-only|real \"<why>\", holds <pr> <check> \"<how it can run now>\", release <pr> \"<item>: <what it does> | …\" or fixed <pr> \"<one line>\"");
     }
     if action != "list" && pr.trim().is_empty() {
         bail!("tower review {action} <pr>: the PR's key (owner/repo#12), its link, or #12");
@@ -1834,6 +1838,7 @@ fn review_cmd(action: &str, pr: &str, critical: Option<u32>, text: &str, as_json
     }
     let read = |r: &Value| serde_json::from_value::<reviews::Review>(r.clone()).unwrap_or_default();
     match action.as_str() {
+        "release" => println!("{}: noted.{}", v["pr"].as_str().unwrap_or(pr), v["to_say"].as_str().filter(|t| !t.is_empty()).map(|t| format!(" Still to say: {t}")).unwrap_or_default()),
         "flag" | "holds" => {
             let left: Vec<&str> = v["to_rule"].as_array().into_iter().flatten().filter_map(|k| k.as_str()).collect();
             println!("{}: noted.{}", v["pr"].as_str().unwrap_or(pr), if left.is_empty() { String::new() } else { format!(" Still to rule on: {}", left.join(", ")) });
@@ -1935,6 +1940,35 @@ fn goes_out_cmd(pr: &str, as_json: bool) -> Result<()> {
     o.lines(&p.head_sha).iter().for_each(|l| println!("  {l}"));
     println!();
     o.each(&p.head_sha).iter().for_each(|l| println!("  {l}"));
+    Ok(())
+}
+
+/// `tower releases would <pr>`: whether a release could go to prod by itself, and why not. It only reads.
+fn would_cmd(pr: &str, as_json: bool) -> Result<()> {
+    let all: Vec<prs::Pr> = prs::load_from(&config::ui_dir()).into_values().collect();
+    let reads = config::Config::load()?.to_prod;
+    let devs: Vec<dev_health::Dev> = std::fs::read_to_string(config::state_dir().join("dev-health.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let now = history::now_ms();
+    let held = |repo: &str, dev: &str| devs.iter().find(|d| d.repo.eq_ignore_ascii_case(repo) && d.base == dev).and_then(dev_health::Dev::hold).map(|h| h.line(dev, now));
+    let holds = deploys::Holds::load(&deploys::path());
+    let wait = |space: Option<&str>, repo: &str| holds.over(space, &[repo.to_string()], now).map(deploys::Hold::why);
+    let github = daemon::releases::Github::new(prs::gh_bin(), None);
+    let v = daemon::own_release::would(&github, &all, pr, &|repo| daemon::own_release::Commands::new(reads.of(repo)), &held, &wait, now)?;
+    if as_json || !std::io::stdout().is_terminal() {
+        print_json(&v);
+        return Ok(());
+    }
+    let s = |k: &str| v[k].as_str().unwrap_or("");
+    println!("{} {}\n  {}", s("pr"), s("title"), s("answer"));
+    let more: Vec<&str> = v["more"].as_array().into_iter().flatten().filter_map(|l| l.as_str()).collect();
+    if !more.is_empty() {
+        println!("\n  Besides:");
+        more.iter().for_each(|l| println!("  - {l}"));
+    }
+    if !s("to_say").is_empty() {
+        println!("\n  Its reviewer says what no diff shows: {}", s("to_say"));
+    }
+    println!("\n  {}", s("note"));
     Ok(())
 }
 
