@@ -60,9 +60,9 @@ pub(super) fn todo_tools_line(on: bool) -> &'static str {
 /// (`prscore::Reach::Asked`; `low_risk`: low-risk PRs are merged meanwhile).
 pub(super) fn auto_merge_asked_line(low_risk: bool) -> &'static str {
     if low_risk {
-        "Waiting for you: the tower merges low-risk PRs into dev, as before. Switch it on and it merges every PR into dev once its reviewer agrees and its CI passes; what only you decide (a migration, secrets, money, deleted data, infrastructure, auth, a confirmed break), and every merge into main or prod, still comes to you."
+        "Waiting for you: the tower merges low-risk PRs into dev, as before. Switch it on and it merges every PR into dev once its reviewer agrees and its CI passes; what only you decide (a migration, secrets, money, deleted data, anything outside dev, a break nobody has adapted), and every merge into main or prod, still comes to you."
     } else {
-        "Waiting for you: every PR comes to you to merge. Switch it on and the tower merges PRs into dev itself once their reviewer agrees and their CI passes; what only you decide (a migration, secrets, money, deleted data, infrastructure, auth, a confirmed break), and every merge into main or prod, still comes to you."
+        "Waiting for you: every PR comes to you to merge. Switch it on and the tower merges PRs into dev itself once their reviewer agrees and their CI passes; what only you decide (a migration, secrets, money, deleted data, anything outside dev, a break nobody has adapted), and every merge into main or prod, still comes to you."
     }
 }
 
