@@ -2301,8 +2301,10 @@ pub const MAX_FILE_BYTES: usize = 50 * 1024 * 1024;
 
 /// What the brain is doing now, as the panel's working line shows it:
 /// `{word, detail, since_ms, at_ms, done_ms}`, or null between turns.
+/// None in tests: the file is the running tower's own, and its work would be
+/// a `state` event more in a test's stream.
 fn work_value() -> Value {
-    match crate::activity::read() {
+    match crate::activity::read().filter(|_| !cfg!(test)) {
         Some(w) if w.since_ms > 0 => {
             json!({ "word": w.word, "detail": w.detail, "since_ms": w.since_ms, "at_ms": w.at_ms, "done_ms": w.done_ms })
         }

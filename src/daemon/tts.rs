@@ -400,12 +400,16 @@ impl Mouth {
     }
 }
 
-/// A mute file of its own for each test mouth, under `mute_file`'s folder.
+/// A mute file of its own for each test mouth, under `mute_file`'s folder,
+/// and not there yet: process ids come round again, and a mute that an
+/// earlier run left under the same id made two tests start muted (22 Dec).
 #[cfg(test)]
 pub(super) fn test_mute_path() -> PathBuf {
     static N: AtomicU64 = AtomicU64::new(0);
     let dir = mute_file().with_file_name(format!("mouth-{}", N.fetch_add(1, Ordering::SeqCst)));
-    dir.join("muted")
+    let path = dir.join("muted");
+    let _ = std::fs::remove_file(&path);
+    path
 }
 
 pub struct Settings {
