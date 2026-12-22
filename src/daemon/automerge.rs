@@ -302,7 +302,7 @@ impl AutoMerger {
         let pr = self.last_look(pr, &sha)?;
         let why = merged_why(&pr);
         eprintln!("[automerge] {k}: merging into {} ({}; {why})", pr.base, score.line);
-        match crate::prs::merge_own(self.prs.gh(), &pr.repo, pr.number, &sha, &pr.base) {
+        match crate::prs::merge_own(self.prs.gh(), &pr.repo, pr.number, &sha, &pr.base, pr.had.as_ref()) {
             Ok(_) => {
                 self.prs.set_auto(&k, Some(Auto { state: "merged".into(), why, sha, at_ms: crate::history::now_ms() }));
                 if self.prs.report_merged(&k, "tower").is_none() {
