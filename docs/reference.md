@@ -1520,7 +1520,8 @@ for **Herdr Core**, because the voice runs in a Herdr terminal.
   typed twice; after three times it is parked and its tower told. Where no
   transcript can be read (Codex, another machine, a `/command`), Herdr's
   word and its turn count say so. A session that ends parks what waits
-  for it (`retarget` or `cancel`); a machine out of reach is waited for,
+  for it (`retarget` or `cancel`); reopened in another terminal, it gets
+  that after all, what had reached it left out. A machine out of reach is waited for,
   not given up on. What you type in a session's own terminal is checked
   against what waits for it, and a message your words already cover ("merged
   on dev" before "PR #787 was merged") is not sent. A space's conversation

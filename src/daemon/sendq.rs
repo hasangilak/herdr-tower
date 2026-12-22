@@ -195,6 +195,8 @@ pub enum ItemEv {
     Park { why: ParkWhy, now_ms: u64 },
     /// `tower queue retarget`: another session, a fresh start.
     Retarget { session: String, name: String, created_ms: Option<u64> },
+    /// The same session, reopened in the terminal at `session`. Parked only because it had ended: it waits again.
+    Reopened { session: String },
 }
 
 /// A move the queue doesn't allow.
@@ -376,6 +378,20 @@ impl Item {
                 self.first_ms = None;
                 self.turn_before = None;
                 self.lost.clear();
+                Ok(())
+            }
+            // (Being typed as its session ended: `recover` has it, or the one that types it.)
+            (ItemEv::Reopened { session }, _) => {
+                self.session = session;
+                self.created_ms = None;
+                self.gone_told = false;
+                // The other terminal's count. Its conversation is the same: tried before (`first_ms`),
+                // its transcript is still asked first.
+                self.turn_before = None;
+                if self.parked == Some(ParkWhy::Gone) {
+                    self.parked = None;
+                    self.parked_ms = None;
+                }
                 Ok(())
             }
         }
@@ -1559,8 +1575,9 @@ impl SendQueue {
     }
 
     /// The session at `old` goes on at `new` (reopened in a new terminal):
-    /// what waits for it there follows it, and what is sent to `old` later
-    /// goes to `new`. How many waiting followed.
+    /// what waits for it there follows it, also what was parked because it had
+    /// ended, and what is sent to `old` later goes to `new`. How many wait for
+    /// it there now (what stays parked follows too, and isn't counted).
     pub fn follow(&self, old: &str, new: &str) -> usize {
         if old == new || old.is_empty() || new.is_empty() {
             return 0;
@@ -1568,13 +1585,13 @@ impl SendQueue {
         let mut b = self.lock();
         let mut n = 0;
         for i in b.items.iter_mut().filter(|i| i.session == old) {
-            i.session = new.to_string();
-            i.created_ms = None;
-            i.gone_told = false;
-            n += 1;
+            let _ = i.apply(ItemEv::Reopened { session: new.to_string() });
+            n += usize::from(!matches!(i.state(), ItemState::Parked(_)));
         }
         b.moved.insert(old.to_string(), new.to_string());
         let _ = self.save(&b);
+        drop(b);
+        self.kick();
         n
     }
 
@@ -2141,9 +2158,10 @@ impl SendQueue {
             session: session.into(),
             name: name.into(),
             msg: format!(
-                "[queue] {session} ({name}) {what}, with {} instruction(s) queued for it ({}): they won't go anywhere on their own. `tower queue retarget <id> <session>` sends one to another session; `tower queue cancel <id>` drops it.",
+                "[queue] {session} ({name}) {what}, with {} instruction(s) queued for it ({}): they won't go anywhere on their own{}. `tower queue retarget <id> <session>` sends one to another session; `tower queue cancel <id>` drops it.",
                 ids.len(),
-                ids.join(", ")
+                ids.join(", "),
+                if why == ParkWhy::Gone { ", unless the tower reopens it" } else { "" }
             ),
             speech: format!("{name} {what}; its queued instructions wait for you."),
         });
@@ -2770,6 +2788,82 @@ mod tests {
         assert_eq!(q.follow("t9", "t11"), 2);
         assert_eq!(q.moved_to("t5").as_deref(), Some("t11"));
         assert_eq!(q.follow("t11", "t11"), 0, "no move");
+    }
+
+    /// Its session ended, the tower was restarted, and it was reopened in
+    /// another terminal: what waited for it goes in there, once. What had
+    /// reached it after all isn't typed again, however often that terminal
+    /// took a turn, and what was parked for another reason stays parked.
+    #[test]
+    fn what_waited_for_an_ended_session_goes_in_once_it_is_reopened() {
+        for came in [true, false] {
+            let (q, d) = queue();
+            let h = Fake::default();
+            h.set("t5", "idle");
+            h.swallow("t5", 1, true);
+            let add = |text: &str| {
+                let (Added::Queued { id, .. }, ..) = q.add_with(&h, "t5", text, &[], None).unwrap() else { panic!("{text}: it waits") };
+                id
+            };
+            // Typed, and lost; the second waits behind it, the third isn't to go in.
+            let first = add("Paint the boat shed.");
+            h.set("t5", "working");
+            let (second, third) = (add("Count the oars."), add("Sell the pier."));
+            {
+                let mut b = q.lock();
+                let i = b.items.iter_mut().find(|i| i.id == third).unwrap();
+                i.apply(ItemEv::Park { why: ParkWhy::AfterCancelled, now_ms: crate::history::now_ms() }).unwrap();
+                q.save(&b).unwrap();
+            }
+            let conversation = h.reached.lock().unwrap().remove("t5").unwrap();
+            h.sessions.lock().unwrap().remove("t5");
+            q.tick(&h);
+            assert_eq!(q.items().iter().map(|i| i.parked.clone()).collect::<Vec<_>>(), [Some(ParkWhy::Gone), Some(ParkWhy::Gone), Some(ParkWhy::AfterCancelled)]);
+            assert!(h.notes().iter().any(|n| n.contains("is gone") && n.contains("unless the tower reopens it")), "{:?}", h.notes());
+            drop(q);
+
+            let q = SendQueue::at(d.0.join("queue.json"));
+            q.recover(&h);
+            q.tick(&h);
+            assert_eq!(h.sent().len(), 1, "nobody to type it to");
+            // The same conversation, in a terminal that counts its own turns.
+            h.sessions.lock().unwrap().insert("t9".into(), ("idle".into(), Some(200), Some(40)));
+            h.reached.lock().unwrap().insert("t9".into(), conversation);
+            if came {
+                h.reached.lock().unwrap().get_mut("t9").unwrap().push((crate::history::now_ms(), "Paint the boat shed.".into()));
+            }
+            assert_eq!(q.follow("t5", "t9"), 2);
+            for _ in 0..4 {
+                later(&q);
+                q.tick(&h);
+                // It works on what went in, and a while passes.
+                h.turn("t9");
+                q.lock().delivered.iter_mut().for_each(|d| d.at_ms = d.at_ms.saturating_sub(10 * 60_000));
+            }
+            let typed: Vec<(String, String)> = h.sent.lock().unwrap().iter().skip(1).cloned().collect();
+            let to = |t: &str| ("t9".to_string(), t.to_string());
+            assert_eq!(typed, if came { vec![to("Count the oars.")] } else { vec![to("Paint the boat shed."), to("Count the oars.")] });
+            assert_eq!(q.items().iter().map(|i| (i.id, i.session.clone(), i.parked.clone())).collect::<Vec<_>>(), [(third, "t9".to_string(), Some(ParkWhy::AfterCancelled))]);
+            assert!(q.lock().delivered.iter().map(|d| d.id).eq([first, second]), "each once");
+        }
+    }
+
+    /// One was tried before its session ended, and no transcript can say
+    /// whether it went in. The terminal it is reopened in counts its own
+    /// turns: a higher count there doesn't mean that it did.
+    #[test]
+    fn another_terminals_count_says_nothing_of_what_waited() {
+        let (q, _d) = queue();
+        let h = Fake::default();
+        h.set("t5", "working");
+        q.add_with(&h, "t5", "Paint the boat shed.", &[], None).unwrap();
+        q.lock().items[0].turn_before = Some(3);
+        h.sessions.lock().unwrap().remove("t5");
+        q.tick(&h);
+        h.sessions.lock().unwrap().insert("t9".into(), ("idle".into(), Some(200), Some(40)));
+        assert_eq!(q.follow("t5", "t9"), 1);
+        q.tick(&h);
+        assert_eq!(*h.sent.lock().unwrap(), [("t9".to_string(), "Paint the boat shed.".to_string())]);
     }
 
     /// What a tower queued is typed as that tower's, at once or later, also after a restart; the
