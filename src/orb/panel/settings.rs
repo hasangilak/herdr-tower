@@ -59,9 +59,9 @@ pub(super) fn todo_tools_line(on: bool) -> &'static str {
 /// What the auto-merge switch means, in a line.
 pub(super) fn auto_merge_line(on: bool) -> &'static str {
     if on {
-        "The tower merges a PR into dev itself once its reviewer agrees and its CI passes. These still come to you: a database migration, secrets, money, deleting data, a real infrastructure or deploy change, a real auth or security change, a confirmed break for someone else's code, a PR you hold, a check that failed or could have run and didn't, and every merge into main or prod."
+        "The tower merges a PR into dev itself once its reviewer agrees and its CI passes. These still come to you: a database migration, secrets, money, deleting data, a merge that by itself changes production or anything outside dev, a break nobody has adapted, a PR you hold, a check that failed or could have run and didn't, and every merge into main or prod."
     } else {
-        "Off: every PR comes to you to merge. On, the tower merges PRs into dev itself once their reviewer agrees and their CI passes; what only you decide (a migration, secrets, money, deleted data, infrastructure, auth, a confirmed break), and every merge into main or prod, still comes to you."
+        "Off: every PR comes to you to merge. On, the tower merges PRs into dev itself once their reviewer agrees and their CI passes; what only you decide (a migration, secrets, money, deleted data, anything outside dev, a break nobody has adapted), and every merge into main or prod, still comes to you."
     }
 }
 

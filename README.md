@@ -150,7 +150,7 @@ Every PR a space's sessions open is followed through to production:
 - The merge card merges it, or a **chain** of PRs in order. A PR into dev
   the tower merges itself once its reviewer agrees and its CI passes
   (`tower automerge off` stops that); migrations, secrets, money, deleted
-  data, infrastructure, auth, a confirmed break, a PR you hold, and every
+  data, anything outside dev, a break nobody has adapted, a PR you hold, and every
   merge into main or prod stay yours. A PR whose
   conflicts its session can't resolve comes back to you.
 - The tower **drives** each space to its goal: when its sessions stop short

@@ -1978,7 +1978,7 @@ Review { "key": "owner/repo#12", "repo", "number", "url", "title", "base", "head
   "noted_owner": bool, "decision": id or null}`; `agree <pr> ["<line>"]`:
   `{"review", "ends": the reviewer's address}`; `fixed <pr> "<line>"`:
   `{"review"}`. A review that is over refuses them.
-- `tower review flag <pr> <kind> real|clear "<why>"` and `tower review holds
+- `tower review flag <pr> <kind> clear|checked|dev-only|real "<why>"` and `tower review holds
   <pr> <check> "<how it can run now>"` (the reviewer of a PR into dev; see
   "Merging without asking"): `{"pr", "to_rule": [kind], "rulings", "line"}`.
   `show` has what it still rules on (`to_rule`: `{kind, what, how}`) and the
@@ -2287,10 +2287,12 @@ one are in `src/into_dev.rs`.
 **What stays the user's:**
 
 - a database migration (a PR that adds or changes a migration file always:
-  no reviewer can clear it; nor what its plan declares), secrets, money, deleting data, a real
-  infrastructure or deploy change, a real auth or security change, and a
-  confirmed break for someone else's code (new dependencies aren't on this
-  list);
+  no reviewer can clear it), secrets, money and deleting data (nor can one
+  clear any of these when its plan declares it);
+- a merge that by itself changes production, or anything else outside dev;
+- a break nobody has adapted;
+- anything its reviewer found and didn't vouch for (below), or didn't rule
+  on;
 - a check that failed, or that could have run before the merge and didn't;
 - a hold they set: on the merge card (`tower hold`), on the PR (`tower pr
   hold <pr> "<words>"`, until `tower pr go <pr>`), a merge card held before
@@ -2337,22 +2339,85 @@ the update says on a card what the tower merges from now on, with "Keep it
 on" and "Turn it off" (`daemon::automerge::say_wider`). Not on a fresh
 install, nor when `auto_merge` is already set or an old off stands.
 
-**A flag from a word or a path is a guess.** Each reason of a score has a
+**The reviewer rules on each flag.** Each reason of a score has a
 source (`Score::from`): `word` (its title says "aws"), `path` (a file
 under `auth/`), `search` (something uses a name it removes) or `plan` (its
-plan declares it). The first three are ruled on by the PR's reviewer
-before it agrees: `tower review flag <pr> <kind> real|clear "<why>"`, and a
-break by `tower impact <pr> breaks|clean "<what it ran>"`. The ruling is
+plan declares it). The PR's reviewer rules on each
+before it agrees: `tower review flag <pr> <kind> <word> "<why>"`:
+
+| Word | What it says | Then |
+|---|---|---|
+| `clear` | the change doesn't do that | it holds nothing |
+| `checked` (auth, security, what a plan put on the escalate list) | it does, and the reviewer looked at that change itself, naming the files or functions it checked | it holds nothing |
+| `dev-only` (infrastructure, deploy) | it does, and what the merge starts changes nothing outside dev | it holds nothing |
+| `real` | it does | the user's |
+
+A migration, secrets, money and deleted data have only `clear` and `real`
+(`into_dev::vouch`). A word that vouches takes its reason: too short a one,
+or `checked` without naming any code, is refused.
+
+**Breaking changes.** What the search by name found, or a plan declares, is
+ruled on by running the code that uses it: `tower impact <pr> clean "<what
+it ran>"` (nothing breaks, or it is adapted already) or `breaks`. When what
+uses it is adapted in PRs of their own, `tower impact <pr> adapted --by
+<owner/repo#n> "<what it ran>"`: each has to be a PR into dev the tower
+follows (GitHub is asked then), and every repo the search named has to be in
+the words, or be the repo of one of those PRs. Without that, `clean` and
+`adapted` are refused. The tower then does the ordering (`into_dev::group`):
+none of them is merged before all are ready; each is asked of GitHub once
+more before the first goes in (`AutoMerger::others_ready`), then the
+adapting ones go in first. Two that need each other go in one right after
+the other. When an adapting PR is the user's to merge, or was closed, so is
+the one that needs it, with why. A break reported after such a word takes it
+back.
+
+The ruling is
 kept with its reason and the commit it was made at (`Pr::rulings`), beside
 the score, which is read again at every push; it counts at that commit
 only. After a push the reviewer is asked again, about the file the PR has
 now, and told what was found real before and why. What the diff does and
 the tower didn't find, the reviewer adds: `tower review flag <pr> <kind>
-real "<why>"` with any kind that is the user's (its task says so). Only the PR's reviewer rules,
+real "<why>"` with any kind that is the user's (its task says so), or the
+word that vouches for it. Only the PR's reviewer rules,
 or the user from a shell of theirs in Herdr. Real: the user's, with the reason. Cleared: it holds nothing, and the
 reason is in the merge's note. `tower review agree` is refused while one is
 open, and says how to rule on it. A flag that turns up after the agreement
-is the user's. What the plan declares is no guess: the reviewer can't clear it.
+is the user's.
+
+**Dev after each of its merges.** More goes in without the user, so the
+tower looks at dev after each merge it makes (`src/dev_health.rs`,
+`src/daemon/dev_watch.rs`; kept in `dev-health.json`): every minute for half
+an hour, then less and less for a week, and right before its next merge
+there. It reads the runs of the repo's workflows on dev (a push, a schedule,
+a deploy started by hand) and what the host says of dev's commits (a Vercel
+build). A PR's own checks aren't dev's, not even a release PR's whose head is
+dev; a cancelled or running one says nothing.
+
+- **Broken** is a check that passed before and fails since a merge of the
+  tower's (or a new one that fails from there on). One that failed before
+  that merge too, or for longer than GitHub shows, holds nothing: it isn't
+  that merge's.
+- **Its session** is told once, with the run: repair it in a new PR, or
+  revert. With its session gone, or no such PR in 45 minutes, the tower opens
+  the PR that reverts it (`gh pr revert`), but only when that merge is the
+  only commit since the last pass; else its space's tower takes it. Both go
+  the same way as any PR: a reviewer, its CI, the rules above.
+- **Nothing else goes into that dev** by the tower until the check passes
+  there again (`Pr::dev_broken`; the PR says it waits for dev). What goes in:
+  the revert, a PR its session opened since, one opened since with the
+  broken PR's number in its title, and the other half of a change that went
+  in together.
+- **A repair that is in and doesn't help**, or a revert that can't be opened,
+  goes to its space's tower, once. After two hours of a broken dev (time the
+  Mac sleeps doesn't count) the user has a card: revert it, repair it, or
+  merge on.
+- `tower dev` shows it. `tower dev ok <repo> "<why>"` says that what fails
+  needs no repair, for the user or a space's tower, never for the session
+  whose PR broke it: that check then holds nothing until it passed again.
+
+What GitHub doesn't show isn't seen: a repo that deploys from elsewhere, or
+by a label on the PR's own branch, counts as working. PRs merged before the
+first failure shows are in already.
 
 **Checks only dev can run.** A planned check with `"when": "after_merge"`,
 or one its session reports `after-merge` with why, doesn't hold the merge

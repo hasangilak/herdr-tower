@@ -200,8 +200,8 @@ pub struct PrsCfg {
     /// The tower merges a PR into dev itself once its reviewer agreed and
     /// its CI checks pass (`crate::prscore::auto_path`, `tower automerge`),
     /// but what stays the user's (`crate::into_dev`): a database migration,
-    /// secrets, money, deleting data, a real infrastructure or deploy
-    /// change, a real auth or security change, a confirmed break, a hold
+    /// secrets, money, deleting data, a merge that by itself changes
+    /// production or anything outside dev, a break nobody has adapted, a hold
     /// they set, and a check that failed or could have run and didn't. On
     /// by default; off: every PR is the user's to merge. Every merge into
     /// main or prod is the user's either way.

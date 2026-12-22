@@ -946,7 +946,7 @@ impl Reviews {
                 });
                 Ok(json!({ "review": r.view(), "ends": r.reviewer }))
             }
-            other => bail!("tower review {other}: use list, show <pr>, report <pr> --critical <n> \"<line>\", agree <pr> [\"<line>\"], flag <pr> <kind> real|clear \"<why>\", holds <pr> <check> \"<how>\" or fixed <pr> \"<line>\""),
+            other => bail!("tower review {other}: use list, show <pr>, report <pr> --critical <n> \"<line>\", agree <pr> [\"<line>\"], flag <pr> <kind> clear|checked|dev-only|real \"<why>\", holds <pr> <check> \"<how>\" or fixed <pr> \"<line>\""),
         }
     }
 

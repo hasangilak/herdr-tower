@@ -525,14 +525,20 @@ carries its prediction's score, read again on its own files, on its row of
 the merge card. With **auto-merge** on (Settings → Pull requests, `tower
 automerge off` turns it off) the tower merges a PR into dev itself once its
 reviewer agrees and its CI passes. These stay yours: a database migration,
-secrets, money, deleting data, a real infrastructure or deploy change, a
-real auth or security change, a confirmed break for someone else's code, a
+secrets, money, deleting data, a merge that by itself changes production or
+anything outside dev, a break nobody has adapted, a
 PR you hold (`tower pr hold <pr> "<words>"`, or Hold on its card; `tower pr
 go <pr>` lets it go), one with a check that failed or could have run and
-didn't, and every merge into main or prod. A flag that comes only from a
-word or a file's name is a guess: the PR's reviewer says whether the change
-really does that, and why, before it agrees, and a cleared one holds
-nothing. A session that didn't say how it checked its PR is asked once, and
+didn't, and every merge into main or prod. The PR's reviewer says of each
+flag whether the change really does that, and why, before it agrees. A
+cleared one holds nothing, and neither does an auth change it checked itself
+(naming what), infrastructure or deploy code whose merge changes nothing
+outside dev, or a break that is adapted: when that is done in a PR of its
+own, the tower merges that one right before. After each of its merges the
+tower looks at dev. When a deploy or a check that passed before fails since
+then, the PR's session repairs it in a new PR, or the tower opens the one
+that reverts it, and nothing else goes into that dev until it works
+(`tower dev`); after two hours you have a card. A session that didn't say how it checked its PR is asked once, and
 the merge waits for its answer, ten minutes from when it reads the question
 and half an hour at most; with none, the merge's record says so.
 
@@ -1339,7 +1345,10 @@ tower space review <space> on|off    # whether the PRs its sessions open get a r
 tower review [list] | show <pr> [--json]   # the PRs' reviews: who reviews which PR, its rounds, where it stands (reviews.json)
 tower review report <pr> --critical <n> "…" | agree <pr> ["…"]   # the reviewer's word: a round's critical issues, or agreement (it ends then)
 tower review fixed <pr> "…"          # the PR's own session: it fixed what was critical (optional: the next report is what counts)
-tower review flag <pr> <kind> real|clear "…"   # the reviewer: whether the change really does what a word or a file's name flagged, and why
+tower review flag <pr> <kind> clear|real "…"   # the reviewer: whether the change really does what was flagged, and why (auth, security: or checked; infrastructure, deploy: or dev-only)
+tower impact <pr> clean|breaks "…"   # the reviewer: whether what uses it still works, each repo by name (anyone may report a break)
+tower impact <pr> adapted --by <pr> "…"   # it does once that PR is in: the tower merges that one right before
+tower dev [status] | ok <repo> "…"   # whether the devs the tower merged into still work; ok: what fails there needs no repair (yours, or a space's tower's)
 tower review holds <pr> <check> "…"  # the reviewer: a check left for dev can run before the merge, and how; it holds the merge again
 tower pr hold <pr> ["…"] | go <pr>   # a PR's merge waits for you, until you say go
 tower thread [<space>] [-n 50]       # what the sessions of a space wrote to each other

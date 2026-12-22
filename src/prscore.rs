@@ -34,8 +34,8 @@
 //!   user turns it off): a PR into dev whose reviewer agreed at its head and
 //!   whose CI checks pass is merged by the tower itself
 //!   (`daemon::automerge`), unless something on the user's list holds it
-//!   (`crate::into_dev`): a real migration, secrets, money, deleted data,
-//!   infrastructure or a deploy, auth or security, a confirmed break, a hold
+//!   (`crate::into_dev`): a real migration, secrets, money, deleted data, a
+//!   merge that reaches outside dev, a break nobody has adapted, a hold
 //!   of theirs; or a check that failed or could have run and didn't. Every
 //!   merge into main or prod stays the user's.
 

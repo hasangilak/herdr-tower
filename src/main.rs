@@ -306,9 +306,10 @@ enum Cmd {
     },
     /// Whether the tower merges PRs into dev itself (`[prs] auto_merge`, on unless you turn it
     /// off): each whose reviewer agrees and whose CI passes. Yours stay a database migration,
-    /// secrets, money, deleting data, a real infrastructure or deploy change, a real auth or
-    /// security change, a confirmed break for someone else's code, one you hold (`tower pr hold`),
-    /// one with a check that failed or could have run and didn't, and every merge into main or prod.
+    /// secrets, money, deleting data, a merge that by itself changes production or anything outside
+    /// dev, a break nobody has adapted, one you hold (`tower pr hold`), one with a check that failed
+    /// or could have run and didn't, and every merge into main or prod. `tower dev` says whether dev
+    /// still works after its merges.
     Automerge {
         /// on, off or status (default).
         #[arg(default_value = "status")]
@@ -1152,8 +1153,9 @@ enum Cmd {
     /// `tower review [list]`, `show <pr>` (JSON when piped, or `--json`). The reviewer's `report
     /// <pr> --critical <n> "<one line>"` and `agree <pr> ["<one line>"]`; the owner's `fixed <pr>
     /// "<one line>"`. The reviewer of a PR into dev also rules on what only a word or a file's name
-    /// flagged (`flag <pr> <kind> real|clear "<why>"`: a cleared one doesn't hold the merge), and on
-    /// a check left for dev that can run before the merge (`holds <pr> <check> "<how>"`). A PR is its
+    /// or its plan flagged (`flag <pr> <kind> clear|real "<why>"`: a cleared one doesn't hold the
+    /// merge; for auth and security also `checked`, for infrastructure and deploy `dev-only`: it does
+    /// that, and may go into dev), and on a check left for dev that can run before the merge (`holds <pr> <check> "<how>"`). A PR is its
     /// key (owner/repo#12), its link, or #12.
     Review {
         /// list | show | report | agree | flag | holds | fixed
@@ -1753,7 +1755,7 @@ fn run(cli: Cli) -> Result<()> {
 fn review_cmd(action: &str, pr: &str, critical: Option<u32>, text: &str, as_json: bool) -> Result<()> {
     let action = action.trim().to_lowercase();
     if !["list", "show", "report", "agree", "fixed", "flag", "holds"].contains(&action.as_str()) {
-        bail!("tower review {action}: use list, show <pr>, report <pr> --critical <n> \"<one line>\", agree <pr> [\"<one line>\"], flag <pr> <kind> real|clear \"<why>\", holds <pr> <check> \"<how it can run now>\" or fixed <pr> \"<one line>\"");
+        bail!("tower review {action}: use list, show <pr>, report <pr> --critical <n> \"<one line>\", agree <pr> [\"<one line>\"], flag <pr> <kind> clear|checked|dev-only|real \"<why>\", holds <pr> <check> \"<how it can run now>\" or fixed <pr> \"<one line>\"");
     }
     if action != "list" && pr.trim().is_empty() {
         bail!("tower review {action} <pr>: the PR's key (owner/repo#12), its link, or #12");
