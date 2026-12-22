@@ -2085,7 +2085,7 @@ impl Prs {
                 "recorded"
             }
         };
-        self.change(&k, |p| if p.open() { waits_now(p) } else { Change::None });
+        self.change(&k, waits_now);
         let pr = self.get(&k).context("it went from the store")?;
         eprintln!("[prs] {k}: {how} by hand, as {} ({})'s in {}", pr.session, pr.name, pr.space.as_deref().unwrap_or("no space"));
         Ok((pr, how))
@@ -2199,8 +2199,8 @@ impl Prs {
         let pr = self.change(k, |pr| {
             let now = crate::history::now_ms();
             if look.outdated(pr) {
-                // Merged, and asked once more since: that was GitHub's last word, however it sounds.
-                let last = pr.state == "merged" && look.n > pr.look && look.said.is_ok();
+                // Merged, and asked once more since: that was the last look, whatever GitHub says, or if it says nothing.
+                let last = pr.state == "merged" && look.n > pr.look;
                 return if last && !std::mem::replace(&mut pr.settled, true) { Change::Quiet } else { Change::None };
             }
             before = pr.clone();
@@ -2343,8 +2343,11 @@ enum Change {
     Told(&'static str),
 }
 
-/// It waits for the user from now on.
+/// It waits for the user from now on, unless it closed meanwhile.
 fn waits_now(pr: &mut Pr) -> Change {
+    if !pr.open() {
+        return Change::None;
+    }
     if std::mem::replace(&mut pr.waiting, true) { Change::None } else { Change::Told("update") }
 }
 
@@ -3004,6 +3007,45 @@ esac
             None
         }));
         prs.mentioned(&[("o/app".to_string(), 12)], "t9", "other", Some("menu"), true);
+        let pr = prs.get("o/app#12").unwrap();
+        assert_eq!((pr.state.as_str(), pr.waiting), ("merged", false));
+    }
+
+    /// Merged, and GitHub has no answer for it any more (its repo is gone,
+    /// say): the look after the merge is the last one all the same.
+    #[test]
+    fn a_merged_pr_without_an_answer_isnt_asked_about_for_ever() {
+        let gh = fake_gh("merged-no-answer");
+        serve(&gh, 12, "OPEN", passing(), "abc");
+        let prs = Prs::at(gh.with_file_name("prs.json"), gh.clone());
+        prs.found(&[("o/app".to_string(), 12)], "t58", "shop", Some("menu"), true);
+        serve(&gh, 12, "MERGED", passing(), "abc");
+        prs.merged("o/app#12", "mac").unwrap();
+        std::fs::remove_file(gh.with_file_name("pr-12.json")).unwrap();
+        let later = crate::history::now_ms() + 2 * MIN;
+        for n in 0..5 {
+            assert_eq!(prs.due(later).len(), usize::from(n == 0), "look {n}");
+            if n == 0 {
+                prs.poll("o/app#12");
+            }
+        }
+    }
+
+    /// A new PR is merged while its "open" is told (its review begins there,
+    /// Herdr is asked for a terminal): it doesn't wait for the user.
+    #[test]
+    fn a_new_pr_that_closed_while_it_was_told_doesnt_wait() {
+        let gh = fake_gh("closed-while-told");
+        serve(&gh, 12, "OPEN", passing(), "abc");
+        let prs = Prs::at(gh.with_file_name("prs.json"), gh.clone());
+        let (p2, g2) = (prs.clone(), gh.clone());
+        prs.on_change(Box::new(move |op, _| {
+            if op == "open" {
+                serve(&g2, 12, "MERGED", passing(), "abc");
+                p2.poll("o/app#12");
+            }
+        }));
+        prs.found(&[("o/app".to_string(), 12)], "t58", "shop", Some("menu"), true);
         let pr = prs.get("o/app#12").unwrap();
         assert_eq!((pr.state.as_str(), pr.waiting), ("merged", false));
     }
