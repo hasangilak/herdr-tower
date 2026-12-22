@@ -63,30 +63,59 @@ pub fn arrived(address: &str, text: &str, since_ms: u64) -> Option<bool> {
     if hc::agent_app(&t).as_deref() != Some("claude-code") {
         return None;
     }
-    let hooks = super::sessions::registry().get(address);
-    let prompt_ms = hooks.as_ref().map(|h| h.prompt_ms).unwrap_or(0);
-    let mut paths: Vec<PathBuf> = hooks.map(|h| PathBuf::from(h.transcript)).filter(|p| !p.as_os_str().is_empty()).into_iter().collect();
-    if let Some(p) = t["foreground"]["pid"].as_u64().and_then(|pid| crate::questions::transcript_path_of(pid as u32))
-        && !paths.contains(&p)
-    {
-        paths.push(p);
-    }
-    in_transcripts(&paths, text, since_ms, prompt_ms)
+    let hooks = super::sessions::registry().get(address).map(|h| (PathBuf::from(h.transcript), h.prompt_ms));
+    in_transcripts(&may_write(&t, hooks, crate::questions::transcript_path_of), text, since_ms)
 }
 
-/// `arrived`, in the transcripts it may write. In one of them is enough. Not
-/// there only when one of them is its own now: written to since its last
-/// prompt (`prompt_ms`, as its hooks said; 0: they never did).
-fn in_transcripts(paths: &[PathBuf], text: &str, since_ms: u64, prompt_ms: u64) -> Option<bool> {
+/// The transcripts the session `t` may write, each with whether it is surely
+/// the one it writes now. Claude Code says so of its process
+/// (`sessions/<pid>.json`), also of a session without hooks, as a tower's is.
+/// The one the hooks named (with when the last prompt came, 0: never) is its
+/// own when it was written to since that prompt.
+fn may_write(t: &Value, hooks: Option<(PathBuf, u64)>, of_process: impl Fn(u32) -> Option<PathBuf>) -> Vec<(PathBuf, bool)> {
+    let now = t["foreground"]["pid"].as_u64().and_then(|pid| of_process(pid as u32));
+    let told = hooks.filter(|(p, _)| !p.as_os_str().is_empty() && Some(p) != now.as_ref());
+    let told = told.map(|(p, prompt_ms)| {
+        let own = prompt_ms > 0 && written_ms(&p).is_some_and(|m| m + SLACK_MS >= prompt_ms);
+        (p, own)
+    });
+    now.map(|p| (p, true)).into_iter().chain(told).collect()
+}
+
+/// `arrived`, in the transcripts it may write (`may_write`). In one of them
+/// is enough. Not there only when one that can be read is its own now, and
+/// the text would stand there as it was typed.
+fn in_transcripts(paths: &[(PathBuf, bool)], text: &str, since_ms: u64) -> Option<bool> {
     let mut own = false;
-    for p in paths {
+    for (p, its_own) in paths {
         let Ok(said) = since(p, since_ms.saturating_sub(SLACK_MS)) else { continue };
         if said.iter().any(|s| same(text, s)) {
             return Some(true);
         }
-        own |= prompt_ms > 0 && written_ms(p).is_some_and(|m| m + SLACK_MS >= prompt_ms);
+        own |= its_own;
     }
-    own.then_some(false)
+    (own && !rewritten(text)).then_some(false)
+}
+
+/// Whether Claude Code may write `text` down in other words: the path of a
+/// picture becomes `[Image #1]` (it looks at each line, and at each piece of
+/// one that begins with a path), a letter with its mark apart becomes one
+/// letter, and signs nobody sees are left out.
+fn rewritten(text: &str) -> bool {
+    let quote = ['"', '\''];
+    let picture = |piece: &str| {
+        let p = piece.trim().trim_matches(quote).to_lowercase();
+        [".png", ".jpg", ".jpeg", ".gif", ".webp"].iter().any(|e| p.ends_with(e))
+    };
+    let pictures = |line: &str| {
+        let begins = line.match_indices(' ').map(|(i, _)| i).filter(|i| line[i + 1..].trim_start_matches(quote).starts_with('/'));
+        begins.chain([line.len()]).any(|end| picture(&line[..end]))
+    };
+    let apart = |c| matches!(c, '\u{300}'..='\u{36f}' | '\u{1100}'..='\u{11ff}' | '\u{1ab0}'..='\u{1aff}' | '\u{1dc0}'..='\u{1dff}' | '\u{3099}' | '\u{309a}');
+    let unseen = |c| {
+        matches!(c, '\u{ad}' | '\u{61c}' | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{e0000}'..='\u{e0fff}')
+    };
+    text.lines().any(pictures) || text.chars().any(|c| apart(c) || unseen(c))
 }
 
 fn written_ms(path: &Path) -> Option<u64> {
@@ -186,7 +215,7 @@ mod tests {
                 user(81, "👍🏽"),
             ],
         );
-        let found = |text: &str, since_s: u64| in_transcripts(std::slice::from_ref(&p), text, ms(since_s), 1).unwrap();
+        let found = |text: &str, since_s: u64| in_transcripts(&[(p.clone(), true)], text, ms(since_s)).unwrap();
         for (text, since_s) in [("Then the life jackets.", 20), ("And the buoys.", 25), (long, 39), ("Close the gate.", 45), ("Count the oars.", 1), ("yes, but only the first.", 70), ("?", 75), ("👍🏽", 75)] {
             assert!(found(text, since_s), "{text}");
         }
@@ -206,15 +235,51 @@ mod tests {
     fn a_transcript_of_another_time_says_nothing() {
         let p = file("own", &[user(1, "Count the oars.")]);
         let written = written_ms(&p).unwrap();
-        let ask = |paths: &[PathBuf], prompt_ms| in_transcripts(paths, "Close the gate.", 0, prompt_ms);
-        assert_eq!(ask(std::slice::from_ref(&p), written - 60_000), Some(false), "written to since its last prompt");
-        assert_eq!(ask(std::slice::from_ref(&p), written + 60_000), None, "its last prompt went somewhere else");
-        assert_eq!(ask(std::slice::from_ref(&p), 0), None, "its hooks never spoke");
-        assert_eq!(ask(&[], 1), None);
-        assert_eq!(ask(&[p.with_file_name("gone.jsonl")], 1), None);
+        // What its hooks say, and the file Claude Code names for its process.
+        let ask = |hooks: Option<(&PathBuf, u64)>, process: Option<&PathBuf>| {
+            let t = json!({ "foreground": { "pid": 7 } });
+            let of_process = |pid| process.filter(|_| pid == 7).cloned();
+            in_transcripts(&may_write(&t, hooks.map(|(p, ms)| (p.clone(), ms)), of_process), "Close the gate.", 0)
+        };
+        assert_eq!(ask(Some((&p, written - 60_000)), None), Some(false), "written to since its last prompt");
+        assert_eq!(ask(Some((&p, written + 60_000)), None), None, "its last prompt went somewhere else");
+        assert_eq!(ask(Some((&p, 0)), None), None, "its hooks never spoke");
+        assert_eq!(ask(None, None), None);
+        let gone = p.with_file_name("gone.jsonl");
+        assert_eq!(ask(Some((&gone, 1)), None), None);
+        // A session without hooks, as a tower's: Claude Code names its file.
+        assert_eq!(ask(None, Some(&p)), Some(false));
+        assert_eq!(ask(Some((&PathBuf::new(), 0)), Some(&p)), Some(false));
+        assert_eq!(ask(Some((&gone, written)), Some(&p)), Some(false), "the hooks' one isn't there");
+        assert_eq!(ask(Some((&p, written + 60_000)), Some(&gone)), None, "the one it writes now can't be read");
         // There in either one of two is there.
         let other = file("own2", &[user(2, "Close the gate.")]);
-        assert_eq!(ask(&[p, other], written + 60_000), Some(true));
+        assert_eq!(ask(Some((&p, written)), Some(&other)), Some(true));
+        assert_eq!(ask(Some((&other, 0)), Some(&p)), Some(true));
+    }
+
+    /// What Claude Code writes down in other words isn't "not there": nobody
+    /// can tell. When it stands there as typed, it is there.
+    #[test]
+    fn a_text_written_down_in_other_words_may_be_there() {
+        let p = file("words", &[user(1, "[Image #1] Which boat is this?"), user(2, "Paint the T\u{fc}r."), user(3, "Draw it like \u{2600}\u{fe0f}")]);
+        let ask = |text: &str| in_transcripts(&[(p.clone(), true)], text, 0);
+        for text in [
+            "Which boat is this?\n/tmp/shed/boat.png",
+            "  \"/tmp/shed/The old boat.JPG\"  \nWhich boat is this?",
+            "/tmp/shed/boat.webp /tmp/shed/oars.txt",
+            "/tmp/shed/boat.gif '/tmp/shed/oars.txt'",
+            "Paint the Tu\u{308}r.",
+            "Paint\u{200b} the shed.",
+            "Paint the boat\u{ad}shed.",
+            "\u{feff}Paint the shed.",
+        ] {
+            assert_eq!(ask(text), None, "{text:?}");
+        }
+        for text in ["Is /tmp/shed/boat.png the old one?", "Save it as boat.png, then stop.", "Paint the \u{fc}ber boat.", "Look at /tmp/shed/oars.txt"] {
+            assert_eq!(ask(text), Some(false), "{text:?}");
+        }
+        assert_eq!(ask("Draw it like \u{2600}\u{fe0f}"), Some(true));
     }
 
     /// Only the end is read, as far back as the message was typed.

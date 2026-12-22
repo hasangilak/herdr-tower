@@ -367,6 +367,11 @@ impl Item {
                 Ok(())
             }
             (ItemEv::Retarget { session, name, created_ms }, _) => {
+                // Another start: what was tried before says nothing about it. (The same session again:
+                // its transcript is asked first whether it came after all.)
+                if self.session != session {
+                    self.first_ms = None;
+                }
                 self.session = session;
                 self.name = name;
                 self.created_ms = created_ms;
@@ -374,8 +379,6 @@ impl Item {
                 self.parked_ms = None;
                 self.gone_told = false;
                 self.tries = 0;
-                // Another start: what was tried before says nothing about it.
-                self.first_ms = None;
                 self.turn_before = None;
                 self.lost.clear();
                 Ok(())
@@ -2043,7 +2046,10 @@ impl SendQueue {
     fn lost(&self, h: &dyn Sessions, b: &mut Book, id: u64, s: &Session) {
         let now = crate::history::now_ms();
         let Some(i) = b.items.iter_mut().find(|i| i.id == id) else { return };
-        let _ = i.apply(ItemEv::Lost { now_ms: now });
+        if let Err(e) = i.apply(ItemEv::Lost { now_ms: now }) {
+            eprintln!("[queue] #{id} didn't reach {}, and can't wait again: {e}", s.address);
+            return;
+        }
         let times = i.lost.len();
         eprintln!("[queue] #{id} was typed into {} and didn't reach it ({times} of {LOST_TRIES})", s.address);
         if times < LOST_TRIES {
@@ -3588,6 +3594,30 @@ mod tests {
             q.tick(&h);
             assert_eq!((h.sent().len(), q.items().len(), h.recorded("delivered").len()), (1, 0, 1), "restart {restart}, rode {rode}");
             assert_eq!(q.lock().riders.is_empty(), rode, "restart {restart}, rode {rode}");
+        }
+    }
+
+    /// Lost three times, and there after all: sent to the same session again
+    /// by hand, it counts as delivered and isn't typed. In another session the
+    /// same words are somebody else's.
+    #[test]
+    fn one_that_came_after_all_is_not_typed_again_by_hand() {
+        for (to, typed) in [("t5", 3), ("t7", 4)] {
+            let (q, _d) = queue();
+            let h = Fake::default();
+            h.set("t5", "idle");
+            h.set("t7", "idle");
+            h.swallow("t5", 3, false);
+            let (Added::Queued { id, .. }, ..) = q.add_with(&h, "t5", "Paint the boat shed.", &[], None).unwrap() else { panic!() };
+            for _ in 0..5 {
+                later(&q);
+                q.tick(&h);
+            }
+            assert_eq!((h.sent().len(), q.items()[0].parked.clone()), (3, Some(ParkWhy::NotTaken)));
+            h.reached.lock().unwrap().insert(to.into(), vec![(crate::history::now_ms(), "Paint the boat shed.".into())]);
+            q.retarget_with(&h, id, to).unwrap();
+            q.tick(&h);
+            assert_eq!((h.sent().len(), q.items().len(), h.recorded("delivered").len()), (typed, 0, 1), "{to}");
         }
     }
 
