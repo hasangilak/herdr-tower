@@ -668,6 +668,7 @@ impl Decision {
             "summary": crate::gist::summary(self),
             "full": crate::gist::more(self),
             "why": self.why,
+            "does": crate::stakes::does(self),
             "options": options,
             "scores": self.scores,
             "pick": self.pick().map(|o| o.label.clone()),

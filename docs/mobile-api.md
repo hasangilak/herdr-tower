@@ -1187,6 +1187,7 @@ of one repo waiting for a merge in one space are one decision.
   "full": "",                        // all there is to read, when the card shows less of it: offer it ("Full message")
   "detail": "",                      // more to read before deciding: the command, the plan; "" when none
   "why": "design",
+  "does": [],                        // what an answer does that can't be taken back: "merge", "deploy", "delete", "spend", "secrets"
   "options": [
     {"label": "Tabs", "why": "matches the mock", "pick": true},
     {"label": "A sidebar", "why": "more room for later sections", "pick": false}
@@ -1245,6 +1246,15 @@ On a `merge` card, offer a text field under its PRs ("Ask for a change to this P
   command has one a few seconds after it opens, what the command will do, and
   its `title` is that in one line ("Run the cart tests?"): show those, and
   the command (`full`, code, not markdown) on request only.
+- `does`: what an answer may do that can't be taken back, for a word in red
+  on the card ("deletes") and to keep it out of a notification: `merge`,
+  `deploy` (a merge into production too), `delete`, `spend`, `secrets`, in that order. It has only what
+  is certain (the verb that asks, the command, the category it was raised
+  under), so `[]` is no promise: answer from a notification only when `does`
+  is empty and `scores.risk` is `low` too. Not from `why`: a rule is careful, and
+  says "it deploys or releases" of a question that only reads production. A
+  word the app doesn't know: show nothing, and open the card. A tower from
+  before this has no `does`: open the card.
 - `full`: the whole text in markdown (up to 6000 characters), when the card
   shows less of it: a message or a command behind a `summary`, or a command
   whose `detail` is cut. Show it on request, under `title_full` when that is longer than the
