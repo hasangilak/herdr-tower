@@ -377,7 +377,9 @@ The panel and the full window's All spaces say three things, in this order
   the step it is at, and how long the space has been at work. A session that
   waits on its own screen, with no open card about it, doesn't move: its
   space is under **Standing still**, and "1 stands still" is in the line
-  under the title (`Missions::stand`; not one whose card is on hold).
+  under the title (`Missions::stand`; not one whose card is on hold). For
+  20 seconds after it stopped it still moves (`Stopped`): the tower reads what
+  it asks, and answers most itself.
 - **Finished in the last day** (`day::finished`): the receipts, what was
   merged (one row per space and branch, named by what the changes do) and the
   spaces that closed, newest first. A click shows all of a row. Only what was

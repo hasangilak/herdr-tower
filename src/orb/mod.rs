@@ -117,6 +117,8 @@ struct Tower {
     /// What was done to the queue from a window (an answer on its way, a
     /// merge under way), until the state says so too.
     acts: panel::Acts,
+    /// Since when each session waits on its own screen.
+    stopped: model::Stopped,
     /// Follow and mute as the user just set them, until the state agrees.
     marks: std::collections::HashMap<String, model::Marks>,
     /// The spaces the user follows, and those muted (`follow` and `mute` in
@@ -162,6 +164,7 @@ impl Tower {
             prs: Default::default(),
             deck: Default::default(),
             acts: Default::default(),
+            stopped: Default::default(),
             marks: Default::default(),
             follows: vec![],
             mutes: vec![],
@@ -209,6 +212,7 @@ impl Tower {
             model::settle_marks(&mut self.marks, state, &all, &self.follows, &self.mutes);
             self.count = model::count(&all, &model::muted_spaces(&all, state, &self.mutes, &self.marks));
             self.deck.sync(&all, now);
+            self.stopped.sees(state, now);
         } else {
             self.count = 0;
         }

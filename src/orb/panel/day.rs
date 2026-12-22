@@ -207,10 +207,20 @@ fn stands_words(s: &model::Stands) -> String {
     if s.held { format!("{} waits: its card is on hold", s.name) } else { format!("{} waits on its own screen, and no card asks you about it", s.name) }
 }
 
-/// What stands still while another session of the same space works.
-fn moving_trouble(m: &Mission) -> Vec<String> {
-    let jobs = m.workers().into_iter().filter(|s| s.job.as_ref().is_some_and(|j| j.stuck)).map(|s| format!("{}: its job may be stuck", s.name));
-    m.stands.iter().map(stands_words).chain(jobs).collect()
+/// Amber: it is the user's. On hold it is too, but they said "later".
+fn stands_color(s: &model::Stands) -> gpui::Hsla {
+    if s.held { glass().muted } else { rgb(AMBER).into() }
+}
+
+/// A space where a session waits and none works: it has a row of its own,
+/// with a card open for another session or not (`moving_bay` has the rest).
+fn stands_alone(m: &Mission) -> bool {
+    !m.stands.is_empty() && !m.at_work
+}
+
+/// The jobs of a space at work that may be stuck.
+fn stuck_jobs(m: &Mission) -> impl Iterator<Item = String> {
+    m.workers().into_iter().filter(|s| s.job.as_ref().is_some_and(|j| j.stuck)).map(|s| format!("{}: its job may be stuck", s.name))
 }
 
 /// "1 stands still": the spaces with a session that can't go on and no card
@@ -271,14 +281,13 @@ impl Panel {
     /// The spaces where nothing moves and a session waits for an answer no
     /// open card asks for: a row each, with who waits and why.
     pub(super) fn standing_bay(&mut self, missions: &Missions, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let still: Vec<&Mission> = missions.open.iter().filter(|m| m.chip() == Chip::Stands && !m.at_work).collect();
+        let still: Vec<&Mission> = missions.open.iter().filter(|m| stands_alone(m)).collect();
         if still.is_empty() {
             return None;
         }
         let mut rows = v_flex().w_full().rounded(px(14.0)).bg(rgba(SOFT));
         for (i, m) in still.into_iter().enumerate() {
             let name = m.name.clone();
-            let ours = m.stands.iter().any(|s| !s.held);
             rows = rows.child(
                 h_flex()
                     .id(SharedString::from(format!("still-{}", m.name)))
@@ -298,7 +307,7 @@ impl Panel {
                             .min_w_0()
                             .gap(px(1.0))
                             .child(div().truncate().text_size(px(14.0)).line_height(px(19.0)).font_weight(FontWeight::SEMIBOLD).child(m.name.clone()))
-                            .children(m.stands.iter().map(|s| div().text_size(px(13.5)).line_height(px(18.0)).when(ours && !s.held, |el| el.text_color(rgb(AMBER))).child(stands_words(s)))),
+                            .children(m.stands.iter().map(|s| div().text_size(px(13.5)).line_height(px(18.0)).text_color(stands_color(s)).child(stands_words(s)))),
                     )
                     .on_click(cx.listener(move |this, _, window, cx| this.show_space(name.clone(), window, cx))),
             );
@@ -352,7 +361,7 @@ impl Panel {
                             )
                             .when(!words.is_empty(), |el| el.child(div().text_size(px(13.5)).line_height(px(18.0)).line_clamp(2).child(words)))
                             .child(div().text_size(px(12.5)).line_height(px(17.0)).text_color(g.muted).child(sub.join(" · ")))
-                            .children(moving_trouble(m).into_iter().map(|t| div().text_size(px(12.5)).line_height(px(17.0)).text_color(rgb(AMBER)).child(t))),
+                            .children(m.stands.iter().map(|s| (stands_words(s), stands_color(s))).chain(stuck_jobs(m).map(|t| (t, rgb(AMBER).into()))).map(|(t, color)| div().text_size(px(12.5)).line_height(px(17.0)).text_color(color).child(t))),
                     )
                     .on_click(cx.listener(move |this, _, window, cx| this.show_space(name.clone(), window, cx))),
             );
@@ -576,8 +585,11 @@ mod tests {
         let words = |list: Vec<Mission>| still_words(&Missions { open: list, ..Default::default() });
         assert_eq!(words(vec![m(vec![])]), None);
         assert_eq!(words(vec![m(vec![stands(false)]), m(vec![stands(true)])]).as_deref(), Some("1 stands still"), "one on hold is the user's own doing");
-        assert_eq!(moving_trouble(&m(vec![stands(false)])), ["api waits on its own screen, and no card asks you about it"]);
-        assert_eq!(moving_trouble(&m(vec![stands(true)])), ["api waits: its card is on hold"]);
+        assert_eq!(stands_words(&stands(false)), "api waits on its own screen, and no card asks you about it");
+        assert_eq!(stands_words(&stands(true)), "api waits: its card is on hold");
+        // What the line counts has a row, with a card open in the same space too.
+        assert!(stands_alone(&Mission { needs: 1, ..m(vec![stands(false)]) }));
+        assert!(!stands_alone(&Mission { at_work: true, ..m(vec![stands(false)]) }), "it is under what moves then");
     }
 
     #[test]

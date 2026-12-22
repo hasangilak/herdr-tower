@@ -1372,6 +1372,32 @@ pub fn adapt_missions(spaces: &Spaces, live: &[Live], known: &[String], agents: 
     out
 }
 
+/// Since when each session waits on its own screen, as this window saw it: the
+/// tower needs a moment to read what a dialog asks, and answers most itself.
+#[derive(Default)]
+pub struct Stopped(Option<HashMap<String, u64>>);
+
+impl Stopped {
+    /// How long one that just stopped still counts as moving.
+    const MOMENT_MS: u64 = 20_000;
+
+    /// A state came in at `now`. What the first one has may wait since long ago.
+    pub fn sees(&mut self, state: &Value, now: u64) {
+        let known = self.0.take();
+        let since = if known.is_some() { now } else { 0 };
+        let known = known.unwrap_or_default();
+        let spaces = state["missions"]["spaces"].as_array().into_iter().flatten().flat_map(|m| m["sessions"].as_array().into_iter().flatten());
+        let all = spaces.chain(state["agents"].as_array().into_iter().flatten()).filter(|s| s["status"] == "blocked");
+        self.0 = Some(all.filter_map(|s| s["address"].as_str()).map(|a| (a.to_string(), known.get(a).copied().unwrap_or(since))).collect());
+    }
+
+    /// Those (by address) that stopped a moment ago. (An open
+    /// window draws itself every second, so it sees the moment end.)
+    pub fn just(&self, now: u64) -> impl Iterator<Item = String> + '_ {
+        self.0.iter().flatten().filter(move |(_, at)| now.saturating_sub(**at) < Self::MOMENT_MS).map(|(a, _)| a.clone())
+    }
+}
+
 /// The sessions (by address) the daemon's state has a card of the user's for.
 pub fn asked(state: &Value) -> HashSet<String> {
     let sessions = state["decisions"].as_array().into_iter().flatten().flat_map(|d| d["sessions"].as_array().into_iter().flatten());
@@ -2504,6 +2530,23 @@ mod tests {
         let m = missions(&state, &spaces, &live, &known, &[]);
         assert_eq!((m.open[0].done_when.as_str(), m.open[0].standing, m.open[1].ready(), m.open[1].report.as_str()), ("the plan is agreed", true, true, "Released."));
         assert_eq!(m.quiet, ["empty"]);
+    }
+
+    #[test]
+    fn a_session_that_just_stopped_has_a_moment_before_it_stands_still() {
+        let with = |list: &[&str]| json!({ "missions": { "spaces": [{ "sessions": list.iter().map(|a| json!({ "address": a, "status": "blocked" })).collect::<Vec<_>>() }] }, "agents": [{ "address": "t9", "status": "working" }] });
+        let mut s = Stopped::default();
+        let just = |s: &Stopped, now| s.just(now).collect::<Vec<_>>();
+        s.sees(&with(&["t1"]), 100_000);
+        assert!(just(&s, 100_000).is_empty(), "it waited before this window was there");
+        s.sees(&with(&["t1", "t2"]), 200_000);
+        assert_eq!(just(&s, 210_000), ["t2"]);
+        s.sees(&with(&["t1", "t2"]), 215_000);
+        assert!(just(&s, 220_000).is_empty(), "its moment began when it stopped, not with each state");
+        // Answered, and stopped again: a new moment.
+        s.sees(&with(&["t1"]), 230_000);
+        s.sees(&with(&["t1", "t2"]), 240_000);
+        assert_eq!(just(&s, 241_000), ["t2"]);
     }
 
     fn send(target: &str) -> Send {
