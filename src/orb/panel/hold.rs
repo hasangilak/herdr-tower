@@ -81,6 +81,7 @@ impl Panel {
         let open = self.hold.field.as_ref().is_some_and(|(i, _)| *i == d.id);
         div()
             .id(SharedString::from(format!("hold-{id}")))
+            .debug_selector(|| format!("hold-{id}"))
             .flex_none()
             .px(px(9.0))
             .py(px(1.0))
