@@ -1925,23 +1925,24 @@ pub(crate) fn asks_the_user(sentence: &str) -> bool {
 pub(crate) fn hands_over(sentence: &str) -> bool {
     let l = format!(" {} ", sentence.to_lowercase().replace([',', ';', ':', '(', ')', '"', '\''], " "));
     // Nothing for them to do.
-    let nothing = ["do not need", "no need", "nothing for you", "nothing to do", "no action", "you can ignore", "not needed"];
+    let nothing = ["do not need", "no need", "nothing for you", "nothing to do", "no action", "you can ignore", "not needed", "nothing waits for you", "nichts wartet auf d"];
     if nothing.iter().any(|n| l.contains(n)) {
         return false;
     }
     if OUTRIGHT.iter().any(|p| l.contains(p)) {
         return true;
     }
-    let to_user = [" you ", " your ", " the user ", " du ", " dich ", " dein ", " deine "].iter().any(|w| l.contains(w));
+    let to_user = [" you ", " your ", " the user ", " du ", " dich ", " dein ", " deine ", " deinen "].iter().any(|w| l.contains(w));
     let act = [
         "merge", "approv", "review", "test", "decide", "decision", "confirm", "sign off", "sign-off", "log in", "login", "click", "verify",
-        "check", "look at", "restart", "install", "freigeb", "freigabe", "prüf", "entscheid", "bestätig", "teste",
+        "check", "look at", "restart", "install", "mergt", "freigeb", "freigabe", "prüf", "entscheid", "bestätig", "teste",
     ]
     .iter()
     .any(|w| l.contains(w));
     let ask = [
         " need to ", " needs to ", " must ", " please ", " once you", " when you", " after you", " as soon as you", "ready for you", "for you to ",
         " have to ", " has to ", "can you ", "could you ", " wait for ", " waiting ", " i'll wait", " bitte ", " musst ", " sobald du", " warte ",
+        " waits for you ", " waits for your ", " wartet auf dich ", " wartet auf dein",
     ]
     .iter()
     .any(|w| l.contains(w));

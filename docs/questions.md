@@ -179,6 +179,13 @@ card of its own. With no word from the brain
 in time it is the user's card as it is ("maybe, no recommendation came in
 time").
 
+A session's own words are held to the same (`decisions::merge_ask`): what is
+to be merged is the PR itself, into its own base. "Please merge dev into
+main", "once you merge main into it", "dev waits for your merge" and the same
+in German are a card and an alert of their own, though the message names one
+PR only; that PR's merge doesn't close a wait for a release. In doubt it is a
+card of its own.
+
 It needs the user as a blocked session does:
 
 - a `text` question set whose question is that sentence, `decision:

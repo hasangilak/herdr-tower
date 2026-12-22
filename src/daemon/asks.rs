@@ -1697,7 +1697,9 @@ impl Asks {
             i.sets
                 .iter()
                 .filter(|s| s.session == pr.session || (pr.space.is_some() && s.space == pr.space))
-                .filter(|s| about_pr(s, &pr.repo, pr.number) || (s.status != "answered" && merge_wait(s, &pr.repo, pr.number)))
+                // ("Once #12 is in, please merge dev into main" waits all the more now.)
+                .filter(|s| !(questions::is_wait(&s.reason) && crate::decisions::branch_into_branch(&wait_words(s))))
+                .filter(|s| about_pr(s, &pr.repo, pr.number) || (s.status != "answered" && merge_wait(s, &pr.repo, pr.number, &pr.base)))
                 .map(|s| (s.session.clone(), s.id.clone()))
                 .collect()
         };
@@ -1724,7 +1726,7 @@ impl Asks {
                 .filter(|s| questions::is_wait(&s.reason) && s.status != "answered")
                 .filter_map(|s| {
                     let space = |m: &Option<String>| m.as_deref().map(str::to_lowercase) == s.space.as_deref().map(str::to_lowercase);
-                    let (id, ..) = merges.iter().find(|(_, sp, prs)| space(sp) && prs.iter().any(|(repo, n)| merge_wait(s, repo, *n)))?;
+                    let (id, ..) = merges.iter().find(|(_, sp, prs)| space(sp) && prs.iter().any(|(repo, n, base)| merge_wait(s, repo, *n, base)))?;
                     Some((s.session.clone(), s.id.clone(), id.clone()))
                 })
                 .collect()
@@ -2919,17 +2921,21 @@ pub fn about_pr(set: &QuestionSet, repo: &str, number: u64) -> bool {
     open.iter().all(|q| names_pr(q, repo, number))
 }
 
-/// A "waits for you" set that is wholly the merge of `repo`#`number`, as
-/// the tower's hold of a wait under review reads it (`decisions::merge_asked`):
+/// All that a "waits for you" set asks: its title and its questions.
+fn wait_words(set: &QuestionSet) -> String {
+    format!("{} {}", set.title, set.tabs.iter().map(|t| t.question.as_str()).collect::<Vec<_>>().join(" "))
+}
+
+/// A "waits for you" set that is wholly the merge of `repo`#`number` into
+/// its `base`, as the tower's hold of a wait under review reads it (`decisions::merge_asked`):
 /// the PR may be named in its message only. Its merge card takes it in, and
 /// its merge settles it.
-pub fn merge_wait(set: &QuestionSet, repo: &str, number: u64) -> bool {
+pub fn merge_wait(set: &QuestionSet, repo: &str, number: u64, base: &str) -> bool {
     if !questions::is_wait(&set.reason) {
         return false;
     }
-    let request = format!("{} {}", set.title, set.tabs.iter().map(|t| t.question.as_str()).collect::<Vec<_>>().join(" "));
     let message = if set.message.is_empty() { &set.detail } else { &set.message };
-    crate::decisions::merge_asked(&set.reason, &request, set.tabs.len(), message, repo, number)
+    crate::decisions::merge_asked(&set.reason, &wait_words(set), set.tabs.len(), message, repo, number, base)
 }
 
 pub fn names_pr(text: &str, repo: &str, number: u64) -> bool {
@@ -4867,6 +4873,51 @@ mod tests {
         d.sync_prs(&[pr(Some("reviewing"))]);
         read(&a, "Merge PR #12?");
         assert_eq!((d.list(None, false)["count"].as_u64(), user.lock().unwrap().len()), (Some(0), 0), "its review runs: held, and unsaid");
+    }
+
+    /// A session's own words that ask for a branch to be merged into a branch
+    /// (a release), or a branch into the PR, are not the merge of the one PR
+    /// its message names: a card and an alert of their own, whether that PR
+    /// has its merge card or its review runs. The PR's merge leaves them.
+    #[test]
+    fn a_wait_for_a_branch_to_be_merged_is_never_lost_in_a_prs_merge_card() {
+        const HEAD: &str = "PR #12 has the price list: https://github.com/acme/shop/pull/12";
+        for words in [
+            "Please merge dev into main.",
+            "Waiting for you to merge dev into main.",
+            "Once you merge main into it, I go on.",
+            "It waits for your merge of dev into main.",
+            "You need to merge main into PR #12 first.",
+            "Dev is ready and waits for your merge into main.",
+            "Once #12 is in, please merge dev into main.",
+            "The release, dev into main, is waiting for your merge.",
+            "Bitte merge dev in main.",
+            "Bitte dev in main mergen.",
+            "Ich warte auf deinen Merge von dev in main.",
+            "Sobald du main in #12 gemergt hast, mache ich weiter.",
+            "Du musst noch dev in main mergen.",
+            "Das Release wartet auf dich: dev in main mergen.",
+        ] {
+            for base in ["dev", "main"] {
+                for review in [None, Some("reviewing")] {
+                    let (a, d, user) = deciding(|| crate::tell::Level::Decisions);
+                    let pr = shop_pr(12, base, review);
+                    d.sync_prs(std::slice::from_ref(&pr));
+                    let message = format!("{HEAD}\n\n{words}");
+                    let req = questions::waits_for_user(&message).unwrap_or_else(|| panic!("no wait in it: {words}"));
+                    let set = a.waiting_in(Some("Shop".into()), "tw-x1", "web", None, &message, &req, "", false, false).unwrap();
+                    a.fold_waits_into_merges();
+                    let there = || (a.get(&set.id).is_some(), d.list(None, false)["count"].as_u64());
+                    assert_eq!((there(), user.lock().unwrap().len()), ((true, Some(if review.is_some() { 1 } else { 2 })), 1), "{review:?}, into {base}: {words}");
+                    let merged = crate::prs::Pr { state: "merged".into(), waiting: false, closed_ms: Some(crate::history::now_ms()), ..pr };
+                    d.sync_prs(std::slice::from_ref(&merged));
+                    a.settled_by_merge(&merged, "github");
+                    // (What was to go into #12 is over with it.)
+                    let stays = !words.contains("into it") && !words.contains("in #12") && !words.contains("into PR #12");
+                    assert_eq!(there(), (stays, Some(stays as u64)), "{review:?}, #12 merged into {base}: {words}");
+                }
+            }
+        }
     }
 
     fn shop_pr(n: u64, base: &str, status: Option<&str>) -> crate::prs::Pr {

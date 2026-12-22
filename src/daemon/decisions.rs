@@ -448,8 +448,10 @@ impl Decisions {
         lock(&self.book).held_merge_prs()
     }
 
-    pub fn open_merges(&self) -> Vec<(String, Option<String>, Vec<(String, u64)>)> {
-        lock(&self.book).open.iter().filter(|d| d.kind == decisions::Kind::Merge).map(|d| (d.id.clone(), d.space.clone(), d.prs.iter().map(|p| (p.repo.clone(), p.number)).collect())).collect()
+    /// The open merge cards: the card, its space, and its PRs (repo, number, base).
+    #[allow(clippy::type_complexity)]
+    pub fn open_merges(&self) -> Vec<(String, Option<String>, Vec<(String, u64, String)>)> {
+        lock(&self.book).open.iter().filter(|d| d.kind == decisions::Kind::Merge).map(|d| (d.id.clone(), d.space.clone(), d.prs.iter().map(|p| (p.repo.clone(), p.number, p.base.clone())).collect())).collect()
     }
 
     /// `tower raise`: the decision it is, as it stands, and whether the user
