@@ -1061,7 +1061,10 @@ impl Daemon {
                 }
                 self.ears.control(mic::Ctl::Mode(mode));
             }
-            Request::Ask { text, space } => {
+            Request::Ask { text, space, from } => {
+                if let Some(done) = self.asked_by_another(&text, space.as_deref(), from.as_deref()) {
+                    return done;
+                }
                 timing::start("asked");
                 // Asked in a space's view: its own brain's, when it has one that can take it.
                 if let Err(e) = stt::deliver_to(&self.shared, &self.mouth, &text, ack_delay(&self.cfg), None, "mac", space.as_deref(), false) {

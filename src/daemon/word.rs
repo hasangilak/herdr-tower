@@ -4,6 +4,9 @@
 //! only on what they said to it since the thing came up: it works on those
 //! words now, or it gives them (`--user-said`) and they are among what it
 //! heard. Else it is refused, in one sentence, and what waits stays as it was.
+//! What a session or a tower has `tower ask` say is its own message, none of
+//! theirs (`asked_by_another`), and a plan's question on their card is
+//! answered (`tower plan answer`) by the same rule.
 //!
 //! The phone never comes through here (its requests are the daemon's own,
 //! `desk`), nor does `tower recommend`: its own rules decide what the tower
@@ -155,6 +158,15 @@ fn runs_an_agent(t: &Value) -> bool {
     argv(&t["argv"], usize::MAX) || argv(&t["foreground"]["argv"], 2)
 }
 
+/// A plan's question answered by a command, as the answer to its card that it
+/// is. None: anything else, or a question that isn't on a card (`card`).
+fn plan_answer(req: &Request, card: &dyn Fn(&str, &str) -> Option<String>) -> Option<Request> {
+    let Request::Plan { action, id, body: Some(b), .. } = req else { return None };
+    let word = |k: &str| b[k].as_str().map(String::from);
+    let target = (action == "answer").then(|| card(id, &word("question")?)).flatten()?;
+    Some(Request::Answer { target, answers: Value::Null, submit: true, from: word("from"), said: word("said").unwrap_or_default() })
+}
+
 /// What waits for the user under a name, and since when it asks what it asks now.
 #[derive(Debug, Clone, PartialEq)]
 enum Waits {
@@ -235,6 +247,29 @@ fn tower_of(caller: &Caller) -> Result<&str, String> {
     }
 }
 
+/// Whose `tower ask` is, when it isn't the user's own.
+#[derive(Debug, PartialEq)]
+enum Asker {
+    /// A session, or a tower: a message of its own.
+    Another,
+    /// The tower it is meant for.
+    Itself,
+    /// A terminal is named, and it can't be told whose.
+    Unknown,
+}
+
+/// Who has `tower ask` say something to the tower called `to`. None: the
+/// user, in a window, in a shell of their own, or in one outside Herdr
+/// (`from`: none), as they always could.
+fn asker(caller: &Caller, from: Option<&str>, to: &str) -> Option<Asker> {
+    match caller {
+        Caller::User => None,
+        Caller::Unknown => from.is_some_and(|f| !f.trim().is_empty()).then_some(Asker::Unknown),
+        Caller::Brain(b) | Caller::Note(b) if b == to => Some(Asker::Itself),
+        Caller::Brain(_) | Caller::Note(_) | Caller::Session(_) => Some(Asker::Another),
+    }
+}
+
 impl Daemon {
     /// `tower take-back <id> --why`: a tower takes back its own raise that is
     /// moot. It needs no word of the user's: nothing is answered or sent.
@@ -249,9 +284,29 @@ impl Daemon {
         }
     }
 
+    /// `tower ask` run by a session or a tower: its message, as `tower queue`
+    /// sends it, and never something the user said. None: the user's own.
+    pub(super) fn asked_by_another(&self, text: &str, space: Option<&str>, from: Option<&str>) -> Option<Response> {
+        let space = space.map(str::trim).filter(|s| !s.is_empty()).map(|s| brains::space_named(&self.shared, s));
+        let to = brains::target(space.as_deref());
+        Some(match asker(&giver(from).0, from, &to.name)? {
+            Asker::Another => {
+                // Its space has no tower of its own: the main one gets it, with the space named.
+                let text = space.as_deref().filter(|_| to.space.is_none()).map_or(text.to_string(), |s| brains::in_space(s, text));
+                self.queue("add", &to.terminal, &text, None, &[], None, from)
+            }
+            Asker::Itself => Response::err("tower ask is for the user: you are the tower it would ask"),
+            Asker::Unknown => Response::err("the tower can't tell whose terminal this comes from: tower queue <a session, or tower> \"<text>\" sends a message"),
+        })
+    }
+
     /// `req`, as it may be carried out: what only the user decides comes from
     /// them, or on their word (`as_theirs`). Err: why not, for who asked.
     pub(super) fn on_their_word(&self, req: Request) -> Result<Request, String> {
+        // A plan's question that is on a card of theirs is answered as the card is.
+        if let Some(card) = plan_answer(&req, &|plan, q| self.decisions.plan_card(plan, q)) {
+            return self.on_their_word(card).map(|_| req);
+        }
         let (Request::Answer { from, .. } | Request::Dismiss { from, .. } | Request::Hold { from, .. }) = &req else { return Ok(req) };
         let (caller, word) = giver(from.as_deref());
         as_theirs(req, &caller, &word, &|target| {
@@ -389,6 +444,41 @@ mod tests {
         }
         // They said to wait, and the same words don't let it go again.
         assert!(as_theirs(hold(CARD, "", true), &tower(true), &word(true, &[(UP + 50, "not now")]), &waits).is_err());
+    }
+
+    /// What a session has `tower ask` say is its own message: the tower heard it as the user's, and dismissed a card on it.
+    #[test]
+    fn a_session_that_asks_the_tower_is_not_the_user() {
+        let session = Caller::Session("t5".into());
+        assert_eq!(asker(&session, Some("t5"), "tower"), Some(Asker::Another));
+        assert_eq!(asker(&tower(false), Some("t2"), "tower"), Some(Asker::Another), "a space's to the main one");
+        assert_eq!((asker(&tower(true), Some("t2"), "tower-shop"), asker(&tower(false), Some("t2"), "tower-shop")), (Some(Asker::Itself), Some(Asker::Itself)));
+        assert_eq!(asker(&Caller::Unknown, Some("t98"), "tower"), Some(Asker::Unknown));
+        // The user: in a shell of their own, in a window or a shell outside Herdr (no terminal).
+        for (caller, from) in [(Caller::User, Some("t1")), (Caller::Unknown, None), (Caller::Unknown, Some(" "))] {
+            assert_eq!(asker(&caller, from, "tower"), None, "{caller:?}");
+        }
+        let source = include_str!("mod.rs");
+        let ask = &source[source.find("Request::Ask {").unwrap()..];
+        assert!(ask.find("self.asked_by_another(").unwrap() < ask.find("stt::deliver_to(").unwrap(), "before it is heard as theirs");
+        assert!(include_str!("../orb/panel/cli.rs").contains("env_remove(\"HC_TERMINAL_ID\")"), "a window's is the user's");
+    }
+
+    #[test]
+    fn a_plans_question_on_their_card_is_answered_as_the_card() {
+        use serde_json::json;
+        let plan = |action: &str, body: Value| -> Request { serde_json::from_value(json!({ "cmd": "plan", "action": action, "id": "p9", "body": body })).unwrap() };
+        let card = |plan: &str, q: &str| (plan == "p9" && q == "q6").then(|| CARD.to_string());
+        let given = json!({ "question": "q6", "answer": "its own call", "by": "you", "from": "t1", "said": "yes, its own call" });
+        let as_card = plan_answer(&plan("answer", given.clone()), &card).unwrap();
+        assert!(matches!(&as_card, Request::Answer { target, from: Some(f), said, .. } if target == CARD && f == "t1" && said == "yes, its own call"), "{as_card:?}");
+        // On a note it is refused; on their words it goes through.
+        assert!(as_theirs(as_card.clone(), &tower(false), &word(false, &[]), &waits).is_err());
+        assert!(as_theirs(as_card, &tower(false), &word(false, &[(UP + 5, "Yes, its own call.")]), &waits).is_ok());
+        // One that isn't on a card is the tower's to answer (90/10), and nothing else of a plan's is asked.
+        assert!(plan_answer(&plan("answer", json!({ "question": "q7", "answer": "yes", "by": "tower" })), &card).is_none());
+        assert!(plan_answer(&plan("ask", given), &card).is_none());
+        assert!(plan_answer(&plan("show", Value::Null), &card).is_none());
     }
 
     #[test]

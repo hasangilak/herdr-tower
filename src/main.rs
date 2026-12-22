@@ -1056,6 +1056,7 @@ enum Cmd {
     Mode { mode: String },
     /// Send text to the brain as if spoken. `--space <space>`: to that space's own brain, when it
     /// has one that can take it (else to the main brain, with the space named).
+    /// Run by a session or a tower it goes in as that one's message, as `tower queue` sends it.
     Ask {
         /// The space it is asked in (its name or a part of it).
         #[arg(long)]
@@ -1636,7 +1637,7 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Talk { action } => ok(Request::Talk { action }),
         Cmd::Cancel => ok(Request::Cancel),
         Cmd::Mode { mode } => ok(Request::Mode { mode }),
-        Cmd::Ask { space, text } => ok(Request::Ask { text: text.join(" "), space: space.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) }),
+        Cmd::Ask { space, text } => ok(Request::Ask { text: text.join(" "), space: space.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()), from: peers::caller() }),
         Cmd::Job { action, terminal, text, status } => {
             let text = text.join(" ");
             match action.as_str() {
