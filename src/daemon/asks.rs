@@ -2052,10 +2052,12 @@ impl Asks {
             let waits = recs.first().and_then(|r| r.options.first()).is_some_and(|o| crate::deploys::said(&o.label, true) == Some(crate::deploys::Said::Wait));
             if set.kind == "text" { self.deploy_read(&probe).filter(|r| !waits || matches!(r, crate::deploys::Read::Held(_))) } else { self.deploy_read(&set) }
         };
+        let own_pr = self.own_pr(&set);
         let set = {
             let mut i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let policy = i.policy.clone();
             let Some(s) = i.sets.iter_mut().find(|s| s.id == id) else { bail!("no open question set {id}") };
+            s.own_pr = own_pr;
             if let Some(t) = tabs {
                 s.title = t.first().map(|t| t.question.clone()).unwrap_or_default();
                 s.tabs = t;
@@ -2111,7 +2113,8 @@ impl Asks {
     /// user (unless they asked to decide everything): a prompt that only
     /// writes Claude's own memory or notes (`questions::memory_yes`, its
     /// plain one-time yes), the session opening its own PR, its branch
-    /// pushed for it (`questions::open_pr_yes`), and starting a dev deploy
+    /// pushed for it (`questions::open_pr_yes`): both only when it knows every
+    /// part of the command (`ownyes`); and starting a dev deploy
     /// or adding the deploy label (`deploys::read`). Whether it did.
     fn own_yes(&self, set: &QuestionSet) -> bool {
         let Some(yes) = self.own_yes_of(set) else { return false };
@@ -2414,12 +2417,34 @@ impl Asks {
         }
         if let Some(why) = questions::must_escalate(now) {
             // The tower's own yes (the session's own PR) still holds on the screen as it is now: that yes only.
-            let own = self.own_yes_of(now).is_some_and(|y| matches!(answers, [a] if a.tab == 0 && a.choice == y.choice));
-            if !own {
+            // A push it doesn't know every part of was the brain's to look at, and the score's.
+            let holds = match self.own_yes_of(now) {
+                Some(y) => matches!(answers, [a] if a.tab == 0 && a.choice == y.choice),
+                None => self.own_pr(now) && questions::must_escalate(&QuestionSet { own_pr: true, ..now.clone() }).is_none(),
+            };
+            if !holds {
                 return Err(why.into());
             }
         }
         questions::safe_auto(now, answers).map(|(a, _)| a)
+    }
+
+    /// By its words `set` only pushes the session's branch and opens its PR
+    /// (`questions::pr_by_words`): for the brain and the score, not the user by itself.
+    fn own_pr(&self, set: &QuestionSet) -> bool {
+        set.kind == "claude-permission" && questions::may_open_pr(set) && (self.pr_place)(set).is_some_and(|at| questions::pr_by_words(set, &at))
+    }
+
+    /// Why the tower's own yes to `known` (`own_yes`) isn't one to `now`, the
+    /// dialog as it is just before the keys go in: the same rule is asked
+    /// again, and must give the same yes. None: it does, or the yes wasn't the tower's own.
+    fn own_yes_gone(&self, known: &QuestionSet, now: &QuestionSet) -> Option<String> {
+        // What its command was read to do: the one on screen now, with its scripts as they are now.
+        if known.reason.starts_with(COMMAND_YES) {
+            return self.command_yes(now).is_none().then(|| "its command, or a script it runs, changed since the tower read it".into());
+        }
+        let own = known.kind == "claude-permission" && (known.reason == MEMORY_YES || questions::is_pr_yes(&known.reason));
+        (own && self.own_yes_of(now).is_none_or(|y| y.why != known.reason)).then(|| "its command changed since the tower said yes to it, or has a part the tower doesn't know".into())
     }
 
     /// Marks the set `id` as being answered by `by`, unless the table says
@@ -2514,9 +2539,9 @@ impl Asks {
         if let Some(why) = questions::nothing_to_type(&now, &answers, &skipped, submit) {
             bail!("{why}");
         }
-        // A yes to what its command was read to do: the one on screen now, with its scripts as they are now.
-        if auto && known.as_ref().is_some_and(|k| k.reason.starts_with(COMMAND_YES)) && self.command_yes(&now).is_none() {
-            bail!(Held("its command, or a script it runs, changed since the tower read it".into()));
+        // The tower's own yes is one to this command, by the rule that gave it.
+        if auto && let Some(why) = known.as_ref().and_then(|k| self.own_yes_gone(k, &now)) {
+            bail!(Held(why));
         }
         let answers = if auto { self.recheck(&now, &answers).map_err(Held)? } else { answers };
         // Checked and marked at once: a second answer (the phone, the panel, the tower) waits its turn.
@@ -3022,7 +3047,7 @@ fn pr_place_of(set: &QuestionSet, live: &[serde_json::Value]) -> Option<question
     let repo = git(&["remote", "get-url", "origin"]).unwrap_or_default();
     let planned = set.space.as_deref().and_then(|space| crate::plans::planned_base(live, space, &repo));
     let base = planned.or_else(|| ["dev", "develop", "development"].iter().find(|b| git(&["rev-parse", "--verify", "-q", &format!("refs/remotes/origin/{b}")]).is_some()).map(|b| b.to_string()))?;
-    Some(questions::PrPlace { branch, base, default })
+    Some(questions::PrPlace { branch, base, default, dir: cwd })
 }
 
 /// Keeps the user's answers by what is asked (nothing without a file: tests).
@@ -3811,7 +3836,7 @@ mod tests {
     /// user's to answer, as is any once its PR is open.
     #[test]
     fn a_question_that_only_mentions_an_open_pr_reaches_the_user_and_isnt_answered_open_the_pr() {
-        let at = questions::PrPlace { branch: "bug-nightly/media-api".into(), base: "dev".into(), default: "main".into() };
+        let at = questions::PrPlace { branch: "bug-nightly/media-api".into(), base: "dev".into(), default: "main".into(), ..Default::default() };
         let (mut a, brain) = asks();
         let went = Arc::new(Mutex::new(vec![]));
         let w = went.clone();
@@ -4945,7 +4970,7 @@ mod tests {
     /// a merge or a PR into main still goes to the user, whatever the brain says.
     #[test]
     fn opening_the_sessions_own_pr_into_dev_is_answered_by_the_tower_and_a_merge_or_main_escalates() {
-        let at = questions::PrPlace { branch: "feat/users-filter".into(), base: "dev".into(), default: "main".into() };
+        let at = questions::PrPlace { branch: "feat/users-filter".into(), base: "dev".into(), default: "main".into(), ..Default::default() };
         let wired = |policy: &str| {
             let (mut a, brain) = asks();
             let went = Arc::new(Mutex::new(vec![]));
@@ -5008,6 +5033,81 @@ mod tests {
         let text_recs = json!([{"question": "Open the PR and merge it?", "options": [{"label": "Yes", "why": "x", "choice": {"other": "Yes, open and merge it."}}]}]);
         assert_eq!(a.recommend_scored(&merge.id, &text_recs, Some("auto"), "routine", false, &said).unwrap().decision.as_deref(), Some("escalate"));
         assert!(went.lock().unwrap().is_empty());
+    }
+
+    /// A push or a note with a part the tower doesn't know (`./ship.sh`) is no
+    /// instant yes: the brain is asked, and the score decides, not the user by
+    /// itself. And a yes given to the plain one doesn't hold for it, if that
+    /// is what the dialog shows when the keys would go in.
+    #[test]
+    fn a_part_the_tower_doesnt_know_goes_to_the_brain_and_ends_a_yes_given_before() {
+        let place = questions::PrPlace { branch: "feat/users-filter".into(), base: "dev".into(), default: "main".into(), dir: "/tmp/shop".into() };
+        let home = crate::config::home().to_string_lossy().into_owned();
+        let prompt = |command: &str, note: bool| {
+            let opt = |l: &str| questions::Opt { label: l.into(), ..Default::default() };
+            let mut detail = format!("Bash command\nRun it\n{}", command.lines().map(|l| format!("│ {l}")).collect::<Vec<_>>().join("\n"));
+            if note {
+                detail += &format!("\n│ Claude requested permissions to edit {home}/.claude/projects/-Users-me-Work-shop/memory/a.md which is a sensitive file.");
+            }
+            let mut set = QuestionSet {
+                id: "q-own".into(),
+                session: "t1own".into(),
+                kind: "claude-permission".into(),
+                title: "Allow: Run it?".into(),
+                detail,
+                tabs: vec![questions::Tab { question: "Do you want to proceed?".into(), options: vec![opt("Yes"), opt("No")], ..Default::default() }],
+                submit_state: "single".into(),
+                ..Default::default()
+            };
+            questions::set_command(&mut set, crate::calls::Call { command: command.into(), dir: "/tmp/shop".into(), ..Default::default() });
+            set
+        };
+        let wired = || {
+            let (mut a, brain) = asks();
+            let went = Arc::new(Mutex::new(vec![]));
+            let w = went.clone();
+            a.answers = Arc::new(move |_: &Asks, id: &str| w.lock().unwrap_or_else(|e| e.into_inner()).push(id.to_string()));
+            let place = place.clone();
+            a.pr_place = Arc::new(move |_: &QuestionSet| Some(place.clone()));
+            a.set_policy("normal");
+            (a, brain, went)
+        };
+        let recs = json!([{"tab": 0, "options": [{"label": "Yes", "why": "routine", "choice": 0}]}]);
+        let said = questions::Said { risk: Some(crate::scoring::Risk::Low), risk_why: "stays in its checkout".into(), confidence: Some(1.0), confidence_why: "routine".into(), ..Default::default() };
+        let yes = vec![Answer { tab: 0, choice: json!(0), attachments: vec![] }];
+        for (own, note) in [
+            ("git push -u origin feat/users-filter", false),
+            ("git push -u origin feat/users-filter && gh pr create --base dev --fill", false),
+            ("cat >> ~/.claude/projects/-Users-me-Work-shop/memory/a.md <<'EOF'\nx\nEOF", true),
+        ] {
+            // The plain one: at once, and still so when its keys go in.
+            let (a, brain, went) = wired();
+            let known = a.upsert(prompt(own, note));
+            assert_eq!(known.state.decision, Decision::Auto, "{own}");
+            assert!(went.lock().unwrap().len() == 1 && told(&brain, 1).is_empty(), "{own}");
+            assert_eq!(a.own_yes_gone(&known, &prompt(own, note)), None, "{own}");
+            // With a script beside it on the screen by then: held.
+            let more = prompt(&format!("./ship.sh\n{own}"), note);
+            assert!(a.own_yes_gone(&known, &more).is_some(), "{own}");
+            // The transcript's command is another than the screen's: held too.
+            let other = QuestionSet { command: more.command.clone(), ..prompt(own, note) };
+            assert!(a.own_yes_gone(&known, &other).is_some(), "{own}");
+
+            // Asked so from the start: the brain's, whose word and score decide.
+            let (a, brain, went) = wired();
+            assert_eq!(a.upsert(more.clone()).state.decision, Decision::Deciding, "{own}");
+            assert!(told(&brain, 1).len() == 1 && went.lock().unwrap().is_empty(), "{own}");
+            let s = a.recommend_scored(&more.id, &recs, Some("auto"), "routine", false, &said).unwrap();
+            assert_eq!(s.decision.as_deref(), Some("auto"), "{own}: {}", s.reason);
+            assert_eq!(a.own_yes_gone(&s, &more), None, "the brain's yes isn't the tower's own");
+            assert_eq!(a.recheck(&more, &yes).unwrap(), yes, "{own}");
+        }
+        // A push to a shared branch is the user's, whatever the brain says.
+        let (a, _, went) = wired();
+        let dev = prompt("./ship.sh; git push origin dev", false);
+        a.upsert(dev.clone());
+        assert_eq!(a.recommend_scored(&dev.id, &recs, Some("auto"), "routine", false, &said).unwrap().decision.as_deref(), Some("escalate"));
+        assert!(a.recheck(&dev, &yes).is_err() && went.lock().unwrap().is_empty());
     }
 
     /// A file prompt for a Claude folder (the memory edit through orca's

@@ -33,6 +33,11 @@ pub struct Simple {
     pub maybe: bool,
     /// It runs when the one before it went well (`&&`).
     pub chained: bool,
+    /// It is a side of a pipe, or left running (`&`): in a shell of its own.
+    pub apart: bool,
+    /// What it is fed is still the shell's to fill in (`<<EOF`, `<<< "$x"`):
+    /// the expansions in it, as in `words`.
+    pub fills: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -50,6 +55,12 @@ pub enum Step {
 pub struct Script {
     pub steps: Vec<Step>,
     pub functions: Vec<String>,
+    /// The shell works something out in it that is no step: `[[ … ]]`,
+    /// `(( … ))`, a `case`. (bash runs what a variable holds in `[[ $x -eq 1 ]]`.)
+    pub more: bool,
+    /// The variables that stand outside quotes: bash makes several words of
+    /// one with a blank in it.
+    pub bare: Vec<String>,
 }
 
 /// Reads `command`. None: something in it can't be read for sure.
@@ -61,7 +72,7 @@ fn parse_at(command: &str, depth: usize) -> Option<Script> {
     if depth > DEPTH || command.contains([OPEN, CLOSE, '\0']) {
         return None;
     }
-    let mut s = Shell { c: command.chars().collect(), i: 0, out: Script::default(), docs: vec![], depth, within: 0, after: ' ' };
+    let mut s = Shell { c: command.chars().collect(), i: 0, out: Script::default(), docs: vec![], depth, within: 0, after: ' ', pipe: false };
     s.list(End::Text)?;
     // A heredoc whose text never came, a loop that never ends.
     (s.docs.is_empty() && s.within == 0).then_some(s.out)
@@ -121,6 +132,8 @@ struct Shell {
     within: usize,
     /// What stands before the next command: `&` (`&&`), `|` (`||`), else a blank.
     after: char,
+    /// A pipe stands before it.
+    pipe: bool,
 }
 
 impl Shell {
@@ -181,6 +194,12 @@ impl Shell {
                         _ if twice => c,
                         _ => ' ',
                     };
+                    if !twice {
+                        self.pipe = c == '|';
+                        if let Some(Step::Run(s)) = self.out.steps.last_mut() {
+                            s.apart = true;
+                        }
+                    }
                     self.i += if twice || (c == '|' && self.at(1) == Some('&')) { 2 } else { 1 };
                 }
                 Some(')') if end == End::Paren => {
@@ -222,11 +241,14 @@ impl Shell {
         self.out.steps.extend(sub.steps);
         self.out.steps.push(Step::Leave);
         self.out.functions.extend(sub.functions);
+        self.out.more |= sub.more;
+        self.out.bare.extend(sub.bare);
         Some(())
     }
 
     /// `(( … ))`: numbers, and what it runs to get them.
     fn arithmetic(&mut self) -> Option<()> {
+        self.out.more = true;
         self.i += 2;
         let mut depth = 0;
         let mut sink = String::new();
@@ -335,6 +357,7 @@ impl Shell {
     fn push(&mut self, mut s: Simple, docs: Vec<Doc>) {
         s.maybe = self.within > 0 || self.after == '|';
         s.chained = self.after == '&';
+        s.apart = std::mem::take(&mut self.pipe);
         // The line's end ends its chain; `&&` and `||` begin it again.
         self.after = ' ';
         let step = self.out.steps.len();
@@ -418,7 +441,9 @@ impl Shell {
                     (Some('<'), Some('<')) => {
                         self.i += 2;
                         self.blank();
-                        s.body = Some(written(&self.word()?));
+                        let w = self.word()?;
+                        s.body = Some(written(&w));
+                        s.fills = Some(w);
                     }
                     (Some('<'), _) => {
                         self.i += 1;
@@ -493,7 +518,7 @@ impl Shell {
             }
             let body = body.join("\n");
             if !d.quoted {
-                let mut sub = Shell { c: body.chars().collect(), i: 0, out: Script::default(), docs: vec![], depth: self.depth + 1, within: 0, after: ' ' };
+                let mut sub = Shell { c: body.chars().collect(), i: 0, out: Script::default(), docs: vec![], depth: self.depth + 1, within: 0, after: ' ', pipe: false };
                 let mut sink = String::new();
                 while let Some(c) = sub.at(0) {
                     match c {
@@ -505,6 +530,11 @@ impl Shell {
                 }
                 self.out.steps.extend(sub.out.steps);
                 self.out.functions.extend(sub.out.functions);
+                self.out.more |= sub.out.more;
+                self.out.bare.extend(sub.out.bare);
+                if let Some(Step::Run(s)) = self.out.steps.get_mut(d.step) {
+                    s.fills.get_or_insert_default().push_str(&sink);
+                }
             }
             if let Some(Step::Run(s)) = self.out.steps.get_mut(d.step) {
                 s.body = Some(match s.body.take() {
@@ -546,6 +576,7 @@ impl Shell {
     }
 
     fn case(&mut self) -> Option<()> {
+        self.out.more = true;
         self.i += 4;
         self.blank();
         let subject = self.word()?;
@@ -590,6 +621,7 @@ impl Shell {
 
     /// `[[ … ]]`: a test; what it runs (`$( … )`) is kept.
     fn condition(&mut self) -> Option<()> {
+        self.out.more = true;
         self.i += 2;
         let mut sink = String::new();
         loop {
@@ -710,6 +742,13 @@ impl Shell {
     /// What `$` brings in. `in_quotes`: a `'` after it is only a letter.
     fn dollar(&mut self, w: &mut String, in_quotes: bool) -> Option<()> {
         let from = self.i + 1;
+        // (`A=$B` stays one word.)
+        if !in_quotes && !w.split_once('=').is_some_and(|(n, _)| is_name(n)) {
+            let name = self.c[from..].iter().skip_while(|c| **c == '{').take_while(|c| c.is_ascii_alphanumeric() || **c == '_').collect::<String>();
+            if is_name(&name) {
+                self.out.bare.push(name);
+            }
+        }
         match self.at(1) {
             Some('(') if self.at(2) == Some('(') => {
                 self.i += 1;
@@ -887,6 +926,25 @@ mod tests {
         let p = parse("a <<X; b <<'Y'\n1\nX\n2\nY").unwrap();
         let bodies: Vec<_> = p.steps.iter().map(|s| if let Step::Run(s) = s { s.body.clone().unwrap() } else { panic!() }).collect();
         assert_eq!(bodies, ["1", "2"]);
+    }
+
+    /// What no step shows, for a judge that must know all of it.
+    #[test]
+    fn what_the_shell_works_out_is_marked() {
+        for (c, more) in [("[[ $x -eq 1 ]]", true), ("(( x ))", true), ("echo $((x))", true), ("case $x in a) b;; esac", true), ("cat <<E\n$((x))\nE", true), ("[ -f x ] && a \"$x\"", false)] {
+            assert_eq!(parse(c).unwrap().more, more, "{c}");
+        }
+        let last = |c: &str| match parse(c).unwrap().steps.pop() {
+            Some(Step::Run(s)) => s,
+            _ => panic!("{c}"),
+        };
+        let fills = |c: &str| last(c).fills.map(|w| written(&w));
+        assert_eq!(fills("cat <<'E'\n$x\nE"), None);
+        assert_eq!(fills("cat <<E\n$x and ${y:=1}\nE").as_deref(), Some("${x}${y:=1}"));
+        assert_eq!(fills("cat <<< \"a $x\"").as_deref(), Some("a ${x}"));
+        assert_eq!(parse("A=$a b \"$c\" $d ${e}/f '$g'").unwrap().bare, ["d", "e"]);
+        let apart = |c: &str| parse(c).unwrap().steps.iter().filter_map(|s| if let Step::Run(s) = s { Some(s.apart) } else { None }).collect::<Vec<_>>();
+        assert_eq!(apart("a | b; c && d || e & f"), [true, true, false, false, true, false]);
     }
 
     /// What may not run, or not in the folder the line before left.

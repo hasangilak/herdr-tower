@@ -313,6 +313,29 @@ the menu check run on what it shows now; if one fails, it escalates instead.
   it is the user's like every other prompt. Any other target, a second
   target that isn't memory, a reason it doesn't know, or a command that also
   pushes, deletes or the like: as before.
+- **That yes, and the one to a session's own push and PR, needs every part of
+  the command to be known** (`src/ownyes.rs`, `questions::known_parts`). A
+  rule that looks for bad words has none for `./ship.sh`, so beside the note
+  (`memory_yes`), the push of its own branch or its PR into dev
+  (`open_pr_yes`) the command may hold only parts that can do nothing else:
+  - `cd` in the project, a temporary folder or the memory; `echo`, `printf`,
+    `true`, `exit`, `sleep`, `date`;
+  - `git status`, `log`, `diff`, `show`, `rev-parse`, `rev-list`,
+    `merge-base`, `merge-tree`, `ls-tree`, `ls-remote`, `branch` and
+    `worktree list` to look, `fetch` from origin, `add`, `commit`;
+  - `gh pr view`, `list`, `status`, `checks`, `diff`; `gh pr create` with its
+    title, text, base, reviewers (no `--label`, which can start a deploy);
+  - `cat`, `head`, `tail`, `grep`, `sed`, `cut`, `wc`, `tr`, `ls`, `[ -f … ]` on
+    files of the project (no secrets), temporary files and notes;
+  - writing a temporary file or a note (`>`, `>>`, `sed -i`), a python heredoc
+    that only edits notes, `mkdir` of a temporary folder.
+
+  Anything else is no instant yes: another program, a script, a pipe into a
+  shell, a loop, `[[ … ]]`, a variable set for one command, another branch or
+  remote, a file outside. What stands in `$( … )` is a part like any other. It
+  isn't the user's by that either: the brain is asked and the score decides,
+  though the command pushes (`own_pr`). Right before the keys go in the same
+  rule reads the dialog again (`Asks::own_yes_gone`).
 - **A harmless shell command gets the plain yes** (`src/command.rs`,
   `Asks::read_command`, `Asks::command_yes`). Two keys, and both must turn:
   1. **A rule** reads the command's shell lines for sure (`src/shell.rs`: a

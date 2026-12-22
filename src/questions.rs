@@ -113,6 +113,11 @@ pub struct QuestionSet {
     pub dir: String,
     #[serde(skip)]
     pub held: String,
+    /// By its words it only pushes the session's branch and opens its PR
+    /// (`pr_by_words`), though the tower may not know every part of it: the
+    /// push alone is then no reason to ask the user (`must_escalate`).
+    #[serde(skip)]
+    pub own_pr: bool,
     /// What is its session's own in the temporary folders (`crate::calls::own`):
     /// read for a command that removes something.
     #[serde(skip)]
@@ -2055,11 +2060,15 @@ pub fn compose_reply(set: &QuestionSet, answers: &[Answer]) -> Result<String> {
 /// the transcript gave it whole. A file prompt is read by its files alone
 /// (`file_write`, `file_hard`): a secret, deploy or infrastructure config,
 /// Claude's settings, hooks or plugins; never the text it writes. A prompt
-/// that only writes Claude's own memory or notes (`memory_yes`) is none of
-/// these.
+/// that by its words only writes Claude's own memory or notes
+/// (`memory_by_words`), or only opens the session's own PR (`own_pr`), is
+/// none of these: at most a removal Claude Code warns of.
 pub fn must_escalate(set: &QuestionSet) -> Option<&'static str> {
-    if memory_yes(set).is_some() {
+    if memory_by_words(set).is_some() {
         return None;
+    }
+    if set.own_pr {
+        return (cut_with_rm_warning(set) || rm_warning(set)).then_some(RM_WARNED);
     }
     // A file prompt: by the files it writes, never by their text.
     if let Some(f) = file_write(set) {
@@ -2788,6 +2797,8 @@ pub struct PrPlace {
     /// The repository's default branch (`origin/HEAD`): where `gh pr create`
     /// without `--base` opens it.
     pub default: String,
+    /// The session's folder, in its repository.
+    pub dir: String,
 }
 
 /// The tower's own yes to a question set (`open_pr_yes`): the answer it
@@ -2802,6 +2813,11 @@ pub struct RuleYes {
 /// Why the tower opened a session's PR itself.
 pub fn pr_yes_why(base: &str) -> String {
     format!("it opens the session's own PR into {base}, its branch pushed for it: the tower says yes to that itself (merges stay yours)")
+}
+
+/// Whether `why` is `pr_yes_why`, whatever the branch.
+pub fn is_pr_yes(why: &str) -> bool {
+    why.starts_with("it opens the session's own PR into ") && why.split(" PR into ").nth(1).and_then(|r| r.split(", ").next()).is_some_and(|b| why == pr_yes_why(b))
 }
 
 /// What a session types when the tower tells it to open its PR.
@@ -2836,8 +2852,10 @@ fn pr_base_ok(b: &str, at: &PrPlace) -> bool {
 /// - A shell prompt (Claude Code's Bash, its whole command shown) that
 ///   only pushes the session's branch (`git push [-u] [origin] [<it>]`, no
 ///   force, no delete, no other branch) and opens its PR (`gh pr create`
-///   into dev or the planned base, from its branch), with nothing else in
-///   it on the 90/10 list: its plain one-time yes.
+///   into dev or the planned base, from its branch), and whose every other
+///   part the tower knows (`known_parts`: `cd` in the project, `git status`,
+///   a commit, the PR's text; never a script or a program it has no name
+///   for): its plain one-time yes.
 /// - A question (Claude's own, or one at the end of a turn) whose every
 ///   question asks to open the PR (and maybe push the branch for it), into
 ///   dev or the planned base or no branch named, and nothing more: no
@@ -2851,14 +2869,16 @@ fn pr_base_ok(b: &str, at: &PrPlace) -> bool {
 /// open it into. Merges, pushes to dev, main or prod, force pushes and
 /// release PRs into main stay the user's.
 pub fn open_pr_yes(set: &QuestionSet, at: &PrPlace) -> Option<RuleYes> {
-    let branch = at.branch.trim();
-    if branch.is_empty() || shared_branch(branch) || branch.eq_ignore_ascii_case(at.base.trim()) || branch.eq_ignore_ascii_case(at.default.trim()) || !pr_base_ok(&at.base, at) {
+    if !own_branch(at) {
         return None;
     }
     match set.kind.as_str() {
         "claude-permission" => {
-            let command = shell_command(set)?;
-            let base = pr_command(&command, at)?;
+            let base = pr_command(&shell_command(set)?, at)?;
+            let does = known_parts(set, Some(at))?;
+            if !does.pushes && does.opens.is_none() {
+                return None;
+            }
             let yes = set.tabs.first()?.options.iter().position(plain_yes)?;
             Some(RuleYes { label: set.tabs[0].options[yes].label.clone(), choice: json!(yes), why: pr_yes_why(&base) })
         }
@@ -2894,6 +2914,54 @@ pub fn open_pr_yes(set: &QuestionSet, at: &PrPlace) -> Option<RuleYes> {
         }
         _ => None,
     }
+}
+
+/// The session is on a branch of its own, with a base to open its PR into.
+fn own_branch(at: &PrPlace) -> bool {
+    let branch = at.branch.trim();
+    !(branch.is_empty() || shared_branch(branch) || branch.eq_ignore_ascii_case(at.base.trim()) || branch.eq_ignore_ascii_case(at.default.trim())) && pr_base_ok(&at.base, at)
+}
+
+/// A shell prompt that by its words (`pr_command`) only pushes the
+/// session's branch and opens its PR. No yes by itself: a script beside it
+/// has no word the list knows. The brain is asked then, and the score decides.
+pub fn pr_by_words(set: &QuestionSet, at: &PrPlace) -> bool {
+    set.kind == "claude-permission" && own_branch(at) && shell_command(set).is_some_and(|c| pr_command(&c, at).is_some())
+}
+
+/// What a prompt's command does, when the tower knows every part of it
+/// (`ownyes`). `at`: where the session's PR goes, for a command that may push and
+/// open it. None: a part it doesn't know, or a command it doesn't have
+/// whole (the screen shows another than the transcript's).
+fn known_parts(set: &QuestionSet, at: Option<&PrPlace>) -> Option<crate::ownyes::Does> {
+    let command = match set.command.is_empty() {
+        false => crate::calls::shows_all(&set.detail, &set.command).then(|| set.command.clone())?,
+        true => on_screen(set)?,
+    };
+    let home = crate::config::home().to_string_lossy().into_owned();
+    crate::ownyes::read(&command, &crate::ownyes::Place { home: &home, dir: &set.dir, pr: at }).ok()
+}
+
+/// A prompt's command as its screen shows it from the start, when the
+/// transcript didn't give it. A redirection the wrap took from its file
+/// (`cat >>⏎"$M"`) is one line again; a line cut short is no whole command.
+fn on_screen(set: &QuestionSet) -> Option<String> {
+    if !set.detail.lines().next().is_some_and(crate::calls::bash_header) {
+        return None;
+    }
+    let mut out = String::new();
+    for line in shell_command_of(set, false)?.lines() {
+        let (last, next) = (out.trim_end(), line.trim_start());
+        let split = (last.ends_with(['>', '<']) && !last.ends_with("<<")) || next.starts_with(['>', '<']) || next.starts_with("2>") || next.starts_with("&>");
+        if !out.is_empty() {
+            out.push(if split { ' ' } else { '\n' });
+        }
+        out.push_str(line);
+        if line.trim_end().ends_with('…') {
+            return None;
+        }
+    }
+    Some(out)
 }
 
 /// Whether `set` may be one `open_pr_yes` takes, from its words alone:
@@ -3024,9 +3092,9 @@ fn push_for_it(q: &str, at: &PrPlace) -> bool {
     pushes && !names && reason_of(&rest, None).is_none()
 }
 
-/// A shell command that only pushes the session's branch and opens its PR
-/// into dev or the planned base (the rest of it on nothing in the 90/10
-/// list): where the PR goes (the planned base when it only pushes). None:
+/// A shell command that, by its words, only pushes the session's branch and
+/// opens its PR into dev or the planned base (the rest of it on nothing in
+/// the 90/10 list, which knows no script by its name: `known_parts`): where the PR goes (the planned base when it only pushes). None:
 /// anything else, or a command it can't read whole.
 fn pr_command(command: &str, at: &PrPlace) -> Option<String> {
     let segments = shell_segments(&without_data(command))?;
@@ -3087,7 +3155,7 @@ fn pr_command(command: &str, at: &PrPlace) -> Option<String> {
 
 /// `git push`'s words (after `push`) push only `branch`, as it is: no
 /// force, delete, tags or other branches; to `origin`.
-fn safe_push(args: &[&str], branch: &str) -> Option<()> {
+pub(crate) fn safe_push(args: &[&str], branch: &str) -> Option<()> {
     let mut positional = vec![];
     for a in args {
         match *a {
@@ -3115,7 +3183,7 @@ fn safe_push(args: &[&str], branch: &str) -> Option<()> {
 
 /// `gh pr create`'s words (after `create`) open a PR from the session's
 /// branch into dev or the planned base, in its own repository: that base.
-fn safe_pr_create(args: &[&str], at: &PrPlace) -> Option<String> {
+pub(crate) fn safe_pr_create(args: &[&str], at: &PrPlace) -> Option<String> {
     let mut base: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
@@ -3622,10 +3690,20 @@ pub fn file_write_targets(set: &QuestionSet) -> Option<Vec<String>> {
 ///   nothing the 90/10 rule names when what it writes there is left out
 ///   (`memory_command`: the note, the names of the memory files, a python
 ///   heredoc's text for them; never the line saying what it is for, nor
-///   the session's task).
+///   the session's task), and whose every part the tower knows
+///   (`known_parts`): the note, what shows it, a `git status`; never a
+///   script or a program it has no name for.
 ///
 /// That yes (its option's place), or None.
 pub fn memory_yes(set: &QuestionSet) -> Option<usize> {
+    let yes = memory_by_words(set)?;
+    (file_write_targets(set).is_some() || known_parts(set, None).is_some()).then_some(yes)
+}
+
+/// `memory_yes` by its words alone. No yes by itself, as a script beside the
+/// note has no word the list knows; but no reason to ask the user either
+/// (`must_escalate`): the brain is asked, and the score decides.
+fn memory_by_words(set: &QuestionSet) -> Option<usize> {
     if set.kind != "claude-permission" {
         return None;
     }
@@ -3673,7 +3751,7 @@ fn memory_place(path: &str, home: &str) -> bool {
 
 /// The quoted strings of shell or python `text`, in order: (from, to: the
 /// byte span with its quotes, its value). A quote left open ends the list.
-fn quoted(text: &str, python: bool) -> Vec<(usize, usize, String)> {
+pub(crate) fn quoted(text: &str, python: bool) -> Vec<(usize, usize, String)> {
     let mut out = vec![];
     let b = text.as_bytes();
     let mut i = 0;
@@ -3767,7 +3845,7 @@ fn without_memory_paths(command: &str, home: &str) -> String {
 /// a name set once to one, by `=` and nothing else (no loop, `with … as`,
 /// `def`, `lambda`, `:=`, `+=`); nor one whose output goes on (`<<'E' | sh`:
 /// nothing may follow its end word). Anything else: None, and it is read as code.
-fn memory_python(head: &str, after: &str, body: &[&str], home: &str) -> Option<String> {
+pub(crate) fn memory_python(head: &str, after: &str, body: &[&str], home: &str) -> Option<String> {
     let (first, words) = segment_command(head);
     let python = first == "python" || first.strip_prefix("python3").is_some_and(|v| v.is_empty() || v.starts_with('.'));
     if !python || words.get(1) != Some(&"-") || !after.trim().is_empty() {
@@ -4941,7 +5019,7 @@ mod tests {
 
     /// The session on its own branch, its PR into dev (`origin/HEAD` main).
     fn feature() -> PrPlace {
-        PrPlace { branch: "feat/users-filter".into(), base: "dev".into(), default: "main".into() }
+        PrPlace { branch: "feat/users-filter".into(), base: "dev".into(), default: "main".into(), dir: format!("{}/Work/storefront", crate::config::home().to_string_lossy()) }
     }
 
     /// "tower is always asking me to make a pr. make the god damn pr
@@ -5333,6 +5411,44 @@ mod tests {
         }
         let push = release_note("evening", |s| s.replace("| cut -c1-150\n", "| cut -c1-150 && git push origin main\n"));
         assert!(pushes_or_merges(&without_data(&shell_command(&push).unwrap())));
+    }
+
+    /// A prompt that runs `command`, as the transcript gives it whole; `note`:
+    /// Claude Code asks since it writes that memory file.
+    fn whole_prompt(command: &str, note: bool) -> QuestionSet {
+        let home = crate::config::home().to_string_lossy().into_owned();
+        let mut detail = format!("Bash command\nRun it\n{}", command.lines().map(|l| format!("│ {l}")).collect::<Vec<_>>().join("\n"));
+        if note {
+            detail += &format!("\n│ Claude requested permissions to edit {home}/.claude/projects/-Users-me-Work-shop/memory/a.md which is a sensitive file.");
+        }
+        let mut set = QuestionSet {
+            session: "t1".into(),
+            kind: "claude-permission".into(),
+            title: "Allow: Run it?".into(),
+            detail,
+            tabs: vec![Tab { question: "Do you want to proceed?".into(), options: ["Yes", "No"].map(|l| Opt { label: l.into(), ..Default::default() }).to_vec(), ..Default::default() }],
+            ..Default::default()
+        };
+        set_command(&mut set, crate::calls::Call { command: command.into(), dir: feature().dir, ..Default::default() });
+        set
+    }
+
+    const PUSH: &str = "git push -u origin feat/users-filter";
+    const OWN_PR: &str = "git push -u origin feat/users-filter && gh pr create --base dev --title 'Users filter' --body-file /tmp/pr.md";
+    const NOTE: &str = "cat >> ~/.claude/projects/-Users-me-Work-shop/memory/a.md <<'EOF'\nThe filter is done.\nEOF";
+
+    /// The tower's instant yes to a push, a PR or a note was one to
+    /// `./ship.sh` beside it too: the rule looked for bad words, and a
+    /// script's name has none.
+    #[test]
+    fn a_script_beside_a_push_a_pr_or_a_note_gets_no_instant_yes() {
+        let mut wrong = vec![];
+        for (own, note) in [(PUSH, false), (OWN_PR, false), (NOTE, true)] {
+            let yes = |c: &str| if note { memory_yes(&whole_prompt(c, true)).is_some() } else { open_pr_yes(&whole_prompt(c, false), &feature()).is_some() };
+            assert!(yes(own), "answered at once, as before: {own}");
+            wrong.extend([format!("./ship.sh\n{own}"), format!("{own}\n./ship.sh")].into_iter().filter(|c| yes(c)));
+        }
+        assert!(wrong.is_empty(), "an instant yes to: {wrong:#?}");
     }
 
     /// A heredoc's command is read across the screen's wrap only where the
