@@ -860,6 +860,20 @@ impl Decisions {
         Ok(d)
     }
 
+    /// `who` raised it, new or `joined` to an open one (`Book::take_back` goes by it).
+    pub fn note_raiser(&self, id: &str, who: &str, joined: bool) {
+        self.change(|b, _| b.note_raiser(id, who, joined));
+    }
+
+    /// The tower `who` takes back its own raise, because `why`: written down
+    /// with both, and no session hears of it.
+    pub fn take_back_raise(&self, id: &str, who: &str, why: &str) -> Result<Decision, String> {
+        let d = self.change(|b, now| b.take_back(id, who, why, now))?;
+        eprintln!("[decisions] {id} taken back by {who}: {} ({})", d.title, d.answer);
+        record(&d);
+        Ok(d)
+    }
+
     /// `tower decisions`: the queue in order. No space: the main queue (muted
     /// spaces left out). `space` (its name, or a part): that space's, muted
     /// or not. `all`: the last ones that closed too, newest first.
@@ -1565,6 +1579,21 @@ mod tests {
             text: text.into(),
             options: vec![],
         }
+    }
+
+    /// The record says who took a raise back, and why; the user's queue has it no more.
+    #[test]
+    fn a_raise_taken_back_is_written_down_with_who_and_why() {
+        let s = shared();
+        let d = Decisions::telling(s.clone(), || Level::Decisions);
+        let id = d.raise(raise("Shop", "t1", "Tabs or a sidebar?")).0.id;
+        d.note_raiser(&id, "tower-shop", false);
+        assert!(d.take_back_raise(&id, "tower", "it is moot").is_err());
+        assert_eq!(s.get().decisions_count, 1);
+        let over = d.take_back_raise(&id, "tower-shop", "the page was dropped").unwrap();
+        assert_eq!((s.get().decisions_count, s.get().decisions.len()), (0, 0));
+        let e = entry_of(&over);
+        assert_eq!((e.source.as_deref(), e.status.as_deref(), e.text.as_str()), (Some("tower-shop"), Some("stopped"), "Tabs or a sidebar? -> taken back: the page was dropped"));
     }
 
     /// 26 Nov: the user answered a session's own question on its card; the

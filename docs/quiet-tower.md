@@ -713,6 +713,12 @@ is asked for, and `state.json` carries them marked `muted: true`.
   waited for is done (`--why`). Anything else is refused in one sentence
   (`ok: false`), and the card stays. The tower's own answers
   (`tower recommend`) have their own rules and don't come through here.
+- `tower take-back <id> --why "<what makes it moot>"`: a tower takes back its
+  own raise (`Decision::raised_by` is that tower alone). It ends as `stopped`,
+  `by` the tower and `answer` "taken back: …", in the record too, and no
+  session is told. Refused for what a session asks, for a raise somebody else
+  made (too), a PR's merge card, one the user put on hold or is answering,
+  and without a reason.
 - `tower answer` and `tower dismiss` still take a question set's id as
   before; `tower questions` is unchanged.
 - `tower space mute|unmute <space>`.
