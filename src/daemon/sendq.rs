@@ -3369,8 +3369,8 @@ mod tests {
     fn with_driving_off_every_step_that_waits_goes_in() {
         type Set = &'static dyn Fn(&Steps);
         let off: Set = &|s| *s.hands.off.lock().unwrap() = true;
-        let muted: Set = &|s| drop(crate::spaces::update_in(&s.dir.0.join("ui"), |x| x.mute.insert("shop".into())));
-        let standing: Set = &|s| drop(crate::spaces::update_in(&s.dir.0.join("ui"), |x| x.missions.get_mut("shop").unwrap().standing = true));
+        let muted: Set = &|s| { crate::spaces::update_in(&s.dir.0.join("ui"), |x| x.mute.insert("shop".into())); };
+        let standing: Set = &|s| { crate::spaces::update_in(&s.dir.0.join("ui"), |x| x.missions.get_mut("shop").unwrap().standing = true); };
         let stopped: Set = &|s| s.d.heard("shop", "stop", crate::history::now_ms());
         let talks: Set = &|s| s.hands.talks.lock().unwrap().push("t5".into());
         let nothing: Set = &|_| {};
@@ -3434,8 +3434,8 @@ mod tests {
         let sets: [(&str, Set); 4] = [
             ("driving on", &|_| {}),
             ("config.toml can't be read", &|s| *s.hands.unread.lock().unwrap() = true),
-            ("a muted space", &|s| drop(crate::spaces::update_in(&s.dir.0.join("ui"), |x| x.mute.insert("shop".into())))),
-            ("a standing space", &|s| drop(crate::spaces::update_in(&s.dir.0.join("ui"), |x| x.missions.get_mut("shop").unwrap().standing = true))),
+            ("a muted space", &|s| { crate::spaces::update_in(&s.dir.0.join("ui"), |x| x.mute.insert("shop".into())); }),
+            ("a standing space", &|s| { crate::spaces::update_in(&s.dir.0.join("ui"), |x| x.missions.get_mut("shop").unwrap().standing = true); }),
         ];
         for (tag, set) in sets {
             for restart in [false, true] {
