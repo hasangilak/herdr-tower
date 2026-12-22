@@ -17,7 +17,7 @@
 //! The cards as they were (`home::plain_card`, `questions::ask_card`,
 //! `prchip::merge_card`) are still drawn under Settings › Look › As before.
 
-use gpui::{AnyElement, App, Context, FontWeight, SharedString, div, prelude::*, px};
+use gpui::{AnyElement, App, Context, Div, FontWeight, SharedString, div, prelude::*, px};
 use gpui_kit::component::input::Textarea;
 use gpui_kit::component::{Icon, IconName, Sizable as _, h_flex, v_flex};
 use serde_json::json;
@@ -469,8 +469,10 @@ pub(super) fn row_title(d: &Decision, lines: &[Line]) -> String {
 // Drawing it.
 
 /// The headline.
-fn headline(text: &str) -> AnyElement {
-    div().text_size(px(17.0)).line_height(px(22.0)).font_weight(FontWeight::SEMIBOLD).map(look::lines(5)).child(text.to_string()).into_any_element()
+/// Five lines at most, and whole once Details is open: nothing under Details
+/// says a cut question again.
+fn headline(text: &str, open: bool) -> Div {
+    div().text_size(px(17.0)).line_height(px(22.0)).font_weight(FontWeight::SEMIBOLD).when(!open, look::lines(5)).child(text.to_string())
 }
 
 /// What it is about: whole, never cut.
@@ -550,8 +552,8 @@ impl Panel {
         let mut body: Vec<AnyElement> = vec![self.card_top(d, set.as_ref().zip(step), here, now, cx)];
         body.extend(match (&set, d.kind) {
             _ if !lines.is_empty() => self.merge_words(d, &lines, open, cx),
-            (Some(set), _) => self.ask_words(d, set, step.unwrap_or(0), cx),
-            _ => self.plain_words(d),
+            (Some(set), _) => self.ask_words(d, set, step.unwrap_or(0), open, cx),
+            _ => self.plain_words(d, open),
         });
         if let Some(why) = self.tower.read(cx).deck.trouble(&d.id) {
             body.push(cstat(sentence(why), true));
@@ -596,8 +598,8 @@ impl Panel {
     }
 
     /// A decision with no dialog and no PR: its question, and what it is about.
-    fn plain_words(&self, d: &Decision) -> Vec<AnyElement> {
-        let mut out = vec![headline(&plain(d.headline()))];
+    fn plain_words(&self, d: &Decision, open: bool) -> Vec<AnyElement> {
+        let mut out = vec![headline(&plain(d.headline()), open).into_any_element()];
         if d.kind == Kind::Blocked {
             out.push(about(&crate::decisions::blocked_hint(&d.title)));
         } else if let Some(text) = summary_of(d, &d.detail) {
@@ -607,30 +609,30 @@ impl Panel {
     }
 
     /// A question set's: the question showing, or the review of them all.
-    fn ask_words(&mut self, d: &Decision, set: &QuestionSet, t: usize, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn ask_words(&mut self, d: &Decision, set: &QuestionSet, t: usize, open: bool, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let n = set.tabs.len();
         let (sending, error, note) = self.card_notes(&set.id);
         let mut out: Vec<AnyElement> = vec![];
         if set.status == "failed" && !self.again(&set.id) {
             let why = error.or_else(|| set.error.clone()).unwrap_or_else(|| "It stopped.".into());
-            return vec![headline("Your answer didn't go in"), about(&format!("{} Nothing more was typed.", sentence(&why)))];
+            return vec![headline("Your answer didn't go in", open).into_any_element(), about(&format!("{} Nothing more was typed.", sentence(&why)))];
         }
         if t >= n {
-            out.push(headline("Send these answers?"));
+            out.push(headline("Send these answers?", open).into_any_element());
             out.push(self.review_rows(set, cx));
         } else if there(set, t) {
             let tab = &set.tabs[t];
-            out.push(headline(&plain(if tab.question.is_empty() { &tab.title } else { &tab.question })));
+            out.push(headline(&plain(if tab.question.is_empty() { &tab.title } else { &tab.question }), open).into_any_element());
             out.push(about(&answered_there_line(tab)));
         } else if unread(set, t) && n > 1 {
-            out.push(headline(&plain(&set.tabs[t].title)));
+            out.push(headline(&plain(&set.tabs[t].title), open).into_any_element());
             out.push(about("The tower hasn't read this question yet. It shows here in a moment; or answer it in the session."));
         } else {
             let tab = &set.tabs[t];
             let question = if tab.question.is_empty() { set.title.clone() } else { tab.question.clone() };
             // One question: the decision's own short words for it (a permission's says what it would allow).
             let own = n == 1 && !d.headline().trim().is_empty();
-            out.push(headline(&plain(if own { d.headline() } else { &question })));
+            out.push(headline(&plain(if own { d.headline() } else { &question }), open).into_any_element());
             if t == 0
                 && let Some(text) = summary_of(d, if set.detail.trim().is_empty() { &d.detail } else { &set.detail })
             {
@@ -662,11 +664,11 @@ impl Panel {
             _ => None,
         };
         if let [l] = lines {
-            out.push(headline(&pr_title(&l.pr.title)));
+            out.push(headline(&pr_title(&l.pr.title), open).into_any_element());
             out.extend(does(l).map(|s| about(&s)));
             out.push(v_flex().gap(px(3.0)).children(facts(l)).into_any_element());
         } else {
-            out.push(headline(&merge_headline(lines)));
+            out.push(headline(&merge_headline(lines), open).into_any_element());
             let show = shown_lines(lines, open);
             let some_go = lines.iter().any(Line::clean);
             for l in &lines[..show] {
@@ -1389,6 +1391,12 @@ impl Panel {
 mod tests {
     use super::*;
     use crate::orb::model::Opt;
+
+    #[test]
+    fn a_long_question_is_whole_once_details_is_open() {
+        let lines = |open| headline("Which database keeps the log?", open).text_style().line_clamp;
+        assert_eq!((lines(false), lines(true)), (Some(5), None));
+    }
 
     #[test]
     fn a_headline_reads_without_the_towers_own_numbers() {
