@@ -4246,7 +4246,9 @@ pub(super) mod tests {
         assert_eq!(prs.get(&k).unwrap().score.unwrap().escalate, items);
         // Read again at a later commit: the items stay with it.
         let s = prs.get(&k).unwrap().score.unwrap();
-        assert_eq!(prscore::combine(Some(&s), &prscore::real_score("Orders", &["src/a.ts".into()]), "h2").escalate, items);
+        let real = prscore::real_score("Orders", &["src/a.ts".into()]);
+        assert_eq!(prscore::combine(Some(&s), &real, "h2").escalate, items);
+        assert_eq!((prscore::union(&s, &real).escalate, prscore::union(&real, &s).escalate), (s.escalate.clone(), s.escalate));
     }
 
     /// (Edge 2.) A line for each item, by its words, that says why; in doubt
@@ -4275,6 +4277,14 @@ pub(super) mod tests {
             prs.rule(&k, &format!("escalate checked {MAIL}{sep}{}", FONT.replace("a new font licence", "\u{201c}A new font licence\u{201d}")), "t9").unwrap();
             assert_eq!(path(), Path::Ready);
         }
+        // One of them is what its plan feared: the user's, with the reviewer's words.
+        let agreed_on = prs.get(&k).unwrap().rulings;
+        prs.rule(&k, "escalate real the email goes to every customer at the next deploy", "t9").unwrap();
+        assert!(matches!(path(), Path::Yours(w) if w.contains("confirmed by its reviewer: the email goes to every customer")), "{:?}", path());
+        prs.change(&k, |p| {
+            p.rulings = agreed_on;
+            true
+        });
         let pr = prs.get(&k).unwrap();
         let (warnings, record) = (crate::prs::gate(&pr).warnings.join("\n"), merged_why(&pr));
         for line in [FONT, MAIL] {
