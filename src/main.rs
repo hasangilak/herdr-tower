@@ -1987,6 +1987,9 @@ fn dev_cmd(action: &str, repo: &str, why: &str, as_json: bool) -> Result<()> {
         for f in d["holds_nothing"].as_array().into_iter().flatten() {
             println!("  {} fails and holds nothing: {}", f["check"].as_str().unwrap_or(""), f["why"].as_str().unwrap_or(""));
         }
+        for o in d["closed"].as_array().into_iter().flatten() {
+            println!("  {} isn't merged, it reverts {}: {}", o["pr"].as_str().unwrap_or(""), o["of"].as_str().unwrap_or(""), o["why"].as_str().unwrap_or(""));
+        }
     }
     Ok(())
 }

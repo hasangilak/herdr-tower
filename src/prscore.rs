@@ -467,6 +467,7 @@ const KINDS: &[(&str, &str)] = &[
     ("deploy", "a deploy or release"),
     ("data", "deletes or overwrites data"),
     ("money", "money or billing"),
+    ("customers", "mails or messages to customers"),
     ("dependencies", "new dependencies"),
     ("security", "security"),
     ("escalate", "on the escalate list"),
@@ -685,18 +686,17 @@ pub fn is_test_file(p: &str) -> bool {
 /// What a path names of money.
 const MONEY: &[&str] = &["billing", "payment", "payments", "stripe", "invoice", "invoices", "pricing", "subscription", "subscriptions"];
 
-/// The kinds of a file: its first (`file_kind`), and money beside one its
-/// reviewer may vouch for (`terraform/billing/stripe.tf`, `src/auth/payments.ts`).
-fn file_kinds(path: &str) -> Vec<&'static str> {
-    let first = file_kind(path);
-    let money = first.is_some_and(|k| crate::into_dev::vouch(k).is_some()) && path_words(path).iter().any(|w| MONEY.contains(&w.as_str()));
-    first.into_iter().chain(money.then_some("money")).collect()
+/// The kind of a file: the heaviest it is of.
+pub fn file_kind(path: &str) -> Option<&'static str> {
+    file_kinds(path).into_iter().next()
 }
 
-pub fn file_kind(path: &str) -> Option<&'static str> {
+/// Every kind a file is of, heaviest first: its reviewer may vouch for one
+/// and not for the other (`terraform/billing/stripe.tf`, `infra/auth/pool.tf`).
+fn file_kinds(path: &str) -> Vec<&'static str> {
     let p = path.trim().trim_start_matches("./").to_lowercase();
     if p.is_empty() {
-        return None;
+        return vec![];
     }
     let name = p.rsplit('/').next().unwrap_or(&p).to_string();
     let dirs: Vec<&str> = p.split('/').collect();
@@ -711,19 +711,20 @@ pub fn file_kind(path: &str) -> Option<&'static str> {
         let key_file = (name.starts_with(".env") && !["example", "sample", "template", "dist"].iter().any(|x| name.contains(x)))
             || ends(&[".pem", ".key", ".p12", ".pfx", ".jks", ".keystore"])
             || name.starts_with("id_rsa");
-        return key_file.then_some("secrets");
+        return key_file.then_some("secrets").into_iter().collect();
     }
+    let mut out = vec![];
     // A database migration, or the schema it changes.
     if dir(&["migrations", "migration", "migrate", "alembic", "flyway", "liquibase"])
         || ends(&[".sql"])
         || name.contains("migration")
         || matches!(name.as_str(), "schema.prisma" | "schema.rb" | "structure.sql")
     {
-        return Some("migration");
+        out.push("migration");
     }
     // An API's contract.
     if ends(&[".proto", ".graphql", ".gql", ".avsc"]) || name.starts_with("openapi") || name.starts_with("swagger") {
-        return Some("breaking");
+        out.push("breaking");
     }
     // Secrets.
     let example = ["example", "sample", "template", "dist"].iter().any(|x| name.contains(x));
@@ -733,7 +734,7 @@ pub fn file_kind(path: &str) -> Option<&'static str> {
         || matches!(name.as_str(), ".npmrc" | ".netrc" | ".pypirc")
         || word(&["secret", "secrets", "credential", "credentials"])
     {
-        return Some("secrets");
+        out.push("secrets");
     }
     // Infrastructure, CI and deploys.
     if dir(&["terraform", "infra", "infrastructure", "cdk", "k8s", "kubernetes", "helm", "charts", "ansible", "pulumi", "deploy", "deployment", "deployments", "cloudformation", ".circleci"])
@@ -747,7 +748,7 @@ pub fn file_kind(path: &str) -> Option<&'static str> {
                 | ".gitlab-ci.yml" | "nginx.conf" | "cdk.json" | "amplify.yml" | "buildspec.yml" | "appspec.yml" | "wrangler.toml"
         )
     {
-        return Some("infrastructure");
+        out.push("infrastructure");
     }
     // Auth.
     let pairs = words.windows(2).any(|w| matches!((w[0].as_str(), w[1].as_str()), ("sign", "in") | ("sign", "up") | ("log", "in") | ("log", "out")));
@@ -757,11 +758,11 @@ pub fn file_kind(path: &str) -> Option<&'static str> {
             "permission", "permissions", "rbac", "acl", "acls", "passport", "csrf",
         ])
     {
-        return Some("auth");
+        out.push("auth");
     }
     // Money.
     if word(MONEY) {
-        return Some("money");
+        out.push("money");
     }
     // A dependency manifest (a lockfile alone is the same dependencies).
     if matches!(
@@ -769,9 +770,9 @@ pub fn file_kind(path: &str) -> Option<&'static str> {
         "package.json" | "cargo.toml" | "go.mod" | "requirements.txt" | "pyproject.toml" | "pipfile" | "gemfile" | "composer.json" | "build.gradle"
             | "build.gradle.kts" | "pom.xml" | "package.swift" | "podfile" | "pubspec.yaml"
     ) {
-        return Some("dependencies");
+        out.push("dependencies");
     }
-    None
+    out
 }
 
 /// More words for an item of a plan's escalate list. In a title they would
@@ -782,7 +783,7 @@ const DECLARED: &[(&str, &[&str])] = &[
         "money",
         &[
             "money", "price", "prices", "priced", "cost", "costs", "costing", "charge", "charges", "charged", "charging", "fee", "fees", "pay", "pays", "paid", "paying", "payout", "payouts",
-            "spend", "spends", "spending", "discount", "discounts", "tax", "taxes", "vat",
+            "spend", "spends", "spending", "discount", "discounts", "tax", "taxes", "vat", "live mode",
         ],
     ),
     (
@@ -795,6 +796,32 @@ const DECLARED: &[(&str, &[&str])] = &[
     ("migration", &["schema"]),
 ];
 
+/// Whether an item of that list is about a mail or a message that goes to
+/// customers: a mail always (its address alone isn't one), another message
+/// when the item also names who gets it and that it goes there. "One model
+/// call per message" isn't one.
+fn to_customers(ws: &[String]) -> bool {
+    const MAIL: &[&str] = &["email", "emails", "emailed", "emailing", "mail", "mails", "mailed", "mailing", "mailings", "newsletter", "newsletters", "sms"];
+    const MESSAGE: &[&str] = &[
+        "message", "messages", "notification", "notifications", "notify", "notifies", "notified", "notifying", "notice", "notices", "reminder", "reminders", "remind", "reminds",
+        "invitation", "invitations", "invite", "invites", "push", "pushes", "reply", "replies", "receipt", "receipts", "announcement", "announcements", "letter", "letters",
+    ];
+    const WHO: &[&str] = &[
+        "customer", "customers", "client", "clients", "subscriber", "subscribers", "viewer", "viewers", "user", "users", "buyer", "buyers", "member", "members", "guest", "guests",
+        "visitor", "visitors", "people", "everyone", "recipient", "recipients", "organisation", "organisations", "organization", "organizations", "partner", "partners", "tenant", "tenants",
+    ];
+    const GOES: &[&str] = &[
+        "send", "sends", "sent", "sending", "resend", "resends", "get", "gets", "getting", "receive", "receives", "received", "receiving", "reach", "reaches", "reached", "notify", "notifies",
+        "notified", "notifying", "remind", "reminds", "invite", "invites", "to",
+    ];
+    let says = |list: &[&str]| ws.iter().enumerate().any(|(i, w)| list.contains(&w.as_str()) && !negated(ws, i));
+    let mail = ws.iter().enumerate().any(|(i, w)| {
+        let data = ws.get(i + 1).is_some_and(|n| matches!(n.as_str(), "address" | "addresses" | "field" | "fields" | "column" | "columns" | "domain" | "domains"));
+        MAIL.contains(&w.as_str()) && !data && !negated(ws, i)
+    });
+    mail || says(MESSAGE) && says(WHO) && says(GOES)
+}
+
 /// The kinds an item of a plan's escalate list names; none: words the tower doesn't know.
 fn declared_kinds(item: &str) -> Vec<&'static str> {
     let mut kinds: Vec<&'static str> = word_hits(item).into_iter().map(|(k, _)| k).collect();
@@ -803,6 +830,9 @@ fn declared_kinds(item: &str) -> Vec<&'static str> {
         if !kinds.contains(k) && spoken(&ws, words).is_some() {
             kinds.push(k);
         }
+    }
+    if to_customers(&ws) {
+        kinds.push("customers");
     }
     kinds
 }
@@ -1546,6 +1576,9 @@ fn path_on(pr: &Pr) -> Path {
             wait(b.waits.clone());
         }
     }
+    if !pr.undoes.is_empty() {
+        mine(pr.undoes.clone());
+    }
     if !pr.dev_broken.is_empty() {
         wait(format!("{} to work again ({})", pr.base, pr.dev_broken));
     }
@@ -1700,12 +1733,14 @@ pub(crate) mod tests {
 
     /// A file its reviewer may vouch for, and that is about money too: both are asked about.
     #[test]
-    fn money_beside_infrastructure_or_auth_is_a_flag_of_its_own() {
+    fn a_file_counts_under_every_kind() {
         for (f, kinds) in [
             ("terraform/billing/stripe.tf", vec!["infrastructure", "money"]),
             ("infra/payments/queue.ts", vec!["infrastructure", "money"]),
             ("src/auth/payments.ts", vec!["auth", "money"]),
             ("src/login/pricing.ts", vec!["auth", "money"]),
+            ("terraform/auth/pool.tf", vec!["auth", "infrastructure"]),
+            ("db/migrations/20261201_payments.sql", vec!["migration", "money"]),
             ("terraform/main.tf", vec!["infrastructure"]),
             ("src/billing/total.ts", vec!["money"]),
             ("src/auth/payments.spec.ts", vec![]),

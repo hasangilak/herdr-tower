@@ -1,11 +1,11 @@
 //! Looks at the devs the tower merged into and does what is to be done when
 //! one is broken (`crate::dev_health`): the PR's session told, the PR that
-//! reverts it opened, its space's tower or the user asked. Kept in
-//! `dev-health.json`, so a restart goes on where it was.
+//! reverts it opened, its space's tower or the user asked. A PR that would
+//! take out what stays is closed. Kept in `dev-health.json`, so a restart
+//! goes on where it was.
 
 use super::automerge::Aftercare;
-use crate::dev_health::{self as health, Act, Broken, Dev, Seen};
-use crate::into_dev::{BY_DEV, Held};
+use crate::dev_health::{self as health, Act, Broken, Dev, Out, Seen};
 use crate::prs::{Pr, Prs};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -24,6 +24,8 @@ pub struct DevWatch {
     after: Aftercare,
     /// The session of a PR, else its space's tower.
     owner: Arc<Owner>,
+    /// Whether the tower merges into dev as far as it may (`Reach::On`).
+    on: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 fn gh(bin: &Path, args: &[&str]) -> Result<String> {
@@ -40,7 +42,7 @@ fn look(bin: &Path, repo: &str, base: &str) -> Result<Seen> {
     let (owner, name) = repo.split_once('/').context("no owner/repo")?;
     let runs = |path: &str| -> Result<Value> { Ok(serde_json::from_str(&gh(bin, &["api", &format!("repos/{repo}/actions/{path}branch={base}&exclude_pull_requests=true")])?)?) };
     let recent = runs("runs?per_page=60&")?;
-    let commits: Value = serde_json::from_str(&gh(bin, &["api", "graphql", "-f", &format!("query={}", health::QUERY), "-f", &format!("o={owner}"), "-f", &format!("n={name}"), "-f", &format!("b=refs/heads/{base}")])?)?;
+    let commits: Value = serde_json::from_str(&gh(bin, &["api", "graphql", "-f", &format!("query={}", health::QUERY), "-f", &format!("o={owner}"), "-f", &format!("n={name}"), "-f", &format!("b=refs/heads/{base}"), "-f", &format!("w=refs/heads/{base}:.github/workflows")])?)?;
     let mut seen = health::read(&commits, &recent, base).with_context(|| format!("GitHub shows no commits of {base}"))?;
     // A workflow that only fails among the recent runs: whether it ever passed, and when last.
     for id in seen.failing(&[]).iter().filter(|f| !f.passed).map(|f| f.workflow).filter(|id| *id > 0).collect::<std::collections::BTreeSet<_>>() {
@@ -50,11 +52,11 @@ fn look(bin: &Path, repo: &str, base: &str) -> Result<Seen> {
 }
 
 /// The PR that reverts `pr`: one open already (`revert-<n>-…`, its session
-/// may have made it), else a new one (`gh pr revert`). Its number, and
-/// whether it is new.
-fn revert(bin: &Path, pr: &Pr, why: &str) -> Result<(u64, bool)> {
+/// may have made it) and not `out`, else a new one (`gh pr revert`). Its
+/// number, and whether it is new.
+fn revert(bin: &Path, pr: &Pr, why: &str, out: &[String]) -> Result<(u64, bool)> {
     let mine = format!("revert-{}-", pr.number);
-    if let Some((n, _)) = crate::prs::open_heads(bin, &pr.repo)?.into_iter().find(|(_, h)| h.starts_with(&mine)) {
+    if let Some((n, _)) = crate::prs::open_heads(bin, &pr.repo)?.into_iter().find(|(n, h)| h.starts_with(&mine) && !out.contains(&crate::prs::key(&pr.repo, *n))) {
         return Ok((n, false));
     }
     let body = format!("Reverts {}.\n\n{why}", pr.key());
@@ -73,7 +75,15 @@ fn fine(b: &Broken, repo: &str, base: &str, why: &str) -> Act {
 impl DevWatch {
     pub fn open(prs: Prs, path: PathBuf, after: Aftercare, owner: impl Fn(&Pr) -> Option<(String, String)> + Send + Sync + 'static) -> DevWatch {
         let devs = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        DevWatch { prs, path, devs: Arc::new(Mutex::new(devs)), after, owner: Arc::new(owner) }
+        DevWatch { prs, path, devs: Arc::new(Mutex::new(devs)), after, owner: Arc::new(owner), on: Arc::new(|| true) }
+    }
+
+    /// Only with the setting on, and the user's answer to the card about it
+    /// given (`Reach::On`), a dev that works is watched and a revert opened
+    /// by the tower; one that is broken by then is followed until it works.
+    pub fn with_on(mut self, on: impl Fn() -> bool + Send + Sync + 'static) -> DevWatch {
+        self.on = Arc::new(on);
+        self
     }
 
     /// The same, as another start of the daemon has it.
@@ -110,12 +120,12 @@ impl DevWatch {
 
     /// Every dev whose look is due.
     pub fn tick(&self, now: u64) {
-        let merged = self.merged_into();
+        let merged = if (self.on)() { self.merged_into() } else { vec![] };
         let due: Vec<(String, String)> = {
             let devs = self.lock();
             let known = |r: &str, b: &str| devs.iter().find(|d| d.repo == r && d.base == b);
             // One still broken is looked at however long ago the last merge was, or with none left in the store.
-            let broken = devs.iter().filter(|d| d.broken.is_some() && !merged.iter().any(|(r, b, _)| *r == d.repo && *b == d.base)).map(|d| (d.repo.clone(), d.base.clone(), 0));
+            let broken = devs.iter().filter(|d| !d.broken.is_empty() && !merged.iter().any(|(r, b, _)| *r == d.repo && *b == d.base)).map(|d| (d.repo.clone(), d.base.clone(), 0));
             merged.iter().cloned().chain(broken).filter(|(r, b, at)| known(r, b).map(|d| d.due(*at, now)).unwrap_or(now.saturating_sub(*at) < health::WATCH_MS)).map(|(r, b, _)| (r, b)).collect()
         };
         for (repo, base) in due {
@@ -123,16 +133,24 @@ impl DevWatch {
         }
     }
 
-    /// Before the tower merges into `base` of `repo`: how it is right now,
-    /// when a merge of the tower's there may still be running its checks.
-    pub fn before_merge(&self, repo: &str, base: &str, now: u64) {
-        let known = self.lock().iter().any(|d| d.repo == repo && d.base == base && (d.broken.is_some() || !d.kept.is_empty()));
-        if known || self.merged_into().iter().any(|(r, b, at)| r == repo && b == base && now.saturating_sub(*at) < health::WATCH_MS) {
-            self.look(repo, base, now);
+    /// Before the tower merges `pr` into its dev: how that is right now, when
+    /// a merge of the tower's there may still be running its checks. Err: it
+    /// takes back what broke that dev, and whether it is broken still isn't known.
+    pub fn before_merge(&self, pr: &Pr, now: u64) -> Result<(), String> {
+        let (repo, base) = (pr.repo.as_str(), pr.base.as_str());
+        let known = self.lock().iter().any(|d| d.repo == repo && d.base == base && !(d.broken.is_empty() && d.kept.is_empty()));
+        let recent = || (self.on)() && self.merged_into().iter().any(|(r, b, at)| r == repo && b == base && now.saturating_sub(*at) < health::WATCH_MS);
+        if !(known || recent()) || self.look(repo, base, now) {
+            return Ok(());
+        }
+        match self.lock().iter().find(|d| d.repo == repo && d.base == base).and_then(|d| d.broken.iter().find(|b| b.undone_by(pr))) {
+            Some(b) => Err(format!("it reverts {}, and GitHub can't say right now whether {base} is still broken", b.pr)),
+            None => Ok(()),
         }
     }
 
-    fn look(&self, repo: &str, base: &str, now: u64) {
+    /// Looks at it, and does what is to be done; false: GitHub didn't answer.
+    fn look(&self, repo: &str, base: &str, now: u64) -> bool {
         let seen = look(self.prs.gh(), repo, base);
         let tower = crate::config::tower_bin().display().to_string();
         // (What the user answered counts whether GitHub says anything or not.)
@@ -142,6 +160,7 @@ impl DevWatch {
         if let Err(e) = &seen {
             eprintln!("[dev] {base} of {repo} couldn't be looked at: {e:#}");
         }
+        let answered = seen.is_ok();
         if let Ok(seen) = seen {
             // Judged and kept in one step, before anything is said: a daemon that stops in between says nothing twice.
             let mut all = self.lock();
@@ -149,50 +168,69 @@ impl DevWatch {
                 all.push(Dev { repo: repo.into(), base: base.into(), ..Default::default() });
                 all.len() - 1
             });
-            let was = all[i].broken.is_some();
+            let was: Vec<String> = all[i].broken.iter().map(|b| b.pr.clone()).collect();
             acts.extend(health::step(&mut all[i], &seen, &prs, &tower, now));
-            match &all[i].broken {
-                Some(b) if !was => eprintln!("[dev] {base} of {repo} is broken: {} ({})", b.line(), b.url),
-                None if was => eprintln!("[dev] {base} of {repo} works again"),
-                _ => {}
+            for b in all[i].broken.iter().filter(|b| !was.contains(&b.pr)) {
+                eprintln!("[dev] {base} of {repo} is broken: {} ({})", b.line(), b.url);
+            }
+            for k in was.iter().filter(|k| !all[i].broken.iter().any(|b| b.pr == **k)) {
+                eprintln!("[dev] {base} of {repo}: nothing fails since {k} any more");
             }
             self.save(&all);
         }
-        self.keep_out(repo, base, now);
+        self.close_reverts(repo, base, now);
         while let Some(act) = acts.pop_front() {
-            acts.extend(self.act(repo, base, act, &tower));
+            acts.extend(self.act(repo, base, act, &tower, now));
         }
+        answered
     }
 
     /// The open PRs that would take out of it what stays (`Dev::kept`) are
-    /// put on hold, once each, and whoever has one hears why. One opened
-    /// later is found at the next look: there is one right before each merge.
-    fn keep_out(&self, repo: &str, base: &str, now: u64) {
+    /// closed, each with a sentence that says why; the tower merges none of
+    /// them, closed or not (`Dev::out`). One that turns up later was somebody's
+    /// wish: it isn't closed, and the user decides it (`Dev::stays`).
+    fn close_reverts(&self, repo: &str, base: &str, now: u64) {
         let open: Vec<Pr> = self.prs.list().into_iter().filter(|p| p.open() && p.repo == repo && p.base == base).collect();
-        let mut out = vec![];
+        let mut close = vec![];
         {
             let mut all = self.lock();
             let Some(d) = all.iter_mut().find(|d| d.repo == repo && d.base == base) else { return };
-            let was = d.kept.len();
+            let was = (d.kept.len(), d.out.len());
             d.kept.retain(|k| now < k.until_ms);
-            for k in &mut d.kept {
-                let found: Vec<&Pr> = open.iter().filter(|p| k.undone_by(p) && !k.held.contains(&p.key())).collect();
-                for p in found {
-                    k.held.push(p.key());
-                    out.push((p.clone(), k.pr.clone(), k.why.clone()));
+            for p in open {
+                let k = p.key();
+                match d.out.iter().find(|o| o.pr == k) {
+                    Some(o) if o.closed => {}
+                    // GitHub didn't close it at an earlier look.
+                    Some(o) => close.push((p, o.clone())),
+                    None => {
+                        let Some(x) = d.kept.iter().find(|x| x.undone_by(&p) && (p.found_ms <= x.at_ms + health::ON_ITS_WAY_MS || x.revert == k)) else { continue };
+                        let o = Out { pr: k, of: x.pr.clone(), why: x.why.clone(), closed: false };
+                        d.out.push(o.clone());
+                        close.push((p, o));
+                    }
                 }
             }
-            if out.is_empty() && was == d.kept.len() {
-                return;
+            if was != (d.kept.len(), d.out.len()) {
+                self.save(&all);
             }
-            self.save(&all);
         }
-        for (p, of, why) in out {
-            eprintln!("[dev] {} isn't merged, it reverts {of}: {why}", p.key());
-            if p.held.is_none() {
-                self.prs.set_held(&p.key(), Some(Held { words: format!("it reverts {of}, and {why}"), by: BY_DEV.into(), at_ms: now, card: false }));
+        for (p, o) in close {
+            let k = p.key();
+            let n = o.of.rsplit_once('#').map(|(_, n)| n).unwrap_or("");
+            let said = format!("Closed by the tower: #{n} stays in {base}, since {}.", o.why);
+            if let Err(e) = gh(self.prs.gh(), &["pr", "close", &p.number.to_string(), "--repo", &p.repo, "--comment", &said]) {
+                eprintln!("[dev] {k} couldn't be closed, and isn't merged: {e:#}");
+                continue;
             }
-            let text = format!("[tower] The tower doesn't merge {} ({}): it reverts {of}, and {why}. Close it when nobody needs it any more (gh pr close {} --repo {}). When it is still wanted, that is the user's to say.", p.key(), p.url, p.number, p.repo);
+            eprintln!("[dev] {k} closed, it reverts {}: {}", o.of, o.why);
+            {
+                let mut all = self.lock();
+                all.iter_mut().filter(|d| d.repo == repo && d.base == base).flat_map(|d| &mut d.out).filter(|x| x.pr == k).for_each(|x| x.closed = true);
+                self.save(&all);
+            }
+            self.prs.poll(&k);
+            let text = format!("[tower] The tower closed {k} ({}): it reverts {}, which stays in {base}, since {}. Nothing more to do for it. When it is wanted all the same, that is the user's to say.", p.url, o.of, o.why);
             if !(self.after.tell)(&p, &text) {
                 (self.after.hand)(&p, text.trim_start_matches("[tower] "));
             }
@@ -200,10 +238,10 @@ impl DevWatch {
     }
 
     /// What is broken on it now, changed in one step under the lock and kept;
-    /// None: nothing is (the user or a tower said meanwhile that it is fine).
-    fn change<T>(&self, repo: &str, base: &str, f: impl FnOnce(&mut Broken) -> T) -> Option<T> {
+    /// None: `pr` broke nothing on it (the user or a tower said meanwhile that it is fine).
+    fn change<T>(&self, repo: &str, base: &str, pr: &str, f: impl FnOnce(&mut Broken) -> T) -> Option<T> {
         let mut all = self.lock();
-        let r = all.iter_mut().find(|d| d.repo == repo && d.base == base).and_then(|d| d.broken.as_mut()).map(f);
+        let r = all.iter_mut().find(|d| d.repo == repo && d.base == base).and_then(|d| d.broken.iter_mut().find(|b| b.pr == pr)).map(f);
         if r.is_some() {
             self.save(&all);
         }
@@ -213,39 +251,38 @@ impl DevWatch {
     /// Does `act`, and says what comes of it. GitHub, a session or the user
     /// may take their time over it, so what it changes goes onto the dev as
     /// it is by then (`change`).
-    fn act(&self, repo: &str, base: &str, act: Act, tower: &str) -> Option<Act> {
-        let hand = |why: String| self.change(repo, base, |b| health::hand(b, repo, base, &why, tower));
+    fn act(&self, repo: &str, base: &str, act: Act, tower: &str, now: u64) -> Option<Act> {
+        let hand = |k: &str, why: String| self.change(repo, base, k, |b| health::hand(b, repo, base, &why, tower));
         match act {
             Act::Tell(k, text) => {
                 if self.prs.get(&k).is_some_and(|p| (self.after.tell)(&p, &text)) {
                     return None;
                 }
                 // Its session is gone: nobody there to repair it.
-                let sure = self.change(repo, base, |b| (b.state == "asked").then(|| {
+                let sure = self.change(repo, base, &k, |b| (b.state == "asked").then(|| {
                     if b.sure {
                         b.to("reverting");
                     }
                     b.sure
                 }))??;
-                if sure { Some(Act::Revert(k)) } else { hand("Its session has ended".into()) }
+                if sure { Some(Act::Revert(k)) } else { hand(&k, "Its session has ended".into()) }
             }
             Act::Revert(k) => {
-                let b = self.change(repo, base, |b| b.clone())?;
-                let said = {
-                    let mut all = self.lock();
-                    let d = all.iter_mut().find(|d| d.repo == repo && d.base == base)?;
-                    // (That dev worked with it in is over.)
-                    d.kept.retain(|x| x.pr != k || x.said);
-                    let said = d.kept.iter().find(|x| x.pr == k).cloned();
-                    self.save(&all);
-                    said
+                let b = self.change(repo, base, &k, |b| b.clone())?;
+                let (said, out) = {
+                    let all = self.lock();
+                    let d = all.iter().find(|d| d.repo == repo && d.base == base)?;
+                    (d.kept.iter().find(|x| x.pr == k).cloned(), d.out.iter().map(|o| o.pr.clone()).collect::<Vec<_>>())
                 };
                 if let Some(x) = said {
                     // Broken by it once more, by another check maybe: not reverted over their word.
-                    return hand(format!("It isn't reverted: {}", x.why));
+                    return hand(&k, format!("It isn't reverted: {}", x.why));
+                }
+                if !b.wanted && !(self.on)() {
+                    return hand(&k, "The tower's merging into dev is off, so it opens no revert".into());
                 }
                 let opened = self.prs.get(&k).with_context(|| format!("{k} went from the store")).and_then(|pr| {
-                    let (n, new) = revert(self.prs.gh(), &pr, &format!("{} on {base} since that merge ({}).", b.line(), b.url))?;
+                    let (n, new) = revert(self.prs.gh(), &pr, &format!("{} on {base} since that merge ({}).", b.line(), b.url), &out)?;
                     let (session, name) = (self.owner)(&pr).unwrap_or_else(|| (pr.session.clone(), pr.name.clone()));
                     let (r, _) = self.prs.track(&pr.repo, n, &session, &name, pr.space.as_deref())?;
                     if new {
@@ -256,13 +293,21 @@ impl DevWatch {
                 });
                 match opened {
                     Ok((pr, r)) => {
-                        self.change(repo, base, |b| b.revert = r.key());
-                        self.wanted_again(&r.key());
+                        if self.change(repo, base, &k, |b| b.revert = r.key()).is_none() {
+                            // Settled while GitHub opened it (`tower dev ok`): it goes like one that was open.
+                            {
+                                let mut all = self.lock();
+                                all.iter_mut().filter(|d| d.repo == repo && d.base == base).flat_map(|d| &mut d.kept).filter(|x| x.pr == k).for_each(|x| x.revert = r.key());
+                                self.save(&all);
+                            }
+                            self.close_reverts(repo, base, now);
+                            return None;
+                        }
                         eprintln!("[dev] {base} of {repo}: {} reverts {k}", r.key());
                         (self.after.tell)(&pr, &format!("[tower] The tower opened {} ({}): it reverts your PR #{}, since {} on {base} and it isn't repaired. It goes in once its reviewer agrees and its CI passes. Bring your change back in a new PR when it works.", r.key(), r.url, pr.number, b.line()));
                         None
                     }
-                    Err(e) => hand(format!("The PR that reverts it couldn't be opened ({e:#})")),
+                    Err(e) => hand(&k, format!("The PR that reverts it couldn't be opened ({e:#})")),
                 }
             }
             Act::Hand(k, text) => {
@@ -274,7 +319,7 @@ impl DevWatch {
             Act::Raise(k, title, detail) => {
                 // Not in the queue: tried again at the next look.
                 let id = self.prs.get(&k).and_then(|p| (self.after.raise_dev)(&p, &title, &detail))?;
-                self.change(repo, base, |b| b.card = id.clone()).is_none().then(|| Act::Settle(id))
+                self.change(repo, base, &k, |b| b.card = id.clone()).is_none().then(|| Act::Settle(id))
             }
             Act::Settle(id) => {
                 (self.after.settle)(&id);
@@ -283,29 +328,32 @@ impl DevWatch {
         }
     }
 
-    /// The hold the watch put on this revert goes: it is needed after all.
-    fn wanted_again(&self, revert: &str) {
-        if self.prs.get(revert).and_then(|p| p.held).is_some_and(|h| h.by == BY_DEV) {
-            self.prs.set_held(revert, None);
-        }
+    /// The cards about it the user has or had, and nobody has done the answer of: (PR, card).
+    fn cards(&self, repo: &str, base: &str) -> Vec<(String, String)> {
+        self.lock().iter().filter(|d| d.repo == repo && d.base == base).flat_map(|d| &d.broken).filter(|b| !b.card.is_empty() && !b.answered).map(|b| (b.pr.clone(), b.card.clone())).collect()
     }
 
-    /// What the user answered on its card, done here once: no session or
+    /// What the user answered on its cards, done here once: no session or
     /// tower has to be there to run it.
     fn users_answer(&self, repo: &str, base: &str, now: u64) -> Vec<Act> {
+        let said = self.cards(repo, base).into_iter().filter_map(|(k, card)| Some((k, (self.after.answer)(&card)?)));
+        said.collect::<Vec<_>>().into_iter().flat_map(|(k, said)| self.answered(repo, base, &k, &said, now)).collect()
+    }
+
+    /// The user's answer about what `pr` broke.
+    fn answered(&self, repo: &str, base: &str, pr: &str, said: &str, now: u64) -> Vec<Act> {
         use super::automerge::{KEEP, MERGE_ON, REVERT};
-        let open = |b: &mut Broken| (!b.card.is_empty() && !b.answered).then(|| b.card.clone());
-        let Some(said) = self.change(repo, base, open).flatten().and_then(|c| (self.after.answer)(&c)) else { return vec![] };
-        eprintln!("[dev] {base} of {repo}: the user says \"{said}\"");
+        eprintln!("[dev] {base} of {repo}, broken since {pr}: the user says \"{said}\"");
         let on_card = format!("the user answered \u{201c}{said}\u{201d}");
         if said.starts_with(MERGE_ON) {
             let mut all = self.lock();
-            let b = all.iter_mut().find(|d| d.repo == repo && d.base == base).map(|d| d.leave(&on_card, now));
+            let b = all.iter_mut().find(|d| d.repo == repo && d.base == base).and_then(|d| d.leave(pr, &on_card, now));
             self.save(&all);
             return b.map(|b| fine(&b, repo, base, &on_card)).into_iter().collect();
         }
-        let closed = |k: &str| self.prs.get(k).is_none_or(|p| p.state == "closed");
-        let Some(b) = self.change(repo, base, |b| {
+        let out: Vec<String> = self.lock().iter().flat_map(|d| &d.out).map(|o| o.pr.clone()).collect();
+        let closed = |k: &str| out.iter().any(|o| o == k) || self.prs.get(k).is_none_or(|p| p.state == "closed");
+        let Some(b) = self.change(repo, base, pr, |b| {
             b.answered = true;
             b.wanted = said.starts_with(REVERT);
             if !b.revert.is_empty() && closed(&b.revert) {
@@ -326,18 +374,16 @@ impl DevWatch {
             self.save(&all);
         };
         if said.starts_with(REVERT) {
+            // (One it closed stays out: `revert` opens another.)
             word(&|d| d.kept.retain(|k| k.pr != b.pr));
-            for p in self.prs.list().iter().filter(|p| p.open() && p.base == base && (health::reverts(&b.pr, p) || p.key() == b.revert)) {
-                self.wanted_again(&p.key());
-            }
             return vec![];
         }
         if said.starts_with(KEEP) {
-            // What reverts it isn't merged over their word (`keep_out`).
-            word(&|d| d.keep(&b, &on_card, true, now + health::WATCH_MS));
+            // What reverts it goes (`close_reverts`).
+            word(&|d| d.keep(&b, &on_card, true, now));
         }
         let n = b.pr.rsplit_once('#').map(|(_, n)| n).unwrap_or("");
-        self.change(repo, base, |b| b.to("handed"));
+        self.change(repo, base, pr, |b| b.to("handed"));
         vec![Act::Hand(b.pr.clone(), format!("{base} of {repo} is broken ({}: {}), and the user answered its card: \"{said}\". Do that: a PR into {base} that repairs it, with \"#{n}\" in its title, goes in ahead of everything else.", b.line(), b.url))]
     }
 
@@ -345,8 +391,21 @@ impl DevWatch {
     pub fn holds(&self, pr: &Pr) -> String {
         let all = self.lock();
         let Some(d) = all.iter().find(|d| d.repo == pr.repo && d.base == pr.base) else { return String::new() };
-        let session = d.broken.as_ref().and_then(|b| self.prs.get(&b.pr)).map(|p| p.session).unwrap_or_default();
-        d.holds(pr, &session)
+        d.holds(pr, &|k| self.prs.get(k).map(|p| p.session).unwrap_or_default())
+    }
+
+    /// Why `pr` isn't the tower's to merge at all: it takes out what stays
+    /// (`Dev::stays`), also by an answer of the user's nobody has done yet.
+    pub fn stays(&self, pr: &Pr) -> Option<String> {
+        let (why, undone) = {
+            let all = self.lock();
+            let d = all.iter().find(|d| d.repo == pr.repo && d.base == pr.base)?;
+            (d.stays(pr), d.broken.iter().filter(|b| b.undone_by(pr)).map(|b| b.pr.clone()).collect::<Vec<_>>())
+        };
+        why.or_else(|| {
+            let said = self.cards(&pr.repo, &pr.base).into_iter().filter(|(k, _)| undone.contains(k)).find_map(|(k, card)| Some((k, (self.after.answer)(&card)?)));
+            said.filter(|(_, said)| !said.starts_with(super::automerge::REVERT)).map(|(k, said)| format!("it reverts {k}, and the user answered \u{201c}{said}\u{201d}"))
+        })
     }
 
     /// `tower dev [status]`, and `tower dev ok <repo> "<why>"`: what fails
@@ -362,32 +421,36 @@ impl DevWatch {
                 if repo.is_empty() || why.is_empty() {
                     bail!("tower dev ok <owner/repo> \"<why what fails there needs no repair>\"");
                 }
-                let broken: Vec<usize> = (0..all.len()).filter(|i| named(&all[*i]) && all[*i].broken.is_some()).collect();
+                let broken: Vec<usize> = (0..all.len()).filter(|i| named(&all[*i]) && !all[*i].broken.is_empty()).collect();
                 let [i] = broken[..] else {
                     bail!("{}", if broken.is_empty() { format!("no dev of {repo} is broken by a merge of the tower's") } else { format!("{repo} is more than one repo here: name it whole, owner/repo") });
                 };
                 let d = &mut all[i];
-                let why = format!("what fails there needs no repair: {why}");
-                let b = d.leave(&why, now);
+                let why = format!("what fails there needs no repair ({})", why.split_whitespace().collect::<Vec<_>>().join(" ").trim_end_matches('.'));
+                let of: Vec<String> = d.broken.iter().map(|b| b.pr.clone()).collect();
+                let left: Vec<Broken> = of.iter().filter_map(|k| d.leave(k, &why, now)).collect();
                 d.looked_ms = now;
-                eprintln!("[dev] {} of {}: {} holds nothing: {why}", d.base, d.repo, b.line());
+                eprintln!("[dev] {} of {}: {} holds nothing: {why}", d.base, d.repo, health::lines(&left));
                 let (r, base) = (d.repo.clone(), d.base.clone());
                 self.save(&all);
                 drop(all);
-                self.keep_out(&r, &base, now);
-                if let Act::Tell(k, text) = fine(&b, &r, &base, &why) {
-                    self.prs.get(&k).map(|p| (self.after.tell)(&p, &text));
-                }
-                if !b.card.is_empty() {
-                    (self.after.settle)(&b.card);
+                self.close_reverts(&r, &base, now);
+                for b in left {
+                    if let Act::Tell(k, text) = fine(&b, &r, &base, &why) {
+                        self.prs.get(&k).map(|p| (self.after.tell)(&p, &text));
+                    }
+                    if !b.card.is_empty() {
+                        (self.after.settle)(&b.card);
+                    }
                 }
             }
             a => bail!("tower dev status or ok, not {a:?}"),
         }
         let all = self.lock();
         Ok(json!(all.iter().filter(|d| named(d)).map(|d| json!({
-            "repo": d.repo, "base": d.base, "works": d.broken.is_none(), "looked_ms": d.looked_ms,
-            "broken": d.broken, "line": d.broken.as_ref().map(|b| b.line()),
+            "repo": d.repo, "base": d.base, "works": d.broken.is_empty(), "looked_ms": d.looked_ms,
+            "broken": d.broken.first(), "breaks": d.broken, "line": (!d.broken.is_empty()).then(|| health::lines(&d.broken)),
+            "closed": d.out,
             "holds_nothing": d.fine.iter().map(|(c, w)| json!({ "check": c, "why": w })).collect::<Vec<_>>(),
         })).collect::<Vec<_>>()))
     }
@@ -426,7 +489,7 @@ mod tests {
             for (who, prs) in [("the tower's merges", &prs), ("were all merges the tower's", &all)] {
                 let mut d = Dev { repo: repo.into(), base: "dev".into(), ..Default::default() };
                 let acts = health::step(&mut d, &s, prs, "tower", 1);
-                println!("  {who}: {}", d.broken.map(|b| format!("broken: {} (sure: {}) {acts:?}", b.line(), b.sure)).unwrap_or_else(|| "works".into()));
+                println!("  {who}: {}", if d.broken.is_empty() { "works".into() } else { format!("broken: {} (sure: {:?}) {acts:?}", health::lines(&d.broken), d.broken.iter().map(|b| b.sure).collect::<Vec<_>>()) });
             }
         }
     }

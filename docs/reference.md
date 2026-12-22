@@ -531,7 +531,7 @@ automerge off` turns it off) the tower merges a PR into dev itself once its
 reviewer agrees and its CI passes. After an update that widens what it merges
 it asks you on a card first, and until you answer it merges no more than
 before. These stay yours: a database migration,
-secrets, money, deleting data, a merge that by itself changes production or
+secrets, money, mails or messages to customers, deleting data, a merge that by itself changes production or
 anything outside dev, a break nobody has adapted, a
 PR you hold (`tower pr hold <pr> "<words>"`, or Hold on its card; `tower pr
 go <pr>` lets it go), one with a check that failed or could have run and
@@ -545,7 +545,7 @@ outside dev, or a break that is adapted: when that is done in a PR of its
 own, the tower merges that one right before. After each of its merges the
 tower looks at dev. When a deploy or a check that passed before fails since
 then, the PR's session repairs it in a new PR, or the tower opens the one
-that reverts it, and nothing else goes into that dev until it works
+that reverts it (closed again when dev works or you say it is fine), and nothing else goes into that dev until it works
 (`tower dev`); after two hours you have a card. A session that didn't say how it checked its PR is asked once, and
 the merge waits for its answer, ten minutes from when it reads the question
 and half an hour at most; with none, the merge's record says so.

@@ -318,6 +318,10 @@ pub struct Pr {
     /// that isn't repaired (`crate::dev_health`); empty: it works, or this is the repair.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub dev_broken: String,
+    /// Why it isn't the tower's to merge at all, though it may read like a
+    /// repair: it reverts what stays in dev (`dev_health::Dev::stays`); empty: it doesn't.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub undoes: String,
     /// The user said to wait with its merge (`tower hold`, `tower pr hold`): theirs until they say go.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub held: Option<crate::into_dev::Held>,
@@ -1261,6 +1265,9 @@ pub fn gate(pr: &Pr) -> Gate {
     if let Some(h) = pr.had.as_ref().filter(|h| pr.open() && h.sha == pr.head_sha && !h.gone.is_empty()) {
         g.warnings.push(format!("A check it had is gone: {}.", h.gone.join(", ")));
     }
+    if pr.open() && !pr.undoes.is_empty() {
+        g.warnings.push(format!("{}.", capital(pr.undoes.trim_end_matches('.'))));
+    }
     if pr.open() && !pr.dev_broken.is_empty() {
         g.warnings.push(format!("{} is broken since the tower's last merges: {}.", capital(&pr.base), pr.dev_broken));
     }
@@ -1702,10 +1709,10 @@ impl Prs {
     }
 
     /// The PRs it goes in with, and whether its dev works, as of this look.
-    pub fn set_behind(&self, k: &str, behind: Option<crate::into_dev::Behind>, dev_broken: &str) {
+    pub fn set_behind(&self, k: &str, behind: Option<crate::into_dev::Behind>, dev_broken: &str, undoes: &str) {
         self.change(k, |pr| {
             let was = set(&mut pr.behind, behind);
-            set(&mut pr.dev_broken, dev_broken.to_string()) | was
+            set(&mut pr.dev_broken, dev_broken.to_string()) | set(&mut pr.undoes, undoes.to_string()) | was
         });
     }
 
@@ -2501,7 +2508,7 @@ fn keep_own(pr: &mut Pr, old: &Pr) {
     pr.asked_body = old.asked_body;
     (pr.asked_validation, pr.validation_wait_ms, pr.validation_told_ms) = (old.asked_validation, old.validation_wait_ms, old.validation_told_ms);
     pr.rulings = old.rulings.clone();
-    (pr.behind, pr.dev_broken) = (old.behind.clone(), old.dev_broken.clone());
+    (pr.behind, pr.dev_broken, pr.undoes) = (old.behind.clone(), old.dev_broken.clone(), old.undoes.clone());
     pr.held = old.held.clone();
     pr.follow = old.follow.clone();
     pr.fix = old.fix.clone();
@@ -2758,6 +2765,7 @@ case "$1 $2" in
   "api repos/"*/actions/runs*) cat "$D/dev-runs.json" 2>/dev/null || exit 1 ;;
   "pr revert") [ -f "$D/revert-$3" ] || { echo "it can't be reverted cleanly" >&2; exit 1; }; echo "https://github.com/o/app/pull/$(cat "$D/revert-$3")" ;;
   "pr diff") [ -f "$D/diff-$3.fails" ] && { cat "$D/diff-$3.fails" >&2; exit 1; }; f="$D/diff-$3.patch"; [ -f "$f" ] && cat "$f"; true ;;
+  "pr close") [ -f "$D/close.fails" ] && { echo "HTTP 502" >&2; exit 1; }; sed -i '' 's/"state":"OPEN"/"state":"CLOSED"/' "$D/pr-$3.json" ;;
   "pr merge") sed -i '' 's/"state":"OPEN"/"state":"MERGED"/' "$D/pr-$3.json" ;;
   "pr list") f="$D/list.json"; [ -f "$f" ] && cat "$f" || echo '[]' ;;
   *) echo "fake gh: $*" >&2; exit 1 ;;

@@ -94,8 +94,6 @@ pub struct Held {
 
 /// `Held::by` of a hold that follows the user's word on dev deploys.
 pub const BY_DEPLOYS: &str = "deploys";
-/// `Held::by` of a hold on a PR that reverts what stays in dev (`dev_health::Kept`).
-pub const BY_DEV: &str = "dev";
 
 /// Where a flag comes from.
 pub const WORD: &str = "word";
@@ -107,7 +105,6 @@ impl Held {
     /// Why its merge waits, as its card and the merge's warnings say it.
     pub fn line(&self) -> String {
         match (self.by.as_str(), self.words.trim()) {
-            (BY_DEV, w) => format!("on hold: {w}"),
             (BY_DEPLOYS, w) => format!("it waits with the dev deploys: {w}"),
             (_, "") => "you put it on hold".into(),
             (_, w) => format!("you put it on hold: \u{201c}{w}\u{201d}"),
@@ -122,7 +119,7 @@ pub fn is_users(kind: &str) -> bool {
 }
 
 /// The kinds only the user decides when the PR does them, whoever vouches.
-const ALWAYS_USERS: &[&str] = &["migration", "secrets", "money", "data"];
+const ALWAYS_USERS: &[&str] = &["migration", "secrets", "money", "customers", "data"];
 
 /// Its reviewer looked at the auth change itself, and names what it checked.
 pub const CHECKED: &str = "checked";
@@ -420,7 +417,7 @@ pub fn rule_lines(pr: &Pr, tower: &str) -> String {
     let mut s = String::from(
         "The tower merges this PR into dev itself once you agree, unless it does something that stays the user's. It found these, most of them by a word, a file's name or a search by name only, so you say of each what the diff really does:\n\
 - clear: it doesn't do that. A word in a title, a test, a doc or a tool nobody deploys isn't it.\n\
-- real: it does, and the user decides the merge. Always for a migration, secrets or how one is kept, money, and deleting data.\n",
+- real: it does, and the user decides the merge. Always for a migration, secrets or how one is kept, money (prices, charges, live payments), mails or messages to customers, and deleting data.\n",
     );
     let has = |v: &str| open.iter().any(|(k, _)| k != "escalate" && vouch(k) == Some(v));
     if has(CHECKED) {

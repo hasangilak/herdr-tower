@@ -99,8 +99,9 @@ pub fn broken_raise(pr: &Pr, who: Option<crate::decisions::Who>, title: &str, de
 pub const REVERT: &str = "Revert PR";
 pub const KEEP: &str = "Repair it";
 pub const MERGE_ON: &str = "Merge on";
-/// Its `why`: not `BROKEN_WHY`, whose card is about one PR's checks.
-pub const BROKEN_DEV_WHY: &str = "broken-dev";
+/// Its `why`, which the Mac and the phone show as it is: not `BROKEN_WHY`,
+/// whose card is about one PR's checks.
+pub const BROKEN_DEV_WHY: &str = "Dev is broken since the tower merged this PR";
 
 /// The user's decision about a dev that is still broken after the tower's
 /// merge of `pr`. It is sent to nobody: the daemon does what they answer
@@ -245,7 +246,10 @@ impl AutoMerger {
     }
 
     /// Who looks at the devs it merged into.
+    /// (All of it waits for the user's answer to the card about the wider merging: `Reach::On`.)
     pub fn with_dev_watch(mut self, d: super::dev_watch::DevWatch) -> AutoMerger {
+        let on = self.on.clone();
+        let d = d.with_on(move || on() == Reach::On);
         self.dev = Some(d);
         self
     }
@@ -462,7 +466,8 @@ impl AutoMerger {
     fn stand_with(&self, k: &str, on: Reach, all: &[Pr]) {
         let Some(pr) = self.prs.get(k).filter(|p| prscore::is_dev(&p.base)) else { return };
         let broken = self.dev.as_ref().map(|d| d.holds(&pr)).unwrap_or_default();
-        self.prs.set_behind(k, into_dev::group(&pr, all, &|p| Self::alone(p, on)), &broken);
+        let undoes = self.dev.as_ref().and_then(|d| d.stays(&pr)).unwrap_or_default();
+        self.prs.set_behind(k, into_dev::group(&pr, all, &|p| Self::alone(p, on)), &broken, &undoes);
     }
 
     /// The first of PRs that go in together: each of the others as GitHub
@@ -562,7 +567,7 @@ impl AutoMerger {
         }
         // The dev it goes into, and the PRs it goes in with, as they are now.
         if let Some(d) = &self.dev {
-            d.before_merge(&pr.repo, &pr.base, crate::history::now_ms());
+            d.before_merge(pr, crate::history::now_ms())?;
         }
         let on = self.on();
         self.others_ready(pr, on)?;
@@ -575,6 +580,10 @@ impl AutoMerger {
         let still = || {
             // (A wait with dev deploys is put on the PR here, not only at the next look.)
             self.hold_with_deploys(&k);
+            // (And what the user answered about that dev, or a tower said of it.)
+            if let Some(why) = self.dev.as_ref().and_then(|d| d.stays(&pr)) {
+                return Err(why);
+            }
             match self.prs.get(&k).map(|p| auto_path(&p, self.on())) {
                 Some(Path::Ready) => Ok(()),
                 Some(Path::Yours(why) | Path::Waits(why)) => Err(why),
@@ -2185,7 +2194,7 @@ pub(super) mod tests {
             assert!(matches!(prscore::auto_path(&pr, true), Path::Yours(w) if w.contains("a database migration")));
         }
         // Nor can a plan's word on secrets, money or deleted data, before or after it was found real.
-        for kind in ["secrets", "money", "data"] {
+        for kind in ["secrets", "money", "customers", "data"] {
             let s = prscore::Score { flags: vec![kind.into()], reasons: vec![format!("{kind} (as planned)")], from: [(kind.to_string(), into_dev::PLAN.to_string())].into(), ..declared.clone() };
             let mut planned = Pr { score: Some(s), rulings: vec![], ..pr.clone() };
             for _ in 0..2 {
@@ -2751,9 +2760,9 @@ pub(super) mod tests {
 
     /// What stays the user's whoever vouches, and a ruling kept from before the wider rule.
     #[test]
-    fn a_migration_secrets_money_and_deleted_data_have_no_such_word() {
+    fn a_migration_secrets_money_customers_and_deleted_data_have_no_such_word() {
         let (_, prs, k) = ready("wider-never", 12, &["src/Cart.tsx"]);
-        for kind in ["migration", "secrets", "money", "data"] {
+        for kind in ["migration", "secrets", "money", "customers", "data"] {
             for word in ["checked", "dev-only"] {
                 let e = into_dev::read_ruling(&prs.get(&k).unwrap(), &format!("{kind} {word} I read src/pay/charge.ts and it only runs on dev"), "t9", 1).unwrap_err().to_string();
                 assert!(e.contains("the user decides") || e.contains("has no flag"), "{kind} {word}: {e}");
@@ -3138,7 +3147,7 @@ pub(super) mod tests {
         }
         assert!(said.lock().unwrap().last().unwrap().contains("the user answered its card: \"Repair it, keep PR #12\""), "{said:?}");
         assert_eq!(said.lock().unwrap().iter().filter(|s| s.contains("answered its card")).count(), 1);
-        assert!(prs.get("o/app#30").unwrap().held.is_some());
+        assert_eq!(prs.get("o/app#30").unwrap().state, "closed", "it stays, they said");
         assert_ne!(d2.holds(&prs.get(&other).unwrap()), "", "nothing else goes in until it is repaired");
         // Merge on: over, and the same failure doesn't start it again.
         let (gh, prs, q, d, id, _, now) = dev_card("dev-answer-on", true);
@@ -3975,9 +3984,17 @@ pub(super) mod tests {
         k
     }
 
-    /// The tower opened the revert, or the session did; then the deploy, started again, passes: #12 stays.
+    /// How often the tower closed PR `n`, and with which words.
+    fn closed(gh: &std::path::Path, n: u64) -> Vec<String> {
+        let start = format!("pr close {n} --repo o/app --comment ");
+        calls(gh).lines().filter_map(|l| l.strip_prefix(&start).map(String::from)).collect()
+    }
+
+    /// The tower opened the revert, or the session did; then the deploy,
+    /// started again, passes: #12 stays. The revert is closed with one
+    /// sentence, and doesn't go in after that, opened again or not.
     #[test]
-    fn a_revert_isnt_merged_once_dev_works_again() {
+    fn a_revert_is_closed_once_dev_works_again_and_never_goes_in() {
         const MIN: u64 = 60_000;
         for by_its_session in [false, true] {
             let (gh, prs, m, said, d) = broken_dev(&format!("dev-heals-{by_its_session}"), by_its_session);
@@ -3992,37 +4009,45 @@ pub(super) mod tests {
                 std::fs::write(gh.with_file_name("revert-12"), "30").unwrap();
                 assert!(m.tick_at(now + 2 * MIN).is_empty());
             }
-            assert!(prs.get("o/app#30").unwrap().open());
+            assert!(prs.get("o/app#30").unwrap().open() && closed(&gh, 30).is_empty());
             // The service is back: the deploy of the very same commit passes.
             dev_shows(&gh, &["c2", "c1"], &[("c2", true), ("c1", true)]);
             assert!(m.tick_at(now + 4 * MIN).is_empty());
-            // Its reviewer, who started before that, agrees.
+            assert_eq!(closed(&gh, 30), ["Closed by the tower: #12 stays in dev, since dev works again with #12 in it."]);
+            assert_eq!(prs.get("o/app#30").unwrap().state, "closed");
+            assert_eq!(said.lock().unwrap().iter().filter(|s| s.contains("The tower closed o/app#30")).count(), 1, "{said:?}");
+            // Somebody opens it again, and its reviewer, who started before that, agrees: the user's, and not closed twice.
+            serve(&gh, 30, "dev", &["src/Cart.tsx"], "r1");
+            prs.poll("o/app#30");
             agreed(&prs, "o/app#30", 0);
-            assert!(m.tick_at(now + 6 * MIN).is_empty() && prs.get("o/app#30").unwrap().open(), "a change that works was taken out of dev");
-            let Path::Yours(why) = auto_path(&prs.get("o/app#30").unwrap(), true) else { panic!("not the user's") };
-            assert_eq!(why, "on hold: it reverts o/app#12, and dev works again with #12 in it");
-            assert_eq!(said.lock().unwrap().iter().filter(|s| s.contains("doesn't merge o/app#30") && s.contains("gh pr close 30")).count(), 1, "{said:?}");
-            // The user wants it out all the same: they let it go, and it isn't held a second time.
-            prs.set_held("o/app#30", None);
-            assert_eq!(m.tick_at(now + 8 * MIN), ["o/app#30"]);
+            for i in 3..6 {
+                assert!(m.tick_at(now + i * 2 * MIN).is_empty(), "a change that works was taken out of dev");
+            }
+            let pr = prs.get("o/app#30").unwrap();
+            assert!(pr.open() && closed(&gh, 30).len() == 1);
+            assert!(matches!(auto_path(&pr, true), Path::Yours(w) if w == "it reverts o/app#12, which stays: dev works again with #12 in it"), "{:?}", auto_path(&pr, true));
+            assert!(crate::prs::gate(&pr).warnings.iter().any(|w| w.starts_with("It reverts o/app#12, which stays")), "{:?}", crate::prs::gate(&pr).warnings);
         }
     }
 
-    /// "Merge on, #12 is fine", or `tower dev ok`: no revert of #12 goes in
-    /// after that, neither one that is open, nor one opened later, nor with
-    /// GitHub silent at that look.
+    /// "Merge on, #12 is fine", or `tower dev ok`: the revert of #12 is
+    /// closed, one that was on its way too, with GitHub silent at that look
+    /// as well. GitHub refuses to close it: tried again, and not merged meanwhile.
     #[test]
-    fn the_users_merge_on_isnt_answered_with_the_revert() {
+    fn the_users_merge_on_closes_the_revert() {
         const MIN: u64 = 60_000;
-        for (how, when, silent) in [("card", "open", false), ("card", "open", true), ("card", "later", false), ("tower dev ok", "open", false), ("tower dev ok", "later", false)] {
+        for (how, when, silent) in [("card", "open", false), ("card", "open", true), ("card", "later", false), ("tower dev ok", "open", false), ("tower dev ok", "later", false), ("tower dev ok", "refused", false)] {
             let name = format!("{how}, the revert {when}, GitHub silent: {silent}");
             let (gh, prs, q, d, id, said, now) = dev_card(&format!("dev-fine-{}-{when}-{silent}", how.len()), true);
             let open = || {
                 revert_of_12(&gh, &prs, 30, Some("t50"));
                 agreed(&prs, "o/app#30", 0);
             };
-            if when == "open" {
+            if when != "later" {
                 open();
+            }
+            if when == "refused" {
+                std::fs::write(gh.with_file_name("close.fails"), "").unwrap();
             }
             if how == "card" { answers(&q, &id, json!({ "choice": 2 })) } else { drop(d.request("ok", "o/app", "a service was down", now).unwrap()) }
             if silent {
@@ -4030,20 +4055,140 @@ pub(super) mod tests {
             }
             let m = AutoMerger::new(prs.clone(), || true).with_dev_watch(d.clone());
             assert!(m.tick_at(now).is_empty(), "{name}");
-            if when == "later" {
-                open();
+            match when {
+                "later" => open(),
+                "refused" => {
+                    assert!(prs.get("o/app#30").unwrap().open() && matches!(auto_path(&prs.get("o/app#30").unwrap(), true), Path::Yours(_)), "{name}");
+                    std::fs::remove_file(gh.with_file_name("close.fails")).unwrap();
+                }
+                _ => {}
             }
             for i in 1..4 {
                 assert!(m.tick_at(now + i * 2 * MIN).is_empty(), "{name}");
             }
-            let why = prs.get("o/app#30").unwrap().held.unwrap().line();
-            assert!(why.contains("it reverts o/app#12") && why.contains(if how == "card" { "the user answered \u{201c}Merge on, #12 is fine\u{201d}" } else { "a service was down" }), "{name}: {why}");
-            assert_eq!(said.lock().unwrap().iter().filter(|s| s.contains("doesn't merge o/app#30")).count(), 1, "{name}: {said:?}");
+            assert_eq!(prs.get("o/app#30").unwrap().state, "closed", "{name}");
+            let why = if how == "card" { "the user answered \u{201c}Merge on, #12 is fine\u{201d}" } else { "what fails there needs no repair (a service was down)" };
+            assert_eq!(closed(&gh, 30).last().unwrap(), &format!("Closed by the tower: #12 stays in dev, since {why}."), "{name}");
+            assert_eq!(said.lock().unwrap().iter().filter(|s| s.contains("The tower closed o/app#30")).count(), 1, "{name}: {said:?}");
         }
     }
 
+    /// One somebody opens hours after that is a wish, not a leftover: it
+    /// isn't closed, and it isn't the tower's to merge.
+    #[test]
+    fn a_revert_opened_long_after_is_the_users() {
+        const MIN: u64 = 60_000;
+        let (gh, prs, _, d, _, _, now) = dev_card("dev-wish", true);
+        d.request("ok", "o/app", "a service was down", now).unwrap();
+        revert_of_12(&gh, &prs, 30, Some("t50"));
+        prs.change("o/app#30", |p| {
+            p.found_ms = now + 60 * MIN;
+            true
+        });
+        agreed(&prs, "o/app#30", 0);
+        let m = AutoMerger::new(prs.clone(), || true).with_dev_watch(d);
+        assert!((61..64).all(|i| m.tick_at(now + i * MIN).is_empty()));
+        let pr = prs.get("o/app#30").unwrap();
+        assert!(pr.open() && closed(&gh, 30).is_empty());
+        assert!(matches!(auto_path(&pr, true), Path::Yours(w) if w.contains("it reverts o/app#12, which stays") && w.contains("a service was down")));
+    }
+
+    /// A revert goes in only when a look right then says that dev is broken
+    /// still: with GitHub silent it waits, though the tower remembers a break.
+    #[test]
+    fn a_revert_isnt_merged_while_github_says_nothing_of_dev() {
+        const MIN: u64 = 60_000;
+        let (gh, prs, m, _, _) = broken_dev("dev-revert-silent", true);
+        let now = crate::history::now_ms();
+        assert!(m.tick_at(now + MIN).is_empty());
+        revert_of_12(&gh, &prs, 30, Some("t7"));
+        agreed(&prs, "o/app#30", 0);
+        let (runs, kept) = (gh.with_file_name("dev-runs.json"), gh.with_file_name("kept.json"));
+        std::fs::rename(&runs, &kept).unwrap();
+        assert!(m.tick_at(now + 2 * MIN).is_empty() && merges(&gh) == 1, "only #12 went in");
+        std::fs::rename(&kept, &runs).unwrap();
+        assert_eq!(m.tick_at(now + 4 * MIN), ["o/app#30"]);
+    }
+
+    /// The user's answer that comes while GitHub is asked for the merge: read once more right before it.
+    #[test]
+    fn an_answer_nobody_has_done_yet_holds_the_revert() {
+        let (gh, prs, q, d, id, _, _) = dev_card("dev-answer-now", true);
+        revert_of_12(&gh, &prs, 30, Some("t50"));
+        let pr = prs.get("o/app#30").unwrap();
+        assert_eq!((d.stays(&pr), d.holds(&pr).as_str()), (None, ""));
+        answers(&q, &id, json!({ "choice": 2 }));
+        assert!(d.stays(&pr).is_some_and(|w| w.contains("the user answered \u{201c}Merge on")));
+        let (gh, prs, q, d, id, _, _) = dev_card("dev-answer-now-revert", true);
+        revert_of_12(&gh, &prs, 30, Some("t50"));
+        answers(&q, &id, json!({ "choice": 0 }));
+        assert_eq!(d.stays(&prs.get("o/app#30").unwrap()), None);
+    }
+
+    /// Until the user has answered the card about the wider merging, and with
+    /// the setting off, the tower tells nobody of a dev, and opens and closes nothing there.
+    #[test]
+    fn nothing_is_done_about_a_dev_before_the_users_answer() {
+        const MIN: u64 = 60_000;
+        for reach in [Reach::Asked { low_risk: true }, Reach::Asked { low_risk: false }, Reach::Off] {
+            let (gh, prs, _, said, d) = broken_dev(&format!("dev-unasked-{}", format!("{reach:?}").len()), false);
+            let m = AutoMerger::new(prs.clone(), move || reach).with_dev_watch(d.clone());
+            revert_of_12(&gh, &prs, 30, None);
+            std::fs::write(gh.with_file_name("revert-12"), "30").unwrap();
+            let now = crate::history::now_ms();
+            for i in 1..=70 {
+                m.tick_at(now + 2 * i * MIN);
+            }
+            assert!(!calls(&gh).contains("pr revert") && !calls(&gh).contains("pr close") && said.lock().unwrap().is_empty(), "{reach:?}: {said:?}");
+            // Answered with yes: from then on.
+            let m = AutoMerger::new(prs.clone(), || true).with_dev_watch(d);
+            std::fs::remove_file(gh.with_file_name("list.json")).unwrap();
+            m.tick_at(now + 200 * MIN);
+            assert_eq!(calls(&gh).matches("pr revert 12").count(), 1, "{reach:?}");
+        }
+    }
+
+    /// Two merges broke a check each: both sessions hear of their own, and a
+    /// repair of either goes in while the other is still broken.
+    #[test]
+    fn the_repairs_of_two_breaks_dont_wait_for_each_other() {
+        const MIN: u64 = 60_000;
+        let (gh, prs, _, said, d) = broken_dev("dev-two", true);
+        let m = AutoMerger::new(prs.clone(), || true).with_dev_watch(d.clone());
+        let now = crate::history::now_ms();
+        // #13 went in on #12, by the tower, before either had an answer.
+        let k = another(&gh, &prs, 13, "t13", "c3");
+        prs.change(&k, |p| {
+            (p.state, p.merged_by, p.merge_commit) = ("merged".into(), Some("tower".into()), "c3".into());
+            (p.merged_ms, p.closed_ms) = (Some(now), Some(now));
+            true
+        });
+        dev_shows(&gh, &["c3", "c2", "c1"], &[("c3", false), ("c2", false), ("c1", true)]);
+        let f = gh.with_file_name("dev-runs.json");
+        let mut runs: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        for (sha, end) in [("c3", "failure"), ("c2", "success")] {
+            let mut r = runs["workflow_runs"][0].clone();
+            (r["name"], r["workflow_id"], r["head_sha"], r["conclusion"]) = (json!("CI"), json!(8), json!(sha), json!(end));
+            runs["workflow_runs"].as_array_mut().unwrap().push(r);
+        }
+        std::fs::write(&f, runs.to_string()).unwrap();
+        assert!(m.tick_at(now + MIN).is_empty());
+        let told = said.lock().unwrap().clone();
+        assert!(told.len() == 2 && told.iter().any(|t| t.starts_with("t7: ") && t.contains("Deploy fails since #12")) && told.iter().any(|t| t.starts_with("t13: ") && t.contains("CI fails since #13")), "{told:?}");
+        let other = another(&gh, &prs, 20, "t30", "c9");
+        let fix = another(&gh, &prs, 21, "t13", "c4");
+        prs.change(&fix, |p| {
+            p.found_ms = now + 2 * MIN;
+            true
+        });
+        assert_eq!(m.tick_at(now + 3 * MIN), [fix], "the other PR waits for both");
+        assert_eq!(prs.get(&other).unwrap().dev_broken, "CI fails since #13 and Deploy fails since #12");
+        assert_eq!(d.request("status", "", "", 1).unwrap()[0]["breaks"].as_array().unwrap().len(), 2);
+    }
+
     /// #12 breaks another check later: the tower doesn't revert it over the
-    /// user's word. When they then say to revert it, the revert it held goes in.
+    /// user's word. When they then say to revert it, a new revert is opened
+    /// and goes in, not the one it closed.
     #[test]
     fn a_kept_pr_is_reverted_only_on_the_users_newer_word() {
         const MIN: u64 = 60_000;
@@ -4055,7 +4200,8 @@ pub(super) mod tests {
         agreed(&prs, "o/app#30", 0);
         answers(&q, &id, json!({ "choice": 2 }));
         let m = AutoMerger::new(prs.clone(), || true).with_dev_watch(d.clone());
-        assert!(m.tick_at(now).is_empty() && prs.get("o/app#30").unwrap().held.is_some());
+        assert!(m.tick_at(now).is_empty() && prs.get("o/app#30").unwrap().state == "closed");
+        std::fs::remove_file(gh.with_file_name("list.json")).unwrap();
         // (Hours later. The queue's clock is the real one, and the same card within half an hour of its answer is none.)
         let (q, after) = queue(&gh, "decisions-later.json", &said);
         let d = super::super::dev_watch::DevWatch::open(prs.clone(), gh.with_file_name("dev-health-2.json"), after, |_| None);
@@ -4075,10 +4221,14 @@ pub(super) mod tests {
         assert!(said.lock().unwrap().iter().any(|s| s.contains("CI fails since #12") && s.contains("It isn't reverted: the user answered")), "{said:?}");
         assert_eq!(reverts(), before);
         let card = dev_cards(&q).pop().expect("a second card");
+        serve(&gh, 31, "dev", &["src/Cart.tsx"], "r2");
+        merges_as(&gh, 31, "c4");
+        std::fs::write(gh.with_file_name("revert-12"), "31").unwrap();
         answers(&q, &card.id, json!({ "choice": 0 }));
-        let merged = (66..70).find_map(|i| m.tick_at(now + i * 2 * MIN).first().cloned());
-        assert_eq!(merged.as_deref(), Some("o/app#30"), "{:?}", prs.get("o/app#30").unwrap().held);
-        assert_eq!(reverts(), before, "the one that was open");
+        assert!(m.tick_at(now + 132 * MIN).is_empty());
+        assert_eq!(reverts(), before + 1, "a new one");
+        agreed(&prs, "o/app#31", 0);
+        assert_eq!(m.tick_at(now + 134 * MIN), ["o/app#31"]);
     }
 
     /// Its session's repair goes in at minute 44, or at minute 100 after a
@@ -4199,7 +4349,7 @@ pub(super) mod tests {
             }
         }
         // Every item is said, also two of one kind, and one of a kind the plan declares anyway.
-        for (items, migration) in [(["a new AWS queue for dev", "AWS: the DNS entry of the live shop"], false), (["a new font licence", "sends an email to every customer"], false), (["a migration of the carts", "a backfill of the totals"], true)] {
+        for (items, migration) in [(["a new AWS queue for dev", "AWS: the DNS entry of the live shop"], false), (["a new font licence", "a new partner sees the roadmap"], false), (["a migration of the carts", "a backfill of the totals"], true)] {
             let s = plan(&items, migration);
             assert!(s.flags.len() == 1 && items.iter().all(|i| s.reasons[0].contains(i)), "{:?}", s.reasons);
         }
@@ -4211,6 +4361,20 @@ pub(super) mod tests {
             for clear in [true, false] {
                 assert!(matches!(rule(&s, clear), Path::Yours(_)), "{item}, cleared: {clear}");
             }
+        }
+        // Mails and messages that go to customers are the user's; one that isn't to them, or no message at all, isn't.
+        for (item, theirs) in [
+            ("the wording of the welcome mail", true),
+            ("notifies subscribers when a price they follow drops", true),
+            ("sends new emails to organisations' staff through the live mail account", true),
+            ("an SMS on every login", true),
+            ("one more model call for each message", false),
+            ("the user's email address is shown in the header", false),
+            ("the support team is told in its own channel", false),
+            ("a new message queue for the worker", false),
+            ("no mails are sent on dev", false),
+        ] {
+            assert_eq!(plan(&[item], false).flags.contains(&"customers".to_string()), theirs, "{item}: {:?}", plan(&[item], false).flags);
         }
         // Words that say one of these only now and then are its reviewer's to judge.
         for item in ["removes the off switch of the old editor", "answers may have 1,500 output tokens instead of 900"] {
@@ -4233,7 +4397,7 @@ pub(super) mod tests {
     }
 
     const FONT: &str = "a new font licence: the font is free for any use, and nobody outside sees dev";
-    const MAIL: &str = "sends an email to every customer: only the template changes here, the job that sends it is off on dev";
+    const ROADMAP: &str = "a new partner sees the roadmap: only the page's layout changes here, who may open it stays as it is";
 
     /// (Edge 1.) Into dev the reviewer's word is enough. Into main it decides
     /// nothing, and the PR still carries every item of the list, for whoever judges that merge.
@@ -4259,17 +4423,17 @@ pub(super) mod tests {
     /// it is the user's. The lines are on the PR and in the merge's record.
     #[test]
     fn a_reviewer_lets_an_escalated_item_through_only_with_a_line_of_its_own() {
-        let (prs, k) = escalated("edge-lines", &["a new font licence", "sends an email to every customer"], "dev");
+        let (prs, k) = escalated("edge-lines", &["a new font licence", "a new partner sees the roadmap"], "dev");
         let path = || auto_path(&prs.get(&k).unwrap(), true);
         let task = into_dev::rule_lines(&prs.get(&k).unwrap(), "tower");
-        for word in ["a new font licence: <why", "sends an email to every customer: <why", "money, customers, data, access, law", "in doubt", "approval on the PR"] {
+        for word in ["a new font licence: <why", "a new partner sees the roadmap: <why", "money, customers, data, access, law", "in doubt", "approval on the PR"] {
             assert!(task.contains(word), "{word}: {task}");
         }
         for (said, why) in [
-            (FONT.to_string(), "no line on \u{201c}sends an email to every customer\u{201d}"),
+            (FONT.to_string(), "no line on \u{201c}a new partner sees the roadmap\u{201d}"),
             ("I looked at both and neither is a problem for dev".into(), "no line on"),
-            (format!("{FONT} | sends an email to every customer: fine"), "doesn't say why"),
-            (format!("{FONT} | sends an email to every customer: probably only the template, the job is off"), "in doubt it is the user's"),
+            (format!("{FONT} | a new partner sees the roadmap: fine"), "doesn't say why"),
+            (format!("{FONT} | a new partner sees the roadmap: probably only the layout, the rights stay"), "in doubt it is the user's"),
         ] {
             for word in ["checked", "clear"] {
                 let e = prs.rule(&k, &format!("escalate {word} {said}"), "t9").unwrap_err().to_string();
@@ -4278,20 +4442,20 @@ pub(super) mod tests {
             }
         }
         for sep in [" | ", "; ", "\n"] {
-            prs.rule(&k, &format!("escalate checked {MAIL}{sep}{}", FONT.replace("a new font licence", "\u{201c}A new font licence\u{201d}")), "t9").unwrap();
+            prs.rule(&k, &format!("escalate checked {ROADMAP}{sep}{}", FONT.replace("a new font licence", "\u{201c}A new font licence\u{201d}")), "t9").unwrap();
             assert_eq!(path(), Path::Ready);
         }
         // One of them is what its plan feared: the user's, with the reviewer's words.
         let agreed_on = prs.get(&k).unwrap().rulings;
-        prs.rule(&k, "escalate real the email goes to every customer at the next deploy", "t9").unwrap();
-        assert!(matches!(path(), Path::Yours(w) if w.contains("confirmed by its reviewer: the email goes to every customer")), "{:?}", path());
+        prs.rule(&k, "escalate real the partner sees what every customer pays", "t9").unwrap();
+        assert!(matches!(path(), Path::Yours(w) if w.contains("confirmed by its reviewer: the partner sees what every customer pays")), "{:?}", path());
         prs.change(&k, |p| {
             p.rulings = agreed_on;
             true
         });
         let pr = prs.get(&k).unwrap();
         let (warnings, record) = (crate::prs::gate(&pr).warnings.join("\n"), merged_why(&pr));
-        for line in [FONT, MAIL] {
+        for line in [FONT, ROADMAP] {
             let (item, why) = line.split_once(": ").unwrap();
             assert!(pr.rulings[0].lines.contains(&into_dev::Line { item: item.into(), why: why.into() }), "{:?}", pr.rulings);
             for place in [&warnings, &record] {
@@ -4300,10 +4464,10 @@ pub(super) mod tests {
         }
         // The plan was changed and brings one more: nobody has a line on it.
         prs.change(&k, |p| {
-            p.score.as_mut().unwrap().escalate.push("a new partner sees the roadmap".into());
+            p.score.as_mut().unwrap().escalate.push("a new supplier for the maps".into());
             true
         });
-        assert!(matches!(path(), Path::Yours(w) if w.contains("no line on \u{201c}a new partner sees the roadmap\u{201d}")));
+        assert!(matches!(path(), Path::Yours(w) if w.contains("no line on \u{201c}a new supplier for the maps\u{201d}")));
         // Kept before the items were: nobody can have a line on them.
         prs.change(&k, |p| {
             p.score.as_mut().unwrap().escalate.clear();
@@ -4316,7 +4480,7 @@ pub(super) mod tests {
     /// migration) never reaches the reviewer's judgement, alone or beside an item that does.
     #[test]
     fn an_escalated_item_in_words_the_tower_knows_is_the_users_whatever_its_reviewer_says() {
-        for (item, kind) in [("raises the price of the Pro plan", "money"), ("charges cards in live mode", "money"), ("deletes the old carts", "data"), ("a new api key for the partner", "secrets"), ("a backfill of the totals", "migration")] {
+        for (item, kind) in [("raises the price of the Pro plan", "money"), ("charges cards in live mode", "money"), ("deletes the old carts", "data"), ("a new api key for the partner", "secrets"), ("a backfill of the totals", "migration"), ("sends an email to every customer", "customers"), ("customers get a push when their order ships", "customers"), ("the checkout goes to live payments", "money")] {
             for items in [vec![item], vec!["a new font licence", item]] {
                 let (prs, k) = escalated(&format!("edge-known-{kind}-{}-{}", item.len(), items.len()), &items, "dev");
                 let asked = into_dev::rule_lines(&prs.get(&k).unwrap(), "tower");

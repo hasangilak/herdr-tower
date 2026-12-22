@@ -2428,7 +2428,8 @@ one are in `src/into_dev.rs`.
 **What stays the user's:**
 
 - a database migration (a PR that adds or changes a migration file always:
-  no reviewer can clear it), secrets, money and deleting data (nor can one
+  no reviewer can clear it), secrets, money (prices, charges, live
+  payments), mails or messages to customers, and deleting data (nor can one
   clear any of these when its plan declares it);
 - a merge that by itself changes production, or anything else outside dev;
 - a break nobody has adapted;
@@ -2541,15 +2542,21 @@ before it agrees: `tower review flag <pr> <kind> <word> "<why>"`:
 | `dev-only` (infrastructure, deploy) | it does, and what the merge starts changes nothing outside dev | it holds nothing |
 | `real` | it does | the user's |
 
-A migration, secrets, money and deleted data have only `clear` and `real`
+A migration, secrets, money, mails or messages to customers and deleted data have only `clear` and `real`
 (`into_dev::vouch`). A word that vouches takes its reason: too short a one,
 or `checked` without naming any code, is refused.
 
 **The plan's escalate list.** The planner wanted a decision on each item. One
 that names a kind the tower knows counts as that kind, under every kind it
 names (`prscore::declared_kinds`, with more words than a title is searched
-for: price, cost, paid, delete, erase), and money, deleting, secrets
-and a migration are then the user's whatever the reviewer says. Any other
+for: price, cost, charge, paid, live mode, delete, erase), and money,
+deleting, secrets, a migration, and mails or messages to customers are then
+the user's whatever the reviewer says. A mail, a newsletter or an SMS always
+counts as one to customers; another message (a push, a notification, a
+reminder) when the item also names who gets it and that it goes there
+(`prscore::to_customers`), so "one more model call for each message" doesn't.
+A file counts under every kind its path names as well: `terraform/billing/stripe.tf`
+is infrastructure and money (`prscore::file_kinds`). Any other
 item is the reviewer's to judge, and only into dev: it writes one line per
 item, after the item's words, on why the merge is none of money, customers,
 data, access or law (`into_dev::Line`). An item without its line, a line that
@@ -2587,7 +2594,10 @@ reason is in the merge's note. `tower review agree` is refused while one is
 open, and says how to rule on it. A flag that turns up after the agreement
 is the user's.
 
-**Dev after each of its merges.** More goes in without the user, so the
+**Dev after each of its merges.** (Only once the user has answered the card
+about the wider merging, or set it: until then, and with the setting off, no
+dev is watched, nobody is told of one, and no revert is opened.) More goes in
+without the user, so the
 tower looks at dev after each merge it makes (`src/dev_health.rs`,
 `src/daemon/dev_watch.rs`; kept in `dev-health.json`): every minute for half
 an hour, then less and less for a week, and right before its next merge
@@ -2611,7 +2621,16 @@ dev; a cancelled or running one says nothing.
   the same way as any PR: a reviewer, its CI, the rules above. Once a repair
   is in, the 45 minutes count from its merge, and no revert goes in while no
   check has said whether it helped; with nothing said by then, the space's
-  tower takes it.
+  tower takes it. The tower never reverts a revert.
+- **Two merges, two breaks.** Each failing check is put on its own merge
+  (`Dev::broken`, one for each PR): each PR's session is told of its own, a
+  repair of either goes in while the other is still broken, and each has its
+  own 45 minutes, revert and card. A further check that fails since the same
+  PR is told to its session too.
+- **A check that is gone clears by itself**, once GitHub's list of dev's
+  workflow files, read at every look, shows that its file isn't there any
+  more. An answer without that list, or with errors in it, clears nothing. A
+  workflow that only got another name is the same check.
 - **Nothing else goes into that dev** by the tower until the check passes
   there again (`Pr::dev_broken`; the PR says it waits for dev). What goes in:
   the revert, a PR its session opened since, one opened since with the
@@ -2625,12 +2644,18 @@ dev; a cancelled or running one says nothing.
   repair, or merges into that dev again.
 - **What works isn't taken out.** Once dev works again with the merge in it,
   or the user or a tower says that it stays (the card's "Repair it" and
-  "Merge on", `tower dev ok`), every PR that reverts it is put on hold, also
-  one its session opened, and for a week also one opened later
-  (`Dev::kept`; 45 minutes when dev just works again). Whoever has that PR is
-  told to close it. The user can let it go in (`tower pr go`), and their
-  newer "Revert" on a card does the same. Their answer is read right before
-  each merge there, whether GitHub answers or not.
+  "Merge on", `tower dev ok`), the tower closes the PRs that revert it, its
+  own and its session's, with one sentence that says why, and tells whoever
+  has them. A closed one never goes in after that, opened again or not
+  (`Dev::out`): when the user says "Revert" on a later card, the tower opens
+  a new one. While GitHub refuses to close it, it is tried again at each
+  look, and isn't merged. One that turns up more than ten minutes later is
+  somebody's wish: it stays open, and for a week it is the user's to merge
+  (`Dev::kept`, `Pr::undoes`; its card and the merge's warnings say so).
+- **A revert goes in only while dev is broken at that moment.** The look
+  right before its merge has to find it so; with GitHub silent it waits. The
+  user's answer on the card is read once more right before that merge,
+  whether GitHub answers or not.
 - `tower dev` shows it. `tower dev ok <repo> "<why>"` says that what fails
   needs no repair, for the user or a space's tower, never for the session
   whose PR broke it: that check then holds nothing until it passed again.
