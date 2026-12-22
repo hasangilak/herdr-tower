@@ -23,7 +23,8 @@
 //! - **Accounts** (the accounts mod's) and the **projects** the launcher
 //!   offers (`tower setups`), with the way to their page.
 
-use gpui::{AnyElement, Context, FontWeight, SharedString, div, prelude::*, px, rgba};
+use gpui::{AnyElement, Context, FontWeight, SharedString, div, prelude::*, px};
+use crate::orb::look::{self, rgba};
 use gpui_kit::component::{h_flex, v_flex};
 
 use super::home::{SOFT, acts_row, mbtn, tg};
@@ -369,6 +370,19 @@ impl Panel {
         cx.notify();
     }
 
+    /// Another look, shown at once in both windows.
+    fn set_look(&mut self, choice: look::Choice, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        let kept = look::choose(choice);
+        if let Some(full) = self.full.as_mut() {
+            full.notes.remove("look");
+            if let Err(e) = kept {
+                full.notes.insert("look".into(), (false, format!("Not kept for the next start: {e}")));
+            }
+        }
+        super::dress(window, cx);
+        cx.notify();
+    }
+
     /// The settings' head and body.
     pub(super) fn settings_view(&mut self, missions: &Missions, cx: &mut Context<Self>) -> (AnyElement, Vec<AnyElement>) {
         let g = glass();
@@ -405,6 +419,23 @@ impl Panel {
         let level = self.full.as_ref().and_then(|f| f.tell.clone()).or(said_level);
         let policy = self.asks.policy.clone().unwrap_or(said_policy);
         let seg = || h_flex().flex_wrap().gap(px(6.0));
+
+        // How it looks: this Mac's choice, kept here and not by the daemon.
+        let chosen = look::choice();
+        let looks = card(
+            "Look",
+            vec![
+                seg()
+                    .children(look::Choice::ALL.map(|c| {
+                        tg(SharedString::from(format!("look-{}", c.label())), c.label(), c == chosen).on_click(cx.listener(move |this, _, window, cx| this.set_look(c, window, cx)))
+                    }))
+                    .into_any_element(),
+                para(chosen.says()),
+            ]
+            .into_iter()
+            .chain(self.said("look"))
+            .collect(),
+        );
 
         // How much it tells you.
         let tell = card(
@@ -692,7 +723,7 @@ impl Panel {
         // Two by two when the pane has room, else one under another.
         let cols = if self.full.as_ref().map(|f| f.pane_w).unwrap_or(900.0) >= super::window::TWO_COLS_W { 2 } else { 1 };
         let grid = |cards: Vec<AnyElement>| div().w_full().grid().grid_cols(cols).gap(px(12.0)).children(cards).into_any_element();
-        (head, vec![v_flex().w_full().gap(px(12.0)).child(grid(vec![tell, brain, voice, questions, scoring, prs, sessions, bugs, follow, behaviors])).child(phone).child(grid(vec![accounts, setups])).into_any_element()])
+        (head, vec![v_flex().w_full().gap(px(12.0)).child(grid(vec![looks, tell, brain, voice, questions, scoring, prs, sessions, bugs, follow, behaviors])).child(phone).child(grid(vec![accounts, setups])).into_any_element()])
     }
 }
 

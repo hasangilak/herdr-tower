@@ -109,7 +109,11 @@ fn executable(p: &Path) -> bool {
 /// The first CLI that is there.
 pub fn find_cli() -> Option<PathBuf> {
     let env = std::env::var("HERDER_TOWER_TAILSCALE").ok();
+    // Tests bring their own.
     let path = std::env::var("PATH").unwrap_or_default();
+    if cfg!(test) && env.is_none() {
+        return None;
+    }
     candidates(env.as_deref(), &path).into_iter().find(|p| executable(p))
 }
 

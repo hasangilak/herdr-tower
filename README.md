@@ -64,8 +64,9 @@ flowchart LR
 - **You decide the 10%.** The tower answers what is routine (under your
   behaviors and the question policy) and puts the rest in one **decisions
   queue** across every space: permissions, questions, merges, failures, what
-  a brain raised. Each card says who waits and for how long and recommends
-  an answer; hold one with your reason, or make an answer a rule. Every
+  a brain raised. Each card says what it is about in plain words, recommends
+  an answer and has the rest under Details; you can take an answer back for 4
+  seconds, hold a card with your reason, or make an answer a rule. Every
   recommendation carries a **risk** (how far it reaches, whether it can be
   undone) and a **confidence** (how sure the tower is of its pick), with
   why: low risk it is sure of is answered for you, high risk never is, and
@@ -175,6 +176,8 @@ The same tower, four ways in:
 - **The Mac panel**: the full window (every space, the queue, the record,
   screenshots sessions sent, projects, settings) and a floating panel beside
   the orb.
+  It has a day and a night look and follows the Mac's (Settings › Look, which
+  also has "As before", the glass it had until December 2026).
 - **The phone**: the Android app, [herdr-tower-android](https://github.com/hasangilak/herdr-tower-android),
   pairs over the local network or Tailscale and has the same queue, spaces,
   briefs, progress, merges and voice ([docs/mobile-api.md](docs/mobile-api.md);

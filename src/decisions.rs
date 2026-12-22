@@ -471,7 +471,8 @@ pub struct Decision {
     pub space: Option<String>,
     pub sessions: Vec<Who>,
     /// The sessions that asked it and left it (their question is over), by
-    /// address: a closed question has no other trace of whose it was.
+    /// address: a closed question has no other trace of whose it was. Only
+    /// `unanswered_again` goes by it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub asked_by: Vec<String>,
     /// What is asked, in one line.
@@ -1577,7 +1578,9 @@ impl Book {
         if !d.key.is_empty()
             && let Some(i) = self.closed.iter().rposition(|c| {
                 let ago = c.closed_ms.map(|t| now.saturating_sub(t)).unwrap_or(u64::MAX);
-                let same_who = d.sessions.iter().any(|x| c.is_of(&x.address));
+                // Those still on it when it closed: a question's have left it by then, so a prompt asked
+                // again is a new card, notified (what a turn ended on: `unanswered_again`).
+                let same_who = c.sessions.iter().any(|w| d.sessions.iter().any(|x| x.address == w.address));
                 c.key == d.key
                     && !self.open.iter().any(|o| o.id == c.id)
                     && match c.state {
@@ -3461,6 +3464,33 @@ mod tests {
         goes_on(&mut b, "", 51 * MIN);
         let late = ask(&mut b, "q7", "t2", "Please confirm the price list for the spring sale.", 51 * MIN + AGAIN_UNANSWERED_MS);
         assert!(late.0 != after.0 && !late.1);
+    }
+
+    /// A session stands still at a prompt: asked again, even straight after
+    /// the last one was over, it is a new card, which the phone notifies
+    /// (by its id) and the Mac says. Only what a turn ended on may come back
+    /// as the same card untold (`unanswered_again`).
+    #[test]
+    fn a_prompt_asked_again_straight_away_is_a_new_card_and_told() {
+        let prompt = |id: &str| {
+            let tab = questions::Tab { title: "Permission".into(), question: "Do you want to proceed?".into(), options: vec![questions::Opt { label: "Yes".into(), key: "1".into(), ..Default::default() }], ..Default::default() };
+            let mut set = QuestionSet { id: id.into(), session: "t1".into(), name: "web".into(), kind: "claude-permission".into(), title: "Allow Bash: make labels?".into(), detail: "make labels".into(), tabs: vec![tab], ..Default::default() };
+            set.space = Some("Shop".into());
+            set.state.decision = crate::daemon::card::Decision::Escalated;
+            set
+        };
+        // How the first one was over: answered (nothing known, on its card, in its terminal), or it only stopped.
+        for (how, state, answer) in [("no answer known", State::Answered, ""), ("on its card", State::Answered, "Yes"), ("in its terminal", State::Answered, "in its terminal: Yes"), ("stopped", State::Stopped, "")] {
+            let mut b = Book::default();
+            let id = b.sync_questions(&asked_all(&[prompt("q1")]), &|_| state, MIN).fresh[0].clone();
+            b.claim_told(&id);
+            assert_eq!(b.sync_questions(&[], &|_| state, 2 * MIN).closed.len(), 1);
+            b.closed.last_mut().unwrap().answer = answer.into();
+            let again = b.sync_questions(&asked_all(&[prompt("q2")]), &|_| state, 3 * MIN).fresh;
+            assert_eq!(again.len(), 1, "{how}");
+            assert_ne!(again[0], id, "{how}: an id the phone has not seen");
+            assert!(!b.find(&again[0]).unwrap().told, "{how}");
+        }
     }
 
     /// 13 Nov: the brain raised "build the search layer?" for t12v, then

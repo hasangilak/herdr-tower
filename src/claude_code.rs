@@ -531,6 +531,9 @@ pub fn between(all: &[(Version, Vec<String>)], after: Option<&Version>, upto: &V
 /// The changelog, fetched now: a plain GET with curl's own user agent and
 /// none of the user's settings (`-q`: no `~/.curlrc`), no token, no cookie.
 pub fn fetch_changelog() -> Result<String> {
+    if cfg!(test) {
+        bail!("tests never fetch the changelog");
+    }
     let mut cmd = std::process::Command::new("/usr/bin/curl");
     cmd.args(["-q", "--silent", "--show-error", "--fail", "--location", "--max-time", "30", CHANGELOG_URL]);
     let out = crate::hc::output_within(cmd, "curl", Duration::from_secs(45))?;
