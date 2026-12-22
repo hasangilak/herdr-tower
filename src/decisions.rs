@@ -980,9 +980,10 @@ pub struct Asked {
 }
 
 impl Asked {
-    /// One answer is right for both: the same words, about the same.
+    /// One answer is right for both: the same words, about the same. (Not by the
+    /// key: the brain may have put the same message in other words for each.)
     fn shares(&self, other: &Asked) -> bool {
-        self.key == other.key && self.stands.is_some() && self.stands == other.stands
+        space_part(self.space.as_deref()) == space_part(other.space.as_deref()) && self.stands.is_some() && self.stands == other.stands
     }
 }
 
@@ -1833,10 +1834,18 @@ impl Book {
         // while they stand on the same. The one whose words are new leaves it, not those who wait.
         let mut seats: Vec<(&Asked, String)> = vec![];
         for d in self.open.iter().filter(|d| d.kind.asks()) {
-            let mut here: Vec<&Asked> = d.sessions.iter().filter_map(|w| asked.iter().find(|a| a.who.address == w.address && a.key == words_key(&d.key))).collect();
+            // (Its very question may be under another key by now: the brain has read it.)
+            let its = |w: &Who, a: &Asked| a.who.address == w.address && (a.key == words_key(&d.key) || (w.question_id.is_some() && w.question_id == a.who.question_id));
+            let mut here: Vec<&Asked> = d.sessions.iter().filter_map(|w| asked.iter().find(|a| its(w, a))).collect();
             here.sort_by_key(|a| !d.sessions.iter().any(|w| w.question_id == a.who.question_id));
             let Some(first) = here.first().copied() else { continue };
             seats.extend(here.into_iter().filter(|a| std::ptr::eq(*a, first) || a.shares(first)).map(|a| (a, d.id.clone())));
+        }
+        for i in 0..self.open.len() {
+            let on: Vec<&Asked> = seats.iter().filter(|(_, id)| *id == self.open[i].id).map(|(a, _)| *a).collect();
+            if let Some(first) = on.first().filter(|_| on.iter().all(|a| a.key != words_key(&self.open[i].key))) {
+                self.open[i].key = self.free_key(&first.key, &first.who.address);
+            }
         }
         for a in asked {
             let on = seats.iter().find(|(s, _)| std::ptr::eq(*s, a)).or_else(|| seats.iter().find(|(s, _)| s.shares(a))).map(|(_, id)| id.clone());
@@ -1907,8 +1916,9 @@ impl Book {
                 }
             }
         }
-        // Two cards with the same words, about different things: each says what it is about.
-        let words: Vec<String> = self.open.iter().filter(|d| d.kind.asks() && seats.iter().any(|(_, id)| *id == d.id)).map(|d| words_key(&d.key).to_string()).collect();
+        // Two cards that end on the same words, about different things: each says what it is about.
+        let lead = |d: &Decision| seats.iter().filter(|(_, id)| *id == d.id).map(|(a, _)| *a).find(|a| d.sessions.iter().any(|w| w.address == a.who.address));
+        let titles: Vec<String> = self.open.iter().filter(|d| d.kind.asks()).filter_map(|d| lead(d).map(|a| normalise(&a.title))).collect();
         let mut over = vec![];
         for d in self.open.iter_mut().filter(|d| d.kind.asks()) {
             let mine: Vec<&Asked> = seats.iter().filter(|(_, id)| *id == d.id).map(|(a, _)| *a).collect();
@@ -1931,7 +1941,7 @@ impl Book {
             // Its card is its first session's set.
             if let Some(lead) = d.sessions.first().and_then(|w| mine.iter().find(|a| a.who.address == w.address)) {
                 d.kind = lead.kind;
-                let twin = words.iter().filter(|w| *w == words_key(&d.key)).count() > 1;
+                let twin = titles.iter().filter(|t| **t == normalise(&lead.title)).count() > 1;
                 d.title = if twin && !lead.who.asks.is_empty() { lead.who.asks.clone() } else { lead.title.clone() };
                 d.detail = lead.detail.clone();
                 d.full = lead.full.clone();

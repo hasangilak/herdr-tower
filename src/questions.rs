@@ -1923,12 +1923,23 @@ fn message_of(set: &QuestionSet) -> &str {
 /// What a turn's end asks and the sentence before it, which says of what
 /// ("The staging database is full. Shall I delete the old backups?"): what
 /// its card says for each session, when more than one asks in the same words.
+/// In the message's own words, also when the brain has put it in others.
 pub fn asks_line(set: &QuestionSet) -> String {
     let Some(asked) = set.tabs.first().map(|t| t.question.trim()).filter(|q| set.kind == "text" && !q.is_empty()) else { return String::new() };
     let words = |t: &str| t.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect::<Vec<_>>().join(" ");
     let sentences = split_sentences(&plain_words(message_of(set)));
-    let (first, all) = (split_sentences(&plain_words(asked)).first().map(|s| words(s)).unwrap_or_default(), words(asked));
-    let before = sentences.iter().rposition(|s| words(s) == first).and_then(|i| i.checked_sub(1)).map(|i| sentences[i].as_str()).filter(|b| !all.contains(&words(b)));
+    let at = |asked: &str| {
+        let first = split_sentences(&plain_words(asked)).first().map(|s| words(s)).unwrap_or_default();
+        sentences.iter().rposition(|s| words(s) == first)
+    };
+    let own = last_question(message_of(set));
+    let (asked, i) = match (at(asked), at(&own)) {
+        (Some(i), _) => (asked, i),
+        (None, Some(i)) => (own.trim(), i),
+        // (Not a sentence of its own there: all that is kept says it.)
+        (None, None) => return asked.to_string(),
+    };
+    let before = i.checked_sub(1).map(|i| sentences[i].as_str()).filter(|b| !words(asked).contains(&words(b)));
     before.map(|b| format!("{b} {asked}")).unwrap_or_else(|| asked.to_string())
 }
 

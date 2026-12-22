@@ -5373,7 +5373,7 @@ mod tests {
     }
 
     /// `session`'s turn ends on `message`, and what it asks is the user's.
-    fn ends_on(a: &Asks, session: &str, message: &str) -> String {
+    fn turn_ends_on(a: &Asks, session: &str, message: &str) -> String {
         if let Some(request) = questions::waits_for_user(message) {
             return a.waiting_in(Some("Shop".into()), session, &format!("s-{session}"), None, message, &request, "", false, false).unwrap().id;
         }
@@ -5416,8 +5416,8 @@ mod tests {
             ("said two sentences before", "PR #12 empties the staging database. It has 40 GB. Shall I go ahead?", "PR #12 empties the production database. It has 40 GB. Shall I go ahead?"),
         ] {
             let (a, d, user, typed) = typing(|_| "/w/shop");
-            ends_on(&a, "tw-y1", staging);
-            ends_on(&a, "tw-y2", production);
+            turn_ends_on(&a, "tw-y1", staging);
+            turn_ends_on(&a, "tw-y2", production);
             let open = cards(&d);
             assert_eq!(open.len(), 2, "{what}: {open:?}");
             assert_eq!(user.lock().unwrap().len(), 2, "{what}: the user is told of both");
@@ -5436,9 +5436,9 @@ mod tests {
     #[test]
     fn two_cards_with_the_same_last_question_say_what_each_is_about() {
         let (a, d, ..) = typing(|_| "/w/shop");
-        ends_on(&a, "tw-t1", "The staging database is full. Shall I delete the old backups?");
+        turn_ends_on(&a, "tw-t1", "The staging database is full. Shall I delete the old backups?");
         assert_eq!(cards(&d)[0]["title"], "Shall I delete the old backups?", "alone it is only its question");
-        ends_on(&a, "tw-t2", "The production database is full. Shall I delete the old backups?");
+        turn_ends_on(&a, "tw-t2", "The production database is full. Shall I delete the old backups?");
         let mut titles: Vec<String> = cards(&d).iter().map(|c| c["title"].as_str().unwrap().to_string()).collect();
         titles.sort();
         assert_eq!(titles, ["The production database is full. Shall I delete the old backups?", "The staging database is full. Shall I delete the old backups?"]);
@@ -5451,7 +5451,7 @@ mod tests {
             // The fourth works in another repo: its #12 is another PR.
             let (a, d, user, typed) = typing(|s| if s == "tw-s4" { "/w/menu" } else { "/w/shop" });
             for s in ["tw-s1", "tw-s2", "tw-s3"] {
-                ends_on(&a, s, message);
+                turn_ends_on(&a, s, message);
             }
             let open = cards(&d);
             assert_eq!((open.len(), open[0]["waiting"].as_u64(), user.lock().unwrap().len()), (1, Some(3), 1), "{open:?}");
@@ -5460,7 +5460,7 @@ mod tests {
                 let asks = w["asks"].as_str().unwrap();
                 assert!(message.contains(asks) && asks.contains(if message.contains('?') { "Its checks are green. Shall I merge it into dev?" } else { "signing in once for #12's check" }), "{asks}");
             }
-            ends_on(&a, "tw-s4", message);
+            turn_ends_on(&a, "tw-s4", message);
             assert_eq!(cards(&d).len(), 2, "the same words in another repo are its own card");
             says_yes(&a, &d, open[0]["id"].as_str().unwrap());
             let mut to: Vec<String> = typed.lock().unwrap().iter().map(|(s, _)| s.clone()).collect();
@@ -5474,8 +5474,8 @@ mod tests {
     fn a_shared_yes_stays_out_of_a_session_whose_repo_or_words_are_others_by_then() {
         let (a, d, _, typed) = typing(|_| "/w/shop");
         let message = "PR #12 adds the price list. Shall I merge it into dev?";
-        ends_on(&a, "tw-r1", message);
-        let second = ends_on(&a, "tw-r2", message);
+        turn_ends_on(&a, "tw-r1", message);
+        let second = turn_ends_on(&a, "tw-r2", message);
         let card = cards(&d)[0]["id"].as_str().unwrap().to_string();
         a.inner.lock().unwrap().sets.iter_mut().find(|s| s.id == second).unwrap().detail = "PR #14 drops the price list. Shall I merge it into dev?".into();
         let v = says_yes(&a, &d, &card);
@@ -5494,7 +5494,7 @@ mod tests {
         a.repo_of = repo.clone();
         let message = "PR #12 adds the price list. Shall I merge it into dev?";
         for s in ["tw-k1", "tw-k2"] {
-            ends_on(&a, s, message);
+            turn_ends_on(&a, s, message);
         }
         let kept = std::fs::read_to_string(&path).unwrap();
         assert_eq!(kept.matches("\"place\": \"/w/shop\"").count(), 2, "{kept}");
@@ -5509,6 +5509,53 @@ mod tests {
             b.publish();
             let open = cards(&d);
             assert_eq!((open.len(), open[0]["waiting"].as_u64(), user.lock().unwrap().len()), (1, Some(2), 0), "an older tower's: {older}, {open:?}");
+        }
+    }
+
+    /// The brain reads each session's question for itself, in words of its own: the same message
+    /// is still one card and one answer; two messages that only end the same are two.
+    #[test]
+    fn what_the_brain_makes_of_it_neither_parts_the_same_question_nor_joins_two() {
+        let read = |a: &Asks, session: &str, message: &str, words: &str| {
+            let set = QuestionSet { space: Some("Shop".into()), ..questions::text_set(session, session, message, "") };
+            let id = a.asked_after(set, false).id;
+            let recs = json!([{ "question": words, "options": [{ "label": "Yes", "why": "", "choice": { "other": "Yes." } }] }]);
+            a.recommend(&id, &recs, Some("escalate"), "yours", false).unwrap();
+            id
+        };
+        let sent = |typed: &Arc<Mutex<Vec<(String, String)>>>| {
+            let mut to: Vec<String> = typed.lock().unwrap().iter().map(|(s, _)| s.clone()).collect();
+            to.sort();
+            to
+        };
+        let (a, d, user, typed) = typing(|_| "/w/shop");
+        let message = "PR #12 adds the price list.\n\nShall I merge it into dev?";
+        for (s, words) in [("tw-w1", "Merge PR #12 into dev?"), ("tw-w2", "May the price list go into dev?"), ("tw-w3", "PR #12 into dev now?")] {
+            read(&a, s, message, words);
+        }
+        for _ in 0..2 {
+            a.publish();
+            let open = cards(&d);
+            assert_eq!((open.len(), open[0]["waiting"].as_u64(), user.lock().unwrap().len()), (1, Some(3), 1), "{open:?}");
+        }
+        says_yes(&a, &d, cards(&d)[0]["id"].as_str().unwrap());
+        assert_eq!(sent(&typed), ["tw-w1", "tw-w2", "tw-w3"]);
+
+        for words in [None, Some("Run the import script?")] {
+            let (a, d, user, typed) = typing(|_| "/w/shop");
+            for (s, base) in [("tw-w4", "staging"), ("tw-w5", "production")] {
+                let message = format!("The {base} database is empty.\n\nShall I run the import script?");
+                match words {
+                    Some(w) => read(&a, s, &message, w),
+                    None => turn_ends_on(&a, s, &message),
+                };
+            }
+            let open = cards(&d);
+            assert_eq!((open.len(), user.lock().unwrap().len()), (2, 2), "{open:?}");
+            assert!(open.iter().all(|c| c["title"].as_str().unwrap().contains(" database is empty. ")) && open[0]["title"] != open[1]["title"], "{open:?}");
+            let one = open.iter().find(|c| c["sessions"][0]["address"] == "tw-w5").unwrap();
+            says_yes(&a, &d, one["id"].as_str().unwrap());
+            assert_eq!(sent(&typed), ["tw-w5"]);
         }
     }
 
