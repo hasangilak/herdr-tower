@@ -15,7 +15,8 @@
 //! - `HERDER_TOWER_ORB_PROJECT=new|<name>` (looking at it with test data):
 //!   the form opens once, empty or on that project, when the page shows it.
 
-use gpui::{AnyElement, Context, Entity, FontWeight, SharedString, Window, div, prelude::*, px, rgba};
+use gpui::{AnyElement, Context, Entity, FontWeight, SharedString, Window, div, prelude::*, px};
+use crate::orb::look::rgba;
 use gpui_kit::component::input::{InputEvent, TextareaState};
 use gpui_kit::component::{h_flex, v_flex};
 

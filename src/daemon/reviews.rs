@@ -147,6 +147,15 @@ pub fn account_of_terminal(t: &Value) -> Option<String> {
     })
 }
 
+/// Each PR's review as the reviews kept at `path` have it. At the start,
+/// before the first look at the merge cards: an agreement kept by an older
+/// tower doesn't say which branch it is for, and would be a card until then.
+pub fn bring(prs: &Prs, path: &std::path::Path) {
+    for r in &Book::load_from(path).reviews {
+        prs.set_review(&r.key, Some(r.brief()));
+    }
+}
+
 /// A reviewer's terminal, by its label.
 pub fn labelled_reviewer(t: &Value) -> bool {
     t["labels"][reviews::LABEL_ROLE].as_str() == Some("reviewer")
@@ -767,11 +776,18 @@ impl Reviews {
                 Ok(json!({ "review": r.view() }))
             }
             "agree" => {
+                let key = find(&lock(&self.book))?;
+                self.may_agree(&key, by)?;
                 // The commit it agrees on: the PR's head on GitHub now (into the store too, so
                 // the store's next word never takes the review back to an older head), else as last seen.
-                let key = find(&lock(&self.book))?;
                 self.prs.poll(&key);
-                let sha = self.prs.get(&key).map(|p| p.head_sha).unwrap_or_default();
+                let (sha, into) = self.prs.get(&key).map(|p| (p.head_sha, p.base)).unwrap_or_default();
+                {
+                    let mut b = lock(&self.book);
+                    let same = b.agree_base(&key, &into);
+                    self.save(&b);
+                    same?;
+                }
                 // What its reviewer reviewed: its checkout's commit (where it checked the PR out), else the review's head.
                 let reviewed = self.get(&key).map(|r| r.folder).filter(|f| !f.is_empty()).and_then(|f| checkout_head(&f)).unwrap_or_default();
                 let r = {
@@ -798,6 +814,27 @@ impl Reviews {
             }
             other => bail!("tower review {other}: use list, show <pr>, report <pr> --critical <n> \"<line>\", agree <pr> [\"<line>\"] or fixed <pr> \"<line>\""),
         }
+    }
+
+    /// The tower merges on an agreement (`daemon::automerge`), so only the
+    /// PR's reviewer gives one: not the PR's own session, not another, and
+    /// not a caller that can't be named. The user, who needs none, merges it.
+    fn may_agree(&self, key: &str, by: &str) -> Result<()> {
+        let Some(r) = self.get(key) else { bail!("no review of {key}") };
+        if !by.is_empty() && by == r.reviewer {
+            return Ok(());
+        }
+        let who = match (r.reviewer.is_empty(), r.reviewer_name.is_empty()) {
+            (true, _) => "none is open yet".to_string(),
+            (_, true) => r.reviewer.clone(),
+            _ => format!("{}, {}", r.reviewer_name, r.reviewer),
+        };
+        let you = match by {
+            "" => "the tower can't tell who is calling: run it in the reviewer's own session".to_string(),
+            _ if by == r.owner => format!("you are {by}, the session of the PR itself"),
+            _ => format!("you are {by}"),
+        };
+        bail!("not agreed: only its reviewer agrees on {} ({who}); {you}.", r.short())
     }
 }
 
@@ -1695,5 +1732,70 @@ mod tests {
         for b in [base, base2, base3, base4, base5, base6] {
             let _ = std::fs::remove_dir_all(b);
         }
+    }
+
+    /// PR 12 as GitHub has it from now on, with `change` made to it.
+    fn github_says(prs: &Prs, change: impl Fn(&mut Value)) {
+        let f = prs.gh().with_file_name("pr-12.json");
+        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        change(&mut v);
+        std::fs::write(&f, v.to_string()).unwrap();
+    }
+
+    /// The tower merges on an agreement, so only its reviewer's counts: not
+    /// the PR's own session's, not another's, not that of a caller it can't
+    /// name. (All 57 agreements on record by 2026-12-22 were the reviewer's.)
+    #[test]
+    fn only_its_reviewer_agrees() {
+        let (reviews, _hands, prs, base) = setup("who-agrees");
+        github_says(&prs, |v| {
+            v["title"] = json!("Show the total");
+            v["baseRefName"] = json!("dev");
+            v["files"] = json!([{ "path": "src/Cart.tsx", "additions": 1, "deletions": 0 }]);
+            v["statusCheckRollup"] = json!([{"__typename":"CheckRun","name":"test","status":"COMPLETED","conclusion":"SUCCESS"}]);
+        });
+        prs.on_score(Box::new(|pr| crate::prscore::Scored {
+            score: Some(crate::prscore::combine(None, &crate::prscore::real_score("Show the total", &["src/Cart.tsx".to_string()]), &pr.head_sha)),
+            validation: None,
+            impact: Some(crate::impact::Impact { sha: pr.head_sha.clone(), ..Default::default() }),
+        }));
+        found(&prs, &reviews, "t3", "fix-login");
+        let k = "o/app#12";
+        assert_eq!(reviews.get(k).unwrap().reviewer, "t9");
+        prs.report_check(k, "Cart tests", "passed", "12 passed", "t3").unwrap();
+        prs.reported_ago(k, 60_000);
+        let merges = || super::super::automerge::AutoMerger::new(prs.clone(), || true).tick();
+        for from in [Some("t3"), Some("t7"), Some(""), None] {
+            let e = reviews.request("agree", k, None, "fixed, all good", from).map(|_| ()).unwrap_err().to_string();
+            assert!(e.contains("only its reviewer") && e.contains("t9"), "{from:?}: {e}");
+            assert_eq!((reviews.get(k).unwrap().status, merges()), (reviews::Status::Reviewing, vec![]), "{from:?}");
+        }
+        reviews.request("agree", k, None, "fine", Some("t9")).unwrap();
+        assert_eq!(merges(), [k]);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// Its base changed on GitHub while it was reviewed: what its reviewer
+    /// looked at isn't what would be merged. Told, and agreed on for the new
+    /// branch once it has looked.
+    #[test]
+    fn a_pr_moved_to_another_branch_under_review_is_looked_at_again() {
+        let (reviews, _hands, prs, base) = setup("base-moved");
+        found(&prs, &reviews, "t3", "fix-login");
+        let k = "o/app#12";
+        let was = reviews.get(k).unwrap().base;
+        assert_eq!(was, "main");
+        github_says(&prs, |v| v["baseRefName"] = json!("dev"));
+        let e = reviews.request("agree", k, None, "fine", Some("t9")).unwrap_err().to_string();
+        assert!(e.contains("for merging into main") && e.contains("into dev now"), "{e}");
+        assert_eq!(reviews.get(k).unwrap().status, reviews::Status::Reviewing);
+        reviews.request("agree", k, None, "fine there too", Some("t9")).unwrap();
+        assert_eq!(prs.get(k).unwrap().review.unwrap().base, "dev");
+        // Kept by an older tower, without its branch: there again from the start.
+        let old = crate::reviews::Brief { base: String::new(), ..prs.get(k).unwrap().review.unwrap() };
+        prs.set_review(k, Some(old));
+        bring(&prs, &reviews.path);
+        assert_eq!(prs.get(k).unwrap().review.unwrap().base, "dev");
+        let _ = std::fs::remove_dir_all(base);
     }
 }

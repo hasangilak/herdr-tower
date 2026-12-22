@@ -1859,6 +1859,11 @@ queue`, a peer message). It keeps the record and escalates.
   to both sessions (step 3). No note to the owner while it waits; a round
   after the user answered notes the owner again; never a second decision.
 - `tower review agree <pr> ["<line>"]` (the reviewer): `agreed`, over.
+  Only the PR's reviewer, in its own session: the PR's own session, any
+  other, and a caller the tower can't name are refused. So is an agreement
+  on a commit the PR has moved past, and one on a PR whose base was changed
+  on GitHub since its review began (once: the reviewer looks at what it
+  changes there, and agrees again).
 
 ### The end
 
@@ -2197,8 +2202,9 @@ only when all of these hold:
 - its checks pass (none running, none failing; a PR with no checks is the
   user's);
 - its reviewer agreed without finding anything critical (agreed in round
-  0): a PR with no reviewer, one whose reviewer found something (even if
-  fixed since), or a review that ended without agreement is the user's;
+  0), for the branch it merges into: a PR with no reviewer, one whose
+  reviewer found something (even if fixed since), a review that ended
+  without agreement, or one for another branch is the user's;
 - the tower hasn't failed to merge it at this commit.
 
 A PR no plan predicted needs the checks its session ran, reported with
@@ -2213,8 +2219,15 @@ waits until nothing more was reported for 45 seconds.
 
 Every ten seconds the daemon's PR thread looks (`AutoMerger::tick`): a
 ready PR's files are read once more right before the merge (a migration
-that came in with the last push stops it), then `prs::merge` merges it
-pinned to that head commit, with the repo's own method, never `--admin`.
+that came in with the last push stops it), then the PR itself is asked of
+GitHub again and judged by all of the above (`AutoMerger::last_look`): its
+base changed, a check running again or failing, or no checks at all, and
+it isn't merged; the next look sees it as it is. (Fewer checks than a
+moment before, those left all passed: left for one look.) `prs::merge_own` then merges it
+pinned to that head commit, with the repo's own method, never `--admin`,
+after one more look at its head, its base and its checks. (GitHub pins a
+merge to the head only: a base changed in the instant between that look and
+the merge isn't seen.)
 GitHub is asked, `merged_by` is `tower`, `auto` says how it went, and the
 session and the brain are told as after any merge ("The tower merged PR #N
 (…) into dev itself: low risk, into dev; its checks passed and its

@@ -31,7 +31,8 @@
 //! What it sets goes through `tower space …` (`window::run`): a switch shows
 //! at once and goes back, with the command's error, if the tower refuses it.
 
-use gpui::{AnyElement, App, Context, Entity, FontWeight, SharedString, Window, div, prelude::*, px, rgb, rgba};
+use gpui::{AnyElement, App, Context, Entity, FontWeight, SharedString, Window, div, prelude::*, px};
+use crate::orb::look::{rgb, rgba};
 use gpui_kit::component::input::{InputEvent, RopeExt as _, TextareaState};
 use gpui_kit::component::{h_flex, v_flex};
 

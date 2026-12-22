@@ -18,7 +18,8 @@
 //! The rows are read from the file as it is (not through `history::Entry`),
 //! so a field a newer daemon adds is there.
 
-use gpui::{AnyElement, Context, FontWeight, SharedString, div, prelude::*, px, rgb, rgba};
+use gpui::{AnyElement, Context, FontWeight, SharedString, div, prelude::*, px};
+use crate::orb::look::{fill, rgb, rgba};
 use gpui_kit::component::{h_flex, v_flex};
 use serde_json::Value;
 
@@ -363,7 +364,7 @@ impl Panel {
             }
             let pill = div().flex_none().px(px(8.0)).py(px(1.0)).rounded_full().border_1().text_size(px(11.0)).line_height(px(15.0));
             let pill = match r.what {
-                What::Asked | What::Typed => pill.bg(rgb(PALE)).border_color(rgb(PALE)).text_color(rgb(NAVY)),
+                What::Asked | What::Typed => pill.bg(fill(PALE)).border_color(fill(PALE)).text_color(rgb(NAVY)),
                 What::Answered | What::Decided | What::AnsweredThere | What::SpaceReady => pill.border_color(rgb(CYAN)).text_color(rgb(CYAN)),
                 What::Raised | What::NeedsYou => pill.border_color(rgb(AMBER)).text_color(rgb(AMBER)),
                 What::Failed | What::Undelivered => pill.border_color(rgb(ROSE)).text_color(rgb(ROSE)),

@@ -2141,9 +2141,10 @@ pub fn write_folder(p: &Plan, tower: &str) -> Result<PathBuf> {
 
 /// The tower's own folders, as this process has them, when they are not
 /// the usual ones (a tower run beside the real one): the planner's `tower
-/// plan …` reaches this daemon, not another.
+/// plan …` reaches this daemon, not another. With them, Claude Code's switch
+/// to keep its advisor (`config::advisor_kept`), when this process has it.
 pub fn tower_env() -> Vec<(String, String)> {
-    ["HERDER_TOWER_HOME", "HERDER_TOWER_STATE", "HERDER_TOWER_DATA", "HERDER_TOWER_BIN"]
+    ["HERDER_TOWER_HOME", "HERDER_TOWER_STATE", "HERDER_TOWER_DATA", "HERDER_TOWER_BIN", crate::config::KEEP_ADVISOR]
         .iter()
         .filter_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()).map(|v| (k.to_string(), v)))
         .collect()

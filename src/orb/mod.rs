@@ -30,10 +30,15 @@
 //! `HERDER_TOWER_ORB_PAIR=open` opens the Phone card's pairing box too.
 //! `HERDER_TOWER_ORB_GHOST=1` makes every window of the orb click-through
 //! and never key (`mac::ghost`): for a test window beside the real tower.
+//! `HERDER_TOWER_ORB_LOOK=mac|day|night|before` opens the windows in that look
+//! (`look`), whatever is kept; `HERDER_TOWER_ORB_DRIVE=<file>` uses a test
+//! copy's windows as a person would (`drive`).
 //! `HERDER_TOWER_ORB_MINIMIZE=1` minimizes the full window once, as its
 //! button does, and brings it back with the orb's click.
 
+mod drive;
 mod liquid;
+mod look;
 mod mac;
 mod model;
 mod nav;
@@ -1840,6 +1845,8 @@ pub fn run(ui_dir: Option<PathBuf>) -> Result<()> {
                 None => open_full(&tower, None, beside, spot, false, false, cx),
             }
         }
+
+        drive::start(tower.clone(), cx);
 
         // The daemon rewrites one file whenever something changes.
         let (tx, mut changed) = mpsc::unbounded::<()>();

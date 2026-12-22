@@ -473,9 +473,7 @@ pub fn resume_argv(k: &Kept, cca: Option<&str>, default_account: Option<&str>, t
             // It may go back on another account than it started on (the default one, when its own isn't known):
             // in place, as the tower moves sessions (`accounts::NO_ACCOUNT_DIALOG`).
             let mut a: Vec<String> = vec!["env".into(), crate::accounts::NO_ACCOUNT_DIALOG.into()];
-            if todo_tools {
-                a.push(crate::accounts::TODO_TOOLS.into());
-            }
+            a.extend(crate::accounts::session_env(todo_tools, crate::config::advisor_kept()));
             match (cca, account) {
                 (Some(cca), Some(acc)) => a.extend([cca.into(), acc.into()]),
                 _ => a.push("claude".into()),

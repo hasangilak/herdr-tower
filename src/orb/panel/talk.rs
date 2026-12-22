@@ -18,7 +18,8 @@
 //! planner's answers, and what the launch opened. New space's own column
 //! is that conversation while it is still being had (`launch`).
 
-use gpui::{AnyElement, Context, FontWeight, SharedString, Window, div, prelude::*, px, rgb, rgba};
+use gpui::{AnyElement, Context, FontWeight, SharedString, Window, div, prelude::*, px};
+use crate::orb::look::{rgb, rgba};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 
@@ -342,7 +343,7 @@ pub(super) fn when(at: u64) -> String {
 
 /// A color at alpha `a` (0-255).
 pub(super) fn faded(color: u32, a: u32) -> gpui::Rgba {
-    rgba((color << 8) | (a & 0xff))
+    gpui::Rgba { a: (a & 0xff) as f32 / 255.0, ..rgb(color) }
 }
 
 /// One message's row: who said it to whom, when, how it went, and its words
