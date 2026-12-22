@@ -1516,7 +1516,7 @@ fn window_file() -> Value {
 
 fn write_window_file(v: &Value) {
     let _ = std::fs::create_dir_all(config::state_dir());
-    let _ = std::fs::write(window_position_file(), v.to_string());
+    let _ = crate::save::whole(window_position_file(), v.to_string());
 }
 
 /// The full window was moved or resized: it opens there, at that size, next time.
@@ -1796,7 +1796,7 @@ fn pid_file() -> PathBuf {
 
 fn save_position(x: f64, y: f64) {
     let _ = std::fs::create_dir_all(config::state_dir());
-    let _ = std::fs::write(position_file(), serde_json::json!({ "x": x, "y": y }).to_string());
+    let _ = crate::save::whole(position_file(), serde_json::json!({ "x": x, "y": y }).to_string());
 }
 
 /// The saved spot, if it is still on a screen.
@@ -1884,7 +1884,7 @@ pub fn run(ui_dir: Option<PathBuf>) -> Result<()> {
         bail!("the orb is already running (pid {pid})");
     }
     std::fs::create_dir_all(config::state_dir())?;
-    std::fs::write(pid_file(), std::process::id().to_string())?;
+    crate::save::whole(pid_file(), std::process::id().to_string())?;
 
     gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(move |cx: &mut App| {
         gpui_kit::init(cx);

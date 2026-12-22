@@ -2300,12 +2300,12 @@ pub fn settings(tower: &str, repos: &[String]) -> Value {
 pub fn write_folder(p: &Plan, tower: &str) -> Result<PathBuf> {
     let dir = PathBuf::from(&p.dir);
     std::fs::create_dir_all(dir.join(".claude"))?;
-    std::fs::write(dir.join("ticket.md"), format!("{}\n", p.ticket.trim()))?;
-    std::fs::write(dir.join("draft.json"), serde_json::to_string_pretty(&p.draft)?)?;
+    crate::save::whole(dir.join("ticket.md"), format!("{}\n", p.ticket.trim()))?;
+    crate::save::whole(dir.join("draft.json"), serde_json::to_string_pretty(&p.draft)?)?;
     let text = instructions(p, tower);
-    std::fs::write(dir.join("instructions.md"), &text)?;
-    std::fs::write(dir.join("CLAUDE.md"), &text)?;
-    std::fs::write(dir.join(".claude/settings.json"), serde_json::to_string_pretty(&settings(tower, &repos_of(&p.draft)))?)?;
+    crate::save::whole(dir.join("instructions.md"), &text)?;
+    crate::save::whole(dir.join("CLAUDE.md"), &text)?;
+    crate::save::whole(dir.join(".claude/settings.json"), serde_json::to_string_pretty(&settings(tower, &repos_of(&p.draft)))?)?;
     Ok(dir)
 }
 
@@ -2532,6 +2532,8 @@ pub struct Args {
     pub id: Option<String>,
     /// What `say` and `failed` say.
     pub words: String,
+    /// new: though the disk has little room left (`crate::disk`).
+    pub force: bool,
     pub form: Option<Form>,
     /// `new`: the draft's JSON.
     pub draft: Option<String>,
@@ -2564,7 +2566,7 @@ pub struct Args {
     pub json: bool,
 }
 
-const USAGE: &str = "tower plan finding <id> --kind <kind> \"<what was found>\" [--stage s] [--assumption a] | assume <id> <a> holds|broken --evidence \"<…>\" | revise <id> --json-file stages.json --why \"<…>\" [--finding f1] | new --form page|whiteboard --draft '<draft JSON>' --ticket-file <file> | say <id> \"<words>\" [--as user|planner] | draft <id> --json-file <file> | prs <id> --json-file <file> | stages <id> --json-file <file> | answer <id> <question> \"<answer>\" [--by tower|you] | ask <id> <question> | check <id> <stage> <check> passed|failed|not-run --evidence \"<…>\" | published <id> --url <link> | failed <id> \"<why>\" | remap <id> <n> <pr> (the plan's predicted PR n is that real PR) | keep <id> --why \"<…>\" [--finding f1] | pause <id> (its work is stopped for now: no planner is started for it) | go <id> | show [<id>] [--json] | close [<id>] | list";
+const USAGE: &str = "tower plan finding <id> --kind <kind> \"<what was found>\" [--stage s] [--assumption a] | assume <id> <a> holds|broken --evidence \"<…>\" | revise <id> --json-file stages.json --why \"<…>\" [--finding f1] | new --form page|whiteboard --draft '<draft JSON>' --ticket-file <file> [--force] | say <id> \"<words>\" [--as user|planner] | draft <id> --json-file <file> | prs <id> --json-file <file> | stages <id> --json-file <file> | answer <id> <question> \"<answer>\" [--by tower|you] | ask <id> <question> | check <id> <stage> <check> passed|failed|not-run --evidence \"<…>\" | published <id> --url <link> | failed <id> \"<why>\" | remap <id> <n> <pr> (the plan's predicted PR n is that real PR) | keep <id> --why \"<…>\" [--finding f1] | pause <id> (its work is stopped for now: no planner is started for it) | go <id> | show [<id>] [--json] | close [<id>] | list";
 
 /// Reads `tower plan …`'s words (after `plan`): the action, its flags, the id, the words.
 pub fn parse_args(raw: &[String]) -> Result<Args> {
@@ -2607,6 +2609,7 @@ pub fn parse_args(raw: &[String]) -> Result<Args> {
             "--account" => a.account = Some(value("--account")?),
             "--finding" => a.finding = Some(value("--finding")?),
             "--json" => a.json = true,
+            "--force" => a.force = true,
             f if f.starts_with("--") && f.len() > 2 => bail!("tower plan: no flag {f}: {USAGE}"),
             _ => words.push(w.clone()),
         }
@@ -2754,6 +2757,7 @@ pub fn cmd(raw: &[String]) -> Result<()> {
         "new" => {
             let draft: Value = serde_json::from_str(a.draft.as_deref().unwrap_or("")).map_err(|e| anyhow::anyhow!("--draft: not a draft's JSON ({e})"))?;
             check_draft(&draft)?;
+            crate::disk::hold_start(a.force)?;
             let file = a.ticket_file.clone().unwrap_or_default();
             let ticket = std::fs::read_to_string(&file).map_err(|e| anyhow::anyhow!("--ticket-file {file}: {e}"))?;
             if ticket.trim().is_empty() {

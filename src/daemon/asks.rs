@@ -818,7 +818,7 @@ impl Asks {
             let mut l = self.learning.lock().unwrap_or_else(|e| e.into_inner());
             l.0.learn(&key, seen);
             if let Some(p) = l.1.clone() {
-                let _ = std::fs::write(&p, serde_json::to_string_pretty(&l.0).unwrap_or_default());
+                let _ = crate::save::whole(&p, serde_json::to_string_pretty(&l.0).unwrap_or_default());
             }
         }
     }

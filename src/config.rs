@@ -221,6 +221,8 @@ pub struct Config {
     /// The spaces bugs found off a goal are spun out to (`[findings]`): how
     /// many work at once, the rest waiting in line (`crate::findings`).
     pub findings: FindingsCfg,
+    /// The watch on the disk's free space (`[disk]`, `crate::disk`).
+    pub disk: DiskCfg,
     /// The Claude Code watch (`[claude_code]`, `tower claude-code`): what
     /// of an update may touch the tower, on a card.
     pub claude_code: ClaudeCodeCfg,
@@ -375,6 +377,26 @@ impl Default for FindingsCfg {
             stop_idle_towers_after_s: 120,
             close_when_merged: true,
         }
+    }
+}
+
+/// `[disk]` in config.toml: the GB left on the disk the tower's state lies on
+/// from which something follows (`crate::disk`). 0: never.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DiskCfg {
+    /// Each space's tower gets one note with the biggest build and temporary
+    /// folders of its sessions.
+    pub note_under_gb: u64,
+    /// No session, reviewer or bug space opens by itself.
+    pub hold_under_gb: u64,
+    /// The user gets one card.
+    pub card_under_gb: u64,
+}
+
+impl Default for DiskCfg {
+    fn default() -> Self {
+        Self { note_under_gb: 20, hold_under_gb: 10, card_under_gb: 5 }
     }
 }
 
@@ -591,6 +613,7 @@ impl Default for Config {
             prs: PrsCfg::default(),
             youtrack: YoutrackCfg::default(),
             findings: FindingsCfg::default(),
+            disk: DiskCfg::default(),
             claude_code: ClaudeCodeCfg::default(),
             setups: vec![],
         }
@@ -823,7 +846,7 @@ impl Config {
         }
         std::fs::create_dir_all(config_dir())?;
         let text = toml::to_string_pretty(&Self::default())?;
-        std::fs::write(&path, format!("# herder-tower settings. Restart with `tower restart` after a change.\n\n{text}"))?;
+        crate::save::whole(&path, format!("# herder-tower settings. Restart with `tower restart` after a change.\n\n{text}"))?;
         Ok(true)
     }
 }

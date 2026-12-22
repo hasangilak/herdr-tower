@@ -6,7 +6,6 @@
 //! generated: a fixed core (who it is, its tools, how behaviors work) and
 //! every enabled behavior, by category. Design: `docs/behaviors.md`.
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -280,8 +279,7 @@ impl Store {
         // `at` names a change (undo finds it by it): never two the same.
         let at = now_ms().max(self.history().last().map(|c| c.at + 1).unwrap_or(0));
         let c = Change { at, op: op.into(), id: id.into(), title, before, after: after_text, by: by.into(), undid };
-        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(self.dir.join("history.jsonl"))?;
-        writeln!(f, "{}", serde_json::to_string(&c)?)?;
+        crate::save::line(self.dir.join("history.jsonl"), &serde_json::to_string(&c)?)?;
         Ok(c)
     }
 
@@ -577,9 +575,9 @@ pub fn migrate_memory(store: &Store, memory: &Path) -> Result<Vec<String>> {
     if !moved.is_empty() {
         let index = memory.join("MEMORY.md");
         if let Ok(text) = std::fs::read_to_string(&index) {
-            let _ = std::fs::write(keep.join("MEMORY.md.before"), &text);
+            let _ = crate::save::whole(keep.join("MEMORY.md.before"), &text);
             let kept: Vec<&str> = text.lines().filter(|l| !FROM_MEMORY.iter().any(|(n, _)| l.contains(&format!("({n}.md)")))).collect();
-            std::fs::write(&index, kept.join("\n") + "\n")?;
+            crate::save::whole(&index, kept.join("\n") + "\n")?;
         }
     }
     Ok(moved)

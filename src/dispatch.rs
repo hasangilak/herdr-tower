@@ -204,7 +204,7 @@ pub fn mcp_note(t: &Task, account: Option<&str>, folder: &str, map: &crate::mcps
     (!c.notes.is_empty()).then(|| c.notes.join("; "))
 }
 
-pub fn run(json_text: &str, dry_run: bool) -> Result<()> {
+pub fn run(json_text: &str, dry_run: bool, force: bool) -> Result<()> {
     let mut plan: Plan = serde_json::from_str(json_text).context("the plan: {\"tasks\":[{\"id\",\"project\",\"instruction\",\"after\"}]}")?;
     // A task that names no space (nor a session) is for the space of whoever
     // runs it: a space's tower's own, never the one the window shows.
@@ -236,6 +236,10 @@ pub fn run(json_text: &str, dry_run: bool) -> Result<()> {
             order.iter().map(|&i| json!({ "id": plan.tasks[i].id, "route": format!("{:?}", routes[&plan.tasks[i].id]) })).collect();
         println!("{}", serde_json::to_string_pretty(&v)?);
         return Ok(());
+    }
+    // New sessions here wait while the disk is tight: said before anything of the plan goes out.
+    if order.iter().any(|&i| plan.tasks[i].on.is_none() && matches!(routes[&plan.tasks[i].id], Route::Start { .. })) {
+        crate::disk::hold_start(force).context("nothing of this plan was handed out")?;
     }
     // One agenda for the whole plan: the user's words, every task in it.
     let agenda = open_agenda(&plan);
@@ -271,7 +275,7 @@ pub fn run(json_text: &str, dry_run: bool) -> Result<()> {
             }
             Route::Start { name, cwd, worktree, why } => {
                 let cwd = if *worktree { make_worktree(cwd, name)? } else { cwd.clone() };
-                let (mut line, id, task) = start(t, name, &cwd, *worktree, &after, tag)?;
+                let (mut line, id, task) = start(t, name, &cwd, *worktree, &after, tag, force)?;
                 if let Some(why) = why {
                     line.push_str(&format!(" (not queued for {why})"));
                 }
@@ -490,8 +494,11 @@ fn start_args(t: &Task, name: &str, cwd: &str, own_worktree: bool) -> Vec<String
     args
 }
 
-fn start(t: &Task, name: &str, cwd: &str, own_worktree: bool, after: &[u64], tag: crate::agenda::Tag) -> Result<(String, u64, Value)> {
+fn start(t: &Task, name: &str, cwd: &str, own_worktree: bool, after: &[u64], tag: crate::agenda::Tag, force: bool) -> Result<(String, u64, Value)> {
     let mut args = start_args(t, name, cwd, own_worktree);
+    if force {
+        args.push("--force".into());
+    }
     // Its place in the agenda (a start held back is the queue's item already: `--no-track`).
     if let Some(a) = &tag.agenda {
         args.extend(["--agenda".into(), a.clone()]);

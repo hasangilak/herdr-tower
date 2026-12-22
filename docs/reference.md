@@ -578,6 +578,56 @@ tower's own brain if that's down. A session you quit, or a space you
 closed, isn't offered back. `tower reopen` lists what is waiting, `tower
 reopen go [<space>]` puts it back, and `tower reopen forget` lets it go.
 
+### When the disk gets full
+
+A full disk stops the tower, its queue and every session's work, so the
+daemon looks once a minute at the room left on the disk its state lies on
+(one system call; no folder is walked for it). `[disk]` in config.toml says
+from when on something follows, in GB as `df -h` counts them; 0 switches one
+off:
+
+```toml
+[disk]
+note_under_gb = 20   # each space's tower hears of its sessions' biggest folders, once
+hold_under_gb = 10   # no session, reviewer or bug space opens by itself
+card_under_gb = 5    # you get one card
+```
+
+- **The note.** Only then are folders measured: in the background, at low
+  priority, for at most two minutes. Build folders (`target`, `.next`,
+  `build`, `dist`, … that git ignores or that mark themselves as a cache) in
+  the checkouts the sessions work in, in the other worktrees of those repos,
+  and the sessions' scratchpads, from 1 GB up. Each folder is told to one
+  tower, with the sessions that work there. Where none does, it says what is
+  known: the space it was made for, or the PR its branch belongs to. The
+  tower asks the sessions to clear their own. What isn't measured in time is
+  named as such. A note no tower can take just then goes out later. `node_modules` isn't counted: most of it is usually shared
+  with a store, so clearing it frees less than it seems to weigh.
+- **What waits.** `tower start`, `launch`, `dispatch` and `plan new`, run by a
+  tower or a session, are refused with why, before anything is made. With
+  `--force` they open it anyway: only for your own wish to have it now. What
+  you press on the Mac or the phone, or type in a shell of your own, opens,
+  in a bug space too (its own room and memory count there as before). A
+  reviewer waits under its review, a bug space in its line, a session for a
+  PR's conflicts until there is room (*Resolve conflicts* opens it at once),
+  a planner for new findings with them, and a start that waits for another
+  task in the queue: once it could go, its space's tower hears of it one
+  time, and `tower queue force <id>` opens it when you want it now. Each
+  opens by itself once there is room.
+- **The card** closes by itself.
+
+A stretch of little room ends a tenth above its limit (22 GB for the note),
+so a disk that swings around it isn't told of again and again, and a restart
+of the daemon doesn't tell it twice (`disk.json`). The tower deletes nothing
+itself. `HERDER_TOWER_DISK_FREE` stands in for the disk (`8.5`, or `@<file>`
+with the number in it).
+
+**Its own files survive a full disk.** Everything the tower keeps is written
+beside and swapped in (`crate::save`): one that can't be written leaves the
+old one whole. One you closed (`chmod a-w`) stays as it is, and a link stays
+a link, also to a file that isn't there yet. A line of a record (`history.jsonl`) the disk had no room for
+is lost, the ones before and after it aren't.
+
 ### A tower per space, and the model they run on
 
 Each open space with a live agent session has a tower of its own beside
@@ -735,6 +785,9 @@ all in `[findings]`, and every way bug work starts goes through them:
   again once it eases (their questions go to the main tower meanwhile).
   `HERDER_TOWER_MEMORY="pressure=warning,free=8,swap=12,ram=64"` stands in
   for macOS (tests, live checks).
+- **The disk.** Nor while it has less than `[disk] hold_under_gb` left (see
+  [When the disk gets full](#when-the-disk-gets-full)). No tower is stopped
+  for that: it would free nothing.
 - **Herdr.** Nor while Herdr's window doesn't answer.
 
 The paths: `tower finding published` and the daemon's next both wait in
@@ -1343,6 +1396,7 @@ tower summary <t> "…"                # record what a session has done (the bra
 tower queue <t> "…"                  # an instruction for a session: now if it's free, else the moment it stops working; watched
 tower queue <t> --after 3 "…"        # ... once instruction #3 (on any session) is done
 tower queue list | cancel <id> | retarget <id> <t>   # what waits (in order, kept across restarts, sent once)
+tower queue force <id>               # a start that waits for room on the disk: opened all the same
 tower dispatch --json '{"request":"…","tasks":[…]}'   # several tasks: each to its project's session or a new one (--dry-run)
 tower agenda [--all] | tasks         # what the user asked for and isn't finished: each request, its tasks and their state
 tower agenda show|close|abandon|verify|fail|requeue <id> …   # one request (a3) or task (a3.2); close --force drops what's left

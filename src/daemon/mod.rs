@@ -30,6 +30,7 @@ pub mod reviews;
 pub mod running;
 pub mod sendq;
 mod describe;
+mod disk;
 mod gist;
 pub mod fixes;
 pub mod sessions;
@@ -349,6 +350,8 @@ pub fn run() -> Result<()> {
     reopen::Reopen::open(decisions.clone()).start();
     // Herdr's window, checked every minute: hung while Herdr runs, the user is told on one card.
     herdr::start(decisions.clone());
+    // The disk the tower's state lies on: its towers hear of it when it gets tight, the user when it is almost full.
+    disk::start(decisions.clone());
     // Claude Code updates: what of each may touch what the tower reads, on one card per version.
     claude_code::start(decisions.clone());
     // A session or a tower at its Claude account's usage limit, moved to the next account with usage.
@@ -1521,6 +1524,11 @@ impl Daemon {
                 Some(Err(e)) => Response::err(format!("{e:#}")),
                 None => Response::err("retarget needs an id and a session"),
             },
+            "force" => match id.map(|id| self.sendq.force(id)) {
+                Some(Ok(item)) => ok(serde_json::json!({ "forced": item })),
+                Some(Err(e)) => Response::err(format!("{e:#}")),
+                None => Response::err("force needs an id"),
+            },
             "track" => match self.sendq.track(session, text) {
                 Ok(id) => {
                     let name = crate::hc::get(session).map(|t| crate::hc::spoken_name(&t)).unwrap_or_default();
@@ -1611,7 +1619,7 @@ impl Daemon {
                 Some(Err(e)) => Response::err(format!("{e:#}")),
                 None => Response::err("cancel needs an id"),
             },
-            _ => Response::err("queue is add, list, cancel or retarget"),
+            _ => Response::err("queue is add, list, cancel, retarget or force"),
         }
     }
 }

@@ -72,6 +72,8 @@ pub struct Plan {
     /// The account as the claude-accounts mod knows it (None: no accounts, plain `claude`).
     pub account: Option<String>,
     pub sessions: Vec<Session>,
+    /// Opened though the disk has little room left (`Ask::force`).
+    pub force: bool,
     /// What it chose by itself, for the receipt.
     pub assumed: Value,
     /// The plan it was planned with (`--plan`): each session's first
@@ -115,6 +117,8 @@ pub struct Ask<'a> {
     /// `--needs-mcp`: MCP servers the work needs (with those the goal names:
     /// `crate::mcps::needs_of`); its sessions open on an account that has them.
     pub needs_mcp: &'a [String],
+    /// `--force`: though the disk has little room left (`crate::disk`).
+    pub force: bool,
 }
 
 /// One message of the conversation that made a space (the full window's
@@ -715,7 +719,7 @@ pub fn plan_with(goal: &str, ask: &Ask, w: &World) -> Result<Plan> {
         assumed["mcp_needs"] = json!(needs);
         assumed["mcp_notes"] = json!(c.notes);
     }
-    Ok(Plan { goal, done_when, ticket, repos_from, space, joins, keeps_goal, setup: setup.clone(), account, sessions, assumed, plan: None, review, said: vec![] })
+    Ok(Plan { goal, done_when, ticket, repos_from, space, joins, keeps_goal, setup: setup.clone(), account, sessions, force: ask.force, assumed, plan: None, review, said: vec![] })
 }
 
 /// What a session of the plan is asked first: the whole ticket (with its
@@ -975,6 +979,9 @@ pub fn open(p: &Plan, by: Option<&str>, each: &mut dyn FnMut(&Value)) -> Result<
         if let Some(a) = &agenda {
             args.extend(["--agenda".into(), a.clone(), "--title".into(), repo_name(&s.folder)]);
         }
+        if p.force {
+            args.push("--force".into());
+        }
         args.push(instruction(p, s));
         let mut cmd = Command::new(&me);
         cmd.args(&args);
@@ -1052,6 +1059,9 @@ pub fn world_now() -> Result<World> {
 
 /// What a launch did (or, with `dry_run`, would do): its receipt.
 pub fn launch(goal: &str, ask: &Ask, dry_run: bool) -> Result<Value> {
+    if !dry_run {
+        crate::disk::hold_start(ask.force)?;
+    }
     let mut w = world()?;
     // It needs MCP servers: what the accounts have, read again if it is old.
     if !crate::mcps::needs_of(ask.needs_mcp, goal, &w.mcps).is_empty() {
@@ -1369,7 +1379,7 @@ mod tests {
         let w = World { setups: vec![project, setup("other", "default", &["/w"])], accounts: accounts(&["default", "orca"]), worktrees: true, spaces: vec!["msg".into()], ..Default::default() };
         let ticket = "EYZFlow Support – Enable Automatic Message and Reply Translation\n\nAcceptance criteria:\n- Messages show translated";
         let repos = vec![s(&room)];
-        let ask = Ask { repos: &repos, name: Some("msg-translation"), title: Some("Translate support messages"), done_when: Some("both languages show"), account: None, setup: Some("EYZFlow"), plan: None, review: None, story: None, home: None, needs_mcp: &[] };
+        let ask = Ask { repos: &repos, name: Some("msg-translation"), title: Some("Translate support messages"), done_when: Some("both languages show"), account: None, setup: Some("EYZFlow"), plan: None, review: None, story: None, home: None, needs_mcp: &[], force: false };
         let p = plan_with(ticket, &ask, &w).unwrap();
         // Only the repo asked for, though the project has two; its account and its role come with the project.
         assert_eq!((p.sessions.len(), p.sessions[0].folder.as_str(), p.sessions[0].why.as_str()), (1, s(&room).as_str(), "the media backend"));
@@ -1525,5 +1535,30 @@ mod tests {
         assert!(crate::parse_args(&["tower", "launch", "x", "--needs-mcp", "figma", "--draft"]).is_err(), "a draft opens nothing");
         let start = crate::parse_args(&["tower", "start", "--name", "s", "--needs-mcp", "sentry", "look"]);
         assert!(matches!(start, Ok(crate::Cmd::Start { ref needs_mcp, ref task, .. }) if needs_mcp == &["sentry"] && task == &["look"]));
+    }
+
+    #[test]
+    fn what_the_user_asked_for_opens_with_force_though_the_disk_is_tight() {
+        let forced = |a: &[&str]| match crate::parse_args(&["tower"].iter().chain(a).copied().collect::<Vec<_>>()) {
+            Ok(crate::Cmd::Launch { force, .. } | crate::Cmd::Start { force, .. } | crate::Cmd::Dispatch { force, .. }) => force,
+            _ => panic!("{a:?}"),
+        };
+        for a in [vec!["launch", "x"], vec!["start", "--name", "s", "look"], vec!["dispatch", "--json", "{}"]] {
+            assert!(!forced(&a));
+            let at = if a[0] == "start" { 3 } else { a.len() };
+            let with: Vec<&str> = a[..at].iter().chain(&["--force"]).chain(&a[at..]).copied().collect();
+            assert!(forced(&with), "{with:?}");
+        }
+        let plan = |more: &[&str]| crate::plans::parse_args(&["new", "--form", "page", "--draft", "{}", "--ticket-file", "t.md"].iter().chain(more).map(|s| s.to_string()).collect::<Vec<_>>()).unwrap().force;
+        assert!(plan(&["--force"]) && !plan(&[]));
+        // A launch hands it on to each session it starts.
+        let base = temp("launch-force");
+        let app = base.join("app").to_string_lossy().into_owned();
+        std::fs::create_dir_all(&app).unwrap();
+        let w = World { setups: vec![setup("App", "default", &[&app])], accounts: accounts(&["default"]), ..Default::default() };
+        for force in [true, false] {
+            assert_eq!(plan_with("Tidy the checkout page", &Ask { setup: Some("App"), force, ..Default::default() }, &w).unwrap().force, force);
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

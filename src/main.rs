@@ -23,6 +23,7 @@ mod browsers;
 mod calls;
 mod progress;
 mod relay;
+mod save;
 mod scoring;
 mod chat;
 mod choices;
@@ -34,6 +35,7 @@ mod daemon;
 mod decisions;
 mod deploys;
 mod describe;
+mod disk;
 mod dispatch;
 mod failover;
 mod gist;
@@ -174,6 +176,10 @@ enum Cmd {
         /// Only say where each task would go.
         #[arg(long)]
         dry_run: bool,
+        /// Open its new sessions though the disk has little room left (`[disk]`): only when the
+        /// user asked for them.
+        #[arg(long)]
+        force: bool,
     },
     /// The agenda ledger: every request of the user's and the tasks handed out for it, until each
     /// is verified or dropped. `tower agenda` (open ones), `tasks` (what's unfinished), `show <id>`,
@@ -608,8 +614,9 @@ enum Cmd {
         /// Not kept as an act of its own: `tower launch` keeps one for the whole space.
         #[arg(long, hide = true)]
         no_act: bool,
-        /// Start it even in a bug space that has no room for it now (`[findings]`: bug work's
-        /// process cap, or memory too tight): by default it waits, and says why.
+        /// Start it though the disk has little room left (`[disk]`), or in a bug space that has no
+        /// room for it now (`[findings]`: bug work's process cap, or memory too tight): by default
+        /// it isn't started, and says why.
         #[arg(long)]
         force: bool,
         /// An MCP server its task needs (Figma, Sentry, YouTrack, or a server's own name; repeat it, or
@@ -638,6 +645,9 @@ enum Cmd {
         /// The space's name (default: the goal's first two words that carry meaning, made unique).
         #[arg(long)]
         name: Option<String>,
+        /// Open it though the disk has little room left (`[disk]`): only when the user asked for it.
+        #[arg(long)]
+        force: bool,
         /// Print the plan and do nothing.
         #[arg(long)]
         dry_run: bool,
@@ -1280,7 +1290,7 @@ fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Model { model, effort, restart, json } => brains::cmd_model(model, effort, restart, json),
         Cmd::Queue { args } => queue_cmd(&args),
-        Cmd::Dispatch { json, dry_run } => dispatch::run(&json, dry_run),
+        Cmd::Dispatch { json, dry_run, force } => dispatch::run(&json, dry_run, force),
         Cmd::Progress { session, question, by, json } => progress_cmd(session.as_deref(), &question.join(" "), &by, json),
         Cmd::Sessions { terminal } => {
             let v = protocol::send(&Request::Sessions)?.state.unwrap_or_default();
@@ -1389,11 +1399,15 @@ fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Agents { all } => agents(all),
         Cmd::Start { account, name, cwd, on, space, new_space, no_watch, agenda, title, plan_id, plan_stage, no_track, no_worktree, no_act, force, needs_mcp, task } => {
+            // Before a space or a worktree is made for it. (On another machine: not this disk's.)
+            if on.is_none() {
+                disk::hold_start(force)?;
+            }
             let tag = (!no_track).then(|| agenda::Tag { agenda, title: title.unwrap_or_default(), plan_id: plan_id.unwrap_or_default(), stage: plan_stage.unwrap_or_default(), ..Default::default() });
             let space = space.map(|s| spaces::Asked { name: s, new: new_space });
             start(account.as_deref(), &name, cwd, on.as_deref(), space.as_ref(), no_watch, tag, &task.join(" "), no_worktree, !no_act, force, &needs_mcp)
         }
-        Cmd::Launch { goal, setup, name, dry_run, draft, adjust, prior, repo, title, done_when, account, plan, review, no_review, story_file, needs_mcp, json } => {
+        Cmd::Launch { goal, setup, name, force, dry_run, draft, adjust, prior, repo, title, done_when, account, plan, review, no_review, story_file, needs_mcp, json } => {
             let goal = goal.join(" ");
             if draft {
                 ticket::cmd(&goal, setup.as_deref(), adjust.as_deref(), prior.as_deref(), json)
@@ -1417,6 +1431,7 @@ fn run(cli: Cli) -> Result<()> {
                     needs_mcp: &needs_mcp,
                     // Run by a space's own tower with no --name: into its space, never a new one by accident.
                     home: home_space.as_deref(),
+                    force,
                 };
                 launch::cmd(&goal, &ask, dry_run, json)
             }
@@ -2078,7 +2093,7 @@ fn automerge_cmd(action: &str) -> Result<()> {
             bail!("couldn't set [prs] auto_merge_low_risk in {}", path.display());
         }
         std::fs::create_dir_all(config::config_dir())?;
-        std::fs::write(&path, new)?;
+        crate::save::whole(&path, new)?;
     }
     if !std::io::stdout().is_terminal() {
         println!("{}", serde_json::json!({ "auto_merge_low_risk": on, "changed": on != now }));
@@ -2101,7 +2116,7 @@ fn youtrack_cmd(action: &str, args: &[String]) -> Result<()> {
         let new = config::with_table_key(&text, "youtrack", key, &value);
         let read = config::Config::from_text(&new).with_context(|| format!("setting [youtrack] {key}"))?.youtrack;
         std::fs::create_dir_all(config::config_dir())?;
-        std::fs::write(&path, new)?;
+        crate::save::whole(&path, new)?;
         Ok(read)
     };
     let quoted = |v: &str| toml::Value::String(v.trim().to_string()).to_string();
@@ -2150,7 +2165,7 @@ fn youtrack_cmd(action: &str, args: &[String]) -> Result<()> {
                     let table = config::with_table_key(&text, "youtrack.repo_projects", &quoted(repo), &quoted(project));
                     let table = if project.trim() == "none" { text.lines().filter(|l| l.split('=').next().map(str::trim) != Some(quoted(repo).as_str())).collect::<Vec<_>>().join("\n") + "\n" } else { table };
                     let read = config::Config::from_text(&table)?.youtrack;
-                    std::fs::write(&path, table)?;
+                    crate::save::whole(&path, table)?;
                     read
                 }
                 "type" | "issue_type" => write("issue_type", quoted(&v))?,
@@ -2255,7 +2270,7 @@ fn youtrack_cmd(action: &str, args: &[String]) -> Result<()> {
                     if !apply {
                         return;
                     }
-                    if let Err(e) = serde_json::to_vec_pretty(d).map_err(anyhow::Error::from).and_then(|b| std::fs::write(&done_path, b).map_err(Into::into)) {
+                    if let Err(e) = serde_json::to_vec_pretty(d).map_err(anyhow::Error::from).and_then(|b| crate::save::whole(&done_path, b).map_err(Into::into)) {
                         eprintln!("couldn't keep {}: {e:#}", done_path.display());
                     }
                 };
@@ -2318,7 +2333,7 @@ fn scoring_cmd(action: &str, value: Option<&str>, low: Option<f64>, medium: Opti
         }
         let read = config::Config::from_text(&new)?.scoring;
         std::fs::create_dir_all(config::config_dir())?;
-        std::fs::write(&path, new)?;
+        crate::save::whole(&path, new)?;
         Ok(read)
     };
     let plain = json_out || !std::io::stdout().is_terminal();
@@ -2444,7 +2459,7 @@ fn todo_tools_cmd(action: &str) -> Result<()> {
             bail!("couldn't set [sessions] todo_tools in {}", path.display());
         }
         std::fs::create_dir_all(config::config_dir())?;
-        std::fs::write(&path, new)?;
+        crate::save::whole(&path, new)?;
     }
     if !std::io::stdout().is_terminal() {
         println!("{}", serde_json::json!({ "todo_tools": on, "changed": on != now }));
@@ -2475,7 +2490,7 @@ fn advisor_cmd(model: &str) -> Result<()> {
             bail!("couldn't set [sessions] advisor in {}", path.display());
         }
         std::fs::create_dir_all(config::config_dir())?;
-        std::fs::write(&path, new)?;
+        crate::save::whole(&path, new)?;
     }
     let now = config::advisor_of(&want);
     let over = now.is_some() && config::advisor_is_over();
@@ -2687,10 +2702,11 @@ fn queue_cmd(args: &[String]) -> Result<()> {
         tag: None,
         from: None,
     };
-    let usage = "usage: tower queue <session> [--after <id>[,<id>]] [--agenda <id>] \"<instruction>\" | list | cancel <id> | retarget <id> <session>";
+    let usage = "usage: tower queue <session> [--after <id>[,<id>]] [--agenda <id>] \"<instruction>\" | list | cancel <id> | retarget <id> <session> | force <id>";
     let req = match args.first().map(String::as_str) {
         Some("list") if args.len() == 1 => q("list", "", String::new(), None, vec![]),
         Some("cancel") if args.len() == 2 => q("cancel", "", String::new(), Some(queue_id(&args[1])?), vec![]),
+        Some("force") if args.len() == 2 => q("force", "", String::new(), Some(queue_id(&args[1])?), vec![]),
         Some("retarget") if args.len() == 3 => q("retarget", &args[2], String::new(), Some(queue_id(&args[1])?), vec![]),
         Some(session) if args.len() >= 2 => {
             let mut rest = &args[1..];
@@ -2758,6 +2774,7 @@ fn queue_cmd(args: &[String]) -> Result<()> {
             v["name"].as_str().unwrap_or(""),
             agenda_said(&v)
         ),
+        "force" => println!("#{} opens as soon as what it waits for is done, also with little room on the disk.", v["forced"]["id"]),
         "retarget" => println!("#{} now waits for {}.", v["retargeted"]["id"], v["retargeted"]["session"].as_str().unwrap_or("")),
         "add" => println!(
             "Queued #{} for {} ({}, {}): position {}. It goes in when the session stops working and is watched then; the brain hears \"[queue] delivered to {}\".{}",

@@ -775,7 +775,7 @@ impl Panel {
         };
         let dir = history::attachments_dir().join(history::now_ms().to_string());
         let path = dir.join(format!("pasted-image.{ext}"));
-        if std::fs::create_dir_all(&dir).is_ok() && std::fs::write(&path, image.bytes()).is_ok() {
+        if std::fs::create_dir_all(&dir).is_ok() && crate::save::whole(&path, image.bytes()).is_ok() {
             self.attach(vec![path], window, cx);
         }
     }
