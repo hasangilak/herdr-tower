@@ -1486,14 +1486,14 @@ mod tests {
             (l.pr.head, l.pr.head_sha, l.pr.goes_out) = ("dev".into(), "h1".into(), goes_out);
             l
         };
-        let out = |number: u64, whose: &str| Out { sha: format!("m{number}"), number, title: format!("change {number}"), whose: whose.into(), author: "ann".into(), ..Default::default() };
+        let out = |number: u64, whose: &str| Out { sha: format!("m{number}"), number, title: format!("change {number}"), whose: whose.into(), author: "teammate-a".into(), ..Default::default() };
         let of = |changes: Vec<Out>| Some(GoesOut { sha: "h1".into(), changes, ..Default::default() });
         let unchecked = Out { missing: vec![Point { kind: ON_DEV.into(), what: String::new() }], ..out(3, FOLLOWED) };
         let l = release(of(vec![out(1, FOLLOWED), out(2, OTHERS), unchecked]));
         let (_, mind) = pr_facts(&l);
         let said: Vec<(Tone, &str)> = mind.iter().map(|(t, s)| (*t, s.as_str())).collect();
         assert_eq!(said, [
-            (Tone::Mind, "Somebody else's change goes out with it: #2 \u{201c}change 2\u{201d} (ann)."),
+            (Tone::Mind, "Somebody else's change goes out with it: #2 \u{201c}change 2\u{201d} (teammate-a)."),
             (Tone::Mind, "1 change: nothing checked on dev after the merge."),
             (Tone::Good, "Everything else in it is in place: 1 change, reviewed and checked on dev, nothing for you to decide."),
         ]);

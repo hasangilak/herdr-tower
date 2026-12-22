@@ -254,7 +254,7 @@ pub struct GoesOut {
 const LINES: usize = 6;
 const NAMED: usize = 12;
 
-/// "#12, #13 (ann); #14 (ben)": all of them, by who they are from, up to `NAMED`.
+/// "#12, #13 (teammate-a); #14 (teammate-b)": all of them, by who they are from, up to `NAMED`.
 fn by_author(list: &[&Out]) -> String {
     let mut who: Vec<&str> = vec![];
     for o in list {
@@ -725,14 +725,14 @@ pub(crate) mod tests {
     fn whose_each_change_is() {
         let r = range("m5", &[
             ("m1", &["prod0"], "one", "me"),
-            ("m2", &["m1"], "two", "ann"),
+            ("m2", &["m1"], "two", "teammate-a"),
             ("m3", &["m2"], "three", "me"),
             ("m4", &["m3"], "four", "me"),
             ("m5", &["m4"], "five", "me"),
         ]);
         let mut astray = merge(4, "me");
         astray.base = "feature".into();
-        let c = r.changes(&says(vec![("m1", merge(1, "Me")), ("m2", merge(2, "ann")), ("m3", merge(3, "me")), ("m4", astray), ("m5", merge(5, "me"))])).unwrap();
+        let c = r.changes(&says(vec![("m1", merge(1, "Me")), ("m2", merge(2, "teammate-a")), ("m3", merge(3, "me")), ("m4", astray), ("m5", merge(5, "me"))])).unwrap();
         // A session here has names on #2, which another account opened, and on #4, merged into another
         // branch. #3 is in the record with no session; #5 with another merge than this one.
         let prs = [followed(1, "m1"), followed(2, "m2"), Pr { session: String::new(), ..followed(3, "m3") }, followed(4, "m4"), followed(5, "elsewhere")];
@@ -747,13 +747,13 @@ pub(crate) mod tests {
     #[test]
     fn nothing_hides_behind_a_merge() {
         // dev was moved onto a feature branch that had merged dev: its own line now runs through the
-        // feature, and #2 of ann is on the other side of a merge no PR explains.
+        // feature, and #2 of teammate-a is on the other side of a merge no PR explains.
         let r = range("x2", &[
-            ("m2", &["prod0"], "two", "ann"),
+            ("m2", &["prod0"], "two", "teammate-a"),
             ("x1", &["prod0"], "feature work", "me"),
             ("x2", &["x1", "m2"], "Merge branch 'dev' into feature", "me"),
         ]);
-        let c = r.changes(&says(vec![("m2", merge(2, "ann"))])).unwrap();
+        let c = r.changes(&says(vec![("m2", merge(2, "teammate-a"))])).unwrap();
         let g = goes_out("o/shop", "dev", &r, &c, &[], "me");
         let got: Vec<(&str, &str)> = g.changes.iter().map(|o| (o.sha.as_str(), o.whose.as_str())).collect();
         assert_eq!(got, [("x2", NO_PR), ("x1", NO_PR), ("m2", OTHERS)]);
@@ -807,18 +807,18 @@ pub(crate) mod tests {
 
     #[test]
     fn its_card_says_first_whose_work_goes_out_besides() {
-        let r = range("m4", &[("m1", &["prod0"], "one", "me"), ("m2", &["m1"], "two", "ann"), ("m3", &["m2"], "three", "me"), ("m4", &["m3"], "a hotfix", "bob")]);
-        let c = r.changes(&says(vec![("m1", merge(1, "me")), ("m2", merge(2, "ann")), ("m3", merge(3, "me"))])).unwrap();
+        let r = range("m4", &[("m1", &["prod0"], "one", "me"), ("m2", &["m1"], "two", "teammate-a"), ("m3", &["m2"], "three", "me"), ("m4", &["m3"], "a hotfix", "teammate-c")]);
+        let c = r.changes(&says(vec![("m1", merge(1, "me")), ("m2", merge(2, "teammate-a")), ("m3", merge(3, "me"))])).unwrap();
         let g = goes_out("o/shop", "dev", &r, &c, &[followed(1, "m1"), Pr { review: None, ..followed(3, "m3") }], "me");
         assert_eq!(g.lines("m4"), [
-            "Somebody else's change goes out with it: #2 \u{201c}change 2\u{201d} (ann).",
-            "A commit in it that no PR explains: m4 \u{201c}a hotfix\u{201d} (bob).",
+            "Somebody else's change goes out with it: #2 \u{201c}change 2\u{201d} (teammate-a).",
+            "A commit in it that no PR explains: m4 \u{201c}a hotfix\u{201d} (teammate-c).",
             "1 change: no agreed review.",
             "Everything else in it is in place: 1 change, reviewed and checked on dev, nothing for you to decide.",
         ]);
         assert_eq!(g.each("m4"), [
-            "#2 \u{201c}change 2\u{201d} (ann): somebody else's.",
-            "m4 \u{201c}a hotfix\u{201d} (bob): no PR explains it.",
+            "#2 \u{201c}change 2\u{201d} (teammate-a): somebody else's.",
+            "m4 \u{201c}a hotfix\u{201d} (teammate-c): no PR explains it.",
             "#3 \u{201c}change 3\u{201d}: missing: nobody reviewed it.",
             "#1 \u{201c}change 1\u{201d}: in place.",
         ]);
@@ -840,9 +840,9 @@ pub(crate) mod tests {
     #[test]
     fn missing_evidence_is_counted_and_what_is_yours_is_named() {
         let mut all: Vec<Out> = (1..=5).map(|n| change(n, &[ON_DEV], &[])).collect();
-        all.extend([change(6, &[OPEN, REVIEW], &[]), change(7, &[OPEN], &[("a database migration", "a database migration (db/7.sql)")]), change(8, &[], &[]), whose(9, OTHERS, "ann"), whose(10, OTHERS, "ben"), whose(11, OTHERS, "ann")]);
+        all.extend([change(6, &[OPEN, REVIEW], &[]), change(7, &[OPEN], &[("a database migration", "a database migration (db/7.sql)")]), change(8, &[], &[]), whose(9, OTHERS, "teammate-a"), whose(10, OTHERS, "teammate-b"), whose(11, OTHERS, "teammate-a")]);
         assert_eq!(release(all.clone()).lines("h"), [
-            "3 changes of others go out with it: #9, #11 (ann); #10 (ben).",
+            "3 changes of others go out with it: #9, #11 (teammate-a); #10 (teammate-b).",
             "Yours to decide: #7 \u{201c}change 7\u{201d}: a database migration (db/7.sql).",
             "1 change: no agreed review.",
             "2 changes: planned checks aren't done.",
@@ -866,7 +866,7 @@ pub(crate) mod tests {
         for n in [0, 1, 2, 30] {
             for strays in [vec![], vec![UNFOLLOWED], vec![NO_PR], vec![BACK], vec![UNFOLLOWED, NO_PR, BACK]] {
                 for kinds in 0..=every.len() {
-                    let mut all: Vec<Out> = (0..n).map(|i| whose(100 + i, OTHERS, "ann")).collect();
+                    let mut all: Vec<Out> = (0..n).map(|i| whose(100 + i, OTHERS, "teammate-a")).collect();
                     all.extend(strays.iter().enumerate().map(|(i, w)| whose(200 + i as u64, w, "")));
                     all.extend((0..n).map(|i| change(300 + i, &every[..kinds], &[("auth", "auth (src/login.ts)")])));
                     all.push(change(1, &[], &[]));
@@ -884,8 +884,8 @@ pub(crate) mod tests {
             }
         }
         // Of thirty changes of others the card names twelve, and says how many more there are.
-        let l = release((1..=30).map(|n| whose(n, OTHERS, if n == 1 { "ann" } else { "ben" })).collect()).lines("h");
-        assert!(l.len() == 1 && l[0].starts_with("30 changes of others go out with it: #1 (ann); #2, ") && l[0].ends_with("#12 (ben), 18 more."), "{l:?}");
+        let l = release((1..=30).map(|n| whose(n, OTHERS, if n == 1 { "teammate-a" } else { "teammate-b" })).collect()).lines("h");
+        assert!(l.len() == 1 && l[0].starts_with("30 changes of others go out with it: #1 (teammate-a); #2, ") && l[0].ends_with("#12 (teammate-b), 18 more."), "{l:?}");
     }
 
     #[test]

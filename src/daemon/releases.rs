@@ -754,17 +754,17 @@ echo "fake gh: $*" >&2; exit 1
         let gh = deploys_gh("goes-out", Path::new("/nonexistent"));
         let api = "repos/o/shop";
         let compare = |head: &str, n: usize| format!("{api}/compare/main...{head}?per_page=100&page={n}");
-        // 101 commits, on two pages: #1 of a session here with the 98 commits it brought, #2 of ann, and a push.
+        // 101 commits, on two pages: #1 of a session here with the 98 commits it brought, #2 of teammate-a, and a push.
         let names: Vec<String> = (0..98).map(|i| format!("b{i}")).collect();
         let parents: Vec<[&str; 1]> = (0..98).map(|i| [if i == 0 { "prod0" } else { names[i - 1].as_str() }]).collect();
         let mut list: Vec<(&str, &[&str], &str, &str)> = names.iter().zip(&parents).map(|(n, p)| (n.as_str(), p.as_slice(), "work", "me")).collect();
-        list.extend([("m1", &["prod0", "b97"][..], "Merge pull request #1", "me"), ("m2", &["m1"][..], "two (#2)", "ann"), ("m3", &["m2"][..], "quick fix (#1)", "me")]);
+        list.extend([("m1", &["prod0", "b97"][..], "Merge pull request #1", "me"), ("m2", &["m1"][..], "two (#2)", "teammate-a"), ("m3", &["m2"][..], "quick fix (#1)", "me")]);
         answer(&gh, &compare("m3", 1), page(101, &list[..100]));
         answer(&gh, &compare("m3", 2), page(101, &list[100..]));
         let pulls = |n: u64, sha: &str, who: &str| serde_json::json!([{ "number": n, "merged_at": "2026-12-20T10:00:00Z", "merge_commit_sha": sha, "title": format!("change {n}"), "user": { "login": who }, "base": { "ref": "dev" } }]);
         let of = |sha: &str| format!("{api}/commits/{sha}/pulls?per_page=100");
         answer(&gh, &of("m1"), pulls(1, "m1", "me"));
-        answer(&gh, &of("m2"), pulls(2, "m2", "ann"));
+        answer(&gh, &of("m2"), pulls(2, "m2", "teammate-a"));
         answer(&gh, &of("m3"), "[]");
         answer(&gh, "user", serde_json::json!({ "login": "me" }));
         let prs = Prs::at(gh.with_file_name("prs.json"), gh.clone());
