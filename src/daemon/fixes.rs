@@ -179,17 +179,21 @@ pub fn resolve(prs: &Prs, hands: &dyn Hands, key: &str, by: &str, now: u64) -> R
 
 /// The session said it can't resolve it (`tower pr cant-fix`): the user's, once, with its words.
 pub fn cant_fix(prs: &Prs, key: &str, why: &str, by: &str) -> Result<Pr> {
-    let Some(pr) = prs.get(key) else { bail!("the tower doesn't know {key}") };
-    if fixes::trouble(&pr).is_none() {
-        bail!("{key} has no conflicts with {} the tower knows of: nothing to give up on", pr.base);
+    loop {
+        let Some(pr) = prs.get(key) else { bail!("the tower doesn't know {key}") };
+        let Some(what) = fixes::trouble(&pr) else {
+            bail!("{key} has no conflicts with {} the tower knows of: nothing to give up on", pr.base);
+        };
+        let mut f = pr.fix.clone().unwrap_or_else(|| Fix { what: what.into(), to: by.into(), ..Default::default() });
+        let why = why.trim();
+        f.back = Some(if why.is_empty() { "its session says it can't resolve it".into() } else { format!("its session can't resolve it: {why}") });
+        f.asking = None;
+        // (Changed while it was read: looked at anew, as it is now.)
+        if prs.swap_fix(key, &pr.fix, Some(f)) {
+            eprintln!("[fixes] {key}: {by} can't fix it, the user's now");
+            return Ok(prs.get(key).unwrap_or(pr));
+        }
     }
-    let mut f = pr.fix.clone().unwrap_or_else(|| Fix { what: fixes::trouble(&pr).unwrap_or("conflicts").into(), to: by.into(), ..Default::default() });
-    let why = why.trim();
-    f.back = Some(if why.is_empty() { "its session says it can't resolve it".into() } else { format!("its session can't resolve it: {why}") });
-    f.asking = None;
-    prs.set_fix(key, Some(f));
-    eprintln!("[fixes] {key}: {by} can't fix it, the user's now");
-    Ok(prs.get(key).unwrap_or(pr))
 }
 
 /// Herdr, the queue and the chains, for real.

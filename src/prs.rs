@@ -1411,73 +1411,77 @@ impl Prs {
 
     /// Who depends on what it changes, read again (at a new head commit).
     pub fn set_impact(&self, k: &str, impact: Option<crate::impact::Impact>) {
-        let Some(mut pr) = self.get(k) else { return };
-        if pr.impact == impact {
-            return;
-        }
-        pr.impact = impact;
-        self.store(pr, "update", true);
+        self.change(k, |pr| {
+            if pr.impact == impact {
+                return Change::None;
+            }
+            pr.impact = impact;
+            Change::Told("update")
+        });
     }
 
     /// A break the reviewer or the PR's session found by compiling,
     /// type-checking or running the dependents' tests, or that it found none
     /// (`tower impact`). The PR as it is now.
     pub fn report_impact(&self, k: &str, verdict: &str, text: &str, by: &str) -> Result<Pr> {
-        let mut pr = self.get(k).with_context(|| format!("the tower doesn't know {k}"))?;
-        let head = pr.head_sha.clone();
-        let impact = pr.impact.get_or_insert_with(Default::default);
-        // What the search said before it: the words of its breaking reason in a score from before that was marked.
-        let said = impact.score().reasons.into_iter().next();
-        impact.report(verdict, text, by, &head, crate::history::now_ms())?;
-        // A clean check at its head clears what the search by name found, in its score too.
-        if verdict_is_clean(verdict) && impact.cleared().is_some() {
-            pr.score = pr.score.as_ref().map(|s| crate::prscore::without_impact(s, said.as_deref()));
-        }
-        // A break makes it a breaking change in its score too.
-        if impact.breaks() {
-            let more = impact.score();
-            pr.score = Some(crate::prscore::union(&pr.score.clone().unwrap_or_default(), &more));
-        }
-        self.store(pr.clone(), "update", true);
-        Ok(pr)
+        let report = |pr: &mut Pr| -> Result<Change> {
+            let head = pr.head_sha.clone();
+            let impact = pr.impact.get_or_insert_with(Default::default);
+            // What the search said before it: the words of its breaking reason in a score from before that was marked.
+            let said = impact.score().reasons.into_iter().next();
+            impact.report(verdict, text, by, &head, crate::history::now_ms())?;
+            // A clean check at its head clears what the search by name found, in its score too.
+            if verdict_is_clean(verdict) && impact.cleared().is_some() {
+                pr.score = pr.score.as_ref().map(|s| crate::prscore::without_impact(s, said.as_deref()));
+            }
+            // A break makes it a breaking change in its score too.
+            if impact.breaks() {
+                let more = impact.score();
+                pr.score = Some(crate::prscore::union(&pr.score.clone().unwrap_or_default(), &more));
+            }
+            Ok(Change::Told("update"))
+        };
+        self.try_change(k, report)?.with_context(|| format!("the tower doesn't know {k}"))
     }
 
     /// Its session reported its checks that long ago.
     #[cfg(test)]
     pub fn reported_ago(&self, k: &str, ms: u64) {
-        let mut pr = self.get(k).unwrap();
-        pr.validation.iter_mut().flat_map(|v| v.checks.iter_mut()).for_each(|c| c.at_ms = c.at_ms.map(|t| t - ms));
-        self.store(pr, "update", true);
+        self.change(k, |pr| {
+            pr.validation.iter_mut().flat_map(|v| v.checks.iter_mut()).for_each(|c| c.at_ms = c.at_ms.map(|t| t - ms));
+            Change::Told("update")
+        });
     }
 
     /// Its session reports one of its planned checks (`tower validate`):
     /// passed, failed or not run, with its evidence. The PR as it is now.
     pub fn report_check(&self, k: &str, check: &str, status: &str, proof: &str, by: &str) -> Result<Pr> {
-        let mut pr = self.get(k).with_context(|| format!("the tower doesn't know {k}"))?;
-        // No plan predicted it: the session's own checks (what it ran, with its evidence).
-        if pr.score.as_ref().is_none_or(|s| s.planned.is_none()) {
-            pr.validation.get_or_insert_with(Default::default).report_own(check, status, proof, by, crate::history::now_ms())?;
-        } else {
-            let Some(v) = pr.validation.as_mut() else { bail!("{k} has no planned checks") };
-            // A check of another of its plan's PRs: it may have taken the wrong prediction, and can say which it is.
-            v.report(check, status, proof, by, crate::history::now_ms()).map_err(|e| {
-                let planned = pr.score.as_ref().and_then(|s| s.planned.clone()).unwrap_or_default();
-                let (plan, n) = planned.split_once('#').unwrap_or((planned.as_str(), "?"));
-                anyhow::anyhow!("{e:#}. {k} is plan {plan}'s PR {n}; if it is another PR of that plan, say which: tower validate {k} --predicted {plan}:<n>")
-            })?;
-        }
-        self.store(pr.clone(), "update", true);
-        Ok(pr)
+        let report = |pr: &mut Pr| -> Result<Change> {
+            // No plan predicted it: the session's own checks (what it ran, with its evidence).
+            if pr.score.as_ref().is_none_or(|s| s.planned.is_none()) {
+                pr.validation.get_or_insert_with(Default::default).report_own(check, status, proof, by, crate::history::now_ms())?;
+            } else {
+                let Some(v) = pr.validation.as_mut() else { bail!("{k} has no planned checks") };
+                // A check of another of its plan's PRs: it may have taken the wrong prediction, and can say which it is.
+                v.report(check, status, proof, by, crate::history::now_ms()).map_err(|e| {
+                    let planned = pr.score.as_ref().and_then(|s| s.planned.clone()).unwrap_or_default();
+                    let (plan, n) = planned.split_once('#').unwrap_or((planned.as_str(), "?"));
+                    anyhow::anyhow!("{e:#}. {k} is plan {plan}'s PR {n}; if it is another PR of that plan, say which: tower validate {k} --predicted {plan}:<n>")
+                })?;
+            }
+            Ok(Change::Told("update"))
+        };
+        self.try_change(k, report)?.with_context(|| format!("the tower doesn't know {k}"))
     }
 
     /// The plan's prediction it is (`planned`, `p6#3`) and the checks it
     /// plans (`tower plan remap`), or neither. Results reported on it before
     /// for the same checks stay. The PR as it is now.
     pub fn set_planned(&self, k: &str, planned: Option<String>, validation: Option<crate::prscore::Validation>) -> Option<Pr> {
-        let mut pr = self.get(k)?;
-        planned_onto(&mut pr, planned, validation);
-        self.store(pr.clone(), "update", true);
-        Some(pr)
+        self.change(k, |pr| {
+            planned_onto(pr, planned, validation);
+            Change::Told("update")
+        })
     }
 
     /// The plan that predicted open PR `k` (`planned`, `p6#3`) now plans
@@ -1487,16 +1491,19 @@ impl Prs {
     /// when that changed anything; none when it is closed, unknown, took
     /// another prediction (or none), or had them all already.
     pub fn follow_plan(&self, k: &str, planned: &str, validation: crate::prscore::Validation) -> Option<Pr> {
-        let was = self.get(k).filter(Pr::open).filter(|p| p.score.as_ref().and_then(|s| s.planned.as_deref()) == Some(planned))?;
-        let mut pr = was.clone();
-        planned_onto(&mut pr, Some(planned.to_string()), Some(validation));
-        if pr.validation == was.validation && pr.score == was.score {
-            return None;
-        }
-        let ids = |p: &Pr| p.validation.as_ref().map(|v| v.checks.iter().map(|c| c.id.clone()).collect::<Vec<_>>().join(",")).unwrap_or_default();
-        eprintln!("[prs] {k}: its plan ({planned}) plans checks {} now (it had {})", ids(&pr), ids(&was));
-        self.store(pr.clone(), "update", true);
-        Some(pr)
+        self.change(k, |pr| {
+            if !pr.open() || pr.score.as_ref().and_then(|s| s.planned.as_deref()) != Some(planned) {
+                return Change::None;
+            }
+            let was = pr.clone();
+            planned_onto(pr, Some(planned.to_string()), Some(validation));
+            if pr.validation == was.validation && pr.score == was.score {
+                return Change::None;
+            }
+            let ids = |p: &Pr| p.validation.as_ref().map(|v| v.checks.iter().map(|c| c.id.clone()).collect::<Vec<_>>().join(",")).unwrap_or_default();
+            eprintln!("[prs] {k}: its plan ({planned}) plans checks {} now (it had {})", ids(pr), ids(&was));
+            Change::Told("update")
+        })
     }
 
     /// The user merged `key` (from the Mac panel or a phone): GitHub is
@@ -1517,32 +1524,35 @@ impl Prs {
     /// Its review as it stands now (`crate::reviews`): the chip, the merge
     /// card and the phones follow. Nothing when it is the same.
     pub fn set_review(&self, k: &str, review: Option<crate::reviews::Brief>) {
-        let Some(mut pr) = self.get(k) else { return };
-        if pr.review == review {
-            return;
-        }
-        pr.review = review;
-        self.store(pr, "update", true);
+        self.change(k, |pr| {
+            if pr.review == review {
+                return Change::None;
+            }
+            pr.review = review;
+            Change::Told("update")
+        });
     }
 
     /// Its review score as it stands now (read again at a new head commit).
     pub fn set_score(&self, k: &str, score: Option<crate::prscore::Score>) {
-        let Some(mut pr) = self.get(k) else { return };
-        if pr.score == score {
-            return;
-        }
-        pr.score = score;
-        self.store(pr, "update", true);
+        self.change(k, |pr| {
+            if pr.score == score {
+                return Change::None;
+            }
+            pr.score = score;
+            Change::Told("update")
+        });
     }
 
     /// Its description's summary, made (`crate::describe::summarize`).
     pub fn set_described(&self, k: &str, described: crate::describe::Described) {
-        let Some(mut pr) = self.get(k) else { return };
-        if pr.described.as_ref() == Some(&described) {
-            return;
-        }
-        pr.described = Some(described);
-        self.store(pr, "update", true);
+        self.change(k, |pr| {
+            if pr.described.as_ref() == Some(&described) {
+                return Change::None;
+            }
+            pr.described = Some(described);
+            Change::Told("update")
+        });
     }
 
     /// Its fix as it goes (`crate::fixes`); None: done with.
@@ -1557,49 +1567,41 @@ impl Prs {
     /// Its fix, from `was` to `fix` in one step: false, and nothing changed,
     /// when it isn't `was` any more (somebody else changed it meanwhile).
     pub fn swap_fix(&self, k: &str, was: &Option<crate::fixes::Fix>, fix: Option<crate::fixes::Fix>) -> bool {
-        let pr = {
-            let mut all = self.lock();
-            let Some(pr) = all.get_mut(k).filter(|p| p.fix == *was) else { return false };
+        self.change(k, |pr| {
+            if pr.fix != *was {
+                return Change::None;
+            }
             pr.fix = fix;
-            let pr = pr.clone();
-            self.save(&all);
-            pr
-        };
-        self.version.fetch_add(1, Ordering::SeqCst);
-        if let Some(f) = self.on_change.get() {
-            f("update", &pr);
-        }
-        true
+            Change::Told("update")
+        })
+        .is_some()
     }
 
     /// It had no description, and its session was asked to write one.
     pub fn set_asked_body(&self, k: &str) {
-        let Some(mut pr) = self.get(k) else { return };
-        if pr.asked_body {
-            return;
-        }
-        pr.asked_body = true;
-        self.store(pr, "update", true);
+        self.change(k, |pr| if std::mem::replace(&mut pr.asked_body, true) { Change::None } else { Change::Told("update") });
     }
 
     /// Its YouTrack ticket (`crate::youtrack`); None: forgotten (`tower youtrack remove`).
     pub fn set_ticket(&self, k: &str, ticket: Option<crate::youtrack::Ticket>) {
-        let Some(mut pr) = self.get(k) else { return };
-        if pr.ticket == ticket {
-            return;
-        }
-        pr.ticket = ticket;
-        self.store(pr, "update", true);
+        self.change(k, |pr| {
+            if pr.ticket == ticket {
+                return Change::None;
+            }
+            pr.ticket = ticket;
+            Change::Told("update")
+        });
     }
 
     /// The tower's own merge of it, as it went.
     pub fn set_auto(&self, k: &str, auto: Option<crate::prscore::Auto>) {
-        let Some(mut pr) = self.get(k) else { return };
-        if pr.auto == auto {
-            return;
-        }
-        pr.auto = auto;
-        self.store(pr, "update", true);
+        self.change(k, |pr| {
+            if pr.auto == auto {
+                return Change::None;
+            }
+            pr.auto = auto;
+            Change::Told("update")
+        });
     }
 
     /// Bumped at every change (the event stream's chat diff looks).
@@ -1643,30 +1645,62 @@ impl Prs {
     /// `set_score` and `set_auto` last put them: a look at GitHub that began
     /// before they moved doesn't take them back.
     pub(crate) fn put(&self, pr: Pr, op: &str) {
-        self.store(pr, op, false);
+        self.store(pr, op);
     }
 
-    /// `own`: the tower's own fields (review, score, auto) are `pr`'s.
-    fn store(&self, mut pr: Pr, op: &str, own: bool) {
+    /// Puts `pr` in as it is: one that is new here (or, in a test, as GitHub
+    /// has it by now). What the tower knows of it itself stays.
+    fn store(&self, mut pr: Pr, op: &str) {
         {
             let mut all = self.lock();
             if let Some(old) = all.get(&pr.key()) {
-                if !own {
-                    keep_own(&mut pr, old);
-                }
-                // Only `swap_fix` moves it: a writer of something else may hold a copy from before.
-                pr.fix = old.fix.clone();
+                keep_own(&mut pr, old);
             }
-            if !pr.waiting && pr.agreed_at_head() {
-                eprintln!("[prs] {}: its reviewer agreed at its head: it waits for the user's merge", pr.key());
-            }
-            pr = waits_once_agreed(pr);
-            all.insert(pr.key(), pr.clone());
-            self.save(&all);
+            pr = self.save_one(&mut all, pr);
         }
+        self.tell(op, &pr);
+    }
+
+    /// Changes `k` in one step: `f` gets it as it is now, and nobody else
+    /// writes until it is saved. So of two writers of different fields (or a
+    /// look at GitHub that took a second) none takes the other's away. The PR
+    /// as it is then; None when nothing changed, or it isn't known.
+    /// (`f` runs under the store's lock: it asks the store nothing.)
+    fn change(&self, k: &str, f: impl FnOnce(&mut Pr) -> Change) -> Option<Pr> {
+        self.try_change(k, |pr| Ok(f(pr))).ok().flatten()
+    }
+
+    /// `change`, by an `f` that can refuse: then nothing changed.
+    fn try_change(&self, k: &str, f: impl FnOnce(&mut Pr) -> Result<Change>) -> Result<Option<Pr>> {
+        let (pr, how) = {
+            let mut all = self.lock();
+            let Some(mut pr) = all.get(k).cloned() else { return Ok(None) };
+            let how = f(&mut pr)?;
+            if how == Change::None {
+                return Ok(None);
+            }
+            (self.save_one(&mut all, pr), how)
+        };
+        if let Change::Told(op) = how {
+            self.tell(op, &pr);
+        }
+        Ok(Some(pr))
+    }
+
+    fn save_one(&self, all: &mut BTreeMap<String, Pr>, pr: Pr) -> Pr {
+        if !pr.waiting && pr.agreed_at_head() {
+            eprintln!("[prs] {}: its reviewer agreed at its head: it waits for the user's merge", pr.key());
+        }
+        let pr = waits_once_agreed(pr);
+        all.insert(pr.key(), pr.clone());
+        self.save(all);
+        pr
+    }
+
+    fn tell(&self, op: &str, pr: &Pr) {
         self.version.fetch_add(1, Ordering::SeqCst);
         if let Some(f) = self.on_change.get() {
-            f(op, &pr);
+            f(op, pr);
         }
     }
 
@@ -1697,7 +1731,7 @@ impl Prs {
         for pr in self.list().into_iter().filter(Pr::open) {
             if let Some(o) = opener(&pr, None, sessions).filter(|o| o.address != pr.session) {
                 moved.push(pr.key());
-                self.own(pr, o);
+                self.own(&pr.key(), o);
             }
         }
         moved
@@ -1711,18 +1745,20 @@ impl Prs {
         for pr in self.list().into_iter().filter(|p| p.open() && p.session == from) {
             moved.push(pr.key());
             let o = Claimant { address: to.into(), name: if name.is_empty() { pr.name.clone() } else { name.into() }, space: space.map(String::from), ..Default::default() };
-            self.own(pr, &o);
+            self.own(&pr.key(), &o);
         }
         moved
     }
 
-    fn own(&self, mut pr: Pr, o: &Claimant) {
-        eprintln!("[prs] {}: opened by {} ({}), not {} ({})", pr.key(), o.address, o.name, pr.session, pr.name);
-        (pr.session, pr.name) = (o.address.clone(), o.name.clone());
-        if o.space.is_some() {
-            pr.space = o.space.clone();
-        }
-        self.store(pr, "update", true);
+    fn own(&self, k: &str, o: &Claimant) {
+        self.change(k, |pr| {
+            eprintln!("[prs] {k}: opened by {} ({}), not {} ({})", o.address, o.name, pr.session, pr.name);
+            (pr.session, pr.name) = (o.address.clone(), o.name.clone());
+            if o.space.is_some() {
+                pr.space = o.space.clone();
+            }
+            Change::Told("update")
+        });
     }
 
     fn found_as(&self, found: &[(String, u64)], session: &str, name: &str, space: Option<&str>, waiting: bool, mention: bool) -> Vec<Pr> {
@@ -1737,18 +1773,23 @@ impl Prs {
                     && pr.session != session
                     && let Some(o) = owner.and_then(|f| f(&pr, session, true))
                 {
-                    self.own(pr.clone(), &o);
+                    self.own(&k, &o);
                     pr = self.get(&k).unwrap_or(pr);
                 }
                 if pr.open() {
                     // Its session finished its turn on it: what it didn't report is not run (another's
                     // mention of it isn't that).
-                    let unreported = if waiting && pr.session == session { pr.validation.as_mut().map(|v| v.finished(now)).unwrap_or_default() } else { vec![] };
-                    let ask = waiting && pr.session == session && unvalidated(&pr);
-                    if waiting && (!pr.waiting || !unreported.is_empty()) {
-                        pr.waiting = true;
-                        self.store(pr.clone(), "update", true);
+                    let mut unreported = vec![];
+                    if waiting {
+                        self.change(&k, |p| {
+                            if p.session == session {
+                                unreported = p.validation.as_mut().map(|v| v.finished(now)).unwrap_or_default();
+                            }
+                            if std::mem::replace(&mut p.waiting, true) && unreported.is_empty() { Change::None } else { Change::Told("update") }
+                        });
+                        pr = self.get(&k).unwrap_or(pr);
                     }
+                    let ask = waiting && pr.session == session && unvalidated(&pr);
                     self.told_unreported(&pr, &unreported);
                     if ask {
                         self.ask_validation(&k);
@@ -1826,9 +1867,7 @@ impl Prs {
             // and stopped it seconds later.
             let waits = std::mem::replace(&mut pr.waiting, false);
             self.put(pr.clone(), "open");
-            if waits && let Some(mut now) = self.get(&k).filter(|p| !p.waiting) {
-                now.waiting = true;
-                self.put(now.clone(), "update");
+            if waits && let Some(now) = self.change(&k, waits_now) {
                 pr = now;
             }
             self.told_unreported(&pr, &unreported);
@@ -1858,7 +1897,7 @@ impl Prs {
             Some(pr) if pr.session == session && (space.is_none() || pr.space.as_deref() == space) => "already",
             Some(pr) => {
                 let o = Claimant { address: session.into(), name: if name.is_empty() { pr.name.clone() } else { name.into() }, space: space.map(String::from).or(pr.space.clone()), ..Default::default() };
-                self.own(pr, &o);
+                self.own(&pr.key(), &o);
                 "moved"
             }
             None if !self.found(&[(repo.to_string(), n)], session, name, space, false).is_empty() => "tracked",
@@ -1872,15 +1911,12 @@ impl Prs {
                 let mut pr = Pr { repo: repo.into(), number: n, session: session.into(), name: name.into(), space: space.map(String::from), found_ms: now, checked_ms: now, ..Default::default() };
                 apply_gh(&mut pr, &v);
                 (pr.closed_ms, pr.merged_by, pr.settled) = (pr.merged_ms.or(Some(now)), Some("github".into()), true);
-                self.store(pr, "update", true);
+                self.store(pr, "update");
                 "recorded"
             }
         };
-        let mut pr = self.get(&k).context("it went from the store")?;
-        if pr.open() && !pr.waiting {
-            pr.waiting = true;
-            self.store(pr.clone(), "update", true);
-        }
+        self.change(&k, |p| if p.open() { waits_now(p) } else { Change::None });
+        let pr = self.get(&k).context("it went from the store")?;
         eprintln!("[prs] {k}: {how} by hand, as {} ({})'s in {}", pr.session, pr.name, pr.space.as_deref().unwrap_or("no space"));
         Ok((pr, how))
     }
@@ -1914,27 +1950,29 @@ impl Prs {
         eprintln!("[prs] {k}: no validation reported by its session: asking it once");
         let told = self.on_unreported.get().is_some_and(|f| f(&pr, &[]));
         // (Its session may have reported meanwhile.)
-        let Some(mut pr) = self.get(k) else { return told };
-        pr.asked_validation = true;
-        // Nobody to answer (its session is gone): nothing to wait for, the user's at once.
-        pr.validation_wait_ms = if told && no_checks(&pr) { crate::history::now_ms() } else { 0 };
-        self.store(pr, "update", true);
+        self.change(k, |pr| {
+            pr.asked_validation = true;
+            // Nobody to answer (its session is gone): nothing to wait for, the user's at once.
+            pr.validation_wait_ms = if told && no_checks(pr) { crate::history::now_ms() } else { 0 };
+            Change::Told("update")
+        });
         told
     }
 
     /// Its session answered, or didn't in time: its answer isn't waited for
     /// any more, and what is the user's by now gets its merge card.
     pub fn validation_waited(&self, k: &str, now: u64) {
-        let Some(mut pr) = self.get(k).filter(|p| p.validation_wait_ms > 0) else { return };
-        let late = now.saturating_sub(pr.validation_wait_ms) >= VALIDATION_WAIT_MS;
-        if !late && no_checks(&pr) {
-            return;
-        }
-        if no_checks(&pr) {
-            eprintln!("[prs] {k}: its session didn't say how it validated it in {} minutes: the user's", VALIDATION_WAIT_MS / 60_000);
-        }
-        pr.validation_wait_ms = 0;
-        self.store(pr, "update", true);
+        self.change(k, |pr| {
+            let late = now.saturating_sub(pr.validation_wait_ms) >= VALIDATION_WAIT_MS;
+            if pr.validation_wait_ms == 0 || !late && no_checks(pr) {
+                return Change::None;
+            }
+            if no_checks(pr) {
+                eprintln!("[prs] {k}: its session didn't say how it validated it in {} minutes: the user's", VALIDATION_WAIT_MS / 60_000);
+            }
+            pr.validation_wait_ms = 0;
+            Change::Told("update")
+        });
     }
 
     fn told_unreported(&self, pr: &Pr, unreported: &[crate::prscore::Check]) {
@@ -1984,41 +2022,37 @@ impl Prs {
     /// elsewhere, or closed), for the daemon to tell the session (`waiting`
     /// as it was before it closed).
     pub fn poll(&self, k: &str) -> Option<Pr> {
-        let mut pr = self.get(k)?;
-        let before = pr.clone();
-        let now = crate::history::now_ms();
-        pr.checked_ms = now;
-        match fetch(&self.gh, &pr.repo, pr.number) {
-            Ok(v) => {
-                apply_gh(&mut pr, &v);
-                pr.error = None;
+        let known = self.get(k)?;
+        let got = fetch(&self.gh, &known.repo, known.number);
+        // (That took a second: onto the PR as it is by now, whatever was written meanwhile.)
+        let (mut before, mut closed_now) = (known, false);
+        let pr = self.change(k, |pr| {
+            let now = crate::history::now_ms();
+            before = pr.clone();
+            pr.checked_ms = now;
+            match &got {
+                Ok(v) => {
+                    apply_gh(pr, v);
+                    pr.error = None;
+                }
+                Err(e) => pr.error = Some(format!("{e:#}")),
             }
-            Err(e) => pr.error = Some(format!("{e:#}")),
-        }
-        let closed_now = before.open() && !pr.open() && pr.error.is_none();
-        if closed_now {
-            pr.closed_ms = Some(now);
-            pr.waiting = false;
-            if pr.state == "merged" && pr.merged_by.is_none() {
-                pr.merged_by = Some("github".into());
+            closed_now = before.open() && !pr.open() && pr.error.is_none();
+            if closed_now {
+                pr.closed_ms = Some(now);
+                pr.waiting = false;
+                if pr.state == "merged" && pr.merged_by.is_none() {
+                    pr.merged_by = Some("github".into());
+                }
+                return Change::Told("closed");
             }
-        } else if !before.open() {
-            // The look once more after it closed.
-            pr.settled = true;
-        }
-        let changed = strip(&pr) != strip(&before);
-        let op = if closed_now { "closed" } else { "update" };
-        if changed || closed_now {
-            self.put(pr.clone(), op);
-        } else {
+            if !before.open() {
+                // The look once more after it closed.
+                pr.settled = true;
+            }
             // Only when it was looked at changed: saved, nobody told.
-            let mut all = self.lock();
-            if let Some(old) = all.get(&pr.key()) {
-                keep_own(&mut pr, old);
-            }
-            all.insert(pr.key(), pr.clone());
-            self.save(&all);
-        }
+            if strip(pr) != strip(&before) { Change::Told("update") } else { Change::Quiet }
+        })?;
         // Merged on GitHub while its session waited on it: told as a merge.
         if closed_now
             && pr.state == "merged"
@@ -2035,33 +2069,37 @@ impl Prs {
     /// it says merged, the chip moves and the PR is returned (once: a
     /// second report of the same merge returns None).
     pub fn merged(&self, k: &str, by: &str) -> Option<Pr> {
-        let mut pr = self.get(k)?;
-        if !pr.open() {
-            return None;
-        }
-        let v = fetch(&self.gh, &pr.repo, pr.number).ok()?;
-        apply_gh(&mut pr, &v);
-        if pr.state != "merged" {
-            return None;
-        }
-        let now = crate::history::now_ms();
-        pr.checked_ms = now;
-        pr.closed_ms = Some(now);
-        pr.waiting = false;
-        pr.merged_by = Some(by.into());
-        self.put(pr.clone(), "closed");
-        Some(pr)
+        let known = self.get(k).filter(Pr::open)?;
+        let v = fetch(&self.gh, &known.repo, known.number).ok()?;
+        self.change(k, |pr| {
+            if !pr.open() {
+                return Change::None;
+            }
+            apply_gh(pr, &v);
+            if pr.state != "merged" {
+                return Change::None;
+            }
+            let now = crate::history::now_ms();
+            pr.checked_ms = now;
+            pr.closed_ms = Some(now);
+            pr.waiting = false;
+            pr.merged_by = Some(by.into());
+            Change::Told("closed")
+        })
     }
 
     /// A phone's confirmation: the PR as GitHub has it now, the gate, and a
     /// token for `device` to merge it with, good for two minutes and for
     /// this head commit only.
     pub fn confirm(&self, k: &str, device: &str) -> Result<(String, Pr, Gate, String)> {
-        let mut pr = self.get(k).context("no such PR")?;
-        let v = fetch(&self.gh, &pr.repo, pr.number)?;
-        apply_gh(&mut pr, &v);
-        pr.checked_ms = crate::history::now_ms();
-        self.put(pr.clone(), "update");
+        let known = self.get(k).context("no such PR")?;
+        let v = fetch(&self.gh, &known.repo, known.number)?;
+        let look = |pr: &mut Pr| {
+            apply_gh(pr, &v);
+            pr.checked_ms = crate::history::now_ms();
+            Change::Told("update")
+        };
+        let pr = self.change(k, look).context("no such PR")?;
         let g = gate(&pr);
         let token = token();
         let until = crate::history::now_ms() + 2 * MIN;
@@ -2110,6 +2148,22 @@ fn planned_onto(pr: &mut Pr, planned: Option<String>, validation: Option<crate::
 fn waits_once_agreed(mut pr: Pr) -> Pr {
     pr.waiting |= pr.agreed_at_head();
     pr
+}
+
+/// What became of a PR in `Prs::change`.
+#[derive(Debug, PartialEq)]
+enum Change {
+    /// As it was: nothing saved.
+    None,
+    /// Saved, nobody told (only when it was looked at changed).
+    Quiet,
+    /// Saved, and who follows the PRs is told: `update`, `closed`.
+    Told(&'static str),
+}
+
+/// It waits for the user from now on.
+fn waits_now(pr: &mut Pr) -> Change {
+    if std::mem::replace(&mut pr.waiting, true) { Change::None } else { Change::Told("update") }
 }
 
 /// The tower's own fields of `old` onto `pr` (a look at GitHub knows none of them).
