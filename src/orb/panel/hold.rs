@@ -50,6 +50,13 @@ fn since(ms: u64) -> String {
     }
 }
 
+/// The line on a card asked again: how the last time ended, and when. One that says how long ago
+/// ("Asked again, 3 minutes after you answered: Yes") has its time already.
+fn again_line(why: &str, when: &str) -> String {
+    let why = why.trim().trim_end_matches('.');
+    if why.starts_with("Asked again,") { why.to_string() } else { format!("{why} at {when}") }
+}
+
 impl Panel {
     /// The open decisions on hold, newest hold first (none while the tower is off).
     pub(super) fn held_decisions(&self, cx: &App) -> Vec<Decision> {
@@ -207,7 +214,7 @@ impl Panel {
         }
         // The same card asked again: how it ended the time before ("Asked again: you answered “go ahead”").
         let a = d.again.as_ref().filter(|a| !a.why.trim().is_empty())?;
-        Some(line(format!("{} at {}", a.why.trim().trim_end_matches('.'), super::talk::when(a.at_ms))))
+        Some(line(again_line(&a.why, &super::talk::when(a.at_ms))))
     }
 
     /// The "On hold" section's cards: what each is, the user's words, what
@@ -258,5 +265,16 @@ impl Panel {
         }
         let label = format!("On hold · {} · not counted", held.len());
         Some(v_flex().w_full().gap(px(10.0)).pt(px(8.0)).child(super::home::bay_label(&label)).children(self.held_items(held, cx)).into_any_element())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::again_line;
+
+    #[test]
+    fn a_card_asked_again_says_when_once() {
+        assert_eq!(again_line("Asked again, 3 minutes after you answered: Yes", "12:36 PM"), "Asked again, 3 minutes after you answered: Yes");
+        assert_eq!(again_line("Asked again: it ended: merged elsewhere.", "12:36 PM"), "Asked again: it ended: merged elsewhere at 12:36 PM");
     }
 }
