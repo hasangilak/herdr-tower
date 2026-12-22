@@ -28,8 +28,9 @@ use crate::decisions::{Decision, Kind, TITLE_CHARS};
 
 /// A text this short is its own summary.
 pub const SHORT: usize = 280;
-/// A question's short line is never longer (the headline of a card, a notification).
-const ASK: usize = 110;
+/// How long a question's short line is asked to be. One up to `TITLE_CHARS`
+/// is taken (the model counts roughly), a longer one isn't.
+const ASK: usize = 90;
 
 /// A card's words in short, and of which text.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -74,7 +75,7 @@ pub fn needed(d: &Decision) -> bool {
         return !d.reading && of(d).is_none();
     }
     let long = d.title.trim().chars().count() > TITLE_CHARS || plain(d.read()).chars().count() > SHORT;
-    prose(d) && long && of(d).is_none()
+    prose(d) && (long || crate::codes::first(&d.title).is_some()) && of(d).is_none()
 }
 
 /// What the card says under its question, whole: the summary, else whole
@@ -94,12 +95,12 @@ pub fn summary(d: &Decision) -> String {
 }
 
 /// The question as the card's headline: the short line made of it, when its
-/// own words are too long for one; a command's always (what it will do).
+/// own words are too long for one, or carry a code the line does without
+/// (`crate::codes`); a command's always (what it will do).
 pub fn ask(d: &Decision) -> Option<String> {
-    if d.run.is_none() && d.title.trim().chars().count() <= TITLE_CHARS {
-        return None;
-    }
-    of(d).map(|g| g.ask.trim()).filter(|a| !a.is_empty() && a.chars().count() <= TITLE_CHARS).map(String::from)
+    let line = of(d).map(|g| g.ask.trim()).filter(|a| !a.is_empty() && a.chars().count() <= TITLE_CHARS)?;
+    let long = d.run.is_some() || d.title.trim().chars().count() > TITLE_CHARS;
+    (long || crate::codes::first(&d.title).is_some() && crate::codes::first(line).is_none()).then(|| line.to_string())
 }
 
 /// The text to read whole, on request: empty when the card shows all of it
@@ -265,11 +266,14 @@ fn prompt(d: &Decision) -> String {
         "A coding agent's session asks the person it works for to decide something. They see a card, and read it at a glance; they are not \
          reading the code. Write the card's words, plain and short, in the language of the question:\n\
          - \"ask\": the question in one line, {ASK} characters at most, ending with a question mark. It names exactly what they would \
-         approve or choose, nothing wider.\n\
+         approve or choose, nothing wider. When it asks several things that don't all fit, it says what they are about \
+         (\"Two choices for the checkout: the gift note, and who gets the price fix?\").\n\
          - \"summary\": one or two short sentences, 40 words at most: what it is about, and what happens if they say yes. Say it when it \
          touches production, data, money, secrets or somebody else's work, when it can't be undone, or when something isn't checked yet. \
          Don't repeat the question, don't recommend an answer.\n\
-         No markdown, no lists, no file paths or commit ids. Use only the facts given; never make one up.\n\n\
+         No markdown, no lists, no file paths or commit ids. They don't know the letters and numbers the session gives its own points \
+         and steps (\"(b)\", \"S2-04\", \"f412\"): say in words what each stands for, and leave the code out. PR numbers and ticket ids \
+         may stay. Use only the facts given; never make one up.\n\n\
          <question>{}</question>\n<message>{}</message>\n\n\
          Answer with JSON only, no other words: {{\"ask\": \"…\", \"summary\": \"…\"}}",
         d.title.trim(),
@@ -419,6 +423,25 @@ mod tests {
         assert!(p.contains("<question>Open it?</question>") && p.contains("leave the merge to you.</message>"));
     }
 
+    /// "Wait for the f412 fix and then run it once?" was a card's headline:
+    /// short enough to stand by itself, and it said nothing.
+    #[test]
+    fn a_short_title_with_a_code_gets_a_headline_in_words() {
+        let mut d = ask_card("S2-04 for everyone (b), or members only (d)?", "Either works.");
+        assert!(needed(&d), "short, but nobody knows what S2-04 is");
+        d.gist = Some(Gist { ask: "Offer the gift note to everyone, or to members only?".into(), summary: "The checkout's gift note.".into(), of: hash(&d) });
+        assert_eq!(ask(&d).as_deref(), Some("Offer the gift note to everyone, or to members only?"));
+        assert!(!needed(&d));
+        let v = d.view(false);
+        assert_eq!((v["title"].as_str(), v["title_full"].as_str()), (Some("Offer the gift note to everyone, or to members only?"), Some("S2-04 for everyone (b), or members only (d)?")));
+        assert!(v["detail"].as_str().unwrap().starts_with("S2-04 for everyone"), "its own words are still there: {v}");
+        // A line that has the code as well is no better than the title.
+        d.gist = Some(Gist { ask: "S2-04: everyone or members only?".into(), summary: "The checkout's gift note.".into(), of: hash(&d) });
+        assert_eq!(ask(&d), None);
+        // Short and plain: its own words, and no model call.
+        assert!(!needed(&ask_card("Offer the gift note to everyone?", "Either works.")));
+    }
+
     #[test]
     fn a_long_messages_end_starts_at_a_line_or_a_sentence() {
         let t = format!("{}\nThe last part. It asks?", "First words of it. ".repeat(50));
@@ -444,5 +467,17 @@ mod live {
         let g = make(&d).unwrap();
         eprintln!("{} ms\nask ({}): {}\nsummary ({}): {}", started.elapsed().as_millis(), g.ask.chars().count(), g.ask, g.summary.chars().count(), g.summary);
         assert!(!g.summary.is_empty() && g.ask.ends_with('?'));
+    }
+
+    /// One real call on words full of a session's own codes.
+    #[test]
+    #[ignore]
+    fn live_gist_without_codes() {
+        let mut d = Decision { kind: Kind::Question, key: "ask:x".into(), title: "S2-04 as (b) or (d); f412 first, or with S2-05?".into(), ..Default::default() };
+        let message = "S2-03 is merged. Two things are open before I go on:\n\n- **S2-04, the gift note at checkout:** (b) offers it to everyone; (d) only to signed-in members.\n- **f412:** prices over 1,000 lose their last digit in the order mail. I can fix it first, or together with S2-05, the new order mail.\n\nS2-04 as (b) or (d)? And f412 first, or with S2-05?";
+        d.set_detail(message, true);
+        let g = make(&d).unwrap();
+        eprintln!("ask: {}\nsummary: {}", g.ask, g.summary);
+        assert_eq!((crate::codes::first(&g.ask), crate::codes::first(&g.summary)), (None, None));
     }
 }

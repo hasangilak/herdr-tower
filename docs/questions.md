@@ -201,7 +201,16 @@ tower recommend <id> --json '[{"tab":0,"options":[{"label":"SQLite","why":"one f
 
 three per tab, each a valid choice (checked: an option index, `{"options":[…]}`
 for multi, or `{"other":"text"}`). The set shows at once with
-`recommendations: null`; they land with an `update` when ready. The brain's
+`recommendations: null`; they land with an `update` when ready.
+
+The user reads the card, not the session's message. A question or label with
+one of the session's own codes in it ("(d) and (c)", "S2-04", "f412":
+`src/codes.rs`) goes back to the brain once, with why, and it writes it again
+in words. What it writes the second time stands, and what the tower answers
+itself isn't held up. A session's own title with a
+code gets a headline in words (`crate::gist`); `title_full` keeps the title.
+
+The brain's
 turn for a `[question]` is never spoken and never kept in the chat (its
 prompt rule says to stay quiet, and the voice drops what it writes then).
 

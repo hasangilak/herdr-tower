@@ -318,9 +318,10 @@ pub fn decide(risk: Risk, confidence: f64, t: &Thresholds) -> (bool, String) {
     match risk {
         Risk::High => (false, "high risk: always yours".into()),
         Risk::Low if confidence >= t.low => (true, format!("low risk, confidence {confidence:.2} (answered from {:.2})", t.low)),
-        Risk::Low => (false, format!("low risk, but confidence {confidence:.2} is under {:.2}", t.low)),
+        // On the user's card: in words (the numbers are in its scores).
+        Risk::Low => (false, "low risk, but the tower isn't sure enough to answer it for you".into()),
         Risk::Medium if confidence >= t.medium => (true, format!("medium risk, confidence {confidence:.2} (answered from {:.2})", t.medium)),
-        Risk::Medium => (false, format!("medium risk, confidence {confidence:.2} is under {:.2}", t.medium)),
+        Risk::Medium => (false, "medium risk, and the tower isn't sure enough to answer it for you".into()),
     }
 }
 
@@ -367,6 +368,10 @@ mod tests {
         let t = Thresholds::default();
         assert!(!decide(Risk::High, 1.0, &t).0);
         assert!(decide(Risk::Low, 0.6, &t).0 && !decide(Risk::Low, 0.59, &t).0);
+        for risk in [Risk::Low, Risk::Medium, Risk::High] {
+            let why = decide(risk, 0.1, &t).1;
+            assert!(!why.contains(|c: char| c.is_ascii_digit()), "words, on the user's card: {why}");
+        }
         assert!(decide(Risk::Medium, 0.85, &t).0 && !decide(Risk::Medium, 0.8, &t).0);
         let careful = Thresholds::preset("careful").unwrap();
         assert!(!decide(Risk::Low, 0.7, &careful).0);

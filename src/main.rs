@@ -27,6 +27,7 @@ mod scoring;
 mod chat;
 mod choices;
 mod claude_code;
+mod codes;
 mod command;
 mod config;
 mod covered;

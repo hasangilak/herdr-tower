@@ -2041,6 +2041,15 @@ impl Asks {
         } else {
             (None, questions::parse_recs(v, &set)?)
         };
+        // The user's card, in words: a bare code goes back once (one it answers itself is no card).
+        if decision != Some("auto") {
+            let asked = tabs.iter().flatten().map(|t| t.question.as_str());
+            let words: Vec<&str> = asked.chain(recs.iter().flat_map(|r| &r.options).map(|o| o.label.as_str())).collect();
+            if let Some(why) = crate::codes::send_back(id, &words, crate::history::now_ms()) {
+                eprintln!("[questions] {id}: its words go back to the brain once: a code in them");
+                bail!("{why}");
+            }
+        }
         // A turn's question as the brain put it: a dev deploy or its label is the tower's own yes
         // (unless the brain's own first pick is to wait), and one it holds back says why on the card.
         let deploy = {
@@ -4268,6 +4277,32 @@ mod tests {
         let fourth = a.list().into_iter().find(|s| s.session == "tw-d4").unwrap();
         a.dismiss(&fourth.id).unwrap();
         assert_eq!(d.list(None, true)["closed"][0]["state"], "dismissed");
+    }
+
+    /// "(d) and (c)" was what the user could pick. The brain writes it again
+    /// in words; what it writes the second time stands; and what the tower
+    /// answers itself is no card, so it isn't held up.
+    #[test]
+    fn a_card_worded_in_codes_goes_back_to_the_brain_once() {
+        let recs = |label: &str| json!([{"tab": 0, "options": [{"label": label, "why": "the tests pass", "choice": 0}]}]);
+        let (a, _, _) = deciding(|| crate::tell::Level::Decisions);
+        let asked = |n: u64| {
+            let mut p = perm("approve Bash: git push origin main");
+            (p.id, p.session) = (format!("q{n:012x}"), format!("tw-code{n}"));
+            a.upsert(p.clone());
+            p.id
+        };
+        let id = asked(0xc0de1);
+        let why = a.recommend(&id, &recs("(d) and (c)"), Some("escalate"), "the user decides", false).unwrap_err().to_string();
+        assert!(why.contains("sees only the card") && why.contains("(d)"), "{why}");
+        assert_eq!(a.get(&id).unwrap().state.decision, Decision::Deciding, "still open for it");
+        let s = a.recommend(&id, &recs("Gift note for everyone, prices first"), Some("escalate"), "the user decides", false).unwrap();
+        assert_eq!(s.recommendations.unwrap()[0].options[0].label, "Gift note for everyone, prices first");
+        let id = asked(0xc0de2);
+        assert!(a.recommend(&id, &recs("(d)"), None, "", false).is_err());
+        assert_eq!(a.recommend(&id, &recs("(d)"), None, "", false).unwrap().recommendations.unwrap()[0].options[0].label, "(d)", "never stuck on its wording");
+        let id = asked(0xc0de3);
+        assert!(a.recommend(&id, &recs("(d)"), Some("auto"), "routine", false).is_ok());
     }
 
     /// The same permission asked in two sessions: one decision with the

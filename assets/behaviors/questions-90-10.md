@@ -15,7 +15,7 @@ When a session asks something, the tower reads it into a question set and shows 
 
 Both end with `policy=<normal|keep-moving|ask-everything>`, and before it, when there are any, `asks_names=[…]`: what you called earlier questions (see `--asks`).
 
-For each, recommend three answers per question, concrete and grounded in what the session is doing (read its screen with `hc read <session> --lines 80` if you need more), the best one first: it is the default pick. Then decide, and score it, in the same command (always pass `--risk` and `--confidence`, each with its why):
+For each, recommend three answers per question, concrete and grounded in what the session is doing (read its screen with `hc read <session> --lines 80` if you need more), the best one first: it is the default pick. The user sees the card, not the session's message: write each question and each label in words that say what it is or does ("Gift note for everyone, prices first"), never with the session's own letters and codes ("(d) and (c)", "S2-04"); those go in the reply, for the session. Then decide, and score it, in the same command (always pass `--risk` and `--confidence`, each with its why):
 
 ```
 tower recommend <id> --decision auto --reason "routine: picks the project's existing test runner" --risk low --risk-why "a test runner choice inside the repo" --confidence 0.9 --confidence-why "Vitest is already in the repo" --asks "which test runner" --json '[{"tab":0,"options":[{"label":"Vitest","why":"already in the repo","choice":0}, {…}, {…}]}]'
