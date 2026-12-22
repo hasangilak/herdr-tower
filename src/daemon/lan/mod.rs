@@ -2626,6 +2626,25 @@ mod tests {
     }
 
     /// One HTTPS call: (status, JSON body), or Err when TLS refused.
+    /// Whether the one at the other end of `tcp` has the certificate `pin` (its handshake goes through).
+    fn speaks_as(mut tcp: TcpStream, pin: &str) -> bool {
+        let made = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(Pin(pin.to_string())))
+            .with_no_client_auth();
+        let name = rustls::pki_types::ServerName::try_from("herder-tower").unwrap().to_owned();
+        let mut conn = rustls::ClientConnection::new(Arc::new(made), name).unwrap();
+        let _ = tcp.set_read_timeout(Some(Duration::from_secs(2)));
+        while conn.is_handshaking() {
+            if conn.complete_io(&mut tcp).is_err() {
+                return false;
+            }
+        }
+        true
+    }
+
     pub(super) fn call(addr: SocketAddr, pin: &str, method: &str, path: &str, token: Option<&str>, body: &str) -> Result<(u16, Value)> {
         use std::io::Read;
         let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
@@ -3600,6 +3619,9 @@ mod tests {
         let fp = lan.info()["fingerprint"].as_str().unwrap().to_string();
         let tail = SocketAddr::from(([127, 0, 0, 1], addr.port()));
         let tailnet = json!({"kind": "tailscale", "host": "127.0.0.1", "port": addr.port(), "dns_name": "mac.tail1234.ts.net"});
+        // Whether this tower answers there. Another test running now may be given the same port
+        // (the LAN here is ::1, so 127.0.0.1's is free once let go): that it connects says nothing.
+        let ours = |at: SocketAddr| TcpStream::connect_timeout(&at, Duration::from_millis(300)).is_ok_and(|s| speaks_as(s, &fp));
         // Off and on again, as the user does: each time it's listened on, never "Address already in use".
         for round in 0..3 {
             *now.lock().unwrap() = ts(true, "127.0.0.1");
@@ -3614,7 +3636,7 @@ mod tests {
             let info = lan.info();
             let seen = (info["tailscale"]["listening"].as_bool(), &info["tailscale"]["error"]);
             assert_eq!(seen, (Some(false), &Value::Null), "round {round}");
-            assert!(TcpStream::connect_timeout(&tail, Duration::from_millis(300)).is_err(), "round {round}: the old socket is closed");
+            assert!(!ours(tail), "round {round}: the old socket is closed");
             assert_eq!(call(addr, &fp, "GET", "/v1/hello", None, "").unwrap().0, 401, "round {round}: the LAN goes on");
         }
         // Its address changes while it runs: the old socket goes, the new address is tried.
@@ -3626,15 +3648,15 @@ mod tests {
         let info = lan.info();
         assert_eq!(info["tailscale"]["listening"], false);
         assert!(info["tailscale"]["error"].as_str().is_some_and(|e| e.contains("100.100.100.100")), "{info}");
-        assert!(TcpStream::connect_timeout(&tail, Duration::from_millis(300)).is_err(), "the old address is let go");
+        assert!(!ours(tail), "the old address is let go");
         // And back to the first: listened on again.
         *now.lock().unwrap() = ts(true, "127.0.0.1");
         lan.recheck_tailscale(&stop);
         let info = lan.info();
         assert_eq!((info["tailscale"]["listening"].as_bool(), &info["tailscale"]["error"]), (Some(true), &Value::Null), "{info}");
         lan.stop();
-        assert!(TcpStream::connect_timeout(&tail, Duration::from_millis(300)).is_err(), "stopping closes every socket");
-        assert!(TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_err(), "stopping closes every socket");
+        assert!(!ours(tail), "stopping closes every socket");
+        assert!(!ours(addr), "stopping closes every socket");
         LOOPBACK_TAILNET.with(|c| c.set(false));
         let _ = std::fs::remove_dir_all(&dir);
     }
