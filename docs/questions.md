@@ -169,8 +169,11 @@ your yes"). Where only such a part speaks against a request
 (`questions::may_wait`), the turn is never dropped: the brain reads it, as a
 question at the end of a turn (`[question-text]`, with the sentence as
 `may_wait`). It says `--none`, which is written in the record, or what is
-asked, and that is the user's: never answered by the tower. With no word from
-it in time it is the user's card as it is.
+asked, and that is the user's: never answered by the tower. From then on it is
+a wait like any other: held while its PR's review runs, and no second card
+beside the merge card when it asks for that merge. With no word from the brain
+in time it is the user's card as it is ("maybe, no recommendation came in
+time").
 
 It needs the user as a blocked session does:
 

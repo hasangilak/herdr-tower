@@ -2026,8 +2026,15 @@ pub fn text_set(session: &str, name: &str, message: &str, context: &str) -> Ques
 /// brain has read whether it does.
 pub const MAY_WAIT: &str = "it may be waiting for you";
 
-/// Why such a turn is the user's, once the brain has read a request in it.
-pub const DOES_WAIT: &str = "it waits for you, as the tower reads it";
+/// Why such a turn is the user's, once the brain has read a request in it: a
+/// wait like any other from then on (`is_wait`).
+pub const DOES_WAIT: &str = "it waits for you to do this: as the tower reads it";
+
+/// What a wait asks, for `decisions::merge_ask`: the brain puts a request as a
+/// question ("Merge PR #12 into dev?"), which says the same without its mark.
+pub fn request_of(reason: &str, asked: &str) -> String {
+    if reason == DOES_WAIT { asked.replace(['?', '？', '؟'], "") } else { asked.to_string() }
+}
 
 /// A set for a turn that may wait for the user (`may_wait`: `request`). The
 /// brain says whether it does; what it asks is the user's to answer.

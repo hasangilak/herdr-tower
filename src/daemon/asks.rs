@@ -2096,6 +2096,10 @@ impl Asks {
             s.reason = why;
             s.clone()
         };
+        // It waits for the merge of a PR that has its card: asked there, once, and nothing said of this one.
+        if theirs && self.fold_waits_into_merges().iter().any(|f| f == id) {
+            return Ok(set);
+        }
         self.publish();
         self.event("update", Some(&set), id);
         if set.state.decision == Decision::Auto && [crate::deploys::DEPLOY_YES, crate::deploys::LABEL_YES].contains(&set.reason.as_str()) {
@@ -2297,7 +2301,8 @@ impl Asks {
                 eprintln!("[questions] {id} isn't escalated ({why}): {e}");
                 return;
             }
-            s.reason = why.to_string();
+            // (Nobody could tell whether it waits for them: a wait all the same, which says so.)
+            s.reason = if questions::in_doubt(s) { format!("{}: maybe, {why}", questions::WAITS) } else { why.to_string() };
             s.clone()
         };
         eprintln!("[questions] {id} goes to the user: {why}");
@@ -2924,7 +2929,7 @@ pub fn merge_wait(set: &QuestionSet, repo: &str, number: u64) -> bool {
     }
     let request = format!("{} {}", set.title, set.tabs.iter().map(|t| t.question.as_str()).collect::<Vec<_>>().join(" "));
     let message = if set.message.is_empty() { &set.detail } else { &set.message };
-    crate::decisions::merge_ask(&request, message, repo, number)
+    crate::decisions::merge_ask(&questions::request_of(&set.reason, &request), message, repo, number)
 }
 
 pub fn names_pr(text: &str, repo: &str, number: u64) -> bool {
@@ -4813,6 +4818,55 @@ mod tests {
         assert!(a.get(&q.id).is_none());
         assert_eq!(open_decisions(&a), 2, "it asks nothing: no card");
         assert!(lines(&record, 1).iter().any(|e| e.status.as_deref() == Some("nothing-asked") && e.session.as_deref() == Some("tw-u9")));
+    }
+
+    /// A doubtful turn that ends on an open PR: its merge has a card, so what
+    /// the brain reads as that merge is no second one, and nothing is said of
+    /// it. Anything else it finds is a card beside it. While the PR's review
+    /// runs, the wait is held like any other.
+    #[test]
+    fn a_turn_that_may_wait_for_a_merge_makes_no_second_card() {
+        let pr = |status: Option<&str>| crate::prs::Pr {
+            repo: "acme/shop".into(),
+            number: 12,
+            base: "main".into(),
+            state: "open".into(),
+            mergeable: "mergeable".into(),
+            session: "tw-x1".into(),
+            space: Some("Shop".into()),
+            waiting: true,
+            found_ms: 1_000,
+            review: status.map(|s| crate::reviews::Brief { status: s.into(), ..Default::default() }),
+            ..Default::default()
+        };
+        let read = |a: &Asks, words: &str| {
+            let mut q = questions::turn_question("tw-x1", "web", "PR #12 has the price list: https://github.com/acme/shop/pull/12\n\nYou don't need to read all of it, just approve it.", "").unwrap();
+            q.at_ms = crate::history::now_ms();
+            q.space = Some("Shop".into());
+            let q = a.asked_after(q, false);
+            let v = json!([{ "question": words, "options": [{ "label": "Yes", "why": "it is ready", "choice": { "other": "Yes." } }] }]);
+            a.recommend(&q.id, &v, Some("escalate"), "", false).unwrap();
+            q.id
+        };
+        for words in ["Merge PR #12 into main?", "Please merge #12."] {
+            let (a, d, user) = deciding(|| crate::tell::Level::Decisions);
+            d.sync_prs(&[pr(None)]);
+            assert_eq!(open_decisions(&a), 1, "its merge card");
+            let id = read(&a, words);
+            assert_eq!((open_decisions(&a), a.get(&id).is_none(), user.lock().unwrap().len()), (1, true, 0), "{words}: {:?}", a.shared.get().decisions);
+            assert_eq!(a.shared.get().decisions[0]["kind"], "merge");
+        }
+        for words in ["Approve the price list?", "Merge PR #12 and delete the old price list?", "Merge PR #14 into main?"] {
+            let (a, d, user) = deciding(|| crate::tell::Level::Decisions);
+            d.sync_prs(&[pr(None)]);
+            let id = read(&a, words);
+            assert_eq!((open_decisions(&a), user.lock().unwrap().len()), (2, 1), "{words}");
+            assert_eq!(a.get(&id).map(|s| s.state.decision), Some(Decision::Escalated), "{words}");
+        }
+        let (a, d, user) = deciding(|| crate::tell::Level::Decisions);
+        d.sync_prs(&[pr(Some("reviewing"))]);
+        read(&a, "Merge PR #12 into main?");
+        assert_eq!((d.list(None, false)["count"].as_u64(), user.lock().unwrap().len()), (Some(0), 0), "its review runs: held, and unsaid");
     }
 
     /// A question at the end of a turn that waited on the brain when the
