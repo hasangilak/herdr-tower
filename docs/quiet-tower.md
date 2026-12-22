@@ -521,7 +521,13 @@ set (one question, no recommendations, the user's) now comes with them
   the label, and the card never showed that: a condition or a "don't" in
   it went out unread.) A tower's own answers may say more in the reply,
   how the work is done, but decide nothing the label doesn't
-  say (`assets/tower-core.md`);
+  say (`assets/tower-core.md`). For every answer whose text isn't its
+  label, word for word, from `tower recommend` or `tower raise`, the
+  card's Details say `The answer "Blue" sends: …`, the whole text
+  (`Decision::full_view`, the `full` both apps show there). It is made when the card is shown and is
+  no part of what the card is about: raises are compared, and PRs found in
+  them, without it. On a card for the whole account a button sends its
+  label only, and the tower's own cards send nothing: no such line there;
 - "Go ahead" ("Go ahead with what you proposed.") and "Not yet" ("Not
   yet: hold off and wait for me."), when the call fails, brings fewer than
   two, or takes longer than fifteen seconds (`OWN_MS`).

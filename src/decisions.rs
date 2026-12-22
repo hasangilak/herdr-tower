@@ -514,6 +514,9 @@ pub struct Decision {
     /// them, `merge`, the category `tower raise` gave, how a task failed.
     pub why: String,
     pub options: Vec<Opt>,
+    /// What a question's answers send beyond their labels (`Asked::sends`); a raise's are read off its options (`full_view`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sends: Vec<String>,
     /// A question's risk and confidence, and what they decided (`crate::scoring`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scores: Option<crate::scoring::Scores>,
@@ -659,6 +662,27 @@ impl Decision {
         (self.detail, self.full) = (detail_cut(text, end), full_cut(text, end));
     }
 
+    /// The words the raised choice `o` sends in place of a sentence made from
+    /// its label (`act`). None: that sentence. (The tower's own cards keep a
+    /// code there and send nothing. What a button of an account-wide card
+    /// would send was written for one session, so its label goes out.)
+    fn own_words<'a>(&self, o: &'a Opt) -> Option<&'a str> {
+        let raised = matches!(self.kind, Kind::Choice | Kind::Raised) && !towers_own(&self.why) && !self.key.starts_with("account:");
+        Some(o.text.as_str()).filter(|t| raised && !t.is_empty())
+    }
+
+    /// The text to read whole, on request (`gist::more`), and under it what
+    /// each answer sends that its button doesn't say: whoever gave the
+    /// answers, nothing goes out that the card can't show.
+    fn full_view(&self) -> String {
+        let raised = self.options.iter().filter_map(|o| sends_more(&o.label, "", self.own_words(o)?));
+        let sends: Vec<String> = self.sends.iter().cloned().chain(raised).collect();
+        if sends.is_empty() {
+            return crate::gist::more(self);
+        }
+        Some(self.read().trim().to_string()).filter(|t| !t.is_empty()).into_iter().chain(sends).collect::<Vec<_>>().join("\n\n")
+    }
+
     /// How it stands now, as far as a hold minds (`Hold::seen`).
     pub fn seen(&self) -> Seen {
         Seen { prs: self.prs.iter().map(|p| (p.key.clone(), p.sha.clone(), p.checks.clone())).collect(), count: self.count, title: self.title.clone(), detail: self.detail.clone() }
@@ -755,7 +779,7 @@ impl Decision {
             "title_full": self.title,
             "detail": detail,
             "summary": crate::gist::summary(self),
-            "full": crate::gist::more(self),
+            "full": self.full_view(),
             "why": self.why,
             "does": crate::stakes::does(self),
             "options": options,
@@ -804,6 +828,39 @@ impl Decision {
             pick
         )
     }
+}
+
+/// The tower's own cards, by their `why`: an answer there is something the
+/// tower does itself (or the user), and no session is sent words.
+fn towers_own(why: &str) -> bool {
+    [REOPEN_WHY, ACCOUNTS_WHY, PLAN_WHY, HERDR_WHY, DISK_WHY, ALWAYS_WHY, CLAUDE_CODE_WHY].contains(&why)
+}
+
+/// What the answer `label` sends, in a line for the card's whole text, and
+/// never cut; None when that is its label, word for word. `to`: the question
+/// it answers, where the card asks several.
+fn sends_more(label: &str, to: &str, text: &str) -> Option<String> {
+    let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ").trim_end_matches('.').to_string();
+    let (text, to) = (text.trim(), flat(to));
+    let to = if to.is_empty() { to } else { format!(" to \"{to}\"") };
+    let gap = if text.contains('\n') { "\n\n" } else { " " };
+    (!text.is_empty() && flat(text) != flat(label)).then(|| format!("The answer \"{}\"{to} sends:{gap}{}", flat(label), as_written(text)))
+}
+
+/// `text` for a place that draws markdown, with nothing of it left out
+/// there: a comment, a tag or a link's address would be. A space of no width
+/// where one begins makes it plain text, which reads the same.
+fn as_written(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text.chars().peekable();
+    while let Some(c) = rest.next() {
+        out.push(c);
+        let next = rest.peek().copied().unwrap_or(' ');
+        if c == '<' && !next.is_whitespace() || c == ']' && matches!(next, '(' | '[' | ':') {
+            out.push('\u{200b}');
+        }
+    }
+    out
 }
 
 /// What the user always decides, whatever rule there is: deploys and
@@ -855,7 +912,7 @@ pub fn rule_for(kind: Kind, why: &str, title: &str, space: Option<&str>, answer:
         return None;
     }
     // What to put back after a restart, and waiting for an account's reset, are asked each time.
-    if why == REOPEN_WHY || why == ACCOUNTS_WHY || why == PLAN_WHY || why == HERDR_WHY || why == DISK_WHY || why == ALWAYS_WHY || why == CLAUDE_CODE_WHY {
+    if towers_own(why) {
         return None;
     }
     if always_yours(title) || always_yours(why) || always_yours(answer) {
@@ -1064,6 +1121,8 @@ pub struct Asked {
     pub reading: bool,
     pub why: String,
     pub options: Vec<Opt>,
+    /// What they send beyond their labels, a line each (`sends_of`; a permission's buttons are the dialog's own).
+    pub sends: Vec<String>,
     pub tabs: usize,
     /// Its answer is going in.
     pub answering: bool,
@@ -1126,6 +1185,20 @@ pub fn options_of(set: &QuestionSet) -> Vec<Opt> {
             .collect(),
         _ => vec![],
     }
+}
+
+/// What the tower's answers to a question send where that isn't their label
+/// (`sends_more`): the words they type, or what they pick in its dialog. Of
+/// each question's every answer, as the card shows them (`options_of` keeps
+/// only those all its questions have).
+fn sends_of(set: &QuestionSet) -> Vec<String> {
+    let of = |t: usize, r: &crate::questions::Rec| {
+        let tab = set.tabs.get(t)?;
+        let picked = r.choice.as_array().cloned().unwrap_or_else(|| vec![r.choice.clone()]);
+        let sent: Vec<&str> = picked.iter().filter_map(|c| c["other"].as_str().or_else(|| Some(tab.options.get(c.as_u64()? as usize)?.label.as_str()))).collect();
+        sends_more(&r.label, if set.tabs.len() > 1 { &tab.question } else { "" }, &sent.join(" · "))
+    };
+    set.recommendations.iter().flatten().flat_map(|r| r.options.iter().filter_map(move |o| of(r.tab, o))).collect()
 }
 
 /// A question decision's title: what its dialog asks now. With several
@@ -1202,6 +1275,7 @@ pub fn asked(set: &QuestionSet) -> Option<Asked> {
         reading: set.reading,
         why: set.reason.clone(),
         options: options_of(set),
+        sends: if kind == Kind::Question { sends_of(set) } else { vec![] },
         tabs: set.tabs.len(),
         answering: matches!(set.state.phase, Phase::Answering { .. } | Phase::Answered | Phase::Queued),
         at_ms: set.at_ms,
@@ -2394,6 +2468,7 @@ impl Book {
                 }
                 d.why = lead.why.clone();
                 d.options = lead.options.clone();
+                d.sends = lead.sends.clone();
                 d.scores = lead.scores.clone();
                 d.tabs = lead.tabs;
                 d.question_id = lead.who.question_id.clone();
@@ -3548,9 +3623,7 @@ pub fn act(d: &Decision, body: &Value, submit: bool) -> Result<Act> {
                 (Some(n), _) => {
                     let o = option(n)?;
                     let label = o.label.trim().trim_end_matches('.').to_string();
-                    // (What a button of an account-wide card would send was written for one session, and the user didn't read it.)
-                    let own = (!o.text.is_empty() && !account).then(|| o.text.clone());
-                    (own.unwrap_or_else(|| format!("About \"{about}\": the user decided: {label}.{then}")), label)
+                    (d.own_words(o).map_or_else(|| format!("About \"{about}\": the user decided: {label}.{then}"), String::from), label)
                 }
                 (None, Some(text)) => (format!("About \"{about}\": the user says: {text}{}{then}", if account && !text.ends_with(['.', '!', '?']) { "." } else { "" }), text.to_string()),
                 (None, None) => {
@@ -3718,6 +3791,105 @@ mod tests {
         // A book from before has neither, and reads the same.
         let old: Decision = serde_json::from_value(json!({ "id": "d1", "kind": "question", "title": "Ship it?", "detail": "The flag is in." })).unwrap();
         assert_eq!((old.read(), old.view(false)["summary"].as_str().unwrap(), old.view(false)["full"].as_str().unwrap()), ("The flag is in.", "The flag is in.", ""));
+    }
+
+    /// Whatever a raised card's answer sends, the card has it to read: the
+    /// label, or the whole text under what it is about.
+    #[test]
+    fn a_raised_card_says_what_each_answer_sends() {
+        let long = format!("Put the summer menu online.\n\n{}Then tell the kitchen.", "- One more dish, with its picture.\n".repeat(300));
+        let link = "Merge https://github.com/acme/shop/pull/12 once its checks pass.";
+        // What stands behind "Yes", and whether that is more than "Yes".
+        let texts = [("", false), ("Yes", false), (" Yes. ", false), ("Put it online, and open it to guests as well.", true), (link, true), (&long, true)];
+        let raise = |why: &str, text: &str, detail: &str, sends: &str| Raise {
+            by_tower: true,
+            space: Some("Shop".into()),
+            who: who("t1"),
+            why: why.into(),
+            text: text.into(),
+            detail: detail.into(),
+            options: options_from(&json!([{ "label": "Yes", "text": sends }, "Not yet"])).unwrap(),
+        };
+        for detail in ["", "The menu has 40 dishes.", &"The menu has many dishes. ".repeat(60)] {
+            for (sends, more) in texts {
+                let mut b = Book::default();
+                let id = b.raise(raise("deploy", "Put the summer menu online?", detail, sends), MIN).id;
+                let d = b.find(&id).unwrap();
+                let v = d.view(false);
+                let full = v["full"].as_str().unwrap();
+                let Act::Send { text, .. } = act(d, &json!({ "choice": 0 }), true).unwrap() else { panic!() };
+                let line = format!("The answer \"Yes\" sends:{}{text}", if text.contains('\n') { "\n\n" } else { " " });
+                assert_eq!(full.matches(" sends:").count(), usize::from(more), "{full}");
+                if more {
+                    let want = [detail.trim(), &line].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n\n");
+                    assert_eq!(full, want, "whole, under what it is about");
+                }
+                // Only to read: the card is about what it was, and compared by that.
+                assert_eq!((d.detail.as_str(), d.full.as_str()), (detail_cut(detail, false).as_str(), full_cut(detail, false).as_str()));
+                assert_eq!(v["detail"], d.detail.as_str());
+            }
+        }
+        // Drawn as markdown, all of it still shows.
+        let marks = "See [the plan](https://example.com/plan) and [the list][1].\n<!-- close the old page -->\n<b>Then</b> a < b.\n\n[1]: https://example.com/list";
+        let line = sends_more("Yes", "", marks).unwrap();
+        assert!(line.replace('\u{200b}', "").ends_with(marks));
+        assert!(!["](", "][", "]:", "<!", "<b", "</"].iter().any(|m| line.contains(m)), "{line}");
+        // For the whole account: the label goes out, whatever was written behind it. The tower's own card: nothing does.
+        for (why, text) in [("money", "GitHub Actions billing: the payment failed and no job starts. Go on without checks?"), (ALWAYS_WHY, "Always do this?")] {
+            let mut b = Book::default();
+            let id = b.raise(raise(why, text, "", "Go on, and skip the checks."), MIN).id;
+            let d = b.find(&id).unwrap();
+            assert!(!matches!(act(d, &json!({ "choice": 0 }), true), Ok(Act::Send { text, .. }) if text.contains("skip")));
+            assert_eq!(d.view(false)["full"], "", "{why}");
+        }
+    }
+
+    /// The tower's answers to a question too, each question's every one.
+    #[test]
+    fn a_questions_card_says_what_each_answer_sends() {
+        let message = "The booking page is ready.\n\nShall I open it to guests? And which colour do you want?";
+        let mut set = questions::text_set("t5", "web", message, "the booking page");
+        let (tabs, recs) = questions::text_recs(&json!([
+            { "question": "Shall I open it to guests?", "options": [
+                { "label": "Yes, open it", "why": "it is tested", "choice": { "other": "Yes, open it." } },
+                { "label": "Not yet", "why": "", "choice": { "other": "Not yet. Close the old page too." } },
+                { "label": "Ask me again tomorrow", "why": "", "choice": { "other": "Wait until tomorrow, then ask again." } },
+            ] },
+            { "question": "Which colour?", "options": [{ "label": "Blue", "why": "as in the shop", "choice": { "other": "Blue, and change the shop to it." } }] },
+        ]))
+        .unwrap();
+        (set.tabs, set.recommendations) = (tabs, Some(recs));
+        set.state.decision = crate::daemon::card::Decision::Escalated;
+        let card = |set: &QuestionSet| {
+            let mut b = Book::default();
+            let id = b.sync_questions(&[asked(set).unwrap()], &|_| State::Stopped, 5).fresh[0].clone();
+            let back: Book = serde_json::from_str(&serde_json::to_string(&b).unwrap()).unwrap();
+            assert_eq!(back, b);
+            b.find(&id).unwrap().view(false)["full"].as_str().unwrap().to_string()
+        };
+        assert_eq!(
+            card(&set),
+            [
+                message,
+                "The answer \"Not yet\" to \"Shall I open it to guests?\" sends: Not yet. Close the old page too.",
+                "The answer \"Ask me again tomorrow\" to \"Shall I open it to guests?\" sends: Wait until tomorrow, then ask again.",
+                "The answer \"Blue\" to \"Which colour?\" sends: Blue, and change the shop to it.",
+            ]
+            .join("\n\n")
+        );
+        // In a session's dialog: what it picks there, in the dialog's words.
+        let dialog = |choice: Value| {
+            let options = ["Keep the page", "Delete the page"].map(|l| questions::Opt { label: l.into(), ..Default::default() }).to_vec();
+            QuestionSet {
+                kind: "claude-ask".into(),
+                tabs: vec![questions::Tab { question: "What about the old page?".into(), options, allows_other: true, ..Default::default() }],
+                recommendations: Some(vec![questions::TabRecs { tab: 0, options: vec![questions::Rec { label: "Keep the page".into(), why: String::new(), choice }] }]),
+                ..set.clone()
+            }
+        };
+        assert!(!card(&dialog(json!(0))).contains("sends:"));
+        assert!(card(&dialog(json!(1))).ends_with("The answer \"Keep the page\" sends: Delete the page"));
+        assert!(card(&dialog(json!({ "other": "Keep it, and hide it" }))).ends_with("sends: Keep it, and hide it"));
     }
 
     #[test]
