@@ -148,8 +148,11 @@ At level `decisions` or `results`:
 - "X is done" alerts are record entries, not chat items and not spoken.
   So are the other finishes: a watch's report unless the session is
   blocked or hit an error, a `tower job done` line, a question the tower
-  answered by itself. What needs the user (`blocked`, `error`, `failed`)
-  is shown at every level.
+  answered by itself. What needs the user (`error`, `failed`) is shown at
+  every level. A session of this Mac that is `blocked` at a prompt is shown
+  as the tower's own card; the plain line about it is written down, and told
+  only when the session still stands there after two and a half minutes and
+  no card asks about it.
 - Every note the brain gets at these levels ends with one sentence saying
   it is for the record and how to answer it (`tell::NOTE_TAIL`), since the
   notes' own words still say "tell me what happened".

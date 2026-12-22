@@ -721,11 +721,12 @@ impl Decisions {
     /// `address` stands at: its dialog's (`dialogs`: the sets of those it
     /// shows), the one for what the tower can't read, or one a brain raised
     /// about the session since `since_ms` (again, too). The merge of its PR, or what it asked at the
-    /// end of a turn, is about something else. On hold counts: it is the
-    /// user who put it there.
+    /// end of a turn, is about something else. One the user put on hold
+    /// counts; one the tower itself holds back (it waits for a merge card)
+    /// doesn't: nobody has seen it.
     pub fn asks_about_prompt(&self, address: &str, dialogs: &[String], since_ms: u64) -> bool {
         use crate::decisions::Kind;
-        lock(&self.book).open.iter().any(|d| {
+        lock(&self.book).open.iter().filter(|d| !d.held_by_itself()).any(|d| {
             d.sessions.iter().any(|w| {
                 w.address == address
                     && match d.kind {
@@ -1778,6 +1779,11 @@ pub(super) mod tests {
         pause();
         raised();
         assert!(of(&[], since), "raised again since");
+        // On hold: the user put it there, or the tower itself, and then nobody has seen it.
+        for (by, reason, asks) in [("mac", "", true), ("tower", "not before Monday", true), ("tower", crate::decisions::REVIEW_WAITS, false)] {
+            lock(&d.book).open.iter_mut().for_each(|d| d.hold = Some(crate::decisions::Hold { by: by.into(), reason: reason.into(), ..Default::default() }));
+            assert_eq!(of(&[], since), asks, "held by {by}: {reason}");
+        }
         assert!(!d.asks_about_prompt("tw-c2", &[set.id.clone()], 0), "another session");
     }
 

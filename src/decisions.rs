@@ -649,6 +649,12 @@ impl Decision {
         self.hold.is_some()
     }
 
+    /// On hold by the tower's own doing (it waits for its merge card, or a
+    /// review), not on the user's word, which a tower may pass on.
+    pub fn held_by_itself(&self) -> bool {
+        self.hold.as_ref().is_some_and(|h| h.by == "tower" && [MERGE_RAISE_WAITS, REVIEW_WAITS].contains(&h.reason.as_str()))
+    }
+
     /// What it is about, all of it.
     pub fn read(&self) -> &str {
         if self.full.is_empty() { &self.detail } else { &self.full }
@@ -2240,6 +2246,11 @@ impl Book {
         }
     }
 
+    /// The user was told of a card that stands for the question set `set`, or stood for it.
+    fn told_of(&self, set: &str) -> bool {
+        self.open.iter().chain(&self.closed).any(|d| d.told && d.sessions.iter().any(|w| w.question_id.as_deref() == Some(set)))
+    }
+
     /// The user was told of `id` now, unless they were before: true the first time.
     pub fn claim_told(&mut self, id: &str) -> Option<bool> {
         let d = self.open.iter_mut().find(|d| d.id == id)?;
@@ -2312,8 +2323,9 @@ impl Book {
                         sessions: vec![a.who.clone()],
                         turn_end: a.turn_end,
                         first_ms: a.at_ms,
-                        // The same dialog under another key, beside others who asked its old words: told with them.
-                        told: a.replaces.is_some() && !parted,
+                        // The same dialog under another key, beside others who asked its old words: told
+                        // with them. Read again before it had a card: the user has heard nothing of it.
+                        told: !parted && a.replaces.as_deref().is_some_and(|old| self.told_of(old)),
                         ..Default::default()
                     };
                     let id = match self.unanswered_again(a, now) {
@@ -4610,6 +4622,27 @@ mod tests {
             (d.id.as_str(), d.question_id.as_deref(), d.title.as_str(), d.told, d.count),
             (id.as_str(), Some("qnew"), "Please review the plan and the migration.", true, 1)
         );
+    }
+
+    /// A dialog read again beside others on its card gets one of its own:
+    /// told, when the user was told of the one they shared. One that had no
+    /// card yet is new to them.
+    #[test]
+    fn a_dialog_read_again_is_told_only_when_its_card_was() {
+        let was = |t: &str, id: &str| QuestionSet { id: id.into(), ..waits(t, "web", "Shop", "Please review the plan.") };
+        let now = QuestionSet { id: "qnew".into(), replaces: Some("qold".into()), ..waits("t1", "web", "Shop", "Please review the plan and the migration.") };
+        for told in [true, false] {
+            let mut b = Book::default();
+            b.sync_questions(&asked_all(&[was("t1", "qold")]), &|_| State::Stopped, MIN);
+            b.open[0].sessions.push(Who { question_id: Some("qtwo".into()), ..Who::new("t2", "api") });
+            b.open[0].told = told;
+            let ch = b.sync_questions(&asked_all(&[now.clone(), was("t2", "qtwo")]), &|_| State::Stopped, 2 * MIN);
+            assert_eq!(ch.fresh.len(), 1);
+            assert_eq!(b.find(&ch.fresh[0]).map(|d| d.told), Some(told));
+        }
+        let mut b = Book::default();
+        let ch = b.sync_questions(&asked_all(&[now]), &|_| State::Stopped, MIN);
+        assert_eq!(b.find(&ch.fresh[0]).map(|d| d.told), Some(false), "nobody heard of the first reading");
     }
 
     #[test]
