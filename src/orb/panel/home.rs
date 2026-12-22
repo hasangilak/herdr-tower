@@ -36,6 +36,7 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, IconName, Sizable as _, h_flex, v_flex};
 use serde_json::{Value, json};
 
+use super::whole::Grows;
 use super::{AMBER, CYAN, DONE, NAVY, PALE, Panel, ROSE, glass, span, working_words};
 use crate::history::{self, Entry};
 use crate::orb::Tower;
@@ -1390,8 +1391,8 @@ impl Panel {
 
     /// Above the input: the reply of the tower that was last asked (the
     /// main one, or `space`'s own), the line of what the tower is doing
-    /// about it, and a message that didn't go. The whole reply is in the
-    /// record: a click on it leads there.
+    /// about it, and a message that didn't go. A long reply opens right
+    /// there, upwards ("As before" a click on it leads to the record).
     pub(super) fn foot_items(&mut self, space: Option<&str>, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let g = glass();
         let now = history::now_ms();
@@ -1405,6 +1406,17 @@ impl Panel {
             let receipt = r.act.clone().map(|a| self.act_items(&a, cx));
             // A receipt is the reply; the tower's own words follow it, smaller.
             let (has_act, undone) = (r.act.is_some(), r.act.as_ref().is_some_and(|a| a.undone));
+            let reply = r.reply.filter(|_| !undone).map(|text| {
+                let el = div()
+                    .when(!has_act, |el| el.text_sm().line_height(px(20.0)))
+                    .when(has_act, |el| el.text_size(px(12.5)).line_height(px(18.0)).text_color(g.muted));
+                let n = if has_act { 3 } else { 6 };
+                if look::before() {
+                    let el = el.id("reply-text").map(look::lines(n)).cursor_pointer().child(text);
+                    return el.on_click(cx.listener(|this, _, window, cx| this.show_full(Scope::Record, window, cx))).into_any_element();
+                }
+                el.child(self.whole_text(format!("reply-{at}"), text, n, Grows::Up, |el| el.w_full(), cx)).into_any_element()
+            });
             let to = match space {
                 Some(s) if self.space_tower_of(s, cx) => format!("You, to the {s} tower: {}", r.asked),
                 Some(s) => format!("You, about {s}: {}", r.asked),
@@ -1434,15 +1446,7 @@ impl Panel {
                             }))),
                     )
                     .children(receipt.into_iter().flatten())
-                    .children(r.reply.filter(|_| !undone).map(|text| {
-                        div()
-                            .id("reply-text")
-                            .when(!has_act, |el| el.text_sm().line_height(px(20.0)).map(look::lines(6)))
-                            .when(has_act, |el| el.text_size(px(12.5)).line_height(px(18.0)).map(look::lines(3)).text_color(g.muted))
-                            .cursor_pointer()
-                            .child(text)
-                            .on_click(cx.listener(|this, _, window, cx| this.show_full(Scope::Record, window, cx)))
-                    }))
+                    .children(reply)
                     .into_any_element(),
             );
         }

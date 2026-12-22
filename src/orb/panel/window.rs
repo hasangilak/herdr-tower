@@ -207,6 +207,8 @@ pub(super) struct FullUi {
     pub side_order: Vec<String>,
     /// Settings' pane, scrolled to its Phone card when `Scope::Phone` is asked for.
     pub settings_scroll: gpui::ScrollHandle,
+    /// The Record's pane: a long text folded again goes back to its first line.
+    pub record_scroll: gpui::ScrollHandle,
     /// New space's pane: a new line in the chat about a plan scrolls it to its end.
     pub launch_scroll: gpui::ScrollHandle,
     pub phone_anchor: gpui::ScrollAnchor,
@@ -279,6 +281,7 @@ impl FullUi {
             model: None,
             side_order: vec![],
             settings_scroll: scroll.clone(),
+            record_scroll: gpui::ScrollHandle::new(),
             launch_scroll: gpui::ScrollHandle::new(),
             phone_anchor: gpui::ScrollAnchor::for_handle(scroll),
             to_phone: None,
@@ -897,6 +900,17 @@ impl Panel {
         });
         let scroll = scroll.or(of_space);
         let scroll = scroll.or_else(|| self.full.as_ref().filter(|_| matches!(scope, Scope::New)).map(|f| f.launch_scroll.clone()));
+        let scroll = scroll.or_else(|| {
+            let full = self.full.as_mut()?;
+            if matches!(scope, Scope::Record) {
+                return Some(full.record_scroll.clone());
+            }
+            // (Opened again it begins at its newest row, as it always did.)
+            if full.record_scroll.offset().y != px(0.0) {
+                full.record_scroll = gpui::ScrollHandle::new();
+            }
+            None
+        });
         // What was just done, with its Undo: at the top of a view, but under one with cards to answer, which it would push down
         // (there Undo comes last: what is said of it later grows upwards, and the button stays).
         let below = matches!(scope, Scope::All | Scope::Space(_));

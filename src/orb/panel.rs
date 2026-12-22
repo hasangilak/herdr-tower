@@ -101,6 +101,7 @@ mod talk;
 pub(crate) use talk::words_at;
 mod typed;
 mod viewer;
+mod whole;
 mod window;
 mod worst;
 
@@ -221,6 +222,8 @@ pub struct Panel {
     in_view: card::InView,
     /// Where its buttons stand, and since when: a press counts only on one that stood still.
     still: still::Still,
+    /// The long texts opened where they stand.
+    whole: whole::Whole,
     /// "As before": the merge question the open card shows (its first
     /// button), and since when: a yes counts only once it was there a while
     /// (`prchip::too_soon`).
@@ -459,6 +462,7 @@ impl Panel {
             day: day::DayUi::default(),
             in_view: Default::default(),
             still: Default::default(),
+            whole: Default::default(),
             keyed: None,
             receipt_tick: None,
             undoing: None,
@@ -1000,6 +1004,7 @@ impl Render for Panel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         super::drive::frame_begins();
         self.still.begin();
+        self.whole.window = f32::from(window.viewport_size().height);
         // Its selectable words are numbered from the top again (`talk::words`).
         talk::words_frame();
         // The message field is the input of the view showing: its own kept text.
