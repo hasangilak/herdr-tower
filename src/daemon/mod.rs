@@ -1422,9 +1422,10 @@ impl Daemon {
                 }
                 self.asks.set_policy(&policy);
             }
-            Request::Recommend { id, recs, decision, reason, none, risk, risk_why, confidence, confidence_why, asks } => {
+            Request::Recommend { id, recs, decision, reason, none, risk, risk_why, confidence, confidence_why, asks, from } => {
+                let who = from.as_deref().and_then(brains::name_at);
                 let said = crate::questions::Said { risk: risk.as_deref().and_then(crate::scoring::Risk::parse), risk_why, confidence, confidence_why, asks };
-                return match self.asks.recommend_scored(&id, &recs, decision.as_deref(), &reason, none, &said) {
+                return match self.asks.recommend_from(who.as_deref(), &id, &recs, decision.as_deref(), &reason, none, &said) {
                     Ok(set) => Response { ok: true, error: None, state: Some(serde_json::to_value(set).unwrap_or_default()) },
                     Err(e) => Response::err(format!("{e:#}")),
                 };

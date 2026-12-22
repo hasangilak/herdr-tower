@@ -2345,6 +2345,11 @@ impl Asks {
         eprintln!("[questions] {} ({}): {what}: settled; its card: {}", s.id, s.session, if cards.is_empty() { "none".to_string() } else { cards.join(", ") });
     }
 
+    /// The user did nothing yet with the card `set` stands in (`Decision::touched`).
+    fn untouched(&self, set: &QuestionSet) -> bool {
+        self.decisions.get().is_none_or(|d| d.for_question(&set.id).iter().filter_map(|c| d.get(c)).all(|c| !c.touched()))
+    }
+
     /// `tower` gave `session` another instruction (`message`, `tower queue`):
     /// what the session had asked that tower at the end of its turn is
     /// answered by it, when the message answers it (`relays`: one headless
@@ -2352,7 +2357,7 @@ impl Asks {
     /// it had: it was never the user's question. One the tower passed on is
     /// theirs, and any other message leaves it open. The sets settled.
     pub fn told_by_tower(&self, tower: &str, session: &str, message: &str) -> Vec<String> {
-        let its = |s: &QuestionSet| s.session == session && s.asks_tower == tower && s.state.phase == Phase::Open && (s.state.decision == Decision::Deciding || late(s));
+        let its = |s: &QuestionSet| s.session == session && s.asks_tower == tower && s.state.phase == Phase::Open && (s.state.decision == Decision::Deciding || late(s) && self.untouched(s));
         let mut out = vec![];
         for s in self.list().into_iter().filter(its) {
             match (self.relays)(&s.name, &format!("{}\n\n(The end of its message:) {}", s.title, s.detail), "", message) {
@@ -2591,13 +2596,27 @@ impl Asks {
     /// `recommend`, with the brain's risk and confidence (`said`): scored,
     /// floored by the tower, decided by `[scoring]` (`questions::decide_scored`).
     pub fn recommend_scored(&self, id: &str, v: &Value, decision: Option<&str>, reason: &str, none: bool, said: &questions::Said) -> Result<QuestionSet> {
+        self.recommend_from(None, id, v, decision, reason, none, said)
+    }
+
+    /// `recommend_scored`, by the tower called `who` (None: no tower's
+    /// terminal). What a session asked that very tower at the end of a turn
+    /// it started is its to take back (`none`) also when it is a card by now,
+    /// passed on or late, as long as the user did nothing with it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn recommend_from(&self, who: Option<&str>, id: &str, v: &Value, decision: Option<&str>, reason: &str, none: bool, said: &questions::Said) -> Result<QuestionSet> {
         let Some(set) = self.get(id) else {
             match self.past(id) {
                 Some(p) => bail!("{id} is over: {}", late_of(&p)),
                 None => bail!("no open question set {id}"),
             }
         };
-        let late_word = late(&set);
+        // A card of the user's, that this tower was asked first.
+        let its_card = !set.asks_tower.is_empty() && who == Some(set.asks_tower.as_str()) && (&set.state.phase, set.state.decision) == (&Phase::Open, Decision::Escalated);
+        if its_card && !self.untouched(&set) {
+            bail!("{id} is the user's card by now, and they have done something with it (typed on it, or put it on hold): it stays theirs");
+        }
+        let late_word = its_card && (none || late(&set));
         if set.state.decision != Decision::Deciding && !late_word {
             bail!("{id} is decided already ({})", set.decision.unwrap_or_default());
         }
@@ -7623,8 +7642,10 @@ pub(super) mod tests {
     /// The tower answers it with `tower recommend`, in time or late: its reply goes in, the session
     /// stays on that tower's word, and no card is left. What it only passes on late, or what its
     /// scores leave to the user, stays the card it is.
+    /// (All by the tower it was asked of: `tower recommend` in its own terminal.)
     #[test]
     fn the_towers_own_word_closes_what_it_was_asked_also_when_it_comes_late() {
+        let own = |a: &Asks, id: &str, v: &Value, decision: Option<&str>, none: bool| a.recommend_from(Some("tower-harbour"), id, v, decision, "", none, &questions::Said::default());
         let v = json!([{ "question": "Which paper for the labels?", "options": [{ "label": "A5", "why": "it fits", "choice": { "other": "A5, with the number." } }] }]);
         let ask = |session: &str, late: bool| {
             let (mut a, d, user, _) = with_towers();
@@ -7654,7 +7675,7 @@ pub(super) mod tests {
             let session = format!("tw-word{n}");
             let (a, d, user, typed, id) = ask(&session, late);
             let card = d.for_question(&id);
-            a.recommend(&id, &v, Some("auto"), "the labels are that size", false).unwrap();
+            own(&a, &id, &v, Some("auto"), false).unwrap();
             assert_eq!(typed.lock().unwrap().as_slice(), [(session.clone(), "A5, with the number.".to_string())], "late: {late}");
             assert_eq!((user.lock().unwrap().len(), open_decisions(&a), card.len()), (told, 0, told), "late: {late}");
             assert_eq!(super::super::sessions::registry().get(&session).unwrap().works_for, "tower-harbour");
@@ -7662,7 +7683,7 @@ pub(super) mod tests {
 
             let (a, d, user, typed, id) = ask(&format!("tw-none{n}"), late);
             let card = d.for_question(&id);
-            a.recommend(&id, &Value::Null, None, "", true).unwrap();
+            own(&a, &id, &Value::Null, None, true).unwrap();
             assert!(card.len() == told && card.iter().all(|c| d.get(c).unwrap().answer == "the tower that gave it the work saw to it"), "late: {late}");
             assert_eq!((a.get(&id).is_none(), typed.lock().unwrap().len(), user.lock().unwrap().len(), open_decisions(&a)), (true, 0, told, 0), "late: {late}");
         }
@@ -7672,7 +7693,7 @@ pub(super) mod tests {
         a.answers = Arc::new(|a: &Asks, id: &str| a.auto_answer(id));
         a.types = Arc::new(|_: &str, _: &str| bail!("its terminal is gone"));
         a.status_of = Arc::new(|_: &str| SessionStatus::Idle);
-        a.recommend(&id, &v, Some("auto"), "the labels are that size", false).unwrap();
+        own(&a, &id, &v, Some("auto"), false).unwrap();
         until("it is the user's again", || a.get(&id).is_some_and(|s| s.state.decision == Decision::Escalated));
         let now = a.get(&id).unwrap();
         assert!(now.state.decision == Decision::Escalated && now.reason.contains("answering it didn't work"), "{:?} {}", now.state, now.reason);
@@ -7681,12 +7702,70 @@ pub(super) mod tests {
         // Late, and passed on: the card is there already, told once.
         let (a, d, user, _, id) = ask("tw-word3", true);
         let (card, was) = (d.for_question(&id), a.get(&id).unwrap());
-        assert!(a.recommend(&id, &v, Some("escalate"), "a matter of taste", false).unwrap_err().to_string().contains("stays theirs"));
+        assert!(own(&a, &id, &v, Some("escalate"), false).unwrap_err().to_string().contains("stays theirs"));
         assert_eq!((d.for_question(&id), a.get(&id).unwrap().title, user.lock().unwrap().len()), (card, was.title, 1));
-        // The user's own card, or one that was passed on: no word of a tower's takes it away.
-        let (a, _, _, _, id) = ask("tw-word4", false);
-        a.recommend(&id, &v, Some("escalate"), "a matter of taste", false).unwrap();
-        assert!(a.recommend(&id, &Value::Null, None, "", true).unwrap_err().to_string().contains("decided already") && a.get(&id).is_some());
+    }
+
+    /// A card that came from what a session asked a tower is that tower's to take back with
+    /// `--none`, also when it passed it on itself: nobody else's, and not once the user did
+    /// something with it. A card that was the user's from the start is no tower's.
+    #[test]
+    fn a_tower_takes_back_only_what_it_was_asked_and_only_while_the_user_left_it_alone() {
+        let v = json!([{ "question": "Which paper for the labels?", "options": [{ "label": "A5", "why": "it fits", "choice": { "other": "A5." } }] }]);
+        let none = |a: &Asks, who: Option<&str>, id: &str| a.recommend_from(who, id, &Value::Null, None, "", true, &questions::Said::default()).map(|_| ()).map_err(|e| e.to_string());
+        let passed = |session: &str| {
+            let (a, d, user, _) = with_towers();
+            turn_ends(&a, session, Some("tower-harbour"), TWO_POINTS);
+            until("it is asked", || !a.list().is_empty());
+            let id = a.list()[0].id.clone();
+            a.recommend(&id, &v, Some("escalate"), "a matter of taste", false).unwrap();
+            assert_eq!((open_decisions(&a), user.lock().unwrap().len()), (1, 1));
+            let card = d.for_question(&id)[0].clone();
+            (a, d, id, card)
+        };
+        let (a, _, id, _) = passed("tw-back1");
+        for who in [None, Some("tower-shop"), Some("tower")] {
+            assert!(none(&a, who, &id).unwrap_err().contains("decided already") && open_decisions(&a) == 1, "{who:?}");
+        }
+        // (An answer of its own goes in no more: it passed that on.)
+        assert!(a.recommend_from(Some("tower-harbour"), &id, &v, Some("auto"), "", false, &questions::Said::default()).unwrap_err().to_string().contains("decided already"));
+        none(&a, Some("tower-harbour"), &id).unwrap();
+        assert_eq!((a.get(&id).is_none(), open_decisions(&a)), (true, 0));
+
+        let (a, d, id, card) = passed("tw-back2");
+        d.hold(&card, "until the paper is here", "mac").unwrap();
+        assert!(none(&a, Some("tower-harbour"), &id).unwrap_err().contains("stays theirs") && a.get(&id).is_some());
+
+        // Late, and on hold: neither its next instruction nor its answer takes the card.
+        let (a, d, user, _) = with_towers();
+        turn_ends(&a, "tw-back3", Some("tower-harbour"), TWO_POINTS);
+        until("it is asked", || !a.list().is_empty());
+        a.clock.forward(TOWER_MS);
+        until("the user is asked", || user.lock().unwrap().len() == 1);
+        let id = a.list()[0].id.clone();
+        d.hold(&d.for_question(&id)[0], "until the paper is here", "mac").unwrap();
+        assert!(a.told_by_tower("tower-harbour", "tw-back3", "A5, with the number.").is_empty() && a.get(&id).is_some());
+        assert!(a.recommend_from(Some("tower-harbour"), &id, &v, Some("auto"), "", false, &questions::Said::default()).is_err() && a.get(&id).is_some());
+
+        // What the fixed list gives the user never was a tower's.
+        let (a, _, user, _) = with_towers();
+        turn_ends(&a, "tw-back4", Some("tower-harbour"), "The boat list is sorted. Please approve that I delete the old list.");
+        until("the user is asked", || user.lock().unwrap().len() == 1);
+        let id = a.list()[0].id.clone();
+        assert!(none(&a, Some("tower-harbour"), &id).is_err() && open_decisions(&a) == 1);
+    }
+
+    /// A wish at the end of the turn, without a question: that tower's as well.
+    #[test]
+    fn a_wish_to_the_tower_it_works_for_is_no_card() {
+        let said = "The labels are drawn. Please keep the sheets in `print/release/labels/` until the new printer is installed. Then I print them all at once.";
+        assert!(questions::waits_for_user(said).is_some());
+        let (a, _, user, notes) = with_towers();
+        turn_ends(&a, "tw-wish1", Some("tower-harbour"), said);
+        until("that tower is asked", || !notes.lock().unwrap().is_empty());
+        assert_eq!((user.lock().unwrap().len(), open_decisions(&a), a.list().len()), (0, 0, 1));
+        a.recommend(&a.list()[0].id.clone(), &Value::Null, None, "", true).unwrap();
+        assert!(a.list().is_empty() && user.lock().unwrap().is_empty());
     }
 
     /// The user's answer on a card starts a turn on their word: what that one asks at its end is

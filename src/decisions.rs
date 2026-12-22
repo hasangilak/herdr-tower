@@ -638,6 +638,12 @@ impl Decision {
         Some((at, read.iter().map(|a| a.words.as_str()).collect::<Vec<_>>().join(" / ")))
     }
 
+    /// The user did something with it, short of answering: it is on hold or
+    /// was, or they typed on it. A tower takes nothing of that back.
+    pub fn touched(&self) -> bool {
+        self.state != State::Open || self.hold.is_some() || self.back.is_some() || !self.asked_back.is_empty() || !self.notes.is_empty()
+    }
+
     /// On hold: out of the count and never told (see `Hold`).
     pub fn held(&self) -> bool {
         self.hold.is_some()

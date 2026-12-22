@@ -15,7 +15,7 @@ When a session asks something, the tower reads it into a question set and shows 
 
 **`"yours":true`** in a `[question-text]` note: the turn it ends was started by an instruction of yours (you queued it, or opened the session with it), so "your answer", "waiting for you" or "shall I?" in it means you, not the user. They have heard nothing of it. It is yours to settle, within ten minutes; after that it becomes their card, so that nothing is lost.
 - You know the answer, or it is yours to give: tell the session (`tower queue <session> "…"`, which closes it), or `tower recommend <id> --decision auto …` with the reply first.
-- You have seen to it already, or it asks nothing: `tower recommend <id> --none`.
+- You have seen to it already, or it asks nothing: `tower recommend <id> --none`. That takes the card back as well, when it is one by now and the user has done nothing with it.
 - Only the user can say: `tower recommend <id> --decision escalate …`, in words that say what is asked without your part in it. It is their card then.
 What the ESCALATE list gives the user never comes to you this way: it is their card from the start.
 

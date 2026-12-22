@@ -1830,7 +1830,9 @@ pub fn the_users(message: &str) -> bool {
 
 /// `the_users`, for one of its sentences.
 fn on_the_list(sentence: &str) -> bool {
-    let l = sentence.to_lowercase();
+    // A build in `target/release/`, a folder `shop-release`, a flag `--release`: a name, nothing that goes out.
+    let named = |w: &str| w.starts_with("--release") || (!w.contains("://") && (w.starts_with(['~', '/', '.']) || w.matches('/').count() > 1 || w.starts_with("target/")));
+    let l = sentence.to_lowercase().split_whitespace().map(|w| if named(w.trim_start_matches(['(', '"', '\'', '`'])) { w.replace("release", "") } else { w.to_string() }).collect::<Vec<_>>().join(" ");
     // Said of it, too: "It can be deleted. Shall I?"
     let said = ["merg", "delet", "deploy", "releas", "publish", "overwrit", "wipe", "erase", "purge", "go live", "goes live"];
     // The push of its own branch is no question of the user's; one to a branch others share is.
@@ -4967,6 +4969,9 @@ mod tests {
             "I'm done. Should I push it to main?",
             "The branch is behind. Let me know whether a force push is fine.",
             "Soll ich den Release PR mergen?",
+            "Shall I release/publish the price list now?",
+            "Please approve the release in deploy/prod/values.yaml.",
+            "Should I change deploy/prod/values.yaml for the new printer?",
         ] {
             assert!(the_users(theirs), "the user's: {theirs}");
         }
@@ -4977,6 +4982,8 @@ mod tests {
             "Both ways work.\n\n1. One table for all piers\n2. A table for each pier\n\nWhich one do you want?",
             "The tests pass. I'm waiting for your next instruction.",
             "Should I push my branch, or first tidy up the commits?",
+            "Please keep the sheets in print/release/labels/ until the new printer is installed.",
+            "Shall I build the labels with --release, or is the slower program in ~/Work/labels-release/bin enough?",
         ] {
             assert!(!the_users(towers), "the tower's: {towers}");
         }

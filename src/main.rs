@@ -1606,7 +1606,7 @@ fn run(cli: Cli) -> Result<()> {
             {
                 bail!("--decision is auto or escalate");
             }
-            let r = protocol::send(&Request::Recommend { id: id.clone(), recs, decision, reason, none, risk, risk_why, confidence, confidence_why, asks })?;
+            let r = protocol::send(&Request::Recommend { id: id.clone(), recs, decision, reason, none, risk, risk_why, confidence, confidence_why, asks, from: peers::caller() })?;
             if !r.ok {
                 bail!("{}", r.error.unwrap_or_default());
             }
