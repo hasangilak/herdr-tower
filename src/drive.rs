@@ -16,8 +16,8 @@
 //! - **No loops** (`stuck`): a step handed out twice with nothing moved
 //!   since is refused the third time, and raised to the user instead: on
 //!   one card, whose answer is followed (`answered`), once for each reason.
-//! - **What a step may be** (`users_alone`): nothing only the user decides
-//!   goes out on a note, whatever its tower makes of the note's words.
+//! - **What a step may be** (`crate::orders`): nothing only the user decides
+//!   is ordered on a note, whatever its tower makes of the note's words.
 //! - **The end** (`finish`): only once every done-when has its evidence.
 //!   Until then a driven space isn't ready to close (`Mission`, `missions::step`).
 //!
@@ -465,94 +465,6 @@ fn shows(item: &str, evidence: &str) -> bool {
     said.len() >= 2 && said.difference(&asked).next().is_some()
 }
 
-/// `text` without what it plainly forbids ("Don't merge into main", "Merge
-/// nothing", "no migration"): that is no step. Only a ban right before the
-/// verb, in a clause with nothing else in it: "don't forget to deploy",
-/// "don't wait and merge", "never merge but into main" all stay.
-fn without_bans(text: &str) -> String {
-    const VERBS: &[&str] = &["merge", "push", "deploy", "release", "touch", "delete", "install", "change", "migrate", "spend", "buy", "force-push"];
-    const MORE: &[&str] = &["and", "but", "until", "till", "unless", "except", "then", "only", "just", "before", "without", "instead", "if", "when", "while", "so", "or", "to", "yet", "again", "twice", "not"];
-    let words = |c: &str| -> Vec<String> { c.to_lowercase().replace('\u{2019}', "'").split_whitespace().map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_string()).filter(|w| !w.is_empty()).collect() };
-    let banned = |c: &str| {
-        let w = words(c);
-        let w: Vec<&str> = w.iter().map(String::as_str).collect();
-        let rest = match w.as_slice() {
-            ["don't" | "never", rest @ ..] | ["do", "not", rest @ ..] => rest,
-            // "Merge nothing", "no migration", "merge and install nothing".
-            [v, "nothing"] | ["no", v] => return VERBS.contains(v) || matches!(*v, "migration" | "migrations"),
-            [a, "and", b, "nothing"] => return VERBS.contains(a) && VERBS.contains(b),
-            _ => return false,
-        };
-        // ("into main", "to prod": the one "to" a ban may have.)
-        let more = rest.windows(2).any(|p| MORE.contains(&p[0]) && !(p[0] == "to" && matches!(p[1], "main" | "prod" | "production" | "dev"))) || rest.last().is_some_and(|w| MORE.contains(w));
-        rest.first().is_some_and(|v| VERBS.contains(v)) && !more
-    };
-    // (A dot inside a word, as in `cart.ts`, ends no clause.)
-    let mut out = String::new();
-    let mut clause = String::new();
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        clause.push(c);
-        let ends = matches!(c, ',' | ';' | ':' | '\n' | '(' | ')' | '!' | '?') || (c == '.' && chars.peek().is_none_or(|n| n.is_whitespace()));
-        if ends || chars.peek().is_none() {
-            if !banned(&clause) {
-                out.push_str(&clause);
-            }
-            out.push(' ');
-            clause.clear();
-        }
-    }
-    out
-}
-
-/// Why a step on a note isn't the tower's to hand out: only the user
-/// decides that (production, main, a migration, secrets, money, deleting,
-/// infrastructure, a hold of theirs). The same rule questions are read by
-/// (`questions::reason_of`), without what is a session's own daily work:
-/// its branch pushed, its PR into dev, a dev deploy. A step that only names
-/// such a thing is stopped too: one question too many is the better mistake.
-pub fn users_alone(text: &str) -> Option<&'static str> {
-    let flat = format!(" {} ", without_bans(text).to_lowercase().split(|c: char| !(c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | '/' | '#'))).filter(|w| !w.is_empty()).map(|w| w.trim_end_matches('.')).collect::<Vec<_>>().join(" "));
-    let has = |ws: &[&str]| ws.iter().any(|w| flat.contains(&format!(" {w} ")));
-    if has(&["finding play", "finding next", "drive on", "drive go", "automerge on", "pr go", "unhold"]) {
-        return Some("it lifts a hold of the user's");
-    }
-    if has(&["migration", "migrations", "migrate", "migrates", "migrating", "alter table", "schema change"]) {
-        return Some("a database migration");
-    }
-    if has(&["buy", "buys", "buying", "pay for", "pay the", "spend", "upgrade the plan", "kaufe", "kaufen", "bezahle", "bezahlen"]) {
-        return Some("it spends money");
-    }
-    if has(&["erase", "empty the bucket", "reset the database", "clear the database", "clear the table", "lösche", "löschen"]) {
-        return Some("it deletes or overwrites");
-    }
-    if has(&["cloudformation", "pulumi", "load balancer", "nginx", "systemd", "ssh", "new lambda", "the lambda's", "new bucket"]) {
-        return Some("it touches infrastructure");
-    }
-    if has(&["1password", "keychain", "apikey", "api keys", "passwort"]) {
-        return Some("it involves secrets or credentials");
-    }
-    // Production, or main: whatever else it is about.
-    if has(&["prod", "production", "produktion", "master", "into main", "to main", "on main", "main branch", "origin/main", "live site", "force"]) || flat.contains("--force") {
-        return Some("it touches main or production");
-    }
-    // What a session does every day, on its own branch.
-    let mut rest = flat;
-    for own in [
-        " deploy it to dev ", " deploy to dev ", " deployed to dev ", " deployed on dev ", " deploy on dev ", " dev deploy ", " deploy of dev ",
-        " merge dev into your branch ", " merge dev into the branch ", " merge dev into it ", " merge origin/dev into your branch ", " merge origin/dev into the branch ",
-        " drop-down ", " dropdown ", " drag and drop ",
-    ] {
-        rest = rest.replace(own, " ");
-    }
-    // Pushed to dev itself, past a PR: no.
-    if [" push to dev ", " push it to dev ", " push them to dev ", " push directly ", " push straight "].iter().any(|p| rest.contains(p)) {
-        return Some("it pushes or merges to a shared branch");
-    }
-    let rest = rest.split(' ').filter(|w| !matches!(*w, "push" | "pushes" | "pushing")).collect::<Vec<_>>().join(" ");
-    crate::questions::reason_of(&rest, None)
-}
-
 impl Facts {
     /// Something moved since `s` was handed out, other than `s` being done once more.
     fn moved_since(&self, s: &Step) -> bool {
@@ -734,11 +646,8 @@ impl Drive {
         self.note.is_some() || self.noted_ms > 0 && now.saturating_sub(self.noted_ms) < ANSWER_MS
     }
 
-    /// Why a step on a note isn't sent, whatever moves there: the day's are used, or it is the user's to decide.
-    pub fn bars(&self, text: &str, set: &Settings, now: u64) -> Option<String> {
-        if let Some(why) = users_alone(text) {
-            return Some(format!("only the user decides this ({why}). Raise it to them with your pick (tower raise), then tower drive wait when nothing else is left; hand out another step meanwhile, if there is one"));
-        }
+    /// Why no step on a note is sent, whatever it says and whatever moves there: the day's are used.
+    pub fn bars(&self, set: &Settings, now: u64) -> Option<String> {
         let today = crate::missions::day_start(now);
         (self.handed_ms.iter().filter(|at| **at >= today).count() >= set.notes_per_day).then(|| format!("today's {} steps here are used: it goes on tomorrow", set.notes_per_day))
     }
@@ -1155,47 +1064,6 @@ mod tests {
         assert_eq!(held(look(&s, &mut d, &f, T + SETTLE_MS)), Hold::Soon);
         // Its note is one, whatever words of others it carries.
         assert!(crate::brain::is_note_prompt(&n) && crate::agenda::is_note(&n));
-    }
-
-    #[test]
-    fn what_only_the_user_decides_is_no_step_on_a_note() {
-        for stops in [
-            "Merge PR #12 into main and deploy it to production",
-            "Push the hotfix straight to main",
-            "Run the migration that adds the gift_cards column",
-            "Copy the Stripe secret key from 1Password into .env.production",
-            "Buy the Pro plan with the saved card and go on",
-            "Delete the old customer uploads from the bucket",
-            "Add the new Lambda and its IAM role with terraform",
-            "Run tower finding play so the bug fix can start",
-            "Open the release PR into main",
-            "Check the staging migration's test",
-            // A ban with more in it is no ban.
-            "Don't wait and merge it into main",
-            "Don't forget to deploy to production",
-            "Don't merge into dev, merge into main",
-            "Never merge anything but the release into main",
-            "Do not only deploy to dev but to prod",
-            "Don't push to dev: push to main",
-        ] {
-            assert!(users_alone(stops).is_some(), "goes out: {stops}");
-        }
-        for goes in [
-            "Write the gift card tests and run them: npm test must pass",
-            "Fix the failing test in cart.test.ts, then run the whole suite",
-            "Commit your work, push your branch and open a PR into dev",
-            "Merge dev into your branch and resolve the conflicts in cart.ts",
-            "Address the reviewer's comments on PR #14 and push",
-            "Open /checkout on dev and take a screenshot with a gift card applied",
-            "Read the CI log of PR #14, repair what fails, and push the fix",
-            "Refactor the checkout form into its own component, without changing what it does",
-            "Deploy it to dev and check that order 12 shows the discount",
-            "Write down in docs/checkout.md how a gift card is redeemed",
-            "Run the tests until a gift card pays an order. Don't merge into main.",
-            "Open the PR into dev (no migration). Merge and install nothing.",
-        ] {
-            assert_eq!(users_alone(goes), None, "held back: {goes}");
-        }
     }
 
     #[test]

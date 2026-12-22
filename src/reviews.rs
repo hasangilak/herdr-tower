@@ -125,6 +125,9 @@ pub struct Review {
     /// for commits pushed after it ("": its first).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub again_from: String,
+    /// Why nobody reads what was pushed since it agreed; empty: somebody does.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub unread: String,
     pub space: String,
     /// The session that opened the PR: its address and name.
     pub owner: String,
@@ -192,6 +195,9 @@ impl Review {
             base: self.base.clone(),
             why: if self.status == Status::Ended { self.line.clone() } else { String::new() },
         };
+        if self.status == Status::Agreed && !self.unread.is_empty() {
+            (b.status, b.sha, b.why) = (Status::Ended.word().into(), String::new(), self.unread.clone());
+        }
         b.line = match self.waiting() {
             true => format!("Review waits to open: {}", self.waits),
             false => chip_line(&b),
@@ -973,6 +979,7 @@ impl Book {
         let short = |s: &str| s.chars().take(7).collect::<String>();
         let line = format!("new commits since the agreement on {}: reviewed again at {}", short(was.agreed_on()), short(&pr.head_sha));
         r.again_from = was.agreed_on().to_string();
+        r.unread = String::new();
         r.head_sha = pr.head_sha.clone();
         if !pr.base.is_empty() {
             r.base = pr.base.clone();
@@ -1018,6 +1025,14 @@ impl Book {
         r.line = why.to_string();
         r.ended_ms = Some(now);
         r.step("ended", "", None, why, now);
+        Some(r.clone())
+    }
+
+    /// Agreed, then pushed to, and nobody is asked again (`why`): the PR
+    /// shows it as ended, and it is kept, for its space may review again.
+    pub fn unread(&mut self, key: &str, why: &str) -> Option<Review> {
+        let r = self.get_mut(key).filter(|r| r.status == Status::Agreed && r.unread != why)?;
+        r.unread = why.to_string();
         Some(r.clone())
     }
 

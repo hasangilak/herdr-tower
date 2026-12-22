@@ -698,9 +698,6 @@ impl Daemon {
     }
 }
 
-/// A PR its session made was merged (`by`: mac, phone:<device>, github):
-/// the session is queued that it was, so it can carry on, and the brain is
-/// told (as a report on work it handed out: through the focus).
 /// A stretch of time as the daemon's looks saw it: each look adds what
 /// passed since the one before, two minutes at most: hours the Mac slept
 /// or the tower was off count for nothing.
@@ -1343,6 +1340,9 @@ fn score_found(plans: &plans::Plans, gh: &std::path::Path, pr: &crate::prs::Pr, 
     crate::prscore::Scored { score: Some(s), validation, impact }
 }
 
+/// A PR its session made was merged (`by`: mac, phone:<device>, github):
+/// the session is queued that it was, so it can carry on, and the brain is
+/// told (as a report on work it handed out: through the focus).
 fn after_merge(sendq: &sendq::SendQueue, watches: &watch::Watches, pr: &crate::prs::Pr, by: &str) {
     let (who, whom) = match by {
         "mac" => ("the user", " from the Mac"),

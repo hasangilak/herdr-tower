@@ -1003,14 +1003,24 @@ question, or with `tower drive met` / `done` / `wait`.
   for word. Dismissed, it is a stop that new work of theirs there lifts too.
   Once answered it never comes again for the same reason: the view says it
   is still stuck.
-- **What only the user decides** never goes out on a note
-  (`drive::users_alone`: production, main, a migration, secrets, money,
-  infrastructure, deleting, a hold of theirs), however its tower reads the
-  note: the step is refused, and its tower told to raise it. The rule is
-  that of questions (`questions::reason_of`), less a session's daily work:
-  its branch pushed, its PR into dev, dev merged into its branch, a dev
-  deploy. It reads words, so a step that only names such a thing is refused
-  too.
+- **What only the user decides** never goes out on a note, however its tower
+  reads the note: the step is refused, and its tower told to raise it
+  (`crate::orders`). Judged is what a step tells its session to do: a merge
+  or push to a shared branch, a production deploy or release, a migration on
+  a shared database, a secret read or changed, money, something deleted or
+  overwritten, infrastructure, another's work, a hold of theirs lifted. Not
+  what it mentions: a review of a migration, a test of a delete button or
+  "merge nothing" goes out, and so does a session's daily work (its branch
+  pushed, its PR into dev, dev merged into its branch, a dev deploy without
+  a migration).
+  - A model reads each step (`orders::prompt`, on `[brains] model`, about
+    two seconds, the same words once) and quotes the words that order it;
+    the refusal shows them. Commands that merge, push to a shared branch or
+    lift a hold are refused by rule, whatever it says (`orders::by_rule`).
+  - A step it can't tell from its words ("go on with step 4") is refused
+    too, and its tower told to say in it what is to be done.
+  - Not read, not sent: no model, no answer within 30 seconds, or half an
+    answer. The user's own words are never read this way.
 - **The cap**: `notes_per_day` (24) notes a space, and as many steps on them;
   the view says so. None while any account is at
   `usage_stop` (90) percent of its 5-hour or weekly limit, or out of usage.
@@ -2342,7 +2352,9 @@ one are in `src/into_dev.rs`.
   hold <pr> "<words>"`, until `tower pr go <pr>`), a merge card held before
   its hold was kept with the PR included, or on dev deploys
   (`tower deploys wait`), since a merge into dev deploys it in most repos;
-- a PR with no reviewer, or whose review ended or got stuck; failing CI, or
+- a PR with no reviewer, or whose review ended or got stuck, or that was
+  pushed to after its agreement in a space that is closed or no longer
+  reviews (`Review::unread`; the review opens again once it does); failing CI, or
   none (CI where every check was skipped or neutral is none: it says nothing
   of the PR); conflicts; a draft; a merge GitHub refused at this commit;
 - a PR GitHub can't answer for (its diff is too long to read, whether it
@@ -2352,9 +2364,10 @@ one are in `src/into_dev.rs`.
   nothing counts, nor with that part of it down: how a PR stands, whether it
   merges and its files are each asked apart, and the trouble is the PR's own
   only when GitHub says so (a diff that is too long) or answers the same
-  about another PR (`its_own`). It asks about another one itself when none
-  was asked about for five minutes, a merged one too (`ask_another`); with
-  no other PR at all, GitHub's words decide;
+  about another PR (`its_own`). It asks about another one itself when it had
+  no answer about any for five minutes, a merged one too (`ask_another`):
+  another that fails as well is no answer. With no other PR at all,
+  GitHub's words decide;
 - a check its head commit had that is gone from GitHub's list and isn't back
   after fifteen minutes with nothing else running (`prs::Had`): the merge
   waits for it until then, across restarts, and is never made on the checks
