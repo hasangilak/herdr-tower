@@ -2022,6 +2022,14 @@ impl Book {
         })
     }
 
+    /// The card of what `a`'s session asks that went away with nobody's
+    /// answer, its last one: it may come back.
+    pub fn left_open(&self, a: &Asked, now: u64) -> Option<&Decision> {
+        let its = |c: &&Decision| c.turn_end && c.kind == a.kind && c.is_of(&a.who.address) && c.keyed(&a.key);
+        let lately = |c: &&Decision| c.closed_ms.is_some_and(|t| now.saturating_sub(t) < AGAIN_UNANSWERED_MS);
+        self.closed.iter().rev().find(its).filter(lately).filter(|c| c.unanswered() || c.state == State::Stopped)
+    }
+
     /// The answer of `id` was taken back before it went in to `who`: it
     /// waits for the user again, asked by those, and says so (`why`). They
     /// answered it, so it isn't said again. False: no decision has that id,
@@ -4303,6 +4311,24 @@ mod tests {
         let again = b.clone();
         assert!(b.sync_questions(&sets, &|_| State::Stopped, 3 * MIN).fresh.is_empty());
         assert_eq!(b, again, "once");
+    }
+
+    /// What was on a card counts when the same is asked again by the session it was of, within the
+    /// hour, and when nobody answered or dismissed it.
+    #[test]
+    fn only_a_card_nobody_answered_is_left_open() {
+        let asks = |session: &str| asked(&ends(session, "Shall I sort the list by name?")).unwrap();
+        for (over, left) in [(State::Answered, true), (State::Stopped, true), (State::Dismissed, false)] {
+            let mut b = Book::default();
+            b.sync_questions(&[asks("t1")], &|_| State::Stopped, MIN);
+            assert!(b.left_open(&asks("t1"), MIN).is_none(), "it is up");
+            b.sync_questions(&[], &|_| over, 2 * MIN);
+            assert_eq!(b.left_open(&asks("t1"), 3 * MIN).is_some(), left, "{over:?}");
+            assert!(b.left_open(&asks("t2"), 3 * MIN).is_none(), "another session's");
+            assert!(b.left_open(&asks("t1"), 2 * MIN + AGAIN_UNANSWERED_MS).is_none(), "long ago");
+            b.closed[0].answer = "Yes, by name.".into();
+            assert_eq!(b.left_open(&asks("t1"), 3 * MIN).is_some(), over == State::Stopped, "{over:?}, with an answer");
+        }
     }
 
     /// A question that ends on a name with an @: that is no session's address put behind a key.
