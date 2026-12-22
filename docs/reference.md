@@ -1494,7 +1494,10 @@ for **Herdr Core**, because the voice runs in a Herdr terminal.
   what finished, blocked or ended while it was down, for watched sessions and
   for sessions with an open job. A watch leaves the file in the same write
   that queues its report, so each finish is told once, and a report waits
-  (said out loud once) until the brain is there to take it.
+  (said out loud once) until the brain is there to take it. A session of
+  this Mac that stops at a prompt is said to be waiting for you only when it
+  still stands there after two and a half minutes and no card asks you (at `[tell]
+  level` `decisions` and `results`).
 - Every agent session's hooks (`tower hook agent claude|codex`, on
   SessionStart, UserPromptSubmit, Notification, PermissionRequest, Stop,
   StopFailure and SessionEnd) tell the daemon what each one does the moment

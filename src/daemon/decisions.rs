@@ -717,6 +717,27 @@ impl Decisions {
         lock(&self.book).open.iter().any(|d| d.told && !d.held() && d.sessions.iter().any(|w| w.address == address))
     }
 
+    /// An open decision asks the user about the prompt the session at
+    /// `address` stands at: its dialog's (`dialogs`: the sets of those it
+    /// shows), the one for what the tower can't read, or one a brain raised
+    /// about the session since `since_ms` (again, too). The merge of its PR, or what it asked at the
+    /// end of a turn, is about something else. On hold counts: it is the
+    /// user who put it there.
+    pub fn asks_about_prompt(&self, address: &str, dialogs: &[String], since_ms: u64) -> bool {
+        use crate::decisions::Kind;
+        lock(&self.book).open.iter().any(|d| {
+            d.sessions.iter().any(|w| {
+                w.address == address
+                    && match d.kind {
+                        Kind::Permission | Kind::Question => w.question_id.as_ref().is_some_and(|q| dialogs.contains(q)),
+                        Kind::Blocked => true,
+                        Kind::Choice | Kind::Raised => d.raised_by_a_brain() && d.last_ms >= since_ms,
+                        Kind::Merge | Kind::Failed => false,
+                    }
+            })
+        })
+    }
+
     /// The open decisions that stand for a question set.
     pub fn for_question(&self, set: &str) -> Vec<String> {
         lock(&self.book)
@@ -1735,6 +1756,29 @@ pub(super) mod tests {
         assert!(d.blocked(Some("boat".into()), who, "Asks whether to trust its folder site"), "told, the first time");
         assert!(d.told_for("t9"));
         assert!(!d.told_for("t8"), "another session's");
+    }
+
+    /// Which open card asks about the prompt a session stands at: its
+    /// dialog's, not another question of the session; one raised about it
+    /// since, for the first time or again, not one from before.
+    #[test]
+    fn a_card_about_the_prompt_is_told_from_the_sessions_others() {
+        let (a, d, _) = crate::daemon::asks::tests::deciding(|| Level::Decisions);
+        let ask = "Which of the two menus should I print?";
+        let set = a.waiting("tw-c1", "menu", None, ask, ask, "", false).unwrap();
+        let of = |ids: &[&str], since: u64| d.asks_about_prompt("tw-c1", &ids.iter().map(|i| i.to_string()).collect::<Vec<_>>(), since);
+        assert!(of(&[&set.id], 0), "its dialog's card");
+        assert!(!of(&[], 0) && !of(&["another"], 0), "a card for something else it asked");
+        let pause = || std::thread::sleep(std::time::Duration::from_millis(3));
+        let raised = || drop(d.raise(raise("shop", "tw-c1", "May it print both?")));
+        raised();
+        pause();
+        let since = crate::history::now_ms();
+        assert!(of(&[], 0) && !of(&[], since), "raised before it stopped there");
+        pause();
+        raised();
+        assert!(of(&[], since), "raised again since");
+        assert!(!d.asks_about_prompt("tw-c2", &[set.id.clone()], 0), "another session");
     }
 
     /// "In the PR cards in the queue let me write something if I want
