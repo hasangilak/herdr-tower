@@ -29,7 +29,7 @@ pub(super) fn hang() {
 }
 
 /// Longer than an answer has to stand still (`still::STOOD_MS`).
-const READ: u64 = 760;
+pub(super) const READ: u64 = 760;
 
 /// Since `at` so much time went by that the question may count as read: this
 /// machine stalled, and what the test is about can't be told.
@@ -64,14 +64,14 @@ fn before_it() -> Value {
     question("d1")
 }
 
-fn question(id: &str) -> Value {
+pub(super) fn question(id: &str) -> Value {
     let now = crate::history::now_ms();
     json!({ "id": id, "key": format!("raise:{id}"), "kind": "choice", "space": "shop", "sessions": [], "waiting": 1, "title": "Which logo?", "why": "design",
         "options": [{ "label": "The blue one", "why": "", "pick": true }, { "label": "The red one", "why": "" }], "prs": [], "first_ms": now - 90_000, "last_ms": now, "count": 1, "state": "open" })
 }
 
 /// A card whose session waits at a dialog: question set `q-<id>`.
-fn asked(id: &str, kind: &str) -> Value {
+pub(super) fn asked(id: &str, kind: &str) -> Value {
     let mut d = question(id);
     d["kind"] = json!(kind);
     d["question_id"] = json!(format!("q-{id}"));
@@ -81,7 +81,7 @@ fn asked(id: &str, kind: &str) -> Value {
 
 /// The dialog of `asked(id)`: `tabs` questions, each with the tower's two
 /// answers and the session's own two (`multi`: to tick).
-fn set(id: &str, kind: &str, tabs: usize, multi: bool) -> Value {
+pub(super) fn set(id: &str, kind: &str, tabs: usize, multi: bool) -> Value {
     let tab = |t: usize| json!({ "title": format!("Part {t}"), "question": format!("Question {t}?"), "options": [{ "label": "One" }, { "label": "Two" }], "multi": multi, "allows_other": true });
     let recs = |t: usize| json!({ "tab": t, "options": [{ "label": "Yes", "why": "", "choice": 0 }, { "label": "No", "why": "", "choice": 1 }] });
     json!({ "id": format!("q-{id}"), "session": "t5", "name": "menu", "kind": kind, "title": "Which one?", "status": "open", "decision": "escalate", "submit_state": if tabs > 1 { "answering" } else { "single" },
@@ -136,7 +136,7 @@ impl Win<'_> {
     /// Number key 1, with nothing in the message field: another test's window
     /// may have left its draft there (one run, one data folder), and with
     /// words in it a number is typed, not an answer.
-    fn key_1(&mut self) {
+    pub(super) fn key_1(&mut self) {
         let text = self.panel.read_with(self.cx, |p, _| p.text.clone());
         self.cx.update(|window, cx| text.update(cx, |t, cx| t.set_value("", window, cx)));
         self.draw();
@@ -194,7 +194,7 @@ impl Win<'_> {
 
     /// Card `id` was answered: its answer is on its way (the new card); in
     /// "As before" it was sent to a tower that isn't there, which it says.
-    fn answered(&mut self, id: &str) -> bool {
+    pub(super) fn answered(&mut self, id: &str) -> bool {
         let q = format!("q-{id}");
         self.panel.read_with(self.cx, |p, cx| {
             let sent = &p.tower.read(cx).acts.sent;
@@ -215,7 +215,7 @@ impl Win<'_> {
     }
 
     /// The first answer of card `id`, as its look draws it.
-    fn answer(&mut self, id: &str) -> Point<Pixels> {
+    pub(super) fn answer(&mut self, id: &str) -> Point<Pixels> {
         let names = [format!("answer-{id}-0"), format!("act-{id}-0"), format!("pick-q-{id}-0-0")];
         let drawn = names.iter().find_map(|n| self.at(n));
         drawn.unwrap_or_else(|| panic!("no answer of {id} is drawn")).center()
@@ -234,7 +234,7 @@ impl Win<'_> {
         self.read_again();
     }
 
-    fn read_again(&mut self) {
+    pub(super) fn read_again(&mut self) {
         let t = self.panel.read_with(self.cx, |p, _| p.tower.clone());
         t.update(self.cx, |t, cx| {
             t.read();
@@ -905,7 +905,7 @@ fn a_double_click_on_the_x_puts_one_card_away_on_a_spaces_page(cx: &mut TestAppC
 }
 
 /// Every look and window: the small panel and the full one, new and as before.
-const EVERY: [(Choice, bool); 4] = [(Choice::Night, false), (Choice::Night, true), (Choice::Before, false), (Choice::Before, true)];
+pub(super) const EVERY: [(Choice, bool); 4] = [(Choice::Night, false), (Choice::Night, true), (Choice::Before, false), (Choice::Before, true)];
 
 /// The answer a card has only just put under the pointer takes no press:
 /// nothing is sent, it says so there, and the next calm press goes in.
@@ -1071,8 +1071,13 @@ impl Win<'_> {
         self.draw();
     }
 
+    /// The pointer moves over the window: somebody is there.
+    pub(super) fn here(&mut self) {
+        self.cx.simulate_mouse_move(gpui::point(px(5.0), px(200.0)), None, Modifiers::default());
+    }
+
     /// Its dialog is `set` from now on.
-    fn asks(&mut self, card: Value, set: Value) {
+    pub(super) fn asks(&mut self, card: Value, set: Value) {
         write_sets(&self.dir, vec![card], vec![set], vec![]);
         self.read_again();
     }

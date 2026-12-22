@@ -214,6 +214,7 @@ impl Decisions {
                 s.decisions = list;
                 s.decisions_count = count;
                 s.decisions_held = held;
+                s.decisions_over = over_views(&b, now);
             });
             // One opened, closed, held or back: each mission counts what its
             // space needs (`needs`), so the missions are looked at now, not
@@ -1411,6 +1412,16 @@ impl Decisions {
 
 /// A decision that is over, written down (kind `decision`, for the record).
 /// The open decisions on hold as the state carries them, newest hold first.
+/// How long a decision that closed is still named in the state.
+const OVER_MS: u64 = 60_000;
+
+/// What closed in the last minute, newest first, and by whom.
+fn over_views(book: &Book, now: u64) -> Vec<Value> {
+    let mut over: Vec<&Decision> = book.closed.iter().filter(|d| d.closed_ms.is_some_and(|at| now.saturating_sub(at) < OVER_MS)).collect();
+    over.sort_by_key(|d| std::cmp::Reverse(d.closed_ms));
+    over.into_iter().take(20).map(|d| json!({ "id": d.id, "state": d.state.word(), "by": d.by, "answer": d.answer, "closed_ms": d.closed_ms })).collect()
+}
+
 fn held_views(book: &Book, muted: &[String]) -> Vec<Value> {
     // The tower's own holds (a merge raise waiting for its merge card) are no one's to see: the card is what shows.
     let mut held: Vec<&Decision> = book.open.iter().filter(|d| d.held() && d.hold.as_ref().is_none_or(|h| h.by != "tower")).collect();

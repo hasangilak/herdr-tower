@@ -25,6 +25,8 @@ pub(super) struct Kept(Rc<RefCell<Place>>);
 struct Place {
     /// The card, where it stands, and how far its list was scrolled.
     at: Option<(String, f32, f32)>,
+    /// How high it is.
+    high: f32,
     /// The card in the layout of this drawing.
     spot: Option<LayoutId>,
 }
@@ -48,6 +50,13 @@ pub(super) struct Stay {
     scroll: ScrollHandle,
 }
 
+impl Kept {
+    /// How high the open card was in the last drawing.
+    pub(super) fn high(&self) -> f32 {
+        self.0.borrow().high
+    }
+}
+
 impl Panel {
     pub(super) fn spot(&self, card: AnyElement) -> AnyElement {
         Spot { child: card, kept: self.kept.clone() }.into_any_element()
@@ -59,7 +68,7 @@ impl Panel {
         Stay {
             child: list.into_any_element(),
             kept: self.kept.clone(),
-            card: self.shown_open.as_ref().map(|id| format!("{scope:?}|{id}")),
+            card: self.in_place().map(|id| format!("{scope:?}|{id}")),
             free: self.still.acts() || !self.still.touched(AWAY),
             turned: self.still.turned(),
             scroll: scroll.clone(),
@@ -145,11 +154,15 @@ impl Stay {
             kept.at = None;
             return 0.0;
         };
-        let y = f32::from(window.layout_bounds(spot).origin.y);
+        let place = window.layout_bounds(spot);
+        let (y, top) = (f32::from(place.origin.y), f32::from(self.scroll.bounds().origin.y));
+        kept.high = f32::from(place.size.height);
         let now = self.scroll.offset();
         let stood = match &kept.at {
             // (The wheel takes it along by as much as it turned.)
             Some((had, stood, scrolled)) if had == card && !self.free => stood + if self.turned { f32::from(now.y) - scrolled } else { 0.0 },
+            // The next card, after one that was longer than the window: from its first line.
+            Some((had, ..)) if had != card => y.max(top),
             _ => y,
         };
         let by = stood - y;

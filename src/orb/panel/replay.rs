@@ -258,6 +258,57 @@ fn far(a: &Bounds<Pixels>, b: &Bounds<Pixels>) -> bool {
     d(a.origin.y, b.origin.y) > 2.0 || d(a.origin.x, b.origin.x) > 2.0
 }
 
+/// What the user aims at doesn't move while they are at it: whatever comes in,
+/// the answers of the open card stay where they are, at the top of its list
+/// and scrolled, in every view. (An answer that is another one by now may.)
+#[gpui::test]
+fn whatever_comes_the_open_cards_answers_stay(cx: &mut TestAppContext) {
+    use Comes::*;
+    let views = [(Choice::Night, Where::Panel), (Choice::Night, Where::All), (Choice::Night, Where::Space), (Choice::Before, Where::Panel), (Choice::Before, Where::All), (Choice::Before, Where::Space)];
+    for (look, at) in views {
+        for (id, scrolled) in [("d1", false), ("d2", false), ("d2", true), ("d3", false)] {
+            let mut cards = eight();
+            let i = cards.iter().position(|c| c["id"] == id).unwrap();
+            cards.rotate_left(i);
+            for (n, c) in cards.iter_mut().enumerate() {
+                c["first_ms"] = json!(c["last_ms"].as_u64().unwrap() - 900_000 + 1_000 * n as u64);
+            }
+            let mut world = World { cards, prs: vec![pr(57, "dev", "passing"), pr(58, "dev", "passing"), pr(59, "dev", "passing")], extra: 0, around: 0 };
+            let mut w = Win::open(cx, "stays", look, at != Where::Panel, world.cards.clone(), world.prs.clone());
+            if at != Where::Panel {
+                w.cx.simulate_resize(size(px(SMALL.0), px(SMALL.1)));
+            }
+            w.has(world.state(), &world.prs);
+            if at == Where::Space {
+                w.panel.update(w.cx, |p, cx| p.nav_to(crate::orb::nav::Scope::Space("shop".into()), cx));
+            }
+            w.draw();
+            w.here();
+            if scrolled {
+                let list = if at == Where::Panel { point(px(190.0), px(300.0)) } else { point(px(SMALL.0 - 120.0), px(300.0)) };
+                for _ in 0..3 {
+                    w.cx.simulate_event(ScrollEvent { position: list, delta: ScrollDelta::Pixels(point(px(0.0), px(-40.0))), ..Default::default() });
+                    w.draw();
+                }
+            }
+            assert_eq!(open_id(&mut w).as_deref(), Some(id), "{look:?} {at:?}");
+            let stand = |w: &mut Win| offers(w).into_iter().map(|o| (o.words, w.at(&o.place))).collect::<Vec<_>>();
+            let was = stand(&mut w);
+            assert!(!was.is_empty() && was.iter().all(|(_, b)| b.is_some()), "{look:?} {at:?} {id}: {was:?}");
+            // (A merge card's late words say something new to mind there: another answer.)
+            let comes: &[Comes] = if id == "d3" { &[Urgent, Around, Order, Settled, Around, Around, Settled] } else { &[Urgent, Around, Late, Order, Settled, Around, Around, Settled, Settled] };
+            for what in comes {
+                world.comes(*what, id);
+                w.has(world.state(), &world.prs);
+                w.draw();
+                let is = stand(&mut w);
+                let same = is.len() == was.len() && is.iter().zip(&was).all(|((a, x), (b, y))| a == b && x.zip(*y).is_some_and(|(x, y)| !far(&x, &y)));
+                assert!(same, "{look:?} {at:?} {id} scrolled {scrolled}: {what:?} moved its answers\n{was:?}\n{is:?}");
+            }
+        }
+    }
+}
+
 /// One round: every card is answered once, `seed` says what comes in when.
 pub(super) fn round(cx: &mut TestAppContext, look: Choice, at: Where, seed: usize, told: &mut Told) {
     crate::protocol::SENT.set(Some(vec![]));
@@ -273,6 +324,8 @@ pub(super) fn round(cx: &mut TestAppContext, look: Choice, at: Where, seed: usiz
         w.panel.update(w.cx, |p, cx| p.nav_to(crate::orb::nav::Scope::Space("shop".into()), cx));
         w.draw();
     }
+    // The next card comes as it does for the user.
+    w.panel.update(w.cx, |p, _| p.pauses = super::over::Pauses::REAL);
     // What a command of the user's said, at the top of the view.
     let notice = |w: &mut Win, n: usize| {
         let t = w.panel.read_with(w.cx, |p, _| p.tower.clone());
@@ -286,6 +339,14 @@ pub(super) fn round(cx: &mut TestAppContext, look: Choice, at: Where, seed: usiz
     let mut spent: Vec<(String, Instant)> = vec![];
     for k in 0..8 {
         w.draw();
+        // (What became of the card before stands there for a moment.)
+        for _ in 0..40 {
+            if open_id(&mut w).is_some() {
+                break;
+            }
+            wait(50);
+            w.draw();
+        }
         let Some(id) = open_id(&mut w) else { break };
         let list_of = offers(&mut w);
         if list_of.is_empty() {

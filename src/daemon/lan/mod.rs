@@ -1926,6 +1926,7 @@ impl Lan {
             o.remove("missions");
             o.remove("decisions");
             o.remove("decisions_held");
+            o.remove("decisions_over");
             // What the tower opened lately: each is a chat message and an `act` event.
             o.remove("acts");
         }
@@ -2123,8 +2124,8 @@ impl Lan {
         // What the state says besides its counter: only a change there is a `state` event.
         let mut said = stateless(&state);
         // The queue and the missions as last sent: each has its own event, sent when it changes.
-        let (mut decisions, mut count, mut missions, mut held) =
-            self.ctx.shared.with(|s| (s.decisions.clone(), s.decisions_count, s.missions.clone(), s.decisions_held.clone()));
+        let (mut decisions, mut count, mut missions, mut held, over) =
+            self.ctx.shared.with(|s| (s.decisions.clone(), s.decisions_count, s.missions.clone(), s.decisions_held.clone(), s.decisions_over.clone()));
         let net = self.network_now();
         let hello = json!({
             "api": API, "device": device.id, "voice": voice, "features": FEATURES,
@@ -2132,7 +2133,7 @@ impl Lan {
         });
         let mut ok = send(w, "hello", &hello)
             && send(w, "state", &state)
-            && send(w, "decisions", &decisions_event(&decisions, count, &held))
+            && send(w, "decisions", &decisions_event(&decisions, count, &held, &over))
             && send(w, "missions", &missions);
         let history = self.history.clone();
         let mut tail = Tail::end(&history);
@@ -2162,10 +2163,11 @@ impl Lan {
                     said = now;
                     ok = send(w, "state", &state);
                 }
-                let (d, c, m, h) = self.ctx.shared.with(|s| (s.decisions.clone(), s.decisions_count, s.missions.clone(), s.decisions_held.clone()));
+                let (d, c, m, h, over) =
+                    self.ctx.shared.with(|s| (s.decisions.clone(), s.decisions_count, s.missions.clone(), s.decisions_held.clone(), s.decisions_over.clone()));
                 if ok && (d != decisions || c != count || h != held) {
                     (decisions, count, held) = (d, c, h);
-                    ok = send(w, "decisions", &decisions_event(&decisions, count, &held));
+                    ok = send(w, "decisions", &decisions_event(&decisions, count, &held, &over));
                 }
                 if ok && m != missions {
                     missions = m;
@@ -2582,10 +2584,11 @@ fn thread_event(line: usize, entry: &Value) -> Option<Value> {
 }
 
 /// The `decisions` event: every open decision in queue order, each saying
-/// whether its space is muted, and how many are in the main queue.
-/// The `decisions` event: the queue, its count, and those on hold apart (not counted).
-fn decisions_event(list: &[Value], count: usize, held: &[Value]) -> Value {
-    json!({ "count": count, "decisions": list, "on_hold": held })
+/// whether its space is muted, and how many are in the main queue; those on
+/// hold apart (not counted), and those that closed in the last minute, with
+/// who answered each.
+fn decisions_event(list: &[Value], count: usize, held: &[Value], over: &[Value]) -> Value {
+    json!({ "count": count, "decisions": list, "on_hold": held, "over": over })
 }
 
 /// `t3`, `vps/t3`, a name: letters, digits, `-`, `_`, one `/`, starting

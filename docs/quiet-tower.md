@@ -762,6 +762,11 @@ card, means the card is still the user's but not now. Holding it
   others, newest hold first (left out of the phone's state, as `decisions`
   is: the phone has them in `GET /v1/decisions`' `on_hold` and the
   `decisions` event).
+- `decisions_over`: those that closed in the last minute, newest first:
+  `{id, state, by, answer, closed_ms}`. A window that still shows such a card
+  says for a moment what became of it ("Answered on your phone: Yes") before
+  the next one takes its place. The phone has them in the `decisions`
+  event's `over`.
 - `questions` is unchanged.
 
 `decisions.json`: `{"open": [Decision], "closed": [Decision], "settled_prs":

@@ -79,9 +79,12 @@ mod day;
 mod cli;
 mod gallery;
 mod held;
+#[cfg(test)]
+mod held_tests;
 mod hold;
 mod home;
 mod launch;
+mod over;
 mod phone;
 mod prchip;
 mod projects;
@@ -205,6 +208,9 @@ pub struct Panel {
     day: day::DayUi,
     /// The open card as it came up: what comes later waits (`held`).
     held: Option<held::Held>,
+    /// What stands in the place of the card before, for a moment (`over`), and for how long.
+    over: Option<over::Over>,
+    pauses: over::Pauses,
     /// Where that card stands: what changes around it doesn't move it (`stay`).
     kept: stay::Kept,
     /// The open card's answers that are in view, by their number key: the
@@ -442,6 +448,8 @@ impl Panel {
             shown_open: None,
             shown_face: None,
             held: None,
+            over: None,
+            pauses: Default::default(),
             kept: Default::default(),
             merge_face: None,
             day: day::DayUi::default(),
@@ -945,6 +953,10 @@ impl Panel {
         let other = self.asks.other_focused(window, cx).is_some() || self.editing_goal(window, cx);
         self.still.touch();
         let Some(n) = home::answer_key(&ev.keystroke.key, modified, empty, other) else { return };
+        if self.over.is_some() {
+            // The card it was meant for is over, and the next isn't there yet.
+            return cx.stop_propagation();
+        }
         let counts = |this: &mut Self, cx: &mut Context<Self>| match this.key_counts(n, cx) {
             Some(counts) => counts,
             None => !(this.fresh() && this.shown_open.is_some()),
@@ -1033,6 +1045,7 @@ impl Render for Panel {
             .child(self.still.watch(cx.weak_entity()))
             .child(body)
             .children(self.still.said(self.shown_open.as_deref()))
+            .child(self.still.wakes(cx.weak_entity()))
             // Timed only while a test drives it (`drive`).
             .when(super::drive::file().is_some(), |el| el.child(gpui::canvas(|_, _, _| {}, |_, _, _, _| super::drive::frame_ends()).absolute().size_0()))
     }

@@ -19,14 +19,14 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Context, FontWeight, SharedString, WeakEntity, canvas, div, px, rgb};
+use gpui::{AnyElement, App, Context, FontWeight, SharedString, WeakEntity, canvas, div, px};
 use gpui_kit::component::{h_flex, v_flex};
 
 use super::card::{pr_facts, stake_word};
 use super::home::{Once as _, meta_row};
 use super::prchip::Line;
 use super::{CYAN, Panel, ROSE};
-use crate::orb::look;
+use crate::orb::look::{self, rgb};
 use crate::orb::model::{Decision, Kind};
 use crate::questions::QuestionSet;
 
@@ -50,7 +50,9 @@ type Rooms = Rc<RefCell<HashMap<&'static str, (f32, f32)>>>;
 pub(super) struct Held {
     /// What it asks and what the user did on it: another one is another card.
     key: String,
-    d: Decision,
+    pub d: Decision,
+    /// The view it is open in.
+    pub scope: String,
     set: Option<QuestionSet>,
     /// Its PRs' descriptions.
     about: HashMap<String, (Option<String>, Option<crate::describe::Described>)>,
@@ -163,7 +165,8 @@ impl Panel {
         let order = self.card_answers(live, cx).into_iter().map(|a| a.label).collect();
         let stood = standing(live, &lines);
         let about = lines.into_iter().map(|l| (l.key, (l.pr.body, l.pr.described))).collect();
-        self.held = Some(Held { key, d: live.clone(), set, about, order, stood, news: News::None, rooms: Rooms::default(), over: Rc::default(), cut: false });
+        let scope = format!("{:?}", self.tower.read(cx).nav.scope);
+        self.held = Some(Held { key, scope, d: live.clone(), set, about, order, stood, news: News::None, rooms: Rooms::default(), over: Rc::default(), cut: false });
         live.clone()
     }
 
@@ -267,6 +270,11 @@ impl Panel {
     /// what is, and does nothing else.
     pub(super) fn stale(&self) -> bool {
         self.held.as_ref().is_some_and(Held::stale)
+    }
+
+    #[cfg(test)]
+    pub(super) fn news(&self) -> News {
+        self.held.as_ref().map_or(News::None, |h| h.news)
     }
 
     /// The card as it is now, with everything that came in.

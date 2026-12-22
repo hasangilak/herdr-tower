@@ -1449,6 +1449,13 @@ enough to do it:
      not when the space is unmuted either, as on the Mac.
 4. An id that was in the last event and is not in this one is over
    (answered, dismissed, stopped): take its card and its notification away.
+   What became of it is in the event's `over`, those that closed in the last
+   minute, newest first: `{"id", "state": "answered" | "stopped" |
+   "dismissed", "by": "mac" | "phone:<device>" | ... ("" when nobody's
+   answer closed it), "answer", "closed_ms"}`. An app that shows the card
+   just then can say it in its place for a moment ("Answered on your Mac:
+   Yes"). One whose answer is still going in is in `decisions`, with
+   `state` `answering` and its `by` and `answer`.
 
 The stream sends a `decisions` event right after `hello` and `state`, so an
 app that was away catches up on connecting with the same rule: what it has

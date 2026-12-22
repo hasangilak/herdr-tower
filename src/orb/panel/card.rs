@@ -1198,8 +1198,9 @@ impl Panel {
     pub(super) fn cards(&mut self, queue: &[Decision], here: bool, empty: &str, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let g = glass();
         let now = history::now_ms();
+        let over = self.just_over(queue, cx);
         let focus = self.tower.read(cx).deck.at(queue);
-        let open = model::open_card(queue, focus.as_deref()).cloned();
+        let open = model::open_card(queue, focus.as_deref()).filter(|_| over.is_none()).cloned();
         if let Some(d) = &open {
             // It stays until it is answered or left, whatever comes in.
             self.tower.update(cx, |t, _| t.deck.shows(&d.id));
@@ -1211,14 +1212,17 @@ impl Panel {
         if self.shown_face.as_ref().map(|(f, _)| f) != face.as_ref() {
             self.shown_face = face.map(|f| (f, std::time::Instant::now()));
         }
-        let Some(d) = open else {
-            return if queue.iter().any(|d| d.state == Stage::Answering) { self.on_its_way(queue, cx) } else if empty.is_empty() { vec![] } else { vec![super::home::empty_box(empty)] };
+        let card = match (&open, over) {
+            (_, Some(over)) => over,
+            (Some(d), None) => self.decision_card_new(d, here, now, cx),
+            _ if queue.iter().any(|d| d.state == Stage::Answering) => return self.on_its_way(queue, cx),
+            _ if empty.is_empty() => return vec![],
+            _ => return vec![super::home::empty_box(empty)],
         };
         // (Nothing that can come or go stands above it: `urgent_line` is in the line over the queue.)
-        let card = self.decision_card_new(&d, here, now, cx);
         let mut items: Vec<AnyElement> = vec![self.spot(card)];
         items.extend(self.on_its_way(queue, cx));
-        let rest: Vec<Decision> = queue.iter().filter(|x| x.yours() && x.id != d.id).cloned().collect();
+        let rest: Vec<Decision> = queue.iter().filter(|x| x.yours() && open.as_ref().is_none_or(|d| x.id != d.id)).cloned().collect();
         if !rest.is_empty() {
             items.push(div().px(px(4.0)).pt(px(6.0)).text_size(px(12.5)).text_color(g.muted).child(if rest.len() == 1 { "1 more after this".to_string() } else { format!("{} more after this", rest.len()) }).into_any_element());
             let mut rows = v_flex().w_full().rounded(px(14.0)).bg(rgba(SOFT)).overflow_hidden();

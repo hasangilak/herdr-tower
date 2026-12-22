@@ -19,11 +19,11 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Bounds, ClickEvent, Context, FontWeight, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent, SharedString, Stateful, WeakEntity, anchored, canvas, deferred, div, point, px, rgb};
+use gpui::{AnyElement, Bounds, ClickEvent, Context, FontWeight, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent, SharedString, Stateful, WeakEntity, anchored, canvas, deferred, div, point, px};
 
 use super::home::settled;
 use super::{AMBER, Panel, glass};
-use crate::orb::look;
+use crate::orb::look::{self, rgb};
 
 /// How long an answer has to stand still before a press on it counts.
 pub(super) const STOOD_MS: u64 = 700;
@@ -132,6 +132,10 @@ struct Places {
     /// The user's last press beside the open card's buttons: what moves
     /// right after moves by their own hand.
     acted: Option<Instant>,
+    /// An answer changed, or moved, in this drawing: it isn't drawn as one that waits yet.
+    stirred: bool,
+    /// When the next answer has stood long enough: drawn again then.
+    wakes: Option<Instant>,
     /// The last press that counted: what goes after it went by the user's own hand.
     went: Option<Instant>,
     down: Down,
@@ -160,6 +164,7 @@ impl Places {
     #[allow(clippy::too_many_arguments)]
     fn drawn(&mut self, id: SharedString, key: Option<usize>, what: String, bounds: Bounds<Pixels>, offset: f32, shown: bool, now: Instant) {
         let turned = self.turned;
+        let since_when = self.marks.get(&id).map(|m| m.since);
         let mark = |since, was, scrolled| Mark { bounds, offset, shown, what: what.clone(), key, since, was, scrolled, frame: self.frame };
         let next = match self.marks.get(&id) {
             None => mark(now, No::New, None),
@@ -180,6 +185,8 @@ impl Places {
                 }
             }
         };
+        // (One that is new was drawn paler already: `young`.)
+        self.stirred |= since_when.is_some_and(|had| had != next.since);
         self.marks.insert(id, next);
     }
 
@@ -343,6 +350,41 @@ impl Still {
         .into_any_element()
     }
 
+    /// Button `id` takes no press yet: it is drawn paler until it does.
+    fn young(&self, id: &SharedString) -> bool {
+        self.0.borrow().marks.get(id).is_none_or(|m| (m.since.elapsed().as_millis() as u64) < STOOD_MS)
+    }
+
+    /// Painted after the buttons: the window is drawn again once they take a
+    /// press, and at once when one of them has just moved.
+    pub(super) fn wakes(&self, panel: WeakEntity<Panel>) -> AnyElement {
+        let places = self.0.clone();
+        canvas(
+            |_, _, _| {},
+            move |_, _, window, cx| {
+                let mut p = places.borrow_mut();
+                if std::mem::take(&mut p.stirred) {
+                    let panel = panel.clone();
+                    window.on_next_frame(move |_, cx| {
+                        let _ = panel.update(cx, |_, cx| cx.notify());
+                    });
+                }
+                let (now, stood) = (Instant::now(), Duration::from_millis(STOOD_MS + 5));
+                let next = p.marks.values().filter(|m| m.frame == p.frame).map(|m| m.since + stood).filter(|at| *at > now).min();
+                let Some(at) = next.filter(|at| p.wakes.is_none_or(|w| w <= now || w > *at)) else { return };
+                p.wakes = Some(at);
+                cx.spawn(async move |cx| {
+                    cx.background_executor().timer(at - now).await;
+                    let _ = panel.update(cx, |_, cx| cx.notify());
+                })
+                .detach();
+            },
+        )
+        .absolute()
+        .size_0()
+        .into_any_element()
+    }
+
     /// The word about a press that didn't count, at the button it landed on.
     /// It takes no press itself, and goes with its card (`open`: the one that shows).
     pub(super) fn said(&self, open: Option<&str>) -> Option<AnyElement> {
@@ -404,7 +446,8 @@ impl Panel {
         // It says its words under what the card asks: under another question the same "Yes" is another answer.
         let face = self.shown_face.as_ref().filter(|_| takes != Takes::Beside).map_or("", |(face, _)| face.as_str());
         let what = format!("{}\u{1d}{face}", what.into());
-        el.relative().child(self.still.mark(id.clone(), key, what)).on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+        let waits = !matches!(takes, Takes::Typed | Takes::Beside) && self.still.young(&id);
+        el.relative().when(waits, |el| el.opacity(0.6)).child(self.still.mark(id.clone(), key, what)).on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
             if this.counts(&id, ev, takes, cx) {
                 then(this, cx)
             }

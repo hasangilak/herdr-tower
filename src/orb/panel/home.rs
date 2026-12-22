@@ -1123,11 +1123,12 @@ impl Panel {
         }
         let g = glass();
         let now = history::now_ms();
+        let over = self.just_over(queue, cx);
         let (focus, picked, receipts): (Option<String>, Option<String>, Vec<model::Receipt>) = {
             let deck = &self.tower.read(cx).deck;
             (deck.at(queue), deck.focus.clone(), deck.receipts(now).into_iter().cloned().collect())
         };
-        let open = model::open_card(queue, focus.as_deref()).cloned();
+        let open = model::open_card(queue, focus.as_deref()).filter(|_| over.is_none()).cloned();
         if let Some(d) = &open {
             // It stays until it is answered or left, whatever comes in.
             self.tower.update(cx, |t, _| t.deck.shows(&d.id));
@@ -1150,6 +1151,8 @@ impl Panel {
             let card = self.decision_card(d, tag, now, cx);
             items.push(self.spot(card));
         }
+        let place = open.is_some() || over.is_some();
+        items.extend(over.map(|el| self.spot(el)));
         if !receipts.is_empty() {
             self.tick_receipts(cx);
         }
@@ -1197,8 +1200,8 @@ impl Panel {
         for d in queue.iter().filter(|d| d.state == Stage::Answering) {
             items.push(self.sending_card(d, cx));
         }
-        if let Some(d) = &open {
-            let rest: Vec<&Decision> = queue.iter().filter(|x| x.yours() && x.id != d.id).collect();
+        if place {
+            let rest: Vec<&Decision> = queue.iter().filter(|x| x.yours() && open.as_ref().is_none_or(|d| x.id != d.id)).collect();
             if !rest.is_empty() {
                 items.push(bay_label(&rest_label(rest.len())).pt(px(6.0)).into_any_element());
             }
