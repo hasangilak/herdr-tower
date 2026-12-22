@@ -394,7 +394,7 @@ mod tests {
 
     /// What the sweep would find now, on a copy of the real `prs.json` and
     /// the sessions here (it asks GitHub, and writes only the copy):
-    /// `HERDER_TOWER_PRS_COPY=<copy> cargo test sweep_on_a_live_copy -- --ignored --nocapture`.
+    /// `HERDER_TOWER_GH=$(which gh) HERDER_TOWER_PRS_COPY=<copy> cargo test sweep_on_a_live_copy -- --ignored --nocapture`.
     #[test]
     #[ignore]
     fn sweep_on_a_live_copy() {

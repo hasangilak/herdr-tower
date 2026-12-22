@@ -964,7 +964,7 @@ pub fn open(p: &Plan, by: Option<&str>, each: &mut dyn FnMut(&Value)) -> Result<
         }
         false => None,
     };
-    let me = std::env::current_exe()?;
+    let me = crate::config::this_program()?;
     let mut started = vec![];
     for s in &p.sessions {
         // One act for the whole space, kept below: not one per session.

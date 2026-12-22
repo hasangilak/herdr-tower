@@ -18,10 +18,13 @@ const OLD_KEYS: &[(&str, &str)] =
 
 /// Herdr's settings folder.
 pub fn herdr_app_dir() -> PathBuf {
-    std::env::var_os("HERDR_APP_HOME").map(PathBuf::from).unwrap_or_else(|| config::home().join(".config/herdr-app"))
+    std::env::var_os("HERDR_APP_HOME").map(PathBuf::from).or_else(|| config::tests_own("herdr-app")).unwrap_or_else(|| config::home().join(".config/herdr-app"))
 }
 
 pub fn install(keys: bool) -> Result<()> {
+    if cfg!(test) {
+        anyhow::bail!("tests never install");
+    }
     // 1. The binary, at a stable path for hooks and the orb.
     let bin = config::home().join(".local/bin/tower");
     let me = std::env::current_exe()?;

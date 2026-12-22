@@ -232,6 +232,9 @@ fn spent(got: &Result<String>) -> bool {
 
 /// Asks the model once on `account` (None: Claude Code's own login).
 fn ask_on(prompt: &str, account: Option<&str>, limit: Duration) -> Result<String> {
+    if cfg!(test) {
+        anyhow::bail!("tests never run claude");
+    }
     let cfg = crate::config::Config::load()?;
     let cca = crate::accounts::cca_bin();
     let argv = crate::ticket::argv(cca.as_deref().filter(|_| account.is_some()), account, &cfg.brains.model);

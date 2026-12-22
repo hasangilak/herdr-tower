@@ -781,6 +781,10 @@ pub struct Mission {
     /// A session of it is at work (set by `Missions::settle`).
     #[serde(skip)]
     pub at_work: bool,
+    /// Its sessions that can't go on, though no open card asks the user
+    /// about them (set by `Missions::stand`).
+    #[serde(skip)]
+    pub stands: Vec<Stands>,
     #[serde(deserialize_with = "or_default")]
     pub report: String,
     pub sessions: Vec<Member>,
@@ -937,7 +941,20 @@ impl Mission {
     }
 }
 
+/// A session that waits for an answer nobody is asked for now.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Stands {
+    pub name: String,
+    /// The user put its card on hold.
+    pub held: bool,
+}
+
 impl Request {
+    /// It was dropped: over, and not done.
+    pub fn dropped(&self) -> bool {
+        self.state == "abandoned"
+    }
+
     /// Nothing of it is left to do: done, closed or dropped, or every task of it is.
     pub fn finished(&self) -> bool {
         matches!(self.state.as_str(), "done" | "closed" | "abandoned") || (self.total > 0 && self.done >= self.total)
@@ -967,6 +984,7 @@ impl Mission {
     /// How its chip (and its row in the sidebar) is marked.
     pub fn chip(&self) -> Chip {
         match (self.needs, self.mute) {
+            (0, _) if !self.stands.is_empty() => Chip::Stands,
             (0, _) if self.at_work => Chip::Working,
             (0, _) => Chip::Done,
             (n, true) => Chip::Muted(n),
@@ -1161,6 +1179,8 @@ pub struct Marks {
 pub enum Chip {
     Yours(usize),
     Muted(usize),
+    /// A session of it can't go on, and no open card asks about it.
+    Stands,
     Working,
     Done,
 }
@@ -1353,6 +1373,26 @@ impl Missions {
         }
     }
 
+    /// A blocked session isn't at work, though no open card names it: its
+    /// card is on hold (`held`), or was put away, or there never was one.
+    /// Only one the tower is answering (`answering`, by address) goes on by
+    /// itself. `asked`: the sessions the daemon's state still has a card for,
+    /// so that one answered, dismissed or held here just now isn't said to
+    /// have none. (`settle` counts them all as at work, as the look before does.)
+    pub fn stand(&mut self, all: &[Decision], held: &[Decision], answering: &HashSet<String>, asked: &HashSet<String>) {
+        let names = |list: &[Decision], addr: &str| list.iter().any(|d| d.sessions.iter().any(|s| s.waiting && s.address == addr));
+        for m in &mut self.open {
+            let answered = |s: &Member| answering.contains(&s.address) || all.iter().any(|d| d.state == Stage::Answering && d.sessions.iter().any(|x| x.address == s.address));
+            m.at_work = m.sessions.iter().any(|s| s.status == "working" || s.runs_job() || (s.status == "blocked" && answered(s)));
+            m.stands = m
+                .sessions
+                .iter()
+                .filter(|s| s.status == "blocked" && !is_tower(&s.name) && !answered(s) && !asked.contains(&s.address) && !all.iter().any(|d| d.yours() && names(std::slice::from_ref(d), &s.address)))
+                .map(|s| Stands { name: if s.name.is_empty() { s.address.clone() } else { s.name.clone() }, held: names(held, &s.address) })
+                .collect();
+        }
+    }
+
     /// The open spaces as the chips show them: what needs the user first,
     /// then what works, then what rests (as listed within each).
     pub fn chips(&self) -> Vec<(&Mission, Chip)> {
@@ -1360,8 +1400,9 @@ impl Missions {
         out.sort_by_key(|(_, c)| match c {
             Chip::Yours(_) => 0,
             Chip::Muted(_) => 1,
-            Chip::Working => 2,
-            Chip::Done => 3,
+            Chip::Stands => 2,
+            Chip::Working => 3,
+            Chip::Done => 4,
         });
         out
     }
@@ -1462,6 +1503,38 @@ pub fn adapt_missions(spaces: &Spaces, live: &[Live], known: &[String], agents: 
         }
     }
     out
+}
+
+/// Since when each session waits on its own screen, as this window saw it: the
+/// tower needs a moment to read what a dialog asks, and answers most itself.
+#[derive(Default)]
+pub struct Stopped(Option<HashMap<String, u64>>);
+
+impl Stopped {
+    /// How long one that just stopped still counts as moving.
+    const MOMENT_MS: u64 = 20_000;
+
+    /// A state came in at `now`. What the first one has may wait since long ago.
+    pub fn sees(&mut self, state: &Value, now: u64) {
+        let known = self.0.take();
+        let since = if known.is_some() { now } else { 0 };
+        let known = known.unwrap_or_default();
+        let spaces = state["missions"]["spaces"].as_array().into_iter().flatten().flat_map(|m| m["sessions"].as_array().into_iter().flatten());
+        let all = spaces.chain(state["agents"].as_array().into_iter().flatten()).filter(|s| s["status"] == "blocked");
+        self.0 = Some(all.filter_map(|s| s["address"].as_str()).map(|a| (a.to_string(), known.get(a).copied().unwrap_or(since))).collect());
+    }
+
+    /// Those (by address) that stopped a moment ago. (An open
+    /// window draws itself every second, so it sees the moment end.)
+    pub fn just(&self, now: u64) -> impl Iterator<Item = String> + '_ {
+        self.0.iter().flatten().filter(move |(_, at)| now.saturating_sub(**at) < Self::MOMENT_MS).map(|(a, _)| a.clone())
+    }
+}
+
+/// The sessions (by address) the daemon's state has a card of the user's for.
+pub fn asked(state: &Value) -> HashSet<String> {
+    let sessions = state["decisions"].as_array().into_iter().flatten().flat_map(|d| d["sessions"].as_array().into_iter().flatten());
+    sessions.filter(|s| s["waiting"] != false).filter_map(|s| s["address"].as_str().map(String::from)).collect()
 }
 
 /// The spaces, with what each needs: the state's own when it has them, else
@@ -1852,9 +1925,161 @@ pub struct Deck {
     /// Those whose answer was going in when last looked at.
     going: HashSet<String>,
     receipts: Vec<Receipt>,
+    /// The card showing: it stays so until it is answered or left.
+    showing: Option<String>,
+    /// What was answered here lately, newest last: each can be taken back
+    /// until it goes (`Left`).
+    left: Vec<Left>,
+    /// How many answers were given here (`Left::n`).
+    given: u64,
+    /// Cards whose answer didn't go, and why.
+    trouble: HashMap<String, String>,
+}
+
+/// How long an answer given here waits for an Undo before it goes.
+pub const TAKE_BACK_MS: u64 = 4000;
+
+/// What an answer sends to the daemon once it goes.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Send {
+    /// `tower answer`: a decision's or a question set's.
+    Answer { target: String, body: Value },
+    /// These PRs of a merge card, in order (`crate::daemon::merges`).
+    Merge { card: String, prs: Vec<String> },
+    /// One PR, at the commit its card showed (`sha`): with another one there
+    /// by now it is refused, and its card is back (`crate::prs::merge`).
+    /// `anyway`: although a check fails.
+    MergeOne { key: String, repo: String, number: u64, sha: String, anyway: bool },
+}
+
+impl Send {
+    /// Sends it (blocking: from the background).
+    pub fn go(self) -> anyhow::Result<()> {
+        match self {
+            Send::Answer { target, body } => crate::answers::answer(&target, body, true).map(|_| ()),
+            Send::Merge { card, prs } => {
+                let r = crate::protocol::send(&crate::protocol::Request::MergeChain { action: "start".into(), id: String::new(), card, prs, by: "mac".into() })?;
+                if !r.ok {
+                    anyhow::bail!("{}", r.error.unwrap_or_else(|| "the tower said no".into()));
+                }
+                Ok(())
+            }
+            Send::MergeOne { key, repo, number, sha, anyway } => {
+                if sha.is_empty() {
+                    anyhow::bail!("Not merged: the tower hasn't looked at this pull request yet.");
+                }
+                if let Err(e) = crate::prs::merge(&crate::prs::gh_bin(), &repo, number, &sha, anyway) {
+                    anyhow::bail!("Not merged: {}", e.message());
+                }
+                // The daemon asks GitHub too, then tells the session and the brain.
+                let _ = crate::protocol::send(&crate::protocol::Request::PrMerged { pr: key, by: "mac".into() });
+                Ok(())
+            }
+        }
+    }
+}
+
+/// An answer given here: the line that says so, and what it sends.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Left {
+    /// The decision it answers.
+    pub id: String,
+    /// Which answer it is: one given again after an Undo is another.
+    pub n: u64,
+    pub said: String,
+    /// "Always" is offered with it.
+    pub rule: Option<RuleOffer>,
+    pub at_ms: u64,
+    /// None once it went.
+    pub send: Option<Send>,
+}
+
+impl Left {
+    /// It can still be taken back.
+    pub fn open(&self, now_ms: u64) -> bool {
+        self.send.is_some() && now_ms.saturating_sub(self.at_ms) < TAKE_BACK_MS
+    }
+
+    /// How long its line shows: until it goes, longer while it offers a rule.
+    fn life(&self) -> u64 {
+        if self.rule.is_some() { RULE_MS } else { TAKE_BACK_MS }
+    }
 }
 
 impl Deck {
+    /// Which card to show of `queue`: the one picked, else the one showing
+    /// (`open_card` falls back to the first when it is gone).
+    pub fn at(&self, queue: &[Decision]) -> Option<String> {
+        let live = |id: &&String| queue.iter().any(|d| d.yours() && d.id == **id);
+        self.focus.as_ref().filter(live).or(self.showing.as_ref().filter(live)).cloned()
+    }
+
+    /// This card shows now.
+    pub fn shows(&mut self, id: &str) {
+        if self.showing.as_deref() != Some(id) {
+            self.showing = Some(id.to_string());
+        }
+    }
+
+    /// The queue was left (closed, another view): the next look starts at its first card.
+    pub fn look_away(&mut self) {
+        (self.showing, self.focus) = (None, None);
+    }
+
+    /// An answer was given to `id` here: it goes after `TAKE_BACK_MS`
+    /// (`goes`, with the number it returns), unless it is taken back.
+    pub fn leave(&mut self, id: &str, said: String, rule: Option<RuleOffer>, send: Send, now_ms: u64) -> u64 {
+        self.left.retain(|l| l.send.is_some() || now_ms.saturating_sub(l.at_ms) < RULE_MS);
+        for l in &mut self.left {
+            l.rule = None;
+        }
+        self.trouble.remove(id);
+        self.look_away();
+        self.given += 1;
+        self.left.push(Left { id: id.to_string(), n: self.given, said, rule, at_ms: now_ms, send: Some(send) });
+        self.given
+    }
+
+    /// Undo: it is not sent, and its card is the one showing. False when it went already.
+    pub fn take_back(&mut self, id: &str) -> bool {
+        let Some(i) = self.left.iter().position(|l| l.id == id && l.send.is_some()) else { return false };
+        self.left.remove(i);
+        (self.focus, self.showing) = (None, Some(id.to_string()));
+        true
+    }
+
+    /// The moment of answer `n` to `id` is over: what to send now (None: it
+    /// was taken back; another answer given since has its own moment).
+    pub fn goes(&mut self, id: &str, n: u64) -> Option<Send> {
+        self.left.iter_mut().find(|l| l.id == id && l.n == n && l.send.is_some())?.send.take()
+    }
+
+    /// It didn't go: its line is over, and its card says why.
+    pub fn failed(&mut self, id: &str, why: String) {
+        self.left.retain(|l| l.id != id);
+        self.trouble.insert(id.to_string(), why);
+    }
+
+    /// Why the last answer to `id` didn't go.
+    pub fn trouble(&self, id: &str) -> Option<&str> {
+        self.trouble.get(id).map(String::as_str)
+    }
+
+    /// A new try: what went wrong before is over.
+    pub fn settle(&mut self, id: &str) {
+        self.trouble.remove(id);
+    }
+
+    /// The last answer given here, while its line shows.
+    pub fn last_left(&self, now_ms: u64) -> Option<Left> {
+        self.left.last().filter(|l| now_ms.saturating_sub(l.at_ms) < l.life()).cloned()
+    }
+
+    /// The decisions whose answer can still be taken back.
+    pub fn leaving_ids(&self) -> HashSet<String> {
+        self.left.iter().filter(|l| l.send.is_some()).map(|l| l.id.clone()).collect()
+    }
+
     /// Picks a card: it is the open one while it is the user's.
     pub fn pick(&mut self, id: &str) {
         self.focus = Some(id.to_string());
@@ -1880,6 +2105,9 @@ impl Deck {
 
     /// The user took a receipt's offer: it says so for a moment, and offers nothing more.
     pub fn rule_asked(&mut self, id: &str, now_ms: u64) {
+        if let Some(l) = self.left.iter_mut().find(|l| l.id == id) {
+            (l.said, l.rule) = ("The tower makes it a rule".into(), None);
+        }
         if let Some(r) = self.receipts.iter_mut().find(|r| r.id == id) {
             (r.text, r.rule, r.at_ms) = ("Asked the tower to make it a rule.".into(), None, now_ms);
         }
@@ -1919,6 +2147,7 @@ impl Deck {
         if self.focus.as_ref().is_some_and(|f| !all.iter().any(|d| d.yours() && &d.id == f)) {
             self.focus = None;
         }
+        self.trouble.retain(|id, _| live.contains(id));
         self.going = all.iter().filter(|d| d.state == Stage::Answering).map(|d| d.id.clone()).collect();
         self.seen = live;
         added
@@ -2409,6 +2638,23 @@ mod tests {
         let mut busy = waits("q", "anna", "t4");
         busy.sessions[0].waiting = false;
         assert!(missions(&state, &spaces, &live, &known, &[busy]).open[2].at_work);
+        // anna's session is blocked, and no open card says so: it stands still, it isn't moving.
+        let still = |all: &[Decision], held: &[Decision], answering: &[&str]| {
+            let mut m = missions(&state, &spaces, &live, &known, all);
+            m.stand(all, held, &answering.iter().map(|a| a.to_string()).collect(), &HashSet::new());
+            (m.open[2].at_work, m.open[2].chip(), m.open[2].stands.iter().map(|s| s.held).collect::<Vec<_>>())
+        };
+        assert_eq!(still(&[], &[], &[]), (false, Chip::Stands, vec![false]));
+        assert_eq!(still(&[], &[waits("q", "anna", "t4")], &[]), (false, Chip::Stands, vec![true]), "its card is on hold");
+        assert_eq!(still(&[waits("q", "anna", "t4")], &[], &[]), (false, Chip::Yours(1), vec![]), "its card is open: that says it");
+        assert_eq!(still(&[], &[], &["t4"]), (true, Chip::Working, vec![]), "the tower answers it itself");
+        assert_eq!(still(&[Decision { state: Stage::Answering, ..waits("q", "anna", "t4") }], &[], &[]).0, true, "your answer goes in");
+        // Dismissed or held here a moment ago: the daemon's state still has its card.
+        let kept = json!({ "decisions": [{ "id": "q", "sessions": [{ "address": "t4" }, { "address": "t2", "waiting": false }] }] });
+        let mut m = missions(&state, &spaces, &live, &known, &[]);
+        m.stand(&[], &[], &HashSet::new(), &asked(&kept));
+        assert_eq!(asked(&kept), HashSet::from(["t4".to_string()]));
+        assert!(m.open[2].stands.is_empty() && !m.open[2].at_work);
         // What the tower keeps of a mission in spaces.json is read with it; a closed or archived space is not quiet.
         spaces.missions.insert("sandbox".into(), crate::missions::Mission { done_when: "the plan is agreed".into(), standing: true, ..Default::default() });
         spaces.missions.insert("isa".into(), crate::missions::Mission { state: crate::missions::State::Ready, report: "Released.".into(), ..Default::default() });
@@ -2417,6 +2663,83 @@ mod tests {
         let m = missions(&state, &spaces, &live, &known, &[]);
         assert_eq!((m.open[0].done_when.as_str(), m.open[0].standing, m.open[1].ready(), m.open[1].report.as_str()), ("the plan is agreed", true, true, "Released."));
         assert_eq!(m.quiet, ["empty"]);
+    }
+
+    #[test]
+    fn a_session_that_just_stopped_has_a_moment_before_it_stands_still() {
+        let with = |list: &[&str]| json!({ "missions": { "spaces": [{ "sessions": list.iter().map(|a| json!({ "address": a, "status": "blocked" })).collect::<Vec<_>>() }] }, "agents": [{ "address": "t9", "status": "working" }] });
+        let mut s = Stopped::default();
+        let just = |s: &Stopped, now| s.just(now).collect::<Vec<_>>();
+        s.sees(&with(&["t1"]), 100_000);
+        assert!(just(&s, 100_000).is_empty(), "it waited before this window was there");
+        s.sees(&with(&["t1", "t2"]), 200_000);
+        assert_eq!(just(&s, 210_000), ["t2"]);
+        s.sees(&with(&["t1", "t2"]), 215_000);
+        assert!(just(&s, 220_000).is_empty(), "its moment began when it stopped, not with each state");
+        // Answered, and stopped again: a new moment.
+        s.sees(&with(&["t1"]), 230_000);
+        s.sees(&with(&["t1", "t2"]), 240_000);
+        assert_eq!(just(&s, 241_000), ["t2"]);
+    }
+
+    fn send(target: &str) -> Send {
+        Send::Answer { target: target.into(), body: serde_json::json!({ "choice": 0 }) }
+    }
+
+    #[test]
+    fn an_answer_can_be_taken_back_until_it_goes() {
+        let mut deck = Deck::default();
+        deck.leave("d1", "Yes".into(), None, send("d1"), 1_000);
+        assert_eq!(deck.last_left(1_500).map(|l| (l.said.clone(), l.open(1_500))), Some(("Yes".into(), true)));
+        assert!(deck.take_back("d1"));
+        assert!(deck.goes("d1", 1).is_none(), "nothing is sent");
+        assert!(deck.last_left(1_600).is_none());
+        // Given again, and gone: Undo comes too late, and it goes once.
+        let n = deck.leave("d1", "No".into(), None, send("d1"), 2_000);
+        assert!(deck.goes("d1", n).is_some());
+        assert!(!deck.take_back("d1"));
+        assert!(deck.goes("d1", n).is_none());
+    }
+
+    /// Yes, Undo, then No within the first one's moment: the timer of the
+    /// Yes still comes, and must not send the No (it was given just now).
+    #[test]
+    fn an_answer_given_again_after_an_undo_has_its_whole_moment() {
+        let mut deck = Deck::default();
+        let first = deck.leave("d1", "Yes".into(), None, send("d1"), 0);
+        assert!(deck.take_back("d1"));
+        let second = deck.leave("d1", "No".into(), None, send("d1"), 3_000);
+        assert!(deck.goes("d1", first).is_none(), "the first one's timer, 4 s after it: the second is 1 s old");
+        assert!(deck.take_back("d1"), "and can still be taken back");
+        let third = deck.leave("d1", "No".into(), None, send("d1"), 3_500);
+        assert!(deck.goes("d1", second).is_none());
+        assert!(deck.goes("d1", third).is_some(), "its own moment is over: it goes");
+    }
+
+    #[test]
+    fn an_answer_that_did_not_go_says_why_on_its_card() {
+        let mut deck = Deck::default();
+        let n = deck.leave("d1", "Yes".into(), None, send("d1"), 0);
+        deck.goes("d1", n);
+        deck.failed("d1", "the question changed".into());
+        assert_eq!(deck.trouble("d1"), Some("the question changed"));
+        assert!(deck.last_left(10).is_none(), "nothing says it was answered");
+        deck.settle("d1");
+        assert_eq!(deck.trouble("d1"), None);
+    }
+
+    #[test]
+    fn the_card_showing_stays_when_a_more_urgent_one_comes_in() {
+        let d = |id: &str| Decision { id: id.into(), ..Default::default() };
+        let mut deck = Deck::default();
+        deck.shows("d1");
+        assert_eq!(deck.at(&[d("d2"), d("d1")]).as_deref(), Some("d1"), "d2 came in before it");
+        assert_eq!(deck.at(&[d("d2")]), None, "it is over: the first one shows");
+        // Picked by the user: that one. The panel closed: from the first again.
+        deck.pick("d2");
+        assert_eq!(deck.at(&[d("d1"), d("d2")]).as_deref(), Some("d2"));
+        deck.look_away();
+        assert_eq!(deck.at(&[d("d1"), d("d2")]), None);
     }
 
     #[test]
