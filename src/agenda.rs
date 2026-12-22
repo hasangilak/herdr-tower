@@ -1741,7 +1741,11 @@ impl Ledger {
             for t in a.tasks.iter_mut().filter(|t| t.state.trouble() && !typed_there(&a.origin, t)) {
                 // (One note for what was read, whatever its session says after it.)
                 let key = match t.state {
-                    TaskState::DoneClaimed if t.towers_own() => "read".to_string(),
+                    TaskState::DoneClaimed if t.towers_own() => match t.reading.as_ref().and_then(|r| r.says) {
+                        // (News after a part still to come: nothing more comes by itself.)
+                        Some(Says::Failed) => "read:failed".to_string(),
+                        _ => "read".to_string(),
+                    },
                     TaskState::Blocked => format!("{}:{}", t.state.word(), t.question),
                     _ => format!("{}:{}", t.state.word(), t.why),
                 };
@@ -2428,9 +2432,10 @@ fn trouble_line(t: &Task) -> String {
                 _ => r.line(),
             };
             format!(
-                "{what} may not be finished: {stands}. It was asked: \"{}\". Look at it (hc read {}): if it is done after all, `tower agenda verify {}`; if not, tell it to go on, or `tower agenda requeue {} [<session>]` sends it again (to that session or another).",
+                "{what} may not be finished: {stands}. It was asked: \"{}\". Look at it (hc read {}): if it is done after all, `tower agenda verify {}`; if not, tell it to go on, or `tower agenda requeue {} [<session>]` sends it again (to that session or another); if it can't be done like that, `tower agenda fail {} \"<why>\"`: that goes its usual way, sent once more and then the user's decision.",
                 clip(&t.instruction, 160),
                 t.session,
+                t.id,
                 t.id,
                 t.id
             )
@@ -3137,6 +3142,39 @@ mod tests {
             assert_eq!(notes.len(), 1, "{line}");
             assert!(notes[0].msg.contains(line) && notes[0].msg.contains("This is yours to settle") && notes[0].speech.is_empty(), "{}", notes[0].msg);
             assert!(l.news(now + 48 * 60 * min).is_empty() && l.failures(true, now + 48 * 60 * min).is_empty());
+        }
+    }
+
+    /// It says it couldn't, in words no list knows: told to its space's tower
+    /// within minutes, with the way that leads to the user.
+    #[test]
+    fn a_task_read_as_failed_is_told_at_once_and_can_be_called_failed() {
+        let now = 10_000_000;
+        let min = 60_000;
+        let said = "The green paint is too old and doesn't dry. I took it off again and left the oars.";
+        assert!(matches!(judge(&[SHED], said), Verdict::Unclear(_)), "no word gives it away");
+        for part_first in [false, true] {
+            let (mut l, task) = shed("user", now);
+            let mut at = now + min;
+            if part_first {
+                l.step(&turn_ended(&task, "The first coat is on. The oars come next.", now, at, None), at);
+                let r = l.next_to_read(at).unwrap();
+                l.was_read(&r, read_as(Says::Part, "the oars aren't up yet"), at);
+                assert_eq!(l.news(at + 31 * min).len(), 1);
+                at += 40 * min;
+            }
+            l.step(&turn_ended(&task, said, now, at, None), at);
+            let r = l.next_to_read(at).unwrap();
+            assert_eq!(l.was_read(&r, read_as(Says::Failed, "the paint doesn't dry"), at), Some(TaskState::DoneClaimed), "read, not known: it isn't failed by that alone");
+            assert!(l.failures(true, at).is_empty());
+            let notes = l.news(at + GRACE_CLAIM_MS);
+            assert_eq!(notes.len(), 1, "part first: {part_first}");
+            let n = &notes[0].msg;
+            assert!(n.contains("it says it couldn't, or not all of it: the paint doesn't dry") && n.contains(&format!("`tower agenda fail {task} \"<why>\"`")) && n.ends_with(TOWERS_ONLY), "{n}");
+            assert!(l.news(at + 48 * 60 * min).is_empty(), "once");
+            // The tower calls it failed: sent once more, as any failure.
+            l.apply(&task, TaskEv::Fail { why: "the paint is too old".into() }, at + 5 * min).unwrap();
+            assert!(matches!(l.failures(true, at + 6 * min).as_slice(), [FailedTask::Retry { .. }]));
         }
     }
 

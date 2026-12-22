@@ -191,6 +191,7 @@ fn state_word(t: &Task) -> &'static str {
         TaskState::Verified => "done",
         TaskState::DoneClaimed => match t.reading.as_ref().and_then(|r| r.says.or(r.open)) {
             Some(crate::reading::Says::Part) => "a part is still to come",
+            Some(crate::reading::Says::Failed) => "it says it couldn't, or not all of it; not checked yet",
             Some(crate::reading::Says::Other) => "it last spoke of other work; not checked yet",
             _ => "it says done; not checked yet",
         },

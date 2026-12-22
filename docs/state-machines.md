@@ -485,12 +485,13 @@ default). What a session says at the end of a turn is read beside the task
 it was handed, by the model the tower reads other messages with
 (`Ledger::next_to_read`, `was_read`), on a thread of its own: the
 reconciler and the sessions never wait for it, and the ledger isn't locked
-meanwhile. The answer is one of four:
+meanwhile. The answer is one of five:
 
 | It says | The task |
 |---|---|
 | finished | verified |
 | part: some of it is still to come | done-claimed, and each later message of the session is read for it too, also after another instruction went in (what that turn asks or couldn't do is not this task's). The space's tower gets one note only when nothing has followed for 30 minutes with the session at rest (`GRACE_PART_MS`) |
+| failed: it couldn't be done, or not all of it, or was given up | done-claimed; one note after 3 minutes, with `tower agenda fail` in it: only the tower's look makes it a failed task. Later messages are read as well |
 | other: about different work | done-claimed; one note after 3 minutes; later messages are read as well |
 | unsure, or no answer in two tries | done-claimed; one note after 3 minutes |
 
