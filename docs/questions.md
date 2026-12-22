@@ -186,6 +186,9 @@ in German are a card and an alert of their own, though the message names one
 PR only; that PR's merge doesn't close a wait for a release. In doubt it is a
 card of its own.
 
+"… waits for your …" and "wartet auf dein …" are heard for such a merge and for
+a release (`decisions::no_prs_merge`), not for a PR's: its merge card asks it.
+
 It needs the user as a blocked session does:
 
 - a `text` question set whose question is that sentence, `decision:

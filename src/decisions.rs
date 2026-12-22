@@ -1359,7 +1359,7 @@ fn is_pr_word(w: &str) -> bool {
 /// Where what is merged goes, when word `i` says so ("into the main", "in
 /// main"): the word that names it.
 fn goes_into(words: &[(String, bool)], i: usize) -> Option<&str> {
-    let to = |w: &str| BRANCHES.contains(&w);
+    let to = |w: &str| BRANCHES.contains(&w) || is_pr_word(w);
     let next = words.get(i + 1..)?.iter().map(|(w, _)| w.as_str()).find(|w| !["the", "its", "our", "your", "den", "dem", "das", "pr", "branch"].contains(w))?;
     match words[i].0.as_str() {
         "into" | "onto" => Some(next),
@@ -1369,17 +1369,47 @@ fn goes_into(words: &[(String, bool)], i: usize) -> Option<&str> {
     }
 }
 
-/// `text` speaks of one branch merged into another ("dev into main", "dev
-/// nach main"), as something to do ("merged dev into main" is over) and not
-/// as what a PR is ("#41 (dev into main)", "#41 from dev into main").
-pub fn branch_into_branch(text: &str) -> bool {
+/// `text` speaks of a branch merged into what `to` says ("dev into main",
+/// "dev nach main"), as something to do ("merged dev into main" is over) and
+/// not as what a PR is ("#41 (dev into main)", "#41 from dev into main").
+fn branch_into(text: &str, to: impl Fn(&str) -> bool) -> bool {
     let words = merge_words(text);
     let w = |i: Option<usize>| i.and_then(|i| words.get(i)).map_or("", |(w, _)| w.as_str());
     (0..words.len()).any(|i| {
         let from = BRANCHES.contains(&w(Some(i))) && !words[i].1;
         let before = i.checked_sub(1).filter(|_| w(i.checked_sub(1)) != "from").or(i.checked_sub(2));
-        from && goes_into(&words, i + 1).is_some_and(|to| BRANCHES.contains(&to)) && !is_pr_word(w(before)) && !["merged", "gemergt"].contains(&w(before))
+        from && goes_into(&words, i + 1).is_some_and(&to) && !is_pr_word(w(before)) && !["merged", "gemergt"].contains(&w(before))
     })
+}
+
+/// One branch into another: a release, or what goes with one.
+pub fn branch_into_branch(text: &str) -> bool {
+    branch_into(text, |to| BRANCHES.contains(&to))
+}
+
+/// `sentence`, in which something waits for the user, is about a merge that
+/// no PR's merge card asks: of a branch into another or into a PR ("dev into
+/// main", "main into #12"), or, with no PR named, of a branch ("your merge of
+/// dev"), or it is a branch or a release that waits.
+pub fn no_prs_merge(sentence: &str) -> bool {
+    let words = merge_words(sentence);
+    let is = |i: usize, w: &str| words[i].0 == w;
+    // What "waits": said before it, and not in passing ("the fix for the release waits …").
+    let waits = (0..words.len()).find(|i| is(*i, "waits") || is(*i, "wartet")).unwrap_or(0);
+    let subject = |i: usize| {
+        let before = words[..i].iter().rev().map(|(w, _)| w.as_str()).find(|w| !["the", "this", "a", "das", "dieses"].contains(w));
+        i < waits && !before.is_some_and(|w| ["into", "onto", "in", "to", "on", "from", "with", "against", "of", "for", "before", "after", "vor", "nach", "auf", "von"].contains(&w))
+    };
+    let named = words.iter().any(|(w, _)| is_pr_word(w));
+    branch_into(sentence, |to| BRANCHES.contains(&to) || is_pr_word(to) || to == "it")
+        || (!named
+            && (0..words.len()).any(|i| {
+                let branch = BRANCHES.contains(&words[i].0.as_str());
+                let of_it = branch && i > 1 && (is(i - 1, "of") || is(i - 1, "von")) && is(i - 2, "merge");
+                // ("Dev is ready and waits", not "the dev check waits".)
+                let itself = branch && words.get(i + 1).is_some_and(|(w, _)| ["is", "waits", "has", "still", "now", "also", "ist", "wartet", "hat"].contains(&w.as_str()));
+                of_it || (subject(i) && (is(i, "release") || itself))
+            }))
 }
 
 /// What `request` asks merged is a PR, into the branch it was made for: after
@@ -1418,10 +1448,15 @@ fn merges_a_pr(request: &str, base: &str) -> bool {
                     let end = rest.iter().position(|(_, ends)| *ends).map_or(rest.len(), |e| e + 1);
                     // ("Your merge" is of what "of" says; "the deploy after your merge starts …" says nothing more of it.)
                     let noun = w == "merge" && ["your", "the", "that", "this", "its"].contains(&before) && !["of", "from"].contains(&next);
-                    let what: Vec<&str> = rest[..end].iter().map(|(w, _)| w.as_str()).take_while(|w| !noun && !AFTER.contains(w)).collect();
+                    let mut what: Vec<&str> = rest[..end].iter().map(|(w, _)| w.as_str()).take_while(|w| !noun && !AFTER.contains(w)).collect();
+                    // ("Merging it deploys production": the PR is said, what follows is what comes of it.)
+                    if let Some(said) = what.iter().position(|w| ["it", "them", "both"].contains(w) || is_pr_word(w)) {
+                        what.truncate(said + 1);
+                    }
                     let pr = what.last().is_none_or(|last| NAMED.contains(last)) || what.iter().any(|w| PR.contains(w) || is_pr_word(w));
-                    // Where it goes is said right after it.
-                    let to = goes_into(&words, i + 1 + what.len()).filter(|_| what.len() < end);
+                    // Where it goes is said there.
+                    // (Right after it, or a word later: "merge them all into dev", "merge it now into dev".)
+                    let to = (what.len()..end.min(what.len() + 3)).filter(|k| *k == what.len() || matches!(rest[*k].0.as_str(), "into" | "onto")).find_map(|k| goes_into(&words, i + 1 + k));
                     pr && !what.iter().any(|w| BRANCHES.contains(w)) && to.is_none_or(|to| to == base || to == "base")
                 }
                 // "Dev waits for your merge."
@@ -3617,6 +3652,8 @@ mod tests {
             ("I merged main into it, so it's ready for your merge.", "dev"),
             ("#12 is waiting for your merge, and prod is still on the old prices until then.", "dev"),
             ("Once you merge it, the merge itself starts the deploy.", "dev"),
+            ("PR #12 is ready for you to merge, and merging it deploys production.", "main"),
+            ("Please merge it now into dev.", "dev"),
             ("The release, PR #12 (dev into main), is waiting for your merge.", "main"),
             ("Release PR #12 from dev into main is ready for your merge.", "main"),
             ("The release #12 (dev \u{2192} main) waits for your merge.", "main"),
@@ -3645,6 +3682,7 @@ mod tests {
             "Please merge #12 and dev into main.",
             "Please merge the new shop name.",
             "Please merge #12 into staging.",
+            "Please merge it now into staging.",
             "Bitte merge #12 in staging.",
             "Bitte merge dev in main.",
             "Bitte merge main in #12.",
@@ -3659,6 +3697,42 @@ mod tests {
         // What it asks names no merge but its own, and the message says it is the release's.
         assert!(!merge_asked(questions::WAITS, "Over to you for the merge now.", 1, "#12 is in dev. Next is dev into main. Over to you for the merge now.", "acme/shop", 12, "dev"));
         assert!(merge_asked(questions::WAITS, "Over to you for the merge now.", 1, "I merged main into dev, then into #12. Over to you for the merge now.", "acme/shop", 12, "dev"));
+    }
+
+    /// "… waits for your …" is heard for a merge that no merge card asks, and
+    /// for nothing else: a PR's merge has its card, and the rest mostly says
+    /// again what was asked before, or stands beside the question itself.
+    #[test]
+    fn what_waits_for_the_user_is_heard_for_a_release_and_not_said_twice_for_a_pr() {
+        for heard in [
+            "It waits for your merge of dev into main.",
+            "It waits for your merge of dev.",
+            "Dev is ready and waits for your merge into main.",
+            "The release waits for your go.",
+            "The release waits for you.",
+            "The next step waits for you: merge main into #12.",
+            "Das Release wartet auf dich.",
+            "Dev wartet auf deinen Merge nach main.",
+        ] {
+            assert!(questions::waits_for_user(heard).is_some(), "nobody hears of it: {heard}");
+        }
+        for not in [
+            "PR #12 still waits for your merge and the deploy label.",
+            "Release PR #12 is still open and waits for your merge.",
+            "The PR into dev waits for your merge.",
+            "The PR still waits for your merge and the deploy label, then the dev smoke test.",
+            "The dev check waits for your merge, and the fix for the release waits for your look.",
+            "Nothing runs before Monday, and step 2 waits for your go.",
+            "Some sentences no longer make a card, for example \"#13 waits for your yes\".",
+            "Nothing waits for you: the release is out.",
+            "Nichts wartet auf dich, dev ist in main gemergt.",
+        ] {
+            assert_eq!(questions::waits_for_user(not), None, "{not}");
+        }
+        // The question beside it is what is asked.
+        let both = "Step 2 waits for your go. Should I keep the old prices or drop them?";
+        assert_eq!(questions::waits_for_user(both), None);
+        assert!(questions::turn_question("t1", "web", both, "").is_some_and(|q| q.title.contains("old prices")));
     }
 
     /// What the brain asks for a turn that may wait goes into the merge card

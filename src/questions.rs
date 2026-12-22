@@ -1942,13 +1942,15 @@ pub(crate) fn hands_over(sentence: &str) -> bool {
     let ask = [
         " need to ", " needs to ", " must ", " please ", " once you", " when you", " after you", " as soon as you", "ready for you", "for you to ",
         " have to ", " has to ", "can you ", "could you ", " wait for ", " waiting ", " i'll wait", " bitte ", " musst ", " sobald du", " warte ",
-        " waits for you ", " waits for your ", " wartet auf dich ", " wartet auf dein",
     ]
     .iter()
     .any(|w| l.contains(w));
     // "Please merge PR #1250.", "Bitte prüfe …": asked without a "you".
     let imperative = [" please ", " bitte "].iter().any(|w| l.contains(w));
-    (to_user && act && ask) || (imperative && act)
+    // "It waits for your merge of dev into main." (A PR's merge has its card; anything else that "waits for your …"
+    // mostly says again what was asked before, or stands beside the question itself.)
+    let waits = [" waits for you", " wartet auf dich", " wartet auf dein"].iter().any(|w| l.contains(w));
+    (to_user && act && ask) || (imperative && act) || (waits && crate::decisions::no_prs_merge(sentence))
 }
 
 /// A text set for a turn that waits on the user (`waits_for_user`): its
