@@ -31,7 +31,8 @@
 
 use std::collections::{HashMap, HashSet};
 
-use gpui::{AnyElement, App, Context, FontWeight, SharedString, Window, div, prelude::*, px, rgb, rgba};
+use gpui::{AnyElement, App, Context, FontWeight, SharedString, Window, div, prelude::*, px};
+use crate::orb::look::{rgb, rgba};
 use gpui_kit::component::{h_flex, v_flex};
 
 use super::home::{LINE, SOFT, bay_label, cstat, mbtn, minimize_mark, sign, tg};
