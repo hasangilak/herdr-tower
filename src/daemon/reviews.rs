@@ -843,7 +843,15 @@ impl Reviews {
                 let pr = if action == "flag" {
                     self.prs.rule(&key, text, who)?
                 } else {
-                    let (check, why) = text.trim().split_once(char::is_whitespace).unwrap_or((text.trim(), ""));
+                    // The command line joins its words, and a check a session named itself has several: the
+                    // longest name of one left for dev that it begins with, else its first word.
+                    let said = text.trim();
+                    let left: Vec<String> = self.prs.get(&key).iter().flat_map(crate::into_dev::owed).map(|c| c.id.clone()).collect();
+                    let named = |id: &str| said.get(..id.len()).is_some_and(|s| s.eq_ignore_ascii_case(id)) && said[id.len()..].starts_with(char::is_whitespace);
+                    let (check, why) = match left.iter().filter(|id| !id.is_empty() && named(id)).max_by_key(|id| id.len()) {
+                        Some(id) => said.split_at(id.len()),
+                        None => said.split_once(char::is_whitespace).unwrap_or((said, "")),
+                    };
                     if check.is_empty() || why.trim().is_empty() {
                         bail!("tower review holds {key} <check> \"<how it can run before the merge>\"");
                     }
@@ -907,9 +915,14 @@ impl Reviews {
             "agree" => {
                 let key = find(&lock(&self.book))?;
                 self.may_agree(&key, by)?;
+                let before = self.get(&key).map(|r| r.again_from);
                 // The commit it agrees on: the PR's head on GitHub now (into the store too, so
                 // the store's next word never takes the review back to an older head), else as last seen.
                 self.prs.poll(&key);
+                // (A push seen just now began the review again: whoever agreed before isn't its reviewer any more.)
+                if self.get(&key).map(|r| r.again_from) != before {
+                    bail!("not agreed: commits were pushed to {key} since, and its review began again");
+                }
                 let (sha, into) = self.prs.get(&key).map(|p| (p.head_sha, p.base)).unwrap_or_default();
                 {
                     let mut b = lock(&self.book);
@@ -2135,5 +2148,36 @@ mod tests {
         bring(&prs, &reviews.path);
         assert_eq!(prs.get(k).unwrap().review.unwrap().base, "dev");
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// A check a session named itself has its whole sentence as its name.
+    #[test]
+    fn r47b_its_reviewer_takes_back_a_check_named_in_several_words() {
+        let (reviews, _h, prs, _) = setup("r47b-holds");
+        into_dev(&prs);
+        found(&prs, &reviews, "t3", "shop");
+        let k = "o/app#12";
+        let reviewer = reviews.get(k).unwrap().reviewer;
+        prs.report_check(k, "Totals on dev", "after-merge", "only dev has the orders", "t3").unwrap();
+        let shown = reviews.request("show", k, None, "", Some(&reviewer)).unwrap()["on_dev"][0]["check"].as_str().unwrap().to_string();
+        // As the command line joins them (`text.join(" ")`).
+        let r = reviews.request("holds", k, None, &[shown.as_str(), "seed the orders and run it here"].join(" "), Some(&reviewer));
+        assert!(r.is_ok(), "{r:?}");
+    }
+
+    /// Agreed, then a push the tower hasn't seen, then the same reviewer agrees again.
+    #[test]
+    fn r47b_agreeing_again_after_a_push_doesnt_cover_it() {
+        let (reviews, _h, prs, _) = setup("r47b-again");
+        into_dev(&prs);
+        found(&prs, &reviews, "t3", "shop");
+        let k = "o/app#12";
+        let reviewer = reviews.get(k).unwrap().reviewer;
+        reviews.request("agree", k, None, "fine", Some(&reviewer)).unwrap();
+        github_says(&prs, |v| v["headRefOid"] = json!("fffffff1"));
+        let r = reviews.request("agree", k, None, "still fine", Some(&reviewer));
+        let now = reviews.get(k).unwrap();
+        assert!(r.is_err() || !matches!(now.status, reviews::Status::Agreed) , "{r:?} {:?} {}", now.status, now.agreed_sha);
+        assert_ne!(now.agreed_sha, "fffffff1");
     }
 }

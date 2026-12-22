@@ -524,12 +524,16 @@ money, new dependencies, security) or **Low risk**, with why. The real PR
 carries its prediction's score, read again on its own files, on its row of
 the merge card. With **auto-merge** on (Settings → Pull requests, `tower
 automerge off` turns it off) the tower merges a PR into dev itself once its
-reviewer agrees and its CI passes. These stay yours: a database migration,
+reviewer agrees and its CI passes. After an update that widens what it merges
+it asks you on a card first, and until you answer it merges no more than
+before. These stay yours: a database migration,
 secrets, money, deleting data, a real infrastructure or deploy change, a
 real auth or security change, a confirmed break for someone else's code, a
 PR you hold (`tower pr hold <pr> "<words>"`, or Hold on its card; `tower pr
 go <pr>` lets it go), one with a check that failed or could have run and
-didn't, and every merge into main or prod. A flag that comes only from a
+didn't, one with a check that disappeared from GitHub and wasn't back in
+fifteen minutes, one whose files GitHub doesn't list in full, and every merge
+into main or prod. A flag that comes only from a
 word or a file's name is a guess: the PR's reviewer says whether the change
 really does that, and why, before it agrees, and a cleared one holds
 nothing. A session that didn't say how it checked its PR is asked once, and
@@ -544,7 +548,8 @@ validate`; from any other session it is refused); what it doesn't report
 counts as not run. A PR with a check that failed or
 wasn't run is never merged by the tower, and its merge card says which are
 missing. A check that only dev can show, once the PR is merged and deployed
-there, is `after-merge`: it doesn't hold the merge, and once dev has the PR
+there, is `after-merge`, with what only dev has that it needs (a test, a
+build or a type check never is): it doesn't hold the merge, and once dev has the PR
 the tower asks the session to run it there and report. If it fails, the
 session fixes it or reverts the PR. A PR found before the planner predicted it (a follow-up opened
 while the plan is revised) takes the prediction a later revision adds for

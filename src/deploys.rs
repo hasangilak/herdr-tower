@@ -947,9 +947,20 @@ impl Holds {
         self.holds.iter().rev().find(|h| h.stands(now) && h.covers(space, repos))
     }
 
-    /// The user said to wait: it stands from now on, in place of an earlier one there.
-    pub fn wait(&mut self, hold: Hold, now: u64) {
-        self.holds.retain(|h| h.stands(now) && !h.space.eq_ignore_ascii_case(&hold.space));
+    /// The user said to wait: it stands from now on, in place of an earlier
+    /// one there that is over by then (with the repos that one was about).
+    /// One that lasts longer stays beside it: "not today" doesn't end "wait
+    /// until I say go".
+    pub fn wait(&mut self, mut hold: Hold, now: u64) {
+        let longer = |h: &Hold| hold.until_ms.is_some_and(|u| h.until_ms.is_none_or(|was| was > u));
+        let there = |h: &Hold| h.space.eq_ignore_ascii_case(&hold.space);
+        let (kept, over): (Vec<Hold>, Vec<Hold>) = std::mem::take(&mut self.holds).into_iter().filter(|h| h.stands(now)).partition(|h| !there(h) || longer(h));
+        for r in over.into_iter().flat_map(|h| h.repos) {
+            if !hold.repos.iter().any(|x| x.eq_ignore_ascii_case(&r)) {
+                hold.repos.push(r);
+            }
+        }
+        self.holds = kept;
         self.holds.push(hold);
     }
 
@@ -981,6 +992,22 @@ mod tests {
             Read::Yes(y) => Some(y.choice["other"].as_str().map(String::from).unwrap_or_else(|| y.choice.to_string())),
             Read::Held(_) => None,
         }
+    }
+
+    /// A later wait takes the place of what it outlasts, and stands beside what outlasts it.
+    #[test]
+    fn a_later_wait_never_shortens_an_earlier_one() {
+        let (hour, repos) = (60 * 60_000, |r: &[&str]| r.iter().map(|x| x.to_string()).collect::<Vec<_>>());
+        let mut h = Holds::default();
+        h.wait(Hold::new(Some("shop"), "not today", &repos(&["o/app"]), 0), 0);
+        h.wait(Hold::new(Some("Shop"), "wait until I say go", &repos(&["o/api"]), hour), hour);
+        assert_eq!(h.holds.len(), 1, "it outlasts the first");
+        assert!(h.over(None, &repos(&["o/app"]), hour).is_some() && h.over(None, &repos(&["o/api"]), hour).is_some(), "what the first was about waits too: {h:?}");
+        h.wait(Hold::new(Some("shop"), "not today", &[], 2 * hour), 2 * hour);
+        assert_eq!(h.over(Some("shop"), &[], 3 * hour).unwrap().words, "not today", "the latest words are said");
+        assert_eq!(h.over(Some("shop"), &[], 9 * DAY_MS).unwrap().words, "wait until I say go");
+        assert_eq!(h.go(Some("shop"), &[], 9 * DAY_MS), 2, "go ends both");
+        assert!(h.over(Some("shop"), &[], 9 * DAY_MS).is_none());
     }
 
     /// The ways sessions and brains ask for it (invented, as everything here).

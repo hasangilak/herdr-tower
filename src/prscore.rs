@@ -416,7 +416,7 @@ fn reported<'a>(status: &str, proof: &'a str) -> Result<(&'static str, &'a str)>
 /// the tower's to merge and nothing says how it was validated (auto-merge on).
 pub fn unvalidated_note(pr: &Pr, tower: &str) -> String {
     format!(
-        "[tower] PR #{} ({}) into {} is the tower's to merge once its reviewer agrees and its CI passes. Report how you validated it: for each check you ran (a test, the type check, a look at it running), {tower} validate {} \"<what it checks>\" passed --evidence \"<the test output, a screenshot's path, a log>\" (or failed, with why). Report only what this PR needs: leave out a check there is nothing to run for. One that only dev can show, after the merge: after-merge, with why, and you run it there. One that failed, or that could have run and didn't, holds the merge.",
+        "[tower] PR #{} ({}) into {} is the tower's to merge once its reviewer agrees and its CI passes. Report how you validated it: for each check you ran (a test, the type check, a look at it running), {tower} validate {} \"<what it checks>\" passed --evidence \"<the test output, a screenshot's path, a log>\" (or failed, with why). Report only what this PR needs: leave out a check there is nothing to run for. One that only dev can show, after the merge: after-merge, with what only dev has that it needs, and you run it there. One that failed, or that could have run and didn't, holds the merge.",
         pr.number,
         pr.repo,
         pr.base,
@@ -429,7 +429,7 @@ pub fn unvalidated_note(pr: &Pr, tower: &str) -> String {
 pub fn unreported_note(pr: &Pr, missing: &[Check], tower: &str) -> String {
     let each: Vec<String> = missing.iter().map(|c| format!("{} {} (how: {}; evidence: {})", c.id, c.what, c.how, c.evidence)).collect();
     format!(
-        "[tower] PR #{} ({}) has planned checks you didn't report when your turn ended: {}. Run each, then report it: {tower} validate {} <check> passed --evidence \"<the test output, a screenshot's path, a log>\" (or failed / not-run, with why). One that only dev can show, once the PR is merged and deployed there: after-merge, with why it can't run before; it doesn't hold the merge, and you run it on dev then. Any other holds the merge until it passed.",
+        "[tower] PR #{} ({}) has planned checks you didn't report when your turn ended: {}. Run each, then report it: {tower} validate {} <check> passed --evidence \"<the test output, a screenshot's path, a log>\" (or failed / not-run, with why). One that only dev can show, once the PR is merged and deployed there: after-merge, with what only dev has that it needs; it doesn't hold the merge, and you run it on dev then. Any other holds the merge until it passed.",
         pr.number,
         pr.repo,
         each.join("; "),
@@ -864,6 +864,31 @@ pub fn real_score(title: &str, files: &[String]) -> Score {
     score(&Evidence { title: title.into(), files: files.to_vec(), ..Default::default() })
 }
 
+/// The flag of a PR whose files GitHub doesn't all list: what the others
+/// change isn't known, so its merge is the user's and no reviewer clears it.
+pub const UNLISTED: &str = "unlisted";
+
+/// `s` with that flag, or without it, as its files were read just now.
+pub fn with_unlisted(mut s: Score, read: &crate::prs::Files) -> Score {
+    let had = s.flags.iter().position(|f| f == UNLISTED);
+    if had.is_none() && read.of == 0 {
+        return s;
+    }
+    if let Some(i) = had {
+        s.flags.remove(i);
+        s.reasons.remove(i);
+        s.from.remove(UNLISTED);
+    }
+    if read.of > 0 {
+        s.flags.push(UNLISTED.into());
+        s.reasons.push(format!("it changes {} files and GitHub lists only {} of them", read.of, read.files.len()));
+        s.from.insert(UNLISTED.into(), crate::into_dev::PLAN.into());
+    }
+    s.needs_review = !s.reasons.is_empty();
+    s.line = if s.needs_review { format!("Needs review: {}", reasons_line(&s.reasons)) } else { LOW_LINE.to_string() };
+    s
+}
+
 /// The file paths of `gh pr view --json files`.
 pub fn files_of(v: &Value) -> Vec<String> {
     v["files"].as_array().into_iter().flatten().filter_map(|f| f["path"].as_str().or(f.as_str())).map(String::from).collect()
@@ -1045,8 +1070,9 @@ fn validation_of(x: &Value, n: u32, name: &str) -> Result<(Vec<Check>, Vec<EdgeC
         let mut c = Check { id, what: s("what"), how: s("how"), evidence: s("evidence"), status: PLANNED.into(), ..Default::default() };
         // One only dev can show, once the PR is merged and deployed there.
         if matches!(s("when").to_lowercase().replace('-', "_").as_str(), "after_merge" | "on_dev") {
-            crate::into_dev::claim(&c, "").map_err(|e| anyhow::anyhow!("{pr}, check {}: \"when\": \"after_merge\" is for what only dev can show: {e:#}", c.id))?;
-            c.when = AFTER.into();
+            let why = s("why");
+            crate::into_dev::claim(&c, &why).map_err(|e| anyhow::anyhow!("{pr}, check {}: \"when\": \"after_merge\" is for what only dev can show, with \"why\" (what only dev has): {e:#}", c.id))?;
+            (c.when, c.proof) = (AFTER.into(), why);
         }
         checks.push(c);
     }
@@ -1261,7 +1287,75 @@ pub enum Path {
     Ready,
 }
 
-/// Whether the tower merges `pr` itself (`on`: `[prs] auto_merge`): every
+/// How far the tower merges PRs into dev itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reach {
+    /// `[prs] auto_merge` is off.
+    Off,
+    /// It is on, and the user hasn't said so since it covers more than
+    /// low-risk PRs: their card on it is still to be answered (dismissed is
+    /// no answer). Until then only what was merged before is: low-risk PRs
+    /// where they had that on (`low_risk`), else none.
+    Asked { low_risk: bool },
+    On,
+}
+
+/// (Tests only: the switch alone doesn't say whether the user was asked.)
+#[cfg(test)]
+impl From<bool> for Reach {
+    fn from(on: bool) -> Reach {
+        if on { Reach::On } else { Reach::Off }
+    }
+}
+
+impl Reach {
+    /// It merges some PRs now.
+    pub fn merges(self) -> bool {
+        !matches!(self, Reach::Off | Reach::Asked { low_risk: false })
+    }
+
+    /// The user's answer is still to come.
+    pub fn asked(self) -> bool {
+        matches!(self, Reach::Asked { .. })
+    }
+
+    /// As the windows read it from the state (`auto_merge`, `auto_merge_asked`).
+    pub fn of(merges: bool, asked: bool) -> Reach {
+        match (asked, merges) {
+            (true, low_risk) => Reach::Asked { low_risk },
+            (_, true) => Reach::On,
+            _ => Reach::Off,
+        }
+    }
+}
+
+/// Why a PR is the user's while that answer is missing.
+const UNANSWERED: &str = "you haven't said yet whether the tower may merge every reviewed PR into dev (its card, or Settings)";
+
+/// What auto-merge didn't cover before December 2026, of a PR it would merge
+/// now: none of it goes in before the user has answered (`Reach::Asked`).
+fn wider(pr: &Pr) -> bool {
+    pr.score.as_ref().is_none_or(|s| s.needs_review)
+        || pr.review.as_ref().is_none_or(|r| r.rounds > 0 || r.critical > 0)
+        || match &pr.validation {
+            Some(v) if !v.checks.is_empty() => v.checks.iter().any(|c| c.on_dev() && !c.passed()),
+            // Merged on its review and its CI once its session was asked and said nothing.
+            _ => pr.asked_validation && pr.validation_wait_ms == 0,
+        }
+}
+
+/// Whether the tower merges `pr` itself (`reach`, from `[prs] auto_merge`):
+/// `path_on`; while the user hasn't answered what it covers now, only what
+/// it merged before that (`wider`).
+pub fn auto_path(pr: &Pr, reach: impl Into<Reach>) -> Path {
+    match (reach.into(), path_on(pr)) {
+        (Reach::Off, _) => Path::Off,
+        (Reach::On, p) | (_, p @ Path::Yours(_)) => p,
+        (Reach::Asked { low_risk }, p) => if low_risk && !wider(pr) { p } else { Path::Yours(UNANSWERED.into()) },
+    }
+}
+
+/// Whether the tower merges `pr` itself with auto-merge on: every
 /// PR into dev whose reviewer agreed at its head and whose CI checks pass,
 /// but what stays the user's (`crate::into_dev`): a flag its reviewer
 /// confirmed or its plan declares (a migration, secrets, money, deleted
@@ -1273,10 +1367,7 @@ pub enum Path {
 /// What makes it the user's is said before what it still waits for: a PR
 /// waited for is out of their queue, and one that ends up theirs anyway
 /// must not hide there.
-pub fn auto_path(pr: &Pr, on: bool) -> Path {
-    if !on {
-        return Path::Off;
-    }
+fn path_on(pr: &Pr) -> Path {
     let (mut yours, mut waits): (Option<String>, Option<String>) = (None, None);
     let mut mine = |s: String| {
         yours.get_or_insert(s);
@@ -1370,8 +1461,18 @@ pub fn auto_path(pr: &Pr, on: bool) -> Path {
     if pr.mergeable == "conflicting" {
         mine("it has conflicts".into());
     }
+    // One it had at this commit and hasn't now: what is left says nothing of it.
+    let gone = pr.had.as_ref().filter(|h| h.sha == pr.head_sha && !h.gone.is_empty());
+    if let Some(h) = gone {
+        let names = h.gone.join(", ");
+        match h.late {
+            true => mine(format!("a check it had is gone and didn't come back ({names})")),
+            false => wait(format!("a check it had to come back ({names})")),
+        }
+    }
     match pr.checks.state.as_str() {
         "failing" => mine("its checks fail".into()),
+        "none" if gone.is_some() => {}
         "none" if pr.checks.skipped > 0 => mine(format!("no check ran on it ({})", crate::prs::skipped_words(pr.checks.skipped))),
         "none" => mine("no checks ran on it".into()),
         "pending" => wait("its checks".into()),
@@ -1392,7 +1493,8 @@ pub fn auto_path(pr: &Pr, on: bool) -> Path {
 
 /// What the user decides about: the PRs as they are, but those the tower
 /// is on its way to merging itself (`Waits`, `Ready`) wait for nobody.
-pub fn for_the_user(prs: &[Pr], on: bool) -> Vec<Pr> {
+pub fn for_the_user(prs: &[Pr], reach: impl Into<Reach>) -> Vec<Pr> {
+    let on = reach.into();
     prs.iter()
         .map(|p| match auto_path(p, on) {
             Path::Waits(_) | Path::Ready if p.waiting => Pr { waiting: false, ..p.clone() },
@@ -1424,7 +1526,7 @@ pub fn short(line: &str) -> String {
 
 /// What a PR's card says of the tower's auto-merge, when there is
 /// anything to say: it was merged by the tower, it will be, or why not.
-pub fn auto_line(pr: &Pr, on: bool) -> Option<String> {
+pub fn auto_line(pr: &Pr, on: impl Into<Reach>) -> Option<String> {
     if let Some(a) = pr.auto.as_ref().filter(|a| a.state == "merged") {
         return Some(format!("The tower merged it: {}", a.why));
     }
@@ -1445,6 +1547,20 @@ pub(crate) mod tests {
 
     fn ev(title: &str, changes: &str, files: &[&str]) -> Evidence {
         Evidence { title: title.into(), changes: changes.into(), files: files.iter().map(|f| f.to_string()).collect(), ..Default::default() }
+    }
+
+    /// A plan leaves a check for dev only with what dev alone has; its reviewer reads that reason.
+    #[test]
+    fn a_plan_says_why_a_check_waits_for_dev() {
+        let of = |how: &str, why: Value| {
+            let check = serde_json::json!({ "what": "the totals match", "how": how, "evidence": "a screenshot", "when": "after_merge", "why": why });
+            validation_of(&serde_json::json!({ "checks": [check], "edge_cases": [{ "case": "an empty cart", "checks": ["c1"] }] }), 1, "Totals")
+        };
+        let (checks, _) = of("open /cart on dev", "only dev has the orders".into()).unwrap();
+        assert_eq!((checks[0].when.as_str(), checks[0].proof.as_str(), checks[0].status.as_str()), (AFTER, "only dev has the orders", PLANNED));
+        let e = of("open /cart on dev", Value::Null).unwrap_err().to_string();
+        assert!(e.contains("check c1") && e.contains("\"why\"") && e.contains("say what only dev has"), "{e}");
+        assert!(of("npm test on the deployed dev", "only dev has the orders".into()).is_err());
     }
 
     #[test]

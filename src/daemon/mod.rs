@@ -285,6 +285,27 @@ pub fn run() -> Result<()> {
             }),
         });
     }
+    // A session that finished its turn on a PR without reporting its planned checks: told once, quietly.
+    // (Before the PRs are first looked at: one ready then is asked about like any other.)
+    prs.asks_when(Box::new(|| auto_merge_reach().merges()));
+    let to = sendq.clone();
+    prs.on_unreported(Box::new(move |pr, missing| {
+        if pr.session.is_empty() {
+            return false;
+        }
+        let tower = crate::config::tower_bin().display().to_string();
+        // None missing: a PR no plan predicted, with no validation reported.
+        let sent = if missing.is_empty() {
+            to.add_keyed_note(&pr.session, &crate::prscore::unvalidated_note(pr, &tower), &format!("{}{}", crate::prs::ASK_KEY, pr.key()))
+        } else {
+            to.add_note(&pr.session, &crate::prscore::unreported_note(pr, missing, &tower))
+        };
+        if let Err(e) = sent {
+            eprintln!("[prs] {}: couldn't tell {} about its unreported checks: {e:#}", pr.key(), pr.session);
+            return false;
+        }
+        true
+    }));
     sendq.start();
     {
         // A merge (the user's, or on GitHub one its session waited on): the session and the brain are told.
@@ -300,13 +321,13 @@ pub fn run() -> Result<()> {
         // Open PRs looked at gently; those the tower may merge itself (`[prs] auto_merge`, on
         // unless the user turns it off) merged, and what a merged one left for dev followed there.
         let (prs, decisions, shared) = (prs.clone(), decisions.clone(), shared.clone());
-        automerge::say_wider(&decisions, &crate::config::config_file(), &crate::config::state_dir().join("auto-merge-wider-said"), !prs.list().is_empty());
-        let merger = automerge::AutoMerger::new(prs.clone(), auto_merge_on)
+        automerge::say_wider(&decisions, &crate::config::config_file(), &auto_merge_said(), !prs.list().is_empty());
+        let merger = automerge::AutoMerger::new(prs.clone(), auto_merge_reach)
             .with_roots(crate::impact::roots)
             .with_deploy_holds(|pr| crate::deploys::Holds::load(&crate::deploys::path()).over(pr.space.as_deref(), std::slice::from_ref(&pr.repo), crate::history::now_ms()).map(|h| h.why()))
             .with_aftercare(after);
         thread::Builder::new().name("prs".into()).spawn(move || {
-            let mut was: Option<bool> = None;
+            let mut was: Option<crate::prscore::Reach> = None;
             loop {
                 for k in prs.due(crate::history::now_ms()) {
                     prs.poll(&k);
@@ -314,10 +335,13 @@ pub fn run() -> Result<()> {
                 // The setting turned: in the state for the windows, and the queue as it is now.
                 let on = merger.on();
                 if was != Some(on) {
-                    shared.update(|s| s.auto_merge = on);
+                    shared.update(|s| (s.auto_merge, s.auto_merge_asked) = (on.merges(), on.asked()));
                     if was.is_some() {
-                        eprintln!("[automerge] {}", if on { "on: PRs into dev are merged by the tower once their reviewer agrees and their CI passes" } else { "off" });
+                        eprintln!("[automerge] {}", if on == crate::prscore::Reach::On { "on: PRs into dev are merged by the tower once their reviewer agrees and their CI passes".to_string() } else { format!("{on:?}").to_lowercase() });
                         sync_merges(&decisions, &prs);
+                    }
+                    if !on.asked() {
+                        decisions.offer_auto_merge(None);
                     }
                     was = Some(on);
                 }
@@ -455,28 +479,6 @@ pub fn run() -> Result<()> {
                 sweep.run(&owners, &p);
             }
         });
-        // A session that finished its turn on a PR without reporting its planned checks: told once, quietly.
-        let sendq = sendq.clone();
-        prs.on_unreported(Box::new(move |pr, missing| {
-            if pr.session.is_empty() {
-                return false;
-            }
-            let tower = crate::config::tower_bin().display().to_string();
-            // None missing: a PR no plan predicted, with no validation reported (only while auto-merge can use it).
-            let sent = if missing.is_empty() {
-                if !auto_merge_on() {
-                    return false;
-                }
-                sendq.add_keyed_note(&pr.session, &crate::prscore::unvalidated_note(pr, &tower), &format!("{}{}", crate::prs::ASK_KEY, pr.key()))
-            } else {
-                sendq.add_note(&pr.session, &crate::prscore::unreported_note(pr, missing, &tower))
-            };
-            if let Err(e) = sent {
-                eprintln!("[prs] {}: couldn't tell {} about its unreported checks: {e:#}", pr.key(), pr.session);
-                return false;
-            }
-            true
-        }));
     }
     let daemon = Daemon { cfg, shared, mouth, narrator, ears, watches, lan, asks, sendq, prs, agendas, introducer, decisions, missions, brains, acts, plans, reviews, failover, running };
     // The phone API reaches the rest of the tower through the daemon itself
@@ -976,9 +978,14 @@ fn track_request(
     }))
 }
 
-/// `[prs] auto_merge` as config.toml has it now.
-fn auto_merge_on() -> bool {
-    crate::config::Config::live().prs.auto_merge
+/// How far `[prs] auto_merge` goes, as config.toml has it now.
+fn auto_merge_reach() -> crate::prscore::Reach {
+    crate::config::Config::live().prs.reach(automerge::nobody_to_ask(&auto_merge_said()))
+}
+
+/// Where it is kept that the user was asked what auto-merge covers now (`automerge::say_wider`).
+fn auto_merge_said() -> std::path::PathBuf {
+    crate::config::state_dir().join("auto-merge-wider-said")
 }
 
 /// The question how a PR was validated, as it goes in: its answer is waited
@@ -1033,7 +1040,7 @@ fn carry_holds(prs: &crate::prs::Prs, book: &mut crate::decisions::Book) {
     for (keys, hold) in book.holds_off_their_prs() {
         for k in keys {
             if prs.get(&k).is_some_and(|p| p.open() && p.held.is_none()) {
-                prs.set_held(&k, Some(crate::into_dev::Held { words: hold.reason.clone(), by: hold.by.clone(), at_ms: hold.since_ms }));
+                prs.set_held(&k, Some(crate::into_dev::Held { words: hold.reason.clone(), by: hold.by.clone(), at_ms: hold.since_ms, card: true }));
             }
         }
     }
@@ -1050,6 +1057,9 @@ fn aftercare(sendq: sendq::SendQueue, shared: state::Shared, decisions: decision
             let live = |a: &str| crate::hc::get(a).filter(|t| t["state"] == "live");
             let tower = || pr.space.as_ref().and_then(|s| brains::towers().get(s).cloned()).and_then(|t| Some(crate::decisions::Who::new(t["address"].as_str()?, t["name"].as_str().unwrap_or("its space's tower"))));
             let who = Some(&pr.session).filter(|a| !a.is_empty()).and_then(|a| live(a)).map(|_| crate::decisions::Who::new(&pr.session, &pr.name)).or_else(tower);
+            // Both have ended: the main tower gives the answer to a session it opens for it.
+            let main = || live(&brain::name()).and_then(|t| Some(crate::decisions::Who { waiting: false, ..crate::decisions::Who::new(t["address"].as_str()?, "the main tower") }));
+            let who = who.or_else(main);
             let (raised, _, told) = decisions.raise(automerge::broken_raise(pr, who, title, detail, &crate::config::tower_bin().display().to_string()));
             let entry = crate::history::Entry {
                 kind: "raised".into(),
@@ -1131,6 +1141,16 @@ fn may_unhold(d: Option<&crate::decisions::Decision>, by: &str, who: impl FnOnce
     }
 }
 
+/// Whether decision `d` may be answered so. The card on what auto-merge
+/// covers now switches it on, which takes the user's word as `tower automerge
+/// on` does: a tower on a note of its own doesn't say yes for them.
+fn may_answer(d: Option<&crate::decisions::Decision>, body: &serde_json::Value, who: impl FnOnce() -> crate::peers::Caller) -> Result<(), String> {
+    match d.filter(|d| d.why == crate::decisions::AUTO_MERGE_WHY).map(|d| crate::decisions::act(d, body, true)) {
+        Some(Ok(crate::decisions::Act::AutoMerge { on: true, .. })) => who().users_word().map_err(|e| format!("only the user says that the tower merges PRs into dev itself. {e}")),
+        _ => Ok(()),
+    }
+}
+
 /// Whether dev has a merged PR, from the state's release tracks (`releases`, by space).
 fn on_dev(releases: &serde_json::Value, pr: &crate::prs::Pr) -> crate::into_dev::OnDev {
     use crate::into_dev::OnDev;
@@ -1148,13 +1168,19 @@ fn on_dev(releases: &serde_json::Value, pr: &crate::prs::Pr) -> crate::into_dev:
     seen
 }
 
-/// The PRs of a merge decision (`v`, as it is shown) held with it, or let go.
+/// The PRs of a merge decision (`v`, as it is shown) held with it, or let
+/// go. One held on its own (`hold_pr`) stays as it was said: held for legal,
+/// then with its card for the demo, it waits for legal once the card is let go.
 fn hold_its_prs(prs: &crate::prs::Prs, v: &serde_json::Value, words: &str, unhold: bool, by: &str) {
     if v["kind"] != "merge" {
         return;
     }
     for k in v["prs"].as_array().into_iter().flatten().filter_map(|p| p["key"].as_str()) {
-        prs.set_held(k, (!unhold).then(|| crate::into_dev::Held { words: words.trim().to_string(), by: by.into(), at_ms: crate::history::now_ms() }));
+        // (What a wait with dev deploys put there goes back at the next look, while that wait stands.)
+        let own = prs.get(k).and_then(|p| p.held).is_some_and(|h| !h.card && (unhold || h.by != crate::into_dev::BY_DEPLOYS));
+        if !own {
+            prs.set_held(k, (!unhold).then(|| crate::into_dev::Held { words: words.trim().to_string(), by: by.into(), at_ms: crate::history::now_ms(), card: true }));
+        }
     }
 }
 
@@ -1168,7 +1194,7 @@ fn hold_pr(prs: &crate::prs::Prs, pr: &str, words: &str, go: bool, from: Option<
     if go && p.held.is_some() {
         who.users_word().map_err(|e| anyhow::anyhow!("the user holds {key}, and only they let it go. {e}"))?;
     }
-    let held = (!go).then(|| crate::into_dev::Held { words: words.trim().to_string(), by: who.name(), at_ms: crate::history::now_ms() });
+    let held = (!go).then(|| crate::into_dev::Held { words: words.trim().to_string(), by: who.name(), at_ms: crate::history::now_ms(), card: false });
     let line = match (go, p.held.is_some()) {
         (true, true) => "no longer on hold",
         (true, false) => "it wasn't on hold",
@@ -1181,7 +1207,7 @@ fn hold_pr(prs: &crate::prs::Prs, pr: &str, words: &str, go: bool, from: Option<
 /// The PRs that wait for the user's merge, as decisions: those the tower
 /// is on its way to merging itself (auto-merge on) wait for nobody.
 fn sync_merges(decisions: &decisions::Decisions, prs: &crate::prs::Prs) {
-    decisions.sync_prs(&crate::prscore::for_the_user(&prs.list(), auto_merge_on()));
+    decisions.sync_prs(&crate::prscore::for_the_user(&prs.list(), auto_merge_reach()));
 }
 
 /// A PR's review score when it is found: the prediction it is in the plan
@@ -1193,14 +1219,12 @@ fn sync_merges(decisions: &decisions::Decisions, prs: &crate::prs::Prs) {
 /// and every checkout under `roots`), which makes it a breaking change
 /// when anything uses what it removes or changes.
 fn score_found(plans: &plans::Plans, gh: &std::path::Path, pr: &crate::prs::Pr, roots: &[std::path::PathBuf]) -> crate::prscore::Scored {
-    let (files, sha) = match crate::prs::fetch_files(gh, &pr.repo, pr.number) {
-        Ok(x) => x,
-        Err(e) => {
-            eprintln!("[prs] {}: couldn't read its files: {e:#}", pr.key());
-            (vec![], String::new())
-        }
-    };
-    let impact = match crate::impact::of_pr(gh, &pr.repo, pr.number, &sha, roots) {
+    let read = crate::prs::read_files(gh, &pr.repo, pr.number).unwrap_or_else(|e| {
+        eprintln!("[prs] {}: couldn't read its files: {e:#}", pr.key());
+        Default::default()
+    });
+    let (files, sha) = (&read.files, &read.sha);
+    let impact = match crate::impact::of_pr(gh, &pr.repo, pr.number, sha, roots) {
         Ok(i) => {
             eprintln!("[prs] {}: {}", pr.key(), i.line());
             Some(i)
@@ -1213,12 +1237,12 @@ fn score_found(plans: &plans::Plans, gh: &std::path::Path, pr: &crate::prs::Pr, 
     // Its prediction, by its title and its files: none when it shows it is none. Matched last,
     // just before it is kept: a revision while its diff was read (a second or two) is seen here,
     // and one after it is kept offers it its predictions (`Plans::late_link`).
-    let predicted = plans.match_pr(pr, &files);
-    let mut real = crate::prscore::real_score(&pr.title, &files);
+    let predicted = plans.match_pr(pr, files);
+    let mut real = crate::prscore::real_score(&pr.title, files);
     if let Some(i) = &impact {
         real = crate::prscore::union(&real, &i.score());
     }
-    let mut s = crate::prscore::combine(predicted.as_ref().map(|(_, p)| &p.score), &real, &sha);
+    let mut s = crate::prscore::with_unlisted(crate::prscore::combine(predicted.as_ref().map(|(_, p)| &p.score), &real, sha), &read);
     let validation = predicted.as_ref().map(|(_, p)| p.validation());
     s.planned = predicted.map(|(id, p)| format!("{id}#{}", p.n));
     crate::prscore::Scored { score: Some(s), validation, impact }
@@ -1682,7 +1706,12 @@ impl Daemon {
                 return Response { ok: true, error: None, state: Some(self.decisions.list(space.as_deref(), all)) };
             }
             // A decision's id: its question sets, its sessions or its task get the answer.
-            Request::Answer { target, answers, submit } if crate::decisions::is_id(&target) => return self.answer_decision(&target, &answers, submit),
+            Request::Answer { target, answers, submit, from } if crate::decisions::is_id(&target) => {
+                return match may_answer(self.decisions.get(&target).as_ref(), &answers, || presser(from.as_deref())) {
+                    Ok(()) => self.answer_decision(&target, &answers, submit),
+                    Err(e) => Response::err(e),
+                };
+            }
             Request::Dismiss { id } if crate::decisions::is_id(&id) => return self.dismiss_decision(&id),
             Request::UsersWord { from } => {
                 return match presser(from.as_deref()).users_word() {
@@ -1691,7 +1720,7 @@ impl Daemon {
                 };
             }
             Request::Hold { id, reason, unhold, by, from } => return self.hold(&id, &reason, unhold, &by, from.as_deref()),
-            Request::Answer { target, answers, submit } => {
+            Request::Answer { target, answers, submit, .. } => {
                 let answers: Vec<crate::questions::Answer> = match serde_json::from_value(answers) {
                     Ok(a) => a,
                     Err(e) => return Response::err(format!("answers: {e}")),

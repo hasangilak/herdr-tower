@@ -1284,8 +1284,9 @@ impl Decisions {
     }
 
     /// What auto-merge covers since it is wider (`super::automerge::say_wider`): its card's id.
-    pub fn offer_auto_merge(&self, card: crate::failover::Card) -> Option<String> {
-        self.offer_own(decisions::AUTO_MERGE_KEY, Some(card), "auto-merge", "what auto-merge covers now", |b, c, now| b.auto_merge_wider(c?, now)).map(|(id, _)| id)
+    /// None: said in Settings or by command, so an open card stops.
+    pub fn offer_auto_merge(&self, card: Option<crate::failover::Card>) -> Option<String> {
+        self.offer_own(decisions::AUTO_MERGE_KEY, card, "auto-merge", "what auto-merge covers now", |b, c, now| b.auto_merge_wider(c, now)).map(|(id, _)| id)
     }
 
     /// A card of the tower's own (`key`), changed only when its words or options did.
