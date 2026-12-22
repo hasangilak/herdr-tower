@@ -1280,13 +1280,15 @@ pub fn merge_asked(why: &str, asked: &str, questions: usize, message: &str, repo
 }
 
 /// The brain's question is wholly the merge of `repo`#`number`: each word of
-/// it is one that "Merge PR #12 into dev now?" is made of, and the PR is
+/// it is one that "Should PR #12 be merged now?" is made of, and the PR is
 /// that one, named there or else the only one `message` names. Any other
 /// word may ask more than the merge card does ("… or close it?", "… with the
-/// old prices?", "Approve …"): then it keeps a card of its own.
+/// old prices?", "Approve …"): then it keeps a card of its own. A branch is
+/// such a word: "Merge dev into main?" is a release, and "Merge main into PR
+/// #12?" brings the PR up to date.
 fn only_the_merge(asked: &str, message: &str, repo: &str, number: u64) -> bool {
     const WORDS: &[&str] = &[
-        "merge", "merged", "pr", "pull", "request", "it", "this", "the", "now", "please", "should", "shall", "can", "could", "may", "will", "i", "we", "you", "be", "into", "main", "master", "dev", "develop",
+        "merge", "merged", "pr", "pull", "request", "it", "this", "the", "now", "please", "should", "shall", "can", "could", "may", "will", "i", "we", "you", "be",
     ];
     let ours = |t: &str| {
         let links = crate::prs::links(t);
@@ -3492,13 +3494,13 @@ mod tests {
     fn only_a_question_made_of_nothing_but_the_merge_goes_into_its_card() {
         const ONE: &str = "PR #12 is ready: https://github.com/acme/shop/pull/12";
         let is = |asked: &str, message: &str| merge_asked(crate::questions::DOES_WAIT, asked, 1, message, "acme/shop", 12);
-        let merges = ["Merge PR #12?", "Merge PR #12 into main now?", "Shall I merge #12?", "Should it be merged?", "Merge it?", "Can you merge acme/shop#12, please?", "Merge shop#12 into dev?", "Merge https://github.com/acme/shop/pull/12?"];
+        let merges = ["Merge PR #12?", "Merge PR #12 now?", "Shall I merge #12?", "Should it be merged?", "Merge it?", "Can you merge acme/shop#12, please?", "Merge shop#12?", "Merge https://github.com/acme/shop/pull/12?"];
         for m in merges {
             assert!(is(m, ONE), "{m}");
             assert!(!merge_asked(crate::questions::DOES_WAIT, m, 2, ONE, "acme/shop", 12), "one of two questions: {m}");
             assert!(!is(&format!("{m}…"), ONE), "cut short: {m}");
             // One word more, wherever it stands.
-            for more in ["or", "oder", "close", "without", "not", "don't", "after", "once", "approve", "delete", "production", "tonight", "13", "#13", "yourself"] {
+            for more in ["or", "oder", "close", "without", "not", "don't", "after", "once", "approve", "delete", "production", "tonight", "13", "#13", "yourself", "into", "main", "dev"] {
                 let words: Vec<&str> = m.split(' ').collect();
                 for at in 0..=words.len() {
                     let mut w = words.clone();
@@ -3506,6 +3508,10 @@ mod tests {
                     assert!(!is(&w.join(" "), ONE), "{}", w.join(" "));
                 }
             }
+        }
+        // Between two branches, or into the PR: another merge, though the message names no PR but this one.
+        for asked in ["Merge dev into main?", "Can dev be merged into main?", "Should main be merged now?", "Merge main into PR #12?", "Merge main into it now?", "Merge PR #12 into dev, main?"] {
+            assert!(!is(asked, ONE), "{asked}");
         }
         // It isn't that PR, or can't be told.
         for (asked, message) in [("Merge it?", "Nothing to do for #12. #13 is ready."), ("Merge it?", "It is ready."), ("Merge #1?", ONE), ("Merge #120?", ONE), ("Merge https://github.com/acme/docs/pull/12?", ONE), ("Approve it?", ONE), ("Now?", ONE), ("", ONE)] {

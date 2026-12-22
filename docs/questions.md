@@ -172,9 +172,10 @@ question at the end of a turn (`[question-text]`, with the sentence as
 asked, and that is the user's: never answered by the tower. From then on it is
 a wait like any other: held while its PR's review runs, and no second card
 beside the merge card when it asks for that merge and nothing else: every word
-of it is one that "Merge PR #12 into dev now?" is made of. With any other word
-("… or close it?", "… with the old prices?"), beside a second question, or
-with two PRs named, it is a card of its own. With no word from the brain
+of it is one that "Should PR #12 be merged now?" is made of. With any other
+word ("… or close it?", "… with the old prices?", a branch: "Merge dev into
+main?" is a release), beside a second question, or with two PRs named, it is a
+card of its own. With no word from the brain
 in time it is the user's card as it is ("maybe, no recommendation came in
 time").
 

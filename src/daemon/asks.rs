@@ -4848,7 +4848,7 @@ mod tests {
             a.recommend(&q.id, &v, Some("escalate"), "", false).unwrap();
             q.id
         };
-        for words in ["Merge PR #12 into main?", "Please merge #12."] {
+        for words in ["Merge PR #12?", "Please merge #12."] {
             let (a, d, user) = deciding(|| crate::tell::Level::Decisions);
             d.sync_prs(&[pr(None)]);
             assert_eq!(open_decisions(&a), 1, "its merge card");
@@ -4856,7 +4856,7 @@ mod tests {
             assert_eq!((open_decisions(&a), a.get(&id).is_none(), user.lock().unwrap().len()), (1, true, 0), "{words}: {:?}", a.shared.get().decisions);
             assert_eq!(a.shared.get().decisions[0]["kind"], "merge");
         }
-        for words in ["Approve the price list?", "Merge PR #12 and delete the old price list?", "Merge PR #14 into main?"] {
+        for words in ["Approve the price list?", "Merge PR #12 and delete the old price list?", "Merge PR #14?"] {
             let (a, d, user) = deciding(|| crate::tell::Level::Decisions);
             d.sync_prs(&[pr(None)]);
             let id = read(&a, words);
@@ -4865,7 +4865,7 @@ mod tests {
         }
         let (a, d, user) = deciding(|| crate::tell::Level::Decisions);
         d.sync_prs(&[pr(Some("reviewing"))]);
-        read(&a, "Merge PR #12 into main?");
+        read(&a, "Merge PR #12?");
         assert_eq!((d.list(None, false)["count"].as_u64(), user.lock().unwrap().len()), (Some(0), 0), "its review runs: held, and unsaid");
     }
 
@@ -4922,6 +4922,9 @@ mod tests {
             (ONE_PR, vec!["Merge PR #12? Merging it deletes the old prices."]),
             (ONE_PR, vec!["Merge PR #12? All customers then get a mail about the new prices."]),
             (ONE_PR, vec!["Merge PR #12, and confirm that the old prices can go?"]),
+            // (A release, and a PR brought up to date, as the model puts them.)
+            (ONE_PR, vec!["Merge dev into main?"]),
+            (ONE_PR, vec!["Merge main into PR #12?"]),
             (ONE_PR, vec!["Merge PR #13 now?"]),
             (TWO_PRS, vec!["Merge it now?"]),
             (TWO_PRS, vec!["You need to do nothing for #12. Merge #13 now?"]),
@@ -4936,7 +4939,7 @@ mod tests {
             }
         }
         // Only the merge, though the PR is named in the message alone: in its card.
-        for words in ["Merge PR #12?", "Merge PR #12 into main?", "Merge it now?", "Should acme/shop#12 be merged now?", "Can you merge https://github.com/acme/shop/pull/12, please?"] {
+        for words in ["Merge PR #12?", "Merge it now?", "Should acme/shop#12 be merged now?", "Can you merge https://github.com/acme/shop/pull/12, please?"] {
             let (a, d, user) = deciding(|| crate::tell::Level::Decisions);
             d.sync_prs(&[shop_pr(12, "main", None)]);
             let id = brain_reads(&a, ONE_PR, &[words]);
