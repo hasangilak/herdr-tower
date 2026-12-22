@@ -446,12 +446,19 @@ pub fn is_note_prompt(text: &str) -> bool {
 
 /// What a note starts with (`[space]`: a space is ready to close and wants
 /// its closing report, see `missions`).
-const NOTE_TAGS: [&str; 5] = ["[watch]", "[queue]", "[agenda]", "[session]", "[space]"];
+const NOTE_TAGS: [&str; 6] = ["[watch]", "[queue]", "[agenda]", "[session]", "[space]", DISK_TAG];
+
+/// The Mac's disk gets full: whose folders are big (`crate::disk`). About no
+/// one session, though it names some.
+pub const DISK_TAG: &str = "[disk]";
 
 /// The session a note is about: the first address in it (`t5`, `vps/t2`).
 /// None for a note about no one session.
 pub fn note_session(prompt: &str) -> Option<String> {
-    let start = NOTE_TAGS.iter().filter_map(|tag| prompt.find(tag).map(|i| i + tag.len())).min()?;
+    let (start, tag) = NOTE_TAGS.iter().filter_map(|tag| prompt.find(tag).map(|i| (i + tag.len(), *tag))).min()?;
+    if tag == DISK_TAG {
+        return None;
+    }
     prompt[start..]
         .split_whitespace()
         .map(|w| w.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '/' && c != '-' && c != '_'))

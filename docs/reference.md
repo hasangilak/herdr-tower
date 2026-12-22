@@ -601,7 +601,7 @@ card_under_gb = 5    # you get one card
   tower, with the sessions that work there. Where none does, it says what is
   known: the space it was made for, or the PR its branch belongs to. The
   tower asks the sessions to clear their own. What isn't measured in time is
-  named as such. `node_modules` isn't counted: most of it is usually shared
+  named as such. A note no tower can take just then goes out later. `node_modules` isn't counted: most of it is usually shared
   with a store, so clearing it frees less than it seems to weigh.
 - **What waits.** `tower start`, `launch`, `dispatch` and `plan new`, run by a
   tower or a session, are refused with why, before anything is made. With

@@ -109,8 +109,10 @@ fn refusal(why: &str) -> String {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Stretch {
-    /// The towers got their note.
+    /// The towers' notes are written.
     pub noted: bool,
+    /// Those no tower could take yet (its space, None: the main one; the words).
+    pub unsent: Vec<(Option<String>, String)>,
     /// The card, as it was raised.
     pub card: Option<Said>,
     /// The user answered or dismissed it.
@@ -151,6 +153,7 @@ impl Stretch {
         let Some(free) = free else { return due };
         if above(free, l.note) {
             self.noted = false;
+            self.unsent.clear();
         } else if free < l.note as f64 && !self.noted {
             (self.noted, due.note) = (true, true);
         }
@@ -419,11 +422,13 @@ pub fn for_card(places: &[Place]) -> Vec<String> {
 /// The note of each tower that gets one: the space it goes to (None: the main
 /// tower) and its words. `tower` says which space's own tower takes what is
 /// about a space (None: the main one, which hears of all of those in one
-/// note). A tower whose sessions have nothing big gets none.
+/// note). A tower whose sessions have nothing big gets none; when none has,
+/// the main one hears that.
 pub fn notes(places: &[Place], tower: &dyn Fn(&str) -> Option<String>, free: f64, l: &Limits) -> Vec<(Option<String>, String)> {
     let takes = |p: &Place| -> BTreeSet<Option<String>> { if p.spaces.is_empty() { [None].into() } else { p.spaces.iter().map(|s| tower(s)).collect() } };
     let all: BTreeSet<Option<String>> = places.iter().flat_map(takes).collect();
-    all.into_iter()
+    let told: Vec<(Option<String>, String)> = all
+        .into_iter()
         .filter_map(|to| {
             let mine: Vec<&Place> = places.iter().filter(|p| takes(p).contains(&to)).collect();
             let top = biggest(mine.iter().copied(), IN_ONE_NOTE);
@@ -431,7 +436,7 @@ pub fn notes(places: &[Place], tower: &dyn Fn(&str) -> Option<String>, free: f64
             if top.is_empty() && late.is_empty() {
                 return None;
             }
-            let mut t = format!("[space] The Mac's disk has {free:.1} GB left, under {}. ", l.note);
+            let mut t = format!("{} The Mac's disk has {free:.1} GB left, under {}. ", crate::brain::DISK_TAG, l.note);
             t += &match &to {
                 Some(s) => format!("The biggest build and temporary folders of the sessions of \"{s}\":"),
                 None => "The biggest build and temporary folders where no space's own tower sees to it:".to_string(),
@@ -449,7 +454,12 @@ pub fn notes(places: &[Place], tower: &dyn Fn(&str) -> Option<String>, free: f64
             t += " This is the only note until there is room again.";
             Some((to, t))
         })
-        .collect()
+        .collect();
+    if told.is_empty() {
+        let t = format!("{} The Mac's disk has {free:.1} GB left, under {}. No build or temporary folder of a session is over {WORTH_GB:.0} GB: the room went elsewhere. This is the only note until there is room again.", crate::brain::DISK_TAG, l.note);
+        return vec![(None, t)];
+    }
+    told
 }
 
 #[cfg(test)]
@@ -532,12 +542,15 @@ pub mod tests {
         let n = notes(&all, &own, 18.42, &L);
         assert_eq!(n.iter().map(|(to, _)| to.as_deref()).collect::<Vec<_>>(), [None, Some("Shop")], "Small's has nothing big");
         let shop = &n[1].1;
-        assert!(shop.starts_with("[space] The Mac's disk has 18.4 GB left, under 20. The biggest build and temporary folders of the sessions of \"Shop\":\n- 31.2 GB in /w/shop/target (build): t5 checkout, t9 fix login\n- 7.7 GB in /w/shop-b/target (build): no session's working folder; its branch is cart, of a PR of t9 fix login\n- 2.0 GB in /tmp/s/1/scratchpad (temporary files): t5 checkout\n- 1.0 GB in /w/both/target"), "{shop}");
+        assert!(shop.starts_with("[disk] The Mac's disk has 18.4 GB left, under 20. The biggest build and temporary folders of the sessions of \"Shop\":\n- 31.2 GB in /w/shop/target (build): t5 checkout, t9 fix login\n- 7.7 GB in /w/shop-b/target (build): no session's working folder; its branch is cart, of a PR of t9 fix login\n- 2.0 GB in /tmp/s/1/scratchpad (temporary files): t5 checkout\n- 1.0 GB in /w/both/target"), "{shop}");
         assert!(!shop.contains(".next") && !shop.contains("/w/menu/") && shop.contains("Under 10 GB no session"), "{shop}");
         // The others in one note of the main tower's, with what took too long.
         let main = &n[0].1;
         assert!(main.contains("- 4.0 GB in /w/menu/target (build): t7 menu") && main.contains("Not measured in time: /w/docs/dist (build): t8 docs."), "{main}");
         assert!(crate::brain::is_note_prompt(shop), "a note turn: nothing of it is said to the user");
+        assert_eq!(crate::brain::note_session(shop), None, "about none of the sessions it names");
+        let none = notes(&[place("/w/small/dist", &["t4 small"], &["Small"], Some(0.1))], &own, 18.42, &L);
+        assert!(none.len() == 1 && none[0].0.is_none() && none[0].1.contains("is over 1 GB: the room went elsewhere"), "{none:?}");
         assert_eq!(for_card(&all).len(), 3);
     }
 

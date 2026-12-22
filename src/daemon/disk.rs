@@ -16,7 +16,8 @@ trait World {
     fn measured(&self) -> Vec<Place>;
     /// The space whose own tower takes what is about `space` (None: the main one).
     fn tower(&self, space: &str) -> Option<String>;
-    fn tell(&self, space: Option<&str>, text: &str);
+    /// Whether a tower took it.
+    fn tell(&self, space: Option<&str>, text: &str) -> bool;
 }
 
 struct Real;
@@ -54,10 +55,8 @@ impl World for Real {
         super::brains::target(Some(space)).space
     }
 
-    fn tell(&self, space: Option<&str>, text: &str) {
-        if let Err(e) = super::brains::note(space, text, true) {
-            eprintln!("[disk] {}'s tower couldn't be told: {e:#}", space.unwrap_or("the main"));
-        }
+    fn tell(&self, space: Option<&str>, text: &str) -> bool {
+        super::brains::note(space, text, true).inspect_err(|e| eprintln!("[disk] no tower could take the note{} ({e:#}): again at the next look", space.map(|s| format!(" for {s}")).unwrap_or_default())).is_ok()
     }
 }
 
@@ -108,16 +107,13 @@ impl Watch {
         // Kept before the walk: a daemon that ends in it tells nobody twice.
         self.keep(&was);
         if !due.note && !due.card {
-            return;
+            return self.send(w);
         }
         let before = self.now.clone();
         let places = w.measured();
         if due.note {
-            let notes = notes(&places, &|s| w.tower(s), left, l);
-            eprintln!("[disk] {left:.1} GB left, under {}: {} of the towers told", l.note, notes.len());
-            for (space, text) in &notes {
-                w.tell(space.as_deref(), text);
-            }
+            self.now.unsent = notes(&places, &|s| w.tower(s), left, l);
+            eprintln!("[disk] {left:.1} GB left, under {}: a note for {} of the towers", l.note, self.now.unsent.len());
         }
         if due.card
             && let Some(said) = self.now.card.as_mut()
@@ -129,6 +125,14 @@ impl Watch {
             }
         }
         self.keep(&before);
+        self.send(w);
+    }
+
+    /// Hands out the notes that wait: one no tower takes now waits for the next look.
+    fn send(&mut self, w: &dyn World) {
+        let was = self.now.clone();
+        self.now.unsent.retain(|(space, text)| !w.tell(space.as_deref(), text));
+        self.keep(&was);
     }
 
     fn keep(&self, was: &Stretch) {
@@ -149,6 +153,8 @@ mod tests {
     #[derive(Default)]
     struct Fake {
         walks: RefCell<usize>,
+        /// No tower can take a note now.
+        blocked: RefCell<bool>,
         told: RefCell<Vec<(Option<String>, String)>>,
     }
 
@@ -161,8 +167,12 @@ mod tests {
         fn tower(&self, space: &str) -> Option<String> {
             (space == "Shop").then(|| space.to_string())
         }
-        fn tell(&self, space: Option<&str>, text: &str) {
+        fn tell(&self, space: Option<&str>, text: &str) -> bool {
+            if *self.blocked.borrow() {
+                return false;
+            }
             self.told.borrow_mut().push((space.map(String::from), text.to_string()));
+            true
         }
     }
 
@@ -229,6 +239,27 @@ mod tests {
             full.look(Some(19.0), &l, &decisions, &w);
         });
         assert_eq!(w.told.borrow().len(), 6);
+        // No tower can take it (each on a question of its own): it waits, over a restart too, and
+        // nothing is measured again for it.
+        let walks = *w.walks.borrow();
+        *w.blocked.borrow_mut() = true;
+        last.look(Some(40.0), &l, &decisions, &w);
+        last.look(Some(15.0), &l, &decisions, &w);
+        assert_eq!((w.told.borrow().len(), last.now.unsent.len()), (6, 2));
+        *w.blocked.borrow_mut() = false;
+        let mut next = Watch::open(file.clone());
+        for _ in 0..2 {
+            next.look(Some(15.0), &l, &decisions, &w);
+        }
+        assert_eq!((w.told.borrow().len(), next.now.unsent.len(), *w.walks.borrow()), (8, 0, walks + 1));
+        // Room again before a tower could take it: it is dropped.
+        *w.blocked.borrow_mut() = true;
+        next.look(Some(40.0), &l, &decisions, &w);
+        next.look(Some(15.0), &l, &decisions, &w);
+        next.look(Some(40.0), &l, &decisions, &w);
+        *w.blocked.borrow_mut() = false;
+        next.look(Some(40.0), &l, &decisions, &w);
+        assert_eq!(w.told.borrow().len(), 8);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

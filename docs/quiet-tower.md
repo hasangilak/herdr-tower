@@ -2536,6 +2536,7 @@ that moment, it goes to the main brain too. Nothing is dropped.
 |---|---|---|
 | `[watch]`, `[queue]`, `[agenda]` (the radar's outbox) | the session's (`where`), as the radar knows it | that space's brain, else main |
 | `[space]` (a space is ready to close) | the space | that space's brain, else main |
+| `[disk]` (the disk gets full: its sessions' biggest folders) | those of the sessions named, or the space a worktree was made for | that space's brain, else main (one note for all of those) |
 | `[question]`, `[question-text]` | the space of the session the note names (`brain::session_in`) | that space's brain, else main |
 | `[session]`: a session runs `tower queue tower "…"` | the sender's | the sender's own space's brain; from a space without one: main |
 | `[session]`: a session runs `tower queue tower-<slug> "…"` | | that brain, as addressed |
