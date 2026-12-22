@@ -228,6 +228,18 @@ mod tests {
         r.again(1);
         r.heard(Ok((Says::Finished, "the door is painted".into())), 1);
         assert_eq!((r.says, r.count), (Some(Says::Finished), 5));
+        // It couldn't be done: that holds the same way, and says so.
+        let mut r = Reading::default();
+        r.heard(Ok((Says::Failed, "the paint doesn't dry".into())), 1);
+        assert_eq!((r.says, r.open), (Some(Says::Failed), Some(Says::Failed)));
+        for later in [Says::Other, Says::Unsure] {
+            r.again(1);
+            r.heard(Ok((later, "about the jetty".into())), 1);
+            assert_eq!((r.says, r.line()), (Some(Says::Failed), "it says it couldn't, or not all of it: the paint doesn't dry".to_string()));
+        }
+        r.again(1);
+        r.heard(Ok((Says::Finished, "other paint, and it is dry".into())), 1);
+        assert_eq!(r.says, Some(Says::Finished), "it was done after all");
         // Nobody can say: in doubt, never finished.
         let mut r = Reading::default();
         r.heard(Err(anyhow::anyhow!("no")), 1);
