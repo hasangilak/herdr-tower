@@ -603,9 +603,13 @@ stays in step:
   hears of it: no `[agenda]` note, no retry or decision when it fails, no
   receipt owed, no watch. What a brain handed to other sessions for it ends
   where the user doesn't see it: once all of it is settled, the brain of its
-  space hears so once and tells them (`news_while`). A question at the end of such a turn is the
+  space hears so and tells them (`news_while`); what it hands out after that
+  is told the same way, by itself. A question at the end of such a turn is the
   user's card at once (`TYPED_THERE`: no note to the brain, nothing said),
   and so is a wait.
+- **What is typed in a tower's own window** reaches that tower, but it is no
+  request: no agenda, no last word, nothing in the chat. A request belongs in
+  the panel or on the phone, or in a session's window.
 - **What the tower had queued** for that session stays queued and goes in
   when the session is free, as before; only a reply to a question the user
   just answered there is dropped (above).

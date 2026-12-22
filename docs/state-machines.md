@@ -473,10 +473,14 @@ is never sent again or made a decision when it fails (`failures`), and
 doesn't count as work asked of its session (`at_work_on`, the idle check).
 What a tower hands out for such a request is listed in the same agenda and
 is a task like any other: checked, sent again, told. Once all of it is
-settled, the tower of its space hears so, one time (`last_word`): two
-minutes after the last task, and not while the user talks with that tower
-or is at the window they typed it in (`news_while`). What was only typed,
-and so seen, owes nothing.
+settled, the tower of its space hears so (`owes_last_word`): two minutes
+after the last task, and not while the user talks with that tower or is at
+the window they typed it in (`news_while`). What is handed out after that is
+told once it is done too, only what is new, and never without new work in
+between (`last_word_ms`). A typed turn that broke off (its window was closed,
+or it said it couldn't) holds none of this up. What was only typed, and so
+seen, owes nothing. A request has one receipt, and one more when more was
+handed out for it since and is done (`Ledger::receipt`).
 
 The words a turn ends with count only for a task that went in before that
 turn began. The user's answer on a card waits while its session works; it

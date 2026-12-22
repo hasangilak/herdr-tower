@@ -255,7 +255,7 @@ impl Agendas {
         let retry = retries(quiet, &crate::config::Config::live().agenda);
         // Who may hear a last word now: asked of Herdr here, not with the ledger locked. (One that
         // comes up only in this round waits for the next.)
-        let owed = self.lock().last_words();
+        let owed = self.lock().last_words(now);
         let free: BTreeSet<Option<String>> = owed.into_iter().filter(|s| !super::brains::talking(s.as_deref(), now)).collect();
         let (actions, failures, notes) = {
             let mut l = self.lock();
