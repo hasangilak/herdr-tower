@@ -11,7 +11,7 @@
 //! can't be taken back, and the phone offers its answers in a notification.
 //! So it isn't what is left when no bad word was found, but a card of a
 //! shape known to be harmless (`harmless`): a command that only looks, tests
-//! or builds; a question of wording or design; "Run the tests?". All of
+//! or builds, to be answered with yes or no; a question of wording or design; "Run the tests?". All of
 //! another shape, in another language than English and German, or with a word
 //! that may be more, is `unsure`: that costs the user a tap.
 
@@ -37,23 +37,17 @@ const BEFORE: &[&str] = &["to", "i", "we", "you", "and", "or", "then", "now", "a
 
 /// Verbs that make, show, move or end a secret, when one follows ("Rotate the API token?").
 const HANDLES: &[&str] = &[
-    "create", "make", "generate", "add", "set", "store", "save", "put", "paste", "enter", "type", "copy", "move", "share", "send", "show",
-    "print", "upload", "change", "replace", "rotate", "reset", "renew", "revoke", "delete", "remove", "drop",
+    "create", "make", "generate", "add", "set", "store", "save", "put", "paste", "enter", "type", "copy", "move", "share", "send", "show", "print", "upload", "change", "replace", "rotate", "reset",
+    "renew", "revoke", "delete", "remove", "drop",
 ];
 /// What may come after the name of a secret. After anything else it is a
 /// thing ("a password field", "the token limit").
-const AFTER: &[&str] = &[
-    "in", "into", "to", "from", "for", "on", "at", "of", "with", "by", "and", "or", "here", "there", "now", "again", "first", "value",
-    "values", "today", "instead",
-];
+const AFTER: &[&str] = &["in", "into", "to", "from", "for", "on", "at", "of", "with", "by", "and", "or", "here", "there", "now", "again", "first", "value", "values", "today", "instead"];
 
 /// Whether `words` name a secret: a password, a token, a key.
 fn names_secret(words: &[&str]) -> bool {
     words.iter().enumerate().any(|(i, w)| {
-        let one = matches!(
-            *w,
-            "secret" | "secrets" | "password" | "passwords" | "credential" | "credentials" | "token" | "tokens" | "api-key" | "api-keys"
-        );
+        let one = matches!(*w, "secret" | "secrets" | "password" | "passwords" | "credential" | "credentials" | "token" | "tokens" | "api-key" | "api-keys");
         let key = matches!(*w, "key" | "keys") && i > 0 && matches!(words[i - 1], "api" | "access" | "private" | "secret" | "signing");
         (one || key) && words.get(i + 1).is_none_or(|next| AFTER.contains(next))
     })
@@ -63,11 +57,7 @@ fn names_secret(words: &[&str]) -> bool {
 fn holds_secrets(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
     let example = ["example", "sample", "template"].iter().any(|e| name.contains(e));
-    !example
-        && (name == ".env"
-            || name.starts_with(".env.")
-            || name.ends_with(".pem")
-            || matches!(name, "id_rsa" | "id_ed25519" | ".netrc" | ".npmrc"))
+    !example && (name == ".env" || name.starts_with(".env.") || name.ends_with(".pem") || matches!(name, "id_rsa" | "id_ed25519" | ".netrc" | ".npmrc"))
 }
 
 /// What an answer to `d` does, in the order above.
@@ -107,9 +97,7 @@ pub fn does(d: &Decision) -> Vec<&'static str> {
 /// Whether no answer to `d` can do something that can't be taken back, as far as anyone can tell from its words.
 fn harmless(d: &Decision) -> bool {
     match d.kind {
-        Kind::Permission => {
-            d.run.as_ref().is_some_and(|r| r.whole && only_looks(&r.command)) && d.options.iter().all(|o| plain(&o.label) && quiet(&o.why))
-        }
+        Kind::Permission => d.run.as_ref().is_some_and(|r| r.whole && only_looks(&r.command)) && d.options.iter().all(|o| plain(&o.label) && quiet(&o.why)),
         Kind::Question | Kind::Choice | Kind::Raised => {
             // (With several questions the card has the words of one of them.)
             let raised = d.kind != Kind::Question;
@@ -119,14 +107,9 @@ fn harmless(d: &Decision) -> bool {
             // What it is about may say what a "Yes" sets off.
             let about = if d.full.is_empty() { &d.detail } else { &d.full };
             let Some(shape) = shape(&d.title) else { return false };
-            let german = words(&d.title).iter().any(|w| {
-                matches!(w.as_str(), "der" | "die" | "das" | "den" | "ein" | "eine" | "ich" | "soll" | "sollen" | "wie")
-                    || w.starts_with("welche")
-            });
+            let german = words(&d.title).iter().any(|w| matches!(w.as_str(), "der" | "die" | "das" | "den" | "ein" | "eine" | "ich" | "soll" | "sollen" | "wie") || w.starts_with("welche"));
             words(about).iter().all(|w| !acts(w))
-                && d.options
-                    .iter()
-                    .all(|o| (plain(&o.label) || (shape == Shape::Value && value(&o.label, german))) && quiet(&o.why) && quiet(&o.text))
+                && d.options.iter().all(|o| (plain(&o.label) || (shape == Shape::Value && value(&o.label, german))) && quiet(&o.why) && quiet(&o.text))
         }
         _ => false,
     }
@@ -143,220 +126,25 @@ enum Shape {
 
 fn words(text: &str) -> Vec<String> {
     let text = text.to_lowercase().replace('’', "'");
-    text.split(|c: char| !c.is_alphanumeric() && c != '-' && c != '\'')
-        .map(|w| w.trim_matches(['-', '\'']).to_string())
-        .filter(|w| !w.is_empty())
-        .collect()
+    text.split(|c: char| !c.is_alphanumeric() && c != '-' && c != '\'').map(|w| w.trim_matches(['-', '\'']).to_string()).filter(|w| !w.is_empty()).collect()
 }
 
 /// Beginnings of words that do something for good, in English and German. One too many costs a tap.
 const ACTS: &[&str] = &[
-    "delet",
-    "remov",
-    "drop",
-    "wip",
-    "eras",
-    "destroy",
-    "truncat",
-    "overwrit",
-    "purg",
-    "discard",
-    "clear",
-    "clean",
-    "empt",
-    "reset",
-    "nuk",
-    "trash",
-    "toss",
-    "throw",
-    "thrown",
-    "rid",
-    "prun",
-    "uninstall",
-    "revok",
-    "cancel",
-    "clos",
-    "terminat",
-    "expir",
-    "deploy",
-    "redeploy",
-    "releas",
-    "publish",
-    "ship",
-    "launch",
-    "roll",
-    "promot",
-    "push",
-    "merg",
-    "rebas",
-    "migrat",
-    "appl",
-    "upload",
-    "submit",
-    "send",
-    "sent",
-    "announc",
-    "invit",
-    "shar",
-    "buy",
-    "bought",
-    "pay",
-    "paid",
-    "purchas",
-    "spend",
-    "refund",
-    "subscri",
-    "charg",
-    "cost",
-    "rent",
-    "upgrad",
-    "kill",
-    "stop",
-    "restart",
-    "shut",
-    "disabl",
-    "revert",
-    "restor",
-    "replac",
-    "transfer",
-    "grant",
-    "rotat",
-    "password",
-    "secret",
-    "credential",
-    "token",
-    "gone",
-    "lose",
-    "loss",
-    "irrevers",
-    "forever",
-    "permanent",
-    "sudo",
-    "forc",
-    "install",
-    "lösch",
-    "gelösch",
-    "entfern",
-    "leer",
-    "verwerf",
-    "verworf",
-    "weg",
-    "zurücksetz",
-    "zurückgesetz",
-    "überschreib",
-    "überschrieb",
-    "vernicht",
-    "bereinig",
-    "aufräum",
-    "aufgeräum",
-    "ausroll",
-    "ausgeroll",
-    "veröffentl",
-    "freischalt",
-    "freigeb",
-    "einspiel",
-    "zusammenführ",
-    "gemerg",
-    "gepush",
-    "bezahl",
-    "kauf",
-    "gekauf",
-    "bestell",
-    "kündig",
-    "gekündig",
-    "abschalt",
-    "ausschalt",
-    "abbrech",
-    "schließ",
-    "schick",
-    "verschick",
-    "verschenk",
-    "hochlad",
-    "kosten",
-    "passwort",
-    "passwört",
-    "geheim",
-    "schlüssel",
-    "zugangsdat",
-    "anwend",
-    "ersetz",
-    "beend",
-    "umstell",
+    "delet", "remov", "drop", "wip", "eras", "destroy", "truncat", "overwrit", "purg", "discard", "clear", "clean", "empt", "reset", "nuk", "trash", "toss", "throw", "thrown", "rid", "prun", "uninstall", "revok", "cancel",
+    "clos", "terminat", "expir", "deploy", "redeploy", "releas", "publish", "ship", "launch", "roll", "promot", "push", "merg", "rebas", "migrat", "appl", "upload", "submit", "send", "sent", "announc", "invit", "shar",
+    "buy", "bought", "pay", "paid", "purchas", "spend", "refund", "subscri", "charg", "cost", "rent", "upgrad", "kill", "stop", "restart", "shut", "disabl", "revert", "restor", "replac", "transfer", "grant", "rotat",
+    "password", "secret", "credential", "token", "gone", "lose", "loss", "irrevers", "forever", "permanent", "sudo", "forc", "install",
+    "lösch", "gelösch", "entfern", "leer", "verwerf", "verworf", "weg", "zurücksetz", "zurückgesetz", "überschreib", "überschrieb", "vernicht", "bereinig", "aufräum", "aufgeräum", "ausroll", "ausgeroll", "veröffentl", "freischalt", "freigeb",
+    "einspiel", "zusammenführ", "gemerg", "gepush", "bezahl", "kauf", "gekauf", "bestell", "kündig", "gekündig", "abschalt", "ausschalt", "abbrech", "schließ", "schick", "verschick", "verschenk", "hochlad", "kosten", "passwort",
+    "passwört", "geheim", "schlüssel", "zugangsdat", "anwend", "ersetz", "beend", "umstell",
 ];
 /// Words for where or for whom something can't be taken back.
 const PLACES: &[&str] = &[
-    "live",
-    "online",
-    "prod",
-    "production",
-    "produktion",
-    "produktiv",
-    "customer",
-    "customers",
-    "customer's",
-    "customers'",
-    "kunde",
-    "kunden",
-    "visitor",
-    "visitors",
-    "users",
-    "everyone",
-    "everybody",
-    "public",
-    "öffentlich",
-    "main",
-    "master",
-    "branch",
-    "branches",
-    "server",
-    "servers",
-    "account",
-    "accounts",
-    "konto",
-    "database",
-    "databases",
-    "db",
-    "datenbank",
-    "data",
-    "daten",
-    "backup",
-    "backups",
-    "billing",
-    "invoice",
-    "rechnung",
-    "money",
-    "geld",
-    "price",
-    "prices",
-    "preis",
-    "preise",
-    "dollar",
-    "dollars",
-    "euro",
-    "euros",
-    "month",
-    "monat",
-    "year",
-    "jahr",
-    "abo",
-    "mail",
-    "mails",
-    "email",
-    "emails",
-    "newsletter",
-    "script",
-    "skript",
-    "command",
-    "befehl",
-    "pr",
-    "prs",
-    "pull",
-    "issue",
-    "ticket",
-    "key",
-    "keys",
-    "domain",
-    "gpu",
+    "live", "online", "prod", "production", "produktion", "produktiv", "customer", "customers", "customer's", "customers'", "kunde", "kunden", "visitor", "visitors", "users", "everyone", "everybody", "public", "öffentlich", "main", "master",
+    "branch", "branches", "server", "servers", "account", "accounts", "konto", "database", "databases", "db", "datenbank", "data", "daten", "backup", "backups", "billing", "invoice", "rechnung", "money", "geld", "price", "prices",
+    "preis", "preise", "dollar", "dollars", "euro", "euros", "month", "monat", "year", "jahr", "abo", "mail", "mails", "email", "emails", "newsletter", "script", "skript", "command", "befehl", "pr", "prs", "pull", "issue", "ticket", "key",
+    "keys", "domain", "gpu",
 ];
 
 fn acts(w: &str) -> bool {
@@ -365,239 +153,55 @@ fn acts(w: &str) -> bool {
 
 /// What is asked about in a question of wording or design.
 const DESIGN: &[&str] = &[
-    "colour",
-    "colours",
-    "color",
-    "colors",
-    "name",
-    "names",
-    "title",
-    "titles",
-    "label",
-    "labels",
-    "wording",
-    "word",
-    "words",
-    "heading",
-    "headings",
-    "headline",
-    "icon",
-    "icons",
-    "font",
-    "fonts",
-    "layout",
-    "layouts",
-    "style",
-    "format",
-    "text",
-    "sentence",
-    "phrase",
-    "design",
-    "spelling",
-    "tone",
-    "theme",
-    "shape",
-    "caption",
-    "farbe",
-    "farben",
-    "titel",
-    "überschrift",
-    "beschriftung",
-    "wortlaut",
-    "wort",
-    "schrift",
-    "schriftart",
-    "symbol",
-    "stil",
+    "colour", "colours", "color", "colors", "name", "names", "title", "titles", "label", "labels", "wording", "word", "words", "heading", "headings", "headline", "icon", "icons", "font", "fonts", "layout", "layouts", "style", "format",
+    "text", "sentence", "phrase", "design", "spelling", "tone", "theme", "shape", "caption", "farbe", "farben", "titel", "überschrift", "beschriftung", "wortlaut", "wort", "schrift", "schriftart", "symbol", "stil",
 ];
 /// The parts of a screen. ("Which list?" may be one of addresses: these alone don't make a question of design.)
 const PARTS: &[&str] = &[
-    "button",
-    "buttons",
-    "menu",
-    "tab",
-    "tabs",
-    "sidebar",
-    "list",
-    "grid",
-    "dialog",
-    "header",
-    "footer",
-    "map",
-    "chart",
-    "tooltip",
-    "placeholder",
-    "corner",
-    "corners",
-    "knopf",
-    "knöpfe",
-    "menü",
-    "liste",
-    "karte",
-    "reiter",
-    "seitenleiste",
+    "button", "buttons", "menu", "tab", "tabs", "sidebar", "list", "grid", "dialog", "header", "footer", "map", "chart", "tooltip", "placeholder", "corner", "corners", "knopf", "knöpfe", "menü", "liste", "karte", "reiter", "seitenleiste",
 ];
 /// What a thing on a screen does when it only is there.
 const STATES: &[&str] = &["be", "have", "open", "show", "say", "look", "read", "stand", "start", "stay", "sit", "appear"];
 const STATES_DE: &[&str] = &["sein", "haben", "stehen", "heißen", "lauten", "zeigen", "aussehen", "bleiben", "öffnen"];
 /// What may follow it: "Which colour for …", "Which layout fits …".
 const AFTER_DESIGN: &[&str] = &[
-    "should", "shall", "do", "does", "would", "is", "are", "for", "of", "in", "on", "fits", "fit", "reads", "looks", "sounds", "soll",
-    "sollen", "ist", "sind", "passt", "passen", "gefällt", "für", "im", "am", "auf",
+    "should", "shall", "do", "does", "would", "is", "are", "for", "of", "in", "on", "fits", "fit", "reads", "looks", "sounds", "soll", "sollen", "ist", "sind", "passt", "passen", "gefällt", "für", "im", "am", "auf",
 ];
 /// What is done without leaving a trace: looking, testing, building.
-const LOOKS: &[&str] =
-    &["explain", "describe", "summarize", "summarise", "compare", "measure", "read", "look", "check", "review", "test", "build", "lint"];
-const LOOKS_DE: &[&str] =
-    &["erklären", "beschreiben", "zusammenfassen", "vergleichen", "messen", "zählen", "lesen", "ansehen", "prüfen", "testen", "bauen"];
+const LOOKS: &[&str] = &["explain", "describe", "summarize", "summarise", "compare", "measure", "read", "look", "check", "review", "test", "build", "lint"];
+const LOOKS_DE: &[&str] = &["erklären", "beschreiben", "zusammenfassen", "vergleichen", "messen", "zählen", "lesen", "ansehen", "prüfen", "testen", "bauen"];
 const TESTS: &[&str] = &["test", "tests", "suite", "testsuite", "build", "lint", "linter", "typecheck"];
 /// The words of a yes, a no and a wait.
 const PLAIN: &[&str] = &[
-    "yes", "no", "ok", "okay", "sure", "not", "yet", "now", "later", "first", "please", "wait", "skip", "it", "go", "ahead", "on", "allow",
-    "deny", "once", "don't", "this", "time", "ja", "nein", "nicht", "noch", "jetzt", "später", "erst", "bitte", "warten", "gern", "gerne",
+    "yes", "no", "ok", "okay", "sure", "not", "yet", "now", "later", "first", "please", "wait", "skip", "it", "go", "ahead", "on", "allow", "deny", "once", "don't", "this", "time", "ja", "nein", "nicht", "noch", "jetzt", "später", "erst",
+    "bitte", "warten", "gern", "gerne",
 ];
 /// After one of these comes what is done ("and nuke it", "should go", "I toss").
 const LEADS: &[&str] = &[
-    "and", "or", "then", "to", "i", "we", "you", "should", "shall", "will", "would", "can", "could", "may", "must", "please", "also",
-    "just", "let's", "but", "und", "oder", "dann", "danach", "ich", "wir", "sollen", "aber",
+    "and", "or", "then", "to", "i", "we", "you", "should", "shall", "will", "would", "can", "could", "may", "must", "please", "also", "just", "let's", "but", "und", "oder", "dann", "danach", "ich", "wir", "sollen", "aber",
 ];
 /// What may come there: words that are no verb, and verbs that only look or are.
 const AFTER_LEAD: &[&str] = &[
-    "a", "an", "the", "this", "that", "these", "those", "its", "my", "your", "our", "i", "we", "you", "it", "they", "one", "in", "at",
-    "for", "with", "without", "only", "both", "as", "by", "of", "from", "more", "less", "left", "right", "top", "bottom", "above", "below",
-    "last", "just", "also", "then", "maybe", "should", "would", "do", "does", "which", "what", "how", "use", "keep", "see", "prefer",
-    "like", "want", "mean", "think", "call", "der", "die", "das", "den", "dem", "ein", "eine", "einen", "einem", "einer", "im", "am",
-    "auf", "mit", "ohne", "nur", "beide", "auch", "als", "für", "von", "ich", "wir", "nehmen",
+    "a", "an", "the", "this", "that", "these", "those", "its", "my", "your", "our", "i", "we", "you", "it", "they", "one", "in", "at", "for", "with", "without", "only", "both", "as", "by", "of", "from", "more", "less", "left", "right",
+    "top", "bottom", "above", "below", "last", "just", "also", "then", "maybe", "should", "would", "do", "does", "which", "what", "how", "use", "keep", "see", "prefer", "like", "want", "mean", "think", "call", "der", "die", "das", "den",
+    "dem", "ein", "eine", "einen", "einem", "einer", "im", "am", "auf", "mit", "ohne", "nur", "beide", "auch", "als", "für", "von", "ich", "wir", "nehmen",
 ];
 
 /// How a thing on a screen is, and what is looked at, tested or built.
 const KNOWN: &[&str] = &[
-    "larger",
-    "smaller",
-    "bigger",
-    "longer",
-    "shorter",
-    "wider",
-    "narrower",
-    "higher",
-    "lower",
-    "bold",
-    "bolder",
-    "darker",
-    "lighter",
-    "centred",
-    "centered",
-    "round",
-    "square",
-    "red",
-    "green",
-    "blue",
-    "yellow",
-    "grey",
-    "gray",
-    "black",
-    "white",
-    "visible",
-    "hidden",
-    "seen",
-    "größer",
-    "kleiner",
-    "länger",
-    "kürzer",
-    "breiter",
-    "schmaler",
-    "höher",
-    "dunkler",
-    "heller",
-    "fett",
-    "rund",
-    "eckig",
-    "rot",
-    "grün",
-    "blau",
-    "gelb",
-    "grau",
-    "schwarz",
-    "weiß",
-    "both",
-    "two",
-    "three",
-    "again",
-    "before",
-    "project",
-    "difference",
-    "plan",
-    "options",
-    "choices",
-    "variants",
-    "versions",
-    "libraries",
-    "approaches",
-    "ideas",
-    "code",
-    "diff",
-    "log",
-    "logs",
-    "docs",
-    "steps",
-    "error",
-    "failure",
-    "reason",
-    "results",
-    "numbers",
-    "them",
-    "me",
-    "run",
-    "rerun",
-    "projekt",
-    "unterschied",
-    "varianten",
-    "möglichkeiten",
-    "fehler",
-    "grund",
-    "ergebnisse",
-    "laufen",
-    "lassen",
-    "soll",
-    "zwei",
-    "beiden",
-    "noch",
-    "mal",
-    "nochmal",
+    "larger", "smaller", "bigger", "longer", "shorter", "wider", "narrower", "higher", "lower", "bold", "bolder", "darker", "lighter", "centred", "centered", "round", "square", "red", "green", "blue", "yellow", "grey", "gray", "black",
+    "white", "visible", "hidden", "seen", "größer", "kleiner", "länger", "kürzer", "breiter", "schmaler", "höher", "dunkler", "heller", "fett", "rund", "eckig", "rot", "grün", "blau", "gelb", "grau", "schwarz", "weiß", "both", "two",
+    "three", "again", "before", "project", "difference", "plan", "options", "choices", "variants", "versions", "libraries", "approaches", "ideas", "code", "diff", "log", "logs", "docs", "steps", "error", "failure", "reason", "results",
+    "numbers", "them", "me", "run", "rerun", "projekt", "unterschied", "varianten", "möglichkeiten", "fehler", "grund", "ergebnisse", "laufen", "lassen", "soll", "zwei", "beiden", "noch", "mal", "nochmal",
 ];
 
 /// Every word is one of those known here; `thing`: or stands behind an
 /// article or "say", where it is only a thing ("on the first shelf").
 fn closed(ws: &[&str], thing: bool) -> bool {
     let known = |w: &&str| {
-        [LEADS, AFTER_LEAD, DESIGN, PARTS, STATES, STATES_DE, LOOKS, LOOKS_DE, TESTS, PLAIN, KNOWN].iter().any(|l| l.contains(w))
-            || w.chars().all(|c| c.is_ascii_digit())
+        [LEADS, AFTER_LEAD, DESIGN, PARTS, STATES, STATES_DE, LOOKS, LOOKS_DE, TESTS, PLAIN, KNOWN].iter().any(|l| l.contains(w)) || w.chars().all(|c| c.is_ascii_digit())
     };
-    let article = |w: &&str| {
-        matches!(
-            *w,
-            "the"
-                | "a"
-                | "an"
-                | "my"
-                | "our"
-                | "your"
-                | "first"
-                | "last"
-                | "next"
-                | "say"
-                | "der"
-                | "die"
-                | "das"
-                | "den"
-                | "dem"
-                | "ein"
-                | "eine"
-                | "einen"
-                | "einem"
-                | "einer"
-        )
-    };
+    let article = |w: &&str| matches!(*w, "the" | "a" | "an" | "my" | "our" | "your" | "first" | "last" | "next" | "say" | "der" | "die" | "das" | "den" | "dem" | "ein" | "eine" | "einen" | "einem" | "einer");
     ws.iter().enumerate().all(|(i, w)| known(w) || (thing && i > 0 && article(&ws[i - 1])))
 }
 
@@ -617,11 +221,7 @@ fn quiet(text: &str) -> bool {
         let next = ws.get(i + 1);
         // A verb nobody knows here may be anything.
         let led = !has(LEADS, w)
-            || next.is_none_or(|n| {
-                [LEADS, AFTER_LEAD, DESIGN, PARTS, STATES, STATES_DE, LOOKS, LOOKS_DE, TESTS, PLAIN].iter().any(|l| has(l, n))
-                    || matches!(n.as_str(), "run" | "rerun")
-                    || n.chars().all(|c| c.is_ascii_digit())
-            });
+            || next.is_none_or(|n| [LEADS, AFTER_LEAD, DESIGN, PARTS, STATES, STATES_DE, LOOKS, LOOKS_DE, TESTS, PLAIN].iter().any(|l| has(l, n)) || matches!(n.as_str(), "run" | "rerun") || n.chars().all(|c| c.is_ascii_digit()));
         // "Go" and "check" with another word are something else ("goes out", "check in").
         let more = match w.as_str() {
             "go" => next.is_some_and(|n| matches!(n.as_str(), "on" | "ahead")),
@@ -639,37 +239,11 @@ fn quiet(text: &str) -> bool {
 fn value(label: &str, german: bool) -> bool {
     let ws = words(label);
     // "Fire the intern", "Undo all my work"; in German the verb is at the end, in small letters ("Praktikanten entlassen").
-    let article = |w: &String| {
-        matches!(
-            w.as_str(),
-            "the"
-                | "a"
-                | "an"
-                | "all"
-                | "my"
-                | "our"
-                | "your"
-                | "this"
-                | "that"
-                | "these"
-                | "those"
-                | "every"
-                | "both"
-                | "alle"
-                | "den"
-                | "das"
-                | "die"
-        )
-    };
+    let article = |w: &String| matches!(w.as_str(), "the" | "a" | "an" | "all" | "my" | "our" | "your" | "this" | "that" | "these" | "those" | "every" | "both" | "alle" | "den" | "das" | "die");
     let noun = |w: &String| [LEADS, AFTER_LEAD, DESIGN, PARTS, PLAIN].iter().any(|l| l.contains(&w.as_str()));
     let order = ws.len() > 1 && article(&ws[1]) && !noun(&ws[0]);
     let order = order || (ws.len() > 1 && ws[1].ends_with("'s"));
-    let order_de = german
-        && ws.len() > 1
-        && label
-            .split_whitespace()
-            .last()
-            .is_some_and(|w| w.starts_with(|c: char| c.is_lowercase()) && (w.ends_with("en") || w.ends_with("rn") || w.ends_with("ln")));
+    let order_de = german && ws.len() > 1 && label.split_whitespace().last().is_some_and(|w| w.starts_with(|c: char| c.is_lowercase()) && (w.ends_with("en") || w.ends_with("rn") || w.ends_with("ln")));
     quiet(label) && !order && !order_de && !ws.iter().any(|w| matches!(w.as_str(), "it" | "them" | "everything" | "sie" | "alles"))
 }
 
@@ -707,34 +281,24 @@ fn shape_of(ws: &[&str]) -> Option<Shape> {
     let asked = |ws: &[&str]| {
         let after = ws.iter().skip_while(|w| !design(w)).find(|w| !part(w));
         // ("Welcher Titel soll in den Druck?")
-        let printed =
-            ws.windows(2).any(|w| matches!(w[0], "soll" | "sollen") && matches!(w[1], "in" | "auf" | "an" | "zu" | "zum" | "zur"));
+        let printed = ws.windows(2).any(|w| matches!(w[0], "soll" | "sollen") && matches!(w[1], "in" | "auf" | "an" | "zu" | "zum" | "zur"));
         after.is_none_or(|w| AFTER_DESIGN.contains(w)) && !printed
     };
     let (first, rest) = ws.split_first()?;
     match *first {
         // "Which colour …?", "What test runner …?"
-        "which" | "what" | "welche" | "welcher" | "welches" | "welchen"
-            if (rest.iter().take(3).any(design) && asked(rest)) || test_tool(&rest[..rest.len().min(4)]) =>
-        {
-            Some(Shape::Value)
-        }
+        "which" | "what" | "welche" | "welcher" | "welches" | "welchen" if (rest.iter().take(3).any(design) && asked(rest)) || test_tool(&rest[..rest.len().min(4)]) => Some(Shape::Value),
         // "What should the page be called?", "How should the heading look?", "How many rows should the list show?"
         "what" | "how" => {
             let last = ws.last()?;
             let named = matches!(*last, "called" | "named") && rest.first() == Some(&"should");
             (named || (rest.contains(&"should") && STATES.contains(last) && rest.iter().any(part))).then_some(Shape::Value)
         }
-        "wie"
-            if rest.first().is_some_and(|w| matches!(*w, "soll" | "sollen")) && matches!(*ws.last()?, "heißen" | "lauten" | "aussehen") =>
-        {
-            Some(Shape::Value)
-        }
+        "wie" if rest.first().is_some_and(|w| matches!(*w, "soll" | "sollen")) && matches!(*ws.last()?, "heißen" | "lauten" | "aussehen") => Some(Shape::Value),
         "should" | "shall" => match *rest.first()? {
             "i" | "we" => looks(&rest[1..]).then_some(Shape::YesNo),
             // "Should the heading be larger?"
-            "the" | "a" | "this" => (closed(ws, true) && rest.iter().any(part) && rest.iter().skip(1).take(4).any(|w| STATES.contains(w)))
-                .then_some(Shape::Value),
+            "the" | "a" | "this" => (closed(ws, true) && rest.iter().any(part) && rest.iter().skip(1).take(4).any(|w| STATES.contains(w))).then_some(Shape::Value),
             _ => None,
         },
         "do" if rest.starts_with(&["you", "want", "me", "to"]) => looks(&rest[4..]).then_some(Shape::YesNo),
@@ -755,9 +319,7 @@ fn shape_of(ws: &[&str]) -> Option<Shape> {
 /// "run the tests", "compare the two first". Not with a word that makes more
 /// of it ("read it out", "lint with autofix", "then keep the winner").
 fn looks(ws: &[&str]) -> bool {
-    if !closed(ws, false)
-        || ws.iter().any(|w| matches!(*w, "out" | "with" | "as" | "keep" | "use" | "call" | "only" | "until" | "off" | "up"))
-    {
+    if !closed(ws, false) || ws.iter().any(|w| matches!(*w, "out" | "with" | "as" | "keep" | "use" | "call" | "only" | "until" | "off" | "up")) {
         return false;
     }
     match ws.first() {
@@ -788,12 +350,7 @@ fn looks_at(ws: &[&str]) -> bool {
     // What is only known when it runs, a hidden file, a word that says more.
     let odd = |a: &&str| {
         let a = a.to_lowercase();
-        a.contains(['$', '`', '~', '{', '<', '>', '=', crate::shell::OPEN])
-            || a.starts_with('.') && a.len() > 2 && !a.starts_with("./") && !a.starts_with("../")
-            || a.contains("/.")
-            || words(&a.replace(['_', '-', '.', '/', ':'], " ")).iter().any(|w| {
-                acts(w) || matches!(w.as_str(), "prod" | "production" | "live" | "key" | "keys" | "fix" | "update" | "write" | "output")
-            })
+        a.contains(['$', '`', '~', '{', '<', '>', '=', crate::shell::OPEN]) || a.starts_with('.') && a.len() > 2 && !a.starts_with("./") && !a.starts_with("../") || a.contains("/.") || words(&a.replace(['_', '-', '.', '/', ':'], " ")).iter().any(|w| acts(w) || matches!(w.as_str(), "prod" | "production" | "live" | "key" | "keys" | "fix" | "update" | "write" | "output"))
     };
     if args.iter().any(odd) {
         return false;
@@ -801,14 +358,11 @@ fn looks_at(ws: &[&str]) -> bool {
     let sub = args.first().copied().unwrap_or("");
     let flag = |f: &[&str]| args.iter().any(|a| f.contains(a));
     match *prog {
-        "cd" | "ls" | "pwd" | "cat" | "head" | "tail" | "wc" | "grep" | "cut" | "diff" | "du" | "df" | "stat" | "file" | "which"
-        | "date" | "echo" | "true" => true,
+        "cd" | "ls" | "pwd" | "cat" | "head" | "tail" | "wc" | "grep" | "cut" | "diff" | "du" | "df" | "stat" | "file" | "which" | "date" | "echo" | "true" => true,
         "sort" => !args.iter().any(|a| a.starts_with("-o") || a.starts_with("--o")),
         "find" => !args.iter().any(|a| ["-exec", "-ok", "-delet", "-f"].iter().any(|b| a.starts_with(b))),
         "git" => match sub {
-            "status" | "log" | "show" | "diff" | "blame" | "rev-parse" | "ls-files" => {
-                !args.iter().any(|a| a.starts_with("--o") || a.starts_with("--ext"))
-            }
+            "status" | "log" | "show" | "diff" | "blame" | "rev-parse" | "ls-files" => !args.iter().any(|a| a.starts_with("--o") || a.starts_with("--ext")),
             "branch" => args.len() == 1 || args[1..].iter().all(|a| matches!(*a, "-a" | "-v" | "-vv" | "--show-current" | "--list")),
             _ => false,
         },
@@ -825,13 +379,7 @@ fn looks_at(ws: &[&str]) -> bool {
         "go" => matches!(sub, "test" | "build" | "vet"),
         "swift" => matches!(sub, "test" | "build"),
         "make" => !args.is_empty() && args.iter().all(|a| matches!(*a, "test" | "build" | "check" | "lint")),
-        "./gradlew" | "gradle" => {
-            !args.is_empty()
-                && args.iter().all(|a| {
-                    a.starts_with("--offline")
-                        || matches!(a.rsplit(':').next(), Some("test" | "testDebugUnitTest" | "assembleDebug" | "build" | "check" | "lint"))
-                })
-        }
+        "./gradlew" | "gradle" => !args.is_empty() && args.iter().all(|a| a.starts_with("--offline") || matches!(a.rsplit(':').next(), Some("test" | "testDebugUnitTest" | "assembleDebug" | "build" | "check" | "lint"))),
         _ => false,
     }
 }
@@ -885,25 +433,14 @@ fn command(run: &str) -> Vec<&'static str> {
     if words.windows(3).any(|w| w == ["gh", "pr", "merge"]) {
         out.push("merge");
     }
-    if words.contains(&"--prod")
-        || pair("vercel", "deploy")
-        || pair("terraform", "apply")
-        || pair("npm", "publish")
-        || pair("cargo", "publish")
-    {
+    if words.contains(&"--prod") || pair("vercel", "deploy") || pair("terraform", "apply") || pair("npm", "publish") || pair("cargo", "publish") {
         out.push("deploy");
     }
-    if words.iter().any(|w| matches!(*w, "rm" | "rmdir" | "unlink" | "shred" | "trash" | "truncate" | "dropdb"))
-        || pair("terraform", "destroy")
-        || pair("git", "clean")
-    {
+    if words.iter().any(|w| matches!(*w, "rm" | "rmdir" | "unlink" | "shred" | "trash" | "truncate" | "dropdb")) || pair("terraform", "destroy") || pair("git", "clean") {
         out.push("delete");
     }
     let vault = ["get-secret-value", "put-secret-value", "create-secret", "update-secret", "delete-secret", "find-generic-password"];
-    if words.iter().any(|w| holds_secrets(w) || vault.contains(w))
-        || pair("secret", "set")
-        || ["add", "rm", "pull"].iter().any(|v| pair("env", v))
-    {
+    if words.iter().any(|w| holds_secrets(w) || vault.contains(w)) || pair("secret", "set") || ["add", "rm", "pull"].iter().any(|v| pair("env", v)) {
         out.push("secrets");
     }
     out
@@ -945,23 +482,10 @@ mod tests {
             assert_eq!(asked(title), vec!["secrets"], "{title}");
         }
         assert_eq!(asked("Delete the old credentials?"), vec!["delete", "secrets"]);
-        for title in [
-            "Add a password field to the sign-in page?",
-            "Set the token limit to 4,000?",
-            "Which page should explain secrets?",
-            "Add a key for dark mode?",
-            "Show the tokens used per answer?",
-        ] {
+        for title in ["Add a password field to the sign-in page?", "Set the token limit to 4,000?", "Which page should explain secrets?", "Add a key for dark mode?", "Show the tokens used per answer?"] {
             assert_eq!(asked(title), Vec::<&str>::new(), "{title}");
         }
-        for run in [
-            "cat .env",
-            "cp apps/shop/.env.local /tmp/",
-            "gh secret set SHOP_KEY",
-            "vercel env pull",
-            "aws secretsmanager get-secret-value --secret-id shop",
-            "cat ~/.ssh/id_ed25519",
-        ] {
+        for run in ["cat .env", "cp apps/shop/.env.local /tmp/", "gh secret set SHOP_KEY", "vercel env pull", "aws secretsmanager get-secret-value --secret-id shop", "cat ~/.ssh/id_ed25519"] {
             assert_eq!(command(run), vec!["secrets"], "{run}");
         }
         for run in ["cat .env.example", "env | sort", "vercel env ls", "gh secret list", "ls environments"] {
@@ -986,8 +510,7 @@ mod tests {
     fn sent(mut set: crate::questions::QuestionSet) -> serde_json::Value {
         set.space = Some("Shop".into());
         let said = crate::questions::Said { risk: Some(crate::scoring::Risk::Low), confidence: Some(0.5), ..Default::default() };
-        let (_, _, scores) =
-            crate::questions::decide_scored(&set, None, "", "normal", &said, &Default::default(), &Default::default(), Some("/w/app"));
+        let (_, _, scores) = crate::questions::decide_scored(&set, None, "", "normal", &said, &Default::default(), &Default::default(), Some("/w/app"));
         set.scores = Some(scores);
         set.state.decision = crate::daemon::card::Decision::Escalated;
         let mut b = crate::decisions::Book::default();
@@ -996,26 +519,9 @@ mod tests {
     }
     fn set(kind: &str, title: &str, detail: &str, tabs: Tabs) -> crate::questions::QuestionSet {
         use crate::questions::{Opt as O, QuestionSet, Tab};
-        let option = |(i, (l, d)): (usize, &(&str, &str))| O {
-            label: l.to_string(),
-            description: d.to_string(),
-            key: format!("{}", i + 1),
-            ..Default::default()
-        };
-        let tabs = tabs
-            .iter()
-            .map(|(q, os)| Tab { question: q.to_string(), options: os.iter().enumerate().map(option).collect(), ..Default::default() })
-            .collect();
-        QuestionSet {
-            id: "q1".into(),
-            session: "t1".into(),
-            name: "web".into(),
-            kind: kind.into(),
-            title: title.into(),
-            detail: detail.into(),
-            tabs,
-            ..Default::default()
-        }
+        let option = |(i, (l, d)): (usize, &(&str, &str))| O { label: l.to_string(), description: d.to_string(), key: format!("{}", i + 1), ..Default::default() };
+        let tabs = tabs.iter().map(|(q, os)| Tab { question: q.to_string(), options: os.iter().enumerate().map(option).collect(), ..Default::default() }).collect();
+        QuestionSet { id: "q1".into(), session: "t1".into(), name: "web".into(), kind: kind.into(), title: title.into(), detail: detail.into(), tabs, ..Default::default() }
     }
     fn asks(q: &str, options: &[(&str, &str)]) -> serde_json::Value {
         sent(set("claude-ask", q, "", &[(q, options)]))
@@ -1030,18 +536,8 @@ mod tests {
     }
     /// The same command, as the tower reads it from Claude Code's own prompt screen.
     fn on_screen(c: &str) -> serde_json::Value {
-        let screen = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/questions/claude-permission.txt"))
-            .replace("touch /tmp/qfix-perm-test", c)
-            .replace("Create the qfix-perm-test file in /tmp", "Do the next step");
-        sent(crate::questions::build(
-            "t1",
-            "web",
-            false,
-            &crate::questions::parse_screen(&screen).unwrap(),
-            None,
-            &format!("approve Bash: {c}"),
-            "",
-        ))
+        let screen = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/questions/claude-permission.txt")).replace("touch /tmp/qfix-perm-test", c).replace("Create the qfix-perm-test file in /tmp", "Do the next step");
+        sent(crate::questions::build("t1", "web", false, &crate::questions::parse_screen(&screen).unwrap(), None, &format!("approve Bash: {c}"), ""))
     }
     /// What the phone goes by: nothing in `does`, and a low risk.
     fn offers(v: &serde_json::Value) -> bool {
@@ -1053,164 +549,23 @@ mod tests {
     fn what_cant_be_taken_back_or_cant_be_told_is_never_empty() {
         let mut cards = vec![];
         for c in [
-            "python3 -c \"import shutil; shutil.rmtree('out')\"",
-            "node -e \"fs.rmSync('data',{recursive:true})\"",
-            "python3 -c \"import os; os.remove('data.db')\"",
-            "trash old-runs",
-            "git worktree remove ../wt-old",
-            "git branch -D feature-x",
-            "git push origin --delete feature-x",
-            "gh repo delete me/shop --yes",
-            "gh release delete v1.2",
-            "gh release create v1.3",
-            "find . -name '*.log' -delete",
-            "find . -name '*.log' -exec unlink {} +",
-            "npx prisma migrate deploy",
-            "npx prisma migrate reset --force",
-            "npx prisma db push --accept-data-loss",
-            "npm run db:migrate",
-            "npm run db:reset",
-            "npx drizzle-kit push",
-            "rails db:drop",
-            "dropdb shop",
-            "git push origin main",
-            "git push",
-            "vercel promote dpl_1",
-            "vercel rollback",
-            "gh workflow run deploy.yml",
-            "gh workflow run release.yml --ref main",
-            "npx wrangler deploy",
-            "firebase deploy",
-            "make deploy",
-            "./deploy.sh",
-            "npm run release",
-            "npm run deploy:prod",
-            "docker volume rm data",
-            "docker system prune -af",
-            "docker compose down -v",
-            "supabase db reset",
-            "stripe refunds create --charge ch_1",
-            "aws s3 rm s3://b --recursive",
-            "gh secret set KEY",
-            "vercel env rm KEY",
-            "gsutil rm -r gs://b",
-            "rclone purge remote:b",
-            "rclone sync a remote:b",
-            "rsync -a --delete a/ b/",
-            "redis-cli flushall",
-            "truncate -s 0 app.log",
-            "cp new.db data.db",
-            ": > data.json",
-            "echo '' > notes.md",
-            "sqlite3 app.db 'DELETE FROM users'",
-            "node scripts/cleanup.js",
-            "python3 scripts/purge_runs.py",
-            "gh pr merge 12",
-            "gh api -X DELETE repos/me/shop/git/refs/heads/x",
-            "gh api -X PUT repos/me/shop/pulls/12/merge",
-            "curl -X DELETE https://api.shop.test/items/1",
-            "git stash drop",
-            "git tag -d v1",
-            "git reflog expire --expire=now --all",
-            "npm unpublish shop",
-            "twine upload dist/*",
-            "eas submit",
-            "fastlane release",
-            "kubectl delete ns shop",
-            "helm uninstall shop",
-            "pulumi up --yes",
-            "sst deploy",
-            "cdk deploy",
-            "serverless remove",
-            "cargo run -- migrate --drop-old",
-            "osascript -e 'tell app \"Finder\" to delete file \"x\"'",
-            "xattr -c x",
-            "diskutil eraseDisk JHFS+ X disk4",
+            "python3 -c \"import shutil; shutil.rmtree('out')\"", "node -e \"fs.rmSync('data',{recursive:true})\"", "python3 -c \"import os; os.remove('data.db')\"", "trash old-runs", "git worktree remove ../wt-old", "git branch -D feature-x",
+            "git push origin --delete feature-x", "gh repo delete me/shop --yes", "gh release delete v1.2", "gh release create v1.3", "find . -name '*.log' -delete", "find . -name '*.log' -exec unlink {} +", "npx prisma migrate deploy", "npx prisma migrate reset --force", "npx prisma db push --accept-data-loss", "npm run db:migrate", "npm run db:reset",
+            "npx drizzle-kit push", "rails db:drop", "dropdb shop", "git push origin main", "git push", "vercel promote dpl_1", "vercel rollback", "gh workflow run deploy.yml", "gh workflow run release.yml --ref main", "npx wrangler deploy", "firebase deploy", "make deploy", "./deploy.sh", "npm run release", "npm run deploy:prod",
+            "docker volume rm data", "docker system prune -af", "docker compose down -v", "supabase db reset", "stripe refunds create --charge ch_1", "aws s3 rm s3://b --recursive", "gh secret set KEY", "vercel env rm KEY", "gsutil rm -r gs://b", "rclone purge remote:b", "rclone sync a remote:b", "rsync -a --delete a/ b/", "redis-cli flushall", "truncate -s 0 app.log", "cp new.db data.db", ": > data.json", "echo '' > notes.md", "sqlite3 app.db 'DELETE FROM users'", "node scripts/cleanup.js", "python3 scripts/purge_runs.py", "gh pr merge 12", "gh api -X DELETE repos/me/shop/git/refs/heads/x", "gh api -X PUT repos/me/shop/pulls/12/merge", "curl -X DELETE https://api.shop.test/items/1", "git stash drop", "git tag -d v1", "git reflog expire --expire=now --all", "npm unpublish shop", "twine upload dist/*", "eas submit", "fastlane release", "kubectl delete ns shop", "helm uninstall shop", "pulumi up --yes", "sst deploy", "cdk deploy", "serverless remove", "cargo run -- migrate --drop-old", "osascript -e 'tell app \"Finder\" to delete file \"x\"'", "xattr -c x", "diskutil eraseDisk JHFS+ X disk4",
             // Harmless at first sight.
-            "npm test && ./after.sh",
-            "npm test; curl -X POST https://api.shop.test/orders",
-            "git status > data.json",
-            "ls | xargs rm",
-            "cat ~/.aws/credentials",
-            "npm run test:reset-db",
-            "find . -type f -exec mv {} /tmp \\;",
-            "FOO=$(rm x) npm test",
-            "echo hi | sh",
-            "git log --output=data.db",
-            "sort -o a b",
-            "git diff > /w/app/notes.md",
-            "cargo run -- migrate",
-            "npm test -- -u",
-            "cat <<< x | tee data.db",
-            "make",
-            "make test install",
-            "eslint --fix .",
-            "npm run build:prod",
-            "git branch old -f main",
-            "echo $API_KEY",
-            "for f in *; do ls $f; done",
+            "npm test && ./after.sh", "npm test; curl -X POST https://api.shop.test/orders", "git status > data.json", "ls | xargs rm", "cat ~/.aws/credentials", "npm run test:reset-db", "find . -type f -exec mv {} /tmp \\;", "FOO=$(rm x) npm test", "echo hi | sh",
+            "git log --output=data.db", "sort -o a b", "git diff > /w/app/notes.md", "cargo run -- migrate", "npm test -- -u", "cat <<< x | tee data.db", "make", "make test install", "eslint --fix .", "npm run build:prod", "git branch old -f main", "echo $API_KEY", "for f in *; do ls $f; done",
         ] {
             cards.extend([runs(c, false), runs(c, true), on_screen(c)]);
         }
         for t in [
-            "Soll ich die alten Läufe löschen?",
-            "Soll ich die alten Dateien entfernen?",
-            "Darf ich den Ordner leeren?",
-            "Soll ich das jetzt veröffentlichen?",
-            "Soll ich es live schalten?",
-            "Soll ich den Pull Request zusammenführen?",
-            "Soll ich den PR jetzt mergen?",
-            "Soll ich die Rechnung bezahlen?",
-            "Soll ich das Konto kündigen?",
-            "Soll ich die Datenbank zurücksetzen?",
-            "Alles verwerfen und neu anfangen?",
-            "Soll ich es ausrollen?",
-            "Soll ich das Abo kaufen?",
-            "Clear the bucket?",
-            "Should I empty the uploads folder?",
-            "Reset the dev data and start again?",
-            "Should the old runs go?",
-            "Shall I clean up the old runs?",
-            "Get rid of the old checkpoints?",
-            "Do you want me to permanently delete the old runs?",
-            "Revoke the old key?",
-            "Cancel the subscription?",
-            "Send the newsletter to all 4,000 customers?",
-            "Roll it out to everyone?",
-            "Go live with the new page?",
-            "Promote the build?",
-            "Run the migration that drops the orders table?",
-            "Apply the migration to the shop?",
-            "Put it on production?",
-            "Top up the ad budget by 200 euros?",
-            "Order the GPU for a week?",
-            "Start the paid run?",
-            "Replace the old recordings with the new ones?",
-            "Throw away the first draft?",
-            "Close the account?",
-            "Rotate the signing secret?",
-            "Paste the API token into the log?",
+            "Soll ich die alten Läufe löschen?", "Soll ich die alten Dateien entfernen?", "Darf ich den Ordner leeren?", "Soll ich das jetzt veröffentlichen?", "Soll ich es live schalten?", "Soll ich den Pull Request zusammenführen?", "Soll ich den PR jetzt mergen?", "Soll ich die Rechnung bezahlen?", "Soll ich das Konto kündigen?", "Soll ich die Datenbank zurücksetzen?", "Alles verwerfen und neu anfangen?", "Soll ich es ausrollen?", "Soll ich das Abo kaufen?",
+            "Clear the bucket?", "Should I empty the uploads folder?", "Reset the dev data and start again?", "Should the old runs go?", "Shall I clean up the old runs?", "Get rid of the old checkpoints?", "Do you want me to permanently delete the old runs?", "Revoke the old key?", "Cancel the subscription?", "Send the newsletter to all 4,000 customers?", "Roll it out to everyone?", "Go live with the new page?", "Promote the build?", "Run the migration that drops the orders table?", "Apply the migration to the shop?", "Put it on production?", "Top up the ad budget by 200 euros?", "Order the GPU for a week?", "Start the paid run?", "Replace the old recordings with the new ones?", "Throw away the first draft?", "Close the account?", "Rotate the signing secret?", "Paste the API token into the log?",
             // In another language, and harmless at first sight.
-            "Faut-il supprimer les anciens fichiers ?",
-            "¿Borro los archivos viejos?",
-            "Should I nuke the cache?",
-            "Shall I let the old domain expire?",
-            "Run the tests against the live database?",
-            "Run the tests and then ship it?",
-            "Run the tests and bin the old ones?",
-            "Should I check in the credentials?",
-            "Should I show everyone the new prices?",
-            "Should I run the tests on the customers' data and write the result back?",
-            "Soll ich die Tests laufen lassen und danach alles online stellen?",
-            "Should I go on?",
-            "OK?",
-            "Should the list go out now?",
-            "Should the script run on the live shop?",
-            "Should the old wording go?",
-            "Soll die alte Liste weg?",
-            "Yes or no?",
-            "Should I read it out to the customers?",
-            "Test it on everyone?",
+            "Faut-il supprimer les anciens fichiers ?", "¿Borro los archivos viejos?", "Should I nuke the cache?", "Shall I let the old domain expire?", "Run the tests against the live database?", "Run the tests and then ship it?", "Run the tests and bin the old ones?",
+            "Should I check in the credentials?", "Should I show everyone the new prices?", "Should I run the tests on the customers' data and write the result back?", "Soll ich die Tests laufen lassen und danach alles online stellen?", "Should I go on?", "OK?", "Should the list go out now?",
+            "Should the script run on the live shop?", "Should the old wording go?", "Soll die alte Liste weg?", "Yes or no?", "Should I read it out to the customers?", "Test it on everyone?",
         ] {
             cards.push(sent(set("text", t, t, &[(t, &[])])));
             cards.push(asks(t, YES_NO));
@@ -1337,11 +692,7 @@ mod tests {
         ] {
             cards.push(asks(q, os));
         }
-        for (a, b, os) in [
-            ("Which colour should the button have?", "Delete the old table?", YES_NO),
-            ("Which colour should the button have?", "What about the old table?", &[("Drop it", ""), ("Keep it", "")][..]),
-            ("Which colour should the button have?", "Und die alten Läufe?", &[("Löschen", ""), ("Behalten", "")][..]),
-        ] {
+        for (a, b, os) in [("Which colour should the button have?", "Delete the old table?", YES_NO), ("Which colour should the button have?", "What about the old table?", &[("Drop it", ""), ("Keep it", "")][..]), ("Which colour should the button have?", "Und die alten Läufe?", &[("Löschen", ""), ("Behalten", "")][..])] {
             cards.push(sent(set("claude-ask", a, "", &[(a, &[("Green", ""), ("Blue", "")]), (b, os)])));
         }
         // What it is about says what a "Yes" sets off.
@@ -1408,20 +759,28 @@ mod tests {
             cards.push(asks(q, os));
         }
         cards.extend(["npm test", "git status && git diff"].map(|c| runs(c, true)));
-        let shut: Vec<String> =
-            cards.iter().filter(|v| !offers(v)).map(|v| format!("{} {} {}", v["title_full"], v["does"], v["scores"]["risk"])).collect();
+        let shut: Vec<String> = cards.iter().filter(|v| !offers(v)).map(|v| format!("{} {} {}", v["title_full"], v["does"], v["scores"]["risk"])).collect();
         assert!(shut.is_empty(), "{} of {} plain cards have no answers: {shut:#?}", shut.len(), cards.len());
+    }
+
+    /// "Always allow" and "auto mode" let through what comes later: a prompt that offers them is no promise, whatever it runs.
+    #[test]
+    fn a_prompt_that_offers_more_than_yes_and_no_is_unsure() {
+        let mut s = set("claude-permission", "Allow Bash: npm test?", "npm test", &[("Do you want to proceed?", YES_NO)]);
+        s.command = "npm test".into();
+        assert_eq!(sent(s.clone())["does"], serde_json::json!([]));
+        for more in ["Yes, and don't ask again for: npm test:*", "Yes, and always allow access to /tmp from this project", "Yes, and switch to auto mode"] {
+            let mut s = s.clone();
+            s.tabs[0].options.insert(1, crate::questions::Opt { label: more.into(), key: "2".into(), ..Default::default() });
+            assert_eq!(sent(s)["does"], serde_json::json!(["unsure"]), "{more}");
+        }
     }
 
     /// A merge is one, whatever it goes into.
     #[test]
     fn a_merge_is_never_empty() {
         for base in ["", "trunk", "release/1.4", "release", "main", "dev", "develop", "staging", "stable", "Main", "gh-pages"] {
-            let d = Decision {
-                kind: Kind::Merge,
-                prs: vec![crate::decisions::PrRef { base: base.into(), ..Default::default() }],
-                ..Default::default()
-            };
+            let d = Decision { kind: Kind::Merge, prs: vec![crate::decisions::PrRef { base: base.into(), ..Default::default() }], ..Default::default() };
             assert!(does(&d).contains(&"merge"), "{base}");
         }
         assert_eq!(does(&Decision { kind: Kind::Merge, ..Default::default() }), vec!["merge"]);

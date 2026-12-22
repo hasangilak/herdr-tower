@@ -1254,7 +1254,8 @@ On a `merge` card, offer a text field under its PRs ("Ask for a change to this P
   the command, the category it was raised under). **An empty list is a
   promise**: no answer on the card does any of these. The tower gives it only
   to a card it can tell that of from all its words: a command it has whole
-  that only looks, tests or builds; a question of wording or design; "Run the
+  that only looks, tests or builds, with only a yes and a no to choose from
+  ("always allow" lets later ones through); a question of wording or design; "Run the
   tests?"; in English or German. For everything else there is `unsure`, alone:
   it can't tell. That is no danger to show in red, only a reason to open the
   card; a card with several questions always has at least that. So: answer
