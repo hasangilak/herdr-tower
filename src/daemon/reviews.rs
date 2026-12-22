@@ -648,7 +648,9 @@ impl Reviews {
         }
         // Reviewers waiting for room: opened once there is some (one per sweep). One that waits for
         // the disk now, and for its bug space's room or for memory before, or the other way round, says so.
-        let waiting: Vec<Review> = lock(&self.book).active().filter(|r| r.waiting()).cloned().collect();
+        // (Not one that is being opened: its checkout may take longer than a round of this.)
+        let opening = lock(&self.opening).clone();
+        let waiting: Vec<Review> = lock(&self.book).active().filter(|r| r.waiting() && !opening.contains(&r.key)).cloned().collect();
         let mut open = None;
         for r in waiting {
             match self.hands.room(&r.space) {
