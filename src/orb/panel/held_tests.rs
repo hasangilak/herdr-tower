@@ -284,6 +284,28 @@ fn a_refusal_by_the_tower_shows_on_the_card(cx: &mut TestAppContext) {
     }
 }
 
+/// Its space was muted: the card is still open, and nothing says it is over.
+#[gpui::test]
+fn a_card_whose_space_is_muted_isnt_called_over(cx: &mut TestAppContext) {
+    for full in [false, true] {
+        let mut w = Win::open(cx, "muted", Choice::Night, full, vec![question("d1"), question("d2")], vec![]);
+        real(&mut w);
+        let is = |mute: bool| {
+            let mut first = question("d1");
+            (first["space"], first["muted"]) = (json!("docs"), json!(mute));
+            let spaces = [("docs", mute), ("shop", false)].map(|(name, mute)| json!({ "name": name, "goal": "", "state": "open", "mute": mute, "sessions": [] }));
+            json!({ "running": true, "decisions": [first, question("d2")], "questions": [], "missions": { "spaces": spaces } })
+        };
+        w.has(is(false), &[]);
+        assert!(drawn(&mut w, "d1"), "{full}");
+        w.has(is(true), &[]);
+        assert_eq!(over(&mut w).as_deref(), Some("Its space is muted now"), "{full}");
+        wait(1_600);
+        w.draw();
+        assert!(over(&mut w).is_none() && drawn(&mut w, "d2"), "{full}");
+    }
+}
+
 /// Undo, a card picked from the rest and another view don't wait.
 #[gpui::test]
 fn what_the_user_does_next_doesnt_wait_for_it(cx: &mut TestAppContext) {

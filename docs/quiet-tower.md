@@ -436,14 +436,26 @@ From two columns' width, 4 and 5 are beside 2 and 3.
 What the tower counts by (`q14`, `s5 p2`, `c2`) is left out of a headline
 (`card::plain`) and is only in the whole message under Details.
 
+- **The open card stays put.** While it is open nothing moves its answers:
+  new cards, another order, settled ones and counts change only what is below
+  or beside it, and a more urgent decision is said in the line over it, not
+  put in its place. Words that come late (a summary, reasons, a PR's description,
+  the tower's own answers) wait behind "New details" in its first line. When
+  what it says isn't so any more (another text, another pick, something new
+  to mind) that word is "This changed", and a press then sends nothing and
+  shows what is. With nobody at the window for a minute everything shows at
+  once (`orb/panel/held.rs`, `stay.rs`).
+- **The next card waits.** For half a second the card's place says what became
+  of it, as high as it was ("You answered: Yes"); for a second and a half when
+  it was settled elsewhere ("Answered on your phone: Yes"). Then the next one
+  stands there, its answers paler until they take a press: once they have
+  stood still for 0.7 s, for a click and a number key alike. A card picked
+  from the list, Undo and another view come at once (`over.rs`, `still.rs`).
 - **Undo**: a press takes the card away at once and sends the answer after 4
   seconds (`model::TAKE_BACK_MS`). Until then the line under the header has
   Undo, and nothing was sent. The answer goes though the panel is closed; if
   the tower's window app is stopped in those 4 seconds, nothing was sent and
   the card is back. An answer that doesn't go brings its card back with why.
-- **It stays**: a more urgent decision that comes in is a line above the open
-  card, not in its place. A click within 0.6 s of a card changing by itself
-  does nothing: it was meant for the one before.
 - **Merging** into dev is one press (with Undo). Into production, into a
   branch the tower doesn't know as dev, or past a failing check, it asks once
   more. One PR is merged at the commit its card showed: with a new commit
@@ -763,8 +775,7 @@ card, means the card is still the user's but not now. Holding it
   is: the phone has them in `GET /v1/decisions`' `on_hold` and the
   `decisions` event).
 - `decisions_over`: those that closed in the minute before the queue last
-  changed, newest first:
-  `{id, state, by, answer, closed_ms}`. A window that still shows such a card
+  changed, newest first: `{id, state, by, answer, closed_ms}`. A window that still shows such a card
   says for a moment what became of it ("Answered on your phone: Yes") before
   the next one takes its place. The phone has them in the `decisions`
   event's `over`.

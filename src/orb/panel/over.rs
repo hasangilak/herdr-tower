@@ -163,6 +163,10 @@ impl Panel {
         }
         let merged = all(&|key| t.prs.get(key).is_some_and(|pr| pr.state == "merged"));
         let how = queue.iter().find(|x| x.id == d.id).cloned().or_else(|| model::over(state, &d.id));
+        // It is open, and only gone from this list.
+        if let Some(there) = self.decisions(cx).into_iter().find(|x| x.id == d.id && x.yours()) {
+            return (if there.muted { "Its space is muted now" } else { "Not in this list any more" }.into(), elsewhere);
+        }
         let own = how.as_ref().is_some_and(|h| h.by == "mac");
         (became(d, how.as_ref(), merged), if own { here } else { elsewhere })
     }

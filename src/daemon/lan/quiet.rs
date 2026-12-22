@@ -31,7 +31,7 @@ impl Lan {
             ("GET", ["decisions"]) => t().map(|t| Response::json(200, &t.decisions(q("space"), q("all") == Some("1")))),
             ("GET", ["decisions", id]) => t().and_then(|t| decision(t, id)).map(|d| Response::json(200, &json!({ "decision": d }))),
             ("POST", ["decisions", id, "answer"]) => t().and_then(|t| self.answer_decision(t, req, device, id)),
-            ("DELETE", ["decisions", id]) => t().and_then(|t| dismiss_decision(t, device, id)),
+            ("DELETE", ["decisions", id]) => t().and_then(|t| dismiss_decision(t, id)),
             // On hold (`{"reason": "<the user's words>"}`, may be empty), and back.
             ("POST", ["decisions", id, "hold"]) => t().and_then(|t| hold_decision(t, req, device, id, false)),
             ("POST", ["decisions", id, "unhold"]) => t().and_then(|t| hold_decision(t, req, device, id, true)),
@@ -444,7 +444,7 @@ pub(super) fn too_soon(soon: &crate::pressed::Soon) -> Response {
 
 /// `DELETE /v1/decisions/{id}`: out of the queue, nothing sent. One that is
 /// over already says how it ended.
-fn dismiss_decision(t: &dyn Tower, device: &auth::Device, id: &str) -> Answered {
+fn dismiss_decision(t: &dyn Tower, id: &str) -> Answered {
     decision(t, id)?;
     match t.dismiss(id) {
         Ok(v) => Ok(Response::json(200, &json!({ "dismissed": id, "state": v["state"] }))),
