@@ -6154,7 +6154,7 @@ pub(super) mod tests {
     #[test]
     fn words_about_something_else_leave_the_held_reply_to_go() {
         let (a, _d, _user, record) = recording(None);
-        let r = Reply { set: "q1".into(), text: "Yes, open the release PR.".into(), at_ms: 1_000, turn: Some(4), last: SessionStatus::Blocked, created_ms: None, name: "eyzflow".into(), asked: String::new(), own: false, card: None };
+        let r = Reply { set: "q1".into(), text: "Yes, open the release PR.".into(), at_ms: 1_000, turn: Some(4), last: SessionStatus::Blocked, created_ms: None, name: "shop".into(), asked: String::new(), own: false, card: None };
         a.inner.lock().unwrap_or_else(|e| e.into_inner()).replies.insert("tw-r2".into(), r);
         assert!(!a.typed_there("tw-r2", "https://claude.ai/artifact/X keep in mind to update this artifact", crate::history::now_ms()), "new work, not an answer");
         assert!(a.inner.lock().unwrap_or_else(|e| e.into_inner()).replies.contains_key("tw-r2"), "the card's answer still waits");
@@ -6162,14 +6162,14 @@ pub(super) mod tests {
         // A check that fails keeps it too.
         let (mut b, _d, _user, _record) = recording(None);
         b.covers = Arc::new(|_: &str, _: &str, _: &str| Err(anyhow::anyhow!("claude: timed out")));
-        let r = Reply { set: "q2".into(), text: "Yes, open the release PR.".into(), at_ms: 1_000, turn: Some(4), last: SessionStatus::Blocked, created_ms: None, name: "eyzflow".into(), asked: String::new(), own: false, card: None };
+        let r = Reply { set: "q2".into(), text: "Yes, open the release PR.".into(), at_ms: 1_000, turn: Some(4), last: SessionStatus::Blocked, created_ms: None, name: "shop".into(), asked: String::new(), own: false, card: None };
         b.inner.lock().unwrap_or_else(|e| e.into_inner()).replies.insert("tw-r3".into(), r);
         assert!(!b.typed_there("tw-r3", "yes do it", crate::history::now_ms()));
         assert!(b.inner.lock().unwrap_or_else(|e| e.into_inner()).replies.contains_key("tw-r3"));
         // The very words of the reply need no model.
         let (mut c, _d, _user, _record) = recording(None);
         c.covers = Arc::new(|_: &str, _: &str, _: &str| Err(anyhow::anyhow!("not asked")));
-        let r = Reply { set: "q3".into(), text: "Yes, open the release PR.".into(), at_ms: 1_000, turn: Some(4), last: SessionStatus::Blocked, created_ms: None, name: "eyzflow".into(), asked: String::new(), own: false, card: None };
+        let r = Reply { set: "q3".into(), text: "Yes, open the release PR.".into(), at_ms: 1_000, turn: Some(4), last: SessionStatus::Blocked, created_ms: None, name: "shop".into(), asked: String::new(), own: false, card: None };
         c.inner.lock().unwrap_or_else(|e| e.into_inner()).replies.insert("tw-r4".into(), r);
         assert!(c.typed_there("tw-r4", "yes, open the release PR.", crate::history::now_ms()));
         assert!(!c.inner.lock().unwrap_or_else(|e| e.into_inner()).replies.contains_key("tw-r4"));
