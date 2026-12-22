@@ -621,8 +621,14 @@ impl Panel {
         m
     }
 
-    /// The question set behind a decision, if it has one that is still open.
+    /// The question set behind a decision, if it has one that is still open:
+    /// of the open card as that shows it (`held`).
     pub(super) fn set_of(&self, d: &Decision, cx: &App) -> Option<QuestionSet> {
+        self.live_set(d, cx).map(|set| self.held_set(d, set))
+    }
+
+    /// The same as the tower has it now.
+    pub(super) fn live_set(&self, d: &Decision, cx: &App) -> Option<QuestionSet> {
         let id = d.question_id.as_ref()?;
         self.open_sets(cx).into_iter().find(|s| &s.id == id)
     }
@@ -704,11 +710,8 @@ impl Panel {
 
     /// Sends a decision's answer through the daemon; `said` is what its
     /// receipt names, `answer` the answer in words (what a rule would say).
-    fn answer_decision(&mut self, id: &str, mut body: Value, said: &str, answer: &str, cx: &mut Context<Self>) {
-        // Who answered it: the Mac's card.
-        if let Some(o) = body.as_object_mut() {
-            o.insert("by".into(), json!("mac"));
-        }
+    fn answer_decision(&mut self, id: &str, body: Value, said: &str, answer: &str, cx: &mut Context<Self>) {
+        let body = self.signed(body);
         if !self.act(cx, |a| a.sent.insert(id.to_string())) {
             return;
         }
@@ -1001,7 +1004,8 @@ impl Panel {
                     }))),
             )
             .child(div().text_sm().text_color(g.muted).child(status))
-            .when(!glance.is_empty(), |el| el.child(div().text_size(px(12.0)).text_color(g.faint).truncate().child(glance.join(" · "))))
+            // (Its line is always there: what comes and goes on it moves no card.)
+            .child(div().h(px(16.0)).text_size(px(12.0)).line_height(px(16.0)).text_color(g.faint).truncate().child(glance.join(" · ")))
             .children(self.phone_hint(cx))
             .into_any_element()
     }
@@ -1062,7 +1066,8 @@ impl Panel {
             let t = self.tower.read(cx);
             if t.starting.is_some() { "starting".to_string() } else { t.phase().to_string() }
         };
-        let (n, _) = model::status_line(model::yours(&model::main_queue(all, &missions.muted())), 0);
+        let queue = model::main_queue(all, &missions.muted());
+        let (n, _) = model::status_line(model::yours(&queue), 0);
         let (title, amber) = match (phase.as_str(), n) {
             ("off", _) => ("The tower is off".to_string(), false),
             ("starting", _) => ("Starting…".into(), false),
@@ -1073,7 +1078,10 @@ impl Panel {
         let line = match self.answered_line(cx) {
             Some(line) => line,
             None if phase == "off" => div().truncate().child("Your sessions keep running").into_any_element(),
-            None => self.glance(missions, cx),
+            None => match self.urgent_line(&queue, cx) {
+                Some(line) => line,
+                None => self.glance(missions, cx),
+            },
         };
         (
             div().text_size(px(20.0)).line_height(px(28.0)).font_weight(FontWeight::SEMIBOLD).when(amber, |el| el.text_color(rgb(AMBER))).child(title),
@@ -1081,12 +1089,13 @@ impl Panel {
         )
     }
 
-    /// The label over a queue; in its place, while it shows, what was just answered.
-    pub(super) fn queue_label(&mut self, label: &str, cx: &mut Context<Self>) -> AnyElement {
+    /// The label over `queue`; in its place, while it shows, what was just
+    /// answered, or that something more urgent than the open card came in.
+    pub(super) fn queue_label(&mut self, label: &str, queue: &[Decision], cx: &mut Context<Self>) -> AnyElement {
         if look::before() {
             return bay_label(label).into_any_element();
         }
-        let line = self.answered_line(cx);
+        let line = self.answered_line(cx).or_else(|| self.urgent_line(queue, cx));
         div().h(px(22.0)).px(px(4.0)).child(match line {
             Some(line) => line,
             None => div().text_size(px(13.0)).line_height(px(20.0)).text_color(glass().muted).child(label.to_string()).into_any_element(),
@@ -1094,9 +1103,10 @@ impl Panel {
         .into_any_element()
     }
 
-    /// A queue as its cards: what was just answered (for a moment), the
-    /// answers on their way into a session, the open card (tagged `Next` or
-    /// `Picked` when `tagged`), and the rest as rows under `rest_label`.
+    /// A queue as its cards: the open card (tagged `Next` or `Picked` when
+    /// `tagged`), what was just answered (for a moment), the answers on their
+    /// way into a session, and the rest as rows under `rest_label`. Whatever
+    /// comes and goes stands under the open card: nothing pushes it.
     /// `empty` is said when there is nothing. The open card is the one the
     /// number keys answer.
     pub(super) fn queue_items(
@@ -1112,11 +1122,17 @@ impl Panel {
         }
         let g = glass();
         let now = history::now_ms();
-        let (focus, receipts): (Option<String>, Vec<model::Receipt>) = {
+        let over = self.just_over(queue, cx);
+        let (focus, picked, receipts): (Option<String>, Option<String>, Vec<model::Receipt>) = {
             let deck = &self.tower.read(cx).deck;
-            (deck.focus.clone(), deck.receipts(now).into_iter().cloned().collect())
+            (deck.at(queue), deck.focus.clone(), deck.receipts(now).into_iter().cloned().collect())
         };
-        let open = model::open_card(queue, focus.as_deref()).cloned();
+        let open = model::open_card(queue, focus.as_deref()).filter(|_| over.is_none()).cloned();
+        if let Some(d) = &open {
+            // It stays until it is answered or left, whatever comes in.
+            self.tower.update(cx, |t, _| t.deck.shows(&d.id));
+        }
+        let open = self.holds(open, cx);
         self.shown_open = open.as_ref().map(|d| d.id.clone());
         // Since when it shows just these answers (see `settled`, `meant`).
         let now_face = open.as_ref().map(|d| self.offer_of(d, cx));
@@ -1129,6 +1145,13 @@ impl Panel {
             self.merge_face = asks.map(|f| (f, std::time::Instant::now()));
         }
         let mut items: Vec<AnyElement> = vec![];
+        if let Some(d) = &open {
+            let tag = if !tagged { "" } else if picked.as_deref() == Some(d.id.as_str()) { model::tag(queue, d) } else { "Next" };
+            let card = self.decision_card(d, tag, now, cx);
+            items.push(self.spot(card));
+        }
+        let place = open.is_some() || over.is_some();
+        items.extend(over.map(|el| self.spot(el)));
         if !receipts.is_empty() {
             self.tick_receipts(cx);
         }
@@ -1136,8 +1159,9 @@ impl Panel {
         for r in receipts {
             let rule = r.rule.clone().map(|offer| {
                 let id = r.id.clone();
-                div()
+                let el = div()
                     .id(SharedString::from(format!("rule-{}", r.id)))
+                    .debug_selector(|| format!("rule-{}", r.id))
                     .flex_none()
                     .px(px(10.0))
                     .py(px(2.0))
@@ -1149,8 +1173,8 @@ impl Panel {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(g.text)
                     .hover(|s| s.bg(rgba(CARD)))
-                    .child("Make it a rule")
-                    .on_click(cx.listener(move |this, _, _, cx| this.make_rule(&id, offer.clone(), cx)))
+                    .child("Make it a rule");
+                self.stands_for(super::still::Takes::Beside, el, format!("rule-{}", r.id), None, "Make it a rule", cx, move |this, cx| this.make_rule(&id, offer.clone(), cx))
             });
             items.push(
                 h_flex()
@@ -1175,10 +1199,8 @@ impl Panel {
         for d in queue.iter().filter(|d| d.state == Stage::Answering) {
             items.push(self.sending_card(d, cx));
         }
-        if let Some(d) = &open {
-            let tag = if tagged { model::tag(queue, d) } else { "" };
-            items.push(self.decision_card(d, tag, now, cx));
-            let rest: Vec<&Decision> = queue.iter().filter(|x| x.yours() && x.id != d.id).collect();
+        if place {
+            let rest: Vec<&Decision> = queue.iter().filter(|x| x.yours() && open.as_ref().is_none_or(|d| x.id != d.id)).collect();
             if !rest.is_empty() {
                 items.push(bay_label(&rest_label(rest.len())).pt(px(6.0)).into_any_element());
             }
@@ -1251,7 +1273,7 @@ impl Panel {
         if alive {
             return None;
         }
-        (self.shown_open, self.shown_face) = (None, None);
+        (self.shown_open, self.shown_face, self.held, self.over) = (None, None, None, None);
         // Nothing is asked, and nothing is lost.
         let mut items = vec![empty_box(if starting { "The tower is starting…" } else { "The tower is off. Your sessions keep running." })];
         if !starting {
@@ -1292,7 +1314,7 @@ impl Panel {
                 .min_h_0()
                 .overflow_y_scroll()
                 .track_scroll(&self.day.scroll)
-                .child(v_flex().w_full().px(px(16.0)).pb(px(8.0)).gap(px(18.0)).children(parts))
+                .child(self.stays(v_flex().w_full().px(px(16.0)).pb(px(8.0)).gap(px(18.0)).children(parts), &self.day.scroll, cx))
                 .into_any_element();
         }
         let spaces = self.space_chips(missions, cx);
@@ -1301,7 +1323,8 @@ impl Panel {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .child(v_flex().w_full().px(px(16.0)).pb(px(8.0)).gap(px(16.0)).child(v_flex().gap(px(10.0)).children(items)).children(spaces))
+            .track_scroll(&self.day.scroll)
+            .child(self.stays(v_flex().w_full().px(px(16.0)).pb(px(8.0)).gap(px(16.0)).child(v_flex().gap(px(10.0)).children(items)).children(spaces), &self.day.scroll, cx))
             .into_any_element()
     }
 
@@ -1614,23 +1637,25 @@ impl Panel {
             }
         };
         let d2 = d.clone();
-        let about = self.about(d, &d.detail, 8, cx);
+        // What it is about, as a question's card shows it: in a sentence or two, all of it on request.
+        let mut words: Vec<AnyElement> = vec![card_title(d.headline())];
+        words.extend(self.about(d, &d.detail, 8, cx));
+        if !who.is_empty() {
+            words.push(div().text_size(px(12.0)).text_color(g.faint).truncate().child(who.join(", ")).into_any_element());
+        }
+        words.extend(d.reason().map(|why| cstat(why, false)));
+        words.extend(d.scores.as_ref().map(scores_stat));
+        words.extend(d.options.iter().find(|o| o.pick && !o.why.is_empty()).map(|o| cstat(format!("The tower would pick {}: {}", o.label, o.why), false)));
         card_box(true)
             .child(
                 h_flex()
                     .gap_2()
                     .items_start()
-                    .child(meta_row(Some(tag), &d.space, &d.badge(), format!("{} · {}", d.stake(), d.waited(now))).flex_1().min_w_0())
+                    .child(self.meta(tag, d, format!("{} · {}", d.stake(), d.waited(now)), cx))
                     .child(self.hold_mark(d, cx))
                     .child(self.stands(dismiss_mark(format!("dismiss-{id}")), format!("dismiss-{id}"), None, "Dismiss", cx, move |this, cx| this.dismiss_card(&d2, cx))),
             )
-            .child(card_title(d.headline()))
-            // What it is about, as a question's card shows it: in a sentence or two, all of it on request.
-            .children(about)
-            .when(!who.is_empty(), |el| el.child(div().text_size(px(12.0)).text_color(g.faint).truncate().child(who.join(", "))))
-            .children(d.reason().map(|why| cstat(why, false)))
-            .children(d.scores.as_ref().map(scores_stat))
-            .children(d.options.iter().find(|o| o.pick && !o.why.is_empty()).map(|o| cstat(format!("The tower would pick {}: {}", o.label, o.why), false)))
+            .child(self.room("words", 10.0, words, cx))
             .when(!d.options.is_empty(), |el| el.child(acts))
             .child(other)
             .into_any_element()
@@ -1714,7 +1739,7 @@ impl Panel {
                 h_flex()
                     .gap_2()
                     .items_start()
-                    .child(meta_row(Some(tag), &d.space, &d.badge(), format!("{} · {}", d.stake(), d.waited(now))).flex_1().min_w_0())
+                    .child(self.meta(tag, d, format!("{} · {}", d.stake(), d.waited(now)), cx))
                     .child(self.hold_mark(d, cx))
                     .child(self.stands(dismiss_mark(format!("dismiss-{id}")), format!("dismiss-{id}"), None, "Dismiss", cx, move |this, cx| this.dismiss_card(&d2, cx))),
             )
