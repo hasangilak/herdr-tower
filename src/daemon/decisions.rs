@@ -1624,6 +1624,29 @@ mod tests {
     /// On hold: listed apart (the state's `decisions_held`, `tower
     /// decisions`' `on_hold`), out of the count, never told; back (updated,
     /// or let go), it is counted again and told once.
+    /// A window that still shows a card says what became of it: who answered it, and with what.
+    #[test]
+    fn what_closed_just_now_is_named_with_who_closed_it() {
+        let s = shared();
+        let d = Decisions::telling(s.clone(), || Level::Decisions);
+        let [a, b, c] = ["Ship the release?", "Tabs or a sidebar?", "Rename the guide?"].map(|t| d.raise(raise("Shop", "t1", t)).0.id);
+        assert!(s.get().decisions_over.is_empty());
+        d.change(|book, _| book.note_by(&a, "phone:p1"));
+        d.change(|book, now| book.answered(&a, "Yes", now));
+        d.dismiss(&b).unwrap();
+        let over = |s: &Shared| s.get().decisions_over.iter().map(|v| (v["id"].as_str().unwrap().to_string(), v["state"].as_str().unwrap().to_string(), v["by"].as_str().unwrap().to_string(), v["answer"].as_str().unwrap().to_string())).collect::<Vec<_>>();
+        let mut now = over(&s);
+        now.sort();
+        let mut is = vec![(a.clone(), "answered".to_string(), "phone:p1".to_string(), "Yes".to_string()), (b, "dismissed".into(), String::new(), String::new())];
+        is.sort();
+        assert_eq!(now, is);
+        assert!(!over(&s).iter().any(|o| o.0 == c), "it is open");
+        // A minute later it is no news any more.
+        let book = lock(&d.book).clone();
+        let at = book.closed.iter().filter_map(|x| x.closed_ms).max().unwrap();
+        assert_eq!((over_views(&book, at + OVER_MS - 5_000).len(), over_views(&book, at + OVER_MS).len()), (2, 0));
+    }
+
     #[test]
     fn a_decision_on_hold_is_listed_apart_and_not_counted_or_told() {
         let s = shared();

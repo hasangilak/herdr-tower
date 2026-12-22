@@ -1952,6 +1952,15 @@ impl Deck {
         self.trouble.remove(id);
     }
 
+    /// The answer to `id` that waits for its Undo to pass, as it will be sent.
+    #[cfg(test)]
+    pub fn sends(&self, id: &str) -> Option<&Value> {
+        self.left.iter().rev().find(|l| l.id == id).and_then(|l| match &l.send {
+            Some(Send::Answer { body, .. }) => Some(body),
+            _ => None,
+        })
+    }
+
     /// What the user answered `id` here, in a few words, while that is news.
     pub fn said_of(&self, id: &str) -> Option<String> {
         let left = self.left.iter().rev().find(|l| l.id == id).map(|l| l.said.clone());

@@ -1674,6 +1674,11 @@ mod tests {
         assert_eq!(r.post(&format!("/v1/decisions/{ship}/answer"), r#"{"choice":0}"#).0, 200);
         let e4 = ev.next("decisions");
         assert_eq!((ids(&e4).contains(&ship), e4["count"].as_u64()), (false, Some(1)));
+        // ... and what became of it, for a screen that still shows it.
+        let over = &e4["over"][0];
+        assert_eq!((over["id"].as_str(), over["state"].as_str(), over["answer"].as_str()), (Some(ship.as_str()), Some("answered"), Some("Yes")), "{e4}");
+        assert!(over["by"].as_str().is_some_and(|by| by.starts_with("phone:")) && over["closed_ms"].is_u64(), "{over}");
+        assert!(e3["over"].as_array().is_some_and(Vec::is_empty) && r.get("/v1/state").1.get("decisions_over").is_none());
         // The state said only its count each time: a small event.
         assert_eq!(r.get("/v1/state").1["decisions_count"], 1);
 

@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{AnyElement, Bounds, ClickEvent, Context, FontWeight, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent, SharedString, Stateful, WeakEntity, anchored, canvas, deferred, div, point, px};
+use serde_json::{Value, json};
 
 use super::home::settled;
 use super::{AMBER, Panel, glass};
@@ -113,6 +114,8 @@ impl Mark {
 #[derive(Debug, Default)]
 struct Down {
     marks: HashMap<SharedString, (Mark, bool)>,
+    /// When.
+    when: Option<Instant>,
     at: Option<Point<Pixels>>,
     /// Nothing did, but an answer had a moment before.
     missed: bool,
@@ -138,6 +141,8 @@ struct Places {
     wakes: Option<Instant>,
     /// The last press that counted: what goes after it went by the user's own hand.
     went: Option<Instant>,
+    /// How long what it landed on had stood there, for the tower (`signed`).
+    stood: Option<(Instant, u64)>,
     down: Down,
     /// The last press that didn't count: on which button of which card, why, and when.
     said: Option<Said>,
@@ -200,7 +205,7 @@ impl Places {
         // (Another press right behind one that counted: "not sent" would be taken for that one's.)
         let own = self.went.is_some_and(|at| now.saturating_duration_since(at) < 2 * AIMED);
         let missed = marks.is_empty() && !own && self.left.iter().any(|(b, gone)| b.contains(&at) && now.saturating_duration_since(*gone) < AIMED);
-        self.down = Down { marks, at: Some(at), missed };
+        self.down = Down { marks, when: Some(now), at: Some(at), missed };
     }
 
     /// The button came up at `at`, and whatever is there has had its click:
@@ -217,6 +222,7 @@ impl Places {
     /// double click whose first did what was meant).
     fn comes_up(&mut self, id: &SharedString, count: usize, takes: Takes) -> Result<(), Option<No>> {
         let again = self.refused.take().is_some_and(|had| had == *id);
+        self.stood = None;
         let down = self.down.marks.remove(id);
         if count > 1 && takes != Takes::Each && (!again || takes == Takes::First) {
             return Err(None);
@@ -228,7 +234,11 @@ impl Places {
         };
         self.refused = no.map(|_| id.clone());
         if no.is_none() {
-            self.went = Some(Instant::now());
+            let now = Instant::now();
+            self.went = Some(now);
+            // (Typed words are never too soon: the tower is told nothing of how long their button was there.)
+            let since = self.there(id).map(|m| m.since).filter(|_| !matches!(takes, Takes::Typed | Takes::Beside));
+            self.stood = since.zip(self.down.when).map(|(since, down)| (now, down.saturating_duration_since(since).as_millis() as u64));
         }
         no.map_or(Ok(()), |no| Err(Some(no)))
     }
@@ -245,6 +255,11 @@ impl Places {
             Ok(())
         };
         Some((id.clone(), counts))
+    }
+
+    /// It counts: how long that button had stood there.
+    fn key_goes(&mut self, id: &SharedString, now: Instant) {
+        self.stood = self.there(id).map(|m| (now, now.saturating_duration_since(m.since).as_millis() as u64));
     }
 }
 
@@ -485,9 +500,28 @@ impl Panel {
         let counts = counts.and_then(|()| if self.fresh() || self.stale() { Err(No::Changed) } else { Ok(()) });
         match counts {
             Err(no) => self.not_sent(&id, no, cx),
-            Ok(()) => self.still.0.borrow_mut().said = None,
+            Ok(()) => {
+                let mut p = self.still.0.borrow_mut();
+                p.said = None;
+                p.key_goes(&id, Instant::now());
+            }
         }
         Some(counts.is_ok())
+    }
+
+    /// `body`, an answer given on a card here, with who gives it and how long
+    /// what was pressed had stood still: the tower checks that too
+    /// (`crate::pressed`). Nothing of the time where no press sent it (Enter
+    /// after typed words, a test's own start).
+    pub(super) fn signed(&self, mut body: Value) -> Value {
+        if let Some(o) = body.as_object_mut() {
+            o.insert("by".into(), json!("mac"));
+            // (The very press under way: an older one says nothing about this answer.)
+            if let Some((_, ms)) = self.still.0.borrow_mut().stood.take().filter(|(at, _)| at.elapsed() < Duration::from_secs(1)) {
+                o.insert("shown_ms".into(), json!(ms));
+            }
+        }
+        body
     }
 
     /// A press on `id` sent nothing: said there, for a moment.

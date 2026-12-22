@@ -50,6 +50,24 @@ pub(super) fn effective(choice: &Choice, recs: Option<&TabRecs>) -> Choice {
     }
 }
 
+/// The recommendations for question `t`.
+fn recs_of(set: &QuestionSet, t: usize) -> Option<&TabRecs> {
+    set.recommendations.as_ref()?.iter().find(|r| r.tab == t)
+}
+
+/// `choice` as the recommendations stand now. The one that was taken (it said
+/// `taken`) may have another place by now; `None`: it isn't among them any more.
+fn still_said(choice: &Choice, taken: Option<&String>, recs: Option<&TabRecs>) -> Option<Choice> {
+    match (choice, taken) {
+        (Choice::Rec(i), Some(label)) => {
+            let offered = &recs?.options;
+            let same = |i: &usize| offered.get(*i).is_some_and(|r| r.label == *label);
+            Some(*i).filter(same).or_else(|| (0..offered.len()).find(same)).map(Choice::Rec)
+        }
+        (choice, _) => Some(choice.clone()),
+    }
+}
+
 /// The answer for tab `t` as the daemon takes it (`{tab, choice,
 /// attachments?}`), or `None` if it has none yet. `other`: the typed
 /// answer's text, `files`: the files with it.
@@ -140,6 +158,8 @@ pub(super) struct Card {
     /// The question showing (`tabs.len()`: the review).
     step: usize,
     choices: Vec<Choice>,
+    /// What the recommendation taken for a question said (`Choice::Rec` is only its place).
+    taken: HashMap<usize, String>,
     /// The typed answer per question (text and file tokens).
     others: Vec<Option<InputContent>>,
     sending: bool,
@@ -159,6 +179,14 @@ pub(super) struct Card {
     /// Where the dialog was (its tab, and which tabs were answered there)
     /// when the card last followed it.
     followed: Option<(usize, Vec<bool>)>,
+}
+
+impl Asks {
+    /// What is chosen for question `t`, as its recommendations stand now.
+    fn chosen(&self, set: &QuestionSet, t: usize) -> Choice {
+        let Some(card) = self.cards.get(&set.id) else { return Choice::None };
+        card.choices.get(t).and_then(|c| still_said(c, card.taken.get(&t), recs_of(set, t))).unwrap_or_default()
+    }
 }
 
 #[cfg(test)]
@@ -523,8 +551,9 @@ impl Panel {
             if unread(set, t) {
                 return Err(t);
             }
-            let recs = set.recommendations.as_ref().and_then(|r| r.iter().find(|r| r.tab == t));
+            let recs = recs_of(set, t);
             let choice = card.and_then(|c| c.choices.get(t)).cloned().unwrap_or_default();
+            let choice = still_said(&choice, card.and_then(|c| c.taken.get(&t)), recs).ok_or(t)?;
             let (text, files) = message_parts(&self.other_of(&set.id, t, cx));
             let files: Vec<String> = files.iter().map(|p| crate::history::keep_attachment(p).display().to_string()).collect();
             out.push(answer_of(t, tab, recs, &choice, &text, &files).ok_or(t)?);
@@ -538,10 +567,16 @@ impl Panel {
             Ok(a) => a,
             Err(t) => {
                 let card = self.asks.cards.entry(set.id.clone()).or_default();
+                let changed = card.choices.get(t).is_some_and(|c| still_said(c, card.taken.get(&t), recs_of(set, t)).is_none());
+                if changed {
+                    card.choices[t] = Choice::None;
+                }
                 card.step = t;
                 card.note = None;
                 card.error = Some(if unread(set, t) {
                     "This question hasn't been read yet: it shows here in a moment, or answer it in the session.".into()
+                } else if changed {
+                    "The answer you chose here isn't offered any more. Look, then choose again.".into()
                 } else {
                     "This one needs an answer first.".into()
                 });
@@ -572,7 +607,7 @@ impl Panel {
         if !look::before() {
             let target = if crate::decisions::is_id(&decision) { decision.clone() } else { set.id.clone() };
             let given = answers.len();
-            let body = if crate::decisions::is_id(&target) { json!({ "answers": answers, "shown": set.id }) } else { Value::Array(answers) };
+            let body = if crate::decisions::is_id(&target) { self.signed(json!({ "answers": answers, "shown": set.id })) } else { Value::Array(answers) };
             let said = match (set.tabs.len(), given) {
                 (1, _) => self.answer_summary(set, 0, cx).unwrap_or_else(|| "Answered".into()),
                 (_, 0) => "Sent as answered in the terminal".into(),
@@ -600,7 +635,7 @@ impl Panel {
         // A decision's answer says which set's card it was given on: the tower types it only
         // where it means the same, and nowhere if that card is gone.
         let body = match crate::decisions::is_id(&target) {
-            true => json!({ "answers": answers, "shown": set.id }),
+            true => self.signed(json!({ "answers": answers, "shown": set.id })),
             false => Value::Array(answers),
         };
         let task = cx.background_executor().spawn(async move { crate::answers::answer(&target, body, true) });
@@ -644,8 +679,8 @@ impl Panel {
     }
 
     pub(super) fn answer_summary(&self, set: &QuestionSet, t: usize, cx: &App) -> Option<String> {
-        let recs = set.recommendations.as_ref().and_then(|r| r.iter().find(|r| r.tab == t));
-        let choice = self.asks.cards.get(&set.id).and_then(|c| c.choices.get(t)).cloned().unwrap_or_default();
+        let recs = recs_of(set, t);
+        let choice = self.asks.chosen(set, t);
         let (text, files) = message_parts(&self.other_of(&set.id, t, cx));
         summary(&set.tabs[t], recs, &choice, &text, files.len())
     }
@@ -690,6 +725,11 @@ impl Panel {
     /// several it is the answer, sent (one question) or kept for the review.
     fn tap(&mut self, set: &QuestionSet, t: usize, choice: Choice, cx: &mut Context<Self>) {
         let ticks = set.tabs.get(t).is_some_and(|tab| tab.multi) && matches!(choice, Choice::Opts(_));
+        if let Choice::Rec(i) = choice
+            && let Some(label) = recs_of(set, t).and_then(|r| r.options.get(i)).map(|r| r.label.clone())
+        {
+            self.asks.cards.entry(set.id.clone()).or_default().taken.insert(t, label);
+        }
         self.choose(&set.id, t, choice, cx);
         if !ticks {
             self.commit(set, t, cx);
@@ -799,7 +839,7 @@ impl Panel {
         let tab = &set.tabs[t];
         let (id, n) = (set.id.clone(), set.tabs.len());
         let recs = set.recommendations.as_ref().and_then(|r| r.iter().find(|r| r.tab == t)).cloned();
-        let chosen = self.asks.cards.get(&id).and_then(|c| c.choices.get(t)).cloned().unwrap_or_default();
+        let chosen = self.asks.chosen(set, t);
         let now = effective(&chosen, recs.as_ref());
         let key_of = |k: Key| keys.iter().position(|x| *x == k);
         let mut out: Vec<AnyElement> = vec![];
@@ -1193,6 +1233,23 @@ mod tests {
             recommendations: recs.map(|n| (0..tabs).map(|tab| TabRecs { tab, options: vec![Rec::default(); n] }).collect()),
             status: status.into(),
             ..Default::default()
+        }
+    }
+
+    /// The tower writes its answers anew after one was chosen: what was chosen goes by its words, never by its place.
+    #[test]
+    fn a_chosen_answer_is_the_one_it_said() {
+        let recs = |labels: &[&str]| TabRecs { tab: 0, options: labels.iter().map(|l| Rec { label: l.to_string(), ..Default::default() }).collect() };
+        let took = "Postgres".to_string();
+        let now = |labels: &[&str]| still_said(&Choice::Rec(1), Some(&took), Some(&recs(labels)));
+        assert_eq!(now(&["SQLite", "Postgres"]), Some(Choice::Rec(1)));
+        assert_eq!(now(&["Postgres", "SQLite"]), Some(Choice::Rec(0)));
+        assert_eq!(now(&["SQLite", "Drop the table"]), None);
+        assert_eq!(now(&["SQLite"]), None);
+        assert_eq!(still_said(&Choice::Rec(1), Some(&took), None), None);
+        // The dialog's own options, and nothing chosen: as they are.
+        for c in [Choice::Opts(vec![1]), Choice::None, Choice::Other] {
+            assert_eq!(still_said(&c, Some(&took), Some(&recs(&["SQLite"]))), Some(c.clone()));
         }
     }
 

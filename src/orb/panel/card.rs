@@ -560,7 +560,8 @@ impl Panel {
         };
         body.push(self.room("words", 10.0, words, cx));
         if let Some(why) = self.tower.read(cx).deck.trouble(&d.id) {
-            body.push(cstat(sentence(why), true));
+            let id = format!("trouble-{}", d.id);
+            body.push(div().debug_selector(move || id).child(cstat(sentence(why), true)).into_any_element());
         }
         if !answers.is_empty() {
             body.push(self.answers_el(d, &answers, cx));
@@ -903,7 +904,8 @@ impl Panel {
                 let label = o.label.clone();
                 let rule = model::rule_offer(d, &label);
                 // With what the card showed at that number: the tower refuses it if that changed meanwhile.
-                self.leave(&d.id, label.clone(), rule, model::Send::Answer { target: d.id.clone(), body: json!({ "choice": i, "label": label, "by": "mac" }) }, cx);
+                let body = self.signed(json!({ "choice": i, "label": label }));
+                self.leave(&d.id, label, rule, model::Send::Answer { target: d.id.clone(), body }, cx);
             }
             Press::Ask(key) => {
                 if let Some(set) = self.set_of(d, cx) {

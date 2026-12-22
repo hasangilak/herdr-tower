@@ -222,6 +222,68 @@ fn a_card_settled_elsewhere_says_what_became_of_it(cx: &mut TestAppContext) {
     }
 }
 
+/// What is on its way for card `id`, as the tower gets it.
+fn sends(w: &mut Win, id: &str) -> Value {
+    w.panel.read_with(w.cx, |p, cx| p.tower.read(cx).deck.sends(id).cloned()).unwrap_or(Value::Null)
+}
+
+/// With an answer goes who gave it, the words it had and how long it had
+/// stood there, a dialog's included: the tower checks them too.
+#[gpui::test]
+fn an_answer_says_how_long_it_had_stood(cx: &mut TestAppContext) {
+    for full in [false, true] {
+        for key in [false, true] {
+            let mut w = Win::open(cx, "says", Choice::Night, full, vec![question("d1")], vec![]);
+            wait(READ + 100);
+            let spot = w.answer("d1");
+            if key { w.key_1() } else { w.click(spot, 1, 0) }
+            let body = sends(&mut w, "d1");
+            assert_eq!((&body["choice"], &body["label"], &body["by"]), (&json!(0), &json!("The blue one"), &json!("mac")), "{body}");
+            assert!(body["shown_ms"].as_u64().is_some_and(|ms| (READ + 100..60_000).contains(&ms)), "{body}");
+        }
+        let id = "d0123456789ab";
+        let mut w = Win::open(cx, "says-set", Choice::Night, full, vec![asked(id, "choice")], vec![]);
+        w.asks(asked(id, "choice"), set(id, "claude-ask", 1, false));
+        wait(READ + 100);
+        let spot = w.answer(id);
+        w.click(spot, 1, 0);
+        let body = sends(&mut w, id);
+        assert_eq!((body["answers"].as_array().map(Vec::len), &body["by"]), (Some(1), &json!("mac")), "{body}");
+        assert!(body["shown_ms"].as_u64().is_some_and(|ms| ms >= READ + 100), "{body}");
+    }
+}
+
+/// The tower said no: the card is back with its answers, and with why.
+#[gpui::test]
+fn a_refusal_by_the_tower_shows_on_the_card(cx: &mut TestAppContext) {
+    for full in [false, true] {
+        let mut w = Win::open(cx, "refused", Choice::Night, full, vec![question("d1"), question("d2")], vec![]);
+        wait(READ);
+        let spot = w.answer("d1");
+        w.click(spot, 1, 0);
+        assert!(drawn(&mut w, "d2"));
+        let tower = w.panel.read_with(w.cx, |p, _| p.tower.clone());
+        tower.update(w.cx, |t, cx| {
+            let n = t.deck.last_left(crate::history::now_ms()).map(|l| l.n).unwrap();
+            assert!(t.deck.goes("d1", n).is_some());
+            t.acts.sent_over("d1");
+            t.deck.failed("d1", crate::pressed::TOO_SOON.into());
+            cx.notify();
+        });
+        w.draw();
+        // (It comes back in the queue; the one in view stays in view.)
+        assert!(drawn(&mut w, "d2") && w.at("queue-d1").is_some(), "{full}");
+        let row = w.at("queue-d1").unwrap().center();
+        w.click(row, 1, 0);
+        w.draw();
+        assert!(drawn(&mut w, "d1") && w.at("trouble-d1").is_some(), "{full}");
+        wait(READ);
+        let spot = w.answer("d1");
+        w.click(spot, 1, 0);
+        assert!(w.answered("d1"), "{full}: {:?}", told(&mut w));
+    }
+}
+
 /// Undo, a card picked from the rest and another view don't wait.
 #[gpui::test]
 fn what_the_user_does_next_doesnt_wait_for_it(cx: &mut TestAppContext) {
