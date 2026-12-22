@@ -8,10 +8,12 @@
 //! "Back to waiting" given here moves the card at once, before the daemon
 //! says so (`HoldUi::pending`).
 
-use gpui::{AnyElement, App, Context, Entity, FontWeight, SharedString, Window, div, prelude::*, px, rgb, rgba};
+use gpui::{AnyElement, App, Context, Entity, FontWeight, SharedString, Window, div, prelude::*, px};
+use crate::orb::look::{self, rgb, rgba};
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::{Sizable as _, v_flex};
 
+use super::home::Once as _;
 use super::home::{LINE, SOFT, acts_row, card_box, card_title, mbtn, meta_row};
 use super::{AMBER, Panel, glass};
 use crate::history;
@@ -181,13 +183,13 @@ impl Panel {
                         .px_2()
                         .py_1()
                         .rounded(px(12.0))
-                        .bg(g.pill)
+                        .bg(g.pill).map(look::edged)
                         .text_color(g.pill_text)
                         .child(Textarea::new(&field).appearance(false).bordered(false).small().w_full().text_size(px(14.0)).text_color(g.pill_text)),
                 )
                 .child(
                     acts_row()
-                        .child(mbtn(format!("hold-go-{id}"), "Hold", true, None).on_click(cx.listener(move |this, _, _, cx| this.hold_entered(&id, cx))))
+                        .child(self.sends_words(mbtn(format!("hold-go-{id}"), "Hold", true, None), format!("hold-go-{id}"), cx, move |this, cx| this.hold_entered(&id, cx)))
                         .child(mbtn(format!("hold-cancel-{id2}"), "Cancel", false, None).on_click(cx.listener(|this, _, _, cx| {
                             this.hold.field = None;
                             cx.notify();
@@ -243,7 +245,7 @@ impl Panel {
                     .children(prs)
                     .child(div().text_size(px(13.5)).line_height(px(19.0)).text_color(g.text).child(words))
                     .child(div().text_size(px(12.0)).text_color(g.faint).child(format!("Held by {}. Back when {}, or when you say.", h.who(), back.join(", "))))
-                    .child(acts_row().child(mbtn(format!("unhold-{id}"), "Back to waiting", false, None).on_click(cx.listener(move |this, _, _, cx| this.send_hold(&id, "", true, cx)))))
+                    .child(acts_row().child(mbtn(format!("unhold-{id}"), "Back to waiting", false, None).on_press(cx.listener(move |this, _, _, cx| this.send_hold(&id, "", true, cx)))))
                     .into_any_element()
             })
             .collect()

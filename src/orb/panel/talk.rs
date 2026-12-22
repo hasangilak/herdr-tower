@@ -18,7 +18,8 @@
 //! planner's answers, and what the launch opened. New space's own column
 //! is that conversation while it is still being had (`launch`).
 
-use gpui::{AnyElement, Context, FontWeight, SharedString, Window, div, prelude::*, px, rgb, rgba};
+use gpui::{AnyElement, Context, FontWeight, SharedString, Window, div, prelude::*, px};
+use crate::orb::look::{rgb, rgba};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 
@@ -342,7 +343,7 @@ pub(super) fn when(at: u64) -> String {
 
 /// A color at alpha `a` (0-255).
 pub(super) fn faded(color: u32, a: u32) -> gpui::Rgba {
-    rgba((color << 8) | (a & 0xff))
+    gpui::Rgba { a: (a & 0xff) as f32 / 255.0, ..rgb(color) }
 }
 
 /// One message's row: who said it to whom, when, how it went, and its words
@@ -573,6 +574,8 @@ pub(super) struct Pending {
     pub why: String,
     /// It won't go on its own, or is held: said in amber.
     pub warn: bool,
+    /// It is parked: it goes only when the user (or the tower) sends it on.
+    pub parked: bool,
     pub text: String,
     /// The space it is in (the main tower's list says it).
     pub space: Option<String>,
@@ -597,7 +600,7 @@ pub(super) fn pending_of(addr: &str, name: &str, space: Option<&str>, waiting: &
             } else {
                 ("goes in when its turn ends".to_string(), false)
             };
-            Some(Pending { id: w["id"].as_u64().unwrap_or(0), addr: addr.to_string(), head, why, warn, text, space: space.map(String::from) })
+            Some(Pending { id: w["id"].as_u64().unwrap_or(0), addr: addr.to_string(), head, why, warn, parked: warn && w["checking"] != true, text, space: space.map(String::from) })
         })
         .collect()
 }

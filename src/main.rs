@@ -60,11 +60,13 @@ mod names;
 mod orb;
 mod peers;
 mod phone;
+mod plan_findings;
 mod plans;
 mod protocol;
 mod projects;
 mod releases;
 mod reopen;
+mod pressed;
 mod prs;
 mod prscore;
 mod questions;
@@ -77,6 +79,7 @@ mod shell;
 mod space_drafts;
 mod spaces;
 mod split;
+mod stakes;
 mod standing;
 mod tell;
 mod text;
@@ -369,7 +372,8 @@ enum Cmd {
     /// The model the Claude sessions the tower opens ask for advice, as `/advisor <model>` sets it
     /// (fable by default): `claude --advisor <model>` for each session it starts, and for each it
     /// resumes or moves to another account that has none of its own. For sessions started from now on.
-    /// `[sessions] advisor` in config.toml.
+    /// `[sessions] advisor` in config.toml. Claude Code turns its advisor off on 5 January 2027:
+    /// from then on sessions start without it.
     Advisor {
         /// A model (fable, opus, …), off, or status (default).
         #[arg(default_value = "status")]
@@ -686,7 +690,7 @@ enum Cmd {
         json: bool,
     },
     /// A space's plan before it is launched: the tower's planner (a Claude Code terminal of the
-    /// tower's, `tower-planner`) writes the full plan of a draft, publishes it as an Artifact on
+    /// tower's, `tower-planner-p7`) writes the full plan of a draft, publishes it as an Artifact on
     /// your claude.ai account (an HTML page or a whiteboard) and talks it over with you.
     /// `tower plan new --form page|whiteboard --draft '<draft JSON>' --ticket-file <file>`,
     /// `say <id> "<words>" [--as user|planner]` (yours is queued to the planner; the planner's
@@ -2444,10 +2448,16 @@ fn advisor_cmd(model: &str) -> Result<()> {
         std::fs::write(&path, new)?;
     }
     let now = config::advisor_of(&want);
+    let over = now.is_some() && config::advisor_is_over();
     if !std::io::stdout().is_terminal() {
-        println!("{}", serde_json::json!({ "advisor": now, "changed": changed }));
+        let mut v = serde_json::json!({ "advisor": now, "changed": changed });
+        if over {
+            v["note"] = "Claude Code's advisor turned off on 5 January 2027: sessions start without it".into();
+        }
+        println!("{v}");
     } else {
         match now {
+            Some(m) if over => println!("Set to {m}, but Claude Code's advisor turned off on 5 January 2027: the sessions the tower opens start without it."),
             Some(m) => println!("The sessions the tower opens get {m} as their advisor (claude --advisor {m}), from the next one on."),
             None => println!("The sessions the tower opens get no advisor, from the next one on."),
         }

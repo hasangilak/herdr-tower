@@ -490,6 +490,9 @@ pub(crate) fn run_with_input(mut cmd: Command, input: &str, limit: Duration) -> 
 
 /// Asks the brain once: what it printed.
 fn ask_brain(prompt: &str, w: &World) -> Result<String> {
+    if cfg!(test) {
+        bail!("tests never run claude");
+    }
     let cfg = crate::config::Config::load()?;
     let cca = crate::accounts::cca_bin();
     let account = crate::accounts::default_of(&w.accounts);

@@ -14,13 +14,15 @@
 
 use std::collections::{HashMap, HashSet};
 
-use gpui::{AnyElement, App, Context, Entity, FontWeight, SharedString, Window, div, prelude::*, px, rgb, rgba};
+use gpui::{AnyElement, App, Context, Entity, FontWeight, SharedString, Window, div, prelude::*, px};
+use crate::orb::look::{self, fill, rgb, rgba};
 use gpui_kit::component::input::{InputContent, InputEvent, Textarea, TextareaState};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, IconName, Sizable as _, h_flex, v_flex};
 use serde_json::{Value, json};
 
 use super::home::{LINE, SOFT, acts_row, card_box, card_title, cstat, dismiss_mark, kbd, mbtn, meta_row};
+use super::still::Takes;
 use super::{AMBER, NAVY, PALE, Panel, ROSE, glass, message_parts};
 use crate::orb::model::{self, Decision};
 use crate::questions::{QuestionSet, Tab, TabRecs};
@@ -123,6 +125,15 @@ pub(super) fn escalated(state: &Value, dismissed: &HashSet<String>) -> Vec<Quest
     sets
 }
 
+/// The sessions (by address) whose open question the tower answers itself, or
+/// still reads: they go on without the user.
+pub(super) fn answered_by_tower(state: &Value) -> HashSet<String> {
+    let sets = state["questions"].as_array().into_iter().flatten();
+    sets.filter(|s| s["decision"] != "escalate" && matches!(s["status"].as_str(), Some("open" | "answering")))
+        .filter_map(|s| s["session"].as_str().map(String::from))
+        .collect()
+}
+
 /// A card's state, kept while its set is open.
 #[derive(Default)]
 pub(super) struct Card {
@@ -148,6 +159,14 @@ pub(super) struct Card {
     /// Where the dialog was (its tab, and which tabs were answered there)
     /// when the card last followed it.
     followed: Option<(usize, Vec<bool>)>,
+}
+
+#[cfg(test)]
+impl Asks {
+    /// Of set `id`'s card: the question showing, whether its answers were sent off (or tried to), and what is chosen.
+    pub(super) fn seen(&self, id: &str) -> (usize, bool, String) {
+        self.cards.get(id).map(|c| (c.step, c.sending || c.error.is_some(), format!("{:?}", c.choices))).unwrap_or_default()
+    }
 }
 
 /// A tab of a set's dialog the user answered in the session's terminal:
@@ -276,6 +295,11 @@ impl Asks {
         self.other.as_ref().filter(|(oid, _, _)| oid == id).map(|(_, _, f)| f.clone())
     }
 
+    /// The same, when it is open on that question.
+    pub(super) fn other_open(&self, id: &str, tab: usize) -> Option<Entity<TextareaState>> {
+        self.other.as_ref().filter(|(oid, ot, _)| oid == id && *ot == tab).map(|(_, _, f)| f.clone())
+    }
+
     /// Lets the open "Other" field go (what it held was sent).
     pub(super) fn close_other(&mut self) {
         self.other = None;
@@ -332,7 +356,7 @@ impl Panel {
     }
 
     /// The set's typed answer for a tab: the open field's, else the one kept.
-    fn other_of(&self, id: &str, tab: usize, cx: &App) -> InputContent {
+    pub(super) fn other_of(&self, id: &str, tab: usize, cx: &App) -> InputContent {
         if let Some((oid, ot, field)) = &self.asks.other
             && oid == id
             && *ot == tab
@@ -340,6 +364,36 @@ impl Panel {
             return field.read(cx).content();
         }
         self.asks.cards.get(id).and_then(|c| c.others.get(tab).cloned().flatten()).unwrap_or_else(|| InputContent::new(""))
+    }
+
+    /// The question of `set` its card shows (`tabs.len()`: the review).
+    pub(super) fn step_of(&mut self, set: &QuestionSet) -> usize {
+        let n = set.tabs.len();
+        let c = self.asks.cards.entry(set.id.clone()).or_default();
+        follow_dialog(c, set);
+        c.step = c.step.min(if n > 1 { n } else { 0 });
+        if c.tabs.is_empty() {
+            c.tabs = set.tabs.clone();
+        }
+        if set.status != "failed" {
+            c.again = false;
+        }
+        c.step
+    }
+
+    /// It stopped, and the user wants another go.
+    pub(super) fn again(&self, id: &str) -> bool {
+        self.asks.cards.get(id).is_some_and(|c| c.again)
+    }
+
+    /// What was chosen on question `t`.
+    pub(super) fn chosen(&self, id: &str, t: usize) -> Choice {
+        self.asks.cards.get(id).and_then(|c| c.choices.get(t)).cloned().unwrap_or_default()
+    }
+
+    /// (Its answer goes in, why it didn't, what to say of it.)
+    pub(super) fn card_notes(&self, id: &str) -> (bool, Option<String>, Option<String>) {
+        self.asks.cards.get(id).map(|c| (c.sending, c.error.clone(), c.note.clone())).unwrap_or_default()
     }
 
     /// Opens "Other" on a question, or on a decision's card (`tab` 0),
@@ -451,7 +505,7 @@ impl Panel {
         cx.notify();
     }
 
-    fn go(&mut self, id: &str, step: usize, cx: &mut Context<Self>) {
+    pub(super) fn go(&mut self, id: &str, step: usize, cx: &mut Context<Self>) {
         self.keep_other(cx);
         self.asks.cards.entry(id.to_string()).or_default().step = step;
         cx.notify();
@@ -515,6 +569,21 @@ impl Panel {
             _ => None,
         };
         let decision = asked.map(|d| d.id).unwrap_or_else(|| set.id.clone());
+        if !look::before() {
+            let target = if crate::decisions::is_id(&decision) { decision.clone() } else { set.id.clone() };
+            let given = answers.len();
+            let body = if crate::decisions::is_id(&target) { json!({ "answers": answers, "shown": set.id }) } else { Value::Array(answers) };
+            let said = match (set.tabs.len(), given) {
+                (1, _) => self.answer_summary(set, 0, cx).unwrap_or_else(|| "Answered".into()),
+                (_, 0) => "Sent as answered in the terminal".into(),
+                (_, 1) => "1 answer".into(),
+                (_, k) => format!("{k} answers"),
+            };
+            if let Some(card) = self.asks.cards.get_mut(&set.id) {
+                (card.error, card.note, card.again) = (None, None, false);
+            }
+            return self.leave(&decision, said, rule, model::Send::Answer { target, body }, cx);
+        }
         let target = if crate::decisions::is_id(&decision) { decision.clone() } else { set.id.clone() };
         self.tower.update(cx, |t, cx| {
             t.deck.answered_with(&decision, said, rule);
@@ -574,7 +643,7 @@ impl Panel {
         cx.notify();
     }
 
-    fn answer_summary(&self, set: &QuestionSet, t: usize, cx: &App) -> Option<String> {
+    pub(super) fn answer_summary(&self, set: &QuestionSet, t: usize, cx: &App) -> Option<String> {
         let recs = set.recommendations.as_ref().and_then(|r| r.iter().find(|r| r.tab == t));
         let choice = self.asks.cards.get(&set.id).and_then(|c| c.choices.get(t)).cloned().unwrap_or_default();
         let (text, files) = message_parts(&self.other_of(&set.id, t, cx));
@@ -628,7 +697,25 @@ impl Panel {
     }
 
     /// The question is answered: send it, or on to the next one.
-    fn commit(&mut self, set: &QuestionSet, t: usize, cx: &mut Context<Self>) {
+    pub(super) fn commit(&mut self, set: &QuestionSet, t: usize, cx: &mut Context<Self>) {
+        if !look::before() && set.tabs.len() > 1 {
+            // On to the next one nothing was chosen for. After the last they
+            // go together (Undo brings them back, to look at all of them):
+            // unless some were answered in the terminal, which are shown first.
+            let chosen = |c: Option<&Card>, i: usize| c.and_then(|c| c.choices.get(i)).is_some_and(|c| *c != Choice::None);
+            let card = self.asks.cards.get(&set.id);
+            let n = set.tabs.len();
+            let next = (t + 1..n).chain(0..t).find(|i| !there(set, *i) && !chosen(card, *i));
+            let any_there = (0..n).any(|i| there(set, i));
+            if let Some(next) = next {
+                return self.go(&set.id, next, cx);
+            }
+            self.go(&set.id, n, cx);
+            if !any_there && t < n {
+                self.submit(set, cx);
+            }
+            return;
+        }
         if set.tabs.len() == 1 { self.submit(set, cx) } else { self.go(&set.id, next_open(set, t), cx) }
     }
 
@@ -673,7 +760,7 @@ impl Panel {
                 .items_start()
                 .child(meta_row(Some(&tag), &d.space, &d.badge(), rest).flex_1().min_w_0())
                 .child(self.hold_mark(d, cx))
-                .child(dismiss_mark(format!("dismiss-{id}")).on_click(cx.listener(move |this, _, _, cx| this.dismiss_card(&d2, cx))))
+                .child(self.stands(dismiss_mark(format!("dismiss-{id}")), format!("dismiss-{id}"), None, "Dismiss", cx, move |this, cx| this.dismiss_card(&d2, cx)))
                 .into_any_element(),
         ];
         if stopped {
@@ -684,8 +771,8 @@ impl Panel {
             body.push(cstat(format!("{} Nothing more was typed. Try again, or finish in the session.", sentence(&why)), true));
             body.push(
                 acts_row()
-                    .child(mbtn(format!("show-{id}"), "Open the session", true, key_of(Key::Show)).on_click(cx.listener(move |this, _, _, cx| this.ask_key(&s1, Key::Show, cx))))
-                    .child(mbtn(format!("again-{id}"), "Try again", false, key_of(Key::Again)).on_click(cx.listener(move |this, _, _, cx| this.ask_key(&s2, Key::Again, cx))))
+                    .child(self.stands(mbtn(format!("show-{id}"), "Open the session", true, key_of(Key::Show)), format!("show-{id}"), key_of(Key::Show), "Open the session", cx, move |this, cx| this.ask_key(&s1, Key::Show, cx)))
+                    .child(self.stands(mbtn(format!("again-{id}"), "Try again", false, key_of(Key::Again)), format!("again-{id}"), key_of(Key::Again), "Try again", cx, move |this, cx| this.ask_key(&s2, Key::Again, cx)))
                     .into_any_element(),
             );
             return card_box(true).children(body).into_any_element();
@@ -774,7 +861,7 @@ impl Panel {
                 for (i, rec) in r.options.iter().enumerate().take(3) {
                     let s = set.clone();
                     let mut b = mbtn(format!("pick-{id}-{t}-{i}"), &rec.label, now == Choice::Rec(i), key_of(Key::Rec(i)))
-                        .when(!busy, |el| el.on_click(cx.listener(move |this, _, _, cx| this.tap(&s, t, Choice::Rec(i), cx))));
+                        .when(!busy, |el| self.stands(el, format!("pick-{id}-{t}-{i}"), key_of(Key::Rec(i)), &rec.label, cx, move |this, cx| this.tap(&s, t, Choice::Rec(i), cx)));
                     if !rec.why.is_empty() {
                         let why = rec.why.clone();
                         b = b.tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(why.clone()).build(window, cx));
@@ -811,13 +898,14 @@ impl Panel {
                     rows = rows.child(
                         v_flex()
                             .id(SharedString::from(format!("pick-{id}-{t}-{i}")))
+                            .debug_selector(|| format!("pick-{id}-{t}-{i}"))
                             .px(px(12.0))
                             .py(px(8.0))
                             .gap(px(1.0))
                             .rounded(px(12.0))
                             .border_1()
                             .cursor_pointer()
-                            .when(on, |el| el.bg(rgb(AMBER)).border_color(rgb(AMBER)).text_color(rgb(NAVY)))
+                            .when(on, |el| el.bg(fill(AMBER)).border_color(fill(AMBER)).text_color(rgb(NAVY)))
                             .when(!on, |el| el.border_color(rgba(LINE)).hover(|s| s.bg(rgba(SOFT))))
                             .child(
                                 h_flex()
@@ -828,7 +916,7 @@ impl Panel {
                                     .when(i == 0, |el| el.child(div().flex_none().text_size(px(11.0)).font_weight(FontWeight::BOLD).child("tower’s pick"))),
                             )
                             .when(!rec.why.is_empty(), |el| el.child(div().text_size(px(12.0)).opacity(0.82).child(rec.why.clone())))
-                            .when(!busy, |el| el.on_click(cx.listener(move |this, _, _, cx| this.tap(&s, t, Choice::Rec(i), cx)))),
+                            .when(!busy, |el| self.stands(el, format!("pick-{id}-{t}-{i}"), key_of(Key::Rec(i)), &rec.label, cx, move |this, cx| this.tap(&s, t, Choice::Rec(i), cx))),
                     );
                 }
                 out.push(rows.into_any_element());
@@ -848,6 +936,7 @@ impl Panel {
                 let (s, multi) = (set.clone(), tab.multi);
                 let mut chip = h_flex()
                     .id(SharedString::from(format!("own-{id}-{t}-{i}")))
+                    .debug_selector(|| format!("own-{id}-{t}-{i}"))
                     .max_w_full()
                     .gap(px(5.0))
                     .items_center()
@@ -856,15 +945,16 @@ impl Panel {
                     .rounded(px(11.0))
                     .border_1()
                     .cursor_pointer()
-                    .when(on, |el| el.bg(rgb(PALE)).border_color(rgb(PALE)).text_color(rgb(NAVY)))
+                    .when(on, |el| el.bg(fill(PALE)).border_color(fill(PALE)).text_color(rgb(NAVY)))
                     .when(!on, |el| el.border_color(rgba(LINE)).hover(|s| s.bg(rgba(SOFT))))
                     .children(key_of(Key::Opt(i)).map(kbd))
                     .child(div().min_w_0().child(o.label.clone()))
                     .when(!busy, |el| {
-                        el.on_click(cx.listener(move |this, _, _, cx| {
+                        // Ticks go on one after the other, however quick.
+                        self.stands_for(if multi { Takes::Each } else { Takes::Once }, el, format!("own-{id}-{t}-{i}"), key_of(Key::Opt(i)), &o.label, cx, move |this, cx| {
                             let current = this.asks.cards.get(&s.id).and_then(|c| c.choices.get(t)).cloned().unwrap_or_default();
                             this.tap(&s, t, toggle(&current, multi, i), cx);
-                        }))
+                        })
                     });
                 if !o.description.is_empty() {
                     let about = o.description.clone();
@@ -890,10 +980,10 @@ impl Panel {
                             .px(px(12.0))
                             .py(px(9.0))
                             .rounded(px(12.0))
-                            .bg(g.pill)
+                            .bg(g.pill).map(look::edged)
                             .cursor_pointer()
                             .text_size(px(13.0))
-                            .line_clamp(2)
+                            .map(look::lines(2))
                             .text_color(if kept.is_empty() { g.pill_muted } else { g.pill_text })
                             .child(if kept.is_empty() { "Other… type it, hold Control and say it, or add files".to_string() } else { format!("Other: “{kept}”") })
                             .when(!busy, |el| {
@@ -912,7 +1002,7 @@ impl Panel {
                             .pr_1()
                             .py_1()
                             .rounded(px(12.0))
-                            .bg(g.pill)
+                            .bg(g.pill).map(look::edged)
                             .text_color(g.pill_text)
                             .child(
                                 div().flex_1().min_w_0().child(
@@ -930,7 +1020,7 @@ impl Panel {
                                     .rounded_full()
                                     .cursor_pointer()
                                     .text_color(g.pill_muted)
-                                    .hover(|s| s.bg(rgb(0xeef1f5)))
+                                    .hover(|s| s.bg(g.pill_hover))
                                     .child(Icon::new(IconName::Plus).small())
                                     .on_click(cx.listener(|this, _, window, cx| this.pick_other_files(window, cx))),
                             )
@@ -960,10 +1050,12 @@ impl Panel {
         if next {
             let label = if n == 1 { "Answer" } else if next_open(set, t) == n { "Review" } else { "Next" };
             let s = set.clone();
+            let typed = self.asks.other.as_ref().is_some_and(|(oid, ot, _)| *oid == id && *ot == t);
+            let takes = if typed { Takes::Typed } else { Takes::Once };
             row = row.child(
                 mbtn(format!("next-{id}"), label, n == 1, None)
                     .when(busy, |el| el.opacity(0.5))
-                    .when(!busy, |el| el.on_click(cx.listener(move |this, _, _, cx| this.commit(&s, t, cx)))),
+                    .when(!busy, |el| self.stands_for(takes, el, format!("next-{id}"), None, label, cx, move |this, cx| this.commit(&s, t, cx))),
             );
         }
         Some(row.into_any_element())
@@ -989,7 +1081,7 @@ impl Panel {
                     .cursor_pointer()
                     .hover(|s| s.bg(rgba(LINE)))
                     .text_size(px(13.0))
-                    .child(div().font_weight(FontWeight::SEMIBOLD).line_clamp(2).child(if tab.question.is_empty() { tab.title.clone() } else { tab.question.clone() }))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).map(look::lines(2)).child(if tab.question.is_empty() { tab.title.clone() } else { tab.question.clone() }))
                     .child(match answer {
                         Some(a) => div().text_color(rgb(AMBER)).child(a),
                         None => div().text_color(rgb(ROSE)).child("Not answered yet"),
@@ -1006,10 +1098,10 @@ impl Panel {
                 .child(
                     mbtn(format!("submit-{}", set.id), "Submit", true, key_of(Key::Submit))
                         .when(busy, |el| el.opacity(0.5))
-                        .when(!busy, |el| el.on_click(cx.listener(move |this, _, _, cx| this.ask_key(&s1, Key::Submit, cx)))),
+                        .when(!busy, |el| self.stands(el, format!("submit-{}", set.id), key_of(Key::Submit), "Submit", cx, move |this, cx| this.ask_key(&s1, Key::Submit, cx))),
                 )
                 .when(change, |row| {
-                    row.child(mbtn(format!("change-{}", set.id), "Change", false, key_of(Key::Change)).on_click(cx.listener(move |this, _, _, cx| this.ask_key(&s2, Key::Change, cx))))
+                    row.child(self.stands(mbtn(format!("change-{}", set.id), "Change", false, key_of(Key::Change)), format!("change-{}", set.id), key_of(Key::Change), "Change", cx, move |this, cx| this.ask_key(&s2, Key::Change, cx)))
                 })
                 .into_any_element(),
         );
@@ -1055,7 +1147,7 @@ fn working(text: &str) -> AnyElement {
         .items_center()
         .text_xs()
         .text_color(glass().muted)
-        .child(Spinner::new().xsmall().color(rgb(0xffffff).into()))
+        .child(Spinner::new().xsmall().color(glass().busy))
         .child(text.to_string())
         .into_any_element()
 }

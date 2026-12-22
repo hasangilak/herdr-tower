@@ -5,7 +5,8 @@
 
 use std::time::{Duration, Instant};
 
-use gpui::{AnyElement, Context, FontWeight, div, prelude::*, px, rgb, rgba};
+use gpui::{AnyElement, Context, FontWeight, div, prelude::*, px};
+use crate::orb::look::{self, fill, rgb, rgba};
 use gpui_kit::component::{h_flex, v_flex};
 
 use super::home::{LINE, acts_row, bay_label, cstat, empty_box, mbtn, tg};
@@ -199,10 +200,23 @@ impl Panel {
         if let Some(t) = tasks {
             lines.push(self.tasks_block(addr, &t, cx));
         }
-        let head = whead(&title, lines, back);
+        // To its terminal: at the top, where the way back is (its conversation can be long).
+        let before = crate::orb::look::before();
+        let to_herdr = |cx: &mut Context<Self>| {
+            let a = addr.to_string();
+            mbtn("session-show", "Show in Herdr", before, None).on_click(cx.listener(move |this, _, _, cx| this.show_in_herdr(&a, cx)))
+        };
+        let right = match before {
+            true => back,
+            false => Some(h_flex().gap(px(8.0)).items_center().child(to_herdr(cx)).children(back).into_any_element()),
+        };
+        let head = whead(&title, lines, right);
 
         let said = |text: String| div().px(px(4.0)).text_size(px(13.0)).line_height(px(19.0)).text_color(g.muted).child(super::talk::words(&addr, text));
         let mut items: Vec<AnyElement> = vec![];
+        if !before {
+            items.extend(self.show_note(addr));
+        }
         // A decision that waits on it: named, with the way to its card.
         if let Some(d) = all.iter().find(|d| d.yours() && d.sessions.iter().any(|s| s.address == addr && s.waiting)) {
             // Its card is in its space's own queue (the only place a muted space's shows), if that space is open.
@@ -223,7 +237,7 @@ impl Panel {
                             .flex_1()
                             .min_w_0()
                             .child(div().text_size(px(12.0)).text_color(rgb(AMBER)).child("It waits for your answer"))
-                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).line_clamp(2).child(d.title.clone())),
+                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).map(look::lines(2)).child(d.title.clone())),
                     )
                     .child(mbtn("session-card", "Open its card", true, None).on_click(cx.listener(move |this, _, _, cx| {
                         this.pick(&id, cx);
@@ -231,6 +245,16 @@ impl Panel {
                     })))
                     .into_any_element(),
             );
+        }
+        // Its brief, whole, and the job it left running (its row in the space says neither).
+        if !before
+            && let Some(m) = &member
+        {
+            let mut lines: Vec<AnyElement> = m.brief.iter().flat_map(|b| crate::briefs::session_lines(b)).filter(|(label, _)| *label != "Asked").map(|(label, text)| super::window::named(label, &text)).collect();
+            lines.extend(m.job.as_ref().map(|j| div().text_color(rgb(if j.stuck { super::AMBER } else { super::CYAN })).child(j.line.clone()).into_any_element()));
+            if !lines.is_empty() {
+                items.push(v_flex().gap(px(6.0)).child(bay_label("Where it is")).child(v_flex().px(px(4.0)).gap(px(3.0)).text_size(px(13.0)).line_height(px(19.0)).text_color(g.muted).children(lines)).into_any_element());
+            }
         }
         // What it was asked: its latest job, else its space's current request.
         let asked = self
@@ -278,7 +302,7 @@ impl Panel {
                         .font_family("Menlo")
                         .text_size(px(11.5))
                         .line_height(px(17.0))
-                        .text_color(rgb(PALE))
+                        .text_color(fill(PALE))
                         .child(match (self.session.screen.is_empty(), self.session.read_at.is_some()) {
                             (false, _) => self.session.screen.clone(),
                             (true, true) => "Nothing to read: it isn’t on this Mac, or Herdr isn’t open.".to_string(),
@@ -287,9 +311,10 @@ impl Panel {
                 )
                 .into_any_element(),
         );
-        let a = addr.to_string();
-        items.push(acts_row().child(mbtn("session-show", "Show in Herdr", true, None).on_click(cx.listener(move |this, _, _, cx| this.show_in_herdr(&a, cx)))).into_any_element());
-        items.extend(self.show_note(addr));
+        if before {
+            items.push(acts_row().child(to_herdr(cx)).into_any_element());
+            items.extend(self.show_note(addr));
+        }
         (head, items)
     }
 }
