@@ -3028,7 +3028,7 @@ pub fn act(d: &Decision, body: &Value, submit: bool) -> Result<Act> {
             };
             Ok(Act::ClaudeCode { version, look, label })
         }
-        // What auto-merge covers now: only words that plainly say which turn it.
+        // What auto-merge covers now. Only a button's own words press it: "ok, later" and "on Monday" switch nothing.
         Kind::Choice if d.why == AUTO_MERGE_WHY => {
             let (on, label) = match (choice, other) {
                 (Some(n), _) => {
@@ -3036,14 +3036,16 @@ pub fn act(d: &Decision, body: &Value, submit: bool) -> Result<Act> {
                     (o.text == "on", o.label.trim().to_string())
                 }
                 (None, Some(text)) => {
-                    let l = text.to_lowercase();
-                    let ws: Vec<&str> = l.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
-                    let off = ws.iter().any(|w| matches!(*w, "off" | "no" | "stop" | "never"));
-                    let on = ws.iter().any(|w| matches!(*w, "on" | "keep" | "yes" | "ok" | "okay" | "fine"));
-                    if off == on || ws.len() > 4 || ws.iter().any(|w| matches!(*w, "not" | "don" | "but")) {
-                        bail!("{}: say \"turn it on\" or \"turn it off\"", d.id);
+                    let plain = |s: &str| s.trim().trim_end_matches(['.', '!']).to_lowercase();
+                    match d.options.iter().find(|o| plain(&o.label) == plain(text)) {
+                        Some(o) => (o.text == "on", o.label.trim().to_string()),
+                        // Typed on the card: the main tower gets the words, and the card stays for its answer.
+                        None if body.get("by").and_then(Value::as_str).is_some_and(|b| b == "mac" || b.starts_with("phone:")) => {
+                            let note = format!("About \"{}\": the user says: {text}\nNothing was switched by that: the card stays open until they press one of its buttons.", clip(d.title.trim().trim_end_matches('.'), 240));
+                            return Ok(Act::PrNote { to: vec![(crate::brain::name(), note)], prs: vec![], text: text.to_string() });
+                        }
+                        None => bail!("{}: only \"Turn it on\" or \"Turn it off\" answers it, by the user's plain word (--choice 0 or 1). Anything else switches nothing", d.id),
                     }
-                    (on, text.to_string())
                 }
                 (None, None) => bail!("give {{\"choice\": 0}} (turn it on) or {{\"choice\": 1}} (turn it off)"),
             };
