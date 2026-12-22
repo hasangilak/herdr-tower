@@ -464,8 +464,11 @@ pub trait Hands {
     fn dirty(&self, place: &Place) -> Option<String>;
     /// The agent sessions in a space now (addresses), brains aside.
     fn in_space(&self, space: &str) -> Vec<String>;
-    /// A live session other than `mine` works in that worktree.
-    fn shared(&self, place: &Place, mine: &[String]) -> bool;
+    /// Why that worktree isn't free, now that its own sessions (`mine`) are ended: who still works
+    /// in it, or that nobody can say.
+    fn shared(&self, place: &Place, mine: &[String]) -> Option<String>;
+    /// What goes with that worktree that git ignores and no build makes again (`worktrees::ignored`).
+    fn ignored(&self, place: &Place) -> Vec<String>;
     /// Drops what the tower holds for a session: its task, what waits for it in the queue, its watch.
     fn forget(&self, session: &Opened);
     /// Ends a session's terminal.
@@ -490,6 +493,19 @@ pub fn holds(act: &Act, h: &dyn Hands) -> Vec<Hold> {
     out
 }
 
+/// How many of the ignored files that went with a worktree are named.
+const GONE_SHOWN: usize = 5;
+
+/// What went with the worktrees taken away, in a sentence ("": nothing worth a word).
+fn gone_with(gone: &[String]) -> String {
+    if gone.is_empty() {
+        return String::new();
+    }
+    let more = gone.len().saturating_sub(GONE_SHOWN);
+    let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+    format!(" Files that git ignores went with it: {}{more}.", gone[..gone.len().min(GONE_SHOWN)].join(", "))
+}
+
 /// Undoes an act: ends the sessions it opened and takes away the worktrees
 /// it made for them (each only when nothing in it would be lost), or closes
 /// the space it made when nothing else is in it. Refused while work would be
@@ -508,11 +524,23 @@ pub fn undo(act: &Act, force: bool, h: &dyn Hands) -> Result<Outcome, Refused> {
     let running: Vec<&Opened> = act.sessions.iter().filter(|s| h.runs(s)).collect();
     let mine: Vec<String> = running.iter().map(|s| s.address.clone()).collect();
     let mut out = Outcome::default();
+    // Each by its worktree's folder: "web/local/".
+    let named = |w: &Place| -> Vec<String> {
+        let folder = std::path::Path::new(&w.path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        h.ignored(w).into_iter().map(|f| format!("{folder}/{f}")).collect()
+    };
+    let mut gone: Vec<String> = vec![];
     // The space it made, with nothing in it but what it opened: closed whole.
     let whole = act.space.as_deref().filter(|sp| act.space_made && !sp.is_empty() && h.in_space(sp).iter().all(|a| mine.contains(a)));
     if let Some(space) = whole {
         for s in &running {
             h.forget(s);
+        }
+        let mut ignored: Vec<(&str, Vec<String>)> = vec![];
+        for w in act.sessions.iter().filter_map(|s| s.worktree.as_ref()) {
+            if !ignored.iter().any(|(path, _)| *path == w.path) {
+                ignored.push((&w.path, named(w)));
+            }
         }
         let r = h.close_space(space).map_err(Refused::Failed)?;
         let texts = |k: &str| r[k].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect::<Vec<_>>();
@@ -529,6 +557,7 @@ pub fn undo(act: &Act, force: bool, h: &dyn Hands) -> Result<Outcome, Refused> {
         out.ended = r["sessions_ended"].as_array().into_iter().flatten().filter_map(|s| s["address"].as_str().map(String::from)).collect();
         out.worktrees_removed = texts("worktrees_removed");
         out.kept_worktrees = r["kept_worktrees"].as_array().into_iter().flatten().map(|w| (w["path"].as_str().unwrap_or("").to_string(), w["why"].as_str().unwrap_or("").to_string())).collect();
+        gone.extend(ignored.into_iter().filter(|(path, _)| out.worktrees_removed.iter().any(|w| w == path)).flat_map(|(_, names)| names));
         out.space_closed = true;
     } else {
         let mut failed = vec![];
@@ -549,24 +578,31 @@ pub fn undo(act: &Act, force: bool, h: &dyn Hands) -> Result<Outcome, Refused> {
                 continue;
             }
             seen.push(&w.path);
-            if h.shared(w, &mine) {
-                out.kept_worktrees.push((w.path.clone(), "another session works there".into()));
+            if let Some(why) = h.shared(w, &mine) {
+                out.kept_worktrees.push((w.path.clone(), why));
                 continue;
             }
+            let ignored = named(w);
             match h.remove(act.space.as_deref(), w) {
-                Removal::Removed | Removal::Gone => out.worktrees_removed.push(w.path.clone()),
+                Removal::Removed => {
+                    out.worktrees_removed.push(w.path.clone());
+                    gone.extend(ignored);
+                }
+                Removal::Gone => out.worktrees_removed.push(w.path.clone()),
                 Removal::Kept(why) => out.kept_worktrees.push((w.path.clone(), why)),
             }
         }
     }
     out.closing = match out.kept_worktrees.as_slice() {
         [] if out.ended.is_empty() && !out.space_closed => "It had ended already. Nothing else changed.".to_string(),
+        [] if !gone.is_empty() => "Closed it.".to_string(),
         [] => "Closed it. Nothing else changed.".to_string(),
         kept => {
             let list: Vec<String> = kept.iter().map(|(p, why)| format!("{p} ({why})")).collect();
             format!("Closed it. Kept {}: {}.", if kept.len() == 1 { "its worktree" } else { "these worktrees" }, list.join("; "))
         }
     };
+    out.closing += &gone_with(&gone);
     Ok(out)
 }
 
@@ -596,6 +632,9 @@ pub mod tests {
         dirty: Vec<(&'static str, &'static str)>,
         others: Vec<&'static str>,
         shared: Vec<&'static str>,
+        ignored: Vec<(&'static str, Vec<&'static str>)>,
+        /// The worktree that goes when the space is closed whole.
+        closes: Option<&'static str>,
         wont_end: Vec<&'static str>,
         did: RefCell<Vec<String>>,
     }
@@ -610,8 +649,11 @@ pub mod tests {
         fn in_space(&self, _space: &str) -> Vec<String> {
             self.others.iter().map(|s| s.to_string()).collect()
         }
-        fn shared(&self, place: &Place, _mine: &[String]) -> bool {
-            self.shared.iter().any(|p| place.path.ends_with(p))
+        fn shared(&self, place: &Place, _mine: &[String]) -> Option<String> {
+            self.shared.iter().any(|p| place.path.ends_with(p)).then(|| "another session works there".into())
+        }
+        fn ignored(&self, place: &Place) -> Vec<String> {
+            self.ignored.iter().filter(|(p, _)| place.path.ends_with(p)).flat_map(|(_, names)| names.iter().map(|n| n.to_string())).collect()
         }
         fn forget(&self, s: &Opened) {
             self.did.borrow_mut().push(format!("forget {}", s.address));
@@ -634,10 +676,14 @@ pub mod tests {
         }
         fn close_space(&self, space: &str) -> Result<Value, String> {
             self.did.borrow_mut().push(format!("close {space}"));
-            Ok(json!({
+            let mut closed = json!({
                 "closed": space, "sessions_ended": [{ "address": "t5", "name": "fix-login-eyzflow" }, { "address": "t6", "name": "fix-login-mediaroom" }],
                 "sessions_left": [], "worktrees_removed": ["/w/.tower-worktrees/fix-login/eyzflow"], "kept_worktrees": [],
-            }))
+            });
+            if let Some(path) = self.closes {
+                closed["worktrees_removed"] = json!([path]);
+            }
+            Ok(closed)
         }
     }
 
@@ -766,6 +812,27 @@ pub mod tests {
 
     fn member(address: &str) -> crate::introduce::Member {
         crate::introduce::Member { address: address.into(), name: format!("s-{address}"), space: "sandbox".into(), folder: "/w/app".into(), ..Default::default() }
+    }
+
+    /// What git ignores goes with a worktree nobody is in any more: the undo names it.
+    #[test]
+    fn undo_names_the_ignored_files_that_went_with_a_worktree() {
+        let web = |at: &str| Opened { worktree: Some(place("web")), fresh: true, ..opened(at, "web", "x") };
+        let a = act("start", Some("shop"), vec![web("t5")]);
+        let notes = |names: Vec<&'static str>| Fake { others: vec!["t2"], ignored: vec![("web", names)], ..Default::default() };
+        assert_eq!(undo(&a, false, &notes(vec!["local/", "notes.txt"])).unwrap().closing, "Closed it. Files that git ignores went with it: web/local/, web/notes.txt.");
+        let out = undo(&a, false, &notes(vec!["a", "b", "c", "d", "e", "f", "g"])).unwrap();
+        assert!(out.closing.ends_with("web/d, web/e and 2 more."), "{}", out.closing);
+        // It stays: nothing went.
+        let kept = Fake { shared: vec!["web"], ..notes(vec!["local/"]) };
+        let out = undo(&a, false, &kept).unwrap();
+        assert!(out.closing.starts_with("Closed it. Kept its worktree") && !out.closing.contains("local/"), "{}", out.closing);
+        // A space closed whole names them too, each worktree once.
+        let made = Act { space_made: true, ..act("launch", Some("fix-login"), vec![web("t5"), web("t6")]) };
+        let took = |path: &'static str| Fake { others: vec!["t5"], ignored: vec![("web", vec!["local/"])], closes: Some(path), ..Default::default() };
+        let out = undo(&made, false, &took("/w/.tower-worktrees/sandbox/web")).unwrap();
+        assert_eq!((out.space_closed, out.closing.as_str()), (true, "Closed it. Files that git ignores went with it: web/local/."));
+        assert_eq!(undo(&made, false, &took("/w/elsewhere")).unwrap().closing, "Closed it. Nothing else changed.");
     }
 
     #[test]

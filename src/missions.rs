@@ -1484,21 +1484,17 @@ fn close_as(space: &str, force: bool, tell_voice: bool, resolved: bool) -> Resul
     let (mut removed, mut kept) = (vec![], vec![]);
     // Who still runs here, now that its own sessions are over: a session of another space
     // (one renamed in Herdr, one whose name makes the same folder) may work in one of them.
-    let still: Vec<Value> = match places.is_empty() {
-        true => vec![],
-        false => hc::list_on(None)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|t| t["state"].as_str().is_none_or(|s| s == "live"))
-            .map(|t| t["address"].as_str().and_then(hc::get).unwrap_or(t))
-            .collect(),
-    };
+    let still = if places.is_empty() { Ok(vec![]) } else { hc::wholes() };
     for p in &places {
         if !left.is_empty() {
             kept.push((p.clone(), "a session there couldn't be ended".to_string()));
             continue;
         }
-        if let Some(who) = worktrees::used_by(p, &still) {
+        let Ok(still) = &still else {
+            kept.push((p.clone(), worktrees::NOBODY_SAYS.to_string()));
+            continue;
+        };
+        if let Some(who) = worktrees::used_by(p, still) {
             kept.push((p.clone(), format!("{who} still works there")));
             continue;
         }
