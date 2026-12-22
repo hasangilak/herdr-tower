@@ -235,6 +235,12 @@ pub(super) fn scores_text(s: &crate::scoring::Scores) -> String {
     out
 }
 
+/// Whether words typed on `d` answer nothing: the card on what auto-merge
+/// covers, unless they are a button's own (`crate::decisions::act`).
+fn words_leave_it(d: &Decision, words: &str) -> bool {
+    d.why == crate::decisions::AUTO_MERGE_WHY && !d.options.iter().any(|o| crate::decisions::presses(&o.label, words))
+}
+
 /// The session a blocked card's "Show in Herdr" shows: the one waiting, else its first.
 pub(super) fn blocked_address(d: &Decision) -> Option<String> {
     d.sessions.iter().find(|s| s.waiting).or(d.sessions.first()).map(|s| s.address.clone())
@@ -664,9 +670,10 @@ impl Panel {
             return;
         }
         // What auto-merge covers: only its buttons switch it, so words leave the card where it is.
-        if self.decisions(cx).iter().any(|d| d.id == id && d.why == crate::decisions::AUTO_MERGE_WHY) {
+        let whole = history::compose(&text, &kept);
+        if self.decisions(cx).iter().any(|d| d.id == id && words_leave_it(d, &whole)) {
             self.asks.forget_typed(id);
-            self.send_pr_words(id, history::compose(&text, &kept), "nothing is switched until you press one of the card's buttons", cx);
+            self.send_pr_words(id, whole, "nothing is switched until you press one of the card's buttons", cx);
             return;
         }
         // Words with files are for this once; plain words can be a rule.
@@ -1787,6 +1794,25 @@ pub(super) fn empty_box(text: &str) -> AnyElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The panel says "nothing is switched" of the words the daemon switches nothing on, and of no others.
+    #[test]
+    fn words_on_the_auto_merge_card_leave_it_as_the_daemon_does() {
+        let card = crate::decisions::auto_merge_card(true);
+        let shown = Decision { why: crate::decisions::AUTO_MERGE_WHY.into(), options: card.options.iter().map(|(label, ..)| model::Opt { label: label.clone(), ..Default::default() }).collect(), ..Default::default() };
+        let kept = crate::decisions::Decision {
+            why: crate::decisions::AUTO_MERGE_WHY.into(),
+            kind: crate::decisions::Kind::Choice,
+            options: card.options.iter().map(|(label, why, text, pick)| crate::decisions::Opt { label: label.clone(), why: why.clone(), text: text.clone(), pick: *pick, ..Default::default() }).collect(),
+            ..Default::default()
+        };
+        for (words, leaves) in [("Turn it on", false), ("turn it off.", false), ("ok, later", true), ("on Monday", true), ("Turn it on\n\n/a/shot.png", true)] {
+            let act = crate::decisions::act(&kept, &json!({ "other": words, "by": "mac" }), true).unwrap();
+            assert_eq!(matches!(act, crate::decisions::Act::PrNote { .. }), leaves, "the daemon, {words}");
+            assert_eq!(words_leave_it(&shown, words), leaves, "the card, {words}");
+        }
+        assert!(!words_leave_it(&Decision { why: "design".into(), ..shown }, "ok, later"), "another card is answered by words");
+    }
 
     #[test]
     fn a_cards_risk_is_words_without_the_confidence_or_the_reason_again() {
