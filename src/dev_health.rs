@@ -373,7 +373,12 @@ pub fn step(d: &mut Dev, seen: &Seen, prs: &[Pr], tower: &str, now: u64) -> Vec<
                     None
                 }
                 "asked" if b.state_ms >= FIX_MS => Some(format!("no PR that repairs it in {} minutes, and it may not be that PR's doing{}", FIX_MS / 60_000, if b.others.is_empty() { format!(": the check never ran on {} before", d.base) } else { String::new() })),
-                "reverting" if !b.revert.is_empty() && find(&b.revert).is_some_and(|p| p.state == "closed") => Some(format!("{}, which reverted it, was closed", b.revert)),
+                // Decided, and the daemon stopped before it was opened (one that is open already is taken up).
+                "reverting" if b.revert.is_empty() => {
+                    acts.push(Act::Revert(b.pr.clone()));
+                    None
+                }
+                "reverting" if find(&b.revert).is_some_and(|p| p.state == "closed") => Some(format!("{}, which reverted it, was closed", b.revert)),
                 _ => None,
             };
             if let Some(why) = why {
@@ -618,6 +623,8 @@ mod tests {
         let mut d = dev();
         assert_eq!(looks(&mut d, &fails, &prs, 1_000 * MIN, 45).len(), 1, "told, and 44 minutes to go");
         assert_eq!(step(&mut d, &fails, &prs, "tower", 1_045 * MIN), [Act::Revert("o/app#12".into())]);
+        // Not opened (the daemon stopped right then): again at the next look.
+        assert_eq!(step(&mut d.clone(), &fails, &prs, "tower", 1_046 * MIN), [Act::Revert("o/app#12".into())]);
         d.broken.as_mut().unwrap().revert = "o/app#30".into();
         // The revert is open: waited for, and the user has a card after two hours.
         let revert = |state: &str| Pr { state: state.into(), head: "revert-12-feat-12".into(), merge_commit: if state == "merged" { "c3".into() } else { String::new() }, ..merged(30, "") };
