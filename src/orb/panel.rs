@@ -119,6 +119,8 @@ pub struct Acts {
     chain: HashSet<String>,
     /// Where each PR's merge stands (by the PR's key).
     steps: HashMap<String, prchip::Step>,
+    /// When a merge last asked its next question (`prchip::too_soon`).
+    asked: Option<Instant>,
     /// What is open to read whole on a card: a PR's description (by the PR's
     /// key), a question's message or a command (`text:<decision id>`).
     bodies: HashSet<String>,
