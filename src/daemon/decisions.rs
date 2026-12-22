@@ -1005,7 +1005,8 @@ impl Decisions {
         let now = crate::pressed::now();
         let mut presses = lock(&self.presses);
         // A merge is always a tap. Its button came up for this very PR when its token was given out (`token_ms`):
-        // that is what counts, not when the one before it was merged.
+        // that is what counts, not when the one before it was merged. (The app's own sheet takes no tap for
+        // 600 ms after its look, and has no Merge button on a refusal: what it lets through goes in here too.)
         let merge = target.contains('#');
         if !merge && !tapped(body) {
             if !by.is_empty() {
@@ -1023,7 +1024,7 @@ impl Decisions {
             by: &by,
             card,
             what: if merge { target.to_string() } else { json!([body.get("choice"), body.get("answers"), body.as_array(), asked, words]).to_string() },
-            shown_ms: body.get("shown_ms").and_then(Value::as_u64).or(body["token_ms"].as_u64()),
+            shown_ms: body.get("shown_ms").and_then(Value::as_u64).or(body["token_ms"].as_u64().filter(|ms| *ms < 600)),
             guess: !merge && by.starts_with("phone:") && body["tells"] != json!(true),
             since: lock(&self.offers).get(card).copied(),
             risky,

@@ -1238,7 +1238,7 @@ longest its card can have been in view: since that phone's last answer,
 dismissal, hold or merge on another card, or since this card came up or its
 question or answers changed. Under 1.5 s (3 s for high risk, or an answer
 that can't be taken back) it is `too_soon` too. A merge without a
-`shown_ms` is held to 700 ms since its confirm's answer, for every phone. The first `label` or
+`shown_ms` is held to 600 ms since its confirm's answer, for every phone. The first `label` or
 `shown_ms` a phone sends ends that for good (until it is paired anew): how
 close its answers come then says nothing. Words typed or said are never too
 soon.
