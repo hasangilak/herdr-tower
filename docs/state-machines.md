@@ -271,6 +271,7 @@ pub enum DeliveryState { Sent, Taken, Finished }   // Delivered{taken, finished}
 | Waiting / WaitingFor | Parked(Gone) | the session is exited or gone | `session_round` → `park` |
 | Waiting / WaitingFor | Parked(Replaced) | same address, other `created_ms` | `session_round` |
 | Parked | Waiting | `tower queue retarget <id> <session>` | `retarget_with` |
+| Parked(Gone) | Waiting / WaitingFor | its session was reopened in another terminal (tried before: its transcript is asked first) | `follow` |
 | Waiting / Parked | Cancelled | `tower queue cancel` (refused while Claimed) | `cancel` |
 | Sent → Taken → Finished | | turn count moved; then the session was ready again; or the session ended | `follow`, `session_round` |
 
