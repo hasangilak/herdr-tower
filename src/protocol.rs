@@ -198,6 +198,20 @@ pub enum Request {
         verdict: String,
         #[serde(default, skip_serializing_if = "String::is_empty")]
         text: String,
+        /// `adapted`: the PRs that adapt what it breaks.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        with: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+    },
+    /// `tower dev …` (`crate::dev_health`): `status`, or `ok` (what fails on
+    /// that repo's dev holds nothing, with why).
+    Dev {
+        action: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        repo: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<String>,
     },

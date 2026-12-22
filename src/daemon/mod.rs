@@ -10,6 +10,7 @@ mod book;
 pub mod claude_code;
 pub mod decisions;
 mod desk;
+pub mod dev_watch;
 pub mod drive;
 pub mod failover;
 pub mod goals;
@@ -304,7 +305,14 @@ pub fn run() -> Result<()> {
         let merger = automerge::AutoMerger::new(prs.clone(), auto_merge_on)
             .with_roots(crate::impact::roots)
             .with_deploy_holds(|pr| crate::deploys::Holds::load(&crate::deploys::path()).over(pr.space.as_deref(), std::slice::from_ref(&pr.repo), crate::history::now_ms()).map(|h| h.why()))
-            .with_aftercare(after);
+            .with_aftercare(after.clone())
+            .with_dev_watch(
+                DEV_WATCH
+                    .get_or_init(|| {
+                        dev_watch::DevWatch::open(prs.clone(), crate::config::state_dir().join("dev-health.json"), after, |pr| live_session(pr).or_else(|| space_tower(pr)).map(|w| (w.address, w.name)))
+                    })
+                    .clone(),
+            );
         thread::Builder::new().name("prs".into()).spawn(move || {
             let mut was: Option<bool> = None;
             loop {
@@ -844,29 +852,73 @@ fn remap_plan_pr(plans: &plans::Plans, prs: &crate::prs::Prs, id: &str, body: Op
 
 /// `tower impact` as asked: a PR whose record older rules made is read
 /// again first (open or not), so what it says is by the rules the search has now.
-fn impact_request(prs: &crate::prs::Prs, pr: &str, verdict: &str, text: &str, from: Option<&str>, roots: &dyn Fn() -> Vec<std::path::PathBuf>, who: &Who) -> anyhow::Result<serde_json::Value> {
+fn impact_request(prs: &crate::prs::Prs, pr: &str, verdict: &str, text: &str, with: &[String], from: Option<&str>, roots: &dyn Fn() -> Vec<std::path::PathBuf>, who: &Who) -> anyhow::Result<serde_json::Value> {
     let key = pr_key(prs, pr, from)?;
     if let Some(p) = prs.get(&key).filter(|p| p.impact.as_ref().is_some_and(|i| i.rules < crate::impact::RULES)) {
         if automerge::read_again(prs, &p, &roots()).is_ok() {
             eprintln!("[prs] {key}: read again by the search's newer rules, as asked");
         }
     }
-    impact_report(prs, &key, verdict, text, from, who)
+    impact_report(prs, &key, verdict, text, with, from, who)
+}
+
+/// The PRs `with` that adapt what `p` breaks, as their keys: each asked of
+/// GitHub now, one the tower follows (it merges them), into dev, open or in.
+fn adapting(prs: &crate::prs::Prs, p: &crate::prs::Pr, with: &[String]) -> anyhow::Result<Vec<String>> {
+    let mut out: Vec<String> = vec![];
+    for w in with {
+        let Some((Some(repo), n)) = crate::reviews::pr_of(w) else { anyhow::bail!("name the PR whole: owner/repo#12 or its link, not {w:?}") };
+        let k = crate::prs::key(&repo, n);
+        if k == p.key() {
+            anyhow::bail!("{k} is this PR itself: when it adapts what uses it, that is clean, with what you ran");
+        }
+        prs.poll(&k);
+        let Some(a) = prs.get(&k) else {
+            anyhow::bail!("the tower doesn't follow {k}, so it can't merge it first: whoever opened it says so with tower pr track {k}")
+        };
+        if let Some(e) = &a.error {
+            anyhow::bail!("GitHub couldn't say how {k} stands: {e}");
+        }
+        if !crate::prscore::is_dev(&a.base) {
+            anyhow::bail!("{k} goes into {}, not into dev: {} would break what uses it there until then", a.base, p.key());
+        }
+        if !a.open() && a.state != "merged" {
+            anyhow::bail!("{k} was closed without a merge: nothing is adapted by it");
+        }
+        if !out.contains(&k) {
+            out.push(k);
+        }
+    }
+    Ok(out)
 }
 
 /// `tower impact`: who depends on a PR's changes (with no verdict), or a
 /// break found, or none, by compiling, type-checking or running the
 /// dependents' tests (none: its reviewer's word only, `may_report`).
-fn impact_report(prs: &crate::prs::Prs, pr: &str, verdict: &str, text: &str, from: Option<&str>, who: &Who) -> anyhow::Result<serde_json::Value> {
+fn impact_report(prs: &crate::prs::Prs, pr: &str, verdict: &str, text: &str, with: &[String], from: Option<&str>, who: &Who) -> anyhow::Result<serde_json::Value> {
     let key = pr_key(prs, pr, from)?;
     let pr = if verdict.trim().is_empty() {
         prs.get(&key).ok_or_else(|| anyhow::anyhow!("no PR {key}"))?
     } else {
-        if crate::prs::verdict_is_clean(verdict) {
+        let adapted = verdict.trim().eq_ignore_ascii_case("adapted");
+        let mut by = vec![];
+        if adapted || crate::prs::verdict_is_clean(verdict) {
             let p = prs.get(&key).ok_or_else(|| anyhow::anyhow!("no PR {key}"))?;
             may_report(&p, Says::Clean, from, who).map_err(anyhow::Error::msg)?;
+            if adapted == with.is_empty() {
+                let how = crate::into_dev::rule_how(&key, "breaking", "tower");
+                anyhow::bail!("{}: {how}", if adapted { "say which PR adapts what it breaks, with --by" } else { "--by goes with adapted" });
+            }
+            by = adapting(prs, &p, with)?;
+            // It clears every one of them, so it says how each stands.
+            let unsaid = p.impact.as_ref().map(|i| i.unsaid(&p.repo, text, &by)).unwrap_or_default();
+            if !unsaid.is_empty() {
+                anyhow::bail!("not kept: {} use{} what {key} changes too (tower impact {key} lists where), and nothing is said of {}. Name each repo with what you compiled or ran there.", unsaid.join(" and "), if unsaid.len() == 1 { "s" } else { "" }, if unsaid.len() == 1 { "it" } else { "them" });
+            }
+        } else if !with.is_empty() {
+            anyhow::bail!("--by goes with adapted: {}", crate::into_dev::rule_how(&key, "breaking", "tower"));
         }
-        let p = prs.report_impact(&key, verdict, text, from.unwrap_or(""))?;
+        let p = if adapted { prs.report_adapted(&key, text, &by, from.unwrap_or(""))? } else { prs.report_impact(&key, verdict, text, from.unwrap_or(""))? };
         eprintln!("[prs] {key}: impact {verdict} (by {}): {text}", from.unwrap_or("?"));
         p
     };
@@ -1035,18 +1087,25 @@ fn carry_holds(prs: &crate::prs::Prs, book: &mut crate::decisions::Book) {
     }
 }
 
+/// The session of `pr`, while it lives.
+fn live_session(pr: &crate::prs::Pr) -> Option<crate::decisions::Who> {
+    Some(&pr.session).filter(|a| !a.is_empty()).and_then(|a| crate::hc::get(a)).filter(|t| t["state"] == "live").map(|_| crate::decisions::Who::new(&pr.session, &pr.name))
+}
+
+/// The tower of the space of `pr`.
+fn space_tower(pr: &crate::prs::Pr) -> Option<crate::decisions::Who> {
+    let t = pr.space.as_ref().and_then(|s| brains::towers().get(s).cloned())?;
+    Some(crate::decisions::Who::new(t["address"].as_str()?, t["name"].as_str().unwrap_or("its space's tower")))
+}
+
 /// How a merged PR's checks on dev are followed: whether dev has it is the
 /// release track's word, its session is told as with any instruction, and
 /// its space's tower by a note.
 fn aftercare(sendq: sendq::SendQueue, shared: state::Shared, decisions: decisions::Decisions, watches: watch::Watches) -> automerge::Aftercare {
     let settled = decisions.clone();
-    automerge::Aftercare {
-        // To its session, or to its space's tower when that has ended.
-        raise: std::sync::Arc::new(move |pr, title, detail| {
-            let live = |a: &str| crate::hc::get(a).filter(|t| t["state"] == "live");
-            let tower = || pr.space.as_ref().and_then(|s| brains::towers().get(s).cloned()).and_then(|t| Some(crate::decisions::Who::new(t["address"].as_str()?, t["name"].as_str().unwrap_or("its space's tower"))));
-            let who = Some(&pr.session).filter(|a| !a.is_empty()).and_then(|a| live(a)).map(|_| crate::decisions::Who::new(&pr.session, &pr.name)).or_else(tower);
-            let (raised, _, told) = decisions.raise(automerge::broken_raise(pr, who, title, detail, &crate::config::tower_bin().display().to_string()));
+    let ask = {
+        move |pr: &crate::prs::Pr, title: &str, raise: crate::decisions::Raise| {
+            let (raised, _, told) = decisions.raise(raise);
             let entry = crate::history::Entry {
                 kind: "raised".into(),
                 id: Some(raised.id.clone()),
@@ -1064,7 +1123,15 @@ fn aftercare(sendq: sendq::SendQueue, shared: state::Shared, decisions: decision
             }
             eprintln!("[automerge] {}: still broken on dev: {} for the user", pr.key(), raised.id);
             Some(raised.id)
-        }),
+        }
+    };
+    let (ask, bin) = (std::sync::Arc::new(ask), crate::config::tower_bin().display().to_string());
+    let (ask_dev, bin_dev) = (ask.clone(), bin.clone());
+    automerge::Aftercare {
+        // To its session, or to its space's tower when that has ended.
+        raise: std::sync::Arc::new(move |pr, title, detail| ask(pr, title, automerge::broken_raise(pr, live_session(pr).or_else(|| space_tower(pr)), title, detail, &bin))),
+        // To its space's tower, which may say that dev is fine.
+        raise_dev: std::sync::Arc::new(move |pr, title, detail| ask_dev(pr, title, automerge::dev_raise(pr, space_tower(pr).or_else(|| live_session(pr)), title, detail, &bin_dev))),
         settle: std::sync::Arc::new(move |id| drop(settled.dismiss(id))),
         on_dev: std::sync::Arc::new(move |pr| on_dev(&shared.with(|s| s.releases.clone()), pr)),
         tell: std::sync::Arc::new(move |pr, text| {
@@ -1082,6 +1149,21 @@ fn aftercare(sendq: sendq::SendQueue, shared: state::Shared, decisions: decision
                 eprintln!("[automerge] {}: couldn't tell its space's tower: {e:#}", pr.key());
             }
         }),
+    }
+}
+
+/// The watch on the devs the tower merged into, for `tower dev`.
+static DEV_WATCH: std::sync::OnceLock<dev_watch::DevWatch> = std::sync::OnceLock::new();
+
+/// Whether `who` may give this `tower dev` command. That what fails on a dev
+/// needs no repair is the user's to say, or a tower's: the session whose PR
+/// broke it would clear its own work.
+fn may_say_dev(action: &str, who: &crate::peers::Caller) -> Result<(), String> {
+    use crate::peers::Caller;
+    match (action.trim(), who) {
+        ("status" | "", _) | (_, Caller::User | Caller::Brain(_) | Caller::Note(_)) => Ok(()),
+        (_, Caller::Session(a)) => Err(format!("you are {a}: that it needs no repair is your space's tower's to say, or the user's. Tell it what shows that: tower queue tower \"<what you found>\"")),
+        (_, Caller::Unknown) => Err("the tower can't tell who is calling: a space's tower or the user says this, in their own terminal".into()),
     }
 }
 
@@ -1385,8 +1467,18 @@ impl Daemon {
                     Err(e) => Response::err(format!("{e:#}")),
                 };
             }
-            Request::Impact { pr, verdict, text, from } => {
-                return match impact_request(&self.prs, &pr, &verdict, &text, from.as_deref(), &crate::impact::roots, &caller) {
+            Request::Dev { action, repo, text, from } => {
+                let Some(d) = DEV_WATCH.get() else { return Response::err("the tower is still starting") };
+                if let Err(e) = may_say_dev(&action, &presser(from.as_deref())) {
+                    return Response::err(e);
+                }
+                return match d.request(action.trim(), &repo, &text, crate::history::now_ms()) {
+                    Ok(v) => Response { ok: true, error: None, state: Some(v) },
+                    Err(e) => Response::err(format!("{e:#}")),
+                };
+            }
+            Request::Impact { pr, verdict, text, with, from } => {
+                return match impact_request(&self.prs, &pr, &verdict, &text, &with, from.as_deref(), &crate::impact::roots, &caller) {
                     Ok(v) => Response { ok: true, error: None, state: Some(v) },
                     Err(e) => Response::err(format!("{e:#}")),
                 };

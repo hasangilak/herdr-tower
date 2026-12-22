@@ -33,6 +33,7 @@ mod covered;
 mod daemon;
 mod decisions;
 mod deploys;
+mod dev_health;
 mod describe;
 mod dispatch;
 mod failover;
@@ -327,6 +328,18 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Whether the devs the tower merged into still work. One that a merge of the tower's broke (a
+    /// deploy or a check that passed before) gets nothing else merged into it by the tower until it
+    /// is repaired. `status [<repo>]` (default); `ok <repo> "<why>"`: what fails there needs no
+    /// repair, the merges go on (yours to say, or a space's tower's).
+    Dev {
+        #[arg(default_value = "status")]
+        action: String,
+        repo: Option<String>,
+        why: Vec<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Dev deploys: the tower starts them, and adds the deploy label to PRs into dev, without asking
     /// (production, and a deploy that carries a database migration, stay yours). `wait` makes them
     /// yours again until `go`: in one space, or everywhere.
@@ -505,10 +518,13 @@ enum Cmd {
     Impact {
         /// The PR: owner/repo#12, its link, or #12.
         pr: String,
-        /// breaks or clean.
+        /// breaks, clean, or adapted (nothing breaks once the PRs named with --by are in).
         verdict: Option<String>,
-        /// What breaks and who uses it, or what was compiled or run.
+        /// What breaks and who uses it, or what was compiled or run: each repo that uses it, by name.
         text: Vec<String>,
+        /// With adapted: a PR that adapts what this one breaks (owner/repo#12, or its link). Again for more.
+        #[arg(long = "by")]
+        with: Vec<String>,
         #[arg(long)]
         json: bool,
     },
@@ -1327,7 +1343,8 @@ fn run(cli: Cli) -> Result<()> {
             let action = action.unwrap_or_else(|| "queue".into());
             findings::cmd(findings::Args { action, id, from, title, what, repo, places, repro, evidence, url, off_goal, not_same, new, dry_run, bug_sessions, sessions, memory, free_percent, swap_gb, json })
         }
-        Cmd::Impact { pr, verdict, text, json } => impact_cmd(&pr, verdict.as_deref(), &text.join(" "), json),
+        Cmd::Impact { pr, verdict, text, with, json } => impact_cmd(&pr, verdict.as_deref(), &text.join(" "), with, json),
+        Cmd::Dev { action, repo, why, json } => dev_cmd(&action, repo.as_deref().unwrap_or(""), &why.join(" "), json),
         Cmd::Pr { action, pr, why, session, space, json } if action == "track" => track_cmd(&pr, session.as_deref(), space.as_deref(), json && why.is_empty()),
         Cmd::Pr { action, pr, why, .. } => pr_cmd(&action, &pr, &why.join(" ")),
         Cmd::Validate { pr, check, status, evidence, predicted: Some(predicted), json } if check.is_none() && status.is_none() && evidence.is_none() => predicted_cmd(&pr, &predicted, json),
@@ -1940,13 +1957,41 @@ fn pr_cmd(action: &str, pr: &str, why: &str) -> Result<()> {
     Ok(())
 }
 
-/// `tower impact <pr> [breaks|clean "<words>"]`.
-fn impact_cmd(pr: &str, verdict: Option<&str>, text: &str, as_json: bool) -> Result<()> {
+/// `tower dev [status [<repo>]]`, `tower dev ok <repo> "<why>"`.
+fn dev_cmd(action: &str, repo: &str, why: &str, as_json: bool) -> Result<()> {
+    let r = protocol::send(&Request::Dev { action: action.trim().into(), repo: repo.trim().into(), text: why.trim().into(), from: peers::caller() })?;
+    if !r.ok {
+        bail!("{}", r.error.unwrap_or_default());
+    }
+    let v = r.state.unwrap_or_default();
+    if as_json || !std::io::stdout().is_terminal() {
+        print_json(&v);
+        return Ok(());
+    }
+    let devs = v.as_array().cloned().unwrap_or_default();
+    if devs.is_empty() {
+        println!("The tower has merged into no dev it watches yet.");
+    }
+    for d in devs {
+        let s = |k: &str| d[k].as_str().unwrap_or("").to_string();
+        match d["line"].as_str() {
+            Some(line) => println!("{} of {}: broken, {line}. The tower merges only its repair into it until that passes again.", s("base"), s("repo")),
+            None => println!("{} of {}: works.", s("base"), s("repo")),
+        }
+        for f in d["holds_nothing"].as_array().into_iter().flatten() {
+            println!("  {} fails and holds nothing: {}", f["check"].as_str().unwrap_or(""), f["why"].as_str().unwrap_or(""));
+        }
+    }
+    Ok(())
+}
+
+/// `tower impact <pr> [breaks|clean "<words>"|adapted --by <pr> "<words>"]`.
+fn impact_cmd(pr: &str, verdict: Option<&str>, text: &str, with: Vec<String>, as_json: bool) -> Result<()> {
     let verdict = verdict.unwrap_or("").trim();
     if !verdict.is_empty() && text.trim().is_empty() {
         bail!("tower impact <pr> {verdict} \"<what breaks and who uses it (repo, file, function), or what you compiled or ran>\"");
     }
-    let r = protocol::send(&Request::Impact { pr: pr.trim().to_string(), verdict: verdict.to_string(), text: text.trim().to_string(), from: peers::caller() })?;
+    let r = protocol::send(&Request::Impact { pr: pr.trim().to_string(), verdict: verdict.to_string(), text: text.trim().to_string(), with, from: peers::caller() })?;
     if !r.ok {
         bail!("{}", r.error.unwrap_or_default());
     }
@@ -2088,7 +2133,7 @@ fn automerge_cmd(action: &str) -> Result<()> {
     if !std::io::stdout().is_terminal() {
         println!("{}", serde_json::json!({ "auto_merge": on, "changed": changed }));
     } else if on {
-        println!("Auto-merge is on: the tower merges a PR into dev itself once its reviewer agrees and its CI passes. Yours: a database migration, secrets, money, deleting data, a real infrastructure or deploy change, a real auth or security change, a confirmed break for someone else's code, a PR you hold, one with a check that failed or could have run and didn't, and every merge into main or prod.");
+        println!("Auto-merge is on: the tower merges a PR into dev itself once its reviewer agrees and its CI passes. Yours: a database migration, secrets, money, deleting data, a merge that by itself changes production or anything outside dev, a break nobody has adapted, a PR its reviewer doesn't agree to, one you hold, one with a check that failed or could have run and didn't, and every merge into main or prod. After each of its merges it looks at dev (tower dev): when that broke, only the repair goes in until it works.");
     } else {
         println!("Auto-merge is off: every PR is yours to merge.");
     }

@@ -41,8 +41,8 @@ use crate::prscore::{self, Auto, Path};
 /// is merged on, what its reviewer cleared, and what it owes on dev.
 pub fn merged_why(pr: &Pr) -> String {
     let mut s = String::from("its reviewer agreed, its CI passes and nothing of it is yours to decide");
-    for (kind, why) in crate::into_dev::cleared(pr) {
-        s += &format!("; its reviewer cleared {kind}: {}", crate::agenda::clip(&why, 160));
+    for (said, why) in crate::into_dev::cleared(pr) {
+        s += &format!("; {said}: {}", crate::agenda::clip(&why, 160));
     }
     if pr.validation.as_ref().is_none_or(|v| v.checks.is_empty()) {
         s += "; no check of it was reported: its session never said how it validated it";
@@ -66,6 +66,8 @@ pub struct Aftercare {
     pub hand: Arc<dyn Fn(&Pr, &str) + Send + Sync>,
     /// The user is asked (title, detail): the decision's id.
     pub raise: Arc<dyn Fn(&Pr, &str, &str) -> Option<String> + Send + Sync>,
+    /// The user is asked about a dev that stays broken since that PR (title, detail): the decision's id.
+    pub raise_dev: Arc<dyn Fn(&Pr, &str, &str) -> Option<String> + Send + Sync>,
     /// That decision isn't needed any more.
     pub settle: Arc<dyn Fn(&str) + Send + Sync>,
 }
@@ -84,6 +86,20 @@ pub fn broken_raise(pr: &Pr, who: Option<crate::decisions::Who>, title: &str, de
         opt(format!("Revert PR #{n}"), "dev works again; the change comes back in a new PR", true, format!("{about}: the user wants it reverted. Revert it now (gh pr revert {n} --repo {}, into {}); the tower merges that once its reviewer agrees. Bring the change back in a new PR when it works.", pr.repo, pr.base)),
         opt(format!("Keep PR #{n}, fix it"), "dev stays broken until the fix is in", false, format!("{about}: the user wants it kept and fixed. Fix it now in a new PR into {}, then run its check on dev again and report it.", pr.base)),
         opt(format!("Leave PR #{n} as it is"), "that check doesn't matter", false, format!("{about}: the user leaves it as it is. Close its open checks: {tower} validate {k} \"<check>\" not-run --evidence \"the user leaves it\".")),
+    ];
+    crate::decisions::Raise { space: pr.space.clone(), who, why: BROKEN_WHY.into(), text: title.into(), detail: detail.into(), options }
+}
+
+/// The user's decision about a dev that is still broken after the tower's
+/// merge of `pr`, for `who` (its space's tower, else its session).
+pub fn dev_raise(pr: &Pr, who: Option<crate::decisions::Who>, title: &str, detail: &str, tower: &str) -> crate::decisions::Raise {
+    let n = pr.number;
+    let about = format!("About {} of {}, broken since PR #{n}", pr.base, pr.repo);
+    let opt = |label: String, why: &str, pick: bool, text: String| crate::decisions::Opt { label, why: why.into(), pick, text, ..Default::default() };
+    let options = vec![
+        opt(format!("Revert PR #{n}"), "dev works again; the change comes back in a new PR", true, format!("{about}: the user wants that PR reverted. If no PR does that yet, open it now (gh pr revert {n} --repo {}); the tower merges it once its reviewer agrees.", pr.repo)),
+        opt(format!("Repair it, keep PR #{n}"), "nothing else goes into that dev until the repair is in", false, format!("{about}: the user wants it kept and repaired. Have it repaired in a PR into {} with \"#{n}\" in its title.", pr.base)),
+        opt(format!("Merge on, #{n} is fine"), "what fails there doesn't matter", false, format!("{about}: the user says what fails there doesn't matter. Let the merges go on: {tower} dev ok {} \"the user says it doesn't matter\".", pr.repo)),
     ];
     crate::decisions::Raise { space: pr.space.clone(), who, why: BROKEN_WHY.into(), text: title.into(), detail: detail.into(), options }
 }
@@ -128,6 +144,8 @@ pub struct AutoMerger {
     /// The user's words on waiting with dev deploys in a PR's space (`crate::deploys`).
     deploys_wait: Arc<dyn Fn(&Pr) -> Option<String> + Send + Sync>,
     after: Option<Aftercare>,
+    /// Whether the devs it merged into still work.
+    dev: Option<super::dev_watch::DevWatch>,
     /// Where a PR's dependents are looked for (`crate::impact::roots`).
     roots: Arc<dyn Fn() -> Vec<std::path::PathBuf> + Send + Sync>,
     /// The PRs GitHub couldn't answer for at the last look, by key.
@@ -153,7 +171,7 @@ const ANSWERING_MS: u64 = 5 * 60_000;
 
 impl AutoMerger {
     pub fn new(prs: Prs, on: impl Fn() -> bool + Send + Sync + 'static) -> AutoMerger {
-        AutoMerger { prs, on: Arc::new(on), roots: Arc::new(Vec::new), deploys_wait: Arc::new(|_| None), after: None, unsaid: Arc::default() }
+        AutoMerger { prs, on: Arc::new(on), roots: Arc::new(Vec::new), deploys_wait: Arc::new(|_| None), after: None, dev: None, unsaid: Arc::default() }
     }
 
     /// The user's word to wait with dev deploys, for a PR (its words).
@@ -165,6 +183,12 @@ impl AutoMerger {
     /// Who runs what a merged PR left for dev, and how it is known to be there.
     pub fn with_aftercare(mut self, a: Aftercare) -> AutoMerger {
         self.after = Some(a);
+        self
+    }
+
+    /// Who looks at the devs it merged into.
+    pub fn with_dev_watch(mut self, d: super::dev_watch::DevWatch) -> AutoMerger {
+        self.dev = Some(d);
         self
     }
 
@@ -187,6 +211,9 @@ impl AutoMerger {
     fn tick_at(&self, now: u64) -> Vec<String> {
         let on = self.on();
         let mut merged = vec![];
+        if let Some(d) = &self.dev {
+            d.tick(now);
+        }
         for pr in self.prs.list().into_iter().filter(Pr::open) {
             let k = pr.key();
             // Read at an older commit, or by older rules than the search's now.
@@ -205,6 +232,7 @@ impl AutoMerger {
             }
             self.prs.validation_waited(&k, now);
             self.hold_with_deploys(&k);
+            self.stand_with(&k, on);
             let Some(pr) = self.prs.get(&k) else { continue };
             let path = auto_path(&pr, on);
             // It would be the tower's, and nobody else is on it: only GitHub is waited for.
@@ -272,6 +300,38 @@ impl AutoMerger {
             None if ours => drop(self.prs.set_held(k, None)),
             _ => {}
         }
+    }
+
+    /// How `pr` stands on its own: leaving aside the PRs it goes in with.
+    fn alone(pr: &Pr, on: bool) -> Path {
+        let with = into_dev::adapters(pr);
+        auto_path(&Pr { behind: (!with.is_empty()).then(|| into_dev::Behind { with, ..Default::default() }), ..pr.clone() }, on)
+    }
+
+    /// The PRs that `k` goes into dev with, and whether that dev works, as
+    /// of now: what `auto_path` reads of others.
+    fn stand_with(&self, k: &str, on: bool) {
+        let all = self.prs.list();
+        let Some(pr) = all.iter().find(|p| p.key() == k && prscore::is_dev(&p.base)) else { return };
+        let broken = self.dev.as_ref().map(|d| d.holds(pr)).unwrap_or_default();
+        self.prs.set_behind(k, into_dev::group(pr, &all, &|p| Self::alone(p, on)), &broken);
+    }
+
+    /// The first of PRs that go in together: each of the others as GitHub
+    /// has it now, before any is merged. Err: one isn't ready after all.
+    /// (That the setting is on is asked in the last look.)
+    fn others_ready(&self, pr: &Pr) -> Result<(), String> {
+        for k in into_dev::together(pr, &self.prs.list(), &|p| Self::alone(p, true)) {
+            self.prs.poll(&k);
+            let p = self.prs.get(&k).ok_or_else(|| format!("{k}, which it goes in with, went from the store"))?;
+            if let Some(e) = &p.error {
+                return Err(format!("GitHub couldn't say how {k}, which it goes in with, stands now: {e}"));
+            }
+            if let Path::Yours(why) | Path::Waits(why) = Self::alone(&p, true) {
+                return Err(format!("{k}, which it goes in with, isn't ready: {why}"));
+            }
+        }
+        Ok(())
     }
 
     /// What merged PRs left for dev: each looked at, and the next step taken
@@ -354,6 +414,12 @@ impl AutoMerger {
             // A push since the last look: the next look sees it whole.
             return Err(format!("a new commit ({sha}) since it was looked at"));
         }
+        // The dev it goes into, and the PRs it goes in with, as they are now.
+        if let Some(d) = &self.dev {
+            d.before_merge(&pr.repo, &pr.base, crate::history::now_ms());
+        }
+        self.others_ready(pr)?;
+        self.stand_with(&k, true);
         // What its files and GitHub show now, against what holds a merge.
         let pr = self.last_look(pr, &sha)?;
         let why = merged_why(&pr);
@@ -1062,7 +1128,7 @@ pub(super) mod tests {
     fn as_old_rules_left_it(prs: &Prs, k: &str, files: &[&str; 2], drifted: bool) -> prscore::Score {
         let field = |name: &str| crate::impact::Thing { kind: "field".into(), name: name.into(), change: "removed".into(), file: files[0].into(), ..Default::default() };
         let dep = |repo: &str, file: &str, line: u32| crate::impact::Dependent { repo: repo.into(), file: file.into(), line, uses: "maxRetries".into(), ..Default::default() };
-        let clean = |by: &str| crate::impact::Report { verdict: "clean".into(), text: "go build, vet and test pass; the hits only share the name".into(), by: by.into(), at_ms: 1, sha: String::new() };
+        let clean = |by: &str| crate::impact::Report { verdict: "clean".into(), text: "go build, vet and test pass; the hits only share the name".into(), by: by.into(), at_ms: 1, sha: String::new(), ..Default::default() };
         let old = crate::impact::Impact {
             repo: "shop-api".into(),
             things: vec![field("throttleBackoff"), field("maxRetries")],
@@ -1143,7 +1209,7 @@ pub(super) mod tests {
             move || vec![root.clone()]
         };
         // Asked by its key (`tower impact`): read again first, so it says what the rules now find.
-        let v = super::super::impact_request(&prs, k, "", "", Some("t7"), &roots, &|_| Caller::Unknown).unwrap();
+        let v = super::super::impact_request(&prs, k, "", "", &[], Some("t7"), &roots, &|_| Caller::Unknown).unwrap();
         assert_eq!((v["breaks"].as_bool(), v["impact"]["dependents"].as_array().map(Vec::len), v["impact"]["rules"].as_u64()), (Some(false), Some(0), Some(crate::impact::RULES as u64)), "{v}");
         assert_eq!(v["line"], "Nothing outside depends on what it changes (no name others can use changes; searched 3 repos; checked: go build, vet and test pass; the hits only share the name)");
         let pr = prs.get(k).unwrap();
@@ -1151,7 +1217,7 @@ pub(super) mod tests {
         assert!(pr.state == "merged" && s.flags == real.flags && !s.line.contains("a breaking change"), "{s:?}");
         // Asked again: by the rules it has now, not read again.
         let read = calls(&gh).matches("pr diff").count();
-        super::super::impact_request(&prs, k, "", "", Some("t7"), &roots, &|_| Caller::Unknown).unwrap();
+        super::super::impact_request(&prs, k, "", "", &[], Some("t7"), &roots, &|_| Caller::Unknown).unwrap();
         assert_eq!(calls(&gh).matches("pr diff").count(), read);
     }
 
@@ -1161,7 +1227,7 @@ pub(super) mod tests {
         let gh = fake_gh("impact-cleared");
         serve_api(&gh, 65, &["src/money.ts", "src/api/messages.ts"], "c1");
         let prs = found_with_diff(&gh, 65, crate::impact::tests::BREAKING, &root);
-        let report = |prs: &Prs, pr: &str, verdict: &str, text: &str, from: Option<&str>| super::super::impact_report(prs, pr, verdict, text, from, &|_| Caller::Unknown);
+        let report = |prs: &Prs, pr: &str, verdict: &str, text: &str, from: Option<&str>| super::super::impact_report(prs, pr, verdict, text, &[], from, &|_| Caller::Unknown);
         let k = "o/shop-api#65";
         let s = prs.get(k).unwrap().score.unwrap();
         assert!(s.from_impact && s.line.contains("a breaking change"), "{s:?}");
@@ -1199,7 +1265,7 @@ pub(super) mod tests {
         let gh = fake_gh("impact-report");
         serve_api(&gh, 63, &["src/util.ts"], "r1");
         let prs = found_with_diff(&gh, 63, crate::impact::tests::INTERNAL, &root);
-        let report = |prs: &Prs, pr: &str, verdict: &str, text: &str, from: Option<&str>| super::super::impact_report(prs, pr, verdict, text, from, &|_| Caller::Unknown);
+        let report = |prs: &Prs, pr: &str, verdict: &str, text: &str, from: Option<&str>| super::super::impact_report(prs, pr, verdict, text, &[], from, &|_| Caller::Unknown);
         let k = "o/shop-api#63";
         assert_eq!(prscore::auto_path(&prs.get(k).unwrap(), true), Path::Ready);
         // Shown; a clean run noted; then a break the search couldn't see: a breaking change, never merged by the tower.
@@ -1213,7 +1279,7 @@ pub(super) mod tests {
         let s = pr.score.clone().unwrap();
         assert!(s.needs_review && s.line == "Needs review: a breaking change (the mobile app's sync reads clean() (shop-mobile src/sync.kt syncAll): its tests fail)", "{s:?}");
         assert_eq!(s.planned.as_deref(), Some("p1#1"), "still its plan's");
-        assert!(matches!(prscore::auto_path(&pr, true), Path::Yours(w) if w.starts_with("Needs review: a breaking change (the mobile app's sync reads clean()")));
+        assert!(matches!(prscore::auto_path(&pr, true), Path::Yours(w) if w.starts_with("Needs review: a breaking change nobody has adapted (the mobile app's sync reads clean()")));
         assert!(crate::prs::gate(&pr).warnings.iter().any(|w| w.starts_with("Breaking change: the mobile app's sync")));
         let m = AutoMerger::new(prs.clone(), || true);
         assert!(m.tick().is_empty());
@@ -1377,19 +1443,22 @@ pub(super) mod tests {
             }
         };
         let ruled = |mut p: Pr, kind: &str, real: bool| {
-            p.rulings.push(into_dev::Ruling { kind: kind.into(), real, reason: "as the diff shows".into(), by: "t9".into(), sha: "h1".into(), at_ms: 1 });
+            p.rulings.push(into_dev::Ruling { kind: kind.into(), real, reason: "as the diff shows".into(), by: "t9".into(), sha: "h1".into(), at_ms: 1, ..Default::default() });
             p
         };
         for kind in ["migration", "secrets", "money", "data", "infrastructure", "deploy", "auth", "security", "escalate"] {
             assert!(matches!(prscore::auto_path(&ruled(pr(kind, into_dev::WORD), kind, true), true), Path::Yours(_)), "{kind}, real");
             assert_eq!(prscore::auto_path(&ruled(pr(kind, into_dev::WORD), kind, false), true), Path::Ready, "{kind}, cleared");
-            assert!(matches!(prscore::auto_path(&ruled(pr(kind, into_dev::PLAN), kind, false), true), Path::Yours(_)), "{kind}, as its plan declares: not for its reviewer to clear");
+            // What its plan declares: a migration, secrets, money and deleted data are no guess to clear.
+            let planned = prscore::auto_path(&ruled(pr(kind, into_dev::PLAN), kind, false), true);
+            assert_eq!(matches!(planned, Path::Yours(_)), into_dev::vouch(kind).is_none(), "{kind}, as its plan declares: {planned:?}");
+            assert!(matches!(prscore::auto_path(&pr(kind, into_dev::PLAN), true), Path::Yours(_)), "{kind}, nothing said of it");
         }
         // New dependencies aren't on that list.
         assert_eq!(prscore::auto_path(&pr("dependencies", into_dev::PATH), true), Path::Ready);
         // A break: only running what uses it says so, and the PR's own session can't clear one.
         let report = |mut p: Pr, verdict: &str, by: &str| {
-            p.impact.as_mut().unwrap().reports.push(crate::impact::Report { verdict: verdict.into(), text: "npm test in shop-web".into(), by: by.into(), at_ms: 1, sha: "h1".into() });
+            p.impact.as_mut().unwrap().reports.push(crate::impact::Report { verdict: verdict.into(), text: "npm test in shop-web".into(), by: by.into(), at_ms: 1, sha: "h1".into(), ..Default::default() });
             p
         };
         let b = || pr("breaking", into_dev::WORD);
@@ -1441,9 +1510,16 @@ pub(super) mod tests {
                 reachable
             }),
             hand: Arc::new(move |_, text| s2.lock().unwrap().push(format!("tower: {text}"))),
-            raise: Arc::new(move |_, title, detail| {
+            raise: Arc::new({
+                let said = s3.clone();
+                move |_, title, detail| {
+                    said.lock().unwrap().push(format!("user: {title} | {detail}"));
+                    Some("d1".into())
+                }
+            }),
+            raise_dev: Arc::new(move |_, title, detail| {
                 s3.lock().unwrap().push(format!("user: {title} | {detail}"));
-                Some("d1".into())
+                Some("d2".into())
             }),
             settle: Arc::new(move |id| s4.lock().unwrap().push(format!("settled: {id}"))),
         }
@@ -1873,7 +1949,7 @@ pub(super) mod tests {
         let m = AutoMerger::new(prs.clone(), || true);
         m.tick();
         let asked = into_dev::rule_lines(&prs.get(&k).unwrap(), "tower");
-        assert!(asked.contains("deletes every order older than a year") && asked.contains("tower review flag o/app#12 data real|clear"), "{asked}");
+        assert!(asked.contains("deletes every order older than a year") && asked.contains("tower review flag o/app#12 data clear|real"), "{asked}");
         // The next reviewer agrees and says nothing of it: the user's.
         agreed(&prs, &k, 0);
         assert_eq!((m.tick(), merges(&gh)), (vec![], 0));
@@ -1893,7 +1969,7 @@ pub(super) mod tests {
         assert!(into_dev::to_rule(&prs.get(&k).unwrap()).is_empty(), "nothing to ask its reviewer");
         // A ruling kept from before that counts for nothing either.
         let mut pr = prs.get(&k).unwrap();
-        pr.rulings = vec![into_dev::Ruling { kind: "migration".into(), real: false, reason: "It only adds an index.".into(), by: "t9".into(), sha: "h1".into(), at_ms: 1 }];
+        pr.rulings = vec![into_dev::Ruling { kind: "migration".into(), real: false, reason: "It only adds an index.".into(), by: "t9".into(), sha: "h1".into(), at_ms: 1, ..Default::default() }];
         assert_eq!(prscore::auto_path(&pr, true), Path::Yours("Needs review: a database migration (db/migrations/0042_orders.sql)".into()));
         assert!(AutoMerger::new(prs, || true).tick().is_empty() && merges(&gh) == 0);
         // Its title says so too, or its plan declared it: the same.
@@ -1905,15 +1981,17 @@ pub(super) mod tests {
             assert!(into_dev::read_ruling(&pr, "migration clear It only adds an index.", "t9", 1).is_err());
             // Found real first, then cleared: still the user's.
             let mut pr = pr;
-            pr.rulings = [true, false].map(|real| into_dev::Ruling { kind: "migration".into(), real, reason: "It only adds an index.".into(), by: "t9".into(), sha: "h1".into(), at_ms: 1 }).to_vec();
+            pr.rulings = [true, false].map(|real| into_dev::Ruling { kind: "migration".into(), real, reason: "It only adds an index.".into(), by: "t9".into(), sha: "h1".into(), at_ms: 1, ..Default::default() }).to_vec();
             assert!(matches!(prscore::auto_path(&pr, true), Path::Yours(w) if w.contains("a database migration")));
         }
-        // A plan's word on anything else can't be cleared either, before or after it was found real.
-        let auth = prscore::Score { flags: vec!["auth".into()], reasons: vec!["auth (who may edit orders)".into()], from: [("auth".to_string(), into_dev::PLAN.to_string())].into(), ..declared };
-        let mut planned = Pr { score: Some(auth), rulings: vec![], ..pr.clone() };
-        for _ in 0..2 {
-            assert!(into_dev::read_ruling(&planned, "auth clear Nobody's rights change.", "t9", 1).is_err());
-            planned.rulings.push(into_dev::read_ruling(&planned, "auth real It lets a viewer edit orders.", "t9", 1).unwrap());
+        // Nor can a plan's word on secrets, money or deleted data, before or after it was found real.
+        for kind in ["secrets", "money", "data"] {
+            let s = prscore::Score { flags: vec![kind.into()], reasons: vec![format!("{kind} (as planned)")], from: [(kind.to_string(), into_dev::PLAN.to_string())].into(), ..declared.clone() };
+            let mut planned = Pr { score: Some(s), rulings: vec![], ..pr.clone() };
+            for _ in 0..2 {
+                assert!(into_dev::read_ruling(&planned, &format!("{kind} clear Nothing of that changes."), "t9", 1).is_err());
+                planned.rulings.push(into_dev::read_ruling(&planned, &format!("{kind} real It does what the plan says."), "t9", 1).unwrap());
+            }
         }
         // The file is gone from it since: its reviewer says what is left.
         let mut gone = prscore::combine(None, &prscore::real_score("Orders", &["db/migrations/0042_orders.sql".into()]), "h1");
@@ -2224,7 +2302,7 @@ pub(super) mod tests {
             Some(a) => Caller::Session(a.into()),
             None => Caller::Unknown,
         };
-        let impact = |verdict: &str, from: Option<&str>| super::super::impact_report(&prs, &k, verdict, "compiled the dashboard", from, &who);
+        let impact = |verdict: &str, from: Option<&str>| super::super::impact_report(&prs, &k, verdict, "compiled the dashboard", &[], from, &who);
         let check = |status: &str, from: Option<&str>| super::super::validate(&prs, &k, "c1", status, "12 tests passed", from, &who);
         let before = prs.get(&k).unwrap();
         for (from, says) in [(Some("t7"), "you are t7, the session of the PR itself"), (Some("t5"), "you are t5"), (Some("t8"), "you are t8"), (Some("t40"), "you are tower-shop"), (None, "can't tell who is calling"), (Some(" "), "can't tell who is calling")] {
@@ -2433,5 +2511,350 @@ pub(super) mod tests {
         for (n, c, known) in [("b", &none, false), ("c", &config, true), ("d", &old, true)] {
             assert!(say_wider(&d, c, &said(n), known).is_none() && said(n).exists(), "{n}");
         }
+    }
+
+    // ---- The user's wider rule (22 Dec): auth, infrastructure and breaking changes ----
+
+    /// What the reviewer says of a flag, and whose merge it is then.
+    #[test]
+    fn a_change_its_reviewer_vouches_for_is_the_towers() {
+        let (_, prs, k) = ready("wider-vouch", 12, &["src/auth/guard.ts", "terraform/dev/queue.tf"]);
+        let path = || prscore::auto_path(&prs.get(&k).unwrap(), true);
+        let score = prs.get(&k).unwrap().score.unwrap();
+        assert!(["auth", "infrastructure"].iter().all(|f| score.flags.contains(&f.to_string())), "{score:?}");
+        assert!(matches!(path(), Path::Yours(w) if w.contains("its reviewer didn't say")));
+        // Its word takes a look at the change itself, named.
+        let said = |text: &str| into_dev::read_ruling(&prs.get(&k).unwrap(), text, "t9", 1);
+        for bad in ["auth checked looks fine", "auth checked I read all of it and nothing in it is wrong", "auth dev-only The merge changes nothing outside dev at all", "infrastructure checked I read src/auth/guard.ts and it changes nothing at all", "infrastructure dev-only yes"] {
+            assert!(said(bad).is_err(), "{bad}");
+        }
+        assert!(said("migration checked I read db/migrate.ts and it only adds one column").is_err());
+        prs.rule(&k, "auth checked Editors may open a draft now, viewers still not: canEdit() in src/auth/guard.ts and its three callers", "t9").unwrap();
+        assert!(matches!(path(), Path::Yours(w) if w.contains("infrastructure")), "one of two");
+        prs.rule(&k, "infrastructure dev-only A push to dev applies terraform/dev only, in the dev account; no other stage reads that queue", "t9").unwrap();
+        assert_eq!(path(), Path::Ready);
+        let why = merged_why(&prs.get(&k).unwrap());
+        assert!(why.contains("its reviewer checked the auth change itself: Editors may") && why.contains("its reviewer found that its infrastructure change stays in dev"), "{why}");
+        // Changes production by itself: the user's.
+        prs.rule(&k, "infrastructure real The push also applies the module that production's queue is in", "t9").unwrap();
+        assert!(matches!(path(), Path::Yours(w) if w.contains("production's queue")));
+        // Said of the commit before: a push asks again.
+        prs.rule(&k, "infrastructure dev-only A push to dev applies terraform/dev only, in the dev account; no other stage reads that queue", "t9").unwrap();
+        prs.change(&k, |p| {
+            p.head_sha = "h2".into();
+            true
+        });
+        assert_ne!(path(), Path::Ready);
+        assert!(into_dev::rule_lines(&prs.get(&k).unwrap(), "tower").contains("(checked) at h1"), "{}", into_dev::rule_lines(&prs.get(&k).unwrap(), "tower"));
+    }
+
+    /// What stays the user's whoever vouches, and a ruling kept from before the wider rule.
+    #[test]
+    fn a_migration_secrets_money_and_deleted_data_have_no_such_word() {
+        let (_, prs, k) = ready("wider-never", 12, &["src/Cart.tsx"]);
+        for kind in ["migration", "secrets", "money", "data"] {
+            for word in ["checked", "dev-only"] {
+                let e = into_dev::read_ruling(&prs.get(&k).unwrap(), &format!("{kind} {word} I read src/pay/charge.ts and it only runs on dev"), "t9", 1).unwrap_err().to_string();
+                assert!(e.contains("the user decides") || e.contains("has no flag"), "{kind} {word}: {e}");
+            }
+            prs.rule(&k, &format!("{kind} real It does that, in src/pay/charge.ts"), "t9").unwrap();
+            // Whatever a stored ruling says.
+            prs.change(&k, |p| {
+                p.rulings.last_mut().unwrap().vouched = "checked".into();
+                p.score.as_mut().unwrap().flags = vec![kind.into()];
+                p.score.as_mut().unwrap().reasons = vec![kind.into()];
+                true
+            });
+            assert!(matches!(prscore::auto_path(&prs.get(&k).unwrap(), true), Path::Yours(_)), "{kind}");
+        }
+        let old: into_dev::Ruling = serde_json::from_str(r#"{"kind":"auth","real":true,"reason":"It lets viewers edit.","by":"t9","sha":"h1","at_ms":1}"#).unwrap();
+        prs.change(&k, |p| {
+            p.score.as_mut().unwrap().flags = vec!["auth".into()];
+            p.score.as_mut().unwrap().reasons = vec!["auth".into()];
+            p.rulings = vec![old.clone()];
+            true
+        });
+        assert!(matches!(prscore::auto_path(&prs.get(&k).unwrap(), true), Path::Yours(w) if w.contains("viewers edit")), "real, as it was said then");
+    }
+
+    /// Two PRs of the tower's to merge: #12 breaks what #13 adapts.
+    fn breaking_pair(tag: &str) -> (std::path::PathBuf, Prs, AutoMerger) {
+        let (gh, prs, k) = ready(tag, 12, &["src/api.ts"]);
+        serve(&gh, 13, "dev", &["src/Menu.tsx"], "g1");
+        prs.found(&[("o/app".into(), 13)], "t8", "web", Some("shop"), true);
+        prs.report_check("o/app#13", "Menu tests", "passed", "8 passed", "t8").unwrap();
+        prs.reported_ago("o/app#13", 60_000);
+        agreed(&prs, "o/app#13", 0);
+        prs.report_impact(&k, "breaks", "shop-web reads the field it renames", "t9").unwrap();
+        let m = AutoMerger::new(prs.clone(), || true);
+        (gh, prs, m)
+    }
+
+    fn adapted(prs: &Prs, by: &str, text: &str) -> anyhow::Result<Value> {
+        super::super::impact_report(prs, "o/app#12", "adapted", text, &[by.to_string()], Some("t9"), &|_| Caller::Unknown)
+    }
+
+    #[test]
+    fn a_break_goes_in_right_after_the_pr_that_adapts_it() {
+        let (gh, prs, m) = breaking_pair("wider-pair");
+        // Nobody has adapted it: the user's.
+        assert!(matches!(prscore::auto_path(&prs.get("o/app#12").unwrap(), true), Path::Yours(w) if w.contains("nobody has adapted")));
+        // #13 isn't ready yet: neither goes in.
+        prs.change("o/app#13", |p| {
+            p.review.as_mut().unwrap().status = "reviewing".into();
+            true
+        });
+        adapted(&prs, "o/app#13", "shop-web is adapted in #13: tsc and npm test pass there against this head").unwrap();
+        assert!(m.tick().is_empty() && merges(&gh) == 0);
+        assert!(matches!(prscore::auto_path(&prs.get("o/app#12").unwrap(), true), Path::Waits(w) if w.starts_with("o/app#13, which it goes in with (that one waits for its reviewer)")));
+        assert!(card(&prs, "o/app#12").is_none(), "it waits for nobody");
+        // Ready: #13 first, then #12.
+        agreed(&prs, "o/app#13", 0);
+        let mut done = m.tick();
+        done.extend(m.tick());
+        assert_eq!(done, ["o/app#13", "o/app#12"]);
+        let (a, b) = (calls(&gh).find("pr merge 13").unwrap(), calls(&gh).find("pr merge 12").unwrap());
+        assert!(a < b);
+        assert!(prs.get("o/app#12").unwrap().auto.unwrap().why.contains("it goes in with o/app#13: shop-web is adapted"));
+    }
+
+    /// Each needs the other: one after the other in as few looks, none while one isn't ready.
+    #[test]
+    fn two_prs_that_need_each_other_go_in_together() {
+        let (gh, prs, m) = breaking_pair("wider-both");
+        adapted(&prs, "o/app#13", "shop-web is adapted in #13, tsc passes there").unwrap();
+        prs.report_adapted("o/app#13", "shop-api answers the new field in #12", &["o/app#12".into()], "t9").unwrap();
+        prs.change("o/app#13", |p| {
+            p.checks.state = "pending".into();
+            true
+        });
+        std::fs::write(gh.with_file_name("pr-13.json"), std::fs::read_to_string(gh.with_file_name("pr-13.json")).unwrap().replace("COMPLETED", "IN_PROGRESS")).unwrap();
+        assert!(m.tick().is_empty() && merges(&gh) == 0);
+        std::fs::write(gh.with_file_name("pr-13.json"), std::fs::read_to_string(gh.with_file_name("pr-13.json")).unwrap().replace("IN_PROGRESS", "COMPLETED")).unwrap();
+        prs.poll("o/app#13");
+        let mut done = m.tick();
+        done.extend(m.tick());
+        assert_eq!(done, ["o/app#12", "o/app#13"]);
+    }
+
+    /// The one that breaks turned out not ready on GitHub: the one that
+    /// adapts isn't merged either, though the store had both ready.
+    #[test]
+    fn nothing_of_a_pair_goes_in_when_one_changed_on_github() {
+        let (gh, prs, m) = breaking_pair("wider-look");
+        adapted(&prs, "o/app#13", "shop-web is adapted in #13, tsc passes there").unwrap();
+        let v = std::fs::read_to_string(gh.with_file_name("pr-12.json")).unwrap();
+        std::fs::write(gh.with_file_name("pr-12.json"), v.replace("SUCCESS", "FAILURE")).unwrap();
+        assert!(m.tick().is_empty());
+        assert_eq!(merges(&gh), 0);
+        assert!(matches!(prscore::auto_path(&prs.get("o/app#12").unwrap(), true), Path::Yours(w) if w == "its checks fail"), "{:?}", prscore::auto_path(&prs.get("o/app#12").unwrap(), true));
+    }
+
+    #[test]
+    fn a_break_whose_adapting_pr_is_the_users_or_closed_is_the_users() {
+        let (gh, prs, m) = breaking_pair("wider-stuck");
+        adapted(&prs, "o/app#13", "shop-web is adapted in #13, tsc passes there").unwrap();
+        prs.set_held("o/app#13", Some(into_dev::Held { words: "not before Monday".into(), by: "mac".into(), at_ms: 1 }));
+        assert!(m.tick().is_empty());
+        assert!(matches!(prscore::auto_path(&prs.get("o/app#12").unwrap(), true), Path::Yours(w) if w.contains("o/app#13, which adapts what it breaks, is yours to merge first") && w.contains("not before Monday")));
+        assert!(card(&prs, "o/app#12").is_some());
+        // The user merged it: this one goes in, and its card says which half is there till then.
+        prs.change("o/app#13", |p| {
+            (p.state, p.merged_by) = ("merged".into(), Some("mac".into()));
+            true
+        });
+        assert_eq!(m.tick(), ["o/app#12"]);
+        assert_eq!(merges(&gh), 1);
+        let (gh, prs, m) = breaking_pair("wider-closed");
+        adapted(&prs, "o/app#13", "shop-web is adapted in #13, tsc passes there").unwrap();
+        prs.change("o/app#13", |p| {
+            p.state = "closed".into();
+            true
+        });
+        assert!(m.tick().is_empty() && merges(&gh) == 0);
+        assert!(matches!(prscore::auto_path(&prs.get("o/app#12").unwrap(), true), Path::Yours(w) if w.contains("closed without a merge")));
+    }
+
+    /// What the tower takes as adapted: said by the reviewer, by PRs it can
+    /// merge first, with a word on every repo the search named.
+    #[test]
+    fn adapted_names_prs_into_dev_and_every_repo_that_uses_it() {
+        let (gh, prs, _) = breaking_pair("wider-words");
+        let as_who = |from: &str| super::super::impact_report(&prs, "o/app#12", "adapted", "shop-web is adapted in #13", &["o/app#13".to_string()], Some(from), &|_| Caller::Unknown);
+        assert!(as_who("t7").is_err() && as_who("t40").is_err(), "its own session, another");
+        assert!(adapted(&prs, "o/app#12", "it adapts itself").unwrap_err().to_string().contains("this PR itself"));
+        assert!(adapted(&prs, "o/other#5", "shop-web").unwrap_err().to_string().contains("doesn't follow o/other#5"));
+        assert!(super::super::impact_report(&prs, "o/app#12", "adapted", "shop-web", &[], Some("t9"), &|_| Caller::Unknown).unwrap_err().to_string().contains("--by"));
+        assert!(super::super::impact_report(&prs, "o/app#12", "clean", "shop-web", &["o/app#13".to_string()], Some("t9"), &|_| Caller::Unknown).is_err());
+        serve(&gh, 14, "main", &["src/Menu.tsx"], "m1");
+        prs.found(&[("o/app".into(), 14)], "t8", "web", Some("shop"), true);
+        assert!(adapted(&prs, "o/app#14", "shop-web").unwrap_err().to_string().contains("goes into main, not into dev"));
+        // The search named two repos: both are answered for.
+        prs.change("o/app#12", |p| {
+            p.impact.as_mut().unwrap().dependents = ["shop-web", "shop-mobile"].map(|r| crate::impact::Dependent { repo: r.into(), file: "src/api.ts".into(), uses: "total".into(), ..Default::default() }).to_vec();
+            true
+        });
+        for r in [adapted(&prs, "o/app#13", "shop-web: tsc passes"), super::super::impact_report(&prs, "o/app#12", "clean", "shop-web: tsc passes", &[], Some("t9"), &|_| Caller::Unknown)] {
+            assert!(r.unwrap_err().to_string().contains("shop-mobile uses what o/app#12 changes too"));
+        }
+        assert!(prs.get("o/app#12").unwrap().impact.unwrap().reports.iter().all(|r| r.verdict == "breaks"), "none was kept");
+        adapted(&prs, "o/app#13", "shop-web: tsc passes in #13; shop-mobile never calls it").unwrap();
+        assert!(matches!(into_dev::stands(&prs.get("o/app#12").unwrap()).as_slice(), [(k, into_dev::Stand::With(w, _))] if k == "breaking" && w == &["o/app#13"]));
+        // A break found after that word takes it back.
+        prs.report_impact("o/app#12", "breaks", "shop-mobile's sync fails too", "t9").unwrap();
+        assert!(matches!(prscore::auto_path(&prs.get("o/app#12").unwrap(), true), Path::Yours(w) if w.contains("sync fails")));
+    }
+
+    // ---- Dev after the tower's merges ----
+
+    /// What GitHub shows of dev: its commits, newest first, and the deploy's runs: (commit, passed).
+    fn dev_shows(gh: &std::path::Path, commits: &[&str], deploys: &[(&str, bool)]) {
+        let nodes: Vec<Value> = commits.iter().enumerate().map(|(i, c)| json!({ "oid": c, "parents": { "nodes": commits.get(i + 1).map(|p| json!({ "oid": p })).into_iter().collect::<Vec<_>>() }, "statusCheckRollup": null })).collect();
+        std::fs::write(gh.with_file_name("dev-commits.json"), json!({ "data": { "repository": { "ref": { "target": { "history": { "nodes": nodes } } } } } }).to_string()).unwrap();
+        let runs: Vec<Value> = deploys.iter().enumerate().map(|(i, (sha, ok))| json!({ "name": "Deploy", "path": ".github/workflows/deploy.yml", "event": "push", "head_branch": "dev", "head_sha": sha, "status": "completed", "conclusion": if *ok { "success" } else { "failure" }, "html_url": format!("https://github.com/o/app/actions/runs/{i}"), "updated_at": "2026-12-22T10:00:00Z" })).collect();
+        std::fs::write(gh.with_file_name("dev-runs.json"), json!({ "workflow_runs": runs }).to_string()).unwrap();
+    }
+
+    /// Its merge will be commit `oid`.
+    fn merges_as(gh: &std::path::Path, n: u64, oid: &str) {
+        let p = gh.with_file_name(format!("pr-{n}.json"));
+        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        v["mergeCommit"] = json!({ "oid": oid });
+        std::fs::write(p, v.to_string()).unwrap();
+    }
+
+    /// Another PR, the tower's to merge: `session`'s, opened now.
+    fn another(gh: &std::path::Path, prs: &Prs, n: u64, session: &str, oid: &str) -> String {
+        serve(gh, n, "dev", &["src/Other.tsx"], &format!("h{n}"));
+        merges_as(gh, n, oid);
+        prs.found(&[("o/app".into(), n)], session, "web", Some("shop"), true);
+        let k = format!("o/app#{n}");
+        prs.report_check(&k, "Tests", "passed", "3 passed", session).unwrap();
+        prs.reported_ago(&k, 60_000);
+        agreed(prs, &k, 0);
+        k
+    }
+
+    type Said = Arc<std::sync::Mutex<Vec<String>>>;
+
+    /// #12, merged by the tower as commit c2, broke dev's deploy; `reachable`: its session lives.
+    fn broken_dev(tag: &str, reachable: bool) -> (std::path::PathBuf, Prs, AutoMerger, Said, super::super::dev_watch::DevWatch) {
+        let (gh, prs, k) = ready(tag, 12, &["src/Cart.tsx"]);
+        merges_as(&gh, 12, "c2");
+        dev_shows(&gh, &["c1"], &[("c1", true)]);
+        let said: Said = Arc::default();
+        let after = aftercare(Arc::new(std::sync::Mutex::new(OnDev::NotYet)), said.clone(), reachable);
+        let d = super::super::dev_watch::DevWatch::open(prs.clone(), gh.with_file_name("dev-health.json"), after.clone(), |_| Some(("t50".into(), "shop tower".into())));
+        let m = AutoMerger::new(prs.clone(), || true).with_aftercare(after).with_dev_watch(d.clone());
+        assert_eq!(m.tick(), [k]);
+        dev_shows(&gh, &["c2", "c1"], &[("c2", false), ("c1", true)]);
+        (gh, prs, m, said, d)
+    }
+
+    #[test]
+    fn nothing_but_the_repair_goes_into_a_dev_the_tower_broke_until_it_works() {
+        const MIN: u64 = 60_000;
+        let (gh, prs, m, said, d) = broken_dev("dev-broken", true);
+        let other = another(&gh, &prs, 20, "t30", "c5");
+        // Found right before the next merge, not a minute later.
+        assert!(m.tick().is_empty());
+        assert_eq!(said.lock().unwrap().len(), 1);
+        assert!(said.lock().unwrap()[0].starts_with("t7: [tower] The tower merged your PR #12") && said.lock().unwrap()[0].contains("Deploy fails since #12"), "{said:?}");
+        assert_eq!(prscore::auto_path(&prs.get(&other).unwrap(), true), Path::Waits("dev to work again (Deploy fails since #12)".into()));
+        assert!(card(&prs, &other).is_none());
+        // Another start knows it still.
+        let again = super::super::dev_watch::DevWatch::open(prs.clone(), gh.with_file_name("dev-health.json"), aftercare(Arc::new(std::sync::Mutex::new(OnDev::NotYet)), said.clone(), true), |_| None);
+        assert_eq!(again.holds(&prs.get(&other).unwrap()), "Deploy fails since #12");
+        // Into another repo's dev, or main, it holds nothing.
+        assert_eq!(d.holds(&Pr { repo: "o/api".into(), ..prs.get(&other).unwrap() }), "");
+        assert_eq!(d.holds(&Pr { base: "main".into(), ..prs.get(&other).unwrap() }), "");
+        // The repair of its session goes in, by the same rules: not before its reviewer agrees.
+        let fix = another(&gh, &prs, 21, "t7", "c3");
+        prs.change(&fix, |p| {
+            p.review.as_mut().unwrap().status = "reviewing".into();
+            true
+        });
+        assert!(m.tick().is_empty());
+        agreed(&prs, &fix, 0);
+        assert_eq!(m.tick(), [fix]);
+        // In, and dev's deploy hasn't said yet: the other one still waits.
+        assert!(m.tick().is_empty());
+        dev_shows(&gh, &["c3", "c2", "c1"], &[("c3", true), ("c2", false), ("c1", true)]);
+        assert_eq!(m.tick_at(crate::history::now_ms() + 2 * MIN), [other]);
+        assert!(said.lock().unwrap().last().unwrap().contains("works again"), "{said:?}");
+        assert_eq!(d.request("status", "", "", 1).unwrap()[0]["works"], true);
+    }
+
+    #[test]
+    fn with_its_session_gone_the_tower_opens_the_revert_and_it_goes_through_the_same_rules() {
+        const MIN: u64 = 60_000;
+        let (gh, prs, m, said, d) = broken_dev("dev-revert", false);
+        serve(&gh, 30, "dev", &["src/Cart.tsx"], "r1");
+        merges_as(&gh, 30, "c3");
+        std::fs::write(gh.with_file_name("revert-12"), "30").unwrap();
+        let now = crate::history::now_ms();
+        assert!(m.tick_at(now + 2 * MIN).is_empty(), "opened, not merged: nobody has read it");
+        assert_eq!(calls(&gh).matches("pr revert 12").count(), 1);
+        assert!(calls(&gh).contains("Reverts o/app#12.") && calls(&gh).contains("Deploy fails since #12"));
+        let r = prs.get("o/app#30").unwrap();
+        assert_eq!((r.session.as_str(), r.space.as_deref()), ("t50", Some("shop")), "its space's tower's, so a reviewer opens for it");
+        assert_eq!(d.holds(&r), "");
+        // Not a second one at the next looks.
+        m.tick_at(now + 4 * MIN);
+        assert_eq!(calls(&gh).matches("pr revert").count(), 1);
+        prs.report_check("o/app#30", "Cart tests", "passed", "12 passed", "t50").unwrap();
+        prs.reported_ago("o/app#30", 60_000);
+        agreed(&prs, "o/app#30", 0);
+        assert_eq!(m.tick(), ["o/app#30"]);
+        assert!(said.lock().unwrap().is_empty(), "nobody to tell: {said:?}");
+    }
+
+    #[test]
+    fn a_revert_that_cant_be_opened_goes_to_its_spaces_tower_and_then_to_the_user() {
+        const MIN: u64 = 60_000;
+        let (gh, _, m, said, d) = broken_dev("dev-no-revert", false);
+        let now = crate::history::now_ms();
+        for i in 1..=125 {
+            m.tick_at(now + i * MIN);
+        }
+        let all = said.lock().unwrap().clone();
+        assert_eq!(all.len(), 2, "{all:?}");
+        assert!(all[0].starts_with("tower: dev of o/app is broken") && all[0].contains("can't be reverted cleanly"), "{all:?}");
+        assert!(all[1].starts_with("user: dev of o/app has been broken for two hours, since PR #12"), "{all:?}");
+        assert_eq!(calls(&gh).matches("pr revert").count(), 1);
+        // The user says it doesn't matter: the merges go on, the card goes, and that check blames nobody until it passed again.
+        assert!(d.request("ok", "o/app", "", now).is_err(), "with why");
+        assert!(d.request("ok", "o/api", "a service was down", now).is_err(), "another repo");
+        d.request("ok", "app", "a service was down", now).unwrap();
+        assert_eq!(said.lock().unwrap().last().unwrap(), "settled: d2");
+        m.tick_at(now + 130 * MIN);
+        assert!(d.request("status", "", "", now).unwrap()[0]["works"] == true && said.lock().unwrap().len() == 3);
+    }
+
+    /// GitHub says nothing: a dev that worked still does, a broken one stays so.
+    #[test]
+    fn a_look_github_doesnt_answer_changes_nothing() {
+        const MIN: u64 = 60_000;
+        let (gh, prs, m, said, d) = broken_dev("dev-silent", true);
+        let other = another(&gh, &prs, 20, "t30", "c5");
+        std::fs::rename(gh.with_file_name("dev-runs.json"), gh.with_file_name("kept.json")).unwrap();
+        d.tick(crate::history::now_ms() + 2 * MIN);
+        assert!(said.lock().unwrap().is_empty());
+        std::fs::rename(gh.with_file_name("kept.json"), gh.with_file_name("dev-runs.json")).unwrap();
+        d.tick(crate::history::now_ms() + 4 * MIN);
+        std::fs::remove_file(gh.with_file_name("dev-runs.json")).unwrap();
+        d.tick(crate::history::now_ms() + 6 * MIN);
+        assert_eq!(d.holds(&prs.get(&other).unwrap()), "Deploy fails since #12");
+        assert!(m.tick().is_empty());
+    }
+
+    /// That it needs no repair is never the word of the session whose PR broke it.
+    #[test]
+    fn who_may_say_that_a_dev_is_fine() {
+        let may = |a: &str, w: Caller| super::super::may_say_dev(a, &w).is_ok();
+        assert!(may("status", Caller::Unknown) && may("ok", Caller::User) && may("ok", Caller::Brain("t50".into())) && may("ok", Caller::Note("t50".into())));
+        assert!(!may("ok", Caller::Session("t7".into())) && !may("ok", Caller::Unknown));
+        let r = dev_raise(&Pr { repo: "o/app".into(), number: 12, base: "dev".into(), ..Default::default() }, None, "t", "d", "tower");
+        assert!(r.options.iter().all(|o| o.label.contains("#12")) && r.options[2].text.contains("tower dev ok o/app"));
     }
 }

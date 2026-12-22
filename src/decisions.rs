@@ -112,7 +112,7 @@ pub fn auto_merge_card(was_on: bool) -> crate::failover::Card {
     crate::failover::Card {
         title: title.into(),
         detail: format!(
-            "{before} From now on it merges every PR into dev once its reviewer agrees and its CI passes. Still yours: a database migration, secrets, money, deleting data, a real infrastructure, deploy, auth or security change, a confirmed break for someone else's code, a PR you hold, one with a check that failed or could have run and didn't, and every merge into main or prod. You can change it any time in Settings, or with `tower automerge off`."
+            "{before} From now on it merges every PR into dev once its reviewer agrees and its CI passes. Still yours: a database migration, secrets, money, deleting data, a merge that by itself changes production or anything outside dev, a break nobody has adapted, a PR you hold, one with a check that failed or could have run and didn't, and every merge into main or prod. When one of its merges breaks dev, only the repair goes in until dev works. You can change it any time in Settings, or with `tower automerge off`."
         ),
         options: vec![
             ("Keep it on".into(), "the tower merges into dev".into(), "on".into(), true),

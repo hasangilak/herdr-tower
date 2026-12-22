@@ -1263,12 +1263,15 @@ pub enum Path {
 
 /// Whether the tower merges `pr` itself (`on`: `[prs] auto_merge`): every
 /// PR into dev whose reviewer agreed at its head and whose CI checks pass,
-/// but what stays the user's (`crate::into_dev`): a flag its reviewer
-/// confirmed or its plan declares (a migration, secrets, money, deleted
-/// data, infrastructure or a deploy, auth or security, a break for someone
-/// else's code), one its reviewer didn't rule on, a hold they set, a check
+/// but what stays the user's (`crate::into_dev`): a migration, secrets,
+/// money, deleted data; an auth change its reviewer didn't check itself; an
+/// infrastructure or deploy change that reaches outside dev; a break nobody
+/// has adapted; a flag its reviewer didn't rule on; a hold they set; a check
 /// that failed or could have run and didn't, conflicts, a draft, and a merge
 /// GitHub refused at this commit. Into main or prod: always the user's.
+/// PRs that adapt what it breaks go in first (`into_dev::group`), and
+/// nothing but a repair goes into a dev the tower's last merges broke
+/// (`crate::dev_health`).
 ///
 /// What makes it the user's is said before what it still waits for: a PR
 /// waited for is out of their queue, and one that ends up theirs anyway
@@ -1310,7 +1313,8 @@ pub fn auto_path(pr: &Pr, on: bool) -> Path {
                 match stand {
                     crate::into_dev::Stand::Users(r) => mine(format!("Needs review: {r}")),
                     crate::into_dev::Stand::Unruled(r) if agreed => mine(format!("Needs review: {r}; its reviewer didn't say whether it really does that")),
-                    crate::into_dev::Stand::Unruled(_) | crate::into_dev::Stand::Free(_) => {}
+                    crate::into_dev::Stand::With(with, _) if pr.behind.as_ref().is_none_or(|b| b.with != with) => wait(format!("a look at {}, which adapts what it breaks", with.join(" and "))),
+                    crate::into_dev::Stand::Unruled(_) | crate::into_dev::Stand::Free(_) | crate::into_dev::Stand::With(..) => {}
                 }
             }
             if i.breaks() && !s.flags.iter().any(|k| k == "breaking") {
@@ -1363,6 +1367,18 @@ pub fn auto_path(pr: &Pr, on: bool) -> Path {
         Some(v) if v.any_bad() => mine(format!("{}: {}", if unplanned { "its checks didn't all pass" } else { "planned checks missing" }, v.missing_line())),
         Some(v) if !v.missing().is_empty() => wait(format!("its planned checks ({})", v.missing().iter().map(|c| c.id.as_str()).collect::<Vec<_>>().join(", "))),
         Some(_) => {}
+    }
+    // The PRs it goes in with, and a dev that works.
+    if let Some(b) = &pr.behind {
+        if !b.yours.is_empty() {
+            mine(b.yours.clone());
+        }
+        if !b.waits.is_empty() {
+            wait(b.waits.clone());
+        }
+    }
+    if !pr.dev_broken.is_empty() {
+        wait(format!("{} to work again ({})", pr.base, pr.dev_broken));
     }
     if pr.draft {
         mine("it's a draft".into());

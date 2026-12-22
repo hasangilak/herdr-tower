@@ -2036,9 +2036,9 @@ mod tests {
         let reviewer = reviews.get(k).unwrap().reviewer;
         // Its task says so, with the command.
         let task = lock(&hands.started)[0].last().unwrap().clone();
-        assert!(task.contains("tower review flag o/app#12 auth real|clear") && task.contains("nobody looks at it after you"), "{task}");
+        assert!(task.contains("tower review flag o/app#12 auth clear|checked|real") && task.contains("nobody looks at it after you"), "{task}");
         let e = reviews.request("agree", k, None, "fine", Some(&reviewer)).unwrap_err().to_string();
-        assert!(e.contains("not agreed yet") && e.contains("tower review flag o/app#12 auth real|clear"), "{e}");
+        assert!(e.contains("not agreed yet") && e.contains("tower review flag o/app#12 auth clear|checked|real"), "{e}");
         assert_eq!(reviews.request("show", k, None, "", Some(&reviewer)).unwrap()["to_rule"][0]["kind"], "auth");
         // Only its reviewer rules on it.
         for by in [Some("t3"), Some("t40"), None, Some("")] {

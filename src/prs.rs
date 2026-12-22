@@ -240,6 +240,13 @@ pub struct Pr {
     /// Its reviewer's rulings on what a word or a path flagged (`crate::into_dev`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub rulings: Vec<crate::into_dev::Ruling>,
+    /// The PRs that go into dev with it, and what it waits for in them (`crate::into_dev::group`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub behind: Option<crate::into_dev::Behind>,
+    /// What the tower's last merges broke on the dev it merges into, while
+    /// that isn't repaired (`crate::dev_health`); empty: it works, or this is the repair.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub dev_broken: String,
     /// The user said to wait with its merge (`tower hold`, `tower pr hold`): theirs until they say go.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub held: Option<crate::into_dev::Held>,
@@ -1162,9 +1169,15 @@ pub fn gate(pr: &Pr) -> Gate {
     if let Some(s) = pr.score.as_ref().filter(|s| s.needs_review) {
         g.warnings.push(format!("{}.", s.line.trim_end_matches('.')));
         // What its reviewer cleared of that, and why.
-        for (kind, why) in crate::into_dev::cleared(pr) {
-            g.warnings.push(format!("Its reviewer cleared {kind}: {}.", why.trim_end_matches('.')));
+        for (said, why) in crate::into_dev::cleared(pr) {
+            g.warnings.push(format!("{}: {}.", capital(&said), why.trim_end_matches('.')));
         }
+    }
+    if let Some(b) = pr.behind.as_ref().filter(|b| pr.open() && !b.done.is_empty()) {
+        g.warnings.push(format!("{} {} in already, made for this one: dev has only half of the change until it is in too.", b.done.join(" and "), if b.done.len() == 1 { "is" } else { "are" }));
+    }
+    if pr.open() && !pr.dev_broken.is_empty() {
+        g.warnings.push(format!("{} is broken since the tower's last merges: {}.", capital(&pr.base), pr.dev_broken));
     }
     // What it breaks for others, and who uses it.
     if let Some(i) = pr.impact.as_ref().filter(|i| i.breaks()) {
@@ -1544,7 +1557,21 @@ impl Prs {
     /// tests, or that its reviewer found none (`tower impact`; who may say
     /// so: `daemon::may_report`). The PR as it is now.
     pub fn report_impact(&self, k: &str, verdict: &str, text: &str, by: &str) -> Result<Pr> {
-        self.try_change(k, |pr| impact_onto(pr, verdict, text, by).map(|_| true))
+        self.try_change(k, |pr| impact_onto(pr, verdict, text, &[], by).map(|_| true))
+    }
+
+    /// Nothing that uses it breaks once the PRs `with` are in, its reviewer
+    /// says (`tower impact <pr> adapted --by <pr>`): the tower merges those first.
+    pub fn report_adapted(&self, k: &str, text: &str, with: &[String], by: &str) -> Result<Pr> {
+        self.try_change(k, |pr| impact_onto(pr, "adapted", text, with, by).map(|_| true))
+    }
+
+    /// The PRs it goes in with, and whether its dev works, as of this look.
+    pub fn set_behind(&self, k: &str, behind: Option<crate::into_dev::Behind>, dev_broken: &str) {
+        self.change(k, |pr| {
+            let was = set(&mut pr.behind, behind);
+            set(&mut pr.dev_broken, dev_broken.to_string()) | was
+        });
     }
 
     /// Its session reported its checks that long ago.
@@ -2244,12 +2271,15 @@ impl Prs {
 }
 
 /// A report on what `pr` breaks (`Prs::report_impact`) onto it, and onto its score.
-fn impact_onto(pr: &mut Pr, verdict: &str, text: &str, by: &str) -> Result<()> {
+fn impact_onto(pr: &mut Pr, verdict: &str, text: &str, with: &[String], by: &str) -> Result<()> {
     let head = pr.head_sha.clone();
     let impact = pr.impact.get_or_insert_with(Default::default);
     // What the search said before it: the words of its breaking reason in a score from before that was marked.
     let said = impact.score().reasons.into_iter().next();
     impact.report(verdict, text, by, &head, crate::history::now_ms())?;
+    if let Some(r) = impact.reports.last_mut() {
+        r.with = with.to_vec();
+    }
     // A clean check at its head clears what the search by name found, in its score too.
     if verdict_is_clean(verdict) && impact.cleared().is_some() {
         pr.score = pr.score.as_ref().map(|s| crate::prscore::without_impact(s, said.as_deref()));
@@ -2314,6 +2344,7 @@ fn keep_own(pr: &mut Pr, old: &Pr) {
     pr.asked_body = old.asked_body;
     (pr.asked_validation, pr.validation_wait_ms, pr.validation_told_ms) = (old.asked_validation, old.validation_wait_ms, old.validation_told_ms);
     pr.rulings = old.rulings.clone();
+    (pr.behind, pr.dev_broken) = (old.behind.clone(), old.dev_broken.clone());
     pr.held = old.held.clone();
     pr.follow = old.follow.clone();
     pr.fix = old.fix.clone();
@@ -2564,7 +2595,9 @@ echo "$*" >> "$D/calls.log"
 case "$1 $2" in
   "pr view") f="$D/pr-$3.json"; [ -f "$f" ] && cat "$f" || { echo "no pull requests found" >&2; exit 1; } ;;
   "repo view") cat "$D/repo.json" 2>/dev/null || echo '{"viewerDefaultMergeMethod":"SQUASH","defaultBranchRef":{"name":"main"}}' ;;
-  "api graphql") cat "$D/branches.json" 2>/dev/null || exit 1 ;;
+  "api graphql") case "$*" in *history*) f=dev-commits.json ;; *) f=branches.json ;; esac; cat "$D/$f" 2>/dev/null || exit 1 ;;
+  "api repos/"*/actions/runs*) cat "$D/dev-runs.json" 2>/dev/null || exit 1 ;;
+  "pr revert") [ -f "$D/revert-$3" ] || { echo "it can't be reverted cleanly" >&2; exit 1; }; echo "https://github.com/o/app/pull/$(cat "$D/revert-$3")" ;;
   "pr diff") [ -f "$D/diff-$3.fails" ] && { cat "$D/diff-$3.fails" >&2; exit 1; }; f="$D/diff-$3.patch"; [ -f "$f" ] && cat "$f"; true ;;
   "pr merge") sed -i '' 's/"state":"OPEN"/"state":"MERGED"/' "$D/pr-$3.json" ;;
   "pr list") f="$D/list.json"; [ -f "$f" ] && cat "$f" || echo '[]' ;;
