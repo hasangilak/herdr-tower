@@ -29,6 +29,10 @@ use crate::reviews::{self, Book, Review};
 /// A reviewer that hasn't opened this long after its review began never will.
 const OPEN_MS: u64 = 5 * 60_000;
 
+/// A reviewer idle this long with its review open stopped without a word.
+/// (Of 58 reviews in December, each said something within 15 minutes of its start.)
+const SILENT_MS: u64 = 30 * 60_000;
+
 /// A space as the reviews need it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SpaceNow {
@@ -48,6 +52,9 @@ pub trait Hands: Send + Sync {
     /// Whether that terminal is live (and, with `created_ms`, still the
     /// same one). None: Herdr couldn't say.
     fn alive(&self, address: &str, created_ms: Option<u64>) -> Option<bool>;
+    /// The reviewer at `address` sits at its prompt: its turn is over, it
+    /// asks nobody anything, and no message is on its way to it, or from it to `owner`.
+    fn idle(&self, address: &str, owner: &str) -> bool;
     /// The live terminals' names here (None: Herdr couldn't be asked).
     fn names(&self) -> Option<Vec<(String, String)>>;
     fn space(&self, space: &str) -> SpaceNow;
@@ -104,6 +111,10 @@ pub struct Reviews {
     /// (`carry_over`) before it ends.
     owner_gone: Arc<Mutex<std::collections::HashMap<String, u64>>>,
     owner_grace_ms: u64,
+    /// The reviewers that sit idle with their review open, by review: the
+    /// address, and for how long (counted by the looks: not while the tower
+    /// or the Mac was off).
+    idle: Arc<Mutex<std::collections::HashMap<String, (String, super::Waited)>>>,
     /// The heavy parts (opening, ending) run on threads of their own; tests run them in place.
     background: bool,
 }
@@ -184,6 +195,7 @@ impl Reviews {
             told: Arc::default(),
             owner_gone: Arc::default(),
             owner_grace_ms: crate::reopen::GRACE_MS,
+            idle: Arc::default(),
             background: false,
         }
     }
@@ -438,8 +450,17 @@ impl Reviews {
         if let Err(e) = res {
             let why = format!("its reviewer didn't open: {e:#}");
             eprintln!("[reviews] {key}: {why}");
-            self.end_review(key, &why);
+            if self.end_review(key, &why).is_some() {
+                self.to_the_user(key);
+            }
         }
+    }
+
+    /// Its review is over without agreement and nobody goes on with it: the
+    /// PR, if still open, is the user's now, with why. Its session's turn
+    /// may never be seen to end, and with neither it would show nowhere.
+    fn to_the_user(&self, key: &str) {
+        self.prs.wait_for_user(key);
     }
 
     fn try_open(&self, key: &str) -> Result<()> {
@@ -623,8 +644,12 @@ impl Reviews {
     }
 
     /// Every review not over, looked at: its PR closed, its space closed or
-    /// its review off, its reviewer gone (or never opened). The keys ended.
+    /// its review off, its reviewer gone (or never opened, or silent). The keys ended.
     pub fn sweep(&self) -> Vec<String> {
+        self.sweep_at(crate::history::now_ms())
+    }
+
+    fn sweep_at(&self, now: u64) -> Vec<String> {
         // Agreed ones whose PR was pushed to since (a push the tower didn't hear while it was down).
         let agreed: Vec<String> = lock(&self.book).reviews.iter().filter(|r| r.status == reviews::Status::Agreed).map(|r| r.key.clone()).collect();
         for key in agreed {
@@ -649,8 +674,8 @@ impl Reviews {
             let me = self.clone();
             self.run(move || me.open_reviewer(&r.key));
         }
-        let now = crate::history::now_ms();
         let active: Vec<Review> = lock(&self.book).active().cloned().collect();
+        lock(&self.idle).retain(|k, _| active.iter().any(|r| r.key == *k));
         let opening = lock(&self.opening).clone();
         let mut ended = vec![];
         for r in active {
@@ -673,16 +698,63 @@ impl Reviews {
                 _ if r.reviewer.is_empty() => self.unopened(&r, now),
                 _ => match self.hands.alive(&r.reviewer, r.reviewer_created_ms) {
                     Some(false) => Some("its reviewer session ended".to_string()),
+                    Some(true) if self.silent(&r, now) => match self.replace(&r, now) {
+                        true => None,
+                        false => Some("its reviewer stopped without a word, and so did the one before it".to_string()),
+                    },
                     _ => None,
                 },
             };
             if let Some(why) = why
                 && self.end_review(&r.key, &why).is_some()
             {
+                if sp.review && !sp.closed {
+                    self.to_the_user(&r.key);
+                }
                 ended.push(r.key.clone());
             }
         }
         ended
+    }
+
+    /// Its reviewer has been idle for `SILENT_MS` with its review open (while
+    /// the PR's session fixes what it found, it rightly waits).
+    fn silent(&self, r: &Review, now: u64) -> bool {
+        let mut idle = lock(&self.idle);
+        if r.status != reviews::Status::Reviewing || !self.hands.idle(&r.reviewer, &r.owner) {
+            idle.remove(&r.key);
+            return false;
+        }
+        let e = idle.entry(r.key.clone()).or_insert_with(|| (r.reviewer.clone(), super::Waited::from(now)));
+        if e.0 != r.reviewer {
+            *e = (r.reviewer.clone(), super::Waited::from(now));
+        }
+        e.1.look(now) >= SILENT_MS
+    }
+
+    /// Another reviewer in the place of the silent one, once a review. False: it had one already.
+    fn replace(&self, r: &Review, now: u64) -> bool {
+        let line = format!("{} ({}) stopped without a word: another reviewer takes over", r.reviewer_name, r.reviewer);
+        let taken = {
+            let mut b = lock(&self.book);
+            let out = b.replace(&r.key, &r.reviewer, &line, now);
+            if out.is_some() {
+                lock(&self.opening).insert(r.key.clone());
+                self.save(&b);
+            }
+            out
+        };
+        let Some((was, r)) = taken else {
+            // It said something this very moment: looked at again next time.
+            return self.get(&r.key).is_none_or(|x| x.status != reviews::Status::Reviewing || x.reviewer != r.reviewer);
+        };
+        lock(&self.idle).remove(&r.key);
+        eprintln!("[reviews] {}: {line}", r.key);
+        self.hands.record(&r, &format!("{line} ({})", r.short()));
+        self.publish(&r.key);
+        let me = self.clone();
+        self.run(move || me.review_again(&was, &r.key));
+        true
     }
 
     /// The conversation of the PR session at `from` goes on at `to` (made at
@@ -885,7 +957,7 @@ impl Reviews {
         if crate::prscore::is_dev(&pr.base) && pr.score.as_ref().is_some_and(|s| s.sha != pr.head_sha) {
             // (Tests never search the user's checkouts.)
             let roots = if cfg!(test) { vec![] } else { crate::impact::roots() };
-            super::automerge::read_again(&self.prs, &pr, &roots);
+            let _ = super::automerge::read_again(&self.prs, &pr, &roots);
             pr = self.prs.get(&pr.key()).unwrap_or(pr);
         }
         let due = crate::into_dev::rule_lines(&pr, "tower");
@@ -959,6 +1031,12 @@ impl Hands for Real {
             crate::hc::Lookup::Gone => Some(false),
             crate::hc::Lookup::Unreachable(_) => None,
         }
+    }
+
+    fn idle(&self, address: &str, owner: &str) -> bool {
+        let Some(t) = crate::hc::get(address) else { return false };
+        let stopped = matches!(crate::hc::status_live(&t), crate::hc::SessionStatus::Idle | crate::hc::SessionStatus::Done | crate::hc::SessionStatus::Error);
+        stopped && !self.sendq.items().iter().any(|i| i.parked.is_none() && (i.session == address || i.session == owner && i.from.as_ref().is_some_and(|f| f.address == address)))
     }
 
     fn names(&self) -> Option<Vec<(String, String)>> {
@@ -1096,6 +1174,10 @@ mod tests {
         during_install: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         /// Where a PR's repo is looked for when its session works in another.
         roots: Mutex<Vec<PathBuf>>,
+        /// The reviewers that sit at their prompt.
+        idle: Mutex<HashSet<String>>,
+        /// The address the next reviewer opens at (none: t9).
+        next: Mutex<Option<String>>,
     }
 
     impl Hands for Fake {
@@ -1115,6 +1197,9 @@ mod tests {
         fn alive(&self, address: &str, _: Option<u64>) -> Option<bool> {
             Some(!lock(&self.gone).contains(address))
         }
+        fn idle(&self, address: &str, _: &str) -> bool {
+            lock(&self.idle).contains(address)
+        }
         fn names(&self) -> Option<Vec<(String, String)>> {
             Some(vec![("t3".into(), "fix-login-shop".into())])
         }
@@ -1123,7 +1208,8 @@ mod tests {
         }
         fn start(&self, args: &[String]) -> Result<Value> {
             lock(&self.started).push(args.to_vec());
-            Ok(json!({ "address": "t9", "created_ms": 900 }))
+            let at = lock(&self.next).clone().unwrap_or_else(|| "t9".into());
+            Ok(json!({ "address": at, "created_ms": 900 }))
         }
         fn label(&self, address: &str, labels: &[String]) {
             lock(&self.calls).push(format!("label {address} {}", labels.join(" ")));
@@ -1303,6 +1389,111 @@ mod tests {
         let v = reviews.request("agree", "#12", None, "fine", Some(&addr)).unwrap();
         assert_eq!(v["review"]["status"], "agreed");
         assert!(prs.get("o/app#12").unwrap().review.unwrap().agreed_at(&d));
+    }
+
+    /// 22 Dec, the review of #56: a reviewer that stopped without a word,
+    /// its session still open, kept its PR from the user for good. Half an
+    /// hour idle and another takes over, once; then the PR is the user's, with why.
+    #[test]
+    fn a_silent_reviewer_is_replaced_once_and_then_the_pr_is_the_users() {
+        const MIN: u64 = 60_000;
+        let (reviews, hands, prs, base) = setup("silent");
+        let r2 = reviews.clone();
+        prs.on_change(Box::new(move |op, pr| r2.pr_changed(op, pr)));
+        // Its session is kept at work: its turn on the PR is never seen to end.
+        prs.found(&[("o/app".into(), 12)], "t3", "shop", Some("fix-login"), false);
+        let k = "o/app#12";
+        let ended = |c: &str| lock(&hands.calls).iter().filter(|x| *x == c).count();
+        let mut at = crate::history::now_ms();
+        let mut looks = |minutes: u64| {
+            let mut out = vec![];
+            for _ in 0..minutes / 2 {
+                at += 2 * MIN;
+                out.extend(reviews.sweep_at(at));
+            }
+            out
+        };
+        // At work for hours: nobody hurries it.
+        assert!(looks(180).is_empty());
+        // Idle, but at work again before the half hour is over: from the start.
+        lock(&hands.idle).insert("t9".into());
+        looks(28);
+        lock(&hands.idle).clear();
+        looks(2);
+        lock(&hands.idle).insert("t9".into());
+        looks(28);
+        // While the PR's session fixes what it found, it rightly waits.
+        reviews.request("report", k, Some(1), "The redirect loops", Some("t9")).unwrap();
+        looks(120);
+        reviews.request("fixed", k, None, "no loop any more", Some("t3")).unwrap();
+        looks(28);
+        assert_eq!((lock(&hands.started).len(), ended("end t9")), (1, 0));
+        // Half an hour of nothing: it ends, and another opens in its place, told where it stood.
+        *lock(&hands.next) = Some("t10".into());
+        assert!(looks(6).is_empty(), "the review goes on");
+        let r = reviews.get(k).unwrap();
+        assert_eq!((r.status.word(), r.reviewer.as_str(), r.rounds, r.replaced), ("reviewing", "t10", 1, true));
+        assert_eq!((lock(&hands.started).len(), ended("end t9")), (2, 1));
+        assert!(base.join(".tower-worktrees/fix-login/review-shop-12").exists(), "its own checkout");
+        let task = lock(&hands.started)[1].last().unwrap().clone();
+        assert!(task.contains("its first reviewer stopped without a word. It had reported: \"The redirect loops\"; the owner since: \"no loop any more\"."), "{task}");
+        assert!(!prs.get(k).unwrap().waiting, "nobody's to merge yet");
+        // The one that was replaced has no say any more.
+        assert!(reviews.request("agree", k, None, "fine", Some("t9")).is_err());
+        // The second one stops as well: over, and the user's, though the session's turn never ended.
+        lock(&hands.idle).insert("t10".into());
+        assert_eq!(looks(34), [k]);
+        assert_eq!((lock(&hands.started).len(), ended("end t10")), (2, 1), "no third one");
+        let pr = prs.get(k).unwrap();
+        let why = "its reviewer stopped without a word, and so did the one before it";
+        assert!(pr.waiting && pr.ready_for_user());
+        assert!(crate::prs::gate(&pr).warnings.contains(&format!("Its review ended without agreement: {why}.")), "{:?}", crate::prs::gate(&pr).warnings);
+        let dev = Pr { base: "dev".into(), score: Some(Default::default()), impact: Some(Default::default()), ..pr.clone() };
+        assert_eq!(crate::prscore::auto_path(&dev, true), crate::prscore::Path::Yours(format!("its review ended without agreement: {why}")));
+        let mut b = crate::decisions::Book::default();
+        assert_eq!(b.sync_merges(&crate::prscore::for_the_user(&prs.list(), true), 1).fresh.len(), 1, "a merge card");
+    }
+
+    /// A review that ends because somebody is gone (its reviewer, or the PR's
+    /// own session) leaves the PR to the user, also when no turn's end was
+    /// ever seen on it. One the user ended themselves (its space closed, its
+    /// review off) brings no card.
+    #[test]
+    fn a_pr_whose_review_nobody_goes_on_with_is_the_users() {
+        for (gone, why) in [("t9", "its reviewer session ended"), ("t3", "the PR's own session ended"), ("", "review was turned off for fix-login")] {
+            let (mut reviews, hands, prs, _) = setup(&format!("nobody-{gone}"));
+            reviews.owner_grace_ms = 0;
+            prs.found(&[("o/app".into(), 12)], "t3", "shop", Some("fix-login"), false);
+            let pr = prs.get("o/app#12").unwrap();
+            reviews.pr_changed("open", &pr);
+            assert!(!prs.get("o/app#12").unwrap().waiting);
+            match gone {
+                "" => lock(&hands.off).insert("fix-login".into()),
+                a => lock(&hands.gone).insert(a.into()),
+            };
+            assert_eq!(reviews.sweep(), ["o/app#12"], "{why}");
+            let pr = prs.get("o/app#12").unwrap();
+            assert_eq!((pr.review.as_ref().unwrap().why.as_str(), pr.waiting), (why, !gone.is_empty()));
+            let mut b = crate::decisions::Book::default();
+            assert_eq!(b.sync_merges(&crate::prscore::for_the_user(&prs.list(), true), 1).fresh.len(), usize::from(!gone.is_empty()), "{why}");
+        }
+    }
+
+    /// One replaced for one commit has its reviewer replaced again for the next.
+    #[test]
+    fn a_review_begun_again_may_have_its_reviewer_replaced_again() {
+        let mut b = Book::default();
+        let pr = Pr { repo: "o/app".into(), number: 12, state: "open".into(), head_sha: "aaaaaaa1".into(), session: "t3".into(), ..Default::default() };
+        b.begin(&pr, None, None, 1);
+        b.started("o/app#12", "t9", None, 2);
+        assert!(b.replace("o/app#12", "t8", "x", 3).is_none(), "not the one on it");
+        assert!(b.replace("o/app#12", "t9", "x", 3).is_some());
+        b.started("o/app#12", "t10", None, 4);
+        assert!(b.replace("o/app#12", "t10", "x", 5).is_none(), "once");
+        b.agree("o/app#12", "fine", "t10", "aaaaaaa1", 6).unwrap();
+        b.reopen(&Pr { head_sha: "bbbbbbb2".into(), ..pr }, 7).unwrap();
+        b.started("o/app#12", "t11", None, 8);
+        assert!(b.replace("o/app#12", "t11", "x", 9).is_some());
     }
 
     #[test]

@@ -26,8 +26,8 @@
 //! name under `internal/` used from another repo (Go lets only its own
 //! module import it), and a local variable (Go's `x := …`), which isn't a
 //! field at all. And a clean check made at the PR's head (`tower impact
-//! <pr> clean "…"`) clears what the search by name found; a break someone
-//! reported stands.
+//! <pr> clean "…"`, its reviewer's alone to say) clears what the search by
+//! name found; a break someone reported stands.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};

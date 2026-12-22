@@ -401,10 +401,10 @@ enum Cmd {
         json: bool,
     },
     /// Who outside depends on what a PR changes (callers in other repos, readers of an API field,
-    /// …), as the tower found it: `tower impact <pr>`. The reviewer or the PR's session reports
-    /// what compiling, type-checking or running the dependents' tests showed: `tower impact <pr>
-    /// breaks "<what breaks, and who uses it: repo, file, function>"` or `tower impact <pr> clean
-    /// "<what you compiled or ran>"`. A break makes it a breaking change, for the user to review;
+    /// …), as the tower found it: `tower impact <pr>`. Compiling, type-checking or running the
+    /// dependents' tests shows more: anyone reports a break with `tower impact <pr> breaks "<what
+    /// breaks, and who uses it: repo, file, function>"`, and only the PR's reviewer that there is
+    /// none, with `tower impact <pr> clean "<what you compiled or ran>"`. A break makes it a breaking change, for the user to review;
     /// a clean check made at the PR's head clears what the search by name found (a break
     /// reported stands), and the answer says why one can't.
     /// A bug found off its space's goal, spun out to a space of its own (a space's tower runs
@@ -541,6 +541,7 @@ enum Cmd {
     /// Report one of the planned checks of your PR (its plan lists them: what it shows, how, the
     /// evidence): `tower validate <pr> <check> passed|failed|not-run --evidence "<test output, a
     /// screenshot's path, a log, or why it wasn't run>"`. `tower validate <pr>` shows its checks.
+    /// Only the PR's own session or its reviewer reports one.
     /// A check only dev can show, once the PR is merged and deployed there: `after-merge`, with why;
     /// it doesn't hold the merge, and the tower asks for it once dev has the PR. Any other that
     /// didn't pass leaves the merge to the user.

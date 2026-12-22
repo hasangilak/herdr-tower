@@ -539,8 +539,9 @@ and half an hour at most; with none, the merge's record says so.
 **Every PR says how it is validated.** The plan gives each PR its checks
 (what each shows, the exact test, command or live step, the evidence it
 produces) and the edge cases each check covers, shown beside its score. The
-PR's session reports each check with its evidence (`tower validate`); what
-it doesn't report counts as not run. A PR with a check that failed or
+PR's session, or its reviewer, reports each check with its evidence (`tower
+validate`; from any other session it is refused); what it doesn't report
+counts as not run. A PR with a check that failed or
 wasn't run is never merged by the tower, and its merge card says which are
 missing. A check that only dev can show, once the PR is merged and deployed
 there, is `after-merge`: it doesn't hold the merge, and once dev has the PR
@@ -551,7 +552,7 @@ it, when that prediction's words name it (`web #11`) and its title fits; a
 prediction another PR has is never given to a second one. A PR that took
 the wrong prediction says which it is: `tower validate <pr> --predicted
 p3:2` (one another PR has is refused; `tower plan remap <plan> <n> <pr>`
-moves it).
+moves it: a tower's or yours, not a session's).
 
 **Every PR is checked for what it breaks.** The tower reads each PR's diff,
 finds what it removes, renames or changes that others use (functions,
@@ -559,7 +560,8 @@ API routes and fields, DB columns, events, config keys, shared types) and
 searches every repo under ~/Work for who uses them. Anything it would break
 makes it "Needs review: a breaking change", with a warning that names what
 breaks and who uses it (repo, file, function); the reviewer checks the
-dependents' builds and tests too. Nothing depends on it: it says so.
+dependents' builds and tests too, and only the reviewer can say that nothing
+breaks after all. Nothing depends on it: it says so.
 
 **Every space has a release track.** Per repo, each of its PRs open,
 merged into dev, on dev (deployed) or on prod, with when, and each release

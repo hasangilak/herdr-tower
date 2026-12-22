@@ -176,7 +176,7 @@ pub enum Request {
     /// `pr` (its key, its link, or `#12`: the caller's own), `check` (its id;
     /// empty: show the PR's checks), `status` (`passed`, `failed`,
     /// `not-run`), `evidence`. A PR the tower doesn't know yet is looked up
-    /// first, as the caller's.
+    /// first. `from`: who reports it (the PR's session or its reviewer).
     Validate {
         pr: String,
         #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -191,6 +191,7 @@ pub enum Request {
     /// Who depends on a PR's changes (`tower impact`): `pr` (its key, its
     /// link, or `#12`), `verdict` (`breaks` or `clean`; empty: show it),
     /// `text` (what breaks and who uses it, or what was compiled or run).
+    /// `clean` is the PR's reviewer's alone.
     Impact {
         pr: String,
         #[serde(default, skip_serializing_if = "String::is_empty")]

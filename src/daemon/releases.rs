@@ -94,6 +94,7 @@ fn gh_text(bin: &Path, args: &[&str]) -> Option<String> {
     if !out.status.success() {
         return None;
     }
+    crate::prs::answered(bin);
     String::from_utf8(out.stdout).ok()
 }
 

@@ -168,6 +168,9 @@ pub struct Review {
     /// meanwhile, never ended for not having opened.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub waits: String,
+    /// Its reviewer stopped without a word and another took over: once, then it is the user's.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub replaced: bool,
     pub steps: Vec<Step>,
 }
 
@@ -183,12 +186,19 @@ impl Review {
             line: String::new(),
             sha: if self.status == Status::Agreed { self.agreed_on().to_string() } else { String::new() },
             base: self.base.clone(),
+            why: if self.status == Status::Ended { self.line.clone() } else { String::new() },
         };
         b.line = match self.waiting() {
             true => format!("Review waits to open: {}", self.waits),
             false => chip_line(&b),
         };
         b
+    }
+
+    /// No reviewer is on it: the next one opens in its place.
+    fn nobody(&mut self) {
+        (self.reviewer, self.reviewer_name, self.reviewer_created_ms) = (String::new(), String::new(), None);
+        (self.folder, self.checkout_of) = (String::new(), String::new());
     }
 
     /// Its reviewer waits for room to open (`waits`).
@@ -258,6 +268,9 @@ pub struct Brief {
     /// The branch it was reviewed for ("": not known).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub base: String,
+    /// Why it ended without agreement ("": it didn't).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub why: String,
 }
 
 impl Brief {
@@ -320,7 +333,8 @@ pub fn merge_warning(b: &Brief) -> Option<String> {
         Status::Reviewing => format!("The review isn't agreed: the reviewer checks the fixes (after round {}).", b.rounds),
         Status::Changes => format!("The review isn't agreed: {} critical issue{} open, round {}.", b.critical, if b.critical == 1 { "" } else { "s" }, b.rounds),
         Status::Stuck => format!("The review isn't agreed: the reviewer and the owner disagree after {} rounds.", b.rounds),
-        Status::Ended => "Its review ended without agreement.".to_string(),
+        Status::Ended if b.why.is_empty() => "Its review ended without agreement.".to_string(),
+        Status::Ended => format!("Its review ended without agreement: {}.", b.why.trim_end_matches('.')),
     };
     Some(s)
 }
@@ -444,9 +458,15 @@ pub fn instructions(r: &Review, goal: &str, done_when: &str, checkout: Option<&D
             now = if r.head_sha.is_empty() { "HEAD" } else { &r.head_sha },
         )
     };
+    let took_over = if r.replaced {
+        let found = r.steps.iter().rev().find(|s| s.what == "report").map(|s| format!(" It had reported: \"{}\"{}.", s.text, if r.fixed.is_empty() { String::new() } else { format!("; the owner since: \"{}\"", r.fixed) })).unwrap_or_default();
+        format!("You take over: its first reviewer stopped without a word.{found} Whatever you find, end with a report or an agreement (below): the PR waits for it.\n\n")
+    } else {
+        String::new()
+    };
     format!(
         "[tower] You are the reviewer of PR #{n} in {repo}{title}{branches}: {url}. The session that opened it is its owner: {owner} ({addr}), in the space \"{space}\".{goal}\n\n\
-{again}{place}\n\n\
+{took_over}{again}{place}\n\n\
 Review it for CRITICAL issues only:\n\
 - wrong behaviour against the ticket or the space's goal;\n\
 - a crash;\n\
@@ -929,12 +949,27 @@ impl Book {
         r.fixed = String::new();
         r.decision = None;
         r.ended_ms = None;
-        (r.reviewer, r.reviewer_name, r.reviewer_created_ms) = (String::new(), String::new(), None);
-        (r.folder, r.checkout_of) = (String::new(), String::new());
+        r.replaced = false;
+        r.nobody();
         if !pr.title.is_empty() {
             r.title = pr.title.clone();
         }
         r.step("reopened", "", None, &line, now);
+        Some((was, r.clone()))
+    }
+
+    /// The reviewer at `reviewer` stopped without a word: another takes its
+    /// place, once. What it was, and what it is now; None when it had one
+    /// replaced already, or that reviewer isn't on it any more.
+    pub fn replace(&mut self, key: &str, reviewer: &str, line: &str, now: u64) -> Option<(Review, Review)> {
+        let r = self.get_mut(key)?;
+        if r.replaced || r.status != Status::Reviewing || r.reviewer != reviewer {
+            return None;
+        }
+        let was = r.clone();
+        r.replaced = true;
+        r.nobody();
+        r.step("replaced", "tower", None, line, now);
         Some((was, r.clone()))
     }
 

@@ -687,15 +687,88 @@ impl Daemon {
 /// A PR its session made was merged (`by`: mac, phone:<device>, github):
 /// the session is queued that it was, so it can carry on, and the brain is
 /// told (as a report on work it handed out: through the focus).
+/// A stretch of time as the daemon's looks saw it: each look adds what
+/// passed since the one before, two minutes at most: hours the Mac slept
+/// or the tower was off count for nothing.
+struct Waited {
+    ms: u64,
+    last_ms: u64,
+}
+
+impl Waited {
+    fn from(now: u64) -> Waited {
+        Waited { ms: 0, last_ms: now }
+    }
+
+    /// Still so at `now`: how long by now.
+    fn look(&mut self, now: u64) -> u64 {
+        self.ms += now.saturating_sub(self.last_ms).min(2 * 60_000);
+        self.last_ms = now;
+        self.ms
+    }
+
+    /// The time since the last look doesn't count.
+    fn skip(&mut self, now: u64) {
+        self.last_ms = now;
+    }
+}
+
+/// What a session says of a PR that the tower may merge it on.
+#[derive(Clone, Copy, PartialEq)]
+enum Says {
+    /// How one of its checks went (`tower validate`).
+    Check,
+    /// That it breaks nobody (`tower impact … clean`).
+    Clean,
+}
+
+/// Who ran a command: `caller`, or a test's.
+type Who<'a> = dyn Fn(Option<&str>) -> crate::peers::Caller + 'a;
+
+/// Whether `from` may say it of `pr`. How a check went is its own session's
+/// or its reviewer's to report; that it breaks nobody is its reviewer's
+/// alone (its session would clear its own work). The user's own shell
+/// counts too, as for a flag. Once it is merged nothing is merged on it: a
+/// tower settles what is left on dev, and once its space's tower has it
+/// (`handed`), whichever session that tower gives it to reports what it ran
+/// there: any the tower can name. Anyone may report a break.
+fn may_report(pr: &crate::prs::Pr, says: Says, from: Option<&str>, who: &Who) -> Result<(), String> {
+    use crate::peers::Caller;
+    let from = from.map(str::trim).filter(|f| !f.is_empty());
+    let reviewer = pr.review.as_ref().map(|r| r.reviewer.as_str()).unwrap_or("");
+    let own = |a: &str| !a.is_empty() && (a == reviewer || says == Says::Check && a == pr.session);
+    if from.is_some_and(own) {
+        return Ok(());
+    }
+    let merged = says == Says::Check && pr.state == "merged";
+    let handed = pr.follow.as_ref().is_some_and(|f| f.state == "handed");
+    let you = match who(from) {
+        Caller::User => return Ok(()),
+        Caller::Session(a) if own(&a) || merged && handed => return Ok(()),
+        Caller::Brain(_) | Caller::Note(_) if merged => return Ok(()),
+        Caller::Session(a) if a == pr.session => format!("you are {a}, the session of the PR itself"),
+        Caller::Session(a) | Caller::Brain(a) | Caller::Note(a) => format!("you are {a}"),
+        Caller::Unknown => "the tower can't tell who is calling: run it in that session's own terminal".into(),
+    };
+    let k = pr.key();
+    let its = if reviewer.is_empty() { "its reviewer (none is on it)".to_string() } else { format!("its reviewer ({reviewer})") };
+    Err(match says {
+        Says::Check => format!("not kept: only the session of {k} ({}) or {its} says how its checks went; {you}. If you opened it, say so first: tower pr track {k}.", pr.session),
+        Says::Clean => format!("not kept: only {its} says that {k} breaks nobody; {you}. Tell the reviewer what you ran. A break you found is yours to report: tower impact {k} breaks \"<what breaks, and who uses it>\"."),
+    })
+}
+
 /// `tower validate`: a planned check of a PR, reported by its session (or
 /// the PR's checks, with no check named). The PR is its key, its link, or
 /// `#12` (the caller's own); one the tower doesn't know yet is looked up on
 /// GitHub now as the caller's, as its turn's end would.
-fn validate(prs: &crate::prs::Prs, pr: &str, check: &str, status: &str, evidence: &str, from: Option<&str>) -> anyhow::Result<serde_json::Value> {
+fn validate(prs: &crate::prs::Prs, pr: &str, check: &str, status: &str, evidence: &str, from: Option<&str>, who: &Who) -> anyhow::Result<serde_json::Value> {
     let key = pr_key(prs, pr, from)?;
     let pr = if check.trim().is_empty() {
         prs.get(&key).ok_or_else(|| anyhow::anyhow!("no PR {key}"))?
     } else {
+        let p = prs.get(&key).ok_or_else(|| anyhow::anyhow!("no PR {key}"))?;
+        may_report(&p, Says::Check, from, who).map_err(anyhow::Error::msg)?;
         let p = prs.report_check(&key, check, status, evidence, from.unwrap_or(""))?;
         eprintln!("[prs] {key}: check {check} {status} (by {})", from.unwrap_or("?"));
         // A session reports after it pushed: GitHub is asked for its head now, not at the next poll,
@@ -729,8 +802,15 @@ fn unmatched_of(prs: &[crate::prs::Pr], space: &str) -> Vec<crate::plans::Unmatc
 /// `tower plan remap <id> <n> <pr>`: the plan's predicted PR `n` is that
 /// real PR, which takes its planned checks (results it had for them stay);
 /// the PR it was matched to before loses them: no plan predicted that one.
-fn remap_plan_pr(plans: &plans::Plans, prs: &crate::prs::Prs, id: &str, body: Option<&serde_json::Value>) -> anyhow::Result<serde_json::Value> {
+///
+/// It changes which checks the PR is merged on: from a session, only for
+/// its own PR (or one it reviews), and only with `--predicted`.
+fn remap_plan_pr(plans: &plans::Plans, prs: &crate::prs::Prs, id: &str, body: Option<&serde_json::Value>, who: &Who) -> anyhow::Result<serde_json::Value> {
     let b = body.cloned().unwrap_or_default();
+    let predicted = b["free_only"].as_bool().unwrap_or(false);
+    if !predicted && matches!(who(b["caller"].as_str()), crate::peers::Caller::Session(_) | crate::peers::Caller::Unknown) {
+        anyhow::bail!("tower plan remap is a tower's or the user's. The PR's own session says which one it is: tower validate <pr> --predicted <plan>:<n>");
+    }
     let n = b["n"].as_u64().ok_or_else(|| anyhow::anyhow!("tower plan remap <id> <n> <pr>"))? as u32;
     // `none`: the prediction is no PR's; the one that took it loses its planned checks.
     if b["pr"].as_str().is_some_and(|w| w.trim().eq_ignore_ascii_case("none")) {
@@ -745,9 +825,12 @@ fn remap_plan_pr(plans: &plans::Plans, prs: &crate::prs::Prs, id: &str, body: Op
     // From a session (`tower validate <pr> --predicted <plan>:<n>`): its own `#12`, and only a prediction no other PR has.
     let key = pr_key(prs, b["pr"].as_str().unwrap_or(""), b["from"].as_str())?;
     let pr = prs.get(&key).ok_or_else(|| anyhow::anyhow!("the tower doesn't know {key} yet"))?;
+    if predicted {
+        may_report(&pr, Says::Check, b["from"].as_str(), who).map_err(anyhow::Error::msg)?;
+    }
     let id = if id.trim().is_empty() { anyhow::bail!("tower plan remap <id> <n> <pr>: give the plan") } else { id.trim() };
     let had = pr.score.as_ref().and_then(|s| s.planned.clone());
-    let (p, was) = plans.remap(id, n, &key, b["free_only"].as_bool().unwrap_or(false))?;
+    let (p, was) = plans.remap(id, n, &key, predicted)?;
     if !p.base.trim().is_empty() && !p.base.eq_ignore_ascii_case(&pr.base) {
         eprintln!("[plans] {id}: PR {n} predicted into {}, {key} is into {}", p.base, pr.base);
     }
@@ -761,23 +844,28 @@ fn remap_plan_pr(plans: &plans::Plans, prs: &crate::prs::Prs, id: &str, body: Op
 
 /// `tower impact` as asked: a PR whose record older rules made is read
 /// again first (open or not), so what it says is by the rules the search has now.
-fn impact_request(prs: &crate::prs::Prs, pr: &str, verdict: &str, text: &str, from: Option<&str>, roots: &dyn Fn() -> Vec<std::path::PathBuf>) -> anyhow::Result<serde_json::Value> {
+fn impact_request(prs: &crate::prs::Prs, pr: &str, verdict: &str, text: &str, from: Option<&str>, roots: &dyn Fn() -> Vec<std::path::PathBuf>, who: &Who) -> anyhow::Result<serde_json::Value> {
     let key = pr_key(prs, pr, from)?;
     if let Some(p) = prs.get(&key).filter(|p| p.impact.as_ref().is_some_and(|i| i.rules < crate::impact::RULES)) {
-        if automerge::read_again(prs, &p, &roots()).is_some() {
+        if automerge::read_again(prs, &p, &roots()).is_ok() {
             eprintln!("[prs] {key}: read again by the search's newer rules, as asked");
         }
     }
-    impact_report(prs, &key, verdict, text, from)
+    impact_report(prs, &key, verdict, text, from, who)
 }
 
 /// `tower impact`: who depends on a PR's changes (with no verdict), or a
-/// break found, or none, by compiling, type-checking or running the dependents' tests.
-fn impact_report(prs: &crate::prs::Prs, pr: &str, verdict: &str, text: &str, from: Option<&str>) -> anyhow::Result<serde_json::Value> {
+/// break found, or none, by compiling, type-checking or running the
+/// dependents' tests (none: its reviewer's word only, `may_report`).
+fn impact_report(prs: &crate::prs::Prs, pr: &str, verdict: &str, text: &str, from: Option<&str>, who: &Who) -> anyhow::Result<serde_json::Value> {
     let key = pr_key(prs, pr, from)?;
     let pr = if verdict.trim().is_empty() {
         prs.get(&key).ok_or_else(|| anyhow::anyhow!("no PR {key}"))?
     } else {
+        if crate::prs::verdict_is_clean(verdict) {
+            let p = prs.get(&key).ok_or_else(|| anyhow::anyhow!("no PR {key}"))?;
+            may_report(&p, Says::Clean, from, who).map_err(anyhow::Error::msg)?;
+        }
         let p = prs.report_impact(&key, verdict, text, from.unwrap_or(""))?;
         eprintln!("[prs] {key}: impact {verdict} (by {}): {text}", from.unwrap_or("?"));
         p
@@ -795,7 +883,8 @@ fn impact_report(prs: &crate::prs::Prs, pr: &str, verdict: &str, text: &str, fro
 
 /// A PR as a session names it (its key, its link, or `#12`: the caller's
 /// own), as its key; one the tower doesn't know yet is looked up on GitHub
-/// now as the caller's, as its turn's end would.
+/// now, as the one's that opened it, else (no session here is seen to
+/// have) as the caller's, as its turn's end would.
 fn pr_key(prs: &crate::prs::Prs, pr: &str, from: Option<&str>) -> anyhow::Result<String> {
     let Some((repo, n)) = crate::reviews::pr_of(pr) else { anyhow::bail!("give the PR: its key (owner/repo#12), its link, or #12") };
     let key = match repo {
@@ -813,7 +902,8 @@ fn pr_key(prs: &crate::prs::Prs, pr: &str, from: Option<&str>) -> anyhow::Result
         let t = crate::hc::get(caller).unwrap_or_default();
         let (name, space) = (crate::hc::spoken_name(&t), crate::spaces::space_of(&t));
         let repo = key.rsplit_once('#').map(|(r, _)| r.to_string()).unwrap_or_default();
-        if prs.found(&[(repo, n)], caller, &name, space.as_deref(), false).is_empty() {
+        let it = [(repo, n)];
+        if prs.mentioned(&it, caller, &name, space.as_deref(), false).is_empty() && prs.found(&it, caller, &name, space.as_deref(), false).is_empty() {
             anyhow::bail!("{key} isn't an open PR GitHub knows");
         }
     }
@@ -1296,7 +1386,7 @@ impl Daemon {
                 };
             }
             Request::Impact { pr, verdict, text, from } => {
-                return match impact_request(&self.prs, &pr, &verdict, &text, from.as_deref(), &crate::impact::roots) {
+                return match impact_request(&self.prs, &pr, &verdict, &text, from.as_deref(), &crate::impact::roots, &caller) {
                     Ok(v) => Response { ok: true, error: None, state: Some(v) },
                     Err(e) => Response::err(format!("{e:#}")),
                 };
@@ -1369,7 +1459,7 @@ impl Daemon {
                 };
             }
             Request::Validate { pr, check, status, evidence, from } => {
-                return match validate(&self.prs, &pr, &check, &status, &evidence, from.as_deref()) {
+                return match validate(&self.prs, &pr, &check, &status, &evidence, from.as_deref(), &caller) {
                     Ok(v) => Response { ok: true, error: None, state: Some(v) },
                     Err(e) => Response::err(format!("{e:#}")),
                 };
@@ -1608,7 +1698,7 @@ impl Daemon {
             }
             Request::Screenshots => load_screenshots(&self.shared),
             Request::Plan { action, id, body, .. } if action == "remap" => {
-                return match remap_plan_pr(&self.plans, &self.prs, &id, body.as_ref()) {
+                return match remap_plan_pr(&self.plans, &self.prs, &id, body.as_ref(), &caller) {
                     Ok(v) => Response { ok: true, error: None, state: Some(v) },
                     Err(e) => Response::err(format!("{e:#}")),
                 };

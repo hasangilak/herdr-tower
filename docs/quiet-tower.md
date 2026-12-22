@@ -1930,13 +1930,29 @@ queue`, a peer message). It keeps the record and escalates.
 
 Agreed, the PR merged or closed, the space closed or archived, its review
 turned off, the PR's own session gone (nobody is left to fix it; the PR
-stays the user's to merge), its reviewer's terminal gone, or a reviewer that never opened
-(five minutes on, none under its name): the review is over (`ended` with
-why, unless agreed). Its reviewer session ends (`hc kill`, `hc rm`), its
+stays the user's to merge), its reviewer's terminal gone, a reviewer that never opened
+(five minutes on, none under its name), or two in a row that stopped without
+a word: the review is over (`ended` with why, unless agreed). Its reviewer session ends (`hc kill`, `hc rm`), its
 checkout is taken away (`git worktree remove --force`: nothing in it is
 anyone's work), and a decision still open about it is settled. The record
 stays. Every 20 seconds the daemon looks at each review not over, and at
 once after `tower space review … off`.
+
+**A reviewer that stops without a word** would hide its PR from the user for
+as long as its session stays open. So one that sits idle for half an hour
+while its review waits for it (`reviewing`: not while the PR's session fixes
+what it found, nor while a message is on its way to either) is ended, and
+another opens in its place at the same round, told what the first had
+reported (`Book::replace`, step `replaced`). Once a review: when that one
+goes silent too, the review ends and the PR is the user's, with why on its
+merge card ("Its review ended without agreement: its reviewer stopped
+without a word, and so did the one before it."). So is one whose reviewer's
+session ended or never opened, or whose own session is gone: it waits for the
+user from then on, also when no turn's end was seen on it. A push that begins the
+review again allows one more. The half hour is counted by the daemon's looks,
+two minutes at most each, so a night the Mac slept doesn't count. A reviewer
+whose turn never ends isn't silent and isn't replaced; one whose turn ended
+with a shell of its own still running is, after the same half hour.
 
 ### The store and the commands
 
@@ -2123,8 +2139,15 @@ release, so it is part of every PR from the plan on (`prscore::Validation`):
   --evidence "<the test output, a screenshot's path, a log, why it wasn't
   run, or why only dev can show it>"`
   (`<pr>`: its key, its link, or `#12`, its own; a PR the tower doesn't know
-  yet is looked up on GitHub first, as the caller's). `tower validate <pr>`
-  shows where they stand. When the session finishes its turn on the PR
+  yet is looked up on GitHub first, as the session's that opened it, else as
+  the caller's). Only the PR's own session or its reviewer reports one (and
+  the user, from a shell of theirs in Herdr): any other session, and a caller
+  the tower can't name, is refused and told who may (`daemon::may_report`).
+  The same goes for `--predicted`, and `tower plan remap` is a tower's or the
+  user's: which prediction a PR is decides its checks. Once the PR is merged, a tower settles
+  what is left on dev too, and once its space's tower has it, so does any
+  session the tower can name (that tower hands it to one).
+  `tower validate <pr>` shows where they stand, to anyone. When the session finishes its turn on the PR
   (its turn's end finds the PR, `waiting`), what it hasn't reported is
   marked `not_run` ("not reported when its session finished its turn on the
   PR") and the session gets one quiet note listing them and how to report
@@ -2167,8 +2190,10 @@ functionality (`src/impact.rs`):
 - **The reviewer** (when the space has one) is told to check them: compile
   or type-check them, run their tests against the change, search for what
   the tower missed, and report: `tower impact <pr> breaks "<what breaks,
-  who uses it>"` or `tower impact <pr> clean "<what it ran>"`. `tower
-  impact <pr>` lists what the tower found. A report keeps the PR's head
+  who uses it>"` or `tower impact <pr> clean "<what it ran>"`. Anyone may
+  report a break; that nothing breaks is the PR's reviewer's alone to say
+  (or the user's, from a shell of theirs in Herdr), not the PR's own
+  session's. `tower impact <pr>` lists what the tower found. A report keeps the PR's head
   commit it was made at: a clean check at the head the search read clears
   what the search by name found ("Nothing outside breaks (checked at its
   head …)"), and its "a breaking change" leaves the PR's score; a break
@@ -2272,11 +2297,24 @@ one are in `src/into_dev.rs`.
   its hold was kept with the PR included, or on dev deploys
   (`tower deploys wait`), since a merge into dev deploys it in most repos;
 - a PR with no reviewer, or whose review ended or got stuck; failing CI, or
-  none; conflicts; a draft; a merge GitHub refused at this commit;
+  none (CI where every check was skipped or neutral is none: it says nothing
+  of the PR); conflicts; a draft; a merge GitHub refused at this commit;
+- a PR GitHub can't answer for (its diff is too long to read, whether it
+  merges stays unknown) half an hour long, while it answers for others: at
+  that commit it is the user's, with what failed
+  (`AutoMerger::waits_for_github`). With GitHub down or the Mac offline
+  nothing counts;
 - a PR into dev in a repo that ships from nowhere else: dev is its main
   branch and it has no branch named main, master, prod, production, release
   or live (`prs::has_prod_branch`), so a merge may be a release;
 - every merge into main or prod, always.
+
+**What comes up while GitHub is asked counts.** Reading a PR (its files, its
+diff, every repo searched) takes seconds, and its reviewer may report a break
+meanwhile. What was read goes onto the PR as it is then, in one step under
+the store's lock (`Prs::change`), so nothing said in between is written over;
+and right before `gh pr merge` the PR is judged once more as the store has it
+(`merge_own`'s `still`): a break, a hold or the setting switched off stops it.
 
 **Who is calling** (`peers::who`, `peers::Caller`). Letting go what the user
 holds (`tower pr go`, `tower unhold` on a merge card, `tower deploys go`)

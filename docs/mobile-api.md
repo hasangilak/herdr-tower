@@ -779,8 +779,9 @@ space's sessions that names it ("#786" or its link). A PR:
   "state": "open",                   // open | merged | closed
   "draft": false,
   "mergeable": "mergeable",          // mergeable | conflicting | unknown (GitHub still working it out)
-  "checks": {"state": "failing",     // pending | passing | failing | none
-             "failing": ["CI / lint"], "pending": [], "passed": 4, "total": 5},
+  "checks": {"state": "failing",     // pending | passing | failing | none (nothing ran: no checks, or every one skipped or neutral)
+             "failing": ["CI / lint"], "pending": [], "passed": 4, "total": 5,
+             "skipped": 1},          // those of "passed" that were skipped or neutral; absent when none
   "session": "t58", "name": "b2c tickets mediaroom", "space": "b2c-tickets",
   "waiting": true,                   // its session ended its turn on it, or asked the user to merge
   "found_ms": 1794238300000, "checked_ms": 1794238390000,
@@ -799,7 +800,8 @@ space's sessions that names it ("#786" or its link). A PR:
     "critical": 2,                   // critical issues in the last report
     "reviewer": "t61", "reviewer_name": "b2c-tickets-review-eyz-mediaroom-serverless-1250",
     "line": "Review: 2 critical, round 2",  // what the chip says
-    "base": "dev"                    // the branch it is reviewed for; absent when not known
+    "base": "dev",                   // the branch it is reviewed for; absent when not known
+    "why": "…"                       // why it ended without agreement; only when "ended"
   },
   "score": {                         // whether it needs a human code review ("Review scores" below); absent on a PR found before scores
     "needs_review": true,

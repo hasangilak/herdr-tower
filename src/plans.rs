@@ -2483,6 +2483,13 @@ pub fn who_says(asked: Option<Who>, env_plan: Option<&str>, id: &str) -> Who {
 /// The daemon's answer to `a` (its `state`).
 pub fn request(a: &Args) -> Result<Value> {
     use crate::protocol::{self, Request};
+    let mut body = body_of(a);
+    if a.action == "remap"
+        && let Some(b) = &mut body
+    {
+        // It changes what a PR is merged on: who asks is looked at.
+        b["caller"] = json!(crate::peers::caller());
+    }
     let r = protocol::send(&Request::Plan {
         action: a.action.clone(),
         id: a.id.clone().unwrap_or_default(),
@@ -2494,7 +2501,7 @@ pub fn request(a: &Args) -> Result<Value> {
         who: a.who.map(|w| w.word().to_string()).unwrap_or_default(),
         launched: a.launched.clone(),
         prs: None,
-        body: body_of(a),
+        body,
     })?;
     if !r.ok {
         bail!("{}", r.error.unwrap_or_else(|| "the tower said no".into()));

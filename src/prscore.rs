@@ -1341,7 +1341,10 @@ pub fn auto_path(pr: &Pr, on: bool) -> Path {
             "agreed" => {}
             "reviewing" => wait("its reviewer".into()),
             "changes" => wait("its session, to fix what its reviewer found".into()),
-            "ended" => mine("its review ended without agreement".into()),
+            "ended" => mine(match r.why.as_str() {
+                "" => "its review ended without agreement".into(),
+                why => format!("its review ended without agreement: {why}"),
+            }),
             _ => mine("its reviewer and its session don't agree".into()),
         },
     }
@@ -1369,6 +1372,7 @@ pub fn auto_path(pr: &Pr, on: bool) -> Path {
     }
     match pr.checks.state.as_str() {
         "failing" => mine("its checks fail".into()),
+        "none" if pr.checks.skipped > 0 => mine(format!("no check ran on it ({})", crate::prs::skipped_words(pr.checks.skipped))),
         "none" => mine("no checks ran on it".into()),
         "pending" => wait("its checks".into()),
         _ => {}
