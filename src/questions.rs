@@ -1767,12 +1767,29 @@ pub fn may_wait(message: &str) -> Option<String> {
     request_in(message, hands_over)
 }
 
-/// The sentence near the end of `message` that `asks` finds a request in, in plain words.
+/// Every sentence near the end of `message` that asks the user for something,
+/// the last one first; `waits_for_user` names only that one.
+pub fn waits_all(message: &str) -> Vec<String> {
+    requests_in(message, asks_the_user).into_iter().filter(|s| !s.is_empty()).collect()
+}
+
+/// The same with those that may (`may_wait`).
+pub fn may_wait_all(message: &str) -> Vec<String> {
+    requests_in(message, hands_over).into_iter().filter(|s| !s.is_empty()).collect()
+}
+
+/// The last sentence near the end of `message` that `asks` finds a request in, in plain words.
 fn request_in(message: &str, asks: fn(&str) -> bool) -> Option<String> {
+    requests_in(message, asks).into_iter().next().filter(|s| !s.is_empty())
+}
+
+/// The sentences near the end of `message` that `asks` finds a request in, the last one first.
+fn requests_in(message: &str, asks: fn(&str) -> bool) -> Vec<String> {
     let plain = plain_words(message);
     let chars: Vec<char> = plain.chars().collect();
     let tail: String = chars[chars.len().saturating_sub(700)..].iter().collect();
     let sentences: Vec<String> = split_sentences(&tail);
+    let mut found = vec![];
     // The last few sentences: a request in the middle of a long report isn't where it stopped.
     for (i, s) in sentences.iter().enumerate().rev().take(4) {
         if asks(s) {
@@ -1790,11 +1807,10 @@ fn request_in(message: &str, asks: fn(&str) -> bool) -> Option<String> {
             let words: Vec<&str> = s.split_whitespace().filter(|w| !w.contains("://")).collect();
             let s = words.join(" ");
             let s = s.trim().trim_start_matches(['-', '*', ' ']).trim_end_matches([':', ',', ' ']).trim();
-            let s: String = s.chars().take(300).collect();
-            return (!s.is_empty()).then_some(s);
+            found.push(s.chars().take(300).collect());
         }
     }
-    None
+    found
 }
 
 /// A turn's end that only says the session is ready: it waits for
@@ -2217,7 +2233,7 @@ pub const DOES_WAIT: &str = "it waits for you to do this: as the tower reads it"
 
 /// A set for a turn that may wait for the user (`may_wait`: `request`). The
 /// brain says whether it does; what it asks is the user's to answer.
-fn doubt_set(session: &str, name: &str, message: &str, request: &str, context: &str) -> QuestionSet {
+pub fn doubt_set(session: &str, name: &str, message: &str, request: &str, context: &str) -> QuestionSet {
     let mut q = text_set(session, name, message, context);
     q.title = request.to_string();
     if let Some(t) = q.tabs.first_mut() {

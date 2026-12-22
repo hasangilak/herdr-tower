@@ -273,6 +273,22 @@ card of its own.
 "… waits for your …" and "wartet auf dein …" are heard for such a merge and for
 a release (`decisions::no_prs_merge`), not for a PR's: its merge card asks it.
 
+A turn that ends on an open PR has that PR's merge card, and the card asks the
+merge and nothing else. What the turn asks beside it is never dropped for it
+(`beside_merges` in `src/daemon/asks.rs`), whether the PR has its card, is a
+draft, is under review or is another session's:
+
+- a question ("PR #12 is open. Should the old prices stay?") is read by the
+  brain like any other at the end of a turn, also beside "it waits for your
+  merge"; so is a sentence that may ask for something else;
+- a wait that isn't wholly the merge of one of those PRs (`merge_ask`: "Once
+  you've merged #12, may I throw the old labels away?", "Please merge dev into
+  main") is a card of its own, also when the merge is asked after it ("Please
+  confirm the price list. Please merge #12.").
+
+Only a turn that asks that merge, or nothing, ends with the merge card alone.
+In doubt it is a card more.
+
 It needs the user as a blocked session does:
 
 - a `text` question set whose question is that sentence, `decision:

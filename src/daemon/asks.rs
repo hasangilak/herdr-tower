@@ -1668,97 +1668,122 @@ impl Asks {
                 eprintln!("[questions] {address}: its turn's last message couldn't be read");
                 return;
             };
-            // A turn the user started in its own terminal: the user is in that conversation.
-            let own = super::typed::users_turn(&address);
-            let context = crate::history::jobs(&crate::history::load()).into_iter().find(|j| j.session == address).map(|j| j.title).unwrap_or_default();
-            let waits = questions::waits_for_user(&message);
-            let watched = reported.lock().unwrap_or_else(|e| e.into_inner()).contains(&address);
-            let (name, space) = (hc::spoken_name(&t), crate::spaces::space_of(&t));
-            // A merge on hold whose PR it names: the session posted something new about it.
-            if let Some(d) = me.decisions.get() {
-                d.posted(space.as_deref(), &address, &name, &message);
-            }
-            // It only says it is ready: that hands the user nothing.
-            let ready = questions::ready_only(&message);
-            // PRs it opened (or ends on): chips in the chat, waiting for the user's merge.
-            let mut found = crate::prs::links(&format!("{message}\n{}", turn_transcript(&address, &t)));
-            // Its wait asks for a merge of a PR it names only by number ("My PR #1398 is still waiting for
-            // your merge"): that PR's merge card is what the user acts on, never a second card (13 Nov: six).
-            let asks_merge = waits.as_deref().filter(|_| !ready).is_some_and(|r| r.to_lowercase().contains("merg"));
-            let by_number = match (asks_merge, crate::prs::daemon()) {
-                (true, Some(store)) => crate::prs::named_in(&store.list(), waits.as_deref().unwrap_or(""), &address, space.as_deref()),
-                _ => vec![],
+            let end = TurnEnd {
+                // A turn the user started in its own terminal: the user is in that conversation.
+                own: super::typed::users_turn(&address),
+                context: crate::history::jobs(&crate::history::load())
+                    .into_iter()
+                    .find(|j| j.session == address)
+                    .map(|j| j.title)
+                    .unwrap_or_default(),
+                watched: reported.lock().unwrap_or_else(|e| e.into_inner()).contains(&address),
+                name: hc::spoken_name(&t),
+                space: crate::spaces::space_of(&t),
+                created_ms: hc::created_ms(&t),
+                turn: turn_transcript(&address, &t),
+                message,
+                address,
             };
-            // PRs it opened that the tower found while this turn went on (`owners::Sweep`): its turn ends on them.
-            let mid_turn = crate::prs::daemon().map(|s| s.take_mid_turn(&address)).unwrap_or_default();
-            for pr in by_number.into_iter().chain(mid_turn) {
-                if !found.contains(&pr) {
-                    found.push(pr);
+            me.ended(end, crate::prs::daemon());
+        });
+    }
+
+    /// What a turn's end comes to (`finished`), with the tower's PRs (`store`).
+    fn ended(&self, end: TurnEnd, store: Option<&crate::prs::Prs>) {
+        let TurnEnd { address, name, space, message, turn, context, created_ms, watched, own } = end;
+        let waits = questions::waits_for_user(&message);
+        // A merge on hold whose PR it names: the session posted something new about it.
+        if let Some(d) = self.decisions.get() {
+            d.posted(space.as_deref(), &address, &name, &message);
+        }
+        // It only says it is ready: that hands the user nothing.
+        let ready = questions::ready_only(&message);
+        // PRs it opened (or ends on): chips in the chat, waiting for the user's merge.
+        let mut found = crate::prs::links(&format!("{message}\n{turn}"));
+        // Its wait asks for a merge of a PR it names only by number ("My PR #1398 is still waiting for
+        // your merge"): that PR's merge card is what the user acts on, never a second card (13 Nov: six).
+        let asks_merge = waits.as_deref().filter(|_| !ready).is_some_and(|r| r.to_lowercase().contains("merg"));
+        let by_number = match (asks_merge, store) {
+            (true, Some(store)) => crate::prs::named_in(&store.list(), waits.as_deref().unwrap_or(""), &address, space.as_deref()),
+            _ => vec![],
+        };
+        // PRs it opened that the tower found while this turn went on (`owners::Sweep`): its turn ends on them.
+        let mid_turn = store.map(|s| s.take_mid_turn(&address)).unwrap_or_default();
+        for pr in by_number.into_iter().chain(mid_turn) {
+            if !found.contains(&pr) {
+                found.push(pr);
+            }
+        }
+        // It waits for a yes to a dev deploy, or for the deploy label on its PR into dev: the tower's
+        // own yes (the PR's merge, when it waits for that too, has its card from its chip).
+        if let Some(request) = waits.as_deref().filter(|_| !ready && !own && self.policy() != "ask-everything") {
+            let mut set = questions::wait_set(&address, &name, &message, request, &context);
+            set.space = space.clone();
+            if crate::deploys::asked(&set).is_some() {
+                if !found.is_empty()
+                    && let Some(store) = store
+                {
+                    store.mentioned(&found, &address, &name, space.as_deref(), true);
                 }
-            }
-            // It waits for a yes to a dev deploy, or for the deploy label on its PR into dev: the tower's
-            // own yes (the PR's merge, when it waits for that too, has its card from its chip).
-            if let Some(request) = waits.as_deref().filter(|_| !ready && !own && me.policy() != "ask-everything") {
-                let mut set = questions::wait_set(&address, &name, &message, request, &context);
-                set.space = space.clone();
-                if crate::deploys::asked(&set).is_some() {
-                    if !found.is_empty()
-                        && let Some(store) = crate::prs::daemon()
-                    {
-                        store.mentioned(&found, &address, &name, space.as_deref(), true);
-                    }
-                    if let Some(crate::deploys::Read::Yes(_)) = me.deploy_read(&set) {
-                        set.at_ms = crate::history::now_ms();
-                        set.created_ms = hc::created_ms(&t);
-                        me.deploy_wait(set);
-                        return;
-                    }
-                }
-            }
-            if !found.is_empty()
-                && let Some(store) = crate::prs::daemon()
-            {
-                let open = store.mentioned(&found, &address, &name, space.as_deref(), true);
-                // Its wait is the merge (or it just ended on the PR): the chip is what the user acts on.
-                let on_merge = waits.as_deref().filter(|_| !ready).is_none_or(|r| r.to_lowercase().contains("merg"));
-                if !open.is_empty() && on_merge {
-                    // One merge decision per repo and space: said when it first appears.
-                    let tells = match me.decisions.get() {
-                        Some(d) => d.tells_merge(&open, !watched),
-                        None => !watched,
-                    };
-                    if tells {
-                        me.tell(&address, &pr_line(&name, &open));
-                    }
-                    // (What may be asked beside the merge is read all the same.)
-                    if waits.is_some() || questions::may_wait(&message).is_none() {
-                        return;
-                    }
-                }
-            }
-            // Idle is not blocked: no card, no alert, no decision.
-            if idle_ready(&address, &message) {
-                eprintln!("[questions] {address} ({name}) is ready: it only says it waits for instructions, and nothing was asked of it");
-                me.shared.record(&address, &format!("{name} is ready"), "ready");
-                return;
-            }
-            if let Some(request) = waits {
-                // What the brain raised about this session already is what it waits for: that card, not a second one.
-                if !own && let Some(id) = me.decisions.get().and_then(|d| d.waits_on_raised(&address)) {
-                    eprintln!("[questions] {address} ({name}) waits for the user, on {id} (raised already): {request}");
-                    let (a, r) = (address.clone(), request.clone());
-                    crate::history::later(move || crate::history::job_follow(&a, crate::history::JobState::Blocked, &r));
+                if let Some(crate::deploys::Read::Yes(_)) = self.deploy_read(&set) {
+                    set.at_ms = crate::history::now_ms();
+                    set.created_ms = created_ms;
+                    self.deploy_wait(set);
                     return;
                 }
-                me.waiting_in(space, &address, &name, hc::created_ms(&t), &message, &request, &context, watched, own);
+            }
+        }
+        let (mut waits, mut maybe) = (waits, None);
+        if !found.is_empty()
+            && let Some(store) = store
+        {
+            let open = store.mentioned(&found, &address, &name, space.as_deref(), true);
+            // Its wait is the merge (or it just ended on the PR): the chip is what the user acts on.
+            let on_merge = waits.as_deref().filter(|_| !ready).is_none_or(|r| r.to_lowercase().contains("merg"));
+            if !open.is_empty() && on_merge {
+                // One merge decision per repo and space: said when it first appears.
+                let tells = match self.decisions.get() {
+                    Some(d) => d.tells_merge(&open, !watched),
+                    None => !watched,
+                };
+                if tells {
+                    self.tell(&address, &pr_line(&name, &open));
+                }
+                match beside_merges(&message, waits.as_deref().filter(|_| !ready), &open) {
+                    Beside::Nothing => return,
+                    // (The merge is asked on its card: what the brain reads is the whole message.)
+                    Beside::Question => waits = None,
+                    Beside::Maybe(r) => (waits, maybe) = (None, Some(r)),
+                    Beside::Wait(r) => waits = Some(r),
+                }
+            }
+        }
+        // Idle is not blocked: no card, no alert, no decision.
+        if idle_ready(&address, &message) {
+            eprintln!("[questions] {address} ({name}) is ready: it only says it waits for instructions, and nothing was asked of it");
+            self.shared.record(&address, &format!("{name} is ready"), "ready");
+            return;
+        }
+        if let Some(request) = waits {
+            // What the brain raised about this session already is what it waits for: that card, not a second one.
+            if !own && let Some(id) = self.decisions.get().and_then(|d| d.waits_on_raised(&address)) {
+                eprintln!("[questions] {address} ({name}) waits for the user, on {id} (raised already): {request}");
+                let (a, r) = (address.clone(), request.clone());
+                crate::history::later(move || crate::history::job_follow(&a, crate::history::JobState::Blocked, &r));
                 return;
             }
-            let Some(mut set) = questions::turn_question(&address, &name, &message, &context) else { return };
-            set.at_ms = crate::history::now_ms();
-            set.created_ms = hc::created_ms(&t);
-            set.space = space;
-            me.asked_after(set, own);
-        });
+            self.waiting_in(space, &address, &name, created_ms, &message, &request, &context, watched, own);
+            return;
+        }
+        let read = match maybe {
+            Some(r) => Some(questions::doubt_set(&address, &name, &message, &r, &context)),
+            None => questions::turn_question(&address, &name, &message, &context),
+        };
+        let Some(mut set) = read else { return };
+        set.at_ms = crate::history::now_ms();
+        set.created_ms = created_ms;
+        set.space = space;
+        self.asked_after(set, own);
     }
 
     /// A question a session's message asks at the end of its turn: a card,
@@ -3274,6 +3299,58 @@ fn turn_transcript(address: &str, t: &Value) -> String {
         return crate::prs::turn_text(&j);
     }
     String::new()
+}
+
+/// A turn that ended (`Asks::finished`): whose it was, and what it said.
+struct TurnEnd {
+    address: String,
+    name: String,
+    space: Option<String>,
+    /// Its last message, and all the turn said with the PRs it opened (`turn_transcript`).
+    message: String,
+    turn: String,
+    context: String,
+    created_ms: Option<u64>,
+    /// A watch's report told the brain of its wait.
+    watched: bool,
+    /// The user typed the turn in the session's own terminal.
+    own: bool,
+}
+
+/// What the end of a turn asks beside the merge of its open PRs.
+#[derive(Debug, PartialEq)]
+enum Beside {
+    /// Nothing: their merge card is all of it.
+    Nothing,
+    /// A question: the brain reads the message.
+    Question,
+    /// This sentence may ask for something: the brain reads whether it does.
+    Maybe(String),
+    /// This one does: a card of its own.
+    Wait(String),
+}
+
+/// What `message` asks beside the merge of the PRs its turn ended on
+/// (`open`); `waits`: the request heard in it. Their merge card stands for the
+/// merge of one of them and for nothing else, so a PR in a message never
+/// keeps a question from the user: "PR #12 is open. Should the old prices
+/// stay?" asks, and "Please merge dev into main" is not #12's merge. In doubt
+/// there is something: a card too many costs a look, one too few a question
+/// nobody hears.
+fn beside_merges(message: &str, waits: Option<&str>, open: &[crate::prs::Pr]) -> Beside {
+    let theirs = |r: &str| open.iter().any(|p| crate::decisions::merge_ask(r, message, &p.repo, p.number, &p.base));
+    if let Some(r) = waits.filter(|r| !theirs(r)) {
+        return Beside::Wait(r.to_string());
+    }
+    if questions::looks_like_question(message) {
+        return Beside::Question;
+    }
+    // Asked before the merge: "Please confirm the price list. Please merge #12."
+    let other = |all: Vec<String>| all.into_iter().find(|r| !theirs(r));
+    if let Some(r) = waits.and_then(|_| other(questions::waits_all(message))) {
+        return Beside::Wait(r);
+    }
+    questions::may_wait(message).or_else(|| other(questions::may_wait_all(message))).map_or(Beside::Nothing, Beside::Maybe)
 }
 
 /// What is said of a session's turn that ended on open PRs: they wait for
@@ -5749,6 +5826,116 @@ pub(super) mod tests {
             d.sync_prs(&[shop_pr(12, "main", None)]);
             let id = brain_reads(&a, ONE_PR, &[words]);
             assert_eq!((a.get(&id).is_none(), open_decisions(&a), user.lock().unwrap().len()), (true, 1, 0), "{words}");
+        }
+    }
+
+    /// A session of the space Shop ends a turn with `message`, the PRs `prs`
+    /// known to the tower: what is asked, how many cards are open once the
+    /// brain has had its time (it says nothing here), and what it was sent.
+    fn turn_ends(prs: &[crate::prs::Pr], message: &str) -> (Vec<String>, usize, usize) {
+        let (mut a, d, _user) = deciding(|| crate::tell::Level::Decisions);
+        let told = Arc::new(Mutex::new(vec![]));
+        let t = told.clone();
+        a.brain = Arc::new(move |text: &str| t.lock().unwrap().push(text.to_string()));
+        let dir = tmp("beside-merges");
+        let store = crate::prs::Prs::at(dir.0.join("prs.json"), "/nonexistent/gh".into());
+        prs.iter().for_each(|p| store.insert_for_test(p.clone()));
+        d.sync_prs(prs);
+        let end = TurnEnd {
+            address: "tw-x1".into(),
+            name: "web".into(),
+            space: Some("Shop".into()),
+            message: message.into(),
+            turn: "I opened https://github.com/acme/shop/pull/12".into(),
+            context: String::new(),
+            created_ms: None,
+            watched: false,
+            own: false,
+        };
+        a.ended(end, Some(&store));
+        // (The user's by its state a moment before its card is there.)
+        for _ in 0..800 {
+            if a.list().iter().all(|s| s.state.decision == Decision::Escalated && !d.for_question(&s.id).is_empty()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        d.sync_prs(prs);
+        a.fold_waits_into_merges();
+        let told = told.lock().unwrap().len();
+        (a.list().iter().map(|s| s.title.clone()).collect(), open_decisions(&a), told)
+    }
+
+    /// A question at the end of a turn that also ends on an open PR reaches
+    /// the user, whoever's PR it is and whether it has its merge card or is
+    /// only a draft: that card asks the merge and nothing else ("PR #12 is
+    /// open. Should the old prices stay?").
+    #[test]
+    fn a_question_at_the_end_of_a_turn_with_an_open_pr_always_has_a_card() {
+        const LINK: &str = "https://github.com/acme/shop/pull/12";
+        let ready = || shop_pr(12, "dev", None);
+        let kinds = [
+            ("ready", ready(), 1),
+            ("a draft", crate::prs::Pr { draft: true, ..ready() }, 0),
+            ("under review", shop_pr(12, "dev", Some("reviewing")), 0),
+            ("another session's", crate::prs::Pr { session: "tw-y2".into(), ..ready() }, 1),
+        ];
+        for (kind, pr, merges) in &kinds {
+            for (message, asked) in [
+                (format!("PR #12 is open: {LINK}\n\nShould the old prices stay or go?"), "Should the old prices stay or go?"),
+                // (Its PR is named in the turn, not in its last words.)
+                ("The price list is in the PR. Do you want me to tell the bakery too?".into(), "Do you want me to tell the bakery too?"),
+                (format!("{LINK} waits for your merge.\n\nShould the old prices stay or go?"), "Should the old prices stay or go?"),
+                ("Please merge #12. Once it's in, may I print the labels?".into(), "Once it's in, may I print the labels?"),
+                (format!("PR #12 is open: {LINK}. Two prices are left: let me know which one is right."), ""),
+                // (No question mark, and it says first what isn't asked: the brain tells.)
+                (format!("PR #12 is open: {LINK}\n\nYou don't need to look at the code, just confirm the price list."), ""),
+                // (The merge is what it is heard to wait for; the sentence before may ask for something else.)
+                ("You don't need to look at the code, just confirm the price list. Please merge PR #12.".into(), "just confirm the price list."),
+            ] {
+                let (cards, open, told) = turn_ends(std::slice::from_ref(pr), &message);
+                assert_eq!((cards.len(), open, told), (1, merges + 1, 1), "{kind}: {message}: {cards:?}");
+                assert!(cards[0].ends_with(asked), "{kind}: {message}: {cards:?}");
+            }
+        }
+    }
+
+    /// What a turn waits for beside the merge of its open PR is a card of its
+    /// own, though it speaks of a merge: a release, another PR's, something to
+    /// do once this one is in.
+    #[test]
+    fn a_wait_for_more_than_its_prs_merge_has_a_card_of_its_own() {
+        for draft in [false, true] {
+            let pr = crate::prs::Pr { draft, ..shop_pr(12, "dev", None) };
+            for (before, asked, after) in [
+                ("PR #12 has the price list. ", "Please merge dev into main.", ""),
+                ("", "Please confirm the price list.", " Please merge PR #12."),
+                ("", "Once you've merged PR #12, may I throw the old labels away?", ""),
+                ("", "Once you've merged PR #12, please print the new labels.", ""),
+                ("PR #12 is in review. ", "Please merge acme/bakery#7 first.", ""),
+                ("", "You need to say whether the merge has to wait for the last two prices.", ""),
+            ] {
+                // (At once: the brain isn't asked.)
+                let (cards, open, told) = turn_ends(std::slice::from_ref(&pr), &format!("{before}{asked}{after}"));
+                assert_eq!((cards, open, told), (vec![asked.to_string()], if draft { 1 } else { 2 }, 0), "draft {draft}");
+            }
+        }
+    }
+
+    /// A turn that asks nothing but the merge of its open PR, or only ends on
+    /// it, has that PR's merge card and no second one, and the brain reads
+    /// nothing.
+    #[test]
+    fn a_turn_that_ends_on_its_prs_merge_alone_has_only_the_merge_card() {
+        for message in [
+            "PR #12 is open: https://github.com/acme/shop/pull/12",
+            "https://github.com/acme/shop/pull/12 has the price list. It waits for your merge.",
+            "The price list is ready, and #12 needs your merge.",
+            "Please merge #12.",
+            "Once you merge #12, I'll check the shop's page.",
+        ] {
+            let (cards, open, told) = turn_ends(&[shop_pr(12, "dev", None)], message);
+            assert_eq!((cards.len(), open, told), (0, 1, 0), "{message}: {cards:?}");
         }
     }
 
