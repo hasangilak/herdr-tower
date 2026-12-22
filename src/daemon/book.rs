@@ -40,6 +40,26 @@ pub struct Watch {
     /// The prompt its session stands at was reported. Over once it goes on.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub told: bool,
+    /// It was at work since it is watched, before `last`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub worked: bool,
+}
+
+impl Watch {
+    /// Its session (its turn count now: `turn`) was at work since it is
+    /// watched, seen or not: what it does after a prompt is the end of that
+    /// turn. A session that stood at a first-run question, or at a menu while
+    /// it was at rest, has its turn still to come.
+    pub fn has_worked(&self, turn: Option<u64>) -> bool {
+        self.worked
+            || self.last == SessionStatus::Working
+            || match (self.turn, turn) {
+                (Some(then), Some(now)) => now > then,
+                // (Out of reach when it was watched: any turn counts.)
+                (None, now) => now != Some(0),
+                (Some(_), None) => false,
+            }
+    }
 }
 
 /// A report owed to the brain.
@@ -255,11 +275,12 @@ pub fn reconcile(book: &Book, jobs: &[OpenJob], now: &BTreeMap<String, Now>, rea
         }
         let was = book.seen.get(address).cloned().unwrap_or_else(|| w.last.clone());
         let other = |n: &Now| matches!((w.created_ms, n.created_ms), (Some(a), Some(b)) if a != b);
-        let turned = |n: &Now| matches!((w.turn, n.turn), (Some(a), Some(b)) if b > a);
+        // (Up from a prompt: only the end of a turn is one.)
+        let finished = |n: &Now| was == SessionStatus::Working || w.has_worked(n.turn);
         match now.get(address) {
             None => out.push(Owed::Watch { address: address.clone(), status: SessionStatus::Gone, was }),
             Some(n) if !n.live || other(n) => out.push(Owed::Watch { address: address.clone(), status: SessionStatus::Exited, was }),
-            Some(n) if n.status.stopped() && (matches!(was, SessionStatus::Working | SessionStatus::Blocked) || turned(n) || w.turn.is_none() || n.status == SessionStatus::Blocked) => {
+            Some(n) if n.status.stopped() && (finished(n) || n.status == SessionStatus::Blocked) => {
                 out.push(Owed::Watch { address: address.clone(), status: n.status.clone(), was })
             }
             // Still working, or not reporting yet (a first-run question: the trust check has it).
@@ -387,6 +408,31 @@ mod tests {
         assert_eq!(reconcile(&b, &[], &done, |_| true), vec![Owed::Watch { address: "t5".into(), status: "done".into(), was: "blocked".into() }]);
         assert!(b.fire("t5", |_| report("t5", "done")).is_some() && b.watches.is_empty());
         assert_eq!(b.outbox.iter().map(|p| p.status.as_str()).collect::<Vec<_>>(), ["blocked", "done"]);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// The tower restarts while a session stands at a prompt: up from a
+    /// first-run question is no end of a turn, up from one in the middle is.
+    #[test]
+    fn up_from_a_prompt_over_a_restart_is_an_end_only_after_work() {
+        let path = std::env::temp_dir().join(format!("tower-watch-worked-{}.json", std::process::id()));
+        for (then, worked, now, turn, owed) in [
+            (Some(0), false, "idle", 0, false),
+            (Some(0), false, "done", 1, true),
+            (Some(4), false, "idle", 4, false),
+            (Some(4), true, "idle", 4, true),
+            (Some(0), false, "blocked", 0, true),
+            (None, false, "idle", 0, false),
+            (None, false, "idle", 2, true),
+        ] {
+            let mut b = Book::default();
+            b.watches.insert("t5".into(), Watch { turn: then, worked, ..watch("paint the boat shed", "blocked") });
+            b.seen.insert("t5".into(), "blocked".into());
+            b.save_to(&path);
+            let b = Book::load_from(&path);
+            let now = BTreeMap::from([("t5".to_string(), Now { live: true, status: now.into(), created_ms: None, turn: Some(turn) })]);
+            assert_eq!(reconcile(&b, &[], &now, |_| true).len(), usize::from(owed), "{then:?} {worked} {now:?}");
+        }
         let _ = std::fs::remove_file(path);
     }
 

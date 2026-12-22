@@ -176,16 +176,21 @@ impl Watches {
         crate::history::later(move || {
             crate::history::job_start_on(&t, &n, acc);
         });
-        {
-            let mut b = lock(&self.book);
-            let last = if status == SessionStatus::Starting { b.seen.get(&address).cloned().unwrap_or_default() } else { status };
-            b.watches.insert(address.clone(), Watch { note: note.to_string(), since_ms: crate::history::now_ms(), last, account, created_ms, turn, told: false });
-            Self::save(&b);
-        }
+        self.set(&address, note, account, created_ms, turn, status);
         if let Some(r) = self.radar.get() {
             r.recheck(&address);
         }
         Ok(address)
+    }
+
+    /// `add`, with the session as it is now.
+    fn set(&self, address: &str, note: &str, account: Option<String>, created_ms: Option<u64>, turn: Option<u64>, status: SessionStatus) {
+        let mut b = lock(&self.book);
+        let last = if status == SessionStatus::Starting { b.seen.get(address).cloned().unwrap_or_default() } else { status };
+        // (At a prompt after its first turn began: most likely in the middle of one.)
+        let worked = last == SessionStatus::Blocked && turn.is_some_and(|n| n > 0);
+        b.watches.insert(address.to_string(), Watch { note: note.to_string(), since_ms: crate::history::now_ms(), last, account, created_ms, turn, told: false, worked });
+        Self::save(&b);
     }
 
     /// A session is being ended on the user's word (`tower undo`): its watch
@@ -310,6 +315,7 @@ impl Watches {
         if let Some(w) = b.watches.get_mut(address)
             && w.last != *status
         {
+            w.worked |= w.last == SessionStatus::Working;
             w.last = status.clone();
             w.told &= *status == SessionStatus::Blocked;
             changed = true;
@@ -882,12 +888,13 @@ impl Radar {
         let watched = self.watches.watched(&address);
         // Such a prompt is mostly answered by the tower in a moment: its watch is kept for what comes
         // after it, and reports the prompt only when that still stands in a while (`fire_prompts`).
-        let at_prompt = watched && handled && live && stopped_working;
+        let at_prompt = watched && handled && live;
         if at_prompt {
             lock(&self.prompts).insert(address.clone(), now);
         }
-        // (From the prompt right to the end of its turn: nobody saw it work in between.)
-        let from_prompt = was == SessionStatus::Blocked && (status.ready() || status == SessionStatus::Error);
+        // (From the prompt right to the end of its turn: nobody saw it work in between. A session that
+        // stood at one before its turn, as at a first-run question, has that still to come.)
+        let from_prompt = was == SessionStatus::Blocked && (status.ready() || status == SessionStatus::Error) && self.watches.watch(&address).is_some_and(|w| w.has_worked(turn));
         let fires = watched && !at_prompt && (stopped_working || from_prompt || (status == SessionStatus::Blocked && !handled) || !live);
 
         // Its open job follows what it does: back to working, blocked on what
@@ -1792,6 +1799,51 @@ mod tests {
                 assert!(!r.watches.watched(&a), "{was}");
             }
             assert!(blocked || r.shared.get().alerts.is_empty() && said.try_recv().is_err());
+        }
+    }
+
+    /// A session at a first-run question, or at a menu while it is at rest,
+    /// has its turn still to come: what it does right after that prompt isn't
+    /// the end of one. Its end is reported once, whatever was seen before it.
+    #[test]
+    fn a_prompt_before_the_turn_is_not_its_end() {
+        use super::PROMPT_STANDS_MS;
+        // The states as they are seen (`!`: a prompt the tower can't read; `+`: it stands there), each with
+        // the turn count, the watch set at the first one. What is reported, and whether it is watched on.
+        let rows: [(&[(&str, u64)], &[&str], bool); 14] = [
+            // At the start.
+            (&[("blocked", 0), ("idle", 0), ("working", 1), ("done", 1)], &["done"], false),
+            (&[("blocked", 0), ("idle", 0), ("done", 1)], &["done"], false),
+            (&[("blocked", 0), ("idle", 0)], &[], true),
+            (&[("", 0), ("blocked+", 0), ("idle", 0), ("working", 1), ("done", 1)], &["blocked", "done"], false),
+            (&[("", 0), ("blocked!", 0), ("idle", 0), ("working", 1), ("done", 1)], &["blocked", "done"], false),
+            (&[("", 0), ("blocked", 0), ("done", 1)], &["done"], false),
+            // At rest.
+            (&[("idle", 4), ("blocked!", 4), ("idle", 4), ("working", 5), ("done", 5)], &["blocked", "done"], false),
+            (&[("idle", 4), ("blocked", 4), ("idle", 4)], &[], true),
+            (&[("idle", 4), ("blocked+", 4), ("idle", 4)], &["blocked"], true),
+            (&[("idle", 4), ("blocked", 5), ("done", 5)], &["done"], false),
+            (&[("idle", 4), ("working", 5), ("blocked", 5), ("idle", 5)], &["idle"], false),
+            // In the middle of a turn.
+            (&[("working", 3), ("blocked", 3), ("idle", 3)], &["idle"], false),
+            (&[("blocked", 3), ("idle", 3)], &["idle"], false),
+            (&[("blocked", 3), ("error", 3)], &["error"], false),
+        ];
+        for (n, (states, want, watched)) in rows.iter().enumerate() {
+            let (r, _said) = radar();
+            let a = format!("tw-start{n}");
+            for (i, (state, turn)) in states.iter().enumerate() {
+                let kind = if state.contains('!') { "" } else { "question" };
+                let word = state.trim_end_matches(['!', '+']);
+                let t = json!({ "address": a, "name": "menu", "state": "live", "turn": turn, "created_ms": 1, "status": { "app": "claude-code", "state": word, "kind": kind } });
+                r.observe(&t, None, true);
+                if i == 0 {
+                    r.watches.set(&a, "the menu", None, Some(1), Some(*turn), crate::hc::status(&t));
+                }
+                r.fire_prompts(crate::history::now_ms() + if state.contains('+') { PROMPT_STANDS_MS + 1_000 } else { 0 });
+            }
+            let reports: Vec<String> = super::lock(&r.watches.book).outbox.iter().map(|p| p.status.clone()).collect();
+            assert_eq!((reports, r.watches.watched(&a)), (want.iter().map(|w| w.to_string()).collect(), *watched), "{states:?}");
         }
     }
 
