@@ -137,7 +137,7 @@ fn excerpt(text: &str, words: &[String]) -> String {
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let low = flat.to_lowercase();
     // (Lower case can be another length: then its places aren't the text's.)
-    let at = if low.len() == flat.len() { words.iter().filter_map(|w| low.find(w.as_str())).min().unwrap_or(0) } else { 0 };
+    let at = if low.len() == flat.len() { words.iter().filter_map(|w| low.find(w.as_str())).min().filter(|at| flat.is_char_boundary(*at)).unwrap_or(0) } else { 0 };
     if at < 120 {
         return flat;
     }
@@ -431,5 +431,13 @@ mod tests {
         assert_eq!(excerpt("short ranker", &words("ranker")), "short ranker");
         assert_eq!(places("The cart, the CART", &words("cart the")), [0..3, 4..8, 10..13, 14..18]);
         assert_eq!(places("nothing", &words("cart")), Vec::<std::ops::Range<usize>>::new());
+    }
+
+    /// (Lower case as long as the text, but other places in it: the Kelvin sign with "Ⱥ".)
+    #[test]
+    fn a_words_place_is_never_inside_a_letter() {
+        let t = format!("{}\u{212A}\u{23A}\u{23A} ranker", "word ".repeat(40));
+        assert_eq!(t.to_lowercase().len(), t.len());
+        assert_eq!(excerpt(&t, &words("\u{2C65}")), t);
     }
 }

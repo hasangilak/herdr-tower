@@ -951,6 +951,8 @@ impl Panel {
     fn show_full(&mut self, to: super::nav::Scope, window: &mut Window, cx: &mut Context<Self>) {
         let beside = super::mac::Win::of(window).map(|w| w.frame());
         super::open_full(&self.tower.clone(), Some(to), beside, None, true, true, cx);
+        // Opened by Enter: the second of a quick two counts from when it is there.
+        self.tower.update(cx, |t, _| t.entered = t.entered.map(|_| Instant::now()));
     }
 
     /// A bare digit answers the open card of the view showing (1 is its
