@@ -46,7 +46,7 @@ impl Tower for Daemon {
     }
 
     fn take_back(&self, id: &str) -> Result<Value, Refused> {
-        Daemon::take_back(self, id, true)
+        Daemon::take_back(self, id, &super::asks::Word::Tap)
     }
 
     fn dismiss(&self, id: &str) -> Result<Value, Refused> {

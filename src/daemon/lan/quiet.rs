@@ -742,10 +742,10 @@ mod tests {
         }
         fn take_back(&self, id: &str) -> Result<Value, Refused> {
             if !crate::decisions::is_id(id) {
-                let p = self.asks.take_back(id, true).map_err(|why| Refused::NotBack { id: id.to_string(), why })?;
+                let p = self.asks.take_back(id, &crate::daemon::asks::Word::Tap).map_err(|why| Refused::NotBack { id: id.to_string(), why })?;
                 return Ok(json!({ "ok": true, "id": id, "state": "open", "taken_back": [p.session] }));
             }
-            self.decisions.take_back_with(id, true, &self.asks, &|_| Err(crate::daemon::asks::NotBack::WentIn(Some(7_000))))
+            self.decisions.take_back_with(id, &crate::daemon::asks::Word::Tap, &self.asks, &|_| Err(crate::daemon::asks::NotBack::WentIn(Some(7_000))))
         }
         fn dismiss(&self, id: &str) -> Result<Value, Refused> {
             self.decisions.dismiss_with(id, &self.asks)

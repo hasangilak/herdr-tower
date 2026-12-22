@@ -305,26 +305,41 @@ pub fn ask_as(to: &Target, text: &str, radar: &str, source: &str) -> Result<()> 
     if to.space.is_none() {
         crate::activity::start();
     }
-    asked_now(&to.name, text);
+    told(&to.name, text, crate::history::now_ms());
     let (text, source, space) = (text.to_string(), source.to_string(), to.space.clone());
     crate::history::later(move || crate::history::record_request(&text, &source, space));
     Ok(())
 }
 
-/// What the user last asked each brain (by its name), and when: what that
-/// brain passes on to a session may be their answer (`Asks::relayed`).
-fn asked() -> &'static std::sync::Mutex<std::collections::HashMap<String, (u64, String)>> {
-    static ASKED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, (u64, String)>>> = std::sync::OnceLock::new();
-    ASKED.get_or_init(Default::default)
+/// The last things the user said to each brain (by its name) and to each
+/// session (by its terminal), and when, oldest first.
+fn told_lately() -> &'static std::sync::Mutex<std::collections::HashMap<String, Vec<(u64, String)>>> {
+    static TOLD: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Vec<(u64, String)>>>> = std::sync::OnceLock::new();
+    TOLD.get_or_init(Default::default)
 }
 
-fn asked_now(brain: &str, text: &str) {
-    asked().lock().unwrap_or_else(|e| e.into_inner()).insert(brain.to_string(), (crate::history::now_ms(), text.to_string()));
+/// How many are kept of each.
+const TOLD_KEPT: usize = 12;
+
+/// The user said `text` to `who` at `at_ms`.
+pub fn told(who: &str, text: &str, at_ms: u64) {
+    let mut all = told_lately().lock().unwrap_or_else(|e| e.into_inner());
+    let mine = all.entry(who.to_string()).or_default();
+    mine.push((at_ms, text.to_string()));
+    let over = mine.len().saturating_sub(TOLD_KEPT);
+    mine.drain(..over);
 }
 
-/// When the user last asked the brain called `brain`, and what (in this run of the daemon).
+/// What the user said to `who` lately, and when (in this run of the daemon):
+/// whether words a session gives as the user's are theirs (`Asks::take_back`).
+pub fn heard(who: &str) -> Vec<(u64, String)> {
+    told_lately().lock().unwrap_or_else(|e| e.into_inner()).get(who).cloned().unwrap_or_default()
+}
+
+/// When the user last asked the brain called `brain`, and what: what it
+/// passes on to a session may be their answer (`Asks::relayed`).
 pub fn last_asked(brain: &str) -> Option<(u64, String)> {
-    asked().lock().unwrap_or_else(|e| e.into_inner()).get(brain).cloned()
+    heard(brain).pop()
 }
 
 /// A note after a request that reads as separate tasks for different
@@ -590,6 +605,17 @@ pub fn brain_dir_exists() -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_last_things_the_user_said_are_kept_for_each() {
+        use crate::brain::{TOLD_KEPT, heard, last_asked, told};
+        for n in 0..TOLD_KEPT as u64 + 3 {
+            told("tower-told-test", &format!("number {n}"), n);
+        }
+        let all = heard("tower-told-test");
+        assert_eq!((all.len(), all[0].0, last_asked("tower-told-test")), (TOLD_KEPT, 3, Some((TOLD_KEPT as u64 + 2, format!("number {}", TOLD_KEPT + 2)))));
+        assert!(heard("tower-told-other").is_empty() && last_asked("tower-told-other").is_none());
+    }
+
     #[test]
     fn a_brain_on_the_default_account_opens_links_through_cca_open() {
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();

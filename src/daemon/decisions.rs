@@ -1320,19 +1320,23 @@ impl Decisions {
     /// `tower take-back <decision>`, Undo on its card: what of its answer is
     /// still on its way (a reply that waits for its session's turn to end, an
     /// instruction in the queue: `cancel` takes that out of it) never goes in,
-    /// and the decision waits for the user again. `theirs`: the user did it,
-    /// or said so. Refused when all of it went in already, saying when.
-    pub fn take_back_with(&self, id: &str, theirs: bool, asks: &Asks, cancel: &dyn Fn(u64) -> Result<(), super::asks::NotBack>) -> Result<Value, Refused> {
+    /// and the decision waits for the user again. `word`: on whose. Refused
+    /// when all of it went in already, saying when.
+    pub fn take_back_with(&self, id: &str, word: &super::asks::Word, asks: &Asks, cancel: &dyn Fn(u64) -> Result<(), super::asks::NotBack>) -> Result<Value, Refused> {
         use super::asks::NotBack;
         let Some(d) = self.get(id) else { return Err(Refused::Unknown(id.to_string())) };
         let refused = |why: NotBack| Refused::NotBack { id: id.to_string(), why };
         let (mut back, mut waits, mut went) = (vec![], vec![], None);
+        let mut words = d.answer.clone();
         for v in &d.via {
             let r = match (&v.question, v.queue) {
-                (Some(q), _) => asks.take_back(q, theirs).map(|_| ()),
+                (Some(q), _) => asks.pull(q, word).map(|p| {
+                    if words.trim().is_empty() {
+                        words = p.text;
+                    }
+                }),
                 // (What is in the queue for a card is the user's word.)
-                (None, Some(_)) if !theirs => Err(NotBack::TheUsers),
-                (None, Some(n)) => cancel(n).map(|_| waits.push(decisions::Who::new(&v.session, &v.name))),
+                (None, Some(n)) => word.allows(false, d.closed_ms.unwrap_or(0)).and_then(|_| cancel(n)).map(|_| waits.push(decisions::Who::new(&v.session, &v.name))),
                 (None, None) => continue,
             };
             match r {
@@ -1347,9 +1351,11 @@ impl Decisions {
             return Err(refused(NotBack::WentIn(went.or(given))));
         }
         if !waits.is_empty() {
-            let why = format!("Your answer was taken back before it went in: \"{}\"", crate::gist::cut_at_word(d.answer.trim(), 160));
+            let why = word.why(&d.answer);
             self.change(|b, now| b.answer_back(id, &waits, &why, now));
         }
+        let who: Vec<&str> = d.via.iter().filter(|v| back.contains(&v.session)).map(|v| if v.name.is_empty() { v.session.as_str() } else { v.name.as_str() }).collect();
+        asks.told_back(word, &back[0], &who.join(" and "), &words);
         let went: Vec<&str> = d.via.iter().map(|v| v.session.as_str()).filter(|s| !back.iter().any(|b| b == s)).collect();
         Ok(json!({ "ok": true, "id": id, "state": self.get(id).map(|d| d.state.word()), "taken_back": back, "went_in": went }))
     }

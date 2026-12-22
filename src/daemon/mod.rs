@@ -630,6 +630,7 @@ impl Daemon {
         eprintln!("[terminal] {address} ({name}): the user typed in its terminal: {}", crate::agenda::clip(&words, 120));
         // What the tower has waiting for it may say what the user just did: checked before it goes.
         self.sendq.user_said(address, &words, ev.at_ms);
+        brain::told(address, &words, ev.at_ms);
         // A card a brain raised that it waits on may be settled by these words ("i labeled all").
         self.decisions.typed_in(address, &name, &words);
         // "Don't deploy dev until I've merged the rest": the tower's own yes to dev deploys waits too.
@@ -1912,10 +1913,10 @@ impl Daemon {
     }
 
     /// `tower take-back`, Undo on a card: an answer that is still on its way
-    /// (`Decisions::take_back_with`, `Asks::take_back`). `theirs`: the user's own act or word.
-    fn take_back(&self, id: &str, theirs: bool) -> Result<serde_json::Value, decisions::Refused> {
+    /// (`Decisions::take_back_with`, `Asks::take_back`), on whose `word`.
+    fn take_back(&self, id: &str, word: &asks::Word) -> Result<serde_json::Value, decisions::Refused> {
         if !crate::decisions::is_id(id) {
-            let p = self.asks.take_back(id, theirs).map_err(|why| decisions::Refused::NotBack { id: id.to_string(), why })?;
+            let p = self.asks.take_back(id, word).map_err(|why| decisions::Refused::NotBack { id: id.to_string(), why })?;
             return Ok(serde_json::json!({ "ok": true, "id": id, "state": "open", "taken_back": [p.session], "went_in": [], "own": p.own }));
         }
         let cancel = |n: u64| match self.sendq.cancel(n) {
@@ -1925,18 +1926,23 @@ impl Daemon {
                 _ => None,
             })),
         };
-        self.decisions.take_back_with(id, theirs, &self.asks, &cancel)
+        self.decisions.take_back_with(id, word, &self.asks, &cancel)
     }
 
     /// `take_back`, as a request asks for it: a session (a space's tower
-    /// too) takes back what is the user's only with their words.
+    /// too) takes back what is the user's only with words they said to it
+    /// since they answered.
     fn take_back_said(&self, id: &str, said: &str, by: &str, from: Option<&str>) -> Response {
-        // (From a terminal of the user's own, with no session in it, it is theirs.)
-        let session = by.trim().is_empty() && from.is_some_and(|f| brains::name_at(f).is_some() || self.shared.with(|s| s.agents.iter().any(|a| a.address == f)));
-        if session && !said.trim().is_empty() {
-            eprintln!("[questions] {} takes back the answer to {id} at the user's word: \"{}\"", from.unwrap_or("?"), crate::agenda::clip(said.trim(), 160));
-        }
-        match self.take_back(id, !session || !said.trim().is_empty()) {
+        let brain = from.and_then(brains::name_at);
+        // (By its name for a brain, by its terminal for any other session, as `brain::heard` has them.)
+        let session = brain.clone().or_else(|| from.filter(|f| self.shared.with(|s| s.agents.iter().any(|a| a.address == *f))).map(String::from));
+        let word = match session {
+            _ if !by.trim().is_empty() => asks::Word::Tap,
+            None => asks::Word::Terminal,
+            Some(_) if said.trim().is_empty() => asks::Word::Tower,
+            Some(s) => asks::Word::Said { who: if brain.is_some() { "the tower".into() } else { s.clone() }, words: said.trim().into(), heard: brain::heard(&s) },
+        };
+        match self.take_back(id, &word) {
             Ok(v) => Response { ok: true, error: None, state: Some(v) },
             Err(e) => Response::err(e),
         }

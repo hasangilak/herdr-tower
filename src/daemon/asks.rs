@@ -94,6 +94,58 @@ pub struct Pulled {
     pub own: bool,
 }
 
+/// On whose word an answer is taken back.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Word {
+    /// A session's own doing: only what is the tower's own.
+    Tower,
+    /// The user's own tap, on the Mac or the phone.
+    Tap,
+    /// A session (`who`) says the user told it so, in `words`; `heard`: what
+    /// the user said to it lately, and when.
+    Said { who: String, words: String, heard: Vec<(u64, String)> },
+    /// Typed in a terminal the tower knows no session in: most likely the user's own.
+    Terminal,
+}
+
+impl Word {
+    /// Whether an answer given at `at_ms` may be taken back on it (`own`: the
+    /// tower's). The user's words must be theirs, said since they answered.
+    pub fn allows(&self, own: bool, at_ms: u64) -> Result<(), NotBack> {
+        match self {
+            _ if own => Ok(()),
+            Word::Tap | Word::Terminal => Ok(()),
+            Word::Tower => Err(NotBack::TheUsers),
+            Word::Said { words, heard, .. } if heard.iter().any(|(at, said)| *at >= at_ms && quotes(said, words)) => Ok(()),
+            Word::Said { .. } => Err(NotBack::NotTheirWords),
+        }
+    }
+
+    /// The user's act or word, not the tower's own doing.
+    fn theirs(&self) -> bool {
+        *self != Word::Tower
+    }
+
+    /// What the card says of the user's answer `text`: that it was taken
+    /// back, and by whom, unless they did it themselves right there.
+    pub fn why(&self, text: &str) -> String {
+        let text = crate::gist::cut_at_word(text.trim(), 160);
+        match self {
+            Word::Said { who, words, .. } => format!("Your answer was taken back before it went in: \"{text}\". By {who}, as you told it: \"{}\"", crate::gist::cut_at_word(words.trim(), 160)),
+            Word::Terminal => format!("Your answer was taken back before it went in: \"{text}\". It was done in a terminal, with `tower take-back`"),
+            _ => format!("Your answer was taken back before it went in: \"{text}\""),
+        }
+    }
+}
+
+/// Whether `words` stand in what the user `said`, word for word (case and
+/// signs aside): two or more in a row, or all they said.
+fn quotes(said: &str, words: &str) -> bool {
+    let plain = |s: &str| s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect::<Vec<_>>();
+    let (said, words) = (plain(said), plain(words));
+    !words.is_empty() && (said == words || words.len() > 1 && said.windows(words.len()).any(|w| w == words))
+}
+
 /// Why an answer can't be taken back.
 #[derive(Debug, Clone, PartialEq)]
 pub enum NotBack {
@@ -101,6 +153,8 @@ pub enum NotBack {
     WentIn(Option<u64>),
     /// It is the user's, and a session asked without their word.
     TheUsers,
+    /// The words a session gave aren't the user's, or not since they answered.
+    NotTheirWords,
 }
 
 impl NotBack {
@@ -110,6 +164,9 @@ impl NotBack {
             NotBack::WentIn(Some(at)) => format!("Not taken back: the answer to {id} went in already, at {}", crate::spaces::chrono_hm(*at)),
             NotBack::WentIn(None) => format!("Not taken back: no answer to {id} waits to go in. If it was answered, the answer went in already"),
             NotBack::TheUsers => format!("Not taken back: the answer to {id} is the user's own. Take it back only when they say so, with their words: --user-said \"…\""),
+            NotBack::NotTheirWords => format!(
+                "Not taken back: the answer to {id} is the user's own, and those words aren't in what they told you since they gave it. Quote them as they said it (--user-said \"…\"), or leave it: they have Undo on its card"
+            ),
         }
     }
 }
@@ -135,6 +192,24 @@ impl Reply {
         }
     }
 
+    /// What is typed. It waited through a turn of its own, which may have
+    /// ended with another question, so it says what it answers, as an answer
+    /// that goes through the queue does. (A command stays one.)
+    fn words(&self) -> String {
+        let asked = self.asked.split_whitespace().collect::<Vec<_>>().join(" ");
+        if asked.is_empty() || self.text.trim_start().starts_with(['/', '!']) {
+            return self.text.clone();
+        }
+        format!("About \"{}\": {}", clip(&asked, 200), self.text)
+    }
+
+    /// Whether this look can't say if it is too old: it says nothing of
+    /// since when the session is idle (`since`; a row of `hc ls` doesn't), and
+    /// counted from the answer it would be. The next look says.
+    fn unsure(&self, now_ms: u64, since: Option<u64>) -> bool {
+        self.turn.is_some() && since.is_none() && now_ms.saturating_sub(self.at_ms) > REPLY_TTL_MS
+    }
+
     /// Why it no longer goes in: the session has stopped and started again on
     /// its own since it was queued (a new turn), or the turn it waited for
     /// ended long ago. `since`: when `status` began, as Herdr says. In that
@@ -148,6 +223,9 @@ impl Reply {
             if !status.ready() {
                 return None;
             }
+        }
+        if self.unsure(now_ms, since) {
+            return None;
         }
         let from = since.filter(|t| status.ready() && *t <= now_ms).map_or(self.at_ms, |t| t.max(self.at_ms));
         (now_ms.saturating_sub(from) > REPLY_TTL_MS).then_some("the tower could only have typed it more than half an hour late")
@@ -1064,7 +1142,7 @@ impl Asks {
                 self.inner.lock().unwrap_or_else(|e| e.into_inner()).went_on.remove(address);
             }
             if let Some(r) = self.due_reply(address, status, turn_of(t), hc::created_ms(t), t["status_ms"].as_u64(), crate::history::now_ms()) {
-                match type_into(address, &r.text) {
+                match type_into(address, &r.words()) {
                     Ok(()) => {
                         eprintln!("[questions] {address}: the waiting reply to {} went in", r.set);
                         self.inner.lock().unwrap_or_else(|e| e.into_inner()).replied(&r.set);
@@ -1253,7 +1331,7 @@ impl Asks {
             };
             match why {
                 Some(why) => (None, i.replies.remove(address).map(|r| (r, why))),
-                None if status.ready() => (i.replies.remove(address), None),
+                None if status.ready() && !r.unsure(now_ms, since) => (i.replies.remove(address), None),
                 None => return None,
             }
         };
@@ -1266,19 +1344,36 @@ impl Asks {
 
     /// The answer to the question `id` that still waits for its session's
     /// turn to end is taken back: it never goes in, and its card is open
-    /// again, saying so. The user's own only by them (`theirs`: they did it,
-    /// or said so); the tower may take back its own, and decide it anew
-    /// (else it is the user's, as ever when no word comes in time).
+    /// again, saying so. The user's own only on their `word`; the tower may
+    /// take back its own, and decide it anew (else it is the user's, as ever
+    /// when no word comes in time). Not done by them on a card: the card says
+    /// who did it, and from a terminal they are told as well.
     /// One look and one step with `due_reply`: it goes in or it is taken back.
-    pub fn take_back(&self, id: &str, theirs: bool) -> Result<Pulled, NotBack> {
+    pub fn take_back(&self, id: &str, word: &Word) -> Result<Pulled, NotBack> {
+        let p = self.pull(id, word)?;
+        if !p.own {
+            self.told_back(word, &p.session, if p.name.is_empty() { &p.session } else { &p.name }, &p.text);
+        }
+        Ok(p)
+    }
+
+    /// The user's answer `text` was taken back in a terminal, maybe not by
+    /// them: they are told, once for a card whoever it went to (`who`).
+    pub(super) fn told_back(&self, word: &Word, address: &str, who: &str, text: &str) {
+        if *word == Word::Terminal {
+            self.tell(address, &format!("Your answer to {who} was taken back in a terminal (`tower take-back`), before it went in. Its card is open again.\n\nYou wrote: \"{}\"", text.trim()));
+        }
+    }
+
+    /// `take_back`, without telling anyone: a decision's answer may have gone to several sessions.
+    pub(super) fn pull(&self, id: &str, word: &Word) -> Result<Pulled, NotBack> {
+        let theirs = word.theirs();
         let (r, address, set) = {
             let mut i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let Some((address, own)) = i.replies.iter().find(|(_, r)| r.set == id).map(|(a, r)| (a.clone(), r.own)) else {
+            let Some((address, own, at_ms)) = i.replies.iter().find(|(_, r)| r.set == id).map(|(a, r)| (a.clone(), r.own, r.at_ms)) else {
                 return Err(NotBack::WentIn(i.went_in.iter().rev().find(|(s, _)| s == id).map(|(_, at)| *at)));
             };
-            if !own && !theirs {
-                return Err(NotBack::TheUsers);
-            }
+            word.allows(own, at_ms)?;
             let Some(mut r) = i.replies.remove(&address) else { return Err(NotBack::WentIn(None)) };
             // Its card: still there, over since its session was seen at work, or (after a restart) as the reply kept it.
             let at = i.sets.iter().position(|s| s.id == id);
@@ -1303,9 +1398,8 @@ impl Asks {
             }
             (r, address, set)
         };
-        eprintln!("[questions] {address}: the waiting reply to {id} is taken back ({})", if r.own { "the tower's own" } else { "the user's" });
-        let words = clip(r.text.trim(), 160);
-        let why = if r.own { format!("The tower's answer was taken back before it went in: \"{words}\"") } else { format!("Your answer was taken back before it went in: \"{words}\"") };
+        eprintln!("[questions] {address}: the waiting reply to {id} is taken back ({}; {word:?})", if r.own { "the tower's own" } else { "the user's" });
+        let why = if r.own { format!("The tower's answer was taken back before it went in: \"{}\"", clip(r.text.trim(), 160)) } else { word.why(&r.text) };
         let back = || self.decisions.get().is_some_and(|d| d.answer_back(id, &why));
         let there = back();
         self.publish();
@@ -5317,7 +5411,8 @@ pub(super) mod tests {
         assert_eq!(r.stale(2_000, Some(5), &SessionStatus::parse("idle"), None), None, "that turn ended: it goes in");
         assert!(r.stale(2_000, Some(5), &SessionStatus::parse("working"), None).is_some(), "stopped and started again on its own");
         assert!(r.stale(2_000, Some(6), &SessionStatus::parse("idle"), None).is_some(), "a turn of its own since");
-        assert!(r.stale(1_000 + REPLY_TTL_MS + 1, Some(4), &SessionStatus::Idle, None).is_some(), "too old");
+        assert!(r.stale(1_000 + REPLY_TTL_MS + 1, Some(4), &SessionStatus::Idle, Some(1_000)).is_some(), "too old");
+        assert_eq!(r.stale(1_000 + REPLY_TTL_MS + 1, Some(5), &SessionStatus::Idle, None), None, "idle since when? the next look says");
         assert_eq!(Reply { turn: None, ..r.clone() }.stale(2_000, None, &SessionStatus::Idle, None), None);
 
         let (a, _) = asks();
@@ -5336,7 +5431,7 @@ pub(super) mod tests {
         a.seen("t5", &Value::Null, &SessionStatus::Gone);
         assert!(a.inner.lock().unwrap_or_else(|e| e.into_inner()).replies.is_empty(), "the session is gone: dropped");
         a.inner.lock().unwrap_or_else(|e| e.into_inner()).replies.insert("t5".into(), r);
-        assert_eq!(a.due_reply("t5", &SessionStatus::parse("done"), Some(5), None, None, 1_000 + REPLY_TTL_MS + 1), None);
+        assert_eq!(a.due_reply("t5", &SessionStatus::parse("done"), Some(5), None, Some(1_000), 1_000 + REPLY_TTL_MS + 1), None);
         assert!(a.inner.lock().unwrap_or_else(|e| e.into_inner()).replies.is_empty(), "too old: dropped");
     }
 
@@ -5497,7 +5592,7 @@ pub(super) mod tests {
                     "{at}: {line}"
                 );
                 let told = user.lock().unwrap().len();
-                let p = a.take_back(&q.id, true).unwrap();
+                let p = a.take_back(&q.id, &Word::Tap).unwrap();
                 assert_eq!((p.session.as_str(), p.text.as_str(), p.own), ("tw-tb1", "Open it.", false), "{at}");
                 // Its own timer, and the next looks at a session that works on (nobody typed there): nothing closes it again.
                 a.seen("tw-tb1", &at_work(4), &working);
@@ -5513,7 +5608,7 @@ pub(super) mod tests {
                 // The turn ends: nothing goes in.
                 let done = SessionStatus::parse("done");
                 assert_eq!(a.due_reply("tw-tb1", &done, Some(5), Some(1), Some(1), 2), None, "{at}");
-                assert!(matches!(a.take_back(&q.id, true), Err(NotBack::WentIn(None))), "{at}: once");
+                assert!(matches!(a.take_back(&q.id, &Word::Tap), Err(NotBack::WentIn(None))), "{at}: once");
             }
         }
     }
@@ -5538,7 +5633,7 @@ pub(super) mod tests {
                 one.due_reply("t5", &SessionStatus::parse("done"), Some(5), Some(1), Some(now), now).is_some()
             });
             gate.wait();
-            let taken = two.take_back("q1", true).is_ok();
+            let taken = two.take_back("q1", &Word::Tap).is_ok();
             let goes = goes.join().unwrap();
             assert!(goes != taken, "round {n}: went in {goes}, taken back {taken}");
             if goes { went += 1 } else { back += 1 }
@@ -5552,15 +5647,136 @@ pub(super) mod tests {
     fn an_answer_that_went_in_and_one_that_is_the_users_stay() {
         let (a, d, _) = deciding(|| crate::tell::Level::Decisions);
         let q = answered_at_work(&a, "tw-tb2", "Open it.", true);
-        assert_eq!(a.take_back(&q.id, false), Err(NotBack::TheUsers));
+        assert_eq!(a.take_back(&q.id, &Word::Tower), Err(NotBack::TheUsers));
         assert_eq!(a.waiting_answers().len(), 1, "it waits on");
         assert!(NotBack::TheUsers.say(&q.id).contains("--user-said"));
         assert!(a.due_reply("tw-tb2", &SessionStatus::parse("done"), Some(5), Some(1), Some(1), 2).is_some());
         a.inner.lock().unwrap().replied(&q.id);
-        let Err(NotBack::WentIn(Some(at))) = a.take_back(&q.id, true) else { panic!("it went in") };
+        let Err(NotBack::WentIn(Some(at))) = a.take_back(&q.id, &Word::Tap) else { panic!("it went in") };
         let said = NotBack::WentIn(Some(at)).say(&q.id);
         assert_eq!(said, format!("Not taken back: the answer to {} went in already, at {}", q.id, crate::spaces::chrono_hm(at)));
         assert!(d.get(&d.answered_by(&q.id).unwrap()).unwrap().again.is_none());
+    }
+
+    /// An answer given in an hour's turn, and that turn ends with another
+    /// question: what goes in says what it answers. (A bare "Yes, go ahead"
+    /// is read as the answer to what was asked last.)
+    #[test]
+    fn a_reply_that_waited_says_what_it_answers() {
+        let hour = 3_600_000;
+        for (restarted, heard_first) in [(false, false), (false, true), (true, true)] {
+            let (a, _, _) = deciding(|| crate::tell::Level::Decisions);
+            let q = answered_at_work(&a, "tw-r86a", "Yes, go ahead.", true);
+            let now = crate::history::now_ms();
+            a.inner.lock().unwrap().replies.get_mut("tw-r86a").unwrap().at_ms = now - hour;
+            a.seen("tw-r86a", &at_work(4), &SessionStatus::parse("working"));
+            if restarted {
+                let mut i = a.inner.lock().unwrap();
+                let r = serde_json::to_string(&i.replies).unwrap();
+                i.replies = serde_json::from_str(&r).unwrap();
+            }
+            // Its turn ends, with a question of its own.
+            let mut other = questions::text_set("tw-r86a", "shop", "The backup is made. Shall I drop the old orders table now?", "");
+            other.at_ms = now;
+            if heard_first {
+                a.asked_after(other.clone(), false);
+                assert!(a.get(&other.id).is_some_and(|s| s.state.phase == Phase::Open), "its new question is open");
+            }
+            let r = a.due_reply("tw-r86a", &SessionStatus::parse("done"), Some(5), Some(1), Some(now), now).unwrap();
+            assert_eq!(r.words(), format!("About \"{}\": Yes, go ahead.", q.title), "restarted {restarted}, its question heard first {heard_first}");
+        }
+        let r = |asked: &str, text: &str| Reply { asked: asked.into(), text: text.into(), ..waits(1, false) }.words();
+        assert_eq!(r("Shall I\n compact  first?", "yes"), "About \"Shall I compact first?\": yes");
+        assert_eq!(r("Shall I compact first?", "/compact"), "/compact", "a command stays one");
+        assert_eq!(r("", "yes"), "yes", "one an older tower kept doesn't say");
+    }
+
+    /// A look that doesn't say since when the session is idle can't say that
+    /// an old answer is too old: it waits for the next one, and goes in or not by that.
+    #[test]
+    fn a_look_that_says_less_throws_no_answer_away() {
+        let (now, done, long) = (crate::history::now_ms(), SessionStatus::parse("done"), 3 * 3_600_000);
+        for turn in [None, Some(5)] {
+            let (a, heard, _) = listening();
+            a.inner.lock().unwrap().replies.insert("t5".into(), waits(now - long, false));
+            assert_eq!(a.due_reply("t5", &done, turn, None, None, now), None);
+            assert!(a.inner.lock().unwrap().replies.contains_key("t5") && heard.lock().unwrap().is_empty(), "{turn:?}: it waits");
+            assert!(a.due_reply("t5", &done, Some(5), Some(1), Some(now - 60_000), now).is_some(), "{turn:?}: idle for a minute");
+            a.inner.lock().unwrap().replies.insert("t5".into(), waits(now - long, false));
+            assert_eq!(a.due_reply("t5", &done, Some(5), Some(1), Some(now - 31 * 60_000), now), None);
+            assert!(heard.lock().unwrap()[0].contains("more than half an hour late"), "{turn:?}: idle too long");
+        }
+    }
+
+    /// A session takes back the user's answer only with words they said to
+    /// it since they gave it; the card says who did it, and with which words.
+    #[test]
+    fn the_users_answer_is_taken_back_only_on_words_of_theirs() {
+        let (a, d, user) = deciding(|| crate::tell::Level::Decisions);
+        let q = answered_at_work(&a, "tw-r86b", "Yes, go ahead.", true);
+        let id = d.for_question(&q.id)[0].clone();
+        d.change(|b, _| b.note_via(&id, vec![via(&q)]));
+        let at = a.inner.lock().unwrap().replies["tw-r86b"].at_ms;
+        let said = |words: &str, heard: &[(u64, &str)]| Word::Said { who: "the tower".into(), words: words.into(), heard: heard.iter().map(|(t, w)| (*t, w.to_string())).collect() };
+        let theirs = "hm wait, take that answer back please. I want to look at it first";
+        for (words, heard) in [
+            ("x", &[(at + 5, theirs)][..]),
+            ("take that answer back", &[]),
+            ("take that answer back", &[(at - 1, theirs)]),
+            ("the user wants it back", &[(at + 5, theirs)]),
+            ("wait", &[(at + 5, theirs)]),
+            ("  ", &[(at + 5, theirs)]),
+        ] {
+            assert_eq!(a.take_back(&q.id, &said(words, heard)).map(|_| ()), Err(NotBack::NotTheirWords), "\"{words}\" of {heard:?}");
+            let e = d.take_back_with(&id, &said(words, heard), &a, &|_| panic!("nothing in the queue")).unwrap_err();
+            assert!(matches!(e, super::super::decisions::Refused::NotBack { why: NotBack::NotTheirWords, .. }), "\"{words}\" of {heard:?}: {e}");
+        }
+        assert_eq!(a.waiting_answers().len(), 1, "it waits on");
+        let told = user.lock().unwrap().len();
+        a.take_back(&q.id, &said("Take that answer back, please", &[(at - 9, "yes"), (at + 5, theirs), (at + 9, "and the footer?")])).unwrap();
+        assert_eq!(d.get(&id).unwrap().again.unwrap().why, "Your answer was taken back before it went in: \"Yes, go ahead.\". By the tower, as you told it: \"Take that answer back, please\"");
+        assert_eq!(user.lock().unwrap().len(), told, "they said it themselves");
+        // A word is enough when it is all they said.
+        assert!(said("Stop!", &[(at, "stop")]).allows(false, at).is_ok());
+    }
+
+    /// Taken back in a terminal the tower knows no session in: the card says
+    /// so, and the user is told, once for a card, with what they had written.
+    #[test]
+    fn an_answer_taken_back_in_a_terminal_is_told() {
+        for by_card in [false, true] {
+            let (a, d, user) = deciding(|| crate::tell::Level::Decisions);
+            let (one, two) = (answered_at_work(&a, "tw-r86d", "Yes, go ahead.", true), answered_at_work(&a, "tw-r86e", "Yes, go ahead.", true));
+            let id = d.for_question(&one.id)[0].clone();
+            let told = user.lock().unwrap().len();
+            if by_card {
+                d.change(|b, _| b.note_via(&id, vec![via(&one), via(&two)]));
+                d.take_back_with(&id, &Word::Terminal, &a, &|_| panic!("nothing in the queue")).unwrap();
+            } else {
+                a.take_back(&one.id, &Word::Terminal).unwrap();
+            }
+            assert!(d.get(&id).unwrap().again.unwrap().why.ends_with("It was done in a terminal, with `tower take-back`"));
+            let heard = user.lock().unwrap()[told..].to_vec();
+            assert!(heard.len() == 1 && heard[0].contains("was taken back in a terminal") && heard[0].contains("You wrote: \"Yes, go ahead.\""), "{by_card}: {heard:?}");
+            assert_eq!(heard[0].contains("shop and shop"), by_card);
+        }
+    }
+
+    /// Where a card's answer went: as the reply to `q`.
+    fn via(q: &QuestionSet) -> crate::decisions::Via {
+        crate::decisions::Via { session: q.session.clone(), name: q.name.clone(), question: Some(q.id.clone()), queue: None }
+    }
+
+    /// What is typed fails after it was taken out: it can't be taken back as well, and the card stays answered.
+    #[test]
+    fn a_reply_on_its_way_in_is_no_longer_there_to_take_back() {
+        let (a, d, _) = deciding(|| crate::tell::Level::Decisions);
+        let q = answered_at_work(&a, "tw-r86c", "Yes, go ahead.", true);
+        let r = a.due_reply("tw-r86c", &SessionStatus::parse("done"), Some(5), Some(1), Some(1), 2).unwrap();
+        assert_eq!(a.take_back(&q.id, &Word::Tap).unwrap_err(), NotBack::WentIn(None));
+        a.not_in("tw-r86c", &r, "it could not be typed into its terminal");
+        assert!(d.get(&d.answered_by(&q.id).unwrap()).unwrap().again.is_none());
+        assert!(a.waiting_answers().is_empty());
     }
 
     /// One card, two sessions: in one the answer is, the other still works.
@@ -5571,21 +5787,20 @@ pub(super) mod tests {
         let (one, two) = (answered_at_work(&a, "tw-tb4", "Open it.", true), answered_at_work(&a, "tw-tb5", "Open it.", true));
         let id = d.for_question(&one.id)[0].clone();
         assert_eq!(d.for_question(&two.id), [id.clone()], "the same question: one card");
-        let via = |q: &QuestionSet| crate::decisions::Via { session: q.session.clone(), name: q.name.clone(), question: Some(q.id.clone()), queue: None };
         d.change(|b, _| b.note_via(&id, vec![via(&one), via(&two)]));
         // The first one's turn ends: its answer is typed, its card over.
         assert!(a.due_reply("tw-tb4", &SessionStatus::parse("done"), Some(5), Some(1), Some(1), 2).is_some());
         a.inner.lock().unwrap().replied(&one.id);
         a.close_where("tw-tb4", |s| s.id == one.id, |_| CloseWhy::AnsweredHere, true);
         let never = |_: u64| -> Result<(), NotBack> { panic!("nothing of it is in the queue") };
-        let v = d.take_back_with(&id, true, &a, &never).unwrap();
+        let v = d.take_back_with(&id, &Word::Tap, &a, &never).unwrap();
         assert_eq!((v["taken_back"].clone(), v["went_in"].clone(), v["state"].as_str()), (json!(["tw-tb5"]), json!(["tw-tb4"]), Some("open")), "{v}");
         let card = d.get(&id).unwrap();
         assert_eq!(card.sessions.iter().map(|w| w.address.as_str()).collect::<Vec<_>>(), ["tw-tb5"]);
         // Again: all of it that could be is taken back, the rest went in.
-        let e = d.take_back_with(&id, true, &a, &never).unwrap_err();
+        let e = d.take_back_with(&id, &Word::Tap, &a, &never).unwrap_err();
         assert!(matches!(&e, super::super::decisions::Refused::NotBack { why: NotBack::WentIn(Some(_)), .. }), "{e}");
-        assert!(d.take_back_with("d000000000000", true, &a, &never).is_err());
+        assert!(d.take_back_with("d000000000000", &Word::Tap, &a, &never).is_err());
     }
 
     /// A card a brain raised: its answer is an instruction in the send queue.
@@ -5612,8 +5827,8 @@ pub(super) mod tests {
                 if waits { Ok(()) } else { Err(NotBack::WentIn(Some(7_000))) }
             };
             // A session without the user's word: never.
-            assert!(d.take_back_with(&id, false, &a, &|_| panic!("asked for the user's word first")).is_err());
-            let r = d.take_back_with(&id, true, &a, &cancel);
+            assert!(d.take_back_with(&id, &Word::Tower, &a, &|_| panic!("asked for the user's word first")).is_err());
+            let r = d.take_back_with(&id, &Word::Tap, &a, &cancel);
             let card = d.get(&id).unwrap();
             if waits {
                 assert_eq!(r.unwrap()["taken_back"], json!(["tw-tb6"]));
@@ -5636,7 +5851,7 @@ pub(super) mod tests {
     fn the_towers_own_answer_taken_back_is_decided_anew() {
         let (a, d, user) = deciding(|| crate::tell::Level::Decisions);
         let q = answered_at_work(&a, "tw-tb3", "Open it.", false);
-        assert!(a.take_back(&q.id, false).unwrap().own);
+        assert!(a.take_back(&q.id, &Word::Tower).unwrap().own);
         assert_eq!(a.get(&q.id).unwrap().state, card::SetState::default());
         assert!(d.for_question(&q.id).is_empty() && user.lock().unwrap().is_empty());
         std::thread::sleep(std::time::Duration::from_millis(700));
