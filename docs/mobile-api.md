@@ -819,7 +819,7 @@ API, contract or schema change; something public removed or renamed), or
 anything on the tower's escalate list (secrets, infrastructure, deploys,
 auth, deleting data, money, new dependencies, security); else it is **low
 risk**. A PR a plan predicted carries its prediction's score, read again on
-its own files at its head ("…, which the plan didn't predict" when they
+the files merging it changes ("…, which the plan didn't predict" when they
 show more). Show `score.line` on the chip and the merge card's row (amber
 when `needs_review`); a merge decision's `prs[]` carry it too, and a PR
 that needs review has its line among the merge's `warnings`. The state's
@@ -1057,8 +1057,9 @@ with its `line` under its name, and count its space as at work.
 [{kind: function | type | route | field | column | config | event, name,
 change: removed | renamed | signature | unread, renamed_to, file}],
 dependents: [{repo, file, line, uses, within, text}], searched: [repo
-names], reports: [{verdict: breaks | clean, text, by, at_ms}], sha,
-checked_ms}`: what it changes that others can use, who uses it (the
+names], reports: [{verdict: breaks | clean, text, by, at_ms}], sha, base,
+checked_ms, unread}`: what merging it changes in its base's newest commit
+(`base`) that others can use, who uses it (the
 function each use is in: `within`), and what the reviewer found running
 the dependents' tests. When anything uses what it changes, or a report says
 it breaks, the PR is a breaking change: its `score` says "Needs review: a
@@ -1067,7 +1068,9 @@ formatTotal to formatAmount, used by shop-web src/cart/Total.tsx:4 in
 renderTotal", and the tower never merges it. Show that warning on the
 PR's chip and its merge-card row, in rose; when nothing breaks, show
 "Nothing outside depends on what it changes (…; searched N repos)"
-quietly. A predicted PR has `dependents: [{what, used_by, breaks}]` and
+quietly. `unread: true` (absent otherwise): GitHub hasn't been able to say
+for half an hour or more what merging it changes now, and what stands here
+is from before. A predicted PR has `dependents: [{what, used_by, breaks}]` and
 `outside` (how the planner checked, or that nothing depends on it).
 
 Show "Waiting for you" when `waiting` and `state` is `open`. The Merge
@@ -1546,6 +1549,50 @@ whom, when it wasn't done on a card), and
 when. It isn't new: don't notify it. On `409 went_in`, say that it went in,
 and when (`at_ms`). It goes in or it is taken back, never both.
 
+### A question typed on a card
+
+Typed words that may ask something back ("is it tested?") are read first, a
+few seconds. `POST …/answer` returns at once: `200 {"ok": true, "id", "state":
+"answering", "reading": true}` (`"state": "open"` for a merge card, which
+stays as it is). Then one of three things happens:
+
+- They settle the card ("yes, why not?"): it closes as answered, as ever.
+- They are a question: the card is `open` again with its choices, and its
+  `asked_back` has it. The tower looks for the answer and puts it there.
+- They would settle it, but the card was put on hold meanwhile (or the answer
+  couldn't be carried out): the card is `open`, nothing new is in `asked_back`,
+  and `again` says that the answer didn't go in, with the user's words. (After a
+  hold its `at_ms` is when they typed them: tell it by a change of `again`, not
+  by a later time.)
+
+A session can take the words back while they are read, only when the user told
+it so. The card is `open` then, and `again` says who did it and with which words
+(while a question of theirs waits on the card, `again` keeps that one).
+
+```json
+"asked_back": [{                    // what the user asked on this card, oldest first; [] when nothing
+  "n": 1,                           // its number on this card, also in the lines of `again`
+  "words": "is it tested?",
+  "at_ms": 1794171202515,
+  "answer": "Yes, on two phones.",  // "" while it waits
+  "by": "the tower",                // who answered: "the tower", or a session's name; "" while it waits
+  "answered_ms": 1794171290000      // null while it waits
+}]
+```
+
+**What the app needs for it:** nothing to be safe: `again` carries a line to
+show as it stands, "Waiting for the answer to …", then "You asked …: …" (with
+more than one question a line each, with its number: keep the line breaks; all
+that still wait are there, and the newest answer). An
+answer comes with a new `again.at_ms`, the same as its `answered_ms`, in the
+same event; a card's answers can come in any order. Better
+is to show `asked_back` as a short exchange above the choices. When `answer`
+appears, notify it once: the user asked for it. The question going out isn't
+news. Don't say "answered" for a reply with `"reading": true`; it isn't known
+yet. Undo (`take-back`) works while it is read. `POST
+/v1/questions/{id}/answer` does the same for its card; its own reply is
+unchanged.
+
 ### A mission
 
 Every space is a mission: what it is for, who is in it, what it asks of the
@@ -1920,7 +1967,7 @@ before.
   "program": "claude",               // or "codex"
   "model": "claude-opus-5-5",        // the setting
   "effort": "high",                  // low | medium | high | xhigh | max
-  "choices": {"models": [{"id": "claude-fable-5-2", "label": "Fable 5.2"}, {"id": "claude-opus-5-5", "label": "Opus 5.5"},
+  "choices": {"models": [{"id": "claude-fable-5-2", "label": "Fable 5.2"}, {"id": "claude-opus-5-6", "label": "Opus 5.6"}, {"id": "claude-opus-5-5", "label": "Opus 5.5"},
                          {"id": "claude-sonnet-5-5", "label": "Sonnet 5.5"}, {"id": "claude-haiku-5-5", "label": "Haiku 5.5"}],
               "efforts": ["low", "medium", "high", "xhigh", "max"]},
   "running": [{"brain": "tower", "space": null, "address": "t7", "model": "sonnet", "effort": "medium", "restart": true}],

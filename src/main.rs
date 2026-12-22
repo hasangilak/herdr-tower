@@ -13,6 +13,7 @@ mod accounts;
 mod acts;
 mod agenda;
 mod answers;
+mod asked_back;
 mod active;
 mod activity;
 mod behaviors;
@@ -22,6 +23,7 @@ mod brains;
 mod browsers;
 mod calls;
 mod progress;
+mod reach;
 mod relay;
 mod save;
 mod scoring;
@@ -144,9 +146,10 @@ enum Cmd {
     /// The model the tower's brains run on (the main one, and each space's own), and their effort:
     /// `tower model` (the setting, what each running brain was started with, whether a restart is
     /// needed), `tower model claude-fable-5-2 --effort high`, `tower model --effort xhigh`. Models:
-    /// claude-fable-5-2, claude-opus-5-5 (the default, at high effort), claude-sonnet-5-5,
-    /// claude-haiku-5-5, or any name the program takes. Kept in config.toml (`[brains]`); a change
-    /// applies when a brain starts. `--restart` restarts the brains now.
+    /// claude-fable-5-2, claude-opus-5-6, claude-opus-5-5 (the default, at high effort),
+    /// claude-sonnet-5-5, claude-haiku-5-5, or any name the program takes. Kept in config.toml
+    /// (`[brains]`); a change applies when a brain starts. `--restart` restarts the brains now.
+    /// The sessions the tower opens have their own: `tower session-model`.
     Model {
         /// The model.
         model: Option<String>,
@@ -373,6 +376,22 @@ enum Cmd {
         /// on, off or status (default).
         #[arg(default_value = "status")]
         action: String,
+    },
+    /// The model and effort the Claude sessions the tower opens start on: `tower start`, `tower
+    /// launch`, `tower dispatch`, reviewers, bug spaces' sessions and the planner (`claude --model
+    /// <model> --effort <level>`). `tower session-model` (the setting), `tower session-model "Opus 5.6"
+    /// --effort xhigh`; the default is claude-opus-5-6 at xhigh. `default` leaves it to the account.
+    /// For sessions started from now on: one that runs keeps its own, and no account's default changes.
+    /// `--model` and `--effort` on `tower start` and `tower launch` win. The towers' own: `tower model`.
+    /// `[sessions] model` and `effort` in config.toml.
+    SessionModel {
+        /// A model, or default (the account's own).
+        model: Option<String>,
+        /// low | medium | high | xhigh | max, or default (the account's own).
+        #[arg(long)]
+        effort: Option<String>,
+        #[arg(long)]
+        json: bool,
     },
     /// The model the Claude sessions the tower opens ask for advice, as `/advisor <model>` sets it
     /// (fable by default): `claude --advisor <model>` for each session it starts, and for each it
@@ -624,6 +643,13 @@ enum Cmd {
         /// and why, or that none has it. The services the task's words name count too. `--account` wins.
         #[arg(long = "needs-mcp", value_name = "NAME")]
         needs_mcp: Vec<String>,
+        /// The model it starts on, instead of the sessions' setting (`tower session-model`): Opus 5.6,
+        /// claude-fable-5-2, … (`default`: its account's own).
+        #[arg(long)]
+        model: Option<String>,
+        /// Its effort, likewise: low | medium | high | xhigh | max.
+        #[arg(long)]
+        effort: Option<String>,
         /// Its first task.
         task: Vec<String>,
     },
@@ -695,6 +721,12 @@ enum Cmd {
         /// has it. The services the goal's words name count too.
         #[arg(long = "needs-mcp", value_name = "NAME", conflicts_with = "draft")]
         needs_mcp: Vec<String>,
+        /// The model its sessions start on, instead of the sessions' setting (`tower session-model`).
+        #[arg(long)]
+        model: Option<String>,
+        /// Their effort, likewise: low | medium | high | xhigh | max.
+        #[arg(long)]
+        effort: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -957,6 +989,16 @@ enum Cmd {
         /// What makes a raise of the tower's own moot, in a few words: "PR #12 was closed".
         #[arg(long, default_value = "", conflicts_with = "user_said")]
         why: String,
+    },
+    /// Answer what the user asked back on a decision's card (a `[card]` note has its id): it goes onto
+    /// the card, which stays open for their decision, and is said to them. One to three plain
+    /// sentences, in their language. `--question`: which of their questions on that card, by the
+    /// number in the note; needed as soon as there is more than one.
+    Explain {
+        id: String,
+        #[arg(long)]
+        question: Option<u32>,
+        text: String,
     },
     /// Put a decision on hold (`tower decisions` has its id): it stays listed, under On hold with
     /// your words, but is not counted, not said and not reminded until it is updated (new commits
@@ -1333,6 +1375,7 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::ClaudeCode { action, since, to, changelog, json } => claude_code::cmd(&action, since.as_deref(), to.as_deref(), changelog.as_deref(), json),
         Cmd::TodoTools { action } => todo_tools_cmd(&action),
         Cmd::Advisor { model } => advisor_cmd(&model),
+        Cmd::SessionModel { model, effort, json } => session_model_cmd(model.as_deref(), effort.as_deref(), json),
         Cmd::Scoring { action, value, low, medium, json } => scoring_cmd(&action, value.as_deref(), low, medium, json),
         Cmd::Releases { space, json } => releases_cmd(space.as_deref(), json),
         Cmd::Finding { action, id, from, title, what, repo, places, repro, evidence, url, off_goal, not_same, new, dry_run, bug_sessions, sessions, memory, free_percent, swap_gb, json } => {
@@ -1398,16 +1441,18 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Agents { all } => agents(all),
-        Cmd::Start { account, name, cwd, on, space, new_space, no_watch, agenda, title, plan_id, plan_stage, no_track, no_worktree, no_act, force, needs_mcp, task } => {
+        Cmd::Start { account, name, cwd, on, space, new_space, no_watch, agenda, title, plan_id, plan_stage, no_track, no_worktree, no_act, force, needs_mcp, model, effort, task } => {
+            // A model or effort that is none: refused before a space or a worktree is made for it.
+            let runs = config::RunsOn::of(config::session_model(), model.as_deref(), effort.as_deref())?;
             // Before a space or a worktree is made for it. (On another machine: not this disk's.)
             if on.is_none() {
                 disk::hold_start(force)?;
             }
             let tag = (!no_track).then(|| agenda::Tag { agenda, title: title.unwrap_or_default(), plan_id: plan_id.unwrap_or_default(), stage: plan_stage.unwrap_or_default(), ..Default::default() });
             let space = space.map(|s| spaces::Asked { name: s, new: new_space });
-            start(account.as_deref(), &name, cwd, on.as_deref(), space.as_ref(), no_watch, tag, &task.join(" "), no_worktree, !no_act, force, &needs_mcp)
+            start(account.as_deref(), &name, cwd, on.as_deref(), space.as_ref(), no_watch, tag, &task.join(" "), no_worktree, !no_act, force, &needs_mcp, &runs)
         }
-        Cmd::Launch { goal, setup, name, force, dry_run, draft, adjust, prior, repo, title, done_when, account, plan, review, no_review, story_file, needs_mcp, json } => {
+        Cmd::Launch { goal, setup, name, force, dry_run, draft, adjust, prior, repo, title, done_when, account, plan, review, no_review, story_file, needs_mcp, model, effort, json } => {
             let goal = goal.join(" ");
             if draft {
                 ticket::cmd(&goal, setup.as_deref(), adjust.as_deref(), prior.as_deref(), json)
@@ -1429,6 +1474,8 @@ fn run(cli: Cli) -> Result<()> {
                     review,
                     story: story_file.as_deref(),
                     needs_mcp: &needs_mcp,
+                    model: model.as_deref(),
+                    effort: effort.as_deref(),
                     // Run by a space's own tower with no --name: into its space, never a new one by accident.
                     home: home_space.as_deref(),
                     force,
@@ -1572,6 +1619,15 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::TakeBack { id, user_said, why } => take_back_cmd(&id, &user_said, &why),
+        Cmd::Explain { id, question, text } => {
+            let r = protocol::send(&Request::Explain { id: id.trim().into(), question, text, from: peers::caller() })?;
+            if !r.ok {
+                bail!("{}", r.error.unwrap_or_default());
+            }
+            let v = r.state.unwrap_or_default();
+            println!("On the card, under question {} (\"{}\"), and said to the user: {} stays open for their decision.", v["question"], v["words"].as_str().unwrap_or_default(), id.trim());
+            Ok(())
+        }
         Cmd::Dismiss { id, user_said } => {
             answers::dismiss_as(&id, peers::caller(), &user_said)?;
             println!("Dismissed {id}.");
@@ -2471,6 +2527,45 @@ fn todo_tools_cmd(action: &str) -> Result<()> {
     Ok(())
 }
 
+/// A config.toml's text with `[sessions] model` and `effort` set (those given;
+/// "default": the account's own), read back before it is kept.
+fn with_session_model(text: &str, model: Option<&str>, effort: Option<&str>) -> Result<String> {
+    let asked = |v: Option<&str>, parse: fn(&str) -> Result<String>| v.map(|v| if config::is_accounts_own(v) { Ok("default".to_string()) } else { parse(v) }).transpose();
+    let (model, effort) = (asked(model, brains::parse_model)?, asked(effort, brains::parse_effort)?);
+    let mut out = text.to_string();
+    for (key, v) in [("model", &model), ("effort", &effort)] {
+        if let Some(v) = v {
+            out = config::with_table_key(&out, "sessions", key, &format!("{v:?}"));
+        }
+    }
+    let now = config::Config::from_text(&out)?.sessions;
+    if model.is_some_and(|m| m != now.model) || effort.is_some_and(|e| e != now.effort) {
+        bail!("couldn't set [sessions] model and effort in {}", config::config_file().display());
+    }
+    Ok(out)
+}
+
+/// `tower session-model [<model>] [--effort <level>]`.
+fn session_model_cmd(model: Option<&str>, effort: Option<&str>, as_json: bool) -> Result<()> {
+    let path = config::config_file();
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let was = config::Config::from_text(&text)?.sessions.runs_on();
+    let new = with_session_model(&text, model, effort)?;
+    if new != text {
+        std::fs::create_dir_all(config::config_dir())?;
+        crate::save::whole(&path, &new)?;
+    }
+    let now = config::Config::from_text(&new)?.sessions.runs_on();
+    let changed = now != was;
+    let runs = config::RunsOn::of(now, None, None)?;
+    if as_json || !std::io::stdout().is_terminal() {
+        println!("{}", serde_json::json!({ "model": runs.model, "effort": runs.effort, "changed": changed }));
+    } else {
+        println!("The sessions the tower opens start on {}, from the next one on. One that runs keeps its own.", runs.says());
+    }
+    Ok(())
+}
+
 /// `tower advisor <model>|off|status`: `[sessions] advisor` in config.toml.
 fn advisor_cmd(model: &str) -> Result<()> {
     let path = config::config_file();
@@ -2941,6 +3036,7 @@ fn start(
     keep_act: bool,
     force: bool,
     needs_mcp: &[String],
+    runs: &config::RunsOn,
 ) -> Result<()> {
     // `tower` and `tower-…` are the towers' own terminals: a session called so would be taken for one.
     if let Some(why) = brain::not_a_sessions_name(name) {
@@ -3117,7 +3213,7 @@ fn start(
     let todo_tools = config::todo_tools();
     // Its advisor (`[sessions] advisor`, fable unless set): as `/advisor fable` in it.
     let advisor = config::advisor();
-    let how = accounts::Start { name, cwd: cwd.as_deref(), on, task: &first, account: account.as_deref(), cca: &cca, todo_tools, advisor: advisor.as_deref() };
+    let how = accounts::Start { name, cwd: cwd.as_deref(), on, task: &first, account: account.as_deref(), cca: &cca, todo_tools, advisor: advisor.as_deref(), model: runs.model.as_deref(), effort: runs.effort.as_deref() };
     let opened = (|| -> Result<(String, Option<String>)> {
         Ok(match (&target, &new_space) {
             (Some(sp), _) => (start_in_space(sp, &how, shown.as_ref())?, Some(sp.name.clone())),
@@ -3220,7 +3316,7 @@ fn start(
     let folder = project.clone().or_else(|| on.is_none().then(|| std::env::current_dir().ok().map(|d| d.to_string_lossy().into_owned())).flatten());
     let mut assumed = json!({
         "account": account, "account_why": account_why,
-        "model": "default model", "model_why": "none was asked for: a session starts on its account's model",
+        "model": runs.says(), "model_why": runs.why,
         "folder": folder, "folder_why": folder_why,
         "worktree": given.as_ref().map(|p| p.path.clone()),
         "worktree_why": match &made {
@@ -4224,6 +4320,23 @@ mod tests {
         // Not on PATH at all: bare too (Herdr's own "opens or raises the window", or the error it gives).
         assert_eq!(herdr_front_argv(std::path::Path::new("herdr-app"), Some(&std::env::join_paths([dir.join("empty")]).unwrap())), vec![OsString::from("herdr-app")]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_sessions_model_is_kept_beside_the_rest_of_the_config() {
+        let old = "brain = \"claude\"\n\n[brains]\nmodel = \"claude-fable-5-2\"\n\n[sessions]\n# asked of this one\nadvisor = \"opus\"\n";
+        let new = with_session_model(old, Some("opus 5.6"), Some("Max")).unwrap();
+        let c = config::Config::from_text(&new).unwrap();
+        assert_eq!((c.sessions.model.as_str(), c.sessions.effort.as_str(), c.sessions.advisor.as_str()), ("claude-opus-5-6", "max", "opus"));
+        assert_eq!((c.brains.model.as_str(), c.brains.effort.as_str()), ("claude-fable-5-2", "high"), "the towers' own is left alone");
+        assert!(new.contains("# asked of this one"));
+        // One without the other, the account's own, none (nothing changes), and what is no effort.
+        let one = config::Config::from_text(&with_session_model(&new, None, Some("low")).unwrap()).unwrap().sessions;
+        assert_eq!((one.model.as_str(), one.effort.as_str()), ("claude-opus-5-6", "low"));
+        assert_eq!(config::Config::from_text(&with_session_model(&new, Some("default"), None).unwrap()).unwrap().sessions.runs_on(), (None, Some("max".into())));
+        assert_eq!(with_session_model(old, None, None).unwrap(), old);
+        assert!(with_session_model(old, None, Some("huge")).is_err());
+        assert!(config::Config::from_text(&with_session_model("", Some("sonnet"), None).unwrap()).unwrap().sessions.runs_on().0.as_deref() == Some("sonnet"), "a file with no [sessions] yet");
     }
 
     #[test]

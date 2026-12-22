@@ -465,13 +465,20 @@ pub enum AgendaState { Open, Done, Closed, Abandoned }
 | failed, never retried (`retries` 0), at `tower tell decisions|results`, unless `[agenda] retry_failed = false` | the daemon sends it once more by itself | queued (`retries` 1) |
 | failed after a retry | it becomes a `failed` decision for the user (`raised`), once | failed |
 | any but verified | the queue id cancelled, `tower agenda abandon`, `close --force` | abandoned |
-| done-claimed, of an agenda of origin `terminal` | (the user saw its turn end there) | verified |
+| done-claimed, typed by the user in a terminal | (they saw its turn end there) | verified |
 | any, of origin `terminal` | more typed in its terminal while it is unfinished | running |
 
-An agenda of origin `terminal` is never news for a brain (`Ledger::news`
-skips it), is never sent again or made a decision when it fails
-(`failures`), owes no receipt, and doesn't count as work asked of its
-session (`at_work_on`, the idle check).
+What the user typed (`typed_there`: a task without a queue id, in an agenda
+of origin `terminal`) is never news for a brain (`Ledger::news` skips it),
+is never sent again or made a decision when it fails (`failures`), and
+doesn't count as work asked of its session (`at_work_on`, the idle check).
+What a tower hands out for such a request is listed in the same agenda and
+is a task like any other: checked, sent again, told. The agenda owes no
+receipt.
+
+The words a turn ends with count only for a task that went in before that
+turn began. The user's answer on a card waits while its session works; it
+becomes their request there as it is typed in, not as they tap.
 
 Refused moves are values (`Refused::Same`, `Settled`, `NotNow`): once a
 task is failed, verified or abandoned, what its session does next is the

@@ -246,6 +246,24 @@ impl Places {
         no.map_or(Ok(()), |no| Err(Some(no)))
     }
 
+    /// The press on `id` came by Space or Enter, where Tab had gone: by the
+    /// rule of the number keys, for no pointer was on it.
+    fn typed_on(&mut self, id: &SharedString, takes: Takes, now: Instant) -> Result<(), Option<No>> {
+        (self.stood, self.refused) = (None, None);
+        let no = match self.there(id) {
+            None => Some(No::Changed),
+            Some(m) if takes != Takes::Typed && !m.stood(now) => Some(m.was),
+            Some(m) => (takes != Takes::Typed && !m.shown).then_some(No::Hidden),
+        };
+        if no.is_none() {
+            self.went = Some(now);
+            if !matches!(takes, Takes::Typed | Takes::Beside) {
+                self.key_goes(id, now);
+            }
+        }
+        no.map_or(Ok(()), |no| Err(Some(no)))
+    }
+
     /// Number key `key` (0 for key 1): the button it presses, and whether it counts.
     fn keyed(&self, key: usize, now: Instant) -> Option<(SharedString, Result<(), No>)> {
         let (id, m) = self.marks.iter().find(|(_, m)| m.frame == self.frame && m.key == Some(key))?;
@@ -293,6 +311,19 @@ impl Still {
     /// Whether somebody was, in the last `within`.
     pub(super) fn touched(&self, within: Duration) -> bool {
         self.0.borrow().touched.is_some_and(|at| at.elapsed() < within)
+    }
+
+    /// A key of the user's took them somewhere: what moves now moves by their hand.
+    pub(super) fn act(&self) {
+        let now = Some(Instant::now());
+        let mut p = self.0.borrow_mut();
+        (p.acted, p.touched) = (now, now);
+    }
+
+    /// The list goes to what Tab went to, in this very drawing: as if by the wheel.
+    pub(super) fn turns(&self) {
+        let mut p = self.0.borrow_mut();
+        (p.turned, p.touched) = (true, Some(Instant::now()));
     }
 
     /// The user moves the view themselves just now.
@@ -492,12 +523,20 @@ impl Panel {
 
     /// Whether click `ev` on the open card's button `id` counts; says so when it doesn't.
     fn counts(&mut self, id: &SharedString, ev: &ClickEvent, takes: Takes, cx: &mut Context<Self>) -> bool {
-        let counts = self.still.0.borrow_mut().comes_up(id, ev.click_count(), takes);
+        let counts = match ev {
+            ClickEvent::Keyboard(_) => self.still.0.borrow_mut().typed_on(id, takes, Instant::now()),
+            _ => self.still.0.borrow_mut().comes_up(id, ev.click_count(), takes),
+        };
         let counts = counts.and_then(|()| if self.fresh() && !matches!(takes, Takes::Typed | Takes::Beside) { Err(Some(No::Changed)) } else { Ok(()) });
         let counts = counts.and_then(|()| if self.stale() && takes != Takes::Beside { Err(Some(No::Changed)) } else { Ok(()) });
         match counts {
             Err(Some(no)) => self.not_sent(id, no, cx),
-            Ok(()) => self.still.0.borrow_mut().said = None,
+            Ok(()) => {
+                self.still.0.borrow_mut().said = None;
+                if takes != Takes::Beside {
+                    self.tower.update(cx, |t, _| t.deck.stays());
+                }
+            }
             Err(None) => {}
         }
         counts.is_ok()

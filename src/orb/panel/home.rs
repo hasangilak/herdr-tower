@@ -36,6 +36,7 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, IconName, Sizable as _, h_flex, v_flex};
 use serde_json::{Value, json};
 
+use super::keys::Reach as _;
 use super::{AMBER, CYAN, DONE, NAVY, PALE, Panel, ROSE, glass, span, working_words};
 use crate::history::{self, Entry};
 use crate::orb::Tower;
@@ -275,12 +276,23 @@ pub(super) fn kbd(n: usize) -> gpui::Div {
         .child((n + 1).to_string())
 }
 
-/// A card's button: amber when it is the main one, with its number key.
+/// A button; the main one of its place is filled: blue, since amber is for
+/// what needs the user (`asking`; before, every main one was amber).
 pub(super) fn mbtn(id: impl Into<SharedString>, label: &str, primary: bool, key: Option<usize>) -> gpui::Stateful<gpui::Div> {
-    let id = id.into();
+    button(id.into(), label, primary.then(look::before), key)
+}
+
+/// The main button where the user is what is waited for: amber.
+pub(super) fn asking(id: impl Into<SharedString>, label: &str) -> gpui::Stateful<gpui::Div> {
+    button(id.into(), label, Some(true), None)
+}
+
+/// `main`: it is the main one, and whether it is amber.
+fn button(id: SharedString, label: &str, main: Option<bool>, key: Option<usize>) -> gpui::Stateful<gpui::Div> {
     h_flex()
         .id(id.clone())
         .debug_selector(|| id.to_string())
+        .reach_filled(main.is_some())
         .flex_none()
         .max_w_full()
         .gap(px(8.0))
@@ -292,8 +304,11 @@ pub(super) fn mbtn(id: impl Into<SharedString>, label: &str, primary: bool, key:
         .cursor_pointer()
         .text_size(px(13.0))
         .font_weight(FontWeight::SEMIBOLD)
-        .when(primary, |el| el.bg(fill(AMBER)).border_color(fill(AMBER)).text_color(rgb(NAVY)).hover(|s| s.bg(fill(0xffd98a))))
-        .when(!primary, |el| el.border_color(rgba(LINE)).hover(|s| s.bg(rgba(SOFT))))
+        .map(|el| match main {
+            Some(true) => el.bg(fill(AMBER)).border_color(fill(AMBER)).text_color(rgb(NAVY)).hover(|s| s.bg(fill(0xffd98a))),
+            Some(false) => el.bg(fill(CYAN)).border_color(fill(CYAN)).text_color(rgb(NAVY)).hover(|s| s.bg(fill(PALE))),
+            None => el.border_color(rgba(LINE)).hover(|s| s.bg(rgba(SOFT))),
+        })
         .children(key.map(kbd))
         .child(div().min_w_0().child(label.to_string()))
 }
@@ -323,6 +338,7 @@ pub(super) fn dismiss_mark(id: impl Into<SharedString>) -> gpui::Stateful<gpui::
 pub(super) fn minimize_mark(id: impl Into<SharedString>) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id.into())
+        .reach()
         .flex_none()
         .size(px(28.0))
         .rounded_full()
@@ -343,6 +359,7 @@ fn glyph_mark(id: impl Into<SharedString>, icon: IconName) -> gpui::Stateful<gpu
     div()
         .id(id.clone())
         .debug_selector(|| id.to_string())
+        .reach()
         .flex_none()
         .p(px(3.0))
         .rounded_full()
@@ -381,6 +398,7 @@ pub(super) fn tg(id: impl Into<SharedString>, text: &str, on: bool) -> gpui::Sta
     div()
         .id(id.clone())
         .debug_selector(|| id.to_string())
+        .reach_filled(on)
         .flex_none()
         .px(px(12.0))
         .py(px(5.0))
@@ -669,8 +687,8 @@ impl Panel {
             self.send_pr_words(id, history::compose(&text, &kept), cx);
             return;
         }
-        // Words with files are for this once; plain words can be a rule.
-        let answer = if kept.is_empty() { text.trim().to_string() } else { String::new() };
+        // Words with files are for this once, and what may be a question is no rule; plain words can be one.
+        let answer = if kept.is_empty() && !crate::asked_back::may_ask(&text) { text.trim().to_string() } else { String::new() };
         if !look::before() {
             let rule = self.decisions(cx).iter().find(|d| d.id == id).and_then(|d| model::rule_offer(d, &answer));
             let body = json!({ "other": history::compose(&text, &kept), "by": "mac" });
@@ -693,6 +711,8 @@ impl Panel {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
                 this.status = Some(match result {
+                    // It may ask something: the card says so in a moment, or its session has it.
+                    Ok(v) if v["reading"] == true => (true, format!("Reading “{short}”: a question goes to the tower and stays on the card, a change goes to the PR's session")),
                     Ok(v) => {
                         let to: Vec<&str> = v["to"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
                         (true, format!("Sent to {}: it makes the change on the PR, and the card stays for the merge", if to.is_empty() { "its session".to_string() } else { to.join(", ") }))
@@ -981,6 +1001,10 @@ impl Panel {
         if matches!(phase, "off" | "starting" | "listening" | "armed" | "idle") && !glance.is_empty() {
             glance.remove(0);
         }
+        if let Some(waits) = self.waits_words(cx) {
+            glance.insert(0, waits);
+        }
+        let t = self.tower.read(cx);
         let (alive, muted, open) = (t.alive, t.muted(), t.full.is_some() && !t.full_hidden);
         v_flex()
             .px(px(20.0))
@@ -1019,6 +1043,7 @@ impl Panel {
         let round = |id: &'static str, icon: Icon, on: bool, tip: &'static str| {
             div()
                 .id(id)
+                .reach()
                 .size(px(30.0))
                 .flex_none()
                 .flex()
@@ -1132,6 +1157,7 @@ impl Panel {
         }
         let open = self.holds(open, cx);
         self.shown_open = open.as_ref().map(|d| d.id.clone());
+        self.shown_queue = queue.iter().filter(|d| d.yours()).map(|d| d.id.clone()).collect();
         // Since when it shows just these answers (see `settled`, `meant`).
         let now_face = open.as_ref().map(|d| self.offer_of(d, cx));
         if self.shown_face.as_ref().map(|(f, _)| f) != now_face.as_ref() {
@@ -1193,8 +1219,9 @@ impl Panel {
                     .into_any_element(),
             );
         }
-        // Answers on their way into a session.
-        for d in queue.iter().filter(|d| d.state == Stage::Answering) {
+        // Answers on their way into a session. (One that waits for a turn to end has its own line: `answers_waiting`.)
+        let waiting = model::waiting_answers(self.tower.read(cx).state.as_ref().unwrap_or(&serde_json::Value::Null), None);
+        for d in queue.iter().filter(|d| d.state == Stage::Answering && !waiting.iter().any(|w| w.target() == d.id)) {
             items.push(self.sending_card(d, cx));
         }
         if place {
@@ -1238,6 +1265,7 @@ impl Panel {
                     v_flex()
                         .id(SharedString::from(format!("queue-{id}")))
                         .debug_selector(|| format!("queue-{id}"))
+                        .reach()
                         .w_full()
                         .gap(px(2.0))
                         .px(px(14.0))
@@ -1250,7 +1278,7 @@ impl Panel {
                         .hover(|s| s.bg(rgba(CARD)))
                         .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).map(look::lines(2)).child(r.title.clone()))
                         .child(div().text_size(px(13.0)).text_color(g.muted).child(sub.join(" · ")))
-                        .on_click(cx.listener(move |this, _, _, cx| this.pick(&id, cx)))
+                        .on_press(cx.listener(move |this, _, _, cx| this.pick(&id, cx)))
                         .into_any_element(),
                 );
             }
@@ -1272,6 +1300,7 @@ impl Panel {
             return None;
         }
         (self.shown_open, self.shown_face, self.held, self.over) = (None, None, None, None);
+        self.shown_queue.clear();
         // Nothing is asked, and nothing is lost.
         let mut items = vec![empty_box(if starting { "The tower is starting…" } else { "The tower is off. Your sessions keep running." })];
         if !starting {
@@ -1347,6 +1376,7 @@ impl Panel {
             row = row.child(
                 h_flex()
                     .id(("space-chip", i))
+                    .reach()
                     .max_w_full()
                     .gap(px(6.0))
                     .items_center()
@@ -1368,6 +1398,7 @@ impl Panel {
             row = row.child(
                 div()
                     .id("quiet-spaces")
+                    .reach()
                     .pl(px(4.0))
                     .text_size(px(12.5))
                     .text_color(g.faint)
@@ -1566,7 +1597,7 @@ impl Panel {
                 None => self.plain_card(d, tag, now, cx),
             }
         };
-        let back = Panel::back_line(d);
+        let back = Panel::back_line(d, true);
         let strip = self.hold_strip(d, cx);
         // Its links (an Artifact a session made), each opened in its account's browser.
         let words = [d.title.as_str(), d.detail.as_str(), d.why.as_str()].join("\n");
@@ -1765,7 +1796,9 @@ impl Panel {
         } else {
             format!("Typing it into {place}…")
         };
+        let id = format!("sending-{}", d.id);
         card_box(false)
+            .debug_selector(move || id)
             .child(meta_row(None, &d.space, &d.badge(), "answering".into()))
             .child(card_title(&title))
             .child(cstat_busy(line))

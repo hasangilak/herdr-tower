@@ -21,6 +21,7 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, IconName, Sizable as _, h_flex, v_flex};
 use serde_json::{Value, json};
 
+use super::keys::Reach as _;
 use super::home::{LINE, SOFT, acts_row, card_box, card_title, cstat, dismiss_mark, kbd, mbtn};
 use super::still::{No, Takes};
 use super::{AMBER, NAVY, PALE, Panel, ROSE, glass, message_parts};
@@ -453,6 +454,7 @@ impl Panel {
             card.choices[tab] = Choice::Other;
         }
         self.asks.other = Some((id.to_string(), tab, field));
+        self.tower.update(cx, |t, _| t.deck.stays());
         cx.notify();
     }
 
@@ -920,6 +922,7 @@ impl Panel {
                     row = row.child(
                         div()
                             .id(SharedString::from(format!("more-{id}-{t}")))
+                            .reach()
                             .px(px(6.0))
                             .py(px(4.0))
                             .rounded_full()
@@ -945,6 +948,7 @@ impl Panel {
                         v_flex()
                             .id(SharedString::from(format!("pick-{id}-{t}-{i}")))
                             .debug_selector(|| format!("pick-{id}-{t}-{i}"))
+                            .reach()
                             .px(px(12.0))
                             .py(px(8.0))
                             .gap(px(1.0))
@@ -983,6 +987,7 @@ impl Panel {
                 let mut chip = h_flex()
                     .id(SharedString::from(format!("own-{id}-{t}-{i}")))
                     .debug_selector(|| format!("own-{id}-{t}-{i}"))
+                    .reach()
                     .max_w_full()
                     .gap(px(5.0))
                     .items_center()
@@ -1023,6 +1028,7 @@ impl Panel {
                     out.push(
                         div()
                             .id(SharedString::from(format!("other-{id}-{t}")))
+                            .reach()
                             .px(px(12.0))
                             .py(px(9.0))
                             .rounded(px(12.0))
@@ -1058,6 +1064,7 @@ impl Panel {
                             .child(
                                 div()
                                     .id(SharedString::from(format!("other-add-{id}")))
+                                    .reach()
                                     .size(px(26.0))
                                     .flex()
                                     .flex_none()
@@ -1119,6 +1126,7 @@ impl Panel {
             rows = rows.child(
                 v_flex()
                     .id(SharedString::from(format!("answer-{}-{t}", set.id)))
+                    .reach()
                     .px(px(10.0))
                     .py(px(7.0))
                     .gap(px(1.0))

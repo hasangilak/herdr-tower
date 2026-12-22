@@ -655,7 +655,11 @@ mod tests {
         /// Herdr's spaces the tower keeps nothing about.
         live: Vec<String>,
         world: World,
-        sent: Mutex<Vec<(String, String)>>,
+        sent: Arc<Mutex<Vec<(String, String)>>>,
+        /// What the reader says of words typed on a card (none: it can't be reached).
+        settles: Arc<Mutex<Option<bool>>>,
+        /// What the towers of the spaces were told: (space, note).
+        notes: Arc<Mutex<Vec<(String, String)>>>,
         asked: Mutex<Vec<Asked>>,
         level: Mutex<String>,
         model: Mutex<(String, String, Vec<String>)>,
@@ -727,6 +731,24 @@ mod tests {
         }
     }
 
+    /// Carries an answer out: what would be sent is kept in `sent`.
+    fn carry_out(decisions: &Decisions, asks: &Asks, sent: &Mutex<Vec<(String, String)>>, id: &str, body: &Value, submit: bool) -> Result<Value, Refused> {
+        let send = |session: &str, text: &str| -> Result<Value> {
+            let mut sent = sent.lock().unwrap();
+            sent.push((session.to_string(), text.to_string()));
+            Ok(json!({ "session": session, "name": session, "queue_id": sent.len(), "sent": true }))
+        };
+        let agenda = |c: &crate::agenda::Cmd| crate::protocol::Response {
+            ok: true,
+            error: None,
+            state: Some(json!({ "action": c.action, "task": c.target })),
+        };
+        let reopen = |_: &crate::reopen::Pick| -> Result<Value> { anyhow::bail!("nothing to reopen here") };
+        let accounts = |_: bool| -> Result<Value> { anyhow::bail!("no sessions wait for an account here") };
+        let plan = |_: &str, _: &str, _: &str| -> Result<Value> { anyhow::bail!("no plan here") };
+        decisions.answer_with(id, body, submit, &Carry { asks, send: &send, agenda: &agenda, reopen: &reopen, accounts: &accounts, plan: &plan })
+    }
+
     impl Tower for Fake {
         fn decisions(&self, space: Option<&str>, all: bool) -> Value {
             self.decisions.refresh();
@@ -736,20 +758,23 @@ mod tests {
             self.decisions.view(id)
         }
         fn answer(&self, id: &str, body: &Value, submit: bool) -> Result<Value, Refused> {
-            let send = |session: &str, text: &str| -> Result<Value> {
-                let mut sent = self.sent.lock().unwrap();
-                sent.push((session.to_string(), text.to_string()));
-                Ok(json!({ "session": session, "name": session, "queue_id": sent.len(), "sent": true }))
+            use crate::daemon::askback;
+            let (decisions, asks, sent) = (self.decisions.clone(), self.asks.clone(), self.sent.clone());
+            let (i, b) = (id.to_string(), body.clone());
+            let now = move || carry_out(&decisions, &asks, &sent, &i, &b, submit);
+            let (settles, notes) = (self.settles.clone(), self.notes.clone());
+            let reads: askback::Reads = Arc::new(move |_, _| settles.lock().unwrap().ok_or_else(|| anyhow::anyhow!("no model in tests")));
+            let then = askback::Then {
+                answer: Box::new(now.clone()),
+                ask: Box::new(move |space, note| {
+                    notes.lock().unwrap().push((space.unwrap_or("").into(), note.into()));
+                    Ok(())
+                }),
             };
-            let agenda = |c: &crate::agenda::Cmd| crate::protocol::Response {
-                ok: true,
-                error: None,
-                state: Some(json!({ "action": c.action, "task": c.target })),
-            };
-            let reopen = |_: &crate::reopen::Pick| -> Result<Value> { anyhow::bail!("nothing to reopen here") };
-            let accounts = |_: bool| -> Result<Value> { anyhow::bail!("no sessions wait for an account here") };
-            let plan = |_: &str, _: &str, _: &str| -> Result<Value> { anyhow::bail!("no plan here") };
-            self.decisions.answer_with(id, body, submit, &Carry { asks: &self.asks, send: &send, agenda: &agenda, reopen: &reopen, accounts: &accounts, plan: &plan })
+            askback::first(&self.decisions, id, body, submit, reads, then).map_or_else(now, Ok)
+        }
+        fn card_of(&self, set: &str) -> Option<String> {
+            self.decisions.for_question(set).into_iter().next()
         }
         fn take_back(&self, id: &str) -> Result<Value, Refused> {
             if !crate::decisions::is_id(id) {
@@ -983,7 +1008,9 @@ mod tests {
             asks: asks.clone(),
             live: vec!["Scratch".into()],
             world,
-            sent: Mutex::default(),
+            sent: Arc::default(),
+            settles: Arc::default(),
+            notes: Arc::default(),
             asked: Mutex::default(),
             level: Mutex::new("decisions".into()),
             model: Mutex::new((crate::brains::DEFAULT_MODEL.into(), crate::brains::DEFAULT_EFFORT.into(), vec!["tower".into()])),
@@ -1203,6 +1230,42 @@ mod tests {
         let (st, v) = r.post(&format!("/v1/decisions/{ship}/take-back"), "{}");
         assert_eq!((st, code(&v), v["error"]["at_ms"].as_u64()), (409, Some("went_in"), given), "{v}");
         assert_eq!(r.post("/v1/decisions/d000000000000/take-back", "{}").0, 404);
+        r.end();
+    }
+
+    /// 22 Dec: the user typed a question on a card, and the card closed. On
+    /// the phone it stays, for a raised card and for a session's question,
+    /// by either call the app has; the answer comes back onto it.
+    #[test]
+    fn a_question_typed_on_the_phone_leaves_the_card_open() {
+        let r = rig("asked-back");
+        let ship = r.raise("Shop", "Shall I put the new menu online?", &["Yes", "Not yet"]);
+        let (set, own) = crate::daemon::asks::tests::open_question(&r.tower.asks, &r.tower.decisions, "tw-q-a");
+        *r.tower.settles.lock().unwrap() = Some(false);
+        let words = r#"{"other":"which menu is it?"}"#;
+        let (st, v) = r.post(&format!("/v1/decisions/{ship}/answer"), words);
+        assert_eq!((st, v["state"].as_str(), v["reading"].as_bool()), (200, Some("answering"), Some(true)), "{v}");
+        let (st, v) = r.post(&format!("/v1/questions/{set}/answer"), r#"{"answers":[{"tab":0,"choice":{"options":[],"other":"what is in it?"}}],"submit":true}"#);
+        assert_eq!((st, v["ok"].as_bool()), (200, Some(true)), "{v}");
+        crate::daemon::askback::tests::until(|| r.tower.notes.lock().unwrap().len() == 2);
+        for (id, asked) in [(&ship, "which menu is it?"), (&own, "what is in it?")] {
+            let (_, v) = r.get(&format!("/v1/decisions/{id}"));
+            let d = &v["decision"];
+            assert_eq!((d["state"].as_str(), d["asked_back"][0]["words"].as_str(), d["asked_back"][0]["answer"].as_str()), (Some("open"), Some(asked), Some("")), "{v}");
+            assert_eq!(d["again"]["why"], format!("Waiting for the answer to \"{asked}\", asked"));
+            assert!(d["answer"].is_null() && d["back"].is_null(), "{v}");
+        }
+        assert!(r.tower.sent.lock().unwrap().is_empty(), "no session was sent the question");
+        assert_eq!(r.tower.asks.get(&set).unwrap().status, "open");
+        // The answer, and then the user's: it settles the card as ever.
+        crate::daemon::askback::explain(&r.tower.decisions, &ship, Some(1), "The one for the spring sale", "the tower").unwrap();
+        let (_, v) = r.get(&format!("/v1/decisions/{ship}"));
+        let a = &v["decision"]["asked_back"][0];
+        assert_eq!((a["n"].as_u64(), a["answer"].as_str(), a["by"].as_str()), (Some(1), Some("The one for the spring sale"), Some("the tower")));
+        assert_eq!(a["answered_ms"], v["decision"]["again"]["at_ms"], "both in the same event, with the same time");
+        assert_eq!(v["decision"]["again"]["why"], "You asked \"which menu is it?\": The one for the spring sale. Answered by the tower");
+        let (st, v) = r.post(&format!("/v1/decisions/{ship}/answer"), r#"{"choice":0}"#);
+        assert_eq!((st, v["state"].as_str(), v["answer"].as_str()), (200, Some("answered"), Some("Yes")), "{v}");
         r.end();
     }
 
@@ -2069,7 +2132,7 @@ mod tests {
         );
         assert_eq!(
             (m["choices"]["models"].as_array().map(Vec::len), m["choices"]["efforts"].as_array().map(Vec::len), &m["restarted"]),
-            (Some(4), Some(5), &json!([]))
+            (Some(crate::brains::MODELS.len()), Some(5), &json!([]))
         );
         for k in ["running", "restart_needed", "locked_by_args", "locked", "says"] {
             assert!(m.get(k).is_some(), "the report has {k}");
