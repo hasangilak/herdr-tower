@@ -148,8 +148,41 @@ pub fn send_back(texts: &[&str]) -> Option<String> {
 
 /// What stands before an answer's first label, under its new one.
 pub const WAS: &str = "First called: ";
-/// What stands before an answer's new label, under the first one, when that one stays.
-const ALSO: &str = "In other words: ";
+/// What stands before the tower's words for a question or an answer, under
+/// its own, when those stay on top.
+pub const ALSO: &str = "In the tower's words: ";
+/// What fits the two lines a card has for an answer's first label.
+const ROOM: usize = 95;
+
+/// An answer's first label as it stands under the new one: as much of it as
+/// leaves room for the reason (the summary has all of it then: `too_long`).
+pub fn first_called(own: &str) -> String {
+    let own = own.split_whitespace().collect::<Vec<_>>().join(" ");
+    format!("{WAS}{}", crate::gist::cut_at_word(&own, ROOM - WAS.len()))
+}
+
+/// A question as it is said, whole: the words on top, then the others its
+/// card has under them (what it asked first, `was`; the tower's for it,
+/// `also`). Who only hears it can't look below, and a yes by voice counts. In
+/// one line: what is said of a text ends at its first empty one. (Which words
+/// matter is asked of no rule: "Tidy the queue" may be the new name of "Empty
+/// the queue".)
+pub fn aloud(top: &str, was: &str, also: &str) -> String {
+    let line = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut said = line(top);
+    for (mark, words) in [(crate::gist::ASKED, was), (ALSO, also)] {
+        if !words.trim().is_empty() {
+            let end = if said.ends_with(['?', '.', '!', '؟']) { "" } else { "." };
+            said = format!("{said}{end} {mark}{}", line(words));
+        }
+    }
+    said
+}
+
+/// `own` is too long to stand whole under an answer's new label.
+pub fn too_long(own: &str) -> bool {
+    WAS.len() + own.chars().count() > ROOM
+}
 
 /// The brain's first version of a card (`tabs`, `first`) with the words of
 /// its second (`new_tabs`: None when a dialog asks in its own words; `new`).
@@ -160,20 +193,30 @@ const ALSO: &str = "In other words: ";
 /// order would have the wrong first words under them. What had other words
 /// before keeps them (`was`, and the first line of an answer's `why`).
 /// Where a yes does something for good (`gist::for_good`), or a name is
-/// gone from the new words, the first ones stay on top.
+/// gone from the new words, the first ones stay on top, and the new ones
+/// stand under them as the tower's (`also`, and an answer's `why`): what
+/// "(d)" is matters most where it is deleted.
 ///
 /// None: the second version isn't the same card (a question is missing, or
-/// an answer, or one sends something else now), and the first one stands.
+/// an answer, or one sends something else now, or a question stands in
+/// another one's place), and the first one stands.
 pub fn reword(tabs: &[Tab], first: &[TabRecs], new_tabs: Option<&[Tab]>, new: &[TabRecs]) -> Option<(Vec<Tab>, Vec<TabRecs>)> {
     let mut tabs = tabs.to_vec();
     if let Some(new_tabs) = new_tabs {
-        if new_tabs.len() != tabs.len() {
+        let same = |a: &Tab, b: &Tab| crate::decisions::normalise(&a.question) == crate::decisions::normalise(&b.question);
+        let turned = |i: usize, n: &Tab| tabs.iter().enumerate().any(|(j, t)| j != i && same(n, t) && !same(&tabs[i], t));
+        if new_tabs.len() != tabs.len() || new_tabs.iter().enumerate().any(|(i, n)| turned(i, n)) {
             return None;
         }
         for (i, (t, n)) in tabs.iter_mut().zip(new_tabs).enumerate() {
             let (own, now) = (t.question.trim().to_string(), n.question.trim());
             let answers = first.iter().find(|r| r.tab == i).map(|r| r.options.as_slice()).unwrap_or_default();
-            if now != own && !crate::gist::asks_for_good(&own, answers) && lost(&own, now).is_none() {
+            if now == own || now.is_empty() {
+                continue;
+            }
+            if crate::gist::asks_for_good(&own, answers) || lost(&own, now).is_some() {
+                t.also = now.to_string();
+            } else {
                 (t.question, t.was) = (now.to_string(), own);
             }
         }
@@ -203,7 +246,7 @@ fn worded(o: &Rec, new: &Rec) -> Rec {
     if crate::gist::for_good(own) || lost(own, now).is_some() {
         return Rec { why: under(format!("{ALSO}{now}")), ..o.clone() };
     }
-    Rec { label: now.to_string(), was: own.to_string(), why: under(format!("{WAS}{own}")), choice: o.choice.clone() }
+    Rec { label: now.to_string(), was: own.to_string(), why: under(first_called(own)), choice: o.choice.clone() }
 }
 
 #[cfg(test)]
@@ -297,6 +340,19 @@ mod tests {
         assert_eq!(lost("Merge PR #407 into dev?", "Merge the gift note (PR #407) into dev?"), None);
         assert_eq!(lost("Merge PR #407 into dev?", "Merge PR #4071 into dev?").as_deref(), Some("407"));
         assert_eq!(lost("Delete f412.csv?", "Delete one CSV data file (f412)?").as_deref(), Some("f412.csv"));
+    }
+
+    /// Its reason stays in sight: a card has four lines for the two of them.
+    #[test]
+    fn a_long_first_label_leaves_room_for_the_reason() {
+        let rec = |label: &str, why: &str| Rec { label: label.into(), why: why.into(), choice: serde_json::json!({ "other": "(d)." }), ..Default::default() };
+        let own = "(d) with the note under the total, after signing in, and the old field hidden until the spring";
+        let r = worded(&rec(own, "smaller"), &rec("Members only", "smaller"));
+        let (first, reason) = r.why.split_once('\n').unwrap();
+        assert_eq!((r.label.as_str(), r.was.as_str(), reason), ("Members only", own, "smaller"));
+        assert!(first.starts_with("First called: (d) with the note") && first.ends_with('…') && first.chars().count() <= ROOM, "{first}");
+        assert!(too_long(own) && !too_long("(d) with the note under the total"));
+        assert_eq!(first_called("(d) with\nthe note"), "First called: (d) with the note");
     }
 
     #[test]

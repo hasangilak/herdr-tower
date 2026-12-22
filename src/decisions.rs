@@ -497,6 +497,10 @@ pub struct Decision {
     /// What was asked first, when `title` says it in other words (`crate::codes::reword`).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub asked: String,
+    /// The tower's words for it, when `title` keeps its own (one that
+    /// deletes, merges or deploys, say): shown under those, never instead.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub also: String,
     /// What it is about, to read before deciding (cut to about `DETAIL`
     /// characters): a question's set's detail (the command a permission
     /// would run, the plan, the message that asks), `tower raise --detail`.
@@ -761,6 +765,7 @@ impl Decision {
             "title": title,
             "title_full": self.title,
             "asked": crate::gist::own(self),
+            "also": self.also,
             "detail": detail,
             "summary": crate::gist::summary(self),
             "full": crate::gist::more(self),
@@ -1060,6 +1065,8 @@ pub struct Asked {
     pub title: String,
     /// What it asked first, when `title` says it in other words.
     pub asked: String,
+    /// The tower's words for it, when `title` keeps its own.
+    pub also: String,
     /// What it asks with the sentence before it, for a title beside another
     /// card on the same words (`questions::asks_line`).
     pub line: String,
@@ -1119,7 +1126,7 @@ pub fn options_of(set: &QuestionSet) -> Vec<Opt> {
                 return one.why.clone();
             }
             let reason = if one.was.is_empty() { one.why.as_str() } else { one.why.split_once('\n').map_or("", |(_, r)| r) };
-            format!("{}{was}\n{reason}", crate::codes::WAS).trim_end().to_string()
+            format!("{}\n{reason}", crate::codes::first_called(&was)).trim_end().to_string()
         };
         if n > 0 {
             return (0..n)
@@ -1177,12 +1184,13 @@ fn question_title(set: &QuestionSet) -> String {
     }
 }
 
-/// What `set` asked first, where a question of it has other words now: one
-/// question's own, or each one's in a line with its number.
-fn asked_first(set: &QuestionSet) -> String {
+/// The words the questions of `set` have beside those on top: what each
+/// asked first (`was`), or the tower's for it (`also`). One question's own,
+/// or each one's in a line with its number.
+fn other_words(set: &QuestionSet, of: fn(&crate::questions::Tab) -> &String) -> String {
     match set.tabs.as_slice() {
-        [one] => one.was.clone(),
-        many => many.iter().enumerate().filter(|(_, t)| !t.was.is_empty()).map(|(i, t)| format!("({}) {}", i + 1, t.was)).collect::<Vec<_>>().join("\n"),
+        [one] => of(one).clone(),
+        many => many.iter().enumerate().filter(|(_, t)| !of(t).is_empty()).map(|(i, t)| format!("({}) {}", i + 1, of(t))).collect::<Vec<_>>().join("\n"),
     }
 }
 
@@ -1225,7 +1233,8 @@ pub fn asked(set: &QuestionSet) -> Option<Asked> {
         space: set.space.clone(),
         who: Who { address: set.session.clone(), name: set.name.clone(), waiting: true, question_id: Some(set.id.clone()) },
         title,
-        asked: asked_first(set),
+        asked: other_words(set, |t| &t.was),
+        also: other_words(set, |t| &t.also),
         line: crate::questions::asks_line(set),
         detail,
         full: full_cut(text, set.kind == "text"),
@@ -2326,7 +2335,7 @@ impl Book {
             d.left = left;
             // Its card is its first session's set.
             if let Some(lead) = d.sessions.first().and_then(|w| mine.iter().find(|a| a.who.address == w.address)) {
-                (d.kind, d.turn_end, d.asked) = (lead.kind, lead.turn_end, lead.asked.clone());
+                (d.kind, d.turn_end, d.asked, d.also) = (lead.kind, lead.turn_end, lead.asked.clone(), lead.also.clone());
                 let twin = titles.iter().filter(|t| **t == normalise(&lead.title)).count() > 1;
                 d.title = if twin && !lead.line.is_empty() { lead.line.clone() } else { lead.title.clone() };
                 d.detail = lead.detail.clone();
@@ -3527,8 +3536,8 @@ pub fn act(d: &Decision, body: &Value, submit: bool) -> Result<Act> {
 /// The answer was put together on one card: the set `body["shown"]` names
 /// (the windows say which they drew), else the decision's own (its first
 /// session's). An option chosen by its number (`{"choice": n}`, with
-/// `"label"` when the sender knows what it showed) must still be what that
-/// card offers. Another session's set (a card an older tower shared) is left
+/// `"label"` when the sender knows what it showed: its name now, or the
+/// first one it had) must still be what that card offers. Another session's set (a card an older tower shared) is left
 /// open, with why. `Err`: the card changed since it was shown, and nothing is
 /// to be typed anywhere.
 pub fn takers<'a>(
@@ -3550,7 +3559,8 @@ pub fn takers<'a>(
     if let Some(n) = body.get("choice").and_then(Value::as_u64).filter(|_| by_number) {
         let (kept, now) = (d.options.get(n as usize), options_of(card));
         let same = matches!((kept, now.get(n as usize)), (Some(a), Some(b)) if a.label == b.label && a.answers == b.answers);
-        let as_shown = body.get("label").and_then(Value::as_str).is_none_or(|l| kept.is_some_and(|o| o.label.trim() == l.trim()));
+        // (A card may keep the names it came up with while it is open. The answer at that number sends what it did then.)
+        let as_shown = body.get("label").and_then(Value::as_str).map(str::trim).is_none_or(|l| kept.is_some_and(|o| o.label.trim() == l || (!l.is_empty() && o.was.trim() == l)));
         if !same || !as_shown {
             return Err(changed());
         }
@@ -5125,6 +5135,52 @@ mod tests {
         }
     }
 
+    /// One answer to two questions: the first names of both, with room left for the reason.
+    #[test]
+    fn a_long_first_name_of_two_answers_leaves_room_for_the_reason() {
+        let long = "(d) with the note under the total, after signing in, and the old field hidden";
+        let rec = |tab: usize, label: &str, was: &str, why: &str| questions::TabRecs { tab, options: vec![questions::Rec { label: label.into(), was: was.into(), why: why.into(), choice: json!({ "other": label }) }] };
+        let mut set = questions::text_set("t5", "shop api", "Which list, and which colour?", "");
+        set.tabs = vec![questions::Tab::default(), questions::Tab::default()];
+        set.recommendations = Some(vec![rec(0, "Members", long, &format!("{}\nsimpler", crate::codes::first_called(long))), rec(1, "Blue", "", "")]);
+        let o = options_of(&set).remove(0);
+        let (first, reason) = o.why.split_once('\n').unwrap();
+        assert_eq!((o.was, reason), (format!("{long} · Blue"), "simpler"));
+        assert!(first.starts_with("First called: (d) with") && first.ends_with('…') && first.chars().count() <= 95, "{first}");
+    }
+
+    /// An answer gets another name while its card is open: a tap that names
+    /// it as it was called at first still counts, for that answer only.
+    #[test]
+    fn an_answer_is_taken_by_its_first_name_too() {
+        let set = |options: &[(&str, &str, &str)]| {
+            let mut set = questions::text_set("t5", "shop api", "The fix is in.\n\nWhich list goes in first?", "");
+            set.state.decision = crate::daemon::card::Decision::Escalated;
+            let options = options.iter().map(|(label, was, sends)| questions::Rec { label: (*label).into(), was: (*was).into(), choice: json!({ "other": sends }), ..Default::default() }).collect();
+            set.recommendations = Some(vec![questions::TabRecs { tab: 0, options }]);
+            set
+        };
+        let now = set(&[("The big one", "Take (d)", "(d)."), ("The small one", "Take (b)", "(b)."), ("Neither", "", "None.")]);
+        let mut b = Book::default();
+        b.sync_questions(&asked_all(&[now.clone()]), &|_| State::Stopped, MIN);
+        let taps = |d: &Decision, set: &QuestionSet, n: u64, label: &str| takers(d, &json!({ "choice": n, "label": label, "shown": set.id }), std::slice::from_ref(set)).map(|(take, _)| take.len());
+        for (n, label) in [(0, "The big one"), (0, "Take (d)"), (0, " Take (d) "), (1, "Take (b)"), (2, "Neither")] {
+            assert_eq!(taps(&b.open[0], &now, n, label), Ok(1), "{n} {label}");
+        }
+        // Another answer's name, first or now, or none at all.
+        for (n, label) in [(1, "Take (d)"), (0, "Take (b)"), (0, "The small one"), (2, "Take (d)"), (2, "")] {
+            assert!(taps(&b.open[0], &now, n, label).unwrap_err().starts_with("Not sent: this card changed"), "{n} {label}");
+        }
+        // The answer itself is another one meanwhile, under whatever name.
+        for other in [set(&[("The big one", "Take (d)", "(d), the big one."), ("The small one", "Take (b)", "(b).")]), set(&[("The small one", "Take (b)", "(b).")])] {
+            let other = QuestionSet { id: now.id.clone(), ..other };
+            assert!(taps(&b.open[0], &other, 0, "Take (d)").is_err(), "not the card's any more");
+            b.sync_questions(&asked_all(&[other.clone()]), &|_| State::Stopped, 2 * MIN);
+            assert!(taps(&b.open[0], &other, 1, "Take (d)").is_err());
+        }
+        assert!(taps(&b.open[0], &QuestionSet { id: now.id.clone(), ..set(&[("The small one", "Take (b)", "(b).")]) }, 0, "Take (d)").is_err(), "gone");
+    }
+
     #[test]
     fn every_account_out_is_one_card_the_tower_answers_itself() {
         let mut b = Book::default();
@@ -5449,7 +5505,7 @@ mod tests {
             let raise = Raise { space: Some("Shop".into()), who: who("t1"), why: "direction".into(), text: r.into(), detail: detail.into(), options, by_tower: true };
             let mut set = if answer.is_empty() && questions::waits_for_user(q).is_some() { waits("t1", "shop api", "Shop", q) } else { ends("t1", q) };
             if !answer.is_empty() {
-                set.recommendations = Some(vec![questions::TabRecs { tab: 0, options: vec![questions::Rec { label: "Not now".into(), why: String::new(), choice: json!({ "other": answer }) }] }]);
+                set.recommendations = Some(vec![questions::TabRecs { tab: 0, options: vec![questions::Rec { label: "Not now".into(), choice: json!({ "other": answer }), ..Default::default() }] }]);
             }
             for raise_first in [true, false] {
                 let (mut b, mut told, mut raised) = (Book::default(), 0, String::new());

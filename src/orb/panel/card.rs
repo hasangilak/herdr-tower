@@ -692,6 +692,9 @@ impl Panel {
             if t > 0 && !tab.was.is_empty() {
                 out.push(about(&format!("{}{}", crate::gist::ASKED, tab.was)));
             }
+            if t > 0 && !tab.also.is_empty() {
+                out.push(about(&format!("{}{}", crate::codes::ALSO, tab.also)));
+            }
             if t == 0
                 && let Some(text) = summary_of(d, if set.detail.trim().is_empty() { &d.detail } else { &set.detail })
             {
@@ -895,7 +898,7 @@ impl Panel {
                 )
                 .when(!a.why.is_empty(), |el| {
                     let why = a.why.clone();
-                    el.child(div().text_size(px(12.5)).line_height(px(17.0)).when(!a.pick || ticked, |el| el.text_color(g.muted)).map(look::lines(2)).child(a.why.clone()))
+                    el.child(div().text_size(px(12.5)).line_height(px(17.0)).when(!a.pick || ticked, |el| el.text_color(g.muted)).map(look::lines(if a.why.contains('\n') { 4 } else { 2 })).child(a.why.clone()))
                         .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(why.clone()).build(window, cx))
                 })
                 ;
@@ -1590,8 +1593,8 @@ impl Panel {
 /// that is only the question again.
 fn summary_of(d: &Decision, text: &str) -> Option<String> {
     if !d.summary.trim().is_empty() {
-        // (With what was asked first in it, or an answer's first words: word for word.)
-        let first = !d.asked.is_empty() || d.options.iter().any(|o| o.why.starts_with(crate::codes::WAS));
+        // (With what was asked first in it, the tower's words for that, or an answer's first words: word for word.)
+        let first = !d.asked.is_empty() || !d.also.is_empty() || d.options.iter().any(|o| o.why.starts_with(crate::codes::WAS));
         return Some(if first { d.summary.trim().to_string() } else { plain(&d.summary) });
     }
     // A command or a plan isn't prose: "Details" has it.
@@ -1650,6 +1653,8 @@ mod tests {
         }
         let first = serde_json::json!({ "kind": "question", "title": "Put the lists aside?", "asked": "Put it aside (f20, f31)?", "summary": "As asked: Put it aside (f20, f31)?\nNobody reads them." });
         assert_eq!(summary_of(&d(first), "").unwrap(), "As asked: Put it aside (f20, f31)?\nNobody reads them.");
+        let towers = serde_json::json!({ "kind": "question", "title": "Delete (d) now?", "also": "Delete the old lists (f20, f31)?", "does": ["delete"], "summary": "In the tower's words: Delete the old lists (f20, f31)?\nNobody reads them." });
+        assert_eq!((title_of(&d(towers.clone())), summary_of(&d(towers), "").unwrap()), ("Delete (d) now?".into(), "In the tower's words: Delete the old lists (f20, f31)?\nNobody reads them.".into()));
         let answer = serde_json::json!({ "kind": "question", "title": "Which?", "summary": "\"The lists\" was first called: Take (f20)", "options": [{ "label": "The lists", "why": "First called: Take (f20)", "pick": true }] });
         assert_eq!(summary_of(&d(answer), "").unwrap(), "\"The lists\" was first called: Take (f20)");
         // Cut, with the whole right under it: the headline stays short. Without, it is the whole.

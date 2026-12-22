@@ -147,20 +147,18 @@ pub fn own(d: &Decision) -> String {
 /// What stands before the question's own words, under a headline that is anything else.
 pub const ASKED: &str = "As asked: ";
 
-/// An answer's first words, when they are too long for the two lines a card
-/// has under its new ones: they stand in the summary too.
-const TWO_LINES: usize = 80;
-
 /// What the card says under its headline, whole: the question's `own` words
-/// first, when the headline has others, then what it is about (`about`),
-/// then an answer's first words that are too long to stand under it.
+/// first, when the headline has others, then the tower's for it, when its own
+/// stay on top (`Decision::also`), then what it is about (`about`), then an
+/// answer's first words that are too long to stand under it.
 pub fn summary(d: &Decision) -> String {
     if !prose(d) {
         return about(d);
     }
     let asked = Some(own(d)).filter(|o| !o.is_empty()).map(|o| format!("{ASKED}{o}"));
-    let long = d.options.iter().filter(|o| crate::codes::WAS.len() + o.was.chars().count() > TWO_LINES).map(|o| format!("\"{}\" was first called: {}", o.label.trim(), o.was));
-    asked.into_iter().chain(Some(about(d)).filter(|a| !a.is_empty())).chain(long).collect::<Vec<_>>().join("\n")
+    let also = Some(d.also.trim()).filter(|a| !a.is_empty()).map(|a| format!("{}{a}", crate::codes::ALSO));
+    let long = d.options.iter().filter(|o| crate::codes::too_long(&o.was)).map(|o| format!("\"{}\" was first called: {}", o.label.trim(), o.was));
+    asked.into_iter().chain(also).chain(Some(about(d)).filter(|a| !a.is_empty())).chain(long).collect::<Vec<_>>().join("\n")
 }
 
 /// What it is about, in short: the summary made of it, else whole sentences

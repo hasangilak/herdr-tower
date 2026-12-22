@@ -201,6 +201,9 @@ pub struct Decision {
     /// The question's first words, word for word, when the title is anything else: `summary` has them too, as its first line.
     #[serde(deserialize_with = "or_default")]
     pub asked: String,
+    /// The tower's words for it, when `title` keeps its own: `summary` has them too.
+    #[serde(deserialize_with = "or_default")]
+    pub also: String,
     /// What an answer does for good (`crate::stakes`); `unsure` when no word says so, empty from an older tower.
     #[serde(deserialize_with = "or_default")]
     pub does: Vec<String>,
@@ -568,6 +571,7 @@ pub fn adapt(sets: &[QuestionSet], prs: &BTreeMap<String, Pr>, agents: &Value, s
             },
             title_full: title.clone(),
             asked: String::new(),
+            also: String::new(),
             does: vec![],
             full: [&set.command, &set.message, &set.detail].into_iter().find(|t| !t.is_empty()).cloned().unwrap_or_default(),
             title: set.does.as_ref().map_or(title, |d| d.ask.clone()),
@@ -646,6 +650,7 @@ pub fn adapt(sets: &[QuestionSet], prs: &BTreeMap<String, Pr>, agents: &Value, s
             title: merge_title(refs.len()),
             title_full: String::new(),
             asked: String::new(),
+            also: String::new(),
             does: vec![],
             summary: String::new(),
             full: String::new(),

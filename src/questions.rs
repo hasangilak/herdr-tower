@@ -48,6 +48,9 @@ pub struct Tab {
     /// What it asked first, when `question` says it in other words (`crate::codes::reword`).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub was: String,
+    /// The tower's words for it, when `question` keeps its own (`crate::codes::reword`).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub also: String,
     /// The answers offered (without "Type something" / "Chat about this").
     pub options: Vec<Opt>,
     pub multi: bool,
@@ -1930,11 +1933,12 @@ pub fn what_it_asks(message: &str) -> String {
 
 /// What the turn's end `set` is about asks (`what_it_asks`), and the words the
 /// brain put it in, once it has read it: those are what the card says. (Not
-/// the ones taken from the message itself: a wait's, or its last question.)
+/// the ones taken from the message itself: a wait's, or its last question.
+/// Its first words, when it has others now: other words ask the same.)
 pub fn turn_asks(set: &QuestionSet) -> String {
     let mut asks = what_it_asks(if set.message.is_empty() { &set.detail } else { &set.message });
     let own = what_it_asks(&last_question(&set.detail));
-    for t in set.tabs.iter().filter(|_| !is_wait(&set.reason)).map(|t| what_it_asks(&t.question)).filter(|t| *t != own) {
+    for t in set.tabs.iter().filter(|_| !is_wait(&set.reason)).map(|t| what_it_asks(if t.was.is_empty() { &t.question } else { &t.was })).filter(|t| *t != own) {
         asks = format!("{asks} | {t}");
     }
     asks
@@ -4571,7 +4575,7 @@ mod tests {
     }
 
     fn first_yes(set: &QuestionSet) -> QuestionSet {
-        let yes = Rec { label: "Yes".into(), why: String::new(), choice: json!(0) };
+        let yes = Rec { label: "Yes".into(), choice: json!(0), ..Default::default() };
         QuestionSet { recommendations: Some(vec![TabRecs { tab: 0, options: vec![yes] }]), ..set.clone() }
     }
 

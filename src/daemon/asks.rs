@@ -468,13 +468,9 @@ fn given_words(set: &QuestionSet, v: &Value) -> Result<(Option<Vec<questions::Ta
     Ok((None, questions::parse_recs(v, set)?))
 }
 
-/// A question as it is said: with its own words too, when it has others now
-/// and those merge, deploy, delete or the like.
+/// A question as it is said, whole (`codes::aloud`).
 fn asked_aloud(t: &questions::Tab) -> String {
-    if t.was.is_empty() || !crate::gist::for_good(&t.question) {
-        return t.question.clone();
-    }
-    format!("{} As asked: {}", t.question.trim(), t.was)
+    crate::codes::aloud(&t.question, &t.was, &t.also)
 }
 
 #[derive(Default)]
@@ -5304,7 +5300,7 @@ pub(super) mod tests {
             let set = code_text(&a, n);
             assert!(a.recommend(&set.id, &code_recs(own, "Keep it"), Some("escalate"), "yours", false).is_err());
             let s = a.recommend(&set.id, &code_recs(new, "Keep it"), Some("escalate"), "yours", false).unwrap();
-            assert_eq!((code_labels(&s), code_whys(&s)), (vec![own.to_string(), "Keep it".into()], vec![format!("In other words: {new}\nthe tests pass"), "smaller".into()]));
+            assert_eq!((code_labels(&s), code_whys(&s)), (vec![own.to_string(), "Keep it".into()], vec![format!("In the tower's words: {new}\nthe tests pass"), "smaller".into()]));
             assert_eq!(s.state.decision, Decision::Escalated);
         }
     }
@@ -5353,8 +5349,8 @@ pub(super) mod tests {
     }
 
     /// Other words change what a card says, never how it is decided: "Delete
-    /// it" said more softly doesn't become the tower's own yes. And what it
-    /// said first is spoken, when the new words are of such a thing.
+    /// it" said more softly doesn't become the tower's own yes. And both
+    /// are spoken.
     #[test]
     fn new_words_never_change_who_decides() {
         let (a, _, user) = deciding(|| crate::tell::Level::Decisions);
@@ -5371,6 +5367,119 @@ pub(super) mod tests {
         let said = user.lock().unwrap().clone();
         assert!(said[0].contains("asks: Delete f412.csv from production (d)"), "{said:?}");
         assert!(said[1].contains("asks: Delete the old price list now? As asked: Do (d) now."), "{said:?}");
+    }
+
+    fn code_one(q: &str) -> Value {
+        json!([{"tab": 0, "question": q, "options": [{"label": "Yes", "why": "", "choice": {"other": "Take (d)."}}]}])
+    }
+
+    /// "Delete (d) now?" keeps its own words on top, and what "(d)" is
+    /// stands under them, as the tower's words: on the card, in the question
+    /// itself, and when it is said.
+    #[test]
+    fn a_question_that_deletes_says_what_its_letter_is() {
+        let (a, d, user) = deciding(|| crate::tell::Level::Decisions);
+        for (n, own, new) in [
+            ("del", "Delete (d) now?", "Delete the old price list (d) now?"),
+            ("merge", "Merge (d) into dev?", "Merge the gift note into dev?"),
+            ("step", "Deploy S2-04 now?", "Deploy the gift note (S2-04) now?"),
+            // Nothing is deleted, but a name is gone from the new words.
+            ("name", "Show f412.csv or (d)?", "Show the old export or the new one?"),
+        ] {
+            let set = code_text(&a, n);
+            assert!(a.recommend(&set.id, &code_one(own), Some("escalate"), "yours", false).is_err());
+            let s = a.recommend(&set.id, &code_one(new), Some("escalate"), "yours", false).unwrap();
+            assert_eq!((s.tabs[0].question.as_str(), s.tabs[0].was.as_str(), s.tabs[0].also.as_str()), (own, "", new));
+            let v = d.get(&d.for_question(&set.id)[0]).unwrap().view(false);
+            assert_eq!((v["title"].as_str(), v["asked"].as_str(), v["also"].as_str()), (Some(own), Some(""), Some(new)));
+            assert!(v["summary"].as_str().unwrap().starts_with(&format!("In the tower's words: {new}\n")), "{v}");
+            let said = user.lock().unwrap().last().cloned().unwrap();
+            assert!(said.contains(&format!("asks: {own} In the tower's words: {}", new.trim_end_matches('?'))), "{said}");
+            // The same message read again: it still says so.
+            code_text(&a, n);
+            assert_eq!(d.get(&d.for_question(&set.id)[0]).unwrap().view(false), v);
+        }
+    }
+
+    /// Who hears a question can't look below it: what stands there is said
+    /// too, whatever the words are, and none of it is lost at an empty line.
+    #[test]
+    fn a_question_is_said_with_its_first_words() {
+        let (a, _, user) = deciding(|| crate::tell::Level::Decisions);
+        for (n, own, new, all) in [
+            ("tidy", "Empty the queue (d) now?", "Tidy the queue now?", "asks: Tidy the queue now? As asked: Empty the queue (d) now."),
+            ("sort", "Put (d) first?", "Put the small list first", "asks: Put the small list first. As asked: Put (d) first."),
+            ("lines", "Put (d) first?\n\nIt hides the footer.", "Put the small list first?\n\nIt hides the footer.", "asks: Put the small list first? It hides the footer. As asked: Put (d) first? It hides the footer."),
+        ] {
+            let set = code_text(&a, n);
+            assert!(a.recommend(&set.id, &code_one(own), Some("escalate"), "yours", false).is_err());
+            a.recommend(&set.id, &code_one(new), Some("escalate"), "yours", false).unwrap();
+            let said = user.lock().unwrap().last().cloned().unwrap();
+            assert!(said.contains(all), "{said}");
+        }
+    }
+
+    /// One that comes back from hold is said as whole as it was the first time.
+    #[test]
+    fn a_question_back_from_hold_is_said_whole_too() {
+        let (a, d, _) = deciding(|| crate::tell::Level::Decisions);
+        let said = Arc::new(Mutex::new(Vec::<String>::new()));
+        let s = said.clone();
+        d.on_back(move |_, line| s.lock().unwrap().push(line.to_string()));
+        for (n, own, new, all) in [
+            ("held", "Empty the queue (d) now?", "Tidy the queue now?", "Back from hold: Tidy the queue now? As asked: Empty the queue (d) now?. "),
+            ("gone", "Delete (d) now?", "Delete the old price list (d) now?", "Back from hold: Delete (d) now? In the tower's words: Delete the old price list (d) now?. "),
+        ] {
+            let set = code_text(&a, n);
+            assert!(a.recommend(&set.id, &code_one(own), Some("escalate"), "yours", false).is_err());
+            a.recommend(&set.id, &code_one(new), Some("escalate"), "yours", false).unwrap();
+            let id = d.for_question(&set.id)[0].clone();
+            d.hold_with(&id, "after lunch", false, "mac").unwrap();
+            d.hold_with(&id, "", true, "mac").unwrap();
+            let line = said.lock().unwrap().last().cloned().unwrap();
+            assert!(line.starts_with(all), "{line}");
+        }
+    }
+
+    /// The second version has the two questions the other way round, and
+    /// their answers send the same: neither gets the other's words.
+    #[test]
+    fn two_questions_turned_round_keep_their_own_words() {
+        let (a, _, _) = deciding(|| crate::tell::Level::Decisions);
+        let yes = |t: usize, q: &str| json!({"tab": t, "question": q, "options": [{"label": "Yes", "why": "", "choice": {"other": "Yes."}}]});
+        let two = |x: &str, y: &str| json!([yes(0, x), yes(1, y)]);
+        let own = two("Show (b) first?", "Hide the footer?");
+        for (n, own, new, stands) in [
+            ("turned", &own, two("Hide the footer?", "Show the big list first?"), [("Show (b) first?", ""), ("Hide the footer?", "")]),
+            ("straight", &own, two("Show the big list first?", "Hide the footer?"), [("Show the big list first?", "Show (b) first?"), ("Hide the footer?", "")]),
+            // Asked twice in the same words: nothing is turned round.
+            ("twice", &two("Is (b) fine?", "Is (b) fine?"), two("Is the big list fine?", "Is (b) fine?"), [("Is the big list fine?", "Is (b) fine?"), ("Is (b) fine?", "")]),
+        ] {
+            let set = code_text(&a, n);
+            assert!(a.recommend(&set.id, own, Some("escalate"), "yours", false).is_err());
+            let s = a.recommend(&set.id, &new, Some("escalate"), "yours", false).unwrap();
+            assert_eq!(s.tabs.iter().map(|t| (t.question.as_str(), t.was.as_str())).collect::<Vec<_>>(), stands, "{n}");
+        }
+    }
+
+    /// The card is up with the first words, and the new ones come: what it
+    /// is about hasn't changed (`key`), and a tap with an answer's first
+    /// name goes in as that answer.
+    #[test]
+    fn new_words_on_an_open_card_leave_its_key_and_its_answers() {
+        let (a, d, _) = deciding(|| crate::tell::Level::Decisions);
+        let set = code_text(&a, "names");
+        let old = |mut s: QuestionSet, f: fn(&mut questions::Tab)| {
+            f(&mut s.tabs[0]);
+            crate::questions::turn_asks(&s)
+        };
+        assert!(a.recommend(&set.id, &code_one("Put (d) first?"), Some("escalate"), "yours", false).is_err());
+        let s = a.recommend(&set.id, &code_one("Put the small list first?"), Some("escalate"), "yours", false).unwrap();
+        let first = old(s.clone(), |t| (t.question, t.was) = (std::mem::take(&mut t.was), String::new()));
+        assert_eq!(crate::questions::turn_asks(&s), first, "the same question in other words");
+        assert_ne!(old(s.clone(), |t| t.was = "Put (b) first?".into()), first);
+        let key = d.get(&d.for_question(&set.id)[0]).unwrap().view(false)["key"].as_str().unwrap().to_string();
+        assert!(key.contains("put d first") && !key.contains("small list"), "{key}");
     }
 
     /// The wait for the brain that began with a question's first asking ends

@@ -363,15 +363,19 @@ depends on one:
   S2-04 as (b) or (d)?"), an answer its own under its new label ("First
   called: (b)"). That is decided by comparing the two, letter by letter.
 - One that merges, deploys, deletes, spends or handles a secret (its words
-  say so, or its card does: `src/stakes.rs`) keeps its own words on top. An
-  answer's new ones stand under it then ("In other words: …"), and so they do
-  when a file, a branch, a ticket, a PR or an amount is gone from them. Such a
-  question is spoken in its own words too.
+  say so, or its card does: `src/stakes.rs`) keeps its own words on top. The
+  new ones stand under them then, as the tower's ("In the tower's words: Delete
+  the old price list (d) now?"), and so they do when a file, a branch, a
+  ticket, a PR or an amount is gone from them.
+- Read aloud, a question is said whole, also when it comes back from hold: the
+  words on top, then the others its card has under them. Who only hears it can't look below, and their yes counts.
+- An answer is taken by its first name too, for the answer it stood for: a
+  window or the phone may keep the names a card came up with while it is open.
 - Only words change (`codes::reword`): how the question is decided and scored,
   which answers there are, their order and what each one sends stay the first
   version's. New words find their answer by what it sends. When a question or
-  an answer is missing, or one sends something else now, the first version
-  stands.
+  an answer is missing, one sends something else now, or a question comes back in
+  another one's place, the first version stands.
 
 A session's own title with a code, or too long for a headline, gets one in
 words (`crate::gist`) when its message says what the code is. The same goes

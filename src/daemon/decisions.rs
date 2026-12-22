@@ -238,7 +238,8 @@ impl Decisions {
         eprintln!("[decisions] {id} is back from hold ({why}): {}", d.title);
         record_hold(&d, why);
         if self.tells(std::slice::from_ref(&d.id), true) {
-            let line = format!("Back from hold: {}. {}.", d.title.trim_end_matches('.'), capital(why.trim_end_matches('.')));
+            let title = crate::codes::aloud(&d.title, &d.asked, &d.also);
+            let line = format!("Back from hold: {}. {}.", title.trim_end_matches('.'), capital(why.trim_end_matches('.')));
             if let Some(say) = self.back.get() {
                 say(&d, &line);
             }

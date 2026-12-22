@@ -1290,14 +1290,28 @@ On a `merge` card, offer a text field under its PRs ("Ask for a change to this P
   it only to show it in a place of its own.
 - `was` on an option: what that answer was called first, when `label` says it in
   other words (left out otherwise). It is in `why` already, as its first line
-  ("First called: (b)"); the reason comes after a line break. The answer's
-  label can also be its own words with the new ones there ("In other words:
-  …"): one that merges, deploys or deletes. Show both lines, never cut the
+  ("First called: (b)", with "…" when it is long: `was` and `summary` have all of
+  it); the reason comes after a line break. The answer's
+  label can also be its own words with the new ones there ("In the tower's
+  words: …"): one that merges, deploys or deletes. Show both lines, never cut the
   first.
+- **Names held while a card is open.** With `first-names` in `features`, an
+  answer sent as `{"choice": n, "label": "…"}` is taken by its label or by its
+  `was`, for the answer at that number. So an app can keep the names a card
+  came up with while it is open, and nothing moves under a finger. When the
+  answer at that number is another one, or gone, nothing is sent: `409
+  changed`. Without the feature only the label it has now is taken. `key`
+  tells whether an open card still asks the same: new words leave it as it is
+  (a dialog can get another when it is read again).
+- `also`: the tower's words for the question, when `title` keeps its own
+  because it merges, deploys or deletes, or because a name is gone from the
+  new ones ("Delete (d) now?" with "Delete the old price list (d) now?"). `""`
+  otherwise. It is in `summary` already ("In the tower's words: …"), under
+  `asked` when there is one.
 - `summary`: what a `question`, `choice` or `raised` is about, in plain words
   (no markdown), in one to several lines: keep its line breaks and show it whole,
   never cut. Its first line is `asked` ("As asked: …", as long as the question
-  is), when there is one; then come at most 320 characters of what it is about; then an answer's first words that are too long
+  is), when there is one; then `also` ("In the tower's words: …"); then come at most 320 characters of what it is about; then an answer's first words that are too long
   for two lines under it. What it is about is
   whole sentences of the text itself until the tower's own summary takes
   their place, in place (a `decisions` event). `""` when there is nothing
@@ -2189,6 +2203,7 @@ stream's `hello` event). A tower from before there were features sends no
 | `bonjour` | Found by name on the local network: the `_herdr-tower._tcp` advert with the certificate's `fp` in its TXT, and `bonjour` in `GET /v1/network`, `GET /v1/hello`, `POST /v1/pair`'s answer, the stream's `hello` and the `hosts` event (see "Finding the Mac by Bonjour") |
 | `acts` | Acts and what came with them: `GET /v1/acts`, `/v1/acts/{id}`, `POST /v1/acts/{id}/undo`, the chat's `kind: "act"` messages and the `act` event; `rule` in a decision's answer and `POST /v1/decisions/{id}/rule`; `voice` in `/v1/tell` and `tell_voice` in the state |
 | `resolve` | `POST /v1/prs/{owner}/{repo}/{number}/resolve`: a PR's session resolves its conflicts at the user's word |
+| `first-names` | An answer's `was` is taken for its `label` in `POST /v1/decisions/{id}/answer`, and a decision has `also` (see "A decision") |
 | `reviews` | PR review: `review` on a PR (`GET /v1/prs`, the `pr` event, a chat chip's `pr`, a merge decision's `prs[]`), `review` on a mission, `reviews` in the state, and a review that isn't agreed among a merge's `warnings` |
 | `releases` | Each space's release track: `releases` in the state (by space) and `GET /v1/releases` (`?space=` for one) |
 | `accounts` | Each Claude account's usage and the failover's moves: `accounts` in the state, and `account` on each of the state's `brains` and on a mission's `tower` (see "Accounts and usage") |
