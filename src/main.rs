@@ -880,7 +880,7 @@ enum Cmd {
         /// Fill in the answers but don't send them.
         #[arg(long)]
         no_submit: bool,
-        /// For a tower or a session: what the user said to it, word for word, that this answer goes by.
+        /// For a tower or a session: what the user said to it, whole sentences word for word, that this answer goes by.
         #[arg(long, default_value = "")]
         user_said: String,
         /// Drive the dialog from this process, not the voice (for testing).

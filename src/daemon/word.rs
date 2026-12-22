@@ -73,16 +73,16 @@ pub fn may(act: Act, caller: &Caller, word: &Word, since: u64, said: &str) -> Re
     }
     let mut lately = word.heard.iter().rev().filter(|(at, _)| *at > since).map(|(_, w)| w);
     if !said.is_empty() {
-        return match lately.find(|w| quotes(w, said)) {
+        return match lately.find(|w| says(w, said)) {
             Some(w) => Ok(Some(w.clone())),
-            None => Err(format!("{no}: those words aren't in what the user said to {who} since {since_when}, so {stays}.")),
+            None => Err(format!("{no}: those words aren't a whole sentence of what the user said to {who} since {since_when}, so {stays}.")),
         };
     }
     match lately.next() {
         None => Err(format!("{no}: the user has said nothing to {who} since {since_when}, so {stays}.")),
         Some(_) if !word.on_it => {
             let how = match act {
-                Act::Answer | Act::Dismiss => "if they did decide it since it came up, give their words with --user-said \"<what they said>\"",
+                Act::Answer | Act::Dismiss => "if they did decide it since it came up, give the whole sentence with --user-said \"<what they said>\"",
                 Act::Hold => "if they did say to wait, give their words as they said them with --reason",
                 Act::Unhold => "if what it waited for is done, a tower says so with --why",
             };
@@ -111,10 +111,34 @@ pub fn may_unhold(caller: &Caller, word: &Word, held: u64, why: &str) -> Result<
     }
 }
 
+/// The words of `s`, case and signs aside.
+fn plain(s: &str) -> Vec<String> {
+    s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
+}
+
+/// Whether `words` are one or more whole sentences in a row of what the user
+/// `said`, word for word (case and signs aside). A piece of one may say the
+/// opposite ("not the second one"), or leave out what it hangs on ("once the
+/// build is green").
+fn says(said: &str, words: &str) -> bool {
+    let mut sentences = vec![vec![]];
+    for line in said.lines() {
+        for word in line.split_whitespace() {
+            sentences.last_mut().unwrap().extend(plain(word));
+            if word.trim_end_matches(['"', '\'', ')', '”', '’', '»']).ends_with(['.', '!', '?', '…']) {
+                sentences.push(vec![]);
+            }
+        }
+        sentences.push(vec![]);
+    }
+    sentences.retain(|s| !s.is_empty());
+    let words = plain(words);
+    !words.is_empty() && (0..sentences.len()).any(|i| (i + 1..=sentences.len()).any(|j| sentences[i..j].concat() == words))
+}
+
 /// Whether `words` stand in what the user `said`, word for word (case and
 /// signs aside): two or more in a row, or all they said.
 fn quotes(said: &str, words: &str) -> bool {
-    let plain = |s: &str| s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect::<Vec<_>>();
     let (said, words) = (plain(said), plain(words));
     !words.is_empty() && (said == words || words.len() > 1 && said.windows(words.len()).any(|w| w == words))
 }
@@ -360,7 +384,9 @@ mod tests {
         }
         // They said it, and a note came in before the tower was done: it gives their words.
         let later = word(false, &[(UP + 5, "Yes, the second one, once the build is green."), (UP + 9, "and what else?")]);
-        assert_eq!(may(Act::Answer, &tower(false), &later, UP, "the second one"), said("Yes, the second one, once the build is green."));
+        assert_eq!(may(Act::Answer, &tower(false), &later, UP, "yes, the second one, once the build is green"), said("Yes, the second one, once the build is green."));
+        // A piece of it leaves out what it hangs on.
+        assert!(may(Act::Answer, &tower(false), &later, UP, "the second one").is_err());
         // One word is a quote only when it is all they said.
         assert!(may(Act::Answer, &tower(false), &later, UP, "yes").is_err());
         assert_eq!(may(Act::Answer, &tower(false), &word(false, &[(UP + 5, "Yes!")]), UP, "yes"), said("Yes!"));
@@ -435,7 +461,7 @@ mod tests {
         }
         // They said it: each goes through, on their turn, and on a later note with their words.
         let theirs = [(UP + 200, "yes, the second one")];
-        for (caller, word, said) in [(tower(true), word(true, &theirs), ""), (tower(false), word(false, &theirs), "the second one"), (Caller::User, Word::default(), "")] {
+        for (caller, word, said) in [(tower(true), word(true, &theirs), ""), (tower(false), word(false, &theirs), "yes, the second one"), (Caller::User, Word::default(), "")] {
             for req in each_way(said) {
                 let (asked, bare_unhold) = (format!("{caller:?} {req:?}"), matches!(&req, Request::Hold { unhold: true, .. }));
                 let r = as_theirs(req, &caller, &word, &waits);
@@ -444,6 +470,22 @@ mod tests {
         }
         // They said to wait, and the same words don't let it go again.
         assert!(as_theirs(hold(CARD, "", true), &tower(true), &word(true, &[(UP + 50, "not now")]), &waits).is_err());
+    }
+
+    #[test]
+    fn words_given_are_whole_sentences_of_theirs() {
+        let heard = "No, not the second one. Take the first!\nAnd what is running on v1.2? Don’t deploy it (yet).";
+        for given in ["no, not the second one", "Take the first", "No, not the second one. Take the first!", "and what is running on v1.2", "Don't deploy it yet.", "Take the first! And what is running on v1.2?"] {
+            assert!(says(heard, given), "{given}");
+        }
+        for given in ["the second one", "deploy it", "deploy it yet", "what is running", "take", "2", "", "…"] {
+            assert!(!says(heard, given), "{given}");
+        }
+        // Dictated, without a sign: all of it.
+        assert!(says("yes the second one but not today", "Yes, the second one, but not today."));
+        assert!(!says("yes the second one but not today", "yes the second one"));
+        // On a note, a question of theirs about something else is no answer in pieces.
+        assert!(may(Act::Answer, &tower(false), &word(false, &[(UP + 5, "what is running on the shop?")]), UP, "what is running").is_err());
     }
 
     /// What a session has `tower ask` say is its own message: the tower heard it as the user's, and dismissed a card on it.
