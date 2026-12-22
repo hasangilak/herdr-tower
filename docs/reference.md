@@ -1527,9 +1527,11 @@ for **Herdr Core**, because the voice runs in a Herdr terminal.
   what's handed out while a request is fresh joins its agenda). A
   reconciler in the voice follows each task through the send queue, Herdr
   and the agents' hooks: queued, running, blocked (with its question),
-  done-claimed (its last message is compared with what it was asked: a
-  match is verified, anything else waits for the brain's `tower job done`
-  or `tower agenda verify`), failed, stalled (parked, its session exited
+  done-claimed (a model reads its last message beside what it was asked:
+  finished is verified, a part still to come goes on with the session's
+  next turn, anything else waits for the brain's `tower job done` or
+  `tower agenda verify`; `[agenda] read_claims = false` in config.toml
+  compares the words instead), failed, stalled (parked, its session exited
   or vanished, never took it, no progress on its screen for 25 minutes),
   abandoned. A session that never took its instruction gets it once more.
   What goes wrong reaches the brain as an `[agenda]` note through the

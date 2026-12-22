@@ -362,6 +362,7 @@ question set behind it (a raise) has that block now too.
   ```toml
   [agenda]
   retry_failed = true   # false: the tower sends nothing again by itself
+  read_claims = true    # false: whether handed-out work is finished is judged by shared words, not read by a model
   ```
 
   With `retry_failed = false` a first failure is neither retried nor a

@@ -1156,7 +1156,7 @@ impl Radar {
             }
             let through = (gate == crate::spaces::Gate::Through).then(|| p.space.clone().unwrap_or_default());
             let msg = match &through {
-                Some(space) => format!("{}{}", p.msg, crate::spaces::out_of_focus(space, &focus)),
+                Some(space) => through_focus(&p.msg, space, &focus),
                 None => p.msg.clone(),
             };
             if let Some(space) = &through {
@@ -1405,6 +1405,12 @@ fn beside_decision(level: crate::tell::Level, status: &str, waits: bool) -> bool
     level.quiet() && status == "blocked" && waits
 }
 
+/// `msg` from `space`, which isn't the one in focus: the brain is told so, and
+/// to pass it on, unless it is only for the tower that gets it.
+fn through_focus(msg: &str, space: &str, focus: &str) -> String {
+    if msg.ends_with(crate::agenda::TOWERS_ONLY) { msg.to_string() } else { format!("{msg}{}", crate::spaces::out_of_focus(space, focus)) }
+}
+
 /// How a report found at start came about.
 fn down_why(status: &SessionStatus, was: &SessionStatus) -> String {
     let was = if *was == SessionStatus::Starting || was == status { String::new() } else { format!("; it was {was} when last seen") };
@@ -1454,6 +1460,14 @@ fn say_status(status: &str) -> &str {
 mod tests {
     use super::is_test;
     use serde_json::json;
+
+    #[test]
+    fn a_note_only_for_the_tower_isnt_passed_on_from_a_space_out_of_focus() {
+        let own = format!("[agenda] a1 (the user asked: \"get the shed ready\"): a part is still to come. {}", crate::agenda::TOWERS_ONLY);
+        assert_eq!(super::through_focus(&own, "Harbour", "Shop"), own);
+        let other = super::through_focus("[agenda] a1: its session hit an error.", "Harbour", "Shop");
+        assert!(other.starts_with("[agenda] a1: its session hit an error. This is from the space Harbour") && other.contains("tell them"), "{other}");
+    }
 
     #[test]
     fn a_wait_that_is_a_decision_is_not_said_twice() {
