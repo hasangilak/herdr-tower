@@ -2805,9 +2805,16 @@ fn last_message(address: &str, t: &Value) -> Option<String> {
     if hc::agent_app(t).as_deref() == Some("claude-code")
         && !address.contains('/')
         && let Some(pid) = t["foreground"]["pid"].as_u64()
-        && let Some(text) = questions::transcript_of(pid as u32).and_then(|j| questions::last_assistant_text(&j))
+        && let Some(j) = questions::transcript_of(pid as u32)
     {
-        return Some(text);
+        // Esc: the user is at its prompt, and it asked nothing. What its screen says then
+        // ("Interrupted · What should Claude do instead?") was twice a card for them, 22 Dec.
+        if questions::stopped_by_user(&j) {
+            return None;
+        }
+        if let Some(text) = questions::last_assistant_text(&j) {
+            return Some(text);
+        }
     }
     let screen = hc::run(&["read", address, "--lines", "60"]).ok()?.stdout;
     questions::message_from_screen(&screen)
