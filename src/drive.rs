@@ -584,9 +584,11 @@ impl Drive {
                 }
                 if words.trim() == STOP || word_of(&words) == Some(Word::Stop) {
                     self.stop(&words, now);
-                } else if word_of(&words) == Some(Word::Go) {
-                    self.go(now);
                 } else {
+                    if word_of(&words) == Some(Word::Go) {
+                        self.go(now);
+                    }
+                    // (Its tower reads the words, whatever else they mean by them.)
                     self.answer = words.trim().to_string();
                 }
             }
@@ -995,8 +997,9 @@ pub fn word_of(text: &str) -> Option<Word> {
     let has = |w: &str| words.iter().any(|x| x == w);
     let core: Vec<&str> = words.iter().map(String::as_str).filter(|w| !AROUND.contains(w)).collect();
     match core.as_slice() {
-        // ("stop until I say continue", "pause and then continue tomorrow".)
-        [first, rest @ ..] if STOPS.contains(first) && rest.iter().all(|w| GOES.contains(w)) => Some(Word::Stop),
+        [first] if STOPS.contains(first) => Some(Word::Stop),
+        // ("stop until I say continue", "pause and then continue tomorrow"; not "stop that and go on with this".)
+        [first, rest @ ..] if STOPS.contains(first) && rest.iter().all(|w| GOES.contains(w)) && words.iter().any(|w| LATER.contains(&w.as_str())) => Some(Word::Stop),
         ["can" | "could" | "want", "stop" | "pause" | "wait"] => Some(Word::Stop),
         ["don't" | "dont", "go" | "continue"] | ["do", "not", "go" | "continue"] | ["take", "break"] | ["let", "rest"] | ["put", "hold"] | ["no", "more"] => Some(Word::Stop),
         ["mach", "pause"] | ["hör", "auf"] | ["nicht", "weiter"] => Some(Word::Stop),
@@ -1159,14 +1162,24 @@ mod tests {
 
     #[test]
     fn only_a_plain_stop_or_go_is_taken_as_one() {
-        for w in ["stop", "Stop.", "please stop", "pause this space for now", "ok, stop working on this", "pause it", "Pause until I say go", "halt everything"] {
+        for w in ["stop", "Stop.", "please stop", "pause this space for now", "ok, stop working on this", "pause it", "Pause until I say go", "pause and then continue tomorrow", "halt everything"] {
             assert_eq!(word_of(w), Some(Word::Stop), "{w}");
         }
         for w in ["go", "go on", "ok, continue", "resume", "go ahead", "carry on", "keep going", "start again"] {
             assert_eq!(word_of(w), Some(Word::Go), "{w}");
         }
-        for w in ["stop the dev server", "pause the video when it ends", "don't stop", "why did it stop", "go through the PR", "continue with the second option", "", "stop using yarn here"] {
+        for w in ["stop the dev server", "pause the video when it ends", "don't stop", "why did it stop", "go through the PR", "continue with the second option", "", "stop using yarn here", "stop that and go on with this", "Stop driving here on Monday, first the tests", "try something else, but ask me first"] {
             assert_eq!(word_of(w), None, "{w}");
+        }
+    }
+
+    /// More than a button's words, or a plain stop, is for its tower: nothing stops, and the words are kept.
+    #[test]
+    fn what_the_user_types_on_the_stuck_card_isnt_lost() {
+        for (words, stops) in [(STOP, true), ("stop", true), ("ok, go on", false), (TRY, false), ("stop that and go on with this", false), ("Stop driving here on Monday, first the tests", false)] {
+            let mut d = Drive::default();
+            assert_eq!(d.answered(Ended::Answered(words.into()), T), stops, "{words}");
+            assert_eq!(d.answer, if stops { "" } else { words }, "{words}");
         }
     }
 

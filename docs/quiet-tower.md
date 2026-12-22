@@ -1089,8 +1089,8 @@ question, or with `tower drive met` / `done` / `wait`.
   as the step, and never counted.
 - **The stuck card's answer** (`Drive::answered`): "Try something else" (that
   step isn't sent again), "Stop driving here", or their own words, which are
-  a stop or a go when they read as one, and else stand in the next note word
-  for word. Dismissed, it is a stop that new work of theirs there lifts too.
+  a stop when they are a plain one and nothing else, and else stand in the
+  next note word for word (a plain "go on" too, which starts it afresh). Dismissed, it is a stop that new work of theirs there lifts too.
   Once answered it never comes again for the same reason: the view says it
   is still stuck.
 - **What only the user decides** never goes out without the user's words,
@@ -2522,7 +2522,9 @@ longer or stands until "go", and keeps the repos of the one it replaces.
 the update asks on a card, with "Turn it on" and "Turn it off"
 (`daemon::automerge::say_wider`), and until it is answered nothing wider is
 merged (`prscore::Reach::Asked`): low-risk PRs as before where they were
-merged before, else none. Dismissing the card is no yes; Settings and `tower
+merged before, else none. Only a button's own words press it: anything more
+typed on it ("ok, later", "on Monday") goes to the main tower as the user's
+words, and the card stays. Dismissing the card is no yes; Settings and `tower
 automerge on|off` answer it too, and close it. Nobody is asked on a fresh
 install, nor when `auto_merge` is already set or an old off stands. A PR's
 session is asked how it validated it only while its answer could lead to a

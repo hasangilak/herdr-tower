@@ -2717,13 +2717,23 @@ pub(super) mod tests {
         assert!(card.title.contains("more than low-risk PRs") && card.detail.contains("a database migration") && card.detail.contains("main or prod"), "{card:?}");
         assert!(card.detail.starts_with("Until you answer, it merges low-risk PRs only, as before."), "{card:?}");
         assert!(say(true).is_none(), "once");
-        // What each answer does; words that don't plainly say which do nothing.
+        // What each answer does. Only a button's own words press it; more than that, typed on
+        // the card, goes to the main tower and the card stays.
         let act = |body: Value| crate::decisions::act(&card, &body, true);
         assert_eq!(act(json!({ "choice": 1 })).unwrap(), crate::decisions::Act::AutoMerge { on: false, label: "Turn it off".into() });
-        assert!(matches!(act(json!({ "other": "keep it on" })).unwrap(), crate::decisions::Act::AutoMerge { on: true, .. }));
-        for unclear in ["what does it cover?", "on, but not for the shop", "don't turn it off"] {
-            assert!(act(json!({ "other": unclear })).is_err(), "{unclear}");
+        for (words, on) in [("Turn it on", true), ("turn it on.", true), ("turn it off", false)] {
+            assert!(matches!(act(json!({ "other": words, "by": "mac" })).unwrap(), crate::decisions::Act::AutoMerge { on: o, .. } if o == on), "{words}");
         }
+        for more in ["what does it cover?", "on, but not for the shop", "don't turn it off", "on Monday", "ok, later", "yes tomorrow", "no idea", "turn it on next week", "keep it on"] {
+            let crate::decisions::Act::PrNote { to, text, .. } = act(json!({ "other": more, "by": "mac" })).unwrap() else { panic!("{more}: pressed a button") };
+            assert!(text == more && to.len() == 1 && to[0].0 == crate::brain::name() && to[0].1.contains(more) && to[0].1.contains("Nothing was switched"), "{to:?}");
+            // (A tower that passes them on hears at once that they answer nothing.)
+            assert!(act(json!({ "other": more, "by": "phone:p1" })).is_ok(), "{more}");
+            for by in ["cli", "terminal:t50", ""] {
+                assert!(act(json!({ "other": more, "by": by })).is_err(), "{more}, by {by:?}");
+            }
+        }
+        assert_eq!(d.get(&id).unwrap().state, crate::decisions::State::Open);
         crate::config::set_auto_merge(&config, false).unwrap();
         assert!(!crate::config::Config::from_text(&std::fs::read_to_string(&config).unwrap()).unwrap().prs.auto_merge);
         // Never set, on an install that knows PRs: said, as it was off before.
@@ -3533,7 +3543,7 @@ pub(super) mod tests {
         let may = |body: Value, who: Caller| super::super::may_answer(card.as_ref(), &body, || who);
         for who in [Caller::Session("t7".into()), Caller::Note("tower-shop".into()), Caller::Unknown] {
             assert!(may(json!({ "choice": 0 }), who.clone()).unwrap_err().contains("only the user"), "{who:?}");
-            assert!(may(json!({ "other": "yes" }), who.clone()).is_err(), "{who:?}");
+            assert!(may(json!({ "other": "turn it on" }), who.clone()).is_err(), "{who:?}");
             assert!(may(json!({ "choice": 1 }), who.clone()).is_ok(), "{who:?}: off");
         }
         for who in [Caller::User, Caller::Brain("tower".into())] {
