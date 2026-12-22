@@ -3471,6 +3471,39 @@ mod tests {
         assert_eq!(user.lock().unwrap().len(), 2, "told");
     }
 
+    /// A question in like words after one nobody answered: "step 4" came
+    /// back as the card of "step 3", which the user had been told of, and
+    /// nothing was said. Whether the card is up still or over already.
+    #[test]
+    fn a_new_question_in_like_words_is_told_and_a_true_repeat_is_not() {
+        let step = "Please try step 3 of the checkout on your phone.";
+        for (new, up, same) in [
+            ("Please try step 4 of the checkout on your phone.", false, false),
+            ("Please try step 3 of the checkout and of the wish list on your phone.", false, false),
+            ("Still open: please try step 3 of the checkout on your phone.", false, true),
+            ("Please try step 4 of the checkout on your phone.", true, false),
+            ("Still open: please try step 3 of the checkout on your phone.", true, true),
+        ] {
+            let (a, d, user, _) = recording(None);
+            let one = a.waiting("tw-shop", "shop", None, step, step, "", false).unwrap();
+            let card = d.for_question(&one.id);
+            assert_eq!(user.lock().unwrap().len(), 1);
+            if !up {
+                a.seen("tw-shop", &Value::Null, &SessionStatus::parse("working"));
+                for _ in 0..100 {
+                    if a.list().is_empty() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                a.typed_by_tower("tw-shop", None);
+                a.seen("tw-shop", &Value::Null, &SessionStatus::parse("idle"));
+            }
+            let two = a.waiting("tw-shop", "shop", None, new, new, "", false).unwrap();
+            assert_eq!((d.for_question(&two.id) == card, user.lock().unwrap().len()), (same, if same { 1 } else { 2 }), "{new} (up: {up})");
+        }
+    }
+
     /// The record's lines, once its thread has written `n`.
     fn lines(l: &Arc<Mutex<Vec<crate::history::Entry>>>, n: usize) -> Vec<crate::history::Entry> {
         for _ in 0..300 {

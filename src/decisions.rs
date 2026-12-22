@@ -354,8 +354,8 @@ pub const AGAIN_MS: u64 = 10 * 60_000;
 pub const AGAIN_ANSWERED_MS: u64 = 2 * 60_000;
 /// What a session's turn ended on that nobody answered (the session only
 /// went on: a note of the tower's, a job that ended), asked again by it this
-/// recently in the same or like words, is the same card again, and not told
-/// again. 19 and 20 Dec: one question came as three cards and another as
+/// recently in the same words, or in others that say nothing new
+/// (`same_again`), is the same card again, and not told again. 19 and 20 Dec: one question came as three cards and another as
 /// four, each a new one for the phone to notify; of the 183 waits of two
 /// weeks, 16 were such repeats.
 pub const AGAIN_UNANSWERED_MS: u64 = 60 * 60_000;
@@ -1175,14 +1175,31 @@ fn weightier(old: &str, new: &str) -> bool {
     more.clone().any(|w| reason(w).is_some() || ["not", "don't", "never", "without", "instead", "stop", "cancel"].contains(&w.as_str())) || (reason(new).is_some() && reason(new) != reason(old))
 }
 
+/// Words that only say it is still asked.
+const STILL_ASKED: &[&str] = &["still", "please", "waiting", "waits", "i'm", "noch", "bitte", "warte", "wartet", "weiterhin"];
+/// Words that turn a line round by being left out as much as by being added.
+const TURNS_ROUND: &[&str] = &["not", "don't", "never", "without", "only", "instead", "unless", "except", "nicht", "kein", "keine", "nie", "ohne", "nur", "statt"];
+/// Words that make the order of the others say something ("from staging to production").
+const PUTS_IN_ORDER: &[&str] = &["from", "to", "into", "onto", "before", "after", "over", "than", "then", "instead", "von", "nach", "vor", "in", "statt", "dann"];
+
 /// `new` asks what `old` asked, so surely that it takes its place unsaid:
-/// like words, the one's all in the other (a word in another's place is
-/// another thing: the spring sale, the summer sale), no number `old` didn't
-/// have, and nothing `weightier`. In doubt it isn't.
+/// like words, and not one in `new` that says something `old` didn't (the
+/// spring sale, then the summer sale; the header, then the header and the
+/// footer), no new number, no "not" gone, nothing `weightier`, and the same
+/// order where the order tells. In doubt it isn't: a question said twice
+/// costs less than one never said.
 fn same_again(old: &str, new: &str) -> bool {
     let numbers = |t: &str| -> Vec<String> { t.split(|c: char| !c.is_ascii_digit()).filter(|n| !n.is_empty()).map(String::from).collect() };
+    let words = |t: &str| -> Vec<String> { t.split(|c: char| !c.is_alphanumeric() && c != '\'').map(str::to_lowercase).filter(|w| !w.is_empty()).collect() };
     let (x, y, had) = (telling_words(old), telling_words(new), numbers(old));
-    like_words(old, new) && (x.is_subset(&y) || y.is_subset(&x)) && numbers(new).iter().all(|n| had.contains(n)) && !weightier(old, new)
+    // ("open" says nothing new in "still open", and does in "open the page".)
+    let open = ["still open", "noch offen"].iter().any(|t| new.to_lowercase().contains(t));
+    let only_asks = |w: &String| STILL_ASKED.contains(&w.as_str()) || (open && matches!(w.as_str(), "open" | "offen"));
+    let (a, b) = (words(old), words(new));
+    let turned = TURNS_ROUND.iter().any(|w| a.iter().any(|x| x == w) != b.iter().any(|x| x == w));
+    let kept = |of: &[String], other: &std::collections::BTreeSet<String>| -> Vec<String> { of.iter().filter(|w| other.contains(*w) && !only_asks(w)).cloned().collect() };
+    let ordered = !a.iter().chain(&b).any(|w| PUTS_IN_ORDER.contains(&w.as_str())) || kept(&a, &y) == kept(&b, &x);
+    like_words(old, new) && y.difference(&x).all(only_asks) && numbers(new).iter().all(|n| had.contains(n)) && !turned && ordered && !weightier(old, new)
 }
 
 /// Two lines that ask the same thing in other words: most of their words
@@ -1636,7 +1653,7 @@ impl Book {
                 && c.space == a.space
                 && c.closed_ms.is_some_and(|t| now.saturating_sub(t) < AGAIN_UNANSWERED_MS)
                 && c.is_of(&a.who.address)
-                && (c.key == a.key || (like_words(&c.title, &a.title) && !weightier(&c.title, &a.title)))
+                && (c.key == a.key || same_again(&c.title, &a.title))
                 && !self.open.iter().any(|o| o.id == c.id)
         })
     }
@@ -3521,17 +3538,30 @@ mod tests {
         for new in ["Still open: please confirm the price list for the spring sale.", "Confirm the price list for the spring sale", "Please confirm the price list for the spring sale, I'm waiting."] {
             assert!(same_again(list, new), "{new}");
         }
-        assert!(!same_again(list, "Please confirm the price list for the summer sale."), "another sale");
+        let german = "Bitte bestätige die Preisliste für den Frühling.";
+        for new in ["Noch offen: bitte bestätige die Preisliste für den Frühling.", german] {
+            assert!(same_again(german, new), "{new}");
+        }
+        assert!(same_again("Shall I copy the menu from staging to the shop?", "Still open: shall I copy the menu from staging to the shop?"));
         for (old, new) in [
+            // Another thing in one's place, or one more.
+            (list, "Please confirm the price list for the summer sale."),
+            (german, "Bitte bestätige die Preisliste für den Sommer."),
+            ("Please approve the header design.", "Please approve the header design and the footer design."),
+            ("Please approve the header design of the menu.", "Please open the header design of the menu and approve it."),
             ("Shall I print the labels of step 3 again?", "Shall I print the labels of step 4 again?"),
             ("Shall I put the new menu page on staging?", "Shall I put the new menu page on production?"),
             ("Shall I put the new menu page up?", "Shall I put the new menu page up on production?"),
             ("Shall I tidy the old menu pages in the archive?", "Shall I tidy and delete the old menu pages in the archive?"),
+            // The same words, turned round: a "not" more or less, or the other way.
+            ("Shall I keep the old menu page online?", "Shall I not keep the old menu page online?"),
+            ("Shall I not keep the old menu page online?", "Shall I keep the old menu page online?"),
+            ("Soll ich die alte Seite nicht behalten?", "Soll ich die alte Seite behalten?"),
+            ("Shall I copy the menu from staging to production?", "Shall I copy the menu from production to staging?"),
+            ("Shall I print the labels before the menu?", "Shall I print the menu before the labels?"),
         ] {
             assert!(like_words(old, new) && !same_again(old, new), "{new}");
         }
-        // Of a card that is over, like words are enough, but never for more than it asked.
-        assert!(!weightier(list, "Waiting for you: the price list for the spring sale, please confirm it."));
         for new in ["Shall I put the new menu page on production?", "Shall I not put the new menu page on staging?"] {
             assert!(weightier("Shall I put the new menu page on staging?", new), "{new}");
         }
