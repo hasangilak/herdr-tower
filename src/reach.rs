@@ -669,7 +669,12 @@ impl Reach {
         let method = home.text.lines().any(|l| l.starts_with("func (") && uses_word(l, name));
         let same = dir(file) == theirs;
         // By its module's name and its folder in it; without a `go.mod` by the folder.
-        let full = self.own.iter().filter(|f| f.rsplit('/').next() == Some("go.mod")).filter_map(|f| Some((dir(f), theirs.strip_prefix(dir(f).as_str())?.trim_start_matches('/').to_string(), self.own_file(f)?))).max_by_key(|(d, ..)| d.len()).and_then(|(_, rest, m)| {
+        let full = self.own.iter().filter(|f| f.rsplit('/').next() == Some("go.mod")).filter_map(|f| {
+            // (`services/api-kit` isn't in `services/api`.)
+            let at = dir(f);
+            let rest = theirs.strip_prefix(at.as_str()).filter(|r| at.is_empty() || r.is_empty() || r.starts_with('/'))?;
+            Some((at, rest.trim_start_matches('/').to_string(), self.own_file(f)?))
+        }).max_by_key(|(d, ..)| d.len()).and_then(|(_, rest, m)| {
             let module = package_names("go.mod", &m.text).into_iter().next()?;
             Some(if rest.is_empty() { module } else { format!("{module}/{rest}") })
         });
@@ -1651,6 +1656,14 @@ mod tests {
         assert_eq!(seen("go-module", "func Total(c Cart) int { return 0 }", &files), ["services/api/use/a.go:5", "services/api/use/b.go:5"]);
         // A method's value is given away without a call.
         assert_eq!(seen("go-module", "func (s *Server) Show(w Writer) {}", &files), ["services/api/use/d.go:6"]);
+        // A folder beside one with a module of its own is still the root's.
+        let files = [
+            ("services/api-kit/cart/total.go", "package cart\n\nfunc Total(c Cart) int { return 0 }\n"),
+            ("go.mod", "module example.com/shop\n"),
+            ("services/api/go.mod", "module example.com/api\n"),
+            ("use/a.go", "package use\n\nimport \"example.com/shop/services/api-kit/cart\"\n\nvar t = cart.Total(c)\n"),
+        ];
+        assert_eq!(seen("go-beside", "func Total(c Cart) int { return 0 }", &files), ["use/a.go:5"]);
     }
 
     #[test]
