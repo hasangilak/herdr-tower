@@ -146,52 +146,98 @@ pub fn step(pr: &Pr, now: u64, unread: bool) -> Act {
     Act::Nothing
 }
 
-/// What no session asked to repair a PR may do, whoever it is.
-pub const NEVER: &str = "No force push, no rebase, and merge nothing into the base yourself";
+/// A PR as a message to a session names it: from the store, a merge card, a review.
+#[derive(Debug, Clone, Copy)]
+pub struct On<'a> {
+    pub repo: &'a str,
+    pub number: u64,
+    pub head: &'a str,
+    pub base: &'a str,
+}
 
-/// The names of a PR's branch and base, as its texts have them, and how to
-/// find what the tower doesn't know yet ("" when it knows both).
-fn names(pr: &Pr) -> (&str, &str, String) {
-    let or = |name: &'static str, known: &str| if known.trim().is_empty() { Some(name) } else { None };
-    let (head, base) = (or("<branch>", &pr.head), or("<base>", &pr.base));
-    let find = match (head, base) {
-        (None, None) => String::new(),
-        _ => format!(" (`gh pr view {} --repo {} --json headRefName,baseRefName` says what {} is.)", pr.number, pr.repo, [head, base].into_iter().flatten().collect::<Vec<_>>().join(" and ")),
-    };
-    (head.unwrap_or(pr.head.trim()), base.unwrap_or(pr.base.trim()), find)
+impl<'a> From<&'a Pr> for On<'a> {
+    fn from(p: &'a Pr) -> Self {
+        On { repo: &p.repo, number: p.number, head: &p.head, base: &p.base }
+    }
+}
+
+impl<'a> From<&'a crate::decisions::PrRef> for On<'a> {
+    fn from(p: &'a crate::decisions::PrRef) -> Self {
+        On { repo: &p.repo, number: p.number, head: &p.head, base: &p.base }
+    }
+}
+
+impl<'a> From<&'a crate::reviews::Review> for On<'a> {
+    fn from(r: &'a crate::reviews::Review) -> Self {
+        On { repo: &r.repo, number: r.number, head: &r.head, base: &r.base }
+    }
+}
+
+impl<'a> On<'a> {
+    /// Its branch; `<branch>` when the tower doesn't know it yet (`find` says how to).
+    pub fn branch(&self) -> &'a str {
+        if self.head.trim().is_empty() { "<branch>" } else { self.head.trim() }
+    }
+
+    fn target(&self) -> &'a str {
+        if self.base.trim().is_empty() { "<base>" } else { self.base.trim() }
+    }
+
+    /// How to find what the tower doesn't know; `base`: the text names that too.
+    fn find(&self, base: bool) -> String {
+        let unknown: Vec<&str> = [(self.head, "<branch>", true), (self.base, "<base>", base)].into_iter().filter(|(known, _, named)| *named && known.trim().is_empty()).map(|(_, name, _)| name).collect();
+        if unknown.is_empty() {
+            return String::new();
+        }
+        format!(" (`gh pr view {} --repo {} --json headRefName,baseRefName` says what {} is.)", self.number, self.repo, unknown.join(" and "))
+    }
+}
+
+/// Where a session works on a PR, and how it pushes: every message that has
+/// one change a PR says it with this, so none can forget it (`ask_text`,
+/// `merges::fix_request`, `decisions::pr_note_text`, `reviews::owner_note`,
+/// `reviews::stuck_decision`). The PR's own session may be on another branch
+/// by now: it has several PRs, or it took this one over from a session that
+/// is gone (`Prs::reown`). `base`: it is to bring in the base.
+pub fn on_its_branch(prs: &[On], base: bool) -> String {
+    let look = "Look first which branch you are on (`git branch --show-current`)";
+    match prs {
+        [pr] => format!("{look}: this is about {}, and only about it.{} If you are on another one, {}", pr.branch(), pr.find(base), beside(prs, base)),
+        _ => {
+            let each: Vec<String> = prs.iter().map(|p| format!("{} for PR #{}{}", p.branch(), p.number, p.find(base))).collect();
+            format!("{look}. Each PR has its own: {}. Take them one after another, each only on its own branch. For one whose branch you aren't on, {}", each.join(", "), beside(prs, base))
+        }
+    }
 }
 
 /// How to work on a PR's branch beside the branch a session is on: in a
 /// folder of its own, and never by a bare `git merge`. A session's shell goes
 /// back to its own folder between two commands: "do it all in that folder"
 /// put the base into the session's own branch.
-fn beside(pr: &Pr) -> String {
-    let (head, base, _) = names(pr);
-    let name = format!("{}-pr-{}", crate::prscore::folder_name(&pr.repo), pr.number);
+fn beside(prs: &[On], base: bool) -> String {
+    let repo = prs.first().map(|p| p.repo).unwrap_or_default();
+    let (head, into, number) = match prs {
+        [pr] => (pr.branch(), pr.target(), pr.number.to_string()),
+        _ => ("<branch>", "<base>", "<number>".to_string()),
+    };
+    let name = format!("{}-pr-{number}", crate::prscore::folder_name(repo));
+    let base = if base { format!(" To bring in the base: `cd \"<folder>\" && git fetch origin {into} && git merge FETCH_HEAD`.") } else { String::new() };
     format!(
-        "leave that branch and your uncommitted work as they are, and work in a folder of its own. `<folder>` is its full path: `{name}` next to the top folder of your checkout of {repo} \
+        "leave the branch you are on and your uncommitted work as they are, and work in a folder of its own. `<folder>` is its full path: `{name}` next to the top folder of your checkout of {repo} \
          (what `git rev-parse --show-toplevel` says, then `/../{name}`). \
          Make it: `git fetch origin {head} && git worktree add --detach \"<folder>\" FETCH_HEAD`. \
          If it is there from last time: `cd \"<folder>\" && git fetch origin {head} && git checkout --detach FETCH_HEAD`, but with anything uncommitted or unpushed in it, leave it and take another name. \
-         Then begin every command with `cd \"<folder>\" &&`, the tests too: your shell can go back to your own folder in between, and a merge there changes your own branch. \
-         To bring in the base: `cd \"<folder>\" && git fetch origin {base} && git merge FETCH_HEAD`. \
-         To push: `cd \"<folder>\" && git push origin HEAD:{head}`.",
-        repo = pr.repo,
+         Then begin every command with `cd \"<folder>\" &&`, the tests too: your shell can go back to your own folder in between, and a change there lands on your own branch.{base} \
+         To push: `cd \"<folder>\" && git push origin HEAD:{head}`. \
+         If the push is refused, somebody else pushed: take in what is on {head} by now (fetch it again, `git merge FETCH_HEAD`), then push again. No force push, no rebase."
     )
 }
 
-/// Where the PR's own session works: on its branch, when it is on it. It may
-/// be on another by now (it has several PRs, or it took this one over from a
-/// session that is gone, see `Prs::reown`).
-pub fn on_its_branch(pr: &Pr) -> String {
-    let (head, _, find) = names(pr);
-    format!("Look first which branch you are on (`git branch --show-current`): this is about {head}, and only about it.{find} If you are on another one, {}", beside(pr))
-}
-
 /// What a session is told (`tries`: this is the second time). `own`: it is
-/// the PR's own session, on its branch.
+/// the PR's own session.
 pub fn ask_text(pr: &Pr, what: &str, tries: u32, key: &str, own: bool) -> String {
-    let (head, base, find) = names(pr);
+    let on = On::from(pr);
+    let (head, base) = (on.branch(), on.target());
     let why = match what {
         "conflicts" => format!("conflicts with {base}"),
         _ => format!("is behind {base}, and the repo wants branches up to date before they merge"),
@@ -203,15 +249,15 @@ pub fn ask_text(pr: &Pr, what: &str, tries: u32, key: &str, own: bool) -> String
     };
     let resolve = if what == "conflicts" { format!(", resolve the conflicts keeping what both sides meant ({} and what landed on the base)", if own { "yours" } else { "the PR's" }) } else { String::new() };
     let (whose, place) = if own {
-        ("Your PR", on_its_branch(pr))
+        ("Your PR", on_its_branch(&[on], true))
     } else {
-        ("PR", format!("It isn't your PR: its own session is gone, and you take it over.{find} Whatever branch you are on, {}", beside(pr)))
+        ("PR", format!("It isn't your PR: its own session is gone, and you take it over.{} So {}", on.find(true), beside(&[on], true)))
     };
     format!(
         "{whose} #{n} ({repo}, branch {head}) {why}, so it can't be merged.{again} {place} \
          There, bring {head} up to date: fetch and merge the latest {base} into it{resolve}, \
          run its checks and tests again, and push it to origin/{head}. \
-         If the push is refused, somebody else pushed: fetch and merge {head} too, then push again. {NEVER}: once GitHub sees the PR merging cleanly, it goes to the user to merge. \
+         Merge nothing into the base yourself: once GitHub sees the PR merging cleanly, it goes to the user to merge. \
          If you can't resolve it, say so and why with `tower pr cant-fix {key} \"<why>\"`, and end your turn.",
         n = pr.number,
         repo = pr.repo,
@@ -357,9 +403,13 @@ mod tests {
     }
 
     /// The PR's own session may be on another branch: it has two PRs, or the
-    /// tower gave it the PR of a session that is gone, at its start.
+    /// tower gave it the PR of a session that is gone, at its start. Every
+    /// message that has one change a PR is here.
     #[test]
     fn every_text_names_the_branch_and_what_to_do_from_another_one() {
+        let card = crate::decisions::PrRef::of(&photos());
+        let review = crate::reviews::Review { repo: "acme/shop".into(), number: 12, head: "menu-photos".into(), base: "dev".into(), critical: 2, ..Default::default() };
+        let stuck = crate::reviews::stuck_decision(&review).2.into_iter().find(|o| o.label == "Side with the reviewer").unwrap().text;
         let texts = [
             ask_text(&photos(), "conflicts", 1, "k", true),
             ask_text(&photos(), "behind", 2, "k", true),
@@ -367,18 +417,24 @@ mod tests {
             crate::merges::fix_request(&photos(), "conflicts", None),
             crate::merges::fix_request(&photos(), "behind", Some(11)),
             crate::merges::fix_request(&photos(), "checks", None),
+            crate::decisions::pr_note_text(&[&card], "Also crop them."),
+            crate::reviews::owner_note(&review),
+            stuck,
         ];
         for (i, t) in texts.iter().enumerate() {
             for words in [
-                "#12 (acme/shop, branch menu-photos)",
-                "leave that branch and your uncommitted work as they are",
+                "PR #12 (acme/shop",
+                "menu-photos, and only about it",
+                "leave the branch you are on and your uncommitted work as they are",
                 "`git fetch origin menu-photos && git worktree add --detach \"<folder>\" FETCH_HEAD`",
                 "begin every command with `cd \"<folder>\" &&`",
                 "`cd \"<folder>\" && git push origin HEAD:menu-photos`",
                 "No force push, no rebase",
             ] {
-                assert!(t.contains(words), "{i}: {words}: {t}");
+                assert!(t.contains(words) || (i == 2 && words.ends_with("only about it")), "{i}: {words}: {t}");
             }
+            assert_eq!(t.matches("No force push").count(), 1, "said once: {t}");
+            assert_eq!(t.contains("git fetch origin dev && git merge FETCH_HEAD"), i < 6, "{i}: only who is to bring in the base: {t}");
             assert_eq!(t.contains("`git branch --show-current`"), i != 2, "its own session may be on it: {t}");
         }
         // Not known yet: it finds that out first.
@@ -388,6 +444,27 @@ mod tests {
             let t = ask_text(&Pr { base: String::new(), ..photos() }, "conflicts", 1, "k", own);
             assert!(t.contains("says what <base> is") && t.contains("git fetch origin <base> &&"), "{t}");
         }
+    }
+
+    /// Words on a card with two PRs of one session: each on its own branch.
+    #[test]
+    fn a_message_about_several_prs_names_each_ones_branch() {
+        let of = |number: u64, head: &str| crate::decisions::PrRef::of(&Pr { number, head: head.into(), ..photos() });
+        let (a, b, c) = (of(12, "menu-photos"), of(13, "cart-total"), of(14, ""));
+        let t = crate::decisions::pr_note_text(&[&a, &b], "Shorter titles.");
+        for words in [
+            "Before merging your PRs #12 (acme/shop, branch menu-photos, into dev) and #13 (acme/shop, branch cart-total, into dev), the user wants more on them: Shorter titles.",
+            "Each PR has its own: menu-photos for PR #12, cart-total for PR #13.",
+            "`shop-pr-<number>`",
+            "`git fetch origin <branch> && git worktree add --detach \"<folder>\" FETCH_HEAD`",
+            "git push origin HEAD:<branch>`",
+            "make this change on each of them: commit it and push, so each carries it.",
+        ] {
+            assert!(t.contains(words), "{words}: {t}");
+        }
+        // One stored before the tower kept the branch on the card: it says how to find it.
+        let t = crate::decisions::pr_note_text(&[&c], "Shorter titles.");
+        assert!(t.contains("branch <branch>, into dev") && t.contains("`gh pr view 14 --repo acme/shop --json headRefName,baseRefName` says what <branch> is.)"), "{t}");
     }
 
     /// The text's own commands, each run from the session's own folder, as
@@ -442,6 +519,19 @@ mod tests {
         }
         assert_eq!(there("git log --format=%s menu-photos --no-merges | sort | tr '\\n' ' '"), "a b c p q");
         assert_eq!((own("git rev-parse HEAD"), own("git status --porcelain")), before);
+        // A real conflict, and somebody pushes to the branch meanwhile: the push is refused, not forced.
+        let fails = |run: &str| !std::process::Command::new("sh").arg("-c").arg(run).current_dir(&shop).env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap().status.success();
+        sh(&first, "git checkout -q dev && echo other > p && git add p && git commit -qm d && git push -q origin dev");
+        assert!(fails(&base), "it conflicts, in the folder");
+        assert_eq!((own("git rev-parse HEAD"), own("git status --porcelain")), before);
+        sh(&shop, &format!("cd \"{folder}\" && echo both > p && git add p && git commit -qm resolved"));
+        sh(&first, "git checkout -q menu-photos && git pull -q origin menu-photos && echo r > r && git add r && git commit -qm r && git push -q origin menu-photos");
+        assert!(fails(&push), "somebody else pushed");
+        for run in [&format!("cd \"{folder}\" && git fetch origin menu-photos && git merge FETCH_HEAD"), &push] {
+            sh(&shop, run);
+        }
+        assert_eq!(there("git log --format=%s menu-photos --no-merges | sort | tr '\\n' ' '"), "a b c d p q r");
+        assert_eq!((there("git show menu-photos:p"), own("git rev-parse HEAD"), own("git status --porcelain")), ("both".into(), before.0, before.1));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

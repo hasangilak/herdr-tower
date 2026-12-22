@@ -503,12 +503,14 @@ pub fn pushed_note(r: &Review, was: &str) -> String {
 pub fn owner_note(r: &Review) -> String {
     let who = if r.reviewer_name.is_empty() { r.reviewer.clone() } else { format!("{} {}", r.reviewer_name, r.reviewer) };
     format!(
-        "[tower] The reviewer ({who}) left {n} critical comment{s} on PR #{num} ({repo}): fix {them}, push, answer each thread, then tell the reviewer (tower queue {addr} \"…\"). If you like, tell the tower too: tower review fixed {key} \"<one line>\".",
+        "[tower] The reviewer ({who}) left {n} critical comment{s} on PR #{num} ({repo}, branch {branch}). {place} There, fix {them}, push, answer each thread, then tell the reviewer (tower queue {addr} \"…\"). If you like, tell the tower too: tower review fixed {key} \"<one line>\".",
         n = r.critical,
         s = if r.critical == 1 { "" } else { "s" },
         them = if r.critical == 1 { "it" } else { "them" },
         num = r.number,
         repo = r.repo,
+        branch = crate::fixes::On::from(r).branch(),
+        place = crate::fixes::on_its_branch(&[r.into()], false),
         addr = r.reviewer,
         key = r.key,
     )
@@ -550,7 +552,8 @@ pub fn stuck_decision(r: &Review) -> (String, String, Vec<crate::decisions::Opt>
             "Side with the reviewer",
             "the owner fixes what is still critical",
             format!(
-                "{about}: the user sides with the reviewer. Owner: fix what the reviewer still calls critical, push, answer the threads and tell the reviewer. Reviewer: check it again, then agree (tower review agree {key}).",
+                "{about}: the user sides with the reviewer.\n\nOwner: {place} There, fix what the reviewer still calls critical, push, answer the threads and tell the reviewer.\n\nReviewer: check it again, then agree (tower review agree {key}).",
+                place = crate::fixes::on_its_branch(&[r.into()], false),
                 key = r.key
             ),
         ),
@@ -1267,13 +1270,17 @@ mod tests {
         let k = begun(&mut b, 12);
         let rep = b.report(&k, 2, "SQL injection in the search; a crash on empty carts", "t9", false, 30).unwrap();
         let note = owner_note(&rep.review);
-        assert_eq!(
-            note,
-            "[tower] The reviewer (fix-login-review-shop-12 t9) left 2 critical comments on PR #12 (acme/shop): fix them, push, answer each thread, then tell the reviewer (tower queue t9 \"…\"). If you like, tell the tower too: tower review fixed acme/shop#12 \"<one line>\"."
+        let head = rep.review.head.clone();
+        assert!(!head.is_empty() && note.starts_with(&format!("[tower] The reviewer (fix-login-review-shop-12 t9) left 2 critical comments on PR #12 (acme/shop, branch {head}). Look first which branch you are on")), "{note}");
+        assert!(
+            note.ends_with(
+                " There, fix them, push, answer each thread, then tell the reviewer (tower queue t9 \"…\"). If you like, tell the tower too: tower review fixed acme/shop#12 \"<one line>\"."
+            ),
+            "{note}"
         );
         assert!(!note.contains("SQL") && !note.contains("crash"), "the content is the reviewer's to send");
         let one = owner_note(&Review { critical: 1, ..rep.review.clone() });
-        assert!(one.contains("left 1 critical comment on PR #12 (acme/shop): fix it, push"));
+        assert!(one.contains("left 1 critical comment on PR #12 (acme/shop, ") && one.contains(" There, fix it, push"), "{one}");
     }
 
     #[test]

@@ -226,13 +226,13 @@ pub fn fix_request(pr: &Pr, what: &str, before: Option<u64>) -> String {
     };
     let after = before.map(|n| format!(" after #{n} went in")).unwrap_or_default();
     format!(
-        "The user asked the tower to merge PR #{} ({}, branch {}) into {} in order with the others{after}, but {why}. {} {} (merge {} into the branch{}, run the tests), push, and end your turn. No force push, no rebase. \
+        "The user asked the tower to merge PR #{} ({}, branch {}) into {} in order with the others{after}, but {why}. {} {} (merge {} into the branch{}, run the tests), push, and end your turn. \
          The tower merges it by itself once GitHub sees it clean: don't merge it yourself.",
         pr.number,
         pr.repo,
-        if pr.head.trim().is_empty() { "<branch>" } else { pr.head.trim() },
+        crate::fixes::On::from(pr).branch(),
         pr.base,
-        crate::fixes::on_its_branch(pr),
+        crate::fixes::on_its_branch(&[pr.into()], true),
         capital(&fix_words(what, &pr.base)),
         pr.base,
         if what == "conflicts" { ", resolve the conflicts" } else { "" },
@@ -559,7 +559,7 @@ mod tests {
         );
         assert!(
             t.ends_with(
-                " Bring its branch up to date with dev (merge dev into the branch, run the tests), push, and end your turn. No force push, no rebase. \
+                " Bring its branch up to date with dev (merge dev into the branch, run the tests), push, and end your turn. \
                  The tower merges it by itself once GitHub sees it clean: don't merge it yourself."
             ),
             "{t}"

@@ -1341,7 +1341,7 @@ two-step flow, which shows the user what merging would do before it is
 done. Each of the decision's `prs` has what the app needs:
 
 ```json
-{"key": "o/app#12", "repo": "o/app", "number": 12, "base": "dev", "title": "…",
+{"key": "o/app#12", "repo": "o/app", "number": 12, "base": "dev", "head": "feat/cart", "title": "…",
  "url": "https://github.com/o/app/pull/12",
  "checks": "pass",                 // pass | pending | fail | none (no checks ran)
  "note": "checks passing",         // the checks in words ("1 check failing: lint")
