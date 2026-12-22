@@ -218,6 +218,32 @@ sees no turn start on it and the session's transcript doesn't have it, it is
 typed once more; when the session takes neither, the card comes back
 (`until_in`).
 
+The turn Herdr saw may have been about something else, so the user's own
+answer is looked for in the transcript as well (`src/daemon/asks/landed.rs`).
+Until it is there, nothing that hangs on it is done: its words are no request
+in that session yet, and no card beside it closes. When it still isn't there
+after 8 seconds:
+
+- its card is open again and says "Your answer didn't reach the session: …",
+  with that answer among its choices, and the user is told once. It isn't
+  typed again by itself. For another minute it may still turn up; the card
+  then closes with it, and a second answer from the card is only typed when
+  the first isn't there;
+- no card comes back when its question is over for another reason: the user
+  typed there themselves, the session asks something else by now, its
+  conversation was started anew (`/clear`), or it has ended. The record has
+  a line on it;
+- nobody can tell for Codex, another machine, a `/command`, or a text Claude
+  Code writes down in other words. The answer counts as in, and the record
+  has a line that says so.
+
+A dialog is answered with keys, so the result of its call tells. One that
+still stands there after 8 seconds without a result is open again; one that is
+gone and has none yet (its command runs) is left alone. All of this is kept in
+`questions.json` from before the first key, and looked at again after a
+restart. An answer the tower gave itself isn't looked for: that one is the
+tower's to notice.
+
 When the user replies in the session's own terminal instead (its
 `UserPromptSubmit` hook brings the words, and the tower didn't type them),
 the set closes as answered with those words, and a reply the tower held for

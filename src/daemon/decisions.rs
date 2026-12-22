@@ -1410,13 +1410,15 @@ impl Decisions {
 
     /// The answer to the question set `set` was taken back: the decision it
     /// answered waits for the user again, and says so (`why`), asked anew
-    /// since `anew` (`asks::Word::anew`). False: none did.
-    pub fn answer_back(&self, set: &str, why: &str, anew: Option<u64>) -> bool {
+    /// since `anew` (`asks::Word::anew`). `asker`: whose question it is, for
+    /// one that wasn't answered on its card. False: none did.
+    pub fn answer_back(&self, set: &str, asker: Option<decisions::Who>, why: &str, anew: Option<u64>) -> bool {
         let id = self.change(|b, now| {
             let d = b.of_question(set)?;
             let (id, was) = (d.id.clone(), d.via.iter().find(|v| v.question.as_deref() == Some(set)).cloned());
             // (Who asks it, the question sets say next: `sync_questions`.)
-            let who: Vec<decisions::Who> = was.iter().map(|v| decisions::Who { question_id: Some(set.into()), ..decisions::Who::new(&v.session, &v.name) }).collect();
+            let on_it = was.map(|v| decisions::Who { question_id: Some(set.into()), ..decisions::Who::new(&v.session, &v.name) });
+            let who: Vec<decisions::Who> = on_it.or(asker).into_iter().collect();
             b.answer_back(&id, &who, why, now).then_some(id)
         });
         if let Some(id) = &id {

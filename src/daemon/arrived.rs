@@ -7,13 +7,13 @@
 //! while it works. So the transcript is asked, and only a transcript that is
 //! surely this session's own says that something isn't there.
 
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufRead, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use super::typed::words;
+use super::typed::{self, words};
 use crate::hc;
 
 /// How long a message may take into the transcript (a moment; more on a busy Mac).
@@ -56,7 +56,16 @@ pub fn wait(look: impl Fn() -> Option<bool>, within: Duration) -> Option<bool> {
 /// transcript that is surely the one it writes now).
 pub fn arrived(address: &str, text: &str, since_ms: u64) -> Option<bool> {
     // `/clear`, `!ls`: written down in other words.
-    if address.contains('/') || text.trim_start().starts_with(['/', '!', '#']) {
+    if text.trim_start().starts_with(['/', '!', '#']) {
+        return None;
+    }
+    in_transcripts(&written_by(address)?, text, since_ms)
+}
+
+/// The transcripts the session at `address` may write (`may_write`). None:
+/// another machine's session, or another program.
+fn written_by(address: &str) -> Option<Vec<(PathBuf, bool)>> {
+    if address.contains('/') {
         return None;
     }
     let t = hc::get(address)?;
@@ -64,7 +73,58 @@ pub fn arrived(address: &str, text: &str, since_ms: u64) -> Option<bool> {
         return None;
     }
     let hooks = super::sessions::registry().get(address).map(|h| (PathBuf::from(h.transcript), h.prompt_ms));
-    in_transcripts(&may_write(&t, hooks, crate::questions::transcript_path_of), text, since_ms)
+    Some(may_write(&t, hooks, crate::questions::transcript_path_of))
+}
+
+/// What the user typed at `address` themselves since `since_ms`, the first
+/// of it: words or a command that nothing of the tower's typed. `text`, the
+/// answer that is looked for, inside a longer message is theirs as well: it
+/// went in with what stood in the input box.
+pub fn by_hand(address: &str, text: &str, since_ms: u64) -> Option<String> {
+    typed_there(&written_by(address)?, text, since_ms, &|said| typed::known(address, said))
+}
+
+/// The conversation at `address` was started anew since `since_ms` (`/clear`):
+/// the transcript it writes now has nothing from before. (Claude Code writes
+/// the command itself down only with the next message. A copy of the old
+/// conversation, as on another account, has the old times.)
+pub fn anew(address: &str, since_ms: u64) -> bool {
+    written_by(address).is_some_and(|paths| paths.iter().find(|(_, its_own)| *its_own).is_some_and(|(p, _)| begins_after(p, since_ms)))
+}
+
+/// The first line of the transcript at `path` that has a time is from
+/// `since_ms` or later, or none has one yet. One that can't be read says nothing.
+fn begins_after(path: &Path, since_ms: u64) -> bool {
+    let Ok(f) = std::fs::File::open(path) else { return false };
+    let time = |l: std::io::Result<String>| serde_json::from_str::<Value>(&l.ok()?).ok()?["timestamp"].as_str().and_then(crate::releases::ms_of_iso);
+    std::io::BufReader::new(f).lines().find_map(time).is_none_or(|first| first >= since_ms)
+}
+
+/// `by_hand`, in the transcripts it may write; `known`: the tower typed it, or another session.
+fn typed_there(paths: &[(PathBuf, bool)], text: &str, since_ms: u64, known: &dyn Fn(&str) -> bool) -> Option<String> {
+    paths.iter().find_map(|(p, _)| lines_since(p, since_ms).ok()?.iter().filter_map(persons).find(|said| holds(said, text) || !known(said)))
+}
+
+/// `text` is a part of the longer message `said`. (A short one stands in many.)
+fn holds(said: &str, text: &str) -> bool {
+    let (said, text) = (words(said), words(text));
+    text.len() >= LONG && said != text && said.contains(&text)
+}
+
+/// The message a line of the transcript says a person gave: Claude Code
+/// notes whose each is, but for one that still waits while it works. A
+/// command of its own (`/clear`) by its name.
+fn persons(v: &Value) -> Option<String> {
+    let said = messages(v).join("\n");
+    if let Some((name, _)) = said.trim_start().strip_prefix("<command-name>").and_then(|r| r.split_once("</command-name>")) {
+        return Some(name.trim().to_string());
+    }
+    let person = match v["type"].as_str()? {
+        "user" => v["origin"]["kind"] == "human" && v["isMeta"] != true,
+        "attachment" => v["attachment"]["origin"]["kind"] == "human",
+        _ => !["<task-notification>", "<cross-session-message", "<agent-message "].iter().any(|own| said.trim_start().starts_with(own)),
+    };
+    (person && !said.trim().is_empty()).then_some(said)
 }
 
 /// The transcripts the session `t` may write, each with whether it is surely
@@ -133,6 +193,10 @@ pub fn same(typed: &str, said: &str) -> bool {
 /// The messages that came in since `since_ms`, from the end of the
 /// transcript at `path`: as much of it is read as reaches back that far.
 fn since(path: &Path, since_ms: u64) -> std::io::Result<Vec<String>> {
+    Ok(lines_since(path, since_ms)?.iter().flat_map(messages).collect())
+}
+
+fn lines_since(path: &Path, since_ms: u64) -> std::io::Result<Vec<Value>> {
     let mut f = std::fs::File::open(path)?;
     let len = f.metadata()?.len();
     let mut take = 256 * 1024;
@@ -147,7 +211,7 @@ fn since(path: &Path, since_ms: u64) -> std::io::Result<Vec<String>> {
         let lines: Vec<Value> = whole.lines().filter(|l| l.contains("\"timestamp\"")).filter_map(|l| serde_json::from_str(l).ok()).collect();
         let at = |v: &Value| v["timestamp"].as_str().and_then(crate::releases::ms_of_iso).unwrap_or(0);
         if from == 0 || lines.iter().any(|v| (1..since_ms).contains(&at(v))) {
-            return Ok(lines.iter().filter(|v| at(v) >= since_ms).flat_map(messages).collect());
+            return Ok(lines.into_iter().filter(|v| at(v) >= since_ms).collect());
         }
         take *= 4;
     }
@@ -230,6 +294,25 @@ mod tests {
         }
     }
 
+    /// A conversation that was cleared has nothing from before; right after
+    /// that it is a title only. A copy of the old one has the old times.
+    #[test]
+    fn a_conversation_started_anew_has_nothing_from_before() {
+        let title = || json!({ "type": "custom-title", "customTitle": "boats" });
+        for (n, (lines, anew)) in [
+            (vec![title()], true),
+            (vec![title(), json!({ "type": "attachment", "timestamp": at(30) }), user(31, "Hello.")], true),
+            (vec![title(), user(1, "Count the oars."), user(31, "Hello.")], false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let p = file(&format!("anew{n}"), &lines);
+            assert_eq!(begins_after(&p, ms(20)), anew, "{n}");
+            assert!(!begins_after(&p.with_file_name("none.jsonl"), ms(20)));
+        }
+    }
+
     /// It says "not there" only of the transcript the session writes now.
     #[test]
     fn a_transcript_of_another_time_says_nothing() {
@@ -256,6 +339,47 @@ mod tests {
         let other = file("own2", &[user(2, "Close the gate.")]);
         assert_eq!(ask(Some((&p, written)), Some(&other)), Some(true));
         assert_eq!(ask(Some((&other, 0)), Some(&p)), Some(true));
+    }
+
+    /// What a person typed there is told from what the tower typed, another
+    /// session wrote, or Claude Code itself.
+    #[test]
+    fn what_the_user_typed_there_is_told_from_everything_else() {
+        let answer = "Yes, sort the boats by name, and the small ones first.";
+        let by = |kind: &str, s: u64, text: &str| {
+            let mut v = user(s, text);
+            v["origin"] = json!({ "kind": kind });
+            v
+        };
+        let waits = |s: u64, text: &str| json!({ "type": "queue-operation", "operation": "enqueue", "timestamp": at(s), "content": text });
+        let read = |kind: &str, s: u64, text: &str| json!({ "type": "attachment", "timestamp": at(s), "attachment": { "type": "queued_command", "prompt": text, "origin": { "kind": kind } } });
+        let mut meta = by("human", 20, "Caveat: what follows was run by the user.");
+        meta["isMeta"] = true.into();
+        let typed_by_the_tower = |said: &str| said == "Count the oars." || said == "/compact";
+        for (n, (lines, hand)) in [
+            (vec![by("human", 5, "Paint the pier.")], None),
+            (vec![by("human", 20, "Count the oars."), read("human", 21, "Count the oars."), waits(22, "Count the oars.")], None),
+            (vec![by("task-notification", 20, "<task-notification>the list is ready"), waits(21, "<task-notification>the list is ready")], None),
+            (vec![by("peer", 20, "Where are the oars?"), read("peer", 21, "Where are the oars?"), waits(22, "<cross-session-message from=\"t9\">Where?</cross-session-message>"), waits(23, "<agent-message from=\"a1\">Done.</agent-message>")], None),
+            // (A summary, a caveat, a tool's result: no word on whose it is, or nobody's.)
+            (vec![user(20, "This session continues an earlier one."), meta], None),
+            (vec![user(20, "<command-name>/compact</command-name>")], None),
+            (vec![by("task-notification", 20, "<task-notification>"), by("human", 21, "Paint the pier.")], Some("Paint the pier.")),
+            (vec![waits(20, "Paint the pier.")], Some("Paint the pier.")),
+            (vec![read("human", 20, "Paint the pier.")], Some("Paint the pier.")),
+            (vec![user(20, "<command-name>/clear</command-name>\n<command-message>clear</command-message>")], Some("/clear")),
+            // It went in behind what stood in the input box.
+            (vec![by("human", 20, &format!("And the oars. {answer}"))], Some("And the oars. Yes, sort the boats by name, and the small ones first.")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let p = file(&format!("hand{n}"), &lines);
+            let known = |said: &str| typed_by_the_tower(said) || said.contains(answer);
+            assert_eq!(typed_there(&[(p, true)], answer, ms(10), &known).as_deref(), hand, "{n}");
+        }
+        // (The answer as it was typed is no longer message, and a short one stands in many.)
+        assert!(!holds(answer, answer) && !holds("Yes, but only the first.", "yes") && holds(&format!("Well. {answer}"), answer));
     }
 
     /// What Claude Code writes down in other words isn't "not there": nobody

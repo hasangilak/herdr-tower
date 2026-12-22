@@ -229,6 +229,15 @@ impl Log {
         Whose::User
     }
 
+    /// `said`, a message in `terminal`'s transcript, isn't the user's own
+    /// typing there: the tower typed it (its prompt taken or not; a command
+    /// by its name), or another terminal or session sent it. Takes nothing.
+    pub fn known(&self, terminal: &str, said: &str) -> bool {
+        let text = words(said);
+        let is = |t: &Typed| same_words(&text, &t.words) || (text.starts_with('/') && t.words.split(' ').next() == Some(text.as_str()));
+        hc_sender(said).is_some() || crate::introduce::is_introduction(said) || crate::peers::sender_in(&text).is_some() || self.typed.iter().any(|t| t.terminal == terminal && is(t))
+    }
+
     /// The tower typed into `terminal` within `within` ms of `now` (its prompt taken or not).
     pub fn typed_lately(&self, terminal: &str, now: u64, within: u64) -> bool {
         self.typed.iter().any(|t| t.terminal == terminal && now.saturating_sub(t.done_ms.unwrap_or(t.at_ms)) <= within)
@@ -316,6 +325,11 @@ pub fn whose(terminal: &str, prompt: &str, given: Option<&str>, at_ms: u64) -> W
     log().whose(terminal, prompt, given, at_ms)
 }
 
+/// The daemon's: `said` isn't the user's own typing in `terminal` (see `Log::known`).
+pub fn known(terminal: &str, said: &str) -> bool {
+    log().known(terminal, said)
+}
+
 /// The daemon's: the tower typed into `terminal` lately.
 pub fn typed_lately(terminal: &str, within: u64) -> bool {
     log().typed_lately(terminal, crate::history::now_ms(), within)
@@ -366,6 +380,26 @@ mod tests {
         for same in [Whose::Terminal("t7h".into()), Whose::Session, Whose::Tower(NOTE.into()), Whose::Tower("reply".into()), Whose::Tower("start".into())] {
             assert_eq!(order(same.clone()), Order::Same, "{same:?}");
         }
+    }
+
+    /// A message in a transcript is known when the tower typed it, whether
+    /// its prompt took it or not, or when another terminal sent it.
+    #[test]
+    fn a_message_is_known_when_the_tower_typed_it_or_another_sent_it() {
+        let mut l = Log::default();
+        for text in ["Count the oars.", "/compact keep the list of boats", "Yes"] {
+            let id = l.note("t5", text, "reply", T0);
+            l.done(id, true, T0 + 10);
+        }
+        assert_eq!(l.whose("t5", "Count the oars.", None, T0 + 20), Whose::Tower("reply".into()));
+        for said in ["count the  oars.", "/compact", "yes", "<hc from=\"t9\">Close the gate.</hc>", "From t7h: where are the oars?"] {
+            assert!(l.known("t5", said), "{said}");
+        }
+        for (at, said) in [("t5", "Close the gate."), ("t5", "/clear"), ("t5", "Yes, but only the first."), ("t6", "Count the oars.")] {
+            assert!(!l.known(at, said), "{at}: {said}");
+        }
+        // (Looking takes nothing: a prompt with those words is the tower's all the same.)
+        assert_eq!(l.whose("t5", "Yes", None, T0 + 30), Whose::Tower("reply".into()));
     }
 
     #[test]

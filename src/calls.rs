@@ -282,6 +282,31 @@ fn refused_in(jsonl: &str, command: &str, since: u64) -> Option<bool> {
     said
 }
 
+/// Whether the questions a session asked in a dialog (its transcript is at
+/// `path`) were answered at `since` (ms) or later. None: no result yet.
+/// False: they were sent away (Esc, another message, the session's end).
+pub fn answered(path: &Path, since: u64) -> Option<bool> {
+    answered_in(&last_of(path, 2 * HELPER_TAIL)?, since)
+}
+
+fn answered_in(jsonl: &str, since: u64) -> Option<bool> {
+    let mut asked: Vec<String> = vec![];
+    for line in jsonl.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        for c in v["message"]["content"].as_array().into_iter().flatten() {
+            match c["type"].as_str() {
+                Some("tool_use") if c["name"] == "AskUserQuestion" => asked.extend(c["id"].as_str().map(String::from)),
+                // (The first one: it is what stood there.)
+                Some("tool_result") if v["timestamp"].as_str().and_then(crate::releases::ms_of_iso).is_some_and(|at| at >= since) && asked.iter().any(|id| c["tool_use_id"] == id.as_str()) => {
+                    return Some(c["is_error"] != true);
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
 /// The call Claude Code refused by itself in the last step of the turn that
 /// just ended, in the session's own transcript: it ran nothing after it.
 pub fn stopped_on_refusal(path: &Path) -> Option<Call> {
@@ -462,6 +487,31 @@ mod tests {
         assert_eq!((refused(&own, "rm -rf out", at), refused(&own, "rm -rf old", at), refused(&own, "rm -rf new", at)), (Some(true), Some(true), None));
         assert_eq!(stopped_on_refusal(&own).unwrap().command, "rm -rf out");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Questions in a dialog: answered, sent away, or still there.
+    #[test]
+    fn a_dialog_of_questions_was_answered_or_sent_away() {
+        let at = crate::releases::ms_of_iso("2027-03-01T10:00:10.000Z").unwrap();
+        let asks = |id: &str, tool: &str| serde_json::json!({ "type": "assistant", "timestamp": "2027-03-01T10:00:00.000Z", "message": { "content": [{ "type": "tool_use", "id": id, "name": tool, "input": {} }] } }).to_string();
+        let result = |id: &str, s: u64, error: Option<bool>| {
+            let mut c = serde_json::json!({ "type": "tool_result", "tool_use_id": id, "content": "The user answered: \"Which boat?\"=\"The red one\"." });
+            if let Some(e) = error {
+                c["is_error"] = e.into();
+            }
+            serde_json::json!({ "type": "user", "timestamp": format!("2027-03-01T10:00:{s:02}.000Z"), "message": { "content": [c] } }).to_string()
+        };
+        for (what, lines, said) in [
+            ("no result yet", vec![asks("a", "AskUserQuestion")], None),
+            ("answered", vec![asks("a", "AskUserQuestion"), result("a", 12, None)], Some(true)),
+            ("answered, said so", vec![asks("a", "AskUserQuestion"), result("a", 12, Some(false))], Some(true)),
+            ("sent away", vec![asks("a", "AskUserQuestion"), result("a", 12, Some(true))], Some(false)),
+            ("the one before", vec![asks("a", "AskUserQuestion"), result("a", 5, None)], None),
+            ("a command's", vec![asks("a", "AskUserQuestion"), asks("b", "Bash"), result("b", 12, None)], None),
+            ("the first since then", vec![asks("a", "AskUserQuestion"), result("a", 12, None), asks("b", "AskUserQuestion"), result("b", 14, Some(true))], Some(true)),
+        ] {
+            assert_eq!(answered_in(&lines.join("\n"), at), said, "{what}");
+        }
     }
 
     #[test]
