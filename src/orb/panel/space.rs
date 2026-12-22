@@ -568,6 +568,13 @@ impl Panel {
         });
     }
 
+    /// "Resolve …?" as it stands above a space's cards, with what it would end once that is known.
+    #[cfg(test)]
+    pub(super) fn asks_to_resolve(&mut self, space: &str, preview: Option<serde_json::Value>, cx: &mut Context<Self>) {
+        self.full.as_mut().unwrap().resolve = Some(ResolveAsk { space: space.to_string(), preview });
+        cx.notify();
+    }
+
     /// The user's word: `tower space resolve` (`force`: though a session
     /// there works or waits), then back to every space with what it did.
     fn resolve_space(&mut self, space: &str, force: bool, cx: &mut Context<Self>) {
@@ -630,6 +637,7 @@ impl Panel {
         };
         Some(
             v_flex()
+                .debug_selector(|| "resolve-asks".into())
                 .w_full()
                 .p(px(16.0))
                 .gap(px(10.0))

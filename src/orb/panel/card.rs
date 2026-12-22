@@ -1276,7 +1276,11 @@ impl Panel {
     pub(super) fn urgent_line(&self, queue: &[Decision], cx: &mut Context<Self>) -> Option<AnyElement> {
         let now = history::now_ms();
         let open = model::open_card(queue, self.tower.read(cx).deck.at(queue).as_deref())?;
-        let first = queue.iter().find(|x| x.yours()).filter(|f| f.id != open.id && f.weight(now) > open.weight(now) && f.first_ms > open.first_ms)?;
+        // An answer of the user's that didn't go: its card is back behind this one.
+        let failed = queue.iter().find(|x| x.yours() && x.id != open.id && self.tower.read(cx).deck.trouble(&x.id).is_some());
+        let (word, colour) = if failed.is_some() { ("Didn’t go through", ROSE) } else { ("More urgent", AMBER) };
+        let urgent = || queue.iter().find(|x| x.yours()).filter(|f| f.id != open.id && f.weight(now) > open.weight(now) && f.first_ms > open.first_ms);
+        let first = failed.or_else(urgent)?;
         let (id, title) = (first.id.clone(), row_title(first, &self.card_lines(first, cx)));
         Some(
             h_flex()
@@ -1288,7 +1292,7 @@ impl Panel {
                 .text_size(px(13.0))
                 .line_height(px(20.0))
                 .hover(|s| s.opacity(0.8))
-                .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).text_color(rgb(AMBER)).child("More urgent"))
+                .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).text_color(rgb(colour)).child(word))
                 .child(div().flex_1().min_w_0().truncate().text_color(glass().text).child(title))
                 .on_click(cx.listener(move |this, _, _, cx| this.pick_card(&id, cx)))
                 .into_any_element(),
@@ -1436,6 +1440,8 @@ impl Panel {
 
     /// Undo on the last answer: nothing is sent, and its card is back.
     pub(super) fn undo_answer(&mut self, id: &str, cx: &mut Context<Self>) {
+        // (Its card comes at once, whatever is being said in the place.)
+        self.over = None;
         self.tower.update(cx, |t, cx| {
             if t.deck.take_back(id) {
                 t.acts.sent.remove(id);

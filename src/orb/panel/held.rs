@@ -25,6 +25,7 @@ use gpui_kit::component::{h_flex, v_flex};
 use super::card::{pr_facts, stake_word};
 use super::home::{Once as _, meta_row};
 use super::prchip::Line;
+use super::still::No;
 use super::{CYAN, Panel, ROSE};
 use crate::orb::look::{self, rgb};
 use crate::orb::model::{Decision, Kind};
@@ -56,8 +57,8 @@ pub(super) struct Held {
     /// The view it is open in.
     pub scope: String,
     set: Option<QuestionSet>,
-    /// Its PRs' descriptions.
-    about: HashMap<String, (Option<String>, Option<crate::describe::Described>)>,
+    /// Its PRs: the commit each stood at, and its descriptions.
+    about: HashMap<String, (String, Option<String>, Option<crate::describe::Described>)>,
     /// Its answers' labels, in their order.
     order: Vec<String>,
     /// How it stood (`standing`).
@@ -83,6 +84,20 @@ fn keep(first: &str, now: &mut String, changed: News) -> News {
 fn standing(d: &Decision, lines: &[Line]) -> String {
     let minds: Vec<String> = lines.iter().flat_map(|l| pr_facts(l).1.into_iter().map(|(_, words)| words)).collect();
     format!("{}|{}", stake_word(d).unwrap_or(""), minds.join("\u{1f}"))
+}
+
+/// What of a PR is new since its card came up. Another commit is another
+/// change to merge, whatever is written about it; a description that comes
+/// only now is more to read, another one than it showed isn't what it said.
+fn about_news((sha, body, does): &(String, Option<String>, Option<crate::describe::Described>), now: &Line) -> News {
+    let blank = |b: &Option<String>| b.as_deref().is_none_or(|b| b.trim().is_empty());
+    if (!sha.is_empty() && *sha != now.pr.head_sha) || (!blank(body) && *body != now.pr.body) || (does.is_some() && *does != now.pr.described) {
+        News::Changed
+    } else if *body != now.pr.body || *does != now.pr.described {
+        News::More
+    } else {
+        News::None
+    }
 }
 
 impl Held {
@@ -112,7 +127,7 @@ impl Held {
         }
         for o in &mut d.options {
             if let Some(was) = first.options.iter().find(|w| w.label == o.label) {
-                news = news.max(keep(&was.why, &mut o.why, News::More));
+                news = news.max(keep(&was.why, &mut o.why, News::Changed));
                 if other {
                     o.pick = was.pick;
                 }
@@ -139,7 +154,7 @@ impl Held {
                 for r in now.iter_mut() {
                     for o in &mut r.options {
                         if let Some(why) = olds.get(&(r.tab, &o.label)) {
-                            news = news.max(keep(why, &mut o.why, News::More));
+                            news = news.max(keep(why, &mut o.why, News::Changed));
                         }
                     }
                 }
@@ -172,7 +187,7 @@ impl Panel {
         let key = self.hold_key(live, set.as_ref(), cx);
         let order = self.card_answers(live, cx).into_iter().map(|a| a.label).collect();
         let stood = standing(live, &lines);
-        let about = lines.into_iter().map(|l| (l.key, (l.pr.body, l.pr.described))).collect();
+        let about = lines.into_iter().map(|l| (l.key, (l.pr.head_sha, l.pr.body, l.pr.described))).collect();
         let scope = format!("{:?}", self.tower.read(cx).nav.scope);
         self.held = Some(Held { key, scope, d: live.clone(), set, about, order, stood, news: News::None, rooms: Rooms::default(), over: Rc::default(), cut: false });
         live.clone()
@@ -199,9 +214,7 @@ impl Panel {
             if let Some(s) = set.as_mut() {
                 news = news.max(h.set(s));
             }
-            if lines.iter().any(|l| h.about.get(&l.key).is_some_and(|(body, does)| *body != l.pr.body || *does != l.pr.described)) {
-                news = news.max(News::More);
-            }
+            news = lines.iter().filter_map(|l| h.about.get(&l.key).map(|was| about_news(was, l))).fold(news, News::max);
             if h.cut {
                 news = news.max(if h.stood == standing(live, &lines) { News::More } else { News::Changed });
             }
@@ -253,7 +266,7 @@ impl Panel {
     pub(super) fn held_lines(&self, d: &Decision, mut lines: Vec<Line>) -> Vec<Line> {
         if let Some(h) = self.held_of(d) {
             for l in &mut lines {
-                if let Some((body, does)) = h.about.get(&l.key) {
+                if let Some((_, body, does)) = h.about.get(&l.key) {
                     (l.pr.body, l.pr.described) = (body.clone(), does.clone());
                 }
             }
@@ -278,6 +291,15 @@ impl Panel {
     /// what is, and does nothing else.
     pub(super) fn stale(&self) -> bool {
         self.held.as_ref().is_some_and(Held::stale)
+    }
+
+    /// The same, for words typed on card or question set `id`: which card that is.
+    pub(super) fn stale_at(&self, id: &str) -> Option<String> {
+        match &self.held {
+            Some(h) => (h.stale() && (h.d.id == id || h.d.question_id.as_deref() == Some(id))).then(|| h.d.id.clone()),
+            // Refused just now, and what it is now isn't drawn yet: one press of Enter comes twice in a question set.
+            None => self.shown_open.clone().filter(|_| self.still.just_said(No::Changed)),
+        }
     }
 
     #[cfg(test)]

@@ -2015,7 +2015,8 @@ impl Deck {
 
     /// What the user answered `id` here, in a few words, while that is news.
     pub fn said_of(&self, id: &str) -> Option<String> {
-        let left = self.left.iter().rev().find(|l| l.id == id).map(|l| l.said.clone());
+        // (One that went long ago says nothing about how a card asked again since has ended.)
+        let left = self.left.iter().rev().find(|l| l.id == id && l.send.is_some()).map(|l| l.said.clone());
         let sent = || self.pending.get(id).map(|(text, _)| text.clone());
         let landed = || self.receipts.iter().rev().find(|r| r.id == id).map(|r| r.text.clone());
         left.or_else(sent).or_else(landed)

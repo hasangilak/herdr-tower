@@ -22,7 +22,7 @@ use gpui_kit::component::{Icon, IconName, Sizable as _, h_flex, v_flex};
 use serde_json::{Value, json};
 
 use super::home::{LINE, SOFT, acts_row, card_box, card_title, cstat, dismiss_mark, kbd, mbtn};
-use super::still::Takes;
+use super::still::{No, Takes};
 use super::{AMBER, NAVY, PALE, Panel, ROSE, glass, message_parts};
 use crate::orb::model::{self, Decision};
 use crate::questions::{QuestionSet, Tab, TabRecs};
@@ -460,6 +460,11 @@ impl Panel {
     /// A question's: Answer (one question), else Next or Review, never
     /// while its answer goes in. A decision's own words: Answer.
     fn other_entered(&mut self, id: &str, tab: usize, cx: &mut Context<Self>) {
+        // What the words answer isn't so any more: as for a press on Send, first what is. The words stay.
+        if let Some(card) = self.stale_at(id) {
+            let button = self.still.one_of([format!("send-{card}"), format!("send-{id}"), format!("next-{id}")]).unwrap_or_else(|| format!("send-{card}").into());
+            return self.not_sent(&button, No::Changed, cx);
+        }
         if let Some(set) = self.open_sets(cx).into_iter().find(|s| s.id == id) {
             let sending = self.asks.cards.get(id).is_some_and(|c| c.sending);
             if !sending && !matches!(set.status.as_str(), "answering" | "queued") {

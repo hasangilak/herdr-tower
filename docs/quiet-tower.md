@@ -445,12 +445,13 @@ What the tower counts by (`q14`, `s5 p2`, `c2`) is left out of a headline
   to mind) that word is "This changed", and a press then sends nothing and
   shows what is. With nobody at the window for a minute everything shows at
   once (`orb/panel/held.rs`, `stay.rs`).
-- **The next card waits.** For half a second the card's place says what became
-  of it, as high as it was ("You answered: Yes"); for a second and a half when
-  it was settled elsewhere ("Answered on your phone: Yes"). Then the next one
-  stands there, its answers paler until they take a press: once they have
-  stood still for 0.7 s, for a click and a number key alike. A card picked
-  from the list, Undo and another view come at once (`over.rs`, `still.rs`).
+- **The next card waits.** After your own answer the next card stands there at
+  once, and the line over it says what you did. Its answers are paler until
+  they take a press: once they have stood still for 0.7 s, for a click and a
+  number key alike. A card settled elsewhere while you read it says so in its
+  place first, as high as it was and for a second and a half ("Answered on your
+  phone: Yes"); a card picked from the list, Undo and another view don't wait
+  for that (`over.rs`, `still.rs`).
 - **Undo**: a press takes the card away at once and sends the answer after 4
   seconds (`model::TAKE_BACK_MS`). Until then the line under the header has
   Undo, and nothing was sent. The answer goes though the panel is closed; if

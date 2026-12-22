@@ -52,7 +52,7 @@ pub(super) fn pr(n: u64, base: &str, checks: &str) -> Value {
 }
 
 /// The merge card `m1` for PRs `prs`.
-fn merge(prs: &[u64]) -> Value {
+pub(super) fn merge(prs: &[u64]) -> Value {
     let refs: Vec<Value> = prs.iter().map(|n| json!({ "key": format!("acme/shop#{n}"), "repo": "acme/shop", "number": n, "base": "main", "title": format!("Change {n}"), "url": "", "checks": "pass", "note": "", "session": "t5" })).collect();
     let now = crate::history::now_ms();
     json!({ "id": "m1", "key": "merge:m1", "kind": "merge", "space": "shop", "sessions": [], "waiting": 0, "title": "Merge", "why": "merge", "options": [], "prs": refs,
@@ -153,7 +153,7 @@ impl Win<'_> {
     }
 
     /// Where the merge card's first button is.
-    fn button(&mut self) -> Point<Pixels> {
+    pub(super) fn button(&mut self) -> Point<Pixels> {
         self.place(if self.look == Choice::Before { "merge-m1-0" } else { "answer-m1-0" })
     }
 
@@ -185,7 +185,7 @@ impl Win<'_> {
 
     /// A merge was sent off: in the new card on its way (Undo takes it back),
     /// in "As before" asked of `gh` or the tower, which aren't there.
-    fn merges(&mut self) -> bool {
+    pub(super) fn merges(&mut self) -> bool {
         self.panel.read_with(self.cx, |p, cx| {
             let acts = &p.tower.read(cx).acts;
             acts.sent.contains("m1") || acts.steps.values().any(|s| matches!(s, Step::Merging | Step::Failed(_)))

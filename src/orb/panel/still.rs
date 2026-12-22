@@ -309,6 +309,13 @@ impl Still {
         self.0.borrow_mut().begin(Instant::now());
     }
 
+    /// Another view shows: nobody aims at the answers of the one before.
+    pub(super) fn elsewhere(&self) {
+        let mut p = self.0.borrow_mut();
+        p.marks.clear();
+        p.left.clear();
+    }
+
     /// Laid over the button `id`, which says `what` and answers to number `key`.
     fn mark(&self, id: SharedString, key: Option<usize>, what: String) -> AnyElement {
         let places = self.0.clone();
@@ -431,6 +438,17 @@ impl Still {
                 .child(no.line()),
         );
         Some(div().absolute().size_0().when(!matches!(no, No::Hidden | No::Gone), |el| el.child(deferred(ring).with_priority(2))).child(deferred(word).with_priority(3)).into_any_element())
+    }
+
+    /// The last press was refused with `no`.
+    pub(super) fn just_said(&self, no: No) -> bool {
+        self.0.borrow().said.as_ref().is_some_and(|s| s.no == no && s.at.elapsed() < SAID)
+    }
+
+    /// The one of these buttons that is drawn.
+    pub(super) fn one_of(&self, ids: impl IntoIterator<Item = String>) -> Option<SharedString> {
+        let p = self.0.borrow();
+        ids.into_iter().map(SharedString::from).find(|id| p.there(id).is_some())
     }
 
     /// Whether the button `id` was drawn in view.

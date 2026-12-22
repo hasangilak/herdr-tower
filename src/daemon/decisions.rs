@@ -1462,7 +1462,6 @@ impl Decisions {
 }
 
 /// A decision that is over, written down (kind `decision`, for the record).
-/// The open decisions on hold as the state carries them, newest hold first.
 /// How long a decision that closed is still named in the state.
 const OVER_MS: u64 = 60_000;
 
@@ -1473,6 +1472,7 @@ fn over_views(book: &Book, now: u64) -> Vec<Value> {
     over.into_iter().take(20).map(|d| json!({ "id": d.id, "state": d.state.word(), "by": d.by, "answer": d.answer, "closed_ms": d.closed_ms })).collect()
 }
 
+/// The open decisions on hold as the state carries them, newest hold first.
 fn held_views(book: &Book, muted: &[String]) -> Vec<Value> {
     // The tower's own holds (a merge raise waiting for its merge card) are no one's to see: the card is what shows.
     let mut held: Vec<&Decision> = book.open.iter().filter(|d| d.held() && d.hold.as_ref().is_none_or(|h| h.by != "tower")).collect();
@@ -1723,9 +1723,6 @@ pub(super) mod tests {
         }
     }
 
-    /// On hold: listed apart (the state's `decisions_held`, `tower
-    /// decisions`' `on_hold`), out of the count, never told; back (updated,
-    /// or let go), it is counted again and told once.
     /// A window that still shows a card says what became of it: who answered it, and with what.
     #[test]
     fn what_closed_just_now_is_named_with_who_closed_it() {
@@ -1749,6 +1746,9 @@ pub(super) mod tests {
         assert_eq!((over_views(&book, at + OVER_MS - 5_000).len(), over_views(&book, at + OVER_MS).len()), (2, 0));
     }
 
+    /// On hold: listed apart (the state's `decisions_held`, `tower
+    /// decisions`' `on_hold`), out of the count, never told; back (updated,
+    /// or let go), it is counted again and told once.
     #[test]
     fn a_decision_on_hold_is_listed_apart_and_not_counted_or_told() {
         let s = shared();

@@ -212,7 +212,7 @@ pub struct Panel {
     held: Option<held::Held>,
     /// What stands in the place of the card before, for a moment (`over`), and for how long.
     over: Option<over::Over>,
-    pauses: over::Pauses,
+    says: std::time::Duration,
     /// Where that card stands: what changes around it doesn't move it (`stay`).
     kept: stay::Kept,
     /// The open card's answers that are in view, by their number key: the
@@ -452,7 +452,7 @@ impl Panel {
             taking_back: Default::default(),
             held: None,
             over: None,
-            pauses: Default::default(),
+            says: over::says(),
             kept: Default::default(),
             merge_face: None,
             day: day::DayUi::default(),
@@ -1002,7 +1002,11 @@ impl Render for Panel {
         // Its selectable words are numbered from the top again (`talk::words`).
         talk::words_frame();
         // The message field is the input of the view showing: its own kept text.
+        let view = self.draft_key.clone();
         self.follow_draft(window, cx);
+        if self.draft_key != view {
+            self.still.elsewhere();
+        }
         self.sync_hold(window, cx);
         let g = glass();
         // The input says where it goes: the tower, a space's own, or a change to the behaviors.

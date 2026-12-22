@@ -169,6 +169,9 @@ impl Stay {
         let by = if by.abs() < 0.3 { 0.0 } else { by };
         // As far as it goes the list is scrolled by it, so the wheel goes on from there.
         let to = (now.y + px(by)).clamp(-self.scroll.max_offset().y, px(0.0));
+        // Never up past what the list can be scrolled: what is above the card would be out of reach.
+        let by = by.max(f32::from(to - now.y).min(0.0));
+        let stood = y + by;
         if by != 0.0 {
             self.scroll.set_offset(point(now.x, to));
         }
