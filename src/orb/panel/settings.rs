@@ -13,7 +13,7 @@
 //!   (`tower mac-voice`).
 //! - **Questions it answers for you**: the policy, as before.
 //! - **Pull requests** (`tower automerge`): whether the tower merges
-//!   reviewed PRs into dev itself (on unless the user switches it off).
+//!   reviewed PRs into dev itself (off until the user says so).
 //! - **Follow and Mute**, per open space (the switches each space has at
 //!   its top).
 //! - **Behaviors**: a line, and the way to its view.

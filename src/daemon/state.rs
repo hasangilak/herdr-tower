@@ -108,14 +108,14 @@ pub struct State {
     /// `results` or `everything`.
     pub tell_level: String,
     /// The tower merges reviewed PRs into dev itself (`[prs]
-    /// auto_merge`, `tower automerge`): on unless the user turned it off.
+    /// auto_merge`, `tower automerge`): off until the user says so.
     pub auto_merge: bool,
     /// The user hasn't said yet whether it may merge all it covers since
     /// December 2026 (`prscore::Reach::Asked`): until then `auto_merge` is
     /// whether it merges low-risk PRs, as before.
     pub auto_merge_asked: bool,
     /// The tower drives each space with a goal until it is met (`[drive]`,
-    /// `tower drive`): on unless the user turned it off. How each stands is
+    /// `tower drive`): off until the user switches it on. How each stands is
     /// in its mission (`drive`).
     pub drive: bool,
     /// What the sessions of each space wrote to each other (see `peers`):

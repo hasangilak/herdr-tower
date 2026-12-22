@@ -1980,12 +1980,16 @@ impl Daemon {
     /// What a brain hands out is the space's next step (`crate::drive`). One
     /// on a note is looked at again as it goes in: the user may stop the space meanwhile.
     fn step(&self, id: u64, session: &str, name: &str, text: &str, t: &crate::agenda::Tag) {
-        let Some(space) = Self::step_space(t, Self::space_at(session)) else { return };
-        let asked = on_whose(t).is_none();
-        if !asked {
+        if t.brain.is_none() {
+            return;
+        }
+        let space = Self::step_space(t, Self::space_at(session)).unwrap_or_default();
+        let on = on_whose(t);
+        if on.is_some() && !space.is_empty() {
             self.sendq.set_key(id, &format!("{}{space}", crate::drive::KEY));
         }
-        self.missions.driver().handed_as(&space, text, session, name, asked, id, crate::history::now_ms());
+        let o = drive::Out { space: &space, own: t.brain_space.as_deref(), session, text, on: on.flatten() };
+        self.missions.driver().handed(&o, name, on.is_none(), id, crate::history::now_ms());
         missions::kick();
     }
 
@@ -2004,9 +2008,10 @@ impl Daemon {
     fn refused_step(&self, from: Option<&str>, tag: Option<&crate::agenda::Tag>, session: &str, text: &str) -> Option<String> {
         // (What the user asks for goes out however often they ask.)
         let tag = Self::brain_tag(from, tag.cloned())?;
+        tag.brain.as_ref()?;
         let on = on_whose(&tag)?;
-        let space = Self::step_space(&tag, Self::space_at(session))?;
-        self.missions.driver().judge(&space, text, on, crate::history::now_ms()).err()
+        let space = Self::step_space(&tag, Self::space_at(session)).unwrap_or_default();
+        self.missions.driver().judge(&drive::Out { space: &space, own: tag.brain_space.as_deref(), session, text, on }, crate::history::now_ms()).err()
     }
 
     /// Who ran it, when a brain did (`from`: its terminal): which brain, its

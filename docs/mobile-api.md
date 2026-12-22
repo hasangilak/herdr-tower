@@ -826,7 +826,7 @@ show more). Show `score.line` on the chip and the merge card's row (amber
 when `needs_review`); a merge decision's `prs[]` carry it too, and a PR
 that needs review has its line among the merge's `warnings`. The state's
 `auto_merge` says whether the tower merges PRs into dev itself (`tower
-automerge`, on by default; while `auto_merge_asked` is true the user hasn't
+automerge`, off until the user says so; while `auto_merge_asked` is true the user hasn't
 said yet whether it may merge more than it did: show the switch off, with
 that, until its decision is answered): then one whose reviewer agreed and whose CI
 passes is merged by the tower (`merged_by: "tower"`, `auto`) and is no

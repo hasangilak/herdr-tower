@@ -30,8 +30,8 @@
 //!   (`tower validate`: passed, failed or not run, with its evidence), and
 //!   what it hasn't reported when it finishes its turn on the PR is marked
 //!   not run (`Validation::finished`).
-//! - **Auto-merge** (`auto_path`), behind `[prs] auto_merge` (on unless the
-//!   user turns it off): a PR into dev whose reviewer agreed at its head and
+//! - **Auto-merge** (`auto_path`), behind `[prs] auto_merge` (off until the
+//!   user says so): a PR into dev whose reviewer agreed at its head and
 //!   whose CI checks pass is merged by the tower itself
 //!   (`daemon::automerge`), unless something on the user's list holds it
 //!   (`crate::into_dev`): a real migration, secrets, money, deleted data, a

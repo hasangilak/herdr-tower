@@ -1044,8 +1044,11 @@ state say it without waiting for the next look.
 
 ### Driving
 
-`[drive] enabled` (on by default; `tower drive on|off`, Settings → Goals;
-`drive` in `state.json`). Each look of the missions (about every 20 s)
+`[drive] enabled` (off until the user switches it on: `tower drive on|off`,
+Settings → Goals; `drive` in `state.json`). Only a config.toml that says
+exactly `enabled = true` under `[drive]` drives anything: not one without
+it, with a typo in it, or that can't be read just now (`Settings::drives`).
+Each look of the missions (about every 20 s)
 gathers, for every open space with a goal, what is moving there and what is
 left (`daemon/drive.rs`); the rules are in `drive.rs`. When every session
 is idle or done, nothing moves, and that has held for 90 s, the space's own
@@ -1090,9 +1093,14 @@ question, or with `tower drive met` / `done` / `wait`.
   for word. Dismissed, it is a stop that new work of theirs there lifts too.
   Once answered it never comes again for the same reason: the view says it
   is still stuck.
-- **What only the user decides** never goes out on a note, however its tower
-  reads the note: the step is refused, and its tower told to raise it
-  (`crate::orders`). Judged is what a step tells its session to do: a merge
+- **What only the user decides** never goes out without the user's words,
+  however its tower reads its notes: the step is refused, and its tower told
+  to raise it (`crate::orders`). While driving is on, every step a tower
+  hands out on anything but the user's words is read (`Driver::judge`):
+  whatever note it is on, however long ago the drive's went out, and
+  wherever it goes, a space without a goal, a new one or none at all. Which
+  spaces are concerned (the one it goes to and its tower's own) decides on
+  the stop, the day's cap and the third try only. Judged is what a step tells its session to do: a merge
   or push to a shared branch, a production deploy or release, a migration on
   a shared database, a secret read or changed, money, something deleted or
   overwritten, infrastructure, another's work, a hold of theirs lifted. Not
@@ -1108,9 +1116,15 @@ question, or with `tower drive met` / `done` / `wait`.
     too, and its tower told to say in it what is to be done.
   - Not read, not sent: no model, no answer within 30 seconds, or half an
     answer. The user's own words are never read this way.
-- **The cap**: `notes_per_day` (24) notes a space, and as many steps on them;
-  the view says so. None while any account is at
-  `usage_stop` (90) percent of its 5-hour or weekly limit, or out of usage.
+- **The user's own conversation**: a session whose latest prompt the user
+  typed in its terminal is theirs until half an hour after its last answer
+  (`typed::talking`; after a restart of the daemon, one whose prompt it
+  didn't see counts too). Until then no note goes out there, and no step on
+  a note goes into that session.
+- **The cap**: `notes_per_day` (24) notes a space, and as many steps; the
+  view says so. A step counts in its tower's own space wherever it goes.
+  None while any account is at `usage_stop` (90) percent of its 5-hour or
+  weekly limit, out of usage, or its usage can't be read.
 - **The paused bug queue** stays paused: `tower finding play` takes the
   user's word (`peers::Caller`, "Who is calling" below), and so do `tower
   drive stop`, `go` and `on`: a tower on a note and an agent session are
@@ -2417,7 +2431,7 @@ worked out from GitHub and git, never from what sessions say:
 
 ### Merging without asking
 
-`[prs] auto_merge` (on by default; `tower automerge on|off|status`,
+`[prs] auto_merge` (off until the user says so; `tower automerge on|off|status`,
 Settings → Pull requests; `auto_merge_low_risk`, its name until December
 2026, is still read, so an off set then stays off). While it is off every
 merge is the user's. While it is on, the tower merges a PR into dev itself
@@ -2504,7 +2518,7 @@ the card's own. A later `tower deploys wait` doesn't shorten one that lasts
 longer or stands until "go", and keeps the repos of the one it replaces.
 
 **Asked once, and waited for.** `[prs] auto_merge` covers more than the older
-`auto_merge_low_risk` did, and is on by default. So the first start after
+`auto_merge_low_risk` did. So the first start after
 the update asks on a card, with "Turn it on" and "Turn it off"
 (`daemon::automerge::say_wider`), and until it is answered nothing wider is
 merged (`prscore::Reach::Asked`): low-risk PRs as before where they were
@@ -2515,7 +2529,8 @@ session is asked how it validated it only while its answer could lead to a
 merge.
 
 **Only an "on" in the file switches it on** (`PrsCfg::reach`). A fresh
-install's config.toml has one. A file without one, empty, cut off or with a
+install's config.toml has none: it merges nothing until the user switches it
+on. A file without one, empty, cut off or with a
 mistake in it merges nothing: the "off" may be what is missing. While the
 file can't be read, or is empty or gone all at once, the daemon keeps every
 other setting as it last read it (`Config::live`), and auto-merge stops until

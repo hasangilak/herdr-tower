@@ -1349,7 +1349,7 @@ tower missions                       # every open space as a mission: goal, stat
 tower spaces [--all]                 # every space: focus, goal, state, unread news, sessions (--all: archived and closed ones too)
 tower space goal <space> ["<goal>"] [--done-when "<…>"] [--by you]   # what a space is for and what counts as done (no goal: shows it; "": clears it)
 tower space goal-request <space> "<words>" [--dry-run]   # weigh words as your request there: the goal follows when they add scope
-tower drive on|off|status [<space>]  # the tower drives each space with a goal until it is met (on by default); how each stands, and what holds it
+tower drive on|off|status [<space>]  # the tower drives each space with a goal until it is met (off until you switch it on); how each stands, and what holds it
 tower drive stop <space> "<your words>" | go <space>   # not this one, until you say go (what still waits there is taken back)
 tower drive met <space> <number> "<evidence>" | done <space> "<one line>" | wait <space>   # its tower's answers: a done-when is shown, the goal is met, all that is left waits for you
 tower space standing <space> on|off  # a space you keep: never ready, never closed by the tower, no worktrees
