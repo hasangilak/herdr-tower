@@ -1934,6 +1934,11 @@ impl Asks {
         if set.kind == "text" && set.state.decision == Decision::Escalated && self.give_buttons(&set.id) {
             set = self.get(&set.id).unwrap_or(set);
         }
+        // Not all of it can be read: the user's at once, with no recommendation (it would go by a part of it).
+        if set.state.decision == Decision::Deciding && questions::unread(&set) {
+            self.escalate(&set.id, questions::UNREAD);
+            return self.get(&set.id).unwrap_or(set);
+        }
         // Claude's own memory or notes, the session's own PR: the tower's yes, nobody asked.
         if note && self.own_yes(&set) {
             return self.get(&set.id).unwrap_or(set);
@@ -2737,10 +2742,10 @@ impl Asks {
                 eprintln!("[questions] {id} isn't escalated ({why}): {e}");
                 return;
             }
-            s.reason = if questions::unread(s) { questions::UNREAD } else { why }.to_string();
+            s.reason = why.to_string();
             s.clone()
         };
-        eprintln!("[questions] {id} goes to the user: {}", set.reason);
+        eprintln!("[questions] {id} goes to the user: {why}");
         self.publish();
         self.event("update", Some(&set), id);
         self.tell_escalated(&set);
@@ -2818,7 +2823,7 @@ impl Asks {
             if card::apply(s, &Ev::Escalate).is_err() {
                 return;
             }
-            s.reason = if questions::unread(s) { questions::UNREAD } else { why }.to_string();
+            s.reason = why.to_string();
             s.clone()
         };
         self.publish();
@@ -7319,9 +7324,9 @@ mod command_tests {
     }
 
     /// A prompt of which only the end can be read (beside a side panel a long
-    /// command's start was on no card): whatever the brain says, or if it says
-    /// nothing, the user gets it and its card says why; the tower types
-    /// nothing. Read whole a moment later, the card no longer says so.
+    /// command's start was on no card): the user gets it at once and its card
+    /// says why; the tower recommends no answer and types nothing. Read whole
+    /// a moment later, the card no longer says so.
     #[test]
     fn a_prompt_that_cant_be_read_whole_goes_to_the_user_and_says_so() {
         let part = || {
@@ -7329,24 +7334,22 @@ mod command_tests {
             (set.command, set.held, set.cut) = (String::new(), String::new(), true);
             set
         };
-        for brain in [Some("auto"), Some("escalate"), None] {
-            let (a, told, answered, asked) = reading(|_| Ok(HARMLESS.into()));
-            let set = a.upsert(part());
-            assert_eq!(set.state.decision, Decision::Deciding);
-            until(|| !told.lock().unwrap().is_empty());
-            match brain {
-                Some(word) => drop(a.recommend_scored("qt1", &json!([{ "tab": 0, "options": [{ "label": "Yes", "choice": 0 }] }]), Some(word), "routine", false, &questions::Said { risk: Some(crate::scoring::Risk::Low), confidence: Some(0.99), ..Default::default() }).unwrap()),
-                None => a.escalate("qt1", "no recommendation came in time"),
-            }
-            let s = a.get("qt1").unwrap();
-            assert_eq!((s.state.decision, s.reason.as_str()), (Decision::Escalated, questions::UNREAD), "{brain:?}");
-            assert!(a.own_yes_of(&s).is_none() && answered.lock().unwrap().is_empty() && asked.lock().unwrap().is_empty(), "{brain:?}");
-            let yes = vec![Answer { tab: 0, choice: json!(0), attachments: vec![] }];
-            assert_eq!(a.recheck(&part(), &yes).unwrap_err(), questions::UNREAD);
-            // Its command came: still the user's, but no longer for that.
-            let s = a.upsert(prompt("t1", TESTS));
-            assert_eq!((s.state.decision, s.reason.as_str()), (Decision::Escalated, "it needs your call"), "{brain:?}");
-        }
+        let (a, told, answered, asked) = reading(|_| Ok(HARMLESS.into()));
+        let heard = Arc::new(Mutex::new(vec![]));
+        let h = heard.clone();
+        a.set_notify(move |_, line| h.lock().unwrap().push(line.to_string()));
+        let s = a.upsert(part());
+        assert_eq!((s.state.decision, s.reason.as_str()), (Decision::Escalated, questions::UNREAD));
+        assert_eq!(heard.lock().unwrap().len(), 1);
+        assert!(!heard.lock().unwrap()[0].contains("I'd say"), "{heard:?}");
+        let word = a.recommend_scored("qt1", &json!([{ "tab": 0, "options": [{ "label": "Yes", "choice": 0 }] }]), Some("auto"), "routine", false, &questions::Said { risk: Some(crate::scoring::Risk::Low), confidence: Some(0.99), ..Default::default() });
+        assert!(word.is_err() && a.get("qt1").unwrap().recommendations.is_none(), "no yes is recommended for what nobody could read");
+        assert!(told.lock().unwrap().is_empty() && asked.lock().unwrap().is_empty() && answered.lock().unwrap().is_empty());
+        let yes = vec![Answer { tab: 0, choice: json!(0), attachments: vec![] }];
+        assert_eq!(a.recheck(&part(), &yes).unwrap_err(), questions::UNREAD);
+        // Its command came: still the user's, but no longer for that.
+        let s = a.upsert(prompt("t1", TESTS));
+        assert_eq!((s.state.decision, s.reason.as_str()), (Decision::Escalated, "it needs your call"));
     }
 
     /// Claude Code warns of a removal it can't rule out in commands that have

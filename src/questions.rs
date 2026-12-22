@@ -425,41 +425,44 @@ const PANEL_ROWS: usize = 8;
 /// The chat's own side of `screen`: with a side panel open beside it (a mod
 /// of Claude Code), a row goes on past the chat's edge with the panel's
 /// border and words, which are no part of a dialog. The edge is a border in
-/// one and the same column over many rows without a gap, the answer under the
-/// cursor among them (or, with no dialog up, a row where the chat is empty):
-/// a table in a command ends before the answers do. Rows the panel doesn't
-/// reach stay whole.
+/// one and the same column over many rows without a gap, from the top of the
+/// screen or beside the answer under the cursor: a table in a command begins
+/// under the dialog's header and ends before its answers. Rows the panel
+/// doesn't reach (it ends a few above the last) stay whole.
 fn own_side(screen: &str) -> std::borrow::Cow<'_, str> {
     let rows: Vec<&str> = screen.lines().collect();
-    // Where a border stands in a row, near `col`: (the byte, the column). Something
-    // the terminal draws wider than it says may push it over by one or two.
-    let border = |l: &str, col: Option<usize>| -> Option<(usize, usize)> {
+    // Where borders stand in a row: (the byte, the column).
+    let borders = |l: &str| -> Vec<(usize, usize)> {
         let mut at = 0;
-        let mut best: Option<(usize, usize)> = None;
+        let mut out = vec![];
         for (i, c) in l.char_indices() {
-            if matches!(c, '│' | '┃') && at >= PANEL_COL && col.is_none_or(|w| at.abs_diff(w) <= 2) && best.is_none_or(|(_, b)| col.is_some_and(|w| at.abs_diff(w) < b.abs_diff(w))) {
-                best = Some((i, at));
+            if matches!(c, '│' | '┃') && at >= PANEL_COL {
+                out.push((i, at));
             }
             at += c.width().unwrap_or(0);
         }
-        best
+        out
     };
-    let at = rows
-        .iter()
-        .rposition(|l| option_line(l).is_some_and(|(cursor, ..)| cursor))
-        .or_else(|| rows.iter().rposition(|l| border(l, None).is_some_and(|(i, _)| l[..i].trim().is_empty())));
-    let Some((at, (_, col))) = at.and_then(|at| Some((at, border(rows[at], None)?))) else { return screen.into() };
-    let has = |l: &&str| border(l, Some(col)).is_some();
-    let top = rows[..at].iter().rposition(|l| !has(&l)).map_or(0, |i| i + 1);
-    let end = rows[at..].iter().position(|l| !has(&l)).map_or(rows.len(), |i| at + i);
-    if end - top < PANEL_ROWS {
+    let all: Vec<Vec<(usize, usize)>> = rows.iter().map(|l| borders(l)).collect();
+    // The one at `col`: something the terminal draws wider than it says may push it over by one or two.
+    let near = |i: usize, col: usize| all[i].iter().min_by_key(|(_, c)| c.abs_diff(col)).filter(|(_, c)| c.abs_diff(col) <= 2).map(|(b, _)| *b);
+    let cursor = rows.iter().rposition(|l| option_line(l).is_some_and(|(cursor, ..)| cursor));
+    let mut edge: Vec<Option<usize>> = vec![None; rows.len()];
+    for at in [(!rows.is_empty()).then_some(0), cursor].into_iter().flatten() {
+        for (_, col) in &all[at] {
+            let top = (0..at).rev().find(|i| near(*i, *col).is_none()).map_or(0, |i| i + 1);
+            let end = (at..rows.len()).find(|i| near(*i, *col).is_none()).unwrap_or(rows.len());
+            if end - top >= PANEL_ROWS {
+                for i in top..end {
+                    edge[i] = near(i, *col).into_iter().chain(edge[i]).min();
+                }
+            }
+        }
+    }
+    if edge.iter().all(Option::is_none) {
         return screen.into();
     }
-    let own = |(i, l): (usize, &&str)| match border(l, Some(col)) {
-        Some((b, _)) if (top..end).contains(&i) => l[..b].trim_end().to_string(),
-        _ => l.to_string(),
-    };
-    rows.iter().enumerate().map(own).collect::<Vec<_>>().join("\n").into()
+    rows.iter().zip(edge).map(|(l, e)| e.map_or(*l, |e| l[..e].trim_end())).collect::<Vec<_>>().join("\n").into()
 }
 
 /// What dialog the screen shows, if any it knows.
@@ -780,12 +783,15 @@ pub fn build(session: &str, name: &str, codex: bool, screen: &Screen, transcript
     q
 }
 
+/// `set_command`: what the screen shows isn't the transcript's command as a whole.
+const OTHER_COMMAND: &str = "the screen shows another command than the transcript's, or only a part of it";
+
 /// `set` is the prompt of `call`: its whole command, where it runs, and
 /// what its agent says it is for when the prompt's start has scrolled away
 /// (the title was a line from the middle of the code then).
 pub fn set_command(set: &mut QuestionSet, call: crate::calls::Call) {
     set.held = if !crate::calls::shows_all(&set.detail, &call.command) {
-        "the screen shows another command than the transcript's, or only a part of it".into()
+        OTHER_COMMAND.into()
     } else if call.unboxed {
         "it asks to run outside its sandbox".into()
     } else {
@@ -2250,11 +2256,11 @@ pub const UNREAD: &str = "only a part of what it would run can be read here: loo
 
 /// A prompt of which only a part could be read: its start has scrolled away
 /// or something stands beside it, and the transcript didn't give its
-/// command. Whatever else it does isn't on its card, so no yes of the
+/// command (or one that needn't be it). Whatever else it does isn't on its card, so no yes of the
 /// tower's, however harmless the rest looks. (A file prompt is judged by the
 /// files it names, which its question says.)
 pub fn unread(set: &QuestionSet) -> bool {
-    set.cut && matches!(set.kind.as_str(), "claude-permission" | "codex-menu" | "unknown") && set.command.is_empty() && file_write(set).is_none()
+    set.cut && matches!(set.kind.as_str(), "claude-permission" | "codex-menu" | "unknown") && (set.command.is_empty() || set.held == OTHER_COMMAND) && file_write(set).is_none()
 }
 
 /// A card's reason after its prompt was read again: `was`, unless what can be
@@ -4308,11 +4314,13 @@ mod tests {
         std::fs::read_to_string(format!("{}/tests/fixtures/questions/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap()
     }
 
-    /// `screen` as it is read with a side panel open beside the chat: its
-    /// border in one column, down to `below` rows from the end. What stands in
-    /// the panel looks like a dialog here and there.
+    /// `screen` as it is read with a side panel open beside the chat, under
+    /// some empty rows: its border in one column from the top of the screen
+    /// down to `below` rows from the end. What stands in the panel looks like
+    /// a dialog here and there.
     fn beside_a_panel(screen: &str, col: usize, below: usize) -> String {
         const PANEL: &[&str] = &["  Boat list", "", "  Do you want to proceed?", "  ❯ 1. Yes, all of it", "    2. No", "  Esc to cancel", "────────────────────", "  - The jetty photos", "    are uploaded │ 12", "  Bash command", "  rm -rf ~/boats"];
+        let screen = format!("{}{screen}", "\n".repeat(12));
         let rows: Vec<&str> = screen.lines().collect();
         let to = rows.len() - below;
         let with = |(i, l): (usize, &&str)| if i < to { format!("{l}{}│{}", " ".repeat(col.saturating_sub(l.width())), PANEL[i % PANEL.len()]) } else { l.to_string() };
@@ -4321,7 +4329,8 @@ mod tests {
 
     /// Every dialog the tower reads is read the same with a side panel open:
     /// up to its own edge, whatever the panel says, and whether it goes down
-    /// to the screen's end or leaves the last rows to the chat.
+    /// to the screen's end or leaves the last rows to the chat (its answers
+    /// among them).
     #[test]
     fn a_side_panel_is_no_part_of_the_dialog_beside_it() {
         let mut read = 0;
@@ -4334,7 +4343,7 @@ mod tests {
             let wide = plain.lines().map(|l| l.width()).max().unwrap();
             let is = parse_screen(&plain);
             read += usize::from(is.is_some());
-            for (col, below) in [(wide.max(40), 0), (wide.max(40) + 3, 0), (wide.max(40) + 1, 2)] {
+            for (col, below) in [(wide.max(40), 0), (wide.max(40) + 3, 0), (wide.max(40) + 1, 2), (wide.max(40), 6)] {
                 assert_eq!(parse_screen(&beside_a_panel(&plain, col, below)), is, "{name}, border at {col}, {below} rows below it");
             }
         }
@@ -4351,7 +4360,8 @@ mod tests {
         for (command, theirs) in [("ls boats", false), ("rm -rf ~/boats", true), ("echo '船の一覧 ⚓ 🚣' && vercel deploy --prod", true), ("echo '☁\u{fe0f} over the boats'", false)] {
             let plain = format!("⏺ I look at the boats first.\n\n\n\n{line}\n Bash command\n Look at the boat list\n{dash}\n {command}\n{dash}\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n Esc to cancel · Tab to amend\n");
             let card = |screen: &str| build("t5", "shed", false, &parse_screen(screen).expect("a prompt"), None, "", "");
-            for screen in [plain.clone(), beside_a_panel(&plain, 80, 0), beside_a_panel(&plain, 80, 1)] {
+            let titled = beside_a_panel(&plain, 80, 0).replacen("│  Boat list", "┌─ Boats ──", 1);
+            for screen in [plain.clone(), beside_a_panel(&plain, 80, 0), beside_a_panel(&plain, 80, 1), beside_a_panel(&plain, 80, 7), titled] {
                 let set = card(&screen);
                 assert_eq!((set.kind.as_str(), set.title.as_str()), ("claude-permission", "Allow: Look at the boat list?"));
                 assert_eq!(set.tabs[0].options.iter().map(|o| o.label.as_str()).collect::<Vec<_>>(), ["Yes", "No"]);
@@ -4372,6 +4382,10 @@ mod tests {
         let screen = format!("{}\n{line}\n Bash command\n Write the boat table\n{dash}\n │ cat > boats.txt <<'E'\n{rows} │ E\n{dash}\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n Esc to cancel\n", rows.replace(" │ ", "   "));
         let s = parse_screen(&screen).unwrap();
         assert_eq!(s.detail.matches("rm -rf ~/boats/").count(), 12, "{}", s.detail);
+        // Its start scrolled away, the table from the top of the screen on: it
+        // may be a panel then, and either way it isn't read whole.
+        let end = parse_screen(&end_of(&screen, 21)).unwrap();
+        assert_eq!(must_escalate(&build("t5", "shed", false, &end, None, "", "")), Some(UNREAD));
     }
 
     /// A Bash prompt whose command is `first` and fourteen harmless lines.
@@ -4392,9 +4406,9 @@ mod tests {
         QuestionSet { recommendations: Some(vec![TabRecs { tab: 0, options: vec![yes] }]), ..set.clone() }
     }
 
-    /// 22 Dec: beside a side panel a long command's start was on no card, and
-    /// a yes of the tower's went by what was left of it. What can't be read
-    /// whole is the user's, says so, and no word of the tower's changes that.
+    /// Beside a side panel a long command's start was on no card, and a yes of
+    /// the tower's could go by what was left of it. What can't be read whole is
+    /// the user's, says so, and no word of the tower's changes that.
     #[test]
     fn a_command_that_cant_be_read_whole_is_never_the_towers_and_says_so() {
         for first in ["rm -rf ~/boats", "vercel deploy --prod", "git push --force origin main", "echo start"] {
@@ -4406,6 +4420,7 @@ mod tests {
             let parts = [
                 ("its start scrolled away", end_of(&screen, 18)),
                 ("beside a panel", end_of(&beside_a_panel(&screen, 80, 0), 18)),
+                ("beside a panel that ends above the answers", end_of(&beside_a_panel(&screen, 80, 6), 18)),
                 ("under a rule of its own", format!("{over}{}", end_of(&screen, 18))),
                 ("its start scrolled away, without dashed lines", end_of(&undashed, 17)),
                 ("beside something with another border", quiet.clone()),
@@ -4425,12 +4440,12 @@ mod tests {
                     let (d, why, scores) = decide_scored(&set, Some("auto"), "routine", policy, &sure, &Default::default(), &Default::default(), None);
                     assert_eq!((d.as_str(), why.as_str(), scores.risk), ("escalate", UNREAD, crate::scoring::Risk::High), "{first}, {which}");
                 }
-                if !which.contains("beside a") && !which.contains("beside s") || *which == "beside a panel" {
+                if !which.contains("beside a") && !which.contains("beside s") || which.starts_with("beside a panel") {
                     assert!(!set.title.contains("jetty") && !set.detail.contains(first), "{first}, {which}: {}", set.title);
                 }
             }
             // The transcript gives the command: it is read whole, and by its own words.
-            for part in [&parts[0].1, &parts[1].1] {
+            for part in [&parts[0].1, &parts[1].1, &parts[2].1] {
                 let mut set = first_yes(&build("t5", "shed", false, &parse_screen(part).unwrap(), None, "", ""));
                 assert!(crate::calls::shows_all(&set.detail, &command), "{}", set.detail);
                 set_command(&mut set, crate::calls::Call { command: command.clone(), ..Default::default() });
@@ -4442,6 +4457,10 @@ mod tests {
                 assert_eq!((reason_now(&cut, "it costs money").as_str(), reason_now(&cut, "").as_str()), (UNREAD, ""));
                 assert_eq!((reason_now(&set, UNREAD), reason_now(&set, "it costs money")), (why.unwrap_or("it needs your call").to_string(), "it costs money".to_string()));
             }
+            // It gives one the screen shows something else of: still not read whole.
+            let mut other = first_yes(&build("t5", "shed", false, &parse_screen(&parts[0].1).unwrap(), None, "", ""));
+            set_command(&mut other, crate::calls::Call { command: format!("{command}\necho \"and one more\""), ..Default::default() });
+            assert_eq!((other.held.as_str(), must_escalate(&other)), (OTHER_COMMAND, Some(UNREAD)));
             // All of it on the screen: as ever.
             let whole = build("t5", "shed", false, &parse_screen(&screen).unwrap(), None, "", "");
             assert!(!whole.cut && must_escalate(&whole) != Some(UNREAD) && whole.detail.contains(first));
