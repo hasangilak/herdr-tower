@@ -1208,7 +1208,7 @@ impl Panel {
                         .border_color(rgba(LINE))
                         .cursor_pointer()
                         .hover(|s| s.bg(rgba(CARD)))
-                        .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).line_clamp(2).child(r.title.clone()))
+                        .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).map(look::lines(2)).child(r.title.clone()))
                         .child(div().text_size(px(13.0)).text_color(g.muted).child(sub.join(" · ")))
                         .on_click(cx.listener(move |this, _, _, cx| this.pick(&id, cx)))
                         .into_any_element(),
@@ -1374,7 +1374,7 @@ impl Panel {
                         h_flex()
                             .gap_2()
                             .items_start()
-                            .child(div().flex_1().min_w_0().text_size(px(12.0)).text_color(g.faint).line_clamp(2).child(to))
+                            .child(div().flex_1().min_w_0().text_size(px(12.0)).text_color(g.faint).map(look::lines(2)).child(to))
                             .child(dismiss_mark("reply-close").on_click(cx.listener(move |this, _, _, cx| {
                                 this.tower.update(cx, |t, cx| {
                                     t.deck.reply_closed = at;
@@ -1387,8 +1387,8 @@ impl Panel {
                     .children(r.reply.filter(|_| !undone).map(|text| {
                         div()
                             .id("reply-text")
-                            .when(!has_act, |el| el.text_sm().line_height(px(20.0)).line_clamp(6))
-                            .when(has_act, |el| el.text_size(px(12.5)).line_height(px(18.0)).line_clamp(3).text_color(g.muted))
+                            .when(!has_act, |el| el.text_sm().line_height(px(20.0)).map(look::lines(6)))
+                            .when(has_act, |el| el.text_size(px(12.5)).line_height(px(18.0)).map(look::lines(3)).text_color(g.muted))
                             .cursor_pointer()
                             .child(text)
                             .on_click(cx.listener(|this, _, window, cx| this.show_full(Scope::Record, window, cx)))

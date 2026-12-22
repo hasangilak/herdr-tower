@@ -198,6 +198,18 @@ fn edged_in<E: Styled>(look: Look, el: E) -> E {
     if look == Look::Before { el } else { el.border_1().border_color(glass().pill_edge) }
 }
 
+/// At most `n` lines, with "…" where the rest is cut off: `line_clamp` alone
+/// cuts in the middle of a word, and nothing says that there is more. ("As
+/// before" cuts as it did.)
+pub fn lines<E: Styled>(n: usize) -> impl FnOnce(E) -> E {
+    move |el| lines_in(now(), n, el)
+}
+
+fn lines_in<E: Styled>(look: Look, n: usize, el: E) -> E {
+    let el = el.line_clamp(n);
+    if look == Look::Before { el } else { el.text_ellipsis() }
+}
+
 /// The button for sending, under the pointer.
 pub fn send_under(s: StyleRefinement) -> StyleRefinement {
     send_under_in(now(), s)
@@ -376,13 +388,35 @@ mod tests {
         assert_eq!((BEFORE[14], BEFORE[15]), (0x9aa3b2ff, 0xffffffff), "the dot while it listens, the small wheel");
     }
 
+    #[test]
+    fn text_that_is_cut_off_says_so() {
+        let ends = |look| {
+            let mut el = lines_in(look, 2, gpui::div());
+            assert_eq!(el.text_style().line_clamp, Some(2));
+            el.text_style().text_overflow.clone()
+        };
+        assert_eq!((ends(Look::Night), ends(Look::Day)), (Some(gpui::TextOverflow::Truncate("…".into())), Some(gpui::TextOverflow::Truncate("…".into()))));
+        assert_eq!(ends(Look::Before), None, "as it was");
+        // Nothing in the panels is cut without it.
+        for (f, text) in panels() {
+            for (i, l) in text.lines().enumerate().filter(|(_, l)| l.contains(".line_clamp(")) {
+                assert!(l.contains(").text_ellipsis()"), "{f}:{}: use look::lines", i + 1);
+            }
+        }
+    }
+
+    /// The panels' source: file and text.
+    fn panels() -> Vec<(String, String)> {
+        let orb = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/orb");
+        let files = std::fs::read_dir(orb.join("panel")).unwrap().flatten().map(|f| f.path()).chain([orb.join("panel.rs")]);
+        files.map(|f| (f.display().to_string(), std::fs::read_to_string(&f).unwrap())).collect()
+    }
+
     /// A field's edge is drawn in one place, which knows that "As before" has none.
     #[test]
     fn every_field_has_its_edge_from_here() {
-        let orb = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/orb");
-        let files = std::fs::read_dir(orb.join("panel")).unwrap().flatten().map(|f| f.path()).chain([orb.join("panel.rs")]);
-        for f in files {
-            assert!(!std::fs::read_to_string(&f).unwrap().contains("pill_edge"), "{}: use look::edged", f.display());
+        for (f, text) in panels() {
+            assert!(!text.contains("pill_edge"), "{f}: use look::edged");
         }
     }
 

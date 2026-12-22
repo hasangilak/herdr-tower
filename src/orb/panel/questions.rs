@@ -971,7 +971,7 @@ impl Panel {
                             .bg(g.pill).map(look::edged)
                             .cursor_pointer()
                             .text_size(px(13.0))
-                            .line_clamp(2)
+                            .map(look::lines(2))
                             .text_color(if kept.is_empty() { g.pill_muted } else { g.pill_text })
                             .child(if kept.is_empty() { "Other… type it, hold Control and say it, or add files".to_string() } else { format!("Other: “{kept}”") })
                             .when(!busy, |el| {
@@ -1067,7 +1067,7 @@ impl Panel {
                     .cursor_pointer()
                     .hover(|s| s.bg(rgba(LINE)))
                     .text_size(px(13.0))
-                    .child(div().font_weight(FontWeight::SEMIBOLD).line_clamp(2).child(if tab.question.is_empty() { tab.title.clone() } else { tab.question.clone() }))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).map(look::lines(2)).child(if tab.question.is_empty() { tab.title.clone() } else { tab.question.clone() }))
                     .child(match answer {
                         Some(a) => div().text_color(rgb(AMBER)).child(a),
                         None => div().text_color(rgb(ROSE)).child("Not answered yet"),

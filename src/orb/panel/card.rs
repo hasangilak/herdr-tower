@@ -470,7 +470,7 @@ pub(super) fn row_title(d: &Decision, lines: &[Line]) -> String {
 
 /// The headline.
 fn headline(text: &str) -> AnyElement {
-    div().text_size(px(17.0)).line_height(px(22.0)).font_weight(FontWeight::SEMIBOLD).line_clamp(5).child(text.to_string()).into_any_element()
+    div().text_size(px(17.0)).line_height(px(22.0)).font_weight(FontWeight::SEMIBOLD).map(look::lines(5)).child(text.to_string()).into_any_element()
 }
 
 /// What it is about: whole, never cut.
@@ -526,7 +526,7 @@ fn facts(l: &Line) -> Vec<AnyElement> {
 }
 
 fn mind_lines(mind: Vec<(Tone, String)>) -> impl Iterator<Item = AnyElement> {
-    mind.into_iter().map(|(t, line)| div().text_size(px(13.0)).line_height(px(18.0)).text_color(tone(t)).line_clamp(3).child(line).into_any_element())
+    mind.into_iter().map(|(t, line)| div().text_size(px(13.0)).line_height(px(18.0)).text_color(tone(t)).map(look::lines(3)).child(line).into_any_element())
 }
 
 /// Only what to mind about a PR, a line each.
@@ -677,7 +677,7 @@ impl Panel {
                         .pl(px(10.0))
                         .border_l_2()
                         .border_color(rgba(LINE))
-                        .child(div().text_size(px(14.0)).line_height(px(19.0)).font_weight(FontWeight::MEDIUM).when(!open, |el| el.line_clamp(2)).child(pr_title(&l.pr.title)))
+                        .child(div().text_size(px(14.0)).line_height(px(19.0)).font_weight(FontWeight::MEDIUM).when(!open, look::lines(2)).child(pr_title(&l.pr.title)))
                         .when(lines.len() == 2 || open, |el| el.children(does(l).map(|s| div().text_size(px(13.0)).line_height(px(18.0)).text_color(glass().muted).child(s))))
                         .children(facts(l))
                         .children(out_of.map(|why| cstat(format!("Not in this merge: {why}."), false)))
@@ -820,7 +820,7 @@ impl Panel {
                 )
                 .when(!a.why.is_empty(), |el| {
                     let why = a.why.clone();
-                    el.child(div().text_size(px(12.5)).line_height(px(17.0)).when(!a.pick || ticked, |el| el.text_color(g.muted)).line_clamp(2).child(a.why.clone()))
+                    el.child(div().text_size(px(12.5)).line_height(px(17.0)).when(!a.pick || ticked, |el| el.text_color(g.muted)).map(look::lines(2)).child(a.why.clone()))
                         .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(why.clone()).build(window, cx))
                 })
                 .on_click(cx.listener(move |this, _, _, cx| this.press_answer(&d2, press.clone(), cx)));
@@ -1150,7 +1150,7 @@ impl Panel {
                     .hover(|s| s.bg(rgba(LINE)))
                     .text_size(px(13.0))
                     .line_height(px(18.0))
-                    .child(div().text_color(g.muted).line_clamp(2).child(plain(if tab.question.is_empty() { &tab.title } else { &tab.question })))
+                    .child(div().text_color(g.muted).map(look::lines(2)).child(plain(if tab.question.is_empty() { &tab.title } else { &tab.question })))
                     .child(match answer {
                         Some(a) => div().font_weight(FontWeight::SEMIBOLD).child(a),
                         None => div().font_weight(FontWeight::SEMIBOLD).text_color(rgb(ROSE)).child("Not answered yet"),
@@ -1233,7 +1233,7 @@ impl Panel {
                         .when(i + 1 == show, |el| el.rounded_b(px(14.0)))
                         .cursor_pointer()
                         .hover(|s| s.bg(rgba(CARD)))
-                        .child(div().text_size(px(14.0)).line_height(px(19.0)).line_clamp(2).child(title))
+                        .child(div().text_size(px(14.0)).line_height(px(19.0)).map(look::lines(2)).child(title))
                         .child(
                             h_flex()
                                 .gap(px(8.0))

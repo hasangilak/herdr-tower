@@ -15,7 +15,7 @@ use gpui_kit::{AnyElement, App, Context, FontWeight, SharedString, Window, div, 
 use super::home::{CARD, LINE, SOFT, sign};
 use super::{AMBER, CYAN, DONE, Panel, card, clock, day_label};
 use crate::history::{self, Entry};
-use crate::orb::look::{fill, glass, rgb, rgba, track};
+use crate::orb::look::{self, fill, glass, rgb, rgba, track};
 use crate::orb::model::{self, Chip, Mission, Missions};
 use crate::orb::nav::Scope;
 use crate::prs::Pr;
@@ -359,7 +359,7 @@ impl Panel {
                                     .child(div().flex_1().min_w_0().truncate().text_size(px(14.0)).line_height(px(19.0)).font_weight(FontWeight::SEMIBOLD).child(m.name.clone()))
                                     .children(steps.map(|(at, of)| step_bar(at, of))),
                             )
-                            .when(!words.is_empty(), |el| el.child(div().text_size(px(13.5)).line_height(px(18.0)).line_clamp(2).child(words)))
+                            .when(!words.is_empty(), |el| el.child(div().text_size(px(13.5)).line_height(px(18.0)).map(look::lines(2)).child(words)))
                             .child(div().text_size(px(12.5)).line_height(px(17.0)).text_color(g.muted).child(sub.join(" · ")))
                             .children(m.stands.iter().map(|s| (stands_words(s), stands_color(s))).chain(stuck_jobs(m).map(|t| (t, rgb(AMBER).into()))).map(|(t, color)| div().text_size(px(12.5)).line_height(px(17.0)).text_color(color).child(t))),
                     )
@@ -425,7 +425,7 @@ impl Panel {
                             .flex_1()
                             .min_w_0()
                             .gap(px(1.0))
-                            .when(changes.is_empty(), |el| el.child(div().text_size(px(14.0)).line_height(px(19.0)).when(!open, |el| el.line_clamp(2)).child(f.words())))
+                            .when(changes.is_empty(), |el| el.child(div().text_size(px(14.0)).line_height(px(19.0)).when(!open, look::lines(2)).child(f.words())))
                             .children(changes.into_iter().map(|(n, title, url)| {
                                 h_flex()
                                     .id(SharedString::from(format!("{key}-{n}")))

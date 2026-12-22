@@ -6,7 +6,7 @@
 use std::time::{Duration, Instant};
 
 use gpui::{AnyElement, Context, FontWeight, div, prelude::*, px};
-use crate::orb::look::{fill, rgb, rgba};
+use crate::orb::look::{self, fill, rgb, rgba};
 use gpui_kit::component::{h_flex, v_flex};
 
 use super::home::{LINE, acts_row, bay_label, cstat, empty_box, mbtn, tg};
@@ -237,7 +237,7 @@ impl Panel {
                             .flex_1()
                             .min_w_0()
                             .child(div().text_size(px(12.0)).text_color(rgb(AMBER)).child("It waits for your answer"))
-                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).line_clamp(2).child(d.title.clone())),
+                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).map(look::lines(2)).child(d.title.clone())),
                     )
                     .child(mbtn("session-card", "Open its card", true, None).on_click(cx.listener(move |this, _, _, cx| {
                         this.pick(&id, cx);

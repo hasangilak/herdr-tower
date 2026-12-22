@@ -32,7 +32,7 @@
 //! at once and goes back, with the command's error, if the tower refuses it.
 
 use gpui::{AnyElement, App, Context, Entity, FontWeight, SharedString, Window, div, prelude::*, px};
-use crate::orb::look::{rgb, rgba};
+use crate::orb::look::{self, rgb, rgba};
 use gpui_kit::component::input::{InputEvent, RopeExt as _, TextareaState};
 use gpui_kit::component::{h_flex, v_flex};
 
@@ -949,7 +949,7 @@ impl Panel {
                 if s.brief.is_none()
                     && let Some(words) = s.last_words().or_else(|| last_words(&self.entries, &s.address))
                 {
-                    under.push(div().text_size(px(13.0)).line_height(px(18.0)).text_color(g.muted).line_clamp(2).child(words).into_any_element());
+                    under.push(div().text_size(px(13.0)).line_height(px(18.0)).text_color(g.muted).map(look::lines(2)).child(words).into_any_element());
                 }
                 // How its turn goes while it works (amber once quiet a while).
                 if let Some(p) = s.progress.as_ref().filter(|_| s.status == "working") {
@@ -962,12 +962,12 @@ impl Panel {
                 // A browser it uses now (amber when another session shares the user's).
                 if let Some(b) = &s.browser {
                     let colour = if b.shared_with.is_empty() { CYAN } else { AMBER };
-                    under.push(div().text_size(px(12.5)).line_height(px(17.0)).text_color(rgb(colour)).line_clamp(2).child(b.line.clone()).into_any_element());
+                    under.push(div().text_size(px(12.5)).line_height(px(17.0)).text_color(rgb(colour)).map(look::lines(2)).child(b.line.clone()).into_any_element());
                 }
                 // A job it left running: what, since when, its last progress (amber when quiet).
                 if let Some(j) = s.job.as_ref().filter(|j| !s.brief.as_ref().is_some_and(|b| b.now.starts_with(j.line.trim_end_matches('.')))) {
                     let colour = if j.stuck { AMBER } else { CYAN };
-                    under.push(div().text_size(px(12.5)).line_height(px(17.0)).text_color(rgb(colour)).line_clamp(2).child(j.line.clone()).into_any_element());
+                    under.push(div().text_size(px(12.5)).line_height(px(17.0)).text_color(rgb(colour)).map(look::lines(2)).child(j.line.clone()).into_any_element());
                 }
                 let place = s.place();
                 if !place.is_empty() {
@@ -1138,7 +1138,7 @@ impl Panel {
             .text_size(px(12.5))
             .line_height(px(17.0))
             .text_color(rgb(CYAN))
-            .line_clamp(2)
+            .map(look::lines(2))
             .child(format!("{} Tasks: {}", if open { "▾" } else { "▸" }, t.line))
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
@@ -1165,7 +1165,7 @@ impl Panel {
                 .line_height(px(17.0))
                 .text_color(colour)
                 .child(div().flex_none().w(px(14.0)).child(mark))
-                .child(div().flex_1().min_w_0().line_clamp(2).child(words))
+                .child(div().flex_1().min_w_0().map(look::lines(2)).child(words))
                 .into_any_element()
         });
         v_flex().gap(px(2.0)).child(head).child(v_flex().pl(px(4.0)).gap(px(2.0)).children(rows)).into_any_element()
@@ -1213,7 +1213,7 @@ impl Panel {
                             .child(div().flex_1().min_w_0().truncate().text_size(px(14.0)).line_height(px(20.0)).font_weight(FontWeight::SEMIBOLD).child(label))
                             .children(steps.map(|(at, of)| super::day::step_bar(at, of))),
                     )
-                    .children(words.filter(|w| !w.is_empty()).map(|w| div().text_size(px(13.0)).line_height(px(18.0)).line_clamp(2).child(w)))
+                    .children(words.filter(|w| !w.is_empty()).map(|w| div().text_size(px(13.0)).line_height(px(18.0)).map(look::lines(2)).child(w)))
                     .child(
                         h_flex()
                             .gap(px(5.0))
@@ -1255,7 +1255,7 @@ impl Panel {
             h_flex()
                 .gap(px(8.0))
                 .items_start()
-                .child(div().flex_1().min_w_0().text_size(px(13.0)).line_height(px(18.0)).text_color(g.text).line_clamp(2).child(now))
+                .child(div().flex_1().min_w_0().text_size(px(13.0)).line_height(px(18.0)).text_color(g.text).map(look::lines(2)).child(now))
                 .child(toggle),
         );
         if open {
@@ -1787,7 +1787,7 @@ pub fn progress_line(p: &crate::progress::Progress, now: u64) -> AnyElement {
         .text_size(px(12.5))
         .line_height(px(17.0))
         .text_color(rgb(if quiet { AMBER } else { CYAN }))
-        .line_clamp(2)
+        .map(look::lines(2))
         .child(crate::progress::line(p, now))
         .into_any_element()
 }

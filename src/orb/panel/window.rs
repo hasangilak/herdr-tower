@@ -32,7 +32,7 @@
 use std::collections::{HashMap, HashSet};
 
 use gpui::{AnyElement, App, Context, FontWeight, SharedString, Window, div, prelude::*, px};
-use crate::orb::look::{rgb, rgba};
+use crate::orb::look::{self, rgb, rgba};
 use gpui_kit::component::{h_flex, v_flex};
 
 use super::home::{LINE, SOFT, bay_label, cstat, mbtn, minimize_mark, sign, tg};
@@ -1229,7 +1229,7 @@ impl Panel {
                 .into_any_element();
             let mut under = vec![];
             if !about.is_empty() {
-                under.push(div().text_size(px(13.0)).line_height(px(18.0)).text_color(g.muted).line_clamp(2).child(about).into_any_element());
+                under.push(div().text_size(px(13.0)).line_height(px(18.0)).text_color(g.muted).map(look::lines(2)).child(about).into_any_element());
             }
             under.push(
                 div()
@@ -1361,11 +1361,11 @@ impl Panel {
                 .text_color(g.muted)
                 .child(place.to_string())
                 .into_any_element();
-            let title = div().min_w_0().text_size(px(14.0)).line_height(px(18.0)).line_clamp(2).child(q.title.clone()).into_any_element();
+            let title = div().min_w_0().text_size(px(14.0)).line_height(px(18.0)).map(look::lines(2)).child(q.title.clone()).into_any_element();
             let mut under = vec![div().text_size(px(12.0)).line_height(px(16.0)).text_color(g.faint).truncate().child(q.line(now)).into_any_element()];
             if !q.error.is_empty() {
                 let said = if q.stuck { format!("Didn’t open three times, so it waits for First: {}", q.error) } else { format!("Didn’t open last time: {}", q.error) };
-                under.push(div().text_size(px(12.0)).line_height(px(16.0)).text_color(g.faint).line_clamp(2).child(said).into_any_element());
+                under.push(div().text_size(px(12.0)).line_height(px(16.0)).text_color(g.faint).map(look::lines(2)).child(said).into_any_element());
             }
             let (bump_id, drop_id, url) = (id.clone(), id.clone(), q.url.clone());
             let mut acts = h_flex().gap(px(6.0)).pt(px(4.0));

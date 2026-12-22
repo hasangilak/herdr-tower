@@ -442,7 +442,7 @@ impl Panel {
                     .child(source_badge(&b.source))
                     .child(self.switch(&b.id, enabled, cx)),
             )
-            .when(!b.summary.is_empty(), |el| el.child(div().text_xs().text_color(g.muted).line_clamp(2).child(b.summary.clone())))
+            .when(!b.summary.is_empty(), |el| el.child(div().text_xs().text_color(g.muted).map(look::lines(2)).child(b.summary.clone())))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.behaviors.open = Some(id.clone());
                 this.behaviors.note = None;
@@ -694,7 +694,7 @@ fn diff_block(lines: &[(char, String)]) -> Vec<AnyElement> {
                 '-' => (rgb(0xffb3b3).into(), "− "),
                 _ => (g.faint, "  "),
             };
-            div().text_xs().font_family("Menlo").text_color(color).line_clamp(3).child(format!("{mark}{l}")).into_any_element()
+            div().text_xs().font_family("Menlo").text_color(color).map(look::lines(3)).child(format!("{mark}{l}")).into_any_element()
         })
         .collect()
 }

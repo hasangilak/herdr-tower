@@ -11,6 +11,7 @@ use gpui::{
     AnyElement, App, Bounds, Context, FocusHandle, FontWeight, KeyDownEvent, ObjectFit, Render, StyledImage as _, Window,
     WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div, img, point, prelude::*, px, rgb, rgba, size,
 };
+use crate::orb::look;
 use gpui_kit::component::{h_flex, v_flex};
 
 use super::{ago, badge, glass};
@@ -213,7 +214,7 @@ impl Render for Viewer {
                     .rounded(px(14.0))
                     .bg(rgba(0x05080ecc))
                     .when(!shot.caption.is_empty(), |el| {
-                        el.child(div().text_center().text_base().font_weight(FontWeight::MEDIUM).line_clamp(2).child(shot.caption.clone()))
+                        el.child(div().text_center().text_base().font_weight(FontWeight::MEDIUM).map(look::lines(2)).child(shot.caption.clone()))
                     })
                     .child(h_flex().gap_2().items_center().text_sm().text_color(g.muted).children(meta)),
             );

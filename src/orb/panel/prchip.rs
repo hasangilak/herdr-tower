@@ -660,7 +660,7 @@ impl Panel {
                     .text_size(px(12.0))
                     .line_height(px(16.0))
                     .text_color(rgb(CYAN))
-                    .line_clamp(3)
+                    .map(look::lines(3))
                     .child(format!("You asked{which}: “{}” · {when}{to}", n.text.split_whitespace().collect::<Vec<_>>().join(" "))),
             );
         }
@@ -711,7 +711,7 @@ impl Panel {
                         .bg(g.pill).map(look::edged)
                         .cursor_pointer()
                         .text_size(px(13.0))
-                        .line_clamp(2)
+                        .map(look::lines(2))
                         .text_color(if kept.is_some() { g.pill_text } else { g.pill_muted })
                         .child(match kept {
                             Some(k) => format!("More for the PR: “{k}”"),
