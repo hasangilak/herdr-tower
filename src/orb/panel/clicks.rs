@@ -1287,7 +1287,7 @@ fn the_other_buttons_as_before_need_their_time_too(cx: &mut TestAppContext) {
 /// `state.json` with `cards` open, and answers of the user's that wait for a turn to end.
 fn waiting(cards: &[Value], waits: &[&str]) -> Value {
     let w: Vec<Value> = waits.iter().map(|d| json!({ "question": format!("q-{d}"), "decision": d, "session": "t5", "name": "menu", "space": "shop", "title": "Which logo?", "answer": format!("Yes to {d}"), "own": false, "at_ms": 1 })).collect();
-    json!({ "running": true, "decisions": cards, "decisions_count": cards.len(), "questions": [], "answers_waiting": w, "missions": { "spaces": [{ "name": "shop", "state": "active", "sessions": [] }] } })
+    json!({ "running": true, "decisions": cards, "decisions_count": cards.len(), "questions": [], "answers_waiting": w, "missions": [{ "name": "shop", "state": "open" }] })
 }
 
 /// What the tower was asked to take back.
@@ -1315,7 +1315,10 @@ fn each_place(cx: &mut TestAppContext, check: impl Fn(&mut Win, &str)) {
             w.cx.simulate_resize(size(px(if place == "panel" { super::W } else { 1400.0 }), px(4000.0)));
             if place == "space" {
                 w.has(waiting(&[], &[]), &[]);
-                w.panel.clone().update(w.cx, |p, cx| p.nav_to(crate::orb::nav::Scope::Space("shop".into()), cx));
+                let shop = crate::orb::nav::Scope::Space("shop".into());
+                w.panel.clone().update(w.cx, |p, cx| p.nav_to(shop.clone(), cx));
+                w.draw();
+                assert!(w.panel.read_with(w.cx, |p, cx| p.tower.read(cx).nav.scope == shop), "another view shows");
             }
             check(&mut w, &format!("{look:?}, {place}"));
             crate::protocol::SENT.set(None);
@@ -1464,4 +1467,72 @@ fn an_answer_that_waits_is_said_once_as_before(cx: &mut TestAppContext) {
     assert!(w.at("sending-d20").is_some(), "one that goes in at once has its card");
     w.has(waiting(&[going], &["d20"]), &[]);
     assert!(w.at("sending-d20").is_none() && w.at("undo-d20").is_some());
+}
+
+/// Undo, and then on to another card before that one is back: the one they
+/// are at stays open, and takes what they type.
+#[gpui::test]
+fn a_card_taken_back_doesnt_push_aside_the_one_the_user_went_on_to(cx: &mut TestAppContext) {
+    each_place(cx, |w, at| {
+        let open = |w: &mut Win| w.panel.read_with(w.cx, |p, _| p.shown_open.clone());
+        // Another was picked, and only then came the tower's yes.
+        let mut cards = many(3);
+        w.has(waiting(&cards, &["d20"]), &[]);
+        w.panel.clone().update(w.cx, |p, cx| {
+            p.pull_answer("d20", 1, cx);
+            p.pick("d2", cx);
+        });
+        w.draw();
+        assert_eq!(taken_back(), ["d20"], "{at}");
+        cards.push(question("d20"));
+        w.has(waiting(&cards, &[]), &[]);
+        assert_eq!(open(w).as_deref(), Some("d2"), "{at}: the card they picked is gone");
+        // They write on the card in front when the state comes. (Its own card: what is typed is kept in the run's data folder.)
+        let mine = format!("d{}", 50 + at.len());
+        let mut cards = vec![question(&mine)];
+        w.has(waiting(&cards, &["d30"]), &[]);
+        wait(READ);
+        let p = w.place("undo-d30");
+        w.click(p, 1, 0);
+        let panel = w.panel.clone();
+        w.cx.update(|window, cx| panel.update(cx, |p, cx| p.keys_open(&mine, window, cx)));
+        w.draw();
+        w.cx.simulate_input("the green");
+        cards.push(question("d30"));
+        w.has(waiting(&cards, &[]), &[]);
+        w.cx.simulate_input(" one");
+        w.draw();
+        assert_eq!(open(w).as_deref(), Some(mine.as_str()), "{at}: the card they write on is gone");
+        let text = w.panel.read_with(w.cx, |p, cx| p.asks.other_of_card(&mine).map(|f| f.read(cx).value().to_string()));
+        assert!(text.as_deref().is_some_and(|t| t.ends_with("the green one")), "{at}: {text:?}");
+    });
+}
+
+/// The first card stands where it stood when answers begin to wait: in every
+/// look and place, at the smallest window too.
+#[gpui::test]
+fn an_answer_that_waits_moves_no_card(cx: &mut TestAppContext) {
+    for look in [Choice::Night, Choice::Before] {
+        for (full, space, wide) in [(false, false, super::W), (true, false, super::FULL_MIN_W), (true, false, 1400.0), (true, true, super::FULL_MIN_W), (true, true, 1400.0)] {
+            let mut w = Win::open(cx, "still-head", look, full, vec![], vec![]);
+            w.cx.simulate_resize(size(px(wide), px(900.0)));
+            let cards = many(3);
+            let state = |waits: &[&str]| {
+                let mut s = waiting(&cards, waits);
+                // (Many spaces: the head's line is long.)
+                s["missions"] = (0..14).map(|n| json!({ "name": if n == 0 { "shop".to_string() } else { format!("space {n}") }, "state": if n < 12 { "open" } else { "quiet" }, "sessions": [{ "address": format!("t{n}"), "name": "menu", "status": "working" }] })).collect();
+                s
+            };
+            w.has(state(&[]), &[]);
+            if space {
+                w.panel.clone().update(w.cx, |p, cx| p.nav_to(crate::orb::nav::Scope::Space("shop".into()), cx));
+                w.draw();
+            }
+            let stood = w.answer("d1");
+            for waits in [&["d20"][..], &["d20", "d21", "d22"], &[]] {
+                w.has(state(waits), &[]);
+                assert_eq!(w.answer("d1"), stood, "{look:?}, full {full}, space {space}, {wide} wide: {} wait", waits.len());
+            }
+        }
+    }
 }

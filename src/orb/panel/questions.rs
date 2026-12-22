@@ -453,6 +453,7 @@ impl Panel {
             card.choices[tab] = Choice::Other;
         }
         self.asks.other = Some((id.to_string(), tab, field));
+        self.tower.update(cx, |t, _| t.deck.stays());
         cx.notify();
     }
 

@@ -1423,6 +1423,7 @@ impl Panel {
         if self.taking_back.insert(id.to_string(), at_ms) == Some(at_ms) {
             return;
         }
+        self.tower.update(cx, |t, _| t.deck.opens(id));
         let (id, id2) = (id.to_string(), id.to_string());
         let task = cx.background_executor().spawn(async move { crate::protocol::send(&crate::protocol::Request::TakeBack { id: id2, said: String::new(), why: String::new(), by: "mac".into(), from: None }) });
         cx.spawn(async move |this, cx| {
@@ -1430,16 +1431,21 @@ impl Panel {
             let _ = this.update(cx, |this, cx| {
                 let why = match r {
                     Ok(r) if r.ok => {
-                        this.day.to_top();
-                        return this.tower.update(cx, |t, cx| {
-                            t.deck.opens(&id, history::now_ms());
+                        // (They may be at another card by now: that one stays, and the view with it.)
+                        let opens = this.tower.update(cx, |t, cx| {
                             cx.notify();
+                            t.deck.taken_back(&id, history::now_ms())
                         });
+                        if opens {
+                            this.day.to_top();
+                        }
+                        return;
                     }
                     Ok(r) => r.error.unwrap_or_else(|| "It couldn't be taken back.".into()),
                     Err(e) => format!("It couldn't be taken back: {e:#}"),
                 };
                 this.taking_back.remove(&id);
+                this.tower.update(cx, |t, _| t.deck.not_back(&id));
                 this.status = Some((false, why));
                 cx.notify();
             });
