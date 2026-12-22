@@ -1808,6 +1808,20 @@ fn request_in(message: &str, asks: fn(&str) -> bool) -> Option<String> {
 /// what that refers back to, and what is listed to choose from; not the
 /// report before it ("I pushed the branch").
 pub fn the_users(message: &str) -> bool {
+    let (asked, options) = asked_and_options(message);
+    asked.iter().any(|s| on_the_list(s)) || options.iter().any(|l| reason_of(l, None).is_some() || crate::spend::spends(l))
+}
+
+/// What `message` asks at its end, in its own words, and the options it lists.
+pub(crate) fn asked_parts(message: &str) -> Vec<String> {
+    let (asked, options) = asked_and_options(message);
+    asked.into_iter().chain(options).collect()
+}
+
+/// The sentences from the first one near the end of `message` that asks
+/// something, each with what it is about when it doesn't name it; and the
+/// lines of its lists.
+fn asked_and_options(message: &str) -> (Vec<String>, Vec<String>) {
     let plain = plain_words(message);
     let chars: Vec<char> = plain.chars().collect();
     let tail: String = chars[chars.len().saturating_sub(1500)..].iter().collect();
@@ -1817,15 +1831,15 @@ pub fn the_users(message: &str) -> bool {
     let from = sentences.iter().position(asks).unwrap_or(sentences.len().saturating_sub(4));
     // "It can be deleted. It's old. Shall I?": a question that names nothing is about what stands before it.
     let bare = |s: &str| s.split_whitespace().count() <= 5 || ["go ahead", "proceed", "do so", "go on"].iter().any(|w| s.to_lowercase().contains(w));
-    let asked = sentences.iter().enumerate().skip(from).any(|(i, s)| {
+    let asked = sentences.iter().enumerate().skip(from).map(|(i, s)| {
         let before = if bare(s) { 2 } else { usize::from(refers_back(s)) };
-        on_the_list(&sentences[i.saturating_sub(before)..=i].join(" "))
+        sentences[i.saturating_sub(before)..=i].join(" ")
     });
     let listed = |l: &str| {
         let mark = l.trim_start().split_whitespace().next().unwrap_or("");
         matches!(mark, "-" | "•" | "–") || (mark.chars().count() <= 3 && mark.ends_with(['.', ')']))
     };
-    asked || tail.lines().filter(|l| listed(l)).any(|l| reason_of(l, None).is_some())
+    (asked.collect(), tail.lines().filter(|l| listed(l)).map(String::from).collect())
 }
 
 /// `the_users`, for one of its sentences.
@@ -1839,10 +1853,8 @@ fn on_the_list(sentence: &str) -> bool {
     let named = bare_words(&l);
     let any = |of: &[&str]| named.iter().any(|w| of.contains(&w.as_str()));
     let shared = any(&["main", "master", "dev", "develop", "prod", "production", "force"]);
-    // Money and secrets in more words than the rule for prompts has: a tower asked too seldom costs a card, one too often a yes.
-    let costs = any(&["buy", "buying", "order", "pay", "paying", "upgrade", "euro", "euros", "eur", "dollar", "dollars", "usd", "kaufen", "bezahlen", "passwort", "löschen", "lösche", "veröffentlichen"])
-        || l.contains('€')
-        || l.split('$').skip(1).any(|r| r.starts_with(|c: char| c.is_ascii_digit()));
+    // In more words than the rule for prompts has: a tower asked too seldom costs a card, one too often a yes.
+    let costs = any(&["passwort", "löschen", "lösche", "veröffentlichen"]) || crate::spend::spends(sentence);
     let words: Vec<&str> = l.split_whitespace().filter(|w| shared || !w.starts_with("push")).collect();
     costs || said.iter().any(|w| l.contains(w)) || reason_of(&words.join(" ").replace("removed", "remove").replace("dropped", "drop"), None).is_some()
 }
@@ -2446,6 +2458,8 @@ pub fn must_escalate(set: &QuestionSet) -> Option<&'static str> {
     // session's task. A dialog ("Go ahead?") still reads its task.
     let (text, command) = if set.kind == "text" { (asked_text(set), None) } else { prompt_text(set, true, true) };
     reason_of(&text, command.as_deref())
+        // (Read without the session's task: what it builds may sell things all day.)
+        .or_else(|| crate::spend::asked(set).then_some("it spends money"))
         .or_else(|| cut_with_rm_warning(set).then_some("Claude Code can't rule out an rm, and the command's start isn't shown"))
         .or_else(|| rm_warning(set).then_some(RM_WARNED))
 }
@@ -3250,6 +3264,10 @@ fn pr_base_ok(b: &str, at: &PrPlace) -> bool {
 /// open it into. Merges, pushes to dev, main or prod, force pushes and
 /// release PRs into main stay the user's.
 pub fn open_pr_yes(set: &QuestionSet, at: &PrPlace) -> Option<RuleYes> {
+    // (A PR and something that costs money: the user's, both.)
+    if crate::spend::asked(set) {
+        return None;
+    }
     let branch = at.branch.trim();
     if branch.is_empty() || shared_branch(branch) || branch.eq_ignore_ascii_case(at.base.trim()) || branch.eq_ignore_ascii_case(at.default.trim()) || !pr_base_ok(&at.base, at) {
         return None;

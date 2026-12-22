@@ -182,6 +182,7 @@ pub fn theirs(text: &str) -> bool {
     let lower = text.to_lowercase();
     crate::decisions::always_yours(text)
         || questions::reason_of(text, None).is_some()
+        || crate::spend::spends(text)
         || text.contains(['$', '€', '£'])
         || lower.split(|c: char| !c.is_alphanumeric()).any(|w| {
             matches!(w, "merge" | "merges" | "merging" | "release" | "budget" | "cost" | "costs" | "credit" | "credits" | "spend" | "spending" | "dollar" | "dollars" | "euro" | "euros" | "cap" | "caps" | "allowance" | "undo" | "irreversible" | "permanently" | "label")
