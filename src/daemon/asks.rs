@@ -6901,10 +6901,16 @@ pub(super) mod tests {
 
     /// Waits until the set's buttons are no longer the generic ones (or a second has gone by).
     fn own_buttons(a: &Asks, id: &str) -> Vec<String> {
+        // (Its decision has them a moment after the question itself: waited for too.)
+        let there = |labels: &[String]| {
+            let Some(d) = a.decisions.get() else { return true };
+            d.for_question(id).iter().all(|c| d.get(c).is_some_and(|c| c.options.iter().map(|o| &o.label).eq(labels)))
+        };
         for _ in 0..200 {
             let recs = a.get(id).and_then(|s| s.recommendations).and_then(|r| r.first().cloned()).map(|t| t.options).unwrap_or_default();
-            if !crate::choices::is_generic(&recs) {
-                return recs.iter().map(|r| r.label.clone()).collect();
+            let labels: Vec<String> = recs.iter().map(|r| r.label.clone()).collect();
+            if !crate::choices::is_generic(&recs) && there(&labels) {
+                return labels;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
