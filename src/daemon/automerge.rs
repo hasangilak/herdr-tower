@@ -2247,6 +2247,14 @@ pub(super) mod tests {
         let read = crate::prs::read_files(&gh, "o/app", 12).unwrap();
         assert_eq!((read.files.len(), read.of), (130, 0));
         assert_eq!(m.tick(), [k]);
+
+        // A push while the pages are read: they may be of either commit.
+        let (gh, _, _) = large("files-moved", 130, Some(130));
+        let script = std::fs::read_to_string(&gh).unwrap().replace(r#""api --paginate") cat"#, r#""api --paginate") sed -i '' 's/"headRefOid":"h1"/"headRefOid":"h2"/' "$D/pr-12.json"; cat"#);
+        std::fs::write(&gh, script).unwrap();
+        let e = crate::prs::read_files(&gh, "o/app", 12).err().unwrap().to_string();
+        assert_eq!(e, "a new commit (h2) came while its files were read");
+        assert_eq!(crate::prs::read_files(&gh, "o/app", 12).unwrap().sha, "h2", "read again: all of the new one");
     }
 
     fn broken_pr(n: u64) -> Pr {

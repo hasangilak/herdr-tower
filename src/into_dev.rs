@@ -551,6 +551,17 @@ mod tests {
         assert_eq!((of("migration"), of("auth"), of("infrastructure")), (Some(PLAN), Some(PATH), Some(WORD)), "{s:?}");
     }
 
+    /// Files GitHub doesn't list are nobody's to vouch for, whatever the
+    /// flag's source, and whatever ruling is on the record.
+    #[test]
+    fn no_ruling_clears_files_nobody_listed() {
+        let cleared = Ruling { kind: prscore::UNLISTED.into(), real: false, reason: "read in the checkout".into(), sha: "h1".into(), ..Default::default() };
+        let pr = Pr { head_sha: "h1".into(), rulings: vec![cleared], ..Default::default() };
+        for from in [WORD, PATH, PLAN] {
+            assert!(matches!(stand(&pr, prscore::UNLISTED, "GitHub lists only 120 of 130", from), Stand::Users(_)), "{from}");
+        }
+    }
+
     #[test]
     fn a_check_waits_for_dev_only_when_nothing_else_can_show_it() {
         let c = |what: &str, how: &str| Check { id: "c1".into(), what: what.into(), how: how.into(), ..Default::default() };
