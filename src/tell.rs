@@ -294,22 +294,12 @@ pub fn with_voice(text: &str, voice: Voice) -> String {
 
 /// Keeps the level in the config file at `path`.
 pub fn set_at(path: &Path, level: Level) -> Result<()> {
-    let text = std::fs::read_to_string(path).unwrap_or_default();
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    crate::save::whole(path, with_level(&text, level))?;
-    Ok(())
+    config::write_text(path, &with_level(&config::read_text(path)?, level))
 }
 
 /// Keeps the voice setting in the config file at `path`.
 pub fn set_voice_at(path: &Path, voice: Voice) -> Result<()> {
-    let text = std::fs::read_to_string(path).unwrap_or_default();
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    crate::save::whole(path, with_voice(&text, voice))?;
-    Ok(())
+    config::write_text(path, &with_voice(&config::read_text(path)?, voice))
 }
 
 /// Keeps what the tower says out loud in config.toml.

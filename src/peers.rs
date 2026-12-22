@@ -50,9 +50,38 @@ pub fn caller() -> Option<String> {
     caller_in(std::env::var("HC_TERMINAL_ID").ok())
 }
 
-/// Who gives what the user presses in one of the Mac's windows: no terminal's
-/// address, and nothing a command can say of itself (`caller_in`).
+/// Set on every command the Mac's windows run: the user pressed it there.
+/// (The windows keep the `HC_TERMINAL_ID` of whatever restarted them, often a
+/// session's: a Stop pressed in one was taken for that session's.)
+pub const PRESSED_ENV: &str = "HERDER_TOWER_PRESSED";
+/// Who gives such a command (`giver`): no terminal's address. Taken for the
+/// user's word only where a window has a button for it (`by_button`):
+/// auto-merge's switch and its card, driving a space, and starting the paused
+/// bug queue. A terminal's name is never this one (`caller_in`).
 pub const PRESSED: &str = "@mac";
+static PRESSED_HERE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Read once, as the program starts, and not passed on to what it starts.
+pub fn take_pressed() {
+    if PRESSED_HERE.set(std::env::var_os(PRESSED_ENV).is_some()).is_ok() {
+        // SAFETY: called first thing in `main`, before any other thread runs.
+        unsafe { std::env::remove_var(PRESSED_ENV) };
+    }
+}
+
+/// A command of the windows' (`cmd`): pressed by the user, and no terminal's.
+pub fn pressed(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    cmd.env(PRESSED_ENV, "1").env_remove("HC_TERMINAL_ID")
+}
+
+/// Who gives a command that a window has a button for: the terminal it runs
+/// in, or the user, who pressed it there.
+pub fn giver() -> Option<String> {
+    match PRESSED_HERE.get() {
+        Some(true) => Some(PRESSED.into()),
+        _ => caller(),
+    }
+}
 
 pub fn caller_in(terminal: Option<String>) -> Option<String> {
     terminal.map(|t| t.trim().to_string()).filter(|t| !t.is_empty() && !t.starts_with('@'))
@@ -90,6 +119,17 @@ pub enum Caller {
 }
 
 impl Caller {
+    /// It carries the user's word. Err: why not, and how they give it.
+    pub fn users_word(&self) -> Result<(), String> {
+        let how = "The user says so on its card, to the tower, or in a shell of their own in Herdr.";
+        match self {
+            Caller::User | Caller::Brain(_) => Ok(()),
+            Caller::Note(b) => Err(format!("{b} isn't known to be on the user's words now (a note of the tower's isn't). {how}")),
+            Caller::Session(a) => Err(format!("{a} is a session. {how}")),
+            Caller::Unknown => Err(format!("The tower can't tell who is calling. {how}")),
+        }
+    }
+
     /// As kept with what it did: a session's address, a tower's name, else `cli`.
     pub fn name(&self) -> String {
         match self {
@@ -716,6 +756,11 @@ mod tests {
         // pressed counts only where it has a button.
         assert!(by_button(Some(PRESSED)) && !by_button(Some("t2")) && !by_button(None));
         assert_eq!(who(Some(PRESSED)), Caller::Unknown);
+        let mut cmd = std::process::Command::new("tower");
+        cmd.env("HC_TERMINAL_ID", "t2");
+        pressed(&mut cmd);
+        let env: Vec<_> = cmd.get_envs().map(|(k, v)| (k.to_str().unwrap(), v.is_some())).collect();
+        assert_eq!(env, [("HC_TERMINAL_ID", false), (PRESSED_ENV, true)]);
         for from in ["t2", "t3", "t4"] {
             assert_eq!(who(Some(from)), Caller::Session("t2".into()), "{from}: the session, or what it runs");
         }
@@ -723,6 +768,10 @@ mod tests {
         // Nor what the daemon itself runs.
         for from in [None, Some(""), Some(" "), Some("t98"), Some("t5"), Some("t6")] {
             assert_eq!(who(from), Caller::Unknown, "{from:?}");
+        }
+        assert!(Caller::User.users_word().is_ok() && Caller::Brain("tower".into()).users_word().is_ok());
+        for c in [Caller::Note("tower".into()), Caller::Session("t2".into()), Caller::Unknown] {
+            assert!(c.users_word().is_err(), "{c:?}");
         }
     }
 }

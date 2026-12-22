@@ -30,12 +30,16 @@
 //!   (`tower validate`: passed, failed or not run, with its evidence), and
 //!   what it hasn't reported when it finishes its turn on the PR is marked
 //!   not run (`Validation::finished`).
-//! - **Auto-merge** (`auto_path`), behind `[prs] auto_merge_low_risk` (off
-//!   unless the user turns it on): a PR into dev that a plan predicted, is
-//!   scored low risk, whose planned checks all passed, whose CI checks pass and whose reviewer agreed without
-//!   finding anything, is merged by the tower itself (`daemon::automerge`).
-//!   Anything that needs review, every merge into main or prod, a PR no plan
-//!   predicted, and one the tower couldn't merge stay the user's.
+//! - **Auto-merge** (`auto_path`), behind `[prs] auto_merge` (off until the
+//!   user says so): a PR into dev whose reviewer agreed at its head and
+//!   whose CI checks pass is merged by the tower itself
+//!   (`daemon::automerge`), unless something on the user's list holds it
+//!   (`crate::into_dev`): a real migration, secrets, money, deleted data,
+//!   infrastructure or a deploy, auth or security, a confirmed break, a hold
+//!   of theirs; or a check that failed or could have run and didn't. Every
+//!   merge into main or prod stays the user's.
+
+use std::collections::BTreeMap;
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
@@ -79,6 +83,11 @@ pub struct Score {
     /// was another PR's changes (`unread`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub read: Vec<String>,
+    /// Where each kind's reason comes from: `word`, `path`, `search` or
+    /// `plan` (`crate::into_dev`: which of them the reviewer may clear).
+    /// None for a score from before that was kept.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub from: BTreeMap<String, String>,
 }
 
 impl Score {
@@ -191,6 +200,11 @@ pub const PLANNED: &str = "planned";
 pub const PASSED: &str = "passed";
 pub const FAILED: &str = "failed";
 pub const NOT_RUN: &str = "not_run";
+/// Only dev can show it, once the PR is merged and deployed there: it
+/// doesn't hold the merge, and the tower has it run then (`crate::into_dev`).
+pub const AFTER: &str = "after_merge";
+/// How the proof of a check begins whose reviewer said it can run before the merge.
+pub const OVERRULED: &str = "its reviewer: it can run before the merge";
 
 /// One planned check of a PR: how its implementation is validated, for sure.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -205,8 +219,16 @@ pub struct Check {
     pub how: String,
     /// The evidence it produces: test output, a screenshot, a log, the deployed state.
     pub evidence: String,
-    /// `planned` (not reported yet), `passed`, `failed`, `not_run`.
+    /// `planned` (not reported yet), `passed`, `failed`, `not_run`, `after_merge` (`AFTER`).
     pub status: String,
+    /// `after_merge`: it runs on dev after the merge, as its plan or its
+    /// session said; it stays so once it was run there. Empty: before the merge.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub when: String,
+    /// The PR's reviewer said it can run before the merge, and how: never
+    /// left for dev again, whatever its session reports of it since.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub overruled: String,
     /// The evidence given with the result: a path, a link, an excerpt of the output, why it wasn't run.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub proof: String,
@@ -222,12 +244,35 @@ impl Check {
         self.status == PASSED
     }
 
+    /// It runs on dev after the merge.
+    pub fn on_dev(&self) -> bool {
+        self.when == AFTER
+    }
+
+    /// Its reviewer said it can run before the merge after all (`Prs::holds_after_all`): it isn't put off again.
+    pub fn overruled(&self) -> bool {
+        !self.overruled.is_empty()
+    }
+
+    /// It holds the merge: it failed, wasn't run or isn't reported, and
+    /// isn't one that waits for dev.
+    pub fn holds(&self) -> bool {
+        match self.status.as_str() {
+            PASSED | AFTER => false,
+            // Not run before the merge is what one for dev is.
+            PLANNED | NOT_RUN => !self.on_dev(),
+            _ => true,
+        }
+    }
+
     /// Its status in words: "passed", "failed", "not run", "not reported yet".
     pub fn status_word(&self) -> &'static str {
         match self.status.as_str() {
             PASSED => "passed",
             FAILED => "failed",
             NOT_RUN => "not run",
+            AFTER => "on dev after the merge",
+            PLANNED if self.on_dev() => "on dev after the merge",
             _ => "not reported yet",
         }
     }
@@ -260,19 +305,20 @@ pub struct Validation {
 }
 
 impl Validation {
-    /// The checks that haven't passed (failed, not run, not reported yet).
+    /// The checks that haven't passed (failed, not run, not reported yet),
+    /// but those that wait for dev.
     pub fn missing(&self) -> Vec<&Check> {
-        self.checks.iter().filter(|c| !c.passed()).collect()
+        self.checks.iter().filter(|c| c.holds()).collect()
     }
 
-    /// Every planned check passed (and there is one).
+    /// Every planned check passed, those on dev too (and there is one).
     pub fn all_passed(&self) -> bool {
         !self.checks.is_empty() && self.checks.iter().all(Check::passed)
     }
 
     /// A check failed or wasn't run (not only not reported yet).
     pub fn any_bad(&self) -> bool {
-        self.checks.iter().any(|c| c.status == FAILED || c.status == NOT_RUN)
+        self.checks.iter().any(|c| c.holds() && c.status != PLANNED)
     }
 
     /// The missing ones in a line: "c2 Shows it on dev (failed), c3 Rolls back (not run)".
@@ -283,13 +329,21 @@ impl Validation {
     /// What its card says: "All 3 planned checks passed", or how many
     /// passed and which are missing, and why.
     pub fn line(&self) -> String {
-        let n = self.checks.len();
+        let owed = self.checks.iter().filter(|c| c.on_dev() && !c.passed() && !c.holds()).count();
+        let n = self.checks.len() - owed;
         let passed = n - self.missing().len();
-        match () {
-            _ if n == 0 => "No planned checks".to_string(),
+        let dev = match owed {
+            0 => String::new(),
+            1 => "1 check runs on dev after the merge".to_string(),
+            k => format!("{k} checks run on dev after the merge"),
+        };
+        let line = match () {
+            _ if self.checks.is_empty() => "No planned checks".to_string(),
+            _ if n == 0 => return dev,
             _ if passed == n => format!("{}planned check{} passed", if n == 1 { "The " } else if n == 2 { "Both " } else { "All " }, if n == 1 { "" } else { "s" }),
             _ => format!("Checks missing: {} ({passed} of {n} passed)", self.missing_line()),
-        }
+        };
+        if dev.is_empty() { line } else { format!("{line}; {dev}") }
     }
 
     /// Its session reports a check (`status`: passed, failed, not-run).
@@ -299,6 +353,13 @@ impl Validation {
         let Some(c) = self.checks.iter_mut().find(|c| c.id.eq_ignore_ascii_case(id.trim())) else {
             bail!("no planned check {id:?}: its checks are {}", ids.join(", "));
         };
+        if status == AFTER {
+            if c.overruled() {
+                bail!("{} holds the merge: {OVERRULED} ({}). Run it and report it passed or failed", c.short(), c.overruled);
+            }
+            crate::into_dev::claim(c, proof)?;
+            c.when = AFTER.into();
+        }
         c.status = status.to_string();
         c.proof = proof.chars().take(2_000).collect();
         c.by = by.to_string();
@@ -314,19 +375,23 @@ impl Validation {
         if id.is_empty() {
             bail!("name the check: what it shows (`tower validate <pr> \"the filter test\" passed --evidence …`)");
         }
-        // Refused (no evidence, a status it doesn't know): nothing added.
-        reported(status, proof)?;
+        // Refused (no evidence, a status it doesn't know, a check that can't wait for dev): nothing added.
+        let own = Check { id: id.into(), what: id.into(), how: "its session's own check".into(), status: PLANNED.into(), ..Default::default() };
+        if reported(status, proof)?.0 == AFTER {
+            crate::into_dev::claim(&own, proof)?;
+        }
         if !self.checks.iter().any(|c| c.id.eq_ignore_ascii_case(id)) {
-            self.checks.push(Check { id: id.into(), what: id.into(), how: "its session's own check".into(), evidence: String::new(), status: PLANNED.into(), ..Default::default() });
+            self.checks.push(own);
         }
         self.report(id, status, proof, by, now)
     }
 
     /// Its session finished its turn on the PR: what it didn't report is
-    /// not run. The checks it marked so.
+    /// not run (but what its plan leaves for dev: that waits for the merge).
+    /// The checks it marked so.
     pub fn finished(&mut self, now: u64) -> Vec<Check> {
         let mut marked = vec![];
-        for c in self.checks.iter_mut().filter(|c| c.status == PLANNED) {
+        for c in self.checks.iter_mut().filter(|c| c.status == PLANNED && !c.on_dev()) {
             c.status = NOT_RUN.into();
             c.proof = "not reported when its session finished its turn on the PR".into();
             c.at_ms = Some(now);
@@ -342,7 +407,8 @@ fn reported<'a>(status: &str, proof: &'a str) -> Result<(&'static str, &'a str)>
         "passed" | "pass" | "ok" => PASSED,
         "failed" | "fail" => FAILED,
         "not_run" | "notrun" | "skipped" => NOT_RUN,
-        other => bail!("a check is passed, failed or not-run, not {other:?}"),
+        "after_merge" | "aftermerge" | "on_dev" => AFTER,
+        other => bail!("a check is passed, failed, not-run or after-merge (only dev can show it), not {other:?}"),
     };
     let proof = proof.trim();
     if proof.is_empty() {
@@ -351,12 +417,11 @@ fn reported<'a>(status: &str, proof: &'a str) -> Result<(&'static str, &'a str)>
     Ok((status, proof))
 }
 
-/// What a session is told when it finished its turn on a low-risk PR into
-/// dev that no plan predicted, without reporting how it validated it: the
-/// tower merges it itself once it has (auto-merge on).
+/// What a session is told when its PR into dev, which no plan predicted, is
+/// the tower's to merge and nothing says how it was validated (auto-merge on).
 pub fn unvalidated_note(pr: &Pr, tower: &str) -> String {
     format!(
-        "[tower] PR #{} ({}) into {} is low risk, and the tower merges it itself once you report how you validated it: for each check you ran (a test, the type check, a look at it running), {tower} validate {} \"<what it checks>\" passed --evidence \"<the test output, a screenshot's path, a log>\" (or failed, with why). No reported checks, or one that didn't pass: the merge stays the user's.",
+        "[tower] PR #{} ({}) into {} is the tower's to merge once its reviewer agrees and its CI passes. Report how you validated it: for each check you ran (a test, the type check, a look at it running), {tower} validate {} \"<what it checks>\" passed --evidence \"<the test output, a screenshot's path, a log>\" (or failed, with why). Report only what this PR needs: leave out a check there is nothing to run for. One that only dev can show, after the merge: after-merge, with what only dev has that it needs, and you run it there. One that failed, or that could have run and didn't, holds the merge.",
         pr.number,
         pr.repo,
         pr.base,
@@ -369,11 +434,12 @@ pub fn unvalidated_note(pr: &Pr, tower: &str) -> String {
 pub fn unreported_note(pr: &Pr, missing: &[Check], tower: &str) -> String {
     let each: Vec<String> = missing.iter().map(|c| format!("{} {} (how: {}; evidence: {})", c.id, c.what, c.how, c.evidence)).collect();
     format!(
-        "[tower] PR #{} ({}) has planned checks you didn't report when your turn ended: {}. Run each, then report it: {tower} validate {} <check> passed --evidence \"<the test output, a screenshot's path, a log>\" (or failed / not-run, with why). Until every planned check passed, the PR is never merged without the user.",
+        "[tower] PR #{} ({}) has planned checks you didn't report when your turn ended: {}. Run each, then report it: {tower} validate {} <check> passed --evidence \"<the test output, a screenshot's path, a log>\" (or failed / not-run, with why). One that only dev can show, once the PR is merged and deployed there: after-merge, with what only dev has that it needs; it doesn't hold the merge, and you run it on dev then. Any other holds the merge until it passed.{}",
         pr.number,
         pr.repo,
         each.join("; "),
-        pr.key()
+        pr.key(),
+        crate::into_dev::run_against_dev(missing.iter())
     )
 }
 
@@ -394,8 +460,13 @@ const KINDS: &[(&str, &str)] = &[
     ("escalate", "on the escalate list"),
 ];
 
-fn kind_words(kind: &str) -> &'static str {
+pub(crate) fn kind_words(kind: &str) -> &'static str {
     KINDS.iter().find(|(k, _)| *k == kind).map(|(_, w)| *w).unwrap_or("on the escalate list")
+}
+
+/// The kinds a score knows, heaviest first.
+pub(crate) fn kinds() -> impl Iterator<Item = &'static str> {
+    KINDS.iter().map(|(k, _)| *k)
 }
 
 fn weight(kind: &str) -> usize {
@@ -681,12 +752,14 @@ pub fn file_kind(path: &str) -> Option<&'static str> {
 }
 
 /// Everything found in `e`, one reason per kind (the planner's own word
-/// first, then the files, then the words), heaviest first: (kind, reason).
-pub fn hits(e: &Evidence) -> Vec<(&'static str, String)> {
-    let mut out: Vec<(&'static str, String)> = vec![];
-    let mut add = |kind: &'static str, what: String| {
-        if !out.iter().any(|(k, _)| *k == kind) {
-            out.push((kind, format!("{} ({})", kind_words(kind), what)));
+/// first, then the files, then the words), heaviest first: (kind, reason,
+/// where it comes from: `crate::into_dev::source_of`).
+pub fn hits(e: &Evidence) -> Vec<(&'static str, String, &'static str)> {
+    use crate::into_dev::{PATH, PLAN, WORD};
+    let mut out: Vec<(&'static str, String, &'static str)> = vec![];
+    let mut add = |kind: &'static str, what: String, from: &'static str| {
+        if !out.iter().any(|(k, ..)| *k == kind) {
+            out.push((kind, format!("{} ({})", kind_words(kind), what), from));
         }
     };
     // The files of each kind: the first, and how many more.
@@ -706,7 +779,7 @@ pub fn hits(e: &Evidence) -> Vec<(&'static str, String)> {
         })
     };
     if e.migration {
-        add("migration", files_of("migration").unwrap_or_else(|| "the plan says so".into()));
+        add("migration", files_of("migration").unwrap_or_else(|| "the plan says so".into()), PLAN);
     }
     // What it breaks: the planner's word, then each dependent it breaks.
     let mut parts: Vec<String> = e.breaking.trim().is_empty().then(Vec::new).unwrap_or_else(|| vec![e.breaking.trim().to_string()]);
@@ -716,20 +789,20 @@ pub fn hits(e: &Evidence) -> Vec<(&'static str, String)> {
         if parts.len() > 3 {
             what += &format!("; and {} more", parts.len() - 3);
         }
-        add("breaking", what);
+        add("breaking", what, PLAN);
     }
     for x in e.escalate.iter().map(|x| x.trim()).filter(|x| !x.is_empty()) {
         let kind = word_hits(x).first().map(|(k, _)| *k).unwrap_or("escalate");
-        add(kind, x.to_string());
+        add(kind, x.to_string(), PLAN);
     }
     for (k, _) in &by_kind {
         let what = files_of(k).unwrap_or_default();
-        add(k, if *k == "breaking" { format!("{what}: an API contract or schema") } else { what });
+        add(k, if *k == "breaking" { format!("{what}: an API contract or schema") } else { what }, PATH);
     }
     for (k, words) in word_hits(&format!("{}\n{}", e.title, e.changes)) {
-        add(k, words);
+        add(k, words, WORD);
     }
-    out.sort_by_key(|(k, _)| weight(k));
+    out.sort_by_key(|(k, ..)| weight(k));
     out
 }
 
@@ -739,10 +812,11 @@ pub const LOW_LINE: &str = "Low risk: no migration, breaking change, secrets, in
 /// The score of what `e` says.
 pub fn score(e: &Evidence) -> Score {
     let found = hits(e);
-    let reasons: Vec<String> = found.iter().map(|(_, r)| r.clone()).collect();
-    let flags: Vec<String> = found.iter().map(|(k, _)| k.to_string()).collect();
+    let reasons: Vec<String> = found.iter().map(|(_, r, _)| r.clone()).collect();
+    let flags: Vec<String> = found.iter().map(|(k, ..)| k.to_string()).collect();
+    let from = found.iter().map(|(k, _, f)| (k.to_string(), f.to_string())).collect();
     let line = if reasons.is_empty() { LOW_LINE.to_string() } else { format!("Needs review: {}", reasons_line(&reasons)) };
-    Score { needs_review: !reasons.is_empty(), line, reasons, flags, ..Default::default() }
+    Score { needs_review: !reasons.is_empty(), line, reasons, flags, from, ..Default::default() }
 }
 
 /// The first two reasons, and how many more.
@@ -769,6 +843,14 @@ pub fn combine(predicted: Option<&Score>, real: &Score, sha: &str) -> Score {
             unplanned.push(r.clone());
             s.read.push(k.clone());
             s.from_impact |= k == "breaking" && real.from_impact;
+            s.from.extend(real.from.get(k).map(|f| (k.clone(), f.clone())));
+        } else if let Some(f) = guess(real, k)
+            && guess(&s, k).is_some()
+            && let Some(i) = s.flags.iter().position(|x| x == k)
+        {
+            // Found by a word or a path, then and now: what shows it now, not a file it had before.
+            s.reasons[i] = r.clone();
+            s.from.insert(k.clone(), f);
         }
     }
     // Heaviest first, as `hits` orders them.
@@ -791,6 +873,39 @@ pub fn real_score(title: &str, files: &[String]) -> Score {
     score(&Evidence { title: title.into(), files: files.to_vec(), ..Default::default() })
 }
 
+/// The flag of a PR GitHub doesn't show whole (it doesn't list all its files,
+/// or gives no diff of a change that large): what it does isn't all known, so
+/// its merge is the user's and no reviewer clears it.
+pub const UNLISTED: &str = "unlisted";
+
+/// `s` with that flag, or without it, as its files were read just now.
+pub fn with_unlisted(mut s: Score, read: &crate::prs::Merging) -> Score {
+    let had = s.flags.iter().position(|f| f == UNLISTED);
+    if had.is_none() && read.of == 0 && !read.too_large {
+        return s;
+    }
+    if let Some(i) = had {
+        s.flags.remove(i);
+        s.reasons.remove(i);
+        s.from.remove(UNLISTED);
+        s.read.retain(|f| f != UNLISTED);
+    }
+    if read.of > 0 || read.too_large {
+        s.flags.push(UNLISTED.into());
+        s.read.push(UNLISTED.into());
+        s.reasons.push(if read.of > 0 {
+            format!("it changes {} files and GitHub lists only {} of them", read.of, read.files.len())
+        } else {
+            let n = read.files.len();
+            format!("it changes {n} file{}, and GitHub gives no diff of a change that large, so nobody searched who depends on it", if n == 1 { "" } else { "s" })
+        });
+        s.from.insert(UNLISTED.into(), crate::into_dev::PLAN.into());
+    }
+    s.needs_review = !s.reasons.is_empty();
+    s.line = if s.needs_review { format!("Needs review: {}", reasons_line(&s.reasons)) } else { LOW_LINE.to_string() };
+    s
+}
+
 /// The file paths of `gh pr view --json files`.
 pub fn files_of(v: &Value) -> Vec<String> {
     v["files"].as_array().into_iter().flatten().filter_map(|f| f["path"].as_str().or(f.as_str())).map(String::from).collect()
@@ -805,6 +920,29 @@ pub struct Scored {
     pub impact: Option<crate::impact::Impact>,
 }
 
+/// Where flag `kind` of `s` comes from, when that is a word or a path (what
+/// the plan declares, and the search for what it breaks, aren't).
+fn guess(s: &Score, kind: &str) -> Option<String> {
+    let i = s.flags.iter().position(|k| k == kind).filter(|_| kind != "breaking")?;
+    let from = s.from.get(kind).cloned().unwrap_or_else(|| crate::into_dev::source_of(&s.reasons[i]).to_string());
+    [crate::into_dev::WORD, crate::into_dev::PATH].contains(&from.as_str()).then_some(from)
+}
+
+/// Ends a reason the PR no longer shows (`say_gone`).
+pub(crate) const GONE: &str = ", not in the PR as it is now";
+
+/// Each reason of `s` that a word or a path gave, and the PR's own title and
+/// files (`real`) no longer show: it stays a flag, and says so.
+pub fn say_gone(s: &mut Score, real: &Score) {
+    let gone: Vec<usize> = (0..s.flags.len()).filter(|i| !real.flags.contains(&s.flags[*i]) && guess(s, &s.flags[*i]).is_some() && !s.reasons[*i].ends_with(GONE)).collect();
+    for i in gone {
+        let (was, from) = (s.reasons[i].clone(), guess(s, &s.flags[i]).unwrap_or_default());
+        s.reasons[i] = format!("{was}{GONE}");
+        s.line = s.line.replace(&was, &s.reasons[i]);
+        s.from.insert(s.flags[i].clone(), from);
+    }
+}
+
 /// Two readings of the same real PR as one score (its files and words,
 /// and who depends on what it changes): every reason of both.
 pub fn union(a: &Score, b: &Score) -> Score {
@@ -815,6 +953,7 @@ pub fn union(a: &Score, b: &Score) -> Score {
             s.reasons.push(r.clone());
             s.read.push(k.clone());
             s.from_impact |= k == "breaking" && b.from_impact;
+            s.from.extend(b.from.get(k).map(|f| (k.clone(), f.clone())));
         }
     }
     let mut both: Vec<(String, String)> = s.flags.iter().cloned().zip(s.reasons.iter().cloned()).collect();
@@ -837,6 +976,7 @@ pub fn without_impact(s: &Score, legacy: Option<&str>) -> Score {
         return out;
     }
     out.flags.remove(i);
+    out.from.remove("breaking");
     if i < out.reasons.len() {
         out.reasons.remove(i);
     }
@@ -857,6 +997,8 @@ pub fn unread(s: &Score) -> Option<Score> {
     }
     let (flags, reasons) = s.flags.iter().cloned().zip(s.reasons.iter().cloned()).filter(|(f, _)| !s.read.contains(f)).unzip();
     let mut out = Score { flags, reasons, read: vec![], sha: String::new(), from_impact: s.from_impact && !s.read.iter().any(|f| f == "breaking"), ..s.clone() };
+    // (Where a flag that goes came from goes with it: found again another way, it isn't its reviewer's to clear.)
+    out.from.retain(|f, _| out.flags.contains(f));
     out.needs_review = !out.reasons.is_empty();
     out.line = if out.needs_review { format!("Needs review: {}", reasons_line(&out.reasons)) } else { LOW_LINE.to_string() };
     Some(out)
@@ -961,7 +1103,14 @@ fn validation_of(x: &Value, n: u32, name: &str) -> Result<(Vec<Check>, Vec<EdgeC
                 bail!("{pr}, check {id}: no \"{k}\" ({says})");
             }
         }
-        checks.push(Check { id, what: s("what"), how: s("how"), evidence: s("evidence"), status: PLANNED.into(), ..Default::default() });
+        let mut c = Check { id, what: s("what"), how: s("how"), evidence: s("evidence"), status: PLANNED.into(), ..Default::default() };
+        // One only dev can show, once the PR is merged and deployed there.
+        if matches!(s("when").to_lowercase().replace('-', "_").as_str(), "after_merge" | "on_dev") {
+            let why = s("why");
+            crate::into_dev::claim(&c, &why).map_err(|e| anyhow::anyhow!("{pr}, check {}: \"when\": \"after_merge\" is for what only dev can show, with \"why\" (what only dev has): {e:#}", c.id))?;
+            (c.when, c.proof) = (AFTER.into(), why);
+        }
+        checks.push(c);
     }
     let list = x["edge_cases"].as_array().filter(|a| !a.is_empty()).ok_or_else(|| {
         anyhow::anyhow!("{pr} has no edge cases: \"edge_cases\": [{{\"case\": \"<the edge case>\", \"checks\": [\"<the checks that cover it>\"]}}]")
@@ -1174,119 +1323,214 @@ pub enum Path {
     Ready,
 }
 
-/// Whether the tower merges `pr` itself (`on`: `[prs] auto_merge_low_risk`):
-/// only a PR into dev, scored low risk on its own files (nothing that needs
-/// review: a migration, a breaking change, secrets, infrastructure, auth,
-/// deletes, money, new dependencies, security), nothing outside broken by
-/// it, its validation passed with evidence (a plan's PR: every planned
-/// check, one not reported yet waited for; a PR no plan predicted: the
-/// checks its session reported, at least one, every one passed), open and
-/// no draft, clean, whose CI checks pass and whose reviewer agreed without
-/// finding anything critical, and that the tower hasn't failed to merge at
-/// this commit. Into main or prod, a release, failing or missing checks:
-/// always the user's.
-pub fn auto_path(pr: &Pr, on: bool) -> Path {
-    let yours = |s: &str| Path::Yours(s.to_string());
-    if !on {
-        return Path::Off;
+/// How far the tower merges PRs into dev itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reach {
+    /// `[prs] auto_merge` is off.
+    Off,
+    /// It is on, and the user hasn't said so since it covers more than
+    /// low-risk PRs: their card on it is still to be answered (dismissed is
+    /// no answer). Until then only what was merged before is: low-risk PRs
+    /// where they had that on (`low_risk`), else none.
+    Asked { low_risk: bool },
+    On,
+}
+
+/// (Tests only: the switch alone doesn't say whether the user was asked.)
+#[cfg(test)]
+impl From<bool> for Reach {
+    fn from(on: bool) -> Reach {
+        if on { Reach::On } else { Reach::Off }
     }
+}
+
+impl Reach {
+    /// It merges some PRs now.
+    pub fn merges(self) -> bool {
+        !matches!(self, Reach::Off | Reach::Asked { low_risk: false })
+    }
+
+    /// The user's answer is still to come.
+    pub fn asked(self) -> bool {
+        matches!(self, Reach::Asked { .. })
+    }
+
+    /// As the windows read it from the state (`auto_merge`, `auto_merge_asked`).
+    pub fn of(merges: bool, asked: bool) -> Reach {
+        match (asked, merges) {
+            (true, low_risk) => Reach::Asked { low_risk },
+            (_, true) => Reach::On,
+            _ => Reach::Off,
+        }
+    }
+}
+
+/// Why a PR is the user's while that answer is missing.
+const UNANSWERED: &str = "you haven't said yet whether the tower may merge every reviewed PR into dev (its card, or Settings)";
+
+/// What auto-merge didn't cover before December 2026, of a PR it would merge
+/// now: none of it goes in before the user has answered (`Reach::Asked`).
+fn wider(pr: &Pr) -> bool {
+    pr.score.as_ref().is_none_or(|s| s.needs_review)
+        || pr.review.as_ref().is_none_or(|r| r.rounds > 0 || r.critical > 0)
+        || match &pr.validation {
+            Some(v) if !v.checks.is_empty() => v.checks.iter().any(|c| c.on_dev() && !c.passed()),
+            // Merged on its review and its CI once its session was asked and said nothing.
+            _ => pr.asked_validation && pr.validation_wait_ms == 0,
+        }
+}
+
+/// Whether the tower merges `pr` itself (`reach`, from `[prs] auto_merge`):
+/// `path_on`; while the user hasn't answered what it covers now, only what
+/// it merged before that (`wider`).
+pub fn auto_path(pr: &Pr, reach: impl Into<Reach>) -> Path {
+    match (reach.into(), path_on(pr)) {
+        (Reach::Off, _) => Path::Off,
+        (Reach::On, p) | (_, p @ Path::Yours(_)) => p,
+        (Reach::Asked { low_risk }, p) => if low_risk && !wider(pr) { p } else { Path::Yours(UNANSWERED.into()) },
+    }
+}
+
+/// Whether the tower merges `pr` itself with auto-merge on: every
+/// PR into dev whose reviewer agreed at its head and whose CI checks pass,
+/// but what stays the user's (`crate::into_dev`): a flag its reviewer
+/// confirmed or its plan declares (a migration, secrets, money, deleted
+/// data, infrastructure or a deploy, auth or security, a break for someone
+/// else's code), one its reviewer didn't rule on, a hold they set, a check
+/// that failed or could have run and didn't, conflicts, a draft, and a merge
+/// GitHub refused at this commit. Into main or prod: always the user's.
+///
+/// What makes it the user's is said before what it still waits for: a PR
+/// waited for is out of their queue, and one that ends up theirs anyway
+/// must not hide there.
+fn path_on(pr: &Pr) -> Path {
+    let (mut yours, mut waits): (Option<String>, Option<String>) = (None, None);
+    let mut mine = |s: String| {
+        yours.get_or_insert(s);
+    };
+    let mut wait = |s: String| {
+        waits.get_or_insert(s);
+    };
     if !pr.open() {
-        return yours("it isn't open");
+        mine("it isn't open".into());
     }
     if let Some(a) = pr.auto.as_ref().filter(|a| a.state == "failed" && a.sha == pr.head_sha) {
-        return Path::Yours(format!("the tower couldn't merge it: {}", a.why));
+        mine(format!("the tower couldn't merge it: {}", a.why));
     }
-    let Some(s) = &pr.score else { return yours("it has no review score") };
-    if s.needs_review {
-        return Path::Yours(s.line.clone());
-    }
-    // Who depends on what it changes: checked at its head, and nothing breaks.
-    match &pr.impact {
-        None => return yours("who depends on what it changes wasn't checked"),
-        Some(i) if i.breaks() => return Path::Yours(i.line()),
-        Some(i) if i.unread => return yours("GitHub can't say what merging it changes now"),
-        Some(i) if i.sha != pr.head_sha => return Path::Waits("its dependents checked at its head commit".into()),
-        Some(_) => {}
+    if let Some(h) = &pr.held {
+        mine(if h.by == crate::into_dev::BY_DEPLOYS { format!("it waits with the dev deploys: {}", h.words.trim()) } else if h.words.trim().is_empty() { "you put it on hold".into() } else { format!("you put it on hold: \u{201c}{}\u{201d}", h.words.trim()) });
     }
     if !is_dev(&pr.base) {
-        return Path::Yours(if crate::prs::is_prod(&pr.base) {
+        mine(if crate::prs::is_prod(&pr.base) {
             format!("it merges into {}: that ships to production", pr.base)
         } else {
             format!("it merges into {}, not dev", if pr.base.is_empty() { "?" } else { &pr.base })
         });
     }
-    // Its validation, all passed with its evidence: else never low risk enough.
-    let unplanned = s.planned.is_none();
+    // What it does that stays the user's, read at its head.
+    let agreed = pr.review.as_ref().is_some_and(|r| r.status == "agreed" && !r.sha.is_empty() && !r.outdated(&pr.head_sha));
+    match (&pr.score, &pr.impact) {
+        (None, _) => mine("it has no review score".into()),
+        (_, None) => mine("who depends on what it changes wasn't checked".into()),
+        (Some(s), Some(i)) => {
+            for (_, stand) in crate::into_dev::stands(pr) {
+                match stand {
+                    crate::into_dev::Stand::Users(r) => mine(format!("Needs review: {r}")),
+                    crate::into_dev::Stand::Unruled(r) if agreed => mine(format!("Needs review: {r}; its reviewer didn't say whether it really does that")),
+                    crate::into_dev::Stand::Unruled(_) | crate::into_dev::Stand::Free(_) => {}
+                }
+            }
+            if i.breaks() && !s.flags.iter().any(|k| k == "breaking") {
+                mine(format!("Breaking change: {}", i.breaking().join("; ")));
+            }
+            if i.sha != pr.head_sha {
+                wait("its dependents checked at its head commit".into());
+            }
+            // The score was read at this commit (a push since may have brought anything).
+            if s.sha != pr.head_sha {
+                wait("its files read at its head commit".into());
+            }
+        }
+    }
+    // Its reviewer: agreed at its head, after however many rounds.
+    match &pr.review {
+        None => mine("no reviewer looked at it".into()),
+        // Agreed on an older commit: what was pushed since waits for its review.
+        Some(r) if r.outdated(&pr.head_sha) => wait("its reviewer, for the commits pushed since it agreed".into()),
+        // An agreement kept without its commit (by an older tower) may be older than the last push.
+        Some(r) if r.status == "agreed" && r.sha.is_empty() => mine("its review doesn't say which commit it agreed on".into()),
+        // Agreed on for another branch (its base was changed since), or for one not known: not this merge.
+        Some(r) if r.status == "agreed" && r.base != pr.base => mine(match r.base.as_str() {
+            "" => format!("whether it was reviewed for {} isn't known", pr.base),
+            was => format!("it was reviewed for merging into {was}, and merges into {} now", pr.base),
+        }),
+        Some(r) => match r.status.as_str() {
+            "agreed" => {}
+            "reviewing" => wait("its reviewer".into()),
+            "changes" => wait("its session, to fix what its reviewer found".into()),
+            "ended" => mine(match r.why.as_str() {
+                "" => "its review ended without agreement".into(),
+                why => format!("its review ended without agreement: {why}"),
+            }),
+            _ => mine("its reviewer and its session don't agree".into()),
+        },
+    }
+    // How its session validated it.
+    let unplanned = pr.score.as_ref().is_some_and(|s| s.planned.is_none());
     match &pr.validation {
-        // No plan: its session's own checks, reported with evidence (`tower validate`).
-        // (Waited for while its session is on it; once its turn on it ended without one, the user's,
-        // until its session reports them: a waiting PR is hidden from the queue, and this may never come.)
-        // Once it was asked, its answer is waited for too, a few minutes at most (`Prs::validation_waited`).
+        // No plan, nothing reported: its session is asked once, and its answer waited for a while
+        // (`Prs::validation_waited`). None came: its reviewer and its CI are what it is merged on.
         v if unplanned && v.as_ref().is_none_or(|v| v.checks.is_empty()) => {
-            // Only where the answer decides it: one that is the user's anyway (no reviewer, failing checks) doesn't wait for it.
-            let asked = !pr.asked_validation || pr.validation_wait_ms > 0;
-            let passed = || Validation { checks: vec![Check { status: "passed".into(), ..Default::default() }], ..Default::default() };
-            let decides = || !matches!(auto_path(&Pr { validation: Some(passed()), ..pr.clone() }, on), Path::Yours(_));
-            return if !pr.waiting || (asked && decides()) {
-                Path::Waits("its session to report how it validated it (tower validate)".into())
-            } else {
-                yours("its session hasn't reported how it validated it (tower validate)")
-            };
+            if !pr.waiting || !pr.asked_validation || pr.validation_wait_ms > 0 {
+                wait("its session to report how it validated it (tower validate)".into());
+            }
         }
-        Some(v) if unplanned && v.any_bad() => return Path::Yours(format!("its checks didn't all pass: {}", v.missing_line())),
-        None => return yours("its plan lists no checks for it"),
-        Some(v) if v.checks.is_empty() => return yours("its plan lists no checks for it"),
-        Some(v) if v.any_bad() => return Path::Yours(format!("planned checks missing: {}", v.missing_line())),
-        Some(v) if !v.all_passed() => {
-            return Path::Waits(format!("its planned checks ({})", v.missing().iter().map(|c| c.id.as_str()).collect::<Vec<_>>().join(", ")));
-        }
+        None => mine("its plan lists no checks for it".into()),
+        Some(v) if v.checks.is_empty() => mine("its plan lists no checks for it".into()),
+        Some(v) if v.any_bad() => mine(format!("{}: {}", if unplanned { "its checks didn't all pass" } else { "planned checks missing" }, v.missing_line())),
+        Some(v) if !v.missing().is_empty() => wait(format!("its planned checks ({})", v.missing().iter().map(|c| c.id.as_str()).collect::<Vec<_>>().join(", "))),
         Some(_) => {}
     }
     if pr.draft {
-        return yours("it's a draft");
+        mine("it's a draft".into());
     }
     if pr.mergeable == "conflicting" {
-        return yours("it has conflicts");
+        mine("it has conflicts".into());
+    }
+    // One it had at this commit and hasn't now: what is left says nothing of it.
+    let gone = pr.had.as_ref().filter(|h| h.sha == pr.head_sha && !h.gone.is_empty());
+    if let Some(h) = gone {
+        let names = h.gone.join(", ");
+        match h.late {
+            true => mine(format!("a check it had is gone and didn't come back ({names})")),
+            false => wait(format!("a check it had to come back ({names})")),
+        }
     }
     match pr.checks.state.as_str() {
-        "failing" => return yours("its checks fail"),
-        "none" => return yours("no checks ran on it"),
-        "pending" => return Path::Waits("its checks".into()),
+        "failing" => mine("its checks fail".into()),
+        "none" if gone.is_some() => {}
+        "none" if pr.checks.skipped > 0 => mine(format!("no check ran on it ({})", crate::prs::skipped_words(pr.checks.skipped))),
+        "none" => mine("no checks ran on it".into()),
+        "pending" => wait("its checks".into()),
         _ => {}
     }
-    match &pr.review {
-        None => return yours("no reviewer looked at it"),
-        // Agreed on an older commit: what was pushed since waits for its review.
-        Some(r) if r.outdated(&pr.head_sha) => return Path::Waits("its reviewer, for the commits pushed since it agreed".into()),
-        // Agreed on for another branch (its base was changed since), or for one not known: not this merge.
-        Some(r) if r.status == "agreed" && r.base != pr.base => {
-            return Path::Yours(match r.base.as_str() {
-                "" => format!("whether it was reviewed for {} isn't known", pr.base),
-                was => format!("it was reviewed for merging into {was}, and merges into {} now", pr.base),
-            });
-        }
-        Some(r) if r.status == "agreed" && r.rounds == 0 && r.critical == 0 => {}
-        Some(r) if r.status == "reviewing" && r.rounds == 0 => return Path::Waits("its reviewer".into()),
-        Some(r) if r.status == "agreed" => return Path::Yours(format!("its reviewer found critical issues first ({} round{})", r.rounds, if r.rounds == 1 { "" } else { "s" })),
-        Some(r) if r.status == "ended" => return yours("its review ended without agreement"),
-        Some(_) => return yours("its reviewer found critical issues"),
-    }
     if pr.mergeable != "mergeable" {
-        return Path::Waits("GitHub to say it merges cleanly".into());
+        wait("GitHub to say it merges cleanly".into());
     }
     if let Some(b) = crate::prs::gate(pr).blocked {
-        return Path::Yours(b);
+        mine(b);
     }
-    // The score was read at this commit (a push since may have brought anything).
-    if s.sha != pr.head_sha {
-        return Path::Waits("its files read at its head commit".into());
+    match (yours, waits) {
+        (Some(y), _) => Path::Yours(y),
+        (None, Some(w)) => Path::Waits(w),
+        (None, None) => Path::Ready,
     }
-    Path::Ready
 }
 
 /// What the user decides about: the PRs as they are, but those the tower
 /// is on its way to merging itself (`Waits`, `Ready`) wait for nobody.
-pub fn for_the_user(prs: &[Pr], on: bool) -> Vec<Pr> {
+pub fn for_the_user(prs: &[Pr], reach: impl Into<Reach>) -> Vec<Pr> {
+    let on = reach.into();
     prs.iter()
         .map(|p| match auto_path(p, on) {
             Path::Waits(_) | Path::Ready if p.waiting => Pr { waiting: false, ..p.clone() },
@@ -1318,7 +1562,7 @@ pub fn short(line: &str) -> String {
 
 /// What a PR's card says of the tower's auto-merge, when there is
 /// anything to say: it was merged by the tower, it will be, or why not.
-pub fn auto_line(pr: &Pr, on: bool) -> Option<String> {
+pub fn auto_line(pr: &Pr, on: impl Into<Reach>) -> Option<String> {
     if let Some(a) = pr.auto.as_ref().filter(|a| a.state == "merged") {
         return Some(format!("The tower merged it: {}", a.why));
     }
@@ -1326,8 +1570,9 @@ pub fn auto_line(pr: &Pr, on: bool) -> Option<String> {
         Path::Off => pr.score.as_ref().filter(|s| !s.needs_review && is_dev(&pr.base)).map(|_| "Auto-merge is off: yours to merge.".to_string()),
         Path::Waits(w) => Some(format!("The tower merges it itself after {w}.")),
         Path::Ready => Some("The tower is merging it.".into()),
-        Path::Yours(_) if pr.score.as_ref().is_some_and(|s| s.needs_review) => None,
-        Path::Yours(why) => Some(format!("Yours to merge: {why}.")),
+        // Its score's line says it already.
+        Path::Yours(why) if pr.score.as_ref().is_some_and(|s| s.needs_review && s.line == why) => None,
+        Path::Yours(why) => Some(format!("Yours to merge: {}.", why.trim_end_matches('.'))),
     }
 }
 
@@ -1338,6 +1583,35 @@ pub(crate) mod tests {
 
     fn ev(title: &str, changes: &str, files: &[&str]) -> Evidence {
         Evidence { title: title.into(), changes: changes.into(), files: files.iter().map(|f| f.to_string()).collect(), ..Default::default() }
+    }
+
+    /// A plan leaves a check for dev only with what dev alone has; its reviewer reads that reason.
+    /// The PR it was stacked on went in, and with it the file that gave a flag:
+    /// what gave it then says nothing of the same flag found another way.
+    #[test]
+    fn a_flag_that_goes_takes_where_it_came_from_along() {
+        let mut old = combine(None, &real_score("Cart", &["src/auth/session.ts".into(), "infra/main.tf".into()]), "h1");
+        old.planned = Some("p1#1".into());
+        assert_eq!(old.from.get("auth").map(String::as_str), Some(crate::into_dev::PATH), "{old:?}");
+        let left = unread(&old).unwrap();
+        assert!(left.flags.is_empty() && left.from.is_empty() && !left.needs_review, "{left:?}");
+        // One its plan gave stays, with where it came from.
+        old.read.retain(|f| f != "auth");
+        let left = unread(&old).unwrap();
+        assert_eq!((left.flags, left.from.into_keys().collect::<Vec<_>>()), (vec!["auth".to_string()], vec!["auth".to_string()]));
+    }
+
+    #[test]
+    fn a_plan_says_why_a_check_waits_for_dev() {
+        let of = |how: &str, why: Value| {
+            let check = serde_json::json!({ "what": "the totals match", "how": how, "evidence": "a screenshot", "when": "after_merge", "why": why });
+            validation_of(&serde_json::json!({ "checks": [check], "edge_cases": [{ "case": "an empty cart", "checks": ["c1"] }] }), 1, "Totals")
+        };
+        let (checks, _) = of("open /cart on dev", "only dev has the orders".into()).unwrap();
+        assert_eq!((checks[0].when.as_str(), checks[0].proof.as_str(), checks[0].status.as_str()), (AFTER, "only dev has the orders", PLANNED));
+        let e = of("open /cart on dev", Value::Null).unwrap_err().to_string();
+        assert!(e.contains("check c1") && e.contains("\"why\"") && e.contains("say what only dev has"), "{e}");
+        assert!(of("npm test on the deployed dev", "only dev has the orders".into()).is_err());
     }
 
     #[test]
@@ -1639,7 +1913,7 @@ pub(crate) mod tests {
             mergeable: "mergeable".into(),
             waiting: true,
             checks: crate::prs::Checks { state: "passing".into(), passed: 1, total: 1, ..Default::default() },
-            review: Some(crate::reviews::Brief { status: "agreed".into(), base: "dev".into(), ..Default::default() }),
+            review: Some(crate::reviews::Brief { status: "agreed".into(), base: "dev".into(), sha: "abc".into(), ..Default::default() }),
             score: Some(Score { line: LOW_LINE.into(), planned: Some("p1#2".into()), sha: "abc".into(), ..Default::default() }),
             validation: Some(Validation {
                 checks: vec![Check { id: "c1".into(), what: "It works".into(), how: "npm test".into(), evidence: "test output".into(), status: PASSED.into(), ..Default::default() }],
@@ -1650,11 +1924,10 @@ pub(crate) mod tests {
         }
     }
 
-    /// "Bro just make a PR and merge the low risks": a PR into dev that no
-    /// plan predicted merges by itself (auto-merge on) once it is low risk on
-    /// its own files, nothing outside breaks, its CI passes, its reviewer
-    /// found nothing and its session reported how it validated it, with
-    /// evidence. A migration, one into main and one with red CI don't.
+    /// A PR into dev that no plan predicted merges by itself (auto-merge on)
+    /// once its CI passes, its reviewer agreed, nothing of it is the user's,
+    /// and its session reported how it validated it, or was asked and didn't
+    /// answer in time. A migration, one into main and one with red CI don't.
     #[test]
     fn an_unplanned_low_risk_pr_into_dev_with_green_ci_and_a_clean_review_merges_by_itself() {
         // Scored on its own files only (no prediction), as the tower scores a PR it finds.
@@ -1670,13 +1943,13 @@ pub(crate) mod tests {
         let files = ["src/shared/utils/date/date-text.ts", "src/shared/utils/date/date-text.test.ts"];
         let mut pr = unplanned("dev", &files);
         assert!(!pr.score.as_ref().unwrap().needs_review, "{:?}", pr.score);
-        // While its session is on it, or was just asked, the tower waits for its validation; no answer: the user's.
+        // While its session is on it, or was just asked, the tower waits for its validation; no answer: its review and its CI decide.
         assert!(matches!(auto_path(&pr, true), Path::Waits(_)), "about to be asked");
         pr.asked_validation = true;
         assert!(matches!(auto_path(&Pr { validation_wait_ms: 1, ..pr.clone() }, true), Path::Waits(_)), "asked: its answer is waited for");
         assert!(matches!(auto_path(&Pr { asked_validation: false, draft: true, ..pr.clone() }, true), Path::Yours(_)), "a draft isn't asked about");
         assert_eq!(auto_path(&Pr { waiting: false, ..pr.clone() }, true), Path::Waits("its session to report how it validated it (tower validate)".into()));
-        assert_eq!(auto_path(&pr, true), Path::Yours("its session hasn't reported how it validated it (tower validate)".into()));
+        assert_eq!(auto_path(&pr, true), Path::Ready);
         // Its session reports its own checks with evidence (`tower validate <pr> "<what>" passed --evidence …`): it merges by itself.
         let v = pr.validation.get_or_insert_with(Default::default);
         v.report_own("the date formatter test", "passed", "12 passed", "t1s1", 1).unwrap();
@@ -1700,15 +1973,17 @@ pub(crate) mod tests {
         // Red CI, or none at all: the user's.
         assert_eq!(with_checks(Pr { checks: crate::prs::Checks { state: "failing".into(), ..Default::default() }, ..unplanned("dev", &files) }), Path::Yours("its checks fail".into()));
         assert_eq!(with_checks(Pr { checks: crate::prs::Checks { state: "none".into(), ..Default::default() }, ..unplanned("dev", &files) }), Path::Yours("no checks ran on it".into()));
-        // No reviewer, or one that found something; a breaking change: the user's.
+        // No reviewer, or one that didn't agree: the user's. One that agreed after a round of fixes: merged.
         assert_eq!(with_checks(Pr { review: None, ..unplanned("dev", &files) }), Path::Yours("no reviewer looked at it".into()));
-        assert!(matches!(with_checks(Pr { review: Some(crate::reviews::Brief { status: "agreed".into(), base: "dev".into(), rounds: 1, critical: 1, ..Default::default() }), ..unplanned("dev", &files) }), Path::Yours(_)));
-        // New dependencies, auth, secrets: needs review.
-        assert!(matches!(with_checks(unplanned("dev", &["package.json"])), Path::Yours(w) if w.starts_with("Needs review")));
+        assert!(matches!(with_checks(Pr { review: Some(crate::reviews::Brief { status: "stuck".into(), rounds: 3, critical: 1, ..Default::default() }), ..unplanned("dev", &files) }), Path::Yours(_)));
+        assert_eq!(with_checks(Pr { review: Some(crate::reviews::Brief { status: "agreed".into(), base: "dev".into(), sha: "abc".into(), rounds: 1, critical: 1, ..Default::default() }), ..unplanned("dev", &files) }), Path::Ready);
+        // Auth, by a file's name: its reviewer didn't rule on it. New dependencies hold nothing.
+        assert!(matches!(with_checks(unplanned("dev", &["src/auth/login.ts"])), Path::Yours(w) if w.starts_with("Needs review")));
+        assert_eq!(with_checks(unplanned("dev", &["package.json"])), Path::Ready);
     }
 
     #[test]
-    fn only_a_planned_low_risk_pr_into_dev_that_passed_everything_merges_by_itself() {
+    fn a_planned_pr_into_dev_that_passed_everything_merges_by_itself_and_what_holds_one_is_said() {
         let pr = low_pr("dev");
         assert_eq!(auto_path(&pr, true), Path::Ready);
         assert_eq!(auto_path(&pr, false), Path::Off, "the setting is off: the user's");
@@ -1720,17 +1995,16 @@ pub(crate) mod tests {
         assert_eq!(auto_path(&low_pr("main"), true), Path::Yours("it merges into main: that ships to production".into()));
         assert_eq!(auto_path(&low_pr("feature/x"), true), Path::Yours("it merges into feature/x, not dev".into()));
         assert!(matches!(with(&|p| p.score = Some(score(&ev("x", "", &["db/migrations/1.sql"])))), Path::Yours(w) if w.starts_with("Needs review: a database migration")));
-        // No plan, and its session, asked, reported nothing of how it validated it: the user's.
+        // No plan, and its session, asked, reported nothing of how it validated it: its review and its CI decide.
         let unreported = |p: &mut Pr| {
             (p.score.as_mut().unwrap().planned, p.validation) = (None, None);
             (p.asked_validation, p.validation_wait_ms) = (true, 1);
         };
-        let yours = Path::Yours("its session hasn't reported how it validated it (tower validate)".into());
-        assert_eq!(with(&|p| { unreported(p); p.validation_wait_ms = 0; }), yours);
+        assert_eq!(with(&|p| { unreported(p); p.validation_wait_ms = 0; }), Path::Ready);
         // Its answer is waited for only where it decides: not without a reviewer, or on failing checks.
         assert!(matches!(with(&unreported), Path::Waits(_)));
-        assert_eq!(with(&|p| { unreported(p); p.review = None; }), yours);
-        assert_eq!(with(&|p| { unreported(p); p.checks.state = "failing".into(); }), yours);
+        assert_eq!(with(&|p| { unreported(p); p.review = None; }), Path::Yours("no reviewer looked at it".into()));
+        assert_eq!(with(&|p| { unreported(p); p.checks.state = "failing".into(); }), Path::Yours("its checks fail".into()));
         assert_eq!(with(&|p| p.score = None), Path::Yours("it has no review score".into()));
         // Who depends on what it changes: checked at its head, and nothing breaks.
         assert_eq!(with(&|p| p.impact = None), Path::Yours("who depends on what it changes wasn't checked".into()));
@@ -1746,9 +2020,9 @@ pub(crate) mod tests {
         assert_eq!(with(&|p| p.checks.state = "none".into()), Path::Yours("no checks ran on it".into()));
         assert_eq!(with(&|p| p.review = None), Path::Yours("no reviewer looked at it".into()));
         assert_eq!(with(&|p| p.review.as_mut().unwrap().status = "reviewing".into()), Path::Waits("its reviewer".into()));
-        // The reviewer found something, even once: the user's.
-        assert!(matches!(with(&|p| { let r = p.review.as_mut().unwrap(); r.rounds = 1; }), Path::Yours(w) if w.contains("critical issues first")));
-        assert!(matches!(with(&|p| { let r = p.review.as_mut().unwrap(); (r.status, r.rounds, r.critical) = ("changes".into(), 1, 2); }), Path::Yours(_)));
+        // The reviewer found something: its session's to fix; agreed on after that, it merges.
+        assert!(matches!(with(&|p| { let r = p.review.as_mut().unwrap(); (r.status, r.rounds, r.critical) = ("changes".into(), 1, 2); }), Path::Waits(_)));
+        assert_eq!(with(&|p| p.review.as_mut().unwrap().rounds = 1), Path::Ready);
         assert_eq!(with(&|p| p.draft = true), Path::Yours("it's a draft".into()));
         assert_eq!(with(&|p| p.mergeable = "conflicting".into()), Path::Yours("it has conflicts".into()));
         assert_eq!(with(&|p| p.mergeable = "unknown".into()), Path::Waits("GitHub to say it merges cleanly".into()));
@@ -1774,7 +2048,14 @@ pub(crate) mod tests {
         assert_eq!(auto_line(&list[2], true).as_deref(), Some("The tower merges it itself after its checks."));
         assert_eq!(auto_line(&low_pr("main"), true).as_deref(), Some("Yours to merge: it merges into main: that ships to production."));
         let migration = Pr { score: Some(score(&ev("x", "", &["db/migrations/1.sql"]))), ..low_pr("dev") };
-        assert_eq!(auto_line(&migration, true), None, "its score says it");
+        // Its file says it: nobody rules on it, and its score's line says it already.
+        assert_eq!(auto_line(&migration, true), None);
+        let auth = Pr { score: Some(score(&ev("x", "", &["src/auth/roles.ts"]))), ..low_pr("dev") };
+        assert!(auto_line(&auth, true).is_some_and(|l| l.starts_with("Yours to merge: Needs review: auth") && l.contains("didn't say")));
+        // So does one its plan declares.
+        let mut planned = migration.clone();
+        planned.score.as_mut().unwrap().from.insert("migration".into(), crate::into_dev::PLAN.into());
+        assert_eq!(auto_line(&planned, true), None, "its score says it");
     }
 
     /// A check of the session's own is named by its words: the line that says it is missing says them once.

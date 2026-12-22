@@ -224,13 +224,13 @@ pub fn name_network(name: &str) -> Result<String> {
     let name = network::clean_name(name);
     config::Config::write_default_if_missing()?;
     let path = config::config_file();
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let text = config::read_text(&path)?;
     let new = with_network_name(&text, &range, Some(name.as_str()).filter(|n| !n.is_empty()));
     // Never written broken: what is written must read back.
     if let Err(e) = config::Config::from_text(&new) {
         bail!("config.toml wouldn't read after naming the network: {e:#}");
     }
-    std::fs::write(&path, new)?;
+    config::write_text(&path, &new)?;
     let _ = daemon("renamed", "");
     Ok(range)
 }
@@ -506,7 +506,11 @@ fn daemon(action: &str, arg: &str) -> Result<Value> {
 }
 
 pub fn ago(ms: u64) -> String {
-    let s = crate::history::now_ms().saturating_sub(ms) / 1000;
+    ago_from(ms, crate::history::now_ms())
+}
+
+pub fn ago_from(ms: u64, now: u64) -> String {
+    let s = now.saturating_sub(ms) / 1000;
     match s {
         0..60 => "just now".into(),
         60..3600 => format!("{} min ago", s / 60),
@@ -519,8 +523,8 @@ pub fn ago(ms: u64) -> String {
 pub fn set_question_policy(policy: &str) -> Result<()> {
     config::Config::write_default_if_missing()?;
     let path = config::config_file();
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
-    crate::save::whole(&path, with_top_level(&text, "question_policy", &format!("\"{policy}\"")))?;
+    let text = config::read_text(&path)?;
+    config::write_text(&path, &with_top_level(&text, "question_policy", &format!("\"{policy}\"")))?;
     Ok(())
 }
 
@@ -528,8 +532,8 @@ pub fn set_question_policy(policy: &str) -> Result<()> {
 pub fn set_voice_on_mac(on: bool) -> Result<()> {
     config::Config::write_default_if_missing()?;
     let path = config::config_file();
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
-    crate::save::whole(&path, with_top_level(&text, "voice_on_mac", if on { "true" } else { "false" }))?;
+    let text = config::read_text(&path)?;
+    config::write_text(&path, &with_top_level(&text, "voice_on_mac", if on { "true" } else { "false" }))?;
     Ok(())
 }
 
@@ -564,8 +568,8 @@ pub fn with_top_level(text: &str, key: &str, value: &str) -> String {
 fn set_enabled(on: bool) -> Result<()> {
     config::Config::write_default_if_missing()?;
     let path = config::config_file();
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
-    crate::save::whole(&path, with_enabled(&text, on))?;
+    let text = config::read_text(&path)?;
+    config::write_text(&path, &with_enabled(&text, on))?;
     Ok(())
 }
 

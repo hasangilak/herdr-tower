@@ -244,6 +244,10 @@ pub fn run(json_text: &str, dry_run: bool, force: bool) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&v)?);
         return Ok(());
     }
+    may_go(order.iter().map(|&i| {
+        let t = &plan.tasks[i];
+        (if let Route::Queue { session } = &routes[&t.id] { session.as_str() } else { "" }, t)
+    }))?;
     // New sessions here wait while the disk is tight: said before anything of the plan goes out.
     if order.iter().any(|&i| plan.tasks[i].on.is_none() && matches!(routes[&plan.tasks[i].id], Route::Start { .. })) {
         crate::disk::hold_start(force).context("nothing of this plan was handed out")?;
@@ -272,7 +276,9 @@ pub fn run(json_text: &str, dry_run: bool, force: bool) -> Result<()> {
         };
         let (line, id, task) = match &routes[&t.id] {
             Route::Queue { session } => {
+                let step = tag.clone();
                 let (mut line, id, task) = queue(session, &t.instruction, &after, tag)?;
+                handed(session, &t.instruction, id, step);
                 // Its account lacks an MCP server the task needs: said (nothing more).
                 let l = live.iter().find(|l| l.address == *session || l.name == *session);
                 if needs_any && let Some(note) = mcp_note(t, l.and_then(|l| l.account.as_deref()), l.map(|l| l.cwd.as_str()).unwrap_or(""), &map, &accounts) {
@@ -285,7 +291,12 @@ pub fn run(json_text: &str, dry_run: bool, force: bool) -> Result<()> {
             }
             Route::Start { name, cwd, worktree, why } => {
                 let cwd = if *worktree { make_worktree(cwd, name)? } else { cwd.clone() };
+                let step = Some(tag.clone()).filter(|_| !after.is_empty());
                 let (mut line, id, task) = start(t, name, &cwd, *worktree, &after, tag, force)?;
+                // (One started now says so itself.)
+                if let Some(step) = step {
+                    handed("", &t.instruction, id, step);
+                }
                 if let Some(why) = why {
                     line.push_str(&format!(" (not queued for {why})"));
                 }
@@ -463,6 +474,23 @@ pub fn route_with(plan: &Plan, order: &[usize], live: &[Live], fit: Fit) -> Resu
         }
     }
     Ok(out)
+}
+
+/// Whether each of these may go out (`Driver::judge`): asked before any does.
+fn may_go<'a>(steps: impl Iterator<Item = (&'a str, &'a Task)>) -> Result<()> {
+    for (session, t) in steps {
+        let tag = crate::agenda::Tag { space: t.space.clone(), ..Default::default() };
+        let r = protocol::send(&Request::Queue { action: "may".into(), session: session.into(), text: t.instruction.clone(), id: None, after: vec![], start: vec![], tag: Some(tag), from: crate::peers::caller() })?;
+        if !r.ok {
+            bail!("nothing sent: \"{}\": {}", crate::briefs::clip(&t.instruction, 80), r.error.unwrap_or_default());
+        }
+    }
+    Ok(())
+}
+
+/// A tower's step went out as queue item `id` (`crate::drive`).
+fn handed(session: &str, text: &str, id: u64, tag: crate::agenda::Tag) {
+    let _ = protocol::send(&Request::Queue { action: "step".into(), session: session.into(), text: text.into(), id: Some(id), after: vec![], start: vec![], tag: Some(tag), from: crate::peers::caller() });
 }
 
 fn queue(session: &str, text: &str, after: &[u64], tag: crate::agenda::Tag) -> Result<(String, u64, Value)> {

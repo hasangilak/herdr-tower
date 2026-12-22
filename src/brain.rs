@@ -127,7 +127,12 @@ pub fn launch_space(space: &str, mission: &serde_json::Value, cfg: &Config) -> R
     let (dir, _) = crate::brains::write_space_files(space, mission)?;
     let dir = dir.display().to_string();
     let tower = config::tower_bin().display().to_string();
-    let argv = on_available_account(crate::brains::argv(&cfg.brain, &name, &dir, &tower, cfg)?);
+    let mut argv = on_available_account(crate::brains::argv(&cfg.brain, &name, &dir, &tower, cfg)?);
+    // A tower run beside the real one: what its brain runs reaches that one, not the real one.
+    let env = crate::plans::tower_env();
+    if !env.is_empty() {
+        argv = std::iter::once("env".to_string()).chain(env.iter().map(|(k, v)| format!("{k}={v}"))).chain(argv).collect();
+    }
     run(&name, &dir, &argv, &[format!("{}={space}", crate::brains::LABEL_SPACE)])
 }
 
@@ -376,6 +381,8 @@ pub struct Turn {
     /// anything else (a note of the tower's, a finding, a plan's): Some(false);
     /// not known (nothing given to it since the tower started): None.
     pub user: Option<bool>,
+    /// A `[drive]` note: what it hands out is a step of its space's drive.
+    pub drive: bool,
     /// The user's words came in while it was on this turn, and it took them
     /// between two steps (a turn of its own only when it had ended).
     pub took: bool,
@@ -384,7 +391,7 @@ pub struct Turn {
 impl Turn {
     /// The turn a prompt begins.
     pub fn of_prompt(prompt: &str) -> Turn {
-        Turn { watch: is_news_prompt(prompt), note: is_note_prompt(prompt), question: is_question_prompt(prompt), user: Some(from_the_user(prompt)), took: false }
+        Turn { watch: is_news_prompt(prompt), note: is_note_prompt(prompt), question: is_question_prompt(prompt), user: Some(from_the_user(prompt)), drive: is_drive_prompt(prompt), took: false }
     }
 }
 
@@ -444,18 +451,27 @@ pub fn is_note_prompt(text: &str) -> bool {
     !from_the_user(text) && NOTE_TAGS.iter().any(|tag| text.contains(tag))
 }
 
+/// A drive's note (`crate::drive`).
+fn is_drive_prompt(text: &str) -> bool {
+    !from_the_user(text) && text.contains(crate::drive::TAG)
+}
+
 /// What a note starts with (`[space]`: a space is ready to close and wants
-/// its closing report, see `missions`; `[card]`: the user asks something on
-/// a card, see `asked_back`).
-const NOTE_TAGS: [&str; 7] = ["[watch]", "[queue]", "[agenda]", "[session]", "[space]", "[card]", DISK_TAG];
+/// its closing report, see `missions`; `[drive]`: one that stopped short of
+/// its goal, see `drive`; `[card]`: the user asks something on a card, see
+/// `asked_back`).
+const NOTE_TAGS: [&str; 8] = ["[watch]", "[queue]", "[agenda]", "[session]", "[space]", "[card]", crate::drive::TAG, DISK_TAG];
 
 /// The Mac's disk gets full: whose folders are big (`crate::disk`). About no
 /// one session, though it names some.
 pub const DISK_TAG: &str = "[disk]";
 
 /// The session a note is about: the first address in it (`t5`, `vps/t2`).
-/// None for a note about no one session.
+/// None for a note about no one session (`[drive]`: about its whole space).
 pub fn note_session(prompt: &str) -> Option<String> {
+    if prompt.contains(crate::drive::TAG) {
+        return None;
+    }
     let (start, tag) = NOTE_TAGS.iter().filter_map(|tag| prompt.find(tag).map(|i| (i + tag.len(), *tag))).min()?;
     if tag == DISK_TAG {
         return None;
@@ -552,7 +568,7 @@ pub fn note_to(to: &Target, text: &str, record: bool) -> Result<()> {
     }
     // A busy brain takes it after its turn; the transcript says when.
     if status.as_deref() != Some("working") {
-        set_turn(&to.name, Turn { watch: is_news_prompt(text), note: is_note_prompt(text), question: text.starts_with("[question") || text.starts_with("[behaviors]"), user: Some(from_the_user(text)), took: false });
+        set_turn(&to.name, Turn { watch: is_news_prompt(text), note: is_note_prompt(text), question: text.starts_with("[question") || text.starts_with("[behaviors]"), user: Some(from_the_user(text)), drive: is_drive_prompt(text), took: false });
     }
     Ok(())
 }
@@ -799,12 +815,12 @@ mod tests {
         assert_eq!(turn_of(own), Turn::default(), "nothing known: an answer to the user");
         set_turn(own, Turn::of_prompt("[watch] t5 (app) is now done. You had asked it: x."));
         set_turn(main, Turn::of_prompt("[voice] what's left? [radar] t5 app: done"));
-        assert_eq!(turn_of(own), Turn { watch: true, note: true, question: false, user: Some(false), took: false });
+        assert_eq!(turn_of(own), Turn { watch: true, note: true, question: false, user: Some(false), drive: false, took: false });
         assert_eq!(turn_of(main), Turn { user: Some(true), ..Turn::default() }, "the other brain's note doesn't make this one's turn a note: the user's words");
         set_turn(main, Turn::of_prompt("[question] t5 q1 {}"));
         assert_eq!((turn_of(main).question, turn_of(own).question), (true, false));
         set_turn(own, Turn::of_prompt("[session] From Shop › api (t5): the build is green"));
-        assert_eq!(turn_of(own), Turn { watch: false, note: true, question: false, user: Some(false), took: false });
+        assert_eq!(turn_of(own), Turn { watch: false, note: true, question: false, user: Some(false), drive: false, took: false });
         forget_turn(own);
         forget_turn(main);
         assert_eq!((turn_of(own), turn_of(main)), (Turn::default(), Turn::default()));

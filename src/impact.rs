@@ -24,9 +24,9 @@
 //! What can't be the same one isn't counted: a function's or type's name in
 //! a file that can't call it, in a comment or a sentence, in a repo that
 //! can't get at it, or that is another thing there (`crate::reach`), and a
-//! local variable (Go's `x := …`), which isn't a field at all. And a clean check made at the PR's head (`tower impact
-//! <pr> clean "…"`) clears what the search by name found; a break someone
-//! reported stands.
+//! local variable (Go's `x := …`), which isn't a field at all. And a clean check
+//! made at the PR's head (`tower impact <pr> clean "…"`, its reviewer's alone
+//! to say) clears what the search by name found; a break someone reported stands.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -134,6 +134,9 @@ fn short(sha: &str) -> &str {
 ///   removes no route, nor does one whose route still stands (`stands`).
 pub const RULES: u32 = 2;
 
+/// Why what is known of a PR is from before (`Impact::unread`).
+pub const SILENT: &str = "GitHub hasn't been able to say for half an hour what merging it changes now";
+
 /// What depends on a PR's changes, as the tower found it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -155,19 +158,24 @@ pub struct Impact {
     /// What was read, in short: the same again needs no new search.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub read: String,
-    /// GitHub hasn't been able to say for a while what merging it changes
-    /// now: what stands here is from before, and the PR is the user's.
+    /// GitHub hasn't been able to say for half an hour what merging it
+    /// changes now: what stands here is from before (`line` and the merge's
+    /// warnings say so). One the tower would merge is the user's by that.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub unread: bool,
     pub checked_ms: u64,
     /// The rules it was found by (`RULES`; 0: before they were counted).
     #[serde(default)]
     pub rules: u32,
+    /// Nothing was searched: GitHub gives no diff of a change this large. Its
+    /// merge is the user's (`prscore::UNLISTED`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub too_large: bool,
 }
 
 impl Default for Impact {
     fn default() -> Self {
-        Impact { repo: String::new(), things: vec![], dependents: vec![], searched: vec![], reports: vec![], sha: String::new(), base: String::new(), read: String::new(), unread: false, checked_ms: 0, rules: RULES }
+        Impact { repo: String::new(), things: vec![], dependents: vec![], searched: vec![], reports: vec![], sha: String::new(), base: String::new(), read: String::new(), unread: false, checked_ms: 0, rules: RULES, too_large: false }
     }
 }
 
@@ -244,6 +252,11 @@ impl Impact {
 
     /// The warning a PR card shows: what breaks and who uses it; or that nothing outside depends on it.
     pub fn line(&self) -> String {
+        let found = self.found();
+        if self.unread { format!("{found}. That is from before: {SILENT}") } else { found }
+    }
+
+    fn found(&self) -> String {
         let breaking = self.breaking();
         if !breaking.is_empty() {
             let mut s = format!("Breaking change: {}", breaking.iter().take(2).cloned().collect::<Vec<_>>().join("; "));
@@ -251,6 +264,10 @@ impl Impact {
                 s += &format!("; and {} more", breaking.len() - 2);
             }
             return s;
+        }
+        if self.too_large {
+            let said = self.reports.last().map(|r| format!("; checked: {}", r.text)).unwrap_or_default();
+            return format!("Not searched for who depends on it: GitHub gives no diff of a change this large{said}");
         }
         // What the search by name found, cleared by a clean check at its head.
         if let Some(r) = self.cleared().filter(|_| !self.dependents.is_empty()) {
@@ -1049,9 +1066,18 @@ pub fn fingerprint(files: &[FileDiff]) -> String {
     format!("{:016x}", crate::worktrees::fnv(&text))
 }
 
+/// GitHub's refusal of a diff over its limits (300 files, 20,000 lines): "HTTP
+/// 406: Sorry, the diff exceeded the maximum number of files (300)". It stays
+/// so at that commit; any other failure may be over at the next look.
+pub fn refused(says: &str) -> bool {
+    let says = says.to_lowercase();
+    ["http 406", "too_large", "too large", "exceeded the maximum"].iter().any(|w| says.contains(w))
+}
+
 /// What depends on what merging a real PR changes (`prs::fetch_merging`).
+/// Nothing is searched for one GitHub gives no diff of (`too_large`).
 pub fn of_pr(repo: &str, merging: &crate::prs::Merging, roots: &[PathBuf]) -> Impact {
-    let mut i = scan(&merging.files, repo, roots);
+    let mut i = if merging.too_large { Impact { too_large: true, ..Default::default() } } else { scan(&merging.files, repo, roots) };
     i.sha = merging.head.clone();
     i.base = merging.base.clone();
     i.read = fingerprint(&merging.files);

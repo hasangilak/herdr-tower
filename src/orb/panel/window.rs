@@ -179,8 +179,12 @@ pub(super) struct FullUi {
     pub tell: Option<String>,
     /// What it says out loud (`off`, `decisions`, `replies`), as just chosen here.
     pub voice: Option<String>,
-    /// Auto-merge of low-risk PRs into dev, as just switched here, until the state says it too.
+    /// Auto-merge of PRs into dev, as just switched here, until the state says it too.
     pub auto_merge: Option<bool>,
+    /// Each space's drive button, as shown and pressed here.
+    pub drive_buttons: std::cell::RefCell<std::collections::BTreeMap<String, model::DriveButton>>,
+    /// Driving spaces to their goals, as just switched here, until the state says it too.
+    pub drive: Option<bool>,
     /// Task lists for the sessions the tower starts, as just switched here (until config.toml says it too).
     pub todo_tools: Option<bool>,
     /// The scoring preset just picked here (until config.toml says it too).
@@ -273,6 +277,8 @@ impl FullUi {
             record: vec![],
             tell: None,
             auto_merge: None,
+            drive_buttons: Default::default(),
+            drive: None,
             todo_tools: None,
             scoring: None,
             bug_cap: None,
