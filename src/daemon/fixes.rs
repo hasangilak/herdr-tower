@@ -365,7 +365,7 @@ mod tests {
         let told = hands.told.lock().unwrap().clone();
         assert_eq!(told.len(), 1);
         assert_eq!(told[0].0, "t13y");
-        for words in ["merge the latest dev into it", "resolve the conflicts", "run its checks and tests again, and push", "No force push, no rebase, and merge nothing"] {
+        for words in ["merge the latest dev into it", "resolve the conflicts", "run its checks and tests again, and push", "no force push, no rebase"] {
             assert!(told[0].1.contains(words), "{words}: {}", told[0].1);
         }
         assert!(!told[0].1.contains("didn't fix it"), "a fresh try: {}", told[0].1);

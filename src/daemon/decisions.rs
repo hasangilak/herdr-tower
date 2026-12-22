@@ -1747,9 +1747,13 @@ pub(super) mod tests {
         let got = sent.lock().unwrap().clone();
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].0, "t1qx");
-        assert_eq!(
-            got[0].1,
-            "[tower] Before merging PR #987 (o/app, into dev), the user wants more on it: On #987, also rename the Year filter to Release year.\n\nMake this change on it: commit it on the PR's branch and push, so it carries it. Then say in a line or two what you changed. Don't merge it: the user still does, from its merge card."
+        let (words, rest) = got[0].1.split_once("\n\n").unwrap();
+        assert!(words.starts_with("[tower] Before merging PR #987 (o/app, branch ") && words.ends_with(", into dev), the user wants more on it: On #987, also rename the Year filter to Release year."), "{words}");
+        assert!(
+            rest.starts_with(
+                "On the PR's branch, make this change: commit it and push, so it carries it. Then say in a line or two what you changed. Don't merge it: the user still does, from the merge card.\n\nLook first which branch you are on"
+            ),
+            "{rest}"
         );
         // The card stays open for the merge, and keeps what went.
         let c = d.get(&card).unwrap();

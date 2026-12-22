@@ -1491,7 +1491,7 @@ mod tests {
         let notes = lock(&hands.notes).clone();
         assert_eq!(notes.len(), 1);
         assert_eq!(notes[0].0, "t3");
-        assert!(notes[0].1.contains("left 2 critical comments on PR #12 (o/app)") && !notes[0].1.contains("SQL"), "{}", notes[0].1);
+        assert!(notes[0].1.contains("left 2 critical comments on PR #12 (o/app, branch ") && !notes[0].1.contains("SQL"), "{}", notes[0].1);
         assert_eq!(prs.get("o/app#12").unwrap().review.unwrap().line, "Review: 2 critical, round 1");
         assert!(crate::prs::gate(&prs.get("o/app#12").unwrap()).warnings.iter().any(|w| w.starts_with("The review isn't agreed")), "the merge card says so");
         reviews.request("fixed", "#12", None, "fixed both", Some("t3")).unwrap();

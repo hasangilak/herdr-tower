@@ -231,6 +231,9 @@ pub struct PrRef {
     pub repo: String,
     pub number: u64,
     pub base: String,
+    /// The branch it merges from: what a session changes of it goes there.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub head: String,
     pub title: String,
     pub url: String,
     /// `pass`, `pending`, `fail`, or `none` (no checks ran).
@@ -274,6 +277,7 @@ impl PrRef {
             repo: p.repo.clone(),
             number: p.number,
             base: p.base.clone(),
+            head: p.head.clone(),
             title: p.title.clone(),
             url: p.url.clone(),
             checks: match p.checks.state.as_str() {
@@ -2850,11 +2854,14 @@ pub enum Act {
 /// What a PR's session is sent when the user asks for more on its merge
 /// card: which PRs, the user's words, and what to do with them.
 pub fn pr_note_text(prs: &[&PrRef], text: &str) -> String {
-    let which: Vec<String> = prs.iter().map(|p| format!("PR #{} ({}, into {})", p.number, p.repo, if p.base.is_empty() { "?" } else { &p.base })).collect();
-    let (one, it) = if prs.len() == 1 { (which.join(""), "it") } else { (format!("your PRs {}", which.join(" and ")), "them") };
+    let which: Vec<String> = prs.iter().map(|p| format!("#{} ({}, branch {}, into {})", p.number, p.repo, crate::fixes::On::from(*p).branch(), if p.base.is_empty() { "?" } else { &p.base })).collect();
+    let on: Vec<crate::fixes::On> = prs.iter().map(|p| (*p).into()).collect();
+    let (prs, them, whose, it) = if prs.len() == 1 { ("PR", "it", "the PR's branch", "it") } else { ("your PRs", "them", "each PR's own branch", "each") };
     format!(
-        "[tower] Before merging {one}, the user wants more on {it}: {}\n\nMake this change on {it}: commit it on the PR's branch and push, so {it} carries it. Then say in a line or two what you changed. Don't merge {it}: the user still does, from its merge card.",
-        text.trim()
+        "[tower] Before merging {prs} {}, the user wants more on {them}: {}\n\nOn {whose}, make this change: commit it and push, so {it} carries it. Then say in a line or two what you changed. Don't merge {them}: the user still does, from the merge card.\n\n{}",
+        which.join(" and "),
+        text.trim(),
+        crate::fixes::on_its_branch(&on, false),
     )
 }
 

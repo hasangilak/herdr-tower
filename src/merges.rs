@@ -226,20 +226,20 @@ pub fn fix_request(pr: &Pr, what: &str, before: Option<u64>) -> String {
     };
     let after = before.map(|n| format!(" after #{n} went in")).unwrap_or_default();
     format!(
-        "The user asked the tower to merge PR #{} ({}, branch {}) into {} in order with the others{after}, but {why}. {} {} (merge {} into the branch{}, run the tests), push, and end your turn. No force push, no rebase. \
-         The tower merges it by itself once GitHub sees it clean: don't merge it yourself.",
+        "The user asked the tower to merge PR #{} ({}, branch {}) into {} in order with the others{after}, but {why}. On the PR's branch, {} (merge {} into the branch{}, run the tests), push, and end your turn. \
+         The tower merges it by itself once GitHub sees it clean: don't merge it yourself.\n\n{}",
         pr.number,
         pr.repo,
-        if pr.head.trim().is_empty() { "<branch>" } else { pr.head.trim() },
+        crate::fixes::On::from(pr).branch(),
         pr.base,
-        crate::fixes::on_its_branch(pr),
-        capital(&fix_words(what, &pr.base)),
+        fix_words(what, &pr.base),
         pr.base,
         if what == "conflicts" { ", resolve the conflicts" } else { "" },
+        crate::fixes::on_its_branch(&[pr.into()], true),
     )
 }
 
-fn capital(s: &str) -> String {
+pub(crate) fn capital(s: &str) -> String {
     let mut c = s.chars();
     match c.next() {
         Some(f) => f.to_uppercase().chain(c).collect(),
@@ -490,7 +490,7 @@ mod tests {
                 "landed #1 by mac",
                 "merge #2 at b1",
                 "landed #2 by mac",
-                "ask t3 to fix #3: Bring its branch up to date with dev",
+                "ask t3 to fix #3: On the PR's branch, bring its branch up to date with dev",
                 "merge #3 at c2",
                 "landed #3 by mac",
             ]
@@ -511,7 +511,7 @@ mod tests {
         let mut chain = Chain::new("m2", "d1", None, "mac", &prs, 0);
         run(&mut chain, &w, 0);
         let did = w.did.borrow().clone();
-        assert_eq!(did[2], "ask t2 to fix #2: Resolve its conflicts with dev");
+        assert_eq!(did[2], "ask t2 to fix #2: On the PR's branch, resolve its conflicts with dev");
         assert_eq!(did.iter().filter(|d| d.starts_with("back")).count(), 1, "once: {did:?}");
         assert_eq!(did.last().unwrap(), "back #2: 1 check failing: test after its session's fix");
         assert!(!did.iter().any(|d| d.contains("#3")), "the rest stays on the card");
@@ -553,14 +553,9 @@ mod tests {
         assert!(
             t.starts_with(
                 "The user asked the tower to merge PR #1375 (acme/api, branch menu-photos) into dev in order with the others after #1374 went in, but its branch is behind dev and the repo wants it up to date. \
-                 Look first which branch you are on (`git branch --show-current`): this is about menu-photos"
-            ),
-            "{t}"
-        );
-        assert!(
-            t.ends_with(
-                " Bring its branch up to date with dev (merge dev into the branch, run the tests), push, and end your turn. No force push, no rebase. \
-                 The tower merges it by itself once GitHub sees it clean: don't merge it yourself."
+                 On the PR's branch, bring its branch up to date with dev (merge dev into the branch, run the tests), push, and end your turn. \
+                 The tower merges it by itself once GitHub sees it clean: don't merge it yourself.\n\n\
+                 Look first which branch you are on (`git branch --show-current`): this is about menu-photos, and only about it.\n\nOn another branch: "
             ),
             "{t}"
         );
