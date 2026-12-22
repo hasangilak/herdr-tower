@@ -364,6 +364,12 @@ pub(crate) mod tests {
         *hands.on.lock().unwrap() = false;
         assert!(matches!(ask.fresh(&key, "t1", NOW), Fresh::Drop(_)) && !asked(&store, 1));
         *hands.on.lock().unwrap() = true;
+        // Its account is full by now.
+        ask.look(NOW + 1);
+        let key = hands.waiting.lock().unwrap().pop().unwrap().2;
+        *hands.near.lock().unwrap() = true;
+        assert!(matches!(ask.fresh(&key, "t1", NOW), Fresh::Drop(_)) && !asked(&store, 1));
+        *hands.near.lock().unwrap() = false;
         // Dev broke, or prod got it, while the note waited: it isn't asked, and the card doesn't say it was.
         for (over, why) in [(json!({ "since_ms": 1, "why": "x" }), "dev is broken"), (json!(null), "on prod")] {
             ask.look(NOW + 2);
