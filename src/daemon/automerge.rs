@@ -174,12 +174,6 @@ fn github_down(what: &str) -> bool {
     ["http 5", "http 429", "rate limit", "timeout", "timed out", "connecting", "connection", "no such host", "eof", "tls", "something went wrong"].iter().any(|w| what.contains(w))
 }
 
-/// An answer about that very PR: its diff is more than GitHub gives.
-fn too_long(what: &str) -> bool {
-    let what = what.to_lowercase();
-    ["http 406", "too large", "exceeded the maximum"].iter().any(|w| what.contains(w))
-}
-
 /// How long GitHub has failed for one PR.
 struct Unsaid {
     waited: super::Waited,
@@ -246,7 +240,7 @@ impl AutoMerger {
         self.asked.lock().unwrap_or_else(|e| e.into_inner()).retain(|(_, k), _| all.iter().any(|p| p.key() == *k));
         let open: Vec<Pr> = all.into_iter().filter(Pr::open).collect();
         for p in &open {
-            self.heard(Part::Look, &p.key(), p.checked_ms, p.error.as_ref().is_none_or(|e| too_long(e)), now);
+            self.heard(Part::Look, &p.key(), p.checked_ms, p.error.as_ref().is_none_or(|e| crate::impact::refused(e)), now);
             if p.error.is_none() {
                 self.heard(Part::Merges, &p.key(), p.checked_ms, p.mergeable != "unknown", now);
             }
@@ -314,7 +308,7 @@ impl AutoMerger {
             self.unsaid.lock().unwrap_or_else(|e| e.into_inner()).remove(&k);
             return;
         };
-        if !too_long(&what) {
+        if !crate::impact::refused(&what) {
             self.ask_another(part, pr, now);
         }
         let mut all = self.unsaid.lock().unwrap_or_else(|e| e.into_inner());
@@ -379,7 +373,7 @@ impl AutoMerger {
             Part::Look | Part::Merges => crate::prs::fetch(gh, &other.repo, other.number).map(drop),
             Part::Files => crate::prs::read_files(gh, &other.repo, other.number).and_then(|_| crate::impact::fetch_diff(gh, &other.repo, other.number)).map(drop),
         };
-        self.heard(part, &other.key(), now, said.as_ref().err().is_none_or(|e| too_long(&format!("{e:#}"))), now);
+        self.heard(part, &other.key(), now, said.as_ref().err().is_none_or(|e| crate::impact::refused(&format!("{e:#}"))), now);
     }
 
     /// GitHub was asked `part` about `k` at `look`, and answered (that its diff is too long, say) or didn't.
@@ -397,7 +391,7 @@ impl AutoMerger {
     fn its_own(&self, part: Part, k: &str, what: &str, now: u64) -> bool {
         let asked = self.asked.lock().unwrap_or_else(|e| e.into_inner());
         let others: Vec<bool> = asked.iter().filter(|((p, x), a)| *p == part && x != k && now.saturating_sub(a.at_ms) <= ANSWERING_MS).map(|(_, a)| a.ok).collect();
-        too_long(what) || others.contains(&true) || others.is_empty() && !github_down(what)
+        crate::impact::refused(what) || others.contains(&true) || others.is_empty() && !github_down(what)
     }
 
     /// The user said to wait with dev deploys: a merge into dev waits with
@@ -458,7 +452,7 @@ impl AutoMerger {
     /// Err: what GitHub couldn't say.
     fn rescore(&self, pr: &Pr, now: u64) -> Result<(prscore::Score, String), String> {
         let read = read_again(&self.prs, pr, &(self.roots)());
-        self.heard(Part::Files, &pr.key(), now, read.as_ref().err().is_none_or(|e| too_long(e)), now);
+        self.heard(Part::Files, &pr.key(), now, read.as_ref().err().is_none_or(|e| crate::impact::refused(e)), now);
         read
     }
 
