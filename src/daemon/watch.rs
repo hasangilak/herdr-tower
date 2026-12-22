@@ -110,6 +110,14 @@ fn row_news(known: Option<&Seen>, row: &Value) -> bool {
     s.created_ms.is_none() || s.live != live || s.status != hc::status(row) || hc::turn(row).is_some_and(|n| s.turn != Some(n))
 }
 
+/// Whether that terminal is read whole now: for news, or because an answer
+/// waits for it (`waits`) while its row says it is ready. Only a whole look
+/// says since when, and an answer older than half an hour goes in on nothing
+/// less: one look that failed as the turn ended isn't the last.
+fn read_whole(known: Option<&Seen>, row: &Value, waits: bool) -> bool {
+    row_news(known, row) || waits && hc::status(row).ready()
+}
+
 /// Terminals the brain asked to hear about, what each was last seen doing,
 /// and reports not yet taken: the radar's book (see `book`), kept in
 /// `watches.json` so a restarted voice still reports back, once.
@@ -529,7 +537,7 @@ impl Radar {
                 for row in &list {
                     let Some(address) = row["address"].as_str() else { continue };
                     let known = lock(&self.seen).get(address).cloned();
-                    if !row_news(known.as_ref(), row) {
+                    if !read_whole(known.as_ref(), row, self.asks.answer_waits(address)) {
                         continue;
                     }
                     match hc::lookup(address) {
@@ -1457,7 +1465,7 @@ mod tests {
 
     #[test]
     fn a_row_of_hc_ls_never_blanks_what_an_event_told() {
-        use super::{Seen, row_news};
+        use super::{Seen, read_whole, row_news};
         use crate::hc::SessionStatus;
         // As `hc get` and the snapshot of `hc events` have a terminal.
         let whole = json!({
@@ -1476,6 +1484,11 @@ mod tests {
         // As `hc ls` has it half a minute later: its status a word, no labels, no pids, no dates.
         let row = json!({ "address": "t7", "agent": "claude-code", "cwd": "/w/.tower-worktrees/sandbox/app", "state": "live", "status": "working", "turn": 3, "where": "sandbox / app" });
         assert!(!row_news(Some(&known), &row), "nothing moved: the terminal isn't read again");
+        // An answer waits for it: once it is ready, every look is a whole one, until the answer is in.
+        assert!(!read_whole(Some(&known), &row, true) && !read_whole(Some(&known), &row, false), "at work");
+        let ended = json!({ "address": "t7", "agent": "claude-code", "state": "live", "status": "done", "turn": 4 });
+        let by_event = Seen::of(&ended, None, Some(&known));
+        assert!(!row_news(Some(&by_event), &ended) && read_whole(Some(&by_event), &ended, true) && !read_whole(Some(&by_event), &ended, false));
         let after = Seen::of(&row, None, Some(&known));
         assert_eq!(after.app, "claude-code", "still an agent: it stays in the state's agents");
         assert_eq!((after.space.as_deref(), after.account.as_deref(), after.name.as_str(), after.created_ms), (Some("sandbox"), Some("orca"), "app", Some(5000)));

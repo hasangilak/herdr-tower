@@ -102,8 +102,9 @@ pub enum Word {
     Tower,
     /// The user's own tap, on the Mac or the phone.
     Tap,
-    /// A session (`who`) says the user told it so, in `words`; `heard`: what
-    /// the user said to it lately, and when.
+    /// A session (`who`) says the user told it so, in `words` (whole
+    /// sentences of theirs: `in_full`); `heard`: what the user said to it
+    /// lately, and when.
     Said { who: String, words: String, heard: Vec<(u64, String)> },
 }
 
@@ -115,7 +116,7 @@ impl Word {
             _ if own => Ok(()),
             Word::Tap => Ok(()),
             Word::Tower => Err(NotBack::TheUsers),
-            Word::Said { words, heard, .. } if heard.iter().any(|(at, said)| *at >= at_ms && quotes(said, words)) => Ok(()),
+            Word::Said { words, heard, .. } if since(heard, at_ms).any(|said| whole(said, words)) => Ok(()),
             Word::Said { .. } => Err(NotBack::NotTheirWords),
         }
     }
@@ -130,19 +131,70 @@ impl Word {
     pub fn why(&self, text: &str) -> String {
         let text = crate::gist::cut_at_word(text.trim(), 160);
         match self {
-            Word::Said { who, words, .. } => format!("Your answer was taken back before it went in: \"{text}\". By {who}, as you told it: \"{}\"", crate::gist::cut_at_word(words.trim(), 160)),
+            Word::Said { who, words, .. } => format!("Your answer was taken back before it went in: \"{text}\". By {who}, as you told it: \"{}\"", crate::gist::cut_at_word(words.trim(), 300)),
             _ => format!("Your answer was taken back before it went in: \"{text}\""),
         }
     }
 }
 
-/// Whether `words` stand in what the user `said`, word for word (case and
-/// signs aside): two or more in a row, or all they said.
-fn quotes(said: &str, words: &str) -> bool {
-    let plain = |s: &str| s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect::<Vec<_>>();
-    let (said, words) = (plain(said), plain(words));
-    !words.is_empty() && (said == words || words.len() > 1 && said.windows(words.len()).any(|w| w == words))
+/// What they said since `at_ms`, the latest first.
+fn since(heard: &[(u64, String)], at_ms: u64) -> impl Iterator<Item = &str> {
+    let mut said: Vec<&(u64, String)> = heard.iter().filter(|(at, _)| *at >= at_ms).collect();
+    said.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+    said.into_iter().map(|(_, s)| s.as_str())
 }
+
+/// The words of `s`, case and signs aside.
+fn plain(s: &str) -> Vec<String> {
+    s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
+}
+
+/// The sentences of what somebody said.
+fn sentences(said: &str) -> Vec<&str> {
+    let (mut all, mut from) = (vec![], 0);
+    for (i, c) in said.char_indices() {
+        let end = i + c.len_utf8();
+        if c == '\n' || matches!(c, '.' | '!' | '?' | '…' | ';' | '؟') && said[end..].chars().next().is_none_or(char::is_whitespace) {
+            all.push(&said[from..end]);
+            from = end;
+        }
+    }
+    all.push(&said[from..]);
+    all.into_iter().map(str::trim).filter(|s| !plain(s).is_empty()).collect()
+}
+
+/// The sentences of `said` that `words` stand in, word for word and whole:
+/// a piece of one may say the opposite ("don't take that answer back"). One
+/// word alone has to be a sentence of its own.
+fn in_full(said: &str, words: &str) -> Option<String> {
+    let (words, all) = (plain(words), sentences(said));
+    let each: Vec<(usize, String)> = all.iter().enumerate().flat_map(|(n, s)| plain(s).into_iter().map(move |w| (n, w))).collect();
+    let at = |i: usize| each[i..i + words.len()].iter().map(|(_, w)| w).eq(words.iter());
+    (0..=each.len().checked_sub(words.len())?).filter(|_| !words.is_empty()).filter(|i| at(*i)).find_map(|i| {
+        let full = all[each[i].0..=each[i + words.len() - 1].0].join(" ");
+        (words.len() > 1 || plain(&full) == words).then_some(full)
+    })
+}
+
+/// Whether `words` are whole sentences of what the user `said`.
+fn whole(said: &str, words: &str) -> bool {
+    in_full(said, words).is_some_and(|full| plain(&full) == plain(words))
+}
+
+/// Whether `words` might not be the wish to have an answer back: all but a
+/// few plain ways to say it. A model reads them then (`Asks::meant`).
+fn doubtful(words: &str) -> bool {
+    const ASIDE: [&str; 13] = ["please", "hm", "hmm", "wait", "ok", "okay", "oh", "sorry", "now", "bitte", "moment", "halt", "doch"];
+    const WISH: [&str; 14] = [
+        "take it back", "take that back", "take this back", "take that answer back", "take the answer back", "take my answer back", "take back that answer", "take back my answer", "undo that answer", "undo my answer", "nimm das zurück",
+        "nimm die antwort zurück", "nimm diese antwort zurück", "nimm meine antwort zurück",
+    ];
+    let said: Vec<String> = plain(words).into_iter().filter(|w| !ASIDE.contains(&w.as_str())).collect();
+    words.contains(['?', '؟']) || !WISH.contains(&said.join(" ").as_str())
+}
+
+/// Whether what the user said (whole) asks for their answer back: (the answer, what they said).
+type WantsBack<'a> = &'a dyn Fn(&str, &str) -> Result<bool>;
 
 /// Why an answer can't be taken back.
 #[derive(Debug, Clone, PartialEq)]
@@ -153,6 +205,8 @@ pub enum NotBack {
     TheUsers,
     /// The words a session gave aren't the user's, or not since they answered.
     NotTheirWords,
+    /// They are, and they don't ask for it (or nobody could say so).
+    NotMeant(String),
 }
 
 impl NotBack {
@@ -165,6 +219,7 @@ impl NotBack {
             NotBack::NotTheirWords => format!(
                 "Not taken back: the answer to {id} is the user's own, and those words aren't in what they told you since they gave it. Quote them as they said it (--user-said \"…\"), or leave it: they have Undo on its card"
             ),
+            NotBack::NotMeant(said) => format!("Not taken back: the answer to {id} is the user's own, and \"{}\" doesn't clearly ask for it back. Leave it: they have Undo on its card", crate::gist::cut_at_word(said.trim(), 200)),
         }
     }
 }
@@ -195,7 +250,10 @@ impl Reply {
     /// that goes through the queue does. (A command stays one.)
     fn words(&self) -> String {
         let asked = self.asked.split_whitespace().collect::<Vec<_>>().join(" ");
-        if asked.is_empty() || self.text.trim_start().starts_with(['/', '!']) {
+        // (`/compact`, `/plugin:do-it now`; not a path: `/var/data`.)
+        let first = self.text.split_whitespace().next().unwrap_or_default();
+        let command = first.starts_with('!') || first.strip_prefix('/').is_some_and(|c| !c.is_empty() && c.chars().all(|c| c.is_alphanumeric() || matches!(c, ':' | '-' | '_')));
+        if asked.is_empty() || command {
             return self.text.clone();
         }
         format!("About \"{}\": {}", clip(&asked, 200), self.text)
@@ -1056,6 +1114,11 @@ impl Asks {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).sets.clone()
     }
 
+    /// An answer waits for the turn of this session to end.
+    pub fn answer_waits(&self, address: &str) -> bool {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).replies.contains_key(address)
+    }
+
     /// The session waits for the user to act (an open wait card: `waiting`).
     pub fn waits_on(&self, address: &str) -> bool {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).sets.iter().any(|s| s.session == address && questions::is_wait(&s.reason))
@@ -1340,6 +1403,34 @@ impl Asks {
         taken
     }
 
+    /// What a session says of the user's words, weighed before an answer goes
+    /// back on them (`id`: a question set's or a decision's): the whole
+    /// sentences its quote stands in, and only when they ask for that. Words
+    /// that may not are read by a model (`wants_back`: a "don't", a "yes" to
+    /// something else); one that can't say leaves the answer where it is, and
+    /// the user has Undo. (No lock is held: the answer may go in meanwhile.)
+    pub fn meant(&self, id: &str, word: Word, wants_back: WantsBack) -> Result<Word, NotBack> {
+        let Word::Said { who, words, heard } = word else { return Ok(word) };
+        let waits = self.waiting_answers().into_iter().find(|w| w["question"] == id || w["decision"] == id);
+        let card = self.decisions.get().and_then(|d| d.get(id));
+        let (own, at_ms, answer) = match (&waits, &card) {
+            (Some(w), _) => (w["own"] == true, w["at_ms"].as_u64().unwrap_or(0), w["answer"].as_str().unwrap_or_default().to_string()),
+            (None, Some(d)) => (false, d.closed_ms.unwrap_or(0), d.answer.clone()),
+            (None, None) => (false, 0, String::new()),
+        };
+        let Some((said, full)) = since(&heard, at_ms).find_map(|said| Some((said.to_string(), in_full(said, &words)?))).filter(|_| !own) else {
+            return Ok(Word::Said { who, words, heard });
+        };
+        if doubtful(&full) {
+            let read = wants_back(&answer, &said);
+            if !matches!(read, Ok(true)) {
+                eprintln!("[questions] {id}: \"{}\" takes no answer back ({read:?})", clip(&full, 120));
+                return Err(NotBack::NotMeant(full));
+            }
+        }
+        Ok(Word::Said { who, words: full, heard })
+    }
+
     /// The answer to the question `id` that still waits for its session's
     /// turn to end is taken back: it never goes in, and its card is open
     /// again, saying so. The user's own only on their `word`; the tower may
@@ -1359,7 +1450,7 @@ impl Asks {
     /// they are told, once for a card whoever it went to (`to`).
     pub(super) fn told_back(&self, word: &Word, address: &str, to: &str, text: &str) {
         if let Word::Said { who, words, .. } = word {
-            let (words, text) = (crate::gist::cut_at_word(words.trim(), 160), text.trim());
+            let (words, text) = (crate::gist::cut_at_word(words.trim(), 300), text.trim());
             self.tell(address, &format!("Your answer to {to} was taken back by {who} before it went in, as you told it: \"{words}\". Its card is open again.\n\nYou wrote: \"{text}\""));
         }
     }
@@ -5724,6 +5815,8 @@ pub(super) mod tests {
             ("take that answer back", &[(at - 1, theirs)]),
             ("the user wants it back", &[(at + 5, theirs)]),
             ("wait", &[(at + 5, theirs)]),
+            ("take that answer back", &[(at + 5, theirs)]),
+            ("take that answer back please. I want", &[(at + 5, theirs)]),
             ("  ", &[(at + 5, theirs)]),
         ] {
             assert_eq!(a.take_back(&q.id, &said(words, heard)).map(|_| ()), Err(NotBack::NotTheirWords), "\"{words}\" of {heard:?}");
@@ -5732,14 +5825,98 @@ pub(super) mod tests {
         }
         assert_eq!(a.waiting_answers().len(), 1, "it waits on");
         let told = user.lock().unwrap().len();
-        a.take_back(&q.id, &said("Take that answer back, please", &[(at - 9, "yes"), (at + 5, theirs), (at + 9, "and the footer?")])).unwrap();
-        assert_eq!(d.get(&id).unwrap().again.unwrap().why, "Your answer was taken back before it went in: \"Yes, go ahead.\". By the tower, as you told it: \"Take that answer back, please\"");
+        // A piece is enough to find the sentence it stands in; that one counts, and is shown.
+        let read = |_: &str, _: &str| -> Result<bool> { panic!("nothing to doubt") };
+        let word = a.meant(&q.id, said("Take that answer back", &[(at - 9, "yes"), (at + 5, theirs), (at + 9, "and the footer?")]), &read).unwrap();
+        a.take_back(&q.id, &word).unwrap();
+        assert_eq!(d.get(&id).unwrap().again.unwrap().why, "Your answer was taken back before it went in: \"Yes, go ahead.\". By the tower, as you told it: \"hm wait, take that answer back please.\"");
         assert_eq!(
             user.lock().unwrap()[told..],
-            ["tw-r86b: Your answer to shop was taken back by the tower before it went in, as you told it: \"Take that answer back, please\". Its card is open again.\n\nYou wrote: \"Yes, go ahead.\""]
+            ["tw-r86b: Your answer to shop was taken back by the tower before it went in, as you told it: \"hm wait, take that answer back please.\". Its card is open again.\n\nYou wrote: \"Yes, go ahead.\""]
         );
         // A word is enough when it is all they said.
         assert!(said("Stop!", &[(at, "stop")]).allows(false, at).is_ok());
+    }
+
+    /// Words cut out of a sentence that says the opposite, or said about
+    /// something else: a model reads the whole of it, and one that says no,
+    /// or can't be asked, leaves the answer to go in.
+    #[test]
+    fn a_no_in_the_users_words_takes_nothing_back() {
+        for (theirs, quote, back) in [
+            ("Please don't take that answer back, it was right.", "take that answer back", false),
+            ("never take that answer back without asking me", "take that answer back", false),
+            ("Nimm die Antwort nicht zurück!", "Nimm die Antwort", false),
+            ("yes", "yes", false),
+            ("What does the shop session do right now?", "right now", false),
+            ("No, that was wrong. Don't send it", "Don't send it", true),
+            ("yes, undo it. No wait. Yes, undo it", "yes, undo it", true),
+            ("Stop the timer in the kitchen app", "stop the timer", false),
+            ("Go back to the old layout", "go back", false),
+            ("Take it back?", "take it back", false),
+            ("Oh sorry, take my answer back!", "take my answer back", true),
+        ] {
+            for read in [Some(back), None] {
+                let (a, d, user) = deciding(|| crate::tell::Level::Decisions);
+                let q = answered_at_work(&a, "tw-r86g", "Yes, go ahead.", true);
+                let id = d.for_question(&q.id)[0].clone();
+                let (at, told) = (a.inner.lock().unwrap().replies["tw-r86g"].at_ms, user.lock().unwrap().len());
+                let asked = std::cell::RefCell::new(vec![]);
+                let model = |answer: &str, said: &str| -> Result<bool> {
+                    asked.borrow_mut().push((answer.to_string(), said.to_string()));
+                    read.ok_or_else(|| anyhow::anyhow!("out of usage"))
+                };
+                let word = Word::Said { who: "the tower".into(), words: quote.into(), heard: vec![(at + 5, theirs.into())] };
+                // By the question's id and by its card's: the same.
+                let word = [&q.id, &id].map(|i| a.meant(i, word.clone(), &model)).into_iter().reduce(|x, y| if x == y { x } else { panic!("{x:?} {y:?}") }).unwrap();
+                let sure = theirs.starts_with("Oh sorry");
+                assert_eq!(asked.borrow().len(), if sure { 0 } else { 2 }, "{theirs}");
+                assert!(asked.borrow().iter().all(|(a, s)| a == "Yes, go ahead." && s == theirs), "it reads all they said: {asked:?}");
+                if sure || read == Some(true) {
+                    a.take_back(&q.id, &word.unwrap()).unwrap();
+                    let full = in_full(theirs, quote).unwrap();
+                    let (card, line) = (d.get(&id).unwrap().again.unwrap().why, user.lock().unwrap()[told..].join("|"));
+                    assert!(card.contains(&full) && line.contains(&full), "the whole sentence is shown: {card} {line}");
+                } else {
+                    assert!(matches!(word, Err(NotBack::NotMeant(_))), "{theirs}: {word:?}");
+                    assert!(a.answer_waits("tw-r86g") && user.lock().unwrap().len() == told, "{theirs}: it waits on");
+                }
+            }
+        }
+        // The tower's own needs nobody's word, so nothing is read.
+        let (a, _, _) = deciding(|| crate::tell::Level::Decisions);
+        let q = answered_at_work(&a, "tw-r86h", "Yes.", false);
+        let word = Word::Said { who: "the tower".into(), words: "yes".into(), heard: vec![(u64::MAX, "yes".into())] };
+        assert!(a.meant(&q.id, word, &|_, _| panic!("not read")).is_ok());
+    }
+
+    #[test]
+    fn a_quote_is_as_long_as_its_sentences() {
+        let said = "No, v1.2 is fine. Take it back; I was wrong!\nThanks";
+        for (words, full) in [
+            ("take it", Some("Take it back;")),
+            ("V1.2 is", Some("No, v1.2 is fine.")),
+            ("is fine, take it", Some("No, v1.2 is fine. Take it back;")),
+            ("thanks", Some("Thanks")),
+            ("fine", None),
+            ("take back", None),
+            ("", None),
+        ] {
+            assert_eq!(in_full(said, words).as_deref(), full, "{words}");
+        }
+        assert!(whole(said, "I was wrong. Thanks") && !whole(said, "was wrong. Thanks"));
+    }
+
+    /// An answer that begins with a path is no command.
+    #[test]
+    fn an_answer_that_is_a_path_says_what_it_answers() {
+        let r = |text: &str| Reply { asked: "Which folder is it?".into(), text: text.into(), ..waits(1, false) }.words();
+        for c in ["/compact", "/model opus", "!git status", "/plugin:do-it now"] {
+            assert_eq!(r(c), c);
+        }
+        for c in ["/srv/shop, not the other one", "/var/data", "/tmp/a.md", "/", "/etc."] {
+            assert!(r(c).starts_with("About \"Which folder is it?\": /"), "{c}: goes in bare");
+        }
     }
 
     /// One card, two sessions: the user is told once. Their own tap says nothing, and nobody else's word counts.
@@ -5753,7 +5930,7 @@ pub(super) mod tests {
             let told = user.lock().unwrap().len();
             let none = |_: u64| -> Result<(), NotBack> { panic!("nothing in the queue") };
             assert!(d.take_back_with(&id, &Word::Tower, &a, &none).is_err());
-            let word = if tap { Word::Tap } else { Word::Said { who: "the tower".into(), words: "stop that one".into(), heard: vec![(u64::MAX, "please stop that one".into())] } };
+            let word = if tap { Word::Tap } else { Word::Said { who: "the tower".into(), words: "please stop that one".into(), heard: vec![(u64::MAX, "please stop that one".into())] } };
             d.take_back_with(&id, &word, &a, &none).unwrap();
             let heard = user.lock().unwrap()[told..].to_vec();
             assert_eq!(heard.len(), usize::from(!tap), "{heard:?}");

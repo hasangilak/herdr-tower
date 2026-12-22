@@ -1946,6 +1946,10 @@ impl Daemon {
         } else {
             asks::Word::Said { who, words: said.trim().into(), heard }
         };
+        let word = match self.asks.meant(id, word, &crate::covered::wants_back) {
+            Ok(word) => word,
+            Err(why) => return Response::err(decisions::Refused::NotBack { id: id.to_string(), why }),
+        };
         match self.take_back(id, &word) {
             Ok(v) => Response { ok: true, error: None, state: Some(v) },
             Err(e) => Response::err(e),
