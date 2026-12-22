@@ -2024,6 +2024,14 @@ pub(super) mod tests {
         prs.poll(k);
         assert_eq!(on(&prs).tick(), [k]);
 
+        // GitHub says nothing as the quarter of an hour is over: it isn't given up on that.
+        let (gh, prs) = two("auto-ci-gone-silent");
+        github_says(&gh, |v| v["statusCheckRollup"] = json!([run("build")]));
+        prs.poll(k);
+        std::fs::remove_file(gh.with_file_name("pr-12.json")).unwrap();
+        prs.checks_waited(k, crate::history::now_ms() + crate::prs::GONE_MS);
+        assert!(!prs.get(k).unwrap().had.unwrap().late);
+
         // Another still runs: its turn may be next, so the quarter of an hour begins after that.
         let (gh, prs) = two("auto-ci-gone-late");
         github_says(&gh, |v| v["statusCheckRollup"] = json!([started("build")]));
@@ -2657,6 +2665,76 @@ pub(super) mod tests {
         assert_eq!(crate::prs::fetch_merging(&gh, "o/app", 12).unwrap().head, "h2", "read again: all of the new one");
     }
 
+    /// Too large for a diff, and a push between GitHub's word on the PR and the list of its files.
+    #[test]
+    fn the_names_of_another_commits_files_are_not_this_ones() {
+        let (gh, _, _) = large("files-other-head", 130, Some(130));
+        let commit = json!({ "oid": "made-12", "parents": { "nodes": [{ "oid": "base0" }, { "oid": "h1" }] } });
+        let said = json!({ "data": { "repository": { "pullRequest": { "state": "OPEN", "headRefOid": "h1", "baseRef": { "target": { "oid": "base0" } }, "potentialMergeCommit": commit } } } });
+        std::fs::write(gh.with_file_name("merging-12.json"), said.to_string()).unwrap();
+        assert_eq!(crate::prs::fetch_merging(&gh, "o/app", 12).unwrap().head, "h1");
+        github_says(&gh, |v| v["headRefOid"] = json!("h2"));
+        let e = crate::prs::fetch_merging(&gh, "o/app", 12).unwrap_err().to_string();
+        assert_eq!(e, "a new commit (h2) came while its files were read");
+    }
+
+    /// Found by the daemon when it is that large already: the user's from its first moment.
+    #[test]
+    fn a_pr_found_too_large_for_a_diff_is_the_users() {
+        let gh = fake_gh("found-large");
+        serve(&gh, 12, "dev", &["src/Cart.tsx"], "h1");
+        refuses(&gh, Some(TOO_LARGE));
+        let prs = Prs::at(gh.with_file_name("prs.json"), gh.clone());
+        let shared = super::super::Shared::new(crate::daemon::state::State::new("off", "test", "test"));
+        let plans = super::super::plans::Plans::at(gh.with_file_name("plans.json"), shared, super::super::sendq::SendQueue::open());
+        let gh2 = gh.clone();
+        prs.on_score(Box::new(move |pr| super::super::score_found(&plans, &gh2, pr, &[])));
+        prs.found(&[("o/app".into(), 12)], "t7", "web", Some("shop"), true);
+        let pr = prs.get("o/app#12").unwrap();
+        assert_eq!(pr.score.as_ref().unwrap().flags, [prscore::UNLISTED]);
+        assert!(matches!(prscore::auto_path(&pr, true), Path::Yours(w) if w.contains("GitHub gives no diff of a change that large")));
+    }
+
+    /// Its base went on, and with that GitHub gives its diff again, of the same
+    /// files: who depends on it is searched then, not taken from when it couldn't be.
+    #[test]
+    fn a_diff_github_gives_again_is_searched() {
+        let (gh, prs, k) = ready("diff-again", 12, &["src/Cart.tsx"]);
+        refuses(&gh, Some(TOO_LARGE));
+        read_again(&prs, &prs.get(&k).unwrap(), &[]).unwrap();
+        assert!(prs.get(&k).unwrap().impact.unwrap().too_large);
+        refuses(&gh, None);
+        std::fs::write(gh.with_file_name("tip"), "base1").unwrap();
+        // (Its merge is held, so this look only reads it.)
+        prs.set_held(&k, Some(into_dev::Held { words: "wait".into(), by: "cli".into(), at_ms: 1, card: false }));
+        AutoMerger::new(prs.clone(), || true).tick();
+        let pr = prs.get(&k).unwrap();
+        assert!(!pr.impact.unwrap().too_large && pr.score.unwrap().flags.is_empty());
+    }
+
+    /// A push that takes the file out that gave a flag: the flag stays for its
+    /// reviewer, and says that it isn't in the PR any more.
+    #[test]
+    fn a_flag_whose_file_was_taken_out_says_so_at_the_next_look() {
+        let (gh, prs, k) = ready("flag-gone", 12, &["infra/main.tf", "src/Cart.tsx"]);
+        github_says(&gh, |v| (v["headRefOid"], v["files"]) = (json!("h2"), json!([{ "path": "src/Cart.tsx" }])));
+        prs.poll(&k);
+        assert!(AutoMerger::new(prs.clone(), || true).tick().is_empty());
+        let s = prs.get(&k).unwrap().score.unwrap();
+        assert!(s.sha == "h2" && s.reasons.len() == 1 && s.reasons[0].ends_with(prscore::GONE), "{s:?}");
+    }
+
+    /// Merged, its session can't put a check off until dev any more: dev has it.
+    #[test]
+    fn a_check_of_a_merged_pr_isnt_put_off() {
+        let (gh, prs, k) = ready("after-merged", 12, &["src/Cart.tsx"]);
+        github_says(&gh, |v| v["state"] = json!("MERGED"));
+        prs.poll(&k);
+        let e = prs.report_check(&k, "Totals", "after-merge", "only dev has the orders", "t7").unwrap_err().to_string();
+        assert!(e.contains("is merged: run it on dev now"), "{e}");
+        assert!(prs.report_check(&k, "Totals", "passed", "they match on dev", "t7").is_ok());
+    }
+
     fn broken_pr(n: u64) -> Pr {
         let check = prscore::Check { id: "c1".into(), what: "Totals on dev".into(), status: prscore::FAILED.into(), when: prscore::AFTER.into(), proof: "off by the shipping cost".into(), at_ms: Some(5), ..Default::default() };
         Pr {
@@ -2792,6 +2870,7 @@ pub(super) mod tests {
             assert!(may(json!({ "choice": 0 }), who).is_ok());
         }
         assert_eq!(super::super::presser(Some(crate::peers::PRESSED)), Caller::User, "pressed in a window");
+        assert!(include_str!("mod.rs").contains("return match may_answer(self.decisions.get(&target).as_ref(), &answers, || presser(from.as_deref())) {"), "asked before it is answered");
         // Said in Settings or by command: the card is over.
         d.offer_auto_merge(None);
         assert!(d.get(&id).unwrap().closed_ms.is_some());
