@@ -931,7 +931,7 @@ pub fn note(space: &Space, d: &Drive, f: &Facts, now: u64) -> String {
          - Hand out the next step that doesn't wait for the user, with how it is checked: tower queue <session> \"<the step>\" (tower dispatch for several, tower start for a new session). Only toward this goal: don't add work to it, and don't reopen what the user closed. A step that failed twice needs another approach: the same one a third time is refused and raised.\n\
          - Only the user can decide it: tower raise it, then tower drive wait \"{name}\" when nothing else is left to do.\n\
          - A done-when is met: tower drive met \"{name}\" <its number> \"<what shows it: the check and its result>\". When every one is: tower drive done \"{name}\" \"<one line: what was reached>\".\n\
-         Merges into main or prod, production deploys, migrations, secrets, money, infrastructure and deleting data stay the user's: a step about one of them isn't sent, raise it."
+         Merges into main or prod, production deploys, migrations, secrets, money, infrastructure and deleting data stay the user's: a step that orders one of them isn't sent, raise it. Reading, testing or writing code about them is fine, and so is a dev deploy without a migration. Say in the step what is to be done: one that only names a number (\"go on with step 4\") isn't sent either."
     ));
     if f.bugs_paused {
         out.push_str(" The user paused the bug queue: leave it paused, and open no space for a bug in it.");
