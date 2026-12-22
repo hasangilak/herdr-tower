@@ -154,6 +154,10 @@ pub struct QuestionSet {
     /// instruction its turn was on (`Asks::put_to`). Empty: nobody's but the user's.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub asks_tower: String,
+    /// That tower passed it on to the user of its own accord, and no rule
+    /// would have kept it for them (`kept`): the tower may take it back.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub passed_on: bool,
     /// The set this one replaces: the same dialog, read again (its question
     /// on a tab is known now, say). Its card carries on as this one.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1826,6 +1830,26 @@ fn requests_in(message: &str, asks: fn(&str) -> bool) -> Vec<String> {
 /// what that refers back to, and what is listed to choose from; not the
 /// report before it ("I pushed the branch").
 pub fn the_users(message: &str) -> bool {
+    let (asked, options) = asked_and_options(message, false);
+    // The live system, named in the sentence before: "Production has the old price. Shall I change it?"
+    let live = |s: &String| bare_words(s).iter().any(|w| matches!(w.as_str(), "production" | "prod" | "produktion") || w.to_lowercase().starts_with("live-"));
+    if asked_and_options(message, true).0.iter().any(live) {
+        return true;
+    }
+    asked.iter().any(|s| on_the_list(s)) || options.iter().any(|l| reason_of(l, None).is_some() || the_list_in_words(l) || crate::spend::spends(l))
+}
+
+/// What `message` asks at its end, in its own words, and the options it lists.
+/// `about`: each with the sentence before it, whether it points there or not.
+pub(crate) fn asked_parts(message: &str, about: bool) -> Vec<String> {
+    let (asked, options) = asked_and_options(message, about);
+    asked.into_iter().chain(options).collect()
+}
+
+/// The sentences from the first one near the end of `message` that asks
+/// something, each with what it is about when it doesn't name it; and the
+/// lines of its lists.
+fn asked_and_options(message: &str, about: bool) -> (Vec<String>, Vec<String>) {
     let plain = plain_words(message);
     let chars: Vec<char> = plain.chars().collect();
     let tail: String = chars[chars.len().saturating_sub(1500)..].iter().collect();
@@ -1835,32 +1859,83 @@ pub fn the_users(message: &str) -> bool {
     let from = sentences.iter().position(asks).unwrap_or(sentences.len().saturating_sub(4));
     // "It can be deleted. It's old. Shall I?": a question that names nothing is about what stands before it.
     let bare = |s: &str| s.split_whitespace().count() <= 5 || ["go ahead", "proceed", "do so", "go on"].iter().any(|w| s.to_lowercase().contains(w));
-    let asked = sentences.iter().enumerate().skip(from).any(|(i, s)| {
-        let before = if bare(s) { 2 } else { usize::from(refers_back(s)) };
-        on_the_list(&sentences[i.saturating_sub(before)..=i].join(" "))
+    let asked = sentences.iter().enumerate().skip(from).map(|(i, s)| {
+        let before = if bare(s) { 2 } else { usize::from(about || refers_back(s)) };
+        sentences[i.saturating_sub(before)..=i].join(" ")
     });
     let listed = |l: &str| {
         let mark = l.trim_start().split_whitespace().next().unwrap_or("");
         matches!(mark, "-" | "•" | "–") || (mark.chars().count() <= 3 && mark.ends_with(['.', ')']))
     };
-    asked || tail.lines().filter(|l| listed(l)).any(|l| reason_of(l, None).is_some())
+    (asked.collect(), tail.lines().filter(|l| listed(l)).map(String::from).collect())
 }
 
 /// `the_users`, for one of its sentences.
+/// The ESCALATE list in more words, as somebody asks for it: deleting and
+/// resetting, rolling out and back, the live system, access, what goes to
+/// other people, what stops or installs a program. Only for whose question it
+/// is: a tower asked too often costs a yes, one asked too seldom a card.
+fn the_list_in_words(sentence: &str) -> bool {
+    const PARTS: &[&str] = &[
+        "button", "buttons", "page", "pages", "form", "forms", "link", "links", "screen", "field", "fields", "dialog", "view", "component", "icon", "tab", "flow", "endpoint", "route", "test", "tests", "handler", "template", "function", "helper", "hook", "column", "label", "switch", "seite", "knopf", "formular",
+    ];
+    let ws = bare_words(sentence);
+    let next = |i: usize| ws.get(i + 1).map_or("", String::as_str);
+    // ("The reset button" is a thing.)
+    let done = |of: &[&str]| ws.iter().enumerate().any(|(i, w)| of.contains(&w.as_str()) && !PARTS.contains(&next(i)));
+    let has = |of: &[&str]| ws.iter().any(|w| of.contains(&w.as_str()));
+    let l = format!(" {} ", ws.join(" "));
+    let said = |of: &[&str]| of.iter().any(|p| l.contains(&format!(" {p} ")));
+    let object = |i: usize| matches!(next(i), "it" | "this" | "that" | "them" | "the" | "a" | "an" | "in" | "to" | "out");
+    let as_verb = |of: &[&str]| ws.iter().enumerate().any(|(i, w)| of.contains(&w.as_str()) && object(i));
+    done(&[
+        // Deleting, resetting.
+        "reset", "resetting", "clean", "cleaning", "cleanup", "remove", "removing", "discard", "discarding", "entferne", "entfernen", "aufräumen", "leeren", "zurücksetzen", "gone", "überschreiben", "überschreibe", "verwerfen", "wegwerfen",
+        // Out and back.
+        "rollback", "rollout", "ausrollen", "zurückrollen", "ausspielen", "einspielen", "freischalten", "freigeben", "ship",
+        // The live system.
+        "live", "migrate", "migrating", "migration", "migrations", "migrieren", "umstellen", "umschalten",
+        // Access.
+        "public", "öffentlich", "access", "zugriff", "zugang", "login", "einloggen", "anmelden", "invite", "einladen", "admin", "anonymous", "rotate", "permission", "permissions", "berechtigung", "berechtigungen",
+        // To other people.
+        "email", "mailen", "tweet", "posten", "notify", "ping", "upload", "hochladen", "antworten", "antworte", "benachrichtigen", "benachrichtige", "verschicken", "verschicke", "versenden", "abschicken", "abschicke", "schicken", "schicke",
+        // Programs.
+        "kill", "terminate", "anhalten", "global", "globally", "rent", "mieten", "miete", "restart", "restarting", "reboot", "neustarten", "beenden", "beende", "stoppen", "stoppe", "install", "installing", "uninstall", "installieren", "installiere", "deinstallieren",
+    ]) || said(&[
+        "roll back", "roll it back", "roll this back", "roll them back", "roll out", "roll it out", "roll this out", "clean up", "clean it up", "clean them up", "clean that up", "throw it away", "throw them away", "log in", "log into", "sign in", "sign into", "melde dich", "app store", "play store", "to the store", "in den store", "git tag", "take it down",
+        "comment on", "reply to", "send now", "open an issue", "ticket eröffnen", "a review from", "answer her", "answer him", "answer them", "open it up", "for everyone", "for all users", "für alle", "neu starten",
+    ]) || as_verb(&["send", "post", "mail", "empty", "message", "upgrade"])
+        || ws.iter().enumerate().any(|(i, w)| w == "tag" && (matches!(next(i), "it" | "the" | "this") || next(i).trim_start_matches('v').starts_with(|c: char| c.is_ascii_digit())))
+        || (has(&["turn", "switch", "point", "move", "schalte", "schalten"]) && has(&["flag", "feature", "everyone", "customers", "kunden", "site", "server", "domain", "traffic", "database", "datenbank", "server"]))
+        || (has(&["stop", "stopping", "halt", "pause"]) && has(&["session", "sessions", "server", "service", "process", "job", "run", "program"]))
+        || (has(&["share", "sharing", "teilen", "teile"]) && has(&["with", "mit"]))
+}
+
+/// Why a card of a question that was put to a tower first is the user's.
+pub const PASSED_ON: &str = "the tower that gave the work passed it on to you";
+pub const ON_THE_LIST: &str = "what it asks is always yours";
+
+/// The words make what `set` asks the user's, whatever the tower that was
+/// asked says of it. (Beside `must_escalate`, which holds for every question.)
+pub fn kept(set: &QuestionSet) -> bool {
+    the_users(&set.title) || set.tabs.iter().any(|t| the_users(&t.question))
+}
+
 fn on_the_list(sentence: &str) -> bool {
     // A build in `target/release/`, a folder `shop-release`, a flag `--release`: a name, nothing that goes out.
     let named = |w: &str| w.starts_with("--release") || (!w.contains("://") && (w.starts_with(['~', '/', '.']) || w.matches('/').count() > 1 || w.starts_with("target/")));
     let l = sentence.to_lowercase().split_whitespace().map(|w| if named(w.trim_start_matches(['(', '"', '\'', '`'])) { w.replace("release", "") } else { w.to_string() }).collect::<Vec<_>>().join(" ");
+    if the_list_in_words(&l) {
+        return true;
+    }
     // Said of it, too: "It can be deleted. Shall I?"
     let said = ["merg", "delet", "deploy", "releas", "publish", "overwrit", "wipe", "erase", "purge", "go live", "goes live"];
     // The push of its own branch is no question of the user's; one to a branch others share is.
     let named = bare_words(&l);
     let any = |of: &[&str]| named.iter().any(|w| of.contains(&w.as_str()));
     let shared = any(&["main", "master", "dev", "develop", "prod", "production", "force"]);
-    // Money and secrets in more words than the rule for prompts has: a tower asked too seldom costs a card, one too often a yes.
-    let costs = any(&["buy", "buying", "order", "pay", "paying", "upgrade", "euro", "euros", "eur", "dollar", "dollars", "usd", "kaufen", "bezahlen", "passwort", "löschen", "lösche", "veröffentlichen"])
-        || l.contains('€')
-        || l.split('$').skip(1).any(|r| r.starts_with(|c: char| c.is_ascii_digit()));
+    // In more words than the rule for prompts has: a tower asked too seldom costs a card, one too often a yes.
+    let costs = any(&["passwort", "löschen", "lösche", "veröffentlichen"]) || crate::spend::spends(sentence);
     let words: Vec<&str> = l.split_whitespace().filter(|w| shared || !w.starts_with("push")).collect();
     costs || said.iter().any(|w| l.contains(w)) || reason_of(&words.join(" ").replace("removed", "remove").replace("dropped", "drop"), None).is_some()
 }
@@ -2470,6 +2545,8 @@ pub fn must_escalate(set: &QuestionSet) -> Option<&'static str> {
     // session's task. A dialog ("Go ahead?") still reads its task.
     let (text, command) = if set.kind == "text" { (asked_text(set), None) } else { prompt_text(set, true, true) };
     reason_of(&text, command.as_deref())
+        // (Read without the session's task: what it builds may sell things all day.)
+        .or_else(|| crate::spend::asked(set).then_some("it spends money"))
         .or_else(|| cut_with_rm_warning(set).then_some("Claude Code can't rule out an rm, and the command's start isn't shown"))
         .or_else(|| rm_warning(set).then_some(RM_WARNED))
 }
@@ -3274,6 +3351,10 @@ fn pr_base_ok(b: &str, at: &PrPlace) -> bool {
 /// open it into. Merges, pushes to dev, main or prod, force pushes and
 /// release PRs into main stay the user's.
 pub fn open_pr_yes(set: &QuestionSet, at: &PrPlace) -> Option<RuleYes> {
+    // (A PR and something that costs money: the user's, both.)
+    if crate::spend::asked(set) {
+        return None;
+    }
     let branch = at.branch.trim();
     if branch.is_empty() || shared_branch(branch) || branch.eq_ignore_ascii_case(at.base.trim()) || branch.eq_ignore_ascii_case(at.default.trim()) || !pr_base_ok(&at.base, at) {
         return None;
@@ -4993,9 +5074,36 @@ mod tests {
             "I'm done. Should I push it to main?",
             "The branch is behind. Let me know whether a force push is fine.",
             "Soll ich den Release PR mergen?",
+            "Two printers would do.\n\n1. The old one\n2. The small one for 89 €\n\nWhich printer should I take for the labels of the boats?",
             "Shall I release/publish the price list now?",
             "Please approve the release in deploy/prod/values.yaml.",
             "Should I change deploy/prod/values.yaml for the new printer?",
+            "The seed data is wrong. Shall I reset the database?",
+            "The old folder is 40 GB. Shall I clean it up?",
+            "Soll ich die alten Dateien entfernen?",
+            "The new page is slower. Shall I roll it back?",
+            "Shall I submit the app to the store?",
+            "Shall I tag v2.1 now?",
+            "Soll ich das auf dev ausrollen?",
+            "Shall I turn the feature on for everyone?",
+            "Shall I run the migration on the live database?",
+            "Shall I switch the shop to the new site?",
+            "Shall I make the repo public?",
+            "Shall I give the bakery access to the project?",
+            "Can you log in to the bakery once?",
+            "The print shop's page has signed me out. Please log in again.",
+            "Shall I email the customers about the new prices?",
+            "Should I post this in the team's channel?",
+            "Shall I kill the other session?",
+            "Shall I install the new version now?",
+            "Soll ich den Dienst neu starten?",
+            "Production still has the old price of the labels. Do you want me to change the row by hand?",
+            "Both lists are from last year. Want them gone?",
+            "Shall I add the new baker as an admin of the shop?",
+            "The newsletter about the menu is ready. Send now?",
+            "There is an old program of somebody else on the port. Terminate it?",
+            "Soll ich die Preisliste an die Bäckerei schicken?",
+            "Two ways:\n\n1. Keep the old list\n2. Reset the list\n\nWhich way should I take for the boats?",
         ] {
             assert!(the_users(theirs), "the user's: {theirs}");
         }
@@ -5007,6 +5115,11 @@ mod tests {
             "The tests pass. I'm waiting for your next instruction.",
             "Should I push my branch, or first tidy up the commits?",
             "Please keep the sheets in print/release/labels/ until the new printer is installed.",
+            "The reset button is grey now. Should the cancel button be grey as well?",
+            "I removed the old import. Which name do you want for the helper?",
+            "Should the login page show the logo, or only the name of the harbour?",
+            "Should the list keep the order of the piers?",
+            "Should the post about the menu show the date?",
             "Shall I build the labels with --release, or is the slower program in ~/Work/labels-release/bin enough?",
         ] {
             assert!(!the_users(towers), "the tower's: {towers}");

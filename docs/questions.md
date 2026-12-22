@@ -250,20 +250,26 @@ works on". No card, no "waits for you", nothing said.
   (a model reads both), when the tower answers it with `tower recommend
   --decision auto`, or when it says that nothing is open (`--none`).
 - **It becomes the user's card** when the tower passes it on (`--decision
-  escalate`), when it says nothing for ten minutes (counted from when it was
+  escalate`, however sure that tower is of what it would pick: the scores don't
+  turn this one into an answer), when what it would answer is the user's after
+  all (`questions::kept`, also with `--decision auto`), when it says nothing for ten minutes (counted from when it was
   asked, also over a restart), or at once when that tower can't be reached.
   The card says which of these it was. One it didn't answer in time still
   closes when the tower answers after all, in either way (its note can have
   waited while it was busy). Its next instruction doesn't close one it passed
   on.
-- **It takes the card back.** With `tower recommend <id> --none`, late or
-  after it passed it on: that tower only, in its own terminal, and only while
-  the user has done nothing with the card (typed on it, put it on hold). A card
-  that was the user's from the start is no tower's to take back.
+- **It takes the card back.** With `tower recommend <id> --none`, when it was
+  late, or passed it on itself though no rule kept it for the user
+  (`QuestionSet::passed_on`): that tower only, in its own terminal, and only
+  while the user has done nothing with the card (typed on it, put it on hold).
+  A card that was the user's from the start, or that a rule or the scores left
+  to them, is no tower's to take back.
 - **What stays the user's from the start** (`questions::the_users`): merging,
-  releasing, production, deleting, money, secrets, also when that stands only
-  in an option or in the sentence after the question; and everything with
-  `tower policy ask-everything`.
+  releasing, production, deleting, money, secrets, access, what goes to other
+  people, what stops or installs a program, also when that stands only in an
+  option or in the sentence after the question; and everything with `tower
+  policy ask-everything`. These are words. What they miss does reach the tower,
+  whose list of what to pass on (questions-90-10) is the same as ever.
 
 ## Waiting for you
 
@@ -443,7 +449,15 @@ clean`, `git checkout -- .`, `git reset`, `git restore`, `docker rm`, `docker
 system prune`, `DROP`, `DELETE FROM`), rewriting git history (`git rebase`),
 running as root or changing permissions (`sudo`, `chmod -R`, `chown`), killing
 processes (`kill -9`, `pkill`), skipping the checks (`--no-verify`),
-infrastructure, secrets or money always escalates. Right before an answer is
+infrastructure, secrets or money always escalates. Money is read in a module of
+its own (`src/spend.rs`): buying, booking, ordering, renting, upgrading or
+renewing a plan, subscribing, paying, an answer with a price, in English and
+German, in the question, its options and the sentence before it. What has been
+paid already ("the run cost 2 dollars, shall I commit?") and what a shop's
+software is made of ("the buy button") doesn't count, nor what the session's
+task says. No yes of the tower's own (a PR, a dev deploy, "Always do this")
+covers such a question. Beside these words the brain reads each question
+itself, and money is the user's there as well. Right before an answer is
 typed for the user the dialog is read again, and the policy, this rule and
 the menu check run on what it shows now; if one fails, it escalates instead.
 

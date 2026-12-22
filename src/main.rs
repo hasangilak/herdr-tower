@@ -81,6 +81,7 @@ mod setups;
 mod shell;
 mod space_drafts;
 mod spaces;
+mod spend;
 mod split;
 mod stakes;
 mod standing;
