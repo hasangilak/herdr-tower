@@ -368,6 +368,18 @@ impl Decision {
         }
     }
 
+    /// What was raised about several sessions says to whom the answer goes, by
+    /// name: those that wait, or all when none does (`crate::decisions::act`).
+    pub fn goes_to(&self) -> Option<String> {
+        if self.sessions.len() < 2 || !matches!(self.kind, Kind::Raised | Kind::Choice) {
+            return None;
+        }
+        let waits: Vec<&str> = self.sessions.iter().filter(|s| s.waiting).map(|s| s.label()).collect();
+        let who = if waits.is_empty() { self.sessions.iter().map(|s| s.label()).collect() } else { waits };
+        let (last, first) = who.split_last()?;
+        Some(if first.is_empty() { format!("Your answer goes to {last}.") } else { format!("Your answer goes to {} and {last}.", first.join(", ")) })
+    }
+
     /// `just now`, `4 min`, `3 h`.
     pub fn waited(&self, now_ms: u64) -> String {
         match self.minutes(now_ms) {
@@ -2399,6 +2411,12 @@ mod tests {
         assert_eq!((first.badge().as_str(), first.reason(), first.pick.as_deref()), ("Production data", None, Some("Allow once")));
         assert_eq!(first.options[1], Opt { label: "No".into(), why: String::new(), pick: false });
         assert_eq!((first.lead().map(|s| s.label()), first.stake().as_str()), (Some("shop"), "2 sessions wait"));
+        // Raised about several: it names them, those that wait when some work on.
+        let about = |waits: &[bool]| Decision { kind: Kind::Choice, sessions: waits.iter().zip(["web", "api", "docs"]).map(|(w, n)| SessionRef { waiting: *w, ..SessionRef::new(n, n) }).collect(), ..Default::default() };
+        assert_eq!(about(&[true, true, true]).goes_to().as_deref(), Some("Your answer goes to web, api and docs."));
+        assert_eq!(about(&[false, false]).goes_to().as_deref(), Some("Your answer goes to web and api."));
+        assert_eq!(about(&[false, true]).goes_to().as_deref(), Some("Your answer goes to api."));
+        assert_eq!((about(&[true]).goes_to(), Decision { kind: Kind::Merge, ..about(&[true, true]) }.goes_to()), (None, None));
         // A merge: its PRs as the daemon has them, each with whether it can be merged.
         let merge = &all[1];
         assert_eq!((merge.badge().as_str(), merge.prs[0].key().as_str(), merge.prs[0].title.as_str(), merge.prs[1].checks.as_str(), merge.prs[1].note.as_str()), ("Merge", "acme/shop#1273", "Cart totals", "fail", "1 check failing: lint"));
