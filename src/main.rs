@@ -59,6 +59,7 @@ mod memory;
 mod missions;
 mod names;
 mod orb;
+mod orders;
 mod peers;
 mod phone;
 mod plans;

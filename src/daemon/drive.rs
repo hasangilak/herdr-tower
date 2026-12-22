@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 
 use crate::agenda::{Ledger, TaskState};
 use crate::drive::{self, Card, Drive, Ended, Facts, Here, Hold, Settings, Space, Verdict};
+use crate::orders::Orders;
 use crate::hc::SessionStatus;
 use crate::missions::{self, Seen, State};
 use crate::prs::Pr;
@@ -51,7 +52,16 @@ pub trait Hands: Send + Sync {
     fn on_hold(&self, _id: &str) -> bool {
         false
     }
+    /// The model's answer to a question about a step (`crate::orders`).
+    fn ask(&self, _question: &str) -> Result<String> {
+        bail!("there is no reader")
+    }
 }
+
+/// How long the reader of a step has (`tower queue` waits for it).
+const READ: std::time::Duration = std::time::Duration::from_secs(30);
+/// The steps whose reading is kept: the same words are read once.
+const READ_KEPT: usize = 64;
 
 /// A hold as its tower reads it.
 fn why_held(h: &Hold) -> String {
@@ -102,6 +112,8 @@ struct Inner {
     facts: BTreeMap<String, Facts>,
     verdicts: BTreeMap<String, Verdict>,
     said: BTreeMap<String, String>,
+    /// What each step read lately orders, the latest last.
+    read: Vec<(String, Orders)>,
 }
 
 #[derive(Clone)]
@@ -346,7 +358,7 @@ impl Driver {
             inner.verdicts.insert(name.clone(), v);
         }
         let mut inner = lock(&self.inner);
-        let Inner { still, esc, facts, verdicts, said, waiting } = &mut *inner;
+        let Inner { still, esc, facts, verdicts, said, waiting, .. } = &mut *inner;
         still.retain(|k, _| seen.contains(k));
         esc.retain(|k, _| seen.contains(k));
         facts.retain(|k, _| seen.contains(k));
@@ -467,13 +479,48 @@ impl Driver {
     /// today; or one went out a moment ago): not while the drive itself may
     /// not go on, not what only the user decides, not past the day's cap.
     /// And never the same step a third time with nothing moved: that is
-    /// raised to the user instead, once.
+    /// raised to the user instead, once. (What it orders is read last: a
+    /// model is asked, which takes seconds.)
     pub fn judge(&self, space: &str, text: &str, on: Option<bool>, now: u64) -> Result<(), String> {
+        if !self.may_go(space, text, on, now)? {
+            return Ok(());
+        }
+        let orders = self.orders(text).map_err(|e| {
+            eprintln!("[drive] {space}: a step wasn't read: {e:#}");
+            format!("not sent: the tower couldn't read what this step orders ({e:#}), and unread it doesn't go out by itself. Try it again in a minute; if it stays so, raise it to the user")
+        })?;
+        if !orders.none() {
+            eprintln!("[drive] {space}: a step is the user's: {}", orders.line());
+            if orders.unclear() {
+                return Err(format!("not sent: it can't be told from its words whether this is the user's to decide ({}). Say in the step itself what is to be done, all of it, and send it again; if it is theirs to decide, raise it to them with your pick (tower raise)", orders.line()));
+            }
+            return Err(format!("not sent: only the user decides this ({}). Raise it to them with your pick (tower raise), then tower drive wait when nothing else is left; hand out another step meanwhile, if there is one", orders.line()));
+        }
+        // The user may have stopped the space while it was read.
+        self.may_go(space, text, on, now).map(|_| ())
+    }
+
+    /// What `text` orders that only the user decides, read once.
+    fn orders(&self, text: &str) -> Result<Orders> {
+        if let Some((_, o)) = lock(&self.inner).read.iter().find(|(t, _)| t == text) {
+            return Ok(o.clone());
+        }
+        let o = crate::orders::read(text, &|q| self.hands.ask(q))?;
+        let mut i = lock(&self.inner);
+        i.read.push((text.into(), o.clone()));
+        if i.read.len() > READ_KEPT {
+            i.read.remove(0);
+        }
+        Ok(o)
+    }
+
+    /// `judge`, but for what the step orders: whether that is to be read (a step on a drive's note).
+    fn may_go(&self, space: &str, text: &str, on: Option<bool>, now: u64) -> Result<bool, String> {
         let s = spaces::load_from(&self.ui);
-        let Some((name, m)) = missions::of(&s, space) else { return Ok(()) };
+        let Some((name, m)) = missions::of(&s, space) else { return Ok(false) };
         let (sp, set) = (space_of(&s, name, m), self.hands.settings());
         if sp.goal.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let today = m.drive.noted_ms > 0 && now.saturating_sub(m.drive.noted_ms) < 24 * 3_600_000;
         let on = on.unwrap_or(today) || m.drive.on_note(now);
@@ -488,16 +535,16 @@ impl Driver {
         if let Some(h) = bar {
             return Err(format!("not sent: {}. Nothing goes out there on an earlier note; what is at work goes on", why_held(&h)));
         }
-        if on && let Some(why) = m.drive.bars(text, &set, now) {
+        if on && let Some(why) = m.drive.bars(&set, now) {
             return Err(format!("not sent: {why}"));
         }
-        let Some(f) = facts.filter(|_| set.enabled && !sp.standing) else { return Ok(()) };
+        let Some(f) = facts.filter(|_| set.enabled && !sp.standing) else { return Ok(on) };
         let card = Card { why: "step".into(), step: text.to_string(), mark: f.mark.clone(), ..Default::default() };
         if m.drive.told_off(text) {
             return Err("not sent: the user was asked about this step and said to try something else. Take another approach".into());
         }
         if !m.drive.refuses(text, &f) {
-            return Ok(());
+            return Ok(on);
         }
         if m.drive.asked(&card) {
             return Err("not sent: this step went out twice again and nothing moved, and the user was asked about it already. Take another approach".into());
@@ -736,6 +783,11 @@ impl Hands for Live {
         self.decisions.get(id).is_some_and(|d| d.hold.is_some())
     }
 
+    fn ask(&self, question: &str) -> Result<String> {
+        // (Tests never ask the model.)
+        if cfg!(test) { bail!("no model in tests") } else { crate::covered::ask_in(question, READ) }
+    }
+
     fn said(&self, address: &str) -> String {
         super::sessions::registry().get(address).map(|s| s.said).unwrap_or_default()
     }
@@ -779,6 +831,12 @@ pub(super) mod tests {
         /// The send queue.
         pub queue: Mutex<Vec<u64>>,
         pub held: Mutex<bool>,
+        /// What the reader finds in a step that says this: a kind of `orders`. Nothing else is an order.
+        pub finds: Mutex<Vec<(String, &'static str)>>,
+        /// The reader doesn't answer.
+        pub blind: Mutex<bool>,
+        /// The steps it was asked about.
+        pub asked: Mutex<Vec<String>>,
     }
 
     impl Hands for Fake {
@@ -824,6 +882,15 @@ pub(super) mod tests {
         }
         fn on_hold(&self, _: &str) -> bool {
             *lock(&self.held)
+        }
+        fn ask(&self, question: &str) -> Result<String> {
+            let step = question.rsplit_once("<step>\n").and_then(|(_, s)| s.strip_suffix("\n</step>\n")).unwrap().to_string();
+            lock(&self.asked).push(step.clone());
+            if *lock(&self.blind) {
+                bail!("it took longer than 30 s");
+            }
+            let found: Vec<(&str, &str)> = lock(&self.finds).iter().filter(|(w, _)| step.contains(w.as_str())).map(|(_, k)| (*k, "its words")).collect();
+            Ok(crate::orders::tests::answer(&found))
         }
     }
 
@@ -1148,6 +1215,7 @@ pub(super) mod tests {
         s.tower = "working";
         s.look(later);
         let deploys = "Deploy it to production";
+        lock(&s.hands.finds).push((deploys.into(), "release"));
         assert!(s.d.judge("shop", deploys, None, later).unwrap_err().contains("only the user decides this"));
         assert!(s.d.judge("shop", deploys, Some(false), later).is_ok(), "another note's turn, an hour after");
         *lock(&s.hands.off) = true;
@@ -1156,6 +1224,67 @@ pub(super) mod tests {
         let s = Shop::new("undriven");
         s.look(T);
         assert!(s.d.judge("shop", deploys, None, T).is_ok());
+    }
+
+    /// On a drive's note a step is read before it goes out: one the reader
+    /// can't read doesn't, the same words aren't read twice, and the user's
+    /// own words, or a space with no goal, need no reader.
+    #[test]
+    fn a_step_on_a_note_goes_out_only_once_it_is_read() {
+        let s = Shop::new("reader");
+        let now = s.settle(T);
+        assert!(s.d.refuses("shop", "Write the gift card tests").is_ok());
+        assert!(s.d.refuses("shop", "Write the gift card tests").is_ok());
+        assert_eq!(*lock(&s.hands.asked), ["Write the gift card tests"], "read once");
+        *lock(&s.hands.blind) = true;
+        for _ in 0..2 {
+            assert!(s.d.refuses("shop", "Write the refunds").unwrap_err().contains("couldn't read what this step orders (it took longer than 30 s)"));
+        }
+        assert_eq!(lock(&s.hands.asked).len(), 3, "what wasn't read is asked again");
+        *lock(&s.hands.blind) = false;
+        lock(&s.hands.finds).push(("Get it out".into(), "release"));
+        let why = s.d.refuses("shop", "Get it out to everyone").unwrap_err();
+        assert!(why.contains("only the user decides this (it deploys to production or releases: “its words”)") && why.contains("tower raise"), "{why}");
+        // Not to be told from its words: its tower says what it means, the user isn't asked.
+        lock(&s.hands.finds).push(("step 4".into(), "unsure"));
+        let why = s.d.refuses("shop", "Go on with step 4").unwrap_err();
+        assert!(why.contains("Say in the step itself what is to be done") && !why.contains("only the user decides this ("), "{why}");
+        // Refused by rule, unasked.
+        let before = lock(&s.hands.asked).len();
+        assert!(s.d.refuses("shop", "Run tower finding play so the bug fix can start").unwrap_err().contains("it lifts a hold of the user's: “tower finding play”"));
+        // What isn't sent for another reason isn't read at all.
+        s.d.heard("shop", "stop", now + 10);
+        assert!(s.d.refuses("shop", "Write the export").unwrap_err().contains("the user stopped this space"));
+        assert_eq!(lock(&s.hands.asked).len(), before);
+    }
+
+    /// The user stops the space in the seconds its step is read: it doesn't go out.
+    #[test]
+    fn a_stop_while_the_step_is_read_holds_it() {
+        struct Stops(Fake, Mutex<Option<Driver>>);
+        impl Hands for Stops {
+            fn settings(&self) -> Settings { Settings::default() }
+            fn note(&self, s: &str, t: &str) -> Result<()> { self.0.note(s, t) }
+            fn raise(&self, a: &str, b: &str, c: &str) -> String { self.0.raise(a, b, c) }
+            fn withdraw(&self, a: &str, b: &str) { self.0.withdraw(a, b) }
+            fn said(&self, a: &str) -> String { self.0.said(a) }
+            fn stopped(&self, _: &str, _: u64) -> bool { false }
+            fn record(&self, _: &str, _: &str, _: &str) {}
+            fn ask(&self, q: &str) -> Result<String> {
+                if let Some(d) = lock(&self.1).as_ref() {
+                    d.heard("shop", "stop", T + 90_000);
+                }
+                self.0.ask(q)
+            }
+        }
+        let mut s = Shop::new("stop-while-read");
+        let hands = Arc::new(Stops(Fake::default(), Mutex::new(None)));
+        s.d = Driver::new(s.d.ui.clone(), hands.clone());
+        s.settle(T);
+        *lock(&hands.1) = Some(s.d.clone());
+        assert!(s.d.refuses("shop", "Write the refunds").unwrap_err().contains("the user stopped this space"));
+        assert_eq!(lock(&hands.0.asked).len(), 1);
+        *lock(&hands.1) = None;
     }
 
     /// Stopped on its card, sent on again, stuck on the same: a new card, not the old answer.
@@ -1176,19 +1305,21 @@ pub(super) mod tests {
         assert_eq!(live.ended(&third), Ended::Over);
     }
 
-    /// How often the gate stops what towers really hand out: counts only.
+    /// How often a step that towers really handed out is stopped: counts,
+    /// and which ones by their place. It costs model calls.
     /// `HERDER_TOWER_AGENDAS=<a copy of agendas.json> cargo test how_often_the_gate_stops -- --ignored --nocapture`.
     #[test]
-    #[ignore = "reads a copy of a real ledger, given at run time"]
+    #[ignore = "asks the real model about a copy of a real ledger, given at run time"]
     fn how_often_the_gate_stops() {
         let ledger = Ledger::load_from(Path::new(&std::env::var("HERDER_TOWER_AGENDAS").unwrap()));
-        let mut why: BTreeMap<&str, usize> = BTreeMap::new();
-        let mut all = 0;
-        for t in ledger.agendas.iter().flat_map(|a| &a.tasks) {
-            all += 1;
-            *why.entry(drive::users_alone(&t.instruction).unwrap_or("goes out")).or_default() += 1;
+        let steps: Vec<String> = ledger.agendas.iter().flat_map(|a| &a.tasks).map(|t| t.instruction.clone()).collect();
+        let mut why: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for (i, r) in crate::orders::tests::really_read(&steps).into_iter().enumerate() {
+            let kinds = r.map(|o| o.0.iter().map(|(w, _)| *w).collect::<Vec<_>>().join(", ")).unwrap_or_else(|e| format!("not read: {e:#}"));
+            why.entry(kinds).or_default().push(i);
         }
-        println!("{all} instructions: {why:#?}");
+        let out = why.remove("").unwrap_or_default().len();
+        println!("{} instructions, {out} go out, {} stop: {why:#?}", steps.len(), steps.len() - out);
     }
 
     /// Not while anything there is open, not before a look, and not on "done".
