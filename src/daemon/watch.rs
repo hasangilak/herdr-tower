@@ -13,14 +13,14 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use super::book::{self, Book, Now, OpenJob, Owed, Pending, Watch};
+use super::book::{self, Book, Now, OpenJob, Owed, Pending, Stand, StandNow, Watch};
 use super::state::{AgentLine, Shared};
 use super::tts::Mouth;
 use crate::brain;
 use crate::config::{self, Alerts};
 use crate::hc::{self, SessionStatus};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 struct Seen {
     name: String,
     status: SessionStatus,
@@ -331,6 +331,38 @@ impl Watches {
         lock(&self.book).watches.keys().cloned().collect()
     }
 
+    /// A session's report went out while it stands at a prompt (`Stand`).
+    fn stands(&self, address: &str, stand: Stand) {
+        let mut b = lock(&self.book);
+        b.stands.insert(address.to_string(), stand);
+        Self::save(&b);
+    }
+
+    /// The stands to tell the user of now, taken out of the book with those
+    /// that are over (`look`: what becomes of one, asked outside the lock).
+    fn still_stand(&self, look: impl Fn(&str, &Stand) -> StandNow) -> Vec<(String, Stand)> {
+        let stands = lock(&self.book).stands.clone();
+        let done: Vec<(String, Stand, StandNow)> =
+            stands.into_iter().map(|(a, s)| (look(&a, &s), a, s)).filter(|(n, ..)| *n != StandNow::Wait).map(|(n, a, s)| (a, s, n)).collect();
+        if done.is_empty() {
+            return vec![];
+        }
+        let mut b = lock(&self.book);
+        let mut tell = vec![];
+        for (a, s, now) in done {
+            // (Over or another one by now: that one isn't this.)
+            if b.stands.get(&a) != Some(&s) {
+                continue;
+            }
+            b.stands.remove(&a);
+            if now == StandNow::Tell {
+                tell.push((a, s));
+            }
+        }
+        Self::save(&b);
+        tell
+    }
+
     /// Hands the outbox to `send`, outside the lock (it talks to Herdr);
     /// what it couldn't hand over stays for the next try.
     fn deliver(&self, send: impl FnMut(&mut Pending) -> bool) {
@@ -399,6 +431,7 @@ pub fn start(shared: Shared, mouth: Mouth, alerts: Alerts, watches: Watches, ask
                 *kicked = false;
                 drop(kicked);
                 r.deliver_now();
+                r.tell_stands(crate::history::now_ms());
             }
         })
         .ok();
@@ -1141,6 +1174,12 @@ impl Radar {
     /// (said out loud once meanwhile). From a space out of focus, a report
     /// on work the user asked for goes through, marked so; other news is held.
     fn deliver_now(&self) {
+        self.deliver_with(crate::tell::level(), &super::brains::note);
+    }
+
+    /// `deliver_now` at `level`, `note` handing each report to a brain (its
+    /// space, the words, whether they are for the record only).
+    fn deliver_with(&self, level: crate::tell::Level, note: &dyn Fn(Option<&str>, &str, bool) -> anyhow::Result<()>) {
         self.watches.deliver(|p| {
             // At its usage limit, a session is no error and doesn't wait for the user: the failover moves it, and says so once.
             if p.kind != "queue" && p.kind != "agenda" && matches!(p.status.as_str(), "error" | "blocked") && super::failover::at_limit(&p.address) {
@@ -1168,14 +1207,23 @@ impl Radar {
             // At a quiet level a finish, a delivery or other news is for the
             // record: the brain acts on it and nobody is told. What needs the
             // user (blocked, an error) is told at every level.
-            let level = crate::tell::level();
             // A wait the tower put in front of the user as a decision (told
             // once, in its own words): the plain "is waiting for you" beside
             // it is only written down.
             // (Or one it is blocked on that the user was told of already: 26 Nov, a trust prompt's
             // "needs you" and "is waiting for you" 2 s apart.)
             let decided = beside_decision(level, &p.status, lock(&self.waiting).contains(&p.address) || self.decisions.told_for(&p.address));
-            let record = crate::tell::for_record(level, &p.status) || decided;
+            // A session of this Mac at a prompt: the tower answers that itself, or shows it as a card. The
+            // plain line is told when it still stands there in a while, and nobody was asked (`tell_stands`).
+            let prompt = at_prompt(level, p);
+            let record = crate::tell::for_record(level, &p.status) || decided || prompt;
+            // (Not seen yet, just after a start: the next look says whether it stands there.)
+            if prompt && !p.spoken && self.blocked_now(&p.address) != Some(false) {
+                let line = format!("{} is {}", crate::names::shown(p.space.as_deref(), &p.name), say_status(&p.status));
+                let said = crate::names::notice(&p.speech, p.space.as_deref(), &p.name).1;
+                let stand = Stand { name: p.name.clone(), space: p.space.clone(), line, said, since_ms: p.at_ms };
+                self.watches.stands(&p.address, stand);
+            }
             let status_line = |p: &Pending| {
                 if p.kind == "queue" || p.kind == "pr" || p.kind == "agenda" {
                     return;
@@ -1185,7 +1233,7 @@ impl Radar {
             };
             // To the brain of its space, when that space has one that can take it; else the main brain.
             let space = p.space.clone().or_else(|| lock(&self.seen).get(&p.address).and_then(|s| s.space.clone()));
-            match super::brains::note(space.as_deref(), &crate::tell::note_at(level, &msg), record) {
+            match note(space.as_deref(), &crate::tell::note_at(level, &msg), record) {
                 Ok(()) => {
                     if !p.spoken {
                         status_line(p);
@@ -1208,6 +1256,30 @@ impl Radar {
                 }
             }
         });
+    }
+
+    /// Whether a session is blocked, as this run last saw it (None: not seen yet).
+    fn blocked_now(&self, address: &str) -> Option<bool> {
+        lock(&self.seen).get(address).map(|s| s.live && s.status == SessionStatus::Blocked)
+    }
+
+    /// The sessions that still stand at the prompt their report was about,
+    /// with no card for it: the user hears of them now, once.
+    fn tell_stands(&self, now_ms: u64) {
+        let told = self.watches.still_stand(|a, s| {
+            let dialogs: Vec<String> = self.asks.list().into_iter().filter(|q| q.session == a && q.kind != "text").map(|q| q.id).collect();
+            book::stand_now(s, now_ms, self.blocked_now(a), self.decisions.asks_about_prompt(a, &dialogs, s.since_ms))
+        });
+        for (a, s) in told {
+            eprintln!("[radar] {a} ({}) still stands at its prompt, and no card asks about it: told", s.name);
+            if self.held(&a, &s.name, s.space.as_deref(), &s.line, "blocked", "watch") {
+                continue;
+            }
+            self.shared.alert(&a, &s.line, "blocked");
+            if self.alerts.blocked {
+                self.mouth.needs_you(s.said, Some((a.as_str(), "blocked")));
+            }
+        }
     }
 
     /// A watch set just now: the session may have finished already (before
@@ -1411,6 +1483,14 @@ fn through_focus(msg: &str, space: &str, focus: &str) -> String {
     if msg.ends_with(crate::agenda::TOWERS_ONLY) { msg.to_string() } else { format!("{msg}{}", crate::spaces::out_of_focus(space, focus)) }
 }
 
+/// A report on a session of this Mac that stands at a prompt, at a quiet
+/// level. Not the first-run question (`trust_check`: it reports no status, so
+/// nobody could tell whether it still stands), nor another machine's session,
+/// whose prompts the tower doesn't read.
+fn at_prompt(level: crate::tell::Level, p: &Pending) -> bool {
+    level.quiet() && p.status == "blocked" && matches!(p.kind.as_str(), "watch" | "job") && !p.address.contains('/')
+}
+
 /// How a report found at start came about.
 fn down_why(status: &SessionStatus, was: &SessionStatus) -> String {
     let was = if *was == SessionStatus::Starting || was == status { String::new() } else { format!("; it was {was} when last seen") };
@@ -1460,6 +1540,119 @@ fn say_status(status: &str) -> &str {
 mod tests {
     use super::is_test;
     use serde_json::json;
+
+    /// A radar of a test's own: what the user is shown (its state), and what is said.
+    fn radar() -> (super::Radar, std::sync::mpsc::Receiver<crate::daemon::tts::Msg>) {
+        use std::sync::{Arc, Condvar, Mutex, OnceLock};
+        let (asks, decisions, _) = crate::daemon::asks::tests::deciding(|| crate::tell::Level::Decisions);
+        let shared = crate::daemon::state::Shared::new(crate::daemon::state::State::new("ptt", "test", "test"));
+        let mute = crate::config::state_dir().join("no-mute-here");
+        let (mouth, said) = crate::daemon::tts::Mouth::for_test(Arc::new(crate::daemon::lan::hub::Hub::default()), mute);
+        let watches = super::Watches {
+            book: Arc::new(Mutex::new(super::Book::default())),
+            radar: Arc::new(OnceLock::new()),
+            sending: Arc::default(),
+            kick: Arc::new((Mutex::new(false), Condvar::new())),
+        };
+        (super::Radar { shared, mouth, alerts: Default::default(), watches, asks, decisions, seen: Arc::default(), waiting: Arc::default(), written: Arc::default() }, said)
+    }
+
+    /// A watched session stops at a prompt. The tower answers it, or shows it
+    /// as a card in its own words: the plain "is waiting for you" is only
+    /// written down. The user hears it when the session still stands there
+    /// a good two minutes later and nobody asked them.
+    #[test]
+    fn a_prompt_is_told_plainly_only_when_it_still_stands_and_nobody_asked() {
+        use super::book::STANDS_MS;
+        use crate::hc::SessionStatus;
+        use crate::tell::Level::{Decisions, Everything};
+        let see = |r: &super::Radar, a: &str, status: &str| {
+            let s = super::Seen { name: "menu".into(), live: true, app: "claude-code".into(), status: status.into(), ..Default::default() };
+            super::lock(&r.seen).insert(a.into(), s);
+            r.watches.seen(a, &SessionStatus::from(status));
+        };
+        // Its report goes out as it stops at the prompt; what its space's tower was given.
+        let stops = |r: &super::Radar, a: &str, level, there: bool| {
+            see(r, a, "blocked");
+            super::lock(&r.watches.book).watches.insert(a.into(), super::Watch { note: "the menu".into(), ..Default::default() });
+            assert!(r.fire_watch(a, "menu", Some("shop".into()), &SessionStatus::Blocked, ""));
+            let given = std::cell::RefCell::new(vec![]);
+            r.deliver_with(level, &|_, text, record| {
+                given.borrow_mut().push((text.to_string(), record));
+                if there { Ok(()) } else { anyhow::bail!("brain-blocked") }
+            });
+            given.into_inner()
+        };
+        let shown = |r: &super::Radar| r.shared.get().alerts.iter().map(|a| (a.terminal.clone(), a.text.clone())).collect::<Vec<_>>();
+        let line = |a: &str| vec![(a.to_string(), "shop \u{203a} menu is waiting for you".to_string())];
+        let now = crate::history::now_ms();
+        let (soon, later) = (now + STANDS_MS / 2, now + STANDS_MS + 60_000);
+
+        // Its space's tower has it at once, for the record; the user nothing, not even when that tower is busy.
+        for there in [true, false] {
+            let (r, said) = radar();
+            let given = stops(&r, "tw-p1", Decisions, there);
+            assert_eq!((given.len(), given[0].1), (1, true), "{given:?}");
+            assert!(given[0].0.starts_with("[watch] tw-p1 (menu) is now blocked."), "{given:?}");
+            r.tell_stands(soon);
+            assert!(shown(&r).is_empty() && said.try_recv().is_err());
+            // It still stands there: told, said, and once.
+            r.tell_stands(later);
+            r.tell_stands(later + STANDS_MS);
+            assert_eq!(shown(&r), line("tw-p1"));
+            assert!(matches!(said.try_recv(), Ok(crate::daemon::tts::Msg::Alert { yours: true, .. })) && said.try_recv().is_err());
+        }
+
+        // Answered meanwhile (the tower's own yes): never told. A prompt it stops at later isn't this one.
+        let (r, said) = radar();
+        stops(&r, "tw-p1", Decisions, true);
+        see(&r, "tw-p1", "working");
+        see(&r, "tw-p1", "blocked");
+        r.tell_stands(later);
+        assert!(shown(&r).is_empty() && said.try_recv().is_err());
+
+        // Found at a start, before this run looked at the session: the first look says.
+        for (status, told) in [("blocked", 1), ("idle", 0)] {
+            let (r, _) = radar();
+            super::lock(&r.watches.book).watches.insert("tw-p1".into(), super::Watch::default());
+            assert!(r.fire_watch("tw-p1", "menu", Some("shop".into()), &SessionStatus::Blocked, ""));
+            r.deliver_with(Decisions, &|_, _, _| Ok(()));
+            r.tell_stands(later);
+            assert!(shown(&r).is_empty(), "nobody looked yet");
+            see(&r, "tw-p1", status);
+            r.tell_stands(later);
+            assert_eq!(shown(&r).len(), told, "{status}");
+        }
+
+        // A card asks about it: that is what the user hears. A merge card of its PR is about something else.
+        let (r, _) = radar();
+        stops(&r, "tw-p1", Decisions, true);
+        let prs = [crate::daemon::decisions::tests::pr(7, "dev", "tw-p1")];
+        r.decisions.sync_prs(&prs);
+        r.decisions.tells(&r.decisions.for_prs(&prs), true);
+        assert!(r.decisions.told_for("tw-p1"), "the user was told of the merge");
+        stops(&r, "tw-p2", Decisions, true);
+        r.decisions.blocked(Some("shop".into()), crate::decisions::Who::new("tw-p2", "menu"), "Needs you: it shows a menu");
+        r.tell_stands(later);
+        assert_eq!(shown(&r), line("tw-p1"));
+
+        // A question from the end of an earlier turn is still open: it isn't about the prompt either.
+        let (r, _) = radar();
+        let ask = "Which of the two menus should I print?";
+        r.asks.waiting("tw-p1", "menu", None, ask, ask, "", false).unwrap();
+        stops(&r, "tw-p1", Decisions, true);
+        r.tell_stands(later);
+        assert_eq!(shown(&r), line("tw-p1"));
+
+        // Another machine's session, whose prompts the tower doesn't read, and a tower that tells everything: at once, as before.
+        for (a, level) in [("box/tw-p1", Decisions), ("tw-p1", Everything)] {
+            let (r, _) = radar();
+            assert!(!stops(&r, a, level, true)[0].1);
+            assert_eq!(shown(&r), line(a));
+            r.tell_stands(later);
+            assert_eq!(shown(&r).len(), 1, "{a}: once");
+        }
+    }
 
     #[test]
     fn a_note_only_for_the_tower_isnt_passed_on_from_a_space_out_of_focus() {

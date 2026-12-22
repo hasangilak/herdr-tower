@@ -737,6 +737,14 @@ is asked for, and `state.json` carries them marked `muted: true`.
   levels the tower says it itself, the plain "<name> is waiting for you"
   beside it is only written down, and the brain's `[watch]` note says the
   tower has put it to the user and not to raise it again.
+- A watched session of this Mac that stops at a prompt: the tower answers it
+  itself, or shows it as a card in its own words, so at the quiet levels that
+  plain line is only written down, too. When the session still stands there
+  two and a half minutes later and no open card asks about that prompt, the line is told
+  then, once (`Stand` in `src/daemon/book.rs`, kept in `watches.json`). The
+  merge card of its PR, or a question from the end of an earlier turn, is
+  about something else. A session on another machine is told of at once: the
+  tower doesn't read its prompts.
 - A merge decision made beside a wait for something else (a session asks
   for a review of its PR) is in the queue without a sentence of its own.
 - What is open when the daemon starts was told by the run before: nothing
