@@ -2202,11 +2202,14 @@ fn assess(t: &Task, f: &Facts, now: u64) -> Vec<Assessed> {
     let until = next_ms.unwrap_or(u64::MAX);
     let hook = f.hook.as_ref();
     // What a turn ends with is about that turn: one under way before this went in says nothing
-    // about it. (When it began isn't known: its hook was missed. Then its words count.)
-    let own = hook.filter(|h| fresh || h.prompt_ms == 0 || h.prompt_ms + TURN_SLACK_MS >= since);
+    // about it. When its own turn's start isn't known, because that hook was missed, its words
+    // count: no start is known at all, or Herdr counted a turn after this went in, and it is over.
+    // (`finished` alone is less: no count is known, or it was typed into the turn under way.)
+    let counted = taken_q && finished_q;
+    let own = hook.filter(|h| fresh || counted || h.prompt_ms == 0 || h.prompt_ms + TURN_SLACK_MS >= since);
     let claim = own.filter(|h| !h.said.trim().is_empty() && h.said_ms >= from && h.said_ms < until).map(|h| h.said.clone());
     let failed_turn = own.filter(|h| h.event == "stop-failed" && h.event_ms >= from && h.event_ms < until);
-    let taken = taken_q || hook.is_some_and(|h| h.prompt_ms >= from || h.said_ms >= from);
+    let taken = taken_q || (finished_q && turn_known) || own.is_some_and(|h| h.prompt_ms >= from || h.said_ms >= from);
     let replaced = matches!(&f.live, Some(Live::Here { created_ms: Some(c), .. }) if t.created_ms.is_some_and(|was| was != *c));
     // Its turn ended with a message: what that says decides.
     let judged = |out: &mut Vec<Assessed>, said: String| {
@@ -3687,6 +3690,85 @@ mod tests {
         let task = l.register(&reg, &Heard::default(), now).unwrap().task;
         l.step(&[(task.clone(), Facts { queue: delivered("t5", now), live: here(SessionStatus::Idle), hook: turn(0, about, now + 90_000), ..Default::default() })].into(), now + 91_000);
         assert_eq!(l.task(&task).unwrap().state, TaskState::Verified);
+    }
+
+    fn oars(l: &mut Ledger, now: u64) -> String {
+        let reg = Reg { queue_id: 7, session: "t5".into(), name: "shed".into(), text: "Paint the boat shed green, and hang the oars on the north wall.".into(), tag: Tag::default(), session_space: None };
+        l.register(&reg, &Heard::default(), now).unwrap().task
+    }
+
+    /// The prompt hook of its own turn never came (the tower knows an older turn's start), but
+    /// Herdr counted that turn: taken, and over.
+    #[test]
+    fn a_turn_whose_start_was_missed_still_says_how_it_went() {
+        let now = 10_000_000;
+        for (said, want) in [("Done: the boat shed is green, and the oars hang on the north wall.", TaskState::Verified), ("I couldn't paint the boat shed: there is no green paint left.", TaskState::Failed)] {
+            let mut l = Ledger::default();
+            let task = oars(&mut l, now);
+            let queue = QueueFact::Delivered { session: "t5".into(), at_ms: now, turn_before: Some(3), taken: true, finished: true, next_ms: None };
+            let hook = Some(HookFact { prompt_ms: now - 3_600_000, ..hook_said(said, now + 90_000).unwrap() });
+            for at in [now + 91_000, now + 91_000 + NO_WORD_MS] {
+                l.step(&[(task.clone(), Facts { queue: queue.clone(), live: here(SessionStatus::Idle), hook: hook.clone(), ..Default::default() })].into(), at);
+            }
+            let t = l.task(&task).unwrap();
+            assert_eq!(t.state, want, "{}", t.why);
+        }
+    }
+
+    /// Only the turn before it ended after it went in; the session never took it.
+    #[test]
+    fn an_instruction_never_taken_is_sent_again_though_the_turn_before_ended_after_it() {
+        let now = 10_000_000;
+        let mut l = Ledger::default();
+        let task = oars(&mut l, now);
+        let queue = QueueFact::Delivered { session: "t5".into(), at_ms: now, turn_before: Some(3), taken: false, finished: false, next_ms: None };
+        let hook = Some(HookFact { prompt_ms: now - 60_000, ..hook_said("The roof is fixed.", now + 300).unwrap() });
+        let mut acts = vec![];
+        for at in [now + 400, now + NO_WORD_MS + 1_000, now + REPROMPT_MS + 1_000] {
+            acts.extend(l.step(&[(task.clone(), Facts { queue: queue.clone(), live: here(SessionStatus::Idle), hook: hook.clone(), ..Default::default() })].into(), at));
+        }
+        let t = l.task(&task).unwrap();
+        assert!(matches!(&acts[..], [Action::Reprompt { .. }]), "{:?} \"{}\"", t.state, t.said);
+    }
+
+    /// The queue calls a hand-over finished without a turn of its own, too: it was typed into the turn
+    /// under way, or no count is known. What that turn ended with is still about something else.
+    #[test]
+    fn a_turn_nobody_counted_ticks_nothing_off() {
+        let now = 10_000_000;
+        for turn_before in [Some(4), None] {
+            let mut l = Ledger::default();
+            let task = oars(&mut l, now);
+            let queue = QueueFact::Delivered { session: "t5".into(), at_ms: now, turn_before, taken: false, finished: true, next_ms: None };
+            let hook = Some(HookFact { prompt_ms: now - 60_000, ..hook_said("Done: the jetty photos are uploaded.", now + 5_000).unwrap() });
+            let mut acts = vec![];
+            let mut at = |l: &mut Ledger, at: u64| acts.extend(l.step(&[(task.clone(), Facts { queue: queue.clone(), live: here(SessionStatus::Idle), hook: hook.clone(), ..Default::default() })].into(), at));
+            at(&mut l, now + 6_000);
+            let t = l.task(&task).unwrap();
+            assert_eq!((t.state, t.said.as_str()), (TaskState::Running, ""), "{turn_before:?}");
+            // (Two minutes from the first look.)
+            at(&mut l, now + 6_000 + NO_WORD_MS);
+            let t = l.task(&task).unwrap();
+            assert!(t.state == TaskState::DoneClaimed && t.said.starts_with("(it finished"), "{turn_before:?}: its tower looks: {:?} {}", t.state, t.said);
+            if turn_before.is_some() {
+                // It went into that turn, as far as the queue can tell: not typed a second time.
+                at(&mut l, now + REPROMPT_MS + 1_000);
+                assert!(!acts.iter().any(|a| matches!(a, Action::Reprompt { .. })));
+            }
+        }
+    }
+
+    /// A session that is gone: what it said before it exited, its own turn's start missed.
+    #[test]
+    fn the_last_words_of_a_session_that_exited_count_when_its_turns_start_was_missed() {
+        let now = 10_000_000;
+        let mut l = Ledger::default();
+        let task = oars(&mut l, now);
+        let queue = QueueFact::Delivered { session: "t5".into(), at_ms: now, turn_before: Some(3), taken: true, finished: true, next_ms: None };
+        let hook = Some(HookFact { prompt_ms: now - 3_600_000, ..hook_said("Done: the boat shed is green, and the oars hang on the north wall.", now + 90_000).unwrap() });
+        l.step(&[(task.clone(), Facts { queue, live: Some(Live::Exited), hook, ..Default::default() })].into(), now + 91_000);
+        let t = l.task(&task).unwrap();
+        assert_eq!(t.state, TaskState::Verified, "{}", t.why);
     }
 
     /// The user asks a space's tower for something in its own terminal, and
