@@ -1307,7 +1307,7 @@ mod tests {
         let r = rig("merge-token");
         let gone = |ms: u64| r.tower.decisions.meant("o/app#12", &json!({ "by": "phone:d9", "tells": true, "token_ms": ms }));
         assert!(matches!(gone(180), Err(Refused::Soon(s)) if (s.shown_ms, s.need_ms) == (180, 700)));
-        assert_eq!(gone(700), Ok(()));
+        assert_eq!(gone(600), Ok(()), "as long as the app's own sheet waits");
         // What the app says itself goes first.
         let says = json!({ "by": "phone:d9", "tells": true, "token_ms": 5_000, "shown_ms": 90 });
         assert!(r.tower.decisions.meant("o/app#12", &says).is_err());
