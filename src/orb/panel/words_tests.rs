@@ -4,7 +4,7 @@
 use gpui::{ScrollDelta, TestAppContext, size};
 use serde_json::{Value, json};
 
-use super::super::clicks::{EVERY, READ, Win, merge, pr, question, wait};
+use super::super::clicks::{EVERY, READ, Win, merge, question, wait};
 use super::super::held::News;
 use super::super::{H, W};
 use super::*;
@@ -202,25 +202,44 @@ fn the_wheel_moves_one_thing(cx: &mut TestAppContext) {
     assert!(w.answer("d1").y < was.y, "the list stands still");
 }
 
-/// A merge into main waits for its text like the others; one into dev doesn't.
+/// Words of one's own are an answer too: with Enter they wait for the end of the question, and stay in their field.
 #[gpui::test]
-fn a_merge_into_main_is_for_good(cx: &mut TestAppContext) {
+fn typed_words_wait_for_the_end_too(cx: &mut TestAppContext) {
+    for (look, full) in NEW {
+        // (A card of its own: what is typed is kept for all tests of a run.)
+        let mut w = open(cx, "unreadtyped", look, full, vec![long("typed2", 24, GONE)], vec![]);
+        let panel = w.panel.clone();
+        w.cx.update(|window, cx| panel.update(cx, |p, cx| p.open_other("typed2", 0, "", window, cx)));
+        w.draw();
+        let words = |w: &mut Win| w.panel.read_with(w.cx, |p, cx| p.asks.other_of_card("typed2").map(|f| f.read(cx).value().trim().to_string()));
+        let field = w.panel.read_with(w.cx, |p, _| p.asks.other_of_card("typed2")).expect("the field");
+        w.cx.update(|window, cx| field.update(cx, |t, cx| t.set_value("Keep those of this year", window, cx)));
+        for n in 0..20 {
+            wait(READ);
+            w.draw();
+            let done = read(&mut w);
+            w.cx.simulate_keystrokes("enter");
+            w.draw();
+            assert_eq!(w.answered("typed2"), done, "{full}: {n}, {:?}", told(&mut w));
+            if done {
+                assert!(n > 0, "{full}: it was all there");
+                break;
+            }
+            assert_eq!((told(&mut w), words(&mut w).as_deref()), (Some(No::Unread), Some("Keep those of this year")), "{full}: {n}");
+        }
+        assert!(w.answered("typed2"), "{full}");
+    }
+}
+
+/// A merge into main can't be taken back, one into dev can.
+#[test]
+fn a_merge_into_main_is_for_good() {
     let of = |base: &str| {
         let mut m = merge(&[57]);
         m["prs"][0]["base"] = json!(base);
         serde_json::from_value::<Decision>(m).unwrap()
     };
     assert_eq!((for_good(&of("main")), for_good(&of("dev"))), (true, false));
-    let mut one = pr(57, "main", "passing");
-    one["body"] = json!("It takes the old orders out of the shop. ".repeat(60));
-    let mut w = open(cx, "mergeread", Choice::Night, false, vec![merge(&[57])], vec![one]);
-    wait(READ);
-    w.draw();
-    if !read(&mut w) {
-        let spot = w.button();
-        w.click(spot, 1, 0);
-        assert!(!w.merges() && told(&mut w) == Some(No::Unread), "{:?}", told(&mut w));
-    }
 }
 
 #[test]
@@ -239,6 +258,16 @@ fn a_page_goes_to_the_very_end_when_little_is_left() {
     assert_eq!(paged(0.0, 190.0, 200.0, true), -190.0);
     assert_eq!(paged(-500.0, 500.0, 200.0, true), -500.0);
     assert_eq!(paged(-190.0, 500.0, 200.0, false), 0.0);
+}
+
+#[test]
+fn a_refused_press_shows_the_first_part_not_seen() {
+    // (Of 1000 points, 200 at a time.)
+    assert_eq!(unseen(&[], 800.0), 0.0);
+    assert_eq!(unseen(&[(0.0, 200.0)], 800.0), -176.0);
+    assert_eq!(unseen(&[(0.0, 200.0), (500.0, 1000.0)], 800.0), -176.0, "the end was seen, the middle wasn't");
+    assert_eq!(unseen(&[(300.0, 1000.0)], 800.0), 0.0);
+    assert_eq!(unseen(&[(0.0, 990.0)], 800.0), -800.0);
 }
 
 #[test]

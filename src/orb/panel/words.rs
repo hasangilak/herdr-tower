@@ -110,6 +110,18 @@ fn paged(at: f32, max: f32, high: f32, on: bool) -> f32 {
     }
 }
 
+/// Where a text of which `max` is out of view goes for the first part of it
+/// that wasn't on screen, when `was` were.
+fn unseen(was: &[(f32, f32)], max: f32) -> f32 {
+    match was.first() {
+        Some((from, to)) if *from <= 1.0 => match AGAIN - to {
+            to if to < AGAIN - max => -max,
+            to => to.min(0.0),
+        },
+        _ => 0.0,
+    }
+}
+
 /// How a text `high` high lies in a window of `view`, when it was drawn as
 /// `fit` and the rest of the card left it `room`.
 fn fitted(fit: Fit, room: f32, high: f32, view: f32) -> Fit {
@@ -329,9 +341,12 @@ impl Panel {
 
     /// An answer was refused because there is more to read: that is shown.
     pub(super) fn read_on(&mut self, cx: &mut Context<Self>) {
-        if f32::from(self.words.scroll.max_offset().y) > 0.5 {
-            // (At its end with something above unseen: from the top.)
-            self.words_on(cx);
+        let max = f32::from(self.words.scroll.max_offset().y);
+        if max > 0.5 {
+            // (Told twice before it is drawn, it is there all the same: no part is passed over.)
+            let to = unseen(&self.words.seen.borrow().was, max);
+            self.words.scroll.set_offset(point(px(0.0), px(to)));
+            cx.notify();
         } else {
             // The card is longer than the window: from its first line.
             self.kept.to_its_top();
@@ -341,4 +356,5 @@ impl Panel {
 }
 
 #[cfg(test)]
+#[path = "words_tests.rs"]
 mod tests;
