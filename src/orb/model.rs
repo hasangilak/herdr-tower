@@ -737,6 +737,7 @@ impl GoalStep {
             "you" => "set by you",
             "launch" => "set at launch",
             "tower" => "set by the tower",
+            "note" => "changed, not on your word",
             _ => "set",
         }
     }
@@ -837,9 +838,95 @@ impl Driving {
         }
     }
 
+    /// What its one button does now.
+    pub fn button(&self) -> DriveWord {
+        match self.can_stop() {
+            true => DriveWord::Stop,
+            false if self.state == "finished" => DriveWord::Again,
+            false => DriveWord::Go,
+        }
+    }
+
     /// The user can stop it, or (stopped, stuck, or said to be met) send it on.
     pub fn can_stop(&self) -> bool {
         matches!(self.state.as_str(), "driving" | "held" | "yours")
+    }
+}
+
+/// The word on a space's drive button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DriveWord {
+    Stop,
+    Go,
+    /// The goal is met: asked first, since what was shown is checked anew.
+    Again,
+}
+
+/// The drive button of one space, as the window has shown it: "Stop
+/// driving" and "Drive it again" stand in the same place, so a second press
+/// must never undo the first.
+#[derive(Debug, Clone, Default)]
+pub struct DriveButton {
+    /// The word it shows, since when (ms).
+    shown: Option<(DriveWord, u64)>,
+    /// The word pressed, and when: waiting for the state to follow.
+    sent: Option<(DriveWord, u64)>,
+    /// Asked whether to work on a met goal again.
+    pub asking: bool,
+}
+
+/// A button whose word has just changed takes no press this long.
+pub const UNREAD_MS: u64 = 600;
+
+/// What a press on it does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrivePress {
+    Nothing,
+    /// Ask first.
+    Ask,
+    Run(&'static str),
+}
+
+impl DriveButton {
+    /// The state says `word` now: what the button reads.
+    pub fn show(&mut self, word: DriveWord, now: u64) -> &'static str {
+        if self.shown.is_none_or(|(w, _)| w != word) {
+            // (First seen: nothing changed under anybody's pointer.)
+            let at = if self.shown.is_none() { 0 } else { now };
+            *self = DriveButton { shown: Some((word, at)), ..Default::default() };
+        }
+        // (It never did: pressed again, then.)
+        self.sent = self.sent.filter(|(_, at)| now.saturating_sub(*at) < 30_000);
+        match (self.sent.map(|(w, _)| w), word) {
+            (Some(DriveWord::Stop), _) => "Stopping…",
+            (Some(_), _) => "Starting…",
+            (None, DriveWord::Stop) => "Stop driving",
+            (None, _) => "Drive it again",
+        }
+    }
+
+    /// Pressed. `yes`: the answer to its question.
+    pub fn press(&mut self, yes: bool, now: u64) -> DrivePress {
+        let Some((word, at)) = self.shown else { return DrivePress::Nothing };
+        if self.sent.is_some() || now.saturating_sub(at) < UNREAD_MS {
+            return DrivePress::Nothing;
+        }
+        if word == DriveWord::Again && !yes {
+            // (The question's own button comes up under the pointer: the same wait for it.)
+            (self.asking, self.shown) = (true, Some((word, now)));
+            return DrivePress::Ask;
+        }
+        (self.sent, self.asking) = (Some((word, now)), false);
+        DrivePress::Run(if word == DriveWord::Stop { "stop" } else { "go" })
+    }
+
+    /// The command failed: it can be pressed again.
+    pub fn failed(&mut self) {
+        self.sent = None;
+    }
+
+    pub fn waits(&self) -> bool {
+        self.sent.is_some()
     }
 }
 

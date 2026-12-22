@@ -222,6 +222,9 @@ pub struct Change {
     pub why: String,
 }
 
+/// Who changed a goal: a space's tower on a note of the tower's, or a session; not on the user's words.
+pub const BY_NOTE: &str = "note";
+
 impl Change {
     pub fn by(who: &str) -> Change {
         Change { by: who.to_string(), ..Default::default() }
@@ -1047,6 +1050,13 @@ pub fn set_goal(space: &str, goal: Option<&str>, done_when: Option<&str>, by: Op
 /// `tower space goal <space> ["<goal>"] [--done-when "<…>"] [--by you]` (and
 /// `tower space agenda`): with neither, it prints the goal and its history.
 pub fn cmd_goal(space: String, goal: Option<String>, done_when: Option<String>, by: Option<String>) -> Result<()> {
+    // Asked of the daemon, whatever `--by` says: a tower on a note, or a session, isn't on the user's word.
+    // (What counts as done is then still what they set: `drive::Drive::agreed`.)
+    let theirs = || match crate::protocol::is_running() {
+        true => crate::protocol::send(&crate::protocol::Request::UsersWord { from: crate::peers::giver() }).is_ok_and(|r| r.ok),
+        false => true,
+    };
+    let by = if (goal.is_some() || done_when.is_some()) && !theirs() { Some(BY_NOTE.to_string()) } else { by };
     let v = set_goal(&space, goal.as_deref(), done_when.as_deref(), by.as_deref())?;
     let name = v["space"].as_str().unwrap_or("");
     let done = v["done_when"].as_str().filter(|d| !d.is_empty()).map(|d| format!(" Done when: {d}.")).unwrap_or_default();

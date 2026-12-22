@@ -360,12 +360,14 @@ pub struct Turn {
     /// anything else (a note of the tower's, a finding, a plan's): Some(false);
     /// not known (nothing given to it since the tower started): None.
     pub user: Option<bool>,
+    /// A `[drive]` note: what it hands out is a step of its space's drive.
+    pub drive: bool,
 }
 
 impl Turn {
     /// The turn a prompt begins.
     pub fn of_prompt(prompt: &str) -> Turn {
-        Turn { watch: is_news_prompt(prompt), note: is_note_prompt(prompt), question: is_question_prompt(prompt), user: Some(from_the_user(prompt)) }
+        Turn { watch: is_news_prompt(prompt), note: is_note_prompt(prompt), question: is_question_prompt(prompt), user: Some(from_the_user(prompt)), drive: is_drive_prompt(prompt) }
     }
 }
 
@@ -415,6 +417,11 @@ fn from_the_user(text: &str) -> bool {
 /// (`[session]`, see `peers`). A turn that starts with one is a note turn.
 pub fn is_note_prompt(text: &str) -> bool {
     !from_the_user(text) && NOTE_TAGS.iter().any(|tag| text.contains(tag))
+}
+
+/// A drive's note (`crate::drive`).
+fn is_drive_prompt(text: &str) -> bool {
+    !from_the_user(text) && text.contains(crate::drive::TAG)
 }
 
 /// What a note starts with (`[space]`: a space is ready to close and wants
@@ -521,7 +528,7 @@ pub fn note_to(to: &Target, text: &str, record: bool) -> Result<()> {
     }
     // A busy brain takes it after its turn; the transcript says when.
     if status.as_deref() != Some("working") {
-        set_turn(&to.name, Turn { watch: is_news_prompt(text), note: is_note_prompt(text), question: text.starts_with("[question") || text.starts_with("[behaviors]"), user: Some(from_the_user(text)) });
+        set_turn(&to.name, Turn { watch: is_news_prompt(text), note: is_note_prompt(text), question: text.starts_with("[question") || text.starts_with("[behaviors]"), user: Some(from_the_user(text)), drive: is_drive_prompt(text) });
     }
     Ok(())
 }
@@ -738,12 +745,12 @@ mod tests {
         assert_eq!(turn_of(own), Turn::default(), "nothing known: an answer to the user");
         set_turn(own, Turn::of_prompt("[watch] t5 (app) is now done. You had asked it: x."));
         set_turn(main, Turn::of_prompt("[voice] what's left? [radar] t5 app: done"));
-        assert_eq!(turn_of(own), Turn { watch: true, note: true, question: false, user: Some(false) });
+        assert_eq!(turn_of(own), Turn { watch: true, note: true, question: false, user: Some(false), drive: false });
         assert_eq!(turn_of(main), Turn { user: Some(true), ..Turn::default() }, "the other brain's note doesn't make this one's turn a note: the user's words");
         set_turn(main, Turn::of_prompt("[question] t5 q1 {}"));
         assert_eq!((turn_of(main).question, turn_of(own).question), (true, false));
         set_turn(own, Turn::of_prompt("[session] From Shop › api (t5): the build is green"));
-        assert_eq!(turn_of(own), Turn { watch: false, note: true, question: false, user: Some(false) });
+        assert_eq!(turn_of(own), Turn { watch: false, note: true, question: false, user: Some(false), drive: false });
         forget_turn(own);
         forget_turn(main);
         assert_eq!((turn_of(own), turn_of(main)), (Turn::default(), Turn::default()));

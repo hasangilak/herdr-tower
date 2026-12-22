@@ -974,8 +974,19 @@ question, or with `tower drive met` / `done` / `wait`.
 - **Never**: a space that is standing, muted, ready, quiet, closed or about
   to be closed; one with no goal, or with no tower of its own (`[brains]
   per_space` off); one the user stopped, by `tower drive stop`, the view's
-  button, a plain "stop"/"pause" typed in the space, or Esc in one of its
-  sessions. Their words are kept, and it stays stopped until "go".
+  button, a plain "stop"/"pause"/"wait"/"leave it for now" typed in the
+  space (`word_of`, German too), or Esc in one of its sessions. Their words
+  are kept, and it stays stopped until "go". One that names a later time
+  ("continue tomorrow") is no go.
+- **A stop holds for everything not yet sent**: the button, the words, the
+  stuck card, `tower drive off`, a mute, a close and Esc alike. The space's
+  tower is told, once, and the steps it handed out on a note that still wait
+  in the send queue are taken out (`Driver::halt`); each is also looked at
+  again as it goes in (its queue key `drive:<space>`, `Driver::halted`). A
+  step on a note its tower has already is refused, with why
+  (`Driver::judge`). What sessions are at work on goes on.
+- **Words that are no plain stop or go**: no note until the space's tower
+  has had its turn on them (15 minutes at most).
 - **Waiting for the user**: with `tower drive wait`, no note until one of
   the decisions open there is answered.
 - **The same step** handed out twice with nothing moved since is refused
@@ -986,22 +997,45 @@ question, or with `tower drive met` / `done` / `wait`.
   card goes by itself once something moves, the goal is met, or the user
   says "go on". What the tower hands out on the user's own words is shown
   as the step, and never counted.
-- **The cap**: `notes_per_day` (24) a space. None while any account is at
+- **The stuck card's answer** (`Drive::answered`): "Try something else" (that
+  step isn't sent again), "Stop driving here", or their own words, which are
+  a stop or a go when they read as one, and else stand in the next note word
+  for word. Dismissed, it is a stop that new work of theirs there lifts too.
+  Once answered it never comes again for the same reason: the view says it
+  is still stuck.
+- **What only the user decides** never goes out on a note
+  (`drive::users_alone`: production, main, a migration, secrets, money,
+  infrastructure, deleting, a hold of theirs), however its tower reads the
+  note: the step is refused, and its tower told to raise it. The rule is
+  that of questions (`questions::reason_of`), less a session's daily work:
+  its branch pushed, its PR into dev, dev merged into its branch, a dev
+  deploy. It reads words, so a step that only names such a thing is refused
+  too.
+- **The cap**: `notes_per_day` (24) notes a space, and as many steps on them;
+  the view says so. None while any account is at
   `usage_stop` (90) percent of its 5-hour or weekly limit, or out of usage.
 - **The paused bug queue** stays paused: `tower finding play` takes the
   user's word (`peers::Caller`, "Who is calling" below), and so do `tower
-  drive stop` and `go`: a tower on a note and an agent session are refused.
-  A caller that can't be named may stop a space, not start one.
+  drive stop`, `go` and `on`: a tower on a note and an agent session are
+  refused. A caller that can't be named may stop a space, not start one;
+  `tower drive off` is anyone's.
 - A note not answered is sent again after 15 minutes. One the space's tower
   can't take isn't counted, and never goes to the main tower.
 
 A step is what the space's tower queues or starts on such a note; the
 latest is shown in the space's view as the next step. `tower drive done` is
-refused while a done-when isn't shown or anything there is still open. When
+refused while a done-when isn't shown or anything there is still open: a
+session at work or on a question, a decision (one on hold too), a task, a PR
+on its way; and before the first look after a start. It says what. Evidence
+that only says "done", or repeats the condition, isn't taken. What is owed
+is the done-when the user last set or saw (`Drive::agreed`): a condition the
+space's own tower took out on a note still has to be shown. When
 the goal or its done-when changes after that, the space is open again, its
 closing report is dropped (a new one is written at the end), what was shown
 stays shown, and it is driven on. "Drive it again" in the view (`tower
-drive go`) opens it too, with every done-when to be shown anew.
+drive go`) opens it too, with every done-when to be shown anew; the button
+asks first. It is the button "Stop driving" was: no press counts for 600 ms
+after its word changed, and it says "Stopping…" until the state follows.
 
 In `spaces.json` a mission keeps it as `drive`; in `missions` of
 `state.json` it reads:

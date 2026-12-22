@@ -716,8 +716,10 @@ impl Panel {
                     .into_any_element(),
             );
         }
-        // What the last command for this space said, if it failed.
-        items.extend(self.said(&place));
+        // What the last command for this space said, if it failed (by its drive button, when it has one).
+        if m.drive.is_none() || m.standing || m.goal.trim().is_empty() || editing_goal {
+            items.extend(self.said(&place));
+        }
         if m.follow {
             items.push(eff("Following. This space’s results reach you as they land."));
         }
@@ -1278,8 +1280,31 @@ impl Panel {
             "driving" | "finished" => rgb(CYAN).into(),
             _ => g.muted,
         };
-        let stop = d.can_stop();
-        let name = space.to_string();
+        let now = crate::history::now_ms();
+        let (label, waits, asking) = self.full.as_ref().map_or(("", true, false), |f| {
+            let mut all = f.drive_buttons.borrow_mut();
+            let b = all.entry(space.to_string()).or_default();
+            (b.show(d.button(), now), b.waits(), b.asking)
+        });
+        let off = busy || waits;
+        let place = format!("space:{space}");
+        let press = |yes: bool| {
+            let name = space.to_string();
+            cx.listener(move |this: &mut Self, _: &gpui::ClickEvent, _: &mut gpui::Window, cx: &mut Context<Self>| {
+                let done = this.full.as_ref().and_then(|f| f.drive_buttons.borrow_mut().get_mut(&name).map(|b| b.press(yes, crate::history::now_ms())));
+                if let Some(model::DrivePress::Run(verb)) = done {
+                    let n = name.clone();
+                    this.run(&format!("space:{name}"), vec!["drive".into(), verb.into(), name.clone()], cx, move |this, result, _| {
+                        if result.is_err()
+                            && let Some(b) = this.full.as_ref().map(|f| f.drive_buttons.borrow_mut()).as_mut().and_then(|all| all.get_mut(&n))
+                        {
+                            b.failed();
+                        }
+                    });
+                }
+                cx.notify();
+            })
+        };
         let step = d.next.as_deref().map(str::trim).filter(|s| !s.is_empty());
         let to = [d.next_to.clone().filter(|s| !s.is_empty()).map(|s| format!("to {s}")), d.next_ms.map(crate::phone::ago)].into_iter().flatten().collect::<Vec<_>>().join(" · ");
         v_flex()
@@ -1297,13 +1322,21 @@ impl Panel {
                     .gap(px(8.0))
                     .child(div().flex_none().size(px(7.0)).rounded_full().bg(color))
                     .child(div().flex_1().min_w_0().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).text_color(g.text).child(d.title()))
-                    .child(mbtn("drive-switch", if stop { "Stop driving" } else { "Drive it again" }, false, None).when(busy, |el| el.opacity(0.5)).when(!busy, |el| {
-                        el.on_click(cx.listener(move |this, _, _, cx| {
-                            let verb = if stop { "stop" } else { "go" };
-                            this.run(&format!("space:{name}"), vec!["drive".into(), verb.into(), name.clone()], cx, |_, _, _| {});
-                        }))
-                    })),
+                    .when(!asking, |el| el.child(mbtn("drive-switch", label, false, None).when(off, |el| el.opacity(0.5)).when(!off, |el| el.on_click(press(false))))),
             )
+            // Refused: said by the button.
+            .children(self.said(&place))
+            .when(asking, |el| {
+                let no = space.to_string();
+                el.child(div().text_size(px(13.5)).line_height(px(20.0)).text_color(g.text).child("Work on it again? What was shown as done is checked anew.")).child(
+                    acts_row().child(mbtn("drive-again", "Work on it again", false, None).on_click(press(true))).child(mbtn("drive-leave", "Leave it", false, None).on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(b) = this.full.as_ref().map(|f| f.drive_buttons.borrow_mut()).as_mut().and_then(|all| all.get_mut(&no)) {
+                            b.asking = false;
+                        }
+                        cx.notify();
+                    }))),
+                )
+            })
             .child(div().text_size(px(13.0)).line_height(px(19.0)).text_color(g.muted).child(d.words.clone().filter(|w| !w.trim().is_empty()).unwrap_or_else(|| d.line.clone())))
             .children(step.map(|s| {
                 v_flex()
@@ -1456,6 +1489,40 @@ mod tests {
         assert_eq!((of("yours").title(), of("yours").can_stop()), ("The tower waits for you", true));
         assert_eq!((of("stopped").title(), of("stopped").can_stop()), ("Not driven: you stopped it", false));
         assert!(!of("finished").can_stop());
+    }
+
+    /// A second press never undoes the first, however fast the state follows.
+    #[test]
+    fn a_double_press_on_the_drive_button_stops_and_does_not_start_again() {
+        use model::{DriveButton, DrivePress, DriveWord};
+        const T: u64 = 1_000_000;
+        // The state follows at once: 60, 250 and 450 ms after the press the button's word is too new.
+        for gap in [60, 250, 450] {
+            let mut b = DriveButton::default();
+            assert_eq!(b.show(DriveWord::Stop, T), "Stop driving");
+            assert_eq!(b.press(false, T + 10), DrivePress::Run("stop"));
+            assert_eq!(b.show(DriveWord::Go, T + 20), "Drive it again");
+            assert_eq!(b.press(false, T + 10 + gap), DrivePress::Nothing, "{gap} ms");
+            assert_eq!(b.press(false, T + 20 + model::UNREAD_MS), DrivePress::Run("go"), "read, and pressed");
+        }
+        // It follows a second late: "Stopping…" until then, and no press counts.
+        let mut b = DriveButton::default();
+        b.show(DriveWord::Stop, T);
+        b.press(false, T);
+        assert_eq!((b.show(DriveWord::Stop, T + 900), b.press(false, T + 1_200)), ("Stopping…", DrivePress::Nothing));
+        assert_eq!(b.show(DriveWord::Go, T + 1_300), "Drive it again");
+        // Refused: it can be pressed again.
+        let mut b = DriveButton::default();
+        b.show(DriveWord::Stop, T);
+        b.press(false, T);
+        b.failed();
+        assert_eq!((b.show(DriveWord::Stop, T + 50), b.press(false, T + 700)), ("Stop driving", DrivePress::Run("stop")));
+        // A met goal is asked about first, and the answer isn't the second half of a double click.
+        let mut b = DriveButton::default();
+        b.show(DriveWord::Again, T);
+        assert_eq!((b.press(false, T + 1_000), b.asking), (DrivePress::Ask, true));
+        assert_eq!(b.press(true, T + 1_300), DrivePress::Nothing);
+        assert_eq!(b.press(true, T + 2_000), DrivePress::Run("go"));
     }
 
     #[test]
