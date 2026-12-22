@@ -417,6 +417,26 @@ orders them at the end):
 
 From two columns' width, 4 and 5 are beside 2 and 3.
 
+### Finding things, and the keyboard (the Mac)
+
+**The record** has one field (`src/orb/panel/find.rs`). Every word has to be
+in an entry's text or place; "today" and "yesterday" are days. It searches
+the live history and the files put aside when that got too long, off the UI
+thread, and shows the newest 200. A row opens to all it says. The chips narrow
+it to what you said, decisions, what finished or what went wrong; opened from
+a space it starts with that space only.
+
+**Keys** (`src/orb/panel/keys.rs`, listed in Settings): 1 to 9 answer the open
+card, the arrows go through the cards, ⌘Z takes the last answer back, ⌘I shows
+a card's details, ⌘F finds, ⌘N, ⌘, and ⌘0 to ⌘9 go somewhere, ⌘[ goes back.
+Arrows and ⌘Z do this only while the message is empty; with words in it they
+are the message's own.
+
+**Tab** goes through every button: what is shown, then the sidebar, then the
+message. Space or Enter presses one, and letters typed there go to the
+message. A new button gets `.reach()` (`.reach_filled(true)` when it has a
+fill of its own), which also makes its list scroll to it.
+
 ### One card for every kind (the Mac)
 
 `src/orb/panel/card.rs` draws every decision the same way, top to bottom:

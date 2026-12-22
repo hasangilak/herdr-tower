@@ -191,7 +191,11 @@ async fn run(step: &str, full: &mut bool, tower: &Entity<Tower>, cx: &mut AsyncA
         ("scroll", [x, y, dy]) => send(window, wheel(*x, *y, *dy), cx),
         ("key", _) => match Keystroke::parse_with_os(rest, gpui::OperatingSystem::Mac) {
             Ok(k) => {
-                let _ = window.update(cx, |_, window, cx| window.dispatch_keystroke(k, cx));
+                // Down and up again: a button is pressed by the key let go.
+                let _ = window.update(cx, |_, window, cx| {
+                    window.dispatch_keystroke(k.clone(), cx);
+                    window.dispatch_event(gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke: k }), cx);
+                });
             }
             Err(e) => return format!("{e}"),
         },

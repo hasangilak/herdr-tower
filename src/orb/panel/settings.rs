@@ -427,6 +427,21 @@ impl Panel {
             .collect(),
         );
 
+        let keys = card(
+            "Keyboard",
+            vec![
+                v_flex()
+                    .w_full()
+                    .gap(px(5.0))
+                    .text_size(px(13.0))
+                    .line_height(px(18.0))
+                    .children(super::keys::KEYS.iter().map(|(key, does)| {
+                        h_flex().w_full().items_start().gap(px(10.0)).child(div().w(px(82.0)).flex_none().font_weight(FontWeight::SEMIBOLD).child(*key)).child(div().flex_1().min_w_0().text_color(glass().muted).child(*does))
+                    }))
+                    .into_any_element(),
+            ],
+        );
+
         // How much it tells you.
         let tell = card(
             "How much it tells you",
@@ -710,7 +725,7 @@ impl Panel {
         // Two by two when the pane has room, else one under another.
         let cols = if self.full.as_ref().map(|f| f.pane_w).unwrap_or(900.0) >= super::window::TWO_COLS_W { 2 } else { 1 };
         let grid = |cards: Vec<AnyElement>| div().w_full().grid().grid_cols(cols).gap(px(12.0)).children(cards).into_any_element();
-        (head, vec![v_flex().w_full().gap(px(12.0)).child(grid(vec![looks, tell, brain, voice, questions, scoring, prs, sessions, bugs, follow, behaviors])).child(phone).child(grid(vec![accounts, setups])).into_any_element()])
+        (head, vec![v_flex().w_full().gap(px(12.0)).child(grid(vec![looks, keys, tell, brain, voice, questions, scoring, prs, sessions, bugs, follow, behaviors])).child(phone).child(grid(vec![accounts, setups])).into_any_element()])
     }
 }
 

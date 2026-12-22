@@ -36,6 +36,7 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, IconName, Sizable as _, h_flex, v_flex};
 use serde_json::{Value, json};
 
+use super::keys::Reach as _;
 use super::{AMBER, CYAN, DONE, NAVY, PALE, Panel, ROSE, glass, span, working_words};
 use crate::history::{self, Entry};
 use crate::orb::Tower;
@@ -281,6 +282,7 @@ pub(super) fn mbtn(id: impl Into<SharedString>, label: &str, primary: bool, key:
     h_flex()
         .id(id.clone())
         .debug_selector(|| id.to_string())
+        .reach_filled(primary)
         .flex_none()
         .max_w_full()
         .gap(px(8.0))
@@ -323,6 +325,7 @@ pub(super) fn dismiss_mark(id: impl Into<SharedString>) -> gpui::Stateful<gpui::
 pub(super) fn minimize_mark(id: impl Into<SharedString>) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id.into())
+        .reach()
         .flex_none()
         .size(px(28.0))
         .rounded_full()
@@ -343,6 +346,7 @@ fn glyph_mark(id: impl Into<SharedString>, icon: IconName) -> gpui::Stateful<gpu
     div()
         .id(id.clone())
         .debug_selector(|| id.to_string())
+        .reach()
         .flex_none()
         .p(px(3.0))
         .rounded_full()
@@ -381,6 +385,7 @@ pub(super) fn tg(id: impl Into<SharedString>, text: &str, on: bool) -> gpui::Sta
     div()
         .id(id.clone())
         .debug_selector(|| id.to_string())
+        .reach_filled(on)
         .flex_none()
         .px(px(12.0))
         .py(px(5.0))
@@ -1019,6 +1024,7 @@ impl Panel {
         let round = |id: &'static str, icon: Icon, on: bool, tip: &'static str| {
             div()
                 .id(id)
+                .reach()
                 .size(px(30.0))
                 .flex_none()
                 .flex()
@@ -1132,6 +1138,7 @@ impl Panel {
         }
         let open = self.holds(open, cx);
         self.shown_open = open.as_ref().map(|d| d.id.clone());
+        self.shown_queue = queue.iter().filter(|d| d.yours()).map(|d| d.id.clone()).collect();
         // Since when it shows just these answers (see `settled`, `meant`).
         let now_face = open.as_ref().map(|d| self.offer_of(d, cx));
         if self.shown_face.as_ref().map(|(f, _)| f) != now_face.as_ref() {
@@ -1238,6 +1245,7 @@ impl Panel {
                     v_flex()
                         .id(SharedString::from(format!("queue-{id}")))
                         .debug_selector(|| format!("queue-{id}"))
+                        .reach()
                         .w_full()
                         .gap(px(2.0))
                         .px(px(14.0))
@@ -1272,6 +1280,7 @@ impl Panel {
             return None;
         }
         (self.shown_open, self.shown_face, self.held, self.over) = (None, None, None, None);
+        self.shown_queue.clear();
         // Nothing is asked, and nothing is lost.
         let mut items = vec![empty_box(if starting { "The tower is starting…" } else { "The tower is off. Your sessions keep running." })];
         if !starting {
@@ -1343,6 +1352,7 @@ impl Panel {
             row = row.child(
                 h_flex()
                     .id(("space-chip", i))
+                    .reach()
                     .max_w_full()
                     .gap(px(6.0))
                     .items_center()
@@ -1364,6 +1374,7 @@ impl Panel {
             row = row.child(
                 div()
                     .id("quiet-spaces")
+                    .reach()
                     .pl(px(4.0))
                     .text_size(px(12.5))
                     .text_color(g.faint)

@@ -37,6 +37,7 @@ use gpui_kit::component::{h_flex, v_flex};
 
 use super::home::Once as _;
 use super::home::{LINE, SOFT, bay_label, cstat, mbtn, minimize_mark, sign, tg};
+use super::keys::{MESSAGE, Reach as _, SIDE, part};
 use super::{CYAN, Panel, cli, glass, launch, projects, record, space, worst};
 use crate::history;
 use crate::orb::model::{self, Decision, Missions};
@@ -209,6 +210,10 @@ pub(super) struct FullUi {
     pub settings_scroll: gpui::ScrollHandle,
     /// New space's pane: a new line in the chat about a plan scrolls it to its end.
     pub launch_scroll: gpui::ScrollHandle,
+    /// Any other view's, by its key: another view starts at its top.
+    pane_scroll: (String, gpui::ScrollHandle),
+    /// The sidebar's list.
+    side_scroll: gpui::ScrollHandle,
     pub phone_anchor: gpui::ScrollAnchor,
     /// Settings was asked for at its Phone card: scrolled there once it is
     /// drawn, and again until this moment (the cards above it grow as what
@@ -280,6 +285,8 @@ impl FullUi {
             side_order: vec![],
             settings_scroll: scroll.clone(),
             launch_scroll: gpui::ScrollHandle::new(),
+            pane_scroll: Default::default(),
+            side_scroll: gpui::ScrollHandle::new(),
             phone_anchor: gpui::ScrollAnchor::for_handle(scroll),
             to_phone: None,
             thread_open: HashSet::new(),
@@ -819,7 +826,7 @@ impl Panel {
                 (h, b, None, false)
             }
             Scope::Record => {
-                let (h, b) = self.record_view(cx);
+                let (h, b) = if crate::orb::look::before() { self.record_view(cx) } else { self.find_view(window, cx) };
                 (h, b, None, false)
             }
             Scope::Shots => {
@@ -897,6 +904,14 @@ impl Panel {
         });
         let scroll = scroll.or(of_space);
         let scroll = scroll.or_else(|| self.full.as_ref().filter(|_| matches!(scope, Scope::New)).map(|f| f.launch_scroll.clone()));
+        let scroll = scroll.or_else(|| {
+            let (key, f) = (scope_key(&scope), self.full.as_mut()?);
+            if f.pane_scroll.0 != key {
+                f.pane_scroll = (key, gpui::ScrollHandle::new());
+            }
+            Some(f.pane_scroll.1.clone())
+        });
+        super::keys::show_went(&scroll.iter().cloned().chain(self.full.as_ref().map(|f| f.side_scroll.clone())).collect::<Vec<_>>(), &self.still, window);
         // What was just done, with its Undo: at the top of a view, but under one with cards to answer, which it would push down
         // (there Undo comes last: what is said of it later grows upwards, and the button stays).
         let below = matches!(scope, Scope::All | Scope::Space(_));
@@ -923,7 +938,7 @@ impl Panel {
             .size_full()
             .items_start()
             .child(side)
-            .children(chat)
+            .children(chat.map(|c| part(div(), MESSAGE).h_full().flex_none().child(c)))
             .child(
                 v_flex()
                     .flex_1()
@@ -936,7 +951,7 @@ impl Panel {
                     .child(pane)
                     .children(under)
                     .when(!foot.is_empty(), |el| el.child(v_flex().gap(px(8.0)).children(foot)))
-                    .when(input, |el| el.child(self.input(window, cx))),
+                    .when(input, |el| el.child(part(div(), MESSAGE).child(self.input(window, cx)))),
             )
             // A press on a grip becomes a move once the pointer travels (`drag_moved`).
             .child(
@@ -987,6 +1002,7 @@ impl Panel {
         let item = |id: SharedString, mark: AnyElement, name: &str, small: String, on: bool| {
             h_flex()
                 .id(id)
+                .reach()
                 .w_full()
                 .gap(px(9.0))
                 .items_center()
@@ -1129,10 +1145,10 @@ impl Panel {
         // listed (and paused or played). (All spaces has the same line itself.)
         let there = matches!(scope, Scope::All) && !crate::orb::look::before();
         if (!missions.line.queued.is_empty() || missions.line.paused) && !there {
-            let n = missions.line.queued.len();
             list = list.child(
                 h_flex()
                     .id("side-line")
+                    .reach()
                     .w_full()
                     .pl(px(40.0))
                     .pr(px(8.0))
@@ -1153,6 +1169,7 @@ impl Panel {
             let on = here == side;
             div()
                 .id(id)
+                .reach()
                 // Four of them across the sidebar: Record, Shots, Projects, Settings.
                 .px(px(5.0))
                 .py(px(5.0))
@@ -1164,7 +1181,7 @@ impl Panel {
                 .child(text)
                 .on_click(cx.listener(move |this, _, _, cx| this.nav_to(to.clone(), cx)))
         };
-        v_flex()
+        part(v_flex(), SIDE)
             .w(px(width))
             .h_full()
             .flex_none()
@@ -1196,7 +1213,7 @@ impl Panel {
                     .when(crate::orb::look::before() || !calm, |el| el.child(div().text_size(px(12.5)).text_color(g.muted).child(status)))
                     .children(hint),
             )
-            .child(div().id("side-list").flex_1().min_h_0().overflow_y_scroll().child(list))
+            .child(div().id("side-list").flex_1().min_h_0().overflow_y_scroll().when_some(self.full.as_ref().map(|f| f.side_scroll.clone()), |el, s| el.track_scroll(&s)).child(list))
             .children(accounts)
             .child(
                 h_flex()
