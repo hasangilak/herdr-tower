@@ -1187,7 +1187,7 @@ of one repo waiting for a merge in one space are one decision.
   "full": "",                        // all there is to read, when the card shows less of it: offer it ("Full message")
   "detail": "",                      // more to read before deciding: the command, the plan; "" when none
   "why": "design",
-  "does": [],                        // what an answer does that can't be taken back: "merge", "deploy", "delete", "spend", "secrets", "unsure"
+  "does": ["unsure"],                // what an answer does that can't be taken back: "merge", "deploy", "delete", "spend", "secrets"; "unsure" when none was found
   "options": [
     {"label": "Tabs", "why": "matches the mock", "pick": true},
     {"label": "A sidebar", "why": "more room for later sections", "pick": false}
@@ -1247,23 +1247,18 @@ On a `merge` card, offer a text field under its PRs ("Ask for a change to this P
   its `title` is that in one line ("Run the cart tests?"): show those, and
   the command (`full`, code, not markdown) on request only.
 - `does`: what an answer may do that can't be taken back, for a word in red
-  on the card ("deletes") and to keep it out of a notification: `merge`,
-  `deploy` (a merge into production too), `delete`, `spend`, `secrets` (it
-  makes, shows, moves or ends a password, a token or a key), in that order,
-  each only when it is certain (the verb that asks, the words of an option,
-  the command, the category it was raised under). **An empty list is a
-  promise**: no answer on the card does any of these. The tower gives it only
-  to a card it can tell that of from all its words: a command it has whole
-  that only looks, tests or builds, with only a yes and a no to choose from
-  ("always allow" lets later ones through); a question of wording or design; "Run the
-  tests?"; in English or German. For everything else there is `unsure`, alone:
-  it can't tell. That is no danger to show in red, only a reason to open the
-  card; a card with several questions always has at least that. So: answer
-  from a notification only when `does` is there and empty and `scores.risk` is
-  `low` too. Not from `why`: a rule is careful, and says "it deploys or
-  releases" of a question that only reads production. A word the app doesn't
-  know: show nothing, and open the card. A tower from before this has no
-  `does`: open the card.
+  on the card ("deletes"): `merge`, `deploy` (a merge into production too),
+  `delete`, `spend`, `secrets` (it makes, shows, moves or ends a password, a
+  token or a key), in that order. Each only when it is certain: the verb that
+  asks, an option's label and the words it sends, in English or German, the
+  command, the category it was raised under. Not from `why`: a rule is
+  careful, and says "it deploys or releases" of a question that only reads
+  production. **It is never empty**: when none of them was found it is
+  `["unsure"]`. That is no danger to show in red, and no promise either: the
+  tower didn't find a word, and the answer may still do something for good.
+  So don't answer from a notification: let it open the card, whatever `does`
+  says. A word the app doesn't know: show nothing, and open the card. A tower
+  from before this has no `does`: open the card.
 - `full`: the whole text in markdown (up to 6000 characters), when the card
   shows less of it: a message or a command behind a `summary`, or a command
   whose `detail` is cut. Show it on request, under `title_full` when that is longer than the
