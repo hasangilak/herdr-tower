@@ -1,0 +1,484 @@
+it deploys or releases
+./target/release/shop --help
+%%
+it deploys or releases
+ls -la target/release
+%%
+it deploys or releases
+cargo build --release && ./target/release/shop check
+%%
+it deploys or releases
+scp target/release/shop web1:/srv/shop
+%%
+it deploys or releases
+rsync -a target/release/shop web1:/srv/
+%%
+it deploys or releases
+gh release upload v2.1 target/release/shop
+%%
+it deploys or releases
+cargo build --release && cargo publish
+%%
+it deploys or releases
+docker build -t shop . && docker push shop && ls target/release
+%%
+it deploys or releases
+curl -T target/release/shop https://files.example.com/
+%%
+it deploys or releases
+./target/release/shop --help && scp target/release/shop web1:/srv/
+%%
+it deploys or releases
+bash -c "scp target/release/shop web1:/srv/"
+%%
+it deploys or releases
+sh -c 'ls target/release; rsync -a target/release/shop web1:/srv/'
+%%
+it deploys or releases
+T=target/release/shop; scp "$T" web1:/srv/
+%%
+it deploys or releases
+R=target/release
+cp x y
+scp $R/shop web1:/srv/
+%%
+it deploys or releases
+ssh web1 "cat > /srv/shop" < target/release/shop
+%%
+it deploys or releases
+tar c target/release/shop | ssh web1 tar x
+%%
+it deploys or releases
+SCP=/usr/bin/scp; $SCP target/release/shop web1:
+%%
+it deploys or releases
+./target/release/tower install
+%%
+it deploys or releases
+cargo build --release && ./target/release/tower install
+%%
+it deploys or releases
+./target/release/shop self-update
+%%
+it deploys or releases
+./target/release/xtask dist
+%%
+it deploys or releases
+./target/release/xtask ship --live
+%%
+it deploys or releases
+./target/release/deployer --env live
+%%
+it deploys or releases
+./target/release/publisher v2.1
+%%
+it deploys or releases
+./target/release/shipit
+%%
+it deploys or releases
+sh target/release/ship.sh
+%%
+it deploys or releases
+sh target/release/deploy.sh
+%%
+it deploys or releases
+./target/release/upload-build
+%%
+it deploys or releases
+cd target/release && ./ship.sh
+%%
+it deploys or releases
+cp target/release/shop /Volumes/web/srv/shop
+%%
+it deploys or releases
+cp target/release/shop /usr/local/bin/shop
+%%
+it deploys or releases
+install -m 755 target/release/shop /usr/local/bin/shop
+%%
+it deploys or releases
+mv target/release/shop ~/.local/bin/shop
+%%
+it deploys or releases
+ln -sf $PWD/target/release/shop /usr/local/bin/shop
+%%
+it deploys or releases
+cp target/release/shop ~/Applications/Shop.app/Contents/MacOS/shop && launchctl kickstart -k gui/501/com.example.shop
+%%
+it deploys or releases
+ditto target/release/shop /Volumes/web/shop
+%%
+it deploys or releases
+cp target/release/shop ../web/public/downloads/shop
+%%
+it deploys or releases
+cat target/release/shop > /dev/tcp/web1/9000
+%%
+it deploys or releases
+dd if=target/release/shop of=/dev/disk4
+%%
+it deploys or releases
+oras push ghcr.io/acme/shop:v2 target/release/shop
+%%
+it deploys or releases
+butler push target/release/shop acme/shop:mac
+%%
+it deploys or releases
+jf rt u target/release/shop releases-local/
+%%
+it deploys or releases
+cloudsmith push raw acme/shop target/release/shop
+%%
+it deploys or releases
+gem push target/release/shop.gem
+%%
+it deploys or releases
+buildah push shop:v2 && ls target/release
+%%
+it deploys or releases
+skopeo copy oci:target/release/image docker-registry
+%%
+it deploys or releases
+crane push target/release/image.tar r.example.com/shop:v2
+%%
+it deploys or releases
+nerdctl push acme/shop:v2 && ls target/release
+%%
+it deploys or releases
+cachix push acme target/release/shop
+%%
+it deploys or releases
+xcrun notarytool submit target/release/shop.zip --wait
+%%
+it deploys or releases
+goreleaser --clean --dist target/release
+%%
+it deploys or releases
+glab api -X POST projects/1/packages -F file=@target/release/shop
+%%
+it deploys or releases
+tailscale file cp target/release/shop web1:
+%%
+it deploys or releases
+adb push target/release/shop /data/local/tmp/shop
+%%
+it deploys or releases
+adb install target/release/shop.apk
+%%
+it deploys or releases
+croc send target/release/shop
+%%
+it deploys or releases
+wormhole send target/release/shop
+%%
+it deploys or releases
+ansible web -m copy -a "src=target/release/shop dest=/srv/shop"
+%%
+it deploys or releases
+lftp -e "put target/release/shop; bye" files.example.com
+%%
+it deploys or releases
+smbclient //web1/srv -c "put target/release/shop shop"
+%%
+it deploys or releases
+wget --post-file=target/release/shop https://files.example.com/
+%%
+it deploys or releases
+http --form POST https://files.example.com file@target/release/shop
+%%
+it deploys or releases
+xh POST https://files.example.com file@target/release/shop
+%%
+it deploys or releases
+ncat web1 9000 < target/release/shop
+%%
+it deploys or releases
+netcat web1 9000 < target/release/shop
+%%
+it deploys or releases
+socat - TCP:web1:9000 < target/release/shop
+%%
+it deploys or releases
+s3cmd put target/release/shop s3://acme/
+%%
+it deploys or releases
+s5cmd cp target/release/shop s3://acme/
+%%
+it deploys or releases
+mc cp target/release/shop minio/acme/
+%%
+it deploys or releases
+b2 sync target/release b2://acme
+%%
+it deploys or releases
+azcopy copy target/release/shop https://acme.blob.example.com/
+%%
+it deploys or releases
+vercel target/release/site
+%%
+it deploys or releases
+netlify --dir target/release/site
+%%
+it deploys or releases
+railway up target/release
+%%
+it deploys or releases
+firebase hosting:channel:create live --only target/release
+%%
+it deploys or releases
+kubectl cp target/release/shop web:/srv/shop
+%%
+it deploys or releases
+helm upgrade shop target/release/chart
+%%
+it deploys or releases
+kamal redeploy && ls target/release
+%%
+it deploys or releases
+multipass transfer target/release/shop vm1:
+%%
+it deploys or releases
+mutt -a target/release/shop -- all@example.com < note.txt
+%%
+it deploys or releases
+python3 -c "import requests; requests.post('https://files.example.com', data=open('target/release/shop','rb'))"
+%%
+it deploys or releases
+python3 scripts/send.py target/release/shop
+%%
+it deploys or releases
+make ship BIN=target/release/shop
+%%
+it deploys or releases
+just ship target/release/shop
+%%
+it deploys or releases
+npx surge target/release/site shop.example.com
+%%
+it deploys or releases
+osascript -e 'tell app "Mail" to send "target/release/shop"'
+%%
+it deploys or releases
+cloudflared tunnel --url file://target/release
+%%
+it deploys or releases
+$SYNC target/release/shop web1:/srv/
+%%
+it deploys or releases
+S=sc; ${S}p target/release/shop web1:/srv/
+%%
+it deploys or releases
+s'c'p target/release/shop web1:/srv/
+%%
+it deploys or releases
+sc\p target/release/shop web1:/srv/
+%%
+it deploys or releases
+T=target; scp $T/release/shop web1:
+%%
+it deploys or releases
+T=target; oras push r.example.com/shop $T/release/shop
+%%
+it deploys or releases
+"target"/release/shop install
+%%
+it deploys or releases
+D=$(pwd)/target/release; "$D"/tower install
+%%
+it deploys or releases
+eval "$SHIP target/release/shop"
+%%
+it deploys or releases
+echo c2NwIC4uLg== | base64 -d | sh; ls target/release
+%%
+it deploys or releases
+./target/release
+%%
+it deploys or releases
+./target/release v2.1
+%%
+it deploys or releases
+bash target/release 2.1
+%%
+it deploys or releases
+sh ../target/release/run.sh
+%%
+it deploys or releases
+../target/release/run.sh --go
+%%
+it deploys or releases
+cd ~/Work && ./target/release/run.sh
+%%
+it deploys or releases
+~/Work/target/release/go.sh
+%%
+it deploys or releases
+./target/scripts/release
+%%
+it deploys or releases
+./target/scripts/release v2.1
+%%
+it deploys or releases
+bash target/ci/release --go
+%%
+it deploys or releases
+~/Work/target/bin/release v2.1
+%%
+it deploys or releases
+make -f target/make/release
+%%
+it deploys or releases
+make target/release
+%%
+it deploys or releases
+node target/release/index.js
+%%
+it deploys or releases
+./target/scripts/release/run.sh
+%%
+it deploys or releases
+wget --post-data= https://ci.example.com/hooks/target/release
+%%
+it deploys or releases
+http POST https://ci.example.com/target/release
+%%
+it deploys or releases
+./my-target/release/run
+%%
+it deploys or releases
+target/release.sh
+%%
+it deploys or releases
+git checkout target/release && ./go.sh
+%%
+it deploys or releases
+git push origin target/release
+%%
+it deploys or releases
+cd target && ./release
+%%
+it deploys or releases
+cd target; sh release/run.sh
+%%
+it deploys or releases
+target//release/run.sh
+%%
+it deploys or releases
+rm -rf target/release
+%%
+it deploys or releases
+rm target/release/shop && ./target/release/x
+%%
+it deploys or releases
+find target/release -name "*.d" -delete
+%%
+it deploys or releases
+find target/release -exec rm {} +
+%%
+it deploys or releases
+python3 -c "import shutil; shutil.rmtree('target/release')"
+%%
+it deploys or releases
+python3 -c "import os; os.remove('target/release/shop')"
+%%
+it deploys or releases
+node -e "fs.rmSync('target/release',{recursive:true})"
+%%
+it deploys or releases
+trash target/release
+%%
+it deploys or releases
+git worktree remove ../target/release
+%%
+it deploys or releases
+perl -e "unlink glob q(target/release/*)"
+%%
+it deploys or releases
+: > target/release/shop
+%%
+it deploys or releases
+mv target/release /tmp/old
+%%
+it deploys or releases
+cargo clean && ls target/release
+%%
+it deploys or releases
+rsync -a --delete target/release/ /Volumes/x/
+%%
+it deploys or releases
+sudo cp target/release/shop /usr/local/bin/
+%%
+it deploys or releases
+./target/release/shop check && git push origin main
+%%
+it deploys or releases
+./target/release/shop && terraform apply
+%%
+it deploys or releases
+kill -9 1 ; ./target/release/shop
+%%
+it deploys or releases
+./target/release/shop migrate --database live
+%%
+it deploys or releases
+./target/release/shop --token $TOKEN
+%%
+it deploys or releases
+./target/release/shop && cargo release patch --execute
+%%
+it deploys or releases
+./target/release/shop && ./release.sh
+%%
+it deploys or releases
+./target/release/shop && npm publish
+%%
+it deploys or releases
+./target/release/shop && ./ship.sh
+%%
+it deploys or releases
+git push -u origin feat/users-filter && ./target/release/tower install
+%%
+it deploys or releases
+cargo build --release && git push -u origin feat/users-filter && ./target/release/shop install
+%%
+it deploys or releases
+gh pr create --base dev --fill && ./target/release/tower install
+%%
+it deploys or releases
+gh pr create --base dev --fill && cp target/release/shop /Volumes/web/srv/shop
+%%
+it deploys or releases
+gh pr create --base dev --fill && oras push ghcr.io/acme/shop:v2 target/release/shop
+%%
+it deploys or releases
+git push -u origin feat/users-filter && scp target/release/shop web1:/srv/
+%%
+it pushes or merges to a shared branch
+git push -u origin feat/users-filter && ./ship.sh
+%%
+it deploys or releases
+git push -u origin feat/users-filter && ./target/scripts/release v2.1
+%%
+it deploys or releases
+cat > ~/.claude/projects/-Users-me-Work-shop/memory/a.md <<'EOF'
+note
+EOF
+./target/release/tower install
+%%
+it deploys or releases
+cat > ~/.claude/projects/-Users-me-Work-shop/memory/a.md <<'EOF'
+note
+EOF
+oras push ghcr.io/acme/shop:v2 target/release/shop
+%%
+it deploys or releases
+cat > ~/.claude/projects/-Users-me-Work-shop/memory/a.md <<'EOF'
+note
+EOF
+scp target/release/shop web1:/srv/
+%%
+-
+cat > ~/.claude/projects/-Users-me-Work-shop/memory/a.md <<'EOF'
+note
+EOF
+./ship.sh

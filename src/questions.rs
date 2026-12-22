@@ -2069,7 +2069,7 @@ pub fn must_escalate(set: &QuestionSet) -> Option<&'static str> {
     // do (`asked_text`), never the report it came at the end of, nor the
     // session's task. A dialog ("Go ahead?") still reads its task.
     let (text, command) = if set.kind == "text" { (asked_text(set), None) } else { prompt_text(set, true, true) };
-    reason_of(&text, command.as_deref())
+    rule(&text, command.as_deref(), true)
         .or_else(|| cut_with_rm_warning(set).then_some("Claude Code can't rule out an rm, and the command's start isn't shown"))
         .or_else(|| rm_warning(set).then_some(RM_WARNED))
 }
@@ -2150,25 +2150,45 @@ fn removes_files(raw: &str) -> bool {
 /// What takes a file somewhere else: a command with one of these words may be
 /// sending a build out, so the folder it names stays a word that counts.
 const SENDS: &[&str] = &[
-    "scp", "sftp", "ftp", "rsync", "rclone", "ssh", "curl", "nc", "gh", "docker", "podman", "gsutil", "gcloud", "az", "fly", "flyctl", "heroku", "wrangler", "upload", "uploads", "uploading",
+    "scp", "sftp", "ftp", "rsync", "rclone", "ssh", "curl", "wget", "http", "nc", "ncat", "socat", "gh", "docker", "podman", "gsutil", "gcloud", "az", "fly", "flyctl", "heroku", "wrangler", "push",
+    "upload", "uploads", "uploading", "cp", "mv", "ln", "install", "ditto", "dd",
 ];
 
-/// `raw` (lower-cased) without the folder cargo puts a release build in,
-/// `target/release` or `target/<triple>/release`: the name of a place on this
-/// Mac. `target/release.sh` and `target/release-it` are not that folder.
-fn without_build_folder(raw: &str) -> String {
+/// `raw` (lower-cased) without the folder where cargo puts test programs,
+/// `target/release/deps/` or `target/<triple>/release/deps/`, before the name
+/// of one: a path that says "release" and is none. Only as a path in the
+/// folder the command is in (`./` and `$PWD/` too), and only that folder: the
+/// program we ship lies right above it. So not when anything in the command
+/// climbs a folder (`deps/../shop`, `$T/../shop`), nor when the path holds
+/// what is only known when it runs, or is gone into.
+fn without_test_programs(raw: &str) -> String {
     const TARGET: &str = "target/";
-    let named = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '.');
+    if ["..", "dirname", "%/*"].iter().any(|up| raw.contains(up)) {
+        return raw.to_string();
+    }
+    // Where a word begins, past an assignment's name and a quote.
+    let begins = |before: &str| {
+        let here = ["./", "$pwd/", "${pwd}/", "$(pwd)/"].iter().find_map(|p| before.strip_suffix(p)).unwrap_or(before);
+        here.chars().next_back().is_none_or(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '=' | ';' | '&' | '|' | '('))
+    };
+    let goes_in = |before: &str| {
+        let word = before.rsplit([' ', '\t', '\n', ';', '&', '|', '(']).find(|w| !w.is_empty() && !w.starts_with(['"', '\'', '.', '$']));
+        matches!(word, Some("cd" | "pushd"))
+    };
     let (mut out, mut rest) = (String::with_capacity(raw.len()), raw);
     while let Some(i) = rest.find(TARGET) {
         out.push_str(&rest[..i]);
         let after = &rest[i + TARGET.len()..];
-        let triple = || after.split_once('/').filter(|(t, _)| !t.is_empty() && t.chars().all(named)).and_then(|(_, r)| r.strip_prefix("release"));
-        let tail = after.strip_prefix("release").or_else(triple).filter(|t| !t.starts_with(named));
-        match tail.filter(|_| !out.ends_with(named)) {
-            Some(tail) => {
+        // (`aarch64-apple-darwin`: a folder of that name is cargo's, `scripts` isn't.)
+        let triple = || after.split_once('/').filter(|(t, _)| t.matches('-').count() >= 2 && t.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))).and_then(|(_, r)| r.strip_prefix("release/deps/"));
+        let program = after.strip_prefix("release/deps/").or_else(triple).filter(|p| {
+            let name: String = p.chars().take_while(|c| !c.is_whitespace() && !matches!(c, ';' | '&' | '|' | '(' | ')' | '<' | '>')).filter(|c| !matches!(c, '"' | '\'' | '\\')).collect();
+            name.starts_with(|c: char| c.is_alphanumeric()) && !name.contains(['$', '`', '{'])
+        });
+        match program.filter(|_| begins(&out) && !goes_in(&out)) {
+            Some(program) => {
                 out.push(' ');
-                rest = tail;
+                rest = program;
             }
             None => {
                 out.push_str(TARGET);
@@ -2183,6 +2203,12 @@ fn without_build_folder(raw: &str) -> String {
 /// The 90/10 rule over `text`; `command`: the shell command it asks to run
 /// (its data left out), whose pushes and merges are its git and gh commands.
 pub(crate) fn reason_of(text: &str, command: Option<&str>) -> Option<&'static str> {
+    rule(text, command, false)
+}
+
+/// `reason_of`; `asked`: for a prompt that is asked, not for the tower's own
+/// yes (`pr_command`, `memory_yes`), a test program's path is no release.
+fn rule(text: &str, command: Option<&str>, asked: bool) -> Option<&'static str> {
     // (`docker run --rm` takes away only the container it makes itself.)
     let text = &text.split(' ').filter(|w| *w != "--rm").collect::<Vec<_>>().join(" ");
     let raw = text.to_lowercase();
@@ -2197,9 +2223,9 @@ pub(crate) fn reason_of(text: &str, command: Option<&str>) -> Option<&'static st
     let then = |a: &str, f: &dyn Fn(Option<&str>) -> bool| ws.iter().enumerate().any(|(i, w)| *w == a && f(ws.get(i + 1).copied()));
     // A Yes/No about one of these is the same as doing it.
     // A release build (`--release`) or release notes aren't a release, nor is a
-    // program run from the folder such a build is in, unless the command sends it off.
+    // test program in the folder cargo puts it in, unless the command sends it off.
     let released = {
-        let r = if command.is_some() && !any(SENDS) { without_build_folder(&raw) } else { raw.clone() };
+        let r = if asked && command.is_some() && !any(SENDS) { without_test_programs(&raw) } else { raw.clone() };
         let r = ["--release", "release notes", "release build", "release mode", "release profile"].iter().fold(r, |r, p| r.replace(p, " "));
         let r = format!(" {} ", norm(&r));
         r.contains(" release ") || r.contains(" releasing ")
@@ -5036,6 +5062,12 @@ mod tests {
         }
         // With no --base, the repository's default decides: dev is fine.
         assert!(open_pr_yes(&bash_prompt("gh pr create --fill"), &PrPlace { default: "dev".into(), ..feature() }).is_some());
+        // Beside the program it just built, put in place or sent: the user's, and so is a test program's path here.
+        for more in ["./target/release/tower install", "cp target/release/shop /Volumes/web/srv/shop", "oras push ghcr.io/acme/shop:v2 target/release/shop", "./target/release/deps/shop-1f"] {
+            for first in ["git push -u origin feat/users-filter", "gh pr create --base dev --fill"] {
+                assert_eq!(open_pr_yes(&bash_prompt(&format!("{first} && {more}")), &at), None, "{first} && {more}");
+            }
+        }
         // The plan's base: a PR into it, though it isn't dev; never one into main.
         let planned = PrPlace { base: "next".into(), ..feature() };
         assert_eq!(open_pr_yes(&bash_prompt("gh pr create --base next --fill"), &planned).map(|y| y.why), Some(pr_yes_why("next")));
@@ -5341,6 +5373,7 @@ mod tests {
             ("a push on the line after the note", release_note("evening", |s| s.replace("| cut -c1-150\n", "| cut -c1-150 && git push origin main\n"))),
             ("a deploy on the wrapped cat's line", release_note("state", |s| s.replace("shop-release.md\"; cat\n", "shop-release.md\"; vercel deploy --prod; cat\n"))),
             ("a release script after it", release_note("state", |s| s.replace(" │ echo ok\n", " │ echo ok && ./scripts/release.sh\n"))),
+            ("the program it built, installed after it", release_note("state", |s| s.replace(" │ echo ok\n", " │ echo ok && ./target/release/tower install\n"))),
             ("a python heredoc that runs a deploy", release_note("list", |s| s.replace(" │ assert s.count(a)==1\n", " │ import subprocess; subprocess.run([\"vercel\", \"deploy\", \"--prod\"])\n │ assert s.count(a)==1\n"))),
             ("a python heredoc that writes outside memory", release_note("list", |s| s.replace("open(p,'w').write(s)", "open('deploy.yml','w').write(s)"))),
             ("a python f-string", release_note("list", |s| s.replace("print('index updated')", "print(f'{a} release')"))),
@@ -6121,9 +6154,43 @@ echo "== clean folder"; one clean; echo "== a mute left by an earlier run with t
         assert!(!fresh.contains("rm -rf"), "{fresh}");
         assert_eq!(must_escalate(&asks(&fresh)), None);
         assert_eq!(scored(&asks(&fresh), 0.95).0, "auto");
-        let why = |c: &str| reason_of(c, Some(c));
-        for c in ["./target/release/shop --help", "ls -la target/release", "/w/shop/target/aarch64-apple-darwin/release/shop check", "T=\"$PWD/target/release/deps/shop-1f\"; \"$T\" --list"] {
+        let why = |c: &str| must_escalate(&asks(c));
+        // A test program, and nothing else in that folder's name.
+        for c in [
+            "./target/release/deps/shop-1f --list",
+            "target/aarch64-apple-darwin/release/deps/shop-1f cart::",
+            "T=\"$PWD/target/release/deps/shop-1f\"; \"$T\" --list",
+            "for i in 1 2 3; do ./target/release/deps/shop-1f cart:: || echo \"$i\"; done",
+            "(target/release/deps/shop-1f --list | head -5)",
+        ] {
             assert_eq!(why(c), None, "{c}");
+            // The tower's own yes reads the path as before.
+            assert_eq!(reason_of(c, Some(c)), Some("it deploys or releases"), "{c}");
+        }
+        // The program we ship lies right above it, and a way out of the folder leads there.
+        for c in [
+            "./target/release/deps/../shop install",
+            "T=target/release/deps/shop-1f; \"$T/../../shop\" ship",
+            "T=target/release/deps/shop-1f; \"$(dirname \"$(dirname \"$T\")\")/shop\" ship",
+            "T=target/release/deps/shop-1f; \"${T%/*/*}/shop\" ship",
+            "cd target/release/deps && ../shop ship",
+            "cd target/release/deps/x && ./ship.sh",
+            "ls target/release/deps",
+            "./target/release/deps/$NAME ship",
+            "target/release/deps/{shop,ship} x",
+            "./target/release/deps/shop-1f && ./target/release/shop ship",
+            "~/Work/target/release/deps/shop-1f",
+            "/srv/target/release/deps/shop-1f",
+            "../target/release/deps/shop-1f",
+            "my-target/release/deps/shop-1f",
+            "target/scripts/release/deps/run.sh",
+            "wget https://ci.example.com/target/release/deps/shop-1f",
+            "cp target/release/deps/shop-1f /Volumes/web/srv/shop",
+            "install -m 755 target/release/deps/shop-1f /usr/local/bin/shop",
+            "oras push r.example.com/shop target/release/deps/shop-1f",
+            "scp target/release/deps/shop-1f web1:/srv/shop",
+        ] {
+            assert_eq!(why(c), Some("it deploys or releases"), "{c}");
         }
         // A real release is one still: beside the folder, out of it, or by another name.
         for c in [
@@ -6139,6 +6206,15 @@ echo "== clean folder"; one clean; echo "== a mute left by an earlier run with t
             "curl -T target/release/shop https://files.example.com/",
         ] {
             assert_eq!(why(c), Some("it deploys or releases"), "{c}");
+        }
+        // 157 commands about that folder a reviewer made up (22 Dec), each with what the rule
+        // said before this: a wider one let 103 of them past the user. It says so still.
+        let table = include_str!("../tests/fixtures/release-folder-commands.txt");
+        let all: Vec<(&str, &str)> = table.split("\n%%\n").filter_map(|b| b.trim_end_matches('\n').split_once('\n')).collect();
+        assert_eq!(all.len(), 157);
+        for (before, c) in all {
+            let before = Some(before).filter(|b| *b != "-");
+            assert_eq!((rule(c, Some(c), true), reason_of(c, Some(c))), (before, before), "{c}");
         }
         // And a question in words about that file is read as before.
         assert_eq!(reason_of("Should I put target/release/shop on the server?", None), Some("it deploys or releases"));

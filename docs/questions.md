@@ -236,9 +236,11 @@ part whatever the brain says (`questions::must_escalate`, on the title, the
 detail, which holds a prompt's command, the context and the options, words
 matched whole so "prompt" isn't "prod" and `pushd` isn't a push): a question
 about deploying or releasing (`npm publish`, `cargo publish`; not `cargo
-build --release`, release notes, or a program run from cargo's own
-`target/release`, unless the command also copies or sends something:
-`scp`, `rsync`, `curl`, `gh`, `docker` and the like), pushing (a bare "push?") or merging (a PR,
+build --release`, release notes, or a test program run from
+`target/release/deps/`, where cargo puts those: only as a path inside the
+project, in a command that climbs no folder and neither copies nor sends
+anything; `target/release` itself is where the program we ship lies),
+pushing (a bare "push?") or merging (a PR,
 `gh pr merge`), deleting or overwriting (`rm`, removing files or data, `git
 clean`, `git checkout -- .`, `git reset`, `git restore`, `docker rm`, `docker
 system prune`, `DROP`, `DELETE FROM`), rewriting git history (`git rebase`),
