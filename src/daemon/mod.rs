@@ -320,7 +320,7 @@ pub fn run() -> Result<()> {
             after_merge(&told, &watches, pr, by)
         }));
         // Open PRs looked at gently; those the tower may merge itself (`[prs] auto_merge`, on
-        // unless the user turns it off) merged, and what a merged one left for dev followed there.
+        // the user's word) merged, and what a merged one left for dev followed there.
         let (prs, decisions, shared) = (prs.clone(), decisions.clone(), shared.clone());
         automerge::say_wider(&decisions, &crate::config::config_file(), &auto_merge_said(), !prs.list().is_empty());
         let merger = automerge::AutoMerger::new(prs.clone(), auto_merge_reach)
