@@ -4409,6 +4409,9 @@ pub(super) mod tests {
             assert!(told(&brain, 1).is_empty());
             assert_eq!(a.recheck(&set, &pick(0)).unwrap(), pick(0));
             assert!(a.recheck(&set, &pick(1)).is_err(), "never another option");
+            // Only a part of it could be read: what else it starts isn't known.
+            let part = QuestionSet { cut: true, ..set.clone() };
+            assert!(a.own_yes_of(&set).is_some() && a.own_yes_of(&part).is_none() && a.recheck(&part, &pick(0)).is_err(), "{cmd}");
         }
         for (i, (cmd, base, workflow, migrations)) in [
             ("gh workflow run deploy.yml --ref main", "dev", deploys, vec![]),
@@ -7344,11 +7347,6 @@ mod command_tests {
             let s = a.upsert(prompt("t1", TESTS));
             assert_eq!((s.state.decision, s.reason.as_str()), (Decision::Escalated, "it needs your call"), "{brain:?}");
         }
-        // A note in Claude's own memory, a dev deploy: no yes of the tower's to a part of a prompt either.
-        let (a, ..) = reading(|_| Ok(HARMLESS.into()));
-        let mut set = part();
-        (set.title, set.detail) = ("Allow: Deploy to dev?".into(), "│ gh workflow run deploy.yml --ref dev".into());
-        assert!(a.own_yes_of(&set).is_none());
     }
 
     /// Claude Code warns of a removal it can't rule out in commands that have

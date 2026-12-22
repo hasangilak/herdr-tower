@@ -4348,7 +4348,7 @@ mod tests {
     fn a_card_beside_a_side_panel_shows_the_prompt_and_nothing_else() {
         let line = "─".repeat(78);
         let dash = "╌".repeat(76);
-        for (command, theirs) in [("ls boats", false), ("rm -rf ~/boats", true), ("echo '船の一覧 ⚓ 🚣' && vercel deploy --prod", true)] {
+        for (command, theirs) in [("ls boats", false), ("rm -rf ~/boats", true), ("echo '船の一覧 ⚓ 🚣' && vercel deploy --prod", true), ("echo '☁\u{fe0f} over the boats'", false)] {
             let plain = format!("⏺ I look at the boats first.\n\n\n\n{line}\n Bash command\n Look at the boat list\n{dash}\n {command}\n{dash}\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n Esc to cancel · Tab to amend\n");
             let card = |screen: &str| build("t5", "shed", false, &parse_screen(screen).expect("a prompt"), None, "", "");
             for screen in [plain.clone(), beside_a_panel(&plain, 80, 0), beside_a_panel(&plain, 80, 1)] {
@@ -4400,13 +4400,18 @@ mod tests {
         for first in ["rm -rf ~/boats", "vercel deploy --prod", "git push --force origin main", "echo start"] {
             let (screen, command) = long_prompt(first);
             let over = format!("{}\n", "─".repeat(78));
-            let odd: String = screen.lines().map(|l| format!("{l}{}┆  the boat list\n", " ".repeat(80usize.saturating_sub(l.width())))).collect();
+            let odd = |words: &dyn Fn(&str) -> &'static str| -> String { screen.lines().map(|l| format!("{l}{}┆  {}\n", " ".repeat(80usize.saturating_sub(l.width())), words(l))).collect() };
+            let quiet = odd(&|_| "the boat list");
+            let undashed = screen.lines().filter(|l| !dashes(l.trim())).collect::<Vec<_>>().join("\n");
             let parts = [
                 ("its start scrolled away", end_of(&screen, 18)),
                 ("beside a panel", end_of(&beside_a_panel(&screen, 80, 0), 18)),
                 ("under a rule of its own", format!("{over}{}", end_of(&screen, 18))),
-                ("beside something with another border", odd.clone()),
-                ("beside that, its start scrolled away", end_of(&odd, 18)),
+                ("its start scrolled away, without dashed lines", end_of(&undashed, 17)),
+                ("beside something with another border", quiet.clone()),
+                ("beside that, its start scrolled away", end_of(&quiet, 18)),
+                ("beside another border and questions", odd(&|_| "which boat?")),
+                ("beside another border and questions over it", odd(&|l| if l.contains("proceed") { "the boat list" } else { "which boat?" })),
                 ("under a menu's options", end_of(&screen, 18).replace("Do you want to proceed?", "echo done")),
             ];
             for (which, part) in &parts {
@@ -4420,7 +4425,7 @@ mod tests {
                     let (d, why, scores) = decide_scored(&set, Some("auto"), "routine", policy, &sure, &Default::default(), &Default::default(), None);
                     assert_eq!((d.as_str(), why.as_str(), scores.risk), ("escalate", UNREAD, crate::scoring::Risk::High), "{first}, {which}");
                 }
-                if !which.contains("another border") {
+                if !which.contains("beside a") && !which.contains("beside s") || *which == "beside a panel" {
                     assert!(!set.title.contains("jetty") && !set.detail.contains(first), "{first}, {which}: {}", set.title);
                 }
             }
@@ -4433,6 +4438,8 @@ mod tests {
                 let why = must_escalate(&set);
                 assert!(why != Some(UNREAD) && why.is_some() == (first != "echo start"), "{first}: {why:?}");
                 assert_eq!(decide(&set, Some("auto"), "routine", "normal").0 == "auto", first == "echo start");
+                let cut = QuestionSet { command: String::new(), ..set.clone() };
+                assert_eq!((reason_now(&cut, "it costs money").as_str(), reason_now(&cut, "").as_str()), (UNREAD, ""));
                 assert_eq!((reason_now(&set, UNREAD), reason_now(&set, "it costs money")), (why.unwrap_or("it needs your call").to_string(), "it costs money".to_string()));
             }
             // All of it on the screen: as ever.
@@ -4454,6 +4461,31 @@ mod tests {
         let menu = format!("{line}\n New MCP server found: boat-db\n\n Use this MCP server?\n ❯ 1. Yes\n   2. No\n\n Esc to cancel\n");
         let set = build("t5", "shed", false, &parse_screen(&menu).unwrap(), None, "", "");
         assert!(!set.cut && must_escalate(&set).is_none() && set.title == "Use this MCP server?");
+        let odd: String = menu.lines().map(|l| format!("{l}{}┆  which boat?\n", " ".repeat(80usize.saturating_sub(l.width())))).collect();
+        assert_eq!(must_escalate(&build("t5", "shed", false, &parse_screen(&odd).unwrap(), None, "", "")), Some(UNREAD));
+    }
+
+    /// The end of a prompt that writes a note in Claude's own memory: what
+    /// ran before the note isn't on the card, so it isn't the tower's yes.
+    #[test]
+    fn the_end_of_a_memory_note_is_no_yes() {
+        let whole = fixture("claude-permission-memory-note.txt").replace("{home}", &crate::config::home().to_string_lossy());
+        let of = |screen: &str| build("t5", "shed", false, &parse_screen(screen).unwrap(), None, "", "");
+        assert!(memory_yes(&of(&whole)).is_some());
+        let l: Vec<&str> = whole.lines().collect();
+        let last = l.iter().rposition(|l| l.contains("tail -1")).unwrap();
+        let end = of(&l[last..].join("\n"));
+        assert!(end.cut && memory_yes(&end).is_none() && must_escalate(&end) == Some(UNREAD));
+        assert!(memory_yes(&QuestionSet { cut: false, ..end }).is_some(), "what is left of it alone reads as a note");
+    }
+
+    /// An answer with a border in its own words is no edge.
+    #[test]
+    fn an_answer_with_a_border_in_it_stays_whole() {
+        let line = "─".repeat(90);
+        let screen = format!("{line}\n Which layout for the boat list?\n\n ❯ 1. Boats on the left side │ jetties on the right\n   2. Jetties on the left side │ boats on the right\n\n Esc to cancel\n");
+        let s = parse_screen(&screen).unwrap();
+        assert_eq!(s.options.iter().map(|o| o.label.as_str()).collect::<Vec<_>>(), ["Boats on the left side │ jetties on the right", "Jetties on the left side │ boats on the right"]);
     }
 
     /// What was chosen in the terminal is read up to the same edge.
