@@ -197,7 +197,8 @@ terminal is an answer as ever.
 
 Whatever else the user does with the card while its words are read (an
 answer, Undo, dismiss, other words) wins, and the reading is dropped: never
-both. Put on hold meanwhile, an answer isn't carried out and the card says so;
+both. Put on hold meanwhile, an answer isn't carried out: the card says so, and it is
+said aloud;
 a question is still asked. Words that were being read when the tower stopped
 count as a question.
 On a card with several questions the whole card stays open, and its other

@@ -84,7 +84,15 @@ pub fn first(d: &Decisions, id: &str, body: &Value, submit: bool, reads: Reads, 
             false
         });
         // (Under the book's lock: they are carried out, or something else was done with the card. Never both.)
-        let Some(card) = me.change(|b, _| b.words_read(&id2, at, settle)) else { return };
+        let Some(card) = me.change(|b, _| b.words_read(&id2, at, settle)) else {
+            // They typed an answer and it isn't in (a tower may have held the card): that is
+            // said, though a card on hold is silent else, and out of the queue.
+            let line = asked_back::held_line(&words2);
+            if let Some(held) = me.get(&id2).filter(|c| c.again.as_ref().is_some_and(|b| b.why == line && b.at_ms == at)) {
+                me.say(&Decision { hold: None, ..held }, line.trim_end_matches(" Typed"));
+            }
+            return;
+        };
         if !settle {
             eprintln!("[decisions] {id2}: the user asks something back on it");
             return hand_on(&me, &card, at, &then.ask);
@@ -417,6 +425,7 @@ pub(crate) mod tests {
             assert_eq!(log(&r.notes).len(), usize::from(!settles), "settles {settles}");
             if settles {
                 assert_eq!(d.again.unwrap().why, "Your answer \"yes, why not?\" didn't go in: this was put on hold meanwhile. Typed");
+                assert_eq!(log(&r.said).last().unwrap(), "Your answer \"yes, why not?\" didn't go in: this was put on hold meanwhile.", "a tower may have done it");
                 assert!(d.asked_back.is_empty());
             }
         }
