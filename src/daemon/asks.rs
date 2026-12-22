@@ -1754,7 +1754,6 @@ impl Asks {
                     // (The merge is asked on its card: what the brain reads is the whole message.)
                     Beside::Question => waits = None,
                     Beside::Maybe(r) => (waits, maybe) = (None, Some(r)),
-                    Beside::Wait(r) => waits = Some(r),
                 }
             }
         }
@@ -3324,10 +3323,9 @@ enum Beside {
     Nothing,
     /// A question: the brain reads the message.
     Question,
-    /// This sentence may ask for something: the brain reads whether it does.
+    /// This sentence asks for something, or may: the brain reads whether it
+    /// is more than the merge.
     Maybe(String),
-    /// This one does: a card of its own.
-    Wait(String),
 }
 
 /// What `message` asks beside the merge of the PRs its turn ended on
@@ -3335,22 +3333,23 @@ enum Beside {
 /// merge of one of them and for nothing else, so a PR in a message never
 /// keeps a question from the user: "PR #12 is open. Should the old prices
 /// stay?" asks, and "Please merge dev into main" is not #12's merge. In doubt
-/// there is something: a card too many costs a look, one too few a question
-/// nobody hears.
+/// there is something, and the brain reads it before the user gets a card: one
+/// too many costs a look, one too few a question nobody hears.
 fn beside_merges(message: &str, waits: Option<&str>, open: &[crate::prs::Pr]) -> Beside {
-    let theirs = |r: &str| open.iter().any(|p| crate::decisions::merge_ask(r, message, &p.repo, p.number, &p.base));
+    let asks = |r: &str, p: &crate::prs::Pr| crate::decisions::merge_ask(r, message, &p.repo, p.number, &p.base);
+    // ("Please review and merge #12": they look at it on its merge card, which a draft doesn't have.)
+    let looks = |r: &str, p: &crate::prs::Pr| !p.draft && crate::decisions::review_and_merge(r).is_some_and(|r| asks(&r, p));
+    let theirs = |r: &str| open.iter().any(|p| asks(r, p) || looks(r, p));
     if let Some(r) = waits.filter(|r| !theirs(r)) {
-        return Beside::Wait(r.to_string());
+        return Beside::Maybe(r.to_string());
     }
     if questions::looks_like_question(message) {
         return Beside::Question;
     }
     // Asked before the merge: "Please confirm the price list. Please merge #12."
     let other = |all: Vec<String>| all.into_iter().find(|r| !theirs(r));
-    if let Some(r) = waits.and_then(|_| other(questions::waits_all(message))) {
-        return Beside::Wait(r);
-    }
-    questions::may_wait(message).or_else(|| other(questions::may_wait_all(message))).map_or(Beside::Nothing, Beside::Maybe)
+    let asked = waits.and_then(|_| other(questions::waits_all(message)));
+    asked.or_else(|| questions::may_wait(message)).or_else(|| other(questions::may_wait_all(message))).map_or(Beside::Nothing, Beside::Maybe)
 }
 
 /// What is said of a session's turn that ended on open PRs: they wait for
@@ -5829,6 +5828,21 @@ pub(super) mod tests {
         }
     }
 
+    /// The end of a turn that opened acme/shop#12, on `message`.
+    fn shop_end(message: &str) -> TurnEnd {
+        TurnEnd {
+            address: "tw-x1".into(),
+            name: "web".into(),
+            space: Some("Shop".into()),
+            message: message.into(),
+            turn: "I opened https://github.com/acme/shop/pull/12".into(),
+            context: String::new(),
+            created_ms: None,
+            watched: false,
+            own: false,
+        }
+    }
+
     /// A session of the space Shop ends a turn with `message`, the PRs `prs`
     /// known to the tower: what is asked, how many cards are open once the
     /// brain has had its time (it says nothing here), and what it was sent.
@@ -5841,18 +5855,7 @@ pub(super) mod tests {
         let store = crate::prs::Prs::at(dir.0.join("prs.json"), "/nonexistent/gh".into());
         prs.iter().for_each(|p| store.insert_for_test(p.clone()));
         d.sync_prs(prs);
-        let end = TurnEnd {
-            address: "tw-x1".into(),
-            name: "web".into(),
-            space: Some("Shop".into()),
-            message: message.into(),
-            turn: "I opened https://github.com/acme/shop/pull/12".into(),
-            context: String::new(),
-            created_ms: None,
-            watched: false,
-            own: false,
-        };
-        a.ended(end, Some(&store));
+        a.ended(shop_end(message), Some(&store));
         // (The user's by its state a moment before its card is there.)
         for _ in 0..800 {
             if a.list().iter().all(|s| s.state.decision == Decision::Escalated && !d.for_question(&s.id).is_empty()) {
@@ -5892,6 +5895,7 @@ pub(super) mod tests {
                 (format!("PR #12 is open: {LINK}\n\nYou don't need to look at the code, just confirm the price list."), ""),
                 // (The merge is what it is heard to wait for; the sentence before may ask for something else.)
                 ("You don't need to look at the code, just confirm the price list. Please merge PR #12.".into(), "just confirm the price list."),
+                ("There's nothing for you in the code, please confirm the price list. Please merge PR #12.".into(), "please confirm the price list."),
             ] {
                 let (cards, open, told) = turn_ends(std::slice::from_ref(pr), &message);
                 assert_eq!((cards.len(), open, told), (1, merges + 1, 1), "{kind}: {message}: {cards:?}");
@@ -5900,9 +5904,10 @@ pub(super) mod tests {
         }
     }
 
-    /// What a turn waits for beside the merge of its open PR is a card of its
-    /// own, though it speaks of a merge: a release, another PR's, something to
-    /// do once this one is in.
+    /// What a turn waits for beside the merge of its open PR reaches the user
+    /// too, though it speaks of a merge: a release, another PR's, something to
+    /// do once this one is in, or a yes to something else before the session
+    /// merges it itself. The brain reads it first.
     #[test]
     fn a_wait_for_more_than_its_prs_merge_has_a_card_of_its_own() {
         for draft in [false, true] {
@@ -5914,11 +5919,43 @@ pub(super) mod tests {
                 ("", "Once you've merged PR #12, please print the new labels.", ""),
                 ("PR #12 is in review. ", "Please merge acme/bakery#7 first.", ""),
                 ("", "You need to say whether the merge has to wait for the last two prices.", ""),
+                ("", "Waiting for your OK on the new prices, then I merge #12.", ""),
+                ("", "I merge #12 once you say the prices are right.", ""),
+                ("", "Once you've checked the prices, I merge #12.", ""),
+                ("", "#12 can merge once you've seen the new prices.", ""),
+                ("", "If the new prices are fine with you, I merge #12.", ""),
+                ("", "Ich warte auf dein OK zu den neuen Preisen, dann merge ich #12.", ""),
+                ("", "Sobald du die Preise geprüft hast, merge ich #12.", ""),
+                ("", "Wenn die Preise für dich passen, werde ich #12 mergen.", ""),
             ] {
-                // (At once: the brain isn't asked.)
                 let (cards, open, told) = turn_ends(std::slice::from_ref(&pr), &format!("{before}{asked}{after}"));
-                assert_eq!((cards, open, told), (vec![asked.to_string()], if draft { 1 } else { 2 }, 0), "draft {draft}");
+                assert_eq!((cards, open, told), (vec![asked.to_string()], if draft { 1 } else { 2 }, 1), "draft {draft}");
             }
+        }
+        // (Its PR isn't known here: the same.)
+        let asked = "If the new prices are fine with you, I merge #12.";
+        assert_eq!(turn_ends(&[], asked), (vec![asked.to_string()], 1, 1));
+    }
+
+    /// What the brain reads in such a wait: the PR's own merge is asked on its
+    /// merge card and nowhere else, nothing at all is no card, and anything
+    /// else is a card beside it.
+    #[test]
+    fn what_the_brain_reads_beside_a_merge_is_one_card_or_none() {
+        let pr = shop_pr(12, "dev", None);
+        for (asked, open) in [(Some("Merge PR #12?"), 1), (None, 1), (Some("Are the new prices right?"), 2)] {
+            let (mut a, d, _user) = deciding(|| crate::tell::Level::Decisions);
+            a.waits.brain_ms = 60_000;
+            let dir = tmp("beside-merges-read");
+            let store = crate::prs::Prs::at(dir.0.join("prs.json"), "/nonexistent/gh".into());
+            store.insert_for_test(pr.clone());
+            d.sync_prs(std::slice::from_ref(&pr));
+            a.ended(shop_end("Waiting for your OK on the new prices, then I merge #12."), Some(&store));
+            let id = a.list()[0].id.clone();
+            assert_eq!((a.get(&id).map(|s| s.state.decision), open_decisions(&a)), (Some(Decision::Deciding), 1), "it is read first");
+            let v = json!([{ "question": asked, "options": [{ "label": "Yes", "why": "it is ready", "choice": { "other": "Yes." } }] }]);
+            a.recommend(&id, &v, asked.map(|_| "escalate"), "", asked.is_none()).unwrap();
+            assert_eq!((a.get(&id).is_some(), open_decisions(&a)), (open == 2, open), "{asked:?}");
         }
     }
 
@@ -5933,10 +5970,16 @@ pub(super) mod tests {
             "The price list is ready, and #12 needs your merge.",
             "Please merge #12.",
             "Once you merge #12, I'll check the shop's page.",
+            "Please review and merge #12.",
+            "Please review PR #12 and merge it.",
+            "When you have a minute, please merge #12.",
         ] {
             let (cards, open, told) = turn_ends(&[shop_pr(12, "dev", None)], message);
             assert_eq!((cards.len(), open, told), (0, 1, 0), "{message}: {cards:?}");
         }
+        // (A draft has no merge card to look at it on.)
+        let draft = crate::prs::Pr { draft: true, ..shop_pr(12, "dev", None) };
+        assert_eq!(turn_ends(&[draft], "Please review and merge #12."), (vec!["Please review and merge #12.".to_string()], 1, 1));
     }
 
     /// A question at the end of a turn that waited on the brain when the

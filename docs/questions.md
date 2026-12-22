@@ -283,11 +283,16 @@ draft, is under review or is another session's:
   merge"; so is a sentence that may ask for something else;
 - a wait that isn't wholly the merge of one of those PRs (`merge_ask`: "Once
   you've merged #12, may I throw the old labels away?", "Please merge dev into
-  main") is a card of its own, also when the merge is asked after it ("Please
-  confirm the price list. Please merge #12.").
+  main") is read by the brain too, before the user gets a card, also when the
+  merge is asked after it ("Please confirm the price list. Please merge #12.");
+- so is a yes to something else after which the session merges by itself
+  ("Waiting for your OK on the new prices, then I merge #12", "Wenn die Preise
+  für dich passen, werde ich #12 mergen"): that is no merge ask, though it
+  names the merge (`more_than_the_merge`).
 
-Only a turn that asks that merge, or nothing, ends with the merge card alone.
-In doubt it is a card more.
+Only a turn that asks that merge ("Please review and merge #12" as well: the
+user looks at a PR on its merge card), or nothing, ends with the merge card
+alone. In doubt it is a card more.
 
 It needs the user as a blocked session does:
 

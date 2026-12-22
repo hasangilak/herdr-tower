@@ -1758,13 +1758,15 @@ pub fn waits_for_user(message: &str) -> Option<String> {
 /// What a message's end may wait on the user to do, when only what it says is
 /// *not* asked speaks against it ("You don't need to merge #12, but #13 waits
 /// for your yes"): no rule of words tells that from "Nothing is waiting for
-/// you", so the brain reads it (`doubt_set`). None when `waits_for_user` sees
-/// a request, and when nothing in it hands the user anything.
+/// you", so the brain reads it (`doubt_set`); or what the session merges
+/// after ("If the new prices are fine with you, I merge #12"). None when
+/// `waits_for_user` sees a request, and when nothing in it hands the user
+/// anything.
 pub fn may_wait(message: &str) -> Option<String> {
     if waits_for_user(message).is_some() {
         return None;
     }
-    request_in(message, hands_over)
+    request_in(message, may_hand_over)
 }
 
 /// Every sentence near the end of `message` that asks the user for something,
@@ -1775,7 +1777,7 @@ pub fn waits_all(message: &str) -> Vec<String> {
 
 /// The same with those that may (`may_wait`).
 pub fn may_wait_all(message: &str) -> Vec<String> {
-    requests_in(message, hands_over).into_iter().filter(|s| !s.is_empty()).collect()
+    requests_in(message, may_hand_over).into_iter().filter(|s| !s.is_empty()).collect()
 }
 
 /// The last sentence near the end of `message` that `asks` finds a request in, in plain words.
@@ -2120,6 +2122,12 @@ pub(crate) fn hands_over(sentence: &str) -> bool {
     // mostly says again what was asked before, or stands beside the question itself.)
     let waits = [" waits for you", " wartet auf dich", " wartet auf dein"].iter().any(|w| l.contains(w));
     (to_user && act && ask) || (imperative && act) || (waits && crate::decisions::no_prs_merge(sentence))
+}
+
+/// The same, or it has the session merge once the user did or said something:
+/// it may wait for that.
+fn may_hand_over(sentence: &str) -> bool {
+    hands_over(sentence) || crate::decisions::merges_after_them(sentence)
 }
 
 /// A text set for a turn that waits on the user (`waits_for_user`): its
