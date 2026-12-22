@@ -564,3 +564,244 @@ fn number_keys_and_typed_words_still_answer_as_before(cx: &mut TestAppContext) {
     }
     assert!(w.merges(), "a merge's key 1 is dead");
 }
+
+// The same outside the card: a second click never does what the first one only asked about, nor the same to what comes next.
+
+/// Clicks `id`; then, as the second click of the same double one, whatever stands there now.
+fn double(w: &mut Win, id: &str) -> Point<Pixels> {
+    let p = w.place(id);
+    w.click(p, 1, 0);
+    w.click(p, 2, 0);
+    p
+}
+
+/// Page `to` of the full window, all of it in view.
+fn go(w: &mut Win, to: crate::orb::nav::Scope) {
+    w.cx.simulate_resize(size(px(1400.0), px(4000.0)));
+    w.panel.clone().update(w.cx, |p, cx| p.nav_to(to, cx));
+    w.draw();
+    w.draw();
+}
+
+/// The cards whose answer can still be taken back.
+fn on_their_way(w: &mut Win) -> Vec<String> {
+    let mut v: Vec<String> = w.panel.read_with(w.cx, |p, cx| p.tower.read(cx).deck.leaving_ids()).into_iter().collect();
+    v.sort();
+    v
+}
+
+/// "Always" goes, and Undo moves into its place.
+#[gpui::test]
+fn a_double_click_on_always_doesnt_take_the_answer_back(cx: &mut TestAppContext) {
+    for full in [false, true] {
+        let mut w = Win::open(cx, "always", Choice::Night, full, vec![question("d1"), question("d2")], vec![]);
+        wait(READ);
+        let a = w.answer("d1");
+        w.click(a, 1, 0);
+        double(&mut w, "rule-d1");
+        assert!(w.at("rule-d1").is_none(), "full {full}: Always is dead");
+        assert_eq!(on_their_way(&mut w), ["d1"], "full {full}: its rule is asked for, and the answer taken back");
+    }
+}
+
+/// The Undo of the answer before it comes up in the same place.
+#[gpui::test]
+fn a_double_click_on_undo_takes_one_answer_back(cx: &mut TestAppContext) {
+    let mut second = question("d2");
+    second["kind"] = json!("permission");
+    let mut w = Win::open(cx, "undo", Choice::Night, false, vec![question("d1"), second, question("d3")], vec![]);
+    for id in ["d1", "d2"] {
+        wait(READ);
+        let a = w.answer(id);
+        w.click(a, 1, 0);
+    }
+    double(&mut w, "take-back-d2");
+    assert_eq!(on_their_way(&mut w), ["d1"]);
+}
+
+#[gpui::test]
+fn a_double_click_on_a_projects_remove_only_asks(cx: &mut TestAppContext) {
+    let mut w = Win::open(cx, "project", Choice::Night, true, vec![], vec![]);
+    go(&mut w, crate::orb::nav::Scope::Projects);
+    w.panel.clone().update(w.cx, |p, cx| {
+        p.full.as_mut().unwrap().launch.has_setups(&["one", "two"]);
+        cx.notify();
+    });
+    w.draw();
+    double(&mut w, "project-remove-0");
+    assert!(w.at("project-remove-yes-0").is_some(), "it was removed, unasked");
+    wait(READ);
+    let yes = w.place("project-remove-yes-0");
+    w.click(yes, 1, 0);
+    assert!(w.at("project-remove-yes-0").is_none(), "its yes is dead");
+}
+
+#[gpui::test]
+fn a_double_click_on_a_phones_remove_only_asks(cx: &mut TestAppContext) {
+    use crate::daemon::lan::auth::Devices;
+    let path = Devices::path();
+    assert!(path.starts_with(std::env::temp_dir()), "not this run's own devices");
+    let mut d = Devices::default();
+    d.add("A phone", 1);
+    d.save_to(&path).unwrap();
+    let there = || Devices::load_from(&path).unwrap().devices.len();
+    let mut w = Win::open(cx, "phone", Choice::Night, true, vec![], vec![]);
+    go(&mut w, crate::orb::nav::Scope::Phone);
+    let p = double(&mut w, &format!("revoke-{}", d.devices[0].id));
+    assert_eq!(there(), 1, "it was removed, unasked");
+    wait(READ);
+    w.click(p, 1, 0);
+    assert_eq!(there(), 0, "\"Remove it?\" is dead");
+}
+
+fn rules_named(start: &str) -> usize {
+    crate::behaviors::Store::open().list().iter().filter(|b| b.title.starts_with(start)).count()
+}
+
+fn add_rule(title: &str) {
+    crate::behaviors::apply(crate::behaviors::Op::Add { title: title.into(), category: "Voice".into(), summary: "s".into(), text: "t".into() }, "user").unwrap();
+}
+
+/// The page of the rules, rule `title` open (none by that name: the list).
+fn rules_page<'a>(cx: &'a mut TestAppContext, title: &str) -> Win<'a> {
+    let mut w = Win::open(cx, "rules", Choice::Night, true, vec![], vec![]);
+    go(&mut w, crate::orb::nav::Scope::Behaviors);
+    w.panel.clone().update(w.cx, |p, cx| {
+        p.behaviors.want(title);
+        p.behaviors_tick(cx);
+    });
+    w.draw();
+    w
+}
+
+/// (One test: both change the run's one list of rules.)
+#[gpui::test]
+fn a_double_click_on_a_rules_delete_only_asks_and_on_undo_undoes_one(cx: &mut TestAppContext) {
+    add_rule("Click rule");
+    {
+        let mut w = rules_page(cx, "Click rule");
+        let p = double(&mut w, "behavior-delete");
+        assert_eq!(rules_named("Click rule"), 1, "it was deleted, unasked");
+        wait(READ);
+        w.click(p, 1, 0);
+        assert_eq!(rules_named("Click rule"), 0, "\"Delete it?\" is dead");
+    }
+    add_rule("Click undo 1");
+    add_rule("Click undo 2");
+    let mut w = rules_page(cx, "none");
+    double(&mut w, "behaviors-undo");
+    assert_eq!(rules_named("Click undo"), 1);
+}
+
+/// The next held card's button comes up in the same place.
+#[gpui::test]
+fn a_double_click_on_back_to_waiting_brings_one_back(cx: &mut TestAppContext) {
+    for look in [Choice::Night, Choice::Before] {
+        let mut w = Win::open(cx, "held", look, true, vec![], vec![]);
+        let held = |id: &str| {
+            let mut d = question(id);
+            d["hold"] = json!({ "reason": "", "by": "mac", "since_ms": 1 });
+            d
+        };
+        std::fs::write(w.dir.join("state.json"), json!({ "running": true, "decisions": [], "decisions_held": [held("h1"), held("h2"), held("h3")], "questions": [] }).to_string()).unwrap();
+        w.read_again();
+        w.cx.simulate_resize(size(px(1400.0), px(4000.0)));
+        w.draw();
+        let p = double(&mut w, "unhold-h1");
+        assert_eq!(w.place("unhold-h2"), p, "{look:?}: the next one's is in its place, still held");
+        wait(READ);
+        w.click(p, 1, 0);
+        assert!(w.at("unhold-h2").is_none() && w.at("unhold-h3").is_some(), "{look:?}: the next one's is dead");
+    }
+}
+
+/// Ticks made earlier, the card picked again by a double click on its row,
+/// the window hanging: its Send, partly in the row's place by then, isn't pressed.
+#[gpui::test]
+fn a_late_second_click_doesnt_send_ticks(cx: &mut TestAppContext) {
+    let mut own = set("d2", "claude-ask", 1, true);
+    own["recommendations"] = json!([]);
+    let mut w = Win::open(cx, "late-ticks", Choice::Night, false, vec![question("d1"), asked("d2", "choice")], vec![]);
+    write_sets(&w.dir, vec![question("d1"), asked("d2", "choice")], vec![own], vec![]);
+    w.read_again();
+    let open = |w: &mut Win, id: &str| {
+        wait(READ);
+        let row = w.place(&format!("queue-{id}"));
+        w.click(row, 1, 0);
+    };
+    open(&mut w, "d2");
+    wait(READ);
+    let tick = w.place("answer-d2-1");
+    w.click(tick, 1, 0);
+    let send = w.at("ticks-q-d2").unwrap();
+    open(&mut w, "d1");
+    let both = w.at("queue-d2").unwrap().intersect(&send);
+    assert!(both.size.height > px(4.0), "its Send no longer comes up in the row's place: this test shows nothing");
+    wait(READ);
+    w.click(both.center(), 1, READ);
+    assert_eq!(w.at("ticks-q-d2"), Some(send), "its Send isn't there");
+    w.click(both.center(), 2, 0);
+    assert!(!w.answered("d2"));
+    wait(READ);
+    w.click(both.center(), 1, 0);
+    assert!(w.answered("d2"), "its Send is dead");
+}
+
+/// The state on file has the open space "shop" too.
+fn with_space(w: &mut Win) {
+    let f = w.dir.join("state.json");
+    let mut s: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+    s["missions"] = json!([{ "name": "shop", "state": "open" }]);
+    std::fs::write(f, s.to_string()).unwrap();
+    w.read_again();
+}
+
+/// The space's own page, which draws its cards too.
+fn space_page(w: &mut Win) {
+    with_space(w);
+    let shop = crate::orb::nav::Scope::Space("shop".into());
+    go(w, shop.clone());
+    assert!(w.panel.read_with(w.cx, |p, cx| p.tower.read(cx).nav.scope == shop), "another view shows");
+}
+
+/// Never dead: what ticks on in a card (Claude Code's countdown is in its
+/// detail) doesn't make it a new one, in any view.
+#[gpui::test]
+fn a_card_whose_detail_ticks_on_takes_its_clicks(cx: &mut TestAppContext) {
+    for (look, space, x) in [(Choice::Night, false, true), (Choice::Before, false, true), (Choice::Before, false, false), (Choice::Night, true, true), (Choice::Before, true, true), (Choice::Before, true, false)] {
+        let mut w = Win::open(cx, "ticking", look, true, vec![asked("d1", "permission"), question("d2")], vec![]);
+        if space {
+            space_page(&mut w);
+        }
+        for left in (30..34).rev() {
+            let mut s = set("d1", "claude-permission", 1, false);
+            s["detail"] = json!(format!("Claude Code will automatically block this request in 1:{left}"));
+            let mut d = asked("d1", "permission");
+            d["detail"] = s["detail"].clone();
+            d["last_ms"] = json!(crate::history::now_ms());
+            write_sets(&w.dir, vec![d, question("d2")], vec![s], vec![]);
+            with_space(&mut w);
+            wait(200);
+        }
+        let id = if w.at("dismiss-q-d1").is_some() { "dismiss-q-d1" } else { "dismiss-d1" };
+        let p = if x { w.place(id) } else { w.answer("d1") };
+        w.click(p, 1, 0);
+        assert!(if x { w.put_away("d1") } else { w.answered("d1") }, "{look:?}, space {space}, x {x}: dead while its detail ticks");
+    }
+}
+
+/// On a space's own page as in the queue.
+#[gpui::test]
+fn a_double_click_on_the_x_puts_one_card_away_on_a_spaces_page(cx: &mut TestAppContext) {
+    for look in [Choice::Night, Choice::Before] {
+        let mut w = Win::open(cx, "space-x", look, true, vec![question("d1"), question("d2")], vec![]);
+        space_page(&mut w);
+        wait(READ);
+        let p = double(&mut w, "dismiss-d1");
+        assert!(w.put_away("d1") && !w.put_away("d2"), "{look:?}");
+        wait(READ);
+        assert_eq!(w.place("dismiss-d2"), p);
+        w.click(p, 1, 0);
+        assert!(w.put_away("d2"), "{look:?}: its x is dead");
+    }
+}

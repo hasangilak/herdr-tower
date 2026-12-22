@@ -303,6 +303,16 @@ pub(super) fn acts_row() -> gpui::Div {
     h_flex().flex_wrap().gap(px(8.0)).items_center()
 }
 
+/// For a button that sends, removes or takes back: it does so once. The
+/// second click of a double one was meant for what stood there before, and
+/// by then its question, or the next one's button, stands there.
+pub(super) trait Once: gpui::StatefulInteractiveElement {
+    fn on_press(self, f: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut App) + 'static) -> Self {
+        self.on_click(move |ev, window, cx| if ev.click_count() < 2 { f(ev, window, cx) })
+    }
+}
+impl<E: gpui::StatefulInteractiveElement> Once for E {}
+
 /// The little x that takes a card off the queue.
 pub(super) fn dismiss_mark(id: impl Into<SharedString>) -> gpui::Stateful<gpui::Div> {
     glyph_mark(id, IconName::Close)
@@ -367,8 +377,10 @@ pub(super) fn sign(chip: Chip, size: f32, key: impl Into<SharedString>) -> AnyEl
 
 /// A small switch on the glass (`Full window`, `Follow`, a setup): pale when it is on.
 pub(super) fn tg(id: impl Into<SharedString>, text: &str, on: bool) -> gpui::Stateful<gpui::Div> {
+    let id = id.into();
     div()
-        .id(id.into())
+        .id(id.clone())
+        .debug_selector(|| id.to_string())
         .flex_none()
         .px(px(12.0))
         .py(px(5.0))
