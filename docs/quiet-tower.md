@@ -1951,9 +1951,9 @@ each chain on a thread of its own with a look every 15 s:
     break of something that wasn't broken: back to the user with that reason,
     the fix the chain asked for too. In a commit nobody asked for, a guarded
     file the card did show counts as well when it is changed again. What
-    another PR on the card showed counts as shown, but only just as that one
-    showed it. A stacked PR is compared with the commit the card showed of the
-    one below it.
+    another PR of the same stack showed counts as shown, but only just as that
+    one showed it; what goes into dev was not shown for a PR into main. A
+    stacked PR is compared with the commit the card showed of the one below it.
   - Anything else: it goes along, unless a review is on. A commit nobody
     asked for is back when its reviewer hasn't agreed to it. The chain's own
     fix waits for its reviewer, an hour at most; it doesn't when the user had
@@ -1969,6 +1969,7 @@ each chain on a thread of its own with a look every 15 s:
   repo's default branch, or one many PRs went into). The chain waits for
   GitHub to move it on, five minutes, then it is back: "part-1 is in dev
   already, and GitHub hasn't moved it there: change its base to dev first".
+  Was the PR below it not on the card, it is back at once.
   A merge of one PR, on the Mac or a phone, says so at once. One somebody
   merged there after it had landed isn't called merged; the chain stops with
   what is missing. The same when the PR below it was closed.

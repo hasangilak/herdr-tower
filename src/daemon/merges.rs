@@ -247,7 +247,7 @@ fn view(c: &Chain) -> Value {
 /// What merging `pr` changes `now` that it didn't when it was `seen`: files
 /// of a guarded kind and breaks, in the words of a score. One nobody `asked`
 /// for may not change a guarded file the card showed either. What the
-/// `others` on the card showed counts as shown too, but only just so.
+/// `others` of its stack showed counts as shown too, but only just so.
 fn brings(pr: &Pr, asked: bool, seen: Vec<FileDiff>, others: Vec<FileDiff>, now: &Merging, roots: &[std::path::PathBuf]) -> Brings {
     let just_so = |f: &FileDiff| seen.iter().chain(&others).any(|s| impact::same(s, f));
     if now.files.iter().all(just_so) && seen.iter().all(|s| now.files.iter().any(|f| f.path == s.path)) {
@@ -276,9 +276,9 @@ struct Real {
 
 impl Real {
     /// What `link` changed as the card showed it: from the PR it is stacked on
-    /// there, else from its base as it is now (the commit `base`).
-    fn showed(&self, chain: &Chain, link: &merges::Link, repo: &str, base: &str) -> Result<Vec<FileDiff>> {
-        let from = merges::below(chain, &link.base).map(|l| l.seen.as_str()).filter(|s| !s.is_empty()).unwrap_or(base);
+    /// there, else from its own base (`base`: the commit that is now, when known).
+    fn showed(&self, chain: &Chain, link: &merges::Link, repo: &str, base: Option<&str>) -> Result<Vec<FileDiff>> {
+        let from = merges::below(chain, &link.base).map(|l| l.seen.as_str()).filter(|s| !s.is_empty()).or(base).unwrap_or(&link.base);
         crate::prs::fetch_changes(self.prs.gh(), repo, from, link.known())
     }
 }
@@ -296,11 +296,11 @@ impl merges::World for Real {
         if now.head != pr.head_sha {
             bail!("a new commit ({}) came meanwhile", now.head);
         }
-        let seen = self.showed(chain, link, &pr.repo, &now.base)?;
+        let seen = self.showed(chain, link, &pr.repo, Some(&now.base))?;
         // (Tests never search the user's checkouts.)
         let roots = if cfg!(test) { vec![] } else { impact::roots() };
         let of = |seen, others| brings(pr, link.fix.is_some(), seen, others, &now, &roots);
-        let rest: Vec<&merges::Link> = chain.links.iter().filter(|l| l.key != link.key && !l.seen.is_empty()).collect();
+        let rest: Vec<&merges::Link> = merges::stack(chain, link).into_iter().filter(|l| !l.seen.is_empty()).collect();
         // (What the others showed is asked for only when it could matter.)
         match of(seen.clone(), vec![]) {
             Brings::Same => Ok(Brings::Same),
@@ -309,7 +309,7 @@ impl merges::World for Real {
             _ => {
                 let mut others = vec![];
                 for l in rest {
-                    others.extend(self.showed(chain, l, &pr.repo, &now.base)?);
+                    others.extend(self.showed(chain, l, &pr.repo, None)?);
                 }
                 Ok(of(seen, others))
             }
@@ -772,6 +772,34 @@ print("fake gh: " + " ".join(a), file=sys.stderr); sys.exit(1)
         }
     }
 
+    /// What the user confirmed into dev isn't confirmed into main: #2 goes there, and gets #1's migration after the
+    /// press, just as #1 showed it. Stacked on each other the two go the same way, and it was shown.
+    #[test]
+    fn what_goes_into_dev_was_not_shown_for_main() {
+        let (cart, sql) = (("src/cart.ts", "a"), ("db/migrations/0042_orders.sql", "alter table orders add day date;"));
+        let new = || Step::Back("a commit pushed since the merge was confirmed brings something its card didn't show: a database migration (db/migrations/0042_orders.sql)".into());
+        for (how, bases, order, step) in [("side by side", ["dev", "main"], [0, 1], new()), ("a stack", ["main", "b1"], [1, 0], Step::Merged)] {
+            let (dir, m, keys, mut shown) = card_of_three(&format!("where-{}", bases[0]), [("seen1", bases[0]), ("seen2", bases[1]), ("seen3", "dev")]);
+            for (k, base) in keys.iter().zip(bases) {
+                shown.get_mut(k).unwrap().base = base.into();
+            }
+            let f = dir.join("scenario.json");
+            let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+            let mut later = v["2"]["looks"][0].clone();
+            later["headRefOid"] = "later".into();
+            v["2"]["looks"].as_array_mut().unwrap().push(later);
+            // (Against another base than its own, #1 would show what that one has besides.)
+            let one = if how == "a stack" { "main...seen1" } else { "seen1" };
+            v["changes"] = json!({ one: adds(&[sql]), "seen2": adds(&[cart]), "seen1...seen2": adds(&[cart]), "later": adds(&[cart, sql]) });
+            std::fs::write(&f, v.to_string()).unwrap();
+            let press: Vec<String> = order.iter().map(|i| keys[*i].clone()).collect();
+            m.request("start", "", "d1", &Press { prs: &press, shown: &shown, now: press.clone() }, "mac").unwrap();
+            merged(&dir, &m);
+            assert_eq!(lock(&m.chains)[0].links.iter().find(|l| l.number == 2).unwrap().step, step, "{how}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     /// #2's merge rewrote its commits, so #3's new head can't be followed back: what it changes is just what the
     /// two showed, and #3's reviewer, who agreed to its part, isn't waited for.
     #[test]
@@ -805,14 +833,16 @@ print("fake gh: " + " ".join(a), file=sys.stderr); sys.exit(1)
         std::fs::write(&f, v.to_string()).unwrap();
         let mut two = m.prs.get(&keys[1]).unwrap();
         (two.base, two.head) = ("b1".into(), "b2".into());
-        let mut chain = Chain::new("m1", "d1", None, "mac", &[two], 0);
-        chain.links[0].seen = shown[&keys[1]].head.clone();
+        let one = Pr { head: "b1".into(), ..m.prs.get(&keys[0]).unwrap() };
+        let mut chain = Chain::new("m1", "d1", None, "mac", &[one, two], 0);
+        chain.links[0].step = Step::Merged;
+        chain.links[1].seen = shown[&keys[1]].head.clone();
         let mut now = 0;
         while merges::tick(&mut chain, &m.world(), now) != Tick::Over {
-            assert_eq!(chain.links[0].step, Step::Waiting("b1 is in: GitHub is moving it to dev".into()));
+            assert_eq!(chain.links[1].step, Step::Waiting("b1 is in: GitHub is moving it to dev".into()));
             now += merges::POLL_MS;
         }
-        assert_eq!(chain.links[0].step, Step::Back("b1 is in dev already, and GitHub hasn't moved it there: change its base to dev first".into()));
+        assert_eq!(chain.links[1].step, Step::Back("b1 is in dev already, and GitHub hasn't moved it there: change its base to dev first".into()));
         let e = crate::prs::merge(m.prs.gh(), "acme/api", 2, "seen2", "b1", false).unwrap_err();
         assert_eq!(e, Refusal::Blocked("b1 is in dev already, and nothing takes this along from there: change its base to dev first.".into()));
         assert!(!std::fs::read_to_string(dir.join("calls.log")).unwrap().contains("pr merge"));

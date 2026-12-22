@@ -272,6 +272,17 @@ pub fn below<'a>(chain: &'a Chain, base: &str) -> Option<&'a Link> {
     chain.links.iter().find(|l| l.branch == base && !base.is_empty() && !crate::prs::is_base_branch(base))
 }
 
+/// The other PRs of the stack `link` is in: the one it is stacked on, what
+/// that one is, and those stacked on it. What the card showed of them goes
+/// where this one goes. Not another PR of the card: that goes elsewhere.
+pub fn stack<'a>(chain: &'a Chain, link: &Link) -> Vec<&'a Link> {
+    let under = |l: &Link| -> Vec<&'a Link> { std::iter::successors(below(chain, &l.base), |l| below(chain, &l.base)).take(chain.links.len()).collect() };
+    let mut out = under(link);
+    out.extend(chain.links.iter().filter(|l| under(l).iter().any(|u| u.key == link.key)));
+    out.retain(|l| l.key != link.key);
+    out
+}
+
 /// `pr` goes into another branch than the user confirmed of `link`, and not
 /// because the PR of `chain` it was stacked on landed there.
 fn moved(chain: &Chain, link: &Link, pr: &Pr) -> bool {
@@ -295,6 +306,8 @@ fn stays_behind(chain: &Chain, link: &Link, pr: &Pr, w: &dyn World, now: u64) ->
     }
     match w.landed_in(pr) {
         Ok(None) => None,
+        // (The one below isn't on the card: wherever GitHub moved it, the user hasn't seen that.)
+        Ok(Some(to)) if below(chain, base).is_none() => Some(Do::Back(format!("{base} is in {to} already: change its base to {to} first"))),
         Ok(Some(to)) => Some(wait_for(link, &format!("{base} is in: GitHub is moving it to {to}"), MOVE_MS, &format!("{base} is in {to} already, and GitHub hasn't moved it there: change its base to {to} first"), now)),
         Err(e) => {
             eprintln!("[merges] {}: whether {base} is in already isn't known: {e:#}", link.key);
@@ -648,7 +661,7 @@ mod tests {
         weighed: std::cell::Cell<u32>,
         /// GitHub has no answer to that so many times.
         silent: u32,
-        /// The commit before a commit, and what was asked of that.
+        /// The commit before a commit.
         before: BTreeMap<&'static str, &'static str>,
         /// The branches that are in already, and where; GitHub can't say it of "?".
         landed: BTreeMap<&'static str, &'static str>,
@@ -943,7 +956,8 @@ mod tests {
         // The one below landed before the press, and isn't on the card.
         let w = in_dev();
         w.script(2, vec![into(2, "part-1", "b1")]);
-        assert_eq!(card(&w, &confirmed[1..]).1, [stays]);
+        let (_, did, end) = card(&w, &confirmed[1..]);
+        assert_eq!((did, end), (vec!["back #2: part-1 is in dev already: change its base to dev first".to_string()], 0));
         // GitHub can't say: not merged either, and not called merged.
         for (look, last) in [
             (into(2, "part-1", "b1"), "back #2: GitHub couldn't say whether part-1 is in already"),
@@ -1007,6 +1021,16 @@ mod tests {
         *w.brings.borrow_mut() = [("a3".to_string(), Brings::Same)].into();
         let (chain, did, _) = card(&w, &[into(2, "part-1", "b1"), read("a1")]);
         assert_eq!((did.last().unwrap().as_str(), chain.links[1].known()), ("landed #1 by mac", "m2"));
+    }
+
+    /// Whose change on the card counts as shown for which: those of its own stack, both ways.
+    #[test]
+    fn a_stack_is_those_built_on_one_another() {
+        let chain = Chain::new("m1", "d1", None, "mac", &[into(4, "part-2", "d1"), into(2, "part-1", "b1"), into(3, "part-1", "c1"), into(1, "main", "a1"), into(5, "main", "e1")], 0);
+        for (n, with) in [(1, vec![4, 2, 3]), (2, vec![1, 4]), (3, vec![1]), (4, vec![2, 1]), (5, vec![])] {
+            let link = chain.links.iter().find(|l| l.number == n).unwrap();
+            assert_eq!(stack(&chain, link).iter().map(|l| l.number).collect::<Vec<_>>(), with, "#{n}");
+        }
     }
 
     /// Stopped while the PR in turn was looked at: nothing is merged and nobody is asked any more.
