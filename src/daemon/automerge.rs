@@ -1,6 +1,6 @@
 //! The tower's own merges into dev (`crate::prscore::auto_path`), behind
-//! `[prs] auto_merge` (on unless the user turns it off: `tower automerge
-//! off`, Settings), and what is followed on dev after them.
+//! `[prs] auto_merge` (off until the user says so: `tower automerge on`,
+//! its card, Settings), and what is followed on dev after them.
 //!
 //! Every look (the PR thread's, every ten seconds):
 //!
