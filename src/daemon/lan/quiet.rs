@@ -1042,7 +1042,7 @@ mod tests {
                 .collect();
             self.tower
                 .decisions
-                .raise(Raise { detail: String::new(), space: Some(space.into()), who: None, why: "design".into(), text: text.into(), options })
+                .raise(Raise { by_tower: true, detail: String::new(), space: Some(space.into()), who: None, why: "design".into(), text: text.into(), options })
                 .0
                 .id
         }
@@ -1659,7 +1659,7 @@ mod tests {
         let d = &r.tower.decisions;
         let choice = r.raise("Shop", "Tabs or a sidebar for settings?", &["Tabs", "A sidebar"]);
         let risky = r.raise("Shop", "Deploy the cart change to production?", &["Yes", "No"]);
-        let plain = d.raise(Raise { detail: String::new(), space: Some("Shop".into()), who: None, why: "waiting".into(), text: "The APK needs testing".into(), options: vec![] }).0.id;
+        let plain = d.raise(Raise { by_tower: true, detail: String::new(), space: Some("Shop".into()), who: None, why: "waiting".into(), text: "The APK needs testing".into(), options: vec![] }).0.id;
         assert_eq!(r.stranger("POST", &format!("/v1/decisions/{choice}/rule")), 401);
         // Not answered yet: nothing to make a rule of.
         let (st, v) = r.post(&format!("/v1/decisions/{choice}/rule"), "{}");
@@ -1698,24 +1698,20 @@ mod tests {
         ];
         let d = &r.tower.decisions;
         let id = d
-            .raise(Raise {
-                detail: String::new(),
-                space: Some("Shop".into()),
-                who: who("tw-q-a"),
-                why: "design".into(),
-                text: "Tabs or a sidebar?".into(),
-                options,
-            })
+            .raise_for(
+                Raise {
+                    by_tower: true,
+                    detail: "The settings page has nine groups.".into(),
+                    space: Some("Shop".into()),
+                    who: who("tw-q-a"),
+                    why: "design".into(),
+                    text: "Tabs or a sidebar?".into(),
+                    options,
+                },
+                who("tw-q-b").into_iter().collect(),
+            )
             .0
             .id;
-        d.raise(Raise {
-            detail: String::new(),
-            space: Some("Shop".into()),
-            who: who("tw-q-b"),
-            why: "design".into(),
-            text: "tabs or a sidebar".into(),
-            options: vec![],
-        });
         let (st, v) = r.post(&format!("/v1/decisions/{id}/answer"), r#"{"choice":0}"#);
         assert_eq!((st, v["state"].as_str(), v["sent"].as_array().map(Vec::len)), (200, Some("answered"), Some(2)), "{v}");
         assert_eq!(
@@ -1774,26 +1770,27 @@ mod tests {
         assert_eq!(missions["spaces"].as_array().map(Vec::len), Some(SPACES.len()));
 
         // A new decision: an id the phone has not seen.
-        let ship = r.raise("B2C support", "Ship it on Friday?", &["Yes", "No"]);
+        let columns = |who: Option<crate::decisions::Who>, text: &str| Raise {
+            by_tower: true,
+            detail: "The two new columns.".into(),
+            space: Some("B2C support".into()),
+            who,
+            why: "deploy".into(),
+            text: text.into(),
+            options: ["Yes", "No"].map(|l| crate::decisions::Opt { label: l.into(), ..Default::default() }).into(),
+        };
+        let api = || Some(crate::decisions::Who::new("tw-q-c", "api"));
+        let ship = r.tower.decisions.raise(columns(api(), "Ship it on Friday?")).0.id;
         let e = ev.next("decisions");
         assert_eq!(e["count"], 2);
         let new: Vec<String> = ids(&e).into_iter().filter(|id| !ids(&first).contains(id)).collect();
         assert_eq!(new, [ship.clone()], "the one to notify for");
         let was = e["decisions"].as_array().unwrap().iter().find(|d| d["id"] == ship.as_str()).unwrap().clone();
         assert_eq!((was["count"].as_u64(), was["state"].as_str(), was["muted"].as_bool()), (Some(1), Some("open"), Some(false)));
-        // The same thing again (another session, the same line): the same id; `count` and `last_ms` move.
+        // The very same again: the same id; `count` and `last_ms` move.
         std::thread::sleep(Duration::from_millis(5));
         let d = &r.tower.decisions;
-        let again = d
-            .raise(Raise {
-                detail: String::new(),
-                space: Some("B2C support".into()),
-                who: Some(crate::decisions::Who::new("tw-q-c", "api")),
-                why: "deploy".into(),
-                text: "ship it on friday".into(),
-                options: vec![],
-            })
-            .0;
+        let again = d.raise(columns(api(), "Ship it on Friday?")).0;
         assert_eq!((again.id.as_str(), again.fresh), (ship.as_str(), false));
         let e2 = ev.next("decisions");
         assert_eq!(ids(&e2).iter().filter(|id| !ids(&e).contains(id)).count(), 0, "no new id: nothing to notify for");

@@ -121,13 +121,13 @@ At level `decisions` or `results`:
     list of `{"label","why","text"}` (or plain words), the recommended one
     first; `--detail` is what the line can't say (the command it would run,
     the plan, the change), the decision's `detail`, cut to about 600
-    characters with an ellipsis (raised again with one, the card shows the
-    newer). It writes a history entry of kind `raised` (`id` = the
+    characters with an ellipsis. It writes a history entry of kind `raised` (`id` = the
     decision's, `session`, `name`, `space`, `why`, `text`, `options`;
     `record: true` when it was raised before) and, the first time, the
     alert a session that needs the user makes ("<name> needs you: <text>.
     I'd say: <pick>", shown, said once, held by the focus like any such
-    alert). Raised again it is the same decision and says nothing.
+    alert). Raised again to the letter while it is open, it is the same
+    decision and says nothing; in other words it is another one.
   - `tower receipt [--agenda <id>] "<one line>"` is the single receipt for a
     finished request. It is shown (a tower message in the chat) and spoken
     at level `results` (and `everything`), or when one of the request's
@@ -318,22 +318,27 @@ question set behind it (a raise) has that block now too.
   whitespace one space, cut to 300 characters. What a question set asks is
   every question of the set; for a menu, its title and a hash of its detail
   (another command or plan is another decision).
-- **One key per decision.** The same key again updates `last_ms`, adds
-  one to `count` and adds the session to `sessions`; it never makes a second
-  decision. Three sessions asking the same thing are one decision with
-  `waiting: 3`. Each session keeps its own question set (`questions` is
-  unchanged); the decision's `question_id` is its first session's, and
-  each row of `sessions` has its own.
+- **One key per decision.** The same key again updates `last_ms` and adds
+  one to `count`; it never makes a second decision. Three sessions asking
+  the same thing are three decisions, each with its session's own question
+  set (`question_id`): the second and third key have ` @<session>` behind
+  them (docs/questions.md, "Decisions"). A raise is one of its own as well.
+  Only what the tower opens for several sessions at once, and what towers
+  raise about one cause of the whole account, is one decision with
+  `waiting: 3`.
 - A merge decision's `prs` are in order: a non-production base first
   (`prs::is_prod`: main, master, prod, production, release, live are
   production), then by number. It changes in place as PRs open, merge,
   close or their checks move; `count` goes up when another PR joins.
-- A `tower raise` about something already in front of the user joins that
-  decision instead of making one (the answer says `"new": false,
-  "folded": true`): `--why merge` naming a PR number a merge decision of
-  that space lists (or, naming none, about one of its sessions); `--why
-  waiting|blocked|question` about a session with an open question
-  decision; `--why failed` about a session with an open failed decision.
+- A `tower raise --why merge` naming a PR number a merge decision of that
+  space lists (or, naming none, about one of its sessions) joins that
+  decision instead of making one (the answer says `"new": false, "folded":
+  true`). No other raise joins what only sounds like it: until December 2026
+  one about a session with an open question went into that question, and most
+  of them were about something else and never seen.
+- A `tower raise` of what the user answered within the last half hour is a
+  new decision, whose `again.why` says when they answered the last one
+  (docs/questions.md, "No answer counts twice").
 - **A failed task.** The tower did not retry by itself before: a failed
   task was told to the brain, which asked the user or ran `tower agenda
   requeue`. Now, at `decisions` and `results`, a task that fails (its
@@ -758,8 +763,7 @@ card, means the card is still the user's but not now. Holding it
   hold: <title>. <why>.", said as a raise is), with `back.why` on its card:
   - updated since it was held (`Decision::update_since` against
     `Hold::seen`): a PR's head commit (`PrRef::sha`) or checks changed, a PR
-    joined it, it came up again (`count`: raised again, another session
-    asked), what it asks changed, more detail. A review or score moving is
+    joined it, it came up again (`count`: raised again), what it asks changed, more detail. A review or score moving is
     not an update;
   - its session posted about it: a session in its space ends its turn with
     a message naming a held merge's PR (`Decisions::posted`);
@@ -3100,8 +3104,8 @@ answer to `POST /v1/decisions/{id}/answer` has `rule` (`{"can", "text"}`).
 **New, or changed.** The app notifies for a new decision and for nothing
 else, from the `decisions` event alone: it keeps the ids it has seen, and a
 decision whose id it has not seen, that is not `muted` and is `open`, is
-new. An id is a decision's for its whole life; the same key again (another
-session, the same line raised again, another PR of the repo) changes
+new. An id is a decision's for its whole life; the same again (the very same
+raise, another PR of the repo, a cause of the whole account) changes
 `count`, `last_ms`, `sessions` or `prs`, never the id; the same thing
 needing the user again after it closed is another decision, with another
 id. A muted space's decision is seen and never notified.

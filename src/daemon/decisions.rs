@@ -124,17 +124,9 @@ impl Decisions {
     }
 
     pub fn at(shared: Shared, path: PathBuf) -> Decisions {
-        let mut book = Book::load(&path);
+        let book = Book::load(&path);
         if !book.open.is_empty() {
             eprintln!("[decisions] {} open from before", book.open.len());
-        }
-        // Raised about one account-wide cause in several spaces before they were matched so: one card.
-        let folded = book.fold_account_wide(crate::history::now_ms());
-        for (kept, gone) in &folded {
-            eprintln!("[decisions] {} joined {kept}: one account-wide cause", gone.join(", "));
-        }
-        if !folded.is_empty() {
-            let _ = book.save(&path);
         }
         let d = Decisions { book: Arc::new(Mutex::new(book)), path: Some(Arc::new(path)), ..Decisions::new(shared) };
         d.refresh();
@@ -474,7 +466,12 @@ impl Decisions {
     /// `tower raise`: the decision it is, as it stands, and whether the user
     /// is told now (the first time; every time while the tower tells everything).
     pub fn raise(&self, r: Raise) -> (Raised, Decision, bool) {
-        let raised = self.change(|b, now| b.raise(r, now));
+        self.raise_for(r, vec![])
+    }
+
+    /// `raise`, one card for the sessions `also` too (`decisions::Book::raise_for`).
+    pub fn raise_for(&self, r: Raise, also: Vec<decisions::Who>) -> (Raised, Decision, bool) {
+        let raised = self.change(|b, now| b.raise_for(r, also, now));
         let d = self.get(&raised.id).unwrap_or_default();
         let told = self.tells(std::slice::from_ref(&raised.id), true);
         (raised, d, told)
@@ -1133,7 +1130,7 @@ impl Decisions {
                 };
                 // Only where it means what the card showed: another session may ask the same in a dialog that offers other answers.
                 let open: Vec<crate::questions::QuestionSet> = sets.iter().filter_map(|(_, set)| with.asks.get(set)).collect();
-                let (take, skipped) = match decisions::takers(&d, body, &answers, &open) {
+                let (take, skipped) = match decisions::takers(&d, body, &open) {
                     Ok(t) => t,
                     Err(why) => return Err(Refused::Changed(why)),
                 };
@@ -1642,7 +1639,8 @@ pub(super) mod tests {
 
     fn raise(space: &str, session: &str, text: &str) -> Raise {
         Raise {
-            detail: String::new(),
+            by_tower: true,
+            detail: "What it is about, in the tower's words.".into(),
             space: Some(space.into()),
             who: Some(Who::new(session, &format!("s-{session}"))),
             why: "design".into(),
@@ -1690,7 +1688,7 @@ pub(super) mod tests {
         r.options = vec![crate::decisions::Opt { label: "I will label them".into(), pick: true, ..Default::default() }, crate::decisions::Opt { label: "Later".into(), ..Default::default() }];
         let (card, ..) = d.raise(r);
         let (other, ..) = d.raise(raise("search-llm", "t12t", "Ship the ranker to 10% first?"));
-        assert_eq!(card_text(&d.get(&card.id).unwrap()), "Check 4 fresh search labels (group F) on the labelling page\nAnswers: I will label them / Later");
+        assert_eq!(card_text(&d.get(&card.id).unwrap()), "Check 4 fresh search labels (group F) on the labelling page\nWhat it is about, in the tower's words.\nAnswers: I will label them / Later");
         // Words about something else: it stays.
         let asked = std::sync::Mutex::new(vec![]);
         let judge = |c: &Decision, w: &str| -> anyhow::Result<bool> {
@@ -1873,7 +1871,7 @@ pub(super) mod tests {
         // Never told while held, whatever asks.
         assert!(!d.tells(std::slice::from_ref(&r.id), true));
         // Raised again (its session posted something new): back in the queue, counted, and told once.
-        d.raise(raise("Shop", "t1", "ship the release"));
+        d.raise(raise("Shop", "t1", "Ship the release?"));
         let st = s.get();
         assert_eq!((st.decisions_count, st.decisions_held.len()), (2, 0));
         assert_eq!(st.decisions.iter().find(|v| v["id"] == r.id.as_str()).unwrap()["back"]["why"], "it came up again");
@@ -1966,9 +1964,9 @@ pub(super) mod tests {
         let s = shared();
         let d = Decisions::new(s.clone());
         assert_eq!((s.get().decisions.len(), s.get().decisions_count), (0, 0));
-        let (r, made, _) = d.raise(raise("Shop", "t1", "Tabs or a sidebar?"));
-        assert!(r.fresh && made.kind == Kind::Raised);
-        d.raise(raise("Shop", "t2", "tabs or a sidebar"));
+        let both = || d.raise_for(raise("Shop", "t1", "Tabs or a sidebar?"), vec![Who::new("t2", "s-t2")]);
+        let (r, made, _) = both();
+        assert!(r.fresh && made.kind == Kind::Raised && !both().0.fresh);
         d.sync_prs(&[pr(89, "main", "t3"), pr(88, "dev", "t4")]);
         let st = s.get();
         assert_eq!((st.decisions.len(), st.decisions_count), (2, 2));
@@ -2053,10 +2051,12 @@ pub(super) mod tests {
         let quiet = Decisions::new(shared());
         let (first, _, told) = quiet.raise(raise("Shop", "t1", "Deploy the tickets change?"));
         assert!(first.fresh && told, "the first time: one alert, one sentence");
-        // Two more sessions raise the same thing: one decision, three waiting, nothing said again.
-        let (again, _, told_again) = quiet.raise(raise("Shop", "t2", "deploy the tickets change"));
-        let (third, d, told_third) = quiet.raise(raise("Shop", "t3", "Deploy the tickets change?!"));
-        assert_eq!((again.id.as_str(), third.id.as_str(), d.waiting(), d.count), (first.id.as_str(), first.id.as_str(), 3, 3));
+        // It raises the very same twice more: one decision, nothing said again.
+        let (again, _, told_again) = quiet.raise(raise("Shop", "t1", "Deploy the tickets change?"));
+        let (third, d, told_third) = quiet.raise(raise("Shop", "t1", "Deploy the tickets change?"));
+        assert_eq!((again.id.as_str(), third.id.as_str(), d.waiting(), d.count), (first.id.as_str(), first.id.as_str(), 1, 3));
+        // Another session's is its own, and told.
+        assert!(quiet.raise(raise("Shop", "t2", "Deploy the tickets change?")).2);
         assert!(!told_again && !told_third, "a repeat says nothing at `decisions`");
         assert!(!quiet.tells(std::slice::from_ref(&first.id), true), "nor does a question or a merge that joins it");
         // Something no decision stands for is told as it was before.
@@ -2064,7 +2064,7 @@ pub(super) mod tests {
         // The tower tells everything: the old alert each time, as before there were decisions.
         let loud = Decisions::telling(shared(), || Level::Everything);
         assert!(loud.raise(raise("Shop", "t1", "Deploy the tickets change?")).2);
-        let (same, _, told) = loud.raise(raise("Shop", "t2", "Deploy the tickets change?"));
+        let (same, _, told) = loud.raise(raise("Shop", "t1", "Deploy the tickets change?"));
         assert!(!same.fresh && told, "still one decision, and the alert it always made");
         assert_eq!(loud.shared.get().decisions.len(), 1);
         // A failure is the brain's to say then; at a quiet level the tower says it, once.
@@ -2189,14 +2189,13 @@ pub(super) mod tests {
         let after = Decisions::at(s.clone(), path.clone());
         assert_eq!((s.get().decisions.len(), s.get().decisions_count), (2, 2));
         assert_eq!(after.get(&r.id).map(|d| (d.title, d.told)), Some(("Tabs or a sidebar?".to_string(), true)));
-        let (same, _, told) = after.raise(raise("Shop", "t3", "Tabs or a sidebar?"));
-        assert_eq!((same.id.as_str(), same.fresh, same.waiting, told), (r.id.as_str(), false, 2, false));
+        let (same, _, told) = after.raise(raise("Shop", "t1", "Tabs or a sidebar?"));
+        assert_eq!((same.id.as_str(), same.fresh, same.waiting, told), (r.id.as_str(), false, 1, false));
         // What was open at the start was told by the run before: the merge too.
         after.told_all();
         assert!(!after.tells_merge(&[pr(88, "dev", "t2")], true));
         // Its session is gone: the raise is over; the dismissal is kept.
         after.session_gone("t1");
-        after.session_gone("t3");
         assert_eq!(after.get(&r.id).map(|d| d.state), Some(State::Stopped));
         let merge = after.for_prs(&[pr(88, "dev", "t2")])[0].clone();
         assert_eq!(after.dismiss(&merge).map(|d| d.state).ok(), Some(State::Dismissed));

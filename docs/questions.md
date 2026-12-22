@@ -72,10 +72,18 @@ the session still shows it.
 
 What a turn ended on is different: when nobody answered it (its session only
 went on, after a note or a job that ended) and the same session ends a turn
-on it again within an hour, in the same or like words, it is the same card
-again. It keeps its id, says "Asked again: its session went on without an
-answer", shows the new words, and isn't told or notified a second time
-(`AGAIN_UNANSWERED_MS`). One the user answered is a new question.
+on the same question again within an hour, it is the same card again. It
+keeps its id, says "Asked again: its session went on without an answer", shows
+the new message, and isn't told or notified a second time
+(`AGAIN_UNANSWERED_MS`). One the user answered is a new question. The same
+question is the same word for word, case and the punctuation around the words
+aside (`questions::what_it_asks`): the whole message, commands as they are
+written. A report in front of it counts too: "Shall I merge #12 anyway?" is
+another question once the report says that the order tests fail. Once the brain
+has read the question, its wording counts as well (`turn_asks`): that is what
+the card says. In doubt it is told: a question told twice costs a look, one
+kept silent is a yes to something the user never saw. The same holds while the
+card is still up.
 
 A turn the user stopped with Esc asks nothing: Claude Code's own line under
 it ("Interrupted · What should Claude do instead?") makes no card.
@@ -206,11 +214,34 @@ it to wait for instructions), makes no card, no alert and no decision.
 
 A set that is the user's (`decision: escalate`, a wait card too) is a
 **decision** (`src/decisions.rs`, docs/quiet-tower.md step 3): one per
-space and what is asked. The same thing asked by another session of the
-space joins that decision (`waiting` counts them) instead of making a
-second one; each session keeps its own set here. The decision's options are
+space and what is asked. Each session has its own, also when others end on the
+very same message: its answer goes to who is on it, and nobody can tell from
+the words whether two sessions mean the same ("I will reset my local database
+right after it. PR #12 is green. Shall I merge it?"). Several sessions that
+wait for the merge of one PR still meet: their waits go into its merge card.
+Two open cards with the same last question carry the sentence before it in
+their title. A card an older tower shared stays its first session's; the
+others get their own and are told. The decision's options are
 the recommendations (the first is the pick), and `tower answer <decision
 id> --choice <n>` answers every set in it. It closes with its sets.
+
+**A raise** (`tower raise`) is a card of its own too, whoever raises it. It is
+an open one again only when it says the same to the letter about the same
+session: line, detail, options and the words behind them. With anything else
+in it, it gets another card, also when its session has one in like words, and
+the open one stays as the user read it. A question its session asks itself
+never takes its place either: both are cards, both are told, and an answer to
+the question that settles the raise too (a model reads that) closes it. One
+about a session that has ended never joins a living session's card. A card has several sessions only
+when the tower opens it for all of them at once (a review its reviewer and its
+session don't agree on), or when towers raise one cause of the whole account
+(billing, an expired token, an outage). A merge raise goes into its PR's merge
+card: the PR is the same in any words.
+
+**No answer counts twice.** What is raised again after its answer is always a
+new card, told like any other. Within half an hour it says "Asked again, 3
+minutes after you answered: Yes". A merge whose PR has merged needs no answer:
+the raise ends with its PR.
 
 ## Recommendations
 
@@ -491,7 +522,7 @@ itself).
 
 Questions go through the brain: the user hears only escalated ones, in one
 sentence with the tower's pick, once per decision: at `tower tell
-decisions|results` the same thing asked by another session of the space
+decisions|results` a session that joins a decision
 says nothing (at `everything` each set is said, as before). Other blocked sessions (and dialogs the tower
 can't read) get the notice from herdr-core's status line, in a sentence: "The orb session asks: Which
 database should the app use?", "… asks to run touch /tmp/x", "… has a plan

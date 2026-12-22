@@ -608,6 +608,9 @@ impl Panel {
         } else if let Some(text) = summary_of(d, &d.detail) {
             out.push(about(&text));
         }
+        if let Some(who) = d.goes_to() {
+            out.push(cstat(who, false));
+        }
         out
     }
 
