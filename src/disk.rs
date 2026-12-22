@@ -7,7 +7,8 @@
 //! - **Under `hold_under_gb`** (10): no session, reviewer, planner or bug
 //!   space opens by itself (`hold`), and what waits says why. What the user
 //!   presses, or types in a shell of their own, opens.
-//! - **Under `card_under_gb`** (5): the user gets one card.
+//! - **Under `card_under_gb`** (5): the user gets one card. It comes before
+//!   that once a PR has waited `LATE_MS` for its reviewer because of the disk.
 //!
 //! The room is one system call (`free`), asked every minute and before
 //! something opens. Folders are walked only when a note or the card is due,
@@ -78,8 +79,18 @@ pub fn hold() -> Option<String> {
 }
 
 fn held(free: Option<f64>, limit: u64) -> Option<String> {
-    free.filter(|f| *f < limit as f64).map(|f| format!("the disk has {f:.1} GB left, under {limit}"))
+    free.filter(|f| *f < limit as f64).map(|f| format!("{HELD}{f:.1} GB left, under {limit}"))
 }
+
+const HELD: &str = "the disk has ";
+
+/// `why` something waits is the disk (`hold`'s words), not memory or another limit.
+pub fn is_why(why: &str) -> bool {
+    why.starts_with(HELD)
+}
+
+/// A PR that has waited this long for its reviewer because of the disk is worth the card.
+pub const LATE_MS: u64 = 30 * 60_000;
 
 /// Why a session that `tower start`, `launch`, `dispatch` or `plan new` opens
 /// waits (None: it may open): it is held when a tower or a session runs the
@@ -116,8 +127,8 @@ pub struct Stretch {
     pub unsent: Vec<(Option<String>, String)>,
     /// The card, as it was raised.
     pub card: Option<Said>,
-    /// The user answered or dismissed it.
-    pub quiet: bool,
+    /// The card has said that the disk is almost full (not only that PRs wait).
+    pub full_said: bool,
 }
 
 /// What the card says, the same for the whole stretch.
@@ -130,6 +141,10 @@ pub struct Said {
     pub opens_at: u64,
     /// The biggest folders, once they are measured.
     pub biggest: Vec<String>,
+    /// The PRs that wait for their reviewer because of it, once one of them has waited `LATE_MS`; as it is now.
+    pub reviews: usize,
+    /// It came for those: the disk isn't almost full yet.
+    pub only_reviews: bool,
 }
 
 /// What is due after a look.
@@ -137,6 +152,8 @@ pub struct Said {
 pub struct Due {
     pub note: bool,
     pub card: bool,
+    /// An open card changes its words.
+    pub words: bool,
     /// An open card stops.
     pub over: bool,
 }
@@ -148,8 +165,10 @@ fn above(free: f64, limit: u64) -> bool {
 }
 
 impl Stretch {
-    /// After a look: `free`, the GB left; `open`, whether the card is open now.
-    pub fn step(&mut self, free: Option<f64>, l: &Limits, open: bool, at: impl FnOnce() -> String) -> Due {
+    /// After a look: `free`, the GB left; `open`, whether the card is open
+    /// now; `reviews`, the PRs that wait for their reviewer because of the
+    /// disk, once one of them has waited `LATE_MS` (else 0).
+    pub fn step(&mut self, free: Option<f64>, l: &Limits, open: bool, reviews: usize, at: impl FnOnce() -> String) -> Due {
         let mut due = Due::default();
         let Some(free) = free else { return due };
         if above(free, l.note) {
@@ -158,15 +177,42 @@ impl Stretch {
         } else if free < l.note as f64 && !self.noted {
             (self.noted, due.note) = (true, true);
         }
-        if above(free, l.card) {
+        // Under its limit, and a card that said so stays until clearly above it.
+        let full = match &self.card {
+            Some(c) if !c.only_reviews => !above(free, l.card),
+            _ => free < l.card as f64,
+        };
+        // (0 for the card: the user wants none, for the PRs neither.)
+        let late = reviews > 0 && l.card > 0 && if self.card.is_some() { !above(free, l.hold) } else { free < l.hold as f64 };
+        if !full && !late {
+            // (Put away, and still little room: remembered, so the next PR that waits long doesn't bring it again.)
+            if !open && self.card.as_ref().is_some_and(|c| c.only_reviews) && !above(free, l.hold) {
+                return due;
+            }
             due.over = self.card.is_some() || open;
-            (self.card, self.quiet) = (None, false);
-        } else if self.card.is_some() {
-            self.quiet |= !open;
-        } else if free < l.card as f64 {
-            self.card = Some(Said { at: at(), left: free, under: l.card, opens_at: l.hold, biggest: vec![] });
-            due.card = true;
+            (self.card, self.full_said) = (None, false);
+            return due;
         }
+        // (A card kept by a tower that didn't know the other kind yet said it.)
+        self.full_said |= self.card.as_ref().is_some_and(|c| !c.only_reviews);
+        let was = self.card.take();
+        let said = match &was {
+            Some(c) if c.only_reviews != full => Said { reviews, ..c.clone() },
+            _ => Said {
+                at: at(),
+                left: free,
+                under: if full { l.card } else { l.hold },
+                opens_at: l.hold,
+                biggest: was.as_ref().map(|c| c.biggest.clone()).unwrap_or_default(),
+                reviews,
+                only_reviews: !full,
+            },
+        };
+        // Raised once. Taken in while it only said that PRs wait, it comes back once when the disk is almost full.
+        due.card = was.is_none() || (full && !self.full_said);
+        due.words = !due.card && open && was.as_ref() != Some(&said);
+        self.full_said |= full;
+        self.card = Some(said);
         due
     }
 }
@@ -176,10 +222,28 @@ pub const NOTED: &str = "disk:noted";
 
 pub fn card(s: &Said) -> crate::failover::Card {
     let biggest = if s.biggest.is_empty() { String::new() } else { format!(" The biggest build and temporary folders of the sessions: {}.", s.biggest.join("; ")) };
-    let opens = if s.opens_at > 0 { format!(" No session, reviewer or bug space opens by itself until there are {} GB again.", s.opens_at) } else { String::new() };
+    let prs = match s.reviews {
+        0 => String::new(),
+        1 => "1 PR waits for its review".to_string(),
+        n => format!("{n} PRs wait for their review"),
+    };
+    let (title, why) = if s.only_reviews {
+        let come = if s.reviews == 1 { "it can't come" } else { "they can't come" };
+        (
+            format!("{prs}: the Mac's disk has under {} GB left", s.under),
+            format!("A reviewer opens by itself once there are {} GB again, and until then {come} to you for a merge.{biggest} No session, reviewer or bug space opens by itself before that.", s.opens_at),
+        )
+    } else {
+        let opens = if s.opens_at > 0 { format!(" No session, reviewer or bug space opens by itself until there are {} GB again.", s.opens_at) } else { String::new() };
+        let wait = if prs.is_empty() { String::new() } else { format!(" {prs} because of that.") };
+        (
+            format!("The Mac's disk is almost full: under {} GB left", s.under),
+            format!("On a full disk the tower can't keep its queue, and the sessions' work fails.{biggest}{opens}{wait}"),
+        )
+    };
     crate::failover::Card {
-        title: format!("The Mac's disk is almost full: under {} GB left", s.under),
-        detail: format!("Please make some room: at {} it had {:.1} GB left. On a full disk the tower can't keep its queue, and the sessions' work fails.{biggest}{opens} The tower deletes nothing itself.", s.at, s.left),
+        title,
+        detail: format!("Please make some room: at {} it had {:.1} GB left. {why} The tower deletes nothing itself.", s.at, s.left),
         options: vec![("Noted".into(), "this card closes by itself once there is room again".into(), NOTED.into(), false)],
     }
 }
@@ -491,7 +555,7 @@ pub mod tests {
     #[test]
     fn a_stretch_is_told_once_however_the_disk_swings() {
         let (mut s, at) = (Stretch::default(), || "14:32".to_string());
-        let mut step = |free: f64, open: bool| s.step(Some(free), &L, open, at);
+        let mut step = |free: f64, open: bool| s.step(Some(free), &L, open, 0, at);
         assert_eq!(step(25.0, false), Due::default());
         assert_eq!(step(19.9, false), Due { note: true, ..Default::default() });
         // Up and down around 20 GB, as builds come and go: the same stretch.
@@ -512,13 +576,73 @@ pub mod tests {
         assert_eq!(step(19.0, false), Due { note: true, ..Default::default() }, "a new stretch");
         // From plenty to nothing within one minute: both.
         let mut s = Stretch::default();
-        assert_eq!(s.step(Some(3.0), &L, false, at), Due { note: true, card: true, over: false });
+        assert_eq!(s.step(Some(3.0), &L, false, 0, at), Due { note: true, card: true, ..Default::default() });
         // Kept in a file, a restarted daemon says it no second time.
         let mut back: Stretch = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
-        assert_eq!(back.step(Some(3.0), &L, true, at), Due::default());
+        assert_eq!(back.step(Some(3.0), &L, true, 0, at), Due::default());
         // Not known, or switched off: nothing follows.
-        assert_eq!(Stretch::default().step(None, &L, false, at), Due::default());
-        assert_eq!(Stretch::default().step(Some(1.0), &Limits { note: 0, hold: 0, card: 0 }, false, at), Due::default());
+        assert_eq!(Stretch::default().step(None, &L, false, 0, at), Due::default());
+        assert_eq!(Stretch::default().step(Some(1.0), &Limits { note: 0, hold: 0, card: 0 }, false, 3, at), Due::default());
+    }
+
+    #[test]
+    fn prs_that_wait_long_for_their_reviewer_bring_the_one_card_early() {
+        let (mut s, at) = (Stretch { noted: true, ..Default::default() }, || "14:32".to_string());
+        let card_due = Due { card: true, ..Default::default() };
+        let words = Due { words: true, ..Default::default() };
+        let over = Due { over: true, ..Default::default() };
+        assert_eq!(s.step(Some(8.5), &L, false, 0, at), Due::default(), "little room, but nobody waits long");
+        assert_eq!(s.step(Some(12.0), &L, false, 2, at), Due::default(), "room: they open by themselves");
+        assert_eq!(s.step(Some(8.5), &L, false, 1, at), card_due);
+        let c = card(s.card.as_ref().unwrap());
+        assert_eq!(c.title, "1 PR waits for its review: the Mac's disk has under 10 GB left");
+        assert!(c.detail.contains("at 14:32 it had 8.5 GB left. A reviewer opens by itself once there are 10 GB again, and until then it can't come to you for a merge."), "{}", c.detail);
+        // More of them: the same card, changed in place; nothing new for the same number.
+        assert_eq!(s.step(Some(8.1), &L, true, 3, at), words);
+        assert_eq!(card(s.card.as_ref().unwrap()).title, "3 PRs wait for their review: the Mac's disk has under 10 GB left");
+        assert_eq!(s.step(Some(8.0), &L, true, 3, at), Due::default());
+        // Almost full: the open card says so; clearly above that again, it says the other once more.
+        assert_eq!(s.step(Some(4.5), &L, true, 3, at), card_due);
+        let c = card(s.card.as_ref().unwrap());
+        assert!(c.title == "The Mac's disk is almost full: under 5 GB left" && c.detail.contains("3 PRs wait for their review because of that."), "{c:?}");
+        assert_eq!(s.step(Some(6.0), &L, true, 3, at), words);
+        assert!(s.card.as_ref().unwrap().only_reviews);
+        // Room, or nobody waits any more: it stops.
+        assert_eq!(s.clone().step(Some(11.5), &L, true, 3, at), over);
+        assert_eq!(s.step(Some(9.0), &L, true, 0, at), over);
+
+        // Taken in: not again for more PRs. Once more when the disk is almost full, and then never again.
+        assert_eq!(s.step(Some(8.5), &L, false, 1, at), card_due);
+        assert_eq!(s.step(Some(8.4), &L, false, 4, at), Due::default());
+        assert_eq!(s.step(Some(4.4), &L, false, 4, at), card_due);
+        for free in [4.3, 6.0, 4.2, 9.0, 4.1] {
+            assert_eq!(s.step(Some(free), &L, false, 4, at), Due::default(), "{free}");
+        }
+        // Kept by a tower that only knew the card under 5 GB, and taken in: it isn't raised again.
+        let kept = r#"{"noted":true,"unsent":[],"card":{"at":"14:32","left":4.6,"under":5,"opens_at":10,"biggest":["31.0 GB in /w/shop/target (build)"]},"quiet":true}"#;
+        let mut old: Stretch = serde_json::from_str(kept).unwrap();
+        assert_eq!(old.step(Some(4.4), &L, false, 0, at), Due::default());
+        assert_eq!(old.card.as_ref().unwrap().biggest.len(), 1);
+        // Switched off: none, for the PRs neither.
+        assert_eq!(Stretch::default().step(Some(8.0), &Limits { note: 0, hold: 10, card: 0 }, false, 3, at), Due::default());
+        assert!(is_why(&held(Some(8.0), 10).unwrap()) && !is_why("memory is tight: macOS reports memory pressure warning"));
+    }
+
+    /// Put away, and the PR it came for is merged; ten minutes later the next
+    /// one has waited 30 minutes. The disk never had room meanwhile.
+    #[test]
+    fn a_card_that_was_put_away_stays_away_until_there_is_room_again() {
+        let (mut s, at) = (Stretch { noted: true, ..Default::default() }, || "14:32".to_string());
+        let card_due = Due { card: true, ..Default::default() };
+        assert_eq!(s.step(Some(8.5), &L, false, 1, at), card_due);
+        assert_eq!(s.step(Some(8.4), &L, false, 1, at), Due::default(), "put away");
+        s.step(Some(8.4), &L, false, 0, at);
+        assert_eq!(s.step(Some(8.3), &L, false, 1, at), Due::default(), "the same little room: they know");
+        assert_eq!(s.step(Some(4.4), &L, false, 1, at), card_due, "almost full: once more");
+        // Room, and then none again: a new one.
+        s.step(Some(30.0), &L, false, 0, at);
+        s.step(Some(9.0), &L, false, 0, at);
+        assert_eq!(s.step(Some(9.0), &L, false, 1, at), card_due);
     }
 
     fn place(path: &str, whose: &[&str], spaces: &[&str], gb: Option<f64>) -> Place {

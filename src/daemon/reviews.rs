@@ -408,6 +408,30 @@ impl Reviews {
         Some(r)
     }
 
+    /// The reviewer of `key` waits to open, and why.
+    fn waits_for(&self, key: &str, why: &str) {
+        let first = {
+            let mut b = lock(&self.book);
+            let was = b.get(key).map(|r| r.waits.is_empty()).unwrap_or(true);
+            b.waits(key, why, crate::history::now_ms());
+            self.save(&b);
+            was
+        };
+        if first {
+            eprintln!("[reviews] {key}: its reviewer waits to open ({why})");
+        }
+        self.publish(key);
+    }
+
+    /// How many PRs wait for their reviewer because of the disk, once one of
+    /// them has waited `crate::disk::LATE_MS`; before that, 0.
+    pub fn late_for_the_disk(&self, now: u64) -> usize {
+        let b = lock(&self.book);
+        let since: Vec<u64> = b.active().filter(|r| r.waiting() && crate::disk::is_why(&r.waits)).map(|r| r.waits_ms).collect();
+        let late = since.iter().any(|s| *s > 0 && now.saturating_sub(*s) >= crate::disk::LATE_MS);
+        if late { since.len() } else { 0 }
+    }
+
     /// Opens the reviewer of `key`: its checkout, its name, `tower start`.
     /// In a bug space without room (or with memory tight) it waits instead,
     /// under review, and the sweep opens it once there is room.
@@ -416,17 +440,7 @@ impl Reviews {
             && let Some(why) = self.hands.room(&space)
         {
             lock(&self.opening).remove(key);
-            let first = {
-                let mut b = lock(&self.book);
-                let was = b.get(key).map(|r| r.waits.is_empty()).unwrap_or(true);
-                b.waits(key, &why, crate::history::now_ms());
-                self.save(&b);
-                was
-            };
-            if first {
-                eprintln!("[reviews] {key}: its reviewer waits to open ({why})");
-            }
-            self.publish(key);
+            self.waits_for(key, &why);
             return;
         }
         let res = self.try_open(key);
@@ -632,9 +646,24 @@ impl Reviews {
                 self.follow(&pr);
             }
         }
-        // Reviewers waiting for their bug space's room: opened once there is room (one per sweep).
-        let waiting: Vec<Review> = lock(&self.book).active().filter(|r| r.waiting()).cloned().collect();
-        if let Some(r) = waiting.into_iter().find(|r| self.hands.room(&r.space).is_none()) {
+        // Reviewers waiting for room: opened once there is some (one per sweep). One that waits for
+        // the disk now, and for its bug space's room or for memory before, or the other way round, says so.
+        // (Not one that is being opened: its checkout may take longer than a round of this.)
+        let opening = lock(&self.opening).clone();
+        let waiting: Vec<Review> = lock(&self.book).active().filter(|r| r.waiting() && !opening.contains(&r.key)).cloned().collect();
+        let mut open = None;
+        for r in waiting {
+            match self.hands.room(&r.space) {
+                None => {
+                    open = Some(r);
+                    break;
+                }
+                // (No time: kept by a tower that didn't write it down yet. It counts from now.)
+                Some(why) if crate::disk::is_why(&why) != crate::disk::is_why(&r.waits) || r.waits_ms == 0 => self.waits_for(&r.key, &why),
+                Some(_) => {}
+            }
+        }
+        if let Some(r) = open {
             lock(&self.opening).insert(r.key.clone());
             eprintln!("[reviews] {}: room now, its reviewer opens", r.key);
             let me = self.clone();
@@ -1444,6 +1473,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(base);
     }
 
+    /// Its reviewer waited for room, there is some now, and its checkout takes
+    /// longer than a sweep's round to install its dependencies: the sweeps
+    /// meanwhile open no second one.
+    #[test]
+    fn a_reviewer_that_waited_opens_once_though_its_dependencies_take_long() {
+        let (reviews, hands, prs, base) = setup("waited-installs");
+        let repo = base.join("shop");
+        let sh = |args: &[&str]| crate::worktrees::tests::sh(&repo, args);
+        let npm_lock = json!({ "lockfileVersion": 3, "packages": { "": {}, "node_modules/next": { "version": "16.4.6" } } });
+        std::fs::write(repo.join("package-lock.json"), npm_lock.to_string()).unwrap();
+        sh(&["add", "package-lock.json"]);
+        sh(&["commit", "-q", "-m", "next 16.4.6"]);
+        serve(prs.gh(), 12, "OPEN", json!([]), &sh(&["rev-parse", "HEAD"]));
+        std::fs::create_dir_all(repo.join("node_modules/next")).unwrap();
+        std::fs::write(repo.join("node_modules/next/package.json"), r#"{"version":"16.2.4"}"#).unwrap();
+        *lock(&hands.room) = Some("the disk has 8.5 GB left, under 10".into());
+        found(&prs, &reviews, "t3", "fix-login");
+        assert!(reviews.get("o/app#12").unwrap().waiting() && lock(&hands.started).is_empty());
+        let me = reviews.clone();
+        *lock(&hands.during_install) = Some(Box::new(move || drop(me.sweep())));
+        *lock(&hands.room) = None;
+        reviews.sweep();
+        assert!(lock(&hands.during_install).is_none(), "the sweep ran while it installed");
+        assert_eq!(lock(&hands.started).len(), 1, "one reviewer for one PR");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
     /// A bug space with no room (or memory tight): its PR's reviewer waits,
     /// under review all the while (never ended for not having opened, its
     /// chip says why), and opens once there is room.
@@ -1462,6 +1518,30 @@ mod tests {
         }
         assert!(reviews.sweep().is_empty());
         assert!(reviews.get("o/app#12").unwrap().waiting());
+        // Since when it waits: for the disk it counts from when that was the reason, and other reasons never count.
+        let late = |ms: u64| reviews.late_for_the_disk(crate::history::now_ms() + ms);
+        assert_eq!(late(24 * 3_600_000), 0, "it waits for memory");
+        lock(&reviews.book).reviews[0].waits_ms = 1;
+        *lock(&hands.room) = Some("the disk has 8.5 GB left, under 10".into());
+        reviews.sweep();
+        assert_eq!((late(0), late(crate::disk::LATE_MS + 1_000)), (0, 1));
+        assert_eq!(prs.get("o/app#12").unwrap().review.unwrap().line, "Review waits to open: the disk has 8.5 GB left, under 10");
+        let since = reviews.get("o/app#12").unwrap().waits_ms;
+        *lock(&hands.room) = Some("the disk has 7.9 GB left, under 10".into());
+        reviews.sweep();
+        assert_eq!(reviews.get("o/app#12").unwrap().waits_ms, since, "the same wait");
+        // Once one has waited that long, all that wait for the disk are counted, also one that only just began to.
+        let first = reviews.get("o/app#12").unwrap();
+        let another = |n: u64, waits: &str, ms: u64| Review { key: format!("o/app#{n}"), number: n, waits: waits.into(), waits_ms: ms, ..first.clone() };
+        let half = crate::disk::LATE_MS / 2;
+        lock(&reviews.book).reviews.extend([another(13, "the disk has 7.9 GB left, under 10", since + half), another(14, "memory is tight: macOS reports memory pressure warning", 1)]);
+        assert_eq!((late(half), late(crate::disk::LATE_MS + 1_000)), (0, 2));
+        lock(&reviews.book).reviews.retain(|r| r.number == 12);
+        // Kept by a tower that wrote no time down: it counts from the next look.
+        lock(&reviews.book).reviews[0].waits_ms = 0;
+        assert_eq!(late(24 * 3_600_000), 0);
+        reviews.sweep();
+        assert_eq!((late(0), late(crate::disk::LATE_MS + 1_000)), (0, 1));
         // Room again: the sweep opens it (its start doesn't ask for room a second time).
         *lock(&hands.room) = None;
         reviews.sweep();
