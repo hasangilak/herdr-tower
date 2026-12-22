@@ -3822,7 +3822,8 @@ pub(super) mod tests {
             let c = card(&prs, &k);
             if c.is_some() {
                 let pr = prs.get(&k).unwrap();
-                (why, before) = (pr.auto.unwrap().why, pr.impact.unwrap().unread);
+                why = pr.auto.unwrap().why;
+                before |= pr.impact.unwrap().unread;
             }
             shown += usize::from(c.is_some());
             came += usize::from(c.is_some() && !was);
