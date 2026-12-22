@@ -3571,6 +3571,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Nothing answers at `at`, now or within two seconds: a program another test starts at that
+    /// moment holds a copy of every open socket until it runs, a few milliseconds.
+    fn closed(at: SocketAddr) -> bool {
+        let until = Instant::now() + Duration::from_secs(2);
+        while TcpStream::connect_timeout(&at, Duration::from_millis(300)).is_ok() {
+            if Instant::now() > until {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        true
+    }
+
     #[test]
     fn a_stopped_listener_has_closed_its_socket_when_unlisten_returns() {
         let (lan, dir, _, _) = test_lan("unlisten");
@@ -3580,16 +3593,24 @@ mod tests {
             (r.tls.clone(), r.stop.clone())
         };
         let ip: IpAddr = "127.0.0.1".parse().unwrap();
-        let mut port = 0;
+        let (mut port, mut late) = (0, 0);
         // Listened on, stopped, and the same address again at once, round after round:
         // the old socket is never still there (no "Address already in use").
         for _ in 0..20 {
             let l = lan.listen(Kind::Tailscale, ip, port, &tls, &api_stop).unwrap();
             let addr = l.addr;
             port = addr.port();
+            // Its loop runs: stopped before that, it closes the socket however `unlisten` ends.
+            TcpStream::connect_timeout(&addr, Duration::from_millis(300)).expect("it listens");
             Lan::unlisten(l);
-            assert!(TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_err(), "{addr} still answers");
+            // (Seldom one is, held by a program another test starts just then: `closed`.)
+            if TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok() {
+                late += 1;
+                assert!(closed(addr), "{addr} still answers");
+            }
         }
+        // (Were `unlisten` not to wait for the loop's end, nearly every round would be.)
+        assert!(late <= 10, "{late} of 20 still answered when unlisten returned");
         lan.stop();
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3645,18 +3666,6 @@ mod tests {
         let fp = lan.info()["fingerprint"].as_str().unwrap().to_string();
         let tail = SocketAddr::from(([127, 0, 0, 1], addr.port()));
         let tailnet = json!({"kind": "tailscale", "host": "127.0.0.1", "port": addr.port(), "dns_name": "mac.tail1234.ts.net"});
-        // Nothing answers there, now or within two seconds: a program another test starts at that
-        // moment holds a copy of every open socket until it runs, a few milliseconds.
-        let closed = |at: SocketAddr| {
-            let until = Instant::now() + Duration::from_secs(2);
-            while TcpStream::connect_timeout(&at, Duration::from_millis(300)).is_ok() {
-                if Instant::now() > until {
-                    return false;
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
-            true
-        };
         // Off and on again, as the user does: each time it's listened on, never "Address already in use".
         for round in 0..3 {
             *now.lock().unwrap() = ts(true, "127.0.0.1");
