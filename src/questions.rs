@@ -1443,7 +1443,8 @@ pub fn parse_recs(v: &Value, set: &QuestionSet) -> Result<Vec<TabRecs>> {
                 pick_of(&Answer { tab: r.tab, choice: o.choice.clone(), attachments: vec![] }, tab)
                     .map_err(|e| anyhow::anyhow!("tab {}: \"{}\": {e}", r.tab, o.label))?;
             }
-            kept.push(o);
+            // (What it was called first is the tower's to say: `codes::reword`.)
+            kept.push(Rec { was: String::new(), ..o });
         }
         out.push(TabRecs { tab: r.tab, options: kept });
     }
@@ -1987,7 +1988,7 @@ pub fn text_recs(v: &Value) -> Result<(Vec<Tab>, Vec<TabRecs>)> {
             if r.label.trim().is_empty() || reply.is_empty() {
                 bail!("question {}: each recommendation needs a label and the reply as {{\"other\": \"text\"}}", i + 1);
             }
-            kept.push(Rec { choice: json!({ "other": reply }), ..r });
+            kept.push(Rec { choice: json!({ "other": reply }), was: String::new(), ..r });
         }
         recs.push(TabRecs { tab: i, options: kept });
         tabs.push(tab);

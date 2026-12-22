@@ -162,8 +162,8 @@ const ALSO: &str = "In other words: ";
 /// Where a yes does something for good (`gist::for_good`), or a name is
 /// gone from the new words, the first ones stay on top.
 ///
-/// None: the second version isn't the same card (a question or an answer is
-/// missing, or can't be told which it is), and the first one stands.
+/// None: the second version isn't the same card (a question is missing, or
+/// an answer, or one sends something else now), and the first one stands.
 pub fn reword(tabs: &[Tab], first: &[TabRecs], new_tabs: Option<&[Tab]>, new: &[TabRecs]) -> Option<(Vec<Tab>, Vec<TabRecs>)> {
     let mut tabs = tabs.to_vec();
     if let Some(new_tabs) = new_tabs {
@@ -181,18 +181,12 @@ pub fn reword(tabs: &[Tab], first: &[TabRecs], new_tabs: Option<&[Tab]>, new: &[
     let mut out = vec![];
     for had in first {
         let now = new.iter().find(|r| r.tab == had.tab).map(|r| r.options.as_slice()).unwrap_or_default();
-        let mut found: Vec<Option<usize>> = vec![];
+        let mut left: Vec<&Rec> = now.iter().collect();
+        let mut options = vec![];
         for o in &had.options {
-            found.push((0..now.len()).find(|n| now[*n].choice == o.choice && !found.contains(&Some(*n))));
+            let n = left.iter().position(|n| n.choice == o.choice)?;
+            options.push(worded(o, left.remove(n)));
         }
-        // One that sends something else now, and one left without its words: those two are the same.
-        if let [open] = (0..found.len()).filter(|i| found[*i].is_none()).collect::<Vec<_>>()[..] {
-            let left: Vec<usize> = (0..now.len()).filter(|n| !found.contains(&Some(*n))).collect();
-            if let [only] = left[..] {
-                found[open] = Some(only);
-            }
-        }
-        let options = had.options.iter().zip(found).map(|(o, n)| Some(worded(o, &now[n?]))).collect::<Option<Vec<_>>>()?;
         out.push(TabRecs { tab: had.tab, options });
     }
     Some((tabs, out))
@@ -209,8 +203,7 @@ fn worded(o: &Rec, new: &Rec) -> Rec {
     if crate::gist::for_good(own) || lost(own, now).is_some() {
         return Rec { why: under(format!("{ALSO}{now}")), ..o.clone() };
     }
-    // (With new words goes what they were written for.)
-    Rec { label: now.to_string(), was: own.to_string(), why: under(format!("{WAS}{own}")), choice: new.choice.clone() }
+    Rec { label: now.to_string(), was: own.to_string(), why: under(format!("{WAS}{own}")), choice: o.choice.clone() }
 }
 
 #[cfg(test)]

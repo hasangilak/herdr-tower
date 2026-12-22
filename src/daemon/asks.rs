@@ -1454,6 +1454,10 @@ impl Asks {
                     set.reason = o.reason.clone();
                     set.scores = o.scores.clone();
                     (set.first, set.asking) = (o.first.clone(), o.asking);
+                    // A turn's question is worded by the brain (`take`): the same message, read again, only has its last sentence.
+                    if set.kind == "text" {
+                        (set.title, set.tabs) = (o.title.clone(), o.tabs.clone());
+                    }
                     set.answered_with = o.answered_with.clone();
                     set.replaces = set.replaces.take().or_else(|| o.replaces.clone());
                     set.created_ms = set.created_ms.or(o.created_ms);
@@ -4531,7 +4535,7 @@ mod tests {
             ])
         );
         // One that deletes keeps its own words on top, whatever the new ones say; so does one whose name is gone.
-        for (n, own, new) in [("lost", "Delete f412.csv (d)", "Delete the old export"), ("kept", "Delete f412.csv (d)", "Delete last year's export f412.csv"), ("branch", "Merge (d) into dev", "Merge the gift note into main"), ("name", "Use f412.csv (d)", "Use the old export")] {
+        for (n, own, new) in [("lost", "Delete f412.csv (d)", "Delete the old export"), ("kept", "Delete f412.csv (d)", "Delete last year's export f412.csv"), ("branch", "Merge (d) into dev", "Merge the gift note into main"), ("not", "Do not delete (d)", "Delete the gift note"), ("table", "Drop the table users (d)", "Drop an old table"), ("name", "Use f412.csv (d)", "Use the old export")] {
             let set = code_text(&a, n);
             assert!(a.recommend(&set.id, &code_recs(own, "Keep it"), Some("escalate"), "yours", false).is_err());
             let s = a.recommend(&set.id, &code_recs(new, "Keep it"), Some("escalate"), "yours", false).unwrap();
@@ -4551,9 +4555,8 @@ mod tests {
         let first = opts(&[("Take (d)", "(d)."), ("Take (b)", "(b).")]);
         for (n, new, stands) in [
             ("turned", opts(&[("The small one", "(b)."), ("The big one", "(d).")]), is(&[("The big one", "Take (d)", "(d)."), ("The small one", "Take (b)", "(b).")])),
-            // One sends other words now: it can only be the one that is left.
-            ("left", opts(&[("The small one", "(b)."), ("The big one", "(d), the big one.")]), is(&[("The big one", "Take (d)", "(d), the big one."), ("The small one", "Take (b)", "(b).")])),
-            // Nobody can say which is which, or one is missing, or a question is: the first version stands.
+            // One sends other words now, or both, or one is missing, or a question is: the first version stands.
+            ("one", opts(&[("The small one", "(b)."), ("The big one", "(d), the big one.")]), is(&[("Take (d)", "", "(d)."), ("Take (b)", "", "(b).")])),
             ("unknown", opts(&[("The small one", "The small one."), ("The big one", "The big one.")]), is(&[("Take (d)", "", "(d)."), ("Take (b)", "", "(b).")])),
             ("missing", opts(&[("The big one", "(d).")]), is(&[("Take (d)", "", "(d)."), ("Take (b)", "", "(b).")])),
             ("more", json!([{"tab": 0, "question": "What goes in first?", "options": []}, {"tab": 1, "question": "And then?", "options": []}]), is(&[("Take (d)", "", "(d)."), ("Take (b)", "", "(b).")])),
@@ -4578,6 +4581,9 @@ mod tests {
         let v = d.get(&d.for_question(&set.id)[0]).unwrap().view(false);
         assert_eq!((v["title"].as_str(), v["asked"].as_str()), (Some("Who gets the gift note (S2-04)? (and 1 more)"), Some("(1) S2-04 as (b)?")));
         assert!(v["summary"].as_str().unwrap().starts_with("As asked: (1) S2-04 as (b)?\n"), "{v}");
+        // The same message read again: the card still says all of that.
+        code_text(&a, "two");
+        assert_eq!(d.get(&d.for_question(&set.id)[0]).unwrap().view(false), v);
         assert_eq!(v["options"][0], json!({ "label": "Everyone · Blue", "was": "(b) · Blue", "why": "First called: (b) · Blue\nsimpler", "pick": true }));
     }
 
@@ -4606,14 +4612,15 @@ mod tests {
     /// inside its second: it isn't that one's.
     #[test]
     fn the_first_wait_of_a_question_asked_again_doesnt_end_the_new_one() {
-        let (a, _, user) = deciding(|| crate::tell::Level::Decisions);
+        let (mut a, _, user) = deciding(|| crate::tell::Level::Decisions);
+        a.waits.brain_ms = 2_000;
         let set = code_text(&a, "wait");
-        std::thread::sleep(std::time::Duration::from_millis(250));
+        std::thread::sleep(std::time::Duration::from_millis(1_000));
         a.upsert(QuestionSet { space: Some("Shop".into()), ..questions::text_set("tw-wait", "shop api", "Something else.\n\nShall I start the notes?", "") });
         assert_eq!(code_text(&a, "wait").id, set.id);
-        std::thread::sleep(std::time::Duration::from_millis(250));
-        assert!(a.get(&set.id).unwrap().state.decision == Decision::Deciding && user.lock().unwrap().is_empty(), "500 ms after the first, 250 after the second");
-        std::thread::sleep(std::time::Duration::from_millis(400));
+        std::thread::sleep(std::time::Duration::from_millis(1_400));
+        assert!(a.get(&set.id).unwrap().state.decision == Decision::Deciding && user.lock().unwrap().is_empty(), "2.4 s after the first, 1.4 after the second");
+        std::thread::sleep(std::time::Duration::from_millis(1_400));
         assert_eq!((a.get(&set.id).unwrap().state.decision, user.lock().unwrap().len()), (Decision::Escalated, 1), "its own wait does");
     }
 

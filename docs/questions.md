@@ -226,7 +226,7 @@ depends on one:
 - Only words change (`codes::reword`): how the question is decided and scored,
   which answers there are, their order and what each one sends stay the first
   version's. New words find their answer by what it sends. When a question or
-  an answer is missing, or nobody can say which is which, the first version
+  an answer is missing, or one sends something else now, the first version
   stands.
 
 A session's own title with a code, or too long for a headline, gets one in
