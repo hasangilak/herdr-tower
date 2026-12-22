@@ -275,7 +275,7 @@ impl Panel {
                         .items_center()
                         .flex_wrap()
                         .child(div().text_color(g.muted).child(format!("Remove {}? New space won’t offer it; its repos stay as they are.", s.name)))
-                        .child(mbtn(SharedString::from(format!("project-remove-yes-{i}")), "Remove", true, None).on_click(cx.listener(move |this, _, _, cx| this.project_remove(name.clone(), cx))))
+                        .child(mbtn(SharedString::from(format!("project-remove-yes-{i}")), "Remove", true, None).on_press(cx.listener(move |this, _, _, cx| this.project_remove(name.clone(), cx))))
                         .child(mbtn(SharedString::from(format!("project-remove-no-{i}")), "Keep", false, None).on_click(cx.listener(|this, _, _, cx| {
                             if let Some(full) = this.full.as_mut() {
                                 full.projects.removing = None;

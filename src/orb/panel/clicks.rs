@@ -12,6 +12,7 @@ use gpui::prelude::*;
 use serde_json::{Value, json};
 
 use super::Panel;
+use super::cli::TOLD;
 use super::prchip::Step;
 use crate::orb::look::{Choice, TESTS};
 
@@ -686,11 +687,101 @@ fn a_double_click_on_a_rules_delete_only_asks_and_on_undo_undoes_one(cx: &mut Te
         w.click(p, 1, 0);
         assert_eq!(rules_named("Click rule"), 0, "\"Delete it?\" is dead");
     }
-    add_rule("Click undo 1");
-    add_rule("Click undo 2");
-    let mut w = rules_page(cx, "none");
-    double(&mut w, "behaviors-undo");
-    assert_eq!(rules_named("Click undo"), 1);
+    // The Undo above the list, and the one on a rule's own page.
+    for (page, undo) in [("none", "behaviors-undo"), ("Click undo 0", "behavior-undo")] {
+        for n in 0..3 {
+            add_rule(&format!("Click undo {n}"));
+        }
+        let mut w = rules_page(cx, page);
+        double(&mut w, undo);
+        assert_eq!(rules_named("Click undo"), 2, "{undo}");
+        drop(w);
+        for _ in 0..2 {
+            crate::behaviors::apply(crate::behaviors::Op::Undo, "user").unwrap();
+        }
+    }
+}
+
+/// From now on the tower says `said` to whatever it is told; what it was told before is gone.
+fn tower_says(said: Result<&str, &str>) {
+    TOLD.set((vec![], Some(said.map(String::from).map_err(String::from))));
+}
+
+fn told() -> Vec<String> {
+    TOLD.with_borrow(|(told, _)| told.clone())
+}
+
+/// The tower won't undo it, work would be lost: "Undo" becomes "Undo anyway" on the spot.
+#[gpui::test]
+fn a_double_click_on_undo_doesnt_undo_it_anyway(cx: &mut TestAppContext) {
+    let mut w = Win::open(cx, "act", Choice::Night, true, vec![], vec![]);
+    std::fs::write(w.dir.join("state.json"), json!({ "running": true, "decisions": [], "questions": [], "acts": [{ "id": "a1", "line": "Opened shop.", "state": "open", "undo": { "possible": true } }] }).to_string()).unwrap();
+    w.read_again();
+    let t = w.panel.read_with(w.cx, |p, _| p.tower.clone());
+    t.update(w.cx, |t, cx| {
+        t.nav.say(crate::orb::nav::Scope::All, "Opened shop.".into());
+        t.nav.receipt_of(Some("a1".into()));
+        cx.notify();
+    });
+    w.draw();
+    tower_says(Err("tower undo: not undone: shop has work in it. Undo it anyway with --force"));
+    let p = double(&mut w, "undo-a1");
+    assert_eq!(told(), ["undo a1 --json"]);
+    wait(READ);
+    w.click(p, 1, 0);
+    assert_eq!(told().last().unwrap(), "undo a1 --json --force", "\"Undo anyway\" is dead");
+}
+
+/// The same for a space: "Resolve and close" becomes "Close anyway".
+#[gpui::test]
+fn a_double_click_on_resolve_doesnt_close_it_anyway(cx: &mut TestAppContext) {
+    let mut w = Win::open(cx, "resolve", Choice::Night, true, vec![], vec![]);
+    space_page(&mut w);
+    tower_says(Ok("{}"));
+    w.panel.clone().update(w.cx, |p, cx| p.resolve_from_start("shop", cx));
+    w.draw();
+    tower_says(Err("tower space: a session there works: --force closes it"));
+    // Its lower edge: the refusal, said above it, moves it down a little.
+    let b = w.at("resolve-go").unwrap();
+    let p = Point { x: b.center().x, y: b.bottom() - px(1.0) };
+    w.click(p, 1, 0);
+    assert!(w.at("resolve-go").unwrap().contains(&p), "\"Close anyway\" no longer comes up in its place: this test shows nothing");
+    w.click(p, 2, 0);
+    assert_eq!(told(), ["space resolve shop"]);
+    wait(READ);
+    w.click(p, 1, 0);
+    assert_eq!(told().last().unwrap(), "space resolve shop --force", "\"Close anyway\" is dead");
+}
+
+/// The bugs in line: the next one's Drop (or First) comes up in the same place.
+#[gpui::test]
+fn a_double_click_in_the_bug_line_moves_one_bug(cx: &mut TestAppContext) {
+    for (button, how) in [("line-drop", "drop"), ("line-first", "bump")] {
+        let mut w = Win::open(cx, "bugs", Choice::Night, true, vec![], vec![]);
+        let line = |w: &mut Win, ids: &[&str]| {
+            let queued: Vec<Value> = ids.iter().enumerate().map(|(i, id)| json!({ "place": i + 2, "id": id, "title": "The total is wrong", "space": "shop" })).collect();
+            std::fs::write(w.dir.join("state.json"), json!({ "running": true, "decisions": [], "questions": [], "missions": { "spaces": [], "quiet": [], "closed_today": [], "findings": { "queued": queued } } }).to_string()).unwrap();
+            w.read_again();
+        };
+        line(&mut w, &["f1", "f2", "f3"]);
+        let t = w.panel.read_with(w.cx, |p, _| p.tower.clone());
+        t.update(w.cx, |t, cx| {
+            t.acts.bodies.insert("fold:bugs".into());
+            cx.notify();
+        });
+        w.cx.simulate_resize(size(px(1400.0), px(4000.0)));
+        w.draw();
+        tower_says(Ok(""));
+        let p = w.place(&format!("{button}-f1"));
+        w.click(p, 1, 0);
+        line(&mut w, &["f2", "f3"]);
+        assert_eq!(w.place(&format!("{button}-f2")), p, "the next one's is in its place");
+        w.click(p, 2, 0);
+        assert_eq!(told(), [format!("finding {how} f1")]);
+        wait(READ);
+        w.click(p, 1, 0);
+        assert_eq!(told().last().unwrap(), &format!("finding {how} f2"), "{button} is dead");
+    }
 }
 
 /// The next held card's button comes up in the same place.

@@ -507,7 +507,7 @@ impl Panel {
                     cx.notify();
                 })))
                 .child(div().flex_1())
-                .child(link("behavior-undo", "Undo").on_click(cx.listener(|this, _, _, cx| this.behaviors_apply(Op::Undo, "Undone.", cx))))
+                .child(link("behavior-undo", "Undo").on_press(cx.listener(|this, _, _, cx| this.behaviors_apply(Op::Undo, "Undone.", cx))))
                 .into_any_element(),
         );
         out.push(

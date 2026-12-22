@@ -1505,14 +1505,14 @@ impl Panel {
                 .px(px(12.0))
                 .py(px(4.0))
                 .text_size(px(12.0))
-                .on_click(cx.listener(move |this, _, _, cx| this.undo_act(&id, true, cx)))
+                .on_press(cx.listener(move |this, _, _, cx| this.undo_act(&id, true, cx)))
                 .into_any_element()
         } else {
             mbtn(format!("undo-{id}"), "Undo", false, None)
                 .px(px(12.0))
                 .py(px(4.0))
                 .text_size(px(12.0))
-                .on_click(cx.listener(move |this, _, _, cx| this.undo_act(&id, false, cx)))
+                .on_press(cx.listener(move |this, _, _, cx| this.undo_act(&id, false, cx)))
                 .into_any_element()
         });
         items.push(row.into_any_element());
