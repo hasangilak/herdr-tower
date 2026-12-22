@@ -41,6 +41,7 @@ tower tell [decisions|results|everything]   # how much it tells you: what you mu
 tower tell --voice off|decisions|replies    # what it says out loud: nothing, a decision once and nothing else, or its answers too (the default)
 tower undo [<id>] [--force]         # take back what the tower just opened for you (a session, a launched space); tower acts lists what it opened and what it assumed
 tower decisions [--space <space>]   # what only you can decide, most pressing first; tower answer <id> --choice <n> | --other "…", tower dismiss <id>
+tower take-back <id> --why "…"       # a tower takes back its own raise that is moot; the record says who, when and why
 tower hold <id> [--reason "…"]      # on hold: listed under On hold, not counted or said, back when it changes or what it waits for is done
 tower unhold <id> [--why "…"]       # back to waiting for you: counted again, said once
 tower orb           # just the orb
@@ -136,8 +137,8 @@ own view, off the orb's number and out of the main queue (`unfollow`,
 asks that the tower leaves to you, a turn that ended waiting for you, the
 pull requests of one repo waiting for your merge in one space, something
 the brain raised (`tower raise`), or a task that failed again after the
-tower sent it once more. The same thing from several sessions of a space is
-one decision with all of them waiting, told once. They form **the queue**,
+tower sent it once more. Each session's question and each raise is a decision
+of its own; your answer goes to who is on its card. They form **the queue**,
 ordered by sessions waiting × how long they have waited, heaviest first.
 `tower decisions` lists it; `tower answer <id> --choice <n>` or `--other
 "<your words>"` answers one, `tower dismiss <id>` takes one off. A decision
@@ -147,7 +148,9 @@ the phone, or just telling the tower. It stays listed under On hold with
 your words but leaves the count and is never said, until it is updated (new
 commits or checks on its PR, its session raises or posts about it), a PR
 your words name merges (or one that reads as what you waited for), or you
-let it go (`tower unhold <id>`).
+let it go (`tower unhold <id>`). A tower or a session does these for you only
+on what you said to it since the card came up (`--user-said "<your words>"`
+when something else came in between); else the card stays yours.
 
 ### The floating panel
 
@@ -1298,7 +1301,7 @@ From a shell (or a Raycast/skhd hotkey outside Herdr):
 
 ```sh
 tower talk | tower hush | tower mode handsfree
-tower ask "what's waiting for me?"   # typed instead of spoken
+tower ask "what's waiting for me?"   # typed instead of spoken (run by a session: its own message)
 tower ask --space sandbox "what's left here?"   # ... asked of that space's own tower (the main one when it has none)
 tower say "hello"                    # speak anything
 tower agents                         # every agent on every machine, with its account (JSON when piped)
@@ -1501,9 +1504,9 @@ for **Herdr Core**, because the voice runs in a Herdr terminal.
   you, a session whose turn ended waiting for you, the PRs of a repo
   waiting for your merge (one decision per repo and space, into dev before
   into main), what the brain raised, a task that failed again after the
-  tower sent it once more. The same thing from several sessions of a space
-  is one decision with all of them waiting, told once; they are ordered by
-  sessions waiting × how long. A merge outlives the session that opened
+  tower sent it once more. Each session's question and each raise is a
+  decision of its own, told once; they are ordered by sessions waiting ×
+  how long. A merge outlives the session that opened
   its PR: it goes when the PR no longer waits, or with its space. A
   session that only says it is ready or
   waiting for instructions, with nothing asked of it, is none. `tower space

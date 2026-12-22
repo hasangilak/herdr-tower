@@ -72,10 +72,18 @@ the session still shows it.
 
 What a turn ended on is different: when nobody answered it (its session only
 went on, after a note or a job that ended) and the same session ends a turn
-on it again within an hour, in the same or like words, it is the same card
-again. It keeps its id, says "Asked again: its session went on without an
-answer", shows the new words, and isn't told or notified a second time
-(`AGAIN_UNANSWERED_MS`). One the user answered is a new question.
+on the same question again within an hour, it is the same card again. It
+keeps its id, says "Asked again: its session went on without an answer", shows
+the new message, and isn't told or notified a second time
+(`AGAIN_UNANSWERED_MS`). One the user answered is a new question. The same
+question is the same word for word, case and the punctuation around the words
+aside (`questions::what_it_asks`): the whole message, commands as they are
+written. A report in front of it counts too: "Shall I merge #12 anyway?" is
+another question once the report says that the order tests fail. Once the brain
+has read the question, its wording counts as well (`turn_asks`): that is what
+the card says. In doubt it is told: a question told twice costs a look, one
+kept silent is a yes to something the user never saw. The same holds while the
+card is still up.
 
 A turn the user stopped with Esc asks nothing: Claude Code's own line under
 it ("Interrupted · What should Claude do instead?") makes no card.
@@ -126,14 +134,37 @@ closes it. A text question set closes by itself when the session starts
 working again (it got a prompt from anywhere), and can be dismissed
 (`DELETE /v1/questions/{id}`, `tower dismiss <id>`).
 
+A reply that still waits for its session's turn to end can be taken back
+(`tower take-back <id>`, Undo on the Mac and the phone): it never goes in and
+its card is open again, saying so. It goes in or it is taken back, never
+both: both take it out of the same place, under one lock
+(`Asks::take_back`, `Asks::due_reply`). A session takes back the tower's own
+answers; the user's only with words they said to it since they answered
+(`--user-said`, compared with what they told it: `asks::Word`). What counts is
+the whole sentence those words stand in, and when it may not ask for that
+("don't take it back", a "yes" to something else) a model reads it first
+(`Asks::meant`). Then the card says who did it and with which sentence, and
+they are told once. A terminal the
+tower knows no session in is not taken for the user. The tower's own
+taken back is undecided again, and the user's after the usual wait.
+
+A reply that waited says what it answers when it goes in: `About "Want me to
+open the PR, or wait?": Yes, open it.` The turn it waited for may have ended
+with another question by then. (An answer that is a command, `/compact`, goes
+in as it is; one that begins with a path, `/var/data`, is no command.)
+
 Its answer is **one reply** typed into the session as the user would (no
 sender note): the chosen recommendation's text or the user's own words
 (typed or spoken, with files attached as the panel does), several questions
 numbered `1.`, `2.`, …. If the session is working again by then, the reply
-waits (`status: queued`) and goes in when that turn ends. A waiting reply
-is dropped (and logged) when the session is gone, after 30 minutes, or when
-the session finished and started a turn of its own meanwhile (herdr-core's
-turn count; a dialog on the way doesn't count). It is typed only while the
+waits (`status: queued`) and goes in when that turn ends, however long the
+turn takes, a restart of the tower included. A waiting reply is dropped when
+the session is gone, when it finished and started a turn of its own meanwhile
+(herdr-core's turn count; a dialog on the way doesn't count), or when that
+turn ended over 30 minutes ago (the tower wasn't there to type it). The
+user's answer then comes back to them, with the reason and their words; one
+the tower gave itself goes back to the brain (`[queue] <session> didn't get
+your own answer …`), and the user isn't told. It is typed only while the
 session is idle or done (read again just before; `hc send --if idle` when
 idle), never into a dialog.
 
@@ -183,11 +214,40 @@ it to wait for instructions), makes no card, no alert and no decision.
 
 A set that is the user's (`decision: escalate`, a wait card too) is a
 **decision** (`src/decisions.rs`, docs/quiet-tower.md step 3): one per
-space and what is asked. The same thing asked by another session of the
-space joins that decision (`waiting` counts them) instead of making a
-second one; each session keeps its own set here. The decision's options are
+space and what is asked. Each session has its own, also when others end on the
+very same message: its answer goes to who is on it, and nobody can tell from
+the words whether two sessions mean the same ("I will reset my local database
+right after it. PR #12 is green. Shall I merge it?"). Several sessions that
+wait for the merge of one PR still meet: their waits go into its merge card.
+Two open cards with the same last question carry the sentence before it in
+their title. A card an older tower shared stays its first session's; the
+others get their own and are told. The decision's options are
 the recommendations (the first is the pick), and `tower answer <decision
 id> --choice <n>` answers every set in it. It closes with its sets.
+
+**A raise** (`tower raise`) is a card of its own too, whoever raises it. It is
+an open one again only when it says the same to the letter about the same
+session: line, detail, options and the words behind them. With anything else
+in it, it gets another card, also when its session has one in like words, and
+the open one stays as the user read it. A question its session asks itself
+takes its place only in the very same words, when the raise has no more to
+read: one card, told once. Otherwise both are cards, both are told, and an
+answer to the question that settles the raise too (a model reads that) closes
+it. One
+about a session that has ended never joins a living session's card. A card has several sessions only
+when the tower opens it for all of them at once (a review its reviewer and its
+session don't agree on), or when towers raise one cause of the whole account
+(billing, an expired token, an outage). There every session hears the same: the
+button you pressed, by its label, that this is no yes to anything the card
+doesn't name, and to start again what the cause had stopped. The words behind
+a button (`"text"`) are one session's, and you didn't read them, so they
+aren't sent. A merge raise goes into its PR's merge
+card: the PR is the same in any words.
+
+**No answer counts twice.** What is raised again after its answer is always a
+new card, told like any other. Within half an hour it says "Asked again, 3
+minutes after you answered: Yes". A merge whose PR has merged needs no answer:
+the raise ends with its PR.
 
 ## Recommendations
 
@@ -468,7 +528,7 @@ itself).
 
 Questions go through the brain: the user hears only escalated ones, in one
 sentence with the tower's pick, once per decision: at `tower tell
-decisions|results` the same thing asked by another session of the space
+decisions|results` a session that joins a decision
 says nothing (at `everything` each set is said, as before). Other blocked sessions (and dialogs the tower
 can't read) get the notice from herdr-core's status line, in a sentence: "The orb session asks: Which
 database should the app use?", "… asks to run touch /tmp/x", "… has a plan

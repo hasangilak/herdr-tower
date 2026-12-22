@@ -127,6 +127,17 @@ pub struct State {
     /// apart ("On hold"), not counted and never told.
     #[serde(default)]
     pub decisions_held: Vec<serde_json::Value>,
+    /// Answers to questions that still wait for their session's turn to end,
+    /// oldest first: `{question, decision, session, name, space, title,
+    /// answer, own, at_ms}` (`own`: the tower's own). Each can be taken back
+    /// (`tower take-back`), its card's Undo.
+    #[serde(default)]
+    pub answers_waiting: Vec<serde_json::Value>,
+    /// The decisions that closed in the last minute, newest first: `{id,
+    /// state, by, answer, closed_ms}` (`by` empty: nobody's answer closed
+    /// it). For whoever still shows such a card, to say what became of it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decisions_over: Vec<serde_json::Value>,
     /// "Merge all N" chains the tower is merging, and those that ended
     /// lately (`crate::merges::Chain`: `{id, card, space, by, links: [{key,
     /// number, base, step: {step, why}}], started_ms, stopped}`, with `over`).
@@ -294,6 +305,8 @@ impl State {
             decisions: vec![],
             decisions_count: 0,
             decisions_held: vec![],
+            answers_waiting: vec![],
+            decisions_over: vec![],
             merges: vec![],
             missions: serde_json::json!({ "spaces": [], "quiet": [], "closed_today": [] }),
             brains: vec![],

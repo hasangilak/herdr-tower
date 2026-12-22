@@ -880,6 +880,9 @@ enum Cmd {
         /// Fill in the answers but don't send them.
         #[arg(long)]
         no_submit: bool,
+        /// For a tower or a session: what the user said to it, whole sentences word for word, that this answer goes by.
+        #[arg(long, default_value = "")]
+        user_said: String,
         /// Drive the dialog from this process, not the voice (for testing).
         #[arg(long, hide = true)]
         here: bool,
@@ -922,7 +925,29 @@ enum Cmd {
         asks: String,
     },
     /// Dismiss a question set, or a decision (it shows no more; nothing is sent).
-    Dismiss { id: String },
+    /// A tower or a session does it only when the user said so (`--user-said`: their words).
+    Dismiss {
+        id: String,
+        #[arg(long, default_value = "")]
+        user_said: String,
+    },
+    /// Take back an answer that hasn't gone in yet (a question set's or a decision's id): it waits
+    /// for its session's turn to end, or in the queue. It never goes in, and its card is open again
+    /// with its choices. One that went in already says so, and when. A session takes back the
+    /// tower's own answers; the user's only on their word, copied from what they told it since:
+    /// `--user-said "<their words>"`. The user has Undo on the card.
+    /// With `--why`, a tower takes back a decision it raised itself that is moot (`tower raise`):
+    /// it leaves the user's queue, no session is told, and the record says who took it back, when
+    /// and why. Never what a session asks, another tower's raise, a PR's merge card, or one the
+    /// user put on hold.
+    TakeBack {
+        id: String,
+        #[arg(long, default_value = "")]
+        user_said: String,
+        /// What makes a raise of the tower's own moot, in a few words: "PR #12 was closed".
+        #[arg(long, default_value = "", conflicts_with = "user_said")]
+        why: String,
+    },
     /// Put a decision on hold (`tower decisions` has its id): it stays listed, under On hold with
     /// your words, but is not counted, not said and not reminded until it is updated (new commits
     /// or checks on its PRs, its session raises it again), what it waits for looks done (a PR
@@ -1038,6 +1063,7 @@ enum Cmd {
     Mode { mode: String },
     /// Send text to the brain as if spoken. `--space <space>`: to that space's own brain, when it
     /// has one that can take it (else to the main brain, with the space named).
+    /// Run by a session or a tower it goes in as that one's message, as `tower queue` sends it.
     Ask {
         /// The space it is asked in (its name or a part of it).
         #[arg(long)]
@@ -1450,7 +1476,7 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Decisions { space, json, all } => decisions_cmd(space, json, all),
-        Cmd::Answer { target, json, choice, other, no_submit, here } => {
+        Cmd::Answer { target, json, choice, other, no_submit, user_said, here } => {
             let decision = decisions::is_id(&target);
             let answers: Value = match (choice, other, json.trim()) {
                 // A decision takes its option's number or the user's words; a question set, the same for its one question.
@@ -1464,6 +1490,10 @@ fn run(cli: Cli) -> Result<()> {
                 (None, None, j) => serde_json::from_str(j).map_err(|e| anyhow::anyhow!("--json: {e}"))?,
             };
             if here {
+                // It types past the daemon, which knows on whose word: the user's own shell only.
+                if peers::who(peers::caller().as_deref()) != peers::Caller::User {
+                    bail!("--here is for a shell of the user's own in Herdr");
+                }
                 let Some(set) = daemon::asks::detect(&target) else { bail!("{target} isn't blocked on a dialog the tower can read") };
                 let answers: Vec<questions::Answer> = serde_json::from_value(answers)?;
                 let mut term = questions::Hc { address: set.session.clone() };
@@ -1480,7 +1510,7 @@ fn run(cli: Cli) -> Result<()> {
             if decision && let Some(o) = answers.as_object_mut() {
                 o.insert("by".into(), serde_json::json!(crate::peers::caller().map(|t| format!("terminal:{t}")).unwrap_or_else(|| "cli".into())));
             }
-            let v = answers::answer(&target, answers, !no_submit)?;
+            let v = answers::answer_as(&target, answers, !no_submit, peers::caller(), &user_said)?;
             if !decision {
                 println!("Answered{}.", if no_submit { " (filled in, not sent)" } else { "" });
             } else if std::io::stdout().is_terminal() {
@@ -1526,8 +1556,9 @@ fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Dismiss { id } => {
-            answers::dismiss(&id)?;
+        Cmd::TakeBack { id, user_said, why } => take_back_cmd(&id, &user_said, &why),
+        Cmd::Dismiss { id, user_said } => {
+            answers::dismiss_as(&id, peers::caller(), &user_said)?;
             println!("Dismissed {id}.");
             Ok(())
         }
@@ -1605,7 +1636,7 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Talk { action } => ok(Request::Talk { action }),
         Cmd::Cancel => ok(Request::Cancel),
         Cmd::Mode { mode } => ok(Request::Mode { mode }),
-        Cmd::Ask { space, text } => ok(Request::Ask { text: text.join(" "), space: space.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) }),
+        Cmd::Ask { space, text } => ok(Request::Ask { text: text.join(" "), space: space.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()), from: peers::caller() }),
         Cmd::Job { action, terminal, text, status } => {
             let text = text.join(" ");
             match action.as_str() {
@@ -2553,6 +2584,28 @@ fn ok(req: Request) -> Result<()> {
 /// An id as `tower queue list` prints it (`#3` or `3`).
 fn queue_id(s: &str) -> Result<u64> {
     s.trim_start_matches('#').parse().map_err(|_| anyhow::anyhow!("{s} isn't an id (tower queue list shows them)"))
+}
+
+/// `tower take-back <id>`: an answer, or (`why`) a raise of the tower's own.
+fn take_back_cmd(id: &str, said: &str, why: &str) -> Result<()> {
+    let r = protocol::send(&Request::TakeBack { id: id.trim().into(), said: said.trim().into(), why: why.trim().into(), by: String::new(), from: peers::caller() })?;
+    if !r.ok {
+        bail!("{}", r.error.unwrap_or_default());
+    }
+    let v = r.state.unwrap_or_default();
+    if !why.trim().is_empty() {
+        println!("Taken back: \"{}\" is off the user's queue ({}). No session was told.", v["title"].as_str().unwrap_or(""), v["why"].as_str().unwrap_or(""));
+        return Ok(());
+    }
+    let list = |k: &str| v[k].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(", ");
+    let went = list("went_in");
+    let went = if went.is_empty() { String::new() } else { format!(" It had gone in already to {went}.") };
+    if v["own"] == true && said.trim().is_empty() {
+        println!("Taken back: the tower's answer to {id} doesn't go in to {}. It is open again: decide it anew with `tower recommend {id}`, or it goes to the user.", list("taken_back"));
+    } else {
+        println!("Taken back: the answer to {id} doesn't go in to {}. Its card is open again.{went}", list("taken_back"));
+    }
+    Ok(())
 }
 
 /// `tower decisions`: what only the user can decide, in queue order.

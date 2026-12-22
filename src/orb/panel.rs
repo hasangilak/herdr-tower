@@ -78,9 +78,13 @@ mod clicks;
 mod day;
 mod cli;
 mod gallery;
+mod held;
+#[cfg(test)]
+mod held_tests;
 mod hold;
 mod home;
 mod launch;
+mod over;
 mod phone;
 mod prchip;
 mod projects;
@@ -91,6 +95,7 @@ mod replay;
 mod session;
 mod settings;
 mod space;
+mod stay;
 mod still;
 mod talk;
 pub(crate) use talk::words_at;
@@ -199,8 +204,17 @@ pub struct Panel {
     /// answers changed under the eye) isn't answered by a key already on
     /// its way.
     shown_face: Option<(String, Instant)>,
+    /// The answers that are being taken back (`card::pull_answer`).
+    taking_back: std::collections::HashSet<String>,
     /// Where the first screen's sections are (`day`).
     day: day::DayUi,
+    /// The open card as it came up: what comes later waits (`held`).
+    held: Option<held::Held>,
+    /// What stands in the place of the card before, for a moment (`over`), and for how long.
+    over: Option<over::Over>,
+    says: std::time::Duration,
+    /// Where that card stands: what changes around it doesn't move it (`stay`).
+    kept: stay::Kept,
     /// The open card's answers that are in view, by their number key: the
     /// keys answer no other (`card::marks_view`).
     in_view: card::InView,
@@ -435,6 +449,11 @@ impl Panel {
             full: None,
             shown_open: None,
             shown_face: None,
+            taking_back: Default::default(),
+            held: None,
+            over: None,
+            says: over::says(),
+            kept: Default::default(),
             merge_face: None,
             day: day::DayUi::default(),
             in_view: Default::default(),
@@ -935,7 +954,12 @@ impl Panel {
         let modified = m.control || m.alt || m.shift || m.platform || m.function;
         let empty = self.text.read(cx).value().is_empty();
         let other = self.asks.other_focused(window, cx).is_some() || self.editing_goal(window, cx);
+        self.still.touch();
         let Some(n) = home::answer_key(&ev.keystroke.key, modified, empty, other) else { return };
+        if self.keeps_keys(cx) {
+            // The card it was meant for is over, and the next isn't there yet.
+            return cx.stop_propagation();
+        }
         let counts = |this: &mut Self, cx: &mut Context<Self>| match this.key_counts(n, cx) {
             Some(counts) => counts,
             None => !(this.fresh() && this.shown_open.is_some()),
@@ -978,7 +1002,11 @@ impl Render for Panel {
         // Its selectable words are numbered from the top again (`talk::words`).
         talk::words_frame();
         // The message field is the input of the view showing: its own kept text.
+        let view = self.draft_key.clone();
         self.follow_draft(window, cx);
+        if self.draft_key != view {
+            self.still.elsewhere();
+        }
         self.sync_hold(window, cx);
         let g = glass();
         // The input says where it goes: the tower, a space's own, or a change to the behaviors.
@@ -1021,9 +1049,10 @@ impl Render for Panel {
             }))
             .drag_over::<ExternalPaths>(|style, _, _, _| style.border_color(rgba(0xffffffcc)).bg(rgba(0x8fb0d84d)))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| this.attach(paths.paths().to_vec(), window, cx)))
-            .child(self.still.watch())
+            .child(self.still.watch(cx.weak_entity()))
             .child(body)
             .children(self.still.said(self.shown_open.as_deref()))
+            .child(self.still.wakes(cx.weak_entity()))
             // Timed only while a test drives it (`drive`).
             .when(super::drive::file().is_some(), |el| el.child(gpui::canvas(|_, _, _| {}, |_, _, _, _| super::drive::frame_ends()).absolute().size_0()))
     }

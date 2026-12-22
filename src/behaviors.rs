@@ -760,6 +760,7 @@ mod tests {
             assert!(text.contains("tower answer <id> --choice <n>") && text.contains("tower dismiss <id>"));
             // Waiting on a decision is a hold, not a dismissal.
             assert!(text.contains("tower hold <id> --reason") && text.contains("tower unhold <id>") && text.contains("never dismiss it"));
+            assert!(text.contains("tower take-back <id> --user-said"));
         }
         // A quiet level: the tower's own decisions aren't raised again, and a session's message to the brain is a note.
         assert!(quiet.contains("never raise what the tower put there itself") && quiet.contains("`[watch]`, `[queue]`, `[agenda]`, `[session]` or `[space]` note"));

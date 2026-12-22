@@ -1575,12 +1575,29 @@ impl Prs {
 
     /// Its fix as it goes (`crate::fixes`); None: done with.
     pub fn set_fix(&self, k: &str, fix: Option<crate::fixes::Fix>) {
-        let Some(mut pr) = self.get(k) else { return };
-        if pr.fix == fix {
-            return;
+        while let Some(pr) = self.get(k).filter(|p| p.fix != fix) {
+            if self.swap_fix(k, &pr.fix, fix.clone()) {
+                return;
+            }
         }
-        pr.fix = fix;
-        self.store(pr, "update", true);
+    }
+
+    /// Its fix, from `was` to `fix` in one step: false, and nothing changed,
+    /// when it isn't `was` any more (somebody else changed it meanwhile).
+    pub fn swap_fix(&self, k: &str, was: &Option<crate::fixes::Fix>, fix: Option<crate::fixes::Fix>) -> bool {
+        let pr = {
+            let mut all = self.lock();
+            let Some(pr) = all.get_mut(k).filter(|p| p.fix == *was) else { return false };
+            pr.fix = fix;
+            let pr = pr.clone();
+            self.save(&all);
+            pr
+        };
+        self.version.fetch_add(1, Ordering::SeqCst);
+        if let Some(f) = self.on_change.get() {
+            f("update", &pr);
+        }
+        true
     }
 
     /// It had no description, and its session was asked to write one.
@@ -1661,8 +1678,12 @@ impl Prs {
     fn store(&self, mut pr: Pr, op: &str, own: bool) {
         {
             let mut all = self.lock();
-            if !own && let Some(old) = all.get(&pr.key()) {
-                keep_own(&mut pr, old);
+            if let Some(old) = all.get(&pr.key()) {
+                if !own {
+                    keep_own(&mut pr, old);
+                }
+                // Only `swap_fix` moves it: a writer of something else may hold a copy from before.
+                pr.fix = old.fix.clone();
             }
             if !pr.waiting && pr.agreed_at_head() {
                 eprintln!("[prs] {}: its reviewer agreed at its head: it waits for the user's merge", pr.key());

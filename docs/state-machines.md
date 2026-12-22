@@ -190,6 +190,7 @@ don't change in step 1.
 | Queued | Closed{AnsweredHere} | the session goes idle/done and the reply goes in | `seen` → `due_reply` |
 | Queued | Closed{SessionGone/TimedOut} | gone, too old (`REPLY_TTL_MS`), or the session moved on | `due_reply` → `Reply::stale` |
 | any open | Dismissed | the user dismisses | `dismiss` |
+| Queued, or closed as answered while its reply waits | Open | its answer is taken back | `take_back` |
 | any but Answering | Closed{Replaced{by}} | the same dialog read again under a new id (same session, kind, tab titles) | `upsert` with `questions::redrawn` (today's fix). Today it replaces even an Answering set: the new rule waits for the typing to end |
 | any | Closed{Unblocked / AnsweredElsewhere} | the radar sees the session not blocked; or an answer finds no dialog | `seen` → `close_where`; `answer_as` "already answered" (today's fix) |
 | any | Closed{SessionGone} | the session ended | `Radar::gone` → `seen(.., "")` |
@@ -221,8 +222,9 @@ sets, plus the waiting replies. At start, after the snapshot:
 - If it shows another id that is a redraw, it becomes Replaced, with what
   still fits carried over (as `upsert` does now).
 - Otherwise it is Closed{Unblocked/SessionGone}: dropped quietly.
-- A waiting reply whose session is still on the same terminal waits again,
-  under the same staleness rules. Otherwise the user is told it didn't go in.
+- A waiting reply whose session is still on the same terminal waits again;
+  the first look at the session, which knows its turns, says whether it is
+  still in time. Otherwise whose answer it was is told that it didn't go in.
 
 ---
 
@@ -405,7 +407,8 @@ Where it differs from the design above:
   again; one decided `auto` but not typed goes to the user (the tower doesn't
   type after a restart without a fresh look); one being typed comes back
   `failed`, to try again. Any dropped waiting reply (too old, moved on,
-  gone, other terminal) is now told to the user, not only logged.
+  gone, other terminal) is told, not only logged: the user's answer to the
+  user, one the tower gave itself to the brain (`Asks::not_in`).
 - **SessionStatus::Blocked has no kind inside**: the kind is read with
   `hc::block_kind`, so a status compares equal exactly when the old strings
   did. Unknown words are kept (`Other(String)`) rather than mapped away, in

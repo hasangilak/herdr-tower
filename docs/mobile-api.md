@@ -565,7 +565,7 @@ each have their own call and their own event (`GET /v1/decisions`,
 | `PUT /v1/questions-policy` | `{"policy": "normal"\|"keep-moving"\|"ask-everything"}` | Saved in the Mac's config. |
 | `POST /v1/prs/{owner}/{repo}/{number}/confirm` | `{}` | Step one of a merge: GitHub is asked again, and the answer says what merging would do: `{"token","expires_ms","pr":{…},"method":"merge"\|"squash"\|"rebase","can":bool,"blocked":null\|"why","needs_override":null\|"what fails","warnings":["…"]}`. Show it to the user; the token is for this phone, this PR and its head commit as shown, for two minutes, once. `404 no_pr`, `503 github`. |
 | `POST /v1/prs/{owner}/{repo}/{number}/merge` | `{"token":"…"}` or `{"token":"…","override":true}` | Step two: merges with the repo's default method, pinned to the commit confirmed, never forced. `override: true` only after the user said a second time that the failing checks are unrelated. `200 {"merged":true,"pr":{…}}`; `403 bad_token` (missing, used, another PR or device, expired: confirm again); `409 {"error":{"code":"blocked"\|"needs_override"\|"changed"\|"merge_failed","message":"…"}}` (`changed`: new commits since the confirmation; `merge_failed`: GitHub refused, e.g. a required review). The token is used up either way. |
-| `POST /v1/prs/{owner}/{repo}/{number}/resolve` | `{}` | "Resolve conflicts" on the merge sheet of a PR that conflicts with its base (or is behind it, when the repo wants branches up to date): its own session (else another of its space in its repo, else one started in the space's worktree of the repo) is asked through the queue to merge the latest base into its branch, resolve the conflicts, re-run its checks and push. It never merges: once GitHub says the PR merges cleanly, it is the user's to merge again, on its merge card as before. A fresh try even after one came back to the user (`fix.back`). `200 {"asked":true\|false,"line":"Being fixed by <session>: resolving its conflicts with dev.","fix":{…},"pr":{…}}` (`asked: false`: a session is on it already, nothing sent twice); `409 not_resolvable` (no conflicts GitHub knows of, not open, a "Merge all" chain is merging it, or nobody could be asked: `message` says which). Show the button when the PR's `mergeable` is `conflicting` (or `merge_state` is `behind`: "Bring up to date") and no session is on it (`fix` absent, or `fix.back` set); while `fix` is set without `back`, show its `line` instead. Towers with it list `resolve` in `features`. |
+| `POST /v1/prs/{owner}/{repo}/{number}/resolve` | `{}` | "Resolve conflicts" on the merge sheet of a PR that conflicts with its base (or is behind it, when the repo wants branches up to date): its own session (else another of its space in its repo, else one started in the space's worktree of the repo) is asked through the queue to merge the latest base into its branch, resolve the conflicts, re-run its checks and push. It never merges: once GitHub says the PR merges cleanly, it is the user's to merge again, on its merge card as before. A fresh try even after one came back to the user (`fix.back`). `200 {"asked":true\|false,"line":"Being fixed by <session>: resolving its conflicts with dev.","fix":{…},"pr":{…}}` (`asked: false`: a session is on it already, or one is being asked, nothing sent twice); `409 not_resolvable` (no conflicts GitHub knows of, not open, a "Merge all" chain is merging it, or nobody could be asked: `message` says which). Show the button when the PR's `mergeable` is `conflicting` (or `merge_state` is `behind`: "Bring up to date") and no session is on it (`fix` absent, or `fix.back` set); while `fix` is set without `back`, show its `line` instead. While somebody is being asked (starting a session takes up to three minutes) `fix` is there with an empty `to` and `asking`, and the line reads "A session is being asked to resolve its conflicts with dev."; if nobody could be asked, `fix.back` says so and the button is back. Towers with it list `resolve` in `features`. |
 | `POST /v1/questions/{id}/interpret` | `{"tab":0,"text":"the second one"}` | `{"tab","choice":{"options":[1],"other":null}}`: a spoken answer as a choice, to show before sending. |
 | `POST /v1/questions/{id}/voice?tab=N` | a WAV take | `{"tab","heard","choice"}`: transcribed by the Mac's Whisper, then as `interpret`. |
 | `PATCH /v1/device` (or `PUT`) | `{"name": "Work phone"}` | Renames this phone (as Settings > Phone and `tower phone rename` do). `200 {"device": {"id", "name"}}`; `400 bad_name` (empty). |
@@ -1136,11 +1136,12 @@ of them run with `curl` against a tower, with what came back.
 
 | Call | Body | Returns |
 |---|---|---|
-| `GET /v1/decisions?space=<name>&all=1` | | `{"space": name or null, "count": n, "decisions": [Decision], "on_hold": [Decision]}` in queue order. Without `space`: the main queue, muted spaces left out. With it: that space's own, muted or not. `on_hold`: those the user put on hold there, newest hold first, not in `decisions` and not in `count` (see "On hold"). `all=1` adds `"closed": [Decision]`, the last 50 that closed, newest first. |
+| `GET /v1/decisions?space=<name>&all=1` | | `{"space": name or null, "count": n, "decisions": [Decision], "on_hold": [Decision], "answers_waiting": [WaitingAnswer]}` in queue order. Without `space`: the main queue, muted spaces left out. With it: that space's own, muted or not. `on_hold`: those the user put on hold there, newest hold first, not in `decisions` and not in `count` (see "On hold"). `answers_waiting`: answers that can still be taken back (see "Undo while an answer waits"). `all=1` adds `"closed": [Decision]`, the last 50 that closed, newest first. |
 | `GET /v1/decisions/{id}` | | `{"decision": Decision}`: an open one, or one that closed lately. `404 no_decision`. |
 | `POST /v1/decisions/{id}/answer` | `{"choice": n}`, `{"other": "text"}`, or a question's answers (below) | What the answer did (below). `409 closed` when it is over already; `409 changed` when the answer at that number is another one now; `409 too_soon` when its card had only just come up (see "An answer that was meant"). |
 | `POST /v1/decisions/{id}/hold` | `{"reason": "wait for the ingest filters, then we go for prod"}` (optional: the user's words) | Puts it on hold: `200 {"decision": Decision}` with its `hold`. Held again, the reason is the new one. `404 no_decision`, `409 closed` (it is over already). |
 | `POST /v1/decisions/{id}/unhold` | `{"why": "…"}` (optional; none: "you let it go from hold") | Back in the queue: `200 {"decision": Decision}` with `hold: null` and its `back`. `409 not_on_hold`, `404 no_decision`, `409 closed`. |
+| `POST /v1/decisions/{id}/take-back` | | The answer never goes in and the card waits again: `200 {"state": "open", "taken_back": [session], "went_in": [session], "decision": Decision}`. `409 went_in` with `at_ms` (when, or null) when it is in its session already, `404 no_decision`. `POST /v1/questions/{id}/take-back` is the same for a question set's id. |
 | `DELETE /v1/decisions/{id}` | | Dismisses it: out of the queue, nothing sent (a question's sets are dismissed with it). `200 {"dismissed": id, "state": "dismissed"}`; for one that is over already, `200` with the `state` it ended in. `404 no_decision`; `409 cannot_dismiss` (it can't go now: its answer is going in, say). |
 | `POST /v1/decisions/{id}/interpret` | `{"tab": 0, "text": "the second one"}` | A spoken answer as a choice, to show before sending (below). |
 | `POST /v1/decisions/{id}/voice?tab=N` | a WAV take | The same from a recording, with `heard`. |
@@ -1232,16 +1233,10 @@ still good. The same answer again, 700 ms or more after the refusal (and
 within a minute), always goes in. `409 changed`: the answer at that number is another one now; look
 again.
 
-A phone that never sent a `label` or a `shown_ms` runs an app from before
-them, which sends each answer the moment it is tapped. It is held to the
-longest its card can have been in view: since that phone's last answer,
-dismissal, hold or merge on another card, or since this card came up or its
-question or answers changed. Under 1.5 s (3 s for high risk, or an answer
-that can't be taken back) it is `too_soon` too. A merge without a
-`shown_ms` is held to 600 ms since its confirm's answer, for every phone. The first `label` or
-`shown_ms` a phone sends ends that for good (until it is paired anew): how
-close its answers come then says nothing. Words typed or said are never too
-soon.
+An answer without `shown_ms` is taken as it comes, so an app that leaves it
+out protects nobody from an answer meant for another card. A merge without
+one is held to 600 ms since its confirm's answer. Words typed or said are
+never too soon.
 
 On a `merge` card, offer a text field under its PRs ("Ask for a change to this PR…"): what is typed is sent with `POST /v1/decisions/{id}/answer` `{"other": "…"}` and the card stays open for the merge. Show its `notes` on the card ("You asked: …", with when), so the user sees it went.
 
@@ -1258,10 +1253,18 @@ On a `merge` card, offer a text field under its PRs ("Ask for a change to this P
 - A `kind` the app doesn't know (a newer tower's) is still the user's: show it as a plain card with its `title` and `sessions` and count it; never leave it out.
 - `id` is stable for the life of the decision. The same thing needing the
   user again after it closed is another decision, with another id.
-- `key` is what makes two sightings the same decision (the space and what
-  is asked, lowercased, punctuation dropped). The same key again never
-  makes a second decision: it adds 1 to `count`, moves `last_ms`, and adds
-  its session to `sessions`. `first_ms` is when it opened and never moves.
+- `key` is the space and what is asked, lowercased, punctuation dropped (with
+  ` @<session>` or ` @<session>-2` behind it when another open decision has the same words). A
+  session's question, and what is raised about it, is a decision of its own,
+  whoever else asks the same. The very same raise again about the same session
+  makes no second decision: it adds 1 to `count` and moves `last_ms`. So does
+  a cause of the whole account (such as billing) that towers raise about
+  others, which also adds their sessions to `sessions`. `first_ms` is when it
+  opened and never moves.
+- `again` (or null): it was asked before. `{"why","at_ms"}`: show `why` on the
+  card ("Asked again, 3 minutes after you answered: Yes"); there `at_ms` is
+  when they answered. A raise asked again after its answer is a new decision
+  with a new id: notify for it.
 - `sessions` are the sessions it is about. `waiting` on a session: blocked
   on it now (false: it works on something else meanwhile); `question_id`
   on a session of a `question` or `permission`: that session's own
@@ -1308,8 +1311,8 @@ On a `merge` card, offer a text field under its PRs ("Ask for a change to this P
   (a Codex approval's command, the plan to approve for a plan); for a
   `question`, its question set's detail (the message that asks, its end
   kept, so it starts with "…" when cut); for `choice` and `raised`, what the
-  tower gave with it (`tower raise --detail`; raised again with another, it
-  changes in place, the same id); `""` for a `merge` (its `prs` say it) and
+  tower gave with it (`tower raise --detail`; raised with another, it is
+  another decision); `""` for a `merge` (its `prs` say it) and
   whenever there is nothing more. A tower from before this has no `detail`:
   read a missing one as `""`.
 - `why`: the reason a question went to the user (the tower's words), the
@@ -1392,7 +1395,7 @@ two-step flow, which shows the user what merging would do before it is
 done. Each of the decision's `prs` has what the app needs:
 
 ```json
-{"key": "o/app#12", "repo": "o/app", "number": 12, "base": "dev", "title": "…",
+{"key": "o/app#12", "repo": "o/app", "number": 12, "base": "dev", "head": "feat/cart", "title": "…",
  "url": "https://github.com/o/app/pull/12",
  "checks": "pass",                 // pass | pending | fail | none (no checks ran)
  "note": "checks passing",         // the checks in words ("1 check failing: lint")
@@ -1439,8 +1442,8 @@ enough to do it:
 2. A decision is **new** when its id is not in that set. Notify for it
    when it is new, `muted` is `false` and `state` is `open`. Then add it.
 3. Everything else is a change to something already shown, and is silent:
-   - the same thing asked or raised again (another session, the same
-     line, another PR of the repo) is the same `id` with a higher `count`,
+   - the very same raise again, another PR of the repo, or another session
+     with the same account-wide cause is the same `id` with a higher `count`,
      a later `last_ms`, and maybe one more entry in `sessions` or `prs`.
      Never a new id;
    - `waiting` going up or down, `options` or `pick` changing, `state`
@@ -1449,6 +1452,13 @@ enough to do it:
      not when the space is unmuted either, as on the Mac.
 4. An id that was in the last event and is not in this one is over
    (answered, dismissed, stopped): take its card and its notification away.
+   What became of it is in the event's `over`, those that closed in the last
+   minute, newest first: `{"id", "state": "answered" | "stopped" |
+   "dismissed", "by": "mac" | "phone:<device>" | ... ("" when nobody's
+   answer closed it), "answer", "closed_ms"}`. An app that shows the card
+   just then can say it in its place for a moment ("Answered on your Mac:
+   Yes"). One whose answer is still going in is in `decisions`, with
+   `state` `answering` and its `by` and `answer`.
 
 The stream sends a `decisions` event right after `hello` and `state`, so an
 app that was away catches up on connecting with the same rule: what it has
@@ -1502,6 +1512,39 @@ counted or notified either.
 A decision is also said on the Mac once, when it first appears (an alert:
 a chat message of role `event`, and one spoken sentence, as an `audio` clip
 when a phone is the voice). The app needs neither to notify.
+
+### Undo while an answer waits
+
+An answer to a session that is still working waits until its turn ends. That
+can take an hour. Until then it can be taken back, not only in the first four
+seconds.
+
+`answers_waiting` lists those answers, oldest first, in `GET /v1/decisions`
+(for a space: that space's) and in the state and its `state` event (all of
+them). A `WaitingAnswer`:
+
+```json
+{
+  "question": "q2bd2c2bc9b6a",      // the question set it answers
+  "decision": "d0123456789ab",      // the card it was given on; null: there was none
+  "session": "t22", "name": "shop", "space": "Shop",
+  "title": "Want me to open the PR, or wait?",
+  "answer": "Yes, open it.",        // the words that will go in
+  "own": false,                     // true: the tower's own answer, not the user's
+  "at_ms": 1794171202515            // when it was given
+}
+```
+
+**What the app needs for it:** as long as a card's id is in some
+`decision` of `answers_waiting` with `own: false`, show "Your answer goes in
+when shop's turn ends" with Undo, also when the card itself is over
+already. Undo is `POST /v1/decisions/{decision}/take-back` (with no
+`decision`: `/v1/questions/{question}/take-back`). After it the card is in
+the queue again with its choices; its `again` (`{"why", "at_ms"}`, the line
+on a card that was asked again) says that the answer was taken back (and by
+whom, when it wasn't done on a card), and
+when. It isn't new: don't notify it. On `409 went_in`, say that it went in,
+and when (`at_ms`). It goes in or it is taken back, never both.
 
 ### A mission
 

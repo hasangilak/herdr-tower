@@ -236,6 +236,12 @@ pub struct Decision {
     pub back: Option<BackOf>,
     /// It closed and was asked again soon after: how it ended then (it is the same card).
     pub again: Option<BackOf>,
+    /// What it was (or is being) answered with, and who did: `mac`,
+    /// `phone:<device>`, a brain's name; "" while nobody has.
+    #[serde(deserialize_with = "or_default")]
+    pub answer: String,
+    #[serde(deserialize_with = "or_default")]
+    pub by: String,
     /// A merge card's: what the user asked to add to its PRs, as sent to their sessions (`crate::decisions::PrNote`).
     #[serde(deserialize_with = "or_default")]
     pub notes: Vec<crate::decisions::PrNote>,
@@ -274,9 +280,55 @@ impl HoldOf {
     }
 }
 
+/// An answer of the user's that still waits for its session's turn to end (the state's `answers_waiting`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WaitingAnswer {
+    pub question: String,
+    pub decision: Option<String>,
+    pub session: String,
+    pub name: String,
+    pub space: Option<String>,
+    pub answer: String,
+    /// The tower's own.
+    pub own: bool,
+    pub at_ms: u64,
+}
+
+impl WaitingAnswer {
+    /// What Undo takes back: its card, else its question.
+    pub fn target(&self) -> &str {
+        self.decision.as_deref().unwrap_or(&self.question)
+    }
+
+    /// Its line: `Your answer goes in when shop's turn ends: "Yes, open it."`
+    pub fn line(&self) -> String {
+        let who = if self.name.is_empty() { &self.session } else { &self.name };
+        format!("Your answer goes in when {who}'s turn ends: \"{}\"", self.answer.split_whitespace().collect::<Vec<_>>().join(" "))
+    }
+}
+
+/// The user's answers that wait, oldest first: one for each card (`space`: those of it only).
+pub fn waiting_answers(state: &Value, space: Option<&str>) -> Vec<WaitingAnswer> {
+    let all: Vec<WaitingAnswer> = state["answers_waiting"].as_array().into_iter().flatten().filter_map(|v| serde_json::from_value(v.clone()).ok()).collect();
+    let mut out: Vec<WaitingAnswer> = vec![];
+    for w in all.into_iter().filter(|w| !w.own && !w.question.is_empty()) {
+        let here = space.is_none_or(|s| w.space.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(s)));
+        if here && !out.iter().any(|o| o.target() == w.target()) {
+            out.push(w);
+        }
+    }
+    out
+}
+
 /// The open decisions on hold, newest hold first (the state's `decisions_held`).
 pub fn held(state: &Value) -> Vec<Decision> {
     state["decisions_held"].as_array().map(|a| a.iter().filter_map(|v| serde_json::from_value::<Decision>(v.clone()).ok()).filter(|d| !d.id.is_empty()).collect()).unwrap_or_default()
+}
+
+/// What became of decision `id`, when it closed a moment ago (the state's `decisions_over`).
+pub fn over(state: &Value, id: &str) -> Option<Decision> {
+    serde_json::from_value(state["decisions_over"].as_array()?.iter().find(|d| d["id"] == id)?.clone()).ok()
 }
 
 impl Decision {
@@ -366,6 +418,18 @@ impl Decision {
             (_, 1) => "1 session waits".into(),
             (_, n) => format!("{n} sessions wait"),
         }
+    }
+
+    /// What was raised about several sessions says to whom the answer goes, by
+    /// name: those that wait, or all when none does (`crate::decisions::act`).
+    pub fn goes_to(&self) -> Option<String> {
+        if self.sessions.len() < 2 || !matches!(self.kind, Kind::Raised | Kind::Choice) {
+            return None;
+        }
+        let waits: Vec<&str> = self.sessions.iter().filter(|s| s.waiting).map(|s| s.label()).collect();
+        let who = if waits.is_empty() { self.sessions.iter().map(|s| s.label()).collect() } else { waits };
+        let (last, first) = who.split_last()?;
+        Some(if first.is_empty() { format!("Your answer goes to {last}.") } else { format!("Your answer goes to {} and {last}.", first.join(", ")) })
     }
 
     /// `just now`, `4 min`, `3 h`.
@@ -467,6 +531,8 @@ pub fn adapt(sets: &[QuestionSet], prs: &BTreeMap<String, Pr>, agents: &Value, s
             _ => vec![],
         };
         out.push(Decision {
+            answer: String::new(),
+            by: String::new(),
             id: set.id.clone(),
             key: format!("{space}|{}", normalise(&title)),
             kind: if matches!(set.kind.as_str(), "claude-permission" | "codex-menu") { Kind::Permission } else { Kind::Question },
@@ -544,6 +610,8 @@ pub fn adapt(sets: &[QuestionSet], prs: &BTreeMap<String, Pr>, agents: &Value, s
             .collect();
         let key = format!("merge:{repo}@{space}");
         out.push(Decision {
+            answer: String::new(),
+            by: String::new(),
             id: key.clone(),
             key,
             kind: Kind::Merge,
@@ -1937,6 +2005,24 @@ impl Deck {
         self.trouble.remove(id);
     }
 
+    /// The answer to `id` that waits for its Undo to pass, as it will be sent.
+    #[cfg(test)]
+    pub fn sends(&self, id: &str) -> Option<&Value> {
+        self.left.iter().rev().find(|l| l.id == id).and_then(|l| match &l.send {
+            Some(Send::Answer { body, .. }) => Some(body),
+            _ => None,
+        })
+    }
+
+    /// What the user answered `id` here, in a few words, while that is news.
+    pub fn said_of(&self, id: &str) -> Option<String> {
+        // (One that went long ago says nothing about how a card asked again since has ended.)
+        let left = self.left.iter().rev().find(|l| l.id == id && l.send.is_some()).map(|l| l.said.clone());
+        let sent = || self.pending.get(id).map(|(text, _)| text.clone());
+        let landed = || self.receipts.iter().rev().find(|r| r.id == id).map(|r| r.text.clone());
+        left.or_else(sent).or_else(landed)
+    }
+
     /// The last answer given here, while its line shows.
     pub fn last_left(&self, now_ms: u64) -> Option<Left> {
         self.left.last().filter(|l| now_ms.saturating_sub(l.at_ms) < l.life()).cloned()
@@ -2041,6 +2127,18 @@ pub fn receipt_text(what: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The user's answers that wait, one line for each card, each taken back by its card's id; the tower's own have none.
+    #[test]
+    fn an_answer_that_waits_has_a_line_with_its_undo() {
+        let w = |q: &str, d: &str, space: &str, answer: &str, own: bool| json!({ "question": q, "decision": if d.is_empty() { Value::Null } else { json!(d) }, "session": "t5", "name": "shop", "space": space, "title": "Open it?", "answer": answer, "own": own, "at_ms": 5 });
+        let state = json!({ "answers_waiting": [w("q1", "d1", "Shop", "Yes,\n open it.", false), w("q2", "d1", "Shop", "Yes, open it.", false), w("q3", "", "Docs", "Not yet", false), w("q4", "d4", "Shop", "Yes", true)] });
+        let all = waiting_answers(&state, None);
+        assert_eq!(all.iter().map(WaitingAnswer::target).collect::<Vec<_>>(), ["d1", "q3"]);
+        assert_eq!(all[0].line(), "Your answer goes in when shop's turn ends: \"Yes, open it.\"");
+        assert_eq!(waiting_answers(&state, Some("docs")).iter().map(WaitingAnswer::target).collect::<Vec<_>>(), ["q3"]);
+        assert!(waiting_answers(&json!({}), None).is_empty() && waiting_answers(&Value::Null, None).is_empty());
+    }
 
     /// Paused, the line says so and what still holds it after Play; else
     /// why the room is full, or that the first opens soon.
@@ -2399,6 +2497,12 @@ mod tests {
         assert_eq!((first.badge().as_str(), first.reason(), first.pick.as_deref()), ("Production data", None, Some("Allow once")));
         assert_eq!(first.options[1], Opt { label: "No".into(), why: String::new(), pick: false });
         assert_eq!((first.lead().map(|s| s.label()), first.stake().as_str()), (Some("shop"), "2 sessions wait"));
+        // Raised about several: it names them, those that wait when some work on.
+        let about = |waits: &[bool]| Decision { kind: Kind::Choice, sessions: waits.iter().zip(["web", "api", "docs"]).map(|(w, n)| SessionRef { waiting: *w, ..SessionRef::new(n, n) }).collect(), ..Default::default() };
+        assert_eq!(about(&[true, true, true]).goes_to().as_deref(), Some("Your answer goes to web, api and docs."));
+        assert_eq!(about(&[false, false]).goes_to().as_deref(), Some("Your answer goes to web and api."));
+        assert_eq!(about(&[false, true]).goes_to().as_deref(), Some("Your answer goes to api."));
+        assert_eq!((about(&[true]).goes_to(), Decision { kind: Kind::Merge, ..about(&[true, true]) }.goes_to()), (None, None));
         // A merge: its PRs as the daemon has them, each with whether it can be merged.
         let merge = &all[1];
         assert_eq!((merge.badge().as_str(), merge.prs[0].key().as_str(), merge.prs[0].title.as_str(), merge.prs[1].checks.as_str(), merge.prs[1].note.as_str()), ("Merge", "acme/shop#1273", "Cart totals", "fail", "1 check failing: lint"));

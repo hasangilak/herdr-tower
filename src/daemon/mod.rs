@@ -39,6 +39,7 @@ pub mod timing;
 pub mod tts;
 pub mod typed;
 pub mod watch;
+mod word;
 pub mod youtrack;
 
 use std::io::{BufRead, BufReader, Write};
@@ -628,8 +629,9 @@ impl Daemon {
         eprintln!("[terminal] {address} ({name}): the user typed in its terminal: {}", crate::agenda::clip(&words, 120));
         // What the tower has waiting for it may say what the user just did: checked before it goes.
         self.sendq.user_said(address, &words, ev.at_ms);
+        brain::told(address, &words, ev.at_ms);
         // A card a brain raised that it waits on may be settled by these words ("i labeled all").
-        self.decisions.typed_in(address, &name, &words);
+        self.decisions.typed_in(address, &name, &self.asks.asks_now(address), &words);
         // "Don't deploy dev until I've merged the rest": the tower's own yes to dev deploys waits too.
         self.asks.heard_on_deploys(space.as_deref(), &words, &[], false);
         if self.asks.typed_there(address, &words, ev.at_ms) {
@@ -969,6 +971,11 @@ impl Daemon {
     }
 
     fn handle(&self, req: Request) -> Response {
+        // What only the user decides: theirs, or on what they said (`word`).
+        let req = match self.on_their_word(req) {
+            Ok(r) => r,
+            Err(why) => return Response::err(why),
+        };
         match req {
             Request::Say { text, interrupt, kind, from, brain: named } => {
                 let answer = kind == "answer";
@@ -1054,7 +1061,10 @@ impl Daemon {
                 }
                 self.ears.control(mic::Ctl::Mode(mode));
             }
-            Request::Ask { text, space } => {
+            Request::Ask { text, space, from } => {
+                if let Some(done) = self.asked_by_another(&text, space.as_deref(), from.as_deref()) {
+                    return done;
+                }
                 timing::start("asked");
                 // Asked in a space's view: its own brain's, when it has one that can take it.
                 if let Err(e) = stt::deliver_to(&self.shared, &self.mouth, &text, ack_delay(&self.cfg), None, "mac", space.as_deref(), false) {
@@ -1330,10 +1340,13 @@ impl Daemon {
                 return Response { ok: true, error: None, state: Some(self.decisions.list(space.as_deref(), all)) };
             }
             // A decision's id: its question sets, its sessions or its task get the answer.
-            Request::Answer { target, answers, submit } if crate::decisions::is_id(&target) => return self.answer_decision(&target, &answers, submit),
-            Request::Dismiss { id } if crate::decisions::is_id(&id) => return self.dismiss_decision(&id),
+            Request::Answer { target, answers, submit, .. } if crate::decisions::is_id(&target) => return self.answer_decision(&target, &answers, submit),
+            Request::Dismiss { id, .. } if crate::decisions::is_id(&id) => return self.dismiss_decision(&id),
+            // With a reason: a tower's own raise that is moot. Else an answer that is still on its way.
+            Request::TakeBack { id, why, from, .. } if !why.trim().is_empty() => return self.take_back_raise(&id, &why, from.as_deref()),
+            Request::TakeBack { id, said, by, from, .. } => return self.take_back_said(&id, &said, &by, from.as_deref()),
             Request::Hold { id, reason, unhold, by, from } => return self.hold(&id, &reason, unhold, &by, from.as_deref()),
-            Request::Answer { target, answers, submit } => {
+            Request::Answer { target, answers, submit, .. } => {
                 let answers: Vec<crate::questions::Answer> = match serde_json::from_value(answers) {
                     Ok(a) => a,
                     Err(e) => return Response::err(format!("answers: {e}")),
@@ -1351,7 +1364,7 @@ impl Daemon {
                     None => Response::err(format!("{pr} isn't an open PR the tower knows, or GitHub doesn't say it's merged")),
                 };
             }
-            Request::Dismiss { id } => {
+            Request::Dismiss { id, .. } => {
                 return match self.asks.dismiss(&id) {
                     Ok(()) => Response { ok: true, error: None, state: None },
                     Err(e) => Response::err(format!("{e:#}")),
@@ -1703,11 +1716,10 @@ impl Daemon {
     }
 
     /// `tower raise`: a decision for the user (`decisions`), kept in the
-    /// history (kind `raised`). One decision per space and line: the first
-    /// raise is shown and said once, as a session that needs the user is;
-    /// the same thing raised again (or one the tower already shows: a merge,
-    /// a session's own wait) joins that decision and says nothing, unless
-    /// the tower tells everything.
+    /// history (kind `raised`), shown and said once, as a session that needs
+    /// the user is. The very same raise while its card is open (or a merge
+    /// whose card the tower shows) is that card and says nothing, unless the
+    /// tower tells everything (`decisions::Book::raise`).
     fn raise(&self, session: &str, why: &str, text: &str, detail: &str, options: Option<serde_json::Value>, from: Option<&str>) -> Response {
         let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
         if text.is_empty() {
@@ -1761,8 +1773,11 @@ impl Daemon {
                 store.mentioned(&linked, &address, &name, space.as_deref(), true);
             }
         }
+        // (Who raised it isn't known: the session itself, so never on a card for the whole account.)
+        let by_tower = from.and_then(crate::hc::get).is_some_and(|t| brain::brain_of(&t).is_some());
         let (raised, d, told) =
-            self.decisions.raise(crate::decisions::Raise { space: space.clone(), who, why: why.trim().to_string(), text: text.clone(), detail: crate::hc::clean(detail), options: choices });
+            self.decisions.raise(crate::decisions::Raise { space: space.clone(), who, why: why.trim().to_string(), text: text.clone(), detail: crate::hc::clean(detail), options: choices, by_tower });
+        self.decisions.note_raiser(&raised.id, &word::raiser(from), !raised.fresh);
         let entry = crate::history::Entry {
             kind: "raised".into(),
             id: Some(raised.id.clone()),
@@ -1903,6 +1918,52 @@ impl Daemon {
             b => b.to_string(),
         };
         match self.decisions.hold_with(id, reason, unhold, &by) {
+            Ok(v) => Response { ok: true, error: None, state: Some(v) },
+            Err(e) => Response::err(e),
+        }
+    }
+
+    /// `tower take-back`, Undo on a card: an answer that is still on its way
+    /// (`Decisions::take_back_with`, `Asks::take_back`), on whose `word`.
+    fn take_back(&self, id: &str, word: &asks::Word) -> Result<serde_json::Value, decisions::Refused> {
+        if !crate::decisions::is_id(id) {
+            let p = self.asks.take_back(id, word).map_err(|why| decisions::Refused::NotBack { id: id.to_string(), why })?;
+            return Ok(serde_json::json!({ "ok": true, "id": id, "state": "open", "taken_back": [p.session], "went_in": [], "own": p.own }));
+        }
+        let cancel = |n: u64| match self.sendq.cancel(n) {
+            Ok(_) => Ok(()),
+            Err(_) => Err(asks::NotBack::WentIn(match self.sendq.fact(n) {
+                crate::agenda::QueueFact::Delivered { at_ms, .. } => Some(at_ms),
+                _ => None,
+            })),
+        };
+        self.decisions.take_back_with(id, word, &self.asks, &cancel)
+    }
+
+    /// `take_back`, as a request asks for it. The user's own answer only by
+    /// their tap (`by`: the Mac, a phone), or by a session (a space's tower
+    /// too) with words they said to it since they answered. A terminal the
+    /// tower knows no session in is nobody's word: a session may run there.
+    fn take_back_said(&self, id: &str, said: &str, by: &str, from: Option<&str>) -> Response {
+        let brain = from.and_then(brains::name_at);
+        // (What it heard is kept by its name for a brain, by its terminal for any other session.)
+        let session = || from.and_then(|f| self.shared.with(|s| s.agents.iter().find(|a| a.address == f).map(|a| (f.to_string(), if a.name.is_empty() { f.to_string() } else { a.name.clone() }))));
+        let (who, heard) = match brain {
+            Some(b) => ("the tower".to_string(), brain::heard(&b)),
+            None => session().map_or(("a terminal".to_string(), vec![]), |(at, name)| (name, brain::heard(&at))),
+        };
+        let word = if by == "mac" || by.starts_with("phone:") {
+            asks::Word::Tap
+        } else if said.trim().is_empty() {
+            asks::Word::Tower
+        } else {
+            asks::Word::Said { who, words: said.trim().into(), heard }
+        };
+        let word = match self.asks.meant(id, word, &crate::covered::wants_back) {
+            Ok(word) => word,
+            Err(why) => return Response::err(decisions::Refused::NotBack { id: id.to_string(), why }),
+        };
+        match self.take_back(id, &word) {
             Ok(v) => Response { ok: true, error: None, state: Some(v) },
             Err(e) => Response::err(e),
         }
