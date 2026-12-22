@@ -927,9 +927,9 @@ pub fn fetch_diff(bin: &Path, repo: &str, number: u64) -> anyhow::Result<String>
 /// GitHub's refusal of a diff over its limits (300 files, 20,000 lines): "HTTP
 /// 406: Sorry, the diff exceeded the maximum number of files (300)". It stays
 /// so at that commit; any other failure may be over at the next look.
-fn refused(e: &anyhow::Error) -> bool {
-    let e = e.to_string().to_lowercase();
-    ["http 406", "too_large", "exceeded the maximum"].iter().any(|w| e.contains(w))
+pub fn refused(says: &str) -> bool {
+    let says = says.to_lowercase();
+    ["http 406", "too_large", "too large", "exceeded the maximum"].iter().any(|w| says.contains(w))
 }
 
 /// What depends on a real PR's changes at `sha` (its diff from GitHub).
@@ -937,7 +937,7 @@ fn refused(e: &anyhow::Error) -> bool {
 pub fn of_pr(bin: &Path, repo: &str, number: u64, sha: &str, roots: &[PathBuf]) -> anyhow::Result<Impact> {
     let mut i = match fetch_diff(bin, repo, number) {
         Ok(diff) => scan(&parse_diff(&diff), repo, roots),
-        Err(e) if refused(&e) => {
+        Err(e) if refused(&e.to_string()) => {
             eprintln!("[impact] {repo}#{number}: {e:#}");
             Impact { too_large: true, ..Default::default() }
         }
