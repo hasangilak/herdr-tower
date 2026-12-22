@@ -599,17 +599,51 @@ impl Default for Sessions {
 /// The advisor the tower's sessions get unless `[sessions] advisor` says otherwise.
 pub const DEFAULT_ADVISOR: &str = "fable";
 
+#[cfg(test)]
+mod advisor_tests {
+    use super::*;
+
+    #[test]
+    fn the_advisor_is_over_from_5_january_2027_unless_its_switch_keeps_it() {
+        assert_eq!(ADVISOR_ENDS_MS, (20_809 + 14) * 86_400_000, "14 days after 22 December 2026, day 20,809 since 1970");
+        assert!(!advisor_over(ADVISOR_ENDS_MS - 1, false));
+        assert!(advisor_over(ADVISOR_ENDS_MS, false));
+        assert!(!advisor_over(ADVISOR_ENDS_MS, true));
+    }
+}
+
 /// An `[sessions] advisor` value as a model, None for "", "off" or "none".
 pub fn advisor_of(v: &str) -> Option<String> {
     let v = v.trim();
     (!v.is_empty() && !["off", "none"].contains(&v.to_ascii_lowercase().as_str())).then(|| v.to_string())
 }
 
-/// `[sessions] advisor` now (fable when config.toml can't be read; always
+/// When Claude Code's advisor turns off for claude.ai subscriptions and
+/// Console accounts: 5 January 2027, 0:00 UTC (code.claude.com/docs/en/advisor).
+pub const ADVISOR_ENDS_MS: u64 = 1_799_107_200_000;
+
+/// Whether the advisor is over at `now`. What `--advisor` does from then on
+/// isn't documented, and an advisor Claude Code doesn't accept stops it at
+/// its start ("… cannot be used as an advisor", exit 1): a session the tower
+/// opens or resumes then goes without. `kept`: Claude Code's own switch to
+/// keep it, `CLAUDE_CODE_ENABLE_DEPRECATED_ADVISOR=1`.
+pub fn advisor_over(now: u64, kept: bool) -> bool {
+    now >= ADVISOR_ENDS_MS && !kept
+}
+
+/// `advisor_over` now, with the switch as the tower's own environment has it.
+pub fn advisor_is_over() -> bool {
+    !cfg!(test) && advisor_over(crate::history::now_ms(), std::env::var("CLAUDE_CODE_ENABLE_DEPRECATED_ADVISOR").is_ok_and(|v| v == "1"))
+}
+
+/// `[sessions] advisor` now (none once it is over; fable when config.toml can't be read; always
 /// fable in tests, which never read the user's config).
 pub fn advisor() -> Option<String> {
     if cfg!(test) {
         return advisor_of(DEFAULT_ADVISOR);
+    }
+    if advisor_is_over() {
+        return None;
     }
     advisor_of(&Config::load().map(|c| c.sessions.advisor).unwrap_or_else(|_| DEFAULT_ADVISOR.into()))
 }

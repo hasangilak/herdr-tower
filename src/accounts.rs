@@ -443,7 +443,21 @@ pub struct Start<'a> {
 
 /// `flags` with `--advisor <model>` added when they name no advisor of
 /// their own (a session the tower resumes or moves gets `[sessions] advisor`).
-pub fn with_advisor(mut flags: Vec<String>, advisor: Option<&str>) -> Vec<String> {
+/// Once Claude Code's advisor is over, without the one they name.
+pub fn with_advisor(flags: Vec<String>, advisor: Option<&str>) -> Vec<String> {
+    advised(flags, advisor, crate::config::advisor_is_over())
+}
+
+fn advised(mut flags: Vec<String>, advisor: Option<&str>, over: bool) -> Vec<String> {
+    if over {
+        let mut value = false;
+        flags.retain(|f| {
+            let of_it = std::mem::take(&mut value) || f == "--advisor" || f.starts_with("--advisor=");
+            value = f == "--advisor";
+            !of_it
+        });
+        return flags;
+    }
     let named = flags.iter().any(|f| f == "--advisor" || f.starts_with("--advisor="));
     if let Some(m) = advisor.filter(|_| !named) {
         flags.extend(["--advisor".into(), m.to_string()]);
@@ -688,6 +702,11 @@ mod tests {
         assert_eq!(with_advisor(f(&["--advisor", "opus"]), Some("fable")), ["--advisor", "opus"]);
         assert_eq!(with_advisor(f(&["--advisor=opus"]), Some("fable")), ["--advisor=opus"]);
         assert_eq!(with_advisor(f(&[]), None), Vec::<String>::new());
+        // Over (5 January 2027): none is added, and the one a session was started with goes, with its model.
+        assert_eq!(advised(f(&["--model", "opus"]), Some("fable"), true), ["--model", "opus"]);
+        assert_eq!(advised(f(&["--advisor", "fable", "--model", "opus"]), Some("fable"), true), ["--model", "opus"]);
+        assert_eq!(advised(f(&["--effort", "high", "--advisor=fable"]), None, true), ["--effort", "high"]);
+        assert_eq!(advised(f(&["--effort", "high", "--advisor"]), None, true), ["--effort", "high"]);
         // `[sessions] advisor`: fable unless set; off, none or "": no advisor.
         assert_eq!(crate::config::Config::from_text("").unwrap().sessions.advisor, "fable");
         assert_eq!(crate::config::Config::from_text("[sessions]\nadvisor = \"opus\"\n").unwrap().sessions.advisor, "opus");
