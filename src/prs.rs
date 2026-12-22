@@ -2364,6 +2364,8 @@ pub(crate) mod tests {
             r#"#!/bin/bash
 D="$(cd "$(dirname "$0")" && pwd)"
 echo "$*" >> "$D/calls.log"
+[ -f "$D/hold" ] && touch "$D/asked"
+while [ -f "$D/hold" ]; do sleep 0.02; done
 case "$1 $2" in
   "pr view") f="$D/pr-$3.json"; [ -f "$f" ] && cat "$f" || { echo "no pull requests found" >&2; exit 1; } ;;
   "repo view") echo '{"viewerDefaultMergeMethod":"SQUASH"}' ;;
@@ -2552,6 +2554,39 @@ esac
         let g = gate(&prs.get("o/app#12").unwrap());
         assert!(g.blocked.is_none() && g.warnings.contains(&"The review isn't agreed: 2 critical issues open, round 2.".to_string()), "{g:?}");
         assert_eq!(prs.get("o/app#12").unwrap().view()["review"]["line"], "Review: 2 critical, round 2");
+    }
+
+    /// A look at GitHub takes a second, and everything else goes on: what was
+    /// written in that second stays. (Read in the code, 22 Dec: the window
+    /// opens, which looks, as a session finishes its turn on a PR. The look's
+    /// old copy said that it doesn't wait, and its merge card was gone.)
+    #[test]
+    fn a_look_at_github_takes_nothing_away_that_came_meanwhile() {
+        for look in ["poll", "confirm", "merged"] {
+            let gh = fake_gh(&format!("slow-{look}"));
+            serve(&gh, 12, "OPEN", passing(), "abc");
+            let prs = Prs::at(gh.with_file_name("prs.json"), gh.clone());
+            let pr = [("o/app".to_string(), 12)];
+            prs.found(&pr, "t58", "shop", Some("menu"), false);
+            serve(&gh, 12, if look == "merged" { "MERGED" } else { "OPEN" }, passing(), "def");
+            let (hold, asked) = (gh.with_file_name("hold"), gh.with_file_name("asked"));
+            std::fs::write(&hold, "").unwrap();
+            std::thread::scope(|scope| {
+                scope.spawn(|| match look {
+                    "poll" => assert_eq!(prs.poll("o/app#12"), None),
+                    "confirm" => assert_eq!(prs.confirm("o/app#12", "p1").unwrap().1.session, "t60"),
+                    _ => assert_eq!(prs.merged("o/app#12", "mac").unwrap().session, "t60"),
+                });
+                while !asked.exists() {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                prs.found(&pr, "t58", "shop", Some("menu"), true);
+                prs.carry_over("t58", "t60", "shop again", None);
+                std::fs::remove_file(&hold).unwrap();
+            });
+            let pr = prs.get("o/app#12").unwrap();
+            assert_eq!((pr.head_sha.as_str(), pr.session.as_str(), pr.name.as_str(), pr.waiting), ("def", "t60", "shop again", look != "merged"), "{look}");
+        }
     }
 
     #[test]

@@ -662,6 +662,59 @@ mod tests {
         assert_eq!(wrong, 0, "of 300 askings beside another writer");
     }
 
+    /// A session gives up while somebody else is claiming it: the claim isn't
+    /// put back to the one before.
+    #[test]
+    fn giving_up_leaves_a_newer_claim() {
+        let s = slow("gives-up", true, |_| {});
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let lost = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    cant_fix(&s.prs, SHOP, "the column is gone", "t5").unwrap();
+                }
+            });
+            let lost = (1..=300u64)
+                .filter(|i| {
+                    let claim = Some(Fix::claim(&shop_pr(12, "a1"), "conflicts", 1, *i));
+                    while !s.prs.swap_fix(SHOP, &s.prs.get(SHOP).unwrap().fix, claim.clone()) {}
+                    std::thread::sleep(Duration::from_micros(400));
+                    s.prs.get(SHOP).unwrap().fix.is_none_or(|f| f.asked_ms != *i)
+                })
+                .count();
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            lost
+        });
+        assert_eq!(lost, 0, "of 300 claims beside one who gives up");
+    }
+
+    /// The same for a PR's other own fields: a score given beside a writer
+    /// of something else stays.
+    #[test]
+    fn other_writers_leave_the_score_alone() {
+        let s = slow("other-score", true, |_| {});
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let lost = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut n = 0;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    n += 1;
+                    s.prs.set_described(SHOP, crate::describe::Described { summary: format!("s{n}"), of: n });
+                }
+            });
+            let lost = (1..=300u64)
+                .filter(|i| {
+                    s.prs.set_score(SHOP, Some(crate::prscore::Score { line: format!("score {i}"), ..Default::default() }));
+                    std::thread::sleep(Duration::from_micros(400));
+                    s.prs.get(SHOP).unwrap().score.is_none_or(|k| k.line != format!("score {i}"))
+                })
+                .count();
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            lost
+        });
+        assert_eq!(lost, 0, "of 300 scores beside another writer");
+    }
+
     /// It conflicts, is asked about, is fixed, and conflicts again: asked anew. Closed meanwhile, or clean: nothing is kept.
     #[test]
     fn a_second_conflict_is_asked_about_anew() {
