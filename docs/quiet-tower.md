@@ -2466,6 +2466,9 @@ one are in `src/into_dev.rs`.
 - a PR whose files GitHub doesn't list in full (`prs::read_files` reads all
   pages; `prscore::UNLISTED`): nobody can clear that. When the list couldn't
   be read, or a push came between, it is read again instead;
+- a PR GitHub gives no diff of (over 300 files; `Impact::too_large`): who
+  depends on it can't be searched, so it is the user's with that reason, until
+  a smaller commit. Any other failure to read a diff is tried again;
 - a PR into dev in a repo that ships from nowhere else: dev is its main
   branch and it has no branch named main, master, prod, production, release
   or live (`prs::has_prod_branch`), so a merge may be a release;
@@ -2509,6 +2512,20 @@ automerge on|off` answer it too, and close it. Nobody is asked on a fresh
 install, nor when `auto_merge` is already set or an old off stands. A PR's
 session is asked how it validated it only while its answer could lead to a
 merge.
+
+**Only an "on" in the file switches it on** (`PrsCfg::reach`). A fresh
+install's config.toml has one. A file without one, empty, cut off or with a
+mistake in it merges nothing: the "off" may be what is missing. While the
+file can't be read, or is empty or gone all at once, the daemon keeps every
+other setting as it last read it (`Config::live`), and auto-merge stops until
+it reads again. The tower changes config.toml in one step
+(`config::write_text`: a new file, then a rename), so nobody reads half of
+one, and it writes nothing over a file it can't read.
+
+**A wait that can't be read stands.** `deploys.json` keeps the user's word to
+wait with dev deploys. When it is there and can't be read, everything waits,
+in every space (`Holds::load`), and the PR says so; it goes on once the file
+reads again, or with `tower deploys go`.
 
 **The reviewer rules on each flag.** Each reason of a score has a
 source (`Score::from`): `word` (its title says "aws"), `path` (a file
@@ -2624,11 +2641,13 @@ first failure shows are in already.
 
 **Checks only dev can run.** A planned check with `"when": "after_merge"`,
 or one its session reports `after-merge` with why, doesn't hold the merge
-(`prscore::AFTER`). Each needs its reason, and the reason has to say what
-only dev has that the check needs (its data, its keys, the deployed app); in
-a plan that is the check's `"why"`. "It isn't deployed yet" is none. A check
-that names a test, a build or a type check can't be put off so, whatever else
-it says (`into_dev::claim`), nor one that names a local run (`npm run dev`, a
+(`prscore::AFTER`). Each needs its reason, in the words "only dev has …" and
+with what that is (its data, its keys, the deployed app); in a plan that is
+the check's `"why"`. "After the deploy" and "it isn't deployed yet" say when,
+not why, and "only dev has it" names nothing: refused. A check that names a
+test, a build or a type check can't be put off so, whatever else it says
+(`into_dev::claim`), nor one that names a program any checkout runs (`npx
+playwright test`, `yarn e2e`, `cargo build`), a local run (`npm run dev`, a
 dev container, localhost), nor one not run for what it costs (time, a
 budget), and the reviewer can take one back, which its session can't undo:
 `tower review holds <pr> <check> "<how it can run now>"` (a check's name may

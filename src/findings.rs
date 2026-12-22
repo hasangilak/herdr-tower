@@ -1877,7 +1877,7 @@ fn cap_cmd(set: CapSet) -> Result<Value> {
     if ints.iter().any(|(_, v)| v.is_some()) || memory.is_some() {
         config::Config::write_default_if_missing()?;
         let path = config::config_file();
-        let mut text = std::fs::read_to_string(&path).unwrap_or_default();
+        let mut text = config::read_text(&path)?;
         for (key, v) in ints {
             if let Some(n) = v {
                 text = config::with_table_key(&text, "findings", key, &n.to_string());
@@ -1889,7 +1889,7 @@ fn cap_cmd(set: CapSet) -> Result<Value> {
         if let Err(e) = config::Config::from_text(&text) {
             bail!("config.toml wouldn't read after that change, so it is left as it is: {e}");
         }
-        std::fs::write(&path, text)?;
+        config::write_text(&path, &text)?;
     }
     let c = config::Config::load()?.findings;
     let b = load_from(&path());

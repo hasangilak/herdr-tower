@@ -933,14 +933,15 @@ pub fn real_score(title: &str, files: &[String]) -> Score {
     score(&Evidence { title: title.into(), files: files.to_vec(), ..Default::default() })
 }
 
-/// The flag of a PR whose files GitHub doesn't all list: what the others
-/// change isn't known, so its merge is the user's and no reviewer clears it.
+/// The flag of a PR GitHub doesn't show whole (it doesn't list all its files,
+/// or gives no diff of a change that large): what it does isn't all known, so
+/// its merge is the user's and no reviewer clears it.
 pub const UNLISTED: &str = "unlisted";
 
 /// `s` with that flag, or without it, as its files were read just now.
 pub fn with_unlisted(mut s: Score, read: &crate::prs::Files) -> Score {
     let had = s.flags.iter().position(|f| f == UNLISTED);
-    if had.is_none() && read.of == 0 {
+    if had.is_none() && read.of == 0 && !read.no_diff {
         return s;
     }
     if let Some(i) = had {
@@ -948,9 +949,14 @@ pub fn with_unlisted(mut s: Score, read: &crate::prs::Files) -> Score {
         s.reasons.remove(i);
         s.from.remove(UNLISTED);
     }
-    if read.of > 0 {
+    if read.of > 0 || read.no_diff {
         s.flags.push(UNLISTED.into());
-        s.reasons.push(format!("it changes {} files and GitHub lists only {} of them", read.of, read.files.len()));
+        s.reasons.push(if read.of > 0 {
+            format!("it changes {} files and GitHub lists only {} of them", read.of, read.files.len())
+        } else {
+            let n = read.files.len();
+            format!("it changes {n} file{}, and GitHub gives no diff of a change that large, so nobody searched who depends on it", if n == 1 { "" } else { "s" })
+        });
         s.from.insert(UNLISTED.into(), crate::into_dev::PLAN.into());
     }
     s.needs_review = !s.reasons.is_empty();

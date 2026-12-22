@@ -152,11 +152,15 @@ pub struct Impact {
     /// The rules it was found by (`RULES`; 0: before they were counted).
     #[serde(default)]
     pub rules: u32,
+    /// Nothing was searched: GitHub gives no diff of a change this large. Its
+    /// merge is the user's (`prscore::UNLISTED`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub too_large: bool,
 }
 
 impl Default for Impact {
     fn default() -> Self {
-        Impact { repo: String::new(), things: vec![], dependents: vec![], searched: vec![], reports: vec![], sha: String::new(), checked_ms: 0, rules: RULES }
+        Impact { repo: String::new(), things: vec![], dependents: vec![], searched: vec![], reports: vec![], sha: String::new(), checked_ms: 0, rules: RULES, too_large: false }
     }
 }
 
@@ -269,6 +273,10 @@ impl Impact {
                 s += &format!("; adapted by {}, to go in first", r.with.join(" and "));
             }
             return s;
+        }
+        if self.too_large {
+            let said = self.reports.last().map(|r| format!("; checked: {}", r.text)).unwrap_or_default();
+            return format!("Not searched for who depends on it: GitHub gives no diff of a change this large{said}");
         }
         // What the search by name found, cleared by a clean check at its head.
         if let Some(r) = self.cleared().filter(|_| !self.dependents.is_empty()) {
@@ -949,10 +957,25 @@ pub fn fetch_diff(bin: &Path, repo: &str, number: u64) -> anyhow::Result<String>
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// GitHub's refusal of a diff over its limits (300 files, 20,000 lines): "HTTP
+/// 406: Sorry, the diff exceeded the maximum number of files (300)". It stays
+/// so at that commit; any other failure may be over at the next look.
+pub fn refused(says: &str) -> bool {
+    let says = says.to_lowercase();
+    ["http 406", "too_large", "too large", "exceeded the maximum"].iter().any(|w| says.contains(w))
+}
+
 /// What depends on a real PR's changes at `sha` (its diff from GitHub).
+/// `too_large`: GitHub refuses that diff for good.
 pub fn of_pr(bin: &Path, repo: &str, number: u64, sha: &str, roots: &[PathBuf]) -> anyhow::Result<Impact> {
-    let diff = fetch_diff(bin, repo, number)?;
-    let mut i = scan(&parse_diff(&diff), repo, roots);
+    let mut i = match fetch_diff(bin, repo, number) {
+        Ok(diff) => scan(&parse_diff(&diff), repo, roots),
+        Err(e) if refused(&e.to_string()) => {
+            eprintln!("[impact] {repo}#{number}: {e:#}");
+            Impact { too_large: true, ..Default::default() }
+        }
+        Err(e) => return Err(e),
+    };
     i.sha = sha.to_string();
     i.checked_ms = crate::history::now_ms();
     Ok(i)
