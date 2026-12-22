@@ -442,6 +442,18 @@ message. Space or Enter presses one, and letters typed there go to the
 message. A new button gets `.reach()` (`.reach_filled(true)` when it has a
 fill of its own), which also makes its list scroll to it.
 
+### Settings (the Mac)
+
+`src/orb/panel/prefs.rs`: a row for each setting, in groups by what it is
+about (what reaches you, look and voice, how it works, bugs, phone,
+keyboard). A row has the setting's name, one plain sentence on what its
+choice does now, and the choice at the right. How it works exactly is behind
+**More**. Something that is on or off is a switch. `settings.rs` is the view
+from before; both set the same things.
+
+Amber is for what needs the user (`asking`). The main button of any other
+place is blue.
+
 ### One card for every kind (the Mac)
 
 `src/orb/panel/card.rs` draws every decision the same way, top to bottom:

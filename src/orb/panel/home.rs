@@ -276,13 +276,23 @@ pub(super) fn kbd(n: usize) -> gpui::Div {
         .child((n + 1).to_string())
 }
 
-/// A card's button: amber when it is the main one, with its number key.
+/// A button; the main one of its place is filled: blue, since amber is for
+/// what needs the user (`asking`; before, every main one was amber).
 pub(super) fn mbtn(id: impl Into<SharedString>, label: &str, primary: bool, key: Option<usize>) -> gpui::Stateful<gpui::Div> {
-    let id = id.into();
+    button(id.into(), label, primary.then(look::before), key)
+}
+
+/// The main button where the user is what is waited for: amber.
+pub(super) fn asking(id: impl Into<SharedString>, label: &str) -> gpui::Stateful<gpui::Div> {
+    button(id.into(), label, Some(true), None)
+}
+
+/// `main`: it is the main one, and whether it is amber.
+fn button(id: SharedString, label: &str, main: Option<bool>, key: Option<usize>) -> gpui::Stateful<gpui::Div> {
     h_flex()
         .id(id.clone())
         .debug_selector(|| id.to_string())
-        .reach_filled(primary)
+        .reach_filled(main.is_some())
         .flex_none()
         .max_w_full()
         .gap(px(8.0))
@@ -294,8 +304,11 @@ pub(super) fn mbtn(id: impl Into<SharedString>, label: &str, primary: bool, key:
         .cursor_pointer()
         .text_size(px(13.0))
         .font_weight(FontWeight::SEMIBOLD)
-        .when(primary, |el| el.bg(fill(AMBER)).border_color(fill(AMBER)).text_color(rgb(NAVY)).hover(|s| s.bg(fill(0xffd98a))))
-        .when(!primary, |el| el.border_color(rgba(LINE)).hover(|s| s.bg(rgba(SOFT))))
+        .map(|el| match main {
+            Some(true) => el.bg(fill(AMBER)).border_color(fill(AMBER)).text_color(rgb(NAVY)).hover(|s| s.bg(fill(0xffd98a))),
+            Some(false) => el.bg(fill(CYAN)).border_color(fill(CYAN)).text_color(rgb(NAVY)).hover(|s| s.bg(fill(PALE))),
+            None => el.border_color(rgba(LINE)).hover(|s| s.bg(rgba(SOFT))),
+        })
         .children(key.map(kbd))
         .child(div().min_w_0().child(label.to_string()))
 }

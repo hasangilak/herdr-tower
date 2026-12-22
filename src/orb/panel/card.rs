@@ -995,6 +995,7 @@ impl Panel {
                         .child(
                             div()
                                 .id(SharedString::from(format!("other-add-{id}")))
+                                .reach()
                                 .size(px(26.0))
                                 .flex()
                                 .flex_none()
@@ -1180,6 +1181,7 @@ impl Panel {
             rows = rows.child(
                 v_flex()
                     .id(SharedString::from(format!("answer-{}-{t}", set.id)))
+                    .reach()
                     .px(px(12.0))
                     .py(px(7.0))
                     .rounded(px(12.0))
@@ -1317,7 +1319,7 @@ impl Panel {
     }
 
     /// Shows the rest of a card, or less of it (`Acts::bodies`).
-    fn toggle_body(&mut self, key: &str, cx: &mut Context<Self>) {
+    pub(super) fn toggle_body(&mut self, key: &str, cx: &mut Context<Self>) {
         self.act(cx, |a| if !a.bodies.remove(key) { a.bodies.insert(key.to_string()); });
         cx.notify();
     }

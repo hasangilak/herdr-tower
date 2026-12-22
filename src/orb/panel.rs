@@ -91,6 +91,7 @@ mod launch;
 mod over;
 mod phone;
 mod prchip;
+mod prefs;
 mod projects;
 mod questions;
 mod record;

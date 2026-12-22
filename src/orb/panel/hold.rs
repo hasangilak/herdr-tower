@@ -14,6 +14,7 @@ use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::{Sizable as _, v_flex};
 
 use super::home::Once as _;
+use super::keys::Reach as _;
 use super::home::{LINE, SOFT, acts_row, card_box, card_title, mbtn, meta_row};
 use super::{AMBER, Panel, glass};
 use crate::history;
@@ -81,6 +82,7 @@ impl Panel {
         let open = self.hold.field.as_ref().is_some_and(|(i, _)| *i == d.id);
         div()
             .id(SharedString::from(format!("hold-{id}")))
+            .reach()
             .flex_none()
             .px(px(9.0))
             .py(px(1.0))

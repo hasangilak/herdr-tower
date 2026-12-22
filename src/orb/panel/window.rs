@@ -842,7 +842,7 @@ impl Panel {
                 (h, b, None, false)
             }
             Scope::Settings | Scope::Phone => {
-                let (h, b) = self.settings_view(&missions, cx);
+                let (h, b) = if crate::orb::look::before() { self.settings_view(&missions, cx) } else { self.prefs_view(&missions, cx) };
                 (h, b, None, false)
             }
             Scope::Behaviors => {
@@ -1105,6 +1105,7 @@ impl Panel {
             list = list.child(
                 h_flex()
                     .id("side-fold")
+                    .reach()
                     .w_full()
                     .mt(px(6.0))
                     .pl(px(40.0))
@@ -1291,6 +1292,7 @@ impl Panel {
             rows.push(
                 lrow(sign(m.chip(), 22.0, format!("mission-pulse-{i}")), title, (!progress.is_empty()).then(|| pg(&progress, ok)), under)
                     .id(("mission", i))
+                    .reach()
                     .cursor_pointer()
                     .hover(|s| s.bg(rgba(SOFT)))
                     .on_click(cx.listener(move |this, _, _, cx| this.nav_to(Scope::Space(name.clone()), cx)))

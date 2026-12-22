@@ -8,6 +8,7 @@ use gpui::{AnyElement, Context, FontWeight, ObjectFit, SharedString, StyledImage
 use crate::orb::look::{self, rgba};
 use gpui_kit::component::{h_flex, v_flex};
 
+use super::keys::Reach as _;
 use super::{Panel, Thumb, ago, badge, glass, viewer};
 use crate::orb::shots::{self, Shot};
 
@@ -72,6 +73,7 @@ impl Panel {
             tiles.push(
                 v_flex()
                     .id(SharedString::from(format!("shot-{i}")))
+                    .reach()
                     .w(px(TILE_W))
                     .gap(px(5.0))
                     .cursor_pointer()
