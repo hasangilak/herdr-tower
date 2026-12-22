@@ -20,6 +20,31 @@ const VERBS: &[(&str, &[&str])] = &[
 /// after any other word it is a thing ("the release notes", "a delete button").
 const BEFORE: &[&str] = &["to", "i", "we", "you", "and", "or", "then", "now", "also", "just", "yes", "please", "should", "not"];
 
+/// Verbs that make, show, move or end a secret, when one follows ("Rotate the API token?").
+const HANDLES: &[&str] = &[
+    "create", "make", "generate", "add", "set", "store", "save", "put", "paste", "enter", "type", "copy", "move", "share", "send", "show", "print", "upload", "change", "replace", "rotate", "reset",
+    "renew", "revoke", "delete", "remove", "drop",
+];
+/// What may come after the name of a secret. After anything else it is a
+/// thing ("a password field", "the token limit").
+const AFTER: &[&str] = &["in", "into", "to", "from", "for", "on", "at", "of", "with", "by", "and", "or", "here", "there", "now", "again", "first", "value", "values", "today", "instead"];
+
+/// Whether `words` name a secret: a password, a token, a key.
+fn names_secret(words: &[&str]) -> bool {
+    words.iter().enumerate().any(|(i, w)| {
+        let one = matches!(*w, "secret" | "secrets" | "password" | "passwords" | "credential" | "credentials" | "token" | "tokens" | "api-key" | "api-keys");
+        let key = matches!(*w, "key" | "keys") && i > 0 && matches!(words[i - 1], "api" | "access" | "private" | "secret" | "signing");
+        (one || key) && words.get(i + 1).is_none_or(|next| AFTER.contains(next))
+    })
+}
+
+/// A file that holds secrets, by its name: `.env`, `.env.local`, a private key.
+fn holds_secrets(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let example = ["example", "sample", "template"].iter().any(|e| name.contains(e));
+    !example && (name == ".env" || name.starts_with(".env.") || name.ends_with(".pem") || matches!(name, "id_rsa" | "id_ed25519" | ".netrc" | ".npmrc"))
+}
+
 /// What an answer to `d` does, in the order above.
 pub fn does(d: &Decision) -> Vec<&'static str> {
     let mut out: Vec<&'static str> = vec![];
@@ -74,6 +99,9 @@ fn asked(title: &str) -> Vec<&'static str> {
                     continue;
                 }
                 out.extend(VERBS.iter().filter(|(_, verbs)| verbs.contains(w)).map(|(word, _)| *word));
+                if HANDLES.contains(w) && names_secret(&words[i + 1..]) {
+                    out.push("secrets");
+                }
             }
         }
     }
@@ -93,6 +121,10 @@ fn command(run: &str) -> Vec<&'static str> {
     }
     if words.iter().any(|w| matches!(*w, "rm" | "rmdir" | "unlink" | "shred")) || pair("terraform", "destroy") || pair("git", "clean") {
         out.push("delete");
+    }
+    let vault = ["get-secret-value", "put-secret-value", "create-secret", "update-secret", "delete-secret", "find-generic-password"];
+    if words.iter().any(|w| holds_secrets(w) || vault.contains(w)) || pair("secret", "set") || ["add", "rm", "pull"].iter().any(|v| pair("env", v)) {
+        out.push("secrets");
     }
     out
 }
@@ -118,6 +150,29 @@ mod tests {
             ("We could delete the cache. Which database should keep the log?", vec![]),
         ] {
             assert_eq!(asked(title), does, "{title}");
+        }
+    }
+
+    #[test]
+    fn a_secret_is_named_when_the_answer_makes_shows_moves_or_ends_one() {
+        for title in [
+            "Rotate the API token?",
+            "Create an API key in the shop's console, then tell the api session?",
+            "Should I paste the password into the form?",
+            "OK to store the signing key in dev?",
+            "Send the customer the access keys again?",
+        ] {
+            assert_eq!(asked(title), vec!["secrets"], "{title}");
+        }
+        assert_eq!(asked("Delete the old credentials?"), vec!["delete", "secrets"]);
+        for title in ["Add a password field to the sign-in page?", "Set the token limit to 4,000?", "Which page should explain secrets?", "Add a key for dark mode?", "Show the tokens used per answer?"] {
+            assert_eq!(asked(title), Vec::<&str>::new(), "{title}");
+        }
+        for run in ["cat .env", "cp apps/shop/.env.local /tmp/", "gh secret set SHOP_KEY", "vercel env pull", "aws secretsmanager get-secret-value --secret-id shop", "cat ~/.ssh/id_ed25519"] {
+            assert_eq!(command(run), vec!["secrets"], "{run}");
+        }
+        for run in ["cat .env.example", "env | sort", "vercel env ls", "gh secret list", "ls environments"] {
+            assert_eq!(command(run), Vec::<&str>::new(), "{run}");
         }
     }
 

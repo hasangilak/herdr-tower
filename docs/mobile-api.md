@@ -1248,7 +1248,8 @@ On a `merge` card, offer a text field under its PRs ("Ask for a change to this P
   the command (`full`, code, not markdown) on request only.
 - `does`: what an answer may do that can't be taken back, for a word in red
   on the card ("deletes") and to keep it out of a notification: `merge`,
-  `deploy` (a merge into production too), `delete`, `spend`, `secrets`, in that order. It has only what
+  `deploy` (a merge into production too), `delete`, `spend`, `secrets` (it
+  makes, shows, moves or ends a password, a token or a key), in that order. It has only what
   is certain (the verb that asks, the command, the category it was raised
   under), so `[]` is no promise: answer from a notification only when `does`
   is empty and `scores.risk` is `low` too. Not from `why`: a rule is careful, and
