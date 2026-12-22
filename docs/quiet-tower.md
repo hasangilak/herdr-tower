@@ -333,7 +333,15 @@ question set behind it (a raise) has that block now too.
   "folded": true`): `--why merge` naming a PR number a merge decision of
   that space lists (or, naming none, about one of its sessions); `--why
   waiting|blocked|question` about a session with an open question
-  decision; `--why failed` about a session with an open failed decision.
+  decision; `--why failed` about a session with an open failed decision;
+  and a line of the same session that goes on after the one it raised, whose
+  card then shows all of it. A line that only sounds alike ("… in staging?",
+  "… in production?") is a decision of its own.
+- What the user answered in the last half hour isn't asked again: the raise
+  gets that answer back (`settled`), and no card. Only for the same thing:
+  the same line to its end, the same `--detail` (or none on both), the same
+  options or none given (`decisions::Raise::repeats`), or, for `--why merge`,
+  the same PR. Anything else the user hasn't read, so it is a card.
 - **A failed task.** The tower did not retry by itself before: a failed
   task was told to the brain, which asked the user or ran `tower agenda
   requeue`. Now, at `decisions` and `results`, a task that fails (its

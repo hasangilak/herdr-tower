@@ -1141,6 +1141,18 @@ impl Raise {
             && self.options.iter().map(|o| o.label.trim()).eq(d.options.iter().map(|o| o.label.trim()))
     }
 
+    /// Everything `d` was answered on, once more: the same line to its end (or
+    /// the line it began with, `key`, before more was said after it), the same
+    /// detail (or none on both), and no other options. Then its answer is this
+    /// one's too. "Delete the old backups?" with "In staging.", answered yes,
+    /// and with "In production." are two questions.
+    fn repeats(&self, d: &Decision, key: &str) -> bool {
+        let (mine, title) = (whole_words(&self.text), whole_words(&d.title));
+        (mine == title || (words_key(&d.key) == key && title.starts_with(&mine)))
+            && (detail_cut(&self.detail, false), full_cut(&self.detail, false)) == (d.detail.clone(), d.full.clone())
+            && (self.options.is_empty() || self.options.iter().map(|o| o.label.trim()).eq(d.options.iter().map(|o| o.label.trim())))
+    }
+
     /// Raised about a session that has ended, with nothing but its line: it
     /// changes nothing on a card that has the line already.
     fn only_its_line(&self) -> bool {
@@ -1192,6 +1204,20 @@ pub fn options_from(v: &Value) -> Result<Vec<Opt>> {
         out.push(Opt { label, why, pick: i == 0, answers: Value::Null, text });
     }
     Ok(out)
+}
+
+/// A line's words to its end (`normalise` cuts them for a key).
+fn whole_words(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
+}
+
+/// One of two lines is the other with more said after it ("…, or all of dev?"
+/// and "…, or all of dev? Dev also carries #14."): the longer one asks both.
+/// Most words alike isn't enough: "Delete the old backups in staging?" and
+/// "… in production?" are.
+fn goes_on(a: &str, b: &str) -> bool {
+    let (a, b) = (whole_words(a), whole_words(b));
+    !a.is_empty() && !b.is_empty() && (a.starts_with(&b) || b.starts_with(&a))
 }
 
 /// Two lines that ask the same thing in other words: most of their words
@@ -1595,7 +1621,11 @@ impl Book {
                 // Those still on it when it closed: a question's have left it by then, so a prompt asked
                 // again is a new card, notified (what a turn ended on: `unanswered_again`).
                 let same_who = c.sessions.iter().any(|w| d.sessions.iter().any(|x| x.address == w.address));
+                // A raise with another detail or other options isn't that one again: "you answered Yes" was about something else.
+                let labels = |d: &Decision| d.options.iter().map(|o| o.label.trim().to_string()).collect::<Vec<_>>();
+                let same = !matches!(d.kind, Kind::Raised | Kind::Choice) || (whole_words(&c.title) == whole_words(&d.title) && (&c.detail, &c.full) == (&d.detail, &d.full) && labels(c) == labels(&d));
                 (c.key == d.key || same_who && words_key(&c.key) == words_key(&d.key))
+                    && same
                     && !self.open.iter().any(|o| o.id == c.id)
                     && match c.state {
                         State::Stopped => ago < AGAIN_MS && (c.kind == Kind::Merge || same_who),
@@ -2176,14 +2206,14 @@ impl Book {
                 .open
                 .iter()
                 .position(|d| (d.kind.asks() || d.kind == Kind::Blocked) && about(d))
-                .or_else(|| self.open.iter().position(|d| matches!(d.kind, Kind::Raised | Kind::Choice) && about(d) && d.why.eq_ignore_ascii_case(&why) && like_words(&d.title, &r.text))),
+                .or_else(|| self.open.iter().position(|d| matches!(d.kind, Kind::Raised | Kind::Choice) && about(d) && d.why.eq_ignore_ascii_case(&why) && goes_on(&d.title, &r.text))),
             "failed" => self.open.iter().position(|d| d.kind == Kind::Failed && about(d)),
-            // The same session raising what it raised, in other words: that card, its words brought up to date;
+            // The same session raising what it raised, with more said after it: that card, its words brought up to date;
             // or what its own dialog asks already (19 Nov 12:46: the release scope twice; `same_ask`).
             _ => self
                 .open
                 .iter()
-                .position(|d| matches!(d.kind, Kind::Raised | Kind::Choice) && about(d) && d.why.eq_ignore_ascii_case(&why) && like_words(&d.title, &r.text))
+                .position(|d| matches!(d.kind, Kind::Raised | Kind::Choice) && about(d) && d.why.eq_ignore_ascii_case(&why) && goes_on(&d.title, &r.text))
                 .or_else(|| self.open.iter().position(|d| d.kind.asks() && about(d) && same_ask(&d.title, &d.options, &r.text, &r.options))),
         }
     }
@@ -2315,7 +2345,13 @@ impl Book {
                 self.open.iter().position(|d| words(d) && on(d)).or_else(|| self.open.iter().position(|d| words(d) && (r.only_its_line() || r.who.is_none() && d.sessions.is_empty() || r.same_as(d))))
             }
         };
-        if let Some(i) = by_key.or_else(|| self.same_thing(&r)) {
+        // Not onto a card that asks something else, when just this has its answer already: its detail would take
+        // the place of the one the user is to read there.
+        let answered = |i: &usize| {
+            let d = &self.open[*i];
+            matches!(d.kind, Kind::Raised | Kind::Choice) && account.is_none() && !r.why.trim().eq_ignore_ascii_case("merge") && !r.repeats(d, &key) && self.answered_lately(&r, &key, now).is_some()
+        };
+        if let Some(i) = by_key.or_else(|| self.same_thing(&r)).filter(|i| !answered(i)) {
             let d = &mut self.open[i];
             d.count += 1;
             d.last_ms = now;
@@ -2343,6 +2379,9 @@ impl Book {
             }
             // Raised again with more to read: the card shows it (a question's or a merge's own stays,
             // but a merge card with nothing to read takes what its session says of it).
+            if matches!(d.kind, Kind::Raised | Kind::Choice) && goes_on(&d.title, &r.text) && whole_words(&r.text).len() > whole_words(&d.title).len() {
+                d.title = r.text.trim().to_string();
+            }
             let reads = matches!(d.kind, Kind::Raised | Kind::Choice) || (d.kind == Kind::Merge && d.detail.trim().is_empty());
             if reads && !r.detail.trim().is_empty() {
                 d.set_detail(&r.detail, false);
@@ -2393,8 +2432,10 @@ impl Book {
     }
 
     /// A closed card the user answered within `ANSWERED_LATELY_MS` that a
-    /// raise asks again: its key; the same session's raise of the same kind
-    /// in like words; or, for a merge, the same PR.
+    /// raise asks again: all it was answered on once more (`Raise::repeats`),
+    /// an account-wide cause, or, for a merge, the same PR. A line that only
+    /// sounds alike, or the same line with another detail, is a card: the
+    /// user hasn't seen it.
     fn answered_lately(&self, r: &Raise, key: &str, now: u64) -> Option<String> {
         let same_space = |d: &Decision| space_part(d.space.as_deref()) == space_part(r.space.as_deref());
         let about = |d: &Decision| r.who.as_ref().is_some_and(|w| d.sessions.iter().any(|s| s.address == w.address));
@@ -2404,14 +2445,14 @@ impl Book {
             c.state == State::Answered
                 && c.closed_ms.is_some_and(|t| now.saturating_sub(t) < ANSWERED_LATELY_MS)
                 && same_space(c)
-                && ((words_key(&c.key) == key && (account_cause(&r.text, &r.detail).is_some() || r.only_its_line() || about(c) || r.same_as(c)))
+                && ((words_key(&c.key) == key && account_cause(&r.text, &r.detail).is_some())
+                    || (r.repeats(c, key) && (about(c) || r.who.is_none() || r.same_as(c)))
                     || (why == "merge"
                         && match &subject {
                             Subject::Keys(keys) => c.prs.iter().any(|p| keys.iter().any(|k| k.eq_ignore_ascii_case(&p.key))) || keys.iter().any(|k| merge_subject(&c.title, &c.detail) == Subject::Keys(vec![k.clone()])),
                             Subject::Number(n) => (c.kind == Kind::Merge && c.prs.iter().any(|p| p.number == *n)) || (c.why.eq_ignore_ascii_case("merge") && about(c) && merge_subject(&c.title, &c.detail) == Subject::Number(*n)),
                             Subject::None => false,
-                        })
-                    || (about(c) && c.why.trim().eq_ignore_ascii_case(&why) && why != "merge" && like_words(&c.title, &r.text)))
+                        }))
         }).map(|c| c.id.clone())
     }
 
@@ -4988,6 +5029,79 @@ mod tests {
         b.answered(&m, "merged", 41 * MIN);
         let r2 = b.raise(merge_raise(SPACE, "t1mv", "MediaRoom PR #1580 into dev waits for your merge.", ""), 42 * MIN);
         assert_eq!((r2.id, r2.fresh), (m, false));
+    }
+
+    /// A yes is for what the user read. The same session raised a line again
+    /// about something else within half an hour of it, and got the yes with no
+    /// card: with another detail, and also with "production" for "staging" in
+    /// the line itself, which is more than half its words alike.
+    #[test]
+    fn an_answer_is_not_passed_on_to_something_else_that_sounds_alike() {
+        let ask = |text: &str, detail: &str, options: &[&str]| Raise {
+            space: Some("Shop".into()),
+            who: who("t1"),
+            why: "data".into(),
+            text: text.into(),
+            detail: detail.into(),
+            options: options.iter().map(|l| Opt { label: l.to_string(), ..Default::default() }).collect(),
+        };
+        let yes: &[&str] = &["Yes", "No"];
+        for (first, then) in [
+            // Another detail; one where there was none; none where there was one.
+            (ask("Delete the old backups?", "In staging.", yes), ask("Delete the old backups?", "In production.", yes)),
+            (ask("Delete the old backups?", "", yes), ask("Delete the old backups?", "In production.", yes)),
+            (ask("Delete the old backups?", "In staging.", yes), ask("Delete the old backups?", "", yes)),
+            // Another word in the line, at its end and at its start.
+            (ask("Delete the old backups in staging?", "", yes), ask("Delete the old backups in production?", "", yes)),
+            (ask("Staging: delete the old backups?", "They fill the disk.", yes), ask("Production: delete the old backups?", "They fill the disk.", yes)),
+            (ask("Delete backup 12?", "", yes), ask("Delete backup 14?", "", yes)),
+            // More after the line, and other answers to choose from.
+            (ask("Delete the old backups?", "", yes), ask("Delete the old backups? The paid orders are in them.", "", yes)),
+            (ask("Which backups go?", "", &["The old ones", "None"]), ask("Which backups go?", "", &["All of them", "None"])),
+            // A line longer than its key, the difference after it.
+            (ask(&format!("{}Delete them in staging?", "The disk is full of old backups. ".repeat(12)), "", yes), ask(&format!("{}Delete them in production?", "The disk is full of old backups. ".repeat(12)), "", yes)),
+        ] {
+            let mut b = Book::default();
+            let one = b.raise(first.clone(), MIN);
+            b.answered(&one.id, "Yes", 2 * MIN);
+            let two = b.raise(then.clone(), 3 * MIN);
+            assert!(two.fresh && b.open.len() == 1, "{} {} / {} {}", first.text, first.detail, then.text, then.detail);
+            assert!(two.id != one.id && b.find(&two.id).unwrap().again.is_none(), "not \"asked again, you answered Yes\": {} {}", then.text, then.detail);
+            // The first one again, word for word, or with its answers left out: the yes it has.
+            let again = b.raise(first.clone(), 4 * MIN);
+            assert_eq!((again.id.clone(), again.fresh), (one.id.clone(), false), "{}", first.text);
+            assert_eq!((b.find(&two.id).unwrap().title.as_str(), b.find(&two.id).unwrap().detail.as_str()), (then.text.as_str(), then.detail.as_str()), "the open one still says what it asks");
+            // (Where only the answers to choose from differ, it could be either: the open one, which the user is asked.)
+            let either = first.text == then.text && first.detail == then.detail;
+            assert_eq!(b.raise(Raise { options: vec![], ..first.clone() }, 5 * MIN).id, if either { two.id } else { one.id }, "{}", first.text);
+        }
+    }
+
+    /// While the first is still open, a line that only sounds alike is a card
+    /// of its own: on the first one's the user would never read it. One that
+    /// says more after the same line stays on its card, which then says it.
+    #[test]
+    fn a_line_that_only_sounds_alike_does_not_join_the_open_card() {
+        for why in ["data", "deploy", "waiting", "question"] {
+            let ask = |text: &str| Raise { space: Some("Shop".into()), who: who("t1"), why: why.into(), text: text.into(), detail: String::new(), options: vec![] };
+            let mut b = Book::default();
+            let staging = b.raise(ask("Delete the old backups in staging?"), MIN);
+            let production = b.raise(ask("Delete the old backups in production?"), 2 * MIN);
+            assert!(production.fresh && b.open.len() == 2, "{why}");
+            let more = b.raise(ask("Delete the old backups in staging? They hold 40 GB."), 3 * MIN);
+            assert_eq!((more.id.as_str(), more.fresh, b.open.len()), (staging.id.as_str(), false, 2), "{why}");
+            assert_eq!(b.find(&staging.id).unwrap().title, "Delete the old backups in staging? They hold 40 GB.", "{why}: the user reads all of it");
+            // Its short line once more takes nothing off the card.
+            b.raise(ask("Delete the old backups in staging?"), 4 * MIN);
+            assert_eq!(b.find(&staging.id).unwrap().title, "Delete the old backups in staging? They hold 40 GB.");
+            // Answered: the yes is for both lines the card showed, and for no other.
+            b.answered(&staging.id, "Yes", 5 * MIN);
+            for said in ["Delete the old backups in staging?", "Delete the old backups in staging? They hold 40 GB."] {
+                assert_eq!(b.raise(ask(said), 6 * MIN).id, staging.id, "{why}: {said}");
+            }
+            assert_eq!(b.raise(ask("Delete the old backups in production?"), 6 * MIN).id, production.id);
+            assert_eq!(b.open.len(), 1, "{why}");
+        }
     }
 
     /// #884 (16 Nov) and #980 (19 Nov): a merge card stopped and came back
