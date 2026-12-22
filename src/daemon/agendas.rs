@@ -84,6 +84,17 @@ pub fn answered_on_card(session: &str, words: &str, at_ms: u64) {
     });
 }
 
+/// The tower that gave `session` its work saw to what it asked at the end of
+/// its turn, and nothing of it is left open: its task waits for nobody any more.
+pub fn seen_to(session: &str) {
+    let Some(agendas) = RUNNING.get() else { return };
+    let said = super::sessions::registry().get(session).map(|s| s.said).unwrap_or_default();
+    let mut l = agendas.lock();
+    if l.seen_to(session, &said, now_ms()) {
+        agendas.save(&l);
+    }
+}
+
 /// What the user has `session` on: the instruction of its unfinished task,
 /// unless that is a message from another session (`Task::is_message`).
 pub fn users_task_of(session: &str) -> Option<String> {

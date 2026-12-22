@@ -490,7 +490,11 @@ impl Missions {
     /// one says changes.
     fn brief(&self, view: &mut Value, ledger: &crate::agenda::Ledger, decisions: &[Value], now: u64) {
         use crate::briefs;
-        let tasks: Vec<&crate::agenda::Task> = ledger.agendas.iter().flat_map(|a| a.tasks.iter()).collect();
+        // What a session asked the tower it works for, and that tower has still to answer: no wait of the user's.
+        let with_tower: Vec<String> = self.shared.with(|s| s.questions.iter().filter(|q| q["asks_tower"].is_string() && q["decision"].is_null()).filter_map(|q| q["session"].as_str().map(String::from)).collect());
+        let tasks = ledger.agendas.iter().flat_map(|a| a.tasks.iter());
+        let asked: Vec<crate::agenda::Task> = tasks.clone().filter(|t| with_tower.contains(&t.session)).filter_map(crate::agenda::Task::not_the_users).collect();
+        let tasks: Vec<&crate::agenda::Task> = tasks.map(|t| asked.iter().find(|a| a.id == t.id).unwrap_or(t)).collect();
         let prs = crate::prs::daemon().map(|p| p.list()).unwrap_or_default();
         let releases = self.shared.with(|s| s.releases.clone());
         let progress: HashMap<String, (String, Vec<String>)> = progress_lines(&self.shared);
@@ -775,6 +779,40 @@ mod tests {
         assert_eq!(said.get(OPEN_PR).map(String::as_str), Some("stays open: o/app#5 is still open"));
         assert_eq!(said.get(BUSY).map(String::as_str), Some("stays open: t4 is working"));
         assert!(!said.contains_key(NOT_A_FINDING) && !said.contains_key(FIXED), "{said:?}");
+    }
+
+    /// A session waits for the tower that gave it its work: no brief says that the user is waited
+    /// for, until the tower passes it on. Once it saw to it, nobody is waited for.
+    #[test]
+    fn what_a_tower_is_asked_is_no_wait_of_the_users_in_a_brief() {
+        use serde_json::json;
+        let mut l = Ledger::default();
+        let reg = Reg { queue_id: 1, session: "t1".into(), name: "harbour".into(), text: "Sort the boat list.".into(), tag: Tag::default(), session_space: Some("Shop".into()) };
+        let t = l.register(&reg, &Default::default(), 1_000).unwrap().task;
+        l.apply(&t, TaskEv::Blocked { question: "A4 or A5?".into() }, 2_000).unwrap();
+        let (m, shared, ..) = missions("brief-tower", &l);
+        let brief = |l: &Ledger, decision: Value, asked: bool| {
+            // (As the state has it: a question nobody's tower is asked has no such field.)
+            let of = crate::questions::QuestionSet { asks_tower: if asked { "tower-shop".into() } else { String::new() }, ..crate::questions::text_set("t1", "harbour", "A4 or A5?", "") };
+            let mut q = serde_json::to_value(of).unwrap();
+            q["decision"] = decision;
+            shared.update(|s| s.questions = vec![q]);
+            let mut view = json!({ "spaces": [{ "name": "Shop", "sessions": [{ "address": "t1", "name": "harbour", "status": "idle" }] }] });
+            m.brief(&mut view, l, &[], 3_000);
+            // (What they say now, not what they said before.)
+            let space = &mut view["spaces"][0];
+            space["brief"]["history"].take();
+            space["sessions"][0]["brief"]["history"].take();
+            view.to_string()
+        };
+        let waits = |s: &str| s.contains("waiting for you") || s.contains("A4 or A5?");
+        assert!(!waits(&brief(&l, Value::Null, true)), "{}", brief(&l, Value::Null, true));
+        assert!(waits(&brief(&l, json!("escalate"), true)), "passed on: the user's");
+        assert!(waits(&brief(&l, Value::Null, false)), "as before, when no tower is asked");
+        // The tower saw to it.
+        assert!(!l.seen_to("t2", "", 2_500) && l.seen_to("t1", "The boat list is sorted.", 2_500) && !l.seen_to("t1", "", 2_600));
+        assert_eq!(l.task(&t).map(|t| (t.state, t.said.clone())), Some((crate::agenda::TaskState::DoneClaimed, "The boat list is sorted.".to_string())));
+        assert!(!waits(&brief(&l, Value::Null, false)));
     }
 
     #[test]

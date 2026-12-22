@@ -245,6 +245,18 @@ pub fn note(space: Option<&str>, text: &str, record: bool) -> Result<()> {
     }
 }
 
+/// Hands `text` to the brain called `name` (`tower`, `tower-<space>`) and to
+/// no other: what is asked of one tower is no other's to answer.
+pub fn note_named(name: &str, text: &str) -> Result<()> {
+    let known = get().and_then(|b| lock(&b.inner).known.get(name).map(|k| Target { name: k.name.clone(), terminal: k.address.clone(), space: k.space.clone() }));
+    let to = match known {
+        Some(to) => to,
+        None if name == brain::name() => Target::main(),
+        None => anyhow::bail!("no tower called {name}"),
+    };
+    brain::note_to(&to, text, false)
+}
+
 /// The words the main brain gets when a space's own can't take what was
 /// asked there: the space is named in front (as the panel did it before
 /// spaces had towers).

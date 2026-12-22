@@ -510,6 +510,12 @@ impl Daemon {
         }
         let given = typed::given_task(t);
         let whose = typed::whose(&ev.terminal, &ev.text, given.as_deref(), ev.at_ms);
+        // What it asks at the end of this turn is whose word it works on.
+        match whose.order(brains::name_at) {
+            typed::Order::User => sessions::registry().given(&ev.terminal, None, crate::hc::turn(t)),
+            typed::Order::Tower(tower) => sessions::registry().given(&ev.terminal, Some(&tower), crate::hc::turn(t)),
+            typed::Order::Same => {}
+        }
         if whose != typed::Whose::User {
             eprintln!("[terminal] {}: a prompt from {whose:?}, not the user's", ev.terminal);
             self.asks.typed_by_tower(&ev.terminal, crate::hc::turn(t));
@@ -534,6 +540,17 @@ impl Daemon {
                 eprintln!("[questions] {id} ({session}): the user's answer, passed on by the tower: settled");
             }
         });
+    }
+
+    /// The brain `brain` handed `session` an instruction (`text`): it may
+    /// answer what the session asked at the end of a turn of that tower's
+    /// (`Asks::told_by_tower`, in a thread: it asks the model).
+    fn answered_by_tower(&self, brain: &str, session: &str, text: &str) {
+        if !self.asks.list().iter().any(|s| s.session == session && s.asks_tower == brain) {
+            return;
+        }
+        let (asks, brain, session, text) = (self.asks.clone(), brain.to_string(), session.to_string(), text.to_string());
+        thread::spawn(move || asks.told_by_tower(&brain, &session, &text));
     }
 
     /// A session's turn ended with `said`. When what started that turn was
@@ -1597,10 +1614,11 @@ impl Daemon {
                         self.sendq.add_from(session, &text, after, from)
                     }
                     crate::peers::Route::Instruction { text } => {
-                        let added = self.sendq.add(session, text, after);
+                        let added = self.sendq.add_by(session, text, after, caller.as_ref().and_then(brain::brain_of));
                         // A brain passing something on after the user spoke to it: maybe their answer to the session's question.
                         if let (Ok((_, address, _)), Some(brain)) = (&added, caller.as_ref().and_then(brain::brain_of)) {
                             self.relayed(brain, address, text);
+                            self.answered_by_tower(brain, address, text);
                         }
                         added
                     }

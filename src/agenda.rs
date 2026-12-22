@@ -334,6 +334,12 @@ fn is_zero_ms(n: &u64) -> bool {
 }
 
 impl Task {
+    /// It as the user sees it while its session waits for the tower's answer,
+    /// not for theirs (None: it waits for nobody).
+    pub fn not_the_users(&self) -> Option<Task> {
+        (self.state == TaskState::Blocked).then(|| Task { state: TaskState::Running, question: String::new(), ..self.clone() })
+    }
+
     /// Moves it by `ev` (the table, plus its details). Ok(false): only details changed.
     pub fn apply(&mut self, ev: TaskEv, now: u64) -> Result<bool, Refused> {
         let to = self.state.next(&ev)?;
@@ -1180,6 +1186,14 @@ impl Ledger {
     /// the user typed (`typed_there`).
     fn handed(&self) -> impl Iterator<Item = (&Agenda, &Task)> {
         self.agendas.iter().flat_map(|a| a.tasks.iter().map(move |t| (a, t))).filter(|(a, t)| !typed_there(&a.origin, t))
+    }
+
+    /// The tower that handed `session` its work saw to what it asked at the
+    /// end of its turn (`said`), and nothing is left open for the user: its
+    /// task waits for nobody, and is its tower's to check as any other.
+    pub fn seen_to(&mut self, session: &str, said: &str, now: u64) -> bool {
+        let Some(id) = self.unfinished_handed(session).filter(|t| t.state == TaskState::Blocked).map(|t| t.id.clone()) else { return false };
+        self.apply(&id, TaskEv::Claimed { said: said.to_string() }, now).is_ok()
     }
 
     /// The user typed `words` into `session`'s own terminal (its prompt hook
