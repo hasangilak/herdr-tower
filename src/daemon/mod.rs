@@ -146,6 +146,8 @@ pub fn run() -> Result<()> {
     // The PRs sessions open: every change goes to the phones (`pr` event),
     // and those that wait for a merge are one decision per repo and space.
     let prs = crate::prs::Prs::open_daemon();
+    // Before anyone hears of them: a review's word kept by an older tower lacks what this one reads of it.
+    reviews::bring(&prs, &crate::reviews::path());
     {
         let (hub, decisions, all, waits) = (hub.clone(), decisions.clone(), prs.clone(), asks.clone());
         prs.on_change(Box::new(move |op, pr| {

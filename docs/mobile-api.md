@@ -798,7 +798,8 @@ space's sessions that names it ("#786" or its link). A PR:
     "rounds": 2,                     // reports that found critical issues
     "critical": 2,                   // critical issues in the last report
     "reviewer": "t61", "reviewer_name": "b2c-tickets-review-eyz-mediaroom-serverless-1250",
-    "line": "Review: 2 critical, round 2"   // what the chip says
+    "line": "Review: 2 critical, round 2",  // what the chip says
+    "base": "dev"                    // the branch it is reviewed for; absent when not known
   },
   "score": {                         // whether it needs a human code review ("Review scores" below); absent on a PR found before scores
     "needs_review": true,
