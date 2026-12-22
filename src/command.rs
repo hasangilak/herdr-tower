@@ -72,6 +72,9 @@ pub struct Own {
 
 /// How long after a call's end its result is written, at most (ms).
 const CALL_SLACK_MS: u64 = 2_000;
+/// How often a loop is walked until nothing new comes of it, and the most steps looked at in all.
+const ROUNDS: usize = 8;
+const LOOKS: usize = 20_000;
 /// The most a recursive removal is looked through for what it would take with it.
 const SCAN_MAX: usize = 50_000;
 
@@ -91,8 +94,8 @@ pub struct Reading {
 pub fn read(command: &str, place: &Place) -> Reading {
     let home = place.home.trim_end_matches('/').to_string();
     let repo = repo_of(&place.dir, &home);
-    let mut w = Walk { home, repo, start: place.dir.clone(), functions: vec![], made: HashMap::new(), code: vec![], depth: 0, own: place.own.clone(), removes: vec![], makes_git: false, brings: false };
-    let mut at = Here { dirs: vec![place.dir.trim_end_matches('/').to_string()], vars: HashMap::new(), contained: false, cd_may_fail: false, moved: false };
+    let mut w = Walk { home, repo, start: place.dir.clone(), functions: vec![], made: HashMap::new(), code: vec![], depth: 0, own: place.own.clone(), removes: vec![], makes_git: false, brings: false, looks: 0, given: vec![] };
+    let mut at = Here { dirs: vec![place.dir.trim_end_matches('/').to_string()], vars: HashMap::new(), contained: false, cd_may_fail: false, moved: false, scope: vec![], until: vec![] };
     let mut doubt = if command.chars().count() > COMMAND_CHARS { Some("it is too long to read whole".into()) } else { w.script(command, &mut at).err() };
     // (A git work tree it makes, or what it moves or links there, may be in
     // what it deletes, wherever that is in it: not on the disk yet to look at.)
@@ -110,9 +113,10 @@ pub fn read(command: &str, place: &Place) -> Reading {
 /// session made (`crate::calls::own`); nothing is judged here.
 pub fn creates(command: &str, place: &Place) -> Vec<String> {
     let home = place.home.trim_end_matches('/').to_string();
-    let mut w = Walk { home, repo: None, start: place.dir.clone(), functions: vec![], made: HashMap::new(), code: vec![], depth: 0, own: Own::default(), removes: vec![], makes_git: false, brings: false };
-    let mut at = Here { dirs: vec![place.dir.trim_end_matches('/').to_string()], vars: HashMap::new(), contained: false, cd_may_fail: false, moved: false };
-    let Some(script) = shell::parse(command) else { return vec![] };
+    let mut w = Walk { home, repo: None, start: place.dir.clone(), functions: vec![], made: HashMap::new(), code: vec![], depth: 0, own: Own::default(), removes: vec![], makes_git: false, brings: false, looks: 0, given: vec![] };
+    let mut at = Here { dirs: vec![place.dir.trim_end_matches('/').to_string()], vars: HashMap::new(), contained: false, cd_may_fail: false, moved: false, scope: vec![], until: vec![] };
+    let Some(script) = shell::parse_first(command) else { return vec![] };
+    w.given = gives_another(command);
     let (mut out, mut outer) = (vec![], vec![]);
     for step in &script.steps {
         match step {
@@ -122,10 +126,11 @@ pub fn creates(command: &str, place: &Place) -> Vec<String> {
                     at = was;
                 }
             }
-            Step::For(name, words) => {
+            Step::For(name, words, scope) => {
+                w.comes_to(scope, &mut at);
                 let values: Vec<Value> = words.iter().flat_map(|x| w.values(x, &at)).collect();
                 let known = !values.is_empty() && values.len() <= 64 && values.iter().all(|v| v.known && !v.text.contains(['*', '?', '[', '{']));
-                set(&mut at, name, known.then(|| values.into_iter().map(|v| v.text).collect()), true);
+                w.gives(name, known.then(|| values.into_iter().map(|v| v.text).collect()), true, &mut at);
             }
             Step::Run(s) => w.creations(s, &mut at, &mut out),
         }
@@ -146,11 +151,12 @@ pub fn without_own_removals(command: &str, place: &Place) -> Option<(String, Vec
     if command.chars().count() > COMMAND_CHARS {
         return None;
     }
-    let script = shell::parse(command)?;
+    let script = shell::parse_first(command)?;
     let home = place.home.trim_end_matches('/').to_string();
-    let w = Walk { home, repo: None, start: place.dir.clone(), functions: script.functions.clone(), made: HashMap::new(), code: vec![], depth: 0, own: place.own.clone(), removes: vec![], makes_git: false, brings: false };
+    let mut w = Walk { home, repo: None, start: place.dir.clone(), functions: script.functions.clone(), made: HashMap::new(), code: vec![], depth: 0, own: place.own.clone(), removes: vec![], makes_git: false, brings: false, looks: 0, given: vec![] };
+    w.given = gives_another(command);
     let names = Names::of(&script, &w);
-    let mut at = Here { dirs: vec![place.dir.trim_end_matches('/').to_string()], vars: HashMap::new(), contained: false, cd_may_fail: false, moved: false };
+    let mut at = Here { dirs: vec![place.dir.trim_end_matches('/').to_string()], vars: HashMap::new(), contained: false, cd_may_fail: false, moved: false, scope: vec![], until: vec![] };
     let (mut rest, mut gone, mut outer) = (vec![], vec![], vec![]);
     for step in &script.steps {
         match step {
@@ -160,11 +166,12 @@ pub fn without_own_removals(command: &str, place: &Place) -> Option<(String, Vec
                     at = was;
                 }
             }
-            Step::For(name, words) => {
+            Step::For(name, words, scope) => {
+                w.comes_to(scope, &mut at);
                 rest.push(words.iter().map(|x| written(x)).collect::<Vec<_>>().join(" "));
                 let values: Vec<Value> = words.iter().flat_map(|x| w.values(x, &at)).collect();
                 let known = !values.is_empty() && values.len() <= 64 && values.iter().all(|v| v.known && !v.text.contains(['*', '?', '[', '{']));
-                set(&mut at, name, known.then(|| values.into_iter().map(|v| v.text).collect()), true);
+                w.gives(name, known.then(|| values.into_iter().map(|v| v.text).collect()), true, &mut at);
             }
             Step::Run(s) => match w.removal(s, &mut at, &names) {
                 Some(own) => {
@@ -213,7 +220,7 @@ impl Names {
         let mut n = Names::default();
         for step in &script.steps {
             let s = match step {
-                Step::For(name, words) => {
+                Step::For(name, words, _) => {
                     n.given.push((name.clone(), words.clone()));
                     continue;
                 }
@@ -247,7 +254,7 @@ impl Names {
                 if words.iter().any(|x| expansions(x).any(|e| !n.ever.contains_key(&e) && n.given.iter().any(|(g, _)| *g == e))) {
                     continue;
                 }
-                let at = Here { dirs: vec![w.start.clone()], vars: n.ever.clone(), contained: false, cd_may_fail: false, moved: false };
+                let at = Here { dirs: vec![w.start.clone()], vars: n.ever.clone(), contained: false, cd_may_fail: false, moved: false, scope: vec![], until: vec![] };
                 let values: Vec<Value> = words.iter().flat_map(|x| w.values(x, &at)).collect();
                 let known = !adds && round < 8 && !values.is_empty() && values.iter().all(|v| v.known) && !words.iter().any(|x| x.contains("TMPDIR") || (n.moves && expansions(x).any(|e| in_folder(&e))));
                 let is = match n.ever.get(&name) {
@@ -431,8 +438,14 @@ pub fn may_remove(command: &str) -> bool {
 const FRESH_MARK: char = '\u{1}';
 const FRESH: &str = "/tmp/\u{1}mktemp";
 
+/// Where a name from outside may point once a command gives it another value
+/// (`[ -f x ] && HOME=/tmp/q`): some place on the disk, and never the session's own.
+const ELSEWHERE: &str = "/\u{2}elsewhere";
+/// In `Walk::given`: every name from outside.
+const ANY: &str = "*";
+
 /// Where the walk is: a subshell has its own.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct Here {
     /// The folder it is in: each one it may be, after a `cd` that may not
     /// have run; none: not known any more.
@@ -446,7 +459,23 @@ struct Here {
     /// folder may still be the one before.
     cd_may_fail: bool,
     moved: bool,
+    /// What the command it is at stands in (`Simple::scope`).
+    scope: Vec<usize>,
+    /// Names given a value there, or in what is around it: certain only until that ends.
+    until: Vec<Until>,
 }
+
+/// `name` was given a value in `scope`, and before that it was one of `was`.
+#[derive(Clone, PartialEq)]
+struct Until {
+    name: String,
+    scope: Vec<usize>,
+    was: Option<Vec<String>>,
+}
+
+/// What a name holds that this command hasn't given a value: nothing, or what the
+/// session's own shell has there. Not known, but no removal's target by itself.
+const UNSET: &str = "\u{2}";
 
 struct Walk {
     home: String,
@@ -466,6 +495,10 @@ struct Walk {
     /// It moves, links or unpacks things somewhere (`mv`, `ln`, `cp -R`,
     /// `tar`), or runs code of another language that may.
     brings: bool,
+    /// How many steps were looked at, a loop's once for each of its rounds.
+    looks: usize,
+    /// The names from outside that it may give another value (`gives_another`).
+    given: Vec<String>,
 }
 
 /// What a word may be. `known` false: `text` is only how it begins.
@@ -499,31 +532,96 @@ impl Walk {
         if self.depth > DEPTH {
             return doubt("it runs scripts too deep to follow");
         }
-        let Some(script) = shell::parse(text) else { return doubt("its shell lines can't be read for sure") };
+        let Some(script) = (if self.depth == 0 { shell::parse_first(text) } else { shell::parse(text) }) else { return doubt("its shell lines can't be read for sure") };
         self.depth += 1;
-        self.functions.extend(script.functions);
+        self.given.extend(gives_another(text));
+        self.functions.extend(script.functions.iter().cloned());
+        let all = (0, script.steps.len());
+        // (Its commands have numbers of their own.)
+        let (scope, until, vars) = (std::mem::take(&mut at.scope), std::mem::take(&mut at.until), at.vars.clone());
+        self.steps(&script, all, None, at)?;
+        // A function runs after any line below it.
+        if !self.functions.is_empty() {
+            self.rounds(&script, all, at)?;
+        }
+        self.comes_to(&[], at);
+        (at.scope, at.until) = (scope, until);
+        // What it gave a value (`. names.sh`, `eval`) has it as long as the line it is run by goes on.
+        let given: Vec<String> = at.vars.iter().filter(|(n, v)| vars.get(*n) != Some(*v)).map(|(n, _)| n.clone()).collect();
+        for name in given {
+            let was = self.before(&name, &Here { vars: vars.clone(), ..at.clone() });
+            self.only_in_there(&name, was, at);
+        }
+        self.depth -= 1;
+        Ok(())
+    }
+
+    /// What runs more than once: again and again, with what it left behind,
+    /// until nothing new comes of it.
+    fn rounds(&mut self, script: &shell::Script, part: (usize, usize), at: &mut Here) -> Judged {
+        for round in 0..ROUNDS {
+            let (was, made) = (at.clone(), self.made.clone());
+            self.steps(script, part, Some(part), at)?;
+            if *at == was && self.made == made {
+                return Ok(());
+            }
+            // Something new each time: not known.
+            if round >= 3 {
+                at.vars.iter_mut().filter(|(name, v)| was.vars.get(*name) != Some(*v)).for_each(|(_, v)| *v = None);
+                if at.dirs != was.dirs {
+                    at.dirs.clear();
+                }
+            }
+        }
+        doubt("what its loop does can't be followed")
+    }
+
+    /// The steps `part` of `script`, once, each loop in it for all its rounds (`within`: the one they are the inside of).
+    fn steps(&mut self, script: &shell::Script, part: (usize, usize), within: Option<(usize, usize)>, at: &mut Here) -> Judged {
         let mut outer: Vec<Here> = vec![];
-        for step in &script.steps {
-            match step {
+        let mut i = part.0;
+        while i < part.1 {
+            // The widest that begins here.
+            let inner = script.loops.iter().filter(|l| l.0 == i && l.1 > i && l.1 <= part.1 && Some(**l) != within).max_by_key(|l| l.1);
+            if let Some(&l) = inner {
+                self.rounds(script, l, at)?;
+                i = l.1;
+                continue;
+            }
+            self.looks += 1;
+            if self.looks > LOOKS {
+                return doubt("it is too long to follow");
+            }
+            match &script.steps[i] {
                 Step::Enter => outer.push(at.clone()),
                 Step::Leave => {
-                    if let Some(was) = outer.pop() {
+                    if let Some(mut was) = outer.pop() {
+                        // What it was in there counts for a function and a trap, which are read again.
+                        if !self.functions.is_empty() {
+                            let lent: Vec<_> = at.vars.iter().filter(|(name, v)| was.vars.get(*name) != Some(*v)).collect();
+                            lent.into_iter().for_each(|(name, v)| lend(&mut was, name, v.clone()));
+                            // (A folder that isn't known out here isn't known by what is in there.)
+                            if !was.dirs.is_empty() {
+                                self.moves(at.dirs.clone(), true, &mut was);
+                            }
+                        }
                         *at = was;
                     }
                 }
-                Step::For(name, words) => {
+                Step::For(name, words, scope) => {
+                    self.comes_to(scope, at);
                     let mut values = vec![];
                     for w in words {
                         values.extend(self.values(w, at));
                     }
                     // A glob stands for files it can't name.
                     let known = !values.is_empty() && values.len() <= 64 && values.iter().all(|v| v.known && !v.text.contains(['*', '?', '[', '{']));
-                    set(at, name, known.then(|| values.into_iter().map(|v| v.text).collect()), true);
+                    self.gives(name, known.then(|| values.into_iter().map(|v| v.text).collect()), true, at);
                 }
                 Step::Run(s) => self.simple(s, at)?,
             }
+            i += 1;
         }
-        self.depth -= 1;
         Ok(())
     }
 
@@ -543,7 +641,7 @@ impl Walk {
             out = out
                 .into_iter()
                 .flat_map(|v| match &is {
-                    Some(list) if v.known => list.iter().map(|x| Value { text: format!("{}{x}", v.text), known: true }).collect::<Vec<_>>(),
+                    Some(list) if v.known => list.iter().map(|x| if x == UNSET { Value { text: v.text.clone(), known: false } } else { Value { text: format!("{}{x}", v.text), known: true } }).collect::<Vec<_>>(),
                     _ => vec![Value { known: false, ..v }],
                 })
                 .collect();
@@ -559,6 +657,27 @@ impl Walk {
     fn expansion(&self, raw: &str, at: &Here) -> Option<Vec<String>> {
         // `${S:?}` and `${S}` are S.
         let name = raw.split_once(":?").map_or(raw, |(n, _)| n);
+        let mut is = self.said_here(raw, name, at)?;
+        if self.elsewhere(if name == "(pwd)" { "PWD" } else { name }, at) {
+            is.push(ELSEWHERE.into());
+        }
+        Some(is)
+    }
+
+    /// `name` has a value from outside, and this command may give it another: which of them it has isn't looked at.
+    fn elsewhere(&self, name: &str, at: &Here) -> bool {
+        self.given.iter().any(|g| g == name) || ((at.vars.contains_key(name) || self.given.iter().any(|g| g == ANY)) && outside(name))
+    }
+
+    /// `args` name what is set. One only known when it runs (`export "$N=x"`) may be any.
+    fn names_told(&mut self, args: &[String]) {
+        if args.iter().any(|a| a.split('=').next().unwrap_or(a).contains(OPEN)) {
+            self.given.push(ANY.into());
+        }
+    }
+
+    /// What `name` is as far as this command says.
+    fn said_here(&self, raw: &str, name: &str, at: &Here) -> Option<Vec<String>> {
         if let Some(v) = at.vars.get(name) {
             return v.clone();
         }
@@ -576,6 +695,17 @@ impl Walk {
         }
     }
 
+    /// What `word` may be for a removal: a name that may hold nothing, and
+    /// is all of the word, takes nothing away then.
+    fn targets(&self, word: &str, at: &Here) -> Vec<Value> {
+        let whole = word.strip_prefix(OPEN).filter(|w| w.find(CLOSE) == Some(w.len() - CLOSE.len_utf8())).map(|w| w.trim_end_matches(CLOSE));
+        let mut all = self.values(word, at);
+        if whole.is_some_and(|n| at.vars.get(n).is_some_and(|v| v.as_ref().is_some_and(|v| v.len() > 1 && v.iter().any(|x| x == UNSET)))) {
+            all.retain(|v| v.known);
+        }
+        all
+    }
+
     /// The one thing `word` is.
     fn value(&self, word: &str, at: &Here) -> Option<String> {
         match self.values(word, at).as_slice() {
@@ -591,11 +721,17 @@ impl Walk {
         if braces {
             return vec![];
         }
+        // (Whatever follows it: `$HOME/../../tmp/q` may be anywhere too.)
+        if path.starts_with(ELSEWHERE) {
+            return vec![ELSEWHERE.into()];
+        }
+        // (`~` is what HOME says.)
+        let homes = [Some(self.home.as_str()), self.elsewhere("HOME", at).then_some(ELSEWHERE)].into_iter().flatten();
         if path == "~" {
-            return vec![self.home.clone()];
+            return homes.map(String::from).collect();
         }
         match path.strip_prefix("~/") {
-            Some(rest) => absolute(&format!("{}/{rest}", self.home), None).into_iter().collect(),
+            Some(rest) => homes.filter_map(|h| if h == ELSEWHERE { Some(h.into()) } else { absolute(&format!("{h}/{rest}"), None) }).collect(),
             None if path.starts_with('~') => vec![],
             None if path.starts_with('/') => absolute(path, None).into_iter().collect(),
             None => at.dirs.iter().filter_map(|d| absolute(path, Some(d))).collect(),
@@ -656,7 +792,7 @@ impl Walk {
         if at.contained {
             return Ok(());
         }
-        let to = self.value(word, at).map(|p| self.places(&p, at)).unwrap_or_default();
+        let to: Vec<String> = self.values(word, at).iter().filter(|v| v.known).flat_map(|v| self.places(&v.text, at)).collect();
         match to.iter().any(|p| !p.starts_with("/dev/") && !temporary(p) && Path::new(p).is_file()) {
             true => doubt("it writes over a file that is there"),
             false => Ok(()),
@@ -729,6 +865,7 @@ impl Walk {
     }
 
     fn simple(&mut self, s: &Simple, at: &mut Here) -> Judged {
+        self.comes_to(&s.scope, at);
         at.cd_may_fail |= at.moved && !s.chained;
         for w in &s.writes {
             self.writes(w, at)?;
@@ -752,6 +889,9 @@ impl Walk {
                 self.keep(name, value, s.maybe, at);
             } else {
                 self.assigned(name, value, at)?;
+                // What it runs sees it: a function, a script, another shell.
+                let is = self.known(value, at).filter(|_| !name.ends_with('+'));
+                lend(at, name.trim_end_matches('+'), is);
             }
         }
         if words.is_empty() {
@@ -771,15 +911,52 @@ impl Walk {
         Ok(())
     }
 
+    /// What `name` is where this command doesn't say it: the walk's own (`expansion`), or `UNSET`.
+    fn before(&self, name: &str, at: &Here) -> Option<Vec<String>> {
+        if at.vars.contains_key(name) || matches!(name, "HOME" | "PWD" | "TMPDIR") { self.expansion(name, at) } else { Some(vec![UNSET.into()]) }
+    }
+
+    /// The next command stands in `scope`: what was given a value in anything
+    /// that ended before it is that, or what it was.
+    fn comes_to(&self, scope: &[usize], at: &mut Here) {
+        while let Some(k) = at.until.iter().rposition(|u| !scope.starts_with(&u.scope)) {
+            let u = at.until.remove(k);
+            set(at, &u.name, u.was, true);
+        }
+        at.scope = scope.to_vec();
+    }
+
+    /// `name`, which was one of `was`, has its value for sure only as long as what it stands in goes on.
+    fn only_in_there(&self, name: &str, was: Option<Vec<String>>, at: &mut Here) {
+        if !at.scope.is_empty() && is_name(name) && !at.until.iter().any(|u| u.name == name && u.scope == at.scope) {
+            at.until.push(Until { name: name.into(), scope: at.scope.clone(), was });
+        }
+    }
+
+    /// `name` is one of `values` where it is now, and after that one of them or what it was.
+    fn gives(&self, name: &str, values: Option<Vec<String>>, maybe: bool, at: &mut Here) {
+        self.only_in_there(name, self.before(name, at), at);
+        // (Given a value, it isn't unset any more.)
+        if let Some(Some(was)) = at.vars.get_mut(name) {
+            was.retain(|v| v != UNSET);
+        }
+        set(at, name, values, maybe);
+    }
+
     /// `name` is `value` from here on; `maybe`: or still what it was.
     fn keep(&self, name: &str, value: &str, maybe: bool, at: &mut Here) {
         let (name, adds) = match name.strip_suffix('+') {
             Some(n) => (n, true),
             None => (name, false),
         };
+        let is = self.known(value, at).filter(|_| !adds);
+        self.gives(name, is, maybe || !self.functions.is_empty(), at);
+    }
+
+    /// All that `value` may be. None: not known.
+    fn known(&self, value: &str, at: &Here) -> Option<Vec<String>> {
         let values = self.values(value, at);
-        let known = !adds && values.iter().all(|v| v.known);
-        set(at, name, known.then(|| values.into_iter().map(|v| v.text).collect()), maybe || !self.functions.is_empty());
+        values.iter().all(|v| v.known).then(|| values.into_iter().map(|v| v.text).collect())
     }
 
     /// It may be in `to` now; `maybe`: or still where it was.
@@ -831,11 +1008,12 @@ impl Walk {
             // ---- moving about, naming things ----
             "cd" | "pushd" => {
                 let to = match args.iter().zip(&strs).find(|(_, a)| !a.starts_with('-') || **a == "-") {
-                    None => vec![self.home.clone()],
+                    None => self.places("~", at),
                     Some((_, &"-")) => vec![],
                     Some((w, _)) => {
                         let v = self.values(w, at);
-                        if v.iter().all(|v| v.known) { v.iter().flat_map(|v| self.places(&v.text, at)).collect() } else { vec![] }
+                        let by_list = ["CDPATH", "cdpath"].iter().any(|n| self.elsewhere(n, at)) && v.iter().any(|v| !v.text.starts_with(['/', '~']));
+                        if v.iter().all(|v| v.known) { v.iter().flat_map(|v| self.places(&v.text, at)).chain(by_list.then(|| ELSEWHERE.into())).collect() } else { vec![] }
                     }
                 };
                 self.moves(to, s.maybe || s.chained || !self.functions.is_empty(), at);
@@ -850,6 +1028,7 @@ impl Walk {
                 if !args.iter().any(|a| assignment(a).is_some() || is_name(a)) {
                     return doubt("it prints every variable, keys too");
                 }
+                self.names_told(args);
                 for a in args {
                     if let Some((name, value)) = assignment(a) {
                         self.assigned(name, value, at)?;
@@ -861,6 +1040,7 @@ impl Walk {
                 Ok(())
             }
             "unset" | "read" | "getopts" | "mapfile" | "readarray" => {
+                self.names_told(args);
                 // Whatever they hold now isn't known here.
                 for a in &strs {
                     set(at, a.split(['?', '[']).next().unwrap_or(a), None, false);
@@ -890,7 +1070,11 @@ impl Walk {
             },
             "trap" => match (strs.first(), args.first()) {
                 (Some(&"-" | &"" | &"-p" | &"-l"), _) | (None, _) => Ok(()),
-                (Some(_), Some(w)) => self.script(&written(w), &mut at.clone()),
+                (Some(_), Some(w)) => {
+                    // It runs at the end, as a function would: after any line below it.
+                    self.functions.push("(trap)".into());
+                    self.script(&written(w), &mut at.clone())
+                }
                 _ => Ok(()),
             },
             // ---- files ----
@@ -1118,7 +1302,7 @@ impl Walk {
             if a.contains("TMPDIR") {
                 return doubt(DELETES);
             }
-            for v in self.values(a, at) {
+            for v in self.targets(a, at) {
                 // A name in the folder a `cd` that may have failed went to: maybe the project's.
                 let relative = !v.text.starts_with('/') && !v.text.starts_with('~');
                 let places = if v.known && !(relative && at.cd_may_fail) { self.places(&v.text, at) } else { vec![] };
@@ -1226,6 +1410,7 @@ impl Walk {
 
     /// What one simple command of a command that ran made (`creates`).
     fn creations(&mut self, s: &Simple, at: &mut Here, out: &mut Vec<String>) {
+        self.comes_to(&s.scope, at);
         at.cd_may_fail |= at.moved && !s.chained;
         // (A name in a folder a `cd` that may have failed went to: not known.)
         let places = |me: &Walk, w: &str, at: &Here| -> Vec<String> {
@@ -1252,7 +1437,7 @@ impl Walk {
         match prog.as_str() {
             "cd" | "pushd" => {
                 let to = match names.first() {
-                    None => vec![self.home.clone()],
+                    None => self.places("~", at),
                     Some(w) => places(self, w, at),
                 };
                 self.moves(to, s.maybe || s.chained, at);
@@ -1279,6 +1464,7 @@ impl Walk {
     /// and the names is kept.
     #[allow(clippy::option_option)]
     fn removal(&self, s: &Simple, at: &mut Here, names: &Names) -> Option<Option<Vec<String>>> {
+        self.comes_to(&s.scope, at);
         at.cd_may_fail |= at.moved && !s.chained;
         let n = s.words.iter().take_while(|w| assignment(w).is_some()).count();
         let (given, words) = s.words.split_at(n);
@@ -1291,7 +1477,7 @@ impl Walk {
         match prog.rsplit('/').next().unwrap_or("") {
             "cd" | "pushd" => {
                 let to = match args.iter().find(|a| !a.starts_with('-') || *a == "-") {
-                    None => vec![self.home.clone()],
+                    None => self.places("~", at),
                     Some(w) => self.value(w, at).filter(|v| v != "-").map(|v| self.places(&v, at)).unwrap_or_default(),
                 };
                 self.moves(to, s.maybe || s.chained, at);
@@ -1336,7 +1522,7 @@ impl Walk {
             }
             // In a loop or a function: whatever its names are given anywhere.
             let any_time = Here { vars: names.ever.clone(), ..at.clone() };
-            for v in self.values(a, if maybe { &any_time } else { at }) {
+            for v in self.targets(a, if maybe { &any_time } else { at }) {
                 let relative = !v.text.starts_with('/') && !v.text.starts_with('~');
                 if !v.known || (relative && (at.cd_may_fail || (maybe && names.moves_maybe))) {
                     return None;
@@ -1444,7 +1630,7 @@ impl Walk {
             } else {
                 if o.contains('c') {
                     let Some(code) = args.get(k + 1) else { return doubt("the code it runs isn't shown") };
-                    return self.script(&written(code), &mut at.clone());
+                    return self.elsewhere_run(&written(code), at);
                 }
                 only_checks |= o == "-n";
                 if o.contains('o') {
@@ -1457,10 +1643,19 @@ impl Walk {
             _ if only_checks => Ok(()),
             Some(_) if strs[k] != "-" && strs[k] != "-s" => self.own_script(&strs[k].to_string(), &args[k + 1..], Some("sh"), at),
             _ => match &s.body {
-                Some(code) => self.script(code, &mut at.clone()),
+                Some(code) => self.elsewhere_run(code, at),
                 None => doubt("the code it runs isn't shown"),
             },
         }
+    }
+
+    /// `text` runs in another shell: a name this command gave a value may
+    /// have none there (`D=x; sh -c 'rm -r $D/*'`), exported or not isn't
+    /// looked at. What the text gives a value itself has it.
+    fn elsewhere_run(&mut self, text: &str, at: &Here) -> Judged {
+        let mut there = at.clone();
+        there.vars.values_mut().flatten().for_each(|v| v.push(ELSEWHERE.into()));
+        self.script(text, &mut there)
     }
 
     /// A script of the session's own that the command runs: read too (a
@@ -1495,16 +1690,20 @@ impl Walk {
         }
         for (abs, text) in found {
             // (One the command writes itself may be a copy of another: shown too.)
-            let have: usize = self.code.iter().map(|(_, t)| t.chars().count()).sum();
-            if have + text.chars().count() > CODE_CHARS {
+            self.shows(abs, &text);
+            if self.code.iter().map(|(_, t)| t.chars().count()).sum::<usize>() > CODE_CHARS {
                 return doubt(format!("it runs {}, which is too long to read", shown(name)));
-            }
-            if !self.code.iter().any(|(n, _)| *n == abs) {
-                self.code.push((abs, text.clone()));
             }
             self.script_text(&word, &text, is, at)?;
         }
         Ok(())
+    }
+
+    /// `text` is for the reader: once, however often it runs, and again when it was written anew.
+    fn shows(&mut self, name: String, text: &str) {
+        if !self.code.iter().any(|(n, t)| *n == name && t == text) {
+            self.code.push((name, text.to_string()));
+        }
     }
 
     /// A script's own text: a shell one is read by rule; any other is for the reader of code.
@@ -1519,7 +1718,7 @@ impl Walk {
         match is {
             // (`source`: in this very shell.)
             Some("here") => self.script(text, at),
-            _ if shell => self.script(text, &mut at.clone()),
+            _ if shell => self.elsewhere_run(text, at),
             _ => self.unread(text),
         }
     }
@@ -1738,7 +1937,7 @@ impl Walk {
         if texts.is_empty() {
             return doubt(format!("the project's \"{}\" script isn't there to read", shown(sub)));
         }
-        self.code.extend(texts.into_iter().map(|t| (format!("the project's \"{sub}\" script (package.json)"), t)));
+        texts.iter().for_each(|t| self.shows(format!("the project's \"{sub}\" script (package.json)"), t));
         args[k + 1..].iter().try_for_each(|a| self.reads(a, at))
     }
 
@@ -1806,7 +2005,7 @@ impl Walk {
                 if words.is_empty() {
                     return if *sub == "run" && k < strs.len() { Ok(()) } else { doubt("what its container runs isn't plain") };
                 }
-                let mut inside = Here { dirs: vec![], vars: at.vars.clone(), contained: true, cd_may_fail: false, moved: false };
+                let mut inside = Here { dirs: vec![], vars: at.vars.clone(), contained: true, cd_may_fail: false, moved: false, scope: vec![], until: vec![] };
                 self.run(words, s, &mut inside)
             }
             _ => doubt(format!("it runs docker {}", shown(sub))),
@@ -1893,6 +2092,36 @@ impl Walk {
     }
 }
 
+/// The shell has `name` before a command sets it: from the session's
+/// environment, or by itself. Without the command's own value it is a real place.
+fn outside(name: &str) -> bool {
+    const NAMES: &[&str] = &[
+        "HOME", "PWD", "OLDPWD", "TMPDIR", "TMPPREFIX", "USER", "LOGNAME", "USERNAME", "HOST", "HOSTNAME", "SHELL", "PATH", "path", "CDPATH", "cdpath", "FPATH", "fpath", "MANPATH", "manpath", "INFOPATH", "EDITOR", "VISUAL",
+        "PAGER", "BROWSER", "LANG", "TERM", "TTY", "UID", "EUID", "GID", "EGID", "PPID", "SHLVL", "IFS", "HISTFILE", "MAIL", "MAILPATH", "mailpath", "RANDOM", "SECONDS", "LINENO", "REPLY", "reply", "MATCH", "match", "OPTARG", "OPTIND", "OPTERR",
+        "COLUMNS", "LINES", "ZSH", "ZDOTDIR", "BASH", "GOPATH", "GOROOT", "CI", "status", "pipestatus", "argv", "dirstack", "DIRSTACK", "_",
+    ];
+    NAMES.contains(&name) || name.ends_with("_HOME") || ["ZSH_", "BASH_", "XDG_", "HOMEBREW_", "NVM_", "CLAUDE_", "SSH_", "npm_"].iter().any(|p| name.starts_with(p)) || std::env::var_os(name).is_some()
+}
+
+/// The names from outside that `text` may give another value, in whatever way
+/// and wherever that stands (in a condition, a function nothing calls, a text
+/// for `eval`): each it has in it other than as `$NAME` or `${NAME}`.
+fn gives_another(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    let mut from = 0;
+    while let Some(at) = text[from..].find(|c: char| c.is_ascii_alphanumeric() || c == '_').map(|n| from + n) {
+        let end = text[at..].find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).map_or(text.len(), |n| at + n);
+        let (name, before, after) = (&text[at..end], &text[..at], &text[end..]);
+        let sets = ["=", ":=", "::="].iter().any(|s| after.starts_with(s));
+        let read = (before.ends_with('$') && !before.ends_with("$$")) || (before.ends_with("${") && !sets);
+        if !read && outside(name) && !out.iter().any(|n| n == name) {
+            out.push(name.to_string());
+        }
+        from = end;
+    }
+    out
+}
+
 /// `name` may be one of `values` (None: not known); `maybe`: or what it was.
 fn set(at: &mut Here, name: &str, values: Option<Vec<String>>, maybe: bool) {
     if !is_name(name) {
@@ -1911,6 +2140,14 @@ fn set(at: &mut Here, name: &str, values: Option<Vec<String>>, maybe: bool) {
         (_, new) => new,
     };
     at.vars.insert(name.to_string(), is);
+}
+
+/// `name` is one of `values` in a subshell or for one command, and what it
+/// was again after it: either, for whoever reads it. One that isn't known
+/// out here stays so.
+fn lend(at: &mut Here, name: &str, values: Option<Vec<String>>) {
+    let values = values.filter(|_| at.vars.contains_key(name));
+    set(at, name, values, true);
 }
 
 /// `NAME=value` (or `NAME+=value`): its name (with the `+`) and value.
@@ -2140,6 +2377,138 @@ mod tests {
     use super::*;
 
     /// Which removals of a command stay in what is its session's own, and what is left of it.
+    #[test]
+    fn a_loop_is_read_for_all_its_rounds() {
+        let base = std::env::temp_dir().join(format!("tower-rounds-{}", std::process::id()));
+        let (own, shed) = (base.join("s/1/scratchpad"), base.join("shed"));
+        for d in [own.join("boats"), own.join("jetties"), shed.clone()] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let text = |p: &std::path::Path| p.to_string_lossy().into_owned();
+        let project = env!("CARGO_MANIFEST_DIR");
+        let place = Place { dir: project.into(), home: "/Users/me".into(), own: Own { scratch: Some(text(&own)), ..Default::default() } };
+        let (a, b, shed) = (text(&own.join("boats")), text(&own.join("jetties")), text(&shed));
+        let clear = |command: &str| read(command, &place).doubt.is_none();
+        // A script is shown once, not for each round; one that is written anew in both its forms.
+        std::fs::write(own.join("jetties/go.sh"), format!("echo hi\n#{}\n", "-".repeat(CODE_CHARS / 2))).unwrap();
+        let shown = read(&format!("for i in 1 2; do bash {b}/go.sh; done"), &place);
+        assert!(shown.doubt.is_none() && shown.code.len() == 1, "{:?}", shown.doubt);
+        std::fs::write(own.join("jetties/count.js"), "console.log(1)\n").unwrap();
+        let shown = read(&format!("while sleep 1; do node {b}/count.js; cat > {b}/count.js <<'E'\nconsole.log(2)\nE\ndone"), &place);
+        assert_eq!((shown.doubt, shown.code.iter().map(|(_, t)| t.trim()).collect::<Vec<_>>()), (None, vec!["console.log(1)", "console.log(2)"]));
+        for command in [
+            format!("D={a}; rm -r $D"),
+            format!("for D in {a} {b}; do rm -r $D; done"),
+            format!("D={a}; for i in 1 2; do rm -r $D; D={b}; done"),
+            // What a name was before the loop, or is after it, is nothing to the loop.
+            format!("D={shed}; ls $D; D={a}; for i in x y; do rm -rf $D/$i; done; D={shed}; ls $D"),
+            format!("cd {a}; for i in 1 2; do echo hi > Cargo.toml; done; cd {project}; ls"),
+            format!("for i in x y; do F={a}/$i.txt; echo hi > $F; cat $F; rm $F; done"),
+            "T=$(mktemp -d); trap 'rm -rf $T' EXIT; for i in 1 2; do rm -r $T/$i; done".to_string(),
+            // A value that grows, a folder that goes on and on: nothing comes of it.
+            "n=1; while sleep 1; do n=1$n; echo $n; done".to_string(),
+            format!("cd {a}; while sleep 1; do cd x; ls; done"),
+        ] {
+            assert!(clear(&command), "{command}: {:?}", read(&command, &place).doubt);
+        }
+        for command in [
+            format!("D={shed}; rm -r $D"),
+            format!("for D in {a} {shed}; do rm -r $D; done"),
+            format!("D={a}; for i in 1 2; do rm -r $D; D={shed}; done"),
+            format!("D={a}; while sleep 1; do rm -r $D; export D={shed}; done"),
+            format!("D={a}; until false; do rm -r $D; read D; done"),
+            format!("D={a}; for i in 1 2; do rm -r $D; for D in {shed}; do ls; done; done"),
+            format!("B={a}; for i in 1 2; do D=$B; rm -r $D; B={shed}; done"),
+            format!("D={a}; for i in 1 2; do rm -r $D; D=$D/..; done"),
+            format!("D={a}; for i in 1 2; do bash -c \"rm -r $D\"; D={shed}; done"),
+            // The first of two that begin at the same place.
+            format!("D={a}; while while sleep 1; do rm -r $D; done; do D={shed}; done"),
+            // In a shell of its own, in a loop or around one.
+            format!("D={a}; ( for i in 1 2; do rm -r $D; D={shed}; done )"),
+            format!("D={a}; for k in 1 2; do ( while sleep 1; do rm -r $D; D={shed}; done ); done"),
+            // Where it is.
+            format!("cd {a}; for i in 1 2; do echo hi > Cargo.toml; cd {project}; done"),
+            // Run later than it is written.
+            format!("D={a}; f() {{ rm -r $D; }}; D={shed}; f"),
+            format!("D={a}; trap 'rm -r $D' EXIT; D={shed}"),
+            // What it writes in one round, and runs in the next.
+            format!("while sleep 1; do bash {b}/go.sh; cat > {b}/go.sh <<'E'\nrm -r {shed}\nE\ndone"),
+            // More than can be followed.
+            format!("v=1; {}ls{}", "for i in 1 2; do v=1$v; ( ".repeat(9), " ); done".repeat(9)),
+            // Not only removals.
+            format!("F={a}/x; for i in 1 2; do echo hi > $F; F={project}/Cargo.toml; done"),
+            "H=localhost:3000; for i in 1 2; do curl -s http://$H/x; H=boats.example.com; done".to_string(),
+            "P=node; for i in 1 2; do $P --version; P=rm; done".to_string(),
+        ] {
+            assert!(!clear(&command), "{command}");
+        }
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// A function and a trap see what is set where they run: in a subshell, in front of the call, or behind a heredoc on its line.
+    #[test]
+    fn a_function_and_a_trap_are_read_for_where_they_run() {
+        let base = std::env::temp_dir().join(format!("tower-where-{}", std::process::id()));
+        let (own, shed) = (base.join("s/1/scratchpad"), base.join("shed"));
+        for d in [own.join("boats"), shed.clone()] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let text = |p: &std::path::Path| p.to_string_lossy().into_owned();
+        let project = env!("CARGO_MANIFEST_DIR");
+        let place = Place { dir: project.into(), home: "/Users/me".into(), own: Own { scratch: Some(text(&own)), ..Default::default() } };
+        let (a, shed) = (text(&own.join("boats")), text(&shed));
+        let clear = |command: &str| read(command, &place).doubt.is_none();
+        for command in [
+            format!("D={a}; f() {{ rm -r $D; }}; ( cd src; f )"),
+            format!("D={a}; f() {{ rm -r $D; }}; ( E={shed}; f )"),
+            format!("D={a}; trap 'rm -r $D' EXIT; ( cd src; ls )"),
+            "f() { ls \"$1\"; }; ( cd src && f main.rs )".to_string(),
+            format!("cat > {a}/x.txt <<E; ls {a}\n$(date)\nE"),
+            format!("cd {a} && cat > x.txt <<E && ls\n$(date)\nE"),
+            format!("f() {{ ls; }}; D={a}; ( cd src; ls ); rm -r $D"),
+            format!("D={a}; NODE_ENV=test node -v; rm -r $D"),
+        ] {
+            assert!(clear(&command), "{command}: {:?}", read(&command, &place).doubt);
+        }
+        for command in [
+            format!("D={a}; f() {{ rm -r $D; }}; ( D={shed}; f )"),
+            format!("D={a}; f() {{ rm -r $D; }}; D={shed} f"),
+            format!("D={a}; f() {{ rm -r $D; }}; echo $(D={shed}; f)"),
+            format!("D={a}; f() {{ rm -r $D; }}; g() {{ ( D={shed}; f ); }}; g"),
+            format!("D={a}; ( trap 'rm -r $D' EXIT; D={shed} )"),
+            format!("cd {a}; ( trap 'echo hi > Cargo.toml' EXIT; cd {project} )"),
+            "C=ls; f() { $C; }; ( C=./x; f )".to_string(),
+            "C=ls; f() { $C; }; C=./x f".to_string(),
+            format!("D={shed}; cat <<E; D={a}\n$(rm -r $D)\nE"),
+            format!("D={a}; echo ${{D::={shed}}}; rm -r $D"),
+            // Not known out here, so not by what is set in a subshell or for a call.
+            format!("f() {{ ls; }}; ( D={a}; ls ); rm -r $D/x"),
+            format!("f() {{ ls; }}; D={a} f; rm -r $D/x"),
+            format!("trap 'ls' EXIT; ( D={a}; ls ); rm -r $D/x"),
+            format!("f() {{ ls; }}; cd \"$UNKNOWN\" && ( cd {a} && ls ) && echo x > Cargo.toml"),
+            // A heredoc's text runs where its command stands, before all that is behind it.
+            format!("D={a}; ( D={shed}; cat <<E )\n$(rm -r $D)\nE"),
+            format!("cd {a} && ( cd {project} && cat <<E )\n$(echo x > Cargo.toml)\nE"),
+            format!("D={shed}; cat <<E; readonly D={a}\n$(rm -r $D)\nE"),
+            format!("cat <<E; builtin cd {a}\n$(echo x > Cargo.toml)\nE"),
+            format!("C=cd; cat <<E; $C {a}\n$(echo x > Cargo.toml)\nE"),
+            format!("cat <<E; cat > {a}/x.sh <<'F'\n$(sh {a}/x.sh)\nE\nls\nF"),
+            // What a command is given is for all it runs.
+            format!("D={a}; f() {{ rm -r $D; }}; F=f; D={shed} $F"),
+            format!("D={a}; D={shed} bash -c 'rm -r $D'"),
+            format!("D={a}; env D={shed} bash -c 'rm -r $D'"),
+            format!("D={a}; D={shed} sh <<'E'\nrm -r $D\nE"),
+            // Bash sets the name in front before it reads the text; a block's text runs before the block.
+            format!("D={a}; D={shed} cat <<E\n$(rm -r $D)\nE"),
+            format!("(\ncat > {a}/x.sh <<'F'\nls\nF\n) <<E\n$(sh {a}/x.sh)\nE"),
+            // No text: the shell runs it.
+            format!("X=$(cat <<'E')\nrm -r {shed}\nE"),
+        ] {
+            assert!(!clear(&command), "{command}");
+        }
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
     #[test]
     fn a_command_without_its_own_removals() {
         let own = Own { scratch: Some("/tmp/claude-1/s/7/scratchpad".into()), made: vec![("/tmp/boat-made".into(), 5, 9)], since_ms: 0 };
@@ -2400,6 +2769,133 @@ mod tests {
         assert!(prompt("node a.mjs", false, "", &[], "", &[]).contains("Only a part of the command is shown"));
         assert!(prompt(&"x".repeat(COMMAND_CHARS + 1), true, "", &[], "", &[]).contains("Only a part of the command is shown"));
         assert!(read(&format!("echo {}", "x".repeat(COMMAND_CHARS)), &Place::default()).doubt.unwrap().contains("too long"));
+    }
+
+    /// A name that is given a value where that may not happen (`[ -f x ] && D=…`) may hold what it held before,
+    /// or nothing: `rm -r $D/a` is then `/a`, and `$HOME` still the real one.
+    #[test]
+    fn a_name_that_may_not_have_its_value_keeps_the_one_before() {
+        let m = Mac::new("may-not-have");
+        let own = |c: &str| format!("mkdir /tmp/q-may; {}", c.replace("NEW", "D=/tmp/q-may"));
+        for c in [
+            "D=src; [ -f x ] && NEW; rm -r $D", "D=src; [[ -f x ]] && NEW; rm -r $D", "D=src; [ -f x ] && NEW && ls; rm -r $D", "D=src; ls || NEW && rm -r $D", "D=src; [ -f x ] && export NEW; rm -r $D", "D=src; ls &&\nNEW\nrm -r $D",
+            "D=src; NEW | ls; rm -r $D", "D=src; ls | NEW; rm -r $D", "D=src; NEW & rm -r $D", "D=src; NEW && ls & rm -r $D", "[ -f x ] && NEW; rm -r $D/a", "if ls; then NEW; fi; rm -r $D/a", "for i in 1 2; do NEW; done; rm -r $D/a", "f() { NEW; }; rm -r $D/a",
+            "case a in a) NEW;; esac; rm -r $D/a", "[ -f x ] && NEW; cd $D; rm -r src", "[ -f x ] && NEW; for f in $D/a; do rm -r $f; done", "[ -f x ] && for D in /tmp/q-may; do ls; done; rm -r $D/a",
+            "[ -f x ] && HOME=/tmp/q-may; rm -r $HOME/Documents", "if ls; then HOME=/tmp/q-may; fi; rm -r $HOME/Documents", "f() { HOME=/tmp/q-may; }; rm -r $HOME/Documents", "[ -f x ] && PWD=/tmp/q-may; rm -r $PWD/src",
+        ] {
+            assert!(m.doubted(&own(c)).contains("deletes"), "{c}");
+        }
+        assert!(m.doubted(&own("[ -f x ] && NEW; echo a > $D/.zshrc")).contains("only known when it runs"));
+        // (A heredoc's text and one in backticks are read by themselves.)
+        for c in ["ls && HOME=$(mktemp -d); echo `rm -r $HOME/Documents | ls`", "ls && HOME=$(mktemp -d); cat <<E\n$(rm -r $HOME/Documents | ls)\nE", "ls && HOME=$(mktemp -d); cat <<E\n`rm -r $HOME/Documents & ls`\nE"] {
+            assert!(m.doubted(c).contains("deletes"), "{c}");
+        }
+        // It has it for sure there, or removes nothing without it.
+        for c in [
+            "D=src; NEW; rm -r $D", "D=src; [ -f x ] && NEW && ls && rm -r $D", "D=src; ls && NEW && ls | cat && rm -r $D/a", "NEW && ls; rm -r $D/a", "{ NEW; }; rm -r $D/a", "if NEW; then rm -r $D/a; fi", "if ls; then NEW; rm -r $D/a; fi", "(ls && NEW && rm -r $D/a)",
+            "[ -f x ] && NEW; rm -r $D", "[ -f x ] && NEW; rm -r \"$D\"", "ls && T=$(mktemp -d) && ls > $T/a; rm -r $T", "for i in 1 2; do T=$(mktemp -d); ls > $T/a; rm -r $T/a $T; done",
+            "f() { local T=$(mktemp -d); ls > $T/a; rm -r $T; }; f; f", "while read f; do T=$(mktemp -d); cp $f $T/a; rm -r $T; done < notes.txt",
+        ] {
+            m.clear(&own(c));
+        }
+    }
+
+    /// HOME, PWD and the like have a value before a command says one. A
+    /// command that gives one another, in whatever way and wherever, may
+    /// still mean the real one: what goes there is a doubt. (Only read here,
+    /// never run.)
+    #[test]
+    fn a_name_from_outside_that_is_given_a_value_may_be_the_real_one() {
+        let m = Mac::new("outside");
+        let own = |c: &str| format!("mkdir -p /tmp/q-out; {}", c.replace("NEW", "HOME=/tmp/q-out"));
+        // Each way it may be given one.
+        for sets in [
+            "[ -f x ] && NEW", "[ -f x ] || NEW", "[[ -f x ]] && NEW", "NEW", "export NEW", "typeset NEW", "readonly NEW", "ls | NEW", "NEW & ls", "( NEW )", "{ NEW; }", "if ls; then NEW; fi", "if ls; then ls; else NEW; fi",
+            "case a in b) NEW;; esac", "while ls; do NEW; done", "for i in 1 2; do NEW; done", "for HOME in /tmp/q-out; do ls; done", "f() { NEW; }", "f() { export NEW; }; f", "function f { NEW; }", "read HOME < notes.txt", "unset HOME",
+            "eval 'NEW'", "[ -f x ] && eval \"NEW\"", "echo 'NEW' > /tmp/q-out/n.sh; . /tmp/q-out/n.sh", "trap 'NEW' USR1", ": ${HOME:=/tmp/q-out}", "(( HOME = 1 ))", "N=HOME", "NEW ls", "HOME+=/x", "NEW\nexport HO\"ME\"",
+        ] {
+            for goes in ["rm -r $HOME/Documents", "rm -r \"${HOME}/Documents\"", "rm -r ${HOME:?}/Documents", "rm -r ~/Documents", "D=$HOME/Documents; rm -r $D", "D=~; rm -r $D/Documents", "cd ~ && rm -r Documents", "cd && rm -r Documents", "cd $HOME && rm -r Documents"] {
+                m.doubted(&own(&format!("{sets}; {goes}")));
+            }
+            m.doubted(&own(&format!("f() {{ rm -r $HOME/Documents; }}; {sets}; f")));
+        }
+        // What it writes there, too, and each of the other names.
+        for c in [
+            "[ -f x ] && NEW; echo a > ~/.zshrc", "[ -f x ] && NEW; echo a > $HOME/.zshrc", "[ -f x ] && NEW; cd; echo a > .zshrc", "[ -f x ] && NEW; cp notes.txt ~/.zshrc", "[ -f x ] && NEW; touch ~/a.txt",
+            "[ -f x ] && PWD=/tmp/q-out; rm -r $PWD/src", "f() { PWD=/tmp/q-out; }; rm -r $PWD/src", "OLDPWD=/tmp/q-out; cd scripts; rm -r $OLDPWD/src", "[ -f x ] && TMPDIR=/tmp/q-out; D=$TMPDIR; rm -r $D", "f() { TMPDIR=/tmp/q-out; }; D=$TMPDIR; rm -r $D/x",
+            "[ -f x ] && USER=/tmp/q-out; rm -r $USER", "f() { ZDOTDIR=/tmp/q-out; }; f; rm -r $ZDOTDIR", "[ -f x ] && NVM_DIR=/tmp/q-out; rm -r $NVM_DIR/x", "[ -f x ] && ANDROID_HOME=/tmp/q-out; rm -r $ANDROID_HOME", "XDG_CACHE_HOME=/tmp/q-out; rm -r $XDG_CACHE_HOME",
+            "cd /tmp && CDPATH=/Users/me/work; cd q-out && rm -r src", "cd /tmp && cdpath=(/Users/me/work); cd q-out && rm -r src", "[ -f x ] && NEW; rm -r $HOME/../../tmp/q-out",
+            "N=$(cat n); export \"$N=/tmp/q-out\" A=1; rm -r $HOME/Documents", "read \"$N\"; HOME=/tmp/q-out; rm -r $HOME", "read \"$N\"; echo a > ~/work/shop/a.txt",
+        ] {
+            m.doubted(&own(c));
+        }
+        // A secret there is still one.
+        assert!(m.doubted("[ -f x ] && HOME=/tmp/q-out; cat $HOME/.ssh/id_rsa").contains("secret"));
+        // Only read, or given to something else: what isn't there stays clear, and so does all that names it as it is.
+        for c in [
+            "[ -f x ] && NEW; rm -r /tmp/q-out", "NEW ls; rm -r /tmp/q-out", "[ -f x ] && NEW; ls ~ $HOME/work", "[ -f x ] && NEW; D=/tmp/q-out; rm -r $D", "echo \"$HOME ${HOME} $PWD\"; rm -r /tmp/q-out",
+            "TMPDIR=/tmp/q-out ls; rm -r /tmp/q-out", "rtk read $F $D/a.txt; rm -r /tmp/q-out", "echo a > $PWD/a.txt; rm -r /tmp/q-out", "echo HOME; echo a > a.txt",
+        ] {
+            m.clear(&own(c));
+        }
+    }
+
+    /// Another shell has only the names it is handed: one the command gives a
+    /// value may have none there, and `$D/*` is `/*` then. (Only read here.)
+    #[test]
+    fn a_name_may_have_no_value_in_another_shell() {
+        let m = Mac::new("another-shell");
+        let own = |c: &str| format!("mkdir -p /tmp/q-sh; D=/tmp/q-sh; {c}");
+        for goes in ["rm -rf $D/*", "rm -rf $D/a", "rm -r \"${D}/a\"", "rm -r $D", "X=$D/a; rm -r $X", "cd $D && rm -rf a", "for f in $D/a; do rm -r $f; done", "f() { rm -r $D/a; }; f"] {
+            for runs in ["bash -c 'GOES'", "sh -c 'GOES'", "zsh -lc 'GOES'", "ls && bash -c 'GOES'", "export D; bash -c 'GOES'", "eval 'GOES'", "sh <<'E'\nGOES\nE", "cat > /tmp/q-sh/s.sh <<'E'\nGOES\nE\nsh /tmp/q-sh/s.sh", "bash -c \"sh -c 'GOES'\"", "env A=1 bash -c 'GOES'"] {
+                m.doubted(&own(&runs.replace("GOES", goes)));
+            }
+        }
+        for c in ["bash -c 'rm -rf \"$1\"' _ /tmp/q-sh", "bash -c 'rm -rf $NEVER/a'", "f() { D=/tmp/q-sh; }; bash -c 'f; rm -rf $D/a'"] {
+            m.doubted(&own(c));
+        }
+        // It says itself where, or this shell does.
+        for c in ["bash -c 'rm -rf /tmp/q-sh/a'", "bash -c 'D=/tmp/q-sh; rm -rf $D/a'", "bash -c \"rm -rf /tmp/q-sh/a\"", "bash -c 'T=$(mktemp -d); ls > $T/a; rm -rf $T'", "bash -c 'ls'; rm -rf $D/a", "bash -c 'ls $D | wc -l'"] {
+            m.clear(&own(c));
+        }
+    }
+
+    /// `cd <there> && S=<scratchpad> && …`: neither can fail, so `$S` is that on the next line too.
+    #[test]
+    fn a_plain_value_behind_a_folder_that_is_there_is_given_for_sure() {
+        let m = Mac::new("plain-value");
+        let there = m.root.join("home/work/shop").to_string_lossy().into_owned();
+        let own = |c: &str| c.replace("THERE", &there);
+        for c in ["cd THERE && S=/tmp/q-sure && cat > $S/a.mjs <<'E'\n1\nE\nnode $S/a.mjs", "cd THERE && S=/tmp/q-sure && mkdir -p $S && ls\nrm -rf $S/a", "S=/tmp/q-sure && R=$S/a && mkdir -p $R && ls; rm -rf $R/b", "A=1; cd THERE && S=/tmp/q-sure && mkdir -p $S\nrm -rf $S/a", "cd scripts; cd THERE && S=/tmp/q-sure && mkdir -p $S\nrm -rf $S/a"] {
+            m.clear(&own(c));
+        }
+        for c in [
+            "cd THERE/gone && S=/tmp/q-sure && mkdir -p $S\nrm -rf $S/a", "cd $W && S=/tmp/q-sure && mkdir -p $S\nrm -rf $S/a", "ls; cd THERE && S=/tmp/q-sure && mkdir -p $S\nrm -rf $S/a", "cd THERE && ls && S=/tmp/q-sure && mkdir -p $S\nrm -rf $S/a",
+            "cd THERE || S=/tmp/q-sure && mkdir -p $S\nrm -rf $S/a", "! cd THERE && S=/tmp/q-sure && mkdir -p $S\nrm -rf $S/a", "cd() { [[ x ]]; }; cd THERE && S=/tmp/q-sure && mkdir -p $S\nrm -rf $S/a", "cd THERE && S=/tmp/q-sure && mkdir -p $S &\nrm -rf $S/a",
+            "mkdir /tmp/q-sure; bash -c 'cd THERE && S=/tmp/q-sure; rm -rf $S/a'", "S=src; ! ls | A=1 && S=/tmp/q-sure; mkdir -p /tmp/q-sure; rm -r $S/a", "S=src; set -o pipefail; ls no | A=1 && S=/tmp/q-sure; mkdir -p /tmp/q-sure; rm -r $S/a", "A=$(ls); cd THERE && S=/tmp/q-sure && mkdir -p $S\nrm -rf $S/a", "ls > x\ncd THERE && S=/tmp/q-sure && mkdir -p $S\nrm -rf $S/a", "cd THERE > x && S=/tmp/q-sure && mkdir -p $S\nrm -rf $S/a",
+        ] {
+            m.doubted(&own(c));
+        }
+    }
+
+    /// zsh takes one plain command for a function's body: what follows it isn't that body.
+    #[test]
+    fn a_function_without_braces_is_not_read() {
+        let m = Mac::new("bare-body");
+        for c in ["mkdir /tmp/q-f; f() D=/tmp/q-f; rm -r $D/a", "mkdir /tmp/q-f; function f D=/tmp/q-f; rm -r $D/a", "f() ls"] {
+            assert!(m.doubted(c).contains("can't be read for sure"), "{c}");
+        }
+        m.clear("f() { ls; }; f; f() (ls)\nf");
+    }
+
+    /// A loop of tests alone has no step to run: read on behind it.
+    #[test]
+    fn a_loop_with_nothing_in_it_ends() {
+        let m = Mac::new("empty-loop");
+        for c in ["while [[ -f x ]]; do [[ -f y ]]; done; ls", "until (( n > 3 )); do (( n++ )); done; ls", "f() { while [[ -f x ]]; do (( 0 )); done; }; ls", "ls; while [[ -f x ]]; do while [[ -f y ]]; do [[ -f z ]]; done; done; ls"] {
+            m.clear(c);
+        }
+        m.doubted("while [[ -f x ]]; do [[ -f y ]]; done; rm -r src");
     }
 
     /// What the session made itself in the temporary folders is its to
