@@ -5780,7 +5780,8 @@ pub(super) mod tests {
         let (a, seen) = watched(false);
         answered_at_work(&a, "t5", words, false);
         a.seen("t5", &free(5), &idle);
-        assert_eq!(seen.lock().unwrap().len(), 1, "typed in, no request: {:?}", seen.lock().unwrap());
+        let got = seen.lock().unwrap().clone();
+        assert_eq!(got.len(), 1, "typed in, no request: {got:?}");
         // A free session has it at once.
         let (a, seen) = watched(false);
         let q = a.asked_after(text_q("t5", "shop"), true);
