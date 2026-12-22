@@ -3,6 +3,7 @@
 pub mod acts;
 pub mod agendas;
 pub mod automerge;
+pub mod askback;
 pub mod asks;
 pub mod brains;
 pub mod card;
@@ -188,6 +189,8 @@ pub fn run() -> Result<()> {
         });
     }
     decisions.start();
+    // Words that were being read when the daemon stopped: nobody reads them on, so their cards stay open.
+    askback::resume(&decisions, |space, text| brains::note(space, text, true));
 
     let listener = UnixListener::bind(&sock).with_context(|| format!("listening on {}", sock.display()))?;
     eprintln!("[tower] ready on {} (mode {})", sock.display(), cfg.mode);
@@ -1333,6 +1336,7 @@ impl Daemon {
             // A decision's id: its question sets, its sessions or its task get the answer.
             Request::Answer { target, answers, submit } if crate::decisions::is_id(&target) => return self.answer_decision(&target, &answers, submit),
             Request::TakeBack { id, said, by, from } => return self.take_back_said(&id, &said, &by, from.as_deref()),
+            Request::Explain { id, text } => return askback::explain(&self.decisions, &id, &text).map_or_else(Response::err, |v| Response { ok: true, error: None, state: Some(v) }),
             Request::Dismiss { id } if crate::decisions::is_id(&id) => return self.dismiss_decision(&id),
             Request::Hold { id, reason, unhold, by, from } => return self.hold(&id, &reason, unhold, &by, from.as_deref()),
             Request::Answer { target, answers, submit } => {
@@ -1850,7 +1854,22 @@ impl Daemon {
     /// `tower answer <decision>` (see `decisions::Decisions::answer_with`),
     /// carried out with this daemon's question sets, queue and ledger. The
     /// Mac's cards and the phone come through here alike.
+    /// Words typed on a card that may ask something back are read first
+    /// (`askback`): a question leaves it open and goes to its space's tower.
     fn decide(&self, id: &str, body: &serde_json::Value, submit: bool) -> Result<serde_json::Value, decisions::Refused> {
+        let (me, i, b) = (self.clone(), id.to_string(), body.clone());
+        let then = askback::Then {
+            answer: Box::new(move || me.decide_now(&i, &b, submit)),
+            ask: Box::new(|space, text| brains::note(space, text, true)),
+        };
+        match askback::first(&self.decisions, id, body, submit, askback::model(), then) {
+            Some(v) => Ok(v),
+            None => self.decide_now(id, body, submit),
+        }
+    }
+
+    /// Carries an answer out, as it stands.
+    fn decide_now(&self, id: &str, body: &serde_json::Value, submit: bool) -> Result<serde_json::Value, decisions::Refused> {
         let send = |session: &str, text: &str| -> Result<serde_json::Value> {
             let (added, address, name) = self.sendq.add(session, text, &[])?;
             let (queue_id, now) = match added {

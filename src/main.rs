@@ -13,6 +13,7 @@ mod accounts;
 mod acts;
 mod agenda;
 mod answers;
+mod asked_back;
 mod active;
 mod activity;
 mod behaviors;
@@ -933,6 +934,10 @@ enum Cmd {
         #[arg(long, default_value = "")]
         user_said: String,
     },
+    /// Answer what the user asked back on a decision's card (a `[card]` note has its id): it goes onto
+    /// the card, which stays open for their decision, and is said to them. One to three plain
+    /// sentences, in their language.
+    Explain { id: String, text: String },
     /// Put a decision on hold (`tower decisions` has its id): it stays listed, under On hold with
     /// your words, but is not counted, not said and not reminded until it is updated (new commits
     /// or checks on its PRs, its session raises it again), what it waits for looks done (a PR
@@ -1537,6 +1542,11 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::TakeBack { id, user_said } => take_back_cmd(&id, &user_said),
+        Cmd::Explain { id, text } => {
+            ok(Request::Explain { id: id.trim().into(), text })?;
+            println!("On the card, and said to the user: {} stays open for their decision.", id.trim());
+            Ok(())
+        }
         Cmd::Dismiss { id } => {
             answers::dismiss(&id)?;
             println!("Dismissed {id}.");

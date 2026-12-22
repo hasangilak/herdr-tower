@@ -433,6 +433,23 @@ pub struct Back {
     pub at_ms: u64,
 }
 
+/// Words the user typed on a card that ask something back (`crate::asked_back`), and what came of it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AskedBack {
+    pub words: String,
+    /// When they were typed; among a card's own it names this one.
+    pub at_ms: u64,
+    /// Still being read: whether they settle the card isn't known yet.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub reading: bool,
+    /// The answer, once the tower has put it on the card (`tower explain`), and when.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub answer: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub answered_ms: Option<u64>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Decision {
@@ -521,6 +538,9 @@ pub struct Decision {
     /// was taken back before it went in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub again: Option<Back>,
+    /// What the user asked back on it, oldest first. The card stays open for it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub asked_back: Vec<AskedBack>,
     /// A merge card: what the user asked to have added to its PRs, as sent
     /// to their sessions (`Act::PrNote`), oldest first. The card stays open.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -709,6 +729,7 @@ impl Decision {
             "hold": self.hold.as_ref().map(|h| json!({ "reason": h.reason, "by": h.by, "since_ms": h.since_ms, "until_prs": h.until_prs })),
             "back": self.back.as_ref().map(|b| json!({ "why": b.why, "at_ms": b.at_ms })),
             "again": self.again.as_ref().map(|b| json!({ "why": b.why, "at_ms": b.at_ms })),
+            "asked_back": self.asked_back.iter().filter(|a| !a.reading).map(|a| json!({ "words": a.words, "at_ms": a.at_ms, "answer": a.answer, "answered_ms": a.answered_ms })).collect::<Vec<_>>(),
             "notes": self.notes,
         })
     }
@@ -1817,6 +1838,78 @@ impl Book {
         }
     }
 
+    /// The user typed `words` on `id`, and they are being read: until it is
+    /// known whether they settle it, it is shown as one whose answer goes in
+    /// (a merge card stays as it is: words never close it). When they were
+    /// typed, which names this reading; words typed before and still being
+    /// read are over (not on a merge card: each says something of its own there).
+    pub fn read_words(&mut self, id: &str, words: &str, now: u64) -> Option<u64> {
+        let d = self.open.iter_mut().find(|d| d.id == id)?;
+        if d.kind != Kind::Merge {
+            d.asked_back.retain(|a| !a.reading);
+        }
+        let at_ms = d.asked_back.last().map_or(now, |a| now.max(a.at_ms + 1));
+        d.asked_back.push(AskedBack { words: words.trim().to_string(), at_ms, reading: true, ..Default::default() });
+        if d.kind != Kind::Merge {
+            d.state = State::Answering;
+        }
+        Some(at_ms)
+    }
+
+    /// The words typed on `id` at `at` were read: they settle it (`settle`:
+    /// they are carried out now), or ask something back and the card waits for
+    /// that. None: the card is over, or the user did something else with it meanwhile.
+    pub fn words_read(&mut self, id: &str, at: u64, settle: bool) -> Option<Decision> {
+        let d = self.open.iter_mut().find(|d| d.id == id)?;
+        let i = d.asked_back.iter().position(|a| a.reading && a.at_ms == at)?;
+        if settle {
+            d.asked_back.remove(i);
+        } else {
+            let a = &mut d.asked_back[i];
+            a.reading = false;
+            // (Not `back`: that is "Back from hold", and rings the phone.)
+            (d.back, d.again) = (None, Some(Back { why: crate::asked_back::waits_line(&a.words), at_ms: at }));
+        }
+        if d.kind != Kind::Merge {
+            d.state = State::Open;
+        }
+        Some(d.clone())
+    }
+
+    /// The user did something else with `id` while their words were being
+    /// read: those are over. False: none were.
+    pub fn stop_reading(&mut self, id: &str) -> bool {
+        let Some(d) = self.open.iter_mut().find(|d| d.id == id && d.asked_back.iter().any(|a| a.reading)) else { return false };
+        d.asked_back.retain(|a| !a.reading);
+        if d.kind != Kind::Merge {
+            d.state = State::Open;
+        }
+        true
+    }
+
+    /// The words being read when the daemon stopped: (card, when they were typed) each.
+    pub fn being_read(&self) -> Vec<(String, u64)> {
+        self.open.iter().flat_map(|d| d.asked_back.iter().filter(|a| a.reading).map(|a| (d.id.clone(), a.at_ms))).collect()
+    }
+
+    /// What the user asked back on `id` is answered: on the card, with when.
+    /// The newest question without an answer, else the newest again (a better answer).
+    pub fn explain(&mut self, id: &str, answer: &str, now: u64) -> Option<Decision> {
+        let d = self.open.iter_mut().find(|d| d.id == id)?;
+        let n = d.asked_back.iter().rposition(|a| !a.reading && a.answer.is_empty()).or_else(|| d.asked_back.iter().rposition(|a| !a.reading))?;
+        let a = &mut d.asked_back[n];
+        (a.answer, a.answered_ms) = (answer.trim().to_string(), Some(now));
+        (d.back, d.again) = (None, Some(Back { why: crate::asked_back::answer_line(&a.words, &a.answer), at_ms: now }));
+        Some(d.clone())
+    }
+
+    /// A line of its own on the open card `id` (`Decision::again`).
+    pub fn say_on(&mut self, id: &str, why: &str, now: u64) {
+        if let Some(d) = self.open.iter_mut().find(|d| d.id == id) {
+            (d.back, d.again) = (None, Some(Back { why: why.trim().to_string(), at_ms: now }));
+        }
+    }
+
     /// Who is answering `id` (`Decision::by`), kept as it closes.
     pub fn note_by(&mut self, id: &str, by: &str) {
         if let Some(d) = self.open.iter_mut().find(|d| d.id == id) {
@@ -1943,7 +2036,7 @@ impl Book {
                 d.tabs = lead.tabs;
                 d.question_id = lead.who.question_id.clone();
             }
-            d.state = if mine.iter().any(|a| a.answering) { State::Answering } else { State::Open };
+            d.state = if mine.iter().any(|a| a.answering) || d.asked_back.iter().any(|a| a.reading) { State::Answering } else { State::Open };
             if d.sessions.is_empty() {
                 // An answer was going in: never one nobody answered (`unanswered`).
                 if answering && d.answer.is_empty() {

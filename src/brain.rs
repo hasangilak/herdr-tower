@@ -433,8 +433,9 @@ pub fn is_note_prompt(text: &str) -> bool {
 }
 
 /// What a note starts with (`[space]`: a space is ready to close and wants
-/// its closing report, see `missions`).
-const NOTE_TAGS: [&str; 5] = ["[watch]", "[queue]", "[agenda]", "[session]", "[space]"];
+/// its closing report, see `missions`; `[card]`: the user asks something on
+/// a card, see `asked_back`).
+const NOTE_TAGS: [&str; 6] = ["[watch]", "[queue]", "[agenda]", "[session]", "[space]", "[card]"];
 
 /// The session a note is about: the first address in it (`t5`, `vps/t2`).
 /// None for a note about no one session.

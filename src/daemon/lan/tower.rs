@@ -32,6 +32,8 @@ pub trait Tower: Send + Sync {
     fn decision(&self, id: &str) -> Option<Value>;
     /// `tower answer <decision>`: `{"choice": n}`, `{"other": "…"}`, or its question's answers.
     fn answer(&self, id: &str, body: &Value, submit: bool) -> Result<Value, Refused>;
+    /// The open decision that stands for a question set.
+    fn card_of(&self, set: &str) -> Option<String>;
     /// `tower take-back <decision or question set>`, by the user.
     fn take_back(&self, id: &str) -> Result<Value, Refused>;
     /// Whether an answer to `target` (a decision, a question set, a PR to

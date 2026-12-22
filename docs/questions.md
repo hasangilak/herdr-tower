@@ -167,6 +167,32 @@ you typed in its terminal"), with no `[question-text]` note to the brain,
 and not said. docs/quiet-tower.md, "Answered in the session's own
 terminal", has the whole of it.
 
+## A question back
+
+Words typed on a card that ask something ("is it tested?") don't settle it
+(`src/asked_back.rs`, `src/daemon/askback.rs`). This holds for every card
+that takes words, on the Mac and the phone. What `tower answer` types from a
+terminal is an answer as ever.
+
+1. Words without a question mark, a question's first word or a phrase like "I
+   don't understand" are an answer at once (`may_ask`).
+2. The others are read by the model, a few seconds: do they settle the card?
+   "Yes, why not?" does, "can you make it red instead?" says what to do. "Yes,
+   but is it tested?" doesn't. Meanwhile the card shows as one whose answer
+   goes in; a merge card stays as it is. When unsure, or when it can't be
+   read, they count as a question.
+3. A question leaves the card open, with its answers and "Waiting for the
+   answer to …". The tower of its space gets it at once as a `[card]` note,
+   whoever raised the card: the session that asked may be busy for an hour.
+4. `tower explain <card> "<answer>"` puts the answer on the card and says it to
+   the user, at every level of telling (not in a muted space).
+
+Whatever else the user does with the card while its words are read (an
+answer, Undo, dismiss, other words) wins, and the reading is dropped: never
+both. Words that were being read when the tower stopped count as a question.
+On a card with several questions the whole card stays open, and its other
+answers are given again.
+
 ## Waiting for you
 
 A turn can also end handing something to the user without asking a

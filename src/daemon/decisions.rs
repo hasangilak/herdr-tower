@@ -274,6 +274,17 @@ impl Decisions {
         }
     }
 
+    /// Says `line` about `d`, what the user themselves asked for: at every
+    /// level, though they were told of `d` before. Not in a muted space, nor on hold.
+    pub(super) fn say(&self, d: &Decision, line: &str) {
+        if !d.held()
+            && !in_muted(d, &(self.muted)())
+            && let Some(say) = self.back.get()
+        {
+            say(d, line);
+        }
+    }
+
     /// How a decision that comes back from hold is said (the daemon's).
     pub fn on_back(&self, say: impl Fn(&Decision, &str) + Send + Sync + 'static) {
         let _ = self.back.set(Box::new(say));
@@ -1420,6 +1431,10 @@ impl Decisions {
     pub fn take_back_with(&self, id: &str, word: &super::asks::Word, asks: &Asks, cancel: &dyn Fn(u64) -> Result<(), super::asks::NotBack>) -> Result<Value, Refused> {
         use super::asks::NotBack;
         let Some(d) = self.get(id) else { return Err(Refused::Unknown(id.to_string())) };
+        // Its words are still being read: nothing of them went anywhere.
+        if self.change(|b, _| b.stop_reading(id)) {
+            return Ok(json!({ "ok": true, "id": id, "state": "open", "taken_back": [], "went_in": [] }));
+        }
         let refused = |why: NotBack| Refused::NotBack { id: id.to_string(), why };
         let (mut back, mut waits, mut went) = (vec![], vec![], None);
         let mut words = d.answer.clone();
@@ -1722,7 +1737,7 @@ pub(super) mod tests {
         assert_eq!(d.get(&card).unwrap().notes.len(), 3);
     }
 
-    fn pr(n: u64, base: &str, session: &str) -> Pr {
+    pub fn pr(n: u64, base: &str, session: &str) -> Pr {
         Pr {
             repo: "o/app".into(),
             number: n,

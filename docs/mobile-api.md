@@ -1537,6 +1537,35 @@ whom, when it wasn't done on a card), and
 when. It isn't new: don't notify it. On `409 went_in`, say that it went in,
 and when (`at_ms`). It goes in or it is taken back, never both.
 
+### A question typed on a card
+
+Typed words that may ask something back ("is it tested?") are read first, a
+few seconds. `POST …/answer` returns at once: `200 {"ok": true, "id", "state":
+"answering", "reading": true}` (`"state": "open"` for a merge card, which
+stays as it is). Then one of two things happens:
+
+- They settle the card ("yes, why not?"): it closes as answered, as ever.
+- They are a question: the card is `open` again with its choices, and its
+  `asked_back` has it. The tower looks for the answer and puts it there.
+
+```json
+"asked_back": [{                    // what the user asked on this card, oldest first; [] when nothing
+  "words": "is it tested?",
+  "at_ms": 1794171202515,
+  "answer": "Yes, on two phones.",  // "" while it waits
+  "answered_ms": 1794171290000      // null while it waits
+}]
+```
+
+**What the app needs for it:** nothing to be safe: `again` carries a line to
+show as it stands, "Waiting for the answer to …", then "You asked …: …". Better
+is to show `asked_back` as a short exchange above the choices. When `answer`
+appears, notify it once: the user asked for it. The question going out isn't
+news. Don't say "answered" for a reply with `"reading": true`; it isn't known
+yet. Undo (`take-back`) works while it is read. `POST
+/v1/questions/{id}/answer` does the same for its card; its own reply is
+unchanged.
+
 ### A mission
 
 Every space is a mission: what it is for, who is in it, what it asks of the
