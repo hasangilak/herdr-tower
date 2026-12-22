@@ -234,6 +234,17 @@ impl Reviews {
     /// The PR's chip and the state say where `key`'s review stands.
     fn publish(&self, key: &str) {
         let now = crate::history::now_ms();
+        let over = {
+            let mut b = lock(&self.book);
+            let over = b.touched(key);
+            if over.is_some() {
+                self.save(&b);
+            }
+            over
+        };
+        if let Some(id) = over.filter(|id| self.hands.decision_open(id)) {
+            self.hands.settle(&id);
+        }
         let (brief, views) = {
             let b = lock(&self.book);
             (b.get(key).map(Review::brief), b.views(now))
@@ -705,16 +716,30 @@ impl Reviews {
                     _ => None,
                 },
             };
-            if let Some(why) = why
-                && self.end_review(&r.key, &why).is_some()
-            {
-                if sp.review && !sp.closed {
-                    self.to_the_user(&r.key);
+            if let Some(why) = why {
+                if self.end_review(&r.key, &why).is_some() {
+                    if sp.review && !sp.closed {
+                        self.to_the_user(&r.key);
+                    }
+                    ended.push(r.key.clone());
                 }
-                ended.push(r.key.clone());
+            } else if r.left_alone(now) && pr.as_ref().is_some_and(|p| p.open() && p.held.is_none()) && self.hands.idle(&r.owner, &r.owner) {
+                // (Its PR on hold is with the user already; its session at work may be on it now.)
+                self.left_alone(&r, now);
             }
         }
         ended
+    }
+
+    /// What its reviewer found has lain untouched for a day: the user is asked, on one card.
+    fn left_alone(&self, r: &Review, now: u64) {
+        let id = self.hands.raise(r).unwrap_or_default();
+        let mut b = lock(&self.book);
+        b.left(&r.key, &id, now);
+        self.save(&b);
+        drop(b);
+        self.hands.record(r, &format!("Nobody has fixed what {} found in {} for a day: the user is asked", r.reviewer_name, r.short()));
+        self.publish(&r.key);
     }
 
     /// Its reviewer has been idle for `SILENT_MS` with its review open (while
@@ -843,7 +868,15 @@ impl Reviews {
                 let pr = if action == "flag" {
                     self.prs.rule(&key, text, who)?
                 } else {
-                    let (check, why) = text.trim().split_once(char::is_whitespace).unwrap_or((text.trim(), ""));
+                    // The command line joins its words, and a check a session named itself has several: the
+                    // longest name of one left for dev that it begins with, else its first word.
+                    let said = text.trim();
+                    let left: Vec<String> = self.prs.get(&key).iter().flat_map(crate::into_dev::owed).map(|c| c.id.clone()).collect();
+                    let named = |id: &str| said.get(..id.len()).is_some_and(|s| s.eq_ignore_ascii_case(id)) && said[id.len()..].starts_with(char::is_whitespace);
+                    let (check, why) = match left.iter().filter(|id| !id.is_empty() && named(id)).max_by_key(|id| id.len()) {
+                        Some(id) => said.split_at(id.len()),
+                        None => said.split_once(char::is_whitespace).unwrap_or((said, "")),
+                    };
                     if check.is_empty() || why.trim().is_empty() {
                         bail!("tower review holds {key} <check> \"<how it can run before the merge>\"");
                     }
@@ -907,9 +940,14 @@ impl Reviews {
             "agree" => {
                 let key = find(&lock(&self.book))?;
                 self.may_agree(&key, by)?;
+                let before = self.get(&key).map(|r| r.again_from);
                 // The commit it agrees on: the PR's head on GitHub now (into the store too, so
                 // the store's next word never takes the review back to an older head), else as last seen.
                 self.prs.poll(&key);
+                // (A push seen just now began the review again: whoever agreed before isn't its reviewer any more.)
+                if self.get(&key).map(|r| r.again_from) != before {
+                    bail!("not agreed: commits were pushed to {key} since, and its review began again");
+                }
                 let (sha, into) = self.prs.get(&key).map(|p| (p.head_sha, p.base)).unwrap_or_default();
                 {
                     let mut b = lock(&self.book);
@@ -1036,7 +1074,8 @@ impl Hands for Real {
     fn idle(&self, address: &str, owner: &str) -> bool {
         let Some(t) = crate::hc::get(address) else { return false };
         let stopped = matches!(crate::hc::status_live(&t), crate::hc::SessionStatus::Idle | crate::hc::SessionStatus::Done | crate::hc::SessionStatus::Error);
-        stopped && !self.sendq.items().iter().any(|i| i.parked.is_none() && (i.session == address || i.session == owner && i.from.as_ref().is_some_and(|f| f.address == address)))
+        // (At its account's limit it waits for one: the failover's to bring on.)
+        stopped && !super::failover::at_limit(address) && !self.sendq.items().iter().any(|i| i.parked.is_none() && (i.session == address || i.session == owner && i.from.as_ref().is_some_and(|f| f.address == address)))
     }
 
     fn names(&self) -> Option<Vec<(String, String)>> {
@@ -1087,7 +1126,8 @@ impl Hands for Real {
     }
 
     fn raise(&self, r: &Review) -> Option<String> {
-        let (title, detail, options) = reviews::stuck_decision(r);
+        let stuck = r.status == reviews::Status::Stuck;
+        let (title, detail, options) = if stuck { reviews::stuck_decision(r) } else { reviews::untouched_decision(r) };
         let who = |address: &str, name: &str| -> Option<crate::decisions::Who> {
             let t = crate::hc::get(address).filter(|t| t["state"] == "live")?;
             let name = if name.is_empty() { crate::hc::spoken_name(&t) } else { name.to_string() };
@@ -1095,8 +1135,8 @@ impl Hands for Real {
         };
         let base = crate::decisions::Raise { space: Some(r.space.clone()), who: who(&r.owner, &r.owner_name), why: "review".into(), text: title.clone(), detail, options };
         let (raised, _, told) = self.decisions.raise(base.clone());
-        // The reviewer is in it too: the answer goes to both.
-        if let Some(w) = who(&r.reviewer, &r.reviewer_name) {
+        // Stuck, the reviewer is in it too: the answer goes to both.
+        if stuck && let Some(w) = who(&r.reviewer, &r.reviewer_name) {
             self.decisions.raise(crate::decisions::Raise { who: Some(w), ..base });
         }
         let entry = crate::history::Entry {
@@ -1114,7 +1154,8 @@ impl Hands for Real {
         if told && raised.fresh {
             self.watches.raise(&r.owner, &crate::decisions::said(&r.owner_name, &title, None));
         }
-        eprintln!("[reviews] {}: stuck after {} rounds: {} for the user", r.key, r.rounds, raised.id);
+        let why = if stuck { format!("stuck after {} rounds", r.rounds) } else { "untouched for a day".into() };
+        eprintln!("[reviews] {}: {why}: {} for the user", r.key, raised.id);
         Some(raised.id)
     }
 
@@ -2134,6 +2175,92 @@ mod tests {
         prs.set_review(k, Some(old));
         bring(&prs, &reviews.path);
         assert_eq!(prs.get(k).unwrap().review.unwrap().base, "dev");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// A check a session named itself has its whole sentence as its name.
+    #[test]
+    fn r47b_its_reviewer_takes_back_a_check_named_in_several_words() {
+        let (reviews, _h, prs, _) = setup("r47b-holds");
+        into_dev(&prs);
+        found(&prs, &reviews, "t3", "shop");
+        let k = "o/app#12";
+        let reviewer = reviews.get(k).unwrap().reviewer;
+        prs.report_check(k, "Totals on dev", "after-merge", "only dev has the orders", "t3").unwrap();
+        let shown = reviews.request("show", k, None, "", Some(&reviewer)).unwrap()["on_dev"][0]["check"].as_str().unwrap().to_string();
+        // As the command line joins them (`text.join(" ")`).
+        let r = reviews.request("holds", k, None, &[shown.as_str(), "seed the orders and run it here"].join(" "), Some(&reviewer));
+        assert!(r.is_ok(), "{r:?}");
+    }
+
+    /// Agreed, then a push the tower hasn't seen, then the same reviewer agrees again.
+    #[test]
+    fn r47b_agreeing_again_after_a_push_doesnt_cover_it() {
+        let (reviews, _h, prs, _) = setup("r47b-again");
+        into_dev(&prs);
+        found(&prs, &reviews, "t3", "shop");
+        let k = "o/app#12";
+        let reviewer = reviews.get(k).unwrap().reviewer;
+        reviews.request("agree", k, None, "fine", Some(&reviewer)).unwrap();
+        github_says(&prs, |v| v["headRefOid"] = json!("fffffff1"));
+        let r = reviews.request("agree", k, None, "still fine", Some(&reviewer));
+        let now = reviews.get(k).unwrap();
+        assert!(r.is_err() || !matches!(now.status, reviews::Status::Agreed) , "{r:?} {:?} {}", now.status, now.agreed_sha);
+        assert_ne!(now.agreed_sha, "fffffff1");
+    }
+
+    /// Its reviewer found something, its session's turns end, and no fix ever
+    /// comes: after a day the user hears of it, once, on a card of its own
+    /// (a merge card would offer to merge what the reviewer found).
+    #[test]
+    fn r67_a_pr_whose_session_never_fixes_what_was_found_reaches_the_user() {
+        let (reviews, hands, prs, base) = setup("r67-never-fixed");
+        found(&prs, &reviews, "t3", "fix-login");
+        let k = "o/app#12";
+        reviews.request("report", k, Some(1), "The redirect loops", Some("t9")).unwrap();
+        lock(&hands.idle).extend(["t3".to_string(), "t9".to_string()]);
+        const HOUR: u64 = 60 * 60_000;
+        let start = crate::history::now_ms();
+        let hours = |from: u64, to: u64| {
+            for h in from * 6..to * 6 {
+                reviews.sweep_at(start + h * HOUR / 6);
+                if h % 12 == 0 {
+                    prs.found(&[("o/app".into(), 12)], "t3", "shop", Some("fix-login"), true); // its turn ended again
+                }
+            }
+        };
+        let cards = || lock(&hands.calls).iter().filter(|c| c.starts_with("raise ")).count();
+        let settled = || lock(&hands.calls).iter().filter(|c| c.starts_with("settle ")).count();
+        hours(1, 24);
+        assert_eq!(cards(), 0, "a day, not less");
+        // At work when the day is over: it may be on it.
+        lock(&hands.idle).remove("t3");
+        hours(24, 26);
+        assert_eq!(cards(), 0);
+        lock(&hands.idle).insert("t3".into());
+        // On hold, it is with the user already.
+        prs.set_held(k, Some(crate::into_dev::Held { words: "after the demo".into(), by: "mac".into(), at_ms: 1, card: true }));
+        hours(26, 28);
+        assert_eq!(cards(), 0);
+        prs.set_held(k, None);
+        hours(28, 90);
+        assert_eq!((cards(), settled()), (1, 0), "once, and it stays");
+        let merge = crate::decisions::Book::default().sync_merges(&crate::prscore::for_the_user(&prs.list(), true), 1).fresh;
+        assert!(merge.is_empty(), "one card, not a second one to merge it");
+        let r = reviews.get(k).unwrap();
+        assert_eq!(r.status, reviews::Status::Changes, "a fix still goes to its reviewer");
+        let (title, detail, options) = reviews::untouched_decision(&r);
+        assert!(title.ends_with("found in PR #12 (o/app): The redirect loops") && detail.contains("shop (t3)"), "{title} / {detail}");
+        assert!(options[0].pick && options[0].text.contains("tower review fixed o/app#12"), "{options:?}");
+        // Its session says it is fixed: the card is over, and nothing it left behind keeps the next one away.
+        reviews.request("fixed", k, None, "no loop any more", Some("t3")).unwrap();
+        assert_eq!((settled(), reviews.get(k).unwrap().untouched), (1, None));
+        let told = || lock(&hands.notes).iter().filter(|(to, _)| to == "t3").count();
+        let before = told();
+        reviews.request("report", k, Some(1), "It still loops on Safari", Some("t9")).unwrap();
+        assert_eq!(told(), before + 1, "its session is told as ever");
+        let r = reviews.get(k).unwrap();
+        assert!(!r.left_alone(r.updated_ms + 24 * HOUR - 1) && r.left_alone(r.updated_ms + 24 * HOUR));
         let _ = std::fs::remove_dir_all(base);
     }
 }

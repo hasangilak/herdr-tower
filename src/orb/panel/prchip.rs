@@ -475,7 +475,8 @@ impl Panel {
         let lines = self.merge_lines(d, cx);
         let run = self.run_of(d, cx);
         let acts = merge_acts(&lines, self.acts(cx).chain.contains(&d.id), run.as_ref());
-        let auto_on = self.tower.read(cx).s("auto_merge").as_bool().unwrap_or(false);
+        let auto = |k: &str| self.tower.read(cx).s(k).as_bool().unwrap_or(false);
+        let reach = crate::prscore::Reach::of(auto("auto_merge"), auto("auto_merge_asked"));
         let running = run.as_ref().filter(|r| !r.over);
         let active = lines.iter().find(|l| l.step != Step::Idle).filter(|_| running.is_none());
         let mut rows = v_flex().gap(px(6.0));
@@ -571,7 +572,7 @@ impl Panel {
                                 }))),
                         )
                     }))
-                    .children(crate::prscore::auto_line(&l.pr, auto_on).map(|line| div().text_size(px(12.0)).line_height(px(16.0)).text_color(g.faint).child(line)))
+                    .children(crate::prscore::auto_line(&l.pr, reach).map(|line| div().text_size(px(12.0)).line_height(px(16.0)).text_color(g.faint).child(line)))
                     // Where the tower's chain has it.
                     .children(running.and_then(|r| r.line(&l.key)).map(|line| {
                         let color = if line.starts_with("back to you") { ROSE } else if line == "merged" { CYAN } else { AMBER };

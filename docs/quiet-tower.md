@@ -1975,7 +1975,8 @@ once after `tower space review … off`.
 **A reviewer that stops without a word** would hide its PR from the user for
 as long as its session stays open. So one that sits idle for half an hour
 while its review waits for it (`reviewing`: not while the PR's session fixes
-what it found, nor while a message is on its way to either) is ended, and
+what it found, nor while a message is on its way to either, nor while its
+account is at its limit and the failover looks for another) is ended, and
 another opens in its place at the same round, told what the first had
 reported (`Book::replace`, step `replaced`). Once a review: when that one
 goes silent too, the review ends and the PR is the user's, with why on its
@@ -1987,6 +1988,15 @@ review again allows one more. The half hour is counted by the daemon's looks,
 two minutes at most each, so a night the Mac slept doesn't count. A reviewer
 whose turn never ends isn't silent and isn't replaced; one whose turn ended
 with a shell of its own still running is, after the same half hour.
+
+**A finding nobody touches** hid its PR as well: its session told, stopped,
+and never on it again. A day after the last commit, report or word of the
+session (`Review::left_alone`, by the clock) the user is asked, once, on one
+card (`reviews::untouched_decision`: have it fixed, close the PR, leave it),
+whose answer goes to the session. Not while that session works, nor for a PR
+on hold. The review stays open, so there is no merge card beside it and a fix
+still goes to its reviewer; the first push, word or report settles the card
+(`Book::touched`), and another day of nothing after that is a new one.
 
 ### The store and the commands
 
@@ -2339,7 +2349,17 @@ one are in `src/into_dev.rs`.
   merges stays unknown) half an hour long, while it answers for others: at
   that commit it is the user's, with what failed
   (`AutoMerger::waits_for_github`). With GitHub down or the Mac offline
-  nothing counts;
+  nothing counts, nor with that part of it down: how a PR stands, whether it
+  merges and its files are each asked apart, and the trouble is the PR's own
+  only when GitHub says so (a diff that is too long) or answers the same
+  about another PR (`its_own`; with one PR alone, its words decide);
+- a check its head commit had that is gone from GitHub's list and isn't back
+  after fifteen minutes with nothing else running (`prs::Had`): the merge
+  waits for it until then, across restarts, and is never made on the checks
+  that are left. A new commit starts afresh;
+- a PR whose files GitHub doesn't list in full (`prs::read_files` reads all
+  pages; `prscore::UNLISTED`): nobody can clear that. When the list couldn't
+  be read, or a push came between, it is read again instead;
 - a PR into dev in a repo that ships from nowhere else: dev is its main
   branch and it has no branch named main, master, prod, production, release
   or live (`prs::has_prod_branch`), so a merge may be a release;
@@ -2360,18 +2380,29 @@ words). A session, anything a session started, and a tower on a note of the
 tower's are refused, and so is a caller the tower can't name (no
 `HC_TERMINAL_ID`, or Herdr doesn't answer): it isn't taken for the user.
 The card's buttons on the Mac and the phone are the user's as ever, and so is
-what a window's button for driving or for the bug queue runs
+what a window's button for auto-merge, for driving or for the bug queue runs
 (`peers::pressed`: the windows keep the `HC_TERMINAL_ID` of whatever
-restarted them, so they don't pass it on). Anyone may hold a PR. This keeps
-a session or a tower from lifting a hold by mistake; it is no lock: a
-program that hides where it runs (`hc run --no-parent`, another terminal's
-id) passes for the user.
+restarted them, so they don't pass it on). Anyone may hold a PR. Switching
+auto-merge on (`tower automerge on`, or a yes on its card) takes their word
+too; switching it off is anyone's. This keeps a session or a tower from
+lifting a hold by mistake; it is no lock: a program that hides where it runs
+(`hc run --no-parent`, another terminal's id) passes for the user.
 
-**Said once.** `[prs] auto_merge` covers more than the older
+**Holds don't undo each other.** A merge card's hold (`Held::card`) neither
+replaces nor ends one set on the PR itself, and letting the card go ends only
+the card's own. A later `tower deploys wait` doesn't shorten one that lasts
+longer or stands until "go", and keeps the repos of the one it replaces.
+
+**Asked once, and waited for.** `[prs] auto_merge` covers more than the older
 `auto_merge_low_risk` did, and is on by default. So the first start after
-the update says on a card what the tower merges from now on, with "Keep it
-on" and "Turn it off" (`daemon::automerge::say_wider`). Not on a fresh
-install, nor when `auto_merge` is already set or an old off stands.
+the update asks on a card, with "Turn it on" and "Turn it off"
+(`daemon::automerge::say_wider`), and until it is answered nothing wider is
+merged (`prscore::Reach::Asked`): low-risk PRs as before where they were
+merged before, else none. Dismissing the card is no yes; Settings and `tower
+automerge on|off` answer it too, and close it. Nobody is asked on a fresh
+install, nor when `auto_merge` is already set or an old off stands. A PR's
+session is asked how it validated it only while its answer could lead to a
+merge.
 
 **The reviewer rules on each flag.** Each reason of a score has a
 source (`Score::from`): `word` (its title says "aws"), `path` (a file
@@ -2457,11 +2488,15 @@ first failure shows are in already.
 
 **Checks only dev can run.** A planned check with `"when": "after_merge"`,
 or one its session reports `after-merge` with why, doesn't hold the merge
-(`prscore::AFTER`). A test, a build or a type check can't be put off so
-(`into_dev::claim`), nor one that names a local run (`npm run dev`, a dev
-container, localhost), nor one not run for what it costs (time, a budget),
-and the reviewer can take one back, which its session can't undo: `tower review holds
-<pr> <check> "<how it can run now>"`. A plain `not-run` holds the merge,
+(`prscore::AFTER`). Each needs its reason, and the reason has to say what
+only dev has that the check needs (its data, its keys, the deployed app); in
+a plan that is the check's `"why"`. "It isn't deployed yet" is none. A check
+that names a test, a build or a type check can't be put off so, whatever else
+it says (`into_dev::claim`), nor one that names a local run (`npm run dev`, a
+dev container, localhost), nor one not run for what it costs (time, a
+budget), and the reviewer can take one back, which its session can't undo:
+`tower review holds <pr> <check> "<how it can run now>"` (a check's name may
+have several words). A plain `not-run` holds the merge,
 and the session is told how to say that only dev can show it.
 
 After the merge, whoever made it, the tower follows those checks

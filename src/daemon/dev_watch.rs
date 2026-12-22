@@ -261,7 +261,7 @@ impl DevWatch {
         }
         if said.starts_with(KEEP) && !b.revert.is_empty() {
             // The one that reverts it isn't merged over their word.
-            self.prs.set_held(&b.revert, Some(crate::into_dev::Held { words: format!("{said}: {}", b.line()), by: "your answer on the card".into(), at_ms: crate::history::now_ms() }));
+            self.prs.set_held(&b.revert, Some(crate::into_dev::Held { words: format!("{said}: {}", b.line()), by: "your answer on the card".into(), at_ms: crate::history::now_ms(), card: false }));
         }
         let n = b.pr.rsplit_once('#').map(|(_, n)| n).unwrap_or("");
         self.change(repo, base, |b| b.to("handed"));

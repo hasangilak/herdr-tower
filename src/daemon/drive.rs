@@ -78,8 +78,8 @@ pub struct Look<'a> {
     /// The live plans, as the state carries them.
     pub plans: &'a [Value],
     pub prs: &'a [Pr],
-    /// `[prs] auto_merge`.
-    pub auto_merge: bool,
+    /// How far `[prs] auto_merge` goes now.
+    pub auto_merge: crate::prscore::Reach,
     /// The decisions open in a space, or of its sessions, those on hold too.
     pub waits: &'a dyn Fn(&str, &[&str]) -> Vec<(String, String)>,
     /// The bug spaces about to be closed.
@@ -133,7 +133,7 @@ pub fn near(accounts: &Value, stop: f64, now: u64) -> Option<String> {
 /// A PR of the space: on its way without the tower (`true`), or open with
 /// nobody on it. None: closed, or its card waits for the user. `since`:
 /// since when it has waited for the same thing.
-fn stands(p: &Pr, auto: bool, since: &mut dyn FnMut(&str) -> u64, now: u64) -> Option<(bool, String)> {
+fn stands(p: &Pr, auto: crate::prscore::Reach, since: &mut dyn FnMut(&str) -> u64, now: u64) -> Option<(bool, String)> {
     let n = format!("PR #{}", p.number);
     if !p.open() {
         if !crate::into_dev::owing(p) {
@@ -867,7 +867,7 @@ pub(super) mod tests {
                 ledger: &self.ledger,
                 plans: &[],
                 prs: &self.prs,
-                auto_merge: true,
+                auto_merge: crate::prscore::Reach::On,
                 waits: &waits,
                 closing: &BTreeSet::new(),
                 near: self.near.clone(),
@@ -1368,6 +1368,32 @@ pub(super) mod tests {
         assert_eq!((s.notes(), s.view()), (0, Value::Null));
     }
 
+    /// The tower may not merge it before the user has answered what
+    /// auto-merge covers now: then it is on its card, not on its way.
+    #[test]
+    fn a_pr_that_waits_for_the_auto_merge_answer_is_the_users() {
+        use crate::prscore::Reach;
+        let pr = Pr {
+            number: 7,
+            base: "dev".into(),
+            head_sha: "h1".into(),
+            state: "open".into(),
+            mergeable: "mergeable".into(),
+            waiting: true,
+            checks: crate::prs::Checks { state: "passing".into(), passed: 1, total: 1, ..Default::default() },
+            review: Some(crate::reviews::Brief { status: "agreed".into(), base: "dev".into(), sha: "h1".into(), rounds: 1, ..Default::default() }),
+            score: Some(crate::prscore::Score { line: crate::prscore::LOW_LINE.into(), sha: "h1".into(), ..Default::default() }),
+            impact: Some(crate::impact::Impact { sha: "h1".into(), ..Default::default() }),
+            validation: Some(crate::prscore::Validation { checks: vec![crate::prscore::Check { id: "c1".into(), what: "It works".into(), status: "passed".into(), ..Default::default() }], ..Default::default() }),
+            ..Default::default()
+        };
+        let line = |reach| stands(&pr, reach, &mut |_| T, T).map(|(_, l)| l);
+        assert_eq!(line(Reach::On).as_deref(), Some("PR #7: the tower merges it"));
+        for reach in [Reach::Asked { low_risk: false }, Reach::Asked { low_risk: true }, Reach::Off] {
+            assert_eq!(line(reach), None, "{reach:?}");
+        }
+    }
+
     // ---- third review of #52 ----
 
     fn r52_steps_go_out(tag: &str, stop: impl Fn(&mut Shop, u64)) -> bool {
@@ -1634,7 +1660,7 @@ pub(super) mod tests {
         let plans: Vec<Value> = state["plans_live"].as_array().cloned().unwrap_or_default();
         let now = crate::history::now_ms();
         for (act, at) in [(false, now), (true, now + 20_000), (true, now + 120_000)] {
-            d.look(&Look { sessions: &sessions, towers: &towers, queued: &BTreeMap::new(), ledger: &ledger, plans: &plans, prs: &prs, auto_merge: true, waits: &waits, closing: &BTreeSet::new(), near: None, bugs_paused: false, act, now: at });
+            d.look(&Look { sessions: &sessions, towers: &towers, queued: &BTreeMap::new(), ledger: &ledger, plans: &plans, prs: &prs, auto_merge: crate::prscore::Reach::On, waits: &waits, closing: &BTreeSet::new(), near: None, bugs_paused: false, act, now: at });
         }
         println!("R52 replay: {} sessions, {} towers, {} notes within two minutes", sessions.len(), towers.len(), lock(&hands.0.notes).len());
         let i = lock(&d.inner);

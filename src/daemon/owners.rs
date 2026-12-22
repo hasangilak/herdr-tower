@@ -358,20 +358,20 @@ mod tests {
         let prs = Prs::at(gh.with_file_name("prs.json"), gh.clone());
         let terminal = |a: &str| (a == "t3").then(|| json!({"address": "t3", "name": "ctx-api", "labels": {"where": "ctx / ctx-api"}}));
         let opening = |_: &crate::prs::Pr| Some(("reviewing".to_string(), String::new(), String::new()));
-        let v = super::super::track_request(&prs, "o/app#41", Some("t3"), None, None, &terminal, &opening).unwrap();
+        let v = super::super::track_request(&prs, "o/app#41", Some("t3"), None, None, &terminal, &|_| crate::peers::Caller::Unknown, &opening).unwrap();
         assert_eq!((v["how"].as_str(), v["session"].as_str(), v["space"].as_str(), v["waiting"].as_bool()), (Some("tracked"), Some("t3"), Some("ctx"), Some(true)));
         let line = v["line"].as_str().unwrap();
         assert!(line.contains("in ctx") && line.contains("its reviewer is opening") && line.contains("merge card follows"), "{line}");
         // The caller's when no session is given; refused with none, or an unknown one.
-        let v = super::super::track_request(&prs, "https://github.com/o/app/pull/41", None, Some("other"), Some("t3"), &terminal, &opening).unwrap();
+        let v = super::super::track_request(&prs, "https://github.com/o/app/pull/41", None, Some("other"), Some("t3"), &terminal, &|_| crate::peers::Caller::Unknown, &opening).unwrap();
         assert_eq!((v["how"].as_str(), v["space"].as_str()), (Some("moved"), Some("other")));
-        let e = super::super::track_request(&prs, "o/app#41", None, None, None, &terminal, &opening).unwrap_err().to_string();
+        let e = super::super::track_request(&prs, "o/app#41", None, None, None, &terminal, &|_| crate::peers::Caller::Unknown, &opening).unwrap_err().to_string();
         assert!(e.contains("--session"), "{e}");
-        let e = super::super::track_request(&prs, "o/app#41", Some("t99"), None, None, &terminal, &opening).unwrap_err().to_string();
+        let e = super::super::track_request(&prs, "o/app#41", Some("t99"), None, None, &terminal, &|_| crate::peers::Caller::Unknown, &opening).unwrap_err().to_string();
         assert!(e.contains("no session t99"), "{e}");
         // One its session merged before the tower saw it: on the release track, no review.
         serve(&gh, 47, "feat/old", "MERGED");
-        let v = super::super::track_request(&prs, "o/app#47", Some("t3"), None, None, &terminal, &|_| None).unwrap();
+        let v = super::super::track_request(&prs, "o/app#47", Some("t3"), None, None, &terminal, &|_| crate::peers::Caller::Unknown, &|_| None).unwrap();
         let line = v["line"].as_str().unwrap();
         assert_eq!(v["how"].as_str(), Some("recorded"));
         assert!(line.contains("release track only") && line.contains("no review: it is merged") && !line.contains("merge card"), "{line}");

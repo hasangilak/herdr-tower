@@ -509,7 +509,7 @@ The state (`GET /v1/state`, event `state`):
                "owner": "t58", "owner_name": "b2c tickets mediaroom",
                "reviewer": "t61", "reviewer_name": "b2c-tickets-review-eyz-mediaroom-serverless-1250",
                "status": "changes", "rounds": 2, "critical": 2, "line": "the totals still lose cents",
-               "decision": null, "created_ms": 1794238300000, "updated_ms": 1794238900000, "ended_ms": null,
+               "decision": null, "untouched": null, "created_ms": 1794238300000, "updated_ms": 1794238900000, "ended_ms": null,
                "chip": "Review: 2 critical, round 2", "…": "and its steps"}]
 }
 ```
@@ -826,7 +826,9 @@ show more). Show `score.line` on the chip and the merge card's row (amber
 when `needs_review`); a merge decision's `prs[]` carry it too, and a PR
 that needs review has its line among the merge's `warnings`. The state's
 `auto_merge` says whether the tower merges PRs into dev itself (`tower
-automerge`, on by default): then one whose reviewer agreed and whose CI
+automerge`, on by default; while `auto_merge_asked` is true the user hasn't
+said yet whether it may merge more than it did: show the switch off, with
+that, until its decision is answered): then one whose reviewer agreed and whose CI
 passes is merged by the tower (`merged_by: "tower"`, `auto`) and is no
 merge decision while it is on its way. What stays the user's (a migration,
 secrets, money, deleted data, a merge that reaches outside dev, a break
@@ -836,7 +838,9 @@ reviewer's word on a flag: `{kind, real, vouched, reason, by, sha, at_ms}`;
 `vouched`, `checked` or `dev-only`: it does that and may go into dev),
 `behind` (the PRs it goes into dev with: `{with, done, waits, yours}`),
 `dev_broken` (its dev is broken since a merge of the tower's, and it waits:
-"Deploy fails since #12"), `held` (`{words, by, at_ms}`: the user's hold) and, merged
+"Deploy fails since #12"), `held` (`{words, by, at_ms, card}`: the user's hold,
+`card` when it was set on its merge card), `had` (`{sha, names, gone, since_ms,
+late}`: the checks its head commit has had, and which are gone) and, merged
 with checks left for dev, `follow` (`{state, since_ms, failed, why}`; state
 `deploying`, `asked`, `fixing`, `handed` or `done`; also `reminded_ms`, and
 `card`, the id of the decision once one that still fails is the user's). A check's `status` may

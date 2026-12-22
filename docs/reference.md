@@ -510,7 +510,11 @@ nothing between them: it sends the PR's session one short note per round
 shows the review on the PR's chip and the merge card ("Reviewing…",
 "Review: 2 critical, round 2", "Review: agreed"), and after three rounds
 without agreement puts it to you as one decision ("Side with the owner",
-"Side with the reviewer", "I'll look"), whose answer goes to both. Merging
+"Side with the reviewer", "I'll look"), whose answer goes to both. When the
+session stops and nobody touches what the reviewer found for a day (no
+commit, no word, no other report), that comes to you once, on one card
+("Have it fixed", "Close the PR", "Leave it"), gone as soon as somebody does.
+Merging
 stays yours: a review that isn't agreed is said on the merge card, never
 in the way. Agreed, the PR merged or closed, the space closed or its
 review turned off, the reviewer ends; the record stays (`tower review`).
@@ -524,12 +528,16 @@ money, new dependencies, security) or **Low risk**, with why. The real PR
 carries its prediction's score, read again on its own files, on its row of
 the merge card. With **auto-merge** on (Settings → Pull requests, `tower
 automerge off` turns it off) the tower merges a PR into dev itself once its
-reviewer agrees and its CI passes. These stay yours: a database migration,
+reviewer agrees and its CI passes. After an update that widens what it merges
+it asks you on a card first, and until you answer it merges no more than
+before. These stay yours: a database migration,
 secrets, money, deleting data, a merge that by itself changes production or
 anything outside dev, a break nobody has adapted, a
 PR you hold (`tower pr hold <pr> "<words>"`, or Hold on its card; `tower pr
 go <pr>` lets it go), one with a check that failed or could have run and
-didn't, and every merge into main or prod. The PR's reviewer says of each
+didn't, one with a check that disappeared from GitHub and wasn't back in
+fifteen minutes, one whose files GitHub doesn't list in full, and every merge
+into main or prod. The PR's reviewer says of each
 flag whether the change really does that, and why, before it agrees. A
 cleared one holds nothing, and neither does an auth change it checked itself
 (naming what), infrastructure or deploy code whose merge changes nothing
@@ -550,7 +558,8 @@ validate`; from any other session it is refused); what it doesn't report
 counts as not run. A PR with a check that failed or
 wasn't run is never merged by the tower, and its merge card says which are
 missing. A check that only dev can show, once the PR is merged and deployed
-there, is `after-merge`: it doesn't hold the merge, and once dev has the PR
+there, is `after-merge`, with what only dev has that it needs (a test, a
+build or a type check never is): it doesn't hold the merge, and once dev has the PR
 the tower asks the session to run it there and report. If it fails, the
 session fixes it or reverts the PR. A PR found before the planner predicted it (a follow-up opened
 while the plan is revised) takes the prediction a later revision adds for
