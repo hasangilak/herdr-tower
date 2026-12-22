@@ -3486,6 +3486,33 @@ mod tests {
         assert_eq!(b.waits_on_raised("t12t", 5 * MIN), None);
     }
 
+    /// What the brain asks for a turn that may wait goes into the merge card
+    /// only when no word of it is more than that merge.
+    #[test]
+    fn only_a_question_made_of_nothing_but_the_merge_goes_into_its_card() {
+        const ONE: &str = "PR #12 is ready: https://github.com/acme/shop/pull/12";
+        let is = |asked: &str, message: &str| merge_asked(crate::questions::DOES_WAIT, asked, 1, message, "acme/shop", 12);
+        let merges = ["Merge PR #12?", "Merge PR #12 into main now?", "Shall I merge #12?", "Should it be merged?", "Merge it?", "Can you merge acme/shop#12, please?", "Merge shop#12 into dev?", "Merge https://github.com/acme/shop/pull/12?"];
+        for m in merges {
+            assert!(is(m, ONE), "{m}");
+            assert!(!merge_asked(crate::questions::DOES_WAIT, m, 2, ONE, "acme/shop", 12), "one of two questions: {m}");
+            assert!(!is(&format!("{m}…"), ONE), "cut short: {m}");
+            // One word more, wherever it stands.
+            for more in ["or", "oder", "close", "without", "not", "don't", "after", "once", "approve", "delete", "production", "tonight", "13", "#13", "yourself"] {
+                let words: Vec<&str> = m.split(' ').collect();
+                for at in 0..=words.len() {
+                    let mut w = words.clone();
+                    w.insert(at, more);
+                    assert!(!is(&w.join(" "), ONE), "{}", w.join(" "));
+                }
+            }
+        }
+        // It isn't that PR, or can't be told.
+        for (asked, message) in [("Merge it?", "Nothing to do for #12. #13 is ready."), ("Merge it?", "It is ready."), ("Merge #1?", ONE), ("Merge #120?", ONE), ("Merge https://github.com/acme/docs/pull/12?", ONE), ("Approve it?", ONE), ("Now?", ONE), ("", ONE)] {
+            assert!(!is(asked, message), "{asked} | {message}");
+        }
+    }
+
     #[test]
     fn keys_read_the_same_thing_the_same() {
         assert_eq!(normalise("  Should I   deploy to PRODUCTION?! "), "should i deploy to production");
@@ -4988,32 +5015,5 @@ mod tests {
         let v = d.view(false);
         assert_eq!((v["state"].as_str(), v["answer"].as_str(), v["closed_ms"].as_u64()), (Some("answered"), Some("go ahead"), Some(2 * MIN)));
         assert!(d.row().ends_with("-> answered: go ahead"), "{}", d.row());
-    }
-
-    /// What the brain asks for a turn that may wait goes into the merge card
-    /// only when no word of it is more than that merge.
-    #[test]
-    fn only_a_question_made_of_nothing_but_the_merge_goes_into_its_card() {
-        const ONE: &str = "PR #12 is ready: https://github.com/acme/shop/pull/12";
-        let is = |asked: &str, message: &str| merge_asked(crate::questions::DOES_WAIT, asked, 1, message, "acme/shop", 12);
-        let merges = ["Merge PR #12?", "Merge PR #12 into main now?", "Shall I merge #12?", "Should it be merged?", "Merge it?", "Can you merge acme/shop#12, please?", "Merge shop#12 into dev?", "Merge https://github.com/acme/shop/pull/12?"];
-        for m in merges {
-            assert!(is(m, ONE), "{m}");
-            assert!(!merge_asked(crate::questions::DOES_WAIT, m, 2, ONE, "acme/shop", 12), "one of two questions: {m}");
-            assert!(!is(&format!("{m}…"), ONE), "cut short: {m}");
-            // One word more, wherever it stands.
-            for more in ["or", "oder", "close", "without", "not", "don't", "after", "once", "approve", "delete", "production", "tonight", "13", "#13", "yourself"] {
-                let words: Vec<&str> = m.split(' ').collect();
-                for at in 0..=words.len() {
-                    let mut w = words.clone();
-                    w.insert(at, more);
-                    assert!(!is(&w.join(" "), ONE), "{}", w.join(" "));
-                }
-            }
-        }
-        // It isn't that PR, or can't be told.
-        for (asked, message) in [("Merge it?", "Nothing to do for #12. #13 is ready."), ("Merge it?", "It is ready."), ("Merge #1?", ONE), ("Merge #120?", ONE), ("Merge https://github.com/acme/docs/pull/12?", ONE), ("Approve it?", ONE), ("Now?", ONE), ("", ONE)] {
-            assert!(!is(asked, message), "{asked} | {message}");
-        }
     }
 }
