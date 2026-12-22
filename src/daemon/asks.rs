@@ -4918,6 +4918,10 @@ mod tests {
             (ONE_PR, vec!["Merge PR #12 and deploy it?"]),
             (ONE_PR, vec!["Merge PR #12, once the bank has confirmed?"]),
             (ONE_PR, vec!["Merge PR #12 into the release branch?"]),
+            // (What it sets off, as the model puts it: to be read before the merge.)
+            (ONE_PR, vec!["Merge PR #12? Merging it deletes the old prices."]),
+            (ONE_PR, vec!["Merge PR #12? All customers then get a mail about the new prices."]),
+            (ONE_PR, vec!["Merge PR #12, and confirm that the old prices can go?"]),
             (ONE_PR, vec!["Merge PR #13 now?"]),
             (TWO_PRS, vec!["Merge it now?"]),
             (TWO_PRS, vec!["You need to do nothing for #12. Merge #13 now?"]),
@@ -4932,7 +4936,7 @@ mod tests {
             }
         }
         // Only the merge, though the PR is named in the message alone: in its card.
-        for words in ["Merge PR #12 into main?", "Merge it now?", "Should acme/shop#12 be merged now?", "Can you merge https://github.com/acme/shop/pull/12, please?"] {
+        for words in ["Merge PR #12?", "Merge PR #12 into main?", "Merge it now?", "Should acme/shop#12 be merged now?", "Can you merge https://github.com/acme/shop/pull/12, please?"] {
             let (a, d, user) = deciding(|| crate::tell::Level::Decisions);
             d.sync_prs(&[shop_pr(12, "main", None)]);
             let id = brain_reads(&a, ONE_PR, &[words]);
