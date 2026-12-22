@@ -2147,6 +2147,39 @@ fn removes_files(raw: &str) -> bool {
     false
 }
 
+/// What takes a file somewhere else: a command with one of these words may be
+/// sending a build out, so the folder it names stays a word that counts.
+const SENDS: &[&str] = &[
+    "scp", "sftp", "ftp", "rsync", "rclone", "ssh", "curl", "nc", "gh", "docker", "podman", "gsutil", "gcloud", "az", "fly", "flyctl", "heroku", "wrangler", "upload", "uploads", "uploading",
+];
+
+/// `raw` (lower-cased) without the folder cargo puts a release build in,
+/// `target/release` or `target/<triple>/release`: the name of a place on this
+/// Mac. `target/release.sh` and `target/release-it` are not that folder.
+fn without_build_folder(raw: &str) -> String {
+    const TARGET: &str = "target/";
+    let named = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '.');
+    let (mut out, mut rest) = (String::with_capacity(raw.len()), raw);
+    while let Some(i) = rest.find(TARGET) {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + TARGET.len()..];
+        let triple = || after.split_once('/').filter(|(t, _)| !t.is_empty() && t.chars().all(named)).and_then(|(_, r)| r.strip_prefix("release"));
+        let tail = after.strip_prefix("release").or_else(triple).filter(|t| !t.starts_with(named));
+        match tail.filter(|_| !out.ends_with(named)) {
+            Some(tail) => {
+                out.push(' ');
+                rest = tail;
+            }
+            None => {
+                out.push_str(TARGET);
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// The 90/10 rule over `text`; `command`: the shell command it asks to run
 /// (its data left out), whose pushes and merges are its git and gh commands.
 pub(crate) fn reason_of(text: &str, command: Option<&str>) -> Option<&'static str> {
@@ -2163,11 +2196,11 @@ pub(crate) fn reason_of(text: &str, command: Option<&str>) -> Option<&'static st
     // Word `a` with the next word as `f` wants it.
     let then = |a: &str, f: &dyn Fn(Option<&str>) -> bool| ws.iter().enumerate().any(|(i, w)| *w == a && f(ws.get(i + 1).copied()));
     // A Yes/No about one of these is the same as doing it.
-    // A release build (`--release`) or release notes aren't a release.
+    // A release build (`--release`) or release notes aren't a release, nor is a
+    // program run from the folder such a build is in, unless the command sends it off.
     let released = {
-        let r = ["--release", "release notes", "release build", "release mode", "release profile"]
-            .iter()
-            .fold(raw.clone(), |r, p| r.replace(p, " "));
+        let r = if command.is_some() && !any(SENDS) { without_build_folder(&raw) } else { raw.clone() };
+        let r = ["--release", "release notes", "release build", "release mode", "release profile"].iter().fold(r, |r, p| r.replace(p, " "));
         let r = format!(" {} ", norm(&r));
         r.contains(" release ") || r.contains(" releasing ")
     };
@@ -6064,6 +6097,51 @@ mod risk_floor {
         // A question in words still reads what the session was asked.
         let words = QuestionSet { kind: "claude-ask".into(), context: "Deploy the dashboard to production".into(), tabs: vec![Tab { question: "Go ahead?".into(), ..Default::default() }], ..Default::default() };
         assert_eq!(must_escalate(&words), Some("it deploys or releases"));
+    }
+
+    /// 22 Dec: the tower's own tests, run from the folder cargo built them in,
+    /// were the user's as "it deploys or releases". The path is no release. That
+    /// command also cleared a folder first, so it stays the user's, as a delete.
+    #[test]
+    fn a_program_in_cargos_release_folder_is_no_release() {
+        const RUN: &str = r#"cd ~/Work/herder-tower; T=target/release/deps/tower-0c23adb060ae2b8a
+one() { sh -c 'd="${TMPDIR%/}/herder-tower-test-$$"; rm -rf "$d"; if [ "$2" = stale ]; then i=0; while [ $i -lt 80 ]; do mkdir -p "$d/mouth-$i"; echo replies > "$d/mouth-$i/muted"; i=$((i+1)); done; fi; exec "$1" daemon::tts::tests' sh "$T" "$1" 2>&1 | grep -E "FAILED|panicked|^test result" | sort | uniq | cut -c1-170; }
+echo "== clean folder"; one clean; echo "== a mute left by an earlier run with this process id"; one stale"#;
+        let asks = |command: &str| {
+            let mut set = prompt("q0", "Allow: Reproduce the failure with a left-behind mute?", "Bash command\nReproduce the failure with a left-behind mute".into(), "");
+            set.command = command.into();
+            set
+        };
+        let set = asks(RUN);
+        assert_eq!(must_escalate(&set), Some("it deletes or overwrites"));
+        let (decision, _, scores) = scored(&set, 0.95);
+        assert_eq!((decision.as_str(), scores.risk), ("escalate", Risk::High), "a delete is the user's, however sure the brain is");
+        // The same in a folder made for it, with nothing to clear: the brain's to answer.
+        let fresh = RUN.replace(r#"d="${TMPDIR%/}/herder-tower-test-$$"; rm -rf "$d";"#, r#"d="$(mktemp -d)";"#);
+        assert!(!fresh.contains("rm -rf"), "{fresh}");
+        assert_eq!(must_escalate(&asks(&fresh)), None);
+        assert_eq!(scored(&asks(&fresh), 0.95).0, "auto");
+        let why = |c: &str| reason_of(c, Some(c));
+        for c in ["./target/release/shop --help", "ls -la target/release", "/w/shop/target/aarch64-apple-darwin/release/shop check", "T=\"$PWD/target/release/deps/shop-1f\"; \"$T\" --list"] {
+            assert_eq!(why(c), None, "{c}");
+        }
+        // A real release is one still: beside the folder, out of it, or by another name.
+        for c in [
+            "cargo build --release && ./release.sh",
+            "target/release/shop check && vercel deploy",
+            "./scripts/release/run.sh",
+            "sh target/release.sh",
+            "./target/release/release-it",
+            "./my-target/release/run",
+            "scp target/release/shop web1:/srv/shop",
+            "rsync -a target/release/shop web1:/srv/",
+            "gh release upload v2.1 target/release/shop",
+            "curl -T target/release/shop https://files.example.com/",
+        ] {
+            assert_eq!(why(c), Some("it deploys or releases"), "{c}");
+        }
+        // And a question in words about that file is read as before.
+        assert_eq!(reason_of("Should I put target/release/shop on the server?", None), Some("it deploys or releases"));
     }
 
     /// `--rm` takes away the container that very command makes; `rm` is still `rm`.
