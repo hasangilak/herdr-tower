@@ -5,7 +5,9 @@
 //!   (`ask_text`): bring the branch up to date with its base, resolve the
 //!   conflicts keeping what both sides meant, run its checks again, push.
 //!   A session that is gone: another of the space in the PR's repo, else one
-//!   started there (the daemon's `fixes`).
+//!   started there (the daemon's `fixes`). That one is told whose branch it
+//!   is, and to work on it in a worktree of its own (`own_worktree`): it has
+//!   a branch, and work, of its own.
 //! - **Only while it is true, once per head**: GitHub's "unknown" (still
 //!   working out whether it merges) is no conflict. A notice still waiting
 //!   in the session's queue when the PR merges cleanly again is taken back,
@@ -144,18 +146,45 @@ pub fn step(pr: &Pr, now: u64, unread: bool) -> Act {
     Act::Nothing
 }
 
-/// What its session is told (`tries`: this is the second time).
-pub fn ask_text(pr: &Pr, what: &str, tries: u32, key: &str) -> String {
+/// What no session asked to repair a PR may do, whoever it is.
+pub const NEVER: &str = "No force push, no rebase, and merge nothing into the base yourself";
+
+/// What a session that isn't the PR's own is told of where to
+/// work. Without it, it merged the base into the branch it was on, its own,
+/// and pushed that.
+fn own_worktree(pr: &Pr) -> String {
+    let (n, repo) = (pr.number, &pr.repo);
+    let folder = format!("../{}-pr-{n}", crate::prscore::folder_name(repo));
+    let (first, head) = match pr.head.trim() {
+        "" => (format!(" Its branch is what `gh pr view {n} --repo {repo} --json headRefName` says."), "<branch>"),
+        h => (String::new(), h),
+    };
+    format!(
+        " It isn't your PR: its own session is gone, and you take it over.{first} Work on it in a worktree of its own: `git fetch origin {head}`, \
+         then `git worktree add -b fix-pr-{n} {folder} origin/{head}`, and do everything below in that folder. \
+         Leave the branch you are on and your uncommitted work as they are. Push only to the PR's branch: `git push origin HEAD:{head}`."
+    )
+}
+
+/// What a session is told (`tries`: this is the second time). `own`: it is
+/// the PR's own session, on its branch.
+pub fn ask_text(pr: &Pr, what: &str, tries: u32, key: &str, own: bool) -> String {
     let base = if pr.base.is_empty() { "its base" } else { &pr.base };
     let why = match what {
         "conflicts" => format!("conflicts with {base}"),
         _ => format!("is behind {base}, and the repo wants branches up to date before they merge"),
     };
-    let again = if tries > 1 { " Your last update didn't fix it: GitHub still says so." } else { "" };
-    let resolve = if what == "conflicts" { ", resolve the conflicts keeping what both sides meant (yours and what landed on the base)" } else { "" };
+    let again = match (tries > 1, own) {
+        (false, _) => "",
+        (_, true) => " Your last update didn't fix it: GitHub still says so.",
+        (_, false) => " The last update didn't fix it: GitHub still says so.",
+    };
+    let resolve = if what == "conflicts" { format!(", resolve the conflicts keeping what both sides meant ({} and what landed on the base)", if own { "yours" } else { "the PR's" }) } else { String::new() };
+    let (whose, place) = if own { ("Your PR", String::new()) } else { ("PR", own_worktree(pr)) };
+    let branch = if own || pr.head.trim().is_empty() { String::new() } else { format!(", branch {}", pr.head.trim()) };
     format!(
-        "Your PR #{n} ({repo}) {why}, so it can't be merged.{again} Bring the branch up to date: fetch and merge origin/{base} into it{resolve}, \
-         run its checks and tests again, and push. Don't merge the PR yourself: once GitHub sees it merging cleanly, it goes to the user to merge. \
+        "{whose} #{n} ({repo}{branch}) {why}, so it can't be merged.{again}{place} Bring the branch up to date: fetch and merge origin/{base} into it{resolve}, \
+         run its checks and tests again, and push. {NEVER}: once GitHub sees the PR merging cleanly, it goes to the user to merge. \
          If you can't resolve it, say so and why with `tower pr cant-fix {key} \"<why>\"`, and end your turn.",
         n = pr.number,
         repo = pr.repo,
@@ -264,10 +293,36 @@ mod tests {
 
     #[test]
     fn its_session_is_told_what_to_do_and_how_to_say_it_cant() {
-        let t = ask_text(&pr("conflicting", "dirty", "a1"), "conflicts", 1, "eyzhub/eyzflow#841");
+        let t = ask_text(&pr("conflicting", "dirty", "a1"), "conflicts", 1, "eyzhub/eyzflow#841", true);
         assert!(t.starts_with("Your PR #841 (eyzhub/eyzflow) conflicts with dev, so it can't be merged. Bring the branch up to date: fetch and merge origin/dev into it, resolve the conflicts keeping what both sides meant"), "{t}");
         assert!(t.contains("run its checks and tests again, and push") && t.contains("`tower pr cant-fix eyzhub/eyzflow#841 \"<why>\"`"), "{t}");
-        let t2 = ask_text(&pr("mergeable", "behind", "a1"), "behind", 2, "k");
+        let t2 = ask_text(&pr("mergeable", "behind", "a1"), "behind", 2, "k", true);
         assert!(t2.contains("is behind dev, and the repo wants branches up to date") && t2.contains("Your last update didn't fix it") && !t2.contains("resolve the conflicts"), "{t2}");
+        assert!([&t, &t2].iter().all(|t| t.contains("No force push, no rebase, and merge nothing") && !t.contains("worktree")), "{t}");
+    }
+
+    /// Another session of the space was told "fetch and merge origin/dev into
+    /// it" and nothing of which branch: it was on its own.
+    #[test]
+    fn another_session_is_told_whose_branch_it_is_and_to_keep_off_its_own() {
+        let p = Pr { repo: "acme/shop".into(), number: 12, head: "menu-photos".into(), ..pr("conflicting", "dirty", "a1") };
+        let t = ask_text(&p, "conflicts", 1, "acme/shop#12", false);
+        assert!(t.starts_with("PR #12 (acme/shop, branch menu-photos) conflicts with dev, so it can't be merged. It isn't your PR: its own session is gone"), "{t}");
+        for words in [
+            "`git fetch origin menu-photos`",
+            "`git worktree add -b fix-pr-12 ../shop-pr-12 origin/menu-photos`",
+            "Leave the branch you are on and your uncommitted work as they are.",
+            "Push only to the PR's branch: `git push origin HEAD:menu-photos`.",
+            "fetch and merge origin/dev into it",
+            "No force push, no rebase, and merge nothing",
+            "`tower pr cant-fix acme/shop#12",
+        ] {
+            assert!(t.contains(words), "{words}: {t}");
+        }
+        let again = ask_text(&p, "behind", 2, "k", false);
+        assert!(again.contains("The last update didn't fix it") && again.contains("HEAD:menu-photos"), "{again}");
+        // Its branch not known yet: it finds that out first.
+        let t = ask_text(&Pr { head: String::new(), ..p }, "conflicts", 1, "k", false);
+        assert!(t.contains("`gh pr view 12 --repo acme/shop --json headRefName`") && t.contains("HEAD:<branch>") && !t.contains("branch )"), "{t}");
     }
 }

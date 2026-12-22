@@ -226,7 +226,7 @@ pub fn fix_request(pr: &Pr, what: &str, before: Option<u64>) -> String {
     };
     let after = before.map(|n| format!(" after #{n} went in")).unwrap_or_default();
     format!(
-        "The user asked the tower to merge PR #{} ({}) into {} in order with the others{after}, but {why}. {} (merge {} into the branch{}, run the tests), push, and end your turn. \
+        "The user asked the tower to merge PR #{} ({}) into {} in order with the others{after}, but {why}. {} (merge {} into the branch{}, run the tests), push, and end your turn. No force push, no rebase. \
          The tower merges it by itself once GitHub sees it clean: don't merge it yourself.",
         pr.number,
         pr.repo,
@@ -551,7 +551,7 @@ mod tests {
         assert_eq!(
             t,
             "The user asked the tower to merge PR #1375 (eyzhub/api) into dev in order with the others after #1374 went in, but its branch is behind dev and the repo wants it up to date. \
-             Bring its branch up to date with dev (merge dev into the branch, run the tests), push, and end your turn. \
+             Bring its branch up to date with dev (merge dev into the branch, run the tests), push, and end your turn. No force push, no rebase. \
              The tower merges it by itself once GitHub sees it clean: don't merge it yourself."
         );
     }
