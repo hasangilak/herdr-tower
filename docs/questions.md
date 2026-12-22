@@ -158,6 +158,12 @@ decide, log in, install …) and asks or waits for it ("please", "must",
 "need to", "once you", "waiting for"), or a plain "waiting for your …",
 "over to you", "bitte …". Links are left out of it.
 
+What a sentence says is *not* asked counts for nothing: "Nothing is waiting
+for you here", "you don't need to merge it", "it was waiting for your yes",
+"it isn't waiting for you yet", a quoted "Waiting for you:". Only that part of
+the sentence goes, so "Nothing has changed: #12 still needs your merge" asks
+on. In doubt it asks: a card too many costs a look, one too few a wait.
+
 It needs the user as a blocked session does:
 
 - a `text` question set whose question is that sentence, `decision:

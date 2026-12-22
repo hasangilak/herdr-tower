@@ -1827,20 +1827,85 @@ fn split_sentences(text: &str) -> Vec<String> {
     out.into_iter().map(|s| s.trim().to_string()).filter(|s| s.chars().any(char::is_alphanumeric)).collect()
 }
 
+/// Outright: it's the user's move.
+const OUTRIGHT: [&str; 14] = [
+    "waiting for you", "waiting on you", "waiting for your", "waiting on your", "over to you", "your turn", "in your court",
+    "needs your", "need your", "pending your", "up to you", "ich warte auf dich", "warte auf deine", "du bist dran",
+];
+
+/// `sentence` in lower case, without what it says is not asked of the user:
+/// "Nothing is waiting for you here", "you don't need to merge it", "it was
+/// waiting for your yes", "it isn't waiting for you", and a quoted "Waiting
+/// for you:". Only that part goes, so "Nothing has changed: it still needs
+/// your merge" and "You don't need to merge it, but I need your yes" ask as
+/// before. In doubt it stays: a card too many costs a look, one too few a wait.
+fn without_what_is_not_asked(sentence: &str) -> String {
+    let mut s = format!(" {} ", sentence.to_lowercase().replace(['\u{2019}', '\u{2018}'], "'").split_whitespace().collect::<Vec<_>>().join(" "));
+    let asks_outright = |t: &str| OUTRIGHT.iter().any(|o| t.contains(o));
+    // In quotes: what a card or another session says.
+    for (open, close) in [('"', '"'), ('\u{201c}', '\u{201d}')] {
+        let mut from = 0;
+        while let Some(a) = s[from..].find(open).map(|i| from + i)
+            && let Some(b) = s[a + open.len_utf8()..].find(close).map(|i| a + open.len_utf8() + i + close.len_utf8())
+        {
+            from = if asks_outright(&s[a..b]) {
+                s.replace_range(a..b, " ");
+                a
+            } else {
+                b
+            };
+        }
+    }
+    // Over, or not so.
+    for who in ["you", "your"] {
+        for how in ["was", "were", "had been", "isn't", "aren't", "is not", "are not", "not", "no longer"] {
+            for on in ["for", "on"] {
+                s = s.replace(&format!(" {how} waiting {on} {who}"), " ");
+            }
+        }
+    }
+    for how in ["isn't", "is not", "not"] {
+        s = s.replace(&format!(" {how} what i'm waiting for"), " ");
+    }
+    // "Nothing is waiting for you except the merge", "… until you say so": something is.
+    if ["except", "other than", "apart from", "besides", "aside from", "nothing but", " until you", " unless you"].iter().any(|w| s.contains(w)) {
+        return s;
+    }
+    // Part by part: up to a comma, a colon or an "and".
+    let mut parts = vec![String::new()];
+    for w in s.split_whitespace() {
+        if matches!(w, "and" | "but" | "so" | "while" | "because" | "\u{2014}" | "\u{2013}" | "-") {
+            parts.push(String::new());
+        }
+        let part = parts.last_mut().unwrap();
+        part.push_str(w);
+        part.push(' ');
+        if w.ends_with([',', ';', ':', ')']) {
+            parts.push(String::new());
+        }
+    }
+    parts.retain(|p| {
+        let p = format!(" {} ", p.replace(|c: char| !c.is_alphanumeric() && c != '\'', " ").split_whitespace().collect::<Vec<_>>().join(" "));
+        // "Nothing in this space is waiting for you"; not "the PR with nothing to deploy is waiting for you".
+        let none = [" nothing ", " none ", " nobody ", " no one "].iter().filter_map(|n| p.find(n).map(|i| &p[i + n.len() - 1..])).any(|after| {
+            let at = OUTRIGHT.iter().copied().chain([" for you "]).filter_map(|o| after.find(o)).min();
+            at.is_some_and(|i| !after[..i].contains(" to "))
+        });
+        let spared = [" you don't need ", " you don't have to ", " you needn't ", " you do not need ", " you do not have to "].iter().any(|n| p.contains(n));
+        !(none || (spared && !p.contains(" if ")))
+    });
+    format!(" {} ", parts.concat().trim())
+}
+
 /// One sentence hands something to the user.
 pub(crate) fn asks_the_user(sentence: &str) -> bool {
-    let l = format!(" {} ", sentence.to_lowercase().replace([',', ';', ':', '(', ')', '"', '\''], " "));
-    // Outright: it's the user's move.
-    let outright = [
-        "waiting for you", "waiting on you", "waiting for your", "waiting on your", "over to you", "your turn", "in your court",
-        "needs your", "need your", "pending your", "up to you", "ich warte auf dich", "warte auf deine", "du bist dran",
-    ];
+    let l = format!(" {} ", without_what_is_not_asked(sentence).replace([',', ';', ':', '(', ')', '"', '\''], " "));
     // Nothing for them to do.
-    let nothing = ["don't need", "do not need", "no need", "nothing for you", "nothing to do", "no action", "you can ignore", "not needed"];
+    let nothing = ["do not need", "no need", "nothing for you", "nothing to do", "no action", "you can ignore", "not needed"];
     if nothing.iter().any(|n| l.contains(n)) {
         return false;
     }
-    if outright.iter().any(|p| l.contains(p)) {
+    if OUTRIGHT.iter().any(|p| l.contains(p)) {
         return true;
     }
     let to_user = [" you ", " your ", " the user ", " du ", " dich ", " dein ", " deine "].iter().any(|w| l.contains(w));
@@ -5598,6 +5663,56 @@ mod tests {
             ),
         ] {
             assert_eq!(waits_for_user(msg).as_deref(), Some(want), "{msg}");
+        }
+    }
+
+    /// It says that nothing is asked: no card, no alert.
+    #[test]
+    fn a_turn_that_says_nothing_is_waiting_asks_nothing() {
+        for m in [
+            "Nothing is waiting for you here.",
+            "Nothing else is waiting for you from my side.",
+            "The price list is live. Nothing in this space is waiting on you right now.",
+            "PR #12 is merged, so there's nothing more for you to do here.",
+            "There\u{2019}s nothing new for you to decide.",
+            "Nothing needs your decision.",
+            "The space has no open requests and nothing waiting for you.",
+            "The menu PR is still open, but you don't need to merge it to use the new version.",
+            "The menu PR is still open, but you don\u{2019}t need to merge it to use the new version.",
+            "You don't have to check it: the tests did.",
+            "The menu session was waiting for your word to print the labels, so I told it that they are printed.",
+            "Its review isn't over, so it isn't waiting for you yet.",
+            "The nightly isn't what I'm waiting for any more: the switch stays off until the tower writes that the user confirmed it.",
+            "I'll also move the \"Waiting for you:\" line into the new row, so it isn't lost.",
+            "I'll also move the \u{201c}Waiting for you:\u{201d} line into the new row, so it isn't lost.",
+        ] {
+            assert_eq!(waits_for_user(m), None, "{m}");
+            assert!(!looks_like_question(m), "{m}");
+        }
+    }
+
+    /// It has such a part, and asks all the same.
+    #[test]
+    fn a_request_beside_what_is_not_asked_still_asks() {
+        for m in [
+            "Nothing has changed: PR #12 still needs your merge.",
+            "Nothing else is running. I only need your answer on the price list.",
+            "There's nothing to check in this PR, and a deploy needs your yes.",
+            "Nothing is waiting for you except the merge of PR #12.",
+            "Nothing goes out until you approve it: please review the price list.",
+            "Nothing is waiting for you until you approve PR #12, please check it.",
+            "The PR with nothing to deploy is waiting for your merge.",
+            "The paid check is still waiting on your answer; nothing has moved since.",
+            "You don't need to merge PR #12, but I need your yes for the deploy.",
+            "You don't need to do anything for the menu. Please confirm the price list.",
+            "If you don't need the old menu please confirm that I delete it.",
+            "PR #12 was waiting for your merge, and PR #14 is waiting for your merge now.",
+            "It isn't waiting for your review any more, it needs your merge.",
+            "The card says \"Waiting for you:\", and please check that it does on your phone.",
+            "Please confirm \"Delete the test orders\".",
+            "None of the labels is printed yet, and that needs your OK.",
+        ] {
+            assert!(waits_for_user(m).is_some(), "{m}");
         }
     }
 
