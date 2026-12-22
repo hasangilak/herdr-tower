@@ -168,6 +168,8 @@ pub struct Review {
     /// meanwhile, never ended for not having opened.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub waits: String,
+    /// Since when: for the disk, or for anything else.
+    pub waits_ms: u64,
     pub steps: Vec<Step>,
 }
 
@@ -744,6 +746,9 @@ impl Book {
         let r = self.get_mut(key)?;
         if r.waits.is_empty() && !why.is_empty() {
             r.step("waits", "tower", None, why, now);
+        }
+        if r.waits.is_empty() || r.waits_ms == 0 || crate::disk::is_why(&r.waits) != crate::disk::is_why(why) {
+            r.waits_ms = now;
         }
         r.waits = why.into();
         r.updated_ms = now;

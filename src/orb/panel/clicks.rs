@@ -752,6 +752,17 @@ fn told() -> Vec<String> {
     TOLD.with_borrow(|(told, _)| told.clone())
 }
 
+/// A click of its own (not the second of a double one) on what the tower's
+/// "no" has only just put at `p`: nothing more is sent than `sent`, and it says so there.
+fn hasty(w: &mut Win, p: Point<Pixels>, sent: &[&str]) {
+    let at = Instant::now();
+    w.click(p, 1, 0);
+    if !stalled(at) {
+        assert_eq!(told(), sent, "the click after it went through");
+        assert!(w.at("not-sent").is_some(), "it isn't said");
+    }
+}
+
 /// The tower won't undo it, work would be lost: "Undo" becomes "Undo anyway" on the spot.
 #[gpui::test]
 fn a_double_click_on_undo_doesnt_undo_it_anyway(cx: &mut TestAppContext) {
@@ -768,6 +779,7 @@ fn a_double_click_on_undo_doesnt_undo_it_anyway(cx: &mut TestAppContext) {
     tower_says(Err("tower undo: not undone: shop has work in it. Undo it anyway with --force"));
     let p = double(&mut w, "undo-a1");
     assert_eq!(told(), ["undo a1 --json"]);
+    hasty(&mut w, p, &["undo a1 --json"]);
     wait(READ);
     w.click(p, 1, 0);
     assert_eq!(told().last().unwrap(), "undo a1 --json --force", "\"Undo anyway\" is dead");
@@ -782,6 +794,10 @@ fn a_double_click_on_resolve_doesnt_close_it_anyway(cx: &mut TestAppContext) {
     w.panel.clone().update(w.cx, |p, cx| p.resolve_from_start("shop", cx));
     w.draw();
     tower_says(Err("tower space: a session there works: --force closes it"));
+    // (What it would end came up only just now.)
+    let b = w.place("resolve-go");
+    hasty(&mut w, b, &[]);
+    wait(READ);
     // Its lower edge: the refusal, said above it, moves it down a little.
     let b = w.at("resolve-go").unwrap();
     let p = Point { x: b.center().x, y: b.bottom() - px(1.0) };
@@ -789,9 +805,120 @@ fn a_double_click_on_resolve_doesnt_close_it_anyway(cx: &mut TestAppContext) {
     assert!(w.at("resolve-go").unwrap().contains(&p), "\"Close anyway\" no longer comes up in its place: this test shows nothing");
     w.click(p, 2, 0);
     assert_eq!(told(), ["space resolve shop"]);
+    hasty(&mut w, p, &["space resolve shop"]);
     wait(READ);
     w.click(p, 1, 0);
     assert_eq!(told().last().unwrap(), "space resolve shop --force", "\"Close anyway\" is dead");
+}
+
+/// The tower's "no" comes a while after the press: what it says pushes the
+/// card under the box down, not "Close anyway" up to where the pointer is.
+#[gpui::test]
+fn close_anyway_doesnt_come_up_under_the_pointer(cx: &mut TestAppContext) {
+    let mut w = Win::open(cx, "late-no", Choice::Night, true, (1..14).map(|n| question(&format!("d{n}"))).collect(), vec![]);
+    space_page(&mut w);
+    w.cx.simulate_resize(size(px(960.0), px(620.0)));
+    w.draw();
+    assert!(w.at("resolve-go").is_none());
+    tower_says(Ok("{}"));
+    w.panel.clone().update(w.cx, |p, cx| p.resolve_from_start("shop", cx));
+    w.draw();
+    let p = w.place("resolve-go");
+    w.cx.simulate_mouse_move(p, None, Modifiers::default());
+    w.draw();
+    // (Longer than what moves counts as the user's own doing.)
+    wait(READ);
+    w.draw();
+    let top = w.place("resolve-asks").y - w.at("resolve-asks").unwrap().size.height / 2.0;
+    w.panel.clone().update(w.cx, |p, cx| {
+        let why = "tower space: \"shop\" isn't closed: cart (t4) is working. Wait for it, or close it anyway with --force (its work in progress is cut off).";
+        p.full.as_mut().unwrap().notes.insert("resolve:shop".into(), (false, why.into()));
+        cx.notify();
+    });
+    w.draw();
+    w.draw();
+    assert!(w.at("resolve-said").is_some(), "it isn't said");
+    assert!((w.at("resolve-asks").unwrap().origin.y - top).abs() < px(1.0), "the box went from where it was");
+    assert!(!w.at("resolve-go").unwrap().contains(&p), "\"Close anyway\" came up under the pointer");
+}
+
+/// What the tower would end, or its "no", comes a while after the press. By then the pointer is at the
+/// card under the box: that card stays, however much the box grows, and "Close anyway" isn't there.
+#[gpui::test]
+fn close_anyway_doesnt_come_up_over_an_answer(cx: &mut TestAppContext) {
+    for (look, late_no) in [(Choice::Night, false), (Choice::Before, false), (Choice::Night, true)] {
+        // (With eight sessions in its list the box grows by as much as "Close anyway" was above the answer.)
+        for n in [1, 8] {
+            let mut w = Win::open(cx, "late-list", look, true, (1..14).map(|n| question(&format!("d{n}"))).collect(), vec![]);
+            space_page(&mut w);
+            w.cx.simulate_resize(size(px(1200.0), px(700.0)));
+            w.draw();
+            tower_says(Ok("{}"));
+            let ends = |n: i32| json!({ "ends": (1..=n).map(|i| json!({ "address": format!("t{i}"), "name": format!("api {i}"), "agent": true, "status": "working" })).collect::<Vec<_>>(), "herdr_space": "closed" });
+            w.panel.clone().update(w.cx, |p, cx| p.asks_to_resolve("shop", late_no.then(|| ends(0)), cx));
+            w.draw();
+            wait(READ);
+            w.draw();
+            let was = w.answer("d1");
+            w.cx.simulate_mouse_move(was, None, Modifiers::default());
+            w.draw();
+            let high = w.at("resolve-asks").unwrap().size.height;
+            w.panel.clone().update(w.cx, |p, cx| {
+                if late_no {
+                    let who = (1..=n).map(|i| format!("cart {i} (t{i})")).collect::<Vec<_>>().join(", ");
+                    let why = format!("tower space: \"shop\" isn't closed: {who} is working. Wait for it, or close it anyway with --force (its work in progress is cut off).");
+                    p.full.as_mut().unwrap().notes.insert("resolve:shop".into(), (false, why));
+                    cx.notify();
+                } else {
+                    p.asks_to_resolve("shop", Some(ends(n)), cx);
+                }
+            });
+            w.draw();
+            w.draw();
+            assert!(w.at("resolve-asks").unwrap().size.height > high, "{look:?} {late_no} {n}: the box didn't grow");
+            assert!((w.answer("d1").y - was.y).abs() < px(1.0), "{look:?} {late_no} {n}: the answer went from under the pointer");
+            assert!(!w.at("resolve-go").unwrap().contains(&was), "{look:?} {late_no} {n}: \"Close anyway\" came up under the pointer");
+        }
+    }
+}
+
+/// The closing report's "Close anyway" comes up by itself, beside "Close this space".
+#[gpui::test]
+fn a_click_on_close_anyway_needs_its_time(cx: &mut TestAppContext) {
+    let mut w = Win::open(cx, "closing", Choice::Night, true, vec![], vec![]);
+    space_page(&mut w);
+    let f = w.dir.join("state.json");
+    let mut s: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+    s["missions"] = json!([{ "name": "shop", "state": "ready", "report": "The shop is live." }]);
+    std::fs::write(f, s.to_string()).unwrap();
+    w.read_again();
+    tower_says(Err("tower space: a session there works: --force closes it"));
+    let close = w.place("space-close");
+    w.click(close, 1, 0);
+    assert_eq!(told(), ["space close shop"]);
+    let p = w.place("space-close-anyway");
+    hasty(&mut w, p, &["space close shop"]);
+    wait(READ);
+    w.click(p, 1, 0);
+    assert_eq!(told().last().unwrap(), "space close shop --force", "\"Close anyway\" is dead");
+}
+
+/// "Stop" comes up where the merge was pressed, or near it: the click after that one stops nothing.
+#[gpui::test]
+fn a_click_on_stop_needs_its_time(cx: &mut TestAppContext) {
+    let mut w = Win::open(cx, "stop", Choice::Night, false, vec![question("d1")], vec![pr(57, "dev", "passing")]);
+    wait(READ);
+    let mut going = merge(&[57]);
+    going["state"] = json!("answering");
+    let merges = json!([{ "id": "mc1", "card": "m1", "over": false, "links": [{ "key": "acme/shop#57", "number": 57, "line": "waiting for its checks", "step": { "step": "checks" } }] }]);
+    let at = Instant::now();
+    w.has(json!({ "running": true, "decisions": [question("d1"), going], "questions": [], "merges": merges }), &[pr(57, "dev", "passing")]);
+    let p = w.place("stop-mc1");
+    w.click(p, 1, 0);
+    assert!(w.panel.read_with(w.cx, |p, _| p.still.told()) == Some(super::still::No::New) || stalled(at), "it was stopped");
+    wait(READ);
+    w.click(p, 1, 0);
+    assert_eq!(w.panel.read_with(w.cx, |p, _| p.still.told()), None, "\"Stop\" is dead");
 }
 
 /// The bugs in line: the next one's Drop (or First) comes up in the same place.
@@ -1647,11 +1774,17 @@ fn enter_twice_on_resolve_doesnt_close_it_anyway(cx: &mut TestAppContext) {
     w.draw();
     tower_says(Err("tower space: a session there works: --force closes it"));
     tab_to(&mut w, "resolve-go");
+    // (It came up only just now, as for a click.)
+    wait(READ);
     key(&mut w, "enter");
     key(&mut w, "enter");
     assert_eq!(told(), ["space resolve shop"]);
-    // A calm one is meant.
+    // One that comes before it could be read isn't meant either, a calm one is.
     wait(KEYS);
+    let at = Instant::now();
+    key(&mut w, "enter");
+    assert!(told() == ["space resolve shop"] || stalled(at), "{:?}", told());
+    wait(READ);
     tower_says(Ok("{}"));
     key(&mut w, "enter");
     assert_eq!(told(), ["space resolve shop --force"]);

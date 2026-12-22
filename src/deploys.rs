@@ -621,6 +621,10 @@ fn is_prod(w: &str) -> bool {
 /// the user something has to be that ask, so nothing else it asks is lost
 /// behind the yes.
 pub fn asked(set: &QuestionSet) -> Option<Ask> {
+    // (A yes to it spends money as well: the user's.)
+    if crate::spend::asked(set) {
+        return None;
+    }
     match set.kind.as_str() {
         "claude-permission" => command_of(&questions::whole_command(set)?),
         "claude-ask" => {

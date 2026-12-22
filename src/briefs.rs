@@ -189,7 +189,12 @@ pub fn session(f: &SessionFacts) -> SessionBrief {
 fn state_word(t: &Task) -> &'static str {
     match t.state {
         TaskState::Verified => "done",
-        TaskState::DoneClaimed => "it says done; not checked yet",
+        TaskState::DoneClaimed => match t.reading.as_ref().and_then(|r| r.says.or(r.open)) {
+            Some(crate::reading::Says::Part) => "a part is still to come",
+            Some(crate::reading::Says::Failed) => "it says it couldn't, or not all of it; not checked yet",
+            Some(crate::reading::Says::Other) => "it last spoke of other work; not checked yet",
+            _ => "it says done; not checked yet",
+        },
         TaskState::Failed => "failed",
         TaskState::Stalled => "stalled",
         TaskState::Queued => "queued",
@@ -545,6 +550,20 @@ mod tests {
 
     fn task(id: &str, title: &str, state: TaskState, at: u64) -> Task {
         Task { id: id.into(), title: title.into(), state, since_ms: at, created_at_ms: at, session: "t1".into(), ..Default::default() }
+    }
+
+    #[test]
+    fn a_claim_that_was_read_says_how_its_task_stands() {
+        use crate::reading::{Reading, Says};
+        let says = |s: Option<Says>| {
+            let mut t = task("a1.1", "Paint the oars", TaskState::DoneClaimed, 10 * MIN);
+            t.reading = Some(Reading { says: s, ..Default::default() });
+            state_word(&t)
+        };
+        assert_eq!(says(Some(Says::Part)), "a part is still to come");
+        assert_eq!(says(Some(Says::Failed)), "it says it couldn't, or not all of it; not checked yet");
+        assert_eq!(says(Some(Says::Other)), "it last spoke of other work; not checked yet");
+        assert_eq!([says(Some(Says::Unsure)), says(None)], ["it says done; not checked yet"; 2]);
     }
 
     #[test]
