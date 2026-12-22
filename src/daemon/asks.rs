@@ -1013,6 +1013,13 @@ impl Asks {
         self
     }
 
+    /// What Herdr says of a session, as a test outside this file has it.
+    #[cfg(test)]
+    pub fn finding(mut self, finds: impl Fn(&str) -> hc::Lookup + Send + Sync + 'static) -> Asks {
+        self.finds = Arc::new(finds);
+        self
+    }
+
     /// The sets that are the user's become decisions there, from now on.
     pub fn with_decisions(self, decisions: super::decisions::Decisions) -> Asks {
         let _ = self.decisions.set(decisions);
