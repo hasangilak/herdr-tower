@@ -189,6 +189,37 @@ decide, log in, install …) and asks or waits for it ("please", "must",
 "need to", "once you", "waiting for"), or a plain "waiting for your …",
 "over to you", "bitte …". Links are left out of it.
 
+What a sentence says is *not* asked counts for nothing: "Nothing is waiting
+for you here", "you don't need to merge it", "it was waiting for your yes",
+"it isn't waiting for you yet", a quoted "Waiting for you:". Only that part of
+the sentence goes, so "Nothing has changed: #12 still needs your merge" asks
+on.
+
+Words alone don't always tell ("You don't need to merge #12, but #13 waits for
+your yes"). Where only such a part speaks against a request
+(`questions::may_wait`), the turn is never dropped: the brain reads it, as a
+question at the end of a turn (`[question-text]`, with the sentence as
+`may_wait`). It says `--none`, which is written in the record, or what is
+asked, and that is the user's: never answered by the tower. From then on it is
+a wait like any other: held while its PR's review runs, and no second card
+beside the merge card when it asks for that merge and nothing else: every word
+of it is one that "Should PR #12 be merged now?" is made of. With any other
+word ("… or close it?", "… with the old prices?", a branch: "Merge dev into
+main?" is a release), beside a second question, or with two PRs named, it is a
+card of its own. With no word from the brain
+in time it is the user's card as it is ("maybe, no recommendation came in
+time").
+
+A session's own words are held to the same (`decisions::merge_ask`): what is
+to be merged is the PR itself, into its own base. "Please merge dev into
+main", "once you merge main into it", "dev waits for your merge" and the same
+in German are a card and an alert of their own, though the message names one
+PR only; that PR's merge doesn't close a wait for a release. In doubt it is a
+card of its own.
+
+"… waits for your …" and "wartet auf dein …" are heard for such a merge and for
+a release (`decisions::no_prs_merge`), not for a PR's: its merge card asks it.
+
 It needs the user as a blocked session does:
 
 - a `text` question set whose question is that sentence, `decision:

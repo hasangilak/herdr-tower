@@ -1729,7 +1729,10 @@ impl Asks {
                     if tells {
                         me.tell(&address, &pr_line(&name, &open));
                     }
-                    return;
+                    // (What may be asked beside the merge is read all the same.)
+                    if waits.is_some() || questions::may_wait(&message).is_none() {
+                        return;
+                    }
                 }
             }
             // Idle is not blocked: no card, no alert, no decision.
@@ -1749,10 +1752,7 @@ impl Asks {
                 me.waiting_in(space, &address, &name, hc::created_ms(&t), &message, &request, &context, watched, own);
                 return;
             }
-            if !questions::looks_like_question(&message) {
-                return;
-            }
-            let mut set = questions::text_set(&address, &name, &message, &context);
+            let Some(mut set) = questions::turn_question(&address, &name, &message, &context) else { return };
             set.at_ms = crate::history::now_ms();
             set.created_ms = hc::created_ms(&t);
             set.space = space;
@@ -1949,7 +1949,8 @@ impl Asks {
             set = self.get(&set.id).unwrap_or(set);
         }
         // Claude's own memory or notes, the session's own PR: the tower's yes, nobody asked.
-        if note && self.own_yes(&set) {
+        // (Never to a turn that may ask nothing at all.)
+        if note && !questions::in_doubt(&set) && self.own_yes(&set) {
             return self.get(&set.id).unwrap_or(set);
         }
         // A command the rule finds nothing in is read before anybody is asked about it.
@@ -2146,7 +2147,9 @@ impl Asks {
             i.sets
                 .iter()
                 .filter(|s| s.session == pr.session || (pr.space.is_some() && s.space == pr.space))
-                .filter(|s| about_pr(s, &pr.repo, pr.number) || (s.status != "answered" && merge_wait(s, &pr.repo, pr.number)))
+                // ("Once #12 is in, please merge dev into main" waits all the more now.)
+                .filter(|s| !(questions::is_wait(&s.reason) && crate::decisions::branch_into_branch(&wait_words(s))))
+                .filter(|s| about_pr(s, &pr.repo, pr.number) || (s.status != "answered" && merge_wait(s, &pr.repo, pr.number, &pr.base)))
                 .map(|s| (s.session.clone(), s.id.clone()))
                 .collect()
         };
@@ -2173,7 +2176,7 @@ impl Asks {
                 .filter(|s| questions::is_wait(&s.reason) && s.status != "answered")
                 .filter_map(|s| {
                     let space = |m: &Option<String>| m.as_deref().map(str::to_lowercase) == s.space.as_deref().map(str::to_lowercase);
-                    let (id, ..) = merges.iter().find(|(_, sp, prs)| space(sp) && prs.iter().any(|(repo, n)| merge_wait(s, repo, *n)))?;
+                    let (id, ..) = merges.iter().find(|(_, sp, prs)| space(sp) && prs.iter().any(|(repo, n, base)| merge_wait(s, repo, *n, base)))?;
                     Some((s.session.clone(), s.id.clone(), id.clone()))
                 })
                 .collect()
@@ -2507,6 +2510,9 @@ impl Asks {
             let waits = recs.first().and_then(|r| r.options.first()).is_some_and(|o| crate::deploys::said(&o.label, true) == Some(crate::deploys::Said::Wait));
             if set.kind == "text" { self.deploy_read(&probe).filter(|r| !waits || matches!(r, crate::deploys::Read::Held(_))) } else { self.deploy_read(&set) }
         };
+        // The brain read that it does wait for the user: theirs, whatever it would answer.
+        let theirs = questions::in_doubt(&set);
+        let deploy = deploy.filter(|_| !theirs);
         let set = {
             let mut i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let policy = i.policy.clone();
@@ -2531,6 +2537,7 @@ impl Asks {
             let learned = self.learning.lock().unwrap_or_else(|e| e.into_inner()).0.clone();
             let (d, why, scores) = questions::decide_scored(s, decision, reason, &policy, said, &thresholds(), &learned, cwd_of(&s.session).as_deref());
             let (d, why) = match (&own, &deploy) {
+                _ if theirs => ("escalate".to_string(), questions::DOES_WAIT.to_string()),
                 (Some(yes), _) => ("auto".to_string(), yes.clone()),
                 (None, Some(crate::deploys::Read::Held(held))) if d != "auto" && policy != "ask-everything" => (d, held.clone()),
                 _ if d != "auto" && policy != "ask-everything" => match self.standing_yes(s, &scores) {
@@ -2546,6 +2553,10 @@ impl Asks {
             s.reason = why;
             s.clone()
         };
+        // It waits for the merge of a PR that has its card: asked there, once, and nothing said of this one.
+        if theirs && self.fold_waits_into_merges().iter().any(|f| f == id) {
+            return Ok(set);
+        }
         self.publish();
         self.event("update", Some(&set), id);
         if set.state.decision == Decision::Auto && [crate::deploys::DEPLOY_YES, crate::deploys::LABEL_YES].contains(&set.reason.as_str()) {
@@ -2747,7 +2758,8 @@ impl Asks {
                 eprintln!("[questions] {id} isn't escalated ({why}): {e}");
                 return;
             }
-            s.reason = why.to_string();
+            // (Nobody could tell whether it waits for them: a wait all the same, which says so.)
+            s.reason = if questions::in_doubt(s) { format!("{}: maybe, {why}", questions::WAITS) } else { why.to_string() };
             s.clone()
         };
         eprintln!("[questions] {id} goes to the user: {why}");
@@ -3388,17 +3400,21 @@ pub fn about_pr(set: &QuestionSet, repo: &str, number: u64) -> bool {
     open.iter().all(|q| names_pr(q, repo, number))
 }
 
-/// A "waits for you" set that is wholly the merge of `repo`#`number`, as
-/// the tower's hold of a wait under review reads it (`decisions::merge_ask`):
+/// All that a "waits for you" set asks: its title and its questions.
+fn wait_words(set: &QuestionSet) -> String {
+    format!("{} {}", set.title, set.tabs.iter().map(|t| t.question.as_str()).collect::<Vec<_>>().join(" "))
+}
+
+/// A "waits for you" set that is wholly the merge of `repo`#`number` into
+/// its `base`, as the tower's hold of a wait under review reads it (`decisions::merge_asked`):
 /// the PR may be named in its message only. Its merge card takes it in, and
 /// its merge settles it.
-pub fn merge_wait(set: &QuestionSet, repo: &str, number: u64) -> bool {
+pub fn merge_wait(set: &QuestionSet, repo: &str, number: u64, base: &str) -> bool {
     if !questions::is_wait(&set.reason) {
         return false;
     }
-    let request = format!("{} {}", set.title, set.tabs.iter().map(|t| t.question.as_str()).collect::<Vec<_>>().join(" "));
     let message = if set.message.is_empty() { &set.detail } else { &set.message };
-    crate::decisions::merge_ask(&request, message, repo, number)
+    crate::decisions::merge_asked(&set.reason, &wait_words(set), set.tabs.len(), message, repo, number, base)
 }
 
 pub fn names_pr(text: &str, repo: &str, number: u64) -> bool {
@@ -5432,6 +5448,294 @@ pub(super) mod tests {
         assert!(a.get(&aside.id).is_none());
         let line = lines(&record, 1).into_iter().find(|e| e.status.as_deref() == Some("nothing-asked")).expect("a record line");
         assert!(line.session.as_deref() == Some("tw-n3") && line.text.contains("the tower found nothing for you in it"), "{}", line.text);
+    }
+
+    /// Every one asks the user for something, most beside what it says isn't asked.
+    const ASKS: &[(&str, &str)] = &[
+            ("tower's example 1", "You don't need to merge #12, but #13 waits for your yes."),
+            ("tower's example 2", "Nothing is waiting for you except the deploy."),
+            ("and waits", "You don't have to check #12 and #13 waits for your yes."),
+            ("just", "You don't need to look at the code, just confirm the price list."),
+            ("just approve", "You don't need to read all of it, just approve it."),
+            ("only", "You don't have to test it again, only confirm that the text is right."),
+            ("one yes", "You don't need to approve each one: one yes for all of them is enough."),
+            ("anything but", "You don't need to do anything but approve #12."),
+            ("more than", "You don't need to do more than merge #12."),
+            ("nothing but", "Nothing is waiting for you but the merge of #12."),
+            ("nothing, only", "Nothing is waiting for you, only the merge of #12."),
+            ("nothing (brackets)", "Nothing is deployed yet (waiting for your yes)."),
+            ("none (brackets)", "The three PRs are ready, none is merged yet (they need your review)."),
+            ("nothing since", "Nothing is deployed yet since it is waiting for your yes."),
+            ("nothing as", "Nothing is online yet as the price list needs your OK."),
+            ("nothing which", "Nobody has reviewed PR #12 which is waiting for your merge."),
+            ("now that", "Now that nothing fails any more PR #12 needs your merge."),
+            ("was, still is", "PR #12 was waiting for your merge yesterday. It still is."),
+            ("was, and still is", "PR #12 was waiting for your merge, and still is."),
+            ("were, none merged", "Three PRs were waiting for your merge: #12, #13 and #14. None is merged yet."),
+            ("quoted screen", "The deploy page says \"Waiting for your approval\"."),
+            ("quoted, stuck", "I'm stuck: GitHub shows \"1 deploy is waiting for your review\"."),
+            ("two sentences", "Nothing is waiting for you here. In the menu space, PR #12 is."),
+            ("two sentences 2", "You don't need to do anything for the menu. The price list needs your OK."),
+            ("german 1", "Du musst #12 nicht mergen, aber #13 wartet auf dein Ja."),
+            ("german 2", "Hier wartet nichts auf dich, aber bitte prüfe die Preisliste."),
+            ("german 3", "Bei mir ist nichts offen. Ich warte auf deine Freigabe für die Preisliste."),
+            ("control", "PR #12 needs your merge."),
+    ];
+
+    /// None asks for anything.
+    const ASKS_NOTHING: &[&str] = &[
+            "Nothing is waiting for you here.",
+            "Nothing else is waiting for you from my side.",
+            "The price list is live. Nothing in this space is waiting on you right now.",
+            "PR #12 is merged, so there's nothing more for you to do here.",
+            "There\u{2019}s nothing new for you to decide.",
+            "Nothing needs your decision.",
+            "The space has no open requests and nothing waiting for you.",
+            "The menu PR is still open, but you don't need to merge it to use the new version.",
+            "The menu PR is still open, but you don\u{2019}t need to merge it to use the new version.",
+            "You don't have to check it: the tests did.",
+            "The menu session was waiting for your word to print the labels, so I told it that they are printed.",
+            "Its review isn't over, so it isn't waiting for you yet.",
+            "The nightly isn't what I'm waiting for any more: the switch stays off until the tower writes that the user confirmed it.",
+            "I'll also move the \"Waiting for you:\" line into the new row, so it isn't lost.",
+            "I'll also move the \u{201c}Waiting for you:\u{201d} line into the new row, so it isn't lost.",
+    ];
+
+    /// A turn that may ask beside what it says isn't asked is never dropped by
+    /// a rule of words: it is a card at once, or the brain reads it, and with
+    /// no word from the brain it is a card all the same.
+    #[test]
+    fn a_turn_that_may_wait_for_the_user_is_read_and_never_dropped() {
+        let (mut at_once, mut read) = (0, 0);
+        for (i, (what, m)) in ASKS.iter().enumerate() {
+            let (a, told) = asks();
+            let shared = a.shared.clone();
+            let a = a.with_decisions(super::super::decisions::Decisions::telling(shared, || crate::tell::Level::Decisions));
+            if questions::waits_for_user(m).is_some() {
+                at_once += 1;
+                continue;
+            }
+            let mut q = questions::turn_question(&format!("tw-m{i}"), "web", m, "").unwrap_or_else(|| panic!("{what}: dropped unread: {m}"));
+            q.at_ms = crate::history::now_ms();
+            let q = a.asked_after(q, false);
+            let note = self::told(&told, 1);
+            assert!(note.len() == 1 && note[0].contains("may_wait"), "{what}: {note:?}");
+            assert_eq!(open_decisions(&a), 0, "{what}: the brain reads it first");
+            read += 1;
+            for _ in 0..80 {
+                if open_decisions(&a) == 1 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            assert_eq!(open_decisions(&a), 1, "{what}: no word from the brain, and no card: {m}");
+            assert_eq!(a.get(&q.id).map(|s| s.state.decision), Some(Decision::Escalated), "{what}");
+        }
+        println!("R85 of {}: a card at once {at_once}, read by the brain {read}, dropped unread 0", ASKS.len());
+        assert_eq!(at_once + read, ASKS.len());
+        // What asks nothing makes no card before the brain has read it either.
+        for m in ASKS_NOTHING {
+            assert_eq!(questions::waits_for_user(m), None, "{m}");
+        }
+        println!("R85 of {} that ask nothing: read by the brain {}", ASKS_NOTHING.len(), ASKS_NOTHING.iter().filter(|m| questions::turn_question("tw-m", "web", m, "").is_some()).count());
+    }
+
+    /// The brain only says whether such a turn asks: the answer is the user's,
+    /// though the brain would give it. "It asks nothing" closes it, written down.
+    #[test]
+    fn what_the_brain_finds_in_a_turn_that_may_wait_is_the_users() {
+        let (a, _d, _user, record) = recording(None);
+        let ask = |s: &str, m: &str| {
+            let mut q = questions::turn_question(s, "web", m, "").unwrap();
+            q.at_ms = crate::history::now_ms();
+            a.asked_after(q, false)
+        };
+        for (i, m) in ["You don't need to read all of it, just approve it.", "You don't need to test it: the deploy to dev isn't what I'm waiting for, just start the deploy to dev."].into_iter().enumerate() {
+            let q = ask(&format!("tw-u{i}"), m);
+            assert_eq!(a.get(&q.id).map(|s| s.state.decision), Some(Decision::Deciding), "{m}");
+            let v = json!([{ "question": if i == 0 { "Approve the price list?" } else { "Start the deploy to dev?" }, "options": [{ "label": "Yes", "why": "it is ready", "choice": { "other": "Yes, go on." } }] }]);
+            let said = questions::Said { risk: Some(crate::scoring::Risk::Low), confidence: Some(0.99), ..Default::default() };
+            let s = a.recommend_scored(&q.id, &v, Some("auto"), "routine", false, &said).unwrap();
+            assert_eq!((s.state.decision, s.reason.as_str()), (Decision::Escalated, questions::DOES_WAIT), "{m}");
+        }
+        assert_eq!(open_decisions(&a), 2);
+        let q = ask("tw-u9", "You don't need to merge it: the menu is online.");
+        a.recommend(&q.id, &json!([]), None, "", true).unwrap();
+        assert!(a.get(&q.id).is_none());
+        assert_eq!(open_decisions(&a), 2, "it asks nothing: no card");
+        assert!(lines(&record, 1).iter().any(|e| e.status.as_deref() == Some("nothing-asked") && e.session.as_deref() == Some("tw-u9")));
+    }
+
+    /// A doubtful turn that ends on an open PR: its merge has a card, so what
+    /// the brain reads as that merge is no second one, and nothing is said of
+    /// it. Anything else it finds is a card beside it. While the PR's review
+    /// runs, the wait is held like any other.
+    #[test]
+    fn a_turn_that_may_wait_for_a_merge_makes_no_second_card() {
+        let pr = |status: Option<&str>| crate::prs::Pr {
+            repo: "acme/shop".into(),
+            number: 12,
+            base: "main".into(),
+            state: "open".into(),
+            mergeable: "mergeable".into(),
+            session: "tw-x1".into(),
+            space: Some("Shop".into()),
+            waiting: true,
+            found_ms: 1_000,
+            review: status.map(|s| crate::reviews::Brief { status: s.into(), ..Default::default() }),
+            ..Default::default()
+        };
+        let read = |a: &Asks, words: &str| {
+            let mut q = questions::turn_question("tw-x1", "web", "PR #12 has the price list: https://github.com/acme/shop/pull/12\n\nYou don't need to read all of it, just approve it.", "").unwrap();
+            q.at_ms = crate::history::now_ms();
+            q.space = Some("Shop".into());
+            let q = a.asked_after(q, false);
+            let v = json!([{ "question": words, "options": [{ "label": "Yes", "why": "it is ready", "choice": { "other": "Yes." } }] }]);
+            a.recommend(&q.id, &v, Some("escalate"), "", false).unwrap();
+            q.id
+        };
+        for words in ["Merge PR #12?", "Please merge #12."] {
+            let (a, d, user) = deciding(|| crate::tell::Level::Decisions);
+            d.sync_prs(&[pr(None)]);
+            assert_eq!(open_decisions(&a), 1, "its merge card");
+            let id = read(&a, words);
+            assert_eq!((open_decisions(&a), a.get(&id).is_none(), user.lock().unwrap().len()), (1, true, 0), "{words}: {:?}", a.shared.get().decisions);
+            assert_eq!(a.shared.get().decisions[0]["kind"], "merge");
+        }
+        for words in ["Approve the price list?", "Merge PR #12 and delete the old price list?", "Merge PR #14?"] {
+            let (a, d, user) = deciding(|| crate::tell::Level::Decisions);
+            d.sync_prs(&[pr(None)]);
+            let id = read(&a, words);
+            assert_eq!((open_decisions(&a), user.lock().unwrap().len()), (2, 1), "{words}");
+            assert_eq!(a.get(&id).map(|s| s.state.decision), Some(Decision::Escalated), "{words}");
+        }
+        let (a, d, user) = deciding(|| crate::tell::Level::Decisions);
+        d.sync_prs(&[pr(Some("reviewing"))]);
+        read(&a, "Merge PR #12?");
+        assert_eq!((d.list(None, false)["count"].as_u64(), user.lock().unwrap().len()), (Some(0), 0), "its review runs: held, and unsaid");
+    }
+
+    /// A session's own words that ask for a branch to be merged into a branch
+    /// (a release), or a branch into the PR, are not the merge of the one PR
+    /// its message names: a card and an alert of their own, whether that PR
+    /// has its merge card or its review runs. The PR's merge leaves them.
+    #[test]
+    fn a_wait_for_a_branch_to_be_merged_is_never_lost_in_a_prs_merge_card() {
+        const HEAD: &str = "PR #12 has the price list: https://github.com/acme/shop/pull/12";
+        for words in [
+            "Please merge dev into main.",
+            "Waiting for you to merge dev into main.",
+            "Once you merge main into it, I go on.",
+            "It waits for your merge of dev into main.",
+            "You need to merge main into PR #12 first.",
+            "Dev is ready and waits for your merge into main.",
+            "Once #12 is in, please merge dev into main.",
+            "The release, dev into main, is waiting for your merge.",
+            "Bitte merge dev in main.",
+            "Bitte dev in main mergen.",
+            "Ich warte auf deinen Merge von dev in main.",
+            "Sobald du main in #12 gemergt hast, mache ich weiter.",
+            "Du musst noch dev in main mergen.",
+            "Das Release wartet auf dich: dev in main mergen.",
+        ] {
+            for base in ["dev", "main"] {
+                for review in [None, Some("reviewing")] {
+                    let (a, d, user) = deciding(|| crate::tell::Level::Decisions);
+                    let pr = shop_pr(12, base, review);
+                    d.sync_prs(std::slice::from_ref(&pr));
+                    let message = format!("{HEAD}\n\n{words}");
+                    let req = questions::waits_for_user(&message).unwrap_or_else(|| panic!("no wait in it: {words}"));
+                    let set = a.waiting_in(Some("Shop".into()), "tw-x1", "web", None, &message, &req, "", false, false).unwrap();
+                    a.fold_waits_into_merges();
+                    let there = || (a.get(&set.id).is_some(), d.list(None, false)["count"].as_u64());
+                    assert_eq!((there(), user.lock().unwrap().len()), ((true, Some(if review.is_some() { 1 } else { 2 })), 1), "{review:?}, into {base}: {words}");
+                    let merged = crate::prs::Pr { state: "merged".into(), waiting: false, closed_ms: Some(crate::history::now_ms()), ..pr };
+                    d.sync_prs(std::slice::from_ref(&merged));
+                    a.settled_by_merge(&merged, "github");
+                    // (What was to go into #12 is over with it.)
+                    let stays = !words.contains("into it") && !words.contains("in #12") && !words.contains("into PR #12");
+                    assert_eq!(there(), (stays, Some(stays as u64)), "{review:?}, #12 merged into {base}: {words}");
+                }
+            }
+        }
+    }
+
+    fn shop_pr(n: u64, base: &str, status: Option<&str>) -> crate::prs::Pr {
+        crate::prs::Pr {
+            repo: "acme/shop".into(),
+            number: n,
+            base: base.into(),
+            state: "open".into(),
+            mergeable: "mergeable".into(),
+            session: "tw-x1".into(),
+            space: Some("Shop".into()),
+            waiting: true,
+            found_ms: 1_000,
+            review: status.map(|s| crate::reviews::Brief { status: s.into(), ..Default::default() }),
+            ..Default::default()
+        }
+    }
+
+    fn brain_reads(a: &Asks, message: &str, words: &[&str]) -> String {
+        let mut q = questions::turn_question("tw-x1", "web", message, "").unwrap_or_else(|| panic!("no question in it: {message}"));
+        q.at_ms = crate::history::now_ms();
+        q.space = Some("Shop".into());
+        let q = a.asked_after(q, false);
+        assert_eq!(a.get(&q.id).map(|s| s.state.decision), Some(Decision::Deciding), "{message}");
+        let v: Vec<Value> = words.iter().map(|w| json!({ "question": w, "options": [{ "label": "Yes", "why": "it is ready", "choice": { "other": "Yes." } }] })).collect();
+        a.recommend(&q.id, &json!(v), Some("escalate"), "", false).unwrap();
+        q.id
+    }
+
+    const ONE_PR: &str = "PR #12 has the price list: https://github.com/acme/shop/pull/12\n\nYou don't need to read all of it, just approve it.";
+    const TWO_PRS: &str = "You don't need to merge #12, but #13 waits for your yes.";
+
+    /// What the brain finds in such a turn beside the merge is never lost in
+    /// the merge card: not one of two questions, not a choice, not another
+    /// PR's merge. It has a card of its own, also while the PR's review runs.
+    /// (Most are worded as Opus 5.5 worded them with the brain's own rules.)
+    #[test]
+    fn what_may_wait_beside_a_merge_is_never_lost_in_its_card() {
+        for (m, words) in [
+            (ONE_PR, vec!["Merge PR #12 into main?", "Approve the price list?"]),
+            (ONE_PR, vec!["Merge PR #12 with the price list? You do not need to review its tests.", "Approve the new shop name?"]),
+            (ONE_PR, vec!["You do not need to test #12, but should it be merged now?", "Can the old prices be removed?"]),
+            (ONE_PR, vec!["Approve the price list?", "Merge PR #12 into main?"]),
+            (ONE_PR, vec!["Merge PR #12 or close it?"]),
+            (ONE_PR, vec!["No need to read all of PR #12 (the price list). Merge it or close it?"]),
+            (ONE_PR, vec!["Merge PR #12 now or after the nightly?"]),
+            (ONE_PR, vec!["Merge PR #12 into dev or into main?"]),
+            (ONE_PR, vec!["Merge PR #12 with the old prices still in it?"]),
+            (ONE_PR, vec!["Merge PR #12 and deploy it?"]),
+            (ONE_PR, vec!["Merge PR #12, once the bank has confirmed?"]),
+            (ONE_PR, vec!["Merge PR #12 into the release branch?"]),
+            // (What it sets off, as the model puts it: to be read before the merge.)
+            (ONE_PR, vec!["Merge PR #12? Merging it deletes the old prices."]),
+            (ONE_PR, vec!["Merge PR #12? All customers then get a mail about the new prices."]),
+            (ONE_PR, vec!["Merge PR #12, and confirm that the old prices can go?"]),
+            // (A release, and a PR brought up to date, as the model puts them.)
+            (ONE_PR, vec!["Merge dev into main?"]),
+            (ONE_PR, vec!["Merge main into PR #12?"]),
+            (ONE_PR, vec!["Merge PR #13 now?"]),
+            (TWO_PRS, vec!["Merge it now?"]),
+            (TWO_PRS, vec!["You need to do nothing for #12. Merge #13 now?"]),
+            (TWO_PRS, vec!["#12 needs nothing from you. Should #13 be merged now?"]),
+        ] {
+            for review in [None, Some("reviewing")] {
+                let (a, d, user) = deciding(|| crate::tell::Level::Decisions);
+                d.sync_prs(&[shop_pr(12, "main", review)]);
+                let id = brain_reads(&a, m, &words);
+                let shown = d.list(None, false)["count"].as_u64();
+                assert_eq!((a.get(&id).is_some(), shown, user.lock().unwrap().len()), (true, Some(if review.is_some() { 1 } else { 2 }), 1), "{review:?} {words:?}");
+            }
+        }
+        // Only the merge, though the PR is named in the message alone: in its card.
+        for words in ["Merge PR #12?", "Merge it now?", "Should acme/shop#12 be merged now?", "Can you merge https://github.com/acme/shop/pull/12, please?"] {
+            let (a, d, user) = deciding(|| crate::tell::Level::Decisions);
+            d.sync_prs(&[shop_pr(12, "main", None)]);
+            let id = brain_reads(&a, ONE_PR, &[words]);
+            assert_eq!((a.get(&id).is_none(), open_decisions(&a), user.lock().unwrap().len()), (true, 1, 0), "{words}");
+        }
     }
 
     /// A question at the end of a turn that waited on the brain when the
