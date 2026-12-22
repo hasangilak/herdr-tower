@@ -105,15 +105,16 @@ pub const AUTO_MERGE_WHY: &str = "auto-merge";
 
 /// That card. `was_on`: the user had it on for low-risk PRs (else it was off).
 pub fn auto_merge_card(was_on: bool) -> crate::failover::Card {
-    let (title, before, until) = if was_on {
-        ("The tower can now merge more than low-risk PRs into dev", "You had it merge low-risk PRs into dev by itself.", "Until you answer, it merges low-risk PRs only, as before.")
+    // (First what happens meanwhile: the end of it is behind "Show all of it".)
+    let (title, until) = if was_on {
+        ("The tower can now merge more than low-risk PRs into dev", "Until you answer, it merges low-risk PRs only, as before.")
     } else {
-        ("The tower can now merge PRs into dev by itself", "Until this update every merge was yours.", "Until you answer, every merge stays yours.")
+        ("The tower can now merge PRs into dev by itself", "Until you answer, every merge stays yours, as before.")
     };
     crate::failover::Card {
         title: title.into(),
         detail: format!(
-            "{before} Switched on, it merges every PR into dev once its reviewer agrees and its CI passes. Still yours: a database migration, secrets, money, deleting data, a real infrastructure, deploy, auth or security change, a confirmed break for someone else's code, a PR you hold, one with a check that failed or could have run and didn't, and every merge into main or prod. {until} You can change it any time in Settings, or with `tower automerge on|off`."
+            "{until} Switched on, it merges every PR into dev once its reviewer agrees and its CI passes. Still yours: a database migration, secrets, money, deleting data, a real infrastructure, deploy, auth or security change, a confirmed break for someone else's code, a PR you hold, one with a check that failed or could have run and didn't, and every merge into main or prod. You can change it any time in Settings, or with `tower automerge on|off`."
         ),
         options: vec![
             ("Turn it on".into(), "the tower merges into dev".into(), "on".into(), true),
