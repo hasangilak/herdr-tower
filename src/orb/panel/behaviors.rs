@@ -10,7 +10,8 @@
 
 use std::time::SystemTime;
 
-use gpui::{AnyElement, Context, Entity, FontWeight, Hsla, SharedString, Window, div, prelude::*, px, rgb, rgba};
+use gpui::{AnyElement, Context, Entity, FontWeight, Hsla, SharedString, Window, div, prelude::*, px};
+use crate::orb::look::{self, fill, rgb, rgba};
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 
@@ -322,7 +323,7 @@ impl Panel {
                             .px_3()
                             .py(px(4.0))
                             .rounded_full()
-                            .bg(g.pill)
+                            .bg(g.pill).map(look::edged)
                             .child(Textarea::new(search).appearance(false).bordered(false).small().w_full().text_size(px(14.0)).text_color(g.pill_text)),
                     )
                     .child(tools)
@@ -441,7 +442,7 @@ impl Panel {
                     .child(source_badge(&b.source))
                     .child(self.switch(&b.id, enabled, cx)),
             )
-            .when(!b.summary.is_empty(), |el| el.child(div().text_xs().text_color(g.muted).line_clamp(2).child(b.summary.clone())))
+            .when(!b.summary.is_empty(), |el| el.child(div().text_xs().text_color(g.muted).map(look::lines(2)).child(b.summary.clone())))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.behaviors.open = Some(id.clone());
                 this.behaviors.note = None;
@@ -462,7 +463,7 @@ impl Panel {
             .rounded_full()
             .flex()
             .items_center()
-            .when(on, |el| el.justify_end().bg(rgb(0x6eeaa8)))
+            .when(on, |el| el.justify_end().bg(fill(0x6eeaa8)))
             .when(!on, |el| el.justify_start().bg(rgba(0xffffff40)))
             .child(div().size(px(17.0)).rounded_full().bg(rgb(0xffffff)))
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -554,7 +555,7 @@ impl Panel {
                         .rounded_full()
                         .cursor_pointer()
                         .text_sm()
-                        .when(asking, |el| el.bg(rgb(ROSE)).text_color(rgb(NAVY)).font_weight(FontWeight::MEDIUM))
+                        .when(asking, |el| el.bg(fill(ROSE)).text_color(rgb(NAVY)).font_weight(FontWeight::MEDIUM))
                         .when(!asking, |el| el.text_color(rgb(ROSE)).hover(|s| s.bg(rgba(0xffffff1f))))
                         .child(if asking { "Delete it?" } else { "Delete" })
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -621,7 +622,7 @@ impl Panel {
                         .px_3()
                         .py(px(6.0))
                         .rounded(px(12.0))
-                        .bg(g.pill)
+                        .bg(g.pill).map(look::edged)
                         .child(Textarea::new(f).appearance(false).bordered(false).small().w_full().text_size(px(14.0)).text_color(g.pill_text)),
                 )
                 .into_any_element()
@@ -640,7 +641,7 @@ impl Panel {
                     .rounded_full()
                     .cursor_pointer()
                     .text_xs()
-                    .when(on, |el| el.bg(rgb(PALE)).text_color(rgb(NAVY)))
+                    .when(on, |el| el.bg(fill(PALE)).text_color(rgb(NAVY)))
                     .when(!on, |el| el.bg(rgba(0xffffff14)).text_color(g.muted).hover(|s| s.bg(rgba(0xffffff2e))))
                     .child(c.clone())
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -675,8 +676,8 @@ fn source_badge(source: &str) -> AnyElement {
     let el = div().flex_none().px(px(7.0)).rounded_full().text_xs();
     match source {
         "builtin" => el.border_1().border_color(g.edge).text_color(g.muted),
-        "learned" => el.bg(rgb(0xc9b3ff)).text_color(rgb(NAVY)),
-        _ => el.bg(rgb(0x7fe8e0)).text_color(rgb(NAVY)),
+        "learned" => el.bg(fill(0xc9b3ff)).text_color(rgb(NAVY)),
+        _ => el.bg(fill(0x7fe8e0)).text_color(rgb(NAVY)),
     }
     .child(source_label(source))
     .into_any_element()
@@ -693,7 +694,7 @@ fn diff_block(lines: &[(char, String)]) -> Vec<AnyElement> {
                 '-' => (rgb(0xffb3b3).into(), "− "),
                 _ => (g.faint, "  "),
             };
-            div().text_xs().font_family("Menlo").text_color(color).line_clamp(3).child(format!("{mark}{l}")).into_any_element()
+            div().text_xs().font_family("Menlo").text_color(color).map(look::lines(3)).child(format!("{mark}{l}")).into_any_element()
         })
         .collect()
 }
@@ -713,7 +714,7 @@ fn pill(id: &'static str, text: &'static str, filled: bool) -> gpui::Stateful<gp
         .cursor_pointer()
         .text_sm()
         .font_weight(FontWeight::MEDIUM)
-        .when(filled, |el| el.bg(rgb(PALE)).text_color(rgb(NAVY)))
+        .when(filled, |el| el.bg(fill(PALE)).text_color(rgb(NAVY)))
         .when(!filled, |el| el.border_1().border_color(g.edge))
         .hover(|s| s.opacity(0.85))
         .child(text)
