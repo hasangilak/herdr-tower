@@ -3282,6 +3282,33 @@ pub(super) mod tests {
         assert_eq!(on(&prs).tick(), [k.clone()]);
     }
 
+    /// Its reviewer vouches for the auth change it saw, which holds nothing
+    /// then: what the files GitHub doesn't list change is still nobody's to say.
+    #[test]
+    fn a_vouched_auth_change_doesnt_carry_files_nobody_could_read() {
+        let all: Vec<String> = std::iter::once("src/auth/guard.ts".to_string()).chain((1..130).map(|i| format!("src/{i:03}.ts"))).collect();
+        let (gh, prs, k) = ready("files-short-auth", 12, &all[..100].iter().map(String::as_str).collect::<Vec<_>>());
+        let list = |n: usize| std::fs::write(gh.with_file_name("files.txt"), all[..n].join("\n")).unwrap();
+        github_says(&gh, |v| v["changedFiles"] = json!(130));
+        list(120);
+        let read = || read_again(&prs, &prs.get(&k).unwrap(), &[]).unwrap().0;
+        assert_eq!(read().flags, ["auth", prscore::UNLISTED]);
+        let checked = "checked Editors may open a draft now, viewers still not: canEdit() in src/auth/guard.ts and its three callers";
+        prs.rule(&k, &format!("auth {checked}"), "t9").unwrap();
+        let m = AutoMerger::new(prs.clone(), || true);
+        assert!(m.tick().is_empty() && merges(&gh) == 0);
+        assert!(matches!(auto_path(&prs.get(&k).unwrap(), true), Path::Yours(w) if w.contains("GitHub lists only 120")), "{:?}", auto_path(&prs.get(&k).unwrap(), true));
+        // Nor is the missing list itself anyone's to vouch for.
+        for word in ["checked", "dev-only", "clear"] {
+            assert!(prs.rule(&k, &format!("unlisted {} src/auth/guard.ts and every other file, read in the checkout", word), "t9").is_err(), "{word}");
+        }
+        assert!(m.tick().is_empty() && merges(&gh) == 0);
+        // All of them listed: the auth change is the only thing left, and that was checked.
+        list(130);
+        assert_eq!(read().flags, ["auth"]);
+        assert_eq!(m.tick(), [k.clone()]);
+    }
+
     /// The paged list couldn't be read, or a push came between: GitHub's
     /// answer is missing, not the files, so it is read again and nobody asked.
     #[test]
