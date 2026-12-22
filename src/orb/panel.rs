@@ -196,6 +196,25 @@ impl Acts {
     pub fn prs_changed(&mut self, was: &std::collections::BTreeMap<String, crate::prs::Pr>, now: &std::collections::BTreeMap<String, crate::prs::Pr>) {
         self.steps.retain(|k, step| prchip::keep_step(step, was.get(k), now.get(k)));
     }
+
+    /// `state.json` was read again: a card taken off here stays away until the tower has it off its queue too, and is
+    /// forgotten then. The same can be asked again, word for word: that is another card, with the same question set.
+    pub fn dismissals(&mut self, state: &serde_json::Value) {
+        if self.dismissed.is_empty() {
+            return;
+        }
+        let cards: Vec<super::model::Decision> = super::model::from_state(state).unwrap_or_default().into_iter().filter(|d| d.live()).collect();
+        let sets = super::model::escalated(state);
+        let asks = |d: &super::model::Decision| -> Vec<String> { d.question_id.iter().chain(d.sessions.iter().filter_map(|s| s.question_id.as_ref())).cloned().collect() };
+        // A dialog that is only read again has another id: it stays away like the one it was, and its card with it.
+        let read_again: Vec<String> = sets.iter().filter(|s| s.replaces.as_ref().is_some_and(|old| self.dismissed.contains(old))).map(|s| s.id.clone()).collect();
+        self.dismissed.extend(cards.iter().filter(|d| asks(d).iter().any(|q| read_again.contains(q))).map(|d| d.id.clone()));
+        self.dismissed.extend(read_again);
+        let anew: HashSet<String> = cards.iter().filter(|d| !self.dismissed.contains(&d.id)).flat_map(asks).collect();
+        let held = super::model::held(state);
+        let open: HashSet<&String> = cards.iter().chain(&held).map(|d| &d.id).chain(sets.iter().map(|s| &s.id)).collect();
+        self.dismissed.retain(|id| open.contains(id) && !anew.contains(id));
+    }
 }
 
 pub struct Panel {

@@ -102,3 +102,59 @@ fn words_after_undo_are_the_answer(cx: &mut TestAppContext) {
         }
     }
 }
+
+/// A card is dismissed, and its session asks the same again, word for word: that is another card. The dismissed one doesn't come back while the tower doesn't know it yet.
+#[gpui::test]
+fn a_dismissed_question_can_be_asked_again(cx: &mut TestAppContext) {
+    let same = || {
+        let mut s = set("d1", "claude-ask", 1, false);
+        s["recommendations"] = Value::Null;
+        s
+    };
+    let card = |id: &str| {
+        let mut d = asked("d1", "choice");
+        d["id"] = json!(id);
+        d
+    };
+    let ids = |w: &mut Win| -> Vec<String> { w.panel.read_with(w.cx, |p, cx| p.decisions(cx).into_iter().map(|d| d.id).collect()) };
+    for (look, full) in EVERY {
+        // (The tower's word that the old one is over can come with the new one, or before it.)
+        for at_once in [true, false] {
+            let what = format!("{look:?} {full}: at once {at_once}");
+            let mut w = Win::open(cx, "again", look, full, vec![question("d0")], vec![]);
+            w.asks(card("d1"), same());
+            assert_eq!(ids(&mut w), ["d1"], "{what}");
+            w.panel.update(w.cx, |p, cx| {
+                let d = p.decisions(cx).remove(0);
+                p.dismiss_card(&d, cx);
+            });
+            w.draw();
+            assert!(ids(&mut w).is_empty(), "{what}");
+            // The tower doesn't know yet, and writes its state for other reasons: also with the dialog read again.
+            w.asks(card("d1"), same());
+            assert!(ids(&mut w).is_empty(), "{what}: back before the tower noted it");
+            if !at_once {
+                w.now_has(vec![], vec![]);
+            }
+            w.asks(card("d2"), same());
+            assert_eq!(ids(&mut w), ["d2"], "{what}: the new one is hidden");
+            assert!(w.at("card-d2").is_some() || w.at("hold-d2").is_some(), "{what}: it isn't drawn");
+            crate::protocol::SENT.set(Some(vec![]));
+            number(&mut w, 1);
+            assert!(w.answered("d2") || !went(&mut w).is_empty(), "{what}: it takes no answer");
+        }
+        // Read again under another id before the tower noted it, the dialog is still the dismissed one.
+        let mut w = Win::open(cx, "reread", look, full, vec![question("d0")], vec![]);
+        w.asks(card("d1"), same());
+        w.panel.update(w.cx, |p, cx| {
+            let d = p.decisions(cx).remove(0);
+            p.dismiss_card(&d, cx);
+        });
+        let (mut d, mut s) = (card("d1b"), same());
+        (d["question_id"], s["id"], s["replaces"]) = (json!("q-d1b"), json!("q-d1b"), json!("q-d1"));
+        for _ in 0..2 {
+            w.asks(d.clone(), s.clone());
+            assert!(ids(&mut w).is_empty(), "{look:?} {full}: the dismissed dialog is back");
+        }
+    }
+}
