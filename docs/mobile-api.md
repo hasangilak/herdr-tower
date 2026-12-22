@@ -1097,7 +1097,10 @@ it calls `…/confirm` and shows the answer (repo, number, `base`, the
 checks, `method`, every warning); "Merge into <base>" then calls `…/merge`
 with the token. When `needs_override` is set, that button first shows it
 and asks once more ("Merge anyway: the failure is unrelated"), and only
-then sends `override: true`. Afterwards the chip changes by itself (`pr`
+then sends `override: true`. For a release into prod, `merge` and the answer
+of `…/confirm` also carry `details` (a list of lines, absent in `merge` when
+there are none): every change that goes out with it, by name. Its summary is
+in `warnings`, others' work first; show `details` only when asked. Afterwards the chip changes by itself (`pr`
 event, chat `update`); the Mac tells the session ("The user merged PR #N
 …", queued) and the brain. The brain never merges.
 
