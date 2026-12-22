@@ -971,6 +971,154 @@ mod tests {
         stopped_by_the_break(&prs, &gh);
     }
 
+    /// PR 74 takes `formatTotal` away, which nobody calls when it is found. `then` is done once the
+    /// tower has looked at it and at its base, before its checks are through; the look after that is what is returned.
+    fn merged_after(name: &str, then: impl Fn(&std::path::Path, &std::path::Path)) -> (Vec<String>, Prs, String) {
+        let gh = fake_gh(name);
+        let root = gh.with_file_name("work");
+        crate::impact::tests::repo(&root, "shop-api", &[("src/money.ts", "export function formatTotal(cents: number): string {\n  return (cents / 100).toFixed(2);\n}\n")]);
+        crate::impact::tests::repo(&root, "shop-web", &[("src/cart/Total.tsx", "export const none = 1;\n")]);
+        serve_api(&gh, 74, &["src/money.ts"], "s1");
+        let diff = "diff --git a/src/money.ts b/src/money.ts\n--- a/src/money.ts\n+++ b/src/money.ts\n@@ -1,3 +1,3 @@\n-export function formatTotal(cents: number): string {\n+export function formatAmount(cents: number): string {\n   return (cents / 100).toFixed(2);\n }\n";
+        let prs = found_with_diff(&gh, 74, diff, &root);
+        let k = "o/shop-api#74";
+        let checks = |state: &str, end: &str| github_says_of(&gh, 74, |v| v["statusCheckRollup"] = json!([{"__typename":"CheckRun","name":"test","status":state,"conclusion":end}]));
+        checks("IN_PROGRESS", "");
+        prs.poll(k);
+        let roots = root.clone();
+        let m = AutoMerger::new(prs.clone(), || true).with_roots(move || vec![roots.clone()]);
+        assert!(m.tick().is_empty());
+        assert!(matches!(auto_path(&prs.get(k).unwrap(), true), Path::Waits(_)), "only its checks are missing: {:?}", auto_path(&prs.get(k).unwrap(), true));
+        then(&gh, &root);
+        checks("COMPLETED", "SUCCESS");
+        prs.poll(k);
+        let merged = m.tick();
+        let calls = calls(&gh);
+        (merged, prs, calls)
+    }
+
+    fn github_says_of(gh: &std::path::Path, n: u64, change: impl Fn(&mut Value)) {
+        let f = gh.with_file_name(format!("pr-{n}.json"));
+        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        change(&mut v);
+        std::fs::write(&f, v.to_string()).unwrap();
+    }
+
+    fn a_caller_comes(root: &std::path::Path) {
+        crate::impact::tests::repo(root, "shop-web", &[("src/cart/Total.tsx", "import { formatTotal } from 'shop-api/money';\n\nexport function renderTotal(cents: number) {\n  return <span>{formatTotal(cents)}</span>;\n}\n")]);
+    }
+
+    /// Nothing happens in between: it merges.
+    #[test]
+    fn rg_nobody_calls_it_and_it_merges() {
+        assert_eq!(merged_after("rg-none", |_, _| ()).0, ["o/shop-api#74"]);
+        assert_eq!(merged_after("rg-none-base", |gh, _| std::fs::write(gh.with_file_name("tip"), "base1").unwrap()).0, ["o/shop-api#74"]);
+    }
+
+    /// Another repo calls it by now: the search right before the merge finds that.
+    #[test]
+    fn rg_a_caller_that_came_since_the_last_search_stops_the_merge() {
+        let (merged, prs, calls) = merged_after("rg-caller", |_, root| a_caller_comes(root));
+        assert!(merged.is_empty() && !calls.contains("pr merge"), "{calls}");
+        assert!(prs.get("o/shop-api#74").unwrap().impact.unwrap().breaks());
+    }
+
+    /// The same, and its base went on less than a minute ago (the tower merged another PR into it).
+    #[test]
+    fn rg_a_caller_that_came_stops_the_merge_when_its_base_moved_too() {
+        let (merged, prs, calls) = merged_after("rg-caller-base", |gh, root| {
+            a_caller_comes(root);
+            std::fs::write(gh.with_file_name("tip"), "base1").unwrap();
+        });
+        assert!(merged.is_empty() && !calls.contains("pr merge"), "merged on a search from before the caller came: {:?}", prs.get("o/shop-api#74").unwrap().impact);
+    }
+
+    /// `happens` while GitHub answers the n-th question of the look that merges PR 12, for every n, with
+    /// its base moved just before or not. `then` gets each: that question, whether the merge was asked for by then, and what was merged.
+    fn at_every_question(name: &str, happens: impl Fn(&Prs, &std::path::Path), then: impl Fn(&str, bool, &[String], &Prs, &std::path::Path)) {
+        for moved in [false, true] {
+            let mut asked = 0;
+            for n in 1.. {
+                let (gh, prs) = low_risk(&format!("{name}-{moved}-{n}"));
+                let m = AutoMerger::new(prs.clone(), || true);
+                if moved {
+                    m.tips.lock().unwrap().insert(("o/app".into(), "dev".into()), (crate::history::now_ms(), Some("base-1".into())));
+                    prs.look_again("o/app#12", |p| p.impact.iter_mut().for_each(|i| i.base = "base-1".into()));
+                }
+                let before = calls(&gh).lines().count();
+                // The n-th question from here on waits until it has happened. (`silent`: it and all after it get no answer.)
+                let wait = format!("n=$(wc -l < \"$D/calls.log\" | tr -d ' '); [ $n = {} ] && {{ touch \"$D/there\"; while [ ! -f \"$D/done\" ]; do sleep 0.01; done; }}\n[ $n -ge {} ] && [ -f \"$D/silent\" ] && exit 1\ncase \"$1 $2\" in", before + n, before + n);
+                // (And it holds a merge to the commit it is pinned to, as GitHub does.)
+                let pin = "\"pr merge\") grep -q \"\\\"headRefOid\\\":\\\"${@: -1}\\\"\" \"$D/pr-$3.json\" || { echo 'Head branch was modified. Review and try the merge again.' >&2; exit 1; }; ";
+                std::fs::write(&gh, std::fs::read_to_string(&gh).unwrap().replace("case \"$1 $2\" in", &wait).replace("\"pr merge\") ", pin)).unwrap();
+                let there = gh.with_file_name("there");
+                let merged = std::thread::scope(|scope| {
+                    let t = scope.spawn(|| m.tick());
+                    while !there.exists() && !t.is_finished() {
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                    if there.exists() {
+                        happens(&prs, &gh);
+                        std::fs::write(gh.with_file_name("done"), "").unwrap();
+                    }
+                    t.join().unwrap()
+                });
+                if !there.exists() {
+                    assert_eq!(merged, ["o/app#12"], "nothing happened: it merges");
+                    break;
+                }
+                asked = n;
+                let all = calls(&gh);
+                let questions: Vec<&str> = all.lines().skip(before).take(n).collect();
+                let too_late = questions.iter().any(|l| l.starts_with("pr merge"));
+                then(&format!("base moved before: {moved}, question {n}: {}", questions.last().unwrap()), too_late, &merged, &prs, &gh);
+            }
+            assert!(asked >= 7, "it asked {asked} times");
+        }
+    }
+
+    /// A break, whenever it is reported: never lost, and the merge stopped. (Called clean right after: a break stands all the same.)
+    #[test]
+    fn rg_a_break_reported_at_any_moment_is_kept_and_stops_the_merge() {
+        let report = |prs: &Prs| {
+            prs.report_impact("o/app#12", "breaks", "the till reads the total this takes away", "t9").unwrap();
+            prs.report_impact("o/app#12", "clean", "compiled it", "t7").unwrap();
+        };
+        at_every_question("rg-break", |prs, _| report(prs), |at, too_late, merged, prs, _| {
+            assert!(prs.get("o/app#12").unwrap().impact.unwrap().breaks(), "lost, {at}");
+            assert_eq!(merged.is_empty(), !too_late, "{at}");
+        });
+    }
+
+    /// Its base goes on, whenever: what is merged was read against the base as it is then.
+    #[test]
+    fn rg_a_base_that_moves_at_any_moment_is_never_merged_into_unread() {
+        at_every_question("rg-base", |_, gh| std::fs::write(gh.with_file_name("tip"), "base1").unwrap(), |at, too_late, merged, prs, _| {
+            let read = prs.get("o/app#12").unwrap().impact.unwrap().base;
+            assert!(too_late || merged.is_empty() || read == "base1", "merged as read against {read}, {at}");
+        });
+    }
+
+    /// A push, whenever: not merged (at the merge itself GitHub refuses, by the commit it is pinned to).
+    #[test]
+    fn rg_a_push_at_any_moment_stops_the_merge() {
+        at_every_question("rg-push", |_, gh| github_says(gh, |v| v["headRefOid"] = json!("h2")), |at, too_late, merged, prs, _| {
+            assert!(merged.is_empty() || too_late && !at.contains(": pr merge"), "{at}");
+            // Nor is it given up: looked at again with its new commit.
+            prs.poll("o/app#12");
+            assert!(!matches!(auto_path(&prs.get("o/app#12").unwrap(), true), Path::Yours(w) if w.contains("couldn't merge")), "{at}");
+        });
+    }
+
+    /// GitHub says nothing any more, from whichever question on: not merged.
+    #[test]
+    fn rg_github_silent_from_any_moment_on_stops_the_merge() {
+        at_every_question("rg-silent", |_, gh| std::fs::write(gh.with_file_name("silent"), "").unwrap(), |at, too_late, merged, _, gh| {
+            let open = std::fs::read_to_string(gh.with_file_name("pr-12.json")).unwrap().contains("\"OPEN\"");
+            assert!(too_late || merged.is_empty() && open, "{at}");
+        });
+    }
+
     /// The plan's prediction is given to it (`tower plan remap`) while it is read again.
     #[test]
     fn a_prediction_given_during_the_search_stays() {
