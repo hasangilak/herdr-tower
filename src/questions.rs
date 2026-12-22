@@ -518,11 +518,13 @@ pub fn parse_screen(screen: &str) -> Option<Screen> {
         let (question, first) = question_then_options(&lines, best)?;
         // The rule over it isn't on screen (or it is one in the command itself,
         // with only the lower of its dashed lines under it): its start has scrolled away.
-        let rule = lines[..best].iter().rposition(|l| l.trim_start().starts_with("────")).map(|i| i + 1);
+        // (It begins at the very left, and the dialog's header is right under it.)
+        let rule = lines[..best].iter().rposition(|l| l.starts_with("────")).map(|i| i + 1);
         let start = rule.unwrap_or(0);
+        let headed = lines[start..best].iter().find(|l| !l.trim().is_empty() && !is_rule(l)).is_some_and(|l| header(l));
         let bash = bash_block(&lines[start..best]);
         let dashed = lines[start..best].iter().filter(|l| dashes(l.trim())).count();
-        let cut = rule.is_none() || (bash.is_none() && dashed % 2 == 1) || beside(&question);
+        let cut = rule.is_none() || !headed || (bash.is_none() && dashed % 2 == 1) || beside(&question);
         let detail = bash.unwrap_or_else(|| block(start, best));
         let options = options_from(&lines, first);
         return (!options.is_empty()).then(|| Screen { kind: "permission".into(), question, detail, options, cut, ..Default::default() });
@@ -547,6 +549,13 @@ pub fn parse_screen(screen: &str) -> Option<Screen> {
         options: options_from(&lines, first),
         ..Default::default()
     })
+}
+
+/// Whether a permission prompt can begin with `l`: its header stands a space
+/// in ("Bash command", "Edit file"), what it shows further in, and its notes
+/// come last.
+fn header(l: &str) -> bool {
+    l.len() - l.trim_start().len() < 3 && !l.contains("requires approval")
 }
 
 /// The dashed line over and under what a prompt shows of a command or a file.
@@ -4468,6 +4477,29 @@ mod tests {
             // All of it on the screen: as ever.
             let whole = build("t5", "shed", false, &parse_screen(&screen).unwrap(), None, "", "");
             assert!(!whole.cut && must_escalate(&whole) != Some(UNREAD) && whole.detail.contains(first));
+        }
+    }
+
+    /// A prompt is read whole, or its card says so: with lines of its own in
+    /// the command, drawn with dashed lines around it or without.
+    #[test]
+    fn a_prompt_is_read_whole_or_its_card_says_so() {
+        let (line, dash) = ("─".repeat(78), format!("{}\n", "╌".repeat(76)));
+        let command = format!("echo first a look at every boat there is before anything else is done, and && echo boats && echo {} && echo gone", "─".repeat(120));
+        let shown: String = command.chars().collect::<Vec<_>>().chunks(74).map(|c| format!("   {}\n", c.iter().collect::<String>())).collect();
+        let read = |screen: &str| build("t5", "shed", false, &parse_screen(screen).unwrap(), None, "", "");
+        let flat = |s: &str| s.chars().filter(|c| !c.is_whitespace() && *c != '│').collect::<String>();
+        for d in [dash.as_str(), ""] {
+            let end = "\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n Esc to cancel\n";
+            let screen = format!("⏺ I tidy up.\n\n{line}\n Bash command\n Tidy up the boats\n{d}{shown}{d}{end}");
+            let set = read(&screen);
+            assert!(!set.cut && must_escalate(&set).is_none() && flat(&set.detail).contains(&flat(&command)), "{d:?}: {set:?}");
+            assert_eq!(must_escalate(&read(&end_of(&screen, 9))), Some(UNREAD), "{d:?}, its start scrolled away");
+            // No header under the line: nothing of it, only its rows, or only its notes.
+            for rest in ["", "   echo gone\n", " This command requires approval\n"] {
+                let set = read(&format!("⏺ I tidy up.\n\n{line}\n{rest}{d}{end}"));
+                assert_eq!((must_escalate(&set), set.title.as_str()), (Some(UNREAD), CUT_TITLE), "{d:?} {rest:?}");
+            }
         }
     }
 
