@@ -136,7 +136,9 @@ answers; the user's only with words they said to it since they answered
 the whole sentence those words stand in, and when it may not ask for that
 ("don't take it back", a "yes" to something else) a model reads it first
 (`Asks::meant`). Then the card says who did it and with which sentence, and
-they are told once. A terminal the
+they are told once. Words typed on a card that are still being read
+(`daemon::askback`) are the user's answer here too: the same word is needed,
+and they are told the same way. A terminal the
 tower knows no session in is not taken for the user. The tower's own
 taken back is undecided again, and the user's after the usual wait.
 

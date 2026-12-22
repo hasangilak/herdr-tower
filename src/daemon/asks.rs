@@ -1415,7 +1415,8 @@ impl Asks {
         let card = self.decisions.get().and_then(|d| d.get(id));
         let (own, at_ms, answer) = match (&waits, &card) {
             (Some(w), _) => (w["own"] == true, w["at_ms"].as_u64().unwrap_or(0), w["answer"].as_str().unwrap_or_default().to_string()),
-            (None, Some(d)) => (false, d.closed_ms.unwrap_or(0), d.answer.clone()),
+            // (Typed on it and still being read, or over with its answer in the queue.)
+            (None, Some(d)) => d.being_read().map_or_else(|| (false, d.closed_ms.unwrap_or(0), d.answer.clone()), |(at, words)| (false, at, words)),
             (None, None) => (false, 0, String::new()),
         };
         let Some((said, full)) = since(&heard, at_ms).find_map(|said| Some((said.to_string(), in_full(said, &words)?))).filter(|_| !own) else {

@@ -558,6 +558,102 @@ pub(crate) mod tests {
         assert!(log(&r.notes).is_empty() && r.d.get(&id).unwrap().again.is_none());
     }
 
+    /// While the words are read they are the user's answer like any other: a
+    /// session takes them back only on their own word, said since they typed
+    /// them. Refused, the reading goes on and the answer goes in.
+    #[test]
+    fn a_session_on_its_own_stops_no_words_of_the_user() {
+        use crate::daemon::asks::Word;
+        let said = |at: u64| Word::Said { who: "shop app".into(), words: "Take that back.".into(), heard: vec![(at, "Take that back.".into())] };
+        for (what, word) in [("a tower", Word::Tower), ("words nobody said", Word::Said { who: "shop app".into(), words: "Take that back.".into(), heard: vec![] }), ("said before", said(1))] {
+            let r = rig();
+            let id = r.raise();
+            r.decide(&id, json!({ "other": "yes, why not?", "by": "mac" })).unwrap();
+            let asks = crate::daemon::asks::tests::deciding(|| Level::Decisions).0;
+            assert!(matches!(r.d.take_back_with(&id, &word, &asks, &|_| panic!("nothing is in the queue")), Err(Refused::NotBack { .. })), "{what}");
+            r.says.send(Ok(true)).unwrap();
+            until(|| Arc::strong_count(&r.reads) == 1);
+            assert!(r.d.get(&id).unwrap().closed_ms.is_some() && log(&r.sent).len() == 1, "{what}: their answer went in");
+        }
+    }
+
+    /// On their word it is taken back, and they are told: on the card (unless
+    /// a question of theirs waits there) and aloud. Their own tap says nothing.
+    #[test]
+    fn words_taken_back_while_they_are_read_are_told_unless_it_was_their_tap() {
+        use crate::daemon::asks::Word;
+        let theirs = || Word::Said { who: "shop app".into(), words: "Take that back.".into(), heard: vec![(u64::MAX, "Take that back.".into())] };
+        for (word, waits) in [(theirs(), false), (theirs(), true), (Word::Tap, false)] {
+            let (asks, d, told) = crate::daemon::asks::tests::deciding(|| Level::Decisions);
+            let r = rig_of(d);
+            let id = r.raise();
+            if waits {
+                r.decide(&id, json!({ "other": "is it tested?", "by": "mac" })).unwrap();
+                r.says.send(Ok(false)).unwrap();
+                until(|| log(&r.notes).len() == 1);
+            }
+            told.lock().unwrap().clear();
+            r.decide(&id, json!({ "other": "yes, why not?", "by": "mac" })).unwrap();
+            let v = r.d.take_back_with(&id, &word, &asks, &|_| panic!("nothing is in the queue")).unwrap();
+            assert_eq!(v["state"], "open");
+            r.says.send(Ok(true)).unwrap();
+            until(|| Arc::strong_count(&r.reads) == 1);
+            let card = r.d.get(&id).unwrap();
+            assert_eq!((card.state, log(&r.sent).len()), (State::Open, 0), "nothing goes in");
+            let line = card.again.map(|b| b.why);
+            let taken = "Your answer was taken back before it went in: \"yes, why not?\". By shop app, as you told it: \"Take that back.\"";
+            match (&word, waits) {
+                (Word::Tap, _) => assert_eq!((line, log(&told)), (None, vec![])),
+                (_, true) => assert_eq!(line.unwrap(), "Waiting for the answer to \"is it tested?\", asked", "that still waits, and stays"),
+                _ => assert_eq!(line.unwrap(), taken),
+            }
+            if word != Word::Tap {
+                assert_eq!(log(&told), ["t5: Your answer to shop app was taken back by shop app before it went in, as you told it: \"Take that back.\". Its card is open again.\n\nYou wrote: \"yes, why not?\""]);
+            }
+        }
+    }
+
+    /// Whether the user's words ask for it is weighed against what they typed, by what they said since.
+    #[test]
+    fn what_a_session_says_of_their_words_is_weighed_against_what_is_being_read() {
+        use crate::daemon::asks::{NotBack, Word};
+        let (asks, d, _) = crate::daemon::asks::tests::deciding(|| Level::Decisions);
+        let r = rig_of(d);
+        let id = r.raise();
+        r.decide(&id, json!({ "other": "yes, why not?", "by": "mac" })).unwrap();
+        let at = r.d.get(&id).unwrap().asked_back[0].at_ms;
+        let word = |heard: Vec<(u64, String)>| Word::Said { who: "shop app".into(), words: "hm, not that".into(), heard };
+        let seen: Log = Arc::default();
+        let read = |answer: &str, said: &str| -> Result<bool> {
+            seen.lock().unwrap().push(format!("{answer} | {said}"));
+            Ok(false)
+        };
+        let got = asks.meant(&id, word(vec![(at - 1, "hm, not that".into())]), &read).unwrap();
+        assert!(log(&seen).is_empty() && got.allows(false, at).is_err(), "said before they typed it");
+        assert!(matches!(asks.meant(&id, word(vec![(at + 1, "hm, not that".into())]), &read), Err(NotBack::NotMeant(_))));
+        assert_eq!(log(&seen), ["yes, why not? | hm, not that"]);
+        r.says.send(Ok(true)).unwrap();
+    }
+
+    /// Four questions on one card: the one that still waits stays on it, whatever else is answered.
+    #[test]
+    fn a_question_that_still_waits_stays_on_the_card() {
+        let r = rig();
+        let id = r.raise();
+        for q in ["is it tested?", "who made it?", "what is in it?", "which menu is it?"] {
+            let n = log(&r.notes).len();
+            r.decide(&id, json!({ "other": q, "by": "mac" })).unwrap();
+            r.says.send(Ok(false)).unwrap();
+            until(|| log(&r.notes).len() == n + 1);
+        }
+        for n in 2..=4 {
+            explain(&r.d, &id, Some(n), "Anna.", TOWER).unwrap();
+        }
+        let why = r.d.get(&id).unwrap().again.unwrap().why;
+        assert!(why.contains("1. Waiting for the answer to \"is it tested?\""), "{why}");
+        assert_eq!(why.lines().count(), 3, "{why}");
+    }
+
     /// The same at the very moment the reading ends: one of the two, never both.
     #[test]
     fn a_press_as_the_reading_ends_is_carried_out_once() {

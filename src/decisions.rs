@@ -616,6 +616,14 @@ impl Decision {
         }
     }
 
+    /// The words the user typed on it that are being read now: when (the last
+    /// of them), and what.
+    pub fn being_read(&self) -> Option<(u64, String)> {
+        let read: Vec<&AskedBack> = self.asked_back.iter().filter(|a| a.reading).collect();
+        let at = read.iter().map(|a| a.at_ms).max()?;
+        Some((at, read.iter().map(|a| a.words.as_str()).collect::<Vec<_>>().join(" / ")))
+    }
+
     /// On hold: out of the count and never told (see `Hold`).
     pub fn held(&self) -> bool {
         self.hold.is_some()
@@ -1917,6 +1925,14 @@ impl Book {
             d.state = State::Open;
         }
         true
+    }
+
+    /// The words being read on `id` were taken back, and not by the user's own
+    /// tap: the card says so (`why`), unless a question of theirs waits on it.
+    pub fn say_taken(&mut self, id: &str, why: &str, now: u64) {
+        if self.open.iter().any(|d| d.id == id && !d.asked_back.iter().any(|a| !a.reading && a.answer.is_empty())) {
+            self.say_on(id, why, now);
+        }
     }
 
     /// The words that were being read when the daemon stopped, and the

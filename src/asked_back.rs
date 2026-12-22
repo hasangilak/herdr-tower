@@ -122,14 +122,22 @@ pub fn answer_line(words: &str, answer: &str, by: &str) -> String {
 
 /// The card's line for all that was asked back on it, and the time that goes
 /// behind it: with more than one question a line each, by its number, what
-/// happened last at the end (the last three).
+/// happened last at the end. (Those that still wait, always; of the answered
+/// ones the last, up to three lines in all, and the newest in any case.)
 pub fn line(asked: &[AskedBack]) -> Option<(String, u64)> {
     let mut all: Vec<&AskedBack> = asked.iter().filter(|a| !a.reading).collect();
     let several = all.len() > 1;
     let when = |a: &AskedBack| a.answered_ms.unwrap_or(a.at_ms);
     all.sort_by_key(|a| when(a));
     let at = when(all.last()?);
-    let shown = &all[all.len().saturating_sub(3)..];
+    let waits = all.iter().filter(|a| a.answer.is_empty()).count();
+    let mut left_out = (all.len() - waits).saturating_sub(3usize.saturating_sub(waits).max(1));
+    all.retain(|a| {
+        let out = !a.answer.is_empty() && left_out > 0;
+        left_out -= usize::from(out);
+        !out
+    });
+    let shown = &all[..];
     let lines: Vec<String> = shown
         .iter()
         .enumerate()
@@ -272,6 +280,17 @@ pub(crate) mod tests {
         let two = asked(2, "who made it?", 20, "Anna", 40);
         assert_eq!(line(&[one, two]).unwrap(), ("1. You asked \"is it tested?\": Yes. Answered by the tower.\n2. You asked \"who made it?\": Anna. Answered by the tower".into(), 40));
         assert_eq!(line(&[AskedBack { reading: true, ..asked(0, "why?", 5, "", 0) }]), None);
+        // More than three: those that wait, and the last answers up to three lines. The newest answer always.
+        let numbers = |all: &[AskedBack]| {
+            let (l, at) = line(all).unwrap();
+            (l.lines().map(|l| l[..1].parse::<u32>().unwrap()).collect::<Vec<_>>(), at)
+        };
+        let all: Vec<AskedBack> = (1..=5).map(|n| asked(n, "why?", n as u64, "Because.", 10 + n as u64)).collect();
+        assert_eq!(numbers(&all), (vec![3, 4, 5], 15));
+        let but = |waits: &[u32]| all.iter().cloned().map(|a| if waits.contains(&a.n) { asked(a.n, "why?", a.at_ms, "", 0) } else { a }).collect::<Vec<_>>();
+        assert_eq!(numbers(&but(&[1])), (vec![1, 4, 5], 15));
+        assert_eq!(numbers(&but(&[1, 2, 3])), (vec![1, 2, 3, 5], 15), "three wait, and the answer that just came is there too");
+        assert_eq!(numbers(&but(&[1, 2, 3, 4, 5])), (vec![1, 2, 3, 4, 5], 5));
     }
 
     /// The prompts for `CASES`, for a try with the model itself (no test runs

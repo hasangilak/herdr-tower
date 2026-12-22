@@ -1554,6 +1554,10 @@ stays as it is). Then one of three things happens:
   hold its `at_ms` is when they typed them: tell it by a change of `again`, not
   by a later time.)
 
+A session can take the words back while they are read, only when the user told
+it so. The card is `open` then, and `again` says who did it and with which words
+(while a question of theirs waits on the card, `again` keeps that one).
+
 ```json
 "asked_back": [{                    // what the user asked on this card, oldest first; [] when nothing
   "n": 1,                           // its number on this card, also in the lines of `again`
@@ -1567,7 +1571,8 @@ stays as it is). Then one of three things happens:
 
 **What the app needs for it:** nothing to be safe: `again` carries a line to
 show as it stands, "Waiting for the answer to …", then "You asked …: …" (with
-more than one question a line each, with its number: keep the line breaks). An
+more than one question a line each, with its number: keep the line breaks; all
+that still wait are there, and the newest answer). An
 answer comes with a new `again.at_ms`, the same as its `answered_ms`, in the
 same event; a card's answers can come in any order. Better
 is to show `asked_back` as a short exchange above the choices. When `answer`
