@@ -926,6 +926,9 @@ impl Hold {
 #[serde(default)]
 pub struct Holds {
     pub holds: Vec<Hold>,
+    /// The file couldn't be read when this was loaded: what it has is looked for again before it is written over.
+    #[serde(skip)]
+    lost: bool,
 }
 
 pub fn path() -> PathBuf {
@@ -939,22 +942,39 @@ impl Holds {
     pub fn load(path: &Path) -> Holds {
         // Said once, not at every look (every PR asks).
         static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        let read = match std::fs::read_to_string(path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Holds::default(),
-            Err(e) => Err(e.to_string()),
-            Ok(t) => serde_json::from_str(&t).map_err(|e| e.to_string()),
-        };
+        let read = Holds::read(path);
         let failed = read.is_err();
         let was = SAID.swap(failed, std::sync::atomic::Ordering::Relaxed);
         read.unwrap_or_else(|e| {
             if !was {
                 eprintln!("[deploys] {} can't be read ({e}): every dev deploy, and every merge into dev, waits", path.display());
             }
-            Holds { holds: vec![Hold { unread: true, ..Default::default() }] }
+            Holds { holds: vec![Hold { unread: true, ..Default::default() }], lost: true }
         })
     }
 
+    fn read(path: &Path) -> Result<Holds, String> {
+        match std::fs::read_to_string(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Holds::default()),
+            Err(e) => Err(e.to_string()),
+            Ok(t) => serde_json::from_str(&t).map_err(|e| e.to_string()),
+        }
+    }
+
+    /// When it couldn't be read as this was loaded and can be within half a
+    /// second, what the file has stays, with what was said since beside it.
+    /// ("Go", said everywhere, ended that too: then it is written over.)
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
+        if self.lost && self.holds.iter().any(|h| h.unread) {
+            for wait_ms in [0, 100, 200, 200] {
+                std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+                let Ok(mut there) = Holds::read(path) else { continue };
+                for h in self.holds.iter().filter(|h| !h.unread) {
+                    there.wait(h.clone(), h.at_ms);
+                }
+                return there.save(path);
+            }
+        }
         if let Some(d) = path.parent() {
             std::fs::create_dir_all(d)?;
         }
@@ -1036,6 +1056,43 @@ mod tests {
             assert_eq!((h.holds.len(), h.over(Some("web"), &[], 6).map(|h| h.unread)), (2, Some(true)), "kept as it was: {h:?}");
             assert_eq!((h.go(None, &[], 6), h.over(Some("shop"), &[], 6)), (2, None));
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The file couldn't be read for a moment, and the user said something just then.
+    #[test]
+    fn a_moment_that_cant_be_read_loses_no_word() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("tower-holds-moment-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("deploys.json");
+        let may = |mode: u32| std::fs::set_permissions(&path, PermissionsExt::from_mode(mode)).unwrap();
+        let mut h = Holds::default();
+        h.wait(Hold::new(Some("shop"), "not before the demo", &[], 1), 1);
+        h.save(&path).unwrap();
+        may(0o000);
+        let mut h = Holds::load(&path);
+        assert!(h.over(Some("docs"), &[], 2).is_some(), "everything waits meanwhile");
+        h.wait(Hold::new(Some("web"), "until I say go", &[], 2), 2);
+        // Still not readable as it is written, and a moment later it is.
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                may(0o600);
+            });
+            h.save(&path).unwrap();
+        });
+        let h = Holds::load(&path);
+        let words = |space: &str| h.over(Some(space), &[], 3).map(|h| h.words.clone());
+        assert_eq!((words("shop"), words("web"), words("docs")), (Some("not before the demo".into()), Some("until I say go".into()), None));
+        // "Go", everywhere, ends what couldn't be read too.
+        may(0o000);
+        let mut h = Holds::load(&path);
+        assert_eq!(h.go(None, &[], 4), 1);
+        may(0o600);
+        h.save(&path).unwrap();
+        assert!(Holds::load(&path).over(Some("shop"), &[], 5).is_none());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

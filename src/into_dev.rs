@@ -347,6 +347,21 @@ const ANYWHERE: &[&str] = &[
 /// Why it wasn't run is what a run costs, not where it can run.
 const COSTS: &[&str] = &["budget", "quota", "no time", "takes long", "takes too long", "too long", "too slow"];
 
+/// It points a tool at dev ("--target dev"), as its words say.
+fn against_dev(c: &Check) -> bool {
+    says(&format!("{} {}", c.what, c.how), &["target dev", "env dev", "stage dev", "against dev", "against the dev", "against the deployed dev"])
+}
+
+/// What a session is told of such checks when they are missing: run from
+/// its branch they need no merge. Empty: none of them is one.
+pub fn run_against_dev<'a>(mut checks: impl Iterator<Item = &'a Check>) -> &'static str {
+    if checks.any(against_dev) {
+        " A tool pointed at dev (--target dev) needs no merge: run it now from your branch and report what it showed, but only when all it does there is read. Never write to dev with it; if it would, report it not-run and say that."
+    } else {
+        ""
+    }
+}
+
 /// Whether a check may be put off until dev has the PR: why not. Only what
 /// nothing before the merge can show. Its own words name neither a local run
 /// nor a test, build or type check any checkout runs, whatever else they say
@@ -362,7 +377,7 @@ pub fn claim(c: &Check, why: &str) -> Result<()> {
         bail!("{} waits for time or a budget, not for dev: it can run before the merge, so it holds it (report it not-run, with why, until it ran)", c.short());
     }
     if let Some(it) = said(&own, LOCAL).or_else(|| said(&own, ANYWHERE)) {
-        bail!("{} runs on any checkout (\"{it}\"): run it before the merge and report it passed or failed (or not-run, with why: it then holds the merge)", c.short());
+        bail!("{} runs on any checkout (\"{it}\"): run it before the merge and report it passed or failed (or not-run, with why: it then holds the merge).{}", c.short(), run_against_dev(std::iter::once(c)));
     }
     let names = || why.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| !w.is_empty() && !NAMES_NOTHING.contains(&w));
     if !says(why, ONLY_DEV) || !names() {
@@ -374,7 +389,8 @@ pub fn claim(c: &Check, why: &str) -> Result<()> {
 /// What a session that reports a check as not run is told at once.
 pub fn not_run_hint(key: &str, c: &Check) -> String {
     format!(
-        "Not run, it holds the merge until it is, and the PR waits for the user. If only dev can show it, once this PR is merged and deployed there, say so and it no longer holds: tower validate {key} \"{}\" after-merge --evidence \"<what only dev has that it needs>\". The tower then asks you to run it on dev.",
+        "Not run, it holds the merge until it is, and the PR waits for the user.{} If only dev can show it, once this PR is merged and deployed there, say so and it no longer holds: tower validate {key} \"{}\" after-merge --evidence \"<what only dev has that it needs>\". The tower then asks you to run it on dev.",
+        run_against_dev(std::iter::once(c)),
         c.id
     )
 }
@@ -612,6 +628,27 @@ mod tests {
             (c("The deployed route answers", "npm test -- --url the deployed dev"), "only dev has the route"),
         ] {
             assert!(claim(&check, why).is_err(), "{check:?} {why}");
+        }
+    }
+
+    /// A tool pointed at dev runs from the branch, before the merge: its session is told so wherever it is missing, and only to read there.
+    #[test]
+    fn a_check_pointed_at_dev_is_run_from_the_branch() {
+        let c = |what: &str, how: &str| Check { id: "c1".into(), what: what.into(), how: how.into(), ..Default::default() };
+        let (smoke, unit) = (c("The smoke run", "yarn smoke --target dev"), c("The totals add up", "npm test"));
+        let told = |s: &str| s.contains("run it now from your branch") && s.contains("Never write to dev");
+        // Refused as one for after the merge; reported not run; left out at the turn's end.
+        let refused = |c: &Check| claim(c, "only dev has the deployed gateway").unwrap_err().to_string();
+        assert!(told(&refused(&smoke)) && !told(&refused(&unit)), "{}", refused(&smoke));
+        assert!(told(&not_run_hint("o/app#12", &smoke)) && !told(&not_run_hint("o/app#12", &unit)));
+        let note = |missing: &[Check]| crate::prscore::unreported_note(&Pr { repo: "o/app".into(), number: 12, ..Default::default() }, missing, "tower");
+        assert!(told(&note(&[unit.clone(), smoke.clone()])) && !told(&note(std::slice::from_ref(&unit))), "{}", note(&[smoke.clone()]));
+        // Other words for the same; a local dev isn't it.
+        for how in ["scripts/smoke.sh --env dev", "the probe against dev", "the probe against the deployed dev"] {
+            assert!(!run_against_dev(std::iter::once(&c("The gateway answers", how))).is_empty(), "{how}");
+        }
+        for how in ["npm run dev", "open the dev server", "look at it on dev"] {
+            assert!(run_against_dev(std::iter::once(&c("The page opens", how))).is_empty(), "{how}");
         }
     }
 

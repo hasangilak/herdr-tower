@@ -429,11 +429,12 @@ pub fn unvalidated_note(pr: &Pr, tower: &str) -> String {
 pub fn unreported_note(pr: &Pr, missing: &[Check], tower: &str) -> String {
     let each: Vec<String> = missing.iter().map(|c| format!("{} {} (how: {}; evidence: {})", c.id, c.what, c.how, c.evidence)).collect();
     format!(
-        "[tower] PR #{} ({}) has planned checks you didn't report when your turn ended: {}. Run each, then report it: {tower} validate {} <check> passed --evidence \"<the test output, a screenshot's path, a log>\" (or failed / not-run, with why). One that only dev can show, once the PR is merged and deployed there: after-merge, with what only dev has that it needs; it doesn't hold the merge, and you run it on dev then. Any other holds the merge until it passed.",
+        "[tower] PR #{} ({}) has planned checks you didn't report when your turn ended: {}. Run each, then report it: {tower} validate {} <check> passed --evidence \"<the test output, a screenshot's path, a log>\" (or failed / not-run, with why). One that only dev can show, once the PR is merged and deployed there: after-merge, with what only dev has that it needs; it doesn't hold the merge, and you run it on dev then. Any other holds the merge until it passed.{}",
         pr.number,
         pr.repo,
         each.join("; "),
-        pr.key()
+        pr.key(),
+        crate::into_dev::run_against_dev(missing.iter())
     )
 }
 

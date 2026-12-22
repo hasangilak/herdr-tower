@@ -259,7 +259,7 @@ impl AutoMerger {
             let silence = gave_up.is_some() && pr.auto.as_ref().is_some_and(|a| a.why.contains(TRYING));
             if (stale || silence) && !pr.head_sha.is_empty() && gave_up.is_none_or(|ms| ms % (5 * 60_000) < LOOK_MS) {
                 unsaid = self.rescore(&pr, now).err().map(|e| (Part::Files, e)).or(unsaid);
-                if silence && unsaid.is_none() {
+                if silence && unsaid.is_none() && self.answers_before_a_merge(&pr).is_ok() {
                     eprintln!("[automerge] {k}: GitHub answers for it again: the tower's");
                     self.prs.set_auto(&k, None);
                 }
@@ -454,6 +454,17 @@ impl AutoMerger {
         let read = read_again(&self.prs, pr, &(self.roots)());
         self.heard(Part::Files, &pr.key(), now, read.as_ref().err().is_none_or(|e| crate::impact::refused(e)), now);
         read
+    }
+
+    /// Whether GitHub answers what is only asked right before a merge. One
+    /// that is the user's for its silence there isn't the tower's again just
+    /// because its files can be read: its card would come and go.
+    fn answers_before_a_merge(&self, pr: &Pr) -> Result<(), String> {
+        match crate::prs::own_method(self.prs.gh(), &pr.repo, &pr.base) {
+            Err(Refusal::Changed(why)) => Err(why),
+            // (That it ships from there is an answer: the merge says so.)
+            _ => Ok(()),
+        }
     }
 
     /// The PR as GitHub has it now, judged once more right before its merge
@@ -3385,5 +3396,63 @@ pub(super) mod tests {
             let shown = prscore::for_the_user(std::slice::from_ref(&p), true)[0].waiting;
             assert!(!merged.is_empty() || shown, "{how}: neither merged nor the user's: {:?}", prscore::auto_path(&p, true));
         }
+    }
+
+    /// GitHub answers for the PR itself, and for ten hours never for what `broken` breaks. Once it is the
+    /// user's its card stays, rather than coming and going; with the answer there it is merged.
+    /// How often the card came, its minutes, and what it said.
+    fn comes_and_goes(name: &str, broken: impl Fn(&std::path::Path), mended: impl Fn(&std::path::Path)) -> (usize, usize, String) {
+        let (gh, prs, k) = mergeable(name, 12, "abc");
+        serve(&gh, 16, "main", &["src/Menu.tsx"], "m16");
+        prs.found(&[("o/app".into(), 16)], "t8", "menu", Some("menu"), true);
+        broken(&gh);
+        let m = AutoMerger::new(prs.clone(), || true);
+        let start = crate::history::now_ms();
+        let (mut shown, mut came, mut was, mut why) = (0, 0, false, String::new());
+        for i in 0..10 * 60 * 3 {
+            crate::prs::answered(prs.gh());
+            m.tick_at(start + i * 20_000);
+            let c = card(&prs, &k);
+            if c.is_some() {
+                why = prs.get(&k).unwrap().auto.unwrap().why;
+            }
+            shown += usize::from(c.is_some());
+            came += usize::from(c.is_some() && !was);
+            was = c.is_some();
+        }
+        assert_eq!(merges(&gh), 0);
+        mended(&gh);
+        for i in 0..6 * 3 {
+            crate::prs::answered(prs.gh());
+            m.tick_at(start + (10 * 60 * 3 + i) * 20_000);
+        }
+        assert_eq!((merges(&gh), card(&prs, &k)), (1, None), "GitHub answers again");
+        (came, shown / 3, why)
+    }
+
+    #[test]
+    fn a_repo_github_says_nothing_of_leaves_one_card_that_stays() {
+        // Its main branch; and, with dev as that one, which branches it has.
+        let repo = |gh: &std::path::Path, what: &str| std::fs::write(gh.with_file_name("repo.json"), what).unwrap();
+        let of = |main: &str| json!({ "viewerDefaultMergeMethod": "SQUASH", "defaultBranchRef": { "name": main } }).to_string();
+        let a = comes_and_goes("silent-repo", |gh| repo(gh, "{}"), |gh| repo(gh, &of("main")));
+        assert!(a.0 == 1 && a.1 > 9 * 60 && a.2.contains("main branch"), "{a:?}");
+        let fails = |gh: &std::path::Path| gh.with_file_name("branches.json");
+        let a = comes_and_goes(
+            "silent-branches",
+            |gh| {
+                repo(gh, &of("dev"));
+                let _ = std::fs::remove_file(fails(gh));
+            },
+            |gh| std::fs::write(fails(gh), json!({ "data": { "repository": { "main": { "name": "main" } } } }).to_string()).unwrap(),
+        );
+        assert!(a.0 == 1 && a.1 > 9 * 60 && a.2.contains("which branches"), "{a:?}");
+    }
+
+    #[test]
+    fn a_diff_github_never_gives_leaves_one_card_that_stays() {
+        let fails = |gh: &std::path::Path| gh.with_file_name("diff-12.fails");
+        let a = comes_and_goes("silent-diff", |gh| std::fs::write(fails(gh), "HTTP 502: Bad Gateway").unwrap(), |gh| std::fs::remove_file(fails(gh)).unwrap());
+        assert_eq!(a.0, 1, "{a:?}");
     }
 }

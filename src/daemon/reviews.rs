@@ -310,6 +310,7 @@ impl Reviews {
         }
         // Cheap first: most updates are of PRs not agreed, or not moved.
         if !lock(&self.book).get(&pr.key()).is_some_and(|r| r.moved_past(&pr.head_sha)) {
+            self.back_at_agreed(pr);
             return None;
         }
         let space = pr.space.clone().filter(|s| !s.trim().is_empty()).or_else(|| self.get(&pr.key()).map(|r| r.space))?;
@@ -338,6 +339,20 @@ impl Reviews {
         self.hands.record(&r, &format!("{} got commits after its review agreed ({}): it is reviewed again", r.short(), r.line));
         self.publish(&r.key);
         Some((was, r))
+    }
+
+    /// Its branch is back at the commit its review agreed on, after commits
+    /// nobody read: the agreement counts again.
+    fn back_at_agreed(&self, pr: &Pr) {
+        let mut b = lock(&self.book);
+        if !b.get(&pr.key()).is_some_and(|r| !r.unread.is_empty() && r.agreed_on() == pr.head_sha) {
+            return;
+        }
+        let Some(r) = b.unread(&pr.key(), "") else { return };
+        self.save(&b);
+        drop(b);
+        self.hands.record(&r, &format!("The agreement on {} counts again: its branch is back at that commit", r.short()));
+        self.publish(&r.key);
     }
 
     /// Commits pushed to a PR still under review (a fix, a rebase, a
@@ -2313,6 +2328,47 @@ mod tests {
             let _ = std::fs::remove_dir_all(base);
         }
         assert!(hidden.is_empty(), "hidden for three days: {hidden:?}");
+    }
+
+    /// Agreed, pushed to in a space that doesn't review; then `back`: the branch is
+    /// at the agreed commit again, or the space reviews again (no new commit).
+    #[test]
+    fn the_way_back_after_a_push_nobody_reviewed() {
+        let mut wrong = vec![];
+        for back in ["the agreed commit", "the space reviews"] {
+            let (reviews, hands, prs, base) = setup(&format!("way-back-{}", back.len()));
+            found(&prs, &reviews, "t3", "fix-login");
+            let k = "o/app#12";
+            let first = prs.get(k).unwrap().head_sha;
+            reviews.request("agree", k, None, "fine", Some("t9")).unwrap();
+            lock(&hands.off).insert("fix-login".into());
+            let ok = || json!([{"__typename":"CheckRun","name":"test","status":"COMPLETED","conclusion":"SUCCESS"}]);
+            serve(prs.gh(), 12, "OPEN", ok(), &"f".repeat(40));
+            prs.poll(k);
+            let mid = prs.get(k).unwrap().review.map(|r| (r.status, r.why));
+            assert!(mid.as_ref().is_some_and(|m| m.0 == "ended"), "{mid:?}");
+            if back == "the agreed commit" {
+                serve(prs.gh(), 12, "OPEN", ok(), &first);
+            } else {
+                lock(&hands.off).clear();
+            }
+            let n = lock(&hands.started).len();
+            let start = crate::history::now_ms();
+            for h in 0..5 {
+                prs.poll(k);
+                reviews.sweep_at(start + h * 60 * 60_000);
+                prs.found(&[("o/app".into(), 12)], "t3", "shop", Some("fix-login"), true);
+            }
+            let end = prs.get(k).unwrap().review.map(|r| (r.status, r.sha, r.why));
+            let more = lock(&hands.started).len() - n;
+            let fine = match back {
+                "the agreed commit" => more == 0 && end.as_ref().is_some_and(|e| e.0 == "agreed"),
+                _ => more == 1 || end.as_ref().is_some_and(|e| e.0 != "ended"),
+            };
+            wrong.extend((!fine).then_some(back));
+            let _ = std::fs::remove_dir_all(base);
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
     }
 
     /// A reviewer whose account is at its limit isn't silent: the real check

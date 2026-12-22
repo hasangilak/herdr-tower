@@ -1454,18 +1454,20 @@ pub fn merge_own(bin: &Path, repo: &str, number: u64, sha: &str, base: &str, had
 /// The branch the tower merges into itself, the checks the PR had at its last look, and whether it still may (`merge_own`).
 type Own<'a> = (&'a str, Option<&'a Had>, &'a dyn Fn() -> Result<(), String>);
 
+/// How the tower merges into `base` of `repo` itself (`--merge`, …). Err:
+/// `base` is the branch it ships from, or (`Refusal::Changed`) GitHub
+/// couldn't say whether it is.
+pub fn own_method(bin: &Path, repo: &str, base: &str) -> Result<String, Refusal> {
+    let (method, main) = repo_facts(bin, repo).map_err(|e| Refusal::Changed(format!("GitHub couldn't say what the repo's main branch is: {e:#}")))?;
+    if main == base && !has_prod_branch(bin, repo).map_err(|e| Refusal::Changed(format!("GitHub couldn't say which branches the repo has: {e:#}")))? {
+        return Err(Refusal::Blocked(format!("{base} is the only branch it ships from (no main or prod branch), so a merge there may be a release")));
+    }
+    Ok(method)
+}
+
 fn merge_when(bin: &Path, repo: &str, number: u64, sha: &str, override_failing: bool, own: Option<Own<'_>>) -> Result<Pr, Refusal> {
     // Asked first for the tower's own, so nothing stands between its look and its merge.
-    let method = match own {
-        Some((base, ..)) => {
-            let (method, main) = repo_facts(bin, repo).map_err(|e| Refusal::Changed(format!("GitHub couldn't say what the repo's main branch is: {e:#}")))?;
-            if main == base && !has_prod_branch(bin, repo).map_err(|e| Refusal::Changed(format!("GitHub couldn't say which branches the repo has: {e:#}")))? {
-                return Err(Refusal::Blocked(format!("{base} is the only branch it ships from (no main or prod branch), so a merge there may be a release")));
-            }
-            Some(method)
-        }
-        None => None,
-    };
+    let method = own.map(|(base, ..)| own_method(bin, repo, base)).transpose()?;
     let mut pr = Pr { repo: repo.into(), number, had: own.and_then(|(_, had, _)| had.cloned()), ..Default::default() };
     let v = fetch(bin, repo, number).map_err(|e| Refusal::Failed(format!("Couldn't look at it: {e:#}")))?;
     apply_gh(&mut pr, &v);
