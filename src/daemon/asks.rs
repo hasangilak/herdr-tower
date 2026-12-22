@@ -1877,6 +1877,11 @@ impl Asks {
         });
     }
 
+    /// What the session at `address` has open to ask the user at the end of its turn (nothing: empty).
+    pub fn asks_now(&self, address: &str) -> String {
+        self.list().iter().find(|s| s.session == address && s.kind == "text").map(asked_line).unwrap_or_default()
+    }
+
     /// The user typed `words` into the session's own terminal (its prompt
     /// hook said so, and nothing the tower typed): a question the session
     /// asked at the end of its turn is answered with them; and a reply the
@@ -2551,6 +2556,10 @@ impl Asks {
                     if let Err(e) = self.transition(&now.id, &ev) {
                         eprintln!("[questions] {}: {e}", now.id);
                     }
+                    // The user's answer in a dialog settles a raise beside it as one in words does (`reply`).
+                    if !auto && matches!(ev, Ev::Submitted) && let (Some(d), Ok(text)) = (self.decisions.get(), questions::compose_reply(&now, &answers)) {
+                        d.answered_its_question(&address, &now.name, &asked_line(&now), &text);
+                    }
                 }
                 // The session moves on: read it again shortly.
                 let (me, a) = (self.clone(), address.clone());
@@ -2569,6 +2578,17 @@ impl Asks {
             }
         }
     }
+}
+
+/// All a set asks, for whoever weighs an answer to it: each question in its
+/// order, and for one at a turn's end what it says it is about.
+fn asked_line(set: &QuestionSet) -> String {
+    let line = questions::asks_line(set);
+    if set.tabs.len() < 2 && !line.is_empty() {
+        return line;
+    }
+    let one = set.tabs.len() < 2;
+    set.tabs.iter().enumerate().map(|(n, t)| if one { t.question.trim().to_string() } else { format!("{}. {}", n + 1, t.question.trim()) }).collect::<Vec<_>>().join("\n")
 }
 
 /// A session's terminal for the keys that answer one set: while the set is
@@ -2665,7 +2685,7 @@ impl Asks {
         // it, as when they type in its terminal: the session got the answer once, and nothing sends
         // it again from a card left behind. (Never on the tower's own answer.)
         if by_user && let Some(d) = self.decisions.get() {
-            d.answered_its_question(&set.session, &set.name, &text);
+            d.answered_its_question(&set.session, &set.name, &asked_line(set), &text);
         }
         let done = {
             let mut i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -5687,6 +5707,23 @@ mod tests {
         let mut titles: Vec<String> = cards(&d).iter().map(|c| c["title"].as_str().unwrap().to_string()).collect();
         titles.sort();
         assert_eq!(titles, ["The production database is full. Shall I delete the old backups?", "The staging database is full. Shall I delete the old backups?"]);
+    }
+
+    /// What an answer is weighed with against a raise beside it (`covered::settles_card`): what the session
+    /// asked, and of what. "Yes, go ahead" alone read as a yes to any raise.
+    #[test]
+    fn an_answer_is_weighed_with_what_was_asked() {
+        let (a, ..) = typing();
+        turn_ends_on(&a, "tw-aw1", "The staging database is full. Shall I delete the old backups?");
+        turn_ends_on(&a, "tw-aw2", "The test orders are in the archive. Please confirm that I delete them tonight.");
+        assert_eq!(a.asks_now("tw-aw1"), "The staging database is full. Shall I delete the old backups?");
+        assert!(a.asks_now("tw-aw2").contains("confirm that I delete them tonight"), "{}", a.asks_now("tw-aw2"));
+        assert_eq!(a.asks_now("tw-aw3"), "", "nothing open there");
+        // A dialog: its question, or all of them.
+        let mut dialog = perm("approve Bash: touch /tmp/x");
+        assert_eq!(asked_line(&dialog), dialog.tabs[0].question.trim());
+        dialog.tabs.push(questions::Tab { question: "And the font?".into(), ..dialog.tabs[0].clone() });
+        assert_eq!(asked_line(&dialog), format!("1. {}\n2. And the font?", dialog.tabs[0].question.trim()));
     }
 
     /// The same message word for word, in three sessions: three cards all the same. What is each one's own can stand
