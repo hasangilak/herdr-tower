@@ -571,7 +571,7 @@ impl Panel {
         };
         // (Which text it is: another one is read anew.)
         let says = {
-            let asks = set.as_ref().map(|s| (step, s.detail.as_str(), s.tabs.iter().map(|t| t.question.as_str()).collect::<Vec<_>>()));
+            let asks = set.as_ref().map(|s| (step, s.detail.as_str(), s.tabs.iter().map(|t| (t.question.as_str(), t.was.as_str(), t.also.as_str())).collect::<Vec<_>>()));
             let does: Vec<_> = lines.iter().map(|l| (&l.key, &l.pr.head_sha, &l.pr.title, &l.pr.body, &l.pr.described)).collect();
             format!("{} {:?} {:?} {:?} {asks:?} {does:?} {}", d.id, d.headline(), d.summary, d.detail, open && !lines.is_empty())
         };

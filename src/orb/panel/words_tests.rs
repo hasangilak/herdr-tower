@@ -242,6 +242,15 @@ fn a_merge_into_main_is_for_good() {
     assert_eq!((for_good(&of("main")), for_good(&of("dev"))), (true, false));
 }
 
+/// A session's own question has no rule that says so, but its words do.
+#[test]
+fn a_question_that_deletes_is_for_good() {
+    let of = |does: serde_json::Value| serde_json::from_value::<Decision>(json!({ "kind": "question", "title": "Go on?", "does": does })).unwrap();
+    for (does, yes) in [(json!(["delete"]), true), (json!(["merge", "deploy"]), true), (json!(["spend"]), true), (json!(["merge"]), false), (json!(["unsure"]), false), (json!(null), false)] {
+        assert_eq!(for_good(&of(does.clone())), yes, "{does}");
+    }
+}
+
 #[test]
 fn a_text_was_seen_when_no_part_is_left() {
     let now = Instant::now();

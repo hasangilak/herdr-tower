@@ -140,8 +140,9 @@ fn fitted(fit: Fit, room: f32, high: f32, view: f32) -> Fit {
 /// production and the like. Its whole question is read first.
 pub(super) fn for_good(d: &Decision) -> bool {
     match d.kind {
-        Kind::Merge => d.prs.iter().any(|p| matches!(p.base.as_str(), "main" | "master" | "prod" | "production")),
-        _ => stake_word(d).is_some(),
+        Kind::Merge => d.prs.iter().any(|p| crate::prs::is_prod(&p.base)),
+        // (By its rule, and by its words: a session's own question has no rule.)
+        _ => stake_word(d).is_some() || d.does.iter().any(|w| matches!(w.as_str(), "deploy" | "delete" | "spend" | "secrets")),
     }
 }
 
