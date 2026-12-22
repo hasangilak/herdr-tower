@@ -237,6 +237,43 @@ fn one_that_was_left_out_stays_out_until_it_was_seen(cx: &mut TestAppContext) {
     }
 }
 
+/// One that was in the merge fell out over a failed check, and is ready again, or its check only runs again: the button had left it out meanwhile, so it is in again only once that was seen.
+#[gpui::test]
+fn one_that_fell_out_and_is_back_is_no_part_of_the_merge_unsaid(cx: &mut TestAppContext) {
+    let card = || vec![merge(&[58, 59])];
+    let with = |checks: &str| vec![pr(58, "dev", "passing"), pr(59, "dev", checks)];
+    for (look, full) in EVERY {
+        for again in ["passing", "pending"] {
+            for there in [true, false] {
+                let what = format!("{look:?} {full}: {again} again, there {there}");
+                let mut w = Win::open(cx, "fell-out", look, full, card(), with("passing"));
+                reads(&mut w);
+                assert_eq!(w.about(), [58, 59], "{what}");
+                w.now_has(card(), with("failing"));
+                assert_eq!(w.about(), [58], "{what}");
+                if there {
+                    later(&mut w, READ);
+                    w.here();
+                } else {
+                    later(&mut w, 70_000);
+                }
+                w.now_has(card(), with(again));
+                if there {
+                    assert_eq!((w.about(), news(&mut w)), (vec![58], News::More), "{what}");
+                    let said = calm(&mut w, 1);
+                    let out = went(&mut w).join(" ");
+                    assert_eq!(said, None, "{what}: {out}");
+                    assert!(!out.contains("59") && (look == Choice::Before || out.contains("58")), "{what}: {out}");
+                } else {
+                    later(&mut w, READ);
+                    w.number(1);
+                    assert_eq!((told(&mut w), went(&mut w)), (Some(No::Changed), vec![]), "{what}");
+                }
+            }
+        }
+    }
+}
+
 /// The one PR of a card had a failing check, and passes now: "Merge anyway…" isn't "Merge" from one moment to the next.
 #[gpui::test]
 fn a_check_that_passes_is_said_where_it_failed(cx: &mut TestAppContext) {

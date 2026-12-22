@@ -583,6 +583,8 @@ impl Panel {
                 return None;
             }
             (h.set_id, h.other_set) = (set.as_ref().map(|s| s.id.clone()), set.as_ref().is_some_and(|s| h.asks_other(s)));
+            // One that fell out of its button (a check failed) is in again only once that was seen.
+            h.goes.retain(|k| !asked.iter().any(|l| l.key == *k && !l.ready()));
             let since: Vec<u64> = h.since(&asked).map(|l| l.pr.number).collect();
             // (Its button is still about one it named: that goes on, and the others wait to be seen.)
             let goes_on = asked.iter().any(|l| h.goes.contains(&l.key) && l.ready());
