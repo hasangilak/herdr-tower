@@ -29,7 +29,7 @@ pub(super) fn hang() {
 }
 
 /// Longer than an answer has to stand still (`still::STOOD_MS`).
-const READ: u64 = 760;
+pub(super) const READ: u64 = 760;
 
 /// Since `at` so much time went by that the question may count as read: this
 /// machine stalled, and what the test is about can't be told.
@@ -64,14 +64,14 @@ fn before_it() -> Value {
     question("d1")
 }
 
-fn question(id: &str) -> Value {
+pub(super) fn question(id: &str) -> Value {
     let now = crate::history::now_ms();
     json!({ "id": id, "key": format!("raise:{id}"), "kind": "choice", "space": "shop", "sessions": [], "waiting": 1, "title": "Which logo?", "why": "design",
         "options": [{ "label": "The blue one", "why": "", "pick": true }, { "label": "The red one", "why": "" }], "prs": [], "first_ms": now - 90_000, "last_ms": now, "count": 1, "state": "open" })
 }
 
 /// A card whose session waits at a dialog: question set `q-<id>`.
-fn asked(id: &str, kind: &str) -> Value {
+pub(super) fn asked(id: &str, kind: &str) -> Value {
     let mut d = question(id);
     d["kind"] = json!(kind);
     d["question_id"] = json!(format!("q-{id}"));
@@ -81,7 +81,7 @@ fn asked(id: &str, kind: &str) -> Value {
 
 /// The dialog of `asked(id)`: `tabs` questions, each with the tower's two
 /// answers and the session's own two (`multi`: to tick).
-fn set(id: &str, kind: &str, tabs: usize, multi: bool) -> Value {
+pub(super) fn set(id: &str, kind: &str, tabs: usize, multi: bool) -> Value {
     let tab = |t: usize| json!({ "title": format!("Part {t}"), "question": format!("Question {t}?"), "options": [{ "label": "One" }, { "label": "Two" }], "multi": multi, "allows_other": true });
     let recs = |t: usize| json!({ "tab": t, "options": [{ "label": "Yes", "why": "", "choice": 0 }, { "label": "No", "why": "", "choice": 1 }] });
     json!({ "id": format!("q-{id}"), "session": "t5", "name": "menu", "kind": kind, "title": "Which one?", "status": "open", "decision": "escalate", "submit_state": if tabs > 1 { "answering" } else { "single" },
@@ -136,7 +136,7 @@ impl Win<'_> {
     /// Number key 1, with nothing in the message field: another test's window
     /// may have left its draft there (one run, one data folder), and with
     /// words in it a number is typed, not an answer.
-    fn key_1(&mut self) {
+    pub(super) fn key_1(&mut self) {
         let text = self.panel.read_with(self.cx, |p, _| p.text.clone());
         self.cx.update(|window, cx| text.update(cx, |t, cx| t.set_value("", window, cx)));
         self.draw();
@@ -194,7 +194,7 @@ impl Win<'_> {
 
     /// Card `id` was answered: its answer is on its way (the new card); in
     /// "As before" it was sent to a tower that isn't there, which it says.
-    fn answered(&mut self, id: &str) -> bool {
+    pub(super) fn answered(&mut self, id: &str) -> bool {
         let q = format!("q-{id}");
         self.panel.read_with(self.cx, |p, cx| {
             let sent = &p.tower.read(cx).acts.sent;
@@ -215,7 +215,7 @@ impl Win<'_> {
     }
 
     /// The first answer of card `id`, as its look draws it.
-    fn answer(&mut self, id: &str) -> Point<Pixels> {
+    pub(super) fn answer(&mut self, id: &str) -> Point<Pixels> {
         let names = [format!("answer-{id}-0"), format!("act-{id}-0"), format!("pick-q-{id}-0-0")];
         let drawn = names.iter().find_map(|n| self.at(n));
         drawn.unwrap_or_else(|| panic!("no answer of {id} is drawn")).center()
@@ -227,7 +227,14 @@ impl Win<'_> {
         self.read_again();
     }
 
-    fn read_again(&mut self) {
+    /// The whole of `state.json`, and `prs.json`, changed.
+    pub(super) fn has(&mut self, state: Value, prs: &[Value]) {
+        std::fs::write(self.dir.join("state.json"), state.to_string()).unwrap();
+        std::fs::write(self.dir.join("prs.json"), json!({ "prs": prs }).to_string()).unwrap();
+        self.read_again();
+    }
+
+    pub(super) fn read_again(&mut self) {
         let t = self.panel.read_with(self.cx, |p, _| p.tower.clone());
         t.update(self.cx, |t, cx| {
             t.read();
@@ -898,7 +905,7 @@ fn a_double_click_on_the_x_puts_one_card_away_on_a_spaces_page(cx: &mut TestAppC
 }
 
 /// Every look and window: the small panel and the full one, new and as before.
-const EVERY: [(Choice, bool); 4] = [(Choice::Night, false), (Choice::Night, true), (Choice::Before, false), (Choice::Before, true)];
+pub(super) const EVERY: [(Choice, bool); 4] = [(Choice::Night, false), (Choice::Night, true), (Choice::Before, false), (Choice::Before, true)];
 
 /// The answer a card has only just put under the pointer takes no press:
 /// nothing is sent, it says so there, and the next calm press goes in.
@@ -1021,7 +1028,7 @@ fn nothing_that_keeps_moving_holds_an_answer_back(cx: &mut TestAppContext) {
         for (full, space) in views {
             let cards = [question("d1"), question("d2")];
             let mut w = Win::open(cx, "ticks", look, full, cards.to_vec(), vec![]);
-            let mut tick = |w: &mut Win, n: u64| {
+            let tick = |w: &mut Win, n: u64| {
                 std::fs::write(w.dir.join("state.json"), ticking(n, &cards).to_string()).unwrap();
                 w.read_again();
             };
@@ -1064,8 +1071,13 @@ impl Win<'_> {
         self.draw();
     }
 
+    /// The pointer moves over the window: somebody is there.
+    pub(super) fn here(&mut self) {
+        self.cx.simulate_mouse_move(gpui::point(px(5.0), px(200.0)), None, Modifiers::default());
+    }
+
     /// Its dialog is `set` from now on.
-    fn asks(&mut self, card: Value, set: Value) {
+    pub(super) fn asks(&mut self, card: Value, set: Value) {
         write_sets(&self.dir, vec![card], vec![set], vec![]);
         self.read_again();
     }
@@ -1155,5 +1167,119 @@ fn a_number_key_needs_its_time_also_on_a_long_card(cx: &mut TestAppContext) {
         wait(READ);
         w.key_1();
         assert!(w.answered("d2") || look != Choice::Before, "{look:?} {full}: the calm key is dead");
+    }
+}
+
+/// The first click of a double one came too early; the second finds the
+/// merge read for long enough, and still never merges.
+#[gpui::test]
+fn the_second_half_of_a_double_click_never_merges(cx: &mut TestAppContext) {
+    for (look, full) in EVERY {
+        for checks in ["passing", "failing"] {
+            let mut w = Win::open(cx, "half", look, full, vec![question("d1"), merge(&[57])], vec![pr(57, "dev", checks)]);
+            wait(READ);
+            w.now_has(vec![merge(&[57])], vec![pr(57, "dev", checks)]);
+            let spot = w.button();
+            wait(450);
+            w.click(spot, 1, 0);
+            let first = w.panel.read_with(w.cx, |p, _| p.still.told());
+            wait(320);
+            w.click(spot, 2, 0);
+            if first.is_none() {
+                eprintln!("[clicks] this machine stalled: not told");
+                continue;
+            }
+            assert!(!w.merges() && matches!(w.step(57), Step::Idle), "{look:?} {full} {checks}: the second half of a double click went in");
+            wait(500);
+            w.click(spot, 1, 0);
+            assert!(w.merges() || !matches!(w.step(57), Step::Idle), "{look:?} {full} {checks}: the calm press is dead");
+        }
+    }
+}
+
+/// Pressed where an answer stood until a moment ago, with nothing there now: it says so.
+#[gpui::test]
+fn a_press_on_a_card_that_has_just_gone_says_so(cx: &mut TestAppContext) {
+    use crate::orb::panel::still::No;
+    for (look, full) in EVERY {
+        for held in [false, true] {
+            let mut w = Win::open(cx, "gone", look, full, vec![question("d1")], vec![]);
+            wait(READ);
+            let spot = w.answer("d1");
+            if held {
+                w.goes_down(spot);
+            }
+            let at = Instant::now();
+            w.now_has(vec![], vec![]);
+            w.draw();
+            if !held {
+                w.goes_down(spot);
+            }
+            w.comes_up(spot);
+            if stalled(at) {
+                continue;
+            }
+            assert_eq!(w.panel.read_with(w.cx, |p, _| p.still.told()), Some(No::Gone), "{look:?} {full} held {held}");
+            assert!(w.at("not-sent").is_some() && !w.answered("d1"), "{look:?} {full} held {held}");
+        }
+    }
+}
+
+/// A second click right behind the one that answered finds nothing there:
+/// "not sent" would be taken for the answer, which did go.
+#[gpui::test]
+fn a_click_right_behind_an_answer_says_nothing(cx: &mut TestAppContext) {
+    for (look, full) in EVERY {
+        let mut w = Win::open(cx, "behind", look, full, vec![question("d1")], vec![]);
+        wait(READ);
+        let spot = w.answer("d1");
+        w.click(spot, 1, 0);
+        assert!(w.answered("d1"), "{look:?} {full}");
+        w.now_has(vec![], vec![]);
+        w.draw();
+        for n in [2, 1] {
+            wait(120);
+            w.click(spot, n, 0);
+            assert_eq!(w.panel.read_with(w.cx, |p, _| p.still.told()), None, "{look:?} {full} {n}");
+        }
+    }
+}
+
+/// "As before": a merge card's "resolve conflicts" and a receipt's "Make it a rule" go by the rule too.
+#[gpui::test]
+fn the_other_buttons_as_before_need_their_time_too(cx: &mut TestAppContext) {
+    for full in [false, true] {
+        let mut stuck = pr(57, "dev", "passing");
+        stuck["mergeable"] = json!("conflicting");
+        // (Its session gave up on it: it is the user's.)
+        stuck["fix"] = json!({ "what": "conflicts", "to": "t5", "to_name": "api", "head_asked": "sha57", "asked_ms": 1, "tries": 2, "back": "it couldn't" });
+        let mut w = Win::open(cx, "resolve", Choice::Before, full, vec![question("d1"), merge(&[57])], vec![stuck.clone()]);
+        wait(READ);
+        let at = Instant::now();
+        w.now_has(vec![merge(&[57])], vec![stuck]);
+        let asks = |w: &mut Win| w.panel.read_with(w.cx, |p, cx| p.tower.read(cx).acts.resolving.contains("acme/shop#57") || p.status.is_some());
+        let spot = w.place("resolve-acme/shop#57");
+        w.click(spot, 1, 0);
+        assert!(!asks(&mut w) || stalled(at), "{full}: it had only just come up");
+        wait(READ);
+        w.click(spot, 1, 0);
+        assert!(asks(&mut w), "{full}: \"resolve conflicts\" is dead");
+        drop(w);
+
+        let mut w = Win::open(cx, "rule", Choice::Before, full, vec![question("d1"), question("d2")], vec![]);
+        w.panel.read_with(w.cx, |p, _| p.tower.clone()).update(w.cx, |t, _| {
+            t.deck.receipts(crate::history::now_ms());
+            t.deck.answered_with("d1", "Answered: The blue one.".into(), Some(crate::orb::model::RuleOffer { space: None, text: "Always the blue one".into() }));
+        });
+        let at = Instant::now();
+        w.now_has(vec![question("d2")], vec![]);
+        w.draw();
+        let taken = |w: &mut Win| w.panel.read_with(w.cx, |p, cx| p.tower.read(cx).deck.receipts(crate::history::now_ms()).iter().any(|r| r.text.starts_with("Asked")));
+        let spot = w.place("rule-d1");
+        w.click(spot, 1, 0);
+        assert!(!taken(&mut w) || stalled(at), "{full}: the rule had only just come up");
+        wait(READ);
+        w.click(spot, 1, 0);
+        assert!(taken(&mut w), "{full}: \"Make it a rule\" is dead");
     }
 }

@@ -236,6 +236,12 @@ pub struct Decision {
     pub back: Option<BackOf>,
     /// It closed and was asked again soon after: how it ended then (it is the same card).
     pub again: Option<BackOf>,
+    /// What it was (or is being) answered with, and who did: `mac`,
+    /// `phone:<device>`, a brain's name; "" while nobody has.
+    #[serde(deserialize_with = "or_default")]
+    pub answer: String,
+    #[serde(deserialize_with = "or_default")]
+    pub by: String,
     /// A merge card's: what the user asked to add to its PRs, as sent to their sessions (`crate::decisions::PrNote`).
     #[serde(deserialize_with = "or_default")]
     pub notes: Vec<crate::decisions::PrNote>,
@@ -318,6 +324,11 @@ pub fn waiting_answers(state: &Value, space: Option<&str>) -> Vec<WaitingAnswer>
 /// The open decisions on hold, newest hold first (the state's `decisions_held`).
 pub fn held(state: &Value) -> Vec<Decision> {
     state["decisions_held"].as_array().map(|a| a.iter().filter_map(|v| serde_json::from_value::<Decision>(v.clone()).ok()).filter(|d| !d.id.is_empty()).collect()).unwrap_or_default()
+}
+
+/// What became of decision `id`, when it closed a moment ago (the state's `decisions_over`).
+pub fn over(state: &Value, id: &str) -> Option<Decision> {
+    serde_json::from_value(state["decisions_over"].as_array()?.iter().find(|d| d["id"] == id)?.clone()).ok()
 }
 
 impl Decision {
@@ -508,6 +519,8 @@ pub fn adapt(sets: &[QuestionSet], prs: &BTreeMap<String, Pr>, agents: &Value, s
             _ => vec![],
         };
         out.push(Decision {
+            answer: String::new(),
+            by: String::new(),
             id: set.id.clone(),
             key: format!("{space}|{}", normalise(&title)),
             kind: if matches!(set.kind.as_str(), "claude-permission" | "codex-menu") { Kind::Permission } else { Kind::Question },
@@ -585,6 +598,8 @@ pub fn adapt(sets: &[QuestionSet], prs: &BTreeMap<String, Pr>, agents: &Value, s
             .collect();
         let key = format!("merge:{repo}@{space}");
         out.push(Decision {
+            answer: String::new(),
+            by: String::new(),
             id: key.clone(),
             key,
             kind: Kind::Merge,
@@ -1976,6 +1991,23 @@ impl Deck {
     /// A new try: what went wrong before is over.
     pub fn settle(&mut self, id: &str) {
         self.trouble.remove(id);
+    }
+
+    /// The answer to `id` that waits for its Undo to pass, as it will be sent.
+    #[cfg(test)]
+    pub fn sends(&self, id: &str) -> Option<&Value> {
+        self.left.iter().rev().find(|l| l.id == id).and_then(|l| match &l.send {
+            Some(Send::Answer { body, .. }) => Some(body),
+            _ => None,
+        })
+    }
+
+    /// What the user answered `id` here, in a few words, while that is news.
+    pub fn said_of(&self, id: &str) -> Option<String> {
+        let left = self.left.iter().rev().find(|l| l.id == id).map(|l| l.said.clone());
+        let sent = || self.pending.get(id).map(|(text, _)| text.clone());
+        let landed = || self.receipts.iter().rev().find(|r| r.id == id).map(|r| r.text.clone());
+        left.or_else(sent).or_else(landed)
     }
 
     /// The last answer given here, while its line shows.

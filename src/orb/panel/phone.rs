@@ -1000,7 +1000,6 @@ mod tests {
             last_seen_ms: 0,
             audio_route: "phone".into(),
             install_id: None,
-            tells: false,
             networks: vec![],
         }
     }
