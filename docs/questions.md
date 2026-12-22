@@ -72,10 +72,18 @@ the session still shows it.
 
 What a turn ended on is different: when nobody answered it (its session only
 went on, after a note or a job that ended) and the same session ends a turn
-on it again within an hour, in the same or like words, it is the same card
-again. It keeps its id, says "Asked again: its session went on without an
-answer", shows the new words, and isn't told or notified a second time
-(`AGAIN_UNANSWERED_MS`). One the user answered is a new question.
+on the same question again within an hour, it is the same card again. It
+keeps its id, says "Asked again: its session went on without an answer", shows
+the new message, and isn't told or notified a second time
+(`AGAIN_UNANSWERED_MS`). One the user answered is a new question. The same
+question is the same word for word, case and the punctuation around the words
+aside (`questions::what_it_asks`): the whole message, commands as they are
+written. A report in front of it counts too: "Shall I merge #12 anyway?" is
+another question once the report says that the order tests fail. Once the brain
+has read the question, its wording counts as well (`turn_asks`): that is what
+the card says. In doubt it is told: a question told twice costs a look, one
+kept silent is a yes to something the user never saw. The same holds while the
+card is still up.
 
 A turn the user stopped with Esc asks nothing: Claude Code's own line under
 it ("Interrupted · What should Claude do instead?") makes no card.

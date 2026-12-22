@@ -353,13 +353,15 @@ pub const ANSWERED_LATELY_MS: u64 = 30 * 60_000;
 pub const AGAIN_MS: u64 = 10 * 60_000;
 /// One the user answered this recently, asked again by the same session
 /// (a dialog that came straight back), is the same card again, told again.
+/// Not a prompt the tower can't read: that is a new card, or the phone,
+/// which goes by the id, would say nothing.
 pub const AGAIN_ANSWERED_MS: u64 = 2 * 60_000;
 /// What a session's turn ended on that nobody answered (the session only
 /// went on: a note of the tower's, a job that ended), asked again by it this
-/// recently in the same or like words, is the same card again, and not told
-/// again. 19 and 20 Dec: one question came as three cards and another as
-/// four, each a new one for the phone to notify; of the 183 waits of two
-/// weeks, 16 were such repeats.
+/// recently in the same words (`questions::what_it_asks`), is the same card
+/// again, and not told again. 19 and 20 Dec: one question came as three cards
+/// and another as four, each a new one for the phone to notify; of the 183
+/// waits of two weeks, 16 were such repeats.
 pub const AGAIN_UNANSWERED_MS: u64 = 60 * 60_000;
 /// A title longer than this is cut where it reads whole; the rest leads its detail.
 pub const TITLE_CHARS: usize = 110;
@@ -450,6 +452,9 @@ pub struct Decision {
     /// `unanswered_again` goes by it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub asked_by: Vec<String>,
+    /// What a turn ended on, not a dialog its session stands still at (`Asked::turn_end`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub turn_end: bool,
     /// What is asked, in one line.
     pub title: String,
     /// What it is about, to read before deciding (cut to about `DETAIL`
@@ -874,6 +879,16 @@ fn words_key(key: &str) -> &str {
     }
 }
 
+/// What a turn ended on, by what it asks (`questions::turn_asks`): the
+/// same again is the same decision, anything else in it is another one.
+fn turn_key(space: Option<&str>, asks: &str) -> String {
+    let mut short: String = asks.chars().take(KEY_TEXT).collect();
+    if short.len() < asks.len() {
+        short = format!("{short} {}", &crate::daemon::lan::auth::sha256_hex(asks.as_bytes())[..12]);
+    }
+    format!("ask:{}:{short}", space_part(space))
+}
+
 /// The merges of one repo in one space.
 pub fn merge_key(space: Option<&str>, repo: &str) -> String {
     format!("merge:{}:{}", space_part(space), repo.trim().to_lowercase())
@@ -1092,7 +1107,10 @@ pub fn asked(set: &QuestionSet) -> Option<Asked> {
     };
     let detail = if run.as_ref().is_some_and(|r| r.whole) { detail_cut(text, false) } else { detail_of(set) };
     Some(Asked {
-        key: ask_key(set.space.as_deref(), &question_text(set)),
+        key: match set.kind.as_str() {
+            "text" => turn_key(set.space.as_deref(), &crate::questions::turn_asks(set)),
+            _ => ask_key(set.space.as_deref(), &question_text(set)),
+        },
         scores: set.scores.clone(),
         kind,
         turn_end: set.kind == "text",
@@ -1224,17 +1242,19 @@ fn same_words(a: (&str, &str, &str, &[Opt]), b: (&str, &str, &str, &[Opt])) -> b
     a.0.trim() == b.0.trim() && a.1 == b.1 && a.2 == b.2 && a.3 == b.3 && a.2.chars().count() < READ
 }
 
+/// The words of a line that say something, numbers aside.
+fn telling_words(t: &str) -> std::collections::BTreeSet<String> {
+    t.split(|c: char| !c.is_alphanumeric() && c != '\'')
+        .map(|w| w.to_lowercase())
+        .filter(|w| w.len() > 2 && !w.chars().all(|c| c.is_ascii_digit()))
+        .filter(|w| !["the", "and", "for", "you", "your", "with", "this", "that", "into", "from", "now", "its", "are", "was"].contains(&w.as_str()))
+        .collect()
+}
+
 /// Two lines that ask the same thing in other words: most of their words
 /// alike (numbers aside), and no PR number one names that the other doesn't.
 pub fn like_words(a: &str, b: &str) -> bool {
-    let words = |t: &str| -> std::collections::BTreeSet<String> {
-        t.split(|c: char| !c.is_alphanumeric() && c != '\'')
-            .map(|w| w.to_lowercase())
-            .filter(|w| w.len() > 2 && !w.chars().all(|c| c.is_ascii_digit()))
-            .filter(|w| !["the", "and", "for", "you", "your", "with", "this", "that", "into", "from", "now", "its", "are", "was"].contains(&w.as_str()))
-            .collect()
-    };
-    let (x, y) = (words(a), words(b));
+    let (x, y) = (telling_words(a), telling_words(b));
     if x.is_empty() || y.is_empty() {
         return false;
     }
@@ -1634,7 +1654,8 @@ impl Book {
                     && !self.open.iter().any(|o| o.id == c.id)
                     && match c.state {
                         State::Stopped => ago < AGAIN_MS && (c.kind == Kind::Merge || same_who),
-                        State::Answered => ago < AGAIN_ANSWERED_MS && same_who,
+                        // (Not a prompt the tower can't read: it may be another one, and is said, so under an id the phone has not seen.)
+                        State::Answered => ago < AGAIN_ANSWERED_MS && same_who && c.kind != Kind::Blocked,
                         _ => false,
                     }
             })
@@ -1692,7 +1713,7 @@ impl Book {
                 && c.space == a.space
                 && c.closed_ms.is_some_and(|t| now.saturating_sub(t) < AGAIN_UNANSWERED_MS)
                 && c.is_of(&a.who.address)
-                && (words_key(&c.key) == a.key || like_words(&c.title, &a.title))
+                && words_key(&c.key) == a.key
                 && !self.open.iter().any(|o| o.id == c.id)
         })
     }
@@ -1855,6 +1876,15 @@ impl Book {
     /// closes. `ended`: how a question set that is over ended, by its id.
     pub fn sync_questions(&mut self, asked: &[Asked], ended: &dyn Fn(&str) -> State, now: u64) -> Changes {
         let mut ch = Changes::default();
+        // A turn ends on what its session asked just before, and that one is being answered, or was
+        // a dialog: it is over, and this is asked anew.
+        for a in asked.iter().filter(|a| a.turn_end) {
+            if let Some(d) = self.open.iter_mut().find(|d| {
+                words_key(&d.key) == a.key && (d.state == State::Answering || !d.turn_end) && d.sessions.len() == 1 && d.sessions[0].address == a.who.address && d.sessions[0].question_id != a.who.question_id
+            }) {
+                d.key.push_str(" (over)");
+            }
+        }
         // The same dialog read again under other words: its decision follows it.
         for a in asked {
             let Some(old) = a.replaces.as_deref() else { continue };
@@ -1902,6 +1932,7 @@ impl Book {
                         kind: a.kind,
                         space: a.space.clone(),
                         sessions: vec![a.who.clone()],
+                        turn_end: a.turn_end,
                         first_ms: a.at_ms,
                         // The same dialog under another key, beside others who asked its old words: told with them.
                         told: a.replaces.is_some() && !parted,
@@ -1971,7 +2002,7 @@ impl Book {
             d.left = left;
             // Its card is its first session's set.
             if let Some(lead) = d.sessions.first().and_then(|w| mine.iter().find(|a| a.who.address == w.address)) {
-                d.kind = lead.kind;
+                (d.kind, d.turn_end) = (lead.kind, lead.turn_end);
                 let twin = titles.iter().filter(|t| **t == normalise(&lead.title)).count() > 1;
                 d.title = if twin && !lead.line.is_empty() { lead.line.clone() } else { lead.title.clone() };
                 d.detail = lead.detail.clone();
@@ -2555,6 +2586,11 @@ impl Book {
         for d in self.open.iter_mut().filter(|d| d.kind.asks()) {
             if !d.sessions.iter().any(|w| w.question_id.as_deref() == Some(set)) {
                 continue;
+            }
+            for w in d.sessions.iter().filter(|w| w.question_id.as_deref() == Some(set)) {
+                if !d.asked_by.contains(&w.address) {
+                    d.asked_by.push(w.address.clone());
+                }
             }
             d.sessions.retain(|w| w.question_id.as_deref() != Some(set));
             d.left = Some(d.left.map_or(State::Answered, |l| l.over(State::Answered)));
@@ -3554,6 +3590,116 @@ mod tests {
         }
     }
 
+    /// The card is still up when its session's turn ends on the same thing
+    /// again: it carries on, told already. Never another thing's card, nor
+    /// a dialog's, nor one whose answer is going in.
+    #[test]
+    fn a_turn_that_ends_on_the_same_thing_again_keeps_the_card_that_is_up() {
+        let ask = |session: &str, id: &str, text: &str| {
+            let mut set = waits(session, "shop api", "Shop", text);
+            set.id = id.into();
+            set
+        };
+        let sync = |b: &mut Book, sets: &[QuestionSet], now: u64| b.sync_questions(&asked_all(sets), &|_| State::Stopped, now);
+        let first = |others: &[QuestionSet]| {
+            let mut b = Book::default();
+            let mut sets = vec![ask("t1", "q1", "Please confirm the price list for the spring sale.")];
+            sets.extend_from_slice(others);
+            let id = sync(&mut b, &sets, MIN).fresh[0].clone();
+            b.claim_told(&id);
+            (b, id)
+        };
+        let (mut b, id) = first(&[]);
+        let ch = sync(&mut b, &[ask("t1", "q2", "Still open: please confirm the price list for the spring sale.")], 2 * MIN);
+        assert!(ch.fresh.is_empty() && ch.closed.is_empty(), "{ch:?}");
+        let d = b.find(&id).unwrap();
+        assert_eq!((b.open.len(), d.told, d.title.as_str(), d.question_id.as_deref()), (1, true, "Still open: please confirm the price list for the spring sale.", Some("q2")));
+        // Another thing: a card of its own.
+        let ch = sync(&mut b, &[ask("t1", "q3", "Please sign in to the label printer.")], 3 * MIN);
+        assert_eq!((ch.fresh.len(), ch.closed.len()), (1, 1));
+        assert!(ch.fresh[0] != id && !b.find(&ch.fresh[0]).unwrap().told);
+        // Another session asks the same: a card of its own, and this one stays as it is.
+        let (mut b, id) = first(&[]);
+        let ch = sync(&mut b, &[ask("t1", "q1", "Please confirm the price list for the spring sale."), ask("t2", "q4", "Still open: please confirm the price list for the spring sale.")], 2 * MIN);
+        assert!(ch.fresh.len() == 1 && ch.closed.is_empty() && b.open.len() == 2);
+        assert_eq!((b.find(&id).unwrap().sessions[0].address.as_str(), b.find(&ch.fresh[0]).unwrap().sessions[0].address.as_str()), ("t1", "t2"));
+        // What was up is a dialog (it only goes with an answer, or dismissed): a new question.
+        let (mut b, id) = first(&[]);
+        b.open[0].turn_end = false;
+        let ch = sync(&mut b, &[ask("t1", "q8", "Still open: please confirm the price list for the spring sale.")], 2 * MIN);
+        assert!(ch.fresh.len() == 1 && ch.fresh[0] != id);
+        // The user's answer is going in: what comes after it is a new question.
+        let (mut b, id) = first(&[]);
+        b.open[0].state = State::Answering;
+        let ch = sync(&mut b, &[ask("t1", "q7", "Still open: please confirm the price list for the spring sale.")], 2 * MIN);
+        assert!(ch.fresh.len() == 1 && ch.fresh[0] != id);
+    }
+
+    /// The key of a turn's question changed with an update: a card from before
+    /// it follows its own question, held or not, and nothing is told again.
+    #[test]
+    fn a_card_from_before_the_update_follows_its_own_question() {
+        let set = |session: &str, id: &str, text: &str| QuestionSet { id: id.into(), ..waits(session, "shop api", "Shop", text) };
+        let sets = [set("t1", "q1", "The menu page is done. Shall I put it online for the spring sale?"), set("t2", "q2", "Please sign in to the label printer.")];
+        for held in [false, true] {
+            let mut b = Book::default();
+            let ids = b.sync_questions(&asked_all(&sets), &|_| State::Stopped, MIN).fresh;
+            assert_eq!(ids.len(), 2);
+            let keys: Vec<String> = b.open.iter().map(|d| d.key.clone()).collect();
+            for (d, title) in b.open.iter_mut().zip(["the menu page is done shall i put it online for the spring sale", "please sign in to the label printer now"]) {
+                (d.key, d.told) = (format!("ask:shop:{title}"), true);
+            }
+            if held {
+                b.hold(&ids[0], "after the sale", "you", 2 * MIN).unwrap();
+            }
+            let before = b.open.clone();
+            let ch = b.sync_questions(&asked_all(&sets), &|_| State::Stopped, 3 * MIN);
+            assert!(ch.fresh.is_empty() && ch.closed.is_empty(), "{ch:?}");
+            assert_eq!(b.open.iter().map(|d| d.key.clone()).collect::<Vec<_>>(), keys);
+            assert_eq!(b.open.iter().map(|d| (d.id.clone(), d.told, d.hold.clone())).collect::<Vec<_>>(), before.iter().map(|d| (d.id.clone(), d.told, d.hold.clone())).collect::<Vec<_>>());
+            assert_eq!(b.open.iter().filter(|d| d.hold.is_some()).count(), usize::from(held));
+        }
+    }
+
+    /// The user's answer goes into a card while its session's turn ends on the
+    /// same question again: the new one is a card of its own, and the first
+    /// closes as answered, by its id, with nothing of it left open.
+    #[test]
+    fn the_same_question_after_an_answer_that_is_going_in_leaves_the_first_card_whole() {
+        let set = |id: &str| QuestionSet { id: id.into(), ..waits("t1", "shop api", "Shop", "Please confirm the price list for the spring sale.") };
+        let mut b = Book::default();
+        let sync = |b: &mut Book, id: &str, now: u64| b.sync_questions(&asked_all(&[set(id)]), &|q| if q == "q1" { State::Answered } else { State::Stopped }, now);
+        let first = sync(&mut b, "q1", MIN).fresh[0].clone();
+        (b.open[0].state, b.open[0].told) = (State::Answering, true);
+        let ch = sync(&mut b, "q2", 2 * MIN);
+        assert_eq!((ch.fresh.len(), ch.closed.iter().map(|d| (d.id.clone(), d.state)).collect::<Vec<_>>()), (1, vec![(first.clone(), State::Answered)]));
+        assert_eq!((b.open.len(), b.open[0].id == first, b.open[0].question_id.as_deref()), (1, false, Some("q2")));
+        // The next look finds the new one under the question's own key: nothing more is said.
+        let ch = sync(&mut b, "q2", 3 * MIN);
+        assert!(ch.fresh.is_empty() && ch.closed.is_empty() && b.open.len() == 1);
+    }
+
+    /// A second prompt the tower can't read is said on the Mac: under an id
+    /// the phone has not seen, or the phone stays silent.
+    #[test]
+    fn a_second_prompt_the_tower_cant_read_is_a_card_the_phone_notifies() {
+        // One the tower can't read, then another in the same session.
+        let mut b = Book::default();
+        let one = b.blocked(Some("Shop".into()), Who::new("t1", "web"), "Asks to use the label printer", MIN);
+        b.claim_told(&one.id);
+        assert_eq!(b.sync_blocked("t1", false, MIN + 10_000).closed.len(), 1);
+        let two = b.blocked(Some("Shop".into()), Who::new("t1", "web"), "Asks to use the stamp machine", MIN + 20_000);
+        assert!(two.fresh && two.id != one.id && !b.find(&two.id).unwrap().told);
+        // A wait that went into its merge card, and the turn ends on it again: the phone isn't rung for it each time.
+        let mut set = waits("t2", "shop api", "Shop", "Shall I merge the price list?");
+        set.id = "q1".into();
+        let id = b.sync_questions(&asked_all(std::slice::from_ref(&set)), &|_| State::Answered, 2 * MIN).fresh[0].clone();
+        b.claim_told(&id);
+        assert!(b.answered(&id, "in the merge card d7", 2 * MIN + 1).is_some());
+        let again = b.sync_questions(&asked_all(std::slice::from_ref(&set)), &|_| State::Answered, 2 * MIN + 5_000).fresh;
+        assert_eq!(again, [id]);
+    }
+
     /// 13 Nov: the brain raised "build the search layer?" for t12v, then
     /// t12v's turn ended waiting for the same approval and became a second
     /// card; the user said yes on one and "Not yet" on the other. A wait from
@@ -3628,17 +3774,22 @@ mod tests {
         let first = ends("t1", "PR #12 is green. Shall I merge it?");
         b.sync_questions(&asked_all(std::slice::from_ref(&first)), &|_| State::Stopped, MIN);
         let card = b.open[0].id.clone();
-        // With other words before the same question: its card, nothing new.
-        let later = ends("t1", "PR #12 is green, and the docs are in. Shall I merge it?");
+        // The same message once more, only set another way: its card, nothing new.
+        let later = ends("t1", "**PR #12** is green.\n\nShall I merge it?");
         let ch = b.sync_questions(&asked_all(std::slice::from_ref(&later)), &|_| State::Stopped, 2 * MIN);
         assert!(ch.fresh.is_empty() && ch.closed.is_empty() && b.open[0].id == card);
         // Another session on the very same words: a card of its own, and the first one's stays as it is.
-        let second = ends("t2", "PR #12 is green, and the docs are in. Shall I merge it?");
+        let second = ends("t2", "**PR #12** is green.\n\nShall I merge it?");
         let ch = b.sync_questions(&asked_all(&[later.clone(), second.clone()]), &|_| State::Stopped, 3 * MIN);
         assert_eq!(seated(&b), [(card.clone(), vec!["t1".to_string()]), (ch.fresh[0].clone(), vec!["t2".to_string()])]);
         // The first one is gone: only its card is.
         b.sync_questions(&asked_all(std::slice::from_ref(&second)), &|_| State::Stopped, 4 * MIN);
         assert_eq!(seated(&b), [(ch.fresh[0].clone(), vec!["t2".to_string()])]);
+        // It says something new before the same question: a new one to the user, and told.
+        let old = b.open[0].id.clone();
+        let red = ends("t2", "The order tests of PR #12 fail.\n\nShall I merge it?");
+        let ch = b.sync_questions(&asked_all(std::slice::from_ref(&red)), &|_| State::Stopped, 5 * MIN);
+        assert!(ch.fresh.len() == 1 && b.open.len() == 1 && b.open[0].id != old && !b.open[0].told);
     }
 
     #[test]
