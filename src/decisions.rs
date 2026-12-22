@@ -1256,6 +1256,44 @@ pub const REVIEW_WAITS: &str = "until its PR's review is over: the merge is aske
 /// settles the waits wholly about it (`settled_by_merge`), just after.
 const CLOSED_GRACE_MS: u64 = 60_000;
 
+/// A wait (`why`: `questions::is_wait`) that is the merge of `repo`#`number`
+/// and nothing else, so that its merge card can stand for it: `asked`, the
+/// one thing it asks (of `questions`), and `message`, what its session wrote.
+/// In a session's own words `merge_ask` reads it; what the brain made of a
+/// turn that may wait is a question, and `only_the_merge` reads that.
+pub fn merge_asked(why: &str, asked: &str, questions: usize, message: &str, repo: &str, number: u64) -> bool {
+    if why == crate::questions::DOES_WAIT {
+        return questions <= 1 && only_the_merge(asked, message, repo, number);
+    }
+    merge_ask(asked, message, repo, number)
+}
+
+/// The brain's question is wholly the merge of `repo`#`number`: each word of
+/// it is one that "Merge PR #12 into dev now?" is made of, and the PR is
+/// that one, named there or else the only one `message` names. Any other
+/// word may ask more than the merge card does ("… or close it?", "… with the
+/// old prices?", "Approve …"): then it keeps a card of its own.
+fn only_the_merge(asked: &str, message: &str, repo: &str, number: u64) -> bool {
+    const WORDS: &[&str] = &[
+        "merge", "merged", "pr", "pull", "request", "it", "this", "the", "now", "please", "should", "shall", "can", "could", "may", "will", "i", "we", "you", "be", "into", "main", "master", "dev", "develop",
+    ];
+    let ours = |t: &str| {
+        let links = crate::prs::links(t);
+        let mut n = pr_numbers(t);
+        n.extend(links.iter().map(|(_, n)| *n));
+        (!n.is_empty()).then(|| n.iter().all(|n| *n == number) && links.iter().all(|(r, _)| r.eq_ignore_ascii_case(repo)))
+    };
+    // (Cut short: what it asks may be in the rest.)
+    if asked.contains('…') || !ours(asked).or_else(|| ours(message)).unwrap_or(false) {
+        return false;
+    }
+    let (n, short) = (format!("#{number}"), repo.rsplit('/').next().unwrap_or(repo).to_lowercase());
+    let low = asked.to_lowercase().replace(&format!("https://github.com/{}/pull/{number}", repo.to_lowercase()), &n);
+    let plain = low.replace(&format!("{}{n}", repo.to_lowercase()), &n).replace(&format!("{short}{n}"), &n);
+    let mut words = plain.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).peekable();
+    plain.contains("merge") && words.peek().is_some() && words.all(|w| WORDS.contains(&w) || w.parse() == Ok(number))
+}
+
 /// A "waits for you" ask that is the merge of `repo`#`number`, and only
 /// that (`merge_request`): what it asks (`request`: its title and
 /// questions) is a merge ask ("#41 is waiting for your merge", "once you
@@ -1893,7 +1931,7 @@ impl Book {
         ch
     }
 
-    /// The PRs a wait asks the user to merge (`merge_ask`), of `prs` (repo,
+    /// The PRs a wait asks the user to merge (`merge_asked`), of `prs` (repo,
     /// number, space): those in the wait's space. Its message may name
     /// more than one ("release PR #41 … after #12 went out").
     fn merge_wait_prs<'a, T>(d: &Decision, prs: &'a [T], of: impl Fn(&T) -> (&str, u64, Option<&str>)) -> Vec<&'a T> {
@@ -1903,7 +1941,7 @@ impl Book {
         prs.iter()
             .filter(|p| {
                 let (repo, n, space) = of(p);
-                space_part(space) == space_part(d.space.as_deref()) && merge_ask(&crate::questions::request_of(&d.why, &d.title, d.read(), d.tabs), d.read(), repo, n)
+                space_part(space) == space_part(d.space.as_deref()) && merge_asked(&d.why, &d.title, d.tabs, d.read(), repo, n)
             })
             .collect()
     }
@@ -4939,5 +4977,32 @@ mod tests {
         let v = d.view(false);
         assert_eq!((v["state"].as_str(), v["answer"].as_str(), v["closed_ms"].as_u64()), (Some("answered"), Some("go ahead"), Some(2 * MIN)));
         assert!(d.row().ends_with("-> answered: go ahead"), "{}", d.row());
+    }
+
+    /// What the brain asks for a turn that may wait goes into the merge card
+    /// only when no word of it is more than that merge.
+    #[test]
+    fn only_a_question_made_of_nothing_but_the_merge_goes_into_its_card() {
+        const ONE: &str = "PR #12 is ready: https://github.com/acme/shop/pull/12";
+        let is = |asked: &str, message: &str| merge_asked(crate::questions::DOES_WAIT, asked, 1, message, "acme/shop", 12);
+        let merges = ["Merge PR #12?", "Merge PR #12 into main now?", "Shall I merge #12?", "Should it be merged?", "Merge it?", "Can you merge acme/shop#12, please?", "Merge shop#12 into dev?", "Merge https://github.com/acme/shop/pull/12?"];
+        for m in merges {
+            assert!(is(m, ONE), "{m}");
+            assert!(!merge_asked(crate::questions::DOES_WAIT, m, 2, ONE, "acme/shop", 12), "one of two questions: {m}");
+            assert!(!is(&format!("{m}…"), ONE), "cut short: {m}");
+            // One word more, wherever it stands.
+            for more in ["or", "oder", "close", "without", "not", "don't", "after", "once", "approve", "delete", "production", "tonight", "13", "#13", "yourself"] {
+                let words: Vec<&str> = m.split(' ').collect();
+                for at in 0..=words.len() {
+                    let mut w = words.clone();
+                    w.insert(at, more);
+                    assert!(!is(&w.join(" "), ONE), "{}", w.join(" "));
+                }
+            }
+        }
+        // It isn't that PR, or can't be told.
+        for (asked, message) in [("Merge it?", "Nothing to do for #12. #13 is ready."), ("Merge it?", "It is ready."), ("Merge #1?", ONE), ("Merge #120?", ONE), ("Merge https://github.com/acme/docs/pull/12?", ONE), ("Approve it?", ONE), ("Now?", ONE), ("", ONE)] {
+            assert!(!is(asked, message), "{asked} | {message}");
+        }
     }
 }

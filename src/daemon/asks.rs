@@ -2920,7 +2920,7 @@ pub fn about_pr(set: &QuestionSet, repo: &str, number: u64) -> bool {
 }
 
 /// A "waits for you" set that is wholly the merge of `repo`#`number`, as
-/// the tower's hold of a wait under review reads it (`decisions::merge_ask`):
+/// the tower's hold of a wait under review reads it (`decisions::merge_asked`):
 /// the PR may be named in its message only. Its merge card takes it in, and
 /// its merge settles it.
 pub fn merge_wait(set: &QuestionSet, repo: &str, number: u64) -> bool {
@@ -2929,7 +2929,7 @@ pub fn merge_wait(set: &QuestionSet, repo: &str, number: u64) -> bool {
     }
     let request = format!("{} {}", set.title, set.tabs.iter().map(|t| t.question.as_str()).collect::<Vec<_>>().join(" "));
     let message = if set.message.is_empty() { &set.detail } else { &set.message };
-    crate::decisions::merge_ask(&questions::request_of(&set.reason, &request, message, set.tabs.len()), message, repo, number)
+    crate::decisions::merge_asked(&set.reason, &request, set.tabs.len(), message, repo, number)
 }
 
 pub fn names_pr(text: &str, repo: &str, number: u64) -> bool {
@@ -4914,6 +4914,11 @@ mod tests {
             (ONE_PR, vec!["No need to read all of PR #12 (the price list). Merge it or close it?"]),
             (ONE_PR, vec!["Merge PR #12 now or after the nightly?"]),
             (ONE_PR, vec!["Merge PR #12 into dev or into main?"]),
+            (ONE_PR, vec!["Merge PR #12 with the old prices still in it?"]),
+            (ONE_PR, vec!["Merge PR #12 and deploy it?"]),
+            (ONE_PR, vec!["Merge PR #12, once the bank has confirmed?"]),
+            (ONE_PR, vec!["Merge PR #12 into the release branch?"]),
+            (ONE_PR, vec!["Merge PR #13 now?"]),
             (TWO_PRS, vec!["Merge it now?"]),
             (TWO_PRS, vec!["You need to do nothing for #12. Merge #13 now?"]),
             (TWO_PRS, vec!["#12 needs nothing from you. Should #13 be merged now?"]),
@@ -4927,7 +4932,7 @@ mod tests {
             }
         }
         // Only the merge, though the PR is named in the message alone: in its card.
-        for words in ["Merge PR #12 into main?", "Merge it now?"] {
+        for words in ["Merge PR #12 into main?", "Merge it now?", "Should acme/shop#12 be merged now?", "Can you merge https://github.com/acme/shop/pull/12, please?"] {
             let (a, d, user) = deciding(|| crate::tell::Level::Decisions);
             d.sync_prs(&[shop_pr(12, "main", None)]);
             let id = brain_reads(&a, ONE_PR, &[words]);
