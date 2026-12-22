@@ -2301,8 +2301,10 @@ pub const MAX_FILE_BYTES: usize = 50 * 1024 * 1024;
 
 /// What the brain is doing now, as the panel's working line shows it:
 /// `{word, detail, since_ms, at_ms, done_ms}`, or null between turns.
+/// None in tests: the file is the running tower's own, and its work would be
+/// a `state` event more in a test's stream.
 fn work_value() -> Value {
-    match crate::activity::read() {
+    match crate::activity::read().filter(|_| !cfg!(test)) {
         Some(w) if w.since_ms > 0 => {
             json!({ "word": w.word, "detail": w.detail, "since_ms": w.since_ms, "at_ms": w.at_ms, "done_ms": w.done_ms })
         }
@@ -3804,6 +3806,18 @@ mod tests {
         }
     }
 
+    /// Reads a stream until its last `event: <name>` is there whole with
+    /// `want` in it, and gives its data. (The state is sent before it, and
+    /// may say the same: having read `want` isn't having read this event.)
+    fn read_event(s: &mut rustls::StreamOwned<rustls::ClientConnection, TcpStream>, seen: &mut String, name: &str, want: &str) -> Value {
+        while !seen.rfind(&format!("event: {name}\n")).is_some_and(|at| seen[at..].split_once("\n\n").is_some_and(|(e, _)| e.contains(want))) {
+            let mut more = String::new();
+            read_until(s, &mut more, "\n");
+            seen.push_str(&more);
+        }
+        last_event(seen, name)
+    }
+
     /// The data of the last `event: <name>` a stream sent.
     fn last_event(seen: &str, name: &str) -> Value {
         let at = seen.rfind(&format!("event: {name}\n")).unwrap_or_else(|| panic!("no {name} event in {seen}"));
@@ -3925,9 +3939,8 @@ mod tests {
         // The Mac moves to the office: the open stream gets the new address before the phone needs it.
         *now.lock().unwrap() = Some(office);
         lan.recheck_lan(&stop);
-        read_until(&mut s, &mut seen, "event: hosts");
         let moved = SocketAddr::new(office, addr.port());
-        let ev = last_event(&seen, "hosts");
+        let ev = read_event(&mut s, &mut seen, "hosts", "::1");
         assert_eq!(ev["hosts"], json!([{"kind": "lan", "host": "::1", "port": addr.port()}]));
         assert_eq!(ev["network"], json!({"range": "::1", "name": null, "lan": {"host": "::1", "port": addr.port()}}));
         assert_eq!(ev["bonjour"], bonjour, "advertised at the office now, by the same name");
@@ -3938,8 +3951,7 @@ mod tests {
         assert_eq!(lan.info()["devices"][0]["reach"], "elsewhere");
         // Named: the streams hear it too.
         lan.set_names(&[("127.0.0", "Home"), ("::1", "Office")]);
-        read_until(&mut s, &mut seen, "\"name\":\"Office\"");
-        assert_eq!(last_event(&seen, "hosts")["network"]["name"], "Office");
+        assert_eq!(read_event(&mut s, &mut seen, "hosts", "\"name\":\"Office\"")["network"]["name"], "Office");
         assert_eq!(call(moved, &fp, "GET", "/v1/network", Some(&token), "").unwrap().1["network"]["name"], "Office");
         // It connects at the office: the hint goes, and the office is one of its networks.
         drop(s);

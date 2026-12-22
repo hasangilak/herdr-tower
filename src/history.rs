@@ -120,6 +120,15 @@ pub struct Entry {
 }
 
 pub fn path() -> PathBuf {
+    // Tests keep theirs in a temporary folder: never the user's, which each job they give the
+    // history's thread (`later`) read whole, and could have written to.
+    if cfg!(test) {
+        static FRESH: std::sync::Once = std::sync::Once::new();
+        let path = std::env::temp_dir().join(format!("herder-tower-test-{}", std::process::id())).join("history.jsonl");
+        // (One left by an earlier run that had this process id is no history of this one's.)
+        FRESH.call_once(|| drop(std::fs::remove_file(&path)));
+        return path;
+    }
     config::data_dir().join("history.jsonl")
 }
 
@@ -139,9 +148,10 @@ pub fn append(mut e: Entry) {
     }
     let Ok(mut line) = serde_json::to_string(&e) else { return };
     line.push('\n');
-    let _ = std::fs::create_dir_all(config::data_dir());
+    let path = path();
+    let _ = path.parent().map(std::fs::create_dir_all);
     // One write per line, in append mode: writers in several processes don't interleave.
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path()) {
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let _ = f.write_all(line.as_bytes());
     }
 }
@@ -762,7 +772,8 @@ mod tests {
                 let _ = tx.send(i);
             });
         }
-        let got: Vec<i32> = (0..50).map(|_| rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap()).collect();
+        // (The one thread takes the entries of the tests beside this one too.)
+        let got: Vec<i32> = (0..50).map(|_| rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap()).collect();
         assert_eq!(got, (0..50).collect::<Vec<_>>());
     }
 

@@ -24,7 +24,8 @@
 //! the tower's state (`Acts`, and the daemon's `merges`), so both windows
 //! show it.
 
-use gpui::{AnyElement, Context, FontWeight, SharedString, div, prelude::*, px, rgb, rgba};
+use gpui::{AnyElement, Context, FontWeight, SharedString, div, prelude::*, px};
+use crate::orb::look::{self, rgb, rgba};
 use gpui_kit::component::input::Textarea;
 use gpui_kit::component::{Icon, IconName, Sizable as _, h_flex, v_flex};
 
@@ -87,6 +88,17 @@ impl Panel {
 // ---------------------------------------------------------------------------
 // The PRs of a merge decision, as one card in the queue.
 
+/// How long a merge's next question takes no yes. Its button comes up where
+/// the one before was, so the second click of a double click would answer
+/// it unread ("Checks fail: continue…", then "Merge anyway").
+const UNREAD: std::time::Duration = std::time::Duration::from_millis(600);
+
+/// Whether `act` says yes to a question that came up only just now
+/// (`asked`: how long ago). Cancel and Stop always go.
+fn too_soon(act: &MergeAct, asked: Option<std::time::Duration>) -> bool {
+    matches!(act, MergeAct::Override(_) | MergeAct::Go(..) | MergeAct::GoAll(_)) && asked.is_some_and(|ago| ago < UNREAD)
+}
+
 /// One PR of a merge card: where its merge stands and whether it may go.
 #[derive(Debug, Clone)]
 pub(super) struct Line {
@@ -98,18 +110,18 @@ pub(super) struct Line {
 
 impl Line {
     /// It can be merged now with one confirmation: nothing blocks it and no check fails.
-    fn clean(&self) -> bool {
+    pub(super) fn clean(&self) -> bool {
         self.gate.blocked.is_none() && self.gate.needs_override.is_none()
     }
 
     /// Why it stays out of the card's merge ("it's a draft"): what keeps it from being `clean`.
-    fn held_back(&self) -> Option<String> {
+    pub(super) fn held_back(&self) -> Option<String> {
         crate::prs::held_back(self.gate.blocked.as_deref(), self.gate.needs_override.is_some())
     }
 
     /// Where its review stands, for its row (`crate::reviews::chip_line`)
     /// and in what colour: agreed is good news, the rest is to mind.
-    fn review(&self) -> Option<(String, u32)> {
+    pub(super) fn review(&self) -> Option<(String, u32)> {
         let r = self.pr.review.as_ref()?;
         // Agreed on an older commit than the PR's head: said so, in amber, never "agreed".
         let (line, good) = crate::reviews::chip_at(r, &self.pr.head_sha);
@@ -123,7 +135,7 @@ impl Line {
 
     /// Whether it needs a human code review, for its row (`crate::prscore`):
     /// the score's line, amber when a person must read it.
-    fn score(&self) -> Option<(String, u32)> {
+    pub(super) fn score(&self) -> Option<(String, u32)> {
         let s = self.pr.score.as_ref()?;
         Some((s.line.clone(), if s.needs_review { AMBER } else { CYAN }))
     }
@@ -131,19 +143,19 @@ impl Line {
     /// Who outside depends on what it changes, for its row: a breaking
     /// change, what breaks and who uses it (rose, bad news first), or that
     /// nothing outside depends on it (quiet).
-    fn impact(&self) -> Option<(String, bool)> {
+    pub(super) fn impact(&self) -> Option<(String, bool)> {
         let i = self.pr.impact.as_ref()?;
         Some((i.line(), i.breaks()))
     }
 
     /// What breaks, each on a line of its own (the warning box's).
-    fn breaking(&self) -> Vec<String> {
+    pub(super) fn breaking(&self) -> Vec<String> {
         self.pr.impact.as_ref().map(crate::impact::Impact::breaking).unwrap_or_default()
     }
 
     /// The score's line, unless the breaking-change warning already says all
     /// of it (its only reason is the break).
-    fn score_shown(&self) -> Option<(String, u32)> {
+    pub(super) fn score_shown(&self) -> Option<(String, u32)> {
         let only_break = self.pr.score.as_ref().is_some_and(|s| s.flags == ["breaking"]);
         if only_break && !self.breaking().is_empty() {
             return None;
@@ -153,7 +165,7 @@ impl Line {
 
     /// Its plan's checks, for its row: all passed (cyan), or which are
     /// missing and how they stand (amber, or rose when one failed).
-    fn validation(&self) -> Option<(String, u32)> {
+    pub(super) fn validation(&self) -> Option<(String, u32)> {
         let v = self.pr.validation.as_ref().filter(|v| !v.checks.is_empty())?;
         let color = match () {
             _ if v.all_passed() => CYAN,
@@ -309,7 +321,19 @@ fn others_line(this: &Line, lines: &[Line]) -> Option<String> {
 impl Panel {
     /// The PRs of a merge decision as `prs.json` has them now (one the tower
     /// doesn't know yet, as the decision describes it).
-    fn merge_lines(&self, d: &Decision, cx: &gpui::App) -> Vec<Line> {
+    pub(super) fn merge_lines(&self, d: &Decision, cx: &gpui::App) -> Vec<Line> {
+        // A draft, or one still under review, isn't the user's yet (as the daemon leaves it out).
+        self.pr_lines(d, cx).into_iter().filter(|l| l.pr.open() && l.pr.ready_for_user()).collect()
+    }
+
+    /// The same for the card's own words: when none is the user's yet (a
+    /// review began again a moment ago), what they are is still said.
+    pub(super) fn card_lines(&self, d: &Decision, cx: &gpui::App) -> Vec<Line> {
+        let ready = self.merge_lines(d, cx);
+        if ready.is_empty() { self.pr_lines(d, cx).into_iter().filter(|l| l.pr.open()).collect() } else { ready }
+    }
+
+    fn pr_lines(&self, d: &Decision, cx: &gpui::App) -> Vec<Line> {
         let t = self.tower.read(cx);
         d.prs
             .iter()
@@ -326,8 +350,6 @@ impl Panel {
                 };
                 Line { step: t.acts.steps.get(&key).cloned().unwrap_or_default(), gate, pr, key }
             })
-            // A draft, or one still under review, isn't the user's yet (as the daemon leaves it out).
-            .filter(|l| l.pr.open() && l.pr.ready_for_user())
             .collect()
     }
 
@@ -338,6 +360,13 @@ impl Panel {
     }
 
     pub(super) fn merge_act(&mut self, d: &Decision, act: MergeAct, cx: &mut Context<Self>) {
+        let shown = self.merge_face.as_ref().map(|(_, at)| at.elapsed());
+        if too_soon(&act, self.acts(cx).asked.map(|at| at.elapsed())) || too_soon(&act, shown) {
+            return;
+        }
+        if matches!(act, MergeAct::Start(_) | MergeAct::Ask(_) | MergeAct::Override(_)) {
+            self.act(cx, |a| a.asked = Some(std::time::Instant::now()));
+        }
         let card = d.id.clone();
         match act {
             MergeAct::Start(k) => self.act(cx, |a| {
@@ -430,7 +459,10 @@ impl Panel {
         let Some(d) = card.filter(|d| self.acts(cx).chain.contains(&d.id)) else { return };
         let next = self.merge_lines(&d, cx).into_iter().find(|l| l.key != key && l.clean());
         self.act(cx, |a| match next {
-            Some(l) => drop(a.steps.insert(l.key, Step::Confirm)),
+            Some(l) => {
+                a.asked = Some(std::time::Instant::now());
+                a.steps.insert(l.key, Step::Confirm);
+            }
             None => drop(a.chain.remove(&d.id)),
         });
     }
@@ -613,7 +645,12 @@ impl Panel {
         let mut buttons = acts_row();
         for (i, (label, primary, act)) in acts.iter().enumerate() {
             let (d2, act) = (d.clone(), act.clone());
-            buttons = buttons.child(mbtn(format!("merge-{}-{i}", d.id), label, *primary, Some(i)).on_click(cx.listener(move |this, _, _, cx| this.merge_act(&d2, act.clone(), cx))));
+            buttons = buttons.child(mbtn(format!("merge-{}-{i}", d.id), label, *primary, Some(i)).on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _, cx| {
+                // Never by the second click of a double one, however late it is handled (macOS counts them by when they were made).
+                if ev.click_count() < 2 || !too_soon(&act, Some(std::time::Duration::ZERO)) {
+                    this.merge_act(&d2, act.clone(), cx)
+                }
+            })));
         }
         card_box(true)
             .child(
@@ -649,7 +686,7 @@ impl Panel {
                     .text_size(px(12.0))
                     .line_height(px(16.0))
                     .text_color(rgb(CYAN))
-                    .line_clamp(3)
+                    .map(look::lines(3))
                     .child(format!("You asked{which}: “{}” · {when}{to}", n.text.split_whitespace().collect::<Vec<_>>().join(" "))),
             );
         }
@@ -664,7 +701,7 @@ impl Panel {
                         .pr_1()
                         .py_1()
                         .rounded(px(12.0))
-                        .bg(g.pill)
+                        .bg(g.pill).map(look::edged)
                         .text_color(g.pill_text)
                         .child(div().flex_1().min_w_0().child(Textarea::new(&field).appearance(false).bordered(false).small().w_full().text_size(px(14.0)).text_color(g.pill_text)))
                         .child(
@@ -678,7 +715,7 @@ impl Panel {
                                 .rounded_full()
                                 .cursor_pointer()
                                 .text_color(g.pill_muted)
-                                .hover(|s| s.bg(rgb(0xeef1f5)))
+                                .hover(|s| s.bg(g.pill_hover))
                                 .child(Icon::new(IconName::Plus).small())
                                 .on_click(cx.listener(|this, _, window, cx| this.pick_other_files(window, cx))),
                         ),
@@ -697,10 +734,10 @@ impl Panel {
                         .px(px(12.0))
                         .py(px(9.0))
                         .rounded(px(12.0))
-                        .bg(g.pill)
+                        .bg(g.pill).map(look::edged)
                         .cursor_pointer()
                         .text_size(px(13.0))
-                        .line_clamp(2)
+                        .map(look::lines(2))
                         .text_color(if kept.is_some() { g.pill_text } else { g.pill_muted })
                         .child(match kept {
                             Some(k) => format!("More for the PR: “{k}”"),
@@ -714,7 +751,7 @@ impl Panel {
     }
 
     /// Closes a merge card's field, keeping nothing of it.
-    fn close_pr_words(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub(super) fn close_pr_words(&mut self, id: &str, cx: &mut Context<Self>) {
         self.asks.close_other();
         crate::unsent::clear(&crate::unsent::Key::others_of(id));
         self.asks.forget_typed(id);
@@ -859,6 +896,19 @@ mod tests {
     /// "Merge all 3" is confirmed once, for the whole chain, which the tower
     /// then merges in order; while it does, the card can only stop it, and
     /// each row says where its PR stands.
+    #[test]
+    fn a_double_click_doesnt_answer_the_question_it_brought_up() {
+        let ms = std::time::Duration::from_millis;
+        let key = || "acme/shop#57".to_string();
+        for act in [MergeAct::Override(key()), MergeAct::Go(key(), true), MergeAct::Go(key(), false), MergeAct::GoAll(vec![key()])] {
+            assert!(too_soon(&act, Some(ms(10))) && too_soon(&act, Some(ms(500))), "{act:?}");
+            assert!(!too_soon(&act, Some(ms(600))) && !too_soon(&act, None), "{act:?}");
+        }
+        for act in [MergeAct::Start(key()), MergeAct::Ask(key()), MergeAct::Cancel(key()), MergeAct::Stop("m1".into())] {
+            assert!(!too_soon(&act, Some(ms(10))), "{act:?}");
+        }
+    }
+
     #[test]
     fn merge_all_is_confirmed_once_and_the_tower_merges_the_chain() {
         let k = |n: u64| format!("acme/shop#{n}");
@@ -1081,7 +1131,7 @@ mod tests {
 /// The button a merge card's PR gets for its conflicts: "Resolve conflicts"
 /// (or "Bring up to date", only behind its base) while nobody is on them;
 /// None when it merges cleanly or its session is fixing it.
-fn resolve_label(pr: &Pr) -> Option<&'static str> {
+pub(super) fn resolve_label(pr: &Pr) -> Option<&'static str> {
     let what = crate::fixes::trouble(pr)?;
     if pr.fix.as_ref().is_some_and(|f| f.back.is_none() && !f.to.is_empty()) {
         return None;
