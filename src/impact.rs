@@ -134,6 +134,9 @@ fn short(sha: &str) -> &str {
 ///   removes no route, nor does one whose route still stands (`stands`).
 pub const RULES: u32 = 2;
 
+/// Why what is known of a PR is from before (`Impact::unread`).
+pub const SILENT: &str = "GitHub hasn't been able to say for half an hour what merging it changes now";
+
 /// What depends on a PR's changes, as the tower found it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -155,8 +158,9 @@ pub struct Impact {
     /// What was read, in short: the same again needs no new search.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub read: String,
-    /// GitHub hasn't been able to say for a while what merging it changes
-    /// now: what stands here is from before, and the PR is the user's.
+    /// GitHub hasn't been able to say for half an hour what merging it
+    /// changes now: what stands here is from before (`line` and the merge's
+    /// warnings say so). One the tower would merge is the user's by that.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub unread: bool,
     pub checked_ms: u64,
@@ -248,6 +252,11 @@ impl Impact {
 
     /// The warning a PR card shows: what breaks and who uses it; or that nothing outside depends on it.
     pub fn line(&self) -> String {
+        let found = self.found();
+        if self.unread { format!("{found}. That is from before: {SILENT}") } else { found }
+    }
+
+    fn found(&self) -> String {
         let breaking = self.breaking();
         if !breaking.is_empty() {
             let mut s = format!("Breaking change: {}", breaking.iter().take(2).cloned().collect::<Vec<_>>().join("; "));

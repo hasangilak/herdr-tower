@@ -351,7 +351,10 @@ impl AutoMerger {
         }
         let mut all = self.unsaid.lock().unwrap_or_else(|e| e.into_inner());
         let answers = crate::prs::answers(self.prs.gh());
-        let u = all.entry(k.clone()).or_insert_with(|| Unsaid { waited: super::Waited::from(now), open: super::Waited::from(now), answers, answered_ms: now, files: false });
+        // (Marked at this commit already, by the daemon before a restart: its half hour is over.)
+        let marked = part == Part::Files && pr.impact.as_ref().is_some_and(|i| i.unread && i.sha == pr.head_sha);
+        let waited = super::Waited { ms: if marked { UNSAID_MS } else { 0 }, ..super::Waited::from(now) };
+        let u = all.entry(k.clone()).or_insert_with(|| Unsaid { waited, open: super::Waited::from(now), answers, answered_ms: now, files: false });
         u.files = !read && (u.files || part == Part::Files);
         if answers != u.answers {
             (u.answers, u.answered_ms) = (answers, now);
@@ -4218,7 +4221,11 @@ pub(super) mod tests {
                 }
                 let pr = prs.get(&k).unwrap();
                 assert!(pr.auto.is_none(), "{name}: {:?}", pr.auto);
-                pr.impact.unwrap().unread
+                // Its card on the Mac has the line, the phone's and the last question before a merge the warning.
+                let warned = crate::prs::gate(&pr).warnings.iter().filter(|w| w.contains("from before: GitHub hasn't been able to say")).count();
+                let i = pr.impact.unwrap();
+                assert_eq!((i.line().contains("That is from before: GitHub hasn't"), warned), (i.unread, usize::from(i.unread)), "{name}: {}", i.line());
+                i.unread
             };
             assert!(!looks(0, 28), "{name}: not before half an hour");
             assert!(looks(28, 34), "{name}");
@@ -4232,19 +4239,41 @@ pub(super) mod tests {
     /// merge now, and it doesn't wait another half hour to say that it can't.
     #[test]
     fn a_pr_that_becomes_the_towers_doesnt_begin_its_half_hour_again() {
-        let (gh, prs, k) = never_described("silent-then-agreed", "dev", false);
+        for restart in [false, true] {
+            let (gh, prs, k) = never_described(&format!("silent-then-agreed-{restart}"), "dev", false);
+            let mut m = AutoMerger::new(prs.clone(), || true);
+            let start = crate::history::now_ms();
+            for i in 0..34 * 6 {
+                m.tick_at(start + i * 10_000);
+            }
+            assert!(prs.get(&k).unwrap().auto.is_none());
+            if restart {
+                m = AutoMerger::new(prs.clone(), || true);
+            }
+            agree(&prs, &k, "s1");
+            prs.put(Pr { waiting: true, ..prs.get(&k).unwrap() }, "update");
+            for i in 34 * 6..36 * 6 {
+                m.tick_at(start + i * 10_000);
+            }
+            assert!(matches!(auto_path(&prs.get(&k).unwrap(), true), Path::Yours(w) if w.contains("30 minutes of trying")), "restart {restart}: {:?}", prs.get(&k).unwrap().auto);
+            assert!(!calls(&gh).contains("pr merge"));
+        }
+    }
+
+    /// The mark is of the commit it was made at: after a push that can't be
+    /// read either, the half hour begins.
+    #[test]
+    fn a_mark_from_before_a_push_doesnt_shorten_its_half_hour() {
+        let (_, prs, k) = never_described("silent-then-pushed", "dev", true);
+        let mut i = prs.get(&k).unwrap().impact.unwrap();
+        (i.unread, i.sha) = (true, "s0".into());
+        prs.set_impact(&k, Some(i));
         let m = AutoMerger::new(prs.clone(), || true);
         let start = crate::history::now_ms();
-        for i in 0..34 * 6 {
+        let theirs = (0..34 * 6).find(|i| {
             m.tick_at(start + i * 10_000);
-        }
-        assert!(prs.get(&k).unwrap().auto.is_none());
-        agree(&prs, &k, "s1");
-        prs.put(Pr { waiting: true, ..prs.get(&k).unwrap() }, "update");
-        for i in 34 * 6..36 * 6 {
-            m.tick_at(start + i * 10_000);
-        }
-        assert!(matches!(auto_path(&prs.get(&k).unwrap(), true), Path::Yours(w) if w.contains("30 minutes of trying")), "{:?}", prs.get(&k).unwrap().auto);
-        assert!(!calls(&gh).contains("pr merge"));
+            prs.get(&k).unwrap().auto.is_some()
+        });
+        assert!(theirs.is_some_and(|i| i / 6 >= 29), "{theirs:?}");
     }
 }

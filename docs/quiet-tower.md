@@ -2455,7 +2455,8 @@ functionality (`src/impact.rs`):
   once more, and leaves it when the base has moved since. When GitHub
   can't say, nothing is merged, and it is asked again a minute later. After
   half an hour of that what is known of the PR is marked as from before
-  (`Impact::unread`), whoever merges it; and one that would be the tower's
+  (`Impact::unread`; its line on the card and the merge's warnings say so),
+  whoever merges it; and one that would be the tower's
   is the user's from then on. How that time counts: see "a PR GitHub can't
   answer for" below.
 - **The reviewer** (when the space has one) is told to check them: compile

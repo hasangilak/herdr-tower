@@ -1255,6 +1255,8 @@ pub fn gate(pr: &Pr) -> Gate {
     // What it breaks for others, and who uses it.
     if let Some(i) = pr.impact.as_ref().filter(|i| i.breaks()) {
         g.warnings.push(format!("{}.", i.line().trim_end_matches('.')));
+    } else if pr.open() && pr.impact.as_ref().is_some_and(|i| i.unread) {
+        g.warnings.push(format!("What it changes for others is from before: {}.", crate::impact::SILENT));
     }
     // Its plan's checks that haven't passed: which, and how they stand.
     if let Some(v) = pr.validation.as_ref().filter(|v| !v.missing().is_empty()) {
