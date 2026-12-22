@@ -3449,6 +3449,8 @@ mod tests {
             let w = went.clone();
             a.answers = Arc::new(move |_: &Asks, id: &str| w.lock().unwrap_or_else(|e| e.into_inner()).push(id.to_string()));
             a.deploy_place = Arc::new(move |_: &QuestionSet| place.clone());
+            // The brain answers below, however long this machine takes until then.
+            a.waits.brain_ms = 60_000;
             a.set_policy(policy);
             (a, brain, went)
         };

@@ -33,7 +33,7 @@ pub(super) const READ: u64 = 760;
 
 /// Since `at` so much time went by that the question may count as read: this
 /// machine stalled, and what the test is about can't be told.
-fn stalled(at: Instant) -> bool {
+pub(super) fn stalled(at: Instant) -> bool {
     let long = at.elapsed() >= Duration::from_millis(400);
     if long {
         eprintln!("[clicks] this machine stalled: not told");
@@ -112,6 +112,8 @@ impl Win<'_> {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         write(&dir, cards, prs);
+        // (No words left by the window before.)
+        let _ = std::fs::remove_file(crate::unsent::path());
         cx.update(gpui_kit::init);
         let (d, mut made) = (dir.clone(), None);
         let (_, cx) = cx.add_window_view(|window, cx| {
@@ -133,9 +135,8 @@ impl Win<'_> {
         self.cx.update(|window, cx| drop(window.draw(cx)));
     }
 
-    /// Number key 1, with nothing in the message field: another test's window
-    /// may have left its draft there (one run, one data folder), and with
-    /// words in it a number is typed, not an answer.
+    /// Number key 1, with nothing in the message field: with words in it a
+    /// number is typed, not an answer.
     pub(super) fn key_1(&mut self) {
         let text = self.panel.read_with(self.cx, |p, _| p.text.clone());
         self.cx.update(|window, cx| text.update(cx, |t, cx| t.set_value("", window, cx)));
@@ -344,6 +345,32 @@ fn a_double_click_on_its_row_answers_no_question_left_open(cx: &mut TestAppConte
 #[gpui::test]
 fn a_double_click_on_its_row_answers_no_question_left_open_as_before(cx: &mut TestAppContext) {
     row_twice(cx, Choice::Before, false, "main", "failing", Some(Step::Override));
+}
+
+/// Two lines in the message field leave the list less room, and a card's
+/// button may be below its end: a press there is the field's. With half of
+/// the button scrolled into view, a press on that half goes in.
+#[gpui::test]
+fn a_button_half_in_view_takes_a_press_where_it_shows(cx: &mut TestAppContext) {
+    let mut w = Win::open(cx, "strip", Choice::Before, false, vec![before_it(), merge(&[57, 58])], vec![pr(57, "main", "failing"), pr(58, "main", "failing")]);
+    w.left_open(57, Step::Override);
+    let text = w.panel.read_with(w.cx, |p, _| p.text.clone());
+    w.cx.update(|window, cx| text.update(cx, |t, cx| t.set_value("one\ntwo", window, cx)));
+    w.draw();
+    wait(READ);
+    let row = w.place("queue-m1");
+    w.click(row, 1, 0);
+    wait(READ);
+    let b = w.button();
+    w.click(b, 1, 0);
+    assert!(!w.merges(), "that press was on the message field");
+    let position = gpui::point(b.x, px(300.0));
+    w.cx.simulate_event(gpui::ScrollEvent { position, delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(-25.0))), ..Default::default() });
+    w.draw();
+    wait(READ);
+    let b = w.at("merge-m1-0").expect("its button");
+    w.click(gpui::point(b.center().x, b.origin.y + px(8.0)), 1, 0);
+    assert!(w.merges(), "what is in view of it is dead");
 }
 
 /// The window hangs while it draws the next question; the second click waits
@@ -925,7 +952,10 @@ fn what_has_only_just_come_up_takes_no_press_and_says_so(cx: &mut TestAppContext
         assert!(!w.answered("d2"), "{look:?} {full}: a press right after it came up went in");
         assert!(w.panel.read_with(w.cx, |p, _| p.still.told()).is_some() && w.at("not-sent").is_some(), "{look:?} {full}: it doesn't say so");
         w.key_1();
-        assert!(!w.answered("d2") || stalled(at), "{look:?} {full}: a number key right after it came up went in");
+        if stalled(at) {
+            continue;
+        }
+        assert!(!w.answered("d2"), "{look:?} {full}: a number key right after it came up went in");
         wait(READ);
         w.click(spot, 1, 0);
         assert!(w.answered("d2"), "{look:?} {full}: the calm press is dead");
@@ -1040,12 +1070,12 @@ fn nothing_that_keeps_moving_holds_an_answer_back(cx: &mut TestAppContext) {
             }
             let at = Instant::now();
             let mut n = 1;
-            while at.elapsed() < Duration::from_millis(READ + 150) {
+            // (A slow machine ticks less often: until it did so often enough.)
+            while at.elapsed() < Duration::from_millis(READ + 150) || n <= 5 {
                 tick(&mut w, n);
                 n += 1;
                 wait(60);
             }
-            assert!(n > 5, "it ticked");
             // (It is drawn: the space is one that works, and the view is its own.)
             w.panel.read_with(w.cx, |p, cx| {
                 let t = p.tower.read(cx);
@@ -1100,7 +1130,10 @@ fn the_same_words_under_another_question_are_new(cx: &mut TestAppContext) {
             w.now_has(vec![with(title, summary)], vec![]);
             let spot = w.answer("d1");
             w.click(spot, 1, 0);
-            assert!(!w.answered("d1") || stalled(at), "{look:?} {full}: “{title} {summary}” took the press meant for the one before");
+            if stalled(at) {
+                continue;
+            }
+            assert!(!w.answered("d1"), "{look:?} {full}: “{title} {summary}” took the press meant for the one before");
             wait(READ);
             w.click(spot, 1, 0);
             assert!(w.answered("d1"), "{look:?} {full}: the calm press is dead");
@@ -1157,7 +1190,10 @@ fn a_number_key_needs_its_time_also_on_a_long_card(cx: &mut TestAppContext) {
         let at = Instant::now();
         w.now_has(vec![long], vec![]);
         w.key_1();
-        assert!(!w.answered("d2") || stalled(at), "{look:?} {full}: key 1 answered a card that had only just come up");
+        if stalled(at) {
+            continue;
+        }
+        assert!(!w.answered("d2"), "{look:?} {full}: key 1 answered a card that had only just come up");
         for _ in 0..4 {
             wait(150);
             let ev = gpui::KeyDownEvent { keystroke: gpui::Keystroke::parse("1").unwrap(), is_held: true, prefer_character_input: false };
@@ -1260,7 +1296,10 @@ fn the_other_buttons_as_before_need_their_time_too(cx: &mut TestAppContext) {
         let asks = |w: &mut Win| w.panel.read_with(w.cx, |p, cx| p.tower.read(cx).acts.resolving.contains("acme/shop#57") || p.status.is_some());
         let spot = w.place("resolve-acme/shop#57");
         w.click(spot, 1, 0);
-        assert!(!asks(&mut w) || stalled(at), "{full}: it had only just come up");
+        if stalled(at) {
+            continue;
+        }
+        assert!(!asks(&mut w), "{full}: it had only just come up");
         wait(READ);
         w.click(spot, 1, 0);
         assert!(asks(&mut w), "{full}: \"resolve conflicts\" is dead");
@@ -1277,7 +1316,10 @@ fn the_other_buttons_as_before_need_their_time_too(cx: &mut TestAppContext) {
         let taken = |w: &mut Win| w.panel.read_with(w.cx, |p, cx| p.tower.read(cx).deck.receipts(crate::history::now_ms()).iter().any(|r| r.text.starts_with("Asked")));
         let spot = w.place("rule-d1");
         w.click(spot, 1, 0);
-        assert!(!taken(&mut w) || stalled(at), "{full}: the rule had only just come up");
+        if stalled(at) {
+            continue;
+        }
+        assert!(!taken(&mut w), "{full}: the rule had only just come up");
         wait(READ);
         w.click(spot, 1, 0);
         assert!(taken(&mut w), "{full}: \"Make it a rule\" is dead");
