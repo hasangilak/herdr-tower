@@ -2482,10 +2482,53 @@ name, with all that is missing and why.
   That is stricter than for a merge into dev: a real auth, infrastructure
   or deploy change its reviewer vouched for there (`checked`, `dev-only`)
   counts again, and so does every item of its plan's escalate list.
+- A look on dev counts too: `tower validate <pr> dev passed --evidence "<what
+  was seen there>"`, once the PR is merged into dev (below).
 - A push to dev makes the list out of date: the card says it is being read
   until the next look (90 seconds). When GitHub doesn't answer, the list of
   this very head stays; there is none of an earlier one.
 - Nothing is merged by it: releases are the user's.
+
+**What is missing is asked for** (`src/prod_ask.rs`, sent by
+`src/daemon/prod_ask.rs`), since most of it only the session that made the
+change can say: whether it works on dev, and what became of a planned check
+without a result. The card never waits for an answer.
+
+- **When.** As soon as the change is on dev, while its session still knows the
+  work: once the release track sees it deployed, or a quarter of an hour after
+  the merge where it sees no deploys. Only in a repo with releases to prod,
+  and within a day of the merge; an older change only while an open release
+  has it. Not while dev is broken, nor for one that was reverted, and not when
+  only something else is missing (a review, a repair of what failed).
+- **Whom.** The PR's own session, if it is still there. None is opened or
+  woken, and what others merged or no session followed is nobody's to answer.
+- **Once.** Each change is asked about once, over restarts, further pushes and
+  every later release; several of one session in one note. What a session was
+  asked to run on dev already (a check left for after the merge) isn't asked
+  again.
+- **Between turns.** The note goes through the send queue, and is looked at
+  again as it goes in: what was answered meanwhile is left out, what came to
+  dev since is in it. It waits while the user talks with that session or
+  stopped its turn, while its space is muted or its driving stopped, and while
+  an account is near its usage limit (`[drive] usage_stop`) or can't be read.
+  Whether the tower drives plays no part.
+- **The answer** is `tower validate <pr> dev passed|failed|not-run --evidence
+  "…"`. *Passed* needs what was seen; words that only say it works are refused
+  (that is a floor: whether the evidence is good, nobody judges here).
+  *Not-run* with the reason is a full answer: it stands on the card in the
+  session's words, holds nothing up, and isn't asked again. *Failed* means dev
+  is broken by it: the session is told to fix or revert it, as for a planned
+  check that fails there.
+- **On the card**, one line under what is missing: "#12 says “no test account
+  on dev”; asked, no answer yet: #14; its session has ended, nobody to ask:
+  #9". Under Details it stands with each change.
+- **A bug space** whose fix is in dev closes itself a minute after the merge.
+  For this it stays open until its session has answered, 45 minutes after the
+  merge at most, and only while that session is there.
+
+`[prs] evidence_for_prod` in config.toml (on unless it says `false`, and off
+while the file can't be read) switches the asking off: the card then says what
+is missing as before, no bug space waits, and an answer given anyway counts.
 
 ### Merging without asking
 

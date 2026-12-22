@@ -103,6 +103,12 @@ pub fn seen(pr: &Pr) -> bool {
     look(pr).is_some_and(|c| c.passed() && !c.proof.trim().is_empty())
 }
 
+/// Nobody has said anything of it: planned, or marked not run by the tower
+/// itself when its session's turn on the PR ended (`Validation::finished`: by nobody).
+fn unsaid(c: &Check) -> bool {
+    c.status == prscore::PLANNED || c.status == prscore::NOT_RUN && c.by.is_empty()
+}
+
 /// What of `pr` only its session can say, and hasn't: whether it looked on
 /// dev, and its planned checks without any result. None: nothing lacks, or
 /// what does isn't its to bring (a review), or it was seen to fail.
@@ -114,9 +120,8 @@ fn wants(pr: &Pr) -> Option<(bool, Vec<&Check>)> {
     let checks = || pr.validation.iter().flat_map(|v| v.checks.iter());
     // Asked for its checks on dev, it has said what there is to say of dev.
     let look = look(pr).is_none() && pr.follow.is_none() && !checks().any(|c| c.on_dev() && c.passed());
-    let left: Vec<&Check> = checks().filter(|c| !c.on_dev() && (c.status == prscore::PLANNED || c.passed() && c.proof.trim().is_empty())).collect();
-    // Before the merge it was asked for those once (`Prs::ask_validation`): alone they are no reason to ask again.
-    (look || !left.is_empty() && !pr.asked_validation).then_some((look, left))
+    let left: Vec<&Check> = checks().filter(|c| !c.on_dev() && (unsaid(c) || c.passed() && c.proof.trim().is_empty())).collect();
+    (look || !left.is_empty()).then_some((look, left))
 }
 
 /// Whether the session of `pr` is asked now.
@@ -155,7 +160,7 @@ pub fn asked(pr: &Pr, ended: impl FnOnce() -> bool) -> Option<Asked> {
     let of = |state: &str, said: String| Some(Asked { state: state.into(), said });
     // In its own words, since the merge: why it didn't look, or didn't run a check there.
     let unrun = look(pr).into_iter().chain(pr.validation.iter().flat_map(|v| v.checks.iter()));
-    let after = |c: &&Check| c.status == prscore::NOT_RUN && !c.proof.trim().is_empty() && c.at_ms.zip(pr.merged_ms).is_some_and(|(at, merged)| at >= merged);
+    let after = |c: &&Check| c.status == prscore::NOT_RUN && (c.id == LOOK || !unsaid(c)) && !c.proof.trim().is_empty() && c.at_ms.zip(pr.merged_ms).is_some_and(|(at, merged)| at >= merged);
     if let Some(c) = unrun.filter(after).max_by_key(|c| (c.id == LOOK, c.at_ms)) {
         return of(ANSWERED, crate::agenda::clip(c.proof.trim(), 200));
     }
@@ -254,7 +259,7 @@ pub(crate) mod tests {
     pub const PLACE: Place = Place { on_dev: OnDev::Yes, ships: true, going: false, released: false, broken: false };
 
     fn check(id: &str, status: &str, at_ms: Option<u64>) -> Check {
-        Check { id: id.into(), what: format!("shows {id}"), status: status.into(), proof: if at_ms.is_some() { format!("output of {id}") } else { String::new() }, at_ms, ..Default::default() }
+        Check { id: id.into(), what: format!("shows {id}"), status: status.into(), by: if at_ms.is_some() { "t1".into() } else { String::new() }, proof: if at_ms.is_some() { format!("output of {id}") } else { String::new() }, at_ms, ..Default::default() }
     }
 
     /// Merged and reviewed; its one planned check ran before the merge, so nothing is known of dev.
@@ -410,10 +415,16 @@ pub(crate) mod tests {
         let p = with(&|p| p.validation.as_mut().unwrap().checks.extend([check("c2", prscore::PLANNED, None), check("c3", prscore::NOT_RUN, Some(MERGED - 5))]));
         let said = note(&[&p], "tower");
         assert!(due(&p, &PLACE, now) && said.contains("c2 shows c2") && !said.contains("c3"), "{said}");
-        // Looked at, and asked for that one before the merge: no reason to ask again.
-        let mut p = p;
-        report(&mut p, "passed", "3 rows", "t1", MERGED + 5).unwrap();
-        assert!(due(&p, &PLACE, now) && !due(&Pr { asked_validation: true, ..p }, &PLACE, now));
+        // The tower marks what its session never reported "not run" itself: that is no answer of the session's.
+        let marked = |at: u64| with(&|p| p.validation.as_mut().unwrap().checks.push(Check { by: String::new(), ..check("c4", prscore::NOT_RUN, Some(at)) }));
+        assert!(note(&[&marked(MERGED - 5)], "tower").contains("c4 shows c4"));
+        assert_eq!(asked(&marked(MERGED + 5), || false), None, "nor on the card");
+        // Seen on dev already, by a check of its plan: only the one without a result is asked for.
+        let p = with(&|p| p.validation.as_mut().unwrap().checks.extend([check("c2", prscore::PLANNED, None), Check { when: prscore::AFTER.into(), ..check("c3", prscore::PASSED, Some(MERGED + 5)) }]));
+        let said = note(&[&p], "tower");
+        assert!(due(&p, &PLACE, now) && said.contains("c2 shows c2") && !said.contains("#1 dev "), "{said}");
+        // One failed and one wasn't run: that is for a repair, no question of what was seen.
+        assert!(!due(&with(&|p| p.validation.as_mut().unwrap().checks.extend([check("c2", prscore::PLANNED, None), check("c3", prscore::FAILED, Some(MERGED - 5))])), &PLACE, now));
     }
 
     /// A note that has to be sent again asks for the same; another note doesn't.

@@ -801,7 +801,7 @@ fn validate(prs: &crate::prs::Prs, pr: &str, check: &str, status: &str, evidence
         .and_then(|v| v.checks.iter().find(|c| c.id.eq_ignore_ascii_case(check.trim())))
         .filter(|c| pr.open() && crate::prscore::is_dev(&pr.base) && c.status == crate::prscore::NOT_RUN && c.holds() && !c.overruled())
         .map(|c| crate::into_dev::not_run_hint(&pr.key(), c));
-    Ok(serde_json::json!({ "pr": pr.key(), "planned": pr.score.as_ref().and_then(|s| s.planned.clone()), "validation": pr.validation, "line": pr.validation.as_ref().map(|v| v.line()), "hint": hint }))
+    Ok(serde_json::json!({ "pr": pr.key(), "planned": pr.score.as_ref().and_then(|s| s.planned.clone()), "validation": pr.validation, "dev": crate::prod_ask::look(&pr), "line": pr.validation.as_ref().map(|v| v.line()), "hint": hint }))
 }
 
 /// The PRs of `space` that took no prediction when they were found, open

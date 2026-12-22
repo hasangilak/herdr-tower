@@ -1100,7 +1100,8 @@ and asks once more ("Merge anyway: the failure is unrelated"), and only
 then sends `override: true`. For a release into prod, `merge` and the answer
 of `…/confirm` also carry `details` (a list of lines, absent in `merge` when
 there are none): every change that goes out with it, by name. Its summary is
-in `warnings`, others' work first; show `details` only when asked. Afterwards the chip changes by itself (`pr`
+in `warnings`, others' work first (one line may say what the sessions answered
+about what is missing); show `details` only when asked. Afterwards the chip changes by itself (`pr`
 event, chat `update`); the Mac tells the session ("The user merged PR #N
 …", queued) and the brain. The brain never merges.
 

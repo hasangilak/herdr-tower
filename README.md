@@ -249,6 +249,7 @@ picks up a change). The main settings:
 | `[sessions] introduce`, `todo_tools` | Sessions in a space introduced to each other; a task list for the sessions it starts |
 | `[queue]`, `[agenda]` | Delivering to busy sessions, re-trying failed tasks |
 | `[prs] auto_merge` | The tower merges reviewed PRs into dev itself (off until you say so) |
+| `[prs] evidence_for_prod` | Once a change is on dev, its session is asked once what it saw of it there, for the card of the release to prod (on) |
 | `[drive] enabled`, `notes_per_day`, `usage_stop` | The tower drives each space to its goal (off until you say so); how often a day it asks a space's tower for the next step (24), and how full an account's limit may be before it holds (90 %) |
 | `[lan]` | The phone API (off until `tower phone enable`) |
 | `voice`, `mode`, `talk_key`, `wake_words`, `language` | How it speaks and hears |

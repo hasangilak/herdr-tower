@@ -392,7 +392,15 @@ pub(crate) mod tests {
         s.missions.get_mut("Shop").unwrap().drive.stopped = Some(Default::default());
         assert!(space_holds(&s, "Shop").unwrap().contains("stopped"));
         s.missions.get_mut("Shop").unwrap().drive.stopped = None;
-        s.missions.get_mut("Shop").unwrap().archived_ms = Some(1);
-        assert!(space_holds(&s, "Shop").unwrap().contains("closed"));
+        for over in 0..3 {
+            let mut s = s.clone();
+            let m = s.missions.get_mut("Shop").unwrap();
+            match over {
+                0 => m.archived_ms = Some(1),
+                1 => m.closing_ms = Some(1),
+                _ => m.state = crate::missions::State::Closed,
+            }
+            assert!(space_holds(&s, "Shop").unwrap().contains("closed"));
+        }
     }
 }

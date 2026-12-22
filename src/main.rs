@@ -575,12 +575,14 @@ enum Cmd {
     /// A check only dev can show, once the PR is merged and deployed there: `after-merge`, with why;
     /// it doesn't hold the merge, and the tower asks for it once dev has the PR. Any other that
     /// didn't pass leaves the merge to the user.
+    /// Once it is merged and on dev: `tower validate <pr> dev passed|failed|not-run --evidence "<what you saw there>"`
+    /// says what a look at it there showed; the card of the release to prod names a change nobody looked at.
     /// A PR is its key (owner/repo#12), its link, or #12 (yours). A PR that took the wrong one of its plan's
     /// predicted PRs says which it is: `tower validate <pr> --predicted p3:2`.
     Validate {
         /// The PR: owner/repo#12, its link, or #12.
         pr: String,
-        /// The check's id (c1, c2, …).
+        /// The check's id (c1, c2, …), or `dev`: the look on dev after the merge.
         check: Option<String>,
         /// passed, failed, not-run or after-merge.
         status: Option<String>,
@@ -2138,6 +2140,9 @@ fn validate_cmd(pr: &str, check: Option<&str>, status: Option<&str>, evidence: O
     println!("{}{of}: {}", v["pr"].as_str().unwrap_or(""), v["line"].as_str().unwrap_or("no planned checks"));
     for c in v["validation"]["checks"].as_array().into_iter().flatten() {
         println!("  {} {}: {}", c["id"].as_str().unwrap_or(""), c["status"].as_str().unwrap_or(""), c["what"].as_str().unwrap_or(""));
+    }
+    if let Some(s) = v["dev"]["status"].as_str() {
+        println!("  on dev after the merge: {s}: {}", v["dev"]["proof"].as_str().unwrap_or(""));
     }
     if let Some(h) = v["hint"].as_str() {
         println!("{h}");
