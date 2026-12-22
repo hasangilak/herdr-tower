@@ -224,13 +224,93 @@ pub(crate) fn helpers(transcript: &Path, age: std::time::Duration) -> Vec<PathBu
 
 /// A file's end (its first line there may be cut: no JSON, so left out).
 fn tail(path: &Path) -> Option<String> {
+    last_of(path, HELPER_TAIL)
+}
+
+fn last_of(path: &Path, bytes: u64) -> Option<String> {
     use std::io::{Read, Seek, SeekFrom};
     let mut f = std::fs::File::open(path).ok()?;
     let len = f.metadata().ok()?.len();
-    f.seek(SeekFrom::Start(len.saturating_sub(HELPER_TAIL))).ok()?;
+    f.seek(SeekFrom::Start(len.saturating_sub(bytes))).ok()?;
     let mut b = vec![];
     f.read_to_end(&mut b).ok()?;
     Some(String::from_utf8_lossy(&b).into_owned())
+}
+
+// ---- what became of a call ----
+
+/// Claude Code refused this call by itself: it may delete too much, and
+/// nobody approved it in time (`line`: the result's line in a transcript,
+/// `result`: the result in it). Not one the user said no to.
+fn by_itself(line: &Value, result: &Value) -> bool {
+    let text = match &result["content"] {
+        Value::String(s) => s.clone(),
+        c => c.as_array().into_iter().flatten().filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join(" "),
+    };
+    result["is_error"] == true && (line["toolResultRemedy"]["kind"] == "removal_refused" || text.trim_start().starts_with("Permission for this command was denied by a built-in Claude Code safety check"))
+}
+
+/// Whether Claude Code refused the call `command` by itself, of the session
+/// whose transcript is at `path` or one of its helper agents, at `since`
+/// (ms) or later. None: it has no result yet. `command` empty (its prompt
+/// couldn't be read whole): any call refused like that since then.
+pub fn refused(path: &Path, command: &str, since: u64) -> Option<bool> {
+    let own = last_of(path, 2 * HELPER_TAIL).unwrap_or_default();
+    refused_in(&own, command, since).or_else(|| helpers(path, HELPER_AGE).iter().take(HELPERS).filter_map(|p| tail(p)).find_map(|t| refused_in(&t, command, since)))
+}
+
+fn refused_in(jsonl: &str, command: &str, since: u64) -> Option<bool> {
+    let mut asked: HashMap<String, bool> = HashMap::new();
+    let mut said = None;
+    for line in jsonl.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        for c in v["message"]["content"].as_array().into_iter().flatten() {
+            match c["type"].as_str() {
+                Some("tool_use") => {
+                    asked.insert(c["id"].as_str().unwrap_or("").into(), c["name"] == "Bash" && c["input"]["command"].as_str() == Some(command));
+                }
+                Some("tool_result") if v["timestamp"].as_str().and_then(crate::releases::ms_of_iso).is_some_and(|at| at >= since) => {
+                    let itself = by_itself(&v, c);
+                    if asked.get(c["tool_use_id"].as_str().unwrap_or("")) == Some(&true) || (command.is_empty() && itself) {
+                        said = Some(itself);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    said
+}
+
+/// The call Claude Code refused by itself in the last step of the turn that
+/// just ended, in the session's own transcript: it ran nothing after it.
+pub fn stopped_on_refusal(path: &Path) -> Option<Call> {
+    stopped_in(&last_of(path, 2 * HELPER_TAIL)?)
+}
+
+fn stopped_in(jsonl: &str) -> Option<Call> {
+    let mut asked: HashMap<String, Call> = HashMap::new();
+    let mut last = None;
+    for line in jsonl.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        let content = &v["message"]["content"];
+        // The next prompt: another turn.
+        if v["type"] == "user" && v["isMeta"] != true && (content.is_string() || content.as_array().is_some_and(|a| a.iter().any(|b| b["type"] == "text"))) {
+            last = None;
+        }
+        for c in content.as_array().into_iter().flatten() {
+            match c["type"].as_str() {
+                Some("tool_use") => {
+                    last = None;
+                    let text = |k: &str| c["input"][k].as_str().unwrap_or("").to_string();
+                    asked.insert(c["id"].as_str().unwrap_or("").into(), Call { command: text("command"), what: text("description").split_whitespace().collect::<Vec<_>>().join(" "), dir: v["cwd"].as_str().unwrap_or("").into(), ..Default::default() });
+                }
+                Some("tool_result") if by_itself(&v, c) => last = c["tool_use_id"].as_str().and_then(|id| asked.get(id)).cloned(),
+                _ => {}
+            }
+        }
+    }
+    last
 }
 
 // ---- the command on screen ----
@@ -341,6 +421,60 @@ mod tests {
         assert_eq!(commands(&t), ["make"]);
         t.push(line("m3", "/w", r#"{"type":"tool_use","id":"d","name":"Read","input":{"file_path":"/x"}}"#));
         assert!(commands(&t).is_empty());
+    }
+
+    /// A result of the call `id` at second `at`: what Claude Code says when it
+    /// refused it by itself, else `says`.
+    fn became(id: &str, at: u64, says: Option<&str>) -> String {
+        let own = "Permission for this command was denied by a built-in Claude Code safety check, not by the user. The check stops removals that can delete far more than intended.";
+        serde_json::json!({ "type": "user", "timestamp": format!("2026-03-02T10:00:{at:02}.000Z"), "message": { "content": [{ "type": "tool_result", "tool_use_id": id, "is_error": says != Some("done"), "content": says.unwrap_or(own) }] } }).to_string()
+    }
+
+    #[test]
+    fn a_call_refused_by_claude_code_itself_is_told_from_one_the_user_refused() {
+        let at = crate::releases::ms_of_iso("2026-03-02T10:00:10.000Z").unwrap();
+        let no = "The user doesn't want to proceed with this tool use.";
+        let t = |id: &str, sec: u64, says: Option<&str>| [line("m1", "/w", &bash("a", "rm -rf out", "")), line("m1", "/w", &bash("b", "ls", "")), became(id, sec, says)].join("\n");
+        assert_eq!(refused_in(&t("a", 20, None), "rm -rf out", at), Some(true));
+        assert_eq!(refused_in(&t("a", 20, Some(no)), "rm -rf out", at), Some(false));
+        assert_eq!(refused_in(&t("a", 20, Some("done")), "rm -rf out", at), Some(false));
+        // One that only prints such words was run.
+        assert_eq!(refused_in(&t("a", 20, None).replace("\"is_error\":true", "\"is_error\":false"), "rm -rf out", at), Some(false));
+        // Another call's result, or one from before: nothing is known of this one yet.
+        assert_eq!(refused_in(&t("b", 20, None), "rm -rf out", at), None);
+        assert_eq!(refused_in(&t("a", 5, None), "rm -rf out", at), None);
+        // Its command isn't known: any refusal since then, and only that.
+        assert_eq!((refused_in(&t("b", 20, None), "", at), refused_in(&t("b", 20, Some(no)), "", at)), (Some(true), None));
+        // By the mark it carries, whatever its words.
+        let marked = became("a", 20, Some("Refused.")).replacen('{', r#"{"toolResultRemedy":{"kind":"removal_refused"},"#, 1);
+        assert_eq!(refused_in(&[line("m1", "/w", &bash("a", "rm -rf out", "")), marked].join("\n"), "rm -rf out", at), Some(true));
+    }
+
+    #[test]
+    fn a_refusal_is_found_in_the_sessions_transcript_or_its_helpers() {
+        let dir = std::env::temp_dir().join(format!("tower-refusals-{}", std::process::id()));
+        let (own, helper) = (dir.join("s1.jsonl"), dir.join("s1/subagents/agent-1.jsonl"));
+        std::fs::create_dir_all(helper.parent().unwrap()).unwrap();
+        let at = crate::releases::ms_of_iso("2026-03-02T10:00:10.000Z").unwrap();
+        let refusal = |command: &str| [line("m1", "/w", &bash("a", command, "")), became("a", 20, None)].join("\n");
+        std::fs::write(&own, refusal("rm -rf out")).unwrap();
+        std::fs::write(&helper, refusal("rm -rf old")).unwrap();
+        assert_eq!((refused(&own, "rm -rf out", at), refused(&own, "rm -rf old", at), refused(&own, "rm -rf new", at)), (Some(true), Some(true), None));
+        assert_eq!(stopped_on_refusal(&own).unwrap().command, "rm -rf out");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_turn_stops_on_a_refusal_only_when_nothing_ran_after_it() {
+        let first = line("m1", "/w", &bash("a", "rm -rf out", "Clear  the output"));
+        let says = line("m2", "/w", r#"{"type":"text","text":"The rest is done."}"#);
+        let stopped = |more: &[String]| stopped_in(&[&[first.clone(), became("a", 5, None)], more].concat().join("\n"));
+        let call = stopped(&[says.clone()]).unwrap();
+        assert_eq!((call.command.as_str(), call.what.as_str(), call.dir.as_str()), ("rm -rf out", "Clear the output", "/w"));
+        // It went on with another call; or that was an earlier turn.
+        assert!(stopped(&[line("m2", "/w", &bash("b", "ls", "")), became("b", 8, Some("done")), says.clone()]).is_none());
+        assert!(stopped(&[says.clone(), r#"{"type":"user","message":{"content":"Go on"}}"#.into(), says.clone()]).is_none());
+        assert!(stopped_in(&[first.clone(), became("a", 5, Some("done")), says].join("\n")).is_none());
     }
 
     #[test]

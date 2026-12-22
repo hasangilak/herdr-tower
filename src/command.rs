@@ -136,6 +136,153 @@ pub fn creates(command: &str, place: &Place) -> Vec<String> {
     out
 }
 
+/// `command` without its removals of what is its session's own (below its
+/// scratchpad, a temporary folder the command makes, what an earlier call of
+/// it made there), and where those go. None: one goes elsewhere, or can't be
+/// followed for sure. Looser than `Walk::own_temp`, which looks at what is
+/// there now: only for whether the user has to see a prompt that ends in a
+/// refusal when nobody answers it (`crate::questions::passes`), never for a yes.
+pub fn without_own_removals(command: &str, place: &Place) -> Option<(String, Vec<String>)> {
+    if command.chars().count() > COMMAND_CHARS {
+        return None;
+    }
+    let script = shell::parse(command)?;
+    let home = place.home.trim_end_matches('/').to_string();
+    let w = Walk { home, repo: None, start: place.dir.clone(), functions: script.functions.clone(), made: HashMap::new(), code: vec![], depth: 0, own: place.own.clone(), removes: vec![], makes_git: false, brings: false };
+    let names = Names::of(&script, &w);
+    let mut at = Here { dirs: vec![place.dir.trim_end_matches('/').to_string()], vars: HashMap::new(), contained: false, cd_may_fail: false, moved: false };
+    let (mut rest, mut gone, mut outer) = (vec![], vec![], vec![]);
+    for step in &script.steps {
+        match step {
+            Step::Enter => outer.push(at.clone()),
+            Step::Leave => {
+                if let Some(was) = outer.pop() {
+                    at = was;
+                }
+            }
+            Step::For(name, words) => {
+                rest.push(words.iter().map(|x| written(x)).collect::<Vec<_>>().join(" "));
+                let values: Vec<Value> = words.iter().flat_map(|x| w.values(x, &at)).collect();
+                let known = !values.is_empty() && values.len() <= 64 && values.iter().all(|v| v.known && !v.text.contains(['*', '?', '[', '{']));
+                set(&mut at, name, known.then(|| values.into_iter().map(|v| v.text).collect()), true);
+            }
+            Step::Run(s) => match w.removal(s, &mut at, &names) {
+                Some(own) => {
+                    gone.extend(own?);
+                    rest.extend(s.writes.iter().map(|f| format!("> {}", written(f))));
+                }
+                None => rest.push(said(s)),
+            },
+        }
+    }
+    gone.sort();
+    gone.dedup();
+    // (What it runs by `eval` or `source` may have given any name another value.)
+    (gone.is_empty() || !names.lost).then(|| (rest.join("\n"), gone))
+}
+
+/// A simple command as text again, with what it is fed.
+fn said(s: &Simple) -> String {
+    let mut out: Vec<String> = s.words.iter().map(|w| written(w)).collect();
+    out.extend(s.reads.iter().map(|f| format!("< {}", written(f))));
+    out.extend(s.writes.iter().map(|f| format!("> {}", written(f))));
+    let line = out.join(" ");
+    match &s.body {
+        Some(b) => format!("{line} <<'TOWER_END'\n{}\nTOWER_END", written(b)),
+        None => line,
+    }
+}
+
+/// What a script's names are given, all over it: a removal in a loop or a
+/// function may run after a line that stands below it.
+#[derive(Default)]
+struct Names {
+    /// Every value each may ever have (None: not known).
+    ever: HashMap<String, Option<Vec<String>>>,
+    /// Each is given these words.
+    given: Vec<(String, Vec<String>)>,
+    /// It changes its folder somewhere; in a loop, a condition or a function.
+    moves: bool,
+    moves_maybe: bool,
+    /// It runs text or a file in this very shell.
+    lost: bool,
+}
+
+impl Names {
+    fn of(script: &shell::Script, w: &Walk) -> Names {
+        let mut n = Names::default();
+        for step in &script.steps {
+            let s = match step {
+                Step::For(name, words) => {
+                    n.given.push((name.clone(), words.clone()));
+                    continue;
+                }
+                Step::Run(s) => s,
+                _ => continue,
+            };
+            let k = s.words.iter().take_while(|w| assignment(w).is_some()).count();
+            let (given, words) = s.words.split_at(k);
+            let args = words.get(1..).unwrap_or(&[]);
+            let assigned = |of: &[String]| of.iter().filter_map(|w| assignment(w)).map(|(name, v)| (name.to_string(), vec![v.to_string()])).collect::<Vec<_>>();
+            match words.first().map_or("", |w| w.as_str()) {
+                "" => n.given.extend(assigned(given)),
+                "export" | "local" | "declare" | "typeset" | "readonly" => n.given.extend(assigned(args)),
+                // (Its value comes from outside.)
+                "read" | "unset" | "getopts" | "mapfile" | "readarray" => n.ever.extend(args.iter().map(|a| (a.clone(), None))),
+                "eval" | "source" | "." => n.lost = true,
+                "cd" | "pushd" | "popd" => {
+                    n.moves = true;
+                    n.moves_maybe |= s.maybe || !script.functions.is_empty();
+                }
+                _ => {}
+            }
+        }
+        // Until nothing new comes of it: a name may be given another's value before that one has its last.
+        for round in 0.. {
+            let before = n.ever.clone();
+            for (name, words) in &n.given {
+                // (`NAME+=…`, or one that has no value yet: another round.)
+                let name = name.trim_end_matches('+').to_string();
+                let adds = n.given.iter().any(|(g, _)| *g == format!("{name}+"));
+                if words.iter().any(|x| expansions(x).any(|e| !n.ever.contains_key(&e) && n.given.iter().any(|(g, _)| *g == e))) {
+                    continue;
+                }
+                let at = Here { dirs: vec![w.start.clone()], vars: n.ever.clone(), contained: false, cd_may_fail: false, moved: false };
+                let values: Vec<Value> = words.iter().flat_map(|x| w.values(x, &at)).collect();
+                let known = !adds && round < 8 && !values.is_empty() && values.iter().all(|v| v.known) && !words.iter().any(|x| x.contains("TMPDIR") || (n.moves && expansions(x).any(|e| in_folder(&e))));
+                let is = match n.ever.get(&name) {
+                    Some(None) => None,
+                    was if known => {
+                        let mut all: Vec<String> = was.cloned().flatten().unwrap_or_default().into_iter().chain(values.into_iter().map(|v| v.text)).collect();
+                        all.sort();
+                        all.dedup();
+                        Some(all).filter(|a| a.len() <= 64)
+                    }
+                    _ => None,
+                };
+                n.ever.insert(name, is);
+            }
+            if n.ever == before {
+                return n;
+            }
+        }
+        n
+    }
+}
+
+/// The names `word` is filled in with (`S` of `$S` and of `${S:?}`; a command's own words for `$( … )`).
+fn expansions(word: &str) -> impl Iterator<Item = String> + '_ {
+    word.split(OPEN).skip(1).map(|inner| {
+        let raw = &inner[..close_of(inner)];
+        if raw.starts_with('(') { raw.to_string() } else { raw.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect() }
+    })
+}
+
+/// It means the folder the command is in.
+fn in_folder(name: &str) -> bool {
+    matches!(name, "PWD" | "OLDPWD" | "(pwd)")
+}
+
 /// The harm a command may do, each as the reader is asked about it.
 const EFFECTS: &[(&str, &str)] = &[
     (
@@ -1126,6 +1273,92 @@ impl Walk {
         }
     }
 
+    /// A simple command that removes files: where, when all of it is the
+    /// session's own (`without_own_removals`; Some(None): it isn't, or that
+    /// isn't sure). None: it removes nothing, and what it does to the folder
+    /// and the names is kept.
+    #[allow(clippy::option_option)]
+    fn removal(&self, s: &Simple, at: &mut Here, names: &Names) -> Option<Option<Vec<String>>> {
+        at.cd_may_fail |= at.moved && !s.chained;
+        let n = s.words.iter().take_while(|w| assignment(w).is_some()).count();
+        let (given, words) = s.words.split_at(n);
+        let Some(first) = words.first() else {
+            given.iter().filter_map(|w| assignment(w)).for_each(|(name, value)| self.keep(name, value, s.maybe, at));
+            return None;
+        };
+        let prog = self.value(first, at).unwrap_or_default();
+        let args = &words[1..];
+        match prog.rsplit('/').next().unwrap_or("") {
+            "cd" | "pushd" => {
+                let to = match args.iter().find(|a| !a.starts_with('-') || *a == "-") {
+                    None => vec![self.home.clone()],
+                    Some(w) => self.value(w, at).filter(|v| v != "-").map(|v| self.places(&v, at)).unwrap_or_default(),
+                };
+                self.moves(to, s.maybe || s.chained, at);
+                at.moved = true;
+                None
+            }
+            "popd" => {
+                at.dirs.clear();
+                None
+            }
+            "export" | "local" | "declare" | "typeset" | "readonly" => {
+                args.iter().filter_map(|w| assignment(w)).for_each(|(name, value)| self.keep(name, value, s.maybe, at));
+                None
+            }
+            "read" | "unset" | "getopts" | "mapfile" | "readarray" => {
+                args.iter().for_each(|w| set(at, w, None, true));
+                None
+            }
+            prog @ ("rm" | "rmdir" | "unlink") => Some(self.own_removal(prog, args, s.maybe, at, names)),
+            _ => None,
+        }
+    }
+
+    fn own_removal(&self, prog: &str, args: &[String], maybe: bool, at: &Here, names: &Names) -> Option<Vec<String>> {
+        let mut out = vec![];
+        let mut options = true;
+        for a in args {
+            if options && a == "--" {
+                options = false;
+                continue;
+            }
+            if options && a.starts_with('-') && a.len() > 1 {
+                // (`rmdir -p` removes the folders above it too.)
+                if prog != "rm" && !matches!(a.as_str(), "-v" | "--verbose") {
+                    return None;
+                }
+                continue;
+            }
+            // (`$TMPDIR` is read as /tmp, which it isn't.)
+            if a.contains("TMPDIR") || expansions(a).any(|e| (names.moves && in_folder(&e)) || names.ever.get(&e) == Some(&None)) {
+                return None;
+            }
+            // In a loop or a function: whatever its names are given anywhere.
+            let any_time = Here { vars: names.ever.clone(), ..at.clone() };
+            for v in self.values(a, if maybe { &any_time } else { at }) {
+                let relative = !v.text.starts_with('/') && !v.text.starts_with('~');
+                if !v.known || (relative && (at.cd_may_fail || (maybe && names.moves_maybe))) {
+                    return None;
+                }
+                let places = self.places(&v.text, at);
+                if places.is_empty() {
+                    return None;
+                }
+                for abs in places {
+                    let lex = on_disk(&abs);
+                    // Where it is written, and where that really is (a link's own folder).
+                    let own = !lex.split('/').any(|p| p == ".." || p == ".") && self.owns(&lex).is_some() && real_place(&lex).is_some_and(|r| self.owns(&r).is_some());
+                    if !own {
+                        return None;
+                    }
+                    out.push(lex.replace(&on_disk(FRESH), "a new temporary folder (mktemp)"));
+                }
+            }
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
     /// No argument names production, as far as each is known.
     fn names_no_production(&self, all: &[Vec<Value>]) -> Judged {
         if all.iter().flatten().any(|v| production(&v.text)) { doubt("it names production") } else { Ok(()) }
@@ -1905,6 +2138,93 @@ fn shown(word: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Which removals of a command stay in what is its session's own, and what is left of it.
+    #[test]
+    fn a_command_without_its_own_removals() {
+        let own = Own { scratch: Some("/tmp/claude-1/s/7/scratchpad".into()), made: vec![("/tmp/boat-made".into(), 5, 9)], since_ms: 0 };
+        let place = Place { dir: "/Users/me/work/shed".into(), home: "/Users/me".into(), own };
+        let look = |c: &str| without_own_removals(&c.replace("PAD", "/tmp/claude-1/s/7/scratchpad"), &place);
+        let at = |names: &[&str]| names.iter().map(|n| format!("/private/tmp/claude-1/s/7/scratchpad/{n}")).collect::<Vec<_>>();
+        // Followed: written out, through its names, loops and conditions, in a function, after a cd that surely worked.
+        for (command, where_) in [
+            ("rm -rf PAD/out && ls", vec!["out"]),
+            ("S=PAD; D=$S/run-1; rm -rf \"$D\"; mkdir $D", vec!["run-1"]),
+            ("S=PAD\nfor b in red green; do\n  D=$S/$b\n  rm -rf $D\ndone", vec!["green", "red"]),
+            ("S=PAD; [ -d $S/a ] && rm -r -- $S/a/*.png; rmdir -v $S/b", vec!["a/*.png", "b"]),
+            ("S=PAD; tidy(){ rm -f $S/log; }; tidy; echo ok", vec!["log"]),
+            ("cd PAD && rm -f old.txt", vec!["old.txt"]),
+            ("export S=PAD; ( unlink $S/a )", vec!["a"]),
+            // The same name in another loop, or given another folder of its own: all of them.
+            ("S=PAD; for a in x y; do rm -rf $S/$a; done; for a in z; do ls $S/$a; done", vec!["x", "y", "z"]),
+            ("D=PAD/a; while sleep 1; do rm -rf $D; D=PAD/b; done", vec!["a", "b"]),
+            ("tidy(){ rm -f $P/log; }; P=$S/w; S=PAD; P=$S/w; tidy", vec!["w/log"]),
+        ] {
+            let (rest, own) = look(command).unwrap_or_else(|| panic!("{command}"));
+            assert_eq!(own, at(&where_), "{command}");
+            assert!(!rest.split(|c: char| !c.is_alphanumeric()).any(|w| matches!(w, "rm" | "rmdir" | "unlink")), "{command}: {rest}");
+        }
+        assert_eq!(look("D=$(mktemp -d); rm -rf $D").unwrap().1, ["a new temporary folder (mktemp)"]);
+        assert_eq!(look("rm -rf /tmp/boat-made/x").unwrap().1, ["/private/tmp/boat-made/x"], "made by an earlier call of it");
+        // Not its own, or not for sure.
+        for command in [
+            "rm -rf build",
+            "rm -rf PAD",
+            "rm -rf PAD/a /tmp/somebody",
+            "rm -rf PAD/../../8/scratchpad",
+            "rm -rf $TMPDIR/x",
+            "rm -rf $S/x",
+            "S=$(cat where.txt); rm -rf $S/x",
+            "rm -rf PAD/{a,/etc/b}",
+            "rmdir -p PAD/a/b",
+            "cd PAD; rm -f old.txt",
+            "rm",
+            "rm -f PAD/a; echo $(rm b)",
+            "rm -f PAD/a; for f in $(rm b); do ls; done",
+            "read S; rm -rf $S/x",
+            "D=PAD/a; for i in 1 2; do rm -rf $D; read D; done",
+            // What it is given further down holds the next time round, or when the function is called.
+            "S=PAD; D=$S/a; while sleep 1; do rm -rf $D; D=/Users/me/work; done",
+            "D=PAD/a; tidy(){ rm -rf $D; }; D=/Users/me/work; tidy",
+            "B=PAD; while sleep 1; do A=$B; rm -rf $A/x; B=/Users/me; done",
+            "D=PAD/a; while sleep 1; do rm -rf $D; D=$D/..; done",
+            "D=PAD/a; while sleep 1; do rm -rf $D; D+=/../../../x; done",
+            "D=PAD/a; while sleep 1; do rm -rf $D; D+=PAD/b; done",
+            "cd PAD && for i in 1 2; do rm -rf x && cd ..; done",
+            "while read D; do rm -rf PAD/$D; done",
+            "D=PAD/a; while sleep 1; do rm -rf $D; D=$(pick); done",
+            "D=PAD/a; while sleep 1; do rm -rf $D; cd ..; D=$PWD/b; done",
+            "cd PAD && for i in 1 2; do cd .. && rm -rf x; done",
+            "D=$(pwd)/x; cd /Users/me; rm -rf $D",
+            "cd PAD; D=$PWD/x; rm -rf $D",
+            "D=$TMPDIR/x; rm -rf $D",
+            "S=PAD; eval \"$1\"; rm -rf $S/x",
+            "S=PAD; . ./env.sh; rm -rf $S/x",
+            "S=PAD; rm -rf $S/x; echo 'never closed",
+        ] {
+            assert_eq!(look(command), None, "{command}");
+        }
+        // Begun in its scratchpad: a plain name is there, unless it goes elsewhere before the next round.
+        let there = |command: &str| without_own_removals(command, &Place { dir: "/tmp/claude-1/s/7/scratchpad".into(), ..place.clone() }).map(|(_, own)| own);
+        assert_eq!(there("for i in 1 2; do rm -rf x; done"), Some(at(&["x"])));
+        assert_eq!(there("for i in 1 2; do rm -rf x && cd /Users/me; done"), None);
+        // One it doesn't see as a removal stays in the rest, as it is.
+        for (command, word) in [("rm -f PAD/a; ls | xargs rm", "xargs rm"), ("rm -f PAD/a > PAD/log", "> "), ("rm -f PAD/a; sh <<'E'\nrm b\nE", "rm b")] {
+            assert!(look(command).unwrap().0.contains(word), "{command}");
+        }
+        assert_eq!(look("ls; echo ok").unwrap(), ("ls\necho ok".to_string(), vec![]));
+        // A link in its scratchpad to somewhere else: what is behind it isn't its own.
+        let base = std::env::temp_dir().join(format!("tower-own-look-{}", std::process::id()));
+        let (pad, other) = (base.join("scratchpad"), base.join("other"));
+        std::fs::create_dir_all(&pad).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::os::unix::fs::symlink(&other, pad.join("link")).unwrap();
+        let place = Place { own: Own { scratch: Some(std::fs::canonicalize(&pad).unwrap().to_string_lossy().into_owned()), ..Default::default() }, ..place.clone() };
+        let pad = std::fs::canonicalize(&pad).unwrap();
+        assert!(without_own_removals(&format!("rm -rf {}/link", pad.display()), &place).is_some(), "the link itself");
+        assert!(without_own_removals(&format!("rm -rf {}/link/x", pad.display()), &place).is_none());
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     /// A project with a worktree beside it, a folder of another's, and a home: a place to judge in.
     struct Mac {

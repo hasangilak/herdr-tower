@@ -2789,6 +2789,41 @@ pub(crate) fn countdown_line(line: &str) -> bool {
     notice_text(line).contains("will automatically block this request")
 }
 
+/// When Claude Code takes this prompt back by itself, as nobody answered it
+/// (ms): it refuses the command then, and the session goes on. None: its
+/// screen shows no countdown.
+pub fn withdraws_ms(set: &QuestionSet) -> Option<u64> {
+    if set.kind != "claude-permission" {
+        return None;
+    }
+    let line = set.detail.lines().find(|l| countdown_line(l))?;
+    let left = line.split_whitespace().find_map(|w| {
+        let (m, s) = w.trim_end_matches([',', '.']).split_once(':')?;
+        Some((m.parse::<u64>().ok()? * 60 + s.parse::<u64>().ok()?) * 1_000)
+    });
+    Some(set.at_ms + left.unwrap_or(120_000))
+}
+
+/// A prompt that needn't come to the user while its countdown runs: nobody
+/// says yes to it, Claude Code refuses it by itself, and nothing is lost by
+/// that but the command. Only when the whole command is known and the
+/// warning of a removal is all that speaks against it, or it says itself
+/// that it removes files and all of those are its session's own temporary
+/// ones (then: which). Anything else that is the user's (what it deletes
+/// elsewhere, production, money, a secret, a shared branch, a permission
+/// rule of theirs, a sandbox) keeps its card.
+pub fn passes(set: &QuestionSet) -> Option<Vec<String>> {
+    if withdraws_ms(set).is_none() || !rm_warning(set) || set.command.is_empty() || !set.held.is_empty() {
+        return None;
+    }
+    if must_escalate(set)? == RM_WARNED {
+        return Some(vec![]);
+    }
+    let home = crate::config::home().to_string_lossy().into_owned();
+    let (rest, own) = crate::command::without_own_removals(&set.command, &crate::command::Place { dir: set.dir.clone(), home, own: set.own.clone() })?;
+    (!own.is_empty() && reason_of(&without_data(&rest), Some(&rest)).is_none()).then_some(own)
+}
+
 /// A dialog's detail without its countdown's time, which ticks every
 /// second: what its id and the screen it is typed into are matched by.
 pub fn steady(detail: &str) -> String {
@@ -4671,6 +4706,74 @@ mod tests {
         let screen = format!("{line}\n Which layout for the boat list?\n\n ❯ 1. Boats on the left side │ jetties on the right\n   2. Jetties on the left side │ boats on the right\n\n Esc to cancel\n");
         let s = parse_screen(&screen).unwrap();
         assert_eq!(s.options.iter().map(|o| o.label.as_str()).collect::<Vec<_>>(), ["Boats on the left side │ jetties on the right", "Jetties on the left side │ boats on the right"]);
+    }
+
+    /// The prompt for `command`, with `notes` of Claude Code's under it; its
+    /// session's scratchpad is /tmp/claude-1/s/7/scratchpad.
+    fn removal_prompt(command: &str, notes: &[&str]) -> QuestionSet {
+        let shown = command.lines().map(|l| format!("│ {l}")).collect::<Vec<_>>().join("\n");
+        let detail = format!("Bash command\nTidy the shed\n{shown}\n{}", notes.join("\n"));
+        let opt = |n: usize, label: &str| ScreenOpt { n, label: label.into(), cursor: n == 1, ..Default::default() };
+        let screen = Screen { kind: "permission".into(), question: "Do you want to proceed?".into(), detail, options: vec![opt(1, "Yes"), opt(2, "No")], ..Default::default() };
+        let mut set = build("t5", "shed", false, &screen, None, "", "");
+        set_command(&mut set, crate::calls::Call { command: command.into(), what: "Tidy the shed".into(), dir: "/Users/me/work/shed".into(), ..Default::default() });
+        set.own = crate::command::Own { scratch: Some("/tmp/claude-1/s/7/scratchpad".into()), ..Default::default() };
+        set.at_ms = 1_000_000;
+        set
+    }
+
+    const WARNS: &str = "│ Dangerous rm operation not ruled out";
+    const TICKS: &str = "⚠ Claude Code will automatically block this request in 1:56, to avoid holding up an unattended session";
+
+    #[test]
+    fn a_prompt_that_only_a_warning_of_a_removal_speaks_against_may_pass() {
+        let plain = "node scripts/count.js > /tmp/claude-1/s/7/scratchpad/n.txt";
+        let set = removal_prompt(plain, &[WARNS, TICKS]);
+        assert_eq!((must_escalate(&set), withdraws_ms(&set)), (Some(RM_WARNED), Some(1_116_000)));
+        assert_eq!(passes(&set), Some(vec![]));
+        // Without its countdown it would stand there for good; without the warning it is no removal's.
+        assert_eq!(passes(&removal_prompt(plain, &[WARNS])), None);
+        assert_eq!(passes(&removal_prompt(plain, &[TICKS])), None);
+        // Something else is the user's as well.
+        for theirs in ["git push --force origin main", "vercel deploy --prod", "cat .env", "find . -name '*.log' -delete", "psql -c 'drop table boats'"] {
+            assert_eq!(passes(&removal_prompt(theirs, &[WARNS, TICKS])), None, "{theirs}");
+        }
+        // The user's own rule asks, or it wants out of its sandbox, or the command isn't known whole.
+        assert_eq!(passes(&removal_prompt(plain, &[WARNS, "Permission rule Bash(node:*) requires approval for this command", TICKS])), None);
+        let with = |f: &dyn Fn(&mut QuestionSet)| {
+            let mut s = set.clone();
+            f(&mut s);
+            passes(&s)
+        };
+        assert_eq!(with(&|_| ()), Some(vec![]));
+        assert_eq!(with(&|s| s.held = "it asks to run outside its sandbox".into()), None);
+        assert_eq!(with(&|s| s.held = OTHER_COMMAND.into()), None);
+        assert_eq!(with(&|s| s.command.clear()), None);
+        assert_eq!(with(&|s| (s.cut, s.command) = (true, String::new())), None);
+        assert_eq!(with(&|s| s.kind = "codex-menu".into()), None);
+        // A time it can't read: two minutes, Claude Code's own.
+        assert_eq!(withdraws_ms(&removal_prompt(plain, &["⚠ Claude Code will automatically block this request soon"])), Some(1_120_000));
+    }
+
+    #[test]
+    fn a_removal_of_its_own_temporary_files_may_pass_and_no_other() {
+        let pad = "/private/tmp/claude-1/s/7/scratchpad";
+        let gone = |command: &str| passes(&removal_prompt(command, &[WARNS, TICKS]));
+        assert_eq!(gone("S=/tmp/claude-1/s/7/scratchpad; for b in red green; do rm -rf $S/$b; mkdir -p $S/$b; done; ls $S"), Some(vec![format!("{pad}/green"), format!("{pad}/red")]));
+        for theirs in [
+            "S=/tmp/claude-1/s/7/scratchpad; rm -rf $S/old build",
+            "S=/tmp/claude-1/s/7/scratchpad; rm -rf $S/old && git push --force origin main",
+            "S=/tmp/claude-1/s/7/scratchpad; rm -rf $S/old; vercel deploy --prod",
+            "S=/tmp/claude-1/s/7/scratchpad; rm -rf $S/old; ls | xargs rm",
+            "rm -rf $S/old",
+            "rm -rf /Users/me/work/shed/build",
+        ] {
+            assert_eq!(gone(theirs), None, "{theirs}");
+        }
+        // Only for the warning of a removal: what else Claude Code asks about is the user's.
+        assert_eq!(passes(&removal_prompt("rm -rf /tmp/claude-1/s/7/scratchpad/old", &[TICKS])), None);
+        // It is still the user's by the rule: nobody says yes to it for them.
+        assert!(must_escalate(&removal_prompt("rm -rf /tmp/claude-1/s/7/scratchpad/old", &[WARNS, TICKS])).is_some());
     }
 
     /// What was chosen in the terminal is read up to the same edge.

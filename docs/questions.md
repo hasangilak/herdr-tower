@@ -104,6 +104,33 @@ card is still up.
 A turn the user stopped with Esc asks nothing: Claude Code's own line under
 it ("Interrupted · What should Claude do instead?") makes no card.
 
+**A prompt that takes itself back.** When Claude Code can't rule out a
+dangerous removal it asks, and with nobody to answer it counts down ("will
+automatically block this request in 1:56"), refuses the command and goes on.
+Such a prompt becomes no card and is told to nobody while it counts down: its
+`decision` stays null, whatever is recommended (`src/daemon/asks/withdrawn.rs`,
+`questions::passes`). Only when the countdown is on its screen, the whole
+command is known, and the possible removal is all that speaks against a yes:
+Claude Code's own warning, or removals that stay inside the session's own
+temporary files (its scratchpad, a `mktemp -d` of the same command, what an
+earlier call of it made). A command that by its own words deletes anything
+else, deploys, pushes to a shared branch, or touches money or secrets is the
+user's at once, as ever; with the policy `ask-everything` every prompt is.
+Nobody says yes to it for the user. What becomes of it:
+
+- Refused by itself (the session's transcript says so): one line in the
+  record, "… -> Claude Code refused it by itself, as nobody answered in time",
+  and a note to its space's tower, which can tell the session a way that
+  deletes nothing. Kept in `questions.json` (`withdrawn`).
+- The same removal again, or any other of that session within ten minutes:
+  the user's at once, and the card says what was refused.
+- The session's turn ends on the refusal: a card that says what was refused.
+  What it asks or waits for then has its own card, which says it too. When
+  only its own temporary files would have been deleted, they may stay: no
+  card, but its space's tower gets a `[watch]` note, tells it to go on, and
+  says so when it can't.
+- Still on the screen 20 seconds after its time: the user's.
+
 ## The question set
 
 ```json
@@ -530,8 +557,9 @@ borderline ones too, never the hard list); `ask-everything` (nothing is
 answered for the user).
 
 If the brain gives no decision within 40 seconds (it's away or busy), a
-dialog escalates by itself. A dialog the tower can't read gets the plain
-notice, as before.
+dialog escalates by itself (one that takes itself back: 20 seconds after its
+time, see above). A dialog the tower can't read gets the plain notice, as
+before.
 
 ## Answering
 
