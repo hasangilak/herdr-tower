@@ -467,6 +467,11 @@ impl Panel {
             let button = self.still.one_of([format!("send-{card}"), format!("send-{id}"), format!("next-{id}")]).unwrap_or_else(|| format!("send-{card}").into());
             return self.not_sent(&button, No::Changed, cx);
         }
+        // It can't be taken back, and there is more to read: that first. The words stay.
+        if let Some((card, no)) = self.unread_at(id) {
+            let button = self.still.one_of([format!("send-{card}"), format!("send-{id}"), format!("next-{id}")]).unwrap_or_else(|| format!("send-{card}").into());
+            return self.not_sent(&button, no, cx);
+        }
         if let Some(set) = self.open_sets(cx).into_iter().find(|s| s.id == id) {
             let sending = self.asks.cards.get(id).is_some_and(|c| c.sending);
             if !sending && !matches!(set.status.as_str(), "answering" | "queued") {

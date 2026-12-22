@@ -137,13 +137,19 @@ impl Win<'_> {
         self.cx.update(|window, cx| drop(window.draw(cx)));
     }
 
-    /// Number key 1, with nothing in the message field: with words in it a
-    /// number is typed, not an answer.
+    /// Number key 1.
     pub(super) fn key_1(&mut self) {
+        self.key("1");
+    }
+
+    /// A key, with nothing in the message field: another test's window may
+    /// have left its draft there (one run, one data folder), and with words in
+    /// it a number is typed, not an answer.
+    pub(super) fn key(&mut self, key: &str) {
         let text = self.panel.read_with(self.cx, |p, _| p.text.clone());
         self.cx.update(|window, cx| text.update(cx, |t, cx| t.set_value("", window, cx)));
         self.draw();
-        self.cx.simulate_keystrokes("1");
+        self.cx.simulate_keystrokes(key);
         self.draw();
     }
 

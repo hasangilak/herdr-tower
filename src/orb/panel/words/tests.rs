@@ -1,0 +1,253 @@
+//! The text of an open card on a drawn panel: whole, over answers that stay,
+//! and read to its end before an answer that can't be taken back.
+
+use gpui::{ScrollDelta, TestAppContext, size};
+use serde_json::{Value, json};
+
+use super::super::clicks::{EVERY, READ, Win, merge, pr, question, wait};
+use super::super::held::News;
+use super::super::{H, W};
+use super::*;
+use crate::orb::look::Choice;
+
+const NEW: [(Choice, bool); 2] = [(Choice::Night, false), (Choice::Night, true)];
+
+/// `question(id)` with a question of `n` sentences.
+fn long(id: &str, n: usize, why: &str) -> Value {
+    let mut d = question(id);
+    d["title"] = json!(format!("Remove the old orders of the shop? {}", "They are in the archive, and nobody asked for them since the sale. ".repeat(n)));
+    (d["summary"], d["why"]) = (json!("The page of old orders goes with them."), json!(why));
+    d
+}
+
+const GONE: &str = "it deletes data for good";
+
+/// A window with `cards`, the first of them only just come up; the full one a
+/// small one. (A test's window is larger until it has its size: a long text is
+/// all there for a moment.)
+fn open<'a>(cx: &'a mut TestAppContext, name: &str, look: Choice, full: bool, cards: Vec<Value>, prs: Vec<Value>) -> Win<'a> {
+    let mut w = Win::open(cx, name, look, full, vec![question("d0")], vec![]);
+    if full {
+        w.cx.simulate_resize(size(px(960.0), px(620.0)));
+        w.draw();
+    }
+    w.now_has(cards, prs);
+    w.draw();
+    w
+}
+
+fn told(w: &mut Win) -> Option<No> {
+    w.panel.read_with(w.cx, |p, _| p.still.told())
+}
+
+/// How far the text is scrolled, and how far it goes.
+fn at(w: &mut Win) -> (f32, f32) {
+    w.panel.read_with(w.cx, |p, _| (-f32::from(p.words.scroll.offset().y), f32::from(p.words.scroll.max_offset().y)))
+}
+
+fn read(w: &mut Win) -> bool {
+    w.panel.read_with(w.cx, |p, _| p.words.seen.borrow().all.is_some())
+}
+
+fn wheel(w: &mut Win, by: f32) {
+    let position = w.at("words").expect("the text").center();
+    w.cx.simulate_event(ScrollEvent { position, delta: ScrollDelta::Pixels(point(px(0.0), px(by))), ..Default::default() });
+    w.draw();
+}
+
+/// The answers of a long question are in view with it, and stay where they are while it is read.
+#[gpui::test]
+fn a_long_question_goes_by_over_its_answers(cx: &mut TestAppContext) {
+    for (look, full) in NEW {
+        let mut w = open(cx, "longq", look, full, vec![long("d1", 14, "design")], vec![]);
+        w.here();
+        let (was, high) = (w.answer("d1"), w.panel.read_with(w.cx, |p, _| p.kept.view()));
+        assert!(at(&mut w).1 > 20.0, "{full}: it is all there");
+        assert!(f32::from(w.at("answer-d1-1").expect("the second answer").bottom()) < f32::from(w.at("words").unwrap().top()) + high, "{full}: the answers are out of view");
+        for _ in 0..12 {
+            w.key("pagedown");
+            assert_eq!(w.answer("d1"), was, "{full}: the answer moved");
+        }
+        let (there, end) = at(&mut w);
+        assert!((there - end).abs() < 0.6 && read(&mut w), "{full}: {there} of {end}");
+        // It can be taken back: nobody has to read it.
+        w.key("pageup");
+        wait(READ);
+        w.click(was, 1, 0);
+        assert!(w.answered("d1"), "{full}: {:?}", told(&mut w));
+    }
+}
+
+/// An unread question that can be taken back takes its answer all the same.
+#[gpui::test]
+fn only_what_is_for_good_is_read_first(cx: &mut TestAppContext) {
+    for (look, full) in EVERY {
+        for (n, why) in [(14, "design"), (0, GONE)] {
+            let mut w = open(cx, "ungated", look, full, vec![long("d1", n, why)], vec![]);
+            wait(READ);
+            w.draw();
+            if look == Choice::Before {
+                w.key_1();
+            } else {
+                let spot = w.answer("d1");
+                w.click(spot, 1, 0);
+            }
+            assert!(w.answered("d1"), "{look:?} {full} {why}: {:?}", told(&mut w));
+        }
+    }
+}
+
+/// One that can't: each press shows the next part, and counts once all of it was there for a moment.
+#[gpui::test]
+fn what_is_for_good_is_read_to_its_end_first(cx: &mut TestAppContext) {
+    for (look, full) in NEW {
+        for key in [false, true] {
+            let mut w = open(cx, "gated", look, full, vec![long("d1", 24, GONE)], vec![]);
+            let (spot, mut presses) = (w.answer("d1"), 0);
+            let press = |w: &mut Win| {
+                wait(READ);
+                w.draw();
+                if key { w.key_1() } else { w.click(spot, 1, 0) }
+            };
+            while !read(&mut w) {
+                let before = at(&mut w).0;
+                press(&mut w);
+                assert!(!w.answered("d1"), "{full} {key}: answered unread");
+                assert_eq!(told(&mut w), Some(No::Unread), "{full} {key}");
+                assert!(at(&mut w).0 > before && w.answer("d1") == spot, "{full} {key}: nothing more shows");
+                presses += 1;
+                assert!(presses < 20, "{full} {key}: there is no end to it");
+            }
+            // The end has only just come up.
+            if key { w.key_1() } else { w.click(spot, 1, 0) }
+            assert!(!w.answered("d1"), "{full} {key}: answered at once");
+            press(&mut w);
+            assert!(w.answered("d1"), "{full} {key}: {:?}", told(&mut w));
+        }
+    }
+}
+
+/// In "As before" the question stays cut, and its card answers as it did.
+#[gpui::test]
+fn as_before_nothing_is_asked_for(cx: &mut TestAppContext) {
+    for full in [false, true] {
+        let mut w = open(cx, "gatedbefore", Choice::Before, full, vec![long("d1", 24, GONE)], vec![]);
+        wait(READ);
+        w.draw();
+        w.key_1();
+        assert!(w.answered("d1"), "{full}: {:?}", told(&mut w));
+    }
+}
+
+/// The x sends nothing: it needs no reading.
+#[gpui::test]
+fn an_unread_card_can_be_put_away(cx: &mut TestAppContext) {
+    for (look, full) in NEW {
+        let mut w = open(cx, "unreadx", look, full, vec![long("d1", 24, GONE), question("d2")], vec![]);
+        wait(READ);
+        w.draw();
+        let x = w.at("dismiss-d1").expect("the x").center();
+        w.click(x, 1, 0);
+        assert!(w.panel.read_with(w.cx, |p, cx| p.tower.read(cx).acts.dismissed.contains("d1")), "{full}: {:?}", told(&mut w));
+    }
+}
+
+/// Other words are read anew; a text with room for all of it was read when it came up.
+#[gpui::test]
+fn other_words_are_read_anew(cx: &mut TestAppContext) {
+    let mut w = open(cx, "anew", Choice::Night, false, vec![long("d1", 24, GONE)], vec![]);
+    for _ in 0..12 {
+        w.key("pagedown");
+    }
+    assert!(read(&mut w));
+    w.now_has(vec![long("d2", 25, GONE)], vec![]);
+    w.draw();
+    assert!(!read(&mut w) && at(&mut w).0 == 0.0);
+    w.now_has(vec![long("d3", 0, GONE)], vec![]);
+    w.draw();
+    assert!(read(&mut w));
+}
+
+/// Another window size and a reply under the list are no news of the card.
+#[gpui::test]
+fn another_size_is_no_news(cx: &mut TestAppContext) {
+    for n in [0, 3, 14] {
+        let mut w = open(cx, "sizes", Choice::Night, false, vec![long("d1", n, GONE)], vec![]);
+        w.here();
+        for high in [H - 120.0, H + 200.0, H] {
+            w.cx.simulate_resize(size(px(W), px(high)));
+            for _ in 0..4 {
+                w.draw();
+            }
+            assert_eq!(w.panel.read_with(w.cx, |p, _| p.news()), News::None, "{n} at {high}");
+            assert!(w.at("card-news").is_none(), "{n} at {high}");
+        }
+    }
+}
+
+/// The wheel in the text moves the text alone, to the end of its turn; the next one moves the list.
+#[gpui::test]
+fn the_wheel_moves_one_thing(cx: &mut TestAppContext) {
+    let rest: Vec<Value> = std::iter::once(long("d1", 24, "design")).chain((2..12).map(|n| question(&format!("d{n}")))).collect();
+    let mut w = open(cx, "wheel", Choice::Night, false, rest, vec![]);
+    let was = w.answer("d1");
+    wheel(&mut w, -60.0);
+    assert!((at(&mut w).0 - 60.0).abs() < 0.6 && w.answer("d1") == was);
+    let end = at(&mut w).1;
+    wheel(&mut w, -end - 500.0);
+    wheel(&mut w, -80.0);
+    assert!((at(&mut w).0 - end).abs() < 0.6 && w.answer("d1") == was, "the list went on with it");
+    wait(GESTURE.as_millis() as u64 + 60);
+    wheel(&mut w, -80.0);
+    assert!(w.answer("d1").y < was.y, "the list stands still");
+}
+
+/// A merge into main waits for its text like the others; one into dev doesn't.
+#[gpui::test]
+fn a_merge_into_main_is_for_good(cx: &mut TestAppContext) {
+    let of = |base: &str| {
+        let mut m = merge(&[57]);
+        m["prs"][0]["base"] = json!(base);
+        serde_json::from_value::<Decision>(m).unwrap()
+    };
+    assert_eq!((for_good(&of("main")), for_good(&of("dev"))), (true, false));
+    let mut one = pr(57, "main", "passing");
+    one["body"] = json!("It takes the old orders out of the shop. ".repeat(60));
+    let mut w = open(cx, "mergeread", Choice::Night, false, vec![merge(&[57])], vec![one]);
+    wait(READ);
+    w.draw();
+    if !read(&mut w) {
+        let spot = w.button();
+        w.click(spot, 1, 0);
+        assert!(!w.merges() && told(&mut w) == Some(No::Unread), "{:?}", told(&mut w));
+    }
+}
+
+#[test]
+fn a_text_was_seen_when_no_part_is_left() {
+    let now = Instant::now();
+    let mut s = Seen { high: 300.0, ..Default::default() };
+    assert!(!s.sees(0.0, 100.0, now) && !s.sees(200.0, 300.0, now));
+    assert!(!s.sees(90.0, 190.0, now), "ten points were never there");
+    assert!(s.sees(150.0, 220.0, now) && s.all == Some(now));
+    assert!(!s.sees(0.0, 300.0, now), "that is told once");
+}
+
+#[test]
+fn a_page_goes_to_the_very_end_when_little_is_left() {
+    assert_eq!(paged(0.0, 500.0, 200.0, true), -176.0);
+    assert_eq!(paged(0.0, 190.0, 200.0, true), -190.0);
+    assert_eq!(paged(-500.0, 500.0, 200.0, true), -500.0);
+    assert_eq!(paged(-190.0, 500.0, 200.0, false), 0.0);
+}
+
+#[test]
+fn a_text_scrolls_only_when_it_takes_most_of_the_window() {
+    let view = 400.0;
+    // It fits; it is short, and the answers are long; there is room for some of it; hardly any.
+    assert_eq!(fitted(Fit::New, 120.0, 120.0, view), Fit::Whole);
+    assert_eq!(fitted(Fit::New, 60.0, 200.0, view), Fit::Whole);
+    assert_eq!(fitted(fitted(Fit::New, 250.0, 600.0, view), 222.0, 600.0, view), Fit::Box(222.0));
+    assert_eq!(fitted(Fit::New, 60.0, 600.0, view), Fit::Box(180.0));
+    assert_eq!(fitted(Fit::Box(222.0), 90.0, 600.0, view), Fit::Box(222.0));
+}

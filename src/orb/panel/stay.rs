@@ -12,7 +12,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Bounds, Context, ElementId, GlobalElementId, InspectorElementId, LayoutId, Pixels, ScrollHandle, Window, point, px};
+use gpui::{AnyElement, App, Bounds, Context, ElementId, GlobalElementId, InspectorElementId, LayoutId, Pixels, ScrollHandle, Size, Window, point, px};
 
 use super::Panel;
 use super::held::AWAY;
@@ -29,6 +29,10 @@ struct Place {
     high: f32,
     /// The card in the layout of this drawing.
     spot: Option<LayoutId>,
+    /// The most its list had of the window at this size. (A reply under it lies over the list for a while.)
+    view: f32,
+    window: Size<Pixels>,
+    list: Option<ScrollHandle>,
 }
 
 /// The open card.
@@ -54,6 +58,29 @@ impl Kept {
     /// How high the open card was in the last drawing.
     pub(super) fn high(&self) -> f32 {
         self.0.borrow().high
+    }
+
+    /// How much of the window its list has, 0 before the first drawing.
+    pub(super) fn view(&self) -> f32 {
+        self.0.borrow().view
+    }
+
+    /// The list goes on by a page, or back.
+    pub(super) fn by_page(&self, on: bool) {
+        if let Some(list) = &self.0.borrow().list {
+            let (at, page) = (list.offset(), list.bounds().size.height - px(40.0));
+            let to = if on { (at.y - page).max(-list.max_offset().y) } else { (at.y + page).min(px(0.0)) };
+            list.set_offset(point(at.x, to));
+        }
+    }
+
+    /// The list goes to the first line of its open card.
+    pub(super) fn to_its_top(&self) {
+        let kept = self.0.borrow();
+        if let (Some((_, stood, _)), Some(list)) = (&kept.at, &kept.list) {
+            let at = list.offset();
+            list.set_offset(point(at.x, (at.y + list.bounds().origin.y - px(*stood)).min(px(0.0))));
+        }
     }
 }
 
@@ -137,6 +164,15 @@ impl Element for Stay {
     }
 
     fn prepaint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, _: Bounds<Pixels>, _: &mut (), window: &mut Window, cx: &mut App) {
+        {
+            let mut kept = self.kept.0.borrow_mut();
+            let now = window.viewport_size();
+            if kept.window != now {
+                (kept.window, kept.view) = (now, 0.0);
+            }
+            kept.view = kept.view.max(f32::from(self.scroll.bounds().size.height));
+            kept.list = Some(self.scroll.clone());
+        }
         let by = self.off(window);
         window.with_element_offset(point(px(0.0), px(by)), |window| self.child.prepaint(window, cx));
     }

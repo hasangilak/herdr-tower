@@ -25,6 +25,7 @@ use serde_json::{Value, json};
 use super::home::settled;
 use super::{AMBER, Panel, glass};
 use crate::orb::look::{self, rgb};
+use crate::orb::model::Kind;
 
 /// How long an answer has to stand still before a press on it counts.
 pub(super) const STOOD_MS: u64 = 700;
@@ -57,6 +58,8 @@ pub(super) enum No {
     Hidden,
     /// There is no answer any more where one stood a moment ago.
     Gone,
+    /// It can't be taken back, and what it answers wasn't on screen to its end (`words`).
+    Unread,
 }
 
 impl No {
@@ -66,6 +69,7 @@ impl No {
             No::Moved => "Not sent: it moved just before. Press again.",
             No::Changed => "Not sent: the card had just changed. Look, then press again.",
             No::Hidden => "Not sent: this answer is out of view. Scroll to it first.",
+            No::Unread => "Not sent: read it to the end first.",
             No::Gone => "Not sent: this answer had just gone from here. Look, then press again.",
         }
     }
@@ -83,6 +87,8 @@ pub(super) enum Takes {
     First,
     /// As `Once`, for a button beside the card: what the card asks is none of its business.
     Beside,
+    /// As `Once`, for one that answers nothing: it puts the card away, or shows more of it.
+    Away,
     /// It sends what the user typed on this card: they were at it all along,
     /// so it need not have stood for long. It still is the button that the
     /// press began on.
@@ -513,7 +519,7 @@ impl Panel {
         // It says its words under what the card asks: under another question the same "Yes" is another answer.
         let face = self.shown_face.as_ref().filter(|_| takes != Takes::Beside).map_or("", |(face, _)| face.as_str());
         let what = format!("{}\u{1d}{face}", what.into());
-        let waits = !matches!(takes, Takes::Typed | Takes::Beside) && self.still.young(&id);
+        let waits = !matches!(takes, Takes::Typed | Takes::Beside) && self.still.young(&id) || matches!(takes, Takes::Once | Takes::First) && self.unread().is_some();
         el.relative().when(waits, |el| el.opacity(WAITS)).child(self.still.mark(id.clone(), key, what)).on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
             if this.counts(&id, ev, takes, cx) {
                 then(this, cx)
@@ -529,6 +535,13 @@ impl Panel {
         };
         let counts = counts.and_then(|()| if self.fresh() && !matches!(takes, Takes::Typed | Takes::Beside) { Err(Some(No::Changed)) } else { Ok(()) });
         let counts = counts.and_then(|()| if self.stale() && takes != Takes::Beside { Err(Some(No::Changed)) } else { Ok(()) });
+        // (What is typed on a merge card is a change for its session.)
+        let answers = match takes {
+            Takes::Once | Takes::First => true,
+            Takes::Typed => self.held_open().is_some_and(|d| d.kind != Kind::Merge),
+            Takes::Each | Takes::Beside | Takes::Away => false,
+        };
+        let counts = counts.and_then(|()| self.unread().filter(|_| answers).map_or(Ok(()), |no| Err(Some(no))));
         match counts {
             Err(Some(no)) => self.not_sent(id, no, cx),
             Ok(()) => {
@@ -558,6 +571,7 @@ impl Panel {
             other => other,
         };
         let counts = counts.and_then(|()| if self.fresh() || self.stale() { Err(No::Changed) } else { Ok(()) });
+        let counts = counts.and_then(|()| self.unread().map_or(Ok(()), Err));
         match counts {
             Err(no) => self.not_sent(&id, no, cx),
             Ok(()) => {
@@ -587,9 +601,11 @@ impl Panel {
     /// A press on `id` sent nothing: said there, for a moment.
     pub(super) fn not_sent(&mut self, id: &SharedString, no: No, cx: &mut Context<Self>) {
         self.still.0.borrow_mut().refused = Some(id.clone());
-        if no == No::Changed {
+        match no {
             // "Look": at what it is now.
-            self.show_news(cx);
+            No::Changed => self.show_news(cx),
+            No::Unread => self.read_on(cx),
+            _ => {}
         }
         self.says_no(Place::Button(id.clone(), self.shown_open.clone()), no, cx);
     }

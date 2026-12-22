@@ -358,6 +358,22 @@ impl Panel {
         self.space_for(slot, true, v_flex().w_full().gap(px(gap)).children(parts), cx)
     }
 
+    /// How high the part `slot` was when the open card came up.
+    pub(super) fn room_high(&self, slot: &'static str) -> Option<f32> {
+        self.held.as_ref()?.rooms.borrow().get(slot).map(|(_, high)| *high)
+    }
+
+    /// Laid over the part `slot`: keeps that, and tells what has no room there since.
+    pub(super) fn room_measure(&self, slot: &'static str, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let h = self.held.as_ref()?;
+        Some(measures(slot, h.rooms.clone(), Some(h.over.clone()), h.cut, cx.weak_entity()))
+    }
+
+    /// The card that is open, as it is drawn.
+    pub(super) fn held_open(&self) -> Option<&Decision> {
+        self.held.as_ref().map(|h| &h.d)
+    }
+
     /// `tells`: what has no room there is news.
     fn space_for(&self, slot: &'static str, tells: bool, inner: gpui::Div, cx: &mut Context<Self>) -> AnyElement {
         let Some(h) = &self.held else { return inner.into_any_element() };

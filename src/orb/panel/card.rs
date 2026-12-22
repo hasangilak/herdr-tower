@@ -479,11 +479,9 @@ pub(super) fn row_title(d: &Decision, lines: &[Line]) -> String {
 // ---------------------------------------------------------------------------
 // Drawing it.
 
-/// The headline.
-/// Five lines at most, and whole once Details is open: nothing under Details
-/// says a cut question again.
-fn headline(text: &str, open: bool) -> Div {
-    div().text_size(px(17.0)).line_height(px(22.0)).font_weight(FontWeight::SEMIBOLD).when(!open, look::lines(5)).child(text.to_string())
+/// The headline: whole, as everything the card asks (`words`).
+fn headline(text: &str) -> Div {
+    div().text_size(px(17.0)).line_height(px(22.0)).font_weight(FontWeight::SEMIBOLD).child(text.to_string())
 }
 
 /// What it is about: whole, never cut.
@@ -539,7 +537,7 @@ fn facts(l: &Line) -> Vec<AnyElement> {
 }
 
 fn mind_lines(mind: Vec<(Tone, String)>) -> impl Iterator<Item = AnyElement> {
-    mind.into_iter().map(|(t, line)| div().text_size(px(13.0)).line_height(px(18.0)).text_color(tone(t)).map(look::lines(3)).child(line).into_any_element())
+    mind.into_iter().map(|(t, line)| div().text_size(px(13.0)).line_height(px(18.0)).text_color(tone(t)).child(line).into_any_element())
 }
 
 /// Only what to mind about a PR, a line each.
@@ -547,6 +545,8 @@ fn minds_of(l: &Line) -> Vec<AnyElement> {
     mind_lines(pr_facts(l).1).collect()
 }
 
+/// What a card has round its words and answers, and the list under it.
+const ROUND: f32 = 2.0 * 16.0 + 2.0 + 8.0;
 /// Room for how long a card waits, or for the word that there is news, beside its space's name.
 const SINCE: f32 = 86.0;
 
@@ -566,10 +566,16 @@ impl Panel {
         let mut body: Vec<AnyElement> = vec![self.card_top(d, set.as_ref().zip(step), here, now, cx)];
         let words = match (&set, d.kind) {
             _ if !lines.is_empty() => self.merge_words(d, &lines, open, cx),
-            (Some(set), _) => self.ask_words(d, set, step.unwrap_or(0), open, cx),
-            _ => self.plain_words(d, open),
+            (Some(set), _) => self.ask_words(d, set, step.unwrap_or(0), cx),
+            _ => self.plain_words(d),
         };
-        body.push(self.room("words", 10.0, words, cx));
+        // (Which text it is: another one is read anew.)
+        let says = {
+            let asks = set.as_ref().map(|s| (step, s.detail.as_str(), s.tabs.iter().map(|t| t.question.as_str()).collect::<Vec<_>>()));
+            let does: Vec<_> = lines.iter().map(|l| (&l.key, &l.pr.head_sha, &l.pr.title, &l.pr.body, &l.pr.described)).collect();
+            format!("{} {:?} {:?} {:?} {asks:?} {does:?} {}", d.id, d.headline(), d.summary, d.detail, open && !lines.is_empty())
+        };
+        body.extend(self.words_box(says, words, super::words::for_good(d), cx));
         if let Some(why) = self.tower.read(cx).deck.trouble(&d.id) {
             let id = format!("trouble-{}", d.id);
             body.push(div().debug_selector(move || id).child(cstat(sentence(why), true)).into_any_element());
@@ -578,10 +584,10 @@ impl Panel {
             body.push(self.answers_el(d, &answers, cx));
         }
         body.extend(self.card_foot(d, set.as_ref().zip(step), &answers, open, cx));
-        if open {
-            body.extend(self.card_details(d, set.as_ref(), &lines, cx));
-        }
-        v_flex().w_full().p(px(16.0)).gap(px(10.0)).rounded(px(18.0)).bg(rgba(CARD)).border_1().border_color(rgba(LINE)).children(body).into_any_element()
+        // What is asked and its answers fit in the window together; what Details shows comes after.
+        let main = v_flex().w_full().gap(px(10.0)).when_some(self.words_limit(), |el, high| el.max_h(px(high - ROUND))).children(body);
+        let more = if open { self.card_details(d, set.as_ref(), &lines, cx) } else { vec![] };
+        v_flex().w_full().p(px(16.0)).gap(px(10.0)).rounded(px(18.0)).bg(rgba(CARD)).border_1().border_color(rgba(LINE)).child(main).children(more).into_any_element()
     }
 
     /// The small line (two when the name is long): which question of how many, the space, how long it
@@ -639,14 +645,14 @@ impl Panel {
                     .items_center()
                     .gap(px(8.0))
                     .child(self.hold_mark(d, cx))
-                    .when(d.kind != Kind::Merge, |el| el.child(self.stands(dismiss_mark(format!("dismiss-{}", d.id)), format!("dismiss-{}", d.id), None, "Dismiss", cx, move |this, cx| this.dismiss_card(&d2, cx)))),
+                    .when(d.kind != Kind::Merge, |el| el.child(self.stands_for(Takes::Away, dismiss_mark(format!("dismiss-{}", d.id)), format!("dismiss-{}", d.id), None, "Dismiss", cx, move |this, cx| this.dismiss_card(&d2, cx)))),
             )
             .into_any_element()
     }
 
     /// A decision with no dialog and no PR: its question, and what it is about.
-    fn plain_words(&self, d: &Decision, open: bool) -> Vec<AnyElement> {
-        let mut out = vec![headline(&title_of(d), open).into_any_element()];
+    fn plain_words(&self, d: &Decision) -> Vec<AnyElement> {
+        let mut out = vec![headline(&title_of(d)).into_any_element()];
         if d.kind == Kind::Blocked {
             out.push(about(&crate::decisions::blocked_hint(&d.title)));
         } else if let Some(text) = summary_of(d, &d.detail) {
@@ -659,23 +665,23 @@ impl Panel {
     }
 
     /// A question set's: the question showing, or the review of them all.
-    fn ask_words(&mut self, d: &Decision, set: &QuestionSet, t: usize, open: bool, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn ask_words(&mut self, d: &Decision, set: &QuestionSet, t: usize, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let n = set.tabs.len();
         let (sending, error, note) = self.card_notes(&set.id);
         let mut out: Vec<AnyElement> = vec![];
         if set.status == "failed" && !self.again(&set.id) {
             let why = error.or_else(|| set.error.clone()).unwrap_or_else(|| "It stopped.".into());
-            return vec![headline("Your answer didn't go in", open).into_any_element(), about(&format!("{} Nothing more was typed.", sentence(&why)))];
+            return vec![headline("Your answer didn't go in").into_any_element(), about(&format!("{} Nothing more was typed.", sentence(&why)))];
         }
         if t >= n {
-            out.push(headline("Send these answers?", open).into_any_element());
+            out.push(headline("Send these answers?").into_any_element());
             out.push(self.review_rows(set, cx));
         } else if there(set, t) {
             let tab = &set.tabs[t];
-            out.push(headline(&plain(if tab.question.is_empty() { &tab.title } else { &tab.question }), open).into_any_element());
+            out.push(headline(&plain(if tab.question.is_empty() { &tab.title } else { &tab.question })).into_any_element());
             out.push(about(&answered_there_line(tab)));
         } else if unread(set, t) && n > 1 {
-            out.push(headline(&plain(&set.tabs[t].title), open).into_any_element());
+            out.push(headline(&plain(&set.tabs[t].title)).into_any_element());
             out.push(about("The tower hasn't read this question yet. It shows here in a moment; or answer it in the session."));
         } else {
             let tab = &set.tabs[t];
@@ -687,7 +693,7 @@ impl Panel {
                 false if d.for_good() => question,
                 false => plain(&question),
             };
-            out.push(headline(&words, open).into_any_element());
+            out.push(headline(&words).into_any_element());
             // (The first question's are in the summary.)
             if t > 0 && !tab.was.is_empty() {
                 out.push(about(&format!("{}{}", crate::gist::ASKED, tab.was)));
@@ -726,11 +732,11 @@ impl Panel {
             _ => None,
         };
         if let [l] = lines {
-            out.push(headline(&pr_title(&l.pr.title), open).into_any_element());
+            out.push(headline(&pr_title(&l.pr.title)).into_any_element());
             out.extend(does(l).map(|s| about(&s)));
             out.push(v_flex().gap(px(3.0)).children(facts(l)).into_any_element());
         } else {
-            out.push(headline(&merge_headline(lines), open).into_any_element());
+            out.push(headline(&merge_headline(lines)).into_any_element());
             let show = shown_lines(lines, open);
             let some_go = lines.iter().any(Line::clean);
             for l in &lines[..show] {
@@ -741,7 +747,7 @@ impl Panel {
                         .pl(px(10.0))
                         .border_l_2()
                         .border_color(rgba(LINE))
-                        .child(div().text_size(px(14.0)).line_height(px(19.0)).font_weight(FontWeight::MEDIUM).when(!open, look::lines(2)).child(pr_title(&l.pr.title)))
+                        .child(div().text_size(px(14.0)).line_height(px(19.0)).font_weight(FontWeight::MEDIUM).child(pr_title(&l.pr.title)))
                         .when(lines.len() == 2 || open, |el| el.children(does(l).map(|s| div().text_size(px(13.0)).line_height(px(18.0)).text_color(glass().muted).child(s))))
                         .children(facts(l))
                         .children(out_of.map(|why| cstat(format!("Not in this merge: {why}."), false)))
@@ -896,16 +902,13 @@ impl Panel {
                                 .when(a.pick && row && matches!(a.press, Press::Option(_) | Press::Ask(Key::Rec(_))), |el| el.child(div().flex_none().text_size(px(11.5)).child("tower’s pick"))),
                         ),
                 )
-                .when(!a.why.is_empty(), |el| {
-                    let why = a.why.clone();
-                    el.child(div().text_size(px(12.5)).line_height(px(17.0)).when(!a.pick || ticked, |el| el.text_color(g.muted)).map(look::lines(if a.why.contains('\n') { 4 } else { 2 })).child(a.why.clone()))
-                        .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(why.clone()).build(window, cx))
-                })
+                // Why, whole: it is what one goes by.
+                .when(!a.why.is_empty(), |el| el.child(div().text_size(px(12.5)).line_height(px(17.0)).when(!a.pick || ticked, |el| el.text_color(g.muted)).child(a.why.clone())))
                 ;
             // Never the second click of a double one, however late it is handled (macOS counts them by when they were made); ticks take each.
             let what = format!("{}\u{1e}{:?}", a.label, a.press);
             // Of a merge only the first click of a series: the second half of a double one never merges, though its first came too early.
-            let takes = if ticks { Takes::Each } else if matches!(a.press, Press::Merge(_)) { Takes::First } else { Takes::Once };
+            let takes = if matches!(a.press, Press::Ask(Key::Show | Key::Change)) { Takes::Away } else if ticks { Takes::Each } else if matches!(a.press, Press::Merge(_)) { Takes::First } else { Takes::Once };
             let el = self.stands_for(takes, el, format!("answer-{}-{i}", d.id), (i < 9).then_some(i), what, cx, move |this, cx| this.press_answer(&d2, i, press.clone(), cx));
             if row {
                 col = col.child(el.w_full());
@@ -1184,10 +1187,6 @@ impl Panel {
         if let Some(s) = set.and_then(|s| s.scores.as_ref()).or(d.scores.as_ref()) {
             out.push(detail("Risk", risk_line(s)));
         }
-        // What each answer means, whole, where its row cut it.
-        for a in self.card_answers(d, cx).into_iter().filter(|a| a.why.chars().count() > 90 || a.why.contains('\n')) {
-            out.push(detail(if a.pick { "The pick" } else { "Or" }, format!("{}: {}", a.label, a.why)));
-        }
         let auto_on = self.tower.read(cx).s("auto_merge").as_bool().unwrap_or(false);
         for l in lines {
             let many = lines.len() > 1;
@@ -1247,7 +1246,7 @@ impl Panel {
                     .hover(|s| s.bg(rgba(LINE)))
                     .text_size(px(13.0))
                     .line_height(px(18.0))
-                    .child(div().text_color(g.muted).map(look::lines(2)).child(plain(if tab.question.is_empty() { &tab.title } else { &tab.question })))
+                    .child(div().text_color(g.muted).child(plain(if tab.question.is_empty() { &tab.title } else { &tab.question })))
                     .child(match answer {
                         Some(a) => div().font_weight(FontWeight::SEMIBOLD).child(a),
                         None => div().font_weight(FontWeight::SEMIBOLD).text_color(rgb(ROSE)).child("Not answered yet"),
@@ -1621,12 +1620,6 @@ impl Panel {
 mod tests {
     use super::*;
     use crate::orb::model::Opt;
-
-    #[test]
-    fn a_long_question_is_whole_once_details_is_open() {
-        let lines = |open| headline("Which database keeps the log?", open).text_style().line_clamp;
-        assert_eq!((lines(false), lines(true)), (Some(5), None));
-    }
 
     #[test]
     fn a_headline_reads_without_the_towers_own_numbers() {
