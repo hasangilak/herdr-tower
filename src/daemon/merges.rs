@@ -22,8 +22,10 @@ use serde_json::{Value, json};
 
 use super::sendq::SendQueue;
 use super::state::{Shared, lock};
-use crate::merges::{self, Chain, Shown, Tick};
-use crate::prs::{Pr, Prs, Refusal};
+use crate::impact::{self, FileDiff, Impact};
+use crate::merges::{self, Brings, Chain, Shown, Tick};
+use crate::prs::{Merging, Pr, Prs, Refusal};
+use crate::prscore;
 
 /// Chains that ended stay in the state this long (the card says how it ended).
 const KEEP_OVER_MS: u64 = 10 * 60_000;
@@ -127,6 +129,8 @@ impl Merges {
             for (l, u) in chain.links.iter_mut().zip(&unseen) {
                 l.unseen = u.clone();
                 l.base = press.shown[&l.key].base.clone();
+                l.seen = press.shown[&l.key].head.clone();
+                l.agreed = prs.iter().any(|p| p.key() == l.key && p.review.as_ref().is_some_and(|r| r.agreed_at(&l.seen)));
             }
             l.push(chain.clone());
             chain
@@ -229,6 +233,26 @@ fn view(c: &Chain) -> Value {
     v
 }
 
+/// What merging `pr` changes `now` that it didn't when it was `seen`: files
+/// of a guarded kind and breaks, in the words of a score. One nobody `asked`
+/// for may not change a guarded file the card showed either.
+fn brings(pr: &Pr, asked: bool, seen: Vec<FileDiff>, now: &Merging, roots: &[std::path::PathBuf]) -> Brings {
+    if impact::fingerprint(&seen) == impact::fingerprint(&now.files) {
+        return Brings::Same;
+    }
+    let known = |f: &FileDiff| seen.iter().any(|s| s.path == f.path && (asked || impact::fingerprint(std::slice::from_ref(s)) == impact::fingerprint(std::slice::from_ref(f))));
+    let files: Vec<String> = now.files.iter().filter(|f| !known(f)).map(|f| f.path.clone()).collect();
+    // (Checked by building what uses it, at this very commit: no break.)
+    let clean = pr.impact.iter().flat_map(|i| &i.reports).any(|r| r.verdict == "clean" && r.sha == now.head);
+    let mut breaks = if clean { Impact::default() } else { impact::of_pr(&pr.repo, now, roots) };
+    if breaks.breaks() {
+        let before = impact::of_pr(&pr.repo, &Merging { files: seen, ..Default::default() }, roots);
+        breaks.dependents.retain(|d| !before.dependents.iter().any(|b| (&b.repo, &b.uses) == (&d.repo, &d.uses)));
+    }
+    let new = prscore::union(&prscore::real_score("", &files), &breaks.score());
+    if new.needs_review { Brings::New(new.reason().to_string()) } else { Brings::Changed }
+}
+
 /// GitHub and the tower, for real.
 struct Real {
     prs: Prs,
@@ -241,6 +265,17 @@ impl merges::World for Real {
         let v = crate::prs::fetch(self.prs.gh(), &pr.repo, pr.number)?;
         crate::prs::apply_gh(&mut pr, &v);
         Ok(pr)
+    }
+
+    fn brings(&self, link: &merges::Link, pr: &Pr) -> Result<Brings> {
+        let now = crate::prs::fetch_merging(self.prs.gh(), &pr.repo, pr.number)?;
+        if now.head != pr.head_sha {
+            bail!("a new commit ({}) came meanwhile", now.head);
+        }
+        let seen = crate::prs::fetch_changes(self.prs.gh(), &pr.repo, &now.base, &link.seen)?;
+        // (Tests never search the user's checkouts.)
+        let roots = if cfg!(test) { vec![] } else { impact::roots() };
+        Ok(brings(pr, link.fix.is_some(), seen, &now, &roots))
     }
 
     fn merge(&self, pr: &Pr, sha: &str) -> Result<Pr, Refusal> {
@@ -314,6 +349,16 @@ def save():
     with open(stp, "w") as f: json.dump(st, f)
 if a[:2] == ["repo", "view"]:
     print('{"viewerDefaultMergeMethod":"MERGE"}'); sys.exit(0)
+if a[0] == "api":
+    # What a head commit changes, by its name; the test merge is never there, so heads are compared with their base.
+    if a[1] == "graphql":
+        n = [x for x in a if x.startswith("number=")][0][7:]
+        looks = sc[n]["looks"]; v = looks[min(max(st.get("seen-" + n, 1) - 1, 0), len(looks) - 1)]
+        print(json.dumps({"data": {"repository": {"pullRequest": {"state": "OPEN", "mergeable": "MERGEABLE", "headRefOid": v["headRefOid"], "baseRef": {"target": {"oid": "tip"}}}}}})); sys.exit(0)
+    head = a[1].split("...")[-1]
+    if "/compare/tip..." in a[1] and head in sc["changes"]:
+        print(sc["changes"][head]); sys.exit(0)
+    print("fake gh: HTTP 404", file=sys.stderr); sys.exit(1)
 n = a[2]
 p = sc[n]
 if a[:2] == ["pr", "view"]:
@@ -415,9 +460,11 @@ print("fake gh: " + " ".join(a), file=sys.stderr); sys.exit(1)
             })
             .collect();
         let gh = fake_gh(&dir, looks.into());
-        let known: Vec<Pr> = (1..=3)
+        let mut known: Vec<Pr> = (1..=3)
             .map(|n| Pr { repo: "acme/api".into(), number: n, base: "dev".into(), head_sha: format!("seen{n}"), state: "open".into(), mergeable: "mergeable".into(), waiting: true, ..Default::default() })
             .collect();
+        // (Only the last has a review, agreed at the commit the card shows.)
+        known[2].review = Some(crate::reviews::Brief { status: "agreed".into(), sha: "seen3".into(), ..Default::default() });
         std::fs::write(dir.join("prs.json"), json!({ "prs": known }).to_string()).unwrap();
         let shown = known.iter().map(|p| (p.key(), merges::As { head: p.head_sha.clone(), base: p.base.clone() })).collect();
         let shared = Shared::new(super::super::state::State::new("ptt", "test", "test"));
@@ -525,6 +572,90 @@ print("fake gh: " + " ".join(a), file=sys.stderr); sys.exit(1)
         assert_eq!(merged(&dir, &m), ["1"]);
         assert_eq!(lock(&m.chains)[0].links[1].step, Step::Back("it merges into main now, not into dev as the card showed".into()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A diff that adds one line to each of these files.
+    fn adds(files: &[(&str, &str)]) -> String {
+        files.iter().map(|(f, line)| format!("diff --git a/{f} b/{f}\n--- a/{f}\n+++ b/{f}\n@@ -1 +1,2 @@\n one\n+{line}\n")).collect()
+    }
+
+    /// #2 gets another commit while #1 is merged. What that changes is compared with what the commit on
+    /// the card did: the same, or only more code, goes along; a migration, or one GitHub can't compare yet, doesn't.
+    #[test]
+    fn what_a_later_commit_changes_is_compared_with_what_the_card_showed() {
+        const CART: (&str, &str) = ("src/cart.ts", "a");
+        for (how, later, back) in [
+            ("same", vec![CART], None),
+            ("more code", vec![CART, ("src/total.ts", "b")], None),
+            ("migration", vec![CART, ("db/migrations/0042_orders.sql", "drop table orders;")], Some("a commit pushed since the merge was confirmed brings something its card didn't show: a database migration (db/migrations/0042_orders.sql)")),
+        ] {
+            let (dir, m, keys, shown) = card_of_three(&format!("later-{}", how.replace(' ', "-")), [("seen1", "dev"), ("seen2", "dev"), ("seen3", "dev")]);
+            let f = dir.join("scenario.json");
+            let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+            v["2"]["looks"].as_array_mut().unwrap().push(look(2, "MERGEABLE", "CLEAN", "later"));
+            v["changes"] = json!({ "seen2": adds(&[CART]), "later": adds(&later) });
+            std::fs::write(&f, v.to_string()).unwrap();
+            m.request("start", "", "d1", &Press { prs: &keys, shown: &shown, now: keys.clone() }, "mac").unwrap();
+            let done = merged(&dir, &m);
+            let links = lock(&m.chains)[0].links.clone();
+            assert_eq!(links.iter().map(|l| (l.seen.as_str(), l.agreed)).collect::<Vec<_>>(), [("seen1", false), ("seen2", false), ("seen3", true)]);
+            // A commit that came between the two questions: asked again, not weighed as the other.
+            let world = Real { prs: m.prs.clone(), sendq: m.sendq.clone() };
+            let e = world.brings(&links[1], &Pr { repo: "acme/api".into(), number: 2, head_sha: "earlier".into(), ..Default::default() }).unwrap_err();
+            assert_eq!(e.to_string(), "a new commit (later) came meanwhile");
+            let step = links[1].step.clone();
+            match back {
+                None => assert_eq!((done, step), (vec!["1".to_string(), "2".into(), "3".into()], Step::Merged), "{how}"),
+                Some(why) => assert_eq!((done, step), (vec!["1".to_string()], Step::Back(why.into())), "{how}"),
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_later_commit_brings_only_what_the_card_didnt_show() {
+        const AUTH: &str = "src/auth/session.ts";
+        let pr = Pr { repo: "acme/api".into(), number: 1, ..Default::default() };
+        let of = |files: &[(&str, &str)]| impact::parse_diff(&adds(files));
+        let now = |files: &[(&str, &str)]| Merging { files: of(files), head: "a2".into(), ..Default::default() };
+        let seen = [("src/cart.ts", "a"), (AUTH, "a")];
+        // (what it changes now, for a commit nobody asked for, for the chain's own fix)
+        let new = |s: &str| Brings::New(s.into());
+        for (files, unasked, fix) in [
+            (seen.to_vec(), Brings::Same, Brings::Same),
+            (vec![("src/cart.ts", "b"), (AUTH, "a")], Brings::Changed, Brings::Changed),
+            (vec![("src/cart.ts", "a")], Brings::Changed, Brings::Changed),
+            // The guarded file the card showed, changed again.
+            (vec![("src/cart.ts", "a"), (AUTH, "b")], new("auth (src/auth/session.ts)"), Brings::Changed),
+            (vec![("src/cart.ts", "a"), (AUTH, "a"), ("src/auth/clock.ts", "a")], new("auth (src/auth/clock.ts)"), new("auth (src/auth/clock.ts)")),
+        ] {
+            for (asked, want) in [(false, &unasked), (true, &fix)] {
+                assert_eq!(&brings(&pr, asked, of(&seen), &now(&files), &[]), want, "{files:?}, asked: {asked}");
+            }
+        }
+    }
+
+    /// A break is new when what it breaks wasn't broken by the commit the card showed; one checked clean at the new commit is none.
+    #[test]
+    fn a_later_commit_that_breaks_somebody_else_is_said() {
+        let root = std::env::temp_dir().join(format!("tower-merges-breaks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        crate::impact::tests::repo(&root, "shop-web", &[("package.json", "{\"dependencies\": {\"shop-api\": \"1\"}}\n"), ("src/cart.ts", "import { total } from 'shop-api';\nshow(total(cart));\n"), ("src/item.ts", "import { price } from 'shop-api';\nshow(price(item));\n")]);
+        let change = |name: &str| format!("diff --git a/src/{name}.ts b/src/{name}.ts\n--- a/src/{name}.ts\n+++ b/src/{name}.ts\n@@ -1 +1 @@\n-export function {name}(x: X) {{\n+export function {name}(x: X, day: Day) {{\n");
+        let (one, both) = (change("total"), change("total") + &change("price"));
+        let mut pr = Pr { repo: "acme/shop-api".into(), number: 1, ..Default::default() };
+        let now = |text: &str| Merging { files: impact::parse_diff(text), head: "a2".into(), ..Default::default() };
+        let roots = [root.clone()];
+        let more = format!("{one}{}", adds(&[("src/banner.ts", "b")]));
+        assert_eq!(brings(&pr, true, impact::parse_diff(&one), &now(&more), &roots), Brings::Changed, "it broke that before");
+        let Brings::New(why) = brings(&pr, true, impact::parse_diff(&one), &now(&both), &roots) else { panic!("a new break isn't said") };
+        assert!(why.starts_with("a breaking change (") && why.contains("price") && !why.contains("total"), "{why}");
+        let report = |sha: &str| impact::Report { verdict: "clean".into(), sha: sha.into(), ..Default::default() };
+        for (at, want) in [("a2", true), ("a1", false)] {
+            pr.impact = Some(Impact { reports: vec![report(at)], ..Default::default() });
+            assert_eq!(brings(&pr, true, impact::parse_diff(&one), &now(&both), &roots) == Brings::Changed, want, "checked clean at {at}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The first in turn has changed, or a press that doesn't say what its card showed (a window from

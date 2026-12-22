@@ -1354,6 +1354,12 @@ pub fn fetch_merging(bin: &Path, repo: &str, number: u64) -> Result<Merging> {
     Ok(Merging { files, head, base })
 }
 
+/// What `head` changes since it left `base` (two commits), as GitHub compares them.
+pub fn fetch_changes(bin: &Path, repo: &str, base: &str, head: &str) -> Result<Vec<crate::impact::FileDiff>> {
+    let text = gh(bin, &["api", &format!("repos/{repo}/compare/{base}...{head}"), "-H", "Accept: application/vnd.github.diff"])?;
+    Ok(crate::impact::parse_diff(&text))
+}
+
 /// Every file of a commit, with its mode and its content's id.
 fn tree(bin: &Path, repo: &str, commit: &str) -> Option<std::collections::HashMap<String, (String, String)>> {
     let v: Value = serde_json::from_str(&gh(bin, &["api", &format!("repos/{repo}/git/trees/{commit}?recursive=1")]).ok()?).ok()?;

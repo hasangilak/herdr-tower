@@ -1912,10 +1912,25 @@ each chain on a thread of its own with a look every 15 s:
   names it, as it does one that came to the card since. Is it the first in
   turn, nothing is merged. A press that doesn't say what its card showed (a
   window from before it did) is refused whole, and so is one GitHub has no
-  answer to. Only the press counts: what is pushed after it, such as the fix
-  the chain asked for, never comes back as a question. Another base after
-  the press does, except the one GitHub gives a PR when the PR it was
-  stacked on lands.
+  answer to.
+- **What comes after the press.** The merge is seen through, but not past
+  something nobody has looked at. A head commit the card didn't show is
+  weighed before it is merged, and before a fix is asked for on it
+  (`merges::weigh`): what merging it changes is compared with what the commit
+  on the card did.
+  - The same change, its base merged in: it goes along.
+  - A guarded file the card didn't show (a migration, auth, secrets, …), or a
+    break of something that wasn't broken: back to the user with that reason,
+    the fix the chain asked for too. In a commit nobody asked for, a guarded
+    file the card did show counts as well when it is changed again.
+  - Anything else: it goes along, unless a review is on. A commit nobody
+    asked for is back when its reviewer hasn't agreed to it. The chain's own
+    fix waits for its reviewer, an hour at most; it doesn't when the user had
+    confirmed the PR without the reviewer's word.
+  - GitHub can't say what it changes for fifteen minutes: back.
+
+  Another base after the press is back as well, except the one GitHub gives a
+  PR when the PR it was stacked on lands.
 - **In order, one at a time.** The next PR starts only once GitHub says
   the one before is merged.
 - **Waits are not failures.** Right after a merge GitHub works out again

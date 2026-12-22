@@ -20,8 +20,13 @@
 //!   that ran out. The chain stops there; the PRs after it stay on the card.
 //! - **What the card showed.** The press names each PR with the commit and
 //!   the base its card showed (`Shown`). One that is another by then
-//!   (`unseen`) was never confirmed: the chain stops there. What is pushed
-//!   after the press is part of seeing the merge through; another base isn't
+//!   (`unseen`) was never confirmed: the chain stops there.
+//! - **What comes after the press** is part of seeing the merge through, as
+//!   long as it brings nothing the card didn't show (`weigh`): a new guarded
+//!   file (a migration, auth, …) or a new break comes back to the user, the
+//!   chain's own fix too. Where a review is on, a commit nobody asked for
+//!   needs the reviewer's word, and the chain's own fix waits for it. The
+//!   same change on a newer base needs none of that. Another base comes back
 //!   (`moved`), but for the one GitHub gives a PR when the PR it was stacked
 //!   on lands.
 //! - Merging is still the user's: they confirmed this chain, and a PR is
@@ -107,6 +112,17 @@ pub struct Link {
     /// What the user hadn't seen of it when they pressed (`unseen`): the chain stops there.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub unseen: String,
+    /// Its head commit as the card showed it (empty: not known, nothing to weigh).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub seen: String,
+    /// Its reviewer had agreed to that commit.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub agreed: bool,
+    /// The newer head whose changes were weighed, and whether they are others than the card's.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub weighed: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub changed: bool,
     /// Merges GitHub refused that the next look didn't explain.
     #[serde(skip_serializing_if = "is_zero")]
     pub refused: u32,
@@ -142,6 +158,59 @@ pub fn unseen(shown: &As, pr: &Pr) -> Option<String> {
 
 fn elsewhere(now: &str, shown: &str) -> String {
     format!("merges into {now} now, not into {shown} as the card showed")
+}
+
+/// What a head commit newer than the one the card showed changes.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Brings {
+    /// Merging it changes just what it did (its base was merged in).
+    Same,
+    /// Something else, but no reason to look that the card didn't show.
+    Changed,
+    /// Such a reason: "a database migration (db/migrations/0042_orders.sql)".
+    New(String),
+}
+
+/// Whether `link` goes along at a head the user didn't see: None, or what to
+/// do instead. Asked before it is merged and before anything is fixed on it.
+fn weigh(link: &mut Link, pr: &Pr, w: &dyn World, now: u64) -> Option<Do> {
+    if link.seen.is_empty() || pr.head_sha == link.seen {
+        return None;
+    }
+    // Pushed after the chain asked for a fix: taken for that fix.
+    let asked = link.fix.is_some();
+    // Waiting for the same thing since then (another wait before it doesn't count).
+    let wait = |link: &Link, why: &str, most: u64, back: &str| {
+        let since = if link.step == Step::Waiting(why.into()) { now.saturating_sub(link.since_ms) } else { 0 };
+        Some(if since >= most { Do::Back(back.into()) } else { Do::Wait(why.into()) })
+    };
+    if link.weighed != pr.head_sha {
+        match w.brings(link, pr) {
+            Err(e) => {
+                eprintln!("[merges] {}: what {} brings isn't known: {e:#}", link.key, pr.head_sha);
+                return wait(link, "GitHub is asked what its new commit changes", RECOMPUTE_MS, "GitHub couldn't say what its new commit changes");
+            }
+            Ok(Brings::New(what)) => {
+                let who = if asked { "its session's fix" } else { "a commit pushed since the merge was confirmed" };
+                return Some(Do::Back(format!("{who} brings something its card didn't show: {what}")));
+            }
+            Ok(b) => {
+                link.weighed = pr.head_sha.clone();
+                link.changed = b == Brings::Changed;
+            }
+        }
+    }
+    let review = pr.review.as_ref().filter(|r| link.changed && !r.agreed_at(&pr.head_sha))?;
+    if !asked {
+        return Some(Do::Back("it got a commit since the merge was confirmed, and its reviewer hasn't agreed to that".into()));
+    }
+    let none = "its reviewer hasn't agreed to its session's fix";
+    match review.status.as_str() {
+        // The user had confirmed it without the reviewer's word.
+        _ if !link.agreed => None,
+        "stuck" | "ended" => Some(Do::Back(none.into())),
+        _ => wait(link, "its reviewer is looking at its session's fix", FIX_MS, none),
+    }
 }
 
 /// `pr` goes into another branch than the user confirmed of `link`, and not
@@ -303,6 +372,8 @@ pub(crate) fn capital(s: &str) -> String {
 pub trait World {
     /// The PR as GitHub has it now.
     fn look(&self, key: &str) -> anyhow::Result<Pr>;
+    /// What its head commit now changes that the one the card showed didn't.
+    fn brings(&self, link: &Link, pr: &Pr) -> anyhow::Result<Brings>;
     /// Merges it, pinned to `sha` (`prs::merge`).
     fn merge(&self, pr: &Pr, sha: &str) -> Result<Pr, Refusal>;
     /// Brings its branch up to date on GitHub (`gh pr update-branch`).
@@ -364,7 +435,10 @@ pub fn tick(chain: &mut Chain, w: &dyn World, now: u64) -> Tick {
         _ if moved(&snapshot, link, &pr) => Do::Back(format!("it {}", elsewhere(&pr.base, &link.base))),
         d => {
             link.base = pr.base.clone();
-            d
+            match d {
+                Do::Merge(_) | Do::Fix(_) => weigh(link, &pr, w, now).unwrap_or(d),
+                d => d,
+            }
         }
     };
     match what {
@@ -453,6 +527,11 @@ mod tests {
         looks: RefCell<BTreeMap<u64, VecDeque<Pr>>>,
         did: RefCell<Vec<String>>,
         no_session: Vec<u64>,
+        /// What a newer head commit brings, and how often that was asked.
+        brings: RefCell<BTreeMap<String, Brings>>,
+        weighed: std::cell::Cell<u32>,
+        /// GitHub has no answer to that so many times.
+        silent: u32,
     }
 
     fn pr(n: u64, state: &str, mergeable: &str, merge_state: &str, checks: &str, sha: &str) -> Pr {
@@ -485,6 +564,13 @@ mod tests {
         fn look(&self, key: &str) -> anyhow::Result<Pr> {
             let n: u64 = key.rsplit('#').next().unwrap().parse().unwrap();
             Ok(self.now(n))
+        }
+        fn brings(&self, _: &Link, pr: &Pr) -> anyhow::Result<Brings> {
+            self.weighed.set(self.weighed.get() + 1);
+            if self.weighed.get() <= self.silent {
+                anyhow::bail!("no answer yet");
+            }
+            self.brings.borrow().get(&pr.head_sha).cloned().ok_or_else(|| anyhow::anyhow!("no answer"))
         }
         fn merge(&self, pr: &Pr, sha: &str) -> Result<Pr, Refusal> {
             self.did.borrow_mut().push(format!("merge #{} at {sha}", pr.number));
@@ -637,6 +723,96 @@ mod tests {
         let mut chain = Chain::new("m7", "d1", None, "mac", &confirmed, 0);
         run(&mut chain, &w, 0);
         assert_eq!(w.did.borrow().as_slice(), ["back #2: it merges into dev now, not into part-1 as the card showed"]);
+    }
+
+    /// PR 1 as its card showed it (head `a1`, agreed there or not), and what comes after the press.
+    fn pressed(w: &Fake, agreed: bool, looks: Vec<Pr>, brings: &[(&str, Brings)]) -> (Chain, Vec<String>, u64) {
+        w.script(1, looks);
+        *w.brings.borrow_mut() = brings.iter().map(|(sha, b)| (sha.to_string(), b.clone())).collect();
+        let mut chain = Chain::new("m9", "d1", None, "mac", &[pr(1, "open", "mergeable", "clean", "passing", "a1")], 0);
+        (chain.links[0].seen, chain.links[0].agreed) = ("a1".into(), agreed);
+        let end = run(&mut chain, w, 0);
+        let did = w.did.borrow().clone();
+        (chain, did, end)
+    }
+
+    fn at(sha: &str, state: &str, review: Option<(&str, &str)>) -> Pr {
+        let review = review.map(|(status, sha)| crate::reviews::Brief { status: status.into(), sha: sha.into(), ..Default::default() });
+        Pr { review, ..pr(1, "open", "mergeable", state, "passing", sha) }
+    }
+
+    fn migration() -> Brings {
+        Brings::New("a database migration (db/migrations/0042_orders.sql)".into())
+    }
+
+    /// A commit nobody in the chain asked for, pushed after the press and before the PR's turn.
+    #[test]
+    fn a_commit_after_the_press_goes_along_only_while_it_brings_nothing_new() {
+        let new = "back #1: a commit pushed since the merge was confirmed brings something its card didn't show: a database migration (db/migrations/0042_orders.sql)";
+        let unread = "back #1: it got a commit since the merge was confirmed, and its reviewer hasn't agreed to that";
+        for (how, brings, review, last) in [
+            ("no review", Brings::Changed, None, "landed #1 by mac"),
+            ("its reviewer agreed to it", Brings::Changed, Some(("agreed", "a2")), "landed #1 by mac"),
+            ("agreed to the one before", Brings::Changed, Some(("agreed", "a1")), unread),
+            ("being read", Brings::Changed, Some(("reviewing", "")), unread),
+            ("only its base merged in", Brings::Same, Some(("agreed", "a1")), "landed #1 by mac"),
+            ("a migration", migration(), None, new),
+            ("a migration its reviewer agreed to", migration(), Some(("agreed", "a2")), new),
+        ] {
+            let (_, did, _) = pressed(&Fake::default(), true, vec![at("a2", "clean", review)], &[("a2", brings)]);
+            assert_eq!(did.last().unwrap(), last, "{how}: {did:?}");
+            assert_eq!(did.iter().any(|d| d.starts_with("merge #1")), last.starts_with("landed"), "{how}");
+        }
+        // And one that fell behind besides: it is back before anything is asked for it, not taken for the fix.
+        let (_, did, _) = pressed(&Fake::default(), true, vec![at("a2", "behind", None)], &[("a2", migration())]);
+        assert_eq!(did, [new]);
+        // As the card showed it: nothing to weigh.
+        let w = Fake::default();
+        let (_, did, _) = pressed(&w, false, vec![at("a1", "clean", Some(("changes", "")))], &[]);
+        assert_eq!((did.last().unwrap().as_str(), w.weighed.get()), ("landed #1 by mac", 0));
+    }
+
+    /// The fix the chain asked for is seen through without a question: it waits for its reviewer.
+    /// But not past something its card didn't show.
+    #[test]
+    fn the_chains_own_fix_waits_for_its_reviewer_and_stops_at_something_new() {
+        let behind = |r| vec![at("a1", "behind", r), at("a1", "behind", r)];
+        let seen = Some(("agreed", "a1"));
+        let fixed = |w: &Fake, agreed, then: Vec<Pr>, b| {
+            let (chain, did, end) = pressed(w, agreed, behind(seen).into_iter().chain(then).collect(), &[("a2", b)]);
+            assert!(did[0].starts_with("ask t1 to fix #1"), "{did:?}");
+            (chain, did.last().unwrap().clone(), end)
+        };
+        let reading = || at("a2", "clean", Some(("reviewing", "")));
+        // Its reviewer reads the fix, then agrees: merged, and what it changes was asked once.
+        let w = Fake::default();
+        let (chain, last, _) = fixed(&w, true, vec![at("a2", "clean", seen), reading(), reading(), at("a2", "clean", Some(("agreed", "a2")))], Brings::Changed);
+        assert_eq!((last.as_str(), w.weighed.get()), ("landed #1 by mac", 1), "{chain:?}");
+        // Never: back to the user, once, after as long as a fix may take; at once when its review is over.
+        let hasnt = "back #1: its reviewer hasn't agreed to its session's fix";
+        let (_, last, end) = fixed(&Fake::default(), true, vec![reading()], Brings::Changed);
+        assert!(last == hasnt && (FIX_MS..FIX_MS + 6 * POLL_MS).contains(&end), "{last} {end}");
+        for over in ["stuck", "ended"] {
+            let (_, last, end) = fixed(&Fake::default(), true, vec![at("a2", "clean", Some((over, "")))], Brings::Changed);
+            assert!(last == hasnt && end < 6 * POLL_MS, "{over}: {last} {end}");
+        }
+        // The same change on a newer base needs nobody; nor does a PR the user confirmed without its reviewer's word.
+        assert_eq!(fixed(&Fake::default(), true, vec![at("a2", "clean", seen)], Brings::Same).1, "landed #1 by mac");
+        assert_eq!(fixed(&Fake::default(), false, vec![reading()], Brings::Changed).1, "landed #1 by mac");
+        // A new migration in it is the user's, whatever its reviewer says.
+        let (_, last, _) = fixed(&Fake::default(), true, vec![at("a2", "clean", Some(("agreed", "a2")))], migration());
+        assert_eq!(last, "back #1: its session's fix brings something its card didn't show: a database migration (db/migrations/0042_orders.sql)");
+    }
+
+    #[test]
+    fn a_new_commit_github_cant_tell_about_isnt_merged() {
+        let (_, did, end) = pressed(&Fake::default(), true, vec![at("a2", "clean", None)], &[]);
+        assert_eq!(did, ["back #1: GitHub couldn't say what its new commit changes"]);
+        assert!((RECOMPUTE_MS..RECOMPUTE_MS + 3 * POLL_MS).contains(&end), "{end}");
+        // Only that wait counts, not the time its session took for the fix before.
+        let slow = (0..RECOMPUTE_MS / POLL_MS + 4).map(|_| at("a1", "behind", None)).chain([at("a2", "clean", None)]).collect();
+        let (_, did, _) = pressed(&Fake { silent: 1, ..Default::default() }, true, slow, &[("a2", Brings::Changed)]);
+        assert_eq!(did.last().unwrap(), "landed #1 by mac", "{did:?}");
     }
 
     #[test]
