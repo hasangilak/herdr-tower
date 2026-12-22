@@ -1543,11 +1543,16 @@ and when (`at_ms`). It goes in or it is taken back, never both.
 Typed words that may ask something back ("is it tested?") are read first, a
 few seconds. `POST …/answer` returns at once: `200 {"ok": true, "id", "state":
 "answering", "reading": true}` (`"state": "open"` for a merge card, which
-stays as it is). Then one of two things happens:
+stays as it is). Then one of three things happens:
 
 - They settle the card ("yes, why not?"): it closes as answered, as ever.
 - They are a question: the card is `open` again with its choices, and its
   `asked_back` has it. The tower looks for the answer and puts it there.
+- They would settle it, but the card was put on hold meanwhile (or the answer
+  couldn't be carried out): the card is `open`, nothing new is in `asked_back`,
+  and `again` says that the answer didn't go in, with the user's words. (After a
+  hold its `at_ms` is when they typed them: tell it by a change of `again`, not
+  by a later time.)
 
 ```json
 "asked_back": [{                    // what the user asked on this card, oldest first; [] when nothing
