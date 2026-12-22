@@ -194,7 +194,7 @@ fn here_now() -> Option<BTreeMap<String, Vec<Here>>> {
     let agent = |a: &str| state["agents"].as_array().into_iter().flatten().find(|x| x["address"].as_str() == Some(a)).cloned().unwrap_or_default();
     let mut out: BTreeMap<String, Vec<Here>> = BTreeMap::new();
     for row in &rows {
-        let Some(x) = crate::missions::seen_of(row, None, None) else { continue };
+        let Some(x) = crate::missions::seen_of(row, row.whole().as_ref(), None) else { continue };
         let a = agent(&x.address);
         let job = a["jobs"].as_array().and_then(|j| j.first()).and_then(|j| j["what"].as_str()).map(String::from);
         out.entry(x.space.clone()).or_default().push(Here { address: x.address, name: x.name, status: x.status, job, queued: a["queued"].as_u64().unwrap_or(0) as usize });

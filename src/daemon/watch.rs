@@ -104,18 +104,17 @@ impl Seen {
 /// Whether a row of `hc ls` says something the radar doesn't know: a
 /// terminal it hasn't seen (or has never read whole), or one whose status,
 /// turn or liveness moved without an event saying so.
-fn row_news(known: Option<&Seen>, row: &Value) -> bool {
+fn row_news(known: Option<&Seen>, row: &hc::Row) -> bool {
     let Some(s) = known else { return true };
-    let live = row["state"].as_str().is_none_or(|x| x == "live");
-    s.created_ms.is_none() || s.live != live || s.status != hc::status(row) || hc::turn(row).is_some_and(|n| s.turn != Some(n))
+    s.created_ms.is_none() || s.live != row.live || s.status != row.status() || row.turn.is_some_and(|n| s.turn != Some(n))
 }
 
 /// Whether that terminal is read whole now: for news, or because an answer
 /// waits for it (`waits`) while its row says it is ready. Only a whole look
 /// says since when, and an answer older than half an hour goes in on nothing
 /// less: one look that failed as the turn ended isn't the last.
-fn read_whole(known: Option<&Seen>, row: &Value, waits: bool) -> bool {
-    row_news(known, row) || waits && hc::status(row).ready()
+fn read_whole(known: Option<&Seen>, row: &hc::Row, waits: bool) -> bool {
+    row_news(known, row) || waits && row.status().ready()
 }
 
 /// Terminals the brain asked to hear about, what each was last seen doing,
@@ -408,6 +407,18 @@ pub fn start(shared: Shared, mouth: Mouth, alerts: Alerts, watches: Watches, ask
     thread::Builder::new().name("remote".into()).spawn(move || r.poll_remote()).ok();
 }
 
+/// How a session stood before this look, and at which turn: as the radar knew
+/// it (`before`), else as its watch has it. On another machine a row is all
+/// that was known of one nobody watched, up to a poll old: there it is how it
+/// stood when the watch was `set`.
+fn stood(machine: Option<&str>, before: Option<&Seen>, set: Option<&Watch>, watch: Option<&Watch>) -> (SessionStatus, Option<u64>) {
+    let row_only = machine.is_some() && before.is_none_or(|b| b.app.is_empty());
+    let set = set.filter(|_| row_only);
+    let was = set.map(|w| w.last.clone()).or_else(|| before.map(|b| b.status.clone())).or_else(|| watch.map(|w| w.last.clone())).unwrap_or_default();
+    let turn = set.and_then(|w| w.turn).or_else(|| before.and_then(|b| b.turn)).or_else(|| watch.and_then(|w| w.turn));
+    (was, turn)
+}
+
 impl Radar {
     /// `hc events`, restarted whenever it ends. Each event carries Herdr's
     /// sequence number: a gap (events missed) or a restarted stream means
@@ -463,7 +474,7 @@ impl Radar {
             for t in list {
                 self.observe(t, None, !first);
             }
-            self.drop_missing_local(list);
+            self.drop_missing_local(list.iter().filter(|t| t["state"].as_str().is_none_or(|s| s == "live")).filter_map(|t| t["address"].as_str().map(String::from)).collect());
             self.publish();
             return;
         }
@@ -535,7 +546,7 @@ impl Radar {
         match hc::list_on(None) {
             Ok(list) => {
                 for row in &list {
-                    let Some(address) = row["address"].as_str() else { continue };
+                    let address = row.address.as_str();
                     let known = lock(&self.seen).get(address).cloned();
                     if !read_whole(known.as_ref(), row, self.asks.answer_waits(address)) {
                         continue;
@@ -547,11 +558,11 @@ impl Radar {
                         hc::Lookup::Unreachable(e) => {
                             eprintln!("[radar] {address}: couldn't re-read it ({e}); going by its row");
                             if let Some(mut t) = self.with_event(address, "", &Value::Null) {
-                                match hc::status_word(row) {
-                                    Some(word) => t["status"]["state"] = word.into(),
+                                match &row.status {
+                                    Some(word) => t["status"]["state"] = word.as_str().into(),
                                     None => t["status"] = Value::Null,
                                 }
-                                if let Some(n) = hc::turn(row) {
+                                if let Some(n) = row.turn {
                                     t["turn"] = n.into();
                                 }
                                 self.observe(&t, None, true);
@@ -559,21 +570,16 @@ impl Radar {
                         }
                     }
                 }
-                self.drop_missing_local(&list);
+                self.drop_missing_local(list.iter().filter(|t| t.live).map(|t| t.address.clone()).collect());
                 self.publish();
             }
             Err(e) => eprintln!("[radar] hc ls: {e:#}"),
         }
     }
 
-    /// The local terminals the radar knows that aren't in `list` (all of this
-    /// machine's live ones) have ended.
-    fn drop_missing_local(&self, list: &[Value]) {
-        let live: HashSet<String> = list
-            .iter()
-            .filter(|t| t["state"].as_str().is_none_or(|s| s == "live"))
-            .filter_map(|t| t["address"].as_str().map(String::from))
-            .collect();
+    /// The local terminals the radar knows that aren't among `live` (all of
+    /// this machine's live ones) have ended.
+    fn drop_missing_local(&self, live: HashSet<String>) {
         let gone: Vec<String> = lock(&self.seen).keys().filter(|k| !k.contains('/') && !live.contains(*k)).cloned().collect();
         for g in gone {
             self.gone(&g);
@@ -654,14 +660,29 @@ impl Radar {
                 self.resync_local();
             }
             let machines = if self.alerts.remote_poll_secs == 0 { vec![] } else { hc::machines() };
+            let mut read: HashSet<String> = HashSet::new();
             for m in machines {
                 match hc::list_on(Some(&m)) {
                     Ok(list) => {
                         let announce = first.contains_key(&m);
                         first.insert(m.clone(), true);
-                        let live: Vec<String> = list.iter().filter_map(|t| t["address"].as_str().map(String::from)).collect();
-                        for t in &list {
-                            self.observe(t, Some(&m), announce);
+                        let live: Vec<String> = list.iter().map(|t| t.address.clone()).collect();
+                        for row in &list {
+                            // A watched one is read whole, each time: a row there doesn't say which program
+                            // reports, and without that nothing would be told of it.
+                            if self.watches.watched(&row.address) {
+                                read.insert(row.address.clone());
+                                if let Some(t) = row.whole() {
+                                    self.observe(&t, Some(&m), announce);
+                                }
+                            } else {
+                                // Not any more: a row there can't say that only background work is left, so
+                                // what the whole looks told of it goes with the watch.
+                                if let Some(s) = lock(&self.seen).get_mut(&row.address) {
+                                    s.app.clear();
+                                }
+                                self.observe(&row.thin(), Some(&m), announce);
+                            }
                         }
                         // Terminals that went away there.
                         let prefix = format!("{m}/");
@@ -679,11 +700,9 @@ impl Radar {
             for w in self.watches.all().into_iter().filter(|w| !w.contains('/')) {
                 self.trust_check(&w);
             }
-            // A watched remote terminal may sit on a machine not listed yet.
-            for w in self.watches.remote() {
-                if !lock(&self.seen).contains_key(&w)
-                    && let Some(t) = hc::get(&w)
-                {
+            // A watched remote terminal may sit on a machine that isn't listed (yet), or none is polled.
+            for w in self.watches.remote().into_iter().filter(|w| !read.contains(w)) {
+                if let Some(t) = hc::get(&w) {
                     let m = w.split('/').next().map(String::from);
                     self.observe(&t, m.as_deref(), true);
                 }
@@ -734,6 +753,8 @@ impl Radar {
         if is_voice || app.is_empty() {
             return;
         }
+        // (Before the watch notes this look.)
+        let set = self.watches.watch(&address);
         // A test session (the tower's own fixtures): seen, never announced.
         if left_alone(t) {
             if live && status != SessionStatus::Starting {
@@ -785,12 +806,8 @@ impl Radar {
         // First sight of a watched session (a machine just reached, a start):
         // how it stood when the watch was set.
         let watch = self.watches.watch(&address);
-        let was = match &before {
-            Some(b) => b.status.clone(),
-            None => watch.as_ref().map(|w| w.last.clone()).unwrap_or_default(),
-        };
+        let (was, before_turn) = stood(machine, before.as_ref(), set.as_ref(), watch.as_ref());
         // A turn that ended since the last look, even if nobody saw it working.
-        let before_turn = before.as_ref().and_then(|b| b.turn).or_else(|| watch.as_ref().and_then(|w| w.turn));
         let turned = matches!((before_turn, turn), (Some(a), Some(b)) if b > a) && status.ready();
         let now = crate::history::now_ms();
         // Each turn looked at, kept for the next start.
@@ -1238,6 +1255,7 @@ impl Radar {
         thread::sleep(Duration::from_secs(2));
         let mut now: BTreeMap<String, Now> = BTreeMap::new();
         let mut facts: HashMap<String, Value> = HashMap::new();
+        let mut called: HashMap<String, (String, Option<String>)> = HashMap::new();
         let mut reached: Vec<String> = vec![];
         let mut lists = vec![(None, hc::list_on(None))];
         if before.watches.keys().any(|k| k.contains('/')) || self.alerts.remote_poll_secs > 0 {
@@ -1249,12 +1267,17 @@ impl Radar {
         for (m, list) in lists {
             let Ok(list) = list else { continue };
             reached.push(m.map(|m| format!("{m}/")).unwrap_or_default());
-            for t in list {
-                let Some(a) = t["address"].as_str().map(String::from) else { continue };
+            for row in list {
+                let a = row.address.clone();
+                // Each session here is read whole: a row says neither its name and space as the user knows them,
+                // nor when its terminal was made, nor that only background work is left of its turn.
+                let whole = if a.contains('/') || row.status.is_none() && !before.watches.contains_key(&a) { None } else { row.whole() };
+                called.insert(a.clone(), whole.as_ref().map_or_else(|| (hc::spoken_name(&row.thin()), row.space().map(String::from)), |t| (hc::spoken_name(t), crate::spaces::space_of(t))));
+                let t = whole.unwrap_or_else(|| row.thin());
                 now.insert(
                     a.clone(),
                     Now {
-                        live: t["state"].as_str().is_none_or(|s| s == "live"),
+                        live: row.live,
                         status: hc::status(&t),
                         created_ms: hc::created_ms(&t),
                         turn: hc::turn(&t),
@@ -1285,8 +1308,8 @@ impl Radar {
             self.asks.finished(a, &t, self.waiting.clone());
         }
         eprintln!("[radar] start: {} watch(es), {} open job(s), {} owed", before.watches.len(), jobs.len(), owed.len());
-        let name_of = |a: &str| facts.get(a).map(hc::spoken_name).unwrap_or_else(|| a.to_string());
-        let space_of = |a: &str| facts.get(a).and_then(crate::spaces::space_of);
+        let name_of = |a: &str| called.get(a).map_or_else(|| a.to_string(), |(name, _)| name.clone());
+        let space_of = |a: &str| called.get(a).and_then(|(_, space)| space.clone());
         for o in owed {
             match o {
                 Owed::Watch { address, status, was } => {
@@ -1501,8 +1524,11 @@ mod tests {
 
     #[test]
     fn a_row_of_hc_ls_never_blanks_what_an_event_told() {
-        use super::{Seen, read_whole, row_news};
+        use super::Seen;
         use crate::hc::SessionStatus;
+        // (Each row here is one that `hc ls` could print: `hc::row` refuses another.)
+        let row_news = |known: Option<&Seen>, row: &serde_json::Value| super::row_news(known, &crate::hc::row(row.clone()));
+        let read_whole = |known: Option<&Seen>, row: &serde_json::Value, waits: bool| super::read_whole(known, &crate::hc::row(row.clone()), waits);
         // As `hc get` and the snapshot of `hc events` have a terminal.
         let whole = json!({
             "address": "t7", "name": null, "state": "live", "created_ms": 5000, "turn": 3, "cwd": "/w",
@@ -1559,6 +1585,23 @@ mod tests {
         let far_row = json!({ "address": "vps/t2", "name": "api", "agent": "codex", "state": "live", "status": "done", "turn": 1 });
         let after = Seen::of(&far_row, Some("vps"), Some(&far));
         assert_eq!((after.name.as_str(), after.app.as_str(), after.status.clone()), ("api on vps", "codex", SessionStatus::Done));
+        // Alone such a row names no program, and nothing would be told of it: a watched one is read whole (`poll_remote`).
+        assert_eq!(Seen::of(&far_row, Some("vps"), None).app, "");
+    }
+
+    /// The last row of a session on another machine can be older than the
+    /// watch on it: a turn that ended in between isn't the watched one's end.
+    #[test]
+    fn a_session_on_another_machine_stood_as_when_its_watch_was_set() {
+        use super::{Seen, SessionStatus, Watch, stood};
+        let row = Seen::of(&json!({ "address": "vps/t2", "agent": "claude-code", "cwd": "/w/shop", "state": "live", "status": "working", "turn": 4, "where": "Shop / menu" }), Some("vps"), None);
+        let whole = Seen::of(&json!({ "address": "vps/t2", "state": "live", "status": { "app": "claude-code", "state": "working" }, "turn": 5, "labels": {} }), Some("vps"), Some(&row));
+        let set = Watch { last: SessionStatus::Idle, turn: Some(5), ..Default::default() };
+        assert_eq!(stood(Some("vps"), Some(&row), Some(&set), Some(&set)), (SessionStatus::Idle, Some(5)));
+        // Once it was read whole, that is newer; and here the radar's own looks are.
+        assert_eq!(stood(Some("vps"), Some(&whole), Some(&set), Some(&set)), (SessionStatus::Working, Some(5)));
+        assert_eq!(stood(None, Some(&row), Some(&set), Some(&set)), (SessionStatus::Working, Some(4)));
+        assert_eq!((stood(None, None, None, Some(&set)), stood(None, None, None, None)), ((SessionStatus::Idle, Some(5)), (SessionStatus::Starting, None)));
     }
 
     #[test]

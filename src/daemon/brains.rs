@@ -846,7 +846,7 @@ mod tests {
         mark_missions(&mut missions, &BTreeMap::new());
         assert!(missions["spaces"][0]["tower"].is_null());
         // The brain itself is never one of a mission's sessions.
-        assert!(crate::missions::seen_of(&json!({ "address": "t12", "name": "tower-sandbox", "state": "live", "status": "idle", "where": "Sandbox / tower-sandbox" }), None, None).is_none());
+        assert!(crate::missions::seen_of(&crate::hc::row(json!({ "address": "t12", "name": "tower-sandbox", "state": "live", "status": "idle", "where": "Sandbox / tower-sandbox" })), None, None).is_none());
     }
 
     #[test]

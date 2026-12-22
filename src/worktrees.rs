@@ -767,10 +767,16 @@ pub fn remove(place: &Place) -> Removal {
 /// nothing would be lost (`remove`), and with it its branch when
 /// `branch_too` (made with it): `dirty` found no commit only there.
 pub fn take_back(place: &Place, branch_too: bool) -> Removal {
-    take_back_among(place, branch_too, &hc::list_on(None).unwrap_or_default())
+    match hc::wholes() {
+        Ok(all) => take_back_among(place, branch_too, &all),
+        Err(_) => Removal::Kept(NOBODY_SAYS.into()),
+    }
 }
 
-/// `take_back`, `terminals` being the live ones (`hc ls`): one working in
+/// Why a worktree stays while Herdr doesn't answer.
+pub const NOBODY_SAYS: &str = "Herdr didn't say whether a session works in it";
+
+/// `take_back`, `terminals` being the live ones (`hc::wholes`): one working in
 /// it keeps it (Herdr made its session after all, late).
 pub fn take_back_among(place: &Place, branch_too: bool, terminals: &[serde_json::Value]) -> Removal {
     if let Some(who) = used_by(place, terminals) {
@@ -783,7 +789,7 @@ pub fn take_back_among(place: &Place, branch_too: bool, terminals: &[serde_json:
     r
 }
 
-/// The live terminal among `terminals` (each as `hc get` or `hc ls` has it)
+/// The live terminal among `terminals` (each as `hc get` has it)
 /// that works in a worktree: it runs in that folder or under it, or was
 /// given it by the tower (its label). Its name, else its address.
 pub fn used_by(place: &Place, terminals: &[Value]) -> Option<String> {
@@ -881,9 +887,8 @@ pub fn handed_ports() -> BTreeSet<u16> {
     hc::list_on(None)
         .unwrap_or_default()
         .iter()
-        .filter(|t| t["state"].as_str().is_none_or(|s| s == "live"))
-        .filter_map(|t| t["address"].as_str())
-        .filter_map(hc::get)
+        .filter(|t| t.live)
+        .filter_map(hc::Row::whole)
         .filter_map(|t| given(&t).port)
         .collect()
 }
@@ -1102,7 +1107,7 @@ pub(crate) mod tests {
         let made = ensure(&repo, "Bug totals").unwrap().unwrap();
         assert!(made.fresh && made.branch_made);
         // A session working in it after all (Herdr made it late): kept.
-        let late = [serde_json::json!({ "address": "t9", "name": "bug-totals-shop", "cwd": made.place.path })];
+        let late = [serde_json::json!({ "address": "t9", "labels": { "tower.name": "bug-totals-shop" }, "cwd": made.place.path })];
         assert_eq!(take_back_among(&made.place, true, &late), Removal::Kept("bug-totals-shop works in it".into()));
         assert_eq!(take_back_among(&made.place, made.branch_made, &[]), Removal::Removed);
         assert!(!Path::new(&made.place.path).exists(), "its folder is gone");

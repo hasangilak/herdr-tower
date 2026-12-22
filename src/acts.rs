@@ -458,14 +458,14 @@ impl Outcome {
 /// What undoing touches: Herdr's terminals, git worktrees, the tower's own books.
 pub trait Hands {
     /// The session the act opened still runs: a live terminal at its
-    /// address that is the one it opened (`same_terminal`).
-    fn runs(&self, session: &Opened) -> bool;
+    /// address that is the one it opened (`same_terminal`). None: Herdr didn't say.
+    fn runs(&self, session: &Opened) -> Option<bool>;
     /// Why taking a worktree away would lose something (None: nothing would).
     fn dirty(&self, place: &Place) -> Option<String>;
-    /// The agent sessions in a space now (addresses), brains aside.
-    fn in_space(&self, space: &str) -> Vec<String>;
-    /// A live session other than `mine` works in that worktree.
-    fn shared(&self, place: &Place, mine: &[String]) -> bool;
+    /// The agent sessions in a space now (addresses), brains aside. None: Herdr didn't say.
+    fn in_space(&self, space: &str) -> Option<Vec<String>>;
+    /// Why that worktree isn't free: a live session other than `mine` works in it, or nobody can say.
+    fn shared(&self, place: &Place, mine: &[String]) -> Option<&'static str>;
     /// Drops what the tower holds for a session: its task, what waits for it in the queue, its watch.
     fn forget(&self, session: &Opened);
     /// Ends a session's terminal.
@@ -490,6 +490,13 @@ pub fn holds(act: &Act, h: &dyn Hands) -> Vec<Hold> {
     out
 }
 
+/// Why a worktree stays: somebody else is in it.
+pub const SHARED: &str = "another session works there";
+/// Why a worktree stays: a terminal without a session is still open in it.
+pub const PROGRAM_THERE: &str = "a terminal is still open there";
+/// Why nothing was undone: whether its sessions still run can't be told.
+pub const NO_ANSWER: &str = "Herdr doesn't answer, so nothing was undone. Try again in a moment";
+
 /// Undoes an act: ends the sessions it opened and takes away the worktrees
 /// it made for them (each only when nothing in it would be lost), or closes
 /// the space it made when nothing else is in it. Refused while work would be
@@ -505,11 +512,19 @@ pub fn undo(act: &Act, force: bool, h: &dyn Hands) -> Result<Outcome, Refused> {
     }
     // What it opened and still runs. A terminal that has its address now but isn't
     // the one it opened is somebody else's: never ended, never forgotten.
-    let running: Vec<&Opened> = act.sessions.iter().filter(|s| h.runs(s)).collect();
+    let mut running: Vec<&Opened> = vec![];
+    for s in &act.sessions {
+        if h.runs(s).ok_or_else(|| Refused::Failed(NO_ANSWER.into()))? {
+            running.push(s);
+        }
+    }
     let mine: Vec<String> = running.iter().map(|s| s.address.clone()).collect();
     let mut out = Outcome::default();
-    // The space it made, with nothing in it but what it opened: closed whole.
-    let whole = act.space.as_deref().filter(|sp| act.space_made && !sp.is_empty() && h.in_space(sp).iter().all(|a| mine.contains(a)));
+    // The space it made, with nothing in it but what it opened: closed whole. (Nobody can say what
+    // is in it: only what it opened is ended.)
+    let made = act.space.as_deref().filter(|sp| act.space_made && !sp.is_empty());
+    let there = made.map(|sp| h.in_space(sp));
+    let whole = made.filter(|_| there.iter().flatten().flatten().all(|a| mine.contains(a)) && there != Some(None));
     if let Some(space) = whole {
         for s in &running {
             h.forget(s);
@@ -549,8 +564,8 @@ pub fn undo(act: &Act, force: bool, h: &dyn Hands) -> Result<Outcome, Refused> {
                 continue;
             }
             seen.push(&w.path);
-            if h.shared(w, &mine) {
-                out.kept_worktrees.push((w.path.clone(), "another session works there".into()));
+            if let Some(why) = h.shared(w, &mine) {
+                out.kept_worktrees.push((w.path.clone(), why.into()));
                 continue;
             }
             match h.remove(act.space.as_deref(), w) {
@@ -567,6 +582,9 @@ pub fn undo(act: &Act, force: bool, h: &dyn Hands) -> Result<Outcome, Refused> {
             format!("Closed it. Kept {}: {}.", if kept.len() == 1 { "its worktree" } else { "these worktrees" }, list.join("; "))
         }
     };
+    if there == Some(None) {
+        out.closing += " Its space stays: Herdr doesn't say who else is in it.";
+    }
     Ok(out)
 }
 
@@ -596,22 +614,26 @@ pub mod tests {
         dirty: Vec<(&'static str, &'static str)>,
         others: Vec<&'static str>,
         shared: Vec<&'static str>,
+        /// Herdr doesn't say who is in a space.
+        silent: bool,
+        /// Herdr doesn't answer at all.
+        away: bool,
         wont_end: Vec<&'static str>,
         did: RefCell<Vec<String>>,
     }
 
     impl Hands for Fake {
-        fn runs(&self, s: &Opened) -> bool {
-            !self.dead.contains(&s.address.as_str()) && !self.replaced.contains(&s.address.as_str())
+        fn runs(&self, s: &Opened) -> Option<bool> {
+            (!self.away).then(|| !self.dead.contains(&s.address.as_str()) && !self.replaced.contains(&s.address.as_str()))
         }
         fn dirty(&self, place: &Place) -> Option<String> {
             self.dirty.iter().find(|(p, _)| place.path.ends_with(p)).map(|(_, why)| why.to_string())
         }
-        fn in_space(&self, _space: &str) -> Vec<String> {
-            self.others.iter().map(|s| s.to_string()).collect()
+        fn in_space(&self, _space: &str) -> Option<Vec<String>> {
+            (!self.silent).then(|| self.others.iter().map(|s| s.to_string()).collect())
         }
-        fn shared(&self, place: &Place, _mine: &[String]) -> bool {
-            self.shared.iter().any(|p| place.path.ends_with(p))
+        fn shared(&self, place: &Place, _mine: &[String]) -> Option<&'static str> {
+            self.shared.iter().any(|p| place.path.ends_with(p)).then_some(SHARED)
         }
         fn forget(&self, s: &Opened) {
             self.did.borrow_mut().push(format!("forget {}", s.address));
@@ -885,5 +907,15 @@ pub mod tests {
         let joined = Act { space_made: false, ..launch.clone() };
         let h = Fake { others: vec!["t5", "t6"], ..Default::default() };
         assert!(!undo(&joined, false, &h).unwrap().space_closed);
+        // Herdr doesn't say who is in it: only what it opened is ended, not the whole space.
+        let h = Fake { silent: true, ..Default::default() };
+        let out = undo(&launch, false, &h).unwrap();
+        assert_eq!((out.space_closed, out.ended.clone()), (false, vec!["t5".to_string(), "t6".to_string()]));
+        assert!(!h.did.borrow().iter().any(|d| d.starts_with("close")), "{:?}", h.did.borrow());
+        assert!(out.closing.ends_with("Its space stays: Herdr doesn't say who else is in it."), "{}", out.closing);
+        // Nor whether they run: nothing is touched, and it can be undone later.
+        let h = Fake { away: true, ..Default::default() };
+        assert!(matches!(undo(&launch, true, &h), Err(Refused::Failed(why)) if why == NO_ANSWER));
+        assert!(h.did.borrow().is_empty());
     }
 }

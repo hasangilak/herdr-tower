@@ -368,29 +368,122 @@ pub fn machines() -> Vec<String> {
     v["machines"].as_array().map(|a| a.iter().filter_map(|m| m["name"].as_str().map(String::from)).collect()).unwrap_or_default()
 }
 
-/// The live terminals on one machine (`None`: this one), each with its full
-/// address (`vps/t3` for another machine).
-pub fn list_on(machine: Option<&str>) -> Result<Vec<Value>> {
-    let v = match machine {
-        None => json(&["ls"])?,
-        Some(m) => {
-            let out = run(&["exec", "--on", m, "--", "hc", "ls", "--json"])?;
-            if out.code != 0 {
-                bail!("{m}: {}", out.stderr.trim());
+/// A line of `hc ls`: all it says of a terminal. It is short: neither the
+/// name `tower start --space` gave a session (a label, as its worktree, its
+/// role and its space's tests are), nor which program reports its status, nor
+/// the line under that (only background work left: `status_word`), nor what
+/// runs in it, nor when it was made. Who wants to know one of those reads it
+/// whole (`whole`): asked of the row it would always be missing.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Row {
+    /// With its machine (`vps/t3`) when that is another one.
+    pub address: String,
+    /// The program that reports a status, else the one that runs.
+    pub agent: String,
+    pub cwd: String,
+    pub live: bool,
+    /// Herdr's word. None: a plain program, or an agent that reports none yet.
+    pub status: Option<String>,
+    pub turn: Option<u64>,
+    /// `<space> / <tab>`, empty in no space.
+    pub place: String,
+    /// Its own name (`hc run --name`): a brain's, a reviewer's.
+    pub name: Option<String>,
+    pub machine: Option<String>,
+}
+
+impl Row {
+    fn of(v: &Value, machine: Option<&str>) -> Option<Row> {
+        let text = |k: &str| v[k].as_str().filter(|s| !s.is_empty()).map(String::from);
+        let address = text("address")?;
+        Some(Row {
+            address: machine.map_or_else(|| address.clone(), |m| format!("{m}/{address}")),
+            agent: text("agent").unwrap_or_default(),
+            cwd: text("cwd").unwrap_or_default(),
+            live: v["state"].as_str().is_none_or(|s| s == "live"),
+            status: text("status"),
+            turn: v["turn"].as_u64(),
+            place: text("where").unwrap_or_default(),
+            name: text("name"),
+            machine: machine.map(String::from),
+        })
+    }
+
+    pub fn status(&self) -> SessionStatus {
+        self.status.as_deref().map(SessionStatus::parse).unwrap_or_default()
+    }
+
+    /// The space it is in.
+    pub fn space(&self) -> Option<&str> {
+        self.place.split(" / ").next().map(str::trim).filter(|s| !s.is_empty())
+    }
+
+    /// Everything Herdr knows of it (None: it is gone, or hc didn't answer).
+    pub fn whole(&self) -> Option<Value> {
+        get(&self.address)
+    }
+
+    /// As a record with no more in it than this, for what reads both and
+    /// knows that the rest is missing.
+    pub fn thin(&self) -> Value {
+        let mut v = serde_json::json!({ "address": self.address, "agent": self.agent, "cwd": self.cwd, "state": if self.live { "live" } else { "finished" } });
+        let more = [("status", &self.status), ("name", &self.name), ("machine", &self.machine), ("where", &Some(self.place.clone()).filter(|p| !p.is_empty()))];
+        for (k, text) in more {
+            if let Some(text) = text {
+                v[k] = text.as_str().into();
             }
-            serde_json::from_str(out.stdout.trim()).with_context(|| format!("{m}: hc ls printed {}", out.stdout.trim()))?
         }
-    };
-    let mut list = v["terminals"].as_array().cloned().unwrap_or_default();
-    if let Some(m) = machine {
-        for t in &mut list {
-            if let Some(a) = t["address"].as_str() {
-                t["address"] = Value::String(format!("{m}/{a}"));
-            }
-            t["machine"] = Value::String(m.to_string());
+        if let Some(n) = self.turn {
+            v["turn"] = n.into();
+        }
+        v
+    }
+}
+
+/// The live terminals here, each whole. An error when hc didn't answer for
+/// the list or for one of them: then nobody can say who isn't there.
+pub fn wholes() -> Result<Vec<Value>> {
+    whole_of(&list_on(None)?, &lookup)
+}
+
+fn whole_of(rows: &[Row], look: &dyn Fn(&str) -> Lookup) -> Result<Vec<Value>> {
+    let mut all = vec![];
+    for r in rows.iter().filter(|r| r.live) {
+        match look(&r.address) {
+            Lookup::Found(t) => all.push(t),
+            Lookup::Gone => {}
+            Lookup::Unreachable(e) => bail!("{}: {e}", r.address),
         }
     }
-    Ok(list)
+    Ok(all)
+}
+
+/// The live terminals on one machine (`None`: this one), a row each.
+pub fn list_on(machine: Option<&str>) -> Result<Vec<Row>> {
+    let there: Vec<&str> = machine.map(|m| vec!["exec", "--on", m, "--", "hc"]).unwrap_or_default();
+    let out = run(&[there.as_slice(), &["ls", "--json"]].concat())?;
+    rows_in(&out, machine).with_context(|| format!("listing the terminals{}", machine.map(|m| format!(" on {m}")).unwrap_or_default()))
+}
+
+/// The rows of what `hc ls` answered. Only its own word that all went well
+/// makes an empty list "none is there": an error, or no answer, doesn't.
+fn rows_in(out: &Output, machine: Option<&str>) -> Result<Vec<Row>> {
+    let v: Value = serde_json::from_str(out.stdout.trim()).unwrap_or(Value::Null);
+    if out.code != 0 || !v.is_object() || !v["error"].is_null() {
+        bail!("hc ls failed: {}{}", out.stderr.trim(), out.stdout.trim());
+    }
+    Ok(v["terminals"].as_array().into_iter().flatten().filter_map(|t| Row::of(t, machine)).collect())
+}
+
+/// A row for a test, from what `hc ls` prints: nothing it doesn't print can
+/// be in it, or the test would prove what never happens.
+#[cfg(test)]
+pub fn row(v: Value) -> Row {
+    const HAS: [&str; 9] = ["address", "agent", "cwd", "state", "status", "turn", "where", "name", "machine"];
+    let more: Vec<&String> = v.as_object().unwrap().keys().filter(|k| !HAS.contains(&k.as_str())).collect();
+    assert!(more.is_empty() && (v["status"].is_null() || v["status"].is_string()), "hc ls doesn't say {more:?}, and its status is a word: {v}");
+    let row = Row::of(&v, None).unwrap();
+    Row { machine: v["machine"].as_str().map(String::from), ..row }
 }
 
 /// Pastes text into a terminal and presses Enter (one writer at a time; text
@@ -430,6 +523,33 @@ pub fn clean(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A row of `hc ls` has nine things and no more; the rest is only in the whole record.
+    #[test]
+    fn a_row_of_hc_ls_has_only_what_it_says() {
+        use serde_json::json;
+        let said = json!({ "address": "t5", "agent": "claude-code", "cwd": "/w/shop", "state": "live", "status": "working", "turn": 3, "where": "Shop / shop-menu" });
+        let r = row(said.clone());
+        assert_eq!((r.address.as_str(), r.space(), r.status(), r.turn, r.live, r.name.as_deref()), ("t5", Some("Shop"), SessionStatus::Working, Some(3), true, None));
+        assert_eq!(r.thin(), said, "nothing is added to it");
+        let far = Row::of(&said, Some("vps")).unwrap();
+        assert_eq!((far.address.as_str(), far.machine.as_deref()), ("vps/t5", Some("vps")));
+        let shell = row(json!({ "address": "t6", "agent": "zsh", "cwd": "/w", "state": "finished" }));
+        assert_eq!((shell.live, shell.space(), shell.status.as_deref(), shell.thin()["where"].is_null()), (false, None, None, true));
+        for wrong in [json!({ "address": "t5", "labels": {} }), json!({ "address": "t5", "status": { "app": "codex" } }), json!({ "address": "t5", "title": "x" })] {
+            assert!(std::panic::catch_unwind(|| row(wrong)).is_err(), "a test can't hand in what hc ls never says");
+        }
+    }
+
+    /// Who is there is only said when Herdr answered for each.
+    #[test]
+    fn the_whole_records_are_all_of_them_or_none() {
+        use serde_json::json;
+        let rows = ["t1", "t2", "t3"].map(|a| row(json!({ "address": a, "state": if a == "t3" { "finished" } else { "live" } })));
+        let look = |a: &str| if a == "t1" { Lookup::Found(json!({ "address": a, "labels": { "tower.name": "menu" } })) } else { Lookup::Gone };
+        assert_eq!(whole_of(&rows, &look).unwrap().iter().filter_map(name).collect::<Vec<_>>(), ["menu"], "one that ended meanwhile isn't there");
+        assert!(whole_of(&rows, &|a| if a == "t2" { Lookup::Unreachable("busy".into()) } else { look(a) }).is_err());
+    }
 
     #[test]
     fn a_turn_over_with_a_shell_left_running_is_done() {
@@ -533,5 +653,20 @@ mod tests {
         let mut cmd = Command::new("echo");
         cmd.arg("hi");
         assert_eq!(output_within(cmd, "echo", Duration::from_secs(5)).unwrap().stdout, "hi\n");
+    }
+
+    /// No answer, or an error, isn't "no terminals"; an answer that leaves them out is.
+    #[test]
+    fn a_machine_without_terminals_answers_all_the_same() {
+        let out = |code: i32, stdout: &str, stderr: &str| Output { code, stdout: stdout.into(), stderr: stderr.into() };
+        assert_eq!(rows_in(&out(0, r#"{"terminals":[]}"#, ""), None).unwrap().len(), 0);
+        assert_eq!(rows_in(&out(0, r#"{"hidden_finished":0}"#, ""), Some("vps")).unwrap().len(), 0);
+        let one = r#"{"terminals":[{"address":"t5","agent":"claude","state":"live"}]}"#;
+        assert_eq!(rows_in(&out(0, one, ""), Some("vps")).unwrap()[0].address, "vps/t5");
+        // (hc prints its error on stderr.)
+        assert!(rows_in(&out(1, "", r#"{"error":{"message":"no core"}}"#), None).is_err_and(|e| format!("{e:#}").contains("no core")));
+        for silent in [out(0, "", ""), out(1, "{}", ""), out(1, r#"{"terminals":[]}"#, ""), out(0, r#"{"error":{"message":"no core"}}"#, "")] {
+            assert!(rows_in(&silent, None).is_err());
+        }
     }
 }

@@ -1546,7 +1546,7 @@ mod tests {
 
     #[test]
     fn r24_a_free_session_has_no_role_and_nothing_to_do() {
-        let seen = |status: &str| crate::missions::seen_of(&serde_json::json!({ "address": "t9", "status": status, "where": "cart / api", "name": "api" }), None, None).unwrap();
+        let seen = |status: &str| crate::missions::seen_of(&crate::hc::row(serde_json::json!({ "address": "t9", "status": status, "where": "cart / api", "name": "api" })), None, None).unwrap();
         let t = |labels: serde_json::Value| serde_json::json!({ "address": "t9", "name": "api", "labels": labels });
         let plain = t(serde_json::json!({ "tower.name": "api" }));
         assert!(free(&plain, &seen("idle"), false) && free(&plain, &seen("done"), false) && !free(&plain, &seen("idle"), true));

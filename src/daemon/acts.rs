@@ -223,8 +223,12 @@ pub struct Real<'a> {
 }
 
 impl Hands for Real<'_> {
-    fn runs(&self, s: &Opened) -> bool {
-        hc::get(&s.address).is_some_and(|t| t["state"] == "live" && crate::acts::same_terminal(s, &t))
+    fn runs(&self, s: &Opened) -> Option<bool> {
+        match hc::lookup(&s.address) {
+            hc::Lookup::Found(t) => Some(t["state"] == "live" && crate::acts::same_terminal(s, &t)),
+            hc::Lookup::Gone => Some(false),
+            hc::Lookup::Unreachable(_) => None,
+        }
     }
 
     fn dirty(&self, place: &Place) -> Option<String> {
@@ -237,25 +241,28 @@ impl Hands for Real<'_> {
         }
     }
 
-    fn in_space(&self, space: &str) -> Vec<String> {
-        let get = |a: &str| hc::get(a);
-        crate::missions::scan(&get, &|_| None)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|s| s.space.trim().eq_ignore_ascii_case(space.trim()))
-            .map(|s| s.address)
-            .collect()
+    fn in_space(&self, space: &str) -> Option<Vec<String>> {
+        crate::missions::in_space(space)
     }
 
-    fn shared(&self, place: &Place, mine: &[String]) -> bool {
-        hc::list_on(None)
-            .unwrap_or_default()
-            .iter()
-            .filter(|t| t["state"].as_str().is_none_or(|s| s == "live"))
-            .filter_map(|t| t["address"].as_str())
-            .filter(|a| !mine.iter().any(|m| m == a))
-            .filter_map(hc::get)
-            .any(|t| crate::worktrees::given(&t).worktree.as_deref() == Some(place.path.as_str()))
+    fn shared(&self, place: &Place, mine: &[String]) -> Option<&'static str> {
+        // A plain program there may be one its session started, that ends with it: it gets the time to.
+        let until = Instant::now() + Duration::from_secs(8);
+        loop {
+            let Ok(mut all) = hc::wholes() else { return Some(crate::worktrees::NOBODY_SAYS) };
+            all.retain(|t| !mine.iter().any(|m| t["address"] == m.as_str()));
+            let (agents, programs): (Vec<Value>, Vec<Value>) = all.into_iter().partition(|t| hc::agent_app(t).is_some());
+            if crate::worktrees::used_by(place, &agents).is_some() {
+                return Some(crate::acts::SHARED);
+            }
+            if crate::worktrees::used_by(place, &programs).is_none() {
+                return None;
+            }
+            if Instant::now() >= until {
+                return Some(crate::acts::PROGRAM_THERE);
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        }
     }
 
     fn forget(&self, s: &Opened) {
@@ -287,7 +294,7 @@ impl Hands for Real<'_> {
         let until = Instant::now() + Duration::from_secs(8);
         let held = |p: &Place| {
             hc::list_on(None).unwrap_or_default().iter().any(|t| {
-                t["state"].as_str().is_none_or(|s| s == "live") && t["cwd"].as_str().is_some_and(|c| c == p.path || c.starts_with(&format!("{}/", p.path)))
+                t.live && (t.cwd == p.path || t.cwd.starts_with(&format!("{}/", p.path)))
             })
         };
         while held(place) && Instant::now() < until {
@@ -340,17 +347,17 @@ mod tests {
     /// Hands that end whatever they are asked to.
     struct Easy;
     impl Hands for Easy {
-        fn runs(&self, _: &Opened) -> bool {
-            true
+        fn runs(&self, _: &Opened) -> Option<bool> {
+            Some(true)
         }
         fn dirty(&self, _: &Place) -> Option<String> {
             None
         }
-        fn in_space(&self, _: &str) -> Vec<String> {
-            vec![]
+        fn in_space(&self, _: &str) -> Option<Vec<String>> {
+            Some(vec![])
         }
-        fn shared(&self, _: &Place, _: &[String]) -> bool {
-            false
+        fn shared(&self, _: &Place, _: &[String]) -> Option<&'static str> {
+            None
         }
         fn forget(&self, _: &Opened) {}
         fn end(&self, _: &str) -> Result<(), String> {
