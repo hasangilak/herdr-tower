@@ -318,12 +318,13 @@ question set behind it (a raise) has that block now too.
   whitespace one space, cut to 300 characters. What a question set asks is
   every question of the set; for a menu, its title and a hash of its detail
   (another command or plan is another decision).
-- **One key per decision.** The same key again updates `last_ms`, adds
-  one to `count` and adds the session to `sessions`; it never makes a second
-  decision. Three sessions asking the same thing are one decision with
-  `waiting: 3`. Each session keeps its own question set (`questions` is
-  unchanged); the decision's `question_id` is its first session's, and
-  each row of `sessions` has its own.
+- **One key per decision.** The same key again updates `last_ms` and adds
+  one to `count`; it never makes a second decision. Three sessions asking
+  the same thing are three decisions, each with its session's own question
+  set (`question_id`): the second and third key have ` @<session>` behind
+  them (docs/questions.md, "Decisions"). Only what a tower raises about
+  several sessions, to the letter the same, or about a cause of the whole
+  account, is one decision with `waiting: 3`.
 - A merge decision's `prs` are in order: a non-production base first
   (`prs::is_prod`: main, master, prod, production, release, live are
   production), then by number. It changes in place as PRs open, merge,

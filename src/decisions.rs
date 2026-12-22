@@ -1135,6 +1135,15 @@ pub struct Raise {
     pub by_tower: bool,
 }
 
+impl Decision {
+    /// Whether it is kept under `key`, with a session behind it or not
+    /// (`Book::free_key`). A key may end on a name with an @ of its own
+    /// ("… to @dana"): as it stands, it is the same key all the same.
+    fn keyed(&self, key: &str) -> bool {
+        self.key == key || words_key(&self.key) == key
+    }
+}
+
 impl Raise {
     /// It says all that `d` says, to the letter: the line, the detail, the
     /// answers and the words behind them ("Go ahead" can send "Deploy to
@@ -1629,7 +1638,7 @@ impl Book {
                 // answer on its way to the old one counts for it.
                 let raise = matches!(d.kind, Kind::Raised | Kind::Choice);
                 let same = !raise || c.state != State::Answered && same_words((&c.title, &c.detail, &c.full, &c.options), (&d.title, &d.detail, &d.full, &d.options));
-                (c.key == d.key || same_who && words_key(&c.key) == words_key(&d.key))
+                (c.key == d.key || same_who && (c.keyed(&d.key) || c.keyed(words_key(&d.key))))
                     && same
                     && !self.open.iter().any(|o| o.id == c.id)
                     && match c.state {
@@ -1692,7 +1701,7 @@ impl Book {
                 && c.space == a.space
                 && c.closed_ms.is_some_and(|t| now.saturating_sub(t) < AGAIN_UNANSWERED_MS)
                 && c.is_of(&a.who.address)
-                && (words_key(&c.key) == a.key || like_words(&c.title, &a.title))
+                && (c.keyed(&a.key) || like_words(&c.title, &a.title))
                 && !self.open.iter().any(|o| o.id == c.id)
         })
     }
@@ -1860,7 +1869,7 @@ impl Book {
             let Some(old) = a.replaces.as_deref() else { continue };
             if let Some(at) =
                 self.open.iter().position(|d| d.kind.asks() && d.sessions.len() == 1 && d.sessions[0].question_id.as_deref() == Some(old))
-                && words_key(&self.open[at].key) != a.key
+                && !self.open[at].keyed(&a.key)
             {
                 self.open[at].key = self.free_key(&a.key, &a.who.address);
             }
@@ -1870,7 +1879,7 @@ impl Book {
         let mut seats: Vec<(&Asked, String)> = vec![];
         for d in self.open.iter().filter(|d| d.kind.asks()) {
             // (Its very question may be under another key by now: the brain has read it, or an older tower kept it.)
-            let its = |w: &Who, a: &Asked| a.who.address == w.address && (a.key == words_key(&d.key) || (w.question_id.is_some() && w.question_id == a.who.question_id));
+            let its = |w: &Who, a: &Asked| a.who.address == w.address && (d.keyed(&a.key) || (w.question_id.is_some() && w.question_id == a.who.question_id));
             let here: Vec<&Asked> = d.sessions.iter().filter_map(|w| asked.iter().find(|a| its(w, a))).collect();
             let same = |a: &&&Asked| d.sessions.iter().any(|w| w.question_id == a.who.question_id);
             if let Some(a) = here.iter().find(same).or(here.first()) {
@@ -1879,7 +1888,7 @@ impl Book {
         }
         for i in 0..self.open.len() {
             let on: Vec<&Asked> = seats.iter().filter(|(_, id)| *id == self.open[i].id).map(|(a, _)| *a).collect();
-            if let Some(first) = on.first().filter(|_| on.iter().all(|a| a.key != words_key(&self.open[i].key))) {
+            if let Some(first) = on.first().filter(|_| on.iter().all(|a| !self.open[i].keyed(&a.key))) {
                 self.open[i].key = self.free_key(&first.key, &first.who.address);
             }
         }
@@ -1896,7 +1905,7 @@ impl Book {
                 },
                 None => {
                     // It was on a card an older tower shared: this one is new to the user.
-                    let parted = self.open.iter().any(|d| d.kind.asks() && words_key(&d.key) == a.key && d.is_of(&a.who.address));
+                    let parted = self.open.iter().any(|d| d.kind.asks() && d.keyed(&a.key) && d.is_of(&a.who.address));
                     let d = Decision {
                         key: self.free_key(&a.key, &a.who.address),
                         kind: a.kind,
@@ -2336,11 +2345,11 @@ impl Book {
         let by_key = match &account {
             // (What a session raised itself of it is its own card: only a tower knows that the cause is one.)
             Some(_) => {
-                let cause = |d: &Decision| words_key(&d.key) == key;
+                let cause = |d: &Decision| d.keyed(&key);
                 self.open.iter().position(|d| cause(d) && on(d)).or_else(|| self.open.iter().position(|d| cause(d) && r.by_tower && d.by_tower))
             }
             None => {
-                let words = |d: &Decision| words_key(&d.key) == key;
+                let words = |d: &Decision| d.keyed(&key);
                 self.open.iter().position(|d| words(d) && on(d)).or_else(|| self.open.iter().position(|d| words(d) && (r.only_its_line() || r.who.is_none() && d.sessions.is_empty() || r.same_as(d))))
             }
         };
@@ -2402,7 +2411,7 @@ impl Book {
         }
         // Asked again of what the user answered lately: no card, whoever raised it hears their answer. Where a yes does
         // something that matters it is for one time: a card, which says when they answered it before.
-        let before = self.answered_lately(&r, now).map(|c| (c.id.clone(), crate::stakes::each_time(c), asked_again(c, now)));
+        let before = self.answered_lately(&r, now).map(|c| (c.id.clone(), crate::stakes::each_time(c), Back { why: asked_again(c, now), at_ms: c.closed_ms.unwrap_or(now) }));
         if let Some((id, false, _)) = before {
             return Raised { id, fresh: false, folded: true, count: 1, waiting: 0 };
         }
@@ -2424,7 +2433,7 @@ impl Book {
             why: r.why.trim().to_string(),
             options: r.options,
             by_tower: r.by_tower,
-            again: before.map(|(_, _, why)| Back { why, at_ms: now }),
+            again: before.map(|(_, _, back)| back),
             ..Default::default()
         };
         // A merge raise about a PR with no merge card yet (under review, its
@@ -3356,7 +3365,7 @@ mod tests {
 
     #[test]
     fn an_answer_goes_only_where_it_means_what_the_card_showed() {
-        use crate::questions::{Answer, Opt as Offer, Tab};
+        use crate::questions::{Opt as Offer, Tab};
         // Two sessions of one space ask the same words; their dialogs offer different things.
         let dialog = |id: &str, session: &str, labels: &[&str]| {
             let tab = Tab { title: "Next".into(), question: "How would you like to proceed?".into(), options: labels.iter().map(|l| Offer { label: l.to_string(), ..Default::default() }).collect(), allows_other: true, ..Default::default() };
@@ -3376,13 +3385,11 @@ mod tests {
         let d = Decision { sessions: sets.iter().map(who).collect(), ..book.open[0].clone() };
         // "1" on the card is "Keep the table": into the dialog it showed, and no other.
         let body = json!({ "choice": 0 });
-        let Ok(Act::Questions { answers, .. }) = act(&d, &body, true) else { panic!("a question") };
-        let answers: Vec<Answer> = serde_json::from_value(answers).unwrap();
+        assert!(matches!(act(&d, &body, true), Ok(Act::Questions { .. })), "a question");
         let (take, skip) = takers(&d, &body, &sets).unwrap();
         assert_eq!(take.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["qa"]);
         assert_eq!(skip.iter().map(|(s, _)| s.as_str()).collect::<Vec<_>>(), ["t2", "t3"]);
         // Nor do words typed for it.
-        let words = vec![Answer { tab: 0, choice: json!({ "other": "keep it, and add an index" }), ..Default::default() }];
         assert_eq!(takers(&d, &json!({ "other": "keep it, and add an index" }), &sets).unwrap().0.len(), 1);
         // The first session answered in its own terminal meanwhile: the card a window drew is gone.
         let left = [b.clone(), c.clone()];
@@ -5077,6 +5084,7 @@ mod tests {
             assert!(two.fresh && two.id != one.id, "{why}: {text}");
             let d = b.find(&two.id).unwrap();
             assert_eq!(d.again.as_ref().map(|a| a.why.as_str()), Some("Asked again, 3 minutes after you answered \"Yes\""), "{why}: {text}");
+            assert_eq!(d.again.as_ref().map(|a| a.at_ms), Some(2 * MIN), "the time beside it is when they answered");
             assert!(!d.told && d.state != State::Answered && b.find(&one.id).is_some_and(|o| o.state == State::Answered), "{why}: {text}");
         }
     }
