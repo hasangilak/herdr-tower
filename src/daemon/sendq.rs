@@ -738,6 +738,24 @@ impl Book {
         self.items.iter().filter(takes).filter_map(|i| self.typed_before(i)).collect()
     }
 
+    /// Which one is `s`'s next, if it may take one now, and whether it works
+    /// (`busy_pick`; `minutes`: the setting, read when it matters).
+    fn next_for(&mut self, s: &Session, now: u64, minutes: impl FnOnce() -> u64) -> Option<(usize, bool)> {
+        if self.may_send(s, now) {
+            return self.items.iter().position(|i| i.session == s.address && !matches!(i.state(), ItemState::Parked(_))).map(|pos| (pos, false));
+        }
+        // Only a Claude Code session, working, is worth the setting's read.
+        let asks = s.claude() && s.status == SessionStatus::Working && self.items.iter().any(|i| i.session == s.address && i.from.is_some());
+        self.busy_pick(s, now, if asks { minutes() } else { 0 }).map(|pos| (pos, true))
+    }
+
+    /// Something is typed into `s` this moment.
+    fn takes_one(&mut self, s: &Session, now: u64, minutes: impl FnOnce() -> u64) -> bool {
+        let Some((pos, _)) = self.next_for(s, now, minutes) else { return false };
+        let item = &self.items[pos];
+        !matches!(item.state(), ItemState::Claimed { .. }) && self.after_done(item) == Some(true)
+    }
+
     /// `item` as something typed before, if it was.
     fn typed_before(&self, item: &Item) -> Option<Tried> {
         let rider = self.riders.get(&item.session).filter(|_| carries(item)).map(|r| r.text.clone());
@@ -1856,23 +1874,13 @@ impl SendQueue {
         // the user's own, or a job's end, moves it too.
         let tried = self.lock().tried(s);
         let there: Vec<(u64, (bool, bool))> = tried.iter().filter_map(|t| Some((t.id, t.came(h, &s.address)?))).collect();
+        // A side question's panel on its screen would take what is typed: the tower's own is closed for
+        // it (not while the book is held), under one of the user's own it waits.
+        let due = self.lock().takes_one(s, now, || h.busy_minutes());
+        let clear = due && h.make_way(&s.address);
         let (item, busy) = {
             let mut b = self.lock();
-            let (pos, busy) = if b.may_send(s, now) {
-                let Some(pos) = b.items.iter().position(|i| i.session == s.address && !matches!(i.state(), ItemState::Parked(_))) else { return };
-                (pos, false)
-            } else {
-                // Only a Claude Code session, working, is worth the setting's read.
-                let minutes = if s.claude() && s.status == SessionStatus::Working && b.items.iter().any(|i| i.session == s.address && i.from.is_some()) {
-                    h.busy_minutes()
-                } else {
-                    0
-                };
-                match b.busy_pick(s, now, minutes) {
-                    Some(pos) => (pos, true),
-                    None => return,
-                }
-            };
+            let Some((pos, busy)) = b.next_for(s, now, || h.busy_minutes()) else { return };
             let item = b.items[pos].clone();
             match b.after_done(&item) {
                 Some(true) => {}
@@ -1936,6 +1944,9 @@ impl SendQueue {
                 if b.said.contains_key(&s.address) && s.status_ms.is_some_and(|t| t <= now && now - t < SETTLE_MS) {
                     return;
                 }
+            }
+            if !clear {
+                return;
             }
             // Claimed, on disk, before it's typed.
             if let Err(e) = b.items[pos].apply(ItemEv::Claim { now_ms: now, turn: s.turn, busy }) {
@@ -2257,6 +2268,11 @@ trait Sessions: Sync {
     fn send_as(&self, session: &str, text: &str, busy: bool, _by: &str) -> Result<()> {
         self.send(session, text, busy)
     }
+    /// Makes sure that nothing on `session`'s screen takes what is typed
+    /// (`aside::make_way`). False: something of the user's does.
+    fn make_way(&self, _session: &str) -> bool {
+        true
+    }
     /// Whether `text`, typed into `session` at `since_ms` or later, reached
     /// it (`arrived`). None: nobody can tell.
     fn arrived(&self, _session: &str, _text: &str, _since_ms: u64) -> Option<bool> {
@@ -2311,6 +2327,13 @@ pub fn current_items() -> Vec<Item> {
 /// it hasn't taken it yet: its next prompt (when that turn ends) is that one.
 pub fn typed_in_while_working(session: &str) -> bool {
     RUNNING.get().is_some_and(|q| q.lock().last_delivery(session).is_some_and(|d| d.busy && !d.finished))
+}
+
+/// A note for `session`, through the daemon's queue.
+pub fn note_to(session: &str, text: &str) {
+    if let Some(Err(e)) = RUNNING.get().map(|q| q.add_note(session, text)) {
+        eprintln!("[queue] no note for {session}: {e:#}");
+    }
 }
 
 /// How many instructions wait for each session (not parked).
@@ -2369,6 +2392,9 @@ impl Sessions for Herdr {
         let sent = hc::send_started(session, text, busy.then_some("working"));
         super::typed::done(id, sent.is_ok());
         if sent? { Ok(()) } else { Err(NotStarted.into()) }
+    }
+    fn make_way(&self, session: &str) -> bool {
+        session.contains('/') || super::aside::make_way(session)
     }
     fn arrived(&self, session: &str, text: &str, since_ms: u64) -> Option<bool> {
         arrived::arrived(session, text, since_ms)
@@ -2541,6 +2567,8 @@ mod tests {
         stops: Mutex<BTreeMap<String, u64>>,
         /// What reached each session whose transcript can be read, and when.
         reached: Mutex<BTreeMap<String, Vec<(u64, String)>>>,
+        /// Sessions with a side question of the user's own open on their screen.
+        panels: Mutex<BTreeSet<String>>,
         /// So many of the next texts are taken by something on the screen; whether Herdr sees that no turn starts.
         swallows: Mutex<(usize, bool)>,
     }
@@ -2573,6 +2601,7 @@ mod tests {
                 trust: Default::default(),
                 stops: Default::default(),
                 reached: Default::default(),
+                panels: Default::default(),
                 swallows: Default::default(),
             }
         }
@@ -2671,6 +2700,9 @@ mod tests {
                 r.push((crate::history::now_ms(), text.into()));
             }
             Ok(())
+        }
+        fn make_way(&self, session: &str) -> bool {
+            !self.panels.lock().unwrap().contains(session)
         }
         fn arrived(&self, session: &str, text: &str, since_ms: u64) -> Option<bool> {
             self.reached.lock().unwrap().get(session).map(|r| r.iter().any(|(at, t)| *at >= since_ms && arrived::same(text, t)))
@@ -3495,6 +3527,22 @@ mod tests {
             assert_eq!((h.sent().len(), q.items().len(), h.recorded("delivered").len()), (1, 0, 1), "restart {restart}, rode {rode}");
             assert_eq!(q.lock().riders.is_empty(), rode, "restart {restart}, rode {rode}");
         }
+    }
+
+    /// The user has a side question open there: nothing is typed under it, and
+    /// what waits goes in once it is closed.
+    #[test]
+    fn it_waits_while_a_side_question_of_the_users_is_open() {
+        let (q, _d) = queue();
+        let h = Fake::default();
+        h.set("t5", "idle");
+        h.panels.lock().unwrap().insert("t5".into());
+        assert!(matches!(q.add_with(&h, "t5", "Paint the boat shed.", &[], None).unwrap().0, Added::Queued { .. }));
+        q.tick(&h);
+        assert_eq!((h.sent().len(), q.items()[0].tries), (0, 0));
+        h.panels.lock().unwrap().clear();
+        q.tick(&h);
+        assert_eq!((h.sent().len(), q.items().len()), (1, 0));
     }
 
     /// Sent to another session by hand: how often the first one took a turn

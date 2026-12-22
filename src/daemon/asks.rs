@@ -1697,6 +1697,9 @@ impl Asks {
                 let blocked = hc::get(address).filter(|t| hc::status(t) == SessionStatus::Blocked);
                 // Still blocked, on a screen it can't read now: not answered, only out of sight.
                 let still = blocked.is_some();
+                // What its status can't say, its screen may: an expired login, Claude's first-run
+                // question (may it trust its folder?), or a side question's panel, which needs nobody.
+                let screen = if still { super::aside::screen_of(address) } else { String::new() };
                 self.close_where(address, |s| s.kind != "text", |s| if still && !s.state.answered_here() { CloseWhy::Unread } else { over_why(s, false) }, true);
                 // Blocked on something it can't read: a decision of its own (on
                 // the orb's count, in the queue, with Herdr one tap away), told
@@ -1706,11 +1709,9 @@ impl Asks {
                     && !super::watch::left_alone(&t)
                     // Its usage limit's screen: the failover moves it, nothing for the user to look at.
                     && !super::failover::at_limit(address)
+                    && !super::aside::needs_nobody(address, &screen)
                 {
                     let name = hc::spoken_name(&t);
-                    // What its status can't say, its screen may: an expired login, or
-                    // Claude's first-run question (may it trust its folder?).
-                    let screen = if cfg!(test) { String::new() } else { hc::run(&["read", address, "--lines", "0"]).map(|o| o.stdout).unwrap_or_default() };
                     let (mut notice, mut title) = read_blocked(&name, &t["status"], &screen, || super::reviews::account_of_terminal(&t));
                     match trust_prompt(&screen, folder_of(&t)) {
                         Some(Trust::Answer) if trust_ours(address, &name, &screen, folder_of(&t)) => return None,
@@ -3575,6 +3576,9 @@ fn spoke_in(session: &str, t: Option<&Value>) {
 /// user's own answer: when the session's screen took it instead of the
 /// session, it is typed a second time (`until_in`).
 fn type_into(address: &str, text: &str) -> Result<()> {
+    if !super::aside::make_way(address) {
+        bail!("a side question of yours is open there: close its panel first");
+    }
     let _typing = hc::typing(address);
     let since = crate::history::now_ms();
     let typed = questions::clean_text(text);
@@ -4136,6 +4140,10 @@ pub fn read_blocked(name: &str, status: &Value, screen: &str, account: impl FnOn
     let (notice, title) = (blocked_notice(name, status), blocked_title(status));
     if notice != format!("{name} needs you") {
         return (notice, title);
+    }
+    if super::progress::panel(screen).is_some_and(|p| p.request) {
+        let title = "Needs you: a request waits behind the side question open there. Close that panel to see it".to_string();
+        return (said_by(name, &title), title);
     }
     read_failed(name, screen, account).unwrap_or((notice, title))
 }
@@ -7568,6 +7576,9 @@ pub(super) mod tests {
         assert!(!super::super::failover::limit_on_screen(login), "an expired login is no usage limit: the failover doesn't take it");
         // Nothing about a login on screen, or only long ago in the conversation: as before.
         assert_eq!(read_blocked("t1wc", &blocked, "", || panic!("no account asked")).1, "Needs you: it shows something the tower can't read");
+        // The user left a side question open, and something waits behind it.
+        let behind = super::super::progress::tests::drawn(&[], "is the roof tight?", "    It is.\n\n  A request is waiting for your answer. It shows once this panel closes.", "esc to close");
+        assert!(read_blocked("t1wc", &blocked, &behind, || panic!("no account asked")).1.contains("a request waits behind the side question open there"));
         let old = format!("I'll remind you: please run /login later\n{}", "work line\n".repeat(20));
         assert!(!login_expired(&old), "a mention that scrolled up is no login screen");
         // A status that says what it asks keeps saying it.

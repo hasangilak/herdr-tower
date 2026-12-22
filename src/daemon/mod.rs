@@ -3,6 +3,7 @@
 pub mod acts;
 pub mod agendas;
 mod arrived;
+mod aside;
 pub mod automerge;
 pub mod askback;
 pub mod asks;
@@ -180,6 +181,10 @@ pub fn run() -> Result<()> {
     hotkey::start(&cfg.talk_key, ears.clone(), shared.clone(), mouth.clone());
     let watches = watch::Watches::default();
     watch::start(shared.clone(), mouth.clone(), cfg.alerts.clone(), watches.clone(), asks.clone(), decisions.clone());
+    {
+        let asks = asks.clone();
+        aside::start(move |address| drop(asks.refresh(address)));
+    }
     // The cards the last run left are decisions again by now, and so are the
     // PRs that wait: what is open at the start was told before, and isn't again.
     sync_merges(&decisions, &prs);
@@ -1363,8 +1368,8 @@ impl Daemon {
                     Err(e) => Response::err(format!("{e:#}")),
                 };
             }
-            Request::Progress { session, question, by } => {
-                return match progress::ask(&session, &question, if by.is_empty() { "user" } else { &by }) {
+            Request::Progress { session, question, by, from } => {
+                return match progress::ask(&session, &question, if by.is_empty() { "user" } else { &by }, Some(from.as_str()).filter(|f| !f.is_empty())) {
                     Ok(v) => Response { ok: true, error: None, state: Some(v) },
                     Err(e) => Response::err(format!("{e:#}")),
                 };

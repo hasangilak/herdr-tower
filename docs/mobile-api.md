@@ -971,7 +971,8 @@ it, as `tower progress` does. Body (optional): `{"question": "is the
 migration nearly done?"}` (none: what is done, what it does now, what is
 left). A working Claude Code session answers it as its `/btw` side question
 while its turn goes on; any other is answered from its transcript. It can
-take up to ~90 s:
+take up to ~90 s. An answer that comes later than that goes into the record,
+as this one does:
 
 ```
 200 { "session": "t7", "name": "api", "status": "working",

@@ -327,13 +327,16 @@ pub enum Request {
     Sessions,
     /// `tower progress <session> [question]`: how its turn goes, asked of
     /// it aside (`/btw`) while it works, else read from its transcript
-    /// (`daemon::progress`). `by`: user, brain or phone.
+    /// (`daemon::progress`). `by`: user, brain or phone. `from`: the session
+    /// it is asked in, where an answer that comes late goes.
     Progress {
         session: String,
         #[serde(default, skip_serializing_if = "String::is_empty")]
         question: String,
         #[serde(default, skip_serializing_if = "String::is_empty")]
         by: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        from: String,
     },
     /// The phone API: `on`, `off`, `pair`, `revoked` (arg: device id), `status`.
     Phone {

@@ -3513,7 +3513,8 @@ fn progress_cmd(session: Option<&str>, question: &str, by: &str, json_out: bool)
     if !protocol::is_running() {
         bail!("the tower's voice isn't running (tower up): it asks the sessions");
     }
-    let r = protocol::send(&Request::Progress { session: session.into(), question: question.into(), by: by.into() })?;
+    let from = std::env::var("HC_TERMINAL_ID").unwrap_or_default();
+    let r = protocol::send(&Request::Progress { session: session.into(), question: question.into(), by: by.into(), from })?;
     if !r.ok {
         bail!("{}", r.error.unwrap_or_default());
     }
