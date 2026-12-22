@@ -427,7 +427,7 @@ pub fn send_started(terminal: &str, text: &str, status: Option<&str>) -> Result<
 }
 
 /// What `hc send --json` printed says a turn started (an hc that doesn't say: yes).
-fn started(printed: &str) -> bool {
+pub fn started(printed: &str) -> bool {
     serde_json::from_str::<Value>(printed.trim()).ok().and_then(|v| v["started"].as_bool()).unwrap_or(true)
 }
 
