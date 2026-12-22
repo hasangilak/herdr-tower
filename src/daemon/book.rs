@@ -40,9 +40,14 @@ pub struct Watch {
     /// The prompt its session stands at was reported. Over once it goes on.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub told: bool,
-    /// It was at work since it is watched, before `last`.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    /// It was at work since it is watched, before `last`. (One written down
+    /// before this was kept: as if it had, or the end of its turn is lost.)
+    #[serde(default = "yes")]
     pub worked: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl Watch {
@@ -52,7 +57,6 @@ impl Watch {
     /// it was at rest, has its turn still to come.
     pub fn has_worked(&self, turn: Option<u64>) -> bool {
         self.worked
-            || self.last == SessionStatus::Working
             || match (self.turn, turn) {
                 (Some(then), Some(now)) => now > then,
                 // (Out of reach when it was watched: any turn counts.)
@@ -398,7 +402,7 @@ mod tests {
     fn a_prompt_is_reported_once_and_the_watch_outlives_a_restart() {
         let path = std::env::temp_dir().join(format!("tower-watch-told-{}.json", std::process::id()));
         let mut b = Book::default();
-        b.watches.insert("t5".into(), Watch { turn: Some(3), ..watch("paint the boat shed", "working") });
+        b.watches.insert("t5".into(), Watch { turn: Some(3), worked: true, ..watch("paint the boat shed", "blocked") });
         assert!(b.fire_prompt("t5", |_| report("t5", "blocked")).is_some());
         b.seen.insert("t5".into(), "blocked".into());
         b.save_to(&path);
@@ -433,6 +437,12 @@ mod tests {
             let now = BTreeMap::from([("t5".to_string(), Now { live: true, status: now.into(), created_ms: None, turn: Some(turn) })]);
             assert_eq!(reconcile(&b, &[], &now, |_| true).len(), usize::from(owed), "{then:?} {worked} {now:?}");
         }
+        // As a tower wrote it that didn't keep whether it worked: the end of its turn is owed.
+        std::fs::write(&path, r#"{"watches":{"t5":{"note":"paint the boat shed","since_ms":1,"last":"blocked","turn":3}},"seen":{"t5":"blocked"}}"#).unwrap();
+        let b = Book::load_from(&path);
+        assert!(b.watches["t5"].has_worked(Some(3)));
+        let now = BTreeMap::from([("t5".to_string(), Now { live: true, status: "idle".into(), created_ms: None, turn: Some(3) })]);
+        assert_eq!(reconcile(&b, &[], &now, |_| true).len(), 1);
         let _ = std::fs::remove_file(path);
     }
 
