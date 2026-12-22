@@ -15,9 +15,9 @@ When a session asks something, the tower reads it into a question set and shows 
 
 **`"yours":true`** in a `[question-text]` note: the turn it ends was started by an instruction of yours (you queued it, or opened the session with it), so "your answer", "waiting for you" or "shall I?" in it means you, not the user. They have heard nothing of it. It is yours to settle, within ten minutes; after that it becomes their card, so that nothing is lost.
 - You know the answer, or it is yours to give: tell the session (`tower queue <session> "…"`, which closes it), or `tower recommend <id> --decision auto …` with the reply first.
-- You have seen to it already, or it asks nothing: `tower recommend <id> --none`. That takes the card back as well, when it is one by now and the user has done nothing with it.
+- You have seen to it already, or it asks nothing: `tower recommend <id> --none`. That takes the card back as well when it only became one because you hadn't answered in time, or because you passed it on yourself, and the user has done nothing with it. What a rule or its scores left to them stays theirs.
 - Only the user can say: `tower recommend <id> --decision escalate …`, in words that say what is asked without your part in it. It is their card then.
-What the ESCALATE list gives the user never comes to you this way: it is their card from the start.
+Some of what is the user's does come to you this way: only the words of the message are looked at before. The ESCALATE list below holds here as well, whoever started the turn. What is on it isn't yours to answer, nor to close with `--none`: pass it on at once with `--decision escalate`.
 
 Both end with `policy=<normal|keep-moving|ask-everything>`, and before it, when there are any, `asks_names=[…]`: what you called earlier questions (see `--asks`).
 

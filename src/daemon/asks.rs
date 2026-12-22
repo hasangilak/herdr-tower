@@ -1955,6 +1955,7 @@ impl Asks {
                     let o = &i.sets[k];
                     set.recommendations = o.recommendations.clone();
                     set.asks_tower = o.asks_tower.clone();
+                    set.passed_on = o.passed_on;
                     set.reason = o.reason.clone();
                     set.scores = o.scores.clone();
                     set.answered_with = o.answered_with.clone();
@@ -2601,8 +2602,9 @@ impl Asks {
 
     /// `recommend_scored`, by the tower called `who` (None: no tower's
     /// terminal). What a session asked that very tower at the end of a turn
-    /// it started is its to take back (`none`) also when it is a card by now,
-    /// passed on or late, as long as the user did nothing with it.
+    /// it started is its to take back (`none`) also when it is a card by now:
+    /// one it was late for, or passed on itself though no rule kept it for the
+    /// user, as long as the user did nothing with it.
     #[allow(clippy::too_many_arguments)]
     pub fn recommend_from(&self, who: Option<&str>, id: &str, v: &Value, decision: Option<&str>, reason: &str, none: bool, said: &questions::Said) -> Result<QuestionSet> {
         let Some(set) = self.get(id) else {
@@ -2616,7 +2618,11 @@ impl Asks {
         if its_card && !self.untouched(&set) {
             bail!("{id} is the user's card by now, and they have done something with it (typed on it, or put it on hold): it stays theirs");
         }
-        let late_word = its_card && (none || late(&set));
+        // (What a rule or its scores left to the user isn't this tower's to close.)
+        let late_word = its_card && (late(&set) || (none && set.passed_on));
+        if its_card && none && !late_word {
+            bail!("{id} is the user's to decide ({}), so it stays theirs", set.reason);
+        }
         if set.state.decision != Decision::Deciding && !late_word {
             bail!("{id} is decided already ({})", set.decision.unwrap_or_default());
         }
@@ -2701,7 +2707,14 @@ impl Asks {
             s.recommendations = Some(recs);
             s.asks = crate::agenda::clip(said.asks.trim(), 80);
             let learned = self.learning.lock().unwrap_or_else(|e| e.into_inner()).0.clone();
-            let (d, why, scores) = questions::decide_scored(s, decision, reason, &policy, said, &thresholds(), &learned, cwd_of(&s.session).as_deref());
+            let (d, why, mut scores) = questions::decide_scored(s, decision, reason, &policy, said, &thresholds(), &learned, cwd_of(&s.session).as_deref());
+            // The tower that was asked passes it on, or it is on the user's list: theirs, however sure that tower is of its answer.
+            let (d, why) = match (s.asks_tower.is_empty() || d != "auto", decision == Some("escalate"), questions::kept(s)) {
+                (false, true, _) => ("escalate".to_string(), if reason.trim().is_empty() { questions::PASSED_ON.to_string() } else { reason.trim().to_string() }),
+                (false, _, true) => ("escalate".to_string(), questions::ON_THE_LIST.to_string()),
+                _ => (d, why),
+            };
+            (scores.decided, scores.decided_why) = (d.clone(), why.clone());
             let (d, why) = match (&own, &deploy) {
                 _ if theirs => ("escalate".to_string(), questions::DOES_WAIT.to_string()),
                 (Some(yes), _) => ("auto".to_string(), yes.clone()),
@@ -2723,7 +2736,13 @@ impl Asks {
                 }
                 s.state.decision = Decision::Deciding;
             }
+            // Passed on by the tower that was asked, and only by it: even sure of its answer, no rule would have held that back.
+            let own_accord = !s.asks_tower.is_empty() && decision == Some("escalate") && d == "escalate" && !questions::kept(s) && {
+                let sure = questions::Said { confidence: said.confidence.map(|_| 1.0), ..said.clone() };
+                questions::decide_scored(s, Some("auto"), reason, &policy, &sure, &thresholds(), &learned, cwd_of(&s.session).as_deref()).0 == "auto"
+            };
             card::apply(s, &Ev::Decide { auto: d == "auto" }).map_err(|e| anyhow::anyhow!("{id}: {e}"))?;
+            s.passed_on = own_accord;
             s.reason = why;
             s.clone()
         };
@@ -7729,6 +7748,41 @@ pub(super) mod tests {
         }
         // (An answer of its own goes in no more: it passed that on.)
         assert!(a.recommend_from(Some("tower-harbour"), &id, &v, Some("auto"), "", false, &questions::Said::default()).unwrap_err().to_string().contains("decided already"));
+        none(&a, Some("tower-harbour"), &id).unwrap();
+        assert_eq!((a.get(&id).is_none(), open_decisions(&a)), (true, 0));
+
+        // What a rule or the scores left to the user isn't, whatever that tower says after it.
+        for (n, (question, decision, risk)) in [
+            ("Which paper for the labels?", "auto", Some(crate::scoring::Risk::High)),
+            ("Which paper for the labels?", "escalate", Some(crate::scoring::Risk::High)),
+            ("Delete the old labels?", "escalate", None),
+            ("Reset the list of labels?", "escalate", None),
+            ("Reset the list of labels?", "auto", None),
+        ].into_iter().enumerate() {
+            let (a, _, user, _) = with_towers();
+            turn_ends(&a, &format!("tw-kept{n}"), Some("tower-harbour"), TWO_POINTS);
+            until("it is asked", || !a.list().is_empty());
+            let id = a.list()[0].id.clone();
+            let v = json!([{ "question": question, "options": [{ "label": "Yes", "why": "it fits", "choice": { "other": "Yes." } }] }]);
+            let said = questions::Said { risk, risk_why: "it can't be undone".into(), confidence: Some(0.99), ..Default::default() };
+            a.recommend_from(Some("tower-harbour"), &id, &v, Some(decision), "", false, &said).unwrap();
+            assert!(a.get(&id).unwrap().state.decision == Decision::Escalated, "{question} {decision}");
+            assert!(none(&a, Some("tower-harbour"), &id).unwrap_err().contains("stays theirs"), "{question} {decision}");
+            assert_eq!((a.get(&id).is_some(), open_decisions(&a), user.lock().unwrap().len()), (true, 1, 1), "{question}");
+        }
+
+        // What it passes on is a card, however sure it is of what it would pick; that one it may take back.
+        let (a, _, user, _) = with_towers();
+        turn_ends(&a, "tw-sure", Some("tower-harbour"), TWO_POINTS);
+        until("it is asked", || !a.list().is_empty());
+        let id = a.list()[0].id.clone();
+        let v = json!([{ "question": "Which paper for the labels?", "options": [{ "label": "A4", "why": "it fits", "choice": { "other": "A4." } }] }]);
+        let sure = questions::Said { risk: Some(crate::scoring::Risk::Low), confidence: Some(1.0), ..Default::default() };
+        a.recommend_from(Some("tower-harbour"), &id, &v, Some("escalate"), "", false, &sure).unwrap();
+        let set = a.get(&id).unwrap();
+        assert_eq!((set.state.decision, set.passed_on, set.reason.as_str(), user.lock().unwrap().len()), (Decision::Escalated, true, questions::PASSED_ON, 1));
+        // (Also once the same words were read again.)
+        a.upsert(QuestionSet { passed_on: false, ..set });
         none(&a, Some("tower-harbour"), &id).unwrap();
         assert_eq!((a.get(&id).is_none(), open_decisions(&a)), (true, 0));
 
