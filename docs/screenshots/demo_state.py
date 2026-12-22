@@ -194,7 +194,8 @@ state = {
     "brains": [{"name": "tower", "space": None, "address": "t10", "status": "done", "model": "claude-opus-5-5", "effort": "high", "account": "work"},
                {"name": "tower-checkout-redesign", "space": "checkout-redesign", "address": "t31", "status": "done", "model": "claude-opus-5-5", "effort": "high", "account": "work"}],
     "brain_model": {"program": "claude", "model": "claude-opus-5-5", "effort": "high",
-                    "choices": {"models": [{"id": "claude-opus-5-5", "label": "Opus 5.5"}, {"id": "claude-sonnet-5-5", "label": "Sonnet 5.5"}], "efforts": ["low", "medium", "high"]},
+                    "choices": {"models": [{"id": "claude-" + i, "label": n} for i, n in (("fable-5-2", "Fable 5.2"), ("opus-5-6", "Opus 5.6"), ("opus-5-5", "Opus 5.5"), ("sonnet-5-5", "Sonnet 5.5"), ("haiku-5-5", "Haiku 5.5"))],
+                                "efforts": ["low", "medium", "high", "xhigh", "max"]},
                     "running": [], "restart_needed": False, "locked_by_args": False, "says": "The brains run Opus 5.5 at high effort."},
     "releases": releases, "acts": [], "plan": None, "plans_live": [], "reviews": [],
     "accounts": {"list": [

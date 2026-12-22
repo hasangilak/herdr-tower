@@ -443,13 +443,13 @@ pub fn run() -> Result<()> {
         let sendq = sendq.clone();
         prs.on_unreported(Box::new(move |pr, missing| {
             if pr.session.is_empty() {
-                return;
+                return false;
             }
             let tower = crate::config::tower_bin().display().to_string();
             // None missing: a PR no plan predicted, with no validation reported (only while auto-merge can use it).
             let note = if missing.is_empty() {
                 if !crate::config::Config::live().prs.auto_merge_low_risk {
-                    return;
+                    return false;
                 }
                 crate::prscore::unvalidated_note(pr, &tower)
             } else {
@@ -457,7 +457,9 @@ pub fn run() -> Result<()> {
             };
             if let Err(e) = sendq.add_note(&pr.session, &note) {
                 eprintln!("[prs] {}: couldn't tell {} about its unreported checks: {e:#}", pr.key(), pr.session);
+                return false;
             }
+            true
         }));
     }
     let daemon = Daemon { cfg, shared, mouth, narrator, ears, watches, lan, asks, sendq, prs, agendas, introducer, decisions, missions, brains, acts, plans, reviews, failover, running };
