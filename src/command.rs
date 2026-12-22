@@ -1742,7 +1742,7 @@ fn production(text: &str) -> bool {
 }
 
 /// `path` holds a secret: a key, credentials, a `.env` under any name (`qa.env`).
-fn secret_file(path: &str) -> bool {
+pub(crate) fn secret_file(path: &str) -> bool {
     file_kind(path) == FileKind::Secret || path.to_lowercase().ends_with(".env")
 }
 
@@ -1755,7 +1755,7 @@ fn removes(code: &str) -> Judged {
     if calls.iter().any(|c| code.contains(c)) || said.iter().any(|c| lower.contains(c)) { doubt("its code deletes something, or may") } else { Ok(()) }
 }
 
-fn secret_name(name: &str) -> bool {
+pub(crate) fn secret_name(name: &str) -> bool {
     let n = name.to_uppercase();
     n.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| matches!(w, "KEY" | "TOKEN" | "SECRET" | "SECRETS" | "PASSWORD" | "PASSWD" | "CREDENTIALS" | "APIKEY" | "PAT"))
 }
@@ -1868,7 +1868,7 @@ fn text_of(abs: &str) -> Option<String> {
 
 /// The repository `path` is in, its worktrees too: its shared git folder.
 /// One that holds the whole home (its dotfiles) is no project.
-fn repo_of(path: &str, home: &str) -> Option<String> {
+pub(crate) fn repo_of(path: &str, home: &str) -> Option<String> {
     let mut dir = Some(Path::new(path));
     while let Some(d) = dir.filter(|d| !Path::new(home).starts_with(d)) {
         let git = d.join(".git");
@@ -1899,7 +1899,7 @@ fn package_script(dir: &str, name: &str) -> Option<String> {
 }
 
 /// A word of the command, short, as a reason names it.
-fn shown(word: &str) -> String {
+pub(crate) fn shown(word: &str) -> String {
     crate::gist::cut_at_word(&written(word).split_whitespace().collect::<Vec<_>>().join(" "), 60)
 }
 #[cfg(test)]
