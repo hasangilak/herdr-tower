@@ -301,7 +301,7 @@ impl AutoMerger {
             let silence = gave_up.is_some() && pr.auto.as_ref().is_some_and(|a| a.why.contains(TRYING));
             if (stale || silence) && !pr.head_sha.is_empty() && gave_up.is_none_or(|ms| ms % (5 * 60_000) < LOOK_MS) {
                 unsaid = self.rescore(&pr, now).err().map(|e| (Part::Files, e)).or(unsaid);
-                if silence && unsaid.is_none() && self.answers_before_a_merge(&pr).is_ok() {
+                if silence && unsaid.is_none() && self.answers_before_a_merge(&pr, now).is_ok() {
                     eprintln!("[automerge] {k}: GitHub answers for it again: the tower's");
                     self.prs.set_auto(&k, None);
                 }
@@ -537,12 +537,17 @@ impl AutoMerger {
     /// Whether GitHub answers what is only asked right before a merge. One
     /// that is the user's for its silence there isn't the tower's again just
     /// because its files can be read: its card would come and go.
-    fn answers_before_a_merge(&self, pr: &Pr) -> Result<(), String> {
-        match crate::prs::own_method(self.prs.gh(), &pr.repo, &pr.base) {
-            Err(Refusal::Changed(why)) => Err(why),
-            // (That it ships from there is an answer: the merge says so.)
-            _ => Ok(()),
+    fn answers_before_a_merge(&self, pr: &Pr, now: u64) -> Result<(), String> {
+        // (That it ships from there is an answer: the merge says so.)
+        if let Err(Refusal::Changed(why)) = crate::prs::own_method(self.prs.gh(), &pr.repo, &pr.base) {
+            return Err(why);
         }
+        if let Some(d) = &self.dev {
+            d.before_merge(pr, now)?;
+        }
+        // (How a PR it goes in with stands, as this look or the last found it.)
+        let silent = into_dev::adapters(pr).into_iter().find(|k| self.prs.get(k).is_some_and(|p| p.open() && p.error.is_some()));
+        silent.map_or(Ok(()), |k| Err(format!("GitHub doesn't say how {k}, which it goes in with, stands")))
     }
 
     /// The PR as GitHub has it now, judged once more right before its merge
@@ -4695,5 +4700,38 @@ pub(super) mod tests {
         let fails = |gh: &std::path::Path| gh.with_file_name("diff-12.fails");
         let a = comes_and_goes("silent-diff", |gh| std::fs::write(fails(gh), "HTTP 502: Bad Gateway").unwrap(), |gh| std::fs::remove_file(fails(gh)).unwrap());
         assert_eq!(a.0, 1, "{a:?}");
+    }
+
+    /// Ten hours of looks, GitHub silent only about the dev a revert goes
+    /// into, or about the PR another goes in with: one card, that stays.
+    #[test]
+    fn silence_about_dev_or_a_partner_leaves_one_card_that_stays() {
+        let flips = |gh: &std::path::Path, prs: &Prs, m: &AutoMerger, k: &str| {
+            let start = crate::history::now_ms() + 2 * 60_000;
+            let (mut came, mut was, mut why) = (0, false, vec![]);
+            for i in 0..10 * 60 {
+                crate::prs::answered(gh);
+                m.tick_at(start + i * 60_000);
+                let c = card(prs, k);
+                came += usize::from(c.is_some() && !was);
+                was = c.is_some();
+                if let Some(c) = c.filter(|c| why.last() != Some(c)) {
+                    why.push(c);
+                }
+            }
+            (came, was, why)
+        };
+        let (gh, prs, m, _, _) = broken_dev("silent-dev", true);
+        assert!(m.tick_at(crate::history::now_ms() + 60_000).is_empty());
+        let k = revert_of_12(&gh, &prs, 30, Some("t7"));
+        agreed(&prs, &k, 0);
+        std::fs::remove_file(gh.with_file_name("dev-runs.json")).unwrap();
+        let a = flips(&gh, &prs, &m, &k);
+        assert_eq!((a.0, a.1), (1, true), "dev: {a:?}");
+        let (gh, prs, m) = breaking_pair("silent-partner");
+        adapted(&prs, "o/app#13", "shop-web is adapted in #13, tsc passes there").unwrap();
+        std::fs::remove_file(gh.with_file_name("pr-13.json")).unwrap();
+        let a = flips(&gh, &prs, &m, "o/app#12");
+        assert_eq!((a.0, a.1), (1, true), "partner: {a:?}");
     }
 }
