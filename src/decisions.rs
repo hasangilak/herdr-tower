@@ -863,7 +863,7 @@ pub fn ask_key(space: Option<&str>, text: &str) -> String {
     format!("ask:{}:{}", space_part(space), normalise(text))
 }
 
-/// What a turn ended on, by what it asks (`questions::what_it_asks`): the
+/// What a turn ended on, by what it asks (`questions::turn_asks`): the
 /// same again is the same decision, anything else in it is another one.
 fn turn_key(space: Option<&str>, asks: &str) -> String {
     let mut short: String = asks.chars().take(KEY_TEXT).collect();
@@ -1083,7 +1083,7 @@ pub fn asked(set: &QuestionSet) -> Option<Asked> {
     let detail = if run.as_ref().is_some_and(|r| r.whole) { detail_cut(text, false) } else { detail_of(set) };
     Some(Asked {
         key: match set.kind.as_str() {
-            "text" => turn_key(set.space.as_deref(), &crate::questions::what_it_asks(if set.message.is_empty() { &set.detail } else { &set.message })),
+            "text" => turn_key(set.space.as_deref(), &crate::questions::turn_asks(set)),
             _ => ask_key(set.space.as_deref(), &question_text(set)),
         },
         scores: set.scores.clone(),

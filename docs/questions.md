@@ -76,13 +76,15 @@ on the same question again within an hour, it is the same card again. It
 keeps its id, says "Asked again: its session went on without an answer", shows
 the new message, and isn't told or notified a second time
 (`AGAIN_UNANSWERED_MS`). One the user answered is a new question. The same
-question is the same sentence word for word, case and punctuation aside
-(`questions::what_it_asks`): the sentences that ask, the choices under them,
-and the numbers, files, commands and links in them. What stands in front of
-them doesn't matter, unless the sentence names nothing itself ("Shall I go
-ahead?", "Please approve the command"): then the one before it belongs to it.
-"Merge #14" after "merge #12" is told, and so is the same request in other
-words. The same holds while the card is still up.
+question is the same word for word, case and the punctuation around the words
+aside (`questions::what_it_asks`): everything from the first paragraph that
+asks to the message's end, commands as they are written. Only a report in
+front of it, in paragraphs of its own, doesn't matter. And that belongs to it
+too when the question points back or names nothing itself ("Please confirm that
+I delete them", "Shall I go ahead?"). Once the brain has read the question, its
+wording counts as well (`turn_asks`): that is what the card says. In doubt it
+is told: a question told twice costs a look, one kept silent is a yes to
+something the user never saw. The same holds while the card is still up.
 
 A turn the user stopped with Esc asks nothing: Claude Code's own line under
 it ("Interrupted · What should Claude do instead?") makes no card.

@@ -3579,8 +3579,111 @@ mod tests {
         let (_, told) = two_turn_ends(m, m, ("tw-b1", "tw-b2"));
         assert_eq!(told, 2);
         // In the same one, whatever stands in front of it, once.
-        let again = "Nothing new here. Please confirm the price list for the spring sale.";
-        assert_eq!(two_turn_ends(m, again, ("tw-b3", "tw-b3")), (true, 1));
+        let m = m.replace("done. ", "done.\n\n");
+        let again = "Nothing new here.\n\nPlease confirm the price list for the spring sale.";
+        assert_eq!(two_turn_ends(&m, again, ("tw-b3", "tw-b3")), (true, 1));
+    }
+
+    /// A turn of `session` ends on `message`, taken in as it is for real: a wait, or a
+    /// question the brain reads and hands on (`read`: in its words; else nothing comes from it).
+    fn ends_on(a: &Asks, session: &str, message: &str, read: Option<&str>) -> String {
+        if let Some(r) = questions::waits_for_user(message) {
+            assert!(read.is_none(), "the brain reads no wait: {message}");
+            return a.waiting(session, "shop", None, message, &r, "", false).expect("a new set").id;
+        }
+        assert!(questions::looks_like_question(message), "no card: {message}");
+        let set = QuestionSet { space: Some("Shop".into()), ..questions::text_set(session, "shop", message, "") };
+        let id = a.asked_after(set, false).id;
+        match read {
+            Some(q) => drop(a.recommend(&id, &json!([{ "question": q, "options": [{ "label": "Yes", "why": "", "choice": { "other": "Yes." } }] }]), Some("escalate"), "yours", false).unwrap()),
+            None => a.escalate(&id, "it asks you directly"),
+        }
+        id
+    }
+
+    /// The session's turn is over with nobody's answer: its next one is the tower's note.
+    fn goes_on(a: &Asks, session: &str) {
+        a.seen(session, &Value::Null, &SessionStatus::parse("working"));
+        for _ in 0..100 {
+            if !a.list().iter().any(|s| s.session == session) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        a.typed_by_tower(session, None);
+        std::thread::sleep(std::time::Duration::from_millis(1_800));
+        a.seen(session, &Value::Null, &SessionStatus::parse("idle"));
+    }
+
+    /// Two questions close on the same sentence, and are about two things: each has its card
+    /// and is told, with the first card up or over, from one session or two. A yes to the
+    /// first never reaches the second.
+    #[test]
+    fn a_question_the_user_has_not_seen_is_told_and_never_answered_with_another() {
+        type End<'a> = (&'a str, Option<&'a str>);
+        let cases: [(End, End); 9] = [
+            (("The test orders are in the archive. Please confirm that I delete them from the live shop tonight.", None), ("The paid invoices are in the archive. Please confirm that I delete them from the live shop tonight.", None)),
+            (("The test orders are in the archive.\n\nPlease confirm that I delete them from the live shop tonight.", None), ("The paid invoices are in the archive.\n\nPlease confirm that I delete them from the live shop tonight.", None)),
+            (("The menu page is done. Shall I deploy to production?", None), ("The orders migration is done. Shall I deploy to production?", None)),
+            (("The menu page is done. Shall I deploy to production?", Some("Put the new menu page online?")), ("The orders migration is done. Shall I deploy to production?", Some("Drop the old orders table in production?"))),
+            // The messages say the same where they ask: only what the brain read tells them apart.
+            (("The menu page is done.\n\nShall I deploy to production?", Some("Put the new menu page online?")), ("The orders migration is done.\n\nShall I deploy to production?", Some("Drop the old orders table in production?"))),
+            (("Shall I go ahead? That would delete the old menu.", None), ("Shall I go ahead? That would delete all orders.", None)),
+            (("Which one do you want?\nOption A: the short menu.\nOption B: the long menu.", None), ("Which one do you want?\nOption A: keep the orders.\nOption B: delete the orders.", None)),
+            (("Please approve the command `rm -r shop/menu`.", None), ("Please approve the command `rm -r /shop/menu/*`.", None)),
+            (("The labels are printed.\n\nمنوی قدیمی را حذف کنم؟", None), ("The labels are printed.\n\nسفارش‌ها را حذف کنم؟", None)),
+        ];
+        let bad: Vec<String> = std::thread::scope(|s| {
+            let runs: Vec<_> = cases
+                .iter()
+                .flat_map(|c| [("up", "tw-n1"), ("up", "tw-n2"), ("over", "tw-n1")].map(|(how, second)| (c, how, second)))
+                .map(|((old, new), how, second)| {
+                    s.spawn(move || {
+                        let (a, d, user, _) = recording(None);
+                        let one = d.for_question(&ends_on(&a, "tw-n1", old.0, old.1));
+                        assert_eq!((one.len(), user.lock().unwrap().len()), (1, 1), "{}", old.0);
+                        if how == "over" {
+                            goes_on(&a, "tw-n1");
+                        }
+                        let two = d.for_question(&ends_on(&a, second, new.0, new.1));
+                        let told = user.lock().unwrap().len();
+                        let shared = d.get(&one[0]).is_some_and(|c| c.sessions.len() > 1);
+                        (told != 2 || one == two || shared).then(|| format!("{how}, {second}: told {told}: {}", new.0))
+                    })
+                })
+                .collect();
+            runs.into_iter().filter_map(|r| r.join().unwrap()).collect()
+        });
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    /// The same question again, and the brain reads it the same way: told once. It keeps
+    /// its card when its buttons come, which are no reading of it.
+    #[test]
+    fn a_question_the_brain_reads_the_same_way_again_is_told_once() {
+        let (page, again) = ("The page is done.\n\nShall I put it online for the sale?", "Shall I put the menu page online for the sale?");
+        let first = "Two pages are done.\n\nShall I put the menu page online for the sale?";
+        let second = "Nothing new.\n\nShall I put the menu page online for the sale?";
+        assert_ne!(questions::what_it_asks(page), questions::what_it_asks(first));
+        for read in [Some(again), None] {
+            for up in [true, false] {
+                let (a, d, user, _) = recording(None);
+                let one = d.for_question(&ends_on(&a, "tw-r1", first, read));
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                if !up {
+                    goes_on(&a, "tw-r1");
+                }
+                let two = d.for_question(&ends_on(&a, "tw-r1", second, read));
+                assert_eq!((one == two, user.lock().unwrap().len()), (true, 1), "read {read:?}, up {up}");
+            }
+        }
+        // A wait: its buttons come a moment later, and its key stays.
+        let (a, d, user, _) = recording(None);
+        let id = ends_on(&a, "tw-r2", "The page is done.\n\nPlease confirm the price list for the spring sale.", None);
+        let key = d.get(&d.for_question(&id)[0]).unwrap().key;
+        assert!(a.give_buttons(&id) || a.get(&id).unwrap().recommendations.is_some());
+        a.publish();
+        assert_eq!((d.get(&d.for_question(&id)[0]).unwrap().key, user.lock().unwrap().len()), (key, 1));
     }
 
     /// The record's lines, once its thread has written `n`.

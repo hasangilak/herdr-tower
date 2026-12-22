@@ -1601,8 +1601,6 @@ pub fn chosen_on_screen(set: &QuestionSet, screen: &str) -> Option<String> {
     }
 }
 
-/// Worth asking the brain: the message's end asks the user something.
-/// Cheap and generous; the brain decides.
 /// Whether a message's end asks the user outright: its last paragraph ends
 /// on a question, or offers or asks with "want me to", "should I", "do you
 /// want" and a question mark ("Want me to do both?"). Such a turn end is
@@ -1620,13 +1618,26 @@ pub fn asks_directly(message: &str) -> bool {
     let last: String = last.split('`').enumerate().filter(|(i, _)| i % 2 == 0).map(|(_, p)| p).collect::<Vec<_>>().join(" ");
     let lower = last.to_lowercase();
     let end = lower.trim_end_matches(|c: char| c.is_whitespace() || c == '*' || c == '_' || c == ')' || c == '"' || c == '\'');
-    if end.ends_with('?') {
+    if end.ends_with(QUESTION_MARKS) {
         return true;
     }
     let offers = ["want me to", "should i ", "shall i ", "do you want", "would you like", "may i ", "ok to ", "okay to ", "which do you", "which one do", "soll ich", "möchtest du", "willst du"];
-    lower.contains('?') && offers.iter().any(|o| lower.contains(o))
+    lower.contains(QUESTION_MARKS) && offers.iter().any(|o| lower.contains(o))
 }
 
+/// It asks in so many words (`lower`: in lower case), question mark or not.
+fn offers(lower: &str) -> bool {
+    [
+        "want me to", "should i ", "shall i ", "would you like", "do you want", "which do you prefer", "which one", "which would you",
+        "let me know", "your call", "or should i", "do you prefer", "ok to ", "okay to ", "go ahead and", "should we", "any preference",
+        "möchtest du", "soll ich", "willst du", "sollen wir", "lass mich wissen", "welche", "wie möchtest",
+    ]
+    .iter()
+    .any(|p| lower.contains(p))
+}
+
+/// Worth asking the brain: the message's end asks the user something.
+/// Cheap and generous; the brain decides.
 pub fn looks_like_question(message: &str) -> bool {
     // A `?` in code or a link isn't a question.
     let mut plain = String::new();
@@ -1643,12 +1654,7 @@ pub fn looks_like_question(message: &str) -> bool {
     let tail: String = chars[chars.len().saturating_sub(600)..].iter().collect();
     let end: String = chars[chars.len().saturating_sub(300)..].iter().collect();
     let lower = tail.to_lowercase();
-    let phrases = [
-        "want me to", "should i ", "shall i ", "would you like", "do you want", "which do you prefer", "which one", "which would you",
-        "let me know", "your call", "or should i", "do you prefer", "ok to ", "okay to ", "go ahead and", "should we", "any preference",
-        "möchtest du", "soll ich", "willst du", "sollen wir", "lass mich wissen", "welche", "wie möchtest",
-    ];
-    if end.contains('?') || phrases.iter().any(|p| lower.contains(p)) {
+    if end.contains(QUESTION_MARKS) || offers(&lower) {
         return true;
     }
     // Options laid out for a choice: "1. …", "2. …" or "a) …", "b) …" near the end, with a question word.
@@ -1718,7 +1724,7 @@ pub fn ready_only(message: &str) -> bool {
             continue;
         }
         let l = s.to_lowercase().replace(['’', '‘'], "'");
-        if asks_the_user(s) || s.contains('?') || trouble.iter().any(|w| l.contains(w)) {
+        if asks_the_user(s) || s.contains(QUESTION_MARKS) || trouble.iter().any(|w| l.contains(w)) {
             return false;
         }
     }
@@ -1772,82 +1778,106 @@ fn refers_back(sentence: &str) -> bool {
 /// to decide:"), or is a few words with no full stop ("Waiting on you").
 fn is_heading(sentence: &str) -> bool {
     let t = sentence.trim();
-    t.ends_with(':') || (t.split_whitespace().count() <= 4 && !t.ends_with(['.', '!', '?']))
+    t.ends_with(':') || (t.split_whitespace().count() <= 4 && !t.ends_with(['.', '!', '?', '؟']))
 }
 
-/// What a message at a turn's end asks of the user, in plain words, so that
-/// the same question asked again reads the same: the sentences that ask (and
-/// the choices right under them), with the numbers, files, commands and links
-/// in them; nothing of what stands in front. One that names nothing itself
-/// ("Shall I go ahead?", "Please merge it.") asks about what stands right
-/// before it, so that belongs to it. Case and punctuation aside, it is word
-/// for word: the same request in other words is another one, and is said.
+/// What a message at a turn's end asks of the user, so that the same question
+/// asked again reads the same: everything from its first paragraph with a
+/// question or a request in it to its end, commands as they are written. What
+/// asks about something said before ("Please merge it.", "Shall I go ahead?")
+/// brings that with it. Only what stands in front, in paragraphs of its own,
+/// is left out: the report. In doubt it is another question, and is said: one
+/// told twice costs a look, one kept silent is a yes to something unseen.
 pub fn what_it_asks(message: &str) -> String {
-    let parts = parts_of(message);
-    let asks = |i: usize| parts[i].text.trim_end_matches(['"', '\'', ')', '*', '_', '`', '”', '“', '»']).ends_with('?') || (i + 4 >= parts.len() && asks_the_user(&parts[i].text));
-    let mut take = std::collections::BTreeSet::new();
-    // A list or a block of code goes whole.
-    let whole = |i: usize| (0..parts.len()).filter(|j| *j == i || (parts[i].block.is_some() && parts[*j].block == parts[i].block)).collect::<Vec<_>>();
-    for i in (0..parts.len()).filter(|i| asks(*i)) {
-        take.insert(i);
-        if parts.get(i + 1).is_some_and(|next| is_heading(&parts[i].text) || (next.block.is_some() && next.block != parts[i].block)) {
-            take.extend(whole(i + 1));
-        }
-        if i > 0 && !names_something(&parts[i].text) {
-            take.extend(whole(i - 1));
-        }
-    }
-    let said: Vec<&str> = match take.is_empty() {
+    let paras = paragraphs(message);
+    let asks = |s: &String| ends_asking(s) || asks_the_user(s) || offers(&s.to_lowercase());
+    let Some(first) = paras.iter().position(|p| p.said.iter().any(asks)) else {
         // (The tower takes it for a question, and nothing here says where it asks: all of it.)
-        true => parts.iter().map(|p| p.text.as_str()).collect(),
-        false => take.iter().map(|i| parts[*i].text.as_str()).collect(),
+        return paras.iter().flat_map(Para::words).collect::<Vec<_>>().join(" ");
     };
-    let mut out: Vec<String> = vec![];
-    for s in said {
-        out.extend(bare_words(without_lead(s)));
+    let mut from = first;
+    let mut open = paras[first].said.iter().filter(|s| asks(s)).any(|s| points_back(s) || !names_something(s));
+    while open && from > 0 {
+        from -= 1;
+        open = paras[from].said.first().is_none_or(|s| points_back(s));
     }
-    out.join(" ")
+    // (A question in quotes is somebody else's, mostly: it counts, but says nothing of where the message's own is.)
+    let quoted = paras.iter().position(|p| p.said.iter().flat_map(|s| s.split_whitespace()).any(|w| !w.contains("://") && w.contains(QUESTION_MARKS)));
+    let from = quoted.map_or(from, |q| q.min(from));
+    paras[from..].iter().flat_map(Para::words).collect::<Vec<_>>().join(" ")
 }
 
-/// A sentence of a message, or a line of its code; `block`: the list or the code it stands in.
-struct Part {
-    text: String,
-    block: Option<usize>,
+/// What the turn's end `set` is about asks (`what_it_asks`), and the words the
+/// brain put it in, once it has read it: those are what the card says. (Not
+/// the ones taken from the message itself: a wait's, or its last question.)
+pub fn turn_asks(set: &QuestionSet) -> String {
+    let mut asks = what_it_asks(if set.message.is_empty() { &set.detail } else { &set.message });
+    let own = last_question(&set.detail);
+    for t in set.tabs.iter().filter(|t| !is_wait(&set.reason) && t.question != own) {
+        asks = format!("{asks} | {}", bare_words(&t.question).join(" "));
+    }
+    asks
 }
 
-fn parts_of(message: &str) -> Vec<Part> {
-    let mut out: Vec<Part> = vec![];
-    let (mut code, mut block, mut listed) = (false, 0, false);
+/// Latin and Persian (Arabic).
+const QUESTION_MARKS: [char; 2] = ['?', '؟'];
+
+/// The sentence is a question of the message's own: not one in quotes ("The
+/// bot asks: 'Which one do you mean?'").
+fn ends_asking(sentence: &str) -> bool {
+    let t = sentence.trim_end_matches([')', '*', '_', '`', '.', ' ']);
+    t.ends_with(QUESTION_MARKS)
+}
+
+/// A paragraph of a message: its sentences, and its code as it is written.
+#[derive(Default)]
+struct Para {
+    said: Vec<String>,
+    code: Vec<String>,
+}
+
+impl Para {
+    fn words(&self) -> Vec<String> {
+        self.said.iter().flat_map(|s| bare_words(without_lead(s))).chain(self.code.iter().cloned()).collect()
+    }
+}
+
+/// The paragraphs of a message: a blank line ends one, but not in a block of
+/// code, nor before the next point of a list.
+fn paragraphs(message: &str) -> Vec<Para> {
+    let mut out: Vec<Para> = vec![];
+    let (mut code, mut fresh) = (false, true);
     for line in message.lines() {
         let t = line.trim();
-        if t.starts_with("```") {
+        let fence = t.starts_with("```");
+        if t.is_empty() && !code {
+            fresh = true;
+            continue;
+        }
+        if out.is_empty() || fresh && !is_point(t) {
+            out.push(Para::default());
+        }
+        fresh = false;
+        let Some(p) = out.last_mut() else { continue };
+        if fence {
             code = !code;
-            block += 1;
-            listed = false;
-            continue;
-        }
-        if t.is_empty() {
-            continue;
-        }
-        if code {
-            out.push(Part { text: t.into(), block: Some(block) });
-            continue;
-        }
-        let b = t.as_bytes();
-        let bullet = ["- ", "* ", "• ", "| "].iter().any(|m| t.starts_with(m));
-        let digits = b.iter().take_while(|c| c.is_ascii_digit()).count();
-        let mark = if digits > 0 { digits } else { usize::from(b[0].is_ascii_alphabetic()) };
-        let numbered = mark > 0 && matches!(b.get(mark), Some(b'.' | b')')) && b.get(mark + 1) == Some(&b' ');
-        if (bullet || numbered) && !listed {
-            block += 1;
-        }
-        listed = bullet || numbered;
-        // (Links stay: `[text](url)` is its text and where it goes.)
-        for s in split_sentences(&t.replace("](", " ").replace('[', "")) {
-            out.push(Part { text: s, block: listed.then_some(block) });
+        } else if code {
+            p.code.push(t.to_string());
+        } else {
+            p.code.extend(t.split('`').skip(1).step_by(2).map(String::from));
+            // (Links stay: `[text](url)` is its text and where it goes. "**Shall I?** It takes a minute." asks.)
+            p.said.extend(split_sentences(&t.replace("](", " ").replace('[', "").replace("**", "")));
         }
     }
     out
+}
+
+/// A line that is a point of a list ("- …", "2. …", "b) …").
+fn is_point(line: &str) -> bool {
+    let b = line.as_bytes();
+    let digits = b.iter().take_while(|c| c.is_ascii_digit()).count();
+    let mark = if digits > 0 { digits } else { usize::from(b.first().is_some_and(u8::is_ascii_alphabetic)) };
+    ["- ", "* ", "• ", "| "].iter().any(|m| line.starts_with(m)) || (mark > 0 && matches!(b.get(mark), Some(b'.' | b')')) && b.get(mark + 1) == Some(&b' '))
 }
 
 /// "Still open: please confirm …": what only says that it is asked again.
@@ -1863,27 +1893,40 @@ fn without_lead(sentence: &str) -> &str {
     }
 }
 
-/// Its words, lower-case, without punctuation (what a number, a price or a
-/// comparison needs stays) and without a "please".
+/// Its words without the punctuation around them and without a "please"; a
+/// word in lower case, anything with a sign or a number in it as it is
+/// written ("-5", "#12", "HEAD^", "-D", "/shop/menu/*").
 fn bare_words(text: &str) -> Vec<String> {
-    let mut s = String::new();
-    for c in text.chars() {
-        match c {
-            '%' | '€' | '$' | '£' | '+' | '<' | '>' | '=' | '&' | '@' | '#' | '~' => s.extend([' ', c, ' ']),
-            c if c.is_alphanumeric() => s.extend(c.to_lowercase()),
-            // ("isn't" is one word, whichever apostrophe it has.)
-            '\'' | '’' => {}
-            _ => s.push(' '),
-        }
-    }
-    s.split_whitespace().filter(|w| !matches!(*w, "please" | "bitte")).map(String::from).collect()
+    let around = |c: char| matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | '؟' | '،' | '؛' | '"' | '“' | '”' | '„' | '«' | '»' | '(' | ')' | '[' | ']' | '{' | '}' | '`' | '_' | '…' | '|' | '•');
+    text.split_whitespace()
+        // ("isn't" is one word, whichever apostrophe it has.)
+        .map(|w| w.trim_matches(around).replace(['\'', '’', '‘'], ""))
+        .filter(|w| !w.is_empty() && !["-", "–", "—", "*"].contains(&w.as_str()))
+        .map(|w| if w.chars().all(char::is_alphabetic) { w.to_lowercase() } else { w })
+        .filter(|w| !matches!(w.as_str(), "please" | "bitte"))
+        .collect()
+}
+
+/// An "it", a "them" or a "this" stands for something said before; so does a
+/// "that" with nothing of its own after it ("test that on your phone", not
+/// "confirm that I print the labels").
+fn points_back(sentence: &str) -> bool {
+    let words = bare_words(sentence);
+    words.iter().enumerate().any(|(i, w)| match w.as_str() {
+        "it" | "its" | "them" | "they" | "their" | "this" | "these" | "those" | "both" | "either" | "es" | "ihn" | "sie" | "dies" | "diese" | "dieses" | "diesen" | "beide" => true,
+        "that" | "das" => words.get(i + 1).is_none_or(|n| {
+            matches!(
+                n.as_str(),
+                "on" | "in" | "at" | "to" | "for" | "with" | "from" | "by" | "before" | "after" | "once" | "when" | "if" | "and" | "or" | "now" | "today" | "too" | "is" | "goes" | "as" | "auf" | "im" | "am" | "vor" | "nach" | "und" | "oder" | "so" | "jetzt"
+            )
+        }),
+        _ => false,
+    })
 }
 
 /// The sentence says itself what it is about: a PR, a file, a link or a
-/// command, or at least two words beyond those that only ask or point ("Can
-/// you confirm the price list?"; not "Please approve the command"). With an
-/// "it" or a "them" in it, five: "Shall I delete it from the shop?" is about
-/// what was said before.
+/// command, or at least two words beyond those that only ask ("Can you
+/// confirm the price list?"; not "Please approve the command").
 fn names_something(sentence: &str) -> bool {
     #[rustfmt::skip]
     const ONLY_ASKS: &[&str] = &[
@@ -1900,10 +1943,8 @@ fn names_something(sentence: &str) -> bool {
         "wir", "zu", "änderung", "änderungen",
     ];
     let by_name = |w: &str| w.contains('/') || w.split('#').skip(1).any(|n| n.starts_with(|c: char| c.is_ascii_digit())) || w.trim_matches(|c: char| !c.is_alphanumeric()).contains(['.', '_']);
-    let words = bare_words(sentence);
-    let back = words.iter().any(|w| matches!(w.as_str(), "it" | "this" | "that" | "them" | "they" | "these" | "those" | "both" | "either" | "es" | "ihn" | "sie" | "dies" | "diese" | "dieses" | "beide"));
-    let own = words.iter().filter(|w| !ONLY_ASKS.contains(&w.as_str())).count();
-    sentence.split_whitespace().any(by_name) || sentence.matches('`').count() >= 2 || own >= if back { 5 } else { 2 }
+    let own = bare_words(sentence).iter().filter(|w| !ONLY_ASKS.contains(&w.as_str())).count();
+    sentence.split_whitespace().any(by_name) || sentence.matches('`').count() >= 2 || own >= 2
 }
 
 /// Markdown and code out of the way, links as their text, one line.
@@ -1933,7 +1974,7 @@ fn plain_words(message: &str) -> String {
     s.replace(['[', '*', '`', '_'], "").replace("  ", " ")
 }
 
-/// Sentences: ends at `.`, `!`, `?` before a space, and at line breaks.
+/// Sentences: ends at `.`, `!`, `?` (`؟`) before a space, and at line breaks.
 fn split_sentences(text: &str) -> Vec<String> {
     let mut out = vec![];
     let mut cur = String::new();
@@ -1948,7 +1989,7 @@ fn split_sentences(text: &str) -> Vec<String> {
         }
         cur.push(c);
         let next = chars.get(i + 1).copied();
-        if matches!(c, '.' | '!' | '?') && next.is_none_or(char::is_whitespace) {
+        if matches!(c, '.' | '!' | '?' | '؟') && next.is_none_or(char::is_whitespace) {
             out.push(std::mem::take(&mut cur));
         }
     }
@@ -2026,7 +2067,7 @@ pub fn wait_line(name: &str, request: &str) -> String {
 /// The question it seems to ask, until the brain says: the last sentence with a `?`.
 fn last_question(message: &str) -> String {
     let flat = message.split_whitespace().collect::<Vec<_>>().join(" ");
-    let Some(q) = flat.rfind('?') else { return flat.chars().rev().take(160).collect::<Vec<_>>().into_iter().rev().collect() };
+    let Some(q) = flat.rfind(QUESTION_MARKS) else { return flat.chars().rev().take(160).collect::<Vec<_>>().into_iter().rev().collect() };
     let before = &flat[..q];
     // A sentence ends at ". ", "! " or ": ", not inside a word ("notes.md", "v2.1", "https:").
     let start = before
@@ -2035,7 +2076,8 @@ fn last_question(message: &str) -> String {
         .map(|(i, c)| i + c.len_utf8())
         .last()
         .unwrap_or(0);
-    flat[start..=q].trim().to_string()
+    let end = q + flat[q..].chars().next().map_or(0, char::len_utf8);
+    flat[start..end].trim().to_string()
 }
 
 /// A question set for a message that ends asking something (kind `text`).
@@ -5109,25 +5151,54 @@ mod tests {
             ("These are the options:\n1. delete the old menu\n2. leave it\n\nPlease confirm one of the options.", "These are the options:\n1. delete the old orders\n2. leave it\n\nPlease confirm one of the options."),
             ("Which one shall it be on the menu page?\n- the red header\n- none", "Which one shall it be on the menu page?\n- the blue header\n- none"),
             ("For you to decide:\nThe red header or none.", "For you to decide:\nThe blue header or none."),
+            // What it is about in front of a whole sentence, in its paragraph or, where it points back, in the one before.
+            ("The staging database is empty. Shall I run the import script?", "The production database is empty. Shall I run the import script?"),
+            ("It adds a column to the menu table. Please approve the database migration.", "It drops the orders table. Please approve the database migration."),
+            ("The test orders are in the archive. Please confirm that I delete them from the live shop tonight.", "The paid invoices are in the archive. Please confirm that I delete them from the live shop tonight."),
+            ("The test orders are in the archive.\n\nPlease confirm that I delete them from the live shop tonight.", "The paid invoices are in the archive.\n\nPlease confirm that I delete them from the live shop tonight."),
+            ("The price list is on staging.\n\nPlease test that on your phone before the sale mail goes out.", "The opening hours are on staging.\n\nPlease test that on your phone before the sale mail goes out."),
+            ("The old menu is no longer used.\n\nNothing links to it.\n\nPlease confirm that I delete it.", "The orders table is no longer used.\n\nNothing links to it.\n\nPlease confirm that I delete it."),
+            ("PR #12 (Speisekarte) ist fertig. Soll ich den PR nach dev mergen?", "PR #14 (Preisliste) ist fertig. Soll ich den PR nach dev mergen?"),
+            // Behind it.
+            ("Shall I go ahead? That would delete the old menu.", "Shall I go ahead? That would delete all orders."),
+            ("Please review the PR.\nhttps://github.com/acme/shop/pull/12", "Please review the PR.\nhttps://github.com/acme/shop/pull/14"),
+            ("Shall I print the labels for the sale?", "Shall I print the labels for the sale?\n\nI also need the password of the printer."),
+            ("Which header shall the menu page get? I would take the first.\n\n1. the red one\n\n2. none", "Which header shall the menu page get? I would take the first.\n\n1. the blue one\n\n2. none"),
+            // The points of a list with blank lines between them are one list.
+            ("The old labels:\n\n- throw them away\n\n- none\n\nPlease confirm one of the options.", "The old labels:\n\n- keep them\n\n- none\n\nPlease confirm one of the options."),
+            // A question in quotes isn't the message's own: that one stands before it, or behind.
+            ("Please check the menu page.\n\nThe chat asks: \"Which size would you like?\"", "Please check the price list.\n\nThe chat asks: \"Which size would you like?\""),
+            ("The chat asks: \"Which size would you like?\"\n\nThe menu goes live once you say so.", "The chat asks: \"Which size would you like?\"\n\nThe old orders go once you say so."),
+            ("Shall I call the page \"What is new?\"\n\nShall I print the labels?", "Shall I call the page \"What is hot?\"\n\nShall I print the labels?"),
+            // A command as it is written.
+            ("Please approve the command `rm -r shop/menu`.", "Please approve the command `rm -r /shop/menu/*`."),
+            ("Please approve the command `git branch -d menu`.", "Please approve the command `git branch -D menu`."),
+            ("Please approve this:\n\n```\ngit reset HEAD\n```", "Please approve this:\n\n```\ngit reset HEAD^\n```"),
+            ("Shall I set the shop's clock to -5?", "Shall I set the shop's clock to 5?"),
+            ("Shall I keep the orders with ≥ 5 items?", "Shall I keep the orders with ≤ 5 items?"),
+            // Persian.
+            ("منوی قدیمی را حذف کنم؟", "سفارش‌ها را حذف کنم؟"),
             // One of two questions is another one.
+            ("**Shall I print the labels?** It takes a minute.\n\n**Shall I send the price list?**", "**Shall I delete the old orders?** It takes a minute.\n\n**Shall I send the price list?**"),
             ("Shall I print the new labels? Shall I send the price list?", "Shall I print the old labels? Shall I send the price list?"),
         ] {
             assert_ne!(what_it_asks(old), what_it_asks(new), "{new}");
         }
     }
 
-    /// What stands in front of it, its case and its punctuation don't matter.
+    /// A report in front of it, in paragraphs of its own, its case and the
+    /// punctuation around its words don't matter.
     #[test]
     fn the_same_question_after_another_report_asks_the_same() {
         for (old, new) in [
-            ("I haven't started. Can you confirm the price list?", "The shop is unchanged. Can you confirm the price list?"),
+            ("I haven't started.\n\nCan you confirm the price list?", "The shop is unchanged.\n\nCan you confirm the price list?"),
             ("The page is done, 12 tests pass.\n\nPlease confirm the price list for the spring sale.", "Nothing new.\n\nPlease confirm the **price list** for the spring sale!"),
             ("Please confirm the price list for the spring sale.", "Still open: please confirm the price list for the spring sale."),
             ("Bitte bestätige die Preisliste für den Frühling.", "Noch offen: bitte bestätige die Preisliste für den Frühling."),
-            ("The checks of the first one pass. Please merge PR #12 into dev.", "The checks run again. Please merge PR #12 into dev."),
-            ("Done. Please merge the PR: https://github.com/acme/shop/pull/12", "All green now. Please merge the PR: https://github.com/acme/shop/pull/12"),
-            ("Shall I print the labels? The printer is on.", "Shall I print the labels? The printer waits."),
-            ("They can go again later. Shall I enter those two sample dishes in the menu table of the trial shop?", "The table is empty. Shall I enter those two sample dishes in the menu table of the trial shop?"),
+            ("The checks of the first one pass.\n\nPlease merge PR #12 into dev.", "The checks run again.\n\n- one\n\n- two\n\nPlease merge PR #12 into dev."),
+            ("Done.\n\nPlease merge the PR: https://github.com/acme/shop/pull/12", "All green now.\n\nPlease merge [the PR](https://github.com/acme/shop/pull/12)."),
+            ("Der Drucker ist an.\n\nSoll ich die Etiketten drucken?", "Der Drucker wartet.\n\nSoll ich die Etiketten drucken?"),
+            ("چاپگر روشن است.\n\nبرچسب‌ها را چاپ کنم؟", "چاپگر منتظر است.\n\nبرچسب‌ها را چاپ کنم؟"),
             ("Shall I delete the old labels in the archive, or keep them?", "It is still open, waiting for the user: shall I delete the old labels in the archive, or keep them?"),
         ] {
             assert_eq!(what_it_asks(old), what_it_asks(new), "{new}");
