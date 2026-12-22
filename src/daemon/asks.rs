@@ -7817,7 +7817,8 @@ pub(super) mod tests {
     #[test]
     fn a_reply_that_came_late_and_twice_is_one_answer() {
         use super::super::typed;
-        // The second starts a turn, or finds the session at work on the first.
+        // Herdr sees the second start a turn, or none (the first is what the session works on).
+        // (What `type_once` does is done here by hand: a note before each, and both are kept.)
         for (s, second) in [("tw-twice1", true), ("tw-twice2", false)] {
             let (mut a, d, user, _) = typing();
             let (went, requests) = (Arc::new(Mutex::new(vec![])), Arc::new(Mutex::new(vec![])));
