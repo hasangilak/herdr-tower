@@ -707,8 +707,11 @@ is asked for, and `state.json` carries them marked `muted: true`.
   as they are. From a tower or a session `answer` and `dismiss` go through
   only on what the user said to it since the card (or the question) asked what
   it asks now: the turn it is on is on their words, or it gives them with
-  `--user-said "<their words>"` and they are among the last twelve things the
-  user said to it. `hold`: the same, or its reason is in the user's words.
+  `--user-said "<their words>"` and they are whole sentences of the last
+  twelve things the user said to it (a piece can say the opposite). What a
+  session or a tower has `tower ask` say goes in as its own message, as
+  `tower queue` sends it, and never counts as theirs. `tower plan answer` on a
+  question that is on a card of theirs goes by the same rule. `hold`: the same, or its reason is in the user's words.
   `unhold`: the same since it was put on hold; a tower also when what it
   waited for is done (`--why`). Anything else is refused in one sentence
   (`ok: false`), and the card stays. The tower's own answers

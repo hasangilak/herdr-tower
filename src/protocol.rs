@@ -59,6 +59,11 @@ pub enum Request {
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         space: Option<String>,
+        /// The terminal it was run in (none: a window of the Mac's, or a
+        /// shell outside Herdr). A session's or a tower's is its message,
+        /// not something the user said (`daemon::word`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
     },
     /// Take back the request at `at` (its `at` in the history): its brain
     /// is stopped if it is still on it, and the chat says no answer comes.
@@ -612,7 +617,7 @@ mod tests {
         assert!(matches!(serde_json::from_str::<Request>(r#"{"cmd":"ask","text":"what's left?"}"#).unwrap(), Request::Ask { space: None, .. }));
         let there: Request = serde_json::from_str(r#"{"cmd":"ask","text":"what's left?","space":"Sandbox"}"#).unwrap();
         assert!(matches!(there, Request::Ask { space: Some(ref s), .. } if s == "Sandbox"));
-        assert_eq!(serde_json::to_string(&Request::Ask { text: "x".into(), space: None }).unwrap(), r#"{"cmd":"ask","text":"x"}"#);
+        assert_eq!(serde_json::to_string(&Request::Ask { text: "x".into(), space: None, from: None }).unwrap(), r#"{"cmd":"ask","text":"x"}"#);
         // The brains' model: asked, set, set and restarted.
         assert!(matches!(serde_json::from_str::<Request>(r#"{"cmd":"model"}"#).unwrap(), Request::Model { model: None, effort: None, restart: false }));
         let set: Request = serde_json::from_str(r#"{"cmd":"model","model":"claude-fable-5-2","effort":"high","restart":true}"#).unwrap();
