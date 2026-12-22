@@ -38,10 +38,12 @@ pub trait Hands: Send + Sync {
 }
 
 /// One look at every PR: what each needs, done.
-pub fn tick(prs: &Prs, hands: &dyn Hands, now: u64) {
+pub fn tick(prs: &Prs, hands: &dyn Hands, begun: u64) {
+    let clock = std::time::Instant::now();
     for k in prs.list().iter().map(Pr::key).collect::<Vec<_>>() {
         // As it is now: asking about the one before it can have taken minutes.
         let Some(mut pr) = prs.get(&k) else { continue };
+        let now = begun + clock.elapsed().as_millis() as u64;
         // A notice that waited in its session's queue and left it: read from now on.
         if let Some(id) = pr.fix.as_ref().and_then(|f| f.queued)
             && !hands.waits(id)
@@ -541,24 +543,25 @@ mod tests {
     /// started another one on the same PR.
     #[test]
     fn a_pr_being_asked_about_is_nobody_elses_to_ask() {
-        let meanwhile = |s: &Slow| {
+        // (What it finds is looked at after: a panic in here is one of the asking, and caught there.)
+        let found = Arc::new(Mutex::new(vec![]));
+        let seen = found.clone();
+        let meanwhile = move |s: &Slow| {
             tick(&s.prs, s, 11_000);
             // Whoever pushes to it meanwhile: still nothing to ask anew.
             s.prs.put(shop_pr(12, "a2"), "update");
             tick(&s.prs, s, 21_000);
             let (p, asked) = resolve(&s.prs, s, SHOP, "phone:p1", 22_000).unwrap();
-            assert!(!asked, "the second tap: nobody is asked twice");
-            // No card and no button for it, and what it says is true.
-            assert!(!fixes::with_user(&p) && p.fix.as_ref().unwrap().taken());
-            assert_eq!(fixes::line(&p).as_deref(), Some("A session is being asked to resolve its conflicts with dev."));
-            // The next in the list, which the look had read before this one took its time: tapped, and on its way.
-            if s.prs.get("acme/shop#13").is_some() {
-                assert!(resolve(&s.prs, s, "acme/shop#13", "mac", 23_000).unwrap().1);
-            }
+            // The next in the list: the look in between asked about it, so a tap doesn't.
+            let next = s.prs.get("acme/shop#13").map(|_| resolve(&s.prs, s, "acme/shop#13", "mac", 23_000).unwrap().1);
+            seen.lock().unwrap().push((asked, fixes::with_user(&p), p.fix.as_ref().unwrap().taken(), fixes::line(&p), next));
         };
-        let s = slow("slow-tap", true, meanwhile);
+        // The second tap asks nobody. No card and no button for it, and what it says is true.
+        let as_asked = |next| (false, false, true, Some("A session is being asked to resolve its conflicts with dev.".to_string()), next);
+        let s = slow("slow-tap", true, meanwhile.clone());
         assert!(resolve(&s.prs, &s, SHOP, "mac", 1_000).unwrap().1);
         assert_eq!(*s.started.lock().unwrap(), ["PR #12"], "one session on it");
+        assert_eq!(std::mem::take(&mut *found.lock().unwrap()), [as_asked(None)]);
         let p = s.prs.get(SHOP).unwrap();
         assert_eq!((p.fix.as_ref().unwrap().to.as_str(), p.fix.as_ref().unwrap().asking, p.head_sha.as_str()), ("new-1", None, "a2"));
         assert_eq!(fixes::line(&p).as_deref(), Some("Being fixed by shop fix: resolving its conflicts with dev."));
@@ -567,8 +570,116 @@ mod tests {
         s.prs.put(shop_pr(13, "b1"), "found");
         tick(&s.prs, &s, 1_000);
         tick(&s.prs, &s, 24_000);
+        assert_eq!(*found.lock().unwrap(), [as_asked(Some(false))]);
+        assert_eq!(s.prs.get(SHOP).unwrap().fix.unwrap().to, "new-1");
         assert_eq!(s.started.lock().unwrap().iter().filter(|t| *t == "PR #13").count(), 1, "{:?}", s.started.lock().unwrap());
         assert_eq!(s.prs.get("acme/shop#13").unwrap().fix.unwrap().to, "new-2");
+    }
+
+    /// Asking about one takes minutes: the next in the look is claimed at its
+    /// own time, or its wait after a restart would be over too early.
+    #[test]
+    fn a_claim_has_its_own_time_not_the_looks() {
+        let s = slow("own-time", true, |_| std::thread::sleep(Duration::from_millis(120)));
+        s.prs.put(shop_pr(13, "b1"), "found");
+        tick(&s.prs, &s, 1_000);
+        let at = |k: &str| s.prs.get(k).unwrap().fix.unwrap().asked_ms;
+        let mut at = [at(SHOP), at("acme/shop#13")];
+        at.sort();
+        assert!(at[0] < 1_100 && at[1] >= 1_120, "{at:?}");
+    }
+
+    /// A session ends its turn on a PR that isn't its own: the tower reads the
+    /// PR, asks who opened it (`meanwhile`), and writes back what it read.
+    fn a_turn_ends_on_it(prs: &Prs, meanwhile: impl Fn() + Send + Sync + 'static) {
+        prs.on_owner(Box::new(move |_, _, _| {
+            meanwhile();
+            None
+        }));
+        prs.mentioned(&[("acme/shop".into(), 12)], "t9", "menu", Some("menu"), true);
+    }
+
+    /// The asking ends while a writer of something else holds the PR as it was
+    /// before: the claim that is over stays over. (It came back, and the PR
+    /// was nobody's to ask about until the tower restarted.)
+    #[test]
+    fn a_claim_that_is_over_doesnt_come_back() {
+        let s = slow("claim-back", true, |_| {});
+        s.prs.put(Pr { waiting: false, ..shop_pr(12, "a1") }, "update");
+        let claim = Fix::claim(&s.prs.get(SHOP).unwrap(), "conflicts", 1, 1_000);
+        assert!(s.prs.swap_fix(SHOP, &None, Some(claim.clone())));
+        let prs = s.prs.clone();
+        a_turn_ends_on_it(&s.prs, move || {
+            assert!(prs.swap_fix(SHOP, &Some(claim.clone()), Some(Fix { asking: None, to: "new-1".into(), ..claim.clone() })));
+        });
+        let p = s.prs.get(SHOP).unwrap();
+        let f = p.fix.unwrap();
+        assert_eq!((p.waiting, f.to.as_str(), f.asking), (true, "new-1", None));
+    }
+
+    /// The claim is made while such a writer holds the PR: it stays, and the
+    /// next tap starts no second session.
+    #[test]
+    fn a_claim_is_not_wiped_by_who_writes_something_else() {
+        let s = slow("claim-wiped", true, |_| {});
+        s.prs.put(Pr { waiting: false, ..shop_pr(12, "a1") }, "update");
+        let prs = s.prs.clone();
+        a_turn_ends_on_it(&s.prs, move || {
+            let claim = Fix::claim(&prs.get(SHOP).unwrap(), "conflicts", 1, 1_000);
+            assert!(prs.swap_fix(SHOP, &None, Some(claim)));
+        });
+        assert!(s.prs.get(SHOP).unwrap().waiting, "what the turn wrote is in");
+        assert!(!resolve(&s.prs, &s, SHOP, "phone:p1", 2_000).unwrap().1);
+        assert!(s.started.lock().unwrap().is_empty());
+    }
+
+    /// The same with any other writer, many times over.
+    #[test]
+    fn other_writers_leave_the_fix_alone() {
+        let s = slow("other-writers", true, |_| {});
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let wrong = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut n = 0;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    n += 1;
+                    s.prs.set_described(SHOP, crate::describe::Described { summary: format!("s{n}"), of: n });
+                }
+            });
+            let wrong = (0..300)
+                .filter(|i| {
+                    let pr = s.prs.get(SHOP).unwrap();
+                    let claim = Fix::claim(&pr, "conflicts", 1, *i);
+                    let done = Fix { asking: None, to: "new-1".into(), ..claim.clone() };
+                    let kept = s.prs.swap_fix(SHOP, &pr.fix, Some(claim.clone())) && s.prs.swap_fix(SHOP, &Some(claim), Some(done.clone()));
+                    std::thread::sleep(Duration::from_micros(400));
+                    !kept || s.prs.get(SHOP).unwrap().fix != Some(done)
+                })
+                .count();
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            wrong
+        });
+        assert_eq!(wrong, 0, "of 300 askings beside another writer");
+    }
+
+    /// It conflicts, is asked about, is fixed, and conflicts again: asked anew. Closed meanwhile, or clean: nothing is kept.
+    #[test]
+    fn a_second_conflict_is_asked_about_anew() {
+        let clean = |sha: &str| Pr { mergeable: "mergeable".into(), merge_state: "clean".into(), ..shop_pr(12, sha) };
+        let s = slow("second", true, |_| {});
+        assert!(resolve(&s.prs, &s, SHOP, "phone:p1", 1_000).unwrap().1);
+        s.prs.put(clean("a2"), "update");
+        tick(&s.prs, &s, 20_000);
+        assert!(s.prs.get(SHOP).unwrap().fix.is_none());
+        s.prs.put(shop_pr(12, "a2"), "update");
+        assert!(resolve(&s.prs, &s, SHOP, "phone:p1", 30_000).unwrap().1 && !resolve(&s.prs, &s, SHOP, "mac", 32_000).unwrap().1);
+        assert_eq!(s.started.lock().unwrap().len(), 2);
+        for (name, then) in [("second-clean", clean("a3")), ("second-closed", Pr { state: "closed".into(), ..shop_pr(12, "a3") })] {
+            let s = slow(name, true, move |s: &Slow| s.prs.put(then.clone(), "update"));
+            assert!(resolve(&s.prs, &s, SHOP, "mac", 1_000).unwrap().1);
+            tick(&s.prs, &s, 20_000);
+            assert!(s.prs.get(SHOP).unwrap().fix.is_none(), "{name}");
+        }
     }
 
     /// Two devices at the same moment, and the tower's own look: one of them asks.
