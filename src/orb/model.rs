@@ -119,6 +119,12 @@ pub struct Opt {
     #[serde(deserialize_with = "or_default")]
     pub why: String,
     pub pick: bool,
+    /// The words it sends to its sessions, when those are others than its label.
+    #[serde(deserialize_with = "or_default")]
+    pub text: String,
+    /// Its place in the tower's list, when the open card has it in another one (`panel::held`).
+    #[serde(skip)]
+    pub place: Option<usize>,
 }
 
 /// Whether a PR can be merged now and what to mind, as its decision says
@@ -536,7 +542,7 @@ pub fn adapt(sets: &[QuestionSet], prs: &BTreeMap<String, Pr>, agents: &Value, s
                 .iter()
                 .take(3)
                 .enumerate()
-                .map(|(i, r)| Opt { label: r.label.clone(), why: r.why.clone(), pick: i == 0 })
+                .map(|(i, r)| Opt { label: r.label.clone(), why: r.why.clone(), pick: i == 0, ..Default::default() })
                 .collect(),
             _ => vec![],
         };
@@ -637,7 +643,7 @@ pub fn adapt(sets: &[QuestionSet], prs: &BTreeMap<String, Pr>, agents: &Value, s
             why: "Merge".into(),
             pick: Some(merge_label(&refs, refs.len())),
             scores: None,
-            options: vec![Opt { label: merge_label(&refs, refs.len()), why: String::new(), pick: true }],
+            options: vec![Opt { label: merge_label(&refs, refs.len()), pick: true, ..Default::default() }],
             prs: refs,
             question_id: None,
             task: None,
@@ -2432,7 +2438,7 @@ mod tests {
             "dev before main"
         );
         assert_eq!(shop.title, "2 pull requests ready to merge");
-        assert_eq!(shop.options, [Opt { label: "Merge #1273 and #1277, dev first".into(), why: String::new(), pick: true }]);
+        assert_eq!(shop.options, [Opt { label: "Merge #1273 and #1277, dev first".into(), pick: true, ..Default::default() }]);
         assert_eq!((shop.first_ms, shop.last_ms), (5000, 9000));
         assert_eq!(shop.sessions.iter().map(|s| s.address.as_str()).collect::<Vec<_>>(), ["t1", "t2"]);
         assert_eq!(shop.waiting, 1, "only the blocked session waits");
@@ -2565,7 +2571,7 @@ mod tests {
         assert_eq!((first.kind, first.count, first.waiting, first.muted), (Kind::Permission, 3, 2, true));
         assert_eq!(first.sessions.iter().map(|s| (s.label(), s.waiting, s.question_id.as_deref())).collect::<Vec<_>>(), [("shop", true, Some("q9")), ("api", true, Some("q10")), ("docs", false, Some("q11"))]);
         assert_eq!((first.badge().as_str(), first.reason(), first.pick.as_deref()), ("Production data", None, Some("Allow once")));
-        assert_eq!(first.options[1], Opt { label: "No".into(), why: String::new(), pick: false });
+        assert_eq!(first.options[1], Opt { label: "No".into(), ..Default::default() });
         assert_eq!((first.lead().map(|s| s.label()), first.stake().as_str()), (Some("shop"), "2 sessions wait"));
         // Raised about several: it names them, those that wait when some work on.
         let about = |waits: &[bool]| Decision { kind: Kind::Choice, sessions: waits.iter().zip(["web", "api", "docs"]).map(|(w, n)| SessionRef { waiting: *w, ..SessionRef::new(n, n) }).collect(), ..Default::default() };

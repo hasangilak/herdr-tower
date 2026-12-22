@@ -487,11 +487,20 @@ What the tower counts by (`q14`, `s5 p2`, `c2`) is left out of a headline
   is the same one. With nobody at the window for a minute everything shows at
   once; for whoever sat there reading, the first press on other answers, or on
   another card, only shows them (`orb/panel/held.rs`, `over.rs`, `stay.rs`).
+- **One gate for every press.** What a press does is noted when the card is
+  drawn: the question and the answer's own words, or the PRs with their
+  commits and bases (`held::Does`). Right before anything is sent or kept it
+  is compared with what would go out now, for a click, a number key, Enter in
+  a field of the card, Back and "Send" alike (`Panel::other_by_now`). If it is
+  something else, nothing goes out, the card shows what is and says so, and
+  the next press counts. A card that went on by itself (its question answered
+  in the terminal, or asked anew) takes a press first that only shows it.
 - **A merge card merges what it showed.** A PR that becomes ready while the
   card is open is named in its first line ("#58 came since"); the button is
-  about the others until that word is clicked. Another commit, or another
-  branch to merge into, is "This changed". What the tower leaves out of a
-  merge because GitHub knows better stands on the card that is left.
+  about the others until that word is clicked, also when the card had said it
+  leaves that PR out. Another commit, or another branch to merge into, is
+  "This changed". What the tower leaves out of a merge because GitHub knows
+  better stands on the card that is left, as long as that PR is on it.
 - **The next card waits.** After your own answer the next card stands there at
   once, and the line over it says what you did. Its answers are paler until
   they take a press: once they have stood still for 0.7 s, for a click and a

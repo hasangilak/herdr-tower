@@ -568,7 +568,7 @@ impl Panel {
         if let Some(why) = self.tower.read(cx).deck.trouble(&d.id) {
             let id = format!("trouble-{}", d.id);
             body.push(div().debug_selector(move || id).child(cstat(sentence(why), true)).into_any_element());
-        } else if let Some(word) = self.tower.read(cx).deck.word(&d.id) {
+        } else if let Some(word) = self.word_on(d, cx) {
             let id = format!("word-{}", d.id);
             body.push(div().debug_selector(move || id).child(cstat(word.to_string(), false)).into_any_element());
         }
@@ -792,14 +792,14 @@ impl Panel {
         }
         let mut order = shown_order(d);
         // (Where they stood when the card came up, whichever the tower would pick by now.)
-        order.sort_by_key(|i| self.held_place(d, &d.options[*i].label).unwrap_or(usize::MAX));
+        order.sort_by_key(|i| self.held_place(d, *i).unwrap_or(usize::MAX));
         order.into_iter().map(|i| Answer::new(&d.options[i].label, Press::Option(i)).pick(d.options[i].pick).why(&d.options[i].why)).collect()
     }
 
     /// A question set's answers on the question showing: the tower's three
     /// (its pick first) and the dialog's own that they don't cover; the
     /// dialog's own alone while the tower still works on its three.
-    fn set_answers(&mut self, set: &QuestionSet, cx: &gpui::App) -> Vec<Answer> {
+    pub(super) fn set_answers(&mut self, set: &QuestionSet, cx: &gpui::App) -> Vec<Answer> {
         let t = self.step_of(set);
         let keys = self.ask_keys(set);
         let recs = set.recommendations.as_ref().and_then(|r| r.iter().find(|r| r.tab == t)).filter(|r| !r.options.is_empty());
@@ -953,7 +953,7 @@ impl Panel {
                 let label = o.label.clone();
                 let rule = model::rule_offer(d, &label);
                 // With what the card showed at that number: the tower refuses it if that changed meanwhile.
-                let body = self.signed(json!({ "choice": i, "label": label }));
+                let body = self.signed(json!({ "choice": o.place.unwrap_or(i), "label": label }));
                 self.leave(&d.id, label, rule, model::Send::Answer { target: d.id.clone(), body }, cx);
             }
             Press::Ask(key) => {
@@ -1075,7 +1075,7 @@ impl Panel {
         // Back to the question before; ticks go with a button.
         if let Some((s, t)) = set.filter(|(s, t)| s.tabs.len() > 1 && *t > 0) {
             let id2 = s.id.clone();
-            row = row.child(mbtn(format!("back-{id}"), "Back", false, None).on_click(cx.listener(move |this, _, _, cx| this.go(&id2, t - 1, cx))));
+            row = row.child(mbtn(format!("back-{id}"), "Back", false, None).on_click(cx.listener(move |this, _, _, cx| this.turn_to(&id2, t - 1, cx))));
         }
         if let Some((s, t)) = set.filter(|(s, t)| s.tabs.len() > 1 && *t < s.tabs.len() && there(s, *t)) {
             let s = s.clone();
@@ -1239,7 +1239,7 @@ impl Panel {
                         Some(a) => div().font_weight(FontWeight::SEMIBOLD).child(a),
                         None => div().font_weight(FontWeight::SEMIBOLD).text_color(rgb(ROSE)).child("Not answered yet"),
                     })
-                    .on_click(cx.listener(move |this, _, _, cx| this.go(&id, t, cx))),
+                    .on_click(cx.listener(move |this, _, _, cx| this.turn_to(&id, t, cx))),
             );
         }
         rows.into_any_element()
@@ -1657,7 +1657,7 @@ mod tests {
             checks: crate::prs::Checks { state: checks.into(), failing: if checks == "failing" { vec!["lint".into()] } else { vec![] }, ..Default::default() },
             ..Default::default()
         };
-        Line { key: pr.key(), gate: crate::prs::gate(&pr), pr, step }
+        Line { key: pr.key(), gate: crate::prs::gate(&pr), pr, step, since: false }
     }
 
     fn offered(lines: &[Line], chained: bool) -> Vec<Answer> {

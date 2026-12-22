@@ -320,6 +320,22 @@ enum Place {
 pub(super) struct Still(Rc<RefCell<Places>>);
 
 impl Still {
+    /// As if `by` more had gone by: a test's clock.
+    #[cfg(test)]
+    pub(super) fn age(&self, by: Duration) {
+        let mut p = self.0.borrow_mut();
+        let old = |at: &mut Instant| *at = at.checked_sub(by).unwrap();
+        for m in p.marks.values_mut() {
+            old(&mut m.since);
+            m.scrolled.as_mut().map(old);
+        }
+        p.left.iter_mut().for_each(|(_, at)| old(at));
+        let p = &mut *p;
+        [&mut p.touched, &mut p.came, &mut p.acted, &mut p.wakes, &mut p.went, &mut p.down.when].into_iter().flatten().for_each(old);
+        p.said.iter_mut().for_each(|s| old(&mut s.at));
+        p.stood.iter_mut().for_each(|(at, _)| old(at));
+    }
+
     /// Somebody is at the window.
     pub(super) fn touch(&self) {
         self.0.borrow_mut().touch(Instant::now());
@@ -571,13 +587,13 @@ impl Panel {
             _ => self.still.0.borrow_mut().comes_up(id, ev.click_count(), takes),
         };
         let counts = counts.and_then(|()| if self.fresh() && !matches!(takes, Takes::Typed | Takes::Beside) { Err(Some(No::Changed)) } else { Ok(()) });
-        let counts = counts.and_then(|()| if self.stale() && takes != Takes::Beside { Err(Some(No::Changed)) } else { Ok(()) });
+        let counts = counts.and_then(|()| if takes != Takes::Beside && self.other_by_now(cx) { Err(Some(No::Changed)) } else { Ok(()) });
         // (Beside the card nothing of the card changed: the button itself came up there.)
         let counts = counts.map_err(|no| {
             no.map(|no| match (takes, no) {
                 (Takes::Beside, No::Changed) => No::New,
                 (Takes::Beside, no) => no,
-                _ => self.says_all(no),
+                _ => self.says_all(no, cx),
             })
         });
         match counts {
@@ -608,8 +624,8 @@ impl Panel {
             Err(No::Hidden) if look::before() => Ok(()),
             other => other,
         };
-        let counts = counts.and_then(|()| if self.fresh() || self.stale() { Err(No::Changed) } else { Ok(()) });
-        let counts = counts.map_err(|no| self.says_all(no));
+        let counts = counts.and_then(|()| if self.fresh() || self.other_by_now(cx) { Err(No::Changed) } else { Ok(()) });
+        let counts = counts.map_err(|no| self.says_all(no, cx));
         match counts {
             Err(no) => self.not_sent(&id, no, cx),
             Ok(()) => {
@@ -638,8 +654,8 @@ impl Panel {
 
     /// Why a press didn't count: one too soon on a card that changed as well
     /// is told that, and shown it. Else the calm press after it is refused too.
-    fn says_all(&self, no: No) -> No {
-        if matches!(no, No::New | No::Moved) && self.stale() { No::Changed } else { no }
+    fn says_all(&mut self, no: No, cx: &mut Context<Self>) -> No {
+        if matches!(no, No::New | No::Moved) && self.other_by_now(cx) { No::Changed } else { no }
     }
 
     /// A press on `id` sent nothing: said there, for a moment.

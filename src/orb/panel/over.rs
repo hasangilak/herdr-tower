@@ -66,6 +66,21 @@ fn became(d: &Decision, how: Option<&Decision>, merged: bool) -> String {
 }
 
 impl Panel {
+    /// As if `by` more had gone by: a test's clock.
+    #[cfg(test)]
+    pub(super) fn age(&mut self, by: Duration) {
+        self.still.age(by);
+        let old = |at: &mut Instant| *at = at.checked_sub(by).unwrap();
+        self.shown_face.iter_mut().for_each(|(_, at)| old(at));
+        self.merge_face.iter_mut().for_each(|(_, at)| old(at));
+        [&mut self.emptied, &mut self.keyed].into_iter().flatten().for_each(old);
+        self.held.iter_mut().for_each(|h| h.age(by));
+        if let Some(o) = &mut self.over {
+            old(&mut o.since);
+            o.was.iter_mut().for_each(|h| h.age(by));
+        }
+    }
+
     fn scope_key(&self, cx: &App) -> String {
         format!("{:?}", self.tower.read(cx).nav.scope)
     }

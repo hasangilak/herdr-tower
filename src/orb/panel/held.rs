@@ -15,8 +15,13 @@
 //! is another one by now, the word is "This changed" and a press shows it
 //! instead of being sent (`Held::stale`).
 //!
-//! A merge card merges the PRs it showed. One that came since is named in its
-//! first line, and is merged once the user has seen it (`Held::shown`).
+//! A merge card merges the PRs it showed. One that came since, or that it left
+//! out and that got ready, is named in its first line, and is merged once the
+//! user has seen it (`Held::shown`, `Held::goes`).
+//!
+//! What a press means hangs on that alone (`Does`): the PRs with their commits
+//! and bases, or the answer's own words. Its place and what a button is called
+//! say nothing: two PRs in turn can be "Merge into dev".
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -27,16 +32,16 @@ use gpui::prelude::*;
 use gpui::{AnyElement, App, Context, FontWeight, SharedString, WeakEntity, canvas, div, px};
 use gpui_kit::component::{h_flex, v_flex};
 
-use super::card::{pr_facts, stake_word};
+use super::card::{Press, pr_facts, shown_order, stake_word};
 use super::home::{Once as _, meta_row};
 use super::keys::Reach as _;
-use super::prchip::{Line, asked_of};
-use super::questions::unread;
+use super::prchip::{Line, MergeAct, asked_of};
+use super::questions::{Key, unread};
 use super::still::Still;
 use super::still::No;
 use super::{CYAN, Panel, ROSE};
 use crate::orb::look::{self, rgb};
-use crate::orb::model::{Decision, Kind};
+use crate::orb::model::{Decision, Kind, Opt};
 use crate::questions::{QuestionSet, steady};
 
 /// Nobody touched the window for this long: nobody is reading it.
@@ -76,9 +81,11 @@ pub(super) struct Held {
     pub d: Decision,
     /// The question of its set that shows.
     step: usize,
-    /// The PRs its button is about.
+    /// The PRs it shows.
     shown: Vec<String>,
-    /// Those that came since, by number.
+    /// Those of them that its button merges, as it said so.
+    goes: Vec<String>,
+    /// Those that came since, or got ready since, by number.
     joined: Vec<u64>,
     /// Its question set as the tower calls it now (read again, it has another id) ...
     set_id: Option<String>,
@@ -86,13 +93,19 @@ pub(super) struct Held {
     other_set: bool,
     /// Other answers stood at these numbers a moment ago: the first press shows that, and does nothing else.
     swapped: Option<Swapped>,
+    /// That is said on it (not of another card, which is all new), until somebody looked.
+    says: bool,
     /// The view it is open in.
     pub scope: String,
     set: Option<QuestionSet>,
-    /// Its PRs, as the card came up with them.
+    /// Its PRs, as the card came up with them (also one that has left it since: it can come back with another commit).
     about: HashMap<String, About>,
-    /// Its answers' labels, in their order.
-    order: Vec<String>,
+    /// Its own answers as they stand on it, by their place in `d`.
+    order: Vec<usize>,
+    /// It had a button for its PRs.
+    buttons: bool,
+    /// What each of its answers did, as it was read.
+    read: Vec<Does>,
     /// How it stood (`standing`).
     stood: String,
     news: News,
@@ -111,6 +124,58 @@ fn keep(first: &str, now: &mut String, changed: News) -> News {
     let news = if first.trim().is_empty() { News::More } else { changed };
     *now = first.to_string();
     news
+}
+
+/// The open card as it is by now: what it shows, how much of that is news, what was done on it (`Panel::hold_key`), the question of its dialog and what its answers do.
+struct Now {
+    d: Decision,
+    news: News,
+    key: String,
+    step: usize,
+    does: Vec<Does>,
+}
+
+/// What a press on an answer of the card does.
+#[derive(Debug, Clone, PartialEq)]
+enum Does {
+    /// Nothing yet: it asks once more, stops something, or shows it.
+    Asks,
+    /// Merges these: each PR, its commit and its base.
+    Merges(Vec<[String; 3]>),
+    /// Gives this answer: what is asked, its label, and what goes out with it.
+    Says([String; 3]),
+}
+
+impl Does {
+    /// It does what was read there (`was`), or less of it.
+    fn as_read(&self, was: &Does) -> bool {
+        // (A commit or base that wasn't known yet when the card came up is no other one.)
+        let same = |now: &[String; 3], was: &[String; 3]| now[0] == was[0] && now[1..].iter().zip(&was[1..]).all(|(n, w)| w.is_empty() || n == w);
+        match (self, was) {
+            (Does::Asks, _) => true,
+            (Does::Merges(now), Does::Merges(was)) => now.iter().all(|n| was.iter().any(|w| same(n, w))),
+            _ => self == was,
+        }
+    }
+}
+
+/// Every number that was read does by `now` what it did, or less.
+fn all_as_read(now: &[Does], was: &[Does]) -> bool {
+    now.iter().zip(was).all(|(n, w)| n.as_read(w))
+}
+
+/// Where each of `first`'s answers is among `now`'s: the same label with the same words behind it (of two of those the one
+/// with the same reason). `None`: they aren't the same answers.
+fn paired(first: &[Opt], now: &[Opt]) -> Option<Vec<usize>> {
+    let mut left: Vec<usize> = (0..now.len()).collect();
+    let mut at = vec![None; first.len()];
+    for reason in [true, false] {
+        for (was, at) in first.iter().zip(&mut at).filter(|(_, at)| at.is_none()) {
+            let same = |n: &Opt| plainly(&was.label) == plainly(&n.label) && was.text.trim() == n.text.trim() && (!reason || plainly(&was.why) == plainly(&n.why));
+            *at = left.iter().position(|n| same(&now[*n])).map(|k| left.remove(k));
+        }
+    }
+    if left.is_empty() { at.into_iter().collect() } else { None }
 }
 
 /// What a PR would merge, and what is written about it.
@@ -143,21 +208,44 @@ fn about_news(About { head, base, body, does }: &About, now: &Line) -> News {
     }
 }
 
+/// `words` name PR `n` ("#57").
+fn names(words: &str, n: u64) -> bool {
+    let n = format!("#{n}");
+    words.match_indices(&n).any(|(i, _)| !words[i + n.len()..].starts_with(|c: char| c.is_ascii_digit()))
+}
+
 /// One space between words, and without the countdown that ticks in some prompts.
 fn plainly(s: &str) -> String {
     steady(s).split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// What `d` was asked with: the tower may make shorter words of that later.
-fn raw(d: &Decision) -> (String, String) {
-    (plainly(if d.title_full.trim().is_empty() { &d.title } else { &d.title_full }), plainly(&d.detail))
+/// The detail of `d` alone: what its title has no room for leads it (`decisions::Decision::view`).
+fn alone(d: &Decision) -> &str {
+    let (whole, detail) = (d.title_full.trim(), d.detail.trim());
+    let ends = detail.match_indices("\n\n").map(|(i, _)| i).chain([detail.len()]);
+    let of_title = |lead: &str| !lead.is_empty() && whole.ends_with(lead);
+    let lead = ends.filter(|i| of_title(detail[..*i].trim_start_matches('…').trim())).last();
+    lead.map_or(detail, |i| detail[i..].trim())
 }
 
-/// The answers on question `t` of `set`, in their order: the tower's, with what each sends, and the dialog's own.
-fn offers(set: &QuestionSet, t: usize) -> (Vec<(String, String)>, Vec<String>) {
+/// What `d` was asked with: the tower may make shorter words of that later.
+fn raw(d: &Decision) -> (String, String) {
+    (plainly(if d.title_full.trim().is_empty() { &d.title } else { &d.title_full }), plainly(alone(d)))
+}
+
+/// An answer's label, and what goes with it.
+type Offer = (String, String);
+
+/// The answers on question `t` of `set`, in their order: the tower's, with what each sends, and the dialog's own, with what it says of each.
+fn offers(set: &QuestionSet, t: usize) -> (Vec<Offer>, Vec<Offer>) {
     let recs = set.recommendations.iter().flatten().filter(|r| r.tab == t).flat_map(|r| &r.options);
     let own = set.tabs.get(t).into_iter().flat_map(|t| &t.options);
-    (recs.map(|o| (o.label.trim().to_string(), o.choice.to_string())).collect(), own.map(|o| o.label.trim().to_string()).collect())
+    (recs.map(|o| (plainly(&o.label), o.choice.to_string())).collect(), own.map(|o| (plainly(&o.label), plainly(&o.description))).collect())
+}
+
+/// The dialog's own answers are the same. (What it says of one can come later.)
+fn same_own(was: &[Offer], now: &[Offer]) -> bool {
+    was.len() == now.len() && was.iter().zip(now).all(|(w, n)| w.0 == n.0 && (w.1.is_empty() || w.1 == n.1))
 }
 
 /// What question `t` of `set` asks.
@@ -166,6 +254,13 @@ fn asks(set: &QuestionSet, t: usize) -> String {
 }
 
 impl Held {
+    #[cfg(test)]
+    pub(super) fn age(&mut self, by: Duration) {
+        if let Some(Swapped::Alone(at)) = self.swapped.as_mut() {
+            *at = at.checked_sub(by).unwrap();
+        }
+    }
+
     /// `d` as it came up, and what of it is new.
     fn decision(&self, d: &mut Decision) -> News {
         let first = &self.d;
@@ -175,20 +270,19 @@ impl Held {
             if first.kind != d.kind {
                 news = News::Changed;
             } else if plainly(first.headline()) != plainly(d.headline()) {
-                // (The same question in fewer words is more to read, and nothing else.)
-                news = news.max(if raw(first) == raw(d) { News::More } else { News::Changed });
+                // (The same question in fewer words is more to read, and nothing else. What a dialog of several
+                // questions asks is in its set: its title counts those answered in the terminal, too.)
+                let several = self.set.as_ref().is_some_and(|s| s.tabs.len() > 1) && !self.other_set;
+                news = news.max(if several || raw(first) == raw(d) { News::More } else { News::Changed });
+            }
+            if raw(first).1 == raw(d).1 {
+                d.detail = first.detail.clone();
             }
             (d.kind, d.title, d.title_full) = (first.kind, first.title.clone(), first.title_full.clone());
-            // Its own answers (a dialog's are in its set). In another order they stand where they stood.
-            let labels = |d: &Decision| {
-                let mut all: Vec<String> = d.options.iter().map(|o| o.label.trim().to_string()).collect();
-                all.sort();
-                all
-            };
-            if self.set.is_none() && labels(first) != labels(d) {
-                d.options = first.options.clone();
-                news = News::Changed;
-            }
+        }
+        // Its own answers. (A dialog's are in its set, a merge's are its PRs: what the tower writes to those is on no card.)
+        if self.set.is_none() && !matches!(d.kind, Kind::Blocked | Kind::Merge) {
+            news = news.max(self.answers(d));
         }
         news = news.max(keep(&first.detail, &mut d.detail, News::Changed));
         news = news.max(keep(&first.full, &mut d.full, News::More));
@@ -204,22 +298,30 @@ impl Held {
             d.scores = first.scores.clone();
             news = news.max(News::More);
         }
-        // The tower's pick: one that only now came is marked where it stands; another one than it showed isn't what it said.
-        let picks = |d: &Decision| d.options.iter().find(|o| o.pick).map(|o| o.label.clone());
-        let other = picks(first).is_some_and(|had| picks(d).as_ref() != Some(&had));
-        if other {
-            news = News::Changed;
-        }
-        for o in &mut d.options {
-            if let Some(was) = first.options.iter().find(|w| w.label == o.label) {
-                news = news.max(keep(&was.why, &mut o.why, News::Changed));
-                if other {
-                    o.pick = was.pick;
-                }
-            }
-        }
         // What it would destroy is told by those words: never hidden.
         if stake_word(d) != stake { News::Changed } else { news }
+    }
+
+    /// `d`'s own answers where they stood when it came up, and what of them is new.
+    fn answers(&self, d: &mut Decision) -> News {
+        let first = &self.d.options;
+        let Some(at) = paired(first, &d.options) else {
+            d.options = first.clone();
+            return News::Changed;
+        };
+        // In another order they stand where they stood, each with its place in the tower's list, which goes out with it.
+        d.options = at.into_iter().map(|i| Opt { place: Some(i), ..d.options[i].clone() }).collect();
+        // The tower's pick: one that only now came is marked where it stands; another one than it showed isn't what it said.
+        let picks = |all: &[Opt]| all.iter().position(|o| o.pick);
+        let other = picks(first).is_some_and(|had| picks(&d.options) != Some(had));
+        let mut news = if other { News::Changed } else { News::None };
+        for (o, was) in d.options.iter_mut().zip(first) {
+            news = news.max(keep(&was.why, &mut o.why, News::Changed));
+            if other {
+                o.pick = was.pick;
+            }
+        }
+        news
     }
 
     /// Its question set as it came up. The tower's own answers, when they
@@ -234,24 +336,35 @@ impl Held {
             return News::Changed;
         }
         let mut news = keep(&first.detail, &mut set.detail, News::Changed);
+        for (t, (was, now)) in first.tabs.iter().zip(&mut set.tabs).enumerate() {
+            if !unread(first, t) {
+                for (was, now) in was.options.iter().zip(&mut now.options) {
+                    news = news.max(keep(&was.description, &mut now.description, News::Changed));
+                }
+            }
+        }
         match (&first.recommendations, &mut set.recommendations) {
             (None, Some(_)) if !look::before() => {
                 set.recommendations = None;
                 news = news.max(News::More);
             }
             (Some(was), Some(now)) => {
-                let olds = was.iter().flat_map(|w| w.options.iter().map(move |o| ((w.tab, &o.label), &o.why))).collect::<HashMap<_, _>>();
                 for r in now.iter_mut() {
-                    for o in &mut r.options {
-                        if let Some(why) = olds.get(&(r.tab, &o.label)) {
-                            news = news.max(keep(why, &mut o.why, News::Changed));
-                        }
+                    // (By their place: they are the same ones in the same order, and two can have the same label.)
+                    let olds = was.iter().filter(|w| w.tab == r.tab).flat_map(|w| &w.options);
+                    for (o, was) in r.options.iter_mut().zip(olds) {
+                        news = news.max(keep(&was.why, &mut o.why, News::Changed));
                     }
                 }
             }
             _ => {}
         }
         news
+    }
+
+    /// Other answers stand on it than were read: said on it, and the first press shows them (`Swapped`).
+    fn unread(&mut self, by: Swapped) {
+        (self.swapped, self.says) = (self.swapped.max(Some(by)), true);
     }
 
     /// A press would go by something the card doesn't show, or the user hasn't seen.
@@ -277,29 +390,36 @@ impl Held {
                 return false;
             }
             let (was, now) = (offers(first, t), offers(set, t));
-            asks(first, t) != asks(set, t) || was.1 != now.1 || (!late && was.0 != now.0 && (shows || !was.0.is_empty()))
+            asks(first, t) != asks(set, t) || !same_own(&was.1, &now.1) || (!late && was.0 != now.0 && (shows || !was.0.is_empty()))
         })
     }
 
     /// It had answers to its question (not only a way to its session).
     fn had_answers(&self) -> bool {
         match (&self.set, self.d.kind) {
+            // (At the review all of them wait for "Send".)
+            (Some(first), _) if first.tabs.len() > 1 && self.step >= first.tabs.len() => true,
             (Some(first), _) => offers(first, self.step) != (vec![], vec![]),
-            (None, Kind::Merge) => !self.order.is_empty(),
+            (None, Kind::Merge) => self.buttons,
             (None, _) => !self.d.options.is_empty(),
         }
     }
 
-    /// Its own answers come in another order by now.
-    fn other_order(&self, d: &Decision) -> bool {
-        !self.d.options.iter().map(|o| o.label.trim()).eq(d.options.iter().map(|o| o.label.trim()))
+    /// Those of `lines` that got ready since the card said its button leaves them out.
+    fn since<'a>(&'a self, lines: &'a [Line]) -> impl Iterator<Item = &'a Line> {
+        lines.iter().filter(|l| self.shown.contains(&l.key) && l.pr.ready_for_user() && l.ready() && !self.goes.contains(&l.key))
     }
 
     /// What nothing can be kept of: `d` has a dialog by now, or none any more; it has its first
-    /// answers; or, as before, the tower's own take the numbers of the dialog's.
-    fn starts_anew(&self, d: &Decision, set: Option<&QuestionSet>) -> bool {
+    /// answers; as before, the tower's own take the numbers of the dialog's; or none of the PRs it
+    /// showed is on it any more, but others are.
+    fn starts_anew(&self, d: &Decision, set: Option<&QuestionSet>, lines: &[Line]) -> bool {
+        if d.kind == Kind::Merge && self.set.is_none() && set.is_none() {
+            let goes = |l: &Line| l.pr.ready_for_user() && l.ready();
+            return if self.had_answers() { lines.iter().any(|l| l.pr.ready_for_user()) && !lines.iter().any(|l| self.shown.contains(&l.key)) } else { lines.iter().any(goes) };
+        }
         let Some((first, now)) = self.set.as_ref().zip(set) else {
-            return self.set.is_some() || set.is_some() || (d.kind != Kind::Merge && !self.had_answers() && !d.options.is_empty());
+            return self.set.is_some() || set.is_some() || (!self.had_answers() && !d.options.is_empty());
         };
         let late = first.recommendations.is_none() && now.recommendations.is_some();
         if self.had_answers() { late && look::before() } else { offers(now, self.step) != (vec![], vec![]) }
@@ -313,52 +433,119 @@ impl Panel {
             h.cut = h.over.take();
         }
         let there = self.still.touched(AWAY);
+        let unread = if there { Swapped::Unsaid } else { Swapped::Alone(Instant::now()) };
         let now = self.now_held(live, cx);
-        // Whether other answers come to stand there with nothing that says so: the first press only shows them.
-        let alone = Swapped::Alone(Instant::now());
-        let swaps = self.held_of(live).filter(|h| h.had_answers()).and_then(|h| match &now {
-            None => Some(if there { Swapped::Unsaid } else { alone }),
-            Some((_, news, _)) => (!there && (*news == News::Changed || !h.joined.is_empty() || *news != News::None && h.other_order(live))).then_some(alone),
-        });
+        if let (Some(now), Some(h)) = (now.as_ref().filter(|now| now.news == News::None || there), self.held.as_mut()) {
+            // What the user does on it meanwhile (Details, a step) doesn't take back that something changed.
+            if h.key == now.key || now.news == News::Changed {
+                if h.key != now.key {
+                    (h.key, h.rooms, h.over, h.cut) = (now.key.clone(), Rooms::default(), Rc::default(), false);
+                } else if !all_as_read(&now.does, &h.read) {
+                    h.unread(unread);
+                }
+                h.news = now.news;
+                return now.d.clone();
+            }
+        }
+        // Another card, or nobody is looking, or something was done on it: as it is now.
+        let (set, lines) = self.behind(live, cx);
+        let step = set.as_ref().map_or(0, |s| self.step_of(s));
+        let had = self.held_of(live).filter(|h| h.had_answers()).map(|h| h.step == step);
+        // (Nothing was read yet of the question it went on to: by the user's own hand that is no news.)
+        let jumped = had == Some(false) && !set.as_ref().is_some_and(|s| self.asks.by_hand(&s.id));
         // Another card in its place, with nobody there to be told what became of it (`over`): whoever read it sees that first, too.
         let left = match &self.held {
             Some(h) => h.d.id != live.id,
             None => self.emptied.is_some_and(|at| at.elapsed() < EMPTIED),
         };
-        let swaps = swaps.or((left && !there).then_some(alone));
-        if let (Some((d, news, key)), Some(h)) = (now.filter(|(_, news, _)| *news == News::None || there), self.held.as_mut()) {
-            // What the user does on it meanwhile (Details, a step) doesn't take back that something changed.
-            if h.key == key || news == News::Changed {
-                if h.key != key {
-                    (h.key, h.rooms, h.over, h.cut) = (key, Rooms::default(), Rc::default(), false);
-                }
-                h.news = news;
-                return d;
+        let was = self.held.take().filter(|h| h.d.id == live.id);
+        let (swapped, says) = was.as_ref().map_or((None, false), |h| (h.swapped, h.says));
+        let unseen = !there && (now.as_ref().is_some_and(|now| now.news == News::Changed) || was.as_ref().is_some_and(|h| !h.joined.is_empty()));
+        let was = was.filter(|_| there && now.is_some());
+        let buttons = live.kind == Kind::Merge && !self.card_answers(live, cx).is_empty();
+        let ready: Vec<Line> = asked_of(lines.clone());
+        // (What the card said of its PRs, it said: those it shows, and of them those in its button.)
+        let shown = was.as_ref().map_or_else(|| ready.iter().map(|l| l.key.clone()).collect(), |h| h.shown.clone());
+        let goes = was.as_ref().map_or_else(|| ready.iter().filter(|l| l.pr.ready_for_user() && l.ready()).map(|l| l.key.clone()).collect(), |h| h.goes.clone());
+        // (Its first line says the same through all its steps: it keeps its height.)
+        let top = was.as_ref().and_then(|h| h.rooms.borrow().get("top").copied());
+        let rooms = Rooms::new(top.map(|room| ("top", room)).into_iter().collect::<HashMap<_, _>>().into());
+        let stood = standing(live, &lines);
+        let mut about: HashMap<String, About> = lines.into_iter().map(|l| (l.key, About { head: l.pr.head_sha, base: l.pr.base, body: l.pr.body, does: l.pr.described })).collect();
+        let (mut was_set, mut order) = (None, shown_order(live));
+        if let Some(h) = was {
+            for (key, pr) in h.about {
+                about.entry(key).or_insert(pr);
+            }
+            was_set = h.set;
+            if had == Some(true) {
+                order = h.order;
             }
         }
-        // Another card, or nobody is looking: as it is now.
-        let was = self.held.take().filter(|h| h.d.id == live.id);
-        let swapped = swaps.max(was.as_ref().and_then(|h| h.swapped));
-        let was = was.filter(|_| there);
-        let (set, lines) = self.behind(live, cx);
-        let step = set.as_ref().map_or(0, |s| self.step_of(s));
-        let order = self.card_answers(live, cx).into_iter().map(|a| a.label).collect();
-        let stood = standing(live, &lines);
-        let ready: Vec<String> = asked_of(lines.clone()).into_iter().map(|l| l.key).collect();
-        let shown = was.as_ref().map(|h| h.shown.clone()).filter(|had| had.iter().any(|k| ready.contains(k))).unwrap_or(ready);
-        // (Its first line says the same through all its steps: it keeps its height.)
-        let top = was.and_then(|h| h.rooms.borrow().get("top").copied());
-        let rooms = Rooms::new(top.map(|room| ("top", room)).into_iter().collect::<HashMap<_, _>>().into());
-        let about = lines.into_iter().map(|l| (l.key, About { head: l.pr.head_sha, base: l.pr.base, body: l.pr.body, does: l.pr.described })).collect();
         let scope = format!("{:?}", self.tower.read(cx).nav.scope);
-        self.held = Some(Held { key: String::new(), scope, d: live.clone(), step, shown, joined: vec![], swapped, set_id: set.as_ref().map(|s| s.id.clone()), other_set: false, set, about, order, stood, news: News::None, rooms, over: Rc::default(), cut: false });
-        // (By what it shows: that goes by `shown`.)
-        if let Some((_, news, key)) = self.now_held(live, cx)
-            && let Some(h) = self.held.as_mut()
-        {
-            (h.key, h.news) = (key, news);
+        let set_id = set.as_ref().map(|s| s.id.clone());
+        self.held = Some(Held { key: String::new(), scope, order, d: live.clone(), step, shown, goes, joined: vec![], buttons, read: vec![], swapped, says, set_id, other_set: false, set, about, stood, news: News::None, rooms, over: Rc::default(), cut: false });
+        // What was done on it brings no other answer to a number that was read: those stay, and what came goes on waiting.
+        let read = now.as_ref().filter(|_| had == Some(true)).map(|now| now.does.clone());
+        let other = |now: &Option<Now>| now.as_ref().zip(read.as_ref()).is_some_and(|(now, read)| !all_as_read(&now.does, read));
+        let mut drawn = self.now_held(live, cx);
+        if let (true, true, Some(was), Some(h)) = (there, other(&drawn), &now, self.held.as_mut()) {
+            (h.d.options, h.set) = (was.d.options.clone(), was_set);
+            drawn = self.now_held(live, cx);
         }
-        live.clone()
+        let Some(h) = self.held.as_mut() else { return live.clone() };
+        if left && !there {
+            h.swapped = h.swapped.max(Some(unread));
+        }
+        // Other answers stand there, and nothing on the card says so: the first press only shows them.
+        if had.is_some() && (now.is_none() || unseen || jumped || other(&drawn)) {
+            h.unread(unread);
+        }
+        let Some(drawn) = drawn else { return live.clone() };
+        (h.key, h.news, h.read) = (drawn.key, drawn.news, drawn.does);
+        drawn.d
+    }
+
+    /// What each of `d`'s answers does as the card shows it, in their order.
+    fn meant(&mut self, d: &Decision, set: Option<&QuestionSet>, answers: &[super::card::Answer], cx: &App) -> Vec<Does> {
+        let asked = set.map_or(String::new(), |s| asks(s, self.step_at(s)));
+        let goes: Vec<Line> = if d.kind == Kind::Merge { self.merge_lines(d, cx) } else { vec![] };
+        let merges = |of: &dyn Fn(&Line) -> bool| Does::Merges(goes.iter().filter(|l| of(l)).map(|l| [l.key.clone(), l.pr.head_sha.clone(), l.pr.base.clone()]).collect());
+        let says = |label: &str, with: String| Does::Says([asked.clone(), plainly(label), with]);
+        let does = |a: &super::card::Answer| match &a.press {
+            Press::Merge(MergeAct::Start(_) | MergeAct::GoAll(_)) => merges(&Line::clean),
+            Press::Merge(MergeAct::Go(key, _)) => merges(&|l| l.key == *key),
+            Press::Merge(_) | Press::Show(_) | Press::Ask(Key::Show | Key::Again | Key::Change) => Does::Asks,
+            Press::Resolve(key) => says(&a.label, key.clone()),
+            Press::Option(i) => says(&a.label, d.options.get(*i).map_or(String::new(), |o| o.text.trim().to_string())),
+            Press::Ask(Key::Rec(i)) => says(&a.label, set.and_then(|s| s.recommendations.iter().flatten().filter(|r| r.tab == self.step_at(s)).flat_map(|r| &r.options).nth(*i)).map_or(String::new(), |o| o.choice.to_string())),
+            Press::Ask(Key::Opt(i)) => says(&a.label, i.to_string()),
+            // The review: all that was chosen, each to its question.
+            Press::Ask(Key::Submit) => says(&a.label, set.map_or(String::new(), |s| (0..s.tabs.len()).map(|t| format!("{}: {}", asks(s, t), self.answer_summary(s, t, cx).unwrap_or_default())).collect::<Vec<_>>().join("\u{1f}"))),
+        };
+        answers.iter().map(does).collect()
+    }
+
+    /// The one gate of the open card: what a press on it does goes out, or is
+    /// kept, only while that is what was read there (`Does`). It is asked for
+    /// each press (a click, a number, Enter in a field of the card), by what
+    /// the tower has at that moment and not by what was drawn last. Refused,
+    /// the card shows what is, and the next press counts.
+    pub(super) fn other_by_now(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(h) = &self.held else { return false };
+        if h.stale(&self.still) {
+            return true;
+        }
+        let id = h.d.id.clone();
+        // (One that is gone is told elsewhere.)
+        let Some(live) = self.decisions(cx).into_iter().find(|d| d.id == id && d.yours()) else { return false };
+        let Some(now) = self.now_held(&live, cx) else { return true };
+        now.news == News::Changed || self.held.as_ref().is_some_and(|h| h.step == now.step && !all_as_read(&now.does, &h.read))
+    }
+
+    /// `d` as the open card shows it: an answer's place is its place there.
+    pub(super) fn as_shown(&mut self, d: &Decision, cx: &mut Context<Self>) -> Decision {
+        self.now_held(d, cx).map_or_else(|| d.clone(), |now| now.d)
     }
 
     /// The queue's open card as it is drawn; with none, nothing is held.
@@ -366,37 +553,48 @@ impl Panel {
         match open {
             Some(d) => Some(self.hold_open(&d, cx)),
             None => {
-                if self.held.take().is_some() {
-                    self.emptied = Some(Instant::now());
-                }
+                self.lets_go();
                 None
             }
         }
     }
 
-    /// `live` as the held card shows it, and what that leaves unsaid. `None`: it is another card by now.
-    pub(super) fn as_held(&mut self, live: &Decision, cx: &mut Context<Self>) -> Option<(Decision, News)> {
-        let (d, news, key) = self.now_held(live, cx)?;
-        self.held.as_ref().is_some_and(|h| h.key == key || news == News::Changed).then_some((d, news))
+    /// No card is open any more.
+    pub(super) fn lets_go(&mut self) {
+        if self.held.take().is_some() {
+            self.emptied = Some(Instant::now());
+        }
     }
 
-    /// The same, with what the user did on it by now (`hold_key`).
-    fn now_held(&mut self, live: &Decision, cx: &mut Context<Self>) -> Option<(Decision, News, String)> {
+    /// `live` as the held card shows it, and what that leaves unsaid. `None`: it is another card by now.
+    pub(super) fn as_held(&mut self, live: &Decision, cx: &mut Context<Self>) -> Option<(Decision, News)> {
+        let now = self.now_held(live, cx)?;
+        self.held.as_ref().is_some_and(|h| h.key == now.key || now.news == News::Changed).then_some((now.d, now.news))
+    }
+
+    /// The same, with what the user did on it by now, and what its answers do.
+    fn now_held(&mut self, live: &Decision, cx: &mut Context<Self>) -> Option<Now> {
         let (mut set, lines) = self.behind(live, cx);
         let mut d = live.clone();
         let news = {
             let h = self.held.as_mut().filter(|h| h.d.id == live.id)?;
-            if h.starts_anew(live, set.as_ref()) {
+            let asked = asked_of(lines.clone());
+            if h.starts_anew(live, set.as_ref(), &asked) {
                 return None;
             }
             (h.set_id, h.other_set) = (set.as_ref().map(|s| s.id.clone()), set.as_ref().is_some_and(|s| h.asks_other(s)));
-            h.joined = asked_of(lines.clone()).into_iter().filter(|l| !h.shown.contains(&l.key)).map(|l| l.pr.number).collect();
+            let since: Vec<u64> = h.since(&asked).map(|l| l.pr.number).collect();
+            // (Its button is still about one it named: that goes on, and the others wait to be seen.)
+            let goes_on = asked.iter().any(|l| h.goes.contains(&l.key) && l.ready());
+            h.joined = asked.iter().filter(|l| !h.shown.contains(&l.key)).map(|l| l.pr.number).chain(since.iter().copied().filter(|_| goes_on)).collect();
             let h = &*h;
             let mut news = h.decision(&mut d);
             if !h.joined.is_empty() {
                 (d.title, d.title_full) = (h.d.title.clone(), h.d.title_full.clone());
                 d.prs.retain(|p| h.shown.contains(&p.key()));
                 news = news.max(News::More);
+            } else if !since.is_empty() {
+                news = News::Changed;
             }
             if let Some(s) = set.as_mut() {
                 news = news.max(h.set(s));
@@ -407,8 +605,14 @@ impl Panel {
             }
             news
         };
-        let key = self.hold_key(&d, set.as_ref(), cx);
-        Some((d, news, key))
+        let answers = match &set {
+            Some(s) => self.set_answers(s, cx),
+            None => self.card_answers(&d, cx),
+        };
+        let key = self.hold_key(&d, set.as_ref(), &answers, cx);
+        let step = set.as_ref().map_or(0, |s| self.step_at(s));
+        let does = self.meant(&d, set.as_ref(), &answers, cx);
+        Some(Now { d, news, key, step, does })
     }
 
     /// Its question set and its PRs, as they are now.
@@ -418,12 +622,12 @@ impl Panel {
 
     /// What the user did on `d`, and how far it is: while that stays the same,
     /// it is the same card. (What it asks and offers is held: `Held::decision`, `Held::set`.)
-    fn hold_key(&mut self, d: &Decision, set: Option<&QuestionSet>, cx: &mut Context<Self>) -> String {
+    fn hold_key(&mut self, d: &Decision, set: Option<&QuestionSet>, answers: &[super::card::Answer], cx: &mut Context<Self>) -> String {
         let step = set.map_or(0, |s| self.step_of(s));
-        let asks = set.map_or(String::new(), |s| format!("{}\u{1f}{:?}", s.status, self.card_notes(&s.id)));
+        let asks = set.map_or(String::new(), |s| format!("{}\u{1f}{:?}{}", s.status, self.card_notes(&s.id), self.again(&s.id)));
         // (A merge card's go by how its PRs stand, a blocked session's title by its screen: always as they are now.)
         let offers: Vec<String> = match d.kind {
-            Kind::Merge => self.card_answers(d, cx).into_iter().map(|a| a.label).collect(),
+            Kind::Merge => answers.iter().map(|a| a.label.clone()).collect(),
             Kind::Blocked => vec![d.headline().to_string()],
             _ => vec![],
         };
@@ -433,8 +637,23 @@ impl Panel {
             format!("{} {} {} {}", acts.bodies.contains(&format!("text:{}", d.id)), acts.chain.contains(&d.id), steps.join("\u{1f}"), d.notes.len() + d.asked_back.len())
         };
         let run = self.run_of(d, cx).map(|r| format!("{} {}", r.id, r.over));
+        let said = self.tower.read(cx).deck.trouble(&d.id).map(String::from).or(self.word_on(d, cx)).unwrap_or_default();
         let t = self.tower.read(cx);
-        [d.id.clone(), step.to_string(), asks, offers.join("\u{1f}"), done, format!("{run:?}"), t.deck.trouble(&d.id).or(t.deck.word(&d.id)).unwrap_or("").to_string(), format!("{:?}", t.nav.scope), look::before().to_string()].join("\u{1d}")
+        [d.id.clone(), step.to_string(), asks, offers.join("\u{1f}"), done, format!("{run:?}"), said, format!("{:?}", t.nav.scope), look::before().to_string()].join("\u{1d}")
+    }
+
+    /// What the tower said to the last answer to `d`. (Of a PR that isn't on the card any more there is nothing to say.)
+    pub(super) fn word_on(&self, d: &Decision, cx: &App) -> Option<String> {
+        let word = self.tower.read(cx).deck.word(&d.id)?;
+        let on = d.prs.iter().any(|p| names(word, p.number));
+        (d.kind != Kind::Merge || on || !word.contains('#')).then(|| word.to_string())
+    }
+
+    /// The PRs that `words` typed on merge card `id` are for, as `tower answer` takes them: those it shows. `null`, all it has: none came since, or the words name theirs.
+    pub(super) fn words_for(&self, id: &str, words: &str, cx: &App) -> serde_json::Value {
+        let Some(h) = self.held.as_ref().filter(|h| h.d.id == id && !h.joined.is_empty()) else { return serde_json::Value::Null };
+        let all = self.decisions(cx).into_iter().find(|d| d.id == id).map(|d| d.prs).unwrap_or_default();
+        if all.iter().any(|p| names(words, p.number)) { serde_json::Value::Null } else { serde_json::json!(h.shown) }
     }
 
     /// Held for `d`, the card that is open.
@@ -462,6 +681,7 @@ impl Panel {
             // (One that came since isn't on it yet.)
             lines.retain(|l| h.shown.is_empty() || h.shown.contains(&l.key));
             for l in &mut lines {
+                l.since = !h.goes.contains(&l.key);
                 let Some(was) = h.about.get(&l.key) else { continue };
                 (l.pr.body, l.pr.described) = (was.body.clone(), was.does.clone());
                 // A merge goes by these two (`prchip::shown`): a yes is for what the card showed.
@@ -475,9 +695,9 @@ impl Panel {
         lines
     }
 
-    /// Where the answer `label` of `d` stands on its card, once it is open.
-    pub(super) fn held_place(&self, d: &Decision, label: &str) -> Option<usize> {
-        self.held_of(d)?.order.iter().position(|l| l == label)
+    /// Where answer `i` of `d` stands on its card, once it is open.
+    pub(super) fn held_place(&self, d: &Decision, i: usize) -> Option<usize> {
+        self.held_of(d)?.order.iter().position(|at| *at == i)
     }
 
     /// The dialog's own answer that the tower would pick, when its answers
@@ -488,16 +708,11 @@ impl Panel {
         Some(live.recommendations?.into_iter().find(|r| r.tab == t)?.options.into_iter().next()?.label)
     }
 
-    /// The card shows something that isn't so any more: a press on it shows
-    /// what is, and does nothing else.
-    pub(super) fn stale(&self) -> bool {
-        self.held.as_ref().is_some_and(|h| h.stale(&self.still))
-    }
-
-    /// The same, for words typed on card or question set `id`: which card that is.
-    pub(super) fn stale_at(&self, id: &str) -> Option<String> {
+    /// The gate (`other_by_now`) for words typed on card or question set `id`, and for going to another question of it: which card that is.
+    pub(super) fn stale_at(&mut self, id: &str, cx: &mut Context<Self>) -> Option<String> {
+        let card = self.held.as_ref().filter(|h| h.d.id == id || h.set_id.as_deref() == Some(id)).map(|h| h.d.id.clone());
         match &self.held {
-            Some(h) => (h.stale(&self.still) && (h.d.id == id || h.set_id.as_deref() == Some(id))).then(|| h.d.id.clone()),
+            Some(_) => card.filter(|_| self.other_by_now(cx)),
             // Refused just now, and what it is now isn't drawn yet: one press of Enter comes twice in a question set.
             None => self.shown_open.clone().filter(|_| self.still.just_said(No::Changed)),
         }
@@ -519,7 +734,7 @@ impl Panel {
     pub(super) fn news_word(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let h = self.held.as_ref()?;
         let numbers = || h.joined.iter().map(|n| format!("#{n}")).collect::<Vec<_>>().join(", ");
-        let (word, colour): (SharedString, u32) = match h.news {
+        let (word, colour): (SharedString, u32) = match if h.says { News::Changed } else { h.news } {
             News::None => return None,
             // (As before, that line has room for little more than "New details".)
             News::More if h.joined.len() == 1 && look::before() => (format!("New: {}", numbers()).into(), CYAN),

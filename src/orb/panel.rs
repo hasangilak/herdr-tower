@@ -103,6 +103,8 @@ mod space;
 mod stay;
 mod still;
 #[cfg(test)]
+mod meant_tests;
+#[cfg(test)]
 mod swap_tests;
 mod talk;
 pub(crate) use talk::words_at;

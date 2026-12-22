@@ -158,6 +158,8 @@ pub(super) fn answered_by_tower(state: &Value) -> HashSet<String> {
 pub(super) struct Card {
     /// The question showing (`tabs.len()`: the review).
     step: usize,
+    /// The one the user's own hand went to. (Its dialog can move the card, too.)
+    went: Option<usize>,
     choices: Vec<Choice>,
     /// What the recommendation taken for a question said (`Choice::Rec` is only its place).
     taken: HashMap<usize, String>,
@@ -182,7 +184,26 @@ pub(super) struct Card {
     followed: Option<(usize, Vec<bool>)>,
 }
 
+impl Card {
+    /// To question `step`, not by the user's hand.
+    fn moves(&mut self, step: usize) {
+        if self.step != step {
+            (self.step, self.went) = (step, None);
+        }
+    }
+
+    /// To question `step`, by what the user pressed.
+    fn goes(&mut self, step: usize) {
+        (self.step, self.went) = (step, Some(step));
+    }
+}
+
 impl Asks {
+    /// The question that card `id` shows is the one the user went to.
+    pub(super) fn by_hand(&self, id: &str) -> bool {
+        self.cards.get(id).is_some_and(|c| c.went == Some(c.step))
+    }
+
     /// What is chosen for question `t`, as its recommendations stand now.
     fn chosen(&self, set: &QuestionSet, t: usize) -> Choice {
         let Some(card) = self.cards.get(&set.id) else { return Choice::None };
@@ -225,7 +246,7 @@ pub(super) fn follow_dialog(card: &mut Card, set: &QuestionSet) {
         return;
     }
     card.followed = Some(now);
-    card.step = set.current_tab.min(n);
+    card.moves(set.current_tab.min(n));
 }
 
 /// What a number key, or the tap it stands for, does on a set's card.
@@ -280,7 +301,8 @@ pub(super) fn unread(set: &QuestionSet, t: usize) -> bool {
 
 /// A card carried over to its set read again (`new.replaces` it): what was
 /// chosen stays for the questions that didn't change; the others start
-/// over, the card shows the first of them, and says so.
+/// over, the card shows the first of them, and says so. (One that wasn't
+/// read before is no change: the card stays where it is.)
 pub(super) fn carry_card(mut card: Card, new: &QuestionSet) -> Card {
     let n = new.tabs.len();
     let changed: Vec<usize> = (0..n).filter(|t| !card.tabs.get(*t).is_some_and(|old| crate::questions::same_tab(old, &new.tabs[*t]))).collect();
@@ -292,9 +314,10 @@ pub(super) fn carry_card(mut card: Card, new: &QuestionSet) -> Card {
     }
     card.error = None;
     card.sending = false;
-    card.note = changed.first().map(|t| {
-        card.step = *t;
-        let title = &new.tabs[*t].title;
+    let was_read = |t: &usize| new.kind != "claude-ask" || card.tabs.get(*t).is_some_and(|old| !old.question.trim().is_empty() && !old.options.is_empty());
+    card.note = changed.into_iter().find(was_read).map(|t| {
+        card.moves(t);
+        let title = &new.tabs[t].title;
         if title.is_empty() { "The session's questions were read again: check this one, then submit.".to_string() } else { format!("The session's questions were read again: check “{title}”, then submit.") }
     });
     card.tabs = new.tabs.clone();
@@ -397,16 +420,18 @@ impl Panel {
 
     /// The question of `set` its card shows (`tabs.len()`: the review).
     pub(super) fn step_of(&mut self, set: &QuestionSet) -> usize {
-        if let Some(step) = self.step_kept(&set.id) {
-            return step.min(set.tabs.len());
-        }
+        let kept = self.step_kept(&set.id);
         let n = set.tabs.len();
         let c = self.asks.cards.entry(set.id.clone()).or_default();
-        follow_dialog(c, set);
-        c.step = c.step.min(if n > 1 { n } else { 0 });
-        if c.tabs.is_empty() {
+        // (Also while its step is kept: a set asked anew goes by what this one asked. And more of it may be read by now.)
+        if c.tabs.is_empty() || (c.tabs.len() == n && (0..n).any(|t| c.tabs[t].question.trim().is_empty() && !unread(set, t))) {
             c.tabs = set.tabs.clone();
         }
+        if let Some(step) = kept {
+            return step.min(n);
+        }
+        follow_dialog(c, set);
+        c.step = c.step.min(if n > 1 { n } else { 0 });
         if set.status != "failed" {
             c.again = false;
         }
@@ -469,7 +494,7 @@ impl Panel {
     /// while its answer goes in. A decision's own words: Answer.
     fn other_entered(&mut self, id: &str, tab: usize, cx: &mut Context<Self>) {
         // What the words answer isn't so any more: as for a press on Send, first what is. The words stay.
-        if let Some(card) = self.stale_at(id) {
+        if let Some(card) = self.stale_at(id, cx) {
             let button = self.still.one_of([format!("send-{card}"), format!("send-{id}"), format!("next-{id}")]).unwrap_or_else(|| format!("send-{card}").into());
             return self.not_sent(&button, No::Changed, cx);
         }
@@ -548,8 +573,16 @@ impl Panel {
 
     pub(super) fn go(&mut self, id: &str, step: usize, cx: &mut Context<Self>) {
         self.keep_other(cx);
-        self.asks.cards.entry(id.to_string()).or_default().step = step;
+        self.asks.cards.entry(id.to_string()).or_default().goes(step);
         cx.notify();
+    }
+
+    /// The same by a press on Back, or on a question of the review: on a card that changed it shows that first.
+    pub(super) fn turn_to(&mut self, id: &str, step: usize, cx: &mut Context<Self>) {
+        match self.stale_at(id, cx) {
+            Some(_) => self.show_news(cx),
+            None => self.go(id, step, cx),
+        }
     }
 
     /// The answers for every question, or the first one still unanswered.
@@ -584,7 +617,7 @@ impl Panel {
                 if changed {
                     card.choices[t] = Choice::None;
                 }
-                card.step = t;
+                card.goes(t);
                 card.note = None;
                 card.error = Some(if unread(set, t) {
                     "This question hasn't been read yet: it shows here in a moment, or answer it in the session.".into()
@@ -705,18 +738,24 @@ impl Panel {
 // A set as the queue's card.
 
 impl Panel {
+    /// The question of `set` its card shows, as `step_of` has it.
+    pub(super) fn step_at(&self, set: &QuestionSet) -> usize {
+        let n = set.tabs.len();
+        let own = || self.asks.cards.get(&set.id).map_or(0, |c| c.step);
+        self.step_kept(&set.id).unwrap_or_else(own).min(if n > 1 { n } else { 0 })
+    }
+
     /// The number keys of a set's card as it shows now.
     pub(super) fn ask_keys(&self, set: &QuestionSet) -> Vec<Key> {
         let card = self.asks.cards.get(&set.id);
-        let n = set.tabs.len();
-        let step = card.map(|c| c.step).unwrap_or(0).min(if n > 1 { n } else { 0 });
+        let step = self.step_at(set);
         let busy = card.is_some_and(|c| c.sending) || matches!(set.status.as_str(), "answering" | "queued");
         keys(set, step, busy, card.is_some_and(|c| c.again))
     }
 
     /// Does what a key of the card stands for.
     pub(super) fn ask_key(&mut self, set: &QuestionSet, key: Key, cx: &mut Context<Self>) {
-        let step = self.asks.cards.get(&set.id).map(|c| c.step).unwrap_or(0);
+        let step = self.step_at(set);
         match key {
             Key::Rec(i) => self.tap(set, step, Choice::Rec(i), cx),
             Key::Opt(i) => {
@@ -779,18 +818,9 @@ impl Panel {
         let id = set.id.clone();
         // What was typed for its questions before (a restart, a window closed since).
         self.hydrate_card(&id);
-        let (step, sending, error, note, again) = {
-            let c = self.asks.cards.entry(id.clone()).or_default();
-            follow_dialog(c, set);
-            c.step = c.step.min(if n > 1 { n } else { 0 });
-            if c.tabs.is_empty() {
-                c.tabs = set.tabs.clone();
-            }
-            if set.status != "failed" {
-                c.again = false;
-            }
-            (c.step, c.sending, c.error.clone(), c.note.clone(), c.again)
-        };
+        // (Of its question, its keys and what a press answers there is one step: the card's.)
+        let step = self.step_of(set);
+        let ((sending, error, note), again) = (self.card_notes(&id), self.again(&id));
         let busy = sending || matches!(set.status.as_str(), "answering" | "queued");
         let stopped = set.status == "failed" && !again;
         let keys = keys(set, step, busy, again);
@@ -1104,7 +1134,7 @@ impl Panel {
         let mut row = acts_row();
         if back {
             let id2 = id.clone();
-            row = row.child(mbtn(format!("back-{id}"), "Back", false, None).on_click(cx.listener(move |this, _, _, cx| this.go(&id2, t - 1, cx))));
+            row = row.child(mbtn(format!("back-{id}"), "Back", false, None).on_click(cx.listener(move |this, _, _, cx| this.turn_to(&id2, t - 1, cx))));
         }
         if next {
             let label = if n == 1 { "Answer" } else if next_open(set, t) == n { "Review" } else { "Next" };
@@ -1146,7 +1176,7 @@ impl Panel {
                         Some(a) => div().text_color(rgb(AMBER)).child(a),
                         None => div().text_color(rgb(ROSE)).child("Not answered yet"),
                     })
-                    .on_click(cx.listener(move |this, _, _, cx| this.go(&id2, t, cx))),
+                    .on_click(cx.listener(move |this, _, _, cx| this.turn_to(&id2, t, cx))),
             );
         }
         out.push(rows.into_any_element());
@@ -1234,10 +1264,15 @@ mod tests {
         };
         let c = carry_card(card, &whole);
         assert_eq!(c.choices, [Choice::Opts(vec![1]), Choice::None], "tab 0's answer stays; tab 1 starts over");
-        assert_eq!(c.step, 1, "it shows the question that is new");
-        assert!(c.error.is_none());
-        assert!(c.note.as_deref().is_some_and(|n| n.contains("Unmute test")), "{:?}", c.note);
+        // One that wasn't read before is no change: nothing moves by itself.
+        assert_eq!((c.step, c.note.is_none(), c.error.is_none()), (2, true, true));
         assert!(!unread(&whole, 1));
+        // One that was read and is another now: the card shows it, and says so.
+        let mut other = whole.clone();
+        other.tabs[1].question = "Run it on the live tower?".into();
+        let c = carry_card(Card { step: 2, went: Some(2), choices: vec![Choice::Opts(vec![1]), Choice::Rec(0)], tabs: whole.tabs.clone(), ..Default::default() }, &other);
+        assert_eq!((c.step, c.went, c.choices.last()), (1, None, Some(&Choice::None)), "it shows the question that is new");
+        assert!(c.note.as_deref().is_some_and(|n| n.contains("Unmute test")), "{:?}", c.note);
         // Nothing changed: all kept, no note.
         let same = carry_card(Card { step: 2, choices: vec![Choice::Opts(vec![0]), Choice::Opts(vec![2])], tabs: whole.tabs.clone(), ..Default::default() }, &whole);
         assert_eq!((same.step, same.note.is_none(), same.choices.len()), (2, true, 2));
