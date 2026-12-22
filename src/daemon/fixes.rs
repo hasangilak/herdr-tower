@@ -206,17 +206,21 @@ pub fn resolve(prs: &Prs, hands: &dyn Hands, key: &str, by: &str, now: u64) -> R
 
 /// The session said it can't resolve it (`tower pr cant-fix`): the user's, once, with its words.
 pub fn cant_fix(prs: &Prs, key: &str, why: &str, by: &str) -> Result<Pr> {
-    let Some(pr) = prs.get(key) else { bail!("the tower doesn't know {key}") };
-    if fixes::trouble(&pr).is_none() {
-        bail!("{key} has no conflicts with {} the tower knows of: nothing to give up on", pr.base);
+    loop {
+        let Some(pr) = prs.get(key) else { bail!("the tower doesn't know {key}") };
+        let Some(what) = fixes::trouble(&pr) else {
+            bail!("{key} has no conflicts with {} the tower knows of: nothing to give up on", pr.base);
+        };
+        let mut f = pr.fix.clone().unwrap_or_else(|| Fix { what: what.into(), to: by.into(), ..Default::default() });
+        let why = why.trim();
+        f.back = Some(if why.is_empty() { "its session says it can't resolve it".into() } else { format!("its session can't resolve it: {why}") });
+        f.asking = None;
+        // (Changed while it was read: looked at anew, as it is now.)
+        if prs.swap_fix(key, &pr.fix, Some(f)) {
+            eprintln!("[fixes] {key}: {by} can't fix it, the user's now");
+            return Ok(prs.get(key).unwrap_or(pr));
+        }
     }
-    let mut f = pr.fix.clone().unwrap_or_else(|| Fix { what: fixes::trouble(&pr).unwrap_or("conflicts").into(), to: by.into(), ..Default::default() });
-    let why = why.trim();
-    f.back = Some(if why.is_empty() { "its session says it can't resolve it".into() } else { format!("its session can't resolve it: {why}") });
-    f.asking = None;
-    prs.set_fix(key, Some(f));
-    eprintln!("[fixes] {key}: {by} can't fix it, the user's now");
-    Ok(prs.get(key).unwrap_or(pr))
 }
 
 /// Herdr, the queue and the chains, for real.
@@ -732,6 +736,59 @@ mod tests {
             wrong
         });
         assert_eq!(wrong, 0, "of 300 askings beside another writer");
+    }
+
+    /// A session gives up while somebody else is claiming it: the claim isn't
+    /// put back to the one before.
+    #[test]
+    fn giving_up_leaves_a_newer_claim() {
+        let s = slow("gives-up", true, |_| {});
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let lost = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    cant_fix(&s.prs, SHOP, "the column is gone", "t5").unwrap();
+                }
+            });
+            let lost = (1..=300u64)
+                .filter(|i| {
+                    let claim = Some(Fix::claim(&shop_pr(12, "a1"), "conflicts", 1, *i));
+                    while !s.prs.swap_fix(SHOP, &s.prs.get(SHOP).unwrap().fix, claim.clone()) {}
+                    std::thread::sleep(Duration::from_micros(400));
+                    s.prs.get(SHOP).unwrap().fix.is_none_or(|f| f.asked_ms != *i)
+                })
+                .count();
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            lost
+        });
+        assert_eq!(lost, 0, "of 300 claims beside one who gives up");
+    }
+
+    /// The same for a PR's other own fields: a score given beside a writer
+    /// of something else stays.
+    #[test]
+    fn other_writers_leave_the_score_alone() {
+        let s = slow("other-score", true, |_| {});
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let lost = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut n = 0;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    n += 1;
+                    s.prs.set_described(SHOP, crate::describe::Described { summary: format!("s{n}"), of: n });
+                }
+            });
+            let lost = (1..=300u64)
+                .filter(|i| {
+                    s.prs.set_score(SHOP, Some(crate::prscore::Score { line: format!("score {i}"), ..Default::default() }));
+                    std::thread::sleep(Duration::from_micros(400));
+                    s.prs.get(SHOP).unwrap().score.is_none_or(|k| k.line != format!("score {i}"))
+                })
+                .count();
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            lost
+        });
+        assert_eq!(lost, 0, "of 300 scores beside another writer");
     }
 
     /// It conflicts, is asked about, is fixed, and conflicts again: asked anew. Closed meanwhile, or clean: nothing is kept.

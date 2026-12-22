@@ -14,7 +14,8 @@
 //!   once more right before the merge (one no plan predicted: once its
 //!   session has reported nothing more for `REPORTING_MS`): its files, and then the PR as GitHub
 //!   has it at that moment (`last_look`). Still `Ready`, into the branch it was reviewed for and with
-//!   every check finished and passed, it
+//!   every check finished and passed, and nothing said against it while
+//!   GitHub was asked (a break reported, `prs::merge_own`'s `still`), it
 //!   is merged pinned to that head commit, with the repo's own method, never
 //!   `--admin` (`prs::merge_own`). Anything else and the next look sees it as it is.
 //!   Then GitHub is asked, and the session and the
@@ -109,15 +110,21 @@ impl AutoMerger {
         if let Some(e) = &now.error {
             return Err(format!("GitHub couldn't say how it stands now: {e}"));
         }
-        if now.head_sha != sha {
-            return Err(format!("a new commit ({}) since it was looked at", now.head_sha));
-        }
         // (For this look only: the store has the new number now.)
         if now.checks.total < pr.checks.total {
             return Err(format!("a check it had is missing: {} of {} there", now.checks.total, pr.checks.total));
         }
+        self.still(&k, sha).map(|_| now)
+    }
+
+    /// Whether it is still the tower's to merge at `sha`, by all that is known of it now.
+    fn still(&self, k: &str, sha: &str) -> Result<(), String> {
+        let now = self.prs.get(k).ok_or("it went from the store")?;
+        if now.head_sha != sha {
+            return Err(format!("a new commit ({}) since it was looked at", now.head_sha));
+        }
         match auto_path(&now, self.on()) {
-            Path::Ready => Ok(now),
+            Path::Ready => Ok(()),
             Path::Yours(why) | Path::Waits(why) => Err(why),
             Path::Off => Err("the setting is off".into()),
         }
@@ -137,7 +144,7 @@ impl AutoMerger {
         }
         let pr = self.last_look(pr, &sha)?;
         eprintln!("[automerge] {k}: merging into {} ({})", pr.base, score.line);
-        match crate::prs::merge_own(self.prs.gh(), &pr.repo, pr.number, &sha, &pr.base) {
+        match crate::prs::merge_own(self.prs.gh(), &pr.repo, pr.number, &sha, &pr.base, &|| self.still(&k, &sha)) {
             Ok(_) => {
                 self.prs.set_auto(&k, Some(Auto { state: "merged".into(), why: MERGED_WHY.into(), sha, at_ms: crate::history::now_ms() }));
                 if self.prs.report_merged(&k, "tower").is_none() {
@@ -184,22 +191,27 @@ pub(crate) fn read_again(prs: &Prs, pr: &Pr, roots: &[std::path::PathBuf]) -> Op
             return None;
         }
     };
-    // Who depends on what it changes, at that commit (the reports given before stay).
-    let own = prscore::real_score(&pr.title, &files);
-    let mut real = own.clone();
-    let impact = match crate::impact::of_pr(prs.gh(), &pr.repo, pr.number, &sha, roots) {
-        Ok(mut i) => {
-            i.reports = pr.impact.as_ref().map(|o| o.reports.clone()).unwrap_or_default();
-            real = prscore::union(&real, &i.score());
-            prs.set_impact(&k, Some(i.clone()));
-            i
-        }
+    // Who depends on what it changes, at that commit.
+    let found = match crate::impact::of_pr(prs.gh(), &pr.repo, pr.number, &sha, roots) {
+        Ok(i) => i,
         Err(e) => {
             eprintln!("[automerge] {k}: couldn't read its diff: {e:#}");
             return None;
         }
     };
-    let mut s = prscore::combine(pr.score.as_ref(), &real, &sha);
+    // (That took a while: judged on the PR as it is by now.)
+    let pr = prs.look_again(&k, |pr| judge(pr, &files, &sha, found))?;
+    Some((pr.score?, sha))
+}
+
+/// What a PR's `files` and the search at `sha` (`impact`) say, onto the PR:
+/// the reports given on it stay, and its score follows both.
+fn judge(pr: &mut Pr, files: &[String], sha: &str, mut impact: crate::impact::Impact) {
+    let k = pr.key();
+    let own = prscore::real_score(&pr.title, files);
+    impact.reports = pr.impact.as_ref().map(|o| o.reports.clone()).unwrap_or_default();
+    let real = prscore::union(&own, &impact.score());
+    let mut s = prscore::combine(pr.score.as_ref(), &real, sha);
     // Its breaking reason, once found, stays across a push (the user's now); unless what found it
     // was older rules, or a clean check at this head clears it: then what the search says now.
     let outdated = pr.impact.as_ref().is_some_and(|o| o.rules < crate::impact::RULES);
@@ -217,7 +229,7 @@ pub(crate) fn read_again(prs: &Prs, pr: &Pr, roots: &[std::path::PathBuf]) -> Op
         if impact.breaks() {
             s = prscore::union(&s, &impact.score());
         }
-        s.sha = sha.clone();
+        s.sha = sha.to_string();
         if outdated {
             eprintln!("[automerge] {k}: read again by the search's newer rules: {}", impact.line());
         }
@@ -225,8 +237,7 @@ pub(crate) fn read_again(prs: &Prs, pr: &Pr, roots: &[std::path::PathBuf]) -> Op
     if pr.score.as_ref().is_some_and(|old| !old.needs_review) && s.needs_review {
         eprintln!("[automerge] {k}: at {sha} it {}", s.line.to_lowercase());
     }
-    prs.set_score(&k, Some(s.clone()));
-    Some((s, sha))
+    (pr.impact, pr.score) = (Some(impact), Some(s));
 }
 
 #[cfg(test)]
@@ -771,6 +782,87 @@ mod tests {
         let d = b.find(&id).unwrap();
         assert!(d.pick().is_none());
         assert_eq!(d.view(false)["prs"][0]["impact"]["dependents"][0]["repo"], "shop-api");
+    }
+
+    /// A break is reported (`tower impact`) while the tower searches who
+    /// depends on the PR, right before it merges it itself: the report
+    /// stays, and stops the merge. (`roots` is asked for before the search.)
+    #[test]
+    fn a_break_reported_during_the_search_stops_the_towers_merge() {
+        let gh = fake_gh("auto-break-meanwhile");
+        serve(&gh, 12, "dev", &["src/Cart.tsx"], "abc");
+        let prs = found(&gh, 12, &ui(), true);
+        pass_all(&prs, "o/app#12");
+        assert_eq!(prscore::auto_path(&prs.get("o/app#12").unwrap(), true), Path::Ready);
+        let store = prs.clone();
+        let m = AutoMerger::new(prs.clone(), || true).with_roots(move || {
+            store.report_impact("o/app#12", "breaks", "the till reads the total this takes away", "t9").unwrap();
+            vec![]
+        });
+        assert!(m.tick().is_empty());
+        stopped_by_the_break(&prs, &gh);
+    }
+
+    /// It stands, open and the user's to decide, with what was reported on it.
+    fn stopped_by_the_break(prs: &Prs, gh: &std::path::Path) {
+        let pr = prs.get("o/app#12").unwrap();
+        let said: Vec<_> = pr.impact.iter().flat_map(|i| i.reports.iter().map(|r| r.verdict.as_str())).collect();
+        assert!(said.contains(&"breaks"), "the report is kept: {said:?}");
+        assert!(!calls(gh).contains("pr merge"), "{}", calls(gh));
+        assert_eq!((pr.state.as_str(), pr.auto.as_ref()), ("open", None), "stopped, not failed");
+        assert!(matches!(auto_path(&pr, true), Path::Yours(_)), "{:?}", auto_path(&pr, true));
+    }
+
+    /// The last moment there is: GitHub is asked once more at the merge
+    /// itself, and the break comes while it answers.
+    #[test]
+    fn a_break_reported_right_before_the_merge_stops_it_too() {
+        let gh = fake_gh("auto-break-last");
+        // The look after the merge method was asked is the merge's own: held while `last` is there.
+        let script = std::fs::read_to_string(&gh).unwrap();
+        let (view, repo) = ("  \"pr view\") ", "  \"repo view\") ");
+        assert!(script.contains(view) && script.contains(repo));
+        let script = script
+            .replace(view, &format!("{view}[ -f \"$D/next\" ] && touch \"$D/asked\" && while [ -f \"$D/last\" ]; do sleep 0.02; done; "))
+            .replace(repo, &format!("{repo}touch \"$D/next\"; "));
+        std::fs::write(&gh, script).unwrap();
+        serve(&gh, 12, "dev", &["src/Cart.tsx"], "abc");
+        let prs = found(&gh, 12, &ui(), true);
+        pass_all(&prs, "o/app#12");
+        let (last, asked) = (gh.with_file_name("last"), gh.with_file_name("asked"));
+        std::fs::write(&last, "").unwrap();
+        let m = AutoMerger::new(prs.clone(), || true);
+        std::thread::scope(|scope| {
+            let merging = scope.spawn(|| m.tick());
+            let t = std::time::Instant::now();
+            while !asked.exists() {
+                assert!(t.elapsed().as_secs() < 20 && !merging.is_finished(), "it never came to the merge: {}", calls(&gh));
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            prs.report_impact("o/app#12", "breaks", "the till reads the total this takes away", "t9").unwrap();
+            std::fs::remove_file(&last).unwrap();
+            assert!(merging.join().unwrap().is_empty());
+        });
+        stopped_by_the_break(&prs, &gh);
+    }
+
+    /// The plan's prediction is given to it (`tower plan remap`) while it is read again.
+    #[test]
+    fn a_prediction_given_during_the_search_stays() {
+        let gh = fake_gh("auto-remap-meanwhile");
+        serve(&gh, 12, "dev", &["src/Cart.tsx"], "abc");
+        let prs = found(&gh, 12, &ui(), false);
+        serve(&gh, 12, "dev", &["src/Cart.tsx"], "def");
+        prs.poll("o/app#12");
+        let store = prs.clone();
+        let m = AutoMerger::new(prs.clone(), || true).with_roots(move || {
+            store.set_planned("o/app#12", Some("p7#3".into()), Some(planned_checks()));
+            vec![]
+        });
+        m.tick();
+        let pr = prs.get("o/app#12").unwrap();
+        assert_eq!((pr.score.as_ref().unwrap().planned.as_deref(), pr.validation.unwrap().checks.len()), (Some("p7#3"), 2));
+        assert_eq!(pr.score.unwrap().sha, "def", "and it was read at its head");
     }
 
     #[test]

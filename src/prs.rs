@@ -42,6 +42,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -83,6 +84,7 @@ pub fn disabled_workflows(repo: &str) -> Vec<String> {
     if repo.is_empty() {
         return vec![];
     }
+    outside_a_step("a repo's workflows");
     let now = crate::history::now_ms();
     if let Some((at, names)) = DISABLED.lock().unwrap_or_else(|e| e.into_inner()).get(repo)
         && (cfg!(test) || now.saturating_sub(*at) < WORKFLOWS_MS)
@@ -90,12 +92,9 @@ pub fn disabled_workflows(repo: &str) -> Vec<String> {
         return names.clone();
     }
     let Some(gh) = GH.get().filter(|_| !cfg!(test)) else { return vec![] };
-    let names: Vec<String> = std::process::Command::new(gh)
-        .args(["api", &format!("repos/{repo}/actions/workflows?per_page=100")])
-        .output()
+    let names: Vec<String> = gh_within(gh, &["api", &format!("repos/{repo}/actions/workflows?per_page=100")], ASK_LIMIT)
         .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok())
+        .and_then(|o| serde_json::from_str::<Value>(&o).ok())
         .map(|v| {
             v["workflows"]
                 .as_array()
@@ -189,6 +188,9 @@ pub struct Pr {
     pub merged_by: Option<String>,
     /// Looked at once more after it closed: no more polling.
     pub settled: bool,
+    /// The look at GitHub it is from (`Look`): an answer from an earlier one says nothing new.
+    #[serde(skip)]
+    pub look: u64,
     /// The last time `gh` couldn't say (kept until it can).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -900,8 +902,15 @@ pub fn is_base_branch(b: &str) -> bool {
 pub const FIELDS: &str = "number,title,url,state,isDraft,mergeable,mergeStateStatus,statusCheckRollup,baseRefName,headRefName,headRefOid,mergedAt,closedAt,mergeCommit,body";
 
 /// The PR as `gh pr view --json FIELDS` gives it, onto `pr` (keeping who
-/// made it and what the tower knows).
+/// made it and what the tower knows). For a copy: it asks GitHub which
+/// workflows the repo switched off. In a step (`Prs::change`): `Look::onto`.
 pub fn apply_gh(pr: &mut Pr, v: &Value) {
+    let off = disabled_workflows(&pr.repo);
+    apply_gh_without(pr, v, &off);
+}
+
+/// `apply_gh`, by what was asked before: `off`, the workflows switched off.
+fn apply_gh_without(pr: &mut Pr, v: &Value, off: &[String]) {
     let s = |k: &str| v[k].as_str().unwrap_or("").to_string();
     if let Some(n) = v["number"].as_u64() {
         pr.number = n;
@@ -933,7 +942,7 @@ pub fn apply_gh(pr: &mut Pr, v: &Value) {
         pr.merge_commit = c.to_string();
     }
     // A workflow the repo switched off: its runs (an old failure among them) are no check of the PR.
-    pr.checks = rollup_without(&v["statusCheckRollup"], &disabled_workflows(&pr.repo));
+    pr.checks = rollup_without(&v["statusCheckRollup"], off);
     if let Some(b) = v.get("body").and_then(Value::as_str) {
         pr.body = Some(b.trim().to_string());
     }
@@ -1149,13 +1158,94 @@ pub fn gh_bin() -> PathBuf {
     PathBuf::from("gh")
 }
 
+/// How long GitHub may take to answer, and to merge.
+pub const ASK_LIMIT: Duration = Duration::from_secs(60);
+const MERGE_LIMIT: Duration = Duration::from_secs(180);
+
 fn gh(bin: &Path, args: &[&str]) -> Result<String> {
-    let out = Command::new(bin).args(args).stdin(Stdio::null()).output().with_context(|| format!("running {}", bin.display()))?;
-    if !out.status.success() {
-        let e = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        bail!("{}", if e.is_empty() { format!("gh {} failed", args.first().unwrap_or(&"")) } else { e });
+    gh_within(bin, args, ASK_LIMIT)
+}
+
+/// What `gh` says to `args`, or that it took longer than `limit` (then it is
+/// stopped). The only way the tower runs it: one that hangs holds up one
+/// look, not every one after it.
+pub fn gh_within(bin: &Path, args: &[&str], limit: Duration) -> Result<String> {
+    let mut cmd = Command::new(bin);
+    cmd.args(args);
+    let what = format!("gh {}", args.iter().take(2).copied().collect::<Vec<_>>().join(" "));
+    let out = crate::hc::output_within(cmd, &what, limit).with_context(|| format!("running {}", bin.display()))?;
+    if out.code != 0 {
+        let e = out.stderr.trim();
+        bail!("{}", if e.is_empty() { format!("{what} failed") } else { e.to_string() });
     }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    Ok(out.stdout)
+}
+
+thread_local! {
+    /// This thread is in a step (`Prs::change`): everybody else waits for it.
+    static IN_STEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A step under the store's lock, until it is dropped.
+struct Step;
+
+impl Step {
+    fn begin() -> Step {
+        IN_STEP.set(true);
+        Step
+    }
+}
+
+impl Drop for Step {
+    fn drop(&mut self) {
+        IN_STEP.set(false);
+    }
+}
+
+/// `what` is asked here: of GitHub, a program, a model. Never in a step, where
+/// all who read or change a PR would wait for the answer. (In a debug build,
+/// the tests', it fails there.)
+pub fn outside_a_step(what: &str) {
+    debug_assert!(!IN_STEP.get(), "{what} asked while every PR is locked: ask first, then change");
+}
+
+/// A look at a PR on GitHub: what it said, and which look it was. Asked
+/// before the step it goes into, so by then the PR may have moved on.
+struct Look {
+    /// Counted as they begin.
+    n: u64,
+    said: Result<Value>,
+    /// The workflows its repo switched off.
+    off: Vec<String>,
+}
+
+impl Look {
+    fn at(bin: &Path, pr: &Pr) -> Look {
+        static LOOKS: AtomicU64 = AtomicU64::new(1);
+        let n = LOOKS.fetch_add(1, Ordering::SeqCst);
+        let said = fetch(bin, &pr.repo, pr.number);
+        let off = if said.is_ok() { disabled_workflows(&pr.repo) } else { vec![] };
+        Look { n, said, off }
+    }
+
+    /// Whether `pr` says more by now: a look that began after this one is in
+    /// it already. One that merged stays merged, whatever GitHub's answer
+    /// (it can be behind itself).
+    fn outdated(&self, pr: &Pr) -> bool {
+        let merged = self.said.as_ref().is_ok_and(|v| v["state"].as_str().is_some_and(|s| s.eq_ignore_ascii_case("merged")));
+        !merged && (self.n < pr.look || pr.state == "merged")
+    }
+
+    /// What it said, onto `pr`.
+    fn onto(&self, pr: &mut Pr) {
+        match &self.said {
+            Ok(v) => {
+                apply_gh_without(pr, v, &self.off);
+                (pr.error, pr.look) = (None, self.n);
+            }
+            Err(e) => pr.error = Some(format!("{e:#}")),
+        }
+    }
 }
 
 /// `gh pr view` of one PR.
@@ -1244,12 +1334,17 @@ pub fn merge(bin: &Path, repo: &str, number: u64, sha: &str, override_failing: b
 /// The tower's own merge of `number`, which nobody confirms: only into
 /// `base` (GitHub pins a merge to the head, never to the base), at `sha`,
 /// with every check finished and passed as GitHub has it right before the
-/// merge. `Refusal::Changed` else: it is looked at again.
-pub fn merge_own(bin: &Path, repo: &str, number: u64, sha: &str, base: &str) -> Result<Pr, Refusal> {
-    merge_when(bin, repo, number, sha, false, Some(base))
+/// merge. `still` is asked last, when nothing stands between it and the
+/// merge: what the tower was told while GitHub answered (a break) stops it
+/// (Err: why). `Refusal::Changed` else: it is looked at again.
+pub fn merge_own(bin: &Path, repo: &str, number: u64, sha: &str, base: &str, still: Still) -> Result<Pr, Refusal> {
+    merge_when(bin, repo, number, sha, false, Some((base, still)))
 }
 
-fn merge_when(bin: &Path, repo: &str, number: u64, sha: &str, override_failing: bool, own: Option<&str>) -> Result<Pr, Refusal> {
+/// Whether the tower still wants to merge it, by all it knows now.
+pub type Still<'a> = &'a dyn Fn() -> Result<(), String>;
+
+fn merge_when(bin: &Path, repo: &str, number: u64, sha: &str, override_failing: bool, own: Option<(&str, Still)>) -> Result<Pr, Refusal> {
     // Asked first for the tower's own, so nothing stands between its look and its merge.
     let method = own.map(|_| merge_method(bin, repo));
     let mut pr = Pr { repo: repo.into(), number, ..Default::default() };
@@ -1262,7 +1357,7 @@ fn merge_when(bin: &Path, repo: &str, number: u64, sha: &str, override_failing: 
     if !sha.is_empty() && pr.head_sha != sha {
         return Err(Refusal::Changed("It has new commits since you confirmed: look at it again.".into()));
     }
-    if let Some(base) = own {
+    if let Some((base, _)) = own {
         if sha.is_empty() || base.is_empty() || pr.base != base {
             return Err(Refusal::Changed(format!("it merges into {} now, not {base}", if pr.base.is_empty() { "?" } else { &pr.base })));
         }
@@ -1277,11 +1372,18 @@ fn merge_when(bin: &Path, repo: &str, number: u64, sha: &str, override_failing: 
     }
     let method = method.unwrap_or_else(|| merge_method(bin, repo));
     let n = number.to_string();
-    gh(bin, &["pr", "merge", &n, "--repo", repo, &method, "--match-head-commit", &pr.head_sha]).map_err(|e| Refusal::Failed(format!("{e:#}")))?;
+    if let Some((_, still)) = own {
+        still().map_err(Refusal::Changed)?;
+    }
+    let made = gh_within(bin, &["pr", "merge", &n, "--repo", repo, &method, "--match-head-commit", &pr.head_sha], MERGE_LIMIT);
     if let Ok(v) = fetch(bin, repo, number) {
         apply_gh(&mut pr, &v);
     }
-    Ok(pr)
+    match made {
+        // (Merged all the same: GitHub did it, and its answer never came.)
+        Err(e) if pr.state != "merged" => Err(Refusal::Failed(format!("{e:#}"))),
+        _ => Ok(pr),
+    }
 }
 
 // ---- the store ----
@@ -1438,74 +1540,79 @@ impl Prs {
     }
 
     /// Who depends on what it changes, read again (at a new head commit).
+    #[cfg(test)]
     pub fn set_impact(&self, k: &str, impact: Option<crate::impact::Impact>) {
-        let Some(mut pr) = self.get(k) else { return };
-        if pr.impact == impact {
-            return;
-        }
-        pr.impact = impact;
-        self.store(pr, "update", true);
+        self.change(k, |pr| {
+            if pr.impact == impact {
+                return Change::None;
+            }
+            pr.impact = impact;
+            Change::Told("update")
+        });
     }
 
     /// A break the reviewer or the PR's session found by compiling,
     /// type-checking or running the dependents' tests, or that it found none
     /// (`tower impact`). The PR as it is now.
     pub fn report_impact(&self, k: &str, verdict: &str, text: &str, by: &str) -> Result<Pr> {
-        let mut pr = self.get(k).with_context(|| format!("the tower doesn't know {k}"))?;
-        let head = pr.head_sha.clone();
-        let impact = pr.impact.get_or_insert_with(Default::default);
-        // What the search said before it: the words of its breaking reason in a score from before that was marked.
-        let said = impact.score().reasons.into_iter().next();
-        impact.report(verdict, text, by, &head, crate::history::now_ms())?;
-        // A clean check at its head clears what the search by name found, in its score too.
-        if verdict_is_clean(verdict) && impact.cleared().is_some() {
-            pr.score = pr.score.as_ref().map(|s| crate::prscore::without_impact(s, said.as_deref()));
-        }
-        // A break makes it a breaking change in its score too.
-        if impact.breaks() {
-            let more = impact.score();
-            pr.score = Some(crate::prscore::union(&pr.score.clone().unwrap_or_default(), &more));
-        }
-        self.store(pr.clone(), "update", true);
-        Ok(pr)
+        let report = |pr: &mut Pr| -> Result<Change> {
+            let head = pr.head_sha.clone();
+            let impact = pr.impact.get_or_insert_with(Default::default);
+            // What the search said before it: the words of its breaking reason in a score from before that was marked.
+            let said = impact.score().reasons.into_iter().next();
+            impact.report(verdict, text, by, &head, crate::history::now_ms())?;
+            // A clean check at its head clears what the search by name found, in its score too.
+            if verdict_is_clean(verdict) && impact.cleared().is_some() {
+                pr.score = pr.score.as_ref().map(|s| crate::prscore::without_impact(s, said.as_deref()));
+            }
+            // A break makes it a breaking change in its score too.
+            if impact.breaks() {
+                let more = impact.score();
+                pr.score = Some(crate::prscore::union(&pr.score.clone().unwrap_or_default(), &more));
+            }
+            Ok(Change::Told("update"))
+        };
+        self.try_change(k, report)?.with_context(|| format!("the tower doesn't know {k}"))
     }
 
     /// Its session reported its checks that long ago.
     #[cfg(test)]
     pub fn reported_ago(&self, k: &str, ms: u64) {
-        let mut pr = self.get(k).unwrap();
-        pr.validation.iter_mut().flat_map(|v| v.checks.iter_mut()).for_each(|c| c.at_ms = c.at_ms.map(|t| t - ms));
-        self.store(pr, "update", true);
+        self.change(k, |pr| {
+            pr.validation.iter_mut().flat_map(|v| v.checks.iter_mut()).for_each(|c| c.at_ms = c.at_ms.map(|t| t - ms));
+            Change::Told("update")
+        });
     }
 
     /// Its session reports one of its planned checks (`tower validate`):
     /// passed, failed or not run, with its evidence. The PR as it is now.
     pub fn report_check(&self, k: &str, check: &str, status: &str, proof: &str, by: &str) -> Result<Pr> {
-        let mut pr = self.get(k).with_context(|| format!("the tower doesn't know {k}"))?;
-        // No plan predicted it: the session's own checks (what it ran, with its evidence).
-        if pr.score.as_ref().is_none_or(|s| s.planned.is_none()) {
-            pr.validation.get_or_insert_with(Default::default).report_own(check, status, proof, by, crate::history::now_ms())?;
-        } else {
-            let Some(v) = pr.validation.as_mut() else { bail!("{k} has no planned checks") };
-            // A check of another of its plan's PRs: it may have taken the wrong prediction, and can say which it is.
-            v.report(check, status, proof, by, crate::history::now_ms()).map_err(|e| {
-                let planned = pr.score.as_ref().and_then(|s| s.planned.clone()).unwrap_or_default();
-                let (plan, n) = planned.split_once('#').unwrap_or((planned.as_str(), "?"));
-                anyhow::anyhow!("{e:#}. {k} is plan {plan}'s PR {n}; if it is another PR of that plan, say which: tower validate {k} --predicted {plan}:<n>")
-            })?;
-        }
-        self.store(pr.clone(), "update", true);
-        Ok(pr)
+        let report = |pr: &mut Pr| -> Result<Change> {
+            // No plan predicted it: the session's own checks (what it ran, with its evidence).
+            if pr.score.as_ref().is_none_or(|s| s.planned.is_none()) {
+                pr.validation.get_or_insert_with(Default::default).report_own(check, status, proof, by, crate::history::now_ms())?;
+            } else {
+                let Some(v) = pr.validation.as_mut() else { bail!("{k} has no planned checks") };
+                // A check of another of its plan's PRs: it may have taken the wrong prediction, and can say which it is.
+                v.report(check, status, proof, by, crate::history::now_ms()).map_err(|e| {
+                    let planned = pr.score.as_ref().and_then(|s| s.planned.clone()).unwrap_or_default();
+                    let (plan, n) = planned.split_once('#').unwrap_or((planned.as_str(), "?"));
+                    anyhow::anyhow!("{e:#}. {k} is plan {plan}'s PR {n}; if it is another PR of that plan, say which: tower validate {k} --predicted {plan}:<n>")
+                })?;
+            }
+            Ok(Change::Told("update"))
+        };
+        self.try_change(k, report)?.with_context(|| format!("the tower doesn't know {k}"))
     }
 
     /// The plan's prediction it is (`planned`, `p6#3`) and the checks it
     /// plans (`tower plan remap`), or neither. Results reported on it before
     /// for the same checks stay. The PR as it is now.
     pub fn set_planned(&self, k: &str, planned: Option<String>, validation: Option<crate::prscore::Validation>) -> Option<Pr> {
-        let mut pr = self.get(k)?;
-        planned_onto(&mut pr, planned, validation);
-        self.store(pr.clone(), "update", true);
-        Some(pr)
+        self.change(k, |pr| {
+            planned_onto(pr, planned, validation);
+            Change::Told("update")
+        })
     }
 
     /// The plan that predicted open PR `k` (`planned`, `p6#3`) now plans
@@ -1515,16 +1622,19 @@ impl Prs {
     /// when that changed anything; none when it is closed, unknown, took
     /// another prediction (or none), or had them all already.
     pub fn follow_plan(&self, k: &str, planned: &str, validation: crate::prscore::Validation) -> Option<Pr> {
-        let was = self.get(k).filter(Pr::open).filter(|p| p.score.as_ref().and_then(|s| s.planned.as_deref()) == Some(planned))?;
-        let mut pr = was.clone();
-        planned_onto(&mut pr, Some(planned.to_string()), Some(validation));
-        if pr.validation == was.validation && pr.score == was.score {
-            return None;
-        }
-        let ids = |p: &Pr| p.validation.as_ref().map(|v| v.checks.iter().map(|c| c.id.clone()).collect::<Vec<_>>().join(",")).unwrap_or_default();
-        eprintln!("[prs] {k}: its plan ({planned}) plans checks {} now (it had {})", ids(&pr), ids(&was));
-        self.store(pr.clone(), "update", true);
-        Some(pr)
+        self.change(k, |pr| {
+            if !pr.open() || pr.score.as_ref().and_then(|s| s.planned.as_deref()) != Some(planned) {
+                return Change::None;
+            }
+            let was = pr.clone();
+            planned_onto(pr, Some(planned.to_string()), Some(validation));
+            if pr.validation == was.validation && pr.score == was.score {
+                return Change::None;
+            }
+            let ids = |p: &Pr| p.validation.as_ref().map(|v| v.checks.iter().map(|c| c.id.clone()).collect::<Vec<_>>().join(",")).unwrap_or_default();
+            eprintln!("[prs] {k}: its plan ({planned}) plans checks {} now (it had {})", ids(pr), ids(&was));
+            Change::Told("update")
+        })
     }
 
     /// The user merged `key` (from the Mac panel or a phone): GitHub is
@@ -1545,32 +1655,49 @@ impl Prs {
     /// Its review as it stands now (`crate::reviews`): the chip, the merge
     /// card and the phones follow. Nothing when it is the same.
     pub fn set_review(&self, k: &str, review: Option<crate::reviews::Brief>) {
-        let Some(mut pr) = self.get(k) else { return };
-        if pr.review == review {
-            return;
-        }
-        pr.review = review;
-        self.store(pr, "update", true);
+        self.change(k, |pr| {
+            if pr.review == review {
+                return Change::None;
+            }
+            pr.review = review;
+            Change::Told("update")
+        });
     }
 
-    /// Its review score as it stands now (read again at a new head commit).
+    /// Its review score as it stands now. (A test's: what is read again goes
+    /// onto the PR as it is by then, `look_again`.)
+    #[cfg(test)]
     pub fn set_score(&self, k: &str, score: Option<crate::prscore::Score>) {
-        let Some(mut pr) = self.get(k) else { return };
-        if pr.score == score {
-            return;
-        }
-        pr.score = score;
-        self.store(pr, "update", true);
+        self.change(k, |pr| {
+            if pr.score == score {
+                return Change::None;
+            }
+            pr.score = score;
+            Change::Told("update")
+        });
+    }
+
+    /// What it changes was read again, which takes a while: `judge` puts what
+    /// was found onto the PR as it is by now, so nothing said about it
+    /// meanwhile (a break, its plan's prediction) is lost. The PR as it is then.
+    pub fn look_again(&self, k: &str, judge: impl FnOnce(&mut Pr)) -> Option<Pr> {
+        self.change(k, |pr| {
+            let was = (pr.impact.clone(), pr.score.clone());
+            judge(pr);
+            if was == (pr.impact.clone(), pr.score.clone()) { Change::None } else { Change::Told("update") }
+        });
+        self.get(k)
     }
 
     /// Its description's summary, made (`crate::describe::summarize`).
     pub fn set_described(&self, k: &str, described: crate::describe::Described) {
-        let Some(mut pr) = self.get(k) else { return };
-        if pr.described.as_ref() == Some(&described) {
-            return;
-        }
-        pr.described = Some(described);
-        self.store(pr, "update", true);
+        self.change(k, |pr| {
+            if pr.described.as_ref() == Some(&described) {
+                return Change::None;
+            }
+            pr.described = Some(described);
+            Change::Told("update")
+        });
     }
 
     /// Its fix as it goes (`crate::fixes`); None: done with.
@@ -1585,49 +1712,41 @@ impl Prs {
     /// Its fix, from `was` to `fix` in one step: false, and nothing changed,
     /// when it isn't `was` any more (somebody else changed it meanwhile).
     pub fn swap_fix(&self, k: &str, was: &Option<crate::fixes::Fix>, fix: Option<crate::fixes::Fix>) -> bool {
-        let pr = {
-            let mut all = self.lock();
-            let Some(pr) = all.get_mut(k).filter(|p| p.fix == *was) else { return false };
+        self.change(k, |pr| {
+            if pr.fix != *was {
+                return Change::None;
+            }
             pr.fix = fix;
-            let pr = pr.clone();
-            self.save(&all);
-            pr
-        };
-        self.version.fetch_add(1, Ordering::SeqCst);
-        if let Some(f) = self.on_change.get() {
-            f("update", &pr);
-        }
-        true
+            Change::Told("update")
+        })
+        .is_some()
     }
 
     /// It had no description, and its session was asked to write one.
     pub fn set_asked_body(&self, k: &str) {
-        let Some(mut pr) = self.get(k) else { return };
-        if pr.asked_body {
-            return;
-        }
-        pr.asked_body = true;
-        self.store(pr, "update", true);
+        self.change(k, |pr| if std::mem::replace(&mut pr.asked_body, true) { Change::None } else { Change::Told("update") });
     }
 
     /// Its YouTrack ticket (`crate::youtrack`); None: forgotten (`tower youtrack remove`).
     pub fn set_ticket(&self, k: &str, ticket: Option<crate::youtrack::Ticket>) {
-        let Some(mut pr) = self.get(k) else { return };
-        if pr.ticket == ticket {
-            return;
-        }
-        pr.ticket = ticket;
-        self.store(pr, "update", true);
+        self.change(k, |pr| {
+            if pr.ticket == ticket {
+                return Change::None;
+            }
+            pr.ticket = ticket;
+            Change::Told("update")
+        });
     }
 
     /// The tower's own merge of it, as it went.
     pub fn set_auto(&self, k: &str, auto: Option<crate::prscore::Auto>) {
-        let Some(mut pr) = self.get(k) else { return };
-        if pr.auto == auto {
-            return;
-        }
-        pr.auto = auto;
-        self.store(pr, "update", true);
+        self.change(k, |pr| {
+            if pr.auto == auto {
+                return Change::None;
+            }
+            pr.auto = auto;
+            Change::Told("update")
+        });
     }
 
     /// Bumped at every change (the event stream's chat diff looks).
@@ -1666,35 +1785,80 @@ impl Prs {
         }
     }
 
-    /// Stores `pr` as it is now, tells listeners (`op`: open, update, closed).
-    /// Its review, score and the tower's merge stay as `set_review`,
-    /// `set_score` and `set_auto` last put them: a look at GitHub that began
-    /// before they moved doesn't take them back.
-    pub(crate) fn put(&self, pr: Pr, op: &str) {
-        self.store(pr, op, false);
+    /// Puts `pr` in as a new one and tells who listens (`op`), `first` before
+    /// them. False, and nothing changed, when somebody put it in meanwhile:
+    /// finding out about it takes seconds, and theirs has more by now.
+    fn put_new(&self, pr: Pr, op: &str, first: impl FnOnce(&Pr)) -> bool {
+        let pr = {
+            let mut all = self.lock();
+            if all.contains_key(&pr.key()) {
+                eprintln!("[prs] {}: somebody else found it meanwhile: theirs stands", pr.key());
+                return false;
+            }
+            self.save_one(&mut all, pr)
+        };
+        first(&pr);
+        self.tell(op, &pr);
+        true
     }
 
-    /// `own`: the tower's own fields (review, score, auto) are `pr`'s.
-    fn store(&self, mut pr: Pr, op: &str, own: bool) {
+    /// A test's: `pr` as GitHub has it by now. What the tower knows of it itself stays.
+    #[cfg(test)]
+    pub(crate) fn put(&self, mut pr: Pr, op: &str) {
         {
             let mut all = self.lock();
             if let Some(old) = all.get(&pr.key()) {
-                if !own {
-                    keep_own(&mut pr, old);
-                }
-                // Only `swap_fix` moves it: a writer of something else may hold a copy from before.
-                pr.fix = old.fix.clone();
+                keep_own(&mut pr, old);
             }
-            if !pr.waiting && pr.agreed_at_head() {
-                eprintln!("[prs] {}: its reviewer agreed at its head: it waits for the user's merge", pr.key());
-            }
-            pr = waits_once_agreed(pr);
-            all.insert(pr.key(), pr.clone());
-            self.save(&all);
+            pr = self.save_one(&mut all, pr);
         }
+        self.tell(op, &pr);
+    }
+
+    /// Changes `k` in one step: `f` gets it as it is now, and nobody else
+    /// writes until it is saved. So of two writers of different fields (or a
+    /// look at GitHub that took a second) none takes the other's away. The PR
+    /// as it is then; None when nothing changed, or it isn't known.
+    /// (`f` runs under the store's lock: it asks the store nothing, nor
+    /// anybody else, `outside_a_step`.)
+    fn change(&self, k: &str, f: impl FnOnce(&mut Pr) -> Change) -> Option<Pr> {
+        self.try_change(k, |pr| Ok(f(pr))).ok().flatten()
+    }
+
+    /// `change`, by an `f` that can refuse: then nothing changed.
+    fn try_change(&self, k: &str, f: impl FnOnce(&mut Pr) -> Result<Change>) -> Result<Option<Pr>> {
+        let (pr, how) = {
+            let mut all = self.lock();
+            let Some(mut pr) = all.get(k).cloned() else { return Ok(None) };
+            let how = {
+                let _step = Step::begin();
+                f(&mut pr)?
+            };
+            if how == Change::None {
+                return Ok(None);
+            }
+            (self.save_one(&mut all, pr), how)
+        };
+        if let Change::Told(op) = how {
+            self.tell(op, &pr);
+        }
+        Ok(Some(pr))
+    }
+
+    fn save_one(&self, all: &mut BTreeMap<String, Pr>, pr: Pr) -> Pr {
+        if !pr.waiting && pr.agreed_at_head() {
+            eprintln!("[prs] {}: its reviewer agreed at its head: it waits for the user's merge", pr.key());
+        }
+        let pr = waits_once_agreed(pr);
+        all.insert(pr.key(), pr.clone());
+        self.save(all);
+        pr
+    }
+
+    fn tell(&self, op: &str, pr: &Pr) {
         self.version.fetch_add(1, Ordering::SeqCst);
         if let Some(f) = self.on_change.get() {
-            f(op, &pr);
+            f(op, pr);
         }
     }
 
@@ -1725,7 +1889,7 @@ impl Prs {
         for pr in self.list().into_iter().filter(Pr::open) {
             if let Some(o) = opener(&pr, None, sessions).filter(|o| o.address != pr.session) {
                 moved.push(pr.key());
-                self.own(pr, o);
+                self.own(&pr.key(), o);
             }
         }
         moved
@@ -1739,18 +1903,20 @@ impl Prs {
         for pr in self.list().into_iter().filter(|p| p.open() && p.session == from) {
             moved.push(pr.key());
             let o = Claimant { address: to.into(), name: if name.is_empty() { pr.name.clone() } else { name.into() }, space: space.map(String::from), ..Default::default() };
-            self.own(pr, &o);
+            self.own(&pr.key(), &o);
         }
         moved
     }
 
-    fn own(&self, mut pr: Pr, o: &Claimant) {
-        eprintln!("[prs] {}: opened by {} ({}), not {} ({})", pr.key(), o.address, o.name, pr.session, pr.name);
-        (pr.session, pr.name) = (o.address.clone(), o.name.clone());
-        if o.space.is_some() {
-            pr.space = o.space.clone();
-        }
-        self.store(pr, "update", true);
+    fn own(&self, k: &str, o: &Claimant) {
+        self.change(k, |pr| {
+            eprintln!("[prs] {k}: opened by {} ({}), not {} ({})", o.address, o.name, pr.session, pr.name);
+            (pr.session, pr.name) = (o.address.clone(), o.name.clone());
+            if o.space.is_some() {
+                pr.space = o.space.clone();
+            }
+            Change::Told("update")
+        });
     }
 
     fn found_as(&self, found: &[(String, u64)], session: &str, name: &str, space: Option<&str>, waiting: bool, mention: bool) -> Vec<Pr> {
@@ -1765,18 +1931,27 @@ impl Prs {
                     && pr.session != session
                     && let Some(o) = owner.and_then(|f| f(&pr, session, true))
                 {
-                    self.own(pr.clone(), &o);
+                    self.own(&k, &o);
                     pr = self.get(&k).unwrap_or(pr);
                 }
                 if pr.open() {
                     // Its session finished its turn on it: what it didn't report is not run (another's
                     // mention of it isn't that).
-                    let unreported = if waiting && pr.session == session { pr.validation.as_mut().map(|v| v.finished(now)).unwrap_or_default() } else { vec![] };
-                    let ask = waiting && pr.session == session && unvalidated(&pr);
-                    if waiting && (!pr.waiting || !unreported.is_empty()) {
-                        pr.waiting = true;
-                        self.store(pr.clone(), "update", true);
+                    let mut unreported = vec![];
+                    if waiting {
+                        self.change(&k, |p| {
+                            // (It closed since it was read: nobody's to merge.)
+                            if !p.open() {
+                                return Change::None;
+                            }
+                            if p.session == session {
+                                unreported = p.validation.as_mut().map(|v| v.finished(now)).unwrap_or_default();
+                            }
+                            if std::mem::replace(&mut p.waiting, true) && unreported.is_empty() { Change::None } else { Change::Told("update") }
+                        });
+                        pr = self.get(&k).unwrap_or(pr);
                     }
+                    let ask = waiting && pr.session == session && unvalidated(&pr);
                     self.told_unreported(&pr, &unreported);
                     if ask {
                         self.ask_validation(&k);
@@ -1827,36 +2002,40 @@ impl Prs {
             // Found as its session finished its turn on it: none of its checks was reported.
             let unreported = if waiting { pr.validation.as_mut().map(|v| v.finished(now)).unwrap_or_default() } else { vec![] };
             let ask = waiting && unvalidated(&pr);
-            eprintln!(
-                "[prs] {k} by {} ({}): {} into {}, {}{}",
-                pr.session,
-                pr.name,
-                pr.title,
-                pr.base,
-                pr.checks_line(),
-                pr.score.as_ref().map(|s| format!("; {}", s.line)).unwrap_or_default()
-            );
-            if self.chat {
-                crate::history::append(crate::history::Entry {
-                    kind: "pr".into(),
-                    id: Some(k.clone()),
-                    session: Some(pr.session.clone()),
-                    name: Some(pr.name.clone()).filter(|n: &String| !n.is_empty()),
-                    space: pr.space.clone(),
-                    text: pr.title.clone(),
-                    ..Default::default()
-                });
-            }
+            let shown = |pr: &Pr| {
+                eprintln!(
+                    "[prs] {k} by {} ({}): {} into {}, {}{}",
+                    pr.session,
+                    pr.name,
+                    pr.title,
+                    pr.base,
+                    pr.checks_line(),
+                    pr.score.as_ref().map(|s| format!("; {}", s.line)).unwrap_or_default()
+                );
+                if self.chat {
+                    crate::history::append(crate::history::Entry {
+                        kind: "pr".into(),
+                        id: Some(k.clone()),
+                        session: Some(pr.session.clone()),
+                        name: Some(pr.name.clone()).filter(|n: &String| !n.is_empty()),
+                        space: pr.space.clone(),
+                        text: pr.title.clone(),
+                        ..Default::default()
+                    });
+                }
+            };
             // It waits for the user only once its "open" has run, where its
             // review begins: a merge card made in between (another PR's
             // change syncing the cards while Herdr is asked for the
             // reviewer's terminal) asked a merge no review had seen, said it,
             // and stopped it seconds later.
             let waits = std::mem::replace(&mut pr.waiting, false);
-            self.put(pr.clone(), "open");
-            if waits && let Some(mut now) = self.get(&k).filter(|p| !p.waiting) {
-                now.waiting = true;
-                self.put(now.clone(), "update");
+            if !self.put_new(pr.clone(), "open", shown) {
+                // Known by now: what this turn's end says of it goes onto it, as onto any known one.
+                open.extend(self.found_as(&[(repo.clone(), *n)], session, name, space, waiting, mention));
+                continue;
+            }
+            if waits && let Some(now) = self.change(&k, waits_now) {
                 pr = now;
             }
             self.told_unreported(&pr, &unreported);
@@ -1886,7 +2065,7 @@ impl Prs {
             Some(pr) if pr.session == session && (space.is_none() || pr.space.as_deref() == space) => "already",
             Some(pr) => {
                 let o = Claimant { address: session.into(), name: if name.is_empty() { pr.name.clone() } else { name.into() }, space: space.map(String::from).or(pr.space.clone()), ..Default::default() };
-                self.own(pr, &o);
+                self.own(&pr.key(), &o);
                 "moved"
             }
             None if !self.found(&[(repo.to_string(), n)], session, name, space, false).is_empty() => "tracked",
@@ -1900,15 +2079,14 @@ impl Prs {
                 let mut pr = Pr { repo: repo.into(), number: n, session: session.into(), name: name.into(), space: space.map(String::from), found_ms: now, checked_ms: now, ..Default::default() };
                 apply_gh(&mut pr, &v);
                 (pr.closed_ms, pr.merged_by, pr.settled) = (pr.merged_ms.or(Some(now)), Some("github".into()), true);
-                self.store(pr, "update", true);
+                if !self.put_new(pr, "update", |_| {}) {
+                    return self.track(repo, n, session, name, space);
+                }
                 "recorded"
             }
         };
-        let mut pr = self.get(&k).context("it went from the store")?;
-        if pr.open() && !pr.waiting {
-            pr.waiting = true;
-            self.store(pr.clone(), "update", true);
-        }
+        self.change(&k, waits_now);
+        let pr = self.get(&k).context("it went from the store")?;
         eprintln!("[prs] {k}: {how} by hand, as {} ({})'s in {}", pr.session, pr.name, pr.space.as_deref().unwrap_or("no space"));
         Ok((pr, how))
     }
@@ -1942,27 +2120,29 @@ impl Prs {
         eprintln!("[prs] {k}: no validation reported by its session: asking it once");
         let told = self.on_unreported.get().is_some_and(|f| f(&pr, &[]));
         // (Its session may have reported meanwhile.)
-        let Some(mut pr) = self.get(k) else { return told };
-        pr.asked_validation = true;
-        // Nobody to answer (its session is gone): nothing to wait for, the user's at once.
-        pr.validation_wait_ms = if told && no_checks(&pr) { crate::history::now_ms() } else { 0 };
-        self.store(pr, "update", true);
+        self.change(k, |pr| {
+            pr.asked_validation = true;
+            // Nobody to answer (its session is gone): nothing to wait for, the user's at once.
+            pr.validation_wait_ms = if told && no_checks(pr) { crate::history::now_ms() } else { 0 };
+            Change::Told("update")
+        });
         told
     }
 
     /// Its session answered, or didn't in time: its answer isn't waited for
     /// any more, and what is the user's by now gets its merge card.
     pub fn validation_waited(&self, k: &str, now: u64) {
-        let Some(mut pr) = self.get(k).filter(|p| p.validation_wait_ms > 0) else { return };
-        let late = now.saturating_sub(pr.validation_wait_ms) >= VALIDATION_WAIT_MS;
-        if !late && no_checks(&pr) {
-            return;
-        }
-        if no_checks(&pr) {
-            eprintln!("[prs] {k}: its session didn't say how it validated it in {} minutes: the user's", VALIDATION_WAIT_MS / 60_000);
-        }
-        pr.validation_wait_ms = 0;
-        self.store(pr, "update", true);
+        self.change(k, |pr| {
+            let late = now.saturating_sub(pr.validation_wait_ms) >= VALIDATION_WAIT_MS;
+            if pr.validation_wait_ms == 0 || !late && no_checks(pr) {
+                return Change::None;
+            }
+            if no_checks(pr) {
+                eprintln!("[prs] {k}: its session didn't say how it validated it in {} minutes: the user's", VALIDATION_WAIT_MS / 60_000);
+            }
+            pr.validation_wait_ms = 0;
+            Change::Told("update")
+        });
     }
 
     fn told_unreported(&self, pr: &Pr, unreported: &[crate::prscore::Check]) {
@@ -2012,41 +2192,36 @@ impl Prs {
     /// elsewhere, or closed), for the daemon to tell the session (`waiting`
     /// as it was before it closed).
     pub fn poll(&self, k: &str) -> Option<Pr> {
-        let mut pr = self.get(k)?;
-        let before = pr.clone();
-        let now = crate::history::now_ms();
-        pr.checked_ms = now;
-        match fetch(&self.gh, &pr.repo, pr.number) {
-            Ok(v) => {
-                apply_gh(&mut pr, &v);
-                pr.error = None;
+        let known = self.get(k)?;
+        let look = Look::at(&self.gh, &known);
+        // (That took a second: onto the PR as it is by now, whatever was written meanwhile.)
+        let (mut before, mut closed_now) = (known, false);
+        let pr = self.change(k, |pr| {
+            let now = crate::history::now_ms();
+            if look.outdated(pr) {
+                // Merged, and asked once more since: that was the last look, whatever GitHub says, or if it says nothing.
+                let last = pr.state == "merged" && look.n > pr.look;
+                return if last && !std::mem::replace(&mut pr.settled, true) { Change::Quiet } else { Change::None };
             }
-            Err(e) => pr.error = Some(format!("{e:#}")),
-        }
-        let closed_now = before.open() && !pr.open() && pr.error.is_none();
-        if closed_now {
-            pr.closed_ms = Some(now);
-            pr.waiting = false;
-            if pr.state == "merged" && pr.merged_by.is_none() {
-                pr.merged_by = Some("github".into());
+            before = pr.clone();
+            pr.checked_ms = now;
+            look.onto(pr);
+            closed_now = before.open() && !pr.open() && pr.error.is_none();
+            if closed_now {
+                pr.closed_ms = Some(now);
+                pr.waiting = false;
+                if pr.state == "merged" && pr.merged_by.is_none() {
+                    pr.merged_by = Some("github".into());
+                }
+                return Change::Told("closed");
             }
-        } else if !before.open() {
-            // The look once more after it closed.
-            pr.settled = true;
-        }
-        let changed = strip(&pr) != strip(&before);
-        let op = if closed_now { "closed" } else { "update" };
-        if changed || closed_now {
-            self.put(pr.clone(), op);
-        } else {
+            if !before.open() {
+                // The look once more after it closed. (Opened again on GitHub: looked at as any open one.)
+                pr.settled = !pr.open();
+            }
             // Only when it was looked at changed: saved, nobody told.
-            let mut all = self.lock();
-            if let Some(old) = all.get(&pr.key()) {
-                keep_own(&mut pr, old);
-            }
-            all.insert(pr.key(), pr.clone());
-            self.save(&all);
-        }
+            if strip(pr) != strip(&before) { Change::Told("update") } else { Change::Quiet }
+        })?;
         // Merged on GitHub while its session waited on it: told as a merge.
         if closed_now
             && pr.state == "merged"
@@ -2063,33 +2238,43 @@ impl Prs {
     /// it says merged, the chip moves and the PR is returned (once: a
     /// second report of the same merge returns None).
     pub fn merged(&self, k: &str, by: &str) -> Option<Pr> {
-        let mut pr = self.get(k)?;
-        if !pr.open() {
-            return None;
-        }
-        let v = fetch(&self.gh, &pr.repo, pr.number).ok()?;
-        apply_gh(&mut pr, &v);
-        if pr.state != "merged" {
-            return None;
-        }
-        let now = crate::history::now_ms();
-        pr.checked_ms = now;
-        pr.closed_ms = Some(now);
-        pr.waiting = false;
-        pr.merged_by = Some(by.into());
-        self.put(pr.clone(), "closed");
-        Some(pr)
+        let known = self.get(k).filter(Pr::open)?;
+        let look = Look::at(&self.gh, &known);
+        self.change(k, |pr| {
+            if look.said.is_err() || !pr.open() || look.outdated(pr) {
+                return Change::None;
+            }
+            look.onto(pr);
+            if pr.state != "merged" {
+                return Change::None;
+            }
+            let now = crate::history::now_ms();
+            pr.checked_ms = now;
+            pr.closed_ms = Some(now);
+            pr.waiting = false;
+            pr.merged_by = Some(by.into());
+            Change::Told("closed")
+        })
     }
 
     /// A phone's confirmation: the PR as GitHub has it now, the gate, and a
     /// token for `device` to merge it with, good for two minutes and for
     /// this head commit only.
     pub fn confirm(&self, k: &str, device: &str) -> Result<(String, Pr, Gate, String)> {
-        let mut pr = self.get(k).context("no such PR")?;
-        let v = fetch(&self.gh, &pr.repo, pr.number)?;
-        apply_gh(&mut pr, &v);
-        pr.checked_ms = crate::history::now_ms();
-        self.put(pr.clone(), "update");
+        let known = self.get(k).context("no such PR")?;
+        let look = Look::at(&self.gh, &known);
+        if let Err(e) = &look.said {
+            bail!("{e:#}");
+        }
+        self.change(k, |pr| {
+            if look.outdated(pr) {
+                return Change::None;
+            }
+            look.onto(pr);
+            pr.checked_ms = crate::history::now_ms();
+            Change::Told("update")
+        });
+        let pr = self.get(k).context("no such PR")?;
         let g = gate(&pr);
         let method = merge_method(&self.gh, &pr.repo).trim_start_matches("--").to_string();
         // (Last: how old it is says how long its button can have been there, `token_age`.)
@@ -2147,7 +2332,27 @@ fn waits_once_agreed(mut pr: Pr) -> Pr {
     pr
 }
 
+/// What became of a PR in `Prs::change`.
+#[derive(Debug, PartialEq)]
+enum Change {
+    /// As it was: nothing saved.
+    None,
+    /// Saved, nobody told (only when it was looked at changed).
+    Quiet,
+    /// Saved, and who follows the PRs is told: `update`, `closed`.
+    Told(&'static str),
+}
+
+/// It waits for the user from now on, unless it closed meanwhile.
+fn waits_now(pr: &mut Pr) -> Change {
+    if !pr.open() {
+        return Change::None;
+    }
+    if std::mem::replace(&mut pr.waiting, true) { Change::None } else { Change::Told("update") }
+}
+
 /// The tower's own fields of `old` onto `pr` (a look at GitHub knows none of them).
+#[cfg(test)]
 fn keep_own(pr: &mut Pr, old: &Pr) {
     pr.review = old.review.clone();
     pr.score = old.score.clone();
@@ -2159,11 +2364,12 @@ fn keep_own(pr: &mut Pr, old: &Pr) {
     (pr.asked_validation, pr.validation_wait_ms) = (old.asked_validation, old.validation_wait_ms);
     pr.fix = old.fix.clone();
     pr.ticket = old.ticket.clone();
+    pr.look = old.look;
 }
 
 /// A PR without when and whether it is looked at: what the chip shows.
 fn strip(p: &Pr) -> Pr {
-    Pr { checked_ms: 0, settled: false, ..p.clone() }
+    Pr { checked_ms: 0, settled: false, look: 0, ..p.clone() }
 }
 
 fn token() -> String {
@@ -2399,6 +2605,8 @@ pub(crate) mod tests {
             r#"#!/bin/bash
 D="$(cd "$(dirname "$0")" && pwd)"
 echo "$*" >> "$D/calls.log"
+[ -f "$D/hold" ] && touch "$D/asked"
+while [ -f "$D/hold" ]; do sleep 0.02; done
 case "$1 $2" in
   "pr view") f="$D/pr-$3.json"; [ -f "$f" ] && cat "$f" || { echo "no pull requests found" >&2; exit 1; } ;;
   "repo view") echo '{"viewerDefaultMergeMethod":"SQUASH"}' ;;
@@ -2587,6 +2795,259 @@ esac
         let g = gate(&prs.get("o/app#12").unwrap());
         assert!(g.blocked.is_none() && g.warnings.contains(&"The review isn't agreed: 2 critical issues open, round 2.".to_string()), "{g:?}");
         assert_eq!(prs.get("o/app#12").unwrap().view()["review"]["line"], "Review: 2 critical, round 2");
+    }
+
+    /// A look at GitHub takes a second, and everything else goes on: what was
+    /// written in that second stays. (Read in the code, 22 Dec: the window
+    /// opens, which looks, as a session finishes its turn on a PR. The look's
+    /// old copy said that it doesn't wait, and its merge card was gone.)
+    #[test]
+    fn a_look_at_github_takes_nothing_away_that_came_meanwhile() {
+        for look in ["poll", "confirm", "merged"] {
+            let gh = fake_gh(&format!("slow-{look}"));
+            serve(&gh, 12, "OPEN", passing(), "abc");
+            let prs = Prs::at(gh.with_file_name("prs.json"), gh.clone());
+            let pr = [("o/app".to_string(), 12)];
+            prs.found(&pr, "t58", "shop", Some("menu"), false);
+            serve(&gh, 12, if look == "merged" { "MERGED" } else { "OPEN" }, passing(), "def");
+            let (hold, asked) = (gh.with_file_name("hold"), gh.with_file_name("asked"));
+            std::fs::write(&hold, "").unwrap();
+            std::thread::scope(|scope| {
+                scope.spawn(|| match look {
+                    "poll" => assert_eq!(prs.poll("o/app#12"), None),
+                    "confirm" => assert_eq!(prs.confirm("o/app#12", "p1").unwrap().1.session, "t60"),
+                    _ => assert_eq!(prs.merged("o/app#12", "mac").unwrap().session, "t60"),
+                });
+                while !asked.exists() {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                prs.found(&pr, "t58", "shop", Some("menu"), true);
+                prs.carry_over("t58", "t60", "shop again", None);
+                std::fs::remove_file(&hold).unwrap();
+            });
+            let pr = prs.get("o/app#12").unwrap();
+            assert_eq!((pr.head_sha.as_str(), pr.session.as_str(), pr.name.as_str(), pr.waiting), ("def", "t60", "shop again", look != "merged"), "{look}");
+        }
+    }
+
+    /// `gh` as slow as it can be: the first `pr view` once `old` is there has
+    /// its answer, says so (`asked`), and gives it only when `old` is gone.
+    fn gh_with_an_old_answer(name: &str) -> PathBuf {
+        let gh = fake_gh(name);
+        let view = "  \"pr view\") f=\"$D/pr-$3.json\"; ";
+        let old = "A=\"$(cat \"$f\" 2>/dev/null)\"; if [ -f \"$D/old\" ] && mkdir \"$D/first\" 2>/dev/null; then touch \"$D/asked\"; while [ -f \"$D/old\" ]; do sleep 0.02; done; echo \"$A\"; exit 0; fi; ";
+        let script = std::fs::read_to_string(&gh).unwrap();
+        assert!(script.contains(view));
+        std::fs::write(&gh, script.replace(view, &format!("{view}{old}"))).unwrap();
+        gh
+    }
+
+    /// `asks` begins to ask GitHub, `meanwhile` happens, then `asks` gets the answer from before it.
+    fn answered_late(gh: &Path, asks: impl FnOnce() + Send, meanwhile: impl FnOnce()) {
+        let (old, asked) = (gh.with_file_name("old"), gh.with_file_name("asked"));
+        let _ = (std::fs::remove_file(&asked), std::fs::remove_dir(gh.with_file_name("first")));
+        std::fs::write(&old, "").unwrap();
+        std::thread::scope(|scope| {
+            let asking = scope.spawn(asks);
+            let t = std::time::Instant::now();
+            while !asked.exists() {
+                assert!(t.elapsed().as_secs() < 20 && !asking.is_finished(), "GitHub was never asked");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            meanwhile();
+            std::fs::remove_file(&old).unwrap();
+        });
+    }
+
+    /// A look at GitHub that began before the merge and ends after it says
+    /// "open". The PR stays merged, and is looked at once more, as any that
+    /// closed; its merge card doesn't come back.
+    #[test]
+    fn an_answer_from_before_the_merge_doesnt_open_it_again() {
+        let gh = gh_with_an_old_answer("old-answer");
+        let prs = Prs::at(gh.with_file_name("prs.json"), gh.clone());
+        let new = |n: u64| {
+            serve(&gh, n, "OPEN", passing(), "abc");
+            prs.found(&[("o/app".to_string(), n)], "t58", "shop", Some("menu"), true);
+            prs.set_review(&key("o/app", n), Some(crate::reviews::Brief { status: "agreed".into(), sha: "abc".into(), ..Default::default() }));
+            key("o/app", n)
+        };
+        let merged = |k: &str, n: u64| {
+            serve(&gh, n, "MERGED", passing(), "abc");
+            assert_eq!(prs.merged(k, "mac").unwrap().state, "merged");
+        };
+        let after = |k: &str| {
+            let pr = prs.get(k).unwrap();
+            (pr.state.clone(), pr.waiting, pr.settled, next_check(&pr).is_some())
+        };
+        // The look the tower takes by itself, and a phone's before it confirms.
+        let k = new(12);
+        answered_late(&gh, || assert!(prs.poll("o/app#12").is_none()), || merged(&k, 12));
+        assert_eq!(after(&k), ("merged".into(), false, false, true), "state, waiting, settled, looked at once more");
+        let k = new(13);
+        answered_late(&gh, || assert_eq!(prs.confirm("o/app#13", "phone").unwrap().1.state, "merged"), || merged(&k, 13));
+        assert_eq!(after(&k), ("merged".into(), false, false, true));
+        // GitHub itself is behind, asked after the merge: it stays merged, and that was its last look.
+        serve(&gh, 13, "OPEN", passing(), "abc");
+        prs.poll(&k);
+        assert_eq!(after(&k), ("merged".into(), false, true, false));
+        // A new head is known, and an older look ends: its answer is from before the push.
+        let k = new(14);
+        answered_late(&gh, || drop(prs.poll("o/app#14")), || {
+            serve(&gh, 14, "OPEN", passing(), "def");
+            prs.poll(&k);
+        });
+        assert_eq!(prs.get(&k).unwrap().head_sha, "def");
+        // Closed, not merged, and opened again on GitHub: open here too, and looked at as any other.
+        serve(&gh, 14, "CLOSED", passing(), "def");
+        assert_eq!(prs.poll(&k).unwrap().state, "closed");
+        serve(&gh, 14, "OPEN", passing(), "def");
+        prs.poll(&k);
+        let pr = prs.get(&k).unwrap();
+        assert_eq!((pr.state.as_str(), next_check(&pr).is_some()), ("open", true));
+    }
+
+    /// Two hear of a new PR at once: its session, as its turn ends, and
+    /// another that only mentions it. The first one in stands, and what the
+    /// other knows is added to it.
+    #[test]
+    fn a_new_pr_found_twice_at_once_still_waits_for_the_user() {
+        let gh = fake_gh("found-twice");
+        serve(&gh, 12, "OPEN", passing(), "abc");
+        let prs = Prs::at(gh.with_file_name("prs.json"), gh.clone());
+        let opened = Arc::new(Mutex::new(vec![]));
+        let o = opened.clone();
+        prs.on_change(Box::new(move |op, pr| o.lock().unwrap().push(format!("{op} {}", pr.session))));
+        let (p2, once) = (prs.clone(), std::sync::atomic::AtomicBool::new(false));
+        prs.on_owner(Box::new(move |_, _, _| {
+            if !once.swap(true, Ordering::SeqCst) {
+                p2.found(&[("o/app".to_string(), 12)], "t58", "shop", Some("menu"), true);
+                p2.report_impact("o/app#12", "breaks", "the till reads the field this takes away", "t58").unwrap();
+            }
+            Some(Claimant { address: "t58".into(), name: "shop".into(), space: Some("menu".into()), ..Default::default() })
+        }));
+        assert_eq!(prs.mentioned(&[("o/app".to_string(), 12)], "t9", "other", Some("menu"), false).len(), 1, "it is open, and told as such");
+        let pr = prs.get("o/app#12").unwrap();
+        assert!(pr.waiting, "its session ended its turn on it: the user's to merge");
+        assert!(pr.impact.is_some_and(|i| i.breaks()), "and what was reported on it stays");
+        assert_eq!(opened.lock().unwrap().iter().filter(|o| o.starts_with("open")).count(), 1, "one new PR: {:?}", opened.lock());
+    }
+
+    /// While a PR is changed, everybody who reads or changes one waits: so
+    /// nobody is asked anything there. Every look at GitHub in these tests
+    /// goes through the same check.
+    #[test]
+    #[cfg(debug_assertions)]
+    fn nothing_is_asked_while_the_prs_are_locked() {
+        let gh = fake_gh("in-a-step");
+        serve(&gh, 12, "OPEN", passing(), "abc");
+        let prs = Prs::at(gh.with_file_name("prs.json"), gh.clone());
+        prs.found(&[("o/app".to_string(), 12)], "t58", "shop", Some("menu"), false);
+        let asks: [&dyn Fn(); 3] = [
+            &|| drop(fetch(&gh, "o/app", 12)),
+            &|| drop(disabled_workflows("o/app")),
+            &|| drop(crate::ticket::run_with_input(Command::new("/bin/cat"), "", ASK_LIMIT)),
+        ];
+        for (n, ask) in asks.into_iter().enumerate() {
+            ask();
+            let asked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                prs.change("o/app#12", |_| {
+                    ask();
+                    Change::None
+                })
+            }));
+            assert!(asked.is_err(), "{n}: asked in a step");
+            // The step is over, however it ended.
+            ask();
+            assert!(prs.poll("o/app#12").is_none() && prs.get("o/app#12").unwrap().error.is_none());
+        }
+    }
+
+    /// `gh` can hang (no network, a proxy that says nothing): it is stopped, and says so.
+    #[test]
+    fn a_gh_that_hangs_is_stopped() {
+        let gh = fake_gh("hangs");
+        serve(&gh, 12, "OPEN", passing(), "abc");
+        assert!(gh_within(&gh, &["pr", "view", "12"], Duration::from_secs(20)).unwrap().contains("\"OPEN\""));
+        std::fs::write(gh.with_file_name("hold"), "").unwrap();
+        let t = std::time::Instant::now();
+        let e = format!("{:#}", gh_within(&gh, &["pr", "view", "12"], Duration::from_millis(300)).unwrap_err());
+        std::fs::remove_file(gh.with_file_name("hold")).unwrap();
+        assert!(e.contains("gh pr view took longer"), "{e}");
+        assert!(t.elapsed().as_secs() < 10, "{:?}", t.elapsed());
+    }
+
+    /// GitHub merged it, but its answer never came (stopped, or the network
+    /// went): it is merged. When it isn't, it failed, with what `gh` said.
+    #[test]
+    fn a_merge_whose_answer_never_came_is_a_merge() {
+        let gh = fake_gh("merge-no-answer");
+        let script = std::fs::read_to_string(&gh).unwrap();
+        let made = "\"$D/pr-$3.json\" ;;\n  \"pr list\")";
+        assert!(script.contains(made));
+        std::fs::write(&gh, script.replace(made, "\"$D/pr-$3.json\"; echo 'connection reset' >&2; exit 1 ;;\n  \"pr list\")")).unwrap();
+        serve(&gh, 12, "OPEN", passing(), "abc");
+        assert_eq!(merge(&gh, "o/app", 12, "abc", false).unwrap().state, "merged");
+        std::fs::write(&gh, script.replace("  \"pr merge\") sed", "  \"pr merge\") echo 'connection reset' >&2; exit 1; sed")).unwrap();
+        serve(&gh, 13, "OPEN", passing(), "abc");
+        assert_eq!(merge(&gh, "o/app", 13, "abc", false).unwrap_err(), Refusal::Failed("connection reset".into()));
+    }
+
+    /// It closes between the look at it and the mark that it waits.
+    #[test]
+    fn one_that_closed_meanwhile_doesnt_wait_for_the_user() {
+        let gh = fake_gh("closed-meanwhile");
+        serve(&gh, 12, "OPEN", passing(), "abc");
+        let prs = Prs::at(gh.with_file_name("prs.json"), gh.clone());
+        prs.found(&[("o/app".to_string(), 12)], "t58", "shop", Some("menu"), false);
+        let (p2, g2) = (prs.clone(), gh.clone());
+        prs.on_owner(Box::new(move |_, _, _| {
+            serve(&g2, 12, "MERGED", passing(), "abc");
+            p2.poll("o/app#12");
+            None
+        }));
+        prs.mentioned(&[("o/app".to_string(), 12)], "t9", "other", Some("menu"), true);
+        let pr = prs.get("o/app#12").unwrap();
+        assert_eq!((pr.state.as_str(), pr.waiting), ("merged", false));
+    }
+
+    /// Merged, and GitHub has no answer for it any more (its repo is gone,
+    /// say): the look after the merge is the last one all the same.
+    #[test]
+    fn a_merged_pr_without_an_answer_isnt_asked_about_for_ever() {
+        let gh = fake_gh("merged-no-answer");
+        serve(&gh, 12, "OPEN", passing(), "abc");
+        let prs = Prs::at(gh.with_file_name("prs.json"), gh.clone());
+        prs.found(&[("o/app".to_string(), 12)], "t58", "shop", Some("menu"), true);
+        serve(&gh, 12, "MERGED", passing(), "abc");
+        prs.merged("o/app#12", "mac").unwrap();
+        std::fs::remove_file(gh.with_file_name("pr-12.json")).unwrap();
+        let later = crate::history::now_ms() + 2 * MIN;
+        for n in 0..5 {
+            assert_eq!(prs.due(later).len(), usize::from(n == 0), "look {n}");
+            if n == 0 {
+                prs.poll("o/app#12");
+            }
+        }
+    }
+
+    /// A new PR is merged while its "open" is told (its review begins there,
+    /// Herdr is asked for a terminal): it doesn't wait for the user.
+    #[test]
+    fn a_new_pr_that_closed_while_it_was_told_doesnt_wait() {
+        let gh = fake_gh("closed-while-told");
+        serve(&gh, 12, "OPEN", passing(), "abc");
+        let prs = Prs::at(gh.with_file_name("prs.json"), gh.clone());
+        let (p2, g2) = (prs.clone(), gh.clone());
+        prs.on_change(Box::new(move |op, _| {
+            if op == "open" {
+                serve(&g2, 12, "MERGED", passing(), "abc");
+                p2.poll("o/app#12");
+            }
+        }));
+        prs.found(&[("o/app".to_string(), 12)], "t58", "shop", Some("menu"), true);
+        let pr = prs.get("o/app#12").unwrap();
+        assert_eq!((pr.state.as_str(), pr.waiting), ("merged", false));
     }
 
     #[test]
@@ -2891,7 +3352,7 @@ remote:   https://github.com/acme/shop/pull/new/feat/titles", "2026-12-11T10:55:
             let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
             v["baseRefName"] = json!(base);
             std::fs::write(&f, v.to_string()).unwrap();
-            let e = merge_own(&gh, "o/app", n, "h1", "dev").unwrap_err();
+            let e = merge_own(&gh, "o/app", n, "h1", "dev", &|| Ok(())).unwrap_err();
             assert!(matches!(&e, Refusal::Changed(m) if m.contains(says)), "{n}: {e:?}");
         }
         assert!(!calls(&gh).contains("pr merge"), "{}", calls(&gh));
@@ -2901,7 +3362,7 @@ remote:   https://github.com/acme/shop/pull/new/feat/titles", "2026-12-11T10:55:
         let f = gh.with_file_name("pr-6.json");
         std::fs::copy(gh.with_file_name("pr-5.json"), &f).unwrap();
         std::fs::write(&f, std::fs::read_to_string(&f).unwrap().replace("\"h2\"", "\"h1\"")).unwrap();
-        assert_eq!(merge_own(&gh, "o/app", 6, "h1", "dev").unwrap().state, "merged");
+        assert_eq!(merge_own(&gh, "o/app", 6, "h1", "dev", &|| Ok(())).unwrap().state, "merged");
         let log = calls(&gh);
         let mine: Vec<&str> = log.lines().filter(|l| l.contains(" 6 ")).collect();
         assert!(mine[0].starts_with("pr view 6") && mine[1].starts_with("pr merge 6") && mine[1].ends_with("--match-head-commit h1"), "{mine:?}");
