@@ -45,6 +45,8 @@ pub(super) struct Stay {
     card: Option<String>,
     /// The user just pressed something beside it, or nobody is there.
     free: bool,
+    /// "Resolve …?" is open above it: that box stays instead, unless the pointer is on the card.
+    asks: bool,
     /// The wheel turned.
     turned: bool,
     scroll: ScrollHandle,
@@ -71,7 +73,8 @@ impl Panel {
             card: self.in_place().map(|id| format!("{scope:?}|{id}")),
             // (At "Resolve …?" the user is at that box: it stays, and the card under it gives way. The other
             // way round, the tower's "no" would push "Close anyway" up to where they have just pressed.)
-            free: self.still.acts() || !self.still.touched(AWAY) || scope.space().is_some_and(|s| self.resolving(s)),
+            free: self.still.acts() || !self.still.touched(AWAY),
+            asks: scope.space().is_some_and(|s| self.resolving(s)),
             turned: self.still.turned(),
             scroll: scroll.clone(),
         }
@@ -160,9 +163,12 @@ impl Stay {
         let (y, top) = (f32::from(place.origin.y), f32::from(self.scroll.bounds().origin.y));
         kept.high = f32::from(place.size.height);
         let now = self.scroll.offset();
+        let pointer = f32::from(window.mouse_position().y);
+        let at_card = kept.at.as_ref().is_some_and(|(_, stood, _)| (*stood..=stood + kept.high).contains(&pointer));
+        let free = self.free || self.asks && !at_card;
         let stood = match &kept.at {
             // (The wheel takes it along by as much as it turned.)
-            Some((had, stood, scrolled)) if had == card && !self.free => stood + if self.turned { f32::from(now.y) - scrolled } else { 0.0 },
+            Some((had, stood, scrolled)) if had == card && !free => stood + if self.turned { f32::from(now.y) - scrolled } else { 0.0 },
             // The next card, after one that was longer than the window: from its first line.
             Some((had, ..)) if had != card => y.max(top),
             _ => y,

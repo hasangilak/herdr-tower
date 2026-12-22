@@ -842,6 +842,46 @@ fn close_anyway_doesnt_come_up_under_the_pointer(cx: &mut TestAppContext) {
     assert!(!w.at("resolve-go").unwrap().contains(&p), "\"Close anyway\" came up under the pointer");
 }
 
+/// What the tower would end, or its "no", comes a while after the press. By then the pointer is at the
+/// card under the box: that card stays, however much the box grows, and "Close anyway" isn't there.
+#[gpui::test]
+fn close_anyway_doesnt_come_up_over_an_answer(cx: &mut TestAppContext) {
+    for (look, late_no) in [(Choice::Night, false), (Choice::Before, false), (Choice::Night, true)] {
+        // (With eight sessions in its list the box grows by as much as "Close anyway" was above the answer.)
+        for n in [1, 8] {
+            let mut w = Win::open(cx, "late-list", look, true, (1..14).map(|n| question(&format!("d{n}"))).collect(), vec![]);
+            space_page(&mut w);
+            w.cx.simulate_resize(size(px(1200.0), px(700.0)));
+            w.draw();
+            tower_says(Ok("{}"));
+            let ends = |n: i32| json!({ "ends": (1..=n).map(|i| json!({ "address": format!("t{i}"), "name": format!("api {i}"), "agent": true, "status": "working" })).collect::<Vec<_>>(), "herdr_space": "closed" });
+            w.panel.clone().update(w.cx, |p, cx| p.asks_to_resolve("shop", late_no.then(|| ends(0)), cx));
+            w.draw();
+            wait(READ);
+            w.draw();
+            let was = w.answer("d1");
+            w.cx.simulate_mouse_move(was, None, Modifiers::default());
+            w.draw();
+            let high = w.at("resolve-asks").unwrap().size.height;
+            w.panel.clone().update(w.cx, |p, cx| {
+                if late_no {
+                    let who = (1..=n).map(|i| format!("cart {i} (t{i})")).collect::<Vec<_>>().join(", ");
+                    let why = format!("tower space: \"shop\" isn't closed: {who} is working. Wait for it, or close it anyway with --force (its work in progress is cut off).");
+                    p.full.as_mut().unwrap().notes.insert("resolve:shop".into(), (false, why));
+                    cx.notify();
+                } else {
+                    p.asks_to_resolve("shop", Some(ends(n)), cx);
+                }
+            });
+            w.draw();
+            w.draw();
+            assert!(w.at("resolve-asks").unwrap().size.height > high, "{look:?} {late_no} {n}: the box didn't grow");
+            assert!((w.answer("d1").y - was.y).abs() < px(1.0), "{look:?} {late_no} {n}: the answer went from under the pointer");
+            assert!(!w.at("resolve-go").unwrap().contains(&was), "{look:?} {late_no} {n}: \"Close anyway\" came up under the pointer");
+        }
+    }
+}
+
 /// The closing report's "Close anyway" comes up by itself, beside "Close this space".
 #[gpui::test]
 fn a_click_on_close_anyway_needs_its_time(cx: &mut TestAppContext) {
