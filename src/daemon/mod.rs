@@ -40,6 +40,7 @@ pub mod timing;
 pub mod tts;
 pub mod typed;
 pub mod watch;
+mod word;
 pub mod youtrack;
 
 use std::io::{BufRead, BufReader, Write};
@@ -644,6 +645,7 @@ impl Daemon {
         eprintln!("[terminal] {address} ({name}): the user typed in its terminal: {}", crate::agenda::clip(&words, 120));
         // What the tower has waiting for it may say what the user just did: checked before it goes.
         self.sendq.user_said(address, &words, ev.at_ms);
+        brain::told(address, &words, ev.at_ms);
         // A card a brain raised that it waits on may be settled by these words ("i labeled all").
         self.decisions.typed_in(address, &name, &words);
         // "Don't deploy dev until I've merged the rest": the tower's own yes to dev deploys waits too.
@@ -1212,6 +1214,11 @@ impl Daemon {
     }
 
     fn handle(&self, req: Request) -> Response {
+        // What only the user decides: theirs, or on what they said (`word`).
+        let req = match self.on_their_word(req) {
+            Ok(r) => r,
+            Err(why) => return Response::err(why),
+        };
         match req {
             Request::Say { text, interrupt, kind, from, brain: named } => {
                 let answer = kind == "answer";
@@ -1615,13 +1622,13 @@ impl Daemon {
                 return Response { ok: true, error: None, state: Some(self.decisions.list(space.as_deref(), all)) };
             }
             // A decision's id: its question sets, its sessions or its task get the answer.
-            Request::Answer { target, answers, submit, from } if crate::decisions::is_id(&target) => {
+            Request::Answer { target, answers, submit, from, .. } if crate::decisions::is_id(&target) => {
                 return match may_answer(self.decisions.get(&target).as_ref(), &answers, || presser(from.as_deref())) {
                     Ok(()) => self.answer_decision(&target, &answers, submit),
                     Err(e) => Response::err(e),
                 };
             }
-            Request::Dismiss { id } if crate::decisions::is_id(&id) => return self.dismiss_decision(&id),
+            Request::Dismiss { id, .. } if crate::decisions::is_id(&id) => return self.dismiss_decision(&id),
             Request::UsersWord { from } => {
                 return match presser(from.as_deref()).users_word() {
                     Ok(()) => Response { ok: true, error: None, state: None },
@@ -1647,7 +1654,7 @@ impl Daemon {
                     None => Response::err(format!("{pr} isn't an open PR the tower knows, or GitHub doesn't say it's merged")),
                 };
             }
-            Request::Dismiss { id } => {
+            Request::Dismiss { id, .. } => {
                 return match self.asks.dismiss(&id) {
                     Ok(()) => Response { ok: true, error: None, state: None },
                     Err(e) => Response::err(format!("{e:#}")),

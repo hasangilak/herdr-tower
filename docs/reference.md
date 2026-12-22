@@ -147,7 +147,9 @@ the phone, or just telling the tower. It stays listed under On hold with
 your words but leaves the count and is never said, until it is updated (new
 commits or checks on its PR, its session raises or posts about it), a PR
 your words name merges (or one that reads as what you waited for), or you
-let it go (`tower unhold <id>`).
+let it go (`tower unhold <id>`). A tower or a session does these for you only
+on what you said to it since the card came up (`--user-said "<your words>"`
+when something else came in between); else the card stays yours.
 
 ### The floating panel
 
