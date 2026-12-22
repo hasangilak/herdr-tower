@@ -27,8 +27,8 @@ pub fn write_prompt() -> Result<()> {
     let dir = config::brain_dir();
     std::fs::create_dir_all(&dir)?;
     let text = instructions();
-    std::fs::write(dir.join("CLAUDE.md"), &text)?;
-    std::fs::write(dir.join("AGENTS.md"), &text)?;
+    crate::save::whole(dir.join("CLAUDE.md"), &text)?;
+    crate::save::whole(dir.join("AGENTS.md"), &text)?;
     crate::brains::rewrite_all();
     Ok(())
 }
@@ -64,7 +64,7 @@ pub fn write_files() -> Result<()> {
     }
     write_prompt()?;
     let tower = config::tower_bin().display().to_string();
-    std::fs::write(dir.join(".claude/settings.json"), serde_json::to_string_pretty(&crate::brains::settings(&tower, None))?)?;
+    crate::save::whole(dir.join(".claude/settings.json"), serde_json::to_string_pretty(&crate::brains::settings(&tower, None))?)?;
     Ok(())
 }
 
@@ -445,13 +445,21 @@ pub fn is_note_prompt(text: &str) -> bool {
 }
 
 /// What a note starts with (`[space]`: a space is ready to close and wants
-/// its closing report, see `missions`).
-const NOTE_TAGS: [&str; 5] = ["[watch]", "[queue]", "[agenda]", "[session]", "[space]"];
+/// its closing report, see `missions`; `[card]`: the user asks something on
+/// a card, see `asked_back`).
+const NOTE_TAGS: [&str; 7] = ["[watch]", "[queue]", "[agenda]", "[session]", "[space]", "[card]", DISK_TAG];
+
+/// The Mac's disk gets full: whose folders are big (`crate::disk`). About no
+/// one session, though it names some.
+pub const DISK_TAG: &str = "[disk]";
 
 /// The session a note is about: the first address in it (`t5`, `vps/t2`).
 /// None for a note about no one session.
 pub fn note_session(prompt: &str) -> Option<String> {
-    let start = NOTE_TAGS.iter().filter_map(|tag| prompt.find(tag).map(|i| i + tag.len())).min()?;
+    let (start, tag) = NOTE_TAGS.iter().filter_map(|tag| prompt.find(tag).map(|i| (i + tag.len(), *tag))).min()?;
+    if tag == DISK_TAG {
+        return None;
+    }
     prompt[start..]
         .split_whitespace()
         .map(|w| w.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '/' && c != '-' && c != '_'))

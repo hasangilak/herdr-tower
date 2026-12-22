@@ -236,6 +236,8 @@ pub struct Decision {
     pub back: Option<BackOf>,
     /// It closed and was asked again soon after: how it ended then (it is the same card).
     pub again: Option<BackOf>,
+    /// What the user asked back on it (`again` says it in words).
+    pub asked_back: Vec<AskedOf>,
     /// What it was (or is being) answered with, and who did: `mac`,
     /// `phone:<device>`, a brain's name; "" while nobody has.
     #[serde(deserialize_with = "or_default")]
@@ -258,6 +260,13 @@ pub struct HoldOf {
     pub since_ms: u64,
     /// The PRs it waits for: one merged, it comes back.
     pub until_prs: Vec<String>,
+}
+
+/// A question of the user's on a card: its answer, once it has one.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AskedOf {
+    pub answer: String,
 }
 
 /// Why a decision came back from hold.
@@ -412,6 +421,7 @@ impl Decision {
     pub fn stake(&self) -> String {
         match (self.kind, self.waiting) {
             (_, 0) if self.why == crate::decisions::HERDR_WHY => "The tower can't reach Herdr".into(),
+            (_, 0) if self.why == crate::decisions::DISK_WHY => "Everything stops on a full disk".into(),
             (_, 0) => "Nothing is blocked".into(),
             (Kind::Failed, 1) => "1 session stopped".into(),
             (Kind::Failed, n) => format!("{n} sessions stopped"),
@@ -568,6 +578,7 @@ pub fn adapt(sets: &[QuestionSet], prs: &BTreeMap<String, Pr>, agents: &Value, s
             hold: None,
             back: None,
             again: None,
+            asked_back: vec![],
             notes: vec![],
         });
     }
@@ -638,6 +649,7 @@ pub fn adapt(sets: &[QuestionSet], prs: &BTreeMap<String, Pr>, agents: &Value, s
             hold: None,
             back: None,
             again: None,
+            asked_back: vec![],
             notes: vec![],
         });
     }
@@ -2378,6 +2390,8 @@ mod tests {
         // Herdr not answering: no session waits, the tower itself is stuck.
         let herdr = Decision { why: crate::decisions::HERDR_WHY.into(), ..decision("a", "s", 0, 0) };
         assert_eq!(herdr.stake(), "The tower can't reach Herdr");
+        let disk = Decision { why: crate::decisions::DISK_WHY.into(), ..decision("a", "s", 0, 0) };
+        assert_eq!(disk.stake(), "Everything stops on a full disk");
     }
 
     #[test]
@@ -2608,7 +2622,7 @@ mod tests {
         assert!(b.says.starts_with("The tower's brain runs on sonnet"));
         // What the daemon writes is what the window reads.
         let own = brain_model(&json!({ "brain_model": crate::brains::report(&crate::config::Config::default(), &[]) })).unwrap();
-        assert_eq!((own.model.as_str(), own.effort.as_str(), own.models.len(), own.efforts.len(), own.restart_needed), ("claude-opus-5-5", "high", 4, 5, false));
+        assert_eq!((own.model.as_str(), own.effort.as_str(), own.models.len(), own.efforts.len(), own.restart_needed), ("claude-opus-5-5", "high", crate::brains::MODELS.len(), 5, false));
         // An older tower says neither: no picker, and no space has its own.
         assert!(brain_model(&json!({})).is_none() && brain_model(&json!({ "brain_model": null })).is_none());
         assert!(!has_own_tower(&json!({}), "sandbox"));

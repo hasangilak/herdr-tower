@@ -55,6 +55,49 @@ fn what_came_late_waits_behind_a_word(cx: &mut TestAppContext) {
     }
 }
 
+/// The answer to what the user asked on the card moves nothing under their
+/// hand: a word says that it is there, a click shows it, and the card's own
+/// answers still take a press meanwhile. A question they add is their own
+/// doing: that one shows at once.
+#[gpui::test]
+fn the_answer_to_a_question_on_the_card_waits_behind_a_word(cx: &mut TestAppContext) {
+    let line = |why: &str, asked: Value| {
+        let mut d = question("d1");
+        (d["again"], d["asked_back"]) = (json!({ "why": why, "at_ms": 1_700_000_000_000u64 }), asked);
+        d
+    };
+    let waits = line("Waiting for the answer to \"is it tested?\", asked", json!([{ "n": 1, "words": "is it tested?", "answer": "" }]));
+    let told = line(&format!("You asked \"is it tested?\": {LONG} Answered by the tower"), json!([{ "n": 1, "words": "is it tested?", "answer": LONG }]));
+    let two = line("1. Waiting for the answer to \"is it tested?\"\n2. Waiting for the answer to \"who made it?\", asked", json!([{ "n": 1, "answer": "" }, { "n": 2, "answer": "" }]));
+    for (look, full) in EVERY {
+        for click in [true, false] {
+            let mut w = Win::open(cx, "asked", look, full, vec![waits.clone()], vec![]);
+            w.here();
+            wait(READ);
+            let was = w.answer("d1");
+            w.now_has(vec![told.clone()], vec![]);
+            w.draw();
+            assert_eq!((w.answer("d1"), news(&mut w)), (was, News::Answer), "{look:?} {full}");
+            if click {
+                let word = w.at("card-news").expect("the word").center();
+                w.click(word, 1, 0);
+                w.draw();
+                assert!(w.answer("d1").y > was.y + gpui::px(15.0), "{look:?} {full}: it doesn't show");
+                assert_eq!(news(&mut w), News::None, "{look:?} {full}");
+                wait(READ);
+            }
+            let spot = w.answer("d1");
+            w.click(spot, 1, 0);
+            assert!(w.answered("d1"), "{look:?} {full} {click}");
+        }
+        let mut w = Win::open(cx, "asked-two", look, full, vec![waits.clone()], vec![]);
+        w.here();
+        w.now_has(vec![two.clone()], vec![]);
+        w.draw();
+        assert_eq!(news(&mut w), News::None, "{look:?} {full}: their own second question");
+    }
+}
+
 /// An answer may still be given while more waits to be read; not when what the card says isn't so any more.
 #[gpui::test]
 fn a_press_on_what_isnt_so_any_more_shows_what_is(cx: &mut TestAppContext) {
@@ -169,7 +212,15 @@ fn drawn(w: &mut Win, id: &str) -> bool {
 /// one before stood, and takes a press once it stood too.
 #[gpui::test]
 fn the_next_card_is_there_at_once_and_waits_for_its_press(cx: &mut TestAppContext) {
-    for (look, full) in EVERY {
+    // On a machine that stalled, the card had stood for long enough by the time it was pressed.
+    let stood = |at: std::time::Instant| {
+        let stood = at.elapsed().as_millis() as u64 >= super::still::STOOD_MS;
+        if stood {
+            eprintln!("[held] this machine stalled: not told");
+        }
+        stood
+    };
+    'looks: for (look, full) in EVERY {
         let mut w = Win::open(cx, "next", look, full, vec![question("d1"), question("d2"), question("d3")], vec![]);
         real(&mut w);
         wait(READ);
@@ -180,14 +231,21 @@ fn the_next_card_is_there_at_once_and_waits_for_its_press(cx: &mut TestAppContex
             assert!(sent(&mut w, id), "{look:?} {full} {id}: {:?}", told(&mut w));
             // (As before, an answer goes to a tower that isn't there, which it says.)
             w.panel.update(w.cx, |p, _| p.status = None);
+            let at = std::time::Instant::now();
             w.has(answered_by(id, "mac", &rest), &[]);
             assert_eq!((over(&mut w), drawn(&mut w, next)), (None, true), "{look:?} {full}");
             let there = w.answer(next);
             assert_eq!(there, spot, "{look:?} {full}: where the one before stood");
             // The same spot and key 1, right away: nothing goes, and nothing is typed.
             w.click(there, 1, 0);
+            if sent(&mut w, next) && stood(at) {
+                continue 'looks;
+            }
             assert_eq!((sent(&mut w, next), told(&mut w)), (false, Some(No::New)), "{look:?} {full}: it had only just come up");
             w.key_1();
+            if sent(&mut w, next) && stood(at) {
+                continue 'looks;
+            }
             assert!(!sent(&mut w, next), "{look:?} {full}");
             assert_eq!(w.panel.read_with(w.cx, |p, cx| p.text.read(cx).value().to_string()), "", "{look:?} {full}");
             wait(READ);
@@ -431,7 +489,11 @@ fn typed_words_go_by_the_same_rule_with_enter(cx: &mut TestAppContext) {
             assert!(!w.answered("typed1"), "{what}: they answer what it said before");
             assert_eq!((told(&mut w), news(&mut w), words(&mut w).as_deref()), (Some(No::Changed), News::None, Some("Yes, take that one")), "{what}");
             assert!(w.at("not-sent").is_some(), "{what}: it isn't said");
-            // Read: the same Enter sends them.
+            // A quick second one is no answer to what it says now; read, the same Enter sends them.
+            w.cx.simulate_keystrokes("enter");
+            w.draw();
+            assert!(!w.answered("typed1"), "{what}: nobody has read it yet");
+            wait(super::clicks::KEYS);
             w.cx.simulate_keystrokes("enter");
             w.draw();
             assert!(w.answered("typed1"), "{what}: {:?}", told(&mut w));
@@ -612,5 +674,97 @@ fn another_view_begins_anew(cx: &mut TestAppContext) {
         w.draw();
         w.click(spot, 1, 0);
         assert_eq!(told(&mut w), None, "{look:?}");
+    }
+}
+
+/// A Resolve that didn't go is said once, in its box; with the box put away meanwhile, in the space.
+#[gpui::test]
+fn a_refused_resolve_is_said_once(cx: &mut TestAppContext) {
+    for look in [Choice::Night, Choice::Before] {
+        for away in [false, true] {
+            let mut w = Win::open(cx, "refused", look, true, vec![question("d1")], vec![]);
+            w.has(two_spaces(&[question("d1")]), &[]);
+            let panel = w.panel.clone();
+            panel.update(w.cx, |p, cx| p.nav_to(Scope::Space("shop".into()), cx));
+            w.draw();
+            panel.update(w.cx, |p, cx| p.asks_to_resolve("shop", Some(json!({ "ends": [], "herdr_space": "closed" })), cx));
+            w.draw();
+            // (There is no tower in a test: every command is refused.)
+            panel.update(w.cx, |p, cx| {
+                p.resolve_go_from_start("shop", cx);
+                if away {
+                    p.full.as_mut().unwrap().resolve = None;
+                }
+            });
+            w.cx.run_until_parked();
+            w.draw();
+            let said: Vec<String> = w.panel.read_with(w.cx, |p, _| p.full.as_ref().unwrap().notes.keys().cloned().collect());
+            assert_eq!(said, [if away { "space:shop" } else { "resolve:shop" }], "{look:?}");
+            assert_eq!(w.at("resolve-said").is_some(), !away, "{look:?}");
+        }
+    }
+}
+
+/// Whose card it is stands there whole, however long the name. What comes and
+/// goes beside it (how long it waits, that there is news) moves no answer.
+#[gpui::test]
+fn the_spaces_name_is_whole_and_moves_no_answer(cx: &mut TestAppContext) {
+    let long = "checkout-redesign \u{203A} bug-currency-for-guests-abroad";
+    for full in [false, true] {
+        for risky in ["", "it touches infrastructure", "it changes what a claude session may do"] {
+            // (Every length: also the ones that only just fit, or only just don't.)
+            for n in (4..=long.chars().count()).step_by(3) {
+                let name: String = long.chars().take(n).collect();
+                let what = format!("{full} {risky} “{name}”");
+                let card = |detail: &str, waited_min: u64, times: u64| {
+                    let mut d = question("d1");
+                    (d["space"], d["full"], d["count"]) = (json!(name), json!(detail), json!(times));
+                    (d["first_ms"], d["last_ms"]) = (json!(crate::history::now_ms() - waited_min * 60_000), json!(crate::history::now_ms()));
+                    d["why"] = json!(risky);
+                    d
+                };
+                let mut w = Win::open(cx, "whose", Choice::Night, full, vec![card("", 9, 1)], vec![]);
+                w.here();
+                let was = w.answer("d1");
+                let (name_at, hold) = (w.at("whose-d1").expect("the name"), w.at("hold-d1").expect("Hold"));
+                assert!(name_at.right() <= hold.left(), "{what}: {name_at:?} runs into {hold:?}");
+                let stake = w.at("stake-d1");
+                assert_eq!(stake.is_some(), !risky.is_empty(), "{what}");
+                assert!(stake.is_none_or(|s| s.right() <= hold.left()), "{what}: {stake:?} runs into {hold:?}");
+                w.now_has(vec![card("", 61, 3)], vec![]);
+                w.draw();
+                assert_eq!(w.answer("d1"), was, "{what}: it waits longer");
+                w.now_has(vec![card(LONG, 61, 3)], vec![]);
+                w.draw();
+                assert_eq!((news(&mut w), w.answer("d1")), (News::More, was), "{what}: news");
+                let word = w.at("card-news").expect("the word that there is news");
+                assert!(word.right() <= hold.left(), "{what}: {word:?} runs into {hold:?}");
+            }
+        }
+    }
+}
+
+/// A name that comes late, goes or is another one while the card is open waits behind the word, as other texts do.
+#[gpui::test]
+fn another_name_moves_no_answer(cx: &mut TestAppContext) {
+    let long = "checkout-redesign \u{203A} bug-currency-for-guests-abroad";
+    let named = |name: &str| {
+        let mut d = question("d1");
+        d["space"] = json!(name);
+        d
+    };
+    for (look, full) in EVERY {
+        for (first, then) in [("", long), ("shop", long), (long, "shop"), (long, "")] {
+            let what = format!("{look:?} {full} \u{201C}{first}\u{201D}, then \u{201C}{then}\u{201D}");
+            let mut w = Win::open(cx, "named", look, full, vec![named(first)], vec![]);
+            w.here();
+            wait(READ);
+            let was = w.answer("d1");
+            w.now_has(vec![named(then)], vec![]);
+            w.draw();
+            assert_eq!((w.answer("d1"), news(&mut w)), (was, News::More), "{what}");
+            w.click(was, 1, 0);
+            assert!(w.answered("d1"), "{what}: {:?}", told(&mut w));
+        }
     }
 }

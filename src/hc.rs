@@ -46,6 +46,7 @@ pub fn run_for(args: &[&str], limit: Duration) -> Result<Output> {
 
 /// Runs a program to its end, or kills it after `limit`.
 pub fn output_within(mut cmd: Command, what: &str, limit: Duration) -> Result<Output> {
+    crate::prs::outside_a_step(what);
     let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     // Read both pipes meanwhile, so a chatty hc never blocks on a full pipe.
     let drain = |p: Option<Box<dyn Read + Send>>| {

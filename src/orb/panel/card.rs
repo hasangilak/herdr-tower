@@ -24,6 +24,7 @@ use serde_json::json;
 
 use super::home::Once as _;
 use super::home::{CARD, LINE, SOFT, cstat, cstat_busy, dismiss_mark, kbd, markdown, mbtn, verbatim};
+use super::keys::Reach as _;
 use super::prchip::{Line, MergeAct, Step};
 use super::questions::{Choice, Key, answered_there_line, sentence, there, unread};
 use super::still::{No, Takes};
@@ -539,6 +540,9 @@ fn minds_of(l: &Line) -> Vec<AnyElement> {
     mind_lines(pr_facts(l).1).collect()
 }
 
+/// Room for how long a card waits, or for the word that there is news, beside its space's name.
+const SINCE: f32 = 86.0;
+
 impl Panel {
     /// The open card, drawn the one way.
     pub(super) fn card(&mut self, d: &Decision, here: bool, now: u64, cx: &mut Context<Self>) -> AnyElement {
@@ -573,7 +577,7 @@ impl Panel {
         v_flex().w_full().p(px(16.0)).gap(px(10.0)).rounded(px(18.0)).bg(rgba(CARD)).border_1().border_color(rgba(LINE)).children(body).into_any_element()
     }
 
-    /// The small line: which question of how many, the space, how long it
+    /// The small line (two when the name is long): which question of how many, the space, how long it
     /// waits, what it would destroy; Hold and the x at its end.
     fn card_top(&mut self, d: &Decision, set: Option<(&QuestionSet, usize)>, here: bool, now: u64, cx: &mut Context<Self>) -> AnyElement {
         let g = glass();
@@ -586,23 +590,50 @@ impl Panel {
         }
         let of = set.filter(|(s, _)| s.tabs.len() > 1).map(|(s, t)| if t >= s.tabs.len() { "Review".to_string() } else { format!("{} of {}", t + 1, s.tabs.len()) });
         let d2 = d.clone();
+        // How long it waits, or in its place that there is news, in a room of its own: what comes and
+        // goes there never decides how many lines the head has, so the answers below stay put.
+        let since = match self.news_word(cx) {
+            Some(news) => news,
+            None => div().min_w_0().truncate().child(small.join(" · ")).into_any_element(),
+        };
+        let stake = format!("stake-{}", d.id);
+        let about = h_flex()
+            .flex_grow(1.0)
+            .max_w_full()
+            .flex_wrap()
+            .gap_x(px(8.0))
+            .children(stake_word(d).map(|w| div().debug_selector(move || stake).flex_none().font_weight(FontWeight::SEMIBOLD).text_color(rgb(ROSE)).child(w)))
+            .child(div().relative().flex_grow(1.0).min_w(px(SINCE)).h(px(18.0)).child(h_flex().absolute().inset_0().child(since)));
         h_flex()
             .w_full()
-            .items_center()
+            .items_start()
             .gap(px(8.0))
             .text_size(px(12.5))
             .text_color(g.muted)
-            .children(of.map(|t| div().flex_none().px(px(8.0)).rounded_full().bg(fill(PALE)).text_color(rgb(NAVY)).text_size(px(11.5)).font_weight(FontWeight::BOLD).child(t)))
-            .when(!here && !d.space.is_empty(), |el| el.child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).text_color(g.text).child(d.space.clone())))
-            // (With news, that is said in place of how long it waits.)
-            .child(match self.news_word(cx) {
-                Some(news) => news,
-                None => div().flex_none().child(small.join(" · ")).into_any_element(),
-            })
-            .children(stake_word(d).map(|w| div().flex_none().font_weight(FontWeight::SEMIBOLD).text_color(rgb(ROSE)).child(w)))
-            .child(div().flex_1())
-            .child(self.hold_mark(d, cx))
-            .when(d.kind != Kind::Merge, |el| el.child(self.stands(dismiss_mark(format!("dismiss-{}", d.id)), format!("dismiss-{}", d.id), None, "Dismiss", cx, move |this, cx| this.dismiss_card(&d2, cx))))
+            .child(
+                // The space's name is always whole: what doesn't fit beside it goes on the next line.
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .flex_wrap()
+                    .gap_x(px(8.0))
+                    .line_height(px(18.0))
+                    .py(px(3.0))
+                    .children(of.map(|t| div().flex_none().px(px(8.0)).rounded_full().bg(fill(PALE)).text_color(rgb(NAVY)).text_size(px(11.5)).font_weight(FontWeight::BOLD).child(t)))
+                    .when(!here && !d.space.is_empty(), |el| {
+                        let id = format!("whose-{}", d.id);
+                        el.child(div().debug_selector(move || id).max_w_full().font_weight(FontWeight::SEMIBOLD).text_color(g.text).child(d.space.clone()))
+                    })
+                    .child(about),
+            )
+            .child(
+                h_flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(self.hold_mark(d, cx))
+                    .when(d.kind != Kind::Merge, |el| el.child(self.stands(dismiss_mark(format!("dismiss-{}", d.id)), format!("dismiss-{}", d.id), None, "Dismiss", cx, move |this, cx| this.dismiss_card(&d2, cx)))),
+            )
             .into_any_element()
     }
 
@@ -816,6 +847,7 @@ impl Panel {
                 .debug_selector(|| format!("answer-{}-{i}", d.id))
                 .relative()
                 .child(marks_view(i, &self.in_view))
+                .reach_filled(a.pick && !ticked)
                 .min_h(px(38.0))
                 .justify_center()
                 .px(px(12.0))
@@ -834,8 +866,16 @@ impl Panel {
                         .items_center()
                         .children((i < 9).then(|| kbd(i)))
                         .children(a.tick.map(|on| div().flex_none().size(px(16.0)).rounded(px(4.0)).border_1().border_color(if on { fill(PALE) } else { rgba(LINE) }).when(on, |el| el.bg(fill(PALE)).text_color(rgb(NAVY)).child(Icon::new(IconName::Check).xsmall()))))
-                        .child(div().flex_1().min_w_0().font_weight(FontWeight::SEMIBOLD).child(a.label.clone()))
-                        .when(a.pick && row && matches!(a.press, Press::Option(_) | Press::Ask(Key::Rec(_))), |el| el.child(div().flex_none().text_size(px(11.5)).child("tower’s pick"))),
+                        .child(
+                            // "tower's pick" beside a short answer, above a long one, which has the whole width.
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .flex_wrap_reverse()
+                                .gap_x(px(8.0))
+                                .child(div().flex_grow(1.0).max_w_full().font_weight(FontWeight::SEMIBOLD).child(a.label.clone()))
+                                .when(a.pick && row && matches!(a.press, Press::Option(_) | Press::Ask(Key::Rec(_))), |el| el.child(div().flex_none().text_size(px(11.5)).child("tower’s pick"))),
+                        ),
                 )
                 .when(!a.why.is_empty(), |el| {
                     let why = a.why.clone();
@@ -966,6 +1006,7 @@ impl Panel {
             let key = format!("text:{}", d.id);
             div()
                 .id(SharedString::from(format!("details-{}", d.id)))
+                .reach()
                 .flex_none()
                 .h(px(34.0))
                 .px(px(10.0))
@@ -978,11 +1019,7 @@ impl Panel {
                 .text_color(g.muted)
                 .hover(|s| s.bg(rgba(SOFT)).text_color(glass().text))
                 .child(if open { "Less" } else { "Details" })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let k = key.clone();
-                    this.act(cx, |a| if !a.bodies.remove(&k) { a.bodies.insert(k); });
-                    cx.notify();
-                }))
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle_body(&key, cx)))
         };
         if let Some(field) = field {
             let (id2, d2, s2) = (id.clone(), d.clone(), set.map(|(s, t)| (s.clone(), t)));
@@ -996,6 +1033,7 @@ impl Panel {
                         .child(
                             div()
                                 .id(SharedString::from(format!("other-add-{id}")))
+                                .reach()
                                 .size(px(26.0))
                                 .flex()
                                 .flex_none()
@@ -1045,6 +1083,7 @@ impl Panel {
             let el = div()
                     .id(SharedString::from(format!("ticks-{id}")))
                     .debug_selector(|| format!("ticks-{id}"))
+                    .reach_filled(true)
                     .w_full()
                     .h(px(38.0))
                     .flex()
@@ -1076,6 +1115,7 @@ impl Panel {
             row = row.child(
                 div()
                     .id(SharedString::from(format!("other-{id}")))
+                    .reach_filled(true)
                     .flex_1()
                     .min_w(px(120.0))
                     .h(px(34.0))
@@ -1179,6 +1219,7 @@ impl Panel {
             rows = rows.child(
                 v_flex()
                     .id(SharedString::from(format!("answer-{}-{t}", set.id)))
+                    .reach()
                     .px(px(12.0))
                     .py(px(7.0))
                     .rounded(px(12.0))
@@ -1212,6 +1253,7 @@ impl Panel {
         }
         let open = self.holds(open, cx);
         self.shown_open = open.as_ref().map(|d| d.id.clone());
+        self.shown_queue = queue.iter().filter(|d| d.yours()).map(|d| d.id.clone()).collect();
         let face = open.as_ref().map(|d| self.offer_of(d, cx));
         self.in_view.borrow_mut().clear();
         if self.shown_face.as_ref().map(|(f, _)| f) != face.as_ref() {
@@ -1245,6 +1287,7 @@ impl Panel {
                     v_flex()
                         .id(SharedString::from(format!("queue-{id}")))
                         .debug_selector(|| format!("queue-{id}"))
+                        .reach()
                         .w_full()
                         .px(px(14.0))
                         .py(px(8.0))
@@ -1289,6 +1332,7 @@ impl Panel {
             h_flex()
                 .id("more-urgent")
                 .debug_selector(|| "more-urgent".into())
+                .reach()
                 .w_full()
                 .gap(px(7.0))
                 .cursor_pointer()
@@ -1312,8 +1356,21 @@ impl Panel {
         v_flex().w_full().gap(px(8.0)).children(back.map(|b| div().px(px(4.0)).child(b))).child(card).children(links).children(strip).into_any_element()
     }
 
+    /// Shows the rest of a card, or less of it (`Acts::bodies`).
+    pub(super) fn toggle_body(&mut self, key: &str, cx: &mut Context<Self>) {
+        self.act(cx, |a| if !a.bodies.remove(key) { a.bodies.insert(key.to_string()); });
+        cx.notify();
+    }
+
+    /// The same for the card showing. False: there is none.
+    pub(super) fn toggle_details(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(id) = self.shown_open.clone() else { return false };
+        self.toggle_body(&format!("text:{id}"), cx);
+        true
+    }
+
     /// Picked from the rest: it is the card showing, at once.
-    fn pick_card(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub(super) fn pick_card(&mut self, id: &str, cx: &mut Context<Self>) {
         self.day.to_top();
         self.pick(id, cx);
     }
@@ -1466,6 +1523,7 @@ impl Panel {
             div()
                 .id(SharedString::from(id.clone()))
                 .debug_selector(|| id.clone())
+                .reach()
                 .flex_none()
                 .px(px(9.0))
                 .rounded_full()

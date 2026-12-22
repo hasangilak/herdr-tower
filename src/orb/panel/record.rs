@@ -18,14 +18,13 @@
 //! The rows are read from the file as it is (not through `history::Entry`),
 //! so a field a newer daemon adds is there.
 
-use gpui::{AnyElement, Context, Div, FontWeight, SharedString, div, prelude::*, px};
+use gpui::{AnyElement, Context, FontWeight, SharedString, div, prelude::*, px};
 use crate::orb::look::{self, fill, rgb, rgba};
 use gpui_kit::component::{h_flex, v_flex};
 use serde_json::Value;
 
 use super::home::{LINE, bay_label, empty_box, tg};
 use super::session::is_test;
-use super::whole::Grows;
 use super::window::whead;
 use super::{AMBER, CYAN, NAVY, PALE, Panel, ROSE, clock, day_label, glass};
 use crate::history;
@@ -371,13 +370,6 @@ impl Panel {
                 What::Failed | What::Undelivered => pill.border_color(rgb(ROSE)).text_color(rgb(ROSE)),
                 _ => pill.border_color(rgba(LINE)).text_color(g.muted),
             };
-            // Its first lines, and the rest right there on request.
-            let fits = |el: Div| if wide { el.flex_1().min_w_0() } else { el.w_full() };
-            let text = if look::before() {
-                fits(div()).map(look::lines(4)).child(r.text.clone()).into_any_element()
-            } else {
-                self.whole_text(format!("rec-{}-{}-{}", r.at, r.label(), r.text.len()), r.text.clone(), 4, Grows::Down(full.record_scroll.clone()), fits, cx)
-            };
             // Its columns side by side when the pane has room for the text beside them; else the text under them.
             let row = if wide {
                 h_flex()
@@ -387,7 +379,7 @@ impl Panel {
                     .child(div().w(px(58.0)).flex_none().text_color(g.faint).child(clock(r.at)))
                     .child(div().w(px(118.0)).flex_none().flex().child(pill.child(r.label())))
                     .child(div().w(px(170.0)).flex_none().text_color(g.muted).child(r.place()))
-                    .child(text)
+                    .child(div().flex_1().min_w_0().map(look::lines(4)).child(r.text.clone()))
                     .into_any_element()
             } else {
                 v_flex()
@@ -403,7 +395,7 @@ impl Panel {
                             .child(div().flex_none().flex().child(pill.child(r.label())))
                             .child(div().min_w_0().text_color(g.muted).child(r.place())),
                     )
-                    .child(text)
+                    .child(div().w_full().map(look::lines(4)).child(r.text.clone()))
                     .into_any_element()
             };
             list = list.child(div().w_full().px(px(4.0)).py(px(9.0)).border_t_1().border_color(rgba(LINE)).text_size(px(13.0)).line_height(px(18.0)).child(row));

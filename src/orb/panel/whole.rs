@@ -1,4 +1,4 @@
-//! A long text shows its first lines. "Show all" under it opens it right
+//! A long reply shows its first lines. "Show all" under it opens it right
 //! there, and "Show less" folds it again: nobody has to go to another view
 //! to read the end of a sentence.
 //!
@@ -10,14 +10,15 @@
 //! again for a while (`still`).
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Bounds, Context, Div, ElementId, FontWeight, GlobalElementId, InspectorElementId, LayoutId, Pixels, ScrollHandle, SharedString, StyledText, WeakEntity, Window, div, point, px};
+use gpui::{AnyElement, App, Bounds, ClickEvent, Context, ElementId, FontWeight, GlobalElementId, InspectorElementId, LayoutId, Pixels, SharedString, StyledText, WeakEntity, Window, div, px};
 use gpui_kit::component::v_flex;
 
 use super::home::Once;
+use super::keys::Reach as _;
 use super::{Panel, glass};
 use crate::orb::look;
 
@@ -42,8 +43,6 @@ pub(super) struct Whole {
 struct Seen {
     /// Drawn with lines missing.
     cut: HashSet<String>,
-    /// Where an open one stands.
-    at: HashMap<String, Bounds<Pixels>>,
 }
 
 impl Whole {
@@ -58,70 +57,48 @@ impl Whole {
     }
 }
 
-/// Where the text stands: in a list that grows with it, or on the input.
-#[derive(Clone)]
-pub(super) enum Grows {
-    /// The whole of it, down; folded again the list goes back to its first line.
-    Down(ScrollHandle),
-    /// Up, over the list, as far as there is room.
-    Up,
-}
-
 impl Panel {
     /// `text`: within `n` lines, the switch among them when there is more, or
-    /// all of it once opened. Its size and colour are its parent's; `fits`
-    /// says how it lies in there (a box more around a cut text has it wrapped
-    /// twice in each drawing).
-    pub(super) fn whole_text(&self, key: String, text: String, n: usize, grows: Grows, fits: impl FnOnce(Div) -> Div, cx: &mut Context<Self>) -> AnyElement {
+    /// all of it once opened: up, over the list, as far as there is room. Its
+    /// size and colour are its parent's.
+    pub(super) fn whole_text(&self, key: String, text: String, n: usize, cx: &mut Context<Self>) -> AnyElement {
         let (open, more) = (self.whole.is_open(&key), self.whole.seen.borrow().cut.contains(&key));
         let shown = Shown { child: StyledText::new(text.clone()), text, open, key: key.clone(), seen: self.whole.seen.clone(), panel: cx.weak_entity() };
         let body = div().when(!open, |el| el.map(look::lines(if more { n - 1 } else { n }))).child(shown);
         if !more {
-            return fits(body).into_any_element();
+            return body.w_full().into_any_element();
         }
         let word = |word: &'static str| div().flex_none().text_size(px(12.5)).line_height(px(18.0)).font_weight(FontWeight::SEMIBOLD).text_color(glass().muted).child(word);
         let (more, text) = (format!("more-{key}"), format!("text-{key}"));
-        let cell = fits(v_flex().gap(px(2.0)));
+        // (The same open and folded: the keyboard stays at it.)
+        let switch = SharedString::from(format!("whole-{key}"));
+        let cell = v_flex().w_full().gap(px(2.0));
+        let turns = cx.listener(move |this, _: &ClickEvent, _, cx| {
+            if !this.whole.open.remove(&key) {
+                this.whole.open.insert(key.clone());
+            }
+            cx.notify();
+        });
         if !open {
-            // A click anywhere on it opens it. (One element that takes it, not two: the Record has many of these.)
+            // A click anywhere on it opens it.
             return cell
-                .id(SharedString::from(format!("open-{key}")))
+                .id(switch)
+                .reach()
                 .cursor_pointer()
                 .child(body.debug_selector(move || text))
                 .child(word("Show all").debug_selector(move || more))
-                .on_press(cx.listener(move |this, _, _, cx| this.opens(&key, &grows, cx)))
+                .on_press(turns)
                 .into_any_element();
         }
         // In the open text a click folds nothing: somebody is reading it.
-        let up = matches!(grows, Grows::Up);
-        let body = div().id(SharedString::from(text.clone())).debug_selector(move || text).when(up, |el| el.max_h(px(self.whole.room())).overflow_y_scroll()).child(body);
-        let fold = word("Show less").debug_selector(move || more).id(SharedString::from(format!("fold-{key}"))).cursor_pointer().hover(|s| s.text_color(glass().text));
+        let body = div().id(SharedString::from(text.clone())).debug_selector(move || text).max_h(px(self.whole.room())).overflow_y_scroll().child(body);
+        let fold = word("Show less").debug_selector(move || more).id(switch).reach().cursor_pointer().hover(|s| s.text_color(glass().text));
         // (As wide as the text: wherever in that line it was opened, there it folds.)
-        cell.child(body).child(fold.on_press(cx.listener(move |this, _, _, cx| this.opens(&key, &grows, cx)))).into_any_element()
-    }
-
-    /// Opens the text `key`, or folds it again.
-    fn opens(&mut self, key: &str, grows: &Grows, cx: &mut Context<Self>) {
-        if !self.whole.open.remove(key) {
-            self.whole.open.insert(key.to_string());
-        } else if let Grows::Down(list) = grows {
-            // Read to its end, its first line is above what shows: back to that.
-            let stands = self.whole.seen.borrow().at.get(key).copied();
-            let above = stands.map_or(0.0, |b| f32::from(list.bounds().origin.y - b.origin.y) + LINE_ABOVE);
-            if above > LINE_ABOVE {
-                let to = (list.offset().y + px(above)).min(px(0.0));
-                list.set_offset(point(list.offset().x, to));
-            }
-        }
-        cx.notify();
+        cell.child(body).child(fold.on_press(turns)).into_any_element()
     }
 }
 
-/// What a row of the Record has above its text, at most.
-const LINE_ABOVE: f32 = 40.0;
-
-/// The text itself, which finds out whether all of it shows. (The Record has
-/// hundreds of them, drawn at each turn of the wheel: no box around it.)
+/// The text itself, which finds out whether all of it shows.
 struct Shown {
     child: StyledText,
     text: String,
@@ -157,12 +134,11 @@ impl Element for Shown {
 
     fn prepaint(&mut self, id: Option<&GlobalElementId>, inspected: Option<&InspectorElementId>, bounds: Bounds<Pixels>, laid: &mut (), window: &mut Window, cx: &mut App) {
         self.child.prepaint(id, inspected, bounds, laid, window, cx);
-        let mut seen = self.seen.borrow_mut();
         // (Open, nothing is missing; the switch stays, to fold it.)
         if self.open {
-            seen.at.insert(self.key.clone(), bounds);
             return;
         }
+        let mut seen = self.seen.borrow_mut();
         // (Not by its height: one with line breaks is cut before its lines are full.)
         let cut = self.child.layout().text() != self.text;
         if cut == seen.cut.contains(&self.key) {
@@ -189,12 +165,11 @@ mod tests {
     use gpui::{Bounds, Pixels, TestAppContext};
     use serde_json::json;
 
-    use super::super::clicks::{READ, Win, question, wait};
+    use super::super::clicks::{KEYS, READ, Win, key, question, tab_to, wait};
     use super::super::still::No;
-    use super::super::{Panel, record};
+    use super::super::Panel;
     use crate::history::{self, Entry};
     use crate::orb::look::Choice;
-    use crate::orb::nav::Scope;
 
     const LONG: &str = "The ranker is behind its flag and the index builds twice as fast as last week. What is left is the evaluation on real queries, which runs now and needs about two hours, and the choice whether everybody gets it at once. The nightly build failed once because two indexes were in memory together; it builds them one after the other now. The docs page is written and waits for a look. Nothing else is open, and no session waits for another one.";
 
@@ -252,6 +227,26 @@ mod tests {
             // A short one is all there, without a switch.
             let at = says(&mut w, "It is done.");
             assert!(w.at(&format!("more-reply-{at}")).is_none(), "{look:?}: nothing is missing");
+        }
+    }
+
+    /// Tab goes to it, Enter or Space opens and folds it, and the keyboard stays there.
+    #[gpui::test]
+    fn the_keyboard_opens_and_folds_it(cx: &mut TestAppContext) {
+        for k in ["enter", "space"] {
+            let mut w = Win::open(cx, "bykey", Choice::Night, false, vec![question("d1")], vec![]);
+            w.here();
+            let at = says(&mut w, LONG);
+            let text = format!("text-reply-{at}");
+            let small = place(&mut w, &text);
+            tab_to(&mut w, &text);
+            for open in [true, false, true] {
+                wait(KEYS);
+                key(&mut w, k);
+                w.draw();
+                assert_eq!(place(&mut w, &text).size.height > small.size.height * 1.5, open, "{k}");
+            }
+            assert!(!w.answered("d1"), "{k}");
         }
     }
 
@@ -313,43 +308,5 @@ mod tests {
             w.click(answer, 1, 0);
             assert!(w.answered("d1"), "by itself {by_itself}: read by now, it counts");
         }
-    }
-
-    /// The Record too; folded after reading to its end, its first line is there again.
-    #[gpui::test]
-    fn a_row_of_the_record_opens_where_it_stands(cx: &mut TestAppContext) {
-        let mut w = Win::open(cx, "rows", Choice::Night, true, vec![], vec![]);
-        let now = history::now_ms();
-        let row = |ago: u64, text: &str| json!({ "kind": "answer", "text": text, "at": now - ago, "id": format!("e{ago}") });
-        let long = [LONG; 40].join(" ");
-        let mut all: Vec<_> = (1..30).rev().map(|n| row(n * 1_000, "Short.")).collect();
-        all.insert(20, row(9_500, &long));
-        let rows = record::rows(&all);
-        let key = rows.iter().find(|r| r.text == long).map(|r| format!("rec-{}-{}-{}", r.at, r.label(), r.text.len())).expect("the long row");
-        w.panel.update(w.cx, |p: &mut Panel, cx| {
-            p.full.as_mut().unwrap().record = rows;
-            p.nav_to(Scope::Record, cx);
-        });
-        w.draw();
-        w.draw();
-        let (text, more) = (format!("text-{key}"), format!("more-{key}"));
-        let (small, switch) = (place(&mut w, &text), place(&mut w, &more));
-        w.click(switch.center(), 1, 0);
-        w.draw();
-        let open = place(&mut w, &text);
-        assert_eq!(open.origin, small.origin, "it grows down");
-        assert!(open.size.height > small.size.height * 4.0);
-        // Read to its end: its first line is out of view.
-        let list = w.panel.read_with(w.cx, |p, _| p.full.as_ref().unwrap().record_scroll.clone());
-        let end = place(&mut w, &more);
-        list.set_offset(gpui::point(gpui::px(0.0), list.bounds().bottom() - end.bottom() - gpui::px(20.0)));
-        w.draw();
-        let (up, end) = (place(&mut w, &text), place(&mut w, &more).center());
-        assert!(up.origin.y < list.bounds().origin.y, "not scrolled: {up:?}");
-        w.click(end, 1, 0);
-        w.draw();
-        let folded = place(&mut w, &text);
-        assert_eq!(folded.size, small.size);
-        assert!(folded.origin.y >= list.bounds().origin.y && folded.bottom() <= list.bounds().bottom(), "{folded:?} is out of {:?}", list.bounds());
     }
 }

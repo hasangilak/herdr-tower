@@ -66,7 +66,7 @@ pub fn slug(space: &str) -> String {
 }
 
 /// FNV-1a: the same short hash of a name on every call and every build.
-fn fnv(text: &str) -> u64 {
+pub fn fnv(text: &str) -> u64 {
     text.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100000001b3))
 }
 
@@ -287,7 +287,7 @@ fn add_from(repo: &Path, place: &Place, from: Option<&str>) -> Result<()> {
         if let Some(root) = dir.parent().filter(|r| r.file_name().is_some_and(|n| n == DIR)) {
             let ignore = root.join(".gitignore");
             if !ignore.exists() {
-                let _ = std::fs::write(ignore, "*\n");
+                let _ = crate::save::whole(ignore, "*\n");
             }
         }
     }
@@ -429,7 +429,7 @@ pub fn add_detached(repo: &Path, path: &Path, rev: &str) -> Result<()> {
         if let Some(root) = dir.parent().filter(|r| r.file_name().is_some_and(|n| n == DIR)) {
             let ignore = root.join(".gitignore");
             if !ignore.exists() {
-                let _ = std::fs::write(ignore, "*\n");
+                let _ = crate::save::whole(ignore, "*\n");
             }
         }
     }

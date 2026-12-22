@@ -119,7 +119,7 @@ fn at(c: Choice) -> u8 {
 /// Chosen in Settings: shown at once, and kept.
 pub fn choose(c: Choice) -> std::io::Result<()> {
     CHOICE.store(at(c), Ordering::Relaxed);
-    std::fs::write(file(), serde_json::to_vec(&Kept { look: c })?)
+    crate::save::whole(file(), serde_json::to_vec(&Kept { look: c })?)
 }
 
 /// The Mac's appearance as a window has it now. True when it changed.

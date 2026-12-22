@@ -74,6 +74,11 @@ pub struct Score {
     /// that, or a search by newer rules finds nothing (`without_impact`).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub from_impact: bool,
+    /// The flags its last reading gave it (its title, its files, who depends
+    /// on it), not its plan or an earlier commit: they go when what was read
+    /// was another PR's changes (`unread`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub read: Vec<String>,
 }
 
 impl Score {
@@ -754,12 +759,15 @@ fn reasons_line(reasons: &[String]) -> String {
 /// PR shows and the plan didn't is said so.
 pub fn combine(predicted: Option<&Score>, real: &Score, sha: &str) -> Score {
     let mut s = predicted.cloned().unwrap_or_default();
+    // What an earlier commit showed and this one doesn't stays, as something no reading takes back.
+    s.read.retain(|f| real.flags.contains(f));
     let mut unplanned: Vec<String> = vec![];
     for (k, r) in real.flags.iter().zip(&real.reasons) {
         if !s.flags.contains(k) {
             s.flags.push(k.clone());
             s.reasons.push(r.clone());
             unplanned.push(r.clone());
+            s.read.push(k.clone());
             s.from_impact |= k == "breaking" && real.from_impact;
         }
     }
@@ -805,6 +813,7 @@ pub fn union(a: &Score, b: &Score) -> Score {
         if !s.flags.contains(k) {
             s.flags.push(k.clone());
             s.reasons.push(r.clone());
+            s.read.push(k.clone());
             s.from_impact |= k == "breaking" && b.from_impact;
         }
     }
@@ -831,10 +840,26 @@ pub fn without_impact(s: &Score, legacy: Option<&str>) -> Score {
     if i < out.reasons.len() {
         out.reasons.remove(i);
     }
+    out.read.retain(|f| f != "breaking");
     out.from_impact = false;
     out.needs_review = !out.reasons.is_empty();
     out.line = if out.needs_review { format!("Needs review: {}", reasons_line(&out.reasons)) } else { LOW_LINE.to_string() };
     out
+}
+
+/// Its score without what its last reading gave it; None when nothing is left
+/// and no plan predicted it. For a PR read against an older base, when it may
+/// have had another PR's changes in it. In a score from before `read` was
+/// kept: all of it without a plan, else nothing (its plan's can't be told apart).
+pub fn unread(s: &Score) -> Option<Score> {
+    if s.planned.is_none() && s.flags.iter().all(|f| s.read.is_empty() || s.read.contains(f)) {
+        return None;
+    }
+    let (flags, reasons) = s.flags.iter().cloned().zip(s.reasons.iter().cloned()).filter(|(f, _)| !s.read.contains(f)).unzip();
+    let mut out = Score { flags, reasons, read: vec![], sha: String::new(), from_impact: s.from_impact && !s.read.iter().any(|f| f == "breaking"), ..s.clone() };
+    out.needs_review = !out.reasons.is_empty();
+    out.line = if out.needs_review { format!("Needs review: {}", reasons_line(&out.reasons)) } else { LOW_LINE.to_string() };
+    Some(out)
 }
 
 // ---- reading the planner's list ----
@@ -1179,6 +1204,7 @@ pub fn auto_path(pr: &Pr, on: bool) -> Path {
     match &pr.impact {
         None => return yours("who depends on what it changes wasn't checked"),
         Some(i) if i.breaks() => return Path::Yours(i.line()),
+        Some(i) if i.unread => return yours("GitHub can't say what merging it changes now"),
         Some(i) if i.sha != pr.head_sha => return Path::Waits("its dependents checked at its head commit".into()),
         Some(_) => {}
     }
