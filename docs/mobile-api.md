@@ -1266,8 +1266,9 @@ On a `merge` card, offer a text field under its PRs ("Ask for a change to this P
   adds 1 to `count`, moves `last_ms`, and adds its session to `sessions`.
   `first_ms` is when it opened and never moves.
 - `again` (or null): it was asked before. `{"why","at_ms"}`: show `why` on the
-  card ("Asked again, 3 minutes after you answered "Yes""). A raise asked again
-  after its answer is a new decision with a new id: notify for it.
+  card ("Asked again, 3 minutes after you answered "Yes""); there `at_ms` is
+  when they answered. A raise asked again after its answer is a new decision
+  with a new id: notify for it.
 - `sessions` are the sessions it is about. `waiting` on a session: blocked
   on it now (false: it works on something else meanwhile); `question_id`
   on a session of a `question` or `permission`: that session's own
