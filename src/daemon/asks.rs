@@ -644,7 +644,8 @@ impl Saved {
 /// A session's terminal as Herdr has it, for settling what a restart left.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Terminal {
-    Live { created_ms: Option<u64>, status: SessionStatus },
+    /// `turn`: how many turns the agent in it has taken.
+    Live { created_ms: Option<u64>, status: SessionStatus, turn: Option<u64> },
     /// The terminal is there; its program ended.
     Ended,
     Gone,
@@ -655,7 +656,7 @@ pub enum Terminal {
 impl Terminal {
     fn of(address: &str) -> Terminal {
         match hc::lookup(address) {
-            hc::Lookup::Found(t) if t["state"] == "live" => Terminal::Live { created_ms: hc::created_ms(&t), status: hc::status(&t) },
+            hc::Lookup::Found(t) if t["state"] == "live" => Terminal::Live { created_ms: hc::created_ms(&t), status: hc::status(&t), turn: hc::turn(&t) },
             hc::Lookup::Found(_) => Terminal::Ended,
             hc::Lookup::Gone => Terminal::Gone,
             hc::Lookup::Unreachable(_) => Terminal::Unknown,
@@ -1076,6 +1077,10 @@ impl Asks {
                 Terminal::Live { status, .. } if set.kind == "text" && matches!(status, SessionStatus::Working | SessionStatus::Starting) => {
                     Some(over_why(&set, false))
                 }
+                // The tower's own answer went in, and only the note of it is missing: the session has taken a turn since.
+                Terminal::Live { turn: Some(now), .. } if set.kind == "text" && set.state.decision == Decision::Auto && saved.turns.get(&set.session).is_some_and(|l| *now > l.turn) => {
+                    Some(over_why(&set, false))
+                }
                 _ => None,
             };
             match why {
@@ -1123,7 +1128,8 @@ impl Asks {
         for set in kept.iter().filter(|s| s.coming.is_some()) {
             self.comes(&set.id, None);
         }
-        for set in kept.into_iter().filter(|s| s.state.phase == Phase::Open) {
+        // (Failed: the last run stopped while it typed the answer. The user's own is on its card already.)
+        for set in kept.into_iter().filter(|s| matches!(s.state.phase, Phase::Open | Phase::Failed { .. })) {
             match set.state.decision {
                 // The brain was told, and may never answer now: the usual wait, from when it was read.
                 // A question at the end of a turn too: never left with nobody to decide it.
@@ -1135,9 +1141,10 @@ impl Asks {
                 // restart without a look; it goes to the user.
                 Decision::Auto => {
                     let (me, id) = (self.clone(), set.id.clone());
+                    let until = self.clock.now() + 5_000;
                     std::thread::spawn(move || {
-                        std::thread::sleep(std::time::Duration::from_secs(5));
-                        if me.get(&id).is_some_and(|s| s.state.phase == Phase::Open && s.state.decision == Decision::Auto) {
+                        me.clock.wait(until);
+                        if me.get(&id).is_some_and(|s| matches!(s.state.phase, Phase::Open | Phase::Failed { .. }) && s.state.decision == Decision::Auto) {
                             me.escalate(&id, "the tower restarted before it could answer it");
                         }
                     });
@@ -6383,7 +6390,7 @@ pub(super) mod tests {
         let (b, _) = stored(&path);
         let shared = b.shared.clone();
         let b = b.with_decisions(super::super::decisions::Decisions::telling(shared, || crate::tell::Level::Decisions));
-        let mut look = |_: &str| Terminal::Live { created_ms: Some(1), status: SessionStatus::parse("done") };
+        let mut look = |_: &str| Terminal::Live { created_ms: Some(1), status: SessionStatus::parse("done"), turn: None };
         b.restore_from(Saved::load(&path), &mut look, &|_| false, crate::history::now_ms());
         let id = b.list()[0].id.clone();
         assert_eq!(b.get(&id).map(|s| s.state.decision), Some(Decision::Deciding), "back as it was");
@@ -6446,7 +6453,7 @@ pub(super) mod tests {
         let dir = tmp("restart");
         let path = dir.0.join("questions.json");
         let now = crate::history::now_ms();
-        let live = |c: u64, st: &str| Terminal::Live { created_ms: Some(c), status: SessionStatus::parse(st) };
+        let live = |c: u64, st: &str| Terminal::Live { created_ms: Some(c), status: SessionStatus::parse(st), turn: None };
         let with = |mut s: QuestionSet, session: &str| {
             s.session = session.into();
             s.created_ms = Some(1);
@@ -6526,7 +6533,7 @@ pub(super) mod tests {
     fn a_restart_keeps_every_card_that_waits_for_the_user() {
         let dir = tmp("restart-waits");
         let path = dir.0.join("questions.json");
-        let idle = |_: &str| Terminal::Live { created_ms: Some(1), status: SessionStatus::Idle };
+        let idle = |_: &str| Terminal::Live { created_ms: Some(1), status: SessionStatus::Idle, turn: None };
         {
             let (a, _) = stored(&path);
             // A real wait whose asking sentence, alone, reads as "ready".
@@ -6564,7 +6571,7 @@ pub(super) mod tests {
         assert!(std::fs::read_dir(&dir.0).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().contains("bad-")), "kept aside");
         // Words this tower doesn't know, and fields it doesn't have: loaded as open, undecided.
         std::fs::write(&path, r#"{"sets": [{"id": "q1", "session": "t9", "kind": "claude-permission", "status": "pondering", "decision": "later", "future": 1}], "extra": true}"#).unwrap();
-        a.restore_from(Saved::load(&path), &mut |_| Terminal::Live { created_ms: None, status: SessionStatus::Blocked }, &|_| false, 1);
+        a.restore_from(Saved::load(&path), &mut |_| Terminal::Live { created_ms: None, status: SessionStatus::Blocked, turn: None }, &|_| false, 1);
         let s = a.get("q1").unwrap();
         assert_eq!((s.status.as_str(), s.decision.as_deref()), ("open", None));
     }
@@ -6839,7 +6846,7 @@ pub(super) mod tests {
             let r = waits(now - 3 * 3_600_000, own);
             if restarted {
                 let saved = Saved { replies: HashMap::from([("t5".to_string(), r)]), ..Default::default() };
-                a.restore_from(saved, &mut |_: &str| Terminal::Live { created_ms: Some(1), status: SessionStatus::parse("working") }, &|_| false, now);
+                a.restore_from(saved, &mut |_: &str| Terminal::Live { created_ms: Some(1), status: SessionStatus::parse("working"), turn: None }, &|_| false, now);
             } else {
                 a.inner.lock().unwrap().replies.insert("t5".into(), r);
             }
@@ -6859,7 +6866,7 @@ pub(super) mod tests {
     #[test]
     fn a_reply_that_cant_go_in_comes_back_to_whose_it_was() {
         let now = crate::history::now_ms();
-        let live = |created: u64, s: &str| Terminal::Live { created_ms: Some(created), status: SessionStatus::parse(s) };
+        let live = |created: u64, s: &str| Terminal::Live { created_ms: Some(created), status: SessionStatus::parse(s), turn: None };
         let t = |created: u64, turn: u64, since: u64| json!({ "turn": turn, "created_ms": created, "status_ms": since });
         let long = now - 31 * 60_000;
         // How it is found at the start (none: no restart), the first look at it, and what is said.
@@ -8289,7 +8296,7 @@ pub(super) mod tests {
         }
         let (mut b, _) = stored(&path);
         (b.clock, b.waits.tower_ms) = (Clock::still(), TOWER_MS);
-        let mut look = |_: &str| Terminal::Live { created_ms: Some(1), status: SessionStatus::parse("done") };
+        let mut look = |_: &str| Terminal::Live { created_ms: Some(1), status: SessionStatus::parse("done"), turn: None };
         let at_ms = Saved::load(&path).sets[0].set.at_ms;
         b.restore_from(Saved::load(&path), &mut look, &|_| false, at_ms + 4 * 60_000);
         let now = || b.list()[0].clone();
@@ -8453,7 +8460,7 @@ pub(super) mod tests {
             }
             for told in [usize::from(!came), 0] {
                 let (a, d, user, says) = run();
-                let mut look = |_: &str| Terminal::Live { created_ms: Some(1), status: SessionStatus::parse("done") };
+                let mut look = |_: &str| Terminal::Live { created_ms: Some(1), status: SessionStatus::parse("done"), turn: None };
                 a.restore_from(Saved::load(&path), &mut look, &|_| false, crate::history::now_ms());
                 assert_eq!((seen_cards(&d, &a), user.lock().unwrap().len()), (vec![shown.clone()], told));
                 d.told_all();
@@ -8464,6 +8471,37 @@ pub(super) mod tests {
                 a_moment();
                 assert_eq!((seen_cards(&d, &a), user.lock().unwrap().len()), (vec![shown.clone()], told));
             }
+        }
+    }
+
+    /// The tower restarts while it is to answer a question, or in the second it
+    /// types the answer: the session still asks, so it goes to the user. Not
+    /// when the answer went in and only the note of it is missing: the session
+    /// has taken a turn since. (A card that is the user's already stays.)
+    #[test]
+    fn a_question_the_tower_was_answering_at_a_restart_goes_to_the_user() {
+        let cases = [("open", "auto", 4, true), ("answering", "auto", 4, true), ("answering", "auto", 5, false), ("open", "auto", 5, false), ("open", "escalate", 5, true)];
+        for (status, decision, turn, asks) in cases {
+            let theirs = decision == "escalate";
+            let dir = tmp("typing");
+            let path = dir.0.join("questions.json");
+            let set = QuestionSet { created_ms: Some(1), status: status.into(), decision: Some(decision.into()), ..text_q("tw-c12", "yard") };
+            let turns = HashMap::from([("tw-c12".to_string(), Looked { created_ms: Some(1), turn: 4, at_ms: crate::history::now_ms() })]);
+            Saved { sets: vec![SavedSet::of(&set)], turns, ready_checked: true, ..Default::default() }.write(&path).unwrap();
+            let (a, _, user, _) = recording(None);
+            let mut a = a.stored_at(path.clone());
+            a.clock = Clock::still();
+            let mut look = |_: &str| Terminal::Live { created_ms: Some(1), status: SessionStatus::parse("done"), turn: Some(turn) };
+            a.restore_from(Saved::load(&path), &mut look, &|_| false, crate::history::now_ms());
+            assert_eq!((open_decisions(&a), a.list().len()), (usize::from(theirs), usize::from(asks)), "{status}, {decision}, turn {turn}: a moment for the session to go on");
+            a.clock.forward(5_000);
+            if asks {
+                until("it is the user's", || open_decisions(&a) == 1);
+                until("it is said", || theirs || user.lock().unwrap().len() == 1);
+            }
+            a_moment();
+            // (One that was the user's was told before the restart.)
+            assert_eq!((open_decisions(&a), user.lock().unwrap().len()), (usize::from(asks), usize::from(asks && !theirs)), "{status}, {decision}, turn {turn}");
         }
     }
 
