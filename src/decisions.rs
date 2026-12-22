@@ -347,8 +347,10 @@ pub const ANSWERED_LATELY_MS: u64 = 30 * 60_000;
 /// key by the same session (or a merge card for the same PRs), is the same
 /// card again (its id), not a new one.
 pub const AGAIN_MS: u64 = 10 * 60_000;
-/// One the user answered this recently, asked again by the same session
-/// (a dialog that came straight back), is the same card again, told again.
+/// One the user answered this recently, asked again by the same session, is
+/// the same card again, told again. Not what a session stands at (a
+/// question, a prompt): that is a new card, or the phone, which goes by the
+/// id, would say nothing.
 pub const AGAIN_ANSWERED_MS: u64 = 2 * 60_000;
 /// What a session's turn ended on that nobody answered (the session only
 /// went on: a note of the tower's, a job that ended), asked again by it this
@@ -446,6 +448,9 @@ pub struct Decision {
     /// `unanswered_again` goes by it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub asked_by: Vec<String>,
+    /// What a turn ended on, not a dialog its session stands still at (`Asked::turn_end`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub turn_end: bool,
     /// What is asked, in one line.
     pub title: String,
     /// What it is about, to read before deciding (cut to about `DETAIL`
@@ -1151,17 +1156,31 @@ pub fn options_from(v: &Value) -> Result<Vec<Opt>> {
     Ok(out)
 }
 
+/// The words of a line that say something, numbers aside.
+fn telling_words(t: &str) -> std::collections::BTreeSet<String> {
+    t.split(|c: char| !c.is_alphanumeric() && c != '\'')
+        .map(|w| w.to_lowercase())
+        .filter(|w| w.len() > 2 && !w.chars().all(|c| c.is_ascii_digit()))
+        .filter(|w| !["the", "and", "for", "you", "your", "with", "this", "that", "into", "from", "now", "its", "are", "was"].contains(&w.as_str()))
+        .collect()
+}
+
+/// `new` asks what `old` asked, so surely that nothing need be said of it:
+/// like words, the one's all in the other (a word in another's place is
+/// another thing: the spring sale, the summer sale), no number `old` didn't
+/// have, and no word more that makes it the user's (`questions::reason_of`:
+/// "deploy the page", then "to production"). In doubt it isn't.
+fn same_again(old: &str, new: &str) -> bool {
+    let numbers = |t: &str| -> Vec<String> { t.split(|c: char| !c.is_ascii_digit()).filter(|n| !n.is_empty()).map(String::from).collect() };
+    let (x, y, had) = (telling_words(old), telling_words(new), numbers(old));
+    let more: Vec<&str> = y.difference(&x).map(String::as_str).collect();
+    like_words(old, new) && (x.is_subset(&y) || y.is_subset(&x)) && numbers(new).iter().all(|n| had.contains(n)) && more.iter().all(|w| crate::questions::reason_of(w, None).is_none())
+}
+
 /// Two lines that ask the same thing in other words: most of their words
 /// alike (numbers aside), and no PR number one names that the other doesn't.
 pub fn like_words(a: &str, b: &str) -> bool {
-    let words = |t: &str| -> std::collections::BTreeSet<String> {
-        t.split(|c: char| !c.is_alphanumeric() && c != '\'')
-            .map(|w| w.to_lowercase())
-            .filter(|w| w.len() > 2 && !w.chars().all(|c| c.is_ascii_digit()))
-            .filter(|w| !["the", "and", "for", "you", "your", "with", "this", "that", "into", "from", "now", "its", "are", "was"].contains(&w.as_str()))
-            .collect()
-    };
-    let (x, y) = (words(a), words(b));
+    let (x, y) = (telling_words(a), telling_words(b));
     if x.is_empty() || y.is_empty() {
         return false;
     }
@@ -1544,8 +1563,8 @@ impl Book {
 
     fn add(&mut self, mut d: Decision, now: u64) -> String {
         // Closed minutes ago and asked again under its key (a merge card that
-        // stopped, a dialog that came back after its answer): the same card,
-        // which says so, not a new one beside the old.
+        // stopped, or came back after its answer): the same card, which says
+        // so, not a new one beside the old.
         if !d.key.is_empty()
             && let Some(i) = self.closed.iter().rposition(|c| {
                 let ago = c.closed_ms.map(|t| now.saturating_sub(t)).unwrap_or(u64::MAX);
@@ -1556,7 +1575,8 @@ impl Book {
                     && !self.open.iter().any(|o| o.id == c.id)
                     && match c.state {
                         State::Stopped => ago < AGAIN_MS && (c.kind == Kind::Merge || same_who),
-                        State::Answered => ago < AGAIN_ANSWERED_MS && same_who,
+                        // (Not what a session stands at: it is said again, so under an id the phone has not seen.)
+                        State::Answered => ago < AGAIN_ANSWERED_MS && same_who && !c.kind.asks() && c.kind != Kind::Blocked,
                         _ => false,
                     }
             })
@@ -1608,8 +1628,25 @@ impl Book {
                 && c.space == a.space
                 && c.closed_ms.is_some_and(|t| now.saturating_sub(t) < AGAIN_UNANSWERED_MS)
                 && c.is_of(&a.who.address)
-                && (c.key == a.key || like_words(&c.title, &a.title))
+                && (c.key == a.key || same_again(&c.title, &a.title))
                 && !self.open.iter().any(|o| o.id == c.id)
+        })
+    }
+
+    /// The open card that `a`, a turn's end, asks again in other words: what
+    /// that session's last turn ended on, no longer asked (`asked`: all that
+    /// is), with nobody else on it and no answer going in.
+    fn still_up(&self, a: &Asked, asked: &[Asked]) -> Option<usize> {
+        self.open.iter().position(|d| {
+            a.turn_end
+                && d.turn_end
+                && d.kind == a.kind
+                && d.state != State::Answering
+                && d.space == a.space
+                && d.sessions.len() == 1
+                && d.sessions[0].address == a.who.address
+                && same_again(&d.title, &a.title)
+                && !asked.iter().any(|x| x.key == d.key)
         })
     }
 
@@ -1771,16 +1808,15 @@ impl Book {
     /// closes. `ended`: how a question set that is over ended, by its id.
     pub fn sync_questions(&mut self, asked: &[Asked], ended: &dyn Fn(&str) -> State, now: u64) -> Changes {
         let mut ch = Changes::default();
-        // The same dialog read again under other words: its decision follows it.
+        // The same dialog read again under other words, or a turn that ended on the same thing
+        // in other words: its decision follows it.
         for a in asked {
-            let Some(old) = a.replaces.as_deref() else { continue };
             if self.open.iter().any(|d| d.key == a.key) {
                 continue;
             }
-            if let Some(d) =
-                self.open.iter_mut().find(|d| d.kind.asks() && d.sessions.len() == 1 && d.sessions[0].question_id.as_deref() == Some(old))
-            {
-                d.key = a.key.clone();
+            let read_again = a.replaces.as_deref().and_then(|old| self.open.iter().position(|d| d.kind.asks() && d.sessions.len() == 1 && d.sessions[0].question_id.as_deref() == Some(old)));
+            if let Some(i) = read_again.or_else(|| self.still_up(a, asked)) {
+                self.open[i].key = a.key.clone();
             }
         }
         for a in asked {
@@ -1799,6 +1835,7 @@ impl Book {
                         kind: a.kind,
                         space: a.space.clone(),
                         sessions: vec![a.who.clone()],
+                        turn_end: a.turn_end,
                         first_ms: a.at_ms,
                         // The same dialog under another key, beside others who asked its old words: told with them.
                         told: a.replaces.is_some(),
@@ -1862,7 +1899,7 @@ impl Book {
             d.left = left;
             // Its card is its first session's set.
             if let Some(lead) = d.sessions.first().and_then(|w| mine.iter().find(|a| a.who.address == w.address)) {
-                d.kind = lead.kind;
+                (d.kind, d.turn_end) = (lead.kind, lead.turn_end);
                 d.title = lead.title.clone();
                 d.detail = lead.detail.clone();
                 d.full = lead.full.clone();
@@ -2411,6 +2448,11 @@ impl Book {
         for d in self.open.iter_mut().filter(|d| d.kind.asks()) {
             if !d.sessions.iter().any(|w| w.question_id.as_deref() == Some(set)) {
                 continue;
+            }
+            for w in d.sessions.iter().filter(|w| w.question_id.as_deref() == Some(set)) {
+                if !d.asked_by.contains(&w.address) {
+                    d.asked_by.push(w.address.clone());
+                }
             }
             d.sessions.retain(|w| w.question_id.as_deref() != Some(set));
             d.left = Some(d.left.map_or(State::Answered, |l| l.over(State::Answered)));
@@ -3413,6 +3455,94 @@ mod tests {
             assert_ne!(again[0], id, "{how}: an id the phone has not seen");
             assert!(!b.find(&again[0]).unwrap().told, "{how}");
         }
+    }
+
+    /// The card is still up when its session's turn ends on the same thing in
+    /// other words: it carries on, told already. Never another thing's card,
+    /// nor one others wait on too, nor one whose answer is going in.
+    #[test]
+    fn a_turn_that_ends_on_the_same_thing_in_other_words_keeps_the_card_that_is_up() {
+        let ask = |session: &str, id: &str, text: &str| {
+            let mut set = waits(session, "shop api", "Shop", text);
+            set.id = id.into();
+            set
+        };
+        let sync = |b: &mut Book, sets: &[QuestionSet], now: u64| b.sync_questions(&asked_all(sets), &|_| State::Stopped, now);
+        let first = |others: &[QuestionSet]| {
+            let mut b = Book::default();
+            let mut sets = vec![ask("t1", "q1", "Please confirm the price list for the spring sale.")];
+            sets.extend_from_slice(others);
+            let id = sync(&mut b, &sets, MIN).fresh[0].clone();
+            b.claim_told(&id);
+            (b, id)
+        };
+        let (mut b, id) = first(&[]);
+        let ch = sync(&mut b, &[ask("t1", "q2", "Still open: please confirm the price list for the spring sale.")], 2 * MIN);
+        assert!(ch.fresh.is_empty() && ch.closed.is_empty(), "{ch:?}");
+        let d = b.find(&id).unwrap();
+        assert_eq!((b.open.len(), d.told, d.title.as_str(), d.question_id.as_deref()), (1, true, "Still open: please confirm the price list for the spring sale.", Some("q2")));
+        // Another thing: a card of its own.
+        let ch = sync(&mut b, &[ask("t1", "q3", "Please sign in to the label printer.")], 3 * MIN);
+        assert_eq!((ch.fresh.len(), ch.closed.len()), (1, 1));
+        assert!(ch.fresh[0] != id && !b.find(&ch.fresh[0]).unwrap().told);
+        // Another session's words like them: its own too.
+        let (mut b, id) = first(&[]);
+        let ch = sync(&mut b, &[ask("t1", "q1", "Please confirm the price list for the spring sale."), ask("t2", "q4", "Still open: please confirm the price list for the spring sale.")], 2 * MIN);
+        assert!(ch.fresh.len() == 1 && ch.fresh[0] != id);
+        // Two sessions wait on it: the one that says it otherwise leaves it to the other.
+        let theirs = ask("t2", "q5", "Please confirm the price list for the spring sale.");
+        let (mut b, id) = first(std::slice::from_ref(&theirs));
+        let ch = sync(&mut b, &[theirs, ask("t1", "q6", "Still open: please confirm the price list for the spring sale.")], 2 * MIN);
+        assert!(ch.fresh.len() == 1 && ch.fresh[0] != id && b.find(&id).unwrap().sessions.len() == 1);
+        // What was up is a dialog (it only goes with an answer, or dismissed): a new question.
+        let (mut b, id) = first(&[]);
+        b.open[0].turn_end = false;
+        let ch = sync(&mut b, &[ask("t1", "q8", "Still open: please confirm the price list for the spring sale.")], 2 * MIN);
+        assert!(ch.fresh.len() == 1 && ch.fresh[0] != id);
+        // The user's answer is going in: what comes after it is a new question.
+        let (mut b, id) = first(&[]);
+        b.open[0].state = State::Answering;
+        let ch = sync(&mut b, &[ask("t1", "q7", "Still open: please confirm the price list for the spring sale.")], 2 * MIN);
+        assert!(ch.fresh.len() == 1 && ch.fresh[0] != id);
+    }
+
+    /// Only what is surely asked again stays unsaid.
+    #[test]
+    fn like_words_about_another_thing_are_not_the_same_again() {
+        let list = "Please confirm the price list for the spring sale.";
+        for new in ["Still open: please confirm the price list for the spring sale.", "Confirm the price list for the spring sale", "Please confirm the price list for the spring sale, I'm waiting."] {
+            assert!(same_again(list, new), "{new}");
+        }
+        assert!(!same_again(list, "Please confirm the price list for the summer sale."), "another sale");
+        for (old, new) in [
+            ("Shall I print the labels of step 3 again?", "Shall I print the labels of step 4 again?"),
+            ("Shall I put the new menu page on staging?", "Shall I put the new menu page on production?"),
+            ("Shall I put the new menu page up?", "Shall I put the new menu page up on production?"),
+            ("Shall I tidy the old menu pages in the archive?", "Shall I tidy and delete the old menu pages in the archive?"),
+        ] {
+            assert!(like_words(old, new) && !same_again(old, new), "{new}");
+        }
+    }
+
+    /// A prompt that was over and is there again is said on the Mac: under an
+    /// id the phone has not seen, or the phone stays silent.
+    #[test]
+    fn a_prompt_that_was_over_comes_back_as_a_card_the_phone_notifies() {
+        // One the tower can't read, then another in the same session.
+        let mut b = Book::default();
+        let one = b.blocked(Some("Shop".into()), Who::new("t1", "web"), "Asks to use the label printer", MIN);
+        b.claim_told(&one.id);
+        assert_eq!(b.sync_blocked("t1", false, MIN + 10_000).closed.len(), 1);
+        let two = b.blocked(Some("Shop".into()), Who::new("t1", "web"), "Asks to use the stamp machine", MIN + 20_000);
+        assert!(two.fresh && two.id != one.id && !b.find(&two.id).unwrap().told);
+        // One settled while it was still on the screen (its pull request was merged).
+        let mut set = waits("t2", "shop api", "Shop", "Shall I merge the price list?");
+        set.id = "q1".into();
+        let id = b.sync_questions(&asked_all(std::slice::from_ref(&set)), &|_| State::Answered, 2 * MIN).fresh[0].clone();
+        b.claim_told(&id);
+        assert!(b.answered(&id, "merged", 2 * MIN + 1).is_some());
+        let again = b.sync_questions(&asked_all(std::slice::from_ref(&set)), &|_| State::Answered, 2 * MIN + 5_000).fresh;
+        assert!(again.len() == 1 && again[0] != id && !b.find(&again[0]).unwrap().told);
     }
 
     /// 13 Nov: the brain raised "build the search layer?" for t12v, then

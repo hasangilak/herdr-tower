@@ -3413,6 +3413,42 @@ mod tests {
         (a, d, user, lines)
     }
 
+    /// A turn that ends on the same thing again is told once, through all of
+    /// the tower: the radar closes the card before the hook says the prompt
+    /// wasn't the user's; or the card is still up, and the words are others.
+    #[test]
+    fn a_turn_end_repeated_is_told_once_through_the_daemon() {
+        let ask = "Please confirm the price list for the spring sale.";
+        let (a, d, user, _) = recording(None);
+        let one = a.waiting("tw-again", "shop", None, ask, ask, "", false).unwrap();
+        let card = d.for_question(&one.id);
+        a.seen("tw-again", &Value::Null, &SessionStatus::parse("working"));
+        for _ in 0..100 {
+            if a.list().is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        a.typed_by_tower("tw-again", None);
+        std::thread::sleep(std::time::Duration::from_millis(1_800));
+        assert!(d.get(&card[0]).unwrap().unanswered(), "nobody answered it");
+        a.seen("tw-again", &Value::Null, &SessionStatus::parse("idle"));
+        let two = a.waiting("tw-again", "shop", None, ask, ask, "", false).unwrap();
+        assert_eq!(d.for_question(&two.id), card, "the same card: the phone stays silent");
+        assert_eq!(user.lock().unwrap().len(), 1, "told once");
+        // Still up, and said in other words.
+        let words = "Still open: please confirm the price list for the spring sale.";
+        let three = a.waiting("tw-again", "shop", None, words, words, "", false).unwrap();
+        assert!(three.id != two.id);
+        assert_eq!(d.for_question(&three.id), card);
+        assert_eq!(user.lock().unwrap().len(), 1, "told once still");
+        // Another thing is told.
+        let other = "Please sign in to the label printer.";
+        let four = a.waiting("tw-again", "shop", None, other, other, "", false).unwrap();
+        assert_ne!(d.for_question(&four.id), card);
+        assert_eq!(user.lock().unwrap().len(), 2);
+    }
+
     /// The record's lines, once its thread has written `n`.
     fn lines(l: &Arc<Mutex<Vec<crate::history::Entry>>>, n: usize) -> Vec<crate::history::Entry> {
         for _ in 0..300 {
