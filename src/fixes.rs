@@ -24,11 +24,17 @@
 //!   conflicts), or it pushed nothing within `FIX_MS` of reading it; or
 //!   nobody could be asked. Then it is on its merge card, with why.
 //!
+//! A check that failed is repaired much the same way (`crate::failed`): by
+//! itself only with `[prs] repair_failed_checks` on and only by the PR's own
+//! session; at the user's press always, by another that is free or a new one
+//! when its own is gone.
+//!
 //! A PR the user's "Merge all N" is merging is the chain's (`crate::merges`,
 //! which asks its session itself): left alone here.
 
 use serde::{Deserialize, Serialize};
 
+use crate::failed::CHECKS;
 use crate::prs::Pr;
 
 /// A try with nothing pushed counts as failed after this long.
@@ -40,7 +46,7 @@ pub const TRIES: u32 = 2;
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Fix {
-    /// `conflicts` or `behind`.
+    /// `conflicts`, `behind` or `checks` (`crate::failed`).
     pub what: String,
     /// The session asked (its address) and its name.
     pub to: String,
@@ -91,7 +97,9 @@ impl Fix {
     }
 }
 
-/// What keeps it from merging that its session fixes: `conflicts` or `behind`.
+/// What keeps it from merging that its session fixes: `conflicts` or
+/// `behind`, else `checks` that failed, while the tower asks about those by
+/// itself or a session was asked already.
 pub fn trouble(pr: &Pr) -> Option<&'static str> {
     // GitHub still working it out (after a push, or a change of its base) is no conflict yet.
     if !pr.open() || pr.draft || unknown(pr) {
@@ -101,9 +109,21 @@ pub fn trouble(pr: &Pr) -> Option<&'static str> {
         Some("conflicts")
     } else if pr.merge_state == "behind" {
         Some("behind")
+    } else if crate::failed::by_itself(pr) || crate::failed::real(pr) && repair(pr).is_some() {
+        Some(CHECKS)
     } else {
         None
     }
+}
+
+/// What the user's press has fixed: `trouble`, and a failed check whatever the switch says.
+pub fn for_press(pr: &Pr) -> Option<&'static str> {
+    trouble(pr).or_else(|| (!pr.draft && crate::failed::real(pr)).then_some(CHECKS))
+}
+
+/// Its session's repair of failed checks, asked for or back with the user.
+fn repair(pr: &Pr) -> Option<&Fix> {
+    pr.fix.as_ref().filter(|f| f.what == CHECKS)
 }
 
 /// GitHub is still working out whether it merges cleanly (right after a push, or a change of its base).
@@ -122,6 +142,10 @@ fn fixing(pr: &Pr) -> bool {
 pub fn with_user(pr: &Pr) -> bool {
     if pr.fix.as_ref().is_some_and(|f| f.back.is_some()) {
         return true;
+    }
+    // A repair of its checks is over once they passed, not while they run again.
+    if repair(pr).is_some() || crate::failed::reading(pr) {
+        return false;
     }
     trouble(pr).is_none() && !(fixing(pr) && pr.open() && !pr.draft && unknown(pr))
 }
@@ -146,6 +170,10 @@ pub fn step(pr: &Pr, now: u64, unread: bool) -> Act {
     let trouble = trouble(pr);
     let Some(f) = &pr.fix else {
         return match trouble {
+            Some(CHECKS) => match crate::failed::may_ask(pr) {
+                Ok(tries) => Act::Ask { what: CHECKS, tries },
+                Err(why) => Act::Back(why),
+            },
             Some(what) => Act::Ask { what, tries: 1 },
             None => Act::Nothing,
         };
@@ -154,7 +182,10 @@ pub fn step(pr: &Pr, now: u64, unread: bool) -> Act {
     if f.held(now) {
         return Act::Nothing;
     }
-    let Some(what) = trouble else {
+    if f.what == CHECKS {
+        return crate::failed::step(pr, f, trouble, now, unread);
+    }
+    let Some(what) = trouble.filter(|t| *t != CHECKS) else {
         // Pushed, and GitHub hasn't worked it out again yet: wait for it.
         if pr.open() && !pr.draft && unknown(pr) && f.back.is_none() {
             return Act::Nothing;
@@ -292,8 +323,18 @@ fn beside(prs: &[On], base: bool) -> String {
     )
 }
 
+/// Where a session asked to repair a PR works on it. `own`: it is the PR's
+/// own; another one always works beside its own branch. `base`: it is to bring in the base.
+pub(crate) fn place(on: On, own: bool, base: bool) -> String {
+    if own {
+        return on_its_branch(&[on], base);
+    }
+    format!("Whatever branch you are on, {}{}\n\n{}", beside(&[on], base), on.find(base), crate::merges::capital(&always(on.branch())))
+}
+
 /// What a session is told (`tries`: this is the second time). `own`: it is
 /// the PR's own session.
+/// (Failed checks have their own: `failed::ask_text`.)
 pub fn ask_text(pr: &Pr, what: &str, tries: u32, key: &str, own: bool) -> String {
     let on = On::from(pr);
     let (head, base) = (on.branch(), on.target());
@@ -307,15 +348,8 @@ pub fn ask_text(pr: &Pr, what: &str, tries: u32, key: &str, own: bool) -> String
         (_, false) => " The last update didn't fix it: GitHub still says so.",
     };
     let resolve = if what == "conflicts" { format!(", resolve the conflicts keeping what both sides meant ({} and what landed on the base)", if own { "yours" } else { "the PR's" }) } else { String::new() };
-    let (whose, over, place) = if own {
-        ("Your PR", "", on_its_branch(&[on], true))
-    } else {
-        (
-            "PR",
-            " It isn't your PR: its own session is gone, and you take it over.",
-            format!("Whatever branch you are on, {}{}\n\n{}", beside(&[on], true), on.find(true), crate::merges::capital(&always(head))),
-        )
-    };
+    let (whose, over) = if own { ("Your PR", "") } else { ("PR", " It isn't your PR: its own session is gone, and you take it over.") };
+    let place = place(on, own, true);
     format!(
         "{whose} #{n} ({repo}, branch {head}) {why}, so it can't be merged.{again}{over} \
          On the PR's branch, bring {head} up to date: fetch and merge the latest {base} into it{resolve}, \
@@ -330,7 +364,10 @@ pub fn ask_text(pr: &Pr, what: &str, tries: u32, key: &str, own: bool) -> String
 /// Its chip's line while a session fixes it, or once that came back: None otherwise.
 pub fn line(pr: &Pr) -> Option<String> {
     let f = pr.fix.as_ref()?;
-    trouble(pr)?;
+    if f.what == CHECKS {
+        return crate::failed::line(pr, f);
+    }
+    trouble(pr).filter(|t| *t != CHECKS)?;
     let who = if f.to_name.is_empty() { f.to.as_str() } else { f.to_name.as_str() };
     if f.asking.is_some() && f.back.is_none() {
         return Some(match f.what.as_str() {

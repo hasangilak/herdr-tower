@@ -40,7 +40,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -64,6 +64,10 @@ pub struct Checks {
     /// not counted, whatever their last run says (by name).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub off: Vec<String>,
+    /// Which run of each in `failing` that is (when it began, and GitHub's
+    /// job): run again on the same commit it is another. The tower's own (`Pr::view`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub which: Vec<String>,
 }
 
 /// The `gh` the tower asks about a repo's workflows (the real tower's: set by `Prs::at`).
@@ -235,6 +239,9 @@ pub struct Pr {
     /// It conflicts with its base (or fell behind it) and its session was asked to fix that (`crate::fixes`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fix: Option<crate::fixes::Fix>,
+    /// What its failed checks came to, and which commits its session was asked to repair (`crate::failed`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failed: Option<crate::failed::Failed>,
     /// Its YouTrack ticket (`crate::youtrack`): made once, never twice.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ticket: Option<crate::youtrack::Ticket>,
@@ -293,6 +300,11 @@ impl Pr {
         let mut v = serde_json::to_value(self).unwrap_or_default();
         v["key"] = json!(self.key());
         v["merge"] = gate(self).view();
+        for (of, own) in [("checks", "which"), ("failed", "of")] {
+            if let Some(o) = v.get_mut(of).and_then(Value::as_object_mut) {
+                o.remove(own);
+            }
+        }
         v
     }
 
@@ -305,7 +317,7 @@ impl Pr {
     pub fn checks_line(&self) -> String {
         let c = &self.checks;
         let line: String = match c.state.as_str() {
-            "failing" => format!("{} check{} failing: {}", c.failing.len(), if c.failing.len() == 1 { "" } else { "s" }, c.failing.join(", ")),
+            "failing" => crate::failed::words(self).unwrap_or_else(|| format!("{} check{} failing: {}", c.failing.len(), if c.failing.len() == 1 { "" } else { "s" }, c.failing.join(", "))),
             "pending" => format!("checks running ({} of {} done)", c.total - c.pending.len(), c.total),
             "passing" => "checks passing".into(),
             _ => "no checks".into(),
@@ -956,8 +968,8 @@ pub fn rollup(v: &Value) -> Checks {
 /// `rollup`, leaving out the runs of the workflows in `off` (switched off in
 /// the repo: `disabled_workflows`), which `Checks::off` names.
 pub fn rollup_without(v: &Value, off: &[String]) -> Checks {
-    // name → (when, outcome): outcome 0 passed, 1 pending, 2 failed.
-    let mut latest: BTreeMap<String, (String, u8)> = BTreeMap::new();
+    // name → (when, outcome, which run): outcome 0 passed, 1 pending, 2 failed.
+    let mut latest: BTreeMap<String, (String, u8, String)> = BTreeMap::new();
     let mut skipped: Vec<String> = vec![];
     for c in v.as_array().into_iter().flatten() {
         if let Some(w) = c["workflowName"].as_str().filter(|w| off.iter().any(|o| o.eq_ignore_ascii_case(w))) {
@@ -991,19 +1003,26 @@ pub fn rollup_without(v: &Value, off: &[String]) -> Checks {
         if name.is_empty() {
             continue;
         }
-        match latest.get(&name) {
-            Some((w, _)) if *w > when => {}
+        let url = c["detailsUrl"].as_str().or(c["targetUrl"].as_str()).unwrap_or("");
+        let which = format!("{when} {}", url.rsplit('/').next().unwrap_or(""));
+        match latest.get_mut(&name) {
+            Some((w, ..)) if *w > when => {}
+            // (Two that began at the same moment: the same name for them however GitHub sorts them.)
+            Some(l) if l.0 == when => (l.1, l.2) = (outcome, which.max(l.2.clone())),
             _ => {
-                latest.insert(name, (when, outcome));
+                latest.insert(name, (when, outcome, which));
             }
         }
     }
     let mut c = Checks { total: latest.len(), off: skipped, ..Default::default() };
-    for (name, (_, o)) in latest {
+    for (name, (_, o, which)) in latest {
         match o {
             0 => c.passed += 1,
             1 => c.pending.push(name),
-            _ => c.failing.push(name),
+            _ => {
+                c.failing.push(name);
+                c.which.push(which);
+            }
         }
     }
     c.state = if !c.failing.is_empty() {
@@ -1108,7 +1127,7 @@ pub fn gate(pr: &Pr) -> Gate {
         ..Default::default()
     };
     if pr.checks.state == "failing" {
-        g.needs_override = Some(format!("{}. Merge anyway only if you know the failure is unrelated.", capital(&pr.checks_line())));
+        g.needs_override = Some(format!("{}. {}", capital(&pr.checks_line()), crate::failed::anyway(pr)));
     }
     if is_prod(&pr.base) {
         g.warnings.push(format!("It merges into {}: that ships to production.", pr.base));
@@ -1541,6 +1560,8 @@ pub struct Prs {
     mid_turn: Arc<Mutex<MidTurn>>,
     /// Chat entries are written to the history (the daemon's; tests keep none).
     chat: bool,
+    /// `[prs] repair_failed_checks`, as `fixes::tick` last read it.
+    repairs: Arc<AtomicBool>,
 }
 
 pub fn path_in(ui_dir: &Path) -> PathBuf {
@@ -1604,15 +1625,25 @@ impl Prs {
             tokens: Arc::default(),
             mid_turn: Arc::default(),
             chat: false,
+            repairs: Arc::default(),
         }
     }
 
     /// The daemon's: `prs.json` in the UI folder, the real `gh`, chat entries on.
     pub fn open_daemon() -> Prs {
-        let mut p = Prs::at(path_in(&crate::config::ui_dir()), gh_bin());
+        let mut p = Prs::at(path_in(&crate::config::ui_dir()), gh_bin()).opened(crate::config::repairs_checks_now());
         p.chat = true;
         let _ = DAEMON.set(p.clone());
         p
+    }
+
+    /// As the tower opens it, `on`: whether it repairs failed checks by itself. Before any card
+    /// is made of it: else one it repairs came up at every start.
+    pub(crate) fn opened(self, on: bool) -> Prs {
+        self.set_repairs(on);
+        let now = crate::history::now_ms();
+        self.lock().values_mut().for_each(|p| p.failed = crate::failed::seen(p.failed.as_ref(), p, on, now));
+        self
     }
 
     pub fn on_change(&self, f: OnChange) {
@@ -1811,14 +1842,24 @@ impl Prs {
     /// Its fix, from `was` to `fix` in one step: false, and nothing changed,
     /// when it isn't `was` any more (somebody else changed it meanwhile).
     pub fn swap_fix(&self, k: &str, was: &Option<crate::fixes::Fix>, fix: Option<crate::fixes::Fix>) -> bool {
+        self.swap(k, |p| p.fix == *was, |p| p.fix = fix)
+    }
+
+    /// `to` done to it in one step while it `is` still what was read: false, and nothing changed, when it isn't.
+    pub fn swap(&self, k: &str, is: impl Fn(&Pr) -> bool, to: impl FnOnce(&mut Pr)) -> bool {
         self.change(k, |pr| {
-            if pr.fix != *was {
+            if !is(pr) {
                 return Change::None;
             }
-            pr.fix = fix;
+            to(pr);
             Change::Told("update")
         })
         .is_some()
+    }
+
+    /// Whether the tower repairs failed checks by itself, as config.toml says now.
+    pub fn set_repairs(&self, on: bool) {
+        self.repairs.store(on, Ordering::SeqCst);
     }
 
     /// It had no description, and its session was asked to write one.
@@ -1948,7 +1989,12 @@ impl Prs {
         if !pr.waiting && pr.agreed_at_head() {
             eprintln!("[prs] {}: its reviewer agreed at its head: it waits for the user's merge", pr.key());
         }
-        let pr = waits_once_agreed(pr);
+        let mut pr = waits_once_agreed(pr);
+        // With the tower repairing failed checks by itself, noted in the same step as the failure:
+        // else its merge card came up, to be gone ten seconds later (`fixes::tick`).
+        if self.repairs.load(Ordering::SeqCst) {
+            pr.failed = crate::failed::seen(pr.failed.as_ref(), &pr, true, crate::history::now_ms());
+        }
         all.insert(pr.key(), pr.clone());
         self.save(all);
         pr
@@ -2462,6 +2508,7 @@ fn keep_own(pr: &mut Pr, old: &Pr) {
     pr.asked_body = old.asked_body;
     (pr.asked_validation, pr.validation_wait_ms) = (old.asked_validation, old.validation_wait_ms);
     pr.fix = old.fix.clone();
+    pr.failed = old.failed.clone();
     pr.ticket = old.ticket.clone();
     pr.look = old.look;
 }
@@ -2864,6 +2911,23 @@ esac
         prs.poll("o/app#12");
         assert!(prs.follow_plan("o/app#12", "p7#3", planned(&["c1"])).is_none());
         assert_eq!(prs.get("o/app#12").unwrap().validation.unwrap().checks.len(), 4);
+    }
+
+    /// A writer of something else, with a copy from before, takes neither the repair of its checks nor the count back.
+    #[test]
+    fn r24_an_older_copy_leaves_what_is_known_of_its_failed_checks() {
+        let dir = std::env::temp_dir().join(format!("tower-prs-r24-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let prs = Prs::at(dir.join("prs.json"), PathBuf::from("/nonexistent/gh"));
+        let old = crate::failed::tests::pr("a1", "failing");
+        let k = old.key();
+        prs.put(old.clone(), "found");
+        let known = crate::failed::Failed { sha: "a1".into(), asked: vec!["a1".into()], ..Default::default() };
+        assert!(prs.swap(&k, |p| p.failed.is_none(), |p| p.failed = Some(known.clone())));
+        prs.put(Pr { title: "older".into(), ..old.clone() }, "update");
+        assert_eq!(prs.get(&k).unwrap().failed.as_ref(), Some(&known));
+        assert!(!prs.swap(&k, |p| p.failed.is_none(), |p| p.failed = None), "it isn't what was read any more");
     }
 
     #[test]

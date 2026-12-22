@@ -26,19 +26,30 @@ pub const DEFAULT_QUESTION: &str = "How is it going? In two or three short sente
 /// How long the answer may take to show.
 const ANSWER_WITHIN: Duration = Duration::from_secs(90);
 
-/// The overlay's last line, while it shows ("↑/↓ to scroll · c to copy · f to fork · Esc to close").
+/// The overlay's last line, while it shows ("c to copy · f to fork · esc to
+/// close"; up to Claude Code 2.1.325 "Esc to close").
 fn footer(line: &str) -> bool {
-    let l = line.trim();
-    l.contains("Esc to close") || l.contains("Esc to dismiss")
+    let l = line.to_lowercase();
+    l.contains("esc to close") || l.contains("esc to dismiss")
 }
 
 /// The overlay's answer to `/btw <question>` on `screen`, and whether the
 /// overlay shows: None when no overlay for it shows. The answer is its lines
 /// between the question and the footer, wrapped lines joined.
+///
+/// The overlay takes the place of the input box: its footer is the last line
+/// on the screen, and the questions stand right under its upper edge (`▔`),
+/// the one it answers last. The same words anywhere else (a conversation
+/// about it) are no overlay: an Esc for them would stop the session's turn.
 pub fn btw_answer(screen: &str) -> Option<String> {
     let lines: Vec<&str> = screen.lines().collect();
-    let end = lines.iter().rposition(|l| footer(l))?;
-    let start = lines[..end].iter().rposition(|l| l.trim_start().starts_with("/btw"))?;
+    let end = lines.iter().rposition(|l| !l.trim().is_empty()).filter(|i| footer(lines[*i]))?;
+    let edge = lines[..end].iter().rposition(|l| l.trim_start().starts_with("▔▔▔"))?;
+    let asked = lines[edge + 1..end].iter().take_while(|l| l.trim_start().starts_with("/btw")).count();
+    let start = edge + asked;
+    if asked == 0 {
+        return None;
+    }
     let mut paras: Vec<String> = vec![];
     let mut cur: Vec<&str> = vec![];
     for l in &lines[start + 1..end] {
@@ -88,11 +99,21 @@ pub fn btw(address: &str, question: &str) -> Result<String, String> {
     if typed.code != 0 {
         return Err(format!("it couldn't be typed: {}", typed.stderr.trim().lines().last().unwrap_or("hc send failed")));
     }
+    let esc = || {
+        let _ = hc_plain(&["keys", address, "esc"], Duration::from_secs(10));
+    };
+    read_off(|| screen_of(address), esc, Duration::from_secs(1), ANSWER_WITHIN).ok_or_else(|| format!("no answer showed within {} s", ANSWER_WITHIN.as_secs()))
+}
+
+/// The answer the overlay shows within `within`, looked for every `every`,
+/// and the overlay closed (`esc`), also when no answer came or it is still
+/// being written: what is typed into the session while it shows is lost.
+fn read_off(screen: impl Fn() -> String, esc: impl Fn(), every: Duration, within: Duration) -> Option<String> {
     let started = Instant::now();
     let (mut last, mut same) = (String::new(), 0);
     let answer = loop {
-        thread::sleep(Duration::from_millis(1000));
-        match btw_answer(&screen_of(address)) {
+        thread::sleep(every);
+        match btw_answer(&screen()) {
             // The same answer three looks running: written out.
             Some(a) if !at_work(&a) => {
                 same = if a == last { same + 1 } else { 0 };
@@ -106,15 +127,15 @@ pub fn btw(address: &str, question: &str) -> Result<String, String> {
             None if !last.is_empty() => break Some(last.clone()),
             None => {}
         }
-        if started.elapsed() > ANSWER_WITHIN {
+        if started.elapsed() > within {
             break (!last.is_empty()).then_some(last.clone());
         }
     };
     // Closed only while it shows: Esc to a turn without it would stop the turn.
-    if btw_answer(&screen_of(address)).is_some() {
-        let _ = hc_plain(&["keys", address, "esc"], Duration::from_secs(10));
+    if btw_answer(&screen()).is_some() {
+        esc();
     }
-    answer.ok_or_else(|| format!("no answer showed within {} s", ANSWER_WITHIN.as_secs()))
+    answer
 }
 
 /// What the transcript says of its turn, in a few sentences: the fallback.
@@ -209,7 +230,63 @@ mod tests {
         assert_eq!(btw_answer("❯ /btw old question\n⏺ an answer\n❯ "), None);
         // While it answers.
         assert!(at_work("✻ Answering…") && !at_work("I'm on item 2."));
-        assert_eq!(btw_answer("    /btw how is it going?\n\n    ↑/↓ to scroll · Esc to close").as_deref(), Some(""));
+        assert_eq!(btw_answer("▔▔▔▔▔▔\n    /btw how is it going?\n\n    ↑/↓ to scroll · Esc to close").as_deref(), Some(""));
+    }
+
+    /// The overlay as Claude Code 2.1.355 draws it: `footer` in small
+    /// letters, the question cut at the edge, those asked before above it.
+    fn panel(before: &[&str], question: &str, body: &str, footer: &str) -> String {
+        let before: String = before.iter().map(|q| format!("  /btw {q}\n")).collect();
+        format!("❯ Paint the boat shed.\n\n  Ran 1 shell command\n\n✻ Painting… (12s · ↓ 86 tokens)\n▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔\n{before}  /btw {question}\n\n{body}\n\n  {footer}\n")
+    }
+
+    #[test]
+    fn the_overlay_is_read_as_claude_code_draws_it_now() {
+        let one = panel(&[], "How is it going? In two or three short sen…", "    The doors are done, and the roof is drying.\n    The windows are left.", "c to copy · f to fork · esc to close");
+        assert_eq!(btw_answer(&one).as_deref(), Some("The doors are done, and the roof is drying. The windows are left."));
+        // Asked more than once: the last one is the one it answers.
+        let two = panel(&["is the roof tight?"], "and the doors?", "    Both hang.", "tab to browse · c to copy · f to fork · x to clear history · esc to close");
+        assert_eq!(btw_answer(&two).as_deref(), Some("Both hang."));
+        let writing = panel(&["is the roof tight?"], "and the doors?", "    ✳ Answering…", "tab to browse · x to clear history · esc to close");
+        assert!(at_work(&btw_answer(&writing).unwrap()));
+    }
+
+    /// An Esc for an overlay that isn't there would stop the session's turn.
+    #[test]
+    fn words_about_the_overlay_are_no_overlay() {
+        let shown = panel(&[], "is the roof tight?", "    It is.", "c to copy · f to fork · esc to close");
+        assert!(btw_answer(&shown).is_some());
+        // The conversation quotes one, and the session works on under it.
+        assert_eq!(btw_answer(&format!("{shown}\n✻ Painting… (30s)\n❯ \n  ⏵⏵ auto mode on · esc to interrupt")), None);
+        // Its words without its edge, or an edge of another panel.
+        assert_eq!(btw_answer("⏺ Type this:\n  /btw is the roof tight?\n    It is.\n  esc to close"), None);
+        assert_eq!(btw_answer("  /btw is the roof tight?\n▔▔▔▔▔▔▔▔\n  Shortcuts\n    ? for help\n  esc to close"), None);
+    }
+
+    /// `read_off` over `screens`, one a look (the last one stays), until an
+    /// Esc closes it: the answer, and how often Esc was pressed.
+    fn looked(screens: &[String], within: Duration) -> (Option<String>, u32) {
+        let (n, escs) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
+        let look = || {
+            let i = n.replace(n.get() + 1);
+            if escs.get() > 0 { "❯ ".to_string() } else { screens[i.min(screens.len() - 1)].clone() }
+        };
+        let answer = read_off(look, || escs.set(escs.get() + 1), Duration::from_millis(1), within);
+        (answer, escs.get())
+    }
+
+    #[test]
+    fn the_overlay_is_closed_whatever_became_of_the_answer() {
+        const LONG: Duration = Duration::from_secs(20);
+        let small = "c to copy · f to fork · esc to close";
+        let (writing, half, whole) = (panel(&[], "is it tight?", "    ✻ Answering…", "esc to close"), panel(&[], "is it tight?", "    The roof", small), panel(&[], "is it tight?", "    The roof is.", small));
+        // Written out: read, and closed with one Esc.
+        assert_eq!(looked(&["❯ ".into(), writing.clone(), half, whole.clone()], LONG), (Some("The roof is.".into()), 1));
+        // Still being written when the time is up: no answer, and closed all the same.
+        assert_eq!(looked(&[writing], Duration::from_millis(30)), (None, 1));
+        // Never there, or closed by hand: no Esc, it would stop the turn.
+        assert_eq!(looked(&["❯ ".into()], Duration::from_millis(30)), (None, 0));
+        assert_eq!(looked(&[whole, "❯ ".into()], LONG), (Some("The roof is.".into()), 0));
     }
 
     #[test]

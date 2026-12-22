@@ -12,7 +12,8 @@
 //!   asked, once, to bring the branch up to date or resolve the conflicts
 //!   and push (one with no session left that only fell behind is updated on
 //!   GitHub, `gh pr update-branch`). Checks that fail are its to fix too,
-//!   once. Its push is waited for (`FIX_MS`), then its checks, then it is
+//!   once; ones that never ran are nobody's to fix (`crate::failed`), and
+//!   it comes back to the user with why. Its push is waited for (`FIX_MS`), then its checks, then it is
 //!   merged: the rest of the chain is never put back to the user for it.
 //! - **Back to the user, once.** Only what can't be fixed: checks that
 //!   still fail after its fix, conflicts still there after it, a draft, a
@@ -47,6 +48,10 @@ pub const RECOMPUTE_MS: u64 = 15 * 60_000;
 pub const CHECKS_MS: u64 = 45 * 60_000;
 /// Its session updating it, waited for this long.
 pub const FIX_MS: u64 = 60 * 60_000;
+/// Reading what its failed checks did, waited for this long: the tower waits
+/// for the others that still run first (`failed::OTHERS_MS`).
+const READ_MS: u64 = crate::failed::OTHERS_MS + 2 * 60_000;
+const READING: &str = "the tower is reading why its checks failed";
 /// A merge GitHub refuses for a reason the next look doesn't explain: tried this often.
 const MERGE_TRIES: u32 = 3;
 
@@ -312,8 +317,16 @@ pub fn decide(link: &Link, pr: &Pr, now: u64) -> Do {
     match pr.checks.state.as_str() {
         "pending" if waited >= CHECKS_MS => return Do::Back(format!("its checks were still running after {} minutes", CHECKS_MS / 60_000)),
         "pending" => return Do::Wait("its checks are running".into()),
-        "failing" if link.fix.is_none() => return Do::Fix("checks".into()),
-        "failing" => return Do::Back(format!("{} after its session's fix", pr.checks_line())),
+        "failing" => {
+            let read_out = matches!(&link.step, Step::Waiting(w) if w == READING) && waited >= READ_MS;
+            return match crate::failed::repairable(pr) {
+                None if !read_out => Do::Wait(READING.into()),
+                // None of them ever ran: nothing a session could repair.
+                Some(false) => Do::Back(pr.checks_line()),
+                _ if link.fix.is_none() => Do::Fix("checks".into()),
+                _ => Do::Back(format!("{} after its session's fix", pr.checks_line())),
+            };
+        }
         _ => {}
     }
     if pr.merge_state == "blocked" {
@@ -667,6 +680,46 @@ mod tests {
         // Ticking again does nothing more.
         assert_eq!(tick(&mut chain, &w, 10 * 60_000), Tick::Over);
         assert_eq!(w.did.borrow().len(), did.len());
+    }
+
+    /// Checks none of which ever ran are nobody's to repair: the PR comes back with why, and its session hears nothing.
+    #[test]
+    fn a_check_that_never_ran_comes_back_to_the_user_and_asks_nobody() {
+        use crate::failed::{Came, Failed, READS, Run, tests::run as check};
+        let failing = |failed: Option<Failed>| Pr { failed, ..pr(2, "open", "mergeable", "unstable", "failing", "b1") };
+        let read = |runs: Vec<Run>| failing(Some(Failed { sha: "b1".into(), runs: Some(runs), ..Default::default() }));
+        let ends = |looks: Vec<Pr>| {
+            let w = Fake::default();
+            w.script(2, looks);
+            let mut chain = Chain::new("m1", "d1", None, "mac", &[pr(2, "open", "mergeable", "clean", "passing", "x")], 0);
+            for min in 0..FIX_MS / 60_000 {
+                tick(&mut chain, &w, min * 60_000);
+                if !w.did.borrow().is_empty() {
+                    return (min, w.did.borrow()[0].clone());
+                }
+            }
+            panic!("nothing came of it: {chain:?}");
+        };
+        let never = check("test", Came::Never, "it was cancelled");
+        assert_eq!(ends(vec![read(vec![never.clone()])]), (0, "back #2: test never ran: it was cancelled".into()));
+        // Not read yet: waited for, then as it turns out.
+        let unread = || failing(Some(Failed { sha: "b1".into(), ..Default::default() }));
+        assert_eq!(ends(vec![unread(), unread(), read(vec![never.clone()])]), (2, "back #2: test never ran: it was cancelled".into()));
+        // Its checks ran a long time before: the reading has its own time all the same.
+        let ran = Pr { checks: crate::prs::Checks { state: "pending".into(), ..Default::default() }, ..unread() };
+        assert_eq!(ends([vec![ran; 20], vec![unread(), read(vec![never])]].concat()), (21, "back #2: test never ran: it was cancelled".into()));
+        // One that failed, or can't be told, is its session's as ever; so is one GitHub never tells of.
+        let ask = "ask t2 to fix #2: On the PR's branch, fix its failing checks".to_string();
+        for came in [Came::Failed, Came::Unknown] {
+            assert_eq!(ends(vec![read(vec![check("test", came, "Run npm test")])]), (0, ask.clone()), "{came:?}");
+        }
+        assert_eq!(ends(vec![failing(Some(Failed { sha: "b1".into(), misses: READS, ..Default::default() }))]), (0, ask.clone()));
+        // Never read at all, or only for another commit or run: the wait has an end.
+        let mut again = read(vec![check("test", Came::Never, "it was cancelled")]);
+        again.checks.which = vec!["11:00 8".into()];
+        for p in [failing(None), unread(), Pr { head_sha: "b2".into(), ..unread() }, again] {
+            assert_eq!(ends(vec![p]), (READ_MS / 60_000, ask.clone()));
+        }
     }
 
     #[test]

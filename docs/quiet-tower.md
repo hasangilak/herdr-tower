@@ -306,7 +306,7 @@ question set behind it (a raise) has that block now too.
 
 | Source | Kind | Key | Options |
 |---|---|---|---|
-| A question set that is the user's (`decision: escalate`; a "waits for you" card is one) | `permission` for a permission, plan or approval menu; `question` otherwise | `ask:<space>:<what it asks>` | The tower's recommendations, the first one the pick (for a set with several questions, option *i* answers each with its recommendation *i*); with none, a menu's own options and no pick. A wait card, and a question after a turn the user typed, gets "Go ahead" and "Not yet" at once and then two or three of its own (`crate::choices`) |
+| A question set that is the user's (`decision: escalate`; a "waits for you" card is one) | `permission` for a permission, plan or approval menu; `question` otherwise | `ask:<space>:<what it asks>` | The tower's recommendations, the first one the pick (for a set with several questions, option *i* answers each with its recommendation *i*); with none, a menu's own options and no pick. A wait card, and a question after a turn the user typed, comes with two or three of its own, else with "Go ahead" and "Not yet" (`crate::choices`) |
 | The PRs of one repo that wait for a merge in one space (`waiting` and open in `prs.json`) | `merge` | `merge:<space>:<owner/repo>` | One per PR, in order. The pick is the first, when it can be merged, its checks pass and its base is not production |
 | `tower raise` | `raised`; `choice` with `--options` | `raise:<space>:<the line>` | As given, the first one the pick |
 | A PR's review stuck after three rounds ("PR review") | `choice` (`why` `review`), about the owner and the reviewer | `raise:<space>:<its line>` | "Side with the owner", "Side with the reviewer", "I'll look"; no pick |
@@ -362,6 +362,7 @@ question set behind it (a raise) has that block now too.
   ```toml
   [agenda]
   retry_failed = true   # false: the tower sends nothing again by itself
+  read_claims = true    # false: whether handed-out work is finished is judged by shared words, not read by a model
   ```
 
   With `retry_failed = false` a first failure is neither retried nor a
@@ -508,18 +509,27 @@ A card the brain doesn't read used to come with nothing to tap: a turn
 that ended waiting for the user ("waits for you", `questions::WAITS`) and
 a question at the end of a turn they typed in the session's terminal
 (`questions::TYPED_THERE`), and one escalated without answers. Such a text
-set (one question, no recommendations, the user's) now gets them
-(`Asks::give_buttons`, `crate::choices`), once:
+set (one question, no recommendations, the user's) now comes with them
+(`Asks::give_buttons`, `crate::choices`):
 
-- at once, "Go ahead" ("Go ahead with what you proposed.") and "Not yet"
-  ("Not yet: hold off and wait for me.");
-- a few seconds later, two or three of its own, read from what the
-  session said by one headless call (the default account, `[brains] model`
-  at low effort, no tools, nothing kept): a short label and the
-  instruction it sends, the tower's pick first with why ("Push and open
-  the PR", "Push only, no PR", "Not yet"). They take the generic ones'
-  place while nobody is answering; when the call fails or brings fewer
-  than two, the generic ones stay.
+- two or three of its own, read from what the session said by one
+  headless call (the default account, `[brains] model` at low effort, no
+  tools, nothing kept): a short label and the instruction it sends, the
+  tower's pick first with why ("Push and open the PR", "Push only, no
+  PR", "Not yet");
+- "Go ahead" ("Go ahead with what you proposed.") and "Not yet" ("Not
+  yet: hold off and wait for me."), when the call fails, brings fewer than
+  two, or takes longer than fifteen seconds (`OWN_MS`).
+
+**The answers on a card never change once somebody can see it.** (22 Dec:
+a card came with the generic ones, and its own took their place seconds
+later: a tap or a number key sent an answer nobody had read.) So until its
+answers are there the card is still to come (`QuestionSet::coming`): it is
+no decision, isn't said and isn't counted, and panels and phones read its
+set as undecided. It comes once (`Asks::comes`), and what is read later is
+thrown away. When the tower restarts in between, it comes at once with the
+generic ones, and is said. Asked again in the same words, a card keeps the
+answers it had, also one that was over and comes back.
 
 They are the set's recommendations for its one question, so the card's
 rows, the decision's `options` (the phone's buttons) and the reply typed
@@ -628,6 +638,10 @@ stays in step:
   tower held for that session (answered on the card while it was busy) is
   not typed: the record has a `queue` entry with `status: not-sent`, "Not
   sent: you answered it in the terminal (the reply was "…")". Never said.
+- **Whose question it is** follows from whose words the session works on
+  (`typed::Whose::order`): what it asks at the end of a turn a tower's
+  instruction started goes to that tower first (docs/questions.md, "A turn
+  that a tower started").
 - **Whose a prompt is** (`daemon::typed`): the tower writes down every
   text it types into a session (the send queue: instructions, messages
   between sessions, introductions; a reply to a question) before typing
@@ -651,9 +665,15 @@ stays in step:
   space's mission requests count it. Its turn's end settles it (verified,
   or failed when it says it couldn't; the user saw it end there). No brain
   hears of it: no `[agenda]` note, no retry or decision when it fails, no
-  receipt owed, no watch. A question at the end of such a turn is the
+  receipt owed, no watch. What a brain handed to other sessions for it ends
+  where the user doesn't see it: once all of it is settled, the brain of its
+  space hears so and tells them (`news_while`); what it hands out after that
+  is told the same way, by itself. A question at the end of such a turn is the
   user's card at once (`TYPED_THERE`: no note to the brain, nothing said),
   and so is a wait.
+- **What is typed in a tower's own window** reaches that tower, but it is no
+  request: no agenda, no last word, nothing in the chat. A request belongs in
+  the panel or on the phone, or in a session's window.
 - **What the tower had queued** for that session stays queued and goes in
   when the session is free, as before; only a reply to a question the user
   just answered there is dropped (above).
@@ -2413,6 +2433,50 @@ worked out from GitHub and git, never from what sessions say:
   a merge commit) kept in `releases-cache.json` in the state folder, so a
   restart starts warm. Measured on the user's tracked PRs (9 spaces, 3
   repos): about 12 s the first time, about 4 s after a restart.
+
+### A check that failed
+
+GitHub calls two different things a failed check: one that ran and found
+something, and one that never ran at all (no test minutes left, no free
+machine, cancelled, stopped because its time was up). The tower reads once
+for each commit which it was (`crate::failed`), by what the job did and not
+by GitHub's words: it had a machine, and one of its steps ended in failure.
+
+- **The card says it**: "CI / test never ran: it was cancelled". When
+  GitHub starts nothing until somebody pays, that is said in plain words,
+  once for all of them, and GitHub's own sentence stands behind it: "GitHub
+  didn't start these 12 checks: the test minutes are used up or a payment is
+  missing (CI / lint, CI / test, CI / types and 9 more). GitHub says: …". A
+  check that never ran is still no pass: merging takes the same extra step
+  as before. For another service's check GitHub doesn't show whether it ran;
+  the card says that. Run again on the same commit, a check is read again.
+- **"Have it repaired"** is there when a check really failed (`tower pr
+  resolve <pr>`): the PR's session is told which check, in which step, and
+  the lines of its log that say what failed. It goes through the session's
+  queue. Is that session gone, another one of the space in the PR's repo has
+  it that is free: at its prompt, nothing running or waiting for it, no
+  reviewer and no planner. Else a new one is started. Meanwhile the PR is on
+  no merge card.
+- **Two tries**, once for each commit, so one press can send two messages:
+  the second when the repair is pushed and a check fails again, whatever the
+  switch below says. The card comes back once the checks
+  passed (not while they run again), or after the second try, or an hour
+  without a push, or when the session says it can't (`tower pr cant-fix`),
+  each with the reason on it.
+- **By itself** the tower asks only with `[prs] repair_failed_checks =
+  true` in config.toml, and only the PR's own session. Is that gone, nobody
+  else is asked and none is started: the card is there, says so, and has the
+  button. Off (the default, and as long as the file can't be read) nobody is
+  asked unless you press, and no card waits for anything. Switched off
+  while a repair of its own goes on, the card is there again within seconds
+  and a notice not read yet is taken back; one you pressed for goes on.
+- **Never asked**: about a check that never ran or that it can't read, a
+  draft, or a PR whose branch is `dev` or `main` itself (a release), where a
+  repair would be a push straight to it. If GitHub doesn't answer, the card
+  comes as it always did.
+- A "Merge all" chain asks for repairs itself, as before, once it is read
+  what the checks did. Did none of them ever run, nobody is asked: the PR
+  comes back to you with the reason.
 
 ### Merging without asking
 

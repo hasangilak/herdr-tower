@@ -1144,16 +1144,38 @@ mod tests {
         let g = gate_of(&anyway).unwrap();
         assert!(g.blocked.is_none() && g.needs_override.is_some());
     }
+
+    /// A check that really failed has its own words, never those of a branch
+    /// behind; one that never ran has nothing to repair, and says so.
+    #[test]
+    fn r24_a_failed_check_can_be_repaired_one_that_never_ran_says_so() {
+        use crate::failed::{Came, Failed, tests::{pr, run}};
+        let with = |came: Came, why: &str| Pr { failed: Some(Failed { sha: "a1".into(), runs: Some(vec![run("CI / test", came, why)]), ..Default::default() }), ..pr("a1", "failing") };
+        let mind = |pr: &Pr| super::super::card::pr_facts(&Line { key: pr.key(), gate: crate::prs::gate(pr), pr: pr.clone(), step: Step::Idle }).1.first().map(|(_, s)| s.clone());
+        let failed = with(Came::Failed, "Run npm test");
+        assert_eq!((resolve_label(&failed), mind(&failed).as_deref()), (Some("Have it repaired"), Some("A check fails: CI / test")));
+        let never = with(Came::Never, "it was cancelled");
+        assert_eq!((resolve_label(&never), mind(&never).as_deref()), (None, Some("CI / test never ran: it was cancelled.")));
+        assert_eq!(resolve_label(&pr("a1", "failing")), None, "not read yet");
+        let asked = crate::fixes::Fix { what: crate::failed::CHECKS.into(), to: "t5".into(), ..Default::default() };
+        assert_eq!(resolve_label(&Pr { fix: Some(asked), ..failed }), None, "its session is on it");
+        assert_eq!(resolve_label(&Pr { merge_state: "behind".into(), ..pr("a1", "passing") }), Some("Bring up to date"));
+    }
 }
 
 /// The button a merge card's PR gets for its conflicts: "Resolve conflicts"
-/// (or "Bring up to date", only behind its base) while nobody is on them;
-/// None when it merges cleanly or its session is fixing it.
+/// (or "Bring up to date", only behind its base; "Have it repaired" for a
+/// check that really failed) while nobody is on them; None when it merges
+/// cleanly or its session is fixing it.
 pub(super) fn resolve_label(pr: &Pr) -> Option<&'static str> {
-    let what = crate::fixes::trouble(pr)?;
+    let what = crate::fixes::for_press(pr)?;
     // (Or somebody is being asked right now.)
     if pr.fix.as_ref().is_some_and(|f| f.taken()) {
         return None;
     }
-    Some(if what == "conflicts" { "Resolve conflicts" } else { "Bring up to date" })
+    Some(match what {
+        "conflicts" => "Resolve conflicts",
+        crate::failed::CHECKS => "Have it repaired",
+        _ => "Bring up to date",
+    })
 }
