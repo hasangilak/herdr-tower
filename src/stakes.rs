@@ -18,7 +18,7 @@ const VERBS: &[(&str, &[&str])] = &[
 ];
 /// The words before a verb that asks ("should I delete", "and then deploy"):
 /// after any other word it is a thing ("the release notes", "a delete button").
-const BEFORE: &[&str] = &["to", "i", "we", "you", "it", "and", "or", "then", "now", "also", "just", "yes", "please", "should", "not", "me"];
+const BEFORE: &[&str] = &["to", "i", "we", "you", "and", "or", "then", "now", "also", "just", "yes", "please", "should", "not"];
 
 /// What an answer to `d` does, in the order above.
 pub fn does(d: &Decision) -> Vec<&'static str> {
@@ -112,6 +112,8 @@ mod tests {
             ("Should the delete button be red?", vec![]),
             ("Put this in the release notes?", vec![]),
             ("Measure the start times on production again (read-only)?", vec![]),
+            // What something else does.
+            ("A rerun would show whether a full transcript still makes it drop objects.", vec![]),
             // Said on the way to the question.
             ("We could delete the cache. Which database should keep the log?", vec![]),
         ] {
