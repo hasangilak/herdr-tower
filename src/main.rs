@@ -3560,7 +3560,13 @@ fn failover_cmd(action: &str, target: &str, to: &str, json_out: bool) -> Result<
             Some(0) => println!("The {} account wasn't out of usage.", s(&v, "account")),
             _ => println!("The {} account has usage again; {} session(s) waiting for one go on.", s(&v, "account"), v["going_on"]),
         },
-        "clear" => println!("Every account has usage again: forgot {} found out of usage; {} session(s) waiting for one go on.", v["forgot_out"], v["going_on"]),
+        "clear" => match v["unread"].as_str() {
+            Some(why) => println!(
+                "Forgot {} the tower had found out of usage; {} session(s) waiting for one go on. The accounts mod didn't answer ({why}), so what it counts as spent stays: say it again once it answers.",
+                v["forgot_out"], v["going_on"]
+            ),
+            None => println!("Every account has usage again: forgot {} found out of usage; {} session(s) waiting for one go on.", v["forgot_out"], v["going_on"]),
+        },
         _ => {
             for a in v["accounts"].as_array().into_iter().flatten() {
                 let out = match (a["out_until"].as_str(), a["back"]["at"].as_str()) {
