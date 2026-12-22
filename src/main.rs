@@ -936,8 +936,14 @@ enum Cmd {
     },
     /// Answer what the user asked back on a decision's card (a `[card]` note has its id): it goes onto
     /// the card, which stays open for their decision, and is said to them. One to three plain
-    /// sentences, in their language.
-    Explain { id: String, text: String },
+    /// sentences, in their language. `--question`: which of their questions on that card, by the
+    /// number in the note; needed as soon as there is more than one.
+    Explain {
+        id: String,
+        #[arg(long)]
+        question: Option<u32>,
+        text: String,
+    },
     /// Put a decision on hold (`tower decisions` has its id): it stays listed, under On hold with
     /// your words, but is not counted, not said and not reminded until it is updated (new commits
     /// or checks on its PRs, its session raises it again), what it waits for looks done (a PR
@@ -1542,9 +1548,13 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::TakeBack { id, user_said } => take_back_cmd(&id, &user_said),
-        Cmd::Explain { id, text } => {
-            ok(Request::Explain { id: id.trim().into(), text })?;
-            println!("On the card, and said to the user: {} stays open for their decision.", id.trim());
+        Cmd::Explain { id, question, text } => {
+            let r = protocol::send(&Request::Explain { id: id.trim().into(), question, text, from: peers::caller() })?;
+            if !r.ok {
+                bail!("{}", r.error.unwrap_or_default());
+            }
+            let v = r.state.unwrap_or_default();
+            println!("On the card, under question {} (\"{}\"), and said to the user: {} stays open for their decision.", v["question"], v["words"].as_str().unwrap_or_default(), id.trim());
             Ok(())
         }
         Cmd::Dismiss { id } => {

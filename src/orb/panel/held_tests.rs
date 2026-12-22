@@ -54,6 +54,49 @@ fn what_came_late_waits_behind_a_word(cx: &mut TestAppContext) {
     }
 }
 
+/// The answer to what the user asked on the card moves nothing under their
+/// hand: a word says that it is there, a click shows it, and the card's own
+/// answers still take a press meanwhile. A question they add is their own
+/// doing: that one shows at once.
+#[gpui::test]
+fn the_answer_to_a_question_on_the_card_waits_behind_a_word(cx: &mut TestAppContext) {
+    let line = |why: &str, asked: Value| {
+        let mut d = question("d1");
+        (d["again"], d["asked_back"]) = (json!({ "why": why, "at_ms": 1_700_000_000_000u64 }), asked);
+        d
+    };
+    let waits = line("Waiting for the answer to \"is it tested?\", asked", json!([{ "n": 1, "words": "is it tested?", "answer": "" }]));
+    let told = line(&format!("You asked \"is it tested?\": {LONG} Answered by the tower"), json!([{ "n": 1, "words": "is it tested?", "answer": LONG }]));
+    let two = line("1. Waiting for the answer to \"is it tested?\"\n2. Waiting for the answer to \"who made it?\", asked", json!([{ "n": 1, "answer": "" }, { "n": 2, "answer": "" }]));
+    for (look, full) in EVERY {
+        for click in [true, false] {
+            let mut w = Win::open(cx, "asked", look, full, vec![waits.clone()], vec![]);
+            w.here();
+            wait(READ);
+            let was = w.answer("d1");
+            w.now_has(vec![told.clone()], vec![]);
+            w.draw();
+            assert_eq!((w.answer("d1"), news(&mut w)), (was, News::Answer), "{look:?} {full}");
+            if click {
+                let word = w.at("card-news").expect("the word").center();
+                w.click(word, 1, 0);
+                w.draw();
+                assert!(w.answer("d1").y > was.y + gpui::px(15.0), "{look:?} {full}: it doesn't show");
+                assert_eq!(news(&mut w), News::None, "{look:?} {full}");
+                wait(READ);
+            }
+            let spot = w.answer("d1");
+            w.click(spot, 1, 0);
+            assert!(w.answered("d1"), "{look:?} {full} {click}");
+        }
+        let mut w = Win::open(cx, "asked-two", look, full, vec![waits.clone()], vec![]);
+        w.here();
+        w.now_has(vec![two.clone()], vec![]);
+        w.draw();
+        assert_eq!(news(&mut w), News::None, "{look:?} {full}: their own second question");
+    }
+}
+
 /// An answer may still be given while more waits to be read; not when what the card says isn't so any more.
 #[gpui::test]
 fn a_press_on_what_isnt_so_any_more_shows_what_is(cx: &mut TestAppContext) {

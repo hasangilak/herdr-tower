@@ -236,6 +236,8 @@ pub struct Decision {
     pub back: Option<BackOf>,
     /// It closed and was asked again soon after: how it ended then (it is the same card).
     pub again: Option<BackOf>,
+    /// What the user asked back on it (`again` says it in words).
+    pub asked_back: Vec<AskedOf>,
     /// What it was (or is being) answered with, and who did: `mac`,
     /// `phone:<device>`, a brain's name; "" while nobody has.
     #[serde(deserialize_with = "or_default")]
@@ -258,6 +260,13 @@ pub struct HoldOf {
     pub since_ms: u64,
     /// The PRs it waits for: one merged, it comes back.
     pub until_prs: Vec<String>,
+}
+
+/// A question of the user's on a card: its answer, once it has one.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AskedOf {
+    pub answer: String,
 }
 
 /// Why a decision came back from hold.
@@ -556,6 +565,7 @@ pub fn adapt(sets: &[QuestionSet], prs: &BTreeMap<String, Pr>, agents: &Value, s
             hold: None,
             back: None,
             again: None,
+            asked_back: vec![],
             notes: vec![],
         });
     }
@@ -626,6 +636,7 @@ pub fn adapt(sets: &[QuestionSet], prs: &BTreeMap<String, Pr>, agents: &Value, s
             hold: None,
             back: None,
             again: None,
+            asked_back: vec![],
             notes: vec![],
         });
     }

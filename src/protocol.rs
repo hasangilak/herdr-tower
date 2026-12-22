@@ -398,8 +398,17 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<String>,
     },
-    /// What the user asked back on an open decision (`d…`), answered: `text` goes onto its card.
-    Explain { id: String, text: String },
+    /// What the user asked back on an open decision (`d…`), answered: `text`
+    /// goes onto its card, under question `question` (none: it has only one).
+    /// `from`: the caller's terminal, which says who answers.
+    Explain {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        question: Option<u32>,
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+    },
     /// A decision put on hold (`reason`: the user's words, may be empty),
     /// or let go from hold (`unhold`; `reason`: what brought it back). `by`:
     /// who (`mac`, `phone:<device>`); none: the caller's terminal (`from`)

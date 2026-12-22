@@ -1551,15 +1551,20 @@ stays as it is). Then one of two things happens:
 
 ```json
 "asked_back": [{                    // what the user asked on this card, oldest first; [] when nothing
+  "n": 1,                           // its number on this card, also in the lines of `again`
   "words": "is it tested?",
   "at_ms": 1794171202515,
   "answer": "Yes, on two phones.",  // "" while it waits
+  "by": "the tower",                // who answered: "the tower", or a session's name; "" while it waits
   "answered_ms": 1794171290000      // null while it waits
 }]
 ```
 
 **What the app needs for it:** nothing to be safe: `again` carries a line to
-show as it stands, "Waiting for the answer to …", then "You asked …: …". Better
+show as it stands, "Waiting for the answer to …", then "You asked …: …" (with
+more than one question a line each, with its number: keep the line breaks). An
+answer comes with a new `again.at_ms`, the same as its `answered_ms`, in the
+same event; a card's answers can come in any order. Better
 is to show `asked_back` as a short exchange above the choices. When `answer`
 appears, notify it once: the user asked for it. The question going out isn't
 news. Don't say "answered" for a reply with `"reading": true`; it isn't known

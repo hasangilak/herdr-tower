@@ -1258,10 +1258,12 @@ mod tests {
         assert!(r.tower.sent.lock().unwrap().is_empty(), "no session was sent the question");
         assert_eq!(r.tower.asks.get(&set).unwrap().status, "open");
         // The answer, and then the user's: it settles the card as ever.
-        crate::daemon::askback::explain(&r.tower.decisions, &ship, "The one for the spring sale").unwrap();
+        crate::daemon::askback::explain(&r.tower.decisions, &ship, Some(1), "The one for the spring sale", "the tower").unwrap();
         let (_, v) = r.get(&format!("/v1/decisions/{ship}"));
-        assert_eq!(v["decision"]["asked_back"][0]["answer"], "The one for the spring sale");
-        assert_eq!(v["decision"]["again"]["why"], "You asked \"which menu is it?\": The one for the spring sale. Answered");
+        let a = &v["decision"]["asked_back"][0];
+        assert_eq!((a["n"].as_u64(), a["answer"].as_str(), a["by"].as_str()), (Some(1), Some("The one for the spring sale"), Some("the tower")));
+        assert_eq!(a["answered_ms"], v["decision"]["again"]["at_ms"], "both in the same event, with the same time");
+        assert_eq!(v["decision"]["again"]["why"], "You asked \"which menu is it?\": The one for the spring sale. Answered by the tower");
         let (st, v) = r.post(&format!("/v1/decisions/{ship}/answer"), r#"{"choice":0}"#);
         assert_eq!((st, v["state"].as_str(), v["answer"].as_str()), (200, Some("answered"), Some("Yes")), "{v}");
         r.end();

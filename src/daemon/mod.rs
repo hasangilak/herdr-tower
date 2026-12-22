@@ -1336,7 +1336,9 @@ impl Daemon {
             // A decision's id: its question sets, its sessions or its task get the answer.
             Request::Answer { target, answers, submit } if crate::decisions::is_id(&target) => return self.answer_decision(&target, &answers, submit),
             Request::TakeBack { id, said, by, from } => return self.take_back_said(&id, &said, &by, from.as_deref()),
-            Request::Explain { id, text } => return askback::explain(&self.decisions, &id, &text).map_or_else(Response::err, |v| Response { ok: true, error: None, state: Some(v) }),
+            Request::Explain { id, question, text, from } => {
+                return askback::explain(&self.decisions, &id, question, &text, &self.who_is(from.as_deref())).map_or_else(Response::err, |v| Response { ok: true, error: None, state: Some(v) });
+            }
             Request::Dismiss { id } if crate::decisions::is_id(&id) => return self.dismiss_decision(&id),
             Request::Hold { id, reason, unhold, by, from } => return self.hold(&id, &reason, unhold, &by, from.as_deref()),
             Request::Answer { target, answers, submit } => {
@@ -1944,6 +1946,15 @@ impl Daemon {
             })),
         };
         self.decisions.take_back_with(id, word, &self.asks, &cancel)
+    }
+
+    /// Who runs a command there, as a card names them: a tower, a session by its name, or a terminal.
+    fn who_is(&self, from: Option<&str>) -> String {
+        if from.and_then(brains::name_at).is_some() {
+            return askback::TOWER.into();
+        }
+        let session = from.and_then(|f| self.shared.with(|s| s.agents.iter().find(|a| a.address == f).map(|a| if a.name.is_empty() { f.to_string() } else { a.name.clone() })));
+        session.unwrap_or_else(|| "a terminal".into())
     }
 
     /// `take_back`, as a request asks for it. The user's own answer only by

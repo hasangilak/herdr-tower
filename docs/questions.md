@@ -177,8 +177,10 @@ Words typed on a card that ask something ("is it tested?") don't settle it
 that takes words, on the Mac and the phone. What `tower answer` types from a
 terminal is an answer as ever.
 
-1. Words without a question mark, a question's first word or a phrase like "I
-   don't understand" are an answer at once (`may_ask`).
+1. Words that clearly ask nothing ("do it", "the second one, on Monday") are
+   an answer at once (`may_ask`). A question needs no question mark and may
+   stand behind a yes ("sure but is it backed up"), so any question's word, a
+   condition or a "but" is enough to have the words read.
 2. The others are read by the model, a few seconds: do they settle the card?
    "Yes, why not?" does, "can you make it red instead?" says what to do. "Yes,
    but is it tested?" doesn't. Meanwhile the card shows as one whose answer
@@ -186,13 +188,18 @@ terminal is an answer as ever.
    read, they count as a question.
 3. A question leaves the card open, with its answers and "Waiting for the
    answer to …". The tower of its space gets it at once as a `[card]` note,
-   whoever raised the card: the session that asked may be busy for an hour.
-4. `tower explain <card> "<answer>"` puts the answer on the card and says it to
-   the user, at every level of telling (not in a muted space).
+   whoever raised the card: the session that asked may be busy for an hour. If
+   no tower had it when the daemon stopped, it is asked at the next start.
+4. `tower explain <card> --question <n> "<answer>"` puts the answer on the card
+   with who gave it, and says it to the user, at every level of telling (not in
+   a muted space). Every question on a card has its number, in the note and on
+   the card; without it the command is refused as soon as there is more than one.
 
 Whatever else the user does with the card while its words are read (an
 answer, Undo, dismiss, other words) wins, and the reading is dropped: never
-both. Words that were being read when the tower stopped count as a question.
+both. Put on hold meanwhile, an answer isn't carried out and the card says so;
+a question is still asked. Words that were being read when the tower stopped
+count as a question.
 On a card with several questions the whole card stays open, and its other
 answers are given again.
 
