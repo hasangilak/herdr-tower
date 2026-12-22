@@ -14,7 +14,10 @@
 //!   again while all that is left waits for the user; not past the day's
 //!   cap, nor while an account is near its usage limit.
 //! - **No loops** (`stuck`): a step handed out twice with nothing moved
-//!   since is refused the third time, and raised to the user instead.
+//!   since is refused the third time, and raised to the user instead: on
+//!   one card, whose answer is followed (`answered`), once for each reason.
+//! - **What a step may be** (`users_alone`): nothing only the user decides
+//!   goes out on a note, whatever its tower makes of the note's words.
 //! - **The end** (`finish`): only once every done-when has its evidence.
 //!   Until then a driven space isn't ready to close (`Mission`, `missions::step`).
 //!
@@ -41,6 +44,16 @@ pub const PR_WAIT_MS: u64 = 2 * 3_600_000;
 /// So many steps in a row with nothing moved: raised, whatever they said.
 pub const NO_PROGRESS: usize = 4;
 const STEPS_KEPT: usize = 8;
+const CARDS_KEPT: usize = 8;
+/// What waits in the queue is taken back when the user stops the space: so many of its steps are known.
+const WAITING_KEPT: usize = 50;
+/// What `queue` item keys of a drive's steps start with (its space follows).
+pub const KEY: &str = "drive:";
+/// Its card's `why`: asked anew each time, never answered by what the user said on an earlier one.
+pub const STUCK: &str = "stuck";
+/// The stuck card's two answers (the third is the user's own words).
+pub const TRY: &str = "Try something else";
+pub const STOP: &str = "Stop driving here";
 
 fn is_zero(n: &u64) -> bool {
     *n == 0
@@ -77,6 +90,74 @@ pub struct Drive {
     /// The card that says it is stuck (its decision's id): no note while it is open.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub raised: Option<Raised>,
+    /// What it was raised for since the user last said go: never twice for the same.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cards: Vec<Card>,
+    /// What the user answered on its card, for the next note, word for word.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub answer: String,
+    /// They said something to its tower that is no plain stop or go: no note until it has read it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reading: Option<Reading>,
+    /// When its latest note went out: what its tower hands out soon after is on it.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub noted_ms: u64,
+    /// When each of today's steps on a note went out.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub handed_ms: Vec<u64>,
+    /// Its steps in the send queue (their ids there): a stop takes them back.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub waiting: Vec<u64>,
+    /// The goal and done-when as the user last set or saw them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agreed: Option<Agreed>,
+}
+
+/// A goal and what counts as done.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Agreed {
+    pub goal: String,
+    pub done_when: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Reading {
+    pub at_ms: u64,
+    /// Its tower was seen at work since.
+    pub taken: bool,
+}
+
+/// Why it was raised as stuck.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Card {
+    /// `step`: the same step again and again; `slow`: steps, and nothing moves; `none`: its tower finds no step.
+    pub why: String,
+    pub step: String,
+    /// How the space stood then (`Facts::mark`).
+    pub mark: String,
+    /// The user's answer to it.
+    pub answer: String,
+}
+
+impl Card {
+    /// The same reason: that step, however it stands meanwhile; else, nothing moved since.
+    fn same(&self, o: &Card) -> bool {
+        self.why == o.why && if self.why == "step" { same_step(&self.step, &o.step) } else { self.mark == o.mark }
+    }
+}
+
+/// How the stuck card ended.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Ended {
+    /// The user's answer: an option, or their own words.
+    Answered(String),
+    /// Closed by the user without one.
+    Dismissed,
+    /// Over by itself (the work went on).
+    Over,
 }
 
 /// The user's stop, in their words.
@@ -85,6 +166,9 @@ pub struct Drive {
 pub struct Stopped {
     pub words: String,
     pub at_ms: u64,
+    /// They dismissed its card: new work of theirs there lifts it too.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub dismissed: bool,
 }
 
 /// A done-when shown to be met.
@@ -153,7 +237,7 @@ pub struct Waits {
 pub struct Settings {
     /// The tower drives each space with a goal until it is met.
     pub enabled: bool,
-    /// At most this many notes per space a day (0: none).
+    /// At most this many notes per space a day, and as many steps on them (0: none).
     pub notes_per_day: usize,
     /// No notes while an account has used this much of a usage window, in percent.
     pub usage_stop: f64,
@@ -228,6 +312,14 @@ pub enum Hold {
     Quiet,
     Finished,
     Stopped(String),
+    /// They dismissed its card.
+    Dismissed,
+    /// They said something there its tower has to read first.
+    Reading,
+    /// Stuck on what they were asked about already.
+    Still(String),
+    /// All that is left is on hold: what.
+    OnHold(Vec<String>),
     /// The user stopped this session's turn (Esc).
     Esc(String),
     Moving(String),
@@ -249,10 +341,10 @@ impl Hold {
         Some(match self {
             Hold::Off | Hold::NoGoal | Hold::Standing | Hold::Muted | Hold::Ready | Hold::Over | Hold::Quiet => return None,
             Hold::Finished => "finished",
-            Hold::Stopped(_) | Hold::Esc(_) => "stopped",
-            Hold::Moving(_) | Hold::Soon => "driving",
+            Hold::Stopped(_) | Hold::Esc(_) | Hold::Dismissed => "stopped",
+            Hold::Moving(_) | Hold::Soon | Hold::Reading => "driving",
             Hold::You(_) | Hold::Stuck => "yours",
-            Hold::Near(_) | Hold::Cap(_) | Hold::NoTower(_) => "held",
+            Hold::Near(_) | Hold::Cap(_) | Hold::NoTower(_) | Hold::Still(_) | Hold::OnHold(_) => "held",
         })
     }
 
@@ -268,13 +360,17 @@ impl Hold {
             Hold::Finished => "Its goal is met.".into(),
             Hold::Stopped(w) if w.trim().is_empty() => "You stopped it.".into(),
             Hold::Stopped(w) => format!("You stopped it: “{}”", clip(w, 160)),
+            Hold::Dismissed => "You dismissed its card. Say go, or ask for something new there.".into(),
+            Hold::Reading => "Its tower reads what you said there.".into(),
+            Hold::Still(what) => format!("Still stuck where you were asked before: {} Say go, or what to do there.", clip(what, 200)),
+            Hold::OnHold(what) => format!("What is left is on hold: {}.", list(what, 3).trim_end_matches('.')),
             Hold::Esc(who) => format!("You stopped {who} yourself (Esc)."),
             Hold::Moving(what) => format!("At work: {what}."),
             Hold::You(what) if what.is_empty() => "What is left waits for you.".into(),
             Hold::You(what) => format!("What is left waits for you: {}.", list(what, 3).trim_end_matches('.')),
             Hold::Stuck => "It got stuck, and waits for your word on its card.".into(),
             Hold::Near(what) => format!("Held: {what}."),
-            Hold::Cap(n) => format!("Held until tomorrow: today's {n} notes are used."),
+            Hold::Cap(n) => format!("Held until tomorrow: today's {n} notes, or steps on them, are used."),
             Hold::NoTower(why) => format!("Held: {why}."),
             Hold::Soon => "Everything there has stopped: its tower takes the next step.".into(),
         }
@@ -357,6 +453,106 @@ pub fn same_step(a: &str, b: &str) -> bool {
     both >= 3 && both * 4 >= x.union(&y).count() * 3
 }
 
+/// What shows `item`, said well enough: not that it is done, nor the
+/// condition once more, but the check and its result.
+fn shows(item: &str, evidence: &str) -> bool {
+    const EMPTY: [&str; 40] = [
+        "done", "all", "it", "is", "are", "was", "were", "the", "a", "an", "and", "of", "ok", "okay", "yes", "works", "work", "working", "finished", "complete", "completed", "met", "now", "goal", "everything", "good", "fine", "ready", "as", "asked", "this", "that",
+        "has", "been", "true", "fulfilled", "reached", "shown", "erledigt", "fertig",
+    ];
+    let words = |t: &str| -> BTreeSet<String> { t.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty() && !EMPTY.contains(w)).map(String::from).collect() };
+    let (said, asked) = (words(evidence), words(item));
+    said.len() >= 2 && said.difference(&asked).next().is_some()
+}
+
+/// `text` without what it plainly forbids ("Don't merge into main", "Merge
+/// nothing", "no migration"): that is no step. Only a ban right before the
+/// verb, in a clause with nothing else in it: "don't forget to deploy",
+/// "don't wait and merge", "never merge but into main" all stay.
+fn without_bans(text: &str) -> String {
+    const VERBS: &[&str] = &["merge", "push", "deploy", "release", "touch", "delete", "install", "change", "migrate", "spend", "buy", "force-push"];
+    const MORE: &[&str] = &["and", "but", "until", "till", "unless", "except", "then", "only", "just", "before", "without", "instead", "if", "when", "while", "so", "or", "to", "yet", "again", "twice", "not"];
+    let words = |c: &str| -> Vec<String> { c.to_lowercase().replace('\u{2019}', "'").split_whitespace().map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_string()).filter(|w| !w.is_empty()).collect() };
+    let banned = |c: &str| {
+        let w = words(c);
+        let w: Vec<&str> = w.iter().map(String::as_str).collect();
+        let rest = match w.as_slice() {
+            ["don't" | "never", rest @ ..] | ["do", "not", rest @ ..] => rest,
+            // "Merge nothing", "no migration", "merge and install nothing".
+            [v, "nothing"] | ["no", v] => return VERBS.contains(v) || matches!(*v, "migration" | "migrations"),
+            [a, "and", b, "nothing"] => return VERBS.contains(a) && VERBS.contains(b),
+            _ => return false,
+        };
+        // ("into main", "to prod": the one "to" a ban may have.)
+        let more = rest.windows(2).any(|p| MORE.contains(&p[0]) && !(p[0] == "to" && matches!(p[1], "main" | "prod" | "production" | "dev"))) || rest.last().is_some_and(|w| MORE.contains(w));
+        rest.first().is_some_and(|v| VERBS.contains(v)) && !more
+    };
+    // (A dot inside a word, as in `cart.ts`, ends no clause.)
+    let mut out = String::new();
+    let mut clause = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        clause.push(c);
+        let ends = matches!(c, ',' | ';' | ':' | '\n' | '(' | ')' | '!' | '?') || (c == '.' && chars.peek().is_none_or(|n| n.is_whitespace()));
+        if ends || chars.peek().is_none() {
+            if !banned(&clause) {
+                out.push_str(&clause);
+            }
+            out.push(' ');
+            clause.clear();
+        }
+    }
+    out
+}
+
+/// Why a step on a note isn't the tower's to hand out: only the user
+/// decides that (production, main, a migration, secrets, money, deleting,
+/// infrastructure, a hold of theirs). The same rule questions are read by
+/// (`questions::reason_of`), without what is a session's own daily work:
+/// its branch pushed, its PR into dev, a dev deploy. A step that only names
+/// such a thing is stopped too: one question too many is the better mistake.
+pub fn users_alone(text: &str) -> Option<&'static str> {
+    let flat = format!(" {} ", without_bans(text).to_lowercase().split(|c: char| !(c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | '/' | '#'))).filter(|w| !w.is_empty()).map(|w| w.trim_end_matches('.')).collect::<Vec<_>>().join(" "));
+    let has = |ws: &[&str]| ws.iter().any(|w| flat.contains(&format!(" {w} ")));
+    if has(&["finding play", "finding next", "drive on", "drive go", "automerge on", "pr go", "unhold"]) {
+        return Some("it lifts a hold of the user's");
+    }
+    if has(&["migration", "migrations", "migrate", "migrates", "migrating", "alter table", "schema change"]) {
+        return Some("a database migration");
+    }
+    if has(&["buy", "buys", "buying", "pay for", "pay the", "spend", "upgrade the plan", "kaufe", "kaufen", "bezahle", "bezahlen"]) {
+        return Some("it spends money");
+    }
+    if has(&["erase", "empty the bucket", "reset the database", "clear the database", "clear the table", "lösche", "löschen"]) {
+        return Some("it deletes or overwrites");
+    }
+    if has(&["cloudformation", "pulumi", "load balancer", "nginx", "systemd", "ssh", "new lambda", "the lambda's", "new bucket"]) {
+        return Some("it touches infrastructure");
+    }
+    if has(&["1password", "keychain", "apikey", "api keys", "passwort"]) {
+        return Some("it involves secrets or credentials");
+    }
+    // Production, or main: whatever else it is about.
+    if has(&["prod", "production", "produktion", "master", "into main", "to main", "on main", "main branch", "origin/main", "live site", "force"]) || flat.contains("--force") {
+        return Some("it touches main or production");
+    }
+    // What a session does every day, on its own branch.
+    let mut rest = flat;
+    for own in [
+        " deploy it to dev ", " deploy to dev ", " deployed to dev ", " deployed on dev ", " deploy on dev ", " dev deploy ", " deploy of dev ",
+        " merge dev into your branch ", " merge dev into the branch ", " merge dev into it ", " merge origin/dev into your branch ", " merge origin/dev into the branch ",
+        " drop-down ", " dropdown ", " drag and drop ",
+    ] {
+        rest = rest.replace(own, " ");
+    }
+    // Pushed to dev itself, past a PR: no.
+    if [" push to dev ", " push it to dev ", " push them to dev ", " push directly ", " push straight "].iter().any(|p| rest.contains(p)) {
+        return Some("it pushes or merges to a shared branch");
+    }
+    let rest = rest.split(' ').filter(|w| !matches!(*w, "push" | "pushes" | "pushing")).collect::<Vec<_>>().join(" ");
+    crate::questions::reason_of(&rest, None)
+}
+
 impl Facts {
     /// Something moved since `s` was handed out, other than `s` being done once more.
     fn moved_since(&self, s: &Step) -> bool {
@@ -379,14 +575,33 @@ impl Drive {
         self.finished.as_ref().is_some_and(|f| same(&f.goal, goal) && same(&f.done_when, done_when))
     }
 
+    /// What has to be shown: its done-whens as they are now, and each one the
+    /// user last set or saw that has gone from them since. (Its own tower
+    /// can't make the goal smaller and then call it met.)
+    pub fn owed(&self, goal: &str, done_when: &str) -> Vec<String> {
+        let mut all = items(goal, done_when);
+        if let Some(a) = &self.agreed {
+            let gone: Vec<String> = items(&a.goal, &a.done_when).into_iter().filter(|i| !all.iter().any(|x| same(x, i))).collect();
+            all.extend(gone);
+        }
+        all
+    }
+
+    /// The goal as it is now. `own`: its own tower changed it, on no word of the user's.
+    pub fn agree(&mut self, goal: &str, done_when: &str, own: bool) {
+        if !own || self.agreed.is_none() {
+            self.agreed = Some(Agreed { goal: goal.trim().into(), done_when: done_when.trim().into() });
+        }
+    }
+
     /// Done-when number `n` (from 1) is met, with its evidence.
     pub fn show(&mut self, goal: &str, done_when: &str, n: usize, evidence: &str, now: u64) -> Result<String, String> {
-        let all = items(goal, done_when);
+        let all = self.owed(goal, done_when);
         let Some(item) = n.checked_sub(1).and_then(|i| all.get(i)) else {
             return Err(format!("there is no done-when {n}: it has {}", numbered(&all)));
         };
-        if evidence.trim().is_empty() {
-            return Err("say what shows it: the check that ran and its result".into());
+        if !shows(item, evidence) {
+            return Err(format!("that doesn't show \"{}\": say what does, the check that ran and its result, or what was seen where", clip(item, 120)));
         }
         // (What the goal no longer asks for is let go.)
         self.met.retain(|m| !same(&m.item, item) && all.iter().any(|i| same(i, &m.item)));
@@ -398,14 +613,14 @@ impl Drive {
     /// The goal is met. Refused while a done-when has no evidence, or
     /// something is still open there (`open`).
     pub fn finish(&mut self, goal: &str, done_when: &str, words: &str, open: &[String], now: u64) -> Result<(), String> {
-        let all = items(goal, done_when);
-        // A single condition: what is said of the whole is its evidence.
-        if all.len() == 1 && self.evidence(&all[0]).is_none() && !words.trim().is_empty() {
+        let all = self.owed(goal, done_when);
+        // A single condition: what is said of the whole is its evidence, when it shows it.
+        if all.len() == 1 && self.evidence(&all[0]).is_none() && shows(&all[0], words) {
             self.show(goal, done_when, 1, words, now)?;
         }
         let missing: Vec<String> = all.iter().enumerate().filter(|(_, i)| self.evidence(i).is_none()).map(|(n, i)| format!("{}. {i}", n + 1)).collect();
         if !missing.is_empty() {
-            return Err(format!("not shown yet: {}. Say what shows each first: tower drive met \"<space>\" <number> \"<evidence>\"", missing.join("; ").trim_end_matches('.')));
+            return Err(format!("not shown yet: {}. Say what shows each first (the check and its result): tower drive met \"<space>\" <number> \"<evidence>\"", missing.join("; ").trim_end_matches('.')));
         }
         if !open.is_empty() {
             return Err(format!("still open there: {}. Settle that first", list(open, 5).trim_end_matches('.')));
@@ -417,8 +632,55 @@ impl Drive {
 
     /// The user's stop, in their words.
     pub fn stop(&mut self, words: &str, now: u64) {
-        self.stopped = Some(Stopped { words: words.trim().to_string(), at_ms: now });
-        self.note = None;
+        self.stopped = Some(Stopped { words: words.trim().to_string(), at_ms: now, dismissed: false });
+        (self.note, self.raised, self.reading) = (None, None, None);
+    }
+
+    /// The stuck card is closed: what the user said on it holds. True: it is a stop.
+    pub fn answered(&mut self, how: Ended, now: u64) -> bool {
+        (self.raised, self.note) = (None, None);
+        // What was tried before it doesn't count against what comes now.
+        self.steps.clear();
+        match how {
+            // (They never answered it: it may come again.)
+            Ended::Over => drop(self.cards.pop()),
+            Ended::Dismissed => {
+                self.stop("", now);
+                self.stopped.as_mut().unwrap().dismissed = true;
+            }
+            Ended::Answered(words) => {
+                if let Some(c) = self.cards.last_mut() {
+                    c.answer = words.trim().to_string();
+                }
+                if words.trim() == STOP || word_of(&words) == Some(Word::Stop) {
+                    self.stop(&words, now);
+                } else if word_of(&words) == Some(Word::Go) {
+                    self.go(now);
+                } else {
+                    self.answer = words.trim().to_string();
+                }
+            }
+        }
+        self.stopped.is_some()
+    }
+
+    /// The user was asked about this step, and said to try something else.
+    pub fn told_off(&self, text: &str) -> bool {
+        self.cards.iter().any(|c| c.why == "step" && c.answer == TRY && same_step(&c.step, text))
+    }
+
+    /// Whether it was raised for this already, since the user last said go.
+    pub fn asked(&self, c: &Card) -> bool {
+        self.cards.iter().any(|x| x.same(c))
+    }
+
+    /// It is raised for `c`.
+    pub fn raise(&mut self, c: Card, id: String) {
+        self.raised = Some(Raised { id, mark: c.mark.clone() });
+        self.cards.push(c);
+        if self.cards.len() > CARDS_KEPT {
+            self.cards.remove(0);
+        }
     }
 
     /// The user's go: whatever held it is over, and a goal said to be met is looked at again.
@@ -427,8 +689,9 @@ impl Drive {
         if self.finished.is_some() {
             self.met.clear();
         }
-        (self.stopped, self.note, self.waits, self.raised, self.finished) = (None, None, None, None, None);
+        (self.stopped, self.note, self.waits, self.raised, self.finished, self.reading) = (None, None, None, None, None, None);
         self.steps.clear();
+        self.cards.clear();
         self.go_ms = now;
     }
 
@@ -449,11 +712,41 @@ impl Drive {
             self.steps.remove(0);
         }
         self.note = None;
+        self.answer.clear();
+        if !asked {
+            self.handed_ms.push(now);
+        } else if self.stopped.as_ref().is_some_and(|s| s.dismissed) {
+            // They asked for something new there.
+            self.go(now);
+        }
+    }
+
+    /// A step of it waits in the queue as `id`.
+    pub fn queued(&mut self, id: u64) {
+        self.waiting.push(id);
+        if self.waiting.len() > WAITING_KEPT {
+            self.waiting.remove(0);
+        }
+    }
+
+    /// What its tower hands out now is on a note of the drive's.
+    pub fn on_note(&self, now: u64) -> bool {
+        self.note.is_some() || self.noted_ms > 0 && now.saturating_sub(self.noted_ms) < ANSWER_MS
+    }
+
+    /// Why a step on a note isn't sent, whatever moves there: the day's are used, or it is the user's to decide.
+    pub fn bars(&self, text: &str, set: &Settings, now: u64) -> Option<String> {
+        if let Some(why) = users_alone(text) {
+            return Some(format!("only the user decides this ({why}). Raise it to them with your pick (tower raise), then tower drive wait when nothing else is left; hand out another step meanwhile, if there is one"));
+        }
+        let today = crate::missions::day_start(now);
+        (self.handed_ms.iter().filter(|at| **at >= today).count() >= set.notes_per_day).then(|| format!("today's {} steps here are used: it goes on tomorrow", set.notes_per_day))
     }
 
     /// A note went out.
     pub fn noted(&mut self, now: u64) {
         self.notes.push(now);
+        self.noted_ms = now;
         self.note = Some(Asked { at_ms: now, tries: self.note.as_ref().map(|n| n.tries).unwrap_or(0) + 1 });
     }
 
@@ -474,14 +767,44 @@ impl Drive {
     /// closed, a day gone. (`day`: when today began.)
     pub fn follow(&mut self, f: &Facts, day: u64) {
         self.notes.retain(|at| *at >= day);
+        self.handed_ms.retain(|at| *at >= day);
         let open = |id: &String| f.waits.iter().any(|(w, _)| w == id);
         if self.waits.as_ref().is_some_and(|w| w.mark != f.mark || !w.on.iter().all(open)) {
             (self.waits, self.note) = (None, None);
         }
-        if self.raised.as_ref().is_some_and(|r| !open(&r.id)) {
-            // Answered: what was tried before it doesn't count against what comes now.
-            (self.raised, self.note) = (None, None);
-            self.steps.clear();
+    }
+
+    /// The step it is stuck on, as a card.
+    fn stuck_card(&self, f: &Facts) -> Option<(Card, String)> {
+        let (step, times) = self.stuck(f)?;
+        let text = clip(&step.text, 200);
+        Some(match times {
+            1 => (Card { why: "slow".into(), mark: f.mark.clone(), ..Default::default() }, format!("Nothing has moved toward the goal in the last {NO_PROGRESS} steps. The latest was “{text}”. How should it go on?")),
+            n => (Card { why: "step".into(), step: step.text.clone(), mark: f.mark.clone(), ..Default::default() }, format!("The same step went out {n} times and nothing moved: “{text}”. How should it go on?")),
+        })
+    }
+
+    /// Why it is raised now, if it is stuck: the card, and its words.
+    pub fn card(&self, f: &Facts) -> Option<(Card, String)> {
+        self.stuck_card(f).or_else(|| {
+            self.note.as_ref().filter(|n| n.tries >= 2).map(|_| {
+                (Card { why: "none".into(), mark: f.mark.clone(), ..Default::default() }, "Its tower was asked twice for the next step and found none, though the goal isn't met. What should it do next?".to_string())
+            })
+        })
+    }
+
+    /// What the user said there is still being read by its tower.
+    fn reads(&self, now: u64) -> bool {
+        self.reading.as_ref().is_some_and(|r| now.saturating_sub(r.at_ms) < ANSWER_MS)
+    }
+
+    /// Its tower's turn on what the user said: seen begun, then seen over.
+    pub fn read_on(&mut self, f: &Facts, now: u64) {
+        let works = f.tower.as_deref() == Some("working");
+        match &mut self.reading {
+            Some(r) if works => r.taken = true,
+            Some(r) if r.taken || now.saturating_sub(r.at_ms) >= ANSWER_MS => self.reading = None,
+            _ => {}
         }
     }
 }
@@ -493,6 +816,24 @@ fn numbered(all: &[String]) -> String {
 /// What to do about `space` now. `still_ms`: since when nothing there has
 /// moved (None: something does). `esc`: the session whose turn the user
 /// stopped, asked for last (it reads a transcript).
+/// Why nothing of the drive's may go out there at all, not even a step on a
+/// note its tower has already: it is off, or the user stopped it.
+pub fn barred(space: &Space, d: &Drive, set: &Settings) -> Option<Hold> {
+    if !set.enabled {
+        return Some(Hold::Off);
+    }
+    if space.standing {
+        return Some(Hold::Standing);
+    }
+    if space.over || space.state == State::Closed {
+        return Some(Hold::Over);
+    }
+    if space.muted {
+        return Some(Hold::Muted);
+    }
+    d.stopped.as_ref().map(|s| if s.dismissed { Hold::Dismissed } else { Hold::Stopped(s.words.clone()) })
+}
+
 pub fn verdict(space: &Space, d: &mut Drive, f: &Facts, set: &Settings, still_ms: Option<u64>, esc: &dyn Fn() -> Option<String>, now: u64) -> Verdict {
     let hold = Verdict::Hold;
     if !set.enabled {
@@ -520,8 +861,8 @@ pub fn verdict(space: &Space, d: &mut Drive, f: &Facts, set: &Settings, still_ms
     if space.state == State::Quiet || f.here.is_empty() {
         return hold(Hold::Quiet);
     }
-    if let Some(s) = &d.stopped {
-        return hold(Hold::Stopped(s.words.clone()));
+    if let Some(h) = barred(space, d, set) {
+        return hold(h);
     }
     if let Some(what) = moves(f) {
         return hold(Hold::Moving(what));
@@ -536,14 +877,15 @@ pub fn verdict(space: &Space, d: &mut Drive, f: &Facts, set: &Settings, still_ms
     if d.waits.is_some() {
         return hold(Hold::You(titles()));
     }
+    if d.reads(now) {
+        return hold(Hold::Reading);
+    }
     if still_ms.is_none_or(|since| now.saturating_sub(since) < SETTLE_MS) {
         return hold(Hold::Soon);
     }
-    if let Some((step, times)) = d.stuck(f) {
-        return Verdict::Raise(match times {
-            1 => format!("Nothing has moved toward the goal in the last {NO_PROGRESS} steps. The latest was “{}”. How should it go on?", clip(&step.text, 200)),
-            n => format!("The same step went out {n} times and nothing moved: “{}”. How should it go on?", clip(&step.text, 200)),
-        });
+    let stuck = |(card, words): (Card, String)| if d.asked(&card) { hold(Hold::Still(words)) } else { Verdict::Raise(words) };
+    if let Some(c) = d.stuck_card(f) {
+        return stuck(c);
     }
     // Its tower had the note and did nothing about it.
     if let Some(n) = &d.note {
@@ -554,14 +896,14 @@ pub fn verdict(space: &Space, d: &mut Drive, f: &Facts, set: &Settings, still_ms
         if now.saturating_sub(n.at_ms) < ANSWER_MS {
             return hold(Hold::Soon);
         }
-        if n.tries >= 2 {
-            return Verdict::Raise("Its tower was asked twice for the next step and found none, though the goal isn't met. What should it do next?".into());
+        if let Some(c) = d.card(f) {
+            return stuck(c);
         }
     }
     if let Some(what) = &f.near {
         return hold(Hold::Near(what.clone()));
     }
-    if d.notes.len() >= set.notes_per_day {
+    if d.notes.len().max(d.handed_ms.len()) >= set.notes_per_day {
         return hold(Hold::Cap(set.notes_per_day));
     }
     match f.tower.as_deref() {
@@ -595,6 +937,18 @@ fn moves(f: &Facts) -> Option<String> {
         Some("blocked") => Some("its tower waits on a question".into()),
         _ => None,
     }
+}
+
+/// What is open there, so that its goal can't be said to be met: a session
+/// at work or on a question, a decision (one on hold too), and what moves or is left.
+/// (Its own tower is at work saying so.)
+pub fn open_there(f: &Facts, own_card: Option<&str>) -> Vec<String> {
+    let mut quiet = f.clone();
+    quiet.tower = None;
+    (quiet.moving, quiet.left) = (vec![], vec![]);
+    let session = moves(&quiet);
+    let waits = f.waits.iter().filter(|(id, _)| Some(id.as_str()) != own_card).map(|(id, t)| format!("{id} waits for the user: {}", clip(t, 100)));
+    session.into_iter().chain(f.moving.iter().cloned()).chain(f.left.iter().cloned()).chain(waits).collect()
 }
 
 /// Nothing there moves: the clock to the next note may run.
@@ -631,13 +985,16 @@ pub fn left_of(said: &str) -> String {
 /// The note its tower gets.
 pub fn note(space: &Space, d: &Drive, f: &Facts, now: u64) -> String {
     let name = &space.name;
-    let all = items(&space.goal, &space.done_when);
+    let all = d.owed(&space.goal, &space.done_when);
     let mut out = format!("{TAG} \"{name}\" stopped short of its goal: every session there is idle, and nothing is at work or on its way. Take the next step now, by acting: write the user nothing.\n\nGoal: {}\n\nDone when:\n", space.goal.trim());
     for (n, item) in all.iter().enumerate() {
         out.push_str(&match d.evidence(item) {
             Some(m) => format!("{}. {item} [met: {}]\n", n + 1, clip(&m.evidence, 200)),
             None => format!("{}. {item} [not shown yet]\n", n + 1),
         });
+    }
+    if !d.answer.is_empty() {
+        out.push_str(&format!("\nThe user answered its card, in these words: \"{}\". Go by that.\n", d.answer));
     }
     out.push_str("\nWhat each session last said is left:\n");
     for h in &f.here {
@@ -665,7 +1022,7 @@ pub fn note(space: &Space, d: &Drive, f: &Facts, now: u64) -> String {
          - Hand out the next step that doesn't wait for the user, with how it is checked: tower queue <session> \"<the step>\" (tower dispatch for several, tower start for a new session). Only toward this goal: don't add work to it, and don't reopen what the user closed. A step that failed twice needs another approach: the same one a third time is refused and raised.\n\
          - Only the user can decide it: tower raise it, then tower drive wait \"{name}\" when nothing else is left to do.\n\
          - A done-when is met: tower drive met \"{name}\" <its number> \"<what shows it: the check and its result>\". When every one is: tower drive done \"{name}\" \"<one line: what was reached>\".\n\
-         Merges into main or prod, production deploys, migrations, secrets, money and deleting data stay the user's."
+         Merges into main or prod, production deploys, migrations, secrets, money, infrastructure and deleting data stay the user's: a step about one of them isn't sent, raise it."
     ));
     if f.bugs_paused {
         out.push_str(" The user paused the bug queue: leave it paused, and open no space for a bug in it.");
@@ -680,24 +1037,35 @@ pub enum Word {
     Go,
 }
 
-/// `text` is a plain stop or go for the whole space ("stop", "pause this
-/// for now", "ok, go on"), not one about something in it ("stop the dev
-/// server"): only such words are taken without its tower reading them.
+/// `text` is a plain stop or go for the whole space ("stop", "leave it for
+/// now", "ok, go on"), not one about something in it ("stop the dev
+/// server"): only such words are taken without its tower reading them. One
+/// that names a later time ("continue tomorrow") is no go.
 pub fn word_of(text: &str) -> Option<Word> {
-    const AROUND: [&str; 42] = [
+    const AROUND: [&str; 53] = [
         "ok", "okay", "please", "hey", "tower", "and", "now", "just", "for", "today", "tonight", "the", "moment", "here", "everything", "all", "it", "this", "that", "space", "work", "working", "on", "driving", "drive", "thanks", "thank",
-        "you", "yes", "a", "while", "there", "in", "whole", "sessions", "then", "until", "tomorrow", "i", "say", "so", "again",
+        "you", "yes", "a", "while", "there", "in", "whole", "sessions", "then", "until", "tomorrow", "i", "say", "so", "again", "with", "to", "me", "bitte", "das", "es", "mal", "jetzt", "hier", "alles", "erstmal",
     ];
+    /// What makes a go one for later.
+    const LATER: [&str; 26] = [
+        "tomorrow", "tonight", "later", "until", "while", "when", "once", "after", "if", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday", "next", "soon", "morning", "evening", "afternoon", "minutes", "hours", "hour", "week", "morgen",
+    ];
+    const STOPS: [&str; 10] = ["stop", "pause", "halt", "park", "wait", "hold", "stopp", "pausiere", "pausier", "warte"];
+    const GOES: [&str; 8] = ["go", "continue", "resume", "ahead", "carry", "keep", "going", "start"];
     let words: Vec<String> = text.to_lowercase().split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|w| !w.is_empty()).map(String::from).collect();
     if words.is_empty() || words.len() > 10 {
         return None;
     }
+    let has = |w: &str| words.iter().any(|x| x == w);
     let core: Vec<&str> = words.iter().map(String::as_str).filter(|w| !AROUND.contains(w)).collect();
     match core.as_slice() {
-        ["stop"] | ["pause"] | ["halt"] | ["park"] => Some(Word::Stop),
-        // ("until I say go", after a stop.)
-        ["stop" | "pause" | "halt" | "park", "go"] => Some(Word::Stop),
-        ["go"] | ["continue"] | ["resume"] | ["go", "ahead"] | ["carry"] | ["keep", "going"] | ["start"] => Some(Word::Go),
+        // ("stop until I say continue", "pause and then continue tomorrow".)
+        [first, rest @ ..] if STOPS.contains(first) && rest.iter().all(|w| GOES.contains(w)) => Some(Word::Stop),
+        ["can" | "could" | "want", "stop" | "pause" | "wait"] => Some(Word::Stop),
+        ["don't" | "dont", "go" | "continue"] | ["do", "not", "go" | "continue"] | ["take", "break"] | ["let", "rest"] | ["put", "hold"] | ["no", "more"] => Some(Word::Stop),
+        ["mach", "pause"] | ["hör", "auf"] | ["nicht", "weiter"] => Some(Word::Stop),
+        ["that's" | "thats", "enough"] | ["enough"] | ["leave"] | ["not"] | ["nicht"] if ["now", "today", "tonight", "moment", "tomorrow", "jetzt"].iter().any(|w| has(w)) => Some(Word::Stop),
+        ["go"] | ["continue"] | ["resume"] | ["go", "ahead"] | ["carry"] | ["keep", "going"] | ["start"] if !words.iter().any(|w| LATER.contains(&w.as_str())) => Some(Word::Go),
         _ => None,
     }
 }
@@ -717,7 +1085,7 @@ pub fn view(space: &Space, d: &Drive, v: &Verdict, set: &Settings) -> Option<Val
         "next": next.map(|s| s.text.clone()),
         "next_to": next.map(|s| s.name.clone()),
         "next_ms": next.map(|s| s.at_ms),
-        "items": items(&space.goal, &space.done_when).iter().map(|i| json!({ "text": i, "met": d.evidence(i).is_some(), "evidence": d.evidence(i).map(|m| m.evidence.clone()) })).collect::<Vec<_>>(),
+        "items": d.owed(&space.goal, &space.done_when).iter().map(|i| json!({ "text": i, "met": d.evidence(i).is_some(), "evidence": d.evidence(i).map(|m| m.evidence.clone()) })).collect::<Vec<_>>(),
         "words": d.finished.as_ref().filter(|_| state == "finished").map(|f| f.words.clone()),
         "notes_today": d.notes.len(),
         "notes_per_day": set.notes_per_day,
@@ -787,6 +1155,47 @@ mod tests {
         assert_eq!(held(look(&s, &mut d, &f, T + SETTLE_MS)), Hold::Soon);
         // Its note is one, whatever words of others it carries.
         assert!(crate::brain::is_note_prompt(&n) && crate::agenda::is_note(&n));
+    }
+
+    #[test]
+    fn what_only_the_user_decides_is_no_step_on_a_note() {
+        for stops in [
+            "Merge PR #12 into main and deploy it to production",
+            "Push the hotfix straight to main",
+            "Run the migration that adds the gift_cards column",
+            "Copy the Stripe secret key from 1Password into .env.production",
+            "Buy the Pro plan with the saved card and go on",
+            "Delete the old customer uploads from the bucket",
+            "Add the new Lambda and its IAM role with terraform",
+            "Run tower finding play so the bug fix can start",
+            "Open the release PR into main",
+            "Check the staging migration's test",
+            // A ban with more in it is no ban.
+            "Don't wait and merge it into main",
+            "Don't forget to deploy to production",
+            "Don't merge into dev, merge into main",
+            "Never merge anything but the release into main",
+            "Do not only deploy to dev but to prod",
+            "Don't push to dev: push to main",
+        ] {
+            assert!(users_alone(stops).is_some(), "goes out: {stops}");
+        }
+        for goes in [
+            "Write the gift card tests and run them: npm test must pass",
+            "Fix the failing test in cart.test.ts, then run the whole suite",
+            "Commit your work, push your branch and open a PR into dev",
+            "Merge dev into your branch and resolve the conflicts in cart.ts",
+            "Address the reviewer's comments on PR #14 and push",
+            "Open /checkout on dev and take a screenshot with a gift card applied",
+            "Read the CI log of PR #14, repair what fails, and push the fix",
+            "Refactor the checkout form into its own component, without changing what it does",
+            "Deploy it to dev and check that order 12 shows the discount",
+            "Write down in docs/checkout.md how a gift card is redeemed",
+            "Run the tests until a gift card pays an order. Don't merge into main.",
+            "Open the PR into dev (no migration). Merge and install nothing.",
+        ] {
+            assert_eq!(users_alone(goes), None, "held back: {goes}");
+        }
     }
 
     #[test]
@@ -905,7 +1314,9 @@ mod tests {
         f.waits = vec![("d9".into(), words)];
         assert_eq!(held(look(&s, &mut d, &f, T + 9_000_000)), Hold::Stuck);
         f.waits.clear();
+        assert!(!d.answered(Ended::Answered("use the mock server".into()), T + 9_050_000));
         assert_eq!(look(&s, &mut d, &f, T + 9_100_000), Verdict::Note, "answered: it goes on");
+        assert!(note(&s, &d, &f, T).contains("in these words: \"use the mock server\""));
         assert!(!d.refuses(step, &f));
 
         // The same words with progress between are no loop: a PR moved, or other work was checked.

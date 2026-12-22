@@ -345,6 +345,10 @@ pub fn run() -> Result<()> {
     {
         let (r, p) = (reviews.clone(), prs.clone());
         sendq.on_send(std::sync::Arc::new(move |key: &str, session: &str| {
+            // A step a space's tower handed out on a drive note: not once the user stopped that space.
+            if let Some(space) = key.strip_prefix(crate::drive::KEY) {
+                return missions::driver().and_then(|d| d.halted(space, session)).map_or(sendq::Fresh::Keep, sendq::Fresh::Drop);
+            }
             if key.starts_with(crate::prs::ASK_KEY) { fresh_ask(&p, key) } else { r.fresh_push(key, session) }
         }));
     }
@@ -1176,10 +1180,27 @@ fn may_say_dev(action: &str, who: &crate::peers::Caller) -> Result<(), String> {
 fn may_drive(action: &str, who: &crate::peers::Caller) -> Result<(), String> {
     use crate::peers::Caller;
     match (action, who) {
-        ("status", _) | ("stop", Caller::Unknown) => Ok(()),
-        ("stop" | "go", w) => w.users_word().map_err(|e| format!("stopping a space, or driving it again, is the user's word. {e}")),
+        // (Switching it all off only adds a wait: anyone may.)
+        ("status" | "off", _) | ("stop", Caller::Unknown) => Ok(()),
+        ("stop" | "go" | "on", w) => w.users_word().map_err(|e| format!("stopping a space, or driving it again, is the user's word. {e}")),
         (_, Caller::Unknown) => Err("the tower can't tell who is calling: only the space's tower or the user says this".into()),
         _ => Ok(()),
+    }
+}
+
+/// Whose words the tower that hands out `t` is on: None, the user's; else
+/// whether it is a drive's note (Some(None): not known, as after a restart
+/// of the daemon, and never taken for the user's).
+fn on_whose(t: &crate::agenda::Tag) -> Option<Option<bool>> {
+    let turn = t.brain.as_deref().map(brain::turn_of).unwrap_or_default();
+    whose(turn, t.relay)
+}
+
+fn whose(turn: brain::Turn, relay: bool) -> Option<Option<bool>> {
+    match turn.user {
+        Some(true) if !relay => None,
+        None if !relay => Some(None),
+        _ => Some(Some(turn.drive)),
     }
 }
 
@@ -1570,8 +1591,19 @@ impl Daemon {
                 };
             }
             Request::Queue { action, session, text, id, after, start, tag, from } => {
-                if let Some(why) = Some(action.as_str()).filter(|a| matches!(*a, "add" | "start")).and_then(|a| self.refused_step(from.as_deref(), tag.as_ref(), if a == "start" { "" } else { &session }, &text)) {
+                if let Some(why) = Some(action.as_str()).filter(|a| matches!(*a, "add" | "start" | "may")).and_then(|a| self.refused_step(from.as_deref(), tag.as_ref(), if a == "start" { "" } else { &session }, &text)) {
                     return Response::err(why);
+                }
+                // (`may`: asked before a session is opened for it; `step`: handed out by `tower dispatch`.)
+                if action == "may" {
+                    return Response { ok: true, error: None, state: None };
+                }
+                if action == "step" {
+                    if let Some(tag) = Self::brain_tag(from.as_deref(), tag) {
+                        let name = crate::hc::get(&session).map(|t| crate::hc::spoken_name(&t)).unwrap_or_else(|| session.clone());
+                        self.step(id.unwrap_or(0), &session, &name, &text, &tag);
+                    }
+                    return Response { ok: true, error: None, state: None };
                 }
                 if action == "start" {
                     return match self.sendq.add_start(&session, &text, &start, &after) {
@@ -1897,12 +1929,22 @@ impl Daemon {
         if queue_id == 0 {
             return None;
         }
-        // What a brain hands out is the space's next step (`crate::drive`).
-        if let Some((t, space)) = tag.as_ref().and_then(|t| Some((t, Self::step_space(t, Self::space_at(session))?))) {
-            self.missions.driver().handed(&space, text, session, name, !t.relay, crate::history::now_ms());
-            missions::kick();
+        if let Some(t) = &tag {
+            self.step(queue_id, session, name, text, t);
         }
         self.agendas.register(crate::agenda::Reg { queue_id, session: session.into(), name: name.into(), text: text.into(), tag: tag.unwrap_or_default(), session_space: None })
+    }
+
+    /// What a brain hands out is the space's next step (`crate::drive`). One
+    /// on a note is looked at again as it goes in: the user may stop the space meanwhile.
+    fn step(&self, id: u64, session: &str, name: &str, text: &str, t: &crate::agenda::Tag) {
+        let Some(space) = Self::step_space(t, Self::space_at(session)) else { return };
+        let asked = on_whose(t).is_none();
+        if !asked {
+            self.sendq.set_key(id, &format!("{}{space}", crate::drive::KEY));
+        }
+        self.missions.driver().handed_as(&space, text, session, name, asked, id, crate::history::now_ms());
+        missions::kick();
     }
 
     fn space_at(session: &str) -> Option<String> {
@@ -1916,12 +1958,13 @@ impl Daemon {
         at.or_else(|| tag.space.clone()).or_else(|| tag.brain_space.clone())
     }
 
-    /// Why a brain's instruction isn't sent: the same step a third time with nothing moved.
+    /// Why a brain's instruction isn't sent (`Driver::judge`).
     fn refused_step(&self, from: Option<&str>, tag: Option<&crate::agenda::Tag>, session: &str, text: &str) -> Option<String> {
         // (What the user asks for goes out however often they ask.)
-        let tag = Self::brain_tag(from, tag.cloned()).filter(|t| t.relay)?;
+        let tag = Self::brain_tag(from, tag.cloned())?;
+        let on = on_whose(&tag)?;
         let space = Self::step_space(&tag, Self::space_at(session))?;
-        self.missions.driver().refuses(&space, text).err()
+        self.missions.driver().judge(&space, text, on, crate::history::now_ms()).err()
     }
 
     /// Who ran it, when a brain did (`from`: its terminal): which brain, its
@@ -2479,6 +2522,19 @@ mod tests {
         let unnamed: Vec<&str> = ["status", "stop", "go", "met", "done", "wait"].into_iter().filter(|a| may_drive(a, &Caller::Unknown).is_ok()).collect();
         assert_eq!(unnamed, ["status", "stop"]);
         assert!(may_drive("done", &on_a_note).is_ok(), "its space's tower says so on a note");
+    }
+
+    /// A tower whose turn isn't known (the daemon has just started) is never taken for the user.
+    #[test]
+    fn a_step_is_the_users_only_on_a_turn_known_to_be_theirs() {
+        let turn = |user, drive| brain::Turn { user, drive, ..Default::default() };
+        assert_eq!(whose(turn(Some(true), false), false), None);
+        assert_eq!(whose(turn(None, false), false), Some(None));
+        assert_eq!(whose(turn(Some(false), true), true), Some(Some(true)));
+        assert_eq!(whose(turn(Some(false), false), true), Some(Some(false)));
+        assert_eq!(whose(turn(Some(true), false), true), Some(Some(false)), "its hooks say a note went in since");
+        assert_eq!(brain::Turn::of_prompt("[drive] \"shop\" stopped short"), brain::Turn { note: true, user: Some(false), drive: true, ..Default::default() });
+        assert!(!brain::Turn::of_prompt("[voice] what is a [drive] note?").drive);
     }
 
     #[test]

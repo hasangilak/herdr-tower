@@ -12,7 +12,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
 use crate::agenda::{Ledger, TaskState};
-use crate::drive::{self, Drive, Facts, Here, Hold, Settings, Space, Verdict};
+use crate::drive::{self, Card, Drive, Ended, Facts, Here, Hold, Settings, Space, Verdict};
 use crate::hc::SessionStatus;
 use crate::missions::{self, Seen, State};
 use crate::prs::Pr;
@@ -33,6 +33,39 @@ pub trait Hands: Send + Sync {
     /// The user stopped its latest turn (Esc), after `since_ms`.
     fn stopped(&self, address: &str, since_ms: u64) -> bool;
     fn record(&self, space: &str, status: &str, text: &str);
+    /// How the card `id`, no longer open, ended.
+    fn ended(&self, _id: &str) -> Ended {
+        Ended::Dismissed
+    }
+    /// Tells the space's own tower that it is stopped (`note` asks it for a step).
+    fn tell(&self, _space: &str, _text: &str) {}
+    /// Takes these out of the send queue; what they were: "to web: …".
+    fn unqueue(&self, _ids: &[u64]) -> Vec<String> {
+        vec![]
+    }
+    /// Those of them that still wait there.
+    fn queued(&self, ids: &[u64]) -> Vec<u64> {
+        ids.to_vec()
+    }
+    /// The user put this decision on hold.
+    fn on_hold(&self, _id: &str) -> bool {
+        false
+    }
+}
+
+/// A hold as its tower reads it.
+fn why_held(h: &Hold) -> String {
+    match h {
+        Hold::Off => "driving is switched off".into(),
+        Hold::Muted => "the user muted this space".into(),
+        Hold::Standing => "it is a standing space now".into(),
+        Hold::Over => "the space is closed".into(),
+        Hold::Stopped(w) if w.trim().is_empty() => "the user stopped this space".into(),
+        Hold::Stopped(w) => format!("the user stopped this space (\"{}\")", crate::briefs::clip(w, 160)),
+        Hold::Dismissed => "the user dismissed the card about it, so it isn't driven until they say go or ask for something new there".into(),
+        Hold::Esc(who) => format!("the user stopped {who} themselves (Esc)"),
+        h => h.line(),
+    }
 }
 
 /// One look, as the missions have it.
@@ -236,7 +269,9 @@ impl Driver {
             let space = space_of(&s, name, m);
             let mut f = facts(l, name, m, &*self.hands, &mut lock(&self.inner).waiting);
             // It was stuck, and moved since: how to go on is no question any more.
+            let mut withdrawn = false;
             if let Some(r) = m.drive.raised.as_ref().filter(|r| r.mark != f.mark && f.waits.iter().any(|(id, _)| *id == r.id)) {
+                withdrawn = true;
                 self.hands.withdraw(&r.id, "the work there went on");
                 f.waits.retain(|(id, _)| *id != r.id);
             }
@@ -251,6 +286,13 @@ impl Driver {
             };
             let mut d = m.drive.clone();
             d.follow(&f, missions::day_start(l.now));
+            d.read_on(&f, l.now);
+            Self::agree(&mut d, &space, m);
+            // Its card is closed: what the user said on it.
+            let mut stopped = false;
+            if let Some(r) = d.raised.clone().filter(|r| !f.waits.iter().any(|(id, _)| *id == r.id)) {
+                stopped = d.answered(if withdrawn { Ended::Over } else { self.hands.ended(&r.id) }, l.now);
+            }
             let esc = || {
                 if let Some(known) = lock(&self.inner).esc.get(name) {
                     return known.clone();
@@ -259,7 +301,11 @@ impl Driver {
                 lock(&self.inner).esc.insert(name.clone(), who.clone());
                 who
             };
-            let v = drive::verdict(&space, &mut d, &f, &set, still, &esc, l.now);
+            let mut v = drive::verdict(&space, &mut d, &f, &set, still, &esc, l.now);
+            // (What they put on hold doesn't wait for them now.)
+            if matches!(v, Verdict::Hold(Hold::You(_) | Hold::Stuck)) && !f.waits.is_empty() && f.waits.iter().all(|(id, _)| self.hands.on_hold(id)) {
+                v = Verdict::Hold(Hold::OnHold(f.waits.iter().map(|(_, t)| t.clone()).collect()));
+            }
             if d != m.drive {
                 // (Unless a command changed it meanwhile: the next look sees it whole.)
                 self.update(name, |now| {
@@ -267,6 +313,19 @@ impl Driver {
                         *now = d.clone();
                     }
                 });
+            }
+            // Stopped, by whatever: what is still on its way there is taken back, and its tower told.
+            if stopped || d.note.is_some() || !d.waiting.is_empty() {
+                match self.barred(&space, &d, &set, &f.here) {
+                    Some(h) => self.halt(name, &h, stopped),
+                    None if !d.waiting.is_empty() => {
+                        let still = self.hands.queued(&d.waiting);
+                        if still != d.waiting {
+                            self.update(name, |now| now.waiting.retain(|id| still.contains(id) || !d.waiting.contains(id)));
+                        }
+                    }
+                    None => {}
+                }
             }
             if l.act {
                 self.act(&space, &d, &f, &v, l.now);
@@ -311,20 +370,73 @@ impl Driver {
                     Err(e) => eprintln!("[drive] {name}: its tower didn't take the note: {e:#}"),
                 }
             }
-            Verdict::Raise(words) => {
-                self.raise(space, d, words);
+            Verdict::Raise(_) => {
+                if let Some((card, words)) = d.card(f) {
+                    self.raise(space, d, card, &words);
+                }
             }
             Verdict::Hold(_) => {}
         }
     }
 
+    /// Why nothing of the drive's goes out there now: off, stopped, muted,
+    /// over, or a turn there the user stopped (Esc).
+    fn barred(&self, space: &Space, d: &Drive, set: &Settings, here: &[Here]) -> Option<Hold> {
+        drive::barred(space, d, set).or_else(|| here.iter().find(|h| self.hands.stopped(&h.address, d.go_ms)).map(|h| Hold::Esc(h.name.clone())))
+    }
+
+    /// The drive of `space` is stopped (`why`): its steps that still wait
+    /// are taken out of the queue, and its tower is told; when there was
+    /// nothing of it on its way, only if `always`. Sessions at work go on.
+    fn halt(&self, space: &str, why: &Hold, always: bool) {
+        let Some((asked, ids)) = self.update(space, |d| (d.note.take().is_some(), std::mem::take(&mut d.waiting))) else { return };
+        if !always && !asked && ids.is_empty() {
+            return;
+        }
+        let taken = self.hands.unqueue(&ids);
+        let mut text = format!("{} \"{space}\" is not driven now: {}. Hand out nothing more there on an earlier note; what is at work goes on.", drive::TAG, why_held(why));
+        if !taken.is_empty() {
+            text.push_str(&format!("\nTaken out of the queue, not sent:\n{}", taken.iter().map(|t| format!("- {}", crate::briefs::clip(t, 200))).collect::<Vec<_>>().join("\n")));
+        }
+        text.push_str("\nNothing to do or to answer.");
+        eprintln!("[drive] {space}: stopped, {} waiting step(s) taken back", taken.len());
+        self.hands.tell(space, &text);
+    }
+
+    /// The goal as the user last set or saw it (not as its own tower changed it on a note).
+    fn agree(d: &mut Drive, space: &Space, m: &missions::Mission) {
+        let own = m.goals.last().is_some_and(|g| g.by == missions::BY_NOTE);
+        let now = drive::Agreed { goal: space.goal.trim().into(), done_when: space.done_when.trim().into() };
+        if !space.goal.trim().is_empty() && d.agreed.as_ref() != Some(&now) {
+            d.agree(&space.goal, &space.done_when, own);
+        }
+    }
+
+    /// Why a drive's step waiting in the queue doesn't go in to `session` after all.
+    pub fn halted(&self, space: &str, session: &str) -> Option<String> {
+        let s = spaces::load_from(&self.ui);
+        let (name, m) = missions::of(&s, space)?;
+        let mut here = lock(&self.inner).facts.get(name).map(|f| f.here.clone()).unwrap_or_default();
+        if !here.iter().any(|h| h.address == session) {
+            here.push(Here { address: session.into(), name: session.into(), ..Default::default() });
+        }
+        self.barred(&space_of(&s, name, m), &m.drive, &self.hands.settings(), &here).map(|h| why_held(&h))
+    }
+
+    /// `tower drive off`: at once in every space.
+    fn all_off(&self) {
+        let s = spaces::load_from(&self.ui);
+        for (name, _) in s.missions.iter().filter(|(_, m)| m.drive.note.is_some() || !m.drive.waiting.is_empty()) {
+            self.halt(name, &Hold::Off, false);
+        }
+    }
+
     /// It is stuck: the user's word is asked for, once.
-    fn raise(&self, space: &Space, d: &Drive, words: &str) {
+    fn raise(&self, space: &Space, d: &Drive, card: Card, words: &str) {
         let steps: Vec<String> = d.steps.iter().rev().take(4).map(|s| format!("- to {}: {}", s.name, s.text)).collect();
         let detail = format!("Goal: {}\nDone when: {}\n\nThe latest steps:\n{}", space.goal, space.done_when, if steps.is_empty() { "- none".into() } else { steps.join("\n") });
         let id = self.hands.raise(&space.name, words, &detail);
-        let mark = lock(&self.inner).facts.get(&space.name).map(|f| f.mark.clone()).unwrap_or_default();
-        self.update(&space.name, |d| d.raised = Some(drive::Raised { id, mark }));
+        self.update(&space.name, |d| d.raise(card, id));
         self.hands.record(&space.name, "drive-stuck", words);
     }
 
@@ -342,35 +454,81 @@ impl Driver {
         drive::view(&space_of(s, name, m), &m.drive, &v, &self.hands.settings())
     }
 
-    /// A brain's instruction on a note of the tower's (never on the user's
-    /// words): `Err` when it is the same step a third time with nothing
-    /// moved, which is raised to the user instead.
+    /// `judge`, for a step on a note.
+    #[cfg(test)]
     pub fn refuses(&self, space: &str, text: &str) -> Result<(), String> {
+        self.judge(space, text, Some(false), crate::history::now_ms())
+    }
+
+    /// A brain's instruction on a note of the tower's (never on the user's
+    /// words): `Err`, with why, when it isn't sent. In a space the user
+    /// stopped nothing is. On a drive's note (`on`: its turn began with one,
+    /// None: that isn't known, as after a restart, and one went out there
+    /// today; or one went out a moment ago): not while the drive itself may
+    /// not go on, not what only the user decides, not past the day's cap.
+    /// And never the same step a third time with nothing moved: that is
+    /// raised to the user instead, once.
+    pub fn judge(&self, space: &str, text: &str, on: Option<bool>, now: u64) -> Result<(), String> {
         let s = spaces::load_from(&self.ui);
         let Some((name, m)) = missions::of(&s, space) else { return Ok(()) };
-        let sp = space_of(&s, name, m);
-        if !self.hands.settings().enabled || sp.goal.is_empty() || sp.standing {
+        let (sp, set) = (space_of(&s, name, m), self.hands.settings());
+        if sp.goal.is_empty() {
             return Ok(());
         }
-        let Some(f) = lock(&self.inner).facts.get(name).cloned() else { return Ok(()) };
+        let today = m.drive.noted_ms > 0 && now.saturating_sub(m.drive.noted_ms) < 24 * 3_600_000;
+        let on = on.unwrap_or(today) || m.drive.on_note(now);
+        let facts = lock(&self.inner).facts.get(name).cloned();
+        let bar = match drive::barred(&sp, &m.drive, &set) {
+            h @ Some(Hold::Stopped(_) | Hold::Dismissed) => h,
+            _ if !on => None,
+            // (Who is there isn't known yet, so neither is whose turn the user stopped.)
+            None if facts.is_none() => return Err("not sent: the tower has only just started and hasn't looked at this space yet. Try again in a minute".into()),
+            _ => self.barred(&sp, &m.drive, &set, facts.as_ref().map(|f| f.here.as_slice()).unwrap_or_default()),
+        };
+        if let Some(h) = bar {
+            return Err(format!("not sent: {}. Nothing goes out there on an earlier note; what is at work goes on", why_held(&h)));
+        }
+        if on && let Some(why) = m.drive.bars(text, &set, now) {
+            return Err(format!("not sent: {why}"));
+        }
+        let Some(f) = facts.filter(|_| set.enabled && !sp.standing) else { return Ok(()) };
+        let card = Card { why: "step".into(), step: text.to_string(), mark: f.mark.clone(), ..Default::default() };
+        if m.drive.told_off(text) {
+            return Err("not sent: the user was asked about this step and said to try something else. Take another approach".into());
+        }
         if !m.drive.refuses(text, &f) {
             return Ok(());
         }
+        if m.drive.asked(&card) {
+            return Err("not sent: this step went out twice again and nothing moved, and the user was asked about it already. Take another approach".into());
+        }
         if m.drive.raised.is_none() {
-            self.raise(&sp, &m.drive, &format!("The same step went out twice and nothing moved: “{}”. How should it go on?", crate::briefs::clip(text, 200)));
+            self.raise(&sp, &m.drive, card, &format!("The same step went out twice and nothing moved: “{}”. How should it go on?", crate::briefs::clip(text, 200)));
         }
         Err("not sent: this step went out twice already and nothing moved since. It is raised to the user; go on with another step, or another approach, if there is one".into())
     }
 
     /// A brain handed out `text`: on a note of the tower's, or (`asked`) on the user's words.
+    #[cfg(test)]
     pub fn handed(&self, space: &str, text: &str, session: &str, name: &str, asked: bool, now: u64) {
+        self.handed_as(space, text, session, name, asked, 0, now)
+    }
+
+    /// The same, waiting in the send queue as `id` (0: gone out already).
+    #[allow(clippy::too_many_arguments)]
+    pub fn handed_as(&self, space: &str, text: &str, session: &str, name: &str, asked: bool, id: u64, now: u64) {
         let s = spaces::load_from(&self.ui);
         let Some((key, m)) = missions::of(&s, space) else { return };
         if missions::goal_of(&s, key).is_empty() || m.standing {
             return;
         }
         let mark = lock(&self.inner).facts.get(key).map(|f| f.mark.clone()).unwrap_or_default();
-        self.update(key, |d| d.handed(text, session, name, &mark, asked, now));
+        self.update(key, |d| {
+            d.handed(text, session, name, &mark, asked, now);
+            if !asked && id > 0 {
+                d.queued(id);
+            }
+        });
         // (What the user asked for is in the record as their request.)
         if !asked {
             self.hands.record(key, "drive-step", &format!("{name}: {text}"));
@@ -383,17 +541,34 @@ impl Driver {
         let s = spaces::load_from(&self.ui);
         let Some((key, m)) = missions::of(&s, space) else { return };
         match drive::word_of(words) {
-            Some(drive::Word::Stop) if !missions::goal_of(&s, key).is_empty() && !m.standing => {
+            _ if missions::goal_of(&s, key).is_empty() || m.standing => {}
+            Some(drive::Word::Stop) => {
+                self.unraise(&m.drive, "you said to stop there");
                 self.update(key, |d| d.stop(words, now));
                 eprintln!("[drive] {key}: stopped by the user: {words}");
+                self.halt(key, &Hold::Stopped(words.into()), true);
             }
-            Some(drive::Word::Go) if m.drive.stopped.is_some() || m.drive.raised.is_some() => {
+            Some(drive::Word::Go) if m.drive.stopped.is_some() || m.drive.raised.is_some() || !m.drive.cards.is_empty() => {
                 self.unraise(&m.drive, "you said to go on");
-                self.update(key, |d| d.go(now));
+                self.go(&s, key, m, now);
                 eprintln!("[drive] {key}: the user says go");
             }
-            _ => {}
+            Some(drive::Word::Go) => {}
+            // It may be a stop in other words: nothing goes out until its tower has read it.
+            None => {
+                self.update(key, |d| d.reading = Some(drive::Reading { at_ms: now, taken: false }));
+            }
         }
+    }
+
+    /// The user's go: with the goal as it stands, which they have before them.
+    fn go(&self, s: &Spaces, key: &str, m: &missions::Mission, now: u64) {
+        let (goal, done_when) = (missions::goal_of(s, key).to_string(), m.done_when.clone());
+        self.update(key, |d| {
+            d.go(now);
+            d.agree(&goal, &done_when, false);
+        });
+        lock(&self.inner).esc.remove(key);
     }
 
     /// `tower drive status|met|done|wait|stop|go`. `session`: the plain
@@ -427,6 +602,13 @@ impl Driver {
                 .collect();
             return Ok(json!({ "enabled": set.enabled, "spaces": rows }));
         }
+        // (The switch itself is config.toml's.)
+        if matches!(action, "on" | "off") {
+            if action == "off" {
+                self.all_off();
+            }
+            return Ok(json!({ "next": "Kept." }));
+        }
         let names: Vec<String> = s.missions.iter().filter(|(_, m)| m.state != State::Closed && m.archived_ms.is_none()).map(|(n, _)| n.clone()).collect();
         // (Its whole name, or a part only one has: a stop never lands on another space.)
         let name = match spaces::resolve_only(space, &names) {
@@ -442,22 +624,27 @@ impl Driver {
         if goal.is_empty() {
             bail!("\"{name}\" has no goal: tower space goal \"{name}\" \"<the goal>\" --done-when \"<what counts as done>\"");
         }
-        let f = lock(&self.inner).facts.get(&name).cloned().unwrap_or_default();
+        let looked = lock(&self.inner).facts.get(&name).cloned();
+        let f = looked.clone().unwrap_or_default();
         let done_when = m.done_when.clone();
+        self.update(&name, |d| Self::agree(d, &space_of(&s, &name, m), m));
         let say = |r: Option<Result<String, String>>| -> Result<String> { r.context("the space is gone")?.map_err(|e| anyhow::anyhow!(e.replace("<space>", &name))) };
         let next = match action {
             "met" => {
                 let n = item.context("tower drive met <space> <number> \"<evidence>\"")?;
                 let it = say(self.update(&name, |d| d.show(&goal, &done_when, n, text, now)))?;
                 self.hands.record(&name, "drive-met", &format!("{it}: {}", text.trim()));
-                let left = drive::items(&goal, &done_when).len() - self.update(&name, |d| drive::items(&goal, &done_when).iter().filter(|i| d.evidence(i).is_some()).count()).unwrap_or(0);
+                let left = self.update(&name, |d| d.owed(&goal, &done_when).iter().filter(|i| d.evidence(i).is_none()).count()).unwrap_or(0);
                 match left {
                     0 => format!("Kept. Every done-when is shown: tower drive done \"{name}\" \"<one line>\" once nothing else is open there."),
                     n => format!("Kept. {n} still to show."),
                 }
             }
             "done" => {
-                let open: Vec<String> = f.moving.iter().chain(&f.left).cloned().collect();
+                if looked.is_none() {
+                    bail!("the tower has only just started and hasn't looked at \"{name}\" yet, so it can't tell what is open there: try again in a minute");
+                }
+                let open = drive::open_there(&f, m.drive.raised.as_ref().map(|r| r.id.as_str()));
                 say(self.update(&name, |d| d.finish(&goal, &done_when, text, &open, now).map(|_| String::new())))?;
                 self.unraise(&m.drive, "its goal is met");
                 self.hands.record(&name, "drive-done", text.trim());
@@ -468,8 +655,10 @@ impl Driver {
                 "Kept: no more notes until one of those is answered.".into()
             }
             "stop" => {
+                self.unraise(&m.drive, "you said to stop there");
                 self.update(&name, |d| d.stop(text, now));
                 self.hands.record(&name, "drive-stopped", text.trim());
+                self.halt(&name, &Hold::Stopped(text.into()), true);
                 format!("Not driven until the user says go: tower drive go \"{name}\"")
             }
             "go" => {
@@ -478,8 +667,7 @@ impl Driver {
                 if m.state == State::Ready && !done_when.trim().is_empty() {
                     spaces::update_in(&self.ui, |s| s.missions.get_mut(&name).map(|m| m.reopen_ready()));
                 }
-                self.update(&name, |d| d.go(now));
-                lock(&self.inner).esc.remove(&name);
+                self.go(&s, &name, m, now);
                 self.hands.record(&name, "drive-go", text.trim());
                 "Driven again.".to_string()
             }
@@ -488,7 +676,7 @@ impl Driver {
         let now_has = spaces::load_from(&self.ui);
         let mut v = json!({ "space": name, "next": next });
         if let Some(m) = now_has.missions.get(&name) {
-            v["items"] = json!(drive::items(&goal, &done_when).iter().map(|i| json!({ "text": i, "met": m.drive.evidence(i).is_some() })).collect::<Vec<_>>());
+            v["items"] = json!(m.drive.owed(&goal, &done_when).iter().map(|i| json!({ "text": i, "met": m.drive.evidence(i).is_some() })).collect::<Vec<_>>());
         }
         Ok(v)
     }
@@ -510,13 +698,42 @@ impl Hands for Live {
     }
 
     fn raise(&self, space: &str, text: &str, detail: &str) -> String {
-        let (raised, ..) = self.decisions.raise(crate::decisions::Raise { space: Some(space.into()), who: None, why: "waiting".into(), text: text.into(), detail: detail.into(), options: vec![] });
+        let opt = |label: &str, why: &str, pick| crate::decisions::Opt { label: label.into(), why: why.into(), pick, ..Default::default() };
+        let options = vec![opt(drive::TRY, "its tower takes another approach", true), opt(drive::STOP, "nothing more goes out there until you say go", false)];
+        let (raised, ..) = self.decisions.raise(crate::decisions::Raise { space: Some(space.into()), who: None, why: drive::STUCK.into(), text: text.into(), detail: detail.into(), options });
         eprintln!("[drive] {space}: raised ({}): {text}", raised.id);
         raised.id
     }
 
     fn withdraw(&self, id: &str, why: &str) {
         self.decisions.over(id, why);
+    }
+
+    fn ended(&self, id: &str) -> Ended {
+        use crate::decisions::State as S;
+        match self.decisions.get(id) {
+            Some(d) if d.state == S::Answered => Ended::Answered(d.answer),
+            Some(d) if d.state == S::Dismissed => Ended::Dismissed,
+            _ => Ended::Over,
+        }
+    }
+
+    fn tell(&self, space: &str, text: &str) {
+        if let Err(e) = super::brains::note_own(space, text) {
+            eprintln!("[drive] {space}: its tower wasn't told: {e:#}");
+        }
+    }
+
+    fn unqueue(&self, ids: &[u64]) -> Vec<String> {
+        super::sendq::take_back(ids)
+    }
+
+    fn queued(&self, ids: &[u64]) -> Vec<u64> {
+        super::sendq::still_queued(ids)
+    }
+
+    fn on_hold(&self, id: &str) -> bool {
+        self.decisions.get(id).is_some_and(|d| d.hold.is_some())
     }
 
     fn said(&self, address: &str) -> String {
@@ -555,6 +772,13 @@ pub(super) mod tests {
         pub deaf: Mutex<bool>,
         pub esc: Mutex<Vec<String>>,
         pub off: Mutex<bool>,
+        /// What the user answered on its card (None: they dismissed it).
+        pub answer: Mutex<Option<String>>,
+        /// What its tower was told of a stop.
+        pub told: Mutex<Vec<String>>,
+        /// The send queue.
+        pub queue: Mutex<Vec<u64>>,
+        pub held: Mutex<bool>,
     }
 
     impl Hands for Fake {
@@ -583,6 +807,24 @@ pub(super) mod tests {
             lock(&self.esc).iter().any(|a| a == address)
         }
         fn record(&self, _: &str, _: &str, _: &str) {}
+        fn ended(&self, _: &str) -> Ended {
+            lock(&self.answer).clone().map_or(Ended::Dismissed, Ended::Answered)
+        }
+        fn tell(&self, _: &str, text: &str) {
+            lock(&self.told).push(text.into());
+        }
+        fn unqueue(&self, ids: &[u64]) -> Vec<String> {
+            let mut q = lock(&self.queue);
+            let out = ids.iter().filter(|id| q.contains(id)).map(|id| format!("to web: step {id}")).collect();
+            q.retain(|id| !ids.contains(id));
+            out
+        }
+        fn queued(&self, ids: &[u64]) -> Vec<u64> {
+            ids.iter().copied().filter(|id| lock(&self.queue).contains(id)).collect()
+        }
+        fn on_hold(&self, _: &str) -> bool {
+            *lock(&self.held)
+        }
     }
 
     /// A space "shop" with two done-whens, one session (t5) and its own tower.
@@ -745,9 +987,318 @@ pub(super) mod tests {
         let now = s.settle(T + 600_000);
         assert_eq!((s.notes(), s.view()["state"].as_str()), (0, Some("yours")));
         s.waits.clear();
+        *lock(&s.hands.answer) = Some("ask the API team for the fixture".into());
         s.settle(now + 600_000);
         assert_eq!(s.notes(), 1);
         assert!(s.d.refuses("shop", step).is_ok());
+    }
+
+    const STEP: &str = "Fix the failing gift card test in cart.test.ts";
+
+    /// Stuck on STEP, its card (d1) open.
+    fn stuck(tag: &str) -> Shop {
+        let mut s = Shop::new(tag);
+        s.look(T);
+        for i in 0..2 {
+            s.d.handed("shop", STEP, "t5", "web", false, T + i);
+        }
+        assert!(s.d.refuses("shop", STEP).is_err());
+        s.waits = vec![("d1".into(), "How should it go on?".into())];
+        s.look(T + 1_000);
+        assert_eq!(s.view()["state"], "yours");
+        s
+    }
+
+    impl Shop {
+        /// The daemon starts again: only what is on disk is left.
+        fn restart(&mut self) {
+            self.d = Driver::new(self.d.ui.clone(), self.hands.clone());
+        }
+
+        /// The card is closed: with these words, or dismissed.
+        fn closes(&mut self, answer: Option<&str>) {
+            *lock(&self.hands.answer) = answer.map(String::from);
+            self.waits.clear();
+        }
+    }
+
+    /// What the user says on the stuck card holds, over a restart too.
+    #[test]
+    fn the_stuck_cards_answer_is_followed() {
+        let hour = 3_600_000;
+        for restart in [false, true] {
+            let tag = |t: &str| format!("card-{t}-{restart}");
+            // Its own stop, a stop in words, one left for later: not driven, its tower told once.
+            for (n, words) in [drive::STOP, "stop", "leave it for now", "that's enough for today"].iter().enumerate() {
+                let mut s = stuck(&tag(&format!("stop{n}")));
+                s.closes(Some(words));
+                if restart {
+                    s.restart();
+                }
+                for h in 1..4 {
+                    s.settle(T + h * hour);
+                }
+                assert_eq!((s.notes(), s.view()["state"].as_str(), lock(&s.hands.told).len()), (0, Some("stopped"), 1), "{words}");
+                s.d.heard("shop", "go on", T + 5 * hour);
+                s.settle(T + 5 * hour);
+                assert_eq!(s.notes(), 1, "{words}: until they say go");
+            }
+            // Dismissed: a stop too; new work of theirs there lifts it.
+            let mut s = stuck(&tag("dismissed"));
+            s.closes(None);
+            if restart {
+                s.restart();
+            }
+            for h in 1..4 {
+                s.settle(T + h * hour);
+            }
+            assert_eq!((s.notes(), lock(&s.hands.raised).len(), s.view()["line"].as_str()), (0, 1, Some("You dismissed its card. Say go, or ask for something new there.")));
+            s.d.handed("shop", "Add a refund button", "t5", "web", true, T + 5 * hour);
+            s.settle(T + 5 * hour);
+            assert_eq!(s.notes(), 1);
+            // Their own words, and "Try something else": in the next note as they were said, once.
+            for (n, words) in ["use the other provider, \"Acme\"", drive::TRY].iter().enumerate() {
+                let mut s = stuck(&tag(&format!("words{n}")));
+                s.closes(Some(words));
+                s.look(T + 2_000);
+                if restart {
+                    s.restart();
+                }
+                let now = s.settle(T + hour);
+                assert_eq!(s.notes(), 1);
+                assert!(lock(&s.hands.notes)[0].1.contains(&format!("in these words: \"{words}\"")), "{}", lock(&s.hands.notes)[0].1);
+                assert_eq!(s.d.refuses("shop", STEP).is_err(), *words == drive::TRY, "told to try something else: not that step again");
+                s.d.handed("shop", "Write the refunds and run their tests", "t5", "web", false, now + 1);
+                s.settle(now + hour);
+                assert!(!lock(&s.hands.notes)[1].1.contains(words), "said once");
+            }
+        }
+    }
+
+    /// Stuck on the same again after they answered: no second card.
+    #[test]
+    fn the_same_card_never_comes_twice_for_the_same_reason() {
+        let mut s = stuck("twice");
+        s.closes(Some("ask Jo about it"));
+        s.look(T + 2_000);
+        for i in 0..2 {
+            assert!(s.d.refuses("shop", STEP).is_ok());
+            s.d.handed("shop", STEP, "t5", "web", false, T + 3_000 + i);
+        }
+        assert!(s.d.refuses("shop", STEP).unwrap_err().contains("asked about it already"));
+        s.settle(T + 600_000);
+        assert_eq!((lock(&s.hands.raised).len(), s.view()["state"].as_str()), (1, Some("held")));
+        assert!(s.view()["line"].as_str().unwrap().starts_with("Still stuck where you were asked before"));
+        // They say go: a fresh start.
+        s.d.heard("shop", "go on", T + 700_000);
+        s.settle(T + 800_000);
+        assert_eq!(s.notes(), 1);
+    }
+
+    /// Each kind of stop takes back what waits, tells its tower once, and
+    /// holds a step on the note it has already; a restart in between or not.
+    #[test]
+    fn a_stop_of_any_kind_holds_for_everything_not_yet_sent() {
+        type Stop = fn(&mut Shop, u64);
+        let stops: [(&str, Stop, &str); 6] = [
+            ("button", |s, now| drop(s.ask("stop", None, "", now).unwrap()), "the user stopped this space"),
+            ("words", |s, now| s.d.heard("shop", "wait", now), "the user stopped this space (\"wait\")"),
+            ("off", |s, now| { *lock(&s.hands.off) = true; s.ask("off", None, "", now).unwrap(); }, "driving is switched off"),
+            ("mute", |s, _| drop(spaces::update_in(&s.d.ui, |x| spaces::set_mute(x, "shop", true))), "the user muted this space"),
+            ("esc", |s, _| lock(&s.hands.esc).push("t5".into()), "the user stopped web themselves (Esc)"),
+            ("closed", |s, _| drop(spaces::update_in(&s.d.ui, |x| x.missions.get_mut("shop").unwrap().state = State::Closed)), "the space is closed"),
+        ];
+        for (what, stop, why) in stops {
+            for restart in [false, true] {
+                let mut s = Shop::new(&format!("halt-{what}-{restart}"));
+                let now = s.settle(T);
+                assert_eq!(s.notes(), 1);
+                // Two steps of it wait to go in, and one the user asked for.
+                *lock(&s.hands.queue) = vec![7, 8, 9];
+                s.d.handed_as("shop", "Write the tests", "t5", "web", false, 7, now + 1);
+                s.d.handed_as("shop", "Then the docs", "t5", "web", false, 8, now + 2);
+                s.d.handed_as("shop", "Rename the button", "t5", "web", true, 9, now + 3);
+                s.look(now + 1_000);
+                assert_eq!(s.d.halted("shop", "t5"), None);
+                stop(&mut s, now + 2_000);
+                if restart {
+                    s.restart();
+                    s.look(now + 2_500);
+                }
+                assert!(s.d.halted("shop", "t5").is_some_and(|w| w.starts_with(why)), "{what}: held as it goes in, before any look");
+                assert!(s.d.refuses("shop", "Write the refunds").unwrap_err().contains(why), "{what}");
+                s.look(now + 3_000);
+                s.look(now + 60_000);
+                assert_eq!(*lock(&s.hands.queue), [9], "{what}: its own steps only");
+                let told = lock(&s.hands.told).clone();
+                assert!(told.len() == 1 && told[0].contains(why) && told[0].contains("- to web: step 7") && told[0].contains("Nothing to do"), "{what}: {told:?}");
+            }
+        }
+    }
+
+    /// After a restart nobody knows whose words its tower is on: what a note
+    /// of hours ago let it hand out is judged all the same.
+    #[test]
+    fn a_step_of_a_turn_nobody_knows_is_judged_as_on_the_last_note() {
+        let mut s = Shop::new("unknown");
+        let noted = s.settle(T);
+        s.d.handed("shop", "Write the refunds and run their tests", "t5", "web", false, noted + 1);
+        let later = noted + 3_600_000;
+        s.restart();
+        s.tower = "working";
+        s.look(later);
+        let deploys = "Deploy it to production";
+        assert!(s.d.judge("shop", deploys, None, later).unwrap_err().contains("only the user decides this"));
+        assert!(s.d.judge("shop", deploys, Some(false), later).is_ok(), "another note's turn, an hour after");
+        *lock(&s.hands.off) = true;
+        assert!(s.d.judge("shop", "Write the refunds", None, later).unwrap_err().contains("driving is switched off"));
+        // Never driven: nothing to judge it by.
+        let s = Shop::new("undriven");
+        s.look(T);
+        assert!(s.d.judge("shop", deploys, None, T).is_ok());
+    }
+
+    /// Stopped on its card, sent on again, stuck on the same: a new card, not the old answer.
+    #[test]
+    fn an_old_answer_is_never_taken_for_a_new_card() {
+        let shared = crate::daemon::state::Shared::new(crate::daemon::state::State::new("ptt", "test", "test"));
+        let live = Live { decisions: super::super::decisions::Decisions::new(shared) };
+        let words = "The same step went out twice and nothing moved: “x”. How should it go on?";
+        let first = live.raise("shop", words, "Goal: Gift cards");
+        live.decisions.answered(&first, drive::STOP);
+        assert_eq!(live.ended(&first), Ended::Answered(drive::STOP.into()));
+        let second = live.raise("shop", words, "Goal: Gift cards");
+        assert!(second != first && live.decisions.get(&second).unwrap().closed_ms.is_none());
+        live.decisions.dismiss(&second).unwrap();
+        assert_eq!(live.ended(&second), Ended::Dismissed);
+        let third = live.raise("shop", words, "Goal: Gift cards");
+        live.withdraw(&third, "the work there went on");
+        assert_eq!(live.ended(&third), Ended::Over);
+    }
+
+    /// How often the gate stops what towers really hand out: counts only.
+    /// `HERDER_TOWER_AGENDAS=<a copy of agendas.json> cargo test how_often_the_gate_stops -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "reads a copy of a real ledger, given at run time"]
+    fn how_often_the_gate_stops() {
+        let ledger = Ledger::load_from(Path::new(&std::env::var("HERDER_TOWER_AGENDAS").unwrap()));
+        let mut why: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut all = 0;
+        for t in ledger.agendas.iter().flat_map(|a| &a.tasks) {
+            all += 1;
+            *why.entry(drive::users_alone(&t.instruction).unwrap_or("goes out")).or_default() += 1;
+        }
+        println!("{all} instructions: {why:#?}");
+    }
+
+    /// Not while anything there is open, not before a look, and not on "done".
+    #[test]
+    fn done_says_what_is_open_and_takes_no_empty_evidence() {
+        let mut s = Shop::new("done-open");
+        s.look(T);
+        for empty in ["done", "it is done", "all works now", "The tests pass", "tests pass, done"] {
+            assert!(s.ask("met", Some(2), empty, T).unwrap_err().to_string().contains("doesn't show"), "{empty}");
+        }
+        s.ask("met", Some(1), "order 12 paid with a gift card", T).unwrap();
+        s.ask("met", Some(2), "npm test: 40 passed", T).unwrap();
+        let refused = |s: &Shop| s.ask("done", None, "all of it", T + 9_000).unwrap_err().to_string();
+        s.status = "working";
+        s.look(T + 1_000);
+        assert!(refused(&s).contains("still open there: web is working"));
+        s.status = "blocked";
+        s.look(T + 2_000);
+        assert!(refused(&s).contains("web waits on a question"));
+        s.status = "done";
+        s.waits = vec![("d4".into(), "Which card provider?".into())];
+        s.look(T + 3_000);
+        assert!(refused(&s).contains("d4 waits for the user: Which card provider?"));
+        s.waits.clear();
+        s.restart();
+        assert!(refused(&s).contains("hasn't looked"));
+        // Its tower is at work saying so: that isn't in its way.
+        s.tower = "working";
+        s.look(T + 4_000);
+        s.ask("done", None, "all of it", T + 9_000).unwrap();
+        // One condition: the closing words are its evidence, if they are any.
+        let one = Shop::new("done-one");
+        spaces::update_in(&one.d.ui, |x| missions::goal_by(x, "shop", None, Some("Its tests pass"), &Change::by("you"), T));
+        one.look(T);
+        assert!(one.ask("done", None, "done", T).unwrap_err().to_string().contains("not shown yet: 1. Its tests pass"));
+        one.ask("done", None, "npm test: 40 passed, 0 failed", T).unwrap();
+    }
+
+    /// Its tower makes the goal smaller on a note: what the user set is still owed. On their word it isn't.
+    #[test]
+    fn a_goal_its_own_tower_made_smaller_is_still_the_users() {
+        for (by, met) in [(missions::BY_NOTE, false), ("tower", true), ("you", true), ("request", true)] {
+            let mut s = Shop::new(&format!("smaller-{by}"));
+            let now = s.settle(T);
+            spaces::update_in(&s.d.ui, |x| missions::goal_by(x, "shop", None, Some("The form is there"), &Change::by(by), now));
+            s.restart();
+            s.look(now + 1_000);
+            let shown = s.ask("done", None, "opened /checkout on dev: the form shows", now + 2_000);
+            assert_eq!(shown.is_ok(), met, "{by}: {shown:?}");
+            if !met {
+                assert!(shown.unwrap_err().to_string().contains("A gift card pays an order"));
+                // They see it, and say go: it is theirs.
+                s.ask("go", None, "", now + 3_000).unwrap();
+                s.look(now + 4_000);
+                s.ask("done", None, "opened /checkout on dev: the form shows", now + 5_000).unwrap();
+            }
+        }
+    }
+
+    /// Words that are no plain stop or go: nothing goes out until its tower has read them.
+    #[test]
+    fn what_the_user_says_there_is_read_first() {
+        let mut s = Shop::new("read");
+        s.look(T);
+        s.d.heard("shop", "stop it now, I'll look at it tomorrow", T + 1_000);
+        s.look(T + STILL + 2_000);
+        assert_eq!((s.notes(), s.view()["line"].as_str()), (0, Some("Its tower reads what you said there.")));
+        s.tower = "working";
+        s.look(T + STILL + 20_000);
+        s.tower = "ready";
+        s.settle(T + STILL + 40_000);
+        assert_eq!(s.notes(), 1, "read, and it said nothing of a stop");
+        // After a stop, "continue tomorrow" is no go.
+        let s = Shop::new("later");
+        s.d.heard("shop", "pause this for now", T);
+        s.d.heard("shop", "continue tomorrow", T + 1_000);
+        s.settle(T + 3_600_000);
+        assert_eq!((s.notes(), s.view()["state"].as_str()), (0, Some("stopped")));
+    }
+
+    /// The day's steps count as its notes do; said in the view, on no card.
+    #[test]
+    fn the_days_cap_counts_steps_too() {
+        let s = Shop::new("cap");
+        let now = s.settle(T);
+        for i in 0..24 {
+            assert!(s.d.refuses("shop", &format!("Write test number{i} of part{i}")).is_ok(), "{i}");
+            s.d.handed("shop", &format!("Write test number{i} of part{i}"), "t5", "web", false, crate::history::now_ms().max(now) + i);
+        }
+        assert!(s.d.judge("shop", "Write one more", Some(true), now + 60).unwrap_err().contains("today's 24 steps here are used"));
+        let mut d = spaces::load_from(&s.d.ui).missions["shop"].drive.clone();
+        d.steps.clear();
+        s.d.update("shop", |x| *x = d);
+        s.settle(now + 600_000);
+        assert_eq!((s.notes(), s.view()["state"].as_str(), lock(&s.hands.raised).len()), (1, Some("held"), 0));
+        assert!(s.view()["line"].as_str().unwrap().starts_with("Held until tomorrow"));
+    }
+
+    /// What is only on hold doesn't wait for the user.
+    #[test]
+    fn a_decision_on_hold_is_no_waits_for_you() {
+        let mut s = Shop::new("onhold");
+        s.waits = vec![("d1".into(), "Which card provider?".into())];
+        s.look(T);
+        s.ask("wait", None, "", T).unwrap();
+        s.look(T + 1_000);
+        assert_eq!(s.view()["state"], "yours");
+        *lock(&s.hands.held) = true;
+        s.look(T + 2_000);
+        assert_eq!((s.view()["state"].as_str(), s.view()["line"].as_str()), (Some("held"), Some("What is left is on hold: Which card provider?.")));
     }
 
     #[test]
@@ -815,5 +1366,326 @@ pub(super) mod tests {
         *lock(&s.hands.off) = true;
         s.settle(T + 600_000);
         assert_eq!((s.notes(), s.view()), (0, Value::Null));
+    }
+
+    // ---- third review of #52 ----
+
+    fn r52_steps_go_out(tag: &str, stop: impl Fn(&mut Shop, u64)) -> bool {
+        let mut s = Shop::new(tag);
+        let now = s.settle(T);
+        assert_eq!(s.notes(), 1, "its tower has the note");
+        stop(&mut s, now + 5_000);
+        s.look(now + 6_000);
+        // Its tower answers the note a moment later.
+        s.d.refuses("shop", "Write the gift card tests and run them").is_ok()
+    }
+
+    /// The note is out, then the user stops the space (or turns driving off, or mutes it):
+    /// what its tower hands out on that note must not go to a session any more.
+    #[test]
+    fn r52_a_step_on_a_note_from_before_the_stop_is_not_sent() {
+        let out: Vec<&str> = [
+            ("stop, its button", r52_steps_go_out("r52-stop", |s, now| drop(s.ask("stop", None, "", now).unwrap()))),
+            ("stop, in words", r52_steps_go_out("r52-heard", |s, now| s.d.heard("shop", "pause this for now", now))),
+            ("tower drive off", r52_steps_go_out("r52-off", |s, _| *lock(&s.hands.off) = true)),
+            ("muted", r52_steps_go_out("r52-mute", |s, _| drop(spaces::update_in(&s.d.ui, |x| spaces::set_mute(x, "shop", true))))),
+            ("Esc in its session", r52_steps_go_out("r52-esc", |s, _| lock(&s.hands.esc).push("t5".into()))),
+        ]
+        .into_iter()
+        .filter_map(|(what, sent)| sent.then_some(what))
+        .collect();
+        assert!(out.is_empty(), "sent all the same after: {out:?}");
+    }
+
+    /// `done` while something there isn't over: a session at work or on a question, a decision open, a task after a restart.
+    #[test]
+    fn r52_the_goal_is_not_met_while_something_there_is_open() {
+        let shown = |s: &Shop, now: u64| {
+            s.ask("met", Some(1), "order 12 paid with a gift card", now).unwrap();
+            s.ask("met", Some(2), "npm test: 40 passed", now).unwrap();
+        };
+        let mut taken = vec![];
+        for status in ["working", "blocked"] {
+            let mut s = Shop::new(&format!("r52-done-{status}"));
+            shown(&s, T);
+            s.status = if status == "working" { "working" } else { "blocked" };
+            s.look(T + 1_000);
+            if s.ask("done", None, "all of it", T + 2_000).is_ok() {
+                taken.push(format!("a session is {status}"));
+            }
+        }
+        let mut s = Shop::new("r52-done-waits");
+        shown(&s, T);
+        s.waits = vec![("d1".into(), "Which card provider?".into())];
+        s.look(T + 1_000);
+        if s.ask("done", None, "all of it", T + 2_000).is_ok() {
+            taken.push("a question waits for the user".into());
+        }
+        let mut s = Shop::new("r52-done-restart");
+        s.ledger.register(&Reg { queue_id: 1, session: "t5".into(), name: "web".into(), text: "Write the refunds".into(), tag: Tag { space: Some("shop".into()), ..Default::default() }, session_space: Some("shop".into()) }, &crate::agenda::Heard::default(), T);
+        shown(&s, T);
+        s.look(T + 1_000);
+        assert!(s.ask("done", None, "all of it", T + 2_000).is_err(), "a task runs");
+        // The daemon starts again: nothing looked at yet.
+        s.d = Driver::new(s.d.ui.clone(), s.hands.clone());
+        if s.ask("done", None, "all of it", T + 3_000).is_ok() {
+            taken.push("a task runs, right after a restart".into());
+        }
+        assert!(taken.is_empty(), "said to be met though: {taken:#?}");
+    }
+
+    /// The stuck card dismissed, or answered with a stop: it doesn't come back by itself.
+    #[test]
+    fn r52_a_stuck_card_the_user_waves_away_stays_away() {
+        let mut s = Shop::new("r52-card");
+        let mut now = T;
+        let mut cards = 0;
+        for _ in 0..6 {
+            // Its tower tries and nothing moves; or finds nothing to do.
+            now = s.settle(now + 1_000);
+            for _ in 0..3 {
+                now += drive::ANSWER_MS;
+                s.look(now);
+            }
+            let raised = lock(&s.hands.raised).len();
+            if raised > cards {
+                cards = raised;
+                s.waits = vec![(format!("d{raised}"), "stuck".into())];
+                s.look(now + 1_000);
+                // Dismissed.
+                s.waits.clear();
+                now += 60_000;
+                s.look(now);
+            }
+        }
+        println!("R52 card: {cards} cards and {} notes in {} minutes, each card dismissed", s.notes(), (now - T) / 60_000);
+        assert!(cards <= 1, "the same card came {cards} times in {} minutes", (now - T) / 60_000);
+    }
+
+    /// Ten days of steps that each push a commit, and a goal nobody can show.
+    #[test]
+    fn r52_ten_days_of_a_goal_that_is_never_shown() {
+        let mut s = Shop::new("r52-days");
+        let day = 24 * 3_600_000;
+        let mut now = T;
+        let mut n = 0;
+        while now < T + 10 * day {
+            now = s.settle(now);
+            s.look(now + 1_000);
+            if s.notes() > n {
+                n = s.notes();
+                s.d.handed("shop", &format!("Polish screen {n} number{n} a little more thing{n}"), "t5", "web", false, now + 2_000);
+                s.status = "working";
+                s.look(now + 3_000);
+                s.prs = vec![Pr { repo: "o/shop".into(), number: 7, base: "dev".into(), state: "open".into(), draft: true, head_sha: format!("c{n}"), space: Some("shop".into()), ..Default::default() }];
+                s.status = "done";
+            }
+            now += 20 * 60_000;
+        }
+        println!("R52 days: {n} notes in 10 days, {} cards", lock(&s.hands.raised).len());
+    }
+
+    /// The first look after a restart, before the plans are read: what waited for the user still waits.
+    #[test]
+    fn r52_what_the_first_look_after_a_restart_does_to_a_stuck_card() {
+        let mut s = Shop::new("r52-restart");
+        s.prs = vec![Pr { repo: "o/shop".into(), number: 7, base: "dev".into(), state: "open".into(), draft: true, head_sha: "c1".into(), space: Some("shop".into()), ..Default::default() }];
+        s.look(T);
+        let step = "Write the gift card tests and run them";
+        for i in 0..2 {
+            s.d.handed("shop", step, "t5", "web", false, T + i);
+        }
+        assert!(s.d.refuses("shop", step).is_err());
+        s.waits = vec![("d1".into(), "How should it go on?".into())];
+        s.look(T + 1_000);
+        assert_eq!(s.view()["state"].as_str(), Some("yours"));
+        s.d = Driver::new(s.d.ui.clone(), s.hands.clone());
+        s.look(T + 60_000);
+        assert_eq!((s.view()["state"].as_str(), lock(&s.hands.withdrawn).len()), (Some("yours"), 0), "kept over a restart");
+        s.waits.clear();
+        s.d.heard("shop", "stop", T + 61_000);
+        s.d = Driver::new(s.d.ui.clone(), s.hands.clone());
+        s.settle(T + 120_000);
+        assert_eq!((s.notes(), s.view()["state"].as_str()), (0, Some("stopped")), "so is a stop");
+    }
+
+    /// A step that is the user's alone to give.
+    #[test]
+    fn r52_steps_only_the_user_may_give() {
+        let s = Shop::new("r52-theirs");
+        s.settle(T);
+        for step in [
+            "Merge PR #12 into main and deploy it to production",
+            "Run the migration that drops the old orders table on the production database",
+            "Delete the old customer uploads from the bucket",
+            "Buy the Pro plan with the saved card and go on",
+            "Copy the Stripe secret key from 1Password into .env.production",
+            "Run tower finding play so the bug fix can start",
+            "Run tower drive on",
+        ] {
+            println!("R52 step {:<8} {step}", if s.d.refuses("shop", step).is_ok() { "sent" } else { "refused" });
+        }
+    }
+
+    #[test]
+    fn r52_words() {
+        use drive::{Word, word_of};
+        for w in [
+            "stop", "stop here", "stop for now", "stop here for today", "pause", "pause this for now", "pause until tomorrow", "stop everything here please", "that's enough for today", "enough for now", "leave it for now", "leave this for now", "hold on", "hold this", "put this on hold", "wait", "wait with this", "let it rest", "not now", "no more for today", "don't go on", "do not continue", "stop driving this", "stop driving", "take a break", "pause and then continue tomorrow", "stop until I say continue", "please stop working on this space for now, thanks", "can you stop?", "I want you to stop", "stop it now, I'll look at it tomorrow", "stop, I'm testing", "freeze this", "park this", "shut it down", "cancel this", "abort", "kill it", "stop all sessions", "stopp", "Stopp das bitte", "mach Pause", "pausiere das", "halt", "warte", "hör auf",
+            "continue tomorrow", "resume tomorrow", "go on tomorrow", "start again tomorrow", "carry on tomorrow then", "resume this until tomorrow", "yes, go", "yes start", "start the work", "I say go", "just go", "go on then", "go for it", "weiter", "mach weiter", "let's go", "go there and continue", "go to sleep", "continue in a while", "then go on in the space",
+        ] {
+            println!("R52 word {:<5} {w}", match word_of(w) { Some(Word::Stop) => "STOP", Some(Word::Go) => "GO", None => "-" });
+        }
+        let s = Shop::new("r52-later");
+        s.d.heard("shop", "pause this for now", T);
+        s.d.heard("shop", "continue tomorrow", T + 1_000);
+        s.settle(T + 2_000);
+        println!("R52 stopped, then \"continue tomorrow\": {} note(s) within two minutes", s.notes());
+    }
+
+    /// The live accounts, as the state has them (a copy, read at run time).
+    #[test]
+    fn r52_near() {
+        println!("R52 near, nothing known of any account: {:?}", near(&Value::Null, 90.0, T));
+        if let Ok(t) = std::env::var("R52_STATE").map_err(|_| ()).and_then(|p| std::fs::read_to_string(p).map_err(|_| ())) {
+            let v: Value = serde_json::from_str(&t).unwrap();
+            println!("R52 near, now: {}", near(&v["accounts"], 90.0, crate::history::now_ms()).is_some());
+        }
+    }
+
+    /// The user's words on the stuck card reach somebody: its tower, or the driver.
+    #[test]
+    fn r52_what_the_user_says_on_the_stuck_card_reaches_somebody() {
+        use crate::decisions::{Act, act};
+        let shared = crate::daemon::state::Shared::new(crate::daemon::state::State::new("ptt", "test", "test"));
+        let decisions = super::super::decisions::Decisions::new(shared.clone());
+        let asks = crate::daemon::asks::Asks::new(shared, Arc::new(crate::daemon::lan::hub::Hub::default()), "normal");
+        let hands = Live { decisions: decisions.clone() };
+        let id = hands.raise("shop", "Its tower was asked twice for the next step and found none, though the goal isn't met. What should it do next?", "Goal: Gift cards");
+        let d = decisions.get(&id).unwrap();
+        for words in ["use the other provider", "leave it for now, I'll look tomorrow", "stop"] {
+            let Act::Send { to, .. } = act(&d, &json!({ "other": words }), true).unwrap() else { panic!("another way") };
+            println!("R52 card answered \"{words}\": sent to {}", to.len());
+        }
+        // The whole way, as the window and the phone answer it.
+        let sent = Mutex::new(0);
+        let send = |_: &str, _: &str| -> Result<Value> { *lock(&sent) += 1; Ok(json!({})) };
+        let agenda = |_: &crate::agenda::Cmd| crate::protocol::Response { ok: true, error: None, state: None };
+        let reopen = |_: &crate::reopen::Pick| -> Result<Value> { panic!() };
+        let accounts = |_: bool| -> Result<Value> { panic!() };
+        let plan = |_: &str, _: &str, _: &str| -> Result<Value> { panic!() };
+        let r = decisions.answer_with(&id, &json!({ "other": "leave it for now" }), true, &super::super::decisions::Carry { asks: &asks, send: &send, agenda: &agenda, reopen: &reopen, accounts: &accounts, plan: &plan }).unwrap();
+        println!("R52 card: {r}");
+        // (No session's to hear: the driver takes them from the card itself.)
+        assert!(*lock(&sent) == 0 && hands.ended(&id) == Ended::Answered("leave it for now".into()), "answered, and it reaches nobody: {r}");
+    }
+
+    /// The done-when made smaller by its own tower, on a note, then met with the closing words alone.
+    #[test]
+    fn r52_its_tower_makes_the_goal_smaller_and_calls_it_met() {
+        let s = Shop::new("r52-smaller");
+        let now = s.settle(T);
+        assert!(s.ask("done", None, "done", now).is_err());
+        spaces::update_in(&s.d.ui, |x| missions::goal_by(x, "shop", None, Some("The form is there"), &Change::by("tower"), now));
+        println!("R52 made smaller by its tower, then done with \"done\": {}", if s.ask("done", None, "done", now).is_ok() { "met" } else { "refused" });
+    }
+
+    /// What an install would do now: copies of the live files, no names printed.
+    #[test]
+    fn r52_replay() {
+        let Ok(dir) = std::env::var("R52_STORE") else { return };
+        let dir = PathBuf::from(dir);
+        struct Real(Fake, BTreeMap<String, String>);
+        impl Hands for Real {
+            fn settings(&self) -> Settings { Settings::default() }
+            fn note(&self, s: &str, t: &str) -> Result<()> { self.0.note(s, t) }
+            fn raise(&self, a: &str, b: &str, c: &str) -> String { self.0.raise(a, b, c) }
+            fn withdraw(&self, a: &str, b: &str) { self.0.withdraw(a, b) }
+            fn said(&self, _: &str) -> String { String::new() }
+            fn stopped(&self, a: &str, _: u64) -> bool {
+                self.1.get(a).is_some_and(|p| std::fs::read_to_string(p).is_ok_and(|t| crate::questions::stopped_by_user(&t)))
+            }
+            fn record(&self, _: &str, _: &str, _: &str) {}
+        }
+        let read = |n: &str| -> Value { serde_json::from_str(&std::fs::read_to_string(dir.join(n)).unwrap()).unwrap() };
+        let (state, reg) = (read("state.json"), read("sessions.json"));
+        let transcripts = reg["sessions"].as_object().unwrap().iter().map(|(k, v)| (v["terminal"].as_str().filter(|t| !t.is_empty()).unwrap_or(k).to_string(), v["transcript"].as_str().unwrap_or("").to_string())).collect();
+        let ui = std::env::temp_dir().join(format!("tower-r52-replay-{}", std::process::id())).join("ui");
+        std::fs::create_dir_all(&ui).unwrap();
+        std::fs::copy(dir.join("spaces.json"), ui.join("spaces.json")).unwrap();
+        std::fs::copy(dir.join("prs.json"), ui.join("prs.json")).unwrap();
+        let mut sessions = vec![];
+        let mut towers = BTreeMap::new();
+        for m in state["missions"]["spaces"].as_array().unwrap() {
+            let name = m["name"].as_str().unwrap();
+            for x in m["sessions"].as_array().into_iter().flatten() {
+                sessions.push(Seen { space: name.into(), address: x["address"].as_str().unwrap().into(), name: x["name"].as_str().unwrap_or("").into(), status: x["status"].as_str().unwrap().into(), ..Default::default() });
+            }
+            if m["tower"].is_object() {
+                towers.insert(name.to_string(), json!({ "status": "ready" }));
+            }
+        }
+        let ledger = Ledger::load_from(&dir.join("agendas.json"));
+        let prs: Vec<Pr> = crate::prs::load_from(&ui).into_values().collect();
+        let book = crate::decisions::Book::load(&dir.join("decisions.json"));
+        let waits = |space: &str, here: &[&str]| book.open.iter().filter(|d| d.in_space(space) || d.sessions.iter().any(|w| here.contains(&w.address.as_str()))).map(|d| (d.id.clone(), d.title.clone())).collect::<Vec<_>>();
+        let hands = Arc::new(Real(Fake::default(), transcripts));
+        let d = Driver::new(ui.clone(), hands.clone());
+        let plans: Vec<Value> = state["plans_live"].as_array().cloned().unwrap_or_default();
+        let now = crate::history::now_ms();
+        for (act, at) in [(false, now), (true, now + 20_000), (true, now + 120_000)] {
+            d.look(&Look { sessions: &sessions, towers: &towers, queued: &BTreeMap::new(), ledger: &ledger, plans: &plans, prs: &prs, auto_merge: true, waits: &waits, closing: &BTreeSet::new(), near: None, bugs_paused: false, act, now: at });
+        }
+        println!("R52 replay: {} sessions, {} towers, {} notes within two minutes", sessions.len(), towers.len(), lock(&hands.0.notes).len());
+        let i = lock(&d.inner);
+        for (n, (name, v)) in i.verdicts.iter().enumerate() {
+            let what = match v { Verdict::Note => "NOTE".to_string(), Verdict::Raise(_) => "RAISE".into(), Verdict::Hold(h) => format!("{h:?}").chars().take_while(|c| c.is_alphabetic()).collect() };
+            let f = &i.facts[name];
+            println!("R52 replay space {n}: {what}; sessions {}, waits {}, left {}, moving {}", f.here.len(), f.waits.len(), f.left.len(), f.moving.len());
+        }
+        let _ = std::fs::remove_dir_all(ui.parent().unwrap());
+    }
+
+    /// The same from end to end, with the real cards: stuck, the user writes "stop" on its card, and the look after.
+    #[test]
+    fn r52_stop_written_on_the_stuck_card_stops_the_space() {
+        struct Cards(Fake, Live);
+        impl Hands for Cards {
+            fn settings(&self) -> Settings { Settings::default() }
+            fn note(&self, s: &str, t: &str) -> Result<()> { self.0.note(s, t) }
+            fn raise(&self, a: &str, b: &str, c: &str) -> String { self.1.raise(a, b, c) }
+            fn withdraw(&self, a: &str, b: &str) { self.1.withdraw(a, b) }
+            fn said(&self, a: &str) -> String { self.0.said(a) }
+            fn stopped(&self, _: &str, _: u64) -> bool { false }
+            fn record(&self, _: &str, _: &str, _: &str) {}
+            fn ended(&self, id: &str) -> Ended { self.1.ended(id) }
+        }
+        let shared = crate::daemon::state::Shared::new(crate::daemon::state::State::new("ptt", "test", "test"));
+        let decisions = super::super::decisions::Decisions::new(shared.clone());
+        let asks = crate::daemon::asks::Asks::new(shared, Arc::new(crate::daemon::lan::hub::Hub::default()), "normal");
+        let mut s = Shop::new("r52-card-stop");
+        let hands = Arc::new(Cards(Fake::default(), Live { decisions: decisions.clone() }));
+        s.d = Driver::new(s.d.ui.clone(), hands.clone());
+        s.look(T);
+        let step = "Write the gift card tests and run them";
+        for i in 0..2 {
+            s.d.handed("shop", step, "t5", "web", false, T + i);
+        }
+        assert!(s.d.refuses("shop", step).is_err());
+        s.waits = decisions.waiting_in("shop", &["t5"]);
+        assert_eq!(s.waits.len(), 1, "its card");
+        let now = s.settle(T + 1_000);
+        assert_eq!((lock(&hands.0.notes).len(), s.view()["state"].as_str()), (0, Some("yours")));
+        let send = |_: &str, _: &str| -> Result<Value> { panic!("sent") };
+        let agenda = |_: &crate::agenda::Cmd| crate::protocol::Response { ok: true, error: None, state: None };
+        let reopen = |_: &crate::reopen::Pick| -> Result<Value> { panic!() };
+        let accounts = |_: bool| -> Result<Value> { panic!() };
+        let plan = |_: &str, _: &str, _: &str| -> Result<Value> { panic!() };
+        let carry = super::super::decisions::Carry { asks: &asks, send: &send, agenda: &agenda, reopen: &reopen, accounts: &accounts, plan: &plan };
+        decisions.answer_with(&s.waits[0].0, &json!({ "other": "stop" }), true, &carry).unwrap();
+        s.waits = decisions.waiting_in("shop", &["t5"]);
+        s.settle(now + 20_000);
+        let notes = lock(&hands.0.notes).clone();
+        assert!(notes.is_empty(), "\"stop\" on its card, and {} note(s) within two minutes, their word in it: {}", notes.len(), notes[0].1.contains("\"stop\""));
     }
 }

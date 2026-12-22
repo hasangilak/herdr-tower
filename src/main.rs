@@ -2156,6 +2156,10 @@ fn drive_cmd(action: &str, space: &str, text: &[String], json: bool) -> Result<(
         let path = config::config_file();
         let was = std::fs::read_to_string(&path).unwrap_or_default();
         let now = config::Config::from_text(&was)?.drive.enabled;
+        // On is the user's word, as go is; off only adds a wait.
+        if on {
+            users_word(peers::giver()).map_err(|e| anyhow::anyhow!("driving is switched on by the user. {e}"))?;
+        }
         if on != now {
             let new = config::with_table_key(&was, "drive", "enabled", if on { "true" } else { "false" });
             // Kept only once it reads back as asked.
@@ -2165,6 +2169,10 @@ fn drive_cmd(action: &str, space: &str, text: &[String], json: bool) -> Result<(
             std::fs::create_dir_all(config::config_dir())?;
             std::fs::write(&path, new)?;
             missions::poke();
+        }
+        // What waits to go in is taken back now, not at the tower's next look.
+        if !on && protocol::is_running() {
+            let _ = protocol::send(&Request::Drive { action: "off".into(), space: String::new(), item: None, text: String::new(), from: peers::giver() });
         }
         if json {
             println!("{}", serde_json::json!({ "drive": on, "changed": on != now }));
@@ -3142,6 +3150,11 @@ fn start(
     {
         bail!("not started: {sp} is a bug space and {why}; it waits for room (a bug space closing, memory easing), or --force starts it anyway");
     }
+    // A step on a drive's note that isn't the tower's to hand out, or the user stopped the space: no session for it.
+    if !task.trim().is_empty() && protocol::is_running() {
+        let tag = agenda::Tag { space: space_name.clone(), ..Default::default() };
+        ok(Request::Queue { action: "may".into(), session: String::new(), text: task.to_string(), id: None, after: vec![], start: vec![], tag: Some(tag), from: peers::caller() })?;
+    }
     let project = cwd.clone();
     let mut made: Option<worktrees::Made> = None;
     let mut port: Option<u16> = None;
@@ -3272,6 +3285,8 @@ fn start(
     let tracked = match tag {
         Some(mut tag) if !task.trim().is_empty() && protocol::is_running() => {
             tag.space = placed.clone();
+            // What a space's tower opens it for is a step of its (`drive`).
+            let _ = protocol::send(&Request::Queue { action: "step".into(), session: address.clone(), text: task.to_string(), id: None, after: vec![], start: vec![], tag: Some(tag.clone()), from: peers::caller() });
             // The project is the repo, not the space's worktree of it.
             tag.project = project.clone().or_else(|| cwd.clone()).unwrap_or_default();
             protocol::send(&Request::Queue {
