@@ -601,7 +601,9 @@ stays in step:
   space's mission requests count it. Its turn's end settles it (verified,
   or failed when it says it couldn't; the user saw it end there). No brain
   hears of it: no `[agenda]` note, no retry or decision when it fails, no
-  receipt owed, no watch. A question at the end of such a turn is the
+  receipt owed, no watch. What a brain handed to other sessions for it ends
+  where the user doesn't see it: once all of it is settled, the brain of its
+  space hears so once and tells them (`news_while`). A question at the end of such a turn is the
   user's card at once (`TYPED_THERE`: no note to the brain, nothing said),
   and so is a wait.
 - **What the tower had queued** for that session stays queued and goes in

@@ -549,6 +549,17 @@ impl Agenda {
         self.space().or_else(|| self.tasks.iter().find(|t| typed_there(&self.origin, t)).and_then(|t| t.space.clone()))
     }
 
+    /// Typed in a session's window, all of it settled, and something handed
+    /// out for it came to its end: its tower hasn't heard so yet.
+    fn owes_last_word(&self) -> bool {
+        self.origin == TERMINAL
+            && self.state == AgendaState::Done
+            && !self.told_done
+            && !self.last_word
+            && self.receipt_ms.is_none()
+            && self.tasks.iter().any(|t| !t.queue_ids.is_empty() && t.state == TaskState::Verified)
+    }
+
     /// The one space its tasks share, if they do (for the focus).
     fn space(&self) -> Option<String> {
         let set: BTreeSet<&String> = self.tasks.iter().filter_map(|t| t.space.as_ref()).collect();
@@ -1609,6 +1620,12 @@ impl Ledger {
         self.news_while(now, &|_| false)
     }
 
+    /// The spaces whose tower is to hear a last word (None: the main one):
+    /// for these `news_while` asks whether the user talks with it.
+    pub fn last_words(&self) -> BTreeSet<Option<String>> {
+        self.agendas.iter().filter(|a| a.owes_last_word()).map(Agenda::told_in).collect()
+    }
+
     /// `news`; `talking`: whether the user talks with the tower of this space
     /// now (None: the main one). The last word on what they typed in a
     /// session's window waits for the end of that.
@@ -1626,8 +1643,7 @@ impl Ledger {
             // What the user typed in a terminal and saw end there: the brain hears nothing of it.
             // What was handed out for it they didn't see: once all of it is settled, it hears so.
             if a.origin == TERMINAL && a.state == AgendaState::Done && !a.told_done {
-                let handed = a.tasks.iter().any(|t| !t.queue_ids.is_empty() && t.state == TaskState::Verified);
-                if !handed || a.last_word || a.receipt_ms.is_some() {
+                if !a.owes_last_word() {
                     a.told_done = true;
                     continue;
                 }
@@ -3859,8 +3875,10 @@ mod tests {
         settle(&mut l, &r.agenda, &r.task, done(), now + 5_000);
         settle(&mut l, &r.agenda, &boats, done(), now + 60_000);
         assert!(l.news_while(now + 900_000, &nobody).is_empty(), "the tide table is still open");
+        assert!(l.last_words().is_empty());
         let end = now + 1_000_000;
         settle(&mut l, &r.agenda, &tides, done(), end);
+        assert_eq!(l.last_words(), [Some("Harbour".to_string())].into(), "its tower is asked about");
         assert!(l.news_while(end + LAST_WORD_MS - 1, &nobody).is_empty(), "more may be handed out in a moment");
         // The user talks with that tower: it waits, and isn't lost.
         for at in [end + LAST_WORD_MS, end + 20 * LAST_WORD_MS] {
@@ -3882,10 +3900,10 @@ mod tests {
             assert!(notes[0].msg.starts_with(&format!("[agenda] {} is done: every task is settled (", r.agenda)) && notes[0].msg.contains("get the boat list and the tide table in order"), "{}", notes[0].msg);
             assert_eq!(notes[0].space.as_deref(), Some("Harbour"));
             // Not again, not when one more thing is handed out for it, and its receipt can be given.
-            assert!(l.news_while(at + 1_000, &nobody).is_empty());
+            assert!(l.news_while(at + 1_000, &nobody).is_empty() && l.last_words().is_empty());
             let extra = hand(l, &r.agenda, 13, "Print the tide table.", at + 2_000);
             settle(l, &r.agenda, &extra, done(), at + 3_000);
-            assert!(l.news_while(at + 100 * LAST_WORD_MS, &nobody).is_empty(), "never twice");
+            assert!(l.last_words().is_empty() && l.news_while(at + 100 * LAST_WORD_MS, &nobody).is_empty(), "never twice");
             assert!(l.receipt(&r.agenda, at + 200 * LAST_WORD_MS).is_ok_and(|(_, _, asked)| asked), "the user asked for it");
         }
     }
