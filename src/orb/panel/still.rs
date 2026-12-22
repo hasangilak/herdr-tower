@@ -28,6 +28,9 @@ use crate::orb::look::{self, rgb};
 
 /// How long an answer has to stand still before a press on it counts.
 pub(super) const STOOD_MS: u64 = 700;
+/// How pale it is until then: seen to wait, and read from its first moment
+/// (at 0.6 its words had a contrast of 2.7 at night; 4.5 is what small text needs).
+const WAITS: f32 = 0.8;
 /// How long after the user's own scroll.
 const REST_MS: u64 = 200;
 /// How far it may be off and still be in its place.
@@ -462,7 +465,7 @@ impl Panel {
         let face = self.shown_face.as_ref().filter(|_| takes != Takes::Beside).map_or("", |(face, _)| face.as_str());
         let what = format!("{}\u{1d}{face}", what.into());
         let waits = !matches!(takes, Takes::Typed | Takes::Beside) && self.still.young(&id);
-        el.relative().when(waits, |el| el.opacity(0.6)).child(self.still.mark(id.clone(), key, what)).on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+        el.relative().when(waits, |el| el.opacity(WAITS)).child(self.still.mark(id.clone(), key, what)).on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
             if this.counts(&id, ev, takes, cx) {
                 then(this, cx)
             }
