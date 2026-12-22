@@ -1089,8 +1089,8 @@ question, or with `tower drive met` / `done` / `wait`.
   as the step, and never counted.
 - **The stuck card's answer** (`Drive::answered`): "Try something else" (that
   step isn't sent again), "Stop driving here", or their own words, which are
-  a stop or a go when they read as one, and else stand in the next note word
-  for word. Dismissed, it is a stop that new work of theirs there lifts too.
+  a stop when they are a plain one and nothing else, and else stand in the
+  next note word for word (a plain "go on" too, which starts it afresh). Dismissed, it is a stop that new work of theirs there lifts too.
   Once answered it never comes again for the same reason: the view says it
   is still stuck.
 - **What only the user decides** never goes out without the user's words,
