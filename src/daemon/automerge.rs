@@ -109,10 +109,10 @@ impl AutoMerger {
             let pushed = pr.score.as_ref().is_some_and(|s| s.sha != pr.head_sha) || pr.impact.as_ref().is_some_and(|i| i.sha != pr.head_sha);
             if !pr.head_sha.is_empty() && !self.waits_for_github(&k) {
                 if pushed {
-                    self.rescore(&pr);
+                    self.rescore(&pr, false);
                 } else if again < AGAIN && (pr.impact.as_ref().is_some_and(|i| i.unread || i.rules < crate::impact::RULES) || self.base_moved(&pr)) {
                     again += 1;
-                    self.rescore(&pr);
+                    self.rescore(&pr, false);
                 }
             }
             if self.prs.get(&k).is_some_and(|p| p.waiting && matches!(auto_path(&p, on), Path::Waits(_))) {
@@ -150,8 +150,8 @@ impl AutoMerger {
     }
 
     /// Its score with what merging it changes now (GitHub asked).
-    /// None when GitHub couldn't say.
-    fn rescore(&self, pr: &Pr) -> Option<(prscore::Score, String)> {
+    /// None when GitHub couldn't say. `anew`: see `read`.
+    fn rescore(&self, pr: &Pr, anew: bool) -> Option<(prscore::Score, String)> {
         let (k, now) = (pr.key(), crate::history::now_ms());
         let Some(m) = merging(&self.prs, pr) else {
             if self.unsaid_too_long(pr, now) {
@@ -163,7 +163,7 @@ impl AutoMerger {
         self.unsaid.lock().unwrap().remove(&k);
         *self.asked.lock().unwrap() = Some((k, now, true));
         self.tips.lock().unwrap().insert((pr.repo.clone(), pr.base.clone()), (now, Some(m.base.clone())));
-        read(&self.prs, pr, &m, &*self.roots)
+        read(&self.prs, pr, &m, &*self.roots, anew)
     }
 
     /// GitHub couldn't describe `pr` once more: whether that is so for long
@@ -243,7 +243,7 @@ impl AutoMerger {
     /// at the PR itself, then the merge, pinned to that commit.
     fn merge(&self, pr: &Pr) -> Result<(), String> {
         let k = pr.key();
-        let Some((score, sha)) = self.rescore(pr) else { return Err("GitHub couldn't say what it changes".into()) };
+        let Some((score, sha)) = self.rescore(pr, true) else { return Err("GitHub couldn't say what it changes".into()) };
         if score.needs_review {
             return Err(score.line);
         }
@@ -252,14 +252,19 @@ impl AutoMerger {
             return Err(format!("a new commit ({sha}) since it was looked at"));
         }
         let pr = self.last_look(pr, &sha)?;
-        // Judged against its base as it was a moment ago: as it is now, or not at all.
-        let tip = crate::prs::fetch_tip(self.prs.gh(), &pr.repo, &pr.base).map_err(|e| format!("GitHub couldn't say how its base stands now: {e:#}"))?;
-        if pr.impact.as_ref().is_none_or(|i| i.base != tip) {
-            return Err(format!("{} has a new commit ({tip}) since it was looked at", pr.base));
-        }
-        eprintln!("[automerge] {k}: merging into {} ({})", pr.base, score.line);
-        match crate::prs::merge_own(self.prs.gh(), &pr.repo, pr.number, &sha, &pr.base, &|| self.still(&k, &sha)) {
+        // Judged against its base as it was a moment ago: as it is now, or not at all. The last
+        // question before the merge (GitHub pins a merge to the head, never to the base); what was
+        // told meanwhile comes after it.
+        let last = || {
+            let tip = crate::prs::fetch_tip(self.prs.gh(), &pr.repo, &pr.base).map_err(|e| format!("GitHub couldn't say how its base stands now: {e:#}"))?;
+            if self.prs.get(&k).and_then(|p| p.impact).is_none_or(|i| i.base != tip) {
+                return Err(format!("{} has a new commit ({tip}) since it was looked at", pr.base));
+            }
+            self.still(&k, &sha)
+        };
+        match crate::prs::merge_own(self.prs.gh(), &pr.repo, pr.number, &sha, &pr.base, &last) {
             Ok(_) => {
+                eprintln!("[automerge] {k}: merged into {} ({})", pr.base, score.line);
                 self.prs.set_auto(&k, Some(Auto { state: "merged".into(), why: MERGED_WHY.into(), sha, at_ms: crate::history::now_ms() }));
                 if self.prs.report_merged(&k, "tower").is_none() {
                     eprintln!("[automerge] {k}: merged, but GitHub doesn't say so yet");
@@ -298,7 +303,7 @@ fn auto_path(pr: &Pr, on: bool) -> Path {
 /// made, when it is asked for (`tower impact`).
 pub(crate) fn read_again(prs: &Prs, pr: &Pr, roots: &[std::path::PathBuf]) -> Option<(prscore::Score, String)> {
     let m = merging(prs, pr)?;
-    read(prs, pr, &m, &|| roots.to_vec())
+    read(prs, pr, &m, &|| roots.to_vec(), true)
 }
 
 fn merging(prs: &Prs, pr: &Pr) -> Option<crate::prs::Merging> {
@@ -306,9 +311,11 @@ fn merging(prs: &Prs, pr: &Pr) -> Option<crate::prs::Merging> {
 }
 
 /// Reads what merging it changes, `m`: who depends on that, and its score by both.
-fn read(prs: &Prs, pr: &Pr, m: &crate::prs::Merging, roots: &dyn Fn() -> Vec<std::path::PathBuf>) -> Option<(prscore::Score, String)> {
+/// `anew`: searched again though it changes just what it did (right before a merge,
+/// or when asked for): somebody may use it by now who didn't then.
+fn read(prs: &Prs, pr: &Pr, m: &crate::prs::Merging, roots: &dyn Fn() -> Vec<std::path::PathBuf>, anew: bool) -> Option<(prscore::Score, String)> {
     // (Only its base went on, and nothing it changes: what the search found then still stands.)
-    let same = pr.impact.as_ref().filter(|o| o.sha == m.head && o.base != m.base && o.rules == crate::impact::RULES && o.read == crate::impact::fingerprint(&m.files));
+    let same = pr.impact.as_ref().filter(|o| !anew && o.sha == m.head && o.base != m.base && o.rules == crate::impact::RULES && o.read == crate::impact::fingerprint(&m.files));
     let found = match same {
         Some(o) => crate::impact::Impact { base: m.base.clone(), unread: false, ..o.clone() },
         None => crate::impact::of_pr(&pr.repo, m, &roots()),
