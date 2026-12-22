@@ -130,6 +130,28 @@ pub(super) fn finished(entries: &[Entry], prs: &BTreeMap<String, Pr>, now: u64) 
     out
 }
 
+/// What a session does now, in its own words: the item of its task list, its
+/// job, what it said last in this turn, else its brief's "now".
+pub(super) fn doing_of(s: &model::Member) -> Option<String> {
+    (s.progress.as_ref())
+        .and_then(|p| p.item.clone().or_else(|| p.job.clone()).or_else(|| p.said.clone()))
+        .or_else(|| s.brief.as_ref().map(|b| b.now.clone()))
+        .filter(|w| !w.trim().is_empty())
+}
+
+/// "step 3 of 5", and a bar of it.
+pub(super) fn step_bar(at: u32, of: u32) -> AnyElement {
+    h_flex()
+        .flex_none()
+        .gap(px(7.0))
+        .items_center()
+        .text_size(px(12.5))
+        .text_color(glass().muted)
+        .child(format!("step {at} of {of}"))
+        .child(div().w(px(40.0)).h(px(4.0)).rounded_full().bg(track()).child(div().h_full().rounded_full().bg(fill(CYAN)).w(gpui::relative(at as f32 / of as f32))))
+        .into_any_element()
+}
+
 /// What a space does now: the words of its session that wrote last, and that session's step.
 pub(super) fn doing(m: &Mission) -> (String, Option<(u32, u32)>) {
     let mut at_work: Vec<&model::Member> = m.workers().into_iter().filter(|s| s.status == "working" || s.runs_job()).collect();
@@ -137,10 +159,8 @@ pub(super) fn doing(m: &Mission) -> (String, Option<(u32, u32)>) {
     let lead = at_work.first();
     let progress = lead.and_then(|s| s.progress.as_ref());
     let steps = progress.and_then(|p| p.step.zip(p.steps)).filter(|(_, of)| *of > 1);
-    let words = progress
-        .and_then(|p| p.item.clone().or_else(|| p.job.clone()).or_else(|| p.said.clone()))
-        .or_else(|| lead.and_then(|s| s.brief.as_ref()).map(|b| b.now.clone()))
-        .filter(|w| !w.trim().is_empty())
+    let words = lead
+        .and_then(|s| doing_of(s))
         .or_else(|| m.current().map(|r| r.title.clone()))
         .filter(|w| !w.trim().is_empty())
         .unwrap_or_else(|| m.goal.clone());
@@ -230,16 +250,7 @@ impl Panel {
                                     .gap(px(8.0))
                                     .items_center()
                                     .child(div().flex_1().min_w_0().truncate().text_size(px(14.0)).line_height(px(19.0)).font_weight(FontWeight::SEMIBOLD).child(m.name.clone()))
-                                    .children(steps.map(|(at, of)| {
-                                        h_flex()
-                                            .flex_none()
-                                            .gap(px(7.0))
-                                            .items_center()
-                                            .text_size(px(12.5))
-                                            .text_color(g.muted)
-                                            .child(format!("step {at} of {of}"))
-                                            .child(div().w(px(40.0)).h(px(4.0)).rounded_full().bg(track()).child(div().h_full().rounded_full().bg(fill(CYAN)).w(gpui::relative(at as f32 / of as f32))))
-                                    })),
+                                    .children(steps.map(|(at, of)| step_bar(at, of))),
                             )
                             .when(!words.is_empty(), |el| el.child(div().text_size(px(13.5)).line_height(px(18.0)).line_clamp(2).child(words)))
                             .child(div().text_size(px(12.5)).line_height(px(17.0)).text_color(g.muted).child(sub.join(" · "))),
@@ -364,7 +375,7 @@ impl Panel {
                     .text_size(px(13.0))
                     .text_color(glass().muted)
                     .hover(|s| s.text_color(glass().text))
-                    .child(div().w(px(10.0)).child(if open { "▾" } else { "▸" }))
+                    .child(div().w(px(13.0)).text_size(px(17.0)).child(if open { "▾" } else { "▸" }))
                     .child(line)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.act(cx, |a| if !a.bodies.remove(key) { a.bodies.insert(key.to_string()); });

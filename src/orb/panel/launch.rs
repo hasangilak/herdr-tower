@@ -402,6 +402,11 @@ pub(super) fn stages_head(p: &PlanView) -> String {
     }
 }
 
+/// The plan in a line, folded: "Plan · Stage 2 of 5 · 1 done".
+pub(super) fn stages_line(p: &PlanView) -> String {
+    format!("Plan · {}", stages_head(p))
+}
+
 /// A check's mark and its result in words: "✓", "✗ failed", "– not run", "○" (not reported yet).
 pub(super) fn check_mark(c: &crate::prscore::Check) -> (&'static str, bool) {
     match c.status.as_str() {

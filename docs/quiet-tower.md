@@ -384,6 +384,25 @@ click there scrolls to them. The tower's own lines (messages that wait for a
 busy session, bugs that wait for a space) are folded to a line each. With
 Settings › Look › As before it is the queue beside the missions, as it was.
 
+### Inside a space (the Mac)
+
+A space's view goes from what needs the user to what they look up
+(`space_view` in `src/orb/panel/space.rs` builds its parts in one place and
+orders them at the end):
+
+1. Its name and one line: how many sessions, how long at work, followed or
+   muted. **Options** holds the rest: goal, follow, mute, PR review, resolve,
+   and the times.
+2. What needs the user here, or the closing report once its goal is met.
+3. Its sessions: what each does now and its step. Amber says what is wrong
+   with one (quiet, a job that may be stuck). The rest about a session is in
+   its own view, a click away.
+4. Where it is (the brief) and its goal.
+5. A line each, opened by a click: the plan, its pull requests, its requests,
+   messages that wait, messages between its sessions.
+
+From two columns' width, 4 and 5 are beside 2 and 3.
+
 ### One card for every kind (the Mac)
 
 `src/orb/panel/card.rs` draws every decision the same way, top to bottom:

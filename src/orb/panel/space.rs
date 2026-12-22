@@ -197,6 +197,35 @@ pub(super) fn fix_lines(space: &str, prs: &std::collections::BTreeMap<String, cr
     list.iter().filter_map(|p| Some(format!("PR #{} ({}) · {}", p.number, crate::prscore::folder_name(&p.repo), crate::fixes::line(p)?))).collect()
 }
 
+/// The line under a space's name: "2 sessions · at work 2h 10m · followed".
+fn stands(m: &Mission, now: u64) -> String {
+    let n = m.workers().len();
+    let mut parts = vec![match n {
+        0 => "No session is open".to_string(),
+        1 => "1 session".into(),
+        n => format!("{n} sessions"),
+    }];
+    if m.ready() {
+        parts.push("ready to close".into());
+    }
+    parts.extend(m.active.as_ref().and_then(|a| a.side_word(now)));
+    if m.follow {
+        parts.push("followed".into());
+    }
+    if m.mute {
+        parts.push("muted".into());
+    }
+    if m.standing {
+        parts.push("never closes".into());
+    }
+    parts.join(" · ")
+}
+
+/// Its sessions run on more than one account: then a row says which.
+fn accounts_differ(workers: &[Member]) -> bool {
+    workers.iter().any(|w| w.account != workers[0].account)
+}
+
 /// The reviews of a space's open PRs, a line each: "PR #12 · Review: 2
 /// critical, round 2 · fix-login-review-app-12 · Needs review" (its score's
 /// word, when it has one).
@@ -648,11 +677,26 @@ impl Panel {
             .child(tg("space-review", "Review PRs", review).on_click(cx.listener(move |this, _, _, cx| this.set_review(&n3, !review, cx))))
             .when(resolvable, |el| el.child(tg("space-resolve", "✓ Resolve", asking).on_click(cx.listener(move |this, _, _, cx| this.ask_resolve(&n4, cx)))))
             .into_any_element();
-        let head = whead(name, sub, Some(toggles));
-
+        let before = crate::orb::look::before();
+        let options_key = format!("space:options:{name}");
+        let options = self.acts(cx).bodies.contains(&options_key) || editing;
         let mut items: Vec<AnyElement> = vec![];
+        let head = if before {
+            whead(name, sub, Some(toggles))
+        } else {
+            // One line and one button: the counters and the switches are behind it.
+            if options {
+                items.push(v_flex().w_full().p(px(14.0)).gap(px(10.0)).rounded(px(14.0)).bg(rgba(CARD)).child(toggles).child(v_flex().gap(px(2.0)).text_size(px(13.0)).line_height(px(19.0)).text_color(g.muted).children(sub)).into_any_element());
+            }
+            let button = mbtn("space-options", if options { "Close options" } else { "Options" }, false, None).on_click(cx.listener(move |this, _, _, cx| {
+                this.act(cx, |a| if !a.bodies.remove(&options_key) { a.bodies.insert(options_key.clone()); });
+            }));
+            whead(name, vec![div().child(stands(&m, crate::history::now_ms())).into_any_element()], Some(button.into_any_element()))
+        };
+        let switches = std::mem::take(&mut items);
         // Resolve asks first, above everything else here.
         items.extend(self.resolve_card(name, cx));
+        let asks = std::mem::take(&mut items);
         // Where it is at, in a few lines (`crate::briefs`), and how it read before.
         if let Some(b) = &m.brief {
             // What "Needs you" below shows (its cards, and those on hold): the brief doesn't say it again.
@@ -660,14 +704,19 @@ impl Panel {
             below.extend(self.held_decisions(cx).into_iter().filter(|d| d.in_space(name)).map(|d| d.title));
             items.push(self.brief_card(name, b, &below, cx));
         }
+        let brief = std::mem::take(&mut items);
         let editing_goal = self.full.as_ref().and_then(|f| f.edit.as_ref()).is_some_and(|e| e.space == name);
         if !m.standing && !m.goal.trim().is_empty() && !editing_goal {
             items.push(self.goal_card(&m, cx));
         }
+        let goal = std::mem::take(&mut items);
+        let mut plan_line = String::new();
         // The plan it was launched with, while it is live: how far its stages are, and what changed.
         if let Some(p) = self.tower.read(cx).state.as_ref().and_then(|s| model::live_plan(s, name)) {
+            plan_line = super::launch::stages_line(&p);
             items.push(self.live_plan_card(&p, cx));
         }
+        let plan = std::mem::take(&mut items);
         // The goal, being changed.
         if let Some(edit) = self.full.as_ref().and_then(|f| f.edit.as_ref()).filter(|e| e.space == name) {
             let standing = edit.standing;
@@ -714,26 +763,42 @@ impl Panel {
                     .into_any_element(),
             );
         }
+        let goal_form = std::mem::take(&mut items);
         // What the last command for this space said, if it failed.
         items.extend(self.said(&place));
+        let said = std::mem::take(&mut items);
         if m.follow {
             items.push(eff("Following. This space’s results reach you as they land."));
         }
         if m.mute {
             items.push(eff("Muted. Its decisions stay here and leave the orb’s count and the main queue."));
         }
+        let switched = std::mem::take(&mut items);
         // Its PRs' reviews: where each stands; or that its PRs get none.
+        let mut switched = switched;
+        let mut prs_line: Vec<String> = vec![];
         if !m.review {
-            items.push(eff("PR review is off. A PR a session opens here gets no reviewer: you review it yourself."));
+            let off = eff("PR review is off. A PR a session opens here gets no reviewer: you review it yourself.");
+            if before { items.push(off) } else { switched.push(off) }
         } else {
-            items.extend(review_lines(name, &self.tower.read(cx).prs).into_iter().map(eff));
+            let lines = review_lines(name, &self.tower.read(cx).prs);
+            if !lines.is_empty() {
+                prs_line.push(format!("{} open", lines.len()));
+            }
+            items.extend(lines.into_iter().map(eff));
         }
         // Its PRs with conflicts that their sessions are fixing (not in the queue meanwhile), or that came back.
-        items.extend(fix_lines(name, &self.tower.read(cx).prs).into_iter().map(eff));
+        let fixes = fix_lines(name, &self.tower.read(cx).prs);
+        if !fixes.is_empty() {
+            prs_line.push(format!("{} with conflicts", fixes.len()));
+        }
+        items.extend(fixes.into_iter().map(eff));
         // Where its changes stand, repo by repo: on prod, on dev, open; and its releases.
         if let Some(t) = self.tower.read(cx).state.as_ref().and_then(|s| model::release_track(s, name)) {
+            prs_line.push("what is on dev and prod".into());
             items.push(release_card(&t, crate::history::now_ms()));
         }
+        let prs = std::mem::take(&mut items);
         // Its goal is met: the closing report, and the way to close it.
         if m.ready() {
             let (n, n2) = (name.to_string(), name.to_string());
@@ -766,29 +831,37 @@ impl Panel {
             );
         }
 
+        let closing = std::mem::take(&mut items);
         // What needs the user here (a muted space's decisions show only here).
         let queue: Vec<Decision> = all.iter().filter(|d| d.live() && d.in_space(name)).cloned().collect();
         let cards = self.queue_items(&queue, false, &|n| format!("{n} more waiting here"), "Nothing needs you here.", cx);
         let label = self.queue_label("Needs you", cx);
-        items.push(v_flex().w_full().gap(px(10.0)).child(label).children(cards).into_any_element());
+        if before || !queue.is_empty() {
+            items.push(v_flex().w_full().gap(px(10.0)).child(label).children(cards).into_any_element());
+        }
         // What the user put on hold here: listed, not counted.
         let held: Vec<Decision> = self.held_decisions(cx).into_iter().filter(|d| d.in_space(name)).collect();
         if !held.is_empty() {
             let cards = self.held_items(&held, cx);
             items.push(bay(&format!("On hold · {}", held.len()), cards));
         }
+        let yours = std::mem::take(&mut items);
         // What waits to go to its sessions (their turn to end): here, not in the conversation.
         let pending = self.waiting_to_send(Some(name), cx);
         items.extend(self.waiting_bay(&pending, false, cx));
 
+        let sends = std::mem::take(&mut items);
         if !m.requests.is_empty() {
             let rows = m.requests.iter().enumerate().map(|(i, r)| {
                 let mark = sign(if r.finished() { Chip::Done } else { Chip::Working }, 22.0, format!("request-{i}"));
                 lrow(mark, nm(&r.title).into_any_element(), Some(pg(&r.progress(), false)), vec![])
             });
-            items.push(bay("Requests", vec![v_flex().gap(px(2.0)).children(rows).into_any_element()]));
+            let rows = v_flex().gap(px(2.0)).children(rows).into_any_element();
+            // (Folded, the line over it says what it is.)
+            items.push(if before { bay("Requests", vec![rows]) } else { rows });
         }
 
+        let requests = std::mem::take(&mut items);
         let workers: Vec<Member> = m.workers().into_iter().cloned().collect();
         // Each one's Claude account, and what the account failover did with it (`accounts`).
         let (board, groups) = self.usage_now(cx);
@@ -813,8 +886,15 @@ impl Panel {
             items.push(bay("Sessions", list));
         } else {
             let mut rows: Vec<AnyElement> = vec![];
-            rows.extend(tower_row);
+            let mut tower_row = tower_row;
+            if before {
+                rows.extend(tower_row.take());
+            }
             for (i, s) in workers.iter().enumerate() {
+                if !before {
+                    rows.push(self.session_row(name, s, seat(&s.address).is_some_and(|x| x.account.is_some()) && accounts_differ(&workers), now, cx));
+                    continue;
+                }
                 let label = if s.name.is_empty() { s.address.clone() } else { s.name.clone() };
                 let mut under: Vec<AnyElement> = vec![];
                 // Its brief: its "now" always, the whole on "Brief ▾" (`crate::briefs`).
@@ -867,16 +947,66 @@ impl Panel {
                         .into_any_element(),
                 );
             }
-            items.push(bay("Sessions", vec![v_flex().gap(px(2.0)).children(rows).into_any_element()]));
+            if before {
+                items.push(bay("Sessions", vec![v_flex().gap(px(2.0)).children(rows).into_any_element()]));
+            } else {
+                let lines = rows.into_iter().enumerate().map(|(i, r)| div().w_full().when(i > 0, |el| el.border_t_1().border_color(rgba(LINE))).child(r));
+                items.push(bay("Sessions", vec![v_flex().w_full().rounded(px(14.0)).bg(rgba(SOFT)).children(lines).into_any_element()]));
+                // Its own tower runs beside them: named under the list, not in it.
+                items.extend(here.as_ref().and_then(|g| g.seats.iter().find(|s| s.tower)).map(|t| {
+                    let on = t.account.as_deref().map(|a| format!(" on {a}")).unwrap_or_default();
+                    div().px(px(4.0)).text_size(px(12.5)).text_color(g.muted).child(format!("It has its own tower{on}.")).into_any_element()
+                }));
+            }
         }
 
+        let sessions = std::mem::take(&mut items);
         // What its sessions wrote to each other: the latest of it, each message whole a click away.
         let thread = model::thread(self.tower.read(cx).state.as_ref().unwrap_or(&serde_json::Value::Null), name);
         if !thread.is_empty() {
             let count = thread.len().max(m.thread_count);
             items.push(self.thread_view(name, &thread, count, cx));
         }
-        (head, items)
+        let thread_part = std::mem::take(&mut items);
+        if before {
+            return (head, [asks, brief, goal, plan, goal_form, said, switched, prs, closing, yours, sends, requests, sessions, thread_part].into_iter().flatten().collect());
+        }
+        // What needs you, then what goes on, then the rest, a line each until it is opened.
+        let block = |parts: Vec<AnyElement>| v_flex().w_full().gap(px(10.0)).children(parts).into_any_element();
+        let mut top: Vec<AnyElement> = [switches].into_iter().flatten().collect();
+        if options {
+            top.extend(switched);
+        }
+        top.extend([asks, goal_form, said].into_iter().flatten());
+        let mut rest: Vec<AnyElement> = vec![];
+        if !plan.is_empty() {
+            rest.push(self.folded("space:plan", plan_line, block(plan), cx));
+        }
+        if !prs.is_empty() {
+            rest.push(self.folded("space:prs", format!("Pull requests · {}", prs_line.join(" · ")), block(prs), cx));
+        }
+        if !requests.is_empty() {
+            let done = m.requests.iter().filter(|r| r.finished()).count();
+            let line = format!("Requests · {done} of {} done", m.requests.len());
+            rest.push(self.folded("space:requests", line, block(requests), cx));
+        }
+        if !sends.is_empty() {
+            rest.push(self.folded("space:sends", if pending.len() == 1 { "1 message waits for a busy session".into() } else { format!("{} messages wait for busy sessions", pending.len()) }, block(sends), cx));
+        }
+        if !thread_part.is_empty() {
+            rest.push(self.folded("space:thread", format!("{} between its sessions", if m.thread_count.max(thread.len()) == 1 { "1 message".into() } else { format!("{} messages", m.thread_count.max(thread.len())) }), block(thread_part), cx));
+        }
+        let rest = (!rest.is_empty()).then(|| v_flex().w_full().gap(px(4.0)).children(rest).into_any_element());
+        // Side by side when both have room, as All spaces has it.
+        if self.full.as_ref().map(|f| f.pane_w).unwrap_or(900.0) >= super::window::TWO_COLUMNS {
+            let col = |parts: Vec<AnyElement>| v_flex().flex_1().min_w_0().gap(px(20.0)).children(parts);
+            let left = [closing, yours, sessions].into_iter().flatten().collect();
+            let right = [brief, goal].into_iter().flatten().chain(rest).collect();
+            top.push(h_flex().w_full().gap(px(22.0)).items_start().child(col(left)).child(col(right)).into_any_element());
+        } else {
+            top.extend([closing, yours, sessions, brief, goal].into_iter().flatten().chain(rest));
+        }
+        (head, top)
     }
 }
 
@@ -994,6 +1124,68 @@ impl Panel {
                 .into_any_element()
         });
         v_flex().gap(px(2.0)).child(head).child(v_flex().pl(px(4.0)).gap(px(2.0)).children(rows)).into_any_element()
+    }
+
+    /// A session in its space (the new look): what it does now and its step.
+    /// All else about it is in its own view, a click away.
+    fn session_row(&mut self, space: &str, s: &Member, say_account: bool, now: u64, cx: &mut Context<Self>) -> AnyElement {
+        let g = glass();
+        let label = if s.name.is_empty() { s.address.clone() } else { s.name.clone() };
+        let progress = s.progress.as_ref().filter(|_| s.status == "working");
+        let words = super::day::doing_of(s).or_else(|| s.last_words()).or_else(|| last_words(&self.entries, &s.address)).map(|w| super::card::plain(w.trim().trim_matches('"')));
+        let quiet = progress.is_some_and(|p| p.last_ms > 0 && now.saturating_sub(p.last_ms) >= QUIET_PROGRESS_MS);
+        let mut meta: Vec<String> = vec![status_word(s.status_shown()).to_string()];
+        if say_account {
+            meta.extend(s.account.as_ref().map(|a| format!("on {a}")));
+        }
+        let trouble = match () {
+            _ if quiet => progress.map(|p| format!("quiet for {}", crate::active::short(now.saturating_sub(p.last_ms)))),
+            _ if s.job.as_ref().is_some_and(|j| j.stuck) => Some("its job may be stuck".to_string()),
+            _ if s.browser.as_ref().is_some_and(|b| !b.shared_with.is_empty()) => Some("shares your browser".to_string()),
+            _ => None,
+        };
+        let steps = progress.and_then(|p| p.step.zip(p.steps)).filter(|(_, of)| *of > 1);
+        let to = Scope::Session { space: space.to_string(), addr: s.address.clone() };
+        h_flex()
+            .id(SharedString::from(format!("session-{}", s.address)))
+            .w_full()
+            .gap(px(9.0))
+            .px(px(12.0))
+            .py(px(9.0))
+            .items_start()
+            .rounded(px(12.0))
+            .cursor_pointer()
+            .hover(|st| st.bg(rgba(SOFT)))
+            .child(match s.status.as_str() {
+                "working" | "blocked" => session_mark(&s.status, format!("session-dot-{}", s.address)),
+                _ if s.runs_job() => session_mark("working", format!("session-dot-{}", s.address)),
+                _ => mark_box(Some(div().size(px(8.0)).rounded_full().border_1().border_color(g.faint).into_any_element())).into_any_element(),
+            })
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(1.0))
+                    .child(
+                        h_flex()
+                            .gap(px(8.0))
+                            .items_center()
+                            .child(div().flex_1().min_w_0().truncate().text_size(px(14.0)).line_height(px(20.0)).font_weight(FontWeight::SEMIBOLD).child(label))
+                            .children(steps.map(|(at, of)| super::day::step_bar(at, of))),
+                    )
+                    .children(words.filter(|w| !w.is_empty()).map(|w| div().text_size(px(13.0)).line_height(px(18.0)).line_clamp(2).child(w)))
+                    .child(
+                        h_flex()
+                            .gap(px(5.0))
+                            .text_size(px(12.0))
+                            .line_height(px(17.0))
+                            .text_color(g.muted)
+                            .child(meta.join(" · "))
+                            .children(trouble.map(|t| div().text_color(rgb(AMBER)).child(format!("· {t}")))),
+                    ),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| this.nav_to(to.clone(), cx)))
+            .into_any_element()
     }
 
     fn session_brief(&mut self, address: &str, b: &crate::briefs::SessionBrief, cx: &mut Context<Self>) -> AnyElement {
@@ -1272,6 +1464,7 @@ impl Panel {
     /// your request at 3:55 PM"), the goal, what counts as done as a list,
     /// the request that changed it; and its earlier versions, folded.
     fn goal_card(&self, m: &Mission, cx: &mut Context<Self>) -> AnyElement {
+        let flat = !crate::orb::look::before();
         let g = glass();
         let (now, earlier) = goal_versions(&m.goal, &m.done_when, &m.goal_history);
         let open = self.full.as_ref().is_some_and(|f| f.goals_open.contains(&m.name)) || goals_open_from_start();
@@ -1297,10 +1490,10 @@ impl Panel {
             .px(px(16.0))
             .py(px(14.0))
             .gap(px(10.0))
-            .rounded(px(18.0))
-            .bg(rgba(CARD))
-            .border_1()
-            .border_color(rgba(LINE))
+            .rounded(px(if flat { 14.0 } else { 18.0 }))
+            .bg(rgba(if flat { SOFT } else { CARD }))
+            // (Only what asks for an answer has a card's edge.)
+            .when(!flat, |el| el.border_1().border_color(rgba(LINE)))
             .child(
                 h_flex()
                     .flex_wrap()
@@ -1309,7 +1502,7 @@ impl Panel {
                     .child(bay_label("Goal").px(px(0.0)))
                     .children(goal_said(now, earlier.is_empty()).map(|said| div().text_size(px(12.0)).text_color(g.faint).child(said))),
             )
-            .child(div().text_size(px(16.0)).line_height(px(23.0)).font_weight(FontWeight::SEMIBOLD).text_color(g.text).child(m.goal.trim().to_string()))
+            .child(div().text_size(px(if flat { 14.0 } else { 16.0 })).line_height(px(if flat { 20.0 } else { 23.0 })).font_weight(FontWeight::SEMIBOLD).text_color(g.text).child(m.goal.trim().to_string()))
             .children(now.filter(|s| s.by == "request" && !s.request.trim().is_empty()).map(|s| {
                 let why = if s.why.trim().is_empty() { String::new() } else { format!(" ({})", s.why.trim().trim_end_matches('.')) };
                 div().text_size(px(12.5)).line_height(px(18.0)).text_color(g.muted).child(format!("Your request: {}{why}", quote(&s.request)))
@@ -1411,6 +1604,15 @@ mod tests {
         );
         assert_eq!(done_items("- one\n- two"), ["One", "Two"]);
         assert!(done_items("").is_empty());
+    }
+
+    #[test]
+    fn the_line_under_a_spaces_name_says_how_it_stands() {
+        let member = |name: &str| Member { address: name.into(), name: name.into(), ..Default::default() };
+        let m = Mission { name: "shop".into(), sessions: vec![member("api"), member("web")], follow: true, ..Default::default() };
+        assert_eq!(stands(&m, 0), "2 sessions · followed");
+        let m = Mission { name: "shop".into(), mute: true, standing: true, ..Default::default() };
+        assert_eq!(stands(&m, 0), "No session is open · muted · never closes");
     }
 
     #[test]

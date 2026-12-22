@@ -52,6 +52,8 @@ const TALK_MIN_W: f32 = 280.0;
 const PANE_PAD: f32 = 36.0;
 /// The queue's column beside the missions (of the 688 the pane has).
 const QUEUE_W: f32 = 350.0;
+/// From this width a view has two columns.
+pub(super) const TWO_COLUMNS: f32 = QUEUE_W + 22.0 + 300.0;
 /// The pane is laid out in two columns from this width (All spaces' queue
 /// beside its missions, Settings' cards two by two), else in one.
 pub(super) const TWO_COLS_W: f32 = 700.0;
@@ -1100,8 +1102,9 @@ impl Panel {
             }
         }
         // Bugs waiting for a space of their own: one line, to All, where they are
-        // listed (and paused or played).
-        if !missions.line.queued.is_empty() || missions.line.paused {
+        // listed (and paused or played). (All spaces has the same line itself.)
+        let there = matches!(scope, Scope::All) && !crate::orb::look::before();
+        if (!missions.line.queued.is_empty() || missions.line.paused) && !there {
             let n = missions.line.queued.len();
             list = list.child(
                 h_flex()
@@ -1304,16 +1307,25 @@ impl Panel {
         if day.is_empty() && missions.open.is_empty() {
             day.push(div().px(px(4.0)).text_size(px(14.0)).line_height(px(20.0)).text_color(glass().muted).child("Nothing is going on. Say or type what you want done, and the tower opens a space for it.").into_any_element());
         }
+        let mut folds: Vec<AnyElement> = vec![];
         let pending = self.waiting_to_send(None, cx);
         let n = pending.len();
         if let Some(inside) = self.waiting_bay(&pending, true, cx) {
             let line = if n == 1 { "1 message waits for a busy session".to_string() } else { format!("{n} messages wait for busy sessions") };
-            day.push(self.folded("fold:sends", line, inside, cx));
+            folds.push(self.folded("fold:sends", line, inside, cx));
         }
         if let Some(inside) = self.bug_line(&missions.line, cx) {
             let n = missions.line.queued.len();
-            let paused = if missions.line.paused { " · paused" } else { "" };
-            day.push(self.folded("fold:bugs", format!("{} a space of their own{paused}", if n == 1 { "1 bug waits for".to_string() } else { format!("{n} bugs wait for") }), inside, cx));
+            let line = match (missions.line.paused, n) {
+                (true, 0) => "The bug queue is paused".to_string(),
+                (true, _) => missions.line.side(),
+                (false, 1) => "1 bug waits for a space of its own".into(),
+                (false, _) => format!("{n} bugs wait for spaces of their own"),
+            };
+            folds.push(self.folded("fold:bugs", line, inside, cx));
+        }
+        if !folds.is_empty() {
+            day.push(v_flex().w_full().gap(px(4.0)).children(folds).into_any_element());
         }
         let pane_w = self.full.as_ref().map(|f| f.pane_w).unwrap_or(900.0);
         let some = !cards.is_empty() || held.is_some();
@@ -1321,7 +1333,7 @@ impl Panel {
         let day_col = v_flex().min_w_0().gap(px(20.0)).children(day);
         let cols = match () {
             _ if !some => day_col.w_full().max_w(px(760.0)).into_any_element(),
-            _ if pane_w >= QUEUE_W + 22.0 + 300.0 => h_flex().w_full().gap(px(22.0)).items_start().child(queue_col.flex_1().min_w_0()).child(day_col.flex_1()).into_any_element(),
+            _ if pane_w >= TWO_COLUMNS => h_flex().w_full().gap(px(22.0)).items_start().child(queue_col.flex_1().min_w_0()).child(day_col.flex_1()).into_any_element(),
             _ => v_flex().w_full().gap(px(20.0)).child(queue_col.w_full()).child(day_col.w_full()).into_any_element(),
         };
         (head, vec![cols])
