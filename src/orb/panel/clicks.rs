@@ -1458,23 +1458,3 @@ fn an_answer_that_waits_is_said_once_as_before(cx: &mut TestAppContext) {
     w.has(waiting(&[going], &["d20"]), &[]);
     assert!(w.at("sending-d20").is_none() && w.at("undo-d20").is_some());
 }
-
-/// Why a card is back changes while it is open (a question of the user's on it
-/// is answered): that stands under it, and its answers stay where they are.
-#[gpui::test]
-fn why_a_card_is_back_moves_no_answer(cx: &mut TestAppContext) {
-    each_place(cx, |w, at| {
-        let mut card = question("d1");
-        card["again"] = json!({ "why": "You asked: \"Which one is cheaper?\"", "at_ms": 1 });
-        w.has(waiting(&[card.clone()], &[]), &[]);
-        assert!(w.at("back-line").is_some() && w.at("late-line").is_none(), "{at}");
-        let was = w.answer("d1");
-        wait(READ);
-        // Somebody is at it.
-        w.cx.simulate_mouse_move(was, None, Modifiers::default());
-        card["again"]["why"] = json!(format!("You asked: \"Which one is cheaper?\" The tower: {}", "the blue one, by a little. ".repeat(12)));
-        w.has(waiting(&[card.clone()], &[]), &[]);
-        assert_eq!(w.answer("d1"), was, "{at}: its answers moved");
-        assert!(w.at("late-line").is_some(), "{at}: and what came isn't said");
-    });
-}

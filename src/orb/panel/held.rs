@@ -62,8 +62,6 @@ pub(super) struct Held {
     /// How it stood (`standing`).
     stood: String,
     news: News,
-    /// Why it is back, in the words of now (`Panel::late_line`).
-    pub late: Option<String>,
     rooms: Rooms,
     /// Something in the last drawing had no room; in the one before.
     over: Rc<Cell<bool>>,
@@ -105,8 +103,6 @@ impl Held {
     fn decision(&self, d: &mut Decision) -> News {
         let first = &self.d;
         let stake = stake_word(d);
-        // (What it says of those by now stands under the card: `Panel::late_line`.)
-        (d.back, d.again) = (first.back.clone(), first.again.clone());
         let mut news = keep(&first.summary, &mut d.summary, News::Changed);
         news = news.max(keep(&first.detail, &mut d.detail, News::Changed));
         news = news.max(keep(&first.full, &mut d.full, News::More));
@@ -175,7 +171,6 @@ impl Panel {
         let same = self.as_held(live, cx).filter(|(_, news)| *news == News::None || self.still.touched(AWAY));
         if let (Some((d, news)), Some(h)) = (same, self.held.as_mut()) {
             h.news = news;
-            h.late = Panel::late_words(&h.d, live);
             return d;
         }
         // Another card, or nobody is looking: as it is now.
@@ -186,7 +181,7 @@ impl Panel {
         let stood = standing(live, &lines);
         let about = lines.into_iter().map(|l| (l.key, (l.pr.head_sha, l.pr.body, l.pr.described))).collect();
         let scope = format!("{:?}", self.tower.read(cx).nav.scope);
-        self.held = Some(Held { key, scope, d: live.clone(), set, about, order, stood, news: News::None, late: None, rooms: Rooms::default(), over: Rc::default(), cut: false });
+        self.held = Some(Held { key, scope, d: live.clone(), set, about, order, stood, news: News::None, rooms: Rooms::default(), over: Rc::default(), cut: false });
         live.clone()
     }
 

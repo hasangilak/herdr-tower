@@ -1309,7 +1309,7 @@ impl Panel {
         let strip = self.hold_strip(d, cx);
         let words = [d.title.as_str(), d.detail.as_str(), d.why.as_str()].join("\n");
         let links = super::talk::link_chips(&format!("card-{}", d.id), &words, d.sessions.first().map(|s| s.address.as_str())).map(|c| div().px(px(4.0)).child(c));
-        v_flex().w_full().gap(px(8.0)).children(back.map(|b| div().px(px(4.0)).child(b))).child(card).children(self.late_line()).children(links).children(strip).into_any_element()
+        v_flex().w_full().gap(px(8.0)).children(back.map(|b| div().px(px(4.0)).child(b))).child(card).children(links).children(strip).into_any_element()
     }
 
     /// Picked from the rest: it is the card showing, at once.

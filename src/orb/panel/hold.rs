@@ -50,26 +50,15 @@ fn since(ms: u64) -> String {
     }
 }
 
+/// Said of an answer that was taken back (`daemon::asks::Word::why`): its words are the user's own.
+const TAKEN_BACK: &str = "was taken back before it went in";
+
 /// The line on a card asked again: how the last time ended, and when. One that says how long ago
 /// ("Asked again, 3 minutes after you answered: Yes") has its time already, and an answer that was
 /// taken back needs none.
 fn again_line(why: &str, when: &str) -> String {
     let why = why.trim().trim_end_matches('.');
-    if why.starts_with("Asked again:") { format!("{why} at {when}") } else { why.to_string() }
-}
-
-/// Why `d` is back, from hold or answered before.
-fn back_words(d: &Decision) -> Option<String> {
-    if let Some(b) = d.back.as_ref().filter(|b| !b.why.trim().is_empty()) {
-        return Some(format!("Back from hold: {}", b.why.trim()));
-    }
-    // The same card asked again: how it ended the time before ("Asked again: you answered “go ahead”").
-    let a = d.again.as_ref().filter(|a| !a.why.trim().is_empty())?;
-    Some(again_line(&a.why, &super::talk::when(a.at_ms)))
-}
-
-fn back_el(words: String) -> gpui::Div {
-    div().text_size(px(12.0)).line_height(px(17.0)).text_color(rgb(AMBER)).child(words)
+    if why.starts_with("Asked again,") || why.contains(TAKEN_BACK) { why.to_string() } else { format!("{why} at {when}") }
 }
 
 impl Panel {
@@ -221,21 +210,19 @@ impl Panel {
         )
     }
 
-    /// The line over a card that came back: why. Three lines of it, `whole` with the card's Details.
+    /// The line on a card that came back from hold: why. Of an answer that was taken back, which
+    /// says it again, three lines, and `whole` with the card's Details.
     pub(super) fn back_line(d: &Decision, whole: bool) -> Option<AnyElement> {
-        Some(back_el(back_words(d)?).debug_selector(|| "back-line".into()).when(!whole, look::lines(3)).into_any_element())
-    }
-
-    /// What that line says by now, when that came while the card was open: under
-    /// the card, where it moves none of its answers.
-    pub(super) fn late_line(&self) -> Option<AnyElement> {
-        let words = self.held.as_ref()?.late.clone()?;
-        Some(back_el(words).px(px(4.0)).debug_selector(|| "late-line".into()).into_any_element())
-    }
-
-    /// `live`'s words, when they aren't those of `first`.
-    pub(super) fn late_words(first: &Decision, live: &Decision) -> Option<String> {
-        back_words(live).filter(|w| back_words(first).as_ref() != Some(w))
+        let line = |text: String| {
+            let short = !whole && text.contains(TAKEN_BACK);
+            div().text_size(px(12.0)).line_height(px(17.0)).text_color(rgb(AMBER)).when(short, look::lines(3)).child(text).into_any_element()
+        };
+        if let Some(b) = d.back.as_ref().filter(|b| !b.why.trim().is_empty()) {
+            return Some(line(format!("Back from hold: {}", b.why.trim())));
+        }
+        // The same card asked again: how it ended the time before ("Asked again: you answered “go ahead”").
+        let a = d.again.as_ref().filter(|a| !a.why.trim().is_empty())?;
+        Some(line(again_line(&a.why, &super::talk::when(a.at_ms))))
     }
 
     /// The "On hold" section's cards: what each is, the user's words, what
