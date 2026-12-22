@@ -822,12 +822,19 @@ its own files at its head ("…, which the plan didn't predict" when they
 show more). Show `score.line` on the chip and the merge card's row (amber
 when `needs_review`); a merge decision's `prs[]` carry it too, and a PR
 that needs review has its line among the merge's `warnings`. The state's
-`auto_merge` says whether the user turned on the tower's own merges
-(`tower automerge`, off by default): then a low-risk PR into dev that a
-plan predicted, whose checks pass and whose reviewer agreed without
-finding anything, is merged by the tower (`merged_by: "tower"`, `auto`)
-and is no merge decision while it is on its way. Anything that needs
-review, and every merge into main or prod, stays the user's. The open plan
+`auto_merge` says whether the tower merges PRs into dev itself (`tower
+automerge`, on by default): then one whose reviewer agreed and whose CI
+passes is merged by the tower (`merged_by: "tower"`, `auto`) and is no
+merge decision while it is on its way. What stays the user's (a migration,
+secrets, money, deleted data, infrastructure or a deploy, auth or security,
+a confirmed break, a hold, a check that failed or didn't run) is a merge
+decision, its reason in the PR's line. A PR may carry `rulings` (its
+reviewer's word on what a word or a path flagged: `{kind, real, reason, by,
+sha, at_ms}`), `held` (`{words, by, at_ms}`: the user's hold) and, merged
+with checks left for dev, `follow` (`{state, since_ms, failed, why}`; state
+`deploying`, `asked`, `fixing`, `handed` or `done`). A check's `status` may
+be `after_merge`, and its `when` too: it runs on dev after the merge.
+Every merge into main or prod is the user's. The open plan
 (`plan` in the state) lists its predicted PRs in `prs`: `{n, repo, base,
 title, changes, files, migration, breaking, escalate, after, checks,
 edge_cases, score, pr}` (`pr`: the real PR's key once it opened).

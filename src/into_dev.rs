@@ -1,0 +1,551 @@
+//! What still holds a reviewed PR's merge into dev, and what is followed
+//! after it (`docs/quiet-tower.md`, "Merges into dev").
+//!
+//! The user's rule (2026-12-22): the tower merges every PR into dev whose
+//! reviewer agrees and whose CI passes, except what stays theirs: a
+//! database migration, secrets, money, deleting data, a real infrastructure
+//! or deploy change, a real auth or security change, a confirmed break for
+//! someone else's code, or a hold they set. Into main or prod: always theirs.
+//!
+//! - **Flags** (`stands`): each reason a PR's score found (`prscore::Score`)
+//!   has a source: a word of its title, a file's path, the search for
+//!   dependents, or what its plan declares. One that comes only from a word,
+//!   a path or that search is a guess: the PR's reviewer rules on it
+//!   (`tower review flag <pr> <kind> real|clear "<reason>"`, `tower impact`
+//!   for a break), and its ruling (`Ruling`) is kept beside the score, which
+//!   is read again at every look, with the commit it was made at. A push
+//!   asks again. One the plan declares is no guess: it stays the user's.
+//! - **Checks only dev can run** (`prscore::AFTER`): said so by the plan
+//!   (`"when": "after_merge"`) or by the PR's session, with why (`claim`).
+//!   They don't hold the merge. A check that runs on any checkout can't be
+//!   put off so, and the reviewer can take a claim back (`tower review holds`).
+//! - **After the merge** (`Follow`, `step`): once dev has the change, the
+//!   PR's session is asked to run them there and report; one that fails is
+//!   fixed or reverted by it, and a second failure, one it can't run, and no
+//!   answer go to its space's tower, once.
+//!
+//! This file has no side effects; `daemon::automerge` runs it.
+
+use anyhow::{Result, bail};
+use serde::{Deserialize, Serialize};
+
+use crate::prs::Pr;
+use crate::prscore::{self, Check};
+
+/// The reviewer's word on one kind of flag of a PR.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Ruling {
+    /// The flag's kind (`infrastructure`, `auth`, …).
+    pub kind: String,
+    /// The PR really does that; false: only a word or a path said so.
+    pub real: bool,
+    pub reason: String,
+    /// The reviewer's address.
+    pub by: String,
+    /// The head commit it was made at: it counts at that one only.
+    pub sha: String,
+    pub at_ms: u64,
+}
+
+/// The user said to wait with a PR's merge: it stands until they say go.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Held {
+    pub words: String,
+    /// `mac`, `phone:<device>`, a tower that heard them say so; `deploys`:
+    /// they said to wait with dev deploys, and a merge into dev may start one.
+    pub by: String,
+    pub at_ms: u64,
+}
+
+/// `Held::by` of a hold that follows the user's word on dev deploys.
+pub const BY_DEPLOYS: &str = "deploys";
+
+/// Where a flag comes from.
+pub const WORD: &str = "word";
+pub const PATH: &str = "path";
+pub const SEARCH: &str = "search";
+pub const PLAN: &str = "plan";
+
+/// The kinds that stay the user's when they are real. New dependencies
+/// aren't among them.
+pub fn is_users(kind: &str) -> bool {
+    kind != "dependencies"
+}
+
+/// Where a reason comes from, for a score from before that was kept:
+/// quoted words, a file's path, else what the plan declares.
+pub fn source_of(reason: &str) -> &'static str {
+    let inner = reason.split_once(" (").map(|(_, r)| r.trim_end_matches(')')).unwrap_or("");
+    if inner.starts_with('\u{201c}') {
+        return WORD;
+    }
+    let first = inner.split(" and ").next().unwrap_or("").split(": ").next().unwrap_or("").trim();
+    let pathlike = !first.is_empty() && !first.contains(' ') && (first.contains('/') || first.contains('.'));
+    // A name in a repo's root with no dot and no folder.
+    let bare = matches!(first, "Dockerfile" | "Jenkinsfile" | "Procfile" | "Gemfile" | "Podfile" | "Pipfile");
+    if pathlike || bare { PATH } else { PLAN }
+}
+
+/// How one flag of a PR stands with its merge into dev.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Stand {
+    /// It holds nothing: not on the user's list, or its reviewer cleared it (why).
+    Free(String),
+    /// The user's: the reviewer confirmed it, or the plan declares it.
+    Users(String),
+    /// A word, a path or a search by name found it, and its reviewer hasn't ruled at this commit.
+    Unruled(String),
+}
+
+/// Each flag of `pr`'s score and how it stands: (kind, stand).
+pub fn stands(pr: &Pr) -> Vec<(String, Stand)> {
+    let Some(s) = &pr.score else { return vec![] };
+    s.flags
+        .iter()
+        .zip(&s.reasons)
+        .map(|(kind, reason)| {
+            let from = s.from.get(kind).map(String::as_str).unwrap_or(if kind == "breaking" && s.from_impact { SEARCH } else { source_of(reason) });
+            (kind.clone(), stand(pr, kind, reason, from))
+        })
+        .collect()
+}
+
+fn stand(pr: &Pr, kind: &str, reason: &str, from: &str) -> Stand {
+    if !is_users(kind) {
+        return Stand::Free(String::new());
+    }
+    // A break is ruled on by compiling or running the code that uses it (`tower impact`): one that
+    // was found stands until somebody other than the PR's own session finds none at its head (its
+    // fix), which clears a word or a path that said so too. (What the search by name found, any
+    // clean check at its head has cleared already: `Impact::cleared`.)
+    if kind == "breaking" {
+        let reports = pr.impact.as_ref().map(|i| i.reports.as_slice()).unwrap_or(&[]);
+        let broke = reports.iter().rposition(|r| r.verdict == "breaks");
+        let since = &reports[broke.map(|i| i + 1).unwrap_or(0)..];
+        let clean = since.iter().rev().find(|r| r.verdict == "clean" && !r.sha.is_empty() && r.sha == pr.head_sha && !(r.by.is_empty() || r.by == pr.session));
+        return match (clean, broke) {
+            _ if from == PLAN => Stand::Users(reason.to_string()),
+            (Some(c), _) => Stand::Free(c.text.clone()),
+            (None, Some(i)) => Stand::Users(format!("a breaking change ({})", reports[i].text)),
+            (None, None) => Stand::Unruled(reason.to_string()),
+        };
+    }
+    if let Some(r) = ruling(pr, kind) {
+        return match r.real {
+            true => Stand::Users(format!("{reason}, confirmed by its reviewer: {}", r.reason)),
+            // What the plan declares is no guess for the reviewer to clear.
+            false if from == PLAN => Stand::Users(reason.to_string()),
+            false => Stand::Free(r.reason.clone()),
+        };
+    }
+    match from {
+        PLAN => Stand::Users(reason.to_string()),
+        _ => Stand::Unruled(reason.to_string()),
+    }
+}
+
+/// The reviewer's ruling on `kind` at the PR's head (the latest).
+pub fn ruling<'a>(pr: &'a Pr, kind: &str) -> Option<&'a Ruling> {
+    pr.rulings.iter().rev().find(|r| r.kind == kind && !r.sha.is_empty() && r.sha == pr.head_sha)
+}
+
+/// What the PR's reviewer still has to rule on before it agrees: (kind,
+/// what the tower found). Only for a PR into dev: nowhere else does it decide anything.
+pub fn to_rule(pr: &Pr) -> Vec<(String, String)> {
+    if !prscore::is_dev(&pr.base) {
+        return vec![];
+    }
+    stands(pr)
+        .into_iter()
+        .filter_map(|(k, s)| match s {
+            Stand::Unruled(r) => Some((k, r)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The kinds of `pr` its reviewer cleared, with why, for the merge's word.
+pub fn cleared(pr: &Pr) -> Vec<(String, String)> {
+    stands(pr)
+        .into_iter()
+        .filter_map(|(k, s)| match s {
+            Stand::Free(why) if !why.is_empty() => Some((k, why)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// How the reviewer rules on one: the command, for its instructions and a refused agreement.
+pub fn rule_how(key: &str, kind: &str, tower: &str) -> String {
+    if kind == "breaking" {
+        return format!("{tower} impact {key} breaks|clean \"<what you compiled or ran, and what it showed>\"");
+    }
+    format!("{tower} review flag {key} {kind} real|clear \"<why, from the diff>\"")
+}
+
+/// What a reviewer is told of the flags it must rule on; empty: none.
+pub fn rule_lines(pr: &Pr, tower: &str) -> String {
+    let open = to_rule(pr);
+    if open.is_empty() {
+        return String::new();
+    }
+    let mut s = String::from(
+        "The tower merges this PR into dev itself once you agree, unless it does something that stays the user's. It found these by a word, a file's name or a search by name only, so you say of each whether the diff really does it: real, and the user decides the merge; clear, and it holds nothing. A new or changed migration file is always real, and so is a change to what a deploy runs with, to who may do what, or to how a secret is kept; a word in a title, a test, a doc or a tool nobody deploys isn't. Not sure: real.\n",
+    );
+    for (k, r) in &open {
+        s += &format!("- {r}: {}\n", rule_how(&pr.key(), k, tower));
+    }
+    s
+}
+
+/// Reads `<kind> real|clear <reason>` as a ruling on one of `pr`'s flags.
+pub fn read_ruling(pr: &Pr, text: &str, by: &str, now: u64) -> Result<Ruling> {
+    let mut w = text.trim().splitn(3, char::is_whitespace);
+    let (kind, word, reason) = (w.next().unwrap_or("").to_lowercase(), w.next().unwrap_or("").to_lowercase(), w.next().unwrap_or("").trim());
+    let kinds: Vec<String> = pr.score.as_ref().map(|s| s.flags.clone()).unwrap_or_default();
+    if !kinds.contains(&kind) {
+        bail!("{} has no flag {kind:?}{}", pr.key(), if kinds.is_empty() { String::new() } else { format!(": its flags are {}", kinds.join(", ")) });
+    }
+    if kind == "breaking" {
+        bail!("a break is ruled on with tower impact {} breaks|clean \"<what you compiled or ran>\"", pr.key());
+    }
+    let real = match word.as_str() {
+        "real" | "confirm" | "confirmed" => true,
+        "clear" | "cleared" => false,
+        w => bail!("a flag is real or clear, not {w:?}"),
+    };
+    if reason.chars().filter(|c| c.is_alphanumeric()).count() < 8 {
+        bail!("say why, from the diff: tower review flag {} {kind} {word} \"<why>\"", pr.key());
+    }
+    if pr.head_sha.is_empty() {
+        bail!("the tower doesn't know {}'s head commit yet: try again in a moment", pr.key());
+    }
+    Ok(Ruling { kind, real, reason: reason.chars().take(600).collect(), by: by.into(), sha: pr.head_sha.clone(), at_ms: now })
+}
+
+// ---- checks only dev can run ----
+
+fn says(text: &str, phrases: &[&str]) -> bool {
+    let t = format!(" {} ", text.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" "));
+    phrases.iter().any(|p| t.contains(&format!(" {p} ")))
+}
+
+/// Something only a deployed dev has.
+const OF_DEV: &[&str] = &["dev", "deploy", "deploys", "deployed", "deployment", "staging"];
+
+/// What any checkout runs.
+const ANYWHERE: &[&str] = &[
+    "cargo test", "cargo check", "cargo clippy", "npm test", "npm run test", "npm run build", "npm run lint", "npm run typecheck", "yarn test", "yarn build", "yarn lint", "pnpm test", "go test",
+    "go build", "go vet", "pytest", "vitest", "jest", "tsc", "eslint", "type check", "typecheck", "lint", "unit test", "unit tests", "test suite",
+];
+
+/// What a run costs, not where it can run.
+const SPENT: &[&str] = &["budget", "quota"];
+
+/// Whether a check may be put off until dev has the PR: why not. Its own
+/// words (what it shows, how) must not be a test, build or type check that
+/// runs on any checkout, and they or `why` must say what dev has. A run
+/// refused because a budget is spent could have run before the merge with
+/// one, and still holds it (20 Dec: a smoke suite "--target dev", not run
+/// because the month's test budget was gone).
+pub fn claim(c: &Check, why: &str) -> Result<()> {
+    let own = format!("{} {}", c.what, c.how);
+    if says(&own, ANYWHERE) && !says(&own, OF_DEV) {
+        bail!("{} runs on any checkout: run it before the merge and report it passed or failed (or not-run, with why: it then holds the merge)", c.short());
+    }
+    if says(&own, OF_DEV) {
+        return Ok(());
+    }
+    if says(why, SPENT) {
+        bail!("{} waits for a budget, not for dev: it can run before the merge once there is one, so it holds it (report it not-run, with why)", c.short());
+    }
+    let only_dev = says(why, &["only"]) && says(why, &["dev", "staging"]);
+    if !only_dev && !says(why, &["deploy", "deploys", "deployed", "deployment"]) {
+        bail!("say what only dev has that {} needs, after its deploy: --evidence \"<why it can't run before the merge>\"", c.short());
+    }
+    Ok(())
+}
+
+/// What a session that reports a check as not run is told at once.
+pub fn not_run_hint(key: &str, c: &Check) -> String {
+    format!(
+        "Not run, it holds the merge until it is, and the PR waits for the user. If only dev can show it, once this PR is merged and deployed there, say so and it no longer holds: tower validate {key} \"{}\" after-merge --evidence \"<why it can't run before>\". The tower then asks you to run it on dev.",
+        c.id
+    )
+}
+
+// ---- after the merge ----
+
+/// The checks a merged PR still owes on dev, as they go.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Follow {
+    /// `deploying` (dev doesn't have it yet), `asked` (its session runs
+    /// them), `fixing` (one failed: its session fixes or reverts it),
+    /// `handed` (its space's tower has it: why in `why`), `done`.
+    pub state: String,
+    /// When that began.
+    pub since_ms: u64,
+    /// Times one of them failed.
+    pub failed: u32,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub why: String,
+}
+
+impl Follow {
+    /// Something of it is still to be done on dev.
+    pub fn open(&self) -> bool {
+        !self.state.is_empty() && self.state != "done"
+    }
+}
+
+/// Whether dev has a merged PR, as the release track says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnDev {
+    Yes,
+    NotYet,
+    /// The tower sees no deploys of this repo's dev.
+    Unknown,
+}
+
+/// What the tower does next about a merged PR's checks on dev.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Step {
+    Nothing,
+    /// Its session is told this.
+    Tell(String),
+    /// Its space's tower is told this, once.
+    Hand(String),
+}
+
+/// How long a repo whose deploys the tower can't see is given to deploy.
+pub const UNSEEN_MS: u64 = 15 * 60_000;
+/// How long a deploy the tower watches for may take before its session looks itself.
+pub const DEPLOY_MS: u64 = 2 * 60 * 60_000;
+/// How long its session has to run them, or to fix one that failed, before its space's tower hears.
+pub const ANSWER_MS: u64 = 4 * 60 * 60_000;
+
+/// The checks of `pr` that dev still owes an answer.
+pub fn owed(pr: &Pr) -> Vec<&Check> {
+    pr.validation.iter().flat_map(|v| v.checks.iter()).filter(|c| c.on_dev() && !c.passed()).collect()
+}
+
+/// It is merged into dev and something of it is still to be shown there:
+/// its space is neither ready nor closed meanwhile.
+pub fn owing(pr: &Pr) -> bool {
+    pr.state == "merged" && prscore::is_dev(&pr.base) && pr.follow.as_ref().map_or_else(|| !owed(pr).is_empty(), Follow::open)
+}
+
+fn listed(cs: &[&Check]) -> String {
+    cs.iter().map(|c| if c.id == c.what { format!("\"{}\"", c.what) } else { format!("{} {} (how: {})", c.id, c.what, c.how) }).collect::<Vec<_>>().join("; ")
+}
+
+/// Where a merged PR's checks on dev stand now, and what is done about it.
+pub fn step(pr: &Pr, on_dev: OnDev, tower: &str, now: u64) -> (Follow, Step) {
+    let f = pr.follow.clone().unwrap_or_default();
+    let still = |f: &Follow| (f.clone(), Step::Nothing);
+    let to = |state: &str, failed: u32, why: String| Follow { state: state.into(), since_ms: now, failed, why };
+    if pr.state != "merged" || !prscore::is_dev(&pr.base) {
+        return still(&f);
+    }
+    let left = owed(pr);
+    if left.is_empty() {
+        return if f.open() { (to("done", f.failed, String::new()), Step::Nothing) } else { still(&f) };
+    }
+    let key = pr.key();
+    let name = format!("PR #{} ({})", pr.number, pr.repo);
+    let report = format!("{tower} validate {key} \"<check>\" passed|failed|not-run --evidence \"<what you saw there: output, a screenshot's path, a log>\"");
+    // One that failed since it was last told.
+    let reported = |c: &&&Check, s: &str| c.status == s && c.at_ms.unwrap_or(0) > f.since_ms;
+    let bad: Vec<&Check> = left.iter().filter(|c| reported(c, prscore::FAILED)).copied().collect();
+    if !bad.is_empty() && f.state != "deploying" && !f.state.is_empty() {
+        let proof = bad.iter().map(|c| format!("{}: {}", c.short(), crate::agenda::clip(&c.proof, 200))).collect::<Vec<_>>().join("; ");
+        if f.failed >= 1 {
+            let why = format!("failed on dev again after a fix ({proof})");
+            return (to("handed", f.failed + 1, why.clone()), Step::Hand(format!("{name} is in dev and its check {why}. Its session is {} ({}). Change the approach or have it reverted; raise it to the user only if neither works.", pr.name, pr.session)));
+        }
+        return (
+            to("fixing", 1, proof.clone()),
+            Step::Tell(format!("[tower] {name} is in dev and a check of it failed there: {proof}. Dev is broken by it until that is fixed: fix it now in a new PR into {}, or, when a fix isn't quick, revert it (gh pr revert {} --repo {}, into {}). The tower merges either once its reviewer agrees. When dev has it, run the check again: {report}", pr.base, pr.number, pr.repo, pr.base)),
+        );
+    }
+    // Its space's tower had it and settled each without a run (said why on it): over.
+    if f.state == "handed" && left.iter().all(|c| reported(&c, prscore::NOT_RUN)) {
+        let why = left.iter().map(|c| format!("{}: {}", c.short(), crate::agenda::clip(&c.proof, 200))).collect::<Vec<_>>().join("; ");
+        return (to("done", f.failed, format!("left unrun ({why})")), Step::Nothing);
+    }
+    let unrun: Vec<&Check> = left.iter().filter(|c| reported(c, prscore::NOT_RUN)).copied().collect();
+    match f.state.as_str() {
+        "" => (to("deploying", 0, String::new()), Step::Nothing),
+        "deploying" => {
+            let waited = now.saturating_sub(f.since_ms);
+            let how = match on_dev {
+                OnDev::Yes => "is on dev now",
+                OnDev::Unknown if waited >= UNSEEN_MS => "is merged into dev (the tower can't see this repo's deploys: make sure dev runs it first)",
+                OnDev::NotYet if waited >= DEPLOY_MS => "was merged into dev two hours ago and the tower hasn't seen its deploy: find out why first, and start it if it never ran",
+                _ => return still(&f),
+            };
+            (to("asked", 0, String::new()), Step::Tell(format!("[tower] {name} {how}. Run the checks you left for dev there, and report each: {}. {report}", listed(&left))))
+        }
+        // All that is left was looked at and couldn't be run: its space's tower hears, once; its session isn't asked again.
+        "asked" if unrun.len() == left.len() => {
+            let why = unrun.iter().map(|c| format!("{}: {}", c.short(), crate::agenda::clip(&c.proof, 200))).collect::<Vec<_>>().join("; ");
+            (to("handed", f.failed, format!("not run on dev ({why})")), Step::Hand(format!("{name} is in dev and its session couldn't run its checks there: {why}. Don't ask it again for the same reason: clear what is in the way if you can; what only the user can decide, raise once (several PRs held by one reason are one decision). Settled without a run: {tower} validate {key} \"<check>\" not-run --evidence \"<why that is fine>\".")))
+        }
+        "asked" | "fixing" if now.saturating_sub(f.since_ms) >= ANSWER_MS => {
+            let why = if f.state == "fixing" { "a check of it failed on dev and no fix or new result came" } else { "its checks on dev have no result yet" };
+            (to("handed", f.failed, why.into()), Step::Hand(format!("{name} is in dev, and in four hours {why}: {}. Its session is {} ({}).", listed(&left), pr.name, pr.session)))
+        }
+        _ => still(&f),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::prscore::Validation;
+
+    #[test]
+    fn a_reason_says_where_it_comes_from() {
+        for (reason, from) in [
+            ("AWS or infrastructure (\u{201c}aws\u{201d})", WORD),
+            ("auth or permissions (scripts/harness/auth/store.ts)", PATH),
+            ("a database migration (db/migrations/0042_orders.sql and 2 more), which the plan didn't predict", PATH),
+            ("AWS or infrastructure (Dockerfile)", PATH),
+            ("a breaking change (openapi.yaml: an API contract or schema)", PATH),
+            ("a database migration (the plan says so)", PLAN),
+            ("a deploy or release (merging into dev builds and pushes the images)", PLAN),
+            ("something", PLAN),
+        ] {
+            assert_eq!(source_of(reason), from, "{reason}");
+        }
+    }
+
+    /// Each score made now says it itself, whatever its words.
+    #[test]
+    fn a_score_keeps_where_each_flag_comes_from() {
+        let s = crate::prscore::score(&crate::prscore::Evidence { title: "Move the aws job".into(), files: vec!["src/auth/login.ts".into()], migration: true, ..Default::default() });
+        let of = |k: &str| s.from.get(k).map(String::as_str);
+        assert_eq!((of("migration"), of("auth"), of("infrastructure")), (Some(PLAN), Some(PATH), Some(WORD)), "{s:?}");
+    }
+
+    #[test]
+    fn a_check_waits_for_dev_only_when_nothing_else_can_show_it() {
+        let c = |what: &str, how: &str| Check { id: "c1".into(), what: what.into(), how: how.into(), ..Default::default() };
+        for (check, why) in [
+            (c("The totals match", "open the cart"), "only the dev database has the orders"),
+            (c("Live on dev: the job runs", "start it there"), ""),
+            (c("The worker picks it up", "run it in the real images"), "they are built when dev is deployed; no paid run from here"),
+            (c("The deployed route answers", "npm test -- --url the deployed dev"), ""),
+        ] {
+            assert!(claim(&check, why).is_ok(), "{check:?} {why}");
+        }
+        for (check, why) in [
+            (c("The unit tests pass", "npm test"), "I'll do it on dev"),
+            (c("Types", "npx tsc --noEmit"), "after the deploy"),
+            (c("The suite", "cargo test"), "it takes long"),
+            (c("The smoke run", "scripts/smoke.sh"), "the test budget is spent"),
+            (c("The smoke run", "scripts/smoke.sh"), "--target dev at the push: exit 4, over budget; only dev, after the deploy"),
+            (c("The smoke run", "scripts/smoke.sh"), "I'd rather look on dev"),
+            (c("A look at it running", "open it"), "nothing to look at"),
+        ] {
+            assert!(claim(&check, why).is_err(), "{check:?} {why}");
+        }
+    }
+
+    #[test]
+    fn a_plan_says_which_checks_run_on_dev() {
+        let check = |when: &str, how: &str| Check { id: "c1".into(), what: "The totals match".into(), how: how.into(), when: when.into(), status: crate::prscore::PLANNED.into(), ..Default::default() };
+        // Not reported when its session's turn ends: one for dev waits for the merge; any other is not run, and holds it.
+        let mut v = Validation { checks: vec![check(crate::prscore::AFTER, "open dev"), Check { id: "c2".into(), ..check("", "npm test") }], ..Default::default() };
+        assert_eq!(v.finished(1).iter().map(|c| c.id.clone()).collect::<Vec<_>>(), ["c2"]);
+        assert_eq!(v.missing().iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["c2"]);
+        assert!(v.any_bad() && !v.all_passed());
+        v.checks[1].status = crate::prscore::PASSED.into();
+        assert!(!v.any_bad() && v.missing().is_empty() && !v.all_passed(), "one is still to run");
+        assert_eq!(v.line(), "The planned check passed; 1 check runs on dev after the merge");
+        // Its session says not run before the merge: that is what one for dev is.
+        v.checks[0].status = crate::prscore::NOT_RUN.into();
+        assert!(!v.any_bad() && v.missing().is_empty());
+        // One that failed holds it, wherever it ran.
+        v.checks[0].status = crate::prscore::FAILED.into();
+        assert!(v.any_bad());
+    }
+
+    #[test]
+    fn only_a_pr_into_dev_has_flags_to_rule_on() {
+        let score = crate::prscore::score(&crate::prscore::Evidence { title: "Move the aws job".into(), files: vec!["src/job.ts".into()], ..Default::default() });
+        let pr = |base: &str| Pr { repo: "o/app".into(), number: 3, base: base.into(), head_sha: "h1".into(), state: "open".into(), score: Some(score.clone()), ..Default::default() };
+        assert_eq!(to_rule(&pr("dev")).len(), 1);
+        assert!(rule_lines(&pr("dev"), "tower").contains("tower review flag o/app#3 infrastructure real|clear"));
+        assert!(to_rule(&pr("main")).is_empty() && rule_lines(&pr("main"), "tower").is_empty());
+    }
+
+    /// What the rules make of PRs as the user got them, from a copy of a
+    /// store given at run time (nothing is asked or merged):
+    /// `HERDER_TOWER_REPLAY=<prs.json> HERDER_TOWER_REPLAY_PRS="owner/repo#1 …" cargo test replay_from_a_store -- --ignored --nocapture`.
+    /// Each is put back to just before its merge: what was reported after it
+    /// goes. Where the answer turns on its reviewer's ruling, or on its
+    /// session saying that only dev can show a check, both ways are shown.
+    #[test]
+    #[ignore = "reads a store given at run time"]
+    fn replay_from_a_store() {
+        use crate::prscore::{Path, auto_path};
+        let (Ok(store), Ok(keys)) = (std::env::var("HERDER_TOWER_REPLAY"), std::env::var("HERDER_TOWER_REPLAY_PRS")) else { panic!("give the store and the PRs") };
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(store).unwrap()).unwrap();
+        let prs: Vec<Pr> = v["prs"].as_array().unwrap().iter().filter_map(|p| serde_json::from_value(p.clone()).ok()).collect();
+        for key in keys.split_whitespace() {
+            let Some(pr) = prs.iter().find(|p| p.key() == key) else {
+                println!("{key}: not in the store");
+                continue;
+            };
+            let mut p = pr.clone();
+            let merged = p.merged_ms.unwrap_or(u64::MAX);
+            println!("\n{key} into {} · merged by {} · CI {} · review {:?}", p.base, p.merged_by.as_deref().unwrap_or("?"), p.checks.state, p.review.as_ref().map(|r| (r.status.as_str(), r.rounds)));
+            (p.state, p.waiting, p.auto, p.merged_ms, p.mergeable) = ("open".into(), true, None, None, "mergeable".into());
+            let unplanned = p.score.as_ref().is_some_and(|s| s.planned.is_none());
+            if let Some(v) = p.validation.as_mut() {
+                let late = v.checks.iter().filter(|c| c.at_ms.is_some_and(|t| t > merged)).count();
+                if late > 0 {
+                    println!("  ({late} of its checks were reported after the merge)");
+                }
+                if unplanned {
+                    v.checks.retain(|c| c.at_ms.is_none_or(|t| t <= merged));
+                }
+            }
+            for (k, st) in stands(&p) {
+                println!("  flag {k}: {st:?}");
+            }
+            for c in p.validation.iter().flat_map(|v| v.checks.iter()).filter(|c| !c.passed()) {
+                println!("  check {} [{}] {}; for dev: {}", crate::agenda::clip(&c.short(), 90), c.status, crate::agenda::clip(&c.proof, 220), claim(c, &c.proof).map(|_| "yes".to_string()).unwrap_or_else(|e| format!("no ({})", crate::agenda::clip(&e.to_string(), 90))));
+            }
+            // Its session asked, and no answer yet.
+            let asked = Pr { asked_validation: true, validation_wait_ms: 1, ..p.clone() };
+            println!("  as its card came:            {:?}", auto_path(&asked, true));
+            let answered = Pr { validation_wait_ms: 0, asked_validation: true, ..p };
+            println!("  no answer from its session:  {:?}", auto_path(&answered, true));
+            let ruled = |real: bool| {
+                let mut p = answered.clone();
+                for (kind, _) in to_rule(&answered) {
+                    p.rulings.push(Ruling { kind, real, reason: "as ruled".into(), by: "reviewer".into(), sha: p.head_sha.clone(), at_ms: 1 });
+                }
+                p
+            };
+            let on_dev = |mut p: Pr| {
+                for c in p.validation.iter_mut().flat_map(|v| v.checks.iter_mut()).filter(|c| c.status == crate::prscore::NOT_RUN) {
+                    if claim(c, &c.proof.clone()).is_ok() {
+                        (c.status, c.when) = (crate::prscore::AFTER.into(), crate::prscore::AFTER.into());
+                    }
+                }
+                p
+            };
+            println!("  its dev checks said so:      {:?}", auto_path(&on_dev(answered.clone()), true));
+            if !to_rule(&answered).is_empty() {
+                println!("  … and its flags cleared:     {:?}", auto_path(&on_dev(ruled(false)), true));
+                println!("  … and its flags found real:  {:?}", auto_path(&on_dev(ruled(true)), true));
+            }
+        }
+    }
+}

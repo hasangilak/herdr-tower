@@ -1,6 +1,6 @@
-//! The tower's own merges (`crate::prscore::auto_path`), behind `[prs]
-//! auto_merge_low_risk` (off unless the user turns it on: `tower automerge
-//! on`, Settings).
+//! The tower's own merges into dev (`crate::prscore::auto_path`), behind
+//! `[prs] auto_merge` (on unless the user turns it off: `tower automerge
+//! off`, Settings), and what is followed on dev after them.
 //!
 //! Every look (the PR thread's, every ten seconds):
 //!
@@ -8,17 +8,20 @@
 //!   again on its own files at its head (`gh pr view --json files`): what it
 //!   shows now is added to its score, so the card says it and nothing is
 //!   merged on an old reading.
-//! - A PR that is `Ready` (low risk, into dev, its validation passed: its
-//!   plan's checks, or the checks its session reported when no plan
-//!   predicted it; CI passes, its reviewer agreed without finding anything, clean) is read
+//! - A PR that is `Ready` (into dev, its reviewer agreed at its head, CI
+//!   passes, clean, and nothing on the user's list holds it) is read
 //!   once more right before the merge (one no plan predicted: once its
-//!   session has reported nothing more for `REPORTING_MS`); if its files still score low risk it
+//!   session has reported nothing more for `REPORTING_MS`); if nothing holds it still, it
 //!   is merged pinned to that head commit, with the repo's own method, never
 //!   `--admin` (`prs::merge`). Then GitHub is asked, and the session and the
 //!   brain are told as after any merge (`Prs::report_merged`, `by` `tower`).
-//! - A low-risk PR waiting for its merge whose session never said how it
-//!   validated it has its session asked, once, and its merge card waits for
-//!   the answer (`Prs::ask_validation`, ten minutes at most): then it is the user's.
+//! - One whose session never said how it validated it has its session
+//!   asked, once, and the merge waits for the answer (`Prs::ask_validation`,
+//!   ten minutes from when it read it); with none, its review and CI decide.
+//! - The user's word to wait with dev deploys holds the merges it covers
+//!   (`hold_with_deploys`): in most repos a merge into dev deploys it.
+//! - A PR merged into dev, by anyone, that left checks for dev is followed
+//!   until each has a result there (`follow`, `crate::into_dev::step`).
 //! - A merge GitHub refuses (branch protection, a required review, a check
 //!   that turned) is kept as `auto: failed` with why: that PR is the user's
 //!   from then on (a merge decision, when its session waits on it), until a
@@ -26,24 +29,63 @@
 
 use std::sync::Arc;
 
+use crate::into_dev::{self, OnDev, Step};
 use crate::prs::{Pr, Prs, Refusal};
 use crate::prscore::{self, Auto, Path};
 
-/// Why the tower merged one, as its card and its session are told.
-pub const MERGED_WHY: &str = "low risk, into dev; its checks passed and its reviewer found nothing";
+/// Why the tower merged one, as its card and its session are told: what it
+/// is merged on, what its reviewer cleared, and what it owes on dev.
+pub fn merged_why(pr: &Pr) -> String {
+    let mut s = String::from("its reviewer agreed, its CI passes and nothing of it is yours to decide");
+    for (kind, why) in crate::into_dev::cleared(pr) {
+        s += &format!("; its reviewer cleared {kind}: {}", crate::agenda::clip(&why, 160));
+    }
+    match crate::into_dev::owed(pr).len() {
+        0 => {}
+        1 => s += "; 1 check is left to run on dev",
+        n => s += &format!("; {n} checks are left to run on dev"),
+    }
+    s
+}
+
+/// What the follow-up of a merged PR reaches outside (`daemon::run` wires it).
+#[derive(Clone)]
+pub struct Aftercare {
+    /// Whether dev has it, as the release track says.
+    pub on_dev: Arc<dyn Fn(&Pr) -> OnDev + Send + Sync>,
+    /// Its session is told; false: it can't be (it is gone).
+    pub tell: Arc<dyn Fn(&Pr, &str) -> bool + Send + Sync>,
+    /// Its space's tower is told.
+    pub hand: Arc<dyn Fn(&Pr, &str) + Send + Sync>,
+}
 
 #[derive(Clone)]
 pub struct AutoMerger {
     prs: Prs,
-    /// The setting as it is now (`[prs] auto_merge_low_risk`).
+    /// The setting as it is now (`[prs] auto_merge`).
     on: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// The user's words on waiting with dev deploys in a PR's space (`crate::deploys`).
+    deploys_wait: Arc<dyn Fn(&Pr) -> Option<String> + Send + Sync>,
+    after: Option<Aftercare>,
     /// Where a PR's dependents are looked for (`crate::impact::roots`).
     roots: Arc<dyn Fn() -> Vec<std::path::PathBuf> + Send + Sync>,
 }
 
 impl AutoMerger {
     pub fn new(prs: Prs, on: impl Fn() -> bool + Send + Sync + 'static) -> AutoMerger {
-        AutoMerger { prs, on: Arc::new(on), roots: Arc::new(Vec::new) }
+        AutoMerger { prs, on: Arc::new(on), roots: Arc::new(Vec::new), deploys_wait: Arc::new(|_| None), after: None }
+    }
+
+    /// The user's word to wait with dev deploys, for a PR (its words).
+    pub fn with_deploy_holds(mut self, f: impl Fn(&Pr) -> Option<String> + Send + Sync + 'static) -> AutoMerger {
+        self.deploys_wait = Arc::new(f);
+        self
+    }
+
+    /// Who runs what a merged PR left for dev, and how it is known to be there.
+    pub fn with_aftercare(mut self, a: Aftercare) -> AutoMerger {
+        self.after = Some(a);
+        self
     }
 
     /// Where its dependents are looked for (the daemon's: `[prs] impact_roots`).
@@ -72,6 +114,7 @@ impl AutoMerger {
                 self.prs.ask_validation(&k);
             }
             self.prs.validation_waited(&k, crate::history::now_ms());
+            self.hold_with_deploys(&k);
             let Some(pr) = self.prs.get(&k) else { continue };
             if auto_path(&pr, on) != Path::Ready || reporting(&pr, crate::history::now_ms()) {
                 continue;
@@ -85,7 +128,54 @@ impl AutoMerger {
                 Err(why) => eprintln!("[automerge] {k}: not merged: {why}"),
             }
         }
+        self.follow(crate::history::now_ms());
         merged
+    }
+
+    /// The user said to wait with dev deploys: a merge into dev waits with
+    /// them, and goes on when they say go. A hold of its own stays.
+    fn hold_with_deploys(&self, k: &str) {
+        let Some(pr) = self.prs.get(k).filter(|p| p.open() && prscore::is_dev(&p.base)) else { return };
+        let ours = pr.held.as_ref().is_some_and(|h| h.by == into_dev::BY_DEPLOYS);
+        match (self.deploys_wait)(&pr) {
+            Some(words) if pr.held.is_none() => {
+                let words = if words.trim().is_empty() { "wait with dev deploys".to_string() } else { words };
+                self.prs.set_held(k, Some(into_dev::Held { words, by: into_dev::BY_DEPLOYS.into(), at_ms: crate::history::now_ms() }));
+            }
+            None if ours => drop(self.prs.set_held(k, None)),
+            _ => {}
+        }
+    }
+
+    /// What merged PRs left for dev: each looked at, and the next step taken
+    /// (`crate::into_dev::step`). Whoever merged them, and with the setting off too.
+    pub fn follow(&self, now: u64) {
+        let Some(a) = &self.after else { return };
+        let tower = crate::config::tower_bin().display().to_string();
+        for pr in self.prs.list().into_iter().filter(|p| p.state == "merged" && prscore::is_dev(&p.base)) {
+            // Ones merged before the tower followed them (their checks said nothing of dev) have none.
+            if into_dev::owed(&pr).is_empty() && !pr.follow.as_ref().is_some_and(into_dev::Follow::open) {
+                continue;
+            }
+            let k = pr.key();
+            let (mut f, step) = into_dev::step(&pr, (a.on_dev)(&pr), &tower, now);
+            if pr.follow.as_ref() == Some(&f) {
+                continue;
+            }
+            eprintln!("[automerge] {k}: its checks on dev: {}{}", f.state, if f.why.is_empty() { String::new() } else { format!(" ({})", f.why) });
+            match step {
+                Step::Nothing => {}
+                Step::Tell(text) => {
+                    if !(a.tell)(&pr, &text) {
+                        // Its session is gone: its space's tower finds another for it.
+                        f = into_dev::Follow { state: "handed".into(), why: "its session has ended".into(), ..f };
+                        (a.hand)(&pr, &format!("PR #{} ({})'s session has ended, and this is still to be done: hand it to a session of the space. {}", pr.number, pr.repo, text.trim_start_matches("[tower] ")));
+                    }
+                }
+                Step::Hand(text) => (a.hand)(&pr, &text),
+            }
+            self.prs.set_follow(&k, f);
+        }
     }
 
     /// Its score with what its files at its head show now (GitHub asked).
@@ -99,17 +189,22 @@ impl AutoMerger {
     fn merge(&self, pr: &Pr) -> Result<(), String> {
         let k = pr.key();
         let Some((score, sha)) = self.rescore(pr) else { return Err("GitHub couldn't say what it changes".into()) };
-        if score.needs_review {
-            return Err(score.line);
-        }
         if sha != pr.head_sha {
             // A push since the last look: the next look sees it whole.
             return Err(format!("a new commit ({sha}) since it was looked at"));
         }
-        eprintln!("[automerge] {k}: merging into {} ({})", pr.base, score.line);
+        // What its files show now, against what holds a merge: read once more.
+        let now = self.prs.get(&k).ok_or("it went from the store")?;
+        match auto_path(&now, true) {
+            Path::Ready => {}
+            Path::Yours(why) | Path::Waits(why) => return Err(why),
+            Path::Off => return Err("the setting is off".into()),
+        }
+        let why = merged_why(&now);
+        eprintln!("[automerge] {k}: merging into {} ({}; {why})", pr.base, score.line);
         match crate::prs::merge(self.prs.gh(), &pr.repo, pr.number, &sha, false) {
             Ok(_) => {
-                self.prs.set_auto(&k, Some(Auto { state: "merged".into(), why: MERGED_WHY.into(), sha, at_ms: crate::history::now_ms() }));
+                self.prs.set_auto(&k, Some(Auto { state: "merged".into(), why, sha, at_ms: crate::history::now_ms() }));
                 if self.prs.report_merged(&k, "tower").is_none() {
                     eprintln!("[automerge] {k}: merged, but GitHub doesn't say so yet");
                 }
@@ -311,7 +406,7 @@ mod tests {
     }
 
     #[test]
-    fn a_migration_a_pr_into_main_or_an_unplanned_one_unvalidated_never_merges_by_itself() {
+    fn a_migration_or_a_pr_into_main_never_merges_by_itself_and_an_unplanned_one_merges_on_what_it_reported() {
         let gh = fake_gh("auto-never");
         // A migration, as the plan predicted it.
         serve(&gh, 21, "dev", &["db/migrations/0042_orders.sql"], "m1");
@@ -322,11 +417,11 @@ mod tests {
         // Predicted as UI, but its real files have a migration.
         serve(&gh, 23, "dev", &["src/Cart.tsx", "db/migrations/0043_flags.sql"], "m3");
         let c = found(&gh, 23, &ui(), true);
-        // Low risk, into dev, no plan predicted it, and its session reported nothing of how it validated it.
+        // Into dev, no plan predicted it, and its session reported nothing of how it validated it.
         serve(&gh, 24, "dev", &["src/Cart.tsx"], "m4");
         let d = found(&gh, 24, &ui(), false);
         assert!(d.get("o/app#24").unwrap().asked_validation, "(there was nobody to ask here)");
-        for (prs, k) in [(&a, "o/app#21"), (&b, "o/app#22"), (&c, "o/app#23"), (&d, "o/app#24")] {
+        for (prs, k) in [(&a, "o/app#21"), (&b, "o/app#22"), (&c, "o/app#23")] {
             let m = AutoMerger::new(prs.clone(), || true);
             assert!(m.tick().is_empty(), "{k}");
             let pr = prs.get(k).unwrap();
@@ -337,8 +432,8 @@ mod tests {
         assert!(a.get("o/app#21").unwrap().score.unwrap().line.starts_with("Needs review: a database migration"));
         assert_eq!(c.get("o/app#23").unwrap().score.unwrap().line, "Needs review: a database migration (db/migrations/0043_flags.sql), which the plan didn't predict");
         // And all of them stay the user's merge decision.
-        let all: Vec<Pr> = [&a, &b, &c, &d].iter().flat_map(|p| p.list()).collect();
-        assert_eq!(prscore::for_the_user(&all, true).iter().filter(|p| p.waiting).count(), 4);
+        let all: Vec<Pr> = [&a, &b, &c].iter().flat_map(|p| p.list()).collect();
+        assert_eq!(prscore::for_the_user(&all, true).iter().filter(|p| p.waiting).count(), 3);
         // The unplanned one's session reports its own checks (`tower validate`): then it merges by itself.
         assert!(d.report_check("o/app#24", "the cart test", "passed", "", "t7").is_err(), "evidence first");
         d.report_check("o/app#24", "the cart test", "passed", "12 tests passed", "t7").unwrap();
@@ -421,8 +516,11 @@ mod tests {
         assert!(prs.get("o/app#51").unwrap().asked_validation);
         let note = prscore::unvalidated_note(&prs.get("o/app#51").unwrap(), "tower");
         assert!(note.contains("tower validate o/app#51 \"<what it checks>\" passed --evidence"), "{note}");
-        let (_, told) = asked(52);
-        assert!(told.lock().unwrap().is_empty(), "a migration needs review: nothing to ask for");
+        // A migration's file is for its reviewer to rule on first; found real, it is the user's, and nothing is asked.
+        let (prs, told) = asked(52);
+        assert_eq!(told.lock().unwrap().len(), 1);
+        let pr = prs.rule("o/app#52", "migration real It adds a column to the orders table.", "t9").unwrap();
+        assert!(matches!(prscore::auto_path(&pr, true), Path::Yours(w) if w.contains("confirmed by its reviewer: It adds a column")), "{:?}", prscore::auto_path(&pr, true));
     }
 
     /// 19 Dec: PRs found while their session's turn went on, reviewed and
@@ -488,21 +586,21 @@ mod tests {
         assert!(m.tick().is_empty());
         assert_eq!(book.lock().unwrap().1, 1);
 
-        // No answer in ten minutes: its card comes, once, and it isn't asked again.
+        // No answer in ten minutes from when it was told: merged on its review and its CI, and it isn't asked again.
         let (prs, told, book) = store(83, true);
         let m = AutoMerger::new(prs.clone(), || true);
         m.tick();
+        prs.fresh_ask("validate-ask:o/app#83").unwrap();
         prs.validation_waited("o/app#83", crate::history::now_ms() + crate::prs::VALIDATION_WAIT_MS - 1_000);
-        assert_eq!(book.lock().unwrap().1, 0);
-        prs.validation_waited("o/app#83", crate::history::now_ms() + crate::prs::VALIDATION_WAIT_MS);
         assert!(m.tick().is_empty());
-        assert_eq!((*told.lock().unwrap(), book.lock().unwrap().1), (1, 1));
-        assert!(matches!(prscore::auto_path(&prs.get("o/app#83").unwrap(), true), Path::Yours(w) if w.contains("hasn't reported")));
+        prs.validation_waited("o/app#83", crate::history::now_ms() + crate::prs::VALIDATION_WAIT_MS);
+        assert_eq!(m.tick(), ["o/app#83"]);
+        assert_eq!((*told.lock().unwrap(), book.lock().unwrap().1), (1, 0));
 
-        // Its session is gone: nobody to wait for, its card at the next look.
+        // Its session is gone: nobody to wait for, merged at the next look.
         let (prs, told, book) = store(84, false);
-        AutoMerger::new(prs, || true).tick();
-        assert_eq!((*told.lock().unwrap(), book.lock().unwrap().1), (1, 1));
+        assert_eq!(AutoMerger::new(prs, || true).tick(), ["o/app#84"]);
+        assert_eq!((*told.lock().unwrap(), book.lock().unwrap().1), (1, 0));
 
         // Auto-merge off: nobody is asked, the card is there as ever.
         let (prs, told, _) = store(85, true);
@@ -560,7 +658,7 @@ mod tests {
         assert!(cards().is_empty(), "the agreement is on an older commit");
         prs.set_review(k, brief("agreed", "h2"));
         // (Read again at its new head by the tower's next look, as for any push.)
-        assert_eq!(prscore::auto_path(&prs.get(k).unwrap(), true), Path::Waits("its dependents checked at its head commit".into()));
+        assert!(matches!(prscore::auto_path(&prs.get(k).unwrap(), true), Path::Yours(w) if w.contains("(not run)")));
         assert!(m.tick().is_empty());
         assert_eq!(cards(), [k]);
 
@@ -934,5 +1032,373 @@ mod tests {
         assert!(m.tick().is_empty());
         assert!(!calls(&gh).contains("pr merge"));
         assert!(report(&prs, k, "breaks", " ", Some("t9")).is_err());
+    }
+
+    /// A store of one PR no plan predicted, its files `files`, asked and
+    /// answered as the daemon would: (the store, how often its session was asked).
+    fn unplanned(tag: &str, n: u64, base: &str, files: &[&str]) -> (std::path::PathBuf, Prs, Arc<std::sync::Mutex<usize>>) {
+        let gh = fake_gh(tag);
+        serve(&gh, n, base, files, "h1");
+        let prs = Prs::at(gh.with_file_name("prs.json"), gh.clone());
+        let gh2 = gh.clone();
+        prs.on_score(Box::new(move |pr| {
+            let (files, sha) = crate::prs::fetch_files(&gh2, &pr.repo, pr.number).unwrap();
+            let s = prscore::combine(None, &prscore::real_score(&pr.title, &files), &sha);
+            prscore::Scored { score: Some(s), validation: None, impact: Some(crate::impact::Impact { sha, ..Default::default() }) }
+        }));
+        let asked = Arc::new(std::sync::Mutex::new(0));
+        let a2 = asked.clone();
+        prs.on_unreported(Box::new(move |_, _| {
+            *a2.lock().unwrap() += 1;
+            true
+        }));
+        prs.found(&[("o/app".into(), n)], "t7", "web", Some("shop"), true);
+        (gh, prs, asked)
+    }
+
+    fn agreed(prs: &Prs, k: &str, rounds: u32) {
+        let sha = prs.get(k).unwrap().head_sha;
+        prs.set_review(k, Some(crate::reviews::Brief { status: "agreed".into(), reviewer: "t9".into(), rounds, sha, ..Default::default() }));
+    }
+
+    /// The question is in and answered: one check, passed.
+    fn answered(prs: &Prs, k: &str) {
+        prs.report_check(k, "Cart tests", "passed", "12 passed", "t7").unwrap();
+        prs.reported_ago(k, 60_000);
+    }
+
+    /// 19 Dec, 19:14: found, agreed on two minutes later, and its session at
+    /// work until 19:32, so the question how it was validated waited 16
+    /// minutes in the queue. Ten minutes from the asking, its card had come;
+    /// and the question reached a session whose PR was long merged.
+    #[test]
+    fn a_question_that_waits_for_a_working_session_starts_its_ten_minutes_when_it_is_read() {
+        const MIN: u64 = 60_000;
+        let (_, prs, asked) = unplanned("auto-busy-session", 54, "dev", &["src/Cart.tsx"]);
+        let k = "o/app#54";
+        agreed(&prs, k, 0);
+        let m = AutoMerger::new(prs.clone(), || true);
+        assert!(m.tick().is_empty());
+        assert_eq!(*asked.lock().unwrap(), 1);
+        let t0 = prs.get(k).unwrap().validation_wait_ms;
+        let mine = |prs: &Prs| prscore::for_the_user(&prs.list(), true).iter().any(|p| p.waiting);
+        for minutes in [10, 16, 29] {
+            prs.validation_waited(k, t0 + minutes * MIN);
+            assert!(matches!(prscore::auto_path(&prs.get(k).unwrap(), true), Path::Waits(_)), "{minutes} minutes in the queue");
+            assert!(!mine(&prs), "no card at {minutes} minutes");
+        }
+        // Its turn ends and it reads it: ten minutes from now.
+        prs.fresh_ask("validate-ask:o/app#54").unwrap();
+        let told = prs.get(k).unwrap().validation_told_ms;
+        assert!(told > 0);
+        prs.validation_waited(k, told + 9 * MIN);
+        assert!(m.tick().is_empty() && !mine(&prs));
+        answered(&prs, k);
+        assert_eq!(m.tick(), [k]);
+        // Merged meanwhile, or reported on: the question isn't put any more.
+        assert!(prs.fresh_ask("validate-ask:o/app#54").unwrap_err().contains("merged already"));
+        let (_, prs, _) = unplanned("auto-busy-reported", 55, "dev", &["src/Cart.tsx"]);
+        answered(&prs, "o/app#55");
+        assert!(prs.fresh_ask("validate-ask:o/app#55").unwrap_err().contains("reported on"));
+        // Never read at all: half an hour from the asking, its review and its CI decide.
+        let (_, prs, _) = unplanned("auto-busy-never", 56, "dev", &["src/Cart.tsx"]);
+        agreed(&prs, "o/app#56", 0);
+        let m = AutoMerger::new(prs.clone(), || true);
+        m.tick();
+        let t0 = prs.get("o/app#56").unwrap().validation_wait_ms;
+        prs.validation_waited("o/app#56", t0 + crate::prs::VALIDATION_QUEUED_MS);
+        assert_eq!(m.tick(), ["o/app#56"]);
+    }
+
+    #[test]
+    fn a_pr_agreed_on_after_a_round_of_fixes_merges_by_itself() {
+        let (_, prs, _) = unplanned("auto-rounds", 12, "dev", &["src/Cart.tsx"]);
+        let k = "o/app#12";
+        answered(&prs, k);
+        let m = AutoMerger::new(prs.clone(), || true);
+        prs.set_review(k, Some(crate::reviews::Brief { status: "changes".into(), reviewer: "t9".into(), rounds: 1, ..Default::default() }));
+        assert_eq!(prscore::auto_path(&prs.get(k).unwrap(), true), Path::Waits("its session, to fix what its reviewer found".into()));
+        assert!(m.tick().is_empty());
+        for status in ["stuck", "ended"] {
+            prs.set_review(k, Some(crate::reviews::Brief { status: status.into(), reviewer: "t9".into(), rounds: 3, ..Default::default() }));
+            assert!(matches!(prscore::auto_path(&prs.get(k).unwrap(), true), Path::Yours(_)), "{status}");
+        }
+        agreed(&prs, k, 2);
+        assert_eq!(m.tick(), [k]);
+    }
+
+    /// A word or a file's name is only a guess: its reviewer says which it is.
+    #[test]
+    fn a_flag_from_a_path_holds_a_merge_until_its_reviewer_clears_it_at_its_head() {
+        let (gh, prs, _) = unplanned("auto-flag", 12, "dev", &["scripts/harness/auth/store.ts"]);
+        let k = "o/app#12";
+        answered(&prs, k);
+        agreed(&prs, k, 0);
+        let pr = prs.get(k).unwrap();
+        assert_eq!(into_dev::to_rule(&pr).len(), 1, "{:?}", pr.score);
+        assert!(matches!(prscore::auto_path(&pr, true), Path::Yours(w) if w.contains("its reviewer didn't say whether it really does that")));
+        let m = AutoMerger::new(prs.clone(), || true);
+        assert!(m.tick().is_empty());
+        // A ruling needs a flag it has, real or clear, and why.
+        for bad in ["money clear It touches no money at all.", "auth maybe It is a test harness only.", "auth clear ok", "breaking clear Nothing uses it anywhere."] {
+            assert!(prs.rule(k, bad, "t9").is_err(), "{bad}");
+        }
+        // Real: the user's, with its reason.
+        prs.rule(k, "auth real It changes who may open the admin pages.", "t9").unwrap();
+        assert!(matches!(prscore::auto_path(&prs.get(k).unwrap(), true), Path::Yours(w) if w.contains("confirmed by its reviewer: It changes who may open the admin pages")));
+        assert!(m.tick().is_empty());
+        // Cleared, with why, which stays: on the card, and in the merge's word.
+        prs.rule(k, "auth clear Only the test harness keeps its token there.", "t9").unwrap();
+        let pr = prs.get(k).unwrap();
+        assert_eq!(pr.rulings.len(), 1, "the last word on it");
+        assert!(crate::prs::gate(&pr).warnings.iter().any(|w| w == "Its reviewer cleared auth: Only the test harness keeps its token there."), "{:?}", crate::prs::gate(&pr).warnings);
+        assert_eq!(prscore::auto_path(&pr, true), Path::Ready);
+        // A push: that word was about another commit, and it is asked again.
+        serve(&gh, 12, "dev", &["scripts/harness/auth/store.ts", "src/auth/roles.ts"], "h2");
+        prs.poll(k);
+        agreed(&prs, k, 1);
+        assert!(m.tick().is_empty(), "read again at its new head");
+        assert!(matches!(prscore::auto_path(&prs.get(k).unwrap(), true), Path::Yours(w) if w.contains("didn't say")));
+        prs.rule(k, "auth clear Still only the harness, and a comment in roles.ts.", "t9").unwrap();
+        assert_eq!(m.tick(), [k]);
+        let pr = prs.get(k).unwrap();
+        assert_eq!(pr.rulings.iter().map(|r| r.sha.as_str()).collect::<Vec<_>>(), ["h1", "h2"], "both kept");
+        assert!(pr.auto.unwrap().why.contains("its reviewer cleared auth: Still only the harness"));
+    }
+
+    /// The kinds that stay the user's: found real by its reviewer, or declared by its plan (never cleared by one).
+    #[test]
+    fn what_stays_the_users_holds_when_real_or_planned() {
+        let pr = |kind: &str, from: &str| {
+            let reason = format!("{} (x)", prscore::kind_words(kind));
+            let score = prscore::Score { needs_review: true, line: format!("Needs review: {reason}"), reasons: vec![reason], flags: vec![kind.into()], from: [(kind.to_string(), from.to_string())].into(), sha: "h1".into(), ..Default::default() };
+            Pr {
+                repo: "o/app".into(),
+                number: 1,
+                state: "open".into(),
+                base: "dev".into(),
+                head_sha: "h1".into(),
+                session: "t7".into(),
+                waiting: true,
+                asked_validation: true,
+                mergeable: "mergeable".into(),
+                checks: crate::prs::Checks { state: "passing".into(), ..Default::default() },
+                score: Some(score),
+                impact: Some(crate::impact::Impact { sha: "h1".into(), ..Default::default() }),
+                review: Some(crate::reviews::Brief { status: "agreed".into(), sha: "h1".into(), ..Default::default() }),
+                ..Default::default()
+            }
+        };
+        let ruled = |mut p: Pr, kind: &str, real: bool| {
+            p.rulings.push(into_dev::Ruling { kind: kind.into(), real, reason: "as the diff shows".into(), by: "t9".into(), sha: "h1".into(), at_ms: 1 });
+            p
+        };
+        for kind in ["migration", "secrets", "money", "data", "infrastructure", "deploy", "auth", "security", "escalate"] {
+            assert!(matches!(prscore::auto_path(&ruled(pr(kind, into_dev::WORD), kind, true), true), Path::Yours(_)), "{kind}, real");
+            assert_eq!(prscore::auto_path(&ruled(pr(kind, into_dev::WORD), kind, false), true), Path::Ready, "{kind}, cleared");
+            assert!(matches!(prscore::auto_path(&ruled(pr(kind, into_dev::PLAN), kind, false), true), Path::Yours(_)), "{kind}, as its plan declares: not for its reviewer to clear");
+        }
+        // New dependencies aren't on that list.
+        assert_eq!(prscore::auto_path(&pr("dependencies", into_dev::PATH), true), Path::Ready);
+        // A break: only running what uses it says so, and the PR's own session can't clear one.
+        let report = |mut p: Pr, verdict: &str, by: &str| {
+            p.impact.as_mut().unwrap().reports.push(crate::impact::Report { verdict: verdict.into(), text: "npm test in shop-web".into(), by: by.into(), at_ms: 1, sha: "h1".into() });
+            p
+        };
+        let b = || pr("breaking", into_dev::WORD);
+        assert!(matches!(prscore::auto_path(&b(), true), Path::Yours(_)));
+        assert!(matches!(prscore::auto_path(&report(b(), "breaks", "t9"), true), Path::Yours(w) if w.contains("npm test in shop-web")));
+        assert_eq!(prscore::auto_path(&report(b(), "clean", "t9"), true), Path::Ready);
+        assert!(matches!(prscore::auto_path(&report(b(), "clean", "t7"), true), Path::Yours(_)), "by its own session");
+        assert_eq!(prscore::auto_path(&report(report(b(), "breaks", "t9"), "clean", "t9"), true), Path::Ready, "found, fixed, and none left at its head");
+    }
+
+    #[test]
+    fn a_hold_the_user_set_stops_its_merge_until_they_say_go() {
+        let (_, prs, _) = unplanned("auto-held", 12, "dev", &["src/Cart.tsx"]);
+        let k = "o/app#12";
+        answered(&prs, k);
+        prs.set_held(k, Some(into_dev::Held { words: "not before the demo".into(), by: "mac".into(), at_ms: 1 }));
+        agreed(&prs, k, 0);
+        let m = AutoMerger::new(prs.clone(), || true);
+        assert!(m.tick().is_empty());
+        // Its poll keeps it, and a push past the agreement doesn't lose it.
+        prs.poll(k);
+        assert_eq!(prscore::auto_path(&prs.get(k).unwrap(), true), Path::Yours("you put it on hold: \u{201c}not before the demo\u{201d}".into()));
+        prs.set_held(k, None);
+        assert_eq!(m.tick(), [k]);
+
+        // Their word to wait with dev deploys holds the merges it covers, and lets them go with it.
+        let (_, prs, _) = unplanned("auto-held-deploys", 13, "dev", &["src/Cart.tsx"]);
+        let k = "o/app#13";
+        answered(&prs, k);
+        agreed(&prs, k, 0);
+        let wait = Arc::new(AtomicBool::new(true));
+        let w2 = wait.clone();
+        let m = AutoMerger::new(prs.clone(), || true).with_deploy_holds(move |_| w2.load(Ordering::SeqCst).then(|| "you said to wait with dev deploys (\"until Monday\")".to_string()));
+        assert!(m.tick().is_empty());
+        assert!(matches!(prscore::auto_path(&prs.get(k).unwrap(), true), Path::Yours(w) if w.contains("until Monday")));
+        wait.store(false, Ordering::SeqCst);
+        assert_eq!(m.tick(), [k]);
+    }
+
+    /// The daemon's way in: what a session and a space's tower were told, and whether dev has it.
+    fn aftercare(on: Arc<std::sync::Mutex<OnDev>>, said: Arc<std::sync::Mutex<Vec<String>>>, reachable: bool) -> Aftercare {
+        let (s1, s2) = (said.clone(), said);
+        Aftercare {
+            on_dev: Arc::new(move |_| *on.lock().unwrap()),
+            tell: Arc::new(move |pr, text| {
+                if reachable {
+                    s1.lock().unwrap().push(format!("{}: {text}", pr.session));
+                }
+                reachable
+            }),
+            hand: Arc::new(move |_, text| s2.lock().unwrap().push(format!("tower: {text}"))),
+        }
+    }
+
+    #[test]
+    fn a_check_only_dev_can_run_doesnt_hold_the_merge_and_is_run_there_after_it() {
+        const HOUR: u64 = 60 * 60_000;
+        let (_, prs, _) = unplanned("auto-dev-check", 12, "dev", &["src/Cart.tsx"]);
+        let k = "o/app#12";
+        answered(&prs, k);
+        agreed(&prs, k, 0);
+        // One that any checkout runs can't be put off; not run, it holds the merge, and its session is told how one for dev is said.
+        assert!(prs.report_check(k, "The cart's unit tests", "after-merge", "no time now", "t7").is_err());
+        let v = super::super::validate(&prs, k, "Totals on dev", "not-run", "waits for the deploy", Some("t7")).unwrap();
+        assert!(v["hint"].as_str().unwrap().contains("after-merge --evidence"), "{v}");
+        assert!(matches!(prscore::auto_path(&prs.get(k).unwrap(), true), Path::Yours(w) if w.contains("Totals on dev (not run)")));
+        prs.report_check(k, "Totals on dev", "after-merge", "it reads orders only the dev database has", "t7").unwrap();
+        prs.reported_ago(k, 60_000);
+        assert!(prs.get(k).unwrap().validation.unwrap().line().ends_with("1 check runs on dev after the merge"));
+        let (on, said) = (Arc::new(std::sync::Mutex::new(OnDev::NotYet)), Arc::new(std::sync::Mutex::new(vec![])));
+        let m = AutoMerger::new(prs.clone(), || true).with_aftercare(aftercare(on.clone(), said.clone(), true));
+        assert_eq!(m.tick(), [k]);
+        let state = || prs.get(k).unwrap().follow.unwrap();
+        assert_eq!((state().state.as_str(), state().open()), ("deploying", true));
+        // Not before dev has it; then once.
+        m.follow(state().since_ms + HOUR);
+        assert!(said.lock().unwrap().is_empty());
+        *on.lock().unwrap() = OnDev::Yes;
+        m.follow(crate::history::now_ms());
+        m.follow(crate::history::now_ms());
+        assert_eq!(said.lock().unwrap().len(), 1);
+        assert!(said.lock().unwrap()[0].starts_with("t7: [tower] PR #12 (o/app) is on dev now") && said.lock().unwrap()[0].contains("Totals on dev"), "{:?}", said.lock().unwrap());
+        // It fails there: its session fixes or reverts it.
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        prs.report_check(k, "Totals on dev", "failed", "off by the shipping cost", "t7").unwrap();
+        m.follow(crate::history::now_ms());
+        m.follow(crate::history::now_ms());
+        assert_eq!((said.lock().unwrap().len(), state().state.as_str()), (2, "fixing"));
+        assert!(said.lock().unwrap()[1].contains("off by the shipping cost") && said.lock().unwrap()[1].contains("gh pr revert 12"), "{:?}", said.lock().unwrap());
+        // Again: its space's tower has it, once.
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        prs.report_check(k, "Totals on dev", "failed", "still off", "t7").unwrap();
+        m.follow(crate::history::now_ms());
+        m.follow(crate::history::now_ms() + 9 * HOUR);
+        assert_eq!((said.lock().unwrap().len(), state().state.as_str()), (3, "handed"));
+        assert!(said.lock().unwrap()[2].starts_with("tower: PR #12 (o/app) is in dev and its check failed on dev again after a fix"));
+        // Passed there: over.
+        prs.report_check(k, "Totals on dev", "passed", "/tmp/totals-dev.png", "t7").unwrap();
+        m.follow(crate::history::now_ms());
+        assert_eq!((state().state.as_str(), state().open(), said.lock().unwrap().len()), ("done", false, 3));
+    }
+
+    #[test]
+    fn a_check_dev_cant_answer_goes_to_its_spaces_tower_once() {
+        let owing = |tag: &str, n: u64| {
+            let (_, prs, _) = unplanned(tag, n, "dev", &["src/Cart.tsx"]);
+            let k = format!("o/app#{n}");
+            prs.report_check(&k, "Totals on dev", "after-merge", "only dev has the orders", "t7").unwrap();
+            prs.reported_ago(&k, 60_000);
+            agreed(&prs, &k, 0);
+            (prs, k)
+        };
+        // Its deploys can't be seen: asked anyway after a while, and told to make sure. It can't run it: handed on, once.
+        let (prs, k) = owing("auto-dev-unseen", 12);
+        let (on, said) = (Arc::new(std::sync::Mutex::new(OnDev::Unknown)), Arc::new(std::sync::Mutex::new(vec![])));
+        let m = AutoMerger::new(prs.clone(), || true).with_aftercare(aftercare(on, said.clone(), true));
+        assert_eq!(m.tick(), [k.clone()]);
+        let t = crate::history::now_ms();
+        m.follow(t + into_dev::UNSEEN_MS - 60_000);
+        assert!(said.lock().unwrap().is_empty());
+        // (The clock goes on from here: a report is made now.)
+        let f = prs.get(&k).unwrap().follow.unwrap();
+        prs.set_follow(&k, into_dev::Follow { since_ms: f.since_ms - into_dev::UNSEEN_MS, ..f });
+        m.follow(t);
+        assert!(said.lock().unwrap()[0].contains("can't see this repo's deploys"), "{:?}", said.lock().unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        prs.report_check(&k, "Totals on dev", "not-run", "the test budget is spent", "t7").unwrap();
+        m.follow(crate::history::now_ms());
+        m.follow(crate::history::now_ms());
+        assert_eq!(said.lock().unwrap().len(), 2);
+        assert!(said.lock().unwrap()[1].starts_with("tower: PR #12") && said.lock().unwrap()[1].contains("the test budget is spent"));
+        // Its tower settles it without a run, with why: over.
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        prs.report_check(&k, "Totals on dev", "not-run", "the user said to leave it", "tower").unwrap();
+        m.follow(crate::history::now_ms());
+        assert_eq!(prs.get(&k).unwrap().follow.unwrap().state, "done");
+        assert_eq!(said.lock().unwrap().len(), 2);
+
+        // Its session is gone: its space's tower is asked to find another.
+        let (prs, k) = owing("auto-dev-gone", 13);
+        let (on, said) = (Arc::new(std::sync::Mutex::new(OnDev::Yes)), Arc::new(std::sync::Mutex::new(vec![])));
+        let m = AutoMerger::new(prs.clone(), || true).with_aftercare(aftercare(on, said.clone(), false));
+        m.tick();
+        m.follow(crate::history::now_ms());
+        assert!(said.lock().unwrap()[0].contains("session has ended") && said.lock().unwrap().len() == 1, "{:?}", said.lock().unwrap());
+        assert_eq!(prs.get(&k).unwrap().follow.unwrap().state, "handed");
+    }
+
+    #[test]
+    fn its_reviewer_takes_back_a_check_that_could_run_before_the_merge() {
+        let (_, prs, _) = unplanned("auto-dev-back", 12, "dev", &["src/Cart.tsx"]);
+        let k = "o/app#12";
+        prs.report_check(k, "Totals on dev", "after-merge", "only dev has the orders", "t7").unwrap();
+        assert!(prs.holds_after_all(k, "c7", "x", "t9").is_err());
+        prs.holds_after_all(k, "Totals on dev", "the seed script makes the same orders locally", "t9").unwrap();
+        agreed(&prs, k, 0);
+        assert!(matches!(prscore::auto_path(&prs.get(k).unwrap(), true), Path::Yours(w) if w.contains("Totals on dev (not run)")));
+        let e = prs.report_check(k, "Totals on dev", "after-merge", "only dev has the orders", "t7").unwrap_err().to_string();
+        assert!(e.contains("the seed script makes the same orders locally"), "{e}");
+        prs.report_check(k, "Totals on dev", "passed", "ran it on the seed", "t7").unwrap();
+        prs.reported_ago(k, 60_000);
+        assert_eq!(AutoMerger::new(prs.clone(), || true).tick(), [k]);
+    }
+
+    /// Whether dev has it, as the state's release tracks say.
+    #[test]
+    fn dev_has_a_pr_once_its_release_track_says_deployed() {
+        let track = |stage: &str, deployed: serde_json::Value| json!({ "shop": { "repos": [{ "repo": "o/app", "deployed": deployed, "changes": [{ "number": 12, "stage": stage }] }] } });
+        let pr = Pr { repo: "O/app".into(), number: 12, ..Default::default() };
+        let at = |v| super::super::on_dev(&v, &pr);
+        assert_eq!(at(track("deployed", json!({ "sha": "a" }))), OnDev::Yes);
+        assert_eq!(at(track("released", json!({ "sha": "a" }))), OnDev::Yes);
+        assert_eq!(at(track("merged", json!({ "sha": "a" }))), OnDev::NotYet);
+        assert_eq!(at(track("merged", json!(null))), OnDev::Unknown);
+        assert_eq!(at(json!({})), OnDev::Unknown);
+    }
+
+    /// `tower pr hold` and `go`: a session can hold a PR, but never lets go what the user held.
+    #[test]
+    fn only_the_user_lets_a_held_pr_go() {
+        let (_, prs, _) = unplanned("auto-pr-hold", 12, "dev", &["src/Cart.tsx"]);
+        let k = "o/app#12";
+        let v = super::super::hold_pr(&prs, k, "not before the demo", false, None).unwrap();
+        assert!(v["line"].as_str().unwrap().starts_with("on hold"), "{v}");
+        assert_eq!(prs.get(k).unwrap().held.unwrap().words, "not before the demo");
+        assert!(super::super::hold_pr(&prs, k, "", true, Some("t7")).is_err(), "a session");
+        assert!(prs.get(k).unwrap().held.is_some());
+        super::super::hold_pr(&prs, k, "", true, None).unwrap();
+        assert!(prs.get(k).unwrap().held.is_none());
+        // Held on its merge card, from the Mac or a phone: the PR is, until the card is let go. Another card's hold isn't its.
+        let card = |kind: &str| json!({ "kind": kind, "prs": [{ "key": k }] });
+        super::super::hold_its_prs(&prs, &card("question"), "later", false, "mac");
+        assert!(prs.get(k).unwrap().held.is_none());
+        super::super::hold_its_prs(&prs, &card("merge"), "after lunch", false, "phone:p1");
+        assert_eq!(prs.get(k).unwrap().held.map(|h| (h.words, h.by)), Some(("after lunch".into(), "phone:p1".into())));
+        super::super::hold_its_prs(&prs, &card("merge"), "", true, "phone:p1");
+        assert!(prs.get(k).unwrap().held.is_none());
     }
 }

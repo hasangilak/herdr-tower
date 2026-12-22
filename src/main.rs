@@ -46,6 +46,7 @@ mod history;
 mod home;
 mod hooks;
 mod impact;
+mod into_dev;
 mod install;
 mod introduce;
 mod launch;
@@ -301,10 +302,11 @@ enum Cmd {
         #[arg(default_value = "status")]
         action: String,
     },
-    /// Whether the tower merges low-risk PRs into dev itself (`[prs] auto_merge_low_risk`, off
-    /// unless you turn it on): a PR a plan predicted, scored low risk on its own files too, its
-    /// checks passing and its reviewer agreeing without finding anything. Anything that needs
-    /// review, and every merge into main or prod, stays yours.
+    /// Whether the tower merges PRs into dev itself (`[prs] auto_merge`, on unless you turn it
+    /// off): each whose reviewer agrees and whose CI passes. Yours stay a database migration,
+    /// secrets, money, deleting data, a real infrastructure or deploy change, a real auth or
+    /// security change, a confirmed break for someone else's code, one you hold (`tower pr hold`),
+    /// one with a check that failed or could have run and didn't, and every merge into main or prod.
     Automerge {
         /// on, off or status (default).
         #[arg(default_value = "status")]
@@ -504,8 +506,9 @@ enum Cmd {
     /// none is given), in its space: its chip, its review, its release line, and once reviewed
     /// its merge card (one merged already: its release line only). A PR is its key
     /// (owner/repo#12), its link, or #12 (in the session's repo).
+    /// `tower pr hold <pr> ["<your words>"]`: its merge waits for you until `tower pr go <pr>`.
     Pr {
-        /// cant-fix, resolve or track.
+        /// cant-fix, resolve, track, hold or go.
         action: String,
         /// The PR: owner/repo#12, its link, or #12.
         pr: String,
@@ -523,15 +526,17 @@ enum Cmd {
     /// Report one of the planned checks of your PR (its plan lists them: what it shows, how, the
     /// evidence): `tower validate <pr> <check> passed|failed|not-run --evidence "<test output, a
     /// screenshot's path, a log, or why it wasn't run>"`. `tower validate <pr>` shows its checks.
-    /// A PR is its key (owner/repo#12), its link, or #12 (yours). Until every planned check
-    /// passed, the PR is never merged without the user. A PR that took the wrong one of its plan's
+    /// A check only dev can show, once the PR is merged and deployed there: `after-merge`, with why;
+    /// it doesn't hold the merge, and the tower asks for it once dev has the PR. Any other that
+    /// didn't pass leaves the merge to the user.
+    /// A PR is its key (owner/repo#12), its link, or #12 (yours). A PR that took the wrong one of its plan's
     /// predicted PRs says which it is: `tower validate <pr> --predicted p3:2`.
     Validate {
         /// The PR: owner/repo#12, its link, or #12.
         pr: String,
         /// The check's id (c1, c2, …).
         check: Option<String>,
-        /// passed, failed or not-run.
+        /// passed, failed, not-run or after-merge.
         status: Option<String>,
         /// What shows it: the test output, a screenshot's path, a log, or why it wasn't run.
         #[arg(long)]
@@ -1114,9 +1119,12 @@ enum Cmd {
     /// which looks for critical issues only and agrees with the PR's session before you merge.
     /// `tower review [list]`, `show <pr>` (JSON when piped, or `--json`). The reviewer's `report
     /// <pr> --critical <n> "<one line>"` and `agree <pr> ["<one line>"]`; the owner's `fixed <pr>
-    /// "<one line>"`. A PR is its key (owner/repo#12), its link, or #12.
+    /// "<one line>"`. The reviewer of a PR into dev also rules on what only a word or a file's name
+    /// flagged (`flag <pr> <kind> real|clear "<why>"`: a cleared one doesn't hold the merge), and on
+    /// a check left for dev that can run before the merge (`holds <pr> <check> "<how>"`). A PR is its
+    /// key (owner/repo#12), its link, or #12.
     Review {
-        /// list | show | report | agree | fixed
+        /// list | show | report | agree | flag | holds | fixed
         action: Option<String>,
         /// The PR: owner/repo#12, its link, or #12.
         pr: Option<String>,
@@ -1707,8 +1715,8 @@ fn run(cli: Cli) -> Result<()> {
 /// and the owner's word on one.
 fn review_cmd(action: &str, pr: &str, critical: Option<u32>, text: &str, as_json: bool) -> Result<()> {
     let action = action.trim().to_lowercase();
-    if !["list", "show", "report", "agree", "fixed"].contains(&action.as_str()) {
-        bail!("tower review {action}: use list, show <pr>, report <pr> --critical <n> \"<one line>\", agree <pr> [\"<one line>\"] or fixed <pr> \"<one line>\"");
+    if !["list", "show", "report", "agree", "fixed", "flag", "holds"].contains(&action.as_str()) {
+        bail!("tower review {action}: use list, show <pr>, report <pr> --critical <n> \"<one line>\", agree <pr> [\"<one line>\"], flag <pr> <kind> real|clear \"<why>\", holds <pr> <check> \"<how it can run now>\" or fixed <pr> \"<one line>\"");
     }
     if action != "list" && pr.trim().is_empty() {
         bail!("tower review {action} <pr>: the PR's key (owner/repo#12), its link, or #12");
@@ -1739,6 +1747,10 @@ fn review_cmd(action: &str, pr: &str, critical: Option<u32>, text: &str, as_json
     }
     let read = |r: &Value| serde_json::from_value::<reviews::Review>(r.clone()).unwrap_or_default();
     match action.as_str() {
+        "flag" | "holds" => {
+            let left: Vec<&str> = v["to_rule"].as_array().into_iter().flatten().filter_map(|k| k.as_str()).collect();
+            println!("{}: noted.{}", v["pr"].as_str().unwrap_or(pr), if left.is_empty() { String::new() } else { format!(" Still to rule on: {}", left.join(", ")) });
+        }
         "list" => {
             let list = v["reviews"].as_array().cloned().unwrap_or_default();
             if list.is_empty() {
@@ -1756,6 +1768,12 @@ fn review_cmd(action: &str, pr: &str, critical: Option<u32>, text: &str, as_json
                 let n = s.critical.map(|n| format!(" {n} critical")).unwrap_or_default();
                 let by = if s.by.is_empty() { String::new() } else { format!(" by {}", s.by) };
                 println!("  {} {}{n}{by}{}", phone::ago(s.at_ms), s.what, if s.text.is_empty() { String::new() } else { format!(": {}", s.text) });
+            }
+            for f in v["to_rule"].as_array().into_iter().flatten() {
+                println!("  to rule on: {}: {}", f["what"].as_str().unwrap_or(""), f["how"].as_str().unwrap_or(""));
+            }
+            for c in v["on_dev"].as_array().into_iter().flatten() {
+                println!("  on dev after the merge: {} {}", c["check"].as_str().unwrap_or(""), c["what"].as_str().unwrap_or(""));
             }
         }
         "report" => {
@@ -1878,6 +1896,15 @@ fn pr_cmd(action: &str, pr: &str, why: &str) -> Result<()> {
         );
         return Ok(());
     }
+    if matches!(action, "hold" | "go") {
+        let r = protocol::send(&Request::HoldPr { pr: pr.trim().to_string(), words: why.trim().to_string(), go: action == "go", from: peers::caller() })?;
+        if !r.ok {
+            bail!("{}", r.error.unwrap_or_default());
+        }
+        let v = r.state.unwrap_or_default();
+        println!("{}: {}", v["pr"].as_str().unwrap_or(pr), v["line"].as_str().unwrap_or(""));
+        return Ok(());
+    }
     if action != "cant-fix" {
         bail!("tower pr cant-fix <pr> \"<why you can't resolve its conflicts>\", tower pr resolve <pr>, or tower pr track <pr> --session <address>");
     }
@@ -1956,10 +1983,10 @@ fn predicted_cmd(pr: &str, predicted: &str, as_json: bool) -> Result<()> {
 fn validate_cmd(pr: &str, check: Option<&str>, status: Option<&str>, evidence: Option<&str>, as_json: bool) -> Result<()> {
     let (check, status) = (check.unwrap_or("").trim(), status.unwrap_or("").trim());
     if !check.is_empty() && status.is_empty() {
-        bail!("tower validate <pr> {check} passed|failed|not-run --evidence \"<what shows it>\"");
+        bail!("tower validate <pr> {check} passed|failed|not-run|after-merge --evidence \"<what shows it>\"");
     }
     if !check.is_empty() && evidence.is_none_or(|e| e.trim().is_empty()) {
-        bail!("give its evidence: --evidence \"<the test output, a screenshot's path, a log, or why it wasn't run>\"");
+        bail!("give its evidence: --evidence \"<the test output, a screenshot's path, a log, why it wasn't run, or why only dev can show it>\"");
     }
     let r = protocol::send(&Request::Validate {
         pr: pr.trim().to_string(),
@@ -1980,6 +2007,9 @@ fn validate_cmd(pr: &str, check: Option<&str>, status: Option<&str>, evidence: O
     println!("{}{of}: {}", v["pr"].as_str().unwrap_or(""), v["line"].as_str().unwrap_or("no planned checks"));
     for c in v["validation"]["checks"].as_array().into_iter().flatten() {
         println!("  {} {}: {}", c["id"].as_str().unwrap_or(""), c["status"].as_str().unwrap_or(""), c["what"].as_str().unwrap_or(""));
+    }
+    if let Some(h) = v["hint"].as_str() {
+        println!("{h}");
     }
     Ok(())
 }
@@ -2024,12 +2054,12 @@ fn deploys_cmd(action: &str, words: &str, space: Option<&str>, path: &std::path:
     }
 }
 
-/// `tower automerge on|off|status`: `[prs] auto_merge_low_risk` in config.toml,
+/// `tower automerge on|off|status`: `[prs] auto_merge` in config.toml,
 /// which the daemon reads as it goes (no restart).
 fn automerge_cmd(action: &str) -> Result<()> {
     let path = config::config_file();
     let text = std::fs::read_to_string(&path).unwrap_or_default();
-    let now = config::Config::from_text(&text)?.prs.auto_merge_low_risk;
+    let now = config::Config::from_text(&text)?.prs.auto_merge;
     let on = match action.trim() {
         "on" => true,
         "off" => false,
@@ -2037,18 +2067,18 @@ fn automerge_cmd(action: &str) -> Result<()> {
         _ => bail!("tower automerge on|off|status"),
     };
     if on != now {
-        let new = config::with_table_key(&text, "prs", "auto_merge_low_risk", if on { "true" } else { "false" });
+        let new = config::with_table_key(&text, "prs", "auto_merge", if on { "true" } else { "false" });
         // Kept only once it reads back as asked.
-        if config::Config::from_text(&new)?.prs.auto_merge_low_risk != on {
-            bail!("couldn't set [prs] auto_merge_low_risk in {}", path.display());
+        if config::Config::from_text(&new)?.prs.auto_merge != on {
+            bail!("couldn't set [prs] auto_merge in {}", path.display());
         }
         std::fs::create_dir_all(config::config_dir())?;
         std::fs::write(&path, new)?;
     }
     if !std::io::stdout().is_terminal() {
-        println!("{}", serde_json::json!({ "auto_merge_low_risk": on, "changed": on != now }));
+        println!("{}", serde_json::json!({ "auto_merge": on, "changed": on != now }));
     } else if on {
-        println!("Auto-merge is on: the tower merges a low-risk PR into dev itself once its validation passed (its plan's checks, or those its session reported), its CI checks pass, its reviewer found nothing and nothing outside breaks. Anything that needs review, failing or missing checks, and every merge into main or prod, is still yours.");
+        println!("Auto-merge is on: the tower merges a PR into dev itself once its reviewer agrees and its CI passes. Yours: a database migration, secrets, money, deleting data, a real infrastructure or deploy change, a real auth or security change, a confirmed break for someone else's code, a PR you hold, one with a check that failed or could have run and didn't, and every merge into main or prod.");
     } else {
         println!("Auto-merge is off: every PR is yours to merge.");
     }

@@ -195,15 +195,19 @@ pub struct Config {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PrsCfg {
-    /// The tower merges a PR into dev itself when it is scored low risk (no
-    /// migration, no breaking change, nothing on the escalate list, read
-    /// again on its own files), its validation passed (its plan's checks, or
-    /// for a PR no plan predicted the checks its session reported), its CI
-    /// checks pass and its reviewer agreed without finding anything (`crate::prscore::auto_path`,
-    /// `tower automerge`). Off (the default): every PR is the user's to
-    /// merge. Anything that needs review, and every merge into main or
-    /// prod, is the user's either way.
-    pub auto_merge_low_risk: bool,
+    /// The tower merges a PR into dev itself once its reviewer agreed and
+    /// its CI checks pass (`crate::prscore::auto_path`, `tower automerge`),
+    /// but what stays the user's (`crate::into_dev`): a database migration,
+    /// secrets, money, deleting data, a real infrastructure or deploy
+    /// change, a real auth or security change, a confirmed break, a hold
+    /// they set, and a check that failed or could have run and didn't. On
+    /// by default; off: every PR is the user's to merge. Every merge into
+    /// main or prod is the user's either way.
+    pub auto_merge: bool,
+    /// Its name until December 2026: what it says counts while the new one
+    /// isn't set, so an off set then stays off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_merge_low_risk: Option<bool>,
     /// Where a PR's dependents are looked for (`crate::impact`): every git
     /// checkout under these folders (`~` allowed).
     pub impact_roots: Vec<String>,
@@ -211,7 +215,7 @@ pub struct PrsCfg {
 
 impl Default for PrsCfg {
     fn default() -> Self {
-        Self { auto_merge_low_risk: false, impact_roots: vec!["~/Work".into()] }
+        Self { auto_merge: true, auto_merge_low_risk: None, impact_roots: vec!["~/Work".into()] }
     }
 }
 
@@ -704,7 +708,8 @@ impl Config {
             }
             Err(e) => {
                 eprintln!("[config] {e:#}; keeping the settings as they last read");
-                last.clone().unwrap_or_default()
+                // Never read yet: the defaults, but nothing is merged on a setting that couldn't be read.
+                last.clone().unwrap_or_else(|| Config { prs: PrsCfg { auto_merge: false, ..Default::default() }, ..Default::default() })
             }
         }
     }
@@ -728,6 +733,11 @@ impl Config {
             (true, _) => cfg.brains.effort = cfg.brains.effort.trim().to_string(),
             (false, Some(e)) => (cfg.brains.effort, cfg.brains.effort_from_old_key) = (e, true),
             (false, None) => cfg.brains.effort = defaults.effort,
+        }
+        if let Some(old) = cfg.prs.auto_merge_low_risk
+            && raw.get("prs").and_then(|p| p.get("auto_merge")).is_none()
+        {
+            cfg.prs.auto_merge = old;
         }
         Ok(cfg)
     }
@@ -880,5 +890,16 @@ mod tests {
         let f = with_table_key(other, "brains", "model", "\"y\"");
         assert_eq!(f, "[tell]\nlevel = \"results\"\n\n[brains] # the towers\n# model = \"old\"\neffort = \"low\"\nmodel = \"y\"\n");
         assert_eq!(with_table_key("", "brains", "per_space", "true"), "[brains]\nper_space = true\n");
+    }
+
+    /// On unless turned off, under the name it had before too; the new name wins.
+    #[test]
+    fn auto_merge_is_on_by_default_and_an_old_off_stays_off() {
+        let on = |t: &str| Config::from_text(t).unwrap().prs.auto_merge;
+        assert!(on("") && on("[prs]\nimpact_roots = []\n"));
+        assert!(!on("[prs]\nauto_merge_low_risk = false\n") && !on("[prs]\nauto_merge = false\n"));
+        // `tower automerge on` writes the new name beside an old off.
+        let new = with_table_key("[prs]\nauto_merge_low_risk = false\n", "prs", "auto_merge", "true");
+        assert!(on(&new) && new.contains("auto_merge_low_risk = false"), "{new}");
     }
 }

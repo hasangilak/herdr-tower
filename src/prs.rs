@@ -115,13 +115,15 @@ pub fn set_disabled_workflows(repo: &str, names: &[&str]) {
     DISABLED.lock().unwrap_or_else(|e| e.into_inner()).insert(repo.to_string(), (0, names.iter().map(|n| n.to_string()).collect()));
 }
 
-/// A low-risk PR into dev that no plan predicted, its session asked nothing
-/// yet, with none of its own checks reported: what auto-merge waits for.
+/// A PR into dev that no plan predicted and nothing makes the user's, its
+/// session asked nothing yet, with none of its own checks reported: what
+/// auto-merge waits for. (One that is theirs anyway isn't asked about.)
 fn unvalidated(pr: &Pr) -> bool {
     pr.open()
         && !pr.asked_validation
         && crate::prscore::is_dev(&pr.base)
-        && pr.score.as_ref().is_some_and(|s| !s.needs_review && s.planned.is_none())
+        && pr.score.as_ref().is_some_and(|s| s.planned.is_none())
+        && !crate::into_dev::stands(pr).iter().any(|(_, s)| matches!(s, crate::into_dev::Stand::Users(_)))
         && no_checks(pr)
 }
 
@@ -134,6 +136,15 @@ fn no_checks(pr: &Pr) -> bool {
 /// how it validated it. Of the 58 answers from 25 Nov to 21 Dec, half came
 /// within 46 seconds and 51 within this.
 pub const VALIDATION_WAIT_MS: u64 = 10 * 60_000;
+
+/// The same, from when it was asked, while the question still waits for its
+/// session to be free: 19 Dec, one asked at 19:16 was at work until 19:32,
+/// so ten minutes from the asking were over before it read a word.
+pub const VALIDATION_QUEUED_MS: u64 = 30 * 60_000;
+
+/// What the question to a PR's session stands for in the send queue, so it
+/// is dropped when it is no longer one as it goes in (`Prs::fresh_ask`).
+pub const ASK_KEY: &str = "validate-ask:";
 
 fn is_zero(n: &u64) -> bool {
     *n == 0
@@ -200,7 +211,7 @@ pub struct Pr {
     /// its plan's prediction, read again on its own files at its head.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub score: Option<crate::prscore::Score>,
-    /// The tower's own merge of it (`[prs] auto_merge_low_risk`): merged, or why it couldn't.
+    /// The tower's own merge of it (`[prs] auto_merge`): merged, or why it couldn't.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto: Option<crate::prscore::Auto>,
     /// Its session was told once to report how it validated it (a low-risk PR
@@ -213,6 +224,19 @@ pub struct Pr {
     /// 0: nothing is waited for.
     #[serde(skip_serializing_if = "is_zero")]
     pub validation_wait_ms: u64,
+    /// When the question reached it (unix ms): it waits in the queue while
+    /// the session works. 0: not yet.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub validation_told_ms: u64,
+    /// Its reviewer's rulings on what a word or a path flagged (`crate::into_dev`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub rulings: Vec<crate::into_dev::Ruling>,
+    /// The user said to wait with its merge (`tower hold`, `tower pr hold`): theirs until they say go.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub held: Option<crate::into_dev::Held>,
+    /// Merged into dev: the checks it still owes there, as they go (`crate::into_dev::step`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub follow: Option<crate::into_dev::Follow>,
     /// How its plan said it is validated (its checks and edge cases), and
     /// where each check stands (`tower validate`); none when no plan predicted it.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1119,13 +1143,17 @@ pub fn gate(pr: &Pr) -> Gate {
     // Its score says a person must read it: said before the merge too.
     if let Some(s) = pr.score.as_ref().filter(|s| s.needs_review) {
         g.warnings.push(format!("{}.", s.line.trim_end_matches('.')));
+        // What its reviewer cleared of that, and why.
+        for (kind, why) in crate::into_dev::cleared(pr) {
+            g.warnings.push(format!("Its reviewer cleared {kind}: {}.", why.trim_end_matches('.')));
+        }
     }
     // What it breaks for others, and who uses it.
     if let Some(i) = pr.impact.as_ref().filter(|i| i.breaks()) {
         g.warnings.push(format!("{}.", i.line().trim_end_matches('.')));
     }
     // Its plan's checks that haven't passed: which, and how they stand.
-    if let Some(v) = pr.validation.as_ref().filter(|v| !v.checks.is_empty() && !v.all_passed()) {
+    if let Some(v) = pr.validation.as_ref().filter(|v| !v.missing().is_empty()) {
         g.warnings.push(format!("Planned checks not all passed: {}.", v.missing_line()));
     }
     g
@@ -1454,6 +1482,9 @@ impl Prs {
     /// passed, failed or not run, with its evidence. The PR as it is now.
     pub fn report_check(&self, k: &str, check: &str, status: &str, proof: &str, by: &str) -> Result<Pr> {
         let mut pr = self.get(k).with_context(|| format!("the tower doesn't know {k}"))?;
+        if !pr.open() && status.to_lowercase().replace('-', "_").starts_with("after") {
+            bail!("{k} is {}: run it on dev now, and report it passed, failed or not-run", pr.state);
+        }
         // No plan predicted it: the session's own checks (what it ran, with its evidence).
         if pr.score.as_ref().is_none_or(|s| s.planned.is_none()) {
             pr.validation.get_or_insert_with(Default::default).report_own(check, status, proof, by, crate::history::now_ms())?;
@@ -1894,6 +1925,7 @@ impl Prs {
         let told = self.on_unreported.get().is_some_and(|f| f(&pr, &[]));
         // (Its session may have reported meanwhile.)
         let Some(mut pr) = self.get(k) else { return told };
+        pr.validation_told_ms = 0;
         pr.asked_validation = true;
         // Nobody to answer (its session is gone): nothing to wait for, the user's at once.
         pr.validation_wait_ms = if told && no_checks(&pr) { crate::history::now_ms() } else { 0 };
@@ -1905,14 +1937,81 @@ impl Prs {
     /// any more, and what is the user's by now gets its merge card.
     pub fn validation_waited(&self, k: &str, now: u64) {
         let Some(mut pr) = self.get(k).filter(|p| p.validation_wait_ms > 0) else { return };
-        let late = now.saturating_sub(pr.validation_wait_ms) >= VALIDATION_WAIT_MS;
+        let late = match pr.validation_told_ms {
+            0 => now.saturating_sub(pr.validation_wait_ms) >= VALIDATION_QUEUED_MS,
+            told => now.saturating_sub(told) >= VALIDATION_WAIT_MS,
+        };
         if !late && no_checks(&pr) {
             return;
         }
         if no_checks(&pr) {
-            eprintln!("[prs] {k}: its session didn't say how it validated it in {} minutes: the user's", VALIDATION_WAIT_MS / 60_000);
+            eprintln!("[prs] {k}: its session didn't say how it validated it in time: its review and its CI decide");
         }
         pr.validation_wait_ms = 0;
+        self.store(pr, "update", true);
+    }
+
+    /// The question how `key`'s PR was validated (`ASK_KEY`) as it goes in to
+    /// its session: its answer is waited for from now, or nothing is asked,
+    /// when the PR closed or was reported on while it waited in the queue
+    /// (19 Dec: two sessions were asked 9 and 16 minutes after the user had merged).
+    pub fn fresh_ask(&self, key: &str) -> Result<(), String> {
+        let k = key.strip_prefix(ASK_KEY).unwrap_or(key);
+        let Some(mut pr) = self.get(k) else { return Err(format!("the tower doesn't know {k} any more")) };
+        if !pr.open() {
+            return Err(format!("{k} is {} already", pr.state));
+        }
+        if !no_checks(&pr) {
+            return Err(format!("its session reported on {k} meanwhile"));
+        }
+        pr.validation_told_ms = crate::history::now_ms();
+        self.store(pr, "update", true);
+        Ok(())
+    }
+
+    /// Its reviewer ruled on one of its flags (`tower review flag`): kept
+    /// beside its score, which is read again at every look. The PR as it is now.
+    pub fn rule(&self, k: &str, text: &str, by: &str) -> Result<Pr> {
+        let mut pr = self.get(k).with_context(|| format!("the tower doesn't know {k}"))?;
+        let r = crate::into_dev::read_ruling(&pr, text, by, crate::history::now_ms())?;
+        eprintln!("[prs] {k}: {} is {} ({by}): {}", r.kind, if r.real { "real" } else { "cleared" }, r.reason);
+        // The latest one of a kind at a commit; those of earlier commits stay, as the record.
+        pr.rulings.retain(|x| !(x.kind == r.kind && x.sha == r.sha));
+        pr.rulings.push(r);
+        self.store(pr.clone(), "update", true);
+        Ok(pr)
+    }
+
+    /// Its reviewer says a check put off until dev could have run before the
+    /// merge (`tower review holds`): not run, and holding the merge again.
+    pub fn holds_after_all(&self, k: &str, check: &str, why: &str, by: &str) -> Result<Pr> {
+        let mut pr = self.get(k).with_context(|| format!("the tower doesn't know {k}"))?;
+        let Some(c) = pr.validation.iter_mut().flat_map(|v| v.checks.iter_mut()).find(|c| c.on_dev() && c.id.eq_ignore_ascii_case(check.trim())) else {
+            bail!("{k} has no check {check:?} left for dev (tower validate {k} shows its checks)");
+        };
+        (c.status, c.when) = (crate::prscore::NOT_RUN.into(), String::new());
+        (c.proof, c.by, c.at_ms) = (format!("{} ({})", crate::prscore::OVERRULED, why.trim()), by.into(), Some(crate::history::now_ms()));
+        self.store(pr.clone(), "update", true);
+        Ok(pr)
+    }
+
+    /// The user's hold on its merge, or that it is over (None).
+    pub fn set_held(&self, k: &str, held: Option<crate::into_dev::Held>) -> Option<Pr> {
+        let mut pr = self.get(k)?;
+        if pr.held != held {
+            pr.held = held;
+            self.store(pr.clone(), "update", true);
+        }
+        Some(pr)
+    }
+
+    /// Where its checks on dev stand after its merge.
+    pub fn set_follow(&self, k: &str, follow: crate::into_dev::Follow) {
+        let Some(mut pr) = self.get(k) else { return };
+        if pr.follow.as_ref() == Some(&follow) {
+            return;
+        }
+        pr.follow = Some(follow);
         self.store(pr, "update", true);
     }
 
@@ -2074,6 +2173,9 @@ fn planned_onto(pr: &mut Pr, planned: Option<String>, validation: Option<crate::
             let found = reported.clone().find(|o| o.id == c.id && same(o, c)).or_else(|| reported.clone().find(|o| same(o, c)));
             if let Some(o) = found {
                 (c.status, c.proof, c.by, c.at_ms) = (o.status.clone(), o.proof.clone(), o.by.clone(), o.at_ms);
+                if o.on_dev() || o.overruled() {
+                    c.when = o.when.clone();
+                }
             }
         }
         v
@@ -2100,7 +2202,10 @@ fn keep_own(pr: &mut Pr, old: &Pr) {
     pr.impact = old.impact.clone();
     pr.described = old.described.clone();
     pr.asked_body = old.asked_body;
-    (pr.asked_validation, pr.validation_wait_ms) = (old.asked_validation, old.validation_wait_ms);
+    (pr.asked_validation, pr.validation_wait_ms, pr.validation_told_ms) = (old.asked_validation, old.validation_wait_ms, old.validation_told_ms);
+    pr.rulings = old.rulings.clone();
+    pr.held = old.held.clone();
+    pr.follow = old.follow.clone();
     pr.fix = old.fix.clone();
     pr.ticket = old.ticket.clone();
 }

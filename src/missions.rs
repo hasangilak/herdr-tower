@@ -768,7 +768,8 @@ impl Sources<'_> {
     /// space isn't finished while one is open (#158, 25 Nov: ready while
     /// its reviewer reviewed it and its merge raise waited for the card).
     fn open_prs(&self, space: &str, here: &[&str]) -> usize {
-        self.prs.iter().filter(|p| p.open() && (p.space.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(space)) || here.contains(&p.session.as_str()))).count()
+        // (Or merged, with checks still to run on dev.)
+        self.prs.iter().filter(|p| (p.open() || crate::into_dev::owing(p)) && (p.space.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(space)) || here.contains(&p.session.as_str()))).count()
     }
 
     /// What `step` needs: a line for every space with live sessions.
@@ -2479,6 +2480,10 @@ mod tests {
         // Made by its session, carrying no space (or another's): the same.
         let (f, ..) = look(&[pr(158, "open", "t22g", None)]);
         assert_eq!(f.prs, 1);
+        // Merged into dev with a check left to run there: not ready either.
+        let left = crate::prscore::Check { id: "c1".into(), status: crate::prscore::AFTER.into(), when: crate::prscore::AFTER.into(), ..Default::default() };
+        let owing = crate::prs::Pr { base: "dev".into(), validation: Some(crate::prscore::Validation { checks: vec![left], ..Default::default() }), ..pr(158, "merged", "t22g", Some(space)) };
+        assert_eq!(look(&[owing]).0.prs, 1);
         // Merged or closed, another space's, another session's: ready.
         let (f, open, _) = look(&[pr(158, "merged", "t22g", Some(space)), pr(157, "closed", "t22g", Some(space)), pr(160, "open", "t221", Some("sooner-support-deploy"))]);
         assert!(f.settled(), "{f:?}");

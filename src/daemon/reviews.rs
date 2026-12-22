@@ -58,6 +58,10 @@ pub trait Hands: Send + Sync {
     fn room(&self, _space: &str) -> Option<String> {
         None
     }
+    /// The tower merges PRs into dev itself (`[prs] auto_merge`): their reviewer rules on what would hold one.
+    fn auto_merge(&self) -> bool {
+        false
+    }
     fn label(&self, address: &str, labels: &[String]);
     /// Ends a terminal (`hc kill`, then `hc rm`).
     fn end(&self, address: &str);
@@ -485,7 +489,12 @@ impl Reviews {
             return Ok(());
         }
         let sp = self.hands.space(&r.space);
-        let task = reviews::instructions(&r, &sp.goal, &sp.done_when, deps.as_ref());
+        let mut task = reviews::instructions(&r, &sp.goal, &sp.done_when, deps.as_ref());
+        if self.hands.auto_merge()
+            && let Some(pr) = self.prs.get(key).filter(|p| crate::prscore::is_dev(&p.base))
+        {
+            task += &reviews::into_dev_lines(&pr);
+        }
         let mut args: Vec<String> = ["start", "--no-act", "--no-watch", "--no-track", "--no-worktree", "--name", &name, "--cwd", &folder_s, "--space", &r.space].map(String::from).to_vec();
         // Its room was asked before its checkout was made (`open_reviewer`): `tower start`
         // doesn't ask again, so a change in those seconds never ends the review.
@@ -719,7 +728,49 @@ impl Reviews {
             "show" => {
                 let b = lock(&self.book);
                 let key = find(&b)?;
-                Ok(json!({ "review": b.get(&key).map(Review::view) }))
+                let view = b.get(&key).map(Review::view);
+                drop(b);
+                // What it still has to rule on, and what was left for dev.
+                let pr = self.prs.get(&key);
+                let to_rule: Vec<Value> = pr
+                    .iter()
+                    .flat_map(crate::into_dev::to_rule)
+                    .map(|(kind, what)| json!({ "how": crate::into_dev::rule_how(&key, &kind, "tower"), "kind": kind, "what": what }))
+                    .collect();
+                let on_dev: Vec<Value> = pr.iter().flat_map(crate::into_dev::owed).map(|c| json!({ "check": c.id, "what": c.what, "how": c.how, "why": c.proof })).collect();
+                Ok(json!({ "review": view, "to_rule": to_rule, "on_dev": on_dev }))
+            }
+            // Its reviewer's ruling on what a word or a path flagged, or on a check left for dev (`crate::into_dev`).
+            "flag" | "holds" => {
+                let (key, reviewer) = {
+                    let b = lock(&self.book);
+                    let key = find(&b)?;
+                    let reviewer = b.get(&key).map(|r| r.reviewer.clone()).unwrap_or_default();
+                    (key, reviewer)
+                };
+                // The user's own word (a shell: no session) counts as well.
+                if !by.is_empty() && by != reviewer {
+                    bail!("only the reviewer of {key} rules on it{}", if reviewer.is_empty() { String::new() } else { format!(" ({reviewer})") });
+                }
+                let who = if by.is_empty() { "user" } else { by };
+                let pr = if action == "flag" {
+                    self.prs.rule(&key, text, who)?
+                } else {
+                    let (check, why) = text.trim().split_once(char::is_whitespace).unwrap_or((text.trim(), ""));
+                    if check.is_empty() || why.trim().is_empty() {
+                        bail!("tower review holds {key} <check> \"<how it can run before the merge>\"");
+                    }
+                    let pr = self.prs.holds_after_all(&key, check, why, who)?;
+                    let note = format!("[tower] Your PR's reviewer says {check} of {key} can run before the merge, so it holds it: {}. Run it now and report it: tower validate {key} {check} passed|failed --evidence \"<what shows it>\"", why.trim());
+                    if let Err(e) = self.hands.note(&pr.session, &note) {
+                        eprintln!("[reviews] {key}: couldn't tell its session {} about {check}: {e:#}", pr.session);
+                    }
+                    pr
+                };
+                if let Some(r) = self.get(&key) {
+                    self.hands.record(&r, &format!("{} ruled on {}: {}", if r.reviewer_name.is_empty() { "Its reviewer" } else { &r.reviewer_name }, r.short(), text.trim()));
+                }
+                Ok(json!({ "pr": key, "to_rule": crate::into_dev::to_rule(&pr).into_iter().map(|(k, _)| k).collect::<Vec<_>>(), "rulings": pr.rulings, "line": pr.score.map(|s| s.line) }))
             }
             "sweep" => Ok(json!({ "ended": self.sweep() })),
             "report" => {
@@ -772,6 +823,11 @@ impl Reviews {
                 let key = find(&lock(&self.book))?;
                 self.prs.poll(&key);
                 let sha = self.prs.get(&key).map(|p| p.head_sha).unwrap_or_default();
+                // Merged by the tower once it agrees: what only a word or a path says of it is ruled on
+                // first, at this commit (after it, its reviewer is gone and it would be the user's).
+                if let Some(p) = self.prs.get(&key).filter(|p| p.open() && self.hands.auto_merge()) {
+                    self.rulings_due(&p)?;
+                }
                 // What its reviewer reviewed: its checkout's commit (where it checked the PR out), else the review's head.
                 let reviewed = self.get(&key).map(|r| r.folder).filter(|f| !f.is_empty()).and_then(|f| checkout_head(&f)).unwrap_or_default();
                 let r = {
@@ -796,8 +852,25 @@ impl Reviews {
                 });
                 Ok(json!({ "review": r.view(), "ends": r.reviewer }))
             }
-            other => bail!("tower review {other}: use list, show <pr>, report <pr> --critical <n> \"<line>\", agree <pr> [\"<line>\"] or fixed <pr> \"<line>\""),
+            other => bail!("tower review {other}: use list, show <pr>, report <pr> --critical <n> \"<line>\", agree <pr> [\"<line>\"], flag <pr> <kind> real|clear \"<why>\", holds <pr> <check> \"<how>\" or fixed <pr> \"<line>\""),
         }
+    }
+
+    /// Refused while its reviewer has flags of `pr` to rule on, with how: what
+    /// it does is read at its head first, should it have been pushed to.
+    fn rulings_due(&self, pr: &crate::prs::Pr) -> Result<()> {
+        let mut pr = pr.clone();
+        if crate::prscore::is_dev(&pr.base) && pr.score.as_ref().is_some_and(|s| s.sha != pr.head_sha) {
+            // (Tests never search the user's checkouts.)
+            let roots = if cfg!(test) { vec![] } else { crate::impact::roots() };
+            super::automerge::read_again(&self.prs, &pr, &roots);
+            pr = self.prs.get(&pr.key()).unwrap_or(pr);
+        }
+        let due = crate::into_dev::rule_lines(&pr, "tower");
+        if due.is_empty() {
+            return Ok(());
+        }
+        bail!("not agreed yet. {due}Then agree again.")
     }
 }
 
@@ -831,6 +904,10 @@ impl Hands for Real {
 
     fn room(&self, space: &str) -> Option<String> {
         crate::findings::hold_for_space(space)
+    }
+
+    fn auto_merge(&self) -> bool {
+        crate::config::Config::live().prs.auto_merge
     }
 
     fn alive(&self, address: &str, created_ms: Option<u64>) -> Option<bool> {
@@ -968,6 +1045,8 @@ mod tests {
         gone: Mutex<HashSet<String>>,
         owner: Mutex<Value>,
         open_decisions: Mutex<HashSet<String>>,
+        /// The tower merges PRs into dev itself.
+        auto: std::sync::atomic::AtomicBool,
         /// Why a new process in a bug space waits now (None: room).
         room: Mutex<Option<String>>,
         /// Run once while a checkout's dependencies install (what happens meanwhile).
@@ -977,6 +1056,9 @@ mod tests {
     }
 
     impl Hands for Fake {
+        fn auto_merge(&self) -> bool {
+            self.auto.load(std::sync::atomic::Ordering::SeqCst)
+        }
         fn room(&self, _space: &str) -> Option<String> {
             lock(&self.room).clone()
         }
@@ -1695,5 +1777,59 @@ mod tests {
         for b in [base, base2, base3, base4, base5, base6] {
             let _ = std::fs::remove_dir_all(b);
         }
+    }
+
+    /// The PR `setup` serves, into dev instead of main.
+    fn into_dev(prs: &Prs) {
+        let f = prs.gh().with_file_name("pr-12.json");
+        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        v["baseRefName"] = json!("dev");
+        std::fs::write(&f, v.to_string()).unwrap();
+    }
+
+    /// While the tower merges into dev itself, nobody looks after the
+    /// reviewer: it rules on what only a word or a path flagged before it agrees.
+    #[test]
+    fn a_reviewer_rules_on_what_a_path_flagged_before_it_agrees() {
+        let (reviews, hands, prs, _) = setup("rulings");
+        into_dev(&prs);
+        hands.auto.store(true, std::sync::atomic::Ordering::SeqCst);
+        prs.on_score(Box::new(|pr| {
+            let s = crate::prscore::combine(None, &crate::prscore::real_score("Keep the token", &["scripts/harness/auth/store.ts".to_string()]), &pr.head_sha);
+            crate::prscore::Scored { score: Some(s), validation: None, impact: Some(crate::impact::Impact { sha: pr.head_sha.clone(), ..Default::default() }) }
+        }));
+        found(&prs, &reviews, "t3", "shop");
+        let k = "o/app#12";
+        let reviewer = reviews.get(k).unwrap().reviewer;
+        // Its task says so, with the command.
+        let task = lock(&hands.started)[0].last().unwrap().clone();
+        assert!(task.contains("tower review flag o/app#12 auth real|clear") && task.contains("nobody looks at it after you"), "{task}");
+        let e = reviews.request("agree", k, None, "fine", Some(&reviewer)).unwrap_err().to_string();
+        assert!(e.contains("not agreed yet") && e.contains("tower review flag o/app#12 auth real|clear"), "{e}");
+        assert_eq!(reviews.request("show", k, None, "", Some(&reviewer)).unwrap()["to_rule"][0]["kind"], "auth");
+        // Only its reviewer rules on it.
+        assert!(reviews.request("flag", k, None, "auth clear Only the test harness reads it.", Some("t3")).is_err());
+        let v = reviews.request("flag", k, None, "auth clear Only the test harness reads it.", Some(&reviewer)).unwrap();
+        assert_eq!(v["to_rule"], json!([]));
+        assert_eq!(prs.get(k).unwrap().rulings[0].by, reviewer);
+        // A check its session left for dev, taken back: its session is told, and it holds the merge.
+        prs.report_check(k, "Totals on dev", "after-merge", "only dev has the orders", "t3").unwrap();
+        assert_eq!(reviews.request("show", k, None, "", Some(&reviewer)).unwrap()["on_dev"][0]["check"], "Totals on dev");
+        assert!(reviews.request("holds", k, None, "Totals", Some(&reviewer)).is_err(), "say how");
+        reviews.request("agree", k, None, "fine", Some(&reviewer)).unwrap();
+        assert_eq!(reviews.get(k).unwrap().status, reviews::Status::Agreed);
+
+        // Auto-merge off: every merge is the user's, and nothing is asked of the reviewer.
+        let (reviews, hands, prs, _) = setup("rulings-off");
+        into_dev(&prs);
+        prs.on_score(Box::new(|pr| crate::prscore::Scored {
+            score: Some(crate::prscore::combine(None, &crate::prscore::real_score("Keep the token", &["src/auth/store.ts".to_string()]), &pr.head_sha)),
+            validation: None,
+            impact: None,
+        }));
+        found(&prs, &reviews, "t3", "shop");
+        assert!(!lock(&hands.started)[0].last().unwrap().contains("tower review flag"));
+        let reviewer = reviews.get(k).unwrap().reviewer;
+        reviews.request("agree", k, None, "fine", Some(&reviewer)).unwrap();
     }
 }

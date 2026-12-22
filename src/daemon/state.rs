@@ -107,8 +107,8 @@ pub struct State {
     /// How much the tower tells the user (`tower tell`): `decisions`,
     /// `results` or `everything`.
     pub tell_level: String,
-    /// The tower merges low-risk PRs into dev itself (`[prs]
-    /// auto_merge_low_risk`, `tower automerge`): off unless the user turned it on.
+    /// The tower merges reviewed PRs into dev itself (`[prs]
+    /// auto_merge`, `tower automerge`): on unless the user turned it off.
     pub auto_merge: bool,
     /// What the sessions of each space wrote to each other (see `peers`):
     /// by space, the last 50 each, newest last:
