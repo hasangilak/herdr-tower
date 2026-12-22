@@ -1898,9 +1898,10 @@ pub const TYPED_THERE: &str = "asked at the end of a turn you typed in its termi
 ///
 /// Only a question at the end of a turn has it: its whole message (the
 /// sentence that asks, what stands before it, the choices), in the same repo,
-/// when it names a PR or a link. A dialog doesn't show what its session said
-/// before it; "Shall I go ahead?" says nothing of what it goes ahead with; and
-/// a command, a file or a folder is each session's own.
+/// when it names the PR and asks for nothing but its merge or its closing
+/// (`only_the_pr`). A dialog doesn't show what its session said before it;
+/// "Shall I go ahead?" says nothing of what it goes ahead with; and whatever
+/// it runs, deletes or publishes may be each session's own.
 pub fn shared_ask(set: &QuestionSet) -> Option<String> {
     let said = message_of(set).split_whitespace().collect::<Vec<_>>().join(" ");
     // (A message too long to keep whole starts with `…`: what was cut isn't known.)
@@ -1912,7 +1913,33 @@ pub fn shared_ask(set: &QuestionSet) -> Option<String> {
     let code = ["`dev`", "`main`", "`master`"].iter().fold(low.clone(), |t, b| t.replace(b, "")).contains('`');
     let path = low.split(' ').any(|w| w.contains('/') && !w.contains("://") && !w.contains('#'));
     let own = ["worktree", "folder", "directory", "this branch", "my branch", "locally"].iter().any(|w| low.contains(w));
-    (named && !code && !path && !own).then(|| format!("{}\n{said}", set.place))
+    (named && !code && !path && !own && only_the_pr(message_of(set))).then(|| format!("{}\n{said}", set.place))
+}
+
+/// All that `message` asks is to merge or close the PR: then it is the same
+/// thing whichever session does it. Told by what a sentence that asks is made
+/// of, these words and nothing else. "Shall I throw away my changes?", "Shall
+/// I merge it and drop the test database?" and what nobody thought of here
+/// hold another word, and are each session's own.
+fn only_the_pr(message: &str) -> bool {
+    const ACTS: [&str; 7] = ["merge", "merging", "close", "closing", "mergen", "schließen", "schliessen"];
+    #[rustfmt::skip]
+    const BESIDE: [&str; 57] = [
+        "shall", "should", "can", "could", "may", "i", "we", "you", "do", "want", "me", "to", "would", "like", "please", "ok", "okay", "is", "it", "this", "the", "pr", "pull", "request",
+        "into", "in", "dev", "main", "master", "now", "still", "waiting", "waits", "for", "on", "your", "needs", "ready", "or", "not", "wait", "yet",
+        "soll", "sollen", "ich", "wir", "es", "ihn", "den", "jetzt", "bitte", "nach", "noch", "oder", "nicht", "wartet", "auf",
+    ];
+    let known = |w: &str| {
+        let bare = w.trim_matches(|c: char| !c.is_alphanumeric() && c != '#').to_lowercase();
+        let number = |t: &str| t.rsplit_once('#').is_some_and(|(_, n)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+        bare.is_empty() || ACTS.contains(&bare.as_str()) || BESIDE.contains(&bare.as_str()) || number(&bare) || (bare.contains("://") && bare.contains("/pull/"))
+    };
+    let sentences = split_sentences(&plain_words(message));
+    let asks = |s: &String| looks_like_question(s) || asks_the_user(s);
+    // (From the first that asks to the end: what comes after a question may add to it.)
+    let Some(first) = sentences.iter().position(asks) else { return false };
+    let words: Vec<&str> = sentences[first..].iter().flat_map(|s| s.split_whitespace()).collect();
+    words.iter().all(|w| known(w)) && words.iter().any(|w| ACTS.contains(&w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase().as_str()))
 }
 
 /// All a turn's end said, as far as it is kept.

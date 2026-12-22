@@ -5447,7 +5447,7 @@ mod tests {
     /// The other way round: they really ask the same, so it is one card, said once, and one yes for all.
     #[test]
     fn three_sessions_that_ask_the_same_stay_one_card_and_one_yes_answers_them_all() {
-        for message in ["PR #12 adds the price list. Its checks are green. Shall I merge it into dev?", "PR #12 adds the price list. Still waiting on you: signing in once for #12's check."] {
+        for message in ["PR #12 adds the price list. Its checks are green. Shall I merge it into dev?", "PR #12 adds the price list. Still waiting on you: merging #12 into dev."] {
             // The fourth works in another repo: its #12 is another PR.
             let (a, d, user, typed) = typing(|s| if s == "tw-s4" { "/w/menu" } else { "/w/shop" });
             for s in ["tw-s1", "tw-s2", "tw-s3"] {
@@ -5458,7 +5458,7 @@ mod tests {
             // It says for each of them what it asks.
             for w in open[0]["sessions"].as_array().unwrap() {
                 let asks = w["asks"].as_str().unwrap();
-                assert!(message.contains(asks) && asks.contains(if message.contains('?') { "Its checks are green. Shall I merge it into dev?" } else { "signing in once for #12's check" }), "{asks}");
+                assert!(message.contains(asks) && asks.contains(if message.contains('?') { "Its checks are green. Shall I merge it into dev?" } else { "merging #12 into dev" }), "{asks}");
             }
             turn_ends_on(&a, "tw-s4", message);
             assert_eq!(cards(&d).len(), 2, "the same words in another repo are its own card");

@@ -186,12 +186,14 @@ A set that is the user's (`decision: escalate`, a wait card too) is a
 space and what is asked. Its answer goes to every session on it, so another
 session of the space joins it only when everything its question stands on is
 the same (`questions::shared_ask`): it ended its turn on the same message,
-word for word, in the same repo, and the message names a PR or a link. `waiting`
-counts them, the card says for each what it asks, and each session keeps its
-own set here. In doubt there are two cards: the question doesn't say of what
-("Shall I go ahead?"), it names a command, a file or a folder (each session has
-its own), its repo isn't known, or it is a dialog or a permission (what its
-session said before it isn't on the screen). Two open cards with the same last
+word for word, in the same repo, and all it asks is to merge or close the PR it
+names. `waiting` counts them, the card says for each what it asks, and each
+session keeps its own set here. Anything else is two cards, told by the words
+of the sentences that ask (`questions::only_the_pr`): a word that isn't on
+that short list ("Shall I throw away my changes?", "Shall I merge it and drop
+the test database?") makes it each session's own. So does a repo that isn't
+known, and a dialog or a permission (what its session said before it isn't on
+the screen). Two open cards with the same last
 question carry the sentence before it in their title. A session whose words
 change stays on its card while it is alone there, and leaves a shared one. The
 same is looked at once more as an answer goes out. The decision's options are

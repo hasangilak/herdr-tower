@@ -814,8 +814,6 @@ mod tests {
                 s.missions.entry(plan.space.clone()).or_insert_with(|| Mission::born(now));
             });
             self.publish();
-            // Long enough that the stream says it before the launch is over: either may come first.
-            std::thread::sleep(Duration::from_millis(400));
             Ok(crate::launch::receipt(plan, &started, Some("a1"), false))
         }
         fn tell(&self, level: Option<&str>, voice: Option<&str>) -> Result<Value> {
@@ -1031,7 +1029,7 @@ mod tests {
             self.next_of(&[name]).1
         }
 
-        /// The next event called one of `names`, for those that come in either order.
+        /// The next event called one of `names`, and which it is: for events that come in either order.
         fn next_of(&mut self, names: &[&str]) -> (String, Value) {
             loop {
                 while let Some(end) = self.buf.windows(2).position(|w| w == b"\n\n") {
@@ -1772,16 +1770,16 @@ mod tests {
             "{step}"
         );
         r.go.send(()).unwrap();
-        let is_mission = |m: &Value| m["spaces"].as_array().unwrap().iter().any(|s| s["name"] == "Login fix");
-        let mut mission = false;
-        let end = loop {
+        // Its end, and the space among the missions: the stream sends each when it sees it, in either order.
+        let (mut end, mut listed) = (Value::Null, false);
+        while end.is_null() || !listed {
             let (name, e) = ev.next_of(&["action", "missions"]);
-            match name.as_str() {
-                "missions" => mission |= is_mission(&e),
-                _ if e["state"] != "running" => break e,
-                _ => {}
+            if name == "missions" {
+                listed |= e["spaces"].as_array().unwrap().iter().any(|s| s["name"] == "Login fix");
+            } else if e["state"] != "running" {
+                end = e;
             }
-        };
+        }
         assert_eq!(
             (
                 end["state"].as_str(),
@@ -1793,7 +1791,6 @@ mod tests {
             "{end}"
         );
         assert_eq!(r.finished(&id), end, "the same by its id");
-        assert!(mission || is_mission(&ev.next("missions")), "and the space is a mission");
         // No session opens: the launch failed, and its receipt says why for each.
         r.tower.fails.store(true, Ordering::SeqCst);
         let (_, v) = r.post("/v1/launch", r#"{"goal":"Ship checkout v2"}"#);

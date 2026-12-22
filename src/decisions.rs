@@ -3567,8 +3567,12 @@ mod tests {
         let on = |m: &str| questions::shared_ask(&ends("t1", m));
         for same in [
             "PR #12 is green. Shall I merge it into dev?",
-            "The page is ready: https://example.com/menu. Shall I send it?",
-            "PR #12 is green. Shall I merge it into `dev`? Or wait for Monday?",
+            "PR #12 is green. Shall I merge it into `dev`? Or not yet?",
+            "**PR #12** adds the price list.\n\nDo you want me to merge it now?",
+            "[#12](https://github.com/acme/shop/pull/12) is green. Shall I merge it?",
+            "The old one is in #14 already. Shall I close acme/shop#12?",
+            "PR #12 adds the price list. It is still waiting for your merge.",
+            "PR #12 ist fertig. Soll ich ihn jetzt mergen?",
         ] {
             assert!(on(same).is_some(), "{same}");
         }
@@ -3580,6 +3584,29 @@ mod tests {
             "PR #12 is green. Shall I run `rm -rf build`?",
             "PR #12 is merged. Shall I delete build/cache?",
             "PR #12 is merged. Shall I remove the worktree?",
+            "PR #12 is merged. Shall I delete dump.sql now?",
+            "PR #12 changed config.json. Shall I put the old one back?",
+            "PR #12 needs it. Shall I run git reset --hard?",
+            "PR #12 needs it. Shall I run npm run db:reset?",
+            // Its own work, server, database or copy.
+            "PR #12 is merged. Shall I throw away my changes?",
+            "PR #12 is merged. Shall I discard my local changes?",
+            "PR #12 is merged. Shall I stash what is not committed here and go on?",
+            "PR #12 is merged. Shall I kill the server I started?",
+            "PR #12 is merged. Shall I drop the test database I made for it?",
+            "The build is green. Shall I delete the database I made for PR #12?",
+            "PR #12 ist gemergt. Soll ich meine Änderungen verwerfen?",
+            // A page: which one goes up isn't said, and localhost is each session's.
+            "The page is up at http://localhost:3000. Shall I publish it?",
+            "The page is ready: https://example.com/menu. Shall I send it?",
+            // The merge, and more: in the sentence, after it, before it, or as a choice.
+            "PR #12 is green. Shall I merge it and drop the test database?",
+            "PR #12 is green. Shall I merge it? My changes to the menu go too.",
+            "PR #12 is green. Let me know if I should drop the test database. Shall I merge it?",
+            "PR #12 is green. Shall I merge it?\n1. Yes\n2. Yes, and clean up",
+            "PR #12 is green. Shall I merge it my way?",
+            // About the PR, and nothing is asked.
+            "PR #12 is merged.",
         ] {
             assert_eq!(on(doubt), None, "{doubt}");
         }
@@ -4470,7 +4497,7 @@ mod tests {
     #[test]
     fn a_set_answered_in_its_terminal_leaves_its_decision_as_answered() {
         let mut b = Book::default();
-        let sets = vec![waits("t1", "web", "Shop", "merge PR #12"), waits("t2", "api", "Shop", "merge PR #12")];
+        let sets = vec![waits("t1", "web", "Shop", "Please merge PR #12."), waits("t2", "api", "Shop", "Please merge PR #12.")];
         b.sync_questions(&asked_all(&sets), &|_| State::Stopped, MIN);
         let id = b.open[0].id.clone();
         assert_eq!(b.open[0].sessions.len(), 2);
@@ -4509,7 +4536,7 @@ mod tests {
     /// Only submitting (every tab answered in the terminal) goes to the card it was given on, nobody else's dialog.
     #[test]
     fn submit_only_goes_to_its_own_card() {
-        let sets = vec![waits("t1", "web", "Shop", "merge PR #12"), waits("t2", "api", "Shop", "merge PR #12")];
+        let sets = vec![waits("t1", "web", "Shop", "Please merge PR #12."), waits("t2", "api", "Shop", "Please merge PR #12.")];
         let mut b = Book::default();
         b.sync_questions(&asked_all(&sets), &|_| State::Stopped, MIN);
         let d = b.open[0].clone();
