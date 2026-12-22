@@ -15,6 +15,7 @@ use crate::orb::look::{self, fill, rgb, rgba};
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 
+use super::home::Once as _;
 use super::{NAVY, PALE, Panel, ROSE, ago, glass};
 use crate::behaviors::{Behavior, Change, Op, Patch};
 
@@ -117,6 +118,13 @@ pub(super) struct BehaviorsUi {
     history_open: bool,
     note: Option<(bool, String)>,
     busy: bool,
+}
+
+#[cfg(test)]
+impl BehaviorsUi {
+    pub(super) fn want(&mut self, title: &str) {
+        (self.want, self.stamp) = (Some(title.into()), None);
+    }
 }
 
 impl BehaviorsUi {
@@ -308,7 +316,7 @@ impl Panel {
             .gap_2()
             .items_center()
             .when(!self.behaviors.history.is_empty(), |el| {
-                el.child(link("behaviors-undo", "Undo").on_click(cx.listener(|this, _, _, cx| this.behaviors_apply(Op::Undo, "Undone.", cx))))
+                el.child(link("behaviors-undo", "Undo").on_press(cx.listener(|this, _, _, cx| this.behaviors_apply(Op::Undo, "Undone.", cx))))
             })
             .child(pill("behaviors-add", "+ Add", true).on_click(cx.listener(|this, _, window, cx| this.start_edit(None, window, cx))));
         if let Some(search) = &self.behaviors.search {
@@ -499,7 +507,7 @@ impl Panel {
                     cx.notify();
                 })))
                 .child(div().flex_1())
-                .child(link("behavior-undo", "Undo").on_click(cx.listener(|this, _, _, cx| this.behaviors_apply(Op::Undo, "Undone.", cx))))
+                .child(link("behavior-undo", "Undo").on_press(cx.listener(|this, _, _, cx| this.behaviors_apply(Op::Undo, "Undone.", cx))))
                 .into_any_element(),
         );
         out.push(
@@ -550,6 +558,7 @@ impl Panel {
                 .child(
                     div()
                         .id("behavior-delete")
+                        .debug_selector(|| "behavior-delete".into())
                         .px_3()
                         .py(px(5.0))
                         .rounded_full()
@@ -558,7 +567,7 @@ impl Panel {
                         .when(asking, |el| el.bg(fill(ROSE)).text_color(rgb(NAVY)).font_weight(FontWeight::MEDIUM))
                         .when(!asking, |el| el.text_color(rgb(ROSE)).hover(|s| s.bg(rgba(0xffffff1f))))
                         .child(if asking { "Delete it?" } else { "Delete" })
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_press(cx.listener(move |this, _, _, cx| {
                             if this.behaviors.confirm_delete.as_deref() == Some(id2.as_str()) {
                                 this.behaviors_apply(Op::Remove { id: id2.clone() }, "Deleted.", cx);
                             } else {
@@ -700,7 +709,7 @@ fn diff_block(lines: &[(char, String)]) -> Vec<AnyElement> {
 }
 
 fn link(id: &'static str, text: &'static str) -> gpui::Stateful<gpui::Div> {
-    div().id(id).px_2().py(px(3.0)).rounded_full().cursor_pointer().text_sm().text_color(glass().muted).hover(|s| s.bg(rgba(0xffffff1f))).child(text)
+    div().id(id).debug_selector(|| id.to_string()).px_2().py(px(3.0)).rounded_full().cursor_pointer().text_sm().text_color(glass().muted).hover(|s| s.bg(rgba(0xffffff1f))).child(text)
 }
 
 fn pill(id: &'static str, text: &'static str, filled: bool) -> gpui::Stateful<gpui::Div> {

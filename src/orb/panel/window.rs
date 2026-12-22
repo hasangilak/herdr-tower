@@ -35,6 +35,7 @@ use gpui::{AnyElement, App, Context, FontWeight, SharedString, Window, div, prel
 use crate::orb::look::{self, rgb, rgba};
 use gpui_kit::component::{h_flex, v_flex};
 
+use super::home::Once as _;
 use super::home::{LINE, SOFT, bay_label, cstat, mbtn, minimize_mark, sign, tg};
 use super::{CYAN, Panel, cli, glass, launch, projects, record, space, worst};
 use crate::history;
@@ -1377,13 +1378,13 @@ impl Panel {
                 acts = acts.child(
                     mbtn(SharedString::from(format!("line-first-{id}")), "First", false, None)
                         .when(busy, |el| el.opacity(0.5))
-                        .when(!busy, |el| el.on_click(cx.listener(move |this, _, _, cx| this.move_finding(&bump_id, "bump", cx)))),
+                        .when(!busy, |el| el.on_press(cx.listener(move |this, _, _, cx| this.move_finding(&bump_id, "bump", cx)))),
                 );
             }
             acts = acts.child(
                 mbtn(SharedString::from(format!("line-drop-{id}")), "Drop", false, None)
                     .when(busy, |el| el.opacity(0.5))
-                    .when(!busy, |el| el.on_click(cx.listener(move |this, _, _, cx| this.move_finding(&drop_id, "drop", cx)))),
+                    .when(!busy, |el| el.on_press(cx.listener(move |this, _, _, cx| this.move_finding(&drop_id, "drop", cx)))),
             );
             if !url.is_empty() {
                 acts = acts.child(
