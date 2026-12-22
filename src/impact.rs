@@ -909,11 +909,7 @@ pub fn roots() -> Vec<PathBuf> {
 
 /// `gh pr diff`: a PR's diff, as GitHub has it now.
 pub fn fetch_diff(bin: &Path, repo: &str, number: u64) -> anyhow::Result<String> {
-    let out = Command::new(bin).args(["pr", "diff", &number.to_string(), "--repo", repo]).stdin(Stdio::null()).output()?;
-    if !out.status.success() {
-        anyhow::bail!("gh pr diff: {}", String::from_utf8_lossy(&out.stderr).trim());
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    crate::prs::gh_within(bin, &["pr", "diff", &number.to_string(), "--repo", repo], crate::prs::ASK_LIMIT)
 }
 
 /// What depends on a real PR's changes at `sha` (its diff from GitHub).
