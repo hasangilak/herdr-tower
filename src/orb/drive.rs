@@ -207,12 +207,22 @@ async fn run(step: &str, full: &mut bool, tower: &Entity<Tower>, cx: &mut AsyncA
             let (Some(x), Some(y), Some(dy), Some(n)) = (parts.next(), parts.next(), parts.next(), parts.next()) else { return "bench <name> <x> <y> <dy> <n>".into() };
             frames_taken();
             let (began, used) = (Instant::now(), cpu());
+            // The longest the UI thread didn't answer: a freeze between frames is in no frame's time.
+            let mut stuck = Duration::ZERO;
             for _ in 0..n as usize {
+                let at = Instant::now();
                 send(window, wheel(x, y, dy), cx);
                 wait(16).await;
+                stuck = stuck.max(at.elapsed());
             }
             let (took, spent) = (began.elapsed(), cpu() - used);
-            return format!("{}; {:.0} ms of CPU over {:.0} ms", costs(frames_taken()), spent.as_secs_f64() * 1e3, took.as_secs_f64() * 1e3);
+            return format!(
+                "{}; {:.0} ms of CPU over {:.0} ms; longest without an answer {:.0} ms",
+                costs(frames_taken()),
+                spent.as_secs_f64() * 1e3,
+                took.as_secs_f64() * 1e3,
+                stuck.as_secs_f64() * 1e3
+            );
         }
         _ => return "not a step".into(),
     }
