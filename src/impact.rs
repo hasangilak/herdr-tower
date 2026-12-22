@@ -129,7 +129,7 @@ fn short(sha: &str) -> &str {
 /// - 1: a local variable (`x := …`) and Go's unquoted keys aren't fields; a
 ///   function or type is used only from code in its own language; a Go
 ///   name under `internal/` only from its own repo.
-pub const RULES: u32 = 1;
+pub const RULES: u32 = 2;
 
 /// What depends on a PR's changes, as the tower found it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -145,6 +145,17 @@ pub struct Impact {
     pub reports: Vec<Report>,
     /// The head commit whose diff was read.
     pub sha: String,
+    /// The newest commit of its base then: what a merge would have changed
+    /// was read against it (`prs::fetch_merging`). Empty: not known.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub base: String,
+    /// What was read, in short: the same again needs no new search.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub read: String,
+    /// GitHub hasn't been able to say for a while what merging it changes
+    /// now: what stands here is from before, and the PR is the user's.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unread: bool,
     pub checked_ms: u64,
     /// The rules it was found by (`RULES`; 0: before they were counted).
     #[serde(default)]
@@ -153,7 +164,7 @@ pub struct Impact {
 
 impl Default for Impact {
     fn default() -> Self {
-        Impact { repo: String::new(), things: vec![], dependents: vec![], searched: vec![], reports: vec![], sha: String::new(), checked_ms: 0, rules: RULES }
+        Impact { repo: String::new(), things: vec![], dependents: vec![], searched: vec![], reports: vec![], sha: String::new(), base: String::new(), read: String::new(), unread: false, checked_ms: 0, rules: RULES }
     }
 }
 
@@ -305,6 +316,9 @@ pub struct FileDiff {
     pub path: String,
     /// Its path before, when it was moved.
     pub was: Option<String>,
+    /// The start of its content's id before, and whether the diff deletes it.
+    pub old: String,
+    pub gone: bool,
     pub removed: Vec<String>,
     pub added: Vec<String>,
 }
@@ -314,7 +328,11 @@ pub fn parse_diff(diff: &str) -> Vec<FileDiff> {
     let mut out: Vec<FileDiff> = vec![];
     for line in diff.lines() {
         if let Some(rest) = line.strip_prefix("diff --git ") {
-            let b = rest.rsplit_once(" b/").map(|(_, b)| b).unwrap_or(rest);
+            // The same path twice, whatever is in it; else (moved) its new one. With other
+            // letters than ASCII it stands in quotes, the letters as numbers.
+            let half = rest.len() / 2;
+            let twice = rest.get(half + 1..).and_then(|b| b.strip_prefix("b/")).filter(|b| rest.get(..half).and_then(|a| a.strip_prefix("a/")) == Some(b));
+            let b = twice.or_else(|| Some(rest.rsplit_once(" b/").or_else(|| rest.trim_end_matches('"').rsplit_once(" \"b/"))?.1)).unwrap_or(rest);
             out.push(FileDiff { path: b.to_string(), ..Default::default() });
             continue;
         }
@@ -323,9 +341,14 @@ pub fn parse_diff(diff: &str) -> Vec<FileDiff> {
             f.was = Some(p.to_string());
         } else if let Some(p) = line.strip_prefix("+++ ") {
             if let Some(p) = p.strip_prefix("b/") {
-                f.path = p.to_string();
+                // (Git ends one with a space in it with a tab.)
+                f.path = p.trim_end_matches('\t').to_string();
             }
-        } else if line.starts_with("--- ") || line.starts_with("@@") || line.starts_with("index ") {
+        } else if let Some(ids) = line.strip_prefix("index ") {
+            f.old = ids.split("..").next().unwrap_or("").to_string();
+        } else if line.starts_with("deleted file mode") {
+            f.gone = true;
+        } else if line.starts_with("--- ") || line.starts_with("@@") {
         } else if let Some(l) = line.strip_prefix('-') {
             f.removed.push(l.to_string());
         } else if let Some(l) = line.strip_prefix('+') {
@@ -335,7 +358,7 @@ pub fn parse_diff(diff: &str) -> Vec<FileDiff> {
     out
 }
 
-fn is_ident_char(c: char) -> bool {
+pub fn is_ident_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_' || c == '$'
 }
 
@@ -420,7 +443,9 @@ pub fn definition(line: &str) -> Option<(&'static str, String)> {
                 _ => continue,
             };
             if words[..i].iter().all(|m| matches!(*m, "public" | "open" | "data" | "sealed" | "abstract" | "final" | "static" | "suspend" | "override" | "inline" | "enum" | "@JvmStatic")) {
-                return ident(words[i + 1]).map(|n| (kind, n));
+                // `fun Cart.total()`: total's, not Cart's.
+                let head = words[i + 1].split('(').next().unwrap_or("");
+                return ident(head.rsplit('.').next().unwrap_or(head)).map(|n| (kind, n));
             }
         }
     }
@@ -502,7 +527,7 @@ fn field_of(path: &str, line: &str) -> Option<String> {
 /// The language a file's code is in, by its extension: what can call a
 /// function or use a type of it. None: no code, or one not told apart
 /// (YAML, JSON, shell), which may still name it.
-fn lang(path: &str) -> Option<&'static str> {
+pub fn lang(path: &str) -> Option<&'static str> {
     let ext = path.rsplit_once('.').map(|(_, e)| e.to_lowercase()).unwrap_or_default();
     Some(match ext.as_str() {
         "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts" | "vue" | "svelte" | "astro" => "js",
@@ -658,7 +683,10 @@ pub fn things(files: &[FileDiff]) -> Vec<Thing> {
     for f in files {
         let removed_defs: Vec<(&'static str, String, String)> = f.removed.iter().filter_map(|l| definition(l).map(|(k, n)| (k, n, params(l)))).collect();
         for (kind, name, before) in &removed_defs {
-            match added_defs.iter().find(|(n, ..)| n == name) {
+            // (Its own first: every type may have a `new`.)
+            let of_name = |own: bool| added_defs.iter().filter(move |(n, _, _, p)| n == name && (*p == f.path) == own);
+            let same = |d: &&(String, String, &'static str, &str)| d.1 == *before;
+            match of_name(true).find(same).or_else(|| of_name(true).next()).or_else(|| of_name(false).next()) {
                 Some((_, after, ..)) if after != before && !(before.is_empty() && after.is_empty()) => {
                     push(Thing { kind: (*kind).into(), name: name.clone(), change: "signature".into(), renamed_to: None, file: f.path.clone() });
                 }
@@ -752,7 +780,7 @@ pub fn repos_under(roots: &[PathBuf]) -> Vec<Repo> {
 }
 
 /// Whether `text` uses `name` as a whole word.
-fn uses_word(text: &str, name: &str) -> bool {
+pub fn uses_word(text: &str, name: &str) -> bool {
     let mut from = 0;
     while let Some(i) = text[from..].find(name) {
         let at = from + i;
@@ -802,7 +830,7 @@ fn any_function(line: &str) -> Option<String> {
 }
 
 /// Files that are no one's functionality: docs, lockfiles, what is built.
-fn ignored(path: &str) -> bool {
+pub fn ignored(path: &str) -> bool {
     let p = path.to_lowercase();
     [".md", ".txt", ".lock", ".min.js", ".map", ".snap", ".svg", ".csv"].iter().any(|e| p.ends_with(e))
         || ["dist/", "build/", "vendor/", "node_modules/", "__snapshots__/", "changelog"].iter().any(|d| p.contains(d))
@@ -868,8 +896,9 @@ pub fn scan(files: &[FileDiff], pr_repo: &str, roots: &[PathBuf]) -> Impact {
     let route_key = |t: &Thing| t.name.split([':', '{']).next().unwrap_or(&t.name).trim_end_matches('/').to_string();
     let words: Vec<String> = things.iter().filter(|t| t.kind != "route").map(|t| t.name.clone()).collect();
     let routes: Vec<String> = things.iter().filter(|t| t.kind == "route").map(route_key).filter(|r| r.len() >= 4).collect();
-    for r in &repos {
-        let own = is_prs_repo(r, pr_repo);
+    let own: Vec<bool> = repos.iter().map(|r| is_prs_repo(r, pr_repo)).collect();
+    let reach = crate::reach::Reach::new(files, pr_repo, &repos.iter().zip(&own).filter(|(_, o)| **o).map(|(r, _)| r).collect::<Vec<_>>());
+    for (r, &own) in repos.iter().zip(&own) {
         let mut hits = grep(&r.path, &words.iter().map(String::as_str).collect::<Vec<_>>(), true);
         hits.extend(grep(&r.path, &routes.iter().map(String::as_str).collect::<Vec<_>>(), false));
         for (file, line, text) in hits {
@@ -880,6 +909,9 @@ pub fn scan(files: &[FileDiff], pr_repo: &str, roots: &[PathBuf]) -> Impact {
             for t in &things {
                 let used = if t.kind == "route" { text.contains(&route_key(t)) } else { uses_word(&text, &t.name) };
                 if !used || definition(&text).is_some_and(|(_, n)| n == t.name) || !can_use(t, &file, own) {
+                    continue;
+                }
+                if reach.why_not(t, r, own, &file, line, &text).is_some() {
                     continue;
                 }
                 if impact.dependents.len() >= ALL || impact.dependents.iter().filter(|d| d.uses == t.name).count() >= PER_THING {
@@ -907,22 +939,23 @@ pub fn roots() -> Vec<PathBuf> {
     crate::config::Config::live().prs.impact_roots.iter().map(|r| PathBuf::from(crate::dispatch::expand(r.trim()))).filter(|p| p.is_dir()).collect()
 }
 
-/// `gh pr diff`: a PR's diff, as GitHub has it now.
-pub fn fetch_diff(bin: &Path, repo: &str, number: u64) -> anyhow::Result<String> {
-    let out = Command::new(bin).args(["pr", "diff", &number.to_string(), "--repo", repo]).stdin(Stdio::null()).output()?;
-    if !out.status.success() {
-        anyhow::bail!("gh pr diff: {}", String::from_utf8_lossy(&out.stderr).trim());
+/// What a diff changes, in short: the same for two that change the same lines, wherever those stand.
+pub fn fingerprint(files: &[FileDiff]) -> String {
+    let mut text = String::new();
+    for f in files {
+        text.extend([f.was.as_deref().unwrap_or(""), "\0", &f.path, "\n-", &f.removed.join("\n-"), "\n+", &f.added.join("\n+"), "\n"]);
     }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    format!("{:016x}", crate::worktrees::fnv(&text))
 }
 
-/// What depends on a real PR's changes at `sha` (its diff from GitHub).
-pub fn of_pr(bin: &Path, repo: &str, number: u64, sha: &str, roots: &[PathBuf]) -> anyhow::Result<Impact> {
-    let diff = fetch_diff(bin, repo, number)?;
-    let mut i = scan(&parse_diff(&diff), repo, roots);
-    i.sha = sha.to_string();
+/// What depends on what merging a real PR changes (`prs::fetch_merging`).
+pub fn of_pr(repo: &str, merging: &crate::prs::Merging, roots: &[PathBuf]) -> Impact {
+    let mut i = scan(&merging.files, repo, roots);
+    i.sha = merging.head.clone();
+    i.base = merging.base.clone();
+    i.read = fingerprint(&merging.files);
     i.checked_ms = crate::history::now_ms();
-    Ok(i)
+    i
 }
 
 #[cfg(test)]
@@ -930,7 +963,7 @@ pub(crate) mod tests {
     use super::*;
 
     /// A git checkout with these files, added to its index (`git grep` reads it).
-    fn repo(root: &Path, name: &str, files: &[(&str, &str)]) {
+    pub(crate) fn repo(root: &Path, name: &str, files: &[(&str, &str)]) {
         let dir = root.join(name);
         std::fs::create_dir_all(&dir).unwrap();
         for (p, text) in files {
@@ -1036,6 +1069,7 @@ diff --git a/src/api/messages.ts b/src/api/messages.ts
             &[
                 ("internal/fetch/web/web.go", "package web\n\ntype Getter struct {\n\tmaxRetries int\n}\n\nfunc New() *Getter {\n\treturn &Getter{\n\t\tmaxRetries: retryLimit,\n\t}\n}\n"),
                 ("internal/fetch/describe/describe.go", "package describe\n\nfunc (m *Model) Describe(ctx context.Context, b []byte) ([]byte, error) {\n\treturn m.c.InvokeModel(ctx, b)\n}\n"),
+                ("go.mod", "module example.com/file-fetcher\n\nrequire example.com/clip-analyzer v1.4.0\n"),
                 ("cmd/fetch/main.go", "package main\n\nfunc main() {\n\tb, err := sdk.Fetch(os.Args[1])\n\tcheck(b, err)\n}\n"),
             ],
         );
@@ -1087,14 +1121,13 @@ diff --git a/src/api/messages.ts b/src/api/messages.ts
         // An unquoted Go key sets a struct's field in a literal: no field of an API.
         assert_eq!(things, [("function", "InvokeModel"), ("function", "Fetch"), ("field", "scene_summary")]);
         let deps: Vec<String> = i.dependents.iter().map(|d| format!("{} {}", d.uses, d.said())).collect();
-        // Its own module's Go call of the internal function; another module's Go call of the public
-        // one, and a YAML naming it; the field another language reads from what the API sends.
+        // Its own module's Go call of the internal function; the call of the public one by a module that
+        // requires it (not a YAML of a repo that doesn't); the field another language reads from what the API sends.
         assert_eq!(
             deps,
             [
                 "InvokeModel clip-analyzer cmd/clips/main.go:4 in run",
                 "Fetch file-fetcher cmd/fetch/main.go:4 in main",
-                "Fetch media-api serverless.yml:3",
                 "scene_summary media-api src/clips/api.ts:3 in loadSummary",
             ],
             "{:#?}",
@@ -1245,5 +1278,20 @@ diff --git a/src/api/messages.ts b/src/api/messages.ts
         assert!(things(&parse_diff(ui)).is_empty());
         let common = "diff --git a/src/api/x.ts b/src/api/x.ts\n--- a/src/api/x.ts\n+++ b/src/api/x.ts\n@@\n-  status: s,\n";
         assert!(things(&parse_diff(common)).is_empty());
+    }
+
+    #[test]
+    fn a_diffs_paths_are_read_whatever_is_in_them() {
+        let d = "diff --git a/docs/a b/c d.md b/docs/a b/c d.md\nindex 1a2b3c4..5d6e7f8 100644\n--- a/docs/a b/c d.md\t\n+++ b/docs/a b/c d.md\t\n@@ -1 +1 @@\n-a\n+b\n\
+                 diff --git a/img/a b/x.png b/img/a b/x.png\ndeleted file mode 100644\nindex 1a2b3c4..0000000\nBinary files differ\n\
+                 diff --git a/old.ts b/new.ts\nsimilarity index 100%\nrename from old.ts\nrename to new.ts\n\
+                 diff --git \"a/gr\\303\\274n.ts\" \"b/gr\\303\\274n.ts\"\nindex 1a2b3c4..5d6e7f8 100644\n";
+        let f = parse_diff(d);
+        assert_eq!(f.iter().map(|f| (f.path.as_str(), f.was.as_deref(), f.old.as_str(), f.gone)).collect::<Vec<_>>(), [
+            ("docs/a b/c d.md", None, "1a2b3c4", false),
+            ("img/a b/x.png", None, "1a2b3c4", true),
+            ("new.ts", Some("old.ts"), "", false),
+            ("gr\\303\\274n.ts", None, "1a2b3c4", false),
+        ]);
     }
 }

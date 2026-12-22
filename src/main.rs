@@ -22,6 +22,7 @@ mod brains;
 mod browsers;
 mod calls;
 mod progress;
+mod reach;
 mod relay;
 mod scoring;
 mod chat;

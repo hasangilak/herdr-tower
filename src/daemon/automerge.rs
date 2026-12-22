@@ -5,9 +5,12 @@
 //! Every look (the PR thread's, every ten seconds):
 //!
 //! - A PR whose score was read at another commit (a push since) is read
-//!   again on its own files at its head (`gh pr view --json files`): what it
-//!   shows now is added to its score, so the card says it and nothing is
-//!   merged on an old reading.
+//!   again (`prs::fetch_merging`: what merging it would change in its base as
+//!   that is now): what it shows now is added to its score, so the card says
+//!   it and nothing is merged on an old reading.
+//! - One whose base has moved since is read again too: when the PR it was
+//!   stacked on went in, what it shows is less, and the reasons that were
+//!   the other's go with it.
 //! - A PR that is `Ready` (low risk, into dev, its validation passed: its
 //!   plan's checks, or the checks its session reported when no plan
 //!   predicted it; CI passes, its reviewer agreed without finding anything, clean) is read
@@ -27,7 +30,8 @@
 //!   from then on (a merge decision, when its session waits on it), until a
 //!   new commit.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use crate::prs::{Pr, Prs, Refusal};
 use crate::prscore::{self, Auto, Path};
@@ -42,11 +46,26 @@ pub struct AutoMerger {
     on: Arc<dyn Fn() -> bool + Send + Sync>,
     /// Where a PR's dependents are looked for (`crate::impact::roots`).
     roots: Arc<dyn Fn() -> Vec<std::path::PathBuf> + Send + Sync>,
+    /// The newest commit of each base, by repo and branch, and when GitHub was asked.
+    tips: Arc<Mutex<HashMap<(String, String), (u64, Option<String>)>>>,
+    /// The PRs GitHub can't describe: since when, and when it was last asked.
+    failing: Arc<Mutex<HashMap<String, (u64, u64)>>>,
 }
+
+/// How often GitHub is asked whether a base has moved, and again for a PR it couldn't describe.
+const TIP_MS: u64 = 60_000;
+
+/// How long GitHub may fail to say what a PR changes before the PR is the user's.
+const UNREAD_MS: u64 = 10 * 60_000;
+
+/// How many PRs one look reads again because their base moved or the
+/// search's rules are newer: each takes some seconds, and every other PR's
+/// checks wait meanwhile.
+const AGAIN: usize = 3;
 
 impl AutoMerger {
     pub fn new(prs: Prs, on: impl Fn() -> bool + Send + Sync + 'static) -> AutoMerger {
-        AutoMerger { prs, on: Arc::new(on), roots: Arc::new(Vec::new) }
+        AutoMerger { prs, on: Arc::new(on), roots: Arc::new(Vec::new), tips: Arc::default(), failing: Arc::default() }
     }
 
     /// Where its dependents are looked for (the daemon's: `[prs] impact_roots`).
@@ -64,12 +83,19 @@ impl AutoMerger {
     pub fn tick(&self) -> Vec<String> {
         let on = self.on();
         let mut merged = vec![];
+        let mut again = 0;
         for pr in self.prs.list().into_iter().filter(Pr::open) {
             let k = pr.key();
-            // Read at an older commit, or by older rules than the search's now.
-            let stale = pr.score.as_ref().is_some_and(|s| s.sha != pr.head_sha) || pr.impact.as_ref().is_some_and(|i| i.sha != pr.head_sha || i.rules < crate::impact::RULES);
-            if stale && !pr.head_sha.is_empty() {
-                self.rescore(&pr);
+            // Read at an older commit; or by older rules than the search's now, or against an older
+            // base (what merging it changes may be less now: one it was stacked on went in).
+            let pushed = pr.score.as_ref().is_some_and(|s| s.sha != pr.head_sha) || pr.impact.as_ref().is_some_and(|i| i.sha != pr.head_sha);
+            if !pr.head_sha.is_empty() && !self.waits_for_github(&k) {
+                if pushed {
+                    self.rescore(&pr);
+                } else if again < AGAIN && (pr.impact.as_ref().is_some_and(|i| i.rules < crate::impact::RULES) || self.base_moved(&pr)) {
+                    again += 1;
+                    self.rescore(&pr);
+                }
             }
             if self.prs.get(&k).is_some_and(|p| p.waiting && matches!(auto_path(&p, on), Path::Waits(_))) {
                 self.prs.ask_validation(&k);
@@ -91,10 +117,40 @@ impl AutoMerger {
         merged
     }
 
-    /// Its score with what its files at its head show now (GitHub asked).
+    /// Whether its base has another newest commit than when it was read.
+    fn base_moved(&self, pr: &Pr) -> bool {
+        let Some(i) = pr.impact.as_ref().filter(|i| !i.base.is_empty()) else { return false };
+        let k = (pr.repo.clone(), pr.base.clone());
+        let now = crate::history::now_ms();
+        let known = self.tips.lock().unwrap().get(&k).filter(|(at, _)| now.saturating_sub(*at) < TIP_MS).cloned();
+        let tip = known.map(|(_, t)| t).unwrap_or_else(|| {
+            let t = crate::prs::fetch_tip(self.prs.gh(), &pr.repo, &pr.base).ok();
+            self.tips.lock().unwrap().insert(k, (now, t.clone()));
+            t
+        });
+        tip.is_some_and(|t| t != i.base)
+    }
+
+    /// Its score with what merging it changes now (GitHub asked).
     /// None when GitHub couldn't say.
     fn rescore(&self, pr: &Pr) -> Option<(prscore::Score, String)> {
-        read_again(&self.prs, pr, &(self.roots)())
+        let (k, now) = (pr.key(), crate::history::now_ms());
+        let Some(m) = merging(&self.prs, pr) else {
+            let since = self.failing.lock().unwrap().entry(k.clone()).and_modify(|f| f.1 = now).or_insert((now, now)).0;
+            // Not for one bad minute of GitHub's: a card would come and go.
+            if let Some(i) = pr.impact.clone().filter(|i| !i.unread && now.saturating_sub(since) >= UNREAD_MS) {
+                self.prs.set_impact(&k, Some(crate::impact::Impact { unread: true, ..i }));
+            }
+            return None;
+        };
+        self.failing.lock().unwrap().remove(&k);
+        self.tips.lock().unwrap().insert((pr.repo.clone(), pr.base.clone()), (now, Some(m.base.clone())));
+        Some(judge(&self.prs, pr, &m, &*self.roots))
+    }
+
+    /// Whether GitHub couldn't describe this PR just now: not asked again at every look.
+    fn waits_for_github(&self, k: &str) -> bool {
+        self.failing.lock().unwrap().get(k).is_some_and(|(_, last)| crate::history::now_ms().saturating_sub(*last) < TIP_MS)
     }
 
     /// The PR as GitHub has it now, judged once more right before its merge
@@ -136,6 +192,11 @@ impl AutoMerger {
             return Err(format!("a new commit ({sha}) since it was looked at"));
         }
         let pr = self.last_look(pr, &sha)?;
+        // Judged against its base as it was a moment ago: as it is now, or not at all.
+        let tip = crate::prs::fetch_tip(self.prs.gh(), &pr.repo, &pr.base).map_err(|e| format!("GitHub couldn't say how its base stands now: {e:#}"))?;
+        if pr.impact.as_ref().is_none_or(|i| i.base != tip) {
+            return Err(format!("{} has a new commit ({tip}) since it was looked at", pr.base));
+        }
         eprintln!("[automerge] {k}: merging into {} ({})", pr.base, score.line);
         match crate::prs::merge_own(self.prs.gh(), &pr.repo, pr.number, &sha, &pr.base) {
             Ok(_) => {
@@ -171,35 +232,38 @@ fn auto_path(pr: &Pr, on: bool) -> Path {
     prscore::auto_path(pr, on)
 }
 
-/// A PR's score with what its files at its head show now (GitHub asked),
-/// and who depends on what it changes, searched again under `roots`. None
-/// when GitHub couldn't say. Any PR: an open one before a merge, or one
-/// whose record older rules made, when it is asked for (`tower impact`).
+/// A PR's score with what merging it changes now (GitHub asked), and who
+/// depends on that, searched again under `roots`. None when GitHub couldn't
+/// say. Any PR: an open one before a merge, or one whose record older rules
+/// made, when it is asked for (`tower impact`).
 pub(crate) fn read_again(prs: &Prs, pr: &Pr, roots: &[std::path::PathBuf]) -> Option<(prscore::Score, String)> {
-    let k = pr.key();
-    let (files, sha) = match crate::prs::fetch_files(prs.gh(), &pr.repo, pr.number) {
-        Ok(x) => x,
-        Err(e) => {
-            eprintln!("[automerge] {k}: couldn't read its files: {e:#}");
-            return None;
-        }
+    let m = merging(prs, pr)?;
+    Some(judge(prs, pr, &m, &|| roots.to_vec()))
+}
+
+fn merging(prs: &Prs, pr: &Pr) -> Option<crate::prs::Merging> {
+    crate::prs::fetch_merging(prs.gh(), &pr.repo, pr.number).inspect_err(|e| eprintln!("[automerge] {}: couldn't read what merging it changes: {e:#}", pr.key())).ok()
+}
+
+/// Its score by what merging it changes, `m`.
+fn judge(prs: &Prs, pr: &Pr, m: &crate::prs::Merging, roots: &dyn Fn() -> Vec<std::path::PathBuf>) -> (prscore::Score, String) {
+    let (k, sha) = (pr.key(), m.head.clone());
+    let own = prscore::real_score(&pr.title, &m.paths());
+    // Who depends on it (the reports given before stay).
+    // (Only its base went on, and nothing it changes: what the search found then still stands.)
+    let same = pr.impact.as_ref().filter(|o| o.sha == sha && o.base != m.base && o.rules == crate::impact::RULES && o.read == crate::impact::fingerprint(&m.files));
+    let mut impact = match same {
+        Some(o) => crate::impact::Impact { base: m.base.clone(), unread: false, ..o.clone() },
+        None => crate::impact::of_pr(&pr.repo, m, &roots()),
     };
-    // Who depends on what it changes, at that commit (the reports given before stay).
-    let own = prscore::real_score(&pr.title, &files);
-    let mut real = own.clone();
-    let impact = match crate::impact::of_pr(prs.gh(), &pr.repo, pr.number, &sha, roots) {
-        Ok(mut i) => {
-            i.reports = pr.impact.as_ref().map(|o| o.reports.clone()).unwrap_or_default();
-            real = prscore::union(&real, &i.score());
-            prs.set_impact(&k, Some(i.clone()));
-            i
-        }
-        Err(e) => {
-            eprintln!("[automerge] {k}: couldn't read its diff: {e:#}");
-            return None;
-        }
-    };
-    let mut s = prscore::combine(pr.score.as_ref(), &real, &sha);
+    impact.reports = pr.impact.as_ref().map(|o| o.reports.clone()).unwrap_or_default();
+    let real = prscore::union(&own, &impact.score());
+    prs.set_impact(&k, Some(impact.clone()));
+    // The same commit read against another base (or by rules that knew of none): what it gave
+    // then may be the changes of a PR it was stacked on. Its plan's prediction stays, the rest is read anew.
+    let old = pr.impact.as_ref().filter(|o| o.sha == sha && o.base != m.base);
+    let before = if old.is_some() { pr.score.as_ref().and_then(prscore::unread) } else { pr.score.clone() };
+    let mut s = prscore::combine(before.as_ref(), &real, &sha);
     // Its breaking reason, once found, stays across a push (the user's now); unless what found it
     // was older rules, or a clean check at this head clears it: then what the search says now.
     let outdated = pr.impact.as_ref().is_some_and(|o| o.rules < crate::impact::RULES);
@@ -226,7 +290,7 @@ pub(crate) fn read_again(prs: &Prs, pr: &Pr, roots: &[std::path::PathBuf]) -> Op
         eprintln!("[automerge] {k}: at {sha} it {}", s.line.to_lowercase());
     }
     prs.set_score(&k, Some(s.clone()));
-    Some((s, sha))
+    (s, sha)
 }
 
 #[cfg(test)]
@@ -265,7 +329,8 @@ mod tests {
         let pred = prscore::score(predicted);
         let gh2 = gh.to_path_buf();
         prs.on_score(Box::new(move |pr| {
-            let Ok((files, sha)) = crate::prs::fetch_files(&gh2, &pr.repo, pr.number) else { return Default::default() };
+            let Ok(m) = crate::prs::fetch_merging(&gh2, &pr.repo, pr.number) else { return Default::default() };
+            let (files, sha) = (m.paths(), m.head);
             let mut s = prscore::combine(Some(&pred), &prscore::real_score(&pr.title, &files), &sha);
             s.planned = planned.then(|| "p1#1".to_string());
             // Nothing outside depends on it (no repos searched here).
@@ -437,7 +502,8 @@ mod tests {
             let prs = Prs::at(gh.with_file_name(format!("prs-ask-{n}.json")), gh.clone());
             let gh2 = gh.clone();
             prs.on_score(Box::new(move |pr| {
-                let (files, sha) = crate::prs::fetch_files(&gh2, &pr.repo, pr.number).unwrap();
+                let m = crate::prs::fetch_merging(&gh2, &pr.repo, pr.number).unwrap();
+                let (files, sha) = (m.paths(), m.head);
                 let s = prscore::combine(None, &prscore::real_score(&pr.title, &files), &sha);
                 prscore::Scored { score: Some(s), validation: None, impact: Some(crate::impact::Impact { sha, ..Default::default() }) }
             }));
@@ -472,7 +538,8 @@ mod tests {
             let prs = Prs::at(gh.with_file_name(format!("prs-late-{n}.json")), gh.clone());
             let gh2 = gh.clone();
             prs.on_score(Box::new(move |pr| {
-                let (files, sha) = crate::prs::fetch_files(&gh2, &pr.repo, pr.number).unwrap();
+                let m = crate::prs::fetch_merging(&gh2, &pr.repo, pr.number).unwrap();
+                let (files, sha) = (m.paths(), m.head);
                 let s = prscore::combine(None, &prscore::real_score(&pr.title, &files), &sha);
                 prscore::Scored { score: Some(s), validation: None, impact: Some(crate::impact::Impact { sha, ..Default::default() }) }
             }));
@@ -556,7 +623,8 @@ mod tests {
         let gh2 = gh.clone();
         prs.on_score(Box::new(move |pr| {
             // No plan predicted it, and nothing outside depends on it: low risk.
-            let (files, sha) = crate::prs::fetch_files(&gh2, &pr.repo, pr.number).unwrap();
+            let m = crate::prs::fetch_merging(&gh2, &pr.repo, pr.number).unwrap();
+                let (files, sha) = (m.paths(), m.head);
             let s = prscore::combine(None, &prscore::real_score(&pr.title, &files), &sha);
             prscore::Scored { score: Some(s), validation: None, impact: Some(crate::impact::Impact { sha, ..Default::default() }) }
         }));
@@ -632,7 +700,8 @@ mod tests {
         let prs = Prs::at(gh.with_file_name("prs-41.json"), gh.clone());
         let gh2 = gh.clone();
         prs.on_score(Box::new(move |pr| {
-            let (files, sha) = crate::prs::fetch_files(&gh2, &pr.repo, pr.number).unwrap();
+            let m = crate::prs::fetch_merging(&gh2, &pr.repo, pr.number).unwrap();
+                let (files, sha) = (m.paths(), m.head);
             let mut s = prscore::combine(Some(&prscore::score(&ui())), &prscore::real_score(&pr.title, &files), &sha);
             s.planned = Some("p1#2".into());
             prscore::Scored { score: Some(s), validation: Some(planned_checks()), impact: Some(crate::impact::Impact { sha, ..Default::default() }) }
@@ -721,8 +790,9 @@ mod tests {
         let prs = Prs::at(gh.with_file_name(format!("prs-{n}.json")), gh.to_path_buf());
         let (gh2, roots) = (gh.to_path_buf(), vec![root.to_path_buf()]);
         prs.on_score(Box::new(move |pr| {
-            let (files, sha) = crate::prs::fetch_files(&gh2, &pr.repo, pr.number).unwrap();
-            let impact = crate::impact::of_pr(&gh2, &pr.repo, pr.number, &sha, &roots).unwrap();
+            let m = crate::prs::fetch_merging(&gh2, &pr.repo, pr.number).unwrap();
+            let impact = crate::impact::of_pr(&pr.repo, &m, &roots);
+            let (files, sha) = (m.paths(), m.head);
             let real = prscore::union(&prscore::real_score(&pr.title, &files), &impact.score());
             let mut s = prscore::combine(Some(&prscore::score(&ui())), &real, &sha);
             s.planned = Some("p1#1".into());
@@ -831,7 +901,12 @@ mod tests {
             said.reasons[0] = said.reasons[0].replace(" and 2 more", " and 6 more");
             assert!(said.reasons[0].ends_with(" and 6 more)"), "{said:?}");
         }
-        let real = prscore::real_score("Release the model pacing", &files.map(String::from));
+        // (Its title gives a reason too, on GitHub as here.)
+        let title = "Release the model pacing";
+        let f = prs.gh().with_file_name(format!("pr-{}.json", prs.get(k).unwrap().number));
+        std::fs::write(&f, std::fs::read_to_string(&f).unwrap().replacen(&format!("\"title\":\"PR {}\"", prs.get(k).unwrap().number), &format!("\"title\":\"{title}\""), 1)).unwrap();
+        prs.poll(k);
+        let real = prscore::real_score(title, &files.map(String::from));
         let s = prscore::combine(None, &prscore::union(&real, &said), "g1");
         assert!(s.flags.contains(&"breaking".to_string()) && s.flags.len() > 1 && !s.from_impact, "{s:?}");
         prs.set_impact(k, Some(old));
@@ -1069,5 +1144,209 @@ mod tests {
         let e = AutoMerger::new(prs.clone(), || true).last_look(&prs.get("o/app#12").unwrap(), "h1").unwrap_err();
         assert_eq!(e, "a check it had is missing: 1 of 2 there");
         assert_eq!(AutoMerger::new(prs.clone(), || true).tick(), ["o/app#12"]);
+    }
+
+    /// A real repo behind the fake GitHub: `main`, PR 18 (`lower`, a sign-in file and a
+    /// changed export) and PR 19 stacked on it (`upper`, one file of its own, and one more line
+    /// in a file of the lower one). GitHub says of 19 what `stale` has: once compared with
+    /// where it left its base, it keeps the lower one's files, whatever went in since.
+    struct Stacked {
+        gh: std::path::PathBuf,
+        root: std::path::PathBuf,
+    }
+
+    impl Stacked {
+        fn new(name: &str) -> Stacked {
+            let gh = fake_gh(name);
+            let root = gh.with_file_name("work");
+            let s = Stacked { gh, root };
+            let repo = s.repo();
+            std::fs::create_dir_all(&repo).unwrap();
+            s.git(&["init", "-q", "-b", "main"]);
+            s.put(&[("package.json", "{\"name\": \"shop-api\"}\n"), ("src/total.ts", "export function total(cart: Cart) {\n  return 1;\n}\n\n\n\nexport const last = 1;\n"), ("src/page.ts", "export const page = 1;\n")]);
+            s.git(&["checkout", "-qb", "lower"]);
+            s.put(&[("src/auth/session.ts", "const a = 1;\n"), ("src/total.ts", "export function total(cart: Cart, day: Day) {\n  return 2;\n}\n\n\n\nexport const last = 1;\n")]);
+            s.git(&["checkout", "-qb", "upper"]);
+            s.put(&[("src/banner.ts", "const b = 1;\n"), ("src/total.ts", "export function total(cart: Cart, day: Day) {\n  return 2;\n}\n\n\n\nexport const last = 2;\n")]);
+            s.git(&["checkout", "-q", "main"]);
+            // The dashboard calls what the lower one changes.
+            crate::impact::tests::repo(&s.root, "shop-web", &[("package.json", "{\"dependencies\": {\"shop-api\": \"1\"}}\n"), ("src/cart.ts", "import { total } from 'shop-api';\nshow(total(cart));\n")]);
+            s
+        }
+
+        fn repo(&self) -> std::path::PathBuf {
+            // (Where the fake GitHub looks for commits.)
+            self.gh.with_file_name("repo")
+        }
+
+        fn git(&self, args: &[&str]) -> String {
+            let id = ["-c", "user.name=t", "-c", "user.email=t@shop.test", "-c", "commit.gpgsign=false"];
+            let o = std::process::Command::new("git").arg("-C").arg(self.repo()).args(id).args(args).output().unwrap();
+            assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        }
+
+        fn put(&self, files: &[(&str, &str)]) {
+            for (f, text) in files {
+                let p = self.repo().join(f);
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                std::fs::write(p, text).unwrap();
+            }
+            self.git(&["add", "-A"]);
+            self.git(&["commit", "-qm", "x"]);
+        }
+
+        /// GitHub's answer about PR 19 now: its base's newest commit, and its test merge, of `base` (None: it has none).
+        fn answers(&self, test_merge_of: Option<&str>, mergeable: &str) {
+            let (tip, head) = (self.git(&["rev-parse", "main"]), self.git(&["rev-parse", "upper"]));
+            let made = test_merge_of.map(|b| {
+                self.git(&["checkout", "-q", "--detach", b]);
+                self.git(&["merge", "-q", "--no-ff", "-m", "x", "upper"]);
+                let m = self.git(&["rev-parse", "HEAD"]);
+                let parents: Vec<Value> = [&self.git(&["rev-parse", "HEAD^1"]), &head].map(|p| json!({ "oid": p })).to_vec();
+                self.git(&["checkout", "-q", "main"]);
+                json!({ "oid": m, "parents": { "nodes": parents } })
+            });
+            let v = json!({ "data": { "repository": { "pullRequest": { "state": "OPEN", "mergeable": mergeable, "headRefOid": head, "baseRef": { "target": { "oid": tip } }, "potentialMergeCommit": made } } } });
+            std::fs::write(self.gh.with_file_name("merging-19.json"), v.to_string()).unwrap();
+            std::fs::write(self.gh.with_file_name("tip"), tip).unwrap();
+        }
+
+        /// PR 19 as the daemon finds it: into main, from these answers.
+        fn found(&self, title: &str) -> (Prs, AutoMerger) {
+            serve_api(&self.gh, 19, &["src/banner.ts"], &self.git(&["rev-parse", "upper"]));
+            let f = self.gh.with_file_name("pr-19.json");
+            std::fs::write(&f, std::fs::read_to_string(&f).unwrap().replace("\"PR 19\"", &format!("\"{title}\""))).unwrap();
+            let prs = Prs::at(self.gh.with_file_name("prs.json"), self.gh.clone());
+            let shared = super::super::Shared::new(crate::daemon::state::State::new("off", "test", "test"));
+            let plans = super::super::plans::Plans::at(self.gh.with_file_name("plans.json"), shared, super::super::sendq::SendQueue::open());
+            let (gh, root) = (self.gh.clone(), self.root.clone());
+            prs.on_score(Box::new(move |pr| super::super::score_found(&plans, &gh, pr, &[root.clone()])));
+            prs.found(&[("o/shop-api".into(), 19)], "t7", "api", Some("shop"), true);
+            let root = self.root.clone();
+            let m = AutoMerger::new(prs.clone(), || false).with_roots(move || vec![root.clone()]);
+            (prs, m)
+        }
+    }
+
+    const STACKED: &str = "o/shop-api#19";
+
+    fn flags(prs: &Prs) -> Vec<String> {
+        prs.get(STACKED).unwrap().score.unwrap().flags
+    }
+
+    /// 22 Dec: a phone PR's card warned of the sign-in files and the changed functions of the one it
+    /// had been stacked on, which was merged already: 44 files instead of its 9.
+    #[test]
+    fn a_stacked_pr_loses_the_lower_ones_warnings_when_that_is_merged() {
+        // Merged with a merge commit, or squashed; GitHub's test merge made anew, still of the old base, or none.
+        // Last, GitHub hasn't said yet whether the two merge at all.
+        for (how, test_merge, mergeable) in [("merge", "new", "MERGEABLE"), ("merge", "old", "MERGEABLE"), ("merge", "none", "UNKNOWN"), ("squash", "new", "MERGEABLE"), ("squash", "old", "MERGEABLE"), ("squash", "none", "MERGEABLE"), ("squash", "none", "UNKNOWN")] {
+            let s = Stacked::new(&format!("stacked-{how}-{test_merge}-{mergeable}"));
+            s.answers(Some("main"), "MERGEABLE");
+            let (prs, m) = s.found("A banner");
+            // While the lower one is open, merging this one brings all of it.
+            assert_eq!(flags(&prs), ["breaking", "auth"], "{how} {test_merge}");
+            let i = prs.get(STACKED).unwrap().impact.unwrap();
+            assert!(i.line().contains("changes the signature of total, used by shop-web src/cart.ts:"), "{}", i.line());
+            // The lower one goes in; nothing is pushed here.
+            let old = s.git(&["rev-parse", "main"]);
+            if how == "merge" {
+                s.git(&["merge", "-q", "--no-ff", "-m", "x", "lower"]);
+            } else {
+                // (Another message: with the same one, in the same second, it would be the same commit.)
+                s.git(&["merge", "-q", "--squash", "lower"]);
+                s.git(&["commit", "-qm", "squashed"]);
+                assert_ne!(s.git(&["merge-base", "main", "upper"]), s.git(&["rev-parse", "main"]));
+            }
+            // (After a squash both have the lower one's lines, so a test merge goes through.)
+            s.answers(match test_merge { "new" => Some("main"), "old" => Some(old.as_str()), _ => None }, mergeable);
+            m.tips.lock().unwrap().clear();
+            m.tick();
+            let pr = prs.get(STACKED).unwrap();
+            let i = pr.impact.clone().unwrap();
+            assert_eq!(i.base, s.git(&["rev-parse", "main"]), "{how} {test_merge}");
+            if (how, mergeable) != ("squash", "UNKNOWN") {
+                assert!(!i.breaks() && flags(&prs).is_empty(), "{how} {test_merge}: {} {:?}", i.line(), pr.score);
+            } else {
+                // The two may conflict: a file both changed counts whole. Those only the lower one had are out.
+                assert!(i.breaks() && flags(&prs) == ["breaking"], "{how} {test_merge}: {} {:?}", i.line(), pr.score);
+            }
+            // Read once: the next look asks nothing.
+            let asked = calls(&s.gh).lines().count();
+            m.tick();
+            assert_eq!(calls(&s.gh).lines().count(), asked);
+        }
+    }
+
+    #[test]
+    fn a_pr_that_does_change_sign_in_or_break_a_caller_keeps_its_warnings_when_its_base_moves() {
+        let s = Stacked::new("stacked-real");
+        s.answers(Some("main"), "MERGEABLE");
+        let (prs, m) = s.found("A banner");
+        assert_eq!(flags(&prs), ["breaking", "auth"]);
+        // Another PR goes into main: this one still brings its own changes.
+        s.put(&[("src/other.ts", "export const other = 1;\n")]);
+        s.answers(Some("main"), "MERGEABLE");
+        m.tips.lock().unwrap().clear();
+        m.tick();
+        let pr = prs.get(STACKED).unwrap();
+        assert_eq!(pr.impact.as_ref().unwrap().base, s.git(&["rev-parse", "main"]));
+        assert!(pr.impact.as_ref().unwrap().breaks() && flags(&prs) == ["breaking", "auth"], "{:?}", pr.score);
+        // A break its reviewer reported stands whatever the base does.
+        prs.report_impact(STACKED, "breaks", "the phone app's sync calls total (sync.kt)", "t9").unwrap();
+        s.git(&["merge", "-q", "--no-ff", "-m", "x", "lower"]);
+        s.answers(Some("main"), "MERGEABLE");
+        m.tips.lock().unwrap().clear();
+        m.tick();
+        let pr = prs.get(STACKED).unwrap();
+        assert!(pr.impact.as_ref().unwrap().line().contains("the phone app's sync calls total") && flags(&prs) == ["breaking"], "{:?}", pr.score);
+    }
+
+    #[test]
+    fn a_reason_its_plan_or_its_title_gives_stays_when_its_base_moves() {
+        let s = Stacked::new("stacked-plan");
+        s.answers(Some("main"), "MERGEABLE");
+        let (prs, m) = s.found("Rotate the sign-in tokens");
+        // Its plan had it as a migration too.
+        let mut score = prs.get(STACKED).unwrap().score.unwrap();
+        assert_eq!(score.flags, ["breaking", "auth"]);
+        score.flags.insert(0, "migration".into());
+        score.reasons.insert(0, "a database migration".into());
+        score.planned = Some("p1#1".into());
+        prs.set_score(STACKED, Some(score));
+        s.git(&["merge", "-q", "--no-ff", "-m", "x", "lower"]);
+        s.answers(Some("main"), "MERGEABLE");
+        m.tips.lock().unwrap().clear();
+        m.tick();
+        let pr = prs.get(STACKED).unwrap();
+        assert!(!pr.impact.as_ref().unwrap().breaks());
+        assert_eq!((flags(&prs), pr.score.as_ref().unwrap().planned.as_deref()), (vec!["migration".to_string(), "auth".into()], Some("p1#1")), "{:?}", pr.score);
+    }
+
+    #[test]
+    fn a_pr_github_cant_describe_is_never_merged_and_after_a_while_the_users() {
+        let gh = fake_gh("silent");
+        serve(&gh, 71, "dev", &["src/Cart.tsx"], "s1");
+        let prs = found(&gh, 71, &ui(), true);
+        let k = "o/app#71";
+        pass_all(&prs, k);
+        prs.set_impact(k, Some(crate::impact::Impact { sha: "s1".into(), base: "base0".into(), ..Default::default() }));
+        assert_eq!(prscore::auto_path(&prs.get(k).unwrap(), true), Path::Ready);
+        let m = AutoMerger::new(prs.clone(), || true);
+        // Its base moved, and GitHub has no answer to what merging it changes.
+        std::fs::write(gh.with_file_name("tip"), "base1").unwrap();
+        std::fs::write(gh.with_file_name("merging-71.json"), "{\"data\":{\"repository\":null}}").unwrap();
+        assert!(m.tick().is_empty() && !calls(&gh).contains("pr merge"));
+        // One bad minute makes no card; ten do, and it says why.
+        assert_eq!(prscore::auto_path(&prs.get(k).unwrap(), true), Path::Ready);
+        m.failing.lock().unwrap().insert(k.into(), (crate::history::now_ms() - UNREAD_MS, 0));
+        assert!(m.tick().is_empty());
+        assert_eq!(prscore::auto_path(&prs.get(k).unwrap(), true), Path::Yours("GitHub can't say what merging it changes now".into()));
+        // It answers again: the tower's, and merged against the base as it is.
+        std::fs::remove_file(gh.with_file_name("merging-71.json")).unwrap();
+        m.failing.lock().unwrap().clear();
+        assert_eq!(m.tick(), [k]);
+        assert_eq!(prs.get(k).unwrap().impact.unwrap().base, "base1");
     }
 }
