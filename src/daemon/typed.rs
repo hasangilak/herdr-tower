@@ -290,6 +290,21 @@ pub fn users_turn(terminal: &str) -> bool {
     log().users(terminal, s.prompt_ms)
 }
 
+/// The daemon's: the user talks with this session themselves, as `drive`
+/// asks: its latest prompt is their own, and it is at it, or answered less
+/// than `for_ms` ago. One from before `known_ms` (the daemon wasn't there
+/// to see whose it was) counts as theirs.
+pub fn talking(terminal: &str, now: u64, for_ms: u64, known_ms: u64) -> bool {
+    let Some(s) = super::sessions::registry().get(terminal) else { return false };
+    talks(&s, log().users(terminal, s.prompt_ms), known_ms, now, for_ms)
+}
+
+fn talks(s: &super::sessions::AgentSession, theirs: bool, known_ms: u64, now: u64, for_ms: u64) -> bool {
+    use crate::hc::SessionStatus as S;
+    let last = s.prompt_ms.max(s.said_ms);
+    (theirs || s.prompt_ms < known_ms) && s.prompt_ms > 0 && (matches!(s.state, S::Working | S::Blocked) || now.saturating_sub(last) < for_ms)
+}
+
 /// The task a terminal was started with: the last word of its command line,
 /// when that runs an agent with one (`claude -n web "<task>"`, `cca orca -n web "<task>"`).
 pub fn given_task(t: &serde_json::Value) -> Option<String> {
@@ -312,6 +327,20 @@ pub fn given_task(t: &serde_json::Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_session_the_user_wrote_to_is_theirs_for_a_while() {
+        use crate::hc::SessionStatus as S;
+        let half = crate::drive::TALK_MS;
+        let s = |state: S, prompt_ms: u64, said_ms: u64| super::super::sessions::AgentSession { state, prompt_ms, said_ms, ..Default::default() };
+        let t = 100 * half;
+        assert!(talks(&s(S::Done, t, t + 5_000), true, 0, t + half, half), "they read its answer");
+        assert!(!talks(&s(S::Done, t, t + 5_000), true, 0, t + 5_000 + half, half));
+        assert!(talks(&s(S::Working, t, 0), true, 0, t + 3 * half, half), "it is still at what they asked");
+        assert!(!talks(&s(S::Done, t, t + 5_000), false, 0, t + 6_000, half), "the tower's own instruction");
+        assert!(talks(&s(S::Done, t, t + 5_000), false, t + 1, t + 6_000, half), "nobody saw whose words those were");
+        assert!(!talks(&s(S::Idle, 0, 0), true, t, t, half), "never asked anything");
+    }
 
     const T0: u64 = 1_000_000;
 

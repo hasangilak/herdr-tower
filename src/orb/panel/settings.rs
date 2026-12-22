@@ -13,7 +13,7 @@
 //!   (`tower mac-voice`).
 //! - **Questions it answers for you**: the policy, as before.
 //! - **Pull requests** (`tower automerge`): whether the tower merges
-//!   low-risk PRs into dev itself (off unless the user switches it on).
+//!   reviewed PRs into dev itself (off until the user says so).
 //! - **Follow and Mute**, per open space (the switches each space has at
 //!   its top).
 //! - **Behaviors**: a line, and the way to its view.
@@ -57,12 +57,31 @@ pub(super) fn todo_tools_line(on: bool) -> &'static str {
     }
 }
 
+/// The same, while the user hasn't answered what it covers now
+/// (`prscore::Reach::Asked`; `low_risk`: low-risk PRs are merged meanwhile).
+pub(super) fn auto_merge_asked_line(low_risk: bool) -> &'static str {
+    if low_risk {
+        "Waiting for you: the tower merges low-risk PRs into dev, as before. Switch it on and it merges every PR into dev once its reviewer agrees and its CI passes; what only you decide (a migration, secrets, money, deleted data, anything outside dev, a break nobody has adapted), and every merge into main or prod, still comes to you."
+    } else {
+        "Waiting for you: every PR comes to you to merge. Switch it on and the tower merges PRs into dev itself once their reviewer agrees and their CI passes; what only you decide (a migration, secrets, money, deleted data, anything outside dev, a break nobody has adapted), and every merge into main or prod, still comes to you."
+    }
+}
+
 /// What the auto-merge switch means, in a line.
 pub(super) fn auto_merge_line(on: bool) -> &'static str {
     if on {
-        "The tower merges a PR into dev itself when it is scored low risk (no migration, no breaking change, nothing on the escalate list, read again on its own files), its validation passed (its plan's checks, or those its session reported), its CI checks pass and its reviewer found nothing. Anything that needs review, failing or missing checks, and every merge into main or prod, still comes to you."
+        "The tower merges a PR into dev itself once its reviewer agrees and its CI passes. These still come to you: a database migration, secrets, money, deleting data, a merge that by itself changes production or anything outside dev, a break nobody has adapted, a PR you hold, a check that failed or could have run and didn't, and every merge into main or prod."
     } else {
-        "Off: every PR comes to you to merge. On, the tower merges low-risk PRs into dev itself once their checks pass and their reviewer found nothing; anything that needs review, and every merge into main or prod, still comes to you."
+        "Off: every PR comes to you to merge. On, the tower merges PRs into dev itself once their reviewer agrees and their CI passes; what only you decide (a migration, secrets, money, deleted data, anything outside dev, a break nobody has adapted), and every merge into main or prod, still comes to you."
+    }
+}
+
+/// What the driving switch means, in a line.
+pub(super) fn drive_line(on: bool) -> &'static str {
+    if on {
+        "When every session of a space has stopped short of its goal, its tower hands out the next step, until each thing that counts as done is shown. What only you can decide still comes to you. Stop a single space in its own view."
+    } else {
+        "Off: a space whose sessions have stopped waits for you. On, its tower hands out the next step toward its goal until it is met."
     }
 }
 
@@ -202,6 +221,23 @@ impl Panel {
                 && let Some(full) = this.full.as_mut()
             {
                 full.auto_merge = None;
+            }
+        });
+    }
+
+    /// `tower drive on|off`: switched at once, and back if the tower refuses.
+    fn set_drive(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.running("drive") {
+            return;
+        }
+        if let Some(full) = self.full.as_mut() {
+            full.drive = Some(on);
+        }
+        self.run("drive", vec!["drive".into(), if on { "on" } else { "off" }.into()], cx, |this, result, _| {
+            if result.is_err()
+                && let Some(full) = this.full.as_mut()
+            {
+                full.drive = None;
             }
         });
     }
@@ -529,8 +565,11 @@ impl Panel {
             .collect(),
         );
 
-        // Pull requests: whether the tower merges low-risk ones into dev itself.
-        let said_auto = self.tower.read(cx).s("auto_merge").as_bool().unwrap_or(false);
+        // Pull requests: whether the tower merges reviewed ones into dev itself.
+        // (Asked and not answered: shown off, so that one tap switches on all it covers now.)
+        let merges = self.tower.read(cx).s("auto_merge").as_bool().unwrap_or(false);
+        let asked = self.tower.read(cx).s("auto_merge_asked").as_bool().unwrap_or(false);
+        let said_auto = merges && !asked;
         if let Some(full) = self.full.as_mut()
             && full.auto_merge == Some(said_auto)
         {
@@ -541,12 +580,31 @@ impl Panel {
             "Pull requests",
             vec![
                 seg()
-                    .child(tg("automerge", "Merge low-risk PRs into dev myself", auto_on).on_click(cx.listener(move |this, _, _, cx| this.set_auto_merge(!auto_on, cx))))
+                    .child(tg("automerge", "Merge reviewed PRs into dev for you", auto_on).on_click(cx.listener(move |this, _, _, cx| this.set_auto_merge(!auto_on, cx))))
                     .into_any_element(),
-                para(auto_merge_line(auto_on)),
+                para(if asked && !auto_on { auto_merge_asked_line(merges) } else { auto_merge_line(auto_on) }),
             ]
             .into_iter()
             .chain(self.said("automerge"))
+            .collect(),
+        );
+
+        // Goals: whether the tower drives each space until its goal is met.
+        let said_drive = self.tower.read(cx).s("drive").as_bool().unwrap_or(false);
+        if let Some(full) = self.full.as_mut()
+            && full.drive == Some(said_drive)
+        {
+            full.drive = None;
+        }
+        let drive_on = self.full.as_ref().and_then(|f| f.drive).unwrap_or(said_drive);
+        let goals = card(
+            "Goals",
+            vec![
+                seg().child(tg("drive", "Drive each space to its goal", drive_on).on_click(cx.listener(move |this, _, _, cx| this.set_drive(!drive_on, cx)))).into_any_element(),
+                para(drive_line(drive_on)),
+            ]
+            .into_iter()
+            .chain(self.said("drive"))
             .collect(),
         );
 
@@ -710,7 +768,7 @@ impl Panel {
         // Two by two when the pane has room, else one under another.
         let cols = if self.full.as_ref().map(|f| f.pane_w).unwrap_or(900.0) >= super::window::TWO_COLS_W { 2 } else { 1 };
         let grid = |cards: Vec<AnyElement>| div().w_full().grid().grid_cols(cols).gap(px(12.0)).children(cards).into_any_element();
-        (head, vec![v_flex().w_full().gap(px(12.0)).child(grid(vec![looks, tell, brain, voice, questions, scoring, prs, sessions, bugs, follow, behaviors])).child(phone).child(grid(vec![accounts, setups])).into_any_element()])
+        (head, vec![v_flex().w_full().gap(px(12.0)).child(grid(vec![looks, tell, brain, voice, questions, scoring, prs, goals, sessions, bugs, follow, behaviors])).child(phone).child(grid(vec![accounts, setups])).into_any_element()])
     }
 }
 

@@ -1844,6 +1844,13 @@ pub fn line_now() -> Option<Value> {
     Some(line_view(&b, &room, &path()))
 }
 
+/// Whether a finding waits for the place a bug space holds, as `line_view`
+/// has it: the line plays, Herdr answers, and only room is missing.
+pub fn place_wanted(line: &Value) -> bool {
+    let yes = |k: &str| line[k].as_bool().unwrap_or(false);
+    line["room_full"].is_string() && !yes("paused") && !yes("herdr_down") && !yes("unlisted") && line["queued"].as_array().into_iter().flatten().any(|f| f["stuck"] != true)
+}
+
 /// What `tower finding cap` may set: each None is left as it is.
 #[derive(Debug, Clone, Default)]
 pub struct CapSet<'a> {
@@ -1877,7 +1884,7 @@ fn cap_cmd(set: CapSet) -> Result<Value> {
     if ints.iter().any(|(_, v)| v.is_some()) || memory.is_some() {
         config::Config::write_default_if_missing()?;
         let path = config::config_file();
-        let mut text = std::fs::read_to_string(&path).unwrap_or_default();
+        let mut text = config::read_text(&path)?;
         for (key, v) in ints {
             if let Some(n) = v {
                 text = config::with_table_key(&text, "findings", key, &n.to_string());
@@ -1889,7 +1896,7 @@ fn cap_cmd(set: CapSet) -> Result<Value> {
         if let Err(e) = config::Config::from_text(&text) {
             bail!("config.toml wouldn't read after that change, so it is left as it is: {e}");
         }
-        std::fs::write(&path, text)?;
+        config::write_text(&path, &text)?;
     }
     let c = config::Config::load()?.findings;
     let b = load_from(&path());
@@ -2016,6 +2023,10 @@ pub fn cmd(a: Args) -> Result<()> {
         // The user's: no bug space opens by itself while it is paused.
         "pause" | "play" | "resume" => {
             let on = a.action == "pause";
+            // Started again by the user's word only: a tower on a note of its own (driving a space, say) may not, nor a session.
+            if !on && let Err(e) = crate::users_word(crate::peers::giver()) {
+                bail!("the user paused the bug queue, and it starts again on their word only. {e}");
+            }
             let changed = update_at(&path(), |b| set_paused(b, on, now));
             let b = load_from(&path());
             let n = line(&b).len();
@@ -2924,6 +2935,7 @@ mod tests {
         let room = w.room(&b, 62_000);
         let v = line_view(&b, &room, &p);
         assert_eq!((v["paused"].as_bool(), v["paused_at"].as_u64(), v["full"].as_str(), v["room_full"].is_null()), (Some(true), Some(11_000), Some(PAUSED), true));
+        assert!(!place_wanted(&v));
         // A bug space at work isn't held by it.
         assert_eq!(room.hold_for(&first), None);
         // Play: the first in line opens at the next look...
@@ -2935,6 +2947,13 @@ mod tests {
         assert_eq!((b.paused, b.paused_at, ids(&p)), (false, 0, vec!["f2".to_string()]));
         let v = line_view(&b, &w.room(&b, 66_000), &p);
         assert_eq!((v["paused"].as_bool(), v["full"].as_str(), v["room_full"].as_str()), (Some(false), Some("2 bug spaces at work, at most 2 at once"), Some("2 bug spaces at work, at most 2 at once")));
+        // The place one of them holds is wanted: only while the line plays, somebody waits in it who can open, and Herdr answers.
+        assert!(place_wanted(&v) && !place_wanted(&Value::Null));
+        for (k, x) in [("paused", json!(true)), ("herdr_down", json!(true)), ("unlisted", json!(true)), ("room_full", Value::Null), ("queued", json!([])), ("queued", json!([{ "id": "f2", "stuck": true }]))] {
+            let mut v = v.clone();
+            v[k] = x;
+            assert!(!place_wanted(&v), "{k}");
+        }
         // A book from before plays; a playing one writes no such key.
         let old: Book = serde_json::from_str(r#"{"findings": [], "next": 3}"#).unwrap();
         assert!(!old.paused);

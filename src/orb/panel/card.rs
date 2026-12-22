@@ -398,9 +398,15 @@ fn again(lines: Vec<&Line>) -> String {
         let what = if named.is_empty() { "The tower doesn't know which branch this goes into".to_string() } else { format!("This goes into {}, not into a dev branch", named.join(", ")) };
         return if red { format!("{what}, with something red above. Merge it anyway?") } else { format!("{what}. Merge it?") };
     }
+    // What the one tap takes along of other people's.
+    let with = match lines.iter().filter_map(|l| l.pr.goes_out.as_ref().map(|o| o.others(&l.pr.head_sha))).sum::<usize>() {
+        0 => String::new(),
+        1 => ", with a change of somebody else".into(),
+        n => format!(", with {n} changes of others"),
+    };
     match (bases.is_empty(), red) {
-        (false, true) => format!("This ships to production ({}), with something red above. Merge it anyway?", bases.join(", ")),
-        (false, false) => format!("This ships to production ({}). Go?", bases.join(", ")),
+        (false, true) => format!("This ships to production ({}){with}, with something red above. Merge it anyway?", bases.join(", ")),
+        (false, false) => format!("This ships to production ({}){with}. Go?", bases.join(", ")),
         (true, true) => "Merge it anyway?".into(),
         (true, false) => "Merge it?".into(),
     }
@@ -424,6 +430,15 @@ pub(super) fn pr_facts(l: &Line) -> (Vec<(Tone, String)>, Vec<(Tone, String)>) {
         "pending" => mind.push((Tone::Mind, "Checks are still running".into())),
         "none" => good.push((Tone::Plain, "no checks".into())),
         _ => good.push((Tone::Good, "checks".into())),
+    }
+    // A release: what goes out with it, others' work first.
+    if let Some(c) = crate::to_prod::card(pr) {
+        if c.mind.is_empty() {
+            good.push((Tone::Good, "everything in it is in place".into()));
+        } else {
+            mind.extend(c.mind.into_iter().map(|line| (Tone::Mind, line)));
+            mind.extend(c.ready.map(|line| (Tone::Good, line)));
+        }
     }
     if let Some(r) = pr.review.as_ref() {
         match crate::reviews::chip_at(r, &pr.head_sha) {
@@ -1109,7 +1124,8 @@ impl Panel {
         for a in self.card_answers(d, cx).into_iter().filter(|a| a.why.chars().count() > 90) {
             out.push(detail(if a.pick { "The pick" } else { "Or" }, format!("{}: {}", a.label, a.why)));
         }
-        let auto_on = self.tower.read(cx).s("auto_merge").as_bool().unwrap_or(false);
+        let auto = |k: &str| self.tower.read(cx).s(k).as_bool().unwrap_or(false);
+        let reach = crate::prscore::Reach::of(auto("auto_merge"), auto("auto_merge_asked"));
         for l in lines {
             let many = lines.len() > 1;
             if many {
@@ -1121,7 +1137,10 @@ impl Panel {
             out.extend(l.score().map(|(line, _)| detail("Risk", sentence(&crate::prscore::short(&line)))));
             out.extend(l.pr.validation.as_ref().filter(|v| !v.checks.is_empty()).map(|v| detail("Tests", tests_line(v))));
             out.extend(l.impact().map(|(line, _)| detail("Affects", sentence(&line))));
-            out.extend(crate::prscore::auto_line(&l.pr, auto_on).map(|line| detail("Merging", sentence(&line))));
+            // A release's changes, each by name: the card only counts them.
+            let each = crate::to_prod::card(&l.pr).map(|c| c.each).unwrap_or_default();
+            out.extend(each.into_iter().enumerate().map(|(i, line)| detail(if i == 0 { "Goes out" } else { "" }, line)));
+            out.extend(crate::prscore::auto_line(&l.pr, reach).map(|line| detail("Merging", sentence(&line))));
             if let Some(b) = l.pr.body.as_deref().filter(|b| !b.trim().is_empty()) {
                 out.push(markdown(&l.key, b));
             }
@@ -1456,6 +1475,43 @@ mod tests {
 
     fn offered(lines: &[Line], chained: bool) -> Vec<Answer> {
         merge_answers(lines, super::super::prchip::merge_acts(lines, chained, None))
+    }
+
+    /// The Mac's card draws its own lines, not the merge's warnings: a release's have to be among them.
+    #[test]
+    fn a_releases_card_says_what_goes_out_with_it() {
+        use crate::to_prod::{FOLLOWED, GoesOut, ON_DEV, OTHERS, Out, Point};
+        let release = |goes_out: Option<GoesOut>| {
+            let mut l = line(30, "main", "passing", Step::Idle);
+            (l.pr.head, l.pr.head_sha, l.pr.goes_out) = ("dev".into(), "h1".into(), goes_out);
+            l
+        };
+        let out = |number: u64, whose: &str| Out { sha: format!("m{number}"), number, title: format!("change {number}"), whose: whose.into(), author: "teammate-a".into(), ..Default::default() };
+        let of = |changes: Vec<Out>| Some(GoesOut { sha: "h1".into(), changes, ..Default::default() });
+        let unchecked = Out { missing: vec![Point { kind: ON_DEV.into(), what: String::new() }], ..out(3, FOLLOWED) };
+        let l = release(of(vec![out(1, FOLLOWED), out(2, OTHERS), unchecked]));
+        let (_, mind) = pr_facts(&l);
+        let said: Vec<(Tone, &str)> = mind.iter().map(|(t, s)| (*t, s.as_str())).collect();
+        assert_eq!(said, [
+            (Tone::Mind, "Somebody else's change goes out with it: #2 \u{201c}change 2\u{201d} (teammate-a)."),
+            (Tone::Mind, "1 change: nothing checked on dev after the merge."),
+            (Tone::Good, "Everything else in it is in place: 1 change, reviewed and checked on dev, nothing for you to decide."),
+        ]);
+        assert_eq!(again(vec![&l]), "This ships to production (main), with a change of somebody else. Go?");
+        assert_eq!(again(vec![&release(of(vec![out(2, OTHERS), out(4, OTHERS)]))]), "This ships to production (main), with 2 changes of others. Go?");
+        // All of it in place: a word, and nothing to mind.
+        let (good, mind) = pr_facts(&release(of(vec![out(1, FOLLOWED)])));
+        assert!(mind.is_empty() && good.contains(&(Tone::Good, "everything in it is in place".to_string())), "{good:?} {mind:?}");
+        // Not read yet, or read before the last push: it says that, not nothing.
+        let mut pushed = release(of(vec![out(2, OTHERS)]));
+        pushed.pr.head_sha = "h2".into();
+        for l in [release(None), pushed] {
+            let (_, mind) = pr_facts(&l);
+            assert!(mind.len() == 1 && mind[0].1.contains("still reading what goes out"), "{mind:?}");
+            assert_eq!(again(vec![&l]), "This ships to production (main). Go?");
+        }
+        // No release: nothing of it.
+        assert!(pr_facts(&line(1, "main", "passing", Step::Idle)).1.is_empty());
     }
 
     #[test]

@@ -142,7 +142,7 @@ impl Panel {
         self.act(cx, |a| if unhold { a.held.remove(&held_id) } else { a.held.insert(held_id) });
         let (id2, words) = (id.to_string(), words.to_string());
         let task = cx.background_executor().spawn(async move {
-            crate::protocol::send(&crate::protocol::Request::Hold { id: id2, reason: words, unhold, by: "mac".into(), from: None })
+            crate::protocol::send(&crate::protocol::Request::Hold { id: id2, reason: words, unhold, by: "mac".into(), from: Some(crate::peers::PRESSED.into()) })
         });
         let id3 = id.to_string();
         cx.spawn(async move |this, cx| {

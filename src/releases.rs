@@ -116,6 +116,9 @@ pub struct Change {
     pub release: Option<u64>,
     /// Merged straight into prod, not through dev (against the user's rule).
     pub skipped_dev: bool,
+    /// GitHub says that dev's latest deploy doesn't have it (not only that it couldn't say).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub not_on_dev: bool,
 }
 
 /// A release to prod, and what of the space it carried.
@@ -146,8 +149,14 @@ pub struct RepoTrack {
     pub changes: Vec<Change>,
     /// Newest first; an open one first of all.
     pub releases: Vec<Release>,
+    /// It has release PRs at all, whatever they carried: its dev goes to a prod.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ships: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deployed: Option<Deployed>,
+    /// Its dev is broken by a merge of the tower's, which merges nothing but the repair into it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub held: Option<crate::dev_health::Hold>,
 }
 
 /// A space's release track.
@@ -220,13 +229,17 @@ pub fn track(space: &str, prs: &[Pr], releases: &[ReleasePr], deployed: &BTreeMa
                             c.released_ms = r.merged_ms;
                             "released".into()
                         }
-                        None => match &dep {
-                            Some(d) if !commit.is_empty() && git.contains(&repo, commit, &d.sha) == Some(true) => {
-                                c.deployed_ms = Some(d.at_ms);
-                                "deployed".into()
+                        None => {
+                            let there = dep.as_ref().filter(|_| !commit.is_empty()).and_then(|d| Some((git.contains(&repo, commit, &d.sha)?, d.at_ms)));
+                            c.not_on_dev = there.is_some_and(|(has, _)| !has);
+                            match there {
+                                Some((true, at)) => {
+                                    c.deployed_ms = Some(at);
+                                    "deployed".into()
+                                }
+                                _ => "merged".into(),
                             }
-                            _ => "merged".into(),
-                        },
+                        }
                     }
                 }
                 _ => "closed".into(),
@@ -255,7 +268,7 @@ pub fn track(space: &str, prs: &[Pr], releases: &[ReleasePr], deployed: &BTreeMa
         releases.reverse();
         // A landed release that carried nothing of this space isn't the space's.
         releases.retain(|r| r.state != "merged" || !r.carried.is_empty());
-        out.repos.push(RepoTrack { repo, dev, prod, changes, releases, deployed: dep });
+        out.repos.push(RepoTrack { repo, dev, prod, changes, releases, ships: !rels.is_empty(), deployed: dep, held: None });
     }
     out
 }
@@ -286,7 +299,8 @@ impl RepoTrack {
     /// change that skipped dev.
     pub fn lines(&self, now: u64) -> Vec<String> {
         let nums = |list: &[u64]| list.iter().map(|n| format!("#{n}")).collect::<Vec<_>>().join(", ");
-        let mut out: Vec<String> = self.on_prod().into_iter().map(|(at, list)| format!("On {} since {}: {}", self.prod, when(at, now), nums(&list))).collect();
+        let mut out: Vec<String> = self.held.iter().map(|h| h.line(&self.dev, now)).collect();
+        out.extend(self.on_prod().into_iter().map(|(at, list)| format!("On {} since {}: {}", self.prod, when(at, now), nums(&list))));
         let dev: Vec<u64> = self.on_dev_not_prod().iter().map(|c| c.number).collect();
         if !dev.is_empty() {
             out.push(format!("On {}, not on {}: {}", self.dev, self.prod, nums(&dev)));
@@ -352,6 +366,9 @@ impl Track {
         }
         if open > 0 && parts.is_empty() {
             parts.push(format!("{open} PR{} open", if open == 1 { "" } else { "s" }));
+        }
+        if let Some((r, h)) = self.repos.iter().filter_map(|r| Some((r, r.held.as_ref()?))).min_by_key(|(_, h)| h.since_ms) {
+            parts.push(format!("{} held since {}", r.dev, when(h.since_ms, now)));
         }
         parts.join(" · ")
     }
@@ -567,6 +584,28 @@ pub(crate) mod tests {
         assert_eq!(v["summary"], t.summary(now));
     }
 
+    /// That dev hasn't got a change is said only when Git says so, not when nobody could tell.
+    #[test]
+    fn not_on_dev_is_said_only_when_it_is_known() {
+        struct Says(Option<bool>);
+        impl Git for Says {
+            fn contains(&self, _: &str, _: &str, _: &str) -> Option<bool> {
+                self.0
+            }
+        }
+        let one = pr(1, "dev", "merged", "m1", Some(5));
+        let dep: BTreeMap<String, Deployed> = [(one.repo.clone(), Deployed { sha: "d1".into(), at_ms: 9, ..Default::default() })].into();
+        let of = |p: &Pr, dep: &BTreeMap<String, Deployed>, says: Option<bool>| {
+            let c = track("checkout", std::slice::from_ref(p), &[], dep, &Says(says), 10).repos.remove(0).changes.remove(0);
+            (c.stage, c.not_on_dev, c.deployed_ms)
+        };
+        assert_eq!(of(&one, &dep, Some(true)), ("deployed".into(), false, Some(9)));
+        assert_eq!(of(&one, &dep, Some(false)), ("merged".into(), true, None));
+        assert_eq!(of(&one, &dep, None), ("merged".into(), false, None), "GitHub didn't answer");
+        assert_eq!(of(&one, &BTreeMap::new(), Some(false)), ("merged".into(), false, None), "no deploy is known");
+        assert_eq!(of(&pr(1, "dev", "open", "", None), &dep, Some(false)), ("open".into(), false, None));
+    }
+
     #[test]
     fn a_change_straight_into_main_is_on_prod_and_said_against_the_rule() {
         let (dir, [m829, ..]) = scratch();
@@ -580,6 +619,13 @@ pub(crate) mod tests {
         assert!(lines.contains(&"#850 went to main without dev first, against the dev-then-prod rule".to_string()), "{lines:?}");
         assert!(lines.contains(&"On dev, not on main: #829".to_string()), "{lines:?}");
         assert_eq!(t.summary(now), format!("prod {} · 1 on dev", when(now - 5 * MIN, now)));
+        // Its dev is held: first of all, and in the summary.
+        let mut held = t.clone();
+        held.repos[0].held = Some(crate::dev_health::Hold { since_ms: now - 10 * MIN, why: "#829 broke it (Deploy fails)".into() });
+        let at = when(now - 10 * MIN, now);
+        assert_eq!(held.view(now)["repos"][0]["lines"][0], format!("dev has been held since {at}, because #829 broke it (Deploy fails)"));
+        assert_eq!(held.summary(now), format!("{} · dev held since {at}", t.summary(now)));
+        assert_eq!(held.repos[0].lines(now)[1..], lines[..]);
         // Another space's PRs aren't this one's.
         assert!(track("other", &prs, &[], &BTreeMap::new(), &g, now).repos.is_empty());
     }

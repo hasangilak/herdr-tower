@@ -125,6 +125,9 @@ pub struct Review {
     /// for commits pushed after it ("": its first).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub again_from: String,
+    /// Why nobody reads what was pushed since it agreed; empty: somebody does.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub unread: String,
     pub space: String,
     /// The session that opened the PR: its address and name.
     pub owner: String,
@@ -159,6 +162,10 @@ pub struct Review {
     /// The decision raised when it got stuck.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decision: Option<String>,
+    /// The decision raised when nobody had touched what its reviewer found
+    /// for a day (`UNTOUCHED_MS`), until somebody does.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub untouched: Option<String>,
     pub created_ms: u64,
     pub updated_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -168,6 +175,9 @@ pub struct Review {
     /// meanwhile, never ended for not having opened.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub waits: String,
+    /// Its reviewer stopped without a word and another took over: once, then it is the user's.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub replaced: bool,
     pub steps: Vec<Step>,
 }
 
@@ -183,12 +193,22 @@ impl Review {
             line: String::new(),
             sha: if self.status == Status::Agreed { self.agreed_on().to_string() } else { String::new() },
             base: self.base.clone(),
+            why: if self.status == Status::Ended { self.line.clone() } else { String::new() },
         };
+        if self.status == Status::Agreed && !self.unread.is_empty() {
+            (b.status, b.sha, b.why) = (Status::Ended.word().into(), String::new(), self.unread.clone());
+        }
         b.line = match self.waiting() {
             true => format!("Review waits to open: {}", self.waits),
             false => chip_line(&b),
         };
         b
+    }
+
+    /// No reviewer is on it: the next one opens in its place.
+    fn nobody(&mut self) {
+        (self.reviewer, self.reviewer_name, self.reviewer_created_ms) = (String::new(), String::new(), None);
+        (self.folder, self.checkout_of) = (String::new(), String::new());
     }
 
     /// Its reviewer waits for room to open (`waits`).
@@ -222,11 +242,23 @@ impl Review {
         self.status == Status::Agreed && !head.is_empty() && !self.agreed_on().is_empty() && self.agreed_on() != head
     }
 
+    /// Its reviewer found something a day ago, and since then came no
+    /// commit, no word of the PR's session and no other report: with the
+    /// session stopped, nobody would hear of it. Once for each stand-still.
+    pub fn left_alone(&self, now: u64) -> bool {
+        self.status == Status::Changes && self.untouched.is_none() && now.saturating_sub(self.updated_ms) >= UNTOUCHED_MS
+    }
+
     /// `PR #12 (o/app)`.
     pub fn short(&self) -> String {
         format!("PR #{} ({})", self.number, self.repo)
     }
 }
+
+/// What a reviewer found and nobody touches for this long comes to the user.
+pub const UNTOUCHED_MS: u64 = 24 * 60 * 60_000;
+/// That step of a review.
+const UNTOUCHED: &str = "untouched";
 
 /// Two commits the same: equal, or one the other's short form (7 or more).
 pub fn same_commit(a: &str, b: &str) -> bool {
@@ -258,6 +290,9 @@ pub struct Brief {
     /// The branch it was reviewed for ("": not known).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub base: String,
+    /// Why it ended without agreement ("": it didn't).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub why: String,
 }
 
 impl Brief {
@@ -320,7 +355,8 @@ pub fn merge_warning(b: &Brief) -> Option<String> {
         Status::Reviewing => format!("The review isn't agreed: the reviewer checks the fixes (after round {}).", b.rounds),
         Status::Changes => format!("The review isn't agreed: {} critical issue{} open, round {}.", b.critical, if b.critical == 1 { "" } else { "s" }, b.rounds),
         Status::Stuck => format!("The review isn't agreed: the reviewer and the owner disagree after {} rounds.", b.rounds),
-        Status::Ended => "Its review ended without agreement.".to_string(),
+        Status::Ended if b.why.is_empty() => "Its review ended without agreement.".to_string(),
+        Status::Ended => format!("Its review ended without agreement: {}.", b.why.trim_end_matches('.')),
     };
     Some(s)
 }
@@ -444,9 +480,15 @@ pub fn instructions(r: &Review, goal: &str, done_when: &str, checkout: Option<&D
             now = if r.head_sha.is_empty() { "HEAD" } else { &r.head_sha },
         )
     };
+    let took_over = if r.replaced {
+        let found = r.steps.iter().rev().find(|s| s.what == "report").map(|s| format!(" It had reported: \"{}\"{}.", s.text, if r.fixed.is_empty() { String::new() } else { format!("; the owner since: \"{}\"", r.fixed) })).unwrap_or_default();
+        format!("You take over: its first reviewer stopped without a word.{found} Whatever you find, end with a report or an agreement (below): the PR waits for it.\n\n")
+    } else {
+        String::new()
+    };
     format!(
         "[tower] You are the reviewer of PR #{n} in {repo}{title}{branches}: {url}. The session that opened it is its owner: {owner} ({addr}), in the space \"{space}\".{goal}\n\n\
-{again}{place}\n\n\
+{took_over}{again}{place}\n\n\
 Review it for CRITICAL issues only:\n\
 - wrong behaviour against the ticket or the space's goal;\n\
 - a crash;\n\
@@ -468,6 +510,25 @@ Never merge, close or push; never edit, commit or change the owner's code or bra
         addr = r.owner,
         space = r.space,
     )
+}
+
+/// What the reviewer of a PR into dev that the tower merges itself is told
+/// on top (`crate::into_dev`): what it rules on, and the checks left for dev.
+pub fn into_dev_lines(pr: &crate::prs::Pr) -> String {
+    let key = pr.key();
+    let mut s = format!(
+        "\n\nThis PR goes into {}, and the tower merges it itself once you agree and its CI passes: nobody looks at it after you.",
+        pr.base
+    );
+    let due = crate::into_dev::rule_lines(pr, "tower");
+    if !due.is_empty() {
+        s += &format!(" {}", due.replacen("The tower merges this PR into dev itself once you agree, unless it does something that stays the user's. It", "Unless it does something that stays the user's: the tower", 1).trim_end());
+    }
+    s += &format!("\n{}", crate::into_dev::add_line(pr, "tower"));
+    s += &format!(
+        "\nJust before you agree, look at tower review show {key}: `to_rule` is what you still have to rule on (agreeing is refused until you have), and `on_dev` the checks its session left for dev, after the merge. One of those that can run before the merge: tower review holds {key} <check> \"<how it can run now>\" (it then holds the merge until it passed)."
+    );
+    s
 }
 
 /// A review's line once its PR was pushed to under review: the head it is
@@ -516,6 +577,25 @@ pub fn owner_note(r: &Review) -> String {
         addr = r.reviewer,
         key = r.key,
     )
+}
+
+/// The decision about a finding nobody touched for a day (`Review::left_alone`):
+/// its answers go to the PR's session.
+pub fn untouched_decision(r: &Review) -> (String, String, Vec<crate::decisions::Opt>) {
+    let on = r.line.trim().trim_end_matches('.');
+    let on = if on.is_empty() { format!("{} critical issue{}", r.critical, if r.critical == 1 { "" } else { "s" }) } else { crate::agenda::clip(on, 160) };
+    let name = |n: &str, a: &str| if n.is_empty() { a.to_string() } else { format!("{n} ({a})") };
+    let title = format!("For a day nobody has fixed what the reviewer found in PR #{} ({}): {on}", r.number, r.repo);
+    let detail = format!("{}\nIts session, {}, has stopped without a fix or a word. The reviewer is {}. The PR isn't merged meanwhile.", r.url, name(&r.owner_name, &r.owner), name(&r.reviewer_name, &r.reviewer));
+    let about = format!("About the review of PR #{} ({})", r.number, r.repo);
+    let opt = |label: &str, why: &str, pick: bool, text: String| crate::decisions::Opt { label: label.into(), why: why.into(), pick, text, ..Default::default() };
+    let (n, repo, key) = (r.number, &r.repo, &r.key);
+    let options = vec![
+        opt("Have it fixed", "its session fixes it now, and its reviewer looks again", true, format!("{about}: the user wants it fixed. Fix what the reviewer found, push, and run tower review fixed {key} \"<what you changed>\".")),
+        opt("Close the PR", "the change isn't wanted any more", false, format!("{about}: the user doesn't want the change any more. Close it (gh pr close {n} --repo {repo}).")),
+        opt("Leave it", "it stays open and unmerged", false, format!("{about}: the user leaves it as it is for now: nothing to do.")),
+    ];
+    (title, detail, options)
 }
 
 /// The decision for a review stuck after `ROUNDS` rounds: its line, what
@@ -899,6 +979,7 @@ impl Book {
         let short = |s: &str| s.chars().take(7).collect::<String>();
         let line = format!("new commits since the agreement on {}: reviewed again at {}", short(was.agreed_on()), short(&pr.head_sha));
         r.again_from = was.agreed_on().to_string();
+        r.unread = String::new();
         r.head_sha = pr.head_sha.clone();
         if !pr.base.is_empty() {
             r.base = pr.base.clone();
@@ -910,12 +991,27 @@ impl Book {
         r.fixed = String::new();
         r.decision = None;
         r.ended_ms = None;
-        (r.reviewer, r.reviewer_name, r.reviewer_created_ms) = (String::new(), String::new(), None);
-        (r.folder, r.checkout_of) = (String::new(), String::new());
+        r.replaced = false;
+        r.nobody();
         if !pr.title.is_empty() {
             r.title = pr.title.clone();
         }
         r.step("reopened", "", None, &line, now);
+        Some((was, r.clone()))
+    }
+
+    /// The reviewer at `reviewer` stopped without a word: another takes its
+    /// place, once. What it was, and what it is now; None when it had one
+    /// replaced already, or that reviewer isn't on it any more.
+    pub fn replace(&mut self, key: &str, reviewer: &str, line: &str, now: u64) -> Option<(Review, Review)> {
+        let r = self.get_mut(key)?;
+        if r.replaced || r.status != Status::Reviewing || r.reviewer != reviewer {
+            return None;
+        }
+        let was = r.clone();
+        r.replaced = true;
+        r.nobody();
+        r.step("replaced", "tower", None, line, now);
         Some((was, r.clone()))
     }
 
@@ -932,11 +1028,37 @@ impl Book {
         Some(r.clone())
     }
 
+    /// Agreed, then pushed to, and nobody is asked again (`why`): the PR
+    /// shows it as ended, and it is kept, for its space may review again.
+    pub fn unread(&mut self, key: &str, why: &str) -> Option<Review> {
+        let r = self.get_mut(key).filter(|r| r.status == Status::Agreed && r.unread != why)?;
+        r.unread = why.to_string();
+        Some(r.clone())
+    }
+
     /// The decision raised about it.
     pub fn decided(&mut self, key: &str, id: &str) {
         if let Some(r) = self.get_mut(key) {
             r.decision = Some(id.to_string());
         }
+    }
+
+    /// The decision raised because nobody touched what its reviewer found ("": none could be).
+    pub fn left(&mut self, key: &str, id: &str, now: u64) {
+        if let Some(r) = self.get_mut(key) {
+            r.step(UNTOUCHED, "", None, "nobody touched what its reviewer found for a day: the user was asked", now);
+            r.untouched = Some(id.to_string());
+        }
+    }
+
+    /// Somebody did since (a commit, a word, a report), or its review is
+    /// over: that decision, not needed any more.
+    pub fn touched(&mut self, key: &str) -> Option<String> {
+        let r = self.get_mut(key)?;
+        if r.status == Status::Changes && r.steps.last().is_some_and(|s| s.what == UNTOUCHED || s.what == "owner") {
+            return None;
+        }
+        r.untouched.take()
     }
 
     /// The newest `KEEP_OVER` that are over, every one that isn't, and every

@@ -898,6 +898,11 @@ impl SendQueue {
         self.add_note_as(h, session, text, false, Some(key))
     }
 
+    /// Whether a note whose key begins with `kind` is there for `session`.
+    pub fn waits(&self, session: &str, kind: &str) -> bool {
+        self.lock().items.iter().any(|i| i.session == session && i.key.as_deref().is_some_and(|k| k.starts_with(kind)))
+    }
+
     /// What a keyed note says as it goes in: `f(key, session)`.
     pub fn on_send(&self, f: FreshFn) {
         *self.fresh.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
@@ -1254,7 +1259,19 @@ impl SendQueue {
             }
             ready
         };
+        let fresh = self.fresh.lock().unwrap_or_else(|e| e.into_inner()).clone();
         for item in ready {
+            // (A drive's: stopped meanwhile?)
+            if let (Some(k), Some(f)) = (&item.key, &fresh)
+                && let Fresh::Drop(why) = f(k, "")
+            {
+                let mut b = self.lock();
+                b.items.retain(|i| i.id != item.id);
+                b.cancelled.insert(item.id);
+                let _ = self.save(&b);
+                eprintln!("[queue] #{} not started: {why}", item.id);
+                continue;
+            }
             let result = h.start(&item.start);
             let mut b = self.lock();
             let now = crate::history::now_ms();
@@ -1353,6 +1370,15 @@ impl SendQueue {
     /// The delivery `id` was typed in while its session worked (it reads it when that turn ends).
     pub fn typed_while_working(&self, id: u64) -> bool {
         self.lock().delivered.iter().any(|d| d.id == id && d.busy)
+    }
+
+    /// `id` is looked at again as it goes in, as `key` (`on_send`).
+    pub fn set_key(&self, id: u64, key: &str) {
+        let mut b = self.lock();
+        if let Some(i) = b.items.iter_mut().find(|i| i.id == id) {
+            i.key = Some(key.to_string());
+            let _ = self.save(&b);
+        }
     }
 
     /// Takes one out by hand (the only way one leaves undelivered).
@@ -2089,6 +2115,19 @@ pub fn waiting_counts() -> BTreeMap<String, usize> {
 /// What waits for each session, in order (sessions to start aside).
 pub fn waiting_lines() -> BTreeMap<String, Vec<super::state::WaitingLine>> {
     RUNNING.get().map(|q| q.lock().lines()).unwrap_or_default()
+}
+
+/// Takes these out, unless they are going in right now: what each was, "to web: …".
+pub fn take_back(ids: &[u64]) -> Vec<String> {
+    let Some(q) = RUNNING.get() else { return vec![] };
+    ids.iter().filter_map(|id| q.cancel(*id).ok()).map(|i| format!("to {}: {}", i.name, i.text)).collect()
+}
+
+/// Those of them that still wait.
+pub fn still_queued(ids: &[u64]) -> Vec<u64> {
+    let Some(q) = RUNNING.get() else { return vec![] };
+    let b = q.lock();
+    ids.iter().copied().filter(|id| b.items.iter().any(|i| i.id == *id)).collect()
 }
 
 pub fn wire(w: Wiring) {
@@ -3224,6 +3263,80 @@ mod tests {
         assert!(items.iter().any(|i| i.id == work && i.parked == Some(ParkWhy::Gone)));
         assert!(items.iter().any(|i| i.quiet && i.session == "t1" && i.text.contains("Your message to t2-name (t2) was not delivered")));
         assert_eq!(h.peers().len(), 1);
+    }
+
+    /// 19 Dec: a PR's session was asked how it validated it while it worked;
+    /// its ten minutes ran out in the queue. They start as it goes in, and it
+    /// isn't put at all once the PR is merged.
+    #[test]
+    fn the_validation_question_starts_its_clock_as_it_goes_in() {
+        let ask = |tag: &str, n: u64, status: &str| {
+            let (h, (q, dir)) = (Fake::default(), queue());
+            h.set("t7", status);
+            let (gh, prs, _) = super::super::automerge::tests::unplanned(tag, n, "dev", &["src/Cart.tsx"]);
+            let p = prs.clone();
+            q.on_send(Arc::new(move |k: &str, _: &str| super::super::fresh_ask(&p, k)));
+            q.add_keyed_note_with(&h, "t7", "how did you validate it?", &format!("{}o/app#{n}", crate::prs::ASK_KEY)).unwrap();
+            (h, q, prs, gh, dir)
+        };
+        let told = |prs: &crate::prs::Prs, n: u64| prs.get(&format!("o/app#{n}")).unwrap().validation_told_ms;
+        let (h, q, prs, _, _dir) = ask("ask-busy", 21, "working");
+        q.tick(&h);
+        assert_eq!((h.sent().len(), told(&prs, 21)), (0, 0), "it works: not read yet");
+        h.set("t7", "done");
+        q.tick(&h);
+        q.tick(&h);
+        assert_eq!(h.sent().len(), 1);
+        let at = told(&prs, 21);
+        assert!(at > 0);
+        // Its asking, noted after a free session has read it, keeps when that was.
+        prs.ask_validation("o/app#21");
+        assert_eq!(told(&prs, 21), at);
+
+        // Merged while it waited: dropped.
+        let (h, q, prs, gh, _dir) = ask("ask-merged", 22, "working");
+        crate::prs::tests::serve(&gh, 22, "MERGED", serde_json::json!([]), "h1");
+        prs.poll("o/app#22");
+        assert_eq!(prs.get("o/app#22").unwrap().state, "merged");
+        h.set("t7", "done");
+        q.tick(&h);
+        q.tick(&h);
+        assert!(h.sent().is_empty() && q.lock().items.is_empty(), "{:?}", h.sent());
+    }
+
+    /// What prod needs of a change, asked through the queue: never into a
+    /// turn, once, and again only when the send itself failed.
+    #[test]
+    fn what_prod_needs_is_asked_between_turns_and_once() {
+        use crate::daemon::prod_ask::tests::{NOW, shop};
+        let ((ask, hands, store), (q, _d), h) = (shop("sendq", &[crate::prod_ask::tests::unseen(1)]), queue(), Fake::default());
+        let a = ask.clone();
+        q.on_send(Arc::new(move |k: &str, session: &str| a.fresh(k, session, NOW)));
+        // It has worked for hours, long enough for another session's message to be typed in.
+        h.set("t1", "working");
+        h.runs("t1", "claude-code", crate::history::now_ms() - 180 * 60_000);
+        *h.minutes.lock().unwrap() = 10;
+        let (key, text) = (format!("{}t1:{NOW}", crate::prod_ask::KEY), "as it was queued");
+        q.add_keyed_note_with(&h, "t1", text, &key).unwrap();
+        assert!(q.waits("t1", crate::prod_ask::KEY) && !q.waits("t2", crate::prod_ask::KEY) && !q.waits("t1", "review-push:"));
+        for _ in 0..3 {
+            q.tick(&h);
+        }
+        assert!(h.sent().is_empty(), "not into its turn");
+        // Herdr doesn't take it at first: it stays, and goes in once.
+        h.set("t1", "done");
+        *h.send_fails.lock().unwrap() = true;
+        q.tick(&h);
+        assert!(h.sent().is_empty() && q.waits("t1", crate::prod_ask::KEY));
+        *h.send_fails.lock().unwrap() = false;
+        for _ in 0..3 {
+            q.tick(&h);
+        }
+        let sent = h.sent();
+        assert!(sent.len() == 1 && sent[0].contains("validate o/shop#1 dev"), "{sent:?}");
+        assert!(!q.waits("t1", crate::prod_ask::KEY) && store.get("o/shop#1").unwrap().for_prod.unwrap().asked_ms == NOW);
+        ask.look(NOW + 90_000);
+        assert!(!super::super::prod_ask::Hands::waits(&*hands, "t1"));
     }
 
     /// 26 Nov (a launched film space): the bug rule, queued as a note

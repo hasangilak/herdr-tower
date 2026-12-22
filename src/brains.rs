@@ -453,8 +453,8 @@ pub fn with_setting(text: &str, model: Option<&str>, effort: Option<&str>) -> Re
 pub fn set(model: Option<&str>, effort: Option<&str>) -> Result<()> {
     Config::write_default_if_missing()?;
     let path = config::config_file();
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
-    std::fs::write(&path, with_setting(&text, model, effort)?)?;
+    let text = config::read_text(&path)?;
+    config::write_text(&path, &with_setting(&text, model, effort)?)?;
     Ok(())
 }
 
