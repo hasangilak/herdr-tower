@@ -420,22 +420,25 @@ mod tests {
     #[test]
     fn up_from_a_prompt_over_a_restart_is_an_end_only_after_work() {
         let path = std::env::temp_dir().join(format!("tower-watch-worked-{}.json", std::process::id()));
-        for (then, worked, now, turn, owed) in [
-            (Some(0), false, "idle", 0, false),
-            (Some(0), false, "done", 1, true),
-            (Some(4), false, "idle", 4, false),
-            (Some(4), true, "idle", 4, true),
-            (Some(0), false, "blocked", 0, true),
-            (None, false, "idle", 0, false),
-            (None, false, "idle", 2, true),
+        for (last, then, worked, now, turn, owed) in [
+            ("blocked", Some(0), false, "idle", 0, false),
+            ("blocked", Some(0), false, "done", 1, true),
+            ("blocked", Some(4), false, "idle", 4, false),
+            ("blocked", Some(4), true, "idle", 4, true),
+            ("blocked", Some(0), false, "blocked", 0, true),
+            ("blocked", None, false, "idle", 0, false),
+            ("blocked", None, false, "idle", 2, true),
+            // At work when it was last seen: the end of that turn, whatever its count says.
+            ("working", Some(4), false, "done", 4, true),
+            ("idle", Some(4), false, "idle", 4, false),
         ] {
             let mut b = Book::default();
-            b.watches.insert("t5".into(), Watch { turn: then, worked, ..watch("paint the boat shed", "blocked") });
-            b.seen.insert("t5".into(), "blocked".into());
+            b.watches.insert("t5".into(), Watch { turn: then, worked, ..watch("paint the boat shed", last) });
+            b.seen.insert("t5".into(), last.into());
             b.save_to(&path);
             let b = Book::load_from(&path);
             let now = BTreeMap::from([("t5".to_string(), Now { live: true, status: now.into(), created_ms: None, turn: Some(turn) })]);
-            assert_eq!(reconcile(&b, &[], &now, |_| true).len(), usize::from(owed), "{then:?} {worked} {now:?}");
+            assert_eq!(reconcile(&b, &[], &now, |_| true).len(), usize::from(owed), "{last} {then:?} {worked} {now:?}");
         }
         // As a tower wrote it that didn't keep whether it worked: the end of its turn is owed.
         std::fs::write(&path, r#"{"watches":{"t5":{"note":"paint the boat shed","since_ms":1,"last":"blocked","turn":3}},"seen":{"t5":"blocked"}}"#).unwrap();
