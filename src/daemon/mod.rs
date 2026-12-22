@@ -362,9 +362,9 @@ pub fn run() -> Result<()> {
     {
         let (r, p) = (reviews.clone(), prs.clone());
         sendq.on_send(std::sync::Arc::new(move |key: &str, session: &str| {
-            // A step a space's tower handed out on a drive note: not once the user stopped that space.
-            if let Some(space) = key.strip_prefix(crate::drive::KEY) {
-                return missions::driver().and_then(|d| d.halted(space, session)).map_or(sendq::Fresh::Keep, sendq::Fresh::Drop);
+            // A step a tower handed out on a note: may it still go (`drive::Driver::fresh`)?
+            if key.starts_with(crate::drive::KEY) {
+                return missions::driver().map_or_else(|| sendq::Fresh::Wait("the tower has only just started".into()), |d| d.fresh(key, session));
             }
             if key.starts_with(crate::prs::ASK_KEY) { fresh_ask(&p, key) } else { r.fresh_push(key, session) }
         }));
@@ -1011,14 +1011,17 @@ fn aftercare(sendq: sendq::SendQueue, shared: state::Shared, decisions: decision
 
 /// Whether `who` may give this `tower drive` command. Driving a space the user
 /// stopped goes on by their word only; so does their stop, but a caller that
-/// can't be named may stop one (that only adds a wait). What a space's tower
+/// can't be named may stop one (that only adds a wait), and so may a tower that
+/// took the user's words in the middle of a note's turn (`took`): "leave this
+/// until next week" is a stop, whatever its turn began with. What a space's tower
 /// says of its goal is nobody's who can't be named. (A session's is refused by
 /// the driver, which says what it can do instead.)
-fn may_drive(action: &str, who: &crate::peers::Caller) -> Result<(), String> {
+fn may_drive(action: &str, who: &crate::peers::Caller, took: bool) -> Result<(), String> {
     use crate::peers::Caller;
     match (action, who) {
         // (Switching it all off only adds a wait: anyone may.)
         ("status" | "off", _) | ("stop", Caller::Unknown) => Ok(()),
+        ("stop", Caller::Note(_)) if took => Ok(()),
         ("stop" | "go" | "on", w) => w.users_word().map_err(|e| format!("stopping a space, or driving it again, is the user's word. {e}")),
         (_, Caller::Unknown) => Err("the tower can't tell who is calling: only the space's tower or the user says this".into()),
         _ => Ok(()),
@@ -1361,7 +1364,9 @@ impl Daemon {
             }
             Request::Drive { action, space, item, text, from } => {
                 let who = presser(from.as_deref());
-                if let Err(e) = may_drive(&action, &who) {
+                // The user's words came into the turn it is on: they may be this stop.
+                let took = matches!(&who, crate::peers::Caller::Note(b) if brain::turn_of(b).took);
+                if let Err(e) = may_drive(&action, &who, took) {
                     return Response::err(e);
                 }
                 let session = match &who {
@@ -1795,13 +1800,12 @@ impl Daemon {
             return;
         }
         let space = Self::step_space(t, Self::space_at(session)).unwrap_or_default();
-        let on = on_whose(t);
-        if on.is_some() && !space.is_empty() {
-            self.sendq.set_key(id, &format!("{}{space}", crate::drive::KEY));
-        }
+        let (on, d, now) = (on_whose(t), self.missions.driver(), crate::history::now_ms());
         let o = drive::Out { space: &space, own: t.brain_space.as_deref(), session, text, on: on.flatten() };
-        self.missions.driver().handed(&o, name, on.is_none(), id, crate::history::now_ms());
-        missions::kick();
+        d.gone_out(&self.sendq, &o, name, on.is_none(), id, now);
+        if d.settings().enabled {
+            missions::kick();
+        }
     }
 
     fn space_at(session: &str) -> Option<String> {
@@ -2370,17 +2374,21 @@ mod tests {
         use crate::peers::{Caller, PRESSED};
         let (theirs, on_a_note) = (Caller::Brain("tower-shop".into()), Caller::Note("tower-shop".into()));
         for action in ["stop", "go"] {
-            assert!(may_drive(action, &Caller::User).is_ok() && may_drive(action, &theirs).is_ok(), "{action}");
-            assert!(may_drive(action, &presser(Some(PRESSED))).is_ok(), "{action}: its button in the window");
-            assert!(may_drive(action, &on_a_note).is_err(), "{action}: a drive note is no word of theirs");
-            assert!(may_drive(action, &Caller::Session("t5".into())).is_err(), "{action}: whatever step it was handed");
+            assert!(may_drive(action, &Caller::User, false).is_ok() && may_drive(action, &theirs, false).is_ok(), "{action}");
+            assert!(may_drive(action, &presser(Some(PRESSED)), false).is_ok(), "{action}: its button in the window");
+            assert!(may_drive(action, &on_a_note, false).is_err(), "{action}: a drive note is no word of theirs");
+            assert!(may_drive(action, &Caller::Session("t5".into()), true).is_err(), "{action}: whatever step it was handed");
         }
         // No window has a button that lets a hold go by command: saying so there is no word of theirs.
         assert_eq!(caller(Some(PRESSED)), Caller::Unknown);
         // One that can't be named: a stop only.
-        let unnamed: Vec<&str> = ["status", "stop", "go", "met", "done", "wait"].into_iter().filter(|a| may_drive(a, &Caller::Unknown).is_ok()).collect();
+        let unnamed: Vec<&str> = ["status", "stop", "go", "met", "done", "wait"].into_iter().filter(|a| may_drive(a, &Caller::Unknown, false).is_ok()).collect();
         assert_eq!(unnamed, ["status", "stop"]);
-        assert!(may_drive("done", &on_a_note).is_ok(), "its space's tower says so on a note");
+        assert!(may_drive("done", &on_a_note, false).is_ok(), "its space's tower says so on a note");
+        // "Leave this until next week", said while it works on a note: the turn took the words, and it
+        // may stop the space on them. Driving it again, or switching driving on, takes more.
+        assert!(may_drive("stop", &on_a_note, true).is_ok());
+        assert!(may_drive("go", &on_a_note, true).is_err() && may_drive("on", &on_a_note, true).is_err());
     }
 
     /// A tower whose turn isn't known (the daemon has just started) is never taken for the user.

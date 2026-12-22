@@ -50,8 +50,8 @@ const STEPS_KEPT: usize = 8;
 const CARDS_KEPT: usize = 8;
 /// What waits in the queue is taken back when the user stops the space: so many of its steps are known.
 const WAITING_KEPT: usize = 50;
-/// What `queue` item keys of a drive's steps start with (its space follows).
-pub const KEY: &str = "drive:";
+/// What the keys of a tower's steps in the send queue start with, while driving is on (`daemon::drive::Driver::key`).
+pub const KEY: &str = "drive-step:";
 /// Its card's `why`: asked anew each time, never answered by what the user said on an earlier one.
 pub const STUCK: &str = "stuck";
 /// The stuck card's two answers (the third is the user's own words).
@@ -111,6 +111,9 @@ pub struct Drive {
     /// Its steps in the send queue (their ids there): a stop takes them back.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub waiting: Vec<u64>,
+    /// Its tower's steps on notes of another kind there: only the user's own stop takes those back.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub others: Vec<u64>,
     /// The goal and done-when as the user last set or saw them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agreed: Option<Agreed>,
@@ -653,12 +656,18 @@ impl Drive {
         }
     }
 
-    /// A step of it waits in the queue as `id`.
-    pub fn queued(&mut self, id: u64) {
-        self.waiting.push(id);
-        if self.waiting.len() > WAITING_KEPT {
-            self.waiting.remove(0);
+    /// A step of its tower waits in the queue as `id`: the drive's `own`, or one on another note.
+    pub fn queued(&mut self, id: u64, own: bool) {
+        let list = if own { &mut self.waiting } else { &mut self.others };
+        list.push(id);
+        if list.len() > WAITING_KEPT {
+            list.remove(0);
         }
+    }
+
+    /// The user's own stop, which holds for every step but theirs, on whatever note.
+    pub fn stop_hold(&self) -> Option<Hold> {
+        self.stopped.as_ref().map(|s| if s.dismissed { Hold::Dismissed } else { Hold::Stopped(s.words.clone()) })
     }
 
     /// A drive's note went out there today: what its tower hands out since, but
@@ -754,7 +763,7 @@ fn numbered(all: &[String]) -> String {
 /// Why nothing of the drive's may go out there at all, not even a step on a
 /// note its tower has already: it is off, or the user stopped it.
 pub fn barred(space: &Space, d: &Drive, set: &Settings) -> Option<Hold> {
-    if !set.drives() {
+    if !set.enabled {
         return Some(Hold::Off);
     }
     if space.standing {
@@ -766,7 +775,7 @@ pub fn barred(space: &Space, d: &Drive, set: &Settings) -> Option<Hold> {
     if space.muted {
         return Some(Hold::Muted);
     }
-    d.stopped.as_ref().map(|s| if s.dismissed { Hold::Dismissed } else { Hold::Stopped(s.words.clone()) })
+    d.stop_hold().or_else(|| set.unread.then_some(Hold::Off))
 }
 
 pub fn verdict(space: &Space, d: &mut Drive, f: &Facts, set: &Settings, still_ms: Option<u64>, esc: &dyn Fn() -> Option<String>, now: u64) -> Verdict {
