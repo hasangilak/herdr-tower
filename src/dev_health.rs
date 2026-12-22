@@ -1057,6 +1057,28 @@ mod tests {
         }
     }
 
+    /// Dev worked again with it in, and then another check fails since the
+    /// same PR: what reverts it may go in once more, unless somebody said it stays.
+    #[test]
+    fn a_pr_that_breaks_dev_once_more_can_be_reverted_again() {
+        let prs = [merged(12, "c2")];
+        let deploy = |end: &str| [run("Deploy", "push", "c2", end, 5), run("Deploy", "push", "c1", "success", 1)];
+        let back = Pr { state: "open".into(), head: "revert-12-feat-12".into(), ..merged(30, "") };
+        for said in [false, true] {
+            let mut d = dev();
+            step(&mut d, &seen(&["c2", "c1"], &deploy("failure")), &prs, "tower", 1_000 * MIN);
+            assert_eq!(d.stays(&back), None);
+            if said {
+                d.leave("o/app#12", "the user said so", 1_001 * MIN);
+            }
+            step(&mut d, &seen(&["c2", "c1"], &deploy("success")), &prs, "tower", 1_001 * MIN);
+            assert!(d.stays(&back).is_some());
+            let ci = [deploy("success").to_vec(), vec![run("CI", "push", "c2", "failure", 8), run("CI", "push", "c1", "success", 1)]].concat();
+            step(&mut d, &seen(&["c2", "c1"], &ci), &prs, "tower", 1_002 * MIN);
+            assert_eq!((lines(&d.broken).as_str(), d.stays(&back).is_some(), d.holds(&back, &t12).as_str()), ("CI fails since #12", said, ""));
+        }
+    }
+
     /// The tower's revert breaks another check: reverting that would bring back what it took out.
     #[test]
     fn a_revert_is_never_reverted_by_the_tower() {

@@ -4201,7 +4201,7 @@ pub(super) mod tests {
         answers(&q, &id, json!({ "choice": 2 }));
         let m = AutoMerger::new(prs.clone(), || true).with_dev_watch(d.clone());
         assert!(m.tick_at(now).is_empty() && prs.get("o/app#30").unwrap().state == "closed");
-        std::fs::remove_file(gh.with_file_name("list.json")).unwrap();
+        // (GitHub's list still has it as open: it isn't taken up again.)
         // (Hours later. The queue's clock is the real one, and the same card within half an hour of its answer is none.)
         let (q, after) = queue(&gh, "decisions-later.json", &said);
         let d = super::super::dev_watch::DevWatch::open(prs.clone(), gh.with_file_name("dev-health-2.json"), after, |_| None);
