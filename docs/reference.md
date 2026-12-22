@@ -547,7 +547,7 @@ PR's session reports each check with its evidence (`tower validate`); what
 it doesn't report counts as not run. A PR with a check that failed or
 wasn't run is never merged by the tower, and its merge card says which are
 missing. A check that only dev can show, once the PR is merged and deployed
-there, is `after-merge`, with what only dev has that it needs (a test, a
+there, is `after-merge`, with "only dev has …" and what that is (a test, a
 build or a type check never is): it doesn't hold the merge, and once dev has the PR
 the tower asks the session to run it there and report. If it fails, the
 session fixes it or reverts the PR. A PR found before the planner predicted it (a follow-up opened
