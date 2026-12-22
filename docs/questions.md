@@ -77,12 +77,13 @@ keeps its id, says "Asked again: its session went on without an answer", shows
 the new message, and isn't told or notified a second time
 (`AGAIN_UNANSWERED_MS`). One the user answered is a new question. The same
 question is the same word for word, case and the punctuation around the words
-aside (`questions::what_it_asks`): everything from the first paragraph that
-asks to the message's end, commands as they are written. Only a report in
-front of it, in paragraphs of its own, doesn't matter. And that belongs to it
-too when the question points back or names nothing itself ("Please confirm that
-I delete them", "Shall I go ahead?"). Once the brain has read the question, its
-wording counts as well (`turn_asks`): that is what the card says. In doubt it
+aside (`questions::what_it_asks`): the whole message, commands as they are
+written. A report in front of it, in paragraphs of its own, is left out only
+when every sentence that asks says by a number or a link what it is about
+("Shall I merge #12?"). Any other may mean what the report says: "Shall I run
+the import script?" is another question on staging than in production, and so
+is one with a command in it. Once the brain has read the question, its wording
+counts as well (`turn_asks`): that is what the card says. In doubt it
 is told: a question told twice costs a look, one kept silent is a yes to
 something the user never saw. The same holds while the card is still up.
 

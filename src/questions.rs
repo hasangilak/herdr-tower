@@ -1782,28 +1782,24 @@ fn is_heading(sentence: &str) -> bool {
 }
 
 /// What a message at a turn's end asks of the user, so that the same question
-/// asked again reads the same: everything from its first paragraph with a
-/// question or a request in it to its end, commands as they are written. What
-/// asks about something said before ("Please merge it.", "Shall I go ahead?")
-/// brings that with it. Only what stands in front, in paragraphs of its own,
-/// is left out: the report. In doubt it is another question, and is said: one
-/// told twice costs a look, one kept silent is a yes to something unseen.
+/// asked again reads the same: the whole message, commands as they are
+/// written. The report in front, in paragraphs of its own, is left out only
+/// when every sentence that asks says itself exactly what it is about ("Shall
+/// I merge #12?"): any other may mean what the report says ("Shall I run the
+/// import script?", on staging or in production). In doubt it is another
+/// question, and is said: one told twice costs a look, one kept silent is a
+/// yes to something unseen.
 pub fn what_it_asks(message: &str) -> String {
     let paras = paragraphs(message);
     let asks = |s: &String| ends_asking(s) || asks_the_user(s) || offers(&s.to_lowercase());
-    let Some(first) = paras.iter().position(|p| p.said.iter().any(asks)) else {
-        // (The tower takes it for a question, and nothing here says where it asks: all of it.)
-        return paras.iter().flat_map(Para::words).collect::<Vec<_>>().join(" ");
-    };
-    let mut from = first;
-    let mut open = paras[first].said.iter().filter(|s| asks(s)).any(|s| points_back(s) || !names_something(s));
-    while open && from > 0 {
-        from -= 1;
-        open = paras[from].said.first().is_none_or(|s| points_back(s));
+    let asking: Vec<&String> = paras.iter().flat_map(|p| &p.said).filter(|s| asks(s)).collect();
+    let mut from = 0;
+    if !asking.is_empty() && asking.iter().all(|s| names_exactly(s) && !points_back(s)) {
+        let first = |here: &dyn Fn(&String) -> bool| paras.iter().position(|p| p.said.iter().any(here)).unwrap_or(0);
+        // (A question in quotes is somebody else's, mostly: it counts, but says nothing of where the message's own is.)
+        let quoted = |s: &String| s.split_whitespace().any(|w| !w.contains("://") && w.contains(QUESTION_MARKS));
+        from = first(&|s| asks(s) || quoted(s));
     }
-    // (A question in quotes is somebody else's, mostly: it counts, but says nothing of where the message's own is.)
-    let quoted = paras.iter().position(|p| p.said.iter().flat_map(|s| s.split_whitespace()).any(|w| !w.contains("://") && w.contains(QUESTION_MARKS)));
-    let from = quoted.map_or(from, |q| q.min(from));
     paras[from..].iter().flat_map(Para::words).collect::<Vec<_>>().join(" ")
 }
 
@@ -1924,27 +1920,11 @@ fn points_back(sentence: &str) -> bool {
     })
 }
 
-/// The sentence says itself what it is about: a PR, a file, a link or a
-/// command, or at least two words beyond those that only ask ("Can you
-/// confirm the price list?"; not "Please approve the command").
-fn names_something(sentence: &str) -> bool {
-    #[rustfmt::skip]
-    const ONLY_ASKS: &[&str] = &[
-        "a", "about", "above", "accept", "after", "again", "agree", "ahead", "all", "allow", "also", "an", "and", "any", "answer", "apply", "approve", "are", "as", "ask", "at", "back", "be",
-        "before", "begin", "below", "branch", "but", "by", "can", "change", "changes", "check", "choice", "choices", "choose", "click", "command", "commands", "commit", "confirm", "continue",
-        "could", "decide", "decision", "do", "does", "done", "ever", "file", "files", "first", "fix", "for", "from", "further", "go", "good", "have", "here", "how", "i", "if", "in", "into",
-        "is", "it", "just", "keep", "know", "let", "like", "look", "make", "may", "me", "merge", "more", "must", "my", "need", "needs", "new", "next", "no", "not", "now", "of", "off", "ok", "okay",
-        "on", "one", "ones", "option", "options", "or", "other", "our", "out", "over", "part", "pick", "plan", "pr", "prefer", "proceed", "proposal", "prs", "pull", "push", "question", "questions",
-        "ready", "reply", "request", "requests", "rest", "result", "review", "right", "run", "same", "say", "session", "shall", "should", "so", "start", "still", "stop", "sure", "task",
-        "tell", "test", "that", "the", "them", "then", "there", "these", "they", "thing", "things", "think", "this", "those", "to", "too", "tower", "try", "up", "us", "user", "version", "wait",
-        "waiting", "want", "was", "way", "we", "what", "when", "where", "whether", "which", "who", "why", "will", "with", "work", "would", "yes", "yet", "you", "your",
-        "alle", "als", "am", "an", "auch", "auf", "aus", "das", "dass", "deine", "dem", "den", "der", "die", "dir", "du", "ein", "eine", "einen", "entscheide", "es", "freigeben", "für", "ich", "ist", "jetzt",
-        "kann", "machen", "mergen", "mit", "möchtest", "nicht", "noch", "ob", "oder", "option", "prüfe", "prüfen", "so", "soll", "sollen", "starten", "und", "weiter", "weitermachen", "welche", "wie", "willst",
-        "wir", "zu", "änderung", "änderungen",
-    ];
-    let by_name = |w: &str| w.contains('/') || w.split('#').skip(1).any(|n| n.starts_with(|c: char| c.is_ascii_digit())) || w.trim_matches(|c: char| !c.is_alphanumeric()).contains(['.', '_']);
-    let own = bare_words(sentence).iter().filter(|w| !ONLY_ASKS.contains(&w.as_str())).count();
-    sentence.split_whitespace().any(by_name) || sentence.matches('`').count() >= 2 || own >= 2
+/// The sentence says itself exactly what it is about: the number of a PR or
+/// an issue, or a link. (Not a file or a command: the same one can be meant
+/// for another place, "Shall I run `npm run import`?".)
+fn names_exactly(sentence: &str) -> bool {
+    sentence.split_whitespace().any(|w| w.contains("://") || w.split('#').skip(1).any(|n| n.starts_with(|c: char| c.is_ascii_digit())))
 }
 
 /// Markdown and code out of the way, links as their text, one line.
@@ -5159,6 +5139,22 @@ mod tests {
             ("The price list is on staging.\n\nPlease test that on your phone before the sale mail goes out.", "The opening hours are on staging.\n\nPlease test that on your phone before the sale mail goes out."),
             ("The old menu is no longer used.\n\nNothing links to it.\n\nPlease confirm that I delete it.", "The orders table is no longer used.\n\nNothing links to it.\n\nPlease confirm that I delete it."),
             ("PR #12 (Speisekarte) ist fertig. Soll ich den PR nach dev mergen?", "PR #14 (Preisliste) ist fertig. Soll ich den PR nach dev mergen?"),
+            // It names two words of its own, and they don't say which one: a report, a heading, a link, a list or a table in front does.
+            ("The staging database is empty.\n\nShall I run the import script?", "The production database is empty.\n\nShall I run the import script?"),
+            ("The staging database is empty.\n\nShall I run `npm run import`?", "The production database is empty.\n\nShall I run `npm run import`?"),
+            ("I'm on staging.\n\nShall I delete shop/orders.csv?", "I'm on production.\n\nShall I delete shop/orders.csv?"),
+            ("The test orders are in the archive.\n\nShall I delete the orders from the live shop?", "The paid orders are in the archive.\n\nShall I delete the orders from the live shop?"),
+            ("Die Testbestellungen sind im Archiv.\n\nSoll ich die Bestellungen jetzt endgültig löschen?", "Die bezahlten Bestellungen sind im Archiv.\n\nSoll ich die Bestellungen jetzt endgültig löschen?"),
+            ("**Staging**\n\nShall I start the import script now?", "**Production**\n\nShall I start the import script now?"),
+            ("## Staging\n\nThe build is green.\n\nPlease confirm the import of the price list.", "## Production\n\nThe build is green.\n\nPlease confirm the import of the price list."),
+            ("Target database: staging\n\nShall I start the import script now?", "Target database: production\n\nShall I start the import script now?"),
+            ("https://staging.example.com/menu\n\nShall I publish the menu page now?", "https://shop.example.com/menu\n\nShall I publish the menu page now?"),
+            ("- the test orders\n- the test labels\n\nShall I delete the listed rows now?", "- the paid orders\n- the invoices\n\nShall I delete the listed rows now?"),
+            ("| a | b |\n|---|---|\n| menu | keep |\n\nShall I apply the table to the shop?", "| a | b |\n|---|---|\n| orders | drop |\n\nShall I apply the table to the shop?"),
+            ("PR #12 is ready.\n\nShall I merge the PR into dev?", "PR #14 is ready.\n\nShall I merge the PR into dev?"),
+            // One of two questions names its PR, the other doesn't; or it names it and points back as well.
+            ("The menu is old.\n\nShall I merge #12?\n\nShall I delete the old page?", "The price list is old.\n\nShall I merge #12?\n\nShall I delete the old page?"),
+            ("The old menu is still there.\n\nShall I delete it once #12 is merged?", "The price list is still there.\n\nShall I delete it once #12 is merged?"),
             // Behind it.
             ("Shall I go ahead? That would delete the old menu.", "Shall I go ahead? That would delete all orders."),
             ("Please review the PR.\nhttps://github.com/acme/shop/pull/12", "Please review the PR.\nhttps://github.com/acme/shop/pull/14"),
@@ -5187,19 +5183,20 @@ mod tests {
         }
     }
 
-    /// A report in front of it, in paragraphs of its own, its case and the
-    /// punctuation around its words don't matter.
+    /// Its case and the punctuation around its words don't matter. Nor does a
+    /// report in front of it, in paragraphs of its own, when it says itself by
+    /// a number or a link what it is about.
     #[test]
     fn the_same_question_after_another_report_asks_the_same() {
         for (old, new) in [
-            ("I haven't started.\n\nCan you confirm the price list?", "The shop is unchanged.\n\nCan you confirm the price list?"),
-            ("The page is done, 12 tests pass.\n\nPlease confirm the price list for the spring sale.", "Nothing new.\n\nPlease confirm the **price list** for the spring sale!"),
+            ("I haven't started.\n\nCan you confirm #12?", "The shop is unchanged.\n\nCan you confirm #12?"),
+            ("The page is done, 12 tests pass.\n\nPlease confirm issue #7 for the spring sale.", "Nothing new.\n\nPlease confirm **issue #7** for the spring sale!"),
             ("Please confirm the price list for the spring sale.", "Still open: please confirm the price list for the spring sale."),
             ("Bitte bestätige die Preisliste für den Frühling.", "Noch offen: bitte bestätige die Preisliste für den Frühling."),
             ("The checks of the first one pass.\n\nPlease merge PR #12 into dev.", "The checks run again.\n\n- one\n\n- two\n\nPlease merge PR #12 into dev."),
             ("Done.\n\nPlease merge the PR: https://github.com/acme/shop/pull/12", "All green now.\n\nPlease merge [the PR](https://github.com/acme/shop/pull/12)."),
-            ("Der Drucker ist an.\n\nSoll ich die Etiketten drucken?", "Der Drucker wartet.\n\nSoll ich die Etiketten drucken?"),
-            ("چاپگر روشن است.\n\nبرچسب‌ها را چاپ کنم؟", "چاپگر منتظر است.\n\nبرچسب‌ها را چاپ کنم؟"),
+            ("Der Drucker ist an.\n\nSoll ich #12 jetzt mergen?", "Der Drucker wartet.\n\nSoll ich #12 jetzt mergen?"),
+            ("چاپگر روشن است.\n\nPR #12 را ادغام کنم؟", "چاپگر منتظر است.\n\nPR #12 را ادغام کنم؟"),
             ("Shall I delete the old labels in the archive, or keep them?", "It is still open, waiting for the user: shall I delete the old labels in the archive, or keep them?"),
         ] {
             assert_eq!(what_it_asks(old), what_it_asks(new), "{new}");

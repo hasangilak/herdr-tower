@@ -3578,10 +3578,12 @@ mod tests {
         let m = "The page is done. Please confirm the price list for the spring sale.";
         let (_, told) = two_turn_ends(m, m, ("tw-b1", "tw-b2"));
         assert_eq!(told, 2);
-        // In the same one, whatever stands in front of it, once.
-        let m = m.replace("done. ", "done.\n\n");
-        let again = "Nothing new here.\n\nPlease confirm the price list for the spring sale.";
-        assert_eq!(two_turn_ends(&m, again, ("tw-b3", "tw-b3")), (true, 1));
+        // In the same one, whatever stands in front of it, once: it says by its number what it is about.
+        let (m, again) = ("The page is done.\n\nPlease merge PR #12 into dev.", "Nothing new here.\n\nPlease merge PR #12 into dev.");
+        assert_eq!(two_turn_ends(m, again, ("tw-b3", "tw-b3")), (true, 1));
+        // Words of its own don't say which one is meant.
+        let (m, again) = ("The staging database is empty.\n\nPlease confirm the import of the orders.", "The production database is empty.\n\nPlease confirm the import of the orders.");
+        assert_eq!(two_turn_ends(m, again, ("tw-b4", "tw-b4")).1, 2);
     }
 
     /// A turn of `session` ends on `message`, taken in as it is for real: a wait, or a
@@ -3662,10 +3664,9 @@ mod tests {
     /// its card when its buttons come, which are no reading of it.
     #[test]
     fn a_question_the_brain_reads_the_same_way_again_is_told_once() {
-        let (page, again) = ("The page is done.\n\nShall I put it online for the sale?", "Shall I put the menu page online for the sale?");
-        let first = "Two pages are done.\n\nShall I put the menu page online for the sale?";
-        let second = "Nothing new.\n\nShall I put the menu page online for the sale?";
-        assert_ne!(questions::what_it_asks(page), questions::what_it_asks(first));
+        let again = "Shall I put the menu page (#12) online for the sale?";
+        let first = "Two pages are done.\n\nShall I put the menu page (#12) online for the sale?";
+        let second = "Nothing new.\n\nShall I put the menu page (#12) online for the sale?";
         for read in [Some(again), None] {
             for up in [true, false] {
                 let (a, d, user, _) = recording(None);

@@ -354,11 +354,10 @@ pub const AGAIN_MS: u64 = 10 * 60_000;
 pub const AGAIN_ANSWERED_MS: u64 = 2 * 60_000;
 /// What a session's turn ended on that nobody answered (the session only
 /// went on: a note of the tower's, a job that ended), asked again by it this
-/// recently in the same words (`questions::what_it_asks`: whatever stands
-/// in front of them), is the same card again, and not told again. 19 and 20
-/// Dec: one question came as three cards and another as four, each a new one
-/// for the phone to notify; of the 183 waits of two weeks, 16 were such
-/// repeats.
+/// recently in the same words (`questions::what_it_asks`), is the same card
+/// again, and not told again. 19 and 20 Dec: one question came as three cards
+/// and another as four, each a new one for the phone to notify; of the 183
+/// waits of two weeks, 16 were such repeats.
 pub const AGAIN_UNANSWERED_MS: u64 = 60 * 60_000;
 /// A title longer than this is cut where it reads whole; the rest leads its detail.
 pub const TITLE_CHARS: usize = 110;
