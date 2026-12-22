@@ -1865,14 +1865,15 @@ impl Book {
                         None => self.add(d, now),
                     };
                     // A raise about the same session asking the same (its tower raised what its
-                    // dialog asks now, `same_ask`): the dialog is where it is answered, once.
+                    // dialog asks now, `same_ask`): the dialog is where it is answered, once. (Not one
+                    // for others too: they don't hear what a dialog is answered with.)
                     let over: Vec<(String, bool)> = self
                         .open
                         .iter()
                         .filter(|r| {
                             matches!(r.kind, Kind::Raised | Kind::Choice)
                                 && r.key.starts_with("raise:")
-                                && r.sessions.iter().any(|w| w.address == a.who.address)
+                                && matches!(&r.sessions[..], [w] if w.address == a.who.address)
                                 && same_ask(&r.title, &r.options, &a.title, &a.options)
                         })
                         .map(|r| (r.id.clone(), r.told))
@@ -4106,6 +4107,11 @@ mod tests {
         assert_eq!((r.id.as_str(), r.fresh, r.folded), (merge.as_str(), false, true));
         assert_eq!(b.raise(raise("t1", "merge", "Its release PR waits for the merge"), 2 * MIN).id, merge);
         assert_eq!(b.find(&merge).unwrap().sessions.len(), 1, "a merge's sessions are its PRs'");
+        // About a session that has ended: the PR's card, when it names the PR; else a card of its own.
+        let ended = |text: &str| Raise { who: None, ..raise("t1", "merge", text) };
+        assert_eq!(b.raise(ended("Merge PR #88 into dev"), 2 * MIN).id, merge);
+        let own = b.raise(ended("Its release PR waits for the merge"), 2 * MIN);
+        assert!(own.fresh && b.dismiss(&own.id, 2 * MIN).is_ok());
         assert_eq!(b.open.len(), 3, "no fourth decision");
         // A session that waits for the user already, on something else as a rule: "upgrade the library?" went into
         // "shall I push the branch?" and was never seen. Nor into a failure, or by its words.
@@ -4693,6 +4699,16 @@ mod tests {
         let q = b.open[0].id.clone();
         let r = b.raise(raise(scope), 2 * MIN);
         assert!(r.fresh && r.id != q && b.open.len() == 2);
+        // And it stays one while the dialog stands (the daemon looks again and again).
+        assert_eq!(b.sync_questions(&asked_all(std::slice::from_ref(&dialog)), &|_| State::Stopped, 2 * MIN + 1), Changes::default());
+        assert!(b.open.len() == 2 && b.find(&r.id).unwrap().closed_ms.is_none());
+        // A card for two sessions isn't over when one of them asks the same itself: the other waits for its answer.
+        let mut b = Book::default();
+        let both = b.raise_for(raise(scope), vec![Who::new("t1n0", "web")], MIN);
+        b.sync_questions(&asked_all(std::slice::from_ref(&dialog)), &|_| State::Stopped, 2 * MIN);
+        assert_eq!(b.find(&both.id).map(|d| (d.closed_ms, d.sessions.len())), Some((None, 2)));
+        let mut b = Book::default();
+        b.sync_questions(&asked_all(std::slice::from_ref(&dialog)), &|_| State::Stopped, MIN);
         // Another session's raise, or other words: its own card.
         assert!(b.raise(Raise { who: who("t1n0"), ..raise(scope) }, 3 * MIN).fresh);
         assert!(b.raise(raise("Turn the notification flag on in production?"), 4 * MIN).fresh);
@@ -4767,6 +4783,8 @@ mod tests {
         let q = b.open[0].id.clone();
         let again = b.raise(raise.clone(), 2 * MIN);
         assert!(again.fresh && again.id != q && b.open.len() == 2);
+        assert_eq!(b.sync_questions(&a, &|_| State::Stopped, 3 * MIN), Changes::default());
+        assert_eq!(b.open.len(), 2);
         // Short answers alike ("Not yet", "Yes") are no sign: another question stays its own card.
         let mut b = Book::default();
         let short = |l: &str| Opt { label: l.into(), ..Default::default() };

@@ -1259,7 +1259,7 @@ On a `merge` card, offer a text field under its PRs ("Ask for a change to this P
 - `id` is stable for the life of the decision. The same thing needing the
   user again after it closed is another decision, with another id.
 - `key` is the space and what is asked, lowercased, punctuation dropped (with
-  ` @<session>` behind it when another open decision has the same words). A
+  ` @<session>` or ` @<session>-2` behind it when another open decision has the same words). A
   session's question, and what is raised about it, is a decision of its own,
   whoever else asks the same. The very same raise again about the same session
   makes no second decision: it adds 1 to `count` and moves `last_ms`. So does
