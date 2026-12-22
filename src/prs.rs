@@ -805,6 +805,23 @@ impl Creates {
     }
 }
 
+impl Creates {
+    /// With what a helper agent of the same session opened and pushed.
+    pub fn add(&mut self, other: Creates) {
+        for pr in other.made {
+            if !self.made.contains(&pr) {
+                self.made.push(pr);
+            }
+        }
+        for (mine, theirs) in [(&mut self.made_ms, other.made_ms), (&mut self.pushed, other.pushed)] {
+            for (k, at) in theirs {
+                let was = mine.entry(k).or_default();
+                *was = (*was).max(at);
+            }
+        }
+    }
+}
+
 /// What PRs a whole transcript opened.
 pub fn created_in(jsonl: &str) -> Vec<(String, u64)> {
     let mut c = Creates::default();
@@ -821,7 +838,7 @@ pub struct Claimant {
     /// The repo it works in (its folder, the main checkout's for a worktree) and its branch now.
     pub repo: Option<String>,
     pub branch: Option<String>,
-    /// The PRs its transcript opened; None: it can't be read (a remote session, Codex).
+    /// The PRs its transcript opened, or its helper agents'; None: it can't be read (a remote session, Codex).
     pub created: Option<Vec<(String, u64)>>,
     /// When each of `created` was opened (unix ms), by its key.
     pub created_ms: BTreeMap<String, u64>,

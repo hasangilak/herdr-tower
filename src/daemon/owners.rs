@@ -1,7 +1,8 @@
 //! Who opened a PR, of the sessions here (`crate::prs::opener`): each
 //! Claude session's transcript is read for the PRs it opened (`gh pr
 //! create`, GitHub's API) and the branches it pushed (only what it grew by
-//! since the last look), and its repo and branch. And the PRs sessions
+//! since the last look), and its repo and branch. So are those of the helper
+//! agents it started, which write their own. And the PRs sessions
 //! opened that no turn's end showed (`Sweep`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -53,10 +54,24 @@ impl Owners {
         Some(c.clone())
     }
 
+    /// What the session whose transcript is at `path` opened and pushed: in
+    /// it, or in those of the helper agents it started lately. 18 Dec: four
+    /// PRs opened by a session's subagents were in no transcript the tower
+    /// read, and had no chip, review or merge card for three days.
+    fn opened(&self, path: &Path) -> Option<Creates> {
+        let mut all = self.created(path)?;
+        for helper in crate::calls::helpers(path, HELPERS_WITHIN) {
+            if let Some(c) = self.created(&helper) {
+                all.add(c);
+            }
+        }
+        Some(all)
+    }
+
     fn claimant(&self, address: &str, t: &Value, name: String, space: Option<String>) -> Claimant {
         let local_claude = hc::agent_app(t).as_deref() == Some("claude-code") && !address.contains('/');
         let created = if local_claude {
-            t["foreground"]["pid"].as_u64().and_then(|p| crate::questions::transcript_path_of(p as u32)).and_then(|p| self.created(&p))
+            t["foreground"]["pid"].as_u64().and_then(|p| crate::questions::transcript_path_of(p as u32)).and_then(|p| self.opened(&p))
         } else {
             None
         };
@@ -112,6 +127,9 @@ impl Owners {
 
 /// How often the sweep looks.
 pub const SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Helper agents that wrote nothing for longer aren't read: a session may have hundreds.
+const HELPERS_WITHIN: std::time::Duration = std::time::Duration::from_secs(3 * 24 * 60 * 60);
 
 /// How far back a transcript's PRs and pushes count for the sweep.
 const WITHIN_MS: u64 = 24 * 60 * 60_000;
@@ -295,6 +313,42 @@ mod tests {
         assert!(prs.take_mid_turn("t3").is_empty());
     }
 
+    /// 18 Dec: a session had its subagents open four PRs. Their transcripts
+    /// are their own, beside the session's, and nobody read them.
+    #[test]
+    fn a_pr_a_sessions_helper_agent_opened_is_the_sessions() {
+        let dir = std::env::temp_dir().join(format!("tower-owners-helper-{}", std::process::id()));
+        let deep = dir.join("s1/subagents/workflows/w1");
+        std::fs::create_dir_all(&deep).unwrap();
+        let ran = |id: &str, cmd: &str, out: &str, at: &str| {
+            let call = json!({"type": "assistant", "timestamp": at, "message": {"content": [{"type": "tool_use", "id": id, "name": "Bash", "input": {"command": cmd}}]}});
+            let got = json!({"type": "user", "timestamp": at, "message": {"content": [{"type": "tool_result", "tool_use_id": id, "content": out}]}});
+            format!("{call}\n{got}\n")
+        };
+        let own = dir.join("s1.jsonl");
+        std::fs::write(&own, ran("a1", "gh pr create --base dev --title One", "https://github.com/o/app/pull/61", "2026-12-18T10:00:00.000Z")).unwrap();
+        let helper = dir.join("s1/subagents/agent-1.jsonl");
+        std::fs::write(&helper, ran("b1", "git push -u origin feat/two && gh pr create --base dev --title Two", "https://github.com/o/app/pull/62", "2026-12-18T10:05:00.000Z")).unwrap();
+        std::fs::write(deep.join("agent-2.jsonl"), ran("c1", "gh pr create --base dev --title Three", "https://github.com/o/app/pull/63", "2026-12-18T10:06:00.000Z")).unwrap();
+        // Another session's helper: not this one's.
+        std::fs::create_dir_all(dir.join("s2/subagents")).unwrap();
+        std::fs::write(dir.join("s2/subagents/agent-3.jsonl"), ran("d1", "gh pr create --title Four", "https://github.com/o/app/pull/64", "2026-12-18T10:07:00.000Z")).unwrap();
+        let o = super::Owners::default();
+        let numbers = |c: &crate::prs::Creates| {
+            let mut n: Vec<u64> = c.made.iter().map(|(_, n)| *n).collect();
+            n.sort();
+            n
+        };
+        let c = o.opened(&own).unwrap();
+        assert_eq!(numbers(&c), [61, 62, 63]);
+        assert!(c.made_ms["o/app#62"] > c.made_ms["o/app#61"] && c.pushed.contains_key("feat/two"), "{c:?}");
+        // One it opens later is found by the next look, the others once.
+        use std::io::Write;
+        std::fs::OpenOptions::new().append(true).open(&helper).unwrap().write_all(ran("b2", "gh pr create --title Five", "https://github.com/o/app/pull/65", "2026-12-18T11:00:00.000Z").as_bytes()).unwrap();
+        assert_eq!(numbers(&o.opened(&own).unwrap()), [61, 62, 63, 65]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// `tower pr track`: the session given (else the caller), its name and
     /// space (unless one is given), the PR's review as it begins.
     #[test]
@@ -329,7 +383,7 @@ mod tests {
     #[ignore]
     fn creates_on_a_live_transcript() {
         let Some(path) = std::env::var_os("HERDER_TOWER_TRANSCRIPT") else { return };
-        let c = super::Owners::default().created(std::path::Path::new(&path)).unwrap();
+        let c = super::Owners::default().opened(std::path::Path::new(&path)).unwrap();
         for (repo, n) in &c.made {
             println!("opened {repo}#{n} at {:?}", c.made_ms.get(&crate::prs::key(repo, *n)));
         }
