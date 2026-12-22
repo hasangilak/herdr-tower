@@ -3496,6 +3496,50 @@ mod tests {
         assert!(ch.fresh.len() == 1 && ch.fresh[0] != id);
     }
 
+    /// The key of a turn's question changed with an update: a card from before
+    /// it follows its own question, held or not, and nothing is told again.
+    #[test]
+    fn a_card_from_before_the_update_follows_its_own_question() {
+        let set = |session: &str, id: &str, text: &str| QuestionSet { id: id.into(), ..waits(session, "shop api", "Shop", text) };
+        let sets = [set("t1", "q1", "The menu page is done. Shall I put it online for the spring sale?"), set("t2", "q2", "Please sign in to the label printer.")];
+        for held in [false, true] {
+            let mut b = Book::default();
+            let ids = b.sync_questions(&asked_all(&sets), &|_| State::Stopped, MIN).fresh;
+            assert_eq!(ids.len(), 2);
+            let keys: Vec<String> = b.open.iter().map(|d| d.key.clone()).collect();
+            for (d, title) in b.open.iter_mut().zip(["the menu page is done shall i put it online for the spring sale", "please sign in to the label printer now"]) {
+                (d.key, d.told) = (format!("ask:shop:{title}"), true);
+            }
+            if held {
+                b.hold(&ids[0], "after the sale", "you", 2 * MIN).unwrap();
+            }
+            let before = b.open.clone();
+            let ch = b.sync_questions(&asked_all(&sets), &|_| State::Stopped, 3 * MIN);
+            assert!(ch.fresh.is_empty() && ch.closed.is_empty(), "{ch:?}");
+            assert_eq!(b.open.iter().map(|d| d.key.clone()).collect::<Vec<_>>(), keys);
+            assert_eq!(b.open.iter().map(|d| (d.id.clone(), d.told, d.hold.clone())).collect::<Vec<_>>(), before.iter().map(|d| (d.id.clone(), d.told, d.hold.clone())).collect::<Vec<_>>());
+            assert_eq!(b.open.iter().filter(|d| d.hold.is_some()).count(), usize::from(held));
+        }
+    }
+
+    /// The user's answer goes into a card while its session's turn ends on the
+    /// same question again: the new one is a card of its own, and the first
+    /// closes as answered, by its id, with nothing of it left open.
+    #[test]
+    fn the_same_question_after_an_answer_that_is_going_in_leaves_the_first_card_whole() {
+        let set = |id: &str| QuestionSet { id: id.into(), ..waits("t1", "shop api", "Shop", "Please confirm the price list for the spring sale.") };
+        let mut b = Book::default();
+        let sync = |b: &mut Book, id: &str, now: u64| b.sync_questions(&asked_all(&[set(id)]), &|q| if q == "q1" { State::Answered } else { State::Stopped }, now);
+        let first = sync(&mut b, "q1", MIN).fresh[0].clone();
+        (b.open[0].state, b.open[0].told) = (State::Answering, true);
+        let ch = sync(&mut b, "q2", 2 * MIN);
+        assert_eq!((ch.fresh.len(), ch.closed.iter().map(|d| (d.id.clone(), d.state)).collect::<Vec<_>>()), (1, vec![(first.clone(), State::Answered)]));
+        assert_eq!((b.open.len(), b.open[0].id == first, b.open[0].question_id.as_deref()), (1, false, Some("q2")));
+        // The next look finds the new one under the question's own key: nothing more is said.
+        let ch = sync(&mut b, "q2", 3 * MIN);
+        assert!(ch.fresh.is_empty() && ch.closed.is_empty() && b.open.len() == 1);
+    }
+
     /// A second prompt the tower can't read is said on the Mac: under an id
     /// the phone has not seen, or the phone stays silent.
     #[test]
