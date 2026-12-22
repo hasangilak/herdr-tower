@@ -30,9 +30,15 @@ pub fn state_dir() -> PathBuf {
 }
 
 /// Under test, a folder of the test run's own: no test reads or writes the
-/// user's files, and none reaches the running tower's socket.
+/// user's files, and none reaches the running tower's socket. It begins
+/// empty: an earlier run may have had the same process id.
 pub fn tests_own(name: &str) -> Option<PathBuf> {
-    cfg!(test).then(|| std::env::temp_dir().join(format!("herder-tower-test-{}", std::process::id())).join(name))
+    static EMPTIED: std::sync::Once = std::sync::Once::new();
+    cfg!(test).then(|| {
+        let dir = std::env::temp_dir().join(format!("herder-tower-test-{}", std::process::id()));
+        EMPTIED.call_once(|| drop(std::fs::remove_dir_all(&dir)));
+        dir.join(name)
+    })
 }
 
 /// The folder the Herdr mod watches. Only `state.json` lives here, so the
@@ -215,6 +221,8 @@ pub struct Config {
     /// The spaces bugs found off a goal are spun out to (`[findings]`): how
     /// many work at once, the rest waiting in line (`crate::findings`).
     pub findings: FindingsCfg,
+    /// The watch on the disk's free space (`[disk]`, `crate::disk`).
+    pub disk: DiskCfg,
     /// The Claude Code watch (`[claude_code]`, `tower claude-code`): what
     /// of an update may touch the tower, on a card.
     pub claude_code: ClaudeCodeCfg,
@@ -390,6 +398,26 @@ impl Default for FindingsCfg {
             stop_idle_towers_after_s: 120,
             close_when_merged: true,
         }
+    }
+}
+
+/// `[disk]` in config.toml: the GB left on the disk the tower's state lies on
+/// from which something follows (`crate::disk`). 0: never.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DiskCfg {
+    /// Each space's tower gets one note with the biggest build and temporary
+    /// folders of its sessions.
+    pub note_under_gb: u64,
+    /// No session, reviewer or bug space opens by itself.
+    pub hold_under_gb: u64,
+    /// The user gets one card.
+    pub card_under_gb: u64,
+}
+
+impl Default for DiskCfg {
+    fn default() -> Self {
+        Self { note_under_gb: 20, hold_under_gb: 10, card_under_gb: 5 }
     }
 }
 
@@ -606,6 +634,7 @@ impl Default for Config {
             prs: PrsCfg::default(),
             youtrack: YoutrackCfg::default(),
             findings: FindingsCfg::default(),
+            disk: DiskCfg::default(),
             claude_code: ClaudeCodeCfg::default(),
             setups: vec![],
         }
@@ -641,16 +670,88 @@ pub struct Sessions {
     /// (`claude --advisor <model>`, as `/advisor <model>` sets it): fable
     /// unless set; "" or "off": none. `tower advisor <model>|off`.
     pub advisor: String,
+    /// The model the Claude sessions the tower opens start on (`claude
+    /// --model <model>`): each `tower start`, so a launch's, a dispatch's,
+    /// the reviewers' and the bug spaces' too, and the planner. "" or
+    /// "default": none is passed, the account's own. The towers' own model is
+    /// `[brains] model`. `tower session-model <model>`, the panel's Settings;
+    /// `--model` on `tower start` and `tower launch` wins for that one.
+    pub model: String,
+    /// Their effort (`claude --effort <level>`), likewise.
+    pub effort: String,
+}
+
+impl Sessions {
+    /// The model and effort a session is started on: None passes no flag
+    /// (the account's own). A value the program wouldn't take (a typo in
+    /// config.toml) counts as unset, so no session fails to start on it.
+    pub fn runs_on(&self) -> (Option<String>, Option<String>) {
+        let of = |v: &str, parse: fn(&str) -> Result<String>, unset: &str| (!is_accounts_own(v)).then(|| parse(v).unwrap_or_else(|_| unset.to_string()));
+        (of(&self.model, crate::brains::parse_model, DEFAULT_SESSION_MODEL), of(&self.effort, crate::brains::parse_effort, DEFAULT_SESSION_EFFORT))
+    }
 }
 
 impl Default for Sessions {
     fn default() -> Self {
-        Self { introduce: true, todo_tools: true, advisor: DEFAULT_ADVISOR.into() }
+        Self { introduce: true, todo_tools: true, advisor: DEFAULT_ADVISOR.into(), model: DEFAULT_SESSION_MODEL.into(), effort: DEFAULT_SESSION_EFFORT.into() }
     }
 }
 
 /// The advisor the tower's sessions get unless `[sessions] advisor` says otherwise.
 pub const DEFAULT_ADVISOR: &str = "fable";
+
+/// The model and effort the tower's sessions start on unless `[sessions]
+/// model` and `effort` say otherwise (the towers' own: `brains::DEFAULT_MODEL`).
+pub const DEFAULT_SESSION_MODEL: &str = "claude-opus-5-6";
+pub const DEFAULT_SESSION_EFFORT: &str = "xhigh";
+
+/// A `[sessions] model` or `effort` that leaves it to the account.
+pub fn is_accounts_own(v: &str) -> bool {
+    v.trim().is_empty() || v.trim().eq_ignore_ascii_case("default")
+}
+
+/// `[sessions] model` and `effort` now, as `Sessions::runs_on` (the defaults
+/// when config.toml can't be read, and in tests, which never read the user's).
+pub fn session_model() -> (Option<String>, Option<String>) {
+    if cfg!(test) {
+        return Sessions::default().runs_on();
+    }
+    Config::load().map(|c| c.sessions).unwrap_or_default().runs_on()
+}
+
+/// What a session is started on, and why, for its receipt.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunsOn {
+    /// None: no `--model` is passed (the account's own).
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub why: &'static str,
+}
+
+impl RunsOn {
+    /// `set` (`[sessions]`), with what this start asked for (`--model`,
+    /// `--effort`; "default": the account's own) before it.
+    pub fn of(set: (Option<String>, Option<String>), model: Option<&str>, effort: Option<&str>) -> Result<Self> {
+        let asked = |v: Option<&str>, parse: fn(&str) -> Result<String>| v.map(|v| if is_accounts_own(v) { Ok(None) } else { parse(v).map(Some) }).transpose();
+        let (m, e) = (asked(model, crate::brains::parse_model)?, asked(effort, crate::brains::parse_effort)?);
+        let why = match (&m, &e) {
+            (Some(_), Some(_)) => "as asked",
+            (Some(_), None) => "the model as asked, the effort as the sessions' setting has it",
+            (None, Some(_)) => "the effort as asked, the model as the sessions' setting has it",
+            (None, None) => "the sessions' setting: none was asked for",
+        };
+        Ok(Self { model: m.unwrap_or(set.0), effort: e.unwrap_or(set.1), why })
+    }
+
+    /// "Opus 5.6 at xhigh effort", "the account's own model".
+    pub fn says(&self) -> String {
+        match (&self.model, &self.effort) {
+            (None, None) => "the account's own model".into(),
+            (None, Some(e)) => format!("the account's own model at {e} effort"),
+            (m, e) => crate::brains::on(m.as_deref(), e.as_deref()),
+        }
+    }
+}
 
 #[cfg(test)]
 mod advisor_tests {
@@ -838,7 +939,7 @@ impl Config {
         }
         std::fs::create_dir_all(config_dir())?;
         let text = toml::to_string_pretty(&Self::default())?;
-        std::fs::write(&path, format!("# herder-tower settings. Restart with `tower restart` after a change.\n\n{text}"))?;
+        crate::save::whole(&path, format!("# herder-tower settings. Restart with `tower restart` after a change.\n\n{text}"))?;
         Ok(true)
     }
 }

@@ -86,8 +86,28 @@ impl Key {
     }
 }
 
+#[cfg(not(test))]
 pub fn path() -> PathBuf {
     crate::config::data_dir().join("drafts.json")
+}
+
+/// Under test, a file of each test's own (its thread's), gone with it: a
+/// window that opens with another test's words in its field has less room
+/// for its cards.
+#[cfg(test)]
+pub fn path() -> PathBuf {
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    thread_local!(static FILE: Scratch = {
+        let f = crate::config::data_dir().join(format!("drafts-{:?}.json", std::thread::current().id()));
+        let _ = std::fs::remove_file(&f);
+        Scratch(f)
+    });
+    FILE.with(|f| f.0.clone())
 }
 
 fn lock() -> std::sync::MutexGuard<'static, ()> {

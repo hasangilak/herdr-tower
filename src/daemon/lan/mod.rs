@@ -1968,6 +1968,20 @@ impl Lan {
             return no;
         }
         let submit = body["submit"].as_bool().unwrap_or(true);
+        // Words that may ask something back go the way of its card, where they are read first.
+        let given = json!({ "answers": answers, "submit": submit, "shown": id, "by": format!("phone:{}", device.id) });
+        if crate::asked_back::words(&given).is_some_and(|w| crate::asked_back::may_ask(&w))
+            && let Some(t) = self.tower()
+            && let Some(card) = t.card_of(id)
+        {
+            return match t.answer(&card, &given, submit) {
+                Ok(_) => Response::json(200, &json!({ "ok": true, "id": id, "submitted": submit })),
+                Err(e) => {
+                    let msg = e.to_string();
+                    Response::error(409, question_code(&msg), &msg)
+                }
+            };
+        }
         match self.ctx.asks.answer(id, &answers, submit) {
             Ok(set) => Response::json(200, &json!({ "ok": true, "id": set.id, "submitted": submit })),
             Err(e) => {

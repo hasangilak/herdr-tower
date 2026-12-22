@@ -7,7 +7,8 @@
 //!   A session that is gone: another of the space in the PR's repo, else one
 //!   started there (the daemon's `fixes`). That one is told whose branch it
 //!   is, and to work on it in a worktree of its own (`own_worktree`): it has
-//!   a branch, and work, of its own.
+//!   a branch, and work, of its own. None is started while the disk has too
+//!   little room (`crate::disk`), only when the user presses for it.
 //! - **Only while it is true, once per head**: GitHub's "unknown" (still
 //!   working out whether it merges) is no conflict. A notice still waiting
 //!   in the session's queue when the PR merges cleanly again is taken back,

@@ -80,7 +80,8 @@ pub enum Request {
         account: Option<String>,
     },
     /// The send queue: `add` (`session`, `text`, `after`, `from`), `list`, `cancel`
-    /// (`id`), `retarget` (`id` to `session`), `track` (`session`, `text`:
+    /// (`id`), `retarget` (`id` to `session`), `force` (`id`: a start that
+    /// waits opens also with little room on the disk), `track` (`session`, `text`:
     /// a session started with that task, for `after`).
     Queue {
         action: String,
@@ -418,6 +419,17 @@ pub enum Request {
         by: String,
         #[serde(default, skip_serializing_if = "String::is_empty")]
         why: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+    },
+    /// What the user asked back on an open decision (`d…`), answered: `text`
+    /// goes onto its card, under question `question` (none: it has only one).
+    /// `from`: the caller's terminal, which says who answers.
+    Explain {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        question: Option<u32>,
+        text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<String>,
     },

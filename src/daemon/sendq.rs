@@ -239,6 +239,9 @@ pub struct Item {
     /// The brain was told about it (parked, stuck): once.
     #[serde(default)]
     pub gone_told: bool,
+    /// A start that waits for room on the disk: its space's tower was told, once.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub room_told: bool,
     /// A session to start (`tower start` arguments) once `after` is done,
     /// instead of a session to type into (`session` is empty until then).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -782,6 +785,8 @@ pub enum Added {
 /// A note for the brain (through the radar's outbox), and what to say if it can't take it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Note {
+    /// The space it is about, when `session` doesn't say (a session that isn't there yet).
+    pub space: Option<String>,
     pub session: String,
     pub name: String,
     pub msg: String,
@@ -1159,6 +1164,7 @@ impl SendQueue {
                 h.record(&item.session, &format!("Not sent: you had told it yourself (\"{quote}\"): {}", item.text), "not-sent");
                 if !h.level().quiet() {
                     h.tell(Note {
+                        space: None,
                         session: item.session.clone(),
                         name: item.name.clone(),
                         msg: format!(
@@ -1224,18 +1230,52 @@ impl SendQueue {
         Ok(item.id)
     }
 
+    /// The start `id` that waits opens also with little room on the disk
+    /// (`tower queue force`, `--force` on the command itself).
+    pub fn force(&self, id: u64) -> Result<Item> {
+        let item = {
+            let mut b = self.lock();
+            let Some(i) = b.items.iter_mut().find(|i| i.id == id) else { bail!("nothing queued with id {id}") };
+            if i.start.is_empty() {
+                bail!("#{id} is an instruction for {}, not a session to start: it goes in as soon as that one may take it", i.session);
+            }
+            if let ItemState::Parked(why) = i.state() {
+                bail!("#{id}: {}", ItemRefused::Parked(why));
+            }
+            if !forced(&i.start) {
+                i.start.insert(0, "--force".into());
+            }
+            let item = i.clone();
+            self.save(&b)?;
+            item
+        };
+        self.kick();
+        Ok(item)
+    }
+
     /// Deferred starts whose prerequisites are done: started now.
     fn start_round(&self, h: &dyn Sessions) {
+        // Those that could start but for the disk, and nobody was told of yet: by their space.
+        let mut untold: BTreeMap<Option<String>, Vec<Item>> = BTreeMap::new();
         let ready: Vec<Item> = {
             let mut b = self.lock();
             let mut ready = vec![];
             let now = crate::history::now_ms();
             let ids: Vec<u64> =
                 b.items.iter().filter(|i| !i.start.is_empty() && matches!(i.state(), ItemState::WaitingFor(_) | ItemState::ToStart)).map(|i| i.id).collect();
+            // No room on the disk: what isn't forced stays in the queue, and starts once there is.
+            let held = if ids.is_empty() { None } else { h.room() };
             for id in ids {
                 let Some(pos) = b.items.iter().position(|i| i.id == id) else { continue };
                 let item = b.items[pos].clone();
+                let waits = held.is_some() && !forced(&item.start);
                 match b.after_done(&item) {
+                    Some(true) if waits => {
+                        if !item.room_told {
+                            b.items[pos].room_told = true;
+                            untold.entry(option(&item.start, "--space")).or_default().push(item);
+                        }
+                    }
                     Some(true) => {
                         if b.items[pos].apply(ItemEv::Claim { now_ms: now, turn: None, busy: false }).is_ok() {
                             ready.push(b.items[pos].clone());
@@ -1246,6 +1286,7 @@ impl SendQueue {
                         let _ = b.items[pos].apply(ItemEv::Park { why: ParkWhy::AfterCancelled, now_ms: now });
                         b.items[pos].gone_told = true;
                         h.tell(Note {
+                            space: None,
                             session: String::new(),
                             name: item.name.clone(),
                             msg: format!("[queue] #{} (start {}) waited for an instruction that was cancelled: it's parked. `tower queue cancel {}` drops it.", item.id, item.name, item.id),
@@ -1254,14 +1295,31 @@ impl SendQueue {
                     }
                 }
             }
-            if !ready.is_empty()
+            if !(ready.is_empty() && untold.is_empty())
                 && let Err(e) = self.save(&b)
             {
                 eprintln!("[queue] {e:#}");
                 for i in b.items.iter_mut().filter(|i| ready.iter().any(|r| r.id == i.id)) {
                     let _ = i.apply(ItemEv::Release);
                 }
+                for i in b.items.iter_mut().filter(|i| untold.values().flatten().any(|u| u.id == i.id)) {
+                    i.room_told = false;
+                }
                 return;
+            }
+            for (space, items) in &untold {
+                let which: Vec<String> = items.iter().map(|i| format!("#{} (start {})", i.id, i.name)).collect();
+                h.tell(Note {
+                    space: space.clone(),
+                    session: String::new(),
+                    name: items[0].name.clone(),
+                    msg: format!(
+                        "[queue] {} could start now, but {}: waiting in the queue, and started by itself once there is room. When the user wants one of them now all the same: `tower queue force <id>`.",
+                        which.join(", "),
+                        held.as_deref().unwrap_or_default()
+                    ),
+                    speech: String::new(),
+                });
             }
             ready
         };
@@ -1284,6 +1342,7 @@ impl SendQueue {
                     // A start is for the record unless the tower tells everything.
                     if !h.level().quiet() {
                         h.tell(Note {
+                            space: None,
                             session: address.clone(),
                             name: item.name.clone(),
                             msg: format!(
@@ -1302,6 +1361,7 @@ impl SendQueue {
                             let _ = i.apply(ItemEv::Park { why: ParkWhy::StartFailed, now_ms: now });
                             i.gone_told = true;
                             h.tell(Note {
+                                space: None,
                                 session: String::new(),
                                 name: item.name.clone(),
                                 msg: format!(
@@ -1471,7 +1531,7 @@ impl SendQueue {
             if h.level().quiet() && (n.starts_with("[queue] delivered") || n.starts_with("[queue] started")) {
                 continue;
             }
-            h.tell(Note { session: String::new(), name: String::new(), msg: n, speech: String::new() });
+            h.tell(Note { space: None, session: String::new(), name: String::new(), msg: n, speech: String::new() });
         }
         for item in claimed {
             if !item.start.is_empty() {
@@ -1558,6 +1618,7 @@ impl SendQueue {
             b.items = keep;
             let list: Vec<String> = gone.iter().map(|i| format!("#{} for {} ({}): {}", i.id, i.session, i.parked.as_ref().map(ParkWhy::word).unwrap_or(""), i.text)).collect();
             h.tell(Note {
+                space: None,
                 session: String::new(),
                 name: String::new(),
                 msg: format!(
@@ -1632,6 +1693,7 @@ impl SendQueue {
                             b.stuck.insert(session.to_string(), s.status.word().to_string());
                             let n = b.waiting_for(session);
                             h.tell(Note {
+                                space: None,
                                 session: session.into(),
                                 name: s.name.clone(),
                                 msg: format!(
@@ -1669,6 +1731,7 @@ impl SendQueue {
                 if waiting > 0 && !entry.1 && now.saturating_sub(entry.0) >= UNREACHABLE_TELL_MS {
                     entry.1 = true;
                     h.tell(Note {
+                        space: None,
                         session: session.into(),
                         name: session.into(),
                         msg: format!(
@@ -1718,6 +1781,7 @@ impl SendQueue {
                     let _ = b.items[pos].apply(ItemEv::Park { why: ParkWhy::AfterCancelled, now_ms: now });
                     b.items[pos].gone_told = true;
                     h.tell(Note {
+                        space: None,
                         session: s.address.clone(),
                         name: s.name.clone(),
                         msg: format!(
@@ -1880,6 +1944,7 @@ impl SendQueue {
             return;
         }
         h.tell(Note {
+            space: None,
             session: s.address.clone(),
             name: s.name.clone(),
             msg: format!(
@@ -1919,6 +1984,7 @@ impl SendQueue {
         }
         let what = if why == ParkWhy::Replaced { "is a different terminal now" } else { "is gone" };
         h.tell(Note {
+            space: None,
             session: session.into(),
             name: name.into(),
             msg: format!(
@@ -2041,6 +2107,10 @@ trait Sessions: Sync {
     fn record(&self, session: &str, text: &str, kind: &str);
     /// Starts a session (`tower start <args>`); its address.
     fn start(&self, args: &[String]) -> Result<String>;
+    /// Why no session opens by itself now (`crate::disk::hold`); None: it may.
+    fn room(&self) -> Option<String> {
+        None
+    }
     /// Answers the folder-trust question `session` shows (its yes, or its
     /// no), by its keys. False: no such question shows.
     fn answer_trust(&self, _session: &str, _yes: bool) -> Result<bool> {
@@ -2156,6 +2226,9 @@ impl Sessions for Herdr {
         let (s, x, k) = (session.to_string(), text.to_string(), kind.to_string());
         crate::history::later(move || crate::history::record_session("queue", &s, &x, Some(&k)));
     }
+    fn room(&self) -> Option<String> {
+        crate::disk::hold()
+    }
     fn start(&self, args: &[String]) -> Result<String> {
         let mut cmd = std::process::Command::new(config::tower_bin());
         cmd.arg("start").args(args);
@@ -2220,16 +2293,37 @@ fn stopped_at(address: &str) -> Option<u64> {
     super::sessions::registry().get(address).filter(|h| h.state == SessionStatus::Done && h.event_ms > 0 && h.event_ms >= h.prompt_ms).map(|h| h.event_ms)
 }
 
+/// The options of a `tower start` command: what comes before its task.
+fn options(start: &[String]) -> &[String] {
+    let task = usize::from(!start.iter().any(|a| a == "--"));
+    let end = start.iter().position(|a| a == "--").unwrap_or(start.len());
+    &start[..end.saturating_sub(task)]
+}
+
+/// Opens in spite of the disk.
+fn forced(start: &[String]) -> bool {
+    options(start).iter().any(|a| a == "--force")
+}
+
+/// The value of its option `name`.
+fn option(start: &[String], name: &str) -> Option<String> {
+    options(start).windows(2).find(|w| w[0] == name).map(|w| w[1].clone())
+}
+
 /// One line per instruction waiting, for `tower queue list`.
 pub fn describe(items: &[Item], status_of: impl Fn(&str) -> Option<String>) -> Vec<String> {
+    let starts = || match crate::disk::hold() {
+        Some(why) => format!("starts when it may (not now: {why})"),
+        None => "starts when it may".to_string(),
+    };
     items
         .iter()
         .map(|i| {
             let status = match i.state() {
                 ItemState::Parked(why) => format!("parked: {why}"),
                 ItemState::Claimed { .. } => "going in now".into(),
-                ItemState::ToStart => "starts when it may".into(),
-                ItemState::WaitingFor(_) if i.session.is_empty() => "starts when it may".into(),
+                ItemState::ToStart => starts(),
+                ItemState::WaitingFor(_) if i.session.is_empty() => starts(),
                 ItemState::WaitingFor(_) | ItemState::Waiting => status_of(&i.session).unwrap_or_else(|| "gone".into()),
             };
             let ago = crate::phone::ago(i.at_ms);
@@ -2253,6 +2347,8 @@ mod tests {
         unreachable: Mutex<bool>,
         sent: Mutex<Vec<(String, String)>>,
         notes: Mutex<Vec<String>>,
+        /// The space each note names.
+        about: Mutex<Vec<Option<String>>>,
         watched: Mutex<Vec<String>>,
         send_fails: Mutex<bool>,
         /// What went into the history: (session, text, kind).
@@ -2288,6 +2384,7 @@ mod tests {
                 unreachable: Default::default(),
                 sent: Default::default(),
                 notes: Default::default(),
+                about: Default::default(),
                 watched: Default::default(),
                 send_fails: Default::default(),
                 recorded: Default::default(),
@@ -2383,6 +2480,7 @@ mod tests {
         }
         fn tell(&self, note: Note) {
             self.notes.lock().unwrap().push(note.msg);
+            self.about.lock().unwrap().push(note.space);
         }
         fn watch(&self, session: &str, _: &str) {
             self.watched.lock().unwrap().push(session.into());
@@ -2395,6 +2493,9 @@ mod tests {
             self.sent.lock().unwrap().push((format!("start:{name}"), args.last().cloned().unwrap_or_default()));
             self.sessions.lock().unwrap().insert(name.clone(), ("working".into(), Some(7), Some(1)));
             Ok(name)
+        }
+        fn room(&self) -> Option<String> {
+            crate::disk::hold()
         }
         fn peer(&self, msg: crate::peers::Message) {
             self.peers.lock().unwrap().push(msg);
@@ -3147,6 +3248,75 @@ mod tests {
         // And something can wait for the started session in turn.
         assert!(q.lock().delivered.iter().any(|d| d.id == start && d.session == "client-update"));
         assert!(q.add_start("x", "y", &args, &[]).is_err(), "nothing to wait for: tower start it");
+    }
+
+    #[test]
+    fn a_session_that_may_start_waits_while_the_disk_is_tight() {
+        let (q, _d) = queue();
+        let f = Fake::default();
+        f.set("t5", "idle");
+        let Added::Sent { id: api } = q.add_with(&f, "t5", "change the api", &[], None).unwrap().0 else { panic!() };
+        let args = |name: &str, more: &[&str], task: &str| -> Vec<String> { ["--name", name, "--cwd", "/w/client"].iter().chain(more).chain(&[task]).map(|s| s.to_string()).collect() };
+        q.add_start("client-update", "update the client", &args("client-update", &[], "update the client"), &[api]).unwrap();
+        q.add_start("docs", "write the docs", &args("docs", &["--force"], "write the docs"), &[api]).unwrap();
+        f.turn("t5");
+        for s in ["working", "done"] {
+            f.set("t5", s);
+            crate::disk::tests::LEFT.set(Some(8.4));
+            q.tick(&f);
+        }
+        q.tick(&f);
+        assert_eq!(f.sent(), vec!["change the api", "write the docs"], "only what the user asked for in spite of it");
+        let lines = describe(&q.items(), |_| None);
+        assert!(lines.len() == 1 && lines[0].contains("starts when it may (not now: the disk has 8.4 GB left, under 10)"), "{lines:?}");
+        assert_eq!(q.items()[0].tries, 0, "not counted as a start that failed");
+        // Room again: it starts by itself.
+        crate::disk::tests::LEFT.set(Some(10.2));
+        q.tick(&f);
+        assert_eq!(f.sent().last().map(String::as_str), Some("update the client"));
+        crate::disk::tests::LEFT.set(None);
+    }
+
+    #[test]
+    fn a_start_the_disk_holds_back_is_told_to_its_space_once_and_can_be_forced() {
+        let (q, _d) = queue();
+        let f = Fake::default();
+        f.set("t5", "idle");
+        let Added::Sent { id: api } = q.add_with(&f, "t5", "change the api", &[], None).unwrap().0 else { panic!() };
+        let start = |name: &str, space: Option<&str>| {
+            let mut args = vec!["--name", name, "--cwd", "/w/client"];
+            args.extend(space.iter().flat_map(|s| ["--space", s]));
+            // (The task's own words are no option.)
+            args.push("--force");
+            q.add_start(name, "look at it", &args.iter().map(|s| s.to_string()).collect::<Vec<_>>(), &[api]).unwrap()
+        };
+        let (menu, prices, docs) = (start("menu", Some("Shop")), start("prices", Some("Shop")), start("docs", None));
+        crate::disk::tests::LEFT.set(Some(8.4));
+        q.tick(&f);
+        let told = || f.notes.lock().unwrap().iter().filter(|n| n.contains("queue force")).cloned().collect::<Vec<_>>();
+        assert!(told().is_empty(), "what they wait for isn't done yet");
+        f.turn("t5");
+        for s in ["working", "done", "done"] {
+            f.set("t5", s);
+            q.tick(&f);
+        }
+        let notes = told();
+        assert_eq!(notes.len(), 2, "one for each space's tower, once: {notes:?}");
+        assert!(notes[0].contains(&format!("#{docs} (start docs) could start now, but the disk has 8.4 GB left, under 10")), "{notes:?}");
+        assert!(notes[1].contains(&format!("#{menu} (start menu), #{prices} (start prices)")), "{notes:?}");
+        assert!(f.about.lock().unwrap().ends_with(&[None, Some("Shop".into())]));
+        // Kept with the item: a restarted daemon says it no second time.
+        assert!(q.items().iter().filter(|i| !i.start.is_empty()).all(|i| i.room_told));
+        // The user wants one of them now.
+        assert!(q.force(api).is_err() && q.force(9_999).is_err());
+        q.force(menu).unwrap();
+        assert_eq!(options(&q.force(menu).unwrap().start).iter().filter(|a| *a == "--force").count(), 1, "said twice, there once");
+        q.tick(&f);
+        assert!(f.sessions.lock().unwrap().contains_key("menu") && !f.sessions.lock().unwrap().contains_key("prices"));
+        crate::disk::tests::LEFT.set(None);
+        q.tick(&f);
+        assert!(f.sessions.lock().unwrap().contains_key("prices") && f.sessions.lock().unwrap().contains_key("docs"));
+        assert_eq!(told().len(), 2);
     }
 
     fn orb() -> crate::peers::Sender {

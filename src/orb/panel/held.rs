@@ -24,6 +24,7 @@ use gpui_kit::component::{h_flex, v_flex};
 
 use super::card::{pr_facts, stake_word};
 use super::home::{Once as _, meta_row};
+use super::keys::Reach as _;
 use super::prchip::Line;
 use super::still::No;
 use super::{CYAN, Panel, ROSE};
@@ -41,6 +42,8 @@ pub(super) enum News {
     None,
     /// More to read. What it shows still holds.
     More,
+    /// What the user asked back on the card is answered.
+    Answer,
     /// What it shows isn't so any more.
     Changed,
 }
@@ -106,7 +109,14 @@ impl Held {
         let mut news = keep(&first.summary, &mut d.summary, News::Changed);
         news = news.max(keep(&first.detail, &mut d.detail, News::Changed));
         news = news.max(keep(&first.full, &mut d.full, News::More));
+        // The line over the card: how it came back, what was asked on it and answered since.
+        if (&first.back, &first.again) != (&d.back, &d.again) {
+            let answers = |d: &Decision| d.asked_back.iter().filter(|a| !a.answer.is_empty()).count();
+            news = news.max(if answers(d) > answers(first) { News::Answer } else { News::More });
+            (d.back, d.again) = (first.back.clone(), first.again.clone());
+        }
         news = news.max(keep(&first.why, &mut d.why, News::More));
+        news = news.max(keep(&first.space, &mut d.space, News::More));
         if first.scores != d.scores {
             d.scores = first.scores.clone();
             news = news.max(News::More);
@@ -234,7 +244,7 @@ impl Panel {
         let done = {
             let acts = self.acts(cx);
             let steps: Vec<_> = d.prs.iter().map(|p| p.key()).map(|k| format!("{k} {:?} {}", acts.steps.get(&k), acts.bodies.contains(&k))).collect();
-            format!("{} {} {} {}", acts.bodies.contains(&format!("text:{}", d.id)), acts.chain.contains(&d.id), steps.join("\u{1f}"), d.notes.len())
+            format!("{} {} {} {}", acts.bodies.contains(&format!("text:{}", d.id)), acts.chain.contains(&d.id), steps.join("\u{1f}"), d.notes.len() + d.asked_back.len())
         };
         let run = self.run_of(d, cx).map(|r| format!("{} {}", r.id, r.over));
         let t = self.tower.read(cx);
@@ -312,12 +322,14 @@ impl Panel {
         let (word, colour) = match news {
             News::None => return None,
             News::More => ("New details", CYAN),
+            News::Answer => ("Your question is answered", CYAN),
             News::Changed => ("This changed", ROSE),
         };
         Some(
             div()
                 .id("card-news")
                 .debug_selector(|| "card-news".into())
+                .reach()
                 .flex_none()
                 .cursor_pointer()
                 .text_size(px(12.5))

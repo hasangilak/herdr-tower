@@ -442,6 +442,11 @@ pub struct Start<'a> {
     pub todo_tools: bool,
     /// The model it asks for advice (`[sessions] advisor`): `--advisor <model>`.
     pub advisor: Option<&'a str>,
+    /// The model and effort it starts on (`[sessions] model` and `effort`, or
+    /// what this start asked for): `--model <model> --effort <level>`. None:
+    /// the account's own.
+    pub model: Option<&'a str>,
+    pub effort: Option<&'a str>,
 }
 
 /// `flags` with `--advisor <model>` added when they name no advisor of
@@ -594,8 +599,10 @@ pub fn command(s: &Start) -> Vec<String> {
         None => a.push("claude".into()),
     }
     a.extend(["-n".into(), s.name.into()]);
-    if let Some(m) = s.advisor {
-        a.extend(["--advisor".into(), m.into()]);
+    for (flag, v) in [("--model", s.model), ("--effort", s.effort), ("--advisor", s.advisor)] {
+        if let Some(v) = v {
+            a.extend([flag.into(), v.into()]);
+        }
     }
     if !s.task.is_empty() {
         a.push(s.task.into());
@@ -713,7 +720,7 @@ mod tests {
     #[test]
     fn the_sessions_the_tower_opens_get_its_advisor() {
         // `tower start`: as `/advisor fable` typed in it, before its task.
-        let s = Start { name: "x", cwd: None, on: None, task: "fix it", account: Some("orca"), cca: "/bin/cca", todo_tools: false, advisor: Some("fable") };
+        let s = Start { name: "x", cwd: None, on: None, task: "fix it", account: Some("orca"), cca: "/bin/cca", todo_tools: false, advisor: Some("fable"), model: None, effort: None };
         assert_eq!(command(&s), ["/bin/cca", "orca", "-n", "x", "--advisor", "fable", "fix it"]);
         assert_eq!(command(&Start { advisor: None, ..s }), ["/bin/cca", "orca", "-n", "x", "fix it"], "advisor off: none");
         // Its resume keeps it, as the started command had it…
@@ -741,6 +748,48 @@ mod tests {
     }
 
     #[test]
+    fn the_sessions_the_tower_opens_start_on_their_model_and_effort() {
+        use crate::config::{Config, RunsOn};
+        // `[sessions] model` and `effort`: Opus 5.6 at xhigh unless set, by id or by the picker's name…
+        let set = |text: &str| Config::from_text(text).unwrap().sessions.runs_on();
+        let own = |m: &str, e: &str| (Some(m.to_string()), Some(e.to_string()));
+        assert_eq!(set(""), own("claude-opus-5-6", "xhigh"));
+        assert_eq!(set("[sessions]\nmodel = \"Fable 5.2\"\neffort = \"HIGH\"\n"), own("claude-fable-5-2", "high"));
+        // …the account's own when told so, and a typo never keeps a session from starting.
+        assert_eq!(set("[sessions]\nmodel = \"default\"\neffort = \"\"\n"), (None, None));
+        assert_eq!(set("[sessions]\nmodel = \"opus 5 6\"\neffort = \"xhgh\"\n"), own("claude-opus-5-6", "xhigh"));
+        // The towers' own model is another setting: this one doesn't move it.
+        let brains = Config::from_text("[sessions]\nmodel = \"claude-fable-5-2\"\n").unwrap().brains;
+        assert_eq!((brains.model.as_str(), brains.effort.as_str()), ("claude-opus-5-5", "high"));
+
+        // What a start asks for wins, each on its own; none asked: the setting.
+        let of = |m: Option<&str>, e: Option<&str>| RunsOn::of(set(""), m, e);
+        let runs = of(None, None).unwrap();
+        assert_eq!((runs.says().as_str(), runs.why), ("Opus 5.6 at xhigh effort", "the sessions' setting: none was asked for"));
+        assert_eq!(of(Some("sonnet"), None).unwrap().says(), "sonnet at xhigh effort");
+        assert_eq!(of(None, Some("low")).unwrap().says(), "Opus 5.6 at low effort");
+        assert_eq!(of(Some("default"), Some("default")).unwrap().says(), "the account's own model");
+        assert!(of(Some("--resume"), None).is_err() && of(None, Some("huge")).is_err());
+
+        // As flags of claude itself, for that session only: before its task.
+        let s = Start { name: "x", cwd: None, on: None, task: "fix it", account: Some("orca"), cca: "/bin/cca", todo_tools: false, advisor: Some("fable"), model: runs.model.as_deref(), effort: runs.effort.as_deref() };
+        let line = command(&s);
+        assert_eq!(line, ["/bin/cca", "orca", "-n", "x", "--model", "claude-opus-5-6", "--effort", "xhigh", "--advisor", "fable", "fix it"]);
+        assert_eq!(command(&Start { model: None, effort: None, advisor: None, ..s }), ["/bin/cca", "orca", "-n", "x", "fix it"], "the account's own: no flag");
+        // Its resume or move keeps them (the running program's own arguments), and one that was
+        // started without them gets none: a conversation is never switched to another model.
+        let argv: Vec<String> = ["claude".to_string()].into_iter().chain(line[2..].iter().cloned()).collect();
+        assert_eq!(crate::reopen::flags_of(&argv), ["--model", "claude-opus-5-6", "--effort", "xhigh", "--advisor", "fable"]);
+        assert_eq!(with_advisor(crate::reopen::flags_of(&["claude", "-n", "x", "fix it"].map(String::from)), Some("fable")), ["--advisor", "fable"]);
+        // Its first task is still told from its flags.
+        let given = |argv: &[String]| crate::daemon::typed::given_task(&json!({ "argv": argv }));
+        assert_eq!(given(&line).as_deref(), Some("fix it"));
+        for advisor in [Some("fable"), None] {
+            assert_eq!(given(&command(&Start { task: "", advisor, ..s })), None, "no task: a flag's value is none");
+        }
+    }
+
+    #[test]
     fn builds_the_start_command() {
         let s = Start {
             name: "fix-login",
@@ -751,6 +800,8 @@ mod tests {
             cca: "/bin/cca",
             todo_tools: false,
             advisor: None,
+            model: None,
+            effort: None,
         };
         assert_eq!(
             hc_run_args_in(&s, None),
@@ -785,7 +836,7 @@ mod tests {
         let fish = in_login_shell("/opt/homebrew/bin/fish", vec!["claude".into(), "-n".into(), "x".into()]);
         assert_eq!(fish, ["/opt/homebrew/bin/fish", "-lic", "exec $argv", "claude", "-n", "x"]);
         // On another machine: as that machine runs it, no shell of this one's.
-        let s = Start { name: "x", cwd: None, on: Some("vps"), task: "", account: None, cca: "cca", todo_tools: false, advisor: None };
+        let s = Start { name: "x", cwd: None, on: Some("vps"), task: "", account: None, cca: "cca", todo_tools: false, advisor: None, model: None, effort: None };
         assert_eq!(hc_run_args(&s), ["run", "--bg", "--json", "--outlive-parent", "--name", "x", "--on", "vps", "--", "claude", "-n", "x"]);
         // With its task list on (the default): env sets it, here and on another machine alike.
         let s = Start { todo_tools: true, ..s };

@@ -31,6 +31,7 @@ use gpui::{AnyElement, Context, FontWeight, SharedString, div, prelude::*, px, r
 use crate::orb::look::{self, fill, rgb, rgba, track};
 use gpui_kit::component::{h_flex, v_flex};
 
+use super::keys::Reach as _;
 use super::home::{CARD, LINE, SOFT, bay_label, empty_box};
 use super::space::session_mark;
 use super::window::{bay, lrow, mark_box, nm};
@@ -184,6 +185,7 @@ impl Panel {
         Some(
             v_flex()
                 .id("side-accounts")
+                .reach()
                 .w_full()
                 .gap(px(7.0))
                 .px(px(8.0))
@@ -292,6 +294,7 @@ impl Panel {
             let (name, b2) = (l.name.clone(), b.clone());
             div()
                 .id(SharedString::from(format!("acc-browser-{}-{i}", l.name)))
+                .reach()
                 .flex_none()
                 .px(px(10.0))
                 .py(px(3.0))

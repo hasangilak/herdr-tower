@@ -8,7 +8,6 @@
 //! starts one, the watch firing (or `tower job done`) ends it. Its events
 //! share a `job` id; the latest one says where it stands.
 
-use std::io::Write;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -146,14 +145,10 @@ pub fn append(mut e: Entry) {
     if e.at == 0 {
         e.at = now_ms();
     }
-    let Ok(mut line) = serde_json::to_string(&e) else { return };
-    line.push('\n');
+    let Ok(line) = serde_json::to_string(&e) else { return };
     let path = path();
     let _ = path.parent().map(std::fs::create_dir_all);
-    // One write per line, in append mode: writers in several processes don't interleave.
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-        let _ = f.write_all(line.as_bytes());
-    }
+    let _ = crate::save::line(path, &line);
 }
 
 /// An entry about a session, with its name and space filled in from Herdr.

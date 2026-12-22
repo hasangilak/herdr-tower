@@ -9,8 +9,9 @@
 //! (`daemon::failed`), for its card, and has them repaired the same way: by
 //! itself only with `[prs] repair_failed_checks` on (`crate::failed`).
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -32,6 +33,8 @@ pub trait Hands: Send + Sync {
     fn find(&self, space: &str, repo: &str) -> Option<(String, String)>;
     /// A session started in `space` in `repo`'s folder, with `task`: its address and name.
     fn start(&self, space: &str, repo: &str, task: &str) -> Result<(String, String)>;
+    /// Why no session opens by itself now (`crate::disk::hold`); None: it may.
+    fn room(&self) -> Option<String>;
     /// `text` into the session's queue: its id there if it waits (the session is busy).
     fn tell(&self, address: &str, text: &str) -> Result<Option<u64>>;
     /// `tell` at the user's press: though it was told the same a moment ago (it came back since).
@@ -141,7 +144,22 @@ pub fn tick(prs: &Prs, hands: &dyn Hands, begun: u64) {
             }
             // Its settings can't be read just now: nothing is begun by itself on them.
             Act::Ask { what: CHECKS, .. } if on.is_none() && !pr.failed.as_ref().is_some_and(|f| f.pressed) => {}
-            Act::Ask { what, tries } => drop(claim_and_ask(prs, &pr.fix, &pr, what, tries, hands, now, false)),
+            Act::Ask { what, tries } => {
+                // A session would open for it by itself: not with little room on the disk. It stays as
+                // it is, and is asked about again at each look. (One the user presses for opens: `resolve`.)
+                if let Some(why) = hands.room()
+                    && !space_of(&pr).is_empty()
+                    && whom(&pr, hands).is_none()
+                {
+                    // (In the log once per head.)
+                    static SAID: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+                    if SAID.lock().unwrap_or_else(|e| e.into_inner()).insert(format!("{k} {}", pr.head_sha)) {
+                        eprintln!("[fixes] {k}: a session for its {what} opens once there is room ({why})");
+                    }
+                    continue;
+                }
+                claim_and_ask(prs, &pr.fix, &pr, what, tries, hands, now, false);
+            }
         }
     }
 }
@@ -182,6 +200,19 @@ fn claim_and_ask(prs: &Prs, was: &Option<Fix>, pr: &Pr, what: &str, tries: u32, 
     Some(fix)
 }
 
+fn space_of(pr: &Pr) -> &str {
+    pr.space.as_deref().unwrap_or_default()
+}
+
+/// Who is there to fix `pr`: the one asked last time, else its own session,
+/// else another of its space in its repo. None: one would be started.
+fn whom(pr: &Pr, hands: &dyn Hands) -> Option<(String, String)> {
+    let asked_before = pr.fix.as_ref().map(|f| (f.to.clone(), f.to_name.clone())).filter(|(a, _)| !a.is_empty());
+    let own = (!pr.session.is_empty()).then(|| (pr.session.clone(), pr.name.clone()));
+    let there = asked_before.into_iter().chain(own).find(|(a, _)| hands.alive(a));
+    there.or_else(|| (!space_of(pr).is_empty()).then(|| hands.find(space_of(pr), &pr.repo)).flatten())
+}
+
 /// Tells the PR's session (else another of its space in its repo, else one
 /// started for it) to fix `what`: the fix as it now stands.
 /// `quotes`: what the logs of its failed checks say; `pressed`: the user asked for it.
@@ -190,16 +221,12 @@ fn ask(pr: &Pr, what: &str, tries: u32, quotes: &[(Run, Option<String>)], hands:
     // (Whoever isn't its own session is told its branch, and to leave the one it is on alone.)
     let text = |own: bool| if what == CHECKS { failed::ask_text(pr, tries, own, quotes) } else { fixes::ask_text(pr, what, tries, &k, own) };
     let mut fix = Fix { what: what.into(), head_asked: pr.head_sha.clone(), asked_ms: now, tries, ..Default::default() };
-    // Whom: the one asked last time if still there, else the PR's own, else another in its repo.
-    let asked_before = pr.fix.as_ref().map(|f| (f.to.clone(), f.to_name.clone())).filter(|(a, _)| !a.is_empty());
-    let own = (!pr.session.is_empty()).then(|| (pr.session.clone(), pr.name.clone()));
-    let space = pr.space.clone().unwrap_or_default();
-    let there = asked_before.into_iter().chain(own).find(|(a, _)| hands.alive(a)).or_else(|| (!space.is_empty()).then(|| hands.find(&space, &pr.repo)).flatten());
-    let told = match there {
+    let space = space_of(pr);
+    let told = match whom(pr, hands) {
         Some((address, name)) => if pressed { hands.tell_again(&address, &text(address == pr.session)) } else { hands.tell(&address, &text(address == pr.session)) }.map(|q| (address, name, q)),
         None if space.is_empty() => Err(anyhow::anyhow!("it has no space to start a session in")),
         // (It may start in the space's own worktree, where others work.)
-        None => hands.start(&space, &pr.repo, &text(false)).map(|(a, n)| (a, n, None)),
+        None => hands.start(space, &pr.repo, &text(false)).map(|(a, n)| (a, n, None)),
     };
     match told {
         Ok((address, name, queued)) => {
@@ -258,20 +285,24 @@ pub fn resolve(prs: &Prs, hands: &dyn Hands, key: &str, by: &str, now: u64) -> R
 
 /// The session said it can't resolve it (`tower pr cant-fix`): the user's, once, with its words.
 pub fn cant_fix(prs: &Prs, key: &str, why: &str, by: &str) -> Result<Pr> {
-    let Some(pr) = prs.get(key) else { bail!("the tower doesn't know {key}") };
-    // (A repair of its checks can be given up while they run again, too.)
-    let repair = pr.fix.as_ref().is_some_and(|f| f.what == CHECKS);
-    if fixes::for_press(&pr).is_none() && !repair {
-        bail!("{key} has no conflicts with {} the tower knows of: nothing to give up on", pr.base);
+    loop {
+        let Some(pr) = prs.get(key) else { bail!("the tower doesn't know {key}") };
+        // (A repair of its checks can be given up while they run again, too.)
+        let repair = pr.fix.as_ref().is_some_and(|f| f.what == CHECKS);
+        if fixes::for_press(&pr).is_none() && !repair {
+            bail!("{key} has no conflicts with {} the tower knows of: nothing to give up on", pr.base);
+        }
+        let mut f = pr.fix.clone().unwrap_or_else(|| Fix { what: fixes::for_press(&pr).unwrap_or("conflicts").into(), to: by.into(), ..Default::default() });
+        let why = why.trim();
+        let it = if f.what == CHECKS { "repair" } else { "resolve" };
+        f.back = Some(if why.is_empty() { format!("its session says it can't {it} it") } else { format!("its session can't {it} it: {why}") });
+        f.asking = None;
+        // (Changed while it was read: looked at anew, as it is now.)
+        if prs.swap_fix(key, &pr.fix, Some(f)) {
+            eprintln!("[fixes] {key}: {by} can't fix it, the user's now");
+            return Ok(prs.get(key).unwrap_or(pr));
+        }
     }
-    let mut f = pr.fix.clone().unwrap_or_else(|| Fix { what: fixes::for_press(&pr).unwrap_or("conflicts").into(), to: by.into(), ..Default::default() });
-    let why = why.trim();
-    let it = if f.what == CHECKS { "repair" } else { "resolve" };
-    f.back = Some(if why.is_empty() { format!("its session says it can't {it} it") } else { format!("its session can't {it} it: {why}") });
-    f.asking = None;
-    prs.set_fix(key, Some(f));
-    eprintln!("[fixes] {key}: {by} can't fix it, the user's now");
-    Ok(prs.get(key).unwrap_or(pr))
 }
 
 /// Herdr, the queue and the chains, for real.
@@ -305,6 +336,10 @@ impl Hands for Real {
                     .is_some_and(|r| r.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase() == want))
             })
             .map(|s| (s.address, s.name))
+    }
+
+    fn room(&self) -> Option<String> {
+        crate::disk::hold()
     }
 
     fn start(&self, space: &str, repo: &str, task: &str) -> Result<(String, String)> {
@@ -411,9 +446,14 @@ mod tests {
         queue: Mutex<Vec<u64>>,
         withdrawn: Mutex<Vec<u64>>,
         started: Mutex<Vec<(String, String, String)>>,
+        /// Why no session opens by itself.
+        room: Option<String>,
     }
 
     impl Hands for Fake {
+        fn room(&self) -> Option<String> {
+            self.room.clone()
+        }
         fn alive(&self, a: &str) -> bool {
             self.alive.iter().any(|x| x == a)
         }
@@ -547,6 +587,39 @@ mod tests {
     }
 
     #[test]
+    fn a_session_for_a_conflict_waits_for_room_on_the_disk_unless_the_user_presses() {
+        let tight = |alive: &[&str]| Fake { can_start: true, alive: alive.iter().map(|s| s.to_string()).collect(), room: Some("the disk has 8.5 GB left, under 10".into()), ..Default::default() };
+        let of = |name: &str| {
+            let prs = store(name);
+            prs.put(pr("conflicting", "dirty", "a1"), "found");
+            let k = prs.list().remove(0).key();
+            (prs, k)
+        };
+        // Nobody there: none is opened, however often it is looked at, and nothing is put on the PR.
+        let (prs, k) = of("room");
+        let hands = tight(&[]);
+        for n in 1..=3 {
+            tick(&prs, &hands, n * 10_000);
+        }
+        assert!(hands.started.lock().unwrap().is_empty() && prs.get(&k).unwrap().fix.is_none(), "it isn't back with the user either");
+        // The user's press opens one all the same.
+        assert!(resolve(&prs, &hands, &k, "mac", 40_000).unwrap().1);
+        assert_eq!(hands.started.lock().unwrap().len(), 1);
+        // Room again: opened, as the first try.
+        let (prs, k) = of("room-again");
+        tick(&prs, &tight(&[]), 1_000);
+        let hands = Fake { can_start: true, ..Default::default() };
+        tick(&prs, &hands, 11_000);
+        assert_eq!((hands.started.lock().unwrap().len(), prs.get(&k).unwrap().fix.unwrap().tries), (1, 1));
+        // Its session is there: told, that opens nothing.
+        let (prs, k) = of("room-there");
+        let own = prs.get(&k).unwrap().session;
+        let hands = tight(&[&own]);
+        tick(&prs, &hands, 1_000);
+        assert_eq!((hands.told.lock().unwrap().len(), hands.started.lock().unwrap().len()), (1, 0));
+    }
+
+    #[test]
     fn its_own_session_is_told_once_and_gone_another_is_found_or_started() {
         let prs = store("own");
         prs.put(pr("conflicting", "dirty", "a1"), "found");
@@ -604,6 +677,9 @@ mod tests {
     }
 
     impl Hands for Slow {
+        fn room(&self) -> Option<String> {
+            None
+        }
         fn tell_again(&self, a: &str, t: &str) -> Result<Option<u64>> {
             self.tell(a, t)
         }
@@ -774,6 +850,59 @@ mod tests {
             wrong
         });
         assert_eq!(wrong, 0, "of 300 askings beside another writer");
+    }
+
+    /// A session gives up while somebody else is claiming it: the claim isn't
+    /// put back to the one before.
+    #[test]
+    fn giving_up_leaves_a_newer_claim() {
+        let s = slow("gives-up", true, |_| {});
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let lost = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    cant_fix(&s.prs, SHOP, "the column is gone", "t5").unwrap();
+                }
+            });
+            let lost = (1..=300u64)
+                .filter(|i| {
+                    let claim = Some(Fix::claim(&shop_pr(12, "a1"), "conflicts", 1, *i));
+                    while !s.prs.swap_fix(SHOP, &s.prs.get(SHOP).unwrap().fix, claim.clone()) {}
+                    std::thread::sleep(Duration::from_micros(400));
+                    s.prs.get(SHOP).unwrap().fix.is_none_or(|f| f.asked_ms != *i)
+                })
+                .count();
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            lost
+        });
+        assert_eq!(lost, 0, "of 300 claims beside one who gives up");
+    }
+
+    /// The same for a PR's other own fields: a score given beside a writer
+    /// of something else stays.
+    #[test]
+    fn other_writers_leave_the_score_alone() {
+        let s = slow("other-score", true, |_| {});
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let lost = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut n = 0;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    n += 1;
+                    s.prs.set_described(SHOP, crate::describe::Described { summary: format!("s{n}"), of: n });
+                }
+            });
+            let lost = (1..=300u64)
+                .filter(|i| {
+                    s.prs.set_score(SHOP, Some(crate::prscore::Score { line: format!("score {i}"), ..Default::default() }));
+                    std::thread::sleep(Duration::from_micros(400));
+                    s.prs.get(SHOP).unwrap().score.is_none_or(|k| k.line != format!("score {i}"))
+                })
+                .count();
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            lost
+        });
+        assert_eq!(lost, 0, "of 300 scores beside another writer");
     }
 
     /// It conflicts, is asked about, is fixed, and conflicts again: asked anew. Closed meanwhile, or clean: nothing is kept.
@@ -1036,6 +1165,9 @@ mod tests {
     }
 
     impl Hands for Shop {
+        fn room(&self) -> Option<String> {
+            self.hands.room()
+        }
         fn alive(&self, a: &str) -> bool {
             self.hands.alive(a)
         }

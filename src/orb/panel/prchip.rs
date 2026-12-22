@@ -29,6 +29,7 @@ use crate::orb::look::{self, rgb, rgba};
 use gpui_kit::component::input::Textarea;
 use gpui_kit::component::{Icon, IconName, Sizable as _, h_flex, v_flex};
 
+use super::keys::Reach as _;
 use super::home::{LINE, SOFT, acts_row, card_box, card_title, cstat, cstat_busy, markdown, mbtn};
 use super::still::Takes;
 use super::{AMBER, CYAN, Panel, ROSE, glass};
@@ -544,7 +545,7 @@ impl Panel {
                             .text_size(px(11.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(ROSE))
-                            .child(format!("NOT IN THIS MERGE · {}", why.to_uppercase()))
+                            .child(if crate::orb::look::before() { format!("NOT IN THIS MERGE · {}", why.to_uppercase()) } else { format!("Not in this merge: {why}") })
                     }))
                     .child(
                         h_flex()
@@ -562,6 +563,7 @@ impl Panel {
                         el.child(
                             div()
                                 .id(SharedString::from(format!("merge-body-{}", l.key)))
+                                .reach()
                                 .mt(px(2.0))
                                 .text_size(px(12.0))
                                 .font_weight(FontWeight::SEMIBOLD)
@@ -713,6 +715,7 @@ impl Panel {
                         .child(
                             div()
                                 .id(SharedString::from(format!("pr-words-add-{id}")))
+                                .reach()
                                 .size(px(26.0))
                                 .flex()
                                 .flex_none()
@@ -737,6 +740,7 @@ impl Panel {
                 out = out.child(
                     div()
                         .id(SharedString::from(format!("pr-words-{id}")))
+                        .reach()
                         .px(px(12.0))
                         .py(px(9.0))
                         .rounded(px(12.0))

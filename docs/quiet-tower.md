@@ -422,6 +422,38 @@ orders them at the end):
 
 From two columns' width, 4 and 5 are beside 2 and 3.
 
+### Finding things, and the keyboard (the Mac)
+
+**The record** has one field (`src/orb/panel/find.rs`). Every word has to be
+in an entry's text or place; "today" and "yesterday" are days. It searches
+the live history and the files put aside when that got too long, off the UI
+thread, and shows the newest 200. A row opens to all it says. The chips narrow
+it to what you said, decisions, what finished or what went wrong; opened from
+a space it starts with that space only.
+
+**Keys** (`src/orb/panel/keys.rs`, listed in Settings): 1 to 9 answer the open
+card, the arrows go through the cards, ⌘Z takes the last answer back, ⌘I shows
+a card's details, ⌘F finds, ⌘N, ⌘, and ⌘0 to ⌘9 go somewhere, ⌘[ goes back.
+Arrows and ⌘Z do this only while the message is empty; with words in it they
+are the message's own.
+
+**Tab** goes through every button: what is shown, then the sidebar, then the
+message. Space or Enter presses one, and letters typed there go to the
+message. A new button gets `.reach()` (`.reach_filled(true)` when it has a
+fill of its own), which also makes its list scroll to it.
+
+### Settings (the Mac)
+
+`src/orb/panel/prefs.rs`: a row for each setting, in groups by what it is
+about (what reaches you, look and voice, how it works, bugs, phone,
+keyboard). A row has the setting's name, one plain sentence on what its
+choice does now, and the choice at the right. How it works exactly is behind
+**More**. Something that is on or off is a switch. `settings.rs` is the view
+from before; both set the same things.
+
+Amber is for what needs the user (`asking`). The main button of any other
+place is blue.
+
 ### One card for every kind (the Mac)
 
 `src/orb/panel/card.rs` draws every decision the same way, top to bottom:
@@ -2157,12 +2189,13 @@ before it is shown (`score_found`): the plan its space was launched with
 (the latest) is asked for the prediction it is (`plans::Book::match_pr`:
 the same repo, not matched yet, the same base first, then the title that
 shares the most words, then the first in order; a PR found again keeps its
-prediction), and the PR's own title and files at its head are read (`gh pr
-view --json files,headRefOid`). The score is the prediction's with what the
+prediction), and the PR's own title and the files merging it would change in
+its base as that is now are read (`prs::fetch_merging`). The score is the prediction's with what the
 files show added; what they show and the plan didn't is said so ("…, which
 the plan didn't predict"). A PR no plan predicted is scored on its own
 title and files. A push since (its head moved) is read again at the next
-look. The score is on the PR (`score`, in `prs.json`, `GET /v1/prs`, the
+look, and so is one whose base moved since: when the PR it was stacked on
+went in, the reasons that were the other's go with it. The score is on the PR (`score`, in `prs.json`, `GET /v1/prs`, the
 `pr` event), on the merge card's row and in a merge decision's `prs[]`; a
 PR that needs review has its line among the merge's warnings and is never
 the tower's pick; the space's view adds the word to each PR's line.
@@ -2205,8 +2238,8 @@ release, so it is part of every PR from the plan on (`prscore::Validation`):
 A PR check also establishes whether the change breaks other people's
 functionality (`src/impact.rs`):
 
-- **What it changes** that others can use, read from its diff (`gh pr
-  diff`): public functions, types and constants it removes, renames or
+- **What it changes** that others can use, read from what merging it would
+  change in its base's newest commit (below): public functions, types and constants it removes, renames or
   whose parameters it changes (`export` in JS/TS, `pub` in Rust, a capital
   in Go, a module-level name in Python, what isn't `private` in
   Kotlin/Java/Swift); API routes it no longer has; fields of what an API
@@ -2222,13 +2255,50 @@ functionality (`src/impact.rs`):
   words; a route by its fixed part): the PR's own repo outside the files
   the PR changes, and every other repo (the dashboard that calls a
   serverless API, the SDK, the mobile app). Docs, lockfiles and built
-  files don't count; nor does a definition of the same name. Nor what
-  can't be the same one: a function or type used from code in another
-  language (a Go function's name in TypeScript; YAML, JSON and shell still
-  count, as a `serverless.yml` names a handler), or a Go one under
-  `internal/` used from another repo (Go lets only its own module import
-  it). Routes, fields, columns, config keys and events cross languages.
-  Each use is named: repo, file, line, and the function it is in.
+  files don't count; nor does a definition of the same name. Routes,
+  fields, columns, config keys and events count wherever their name
+  stands: they do cross languages and repos. Each use is named: repo,
+  file, line, and the function it is in.
+- **A function's or type's name** is often only a word (`left` in a
+  stylesheet), so a line with it counts only when it can be a use
+  (`src/reach.rs`):
+  - in a file that can call it: code in its language, or a settings file
+    or script that names the file it is in (a `serverless.yml`'s
+    `handler: src/cart.total`);
+  - in another repo, only when that can get at the PR's: it names the
+    repo or one of its packages in a manifest, an import, a workflow or a
+    path beside it. A Go name under `internal/` never. When the PR's repo
+    isn't checked out here nobody can tell, and every use counts;
+  - not in a comment or a sentence (code in a string's `${…}` counts);
+  - in the PR's own repo, not when it is another thing of that name: a
+    script that never loads the changed file, a Kotlin, Java or Go file
+    of another package that doesn't import it, another module's or type's
+    in Rust (`describe::ask` for `fixes::ask`), a method called with
+    another number of arguments.
+
+  What it can't tell stays a use.
+- **A route is removed** when a line with it goes out of the code, not when
+  one goes out of a test (a test file, a Rust file's `mod tests`), and not
+  when it still stands there: the same call with it on a new line or left
+  in the same file (`:id` and `{order}` are the same parameter), or, for a
+  line that only went to it (`fetch(…)`, `router.push(…)`), any line of the
+  repo's code. In doubt it is removed.
+- **What merging it changes** is judged against the base as it is now, not
+  against where the PR once left it (`gh pr diff`): for a PR stacked on
+  another, GitHub goes on giving the other's changes as its own after that
+  was merged. Read is GitHub's own test merge, when it is of the PR's head
+  into the base's newest commit; else the head compared with that commit,
+  without the files that are the same in both and, when the two merge
+  without a conflict, without removed lines the base no longer has. The
+  base's newest commit is asked once a minute: when it moved, the PR is
+  read again (searched again only when what it changes differs), and the
+  reasons its files gave before are replaced; its plan's stay, and so does
+  a break someone reported. Before the tower merges one itself it asks
+  once more, and leaves it when the base has moved since. When GitHub
+  can't say, nothing is merged. After half an hour of that the PR is the
+  user's, and only the time GitHub describes another PR counts: with it
+  down there is nothing to decide. When it answers, but describes no other
+  PR either, it is two hours.
 - **The reviewer** (when the space has one) is told to check them: compile
   or type-check them, run their tests against the change, search for what
   the tower missed, and report: `tower impact <pr> breaks "<what breaks,
@@ -2257,8 +2327,8 @@ functionality (`src/impact.rs`):
   checked that nothing does (`outside`); a dependent it breaks makes it a
   breaking change in the plan already, shown under its row ("⚠ Breaks").
 
-The search is by name: a same-named thing that isn't the same one is a
-false alarm, which sends the PR to the user; never the other way.
+The search is by name: a same-named thing it can't tell from the changed
+one is a false alarm, which sends the PR to the user; never the other way.
 
 ### The release track: dev and prod
 
@@ -2568,6 +2638,7 @@ that moment, it goes to the main brain too. Nothing is dropped.
 |---|---|---|
 | `[watch]`, `[queue]`, `[agenda]` (the radar's outbox) | the session's (`where`), as the radar knows it | that space's brain, else main |
 | `[space]` (a space is ready to close) | the space | that space's brain, else main |
+| `[disk]` (the disk gets full: its sessions' biggest folders) | those of the sessions named, or the space a worktree was made for | that space's brain, else main (one note for all of those) |
 | `[question]`, `[question-text]` | the space of the session the note names (`brain::session_in`) | that space's brain, else main |
 | `[session]`: a session runs `tower queue tower "…"` | the sender's | the sender's own space's brain; from a space without one: main |
 | `[session]`: a session runs `tower queue tower-<slug> "…"` | | that brain, as addressed |
@@ -2640,10 +2711,10 @@ model = "claude-opus-5-5"   # the default when the key is absent
 effort = "high"             # low | medium | high | xhigh | max; the default when absent
 ```
 
-- The picker offers `claude-fable-5-2` (Fable 5.2), `claude-opus-5-5`
-  (Opus 5.5), `claude-sonnet-5-5` (Sonnet 5.5) and `claude-haiku-5-5`
+- The picker offers `claude-fable-5-2` (Fable 5.2), `claude-opus-5-6`
+  (Opus 5.6), `claude-opus-5-5` (Opus 5.5), `claude-sonnet-5-5` (Sonnet 5.5) and `claude-haiku-5-5`
   (Haiku 5.5). The command line takes any other name the program does (an
-  alias, a full name), as typed; one of the four may be given by its
+  alias, a full name), as typed; one of the five may be given by its
   picker name ("opus 5.5").
 - **How it is applied.** A brain is started as `claude -n <its name>
   --model <model> --effort <effort> <claude_args…>` (`brains::argv`):
