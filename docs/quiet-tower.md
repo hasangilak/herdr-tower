@@ -365,6 +365,25 @@ question set behind it (a raise) has that block now too.
   again (`tower agenda requeue`); a task that fails after any retry is
   still a `failed` decision.
 
+### The first screen (the Mac)
+
+The panel and the full window's All spaces say three things, in this order
+(`src/orb/panel/day.rs`):
+
+- **What needs you**: the title ("3 need you", "Nothing needs you"), the open
+  card, and the next three as rows ("Show all 9").
+- **Moving**: each space at work, what its last active session does now
+  (`day::doing`: the item of its task list, else its job or its last words),
+  the step it is at, and how long the space has been at work.
+- **Finished in the last day** (`day::finished`): the receipts, what was
+  merged (one row per space and branch, named by what the changes do) and the
+  spaces that closed, newest first. A click shows all of a row.
+
+The line under the title counts the last two ("2 moving · 8 finished"); a
+click there scrolls to them. The tower's own lines (messages that wait for a
+busy session, bugs that wait for a space) are folded to a line each. With
+Settings › Look › As before it is the queue beside the missions, as it was.
+
 ### One card for every kind (the Mac)
 
 `src/orb/panel/card.rs` draws every decision the same way, top to bottom:

@@ -73,6 +73,7 @@ const ACCOUNT_HUES: [u32; 8] = [0x6eeaa8, 0xf0a6ff, 0xffb98a, 0xc8f06e, 0xc9b3ff
 mod accounts;
 mod behaviors;
 mod card;
+mod day;
 mod cli;
 mod gallery;
 mod hold;
@@ -185,6 +186,8 @@ pub struct Panel {
     /// answers changed under the eye) isn't answered by a key already on
     /// its way.
     shown_face: Option<(String, Instant)>,
+    /// Where the first screen's sections are (`day`).
+    day: day::DayUi,
     /// That card took another's place by itself (not picked by the user):
     /// a click right then was meant for the one before (`card`).
     arrived: bool,
@@ -386,6 +389,7 @@ impl Panel {
             shown_open: None,
             shown_face: None,
             arrived: false,
+            day: day::DayUi::default(),
             picked: false,
             keyed: None,
             receipt_tick: None,

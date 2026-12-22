@@ -63,6 +63,9 @@ const SPEAKER_OFF: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="
 
 /// A section's heading: `SPACES`, `2 MORE WAITING`.
 pub(super) fn bay_label(text: &str) -> gpui::Div {
+    if !look::before() {
+        return div().px(px(4.0)).text_size(px(13.0)).line_height(px(18.0)).font_weight(FontWeight::SEMIBOLD).text_color(glass().muted).child(text.to_string());
+    }
     div().px(px(4.0)).text_size(px(11.0)).font_weight(FontWeight::SEMIBOLD).text_color(glass().faint).child(text.to_uppercase())
 }
 
@@ -348,6 +351,8 @@ pub(super) fn sign(chip: Chip, size: f32, key: impl Into<SharedString>) -> AnyEl
     match chip {
         Chip::Yours(n) => mark.bg(fill(AMBER)).text_color(rgb(NAVY)).child(n.to_string()).into_any_element(),
         Chip::Muted(n) => mark.border_1().border_color(rgb(AMBER)).text_color(rgb(AMBER)).child(n.to_string()).into_any_element(),
+        // Still: a pulse redraws the whole window sixty times a second for as long as it is open.
+        Chip::Working if !look::before() => mark.child(div().size(px(9.0)).rounded_full().bg(rgb(CYAN))).into_any_element(),
         Chip::Working => mark
             .child(div().size(px(9.0)).rounded_full().bg(rgb(CYAN)).with_animation(
                 key.into(),
@@ -978,26 +983,8 @@ impl Panel {
     fn home_head(&mut self, all: &[Decision], missions: &Missions, cx: &mut Context<Self>) -> AnyElement {
         let g = glass();
         let t = self.tower.read(cx);
-        let phase = if t.starting.is_some() { "starting" } else { t.phase() };
         let (alive, muted, open) = (t.alive, t.muted(), t.full.is_some() && !t.full_hidden);
-        let (n, rest) = model::status_line(model::yours(&model::main_queue(all, &missions.muted())), missions.working());
-        let (title, amber): (String, bool) = match phase {
-            "off" => ("The tower is off".into(), false),
-            "starting" => ("Starting…".into(), false),
-            "listening" | "armed" => ("Listening…".into(), false),
-            _ => match n {
-                Some(n) => (n, true),
-                None => ("Nothing needs you".into(), false),
-            },
-        };
-        let working = missions.working();
-        let rest = match (phase, amber) {
-            ("off", _) => "Your sessions keep running".to_string(),
-            (_, true) => rest.trim_start_matches(['·', ' ']).to_string(),
-            _ if working == 0 => "Nothing is moving".to_string(),
-            _ => format!("{working} working"),
-        };
-        let answered = self.answered_line(cx);
+        let (title, line) = self.head_words(all, missions, cx);
         let round = |id: &'static str, icon: Icon, on: bool, tip: &'static str| {
             div()
                 .id(id)
@@ -1022,7 +1009,7 @@ impl Panel {
                 h_flex()
                     .items_center()
                     .gap(px(2.0))
-                    .child(div().flex_1().text_size(px(20.0)).line_height(px(28.0)).font_weight(FontWeight::SEMIBOLD).when(amber, |el| el.text_color(rgb(AMBER))).child(title))
+                    .child(title.flex_1())
                     // The tower-wide mute (`tower mute`): nothing is said, on the Mac or a phone.
                     .when(alive, |el| {
                         let (icon, tip) = if muted { (Icon::default().data(SPEAKER_OFF), "Muted: it says nothing. Click to let it speak") } else { (Icon::default().data(SPEAKER), "Mute: it says nothing, here or on the phone") };
@@ -1033,12 +1020,36 @@ impl Panel {
                         crate::orb::toggle_full(&this.tower.clone(), beside, cx);
                     }))),
             )
-            .child(div().h(px(22.0)).text_size(px(13.0)).line_height(px(20.0)).text_color(g.muted).child(match answered {
-                Some(line) => line,
-                None => div().truncate().child(rest).into_any_element(),
-            }))
+            .child(line)
             .children(self.phone_hint(cx))
             .into_any_element()
+    }
+
+    /// The first screen's two lines, the panel's and All spaces': how many
+    /// need you; under it what was just answered (with Undo), or what else
+    /// goes on. They never change their height.
+    pub(super) fn head_words(&mut self, all: &[Decision], missions: &Missions, cx: &mut Context<Self>) -> (gpui::Div, AnyElement) {
+        let phase = {
+            let t = self.tower.read(cx);
+            if t.starting.is_some() { "starting".to_string() } else { t.phase().to_string() }
+        };
+        let (n, _) = model::status_line(model::yours(&model::main_queue(all, &missions.muted())), 0);
+        let (title, amber) = match (phase.as_str(), n) {
+            ("off", _) => ("The tower is off".to_string(), false),
+            ("starting", _) => ("Starting…".into(), false),
+            ("listening" | "armed", _) => ("Listening…".into(), false),
+            (_, Some(n)) => (n, true),
+            (_, None) => ("Nothing needs you".into(), false),
+        };
+        let line = match self.answered_line(cx) {
+            Some(line) => line,
+            None if phase == "off" => div().truncate().child("Your sessions keep running").into_any_element(),
+            None => self.glance(missions, cx),
+        };
+        (
+            div().text_size(px(20.0)).line_height(px(28.0)).font_weight(FontWeight::SEMIBOLD).when(amber, |el| el.text_color(rgb(AMBER))).child(title),
+            div().h(px(22.0)).text_size(px(13.0)).line_height(px(20.0)).text_color(glass().muted).child(line).into_any_element(),
+        )
     }
 
     /// The label over a queue; in its place, while it shows, what was just answered.
@@ -1225,6 +1236,25 @@ impl Panel {
             Some(off) => off,
             None => self.queue_items(&queue, true, &|n| format!("{n} more waiting"), if look::before() { "Nothing needs you." } else { "" }, cx),
         };
+        if !look::before() {
+            // What needs you, what is moving, what got finished, and the spaces that rest.
+            let alive = self.tower.read(cx).alive;
+            let mut parts: Vec<AnyElement> = vec![];
+            if !items.is_empty() {
+                parts.push(v_flex().w_full().gap(px(10.0)).children(items).into_any_element());
+            }
+            parts.extend(self.moving_bay(missions, cx).filter(|_| alive));
+            parts.extend(self.finished_bay(cx));
+            parts.extend(self.space_chips(missions, cx));
+            return div()
+                .id("home")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .track_scroll(&self.day.scroll)
+                .child(v_flex().w_full().px(px(16.0)).pb(px(8.0)).gap(px(18.0)).children(parts))
+                .into_any_element();
+        }
         let spaces = self.space_chips(missions, cx);
         div()
             .id("home")
@@ -1239,11 +1269,13 @@ impl Panel {
     /// the full window.
     fn space_chips(&mut self, missions: &Missions, cx: &mut Context<Self>) -> Option<AnyElement> {
         let g = glass();
-        if missions.open.is_empty() && missions.quiet.is_empty() {
+        // Those at work have their own rows (`moving_bay`), and what needs you is the queue.
+        let chips: Vec<(&model::Mission, Chip)> = missions.chips().into_iter().filter(|(_, c)| look::before() || *c == Chip::Done).collect();
+        if (chips.is_empty() || missions.open.is_empty()) && missions.quiet.is_empty() {
             return None;
         }
         let mut row = h_flex().flex_wrap().gap(px(6.0)).items_center();
-        for (i, (m, chip)) in missions.chips().into_iter().enumerate() {
+        for (i, (m, chip)) in chips.into_iter().enumerate() {
             let name = m.name.clone();
             row = row.child(
                 h_flex()
@@ -1281,7 +1313,7 @@ impl Panel {
                     })),
             );
         }
-        Some(v_flex().gap(px(10.0)).child(bay_label("Spaces")).child(row).into_any_element())
+        Some(v_flex().gap(px(10.0)).child(bay_label(if look::before() { "Spaces" } else { "Resting" })).child(row).into_any_element())
     }
 
     /// Above the input: the reply of the tower that was last asked (the

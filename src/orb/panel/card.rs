@@ -1061,7 +1061,10 @@ impl Panel {
         if !rest.is_empty() {
             items.push(div().px(px(4.0)).pt(px(6.0)).text_size(px(12.5)).text_color(g.muted).child(if rest.len() == 1 { "1 more after this".to_string() } else { format!("{} more after this", rest.len()) }).into_any_element());
             let mut rows = v_flex().w_full().rounded(px(14.0)).bg(rgba(SOFT)).overflow_hidden();
-            for (i, r) in rest.iter().enumerate() {
+            // A few, so what is moving and what got finished aren't a long way down.
+            let all = self.acts(cx).bodies.contains("queue:all");
+            let show = if all || rest.len() <= 4 { rest.len() } else { 3 };
+            for (i, r) in rest[..show].iter().enumerate() {
                 let id = r.id.clone();
                 let title = row_title(r, &self.card_lines(r, cx));
                 let mut sub = vec![r.waited(now)];
@@ -1076,7 +1079,7 @@ impl Panel {
                         .py(px(8.0))
                         .when(i > 0, |el| el.border_t_1().border_color(rgba(LINE)))
                         .when(i == 0, |el| el.rounded_t(px(14.0)))
-                        .when(i + 1 == rest.len(), |el| el.rounded_b(px(14.0)))
+                        .when(i + 1 == show, |el| el.rounded_b(px(14.0)))
                         .cursor_pointer()
                         .hover(|s| s.bg(rgba(CARD)))
                         .child(div().text_size(px(14.0)).line_height(px(19.0)).line_clamp(2).child(title))
@@ -1092,6 +1095,9 @@ impl Panel {
                 );
             }
             items.push(rows.into_any_element());
+            if rest.len() > 4 {
+                items.push(self.more_line("queue:all", all, format!("Show all {}", rest.len()), cx));
+            }
         }
         items
     }
