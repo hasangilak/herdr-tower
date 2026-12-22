@@ -233,10 +233,11 @@ impl AutoMerger {
     fn tick_at(&self, now: u64) -> Vec<String> {
         let on = self.on();
         let mut merged = vec![];
-        let open: Vec<Pr> = self.prs.list().into_iter().filter(Pr::open).collect();
-        self.asked.lock().unwrap_or_else(|e| e.into_inner()).retain(|(_, k), _| open.iter().any(|p| p.key() == *k));
+        let all = self.prs.list();
+        self.asked.lock().unwrap_or_else(|e| e.into_inner()).retain(|(_, k), _| all.iter().any(|p| p.key() == *k));
+        let open: Vec<Pr> = all.into_iter().filter(Pr::open).collect();
         for p in &open {
-            self.heard(Part::Look, &p.key(), p.checked_ms, p.error.is_none(), now);
+            self.heard(Part::Look, &p.key(), p.checked_ms, p.error.as_ref().is_none_or(|e| too_long(e)), now);
             if p.error.is_none() {
                 self.heard(Part::Merges, &p.key(), p.checked_ms, p.mergeable != "unknown", now);
             }
@@ -292,11 +293,14 @@ impl AutoMerger {
     /// the trouble has to be this PR's own (`its_own`).
     fn waits_for_github(&self, pr: &Pr, what: Option<(Part, String)>, now: u64) {
         let k = pr.key();
-        let mut all = self.unsaid.lock().unwrap_or_else(|e| e.into_inner());
         let Some((part, what)) = what else {
-            all.remove(&k);
+            self.unsaid.lock().unwrap_or_else(|e| e.into_inner()).remove(&k);
             return;
         };
+        if !too_long(&what) {
+            self.ask_another(part, pr, now);
+        }
+        let mut all = self.unsaid.lock().unwrap_or_else(|e| e.into_inner());
         let answers = crate::prs::answers(self.prs.gh());
         let u = all.entry(k.clone()).or_insert_with(|| Unsaid { waited: super::Waited::from(now), answers, answered_ms: now });
         if answers != u.answers {
@@ -316,7 +320,31 @@ impl AutoMerger {
         self.prs.set_auto(&k, Some(Auto { state: "failed".into(), why, sha: pr.head_sha.clone(), at_ms: now }));
     }
 
-    /// GitHub was asked `part` about `k` at `look`, and answered or didn't.
+    /// Asks GitHub the same about another PR, a merged one too, when nobody
+    /// was in the last five minutes: whether that part of it is down can't be
+    /// told from `pr` alone. Each time the one asked longest ago, so that one
+    /// with trouble of its own doesn't decide it for good.
+    fn ask_another(&self, part: Part, pr: &Pr, now: u64) {
+        let k = pr.key();
+        let last: std::collections::HashMap<String, u64> = {
+            let asked = self.asked.lock().unwrap_or_else(|e| e.into_inner());
+            asked.iter().filter(|((p, x), _)| *p == part && *x != k).map(|((_, x), a)| (x.clone(), a.at_ms)).collect()
+        };
+        // (Whether one merges cleanly GitHub says of open ones only: those are looked at anyway.)
+        if part == Part::Merges || last.values().any(|at| now.saturating_sub(*at) <= ANSWERING_MS) {
+            return;
+        }
+        let all = self.prs.list();
+        let Some(other) = all.iter().filter(|p| p.key() != k).min_by_key(|p| (last.get(&p.key()).copied().unwrap_or(0), p.repo != pr.repo, std::cmp::Reverse(p.number))) else { return };
+        let gh = self.prs.gh();
+        let said = match part {
+            Part::Look | Part::Merges => crate::prs::fetch(gh, &other.repo, other.number).map(drop),
+            Part::Files => crate::prs::read_files(gh, &other.repo, other.number).and_then(|_| crate::impact::fetch_diff(gh, &other.repo, other.number)).map(drop),
+        };
+        self.heard(part, &other.key(), now, said.as_ref().err().is_none_or(|e| too_long(&format!("{e:#}"))), now);
+    }
+
+    /// GitHub was asked `part` about `k` at `look`, and answered (that its diff is too long, say) or didn't.
     fn heard(&self, part: Part, k: &str, look: u64, ok: bool, now: u64) {
         let mut asked = self.asked.lock().unwrap_or_else(|e| e.into_inner());
         let a = asked.entry((part, k.to_string())).or_insert(Asked { look, at_ms: now, ok });
@@ -330,8 +358,8 @@ impl AutoMerger {
     /// too, that part of it is down; with no other to go by, its words decide.
     fn its_own(&self, part: Part, k: &str, what: &str, now: u64) -> bool {
         let asked = self.asked.lock().unwrap_or_else(|e| e.into_inner());
-        let others: Vec<&Asked> = asked.iter().filter(|((p, x), _)| *p == part && x != k).map(|(_, a)| a).collect();
-        too_long(what) || others.iter().any(|a| a.ok && now.saturating_sub(a.at_ms) <= ANSWERING_MS) || others.iter().all(|a| a.ok) && !github_down(what)
+        let others: Vec<bool> = asked.iter().filter(|((p, x), a)| *p == part && x != k && now.saturating_sub(a.at_ms) <= ANSWERING_MS).map(|(_, a)| a.ok).collect();
+        too_long(what) || others.contains(&true) || others.is_empty() && !github_down(what)
     }
 
     /// The user said to wait with dev deploys: a merge into dev waits with
@@ -392,7 +420,7 @@ impl AutoMerger {
     /// Err: what GitHub couldn't say.
     fn rescore(&self, pr: &Pr, now: u64) -> Result<(prscore::Score, String), String> {
         let read = read_again(&self.prs, pr, &(self.roots)());
-        self.heard(Part::Files, &pr.key(), now, read.is_ok(), now);
+        self.heard(Part::Files, &pr.key(), now, read.as_ref().err().is_none_or(|e| too_long(e)), now);
         read
     }
 
@@ -2942,6 +2970,44 @@ pub(super) mod tests {
             m.tick_at(start + i * 2 * MIN);
         }
         assert!(card(&prs, &k).is_some());
+    }
+
+    /// GitHub fails for one PR's diff only, hour after hour, in the words it
+    /// uses when it is down, and nobody else's diff is asked for meanwhile:
+    /// the tower asks for another's itself. Theirs fails too: that part of
+    /// GitHub is down, and the PR waits. (A diff that is too long is an answer.)
+    #[test]
+    fn a_diff_github_gives_for_every_pr_but_one_is_that_ones_trouble() {
+        const MIN: u64 = 60_000;
+        let down = "HTTP 502: Bad Gateway (https://api.github.com/graphql)";
+        for (name, other, card_comes) in [("alone", None, true), ("down", Some(down), false), ("long", Some("HTTP 406: the diff exceeded the maximum number of lines (20000)"), true)] {
+            let (gh, prs, k) = mergeable(&format!("diff-{name}"), 12, "abc");
+            // Merged long ago: no look asks about it any more.
+            serve(&gh, 14, "dev", &["src/Menu.tsx"], "m14");
+            prs.found(&[("o/app".into(), 14)], "t8", "menu", Some("menu"), true);
+            prs.change("o/app#14", |p| {
+                p.state = "merged".into();
+                true
+            });
+            std::fs::write(gh.with_file_name("diff-12.fails"), down).unwrap();
+            if let Some(words) = other {
+                std::fs::write(gh.with_file_name("diff-14.fails"), words).unwrap();
+            }
+            let m = AutoMerger::new(prs.clone(), || true);
+            let start = crate::history::now_ms();
+            for i in 0..14 {
+                m.tick_at(start + i * 2 * MIN);
+            }
+            assert_eq!(card(&prs, &k), None, "{name}: not before half an hour");
+            for i in 14..60 {
+                m.tick_at(start + i * 2 * MIN);
+            }
+            assert_eq!(card(&prs, &k).is_some(), card_comes, "{name}: {:?}", prs.get(&k).unwrap().auto);
+            assert_eq!(merges(&gh), 0);
+            // The other is asked about now and then only.
+            let asked = calls(&gh).lines().filter(|l| l.starts_with("pr diff 14")).count();
+            assert!(asked <= 25, "{name}: {asked} in two hours");
+        }
     }
 
     /// The only PR there is: GitHub's words say whose trouble it is.
