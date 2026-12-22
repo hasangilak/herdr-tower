@@ -2263,4 +2263,118 @@ mod tests {
         assert!(!r.left_alone(r.updated_ms + 24 * HOUR - 1) && r.left_alone(r.updated_ms + 24 * HOUR));
         let _ = std::fs::remove_dir_all(base);
     }
+
+    // ---- the second read of #67 ----
+
+    /// Agreed; then its space is closed, or its review switched off; then a
+    /// commit comes (GitHub's "Update branch" is one): no reviewer is asked
+    /// again, and it waits for one, shown nowhere.
+    #[test]
+    fn r67c_a_push_nobody_reviews_any_more_doesnt_hide_the_pr() {
+        let mut hidden = vec![];
+        for closed in [true, false] {
+            let (reviews, hands, prs, base) = setup(&format!("r67c-push-{closed}"));
+            found(&prs, &reviews, "t3", "fix-login");
+            let k = "o/app#12";
+            reviews.request("agree", k, None, "fine", Some("t9")).unwrap();
+            lock(if closed { &hands.closed } else { &hands.off }).insert("fix-login".into());
+            let head = "f".repeat(40);
+            serve(prs.gh(), 12, "OPEN", json!([{"__typename":"CheckRun","name":"test","status":"COMPLETED","conclusion":"SUCCESS"}]), &head);
+            prs.poll(k);
+            let start = crate::history::now_ms();
+            for h in 0..72 {
+                reviews.sweep_at(start + h * 60 * 60_000);
+                prs.found(&[("o/app".into(), 12)], "t3", "shop", Some("fix-login"), true);
+            }
+            let p = prs.get(k).unwrap();
+            let dev = Pr {
+                base: "dev".into(),
+                score: Some(crate::prscore::Score { sha: head.clone(), ..Default::default() }),
+                impact: Some(crate::impact::Impact { sha: head.clone(), ..Default::default() }),
+                asked_validation: true,
+                validation_wait_ms: 0,
+                ..p
+            };
+            let path = crate::prscore::auto_path(&dev, true);
+            let mut b = crate::decisions::Book::default();
+            let cards = b.sync_merges(&crate::prscore::for_the_user(&[dev], true), 1).fresh.len();
+            println!("R67C push, closed {closed}: after three days {cards} cards; {path:?}; reviewers opened {}", lock(&hands.started).len());
+            hidden.extend((cards != 1).then_some(if closed { "its space closed" } else { "its review switched off" }));
+            let _ = std::fs::remove_dir_all(base);
+        }
+        assert!(hidden.is_empty(), "hidden for three days: {hidden:?}");
+    }
+
+    /// A reviewer whose account is at its limit isn't silent: the real check
+    /// (`Real::idle`) with a stand-in for Herdr. In a process of its own,
+    /// for the stand-in is named by the environment and the failover is one for all.
+    #[test]
+    fn r67c_a_reviewer_at_its_accounts_limit_isnt_silent() {
+        let dir = std::env::temp_dir().join(format!("tower-at-limit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let hc = dir.join("hc");
+        std::fs::write(&hc, "#!/bin/sh\nD=\"${0%/*}\"\necho \"$*\" >> \"$D/calls\"\ncase \"$1\" in get) cat \"$D/t9.json\" ;; read) cat \"$D/screen\" ;; *) exit 1 ;; esac\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hc, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let me = "daemon::reviews::tests::r67c_in_its_own_process";
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", me, "--ignored", "--nocapture", "--test-threads=1"])
+            .env("HERDER_TOWER_HC", &hc)
+            .env("HERDER_TOWER_HOME", dir.join("home"))
+            .env("HERDER_TOWER_STATE", dir.join("state"))
+            .env("HERDER_TOWER_DATA", dir.join("data"))
+            .env("TOWER_AT_LIMIT_DIR", &dir)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+        println!("{}", said.lines().filter(|l| l.contains("R67C")).collect::<Vec<_>>().join("\n"));
+        assert!(out.status.success() && said.contains("1 passed"), "{said}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[ignore = "run by r67c_a_reviewer_at_its_accounts_limit_isnt_silent, in a process of its own"]
+    fn r67c_in_its_own_process() {
+        let Some(dir) = std::env::var_os("TOWER_AT_LIMIT_DIR").map(PathBuf::from) else { return };
+        let write = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
+        let t9 = |state: &str| json!({ "address": "t9", "state": "live", "name": "review-shop-12", "status": { "state": state, "app": "claude-code" } }).to_string();
+        let (asked, limit) = ("❯ \n", "⎿  You've hit your weekly limit · resets Dec 24 at 3pm (Europe/Berlin)\n❯ \n");
+        write("t9.json", &t9("idle"));
+        write("screen", limit);
+        let shared = super::super::state::Shared::new(super::super::state::State::new("ptt", "test", "test"));
+        let decisions = super::super::decisions::Decisions::at(shared, dir.join("decisions.json"));
+        let sendq = super::super::sendq::SendQueue::at(dir.join("queue.json"));
+        // (The failover runs, as in the daemon.)
+        let failover = super::super::failover::Failover::open(decisions.clone(), sendq.clone());
+        failover.r67c_runs();
+        let watches = super::super::watch::Watches::default();
+        let hands = Arc::new(Real { sendq, decisions, watches });
+        let prs = Prs::at(dir.join("prs.json"), dir.join("no-gh"));
+        let reviews = Reviews::at(dir.join("reviews.json"), dir.join("own"), prs, None, hands);
+        let pr = Pr { repo: "o/app".into(), number: 12, state: "open".into(), head_sha: "aaaaaaa1".into(), session: "t3".into(), ..Default::default() };
+        lock(&reviews.book).begin(&pr, None, None, 1);
+        lock(&reviews.book).started("o/app#12", "t9", None, 2);
+        let r = reviews.get("o/app#12").unwrap();
+        let start = crate::history::now_ms();
+        // `silent` only: replacing one would start a session.
+        let mut at = 0;
+        let mut silent_within = |minutes: u64| {
+            (0..minutes / 2).find_map(|i| {
+                at += 2;
+                reviews.silent(&r, start + at * 60_000).then_some(i * 2)
+            })
+        };
+        assert_eq!(silent_within(180), None, "at its limit for three hours: its screen says so");
+        // The failover keeps it until an account is back; its screen says nothing of it.
+        write("screen", asked);
+        failover.r67c_waits("t9", true);
+        assert_eq!(silent_within(180), None, "held by the failover for three hours");
+        failover.r67c_waits("t9", false);
+        let after = silent_within(60);
+        println!("R67C at its limit: never silent in 180 minutes by its screen, nor in 180 held by the failover; its account back, silent after {after:?}");
+        assert!(after.is_some_and(|m| (28..=34).contains(&m)), "the half hour counts from when its account is back: {after:?}");
+        write("t9.json", &t9("working"));
+        assert_eq!(silent_within(60), None, "at work");
+    }
 }

@@ -3079,4 +3079,100 @@ pub(super) mod tests {
         assert_eq!(prs.get(&k).unwrap().impact.unwrap().reports.len(), 30);
         assert!(matches!(auto_path(&prs.get(&k).unwrap(), true), Path::Yours(_)));
     }
+
+    // ---- the second read of #67 ----
+
+    const MINUTE: u64 = 60_000;
+
+    /// Looks every two minutes for `hours`; after how many minutes `k` got its card.
+    fn card_after(m: &AutoMerger, prs: &Prs, k: &str, hours: u64, mut each: impl FnMut(u64)) -> Option<u64> {
+        let start = crate::history::now_ms();
+        (0..hours * 30).find_map(|i| {
+            each(i);
+            crate::prs::answered(prs.gh()); // (the release track's own question)
+            m.tick_at(start + i * 2 * MINUTE);
+            card(prs, k).map(|_| i * 2)
+        })
+    }
+
+    /// Open PR `n`, its files not read at its head yet: they are asked for at every look.
+    fn another(gh: &std::path::Path, prs: &Prs, n: u64) -> String {
+        serve(gh, n, "dev", &["src/Menu.tsx"], &format!("m{n}"));
+        prs.found(&[("o/app".into(), n)], "t8", "menu", Some("menu"), true);
+        let k = crate::prs::key("o/app", n);
+        let score = prs.get(&crate::prs::key("o/app", 12)).unwrap().score;
+        prs.set_score(&k, score.map(|s| prscore::Score { sha: "before".into(), ..s }));
+        k
+    }
+
+    fn merged_long_ago(prs: &Prs, k: &str) {
+        prs.change(k, |p| {
+            p.state = "merged".into();
+            true
+        });
+    }
+
+    /// Two open PRs GitHub never answers `part` for, though it does for
+    /// everybody else: for a merged one nobody looks at, and (`beside`) for
+    /// one more that is open. After how many minutes the first has its card,
+    /// in ten hours, and how often the merged one was asked about.
+    fn two_in_trouble(part: Part, beside: bool) -> (Option<u64>, usize) {
+        let (gh, prs, k) = mergeable(&format!("r67c-{part:?}-{beside}").to_lowercase(), 12, "abc");
+        let k14 = another(&gh, &prs, 14);
+        let k15 = another(&gh, &prs, 15);
+        merged_long_ago(&prs, &k15);
+        let mut polled = vec![];
+        if beside {
+            // Open and healthy, read at its head: the user's, for it merges into main.
+            serve(&gh, 16, "main", &["src/Menu.tsx"], "m16");
+            prs.found(&[("o/app".into(), 16)], "t8", "menu", Some("menu"), true);
+            let (k16, was) = (crate::prs::key("o/app", 16), prs.get(&k).unwrap());
+            prs.change(&k16, |p| {
+                p.score = was.score.clone().map(|s| prscore::Score { sha: "m16".into(), ..s });
+                p.impact = was.impact.clone().map(|i| crate::impact::Impact { sha: "m16".into(), rules: crate::impact::RULES, ..i });
+                true
+            });
+            prs.poll(&k16);
+            let p = prs.get(&k16).unwrap();
+            assert!(p.open() && p.error.is_none() && p.mergeable != "unknown" && p.score.unwrap().sha == p.head_sha, "healthy");
+            polled.push(k16);
+        }
+        for n in [12, 14] {
+            let f = gh.with_file_name(format!("pr-{n}.json"));
+            match part {
+                Part::Files => std::fs::write(gh.with_file_name(format!("diff-{n}.fails")), "HTTP 502: Bad Gateway (https://api.github.com/repos/o/app/pulls/1)").unwrap(),
+                Part::Look => std::fs::remove_file(f).unwrap(),
+                Part::Merges => std::fs::write(&f, std::fs::read_to_string(&f).unwrap().replace("\"MERGEABLE\"", "\"UNKNOWN\"")).unwrap(),
+            }
+        }
+        if part != Part::Files {
+            polled.extend([k.clone(), k14]);
+        }
+        let m = AutoMerger::new(prs.clone(), || true);
+        let at = card_after(&m, &prs, &k, 10, |_| polled.iter().for_each(|k| drop(prs.poll(k))));
+        assert_eq!(merges(&gh), 0);
+        let asked = calls(&gh).lines().filter(|l| l.starts_with(if part == Part::Files { "pr diff 15" } else { "pr view 15" })).count();
+        println!("R67C {part:?}, a healthy open one beside: {beside}: card after {at:?} minutes, the merged one asked about {asked} times");
+        (at, asked)
+    }
+
+    /// Each has the other as its proof that this part of GitHub is down.
+    #[test]
+    fn r67c_two_prs_with_diffs_github_never_gives_dont_hide_each_other() {
+        let at = [false, true].map(|b| two_in_trouble(Part::Files, b).0);
+        assert!(at.iter().all(Option::is_some), "hidden for ten hours: {at:?}");
+    }
+
+    #[test]
+    fn r67c_two_prs_github_doesnt_know_dont_hide_each_other() {
+        let at = [false, true].map(|b| two_in_trouble(Part::Look, b).0);
+        assert!(at.iter().all(Option::is_some), "hidden for ten hours: {at:?}");
+    }
+
+    /// (With no healthy open one there is nobody to ask about it: said, not asserted.)
+    #[test]
+    fn r67c_two_prs_github_never_says_merge_cleanly_dont_hide_each_other() {
+        let at = [false, true].map(|b| two_in_trouble(Part::Merges, b).0);
+        assert!(at[1].is_some(), "hidden for ten hours: {at:?}");
+    }
 }
