@@ -602,7 +602,7 @@ impl Panel {
         let mut m = model::missions(state, &t.spaces, &self.live, &known, all);
         m.mark(&t.follows, &model::muted_spaces(all, state, &t.mutes, &t.marks), &t.marks);
         if !look::before() {
-            m.stand(all, &self.held_decisions(cx), &super::questions::answered_by_tower(state));
+            m.stand(all, &model::held(state), &super::questions::answered_by_tower(state), &model::asked(state));
         }
         m
     }

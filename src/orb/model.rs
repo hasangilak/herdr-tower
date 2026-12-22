@@ -1243,8 +1243,10 @@ impl Missions {
     /// A blocked session isn't at work, though no open card names it: its
     /// card is on hold (`held`), or was put away, or there never was one.
     /// Only one the tower is answering (`answering`, by address) goes on by
-    /// itself. (`settle` counts them all as at work, as the look before does.)
-    pub fn stand(&mut self, all: &[Decision], held: &[Decision], answering: &HashSet<String>) {
+    /// itself. `asked`: the sessions the daemon's state still has a card for,
+    /// so that one answered, dismissed or held here just now isn't said to
+    /// have none. (`settle` counts them all as at work, as the look before does.)
+    pub fn stand(&mut self, all: &[Decision], held: &[Decision], answering: &HashSet<String>, asked: &HashSet<String>) {
         let names = |list: &[Decision], addr: &str| list.iter().any(|d| d.sessions.iter().any(|s| s.waiting && s.address == addr));
         for m in &mut self.open {
             let answered = |s: &Member| answering.contains(&s.address) || all.iter().any(|d| d.state == Stage::Answering && d.sessions.iter().any(|x| x.address == s.address));
@@ -1252,7 +1254,7 @@ impl Missions {
             m.stands = m
                 .sessions
                 .iter()
-                .filter(|s| s.status == "blocked" && !is_tower(&s.name) && !answered(s) && !all.iter().any(|d| d.yours() && names(std::slice::from_ref(d), &s.address)))
+                .filter(|s| s.status == "blocked" && !is_tower(&s.name) && !answered(s) && !asked.contains(&s.address) && !all.iter().any(|d| d.yours() && names(std::slice::from_ref(d), &s.address)))
                 .map(|s| Stands { name: if s.name.is_empty() { s.address.clone() } else { s.name.clone() }, held: names(held, &s.address) })
                 .collect();
         }
@@ -1368,6 +1370,12 @@ pub fn adapt_missions(spaces: &Spaces, live: &[Live], known: &[String], agents: 
         }
     }
     out
+}
+
+/// The sessions (by address) the daemon's state has a card of the user's for.
+pub fn asked(state: &Value) -> HashSet<String> {
+    let sessions = state["decisions"].as_array().into_iter().flatten().flat_map(|d| d["sessions"].as_array().into_iter().flatten());
+    sessions.filter(|s| s["waiting"] != false).filter_map(|s| s["address"].as_str().map(String::from)).collect()
 }
 
 /// The spaces, with what each needs: the state's own when it has them, else
@@ -2474,7 +2482,7 @@ mod tests {
         // anna's session is blocked, and no open card says so: it stands still, it isn't moving.
         let still = |all: &[Decision], held: &[Decision], answering: &[&str]| {
             let mut m = missions(&state, &spaces, &live, &known, all);
-            m.stand(all, held, &answering.iter().map(|a| a.to_string()).collect());
+            m.stand(all, held, &answering.iter().map(|a| a.to_string()).collect(), &HashSet::new());
             (m.open[2].at_work, m.open[2].chip(), m.open[2].stands.iter().map(|s| s.held).collect::<Vec<_>>())
         };
         assert_eq!(still(&[], &[], &[]), (false, Chip::Stands, vec![false]));
@@ -2482,6 +2490,12 @@ mod tests {
         assert_eq!(still(&[waits("q", "anna", "t4")], &[], &[]), (false, Chip::Yours(1), vec![]), "its card is open: that says it");
         assert_eq!(still(&[], &[], &["t4"]), (true, Chip::Working, vec![]), "the tower answers it itself");
         assert_eq!(still(&[Decision { state: Stage::Answering, ..waits("q", "anna", "t4") }], &[], &[]).0, true, "your answer goes in");
+        // Dismissed or held here a moment ago: the daemon's state still has its card.
+        let kept = json!({ "decisions": [{ "id": "q", "sessions": [{ "address": "t4" }, { "address": "t2", "waiting": false }] }] });
+        let mut m = missions(&state, &spaces, &live, &known, &[]);
+        m.stand(&[], &[], &HashSet::new(), &asked(&kept));
+        assert_eq!(asked(&kept), HashSet::from(["t4".to_string()]));
+        assert!(m.open[2].stands.is_empty() && !m.open[2].at_work);
         // What the tower keeps of a mission in spaces.json is read with it; a closed or archived space is not quiet.
         spaces.missions.insert("sandbox".into(), crate::missions::Mission { done_when: "the plan is agreed".into(), standing: true, ..Default::default() });
         spaces.missions.insert("isa".into(), crate::missions::Mission { state: crate::missions::State::Ready, report: "Released.".into(), ..Default::default() });

@@ -374,14 +374,25 @@ The panel and the full window's All spaces say three things, in this order
   card, and the next three as rows ("Show all 9").
 - **Moving**: each space at work, what its last active session does now
   (`day::doing`: the item of its task list, else its job or its last words),
-  the step it is at, and how long the space has been at work.
+  the step it is at, and how long the space has been at work. A session that
+  waits on its own screen, with no open card about it, doesn't move: its
+  space is under **Standing still**, and "1 stands still" is in the line
+  under the title (`Missions::stand`; not one whose card is on hold).
 - **Finished in the last day** (`day::finished`): the receipts, what was
   merged (one row per space and branch, named by what the changes do) and the
-  spaces that closed, newest first. A click shows all of a row.
+  spaces that closed, newest first. A click shows all of a row. Only what was
+  merged and a space whose goal was met have a tick; a space that closed
+  without a report says so, and isn't counted.
 
 The line under the title counts the last two ("2 moving · 8 finished"); a
 click there scrolls to them. The tower's own lines (messages that wait for a
-busy session, bugs that wait for a space) are folded to a line each. With
+busy session, bugs that wait for a space) are folded to a line each. A muted
+space with a card for the user is named in the panel, above those that rest.
+
+A line that stands for several things, here and in a space, takes the words
+and the colour of the worst of them (`src/orb/panel/worst.rs`): "1 message
+won't go on its own · 2 more wait for busy sessions" in amber, "Plan · stage 2
+is failing · …" in red. With
 Settings › Look › As before it is the queue beside the missions, as it was.
 
 ### Inside a space (the Mac)
@@ -391,11 +402,12 @@ A space's view goes from what needs the user to what they look up
 orders them at the end):
 
 1. Its name and one line: how many sessions, how long at work, followed or
-   muted. **Options** holds the rest: goal, follow, mute, PR review, resolve,
+   muted, PR review off; in amber under it, its own tower when it can't go on. **Options** holds the rest: goal, follow, mute, PR review, resolve,
    and the times.
 2. What needs the user here, or the closing report once its goal is met.
-3. Its sessions: what each does now and its step. Amber says what is wrong
-   with one (quiet, a job that may be stuck). The rest about a session is in
+3. Its sessions: what each does now and its step. Amber says all that is
+   wrong with one (it waits for an account with usage, a job that may be
+   stuck, quiet). The rest about a session is in
    its own view, a click away.
 4. Where it is (the brief) and its goal.
 5. A line each, opened by a click: the plan, its pull requests, its requests,
@@ -430,8 +442,11 @@ What the tower counts by (`q14`, `s5 p2`, `c2`) is left out of a headline
 - **It stays**: a more urgent decision that comes in is a line above the open
   card, not in its place. A click within 0.6 s of a card changing by itself
   does nothing: it was meant for the one before.
-- **Merging** into dev is one press (with Undo). Into production, or past a
-  failing check, it asks once more. While the tower merges, its card is one
+- **Merging** into dev is one press (with Undo). Into production, into a
+  branch the tower doesn't know as dev, or past a failing check, it asks once
+  more. One PR is merged at the commit its card showed: with a new commit
+  since, it isn't, and the card is back. Several go one after the other
+  (`tower merge`), each at its head then. While the tower merges, its card is one
   line with Stop, and doesn't count as yours.
 - **Settings › Look › As before** has the cards as they were.
 
@@ -2667,7 +2682,7 @@ where the full window is, `panel/` the views).
     three-way choice "Off / Decisions / Replies and decisions" with
     "Always on this Mac" as its own switch, questions policy, Follow and
     Mute, behaviors, phone, accounts, projects), a session's own view.
-- Number keys answer the open card. Cards are C1 to C6.
+- Number keys answer the open card, while the answer is in view. Cards are C1 to C6.
 - One model feeds both sizes: answering or picking a card in one shows in
   the other.
 
