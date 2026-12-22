@@ -124,11 +124,11 @@ fn hand_on(d: &Decisions, card: &Decision, at: u64, ask: &Asks) {
     for n in 0..TRIES {
         if n > 0 {
             thread::sleep(BETWEEN);
-            // They decided it meanwhile, or it is answered: nobody waits for one.
-            let waits = |c: &Decision| c.closed_ms.is_none() && c.asked_back.iter().any(|a| a.at_ms == at && a.answer.is_empty());
-            if !d.get(&card.id).is_some_and(|c| waits(&c)) {
-                return;
-            }
+        }
+        // They decided it meanwhile, or it is answered: nobody waits for one.
+        let waits = |c: &Decision| c.closed_ms.is_none() && c.asked_back.iter().any(|a| a.at_ms == at && a.answer.is_empty());
+        if !d.get(&card.id).is_some_and(|c| waits(&c)) {
+            return;
         }
         match ask(card.space.as_deref(), &note) {
             Ok(()) => return d.change(|b, _| b.asked_on(&card.id, at)),
@@ -136,7 +136,7 @@ fn hand_on(d: &Decisions, card: &Decision, at: u64, ask: &Asks) {
         }
     }
     eprintln!("[decisions] {}: the question on it couldn't be handed on: {last}", card.id);
-    d.change(|b, _| b.asked_nobody(&card.id, at, &crate::brain::spoken_error(&last)));
+    d.change(|b, now| b.asked_nobody(&card.id, at, &crate::brain::spoken_error(&last), now));
 }
 
 /// Words that were being read when the daemon stopped: a question each, so
@@ -431,17 +431,39 @@ pub(crate) mod tests {
             hand_on(&r.d, &card, at, &to);
         };
         let says = || r.d.get(&id).unwrap().again.unwrap().why;
+        // What the phone gets: why nobody has the last question, and whether the line's time is a question's or an answer's.
+        let phone = || {
+            let v = r.d.get(&id).unwrap().view(false);
+            let asked = v["asked_back"].as_array().unwrap().clone();
+            let theirs = asked.iter().any(|a| [&a["at_ms"], &a["answered_ms"]].contains(&&v["again"]["at_ms"]));
+            (asked.last().unwrap().get("unreached").and_then(|u| u.as_str()).map(String::from), theirs)
+        };
         ask("which menu is it?", true);
+        assert_eq!(phone(), (None, true));
         explain(&r.d, &id, Some(1), "The one for the spring sale", TOWER).unwrap();
         thread::sleep(Duration::from_millis(2));
         ask("and who made it?", false);
         const FIRST: &str = "1. You asked \"which menu is it?\": The one for the spring sale. Answered by the tower.";
         const NOBODY: &str = "Your question \"and who made it?\" reached nobody (The tower isn't running. Start it with tower up).";
         assert_eq!(says(), format!("{FIRST}\n2. {NOBODY} Asked"));
+        assert_eq!(phone(), (Some("The tower isn't running. Start it with tower up.".into()), false));
+        // In vain once more at a start: nothing new, and a newer line stays.
+        let before = r.d.get(&id).unwrap();
+        let tries = Arc::new(Mutex::new(0));
+        let n = tries.clone();
+        resume(&r.d, move |_, _| {
+            *n.lock().unwrap() += 1;
+            anyhow::bail!("brain-absent")
+        });
+        until(|| *tries.lock().unwrap() == TRIES);
+        thread::sleep(Duration::from_millis(30));
+        assert_eq!(r.d.get(&id).unwrap(), before);
         // The daemon starts again, and this time a tower has it.
         resume(&r.d, |_, _| Ok(()));
         until(|| says() == format!("{FIRST}\n2. Waiting for the answer to \"and who made it?\", asked"));
+        assert_eq!(phone(), (None, true));
         explain(&r.d, &id, Some(2), "Anna.", TOWER).unwrap();
+        assert_eq!(phone(), (None, true));
         assert!(says().ends_with("2. You asked \"and who made it?\": Anna. Answered by the tower"), "{}", says());
         // With another one behind it, its line ends without a time.
         thread::sleep(Duration::from_millis(2));
@@ -449,6 +471,32 @@ pub(crate) mod tests {
         thread::sleep(Duration::from_millis(2));
         ask("is it printed?", true);
         assert!(says().ends_with(&format!("3. {NOBODY}\n4. Waiting for the answer to \"is it printed?\", asked")), "{}", says());
+    }
+
+    /// The daemon starts again and hands on what nobody had: a line that came
+    /// on the card meanwhile stays, whether a tower has the question now or
+    /// not. One that is answered by then is asked of nobody.
+    #[test]
+    fn a_question_handed_on_at_a_start_leaves_a_newer_line() {
+        for there in [true, false] {
+            let r = rig();
+            let id = r.raise();
+            let at = r.d.change(|b, now| b.read_words(&id, "which menu is it?", now)).unwrap();
+            let card = r.d.change(|b, _| b.words_read(&id, at, false)).unwrap();
+            let nobody: Asks = Box::new(|_, _| anyhow::bail!("brain-absent"));
+            hand_on(&r.d, &card, at, &nobody);
+            r.d.change(|b, now| b.say_on(&id, "Your answer was taken back. Typed", now));
+            let ask: Asks = Box::new(move |_, _| if there { Ok(()) } else { anyhow::bail!("brain-absent") });
+            hand_on(&r.d, &card, at, &ask);
+            let card = r.d.get(&id).unwrap();
+            assert_eq!((card.again.as_ref().unwrap().why.as_str(), card.asked_back[0].told), ("Your answer was taken back. Typed", there));
+            assert_eq!(card.asked_back[0].unreached.is_empty(), there);
+            // Its answer is news: that one is written.
+            explain(&r.d, &id, Some(1), "The one for the spring sale", TOWER).unwrap();
+            assert!(r.d.get(&id).unwrap().again.unwrap().why.starts_with("You asked"));
+            let ask: Asks = Box::new(|_, _| panic!("it is answered"));
+            hand_on(&r.d, &card, at, &ask);
+        }
     }
 
     /// Two questions on one card: the towers answer in any order, and each

@@ -1582,7 +1582,7 @@ it so. The card is `open` then, and `again` says who did it and with which words
   "answer": "Yes, on two phones.",  // "" while it waits
   "by": "the tower",                // who answered: "the tower", or a session's name; "" while it waits
   "answered_ms": 1794171290000      // null while it waits
-  // "unreached": "…"               // only while no tower could be reached with it: why
+  // "unreached": "…"               // only while no tower could be reached with it: why, as a sentence
 }]
 ```
 
@@ -1591,7 +1591,10 @@ show as it stands, "Waiting for the answer to …", then "You asked …: …" (w
 more than one question a line each, with its number: keep the line breaks; all
 that still wait are there, and the newest answer). An
 answer comes with a new `again.at_ms`, the same as its `answered_ms`, in the
-same event; a card's answers can come in any order. Better
+same event; a card's answers can come in any order. When no tower could be
+reached, `again` says so with a time that is no question's and no answer's; go
+by `unreached`, not by that time: it goes with the answer, or once a tower has
+the question after all. Better
 is to show `asked_back` as a short exchange above the choices. When `answer`
 appears, notify it once: the user asked for it. The question going out isn't
 news. Don't say "answered" for a reply with `"reading": true`; it isn't known

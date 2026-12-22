@@ -128,11 +128,12 @@ pub fn answer_line(words: &str, answer: &str, by: &str) -> String {
 /// The card's line for all that was asked back on it, and the time that goes
 /// behind it: with more than one question a line each, by its number, what
 /// happened last at the end. (Those that still wait, always; of the answered
-/// ones the last, up to three lines in all, and the newest in any case.)
+/// ones the last, up to three lines in all, and the newest in any case.) One
+/// that reached nobody has the time that was found out.
 pub fn line(asked: &[AskedBack]) -> Option<(String, u64)> {
     let mut all: Vec<&AskedBack> = asked.iter().filter(|a| !a.reading).collect();
     let several = all.len() > 1;
-    let when = |a: &AskedBack| a.answered_ms.unwrap_or(a.at_ms);
+    let when = |a: &AskedBack| a.answered_ms.or(a.unreached_ms).unwrap_or(a.at_ms);
     all.sort_by_key(|a| when(a));
     let at = when(all.last()?);
     let waits = all.iter().filter(|a| a.answer.is_empty()).count();
