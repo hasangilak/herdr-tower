@@ -678,8 +678,9 @@ impl Reach {
         let import: Vec<&str> = s.text.lines().filter(|l| l.contains(&theirs)).collect();
         let (imports, all) = (!import.is_empty(), import.iter().any(|l| l.trim_start().trim_start_matches("import").trim_start().starts_with(". ")));
         // A method's value (`HandleFunc("/", s.Total)`) is given without a call.
-        let value = |a: &str| a.starts_with(['(', ',', ')']);
-        places(code, name).into_iter().any(|(b, a)| if b.ends_with('.') { (method && value(a)) || (imports && !same) } else { same || all })
+        let value = |a: &str| a.trim_end().is_empty() || a.starts_with(['(', ',', ')', '}', ';']);
+        // (In its own folder only the test package `cart_test` imports it.)
+        places(code, name).into_iter().any(|(b, a)| if b.ends_with('.') { (method && value(a)) || imports } else { same || all })
     }
 
     fn package_here(&self, from: &str) -> bool {
@@ -848,7 +849,8 @@ fn takes_js(text: &str) -> Vec<String> {
     ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"]
         .iter()
         .filter_map(|k| v[*k].as_object())
-        .flat_map(|o| o.keys())
+        // (`"cart": "file:./packages/cart"`: one of its own under another name.)
+        .flat_map(|o| o.iter().filter(|(_, at)| !at.as_str().is_some_and(|at| ["file:", "link:", "portal:", "workspace:", "npm:", "."].iter().any(|p| at.starts_with(p)))).map(|(k, _)| k))
         // (`@types/lodash` is there for `lodash`.)
         .flat_map(|k| [Some(k.clone()), k.strip_prefix("@types/").map(String::from)])
         .flatten()
@@ -1029,7 +1031,17 @@ fn crate_names(file: &str, files: &BTreeSet<String>, says: &dyn Fn(&str) -> Opti
             continue;
         }
         let renamed = files.iter().filter(|f| f.rsplit('/').next() == Some("Cargo.toml")).filter_map(|f| says(f)).flat_map(|t| {
-            t.lines().filter(|l| names.iter().any(|n| l.contains(&format!("package = \"{n}\"")))).filter_map(|l| l.split_once('=').map(|(k, _)| k.trim().to_string())).collect::<Vec<_>>()
+            let mut section = String::new();
+            let mut out = vec![];
+            for l in t.lines().map(str::trim) {
+                if l.starts_with('[') {
+                    section = l.trim_matches(['[', ']']).to_string();
+                } else if names.iter().any(|n| l.replace(' ', "").contains(&format!("package=\"{n}\""))) && let Some((k, _)) = l.split_once('=') {
+                    // (`[dependencies.basket]`, and `package = "shop-cart"` under it.)
+                    out.push(if k.trim() == "package" { section.rsplit('.').next().unwrap_or("").to_string() } else { k.trim().to_string() });
+                }
+            }
+            out
         });
         return renamed.collect::<Vec<_>>().into_iter().chain(names.iter().cloned()).map(|n| n.replace('-', "_")).collect();
     }
@@ -1639,6 +1651,42 @@ mod tests {
         assert_eq!(seen("go-module", "func Total(c Cart) int { return 0 }", &files), ["services/api/use/a.go:5", "services/api/use/b.go:5"]);
         // A method's value is given away without a call.
         assert_eq!(seen("go-module", "func (s *Server) Show(w Writer) {}", &files), ["services/api/use/d.go:6"]);
+    }
+
+    #[test]
+    fn a_package_of_its_own_under_another_name_and_a_go_method_given_away_are_uses() {
+        for at in ["file:./packages/cart", "link:packages/cart", "workspace:@acme/cart@*", "npm:@acme/cart@1"] {
+            let app = format!("{{\"name\": \"shop\", \"dependencies\": {{\"cart\": \"{at}\", \"lodash\": \"4\"}}}}");
+            let files = [
+                ("packages/cart/index.ts", "export function total(cart: Cart) {}\n"),
+                ("packages/cart/package.json", "{\"name\": \"@acme/cart\"}"),
+                ("package.json", app.as_str()),
+                ("use/a.ts", "import { total } from 'cart';\ntotal(c);\n"),
+                ("use/b.ts", "import { total } from 'lodash';\ntotal(c);\n"),
+            ];
+            assert_eq!(seen("js-key", "export function total(cart: Cart) {}", &files), ["use/a.ts:1", "use/a.ts:2"], "{at}");
+        }
+        for dep in ["[dependencies.basket]\npackage = \"shop-cart\"\npath = \"../cart\"", "[dependencies]\nbasket = {package=\"shop-cart\"}"] {
+            let web = format!("[package]\nname = \"web\"\n{dep}\n");
+            let files = [
+                ("crates/cart/src/sums.rs", "pub fn total(c: u8) -> u8 { c }\n"),
+                ("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n"),
+                ("crates/cart/Cargo.toml", "[package]\nname = \"shop-cart\"\n"),
+                ("crates/cart/src/lib.rs", "mod sums;\npub use sums::*;\n"),
+                ("crates/web/Cargo.toml", web.as_str()),
+                ("crates/web/src/use/a.rs", "fn a() { basket::total(5);\n    Vec::total(5);\n}\n"),
+            ];
+            assert_eq!(seen("rust-key", "pub fn total(c: u8) -> u8 { c }", &files), ["crates/web/src/use/a.rs:1"], "{dep}");
+        }
+        let files = [
+            ("cart/total.go", "package cart\n\nfunc Total(c Cart) int { return 0 }\nfunc (s *Server) Show(w Writer) {}\n"),
+            ("go.mod", "module example.com/api\n"),
+            ("web/use/a.go", "package use\n\nfunc a(s *Server) {\n    h := s.Show\n    r := Route{Do: s.Show}\n    s.Show = 3\n    s.Show.On()\n}\n"),
+        ];
+        assert_eq!(seen("go-value", "func (s *Server) Show(w Writer) {}", &files), ["web/use/a.go:4", "web/use/a.go:5"]);
+        let r = root("go-test");
+        repo(&r, "api", &[files[0], files[1], ("cart/total_test.go", "package cart_test\n\nimport \"example.com/api/cart\"\n\nvar t = cart.Total(c)\n")]);
+        assert_eq!(uses(&r, "acme/api", &diff(&[("cart/total.go", &["func Total(c Cart) int { return 0 }"], &[])])), ["Total api cart/total_test.go:5"]);
     }
 
     /// One name changed in two files: a use of either is one.
