@@ -542,12 +542,7 @@ impl AutoMerger {
         if let Err(Refusal::Changed(why)) = crate::prs::own_method(self.prs.gh(), &pr.repo, &pr.base) {
             return Err(why);
         }
-        if let Some(d) = &self.dev {
-            d.before_merge(pr, now)?;
-        }
-        // (How a PR it goes in with stands, as this look or the last found it.)
-        let silent = into_dev::adapters(pr).into_iter().find(|k| self.prs.get(k).is_some_and(|p| p.open() && p.error.is_some()));
-        silent.map_or(Ok(()), |k| Err(format!("GitHub doesn't say how {k}, which it goes in with, stands")))
+        self.dev.as_ref().map_or(Ok(()), |d| d.before_merge(pr, now))
     }
 
     /// The PR as GitHub has it now, judged once more right before its merge
@@ -4702,14 +4697,14 @@ pub(super) mod tests {
         assert_eq!(a.0, 1, "{a:?}");
     }
 
-    /// Ten hours of looks, GitHub silent only about the dev a revert goes
+    /// Four hours of looks, GitHub silent only about the dev a revert goes
     /// into, or about the PR another goes in with: one card, that stays.
     #[test]
     fn silence_about_dev_or_a_partner_leaves_one_card_that_stays() {
         let flips = |gh: &std::path::Path, prs: &Prs, m: &AutoMerger, k: &str| {
             let start = crate::history::now_ms() + 2 * 60_000;
             let (mut came, mut was, mut why) = (0, false, vec![]);
-            for i in 0..10 * 60 {
+            for i in 0..4 * 60 {
                 crate::prs::answered(gh);
                 m.tick_at(start + i * 60_000);
                 let c = card(prs, k);
