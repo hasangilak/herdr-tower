@@ -355,9 +355,10 @@ pub const AGAIN_ANSWERED_MS: u64 = 2 * 60_000;
 /// What a session's turn ended on that nobody answered (the session only
 /// went on: a note of the tower's, a job that ended), asked again by it this
 /// recently in the same words, or in others that say nothing new
-/// (`same_again`), is the same card again, and not told again. 19 and 20 Dec: one question came as three cards and another as
-/// four, each a new one for the phone to notify; of the 183 waits of two
-/// weeks, 16 were such repeats.
+/// (`same_again`), is the same card again, and not told again. 19 and 20
+/// Dec: one question came as three cards and another as four, each a new one
+/// for the phone to notify; of the 183 waits of two weeks, 16 were such
+/// repeats.
 pub const AGAIN_UNANSWERED_MS: u64 = 60 * 60_000;
 /// A title longer than this is cut where it reads whole; the rest leads its detail.
 pub const TITLE_CHARS: usize = 110;
@@ -1178,7 +1179,8 @@ fn weightier(old: &str, new: &str) -> bool {
 /// Words that only say it is still asked.
 const STILL_ASKED: &[&str] = &["still", "please", "waiting", "waits", "i'm", "noch", "bitte", "warte", "wartet", "weiterhin"];
 /// Words that turn a line round by being left out as much as by being added.
-const TURNS_ROUND: &[&str] = &["not", "don't", "never", "without", "only", "instead", "unless", "except", "nicht", "kein", "keine", "nie", "ohne", "nur", "statt"];
+/// (And every "…n't".)
+const TURNS_ROUND: &[&str] = &["no", "not", "none", "never", "without", "only", "instead", "unless", "except", "cannot", "nicht", "nichts", "kein", "keine", "keinen", "keiner", "keinem", "nie", "ohne", "nur", "statt"];
 /// Words that make the order of the others say something ("from staging to production").
 const PUTS_IN_ORDER: &[&str] = &["from", "to", "into", "onto", "before", "after", "over", "than", "then", "instead", "von", "nach", "vor", "in", "statt", "dann"];
 
@@ -1196,10 +1198,10 @@ fn same_again(old: &str, new: &str) -> bool {
     let open = ["still open", "noch offen"].iter().any(|t| new.to_lowercase().contains(t));
     let only_asks = |w: &String| STILL_ASKED.contains(&w.as_str()) || (open && matches!(w.as_str(), "open" | "offen"));
     let (a, b) = (words(old), words(new));
-    let turned = TURNS_ROUND.iter().any(|w| a.iter().any(|x| x == w) != b.iter().any(|x| x == w));
+    let turns = |of: &[String]| -> std::collections::BTreeSet<String> { of.iter().filter(|w| TURNS_ROUND.contains(&w.as_str()) || w.ends_with("n't")).cloned().collect() };
     let kept = |of: &[String], other: &std::collections::BTreeSet<String>| -> Vec<String> { of.iter().filter(|w| other.contains(*w) && !only_asks(w)).cloned().collect() };
     let ordered = !a.iter().chain(&b).any(|w| PUTS_IN_ORDER.contains(&w.as_str())) || kept(&a, &y) == kept(&b, &x);
-    like_words(old, new) && y.difference(&x).all(only_asks) && numbers(new).iter().all(|n| had.contains(n)) && !turned && ordered && !weightier(old, new)
+    like_words(old, new) && y.difference(&x).all(only_asks) && numbers(new).iter().all(|n| had.contains(n)) && turns(&a) == turns(&b) && ordered && !weightier(old, new)
 }
 
 /// Two lines that ask the same thing in other words: most of their words
@@ -3556,6 +3558,8 @@ mod tests {
             // The same words, turned round: a "not" more or less, or the other way.
             ("Shall I keep the old menu page online?", "Shall I not keep the old menu page online?"),
             ("Shall I not keep the old menu page online?", "Shall I keep the old menu page online?"),
+            ("Shall I send the customers no reminder about the menu?", "Shall I send the customers a reminder about the menu?"),
+            ("The old menu page isn't needed any more, delete it?", "The old menu page is needed any more, delete it?"),
             ("Soll ich die alte Seite nicht behalten?", "Soll ich die alte Seite behalten?"),
             ("Shall I copy the menu from staging to production?", "Shall I copy the menu from production to staging?"),
             ("Shall I print the labels before the menu?", "Shall I print the menu before the labels?"),
