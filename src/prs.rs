@@ -1555,6 +1555,24 @@ impl Prs {
         self.store(pr, "update", true);
     }
 
+    /// Its fix, from `was` to `fix` in one step: false, and nothing changed,
+    /// when it isn't `was` any more (somebody else changed it meanwhile).
+    pub fn swap_fix(&self, k: &str, was: &Option<crate::fixes::Fix>, fix: Option<crate::fixes::Fix>) -> bool {
+        let pr = {
+            let mut all = self.lock();
+            let Some(pr) = all.get_mut(k).filter(|p| p.fix == *was) else { return false };
+            pr.fix = fix;
+            let pr = pr.clone();
+            self.save(&all);
+            pr
+        };
+        self.version.fetch_add(1, Ordering::SeqCst);
+        if let Some(f) = self.on_change.get() {
+            f("update", &pr);
+        }
+        true
+    }
+
     /// It had no description, and its session was asked to write one.
     pub fn set_asked_body(&self, k: &str) {
         let Some(mut pr) = self.get(k) else { return };

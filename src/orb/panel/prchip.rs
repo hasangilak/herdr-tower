@@ -1083,7 +1083,8 @@ mod tests {
 /// None when it merges cleanly or its session is fixing it.
 fn resolve_label(pr: &Pr) -> Option<&'static str> {
     let what = crate::fixes::trouble(pr)?;
-    if pr.fix.as_ref().is_some_and(|f| f.back.is_none() && !f.to.is_empty()) {
+    // (Or somebody is being asked right now.)
+    if pr.fix.as_ref().is_some_and(|f| f.taken()) {
         return None;
     }
     Some(if what == "conflicts" { "Resolve conflicts" } else { "Bring up to date" })
