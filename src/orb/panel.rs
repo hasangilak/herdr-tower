@@ -72,6 +72,8 @@ const ACCOUNT_HUES: [u32; 8] = [0x6eeaa8, 0xf0a6ff, 0xffb98a, 0xc8f06e, 0xc9b3ff
 
 mod accounts;
 mod behaviors;
+mod card;
+mod day;
 mod cli;
 mod gallery;
 mod hold;
@@ -90,6 +92,7 @@ pub(crate) use talk::words_at;
 mod typed;
 mod viewer;
 mod window;
+mod worst;
 
 use crate::orb::shots::{self, Shot};
 
@@ -132,6 +135,21 @@ impl Acts {
         self.held.contains(id)
     }
 
+    /// `id`'s answer is on its way out. False when one is already.
+    pub fn sends(&mut self, id: &str) -> bool {
+        self.sent.insert(id.to_string())
+    }
+
+    /// It went, didn't go, or was taken back.
+    pub fn sent_over(&mut self, id: &str) {
+        self.sent.remove(id);
+    }
+
+    /// This PR was merged from here.
+    pub fn merged_one(&mut self, key: String) {
+        self.merged.insert(key);
+    }
+
     /// `HERDER_TOWER_ORB_MERGE_STEP=<pr key>:override|confirm`: the window
     /// starts with that PR's merge step taken (as "Checks fail: continue…"
     /// or the card's Merge would), for looking at a card in that step, and
@@ -169,11 +187,21 @@ pub struct Panel {
     full: Option<window::FullUi>,
     /// The open card as last drawn: the one the number keys answer.
     shown_open: Option<String>,
-    /// What that card offers (`home::face`), and since when it shows just
-    /// that: a card that only now took the place of another (or whose
+    /// What that card offers (`card::offer_face`; `home::face` as before),
+    /// and since when it shows just that: a card that only now took the place of another (or whose
     /// answers changed under the eye) isn't answered by a key already on
     /// its way.
     shown_face: Option<(String, Instant)>,
+    /// Where the first screen's sections are (`day`).
+    day: day::DayUi,
+    /// That card took another's place by itself (not picked by the user):
+    /// a click right then was meant for the one before (`card`).
+    arrived: bool,
+    /// The user picked the card that shows next.
+    picked: bool,
+    /// The open card's answers that are in view, by their number key: the
+    /// keys answer no other (`card::marks_view`).
+    in_view: card::InView,
     /// When a number key last answered: the next card is not answered by
     /// the same press held down, or a second one right behind it.
     keyed: Option<Instant>,
@@ -369,6 +397,10 @@ impl Panel {
             full: None,
             shown_open: None,
             shown_face: None,
+            arrived: false,
+            day: day::DayUi::default(),
+            picked: false,
+            in_view: Default::default(),
             keyed: None,
             receipt_tick: None,
             undoing: None,
@@ -981,7 +1013,7 @@ impl Panel {
                 .bg(g.pill_hover)
                 .text_sm()
                 .text_color(g.pill_muted)
-                .child(div().size(px(7.0)).rounded_full().bg(g.pill_muted))
+                .child(div().size(px(7.0)).rounded_full().bg(g.listening))
                 .child(format!("{:02}:{:02}", secs / 60, secs % 60))
                 .into_any_element(),
             None => h_flex()
@@ -1001,7 +1033,7 @@ impl Panel {
                         .rounded_full()
                         .bg(if can_send { g.send } else { g.send_off })
                         .text_color(g.on_send)
-                        .when(can_send, |el| el.cursor_pointer().hover(|s| s.opacity(0.85)))
+                        .when(can_send, |el| el.cursor_pointer().hover(look::send_under))
                         .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
                         .child(if self.sending {
                             Spinner::new().small().color(g.on_send).into_any_element()
@@ -1075,7 +1107,7 @@ impl Panel {
         // The floating panel's has its margins; the full window's pane has its own.
         div()
             .when(self.full.is_none(), |el| el.px_4().pb_4().pt_2())
-            .child(div().w_full().rounded(px(26.0)).bg(g.pill).border_1().border_color(g.pill_edge).shadow_lg().text_color(g.pill_text).child(pill))
+            .child(div().w_full().rounded(px(26.0)).bg(g.pill).map(look::edged).shadow_lg().text_color(g.pill_text).child(pill))
             .into_any_element()
     }
 }

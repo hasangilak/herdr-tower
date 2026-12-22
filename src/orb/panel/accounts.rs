@@ -28,7 +28,7 @@
 //! changes (it looks every 15 s) and at once when the failover acts.
 
 use gpui::{AnyElement, Context, FontWeight, SharedString, div, prelude::*, px, relative};
-use crate::orb::look::{fill, rgb, rgba, track};
+use crate::orb::look::{self, fill, rgb, rgba, track};
 use gpui_kit::component::{h_flex, v_flex};
 
 use super::home::{CARD, LINE, SOFT, bay_label, empty_box};
@@ -179,7 +179,7 @@ impl Panel {
                         .child(div().w(px(34.0)).flex_none().flex().justify_end().child(pct_el(full.map(|(_, w)| w), 12.0, &g))),
                 )
                 // (Two lines when an account has both windows: "7d ↻Mon 15:00 · 5h 37%" doesn't fit in one.)
-                .child(div().pl(px(72.0)).text_size(px(11.0)).line_height(px(14.0)).line_clamp(2).child(under))
+                .child(div().pl(px(72.0)).text_size(px(11.0)).line_height(px(14.0)).map(look::lines(2)).child(under))
         });
         Some(
             v_flex()

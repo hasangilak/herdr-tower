@@ -11,7 +11,7 @@
 use std::time::SystemTime;
 
 use gpui::{AnyElement, Context, Entity, FontWeight, Hsla, SharedString, Window, div, prelude::*, px};
-use crate::orb::look::{fill, rgb, rgba};
+use crate::orb::look::{self, fill, rgb, rgba};
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 
@@ -323,7 +323,7 @@ impl Panel {
                             .px_3()
                             .py(px(4.0))
                             .rounded_full()
-                            .bg(g.pill).border_1().border_color(g.pill_edge)
+                            .bg(g.pill).map(look::edged)
                             .child(Textarea::new(search).appearance(false).bordered(false).small().w_full().text_size(px(14.0)).text_color(g.pill_text)),
                     )
                     .child(tools)
@@ -442,7 +442,7 @@ impl Panel {
                     .child(source_badge(&b.source))
                     .child(self.switch(&b.id, enabled, cx)),
             )
-            .when(!b.summary.is_empty(), |el| el.child(div().text_xs().text_color(g.muted).line_clamp(2).child(b.summary.clone())))
+            .when(!b.summary.is_empty(), |el| el.child(div().text_xs().text_color(g.muted).map(look::lines(2)).child(b.summary.clone())))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.behaviors.open = Some(id.clone());
                 this.behaviors.note = None;
@@ -622,7 +622,7 @@ impl Panel {
                         .px_3()
                         .py(px(6.0))
                         .rounded(px(12.0))
-                        .bg(g.pill).border_1().border_color(g.pill_edge)
+                        .bg(g.pill).map(look::edged)
                         .child(Textarea::new(f).appearance(false).bordered(false).small().w_full().text_size(px(14.0)).text_color(g.pill_text)),
                 )
                 .into_any_element()
@@ -694,7 +694,7 @@ fn diff_block(lines: &[(char, String)]) -> Vec<AnyElement> {
                 '-' => (rgb(0xffb3b3).into(), "− "),
                 _ => (g.faint, "  "),
             };
-            div().text_xs().font_family("Menlo").text_color(color).line_clamp(3).child(format!("{mark}{l}")).into_any_element()
+            div().text_xs().font_family("Menlo").text_color(color).map(look::lines(3)).child(format!("{mark}{l}")).into_any_element()
         })
         .collect()
 }

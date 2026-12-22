@@ -19,7 +19,7 @@
 //! so a field a newer daemon adds is there.
 
 use gpui::{AnyElement, Context, FontWeight, SharedString, div, prelude::*, px};
-use crate::orb::look::{fill, rgb, rgba};
+use crate::orb::look::{self, fill, rgb, rgba};
 use gpui_kit::component::{h_flex, v_flex};
 use serde_json::Value;
 
@@ -379,7 +379,7 @@ impl Panel {
                     .child(div().w(px(58.0)).flex_none().text_color(g.faint).child(clock(r.at)))
                     .child(div().w(px(118.0)).flex_none().flex().child(pill.child(r.label())))
                     .child(div().w(px(170.0)).flex_none().text_color(g.muted).child(r.place()))
-                    .child(div().flex_1().min_w_0().line_clamp(4).child(r.text.clone()))
+                    .child(div().flex_1().min_w_0().map(look::lines(4)).child(r.text.clone()))
                     .into_any_element()
             } else {
                 v_flex()
@@ -395,7 +395,7 @@ impl Panel {
                             .child(div().flex_none().flex().child(pill.child(r.label())))
                             .child(div().min_w_0().text_color(g.muted).child(r.place())),
                     )
-                    .child(div().w_full().line_clamp(4).child(r.text.clone()))
+                    .child(div().w_full().map(look::lines(4)).child(r.text.clone()))
                     .into_any_element()
             };
             list = list.child(div().w_full().px(px(4.0)).py(px(9.0)).border_t_1().border_color(rgba(LINE)).text_size(px(13.0)).line_height(px(18.0)).child(row));

@@ -574,6 +574,8 @@ pub(super) struct Pending {
     pub why: String,
     /// It won't go on its own, or is held: said in amber.
     pub warn: bool,
+    /// It is parked: it goes only when the user (or the tower) sends it on.
+    pub parked: bool,
     pub text: String,
     /// The space it is in (the main tower's list says it).
     pub space: Option<String>,
@@ -598,7 +600,7 @@ pub(super) fn pending_of(addr: &str, name: &str, space: Option<&str>, waiting: &
             } else {
                 ("goes in when its turn ends".to_string(), false)
             };
-            Some(Pending { id: w["id"].as_u64().unwrap_or(0), addr: addr.to_string(), head, why, warn, text, space: space.map(String::from) })
+            Some(Pending { id: w["id"].as_u64().unwrap_or(0), addr: addr.to_string(), head, why, warn, parked: warn && w["checking"] != true, text, space: space.map(String::from) })
         })
         .collect()
 }
