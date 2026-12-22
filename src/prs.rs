@@ -1292,6 +1292,8 @@ pub struct Files {
     pub sha: String,
     /// How many it changes, where GitHub doesn't list them all (0: it does).
     pub of: usize,
+    /// GitHub gives no diff of a change this large (`Impact::too_large`).
+    pub no_diff: bool,
 }
 
 /// `gh pr view` names the first hundred files only, GitHub's paged list three thousand.
@@ -1316,7 +1318,7 @@ pub fn read_files(bin: &Path, repo: &str, number: u64) -> Result<Files> {
         }
     }
     let of = all.filter(|n| files.len() < *n).unwrap_or(0);
-    Ok(Files { files, sha, of })
+    Ok(Files { files, sha, of, no_diff: false })
 }
 
 /// `read_files`, as tests score a PR by them.

@@ -145,11 +145,7 @@ fn write(path: &Path, text: String) -> Result<()> {
     if let Err(e) = toml::from_str::<config::Config>(&text) {
         bail!("{} wouldn't read after that ({e}): nothing changed", path.display());
     }
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    std::fs::write(path, text)?;
-    Ok(())
+    config::write_text(path, &text)
 }
 
 #[cfg(test)]
@@ -158,11 +154,11 @@ pub fn add_at(path: &Path, s: &Setup) -> Result<()> {
 }
 
 pub fn add_as_at(path: &Path, s: &Setup, was: Option<&str>) -> Result<()> {
-    write(path, with_added_as(&std::fs::read_to_string(path).unwrap_or_default(), s, was))
+    write(path, with_added_as(&config::read_text(path)?, s, was))
 }
 
 pub fn remove_at(path: &Path, name: &str) -> Result<bool> {
-    let (text, was) = with_removed(&std::fs::read_to_string(path).unwrap_or_default(), name);
+    let (text, was) = with_removed(&config::read_text(path)?, name);
     if was {
         write(path, text)?;
     }

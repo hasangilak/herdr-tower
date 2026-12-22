@@ -864,14 +864,15 @@ pub fn real_score(title: &str, files: &[String]) -> Score {
     score(&Evidence { title: title.into(), files: files.to_vec(), ..Default::default() })
 }
 
-/// The flag of a PR whose files GitHub doesn't all list: what the others
-/// change isn't known, so its merge is the user's and no reviewer clears it.
+/// The flag of a PR GitHub doesn't show whole (it doesn't list all its files,
+/// or gives no diff of a change that large): what it does isn't all known, so
+/// its merge is the user's and no reviewer clears it.
 pub const UNLISTED: &str = "unlisted";
 
 /// `s` with that flag, or without it, as its files were read just now.
 pub fn with_unlisted(mut s: Score, read: &crate::prs::Files) -> Score {
     let had = s.flags.iter().position(|f| f == UNLISTED);
-    if had.is_none() && read.of == 0 {
+    if had.is_none() && read.of == 0 && !read.no_diff {
         return s;
     }
     if let Some(i) = had {
@@ -879,9 +880,13 @@ pub fn with_unlisted(mut s: Score, read: &crate::prs::Files) -> Score {
         s.reasons.remove(i);
         s.from.remove(UNLISTED);
     }
-    if read.of > 0 {
+    if read.of > 0 || read.no_diff {
         s.flags.push(UNLISTED.into());
-        s.reasons.push(format!("it changes {} files and GitHub lists only {} of them", read.of, read.files.len()));
+        s.reasons.push(if read.of > 0 {
+            format!("it changes {} files and GitHub lists only {} of them", read.of, read.files.len())
+        } else {
+            format!("it changes {} files, and GitHub gives no diff of a change that large, so nobody searched who depends on it", read.files.len())
+        });
         s.from.insert(UNLISTED.into(), crate::into_dev::PLAN.into());
     }
     s.needs_review = !s.reasons.is_empty();
@@ -1376,7 +1381,7 @@ fn path_on(pr: &Pr) -> Path {
         mine(format!("the tower couldn't merge it: {}", a.why));
     }
     if let Some(h) = &pr.held {
-        mine(if h.words.trim().is_empty() { "you put it on hold".into() } else { format!("you put it on hold: \u{201c}{}\u{201d}", h.words.trim()) });
+        mine(if h.by == crate::into_dev::BY_DEPLOYS { format!("it waits with the dev deploys: {}", h.words.trim()) } else if h.words.trim().is_empty() { "you put it on hold".into() } else { format!("you put it on hold: \u{201c}{}\u{201d}", h.words.trim()) });
     }
     if !is_dev(&pr.base) {
         mine(if crate::prs::is_prod(&pr.base) {

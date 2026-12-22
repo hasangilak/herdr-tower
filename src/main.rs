@@ -2035,8 +2035,14 @@ fn deploys_cmd(action: &str, words: &str, space: Option<&str>, path: &std::path:
         }
         "go" => {
             let ended = holds.go(space, &[], now);
-            holds.save(path)?;
-            let left = holds.over(space, &[], now).map(|_| " You said to wait everywhere, and that still stands: tower deploys go, without a space, ends it.").unwrap_or("");
+            if ended > 0 {
+                holds.save(path)?;
+            }
+            let left = match holds.over(space, &[], now) {
+                None => "",
+                Some(h) if h.unread => " The file with your word on dev deploys can't be read, so they wait everywhere: tower deploys go, without a space, ends it.",
+                Some(_) => " You said to wait everywhere, and that still stands: tower deploys go, without a space, ends it.",
+            };
             Ok(match ended {
                 0 => format!("Nothing was on hold {place}.{left}"),
                 _ => format!("The tower starts dev deploys itself again {place}.{left}"),
@@ -2051,6 +2057,10 @@ fn deploys_cmd(action: &str, words: &str, space: Option<&str>, path: &std::path:
             let mut out = "The tower starts dev deploys and adds the deploy label itself. Production, and a deploy that carries a database migration, are yours.".to_string();
             for h in on_hold {
                 let at = h["space"].as_str().filter(|s| !s.is_empty()).map(|s| format!("in {s}")).unwrap_or_else(|| "everywhere".into());
+                if h["unread"] == true {
+                    out.push_str("\nOn hold everywhere: the file with your word on dev deploys can't be read. They go on once it reads again, or with tower deploys go.");
+                    continue;
+                }
                 out.push_str(&format!("\nOn hold {at}: \"{}\"{}", h["words"].as_str().unwrap_or(""), if h["until_ms"].is_null() { ", until you say go" } else { ", for a day" }));
             }
             Ok(out)
@@ -2064,7 +2074,7 @@ fn deploys_cmd(action: &str, words: &str, space: Option<&str>, path: &std::path:
 fn automerge_cmd(action: &str) -> Result<()> {
     let path = config::config_file();
     let said = config::state_dir().join("auto-merge-wider-said");
-    let reach = config::Config::from_text(&std::fs::read_to_string(&path).unwrap_or_default())?.prs.reach(daemon::automerge::nobody_to_ask(&said));
+    let reach = config::Config::from_text(&config::read_text(&path)?)?.prs.reach(daemon::automerge::nobody_to_ask(&said));
     let (now, changed) = match action.trim() {
         "on" => {
             users_word(peers::giver()).map_err(|e| anyhow::anyhow!("auto-merge is switched on by the user. {e}"))?;
@@ -2093,13 +2103,12 @@ fn automerge_cmd(action: &str) -> Result<()> {
 fn youtrack_cmd(action: &str, args: &[String]) -> Result<()> {
     use anyhow::Context as _;
     let path = config::config_file();
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let text = config::read_text(&path)?;
     let now = config::Config::from_text(&text)?.youtrack;
     let write = |key: &str, value: String| -> Result<config::YoutrackCfg> {
         let new = config::with_table_key(&text, "youtrack", key, &value);
         let read = config::Config::from_text(&new).with_context(|| format!("setting [youtrack] {key}"))?.youtrack;
-        std::fs::create_dir_all(config::config_dir())?;
-        std::fs::write(&path, new)?;
+        config::write_text(&path, &new)?;
         Ok(read)
     };
     let quoted = |v: &str| toml::Value::String(v.trim().to_string()).to_string();
@@ -2148,7 +2157,7 @@ fn youtrack_cmd(action: &str, args: &[String]) -> Result<()> {
                     let table = config::with_table_key(&text, "youtrack.repo_projects", &quoted(repo), &quoted(project));
                     let table = if project.trim() == "none" { text.lines().filter(|l| l.split('=').next().map(str::trim) != Some(quoted(repo).as_str())).collect::<Vec<_>>().join("\n") + "\n" } else { table };
                     let read = config::Config::from_text(&table)?.youtrack;
-                    std::fs::write(&path, table)?;
+                    config::write_text(&path, &table)?;
                     read
                 }
                 "type" | "issue_type" => write("issue_type", quoted(&v))?,
@@ -2307,7 +2316,7 @@ fn read_hidden() -> Result<String> {
 /// `tower scoring [show|preset|set|learn|answered]`: `[scoring]` in config.toml.
 fn scoring_cmd(action: &str, value: Option<&str>, low: Option<f64>, medium: Option<f64>, json_out: bool) -> Result<()> {
     let path = config::config_file();
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let text = config::read_text(&path)?;
     let now = config::Config::from_text(&text)?.scoring;
     let write = |set: &[(&str, String)]| -> Result<scoring::Thresholds> {
         let mut new = text.clone();
@@ -2315,8 +2324,7 @@ fn scoring_cmd(action: &str, value: Option<&str>, low: Option<f64>, medium: Opti
             new = config::with_table_key(&new, "scoring", k, v);
         }
         let read = config::Config::from_text(&new)?.scoring;
-        std::fs::create_dir_all(config::config_dir())?;
-        std::fs::write(&path, new)?;
+        config::write_text(&path, &new)?;
         Ok(read)
     };
     let plain = json_out || !std::io::stdout().is_terminal();
@@ -2427,7 +2435,7 @@ fn chrono_hm(ms: u64) -> String {
 /// `tower todo-tools on|off|status`: `[sessions] todo_tools` in config.toml.
 fn todo_tools_cmd(action: &str) -> Result<()> {
     let path = config::config_file();
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let text = config::read_text(&path)?;
     let now = config::Config::from_text(&text)?.sessions.todo_tools;
     let on = match action.trim() {
         "on" => true,
@@ -2441,8 +2449,7 @@ fn todo_tools_cmd(action: &str) -> Result<()> {
         if config::Config::from_text(&new)?.sessions.todo_tools != on {
             bail!("couldn't set [sessions] todo_tools in {}", path.display());
         }
-        std::fs::create_dir_all(config::config_dir())?;
-        std::fs::write(&path, new)?;
+        config::write_text(&path, &new)?;
     }
     if !std::io::stdout().is_terminal() {
         println!("{}", serde_json::json!({ "todo_tools": on, "changed": on != now }));
@@ -2457,7 +2464,7 @@ fn todo_tools_cmd(action: &str) -> Result<()> {
 /// `tower advisor <model>|off|status`: `[sessions] advisor` in config.toml.
 fn advisor_cmd(model: &str) -> Result<()> {
     let path = config::config_file();
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let text = config::read_text(&path)?;
     let was = config::Config::from_text(&text)?.sessions.advisor;
     let want = match model.trim() {
         "status" | "" => was.clone(),
@@ -2472,8 +2479,7 @@ fn advisor_cmd(model: &str) -> Result<()> {
         if config::Config::from_text(&new)?.sessions.advisor != want {
             bail!("couldn't set [sessions] advisor in {}", path.display());
         }
-        std::fs::create_dir_all(config::config_dir())?;
-        std::fs::write(&path, new)?;
+        config::write_text(&path, &new)?;
     }
     let now = config::advisor_of(&want);
     let over = now.is_some() && config::advisor_is_over();

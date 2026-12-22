@@ -1092,12 +1092,11 @@ fn sync_merges(decisions: &decisions::Decisions, prs: &crate::prs::Prs) {
 /// and every checkout under `roots`), which makes it a breaking change
 /// when anything uses what it removes or changes.
 fn score_found(plans: &plans::Plans, gh: &std::path::Path, pr: &crate::prs::Pr, roots: &[std::path::PathBuf]) -> crate::prscore::Scored {
-    let read = crate::prs::read_files(gh, &pr.repo, pr.number).unwrap_or_else(|e| {
+    let mut read = crate::prs::read_files(gh, &pr.repo, pr.number).unwrap_or_else(|e| {
         eprintln!("[prs] {}: couldn't read its files: {e:#}", pr.key());
         Default::default()
     });
-    let (files, sha) = (&read.files, &read.sha);
-    let impact = match crate::impact::of_pr(gh, &pr.repo, pr.number, sha, roots) {
+    let impact = match crate::impact::of_pr(gh, &pr.repo, pr.number, &read.sha, roots) {
         Ok(i) => {
             eprintln!("[prs] {}: {}", pr.key(), i.line());
             Some(i)
@@ -1107,6 +1106,8 @@ fn score_found(plans: &plans::Plans, gh: &std::path::Path, pr: &crate::prs::Pr, 
             None
         }
     };
+    read.no_diff = impact.as_ref().is_some_and(|i| i.too_large);
+    let (files, sha) = (&read.files, &read.sha);
     // Its prediction, by its title and its files: none when it shows it is none. Matched last,
     // just before it is kept: a revision while its diff was read (a second or two) is seen here,
     // and one after it is kept offers it its predictions (`Plans::late_link`).

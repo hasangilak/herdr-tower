@@ -243,6 +243,10 @@ pub struct PrsCfg {
     /// config.toml sets `auto_merge` itself (`from_text`).
     #[serde(skip)]
     pub auto_merge_said: bool,
+    /// config.toml can't be read just now, or is suddenly empty or gone:
+    /// these are the settings it had last, and nothing is merged on them.
+    #[serde(skip)]
+    pub unread: bool,
     /// Where a PR's dependents are looked for (`crate::impact`): every git
     /// checkout under these folders (`~` allowed).
     pub impact_roots: Vec<String>,
@@ -250,7 +254,7 @@ pub struct PrsCfg {
 
 impl Default for PrsCfg {
     fn default() -> Self {
-        Self { auto_merge: true, auto_merge_low_risk: None, auto_merge_said: false, impact_roots: vec!["~/Work".into()] }
+        Self { auto_merge: true, auto_merge_low_risk: None, auto_merge_said: false, unread: false, impact_roots: vec!["~/Work".into()] }
     }
 }
 
@@ -266,31 +270,58 @@ impl PrsCfg {
     /// How far auto-merge goes: held back while the user hasn't answered the
     /// card on what it covers now (both its answers set `auto_merge`).
     /// `nobody`: there was no one to ask (`daemon::automerge::say_wider`).
+    ///
+    /// Only an "on" that is in the file switches it on (a fresh install's
+    /// file has one): a file that says nothing may be one that is being
+    /// written, and the user's "off" may be what is missing.
     pub fn reach(&self, nobody: bool) -> crate::prscore::Reach {
         match self.auto_merge_unsaid() {
-            Some(low_risk) if !nobody => crate::prscore::Reach::Asked { low_risk },
-            _ => self.auto_merge.into(),
+            Some(low_risk) if !nobody => crate::prscore::Reach::Asked { low_risk: low_risk && !self.unread },
+            Some(_) => crate::prscore::Reach::Off,
+            None => (self.auto_merge && !self.unread).into(),
         }
     }
 }
 
+/// What the config.toml at `path` says now; nothing when there is none. Err:
+/// it can't be read, so what it says isn't known, and nothing is written over it.
+pub fn read_text(path: &std::path::Path) -> Result<String> {
+    match std::fs::read_to_string(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        t => t.with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+/// Writes the config.toml at `path`: in one step, so that whoever reads it
+/// meanwhile (the daemon looks every few seconds, another command changes a
+/// key of its own) finds the old one or the new one, never an empty or half a
+/// file. A link to it stays a link, and the file's permissions stay.
+pub fn write_text(path: &std::path::Path, text: &str) -> Result<()> {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let to = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if let Some(dir) = to.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = to.with_extension(format!("toml.{}.{}.tmp", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    let done = std::fs::write(&tmp, text)
+        .and_then(|_| std::fs::metadata(&to).map_or(Ok(()), |m| std::fs::set_permissions(&tmp, m.permissions())))
+        .and_then(|_| std::fs::rename(&tmp, &to));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    done.with_context(|| format!("writing {}", path.display()))
+}
+
 /// Sets `[prs] auto_merge` in the config.toml at `path`. Whether what is in force changed.
 pub fn set_auto_merge(path: &std::path::Path, on: bool) -> Result<bool> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
-    };
+    let text = read_text(path)?;
     let was = Config::from_text(&text)?.prs.auto_merge;
     let new = with_table_key(&text, "prs", "auto_merge", if on { "true" } else { "false" });
     // Kept only once it reads back as asked.
     if Config::from_text(&new)?.prs.auto_merge != on {
         anyhow::bail!("couldn't set [prs] auto_merge in {}", path.display());
     }
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    std::fs::write(path, new)?;
+    write_text(path, &new)?;
     Ok(was != on)
 }
 
@@ -801,11 +832,7 @@ impl Default for Alerts {
 impl Config {
     pub fn load() -> Result<Self> {
         let path = config_file();
-        match std::fs::read_to_string(&path) {
-            Ok(text) => Self::from_text(&text).with_context(|| format!("reading {}", path.display())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
-        }
+        Self::from_text(&read_text(&path)?).with_context(|| format!("reading {}", path.display()))
     }
 
     /// The settings as config.toml has them now, for what reads them while
@@ -813,10 +840,25 @@ impl Config {
     /// read just then (a hand edit saved with a typo, a write caught half
     /// way) keeps the last settings that did read, never the defaults: the
     /// defaults close spaces by themselves, send failed tasks again and
-    /// start a brain per space, and the user may have turned those off.
+    /// start a brain per space, and the user may have turned those off. So
+    /// does a file that said something and is empty or gone all at once.
     pub fn live() -> Self {
-        static LAST: std::sync::Mutex<Option<Config>> = std::sync::Mutex::new(None);
-        Self::kept(Self::load(), &mut LAST.lock().unwrap_or_else(|e| e.into_inner()))
+        static LAST: std::sync::Mutex<(Option<Config>, bool)> = std::sync::Mutex::new((None, false));
+        let (last, said) = &mut *LAST.lock().unwrap_or_else(|e| e.into_inner());
+        Self::looked(read_text(&config_file()), last, said)
+    }
+
+    /// `live`, of the file's text. `said`: it held something before.
+    fn looked(text: Result<String>, last: &mut Option<Config>, said: &mut bool) -> Self {
+        let read = text.and_then(|t| {
+            if t.trim().is_empty() && *said {
+                anyhow::bail!("config.toml is empty or gone all at once");
+            }
+            let cfg = Self::from_text(&t).context("reading config.toml")?;
+            *said |= !t.trim().is_empty();
+            Ok(cfg)
+        });
+        Self::kept(read, last)
     }
 
     /// `live`, of a read and the last one that worked (before any did: the defaults).
@@ -828,8 +870,10 @@ impl Config {
             }
             Err(e) => {
                 eprintln!("[config] {e:#}; keeping the settings as they last read");
-                // Never read yet: the defaults, but nothing is merged on a setting that couldn't be read.
-                last.clone().unwrap_or_else(|| Config { prs: PrsCfg { auto_merge: false, ..Default::default() }, ..Default::default() })
+                // Never read yet: the defaults. Either way nothing is merged on a setting that can't be read.
+                let mut cfg = last.clone().unwrap_or_default();
+                cfg.prs.unread = true;
+                cfg
             }
         }
     }
@@ -867,9 +911,8 @@ impl Config {
         if path.exists() {
             return Ok(false);
         }
-        std::fs::create_dir_all(config_dir())?;
         let text = toml::to_string_pretty(&Self::default())?;
-        std::fs::write(&path, format!("# herder-tower settings. Restart with `tower restart` after a change.\n\n{text}"))?;
+        write_text(&path, &format!("# herder-tower settings. Restart with `tower restart` after a change.\n\n{text}"))?;
         Ok(true)
     }
 }
@@ -937,6 +980,68 @@ mod tests {
         // Fixed, with other words: those hold from then on.
         let now = Config::kept(Config::from_text("[spaces]\nauto_close_hours = 48\n"), &mut last);
         assert_eq!((now.spaces.auto_close_hours, last.as_ref().map(|c| c.spaces.auto_close_hours)), (48, Some(48)));
+    }
+
+    /// Only an "on" in the file switches auto-merge on, and only while the file can be read.
+    #[test]
+    fn nothing_is_merged_on_settings_that_cant_be_read_or_say_nothing() {
+        use crate::prscore::Reach;
+        let reach = |t: &str, nobody: bool| Config::from_text(t).unwrap().prs.reach(nobody);
+        // Nothing said, or a file cut off before [prs].
+        for text in ["", "\n", "# herder-tower settings.\n", "voice = \"af_bella\"\n", "[prs]\n"] {
+            assert_eq!((reach(text, true), reach(text, false)), (Reach::Off, Reach::Asked { low_risk: false }), "{text:?}");
+        }
+        assert_eq!(reach("[prs]\nauto_merge = true\n", true), Reach::On);
+        // A fresh install's file says it.
+        assert_eq!(reach(&toml::to_string_pretty(&Config::default()).unwrap(), true), Reach::On);
+        let (on, off, old) = ("[prs]\nauto_merge = true\n\n[spaces]\nauto_close_hours = 0\n", "[prs]\nauto_merge = false\n", "[prs]\nauto_merge_low_risk = true\n");
+        let bad = || -> [Result<String>; 4] { [Ok(String::new()), Ok("[prs\n".into()), Ok("voice = \n".into()), Err(anyhow::anyhow!("Permission denied"))] };
+        for (text, then, meanwhile) in [(on, Reach::On, Reach::Off), (off, Reach::Off, Reach::Off), (old, Reach::Asked { low_risk: true }, Reach::Asked { low_risk: false })] {
+            for (n, no) in bad().into_iter().enumerate() {
+                let (mut last, mut said) = (None, false);
+                assert_eq!(Config::looked(Ok(text.into()), &mut last, &mut said).prs.reach(false), then, "{text}");
+                let now = Config::looked(no, &mut last, &mut said);
+                assert_eq!(now.prs.reach(false), meanwhile, "{text} then no. {n}");
+                assert_eq!(now.spaces.auto_close_hours, last.as_ref().unwrap().spaces.auto_close_hours, "the rest as it was last");
+                assert_eq!(Config::looked(Ok(text.into()), &mut last, &mut said).prs.reach(false), then, "it reads again");
+            }
+        }
+        // Never read since the start.
+        for no in bad() {
+            let now = Config::looked(no, &mut None, &mut false);
+            assert_eq!((now.prs.reach(true), now.prs.reach(false)), (Reach::Off, Reach::Asked { low_risk: false }));
+        }
+        // No file from the start on: the defaults, and no error at every look.
+        let (mut last, mut said) = (None, false);
+        assert!((0..2).all(|_| !Config::looked(Ok(String::new()), &mut last, &mut said).prs.unread));
+    }
+
+    /// Whoever reads while a setting is changed finds the old file or the new one.
+    #[test]
+    fn a_change_of_the_settings_is_never_half_written() {
+        let dir = std::env::temp_dir().join(format!("tower-config-whole-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (path, link) = (dir.join("config.toml"), dir.join("link.toml"));
+        std::fs::write(&path, "[prs]\nauto_merge = false\n").unwrap();
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+        for (by, on) in [(&link, true), (&path, false)] {
+            // Somebody has it open while it changes: what they read is the old one, whole.
+            let (before, mut open) = (std::fs::read_to_string(&path).unwrap(), std::fs::File::open(&path).unwrap());
+            assert!(set_auto_merge(by, on).unwrap());
+            let mut read = String::new();
+            std::io::Read::read_to_string(&mut open, &mut read).unwrap();
+            assert_eq!(read, before);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("[prs]\nauto_merge = {on}\n"));
+        }
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink(), "a link stays one");
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&path).unwrap().permissions()) & 0o777, 0o600);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "nothing left beside it");
+        // One that can't be read isn't written over.
+        std::fs::write(&path, [0xff, 0xfe, b'x']).unwrap();
+        assert!(set_auto_merge(&path, true).is_err() && std::fs::read(&path).unwrap() == [0xff, 0xfe, b'x']);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

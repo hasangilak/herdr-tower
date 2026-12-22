@@ -280,7 +280,7 @@ pub fn read_ruling(pr: &Pr, text: &str, by: &str, now: u64) -> Result<Ruling> {
         && let Some((k, r)) = s.flags.iter().zip(&s.reasons).find(|(k, _)| **k == kind)
     {
         if k == prscore::UNLISTED {
-            bail!("GitHub doesn't list all of {}'s files: that merge is the user's, so there is nothing to clear", pr.key());
+            bail!("GitHub doesn't list all of {}'s files, or gives no diff of it: that merge is the user's, so there is nothing to clear", pr.key());
         }
         if migration_file(k, from_of(s, k, r), r) {
             bail!("{} adds or changes a migration file: that merge is always the user's, so there is nothing to clear", pr.key());
@@ -312,21 +312,36 @@ fn says(text: &str, phrases: &[&str]) -> bool {
 
 /// A reason that names the deployed dev. ("dev" alone says nothing: `npm
 /// run dev`, a dev container, a dev server.)
-const DEPLOYED: &[&str] = &["deploy", "deploys", "deployed", "deployment", "staging"];
-
 /// A reason that says what dev alone has.
-const ONLY_DEV: &[&str] = &["only dev", "only on dev", "only in dev", "only the dev", "dev only", "dev alone", "dev is the only", "only staging", "only on staging", "staging only", "staging alone"];
+const ONLY_DEV: &[&str] = &["only dev", "only on dev", "only in dev", "only the dev", "dev only", "dev alone", "dev is the only", "only the deployed", "only deployed", "only staging", "only on staging", "staging only", "staging alone"];
 
-/// Only that it isn't there yet: no reason why it has to be.
-const NOT_YET: &[&str] = &["happened yet", "deployed yet", "merged yet", "not deployed", "isn t deployed", "not merged", "isn t merged"];
+/// What a reason says without naming what dev has: that it is deployed there,
+/// when, by whom, and that something is looked at. Every merge brings that.
+const NAMES_NOTHING: &[&str] = &[
+    "only", "dev", "staging", "alone", "a", "an", "the", "this", "that", "it", "its", "itself", "there", "here", "is", "are", "be", "been", "was", "were", "has", "have", "had", "having", "can", "could", "will", "would", "do",
+    "does", "did", "i", "we", "you", "my", "our", "to", "of", "for", "on", "in", "at", "by", "with", "from", "and", "or", "but", "so", "as", "if", "not", "no", "isn", "hasn", "doesn", "t", "s", "ll", "just", "still", "then", "than",
+    "now", "yet", "later", "once", "when", "after", "afterwards", "before", "until", "while", "first", "soon", "new", "latest", "again", "deploy", "deploys", "deployed", "deploying", "deployment", "merge", "merges", "merged", "merging",
+    "pr", "branch", "commit", "change", "changes", "changed", "code", "version", "release", "released", "build", "show", "shows", "shown", "see", "sees", "seen", "look", "looks", "looked", "check", "checks", "checked", "run", "runs",
+    "ran", "running", "test", "tests", "tested", "testing", "verify", "verified", "work", "works", "working", "need", "needs", "needed", "because", "why", "what", "which", "waits", "wait", "waiting", "pending",
+];
 
 /// It runs on the machine of whoever runs it, whatever else it says.
 const LOCAL: &[&str] = &["dev branch", "run dev", "yarn dev", "pnpm dev", "bun dev", "next dev", "dev server", "dev container", "devcontainer", "dev mode", "localhost", "127 0 0 1", "docker compose", "locally"];
 
-/// What any checkout runs.
+/// What any checkout runs, whatever it is pointed at: a program that runs a
+/// repo's own scripts, tests, builds or checks, by its name; and, where the
+/// name is a common word too ("make sure", "go to"), with what it runs.
 const ANYWHERE: &[&str] = &[
-    "cargo test", "cargo check", "cargo clippy", "npm test", "npm run test", "npm run build", "npm run lint", "npm run typecheck", "yarn test", "yarn build", "yarn lint", "pnpm test", "go test",
-    "go build", "go vet", "pytest", "vitest", "jest", "tsc", "eslint", "type check", "typecheck", "lint", "unit test", "unit tests", "test suite",
+    // Package managers and test runners.
+    "npm", "npx", "yarn", "pnpm", "pnpx", "bun", "bunx", "deno", "corepack", "playwright", "cypress", "puppeteer", "e2e", "storybook", "vitest", "jest", "mocha", "karma", "cargo", "nextest", "pytest", "unittest", "tox", "nox",
+    "rspec", "minitest", "rubocop", "phpunit", "phpstan", "gradle", "gradlew", "mvn", "mvnw", "xcodebuild", "xctest", "junit", "ctest", "bazel", "turbo",
+    // Type checks and linters.
+    "tsc", "mypy", "pyright", "ruff", "flake8", "pylint", "eslint", "stylelint", "prettier", "biome", "clippy", "golangci", "shellcheck", "actionlint", "hadolint", "swiftlint", "ktlint", "typecheck", "typechecks", "type check",
+    "type checks", "lint", "linter",
+    // Said with what they run.
+    "node test", "make test", "make tests", "make check", "make build", "make lint", "make all", "make ci", "go test", "go build", "go vet", "swift test", "swift build", "dotnet test", "dotnet build", "flutter test", "dart test",
+    "mix test", "rake test", "rails test", "bundle exec", "composer test", "cmake build", "next build", "vite build", "docker build", "docker buildx", "terraform validate", "terraform fmt", "cdk synth", "sam build", "helm lint",
+    "unit test", "unit tests", "integration test", "integration tests", "test suite", "end to end test", "end to end tests",
 ];
 
 /// Why it wasn't run is what a run costs, not where it can run.
@@ -336,7 +351,8 @@ const COSTS: &[&str] = &["budget", "quota", "no time", "takes long", "takes too 
 /// nothing before the merge can show. Its own words name neither a local run
 /// nor a test, build or type check any checkout runs, whatever else they say
 /// ("deploy script unit tests", "type check with the staging config"); and
-/// `why` says what dev alone has, for every one of them, its plan's too. One
+/// `why` says what dev alone has ("only dev has the orders"), for every one of
+/// them, its plan's too: that it runs after the deploy is when, not why. One
 /// not run for what it costs could have run before the merge, and still holds
 /// it (20 Dec: a smoke suite "--target dev", not run because the month's test
 /// budget was gone).
@@ -348,8 +364,9 @@ pub fn claim(c: &Check, why: &str) -> Result<()> {
     if let Some(it) = said(&own, LOCAL).or_else(|| said(&own, ANYWHERE)) {
         bail!("{} runs on any checkout (\"{it}\"): run it before the merge and report it passed or failed (or not-run, with why: it then holds the merge)", c.short());
     }
-    if !says(why, ONLY_DEV) && (!says(why, DEPLOYED) || says(why, NOT_YET)) {
-        bail!("say what only dev has that {} needs (\"only dev has …\"): that is why it can't run before the merge", c.short());
+    let names = || why.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| !w.is_empty() && !NAMES_NOTHING.contains(&w));
+    if !says(why, ONLY_DEV) || !names() {
+        bail!("say what only dev has that {} needs, by its name (\"only dev has the orders\"): \"after the deploy\" says when, not why it can't run before the merge", c.short());
     }
     Ok(())
 }
@@ -568,8 +585,10 @@ mod tests {
         for (check, why) in [
             (c("The totals match", "open the cart"), "only the dev database has the orders"),
             (c("Live on dev: the job runs", "start it there"), "only dev has the job's queue"),
-            (c("The worker picks it up", "run it in the real images"), "they are built when dev is deployed; no paid run from here"),
+            (c("The worker picks it up", "run it in the real images"), "only dev has the real images"),
             (c("The deployed route answers", "curl the deployed dev"), "the route is new: only the deployed dev answers there"),
+            (c("The page is live", "make sure the header is there, then go to the cart"), "only dev has the deployed page"),
+            (c("The queue drains", "watch it"), "after the deploy: the job's queue is only on dev"),
         ] {
             assert!(claim(&check, why).is_ok(), "{check:?} {why}");
         }
@@ -585,6 +604,11 @@ mod tests {
             // Whatever its own words say, every one needs what only dev has for it.
             (c("Live on dev: the job runs", "start it there"), ""),
             (c("Live on dev: the job runs", "start it there"), "it isn't deployed yet"),
+            (c("The worker picks it up", "run it in the real images"), "they are built when dev is deployed"),
+            // "Only dev", and nothing of what it has.
+            (c("Live on dev: the job runs", "start it there"), "only dev has it"),
+            (c("Live on dev: the job runs", "start it there"), "only dev, once it is deployed"),
+            (c("Live on dev: the job runs", "start it there"), "only dev has the new version after the merge"),
             (c("The deployed route answers", "npm test -- --url the deployed dev"), "only dev has the route"),
         ] {
             assert!(claim(&check, why).is_err(), "{check:?} {why}");
@@ -718,10 +742,54 @@ mod tests {
         for (what, how, why) in [
             ("Totals on dev", "open /cart on dev", "only dev has the orders"),
             ("Mail goes out", "send one", "only dev has the mail key"),
-            ("Smoke suite against the deployed dev", "npx playwright test --target dev after the deploy", "it goes through the deployed gateway"),
+            ("Smoke run against the deployed dev", "scripts/smoke.sh --target dev after the deploy", "only dev has the deployed gateway"),
         ] {
             assert!(claim(&c(what, how), why).is_ok(), "{what}");
         }
     }
 
+
+    // ---- r47c: third look at #47 ----
+
+    /// What any checkout runs, with a reason that only names the deploy.
+    #[test]
+    fn r47c_a_run_of_any_checkout_isnt_left_for_dev_by_its_program() {
+        let mut through = vec![];
+        for how in [
+            "npx playwright test", "yarn e2e", "make test", "bun test", "npm run check", "yarn typecheck", "pnpm lint", "pnpm run test", "pnpm build", "bun run build", "next build", "vite build", "rspec", "phpunit", "swift test",
+            "./gradlew test", "xcodebuild test", "deno test", "node --test", "mypy .", "ruff check .", "prettier --check .", "cargo build", "cargo nextest run", "cargo fmt --check", "npm ci && npm run verify", "yarn migrations:check",
+            "the integration tests", "the unit-test run", "docker build .", "terraform validate", "npm run test:unit",
+        ] {
+            for why in ["only dev has the deployed page", "after the deploy"] {
+                let c = Check { id: "c1".into(), what: "It still works".into(), how: how.into(), ..Default::default() };
+                if claim(&c, why).is_ok() {
+                    through.push(format!("{how} ({why})"));
+                }
+            }
+        }
+        assert!(through.is_empty(), "{} of 64: {through:#?}", through.len());
+    }
+
+    /// A reason that says when, not why.
+    #[test]
+    fn r47c_a_reason_says_what_dev_has() {
+        let c = Check { id: "c1".into(), what: "The totals are right".into(), how: "open the orders page and compare".into(), ..Default::default() };
+        let mut through = vec![];
+        for why in ["after the deploy", "once it is deployed", "I check it after deployment", "will look when staging has it", "deploy first", "deployed later", "needs a deploy", "no time before the deploy", "it isn't deployed yet", "it hasn't been deployed", "deploy pending", "waiting for the deploy"] {
+            if claim(&c, why).is_ok() {
+                through.push(why);
+            }
+        }
+        assert!(through.is_empty(), "{through:#?}");
+    }
+
+    /// The real checks of a copy of the store (`R47C_STORE`), each with a lazy reason.
+    #[test]
+    #[ignore]
+    fn r47c_real_checks() {
+        let v: Vec<Check> = serde_json::from_str(&std::fs::read_to_string(std::env::var("R47C_STORE").unwrap()).unwrap()).unwrap();
+        let lazy: Vec<&Check> = v.iter().filter(|c| claim(c, "after the deploy").is_ok()).collect();
+        println!("R47C {} checks, {} let through with \"after the deploy\"", v.len(), lazy.len());
+        std::fs::write(std::env::var("R47C_OUT").unwrap(), serde_json::to_string(&lazy).unwrap()).unwrap();
+    }
 }
