@@ -308,7 +308,7 @@ impl Active {
 }
 
 /// "1h 12m", "42m", "0m".
-fn short(ms: u64) -> String {
+pub fn short(ms: u64) -> String {
     let m = ms / 60_000;
     if m < 60 { format!("{m}m") } else { format!("{}h {:02}m", m / 60, m % 60) }
 }

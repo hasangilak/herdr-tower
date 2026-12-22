@@ -1587,7 +1587,7 @@ fn close_as(space: &str, force: bool, tell_voice: bool, resolved: bool) -> Resul
 
 /// The record's line for a space that closed: resolved (`goal`: the user
 /// said it is achieved) or closed, with its report.
-fn closed_text(name: &str, goal: Option<&str>, report: &str) -> String {
+pub(crate) fn closed_text(name: &str, goal: Option<&str>, report: &str) -> String {
     let head = match goal {
         Some(g) if !g.trim().is_empty() => format!("{name} is resolved: its goal is achieved ({}), and it is closed.", g.trim()),
         Some(_) => format!("{name} is resolved, and it is closed."),

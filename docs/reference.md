@@ -930,6 +930,12 @@ todo_tools = false` in config.toml (`tower todo-tools off`, or Sessions in
 the panel's Settings) turns that off, for sessions started from then on.
 Without a task list, the line is the call at work, else its latest words.
 
+Claude Code turns its advisor off on 5 January 2027, and from then on the
+tower starts sessions without `--advisor`. To keep it, start the tower with
+Claude Code's own switch, `CLAUDE_CODE_ENABLE_DEPRECATED_ADVISOR=1`, in its
+environment: the tower passes it on to every session it opens, reopens or
+moves, and to its own terminals.
+
 `tower progress <session> [question]` (and How is it going? in a session's
 view, and the phone) asks the session itself without stopping it. A working
 Claude Code session gets the question as its own `/btw` side question: the

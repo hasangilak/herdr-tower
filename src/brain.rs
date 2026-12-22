@@ -143,6 +143,11 @@ fn on_available_account(argv: Vec<String>) -> Vec<String> {
     if argv.first().map(String::as_str) != Some("claude") {
         return argv;
     }
+    // With Claude Code's switch to keep its advisor, when the tower has it: `tower start` in it asks for one by it.
+    crate::accounts::with_env(crate::accounts::session_env(false, config::advisor_kept()), on_account(argv))
+}
+
+fn on_account(argv: Vec<String>) -> Vec<String> {
     let (Ok(list), Some(cca)) = (crate::accounts::list(), crate::accounts::cca_bin()) else { return argv };
     match (list.first(), crate::failover::first_available(&list, crate::history::now_ms())) {
         (Some(first), Some(other)) if first.name != other => {

@@ -150,6 +150,9 @@ pub fn cca_bin() -> Option<PathBuf> {
     {
         return Some(PathBuf::from(p));
     }
+    if cfg!(test) {
+        return None;
+    }
     let home = dirs::home_dir().unwrap_or_default();
     let on_path = std::env::var_os("PATH").into_iter().flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>()).map(|d| d.join("cca"));
     on_path.chain([home.join(".local/bin/cca"), home.join(".config/herdr-app/mods/claude-accounts/cca")]).find(|p| p.is_file())
@@ -443,7 +446,21 @@ pub struct Start<'a> {
 
 /// `flags` with `--advisor <model>` added when they name no advisor of
 /// their own (a session the tower resumes or moves gets `[sessions] advisor`).
-pub fn with_advisor(mut flags: Vec<String>, advisor: Option<&str>) -> Vec<String> {
+/// Once Claude Code's advisor is over, without the one they name.
+pub fn with_advisor(flags: Vec<String>, advisor: Option<&str>) -> Vec<String> {
+    advised(flags, advisor, crate::config::advisor_is_over())
+}
+
+fn advised(mut flags: Vec<String>, advisor: Option<&str>, over: bool) -> Vec<String> {
+    if over {
+        let mut value = false;
+        flags.retain(|f| {
+            let of_it = std::mem::take(&mut value) || f == "--advisor" || f.starts_with("--advisor=");
+            value = f == "--advisor";
+            !of_it
+        });
+        return flags;
+    }
     let named = flags.iter().any(|f| f == "--advisor" || f.starts_with("--advisor="));
     if let Some(m) = advisor.filter(|_| !named) {
         flags.extend(["--advisor".into(), m.to_string()]);
@@ -453,6 +470,26 @@ pub fn with_advisor(mut flags: Vec<String>, advisor: Option<&str>) -> Vec<String
 
 /// What turns a session's task list on (`Start::todo_tools`).
 pub const TODO_TOOLS: &str = "CLAUDE_CODE_ENABLE_TODO_TOOLS=1";
+
+/// The variables a session is started with, after `env`: its task list on
+/// (`todo_tools`), and Claude Code's advisor kept (`config::advisor_kept`).
+pub fn session_env(todo_tools: bool, keep_advisor: bool) -> Vec<String> {
+    let keep = format!("{}=1", crate::config::KEEP_ADVISOR);
+    [(todo_tools, TODO_TOOLS.to_string()), (keep_advisor, keep)].into_iter().filter_map(|(on, v)| on.then_some(v)).collect()
+}
+
+/// `argv` with `vars` in its environment: `env <vars> <argv>`, into the
+/// `env` it starts with already when it does.
+pub fn with_env(vars: Vec<String>, mut argv: Vec<String>) -> Vec<String> {
+    if vars.is_empty() {
+        return argv;
+    }
+    if argv.first().is_none_or(|a| a != "env") {
+        argv.insert(0, "env".into());
+    }
+    argv.splice(1..1, vars);
+    argv
+}
 
 /// What lets a conversation go on in place on another account than the one
 /// it started on. Without it Claude Code stops such a resume at "This
@@ -551,7 +588,7 @@ pub fn hc_run_args_in(s: &Start, shell: Option<&str>) -> Vec<String> {
 /// (cca sets or unsets CLAUDE_CONFIG_DIR and CCA_ACCOUNT, then execs claude),
 /// or plain `claude` when there are no accounts.
 pub fn command(s: &Start) -> Vec<String> {
-    let mut a: Vec<String> = if s.todo_tools { vec!["env".into(), TODO_TOOLS.into()] } else { vec![] };
+    let mut a: Vec<String> = with_env(session_env(s.todo_tools, crate::config::advisor_kept()), vec![]);
     match s.account {
         Some(acc) => a.extend([s.cca.into(), acc.into()]),
         None => a.push("claude".into()),
@@ -688,6 +725,11 @@ mod tests {
         assert_eq!(with_advisor(f(&["--advisor", "opus"]), Some("fable")), ["--advisor", "opus"]);
         assert_eq!(with_advisor(f(&["--advisor=opus"]), Some("fable")), ["--advisor=opus"]);
         assert_eq!(with_advisor(f(&[]), None), Vec::<String>::new());
+        // Over (5 January 2027): none is added, and the one a session was started with goes, with its model.
+        assert_eq!(advised(f(&["--model", "opus"]), Some("fable"), true), ["--model", "opus"]);
+        assert_eq!(advised(f(&["--advisor", "fable", "--model", "opus"]), Some("fable"), true), ["--model", "opus"]);
+        assert_eq!(advised(f(&["--effort", "high", "--advisor=fable"]), None, true), ["--effort", "high"]);
+        assert_eq!(advised(f(&["--effort", "high", "--advisor"]), None, true), ["--effort", "high"]);
         // `[sessions] advisor`: fable unless set; off, none or "": no advisor.
         assert_eq!(crate::config::Config::from_text("").unwrap().sessions.advisor, "fable");
         assert_eq!(crate::config::Config::from_text("[sessions]\nadvisor = \"opus\"\n").unwrap().sessions.advisor, "opus");
@@ -751,6 +793,15 @@ mod tests {
         let s = Start { account: Some("work"), cca: "/bin/cca", ..s };
         assert_eq!(command(&s), ["env", "CLAUDE_CODE_ENABLE_TODO_TOOLS=1", "/bin/cca", "work", "-n", "x"]);
         assert_eq!(program_of(&["env", "CLAUDE_CODE_ENABLE_TODO_TOOLS=1", "/bin/cca", "work"]), "cca");
+        // Claude Code's switch to keep its advisor goes along: Herdr doesn't pass the tower's environment on.
+        let keep = "CLAUDE_CODE_ENABLE_DEPRECATED_ADVISOR=1";
+        assert_eq!(session_env(true, true), [TODO_TOOLS, keep]);
+        assert_eq!((session_env(false, true), session_env(false, false)), (vec![keep.to_string()], vec![]));
+        let of = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(with_env(of(&[keep]), of(&["claude", "-n", "x"])), ["env", keep, "claude", "-n", "x"]);
+        assert_eq!(with_env(of(&[keep]), of(&["env", "BROWSER=/b", "claude"])), ["env", keep, "BROWSER=/b", "claude"], "one env, not two");
+        assert_eq!(with_env(vec![], of(&["claude"])), ["claude"]);
+        assert_eq!(program_of(&["env", TODO_TOOLS, keep, "/bin/cca", "work"]), "cca", "still known by its program");
         assert_eq!(program_of(&["/usr/bin/env", "A=1", "-i", "claude"]), "claude");
         assert_eq!(program_of(&["/opt/bin/claude", "-n", "x"]), "claude");
         assert_eq!(program_of(&[]), "");
