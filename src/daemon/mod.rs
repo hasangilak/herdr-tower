@@ -1635,6 +1635,7 @@ impl Daemon {
                     Err(e) => Response::err(e),
                 };
             }
+            Request::TakeBack { id, why, from } => return self.take_back_raise(&id, &why, from.as_deref()),
             Request::Hold { id, reason, unhold, by, from } => return self.hold(&id, &reason, unhold, &by, from.as_deref()),
             Request::Answer { target, answers, submit, .. } => {
                 let answers: Vec<crate::questions::Answer> = match serde_json::from_value(answers) {
@@ -2106,6 +2107,7 @@ impl Daemon {
         }
         let (raised, d, told) =
             self.decisions.raise(crate::decisions::Raise { space: space.clone(), who, why: why.trim().to_string(), text: text.clone(), detail: crate::hc::clean(detail), options: choices });
+        self.decisions.note_raiser(&raised.id, &word::raiser(from), !raised.fresh);
         let entry = crate::history::Entry {
             kind: "raised".into(),
             id: Some(raised.id.clone()),

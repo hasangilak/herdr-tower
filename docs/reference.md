@@ -41,6 +41,7 @@ tower tell [decisions|results|everything]   # how much it tells you: what you mu
 tower tell --voice off|decisions|replies    # what it says out loud: nothing, a decision once and nothing else, or its answers too (the default)
 tower undo [<id>] [--force]         # take back what the tower just opened for you (a session, a launched space); tower acts lists what it opened and what it assumed
 tower decisions [--space <space>]   # what only you can decide, most pressing first; tower answer <id> --choice <n> | --other "…", tower dismiss <id>
+tower take-back <id> --why "…"       # a tower takes back its own raise that is moot; the record says who, when and why
 tower hold <id> [--reason "…"]      # on hold: listed under On hold, not counted or said, back when it changes or what it waits for is done
 tower unhold <id> [--why "…"]       # back to waiting for you: counted again, said once
 tower orb           # just the orb
