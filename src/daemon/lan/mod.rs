@@ -1435,7 +1435,7 @@ impl Lan {
                         200,
                         &json!({
                             "token": token, "expires_ms": crate::history::now_ms() + 2 * 60_000, "pr": pr.view(), "method": method,
-                            "can": gate.blocked.is_none(), "blocked": gate.blocked, "needs_override": gate.needs_override, "warnings": gate.warnings,
+                            "can": gate.blocked.is_none(), "blocked": gate.blocked, "needs_override": gate.needs_override, "warnings": gate.warnings, "details": gate.details,
                         }),
                     ),
                     Err(e) => Response::error(503, "github", &format!("GitHub couldn't be asked: {e:#}")),

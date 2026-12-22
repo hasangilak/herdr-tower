@@ -89,6 +89,7 @@ mod text;
 mod unsent;
 mod usage;
 mod ticket;
+mod to_prod;
 mod worktrees;
 mod youtrack;
 mod backfill;
@@ -414,9 +415,13 @@ enum Cmd {
     /// Where each space's changes stand, repo by repo: each PR open, merged into dev, on dev
     /// (deployed) or on prod, with when, and each release to prod with what it carried. From
     /// GitHub, never from what sessions say. `tower releases [<space>]` (JSON when piped).
+    /// `tower releases of <pr>`: everything that goes out with an open release PR, whose it is,
+    /// and what isn't in place yet.
     Releases {
-        /// A space (a part of its name is enough).
+        /// A space (a part of its name is enough), or `of`.
         space: Option<String>,
+        /// After `of`: the release PR.
+        pr: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -1347,7 +1352,9 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::TodoTools { action } => todo_tools_cmd(&action),
         Cmd::Advisor { model } => advisor_cmd(&model),
         Cmd::Scoring { action, value, low, medium, json } => scoring_cmd(&action, value.as_deref(), low, medium, json),
-        Cmd::Releases { space, json } => releases_cmd(space.as_deref(), json),
+        Cmd::Releases { space, pr: Some(pr), json } if space.as_deref() == Some("of") => goes_out_cmd(&pr, json),
+        Cmd::Releases { pr: Some(_), .. } => bail!("tower releases [<space>], or tower releases of <pr>"),
+        Cmd::Releases { space, json, .. } => releases_cmd(space.as_deref(), json),
         Cmd::Finding { action, id, from, title, what, repo, places, repro, evidence, url, off_goal, not_same, new, dry_run, bug_sessions, sessions, memory, free_percent, swap_gb, json } => {
             let action = action.unwrap_or_else(|| "queue".into());
             findings::cmd(findings::Args { action, id, from, title, what, repo, places, repro, evidence, url, off_goal, not_same, new, dry_run, bug_sessions, sessions, memory, free_percent, swap_gb, json })
@@ -1882,6 +1889,21 @@ fn show_history(jobs: Option<&str>, session: Option<&str>, n: usize) -> Result<(
 
 /// `tower tell [decisions|results|everything] [--voice off|decisions|replies]`:
 /// how much it tells and what it says out loud, or set them.
+/// `tower releases of <pr>`: what goes out with a release PR, every change of it.
+fn goes_out_cmd(pr: &str, as_json: bool) -> Result<()> {
+    let all: Vec<prs::Pr> = prs::load_from(&config::ui_dir()).into_values().collect();
+    let (p, o) = to_prod::find(&all, pr)?;
+    if as_json || !std::io::stdout().is_terminal() {
+        print_json(&serde_json::json!({ "pr": p.key(), "head": p.head_sha, "in_place": o.sha == p.head_sha && o.in_place(), "goes_out": o, "lines": o.lines(&p.head_sha), "each": o.each(&p.head_sha) }));
+        return Ok(());
+    }
+    println!("{} {}", p.key(), p.title);
+    o.lines(&p.head_sha).iter().for_each(|l| println!("  {l}"));
+    println!();
+    o.each(&p.head_sha).iter().for_each(|l| println!("  {l}"));
+    Ok(())
+}
+
 /// `tower releases [<space>]`: the release tracks as the daemon last worked them out.
 fn releases_cmd(space: Option<&str>, as_json: bool) -> Result<()> {
     let state: serde_json::Value = std::fs::read_to_string(config::ui_dir().join("state.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();

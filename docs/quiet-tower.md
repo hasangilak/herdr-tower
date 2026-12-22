@@ -2415,6 +2415,41 @@ worked out from GitHub and git, never from what sessions say:
   restart starts warm. Measured on the user's tracked PRs (9 spaces, 3
   repos): about 12 s the first time, about 4 s after a restart.
 
+### What goes out with a release
+
+A release PR takes everything on dev to prod, also what others merged there
+since the last one. Its merge card therefore says what else the user's one
+tap ships (`src/to_prod.rs`, read by `src/daemon/releases.rs`), in this
+order:
+
+1. **Others' work**: "3 changes of others go out with it: #12 “…” (their
+   GitHub name), …". Then PRs of the user's own that no session here
+   followed, and commits no PR explains.
+2. **What isn't in place yet** of the followed ones, each with why: "Not in
+   place yet: #9 “…”: nothing was checked on dev after its merge".
+3. **The rest**, in place.
+
+- It is read from two places, never from what a session says of its
+  release. **GitHub**: every commit between prod and the release's head
+  (all pages; a list that isn't whole is said to be unread), and for each
+  commit on dev's own line the merged PR it is the merge commit of. The
+  number in a commit's title counts for nothing: anybody can write one.
+  Behind a merge that no PR explains, each side is looked at. **The tower's
+  record** of that PR: its session, review, checks and flags.
+- **Followed** is a PR the account `gh` is signed in with opened, merged
+  into that dev, that a session here has.
+- **In place** is a followed PR whose review agreed to the very commit that
+  was merged, whose planned checks all passed with evidence, one of them on
+  dev after the merge, and that does nothing that is the user's to decide.
+  That is stricter than for a merge into dev: a real auth, infrastructure
+  or deploy change its reviewer vouched for there (`checked`, `dev-only`)
+  counts again, and so does every item of its plan's escalate list.
+- A push to dev makes the list out of date: the card says it is being read
+  until the next look (90 seconds). When GitHub doesn't answer, the list of
+  this very head stays; there is none of an earlier one.
+- The card names twelve of each kind and counts the rest; `tower releases
+  of <pr>` names all. Nothing is merged by it: releases are the user's.
+
 ### Merging without asking
 
 `[prs] auto_merge` (on by default; `tower automerge on|off|status`,

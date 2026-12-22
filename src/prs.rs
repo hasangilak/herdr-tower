@@ -331,6 +331,9 @@ pub struct Pr {
     /// Merged into dev: the checks it still owes there, as they go (`crate::into_dev::step`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub follow: Option<crate::into_dev::Follow>,
+    /// A release PR: everything that goes out with it, and whose it is (`crate::to_prod`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub goes_out: Option<crate::to_prod::GoesOut>,
     /// How its plan said it is validated (its checks and edge cases), and
     /// where each check stands (`tower validate`); none when no plan predicted it.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1147,16 +1150,22 @@ pub struct Gate {
     pub needs_override: Option<String>,
     /// Said in the confirmation: into main or prod, checks still running, …
     pub warnings: Vec<String>,
+    /// More of that, for whoever asks for it: a release's changes, each by name.
+    pub details: Vec<String>,
 }
 
 impl Gate {
     pub fn view(&self) -> Value {
-        json!({
+        let mut v = json!({
             "can": self.blocked.is_none(),
             "blocked": self.blocked,
             "needs_override": self.needs_override,
             "warnings": self.warnings,
-        })
+        });
+        if !self.details.is_empty() {
+            v["details"] = json!(self.details);
+        }
+        v
     }
 }
 
@@ -1233,6 +1242,11 @@ pub fn gate(pr: &Pr) -> Gate {
     }
     if is_prod(&pr.base) {
         g.warnings.push(format!("It merges into {}: that ships to production.", pr.base));
+    }
+    // What else goes out with a release, others' work first.
+    if let Some(c) = crate::to_prod::card(pr) {
+        g.warnings.extend(c.mind.into_iter().chain(c.ready));
+        g.details = c.each;
     }
     match pr.checks.state.as_str() {
         "pending" => g.warnings.push(format!("{} check{} still running.", pr.checks.pending.len(), if pr.checks.pending.len() == 1 { " is" } else { "s are" })),
@@ -1716,6 +1730,11 @@ impl Prs {
             let was = set(&mut pr.behind, behind);
             set(&mut pr.dev_broken, dev_broken.to_string()) | set(&mut pr.undoes, undoes.to_string()) | was
         });
+    }
+
+    /// What goes out with it, a release PR, as GitHub and the record say now.
+    pub fn set_goes_out(&self, k: &str, out: crate::to_prod::GoesOut) {
+        self.change(k, |pr| set(&mut pr.goes_out, Some(out)));
     }
 
     /// Its session reported its checks that long ago.
@@ -2520,6 +2539,7 @@ fn keep_own(pr: &mut Pr, old: &Pr) {
     (pr.behind, pr.dev_broken, pr.undoes) = (old.behind.clone(), old.dev_broken.clone(), old.undoes.clone());
     pr.held = old.held.clone();
     pr.follow = old.follow.clone();
+    pr.goes_out = old.goes_out.clone();
     pr.fix = old.fix.clone();
     pr.ticket = old.ticket.clone();
     // Whose it is, and that it waits for the user: a turn's end during a look isn't lost with it.
@@ -2706,7 +2726,8 @@ pub(crate) mod tests {
         apply_gh(&mut pr, &gh_json("OPEN", "MERGEABLE", json!([{"__typename":"CheckRun","name":"test","status":"COMPLETED","conclusion":"SUCCESS"}])));
         let g = gate(&pr);
         assert_eq!((g.blocked.as_deref(), g.needs_override.as_deref()), (None, None));
-        assert_eq!(g.warnings, vec!["It merges into main: that ships to production."]);
+        // A release says what goes out with it, once that is read.
+        assert_eq!(g.warnings, vec!["It merges into main: that ships to production.", "The tower is still reading what goes out with its latest commit."]);
         // Failing checks: only with a second, explicit confirmation.
         apply_gh(&mut pr, &gh_json("OPEN", "MERGEABLE", json!([{"__typename":"CheckRun","name":"lint","status":"COMPLETED","conclusion":"FAILURE"}])));
         let g = gate(&pr);

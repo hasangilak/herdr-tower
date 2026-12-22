@@ -815,7 +815,7 @@ fn described(r: &PrRef) -> Pr {
 fn gate_of(r: &PrRef) -> Option<Gate> {
     let m = r.merge.as_ref()?;
     let blocked = m.blocked.clone().or_else(|| (!m.can).then(|| "It can't be merged yet.".to_string()));
-    Some(Gate { blocked, needs_override: m.needs_override.clone(), warnings: m.warnings.clone() })
+    Some(Gate { blocked, needs_override: m.needs_override.clone(), warnings: m.warnings.clone(), details: vec![] })
 }
 
 #[cfg(test)]

@@ -578,6 +578,11 @@ breaks and who uses it (repo, file, function); the reviewer checks the
 dependents' builds and tests too, and only the reviewer can say that nothing
 breaks after all. Nothing depends on it: it says so.
 
+**A release PR says what goes out with it.** Its merge card names others'
+work first (each PR and who opened it), then what of the followed work isn't
+in place yet and why, then the rest; `tower releases of <pr>` names every
+change. It is read from GitHub's commits, never from a title.
+
 **Every space has a release track.** Per repo, each of its PRs open,
 merged into dev, on dev (deployed) or on prod, with when, and each release
 to prod (dev into main) with what it carried, worked out from GitHub:
