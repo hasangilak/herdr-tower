@@ -226,11 +226,13 @@ pub fn fix_request(pr: &Pr, what: &str, before: Option<u64>) -> String {
     };
     let after = before.map(|n| format!(" after #{n} went in")).unwrap_or_default();
     format!(
-        "The user asked the tower to merge PR #{} ({}) into {} in order with the others{after}, but {why}. {} (merge {} into the branch{}, run the tests), push, and end your turn. \
+        "The user asked the tower to merge PR #{} ({}, branch {}) into {} in order with the others{after}, but {why}. {} {} (merge {} into the branch{}, run the tests), push, and end your turn. No force push, no rebase. \
          The tower merges it by itself once GitHub sees it clean: don't merge it yourself.",
         pr.number,
         pr.repo,
+        if pr.head.trim().is_empty() { "<branch>" } else { pr.head.trim() },
         pr.base,
+        crate::fixes::on_its_branch(pr),
         capital(&fix_words(what, &pr.base)),
         pr.base,
         if what == "conflicts" { ", resolve the conflicts" } else { "" },
@@ -547,12 +549,20 @@ mod tests {
     #[test]
     fn its_session_is_asked_in_words_it_can_act_on() {
         let p = pr(1375, "open", "mergeable", "behind", "passing", "x");
-        let t = fix_request(&Pr { repo: "eyzhub/api".into(), ..p }, "behind", Some(1374));
-        assert_eq!(
-            t,
-            "The user asked the tower to merge PR #1375 (eyzhub/api) into dev in order with the others after #1374 went in, but its branch is behind dev and the repo wants it up to date. \
-             Bring its branch up to date with dev (merge dev into the branch, run the tests), push, and end your turn. \
-             The tower merges it by itself once GitHub sees it clean: don't merge it yourself."
+        let t = fix_request(&Pr { repo: "acme/api".into(), head: "menu-photos".into(), ..p }, "behind", Some(1374));
+        assert!(
+            t.starts_with(
+                "The user asked the tower to merge PR #1375 (acme/api, branch menu-photos) into dev in order with the others after #1374 went in, but its branch is behind dev and the repo wants it up to date. \
+                 Look first which branch you are on (`git branch --show-current`): this is about menu-photos"
+            ),
+            "{t}"
+        );
+        assert!(
+            t.ends_with(
+                " Bring its branch up to date with dev (merge dev into the branch, run the tests), push, and end your turn. No force push, no rebase. \
+                 The tower merges it by itself once GitHub sees it clean: don't merge it yourself."
+            ),
+            "{t}"
         );
     }
 }

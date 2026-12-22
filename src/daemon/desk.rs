@@ -49,6 +49,14 @@ impl Tower for Daemon {
         Daemon::take_back(self, id, &super::asks::Word::Tap)
     }
 
+    fn meant(&self, target: &str, body: &Value) -> Result<(), Refused> {
+        self.decisions.meant(target, body)
+    }
+
+    fn left(&self, target: &str, by: &str) {
+        self.decisions.left(target, by);
+    }
+
     fn dismiss(&self, id: &str) -> Result<Value, Refused> {
         self.decisions.dismiss_with(id, &self.asks)
     }
