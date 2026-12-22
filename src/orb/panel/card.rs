@@ -1255,6 +1255,7 @@ impl Panel {
         }
         let open = self.holds(open, cx);
         self.shown_open = open.as_ref().map(|d| d.id.clone());
+        self.shown_in = self.still.frame();
         self.shown_queue = queue.iter().filter(|d| d.yours()).map(|d| d.id.clone()).collect();
         let face = open.as_ref().map(|d| self.offer_of(d, cx));
         self.in_view.borrow_mut().clear();

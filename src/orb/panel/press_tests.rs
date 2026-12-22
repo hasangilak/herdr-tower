@@ -158,3 +158,36 @@ fn a_dismissed_question_can_be_asked_again(cx: &mut TestAppContext) {
         }
     }
 }
+
+/// A view without the queue in it: a number key answers nothing there, whatever card was open before. Back on the queue it answers again.
+#[gpui::test]
+fn a_card_that_isnt_drawn_takes_no_number_key(cx: &mut TestAppContext) {
+    for look in [Choice::Night, Choice::Before] {
+        let mut w = Win::open(cx, "undrawn", look, true, vec![question("d1")], vec![]);
+        crate::protocol::SENT.set(Some(vec![]));
+        wait(READ);
+        w.here();
+        w.draw();
+        let t = w.panel.read_with(w.cx, |p, _| p.tower.clone());
+        let was = t.read_with(w.cx, |t, _| t.nav.scope.clone());
+        // Just launched from here: its view opens, and Herdr doesn't list it yet.
+        t.update(w.cx, |t, cx| {
+            t.nav.launched_from(&was, "fresh", vec!["shop".into()], "Launched fresh.".into(), crate::history::now_ms());
+            cx.notify();
+        });
+        w.draw();
+        assert!(w.at("hold-d1").is_none(), "{look:?}: the card is drawn");
+        for n in [1, 2] {
+            number(&mut w, n);
+            assert_eq!((went(&mut w), w.answered("d1")), (vec![], false), "{look:?}: {n} answered a card that isn't there");
+        }
+        t.update(w.cx, |t, cx| {
+            t.nav.scope = was.clone();
+            cx.notify();
+        });
+        w.draw();
+        number(&mut w, 1);
+        assert!(w.answered("d1") || !went(&mut w).is_empty(), "{look:?}: its answers are dead");
+        crate::protocol::SENT.set(None);
+    }
+}

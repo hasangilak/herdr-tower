@@ -226,6 +226,8 @@ pub struct Panel {
     full: Option<window::FullUi>,
     /// The open card as last drawn: the one the number keys answer.
     shown_open: Option<String>,
+    /// The drawing that had it: in one without it nothing takes a number key (`Panel::on_screen`).
+    shown_in: u64,
     /// The queue as last drawn, for the arrows.
     shown_queue: Vec<String>,
     /// The record's field and what it found.
@@ -483,6 +485,7 @@ impl Panel {
             peek,
             full: None,
             shown_open: None,
+            shown_in: 0,
             shown_queue: vec![],
             find: Default::default(),
             shown_face: None,
@@ -1001,7 +1004,7 @@ impl Panel {
         }
         let counts = |this: &mut Self, cx: &mut Context<Self>| match this.key_counts(n, cx) {
             Some(counts) => counts,
-            None => !(this.fresh() && this.shown_open.is_some()),
+            None => !(this.fresh() && this.on_screen().is_some()),
         };
         if self.keyed.is_some_and(|at| ev.is_held || at.elapsed() < Duration::from_millis(home::KEY_GAP_MS)) || !ev.is_held && !counts(self, cx) {
             // Held, pressed twice, or meant for what was there a moment ago (`still`, which says so): no answer.
