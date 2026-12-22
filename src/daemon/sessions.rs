@@ -328,7 +328,8 @@ impl Sessions {
         // a new id, as on another account): the same conversation, so what it
         // asked and said stays.
         // (So does one whose conversation was compacted.)
-        let copy = ev.event == "compact" || ev.event == "start" && !ev.session_id.is_empty() && !ev.forked_from.is_empty() && ev.forked_from == s.session_id;
+        let forked = ev.event == "start" && !ev.forked_from.is_empty() && ev.forked_from == s.session_id;
+        let copy = !ev.session_id.is_empty() && (ev.event == "compact" || forked);
         if copy {
             s.session_id = ev.session_id.clone();
         }
@@ -679,6 +680,9 @@ mod tests {
         r.apply(&AgentEvent { session_id: "s2".into(), ..ev("compact", "", t0 + 5) });
         let s = r.get("t5").unwrap();
         assert_eq!((s.state, s.said.as_str(), s.session_id.as_str()), (SessionStatus::Done, "Painted.", "s2"));
+        // One that doesn't say which conversation it is: it stays the one it was.
+        r.apply(&AgentEvent { session_id: String::new(), ..ev("compact", "", t0 + 6) });
+        assert_eq!(r.get("t5").unwrap().session_id, "s2");
         let _ = std::fs::remove_file(p);
     }
 
