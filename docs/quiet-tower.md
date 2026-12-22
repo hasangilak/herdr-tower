@@ -702,11 +702,23 @@ is asked for, and `state.json` carries them marked `muted: true`.
   are dismissed with it).
 - `tower hold <id> [--reason "<the user's words>"]` and `tower unhold <id>
   [--why "<what is done now>"]`: see "On hold" below.
+- Whose word it is (`src/daemon/word.rs`): these four are the user's to do.
+  A tap on the Mac or the phone and a shell of their own in Herdr go through
+  as they are. From a tower or a session `answer` and `dismiss` go through
+  only on what the user said to it since the card (or the question) asked what
+  it asks now: the turn it is on is on their words, or it gives them with
+  `--user-said "<their words>"` and they are among the last twelve things the
+  user said to it. `hold`: the same, or its reason is in the user's words.
+  `unhold`: the same since it was put on hold; a tower also when what it
+  waited for is done (`--why`). Anything else is refused in one sentence
+  (`ok: false`), and the card stays. The tower's own answers
+  (`tower recommend`) have their own rules and don't come through here.
 - `tower answer` and `tower dismiss` still take a question set's id as
   before; `tower questions` is unchanged.
 - `tower space mute|unmute <space>`.
 - The socket: `{"cmd":"decisions","space":null,"all":false}`; `answer`
-  (`target` a decision id, `answers` the body above) and `dismiss` (`id`);
+  (`target` a decision id, `answers` the body above) and `dismiss` (`id`),
+  both with `from` (who gives it) and `said` (the user's words it goes by);
   `{"cmd":"hold","id","reason","unhold":false,"by":"mac"}` (`by` none: the
   caller's terminal says, a brain's name, else `cli`).
 
@@ -2523,7 +2535,9 @@ merged before, else none. Only a button's own words press it: anything more
 typed on it ("ok, later", "on Monday") goes to the main tower as the user's
 words, and the card stays. Dismissing the card is no yes; Settings and `tower
 automerge on|off` answer it too, and close it. Nobody is asked on a fresh
-install, nor when `auto_merge` is already set or an old off stands. A PR's
+install without a config.toml (merging is off there until `tower automerge
+on`), nor when `auto_merge` is already set or an old off stands. A config.toml
+that doesn't say it, as a new one, brings the card. A PR's
 session is asked how it validated it only while its answer could lead to a
 merge.
 

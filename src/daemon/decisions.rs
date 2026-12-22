@@ -81,6 +81,8 @@ pub struct Decisions {
     presses: Arc<Mutex<crate::pressed::Presses>>,
     /// Since when each open decision offers just these answers (`pressed::now`); none: since before this run.
     offers: Arc<Mutex<std::collections::HashMap<String, u64>>>,
+    /// The same by the clock on the wall, for what the user said (`asked_since`); a hold's end doesn't move it.
+    asked: Arc<Mutex<std::collections::HashMap<String, u64>>>,
 }
 
 /// What a decision offers to press: its question, and its answers in their order.
@@ -108,6 +110,7 @@ impl Decisions {
             tell_on_card: Arc::default(),
             presses: Arc::default(),
             offers: Arc::default(),
+            asked: Arc::default(),
         }
     }
 
@@ -215,6 +218,13 @@ impl Decisions {
                         offers.insert(d.id.clone(), crate::pressed::now());
                     }
                 }
+                let mut asked = lock(&self.asked);
+                asked.retain(|id, _| b.open.iter().any(|d| d.id == *id));
+                for d in &b.open {
+                    if before.open.iter().find(|o| o.id == d.id).is_none_or(|o| offer(o) != offer(d)) {
+                        asked.insert(d.id.clone(), now);
+                    }
+                }
             }
             let (list, count, held) = self.views(&b, now);
             self.shared.update(|s| {
@@ -284,6 +294,15 @@ impl Decisions {
     /// How a decision that comes back from hold is said (the daemon's).
     pub fn on_back(&self, say: impl Fn(&Decision, &str) + Send + Sync + 'static) {
         let _ = self.back.set(Box::new(say));
+    }
+
+    /// Since when the open decision `id` asks what it asks now, with these
+    /// answers, and since when it is on hold (else the same). None: it isn't open.
+    pub fn asked_since(&self, id: &str) -> Option<(u64, u64)> {
+        let d = self.get(id).filter(|d| d.closed_ms.is_none())?;
+        let before_this_run = d.first_ms.max(d.again.as_ref().map_or(0, |a| a.at_ms));
+        let since = lock(&self.asked).get(id).copied().unwrap_or(before_this_run);
+        Some((since, d.hold.as_ref().map_or(since, |h| h.since_ms)))
     }
 
     /// Puts `id` on hold (`reason`: the user's words, may be empty; `by`:
@@ -1687,6 +1706,47 @@ mod tests {
             found_ms: 1_000,
             ..Default::default()
         }
+    }
+
+    /// Since when a card asks what it asks now: what the user said before
+    /// that is no answer to it. It moves with its question or its answers and
+    /// when it is asked again, not with a hold.
+    #[test]
+    fn a_card_says_since_when_it_asks_what_it_asks() {
+        let d = Decisions::telling(shared(), || Level::Decisions);
+        let wait = || std::thread::sleep(std::time::Duration::from_millis(4));
+        let since = |id: &str| d.asked_since(id).map(|s| s.0);
+        let t0 = crate::history::now_ms();
+        let (r, ..) = d.raise(raise("Shop", "t1", "Ship the release?"));
+        let up = since(&r.id).unwrap();
+        assert!(up >= t0);
+        wait();
+        d.refresh();
+        d.hold(&r.id, "not now", "tower-shop").unwrap();
+        let (still, held) = d.asked_since(&r.id).unwrap();
+        assert!(still == up && held > up);
+        d.unhold(&r.id, "").unwrap();
+        assert_eq!(d.asked_since(&r.id), Some((up, up)));
+        wait();
+        // Other answers under the same card.
+        d.change(|b, _| b.open.iter_mut().find(|x| x.id == r.id).unwrap().options.push(crate::decisions::Opt { label: "Only to staging".into(), ..Default::default() }));
+        let moved = since(&r.id).unwrap();
+        assert!(moved > up);
+        // Over, and asked again soon after as the same card.
+        d.dismiss(&r.id).unwrap();
+        assert_eq!(d.asked_since(&r.id), None);
+        assert_eq!(d.asked_since("d000000000000"), None);
+        wait();
+        d.change(|b, now| {
+            let mut again = b.closed.iter().find(|x| x.id == r.id).unwrap().clone();
+            (again.closed_ms, again.again) = (None, Some(crate::decisions::Back { why: "Asked again".into(), at_ms: now }));
+            b.open.push(again);
+        });
+        assert!(since(&r.id).unwrap() > moved);
+        // A card of an earlier run: since it came up, or was asked again.
+        lock(&d.asked).clear();
+        let c = d.get(&r.id).unwrap();
+        assert_eq!(since(&r.id), Some(c.again.unwrap().at_ms));
     }
 
     /// On hold: listed apart (the state's `decisions_held`, `tower
