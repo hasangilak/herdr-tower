@@ -97,7 +97,7 @@ pub struct Waits {
 pub struct Board {
     pub list: Vec<Line>,
     /// The account a session started without one named starts on (the
-    /// default, unless the tower found it out).
+    /// default, unless it is out of usage: `failover::starts_on`).
     pub starts_on: Option<String>,
     /// The latest moves off an account, oldest first.
     pub moves: Vec<Moved>,
@@ -151,8 +151,8 @@ pub fn board(list: &[Account], usage: &BTreeMap<String, Usage>, book: &Book, mov
             }
         })
         .collect();
-    // As `accounts::default_of` picks it: the first the tower hasn't found out.
-    let starts_on = list.iter().find(|a| failover::account_out(book, None, &a.name, now_ms).is_none()).or(list.first()).map(|a| a.name.clone());
+    // As `accounts::default_of` picks it.
+    let starts_on = failover::starts_on(book, list, now_ms);
     let mut moves: Vec<Moved> = book.moves.iter().filter(|m| m.at_ms + MOVES_FOR_MS > now_ms).cloned().collect();
     if moves.len() > MOVES_KEPT {
         moves.drain(..moves.len() - MOVES_KEPT);
@@ -386,7 +386,7 @@ mod tests {
 
         // The tower found the default out: it is out until then, and new sessions start on orca.
         let mut book = Book::default();
-        book.out.insert("default".into(), Out { since_ms: NOW - 60_000, until_ms: Some(NOW + 7_200_000), limit: Limit { what: "5-hour limit".into(), ..Default::default() } });
+        book.out.insert("default".into(), Out { since_ms: NOW - 60_000, until_ms: Some(NOW + 7_200_000), limit: Limit { what: "5-hour limit".into(), ..Default::default() }, ..Default::default() });
         book.waiting.push(Waiting { address: "t9".into(), name: "w".into(), account: "orca".into(), since_ms: NOW - 5, limit: Limit { what: "weekly limit".into(), ..Default::default() }, ..Default::default() });
         let b = board(&accounts(), &usage, &book, &["t3".into()], NOW);
         assert_eq!((b.list[0].out_until_ms, b.list[0].out_why.as_str()), (Some(NOW + 7_200_000), "5-hour limit"));

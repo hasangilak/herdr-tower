@@ -4,14 +4,14 @@
 //! (`questions::TYPED_THERE`). The brain isn't asked about those, so they
 //! came with no answers at all, only the field for the user's own words.
 //!
-//! - **At once**: `generic` ("Go ahead", "Not yet"), so the card is never
-//!   without a button.
-//! - **A moment later**: two or three choices of its own (`derive`), read
-//!   from what the session said by one headless call (as `covered::judge`
-//!   reads: the default account, `[brains] model` at low effort, no tools,
-//!   nothing kept, 60 s at most): a short label for the button and the
-//!   instruction it sends the session, the tower's pick first with why.
-//!   They take the generic ones' place while nobody has answered yet.
+//! - **Its own**: two or three choices (`derive`), read from what the
+//!   session said by one headless call (as `covered::judge` reads: the
+//!   default account, `[brains] model` at low effort, no tools, nothing
+//!   kept, 60 s at most): a short label for the button and the instruction
+//!   it sends the session, the tower's pick first with why. The card comes
+//!   with them, and they never change from then on.
+//! - **Else** `generic` ("Go ahead", "Not yet"): when none can be read, or
+//!   none are there in fifteen seconds. Never a card without a button.
 //! - Each is a recommendation of the set's one question (its reply is the
 //!   instruction), so the card, the queue's decision (its `options`, the
 //!   phone's buttons) and the answer that is typed in all work as for any
@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 
 use crate::questions::Rec;
 
-/// The generic buttons, while nothing more fitting is known.
+/// The generic buttons, when nothing more fitting is known.
 pub fn generic() -> Vec<Rec> {
     vec![
         Rec { label: "Go ahead".into(), why: String::new(), choice: json!({ "other": "Go ahead with what you proposed." }), ..Default::default() },
@@ -30,7 +30,8 @@ pub fn generic() -> Vec<Rec> {
     ]
 }
 
-/// They are the generic ones (a set's own may take their place).
+/// They are the generic ones.
+#[cfg(test)]
 pub fn is_generic(recs: &[Rec]) -> bool {
     recs == generic().as_slice()
 }

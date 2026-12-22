@@ -11,6 +11,7 @@ mod book;
 pub mod claude_code;
 pub mod decisions;
 mod desk;
+mod failed;
 pub mod failover;
 pub mod goals;
 pub mod herdr;
@@ -384,7 +385,7 @@ pub fn run() -> Result<()> {
     // A YouTrack ticket for each PR sessions open in the owners' repos (`[youtrack]`, off unless turned on).
     youtrack::start(prs.clone());
     // A PR in the user's merge queue that conflicts with its base (or fell behind it): its session fixes it first.
-    fixes::start(prs.clone(), std::sync::Arc::new(fixes::Real { sendq: sendq.clone() }));
+    fixes::start(prs.clone(), std::sync::Arc::new(fixes::Real { sendq: sendq.clone(), gh: prs.gh().to_path_buf() }));
     // What the tower opened for the user lately, to show with the reply and to undo.
     let acts = acts::Acts::open(shared.clone(), hub.clone());
     // Where each space's changes stand: open, on dev, on prod (from GitHub, never from what sessions say).
@@ -510,6 +511,12 @@ impl Daemon {
         }
         let given = typed::given_task(t);
         let whose = typed::whose(&ev.terminal, &ev.text, given.as_deref(), ev.at_ms);
+        // What it asks at the end of this turn is whose word it works on.
+        match whose.order(brains::name_at) {
+            typed::Order::User => sessions::registry().given(&ev.terminal, None, crate::hc::turn(t)),
+            typed::Order::Tower(tower) => sessions::registry().given(&ev.terminal, Some(&tower), crate::hc::turn(t)),
+            typed::Order::Same => {}
+        }
         if whose != typed::Whose::User {
             eprintln!("[terminal] {}: a prompt from {whose:?}, not the user's", ev.terminal);
             self.asks.typed_by_tower(&ev.terminal, crate::hc::turn(t));
@@ -534,6 +541,17 @@ impl Daemon {
                 eprintln!("[questions] {id} ({session}): the user's answer, passed on by the tower: settled");
             }
         });
+    }
+
+    /// The brain `brain` handed `session` an instruction (`text`): it may
+    /// answer what the session asked at the end of a turn of that tower's
+    /// (`Asks::told_by_tower`, in a thread: it asks the model).
+    fn answered_by_tower(&self, brain: &str, session: &str, text: &str) {
+        if !self.asks.list().iter().any(|s| s.session == session && s.asks_tower == brain) {
+            return;
+        }
+        let (asks, brain, session, text) = (self.asks.clone(), brain.to_string(), session.to_string(), text.to_string());
+        thread::spawn(move || asks.told_by_tower(&brain, &session, &text));
     }
 
     /// A session's turn ended with `said`. When what started that turn was
@@ -1281,7 +1299,7 @@ impl Daemon {
                     let v = self.failover.limited(hit);
                     eprintln!("[failover] {}: {v}", event.terminal);
                 }
-                // A turn that went through on an account the tower has out: it has usage again (a limit reset).
+                // A turn that went through on an account that is out: a limit reset used, or paid usage credits.
                 if let Some(turn) = failover::Turn::of(&event, &change, was.as_ref(), sessions::registry().get(&event.terminal).as_ref()) {
                     let v = self.failover.worked(&failover::Turn { t: terminal.clone(), ..turn });
                     if v["back"] == true {
@@ -1336,7 +1354,7 @@ impl Daemon {
                 let v = match action.as_str() {
                     "" | "status" | "list" => Ok(self.failover.status()),
                     "move" => self.failover.move_by_hand(target.trim(), Some(account.trim()).filter(|a| !a.is_empty())),
-                    "clear" => Ok(self.failover.clear()),
+                    "clear" => self.failover.clear(&target),
                     other => Err(anyhow::anyhow!("tower failover {other}: use status, move or clear")),
                 };
                 return match v {
@@ -1405,9 +1423,10 @@ impl Daemon {
                 }
                 self.asks.set_policy(&policy);
             }
-            Request::Recommend { id, recs, decision, reason, none, risk, risk_why, confidence, confidence_why, asks } => {
+            Request::Recommend { id, recs, decision, reason, none, risk, risk_why, confidence, confidence_why, asks, from } => {
+                let who = from.as_deref().and_then(brains::name_at);
                 let said = crate::questions::Said { risk: risk.as_deref().and_then(crate::scoring::Risk::parse), risk_why, confidence, confidence_why, asks };
-                return match self.asks.recommend_scored(&id, &recs, decision.as_deref(), &reason, none, &said) {
+                return match self.asks.recommend_from(who.as_deref(), &id, &recs, decision.as_deref(), &reason, none, &said) {
                     Ok(set) => Response { ok: true, error: None, state: Some(serde_json::to_value(set).unwrap_or_default()) },
                     Err(e) => Response::err(format!("{e:#}")),
                 };
@@ -1597,10 +1616,11 @@ impl Daemon {
                         self.sendq.add_from(session, &text, after, from)
                     }
                     crate::peers::Route::Instruction { text } => {
-                        let added = self.sendq.add(session, text, after);
+                        let added = self.sendq.add_by(session, text, after, caller.as_ref().and_then(brain::brain_of));
                         // A brain passing something on after the user spoke to it: maybe their answer to the session's question.
                         if let (Ok((_, address, _)), Some(brain)) = (&added, caller.as_ref().and_then(brain::brain_of)) {
                             self.relayed(brain, address, text);
+                            self.answered_by_tower(brain, address, text);
                         }
                         added
                     }
@@ -1655,7 +1675,7 @@ impl Daemon {
     /// this daemon's queue and sessions: the PR's view, its fix, its chip's
     /// line, and whether someone was asked now (false: one is on it already).
     pub fn resolve_pr(&self, key: &str, by: &str) -> anyhow::Result<serde_json::Value> {
-        let hands = fixes::Real { sendq: self.sendq.clone() };
+        let hands = fixes::Real { sendq: self.sendq.clone(), gh: self.prs.gh().to_path_buf() };
         let (pr, asked) = fixes::resolve(&self.prs, &hands, key, by, crate::history::now_ms())?;
         Ok(serde_json::json!({ "pr": pr.view(), "fix": pr.fix, "line": crate::fixes::line(&pr), "asked": asked }))
     }

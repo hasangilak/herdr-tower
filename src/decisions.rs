@@ -648,6 +648,12 @@ impl Decision {
         Some((at, read.iter().map(|a| a.words.as_str()).collect::<Vec<_>>().join(" / ")))
     }
 
+    /// The user did something with it, short of answering: it is on hold or
+    /// was, or they typed on it. A tower takes nothing of that back.
+    pub fn touched(&self) -> bool {
+        self.state != State::Open || self.hold.is_some() || self.back.is_some() || !self.asked_back.is_empty() || !self.notes.is_empty()
+    }
+
     /// On hold: out of the count and never told (see `Hold`).
     pub fn held(&self) -> bool {
         self.hold.is_some()
@@ -838,6 +844,7 @@ pub fn always_yours(text: &str) -> bool {
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
         .any(|w| WORDS.contains(&w) || STEMS.iter().any(|stem| w.strip_prefix(stem).is_some_and(|rest| rest.len() <= 5)))
+        || crate::spend::spends(text)
 }
 
 /// What the user would say to make the answer they just gave a standing
@@ -1195,10 +1202,11 @@ fn other_words(set: &QuestionSet, of: fn(&crate::questions::Tab) -> &String) -> 
 }
 
 /// A question set that is the user's to answer, as a decision sees it. None:
-/// the tower answers it, or nobody has decided yet.
+/// the tower answers it, nobody has decided yet, or its answers are still
+/// being read (`coming`).
 pub fn asked(set: &QuestionSet) -> Option<Asked> {
     use crate::daemon::card::{Decision as Decided, Phase};
-    if set.state.decision != Decided::Escalated || matches!(set.state.phase, Phase::Closed { .. } | Phase::Dismissed) {
+    if set.coming.is_some() || set.state.decision != Decided::Escalated || matches!(set.state.phase, Phase::Closed { .. } | Phase::Dismissed) {
         return None;
     }
     let kind = match set.kind.as_str() {
@@ -1470,9 +1478,10 @@ fn only_the_merge(asked: &str, message: &str, repo: &str, number: u64) -> bool {
 /// review, its fold into the merge card and the merge's settling all read
 /// it this way. What is merged is that PR itself, into its `base`
 /// (`merges_a_pr`): "merge dev into main" is a release, though the message
-/// names no PR but this one.
+/// names no PR but this one. Nothing comes before it, either: not a yes to
+/// something else, after which the session merges (`more_than_the_merge`).
 pub fn merge_ask(request: &str, message: &str, repo: &str, number: u64, base: &str) -> bool {
-    if !merge_request(request) || !merges_a_pr(request, base) {
+    if !merge_request(request) || !merges_a_pr(request, base) || more_than_the_merge(request) {
         return false;
     }
     let names = |t: &str| crate::daemon::asks::names_pr(t, repo, number);
@@ -1480,6 +1489,94 @@ pub fn merge_ask(request: &str, message: &str, repo: &str, number: u64, base: &s
         return names(request);
     }
     merge_target(message) == Some(number) && names(message) && !branch_into_branch(message)
+}
+
+/// `request` without the look at the PR that it asks beside the merge
+/// ("Please review and merge #12", "review #12 and merge it"); None when it
+/// asks none. Where the PR has its merge card, the user looks at it there.
+pub fn review_and_merge(request: &str) -> Option<String> {
+    let words: Vec<&str> = request.split_whitespace().collect();
+    let bare = |i: usize| words.get(i).map_or(String::new(), |w| w.to_lowercase().trim_matches(|c: char| !c.is_alphanumeric() && c != '#' && c != '&').to_string());
+    let look = (0..words.len()).find(|i| ["review", "check", "reviewe", "prüfe"].contains(&bare(*i).as_str()))?;
+    let what = look + 1..(look + 1..words.len()).find(|i| !["it", "them", "this", "the", "pr", "den"].contains(&bare(*i).as_str()) && !is_pr_word(&bare(*i)))?;
+    let and = what.end;
+    let merge = and + 1 + usize::from(bare(and + 1) == "then");
+    if !["and", "&", "und"].contains(&bare(and).as_str()) || bare(merge) != "merge" {
+        return None;
+    }
+    // ("Review #12 and merge it": the PR is said at the look.)
+    let named = what.clone().any(|i| is_pr_word(&bare(i)));
+    let rest = merge + 1 + usize::from(named && ["it", "them"].contains(&bare(merge + 1).as_str()));
+    let said = if named { &words[what] } else { &[] };
+    // (What ends the sentence after "it" ends it after the PR.)
+    let end = if rest > merge + 1 { words[merge + 1].trim_start_matches(char::is_alphanumeric) } else { "" };
+    let mut out = [&words[..look], &words[merge..=merge], said].concat().join(" ");
+    out.push_str(end);
+    words[rest..].iter().for_each(|w| out.extend([" ", w]));
+    Some(out)
+}
+
+/// `request`, a merge ask by its words, has something else come first: the
+/// session merges the PR itself then ("Waiting for your OK on the new prices,
+/// then I merge #12"), or the user's part is said and is no merge ("#12 can
+/// merge once you've seen the prices"). The merge card asks the merge alone.
+fn more_than_the_merge(request: &str) -> bool {
+    merges_itself(request) || their_part(request)
+}
+
+/// The session merges once the user did or said something ("Wenn die Preise
+/// für dich passen, werde ich #12 mergen"): it waits for that.
+pub fn merges_after_them(sentence: &str) -> bool {
+    merges_itself(sentence) && their_part(sentence)
+}
+
+const USER: &[&str] = &["you", "you'll", "you've", "you're", "you'd", "your", "yours", "du", "dir", "dich", "dein", "deine", "deinem", "deinen", "deiner"];
+
+/// `sentence` says that the session merges: "I" or "we" stands before the
+/// "merge" and nobody else between them, or right after it ("dann merge ich").
+fn merges_itself(sentence: &str) -> bool {
+    const ITSELF: &[&str] = &["i", "i'll", "i'd", "i'm", "we", "we'll", "we'd", "we're", "ich", "wir"];
+    // ("I'm done and #12 is ready to merge.")
+    const OTHERS: &[&str] = &[
+        "for", "after", "before", "until", "once", "when", "if", "ready", "please", "is", "are", "bitte", "nach", "bis", "wenn", "sobald", "ist", "sind", "bereit",
+    ];
+    // Before "merge", it is a thing ("I deploy it after the merge").
+    const A_MERGE: &[&str] = &["the", "this", "that", "a", "its", "each", "every", "der", "dem", "den", "zum", "beim", "im"];
+    // After it, it is no PR's merge ("I fixed merge conflicts").
+    const NO_MERGE: &[&str] = &["conflict", "conflicts", "commit", "commits", "queue", "card", "cards"];
+    let words = merge_words(sentence);
+    words.split_inclusive(|(_, ends)| *ends).any(|clause| {
+        let w: Vec<&str> = clause.iter().map(|(w, _)| w.as_str()).collect();
+        (0..w.len()).filter(|i| ["merge", "merging", "mergen"].contains(&w[*i]) && !w.get(i + 1).is_some_and(|n| NO_MERGE.contains(n))).any(|i| {
+            let who = w[..i].iter().rev().find(|w| ITSELF.contains(w) || USER.contains(w) || OTHERS.contains(w));
+            w.get(i + 1).is_some_and(|n| ["ich", "wir"].contains(n)) || (who.is_some_and(|w| ITSELF.contains(w)) && !A_MERGE.contains(&w[i - 1]))
+        })
+    })
+}
+
+/// `sentence` waits for something of the user's that is no merge: "once
+/// you've seen the prices", "if that is fine with you", "your OK on them".
+fn their_part(sentence: &str) -> bool {
+    const ONCE: &[&str] = &[
+        "once", "when", "whenever", "after", "if", "until", "till", "before", "unless", "soon", "sobald", "wenn", "falls", "nachdem", "nach", "bis", "bevor",
+    ];
+    const WAITS: &[&str] = &["with", "wait", "waits", "waiting", "need", "needs", "mit", "warte", "wartet", "brauche", "braucht"];
+    // Only the time they take ("when you're back, please merge #12").
+    const TIME: &[&str] = &[
+        "back", "ready", "free", "there", "here", "have", "get", "find", "a", "as", "minute", "moment", "time", "the", "chance", "can", "again", "today", "tomorrow",
+    ];
+    let words = merge_words(sentence);
+    words.split_inclusive(|(_, ends)| *ends).any(|clause| {
+        let w: Vec<&str> = clause.iter().map(|(w, _)| w.as_str()).collect();
+        let after = |from: usize, list: &[&str]| w[from..].iter().position(|w| list.contains(w)).map(|i| from + i + 1);
+        let more = |part: &[&str]| {
+            let merge = part.iter().any(|w| ["merge", "merges", "merged", "merging", "mergen", "mergst", "gemergt"].contains(w));
+            !merge && !part.iter().all(|w| TIME.contains(w) || USER.contains(w))
+        };
+        after(0, ONCE).is_some_and(|k| after(k, USER).is_some() && more(&w[k..]))
+            // ("It waits for you: please merge #12" says no more.)
+            || after(0, WAITS).and_then(|k| after(k, USER)).is_some_and(|k| more(&w[k..]))
+    })
 }
 
 /// Branches that others are merged into, by the names they usually have.
@@ -3574,6 +3671,65 @@ pub fn takers<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A merge ask is the user's merge and nothing before it: not one the
+    /// session does itself once the user said yes to something else.
+    #[test]
+    fn a_merge_that_waits_for_a_yes_to_something_else_is_no_merge_ask() {
+        let ask = |request: &str| merge_ask(request, request, "acme/shop", 12, "dev");
+        let wrong = |all: &[&str], is: bool| all.iter().filter(|r| ask(r) != is).map(|r| r.to_string()).collect::<Vec<_>>();
+        let asks = [
+            "I'm done, and #12 is ready for you to merge.",
+            "I deploy it after your merge of #12.",
+            "#12 waits for you: please merge it.",
+            "I fixed merge conflicts, #12 needs your merge.",
+            "I'm done so please merge #12.",
+            "Once you merge #12, I check the merge.",
+            "When you're back, please merge #12.",
+        ];
+        let more = [
+            "Waiting for your OK on the new prices, then I merge #12.",
+            "I merge #12 once you say the prices are right.",
+            "Once you've checked the prices, I merge #12.",
+            "I merge #12 once the prices are confirmed.",
+            "We'll merge #12 after the bakery's yes.",
+            "Once the prices are fine with you, I merge #12.",
+            "#12 can merge once you've seen the new prices.",
+            "#12 waits for your OK on the new prices, then it can merge.",
+            "Merge #12 erst nach deinem OK zu den Preisen.",
+            "Ich merge #12, sobald du zustimmst.",
+            "Please check the prices and merge #12.",
+            "Please review and merge #12.",
+        ];
+        assert_eq!((wrong(&asks, true), wrong(&more, false)), (vec![], vec![]));
+        // The look beside the merge, left out.
+        for (request, merge) in [
+            ("Please review and merge #12.", Some("Please merge #12.")),
+            ("Please review PR #12 and merge it, then I print.", Some("Please merge PR #12, then I print.")),
+            ("Please check it and then merge it.", Some("Please merge it.")),
+            ("Bitte prüfe und merge #12.", Some("Bitte merge #12.")),
+            ("Please check the prices and merge #12.", None),
+            ("Please review #12 and the prices and merge it.", None),
+            ("Please merge #12.", None),
+        ] {
+            assert_eq!(review_and_merge(request).as_deref(), merge, "{request}");
+        }
+        // Heard as a wait for the user, in both languages.
+        for sentence in [
+            "If the prices are fine with you, I merge #12.",
+            "Wenn die Preise für dich passen, werde ich #12 mergen.",
+            "Passen die Preise, dann merge ich #12, sobald du es sagst.",
+        ] {
+            assert!(merges_after_them(sentence), "{sentence}");
+        }
+        for sentence in [
+            "Once you've merged #12, I merge main into the next branch.",
+            "Once CI is green, I merge #12.",
+            "After your yes to the prices, the merge is next.",
+        ] {
+            assert!(!merges_after_them(sentence), "{sentence}");
+        }
+    }
 
     /// GitHub Actions for eyzhub stopped starting jobs (failed payments, a
     /// spending limit): three spaces raised it in their own words, and it was

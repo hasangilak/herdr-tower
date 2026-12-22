@@ -40,6 +40,7 @@ mod deploys;
 mod describe;
 mod disk;
 mod dispatch;
+mod failed;
 mod failover;
 mod gist;
 mod goals;
@@ -74,14 +75,17 @@ mod pressed;
 mod prs;
 mod prscore;
 mod questions;
+mod reading;
 mod reviews;
 mod running;
 mod screenshots;
+mod search;
 mod selftest;
 mod setups;
 mod shell;
 mod space_drafts;
 mod spaces;
+mod spend;
 mod split;
 mod stakes;
 mod standing;
@@ -253,11 +257,12 @@ enum Cmd {
     /// A Claude account at its usage limit, and the work moved off it: each session or tower that hits
     /// its account's limit is resumed on the next account with usage (the default first), in its own
     /// terminal, with its conversation and what it was doing. No action: what is out, what moved, what
-    /// waits. `move <session> [--to <account>]`: move one now. `clear`: forget what is out and what waits.
+    /// waits. `move <session> [--to <account>]`: move one now. `clear [<account>]`: the user says that
+    /// account has usage again before its reset (they used a limit reset), or every one: what waits goes on.
     Failover {
         /// status, move or clear.
         action: Option<String>,
-        /// The session to move (its address or name).
+        /// The session to move (its address or name); with `clear`, the account.
         target: Option<String>,
         /// Where to move it (else the next account with usage).
         #[arg(long)]
@@ -526,9 +531,11 @@ enum Cmd {
         json: bool,
     },
     /// About your PR the tower follows: `tower pr cant-fix <pr> "<why>"` when you were asked to
-    /// resolve its conflicts with its base (or bring it up to date) and can't. It then goes to
-    /// the user, with your words. `tower pr resolve <pr>` (the user's "Resolve conflicts"): its
-    /// session is asked to merge the latest base in, resolve, re-run its checks and push.
+    /// resolve its conflicts with its base (or bring it up to date), or to repair its failed
+    /// checks, and can't. It then goes to the user, with your words. `tower pr resolve <pr>`
+    /// (the user's "Resolve conflicts" or "Have it repaired"): its session is asked to merge the
+    /// latest base in, resolve, re-run its checks and push; without conflicts, to repair the
+    /// checks that really ran and failed.
     /// `tower pr track <pr> [--session <address>] [--space <space>]`: a PR the tower didn't see
     /// opened (opened through GitHub's API or a web page) becomes that session's (yours when
     /// none is given), in its space: its chip, its review, its release line, and once reviewed
@@ -1445,7 +1452,7 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Start { account, name, cwd, on, space, new_space, no_watch, agenda, title, plan_id, plan_stage, no_track, no_worktree, no_act, force, needs_mcp, model, effort, task } => {
             // A model or effort that is none: refused before a space or a worktree is made for it.
             let runs = config::RunsOn::of(config::session_model(), model.as_deref(), effort.as_deref())?;
-            // Before a space or a worktree is made for it. (On another machine: not this disk's.)
+            // Before a space or a worktree is made for it. (On another machine: not this disk's, nor these accounts'.)
             if on.is_none() {
                 disk::hold_start(force)?;
             }
@@ -1607,7 +1614,7 @@ fn run(cli: Cli) -> Result<()> {
             {
                 bail!("--decision is auto or escalate");
             }
-            let r = protocol::send(&Request::Recommend { id: id.clone(), recs, decision, reason, none, risk, risk_why, confidence, confidence_why, asks })?;
+            let r = protocol::send(&Request::Recommend { id: id.clone(), recs, decision, reason, none, risk, risk_why, confidence, confidence_why, asks, from: peers::caller() })?;
             if !r.ok {
                 bail!("{}", r.error.unwrap_or_default());
             }
@@ -1615,6 +1622,7 @@ fn run(cli: Cli) -> Result<()> {
             match (none, v["decision"].as_str()) {
                 (true, _) => println!("{id}: closed, it asks nothing."),
                 (_, Some("auto")) => println!("{id}: answering it for the user ({}; {}).", v["reason"].as_str().unwrap_or(""), v["scores"]["line"].as_str().unwrap_or("")),
+                (_, None) => println!("{id}: no card. Claude Code takes this prompt back by itself when nobody answers it; it becomes the user's only if it still stands there after that. Don't raise it."),
                 (_, d) => println!("{id}: for the user to decide ({}; {}).", if d.is_some() { v["reason"].as_str().unwrap_or("") } else { "" }, v["scores"]["line"].as_str().unwrap_or("")),
             }
             Ok(())
@@ -1981,15 +1989,15 @@ fn pr_cmd(action: &str, pr: &str, why: &str) -> Result<()> {
         println!(
             "{}: {}",
             v["pr"]["key"].as_str().unwrap_or(pr),
-            v["line"].as_str().unwrap_or(if v["asked"] == true { "its session was asked to resolve it" } else { "being resolved already" })
+            v["line"].as_str().unwrap_or(if v["asked"] == true { "its session was asked to fix it" } else { "being fixed already" })
         );
         return Ok(());
     }
     if action != "cant-fix" {
-        bail!("tower pr cant-fix <pr> \"<why you can't resolve its conflicts>\", tower pr resolve <pr>, or tower pr track <pr> --session <address>");
+        bail!("tower pr cant-fix <pr> \"<why you can't resolve its conflicts or repair its checks>\", tower pr resolve <pr>, or tower pr track <pr> --session <address>");
     }
     if why.trim().is_empty() {
-        bail!("say why: tower pr cant-fix {pr} \"<why you can't resolve its conflicts>\"");
+        bail!("say why: tower pr cant-fix {pr} \"<why you can't resolve its conflicts or repair its checks>\"");
     }
     let r = protocol::send(&Request::CantFix { pr: pr.trim().to_string(), why: why.trim().to_string(), from: peers::caller() })?;
     if !r.ok {
@@ -3549,6 +3557,10 @@ fn failover_cmd(action: &str, target: &str, to: &str, json_out: bool) -> Result<
     let s = |v: &Value, k: &str| v[k].as_str().unwrap_or("").to_string();
     match action {
         "move" => println!("Moving {} from the {} account to {}: its conversation resumes in its own terminal.", s(&v, "moving"), s(&v, "from"), s(&v, "to")),
+        "clear" if v["account"].is_string() => match v["forgot_out"].as_u64() {
+            Some(0) => println!("The {} account wasn't out of usage.", s(&v, "account")),
+            _ => println!("The {} account has usage again; {} session(s) waiting for one go on.", s(&v, "account"), v["going_on"]),
+        },
         "clear" => println!("Every account has usage again: forgot {} found out of usage; {} session(s) waiting for one go on.", v["forgot_out"], v["going_on"]),
         _ => {
             for a in v["accounts"].as_array().into_iter().flatten() {
@@ -3761,7 +3773,7 @@ fn agenda_cmd(action: &str, args: &[String], all: bool, force: bool, title: Opti
                 let t: agenda::Task = serde_json::from_value(r["task"].clone()).unwrap_or_default();
                 let why = match t.state {
                     agenda::TaskState::Blocked => t.question.clone(),
-                    agenda::TaskState::DoneClaimed => format!("said: {}", t.said),
+                    agenda::TaskState::DoneClaimed => t.claim_line(),
                     _ => t.why.clone(),
                 };
                 println!(

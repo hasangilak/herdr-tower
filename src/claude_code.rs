@@ -363,6 +363,15 @@ pub const TOUCH: &[Touch] = &[
         binary: true,
         weight: 4,
     },
+    Touch {
+        surface: "the plan's usage kept in .claude.json",
+        file: "src/failover.rs",
+        patterns: &["cachedUsageUtilization", "fetchedAtMs"],
+        words: &["usage credits", "limit reset", "/limit-reset"],
+        reads: true,
+        binary: true,
+        weight: 3,
+    },
 ];
 
 /// Changelog lines about another surface than the Mac's terminal, where

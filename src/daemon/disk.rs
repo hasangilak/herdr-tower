@@ -16,6 +16,8 @@ trait World {
     fn measured(&self) -> Vec<Place>;
     /// The space whose own tower takes what is about `space` (None: the main one).
     fn tower(&self, space: &str) -> Option<String>;
+    /// The PRs that wait for their reviewer because of the disk, once one has waited `crate::disk::LATE_MS` (else 0).
+    fn late_reviews(&self) -> usize;
     /// Whether a tower took it.
     fn tell(&self, space: Option<&str>, text: &str) -> bool;
 }
@@ -53,6 +55,10 @@ impl World for Real {
 
     fn tower(&self, space: &str) -> Option<String> {
         super::brains::target(Some(space)).space
+    }
+
+    fn late_reviews(&self) -> usize {
+        super::reviews::running().map_or(0, |r| r.late_for_the_disk(crate::history::now_ms()))
     }
 
     fn tell(&self, space: Option<&str>, text: &str) -> bool {
@@ -93,7 +99,7 @@ impl Watch {
             let now = crate::history::now_ms();
             crate::failover::when(now, now)
         };
-        let due = self.now.step(free, l, decisions.disk_card_open(), at);
+        let due = self.now.step(free, l, decisions.disk_card_open(), w.late_reviews(), at);
         let left = free.unwrap_or_default();
         if due.over {
             eprintln!("[disk] {left:.1} GB left: the card stops");
@@ -101,7 +107,10 @@ impl Watch {
         }
         // The card first, as it is; the folders come into it once they are measured.
         if due.card && let Some(said) = &self.now.card {
-            eprintln!("[disk] {left:.1} GB left, under {}: the user is told", l.card);
+            eprintln!("[disk] {left:.1} GB left, under {}: the user is told ({} PRs wait for their review)", said.under, said.reviews);
+            decisions.offer_disk(Some(card(said)));
+        }
+        if due.words && let Some(said) = &self.now.card {
             decisions.offer_disk(Some(card(said)));
         }
         // Kept before the walk: a daemon that ends in it tells nobody twice.
@@ -155,6 +164,7 @@ mod tests {
         walks: RefCell<usize>,
         /// No tower can take a note now.
         blocked: RefCell<bool>,
+        late: RefCell<usize>,
         told: RefCell<Vec<(Option<String>, String)>>,
     }
 
@@ -166,6 +176,9 @@ mod tests {
         }
         fn tower(&self, space: &str) -> Option<String> {
             (space == "Shop").then(|| space.to_string())
+        }
+        fn late_reviews(&self) -> usize {
+            *self.late.borrow()
         }
         fn tell(&self, space: Option<&str>, text: &str) -> bool {
             if *self.blocked.borrow() {
@@ -252,6 +265,24 @@ mod tests {
             next.look(Some(15.0), &l, &decisions, &w);
         }
         assert_eq!((w.told.borrow().len(), next.now.unsent.len(), *w.walks.borrow()), (8, 0, walks + 1));
+        // PRs wait long for their reviewer: the card comes at 8 GB, and stays one card as that changes.
+        *w.late.borrow_mut() = 2;
+        for free in [8.0, 7.9] {
+            next.look(Some(free), &l, &decisions, &w);
+        }
+        let id = decisions.list(None, false)["decisions"][0]["id"].as_str().unwrap().to_string();
+        assert_eq!((count(), decisions.get(&id).unwrap().title.as_str()), (1.into(), "2 PRs wait for their review: the Mac's disk has under 10 GB left"));
+        let d = decisions.get(&id).unwrap();
+        assert!(d.detail.contains("31.0 GB in /w/shop/target (build): t5 checkout"));
+        assert_eq!(crate::decisions::rule_for(d.kind, &d.why, &d.title, None, "Noted"), None, "never made a rule");
+        *w.late.borrow_mut() = 3;
+        next.look(Some(7.8), &l, &decisions, &w);
+        assert_eq!((count(), decisions.get(&id).unwrap().title.as_str()), (1.into(), "3 PRs wait for their review: the Mac's disk has under 10 GB left"));
+        next.look(Some(4.0), &l, &decisions, &w);
+        assert_eq!((count(), decisions.get(&id).unwrap().title.as_str()), (1.into(), "The Mac's disk is almost full: under 5 GB left"));
+        *w.late.borrow_mut() = 0;
+        next.look(Some(9.0), &l, &decisions, &w);
+        assert_eq!(count(), 0);
         // Room again before a tower could take it: it is dropped.
         *w.blocked.borrow_mut() = true;
         next.look(Some(40.0), &l, &decisions, &w);

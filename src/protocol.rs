@@ -385,6 +385,9 @@ pub enum Request {
         /// What the question asks, in a few general words (`crate::standing`).
         #[serde(default)]
         asks: String,
+        /// The terminal it ran in (`HC_TERMINAL_ID`): which tower says it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
     },
     /// The behaviors changed (`change`: `behaviors::Change::view`; `by`:
     /// user or brain; `from`: the terminal the command ran in, so the
