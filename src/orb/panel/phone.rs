@@ -33,6 +33,7 @@ use gpui_kit::component::input::{InputEvent, RopeExt as _, TextareaState};
 use gpui_kit::component::{Icon, IconName, Sizable as _, h_flex, v_flex};
 use serde_json::Value;
 
+use super::home::Once as _;
 use super::home::{CARD, LINE, SOFT, acts_row, bay_label, mbtn, tg};
 use super::launch::field;
 use super::{AMBER, CYAN, DONE, NAVY, PALE, Panel, ROSE, glass};
@@ -773,6 +774,7 @@ impl Panel {
         };
         let remove = div()
             .id(SharedString::from(format!("revoke-{}", d.id)))
+            .debug_selector(|| format!("revoke-{}", d.id))
             .flex_none()
             .px(px(10.0))
             .py(px(3.0))
@@ -782,7 +784,7 @@ impl Panel {
             .when(asking, |el| el.bg(fill(ROSE)).text_color(rgb(NAVY)).font_weight(FontWeight::SEMIBOLD))
             .when(!asking, |el| el.text_color(g.faint).hover(|s| s.bg(rgba(SOFT)).text_color(g.text)))
             .child(if asking { "Remove it?" } else { "Remove" })
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_press(cx.listener(move |this, _, _, cx| {
                 if this.phone.revoking.as_deref() == Some(id.as_str()) {
                     this.phone_revoke(id.clone(), cx);
                 } else {
@@ -998,6 +1000,7 @@ mod tests {
             last_seen_ms: 0,
             audio_route: "phone".into(),
             install_id: None,
+            tells: false,
             networks: vec![],
         }
     }

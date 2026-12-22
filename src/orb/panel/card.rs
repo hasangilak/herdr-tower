@@ -22,9 +22,11 @@ use gpui_kit::component::input::Textarea;
 use gpui_kit::component::{Icon, IconName, Sizable as _, h_flex, v_flex};
 use serde_json::json;
 
+use super::home::Once as _;
 use super::home::{CARD, LINE, SOFT, cstat, cstat_busy, dismiss_mark, kbd, markdown, mbtn, verbatim};
 use super::prchip::{Line, MergeAct, Step};
 use super::questions::{Choice, Key, answered_there_line, sentence, there, unread};
+use super::still::{No, Takes};
 use super::{AMBER, DONE, NAVY, PALE, Panel, ROSE, glass};
 use crate::history;
 use crate::orb::look::{self, fill, rgb, rgba};
@@ -152,7 +154,8 @@ fn migrates(command: &str) -> bool {
 pub(super) fn offer_face(d: &Decision, step: usize, lines: &[Line], answers: &[Answer]) -> String {
     let heads: Vec<&str> = lines.iter().map(|l| l.pr.head_sha.as_str()).collect();
     let offers: Vec<String> = answers.iter().map(|a| format!("{}\u{1e}{:?}", a.label, a.press)).collect();
-    format!("{}|{step}|{}|{}", super::home::face(d), heads.join("\u{1f}"), offers.join("\u{1f}"))
+    // And what it asks: the same "Yes" under another question is another answer.
+    format!("{}|{step}|{}|{}|{}|{}", super::home::face(d), heads.join("\u{1f}"), offers.join("\u{1f}"), d.headline(), d.summary)
 }
 
 /// The open card's answers that are in view, by their place (`marks_view`).
@@ -593,7 +596,7 @@ impl Panel {
             .children(stake_word(d).map(|w| div().flex_none().font_weight(FontWeight::SEMIBOLD).text_color(rgb(ROSE)).child(w)))
             .child(div().flex_1())
             .child(self.hold_mark(d, cx))
-            .when(d.kind != Kind::Merge, |el| el.child(dismiss_mark(format!("dismiss-{}", d.id)).on_click(cx.listener(move |this, _, _, cx| this.dismiss_card(&d2, cx)))))
+            .when(d.kind != Kind::Merge, |el| el.child(self.stands(dismiss_mark(format!("dismiss-{}", d.id)), format!("dismiss-{}", d.id), None, "Dismiss", cx, move |this, cx| this.dismiss_card(&d2, cx))))
             .into_any_element()
     }
 
@@ -826,12 +829,10 @@ impl Panel {
                     el.child(div().text_size(px(12.5)).line_height(px(17.0)).when(!a.pick || ticked, |el| el.text_color(g.muted)).map(look::lines(2)).child(a.why.clone()))
                         .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(why.clone()).build(window, cx))
                 })
-                .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _, cx| {
-                    // Never the second click of a double one, however late it is handled (macOS counts them by when they were made); ticks take each.
-                    if ev.click_count() < 2 || ticks {
-                        this.press_answer(&d2, press.clone(), cx)
-                    }
-                }));
+                ;
+            // Never the second click of a double one, however late it is handled (macOS counts them by when they were made); ticks take each.
+            let what = format!("{}\u{1e}{:?}", a.label, a.press);
+            let el = self.stands_for(if ticks { Takes::Each } else { Takes::Once }, el, format!("answer-{}-{i}", d.id), (i < 9).then_some(i), what, cx, move |this, cx| this.press_answer(&d2, i, press.clone(), cx));
             if row {
                 col = col.child(el.w_full());
             } else {
@@ -842,21 +843,14 @@ impl Panel {
         col.when(shorts > 0, |c| c.child(short)).into_any_element()
     }
 
-    /// A click on an answer.
-    fn press_answer(&mut self, d: &Decision, press: Press, cx: &mut Context<Self>) {
-        if self.takes_click(d, cx) {
+    /// Answer `i` of `d` was pressed, and the press counts (`still`): it is
+    /// done, unless the card isn't what is drawn any more.
+    pub(super) fn press_answer(&mut self, d: &Decision, i: usize, press: Press, cx: &mut Context<Self>) {
+        if self.as_drawn(&d.id, cx) {
             self.do_press(d, press, cx);
+        } else {
+            self.not_sent(&format!("answer-{}-{i}", d.id).into(), No::Changed, cx);
         }
-    }
-
-    /// Whether a click on `d`'s card is meant for what it shows. In its first
-    /// half second a card takes none, however it came: in another's place,
-    /// picked from the rest, back by Undo, or gone on to its next question or
-    /// its merge's last step. The second click of a double one was meant for
-    /// what stood there before.
-    fn takes_click(&mut self, d: &Decision, cx: &mut Context<Self>) -> bool {
-        let fresh = self.shown_face.as_ref().is_some_and(|(_, since)| !super::home::settled(since.elapsed().as_millis() as u64));
-        !fresh && self.as_drawn(&d.id, cx)
     }
 
     /// The open card `id` still offers what was drawn of it.
@@ -866,13 +860,23 @@ impl Panel {
         self.shown_face.as_ref().is_some_and(|(drawn, _)| *drawn == now)
     }
 
+    /// The open card as it is drawn.
+    #[cfg(test)]
+    pub(super) fn drawn_card(&mut self, cx: &mut Context<Self>) -> Option<Decision> {
+        let id = self.shown_open.clone()?;
+        self.decisions(cx).into_iter().find(|d| d.id == id)
+    }
+
     /// `offer_face` of `d` as it is now.
-    fn offer_of(&mut self, d: &Decision, cx: &mut Context<Self>) -> String {
+    pub(super) fn offer_of(&mut self, d: &Decision, cx: &mut Context<Self>) -> String {
         let set = if d.kind == Kind::Merge { None } else { self.set_of(d, cx) };
-        let step = set.map_or(0, |s| self.step_of(&s));
+        let (step, asks) = set.map_or((0, String::new()), |s| {
+            let step = self.step_of(&s);
+            (step, s.tabs.get(step).map(|t| t.question.clone()).unwrap_or_default())
+        });
         let lines = if d.kind == Kind::Merge { self.card_lines(d, cx) } else { vec![] };
         let answers = self.card_answers(d, cx);
-        offer_face(d, step, &lines, &answers)
+        format!("{}|{asks}", offer_face(d, step, &lines, &answers))
     }
 
     /// What an answer does, by its button or its number key.
@@ -990,11 +994,11 @@ impl Panel {
                             .w_full()
                             .gap(px(6.0))
                             .items_center()
-                            .child(mbtn(format!("send-{id}"), if merge { "Ask for it" } else { "Send" }, false, None).on_click(cx.listener(move |this, _, _, cx| match &s2 {
-                                _ if !this.takes_click(&d2, cx) => {}
+                            .child(self.sends_words(mbtn(format!("send-{id}"), if merge { "Ask for it" } else { "Send" }, false, None), format!("send-{id}"), cx, move |this, cx| match &s2 {
+                                _ if !this.as_drawn(&d2.id, cx) => this.not_sent(&format!("send-{}", d2.id).into(), No::Changed, cx),
                                 Some((set, t)) => this.commit(set, *t, cx),
                                 None => this.answer_words(&d2.id, cx),
-                            })))
+                            }))
                             .child(mbtn(format!("words-cancel-{id}"), "Cancel", false, None).on_click(cx.listener(move |this, _, _, cx| this.close_pr_words(&id2, cx))))
                             .child(div().flex_1())
                             .child(more),
@@ -1011,15 +1015,16 @@ impl Panel {
         }
         if let Some((s, t)) = set.filter(|(s, t)| s.tabs.len() > 1 && *t < s.tabs.len() && there(s, *t)) {
             let s = s.clone();
-            row = row.child(mbtn(format!("next-{id}"), "Next", false, None).on_click(cx.listener(move |this, _, _, cx| this.commit(&s, t, cx))));
+            row = row.child(self.stands(mbtn(format!("next-{id}"), "Next", false, None), format!("next-{id}"), None, "Next", cx, move |this, cx| this.commit(&s, t, cx)));
         }
         // Ticks go together, once there are some.
         if let Some((s, t)) = set.filter(|_| answers.iter().any(|a| a.tick == Some(true))) {
             let (n, last) = (answers.iter().filter(|a| a.tick == Some(true)).count(), t + 1 >= s.tabs.len());
             let (s, d2) = (s.clone(), d.clone());
-            out.push(
-                div()
+            let what = format!("{} {n} ticked", if last { "Send" } else { "Next, with" });
+            let el = div()
                     .id(SharedString::from(format!("ticks-{id}")))
+                    .debug_selector(|| format!("ticks-{id}"))
                     .w_full()
                     .h(px(38.0))
                     .flex()
@@ -1032,13 +1037,16 @@ impl Panel {
                     .cursor_pointer()
                     .text_size(px(14.0))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(format!("{} {n} ticked", if last { "Send" } else { "Next, with" }))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.takes_click(&d2, cx) {
-                            this.commit(&s, t, cx);
-                        }
-                    }))
-                    .into_any_element(),
+                    .child(what);
+            out.push(
+                self.stands(el, format!("ticks-{id}"), None, if last { "Send" } else { "Next" }, cx, move |this, cx| {
+                    if this.as_drawn(&d2.id, cx) {
+                        this.commit(&s, t, cx);
+                    } else {
+                        this.not_sent(&format!("ticks-{}", d2.id).into(), No::Changed, cx);
+                    }
+                })
+                .into_any_element(),
             );
         }
         if words {
@@ -1316,7 +1324,8 @@ impl Panel {
         self.tick_receipts(cx);
         let small = |id: String, text: &'static str| {
             div()
-                .id(SharedString::from(id))
+                .id(SharedString::from(id.clone()))
+                .debug_selector(|| id.clone())
                 .flex_none()
                 .px(px(9.0))
                 .rounded_full()
@@ -1338,11 +1347,11 @@ impl Panel {
                 .line_height(px(20.0))
                 .child(div().flex_none().font_weight(FontWeight::BOLD).text_color(rgb(DONE)).child("✓"))
                 .child(div().flex_1().min_w_0().truncate().text_color(g.text).child(l.said.clone()))
-                .when(l.open(now), |el| el.child(small(format!("take-back-{id}"), "Undo").on_click(cx.listener(move |this, _, _, cx| this.undo_answer(&id, cx)))))
+                .when(l.open(now), |el| el.child(small(format!("take-back-{id}"), "Undo").on_press(cx.listener(move |this, _, _, cx| this.undo_answer(&id, cx)))))
                 .children(l.rule.clone().map(|offer| {
                     small(format!("rule-{id2}"), "Always")
                         .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Make this answer a rule: the tower gives it by itself from now on").build(window, cx))
-                        .on_click(cx.listener(move |this, _, _, cx| this.make_rule(&id2, offer.clone(), cx)))
+                        .on_press(cx.listener(move |this, _, _, cx| this.make_rule(&id2, offer.clone(), cx)))
                 }))
                 .into_any_element(),
         )

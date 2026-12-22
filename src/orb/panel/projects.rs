@@ -20,6 +20,7 @@ use crate::orb::look::rgba;
 use gpui_kit::component::input::{InputEvent, TextareaState};
 use gpui_kit::component::{h_flex, v_flex};
 
+use super::home::Once as _;
 use super::home::{LINE, SOFT, acts_row, bay_label, empty_box, mbtn, tg};
 use super::launch::{Setup, field, repo_name};
 use super::window::whead;
@@ -262,7 +263,7 @@ impl Panel {
                     .when(first, |el| el.child(pill("used by default".into())))
                     .child(div().flex_1())
                     .child(tg(SharedString::from(format!("project-edit-{i}")), "Edit", false).on_click(cx.listener(move |this, _, window, cx| this.project_form(Some(edit.clone()), window, cx))))
-                    .child(tg(SharedString::from(format!("project-remove-{i}")), "Remove", false).on_click(cx.listener(move |this, _, _, cx| this.project_remove(remove.clone(), cx)))),
+                    .child(tg(SharedString::from(format!("project-remove-{i}")), "Remove", false).on_press(cx.listener(move |this, _, _, cx| this.project_remove(remove.clone(), cx)))),
             )
             .child(div().text_color(if s.about.is_empty() { g.faint } else { g.muted }).child(if s.about.is_empty() { "What it is isn’t said yet.".to_string() } else { s.about.clone() }))
             .child(repos)
@@ -274,7 +275,7 @@ impl Panel {
                         .items_center()
                         .flex_wrap()
                         .child(div().text_color(g.muted).child(format!("Remove {}? New space won’t offer it; its repos stay as they are.", s.name)))
-                        .child(mbtn(SharedString::from(format!("project-remove-yes-{i}")), "Remove", true, None).on_click(cx.listener(move |this, _, _, cx| this.project_remove(name.clone(), cx))))
+                        .child(mbtn(SharedString::from(format!("project-remove-yes-{i}")), "Remove", true, None).on_press(cx.listener(move |this, _, _, cx| this.project_remove(name.clone(), cx))))
                         .child(mbtn(SharedString::from(format!("project-remove-no-{i}")), "Keep", false, None).on_click(cx.listener(|this, _, _, cx| {
                             if let Some(full) = this.full.as_mut() {
                                 full.projects.removing = None;
