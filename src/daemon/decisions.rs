@@ -1516,9 +1516,10 @@ mod tests {
         assert_eq!(got[0].0, "t1qx");
         let (words, rest) = got[0].1.split_once("\n\n").unwrap();
         assert!(words.starts_with("[tower] Before merging PR #987 (o/app, branch ") && words.ends_with(", into dev), the user wants more on it: On #987, also rename the Year filter to Release year."), "{words}");
-        assert!(rest.starts_with("Look first which branch you are on"), "{rest}");
         assert!(
-            rest.ends_with("\n\nThere, make this change on it: commit it and push, so it carries it. Then say in a line or two what you changed. Don't merge it: the user still does, from the merge card."),
+            rest.starts_with(
+                "On the PR's branch, make this change: commit it and push, so it carries it. Then say in a line or two what you changed. Don't merge it: the user still does, from the merge card.\n\nLook first which branch you are on"
+            ),
             "{rest}"
         );
         // The card stays open for the merge, and keeps what went.

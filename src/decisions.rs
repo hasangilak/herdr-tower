@@ -2772,9 +2772,9 @@ pub enum Act {
 pub fn pr_note_text(prs: &[&PrRef], text: &str) -> String {
     let which: Vec<String> = prs.iter().map(|p| format!("#{} ({}, branch {}, into {})", p.number, p.repo, crate::fixes::On::from(*p).branch(), if p.base.is_empty() { "?" } else { &p.base })).collect();
     let on: Vec<crate::fixes::On> = prs.iter().map(|p| (*p).into()).collect();
-    let (prs, them, each, it) = if prs.len() == 1 { ("PR", "it", "it", "it") } else { ("your PRs", "them", "each of them", "each") };
+    let (prs, them, whose, it) = if prs.len() == 1 { ("PR", "it", "the PR's branch", "it") } else { ("your PRs", "them", "each PR's own branch", "each") };
     format!(
-        "[tower] Before merging {prs} {}, the user wants more on {them}: {}\n\n{}\n\nThere, make this change on {each}: commit it and push, so {it} carries it. Then say in a line or two what you changed. Don't merge {them}: the user still does, from the merge card.",
+        "[tower] Before merging {prs} {}, the user wants more on {them}: {}\n\nOn {whose}, make this change: commit it and push, so {it} carries it. Then say in a line or two what you changed. Don't merge {them}: the user still does, from the merge card.\n\n{}",
         which.join(" and "),
         text.trim(),
         crate::fixes::on_its_branch(&on, false),
