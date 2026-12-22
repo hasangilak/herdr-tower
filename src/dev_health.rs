@@ -39,9 +39,8 @@ pub struct Verdict {
     pub url: String,
     /// When it ran: the latest counts at one commit.
     pub at_ms: u64,
-    /// A workflow's run (else its host's word on the commit): the two are
-    /// asked apart, and don't reach back equally far.
-    pub run: bool,
+    /// The workflow it is a run of (its id); 0: its host's word on the commit.
+    pub workflow: u64,
 }
 
 /// What GitHub shows of a dev branch.
@@ -64,9 +63,8 @@ pub struct Failing {
     pub from: Vec<String>,
     /// It passed before: what broke it is one of `from`.
     pub passed: bool,
-    /// It didn't, and others like it did run further back: it is new since
-    /// the first of `from`. Neither: it may have failed for longer than is seen.
-    pub new: bool,
+    /// The workflow it is a run of (`Verdict::workflow`).
+    pub workflow: u64,
 }
 
 /// `gh api graphql` for dev's commits and what its host says of each.
@@ -77,8 +75,6 @@ pub const QUERY: &str = "query($o:String!,$n:String!,$b:String!){repository(owne
 /// named no such branch.
 pub fn read(commits: &Value, runs: &Value, dev: &str) -> Option<Seen> {
     let nodes = commits["data"]["repository"]["ref"]["target"]["history"]["nodes"].as_array().filter(|n| !n.is_empty())?;
-    let s = |v: &Value| v.as_str().unwrap_or("").to_string();
-    let ms = |v: &Value| v.as_str().and_then(crate::releases::ms_of_iso).unwrap_or(0);
     let mut seen = Seen::default();
     let mut next = Some(s(&nodes[0]["oid"]));
     while let Some(c) = next.filter(|c| !c.is_empty() && !seen.commits.contains(c)).and_then(|c| nodes.iter().find(|n| n["oid"] == c.as_str())) {
@@ -91,10 +87,10 @@ pub fn read(commits: &Value, runs: &Value, dev: &str) -> Option<Seen> {
                     Some("FAILURE" | "ERROR") => false,
                     _ => continue,
                 };
-                Verdict { check: s(&x["context"]), sha: sha.clone(), ok, url: s(&x["targetUrl"]), at_ms: ms(&x["createdAt"]), run: false }
+                Verdict { check: s(&x["context"]), sha: sha.clone(), ok, url: s(&x["targetUrl"]), at_ms: ms(&x["createdAt"]), workflow: 0 }
             } else if x["checkSuite"]["workflowRun"].is_null() {
                 let Some(ok) = verdict(s(&x["status"]).as_str(), s(&x["conclusion"]).as_str()) else { continue };
-                Verdict { check: s(&x["name"]), sha: sha.clone(), ok, url: s(&x["detailsUrl"]), at_ms: ms(&x["completedAt"]), run: false }
+                Verdict { check: s(&x["name"]), sha: sha.clone(), ok, url: s(&x["detailsUrl"]), at_ms: ms(&x["completedAt"]), workflow: 0 }
             } else {
                 continue;
             };
@@ -103,17 +99,16 @@ pub fn read(commits: &Value, runs: &Value, dev: &str) -> Option<Seen> {
         next = Some(s(&c["parents"]["nodes"][0]["oid"]));
         seen.commits.push(sha);
     }
-    for r in runs["workflow_runs"].as_array().into_iter().flatten().filter(|r| r["head_branch"] == dev) {
-        let (name, path) = (s(&r["name"]), s(&r["path"]));
-        if !devs_own(r["event"].as_str().unwrap_or(""), &name, &path) {
-            continue;
-        }
-        if let Some(ok) = verdict(s(&r["status"]).as_str(), s(&r["conclusion"]).as_str()) {
-            seen.verdicts.push(Verdict { check: name, sha: s(&r["head_sha"]), ok, url: s(&r["html_url"]), at_ms: ms(&r["updated_at"]), run: true });
-        }
-    }
-    seen.verdicts.retain(|v| !v.check.is_empty() && !v.sha.is_empty());
+    seen.add_runs(runs, dev);
     Some(seen)
+}
+
+fn s(v: &Value) -> String {
+    v.as_str().unwrap_or("").to_string()
+}
+
+fn ms(v: &Value) -> u64 {
+    v.as_str().and_then(crate::releases::ms_of_iso).unwrap_or(0)
 }
 
 /// Whether a run on dev says how dev stands, by what started it: not a PR
@@ -144,6 +139,20 @@ fn verdict(status: &str, conclusion: &str) -> Option<bool> {
 }
 
 impl Seen {
+    /// More runs of workflows on `dev`, as GitHub lists them.
+    pub fn add_runs(&mut self, runs: &Value, dev: &str) {
+        for r in runs["workflow_runs"].as_array().into_iter().flatten().filter(|r| r["head_branch"] == dev) {
+            let (name, path) = (s(&r["name"]), s(&r["path"]));
+            if !devs_own(r["event"].as_str().unwrap_or(""), &name, &path) {
+                continue;
+            }
+            if let Some(ok) = verdict(s(&r["status"]).as_str(), s(&r["conclusion"]).as_str()) {
+                self.verdicts.push(Verdict { check: name, sha: s(&r["head_sha"]), ok, url: s(&r["html_url"]), at_ms: ms(&r["updated_at"]), workflow: r["workflow_id"].as_u64().unwrap_or(0) });
+            }
+        }
+        self.verdicts.retain(|v| !v.check.is_empty() && !v.sha.is_empty());
+    }
+
     /// Where `sha` is on dev: 0 its newest commit; one not among those seen is older than all of them.
     fn at(&self, sha: &str) -> usize {
         self.commits.iter().position(|c| c == sha).unwrap_or(self.commits.len())
@@ -173,8 +182,7 @@ impl Seen {
                 let all = self.of(c);
                 let failed = all.iter().take_while(|(_, v)| !v.ok).last()?;
                 let passed = all.iter().find(|(_, v)| v.ok).map(|(i, _)| *i);
-                let new = passed.is_none() && self.verdicts.iter().any(|v| v.run == failed.1.run && self.at(&v.sha) > failed.0);
-                Some(Failing { check: c.into(), url: all[0].1.url.clone(), from: self.commits[failed.0..passed.unwrap_or(if new { failed.0 + 1 } else { self.commits.len() })].to_vec(), passed: passed.is_some(), new })
+                Some(Failing { check: c.into(), url: all[0].1.url.clone(), from: self.commits[failed.0..passed.unwrap_or(self.commits.len())].to_vec(), passed: passed.is_some(), workflow: all[0].1.workflow })
             })
             .collect()
     }
@@ -209,8 +217,9 @@ pub struct Broken {
     /// count), and how long in this state.
     pub waited_ms: u64,
     pub state_ms: u64,
-    /// The user's decision about it, once raised.
+    /// The user's decision about it, once raised; and that what they answered was done.
     pub card: String,
+    pub answered: bool,
 }
 
 /// A dev branch the tower merged into.
@@ -294,7 +303,7 @@ impl Broken {
         format!("{} fail{} since #{n}", self.checks.join(" and "), if self.checks.len() == 1 { "s" } else { "" })
     }
 
-    fn to(&mut self, state: &str) {
+    pub fn to(&mut self, state: &str) {
         (self.state, self.state_ms) = (state.into(), 0);
     }
 }
@@ -310,8 +319,8 @@ pub fn step(d: &mut Dev, seen: &Seen, prs: &[Pr], tower: &str, now: u64) -> Vec<
     let new: Vec<(Failing, Vec<&Pr>)> = seen
         .failing()
         .into_iter()
-        // Red for as long as is seen: from before any merge of the tower's, for all it knows.
-        .filter(|f| (f.passed || f.new) && !d.fine.iter().any(|(c, _)| *c == f.check))
+        // One that never passed there says nothing of a merge.
+        .filter(|f| f.passed && !d.fine.iter().any(|(c, _)| *c == f.check))
         .map(|f| {
             let from = f.from.iter().filter_map(|c| ours(c)).collect::<Vec<_>>();
             (f, from)
@@ -332,7 +341,7 @@ pub fn step(d: &mut Dev, seen: &Seen, prs: &[Pr], tower: &str, now: u64) -> Vec<
                 url: f.url.clone(),
                 pr: pr.key(),
                 others: f.from.iter().filter(|c| **c != pr.merge_commit).map(named).collect(),
-                sure: f.passed && f.from.len() == 1,
+                sure: f.from.len() == 1,
                 since_ms: now,
                 ..Default::default()
             };
@@ -365,6 +374,12 @@ pub fn step(d: &mut Dev, seen: &Seen, prs: &[Pr], tower: &str, now: u64) -> Vec<
             let failed = all.iter().find(|p| p.state == "merged" && b.checks.iter().any(|c| seen.ran_with(c, &p.merge_commit)));
             let why = match b.state.as_str() {
                 "handed" => None,
+                // Decided (by the user on their card, or before the daemon stopped) and not opened yet;
+                // one that is open already is taken up.
+                "reverting" if b.revert.is_empty() => {
+                    acts.push(Act::Revert(b.pr.clone()));
+                    None
+                }
                 _ if open => None,
                 _ if failed.is_some() => failed.map(|p| format!("{} is in, and it still fails", p.key())),
                 "asked" if b.state_ms >= FIX_MS && b.sure => {
@@ -372,12 +387,7 @@ pub fn step(d: &mut Dev, seen: &Seen, prs: &[Pr], tower: &str, now: u64) -> Vec<
                     acts.push(Act::Revert(b.pr.clone()));
                     None
                 }
-                "asked" if b.state_ms >= FIX_MS => Some(format!("no PR that repairs it in {} minutes, and it may not be that PR's doing{}", FIX_MS / 60_000, if b.others.is_empty() { format!(": the check never ran on {} before", d.base) } else { String::new() })),
-                // Decided, and the daemon stopped before it was opened (one that is open already is taken up).
-                "reverting" if b.revert.is_empty() => {
-                    acts.push(Act::Revert(b.pr.clone()));
-                    None
-                }
+                "asked" if b.state_ms >= FIX_MS => Some(format!("no PR that repairs it in {} minutes, and it may not be that PR's doing", FIX_MS / 60_000)),
                 "reverting" if find(&b.revert).is_some_and(|p| p.state == "closed") => Some(format!("{}, which reverted it, was closed", b.revert)),
                 _ => None,
             };
@@ -502,7 +512,7 @@ mod tests {
         assert_eq!(said, [("Vercel", "c3", false), ("Vercel", "c1", true), ("Deploy functions", "c2", false), ("Deploy", "older", true)]);
         // Failed at c3, and at c2 it hadn't ended: either may be it.
         let f = s.failing();
-        assert_eq!(f.iter().find(|f| f.check == "Vercel").unwrap(), &Failing { check: "Vercel".into(), url: "https://vercel.com/x".into(), from: vec!["c3".into(), "c2".into()], passed: true, new: false });
+        assert_eq!(f.iter().find(|f| f.check == "Vercel").unwrap(), &Failing { check: "Vercel".into(), url: "https://vercel.com/x".into(), from: vec!["c3".into(), "c2".into()], passed: true, workflow: 0 });
         assert!(read(&json!({ "data": { "repository": { "ref": null } } }), &runs, "dev").is_none());
     }
 
@@ -655,14 +665,13 @@ mod tests {
         assert_eq!(d.broken.unwrap().waited_ms, 2 * MIN);
     }
 
-    /// The check never ran on dev before that merge, as far as GitHub shows:
-    /// the PR isn't reverted on that, its space's tower looks.
+    /// A workflow that runs now and then and never passed, beside a deploy
+    /// that did on every push: no merge's doing.
     #[test]
-    fn a_check_with_no_pass_before_is_never_reverted_for() {
-        let fails = seen(&["c2", "c1"], &[run("Deploy functions", "workflow_dispatch", "c2", "failure", 5), run("CI", "push", "c1", "success", 1)]);
+    fn a_check_that_never_passed_blames_nobody() {
+        let s = seen(&["c3", "c2", "c1"], &[run("Lint", "push", "c2", "failure", 5), run("Deploy", "push", "c2", "success", 5), run("Deploy", "push", "c1", "success", 1)]);
         let mut d = dev();
-        let acts = looks(&mut d, &fails, &[merged(12, "c2")], 1_000 * MIN, 60);
-        assert!(matches!(&acts[..], [Act::Tell(_, a), Act::Hand(_, b)] if a.contains("your space's tower takes it") && b.contains("may not be that PR's doing: the check never ran on dev before")), "{acts:?}");
+        assert!(step(&mut d, &s, &[merged(12, "c2")], "tower", MIN).is_empty() && d.broken.is_none());
     }
 
     #[test]

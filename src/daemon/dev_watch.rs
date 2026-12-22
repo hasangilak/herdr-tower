@@ -4,7 +4,7 @@
 //! `dev-health.json`, so a restart goes on where it was.
 
 use super::automerge::Aftercare;
-use crate::dev_health::{self as health, Act, Dev, Seen};
+use crate::dev_health::{self as health, Act, Broken, Dev, Seen};
 use crate::prs::{Pr, Prs};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -34,32 +34,46 @@ fn gh(bin: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// What GitHub shows of `base` of `repo` now.
+/// What GitHub shows of `base` of `repo` now. (The runs first: `health::read`.)
 fn look(bin: &Path, repo: &str, base: &str) -> Result<Seen> {
     let (owner, name) = repo.split_once('/').context("no owner/repo")?;
-    let runs = gh(bin, &["api", &format!("repos/{repo}/actions/runs?branch={base}&per_page=60&exclude_pull_requests=true")])?;
-    let commits = gh(bin, &["api", "graphql", "-f", &format!("query={}", health::QUERY), "-f", &format!("o={owner}"), "-f", &format!("n={name}"), "-f", &format!("b=refs/heads/{base}")])?;
-    let (commits, runs): (Value, Value) = (serde_json::from_str(&commits)?, serde_json::from_str(&runs)?);
-    health::read(&commits, &runs, base).with_context(|| format!("GitHub shows no commits of {base}"))
+    let runs = |path: &str| -> Result<Value> { Ok(serde_json::from_str(&gh(bin, &["api", &format!("repos/{repo}/actions/{path}branch={base}&exclude_pull_requests=true")])?)?) };
+    let recent = runs("runs?per_page=60&")?;
+    let commits: Value = serde_json::from_str(&gh(bin, &["api", "graphql", "-f", &format!("query={}", health::QUERY), "-f", &format!("o={owner}"), "-f", &format!("n={name}"), "-f", &format!("b=refs/heads/{base}")])?)?;
+    let mut seen = health::read(&commits, &recent, base).with_context(|| format!("GitHub shows no commits of {base}"))?;
+    // A workflow that only fails among the recent runs: whether it ever passed, and when last.
+    for id in seen.failing().iter().filter(|f| !f.passed).map(|f| f.workflow).filter(|id| *id > 0).collect::<std::collections::BTreeSet<_>>() {
+        seen.add_runs(&runs(&format!("workflows/{id}/runs?status=success&per_page=1&"))?, base);
+    }
+    Ok(seen)
 }
 
 /// The PR that reverts `pr`: one open already (`revert-<n>-…`, its session
-/// may have made it), else a new one (`gh pr revert`). Its number.
-fn revert(bin: &Path, pr: &Pr, why: &str) -> Result<u64> {
+/// may have made it), else a new one (`gh pr revert`). Its number, and
+/// whether it is new.
+fn revert(bin: &Path, pr: &Pr, why: &str) -> Result<(u64, bool)> {
     let mine = format!("revert-{}-", pr.number);
     if let Some((n, _)) = crate::prs::open_heads(bin, &pr.repo)?.into_iter().find(|(_, h)| h.starts_with(&mine)) {
-        return Ok(n);
+        return Ok((n, false));
     }
     let body = format!("Reverts {}.\n\n{why}", pr.key());
     let title = format!("Revert \"{}\" (#{})", pr.title.trim(), pr.number);
     let out = gh(bin, &["pr", "revert", &pr.number.to_string(), "--repo", &pr.repo, "--title", &title, "--body", &body])?;
-    out.split_whitespace().rev().find_map(crate::reviews::pr_of).map(|(_, n)| n).with_context(|| format!("gh didn't say which PR it opened: {}", out.trim()))
+    let n = out.split_whitespace().rev().find_map(crate::reviews::pr_of).map(|(_, n)| n).with_context(|| format!("gh didn't say which PR it opened: {}", out.trim()))?;
+    Ok((n, true))
 }
 
 impl DevWatch {
     pub fn open(prs: Prs, path: PathBuf, after: Aftercare, owner: impl Fn(&Pr) -> Option<(String, String)> + Send + Sync + 'static) -> DevWatch {
         let devs = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         DevWatch { prs, path, devs: Arc::new(Mutex::new(devs)), after, owner: Arc::new(owner) }
+    }
+
+    /// The same, as another start of the daemon has it.
+    #[cfg(test)]
+    pub fn again(&self) -> DevWatch {
+        let owner = self.owner.clone();
+        DevWatch::open(self.prs.clone(), self.path.clone(), self.after.clone(), move |pr| owner(pr))
     }
 
     fn lock(&self) -> MutexGuard<'_, Vec<Dev>> {
@@ -89,22 +103,17 @@ impl DevWatch {
 
     /// Every dev whose look is due.
     pub fn tick(&self, now: u64) {
-        let mut all = self.merged_into();
-        for d in self.lock().iter().filter(|d| d.broken.is_some()) {
-            if !all.iter().any(|(r, b, _)| *r == d.repo && *b == d.base) {
-                all.push((d.repo.clone(), d.base.clone(), 0));
-            }
+        let merged = self.merged_into();
+        let due: Vec<(String, String)> = {
+            let devs = self.lock();
+            let known = |r: &str, b: &str| devs.iter().find(|d| d.repo == r && d.base == b);
+            // One still broken is looked at however long ago the last merge was, or with none left in the store.
+            let broken = devs.iter().filter(|d| d.broken.is_some() && !merged.iter().any(|(r, b, _)| *r == d.repo && *b == d.base)).map(|d| (d.repo.clone(), d.base.clone(), 0));
+            merged.iter().cloned().chain(broken).filter(|(r, b, at)| known(r, b).map(|d| d.due(*at, now)).unwrap_or(now.saturating_sub(*at) < health::WATCH_MS)).map(|(r, b, _)| (r, b)).collect()
+        };
+        for (repo, base) in due {
+            self.look(&repo, &base, now);
         }
-        for (repo, base, at) in all {
-            let due = self.lock().iter().find(|d| d.repo == repo && d.base == base).is_none_or(|d| d.due(at, now)) && (now.saturating_sub(at) < health::WATCH_MS || self.broken(&repo, &base));
-            if due {
-                self.look(&repo, &base, now);
-            }
-        }
-    }
-
-    fn broken(&self, repo: &str, base: &str) -> bool {
-        self.lock().iter().any(|d| d.repo == repo && d.base == base && d.broken.is_some())
     }
 
     /// Before the tower merges into `base` of `repo`: how it is right now,
@@ -124,102 +133,139 @@ impl DevWatch {
                 return;
             }
         };
-        self.users_word(repo, base);
-        let prs = self.prs.list();
         let tower = crate::config::tower_bin().display().to_string();
-        let mut d = {
+        let mut acts: std::collections::VecDeque<Act> = self.users_answer(repo, base).into();
+        let prs = self.prs.list();
+        {
+            // Judged and kept in one step, before anything is said: a daemon that stops in between says nothing twice.
             let mut all = self.lock();
-            match all.iter().position(|d| d.repo == repo && d.base == base) {
-                Some(i) => all[i].clone(),
-                None => {
-                    all.push(Dev { repo: repo.into(), base: base.into(), ..Default::default() });
-                    all[all.len() - 1].clone()
-                }
+            let i = all.iter().position(|d| d.repo == repo && d.base == base).unwrap_or_else(|| {
+                all.push(Dev { repo: repo.into(), base: base.into(), ..Default::default() });
+                all.len() - 1
+            });
+            let was = all[i].broken.is_some();
+            acts.extend(health::step(&mut all[i], &seen, &prs, &tower, now));
+            match &all[i].broken {
+                Some(b) if !was => eprintln!("[dev] {base} of {repo} is broken: {} ({})", b.line(), b.url),
+                None if was => eprintln!("[dev] {base} of {repo} works again"),
+                _ => {}
             }
-        };
-        let was = d.broken.clone();
-        let mut acts: std::collections::VecDeque<Act> = health::step(&mut d, &seen, &prs, &tower, now).into();
-        if let (Some(b), None) = (&d.broken, &was) {
-            eprintln!("[dev] {base} of {repo} is broken: {} ({})", b.line(), b.url);
+            self.save(&all);
         }
-        if was.is_some() && d.broken.is_none() {
-            eprintln!("[dev] {base} of {repo} works again");
-        }
-        // Kept before anything is said, so a daemon that stops in between says nothing twice.
-        self.keep(&d);
         while let Some(act) = acts.pop_front() {
-            self.act(&mut d, act, &mut acts, &tower);
-            self.keep(&d);
+            acts.extend(self.act(repo, base, act, &tower));
         }
     }
 
-    /// The user answered on its card that what fails there doesn't matter.
-    fn users_word(&self, repo: &str, base: &str) {
-        let card = self.lock().iter().find(|d| d.repo == repo && d.base == base).and_then(|d| d.broken.as_ref()).map(|b| b.card.clone()).filter(|c| !c.is_empty());
-        let Some(said) = card.and_then(|c| (self.after.answer)(&c)).filter(|a| a.starts_with(super::automerge::MERGE_ON)) else { return };
+    /// What is broken on it now, changed in one step under the lock and kept;
+    /// None: nothing is (the user or a tower said meanwhile that it is fine).
+    fn change<T>(&self, repo: &str, base: &str, f: impl FnOnce(&mut Broken) -> T) -> Option<T> {
         let mut all = self.lock();
-        if let Some(d) = all.iter_mut().find(|d| d.repo == repo && d.base == base) {
-            eprintln!("[dev] {base} of {repo}: the user says \"{said}\"");
-            d.leave("the user said so on its card");
+        let r = all.iter_mut().find(|d| d.repo == repo && d.base == base).and_then(|d| d.broken.as_mut()).map(f);
+        if r.is_some() {
+            self.save(&all);
         }
-        self.save(&all);
+        r
     }
 
-    fn keep(&self, d: &Dev) {
-        let mut all = self.lock();
-        if let Some(x) = all.iter_mut().find(|x| x.repo == d.repo && x.base == d.base) {
-            *x = d.clone();
-        }
-        self.save(&all);
-    }
-
-    fn act(&self, d: &mut Dev, act: Act, more: &mut std::collections::VecDeque<Act>, tower: &str) {
-        let (repo, base) = (d.repo.clone(), d.base.clone());
+    /// Does `act`, and says what comes of it. GitHub, a session or the user
+    /// may take their time over it, so what it changes goes onto the dev as
+    /// it is by then (`change`).
+    fn act(&self, repo: &str, base: &str, act: Act, tower: &str) -> Option<Act> {
+        let hand = |why: String| self.change(repo, base, |b| health::hand(b, repo, base, &why, tower));
         match act {
             Act::Tell(k, text) => {
-                let told = self.prs.get(&k).is_some_and(|p| (self.after.tell)(&p, &text));
-                // Its session is gone: nobody there to repair it.
-                if let Some(b) = d.broken.as_mut().filter(|b| !told && b.state == "asked") {
-                    if b.sure {
-                        (b.state, b.state_ms) = ("reverting".into(), 0);
-                        more.push_back(Act::Revert(k));
-                    } else {
-                        more.push_back(health::hand(b, &repo, &base, "Its session has ended", tower));
-                    }
+                if self.prs.get(&k).is_some_and(|p| (self.after.tell)(&p, &text)) {
+                    return None;
                 }
+                // Its session is gone: nobody there to repair it.
+                let sure = self.change(repo, base, |b| (b.state == "asked").then(|| {
+                    if b.sure {
+                        b.to("reverting");
+                    }
+                    b.sure
+                }))??;
+                if sure { Some(Act::Revert(k)) } else { hand("Its session has ended".into()) }
             }
             Act::Revert(k) => {
-                let Some(b) = d.broken.as_mut() else { return };
+                let b = self.change(repo, base, |b| b.clone())?;
                 let opened = self.prs.get(&k).with_context(|| format!("{k} went from the store")).and_then(|pr| {
-                    let why = format!("{} on {base} since that merge ({}).", b.line(), b.url);
-                    let n = revert(self.prs.gh(), &pr, &why)?;
+                    let (n, new) = revert(self.prs.gh(), &pr, &format!("{} on {base} since that merge ({}).", b.line(), b.url))?;
                     let (session, name) = (self.owner)(&pr).unwrap_or_else(|| (pr.session.clone(), pr.name.clone()));
                     let (r, _) = self.prs.track(&pr.repo, n, &session, &name, pr.space.as_deref())?;
+                    if new {
+                        // Nobody worked on it who could say how it was checked: what it is, said for them.
+                        self.prs.report_check(&r.key(), &format!("It takes back {k} and nothing else"), "passed", "opened by the tower with gh pr revert, no commit added", "tower")?;
+                    }
                     Ok((pr, r))
                 });
                 match opened {
                     Ok((pr, r)) => {
-                        b.revert = r.key();
+                        self.change(repo, base, |b| b.revert = r.key());
                         eprintln!("[dev] {base} of {repo}: {} reverts {k}", r.key());
-                        (self.after.tell)(&pr, &format!("[tower] The tower opened {} ({}): it reverts your PR #{}, since {} on {base} and no repair was there. It goes in once its reviewer agrees and its CI passes. Bring your change back in a new PR when it works.", r.key(), r.url, pr.number, b.line()));
+                        (self.after.tell)(&pr, &format!("[tower] The tower opened {} ({}): it reverts your PR #{}, since {} on {base} and it isn't repaired. It goes in once its reviewer agrees and its CI passes. Bring your change back in a new PR when it works.", r.key(), r.url, pr.number, b.line()));
+                        None
                     }
-                    Err(e) => more.push_back(health::hand(b, &repo, &base, &format!("The PR that reverts it couldn't be opened ({e:#})"), tower)),
+                    Err(e) => hand(format!("The PR that reverts it couldn't be opened ({e:#})")),
                 }
             }
             Act::Hand(k, text) => {
                 if let Some(p) = self.prs.get(&k) {
                     (self.after.hand)(&p, &text);
                 }
+                None
             }
             Act::Raise(k, title, detail) => {
-                let card = self.prs.get(&k).and_then(|p| (self.after.raise_dev)(&p, &title, &detail));
                 // Not in the queue: tried again at the next look.
-                if let (Some(b), Some(id)) = (d.broken.as_mut(), card) {
-                    b.card = id;
-                }
+                let id = self.prs.get(&k).and_then(|p| (self.after.raise_dev)(&p, &title, &detail))?;
+                self.change(repo, base, |b| b.card = id.clone()).is_none().then(|| Act::Settle(id))
             }
-            Act::Settle(id) => (self.after.settle)(&id),
+            Act::Settle(id) => {
+                (self.after.settle)(&id);
+                None
+            }
         }
+    }
+
+    /// What the user answered on its card, done here once: no session or
+    /// tower has to be there to run it.
+    fn users_answer(&self, repo: &str, base: &str) -> Vec<Act> {
+        use super::automerge::{KEEP, MERGE_ON, REVERT};
+        let open = |b: &mut Broken| (!b.card.is_empty() && !b.answered).then(|| b.card.clone());
+        let Some(said) = self.change(repo, base, open).flatten().and_then(|c| (self.after.answer)(&c)) else { return vec![] };
+        eprintln!("[dev] {base} of {repo}: the user says \"{said}\"");
+        if said.starts_with(MERGE_ON) {
+            let mut all = self.lock();
+            if let Some(d) = all.iter_mut().find(|d| d.repo == repo && d.base == base) {
+                d.leave("the user said so on its card");
+            }
+            self.save(&all);
+            return vec![];
+        }
+        let closed = |k: &str| self.prs.get(k).is_none_or(|p| p.state == "closed");
+        let Some(b) = self.change(repo, base, |b| {
+            b.answered = true;
+            if !b.revert.is_empty() && closed(&b.revert) {
+                b.revert.clear();
+            }
+            if said.starts_with(REVERT) && b.revert.is_empty() {
+                // Opened at this look (`health::step`).
+                b.to("reverting");
+            }
+            b.clone()
+        }) else {
+            return vec![];
+        };
+        if said.starts_with(REVERT) {
+            return vec![];
+        }
+        if said.starts_with(KEEP) && !b.revert.is_empty() {
+            // The one that reverts it isn't merged over their word.
+            self.prs.set_held(&b.revert, Some(crate::into_dev::Held { words: format!("{said}: {}", b.line()), by: "your answer on the card".into(), at_ms: crate::history::now_ms() }));
+        }
+        let n = b.pr.rsplit_once('#').map(|(_, n)| n).unwrap_or("");
+        self.change(repo, base, |b| b.to("handed"));
+        vec![Act::Hand(b.pr.clone(), format!("{base} of {repo} is broken ({}: {}), and the user answered its card: \"{said}\". Do that: a PR into {base} that repairs it, with \"#{n}\" in its title, goes in ahead of everything else.", b.line(), b.url))]
     }
 
     /// Why `pr` isn't merged into its dev now; empty: it may be.
@@ -285,7 +331,7 @@ mod tests {
             let s = look(Path::new("gh"), repo, "dev").unwrap();
             let ours: Vec<&Pr> = prs.iter().filter(|p| p.repo == repo && p.base == "dev" && p.merged_by.as_deref() == Some("tower")).collect();
             let there = ours.iter().filter(|p| s.commits.contains(&p.merge_commit)).count();
-            println!("\n{repo}: {} commits of dev, {} verdicts ({} of runs); {there} of the tower's {} merges among them", s.commits.len(), s.verdicts.len(), s.verdicts.iter().filter(|v| v.run).count(), ours.len());
+            println!("\n{repo}: {} commits of dev, {} verdicts ({} of runs); {there} of the tower's {} merges among them", s.commits.len(), s.verdicts.len(), s.verdicts.iter().filter(|v| v.workflow > 0).count(), ours.len());
             let mut checks: Vec<&str> = s.verdicts.iter().map(|v| v.check.as_str()).collect();
             checks.sort();
             checks.dedup();

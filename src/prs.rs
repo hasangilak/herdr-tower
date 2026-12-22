@@ -2596,6 +2596,7 @@ case "$1 $2" in
   "pr view") f="$D/pr-$3.json"; [ -f "$f" ] && cat "$f" || { echo "no pull requests found" >&2; exit 1; } ;;
   "repo view") cat "$D/repo.json" 2>/dev/null || echo '{"viewerDefaultMergeMethod":"SQUASH","defaultBranchRef":{"name":"main"}}' ;;
   "api graphql") case "$*" in *history*) f=dev-commits.json ;; *) f=branches.json ;; esac; cat "$D/$f" 2>/dev/null || exit 1 ;;
+  "api repos/"*/actions/workflows/*/runs*) cat "$D/dev-passed.json" 2>/dev/null || echo '{"workflow_runs":[]}' ;;
   "api repos/"*/actions/runs*) cat "$D/dev-runs.json" 2>/dev/null || exit 1 ;;
   "pr revert") [ -f "$D/revert-$3" ] || { echo "it can't be reverted cleanly" >&2; exit 1; }; echo "https://github.com/o/app/pull/$(cat "$D/revert-$3")" ;;
   "pr diff") [ -f "$D/diff-$3.fails" ] && { cat "$D/diff-$3.fails" >&2; exit 1; }; f="$D/diff-$3.patch"; [ -f "$f" ] && cat "$f"; true ;;

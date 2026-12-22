@@ -1105,6 +1105,7 @@ fn aftercare(sendq: sendq::SendQueue, shared: state::Shared, decisions: decision
     let (settled, asked) = (decisions.clone(), decisions.clone());
     let ask = {
         move |pr: &crate::prs::Pr, title: &str, raise: crate::decisions::Raise| {
+            let why = raise.why.clone();
             let (raised, _, told) = decisions.raise(raise);
             let entry = crate::history::Entry {
                 kind: "raised".into(),
@@ -1112,7 +1113,7 @@ fn aftercare(sendq: sendq::SendQueue, shared: state::Shared, decisions: decision
                 session: Some(pr.session.clone()).filter(|a| !a.is_empty()),
                 name: Some(pr.name.clone()).filter(|n| !n.is_empty()),
                 space: pr.space.clone(),
-                why: Some(automerge::BROKEN_WHY.into()),
+                why: Some(why),
                 text: title.into(),
                 record: !raised.fresh,
                 ..Default::default()
@@ -1130,7 +1131,7 @@ fn aftercare(sendq: sendq::SendQueue, shared: state::Shared, decisions: decision
     automerge::Aftercare {
         // To its session, or to its space's tower when that has ended.
         raise: std::sync::Arc::new(move |pr, title, detail| ask(pr, title, automerge::broken_raise(pr, live_session(pr).or_else(|| space_tower(pr)), title, detail, &bin))),
-        raise_dev: std::sync::Arc::new(move |pr, title, detail| ask_dev(pr, title, automerge::dev_raise(pr, space_tower(pr).or_else(|| live_session(pr)), title, detail))),
+        raise_dev: std::sync::Arc::new(move |pr, title, detail| ask_dev(pr, title, automerge::dev_raise(pr, title, detail))),
         answer: std::sync::Arc::new(move |id| asked.get(id).filter(|d| d.state == crate::decisions::State::Answered).map(|d| d.answer)),
         settle: std::sync::Arc::new(move |id| drop(settled.dismiss(id))),
         on_dev: std::sync::Arc::new(move |pr| on_dev(&shared.with(|s| s.releases.clone()), pr)),

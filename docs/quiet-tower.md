@@ -2394,9 +2394,9 @@ build). A PR's own checks aren't dev's, not even a release PR's whose head is
 dev; a cancelled or running one says nothing.
 
 - **Broken** is a check that passed before and fails since a merge of the
-  tower's (or a new one that fails from there on). One that failed before
-  that merge too, or for longer than GitHub shows, holds nothing: it isn't
-  that merge's.
+  tower's. One that failed before that merge too, or never passed there,
+  holds nothing: it isn't that merge's. (A workflow that only failed lately is
+  asked for its last pass.)
 - **Its session** is told once, with the run: repair it in a new PR, or
   revert. With its session gone, or no such PR in 45 minutes, the tower opens
   the PR that reverts it (`gh pr revert`), but only when that merge is the
@@ -2410,7 +2410,9 @@ dev; a cancelled or running one says nothing.
 - **A repair that is in and doesn't help**, or a revert that can't be opened,
   goes to its space's tower, once. After two hours of a broken dev (time the
   Mac sleeps doesn't count) the user has a card: revert it, repair it, or
-  merge on.
+  merge on. The daemon does what they answer, so no session or tower has to
+  be there for it: it opens the revert, or has the space's tower see to the
+  repair (a revert that is open is then held), or merges into that dev again.
 - `tower dev` shows it. `tower dev ok <repo> "<why>"` says that what fails
   needs no repair, for the user or a space's tower, never for the session
   whose PR broke it: that check then holds nothing until it passed again.
