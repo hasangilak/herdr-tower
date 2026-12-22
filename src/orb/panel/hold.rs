@@ -83,6 +83,7 @@ impl Panel {
         div()
             .id(SharedString::from(format!("hold-{id}")))
             .reach()
+            .debug_selector(|| format!("hold-{id}"))
             .flex_none()
             .px(px(9.0))
             .py(px(1.0))

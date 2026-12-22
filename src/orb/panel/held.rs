@@ -116,6 +116,7 @@ impl Held {
             (d.back, d.again) = (first.back.clone(), first.again.clone());
         }
         news = news.max(keep(&first.why, &mut d.why, News::More));
+        news = news.max(keep(&first.space, &mut d.space, News::More));
         if first.scores != d.scores {
             d.scores = first.scores.clone();
             news = news.max(News::More);

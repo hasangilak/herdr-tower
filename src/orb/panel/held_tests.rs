@@ -704,3 +704,67 @@ fn a_refused_resolve_is_said_once(cx: &mut TestAppContext) {
         }
     }
 }
+
+/// Whose card it is stands there whole, however long the name. What comes and
+/// goes beside it (how long it waits, that there is news) moves no answer.
+#[gpui::test]
+fn the_spaces_name_is_whole_and_moves_no_answer(cx: &mut TestAppContext) {
+    let long = "checkout-redesign \u{203A} bug-currency-for-guests-abroad";
+    for full in [false, true] {
+        for risky in ["", "it touches infrastructure", "it changes what a claude session may do"] {
+            // (Every length: also the ones that only just fit, or only just don't.)
+            for n in (4..=long.chars().count()).step_by(3) {
+                let name: String = long.chars().take(n).collect();
+                let what = format!("{full} {risky} “{name}”");
+                let card = |detail: &str, waited_min: u64, times: u64| {
+                    let mut d = question("d1");
+                    (d["space"], d["full"], d["count"]) = (json!(name), json!(detail), json!(times));
+                    (d["first_ms"], d["last_ms"]) = (json!(crate::history::now_ms() - waited_min * 60_000), json!(crate::history::now_ms()));
+                    d["why"] = json!(risky);
+                    d
+                };
+                let mut w = Win::open(cx, "whose", Choice::Night, full, vec![card("", 9, 1)], vec![]);
+                w.here();
+                let was = w.answer("d1");
+                let (name_at, hold) = (w.at("whose-d1").expect("the name"), w.at("hold-d1").expect("Hold"));
+                assert!(name_at.right() <= hold.left(), "{what}: {name_at:?} runs into {hold:?}");
+                let stake = w.at("stake-d1");
+                assert_eq!(stake.is_some(), !risky.is_empty(), "{what}");
+                assert!(stake.is_none_or(|s| s.right() <= hold.left()), "{what}: {stake:?} runs into {hold:?}");
+                w.now_has(vec![card("", 61, 3)], vec![]);
+                w.draw();
+                assert_eq!(w.answer("d1"), was, "{what}: it waits longer");
+                w.now_has(vec![card(LONG, 61, 3)], vec![]);
+                w.draw();
+                assert_eq!((news(&mut w), w.answer("d1")), (News::More, was), "{what}: news");
+                let word = w.at("card-news").expect("the word that there is news");
+                assert!(word.right() <= hold.left(), "{what}: {word:?} runs into {hold:?}");
+            }
+        }
+    }
+}
+
+/// A name that comes late, goes or is another one while the card is open waits behind the word, as other texts do.
+#[gpui::test]
+fn another_name_moves_no_answer(cx: &mut TestAppContext) {
+    let long = "checkout-redesign \u{203A} bug-currency-for-guests-abroad";
+    let named = |name: &str| {
+        let mut d = question("d1");
+        d["space"] = json!(name);
+        d
+    };
+    for (look, full) in EVERY {
+        for (first, then) in [("", long), ("shop", long), (long, "shop"), (long, "")] {
+            let what = format!("{look:?} {full} \u{201C}{first}\u{201D}, then \u{201C}{then}\u{201D}");
+            let mut w = Win::open(cx, "named", look, full, vec![named(first)], vec![]);
+            w.here();
+            wait(READ);
+            let was = w.answer("d1");
+            w.now_has(vec![named(then)], vec![]);
+            w.draw();
+            assert_eq!((w.answer("d1"), news(&mut w)), (was, News::More), "{what}");
+            w.click(was, 1, 0);
+            assert!(w.answered("d1"), "{what}: {:?}", told(&mut w));
+        }
+    }
+}
