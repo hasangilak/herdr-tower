@@ -1273,12 +1273,101 @@ pub fn update_branch(bin: &Path, repo: &str, number: u64) -> Result<()> {
     gh(bin, &["pr", "update-branch", &number.to_string(), "--repo", repo]).map(|_| ())
 }
 
-/// The files a PR changes and its head commit, as GitHub has them now
-/// (`gh pr view --json files,headRefOid`): what its score reads.
-pub fn fetch_files(bin: &Path, repo: &str, number: u64) -> Result<(Vec<String>, String)> {
-    let out = gh(bin, &["pr", "view", &number.to_string(), "--repo", repo, "--json", "files,headRefOid"])?;
+/// What merging a PR changes in its base as that is now: what its score
+/// and the search for who depends on it read (`crate::impact`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Merging {
+    pub files: Vec<crate::impact::FileDiff>,
+    /// Its head commit, and its base's newest one: what was compared.
+    pub head: String,
+    pub base: String,
+}
+
+impl Merging {
+    pub fn paths(&self) -> Vec<String> {
+        self.files.iter().map(|f| f.path.clone()).collect()
+    }
+}
+
+const MERGING: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){\
+state mergeable headRefOid baseRef{target{oid}} potentialMergeCommit{oid parents(first:3){nodes{oid}}} mergeCommit{oid parents(first:3){nodes{oid}}}}}}";
+
+/// What merging a PR would change in its base's newest commit.
+///
+/// Not `gh pr diff`: that compares with where the PR once left its base. For
+/// one stacked on another, GitHub goes on giving the lower one's changes as
+/// its own after that was merged. So, for an open PR:
+/// - GitHub's own test merge of the two, when it is of this head into this
+///   base (it isn't made again at once when the base moves);
+/// - else the head compared with the base's newest commit, without what the
+///   base has already: a file that is the same in both, and, when the two
+///   merge without a conflict, a line taken away that the base no longer
+///   has. That is never less than what the merge changes.
+///
+/// A merged one: what its merge commit changed; closed, or merged another
+/// way: its diff, as GitHub keeps it. Err: GitHub couldn't say (or
+/// the diff is too large for it), and then nobody knows what it changes.
+pub fn fetch_merging(bin: &Path, repo: &str, number: u64) -> Result<Merging> {
+    let (owner, name) = repo.split_once('/').with_context(|| format!("{repo} is no owner/repo"))?;
+    let out = gh(
+        bin,
+        &["api", "graphql", "-f", &format!("query={MERGING}"), "-f", &format!("owner={owner}"), "-f", &format!("name={name}"), "-F", &format!("number={number}")],
+    )?;
     let v: Value = serde_json::from_str(&out).context("reading gh's answer")?;
-    Ok((crate::prscore::files_of(&v), v["headRefOid"].as_str().unwrap_or("").to_string()))
+    let pr = &v["data"]["repository"]["pullRequest"];
+    let word = |v: &Value| v.as_str().filter(|s| !s.is_empty()).map(String::from);
+    let head = word(&pr["headRefOid"]).context("GitHub gives no head commit for it")?;
+    let read = |text: String| {
+        let files = crate::impact::parse_diff(&text);
+        if files.is_empty() { bail!("GitHub shows no change in it") } else { Ok(files) }
+    };
+    let diff = |of: &str| gh(bin, &["api", &format!("repos/{repo}/{of}"), "-H", "Accept: application/vnd.github.diff"]).and_then(read);
+    let parents = |c: &Value| c["parents"]["nodes"].as_array().into_iter().flatten().filter_map(|p| word(&p["oid"])).collect::<Vec<_>>();
+    if pr["state"].as_str().is_some_and(|s| s != "OPEN") {
+        let made = &pr["mergeCommit"];
+        if let Some(m) = word(&made["oid"]).filter(|_| parents(made).get(1) == Some(&head)) {
+            return Ok(Merging { files: diff(&format!("commits/{m}"))?, head, base: String::new() });
+        }
+        return Ok(Merging { files: read(gh(bin, &["pr", "diff", &number.to_string(), "--repo", repo])?)?, head, base: String::new() });
+    }
+    let base = word(&pr["baseRef"]["target"]["oid"]).context("its base branch is gone")?;
+    let made = &pr["potentialMergeCommit"];
+    if let Some(m) = word(&made["oid"]).filter(|_| parents(made) == [base.clone(), head.clone()]) {
+        return Ok(Merging { files: diff(&format!("commits/{m}"))?, head, base });
+    }
+    let mut files = diff(&format!("compare/{base}...{head}"))?;
+    // (One that can't be read, or is too long to be whole: every file stays.)
+    if let (Some(ours), Some(theirs)) = (tree(bin, repo, &base), tree(bin, repo, &head)) {
+        // (A path in neither, of a file the diff doesn't delete, was read wrong: it stays.)
+        files.retain(|f| std::iter::once(&f.path).chain(&f.was).any(|p| ours.get(p) != theirs.get(p) || p.contains('\\') || (!f.gone && !theirs.contains_key(&f.path))));
+        if pr["mergeable"] == "MERGEABLE" {
+            for f in files.iter_mut().filter(|f| !f.removed.is_empty()) {
+                // Only one that others changed too since it left the base.
+                let Some((_, id)) = ours.get(f.was.as_ref().unwrap_or(&f.path)).filter(|(_, id)| f.old.is_empty() || !id.starts_with(&f.old)) else { continue };
+                if let Ok(text) = gh(bin, &["api", &format!("repos/{repo}/git/blobs/{id}"), "-H", "Accept: application/vnd.github.raw+json"]) {
+                    let has: std::collections::HashSet<&str> = text.lines().collect();
+                    f.removed.retain(|l| has.contains(l.as_str()));
+                }
+            }
+        }
+    }
+    Ok(Merging { files, head, base })
+}
+
+/// Every file of a commit, with its mode and its content's id.
+fn tree(bin: &Path, repo: &str, commit: &str) -> Option<std::collections::HashMap<String, (String, String)>> {
+    let v: Value = serde_json::from_str(&gh(bin, &["api", &format!("repos/{repo}/git/trees/{commit}?recursive=1")]).ok()?).ok()?;
+    if v["truncated"] != false {
+        return None;
+    }
+    let files = v["tree"].as_array()?.iter().filter(|e| e["type"] != "tree");
+    files.map(|e| Some((e["path"].as_str()?.to_string(), (e["mode"].as_str()?.to_string(), e["sha"].as_str()?.to_string())))).collect()
+}
+
+/// The newest commit of a branch.
+pub fn fetch_tip(bin: &Path, repo: &str, branch: &str) -> Result<String> {
+    let tip = gh(bin, &["api", &format!("repos/{repo}/git/ref/heads/{branch}"), "--jq", ".object.sha"])?.trim().to_string();
+    if tip.is_empty() { bail!("GitHub gives no commit for {branch}") } else { Ok(tip) }
 }
 
 /// The repo's default merge method for this user: `--merge`, `--squash` or `--rebase`.
@@ -2613,6 +2702,24 @@ case "$1 $2" in
   "pr diff") f="$D/diff-$3.patch"; [ -f "$f" ] && cat "$f"; true ;;
   "pr merge") sed -i '' 's/"state":"OPEN"/"state":"MERGED"/' "$D/pr-$3.json" ;;
   "pr list") f="$D/list.json"; [ -f "$f" ] && cat "$f" || echo '[]' ;;
+  "api graphql")
+    # What merging it would change: `merging-N.json`, or a test merge of its head into the base's newest commit (`tip`, else "base0").
+    a="$*"; n="${a##*number=}"; f="$D/pr-$n.json"; [ -f "$f" ] || { echo "no pull requests found" >&2; exit 1; }
+    [ -f "$D/merging-$n.json" ] && { cat "$D/merging-$n.json"; exit; }
+    h="$(sed -n 's/.*"headRefOid":"\([^"]*\)".*/\1/p' "$f")"; s="$(sed -n 's/.*"state":"\([^"]*\)".*/\1/p' "$f")"; t="$(cat "$D/tip" 2>/dev/null || echo base0)"
+    echo '{"data":{"repository":{"pullRequest":{"state":"'"$s"'","headRefOid":"'"$h"'","baseRef":{"target":{"oid":"'"$t"'"}},"potentialMergeCommit":{"oid":"made-'"$n"'","parents":{"nodes":[{"oid":"'"$t"'"},{"oid":"'"$h"'"}]}}}}}}' ;;
+  "api repos/"*/commits/made-*)
+    # Its diff, and its files the diff doesn't have.
+    n="${2##*made-}"; f="$D/diff-$n.patch"; [ -f "$f" ] && cat "$f"
+    grep -o '"path":"[^"]*"' "$D/pr-$n.json" | cut -d'"' -f4 | while read -r p; do grep -qsF " b/$p" "$f" || echo "diff --git a/$p b/$p"; done ;;
+  "api repos/"*/git/ref/heads/*) cat "$D/tip" 2>/dev/null || echo base0 ;;
+  # A real repo's commits, for a test that has one (`repo`).
+  "api repos/"*/commits/*) git -C "$D/repo" diff "${2##*/}^1" "${2##*/}" ;;
+  "api repos/"*/compare/*) git -C "$D/repo" diff "${2##*/compare/}" ;;
+  "api repos/"*/git/blobs/*) git -C "$D/repo" cat-file blob "${2##*/}" ;;
+  "api repos/"*/git/trees/*)
+    c="${2##*/}"; c="${c%%\?*}"
+    git -C "$D/repo" ls-tree -r "$c" | awk -F'\t' 'BEGIN{printf "{\"truncated\":false,\"tree\":["} {split($1,a," "); printf "%s{\"path\":\"%s\",\"mode\":\"%s\",\"type\":\"%s\",\"sha\":\"%s\"}", (NR>1?",":""), $2, a[1], a[2], a[3]} END{print "]}"}' ;;
   *) echo "fake gh: $*" >&2; exit 1 ;;
 esac
 "#,

@@ -881,28 +881,22 @@ fn sync_merges(decisions: &decisions::Decisions, prs: &crate::prs::Prs) {
 
 /// A PR's review score when it is found: the prediction it is in the plan
 /// its space was launched with (none: no plan predicted it), and its own
-/// title and files at its head (GitHub asked). When GitHub can't say, the
+/// title and the files merging it changes (GitHub asked). When GitHub can't say, the
 /// prediction alone, to be read again before any merge. With it, the
 /// validation the plan gives it (its checks, none reported yet, and its edge cases).
 /// And who outside depends on what it changes (`crate::impact`: its diff,
 /// and every checkout under `roots`), which makes it a breaking change
 /// when anything uses what it removes or changes.
 fn score_found(plans: &plans::Plans, gh: &std::path::Path, pr: &crate::prs::Pr, roots: &[std::path::PathBuf]) -> crate::prscore::Scored {
-    let (files, sha) = match crate::prs::fetch_files(gh, &pr.repo, pr.number) {
-        Ok(x) => x,
-        Err(e) => {
-            eprintln!("[prs] {}: couldn't read its files: {e:#}", pr.key());
-            (vec![], String::new())
-        }
-    };
-    let impact = match crate::impact::of_pr(gh, &pr.repo, pr.number, &sha, roots) {
-        Ok(i) => {
+    let (files, sha, impact) = match crate::prs::fetch_merging(gh, &pr.repo, pr.number) {
+        Ok(m) => {
+            let i = crate::impact::of_pr(&pr.repo, &m, roots);
             eprintln!("[prs] {}: {}", pr.key(), i.line());
-            Some(i)
+            (m.paths(), m.head, Some(i))
         }
         Err(e) => {
-            eprintln!("[prs] {}: couldn't read its diff: {e:#}", pr.key());
-            None
+            eprintln!("[prs] {}: couldn't read what merging it changes: {e:#}", pr.key());
+            (vec![], String::new(), None)
         }
     };
     // Its prediction, by its title and its files: none when it shows it is none. Matched last,
@@ -917,6 +911,32 @@ fn score_found(plans: &plans::Plans, gh: &std::path::Path, pr: &crate::prs::Pr, 
     let validation = predicted.as_ref().map(|(_, p)| p.validation());
     s.planned = predicted.map(|(id, p)| format!("{id}#{}", p.n));
     crate::prscore::Scored { score: Some(s), validation, impact }
+}
+
+/// A stretch of time as the daemon's looks saw it: each look adds what
+/// passed since the one before, two minutes at most: hours the Mac slept
+/// or the tower was off count for nothing.
+struct Waited {
+    ms: u64,
+    last_ms: u64,
+}
+
+impl Waited {
+    fn from(now: u64) -> Waited {
+        Waited { ms: 0, last_ms: now }
+    }
+
+    /// Still so at `now`: how long by now.
+    fn look(&mut self, now: u64) -> u64 {
+        self.ms += now.saturating_sub(self.last_ms).min(2 * 60_000);
+        self.last_ms = now;
+        self.ms
+    }
+
+    /// The time since the last look doesn't count.
+    fn skip(&mut self, now: u64) {
+        self.last_ms = now;
+    }
 }
 
 fn after_merge(sendq: &sendq::SendQueue, watches: &watch::Watches, pr: &crate::prs::Pr, by: &str) {

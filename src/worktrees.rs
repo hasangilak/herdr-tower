@@ -66,7 +66,7 @@ pub fn slug(space: &str) -> String {
 }
 
 /// FNV-1a: the same short hash of a name on every call and every build.
-fn fnv(text: &str) -> u64 {
+pub fn fnv(text: &str) -> u64 {
     text.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100000001b3))
 }
 
