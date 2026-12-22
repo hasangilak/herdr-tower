@@ -893,7 +893,13 @@ impl SendQueue {
 
     /// `add`, by `tower` when a tower gave it (see `Item::by`).
     pub fn add_by(&self, session: &str, text: &str, after: &[u64], tower: Option<&str>) -> Result<(Added, String, String)> {
-        self.add_as(&Herdr, session, text, after, None, tower)
+        self.add_as(&Herdr, session, text, after, None, tower, false)
+    }
+
+    /// `add` for something the user asks for once more: said to it in the same words a
+    /// moment ago, it goes all the same (for `add` that is a retry, and nothing is sent).
+    pub fn add_again(&self, session: &str, text: &str) -> Result<(Added, String, String)> {
+        self.add_as(&Herdr, session, text, &[], None, None, true)
     }
 
     /// A message for `session` from another session (see `Item::from`): the
@@ -1015,10 +1021,12 @@ impl SendQueue {
     }
 
     fn add_with(&self, h: &dyn Sessions, session: &str, text: &str, after: &[u64], from: Option<&crate::peers::Sender>) -> Result<(Added, String, String)> {
-        self.add_as(h, session, text, after, from, None)
+        self.add_as(h, session, text, after, from, None, false)
     }
 
-    fn add_as(&self, h: &dyn Sessions, session: &str, text: &str, after: &[u64], from: Option<&crate::peers::Sender>, tower: Option<&str>) -> Result<(Added, String, String)> {
+    /// `again`: what went in a moment ago in the same words is no retry (`add_again`).
+    #[allow(clippy::too_many_arguments)]
+    fn add_as(&self, h: &dyn Sessions, session: &str, text: &str, after: &[u64], from: Option<&crate::peers::Sender>, tower: Option<&str>, again: bool) -> Result<(Added, String, String)> {
         let text = hc::clean(text.trim());
         if text.is_empty() {
             bail!("nothing to queue: give the instruction after the session");
@@ -1070,7 +1078,7 @@ impl SendQueue {
                 return Ok((Added::Queued { id: i.id, position, status: s.status.word().to_string() }, s.address, s.name));
             }
             if let Some(d) =
-                b.delivered.iter().rev().find(|d| d.session == s.address && d.text == text && now.saturating_sub(d.at_ms) < RETRY_MS)
+                b.delivered.iter().rev().find(|d| !again && d.session == s.address && d.text == text && now.saturating_sub(d.at_ms) < RETRY_MS)
             {
                 return Ok((Added::Sent { id: d.id }, s.address, s.name));
             }
@@ -2609,10 +2617,10 @@ mod tests {
         let (q, d) = queue();
         let h = Fake::default();
         h.sessions.lock().unwrap().insert("t5".into(), ("idle".into(), Some(5), Some(1)));
-        q.add_as(&h, "t5", "Sort the boat list.", &[], None, Some("tower-harbour")).unwrap();
+        q.add_as(&h, "t5", "Sort the boat list.", &[], None, Some("tower-harbour"), false).unwrap();
         assert_eq!(*h.by.lock().unwrap(), [super::super::typed::by_tower("tower-harbour")]);
         h.sessions.lock().unwrap().insert("t6".into(), ("working".into(), Some(6), Some(1)));
-        q.add_as(&h, "t6", "Print the tide table.", &[], None, Some("tower-harbour")).unwrap();
+        q.add_as(&h, "t6", "Print the tide table.", &[], None, Some("tower-harbour"), false).unwrap();
         drop(q);
         let q = SendQueue::at(d.0.join("queue.json"));
         let waits = q.items().into_iter().find(|i| i.session == "t6").unwrap();
@@ -3096,6 +3104,28 @@ mod tests {
         // A retry just after it went in: "sent", not again.
         assert!(matches!(q.add_with(&f, "t5", "add a test", &[], None).unwrap().0, Added::Sent { .. }));
         assert_eq!(f.sent().len(), 1);
+    }
+
+    /// The user asks for the same once more: it goes, though it went in a moment ago; while it waits, it is one.
+    #[test]
+    fn r24_asked_for_again_goes_in_again() {
+        let (q, _d) = queue();
+        let f = Fake::default();
+        f.set("t5", "idle");
+        q.add_with(&f, "t5", "repair the test", &[], None).unwrap();
+        assert_eq!(f.sent().len(), 1);
+        f.set("t5", "working");
+        let ids = [0, 1].map(|_| match q.add_as(&f, "t5", "repair the test", &[], None, None, true).unwrap().0 {
+            Added::Queued { id, .. } => id,
+            sent => panic!("it works: {sent:?}"),
+        });
+        assert_eq!((ids[0], q.items().len()), (ids[1], 1));
+        f.turn("t5");
+        f.set("t5", "idle");
+        q.tick(&f);
+        settle(&q);
+        q.tick(&f);
+        assert_eq!(f.sent().len(), 2);
     }
 
     #[test]

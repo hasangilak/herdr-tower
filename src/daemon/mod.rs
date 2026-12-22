@@ -11,6 +11,7 @@ mod book;
 pub mod claude_code;
 pub mod decisions;
 mod desk;
+mod failed;
 pub mod failover;
 pub mod goals;
 pub mod herdr;
@@ -384,7 +385,7 @@ pub fn run() -> Result<()> {
     // A YouTrack ticket for each PR sessions open in the owners' repos (`[youtrack]`, off unless turned on).
     youtrack::start(prs.clone());
     // A PR in the user's merge queue that conflicts with its base (or fell behind it): its session fixes it first.
-    fixes::start(prs.clone(), std::sync::Arc::new(fixes::Real { sendq: sendq.clone() }));
+    fixes::start(prs.clone(), std::sync::Arc::new(fixes::Real { sendq: sendq.clone(), gh: prs.gh().to_path_buf() }));
     // What the tower opened for the user lately, to show with the reply and to undo.
     let acts = acts::Acts::open(shared.clone(), hub.clone());
     // Where each space's changes stand: open, on dev, on prod (from GitHub, never from what sessions say).
@@ -1674,7 +1675,7 @@ impl Daemon {
     /// this daemon's queue and sessions: the PR's view, its fix, its chip's
     /// line, and whether someone was asked now (false: one is on it already).
     pub fn resolve_pr(&self, key: &str, by: &str) -> anyhow::Result<serde_json::Value> {
-        let hands = fixes::Real { sendq: self.sendq.clone() };
+        let hands = fixes::Real { sendq: self.sendq.clone(), gh: self.prs.gh().to_path_buf() };
         let (pr, asked) = fixes::resolve(&self.prs, &hands, key, by, crate::history::now_ms())?;
         Ok(serde_json::json!({ "pr": pr.view(), "fix": pr.fix, "line": crate::fixes::line(&pr), "asked": asked }))
     }

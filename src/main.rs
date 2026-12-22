@@ -39,6 +39,7 @@ mod deploys;
 mod describe;
 mod disk;
 mod dispatch;
+mod failed;
 mod failover;
 mod gist;
 mod goals;
@@ -528,9 +529,11 @@ enum Cmd {
         json: bool,
     },
     /// About your PR the tower follows: `tower pr cant-fix <pr> "<why>"` when you were asked to
-    /// resolve its conflicts with its base (or bring it up to date) and can't. It then goes to
-    /// the user, with your words. `tower pr resolve <pr>` (the user's "Resolve conflicts"): its
-    /// session is asked to merge the latest base in, resolve, re-run its checks and push.
+    /// resolve its conflicts with its base (or bring it up to date), or to repair its failed
+    /// checks, and can't. It then goes to the user, with your words. `tower pr resolve <pr>`
+    /// (the user's "Resolve conflicts" or "Have it repaired"): its session is asked to merge the
+    /// latest base in, resolve, re-run its checks and push; without conflicts, to repair the
+    /// checks that really ran and failed.
     /// `tower pr track <pr> [--session <address>] [--space <space>]`: a PR the tower didn't see
     /// opened (opened through GitHub's API or a web page) becomes that session's (yours when
     /// none is given), in its space: its chip, its review, its release line, and once reviewed
@@ -1984,15 +1987,15 @@ fn pr_cmd(action: &str, pr: &str, why: &str) -> Result<()> {
         println!(
             "{}: {}",
             v["pr"]["key"].as_str().unwrap_or(pr),
-            v["line"].as_str().unwrap_or(if v["asked"] == true { "its session was asked to resolve it" } else { "being resolved already" })
+            v["line"].as_str().unwrap_or(if v["asked"] == true { "its session was asked to fix it" } else { "being fixed already" })
         );
         return Ok(());
     }
     if action != "cant-fix" {
-        bail!("tower pr cant-fix <pr> \"<why you can't resolve its conflicts>\", tower pr resolve <pr>, or tower pr track <pr> --session <address>");
+        bail!("tower pr cant-fix <pr> \"<why you can't resolve its conflicts or repair its checks>\", tower pr resolve <pr>, or tower pr track <pr> --session <address>");
     }
     if why.trim().is_empty() {
-        bail!("say why: tower pr cant-fix {pr} \"<why you can't resolve its conflicts>\"");
+        bail!("say why: tower pr cant-fix {pr} \"<why you can't resolve its conflicts or repair its checks>\"");
     }
     let r = protocol::send(&Request::CantFix { pr: pr.trim().to_string(), why: why.trim().to_string(), from: peers::caller() })?;
     if !r.ok {

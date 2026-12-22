@@ -244,6 +244,11 @@ pub struct PrsCfg {
     /// merge. Anything that needs review, and every merge into main or
     /// prod, is the user's either way.
     pub auto_merge_low_risk: bool,
+    /// The tower asks a PR's session by itself to repair a check that really
+    /// ran and failed: once for each commit, twice at most, then the PR is
+    /// the user's (`crate::failed`). Off until the file says `true`: the
+    /// card says what failed, and the user has it repaired by a press.
+    pub repair_failed_checks: bool,
     /// Where a PR's dependents are looked for (`crate::impact`): every git
     /// checkout under these folders (`~` allowed).
     pub impact_roots: Vec<String>,
@@ -251,8 +256,20 @@ pub struct PrsCfg {
 
 impl Default for PrsCfg {
     fn default() -> Self {
-        Self { auto_merge_low_risk: false, impact_roots: vec!["~/Work".into()] }
+        Self { auto_merge_low_risk: false, repair_failed_checks: false, impact_roots: vec!["~/Work".into()] }
     }
+}
+
+/// `[prs] repair_failed_checks` as config.toml's `text` has it now, for what
+/// the tower starts by itself: on only while the file says so. One that isn't
+/// there or can't be read is off, so that a failed check gets its card.
+pub fn repairs_checks(text: Result<String>) -> bool {
+    text.and_then(|t| Config::from_text(&t)).is_ok_and(|c| c.prs.repair_failed_checks)
+}
+
+/// `repairs_checks` of the file as it is now.
+pub fn repairs_checks_now() -> bool {
+    repairs_checks(std::fs::read_to_string(config_file()).map_err(Into::into))
 }
 
 /// `[youtrack]` in config.toml: a YouTrack ticket for each PR a session
@@ -972,6 +989,20 @@ pub fn with_table_key(text: &str, table: &str, key: &str, value: &str) -> String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The tower has failed checks repaired by itself only while the file says exactly `[prs] repair_failed_checks = true`.
+    #[test]
+    fn r24_failed_checks_are_repaired_by_itself_only_if_the_file_says_so() {
+        for t in ["", "[prs]\n", "[prs]\nauto_merge_low_risk = true\n", "[prs]\nrepair_failed_checks = false\n", "[prs]\nrepair_failed_check = true\n", "repair_failed_checks = true\n"] {
+            assert!(!repairs_checks(Ok(t.into())), "{t:?}");
+        }
+        for t in ["[prs]\nrepair_failed_checks = \"true\"\n", "[prs]\nrepair_failed_checks = 1\n", "[prs]\nrepair_failed_checks = tr"] {
+            assert!(!repairs_checks(Ok(t.into())), "{t:?}");
+        }
+        assert!(!repairs_checks(Err(anyhow::anyhow!("no"))));
+        assert!(repairs_checks(Ok("[prs]\nrepair_failed_checks = true\n".into())));
+        assert!(!Config::default().prs.repair_failed_checks);
+    }
 
     #[test]
     fn a_file_that_stops_reading_keeps_what_the_user_turned_off() {

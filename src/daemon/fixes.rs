@@ -4,6 +4,13 @@
 //! that is gone: another of the space working in the PR's repo, else one
 //! started there for it. Nobody to ask, the session saying it can't, or two
 //! tries that didn't fix it: it is the user's, on its merge card, once.
+//!
+//! The same look reads what a PR's failed checks really did
+//! (`daemon::failed`), for its card, and has them repaired the same way: by
+//! itself only with `[prs] repair_failed_checks` on (`crate::failed`), and
+//! then only by the PR's own session. Is that gone, the PR is the user's at
+//! once: another session has it, or one is started for it, only when they
+//! press. Wherever the tower would ask and doesn't, the merge card comes.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -14,6 +21,7 @@ use std::time::Duration;
 use anyhow::{Result, bail};
 
 use super::sendq::SendQueue;
+use crate::failed::{self, CHECKS, Run};
 use crate::fixes::{self, Act, Fix};
 use crate::prs::{Pr, Prs};
 
@@ -26,27 +34,82 @@ pub trait Hands: Send + Sync {
     fn alive(&self, address: &str) -> bool;
     /// Another session of `space` working in `repo` (`owner/name`): its address and name.
     fn find(&self, space: &str, repo: &str) -> Option<(String, String)>;
+    /// One of those that is free to take over a failed check (`free`).
+    fn idle(&self, space: &str, repo: &str) -> Option<(String, String)>;
     /// A session started in `space` in `repo`'s folder, with `task`: its address and name.
     fn start(&self, space: &str, repo: &str, task: &str) -> Result<(String, String)>;
     /// Why no session opens by itself now (`crate::disk::hold`); None: it may.
     fn room(&self) -> Option<String>;
     /// `text` into the session's queue: its id there if it waits (the session is busy).
     fn tell(&self, address: &str, text: &str) -> Result<Option<u64>>;
+    /// `tell` at the user's press: though it was told the same a moment ago (it came back since).
+    fn tell_again(&self, address: &str, text: &str) -> Result<Option<u64>>;
     /// The queued notice `id` still waits there, unread.
     fn waits(&self, id: u64) -> bool;
+    /// Its session ended before it read the notice `id`: that lies in its queue, for nobody.
+    fn left_over(&self, _id: u64) -> bool {
+        false
+    }
     /// Takes the queued notice `id` back (it is no longer true).
     fn withdraw(&self, id: u64);
     /// The user's "Merge all N" is merging it (and asks its session itself).
     fn in_chain(&self, key: &str) -> bool;
+    /// `[prs] repair_failed_checks` as the file says now.
+    fn repairs(&self) -> bool {
+        false
+    }
+    /// What each failed check of `pr` did, read on GitHub now.
+    fn runs(&self, _pr: &Pr) -> Result<Vec<Run>> {
+        bail!("not asked")
+    }
+    /// The lines of a failed check's log that say what failed.
+    fn lines(&self, _repo: &str, _run: &Run) -> Option<String> {
+        None
+    }
+}
+
+/// What is known of `pr`'s failed checks, brought up to `now`; read on
+/// GitHub when that is due. The PR as it is after that.
+fn look(prs: &Prs, hands: &dyn Hands, pr: Pr, on: bool, now: u64) -> Option<Pr> {
+    let k = pr.key();
+    let mut next = Pr { failed: failed::seen(pr.failed.as_ref(), &pr, on, now), ..pr.clone() };
+    if pr.waiting && failed::to_read(&next, now) {
+        let runs = hands.runs(&pr);
+        match &runs {
+            Ok(r) => eprintln!("[fixes] {k} at {}: {}", pr.head_sha, r.iter().map(|r| format!("{} {:?} ({})", r.name, r.came, r.why)).collect::<Vec<_>>().join(", ")),
+            Err(e) => eprintln!("[fixes] {k}: why its checks failed can't be read: {e:#}"),
+        }
+        next.failed = next.failed.map(|f| failed::read(&f, &pr, runs.ok(), now));
+    }
+    if next.failed != pr.failed {
+        // (Pushed to meanwhile: looked at anew next time.)
+        prs.swap(&k, |p| p.failed == pr.failed && p.head_sha == pr.head_sha && p.checks == pr.checks, |p| p.failed = next.failed);
+    }
+    prs.get(&k)
 }
 
 /// One look at every PR: what each needs, done.
 pub fn tick(prs: &Prs, hands: &dyn Hands, begun: u64) {
     let clock = std::time::Instant::now();
+    let on = hands.repairs();
+    prs.set_repairs(on);
     for k in prs.list().iter().map(Pr::key).collect::<Vec<_>>() {
         // As it is now: asking about the one before it can have taken minutes.
         let Some(mut pr) = prs.get(&k) else { continue };
         let now = begun + clock.elapsed().as_millis() as u64;
+        let Some(looked) = look(prs, hands, pr, on, now) else { continue };
+        pr = looked;
+        // One about failed checks whose session ended before it read it: nobody gets it any more.
+        if let Some(f) = pr.fix.as_ref().filter(|f| f.what == CHECKS && f.back.is_none())
+            && let Some(id) = f.queued
+            && hands.left_over(id)
+        {
+            if prs.swap_fix(&k, &pr.fix, Some(Fix { queued: None, back: Some(NOBODY.into()), ..f.clone() })) {
+                eprintln!("[fixes] {k} is the user's: {} ended before it read #{id}, taken back", f.to);
+                hands.withdraw(id);
+            }
+            continue;
+        }
         // A notice that waited in its session's queue and left it: read from now on.
         if let Some(id) = pr.fix.as_ref().and_then(|f| f.queued)
             && !hands.waits(id)
@@ -74,26 +137,32 @@ pub fn tick(prs: &Prs, hands: &dyn Hands, begun: u64) {
                 if !prs.swap_fix(&k, &pr.fix, None) {
                     continue;
                 }
-                eprintln!("[fixes] {k} merges cleanly again");
+                eprintln!("[fixes] {k}: nothing left for its session to fix ({})", pr.checks_line());
                 if let Some(id) = queued {
                     eprintln!("[fixes] {k}: its notice #{id} hadn't reached its session, taken back");
                     hands.withdraw(id);
                 }
             }
             Act::Follow => {
-                eprintln!("[fixes] {k}: new head {} still conflicts, its notice still waits: nothing more sent", pr.head_sha);
-                prs.swap_fix(&k, &pr.fix, pr.fix.clone().map(|f| Fix { head_asked: pr.head_sha.clone(), ..f }));
+                eprintln!("[fixes] {k}: new head {} still {}, its notice still waits: nothing more sent", pr.head_sha, if fixes::trouble(&pr) == Some(CHECKS) { "fails" } else { "conflicts" });
+                prs.swap(&k, |p| p.fix == pr.fix, |p| {
+                    // (Its failed checks: the notice stands for this commit instead of the one before.)
+                    if let (Some(f), Some(CHECKS)) = (&mut p.failed, fixes::trouble(&pr)) {
+                        f.asked.pop();
+                        f.asked.push(pr.head_sha.clone());
+                    }
+                    p.fix = pr.fix.clone().map(|f| Fix { head_asked: pr.head_sha.clone(), ..f });
+                });
             }
-            Act::Back(why) => {
-                eprintln!("[fixes] {k} is the user's: {why}");
-                prs.swap_fix(&k, &pr.fix, pr.fix.clone().map(|f| Fix { back: Some(why), ..f }));
-            }
+            Act::Back(why) => give_back(prs, &pr, why),
+            // Only its own session is asked by itself: before the disk's room, which is about opening one.
+            Act::Ask { what: CHECKS, .. } if whom(&pr, CHECKS, hands, false).is_none() => give_back(prs, &pr, NOBODY.into()),
             Act::Ask { what, tries } => {
                 // A session would open for it by itself: not with little room on the disk. It stays as
                 // it is, and is asked about again at each look. (One the user presses for opens: `resolve`.)
                 if let Some(why) = hands.room()
                     && !space_of(&pr).is_empty()
-                    && whom(&pr, hands).is_none()
+                    && whom(&pr, what, hands, false).is_none()
                 {
                     // (In the log once per head.)
                     static SAID: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
@@ -102,24 +171,53 @@ pub fn tick(prs: &Prs, hands: &dyn Hands, begun: u64) {
                     }
                     continue;
                 }
-                claim_and_ask(prs, &pr.fix, &pr, what, tries, hands, now);
+                claim_and_ask(prs, &pr.fix, &pr, what, tries, hands, now, false);
             }
         }
     }
+}
+
+/// Why a failed check nobody was asked about by itself is the user's. (Gone,
+/// or Herdr doesn't answer for it just now: the same to the user.)
+const NOBODY: &str = "its session can't be reached, and nobody else was asked";
+
+/// `pr` is the user's now: `why`, on its merge card.
+fn give_back(prs: &Prs, pr: &Pr, why: String) {
+    let k = pr.key();
+    eprintln!("[fixes] {k} is the user's: {why}");
+    let f = pr.fix.clone().unwrap_or_else(|| Fix { what: fixes::trouble(pr).unwrap_or(CHECKS).into(), head_asked: pr.head_sha.clone(), ..Default::default() });
+    prs.swap_fix(&k, &pr.fix, Some(Fix { back: Some(why), ..f }));
 }
 
 /// `ask`, with the PR claimed first (`Fix::claim`), so nobody else asks
 /// about it however long that takes: how its fix then stands, nobody found
 /// to ask included (it is the user's again). `was`: its fix as read. None,
 /// and nobody asked: it isn't that any more, somebody else was faster.
-fn claim_and_ask(prs: &Prs, was: &Option<Fix>, pr: &Pr, what: &str, tries: u32, hands: &dyn Hands, now: u64) -> Option<Fix> {
+/// `pressed`: the user asked for it.
+#[allow(clippy::too_many_arguments)]
+fn claim_and_ask(prs: &Prs, was: &Option<Fix>, pr: &Pr, what: &str, tries: u32, hands: &dyn Hands, now: u64, pressed: bool) -> Option<Fix> {
     let k = pr.key();
+    let checks = what == CHECKS;
+    // The logs first: it can take a while, and what it is asked about has to be true when it is.
+    let quotes: Vec<(Run, Option<String>)> = pr.failed.iter().filter(|_| checks).flat_map(|f| f.runs.iter().flatten()).filter(|r| r.came == failed::Came::Failed).map(|r| (r.clone(), hands.lines(&pr.repo, r))).collect();
     let claim = Fix::claim(pr, what, tries, now);
-    if !prs.swap_fix(&k, was, Some(claim.clone())) {
+    let still = |p: &Pr| p.fix == *was && (!checks || p.head_sha == pr.head_sha && failed::real(p));
+    let claimed = prs.swap(&k, still, |p| {
+        p.fix = Some(claim.clone());
+        if let Some(f) = p.failed.as_mut().filter(|_| checks) {
+            if pressed {
+                (f.pressed, f.asked) = (true, vec![]);
+            }
+            if !f.asked.contains(&pr.head_sha) {
+                f.asked.push(pr.head_sha.clone());
+            }
+        }
+    });
+    if !claimed {
         return None;
     }
     // (A bug on the way must not leave it claimed by nobody.)
-    let fix = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ask(pr, what, tries, hands, now)))
+    let fix = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ask(pr, what, tries, &quotes, hands, now, pressed)))
         .unwrap_or_else(|_| Fix { asking: None, back: Some("the tower broke off while it asked for a fix".into()), ..claim.clone() });
     if !prs.swap_fix(&k, &Some(claim), Some(fix.clone())) {
         eprintln!("[fixes] {k}: its fix changed while {} was asked: left as it is", if fix.to.is_empty() { "somebody" } else { &fix.to });
@@ -131,32 +229,59 @@ fn space_of(pr: &Pr) -> &str {
     pr.space.as_deref().unwrap_or_default()
 }
 
-/// Who is there to fix `pr`: the one asked last time, else its own session,
-/// else another of its space in its repo. None: one would be started.
-fn whom(pr: &Pr, hands: &dyn Hands) -> Option<(String, String)> {
-    let asked_before = pr.fix.as_ref().map(|f| (f.to.clone(), f.to_name.clone())).filter(|(a, _)| !a.is_empty());
+/// Who is there to fix `what` of `pr`: the one asked last time, else its own
+/// session, else another of its space in its repo. None: one would be started.
+///
+/// Its failed checks go to another only when the user `pressed`: to one that
+/// is free (`Hands::idle`), after its own. By itself (None: nobody is asked)
+/// only the one that has this repair already comes before its own.
+fn whom(pr: &Pr, what: &str, hands: &dyn Hands, pressed: bool) -> Option<(String, String)> {
+    let checks = what == CHECKS;
+    let asked_before = pr.fix.as_ref().filter(|f| !checks || !pressed && f.what == CHECKS).map(|f| (f.to.clone(), f.to_name.clone())).filter(|(a, _)| !a.is_empty());
     let own = (!pr.session.is_empty()).then(|| (pr.session.clone(), pr.name.clone()));
-    let there = asked_before.into_iter().chain(own).find(|(a, _)| hands.alive(a));
-    there.or_else(|| (!space_of(pr).is_empty()).then(|| hands.find(space_of(pr), &pr.repo)).flatten())
+    let space = space_of(pr);
+    asked_before.into_iter().chain(own).find(|(a, _)| hands.alive(a)).or_else(|| match (checks, pressed) {
+        _ if space.is_empty() => None,
+        (false, _) => hands.find(space, &pr.repo),
+        (true, true) => hands.idle(space, &pr.repo),
+        (true, false) => None,
+    })
 }
 
-/// Tells the PR's session (else another of its space in its repo, else one
-/// started for it) to fix `what`: the fix as it now stands.
-fn ask(pr: &Pr, what: &str, tries: u32, hands: &dyn Hands, now: u64) -> Fix {
+/// It can be given another session's failed check: at its prompt with
+/// nothing running or `waiting` for it, and a session like any other. A
+/// reviewer, a planner or a space's home tab is none, by its label and
+/// whatever it is called; one whose labels can't be seen isn't known to be.
+fn free(t: &serde_json::Value, seen: &crate::missions::Seen, waiting: bool) -> bool {
+    let label = |k: &str| t["labels"][k].as_str().is_some_and(|v| !v.is_empty());
+    t["labels"].is_object()
+        && !label(crate::reviews::LABEL_ROLE)
+        && !super::watch::is_test(t)
+        && crate::hc::SessionStatus::parse(&seen.status).ready()
+        && seen.job.is_none()
+        && !waiting
+}
+
+/// Tells whoever is there (`whom`), else one started for it, to fix `what`:
+/// the fix as it now stands.
+/// `quotes`: what the logs of its failed checks say; `pressed`: the user asked for it.
+fn ask(pr: &Pr, what: &str, tries: u32, quotes: &[(Run, Option<String>)], hands: &dyn Hands, now: u64, pressed: bool) -> Fix {
     let k = pr.key();
     // (Whoever isn't its own session is told its branch, and to leave the one it is on alone.)
-    let text = |own: bool| fixes::ask_text(pr, what, tries, &k, own);
+    let text = |own: bool| if what == CHECKS { failed::ask_text(pr, tries, own, quotes) } else { fixes::ask_text(pr, what, tries, &k, own) };
     let mut fix = Fix { what: what.into(), head_asked: pr.head_sha.clone(), asked_ms: now, tries, ..Default::default() };
     let space = space_of(pr);
-    let told = match whom(pr, hands) {
-        Some((address, name)) => hands.tell(&address, &text(address == pr.session)).map(|q| (address, name, q)),
+    let told = match whom(pr, what, hands, pressed) {
+        Some((address, name)) => if pressed { hands.tell_again(&address, &text(address == pr.session)) } else { hands.tell(&address, &text(address == pr.session)) }.map(|q| (address, name, q)),
+        // (Its session ended since it was looked for.)
+        None if what == CHECKS && !pressed => Err(anyhow::anyhow!("its session can't be reached")),
         None if space.is_empty() => Err(anyhow::anyhow!("it has no space to start a session in")),
         // (It may start in the space's own worktree, where others work.)
         None => hands.start(space, &pr.repo, &text(false)).map(|(a, n)| (a, n, None)),
     };
     match told {
         Ok((address, name, queued)) => {
-            eprintln!("[fixes] {k} {} at {}: asked {address} to fix it (try {tries}{})", if what == "conflicts" { "conflicts" } else { "is behind" }, pr.head_sha, if queued.is_some() { ", queued" } else { "" });
+            eprintln!("[fixes] {k} {} at {}: asked {address} to fix it (try {tries}{})", match what { "conflicts" => "conflicts", CHECKS => "fails its checks", _ => "is behind" }, pr.head_sha, if queued.is_some() { ", queued" } else { "" });
             (fix.to, fix.to_name, fix.queued) = (address, name, queued);
         }
         Err(e) => {
@@ -167,9 +292,10 @@ fn ask(pr: &Pr, what: &str, tries: u32, hands: &dyn Hands, now: u64) -> Fix {
     fix
 }
 
-/// The user's "Resolve conflicts" on a PR's merge card (the Mac panel, the
-/// phone, `tower pr resolve`): its own session (else another of its space in
-/// its repo, else one started in its worktree's repo) is asked now, through
+/// The user's "Resolve conflicts" or "Have it repaired" (a check that really
+/// failed, whatever `[prs] repair_failed_checks` says) on a PR's merge card
+/// (the Mac panel, the phone, `tower pr resolve`): its own session (else another of its space in
+/// its repo, for a failed check only one that is free; else one started in its worktree's repo) is asked now, through
 /// the queue, to merge the latest base into the branch, resolve the
 /// conflicts, run its checks again and push, never merge; a fresh try,
 /// even after one that came back to them. One being fixed already is left
@@ -181,7 +307,11 @@ pub fn resolve(prs: &Prs, hands: &dyn Hands, key: &str, by: &str, now: u64) -> R
         if !pr.open() {
             bail!("{key} is {}: nothing to resolve", pr.state);
         }
-        let Some(what) = fixes::trouble(&pr) else {
+        let Some(what) = fixes::for_press(&pr) else {
+            if pr.checks.state == "failing" && !pr.draft {
+                let shared = pr.failed.as_ref().and_then(|f| f.runs.as_ref()).is_some_and(|r| r.iter().any(|r| r.came == failed::Came::Failed));
+                bail!("{key}: {}{}", pr.checks_line(), if shared { format!(". Its branch, {}, is worked on by others too: nothing the tower has repaired there", pr.head) } else { ". Nothing the tower knows to have run and failed, so nothing to repair".into() });
+            }
             bail!("GitHub says {key} has no conflicts with {} (or is still working it out): nothing to resolve", if pr.base.is_empty() { "its base" } else { &pr.base });
         };
         if hands.in_chain(key) {
@@ -195,8 +325,8 @@ pub fn resolve(prs: &Prs, hands: &dyn Hands, key: &str, by: &str, now: u64) -> R
         // A fresh try: what came back to the user before is theirs no more.
         let fresh = Pr { fix: pr.fix.clone().map(|f| Fix { back: None, tries: 0, ..f }), ..pr.clone() };
         // (Changed while it was read: looked at anew, as it is now.)
-        let Some(fix) = claim_and_ask(prs, &pr.fix, &fresh, what, 1, hands, now) else { continue };
-        eprintln!("[fixes] {key}: {by} asked to resolve its {what}");
+        let Some(fix) = claim_and_ask(prs, &pr.fix, &fresh, what, 1, hands, now, true) else { continue };
+        eprintln!("[fixes] {key}: {by} asked to have its {what} fixed");
         if let Some(why) = &fix.back {
             bail!("{key}: {why}");
         }
@@ -208,12 +338,15 @@ pub fn resolve(prs: &Prs, hands: &dyn Hands, key: &str, by: &str, now: u64) -> R
 pub fn cant_fix(prs: &Prs, key: &str, why: &str, by: &str) -> Result<Pr> {
     loop {
         let Some(pr) = prs.get(key) else { bail!("the tower doesn't know {key}") };
-        let Some(what) = fixes::trouble(&pr) else {
+        // (A repair of its checks can be given up while they run again, too.)
+        let repair = pr.fix.as_ref().is_some_and(|f| f.what == CHECKS);
+        if fixes::for_press(&pr).is_none() && !repair {
             bail!("{key} has no conflicts with {} the tower knows of: nothing to give up on", pr.base);
-        };
-        let mut f = pr.fix.clone().unwrap_or_else(|| Fix { what: what.into(), to: by.into(), ..Default::default() });
+        }
+        let mut f = pr.fix.clone().unwrap_or_else(|| Fix { what: fixes::for_press(&pr).unwrap_or("conflicts").into(), to: by.into(), ..Default::default() });
         let why = why.trim();
-        f.back = Some(if why.is_empty() { "its session says it can't resolve it".into() } else { format!("its session can't resolve it: {why}") });
+        let it = if f.what == CHECKS { "repair" } else { "resolve" };
+        f.back = Some(if why.is_empty() { format!("its session says it can't {it} it") } else { format!("its session can't {it} it: {why}") });
         f.asking = None;
         // (Changed while it was read: looked at anew, as it is now.)
         if prs.swap_fix(key, &pr.fix, Some(f)) {
@@ -226,6 +359,30 @@ pub fn cant_fix(prs: &Prs, key: &str, why: &str, by: &str) -> Result<Pr> {
 /// Herdr, the queue and the chains, for real.
 pub struct Real {
     pub sendq: SendQueue,
+    pub gh: PathBuf,
+}
+
+/// The first session of `space` working in `repo` that is `fit`: its address and name.
+fn in_repo(space: &str, repo: &str, fit: impl Fn(&serde_json::Value, &crate::missions::Seen) -> bool) -> Option<(String, String)> {
+    let want = crate::prscore::folder_name(repo).to_lowercase();
+    crate::missions::scan(&|a| crate::hc::get(a), &|_| None)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| s.space.trim().eq_ignore_ascii_case(space.trim()))
+        .find(|s| {
+            crate::hc::get(&s.address).is_some_and(|t| {
+                super::reviews::repo_of_terminal(&t).is_some_and(|r| r.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase() == want)) && fit(&t, s)
+            })
+        })
+        .map(|s| (s.address, s.name))
+}
+
+/// The queue's id of a message that waits for its session; None: it has it.
+fn waiting(added: super::sendq::Added) -> Option<u64> {
+    match added {
+        super::sendq::Added::Queued { id, .. } => Some(id),
+        super::sendq::Added::Sent { .. } => None,
+    }
 }
 
 impl Hands for Real {
@@ -234,17 +391,12 @@ impl Hands for Real {
     }
 
     fn find(&self, space: &str, repo: &str) -> Option<(String, String)> {
-        let want = crate::prscore::folder_name(repo).to_lowercase();
-        crate::missions::scan(&|a| crate::hc::get(a), &|_| None)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|s| s.space.trim().eq_ignore_ascii_case(space.trim()))
-            .find(|s| {
-                crate::hc::get(&s.address)
-                    .and_then(|t| super::reviews::repo_of_terminal(&t))
-                    .is_some_and(|r| r.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase() == want))
-            })
-            .map(|s| (s.address, s.name))
+        in_repo(space, repo, |_, _| true)
+    }
+
+    fn idle(&self, space: &str, repo: &str) -> Option<(String, String)> {
+        let items = self.sendq.items();
+        in_repo(space, repo, |t, s| free(t, s, items.iter().any(|i| i.session == s.address)))
     }
 
     fn room(&self) -> Option<String> {
@@ -273,15 +425,21 @@ impl Hands for Real {
     }
 
     fn tell(&self, address: &str, text: &str) -> Result<Option<u64>> {
-        Ok(match self.sendq.add(address, text, &[])?.0 {
-            super::sendq::Added::Queued { id, .. } => Some(id),
-            super::sendq::Added::Sent { .. } => None,
-        })
+        Ok(waiting(self.sendq.add(address, text, &[])?.0))
+    }
+
+    fn tell_again(&self, address: &str, text: &str) -> Result<Option<u64>> {
+        Ok(waiting(self.sendq.add_again(address, text)?.0))
     }
 
     fn waits(&self, id: u64) -> bool {
         // Being typed in right now counts as read.
         self.sendq.items().iter().any(|i| i.id == id && !matches!(i.state(), super::sendq::ItemState::Claimed { .. }))
+    }
+
+    fn left_over(&self, id: u64) -> bool {
+        // (The queue parks what is left when a session is gone, not when Herdr doesn't answer or it moves to another account.)
+        self.sendq.items().iter().any(|i| i.id == id && matches!(i.state(), super::sendq::ItemState::Parked(_)))
     }
 
     fn withdraw(&self, id: u64) {
@@ -292,6 +450,18 @@ impl Hands for Real {
 
     fn in_chain(&self, key: &str) -> bool {
         super::merges::get().is_some_and(|m| m.holds(key))
+    }
+
+    fn repairs(&self) -> bool {
+        crate::config::repairs_checks_now()
+    }
+
+    fn runs(&self, pr: &Pr) -> Result<Vec<Run>> {
+        super::failed::read(&self.gh, pr)
+    }
+
+    fn lines(&self, repo: &str, run: &Run) -> Option<String> {
+        super::failed::lines(&self.gh, repo, run)
     }
 }
 
@@ -333,6 +503,8 @@ mod tests {
     struct Fake {
         alive: Vec<String>,
         other: Option<(String, String)>,
+        /// Another one that is free.
+        idle: Option<(String, String)>,
         can_start: bool,
         chain: Vec<String>,
         told: Mutex<Vec<(String, String)>>,
@@ -341,6 +513,8 @@ mod tests {
         /// Queued notices still unread.
         queue: Mutex<Vec<u64>>,
         withdrawn: Mutex<Vec<u64>>,
+        /// Those whose session ended before it read them.
+        left_over: Mutex<Vec<u64>>,
         started: Mutex<Vec<(String, String, String)>>,
         /// Why no session opens by itself.
         room: Option<String>,
@@ -356,6 +530,9 @@ mod tests {
         fn find(&self, _: &str, _: &str) -> Option<(String, String)> {
             self.other.clone()
         }
+        fn idle(&self, _: &str, _: &str) -> Option<(String, String)> {
+            self.idle.clone()
+        }
         fn start(&self, space: &str, repo: &str, task: &str) -> Result<(String, String)> {
             if !self.can_start {
                 bail!("no folder of {repo} on this Mac");
@@ -364,6 +541,13 @@ mod tests {
             Ok(("t77".into(), "sooner-eyzflow-fix".into()))
         }
         fn tell(&self, a: &str, text: &str) -> Result<Option<u64>> {
+            // As the queue does: the same words once more are a retry, and nothing is sent.
+            if self.told.lock().unwrap().contains(&(a.into(), text.into())) {
+                return Ok(None);
+            }
+            self.tell_again(a, text)
+        }
+        fn tell_again(&self, a: &str, text: &str) -> Result<Option<u64>> {
             let mut told = self.told.lock().unwrap();
             told.push((a.into(), text.into()));
             if !self.busy.iter().any(|b| b == a) {
@@ -375,6 +559,9 @@ mod tests {
         }
         fn waits(&self, id: u64) -> bool {
             self.queue.lock().unwrap().contains(&id)
+        }
+        fn left_over(&self, id: u64) -> bool {
+            self.left_over.lock().unwrap().contains(&id)
         }
         fn withdraw(&self, id: u64) {
             self.queue.lock().unwrap().retain(|&i| i != id);
@@ -569,10 +756,16 @@ mod tests {
         fn room(&self) -> Option<String> {
             None
         }
+        fn tell_again(&self, a: &str, t: &str) -> Result<Option<u64>> {
+            self.tell(a, t)
+        }
         fn alive(&self, a: &str) -> bool {
             a.starts_with("new-")
         }
         fn find(&self, _: &str, _: &str) -> Option<(String, String)> {
+            None
+        }
+        fn idle(&self, _: &str, _: &str) -> Option<(String, String)> {
             None
         }
         fn start(&self, _: &str, _: &str, task: &str) -> Result<(String, String)> {
@@ -1034,5 +1227,480 @@ mod tests {
         let clean = store("cant-clean");
         clean.put(pr("mergeable", "clean", "a1"), "found");
         assert!(cant_fix(&clean, "eyzhub/eyzflow#841", "x", "t13y").is_err());
+    }
+
+    /// A shop whose PR #12 fails a check: what the switch says, what GitHub shows, and what was asked of it.
+    struct Shop {
+        prs: Prs,
+        hands: Fake,
+        on: Mutex<bool>,
+        /// What the failed checks did; None: GitHub doesn't answer.
+        shows: Mutex<Option<Vec<Run>>>,
+        reads: Mutex<usize>,
+        /// Done while GitHub is asked what they did.
+        reading: Mutex<Option<Box<dyn FnOnce(&Prs) + Send>>>,
+        /// Done while the log is read.
+        meanwhile: Mutex<Option<Box<dyn FnOnce(&Prs) + Send>>>,
+    }
+
+    impl Hands for Shop {
+        fn room(&self) -> Option<String> {
+            self.hands.room()
+        }
+        fn alive(&self, a: &str) -> bool {
+            self.hands.alive(a)
+        }
+        fn find(&self, s: &str, r: &str) -> Option<(String, String)> {
+            self.hands.find(s, r)
+        }
+        fn idle(&self, s: &str, r: &str) -> Option<(String, String)> {
+            self.hands.idle(s, r)
+        }
+        fn start(&self, s: &str, r: &str, t: &str) -> Result<(String, String)> {
+            self.hands.start(s, r, t)
+        }
+        fn tell(&self, a: &str, t: &str) -> Result<Option<u64>> {
+            self.hands.tell(a, t)
+        }
+        fn tell_again(&self, a: &str, t: &str) -> Result<Option<u64>> {
+            self.hands.tell_again(a, t)
+        }
+        fn waits(&self, id: u64) -> bool {
+            self.hands.waits(id)
+        }
+        fn left_over(&self, id: u64) -> bool {
+            self.hands.left_over(id)
+        }
+        fn withdraw(&self, id: u64) {
+            self.hands.withdraw(id)
+        }
+        fn in_chain(&self, k: &str) -> bool {
+            self.hands.in_chain(k)
+        }
+        fn repairs(&self) -> bool {
+            *self.on.lock().unwrap()
+        }
+        fn runs(&self, _: &Pr) -> Result<Vec<Run>> {
+            *self.reads.lock().unwrap() += 1;
+            if let Some(f) = self.reading.lock().unwrap().take() {
+                f(&self.prs);
+            }
+            self.shows.lock().unwrap().clone().ok_or_else(|| anyhow::anyhow!("offline"))
+        }
+        fn lines(&self, repo: &str, run: &Run) -> Option<String> {
+            if let Some(f) = self.meanwhile.lock().unwrap().take() {
+                f(&self.prs);
+            }
+            Some(format!("{repo} {}: expected 3 to be 4", run.name))
+        }
+    }
+
+    use crate::failed::{Came, tests::{pr as cart, run}};
+
+    impl Shop {
+        fn new(name: &str, on: bool) -> Shop {
+            Shop {
+                prs: store(name),
+                hands: Fake { alive: vec!["t5".into()], ..Default::default() },
+                on: Mutex::new(on),
+                shows: Mutex::new(Some(vec![run("CI / test", Came::Failed, "Run npm test")])),
+                reads: Mutex::default(),
+                reading: Mutex::default(),
+                meanwhile: Mutex::default(),
+            }
+        }
+
+        /// GitHub shows its checks in `state` at `sha`, and the tower looks at `min` minutes.
+        fn at(&self, sha: &str, state: &str, min: u64) -> Pr {
+            self.prs.put(cart(sha, state), "update");
+            tick(&self.prs, self, min * 60_000);
+            self.prs.get(SHOP).unwrap()
+        }
+
+        fn told(&self) -> usize {
+            self.hands.told.lock().unwrap().len()
+        }
+    }
+
+    fn back(p: &Pr) -> Option<&str> {
+        p.fix.as_ref()?.back.as_deref()
+    }
+
+    /// With the switch on: told once for each commit what failed, twice at most, and no card meanwhile.
+    #[test]
+    fn r24_its_session_repairs_failed_checks_and_the_card_waits_for_them() {
+        let s = Shop::new("checks-on", true);
+        let p = s.at("a1", "passing", 0);
+        assert!(p.failed.is_none() && p.ready_for_user());
+        // The very moment it fails, it is no card, though nobody has looked yet.
+        s.prs.put(cart("a1", "failing"), "update");
+        assert!(!s.prs.get(SHOP).unwrap().ready_for_user());
+        for min in 1..4 {
+            assert!(!s.at("a1", "failing", min).ready_for_user());
+        }
+        let told = s.hands.told.lock().unwrap().clone();
+        assert_eq!((told.len(), told[0].0.as_str(), *s.reads.lock().unwrap()), (1, "t5", 1), "once");
+        assert!(told[0].1.starts_with("Your PR #12") && told[0].1.contains("acme/shop CI / test: expected 3 to be 4"), "{}", told[0].1);
+        // It pushes; the checks run again and fail again: the second try.
+        for (state, min) in [("none", 10), ("pending", 11), ("failing", 20), ("failing", 21)] {
+            assert!(!s.at("a2", state, min).ready_for_user(), "{state}");
+        }
+        assert_eq!(s.told(), 2);
+        assert!(s.hands.told.lock().unwrap()[1].1.contains("Your last repair didn't do it."));
+        // And again: the user's, with why. Nobody is asked any more, whatever is pushed.
+        for (sha, state, min) in [("a3", "pending", 30), ("a3", "failing", 40), ("a4", "failing", 50)] {
+            let p = s.at(sha, state, min);
+            assert_eq!(p.ready_for_user(), state == "failing", "{sha} {state}");
+        }
+        assert_eq!((s.told(), back(&s.prs.get(SHOP).unwrap())), (2, Some("CI / test still fails after two repairs by its session")));
+        // They pass: all forgotten.
+        let p = s.at("a5", "passing", 60);
+        assert_eq!((p.fix.clone(), p.failed.clone(), p.ready_for_user()), (None, None, true));
+    }
+
+    /// Pressed, given back, and pressed again at the same commit, within a minute: its session is told each time.
+    #[test]
+    fn r24_a_press_after_it_came_back_tells_its_session_again() {
+        let s = Shop::new("checks-press-again", false);
+        s.at("a1", "failing", 0);
+        for n in 1..4 {
+            assert!(resolve(&s.prs, &s, SHOP, "mac", n * 10_000).unwrap().1);
+            assert_eq!(s.told(), n as usize, "press {n}");
+            cant_fix(&s.prs, SHOP, "the payment service is down", "t5").unwrap();
+        }
+        // Conflicts go the same way.
+        let prs = store("conflicts-press-again");
+        prs.insert_for_test(pr("conflicting", "dirty", "a1"));
+        let hands = Fake { alive: vec!["t13y".into()], ..Default::default() };
+        let k = prs.list()[0].key();
+        for n in 1..4 {
+            assert!(resolve(&prs, &hands, &k, "mac", n * 10_000).unwrap().1);
+            assert_eq!(hands.told.lock().unwrap().len(), n as usize, "press {n}");
+            cant_fix(&prs, &k, "both changed the same rule", "t13y").unwrap();
+        }
+    }
+
+    /// The tower starts, and the file has a PR whose checks fail: no card before its first look, when it repairs them by itself.
+    #[test]
+    fn r24_at_its_start_the_switch_counts_from_the_first_moment() {
+        let s = Shop::new("checks-start", false);
+        s.prs.put(cart("a1", "failing"), "open");
+        let file = std::env::temp_dir().join(format!("tower-fixes-checks-start-{}/prs.json", std::process::id()));
+        let again = |on| Prs::at(file.clone(), PathBuf::from("/nonexistent/gh")).opened(on);
+        for (on, card) in [(true, false), (false, true)] {
+            assert_eq!(again(on).get(SHOP).unwrap().ready_for_user(), card, "{on:?}");
+        }
+        // It repaired them when it stopped: that goes on, unless the file says off by now.
+        s.prs.put(Pr { failed: again(true).get(SHOP).unwrap().failed, ..cart("a1", "failing") }, "update");
+        *s.on.lock().unwrap() = true;
+        s.at("a1", "failing", 1);
+        let was = s.prs.get(SHOP).unwrap();
+        let p = again(true).get(SHOP).unwrap();
+        assert_eq!((p.ready_for_user(), p.fix, p.failed), (false, was.fix.clone(), was.failed.clone()));
+        assert!(again(false).get(SHOP).unwrap().failed.is_some_and(|f| !f.by_itself));
+    }
+
+    /// Off (the default): the card comes at once and nobody is asked, however often it looks; a press works.
+    #[test]
+    fn r24_off_only_a_press_asks_its_session() {
+        let s = Shop::new("checks-off", false);
+        for min in 0..5 {
+            s.prs.put(cart("a1", "failing"), "update");
+            assert!(s.prs.get(SHOP).unwrap().ready_for_user());
+            let p = s.at("a1", "failing", min);
+            assert_eq!((p.ready_for_user(), p.fix.clone(), fixes::for_press(&p)), (true, None, Some(CHECKS)));
+        }
+        assert_eq!((s.told(), *s.reads.lock().unwrap()), (0, 1), "read once");
+        let (p, asked) = resolve(&s.prs, &s, SHOP, "mac", 6 * 60_000).unwrap();
+        assert!(asked && !p.ready_for_user() && s.told() == 1);
+        assert_eq!(fixes::line(&p).as_deref(), Some("Being repaired by cart: its failed check CI / test."));
+        assert!(!resolve(&s.prs, &s, SHOP, "phone:p1", 7 * 60_000).unwrap().1 && s.told() == 1, "it is on it already");
+        // It has its two tries, then the card is back.
+        assert!(!s.at("a2", "failing", 20).ready_for_user());
+        assert_eq!(s.told(), 2);
+        assert!(s.at("a3", "failing", 30).ready_for_user());
+        assert_eq!(s.told(), 2);
+        // Pressed again: two more.
+        assert!(resolve(&s.prs, &s, SHOP, "mac", 31 * 60_000).unwrap().1);
+        assert!(!s.hands.told.lock().unwrap()[2].1.contains("last repair"));
+        s.at("a4", "failing", 40);
+        assert!(s.told() == 4 && s.at("a5", "failing", 50).ready_for_user() && s.told() == 4);
+    }
+
+    #[test]
+    fn r24_switched_off_meanwhile_or_unreadable() {
+        // The notice waits in its session's queue: taken back, and the card is there at once.
+        let mut s = Shop::new("checks-switched", true);
+        s.hands.busy = vec!["t5".into()];
+        let p = s.at("a1", "failing", 0);
+        assert_eq!(fixes::line(&p).as_deref(), Some("cart is asked to repair its failed check CI / test once its turn is over."));
+        *s.on.lock().unwrap() = false;
+        let p = s.at("a1", "failing", 1);
+        assert_eq!((p.ready_for_user(), p.fix.clone(), s.hands.withdrawn.lock().unwrap().len()), (true, None, 1));
+        // One the user pressed for goes on.
+        assert!(resolve(&s.prs, &s, SHOP, "mac", 2 * 60_000).unwrap().1);
+        let p = s.at("a1", "failing", 3);
+        assert!(!p.ready_for_user() && p.fix.is_some() && s.hands.withdrawn.lock().unwrap().len() == 1);
+    }
+
+    /// Whatever keeps the tower from asking, the merge card is there: at the first failure, and where the second try would come.
+    #[test]
+    fn r24_where_nobody_is_asked_the_card_comes() {
+        type Setup = (&'static str, fn(&mut Shop), usize);
+        let cases: [Setup; 5] = [
+            // (A file that can't be read is off: `config::repairs_checks`.)
+            ("the switch is off", |s| *s.on.lock().unwrap() = false, 0),
+            ("its session is gone", |s| s.hands.alive = vec![], 0),
+            ("and one could be started", |s| (s.hands.alive, s.hands.can_start) = (vec![], true), 0),
+            ("and the disk is full", |s| (s.hands.alive, s.hands.can_start, s.hands.room) = (vec![], true, Some("9 GB free".into())), 0),
+            ("and others are there", |s| (s.hands.alive, s.hands.other, s.hands.idle) = (vec!["t9".into()], Some(("t9".into(), "other".into())), Some(("t9".into(), "other".into()))), 0),
+        ];
+        for (n, (name, set, told)) in cases.into_iter().enumerate() {
+            let mut s = Shop::new(&format!("checks-nobody-{n}"), true);
+            s.at("a1", "passing", 0);
+            set(&mut s);
+            for min in [1, 2, 60, 600] {
+                let p = s.at("a1", "failing", min);
+                assert!(p.ready_for_user() && fixes::for_press(&p) == Some(CHECKS), "{name}, {min} min");
+            }
+            assert_eq!((s.told(), s.hands.started.lock().unwrap().len()), (told, 0), "{name}");
+            // The same once its first repair didn't do it.
+            let mut s = Shop::new(&format!("checks-nobody-again-{n}"), true);
+            assert!(!s.at("a1", "failing", 0).ready_for_user());
+            set(&mut s);
+            for min in [10, 11, 60, 600] {
+                let p = s.at("a2", "failing", min);
+                assert!(p.ready_for_user() && fixes::for_press(&p) == Some(CHECKS), "{name}, again, {min} min");
+            }
+            assert_eq!((s.told(), s.hands.started.lock().unwrap().len()), (1, 0), "{name}, again");
+        }
+        // It ended between the look and the asking: nobody is started for it then either.
+        let mut s = Shop::new("checks-nobody-late", true);
+        *s.shows.lock().unwrap() = None;
+        s.at("a1", "failing", 0);
+        *s.shows.lock().unwrap() = Some(vec![run("CI / test", Came::Failed, "Run npm test")]);
+        (s.hands.alive, s.hands.can_start, s.hands.idle) = (vec![], true, Some(("t9".into(), "other".into())));
+        let p = s.prs.get(SHOP).unwrap();
+        let p = Pr { failed: Some(failed::read(p.failed.as_ref().unwrap(), &p, s.runs(&p).ok(), 0)), ..p };
+        assert!(s.prs.swap(SHOP, |_| true, |q| q.failed = p.failed.clone()));
+        let fix = claim_and_ask(&s.prs, &None, &p, CHECKS, 1, &s, 0, false).unwrap();
+        assert_eq!((fix.back.as_deref(), s.told(), s.hands.started.lock().unwrap().len()), (Some("nobody could be asked to fix it (its session can't be reached)"), 0, 0));
+        // The user's press opens a session, whatever the disk says; its second try is asked of that one.
+        let mut s = Shop::new("checks-nobody-press", true);
+        (s.hands.alive, s.hands.can_start, s.hands.room) = (vec!["t77".into()], true, Some("9 GB free".into()));
+        let p = s.at("a1", "failing", 0);
+        assert_eq!(fixes::line(&p).as_deref(), Some("Not repaired: its session can't be reached, and nobody else was asked. Yours to look at."));
+        assert!(resolve(&s.prs, &s, SHOP, "mac", 60_000).unwrap().1);
+        assert!(s.hands.started.lock().unwrap()[0].2.contains("It isn't your PR"));
+        s.at("a2", "failing", 9);
+        assert_eq!(s.hands.told.lock().unwrap().iter().map(|(a, _)| a.as_str()).collect::<Vec<_>>(), ["t77"]);
+    }
+
+    /// Its session ended before it read the notice: that is taken back, and the card is there at that look.
+    #[test]
+    fn r24_a_notice_its_session_never_reads_ends_too() {
+        let mut s = Shop::new("checks-unread-gone", true);
+        s.hands.busy = vec!["t5".into()];
+        let id = s.at("a1", "failing", 0).fix.unwrap().queued.unwrap();
+        // It is at work, or Herdr doesn't answer for a moment: the notice waits.
+        s.hands.alive = vec![];
+        assert!(!s.at("a1", "failing", 300).ready_for_user() && s.hands.withdrawn.lock().unwrap().is_empty());
+        s.hands.left_over.lock().unwrap().push(id);
+        let p = s.at("a1", "failing", 301);
+        assert_eq!((p.ready_for_user(), back(&p), s.hands.withdrawn.lock().unwrap().clone()), (true, Some(NOBODY), vec![id]));
+        // There again, it isn't asked again: that is the user's to say.
+        s.hands.alive = vec!["t5".into()];
+        assert!(s.at("a1", "failing", 302).ready_for_user() && s.told() == 1);
+        assert!(resolve(&s.prs, &s, SHOP, "mac", 303 * 60_000).unwrap().1 && s.told() == 2);
+        // The tower ended while it asked, and GitHub says nothing since: nobody has it.
+        let s = Shop::new("checks-asking-silent", true);
+        *s.shows.lock().unwrap() = None;
+        s.prs.put(cart("a1", "failing"), "update");
+        let claim = Fix { asking: Some(1), ..Fix::claim(&s.prs.get(SHOP).unwrap(), CHECKS, 1, 0) };
+        assert!(s.prs.swap_fix(SHOP, &None, Some(claim)));
+        for min in [5, 6] {
+            assert!(!s.at("a1", "failing", min).ready_for_user());
+        }
+        let p = s.at("a1", "failing", 7);
+        assert!(p.ready_for_user() && back(&p).unwrap().starts_with("the tower stopped before it had asked anybody"));
+    }
+
+    /// At a press: its own session, else one that is free, else a new one; never whoever happens to be there.
+    #[test]
+    fn r24_a_press_goes_to_its_session_a_free_one_or_a_new_one() {
+        let named = |a: &str| Some((a.to_string(), "other".to_string()));
+        for (name, alive, idle, to) in [("own", vec!["t5", "t9"], named("t9"), "t5"), ("free", vec!["t8", "t9"], named("t9"), "t9"), ("new", vec!["t8"], None, "t77")] {
+            let mut s = Shop::new(&format!("checks-press-{name}"), false);
+            (s.hands.alive, s.hands.other, s.hands.idle, s.hands.can_start) = (alive.into_iter().map(String::from).collect(), named("t8"), idle, true);
+            s.at("a1", "failing", 0);
+            assert_eq!(resolve(&s.prs, &s, SHOP, "mac", 60_000).unwrap().0.fix.unwrap().to, to, "{name}");
+        }
+        // The one that resolved its conflicts isn't asked about its checks for that.
+        let mut s = Shop::new("checks-press-conflicts", false);
+        s.hands.alive = vec!["t5".into(), "t8".into()];
+        s.at("a1", "failing", 0);
+        let was = Fix { what: "conflicts".into(), to: "t8".into(), head_asked: "a1".into(), back: Some("it said no".into()), ..Default::default() };
+        assert!(s.prs.swap_fix(SHOP, &None, Some(was)));
+        assert_eq!(resolve(&s.prs, &s, SHOP, "mac", 60_000).unwrap().0.fix.unwrap().to, "t5");
+    }
+
+    #[test]
+    fn r24_a_free_session_has_no_role_and_nothing_to_do() {
+        let seen = |status: &str| crate::missions::seen_of(&serde_json::json!({ "address": "t9", "status": status, "where": "cart / api", "name": "api" }), None, None).unwrap();
+        let t = |labels: serde_json::Value| serde_json::json!({ "address": "t9", "name": "api", "labels": labels });
+        let plain = t(serde_json::json!({ "tower.name": "api" }));
+        assert!(free(&plain, &seen("idle"), false) && free(&plain, &seen("done"), false) && !free(&plain, &seen("idle"), true));
+        for status in ["working", "blocked", "error", "starting"] {
+            assert!(!free(&plain, &seen(status), false), "{status}");
+        }
+        for role in ["reviewer", "planner", "home"] {
+            assert!(!free(&t(serde_json::json!({ "tower.role": role })), &seen("idle"), false), "{role}");
+        }
+        assert!(!free(&t(serde_json::json!({ "tower.test": "1" })), &seen("idle"), false));
+        assert!(!free(&serde_json::json!({ "address": "vps/t9", "name": "api" }), &seen("idle"), false), "its labels can't be seen");
+        let job = crate::missions::Seen { job: Some(crate::running::Shown::default()), ..seen("done") };
+        assert!(!free(&plain, &job, false));
+    }
+
+    /// Run again on the same commit between two looks, it is another run: read anew, asked about and pressed for as one that failed.
+    #[test]
+    fn r24_run_again_on_the_same_commit_it_is_read_again() {
+        for on in [false, true] {
+            let s = Shop::new(&format!("checks-again-{on}"), on);
+            let show = |which: &str, came: Came, min: u64| {
+                *s.shows.lock().unwrap() = Some(vec![run("CI / test", came, "Run npm test")]);
+                let mut p = cart("a1", "failing");
+                p.checks.which = vec![which.into()];
+                s.prs.put(p, "update");
+                tick(&s.prs, &s, min * 60_000);
+                s.prs.get(SHOP).unwrap()
+            };
+            let p = show("10:00 7", Came::Never, 0);
+            assert!(p.ready_for_user() && resolve(&s.prs, &s, SHOP, "mac", 1).is_err());
+            for min in 1..4 {
+                assert!(show("10:00 7", Came::Never, min).ready_for_user());
+            }
+            assert_eq!(*s.reads.lock().unwrap(), 1, "once for each run");
+            let p = show("11:00 8", Came::Failed, 600);
+            assert_eq!((p.checks_line().as_str(), *s.reads.lock().unwrap(), s.told()), ("1 check failing: CI / test", 2, on as usize));
+            assert_eq!(p.ready_for_user(), !on);
+            assert_eq!(resolve(&s.prs, &s, SHOP, "mac", 601 * 60_000).unwrap().1, !on);
+            assert_eq!(s.told(), 1);
+        }
+    }
+
+    #[test]
+    fn r24_nobody_is_asked_about_what_never_ran_or_cant_be_read() {
+        let s = Shop::new("checks-never", true);
+        *s.shows.lock().unwrap() = Some(vec![run("CI / test", Came::Never, "GitHub never started it")]);
+        let p = s.at("a1", "failing", 0);
+        assert!(p.ready_for_user() && s.told() == 0 && p.checks_line() == "CI / test never ran: GitHub never started it");
+        assert!(resolve(&s.prs, &s, SHOP, "mac", 1).unwrap_err().to_string().contains("never ran: GitHub never started it"));
+        // GitHub is silent: three looks, then the card as ever. What comes late is said on it, and takes it away no more.
+        let s = Shop::new("checks-silent", true);
+        *s.shows.lock().unwrap() = None;
+        for n in 1..=3 {
+            assert_eq!(s.at("a1", "failing", 0).ready_for_user(), n == 3);
+        }
+        assert_eq!((s.at("a1", "failing", 1).checks_line().as_str(), *s.reads.lock().unwrap()), ("1 check failing: CI / test", 3));
+        *s.shows.lock().unwrap() = Some(vec![run("CI / test", Came::Failed, "Run npm test")]);
+        let p = s.at("a1", "failing", 6);
+        assert!(p.ready_for_user() && s.told() == 0 && fixes::for_press(&p) == Some(CHECKS));
+        assert!(resolve(&s.prs, &s, SHOP, "mac", 7 * 60_000).unwrap().1);
+        // Not handed to the user yet: its session is still at it, and sees its checks itself.
+        let s = Shop::new("checks-early", true);
+        s.prs.put(Pr { waiting: false, ..cart("a1", "failing") }, "update");
+        tick(&s.prs, &s, 0);
+        assert_eq!((s.told(), *s.reads.lock().unwrap()), (0, 0));
+        // Nor once it is at work on it again.
+        s.at("a1", "failing", 1);
+        s.prs.put(Pr { waiting: false, ..cart("a2", "failing") }, "update");
+        tick(&s.prs, &s, 2 * 60_000);
+        assert_eq!(*s.reads.lock().unwrap(), 1);
+        // The user's "Merge all" is on it, which asks by itself.
+        let mut s = Shop::new("checks-chain", true);
+        s.hands.chain = vec![SHOP.into()];
+        s.at("a1", "failing", 0);
+        assert_eq!(s.told(), 0);
+        assert!(resolve(&s.prs, &s, SHOP, "mac", 1).is_err());
+    }
+
+    #[test]
+    fn r24_what_happens_while_it_is_asked_counts() {
+        // Pushed to while the log was read: the lines are of another commit by now, nobody is told them.
+        let s = Shop::new("checks-moved", true);
+        *s.meanwhile.lock().unwrap() = Some(Box::new(|prs: &Prs| prs.put(cart("a2", "pending"), "update")));
+        let p = s.at("a1", "failing", 0);
+        assert_eq!((s.told(), p.fix.clone(), p.head_sha.as_str()), (0, None, "a2"));
+        assert!(p.failed.unwrap().asked.is_empty());
+        // Or while GitHub was asked what they did: that was the commit before.
+        for on in [true, false] {
+            let s = Shop::new("checks-moved-early", on);
+            *s.reading.lock().unwrap() = Some(Box::new(|prs: &Prs| prs.put(cart("a2", "failing"), "update")));
+            let p = s.at("a1", "failing", 0);
+            assert!(s.told() == 0 && p.head_sha == "a2" && p.failed.is_none_or(|f| f.sha == "a2" && f.runs.is_none()), "{on}");
+        }
+        // Its session can't: said while its checks run again too, and it is the user's.
+        let s = Shop::new("checks-cant", true);
+        s.at("a1", "failing", 0);
+        s.at("a1", "pending", 1);
+        let p = cant_fix(&s.prs, SHOP, "it fails on dev too", "t5").unwrap();
+        assert_eq!(back(&p), Some("its session can't repair it: it fails on dev too"));
+        let p = s.at("a1", "failing", 5);
+        assert_eq!((fixes::line(&p).as_deref(), p.ready_for_user(), s.told()), (Some("Not repaired: its session can't repair it: it fails on dev too. Yours to look at."), true, 1));
+        // Said unasked, or before the switch went off: what is with the user stays there, with its reason.
+        let s = Shop::new("checks-cant-unasked", false);
+        s.at("a1", "failing", 0);
+        cant_fix(&s.prs, SHOP, "the service is down", "t5").unwrap();
+        for min in 1..3 {
+            let p = s.at("a1", "failing", min);
+            assert_eq!((back(&p), p.ready_for_user()), (Some("its session can't repair it: the service is down"), true));
+        }
+        // Asked, and an older copy written over it: neither the repair nor the count is lost.
+        let s = Shop::new("checks-older", true);
+        let old = cart("a1", "failing");
+        let p = s.at("a1", "failing", 0);
+        s.prs.put(Pr { title: "from before".into(), ..old }, "update");
+        let now = s.prs.get(SHOP).unwrap();
+        assert_eq!((now.fix, now.failed), (p.fix, p.failed));
+        // It pushed before it read the notice: that stands, for the new commit, as the first try.
+        let mut s = Shop::new("checks-follow", true);
+        s.hands.busy = vec!["t5".into()];
+        s.at("a1", "failing", 0);
+        let p = s.at("a2", "failing", 5);
+        assert_eq!((s.told(), p.failed.unwrap().asked, p.fix.unwrap().head_asked), (1, vec!["a2".to_string()], "a2".to_string()));
+        // So too when the user pressed for it.
+        let mut s = Shop::new("checks-follow-press", false);
+        s.hands.busy = vec!["t5".into()];
+        s.at("a1", "failing", 0);
+        resolve(&s.prs, &s, SHOP, "mac", 60_000).unwrap();
+        let p = s.at("a2", "failing", 5);
+        assert_eq!((s.told(), p.failed.unwrap().asked, p.fix.unwrap().head_asked), (1, vec!["a2".to_string()], "a2".to_string()));
+        // A draft in between, and ready again on the commit it was asked about: the user's, said as what it is.
+        let s = Shop::new("checks-draft", true);
+        s.at("a1", "failing", 0);
+        s.prs.put(Pr { draft: true, ..cart("a1", "failing") }, "update");
+        tick(&s.prs, &s, 60_000);
+        assert!(s.prs.get(SHOP).unwrap().fix.is_none());
+        let p = s.at("a1", "failing", 2);
+        assert!(p.ready_for_user() && s.told() == 1);
+        assert_eq!(fixes::line(&p).as_deref(), Some("Not repaired: CI / test still fails, and its session was asked about this commit already. Yours to look at."));
+    }
+
+    /// The tower ended between noting that it asks and asking: asked once it is back.
+    #[test]
+    fn r24_a_restart_while_asking_is_made_good() {
+        let s = Shop::new("checks-restart", true);
+        s.prs.put(cart("a1", "failing"), "update");
+        tick(&s.prs, &s, 0);
+        s.hands.told.lock().unwrap().clear();
+        let p = s.prs.get(SHOP).unwrap();
+        let claim = Fix { asking: Some(1), ..Fix::claim(&p, CHECKS, 1, 0) };
+        assert!(s.prs.swap_fix(SHOP, &p.fix, Some(claim)));
+        tick(&s.prs, &s, fixes::START_MS - 1);
+        assert_eq!(s.told(), 0, "the session it was starting may still come up");
+        tick(&s.prs, &s, fixes::START_MS);
+        let p = s.prs.get(SHOP).unwrap();
+        assert_eq!((s.told(), p.fix.unwrap().tries, p.failed.unwrap().asked), (1, 1, vec!["a1".to_string()]));
     }
 }
