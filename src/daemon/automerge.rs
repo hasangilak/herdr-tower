@@ -3470,8 +3470,8 @@ pub(super) mod tests {
     }
 
     /// An auth change its reviewer vouches for, and a break that goes in with
-    /// the PR that adapts it, are wider than before too: neither goes in, nor
-    /// draws the other in, before the user has answered.
+    /// the PRs that adapt it, are wider than before too: neither goes in
+    /// before the user has answered.
     #[test]
     fn nothing_vouched_for_goes_in_before_the_card_is_answered() {
         let low = "[prs]\nauto_merge_low_risk = true\n";
@@ -3492,11 +3492,12 @@ pub(super) mod tests {
         let m = by_settings(&prs, dir);
         m.tick();
         m.tick();
-        assert_eq!(prs.get("o/app#12").unwrap().state, "open", "the break waits for the answer");
+        // (#13 is low-risk, so it goes in as before; one that is the user's to merge holds nobody it needs.)
+        assert_eq!(["o/app#12", "o/app#13"].map(|k| prs.get(k).unwrap().state), ["open", "merged"], "the break waits for the answer");
         std::fs::write(dir.join("config.toml"), "[prs]\nauto_merge = true\n").unwrap();
         m.tick();
         m.tick();
-        assert_eq!(prs.get("o/app#12").unwrap().state, "merged");
+        assert_eq!(["o/app#12", "o/app#13"].map(|k| prs.get(k).unwrap().state), ["merged", "merged"]);
     }
 
     /// They had low-risk PRs merged before: those go on, and nothing wider.
