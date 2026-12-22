@@ -568,6 +568,13 @@ impl Panel {
         });
     }
 
+    /// "Resolve …?" as it stands above a space's cards, with what it would end once that is known.
+    #[cfg(test)]
+    pub(super) fn asks_to_resolve(&mut self, space: &str, preview: Option<serde_json::Value>, cx: &mut Context<Self>) {
+        self.full.as_mut().unwrap().resolve = Some(ResolveAsk { space: space.to_string(), preview });
+        cx.notify();
+    }
+
     /// The user's word: `tower space resolve` (`force`: though a session
     /// there works or waits), then back to every space with what it did.
     fn resolve_space(&mut self, space: &str, force: bool, cx: &mut Context<Self>) {
@@ -630,6 +637,7 @@ impl Panel {
         };
         Some(
             v_flex()
+                .debug_selector(|| "resolve-asks".into())
                 .w_full()
                 .p(px(16.0))
                 .gap(px(10.0))
@@ -877,8 +885,8 @@ impl Panel {
         let queue: Vec<Decision> = all.iter().filter(|d| d.live() && d.in_space(name)).cloned().collect();
         let cards = self.queue_items(&queue, false, &|n| format!("{n} more waiting here"), "Nothing needs you here.", cx);
         let waits = self.answers_waiting(Some(name), cx);
-        let label = self.queue_label("Needs you", cx);
-        if before || !queue.is_empty() || !waits.is_empty() {
+        let label = self.queue_label("Needs you", &queue, cx);
+        if before || !queue.is_empty() || !waits.is_empty() || self.over.is_some() {
             items.push(v_flex().w_full().gap(px(10.0)).child(label).children(cards).children(waits).into_any_element());
         }
         // What the user put on hold here: listed, not counted.
@@ -1026,7 +1034,8 @@ impl Panel {
         if options {
             top.extend(switched);
         }
-        top.extend([asks, goal_form, said].into_iter().flatten());
+        // (What comes by itself stands under the cards, so it doesn't push them.)
+        top.extend([asks, goal_form].into_iter().flatten());
         let mut rest: Vec<AnyElement> = vec![];
         if !plan.is_empty() {
             rest.push(self.folded("space:plan", plan_line, block(plan), cx));
@@ -1047,11 +1056,11 @@ impl Panel {
         // Side by side when both have room, as All spaces has it.
         if self.full.as_ref().map(|f| f.pane_w).unwrap_or(900.0) >= super::window::TWO_COLUMNS {
             let col = |parts: Vec<AnyElement>| v_flex().flex_1().min_w_0().gap(px(20.0)).children(parts);
-            let left = [closing, yours, sessions].into_iter().flatten().collect();
+            let left = [yours, said, closing, sessions].into_iter().flatten().collect();
             let right = [brief, goal].into_iter().flatten().chain(rest).collect();
             top.push(h_flex().w_full().gap(px(22.0)).items_start().child(col(left)).child(col(right)).into_any_element());
         } else {
-            top.extend([closing, yours, sessions, brief, goal].into_iter().flatten().chain(rest));
+            top.extend([yours, said, closing, sessions, brief, goal].into_iter().flatten().chain(rest));
         }
         (head, top)
     }

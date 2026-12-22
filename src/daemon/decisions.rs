@@ -77,15 +77,14 @@ pub struct Decisions {
     /// PRs a session ended its turn on before their merge card was made
     /// (under review): the user is told once, when that card comes.
     tell_on_card: Arc<Mutex<std::collections::BTreeSet<String>>>,
-    /// Who pressed what last (`crate::pressed`): an answer that can't have been meant isn't carried out.
+    /// What was pressed too soon lately (`crate::pressed`): an answer that can't have been meant isn't carried out.
     presses: Arc<Mutex<crate::pressed::Presses>>,
-    /// Since when each open decision offers just these answers (`pressed::now`); none: since before this run.
-    offers: Arc<Mutex<std::collections::HashMap<String, u64>>>,
-    /// The same by the clock on the wall, for what the user said (`asked_since`); a hold's end doesn't move it.
+    /// Since when each open decision asks just this, with these answers (`asked_since`); none: since before this run.
+    /// A hold's end doesn't move it.
     asked: Arc<Mutex<std::collections::HashMap<String, u64>>>,
 }
 
-/// What a decision offers to press: its question, and its answers in their order.
+/// What a decision asks: its question, and its answers in their order.
 fn offer(d: &Decision) -> (&str, Vec<&str>) {
     (d.title.as_str(), d.options.iter().map(|o| o.label.as_str()).collect())
 }
@@ -109,7 +108,6 @@ impl Decisions {
             gone_grace_ms: crate::reopen::GRACE_MS,
             tell_on_card: Arc::default(),
             presses: Arc::default(),
-            offers: Arc::default(),
             asked: Arc::default(),
         }
     }
@@ -196,13 +194,6 @@ impl Decisions {
             let review_held = std::mem::take(&mut b.review_held);
             if *b != before {
                 self.save(&b);
-                let mut offers = lock(&self.offers);
-                offers.retain(|id, _| b.open.iter().any(|d| d.id == *id));
-                for d in &b.open {
-                    if before.open.iter().find(|o| o.id == d.id).is_none_or(|o| offer(o) != offer(d) || (o.held() && !d.held())) {
-                        offers.insert(d.id.clone(), crate::pressed::now());
-                    }
-                }
                 let mut asked = lock(&self.asked);
                 asked.retain(|id, _| b.open.iter().any(|d| d.id == *id));
                 for d in &b.open {
@@ -216,6 +207,7 @@ impl Decisions {
                 s.decisions = list;
                 s.decisions_count = count;
                 s.decisions_held = held;
+                s.decisions_over = over_views(&b, now);
             });
             // One opened, closed, held or back: each mission counts what its
             // space needs (`needs`), so the missions are looked at now, not
@@ -1035,58 +1027,31 @@ fn tapped(body: &Value) -> bool {
 impl Decisions {
     /// Whether an answer was meant for this card (`crate::pressed`): `target`
     /// is a decision, a question set or a PR; `body` as it was sent, with who
-    /// sends it (`by`) and how long the card stood still for them
-    /// (`shown_ms`). `tells`: a phone whose app says so with its answers, or
-    /// the words of what was tapped (`auth::Device::tells`): nothing is
-    /// guessed for it. Taken, the card is the sender's last one.
+    /// sends it (`by`) and how long the card stood still for them (`shown_ms`).
     pub fn meant(&self, target: &str, body: &Value) -> Result<(), Refused> {
-        let by = body["by"].as_str().unwrap_or("").trim().to_string();
-        let d = self.card_of(target);
-        let card = d.as_ref().map_or(target, |d| d.id.as_str());
-        let now = crate::pressed::now();
-        let mut presses = lock(&self.presses);
-        // A merge is always a tap. Its button came up for this very PR when its token was given out (`token_ms`):
-        // that is what counts, not when the one before it was merged. (The app's own sheet takes no tap for
-        // 600 ms after its look, and has no Merge button on a refusal: what it lets through goes in here too.)
+        // A merge is always a tap. Its button came up for this very PR when its token was given out (`token_ms`),
+        // for an app that doesn't say how long. (The app's own sheet takes no tap for 600 ms after its look, and
+        // has no Merge button on a refusal: what it lets through goes in here too.)
         let merge = target.contains('#');
         if !merge && !tapped(body) {
-            if !by.is_empty() {
-                presses.left(&by, card, now);
-            }
             return Ok(());
         }
-        let risky = d.as_ref().is_some_and(|d| {
-                d.kind == decisions::Kind::Merge || d.scores.as_ref().is_some_and(|s| s.risk == crate::scoring::Risk::High) || crate::stakes::does(d).iter().any(|w| *w != "unsure")
-            });
+        let by = body["by"].as_str().unwrap_or("").trim();
+        let d = self.card_of(target);
+        let card = d.as_ref().map_or(target, |d| d.id.as_str());
         // The question and the answer's words, as the card has them now.
         let asked = d.as_ref().map(|d| d.title.as_str());
         let words = d.as_ref().and_then(|d| d.options.get(body["choice"].as_u64()? as usize)).map(|o| o.label.as_str());
         let press = crate::pressed::Press {
-            by: &by,
+            by,
             card,
             what: if merge { target.to_string() } else { json!([body.get("choice"), body.get("answers"), body.as_array(), asked, words]).to_string() },
             shown_ms: body.get("shown_ms").and_then(Value::as_u64).or(body["token_ms"].as_u64().filter(|ms| *ms < 600)),
-            guess: !merge && by.starts_with("phone:") && body["tells"] != json!(true),
-            since: lock(&self.offers).get(card).copied(),
-            risky,
         };
-        presses.take(&press, now).map_err(|soon| {
+        lock(&self.presses).take(&press, crate::pressed::now()).map_err(|soon| {
             eprintln!("[decisions] {card}: an answer from {by} not carried out: its card was up {} ms, {} at least", soon.shown_ms, soon.need_ms);
             Refused::Soon(soon)
         })
-    }
-
-    /// `by` took this card away (dismissed, on hold): what stands in its place is new to them.
-    pub fn left(&self, target: &str, by: &str) {
-        let card = self.card_of(target).map_or(target.to_string(), |d| d.id);
-        lock(&self.presses).left(by, &card, crate::pressed::now());
-    }
-
-    /// Every card has stood there for a while, and nobody pressed anything lately.
-    #[cfg(test)]
-    pub fn stood(&self) {
-        *lock(&self.presses) = Default::default();
-        lock(&self.offers).clear();
     }
 
     /// The open decision that is `target`, asks it or merges it.
@@ -1523,6 +1488,16 @@ impl Decisions {
 }
 
 /// A decision that is over, written down (kind `decision`, for the record).
+/// How long a decision that closed is still named in the state.
+const OVER_MS: u64 = 60_000;
+
+/// What closed in the last minute, newest first, and by whom.
+fn over_views(book: &Book, now: u64) -> Vec<Value> {
+    let mut over: Vec<&Decision> = book.closed.iter().filter(|d| d.closed_ms.is_some_and(|at| now.saturating_sub(at) < OVER_MS)).collect();
+    over.sort_by_key(|d| std::cmp::Reverse(d.closed_ms));
+    over.into_iter().take(20).map(|d| json!({ "id": d.id, "state": d.state.word(), "by": d.by, "answer": d.answer, "closed_ms": d.closed_ms })).collect()
+}
+
 /// The open decisions on hold as the state carries them, newest hold first.
 fn held_views(book: &Book, muted: &[String]) -> Vec<Value> {
     // The tower's own holds (a merge raise waiting for its merge card) are no one's to see: the card is what shows.
@@ -1833,6 +1808,29 @@ pub(super) mod tests {
         lock(&d.asked).clear();
         let c = d.get(&r.id).unwrap();
         assert_eq!(since(&r.id), Some(c.again.unwrap().at_ms));
+    }
+
+    /// A window that still shows a card says what became of it: who answered it, and with what.
+    #[test]
+    fn what_closed_just_now_is_named_with_who_closed_it() {
+        let s = shared();
+        let d = Decisions::telling(s.clone(), || Level::Decisions);
+        let [a, b, c] = ["Ship the release?", "Tabs or a sidebar?", "Rename the guide?"].map(|t| d.raise(raise("Shop", "t1", t)).0.id);
+        assert!(s.get().decisions_over.is_empty());
+        d.change(|book, _| book.note_by(&a, "phone:p1"));
+        d.change(|book, now| book.answered(&a, "Yes", now));
+        d.dismiss(&b).unwrap();
+        let over = |s: &Shared| s.get().decisions_over.iter().map(|v| (v["id"].as_str().unwrap().to_string(), v["state"].as_str().unwrap().to_string(), v["by"].as_str().unwrap().to_string(), v["answer"].as_str().unwrap().to_string())).collect::<Vec<_>>();
+        let mut now = over(&s);
+        now.sort();
+        let mut is = vec![(a.clone(), "answered".to_string(), "phone:p1".to_string(), "Yes".to_string()), (b, "dismissed".into(), String::new(), String::new())];
+        is.sort();
+        assert_eq!(now, is);
+        assert!(!over(&s).iter().any(|o| o.0 == c), "it is open");
+        // A minute later it is no news any more.
+        let book = lock(&d.book).clone();
+        let at = book.closed.iter().filter_map(|x| x.closed_ms).max().unwrap();
+        assert_eq!((over_views(&book, at + OVER_MS - 5_000).len(), over_views(&book, at + OVER_MS).len()), (2, 0));
     }
 
     /// On hold: listed apart (the state's `decisions_held`, `tower

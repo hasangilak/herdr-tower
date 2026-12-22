@@ -553,13 +553,15 @@ impl Panel {
         let answers = self.card_answers(d, cx);
 
         let mut body: Vec<AnyElement> = vec![self.card_top(d, set.as_ref().zip(step), here, now, cx)];
-        body.extend(match (&set, d.kind) {
+        let words = match (&set, d.kind) {
             _ if !lines.is_empty() => self.merge_words(d, &lines, open, cx),
             (Some(set), _) => self.ask_words(d, set, step.unwrap_or(0), open, cx),
             _ => self.plain_words(d, open),
-        });
+        };
+        body.push(self.room("words", 10.0, words, cx));
         if let Some(why) = self.tower.read(cx).deck.trouble(&d.id) {
-            body.push(cstat(sentence(why), true));
+            let id = format!("trouble-{}", d.id);
+            body.push(div().debug_selector(move || id).child(cstat(sentence(why), true)).into_any_element());
         }
         if !answers.is_empty() {
             body.push(self.answers_el(d, &answers, cx));
@@ -592,7 +594,11 @@ impl Panel {
             .text_color(g.muted)
             .children(of.map(|t| div().flex_none().px(px(8.0)).rounded_full().bg(fill(PALE)).text_color(rgb(NAVY)).text_size(px(11.5)).font_weight(FontWeight::BOLD).child(t)))
             .when(!here && !d.space.is_empty(), |el| el.child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).text_color(g.text).child(d.space.clone())))
-            .child(div().flex_none().child(small.join(" · ")))
+            // (With news, that is said in place of how long it waits.)
+            .child(match self.news_word(cx) {
+                Some(news) => news,
+                None => div().flex_none().child(small.join(" · ")).into_any_element(),
+            })
             .children(stake_word(d).map(|w| div().flex_none().font_weight(FontWeight::SEMIBOLD).text_color(rgb(ROSE)).child(w)))
             .child(div().flex_1())
             .child(self.hold_mark(d, cx))
@@ -743,18 +749,21 @@ impl Panel {
             return merge_answers(&lines, self.merge_acts(d, cx));
         }
         if let Some(set) = self.set_of(d, cx) {
-            return self.set_answers(&set);
+            return self.set_answers(&set, cx);
         }
         if d.kind == Kind::Blocked {
             return super::home::blocked_address(d).map(|a| Answer::new("Show it in Herdr", Press::Show(a)).pick(true)).into_iter().collect();
         }
-        shown_order(d).into_iter().map(|i| Answer::new(&d.options[i].label, Press::Option(i)).pick(d.options[i].pick).why(&d.options[i].why)).collect()
+        let mut order = shown_order(d);
+        // (Where they stood when the card came up, whichever the tower would pick by now.)
+        order.sort_by_key(|i| self.held_place(d, &d.options[*i].label).unwrap_or(usize::MAX));
+        order.into_iter().map(|i| Answer::new(&d.options[i].label, Press::Option(i)).pick(d.options[i].pick).why(&d.options[i].why)).collect()
     }
 
     /// A question set's answers on the question showing: the tower's three
     /// (its pick first) and the dialog's own that they don't cover; the
     /// dialog's own alone while the tower still works on its three.
-    fn set_answers(&mut self, set: &QuestionSet) -> Vec<Answer> {
+    fn set_answers(&mut self, set: &QuestionSet, cx: &gpui::App) -> Vec<Answer> {
         let t = self.step_of(set);
         let keys = self.ask_keys(set);
         let recs = set.recommendations.as_ref().and_then(|r| r.iter().find(|r| r.tab == t)).filter(|r| !r.options.is_empty());
@@ -763,9 +772,10 @@ impl Panel {
             // The review, or a set of one that is over.
             return keys.into_iter().map(|k| Answer::new(if k == Key::Submit { "Send" } else { "Change" }, Press::Ask(k.clone())).pick(k == Key::Submit)).collect();
         };
+        let late = self.late_pick(set, t, cx);
         let own = |i: usize| {
             let o = &tab.options[i];
-            Answer { tick: tab.multi.then(|| matches!(&chosen, Choice::Opts(v) if v.contains(&i))), ..Answer::new(&o.label, Press::Ask(Key::Opt(i))).why(&o.description) }
+            Answer { pick: late.as_ref().is_some_and(|l| l.trim().eq_ignore_ascii_case(o.label.trim())), tick: tab.multi.then(|| matches!(&chosen, Choice::Opts(v) if v.contains(&i))), ..Answer::new(&o.label, Press::Ask(Key::Opt(i))).why(&o.description) }
         };
         let mut out: Vec<Answer> = vec![];
         for k in keys {
@@ -835,7 +845,9 @@ impl Panel {
                 ;
             // Never the second click of a double one, however late it is handled (macOS counts them by when they were made); ticks take each.
             let what = format!("{}\u{1e}{:?}", a.label, a.press);
-            let el = self.stands_for(if ticks { Takes::Each } else { Takes::Once }, el, format!("answer-{}-{i}", d.id), (i < 9).then_some(i), what, cx, move |this, cx| this.press_answer(&d2, i, press.clone(), cx));
+            // Of a merge only the first click of a series: the second half of a double one never merges, though its first came too early.
+            let takes = if ticks { Takes::Each } else if matches!(a.press, Press::Merge(_)) { Takes::First } else { Takes::Once };
+            let el = self.stands_for(takes, el, format!("answer-{}-{i}", d.id), (i < 9).then_some(i), what, cx, move |this, cx| this.press_answer(&d2, i, press.clone(), cx));
             if row {
                 col = col.child(el.w_full());
             } else {
@@ -859,6 +871,10 @@ impl Panel {
     /// The open card `id` still offers what was drawn of it.
     pub(super) fn as_drawn(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
         let Some(d) = self.decisions(cx).into_iter().find(|d| d.id == id && d.yours()) else { return false };
+        let Some((d, news)) = self.as_held(&d, cx) else { return false };
+        if news == super::held::News::Changed {
+            return false;
+        }
         let now = self.offer_of(&d, cx);
         self.shown_face.as_ref().is_some_and(|(drawn, _)| *drawn == now)
     }
@@ -891,7 +907,8 @@ impl Panel {
                 let label = o.label.clone();
                 let rule = model::rule_offer(d, &label);
                 // With what the card showed at that number: the tower refuses it if that changed meanwhile.
-                self.leave(&d.id, label.clone(), rule, model::Send::Answer { target: d.id.clone(), body: json!({ "choice": i, "label": label, "by": "mac" }) }, cx);
+                let body = self.signed(json!({ "choice": i, "label": label }));
+                self.leave(&d.id, label, rule, model::Send::Answer { target: d.id.clone(), body }, cx);
             }
             Press::Ask(key) => {
                 if let Some(set) = self.set_of(d, cx) {
@@ -1186,47 +1203,31 @@ impl Panel {
     pub(super) fn cards(&mut self, queue: &[Decision], here: bool, empty: &str, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let g = glass();
         let now = history::now_ms();
+        let over = self.just_over(queue, cx);
         let focus = self.tower.read(cx).deck.at(queue);
-        let open = model::open_card(queue, focus.as_deref()).cloned();
+        let open = model::open_card(queue, focus.as_deref()).filter(|_| over.is_none()).cloned();
         if let Some(d) = &open {
             // It stays until it is answered or left, whatever comes in.
             self.tower.update(cx, |t, _| t.deck.shows(&d.id));
         }
+        let open = self.holds(open, cx);
         self.shown_open = open.as_ref().map(|d| d.id.clone());
         let face = open.as_ref().map(|d| self.offer_of(d, cx));
         self.in_view.borrow_mut().clear();
         if self.shown_face.as_ref().map(|(f, _)| f) != face.as_ref() {
             self.shown_face = face.map(|f| (f, std::time::Instant::now()));
         }
-        let Some(d) = open else {
-            return if queue.iter().any(|d| d.state == Stage::Answering) { self.on_its_way(queue, cx) } else if empty.is_empty() { vec![] } else { vec![super::home::empty_box(empty)] };
+        let card = match (&open, over) {
+            (_, Some(over)) => over,
+            (Some(d), None) => self.decision_card_new(d, here, now, cx),
+            _ if queue.iter().any(|d| d.state == Stage::Answering) => return self.on_its_way(queue, cx),
+            _ if empty.is_empty() => return vec![],
+            _ => return vec![super::home::empty_box(empty)],
         };
-        let mut items: Vec<AnyElement> = vec![];
-        // Something more urgent came in: said, not put in its place.
-        let first = queue.iter().find(|x| x.yours()).filter(|f| f.id != d.id && f.weight(now) > d.weight(now) && f.first_ms > d.first_ms).cloned();
-        if let Some(f) = first {
-            let (id, title) = (f.id.clone(), row_title(&f, &self.card_lines(&f, cx)));
-            items.push(
-                h_flex()
-                    .id("more-urgent")
-                    .w_full()
-                    .gap(px(8.0))
-                    .px(px(14.0))
-                    .py(px(7.0))
-                    .rounded(px(12.0))
-                    .border_1()
-                    .border_color(rgb(AMBER))
-                    .cursor_pointer()
-                    .text_size(px(13.0))
-                    .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).text_color(rgb(AMBER)).child("More urgent"))
-                    .child(div().flex_1().min_w_0().truncate().child(title))
-                    .on_click(cx.listener(move |this, _, _, cx| this.pick_card(&id, cx)))
-                    .into_any_element(),
-            );
-        }
-        items.push(self.decision_card_new(&d, here, now, cx));
+        // (Nothing that can come or go stands above it: `urgent_line` is in the line over the queue.)
+        let mut items: Vec<AnyElement> = vec![self.spot(card)];
         items.extend(self.on_its_way(queue, cx));
-        let rest: Vec<Decision> = queue.iter().filter(|x| x.yours() && x.id != d.id).cloned().collect();
+        let rest: Vec<Decision> = queue.iter().filter(|x| x.yours() && open.as_ref().is_none_or(|d| x.id != d.id)).cloned().collect();
         if !rest.is_empty() {
             items.push(div().px(px(4.0)).pt(px(6.0)).text_size(px(12.5)).text_color(g.muted).child(if rest.len() == 1 { "1 more after this".to_string() } else { format!("{} more after this", rest.len()) }).into_any_element());
             let mut rows = v_flex().w_full().rounded(px(14.0)).bg(rgba(SOFT)).overflow_hidden();
@@ -1270,6 +1271,35 @@ impl Panel {
             }
         }
         items
+    }
+
+    /// Something more urgent than the open card came into `queue`: said on
+    /// the line that is always there, not put in the card's place, and no
+    /// row of its own that would push the card down.
+    pub(super) fn urgent_line(&self, queue: &[Decision], cx: &mut Context<Self>) -> Option<AnyElement> {
+        let now = history::now_ms();
+        let open = model::open_card(queue, self.tower.read(cx).deck.at(queue).as_deref())?;
+        // An answer of the user's that didn't go: its card is back behind this one.
+        let failed = queue.iter().find(|x| x.yours() && x.id != open.id && self.tower.read(cx).deck.trouble(&x.id).is_some());
+        let (word, colour) = if failed.is_some() { ("Didn’t go through", ROSE) } else { ("More urgent", AMBER) };
+        let urgent = || queue.iter().find(|x| x.yours()).filter(|f| f.id != open.id && f.weight(now) > open.weight(now) && f.first_ms > open.first_ms);
+        let first = failed.or_else(urgent)?;
+        let (id, title) = (first.id.clone(), row_title(first, &self.card_lines(first, cx)));
+        Some(
+            h_flex()
+                .id("more-urgent")
+                .debug_selector(|| "more-urgent".into())
+                .w_full()
+                .gap(px(7.0))
+                .cursor_pointer()
+                .text_size(px(13.0))
+                .line_height(px(20.0))
+                .hover(|s| s.opacity(0.8))
+                .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).text_color(rgb(colour)).child(word))
+                .child(div().flex_1().min_w_0().truncate().text_color(glass().text).child(title))
+                .on_click(cx.listener(move |this, _, _, cx| this.pick_card(&id, cx)))
+                .into_any_element(),
+        )
     }
 
     /// The card with what belongs around it: why it is back from hold, its links, and Hold's field.
@@ -1413,6 +1443,8 @@ impl Panel {
 
     /// Undo on the last answer: nothing is sent, and its card is back.
     pub(super) fn undo_answer(&mut self, id: &str, cx: &mut Context<Self>) {
+        // (Its card comes at once, whatever is being said in the place.)
+        self.over = None;
         self.tower.update(cx, |t, cx| {
             if t.deck.take_back(id) {
                 t.acts.sent.remove(id);
