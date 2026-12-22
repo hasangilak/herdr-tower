@@ -1102,7 +1102,7 @@ pub fn held_back(blocked: Option<&str>, needs_override: bool) -> Option<String> 
 
 /// Branches whose merge ships to production.
 pub fn is_prod(base: &str) -> bool {
-    matches!(base.to_lowercase().as_str(), "main" | "master" | "prod" | "production" | "release" | "live")
+    PROD_BRANCHES.contains(&base.to_lowercase().as_str())
 }
 
 /// Whether a `tower impact` verdict says nothing breaks.
@@ -1218,12 +1218,38 @@ pub fn fetch_files(bin: &Path, repo: &str, number: u64) -> Result<(Vec<String>, 
 /// The repo's default merge method for this user: `--merge`, `--squash` or `--rebase`.
 pub fn merge_method(bin: &Path, repo: &str) -> String {
     let v: Value = gh(bin, &["repo", "view", repo, "--json", "viewerDefaultMergeMethod"]).ok().and_then(|o| serde_json::from_str(&o).ok()).unwrap_or_default();
+    method_flag(&v)
+}
+
+fn method_flag(v: &Value) -> String {
     match v["viewerDefaultMergeMethod"].as_str().unwrap_or("") {
         "SQUASH" => "--squash",
         "REBASE" => "--rebase",
         _ => "--merge",
     }
     .into()
+}
+
+/// The repo's default merge method (as `merge_method`), and its default branch.
+fn repo_facts(bin: &Path, repo: &str) -> Result<(String, String)> {
+    let v: Value = serde_json::from_str(&gh(bin, &["repo", "view", repo, "--json", "viewerDefaultMergeMethod,defaultBranchRef"])?).context("reading gh's answer")?;
+    let main = v["defaultBranchRef"]["name"].as_str().filter(|n| !n.is_empty()).context("it named none")?;
+    Ok((method_flag(&v), main.to_string()))
+}
+
+/// The names a branch that ships to production has (`is_prod`).
+const PROD_BRANCHES: [&str; 6] = ["main", "master", "prod", "production", "release", "live"];
+
+/// Whether the repo has a branch of one of those names. Each is asked for by
+/// name: a list of its branches comes a page at a time.
+fn has_prod_branch(bin: &Path, repo: &str) -> Result<bool> {
+    let (owner, name) = repo.split_once('/').context("not an owner/name")?;
+    let refs: String = PROD_BRANCHES.iter().map(|b| format!(" {b}: ref(qualifiedName: \"refs/heads/{b}\") {{ name }}")).collect();
+    let query = format!("query=query($owner: String!, $name: String!) {{ repository(owner: $owner, name: $name) {{{refs} }} }}");
+    let out = gh(bin, &["api", "graphql", "-f", &query, "-f", &format!("owner={owner}"), "-f", &format!("name={name}")])?;
+    let v: Value = serde_json::from_str(&out).context("reading gh's answer")?;
+    let found = v["data"]["repository"].as_object().context("it said nothing of the repo")?;
+    Ok(found.values().any(|r| r["name"].is_string()))
 }
 
 /// What merging changes on the way: why it didn't go ahead.
@@ -1275,7 +1301,16 @@ pub fn merge_own(bin: &Path, repo: &str, number: u64, sha: &str, base: &str) -> 
 
 fn merge_when(bin: &Path, repo: &str, number: u64, sha: &str, override_failing: bool, own: Option<&str>) -> Result<Pr, Refusal> {
     // Asked first for the tower's own, so nothing stands between its look and its merge.
-    let method = own.map(|_| merge_method(bin, repo));
+    let method = match own {
+        Some(base) => {
+            let (method, main) = repo_facts(bin, repo).map_err(|e| Refusal::Changed(format!("GitHub couldn't say what the repo's main branch is: {e:#}")))?;
+            if main == base && !has_prod_branch(bin, repo).map_err(|e| Refusal::Changed(format!("GitHub couldn't say which branches the repo has: {e:#}")))? {
+                return Err(Refusal::Blocked(format!("{base} is the only branch it ships from (no main or prod branch), so a merge there may be a release")));
+            }
+            Some(method)
+        }
+        None => None,
+    };
     let mut pr = Pr { repo: repo.into(), number, ..Default::default() };
     let v = fetch(bin, repo, number).map_err(|e| Refusal::Failed(format!("Couldn't look at it: {e:#}")))?;
     apply_gh(&mut pr, &v);
@@ -2011,7 +2046,7 @@ impl Prs {
         let Some(c) = pr.validation.iter_mut().flat_map(|v| v.checks.iter_mut()).find(|c| c.on_dev() && c.id.eq_ignore_ascii_case(check.trim())) else {
             bail!("{k} has no check {check:?} left for dev (tower validate {k} shows its checks)");
         };
-        (c.status, c.when) = (crate::prscore::NOT_RUN.into(), String::new());
+        (c.status, c.when, c.overruled) = (crate::prscore::NOT_RUN.into(), String::new(), why.trim().into());
         (c.proof, c.by, c.at_ms) = (format!("{} ({})", crate::prscore::OVERRULED, why.trim()), by.into(), Some(crate::history::now_ms()));
         self.store(pr.clone(), "update", true);
         Ok(pr)
@@ -2196,7 +2231,7 @@ fn planned_onto(pr: &mut Pr, planned: Option<String>, validation: Option<crate::
             if let Some(o) = found {
                 (c.status, c.proof, c.by, c.at_ms) = (o.status.clone(), o.proof.clone(), o.by.clone(), o.at_ms);
                 if o.on_dev() || o.overruled() {
-                    c.when = o.when.clone();
+                    (c.when, c.overruled) = (o.when.clone(), o.overruled.clone());
                 }
             }
         }
@@ -2472,7 +2507,8 @@ D="$(cd "$(dirname "$0")" && pwd)"
 echo "$*" >> "$D/calls.log"
 case "$1 $2" in
   "pr view") f="$D/pr-$3.json"; [ -f "$f" ] && cat "$f" || { echo "no pull requests found" >&2; exit 1; } ;;
-  "repo view") echo '{"viewerDefaultMergeMethod":"SQUASH"}' ;;
+  "repo view") cat "$D/repo.json" 2>/dev/null || echo '{"viewerDefaultMergeMethod":"SQUASH","defaultBranchRef":{"name":"main"}}' ;;
+  "api graphql") cat "$D/branches.json" 2>/dev/null || exit 1 ;;
   "pr diff") f="$D/diff-$3.patch"; [ -f "$f" ] && cat "$f"; true ;;
   "pr merge") sed -i '' 's/"state":"OPEN"/"state":"MERGED"/' "$D/pr-$3.json" ;;
   "pr list") f="$D/list.json"; [ -f "$f" ] && cat "$f" || echo '[]' ;;

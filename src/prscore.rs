@@ -220,6 +220,10 @@ pub struct Check {
     /// session said; it stays so once it was run there. Empty: before the merge.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub when: String,
+    /// The PR's reviewer said it can run before the merge, and how: never
+    /// left for dev again, whatever its session reports of it since.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub overruled: String,
     /// The evidence given with the result: a path, a link, an excerpt of the output, why it wasn't run.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub proof: String,
@@ -242,7 +246,7 @@ impl Check {
 
     /// Its reviewer said it can run before the merge after all (`Prs::holds_after_all`): it isn't put off again.
     pub fn overruled(&self) -> bool {
-        !self.on_dev() && self.proof.starts_with(OVERRULED)
+        !self.overruled.is_empty()
     }
 
     /// It holds the merge: it failed, wasn't run or isn't reported, and
@@ -346,7 +350,7 @@ impl Validation {
         };
         if status == AFTER {
             if c.overruled() {
-                bail!("{} holds the merge: {}. Run it and report it passed or failed", c.short(), c.proof);
+                bail!("{} holds the merge: {OVERRULED} ({}). Run it and report it passed or failed", c.short(), c.overruled);
             }
             crate::into_dev::claim(c, proof)?;
             c.when = AFTER.into();
@@ -452,6 +456,11 @@ const KINDS: &[(&str, &str)] = &[
 
 pub(crate) fn kind_words(kind: &str) -> &'static str {
     KINDS.iter().find(|(k, _)| *k == kind).map(|(_, w)| *w).unwrap_or("on the escalate list")
+}
+
+/// The kinds a score knows, heaviest first.
+pub(crate) fn kinds() -> impl Iterator<Item = &'static str> {
+    KINDS.iter().map(|(k, _)| *k)
 }
 
 fn weight(kind: &str) -> usize {
@@ -826,6 +835,13 @@ pub fn combine(predicted: Option<&Score>, real: &Score, sha: &str) -> Score {
             unplanned.push(r.clone());
             s.from_impact |= k == "breaking" && real.from_impact;
             s.from.extend(real.from.get(k).map(|f| (k.clone(), f.clone())));
+        } else if let Some(f) = guess(real, k)
+            && guess(&s, k).is_some()
+            && let Some(i) = s.flags.iter().position(|x| x == k)
+        {
+            // Found by a word or a path, then and now: what shows it now, not a file it had before.
+            s.reasons[i] = r.clone();
+            s.from.insert(k.clone(), f);
         }
     }
     // Heaviest first, as `hits` orders them.
@@ -860,6 +876,29 @@ pub struct Scored {
     pub score: Option<Score>,
     pub validation: Option<Validation>,
     pub impact: Option<crate::impact::Impact>,
+}
+
+/// Where flag `kind` of `s` comes from, when that is a word or a path (what
+/// the plan declares, and the search for what it breaks, aren't).
+fn guess(s: &Score, kind: &str) -> Option<String> {
+    let i = s.flags.iter().position(|k| k == kind).filter(|_| kind != "breaking")?;
+    let from = s.from.get(kind).cloned().unwrap_or_else(|| crate::into_dev::source_of(&s.reasons[i]).to_string());
+    [crate::into_dev::WORD, crate::into_dev::PATH].contains(&from.as_str()).then_some(from)
+}
+
+/// Ends a reason the PR no longer shows (`say_gone`).
+pub(crate) const GONE: &str = ", not in the PR as it is now";
+
+/// Each reason of `s` that a word or a path gave, and the PR's own title and
+/// files (`real`) no longer show: it stays a flag, and says so.
+pub fn say_gone(s: &mut Score, real: &Score) {
+    let gone: Vec<usize> = (0..s.flags.len()).filter(|i| !real.flags.contains(&s.flags[*i]) && guess(s, &s.flags[*i]).is_some() && !s.reasons[*i].ends_with(GONE)).collect();
+    for i in gone {
+        let (was, from) = (s.reasons[i].clone(), guess(s, &s.flags[i]).unwrap_or_default());
+        s.reasons[i] = format!("{was}{GONE}");
+        s.line = s.line.replace(&was, &s.reasons[i]);
+        s.from.insert(s.flags[i].clone(), from);
+    }
 }
 
 /// Two readings of the same real PR as one score (its files and words,
@@ -1262,7 +1301,7 @@ pub fn auto_path(pr: &Pr, on: bool) -> Path {
         });
     }
     // What it does that stays the user's, read at its head.
-    let agreed = pr.review.as_ref().is_some_and(|r| r.status == "agreed" && !r.outdated(&pr.head_sha));
+    let agreed = pr.review.as_ref().is_some_and(|r| r.status == "agreed" && !r.sha.is_empty() && !r.outdated(&pr.head_sha));
     match (&pr.score, &pr.impact) {
         (None, _) => mine("it has no review score".into()),
         (_, None) => mine("who depends on what it changes wasn't checked".into()),
@@ -1291,6 +1330,8 @@ pub fn auto_path(pr: &Pr, on: bool) -> Path {
         None => mine("no reviewer looked at it".into()),
         // Agreed on an older commit: what was pushed since waits for its review.
         Some(r) if r.outdated(&pr.head_sha) => wait("its reviewer, for the commits pushed since it agreed".into()),
+        // An agreement kept without its commit (by an older tower) may be older than the last push.
+        Some(r) if r.status == "agreed" && r.sha.is_empty() => mine("its review doesn't say which commit it agreed on".into()),
         // Agreed on for another branch (its base was changed since), or for one not known: not this merge.
         Some(r) if r.status == "agreed" && r.base != pr.base => mine(match r.base.as_str() {
             "" => format!("whether it was reviewed for {} isn't known", pr.base),
@@ -1701,7 +1742,7 @@ pub(crate) mod tests {
             mergeable: "mergeable".into(),
             waiting: true,
             checks: crate::prs::Checks { state: "passing".into(), passed: 1, total: 1, ..Default::default() },
-            review: Some(crate::reviews::Brief { status: "agreed".into(), base: "dev".into(), ..Default::default() }),
+            review: Some(crate::reviews::Brief { status: "agreed".into(), base: "dev".into(), sha: "abc".into(), ..Default::default() }),
             score: Some(Score { line: LOW_LINE.into(), planned: Some("p1#2".into()), sha: "abc".into(), ..Default::default() }),
             validation: Some(Validation {
                 checks: vec![Check { id: "c1".into(), what: "It works".into(), how: "npm test".into(), evidence: "test output".into(), status: PASSED.into(), ..Default::default() }],
@@ -1764,7 +1805,7 @@ pub(crate) mod tests {
         // No reviewer, or one that didn't agree: the user's. One that agreed after a round of fixes: merged.
         assert_eq!(with_checks(Pr { review: None, ..unplanned("dev", &files) }), Path::Yours("no reviewer looked at it".into()));
         assert!(matches!(with_checks(Pr { review: Some(crate::reviews::Brief { status: "stuck".into(), rounds: 3, critical: 1, ..Default::default() }), ..unplanned("dev", &files) }), Path::Yours(_)));
-        assert_eq!(with_checks(Pr { review: Some(crate::reviews::Brief { status: "agreed".into(), base: "dev".into(), rounds: 1, critical: 1, ..Default::default() }), ..unplanned("dev", &files) }), Path::Ready);
+        assert_eq!(with_checks(Pr { review: Some(crate::reviews::Brief { status: "agreed".into(), base: "dev".into(), sha: "abc".into(), rounds: 1, critical: 1, ..Default::default() }), ..unplanned("dev", &files) }), Path::Ready);
         // Auth, by a file's name: its reviewer didn't rule on it. New dependencies hold nothing.
         assert!(matches!(with_checks(unplanned("dev", &["src/auth/login.ts"])), Path::Yours(w) if w.starts_with("Needs review")));
         assert_eq!(with_checks(unplanned("dev", &["package.json"])), Path::Ready);
@@ -1836,8 +1877,11 @@ pub(crate) mod tests {
         assert_eq!(auto_line(&list[2], true).as_deref(), Some("The tower merges it itself after its checks."));
         assert_eq!(auto_line(&low_pr("main"), true).as_deref(), Some("Yours to merge: it merges into main: that ships to production."));
         let migration = Pr { score: Some(score(&ev("x", "", &["db/migrations/1.sql"]))), ..low_pr("dev") };
-        assert!(auto_line(&migration, true).is_some_and(|l| l.starts_with("Yours to merge: Needs review: a database migration") && l.contains("didn't say")));
-        // One its plan declares: its score's line says it already.
+        // Its file says it: nobody rules on it, and its score's line says it already.
+        assert_eq!(auto_line(&migration, true), None);
+        let auth = Pr { score: Some(score(&ev("x", "", &["src/auth/roles.ts"]))), ..low_pr("dev") };
+        assert!(auto_line(&auth, true).is_some_and(|l| l.starts_with("Yours to merge: Needs review: auth") && l.contains("didn't say")));
+        // So does one its plan declares.
         let mut planned = migration.clone();
         planned.score.as_mut().unwrap().from.insert("migration".into(), crate::into_dev::PLAN.into());
         assert_eq!(auto_line(&planned, true), None, "its score says it");

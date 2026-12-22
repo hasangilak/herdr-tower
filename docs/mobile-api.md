@@ -833,7 +833,8 @@ decision, its reason in the PR's line. A PR may carry `rulings` (its
 reviewer's word on what a word or a path flagged: `{kind, real, reason, by,
 sha, at_ms}`), `held` (`{words, by, at_ms}`: the user's hold) and, merged
 with checks left for dev, `follow` (`{state, since_ms, failed, why}`; state
-`deploying`, `asked`, `fixing`, `handed` or `done`). A check's `status` may
+`deploying`, `asked`, `fixing`, `handed` or `done`; also `reminded_ms`, and
+`card`, the id of the decision once one that still fails is the user's). A check's `status` may
 be `after_merge`, and its `when` too: it runs on dev after the merge.
 Every merge into main or prod is the user's. The open plan
 (`plan` in the state) lists its predicted PRs in `prs`: `{n, repo, base,

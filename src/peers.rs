@@ -68,6 +68,78 @@ pub fn sender_of(t: &Value) -> Option<Sender> {
     Some(Sender { address: address.to_string(), name: hc::spoken_name(t), space: crate::spaces::space_of(t) })
 }
 
+/// Who ran a `tower` command, as far as the tower can tell: what only the
+/// user decides (letting go what they held, a flag of a PR) asks it first.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Caller {
+    /// The user, in a shell of their own in Herdr.
+    User,
+    /// A tower, on what the user said.
+    Brain(String),
+    /// A tower on a note of the tower's, or on something not known: nobody asked it for this.
+    Note(String),
+    /// An agent session, or something it runs (its address).
+    Session(String),
+    /// No terminal named, or one Herdr can't look at. Not the user: a
+    /// session that lost its name looks the same.
+    Unknown,
+}
+
+impl Caller {
+    /// It carries the user's word. Err: why not, and how they give it.
+    pub fn users_word(&self) -> Result<(), String> {
+        let how = "The user says so on its card, to the tower, or in a shell of their own in Herdr.";
+        match self {
+            Caller::User | Caller::Brain(_) => Ok(()),
+            Caller::Note(b) => Err(format!("{b} isn't known to be on the user's words now (a note of the tower's isn't). {how}")),
+            Caller::Session(a) => Err(format!("{a} is a session. {how}")),
+            Caller::Unknown => Err(format!("The tower can't tell who is calling. {how}")),
+        }
+    }
+
+    /// As kept with what it did: a session's address, a tower's name, else `cli`.
+    pub fn name(&self) -> String {
+        match self {
+            Caller::Session(x) | Caller::Brain(x) | Caller::Note(x) => x.clone(),
+            Caller::User | Caller::Unknown => "cli".into(),
+        }
+    }
+}
+
+/// `from` (`caller`), looked up in Herdr.
+pub fn who(from: Option<&str>) -> Caller {
+    who_is(from, &|t| match hc::lookup(t) {
+        hc::Lookup::Found(v) => Some(v),
+        _ => None,
+    })
+}
+
+/// `who`, with what looks a terminal up. A shell or a program a session
+/// started (its terminal's parent) is that session's.
+pub fn who_is(from: Option<&str>, look: &dyn Fn(&str) -> Option<Value>) -> Caller {
+    let Some(mut t) = from.map(str::trim).filter(|f| !f.is_empty()).and_then(look) else { return Caller::Unknown };
+    for _ in 0..8 {
+        if let Some(b) = crate::brain::brain_of(&t) {
+            return Caller::Brain(b.to_string());
+        }
+        if let Some(s) = sender_of(&t) {
+            return Caller::Session(s.address);
+        }
+        // What the daemon runs in its own terminal is nobody's word.
+        if hc::name(&t) == Some(crate::brain::VOICE_NAME) {
+            return Caller::Unknown;
+        }
+        // `parent`: its address, or its facts.
+        let parent = t["parent"].as_str().or_else(|| t["parent"]["address"].as_str()).unwrap_or("").to_string();
+        if parent.is_empty() {
+            return Caller::User;
+        }
+        let Some(p) = look(&parent) else { return Caller::Unknown };
+        t = p;
+    }
+    Caller::Unknown
+}
+
 /// What `tower queue <session> "<text>"` is, by who ran it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Route {
@@ -628,5 +700,30 @@ mod tests {
         assert_eq!(t["Docs"][0]["text"].as_str().unwrap().chars().count(), STATE_TEXT + 1, "a long one is cut short");
         push(&mut t, &msg(1000, "t2", "t1", "Shop", "newest"));
         assert_eq!((t["Shop"].len(), t["Shop"][KEEP - 1]["text"].as_str()), (KEEP, Some("newest")));
+    }
+
+    #[test]
+    fn who_is_calling_is_the_user_only_when_the_tower_can_tell() {
+        let shell = json!({ "address": "t1", "status": {} });
+        let session = json!({ "address": "t2", "status": { "app": "claude" }, "name": "fix-login" });
+        let its_shell = json!({ "address": "t3", "status": {}, "parent": "t2" });
+        let deeper = json!({ "address": "t4", "status": {}, "parent": { "address": "t3" } });
+        let orphan = json!({ "address": "t5", "status": {}, "parent": "t99" });
+        let daemon = json!({ "address": "t6", "status": {}, "name": "tower-voice" });
+        let look = |a: &str| [&shell, &session, &its_shell, &deeper, &orphan, &daemon].into_iter().find(|t| t["address"] == a).cloned();
+        let who = |from: Option<&str>| who_is(from, &look);
+        assert_eq!(who(Some("t1")), Caller::User);
+        for from in ["t2", "t3", "t4"] {
+            assert_eq!(who(Some(from)), Caller::Session("t2".into()), "{from}: the session, or what it runs");
+        }
+        // No name, one Herdr can't find (it hangs, or is restarting), or one whose starter can't be found.
+        // Nor what the daemon itself runs.
+        for from in [None, Some(""), Some(" "), Some("t98"), Some("t5"), Some("t6")] {
+            assert_eq!(who(from), Caller::Unknown, "{from:?}");
+        }
+        assert!(Caller::User.users_word().is_ok() && Caller::Brain("tower".into()).users_word().is_ok());
+        for c in [Caller::Note("tower".into()), Caller::Session("t2".into()), Caller::Unknown] {
+            assert!(c.users_word().is_err(), "{c:?}");
+        }
     }
 }

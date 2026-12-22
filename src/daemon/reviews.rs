@@ -757,14 +757,17 @@ impl Reviews {
                     let reviewer = b.get(&key).map(|r| r.reviewer.clone()).unwrap_or_default();
                     (key, reviewer)
                 };
-                // The user's own word counts as well (a shell, in Herdr or not: no agent session).
-                // One the tower can't look at is taken for a session.
-                let theirs = !by.is_empty() && by != reviewer && self.hands.terminal(by).is_some_and(|t| crate::peers::sender_of(&t).is_none());
-                let by = if theirs { "" } else { by };
-                if !by.is_empty() && by != reviewer {
-                    bail!("only the reviewer of {key} rules on it{}", if reviewer.is_empty() { String::new() } else { format!(" ({reviewer})") });
+                // The user's own word counts as well, from a shell of theirs in Herdr. A tower's
+                // doesn't (the user decides the merge on its card), nor that of a caller it can't name.
+                let theirs = by != reviewer && crate::peers::who_is(Some(by), &|t| self.hands.terminal(t)) == crate::peers::Caller::User;
+                if !theirs && (by.is_empty() || by != reviewer) {
+                    bail!(
+                        "only the reviewer of {key} rules on it{}{}",
+                        if reviewer.is_empty() { String::new() } else { format!(" ({reviewer})") },
+                        if by.is_empty() { ", and the tower can't tell who is calling" } else { "" }
+                    );
                 }
-                let who = if by.is_empty() { "user" } else { by };
+                let who = if theirs { "user" } else { by };
                 let pr = if action == "flag" {
                     self.prs.rule(&key, text, who)?
                 } else {
@@ -1105,6 +1108,7 @@ mod tests {
         fn terminal(&self, address: &str) -> Option<Value> {
             match address {
                 "t9" => Some(json!({ "address": "t9", "created_ms": 900, "labels": { "tower.role": "reviewer" } })),
+                "t40" => Some(json!({ "address": "t40", "name": "tower-shop", "status": { "app": "claude" } })),
                 _ => Some(lock(&self.owner).clone()),
             }
         }
@@ -1846,7 +1850,13 @@ mod tests {
         assert!(e.contains("not agreed yet") && e.contains("tower review flag o/app#12 auth real|clear"), "{e}");
         assert_eq!(reviews.request("show", k, None, "", Some(&reviewer)).unwrap()["to_rule"][0]["kind"], "auth");
         // Only its reviewer rules on it.
-        assert!(reviews.request("flag", k, None, "auth clear Only the test harness reads it.", Some("t3")).is_err());
+        for by in [Some("t3"), Some("t40"), None, Some("")] {
+            assert!(reviews.request("flag", k, None, "auth clear Only the test harness reads it.", by).is_err(), "{by:?}: its own session, a tower, or nobody the tower can name");
+            assert!(reviews.request("holds", k, None, "Totals \"run it on a copy\"", by).is_err(), "{by:?}");
+        }
+        assert!(prs.get(k).unwrap().rulings.is_empty());
+        // Told that it may add what the tower didn't find.
+        assert!(task.contains("tower review flag o/app#12 <") && task.contains("When the diff does one it didn't find"), "{task}");
         let v = reviews.request("flag", k, None, "auth clear Only the test harness reads it.", Some(&reviewer)).unwrap();
         assert_eq!(v["to_rule"], json!([]));
         assert_eq!(prs.get(k).unwrap().rulings[0].by, reviewer);

@@ -148,6 +148,8 @@ pub fn run() -> Result<()> {
     let prs = crate::prs::Prs::open_daemon();
     // Before anyone hears of them: a review's word kept by an older tower lacks what this one reads of it.
     reviews::bring(&prs, &crate::reviews::path());
+    // What the user held before their hold was kept with the PR.
+    decisions.keep(|b| carry_holds(&prs, b));
     {
         let (hub, decisions, all, waits) = (hub.clone(), decisions.clone(), prs.clone(), asks.clone());
         prs.on_change(Box::new(move |op, pr| {
@@ -285,6 +287,7 @@ pub fn run() -> Result<()> {
     sendq.start();
     {
         // A merge (the user's, or on GitHub one its session waited on): the session and the brain are told.
+        let after = aftercare(sendq.clone(), shared.clone(), decisions.clone(), watches.clone());
         let (told, watches, asks) = (sendq.clone(), watches.clone(), asks.clone());
         prs.on_merged(Box::new(move |pr, by| {
             // Its questions ("merge it, or leave it open?") are settled by the merge.
@@ -295,7 +298,8 @@ pub fn run() -> Result<()> {
         }));
         // Open PRs looked at gently; those the tower may merge itself (`[prs] auto_merge`, on
         // unless the user turns it off) merged, and what a merged one left for dev followed there.
-        let (prs, decisions, shared, after) = (prs.clone(), decisions.clone(), shared.clone(), aftercare(sendq.clone(), shared.clone()));
+        let (prs, decisions, shared) = (prs.clone(), decisions.clone(), shared.clone());
+        automerge::say_wider(&decisions, &crate::config::config_file(), &crate::config::state_dir().join("auto-merge-wider-said"), !prs.list().is_empty());
         let merger = automerge::AutoMerger::new(prs.clone(), auto_merge_on)
             .with_roots(crate::impact::roots)
             .with_deploy_holds(|pr| crate::deploys::Holds::load(&crate::deploys::path()).over(pr.space.as_deref(), std::slice::from_ref(&pr.repo), crate::history::now_ms()).map(|h| h.why()))
@@ -891,18 +895,78 @@ fn fresh_ask(prs: &crate::prs::Prs, key: &str) -> sendq::Fresh {
     }
 }
 
-/// The agent session a command came from (`from`, `peers::caller`): none for
-/// the user, who may type in a Herdr shell of their own, and for a brain.
-fn session_of(from: Option<&str>) -> Option<String> {
-    let from = from.map(str::trim).filter(|f| !f.is_empty())?;
-    crate::hc::get(from).as_ref().and_then(crate::peers::sender_of).map(|s| s.address)
+/// Who ran a command (`peers::who`), with a tower on a note of the tower's
+/// told from one known to be on the user's words. A terminal is a tower by
+/// the daemon's own list, not by its name alone: a session may take one.
+fn caller(from: Option<&str>) -> crate::peers::Caller {
+    use crate::peers::Caller;
+    match crate::peers::who(from) {
+        Caller::Brain(b) => {
+            let t = from.and_then(|f| crate::hc::get(f.trim()));
+            if !t.as_ref().and_then(|t| t["address"].as_str()).is_some_and(brains::is_brain_address) {
+                return Caller::Unknown;
+            }
+            let on_a_note = Daemon::brain_tag(from, None).is_none_or(|t| t.relay);
+            on_words(b.clone(), brain::turn_of(&b).user, on_a_note)
+        }
+        c => c,
+    }
+}
+
+/// A tower, by the turn it is on: it carries the user's word only when that
+/// turn is known to have begun with it (`brain::Turn::user`: not known after
+/// a restart of the tower, until it is given something).
+fn on_words(brain: String, user: Option<bool>, on_a_note: bool) -> crate::peers::Caller {
+    match user == Some(true) && !on_a_note {
+        true => crate::peers::Caller::Brain(brain),
+        false => crate::peers::Caller::Note(brain),
+    }
+}
+
+/// The merge cards on hold since before a hold was on their PRs too
+/// (`prs::Pr::held`): it is put on them, once, before the first look at
+/// what the tower may merge. Else the card would close, and the PR merge.
+fn carry_holds(prs: &crate::prs::Prs, book: &mut crate::decisions::Book) {
+    for (keys, hold) in book.holds_off_their_prs() {
+        for k in keys {
+            if prs.get(&k).is_some_and(|p| p.open() && p.held.is_none()) {
+                prs.set_held(&k, Some(crate::into_dev::Held { words: hold.reason.clone(), by: hold.by.clone(), at_ms: hold.since_ms }));
+            }
+        }
+    }
 }
 
 /// How a merged PR's checks on dev are followed: whether dev has it is the
 /// release track's word, its session is told as with any instruction, and
 /// its space's tower by a note.
-fn aftercare(sendq: sendq::SendQueue, shared: state::Shared) -> automerge::Aftercare {
+fn aftercare(sendq: sendq::SendQueue, shared: state::Shared, decisions: decisions::Decisions, watches: watch::Watches) -> automerge::Aftercare {
+    let settled = decisions.clone();
     automerge::Aftercare {
+        // To its session, or to its space's tower when that has ended.
+        raise: std::sync::Arc::new(move |pr, title, detail| {
+            let live = |a: &str| crate::hc::get(a).filter(|t| t["state"] == "live");
+            let tower = || pr.space.as_ref().and_then(|s| brains::towers().get(s).cloned()).and_then(|t| Some(crate::decisions::Who::new(t["address"].as_str()?, t["name"].as_str().unwrap_or("its space's tower"))));
+            let who = Some(&pr.session).filter(|a| !a.is_empty()).and_then(|a| live(a)).map(|_| crate::decisions::Who::new(&pr.session, &pr.name)).or_else(tower);
+            let (raised, _, told) = decisions.raise(automerge::broken_raise(pr, who, title, detail, &crate::config::tower_bin().display().to_string()));
+            let entry = crate::history::Entry {
+                kind: "raised".into(),
+                id: Some(raised.id.clone()),
+                session: Some(pr.session.clone()).filter(|a| !a.is_empty()),
+                name: Some(pr.name.clone()).filter(|n| !n.is_empty()),
+                space: pr.space.clone(),
+                why: Some(automerge::BROKEN_WHY.into()),
+                text: title.into(),
+                record: !raised.fresh,
+                ..Default::default()
+            };
+            crate::history::later(move || crate::history::append(entry));
+            if told && raised.fresh {
+                watches.raise(&pr.session, &crate::decisions::said(&pr.name, title, None));
+            }
+            eprintln!("[automerge] {}: still broken on dev: {} for the user", pr.key(), raised.id);
+            Some(raised.id)
+        }),
+        settle: std::sync::Arc::new(move |id| drop(settled.dismiss(id))),
         on_dev: std::sync::Arc::new(move |pr| on_dev(&shared.with(|s| s.releases.clone()), pr)),
         tell: std::sync::Arc::new(move |pr, text| {
             !pr.session.is_empty()
@@ -919,6 +983,16 @@ fn aftercare(sendq: sendq::SendQueue, shared: state::Shared) -> automerge::After
                 eprintln!("[automerge] {}: couldn't tell its space's tower: {e:#}", pr.key());
             }
         }),
+    }
+}
+
+/// Whether decision `d` may be let go from hold. A merge card's hold is its
+/// PRs' too, so from the command line (`by` empty; the card and the phone say
+/// who they are) that takes the user's word.
+fn may_unhold(d: Option<&crate::decisions::Decision>, by: &str, who: impl FnOnce() -> crate::peers::Caller) -> Result<(), String> {
+    match d {
+        Some(d) if by.trim().is_empty() && d.kind == crate::decisions::Kind::Merge && d.hold.is_some() => who().users_word().map_err(|e| format!("the user holds {}, and only they let it go. {e}", d.id)),
+        _ => Ok(()),
     }
 }
 
@@ -951,16 +1025,15 @@ fn hold_its_prs(prs: &crate::prs::Prs, v: &serde_json::Value, words: &str, unhol
 
 /// `tower pr hold` and `tower pr go`: the user's word on one PR's merge,
 /// theirs from a shell or a tower that heard it. A session can hold its PR
-/// (that only adds a wait), never let go what the user held.
-/// `session`: the caller, when it is an agent session (`session_of`).
-fn hold_pr(prs: &crate::prs::Prs, pr: &str, words: &str, go: bool, from: Option<&str>, session: Option<&str>) -> anyhow::Result<serde_json::Value> {
+/// (that only adds a wait), never let go what the user held, and neither
+/// can a caller the tower can't name (`who`).
+fn hold_pr(prs: &crate::prs::Prs, pr: &str, words: &str, go: bool, from: Option<&str>, who: &crate::peers::Caller) -> anyhow::Result<serde_json::Value> {
     let key = pr_key(prs, pr, from)?;
     let p = prs.get(&key).ok_or_else(|| anyhow::anyhow!("no PR {key}"))?;
-    if go && session.is_some() && p.held.is_some() {
-        anyhow::bail!("the user holds {key}: only they let it go");
+    if go && p.held.is_some() {
+        who.users_word().map_err(|e| anyhow::anyhow!("the user holds {key}, and only they let it go. {e}"))?;
     }
-    let by = session.map(String::from).or(from.and_then(brains::name_at)).unwrap_or_else(|| "cli".into());
-    let held = (!go).then(|| crate::into_dev::Held { words: words.trim().to_string(), by, at_ms: crate::history::now_ms() });
+    let held = (!go).then(|| crate::into_dev::Held { words: words.trim().to_string(), by: who.name(), at_ms: crate::history::now_ms() });
     let line = match (go, p.held.is_some()) {
         (true, true) => "no longer on hold",
         (true, false) => "it wasn't on hold",
@@ -1212,7 +1285,7 @@ impl Daemon {
                 };
             }
             Request::HoldPr { pr, words, go, from } => {
-                return match hold_pr(&self.prs, &pr, &words, go, from.as_deref(), session_of(from.as_deref()).as_deref()) {
+                return match hold_pr(&self.prs, &pr, &words, go, from.as_deref(), &caller(from.as_deref())) {
                     Ok(v) => {
                         sync_merges(&self.decisions, &self.prs);
                         Response { ok: true, error: None, state: Some(v) }
@@ -1443,6 +1516,12 @@ impl Daemon {
             // A decision's id: its question sets, its sessions or its task get the answer.
             Request::Answer { target, answers, submit } if crate::decisions::is_id(&target) => return self.answer_decision(&target, &answers, submit),
             Request::Dismiss { id } if crate::decisions::is_id(&id) => return self.dismiss_decision(&id),
+            Request::UsersWord { from } => {
+                return match caller(from.as_deref()).users_word() {
+                    Ok(()) => Response { ok: true, error: None, state: None },
+                    Err(e) => Response::err(e),
+                };
+            }
             Request::Hold { id, reason, unhold, by, from } => return self.hold(&id, &reason, unhold, &by, from.as_deref()),
             Request::Answer { target, answers, submit } => {
                 let answers: Vec<crate::questions::Answer> = match serde_json::from_value(answers) {
@@ -2009,6 +2088,11 @@ impl Daemon {
     /// `tower hold` / `tower unhold`, the card's Hold: who held it is `by`,
     /// or the brain whose terminal asked (it heard the user say so), else `cli`.
     fn hold(&self, id: &str, reason: &str, unhold: bool, by: &str, from: Option<&str>) -> Response {
+        if unhold
+            && let Err(e) = may_unhold(self.decisions.get(id).as_ref(), by, || caller(from))
+        {
+            return Response::err(e);
+        }
         let by = match by.trim() {
             "" => from.and_then(brains::name_at).unwrap_or_else(|| "cli".into()),
             b => b.to_string(),
@@ -2026,6 +2110,7 @@ impl Daemon {
     fn hold_decision(&self, id: &str, words: &str, unhold: bool, by: &str) -> Result<serde_json::Value, decisions::Refused> {
         let v = self.decisions.hold_with(id, words, unhold, by)?;
         hold_its_prs(&self.prs, &v, words, unhold, by);
+        self.decisions.keep(|b| b.hold_on_prs(id));
         Ok(v)
     }
 

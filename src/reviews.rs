@@ -482,6 +482,7 @@ pub fn into_dev_lines(pr: &crate::prs::Pr) -> String {
     if !due.is_empty() {
         s += &format!(" {}", due.replacen("The tower merges this PR into dev itself once you agree, unless it does something that stays the user's. It", "Unless it does something that stays the user's: the tower", 1).trim_end());
     }
+    s += &format!("\n{}", crate::into_dev::add_line(pr, "tower"));
     s += &format!(
         "\nJust before you agree, look at tower review show {key}: `to_rule` is what you still have to rule on (agreeing is refused until you have), and `on_dev` the checks its session left for dev, after the merge. One of those that can run before the merge: tower review holds {key} <check> \"<how it can run now>\" (it then holds the merge until it passed)."
     );

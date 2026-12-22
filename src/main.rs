@@ -1296,6 +1296,8 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Automerge { action } => automerge_cmd(&action),
+        // Merges into dev wait with dev deploys: only the user's word ends that.
+        Cmd::Deploys { action, .. } if action.trim() == "go" && let Err(e) = users_word() => bail!("the user said to wait with dev deploys, and only they end that. {e}"),
         Cmd::Deploys { action, words, space } => deploys_cmd(&action, &words.join(" "), space.as_deref(), &deploys::path(), history::now_ms()).map(|l| println!("{l}")),
         Cmd::Youtrack { action, args } => youtrack_cmd(&action, &args),
         Cmd::ClaudeCode { action, since, to, changelog, json } => claude_code::cmd(&action, since.as_deref(), to.as_deref(), changelog.as_deref(), json),
@@ -2058,25 +2060,15 @@ fn deploys_cmd(action: &str, words: &str, space: Option<&str>, path: &std::path:
 /// which the daemon reads as it goes (no restart).
 fn automerge_cmd(action: &str) -> Result<()> {
     let path = config::config_file();
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
-    let now = config::Config::from_text(&text)?.prs.auto_merge;
-    let on = match action.trim() {
-        "on" => true,
-        "off" => false,
-        "status" | "" => now,
+    let now = config::Config::from_text(&std::fs::read_to_string(&path).unwrap_or_default())?.prs.auto_merge;
+    let (on, changed) = match action.trim() {
+        "on" => (true, config::set_auto_merge(&path, true)?),
+        "off" => (false, config::set_auto_merge(&path, false)?),
+        "status" | "" => (now, false),
         _ => bail!("tower automerge on|off|status"),
     };
-    if on != now {
-        let new = config::with_table_key(&text, "prs", "auto_merge", if on { "true" } else { "false" });
-        // Kept only once it reads back as asked.
-        if config::Config::from_text(&new)?.prs.auto_merge != on {
-            bail!("couldn't set [prs] auto_merge in {}", path.display());
-        }
-        std::fs::create_dir_all(config::config_dir())?;
-        std::fs::write(&path, new)?;
-    }
     if !std::io::stdout().is_terminal() {
-        println!("{}", serde_json::json!({ "auto_merge": on, "changed": on != now }));
+        println!("{}", serde_json::json!({ "auto_merge": on, "changed": changed }));
     } else if on {
         println!("Auto-merge is on: the tower merges a PR into dev itself once its reviewer agrees and its CI passes. Yours: a database migration, secrets, money, deleting data, a real infrastructure or deploy change, a real auth or security change, a confirmed break for someone else's code, a PR you hold, one with a check that failed or could have run and didn't, and every merge into main or prod.");
     } else {
@@ -2568,6 +2560,16 @@ fn ok(req: Request) -> Result<()> {
         bail!("{}", r.error.unwrap_or_default());
     }
     Ok(())
+}
+
+/// Whether this command carries the user's word (`peers::Caller`): asked of
+/// the daemon, which knows what a tower is working on.
+fn users_word() -> Result<(), String> {
+    let from = peers::caller();
+    match protocol::is_running() {
+        true => protocol::send(&Request::UsersWord { from }).map_err(|e| format!("{e:#}")).and_then(|r| if r.ok { Ok(()) } else { Err(r.error.unwrap_or_default()) }),
+        false => peers::who(from.as_deref()).users_word(),
+    }
 }
 
 /// An id as `tower queue list` prints it (`#3` or `3`).

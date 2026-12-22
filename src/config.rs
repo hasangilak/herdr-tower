@@ -219,6 +219,37 @@ impl Default for PrsCfg {
     }
 }
 
+/// Whether auto-merge is on without the user having set it since it covers
+/// more than low-risk PRs: Some(true) on the word of the older
+/// `auto_merge_low_risk = true`, Some(false) by default. None: they set
+/// `[prs] auto_merge`, or an old off stands. `text`: config.toml's.
+pub fn auto_merge_unsaid(text: &str) -> Result<Option<bool>> {
+    let cfg = Config::from_text(text)?;
+    let raw: toml::Value = toml::from_str(text)?;
+    let set = raw.get("prs").and_then(|p| p.get("auto_merge")).is_some();
+    Ok((cfg.prs.auto_merge && !set).then(|| cfg.prs.auto_merge_low_risk == Some(true)))
+}
+
+/// Sets `[prs] auto_merge` in the config.toml at `path`. Whether what is in force changed.
+pub fn set_auto_merge(path: &std::path::Path, on: bool) -> Result<bool> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    let was = Config::from_text(&text)?.prs.auto_merge;
+    let new = with_table_key(&text, "prs", "auto_merge", if on { "true" } else { "false" });
+    // Kept only once it reads back as asked.
+    if Config::from_text(&new)?.prs.auto_merge != on {
+        anyhow::bail!("couldn't set [prs] auto_merge in {}", path.display());
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(path, new)?;
+    Ok(was != on)
+}
+
 /// `[youtrack]` in config.toml: a YouTrack ticket for each PR a session
 /// opens in a repo of these GitHub owners (`crate::youtrack`). The token is
 /// never here: it is in the macOS Keychain (`tower youtrack token`).
