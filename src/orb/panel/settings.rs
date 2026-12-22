@@ -7,6 +7,9 @@
 //!   tower brain is started on (the main one, and each space's own), what
 //!   the running brain uses, and "Restart the tower's brain" when a
 //!   restart is needed for the choice to apply.
+//! - **Sessions' model** (`tower session-model`), beside it: the model and
+//!   the effort every session the tower opens is started on (reviewers, bug
+//!   spaces and the planner too), or the account's own.
 //! - **Voice**: what it says out loud, `Off`, `Decisions` or `Replies and
 //!   decisions` (`tower tell --voice`; off is `tower mute`), and, as a
 //!   switch of its own, whether everything it says plays on this Mac
@@ -34,7 +37,7 @@ use crate::orb::model::{self, Missions};
 use crate::orb::nav::Scope;
 
 /// What a tell level means, in a line.
-fn tell_line(level: Option<&str>) -> &'static str {
+pub(super) fn tell_line(level: Option<&str>) -> &'static str {
     match level {
         Some("decisions") => "Only what is yours reaches you. Everything else goes to the record.",
         Some("results") => "Also one receipt when something you asked for is finished.",
@@ -44,7 +47,7 @@ fn tell_line(level: Option<&str>) -> &'static str {
 }
 
 /// What a voice setting means, in a line (the design's words; `tell::Voice::says`).
-fn voice_line(voice: &str) -> &'static str {
+pub(super) fn voice_line(voice: &str) -> &'static str {
     crate::tell::Voice::parse(voice).unwrap_or_default().says()
 }
 
@@ -87,7 +90,7 @@ pub(super) fn drive_line(on: bool) -> &'static str {
 
 /// What a questions policy means, in a line.
 /// What the bug spaces' cap does.
-fn bug_cap_line(cap: u64) -> String {
+pub(super) fn bug_cap_line(cap: u64) -> String {
     match cap {
         0 => "Every bug found off a goal opens its own space at once, with its session and its tower.".to_string(),
         n => format!(
@@ -97,7 +100,7 @@ fn bug_cap_line(cap: u64) -> String {
 }
 
 /// What the cap on bug work's Claude processes does.
-fn bug_sessions_line(n: u64) -> String {
+pub(super) fn bug_sessions_line(n: u64) -> String {
     match n {
         0 => "Bug work’s Claude processes aren’t counted.".to_string(),
         n => format!(
@@ -107,7 +110,7 @@ fn bug_sessions_line(n: u64) -> String {
 }
 
 /// What waiting for memory does, and what macOS says now.
-fn bug_memory_line(guard: &str, now: &crate::orb::model::LineMemory) -> String {
+pub(super) fn bug_memory_line(guard: &str, now: &crate::orb::model::LineMemory) -> String {
     let pressure = match guard {
         "off" => "Memory pressure doesn’t hold bug work back".to_string(),
         "critical" => "Nothing new starts for bug work (no space, session, reviewer or tower) while macOS reports critical memory pressure".to_string(),
@@ -132,7 +135,7 @@ fn bug_memory_line(guard: &str, now: &crate::orb::model::LineMemory) -> String {
     }
 }
 
-fn policy_line(policy: &str) -> &'static str {
+pub(super) fn policy_line(policy: &str) -> &'static str {
     match policy {
         "keep-moving" => "It answers the borderline ones too.",
         "ask-everything" => "Nothing is answered for you: every question comes to your queue.",
@@ -143,7 +146,7 @@ fn policy_line(policy: &str) -> &'static str {
 /// What the model's card says under its choices: what runs, and when a
 /// choice applies (`says` is the tower's own sentence; it already says so
 /// when a restart is needed, when the user's arguments win, or for Codex).
-fn model_line(m: &model::BrainModel) -> String {
+pub(super) fn model_line(m: &model::BrainModel) -> String {
     if m.restart_needed || m.locked_by_args || m.program == "codex" {
         m.says.clone()
     } else {
@@ -151,8 +154,16 @@ fn model_line(m: &model::BrainModel) -> String {
     }
 }
 
+/// What the sessions' model card says under its choices.
+fn session_model_line(runs: &crate::config::RunsOn) -> String {
+    format!(
+        "The sessions the tower opens start on {}: those you ask for, launches, dispatches, reviewers, bug spaces and the planner. For sessions started from now on: one that runs keeps its own, and your accounts’ defaults stay as they are.",
+        runs.says()
+    )
+}
+
 /// What the talk key is, as the state's `talk_key` says it.
-fn talk_key_line(key: &str) -> &'static str {
+pub(super) fn talk_key_line(key: &str) -> &'static str {
     match key {
         "off" => "The talk key is off.",
         "needs-permission" => "The talk key needs Input Monitoring allowed for Herdr Core.",
@@ -163,7 +174,7 @@ fn talk_key_line(key: &str) -> &'static str {
 }
 
 /// `default and orca`, `a, b and c`.
-fn listed(names: &[String]) -> String {
+pub(super) fn listed(names: &[String]) -> String {
     match names {
         [] => String::new(),
         [one] => one.clone(),
@@ -192,7 +203,7 @@ fn para(text: impl Into<SharedString>) -> AnyElement {
 
 impl Panel {
     /// `tower tell <level>`: chosen at once, and back if the tower refuses.
-    fn set_tell(&mut self, level: &'static str, cx: &mut Context<Self>) {
+    pub(super) fn set_tell(&mut self, level: &'static str, cx: &mut Context<Self>) {
         if self.running("tell") {
             return;
         }
@@ -209,7 +220,7 @@ impl Panel {
     }
 
     /// `tower automerge on|off`: switched at once, and back if the tower refuses.
-    fn set_auto_merge(&mut self, on: bool, cx: &mut Context<Self>) {
+    pub(super) fn set_auto_merge(&mut self, on: bool, cx: &mut Context<Self>) {
         if self.running("automerge") {
             return;
         }
@@ -243,7 +254,7 @@ impl Panel {
     }
 
     /// `tower scoring preset <name>`: picked at once, and back if the tower refuses.
-    fn set_scoring(&mut self, preset: &'static str, cx: &mut Context<Self>) {
+    pub(super) fn set_scoring(&mut self, preset: &'static str, cx: &mut Context<Self>) {
         if self.running("scoring") {
             return;
         }
@@ -260,7 +271,7 @@ impl Panel {
     }
 
     /// `tower todo-tools on|off`: switched at once, and back if the tower refuses.
-    fn set_todo_tools(&mut self, on: bool, cx: &mut Context<Self>) {
+    pub(super) fn set_todo_tools(&mut self, on: bool, cx: &mut Context<Self>) {
         if self.running("todo-tools") {
             return;
         }
@@ -278,7 +289,7 @@ impl Panel {
 
     /// `tower finding cap <n>` or `tower finding cap --bug-sessions <n>`:
     /// chosen at once, and back if the tower refuses.
-    fn set_bug_cap(&mut self, spaces: Option<u64>, sessions: Option<u64>, cx: &mut Context<Self>) {
+    pub(super) fn set_bug_cap(&mut self, spaces: Option<u64>, sessions: Option<u64>, cx: &mut Context<Self>) {
         if self.running("bug-cap") {
             return;
         }
@@ -302,7 +313,7 @@ impl Panel {
 
     /// `tower finding cap --memory <warning|critical|off>`: chosen at once,
     /// and back if the tower refuses.
-    fn set_bug_memory(&mut self, guard: &'static str, cx: &mut Context<Self>) {
+    pub(super) fn set_bug_memory(&mut self, guard: &'static str, cx: &mut Context<Self>) {
         if self.running("bug-cap") {
             return;
         }
@@ -321,7 +332,7 @@ impl Panel {
 
     /// `tower tell --voice <off|decisions|replies>`: chosen at once, and back
     /// if the tower refuses.
-    fn set_voice(&mut self, voice: &'static str, cx: &mut Context<Self>) {
+    pub(super) fn set_voice(&mut self, voice: &'static str, cx: &mut Context<Self>) {
         if self.running("voice") {
             return;
         }
@@ -340,7 +351,7 @@ impl Panel {
     /// `tower model <model>` or `tower model --effort <level>`: chosen at
     /// once, and back if the tower refuses. It is kept for the next start
     /// of a brain: nothing is typed into the one that runs.
-    fn set_model(&mut self, model: Option<String>, effort: Option<String>, cx: &mut Context<Self>) {
+    pub(super) fn set_model(&mut self, model: Option<String>, effort: Option<String>, cx: &mut Context<Self>) {
         if self.running("model") {
             return;
         }
@@ -367,14 +378,39 @@ impl Panel {
         });
     }
 
+    /// `tower session-model <model>` or `tower session-model --effort <level>`:
+    /// chosen at once, and back if the tower refuses. For the next session it
+    /// opens: nothing is typed into one that runs.
+    fn set_session_model(&mut self, model: Option<String>, effort: Option<String>, cx: &mut Context<Self>) {
+        if self.running("session-model") {
+            return;
+        }
+        if let Some(full) = self.full.as_mut() {
+            let chosen = full.session_model.get_or_insert_with(Default::default);
+            chosen.0 = model.clone().or(chosen.0.take());
+            chosen.1 = effort.clone().or(chosen.1.take());
+        }
+        let mut args = vec!["session-model".to_string()];
+        args.extend(model);
+        if let Some(e) = effort {
+            args.extend(["--effort".to_string(), e]);
+        }
+        // Kept once it has run: config.toml says the same then, or what it was.
+        self.run("session-model", args, cx, |this, _, _| {
+            if let Some(full) = this.full.as_mut() {
+                full.session_model = None;
+            }
+        });
+    }
+
     /// "Restart the tower's brain": `tower model --restart`, so every brain
     /// that runs starts again on the setting.
-    fn restart_brains(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn restart_brains(&mut self, cx: &mut Context<Self>) {
         self.run("model", vec!["model".into(), "--restart".into()], cx, |_, _, _| {});
     }
 
     /// The questions policy: through the daemon, as the phone sets it.
-    fn set_policy(&mut self, policy: &'static str, cx: &mut Context<Self>) {
+    pub(super) fn set_policy(&mut self, policy: &'static str, cx: &mut Context<Self>) {
         self.asks.policy = Some(policy.to_string());
         if let Some(full) = self.full.as_mut() {
             full.notes.remove("policy");
@@ -397,7 +433,7 @@ impl Panel {
     }
 
     /// Another look, shown at once in both windows.
-    fn set_look(&mut self, choice: look::Choice, window: &mut gpui::Window, cx: &mut Context<Self>) {
+    pub(super) fn set_look(&mut self, choice: look::Choice, window: &mut gpui::Window, cx: &mut Context<Self>) {
         let kept = look::choose(choice);
         if let Some(full) = self.full.as_mut() {
             full.notes.remove("look");
@@ -463,6 +499,21 @@ impl Panel {
             .collect(),
         );
 
+        let keys = card(
+            "Keyboard",
+            vec![
+                v_flex()
+                    .w_full()
+                    .gap(px(5.0))
+                    .text_size(px(13.0))
+                    .line_height(px(18.0))
+                    .children(super::keys::KEYS.iter().map(|(key, does)| {
+                        h_flex().w_full().items_start().gap(px(10.0)).child(div().w(px(82.0)).flex_none().font_weight(FontWeight::SEMIBOLD).child(*key)).child(div().flex_1().min_w_0().text_color(glass().muted).child(*does))
+                    }))
+                    .into_any_element(),
+            ],
+        );
+
         // How much it tells you.
         let tell = card(
             "How much it tells you",
@@ -522,6 +573,26 @@ impl Panel {
                 card("Tower’s model", items)
             }
         };
+
+        // The model the sessions it opens start on (config.toml's, read here as the task lists' switch is).
+        let kept = crate::config::session_model();
+        let chosen = self.full.as_ref().and_then(|f| f.session_model.clone()).unwrap_or_default();
+        const OWN: &str = "default";
+        let own = |v: Option<String>| v.unwrap_or_else(|| OWN.to_string());
+        let (model_now, effort_now) = (chosen.0.unwrap_or_else(|| own(kept.0)), chosen.1.unwrap_or_else(|| own(kept.1)));
+        let mut models = seg();
+        for (id, label) in crate::brains::MODELS.into_iter().chain([(OWN, "Account’s own")]) {
+            models = models.child(tg(SharedString::from(format!("session-model-{id}")), label, model_now == id).on_click(cx.listener(move |this, _, _, cx| this.set_session_model(Some(id.to_string()), None, cx))));
+        }
+        let mut efforts = seg();
+        for (id, label) in crate::brains::EFFORTS.into_iter().map(|e| (e, e)).chain([(OWN, "Account’s own")]) {
+            efforts = efforts.child(tg(SharedString::from(format!("session-effort-{id}")), label, effort_now == id).on_click(cx.listener(move |this, _, _, cx| this.set_session_model(None, Some(id.to_string()), cx))));
+        }
+        let runs = crate::config::RunsOn::of((None, None), Some(&model_now), Some(&effort_now));
+        let session_model = card(
+            "Sessions’ model",
+            vec![models.into_any_element(), efforts.into_any_element()].into_iter().chain(runs.ok().map(|r| para(session_model_line(&r)))).chain(self.said("session-model")).collect(),
+        );
 
         // Voice: what it says out loud, and (a switch of its own) where.
         let voice = card(
@@ -768,7 +839,7 @@ impl Panel {
         // Two by two when the pane has room, else one under another.
         let cols = if self.full.as_ref().map(|f| f.pane_w).unwrap_or(900.0) >= super::window::TWO_COLS_W { 2 } else { 1 };
         let grid = |cards: Vec<AnyElement>| div().w_full().grid().grid_cols(cols).gap(px(12.0)).children(cards).into_any_element();
-        (head, vec![v_flex().w_full().gap(px(12.0)).child(grid(vec![looks, tell, brain, voice, questions, scoring, prs, goals, sessions, bugs, follow, behaviors])).child(phone).child(grid(vec![accounts, setups])).into_any_element()])
+        (head, vec![v_flex().w_full().gap(px(12.0)).child(grid(vec![looks, keys, tell, voice, brain, session_model, questions, scoring, prs, goals, sessions, bugs, follow, behaviors])).child(phone).child(grid(vec![accounts, setups])).into_any_element()])
     }
 }
 
@@ -811,6 +882,17 @@ mod tests {
         let mut codex = crate::config::Config::default();
         codex.brain = "codex".into();
         assert!(said(&codex, &[]).starts_with("The tower's brain is Codex") && !said(&codex, &[]).contains("A change applies"));
+    }
+
+    #[test]
+    fn the_sessions_card_says_what_they_start_on() {
+        let line = |m: &str, e: &str| session_model_line(&crate::config::RunsOn::of((None, None), Some(m), Some(e)).unwrap());
+        assert!(line("claude-opus-5-6", "xhigh").starts_with("The sessions the tower opens start on Opus 5.6 at xhigh effort: "));
+        assert!(line("default", "default").contains("start on the account's own model: ") && line("default", "high").contains("the account's own model at high effort"));
+        // The setting it opens with, and that model is one of the choices.
+        let (m, e) = crate::config::session_model();
+        assert_eq!((m.as_deref(), e.as_deref()), (Some("claude-opus-5-6"), Some("xhigh")));
+        assert!(crate::brains::MODELS.iter().any(|(id, _)| Some(*id) == m.as_deref()));
     }
 
     #[test]

@@ -38,6 +38,7 @@ use gpui_kit::component::{h_flex, v_flex};
 
 use super::home::Once as _;
 use super::home::{CARD, LINE, SOFT, acts_row, bay_label, cstat, empty_box, mbtn, sign, tg};
+use super::keys::Reach as _;
 use super::launch::field;
 use super::session::last_words;
 use super::window::{bay, eff, lrow, mark_box, nm, pg, whead};
@@ -568,6 +569,13 @@ impl Panel {
         });
     }
 
+    /// "Resolve …?" as it stands above a space's cards, with what it would end once that is known.
+    #[cfg(test)]
+    pub(super) fn asks_to_resolve(&mut self, space: &str, preview: Option<serde_json::Value>, cx: &mut Context<Self>) {
+        self.full.as_mut().unwrap().resolve = Some(ResolveAsk { space: space.to_string(), preview });
+        cx.notify();
+    }
+
     /// The user's word: `tower space resolve` (`force`: though a session
     /// there works or waits), then back to every space with what it did.
     fn resolve_space(&mut self, space: &str, force: bool, cx: &mut Context<Self>) {
@@ -578,8 +586,19 @@ impl Panel {
         }
         eprintln!("[orb] {} Resolve pressed for \"{space}\"{}", crate::daemon::timing::wall(), if force { " (Close anyway)" } else { "" });
         let from = self.tower.read(cx).nav.scope.clone();
+        if let Some(full) = self.full.as_mut() {
+            full.notes.remove(&format!("resolve:{space}"));
+        }
         self.run(&format!("space:{space}"), args, cx, move |this, result, cx| {
-            let Ok(out) = result else { return };
+            let Ok(out) = result else {
+                // Said in its box, and only there; with the box put away meanwhile, in the space.
+                if let Some(full) = this.full.as_mut().filter(|f| f.resolve.as_ref().is_some_and(|r| r.space == name))
+                    && let Some(why) = full.notes.remove(&format!("space:{name}"))
+                {
+                    full.notes.insert(format!("resolve:{name}"), why);
+                }
+                return;
+            };
             if let Some(full) = this.full.as_mut() {
                 full.resolve = None;
             }
@@ -616,7 +635,7 @@ impl Panel {
         let place = format!("space:{name}");
         let busy = self.running(&place);
         // The tower refused (something started there since it was read): say so, and offer it anyway.
-        let refused = self.full.as_ref().and_then(|f| f.notes.get(&place)).is_some_and(|(ok, text)| !ok && refused_close(text));
+        let refused = self.full.as_ref().and_then(|f| f.notes.get(&format!("resolve:{name}"))).is_some_and(|(ok, text)| !ok && refused_close(text));
         let (lines, held) = preview.as_ref().map(resolve_lines).unwrap_or_default();
         let force = refused || !held.is_empty();
         let (n1, n2) = (name.to_string(), name.to_string());
@@ -630,6 +649,7 @@ impl Panel {
         };
         Some(
             v_flex()
+                .debug_selector(|| "resolve-asks".into())
                 .w_full()
                 .p(px(16.0))
                 .gap(px(10.0))
@@ -649,8 +669,7 @@ impl Panel {
                         held.join("; ")
                     )))
                 })
-                .children(self.said(&format!("resolve:{name}")))
-                .children(self.said(&place))
+                .children(self.said(&format!("resolve:{name}")).map(|why| div().debug_selector(|| "resolve-said".into()).child(why)))
                 .child(
                     acts_row()
                         .child(
@@ -661,7 +680,7 @@ impl Panel {
                         .child(mbtn("resolve-cancel", "Cancel", false, None).on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(full) = this.full.as_mut() {
                                 full.resolve = None;
-                                full.notes.remove(&format!("space:{n2}"));
+                                full.notes.remove(&format!("resolve:{n2}"));
                             }
                             cx.notify();
                         }))),
@@ -866,7 +885,7 @@ impl Panel {
                     .child(div().text_size(px(13.0)).line_height(px(19.0)).text_color(g.muted).child(closing_line(m.workers().len(), closes.as_deref())))
                     .child(
                         acts_row()
-                            .child(mbtn("space-close", if busy { "Closing…" } else { "Close this space" }, true, None).when(busy, |el| el.opacity(0.5)).when(!busy, |el| {
+                            .child(super::home::asking("space-close", if busy { "Closing…" } else { "Close this space" }).when(busy, |el| el.opacity(0.5)).when(!busy, |el| {
                                 el.on_press(cx.listener(move |this, _, _, cx| this.close_space(&n, false, cx)))
                             }))
                             .when(refused && !busy, |el| {
@@ -881,9 +900,13 @@ impl Panel {
         // What needs the user here (a muted space's decisions show only here).
         let queue: Vec<Decision> = all.iter().filter(|d| d.live() && d.in_space(name)).cloned().collect();
         let cards = self.queue_items(&queue, false, &|n| format!("{n} more waiting here"), "Nothing needs you here.", cx);
-        let label = self.queue_label("Needs you", cx);
-        if before || !queue.is_empty() {
-            items.push(v_flex().w_full().gap(px(10.0)).child(label).children(cards).into_any_element());
+        let waits = self.answers_waiting(Some(name), cx);
+        // (Only an answer that waits: nothing needs them.)
+        let only_waits = !before && waits.is_some() && self.over.is_none() && !queue.iter().any(Decision::yours);
+        let cards = if only_waits { vec![] } else { cards };
+        let label = self.queue_label(if only_waits { "Your answers" } else { "Needs you" }, &queue, cx);
+        if before || !queue.is_empty() || waits.is_some() || self.over.is_some() {
+            items.push(v_flex().w_full().gap(px(10.0)).child(label).children(cards).children(waits).into_any_element());
         }
         // What the user put on hold here: listed, not counted.
         let held: Vec<Decision> = self.held_decisions(cx).into_iter().filter(|d| d.in_space(name)).collect();
@@ -991,6 +1014,7 @@ impl Panel {
                         under,
                     )
                         .id(SharedString::from(format!("session-{}", s.address)))
+                        .reach()
                         .cursor_pointer()
                         .hover(|st| st.bg(rgba(SOFT)))
                         .on_click(cx.listener(move |this, _, _, cx| this.nav_to(to.clone(), cx)))
@@ -1030,7 +1054,8 @@ impl Panel {
         if options {
             top.extend(switched);
         }
-        top.extend([asks, goal_form, said].into_iter().flatten());
+        // (What comes by itself stands under the cards, so it doesn't push them.)
+        top.extend([asks, goal_form].into_iter().flatten());
         let mut rest: Vec<AnyElement> = vec![];
         if !plan.is_empty() {
             rest.push(self.folded("space:plan", plan_line, block(plan), cx));
@@ -1051,11 +1076,11 @@ impl Panel {
         // Side by side when both have room, as All spaces has it.
         if self.full.as_ref().map(|f| f.pane_w).unwrap_or(900.0) >= super::window::TWO_COLUMNS {
             let col = |parts: Vec<AnyElement>| v_flex().flex_1().min_w_0().gap(px(20.0)).children(parts);
-            let left = [closing, yours, sessions].into_iter().flatten().collect();
+            let left = [yours, said, closing, sessions].into_iter().flatten().collect();
             let right = [brief, goal].into_iter().flatten().chain(rest).collect();
             top.push(h_flex().w_full().gap(px(22.0)).items_start().child(col(left)).child(col(right)).into_any_element());
         } else {
-            top.extend([closing, yours, sessions, brief, goal].into_iter().flatten().chain(rest));
+            top.extend([yours, said, closing, sessions, brief, goal].into_iter().flatten().chain(rest));
         }
         (head, top)
     }
@@ -1100,6 +1125,7 @@ impl Panel {
                 el.child(
                     div()
                         .id(SharedString::from(format!("brief-history-{space}")))
+                        .reach()
                         .cursor_pointer()
                         .text_color(rgb(CYAN))
                         .child(if open { "Hide earlier ▴".to_string() } else { format!("{earlier} earlier ▾") })
@@ -1140,6 +1166,7 @@ impl Panel {
         let a = address.to_string();
         let head = div()
             .id(SharedString::from(format!("tasks-{address}")))
+            .reach()
             .cursor_pointer()
             .text_size(px(12.5))
             .line_height(px(17.0))
@@ -1194,6 +1221,7 @@ impl Panel {
         let to = Scope::Session { space: space.to_string(), addr: s.address.clone() };
         h_flex()
             .id(SharedString::from(format!("session-{}", s.address)))
+            .reach()
             .w_full()
             .gap(px(9.0))
             .px(px(12.0))
@@ -1242,6 +1270,7 @@ impl Panel {
         let a = address.to_string();
         let toggle = div()
             .id(SharedString::from(format!("brief-{address}")))
+            .reach()
             .flex_none()
             .cursor_pointer()
             .text_size(px(12.0))
@@ -1321,6 +1350,7 @@ impl Panel {
             });
             let body = div()
                 .id(SharedString::from(format!("thread-body-{key}")))
+                .reach()
                 .w_full()
                 .text_size(px(13.0))
                 .line_height(px(19.0))

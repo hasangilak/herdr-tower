@@ -34,7 +34,6 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -90,12 +89,7 @@ fn gh_json(bin: &Path, args: &[&str]) -> Option<Value> {
 }
 
 fn gh_text(bin: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new(bin).args(args).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    crate::prs::answered(bin);
-    String::from_utf8(out.stdout).ok()
+    crate::prs::gh_within(bin, args, crate::prs::ASK_LIMIT).ok()
 }
 
 /// A workflow that deploys dev: its name or file says deploy, and its file

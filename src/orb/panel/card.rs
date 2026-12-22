@@ -24,6 +24,7 @@ use serde_json::json;
 
 use super::home::Once as _;
 use super::home::{CARD, LINE, SOFT, cstat, cstat_busy, dismiss_mark, kbd, markdown, mbtn, verbatim};
+use super::keys::Reach as _;
 use super::prchip::{Line, MergeAct, Step};
 use super::questions::{Choice, Key, answered_there_line, sentence, there, unread};
 use super::still::{No, Takes};
@@ -539,6 +540,9 @@ fn minds_of(l: &Line) -> Vec<AnyElement> {
     mind_lines(pr_facts(l).1).collect()
 }
 
+/// Room for how long a card waits, or for the word that there is news, beside its space's name.
+const SINCE: f32 = 86.0;
+
 impl Panel {
     /// The open card, drawn the one way.
     pub(super) fn card(&mut self, d: &Decision, here: bool, now: u64, cx: &mut Context<Self>) -> AnyElement {
@@ -553,13 +557,15 @@ impl Panel {
         let answers = self.card_answers(d, cx);
 
         let mut body: Vec<AnyElement> = vec![self.card_top(d, set.as_ref().zip(step), here, now, cx)];
-        body.extend(match (&set, d.kind) {
+        let words = match (&set, d.kind) {
             _ if !lines.is_empty() => self.merge_words(d, &lines, open, cx),
             (Some(set), _) => self.ask_words(d, set, step.unwrap_or(0), open, cx),
             _ => self.plain_words(d, open),
-        });
+        };
+        body.push(self.room("words", 10.0, words, cx));
         if let Some(why) = self.tower.read(cx).deck.trouble(&d.id) {
-            body.push(cstat(sentence(why), true));
+            let id = format!("trouble-{}", d.id);
+            body.push(div().debug_selector(move || id).child(cstat(sentence(why), true)).into_any_element());
         }
         if !answers.is_empty() {
             body.push(self.answers_el(d, &answers, cx));
@@ -571,7 +577,7 @@ impl Panel {
         v_flex().w_full().p(px(16.0)).gap(px(10.0)).rounded(px(18.0)).bg(rgba(CARD)).border_1().border_color(rgba(LINE)).children(body).into_any_element()
     }
 
-    /// The small line: which question of how many, the space, how long it
+    /// The small line (two when the name is long): which question of how many, the space, how long it
     /// waits, what it would destroy; Hold and the x at its end.
     fn card_top(&mut self, d: &Decision, set: Option<(&QuestionSet, usize)>, here: bool, now: u64, cx: &mut Context<Self>) -> AnyElement {
         let g = glass();
@@ -584,19 +590,50 @@ impl Panel {
         }
         let of = set.filter(|(s, _)| s.tabs.len() > 1).map(|(s, t)| if t >= s.tabs.len() { "Review".to_string() } else { format!("{} of {}", t + 1, s.tabs.len()) });
         let d2 = d.clone();
+        // How long it waits, or in its place that there is news, in a room of its own: what comes and
+        // goes there never decides how many lines the head has, so the answers below stay put.
+        let since = match self.news_word(cx) {
+            Some(news) => news,
+            None => div().min_w_0().truncate().child(small.join(" · ")).into_any_element(),
+        };
+        let stake = format!("stake-{}", d.id);
+        let about = h_flex()
+            .flex_grow(1.0)
+            .max_w_full()
+            .flex_wrap()
+            .gap_x(px(8.0))
+            .children(stake_word(d).map(|w| div().debug_selector(move || stake).flex_none().font_weight(FontWeight::SEMIBOLD).text_color(rgb(ROSE)).child(w)))
+            .child(div().relative().flex_grow(1.0).min_w(px(SINCE)).h(px(18.0)).child(h_flex().absolute().inset_0().child(since)));
         h_flex()
             .w_full()
-            .items_center()
+            .items_start()
             .gap(px(8.0))
             .text_size(px(12.5))
             .text_color(g.muted)
-            .children(of.map(|t| div().flex_none().px(px(8.0)).rounded_full().bg(fill(PALE)).text_color(rgb(NAVY)).text_size(px(11.5)).font_weight(FontWeight::BOLD).child(t)))
-            .when(!here && !d.space.is_empty(), |el| el.child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).text_color(g.text).child(d.space.clone())))
-            .child(div().flex_none().child(small.join(" · ")))
-            .children(stake_word(d).map(|w| div().flex_none().font_weight(FontWeight::SEMIBOLD).text_color(rgb(ROSE)).child(w)))
-            .child(div().flex_1())
-            .child(self.hold_mark(d, cx))
-            .when(d.kind != Kind::Merge, |el| el.child(self.stands(dismiss_mark(format!("dismiss-{}", d.id)), format!("dismiss-{}", d.id), None, "Dismiss", cx, move |this, cx| this.dismiss_card(&d2, cx))))
+            .child(
+                // The space's name is always whole: what doesn't fit beside it goes on the next line.
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .flex_wrap()
+                    .gap_x(px(8.0))
+                    .line_height(px(18.0))
+                    .py(px(3.0))
+                    .children(of.map(|t| div().flex_none().px(px(8.0)).rounded_full().bg(fill(PALE)).text_color(rgb(NAVY)).text_size(px(11.5)).font_weight(FontWeight::BOLD).child(t)))
+                    .when(!here && !d.space.is_empty(), |el| {
+                        let id = format!("whose-{}", d.id);
+                        el.child(div().debug_selector(move || id).max_w_full().font_weight(FontWeight::SEMIBOLD).text_color(g.text).child(d.space.clone()))
+                    })
+                    .child(about),
+            )
+            .child(
+                h_flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(self.hold_mark(d, cx))
+                    .when(d.kind != Kind::Merge, |el| el.child(self.stands(dismiss_mark(format!("dismiss-{}", d.id)), format!("dismiss-{}", d.id), None, "Dismiss", cx, move |this, cx| this.dismiss_card(&d2, cx)))),
+            )
             .into_any_element()
     }
 
@@ -607,6 +644,9 @@ impl Panel {
             out.push(about(&crate::decisions::blocked_hint(&d.title)));
         } else if let Some(text) = summary_of(d, &d.detail) {
             out.push(about(&text));
+        }
+        if let Some(who) = d.goes_to() {
+            out.push(cstat(who, false));
         }
         out
     }
@@ -740,18 +780,21 @@ impl Panel {
             return merge_answers(&lines, self.merge_acts(d, cx));
         }
         if let Some(set) = self.set_of(d, cx) {
-            return self.set_answers(&set);
+            return self.set_answers(&set, cx);
         }
         if d.kind == Kind::Blocked {
             return super::home::blocked_address(d).map(|a| Answer::new("Show it in Herdr", Press::Show(a)).pick(true)).into_iter().collect();
         }
-        shown_order(d).into_iter().map(|i| Answer::new(&d.options[i].label, Press::Option(i)).pick(d.options[i].pick).why(&d.options[i].why)).collect()
+        let mut order = shown_order(d);
+        // (Where they stood when the card came up, whichever the tower would pick by now.)
+        order.sort_by_key(|i| self.held_place(d, &d.options[*i].label).unwrap_or(usize::MAX));
+        order.into_iter().map(|i| Answer::new(&d.options[i].label, Press::Option(i)).pick(d.options[i].pick).why(&d.options[i].why)).collect()
     }
 
     /// A question set's answers on the question showing: the tower's three
     /// (its pick first) and the dialog's own that they don't cover; the
     /// dialog's own alone while the tower still works on its three.
-    fn set_answers(&mut self, set: &QuestionSet) -> Vec<Answer> {
+    fn set_answers(&mut self, set: &QuestionSet, cx: &gpui::App) -> Vec<Answer> {
         let t = self.step_of(set);
         let keys = self.ask_keys(set);
         let recs = set.recommendations.as_ref().and_then(|r| r.iter().find(|r| r.tab == t)).filter(|r| !r.options.is_empty());
@@ -760,9 +803,10 @@ impl Panel {
             // The review, or a set of one that is over.
             return keys.into_iter().map(|k| Answer::new(if k == Key::Submit { "Send" } else { "Change" }, Press::Ask(k.clone())).pick(k == Key::Submit)).collect();
         };
+        let late = self.late_pick(set, t, cx);
         let own = |i: usize| {
             let o = &tab.options[i];
-            Answer { tick: tab.multi.then(|| matches!(&chosen, Choice::Opts(v) if v.contains(&i))), ..Answer::new(&o.label, Press::Ask(Key::Opt(i))).why(&o.description) }
+            Answer { pick: late.as_ref().is_some_and(|l| l.trim().eq_ignore_ascii_case(o.label.trim())), tick: tab.multi.then(|| matches!(&chosen, Choice::Opts(v) if v.contains(&i))), ..Answer::new(&o.label, Press::Ask(Key::Opt(i))).why(&o.description) }
         };
         let mut out: Vec<Answer> = vec![];
         for k in keys {
@@ -803,6 +847,7 @@ impl Panel {
                 .debug_selector(|| format!("answer-{}-{i}", d.id))
                 .relative()
                 .child(marks_view(i, &self.in_view))
+                .reach_filled(a.pick && !ticked)
                 .min_h(px(38.0))
                 .justify_center()
                 .px(px(12.0))
@@ -821,8 +866,16 @@ impl Panel {
                         .items_center()
                         .children((i < 9).then(|| kbd(i)))
                         .children(a.tick.map(|on| div().flex_none().size(px(16.0)).rounded(px(4.0)).border_1().border_color(if on { fill(PALE) } else { rgba(LINE) }).when(on, |el| el.bg(fill(PALE)).text_color(rgb(NAVY)).child(Icon::new(IconName::Check).xsmall()))))
-                        .child(div().flex_1().min_w_0().font_weight(FontWeight::SEMIBOLD).child(a.label.clone()))
-                        .when(a.pick && row && matches!(a.press, Press::Option(_) | Press::Ask(Key::Rec(_))), |el| el.child(div().flex_none().text_size(px(11.5)).child("tower’s pick"))),
+                        .child(
+                            // "tower's pick" beside a short answer, above a long one, which has the whole width.
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .flex_wrap_reverse()
+                                .gap_x(px(8.0))
+                                .child(div().flex_grow(1.0).max_w_full().font_weight(FontWeight::SEMIBOLD).child(a.label.clone()))
+                                .when(a.pick && row && matches!(a.press, Press::Option(_) | Press::Ask(Key::Rec(_))), |el| el.child(div().flex_none().text_size(px(11.5)).child("tower’s pick"))),
+                        ),
                 )
                 .when(!a.why.is_empty(), |el| {
                     let why = a.why.clone();
@@ -832,7 +885,9 @@ impl Panel {
                 ;
             // Never the second click of a double one, however late it is handled (macOS counts them by when they were made); ticks take each.
             let what = format!("{}\u{1e}{:?}", a.label, a.press);
-            let el = self.stands_for(if ticks { Takes::Each } else { Takes::Once }, el, format!("answer-{}-{i}", d.id), (i < 9).then_some(i), what, cx, move |this, cx| this.press_answer(&d2, i, press.clone(), cx));
+            // Of a merge only the first click of a series: the second half of a double one never merges, though its first came too early.
+            let takes = if ticks { Takes::Each } else if matches!(a.press, Press::Merge(_)) { Takes::First } else { Takes::Once };
+            let el = self.stands_for(takes, el, format!("answer-{}-{i}", d.id), (i < 9).then_some(i), what, cx, move |this, cx| this.press_answer(&d2, i, press.clone(), cx));
             if row {
                 col = col.child(el.w_full());
             } else {
@@ -856,6 +911,10 @@ impl Panel {
     /// The open card `id` still offers what was drawn of it.
     pub(super) fn as_drawn(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
         let Some(d) = self.decisions(cx).into_iter().find(|d| d.id == id && d.yours()) else { return false };
+        let Some((d, news)) = self.as_held(&d, cx) else { return false };
+        if news == super::held::News::Changed {
+            return false;
+        }
         let now = self.offer_of(&d, cx);
         self.shown_face.as_ref().is_some_and(|(drawn, _)| *drawn == now)
     }
@@ -888,7 +947,8 @@ impl Panel {
                 let label = o.label.clone();
                 let rule = model::rule_offer(d, &label);
                 // With what the card showed at that number: the tower refuses it if that changed meanwhile.
-                self.leave(&d.id, label.clone(), rule, model::Send::Answer { target: d.id.clone(), body: json!({ "choice": i, "label": label, "by": "mac" }) }, cx);
+                let body = self.signed(json!({ "choice": i, "label": label }));
+                self.leave(&d.id, label, rule, model::Send::Answer { target: d.id.clone(), body }, cx);
             }
             Press::Ask(key) => {
                 if let Some(set) = self.set_of(d, cx) {
@@ -946,6 +1006,7 @@ impl Panel {
             let key = format!("text:{}", d.id);
             div()
                 .id(SharedString::from(format!("details-{}", d.id)))
+                .reach()
                 .flex_none()
                 .h(px(34.0))
                 .px(px(10.0))
@@ -958,11 +1019,7 @@ impl Panel {
                 .text_color(g.muted)
                 .hover(|s| s.bg(rgba(SOFT)).text_color(glass().text))
                 .child(if open { "Less" } else { "Details" })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let k = key.clone();
-                    this.act(cx, |a| if !a.bodies.remove(&k) { a.bodies.insert(k); });
-                    cx.notify();
-                }))
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle_body(&key, cx)))
         };
         if let Some(field) = field {
             let (id2, d2, s2) = (id.clone(), d.clone(), set.map(|(s, t)| (s.clone(), t)));
@@ -976,6 +1033,7 @@ impl Panel {
                         .child(
                             div()
                                 .id(SharedString::from(format!("other-add-{id}")))
+                                .reach()
                                 .size(px(26.0))
                                 .flex()
                                 .flex_none()
@@ -1025,6 +1083,7 @@ impl Panel {
             let el = div()
                     .id(SharedString::from(format!("ticks-{id}")))
                     .debug_selector(|| format!("ticks-{id}"))
+                    .reach_filled(true)
                     .w_full()
                     .h(px(38.0))
                     .flex()
@@ -1056,6 +1115,7 @@ impl Panel {
             row = row.child(
                 div()
                     .id(SharedString::from(format!("other-{id}")))
+                    .reach_filled(true)
                     .flex_1()
                     .min_w(px(120.0))
                     .h(px(34.0))
@@ -1160,6 +1220,7 @@ impl Panel {
             rows = rows.child(
                 v_flex()
                     .id(SharedString::from(format!("answer-{}-{t}", set.id)))
+                    .reach()
                     .px(px(12.0))
                     .py(px(7.0))
                     .rounded(px(12.0))
@@ -1184,47 +1245,32 @@ impl Panel {
     pub(super) fn cards(&mut self, queue: &[Decision], here: bool, empty: &str, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let g = glass();
         let now = history::now_ms();
+        let over = self.just_over(queue, cx);
         let focus = self.tower.read(cx).deck.at(queue);
-        let open = model::open_card(queue, focus.as_deref()).cloned();
+        let open = model::open_card(queue, focus.as_deref()).filter(|_| over.is_none()).cloned();
         if let Some(d) = &open {
             // It stays until it is answered or left, whatever comes in.
             self.tower.update(cx, |t, _| t.deck.shows(&d.id));
         }
+        let open = self.holds(open, cx);
         self.shown_open = open.as_ref().map(|d| d.id.clone());
+        self.shown_queue = queue.iter().filter(|d| d.yours()).map(|d| d.id.clone()).collect();
         let face = open.as_ref().map(|d| self.offer_of(d, cx));
         self.in_view.borrow_mut().clear();
         if self.shown_face.as_ref().map(|(f, _)| f) != face.as_ref() {
             self.shown_face = face.map(|f| (f, std::time::Instant::now()));
         }
-        let Some(d) = open else {
-            return if queue.iter().any(|d| d.state == Stage::Answering) { self.on_its_way(queue, cx) } else if empty.is_empty() { vec![] } else { vec![super::home::empty_box(empty)] };
+        let card = match (&open, over) {
+            (_, Some(over)) => over,
+            (Some(d), None) => self.decision_card_new(d, here, now, cx),
+            _ if queue.iter().any(|d| d.state == Stage::Answering) => return self.on_its_way(queue, cx),
+            _ if empty.is_empty() => return vec![],
+            _ => return vec![super::home::empty_box(empty)],
         };
-        let mut items: Vec<AnyElement> = vec![];
-        // Something more urgent came in: said, not put in its place.
-        let first = queue.iter().find(|x| x.yours()).filter(|f| f.id != d.id && f.weight(now) > d.weight(now) && f.first_ms > d.first_ms).cloned();
-        if let Some(f) = first {
-            let (id, title) = (f.id.clone(), row_title(&f, &self.card_lines(&f, cx)));
-            items.push(
-                h_flex()
-                    .id("more-urgent")
-                    .w_full()
-                    .gap(px(8.0))
-                    .px(px(14.0))
-                    .py(px(7.0))
-                    .rounded(px(12.0))
-                    .border_1()
-                    .border_color(rgb(AMBER))
-                    .cursor_pointer()
-                    .text_size(px(13.0))
-                    .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).text_color(rgb(AMBER)).child("More urgent"))
-                    .child(div().flex_1().min_w_0().truncate().child(title))
-                    .on_click(cx.listener(move |this, _, _, cx| this.pick_card(&id, cx)))
-                    .into_any_element(),
-            );
-        }
-        items.push(self.decision_card_new(&d, here, now, cx));
+        // (Nothing that can come or go stands above it: `urgent_line` is in the line over the queue.)
+        let mut items: Vec<AnyElement> = vec![self.spot(card)];
         items.extend(self.on_its_way(queue, cx));
-        let rest: Vec<Decision> = queue.iter().filter(|x| x.yours() && x.id != d.id).cloned().collect();
+        let rest: Vec<Decision> = queue.iter().filter(|x| x.yours() && open.as_ref().is_none_or(|d| x.id != d.id)).cloned().collect();
         if !rest.is_empty() {
             items.push(div().px(px(4.0)).pt(px(6.0)).text_size(px(12.5)).text_color(g.muted).child(if rest.len() == 1 { "1 more after this".to_string() } else { format!("{} more after this", rest.len()) }).into_any_element());
             let mut rows = v_flex().w_full().rounded(px(14.0)).bg(rgba(SOFT)).overflow_hidden();
@@ -1242,6 +1288,7 @@ impl Panel {
                     v_flex()
                         .id(SharedString::from(format!("queue-{id}")))
                         .debug_selector(|| format!("queue-{id}"))
+                        .reach()
                         .w_full()
                         .px(px(14.0))
                         .py(px(8.0))
@@ -1259,7 +1306,7 @@ impl Panel {
                                 .child(div().min_w_0().truncate().child(sub.join(" · ")))
                                 .children(stake_word(r).map(|w| div().flex_none().text_color(rgb(ROSE)).child(w))),
                         )
-                        .on_click(cx.listener(move |this, _, _, cx| this.pick_card(&id, cx))),
+                        .on_press(cx.listener(move |this, _, _, cx| this.pick_card(&id, cx))),
                 );
             }
             items.push(rows.into_any_element());
@@ -1270,26 +1317,138 @@ impl Panel {
         items
     }
 
+    /// Something more urgent than the open card came into `queue`: said on
+    /// the line that is always there, not put in the card's place, and no
+    /// row of its own that would push the card down.
+    pub(super) fn urgent_line(&self, queue: &[Decision], cx: &mut Context<Self>) -> Option<AnyElement> {
+        let now = history::now_ms();
+        let open = model::open_card(queue, self.tower.read(cx).deck.at(queue).as_deref())?;
+        // An answer of the user's that didn't go: its card is back behind this one.
+        let failed = queue.iter().find(|x| x.yours() && x.id != open.id && self.tower.read(cx).deck.trouble(&x.id).is_some());
+        let (word, colour) = if failed.is_some() { ("Didn’t go through", ROSE) } else { ("More urgent", AMBER) };
+        let urgent = || queue.iter().find(|x| x.yours()).filter(|f| f.id != open.id && f.weight(now) > open.weight(now) && f.first_ms > open.first_ms);
+        let first = failed.or_else(urgent)?;
+        let (id, title) = (first.id.clone(), row_title(first, &self.card_lines(first, cx)));
+        Some(
+            h_flex()
+                .id("more-urgent")
+                .debug_selector(|| "more-urgent".into())
+                .reach()
+                .w_full()
+                .gap(px(7.0))
+                .cursor_pointer()
+                .text_size(px(13.0))
+                .line_height(px(20.0))
+                .hover(|s| s.opacity(0.8))
+                .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).text_color(rgb(colour)).child(word))
+                .child(div().flex_1().min_w_0().truncate().text_color(glass().text).child(title))
+                .on_click(cx.listener(move |this, _, _, cx| this.pick_card(&id, cx)))
+                .into_any_element(),
+        )
+    }
+
     /// The card with what belongs around it: why it is back from hold, its links, and Hold's field.
     fn decision_card_new(&mut self, d: &Decision, here: bool, now: u64, cx: &mut Context<Self>) -> AnyElement {
         let card = self.card(d, here, now, cx);
-        let back = Panel::back_line(d);
+        let back = Panel::back_line(d, self.acts(cx).bodies.contains(&format!("text:{}", d.id)));
         let strip = self.hold_strip(d, cx);
         let words = [d.title.as_str(), d.detail.as_str(), d.why.as_str()].join("\n");
         let links = super::talk::link_chips(&format!("card-{}", d.id), &words, d.sessions.first().map(|s| s.address.as_str())).map(|c| div().px(px(4.0)).child(c));
         v_flex().w_full().gap(px(8.0)).children(back.map(|b| div().px(px(4.0)).child(b))).child(card).children(links).children(strip).into_any_element()
     }
 
+    /// Shows the rest of a card, or less of it (`Acts::bodies`).
+    pub(super) fn toggle_body(&mut self, key: &str, cx: &mut Context<Self>) {
+        self.act(cx, |a| if !a.bodies.remove(key) { a.bodies.insert(key.to_string()); });
+        cx.notify();
+    }
+
+    /// The same for the card showing. False: there is none.
+    pub(super) fn toggle_details(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(id) = self.shown_open.clone() else { return false };
+        self.toggle_body(&format!("text:{id}"), cx);
+        true
+    }
+
     /// Picked from the rest: it is the card showing, at once.
-    fn pick_card(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub(super) fn pick_card(&mut self, id: &str, cx: &mut Context<Self>) {
         self.day.to_top();
         self.pick(id, cx);
     }
 
-    /// Answers that still go in (their session is busy): a line each, no card.
+    /// The user's answers that wait for their session's turn to end, without
+    /// those being taken back. `space`: that one's only.
+    pub(super) fn waits_for_turn(&self, space: Option<&str>, cx: &App) -> Vec<model::WaitingAnswer> {
+        let t = self.tower.read(cx);
+        let leaving = t.deck.leaving_ids();
+        let mut all = model::waiting_answers(t.state.as_ref().unwrap_or(&serde_json::Value::Null), space);
+        all.retain(|w| !leaving.contains(w.target()) && self.taking_back.get(w.target()) != Some(&w.at_ms));
+        all
+    }
+
+    /// "1 answer waits": said where it always shows (`Panel::glance`), as
+    /// their lines are under the queue.
+    pub(super) fn waits_words(&self, cx: &App) -> Option<String> {
+        match self.waits_for_turn(None, cx).len() {
+            0 => None,
+            1 => Some("1 answer waits".into()),
+            n => Some(format!("{n} answers wait")),
+        }
+    }
+
+    /// The user's answers that wait for their session's turn to end: a line
+    /// each with Undo, for as long as they wait. `space`: that one's only.
+    /// (Below the queue: they come and go by themselves, and above it that
+    /// would move the cards under a tap. No spinner: it may be an hour, and
+    /// one that turns draws the whole window again and again.)
+    pub(super) fn answers_waiting(&mut self, space: Option<&str>, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let waits = self.waits_for_turn(space, cx);
+        if waits.is_empty() {
+            return None;
+        }
+        let mut lines = v_flex().id("answers-waiting").w_full().gap(px(8.0)).when(space.is_none(), |el| el.anchor_scroll(Some(self.day.answers.clone())));
+        for w in waits {
+            let (id, at, line) = (w.target().to_string(), w.at_ms, w.line());
+            let whole = line.clone();
+            let undo = format!("undo-{id}");
+            // One may go in, or be taken back, and the next one's Undo stands there: that press isn't for it.
+            let button = self.stands_for(Takes::Beside, mbtn(undo.clone(), "Undo", false, None), undo, None, "Undo", cx, move |this, cx| this.pull_answer(&id, at, cx));
+            lines = lines.child(
+                h_flex()
+                    .w_full()
+                    .px(px(4.0))
+                    .gap(px(8.0))
+                    .items_center()
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("waits-{}", w.target())))
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(13.0))
+                            .line_height(px(18.0))
+                            .text_color(glass().muted)
+                            .map(look::lines(2))
+                            .text_ellipsis()
+                            .child(line)
+                            .tooltip(move |window, cx| {
+                                // (Its plain text is one line, which the window's edge cuts.)
+                                let whole = whole.clone();
+                                gpui_kit::component::tooltip::Tooltip::element(move |_, _| div().max_w(px(300.0)).py(px(3.0)).child(whole.clone())).build(window, cx)
+                            }),
+                    )
+                    .child(button),
+            );
+        }
+        Some(lines.into_any_element())
+    }
+
+    /// Answers that still go in (their session is busy): a line each, no
+    /// card. (One that waits for a turn to end has its own: `answers_waiting`.)
     fn on_its_way(&mut self, queue: &[Decision], cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let leaving = self.tower.read(cx).deck.leaving_ids();
-        let list: Vec<&Decision> = queue.iter().filter(|d| d.state == Stage::Answering && !leaving.contains(&d.id)).collect();
+        let t = self.tower.read(cx);
+        let leaving = t.deck.leaving_ids();
+        let waiting = model::waiting_answers(t.state.as_ref().unwrap_or(&serde_json::Value::Null), None);
+        let list: Vec<&Decision> = queue.iter().filter(|d| d.state == Stage::Answering && !leaving.contains(&d.id) && !waiting.iter().any(|w| w.target() == d.id)).collect();
         list.into_iter()
             .map(|d| {
                 // The tower merges it: how far it is, and a way to stop it.
@@ -1315,6 +1474,44 @@ impl Panel {
             .collect()
     }
 
+    /// Undo on an answer that waits for its session: the daemon takes it
+    /// back, and its card is open again, the one showing (as after Undo on
+    /// the last answer). A refusal (it went in) says so above the input.
+    pub(super) fn pull_answer(&mut self, id: &str, at_ms: u64, cx: &mut Context<Self>) {
+        if self.taking_back.insert(id.to_string(), at_ms) == Some(at_ms) {
+            return;
+        }
+        self.tower.update(cx, |t, _| t.deck.opens(id));
+        let (id, id2) = (id.to_string(), id.to_string());
+        let task = cx.background_executor().spawn(async move { crate::protocol::send(&crate::protocol::Request::TakeBack { id: id2, said: String::new(), why: String::new(), by: "mac".into(), from: None }) });
+        cx.spawn(async move |this, cx| {
+            let r = task.await;
+            let _ = this.update(cx, |this, cx| {
+                let why = match r {
+                    Ok(r) if r.ok => {
+                        // (They may be at another card by now: that one stays, and the view with it.)
+                        let opens = this.tower.update(cx, |t, cx| {
+                            cx.notify();
+                            t.deck.taken_back(&id, history::now_ms())
+                        });
+                        if opens {
+                            this.day.to_top();
+                        }
+                        return;
+                    }
+                    Ok(r) => r.error.unwrap_or_else(|| "It couldn't be taken back.".into()),
+                    Err(e) => format!("It couldn't be taken back: {e:#}"),
+                };
+                this.taking_back.remove(&id);
+                this.tower.update(cx, |t, _| t.deck.not_back(&id));
+                this.status = Some((false, why));
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     /// What was just answered, on the line that is always there (so nothing
     /// moves): what it was, Undo while it can be taken back, and "Always"
     /// where the answer may become a rule. `None`: nothing was, just now.
@@ -1327,6 +1524,7 @@ impl Panel {
             div()
                 .id(SharedString::from(id.clone()))
                 .debug_selector(|| id.clone())
+                .reach()
                 .flex_none()
                 .px(px(9.0))
                 .rounded_full()
@@ -1360,6 +1558,8 @@ impl Panel {
 
     /// Undo on the last answer: nothing is sent, and its card is back.
     pub(super) fn undo_answer(&mut self, id: &str, cx: &mut Context<Self>) {
+        // (Its card comes at once, whatever is being said in the place.)
+        self.over = None;
         self.tower.update(cx, |t, cx| {
             if t.deck.take_back(id) {
                 t.acts.sent.remove(id);

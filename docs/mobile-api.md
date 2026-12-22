@@ -545,7 +545,7 @@ each have their own call and their own event (`GET /v1/decisions`,
 | `POST /v1/ask` | `{"text": "what's everyone doing?"}`, or multipart with images (below). Optional `"space": "B2C support"` (a field named `space` in the form): asked in that space's view | Sends it to the tower like typing in the panel (it arrives as `[voice] …`). With `space`, to that space's own tower when it has one that can take it, else to the main tower with the space named in front (`In B2C support: …`); `404 no_space` for a name no space has (nothing is sent, no file saved). `202 {"sent": text, "attachments": [paths]}`, with `"space": name` when one was given. The canned "Okay." is played (on the phone when it's the voice). |
 | `POST /v1/agents/{address}/answer` | `{"decision": "approve"\|"refuse", "note": "only the read"}` | Tells the tower, as the user would: "Approve what t22 is asking for. only the read". The tower reads the session's screen and answers it, as today. `202`. |
 | `POST /v1/links/open` | `{"url": "https://…", "session": "t5"}` (`session` optional: the session the link came with) | Opens a web link on the Mac (feature `open-on-mac`), in the browser of the Claude account it is of: an Artifact in the account that published it (the tower notes each one a session publishes), else the account `session` runs on, else the default account's (`tower accounts browser`: Chrome for the default account, Brave for orca). For "Open on Mac" next to an Artifact link the phone's own browser isn't signed in to. Towers with it list `open-on-mac` in `features`. `200 {"opened": url, "browser": "Brave", "account": "orca"}` (`account` null: not known), `400 bad_url` (not one web link), `400 bad_address`, `503 not_opened`. |
-| `GET /v1/findings/queue` | | The bug spaces' line (also in every `missions` value as `findings`, see A mission): `{"cap": 4, "session_cap": 12, "sessions": 12, "processes": 8, "per_space": {"…": 2}, "mac_session_cap": 0, "mac_sessions": null, "at_work": 4, "spaces": ["…"], "full": "4 bug spaces at work, at most 4 at once", "queued": [{"place": 1, "id": "f12", "title": "…", "repo": "…", "places": ["src/x.ts:10"], "space": "the space it was found in", "session": "t3", "session_name": "…", "url": "https://claude.ai/…", "writeup": "…/f12.md", "queued_at": ms, "again": 0, "follows": "", "error": "", "tries": 0, "stuck": false}], "memory": {"guard": "warning", "min_free_percent": 15, "max_swap_gb": 8, "pressure": "warning", "free_percent": 12, "free_gb": 7.7, "swap_used_gb": 16.1, "tight": "memory is tight: …"}, "herdr_down": false, "paused": false, "paused_at": 0, "room_full": null}`. `full` is null when one may open, else why: "the bug queue is paused" first, while the user paused it (`paused`, since `paused_at`; `room_full` then says what would still hold it after Play, as `full` would), the space cap, the Claude-process cap (`sessions` counted, each bug space at least 3, of `session_cap`; `processes` run now), "memory is tight: …" (macOS's memory pressure at `memory.guard` or worse, under `min_free_percent` free, or `max_swap_gb` of swap while little is free) or "Herdr isn't answering"; a cap of 0: none. `503 no_line` when it can't be read. |
+| `GET /v1/findings/queue` | | The bug spaces' line (also in every `missions` value as `findings`, see A mission): `{"cap": 4, "session_cap": 12, "sessions": 12, "processes": 8, "per_space": {"…": 2}, "mac_session_cap": 0, "mac_sessions": null, "at_work": 4, "spaces": ["…"], "full": "4 bug spaces at work, at most 4 at once", "queued": [{"place": 1, "id": "f12", "title": "…", "repo": "…", "places": ["src/x.ts:10"], "space": "the space it was found in", "session": "t3", "session_name": "…", "url": "https://claude.ai/…", "writeup": "…/f12.md", "queued_at": ms, "again": 0, "follows": "", "error": "", "tries": 0, "stuck": false}], "memory": {"guard": "warning", "min_free_percent": 15, "max_swap_gb": 8, "pressure": "warning", "free_percent": 12, "free_gb": 7.7, "swap_used_gb": 16.1, "tight": "memory is tight: …"}, "disk": null, "herdr_down": false, "paused": false, "paused_at": 0, "room_full": null}`. `full` is null when one may open, else why: "the bug queue is paused" first, while the user paused it (`paused`, since `paused_at`; `room_full` then says what would still hold it after Play, as `full` would), the space cap, the Claude-process cap (`sessions` counted, each bug space at least 3, of `session_cap`; `processes` run now), "memory is tight: …" (macOS's memory pressure at `memory.guard` or worse, under `min_free_percent` free, or `max_swap_gb` of swap while little is free) or "Herdr isn't answering"; a cap of 0: none. `503 no_line` when it can't be read. |
 | `POST /v1/findings/{id}/bump` | | That finding first in line for a space (as `tower finding bump`; a dropped one comes back in). `200 {"id", "state": "queued", "line": {…}}`, `404 no_finding`, `409 not_in_line` (spun out already, or never published), `400 bad_finding` (an id is `f` and a number). The next `missions` event carries the new order. |
 | `POST /v1/findings/{id}/drop` | | That finding out of the line: its space never opens (as `tower finding drop`). `200 {"id", "state": "dropped", "line": {…}}`, `404 no_finding`, `409 not_in_line`, `400 bad_finding`. |
 | `POST /v1/findings/queue/pause` | | The whole line paused (as `tower finding pause`): no bug space opens by itself, nor for a finding published now; those at work go on. `200 {"paused": true, "changed": bool, "line": {…}}` (`changed` false: it was paused already). The next `missions` event carries it. |
@@ -565,7 +565,7 @@ each have their own call and their own event (`GET /v1/decisions`,
 | `PUT /v1/questions-policy` | `{"policy": "normal"\|"keep-moving"\|"ask-everything"}` | Saved in the Mac's config. |
 | `POST /v1/prs/{owner}/{repo}/{number}/confirm` | `{}` | Step one of a merge: GitHub is asked again, and the answer says what merging would do: `{"token","expires_ms","pr":{…},"method":"merge"\|"squash"\|"rebase","can":bool,"blocked":null\|"why","needs_override":null\|"what fails","warnings":["…"]}`. Show it to the user; the token is for this phone, this PR and its head commit as shown, for two minutes, once. `404 no_pr`, `503 github`. |
 | `POST /v1/prs/{owner}/{repo}/{number}/merge` | `{"token":"…"}` or `{"token":"…","override":true}` | Step two: merges with the repo's default method, pinned to the commit confirmed, never forced. `override: true` only after the user said a second time that the failing checks are unrelated. `200 {"merged":true,"pr":{…}}`; `403 bad_token` (missing, used, another PR or device, expired: confirm again); `409 {"error":{"code":"blocked"\|"needs_override"\|"changed"\|"merge_failed","message":"…"}}` (`changed`: new commits since the confirmation; `merge_failed`: GitHub refused, e.g. a required review). The token is used up either way. |
-| `POST /v1/prs/{owner}/{repo}/{number}/resolve` | `{}` | "Resolve conflicts" on the merge sheet of a PR that conflicts with its base (or is behind it, when the repo wants branches up to date): its own session (else another of its space in its repo, else one started in the space's worktree of the repo) is asked through the queue to merge the latest base into its branch, resolve the conflicts, re-run its checks and push. It never merges: once GitHub says the PR merges cleanly, it is the user's to merge again, on its merge card as before. A fresh try even after one came back to the user (`fix.back`). `200 {"asked":true\|false,"line":"Being fixed by <session>: resolving its conflicts with dev.","fix":{…},"pr":{…}}` (`asked: false`: a session is on it already, nothing sent twice); `409 not_resolvable` (no conflicts GitHub knows of, not open, a "Merge all" chain is merging it, or nobody could be asked: `message` says which). Show the button when the PR's `mergeable` is `conflicting` (or `merge_state` is `behind`: "Bring up to date") and no session is on it (`fix` absent, or `fix.back` set); while `fix` is set without `back`, show its `line` instead. Towers with it list `resolve` in `features`. |
+| `POST /v1/prs/{owner}/{repo}/{number}/resolve` | `{}` | "Resolve conflicts" on the merge sheet of a PR that conflicts with its base (or is behind it, when the repo wants branches up to date): its own session (else another of its space in its repo, else one started in the space's worktree of the repo) is asked through the queue to merge the latest base into its branch, resolve the conflicts, re-run its checks and push. It never merges: once GitHub says the PR merges cleanly, it is the user's to merge again, on its merge card as before. A fresh try even after one came back to the user (`fix.back`). `200 {"asked":true\|false,"line":"Being fixed by <session>: resolving its conflicts with dev.","fix":{…},"pr":{…}}` (`asked: false`: a session is on it already, or one is being asked, nothing sent twice); `409 not_resolvable` (no conflicts GitHub knows of, not open, a "Merge all" chain is merging it, or nobody could be asked: `message` says which). Show the button when the PR's `mergeable` is `conflicting` (or `merge_state` is `behind`: "Bring up to date") and no session is on it (`fix` absent, or `fix.back` set); while `fix` is set without `back`, show its `line` instead. While somebody is being asked (starting a session takes up to three minutes) `fix` is there with an empty `to` and `asking`, and the line reads "A session is being asked to resolve its conflicts with dev."; if nobody could be asked, `fix.back` says so and the button is back. Towers with it list `resolve` in `features`. |
 | `POST /v1/questions/{id}/interpret` | `{"tab":0,"text":"the second one"}` | `{"tab","choice":{"options":[1],"other":null}}`: a spoken answer as a choice, to show before sending. |
 | `POST /v1/questions/{id}/voice?tab=N` | a WAV take | `{"tab","heard","choice"}`: transcribed by the Mac's Whisper, then as `interpret`. |
 | `PATCH /v1/device` (or `PUT`) | `{"name": "Work phone"}` | Renames this phone (as Settings > Phone and `tower phone rename` do). `200 {"device": {"id", "name"}}`; `400 bad_name` (empty). |
@@ -821,7 +821,7 @@ API, contract or schema change; something public removed or renamed), or
 anything on the tower's escalate list (secrets, infrastructure, deploys,
 auth, deleting data, money, new dependencies, security); else it is **low
 risk**. A PR a plan predicted carries its prediction's score, read again on
-its own files at its head ("…, which the plan didn't predict" when they
+the files merging it changes ("…, which the plan didn't predict" when they
 show more). Show `score.line` on the chip and the merge card's row (amber
 when `needs_review`); a merge decision's `prs[]` carry it too, and a PR
 that needs review has its line among the merge's `warnings`. The state's
@@ -1071,8 +1071,9 @@ with its `line` under its name, and count its space as at work.
 [{kind: function | type | route | field | column | config | event, name,
 change: removed | renamed | signature | unread, renamed_to, file}],
 dependents: [{repo, file, line, uses, within, text}], searched: [repo
-names], reports: [{verdict: breaks | clean, text, by, at_ms}], sha,
-checked_ms}`: what it changes that others can use, who uses it (the
+names], reports: [{verdict: breaks | clean, text, by, at_ms}], sha, base,
+checked_ms, unread}`: what merging it changes in its base's newest commit
+(`base`) that others can use, who uses it (the
 function each use is in: `within`), and what the reviewer found running
 the dependents' tests. When anything uses what it changes, or a report says
 it breaks, the PR is a breaking change: its `score` says "Needs review: a
@@ -1081,7 +1082,9 @@ formatTotal to formatAmount, used by shop-web src/cart/Total.tsx:4 in
 renderTotal", and the tower never merges it. Show that warning on the
 PR's chip and its merge-card row, in rose; when nothing breaks, show
 "Nothing outside depends on what it changes (…; searched N repos)"
-quietly. A predicted PR has `dependents: [{what, used_by, breaks}]` and
+quietly. `unread: true` (absent otherwise): GitHub hasn't been able to say
+for half an hour or more what merging it changes now, and what stands here
+is from before. A predicted PR has `dependents: [{what, used_by, breaks}]` and
 `outside` (how the planner checked, or that nothing depends on it).
 
 Show "Waiting for you" when `waiting` and `state` is `open`. The Merge
@@ -1150,11 +1153,12 @@ of them run with `curl` against a tower, with what came back.
 
 | Call | Body | Returns |
 |---|---|---|
-| `GET /v1/decisions?space=<name>&all=1` | | `{"space": name or null, "count": n, "decisions": [Decision], "on_hold": [Decision]}` in queue order. Without `space`: the main queue, muted spaces left out. With it: that space's own, muted or not. `on_hold`: those the user put on hold there, newest hold first, not in `decisions` and not in `count` (see "On hold"). `all=1` adds `"closed": [Decision]`, the last 50 that closed, newest first. |
+| `GET /v1/decisions?space=<name>&all=1` | | `{"space": name or null, "count": n, "decisions": [Decision], "on_hold": [Decision], "answers_waiting": [WaitingAnswer]}` in queue order. Without `space`: the main queue, muted spaces left out. With it: that space's own, muted or not. `on_hold`: those the user put on hold there, newest hold first, not in `decisions` and not in `count` (see "On hold"). `answers_waiting`: answers that can still be taken back (see "Undo while an answer waits"). `all=1` adds `"closed": [Decision]`, the last 50 that closed, newest first. |
 | `GET /v1/decisions/{id}` | | `{"decision": Decision}`: an open one, or one that closed lately. `404 no_decision`. |
 | `POST /v1/decisions/{id}/answer` | `{"choice": n}`, `{"other": "text"}`, or a question's answers (below) | What the answer did (below). `409 closed` when it is over already; `409 changed` when the answer at that number is another one now; `409 too_soon` when its card had only just come up (see "An answer that was meant"). |
 | `POST /v1/decisions/{id}/hold` | `{"reason": "wait for the ingest filters, then we go for prod"}` (optional: the user's words) | Puts it on hold: `200 {"decision": Decision}` with its `hold`. Held again, the reason is the new one. `404 no_decision`, `409 closed` (it is over already). |
 | `POST /v1/decisions/{id}/unhold` | `{"why": "…"}` (optional; none: "you let it go from hold") | Back in the queue: `200 {"decision": Decision}` with `hold: null` and its `back`. `409 not_on_hold`, `404 no_decision`, `409 closed`. |
+| `POST /v1/decisions/{id}/take-back` | | The answer never goes in and the card waits again: `200 {"state": "open", "taken_back": [session], "went_in": [session], "decision": Decision}`. `409 went_in` with `at_ms` (when, or null) when it is in its session already, `404 no_decision`. `POST /v1/questions/{id}/take-back` is the same for a question set's id. |
 | `DELETE /v1/decisions/{id}` | | Dismisses it: out of the queue, nothing sent (a question's sets are dismissed with it). `200 {"dismissed": id, "state": "dismissed"}`; for one that is over already, `200` with the `state` it ended in. `404 no_decision`; `409 cannot_dismiss` (it can't go now: its answer is going in, say). |
 | `POST /v1/decisions/{id}/interpret` | `{"tab": 0, "text": "the second one"}` | A spoken answer as a choice, to show before sending (below). |
 | `POST /v1/decisions/{id}/voice?tab=N` | a WAV take | The same from a recording, with `heard`. |
@@ -1246,16 +1250,10 @@ still good. The same answer again, 700 ms or more after the refusal (and
 within a minute), always goes in. `409 changed`: the answer at that number is another one now; look
 again.
 
-A phone that never sent a `label` or a `shown_ms` runs an app from before
-them, which sends each answer the moment it is tapped. It is held to the
-longest its card can have been in view: since that phone's last answer,
-dismissal, hold or merge on another card, or since this card came up or its
-question or answers changed. Under 1.5 s (3 s for high risk, or an answer
-that can't be taken back) it is `too_soon` too. A merge without a
-`shown_ms` is held to 600 ms since its confirm's answer, for every phone. The first `label` or
-`shown_ms` a phone sends ends that for good (until it is paired anew): how
-close its answers come then says nothing. Words typed or said are never too
-soon.
+An answer without `shown_ms` is taken as it comes, so an app that leaves it
+out protects nobody from an answer meant for another card. A merge without
+one is held to 600 ms since its confirm's answer. Words typed or said are
+never too soon.
 
 On a `merge` card, offer a text field under its PRs ("Ask for a change to this PR…"): what is typed is sent with `POST /v1/decisions/{id}/answer` `{"other": "…"}` and the card stays open for the merge. Show its `notes` on the card ("You asked: …", with when), so the user sees it went.
 
@@ -1272,10 +1270,18 @@ On a `merge` card, offer a text field under its PRs ("Ask for a change to this P
 - A `kind` the app doesn't know (a newer tower's) is still the user's: show it as a plain card with its `title` and `sessions` and count it; never leave it out.
 - `id` is stable for the life of the decision. The same thing needing the
   user again after it closed is another decision, with another id.
-- `key` is what makes two sightings the same decision (the space and what
-  is asked, lowercased, punctuation dropped). The same key again never
-  makes a second decision: it adds 1 to `count`, moves `last_ms`, and adds
-  its session to `sessions`. `first_ms` is when it opened and never moves.
+- `key` is the space and what is asked, lowercased, punctuation dropped (with
+  ` @<session>` or ` @<session>-2` behind it when another open decision has the same words). A
+  session's question, and what is raised about it, is a decision of its own,
+  whoever else asks the same. The very same raise again about the same session
+  makes no second decision: it adds 1 to `count` and moves `last_ms`. So does
+  a cause of the whole account (such as billing) that towers raise about
+  others, which also adds their sessions to `sessions`. `first_ms` is when it
+  opened and never moves.
+- `again` (or null): it was asked before. `{"why","at_ms"}`: show `why` on the
+  card ("Asked again, 3 minutes after you answered: Yes"); there `at_ms` is
+  when they answered. A raise asked again after its answer is a new decision
+  with a new id: notify for it.
 - `sessions` are the sessions it is about. `waiting` on a session: blocked
   on it now (false: it works on something else meanwhile); `question_id`
   on a session of a `question` or `permission`: that session's own
@@ -1322,8 +1328,8 @@ On a `merge` card, offer a text field under its PRs ("Ask for a change to this P
   (a Codex approval's command, the plan to approve for a plan); for a
   `question`, its question set's detail (the message that asks, its end
   kept, so it starts with "…" when cut); for `choice` and `raised`, what the
-  tower gave with it (`tower raise --detail`; raised again with another, it
-  changes in place, the same id); `""` for a `merge` (its `prs` say it) and
+  tower gave with it (`tower raise --detail`; raised with another, it is
+  another decision); `""` for a `merge` (its `prs` say it) and
   whenever there is nothing more. A tower from before this has no `detail`:
   read a missing one as `""`.
 - `why`: the reason a question went to the user (the tower's words), the
@@ -1406,7 +1412,7 @@ two-step flow, which shows the user what merging would do before it is
 done. Each of the decision's `prs` has what the app needs:
 
 ```json
-{"key": "o/app#12", "repo": "o/app", "number": 12, "base": "dev", "title": "…",
+{"key": "o/app#12", "repo": "o/app", "number": 12, "base": "dev", "head": "feat/cart", "title": "…",
  "url": "https://github.com/o/app/pull/12",
  "checks": "pass",                 // pass | pending | fail | none (no checks ran)
  "note": "checks passing",         // the checks in words ("1 check failing: lint")
@@ -1453,8 +1459,8 @@ enough to do it:
 2. A decision is **new** when its id is not in that set. Notify for it
    when it is new, `muted` is `false` and `state` is `open`. Then add it.
 3. Everything else is a change to something already shown, and is silent:
-   - the same thing asked or raised again (another session, the same
-     line, another PR of the repo) is the same `id` with a higher `count`,
+   - the very same raise again, another PR of the repo, or another session
+     with the same account-wide cause is the same `id` with a higher `count`,
      a later `last_ms`, and maybe one more entry in `sessions` or `prs`.
      Never a new id;
    - `waiting` going up or down, `options` or `pick` changing, `state`
@@ -1463,6 +1469,13 @@ enough to do it:
      not when the space is unmuted either, as on the Mac.
 4. An id that was in the last event and is not in this one is over
    (answered, dismissed, stopped): take its card and its notification away.
+   What became of it is in the event's `over`, those that closed in the last
+   minute, newest first: `{"id", "state": "answered" | "stopped" |
+   "dismissed", "by": "mac" | "phone:<device>" | ... ("" when nobody's
+   answer closed it), "answer", "closed_ms"}`. An app that shows the card
+   just then can say it in its place for a moment ("Answered on your Mac:
+   Yes"). One whose answer is still going in is in `decisions`, with
+   `state` `answering` and its `by` and `answer`.
 
 The stream sends a `decisions` event right after `hello` and `state`, so an
 app that was away catches up on connecting with the same rule: what it has
@@ -1516,6 +1529,83 @@ counted or notified either.
 A decision is also said on the Mac once, when it first appears (an alert:
 a chat message of role `event`, and one spoken sentence, as an `audio` clip
 when a phone is the voice). The app needs neither to notify.
+
+### Undo while an answer waits
+
+An answer to a session that is still working waits until its turn ends. That
+can take an hour. Until then it can be taken back, not only in the first four
+seconds.
+
+`answers_waiting` lists those answers, oldest first, in `GET /v1/decisions`
+(for a space: that space's) and in the state and its `state` event (all of
+them). A `WaitingAnswer`:
+
+```json
+{
+  "question": "q2bd2c2bc9b6a",      // the question set it answers
+  "decision": "d0123456789ab",      // the card it was given on; null: there was none
+  "session": "t22", "name": "shop", "space": "Shop",
+  "title": "Want me to open the PR, or wait?",
+  "answer": "Yes, open it.",        // the words that will go in
+  "own": false,                     // true: the tower's own answer, not the user's
+  "at_ms": 1794171202515            // when it was given
+}
+```
+
+**What the app needs for it:** as long as a card's id is in some
+`decision` of `answers_waiting` with `own: false`, show "Your answer goes in
+when shop's turn ends" with Undo, also when the card itself is over
+already. Undo is `POST /v1/decisions/{decision}/take-back` (with no
+`decision`: `/v1/questions/{question}/take-back`). After it the card is in
+the queue again with its choices; its `again` (`{"why", "at_ms"}`, the line
+on a card that was asked again) says that the answer was taken back (and by
+whom, when it wasn't done on a card), and
+when. It isn't new: don't notify it. On `409 went_in`, say that it went in,
+and when (`at_ms`). It goes in or it is taken back, never both.
+
+### A question typed on a card
+
+Typed words that may ask something back ("is it tested?") are read first, a
+few seconds. `POST …/answer` returns at once: `200 {"ok": true, "id", "state":
+"answering", "reading": true}` (`"state": "open"` for a merge card, which
+stays as it is). Then one of three things happens:
+
+- They settle the card ("yes, why not?"): it closes as answered, as ever.
+- They are a question: the card is `open` again with its choices, and its
+  `asked_back` has it. The tower looks for the answer and puts it there.
+- They would settle it, but the card was put on hold meanwhile (or the answer
+  couldn't be carried out): the card is `open`, nothing new is in `asked_back`,
+  and `again` says that the answer didn't go in, with the user's words. (After a
+  hold its `at_ms` is when they typed them: tell it by a change of `again`, not
+  by a later time.)
+
+A session can take the words back while they are read, only when the user told
+it so. The card is `open` then, and `again` says who did it and with which words
+(while a question of theirs waits on the card, `again` keeps that one).
+
+```json
+"asked_back": [{                    // what the user asked on this card, oldest first; [] when nothing
+  "n": 1,                           // its number on this card, also in the lines of `again`
+  "words": "is it tested?",
+  "at_ms": 1794171202515,
+  "answer": "Yes, on two phones.",  // "" while it waits
+  "by": "the tower",                // who answered: "the tower", or a session's name; "" while it waits
+  "answered_ms": 1794171290000      // null while it waits
+}]
+```
+
+**What the app needs for it:** nothing to be safe: `again` carries a line to
+show as it stands, "Waiting for the answer to …", then "You asked …: …" (with
+more than one question a line each, with its number: keep the line breaks; all
+that still wait are there, and the newest answer). An
+answer comes with a new `again.at_ms`, the same as its `answered_ms`, in the
+same event; a card's answers can come in any order. Better
+is to show `asked_back` as a short exchange above the choices. When `answer`
+appears, notify it once: the user asked for it. The question going out isn't
+news. Don't say "answered" for a reply with `"reading": true`; it isn't known
+yet. Undo (`take-back`) works while it is read. `POST
+/v1/questions/{id}/answer` does the same for its card; its own reply is
+unchanged.
 
 ### A mission
 
@@ -1891,7 +1981,7 @@ before.
   "program": "claude",               // or "codex"
   "model": "claude-opus-5-5",        // the setting
   "effort": "high",                  // low | medium | high | xhigh | max
-  "choices": {"models": [{"id": "claude-fable-5-2", "label": "Fable 5.2"}, {"id": "claude-opus-5-5", "label": "Opus 5.5"},
+  "choices": {"models": [{"id": "claude-fable-5-2", "label": "Fable 5.2"}, {"id": "claude-opus-5-6", "label": "Opus 5.6"}, {"id": "claude-opus-5-5", "label": "Opus 5.5"},
                          {"id": "claude-sonnet-5-5", "label": "Sonnet 5.5"}, {"id": "claude-haiku-5-5", "label": "Haiku 5.5"}],
               "efforts": ["low", "medium", "high", "xhigh", "max"]},
   "running": [{"brain": "tower", "space": null, "address": "t7", "model": "sonnet", "effort": "medium", "restart": true}],

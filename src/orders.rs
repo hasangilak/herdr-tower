@@ -6,10 +6,9 @@
 //! work, a hold of the user's lifted (`KINDS`). Reading, reviewing, testing
 //! or writing code about any of these is a session's daily work.
 //!
-//! Words can't tell the two apart: a list of them stopped 85 of 141
-//! steps, most of them reviews that only named such a thing, and let 92 of
-//! 200 made-up orders through ("Let it fly", "Weg damit"). So a step is
-//! read twice:
+//! Words can't tell the two apart: a list of them stopped many a review that
+//! only named such a thing, and let 92 of 200 made-up orders through ("Let
+//! it fly", "Weg damit"). So a step is read twice:
 //! - by rule (`by_rule`): a command that merges, pushes to a shared branch or
 //!   lifts a hold stops it, whatever the reader says;
 //! - by the reader, a model asked one question (`prompt`), which names the

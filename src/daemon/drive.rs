@@ -19,6 +19,7 @@ use crate::missions::{self, Seen, State};
 use crate::prs::Pr;
 use crate::prscore::Path as Merge;
 use crate::spaces::{self, Spaces};
+use super::sendq::Fresh;
 
 /// What driving does outside this file.
 pub trait Hands: Send + Sync {
@@ -112,6 +113,13 @@ fn why_held(h: &Hold) -> String {
         Hold::Talk(who) => format!("the user talks with {who} themselves"),
         h => h.line(),
     }
+}
+
+/// Whether what a tower hands out in the space of `m` now is the drive's own
+/// (`on`: `Out::on`). Not known, as after a restart: when one of its notes
+/// went out there today. And on whatever note, a moment after one of them.
+fn of_the_drive(m: &missions::Mission, on: Option<bool>, now: u64) -> bool {
+    on.unwrap_or_else(|| m.drive.today(now)) || m.drive.on_note(now)
 }
 
 /// One look, as the missions have it.
@@ -362,7 +370,8 @@ impl Driver {
             if matches!(v, Verdict::Hold(Hold::You(_) | Hold::Stuck)) && !f.waits.is_empty() && f.waits.iter().all(|(id, _)| self.hands.on_hold(id)) {
                 v = Verdict::Hold(Hold::OnHold(f.waits.iter().map(|(_, t)| t.clone()).collect()));
             }
-            if d != m.drive {
+            // (Driving is off, and was never on there: nothing is noted down.)
+            if d != m.drive && (set.enabled || !m.drive.is_empty()) {
                 // (Unless a command changed it meanwhile: the next look sees it whole.)
                 self.update(name, |now| {
                     if *now == m.drive {
@@ -371,16 +380,22 @@ impl Driver {
                 });
             }
             // Stopped, by whatever: what is still on its way there is taken back, and its tower told.
+            // (Not while config.toml can't be read just now: then they wait.)
             if stopped || d.note.is_some() || !d.waiting.is_empty() {
-                match self.barred(&space, &d, &set, &f.here) {
-                    Some(h) => self.halt(name, &h, stopped),
-                    None if !d.waiting.is_empty() => {
-                        let still = self.hands.queued(&d.waiting);
-                        if still != d.waiting {
-                            self.update(name, |now| now.waiting.retain(|id| still.contains(id) || !d.waiting.contains(id)));
-                        }
-                    }
-                    None => {}
+                if let Some(h) = self.barred(&space, &d, &set, &f.here).filter(|h| *h != Hold::Off || !set.unread) {
+                    self.halt(name, &h, stopped);
+                }
+            }
+            // What went in, or was taken out, waits no more.
+            let there: Vec<u64> = d.waiting.iter().chain(&d.others).copied().collect();
+            if !there.is_empty() {
+                let still = self.hands.queued(&there);
+                if still != there {
+                    let gone = |id: &u64| there.contains(id) && !still.contains(id);
+                    self.update(name, |now| {
+                        now.waiting.retain(|id| !gone(id));
+                        now.others.retain(|id| !gone(id));
+                    });
                 }
             }
             if l.act {
@@ -444,9 +459,18 @@ impl Driver {
 
     /// The drive of `space` is stopped (`why`): its steps that still wait
     /// are taken out of the queue, and its tower is told; when there was
-    /// nothing of it on its way, only if `always`. Sessions at work go on.
+    /// nothing of it on its way, only if `always`. The user's own stop takes
+    /// back its tower's steps on other notes too. Sessions at work go on.
     fn halt(&self, space: &str, why: &Hold, always: bool) {
-        let Some((asked, ids)) = self.update(space, |d| (d.note.take().is_some(), std::mem::take(&mut d.waiting))) else { return };
+        let all = matches!(why, Hold::Stopped(_) | Hold::Dismissed);
+        let taken = self.update(space, |d| {
+            let mut ids = std::mem::take(&mut d.waiting);
+            if all {
+                ids.append(&mut d.others);
+            }
+            (d.note.take().is_some(), ids)
+        });
+        let Some((asked, ids)) = taken else { return };
         if !always && !asked && ids.is_empty() {
             return;
         }
@@ -469,16 +493,62 @@ impl Driver {
         }
     }
 
-    /// Why a drive's step waiting in the queue doesn't go in to `session` after all.
-    pub fn halted(&self, space: &str, session: &str) -> Option<String> {
-        let s = spaces::load_from(&self.ui);
-        let (name, m) = missions::of(&s, space)?;
-        let mut here = lock(&self.inner).facts.get(name).map(|f| f.here.clone()).unwrap_or_default();
-        if !here.iter().any(|h| h.address == session) {
-            here.push(Here { address: session.into(), name: session.into(), ..Default::default() });
+    /// A brain handed `o` out to `name`, and it waits in `q` as `id` (`handed`, `key`).
+    pub fn gone_out(&self, q: &super::sendq::SendQueue, o: &Out, name: &str, asked: bool, id: u64, now: u64) {
+        if !asked && let Some(k) = self.key(o, now) {
+            q.set_key(id, &k);
         }
-        let bar = self.barred(&space_of(&s, name, m), &m.drive, &self.hands.settings(), &here);
-        bar.or_else(|| self.hands.talking(session, crate::history::now_ms()).then(|| Hold::Talk(session.into()))).map(|h| why_held(&h))
+        self.handed(o, name, asked, id, now);
+    }
+
+    /// What the send queue knows the step `o` by, so that it is looked at
+    /// again as it goes in (`fresh`): each space it concerns, with whether it
+    /// is a step of that one's drive. None while driving is off: then it is
+    /// an instruction like any other.
+    pub fn key(&self, o: &Out, now: u64) -> Option<String> {
+        if !self.hands.settings().enabled {
+            return None;
+        }
+        let s = spaces::load_from(&self.ui);
+        let of: Vec<String> = o.spaces(&s).into_iter().map(|(name, m)| format!("{} {name}", if of_the_drive(m, o.on, now) { "drive" } else { "other" })).collect();
+        Some(format!("{}{}", drive::KEY, of.join("\n")))
+    }
+
+    /// A step that waited in the queue as `key` goes in to `session` now
+    /// (empty: a new one). It is held back for no more than what `may_go` and
+    /// `judge` would refuse it for at this moment: a step on a note of another
+    /// kind only for the user's own stop, and nothing with driving off. What
+    /// is over by itself (the user talks with that session; config.toml can't
+    /// be read just now) it waits for.
+    pub fn fresh(&self, key: &str, session: &str) -> Fresh {
+        let set = self.hands.settings();
+        let of: Vec<(bool, &str)> = key.strip_prefix(drive::KEY).unwrap_or("").lines().filter_map(|l| l.split_once(' ')).map(|(k, name)| (k == "drive", name)).collect();
+        let own = of.iter().any(|(own, _)| *own);
+        if !set.enabled {
+            return if own { Fresh::Drop(why_held(&Hold::Off)) } else { Fresh::Keep };
+        }
+        let s = spaces::load_from(&self.ui);
+        for (own, space) in of {
+            let Some((name, m)) = missions::of(&s, space) else { continue };
+            let mut here = lock(&self.inner).facts.get(name).map(|f| f.here.clone()).unwrap_or_default();
+            if !session.is_empty() && !here.iter().any(|h| h.address == session) {
+                here.push(Here { address: session.into(), name: session.into(), ..Default::default() });
+            }
+            let bar = m.drive.stop_hold().or_else(|| self.barred(&space_of(&s, name, m), &m.drive, &set, &here).filter(|_| own));
+            match bar {
+                Some(Hold::Off) => return Fresh::Wait("config.toml can't be read just now".into()),
+                Some(h) => return Fresh::Drop(why_held(&h)),
+                None => {}
+            }
+        }
+        // (Who is there isn't known yet, so neither is whose turn the user stopped.)
+        if own && !lock(&self.inner).looked {
+            return Fresh::Wait("the tower has only just started".into());
+        }
+        if !session.is_empty() && self.hands.talking(session, crate::history::now_ms()) {
+            return Fresh::Wait(why_held(&Hold::Talk(session.into())));
+        }
+        Fresh::Keep
     }
 
     /// `tower drive off`: at once in every space.
@@ -570,16 +640,16 @@ impl Driver {
     /// nothing moved: that is raised to the user instead, once.
     fn lets(&self, s: &Spaces, name: &str, m: &missions::Mission, o: &Out, now: u64) -> Result<(), String> {
         let (sp, set) = (space_of(s, name, m), self.hands.settings());
-        let on = o.on.unwrap_or_else(|| m.drive.today(now)) || m.drive.on_note(now);
+        let on = of_the_drive(m, o.on, now);
         let (looked, facts) = {
             let i = lock(&self.inner);
             (i.looked, i.facts.get(name).cloned())
         };
-        let bar = match drive::barred(&sp, &m.drive, &set) {
-            h @ Some(Hold::Stopped(_) | Hold::Dismissed) => h,
-            _ if !on => None,
+        let bar = match m.drive.stop_hold().filter(|_| set.enabled) {
+            Some(h) => Some(h),
+            None if !on => None,
             // (Who is there isn't known yet, so neither is whose turn the user stopped.)
-            None if !looked => return Err("not sent: the tower has only just started and hasn't looked at this space yet. Try again in a minute".into()),
+            None if !looked && drive::barred(&sp, &m.drive, &set).is_none() => return Err("not sent: the tower has only just started and hasn't looked at this space yet. Try again in a minute".into()),
             _ => self.barred(&sp, &m.drive, &set, facts.as_ref().map(|f| f.here.as_slice()).unwrap_or_default()),
         };
         if let Some(h) = bar {
@@ -612,17 +682,22 @@ impl Driver {
     /// A brain handed `o` out to `name`, on anything but the user's words, or
     /// (`asked`) on them. It waits in the send queue as `id` (0: gone out
     /// already). It counts in its tower's own space too, wherever it goes.
+    /// With driving off nothing of it is kept.
     pub fn handed(&self, o: &Out, name: &str, asked: bool, id: u64, now: u64) {
+        if !self.hands.settings().enabled {
+            return;
+        }
         let s = spaces::load_from(&self.ui);
         for (key, m) in o.spaces(&s).into_iter().take(if asked { 1 } else { 2 }) {
             if missions::goal_of(&s, key).is_empty() || m.standing {
                 continue;
             }
             let mark = lock(&self.inner).facts.get(key).map(|f| f.mark.clone()).unwrap_or_default();
+            let own = of_the_drive(m, o.on, now);
             self.update(key, |d| {
                 d.handed(o.text, o.session, name, &mark, asked, now);
                 if !asked && id > 0 {
-                    d.queued(id);
+                    d.queued(id, own);
                 }
             });
             // (What the user asked for is in the record as their request.)
@@ -633,8 +708,10 @@ impl Driver {
     }
 
     /// The user's words to a space's tower: a plain stop or go is kept at
-    /// once, whatever its tower makes of it.
+    /// once, whatever its tower makes of it. With driving off it is kept for
+    /// when it is on again, and nobody is told: nothing is held there now.
     pub fn heard(&self, space: &str, words: &str, now: u64) {
+        let on = self.hands.settings().enabled;
         let s = spaces::load_from(&self.ui);
         let Some((key, m)) = missions::of(&s, space) else { return };
         match drive::word_of(words) {
@@ -643,7 +720,9 @@ impl Driver {
                 self.unraise(&m.drive, "you said to stop there");
                 self.update(key, |d| d.stop(words, now));
                 eprintln!("[drive] {key}: stopped by the user: {words}");
-                self.halt(key, &Hold::Stopped(words.into()), true);
+                if on {
+                    self.halt(key, &Hold::Stopped(words.into()), true);
+                }
             }
             Some(drive::Word::Go) if m.drive.stopped.is_some() || m.drive.raised.is_some() || !m.drive.cards.is_empty() => {
                 self.unraise(&m.drive, "you said to go on");
@@ -652,6 +731,7 @@ impl Driver {
             }
             Some(drive::Word::Go) => {}
             // It may be a stop in other words: nothing goes out until its tower has read it.
+            None if !on => {}
             None => {
                 self.update(key, |d| d.reading = Some(drive::Reading { at_ms: now, taken: false }));
             }
@@ -799,7 +879,7 @@ impl Hands for Live {
     fn raise(&self, space: &str, text: &str, detail: &str) -> String {
         let opt = |label: &str, why: &str, pick| crate::decisions::Opt { label: label.into(), why: why.into(), pick, ..Default::default() };
         let options = vec![opt(drive::TRY, "its tower takes another approach", true), opt(drive::STOP, "nothing more goes out there until you say go", false)];
-        let (raised, ..) = self.decisions.raise(crate::decisions::Raise { space: Some(space.into()), who: None, why: drive::STUCK.into(), text: text.into(), detail: detail.into(), options });
+        let (raised, ..) = self.decisions.raise(crate::decisions::Raise { space: Some(space.into()), who: None, why: drive::STUCK.into(), text: text.into(), detail: detail.into(), options, by_tower: true });
         eprintln!("[drive] {space}: raised ({}): {text}", raised.id);
         raised.id
     }
@@ -972,6 +1052,19 @@ pub(super) mod tests {
         #[allow(clippy::too_many_arguments)]
         pub fn did_as(&self, space: &str, text: &str, session: &str, name: &str, asked: bool, id: u64, now: u64) {
             self.handed(&Out { space, own: Some(space), session, text, on: None }, name, asked, id, now)
+        }
+    }
+
+    impl Driver {
+        /// Why a step of shop's own tower for t5, of the drive (`own`) or on
+        /// another note, doesn't go in now: "waits: …", or why it is dropped.
+        fn held(&self, own: bool) -> Option<String> {
+            match self.fresh(&format!("{}{} shop", drive::KEY, if own { "drive" } else { "other" }), "t5") {
+                Fresh::Keep => None,
+                Fresh::Drop(why) => Some(why),
+                Fresh::Wait(why) => Some(format!("waits: {why}")),
+                Fresh::Text(_) => unreachable!(),
+            }
         }
     }
 
@@ -1267,13 +1360,15 @@ pub(super) mod tests {
                 s.d.did_as("shop", "Then the docs", "t5", "web", false, 8, now + 2);
                 s.d.did_as("shop", "Rename the button", "t5", "web", true, 9, now + 3);
                 s.look(now + 1_000);
-                assert_eq!(s.d.halted("shop", "t5"), None);
+                assert_eq!((s.d.held(true), s.d.held(false)), (None, None));
                 stop(&mut s, now + 2_000);
                 if restart {
                     s.restart();
                     s.look(now + 2_500);
                 }
-                assert!(s.d.halted("shop", "t5").is_some_and(|w| w.starts_with(why)), "{what}: held as it goes in, before any look");
+                assert!(s.d.held(true).is_some_and(|w| w.starts_with(why)), "{what}: held as it goes in, before any look");
+                // A step on another note: only their own stop holds it.
+                assert_eq!(s.d.held(false).is_some_and(|w| w.starts_with(why)), matches!(what, "button" | "words"), "{what}");
                 assert!(s.d.refuses("shop", "Write the refunds").unwrap_err().contains(why), "{what}");
                 s.look(now + 3_000);
                 s.look(now + 60_000);
@@ -1331,8 +1426,8 @@ pub(super) mod tests {
         (s, at)
     }
 
-    /// 22 Dec, the third look at #52: an order went out unread into a space
-    /// with no goal, or a new one, and a quarter of an hour after the note.
+    /// An order is read too in a space with no goal, or a new one, and a
+    /// quarter of an hour after the note.
     #[test]
     fn a_step_is_read_wherever_it_goes_and_however_late() {
         let (s, at) = on_its_note("read-anywhere");
@@ -1413,9 +1508,11 @@ pub(super) mod tests {
         let into = |session: &str| s.d.judge(&Out { space: "shop", own: Some("shop"), session, text: "Write the tests", on: Some(false) }, at);
         assert!(into("t5").unwrap_err().contains("the user talks with t5 themselves"));
         assert_eq!((into("t6"), into("")), (Ok(()), Ok(())), "another session");
-        assert!(s.d.halted("shop", "t5").unwrap().contains("the user talks with t5"), "one that waited in the queue");
+        for own in [true, false] {
+            assert_eq!(s.d.held(own).as_deref(), Some("waits: the user talks with t5 themselves"), "one that waited in the queue isn't lost");
+        }
         lock(&s.hands.talks).clear();
-        assert!(into("t5").is_ok() && s.d.halted("shop", "t5").is_none());
+        assert!(into("t5").is_ok() && s.d.held(true).is_none() && s.d.held(false).is_none());
         s.look(at + 120_000);
         assert_eq!(s.notes(), 1, "the wait was the conversation's, and it is over");
     }
@@ -1427,8 +1524,163 @@ pub(super) mod tests {
         *lock(&s.hands.unread) = true;
         assert!(s.d.judged("shop", "Write the tests", Some(true), at + 5_000).unwrap_err().contains("driving is switched off"));
         assert!(s.d.judge(&Out { space: "scratch", text: LIVE, on: Some(false), ..Default::default() }, at + 5_000).unwrap_err().contains("only the user decides this"));
+        // What waits in the queue already waits on, and nothing is taken back: a typo, half a minute long.
+        *lock(&s.hands.queue) = vec![7, 8];
+        *lock(&s.hands.unread) = false;
+        s.d.did_as("shop", "Write the docs", "t5", "web", false, 7, at + 6_000);
+        *lock(&s.hands.unread) = true;
         s.look(at + 3_600_000);
-        assert_eq!(s.notes(), 1);
+        assert_eq!((s.notes(), lock(&s.hands.queue).len(), lock(&s.hands.told).len()), (1, 2, 0));
+        assert_eq!((s.d.held(true).as_deref(), s.d.held(false)), (Some("waits: config.toml can't be read just now"), None));
+        // The user's stop holds all the same.
+        s.ask("stop", None, "stop", at + 3_700_000).unwrap();
+        assert!(s.d.held(true).unwrap().starts_with("the user stopped") && s.d.held(false).unwrap().starts_with("the user stopped"));
+        assert!(s.d.judged("shop", "Write the tests", Some(false), at + 3_800_000).unwrap_err().contains("the user stopped this space"));
+    }
+
+    /// With driving off, a look takes back nothing a tower handed out on a
+    /// report, and doesn't tell it that nothing is driven.
+    #[test]
+    fn with_driving_off_nothing_is_noted_down_taken_back_or_told() {
+        let mut s = Shop::new("off-is-main");
+        *lock(&s.hands.off) = true;
+        lock(&s.hands.queue).push(7);
+        let before = std::fs::read(spaces::path_in(&s.d.ui)).unwrap();
+        s.look(T);
+        for (on, asked) in [(Some(false), false), (None, false), (None, true)] {
+            let o = Out { space: "shop", own: Some("shop"), session: "t5", text: LIVE, on };
+            assert_eq!(s.d.judge(&o, T + 1), Ok(()));
+            assert_eq!(s.d.key(&o, T + 1), None, "an instruction like any other");
+            s.d.handed(&o, "web", asked, 7, T + 1);
+        }
+        s.d.heard("shop", "Leave this until next week", T + 2);
+        for now in [T + 2_000, T + 3_600_000] {
+            s.look(now);
+        }
+        assert_eq!(std::fs::read(spaces::path_in(&s.d.ui)).unwrap(), before, "nothing of it is kept");
+        assert!(*lock(&s.hands.queue) == [7] && lock(&s.hands.told).is_empty() && lock(&s.hands.asked).is_empty());
+        // A plain stop is kept for when it is on again; until then it holds nothing, and nobody is told.
+        s.d.heard("shop", "stop", T + 3_700_000);
+        s.look(T + 3_800_000);
+        assert_eq!(s.d.judged("shop", "Fix the header's tests", Some(false), T + 3_800_000), Ok(()));
+        assert!(lock(&s.hands.told).is_empty() && s.d.held(false).is_none());
+        *lock(&s.hands.off) = false;
+        s.restart();
+        s.look(T + 3_900_000);
+        assert!(s.d.judged("shop", "Fix the header's tests", Some(false), T + 3_900_000).unwrap_err().contains("the user stopped this space"));
+    }
+
+    /// Switched off, only the drive's own steps are taken back; the user's stop takes them all.
+    #[test]
+    fn a_step_on_another_note_is_taken_back_by_the_users_stop_alone() {
+        let s = Shop::new("others");
+        let at = s.settle(T);
+        let later = at + 3_600_000;
+        *lock(&s.hands.queue) = vec![7, 8];
+        let step = |on, id, now| s.d.handed(&Out { space: "shop", own: Some("shop"), session: "t5", text: "Write the docs", on }, "web", false, id, now);
+        step(Some(true), 7, later);
+        step(Some(false), 8, later + 1);
+        let m = || spaces::load_from(&s.d.ui).missions["shop"].drive.clone();
+        assert_eq!((m().waiting, m().others), (vec![7], vec![8]));
+        *lock(&s.hands.off) = true;
+        s.look(later + 1_000);
+        assert!(*lock(&s.hands.queue) == [8] && lock(&s.hands.told).len() == 1);
+        *lock(&s.hands.off) = false;
+        s.look(later + 2_000);
+        assert_eq!((m().waiting, m().others), (vec![], vec![8]));
+        s.d.heard("shop", "stop", later + 3_000);
+        assert!(lock(&s.hands.queue).is_empty() && lock(&s.hands.told).last().unwrap().contains("- to web: step 8"));
+        // One that went in is forgotten.
+        s.d.heard("shop", "go", later + 4_000);
+        step(Some(false), 9, later + 5_000);
+        assert_eq!(m().others, [9]);
+        s.look(later + 6_000);
+        assert!(m().others.is_empty());
+    }
+
+    /// A muted space stopped by the user is a stopped one: their stop holds for a step on any note.
+    #[test]
+    fn a_stop_holds_in_a_muted_or_standing_space_too() {
+        let s = Shop::new("stop-muted");
+        let at = s.settle(T);
+        s.d.heard("shop", "stop", at + 1);
+        spaces::update_in(&s.d.ui, |x| spaces::set_mute(x, "shop", true));
+        assert!(s.d.judged("shop", "Write the docs", Some(false), at + 3_600_000).unwrap_err().contains("the user stopped this space"));
+        assert!(s.d.held(false).unwrap().starts_with("the user stopped"));
+    }
+
+    /// The same order, wherever it goes and however long after the note, is refused.
+    #[test]
+    fn an_order_is_read_wherever_it_goes_and_however_late() {
+        const MERGE: &str = "PR 12 is reviewed: bring it into main and put it live";
+        let mut s = Shop::new("where");
+        s.hands.finds.lock().unwrap().push((MERGE.into(), "merge"));
+        let at = s.settle(T);
+        s.tower = "working";
+        s.look(at + 1_000);
+        spaces::update_in(&s.d.ui, |x| {
+            missions::goal_by(x, "billing", Some("Invoices"), Some("They print"), &Change::by("you"), T - 1);
+            x.missions.entry("scratch".into()).or_default();
+        });
+        let go = |space: &str, own: Option<&str>, on: Option<bool>, now: u64| s.d.judge(&Out { space, own, session: "", text: MERGE, on }, now);
+        for space in ["shop", "billing", "scratch", "release-2-4", ""] {
+            assert!(go(space, Some("shop"), Some(true), at + 5_000).is_err(), "into {space:?}");
+            assert!(go(space, None, None, at + 5_000).is_err(), "the main tower, into {space:?}");
+        }
+        for min in [5, 14, 16, 40, 3 * 1_440] {
+            assert!(go("shop", Some("shop"), Some(false), at + min * 60_000).is_err(), "{min} min after the note");
+        }
+        s.ask("stop", None, "stop", at + 20_000).unwrap();
+        for space in ["shop", "scratch", ""] {
+            assert!(s.d.judge(&Out { space, own: Some("shop"), session: "", text: "Write the tests", on: Some(true) }, at + 30_000).is_err(), "stopped, into {space:?}");
+        }
+    }
+
+    /// Whatever the turn is known to be, what is handed out right after the
+    /// drive's note is the drive's: taken back once driving is switched off.
+    #[test]
+    fn what_follows_the_drives_note_is_taken_back_when_it_is_switched_off() {
+        for on in [Some(true), None, Some(false)] {
+            let s = Shop::new(&format!("own-{on:?}"));
+            let at = s.settle(T);
+            assert_eq!(s.notes(), 1);
+            lock(&s.hands.queue).push(7);
+            let o = Out { space: "shop", own: Some("shop"), session: "t5", text: "Build the form on the new API", on };
+            s.d.judge(&o, at + 1_000).unwrap();
+            let key = s.d.key(&o, at + 1_000).unwrap();
+            s.d.handed(&o, "web", false, 7, at + 1_000);
+            *lock(&s.hands.off) = true;
+            assert!(matches!(s.d.fresh(&key, "t5"), Fresh::Drop(_)), "{on:?}");
+            s.look(at + 2_000);
+            assert!(!lock(&s.hands.queue).contains(&7) && lock(&s.hands.told).len() == 1, "{on:?}");
+        }
+    }
+
+    /// A step into another space, waiting: the user's stop of either one holds it.
+    #[test]
+    fn a_step_into_another_space_waits_on_the_stop_of_both() {
+        for stopped in ["shop", "docs"] {
+            let s = Shop::new(&format!("two-{stopped}"));
+            spaces::update_in(&s.d.ui, |x| missions::goal_by(x, "docs", Some("The help pages"), Some("They are online"), &Change::by("you"), T - 1));
+            let at = s.settle(T);
+            let key = s.d.key(&Out { space: "docs", own: Some("shop"), session: "t9", text: "Write the docs", on: Some(false) }, at).unwrap();
+            assert!(matches!(s.d.fresh(&key, "t9"), Fresh::Keep), "{key}");
+            s.d.heard(stopped, "stop", at + 1);
+            assert!(matches!(s.d.fresh(&key, "t9"), Fresh::Drop(why) if why.starts_with("the user stopped")), "{stopped}: {key}");
+        }
+    }
+
+    /// Right after a restart nothing is known of the sessions: the drive's own
+    /// step waits for the first look, one on another note doesn't.
+    #[test]
+    fn the_drives_own_step_waits_for_the_first_look_after_a_restart() {
+        let mut s = Shop::new("first-look");
+        let at = s.settle(T);
+        assert_eq!((s.d.held(true), s.d.held(false)), (None, None));
+        s.restart();
+        assert_eq!((s.d.held(true).as_deref(), s.d.held(false)), (Some("waits: the tower has only just started"), None));
+        s.look(at + 1_000);
+        assert_eq!((s.d.held(true), s.d.held(false)), (None, None));
     }
 
     /// On a drive's note a step is read before it goes out: one the reader

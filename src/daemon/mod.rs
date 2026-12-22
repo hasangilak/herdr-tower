@@ -3,6 +3,7 @@
 pub mod acts;
 pub mod agendas;
 pub mod automerge;
+pub mod askback;
 pub mod asks;
 pub mod brains;
 pub mod card;
@@ -31,6 +32,7 @@ pub mod reviews;
 pub mod running;
 pub mod sendq;
 mod describe;
+mod disk;
 mod gist;
 pub mod fixes;
 pub mod sessions;
@@ -192,6 +194,8 @@ pub fn run() -> Result<()> {
         });
     }
     decisions.start();
+    // Words that were being read when the daemon stopped: nobody reads them on, so their cards stay open.
+    askback::resume(&decisions, |space, text| brains::note(space, text, true));
 
     let listener = UnixListener::bind(&sock).with_context(|| format!("listening on {}", sock.display()))?;
     eprintln!("[tower] ready on {} (mode {})", sock.display(), cfg.mode);
@@ -362,9 +366,9 @@ pub fn run() -> Result<()> {
     {
         let (r, p) = (reviews.clone(), prs.clone());
         sendq.on_send(std::sync::Arc::new(move |key: &str, session: &str| {
-            // A step a space's tower handed out on a drive note: not once the user stopped that space.
-            if let Some(space) = key.strip_prefix(crate::drive::KEY) {
-                return missions::driver().and_then(|d| d.halted(space, session)).map_or(sendq::Fresh::Keep, sendq::Fresh::Drop);
+            // A step a tower handed out on a note: may it still go (`drive::Driver::fresh`)?
+            if key.starts_with(crate::drive::KEY) {
+                return missions::driver().map_or_else(|| sendq::Fresh::Wait("the tower has only just started".into()), |d| d.fresh(key, session));
             }
             if key.starts_with(crate::prs::ASK_KEY) { fresh_ask(&p, key) } else { r.fresh_push(key, session) }
         }));
@@ -387,6 +391,8 @@ pub fn run() -> Result<()> {
     reopen::Reopen::open(decisions.clone()).start();
     // Herdr's window, checked every minute: hung while Herdr runs, the user is told on one card.
     herdr::start(decisions.clone());
+    // The disk the tower's state lies on: its towers hear of it when it gets tight, the user when it is almost full.
+    disk::start(decisions.clone());
     // Claude Code updates: what of each may touch what the tower reads, on one card per version.
     claude_code::start(decisions.clone());
     // A session or a tower at its Claude account's usage limit, moved to the next account with usage.
@@ -647,7 +653,7 @@ impl Daemon {
         self.sendq.user_said(address, &words, ev.at_ms);
         brain::told(address, &words, ev.at_ms);
         // A card a brain raised that it waits on may be settled by these words ("i labeled all").
-        self.decisions.typed_in(address, &name, &words);
+        self.decisions.typed_in(address, &name, &self.asks.asks_now(address), &words);
         // "Don't deploy dev until I've merged the rest": the tower's own yes to dev deploys waits too.
         self.asks.heard_on_deploys(space.as_deref(), &words, &[], false);
         if self.asks.typed_there(address, &words, ev.at_ms) {
@@ -1107,14 +1113,17 @@ fn aftercare(sendq: sendq::SendQueue, shared: state::Shared, decisions: decision
 
 /// Whether `who` may give this `tower drive` command. Driving a space the user
 /// stopped goes on by their word only; so does their stop, but a caller that
-/// can't be named may stop one (that only adds a wait). What a space's tower
+/// can't be named may stop one (that only adds a wait), and so may a tower that
+/// took the user's words in the middle of a note's turn (`took`): "leave this
+/// until next week" is a stop, whatever its turn began with. What a space's tower
 /// says of its goal is nobody's who can't be named. (A session's is refused by
 /// the driver, which says what it can do instead.)
-fn may_drive(action: &str, who: &crate::peers::Caller) -> Result<(), String> {
+fn may_drive(action: &str, who: &crate::peers::Caller, took: bool) -> Result<(), String> {
     use crate::peers::Caller;
     match (action, who) {
         // (Switching it all off only adds a wait: anyone may.)
         ("status" | "off", _) | ("stop", Caller::Unknown) => Ok(()),
+        ("stop", Caller::Note(_)) if took => Ok(()),
         ("stop" | "go" | "on", w) => w.users_word().map_err(|e| format!("stopping a space, or driving it again, is the user's word. {e}")),
         (_, Caller::Unknown) => Err("the tower can't tell who is calling: only the space's tower or the user says this".into()),
         _ => Ok(()),
@@ -1218,38 +1227,29 @@ fn sync_merges(decisions: &decisions::Decisions, prs: &crate::prs::Prs) {
 
 /// A PR's review score when it is found: the prediction it is in the plan
 /// its space was launched with (none: no plan predicted it), and its own
-/// title and files at its head (GitHub asked). When GitHub can't say, the
+/// title and the files merging it changes (GitHub asked). When GitHub can't say, the
 /// prediction alone, to be read again before any merge. With it, the
 /// validation the plan gives it (its checks, none reported yet, and its edge cases).
 /// And who outside depends on what it changes (`crate::impact`: its diff,
 /// and every checkout under `roots`), which makes it a breaking change
 /// when anything uses what it removes or changes.
 fn score_found(plans: &plans::Plans, gh: &std::path::Path, pr: &crate::prs::Pr, roots: &[std::path::PathBuf]) -> crate::prscore::Scored {
-    let mut read = crate::prs::read_files(gh, &pr.repo, pr.number).unwrap_or_else(|e| {
-        eprintln!("[prs] {}: couldn't read its files: {e:#}", pr.key());
-        Default::default()
-    });
-    let impact = match crate::impact::of_pr(gh, &pr.repo, pr.number, &read.sha, roots) {
-        Ok(i) => {
-            eprintln!("[prs] {}: {}", pr.key(), i.line());
-            Some(i)
-        }
-        Err(e) => {
-            eprintln!("[prs] {}: couldn't read its diff: {e:#}", pr.key());
-            None
-        }
-    };
-    read.no_diff = impact.as_ref().is_some_and(|i| i.too_large);
-    let (files, sha) = (&read.files, &read.sha);
+    let read = crate::prs::fetch_merging(gh, &pr.repo, pr.number).inspect_err(|e| eprintln!("[prs] {}: couldn't read what merging it changes: {e:#}", pr.key())).ok();
+    let impact = read.as_ref().map(|m| crate::impact::of_pr(&pr.repo, m, roots));
+    if let Some(i) = &impact {
+        eprintln!("[prs] {}: {}", pr.key(), i.line());
+    }
+    let read = read.unwrap_or_default();
+    let files = read.paths();
     // Its prediction, by its title and its files: none when it shows it is none. Matched last,
     // just before it is kept: a revision while its diff was read (a second or two) is seen here,
     // and one after it is kept offers it its predictions (`Plans::late_link`).
-    let predicted = plans.match_pr(pr, files);
-    let mut real = crate::prscore::real_score(&pr.title, files);
+    let predicted = plans.match_pr(pr, &files);
+    let mut real = crate::prscore::real_score(&pr.title, &files);
     if let Some(i) = &impact {
         real = crate::prscore::union(&real, &i.score());
     }
-    let mut s = crate::prscore::with_unlisted(crate::prscore::combine(predicted.as_ref().map(|(_, p)| &p.score), &real, sha), &read);
+    let mut s = crate::prscore::with_unlisted(crate::prscore::combine(predicted.as_ref().map(|(_, p)| &p.score), &real, &read.head), &read);
     let validation = predicted.as_ref().map(|(_, p)| p.validation());
     s.planned = predicted.map(|(id, p)| format!("{id}#{}", p.n));
     crate::prscore::Scored { score: Some(s), validation, impact }
@@ -1403,7 +1403,10 @@ impl Daemon {
                 }
                 self.ears.control(mic::Ctl::Mode(mode));
             }
-            Request::Ask { text, space } => {
+            Request::Ask { text, space, from } => {
+                if let Some(done) = self.asked_by_another(&text, space.as_deref(), from.as_deref()) {
+                    return done;
+                }
                 timing::start("asked");
                 // Asked in a space's view: its own brain's, when it has one that can take it.
                 if let Err(e) = stt::deliver_to(&self.shared, &self.mouth, &text, ack_delay(&self.cfg), None, "mac", space.as_deref(), false) {
@@ -1460,7 +1463,9 @@ impl Daemon {
             }
             Request::Drive { action, space, item, text, from } => {
                 let who = presser(from.as_deref());
-                if let Err(e) = may_drive(&action, &who) {
+                // The user's words came into the turn it is on: they may be this stop.
+                let took = matches!(&who, crate::peers::Caller::Note(b) if brain::turn_of(b).took);
+                if let Err(e) = may_drive(&action, &who, took) {
                     return Response::err(e);
                 }
                 let session = match &who {
@@ -1728,13 +1733,18 @@ impl Daemon {
                 };
             }
             Request::Dismiss { id, .. } if crate::decisions::is_id(&id) => return self.dismiss_decision(&id),
+            // With a reason: a tower's own raise that is moot. Else an answer that is still on its way.
+            Request::TakeBack { id, why, from, .. } if !why.trim().is_empty() => return self.take_back_raise(&id, &why, from.as_deref()),
+            Request::TakeBack { id, said, by, from, .. } => return self.take_back_said(&id, &said, &by, from.as_deref()),
             Request::UsersWord { from } => {
                 return match presser(from.as_deref()).users_word() {
                     Ok(()) => Response { ok: true, error: None, state: None },
                     Err(e) => Response::err(e),
                 };
             }
-            Request::TakeBack { id, why, from } => return self.take_back_raise(&id, &why, from.as_deref()),
+            Request::Explain { id, question, text, from } => {
+                return askback::explain(&self.decisions, &id, question, &text, &self.who_is(from.as_deref())).map_or_else(Response::err, |v| Response { ok: true, error: None, state: Some(v) });
+            }
             Request::Hold { id, reason, unhold, by, from } => return self.hold(&id, &reason, unhold, &by, from.as_deref()),
             Request::Answer { target, answers, submit, .. } => {
                 let answers: Vec<crate::questions::Answer> = match serde_json::from_value(answers) {
@@ -1894,13 +1904,12 @@ impl Daemon {
             return;
         }
         let space = Self::step_space(t, Self::space_at(session)).unwrap_or_default();
-        let on = on_whose(t);
-        if on.is_some() && !space.is_empty() {
-            self.sendq.set_key(id, &format!("{}{space}", crate::drive::KEY));
-        }
+        let (on, d, now) = (on_whose(t), self.missions.driver(), crate::history::now_ms());
         let o = drive::Out { space: &space, own: t.brain_space.as_deref(), session, text, on: on.flatten() };
-        self.missions.driver().handed(&o, name, on.is_none(), id, crate::history::now_ms());
-        missions::kick();
+        d.gone_out(&self.sendq, &o, name, on.is_none(), id, now);
+        if d.settings().enabled {
+            missions::kick();
+        }
     }
 
     fn space_at(session: &str) -> Option<String> {
@@ -1950,6 +1959,11 @@ impl Daemon {
                 Some(Ok(item)) => ok(serde_json::json!({ "retargeted": item })),
                 Some(Err(e)) => Response::err(format!("{e:#}")),
                 None => Response::err("retarget needs an id and a session"),
+            },
+            "force" => match id.map(|id| self.sendq.force(id)) {
+                Some(Ok(item)) => ok(serde_json::json!({ "forced": item })),
+                Some(Err(e)) => Response::err(format!("{e:#}")),
+                None => Response::err("force needs an id"),
             },
             "track" => match self.sendq.track(session, text) {
                 Ok(id) => {
@@ -2041,7 +2055,7 @@ impl Daemon {
                 Some(Err(e)) => Response::err(format!("{e:#}")),
                 None => Response::err("cancel needs an id"),
             },
-            _ => Response::err("queue is add, list, cancel or retarget"),
+            _ => Response::err("queue is add, list, cancel, retarget or force"),
         }
     }
 }
@@ -2146,11 +2160,10 @@ impl Daemon {
     }
 
     /// `tower raise`: a decision for the user (`decisions`), kept in the
-    /// history (kind `raised`). One decision per space and line: the first
-    /// raise is shown and said once, as a session that needs the user is;
-    /// the same thing raised again (or one the tower already shows: a merge,
-    /// a session's own wait) joins that decision and says nothing, unless
-    /// the tower tells everything.
+    /// history (kind `raised`), shown and said once, as a session that needs
+    /// the user is. The very same raise while its card is open (or a merge
+    /// whose card the tower shows) is that card and says nothing, unless the
+    /// tower tells everything (`decisions::Book::raise`).
     fn raise(&self, session: &str, why: &str, text: &str, detail: &str, options: Option<serde_json::Value>, from: Option<&str>) -> Response {
         let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
         if text.is_empty() {
@@ -2204,8 +2217,10 @@ impl Daemon {
                 store.mentioned(&linked, &address, &name, space.as_deref(), true);
             }
         }
+        // (Who raised it isn't known: the session itself, so never on a card for the whole account.)
+        let by_tower = from.and_then(crate::hc::get).is_some_and(|t| brain::brain_of(&t).is_some());
         let (raised, d, told) =
-            self.decisions.raise(crate::decisions::Raise { space: space.clone(), who, why: why.trim().to_string(), text: text.clone(), detail: crate::hc::clean(detail), options: choices });
+            self.decisions.raise(crate::decisions::Raise { space: space.clone(), who, why: why.trim().to_string(), text: text.clone(), detail: crate::hc::clean(detail), options: choices, by_tower });
         self.decisions.note_raiser(&raised.id, &word::raiser(from), !raised.fresh);
         let entry = crate::history::Entry {
             kind: "raised".into(),
@@ -2292,7 +2307,22 @@ impl Daemon {
     /// `tower answer <decision>` (see `decisions::Decisions::answer_with`),
     /// carried out with this daemon's question sets, queue and ledger. The
     /// Mac's cards and the phone come through here alike.
+    /// Words typed on a card that may ask something back are read first
+    /// (`askback`): a question leaves it open and goes to its space's tower.
     fn decide(&self, id: &str, body: &serde_json::Value, submit: bool) -> Result<serde_json::Value, decisions::Refused> {
+        let (me, i, b) = (self.clone(), id.to_string(), body.clone());
+        let then = askback::Then {
+            answer: Box::new(move || me.decide_now(&i, &b, submit)),
+            ask: Box::new(|space, text| brains::note(space, text, true)),
+        };
+        match askback::first(&self.decisions, id, body, submit, askback::model(), then) {
+            Some(v) => Ok(v),
+            None => self.decide_now(id, body, submit),
+        }
+    }
+
+    /// Carries an answer out, as it stands.
+    fn decide_now(&self, id: &str, body: &serde_json::Value, submit: bool) -> Result<serde_json::Value, decisions::Refused> {
         let send = |session: &str, text: &str| -> Result<serde_json::Value> {
             let (added, address, name) = self.sendq.add(session, text, &[])?;
             let (queue_id, now) = match added {
@@ -2366,6 +2396,61 @@ impl Daemon {
         hold_its_prs(&self.prs, &v, words, unhold, by);
         self.decisions.keep(|b| b.hold_on_prs(id));
         Ok(v)
+    }
+
+    /// `tower take-back`, Undo on a card: an answer that is still on its way
+    /// (`Decisions::take_back_with`, `Asks::take_back`), on whose `word`.
+    fn take_back(&self, id: &str, word: &asks::Word) -> Result<serde_json::Value, decisions::Refused> {
+        if !crate::decisions::is_id(id) {
+            let p = self.asks.take_back(id, word).map_err(|why| decisions::Refused::NotBack { id: id.to_string(), why })?;
+            return Ok(serde_json::json!({ "ok": true, "id": id, "state": "open", "taken_back": [p.session], "went_in": [], "own": p.own }));
+        }
+        let cancel = |n: u64| match self.sendq.cancel(n) {
+            Ok(_) => Ok(()),
+            Err(_) => Err(asks::NotBack::WentIn(match self.sendq.fact(n) {
+                crate::agenda::QueueFact::Delivered { at_ms, .. } => Some(at_ms),
+                _ => None,
+            })),
+        };
+        self.decisions.take_back_with(id, word, &self.asks, &cancel)
+    }
+
+    /// Who runs a command there, as a card names them: a tower, a session by its name, or a terminal.
+    fn who_is(&self, from: Option<&str>) -> String {
+        if from.and_then(brains::name_at).is_some() {
+            return askback::TOWER.into();
+        }
+        let session = from.and_then(|f| self.shared.with(|s| s.agents.iter().find(|a| a.address == f).map(|a| if a.name.is_empty() { f.to_string() } else { a.name.clone() })));
+        session.unwrap_or_else(|| "a terminal".into())
+    }
+
+    /// `take_back`, as a request asks for it. The user's own answer only by
+    /// their tap (`by`: the Mac, a phone), or by a session (a space's tower
+    /// too) with words they said to it since they answered. A terminal the
+    /// tower knows no session in is nobody's word: a session may run there.
+    fn take_back_said(&self, id: &str, said: &str, by: &str, from: Option<&str>) -> Response {
+        let brain = from.and_then(brains::name_at);
+        // (What it heard is kept by its name for a brain, by its terminal for any other session.)
+        let session = || from.and_then(|f| self.shared.with(|s| s.agents.iter().find(|a| a.address == f).map(|a| (f.to_string(), if a.name.is_empty() { f.to_string() } else { a.name.clone() }))));
+        let (who, heard) = match brain {
+            Some(b) => ("the tower".to_string(), brain::heard(&b)),
+            None => session().map_or(("a terminal".to_string(), vec![]), |(at, name)| (name, brain::heard(&at))),
+        };
+        let word = if by == "mac" || by.starts_with("phone:") {
+            asks::Word::Tap
+        } else if said.trim().is_empty() {
+            asks::Word::Tower
+        } else {
+            asks::Word::Said { who, words: said.trim().into(), heard }
+        };
+        let word = match self.asks.meant(id, word, &crate::covered::wants_back) {
+            Ok(word) => word,
+            Err(why) => return Response::err(decisions::Refused::NotBack { id: id.to_string(), why }),
+        };
+        match self.take_back(id, &word) {
+            Ok(v) => Response { ok: true, error: None, state: Some(v) },
+            Err(e) => Response::err(e),
+        }
     }
 
     fn dismiss_decision(&self, id: &str) -> Response {
@@ -2469,17 +2554,21 @@ mod tests {
         use crate::peers::{Caller, PRESSED};
         let (theirs, on_a_note) = (Caller::Brain("tower-shop".into()), Caller::Note("tower-shop".into()));
         for action in ["stop", "go"] {
-            assert!(may_drive(action, &Caller::User).is_ok() && may_drive(action, &theirs).is_ok(), "{action}");
-            assert!(may_drive(action, &presser(Some(PRESSED))).is_ok(), "{action}: its button in the window");
-            assert!(may_drive(action, &on_a_note).is_err(), "{action}: a drive note is no word of theirs");
-            assert!(may_drive(action, &Caller::Session("t5".into())).is_err(), "{action}: whatever step it was handed");
+            assert!(may_drive(action, &Caller::User, false).is_ok() && may_drive(action, &theirs, false).is_ok(), "{action}");
+            assert!(may_drive(action, &presser(Some(PRESSED)), false).is_ok(), "{action}: its button in the window");
+            assert!(may_drive(action, &on_a_note, false).is_err(), "{action}: a drive note is no word of theirs");
+            assert!(may_drive(action, &Caller::Session("t5".into()), true).is_err(), "{action}: whatever step it was handed");
         }
         // No window has a button that lets a hold go by command: saying so there is no word of theirs.
         assert_eq!(caller(Some(PRESSED)), Caller::Unknown);
         // One that can't be named: a stop only.
-        let unnamed: Vec<&str> = ["status", "stop", "go", "met", "done", "wait"].into_iter().filter(|a| may_drive(a, &Caller::Unknown).is_ok()).collect();
+        let unnamed: Vec<&str> = ["status", "stop", "go", "met", "done", "wait"].into_iter().filter(|a| may_drive(a, &Caller::Unknown, false).is_ok()).collect();
         assert_eq!(unnamed, ["status", "stop"]);
-        assert!(may_drive("done", &on_a_note).is_ok(), "its space's tower says so on a note");
+        assert!(may_drive("done", &on_a_note, false).is_ok(), "its space's tower says so on a note");
+        // "Leave this until next week", said while it works on a note: the turn took the words, and it
+        // may stop the space on them. Driving it again, or switching driving on, takes more.
+        assert!(may_drive("stop", &on_a_note, true).is_ok());
+        assert!(may_drive("go", &on_a_note, true).is_err() && may_drive("on", &on_a_note, true).is_err());
     }
 
     /// A tower whose turn isn't known (the daemon has just started) is never taken for the user.

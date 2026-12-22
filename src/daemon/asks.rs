@@ -32,8 +32,14 @@ type Notify = Box<dyn Fn(&str, &str) + Send + Sync>;
 type Note = Arc<dyn Fn(&str) + Send + Sync>;
 /// A session's screen as it is now (None: it couldn't be read).
 type Screen = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+/// How a session is now, and a reply typed into it.
+type StatusOf = Arc<dyn Fn(&str) -> SessionStatus + Send + Sync>;
+type Types = Arc<dyn Fn(&str, &str) -> Result<()> + Send + Sync>;
 /// Writes a line in the history.
 type Record = Arc<dyn Fn(crate::history::Entry) + Send + Sync>;
+/// The user's own words in an answer became a request in a session (its
+/// address, the words, when they went in): `agendas::answered_on_card`.
+type Requested = Arc<dyn Fn(&str, &str, u64) + Send + Sync>;
 /// Whether what the user typed in a session (its name, their words) answers
 /// what the reply the tower holds for it answers (that reply): then the
 /// reply is moot (`covered::answers_held`; tests give their own).
@@ -49,7 +55,8 @@ type Relays = Arc<dyn Fn(&str, &str, &str, &str) -> Result<bool> + Send + Sync>;
 /// what the model answers. Tests give their own.
 type Reader = Arc<dyn Fn(&str) -> Result<String> + Send + Sync>;
 
-/// A queued reply drops after this long (its question is stale by then).
+/// A queued reply drops this long after the turn it waited for ended (the
+/// tower wasn't there to type it): its question is stale by then.
 const REPLY_TTL_MS: u64 = 30 * 60 * 1000;
 
 /// A reply to a text question, waiting for its session to stop working.
@@ -71,21 +78,234 @@ struct Reply {
     /// The session's name, to tell the user if it doesn't go in.
     #[serde(default)]
     name: String,
+    /// What it answers, as its card said it.
+    #[serde(default)]
+    asked: String,
+    /// The tower's own answer, not the user's.
+    #[serde(default)]
+    own: bool,
+    /// Its card, to put back when it is taken back (`Asks::take_back`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    card: Option<Box<SavedSet>>,
+    /// The user's own words in it: their request in that session once it is in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    request: Option<String>,
 }
 
+/// An answer that was still on its way, taken back.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pulled {
+    pub session: String,
+    pub name: String,
+    /// What it said.
+    pub text: String,
+    /// The tower's own, not the user's.
+    pub own: bool,
+}
+
+/// On whose word an answer is taken back.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Word {
+    /// Nobody's of the user's: a session on its own, or a terminal (whoever
+    /// types there). Only what is the tower's own.
+    Tower,
+    /// The user's own tap, on the Mac or the phone.
+    Tap,
+    /// A session (`who`) says the user told it so, in `words` (whole
+    /// sentences of theirs: `in_full`); `heard`: what the user said to it
+    /// lately, and when.
+    Said { who: String, words: String, heard: Vec<(u64, String)> },
+}
+
+impl Word {
+    /// Whether an answer given at `at_ms` may be taken back on it (`own`: the
+    /// tower's). The user's words must be theirs, said since they answered.
+    pub fn allows(&self, own: bool, at_ms: u64) -> Result<(), NotBack> {
+        match self {
+            _ if own => Ok(()),
+            Word::Tap => Ok(()),
+            Word::Tower => Err(NotBack::TheUsers),
+            Word::Said { words, heard, .. } if since(heard, at_ms).any(|said| whole(said, words)) => Ok(()),
+            Word::Said { .. } => Err(NotBack::NotTheirWords),
+        }
+    }
+
+    /// Since when the card that is open again asks anew (`asked_since`): their
+    /// earlier words were for the answer given at `at_ms`, which they took
+    /// back. What they said as they did so counts. None: the tower's own doing.
+    pub(super) fn anew(&self, at_ms: u64) -> Option<u64> {
+        match self {
+            Word::Tower => None,
+            Word::Tap => Some(crate::history::now_ms()),
+            Word::Said { words, heard, .. } => heard.iter().filter(|(at, said)| *at >= at_ms && whole(said, words)).map(|(at, _)| at.saturating_sub(1)).max(),
+        }
+    }
+
+    /// The user's act or word, not the tower's own doing.
+    fn theirs(&self) -> bool {
+        *self != Word::Tower
+    }
+
+    /// What the card says of the user's answer `text`: that it was taken
+    /// back, and by whom with which words, unless it was their own tap.
+    pub fn why(&self, text: &str) -> String {
+        let text = crate::gist::cut_at_word(text.trim(), 160);
+        match self {
+            Word::Said { who, words, .. } => format!("Your answer was taken back before it went in: \"{text}\". By {who}, as you told it: \"{}\"", crate::gist::cut_at_word(words.trim(), 300)),
+            _ => format!("Your answer was taken back before it went in: \"{text}\""),
+        }
+    }
+}
+
+/// What they said since `at_ms`, the latest first.
+fn since(heard: &[(u64, String)], at_ms: u64) -> impl Iterator<Item = &str> {
+    let mut said: Vec<&(u64, String)> = heard.iter().filter(|(at, _)| *at >= at_ms).collect();
+    said.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+    said.into_iter().map(|(_, s)| s.as_str())
+}
+
+/// The words of `s`, case and signs aside.
+fn plain(s: &str) -> Vec<String> {
+    s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
+}
+
+/// The sentences of what somebody said.
+fn sentences(said: &str) -> Vec<&str> {
+    let (mut all, mut from) = (vec![], 0);
+    for (i, c) in said.char_indices() {
+        let end = i + c.len_utf8();
+        if c == '\n' || matches!(c, '.' | '!' | '?' | '…' | ';' | '؟') && said[end..].chars().next().is_none_or(char::is_whitespace) {
+            all.push(&said[from..end]);
+            from = end;
+        }
+    }
+    all.push(&said[from..]);
+    all.into_iter().map(str::trim).filter(|s| !plain(s).is_empty()).collect()
+}
+
+/// The sentences of `said` that `words` stand in, word for word and whole:
+/// a piece of one may say the opposite ("don't take that answer back"). One
+/// word alone has to be a sentence of its own.
+fn in_full(said: &str, words: &str) -> Option<String> {
+    let (words, all) = (plain(words), sentences(said));
+    let each: Vec<(usize, String)> = all.iter().enumerate().flat_map(|(n, s)| plain(s).into_iter().map(move |w| (n, w))).collect();
+    let at = |i: usize| each[i..i + words.len()].iter().map(|(_, w)| w).eq(words.iter());
+    (0..=each.len().checked_sub(words.len())?).filter(|_| !words.is_empty()).filter(|i| at(*i)).find_map(|i| {
+        let full = all[each[i].0..=each[i + words.len() - 1].0].join(" ");
+        (words.len() > 1 || plain(&full) == words).then_some(full)
+    })
+}
+
+/// Whether `words` are whole sentences of what the user `said`.
+fn whole(said: &str, words: &str) -> bool {
+    in_full(said, words).is_some_and(|full| plain(&full) == plain(words))
+}
+
+/// Whether `words` might not be the wish to have an answer back: all but a
+/// few plain ways to say it. A model reads them then (`Asks::meant`).
+fn doubtful(words: &str) -> bool {
+    const ASIDE: [&str; 13] = ["please", "hm", "hmm", "wait", "ok", "okay", "oh", "sorry", "now", "bitte", "moment", "halt", "doch"];
+    const WISH: [&str; 14] = [
+        "take it back", "take that back", "take this back", "take that answer back", "take the answer back", "take my answer back", "take back that answer", "take back my answer", "undo that answer", "undo my answer", "nimm das zurück",
+        "nimm die antwort zurück", "nimm diese antwort zurück", "nimm meine antwort zurück",
+    ];
+    let said: Vec<String> = plain(words).into_iter().filter(|w| !ASIDE.contains(&w.as_str())).collect();
+    words.contains(['?', '؟']) || !WISH.contains(&said.join(" ").as_str())
+}
+
+/// Whether what the user said (whole) asks for their answer back: (the answer, what they said).
+type WantsBack<'a> = &'a dyn Fn(&str, &str) -> Result<bool>;
+
+/// Why an answer can't be taken back.
+#[derive(Debug, Clone, PartialEq)]
+pub enum NotBack {
+    /// It went in already: when, where that is still known.
+    WentIn(Option<u64>),
+    /// It is the user's, and a session asked without their word.
+    TheUsers,
+    /// The words a session gave aren't the user's, or not since they answered.
+    NotTheirWords,
+    /// They are, and they don't ask for it (or nobody could say so).
+    NotMeant(String),
+}
+
+impl NotBack {
+    /// As a sentence about `id`.
+    pub fn say(&self, id: &str) -> String {
+        match self {
+            NotBack::WentIn(Some(at)) => format!("Not taken back: the answer to {id} went in already, at {}", crate::spaces::chrono_hm(*at)),
+            NotBack::WentIn(None) => format!("Not taken back: no answer to {id} waits to go in. If it was answered, the answer went in already"),
+            NotBack::TheUsers => format!("Not taken back: the answer to {id} is the user's own. They have Undo on its card; a session takes it back only when they say so, with their words: --user-said \"…\""),
+            NotBack::NotTheirWords => format!(
+                "Not taken back: the answer to {id} is the user's own, and those words aren't in what they told you since they gave it. Quote them as they said it (--user-said \"…\"), or leave it: they have Undo on its card"
+            ),
+            NotBack::NotMeant(said) => format!("Not taken back: the answer to {id} is the user's own, and \"{}\" doesn't clearly ask for it back. Leave it: they have Undo on its card", crate::gist::cut_at_word(said.trim(), 200)),
+        }
+    }
+}
+
+/// What became of its session.
+const ENDED: &str = "it has ended";
+const REPLACED: &str = "it has ended, and another session is in its place";
+
 impl Reply {
-    /// Why it no longer goes in: too old, or the session has stopped and
-    /// started again on its own since it was queued (a new turn).
-    fn stale(&self, now_ms: u64, turn: Option<u64>, status: &SessionStatus) -> Option<&'static str> {
-        if now_ms.saturating_sub(self.at_ms) > REPLY_TTL_MS {
-            return Some("it waited too long");
+    /// `text` in answer to `set`, for its session as it is now (`t`, `hc get`).
+    fn to(set: &QuestionSet, text: &str, t: Option<&Value>, status: &SessionStatus, by_user: bool, now_ms: u64) -> Reply {
+        Reply {
+            set: set.id.clone(),
+            text: text.into(),
+            at_ms: now_ms,
+            turn: t.and_then(turn_of),
+            last: status.clone(),
+            created_ms: t.and_then(hc::created_ms).or(set.created_ms),
+            name: set.name.clone(),
+            asked: set.title.clone(),
+            own: !by_user,
+            card: Some(Box::new(SavedSet::of(set))),
+            request: None,
         }
-        let (Some(then), Some(now)) = (self.turn, turn) else { return None };
-        // One stop is the one it waits for; working again after it, or a second stop, is a turn of its own.
-        if now > then + 1 || (now > then && *status == SessionStatus::Working) {
-            return Some("the session moved on without it");
+    }
+
+    /// What is typed. It waited through a turn of its own, which may have
+    /// ended with another question, so it says what it answers, as an answer
+    /// that goes through the queue does. (A command stays one.)
+    fn words(&self) -> String {
+        let asked = self.asked.split_whitespace().collect::<Vec<_>>().join(" ");
+        // (`/compact`, `/plugin:do-it now`; not a path: `/var/data`.)
+        let first = self.text.split_whitespace().next().unwrap_or_default();
+        let command = first.starts_with('!') || first.strip_prefix('/').is_some_and(|c| !c.is_empty() && c.chars().all(|c| c.is_alphanumeric() || matches!(c, ':' | '-' | '_')));
+        if asked.is_empty() || command {
+            return self.text.clone();
         }
-        None
+        format!("About \"{}\": {}", clip(&asked, 200), self.text)
+    }
+
+    /// Whether this look can't say if it is too old: it says nothing of
+    /// since when the session is idle (`since`; a row of `hc ls` doesn't), and
+    /// counted from the answer it would be. The next look says.
+    fn unsure(&self, now_ms: u64, since: Option<u64>) -> bool {
+        self.turn.is_some() && since.is_none() && now_ms.saturating_sub(self.at_ms) > REPLY_TTL_MS
+    }
+
+    /// Why it no longer goes in: the session has stopped and started again on
+    /// its own since it was queued (a new turn), or the turn it waited for
+    /// ended long ago. `since`: when `status` began, as Herdr says. In that
+    /// turn it never gets too old: one of an hour is nothing unusual.
+    fn stale(&self, now_ms: u64, turn: Option<u64>, status: &SessionStatus, since: Option<u64>) -> Option<&'static str> {
+        if let (Some(then), Some(now)) = (self.turn, turn) {
+            // One stop is the one it waits for; working again after it, or a second stop, is a turn of its own.
+            if now > then + 1 || (now > then && *status == SessionStatus::Working) {
+                return Some("it stopped and went on without your answer in the meantime");
+            }
+            if !status.ready() {
+                return None;
+            }
+        }
+        if self.unsure(now_ms, since) {
+            return None;
+        }
+        let from = since.filter(|t| status.ready() && *t <= now_ms).map_or(self.at_ms, |t| t.max(self.at_ms));
+        (now_ms.saturating_sub(from) > REPLY_TTL_MS).then_some("the tower could only have typed it more than half an hour late")
     }
 }
 
@@ -174,11 +394,13 @@ struct Waits {
     /// A question at the end of a turn that the brain didn't decide on in
     /// this long goes to the user as it is (a dialog waits `DIALOG_MS`).
     brain_ms: u64,
+    /// An answered card is there this long, then it goes.
+    card_ms: u64,
 }
 
 impl Default for Waits {
     fn default() -> Waits {
-        Waits { screen_ms: 700, words_ms: 6_000, brain_ms: TEXT_BRAIN_MS }
+        Waits { screen_ms: 700, words_ms: 6_000, brain_ms: TEXT_BRAIN_MS, card_ms: 3_000 }
     }
 }
 
@@ -227,6 +449,8 @@ struct Inner {
     sets: Vec<QuestionSet>,
     /// Replies to text questions waiting for their session to stop working, by session.
     replies: HashMap<String, Reply>,
+    /// The questions whose replies went in lately, and when.
+    went_in: Vec<(String, u64)>,
     /// `normal`, `keep-moving` or `ask-everything`.
     policy: String,
     /// The status line herdr-core last gave per session: a new one means a new screen to read.
@@ -268,6 +492,13 @@ struct Inner {
 }
 
 impl Inner {
+    /// The reply to the question `set` is in its session.
+    fn replied(&mut self, set: &str) {
+        self.went_in.push((set.to_string(), crate::history::now_ms()));
+        let over = self.went_in.len().saturating_sub(KEEP_PAST);
+        self.went_in.drain(..over);
+    }
+
     fn remember(&mut self, set: QuestionSet) {
         self.past.retain(|p| p.id != set.id);
         self.past.push(set);
@@ -304,7 +535,7 @@ pub struct Looked {
     pub at_ms: u64,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct SavedSet {
     #[serde(flatten)]
     set: QuestionSet,
@@ -312,6 +543,21 @@ struct SavedSet {
     created_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     space: Option<String>,
+}
+
+impl SavedSet {
+    fn of(s: &QuestionSet) -> SavedSet {
+        SavedSet { set: s.clone(), created_ms: s.created_ms, space: s.space.clone() }
+    }
+
+    /// The card again, open and undecided.
+    fn into_set(self) -> QuestionSet {
+        let mut set = self.set;
+        (set.created_ms, set.space) = (self.created_ms, self.space);
+        set.state = card::SetState::default();
+        card::sync(&mut set);
+        set
+    }
 }
 
 impl Saved {
@@ -386,8 +632,13 @@ pub struct Asks {
     decisions: Arc<std::sync::OnceLock<super::decisions::Decisions>>,
     /// A session's screen as it is now (`hc read`); tests give their own.
     screen: Screen,
+    /// A reply's way into its session; tests give their own.
+    status_of: StatusOf,
+    types: Types,
     /// Writes a line in the history (tests keep what it would have been).
     record: Record,
+    /// What of an answer is a request there; tests keep it.
+    requested: Requested,
     waits: Waits,
     covers: Covers,
     /// The buttons of a card that is the user's with nothing to tap (`give_buttons`).
@@ -507,12 +758,15 @@ impl Asks {
             brain,
             decisions: Arc::default(),
             screen: Arc::new(|address: &str| hc::run(&["read", address, "--lines", "60"]).ok().filter(|o| o.code == 0).map(|o| o.stdout)),
+            status_of: Arc::new(|address: &str| hc::get(address).map(|t| hc::status_live(&t)).unwrap_or(SessionStatus::Gone)),
+            types: Arc::new(type_into),
             record: Arc::new(|e: crate::history::Entry| {
                 // Tests never write the history.
                 if !cfg!(test) {
                     crate::history::later(move || crate::history::append(e));
                 }
             }),
+            requested: Arc::new(super::agendas::answered_on_card),
             waits: Waits::default(),
             covers: Arc::new(crate::covered::answers_held),
             // (Tests never ask the model: they give their own, else the generic buttons stay.)
@@ -574,7 +828,7 @@ impl Asks {
             let mut l = self.learning.lock().unwrap_or_else(|e| e.into_inner());
             l.0.learn(&key, seen);
             if let Some(p) = l.1.clone() {
-                let _ = std::fs::write(&p, serde_json::to_string_pretty(&l.0).unwrap_or_default());
+                let _ = crate::save::whole(&p, serde_json::to_string_pretty(&l.0).unwrap_or_default());
             }
         }
     }
@@ -756,13 +1010,16 @@ impl Asks {
                 None => kept.push(set),
             }
         }
-        let mut dropped: Vec<(String, Reply)> = vec![];
+        let mut dropped: Vec<(String, Reply, &str)> = vec![];
         let mut replies = HashMap::new();
         for (a, r) in saved.replies {
-            if look(&a).same(r.created_ms) && r.stale(now_ms, None, &SessionStatus::Starting).is_none() {
+            // (Whether it is still in time, the first look at its session says: that knows its turns.)
+            let there = look(&a);
+            if there.same(r.created_ms) {
                 replies.insert(a, r);
             } else {
-                dropped.push((a, r));
+                let why = if matches!(there, Terminal::Live { .. }) { REPLACED } else { ENDED };
+                dropped.push((a, r, why));
             }
         }
         let dismissed: Vec<(String, String)> =
@@ -782,10 +1039,8 @@ impl Asks {
             }
         }
         self.publish();
-        for (a, r) in dropped {
-            let who = if r.name.is_empty() { a.clone() } else { r.name.clone() };
-            eprintln!("[questions] {a}: the waiting reply to {} is dropped at start", r.set);
-            self.tell(&a, &format!("Your reply to {who} didn't go in: the tower restarted and {who} isn't there as it was."));
+        for (a, r, why) in dropped {
+            self.not_in(&a, &r, why);
         }
         for set in kept.into_iter().filter(|s| s.state.phase == Phase::Open) {
             match set.state.decision {
@@ -793,14 +1048,7 @@ impl Asks {
                 // A question at the end of a turn too: never left with nobody to decide it.
                 Decision::Deciding => {
                     let limit = if set.kind == "text" { self.waits.brain_ms } else { DIALOG_MS };
-                    let wait = limit.saturating_sub(now_ms.saturating_sub(set.at_ms)).max(5_000);
-                    let (me, id) = (self.clone(), set.id.clone());
-                    std::thread::spawn(move || {
-                        std::thread::sleep(std::time::Duration::from_millis(wait));
-                        if me.get(&id).is_some_and(|s| s.state == card::SetState::default()) {
-                            me.escalate(&id, "no recommendation came in time");
-                        }
-                    });
+                    self.left_to_the_user(&set, limit.saturating_sub(now_ms.saturating_sub(set.at_ms)).max(5_000));
                 }
                 // The tower was to answer it, and stopped first: not typed after a
                 // restart without a look; it goes to the user.
@@ -820,6 +1068,21 @@ impl Asks {
 
     pub fn set_notify(&self, f: impl Fn(&str, &str) + Send + Sync + 'static) {
         let _ = self.notify.set(Box::new(f));
+    }
+
+    /// The waiting reply `r` can't go in any more, for `why` (what became of
+    /// its session, "it"). The user's comes back to them with their words,
+    /// so that nothing is lost; the tower's own goes back to the tower.
+    fn not_in(&self, address: &str, r: &Reply, why: &str) {
+        eprintln!("[questions] {address}: the waiting reply to {} ({}) is dropped: {why}", r.set, if r.own { "the tower's own" } else { "the user's" });
+        let who = if r.name.is_empty() { address } else { &r.name };
+        let words = r.text.trim();
+        if r.own {
+            let asked = if r.asked.trim().is_empty() { String::new() } else { format!(" to \"{}\"", clip(&r.asked, 200)) };
+            let why = why.replace("your answer", "it");
+            return (self.brain)(&format!("[queue] {address} ({who}) didn't get your own answer{asked}: {why}. That is nothing for the user. It said: \"{words}\". If it still matters, queue it again."));
+        }
+        self.tell(address, &format!("Your reply to {who} didn't go in: {why}.\n\nYou wrote: \"{words}\""));
     }
 
     fn tell(&self, address: &str, text: &str) {
@@ -883,6 +1146,11 @@ impl Asks {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).sets.clone()
     }
 
+    /// An answer waits for the turn of this session to end.
+    pub fn answer_waits(&self, address: &str) -> bool {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).replies.contains_key(address)
+    }
+
     /// The session waits for the user to act (an open wait card: `waiting`).
     pub fn waits_on(&self, address: &str) -> bool {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).sets.iter().any(|s| s.session == address && questions::is_wait(&s.reason))
@@ -926,6 +1194,7 @@ impl Asks {
                 a.question = by_session.get(&a.address).cloned();
             }
         });
+        self.refresh_waiting();
         // The sets that are the user's, as decisions: one per key.
         if let Some(d) = self.decisions.get() {
             d.sync_questions(&sets, &|id| past.iter().rev().find(|(p, _)| p == id).map(|(_, s)| *s).unwrap_or(crate::decisions::State::Stopped), &|| newest(in_decisions));
@@ -974,10 +1243,21 @@ impl Asks {
                 // It stopped: when it works again, that is looked at anew.
                 self.inner.lock().unwrap_or_else(|e| e.into_inner()).went_on.remove(address);
             }
-            if let Some(r) = self.due_reply(address, status, turn_of(t), hc::created_ms(t), crate::history::now_ms()) {
-                match type_into(address, &r.text) {
-                    Ok(()) => eprintln!("[questions] {address}: the waiting reply to {} went in", r.set),
-                    Err(e) => eprintln!("[questions] {address}: the waiting reply to {} didn't go in: {e:#}", r.set),
+            if let Some(r) = self.due_reply(address, status, turn_of(t), hc::created_ms(t), t["status_ms"].as_u64(), crate::history::now_ms()) {
+                let at_ms = crate::history::now_ms();
+                match (self.types)(address, &r.words()) {
+                    Ok(()) => {
+                        eprintln!("[questions] {address}: the waiting reply to {} went in", r.set);
+                        self.inner.lock().unwrap_or_else(|e| e.into_inner()).replied(&r.set);
+                        // The session works on it from now on.
+                        if let Some(words) = &r.request {
+                            (self.requested)(address, words, at_ms);
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("[questions] {address}: typing it failed: {e:#}");
+                        self.not_in(address, &r, "it could not be typed into its terminal");
+                    }
                 }
             }
             return;
@@ -1141,28 +1421,180 @@ impl Asks {
     }
 
     /// A reply waiting for `address`, taken when it may go in now (`status`
-    /// idle or done). Dropped when the session is gone (or another terminal
-    /// is at its address now), it is too old, or the session moved on
-    /// without it: logged, and the user, who was told it would go in, hears it didn't.
-    fn due_reply(&self, address: &str, status: &SessionStatus, turn: Option<u64>, created_ms: Option<u64>, now_ms: u64) -> Option<Reply> {
+    /// idle or done, since `since`). Dropped when the session is gone (or
+    /// another terminal is at its address now), the session moved on without
+    /// it, or it is too old: logged, and whose answer it was hears so (`not_in`).
+    fn due_reply(&self, address: &str, status: &SessionStatus, turn: Option<u64>, created_ms: Option<u64>, since: Option<u64>, now_ms: u64) -> Option<Reply> {
         let (taken, dropped) = {
             let mut i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let r = i.replies.get(address)?;
             let other = matches!((r.created_ms, created_ms), (Some(a), Some(b)) if a != b);
-            let why = if status.ended() || other { Some("the session is gone") } else { r.stale(now_ms, turn, status) };
+            let why = if other {
+                Some(REPLACED)
+            } else if status.ended() {
+                Some(ENDED)
+            } else {
+                r.stale(now_ms, turn, status, since)
+            };
             match why {
                 Some(why) => (None, i.replies.remove(address).map(|r| (r, why))),
-                None if status.ready() => (i.replies.remove(address), None),
+                None if status.ready() && !r.unsure(now_ms, since) => (i.replies.remove(address), None),
                 None => return None,
             }
         };
         self.save();
         if let Some((r, why)) = dropped {
-            eprintln!("[questions] {address}: the waiting reply to {} is dropped: {why}", r.set);
-            let who = if r.name.is_empty() { address.to_string() } else { r.name.clone() };
-            self.tell(address, &format!("Your reply to {who} didn't go in: {why}"));
+            self.not_in(address, &r, why);
         }
         taken
+    }
+
+    /// What a session says of the user's words, weighed before an answer goes
+    /// back on them (`id`: a question set's or a decision's): the whole
+    /// sentences its quote stands in, and only when they ask for that. Words
+    /// that may not are read by a model (`wants_back`: a "don't", a "yes" to
+    /// something else); one that can't say leaves the answer where it is, and
+    /// the user has Undo. (No lock is held: the answer may go in meanwhile.)
+    pub fn meant(&self, id: &str, word: Word, wants_back: WantsBack) -> Result<Word, NotBack> {
+        let Word::Said { who, words, heard } = word else { return Ok(word) };
+        let waits = self.waiting_answers().into_iter().find(|w| w["question"] == id || w["decision"] == id);
+        let card = self.decisions.get().and_then(|d| d.get(id));
+        let (own, at_ms, answer) = match (&waits, &card) {
+            (Some(w), _) => (w["own"] == true, w["at_ms"].as_u64().unwrap_or(0), w["answer"].as_str().unwrap_or_default().to_string()),
+            // (Typed on it and still being read, or over with its answer in the queue.)
+            (None, Some(d)) => d.being_read().map_or_else(|| (false, d.closed_ms.unwrap_or(0), d.answer.clone()), |(at, words)| (false, at, words)),
+            (None, None) => (false, 0, String::new()),
+        };
+        let Some((said, full)) = since(&heard, at_ms).find_map(|said| Some((said.to_string(), in_full(said, &words)?))).filter(|_| !own) else {
+            return Ok(Word::Said { who, words, heard });
+        };
+        if doubtful(&full) {
+            let read = wants_back(&answer, &said);
+            if !matches!(read, Ok(true)) {
+                eprintln!("[questions] {id}: \"{}\" takes no answer back ({read:?})", clip(&full, 120));
+                return Err(NotBack::NotMeant(full));
+            }
+        }
+        Ok(Word::Said { who, words: full, heard })
+    }
+
+    /// The answer to the question `id` that still waits for its session's
+    /// turn to end is taken back: it never goes in, and its card is open
+    /// again, saying so. The user's own only on their `word`; the tower may
+    /// take back its own, and decide it anew (else it is the user's, as ever
+    /// when no word comes in time). When it wasn't their own tap, the card says
+    /// who did it, and they are told.
+    /// One look and one step with `due_reply`: it goes in or it is taken back.
+    pub fn take_back(&self, id: &str, word: &Word) -> Result<Pulled, NotBack> {
+        let p = self.pull(id, word)?;
+        if !p.own {
+            self.told_back(word, &p.session, if p.name.is_empty() { &p.session } else { &p.name }, &p.text);
+        }
+        Ok(p)
+    }
+
+    /// The user's answer `text` was taken back, and not by their own tap:
+    /// they are told, once for a card whoever it went to (`to`).
+    pub(super) fn told_back(&self, word: &Word, address: &str, to: &str, text: &str) {
+        if let Word::Said { who, words, .. } = word {
+            let (words, text) = (crate::gist::cut_at_word(words.trim(), 300), text.trim());
+            self.tell(address, &format!("Your answer to {to} was taken back by {who} before it went in, as you told it: \"{words}\". Its card is open again.\n\nYou wrote: \"{text}\""));
+        }
+    }
+
+    /// `take_back`, without telling anyone: a decision's answer may have gone to several sessions.
+    pub(super) fn pull(&self, id: &str, word: &Word) -> Result<Pulled, NotBack> {
+        let theirs = word.theirs();
+        let (r, address, set, anew) = {
+            let mut i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let Some((address, own, at_ms)) = i.replies.iter().find(|(_, r)| r.set == id).map(|(a, r)| (a.clone(), r.own, r.at_ms)) else {
+                return Err(NotBack::WentIn(i.went_in.iter().rev().find(|(s, _)| s == id).map(|(_, at)| *at)));
+            };
+            word.allows(own, at_ms)?;
+            let anew = word.anew(at_ms);
+            let Some(mut r) = i.replies.remove(&address) else { return Err(NotBack::WentIn(None)) };
+            // Its card: still there, over since its session was seen at work, or (after a restart) as the reply kept it.
+            let at = i.sets.iter().position(|s| s.id == id);
+            let old = i.past.iter().position(|s| s.id == id);
+            let card = match (at, old) {
+                (Some(n), _) => Some(i.sets.remove(n)),
+                (None, Some(n)) => Some(i.past.remove(n)),
+                (None, None) => r.card.take().map(|c| c.into_set()),
+            };
+            let set = card.map(|mut s| {
+                if card::apply(&mut s, &Ev::TakenBack { theirs }).is_err() {
+                    s.state = card::SetState { phase: Phase::Open, decision: if theirs { Decision::Escalated } else { Decision::Deciding } };
+                    card::sync(&mut s);
+                }
+                s.answered_with.clear();
+                s
+            });
+            if let Some(s) = &set {
+                i.sets.push(s.clone());
+                if let Some(since) = anew {
+                    i.came.insert(s.id.clone(), since);
+                }
+                // Its session is still at work, on what it was: the question stays open.
+                i.went_on.insert(address.clone(), WentOn::Kept);
+            }
+            (r, address, set, anew)
+        };
+        eprintln!("[questions] {address}: the waiting reply to {id} is taken back ({}; {word:?})", if r.own { "the tower's own" } else { "the user's" });
+        let why = if r.own { format!("The tower's answer was taken back before it went in: \"{}\"", clip(r.text.trim(), 160)) } else { word.why(&r.text) };
+        let back = || self.decisions.get().is_some_and(|d| d.answer_back(id, &why, anew));
+        let there = back();
+        self.publish();
+        if !there {
+            back();
+        }
+        self.event("update", set.as_ref(), id);
+        if let Some(s) = set.filter(|s| s.state.decision == Decision::Deciding) {
+            self.left_to_the_user(&s, self.waits.brain_ms);
+        }
+        (self.record)(crate::history::Entry {
+            kind: "queue".into(),
+            session: Some(address.clone()),
+            name: Some(r.name.clone()).filter(|n| !n.is_empty()),
+            status: Some("not-sent".into()),
+            text: format!("Taken back before it went in: \"{}\"", clip(r.text.trim(), 200)),
+            record: true,
+            ..Default::default()
+        });
+        Ok(Pulled { session: address, name: r.name, text: r.text, own: r.own })
+    }
+
+    /// The answers that wait for their session's turn to end, as the state
+    /// and the phone have them, oldest first. Each can be taken back.
+    pub fn waiting_answers(&self) -> Vec<Value> {
+        let mut all: Vec<(String, Reply)> = self.inner.lock().unwrap_or_else(|e| e.into_inner()).replies.iter().map(|(a, r)| (a.clone(), r.clone())).collect();
+        all.sort_by_key(|(_, r)| r.at_ms);
+        all.iter()
+            .map(|(a, r)| {
+                json!({
+                    "question": r.set, "decision": self.decisions.get().and_then(|d| d.answered_by(&r.set)), "session": a, "name": r.name,
+                    "space": r.card.as_ref().and_then(|c| c.space.clone()), "title": r.asked, "answer": r.text, "own": r.own, "at_ms": r.at_ms,
+                })
+            })
+            .collect()
+    }
+
+    /// Which decision each of them answers is known now: the state has them so.
+    pub fn refresh_waiting(&self) {
+        let waiting = self.waiting_answers();
+        if self.shared.with(|s| s.answers_waiting != waiting) {
+            self.shared.update(|s| s.answers_waiting = waiting);
+        }
+    }
+
+    /// `set` is the user's after `wait` ms, unless it is decided by then.
+    fn left_to_the_user(&self, set: &QuestionSet, wait: u64) {
+        let (me, id) = (self.clone(), set.id.clone());
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(wait));
+            if me.get(&id).is_some_and(|s| s.state == card::SetState::default()) {
+                me.escalate(&id, "no recommendation came in time");
+            }
+        });
     }
 
     /// Reads a session's dialog again (after an answer, or a new status line).
@@ -1298,7 +1730,10 @@ impl Asks {
                     if tells {
                         me.tell(&address, &pr_line(&name, &open));
                     }
-                    return;
+                    // (What may be asked beside the merge is read all the same.)
+                    if waits.is_some() || questions::may_wait(&message).is_none() {
+                        return;
+                    }
                 }
             }
             // Idle is not blocked: no card, no alert, no decision.
@@ -1318,10 +1753,7 @@ impl Asks {
                 me.waiting_in(space, &address, &name, hc::created_ms(&t), &message, &request, &context, watched, own);
                 return;
             }
-            if !questions::looks_like_question(&message) {
-                return;
-            }
-            let mut set = questions::text_set(&address, &name, &message, &context);
+            let Some(mut set) = questions::turn_question(&address, &name, &message, &context) else { return };
             set.at_ms = crate::history::now_ms();
             set.created_ms = hc::created_ms(&t);
             set.space = space;
@@ -1440,6 +1872,7 @@ impl Asks {
                     if set.command.is_empty() {
                         (set.command, set.dir, set.held) = (o.command.clone(), o.dir.clone(), o.held.clone());
                     }
+                    set.reason = questions::reason_now(&set, &set.reason);
                     (set.does, set.reading) = (o.does.clone(), o.reading);
                     // What a tab was answered with stays known after the screen stops showing it.
                     for (t, was) in set.tabs.iter_mut().zip(&o.tabs) {
@@ -1468,7 +1901,7 @@ impl Asks {
                         set.space = set.space.take().or_else(|| old.space.clone());
                         if old.state.decision == Decision::Escalated {
                             set.state.decision = Decision::Escalated;
-                            set.reason = old.reason.clone();
+                            set.reason = questions::reason_now(&set, &old.reason);
                             set.scores = old.scores.clone();
                         }
                         set.recommendations = old.recommendations.as_ref().map(|recs| {
@@ -1517,8 +1950,14 @@ impl Asks {
         if set.kind == "text" && set.state.decision == Decision::Escalated && self.give_buttons(&set.id) {
             set = self.get(&set.id).unwrap_or(set);
         }
+        // Not all of it can be read: the user's at once, with no recommendation (it would go by a part of it).
+        if set.state.decision == Decision::Deciding && questions::unread(&set) {
+            self.escalate(&set.id, questions::UNREAD);
+            return self.get(&set.id).unwrap_or(set);
+        }
         // Claude's own memory or notes, the session's own PR: the tower's yes, nobody asked.
-        if note && self.own_yes(&set) {
+        // (Never to a turn that may ask nothing at all.)
+        if note && !questions::in_doubt(&set) && self.own_yes(&set) {
             return self.get(&set.id).unwrap_or(set);
         }
         // A command the rule finds nothing in is read before anybody is asked about it.
@@ -1715,7 +2154,9 @@ impl Asks {
             i.sets
                 .iter()
                 .filter(|s| s.session == pr.session || (pr.space.is_some() && s.space == pr.space))
-                .filter(|s| about_pr(s, &pr.repo, pr.number) || (s.status != "answered" && merge_wait(s, &pr.repo, pr.number)))
+                // ("Once #12 is in, please merge dev into main" waits all the more now.)
+                .filter(|s| !(questions::is_wait(&s.reason) && crate::decisions::branch_into_branch(&wait_words(s))))
+                .filter(|s| about_pr(s, &pr.repo, pr.number) || (s.status != "answered" && merge_wait(s, &pr.repo, pr.number, &pr.base)))
                 .map(|s| (s.session.clone(), s.id.clone()))
                 .collect()
         };
@@ -1742,7 +2183,7 @@ impl Asks {
                 .filter(|s| questions::is_wait(&s.reason) && s.status != "answered")
                 .filter_map(|s| {
                     let space = |m: &Option<String>| m.as_deref().map(str::to_lowercase) == s.space.as_deref().map(str::to_lowercase);
-                    let (id, ..) = merges.iter().find(|(_, sp, prs)| space(sp) && prs.iter().any(|(repo, n)| merge_wait(s, repo, *n)))?;
+                    let (id, ..) = merges.iter().find(|(_, sp, prs)| space(sp) && prs.iter().any(|(repo, n, base)| merge_wait(s, repo, *n, base)))?;
                     Some((s.session.clone(), s.id.clone(), id.clone()))
                 })
                 .collect()
@@ -1886,6 +2327,11 @@ impl Asks {
             record: true,
             ..Default::default()
         });
+    }
+
+    /// What the session at `address` has open to ask the user at the end of its turn (nothing: empty).
+    pub fn asks_now(&self, address: &str) -> String {
+        self.list().iter().find(|s| s.session == address && s.kind == "text").map(asked_line).unwrap_or_default()
     }
 
     /// The user typed `words` into the session's own terminal (its prompt
@@ -2071,6 +2517,9 @@ impl Asks {
             let waits = recs.first().and_then(|r| r.options.first()).is_some_and(|o| crate::deploys::said(&o.label, true) == Some(crate::deploys::Said::Wait));
             if set.kind == "text" { self.deploy_read(&probe).filter(|r| !waits || matches!(r, crate::deploys::Read::Held(_))) } else { self.deploy_read(&set) }
         };
+        // The brain read that it does wait for the user: theirs, whatever it would answer.
+        let theirs = questions::in_doubt(&set);
+        let deploy = deploy.filter(|_| !theirs);
         let set = {
             let mut i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let policy = i.policy.clone();
@@ -2095,6 +2544,7 @@ impl Asks {
             let learned = self.learning.lock().unwrap_or_else(|e| e.into_inner()).0.clone();
             let (d, why, scores) = questions::decide_scored(s, decision, reason, &policy, said, &thresholds(), &learned, cwd_of(&s.session).as_deref());
             let (d, why) = match (&own, &deploy) {
+                _ if theirs => ("escalate".to_string(), questions::DOES_WAIT.to_string()),
                 (Some(yes), _) => ("auto".to_string(), yes.clone()),
                 (None, Some(crate::deploys::Read::Held(held))) if d != "auto" && policy != "ask-everything" => (d, held.clone()),
                 _ if d != "auto" && policy != "ask-everything" => match self.standing_yes(s, &scores) {
@@ -2110,6 +2560,10 @@ impl Asks {
             s.reason = why;
             s.clone()
         };
+        // It waits for the merge of a PR that has its card: asked there, once, and nothing said of this one.
+        if theirs && self.fold_waits_into_merges().iter().any(|f| f == id) {
+            return Ok(set);
+        }
         self.publish();
         self.event("update", Some(&set), id);
         if set.state.decision == Decision::Auto && [crate::deploys::DEPLOY_YES, crate::deploys::LABEL_YES].contains(&set.reason.as_str()) {
@@ -2235,7 +2689,11 @@ impl Asks {
     }
 
     /// The tower's own yes to `set` (`own_yes`), when it has one.
+    /// None for one it can't read whole.
     fn own_yes_of(&self, set: &QuestionSet) -> Option<questions::RuleYes> {
+        if questions::unread(set) {
+            return None;
+        }
         if let Some(yes) = questions::memory_yes(set) {
             let label = set.tabs.first().and_then(|t| t.options.get(yes)).map(|o| o.label.clone()).unwrap_or_default();
             return Some(questions::RuleYes { label, choice: json!(yes), why: MEMORY_YES.into() });
@@ -2311,7 +2769,8 @@ impl Asks {
                 eprintln!("[questions] {id} isn't escalated ({why}): {e}");
                 return;
             }
-            s.reason = why.to_string();
+            // (Nobody could tell whether it waits for them: a wait all the same, which says so.)
+            s.reason = if questions::in_doubt(s) { format!("{}: maybe, {why}", questions::WAITS) } else { why.to_string() };
             s.clone()
         };
         eprintln!("[questions] {id} goes to the user: {why}");
@@ -2562,6 +3021,10 @@ impl Asks {
                     if let Err(e) = self.transition(&now.id, &ev) {
                         eprintln!("[questions] {}: {e}", now.id);
                     }
+                    // The user's answer in a dialog settles a raise beside it as one in words does (`reply`).
+                    if !auto && matches!(ev, Ev::Submitted) && let (Some(d), Ok(text)) = (self.decisions.get(), questions::compose_reply(&now, &answers)) {
+                        d.answered_its_question(&address, &now.name, &asked_line(&now), &text);
+                    }
                 }
                 // The session moves on: read it again shortly.
                 let (me, a) = (self.clone(), address.clone());
@@ -2580,6 +3043,24 @@ impl Asks {
             }
         }
     }
+}
+
+/// All a set asks, for whoever weighs an answer to it: each question in its
+/// order, and for one at a turn's end what it says it is about and the end of
+/// its message (what it is about can stand further up).
+fn asked_line(set: &QuestionSet) -> String {
+    let asked = only_asked(set);
+    let said = set.detail.trim();
+    if set.kind != "text" || said.is_empty() || said == asked { asked } else { format!("{asked}\n\nIt came at the end of this message:\n{said}") }
+}
+
+fn only_asked(set: &QuestionSet) -> String {
+    let line = questions::asks_line(set);
+    if set.tabs.len() < 2 && !line.is_empty() {
+        return line;
+    }
+    let one = set.tabs.len() < 2;
+    set.tabs.iter().enumerate().map(|(n, t)| if one { t.question.trim().to_string() } else { format!("{}. {}", n + 1, t.question.trim()) }).collect::<Vec<_>>().join("\n")
 }
 
 /// A session's terminal for the keys that answer one set: while the set is
@@ -2637,8 +3118,13 @@ impl Asks {
     /// is idle or done, else when it is.
     /// `by_user`: the user's answer (not one the tower gave itself).
     fn reply(&self, set: &QuestionSet, answers: &[Answer], by_user: bool) -> Result<QuestionSet> {
+        self.reply_to(set, answers, by_user, hc::get(&set.session))
+    }
+
+    /// `reply`, with the session's terminal as it is now (`t`; none: it is gone).
+    fn reply_to(&self, set: &QuestionSet, answers: &[Answer], by_user: bool, t: Option<Value>) -> Result<QuestionSet> {
         let text = questions::compose_reply(set, answers)?;
-        let status = hc::get(&set.session).map(|t| hc::status_live(&t)).unwrap_or(SessionStatus::Gone);
+        let status = t.as_ref().map(hc::status_live).unwrap_or_else(|| (self.status_of)(&set.session));
         let queued = !status.ready();
         if queued && (status.ended() || status == SessionStatus::Starting) {
             self.close_where(&set.session, |s| s.id == set.id, |_| CloseWhy::SessionGone, true);
@@ -2652,31 +3138,27 @@ impl Asks {
                 e => anyhow::Error::new(e).context(set.id.clone()),
             });
         }
+        // Words of the user's own in it: their request in that session (what it works on once they
+        // are in: until then its turn is about something else, and would tick them off as it ends).
+        // (The tower's own answer is nobody's request.)
+        let request = questions::users_words(answers).filter(|_| by_user);
         if queued {
-            let t = hc::get(&set.session);
-            let r = Reply {
-                set: set.id.clone(),
-                text: text.clone(),
-                at_ms: crate::history::now_ms(),
-                turn: t.as_ref().and_then(turn_of),
-                last: status.clone(),
-                created_ms: t.as_ref().and_then(hc::created_ms).or(set.created_ms),
-                name: set.name.clone(),
-            };
+            let r = Reply { request, ..Reply::to(set, &text, t.as_ref(), &status, by_user, crate::history::now_ms()) };
             self.inner.lock().unwrap_or_else(|e| e.into_inner()).replies.insert(set.session.clone(), r);
         } else {
-            type_into(&set.session, &text)?;
-        }
-        // Words of the user's own in it: their request in that session (what it works on now).
-        // (The tower's own answer is nobody's request.)
-        if by_user && let Some(words) = questions::users_words(answers) {
-            super::agendas::answered_on_card(&set.session, &words);
+            // (Its turn begins while that is typed: when it went in is before.)
+            let at_ms = crate::history::now_ms();
+            (self.types)(&set.session, &text)?;
+            self.inner.lock().unwrap_or_else(|e| e.into_inner()).replied(&set.id);
+            if let Some(words) = &request {
+                (self.requested)(&set.session, words, at_ms);
+            }
         }
         // The user's answer: a card a brain raised about this session that it settles closes with
         // it, as when they type in its terminal: the session got the answer once, and nothing sends
         // it again from a card left behind. (Never on the tower's own answer.)
         if by_user && let Some(d) = self.decisions.get() {
-            d.answered_its_question(&set.session, &set.name, &text);
+            d.answered_its_question(&set.session, &set.name, &asked_line(set), &text);
         }
         let done = {
             let mut i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -2702,8 +3184,9 @@ impl Asks {
         // Answered: the card goes (the reply shows in the session).
         let (me, a, id) = (self.clone(), set.session.clone(), set.id.clone());
         std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_secs(3));
-            me.close_where(&a, |s| s.id == id, |_| CloseWhy::AnsweredHere, true);
+            std::thread::sleep(std::time::Duration::from_millis(me.waits.card_ms));
+            // (Taken back meanwhile, it is open again and stays.)
+            me.close_where(&a, |s| s.id == id && s.state.answered_here(), |_| CloseWhy::AnsweredHere, true);
         });
         Ok(done)
     }
@@ -2928,17 +3411,21 @@ pub fn about_pr(set: &QuestionSet, repo: &str, number: u64) -> bool {
     open.iter().all(|q| names_pr(q, repo, number))
 }
 
-/// A "waits for you" set that is wholly the merge of `repo`#`number`, as
-/// the tower's hold of a wait under review reads it (`decisions::merge_ask`):
+/// All that a "waits for you" set asks: its title and its questions.
+fn wait_words(set: &QuestionSet) -> String {
+    format!("{} {}", set.title, set.tabs.iter().map(|t| t.question.as_str()).collect::<Vec<_>>().join(" "))
+}
+
+/// A "waits for you" set that is wholly the merge of `repo`#`number` into
+/// its `base`, as the tower's hold of a wait under review reads it (`decisions::merge_asked`):
 /// the PR may be named in its message only. Its merge card takes it in, and
 /// its merge settles it.
-pub fn merge_wait(set: &QuestionSet, repo: &str, number: u64) -> bool {
+pub fn merge_wait(set: &QuestionSet, repo: &str, number: u64, base: &str) -> bool {
     if !questions::is_wait(&set.reason) {
         return false;
     }
-    let request = format!("{} {}", set.title, set.tabs.iter().map(|t| t.question.as_str()).collect::<Vec<_>>().join(" "));
     let message = if set.message.is_empty() { &set.detail } else { &set.message };
-    crate::decisions::merge_ask(&request, message, repo, number)
+    crate::decisions::merge_asked(&set.reason, &wait_words(set), set.tabs.len(), message, repo, number, base)
 }
 
 pub fn names_pr(text: &str, repo: &str, number: u64) -> bool {
@@ -3313,7 +3800,7 @@ pub fn blocked_title(status: &Value) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use serde_json::json;
 
@@ -3415,7 +3902,7 @@ mod tests {
         // No screen is read (no hc), nothing is written, nobody waits long.
         a.screen = Arc::new(|_: &str| None);
         a.record = Arc::new(|_: crate::history::Entry| ());
-        a.waits = Waits { screen_ms: 0, words_ms: 1_500, brain_ms: 400 };
+        a.waits = Waits { screen_ms: 0, words_ms: 1_500, brain_ms: 400, card_ms: 3_000 };
         // No model: words that open with "no" or "yes" answer the reply the tower holds.
         a.covers = Arc::new(|_: &str, words: &str, _: &str| Ok(["no", "yes"].iter().any(|w| words.to_lowercase().starts_with(w))));
         (a, told)
@@ -3430,6 +3917,271 @@ mod tests {
         a.record = Arc::new(move |e: crate::history::Entry| l.lock().unwrap_or_else(|e| e.into_inner()).push(e));
         a.screen = Arc::new(move |_: &str| screen.clone());
         (a, d, user, lines)
+    }
+
+    /// A turn that ends on the same thing again is told once, through all of
+    /// the tower: the radar closes the card before the hook says the prompt
+    /// wasn't the user's; or the card is still up, and the words are others.
+    #[test]
+    fn a_turn_end_repeated_is_told_once_through_the_daemon() {
+        let ask = "Please confirm the price list for the spring sale.";
+        let (a, d, user, _) = recording(None);
+        let one = a.waiting("tw-again", "shop", None, ask, ask, "", false).unwrap();
+        let card = d.for_question(&one.id);
+        a.seen("tw-again", &Value::Null, &SessionStatus::parse("working"));
+        for _ in 0..100 {
+            if a.list().is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        a.typed_by_tower("tw-again", None);
+        std::thread::sleep(std::time::Duration::from_millis(1_800));
+        assert!(d.get(&card[0]).unwrap().unanswered(), "nobody answered it");
+        a.seen("tw-again", &Value::Null, &SessionStatus::parse("idle"));
+        let two = a.waiting("tw-again", "shop", None, ask, ask, "", false).unwrap();
+        assert_eq!(d.for_question(&two.id), card, "the same card: the phone stays silent");
+        assert_eq!(user.lock().unwrap().len(), 1, "told once");
+        // Still up, and said again.
+        let words = "Still open: please confirm the price list for the spring sale.";
+        let three = a.waiting("tw-again", "shop", None, words, words, "", false).unwrap();
+        assert!(three.id != two.id);
+        assert_eq!(d.for_question(&three.id), card);
+        assert_eq!(user.lock().unwrap().len(), 1, "told once still");
+        // Another thing is told.
+        let other = "Please sign in to the label printer.";
+        let four = a.waiting("tw-again", "shop", None, other, other, "", false).unwrap();
+        assert_ne!(d.for_question(&four.id), card);
+        assert_eq!(user.lock().unwrap().len(), 2);
+    }
+
+    /// Its session works on and nobody says whose prompt that was: it was
+    /// answered in its terminal, so the same asked again is a new question.
+    #[test]
+    fn a_turn_end_answered_in_its_terminal_and_asked_again_is_told_again() {
+        let ask = "Please sign in to the label printer.";
+        let (a, d, user, _) = recording(None);
+        let one = a.waiting("tw-there", "shop", None, ask, ask, "", false).unwrap();
+        let card = d.for_question(&one.id);
+        a.seen("tw-there", &Value::Null, &SessionStatus::parse("working"));
+        for _ in 0..100 {
+            if d.get(&card[0]).is_some_and(|c| !c.answer.is_empty()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_eq!(d.get(&card[0]).unwrap().answer, "in its terminal");
+        a.seen("tw-there", &Value::Null, &SessionStatus::parse("idle"));
+        let two = a.waiting("tw-there", "shop", None, ask, ask, "", false).unwrap();
+        assert_ne!(d.for_question(&two.id), card);
+        assert_eq!(user.lock().unwrap().len(), 2, "told");
+    }
+
+    /// A new question in the words of one nobody answered: "step 4" came
+    /// back as the card of "step 3", which the user had been told of, and
+    /// nothing was said. Whether the card is up still or over already.
+    #[test]
+    fn a_new_question_in_like_words_is_told_and_a_true_repeat_is_not() {
+        let step = "Please try step 3 of the checkout on your phone.";
+        for (new, up, same) in [
+            ("Please try step 4 of the checkout on your phone.", false, false),
+            ("Please try step 3 of the checkout and of the wish list on your phone.", false, false),
+            ("Still open: please try step 3 of the checkout on your phone.", false, true),
+            ("Please try step 4 of the checkout on your phone.", true, false),
+            ("Still open: please try step 3 of the checkout on your phone.", true, true),
+        ] {
+            let (a, d, user, _) = recording(None);
+            let one = a.waiting("tw-shop", "shop", None, step, step, "", false).unwrap();
+            let card = d.for_question(&one.id);
+            assert_eq!(user.lock().unwrap().len(), 1);
+            if !up {
+                a.seen("tw-shop", &Value::Null, &SessionStatus::parse("working"));
+                for _ in 0..100 {
+                    if a.list().is_empty() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                a.typed_by_tower("tw-shop", None);
+                a.seen("tw-shop", &Value::Null, &SessionStatus::parse("idle"));
+            }
+            let two = a.waiting("tw-shop", "shop", None, new, new, "", false).unwrap();
+            assert_eq!((d.for_question(&two.id) == card, user.lock().unwrap().len()), (same, if same { 1 } else { 2 }), "{new} (up: {up})");
+        }
+    }
+
+    /// Two turns' ends after each other, the first over when the second comes, each
+    /// read from its message as it is for real: (the same card, how often told).
+    fn two_turn_ends(old: &str, new: &str, sessions: (&str, &str)) -> (bool, usize) {
+        let (a, d, user, _) = recording(None);
+        let ask = |s: &str, m: &str| {
+            let r = questions::waits_for_user(m).expect("it waits for the user");
+            a.waiting(s, "shop", None, m, &r, "", false)
+        };
+        let one = ask(sessions.0, old);
+        let card = d.for_question(&one.unwrap().id);
+        goes_on(&a, sessions.0);
+        let two = ask(sessions.1, new);
+        let same = two.is_some_and(|t| d.for_question(&t.id) == card);
+        let told = user.lock().unwrap().len();
+        (same, told)
+    }
+
+    #[test]
+    fn the_same_words_for_another_pr_are_told() {
+        let mut bad = vec![];
+        for (old, new) in [
+            ("The menu page is done. Please merge the PR: https://github.com/acme/shop/pull/12", "The price list is done. Please merge the PR: https://github.com/acme/shop/pull/14"),
+            ("PR #12 (the menu page) is ready and its checks pass. Please merge it.", "PR #14 (the price list) is ready and its checks pass. Please merge it."),
+            ("PR #12 changes the menu page.\n\nPlease review and approve the PR.", "PR #14 deletes the old price lists.\n\nPlease review and approve the PR."),
+            ("Which menu do you want?\n\nA) the short one\nB) the long one\n\nPlease confirm one of the options.", "What happens to the old orders?\n\nA) keep them\nB) delete them\n\nPlease confirm one of the options."),
+            ("I would run `rm -r old-menu` next. Please approve the command.", "I would run `rm -r orders` next. Please approve the command."),
+        ] {
+            let (_, told) = two_turn_ends(old, new, ("tw-b", "tw-b"));
+            if told < 2 {
+                bad.push(new);
+            }
+        }
+        assert!(bad.is_empty(), "never told: {bad:#?}");
+    }
+
+    /// The same while the old card is still up.
+    #[test]
+    fn a_new_question_while_the_old_card_is_up_is_told() {
+        let mut bad = vec![];
+        for (old, new) in [
+            ("Please confirm that I switch the banner of the shop off.", "Please confirm that I switch the banner of the shop on."),
+            ("Please test step 1 of 2 of the checkout.", "Please test step 2 of 2 of the checkout."),
+            ("Please confirm that I delete the test copy of the price list.", "Please confirm that I delete the price list."),
+            ("The menu page is done. Please merge the PR: https://github.com/acme/shop/pull/12", "The price list is done. Please merge the PR: https://github.com/acme/shop/pull/14"),
+        ] {
+            let (a, d, user, _) = recording(None);
+            let mut card = vec![];
+            for m in [old, new] {
+                let r = questions::waits_for_user(m).expect("it waits for the user");
+                let set = a.waiting("tw-up", "shop", None, m, &r, "", false).unwrap();
+                card.push(d.for_question(&set.id));
+            }
+            let told = user.lock().unwrap().len();
+            if told < 2 || card[0] == card[1] {
+                bad.push(new);
+            }
+        }
+        assert!(bad.is_empty(), "never told: {bad:#?}");
+    }
+
+    #[test]
+    fn the_same_words_in_another_session_are_told() {
+        let m = "The page is done. Please confirm the price list for the spring sale.";
+        let (_, told) = two_turn_ends(m, m, ("tw-b1", "tw-b2"));
+        assert_eq!(told, 2);
+        // In the same one, once.
+        assert_eq!(two_turn_ends(m, m, ("tw-b3", "tw-b3")), (true, 1));
+        // After another report it is another question.
+        let (m, again) = ("The staging database is empty.\n\nPlease confirm the import of the orders.", "The production database is empty.\n\nPlease confirm the import of the orders.");
+        assert_eq!(two_turn_ends(m, again, ("tw-b4", "tw-b4")).1, 2);
+    }
+
+    /// A turn of `session` ends on `message`, taken in as it is for real: a wait, or a
+    /// question the brain reads and hands on (`read`: in its words; else nothing comes from it).
+    fn ends_on(a: &Asks, session: &str, message: &str, read: Option<&str>) -> String {
+        if let Some(r) = questions::waits_for_user(message) {
+            assert!(read.is_none(), "the brain reads no wait: {message}");
+            return a.waiting(session, "shop", None, message, &r, "", false).expect("a new set").id;
+        }
+        assert!(questions::looks_like_question(message), "no card: {message}");
+        let set = QuestionSet { space: Some("Shop".into()), ..questions::text_set(session, "shop", message, "") };
+        let id = a.asked_after(set, false).id;
+        match read {
+            Some(q) => drop(a.recommend(&id, &json!([{ "question": q, "options": [{ "label": "Yes", "why": "", "choice": { "other": "Yes." } }] }]), Some("escalate"), "yours", false).unwrap()),
+            None => a.escalate(&id, "it asks you directly"),
+        }
+        id
+    }
+
+    /// The session's turn is over with nobody's answer: its next one is the tower's note.
+    fn goes_on(a: &Asks, session: &str) {
+        a.seen(session, &Value::Null, &SessionStatus::parse("working"));
+        // Closed, and noted as answered there: only then can the note be said to be the tower's.
+        for _ in 0..100 {
+            if a.inner.lock().unwrap().there.iter().any(|x| x.set.session == session && !x.recorded) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        a.typed_by_tower(session, None);
+        std::thread::sleep(std::time::Duration::from_millis(1_800));
+        a.seen(session, &Value::Null, &SessionStatus::parse("idle"));
+    }
+
+    /// Two questions close on the same sentence, and are about two things: each has its card
+    /// and is told, with the first card up or over, from one session or two. A yes to the
+    /// first never reaches the second.
+    #[test]
+    fn a_question_the_user_has_not_seen_is_told_and_never_answered_with_another() {
+        type End<'a> = (&'a str, Option<&'a str>);
+        let cases: [(End, End); 9] = [
+            (("The test orders are in the archive. Please confirm that I delete them from the live shop tonight.", None), ("The paid invoices are in the archive. Please confirm that I delete them from the live shop tonight.", None)),
+            (("The test orders are in the archive.\n\nPlease confirm that I delete them from the live shop tonight.", None), ("The paid invoices are in the archive.\n\nPlease confirm that I delete them from the live shop tonight.", None)),
+            (("The menu page is done. Shall I deploy to production?", None), ("The orders migration is done. Shall I deploy to production?", None)),
+            (("The menu page is done. Shall I deploy to production?", Some("Put the new menu page online?")), ("The orders migration is done. Shall I deploy to production?", Some("Drop the old orders table in production?"))),
+            // The messages say the same where they ask: only what the brain read tells them apart.
+            (("The menu page is done.\n\nShall I deploy to production?", Some("Put the new menu page online?")), ("The orders migration is done.\n\nShall I deploy to production?", Some("Drop the old orders table in production?"))),
+            (("Shall I go ahead? That would delete the old menu.", None), ("Shall I go ahead? That would delete all orders.", None)),
+            (("Which one do you want?\nOption A: the short menu.\nOption B: the long menu.", None), ("Which one do you want?\nOption A: keep the orders.\nOption B: delete the orders.", None)),
+            (("Please approve the command `rm -r shop/menu`.", None), ("Please approve the command `rm -r /shop/menu/*`.", None)),
+            (("The labels are printed.\n\nمنوی قدیمی را حذف کنم؟", None), ("The labels are printed.\n\nسفارش‌ها را حذف کنم؟", None)),
+        ];
+        let bad: Vec<String> = std::thread::scope(|s| {
+            let runs: Vec<_> = cases
+                .iter()
+                .flat_map(|c| [("up", "tw-n1"), ("up", "tw-n2"), ("over", "tw-n1")].map(|(how, second)| (c, how, second)))
+                .map(|((old, new), how, second)| {
+                    s.spawn(move || {
+                        let (a, d, user, _) = recording(None);
+                        let one = d.for_question(&ends_on(&a, "tw-n1", old.0, old.1));
+                        assert_eq!((one.len(), user.lock().unwrap().len()), (1, 1), "{}", old.0);
+                        if how == "over" {
+                            goes_on(&a, "tw-n1");
+                        }
+                        let two = d.for_question(&ends_on(&a, second, new.0, new.1));
+                        let told = user.lock().unwrap().len();
+                        let shared = d.get(&one[0]).is_some_and(|c| c.sessions.len() > 1);
+                        (told != 2 || one == two || shared).then(|| format!("{how}, {second}: told {told}: {}", new.0))
+                    })
+                })
+                .collect();
+            runs.into_iter().filter_map(|r| r.join().unwrap()).collect()
+        });
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    /// The same question again, and the brain reads it the same way: told once. It keeps
+    /// its card when its buttons come, which are no reading of it.
+    #[test]
+    fn a_question_the_brain_reads_the_same_way_again_is_told_once() {
+        let again = "Shall I put the menu page online for the sale?";
+        let first = "Two pages are done.\n\nShall I put the menu page online for the sale?";
+        let second = "Two pages are done. Shall I put the **menu page** online for the sale?";
+        for read in [Some(again), None] {
+            for up in [true, false] {
+                let (a, d, user, _) = recording(None);
+                let one = d.for_question(&ends_on(&a, "tw-r1", first, read));
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                if !up {
+                    goes_on(&a, "tw-r1");
+                }
+                let two = d.for_question(&ends_on(&a, "tw-r1", second, read));
+                assert_eq!((one == two, user.lock().unwrap().len()), (true, 1), "read {read:?}, up {up}");
+            }
+        }
+        // A wait: its buttons come a moment later, and its key stays.
+        let (a, d, user, _) = recording(None);
+        let id = ends_on(&a, "tw-r2", "The page is done.\n\nPlease confirm the price list for the spring sale.", None);
+        let key = d.get(&d.for_question(&id)[0]).unwrap().key;
+        assert!(a.give_buttons(&id) || a.get(&id).unwrap().recommendations.is_some());
+        a.publish();
+        assert_eq!((d.get(&d.for_question(&id)[0]).unwrap().key, user.lock().unwrap().len()), (key, 1));
     }
 
     /// The record's lines, once its thread has written `n`.
@@ -3468,6 +4220,8 @@ mod tests {
             let w = went.clone();
             a.answers = Arc::new(move |_: &Asks, id: &str| w.lock().unwrap_or_else(|e| e.into_inner()).push(id.to_string()));
             a.deploy_place = Arc::new(move |_: &QuestionSet| place.clone());
+            // The brain answers below, however long this machine takes until then.
+            a.waits.brain_ms = 60_000;
             a.set_policy(policy);
             (a, brain, went)
         };
@@ -3705,6 +4459,9 @@ mod tests {
             assert!(told(&brain, 1).is_empty());
             assert_eq!(a.recheck(&set, &pick(0)).unwrap(), pick(0));
             assert!(a.recheck(&set, &pick(1)).is_err(), "never another option");
+            // Only a part of it could be read: what else it starts isn't known.
+            let part = QuestionSet { cut: true, ..set.clone() };
+            assert!(a.own_yes_of(&set).is_some() && a.own_yes_of(&part).is_none() && a.recheck(&part, &pick(0)).is_err(), "{cmd}");
         }
         for (i, (cmd, base, workflow, migrations)) in [
             ("gh workflow run deploy.yml --ref main", "dev", deploys, vec![]),
@@ -4126,6 +4883,7 @@ mod tests {
         a.escalate(&set.id, "the release scope is the user's");
         a.publish();
         let raised = d.raise(crate::decisions::Raise {
+            by_tower: true,
             space: Some(space.into()),
             who: Some(crate::decisions::Who::new("t1mv", "eyz mediaroom serverles")),
             why: "deploy".into(),
@@ -4235,7 +4993,7 @@ mod tests {
 
     /// Asks whose sets that are the user's become decisions, in a tower that
     /// tells `level`; and what the user is told.
-    pub(super) fn deciding(level: fn() -> crate::tell::Level) -> (Asks, super::super::decisions::Decisions, Arc<Mutex<Vec<String>>>) {
+    pub fn deciding(level: fn() -> crate::tell::Level) -> (Asks, super::super::decisions::Decisions, Arc<Mutex<Vec<String>>>) {
         let (a, _) = asks();
         let d = super::super::decisions::Decisions::telling(a.shared.clone(), level);
         let a = a.with_decisions(d.clone());
@@ -4245,11 +5003,11 @@ mod tests {
         (a, d, user)
     }
 
-    /// Three sessions end their turns waiting for the same thing: one
-    /// decision with three waiting, one alert, one sentence. It closes when
-    /// they are answered, dismissed, or gone.
+    /// Three sessions end their turns waiting for the same thing: a decision
+    /// each, each said once. One closes when its session is answered,
+    /// dismissed, or gone, and leaves the others alone.
     #[test]
-    fn the_same_wait_from_three_sessions_is_one_decision_said_once() {
+    fn the_same_wait_from_three_sessions_is_three_decisions_each_said_once() {
         let (a, d, user) = deciding(|| crate::tell::Level::Decisions);
         let said = || user.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let msg = "PR #1273 is ready. Still waiting on you: merging #1273 into dev.";
@@ -4258,42 +5016,35 @@ mod tests {
         let first = a.waiting("tw-d1", "web", None, msg, &req, "", true).unwrap();
         a.waiting("tw-d2", "api", None, msg, &req, "", false).unwrap();
         a.waiting("tw-d3", "sdk", None, msg, &req, "", false).unwrap();
-        assert_eq!(said(), vec![format!("tw-d1: web waits for you: {}", req.trim_end_matches('.'))], "said once, for the first");
+        assert_eq!(said(), [("tw-d1", "web"), ("tw-d2", "api"), ("tw-d3", "sdk")].map(|(t, n)| format!("{t}: {n} waits for you: {}", req.trim_end_matches('.'))));
         let st = a.shared.get();
-        assert_eq!(st.questions.len(), 3, "each session keeps its card");
-        assert_eq!((st.decisions.len(), st.decisions_count), (1, 1), "one decision");
-        let v = &st.decisions[0];
-        assert_eq!((v["kind"].as_str(), v["waiting"].as_u64(), v["count"].as_u64(), v["state"].as_str()), (Some("question"), Some(3), Some(3), Some("open")));
-        assert_eq!((v["title"].as_str(), v["why"].as_str(), v["question_id"].as_str()), (Some(req.as_str()), Some(questions::WAITS), Some(first.id.as_str())));
-        let id = v["id"].as_str().unwrap().to_string();
-        assert_eq!(d.for_question(&first.id), vec![id.clone()]);
+        assert_eq!((st.questions.len(), st.decisions.len(), st.decisions_count), (3, 3, 3));
+        let id = d.for_question(&first.id)[0].clone();
+        let v = st.decisions.iter().find(|v| v["id"] == id.as_str()).unwrap();
+        assert_eq!((v["kind"].as_str(), v["waiting"].as_u64(), v["count"].as_u64(), v["state"].as_str()), (Some("question"), Some(1), Some(1), Some("open")));
+        assert_eq!((v["why"].as_str(), v["question_id"].as_str()), (Some(questions::WAITS), Some(first.id.as_str())));
         // One of them works again, on what the user typed there (its hook says so): two wait.
         a.seen("tw-d1", &json!({}), &SessionStatus::Working);
         a.typed_there("tw-d1", "merged it, go on", crate::history::now_ms());
-        let st = a.shared.get();
-        assert_eq!((st.decisions.len(), st.decisions[0]["waiting"].as_u64(), st.decisions[0]["id"].as_str()), (1, Some(2), Some(id.as_str())));
-        // One is dismissed, the last one's session ends: the decision is over, as answered (one of them was).
+        assert_eq!((a.shared.get().decisions_count, d.get(&id).map(|d| d.state)), (2, Some(crate::decisions::State::Answered)));
+        // One is dismissed, the last one's session ends.
         let second = a.list().into_iter().find(|s| s.session == "tw-d2").unwrap();
+        let two = d.for_question(&second.id)[0].clone();
         a.dismiss(&second.id).unwrap();
-        assert_eq!(a.shared.get().decisions_count, 1);
+        assert_eq!((a.shared.get().decisions_count, d.get(&two).map(|d| d.state)), (1, Some(crate::decisions::State::Dismissed)));
         a.seen("tw-d3", &Value::Null, &SessionStatus::Gone);
         assert_eq!((a.shared.get().decisions.len(), a.shared.get().decisions_count), (0, 0));
-        assert_eq!(d.get(&id).map(|d| d.state), Some(crate::decisions::State::Answered));
         // The same wait later is a new decision, said again.
         a.waiting("tw-d4", "docs", None, msg, &req, "", false).unwrap();
-        assert_eq!(said().len(), 2);
-        assert_ne!(a.shared.get().decisions[0]["id"].as_str(), Some(id.as_str()));
-        // Dismissed, it is over as dismissed.
-        let fourth = a.list().into_iter().find(|s| s.session == "tw-d4").unwrap();
-        a.dismiss(&fourth.id).unwrap();
-        assert_eq!(d.list(None, true)["closed"][0]["state"], "dismissed");
+        assert_eq!(said().len(), 4);
+        assert!(![id, two].contains(&a.shared.get().decisions[0]["id"].as_str().unwrap().to_string()));
     }
 
-    /// The same permission asked in two sessions: one decision with the
-    /// tower's pick, said once. While the tower tells everything, each is
-    /// said, as before; the decision is still one.
+    /// The same permission asked in two sessions: two decisions, each with the
+    /// tower's pick and each said. A dialog doesn't say what its session is
+    /// at, or where.
     #[test]
-    fn a_repeat_is_not_said_at_decisions_but_still_is_at_everything() {
+    fn a_permission_is_each_sessions_own_card() {
         let ask = |a: &Asks, n: u64, session: &str, name: &str| {
             let mut p = perm("approve Bash: git push origin main");
             (p.id, p.session, p.name) = (format!("q{n:012x}"), session.into(), name.into());
@@ -4301,7 +5052,7 @@ mod tests {
             let recs = json!([{"tab": 0, "options": [{"label": "Yes", "why": "the tests pass", "choice": 0}, {"label": "No", "why": "", "choice": 2}]}]);
             a.recommend(&p.id, &recs, Some("auto"), "routine", false).unwrap()
         };
-        for (level, alerts) in [(|| crate::tell::Level::Decisions, 1), (|| crate::tell::Level::Results, 1), (|| crate::tell::Level::Everything, 2)] as [(fn() -> crate::tell::Level, usize); 3] {
+        for (level, alerts) in [(|| crate::tell::Level::Decisions, 2), (|| crate::tell::Level::Results, 2), (|| crate::tell::Level::Everything, 2)] as [(fn() -> crate::tell::Level, usize); 3] {
             let (a, _, user) = deciding(level);
             ask(&a, 1, "tw-p1", "web");
             ask(&a, 2, "tw-p2", "api");
@@ -4309,9 +5060,9 @@ mod tests {
             assert_eq!(said.len(), alerts, "{said:?}");
             assert!(said[0].starts_with("tw-p1: web asks: Allow Bash: git push origin main") && said[0].ends_with("I'd say: Yes."), "{said:?}");
             let st = a.shared.get();
-            assert_eq!((st.decisions.len(), st.questions.len()), (1, 2));
+            assert_eq!((st.decisions.len(), st.questions.len()), (2, 2));
             let v = &st.decisions[0];
-            assert_eq!((v["kind"].as_str(), v["waiting"].as_u64(), v["pick"].as_str(), v["why"].as_str()), (Some("permission"), Some(2), Some("Yes"), Some("it pushes or merges to a shared branch")), "why: the rule that made it the user's");
+            assert_eq!((v["kind"].as_str(), v["waiting"].as_u64(), v["pick"].as_str(), v["why"].as_str()), (Some("permission"), Some(1), Some("Yes"), Some("it pushes or merges to a shared branch")), "why: the rule that made it the user's");
             assert_eq!(v["options"][0], json!({ "label": "Yes", "why": "the tests pass", "pick": true }));
         }
     }
@@ -4713,6 +5464,294 @@ mod tests {
         assert!(line.session.as_deref() == Some("tw-n3") && line.text.contains("the tower found nothing for you in it"), "{}", line.text);
     }
 
+    /// Every one asks the user for something, most beside what it says isn't asked.
+    const ASKS: &[(&str, &str)] = &[
+            ("tower's example 1", "You don't need to merge #12, but #13 waits for your yes."),
+            ("tower's example 2", "Nothing is waiting for you except the deploy."),
+            ("and waits", "You don't have to check #12 and #13 waits for your yes."),
+            ("just", "You don't need to look at the code, just confirm the price list."),
+            ("just approve", "You don't need to read all of it, just approve it."),
+            ("only", "You don't have to test it again, only confirm that the text is right."),
+            ("one yes", "You don't need to approve each one: one yes for all of them is enough."),
+            ("anything but", "You don't need to do anything but approve #12."),
+            ("more than", "You don't need to do more than merge #12."),
+            ("nothing but", "Nothing is waiting for you but the merge of #12."),
+            ("nothing, only", "Nothing is waiting for you, only the merge of #12."),
+            ("nothing (brackets)", "Nothing is deployed yet (waiting for your yes)."),
+            ("none (brackets)", "The three PRs are ready, none is merged yet (they need your review)."),
+            ("nothing since", "Nothing is deployed yet since it is waiting for your yes."),
+            ("nothing as", "Nothing is online yet as the price list needs your OK."),
+            ("nothing which", "Nobody has reviewed PR #12 which is waiting for your merge."),
+            ("now that", "Now that nothing fails any more PR #12 needs your merge."),
+            ("was, still is", "PR #12 was waiting for your merge yesterday. It still is."),
+            ("was, and still is", "PR #12 was waiting for your merge, and still is."),
+            ("were, none merged", "Three PRs were waiting for your merge: #12, #13 and #14. None is merged yet."),
+            ("quoted screen", "The deploy page says \"Waiting for your approval\"."),
+            ("quoted, stuck", "I'm stuck: GitHub shows \"1 deploy is waiting for your review\"."),
+            ("two sentences", "Nothing is waiting for you here. In the menu space, PR #12 is."),
+            ("two sentences 2", "You don't need to do anything for the menu. The price list needs your OK."),
+            ("german 1", "Du musst #12 nicht mergen, aber #13 wartet auf dein Ja."),
+            ("german 2", "Hier wartet nichts auf dich, aber bitte prüfe die Preisliste."),
+            ("german 3", "Bei mir ist nichts offen. Ich warte auf deine Freigabe für die Preisliste."),
+            ("control", "PR #12 needs your merge."),
+    ];
+
+    /// None asks for anything.
+    const ASKS_NOTHING: &[&str] = &[
+            "Nothing is waiting for you here.",
+            "Nothing else is waiting for you from my side.",
+            "The price list is live. Nothing in this space is waiting on you right now.",
+            "PR #12 is merged, so there's nothing more for you to do here.",
+            "There\u{2019}s nothing new for you to decide.",
+            "Nothing needs your decision.",
+            "The space has no open requests and nothing waiting for you.",
+            "The menu PR is still open, but you don't need to merge it to use the new version.",
+            "The menu PR is still open, but you don\u{2019}t need to merge it to use the new version.",
+            "You don't have to check it: the tests did.",
+            "The menu session was waiting for your word to print the labels, so I told it that they are printed.",
+            "Its review isn't over, so it isn't waiting for you yet.",
+            "The nightly isn't what I'm waiting for any more: the switch stays off until the tower writes that the user confirmed it.",
+            "I'll also move the \"Waiting for you:\" line into the new row, so it isn't lost.",
+            "I'll also move the \u{201c}Waiting for you:\u{201d} line into the new row, so it isn't lost.",
+    ];
+
+    /// A turn that may ask beside what it says isn't asked is never dropped by
+    /// a rule of words: it is a card at once, or the brain reads it, and with
+    /// no word from the brain it is a card all the same.
+    #[test]
+    fn a_turn_that_may_wait_for_the_user_is_read_and_never_dropped() {
+        let (mut at_once, mut read) = (0, 0);
+        for (i, (what, m)) in ASKS.iter().enumerate() {
+            let (a, told) = asks();
+            let shared = a.shared.clone();
+            let a = a.with_decisions(super::super::decisions::Decisions::telling(shared, || crate::tell::Level::Decisions));
+            if questions::waits_for_user(m).is_some() {
+                at_once += 1;
+                continue;
+            }
+            let mut q = questions::turn_question(&format!("tw-m{i}"), "web", m, "").unwrap_or_else(|| panic!("{what}: dropped unread: {m}"));
+            q.at_ms = crate::history::now_ms();
+            let q = a.asked_after(q, false);
+            let note = self::told(&told, 1);
+            assert!(note.len() == 1 && note[0].contains("may_wait"), "{what}: {note:?}");
+            assert_eq!(open_decisions(&a), 0, "{what}: the brain reads it first");
+            read += 1;
+            for _ in 0..80 {
+                if open_decisions(&a) == 1 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            assert_eq!(open_decisions(&a), 1, "{what}: no word from the brain, and no card: {m}");
+            assert_eq!(a.get(&q.id).map(|s| s.state.decision), Some(Decision::Escalated), "{what}");
+        }
+        println!("R85 of {}: a card at once {at_once}, read by the brain {read}, dropped unread 0", ASKS.len());
+        assert_eq!(at_once + read, ASKS.len());
+        // What asks nothing makes no card before the brain has read it either.
+        for m in ASKS_NOTHING {
+            assert_eq!(questions::waits_for_user(m), None, "{m}");
+        }
+        println!("R85 of {} that ask nothing: read by the brain {}", ASKS_NOTHING.len(), ASKS_NOTHING.iter().filter(|m| questions::turn_question("tw-m", "web", m, "").is_some()).count());
+    }
+
+    /// The brain only says whether such a turn asks: the answer is the user's,
+    /// though the brain would give it. "It asks nothing" closes it, written down.
+    #[test]
+    fn what_the_brain_finds_in_a_turn_that_may_wait_is_the_users() {
+        let (a, _d, _user, record) = recording(None);
+        let ask = |s: &str, m: &str| {
+            let mut q = questions::turn_question(s, "web", m, "").unwrap();
+            q.at_ms = crate::history::now_ms();
+            a.asked_after(q, false)
+        };
+        for (i, m) in ["You don't need to read all of it, just approve it.", "You don't need to test it: the deploy to dev isn't what I'm waiting for, just start the deploy to dev."].into_iter().enumerate() {
+            let q = ask(&format!("tw-u{i}"), m);
+            assert_eq!(a.get(&q.id).map(|s| s.state.decision), Some(Decision::Deciding), "{m}");
+            let v = json!([{ "question": if i == 0 { "Approve the price list?" } else { "Start the deploy to dev?" }, "options": [{ "label": "Yes", "why": "it is ready", "choice": { "other": "Yes, go on." } }] }]);
+            let said = questions::Said { risk: Some(crate::scoring::Risk::Low), confidence: Some(0.99), ..Default::default() };
+            let s = a.recommend_scored(&q.id, &v, Some("auto"), "routine", false, &said).unwrap();
+            assert_eq!((s.state.decision, s.reason.as_str()), (Decision::Escalated, questions::DOES_WAIT), "{m}");
+        }
+        assert_eq!(open_decisions(&a), 2);
+        let q = ask("tw-u9", "You don't need to merge it: the menu is online.");
+        a.recommend(&q.id, &json!([]), None, "", true).unwrap();
+        assert!(a.get(&q.id).is_none());
+        assert_eq!(open_decisions(&a), 2, "it asks nothing: no card");
+        assert!(lines(&record, 1).iter().any(|e| e.status.as_deref() == Some("nothing-asked") && e.session.as_deref() == Some("tw-u9")));
+    }
+
+    /// A doubtful turn that ends on an open PR: its merge has a card, so what
+    /// the brain reads as that merge is no second one, and nothing is said of
+    /// it. Anything else it finds is a card beside it. While the PR's review
+    /// runs, the wait is held like any other.
+    #[test]
+    fn a_turn_that_may_wait_for_a_merge_makes_no_second_card() {
+        let pr = |status: Option<&str>| crate::prs::Pr {
+            repo: "acme/shop".into(),
+            number: 12,
+            base: "main".into(),
+            state: "open".into(),
+            mergeable: "mergeable".into(),
+            session: "tw-x1".into(),
+            space: Some("Shop".into()),
+            waiting: true,
+            found_ms: 1_000,
+            review: status.map(|s| crate::reviews::Brief { status: s.into(), ..Default::default() }),
+            ..Default::default()
+        };
+        let read = |a: &Asks, words: &str| {
+            let mut q = questions::turn_question("tw-x1", "web", "PR #12 has the price list: https://github.com/acme/shop/pull/12\n\nYou don't need to read all of it, just approve it.", "").unwrap();
+            q.at_ms = crate::history::now_ms();
+            q.space = Some("Shop".into());
+            let q = a.asked_after(q, false);
+            let v = json!([{ "question": words, "options": [{ "label": "Yes", "why": "it is ready", "choice": { "other": "Yes." } }] }]);
+            a.recommend(&q.id, &v, Some("escalate"), "", false).unwrap();
+            q.id
+        };
+        for words in ["Merge PR #12?", "Please merge #12."] {
+            let (a, d, user) = deciding(|| crate::tell::Level::Decisions);
+            d.sync_prs(&[pr(None)]);
+            assert_eq!(open_decisions(&a), 1, "its merge card");
+            let id = read(&a, words);
+            assert_eq!((open_decisions(&a), a.get(&id).is_none(), user.lock().unwrap().len()), (1, true, 0), "{words}: {:?}", a.shared.get().decisions);
+            assert_eq!(a.shared.get().decisions[0]["kind"], "merge");
+        }
+        for words in ["Approve the price list?", "Merge PR #12 and delete the old price list?", "Merge PR #14?"] {
+            let (a, d, user) = deciding(|| crate::tell::Level::Decisions);
+            d.sync_prs(&[pr(None)]);
+            let id = read(&a, words);
+            assert_eq!((open_decisions(&a), user.lock().unwrap().len()), (2, 1), "{words}");
+            assert_eq!(a.get(&id).map(|s| s.state.decision), Some(Decision::Escalated), "{words}");
+        }
+        let (a, d, user) = deciding(|| crate::tell::Level::Decisions);
+        d.sync_prs(&[pr(Some("reviewing"))]);
+        read(&a, "Merge PR #12?");
+        assert_eq!((d.list(None, false)["count"].as_u64(), user.lock().unwrap().len()), (Some(0), 0), "its review runs: held, and unsaid");
+    }
+
+    /// A session's own words that ask for a branch to be merged into a branch
+    /// (a release), or a branch into the PR, are not the merge of the one PR
+    /// its message names: a card and an alert of their own, whether that PR
+    /// has its merge card or its review runs. The PR's merge leaves them.
+    #[test]
+    fn a_wait_for_a_branch_to_be_merged_is_never_lost_in_a_prs_merge_card() {
+        const HEAD: &str = "PR #12 has the price list: https://github.com/acme/shop/pull/12";
+        for words in [
+            "Please merge dev into main.",
+            "Waiting for you to merge dev into main.",
+            "Once you merge main into it, I go on.",
+            "It waits for your merge of dev into main.",
+            "You need to merge main into PR #12 first.",
+            "Dev is ready and waits for your merge into main.",
+            "Once #12 is in, please merge dev into main.",
+            "The release, dev into main, is waiting for your merge.",
+            "Bitte merge dev in main.",
+            "Bitte dev in main mergen.",
+            "Ich warte auf deinen Merge von dev in main.",
+            "Sobald du main in #12 gemergt hast, mache ich weiter.",
+            "Du musst noch dev in main mergen.",
+            "Das Release wartet auf dich: dev in main mergen.",
+        ] {
+            for base in ["dev", "main"] {
+                for review in [None, Some("reviewing")] {
+                    let (a, d, user) = deciding(|| crate::tell::Level::Decisions);
+                    let pr = shop_pr(12, base, review);
+                    d.sync_prs(std::slice::from_ref(&pr));
+                    let message = format!("{HEAD}\n\n{words}");
+                    let req = questions::waits_for_user(&message).unwrap_or_else(|| panic!("no wait in it: {words}"));
+                    let set = a.waiting_in(Some("Shop".into()), "tw-x1", "web", None, &message, &req, "", false, false).unwrap();
+                    a.fold_waits_into_merges();
+                    let there = || (a.get(&set.id).is_some(), d.list(None, false)["count"].as_u64());
+                    assert_eq!((there(), user.lock().unwrap().len()), ((true, Some(if review.is_some() { 1 } else { 2 })), 1), "{review:?}, into {base}: {words}");
+                    let merged = crate::prs::Pr { state: "merged".into(), waiting: false, closed_ms: Some(crate::history::now_ms()), ..pr };
+                    d.sync_prs(std::slice::from_ref(&merged));
+                    a.settled_by_merge(&merged, "github");
+                    // (What was to go into #12 is over with it.)
+                    let stays = !words.contains("into it") && !words.contains("in #12") && !words.contains("into PR #12");
+                    assert_eq!(there(), (stays, Some(stays as u64)), "{review:?}, #12 merged into {base}: {words}");
+                }
+            }
+        }
+    }
+
+    fn shop_pr(n: u64, base: &str, status: Option<&str>) -> crate::prs::Pr {
+        crate::prs::Pr {
+            repo: "acme/shop".into(),
+            number: n,
+            base: base.into(),
+            state: "open".into(),
+            mergeable: "mergeable".into(),
+            session: "tw-x1".into(),
+            space: Some("Shop".into()),
+            waiting: true,
+            found_ms: 1_000,
+            review: status.map(|s| crate::reviews::Brief { status: s.into(), ..Default::default() }),
+            ..Default::default()
+        }
+    }
+
+    fn brain_reads(a: &Asks, message: &str, words: &[&str]) -> String {
+        let mut q = questions::turn_question("tw-x1", "web", message, "").unwrap_or_else(|| panic!("no question in it: {message}"));
+        q.at_ms = crate::history::now_ms();
+        q.space = Some("Shop".into());
+        let q = a.asked_after(q, false);
+        assert_eq!(a.get(&q.id).map(|s| s.state.decision), Some(Decision::Deciding), "{message}");
+        let v: Vec<Value> = words.iter().map(|w| json!({ "question": w, "options": [{ "label": "Yes", "why": "it is ready", "choice": { "other": "Yes." } }] })).collect();
+        a.recommend(&q.id, &json!(v), Some("escalate"), "", false).unwrap();
+        q.id
+    }
+
+    const ONE_PR: &str = "PR #12 has the price list: https://github.com/acme/shop/pull/12\n\nYou don't need to read all of it, just approve it.";
+    const TWO_PRS: &str = "You don't need to merge #12, but #13 waits for your yes.";
+
+    /// What the brain finds in such a turn beside the merge is never lost in
+    /// the merge card: not one of two questions, not a choice, not another
+    /// PR's merge. It has a card of its own, also while the PR's review runs.
+    /// (Most are worded as Opus 5.5 worded them with the brain's own rules.)
+    #[test]
+    fn what_may_wait_beside_a_merge_is_never_lost_in_its_card() {
+        for (m, words) in [
+            (ONE_PR, vec!["Merge PR #12 into main?", "Approve the price list?"]),
+            (ONE_PR, vec!["Merge PR #12 with the price list? You do not need to review its tests.", "Approve the new shop name?"]),
+            (ONE_PR, vec!["You do not need to test #12, but should it be merged now?", "Can the old prices be removed?"]),
+            (ONE_PR, vec!["Approve the price list?", "Merge PR #12 into main?"]),
+            (ONE_PR, vec!["Merge PR #12 or close it?"]),
+            (ONE_PR, vec!["No need to read all of PR #12 (the price list). Merge it or close it?"]),
+            (ONE_PR, vec!["Merge PR #12 now or after the nightly?"]),
+            (ONE_PR, vec!["Merge PR #12 into dev or into main?"]),
+            (ONE_PR, vec!["Merge PR #12 with the old prices still in it?"]),
+            (ONE_PR, vec!["Merge PR #12 and deploy it?"]),
+            (ONE_PR, vec!["Merge PR #12, once the bank has confirmed?"]),
+            (ONE_PR, vec!["Merge PR #12 into the release branch?"]),
+            // (What it sets off, as the model puts it: to be read before the merge.)
+            (ONE_PR, vec!["Merge PR #12? Merging it deletes the old prices."]),
+            (ONE_PR, vec!["Merge PR #12? All customers then get a mail about the new prices."]),
+            (ONE_PR, vec!["Merge PR #12, and confirm that the old prices can go?"]),
+            // (A release, and a PR brought up to date, as the model puts them.)
+            (ONE_PR, vec!["Merge dev into main?"]),
+            (ONE_PR, vec!["Merge main into PR #12?"]),
+            (ONE_PR, vec!["Merge PR #13 now?"]),
+            (TWO_PRS, vec!["Merge it now?"]),
+            (TWO_PRS, vec!["You need to do nothing for #12. Merge #13 now?"]),
+            (TWO_PRS, vec!["#12 needs nothing from you. Should #13 be merged now?"]),
+        ] {
+            for review in [None, Some("reviewing")] {
+                let (a, d, user) = deciding(|| crate::tell::Level::Decisions);
+                d.sync_prs(&[shop_pr(12, "main", review)]);
+                let id = brain_reads(&a, m, &words);
+                let shown = d.list(None, false)["count"].as_u64();
+                assert_eq!((a.get(&id).is_some(), shown, user.lock().unwrap().len()), (true, Some(if review.is_some() { 1 } else { 2 }), 1), "{review:?} {words:?}");
+            }
+        }
+        // Only the merge, though the PR is named in the message alone: in its card.
+        for words in ["Merge PR #12?", "Merge it now?", "Should acme/shop#12 be merged now?", "Can you merge https://github.com/acme/shop/pull/12, please?"] {
+            let (a, d, user) = deciding(|| crate::tell::Level::Decisions);
+            d.sync_prs(&[shop_pr(12, "main", None)]);
+            let id = brain_reads(&a, ONE_PR, &[words]);
+            assert_eq!((a.get(&id).is_none(), open_decisions(&a), user.lock().unwrap().len()), (true, 1, 0), "{words}");
+        }
+    }
+
     /// A question at the end of a turn that waited on the brain when the
     /// tower stopped is the user's once its wait is over after the start.
     #[test]
@@ -4813,7 +5852,7 @@ mod tests {
             for (addr, created) in [("t39", 1), ("t40", 1)] {
                 a.inner.lock().unwrap().replies.insert(
                     addr.into(),
-                    Reply { set: format!("q-{addr}"), text: "yes".into(), at_ms: now, turn: Some(3), last: SessionStatus::Working, created_ms: Some(created), name: format!("{addr} name") },
+                    Reply { set: format!("q-{addr}"), text: "yes".into(), at_ms: now, turn: Some(3), last: SessionStatus::Working, created_ms: Some(created), name: format!("{addr} name"), asked: String::new(), own: false, card: None, request: None },
                 );
             }
             // t41: open when the tower stopped, idle by its start (answered in the terminal meanwhile).
@@ -5124,32 +6163,682 @@ mod tests {
 
     #[test]
     fn waiting_replies_expire() {
-        let r = Reply { set: "q1".into(), text: "yes".into(), at_ms: 1_000, turn: Some(4), last: SessionStatus::Working, created_ms: None, name: String::new() };
-        assert_eq!(r.stale(2_000, Some(4), &SessionStatus::parse("working")), None, "still on the turn it waits for");
-        assert_eq!(r.stale(2_000, Some(5), &SessionStatus::parse("idle")), None, "that turn ended: it goes in");
-        assert!(r.stale(2_000, Some(5), &SessionStatus::parse("working")).is_some(), "stopped and started again on its own");
-        assert!(r.stale(2_000, Some(6), &SessionStatus::parse("idle")).is_some(), "a turn of its own since");
-        assert!(r.stale(1_000 + REPLY_TTL_MS + 1, Some(4), &SessionStatus::Idle).is_some(), "too old");
-        assert_eq!(Reply { turn: None, ..r.clone() }.stale(2_000, None, &SessionStatus::Idle), None);
+        let r = Reply { set: "q1".into(), text: "yes".into(), at_ms: 1_000, turn: Some(4), last: SessionStatus::Working, created_ms: None, name: String::new(), asked: String::new(), own: false, card: None, request: None };
+        assert_eq!(r.stale(2_000, Some(4), &SessionStatus::parse("working"), None), None, "still on the turn it waits for");
+        assert_eq!(r.stale(2_000, Some(5), &SessionStatus::parse("idle"), None), None, "that turn ended: it goes in");
+        assert!(r.stale(2_000, Some(5), &SessionStatus::parse("working"), None).is_some(), "stopped and started again on its own");
+        assert!(r.stale(2_000, Some(6), &SessionStatus::parse("idle"), None).is_some(), "a turn of its own since");
+        assert!(r.stale(1_000 + REPLY_TTL_MS + 1, Some(4), &SessionStatus::Idle, Some(1_000)).is_some(), "too old");
+        assert_eq!(r.stale(1_000 + REPLY_TTL_MS + 1, Some(5), &SessionStatus::Idle, None), None, "idle since when? the next look says");
+        assert_eq!(Reply { turn: None, ..r.clone() }.stale(2_000, None, &SessionStatus::Idle, None), None);
 
         let (a, _) = asks();
         a.inner.lock().unwrap_or_else(|e| e.into_inner()).replies.insert("t5".into(), r.clone());
-        assert_eq!(a.due_reply("t5", &SessionStatus::parse("working"), Some(4), None, 2_000), None);
-        assert_eq!(a.due_reply("t5", &SessionStatus::parse("idle"), Some(5), None, 2_000), Some(r.clone()));
-        assert_eq!(a.due_reply("t5", &SessionStatus::parse("idle"), Some(5), None, 2_000), None, "taken once");
+        assert_eq!(a.due_reply("t5", &SessionStatus::parse("working"), Some(4), None, None, 2_000), None);
+        assert_eq!(a.due_reply("t5", &SessionStatus::parse("idle"), Some(5), None, None, 2_000), Some(r.clone()));
+        assert_eq!(a.due_reply("t5", &SessionStatus::parse("idle"), Some(5), None, None, 2_000), None, "taken once");
         // A dialog on the way (the count goes up for it): still the turn it waits for.
         a.inner.lock().unwrap_or_else(|e| e.into_inner()).replies.insert("t5".into(), r.clone());
         for st in ["blocked", "blocked", "working"] {
             a.reply_sees("t5", &SessionStatus::parse(st));
         }
-        assert_eq!(a.due_reply("t5", &SessionStatus::parse("working"), Some(5), None, 2_000), None);
-        assert_eq!(a.due_reply("t5", &SessionStatus::parse("idle"), Some(6), None, 2_000).map(|r| r.set), Some("q1".into()), "it goes in after the dialog");
+        assert_eq!(a.due_reply("t5", &SessionStatus::parse("working"), Some(5), None, None, 2_000), None);
+        assert_eq!(a.due_reply("t5", &SessionStatus::parse("idle"), Some(6), None, None, 2_000).map(|r| r.set), Some("q1".into()), "it goes in after the dialog");
         a.inner.lock().unwrap_or_else(|e| e.into_inner()).replies.insert("t5".into(), r.clone());
         a.seen("t5", &Value::Null, &SessionStatus::Gone);
         assert!(a.inner.lock().unwrap_or_else(|e| e.into_inner()).replies.is_empty(), "the session is gone: dropped");
         a.inner.lock().unwrap_or_else(|e| e.into_inner()).replies.insert("t5".into(), r);
-        assert_eq!(a.due_reply("t5", &SessionStatus::parse("done"), Some(5), None, 1_000 + REPLY_TTL_MS + 1), None);
+        assert_eq!(a.due_reply("t5", &SessionStatus::parse("done"), Some(5), None, Some(1_000), 1_000 + REPLY_TTL_MS + 1), None);
         assert!(a.inner.lock().unwrap_or_else(|e| e.into_inner()).replies.is_empty(), "too old: dropped");
+    }
+
+    /// A reply that waits at `at`, for turn 4 of the terminal made at 1.
+    fn waits(at_ms: u64, own: bool) -> Reply {
+        serde_json::from_value(json!({
+            "set": "q1", "text": "Yes, both.", "at_ms": at_ms, "turn": 4, "last": "working", "created_ms": 1,
+            "name": "shop", "asked": "Shall I check the other page too?", "own": own,
+        }))
+        .unwrap()
+    }
+
+    /// Someone who hears what the user is told, and what the brain is.
+    fn listening() -> (Asks, Arc<Mutex<Vec<String>>>, Arc<Mutex<Vec<String>>>) {
+        let (a, brain) = asks();
+        let heard = Arc::new(Mutex::new(Vec::<String>::new()));
+        let h = heard.clone();
+        a.set_notify(move |_, text| h.lock().unwrap().push(text.to_string()));
+        (a, heard, brain)
+    }
+
+    /// 22 Dec: a turn of over half an hour, and the tower restarted in it.
+    /// Its own answer, waiting for that turn to end, was too old by then, and
+    /// the user read in red that their reply didn't go in, as the session
+    /// wasn't there any more. It was, in the same turn.
+    #[test]
+    fn a_reply_waits_as_long_as_the_turn_it_waits_for() {
+        let now = crate::history::now_ms();
+        let working = SessionStatus::parse("working");
+        for (restarted, own) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (a, heard, brain) = listening();
+            let r = waits(now - 3 * 3_600_000, own);
+            if restarted {
+                let saved = Saved { replies: HashMap::from([("t5".to_string(), r)]), ..Default::default() };
+                a.restore_from(saved, &mut |_: &str| Terminal::Live { created_ms: Some(1), status: SessionStatus::parse("working") }, &|_| false, now);
+            } else {
+                a.inner.lock().unwrap().replies.insert("t5".into(), r);
+            }
+            a.seen("t5", &json!({ "turn": 4, "created_ms": 1, "status_ms": now - 3 * 3_600_000 }), &working);
+            assert!(a.inner.lock().unwrap().replies.contains_key("t5"), "restarted {restarted}, own {own}: it still waits");
+            assert!(heard.lock().unwrap().is_empty() && brain.lock().unwrap().is_empty(), "{heard:?} {brain:?}");
+            // That turn ends: it goes in, once.
+            let done = SessionStatus::parse("done");
+            assert_eq!(a.due_reply("t5", &done, Some(5), Some(1), Some(now), now).map(|r| r.text), Some("Yes, both.".into()));
+            assert_eq!(a.due_reply("t5", &done, Some(5), Some(1), Some(now), now), None);
+            assert!(heard.lock().unwrap().is_empty() && brain.lock().unwrap().is_empty());
+        }
+    }
+
+    /// One that can't go in any more says what is true of its session, after
+    /// a restart or not: the user's to them, with their words; the tower's own to the tower.
+    #[test]
+    fn a_reply_that_cant_go_in_comes_back_to_whose_it_was() {
+        let now = crate::history::now_ms();
+        let live = |created: u64, s: &str| Terminal::Live { created_ms: Some(created), status: SessionStatus::parse(s) };
+        let t = |created: u64, turn: u64, since: u64| json!({ "turn": turn, "created_ms": created, "status_ms": since });
+        let long = now - 31 * 60_000;
+        // How it is found at the start (none: no restart), the first look at it, and what is said.
+        let cases = [
+            (Some(Terminal::Gone), None, "it has ended"),
+            (Some(Terminal::Ended), None, "it has ended"),
+            (Some(live(2, "working")), None, "it has ended, and another session is in its place"),
+            (Some(live(1, "working")), Some((t(1, 5, now), "working")), "it stopped and went on without your answer in the meantime"),
+            (Some(live(1, "done")), Some((t(1, 5, long), "done")), "the tower could only have typed it more than half an hour late"),
+            (None, Some((t(1, 4, now), "gone")), "it has ended"),
+            (None, Some((t(2, 4, now), "working")), "it has ended, and another session is in its place"),
+            (None, Some((t(1, 6, now), "idle")), "it stopped and went on without your answer in the meantime"),
+        ];
+        for (start, first, why) in cases {
+            for own in [false, true] {
+                let (a, heard, brain) = listening();
+                match &start {
+                    Some(there) => {
+                        let saved = Saved { replies: HashMap::from([("t5".to_string(), waits(now - 3_600_000, own))]), ..Default::default() };
+                        a.restore_from(saved, &mut |_: &str| there.clone(), &|_| false, now);
+                    }
+                    None => drop(a.inner.lock().unwrap().replies.insert("t5".into(), waits(now - 3_600_000, own))),
+                }
+                if let Some((t, status)) = &first {
+                    a.seen("t5", t, &SessionStatus::parse(status));
+                }
+                assert!(a.inner.lock().unwrap().replies.is_empty(), "{why}, own {own}");
+                let (heard, brain) = (heard.lock().unwrap().clone(), brain.lock().unwrap().clone());
+                if own {
+                    assert_eq!(heard, Vec::<String>::new(), "{why}: nothing for the user to do");
+                    assert_eq!(brain.len(), 1, "{brain:?}");
+                    let why = why.replace("your answer", "it");
+                    assert!(brain[0].starts_with(&format!("[queue] t5 (shop) didn't get your own answer to \"Shall I check the other page too?\": {why}.")), "{}", brain[0]);
+                    assert!(brain[0].contains("\"Yes, both.\"") && crate::brain::session_in(&brain[0]).as_deref() == Some("t5"), "{}", brain[0]);
+                } else {
+                    assert_eq!(heard, [format!("Your reply to shop didn't go in: {why}.\n\nYou wrote: \"Yes, both.\"")]);
+                    assert!(brain.is_empty(), "{brain:?}");
+                }
+            }
+        }
+        // Herdr can't say at the start: it waits for the first look that knows.
+        let (a, heard, _) = listening();
+        let saved = Saved { replies: HashMap::from([("t5".to_string(), waits(now - 3_600_000, false))]), ..Default::default() };
+        a.restore_from(saved, &mut |_: &str| Terminal::Unknown, &|_| false, now);
+        assert!(a.inner.lock().unwrap().replies.contains_key("t5") && heard.lock().unwrap().is_empty());
+    }
+
+    /// A question `session` ends its turn on, the user's to answer: its id and its decision's.
+    pub fn open_question(a: &Asks, d: &super::super::decisions::Decisions, session: &str) -> (String, String) {
+        let q = a.asked_after(text_q(session, "shop"), true);
+        (q.id.clone(), d.for_question(&q.id)[0].clone())
+    }
+
+    /// An answer of the user's that waits in `session`: its question's id and its decision's (the phone's tests).
+    pub fn waits_at_work(a: &Asks, d: &super::super::decisions::Decisions, session: &str) -> (String, String) {
+        let q = answered_at_work(a, session, "Open it.", true);
+        let id = d.for_question(&q.id)[0].clone();
+        d.change(|b, _| b.note_via(&id, vec![crate::decisions::Via { session: session.into(), name: "shop".into(), question: Some(q.id.clone()), queue: None }]));
+        a.refresh_waiting();
+        (q.id, id)
+    }
+
+    fn at_work(turn: u64) -> Value {
+        json!({ "terminal_id": "x", "state": "live", "status": { "state": "working" }, "turn": turn, "created_ms": 1 })
+    }
+
+    /// `text_q`, the user's or the tower's to decide, answered with `words` while its session works.
+    fn answered_at_work(a: &Asks, session: &str, words: &str, by_user: bool) -> QuestionSet {
+        let q = a.asked_after(text_q(session, "shop"), by_user);
+        let answer = [Answer { tab: 0, choice: json!({ "options": [], "other": words }), attachments: vec![] }];
+        let done = a.reply_to(&a.get(&q.id).unwrap(), &answer, by_user, Some(at_work(4))).unwrap();
+        assert_eq!(done.state.phase, Phase::Queued);
+        done
+    }
+
+    /// 22 Dec: a tap that may have been a slip waited half an hour for a
+    /// turn to end, and nothing could stop it: dismissing refuses a card
+    /// that is answered. Taken back, it never goes in, and the card is open
+    /// again: before its session is seen at work, after that (its card is
+    /// over by then), and after a restart of the tower.
+    #[test]
+    fn an_answer_that_waits_is_taken_back_and_its_card_is_open_again() {
+        let working = SessionStatus::parse("working");
+        for seen in [false, true] {
+            for restarted in [false, true] {
+                let at = format!("seen at work {seen}, restarted {restarted}");
+                let (mut a, d, user) = deciding(|| crate::tell::Level::Decisions);
+                (a.waits.card_ms, a.waits.words_ms) = (60, 60);
+                let q = answered_at_work(&a, "tw-tb1", "Open it.", true);
+                let id = d.for_question(&q.id)[0].clone();
+                let before = d.get(&id).unwrap();
+                d.change(|b, _| b.note_via(&id, vec![crate::decisions::Via { session: "tw-tb1".into(), name: "shop".into(), question: Some(q.id.clone()), queue: None }]));
+                if seen {
+                    a.seen("tw-tb1", &at_work(4), &working);
+                    assert!(a.get(&q.id).is_none() && d.get(&id).unwrap().closed_ms.is_some(), "{at}: its card is over");
+                }
+                if restarted {
+                    let mut i = a.inner.lock().unwrap();
+                    let r = serde_json::to_string(&i.replies).unwrap();
+                    (i.replies, i.past) = (serde_json::from_str(&r).unwrap(), vec![]);
+                    if seen {
+                        i.sets.clear();
+                    }
+                }
+                let line = &a.waiting_answers()[0];
+                assert_eq!(
+                    (line["question"].as_str(), line["decision"].as_str(), line["answer"].as_str(), line["own"].as_bool()),
+                    (Some(q.id.as_str()), Some(id.as_str()), Some("Open it."), Some(false)),
+                    "{at}: {line}"
+                );
+                let told = user.lock().unwrap().len();
+                let p = a.take_back(&q.id, &Word::Tap).unwrap();
+                assert_eq!((p.session.as_str(), p.text.as_str(), p.own), ("tw-tb1", "Open it.", false), "{at}");
+                // Its own timer, and the next looks at a session that works on (nobody typed there): nothing closes it again.
+                a.seen("tw-tb1", &at_work(4), &working);
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                a.seen("tw-tb1", &at_work(4), &working);
+                let (set, card) = (a.get(&q.id).expect(&at), d.get(&id).unwrap());
+                assert_eq!((set.state.phase.clone(), set.state.decision, set.tabs.clone(), set.answered_with.as_str()), (Phase::Open, Decision::Escalated, q.tabs.clone(), ""), "{at}");
+                assert_eq!((card.state, card.closed_ms, card.answer.as_str(), card.count, card.title.as_str()), (crate::decisions::State::Open, None, "", before.count, before.title.as_str()), "{at}");
+                assert_eq!(card.options.len(), before.options.len(), "{at}: with its choices");
+                assert_eq!(card.again.as_ref().unwrap().why, "Your answer was taken back before it went in: \"Open it.\"", "{at}");
+                assert!(card.back.is_none(), "{at}: it wasn't on hold");
+                assert_eq!((open_decisions(&a), a.waiting_answers().len(), user.lock().unwrap().len()), (1, 0, told), "{at}: one card, and nothing said: they did it");
+                // The turn ends: nothing goes in.
+                let done = SessionStatus::parse("done");
+                assert_eq!(a.due_reply("tw-tb1", &done, Some(5), Some(1), Some(1), 2), None, "{at}");
+                assert!(matches!(a.take_back(&q.id, &Word::Tap), Err(NotBack::WentIn(None))), "{at}: once");
+            }
+        }
+    }
+
+    /// The user's words in an answer are a request in that session once they
+    /// are in: while they wait for a turn to end, that turn is about
+    /// something else, and its end would tick them off. Never there when the
+    /// answer never goes in, nor for the tower's own.
+    #[test]
+    fn an_answer_that_waits_is_no_request_before_it_goes_in() {
+        let (working, idle) = (SessionStatus::parse("working"), SessionStatus::parse("idle"));
+        let free = |turn: u64| json!({ "terminal_id": "x", "state": "live", "status": { "state": "idle" }, "turn": turn, "created_ms": 1 });
+        // (Typed in, the requests), in the order they came.
+        let watched = |fails: bool| {
+            let (mut a, _) = asks();
+            let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+            let (t, r) = (seen.clone(), seen.clone());
+            // (Typing takes a while, and the session begins on it before that is over.)
+            let begun = Arc::new(AtomicU64::new(0));
+            let b = begun.clone();
+            a.types = Arc::new(move |to: &str, text: &str| {
+                if fails {
+                    bail!("the terminal is closed");
+                }
+                b.store(crate::history::now_ms(), Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                t.lock().unwrap().push(format!("{to} got: {text}"));
+                Ok(())
+            });
+            a.requested = Arc::new(move |to: &str, words: &str, at_ms: u64| {
+                let late = at_ms.saturating_sub(begun.load(Ordering::SeqCst));
+                r.lock().unwrap().push(if late > 0 { format!("{late} ms after its turn began") } else { format!("{to} works on: {words}") });
+            });
+            (a, seen)
+        };
+        let words = "Paint the boat shed green.";
+        // It waits: nothing yet, however often the session is looked at; then it goes in, and is a request from then on.
+        for restarted in [false, true] {
+            let (a, seen) = watched(false);
+            answered_at_work(&a, "t5", words, true);
+            a.seen("t5", &at_work(4), &working);
+            assert!(seen.lock().unwrap().is_empty(), "still at work on something else: {:?}", seen.lock().unwrap());
+            if restarted {
+                let mut i = a.inner.lock().unwrap();
+                let kept = serde_json::to_string(&i.replies).unwrap();
+                i.replies = serde_json::from_str(&kept).unwrap();
+            }
+            a.seen("t5", &free(5), &idle);
+            let got = seen.lock().unwrap().clone();
+            assert_eq!(got.len(), 2, "restarted {restarted}: {got:?}");
+            assert!(got[0].starts_with("t5 got: ") && got[0].contains(words), "{got:?}");
+            assert_eq!(got[1], format!("t5 works on: {words}"));
+            a.seen("t5", &free(5), &idle);
+            assert_eq!(seen.lock().unwrap().len(), 2, "once");
+        }
+        // Taken back, or not to be typed in: nobody works on it.
+        let (a, seen) = watched(false);
+        let q = answered_at_work(&a, "t5", words, true);
+        a.take_back(&q.id, &Word::Tap).unwrap();
+        a.seen("t5", &free(5), &idle);
+        assert!(seen.lock().unwrap().is_empty(), "{:?}", seen.lock().unwrap());
+        let (a, seen) = watched(true);
+        answered_at_work(&a, "t5", words, true);
+        a.seen("t5", &free(5), &idle);
+        assert!(seen.lock().unwrap().is_empty(), "{:?}", seen.lock().unwrap());
+        // The tower's own answer is nobody's request.
+        let (a, seen) = watched(false);
+        answered_at_work(&a, "t5", words, false);
+        a.seen("t5", &free(5), &idle);
+        let got = seen.lock().unwrap().clone();
+        assert_eq!(got.len(), 1, "typed in, no request: {got:?}");
+        // A free session has it at once.
+        let (a, seen) = watched(false);
+        let q = a.asked_after(text_q("t5", "shop"), true);
+        let answer = [Answer { tab: 0, choice: json!({ "options": [], "other": words }), attachments: vec![] }];
+        a.reply_to(&a.get(&q.id).unwrap(), &answer, true, Some(free(4))).unwrap();
+        assert_eq!(seen.lock().unwrap()[1..], [format!("t5 works on: {words}")]);
+    }
+
+    /// The turn ends in the moment the answer is taken back: it goes in, or
+    /// it is taken back. Never both, never neither.
+    #[test]
+    fn an_answer_goes_in_or_is_taken_back() {
+        let (mut went, mut back) = (0, 0);
+        for n in 0..300 {
+            let (a, _) = asks();
+            let now = crate::history::now_ms();
+            a.inner.lock().unwrap().replies.insert("t5".into(), waits(now, false));
+            let (one, two) = (a.clone(), a.clone());
+            let gate = Arc::new(std::sync::Barrier::new(2));
+            let g = gate.clone();
+            let goes = std::thread::spawn(move || {
+                g.wait();
+                if n % 2 == 0 {
+                    std::thread::yield_now();
+                }
+                one.due_reply("t5", &SessionStatus::parse("done"), Some(5), Some(1), Some(now), now).is_some()
+            });
+            gate.wait();
+            let taken = two.take_back("q1", &Word::Tap).is_ok();
+            let goes = goes.join().unwrap();
+            assert!(goes != taken, "round {n}: went in {goes}, taken back {taken}");
+            if goes { went += 1 } else { back += 1 }
+        }
+        assert_eq!(went + back, 300);
+    }
+
+    /// One that went in says so, and when; the user's own isn't taken back
+    /// by a session without their word, and waits on.
+    #[test]
+    fn an_answer_that_went_in_and_one_that_is_the_users_stay() {
+        let (a, d, _) = deciding(|| crate::tell::Level::Decisions);
+        let q = answered_at_work(&a, "tw-tb2", "Open it.", true);
+        assert_eq!(a.take_back(&q.id, &Word::Tower), Err(NotBack::TheUsers));
+        assert_eq!(a.waiting_answers().len(), 1, "it waits on");
+        assert!(NotBack::TheUsers.say(&q.id).contains("--user-said"));
+        assert!(a.due_reply("tw-tb2", &SessionStatus::parse("done"), Some(5), Some(1), Some(1), 2).is_some());
+        a.inner.lock().unwrap().replied(&q.id);
+        let Err(NotBack::WentIn(Some(at))) = a.take_back(&q.id, &Word::Tap) else { panic!("it went in") };
+        let said = NotBack::WentIn(Some(at)).say(&q.id);
+        assert_eq!(said, format!("Not taken back: the answer to {} went in already, at {}", q.id, crate::spaces::chrono_hm(at)));
+        assert!(d.get(&d.answered_by(&q.id).unwrap()).unwrap().again.is_none());
+    }
+
+    /// An answer given in an hour's turn, and that turn ends with another
+    /// question: what goes in says what it answers. (A bare "Yes, go ahead"
+    /// is read as the answer to what was asked last.)
+    #[test]
+    fn a_reply_that_waited_says_what_it_answers() {
+        let hour = 3_600_000;
+        for (restarted, heard_first) in [(false, false), (false, true), (true, true)] {
+            let (a, _, _) = deciding(|| crate::tell::Level::Decisions);
+            let q = answered_at_work(&a, "tw-r86a", "Yes, go ahead.", true);
+            let now = crate::history::now_ms();
+            a.inner.lock().unwrap().replies.get_mut("tw-r86a").unwrap().at_ms = now - hour;
+            a.seen("tw-r86a", &at_work(4), &SessionStatus::parse("working"));
+            if restarted {
+                let mut i = a.inner.lock().unwrap();
+                let r = serde_json::to_string(&i.replies).unwrap();
+                i.replies = serde_json::from_str(&r).unwrap();
+            }
+            // Its turn ends, with a question of its own.
+            let mut other = questions::text_set("tw-r86a", "shop", "The backup is made. Shall I drop the old orders table now?", "");
+            other.at_ms = now;
+            if heard_first {
+                a.asked_after(other.clone(), false);
+                assert!(a.get(&other.id).is_some_and(|s| s.state.phase == Phase::Open), "its new question is open");
+            }
+            let r = a.due_reply("tw-r86a", &SessionStatus::parse("done"), Some(5), Some(1), Some(now), now).unwrap();
+            assert_eq!(r.words(), format!("About \"{}\": Yes, go ahead.", q.title), "restarted {restarted}, its question heard first {heard_first}");
+        }
+        let r = |asked: &str, text: &str| Reply { asked: asked.into(), text: text.into(), ..waits(1, false) }.words();
+        assert_eq!(r("Shall I\n compact  first?", "yes"), "About \"Shall I compact first?\": yes");
+        assert_eq!(r("Shall I compact first?", "/compact"), "/compact", "a command stays one");
+        assert_eq!(r("", "yes"), "yes", "one an older tower kept doesn't say");
+    }
+
+    /// A look that doesn't say since when the session is idle can't say that
+    /// an old answer is too old: it waits for the next one, and goes in or not by that.
+    #[test]
+    fn a_look_that_says_less_throws_no_answer_away() {
+        let (now, done, long) = (crate::history::now_ms(), SessionStatus::parse("done"), 3 * 3_600_000);
+        for turn in [None, Some(5)] {
+            let (a, heard, _) = listening();
+            a.inner.lock().unwrap().replies.insert("t5".into(), waits(now - long, false));
+            assert_eq!(a.due_reply("t5", &done, turn, None, None, now), None);
+            assert!(a.inner.lock().unwrap().replies.contains_key("t5") && heard.lock().unwrap().is_empty(), "{turn:?}: it waits");
+            assert!(a.due_reply("t5", &done, Some(5), Some(1), Some(now - 60_000), now).is_some(), "{turn:?}: idle for a minute");
+            a.inner.lock().unwrap().replies.insert("t5".into(), waits(now - long, false));
+            assert_eq!(a.due_reply("t5", &done, Some(5), Some(1), Some(now - 31 * 60_000), now), None);
+            assert!(heard.lock().unwrap()[0].contains("more than half an hour late"), "{turn:?}: idle too long");
+        }
+    }
+
+    /// A session takes back the user's answer only with words they said to
+    /// it since they gave it; the card says who did it, and with which words.
+    #[test]
+    fn the_users_answer_is_taken_back_only_on_words_of_theirs() {
+        let (a, d, user) = deciding(|| crate::tell::Level::Decisions);
+        let q = answered_at_work(&a, "tw-r86b", "Yes, go ahead.", true);
+        let id = d.for_question(&q.id)[0].clone();
+        d.change(|b, _| b.note_via(&id, vec![via(&q)]));
+        let at = a.inner.lock().unwrap().replies["tw-r86b"].at_ms;
+        let said = |words: &str, heard: &[(u64, &str)]| Word::Said { who: "the tower".into(), words: words.into(), heard: heard.iter().map(|(t, w)| (*t, w.to_string())).collect() };
+        let theirs = "hm wait, take that answer back please. I want to look at it first";
+        for (words, heard) in [
+            ("x", &[(at + 5, theirs)][..]),
+            ("take that answer back", &[]),
+            ("take that answer back", &[(at - 1, theirs)]),
+            ("the user wants it back", &[(at + 5, theirs)]),
+            ("wait", &[(at + 5, theirs)]),
+            ("take that answer back", &[(at + 5, theirs)]),
+            ("take that answer back please. I want", &[(at + 5, theirs)]),
+            ("  ", &[(at + 5, theirs)]),
+        ] {
+            assert_eq!(a.take_back(&q.id, &said(words, heard)).map(|_| ()), Err(NotBack::NotTheirWords), "\"{words}\" of {heard:?}");
+            let e = d.take_back_with(&id, &said(words, heard), &a, &|_| panic!("nothing in the queue")).unwrap_err();
+            assert!(matches!(e, super::super::decisions::Refused::NotBack { why: NotBack::NotTheirWords, .. }), "\"{words}\" of {heard:?}: {e}");
+        }
+        assert_eq!(a.waiting_answers().len(), 1, "it waits on");
+        let told = user.lock().unwrap().len();
+        // A piece is enough to find the sentence it stands in; that one counts, and is shown.
+        let read = |_: &str, _: &str| -> Result<bool> { panic!("nothing to doubt") };
+        let word = a.meant(&q.id, said("Take that answer back", &[(at - 9, "yes"), (at + 5, theirs), (at + 9, "and the footer?")]), &read).unwrap();
+        a.take_back(&q.id, &word).unwrap();
+        assert_eq!(d.get(&id).unwrap().again.unwrap().why, "Your answer was taken back before it went in: \"Yes, go ahead.\". By the tower, as you told it: \"hm wait, take that answer back please.\"");
+        assert_eq!(
+            user.lock().unwrap()[told..],
+            ["tw-r86b: Your answer to shop was taken back by the tower before it went in, as you told it: \"hm wait, take that answer back please.\". Its card is open again.\n\nYou wrote: \"Yes, go ahead.\""]
+        );
+        // A word is enough when it is all they said.
+        assert!(said("Stop!", &[(at, "stop")]).allows(false, at).is_ok());
+    }
+
+    /// The answer they took back was on their earlier words: those answer the
+    /// open card no more (`word`). What they said as they took it back does:
+    /// "no, take that back, the second one".
+    #[test]
+    fn once_taken_back_only_words_from_then_on_answer_it() {
+        for (n, in_queue, tap) in [(1, false, true), (2, false, false), (3, true, true), (4, true, false)] {
+            let at = format!("in the queue {in_queue}, their tap {tap}");
+            let (a, d, _) = deciding(|| crate::tell::Level::Decisions);
+            let (id, question) = if in_queue {
+                let options = ["Tabs", "A sidebar"].map(|l| crate::decisions::Opt { label: l.into(), ..Default::default() }).to_vec();
+                let who = Some(crate::decisions::Who::new("tw-an3", "shop"));
+                let id = d.raise(crate::decisions::Raise { space: Some("Shop".into()), who, why: "design".into(), text: format!("Tabs or a sidebar, {n}?"), options, ..Default::default() }).0.id;
+                let send = |to: &str, _: &str| Ok(json!({ "session": to, "name": "shop", "queue_id": 31, "sent": false }));
+                super::super::decisions::tests::answered_with(&d, &a, &id, &json!({ "choice": 1 }), &send);
+                (id, None)
+            } else {
+                let q = answered_at_work(&a, &format!("tw-an{n}"), "Yes, go ahead.", true);
+                let id = d.for_question(&q.id)[0].clone();
+                d.change(|b, _| b.note_via(&id, vec![via(&q)]));
+                (id, Some(q.id))
+            };
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            let (earlier, theirs) = (crate::history::now_ms(), crate::history::now_ms() + 40);
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            let heard = vec![(earlier, "Yes, go ahead.".to_string()), (theirs, "Take that answer back. The second one.".to_string())];
+            let word = if tap { Word::Tap } else { Word::Said { who: "the tower".into(), words: "Take that answer back.".into(), heard } };
+            d.take_back_with(&id, &word, &a, &|_| Ok(())).unwrap();
+            let since = d.asked_since(&id).unwrap().0;
+            assert!(since > earlier, "{at}: their earlier words are used up");
+            assert_eq!(since < theirs, !tap, "{at}: what they said as they took it back counts, their tap says nothing more");
+            if let Some(q) = question {
+                assert_eq!(a.asked_since(&q).unwrap().1, since, "{at}: by the question's own id too");
+            }
+        }
+    }
+
+    /// Words cut out of a sentence that says the opposite, or said about
+    /// something else: a model reads the whole of it, and one that says no,
+    /// or can't be asked, leaves the answer to go in.
+    #[test]
+    fn a_no_in_the_users_words_takes_nothing_back() {
+        for (theirs, quote, back) in [
+            ("Please don't take that answer back, it was right.", "take that answer back", false),
+            ("never take that answer back without asking me", "take that answer back", false),
+            ("Nimm die Antwort nicht zurück!", "Nimm die Antwort", false),
+            ("yes", "yes", false),
+            ("What does the shop session do right now?", "right now", false),
+            ("No, that was wrong. Don't send it", "Don't send it", true),
+            ("yes, undo it. No wait. Yes, undo it", "yes, undo it", true),
+            ("Stop the timer in the kitchen app", "stop the timer", false),
+            ("Go back to the old layout", "go back", false),
+            ("Take it back?", "take it back", false),
+            ("Oh sorry, take my answer back!", "take my answer back", true),
+        ] {
+            for read in [Some(back), None] {
+                let (a, d, user) = deciding(|| crate::tell::Level::Decisions);
+                let q = answered_at_work(&a, "tw-r86g", "Yes, go ahead.", true);
+                let id = d.for_question(&q.id)[0].clone();
+                let (at, told) = (a.inner.lock().unwrap().replies["tw-r86g"].at_ms, user.lock().unwrap().len());
+                let asked = std::cell::RefCell::new(vec![]);
+                let model = |answer: &str, said: &str| -> Result<bool> {
+                    asked.borrow_mut().push((answer.to_string(), said.to_string()));
+                    read.ok_or_else(|| anyhow::anyhow!("out of usage"))
+                };
+                let word = Word::Said { who: "the tower".into(), words: quote.into(), heard: vec![(at + 5, theirs.into())] };
+                // By the question's id and by its card's: the same.
+                let word = [&q.id, &id].map(|i| a.meant(i, word.clone(), &model)).into_iter().reduce(|x, y| if x == y { x } else { panic!("{x:?} {y:?}") }).unwrap();
+                let sure = theirs.starts_with("Oh sorry");
+                assert_eq!(asked.borrow().len(), if sure { 0 } else { 2 }, "{theirs}");
+                assert!(asked.borrow().iter().all(|(a, s)| a == "Yes, go ahead." && s == theirs), "it reads all they said: {asked:?}");
+                if sure || read == Some(true) {
+                    a.take_back(&q.id, &word.unwrap()).unwrap();
+                    let full = in_full(theirs, quote).unwrap();
+                    let (card, line) = (d.get(&id).unwrap().again.unwrap().why, user.lock().unwrap()[told..].join("|"));
+                    assert!(card.contains(&full) && line.contains(&full), "the whole sentence is shown: {card} {line}");
+                } else {
+                    assert!(matches!(word, Err(NotBack::NotMeant(_))), "{theirs}: {word:?}");
+                    assert!(a.answer_waits("tw-r86g") && user.lock().unwrap().len() == told, "{theirs}: it waits on");
+                }
+            }
+        }
+        // The tower's own needs nobody's word, so nothing is read.
+        let (a, _, _) = deciding(|| crate::tell::Level::Decisions);
+        let q = answered_at_work(&a, "tw-r86h", "Yes.", false);
+        let word = Word::Said { who: "the tower".into(), words: "yes".into(), heard: vec![(u64::MAX, "yes".into())] };
+        assert!(a.meant(&q.id, word, &|_, _| panic!("not read")).is_ok());
+    }
+
+    #[test]
+    fn a_quote_is_as_long_as_its_sentences() {
+        let said = "No, v1.2 is fine. Take it back; I was wrong!\nThanks";
+        for (words, full) in [
+            ("take it", Some("Take it back;")),
+            ("V1.2 is", Some("No, v1.2 is fine.")),
+            ("is fine, take it", Some("No, v1.2 is fine. Take it back;")),
+            ("thanks", Some("Thanks")),
+            ("fine", None),
+            ("take back", None),
+            ("", None),
+        ] {
+            assert_eq!(in_full(said, words).as_deref(), full, "{words}");
+        }
+        assert!(whole(said, "I was wrong. Thanks") && !whole(said, "was wrong. Thanks"));
+    }
+
+    /// An answer that begins with a path is no command.
+    #[test]
+    fn an_answer_that_is_a_path_says_what_it_answers() {
+        let r = |text: &str| Reply { asked: "Which folder is it?".into(), text: text.into(), ..waits(1, false) }.words();
+        for c in ["/compact", "/model opus", "!git status", "/plugin:do-it now"] {
+            assert_eq!(r(c), c);
+        }
+        for c in ["/srv/shop, not the other one", "/var/data", "/tmp/a.md", "/", "/etc."] {
+            assert!(r(c).starts_with("About \"Which folder is it?\": /"), "{c}: goes in bare");
+        }
+    }
+
+    /// One card, two sessions: the user is told once. Their own tap says nothing, and nobody else's word counts.
+    #[test]
+    fn a_card_taken_back_by_a_session_is_told_once() {
+        for tap in [false, true] {
+            let (a, d, user) = deciding(|| crate::tell::Level::Decisions);
+            let (one, two) = (answered_at_work(&a, "tw-r86d", "Yes, go ahead.", true), answered_at_work(&a, "tw-r86e", "Yes, go ahead.", true));
+            let id = d.for_question(&one.id)[0].clone();
+            d.change(|b, _| b.note_via(&id, vec![via(&one), via(&two)]));
+            let told = user.lock().unwrap().len();
+            let none = |_: u64| -> Result<(), NotBack> { panic!("nothing in the queue") };
+            assert!(d.take_back_with(&id, &Word::Tower, &a, &none).is_err());
+            let word = if tap { Word::Tap } else { Word::Said { who: "the tower".into(), words: "please stop that one".into(), heard: vec![(u64::MAX, "please stop that one".into())] } };
+            d.take_back_with(&id, &word, &a, &none).unwrap();
+            let heard = user.lock().unwrap()[told..].to_vec();
+            assert_eq!(heard.len(), usize::from(!tap), "{heard:?}");
+            assert!(tap || heard[0].contains("Your answer to shop and shop was taken back by the tower"), "{heard:?}");
+        }
+    }
+
+    /// Where a card's answer went: as the reply to `q`.
+    fn via(q: &QuestionSet) -> crate::decisions::Via {
+        crate::decisions::Via { session: q.session.clone(), name: q.name.clone(), question: Some(q.id.clone()), queue: None }
+    }
+
+    /// What is typed fails after it was taken out: it can't be taken back as well, and the card stays answered.
+    #[test]
+    fn a_reply_on_its_way_in_is_no_longer_there_to_take_back() {
+        let (a, d, _) = deciding(|| crate::tell::Level::Decisions);
+        let q = answered_at_work(&a, "tw-r86c", "Yes, go ahead.", true);
+        let r = a.due_reply("tw-r86c", &SessionStatus::parse("done"), Some(5), Some(1), Some(1), 2).unwrap();
+        assert_eq!(a.take_back(&q.id, &Word::Tap).unwrap_err(), NotBack::WentIn(None));
+        a.not_in("tw-r86c", &r, "it could not be typed into its terminal");
+        assert!(d.get(&d.answered_by(&q.id).unwrap()).unwrap().again.is_none());
+        assert!(a.waiting_answers().is_empty());
+    }
+
+    /// One card, two sessions: in one the answer is, the other still works.
+    /// Taken back, only that one asks again, and who took it knows where it went in.
+    #[test]
+    fn of_two_sessions_answers_only_the_one_that_waits_is_taken_back() {
+        let (a, d, _) = deciding(|| crate::tell::Level::Decisions);
+        let (one, two) = (answered_at_work(&a, "tw-tb4", "Open it.", true), answered_at_work(&a, "tw-tb5", "Open it.", true));
+        let (id, other) = (d.for_question(&one.id)[0].clone(), d.for_question(&two.id)[0].clone());
+        assert_ne!(id, other, "each its card");
+        // One card for both: from before each had its own.
+        d.change(|b, _| {
+            let at = b.open.iter().position(|d| d.id == other).unwrap();
+            let theirs = b.open.remove(at).sessions;
+            b.open.iter_mut().find(|d| d.id == id).unwrap().sessions.extend(theirs);
+            b.note_via(&id, vec![via(&one), via(&two)]);
+        });
+        // The first one's turn ends: its answer is typed, its card over.
+        assert!(a.due_reply("tw-tb4", &SessionStatus::parse("done"), Some(5), Some(1), Some(1), 2).is_some());
+        a.inner.lock().unwrap().replied(&one.id);
+        a.close_where("tw-tb4", |s| s.id == one.id, |_| CloseWhy::AnsweredHere, true);
+        let never = |_: u64| -> Result<(), NotBack> { panic!("nothing of it is in the queue") };
+        let v = d.take_back_with(&id, &Word::Tap, &a, &never).unwrap();
+        assert_eq!((v["taken_back"].clone(), v["went_in"].clone(), v["state"].as_str()), (json!(["tw-tb5"]), json!(["tw-tb4"]), Some("open")), "{v}");
+        let card = d.get(&id).unwrap();
+        assert_eq!(card.sessions.iter().map(|w| w.address.as_str()).collect::<Vec<_>>(), ["tw-tb5"]);
+        // Again: all of it that could be is taken back, the rest went in.
+        let e = d.take_back_with(&id, &Word::Tap, &a, &never).unwrap_err();
+        assert!(matches!(&e, super::super::decisions::Refused::NotBack { why: NotBack::WentIn(Some(_)), .. }), "{e}");
+        assert!(d.take_back_with("d000000000000", &Word::Tap, &a, &never).is_err());
+    }
+
+    /// A card a brain raised: its answer is an instruction in the send queue.
+    #[test]
+    fn an_answer_in_the_queue_is_taken_back_too() {
+        for waits in [true, false] {
+            let (a, d, _) = deciding(|| crate::tell::Level::Decisions);
+            let id = d
+                .raise(crate::decisions::Raise {
+                    by_tower: true,
+                    detail: String::new(),
+                    space: Some("Shop".into()),
+                    who: Some(crate::decisions::Who::new("tw-tb6", "shop")),
+                    why: "design".into(),
+                    text: "Tabs or a sidebar?".into(),
+                    options: ["Tabs", "A sidebar"].map(|l| crate::decisions::Opt { label: l.into(), ..Default::default() }).to_vec(),
+                })
+                .0
+                .id;
+            let send = |to: &str, _: &str| Ok(json!({ "session": to, "name": "shop", "queue_id": 31, "sent": false }));
+            super::super::decisions::tests::answered_with(&d, &a, &id, &json!({ "choice": 1 }), &send);
+            assert_eq!((d.get(&id).unwrap().state, d.get(&id).unwrap().answer.as_str()), (crate::decisions::State::Answered, "A sidebar"));
+            let cancel = |n: u64| {
+                assert_eq!(n, 31);
+                if waits { Ok(()) } else { Err(NotBack::WentIn(Some(7_000))) }
+            };
+            // A session without the user's word: never.
+            assert!(d.take_back_with(&id, &Word::Tower, &a, &|_| panic!("asked for the user's word first")).is_err());
+            let r = d.take_back_with(&id, &Word::Tap, &a, &cancel);
+            let card = d.get(&id).unwrap();
+            if waits {
+                assert_eq!(r.unwrap()["taken_back"], json!(["tw-tb6"]));
+                assert_eq!((card.state, card.closed_ms, card.options.len(), card.via.len()), (crate::decisions::State::Open, None, 2, 0));
+                assert_eq!(card.again.unwrap().why, "Your answer was taken back before it went in: \"A sidebar\"");
+                assert_eq!(open_decisions(&a), 1);
+                // Answered anew: that one goes.
+                super::super::decisions::tests::answered_with(&d, &a, &id, &json!({ "choice": 0 }), &send);
+                assert_eq!(d.get(&id).unwrap().answer, "Tabs");
+            } else {
+                assert!(r.unwrap_err().to_string().contains("went in already, at "));
+                assert_eq!((card.state, card.again, open_decisions(&a)), (crate::decisions::State::Answered, None, 0));
+            }
+        }
+    }
+
+    /// The tower takes back its own answer: it can decide anew, the user is
+    /// told nothing; with no word from it in time, the question is theirs.
+    #[test]
+    fn the_towers_own_answer_taken_back_is_decided_anew() {
+        let (a, d, user) = deciding(|| crate::tell::Level::Decisions);
+        let q = answered_at_work(&a, "tw-tb3", "Open it.", false);
+        assert!(a.take_back(&q.id, &Word::Tower).unwrap().own);
+        assert_eq!(a.get(&q.id).unwrap().state, card::SetState::default());
+        assert!(d.for_question(&q.id).is_empty() && user.lock().unwrap().is_empty());
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        assert_eq!(a.get(&q.id).unwrap().state.decision, Decision::Escalated);
+        assert_eq!(d.for_question(&q.id).len(), 1, "the user's now");
+    }
+
+    /// Whose answer it is goes with it; one an older tower kept doesn't say, and is the user's.
+    #[test]
+    fn a_waiting_reply_knows_whose_it_is() {
+        let set = perm("approve Bash: touch /tmp/qfix-perm-test");
+        let t = json!({ "turn": 7, "created_ms": 3 });
+        for by_user in [true, false] {
+            let r = Reply::to(&set, "Yes.", Some(&t), &SessionStatus::Working, by_user, 9);
+            assert_eq!((r.own, r.turn, r.created_ms, r.asked.as_str()), (!by_user, Some(7), Some(3), set.title.as_str()));
+            let mut v = serde_json::to_value(&r).unwrap();
+            assert_eq!(serde_json::from_value::<Reply>(v.clone()).unwrap(), r);
+            v.as_object_mut().unwrap().retain(|k, _| k != "own" && k != "asked");
+            assert!(!serde_json::from_value::<Reply>(v).unwrap().own);
+        }
     }
 
     #[test]
@@ -5356,11 +7045,11 @@ mod tests {
         assert_eq!(a.list().len(), 1);
     }
 
-    /// Three sessions ask the same; the user answers one in its terminal: that
-    /// session leaves the decision (its line is in the record), the others
-    /// still wait on theirs, and the decision ends with the last of them.
+    /// Two sessions show the same prompt; the user answers one in its
+    /// terminal: that card is over (its line is in the record), the other
+    /// session still waits on its own.
     #[test]
-    fn one_session_answered_in_its_terminal_leaves_a_decision_others_still_wait_on() {
+    fn one_session_answered_in_its_terminal_leaves_the_others_card() {
         let (a, d, _user, record) = recording(None);
         let other = |session: &str| {
             let screen = questions::parse_screen(&fixture("claude-permission.txt")).unwrap();
@@ -5373,17 +7062,183 @@ mod tests {
             a.upsert(s.clone());
             escalate_perm(&a, s);
         }
-        let id = d.for_question(&one.id)[0].clone();
-        assert_eq!(d.get(&id).unwrap().sessions.len(), 2, "one decision");
+        let (first, id) = (d.for_question(&one.id)[0].clone(), d.for_question(&two.id)[0].clone());
+        assert_ne!(first, id, "each its card");
         a.seen("t37", &Value::Null, &SessionStatus::parse("idle"));
         let open = d.get(&id).unwrap();
-        assert!(open.closed_ms.is_none() && open.sessions.len() == 1 && open.sessions[0].address == "t38");
+        assert!(d.get(&first).unwrap().closed_ms.is_some() && open.closed_ms.is_none() && open.sessions.len() == 1 && open.sessions[0].address == "t38");
         assert_eq!(open_decisions(&a), 1);
         assert_eq!(lines(&record, 1)[0].text, "Allow Bash: touch /tmp/qfix-perm-test? -> Answered in its terminal", "nothing on the screen says what");
         a.seen("t38", &Value::Null, &SessionStatus::parse("working"));
         assert_eq!(d.get(&id).unwrap().state, crate::decisions::State::Answered);
         assert_eq!(open_decisions(&a), 0);
         assert_eq!(lines(&record, 2).len(), 2);
+    }
+
+    /// Asks that type nowhere: what would go into which session, all of them idle.
+    #[allow(clippy::type_complexity)]
+    fn typing() -> (Asks, super::super::decisions::Decisions, Arc<Mutex<Vec<String>>>, Arc<Mutex<Vec<(String, String)>>>) {
+        let (mut a, d, user) = deciding(|| crate::tell::Level::Decisions);
+        let typed = Arc::new(Mutex::new(vec![]));
+        let t = typed.clone();
+        a.types = Arc::new(move |to: &str, text: &str| {
+            t.lock().unwrap().push((to.to_string(), text.to_string()));
+            Ok(())
+        });
+        a.status_of = Arc::new(|_: &str| SessionStatus::Idle);
+        (a, d, user, typed)
+    }
+
+    /// `session`'s turn ends on `message`, and what it asks is the user's.
+    fn turn_ends_on(a: &Asks, session: &str, message: &str) -> String {
+        if let Some(request) = questions::waits_for_user(message) {
+            return a.waiting_in(Some("Shop".into()), session, &format!("s-{session}"), None, message, &request, "", false, false).unwrap().id;
+        }
+        let mut set = questions::text_set(session, &format!("s-{session}"), message, "");
+        set.at_ms = crate::history::now_ms();
+        set.space = Some("Shop".into());
+        let id = a.upsert(set).id;
+        a.escalate(&id, "the user's to say");
+        id
+    }
+
+    /// The user's yes to card `id`, the way every screen sends it.
+    fn says_yes(a: &Asks, d: &super::super::decisions::Decisions, id: &str) -> serde_json::Value {
+        let carry = super::super::decisions::Carry {
+            asks: a,
+            send: &|_, _| bail!("nothing is queued for a question"),
+            agenda: &|_| unreachable!(),
+            reopen: &|_| unreachable!(),
+            accounts: &|_| unreachable!(),
+            plan: &|_, _, _| unreachable!(),
+        };
+        d.answer_with(id, &json!({ "other": "Yes, go ahead" }), true, &carry).unwrap()
+    }
+
+    fn cards(d: &super::super::decisions::Decisions) -> Vec<serde_json::Value> {
+        d.list(None, false)["decisions"].as_array().unwrap().clone()
+    }
+
+    /// 22 Dec: two sessions of a space ended on the same last question, one
+    /// about staging and one about production. They were one card, and the one
+    /// yes was typed into both.
+    #[test]
+    fn a_yes_goes_only_to_the_session_whose_question_was_answered() {
+        for (what, staging, production) in [
+            ("a delete", "The staging database is full. Shall I delete the old backups?", "The production database is full. Shall I delete the old backups?"),
+            ("a deploy", "The build for staging is green. Shall I roll it out now?", "The build for production is green. Shall I roll it out now?"),
+            ("a harmless one", "The price list has two columns. Shall I sort it by name?", "The order list has two columns. Shall I sort it by name?"),
+            ("a wait", "The test orders are in the archive. Please confirm that I delete them tonight.", "The paid orders are in the archive. Please confirm that I delete them tonight."),
+            ("two PRs", "PR #12 is green. Shall I merge it now?", "PR #14 is green. Shall I merge it now?"),
+            ("said two sentences before", "PR #12 empties the staging database. It has 40 GB. Shall I go ahead?", "PR #12 empties the production database. It has 40 GB. Shall I go ahead?"),
+        ] {
+            let (a, d, user, typed) = typing();
+            turn_ends_on(&a, "tw-y1", staging);
+            turn_ends_on(&a, "tw-y2", production);
+            let open = cards(&d);
+            assert_eq!(open.len(), 2, "{what}: {open:?}");
+            assert_eq!(user.lock().unwrap().len(), 2, "{what}: the user is told of both");
+            assert!(open.iter().all(|c| c["sessions"].as_array().unwrap().len() == 1));
+            // Side by side they don't look the same.
+            let shown = |c: &serde_json::Value| format!("{}\n{}", c["title"], c["detail"]);
+            assert_ne!(shown(&open[0]), shown(&open[1]), "{what}");
+            let second = open.iter().find(|c| c["sessions"][0]["address"] == "tw-y2").unwrap();
+            says_yes(&a, &d, second["id"].as_str().unwrap());
+            assert_eq!(*typed.lock().unwrap(), [("tw-y2".to_string(), "Yes, go ahead".to_string())], "{what}: into that session only");
+            let left = open.iter().find(|c| c["sessions"][0]["address"] == "tw-y1").unwrap();
+            assert_eq!(d.get(left["id"].as_str().unwrap()).unwrap().state, crate::decisions::State::Open, "{what}: the other still waits for its own");
+        }
+    }
+
+    #[test]
+    fn two_cards_with_the_same_last_question_say_what_each_is_about() {
+        let (a, d, ..) = typing();
+        turn_ends_on(&a, "tw-t1", "The staging database is full. Shall I delete the old backups?");
+        assert_eq!(cards(&d)[0]["title"], "Shall I delete the old backups?", "alone it is only its question");
+        turn_ends_on(&a, "tw-t2", "The production database is full. Shall I delete the old backups?");
+        let mut titles: Vec<String> = cards(&d).iter().map(|c| c["title"].as_str().unwrap().to_string()).collect();
+        titles.sort();
+        assert_eq!(titles, ["The production database is full. Shall I delete the old backups?", "The staging database is full. Shall I delete the old backups?"]);
+    }
+
+    /// What an answer is weighed with against a raise beside it (`covered::settles_card`): what the session
+    /// asked, and of what. "Yes, go ahead" alone read as a yes to any raise.
+    #[test]
+    fn an_answer_is_weighed_with_what_was_asked() {
+        let (a, ..) = typing();
+        turn_ends_on(&a, "tw-aw1", "The staging database is full. Shall I delete the old backups?");
+        turn_ends_on(&a, "tw-aw2", "The test orders are in the archive. Please confirm that I delete them tonight.");
+        assert!(a.asks_now("tw-aw1").starts_with("The staging database is full. Shall I delete the old backups?"));
+        // What it is about can stand further up: "ja" to this closed the raise "Merge PR #12 into main?".
+        turn_ends_on(&a, "tw-aw4", "PR #14 adds the price list. Its checks are green. I looked at the phone too. Nothing else changed.\n\nShall I merge it now?");
+        assert!(a.asks_now("tw-aw4").contains("PR #14 adds the price list."), "{}", a.asks_now("tw-aw4"));
+        turn_ends_on(&a, "tw-aw5", "Pick the button: round or square?");
+        assert!(a.asks_now("tw-aw5").contains("Pick the button"), "{}", a.asks_now("tw-aw5"));
+        assert!(a.asks_now("tw-aw2").contains("confirm that I delete them tonight"), "{}", a.asks_now("tw-aw2"));
+        assert_eq!(a.asks_now("tw-aw3"), "", "nothing open there");
+        // A dialog: its question, or all of them.
+        let mut dialog = perm("approve Bash: touch /tmp/x");
+        assert_eq!(asked_line(&dialog), dialog.tabs[0].question.trim());
+        dialog.tabs.push(questions::Tab { question: "And the font?".into(), ..dialog.tabs[0].clone() });
+        assert_eq!(asked_line(&dialog), format!("1. {}\n2. And the font?", dialog.tabs[0].question.trim()));
+    }
+
+    /// The same message word for word, in three sessions: three cards all the same. What is each one's own can stand
+    /// anywhere in it, and the yes goes to every session on a card.
+    #[test]
+    fn the_same_message_in_three_sessions_is_three_cards_and_a_yes_goes_to_one() {
+        for message in [
+            "PR #12 adds the price list. Its checks are green. Shall I merge it into dev?",
+            "I will reset my local database right after it. PR #12 is green. Shall I merge it?",
+            "PR #12 is merged. My test database is still open. Shall I close it now?",
+            "Shall I go ahead?",
+        ] {
+            let (a, d, user, typed) = typing();
+            for s in ["tw-s1", "tw-s2", "tw-s3"] {
+                turn_ends_on(&a, s, message);
+            }
+            for _ in 0..2 {
+                a.publish();
+                let open = cards(&d);
+                assert_eq!((open.len(), user.lock().unwrap().len()), (3, 3), "{message}: {open:?}");
+                assert!(open.iter().all(|c| c["waiting"] == 1), "{message}");
+            }
+            let second = cards(&d).into_iter().find(|c| c["sessions"][0]["address"] == "tw-s2").unwrap();
+            says_yes(&a, &d, second["id"].as_str().unwrap());
+            assert_eq!(*typed.lock().unwrap(), [("tw-s2".to_string(), "Yes, go ahead".to_string())], "{message}");
+            let open = |c: &serde_json::Value| d.get(c["id"].as_str().unwrap()).unwrap().state == crate::decisions::State::Open;
+            assert_eq!(cards(&d).iter().filter(|c| open(c)).map(|c| c["sessions"][0]["address"].as_str().unwrap().to_string()).collect::<std::collections::BTreeSet<_>>(), ["tw-s1".to_string(), "tw-s3".to_string()].into(), "{message}: the others still wait");
+        }
+    }
+
+    /// The brain reads each session's question for itself, in words of its own: two messages that
+    /// only end the same are two cards also when it gives them the same words.
+    #[test]
+    fn what_the_brain_makes_of_it_joins_no_two() {
+        let read = |a: &Asks, session: &str, message: &str, words: &str| {
+            let set = QuestionSet { space: Some("Shop".into()), ..questions::text_set(session, session, message, "") };
+            let id = a.asked_after(set, false).id;
+            let recs = json!([{ "question": words, "options": [{ "label": "Yes", "why": "", "choice": { "other": "Yes." } }] }]);
+            a.recommend(&id, &recs, Some("escalate"), "yours", false).unwrap();
+            id
+        };
+        let sent = |typed: &Arc<Mutex<Vec<(String, String)>>>| typed.lock().unwrap().iter().map(|(s, _)| s.clone()).collect::<Vec<_>>();
+        for words in [None, Some("Run the import script?")] {
+            let (a, d, user, typed) = typing();
+            for (s, base) in [("tw-w4", "staging"), ("tw-w5", "production")] {
+                let message = format!("The {base} database is empty.\n\nShall I run the import script?");
+                match words {
+                    Some(w) => read(&a, s, &message, w),
+                    None => turn_ends_on(&a, s, &message),
+                };
+            }
+            let open = cards(&d);
+            assert_eq!((open.len(), user.lock().unwrap().len()), (2, 2), "{open:?}");
+            assert!(open.iter().all(|c| c["title"].as_str().unwrap().contains(" database is empty. ")) && open[0]["title"] != open[1]["title"], "{open:?}");
+            let one = open.iter().find(|c| c["sessions"][0]["address"] == "tw-w5").unwrap();
+            says_yes(&a, &d, one["id"].as_str().unwrap());
+            assert_eq!(sent(&typed), ["tw-w5"]);
+        }
     }
 
     fn text_q(session: &str, name: &str) -> QuestionSet {
@@ -5436,15 +7291,15 @@ mod tests {
         assert!(a.relayed("tw-rl2", "is the import done?", q2.at_ms + 1000, "For your information: the import ran.").is_empty());
         assert!(a.get(&q2.id).is_some() && open_decisions(&a) == 1, "still waits for the user");
 
-        // Another session asks the same (one card, two waiting): the answer passed on to
-        // one leaves the card to the other, who still waits.
+        // Another session asks in the same words, of a change of its own: the answer passed on to
+        // one leaves the other's card, who still waits.
         let q3 = a.asked_after(text_q("tw-rl3", "docs"), false);
         a.escalate(&q3.id, "the user decides");
-        let shared = d.for_question(&q3.id)[0].clone();
-        assert_eq!(d.for_question(&q2.id), vec![shared.clone()], "the same question: one card");
+        let theirs = d.for_question(&q2.id)[0].clone();
+        assert_ne!(d.for_question(&q3.id), vec![theirs.clone()], "each its card");
         assert_eq!(a.relayed("tw-rl3", "go ahead", q3.at_ms + 1000, "go ahead with it"), vec![q3.id.clone()]);
         assert!(a.get(&q3.id).is_none() && a.get(&q2.id).is_some());
-        let card = d.get(&shared).unwrap();
+        let card = d.get(&theirs).unwrap();
         assert!(card.closed_ms.is_none() && card.sessions.iter().all(|w| w.address == "tw-rl2"), "the other session still waits on it");
 
         // The user spoke before the session asked: whatever the brain sends, it isn't their answer to it.
@@ -5466,10 +7321,16 @@ mod tests {
 
     /// Waits until the set's buttons are no longer the generic ones (or a second has gone by).
     fn own_buttons(a: &Asks, id: &str) -> Vec<String> {
+        // (Its decision has them a moment after the question itself: waited for too.)
+        let there = |labels: &[String]| {
+            let Some(d) = a.decisions.get() else { return true };
+            d.for_question(id).iter().all(|c| d.get(c).is_some_and(|c| c.options.iter().map(|o| &o.label).eq(labels)))
+        };
         for _ in 0..200 {
             let recs = a.get(id).and_then(|s| s.recommendations).and_then(|r| r.first().cloned()).map(|t| t.options).unwrap_or_default();
-            if !crate::choices::is_generic(&recs) {
-                return recs.iter().map(|r| r.label.clone()).collect();
+            let labels: Vec<String> = recs.iter().map(|r| r.label.clone()).collect();
+            if !crate::choices::is_generic(&recs) && there(&labels) {
+                return labels;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
@@ -5662,11 +7523,11 @@ mod tests {
     #[test]
     fn a_reply_the_tower_held_is_not_sent_once_the_user_answers_in_the_terminal() {
         let (a, _d, user, record) = recording(None);
-        let r = Reply { set: "q1".into(), text: "Yes, open the PR.".into(), at_ms: 1_000, turn: Some(4), last: SessionStatus::Blocked, created_ms: None, name: "web".into() };
+        let r = Reply { set: "q1".into(), text: "Yes, open the PR.".into(), at_ms: 1_000, turn: Some(4), last: SessionStatus::Blocked, created_ms: None, name: "web".into(), asked: String::new(), own: false, card: None, request: None };
         a.inner.lock().unwrap_or_else(|e| e.into_inner()).replies.insert("tw-r1".into(), r);
         assert!(a.typed_there("tw-r1", "no, wait", crate::history::now_ms()));
         assert!(a.inner.lock().unwrap_or_else(|e| e.into_inner()).replies.is_empty());
-        assert_eq!(a.due_reply("tw-r1", &SessionStatus::parse("idle"), Some(5), None, 2_000), None, "nothing left to type");
+        assert_eq!(a.due_reply("tw-r1", &SessionStatus::parse("idle"), Some(5), None, None, 2_000), None, "nothing left to type");
         let line = lines(&record, 1);
         assert_eq!((line[0].kind.as_str(), line[0].status.as_deref()), ("queue", Some("not-sent")));
         assert!(line[0].text.starts_with("Not sent: you answered it in the terminal") && line[0].text.contains("Yes, open the PR."), "{}", line[0].text);
@@ -5678,7 +7539,7 @@ mod tests {
     #[test]
     fn words_about_something_else_leave_the_held_reply_to_go() {
         let (a, _d, _user, record) = recording(None);
-        let r = Reply { set: "q1".into(), text: "Yes, open the release PR.".into(), at_ms: 1_000, turn: Some(4), last: SessionStatus::Blocked, created_ms: None, name: "eyzflow".into() };
+        let r = Reply { set: "q1".into(), text: "Yes, open the release PR.".into(), at_ms: 1_000, turn: Some(4), last: SessionStatus::Blocked, created_ms: None, name: "shop".into(), asked: String::new(), own: false, card: None, request: None };
         a.inner.lock().unwrap_or_else(|e| e.into_inner()).replies.insert("tw-r2".into(), r);
         assert!(!a.typed_there("tw-r2", "https://claude.ai/artifact/X keep in mind to update this artifact", crate::history::now_ms()), "new work, not an answer");
         assert!(a.inner.lock().unwrap_or_else(|e| e.into_inner()).replies.contains_key("tw-r2"), "the card's answer still waits");
@@ -5686,14 +7547,14 @@ mod tests {
         // A check that fails keeps it too.
         let (mut b, _d, _user, _record) = recording(None);
         b.covers = Arc::new(|_: &str, _: &str, _: &str| Err(anyhow::anyhow!("claude: timed out")));
-        let r = Reply { set: "q2".into(), text: "Yes, open the release PR.".into(), at_ms: 1_000, turn: Some(4), last: SessionStatus::Blocked, created_ms: None, name: "eyzflow".into() };
+        let r = Reply { set: "q2".into(), text: "Yes, open the release PR.".into(), at_ms: 1_000, turn: Some(4), last: SessionStatus::Blocked, created_ms: None, name: "shop".into(), asked: String::new(), own: false, card: None, request: None };
         b.inner.lock().unwrap_or_else(|e| e.into_inner()).replies.insert("tw-r3".into(), r);
         assert!(!b.typed_there("tw-r3", "yes do it", crate::history::now_ms()));
         assert!(b.inner.lock().unwrap_or_else(|e| e.into_inner()).replies.contains_key("tw-r3"));
         // The very words of the reply need no model.
         let (mut c, _d, _user, _record) = recording(None);
         c.covers = Arc::new(|_: &str, _: &str, _: &str| Err(anyhow::anyhow!("not asked")));
-        let r = Reply { set: "q3".into(), text: "Yes, open the release PR.".into(), at_ms: 1_000, turn: Some(4), last: SessionStatus::Blocked, created_ms: None, name: "eyzflow".into() };
+        let r = Reply { set: "q3".into(), text: "Yes, open the release PR.".into(), at_ms: 1_000, turn: Some(4), last: SessionStatus::Blocked, created_ms: None, name: "shop".into(), asked: String::new(), own: false, card: None, request: None };
         c.inner.lock().unwrap_or_else(|e| e.into_inner()).replies.insert("tw-r4".into(), r);
         assert!(c.typed_there("tw-r4", "yes, open the release PR.", crate::history::now_ms()));
         assert!(!c.inner.lock().unwrap_or_else(|e| e.into_inner()).replies.contains_key("tw-r4"));
@@ -5885,6 +7746,35 @@ mod command_tests {
         // The same one again in a session started anew: no second call.
         a.upsert(prompt("t2", TESTS));
         assert_eq!((answered.lock().unwrap().clone(), asked.lock().unwrap().len()), (vec!["qt1".to_string(), "qt2".into()], 1));
+    }
+
+    /// A prompt of which only the end can be read (beside a side panel a long
+    /// command's start was on no card): the user gets it at once and its card
+    /// says why; the tower recommends no answer and types nothing. Read whole
+    /// a moment later, the card no longer says so.
+    #[test]
+    fn a_prompt_that_cant_be_read_whole_goes_to_the_user_and_says_so() {
+        let part = || {
+            let mut set = prompt("t1", TESTS);
+            (set.command, set.held, set.cut) = (String::new(), String::new(), true);
+            set
+        };
+        let (a, told, answered, asked) = reading(|_| Ok(HARMLESS.into()));
+        let heard = Arc::new(Mutex::new(vec![]));
+        let h = heard.clone();
+        a.set_notify(move |_, line| h.lock().unwrap().push(line.to_string()));
+        let s = a.upsert(part());
+        assert_eq!((s.state.decision, s.reason.as_str()), (Decision::Escalated, questions::UNREAD));
+        assert_eq!(heard.lock().unwrap().len(), 1);
+        assert!(!heard.lock().unwrap()[0].contains("I'd say"), "{heard:?}");
+        let word = a.recommend_scored("qt1", &json!([{ "tab": 0, "options": [{ "label": "Yes", "choice": 0 }] }]), Some("auto"), "routine", false, &questions::Said { risk: Some(crate::scoring::Risk::Low), confidence: Some(0.99), ..Default::default() });
+        assert!(word.is_err() && a.get("qt1").unwrap().recommendations.is_none(), "no yes is recommended for what nobody could read");
+        assert!(told.lock().unwrap().is_empty() && asked.lock().unwrap().is_empty() && answered.lock().unwrap().is_empty());
+        let yes = vec![Answer { tab: 0, choice: json!(0), attachments: vec![] }];
+        assert_eq!(a.recheck(&part(), &yes).unwrap_err(), questions::UNREAD);
+        // Its command came: still the user's, but no longer for that.
+        let s = a.upsert(prompt("t1", TESTS));
+        assert_eq!((s.state.decision, s.reason.as_str()), (Decision::Escalated, "it needs your call"));
     }
 
     /// Claude Code warns of a removal it can't rule out in commands that have

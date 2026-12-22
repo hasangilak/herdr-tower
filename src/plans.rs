@@ -2300,12 +2300,12 @@ pub fn settings(tower: &str, repos: &[String]) -> Value {
 pub fn write_folder(p: &Plan, tower: &str) -> Result<PathBuf> {
     let dir = PathBuf::from(&p.dir);
     std::fs::create_dir_all(dir.join(".claude"))?;
-    std::fs::write(dir.join("ticket.md"), format!("{}\n", p.ticket.trim()))?;
-    std::fs::write(dir.join("draft.json"), serde_json::to_string_pretty(&p.draft)?)?;
+    crate::save::whole(dir.join("ticket.md"), format!("{}\n", p.ticket.trim()))?;
+    crate::save::whole(dir.join("draft.json"), serde_json::to_string_pretty(&p.draft)?)?;
     let text = instructions(p, tower);
-    std::fs::write(dir.join("instructions.md"), &text)?;
-    std::fs::write(dir.join("CLAUDE.md"), &text)?;
-    std::fs::write(dir.join(".claude/settings.json"), serde_json::to_string_pretty(&settings(tower, &repos_of(&p.draft)))?)?;
+    crate::save::whole(dir.join("instructions.md"), &text)?;
+    crate::save::whole(dir.join("CLAUDE.md"), &text)?;
+    crate::save::whole(dir.join(".claude/settings.json"), serde_json::to_string_pretty(&settings(tower, &repos_of(&p.draft)))?)?;
     Ok(dir)
 }
 
@@ -2327,7 +2327,8 @@ pub fn tower_env() -> Vec<(String, String)> {
 /// The planner's command line: `env` (this plan's id, and the tower's
 /// folders when they are not the usual ones) then `cca <the default
 /// account>` (or plain `claude` without the accounts mod), named
-/// `tower-planner`, on the brains' model and effort, with its first task.
+/// `tower-planner`, on the sessions' model and effort (`[sessions] model`),
+/// not the towers' own, with its first task.
 pub fn argv(p: &Plan, cfg: &crate::config::Config, cca: Option<&str>, account: Option<&str>, tower: &str, env: &[(String, String)]) -> Result<Vec<String>> {
     let mut a: Vec<String> = vec!["env".into(), "-u".into(), "CLAUDECODE".into(), "-u".into(), "CLAUDE_CODE_ENTRYPOINT".into()];
     if cca.is_none() || account.is_none() {
@@ -2336,8 +2337,13 @@ pub fn argv(p: &Plan, cfg: &crate::config::Config, cca: Option<&str>, account: O
     }
     a.push(format!("{ENV_PLAN}={}", p.id));
     a.extend(env.iter().map(|(k, v)| format!("{k}={v}")));
-    // Its model and effort are the brains' (`tower model`), as a brain's are.
-    let brain = crate::brains::argv("claude", &planner_name(&p.id), &p.dir, tower, cfg)?;
+    // Started as a brain is, but on the sessions' model and effort (`tower session-model`):
+    // neither the brains' setting nor a model in the brain's own arguments is the planner's.
+    let mut cfg = cfg.clone();
+    let (model, effort) = cfg.sessions.runs_on();
+    (cfg.brains.model, cfg.brains.effort) = (model.unwrap_or_default(), effort.unwrap_or_default());
+    cfg.claude_args = crate::brains::without_model(&cfg.claude_args);
+    let brain = crate::brains::argv("claude", &planner_name(&p.id), &p.dir, tower, &cfg)?;
     match (cca, account) {
         (Some(cca), Some(acc)) => a.extend([cca.to_string(), acc.to_string()]),
         _ => a.push("claude".into()),
@@ -2532,6 +2538,8 @@ pub struct Args {
     pub id: Option<String>,
     /// What `say` and `failed` say.
     pub words: String,
+    /// new: though the disk has little room left (`crate::disk`).
+    pub force: bool,
     pub form: Option<Form>,
     /// `new`: the draft's JSON.
     pub draft: Option<String>,
@@ -2547,6 +2555,8 @@ pub struct Args {
     pub launched: Option<String>,
     /// `answer`: who answers (`tower`: the brain; else the user).
     pub by: Option<String>,
+    /// `answer`, for a tower or a session: the user's words it goes by, when the question is on their card.
+    pub user_said: String,
     /// `check`, `assume`: the evidence of its result.
     pub evidence: Option<String>,
     /// `finding`: what it is about; its stage, assumption and session.
@@ -2562,7 +2572,7 @@ pub struct Args {
     pub json: bool,
 }
 
-const USAGE: &str = "tower plan finding <id> --kind <kind> \"<what was found>\" [--stage s] [--assumption a] | assume <id> <a> holds|broken --evidence \"<…>\" | revise <id> --json-file stages.json --why \"<…>\" [--finding f1] | new --form page|whiteboard --draft '<draft JSON>' --ticket-file <file> | say <id> \"<words>\" [--as user|planner] | draft <id> --json-file <file> | prs <id> --json-file <file> | stages <id> --json-file <file> | answer <id> <question> \"<answer>\" [--by tower|you] | ask <id> <question> | check <id> <stage> <check> passed|failed|not-run --evidence \"<…>\" | published <id> --url <link> | failed <id> \"<why>\" | remap <id> <n> <pr> (the plan's predicted PR n is that real PR) | keep <id> --why \"<…>\" [--finding f1] | pause <id> (its work is stopped for now: no planner is started for it) | go <id> | show [<id>] [--json] | close [<id>] | list";
+const USAGE: &str = "tower plan finding <id> --kind <kind> \"<what was found>\" [--stage s] [--assumption a] | assume <id> <a> holds|broken --evidence \"<…>\" | revise <id> --json-file stages.json --why \"<…>\" [--finding f1] | new --form page|whiteboard --draft '<draft JSON>' --ticket-file <file> [--force] | say <id> \"<words>\" [--as user|planner] | draft <id> --json-file <file> | prs <id> --json-file <file> | stages <id> --json-file <file> | answer <id> <question> \"<answer>\" [--by tower|you] | ask <id> <question> | check <id> <stage> <check> passed|failed|not-run --evidence \"<…>\" | published <id> --url <link> | failed <id> \"<why>\" | remap <id> <n> <pr> (the plan's predicted PR n is that real PR) | keep <id> --why \"<…>\" [--finding f1] | pause <id> (its work is stopped for now: no planner is started for it) | go <id> | show [<id>] [--json] | close [<id>] | list";
 
 /// Reads `tower plan …`'s words (after `plan`): the action, its flags, the id, the words.
 pub fn parse_args(raw: &[String]) -> Result<Args> {
@@ -2595,6 +2605,7 @@ pub fn parse_args(raw: &[String]) -> Result<Args> {
             "--as" => a.who = Some(Who::parse(&value("--as")?)?),
             "--launched" => a.launched = Some(value("--launched")?),
             "--by" => a.by = Some(value("--by")?),
+            "--user-said" => a.user_said = value("--user-said")?,
             "--evidence" => a.evidence = Some(value("--evidence")?),
             "--kind" => a.kind = Some(value("--kind")?),
             "--stage" => a.stage = Some(value("--stage")?),
@@ -2604,6 +2615,7 @@ pub fn parse_args(raw: &[String]) -> Result<Args> {
             "--account" => a.account = Some(value("--account")?),
             "--finding" => a.finding = Some(value("--finding")?),
             "--json" => a.json = true,
+            "--force" => a.force = true,
             f if f.starts_with("--") && f.len() > 2 => bail!("tower plan: no flag {f}: {USAGE}"),
             _ => words.push(w.clone()),
         }
@@ -2626,7 +2638,7 @@ pub fn parse_args(raw: &[String]) -> Result<Args> {
         "prs" if a.id.is_none() || a.json_file.is_none() => bail!("tower plan prs <id> --json-file <the predicted PRs: {{\"prs\":[{{\"repo\",\"base\",\"title\",\"changes\",\"files\",\"migration\",\"breaking\",\"escalate\",\"after\"}}]}}>"),
         "published" if a.id.is_none() || a.url.is_none() => bail!("tower plan published <id> --url <the artifact's link>"),
         "stages" if a.id.is_none() || a.json_file.is_none() => bail!("tower plan stages <id> --json-file <the plan's stages, assumptions and questions>"),
-        "answer" if a.id.is_none() || a.words.split_whitespace().count() < 2 => bail!("tower plan answer <id> <question> \"<the answer>\" [--by tower|you]"),
+        "answer" if a.id.is_none() || a.words.split_whitespace().count() < 2 => bail!("tower plan answer <id> <question> \"<the answer>\" [--by tower|you] [--user-said \"<their words>\"]"),
         "ask" if a.id.is_none() || a.words.split_whitespace().count() != 1 => bail!("tower plan ask <id> <question>: it goes to the user's queue"),
         "remap" if a.id.is_none() || a.words.split_whitespace().count() != 2 || a.words.split_whitespace().next().is_none_or(|n| n.trim_start_matches('#').parse::<u32>().is_err()) => {
             bail!("tower plan remap <id> <n> <pr>: the plan's predicted PR n (1, 2, …) is that real PR (owner/repo#12 or its link)")
@@ -2694,7 +2706,7 @@ fn finding_ids(a: &Args) -> Vec<String> {
 fn body_of(a: &Args) -> Option<Value> {
     let w: Vec<&str> = a.words.split_whitespace().collect();
     match a.action.as_str() {
-        "answer" => Some(json!({ "question": w.first().copied().unwrap_or(""), "answer": w.get(1..).map(|r| r.join(" ")).unwrap_or_default(), "by": a.by.clone().unwrap_or_default() })),
+        "answer" => Some(json!({ "question": w.first().copied().unwrap_or(""), "answer": w.get(1..).map(|r| r.join(" ")).unwrap_or_default(), "by": a.by.clone().unwrap_or_default(), "from": crate::peers::caller(), "said": a.user_said })),
         "ask" => Some(json!({ "question": w.first().copied().unwrap_or("") })),
         "remap" => Some(json!({ "n": w.first().and_then(|n| n.trim_start_matches('#').parse::<u32>().ok()), "pr": w.get(1).copied().unwrap_or("") })),
         "check" => Some(json!({ "stage": w.first(), "check": w.get(1), "status": w.get(2), "evidence": a.evidence.clone().unwrap_or_default() })),
@@ -2758,6 +2770,7 @@ pub fn cmd(raw: &[String]) -> Result<()> {
         "new" => {
             let draft: Value = serde_json::from_str(a.draft.as_deref().unwrap_or("")).map_err(|e| anyhow::anyhow!("--draft: not a draft's JSON ({e})"))?;
             check_draft(&draft)?;
+            crate::disk::hold_start(a.force)?;
             let file = a.ticket_file.clone().unwrap_or_default();
             let ticket = std::fs::read_to_string(&file).map_err(|e| anyhow::anyhow!("--ticket-file {file}: {e}"))?;
             if ticket.trim().is_empty() {
@@ -3486,16 +3499,22 @@ mod tests {
             assert!(deny.contains(&d), "{d}: {deny:?}");
         }
         assert_eq!(s["permissions"]["additionalDirectories"], json!(["/w/eyz/eyzflow"]));
-        // Its command line: the plan's id and the tower's own folders in its environment, the default account, the brains' model.
+        // Its command line: the plan's id and the tower's own folders in its environment, the default account, the sessions' model.
         let mut b = Book::default();
         let (p, _) = b.add(Form::Page, "t", draft(), |id| PathBuf::from(format!("/s/{id}")), 1);
         let mut cfg = crate::config::Config::default();
-        cfg.brains.model = "claude-opus-5-5".into();
-        cfg.brains.effort = "high".into();
+        // (The brains' own model, by its setting or by their arguments, isn't the planner's.)
+        cfg.brains.model = "claude-haiku-5-5".into();
+        cfg.brains.effort = "low".into();
+        cfg.claude_args = ["--model", "sonnet", "--effort=max", "--verbose"].map(String::from).to_vec();
         let env = vec![("HERDER_TOWER_STATE".to_string(), "/sb/state".to_string())];
         let a = argv(&p, &cfg, Some("/bin/cca"), Some("default"), "/bin/tower", &env).unwrap();
         let at = a.iter().position(|w| w == "/bin/cca").unwrap();
-        assert_eq!(&a[at..at + 8], ["/bin/cca", "default", "-n", planner_name(&p.id).as_str(), "--model", "claude-opus-5-5", "--effort", "high"]);
+        assert_eq!(&a[at..a.len() - 1], ["/bin/cca", "default", "-n", planner_name(&p.id).as_str(), "--model", "claude-opus-5-6", "--effort", "xhigh", "--verbose"]);
+        cfg.sessions.model = "claude-fable-5-2".into();
+        cfg.sessions.effort = "default".into();
+        let b = argv(&p, &cfg, Some("/bin/cca"), Some("default"), "/bin/tower", &env).unwrap();
+        assert_eq!(&b[at..b.len() - 1], ["/bin/cca", "default", "-n", planner_name(&p.id).as_str(), "--model", "claude-fable-5-2", "--verbose"], "the setting's; the account's own effort");
         assert!(a[..at].contains(&"HERDER_TOWER_PLAN=p1".to_string()) && a[..at].contains(&"HERDER_TOWER_STATE=/sb/state".to_string()), "{a:?}");
         assert!(!a.contains(&"CLAUDE_CONFIG_DIR".to_string()), "cca picks the account's folder itself");
         assert!(a.last().unwrap().starts_with("[plan p1] Read instructions.md"));
