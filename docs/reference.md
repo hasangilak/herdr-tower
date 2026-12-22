@@ -510,7 +510,11 @@ nothing between them: it sends the PR's session one short note per round
 shows the review on the PR's chip and the merge card ("Reviewing…",
 "Review: 2 critical, round 2", "Review: agreed"), and after three rounds
 without agreement puts it to you as one decision ("Side with the owner",
-"Side with the reviewer", "I'll look"), whose answer goes to both. Merging
+"Side with the reviewer", "I'll look"), whose answer goes to both. When the
+session stops and nobody touches what the reviewer found for a day (no
+commit, no word, no other report), that comes to you once, on one card
+("Have it fixed", "Close the PR", "Leave it"), gone as soon as somebody does.
+Merging
 stays yours: a review that isn't agreed is said on the merge card, never
 in the way. Agreed, the PR merged or closed, the space closed or its
 review turned off, the reviewer ends; the record stays (`tower review`).

@@ -509,7 +509,7 @@ The state (`GET /v1/state`, event `state`):
                "owner": "t58", "owner_name": "b2c tickets mediaroom",
                "reviewer": "t61", "reviewer_name": "b2c-tickets-review-eyz-mediaroom-serverless-1250",
                "status": "changes", "rounds": 2, "critical": 2, "line": "the totals still lose cents",
-               "decision": null, "created_ms": 1794238300000, "updated_ms": 1794238900000, "ended_ms": null,
+               "decision": null, "untouched": null, "created_ms": 1794238300000, "updated_ms": 1794238900000, "ended_ms": null,
                "chip": "Review: 2 critical, round 2", "…": "and its steps"}]
 }
 ```

@@ -1060,6 +1060,7 @@ pub fn rollup(v: &Value) -> Checks {
 pub fn rollup_without(v: &Value, off: &[String]) -> Checks {
     // name → (when, outcome): outcome 0 passed, 1 pending, 2 failed, 3 skipped or neutral (no result).
     let mut latest: BTreeMap<String, (String, u8)> = BTreeMap::new();
+    let mut none: BTreeMap<String, (String, u8)> = BTreeMap::new();
     let mut skipped: Vec<String> = vec![];
     for c in v.as_array().into_iter().flatten() {
         if let Some(w) = c["workflowName"].as_str().filter(|w| off.iter().any(|o| o.eq_ignore_ascii_case(w))) {
@@ -1090,11 +1091,15 @@ pub fn rollup_without(v: &Value, off: &[String]) -> Checks {
         if name.is_empty() {
             continue;
         }
-        match latest.get(&name) {
-            Some((w, _)) if *w > when => {}
-            _ => {
-                latest.insert(name, (when, outcome));
-            }
+        let runs = if outcome == 3 { &mut none } else { &mut latest };
+        if runs.get(&name).is_none_or(|(w, _)| *w <= when) {
+            runs.insert(name, (when, outcome));
+        }
+    }
+    // A run skipped after it says nothing of one that failed or still runs; one that passed is no result with it.
+    for (name, run) in none {
+        if latest.get(&name).is_none_or(|(w, o)| *o == 0 && *w < run.0) {
+            latest.insert(name, run);
         }
     }
     let mut c = Checks { total: latest.len(), off: skipped, ..Default::default() };
@@ -3261,5 +3266,30 @@ remote:   https://github.com/acme/shop/pull/new/feat/titles", "2026-12-11T10:55:
         let e = merge_own(&gh, "o/app", 7, "h2", "dev", &|| Err("Breaking change: the dashboard".into())).unwrap_err();
         assert!(matches!(&e, Refusal::Changed(m) if m == "Breaking change: the dashboard"), "{e:?}");
         assert!(!calls(&gh).contains("pr merge 7"));
+    }
+
+    /// A run that was skipped says nothing: the failed one before it still counts.
+    #[test]
+    fn r67_a_skipped_run_doesnt_hide_a_failed_one() {
+        let at = |n: &str, c: &str, t: &str| json!({ "__typename": "CheckRun", "workflowName": "CI", "name": n, "status": "COMPLETED", "conclusion": c, "startedAt": t });
+        let (failed, skipped, lint) = (at("test", "FAILURE", "2026-12-22T01:00:00Z"), at("test", "SKIPPED", "2026-12-22T01:00:05Z"), at("lint", "SUCCESS", "2026-12-22T01:00:00Z"));
+        for list in [json!([failed, skipped, lint]), json!([skipped, failed, lint])] {
+            let c = rollup(&list);
+            assert_eq!(c.state, "failing", "{c:?}");
+        }
+        // Run again and passed: the failed one is over, whatever was skipped in between.
+        let passed = at("test", "SUCCESS", "2026-12-22T01:00:09Z");
+        for list in [json!([failed, skipped, passed]), json!([passed, skipped, failed])] {
+            assert_eq!(rollup(&list).state, "passing", "{list}");
+        }
+        // Skipped last of all, after a pass: no result, in whatever order they are listed. Still running: that counts.
+        let late = at("test", "SKIPPED", "2026-12-22T01:00:20Z");
+        let going = json!({ "__typename": "CheckRun", "workflowName": "CI", "name": "test", "status": "IN_PROGRESS", "startedAt": "2026-12-22T01:00:15Z" });
+        for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            let state = |runs: [&Value; 3]| rollup(&Value::Array(order.iter().map(|i| runs[*i].clone()).collect())).state;
+            assert_eq!(state([&failed, &passed, &late]), "none", "{order:?}");
+            assert_eq!(state([&passed, &going, &late]), "pending", "{order:?}");
+            assert_eq!(state([&failed, &skipped, &late]), "failing", "{order:?}");
+        }
     }
 }

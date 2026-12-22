@@ -159,6 +159,10 @@ pub struct Review {
     /// The decision raised when it got stuck.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decision: Option<String>,
+    /// The decision raised when nobody had touched what its reviewer found
+    /// for a day (`UNTOUCHED_MS`), until somebody does.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub untouched: Option<String>,
     pub created_ms: u64,
     pub updated_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -232,11 +236,23 @@ impl Review {
         self.status == Status::Agreed && !head.is_empty() && !self.agreed_on().is_empty() && self.agreed_on() != head
     }
 
+    /// Its reviewer found something a day ago, and since then came no
+    /// commit, no word of the PR's session and no other report: with the
+    /// session stopped, nobody would hear of it. Once for each stand-still.
+    pub fn left_alone(&self, now: u64) -> bool {
+        self.status == Status::Changes && self.untouched.is_none() && now.saturating_sub(self.updated_ms) >= UNTOUCHED_MS
+    }
+
     /// `PR #12 (o/app)`.
     pub fn short(&self) -> String {
         format!("PR #{} ({})", self.number, self.repo)
     }
 }
+
+/// What a reviewer found and nobody touches for this long comes to the user.
+pub const UNTOUCHED_MS: u64 = 24 * 60 * 60_000;
+/// That step of a review.
+const UNTOUCHED: &str = "untouched";
 
 /// Two commits the same: equal, or one the other's short form (7 or more).
 pub fn same_commit(a: &str, b: &str) -> bool {
@@ -555,6 +571,25 @@ pub fn owner_note(r: &Review) -> String {
         addr = r.reviewer,
         key = r.key,
     )
+}
+
+/// The decision about a finding nobody touched for a day (`Review::left_alone`):
+/// its answers go to the PR's session.
+pub fn untouched_decision(r: &Review) -> (String, String, Vec<crate::decisions::Opt>) {
+    let on = r.line.trim().trim_end_matches('.');
+    let on = if on.is_empty() { format!("{} critical issue{}", r.critical, if r.critical == 1 { "" } else { "s" }) } else { crate::agenda::clip(on, 160) };
+    let name = |n: &str, a: &str| if n.is_empty() { a.to_string() } else { format!("{n} ({a})") };
+    let title = format!("For a day nobody has fixed what the reviewer found in PR #{} ({}): {on}", r.number, r.repo);
+    let detail = format!("{}\nIts session, {}, has stopped without a fix or a word. The reviewer is {}. The PR isn't merged meanwhile.", r.url, name(&r.owner_name, &r.owner), name(&r.reviewer_name, &r.reviewer));
+    let about = format!("About the review of PR #{} ({})", r.number, r.repo);
+    let opt = |label: &str, why: &str, pick: bool, text: String| crate::decisions::Opt { label: label.into(), why: why.into(), pick, answers: Value::Null, text };
+    let (n, repo, key) = (r.number, &r.repo, &r.key);
+    let options = vec![
+        opt("Have it fixed", "its session fixes it now, and its reviewer looks again", true, format!("{about}: the user wants it fixed. Fix what the reviewer found, push, and run tower review fixed {key} \"<what you changed>\".")),
+        opt("Close the PR", "the change isn't wanted any more", false, format!("{about}: the user doesn't want the change any more. Close it (gh pr close {n} --repo {repo}).")),
+        opt("Leave it", "it stays open and unmerged", false, format!("{about}: the user leaves it as it is for now: nothing to do.")),
+    ];
+    (title, detail, options)
 }
 
 /// The decision for a review stuck after `ROUNDS` rounds: its line, what
@@ -991,6 +1026,24 @@ impl Book {
         if let Some(r) = self.get_mut(key) {
             r.decision = Some(id.to_string());
         }
+    }
+
+    /// The decision raised because nobody touched what its reviewer found ("": none could be).
+    pub fn left(&mut self, key: &str, id: &str, now: u64) {
+        if let Some(r) = self.get_mut(key) {
+            r.step(UNTOUCHED, "", None, "nobody touched what its reviewer found for a day: the user was asked", now);
+            r.untouched = Some(id.to_string());
+        }
+    }
+
+    /// Somebody did since (a commit, a word, a report), or its review is
+    /// over: that decision, not needed any more.
+    pub fn touched(&mut self, key: &str) -> Option<String> {
+        let r = self.get_mut(key)?;
+        if r.status == Status::Changes && r.steps.last().is_some_and(|s| s.what == UNTOUCHED || s.what == "owner") {
+            return None;
+        }
+        r.untouched.take()
     }
 
     /// The newest `KEEP_OVER` that are over, every one that isn't, and every

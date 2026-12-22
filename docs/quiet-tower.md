@@ -1975,7 +1975,8 @@ once after `tower space review … off`.
 **A reviewer that stops without a word** would hide its PR from the user for
 as long as its session stays open. So one that sits idle for half an hour
 while its review waits for it (`reviewing`: not while the PR's session fixes
-what it found, nor while a message is on its way to either) is ended, and
+what it found, nor while a message is on its way to either, nor while its
+account is at its limit and the failover looks for another) is ended, and
 another opens in its place at the same round, told what the first had
 reported (`Book::replace`, step `replaced`). Once a review: when that one
 goes silent too, the review ends and the PR is the user's, with why on its
@@ -1987,6 +1988,15 @@ review again allows one more. The half hour is counted by the daemon's looks,
 two minutes at most each, so a night the Mac slept doesn't count. A reviewer
 whose turn never ends isn't silent and isn't replaced; one whose turn ended
 with a shell of its own still running is, after the same half hour.
+
+**A finding nobody touches** hid its PR as well: its session told, stopped,
+and never on it again. A day after the last commit, report or word of the
+session (`Review::left_alone`, by the clock) the user is asked, once, on one
+card (`reviews::untouched_decision`: have it fixed, close the PR, leave it),
+whose answer goes to the session. Not while that session works, nor for a PR
+on hold. The review stays open, so there is no merge card beside it and a fix
+still goes to its reviewer; the first push, word or report settles the card
+(`Book::touched`), and another day of nothing after that is a new one.
 
 ### The store and the commands
 
@@ -2337,7 +2347,10 @@ one are in `src/into_dev.rs`.
   merges stays unknown) half an hour long, while it answers for others: at
   that commit it is the user's, with what failed
   (`AutoMerger::waits_for_github`). With GitHub down or the Mac offline
-  nothing counts;
+  nothing counts, nor with that part of it down: how a PR stands, whether it
+  merges and its files are each asked apart, and the trouble is the PR's own
+  only when GitHub says so (a diff that is too long) or answers the same
+  about another PR (`its_own`; with one PR alone, its words decide);
 - a check its head commit had that is gone from GitHub's list and isn't back
   after fifteen minutes with nothing else running (`prs::Had`): the merge
   waits for it until then, across restarts, and is never made on the checks

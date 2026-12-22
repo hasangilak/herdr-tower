@@ -520,7 +520,8 @@ enum Cmd {
     /// `tower pr track <pr> [--session <address>] [--space <space>]`: a PR the tower didn't see
     /// opened (opened through GitHub's API or a web page) becomes that session's (yours when
     /// none is given), in its space: its chip, its review, its release line, and once reviewed
-    /// its merge card (one merged already: its release line only). A PR is its key
+    /// its merge card (one merged already: its release line only). One that another session has,
+    /// which is still there, stays with it, unless you or its space's tower say so. A PR is its key
     /// (owner/repo#12), its link, or #12 (in the session's repo).
     /// `tower pr hold <pr> ["<your words>"]`: its merge waits for you until `tower pr go <pr>`.
     Pr {

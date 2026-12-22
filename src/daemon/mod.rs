@@ -759,7 +759,7 @@ fn may_report(pr: &crate::prs::Pr, says: Says, from: Option<&str>, who: &Who) ->
     let k = pr.key();
     let its = if reviewer.is_empty() { "its reviewer (none is on it)".to_string() } else { format!("its reviewer ({reviewer})") };
     Err(match says {
-        Says::Check => format!("not kept: only the session of {k} ({}) or {its} says how its checks went; {you}. If you opened it, say so first: tower pr track {k}.", pr.session),
+        Says::Check => format!("not kept: only the session of {k} ({}) or {its} says how its checks went; {you}. If it is yours, tell the space's tower.", pr.session),
         Says::Clean => format!("not kept: only {its} says that {k} breaks nobody; {you}. Tell the reviewer what you ran. A break you found is yours to report: tower impact {k} breaks \"<what breaks, and who uses it>\"."),
     })
 }
@@ -932,6 +932,7 @@ fn track_request(
     space: Option<&str>,
     from: Option<&str>,
     terminal: &dyn Fn(&str) -> Option<serde_json::Value>,
+    who: &Who,
     review: &ReviewOf<'_>,
 ) -> anyhow::Result<serde_json::Value> {
     let Some(session) = session.or(from).map(str::trim).filter(|s| !s.is_empty()) else {
@@ -949,6 +950,14 @@ fn track_request(
         }
         None => anyhow::bail!("give the PR: its key (owner/repo#12), its link, or #12"),
     };
+    // A PR stays with the session that has it while that is there: whoever has it reports its checks.
+    if let Some(p) = prs.get(&crate::prs::key(&repo, n)).filter(|p| p.open() && !p.session.is_empty() && p.session != session)
+        && terminal(&p.session).is_some_and(|t| t["state"].as_str().is_none_or(|s| s == "live"))
+        && !matches!(who(from), crate::peers::Caller::User | crate::peers::Caller::Brain(_) | crate::peers::Caller::Note(_))
+    {
+        let has = if p.name.is_empty() { p.session.clone() } else { format!("{} ({})", p.name, p.session) };
+        anyhow::bail!("{} is {has}'s, which is still there: only the user or the space's tower gives it to another session", p.key());
+    }
     let (p, how) = prs.track(&repo, n, session, &name, Some(&space))?;
     let r = review(&p);
     let whose = format!("{} ({session})'s, in {space}", if p.name.is_empty() { session } else { &p.name });
@@ -1472,7 +1481,7 @@ impl Daemon {
                 };
             }
             Request::TrackPr { pr, session, space, from } => {
-                let r = track_request(&self.prs, &pr, session.as_deref(), space.as_deref(), from.as_deref(), &crate::hc::get, &|p| {
+                let r = track_request(&self.prs, &pr, session.as_deref(), space.as_deref(), from.as_deref(), &crate::hc::get, &caller, &|p| {
                     // Its review, when it is open and has none yet (one tracked new got its own as it was stored).
                     if p.open() && self.reviews.get(&p.key()).is_none() {
                         self.reviews.pr_changed("open", p);
