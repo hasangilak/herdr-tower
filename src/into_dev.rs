@@ -73,6 +73,9 @@ pub struct Line {
     pub why: String,
 }
 
+/// Where that line goes in the command the reviewer is given (`how`); left as it is, it says nothing.
+const FILL_IN: &str = "<why it is none of these>";
+
 /// What none of those items may be about, as the reviewer is told.
 pub const NONE_OF: &str = "money, customers, data, access, law";
 
@@ -334,7 +337,7 @@ pub fn how(pr: &Pr, kind: &str, tower: &str) -> String {
     // (As it can stand between double quotes in a shell; read back by its words alone.)
     let plain = |x: &str| x.chars().map(|c| if matches!(c, '"' | '`' | '$' | '\\' | '!' | '\n') { ' ' } else { c }).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ");
     let items = pr.score.as_ref().map(|s| s.judged()).unwrap_or_default();
-    let lines = items.iter().map(|i| format!("{}: <why it is none of these>", plain(i))).collect::<Vec<_>>().join(" | ");
+    let lines = items.iter().map(|i| format!("{}: {FILL_IN}", plain(i))).collect::<Vec<_>>().join(" | ");
     format!("{tower} review flag {key} escalate checked \"{lines}\" (or clear, the same way, when the diff doesn't do it), or: {tower} review flag {key} escalate real \"<which one, and why>\"")
 }
 
@@ -375,7 +378,7 @@ fn lines_of(items: &[&str], text: &str) -> Result<Vec<Line>> {
     for (i, (item, _, to)) in at.iter().enumerate() {
         let end = at.get(i + 1).map_or(text.len(), |(_, from, _)| *from);
         let why = text[*to..end.max(*to)].trim_matches(|c: char| c.is_whitespace() || matches!(c, '|' | ';' | ',' | '-' | '"' | '\u{201c}' | '\u{201d}'));
-        if why.split_whitespace().count() < 5 {
+        if why.split_whitespace().count() < 5 || why.contains(FILL_IN) {
             bail!("the line on \u{201c}{item}\u{201d} doesn't say why it is none of these: {NONE_OF}");
         }
         if let Some(w) = doubt(why) {

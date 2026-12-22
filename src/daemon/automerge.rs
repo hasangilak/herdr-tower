@@ -4460,6 +4460,8 @@ pub(super) mod tests {
             (FONT.to_string(), "no line on \u{201c}a new partner sees the roadmap\u{201d}"),
             ("I looked at both and neither is a problem for dev".into(), "no line on"),
             (format!("{FONT} | a new partner sees the roadmap: fine"), "doesn't say why"),
+            // The command as it was given, not filled in.
+            (format!("{FONT} | a new partner sees the roadmap: <why it is none of these>"), "doesn't say why"),
             (format!("{FONT} | a new partner sees the roadmap: probably only the layout, the rights stay"), "in doubt it is the user's"),
         ] {
             for word in ["checked", "clear"] {
