@@ -18,7 +18,7 @@ fn path() -> PathBuf {
 pub fn hold(on: bool) {
     if on {
         let _ = std::fs::create_dir_all(config::state_dir());
-        let _ = std::fs::write(path(), std::process::id().to_string());
+        let _ = crate::save::whole(path(), std::process::id().to_string());
     } else {
         let _ = std::fs::remove_file(path());
     }

@@ -197,7 +197,7 @@ impl Watches {
     /// A note from the send queue for the brain: through the outbox, so it
     /// waits for a brain that's away and a space out of focus holds it.
     pub fn tell(&self, note: super::sendq::Note) {
-        let space = self.radar.get().and_then(|r| lock(&r.seen).get(&note.session).and_then(|s| s.space.clone()));
+        let space = note.space.or_else(|| self.radar.get().and_then(|r| lock(&r.seen).get(&note.session).and_then(|s| s.space.clone())));
         let p = Pending {
             address: note.session,
             name: note.name,

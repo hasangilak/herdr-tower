@@ -14,6 +14,7 @@ use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::{Sizable as _, v_flex};
 
 use super::home::Once as _;
+use super::keys::Reach as _;
 use super::home::{LINE, SOFT, acts_row, card_box, card_title, mbtn, meta_row};
 use super::{AMBER, Panel, glass};
 use crate::history;
@@ -50,11 +51,15 @@ fn since(ms: u64) -> String {
     }
 }
 
+/// Said of an answer that was taken back (`daemon::asks::Word::why`): its words are the user's own.
+const TAKEN_BACK: &str = "was taken back before it went in";
+
 /// The line on a card asked again: how the last time ended, and when. One that says how long ago
-/// ("Asked again, 3 minutes after you answered: Yes") has its time already.
+/// ("Asked again, 3 minutes after you answered: Yes") has its time already, and an answer that was
+/// taken back needs none.
 fn again_line(why: &str, when: &str) -> String {
     let why = why.trim().trim_end_matches('.');
-    if why.starts_with("Asked again,") { why.to_string() } else { format!("{why} at {when}") }
+    if why.starts_with("Asked again,") || why.contains(TAKEN_BACK) { why.to_string() } else { format!("{why} at {when}") }
 }
 
 impl Panel {
@@ -77,6 +82,8 @@ impl Panel {
         let open = self.hold.field.as_ref().is_some_and(|(i, _)| *i == d.id);
         div()
             .id(SharedString::from(format!("hold-{id}")))
+            .reach()
+            .debug_selector(|| format!("hold-{id}"))
             .flex_none()
             .px(px(9.0))
             .py(px(1.0))
@@ -206,9 +213,13 @@ impl Panel {
         )
     }
 
-    /// The line on a card that came back from hold: why.
-    pub(super) fn back_line(d: &Decision) -> Option<AnyElement> {
-        let line = |text: String| div().text_size(px(12.0)).line_height(px(17.0)).text_color(rgb(AMBER)).child(text).into_any_element();
+    /// The line on a card that came back from hold: why. Of an answer that was taken back, which
+    /// says it again, three lines, and `whole` with the card's Details.
+    pub(super) fn back_line(d: &Decision, whole: bool) -> Option<AnyElement> {
+        let line = |text: String| {
+            let short = !whole && text.contains(TAKEN_BACK);
+            div().text_size(px(12.0)).line_height(px(17.0)).text_color(rgb(AMBER)).when(short, look::lines(3)).child(text).into_any_element()
+        };
         if let Some(b) = d.back.as_ref().filter(|b| !b.why.trim().is_empty()) {
             return Some(line(format!("Back from hold: {}", b.why.trim())));
         }
@@ -276,5 +287,6 @@ mod tests {
     fn a_card_asked_again_says_when_once() {
         assert_eq!(again_line("Asked again, 3 minutes after you answered: Yes", "12:36 PM"), "Asked again, 3 minutes after you answered: Yes");
         assert_eq!(again_line("Asked again: it ended: merged elsewhere.", "12:36 PM"), "Asked again: it ended: merged elsewhere at 12:36 PM");
+        assert_eq!(again_line("Your answer was taken back before it went in: \"Yes.\"", "12:36 PM"), "Your answer was taken back before it went in: \"Yes.\"");
     }
 }

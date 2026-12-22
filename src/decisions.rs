@@ -89,6 +89,9 @@ pub const ACCOUNTS_WHY: &str = "accounts";
 /// (`Book::herdr_hung`): its key, and its `why`.
 pub const HERDR_KEY: &str = "herdr-hung";
 pub const HERDR_WHY: &str = "herdr";
+/// The card saying the Mac's disk is almost full (`Book::disk_full`): its key, and its `why`.
+pub const DISK_KEY: &str = "disk-full";
+pub const DISK_WHY: &str = "disk";
 /// "Always do this?" (`crate::standing`): a card per kind of question
 /// (`always:<kind>`), and its `why`.
 pub const ALWAYS_KEY: &str = "always:";
@@ -438,6 +441,34 @@ pub struct Back {
     pub at_ms: u64,
 }
 
+/// Words the user typed on a card that ask something back (`crate::asked_back`), and what came of it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AskedBack {
+    /// Its number on the card, from 1 (0 while it is still being read).
+    pub n: u32,
+    pub words: String,
+    /// When they were typed; among a card's own it names this one.
+    pub at_ms: u64,
+    /// Still being read: whether they settle the card isn't known yet.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub reading: bool,
+    /// Its card was put on hold while they were read: should they settle it,
+    /// they aren't carried out, however soon the hold is over again.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub stopped: bool,
+    /// A tower has it. (Not yet when the daemon stops: asked again then.)
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub told: bool,
+    /// The answer, once it was put on the card (`tower explain`), by whom, and when.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub answer: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub by: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub answered_ms: Option<u64>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Decision {
@@ -529,6 +560,9 @@ pub struct Decision {
     /// was taken back before it went in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub again: Option<Back>,
+    /// What the user asked back on it, oldest first. The card stays open for it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub asked_back: Vec<AskedBack>,
     /// A merge card: what the user asked to have added to its PRs, as sent
     /// to their sessions (`Act::PrNote`), oldest first. The card stays open.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -575,7 +609,7 @@ pub struct PrNote {
 impl Decision {
     /// `tower raise`d by a brain: not a question's card, nor one of the tower's own.
     pub fn raised_by_a_brain(&self) -> bool {
-        matches!(self.kind, Kind::Raised | Kind::Choice) && ![REOPEN_WHY, ACCOUNTS_WHY, HERDR_WHY, PLAN_WHY, ALWAYS_WHY, CLAUDE_CODE_WHY, "review"].contains(&self.why.as_str())
+        matches!(self.kind, Kind::Raised | Kind::Choice) && ![REOPEN_WHY, ACCOUNTS_WHY, HERDR_WHY, DISK_WHY, PLAN_WHY, ALWAYS_WHY, CLAUDE_CODE_WHY, "review"].contains(&self.why.as_str())
     }
 
     /// Whether the session at `address` asks it, or asked it.
@@ -586,6 +620,22 @@ impl Decision {
     /// Over as answered, but with no answer known: its session only went on.
     pub fn unanswered(&self) -> bool {
         self.state == State::Answered && self.answer.trim().is_empty()
+    }
+
+    /// The card's line says what was asked back on it, and what came of it.
+    /// (Not `back`: that is "Back from hold", and rings the phone.)
+    fn say_asked(&mut self) {
+        if let Some((why, at_ms)) = crate::asked_back::line(&self.asked_back) {
+            (self.back, self.again) = (None, Some(Back { why, at_ms }));
+        }
+    }
+
+    /// The words the user typed on it that are being read now: when (the last
+    /// of them), and what.
+    pub fn being_read(&self) -> Option<(u64, String)> {
+        let read: Vec<&AskedBack> = self.asked_back.iter().filter(|a| a.reading).collect();
+        let at = read.iter().map(|a| a.at_ms).max()?;
+        Some((at, read.iter().map(|a| a.words.as_str()).collect::<Vec<_>>().join(" / ")))
     }
 
     /// On hold: out of the count and never told (see `Hold`).
@@ -720,6 +770,7 @@ impl Decision {
             "hold": self.hold.as_ref().map(|h| json!({ "reason": h.reason, "by": h.by, "since_ms": h.since_ms, "until_prs": h.until_prs })),
             "back": self.back.as_ref().map(|b| json!({ "why": b.why, "at_ms": b.at_ms })),
             "again": self.again.as_ref().map(|b| json!({ "why": b.why, "at_ms": b.at_ms })),
+            "asked_back": self.asked_back.iter().filter(|a| !a.reading).map(|a| json!({ "n": a.n, "words": a.words, "at_ms": a.at_ms, "answer": a.answer, "by": a.by, "answered_ms": a.answered_ms })).collect::<Vec<_>>(),
             "notes": self.notes,
         })
     }
@@ -797,7 +848,7 @@ pub fn rule_for(kind: Kind, why: &str, title: &str, space: Option<&str>, answer:
         return None;
     }
     // What to put back after a restart, and waiting for an account's reset, are asked each time.
-    if why == REOPEN_WHY || why == ACCOUNTS_WHY || why == PLAN_WHY || why == HERDR_WHY || why == ALWAYS_WHY || why == CLAUDE_CODE_WHY {
+    if why == REOPEN_WHY || why == ACCOUNTS_WHY || why == PLAN_WHY || why == HERDR_WHY || why == DISK_WHY || why == ALWAYS_WHY || why == CLAUDE_CODE_WHY {
         return None;
     }
     if always_yours(title) || always_yours(why) || always_yours(answer) {
@@ -1318,6 +1369,47 @@ pub const REVIEW_WAITS: &str = "until its PR's review is over: the merge is aske
 /// settles the waits wholly about it (`settled_by_merge`), just after.
 const CLOSED_GRACE_MS: u64 = 60_000;
 
+/// A wait (`why`: `questions::is_wait`) that is the merge of `repo`#`number`
+/// into its `base` and nothing else, so that its merge card can stand for it:
+/// `asked`, the one thing it asks (of `questions`), and `message`, what its
+/// session wrote.
+/// In a session's own words `merge_ask` reads it; what the brain made of a
+/// turn that may wait is a question, and `only_the_merge` reads that.
+pub fn merge_asked(why: &str, asked: &str, questions: usize, message: &str, repo: &str, number: u64, base: &str) -> bool {
+    if why == crate::questions::DOES_WAIT {
+        return questions <= 1 && only_the_merge(asked, message, repo, number);
+    }
+    merge_ask(asked, message, repo, number, base)
+}
+
+/// The brain's question is wholly the merge of `repo`#`number`: each word of
+/// it is one that "Should PR #12 be merged now?" is made of, and the PR is
+/// that one, named there or else the only one `message` names. Any other
+/// word may ask more than the merge card does ("… or close it?", "… with the
+/// old prices?", "Approve …"): then it keeps a card of its own. A branch is
+/// such a word: "Merge dev into main?" is a release, and "Merge main into PR
+/// #12?" brings the PR up to date.
+fn only_the_merge(asked: &str, message: &str, repo: &str, number: u64) -> bool {
+    const WORDS: &[&str] = &[
+        "merge", "merged", "pr", "pull", "request", "it", "this", "the", "now", "please", "should", "shall", "can", "could", "may", "will", "i", "we", "you", "be",
+    ];
+    let ours = |t: &str| {
+        let links = crate::prs::links(t);
+        let mut n = pr_numbers(t);
+        n.extend(links.iter().map(|(_, n)| *n));
+        (!n.is_empty()).then(|| n.iter().all(|n| *n == number) && links.iter().all(|(r, _)| r.eq_ignore_ascii_case(repo)))
+    };
+    // (Cut short: what it asks may be in the rest.)
+    if asked.contains('…') || !ours(asked).or_else(|| ours(message)).unwrap_or(false) {
+        return false;
+    }
+    let (n, short) = (format!("#{number}"), repo.rsplit('/').next().unwrap_or(repo).to_lowercase());
+    let low = asked.to_lowercase().replace(&format!("https://github.com/{}/pull/{number}", repo.to_lowercase()), &n);
+    let plain = low.replace(&format!("{}{n}", repo.to_lowercase()), &n).replace(&format!("{short}{n}"), &n);
+    let mut words = plain.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).peekable();
+    plain.contains("merge") && words.peek().is_some() && words.all(|w| WORDS.contains(&w) || w.parse() == Ok(number))
+}
+
 /// A "waits for you" ask that is the merge of `repo`#`number`, and only
 /// that (`merge_request`): what it asks (`request`: its title and
 /// questions) is a merge ask ("#41 is waiting for your merge", "once you
@@ -1327,16 +1419,159 @@ const CLOSED_GRACE_MS: u64 = 60_000;
 /// the only one its message names. When unsure, it isn't: a merge ask shown
 /// is a bother, one swallowed is lost. The tower's hold of a wait under
 /// review, its fold into the merge card and the merge's settling all read
-/// it this way.
-pub fn merge_ask(request: &str, message: &str, repo: &str, number: u64) -> bool {
-    if !merge_request(request) {
+/// it this way. What is merged is that PR itself, into its `base`
+/// (`merges_a_pr`): "merge dev into main" is a release, though the message
+/// names no PR but this one.
+pub fn merge_ask(request: &str, message: &str, repo: &str, number: u64, base: &str) -> bool {
+    if !merge_request(request) || !merges_a_pr(request, base) {
         return false;
     }
     let names = |t: &str| crate::daemon::asks::names_pr(t, repo, number);
     if !pr_numbers(request).is_empty() || !crate::prs::links(request).is_empty() {
         return names(request);
     }
-    merge_target(message) == Some(number) && names(message)
+    merge_target(message) == Some(number) && names(message) && !branch_into_branch(message)
+}
+
+/// Branches that others are merged into, by the names they usually have.
+const BRANCHES: &[&str] = &["main", "master", "dev", "develop", "development", "stage", "staging", "stable", "trunk", "prod", "production"];
+
+/// `text` as words in lower case, "#12", "acme/shop#12" and "release/2.1"
+/// whole; true for one that a comma, a bracket or a sentence's end follows.
+fn merge_words(text: &str) -> Vec<(String, bool)> {
+    text.to_lowercase()
+        .replace(['\u{2019}', '\u{2018}'], "'")
+        .replace(['\u{2192}', '\u{279c}'], " into ")
+        .replace("->", " into ")
+        .replace('(', " ")
+        .split_whitespace()
+        .filter_map(|w| {
+            let bare = w.trim_matches(|c: char| !c.is_alphanumeric() && c != '#');
+            let bare = bare.strip_suffix("'s").unwrap_or(bare);
+            (!bare.is_empty()).then(|| (bare.to_string(), w.ends_with([',', ';', ':', ')', '.', '!', '?'])))
+        })
+        .collect()
+}
+
+/// A word that names a PR: "#12", "acme/shop#12", its link.
+fn is_pr_word(w: &str) -> bool {
+    w.contains("/pull/") || w.rsplit_once('#').is_some_and(|(_, n)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// Where what is merged goes, when word `i` says so ("into the main", "in
+/// main"): the word that names it.
+fn goes_into(words: &[(String, bool)], i: usize) -> Option<&str> {
+    let to = |w: &str| BRANCHES.contains(&w) || is_pr_word(w);
+    let next = words.get(i + 1..)?.iter().map(|(w, _)| w.as_str()).find(|w| !["the", "its", "our", "your", "den", "dem", "das", "pr", "branch"].contains(w))?;
+    match words[i].0.as_str() {
+        "into" | "onto" => Some(next),
+        // ("in" and "to" say much else: only before a branch's name.)
+        "in" | "to" | "nach" | "auf" if to(next) => Some(next),
+        _ => None,
+    }
+}
+
+/// `text` speaks of a branch merged into what `to` says ("dev into main",
+/// "dev nach main"), as something to do ("merged dev into main" is over) and
+/// not as what a PR is ("#41 (dev into main)", "#41 from dev into main").
+fn branch_into(text: &str, to: impl Fn(&str) -> bool) -> bool {
+    let words = merge_words(text);
+    let w = |i: Option<usize>| i.and_then(|i| words.get(i)).map_or("", |(w, _)| w.as_str());
+    (0..words.len()).any(|i| {
+        let from = BRANCHES.contains(&w(Some(i))) && !words[i].1;
+        let before = i.checked_sub(1).filter(|_| w(i.checked_sub(1)) != "from").or(i.checked_sub(2));
+        from && goes_into(&words, i + 1).is_some_and(&to) && !is_pr_word(w(before)) && !["merged", "gemergt"].contains(&w(before))
+    })
+}
+
+/// One branch into another: a release, or what goes with one.
+pub fn branch_into_branch(text: &str) -> bool {
+    branch_into(text, |to| BRANCHES.contains(&to))
+}
+
+/// `sentence`, in which something waits for the user, is about a merge that
+/// no PR's merge card asks: of a branch into another or into a PR ("dev into
+/// main", "main into #12"), or, with no PR named, of a branch ("your merge of
+/// dev"), or it is a branch or a release that waits.
+pub fn no_prs_merge(sentence: &str) -> bool {
+    let words = merge_words(sentence);
+    let is = |i: usize, w: &str| words[i].0 == w;
+    // What "waits": said before it, and not in passing ("the fix for the release waits …").
+    let waits = (0..words.len()).find(|i| is(*i, "waits") || is(*i, "wartet")).unwrap_or(0);
+    let subject = |i: usize| {
+        let before = words[..i].iter().rev().map(|(w, _)| w.as_str()).find(|w| !["the", "this", "a", "das", "dieses"].contains(w));
+        i < waits && !before.is_some_and(|w| ["into", "onto", "in", "to", "on", "from", "with", "against", "of", "for", "before", "after", "vor", "nach", "auf", "von"].contains(&w))
+    };
+    let named = words.iter().any(|(w, _)| is_pr_word(w));
+    branch_into(sentence, |to| BRANCHES.contains(&to) || is_pr_word(to) || to == "it")
+        || (!named
+            && (0..words.len()).any(|i| {
+                let branch = BRANCHES.contains(&words[i].0.as_str());
+                let of_it = branch && i > 1 && (is(i - 1, "of") || is(i - 1, "von")) && is(i - 2, "merge");
+                // ("Dev is ready and waits", not "the dev check waits".)
+                let itself = branch && words.get(i + 1).is_some_and(|(w, _)| ["is", "waits", "has", "still", "now", "also", "ist", "wartet", "hat"].contains(&w.as_str()));
+                of_it || (subject(i) && (is(i, "release") || itself))
+            }))
+}
+
+/// What `request` asks merged is a PR, into the branch it was made for: after
+/// "merge" stands the PR ("it", "#41", "the PR") or nothing, and where it
+/// goes, if that is said, is `base`. Not a branch ("your merge of dev",
+/// "dev waits for your merge"), not something else by name, nothing that goes
+/// into the PR ("merge main into it"), and no release for a PR that isn't one.
+fn merges_a_pr(request: &str, base: &str) -> bool {
+    const PR: &[&str] = &["it", "them", "both", "pr", "prs"];
+    // Alone, or after a number, they mean what was named before.
+    const NAMED: &[&str] = &["this", "that", "these", "those", "one", "two", "three"];
+    // What stands after what is merged.
+    const AFTER: &[&str] = &[
+        "into", "onto", "in", "to", "on", "at", "as", "is", "are", "now", "today", "tonight", "tomorrow", "first", "next", "again", "when", "whenever", "once", "after", "afterwards", "before", "if", "and", "then",
+        "so", "but", "or", "because", "while", "until", "since", "with", "via", "by", "through", "please", "here", "there", "only", "yourself", "yours", "cleanly", "whichever", "i", "i'll", "we", "we'll",
+    ];
+    // "Your merge decision", "its merge card": no merge of anything.
+    const ABOUT: &[&str] = &["card", "cards", "decision", "decisions", "button", "queue", "conflict", "conflicts", "commit", "commits", "itself"];
+    let base = base.to_lowercase();
+    if branch_into_branch(request) {
+        return false;
+    }
+    request.split_inclusive(['?', '!', ';', '\n']).flat_map(|s| s.split_inclusive(". ")).all(|sentence| {
+        let words = merge_words(sentence);
+        let named = words.iter().any(|(w, _)| is_pr_word(w));
+        let merge = |w: &str| matches!(w, "merge" | "merging");
+        words.iter().enumerate().all(|(i, (w, ends))| {
+            let next = words.get(i + 1).map_or("", |(w, _)| w.as_str());
+            let before = i.checked_sub(1).map_or("", |b| words[b].0.as_str());
+            let asked_of = words[i + 1..].iter().any(|(w, _)| merge(w));
+            match w.as_str() {
+                // "The dev merge": of that branch.
+                w if merge(w) && before.rsplit('-').next().is_some_and(|b| BRANCHES.contains(&b)) && !words[i - 1].1 => false,
+                w if merge(w) && !ends && !ABOUT.contains(&next) => {
+                    let rest = &words[i + 1..];
+                    let end = rest.iter().position(|(_, ends)| *ends).map_or(rest.len(), |e| e + 1);
+                    // ("Your merge" is of what "of" says; "the deploy after your merge starts …" says nothing more of it.)
+                    let noun = w == "merge" && ["your", "the", "that", "this", "its"].contains(&before) && !["of", "from"].contains(&next);
+                    let mut what: Vec<&str> = rest[..end].iter().map(|(w, _)| w.as_str()).take_while(|w| !noun && !AFTER.contains(w)).collect();
+                    // ("Merging it deploys production": the PR is said, what follows is what comes of it.)
+                    if let Some(said) = what.iter().position(|w| ["it", "them", "both"].contains(w) || is_pr_word(w)) {
+                        what.truncate(said + 1);
+                    }
+                    let pr = what.last().is_none_or(|last| NAMED.contains(last)) || what.iter().any(|w| PR.contains(w) || is_pr_word(w));
+                    // Where it goes is said there.
+                    // (Right after it, or a word later: "merge them all into dev", "merge it now into dev".)
+                    let to = (what.len()..end.min(what.len() + 3)).filter(|k| *k == what.len() || matches!(rest[*k].0.as_str(), "into" | "onto")).find_map(|k| goes_into(&words, i + 1 + k));
+                    pr && !what.iter().any(|w| BRANCHES.contains(w)) && to.is_none_or(|to| to == base || to == "base")
+                }
+                // "Dev waits for your merge."
+                w if asked_of && !ends && BRANCHES.contains(&w) => {
+                    ["into", "onto", "in", "to", "on", "from", "with", "against", "behind", "of", "for", "nach", "auf", "von"].contains(&before)
+                        || !["is", "waits", "has", "needs", "stays", "still", "also", "now", "can", "must", "branch"].contains(&next)
+                }
+                // A release, and this PR isn't one.
+                "release" if asked_of => named || crate::prs::is_prod(&base),
+                _ => true,
+            }
+        })
+    })
 }
 
 /// What a wait asks is the user's merge and nothing else: one of its parts
@@ -1457,6 +1692,7 @@ fn merge_target(message: &str) -> Option<u64> {
 pub struct AtReview {
     pub repo: String,
     pub number: u64,
+    pub base: String,
     pub space: Option<String>,
 }
 
@@ -1807,6 +2043,99 @@ impl Book {
         }
     }
 
+    /// The user typed `words` on `id`, and they are being read: until it is
+    /// known whether they settle it, it is shown as one whose answer goes in
+    /// (a merge card stays as it is: words never close it). When they were
+    /// typed, which names this reading; words typed before and still being
+    /// read are over (not on a merge card: each says something of its own there).
+    pub fn read_words(&mut self, id: &str, words: &str, now: u64) -> Option<u64> {
+        let d = self.open.iter_mut().find(|d| d.id == id)?;
+        if d.kind != Kind::Merge {
+            d.asked_back.retain(|a| !a.reading);
+        }
+        let at_ms = d.asked_back.last().map_or(now, |a| now.max(a.at_ms + 1));
+        d.asked_back.push(AskedBack { words: words.trim().to_string(), at_ms, reading: true, ..Default::default() });
+        if d.kind != Kind::Merge {
+            d.state = State::Answering;
+        }
+        Some(at_ms)
+    }
+
+    /// The words typed on `id` at `at` were read: they settle it (`settle`:
+    /// they are carried out now), or ask something back and the card waits for
+    /// that. None: the card is over, or the user did something else with it
+    /// meanwhile. Put on hold since they typed them, nothing is carried out,
+    /// and the card says so; what they asked is still asked.
+    pub fn words_read(&mut self, id: &str, at: u64, settle: bool) -> Option<Decision> {
+        let d = self.open.iter_mut().find(|d| d.id == id)?;
+        let i = d.asked_back.iter().position(|a| a.reading && a.at_ms == at)?;
+        if d.kind != Kind::Merge {
+            d.state = State::Open;
+        }
+        if settle {
+            let a = d.asked_back.remove(i);
+            if a.stopped {
+                (d.back, d.again) = (None, Some(Back { why: crate::asked_back::held_line(&a.words), at_ms: at }));
+                return None;
+            }
+        } else {
+            let n = d.asked_back.iter().map(|a| a.n).max().unwrap_or(0) + 1;
+            let a = &mut d.asked_back[i];
+            (a.reading, a.n) = (false, n);
+            d.say_asked();
+        }
+        Some(d.clone())
+    }
+
+    /// A tower has the question that was typed on `id` at `at`.
+    pub fn asked_on(&mut self, id: &str, at: u64) {
+        if let Some(a) = self.open.iter_mut().find(|d| d.id == id).and_then(|d| d.asked_back.iter_mut().find(|a| a.at_ms == at)) {
+            a.told = true;
+        }
+    }
+
+    /// The user did something else with `id` while their words were being
+    /// read: those are over. False: none were.
+    pub fn stop_reading(&mut self, id: &str) -> bool {
+        let Some(d) = self.open.iter_mut().find(|d| d.id == id && d.asked_back.iter().any(|a| a.reading)) else { return false };
+        d.asked_back.retain(|a| !a.reading);
+        if d.kind != Kind::Merge {
+            d.state = State::Open;
+        }
+        true
+    }
+
+    /// The words being read on `id` were taken back, and not by the user's own
+    /// tap: the card says so (`why`), unless a question of theirs waits on it.
+    pub fn say_taken(&mut self, id: &str, why: &str, now: u64) {
+        if self.open.iter().any(|d| d.id == id && !d.asked_back.iter().any(|a| !a.reading && a.answer.is_empty())) {
+            self.say_on(id, why, now);
+        }
+    }
+
+    /// The words that were being read when the daemon stopped, and the
+    /// questions no tower had by then: (card, when they were typed) each.
+    pub fn unasked(&self) -> Vec<(String, u64)> {
+        self.open.iter().flat_map(|d| d.asked_back.iter().filter(|a| a.reading || !a.told && a.answer.is_empty()).map(|a| (d.id.clone(), a.at_ms))).collect()
+    }
+
+    /// Question `n` that the user asked back on `id` is answered by `by`: on
+    /// the card, with when. An answer to one that has one takes its place.
+    pub fn explain(&mut self, id: &str, n: u32, answer: &str, by: &str, now: u64) -> Option<Decision> {
+        let d = self.open.iter_mut().find(|d| d.id == id)?;
+        let a = d.asked_back.iter_mut().find(|a| !a.reading && a.n == n)?;
+        (a.answer, a.by, a.answered_ms, a.told) = (answer.trim().to_string(), by.trim().to_string(), Some(now), true);
+        d.say_asked();
+        Some(d.clone())
+    }
+
+    /// A line of its own on the open card `id` (`Decision::again`).
+    pub fn say_on(&mut self, id: &str, why: &str, now: u64) {
+        if let Some(d) = self.open.iter_mut().find(|d| d.id == id) {
+            (d.back, d.again) = (None, Some(Back { why: why.trim().to_string(), at_ms: now }));
+        }
+    }
+
     /// Who is answering `id` (`Decision::by`), kept as it closes.
     pub fn note_by(&mut self, id: &str, by: &str) {
         if let Some(d) = self.open.iter_mut().find(|d| d.id == id) {
@@ -1972,7 +2301,7 @@ impl Book {
                 d.tabs = lead.tabs;
                 d.question_id = lead.who.question_id.clone();
             }
-            d.state = if mine.iter().any(|a| a.answering) { State::Answering } else { State::Open };
+            d.state = if mine.iter().any(|a| a.answering) || d.asked_back.iter().any(|a| a.reading && !a.stopped) { State::Answering } else { State::Open };
             if d.sessions.is_empty() {
                 // An answer was going in: never one nobody answered (`unanswered`).
                 if answering && d.answer.is_empty() {
@@ -1989,17 +2318,17 @@ impl Book {
         ch
     }
 
-    /// The PRs a wait asks the user to merge (`merge_ask`), of `prs` (repo,
-    /// number, space): those in the wait's space. Its message may name
+    /// The PRs a wait asks the user to merge (`merge_asked`), of `prs` (repo,
+    /// number, base, space): those in the wait's space. Its message may name
     /// more than one ("release PR #41 … after #12 went out").
-    fn merge_wait_prs<'a, T>(d: &Decision, prs: &'a [T], of: impl Fn(&T) -> (&str, u64, Option<&str>)) -> Vec<&'a T> {
+    fn merge_wait_prs<'a, T>(d: &Decision, prs: &'a [T], of: impl Fn(&T) -> (&str, u64, &str, Option<&str>)) -> Vec<&'a T> {
         if d.kind != Kind::Question || !crate::questions::is_wait(&d.why) {
             return vec![];
         }
         prs.iter()
             .filter(|p| {
-                let (repo, n, space) = of(p);
-                space_part(space) == space_part(d.space.as_deref()) && merge_ask(&d.title, d.read(), repo, n)
+                let (repo, n, base, space) = of(p);
+                space_part(space) == space_part(d.space.as_deref()) && merge_asked(&d.why, &d.title, d.tabs, d.read(), repo, n, base)
             })
             .collect()
     }
@@ -2011,7 +2340,7 @@ impl Book {
     fn hold_merge_waits(&mut self, now: u64) {
         let at = std::mem::take(&mut self.at_review);
         for d in self.open.iter_mut().filter(|d| d.hold.is_none()) {
-            let Some(p) = Self::merge_wait_prs(d, &at, |p| (p.repo.as_str(), p.number, p.space.as_deref())).into_iter().next() else { continue };
+            let Some(p) = Self::merge_wait_prs(d, &at, |p| (p.repo.as_str(), p.number, p.base.as_str(), p.space.as_deref())).into_iter().next() else { continue };
             d.hold = Some(Hold { reason: REVIEW_WAITS.into(), by: "tower".into(), since_ms: now, until_prs: vec![], weighed: vec![], seen: d.seen(), expires_ms: None });
             self.review_held.push((d.id.clone(), format!("{}#{}", p.repo, p.number)));
         }
@@ -2028,7 +2357,7 @@ impl Book {
         let in_card = |b: &Book, key: &str| b.open.iter().any(|m| m.kind == Kind::Merge && m.prs.iter().any(|r| r.key.eq_ignore_ascii_case(key)));
         let mut back = vec![];
         for d in self.open.iter().filter(|d| d.hold.as_ref().is_some_and(|h| h.by == "tower" && h.reason == REVIEW_WAITS)) {
-            let named = Self::merge_wait_prs(d, prs, |p| (p.repo.as_str(), p.number, p.space.as_deref()));
+            let named = Self::merge_wait_prs(d, prs, |p| (p.repo.as_str(), p.number, p.base.as_str(), p.space.as_deref()));
             // Merged a moment ago: its merge settles it (`settled_by_merge`). One closed unmerged comes back at once.
             let just_closed = |p: &Pr| p.state == "merged" && p.closed_ms.is_some_and(|c| now.saturating_sub(c) < CLOSED_GRACE_MS);
             if named.iter().any(|p| (p.open() && p.under_review()) || in_card(self, &p.key()) || just_closed(p)) {
@@ -2114,7 +2443,7 @@ impl Book {
             ch.closed.extend(if state == State::Answered { self.answered(&id, "merged", now) } else { self.close(&id, state, now) });
         }
         // Waits that ask a merge: held while its PR's review is at work, back when it is over without a card.
-        self.at_review = prs.iter().filter(|p| p.open() && p.under_review()).map(|p| AtReview { repo: p.repo.clone(), number: p.number, space: p.space.clone() }).collect();
+        self.at_review = prs.iter().filter(|p| p.open() && p.under_review()).map(|p| AtReview { repo: p.repo.clone(), number: p.number, base: p.base.clone(), space: p.space.clone() }).collect();
         self.hold_merge_waits(now);
         self.free_merge_waits(prs, now);
         self.settle_merge_raises(prs, now, &mut ch);
@@ -2251,6 +2580,12 @@ impl Book {
     /// closed: an open one stops).
     pub fn herdr_hung(&mut self, card: Option<crate::failover::Card>, now: u64) -> Option<Raised> {
         self.own_card(HERDR_KEY, HERDR_WHY, card, now)
+    }
+
+    /// The card saying the Mac's disk is almost full (`crate::disk`), as it
+    /// should stand now (None: there is room again, an open one stops).
+    pub fn disk_full(&mut self, card: Option<crate::failover::Card>, now: u64) -> Option<Raised> {
+        self.own_card(DISK_KEY, DISK_WHY, card, now)
     }
 
     /// "Always do this?" for the kind of question `kind`.
@@ -2678,6 +3013,13 @@ impl Book {
         until.retain(|u| !own.contains(u));
         d.hold = Some(Hold { reason, by: by.trim().to_string(), since_ms: now, until_prs: until, weighed: vec![], seen: d.seen(), expires_ms: None });
         d.back = None;
+        // Words typed on it are still being read: nothing of them goes in now (`words_read`).
+        for a in d.asked_back.iter_mut().filter(|a| a.reading) {
+            a.stopped = true;
+            if d.state == State::Answering {
+                d.state = State::Open;
+            }
+        }
         Ok(d.clone())
     }
 
@@ -3078,8 +3420,8 @@ pub fn act(d: &Decision, body: &Value, submit: bool) -> Result<Act> {
             };
             Ok(Act::ClaudeCode { version, look, label })
         }
-        // Herdr not answering: the user restarts it; nothing is sent, nothing done.
-        Kind::Choice if d.why == HERDR_WHY => {
+        // Herdr not answering, a disk almost full: the user sees to it; nothing is sent, nothing done.
+        Kind::Choice if d.why == HERDR_WHY || d.why == DISK_WHY => {
             let label = match (choice, other) {
                 (Some(n), _) => option(n)?.label.trim().to_string(),
                 (None, Some(text)) => text.to_string(),
@@ -3626,6 +3968,139 @@ mod tests {
         // Only what the brain raised: a blocked session's decision isn't one.
         b.blocked(Some("search-llm".into()), Who::new("t12t", "sooner"), "Asks to edit its Claude notes", 5 * MIN);
         assert_eq!(b.waits_on_raised("t12t", 5 * MIN), None);
+    }
+
+    /// A session waits for the merge of a PR: only when that PR is what is
+    /// merged, into its own base. A branch into a branch (a release) or into
+    /// the PR is another merge, though the message names this PR alone.
+    #[test]
+    fn a_wait_is_a_prs_merge_only_when_that_pr_is_what_is_merged() {
+        const ONE: &str = "PR #12 has the price list: https://github.com/acme/shop/pull/12";
+        let is = |asks: &str, base: &str| merge_asked(questions::WAITS, asks, 1, &format!("{ONE}\n\n{asks}"), "acme/shop", 12, base);
+        for (asks, base) in [
+            ("Please merge #12.", "dev"),
+            ("Please merge #12 into dev.", "dev"),
+            ("Please merge PR #12 into main.", "main"),
+            ("Bitte merge #12.", "dev"),
+            ("It is ready for you to merge into dev.", "dev"),
+            ("PR #12 into release/2.1 is waiting for your merge into release/2.1.", "release/2.1"),
+            ("Waiting for you to merge this one.", "dev"),
+            ("It's waiting for your merge decision, and the tower shows its merge card.", "dev"),
+            ("I merged main into it, so it's ready for your merge.", "dev"),
+            ("#12 is waiting for your merge, and prod is still on the old prices until then.", "dev"),
+            ("Once you merge it, the merge itself starts the deploy.", "dev"),
+            ("PR #12 is ready for you to merge, and merging it deploys production.", "main"),
+            ("Please merge it now into dev.", "dev"),
+            ("The release, PR #12 (dev into main), is waiting for your merge.", "main"),
+            ("Release PR #12 from dev into main is ready for your merge.", "main"),
+            ("The release #12 (dev \u{2192} main) waits for your merge.", "main"),
+            ("The release is waiting for your merge.", "main"),
+        ] {
+            assert!(is(asks, base), "its merge: {asks}");
+        }
+        for asks in [
+            "Please merge dev into main.",
+            "Waiting for you to merge dev into main.",
+            "Once you merge main into it, I go on.",
+            "You can merge dev into main now.",
+            "It waits for your merge of dev into main.",
+            "It waits for your merge of dev.",
+            "Waiting for your merge: dev \u{2192} main.",
+            "Waiting for your merge from dev into main.",
+            "Waiting for your dev merge.",
+            "Waiting for your dev-to-main merge.",
+            "Please merge the dev branch.",
+            "Please merge main into PR #12.",
+            "Please merge main into #12.",
+            "Dev is waiting for your merge.",
+            "Dev is ready and waits for your merge into main.",
+            "#12 is in, and dev into main is waiting for your merge.",
+            "The release branch is ready for you to merge.",
+            "Please merge #12 and dev into main.",
+            "Please merge the new shop name.",
+            "Please merge #12 into staging.",
+            "Please merge it now into staging.",
+            "Bitte merge #12 in staging.",
+            "Bitte merge dev in main.",
+            "Bitte merge main in #12.",
+        ] {
+            for base in ["dev", "main"] {
+                assert!(!is(asks, base) || (base == "main" && asks.starts_with("The release branch")), "another merge, #12 into {base}: {asks}");
+            }
+        }
+        // "The release" is this PR only when it goes to production; into another branch than its own it is another merge.
+        assert!(!is("The release is waiting for your merge.", "dev"));
+        assert!(!is("#12 is waiting for your merge into main.", "dev"));
+        // What it asks names no merge but its own, and the message says it is the release's.
+        assert!(!merge_asked(questions::WAITS, "Over to you for the merge now.", 1, "#12 is in dev. Next is dev into main. Over to you for the merge now.", "acme/shop", 12, "dev"));
+        assert!(merge_asked(questions::WAITS, "Over to you for the merge now.", 1, "I merged main into dev, then into #12. Over to you for the merge now.", "acme/shop", 12, "dev"));
+    }
+
+    /// "… waits for your …" is heard for a merge that no merge card asks, and
+    /// for nothing else: a PR's merge has its card, and the rest mostly says
+    /// again what was asked before, or stands beside the question itself.
+    #[test]
+    fn what_waits_for_the_user_is_heard_for_a_release_and_not_said_twice_for_a_pr() {
+        for heard in [
+            "It waits for your merge of dev into main.",
+            "It waits for your merge of dev.",
+            "Dev is ready and waits for your merge into main.",
+            "The release waits for your go.",
+            "The release waits for you.",
+            "The next step waits for you: merge main into #12.",
+            "Das Release wartet auf dich.",
+            "Dev wartet auf deinen Merge nach main.",
+        ] {
+            assert!(questions::waits_for_user(heard).is_some(), "nobody hears of it: {heard}");
+        }
+        for not in [
+            "PR #12 still waits for your merge and the deploy label.",
+            "Release PR #12 is still open and waits for your merge.",
+            "The PR into dev waits for your merge.",
+            "The PR still waits for your merge and the deploy label, then the dev smoke test.",
+            "The dev check waits for your merge, and the fix for the release waits for your look.",
+            "Nothing runs before Monday, and step 2 waits for your go.",
+            "Some sentences no longer make a card, for example \"#13 waits for your yes\".",
+            "Nothing waits for you: the release is out.",
+            "Nichts wartet auf dich, dev ist in main gemergt.",
+        ] {
+            assert_eq!(questions::waits_for_user(not), None, "{not}");
+        }
+        // The question beside it is what is asked.
+        let both = "Step 2 waits for your go. Should I keep the old prices or drop them?";
+        assert_eq!(questions::waits_for_user(both), None);
+        assert!(questions::turn_question("t1", "web", both, "").is_some_and(|q| q.title.contains("old prices")));
+    }
+
+    /// What the brain asks for a turn that may wait goes into the merge card
+    /// only when no word of it is more than that merge.
+    #[test]
+    fn only_a_question_made_of_nothing_but_the_merge_goes_into_its_card() {
+        const ONE: &str = "PR #12 is ready: https://github.com/acme/shop/pull/12";
+        let is = |asked: &str, message: &str| merge_asked(crate::questions::DOES_WAIT, asked, 1, message, "acme/shop", 12, "main");
+        let merges = ["Merge PR #12?", "Merge PR #12 now?", "Shall I merge #12?", "Should it be merged?", "Merge it?", "Can you merge acme/shop#12, please?", "Merge shop#12?", "Merge https://github.com/acme/shop/pull/12?"];
+        for m in merges {
+            assert!(is(m, ONE), "{m}");
+            assert!(!merge_asked(crate::questions::DOES_WAIT, m, 2, ONE, "acme/shop", 12, "main"), "one of two questions: {m}");
+            assert!(!is(&format!("{m}…"), ONE), "cut short: {m}");
+            // One word more, wherever it stands.
+            for more in ["or", "oder", "close", "without", "not", "don't", "after", "once", "approve", "delete", "production", "tonight", "13", "#13", "yourself", "into", "main", "dev"] {
+                let words: Vec<&str> = m.split(' ').collect();
+                for at in 0..=words.len() {
+                    let mut w = words.clone();
+                    w.insert(at, more);
+                    assert!(!is(&w.join(" "), ONE), "{}", w.join(" "));
+                }
+            }
+        }
+        // Between two branches, or into the PR: another merge, though the message names no PR but this one.
+        for asked in ["Merge dev into main?", "Can dev be merged into main?", "Should main be merged now?", "Merge main into PR #12?", "Merge main into it now?", "Merge PR #12 into dev, main?"] {
+            assert!(!is(asked, ONE), "{asked}");
+        }
+        // It isn't that PR, or can't be told.
+        for (asked, message) in [("Merge it?", "Nothing to do for #12. #13 is ready."), ("Merge it?", "It is ready."), ("Merge #1?", ONE), ("Merge #120?", ONE), ("Merge https://github.com/acme/docs/pull/12?", ONE), ("Approve it?", ONE), ("Now?", ONE), ("", ONE)] {
+            assert!(!is(asked, message), "{asked} | {message}");
+        }
     }
 
     #[test]
@@ -4822,7 +5297,7 @@ mod tests {
             assert!(!b.find(&id).unwrap().held(), "{why}: shown");
         }
         // Held: the merge alone, with what the session does after it.
-        for request in ["Still waiting on you: merging #41 into the trunk, then I ship the sandbox build.", "Over to you for the merge of #41; after that I keep an eye on the sandbox.", ask] {
+        for request in ["Still waiting on you: merging #41 into dev, then I ship the sandbox build.", "Over to you for the merge of #41; after that I keep an eye on the sandbox.", ask] {
             let (b, id) = held_in(&[under(41)], request, SHOP);
             assert!(b.find(&id).unwrap().held(), "{request}: held");
         }

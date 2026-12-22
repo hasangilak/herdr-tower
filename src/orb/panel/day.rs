@@ -13,6 +13,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, Context, FontWeight, SharedString, Window, div, px};
 
 use super::home::{CARD, LINE, SOFT, sign};
+use super::keys::Reach as _;
 use super::{AMBER, CYAN, DONE, Panel, card, clock, day_label};
 use crate::history::{self, Entry};
 use crate::orb::look::{self, fill, glass, rgb, rgba, track};
@@ -28,6 +29,7 @@ pub(super) struct DayUi {
     pub scroll: gpui::ScrollHandle,
     /// The space showing in the full window, and how far its view is scrolled.
     space: (String, gpui::ScrollHandle),
+    pub answers: gpui::ScrollAnchor,
     pub moving: gpui::ScrollAnchor,
     pub finished: gpui::ScrollAnchor,
 }
@@ -35,7 +37,8 @@ pub(super) struct DayUi {
 impl Default for DayUi {
     fn default() -> Self {
         let scroll = gpui::ScrollHandle::new();
-        Self { moving: gpui::ScrollAnchor::for_handle(scroll.clone()), finished: gpui::ScrollAnchor::for_handle(scroll.clone()), scroll, space: Default::default() }
+        let anchor = || gpui::ScrollAnchor::for_handle(scroll.clone());
+        Self { answers: anchor(), moving: anchor(), finished: anchor(), scroll, space: Default::default() }
     }
 }
 
@@ -250,12 +253,12 @@ impl Panel {
         finished(&self.entries, &self.tower.read(cx).prs, history::now_ms())
     }
 
-    /// "3 moving · 5 finished": what else goes on, each a way to it.
+    /// "3 moving · 1 answer waits · 5 finished": what else goes on, each a way to it.
     pub(super) fn glance(&mut self, missions: &Missions, cx: &mut Context<Self>) -> AnyElement {
         let moving = missions.working();
         let done: usize = self.finished_now(cx).iter().map(Finished::count).sum();
         let word = |id: &'static str, text: String| {
-            div().id(id).flex_none().cursor_pointer().rounded(px(6.0)).hover(|s| s.text_color(glass().text)).child(text)
+            div().id(id).reach().flex_none().cursor_pointer().rounded(px(6.0)).hover(|s| s.text_color(glass().text)).child(text)
         };
         let mut row = h_flex().gap(px(6.0)).items_center();
         row = match moving {
@@ -268,6 +271,12 @@ impl Panel {
         // What can't go on by itself is said before what got finished, in amber.
         if let Some(text) = still_words(missions) {
             row = row.child("·").child(div().flex_none().text_color(rgb(AMBER)).child(text));
+        }
+        if let Some(text) = self.waits_words(cx) {
+            row = row.child("·").child(word("to-answers", text).debug_selector(|| "to-answers".into()).on_click(cx.listener(|this, _, window, cx| {
+                this.day.answers.scroll_to(window, cx);
+                cx.notify();
+            })));
         }
         if done > 0 {
             row = row.child("·").child(word("to-finished", format!("{done} finished")).on_click(cx.listener(|this, _, window, cx| {
@@ -336,6 +345,7 @@ impl Panel {
             rows = rows.child(
                 h_flex()
                     .id(SharedString::from(format!("moving-{}", m.name)))
+                    .reach()
                     .w_full()
                     .gap(px(9.0))
                     .items_start()
@@ -399,6 +409,7 @@ impl Panel {
             rows = rows.child(
                 h_flex()
                     .id(SharedString::from(key.clone()))
+                    .reach()
                     .w_full()
                     .gap(px(9.0))
                     .items_start()
@@ -429,6 +440,7 @@ impl Panel {
                             .children(changes.into_iter().map(|(n, title, url)| {
                                 h_flex()
                                     .id(SharedString::from(format!("{key}-{n}")))
+                                    .reach()
                                     .w_full()
                                     .gap(px(7.0))
                                     .items_start()
@@ -461,6 +473,7 @@ impl Panel {
     pub(super) fn more_line(&mut self, key: &'static str, all: bool, more: String, cx: &mut Context<Self>) -> AnyElement {
         div()
             .id(key)
+            .reach()
             .px(px(12.0))
             .py(px(4.0))
             .rounded(px(10.0))
@@ -488,6 +501,7 @@ impl Panel {
             .child(
                 h_flex()
                     .id(key)
+                    .reach()
                     .gap(px(6.0))
                     .px(px(4.0))
                     .py(px(3.0))

@@ -345,7 +345,7 @@ pub fn ask_of(text: &str) -> Option<Ask> {
                 // Beside it: the PR's merge, which is the user's already.
                 None if merges(&ws) && !does_more(&clause) && !names_more(&clause) => ask.merge = true,
                 // "Waiting on you:": the next clause says for what.
-                None if ws.len() <= 5 && !question && questions::asks_the_user(&clause) => {}
+                None if ws.len() <= 5 && !question && questions::hands_over(&clause) => {}
                 None => return None,
             }
         } else if merges(&ws) && ws.iter().any(|w| w == "yours") {
@@ -474,7 +474,7 @@ fn joins_more(ws: &[String]) -> bool {
 
 /// A clause with no `?` that hands the user something.
 fn hands(clause: &str, ws: &[String], acts: Option<(bool, bool)>) -> bool {
-    if questions::asks_the_user(clause) {
+    if questions::hands_over(clause) {
         return true;
     }
     let Some(first) = ws.first() else { return false };
@@ -637,7 +637,7 @@ pub fn asked(set: &QuestionSet) -> Option<Ask> {
                 // (A question's number and report words are read as `ask_of` reads the question itself.)
                 let ws = words(&clause);
                 let acts = acts_in(&ws);
-                if !(question || questions::asks_the_user(&clause)) || tab.question.to_lowercase().contains(&clause) {
+                if !(question || questions::hands_over(&clause)) || tab.question.to_lowercase().contains(&clause) {
                     continue;
                 }
                 let only_merge = acts.is_none() && merges(&ws) && !does_more(&clause);

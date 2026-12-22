@@ -334,7 +334,7 @@ pub fn profile_of(cca: &Path, account: &str) -> Result<Profile> {
     std::fs::create_dir_all(&dir)?;
     let probe = dir.join("claude");
     if std::fs::read_to_string(&probe).ok().as_deref() != Some(PROBE) {
-        std::fs::write(&probe, PROBE)?;
+        crate::save::whole(&probe, PROBE)?;
     }
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o755))?;

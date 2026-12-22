@@ -71,7 +71,12 @@ pub struct Plan {
     pub setup: Setup,
     /// The account as the claude-accounts mod knows it (None: no accounts, plain `claude`).
     pub account: Option<String>,
+    /// The model and effort asked for its sessions (`Ask::model`, `Ask::effort`).
+    pub model: Option<String>,
+    pub effort: Option<String>,
     pub sessions: Vec<Session>,
+    /// Opened though the disk has little room left (`Ask::force`).
+    pub force: bool,
     /// What it chose by itself, for the receipt.
     pub assumed: Value,
     /// The plan it was planned with (`--plan`): each session's first
@@ -115,6 +120,12 @@ pub struct Ask<'a> {
     /// `--needs-mcp`: MCP servers the work needs (with those the goal names:
     /// `crate::mcps::needs_of`); its sessions open on an account that has them.
     pub needs_mcp: &'a [String],
+    /// `--force`: though the disk has little room left (`crate::disk`).
+    pub force: bool,
+    /// `--model`, `--effort`: what its sessions start on (default: the
+    /// sessions' setting, `[sessions] model` and `effort`).
+    pub model: Option<&'a str>,
+    pub effort: Option<&'a str>,
 }
 
 /// One message of the conversation that made a space (the full window's
@@ -233,6 +244,8 @@ pub struct World {
     pub projects: Vec<std::path::PathBuf>,
     /// Every account's MCP servers (`crate::mcps`), as last read.
     pub mcps: crate::mcps::Map,
+    /// What a session starts on when nothing was asked (`[sessions] model`, `effort`).
+    pub session_model: (Option<String>, Option<String>),
 }
 
 /// Words of a goal's first line that say how, not what: "open a session at …".
@@ -675,6 +688,9 @@ pub fn plan_with(goal: &str, ask: &Ask, w: &World) -> Result<Plan> {
         Some(c) if !c.why.is_empty() => (account, format!("{account_why}; {}", c.why)),
         _ => (account, account_why),
     };
+    // What its sessions start on, when it was asked: checked before anything opens.
+    let runs = crate::config::RunsOn::of(w.session_model.clone(), ask.model, ask.effort)?;
+    let (model, effort) = (ask.model.map(String::from), ask.effort.map(String::from));
     let standing = w.standing.iter().any(|s| s.eq_ignore_ascii_case(&space));
     let review = ask.review.unwrap_or_else(|| !w.no_review.iter().any(|s| s.eq_ignore_ascii_case(&space)));
     let mut taken: BTreeSet<String> = w.names.iter().cloned().collect();
@@ -708,6 +724,7 @@ pub fn plan_with(goal: &str, ask: &Ask, w: &World) -> Result<Plan> {
     let mut assumed = json!({
         "setup": setup.name, "setup_why": setup_why,
         "account": account, "account_why": account_why,
+        "model": runs.says(), "model_why": runs.why,
         "name": space, "name_why": name_why,
         "worktrees": sessions.iter().any(|s| s.worktree.is_some()), "worktrees_why": worktrees_why,
     });
@@ -715,7 +732,7 @@ pub fn plan_with(goal: &str, ask: &Ask, w: &World) -> Result<Plan> {
         assumed["mcp_needs"] = json!(needs);
         assumed["mcp_notes"] = json!(c.notes);
     }
-    Ok(Plan { goal, done_when, ticket, repos_from, space, joins, keeps_goal, setup: setup.clone(), account, sessions, assumed, plan: None, review, said: vec![] })
+    Ok(Plan { goal, done_when, ticket, repos_from, space, joins, keeps_goal, setup: setup.clone(), account, model, effort, sessions, force: ask.force, assumed, plan: None, review, said: vec![] })
 }
 
 /// What a session of the plan is asked first: the whole ticket (with its
@@ -845,11 +862,13 @@ pub fn said(r: &Value) -> String {
     }
     let a = &r["assumed"];
     out += &format!(
-        "Assumed: the setup \"{}\" ({}); the account {} ({}); the name \"{}\" ({}); worktrees: {}.{}",
+        "Assumed: the setup \"{}\" ({}); the account {} ({}); {} ({}); the name \"{}\" ({}); worktrees: {}.{}",
         a["setup"].as_str().unwrap_or(""),
         a["setup_why"].as_str().unwrap_or(""),
         a["account"].as_str().unwrap_or("none"),
         a["account_why"].as_str().unwrap_or(""),
+        a["model"].as_str().unwrap_or("the account's own model"),
+        a["model_why"].as_str().unwrap_or(""),
         a["name"].as_str().unwrap_or(""),
         a["name_why"].as_str().unwrap_or(""),
         a["worktrees_why"].as_str().unwrap_or(""),
@@ -885,6 +904,7 @@ fn world() -> Result<World> {
         no_review: kept.missions.iter().filter(|(_, m)| !m.review).map(|(n, _)| n.clone()).collect(),
         projects: crate::projects::candidates(&crate::projects::roots()),
         mcps: crate::mcps::load(),
+        session_model: cfg.sessions.runs_on(),
     })
 }
 
@@ -972,8 +992,16 @@ pub fn open(p: &Plan, by: Option<&str>, each: &mut dyn FnMut(&Value)) -> Result<
         if let Some(a) = &p.account {
             args.extend(["--account".into(), a.clone()]);
         }
+        for (flag, v) in [("--model", &p.model), ("--effort", &p.effort)] {
+            if let Some(v) = v {
+                args.extend([flag.to_string(), v.clone()]);
+            }
+        }
         if let Some(a) = &agenda {
             args.extend(["--agenda".into(), a.clone(), "--title".into(), repo_name(&s.folder)]);
+        }
+        if p.force {
+            args.push("--force".into());
         }
         args.push(instruction(p, s));
         let mut cmd = Command::new(&me);
@@ -1052,6 +1080,9 @@ pub fn world_now() -> Result<World> {
 
 /// What a launch did (or, with `dry_run`, would do): its receipt.
 pub fn launch(goal: &str, ask: &Ask, dry_run: bool) -> Result<Value> {
+    if !dry_run {
+        crate::disk::hold_start(ask.force)?;
+    }
     let mut w = world()?;
     // It needs MCP servers: what the accounts have, read again if it is old.
     if !crate::mcps::needs_of(ask.needs_mcp, goal, &w.mcps).is_empty() {
@@ -1218,6 +1249,7 @@ mod tests {
             no_review: vec![],
             projects: vec![],
             mcps: Default::default(),
+            session_model: (Some("claude-opus-5-6".into()), Some("xhigh".into())),
         };
         let p = plan("  Fix the   login redirect on eyzflow ", None, None, &w).unwrap();
         assert_eq!((p.goal.as_str(), p.space.as_str(), p.joins), ("Fix the login redirect on eyzflow", "fix-login-2", false));
@@ -1232,6 +1264,7 @@ mod tests {
             json!({
                 "setup": "eyzflow + mediaroom on orca", "setup_why": "the first of 2",
                 "account": "orca", "account_why": "the setup's",
+                "model": "Opus 5.6 at xhigh effort", "model_why": "the sessions' setting: none was asked for",
                 "name": "fix-login-2", "name_why": "the goal's first two words, small ones left out; \"fix-login\" is taken",
                 "worktrees": true, "worktrees_why": "one per repo, on a branch of its own",
             })
@@ -1255,7 +1288,7 @@ mod tests {
         assert_eq!((r["done_when"].as_str(), r["repos_from"].as_str()), (Some(""), Some("setup")));
         let text = said(&r);
         assert!(text.starts_with("Would launch \"fix-login-2\": Fix the login redirect on eyzflow\n"), "{text}");
-        assert!(text.contains("Assumed: the setup \"eyzflow + mediaroom on orca\" (the first of 2); the account orca (the setup's); the name \"fix-login-2\"") && text.ends_with("(dry run: nothing was opened)"), "{text}");
+        assert!(text.contains("Assumed: the setup \"eyzflow + mediaroom on orca\" (the first of 2); the account orca (the setup's); Opus 5.6 at xhigh effort (the sessions' setting: none was asked for); the name \"fix-login-2\"") && text.ends_with("(dry run: nothing was opened)"), "{text}");
         // After a launch: what each `tower start` answered, and the request.
         let started = [json!({ "address": "t9", "account": "orca", "worktree": "/x/wt", "branch": "fix-login-2/eyzflow", "port": 3004, "task": "a7.1" }), json!({ "error": "hc run: no" })];
         let r = receipt(&p, &started, Some("a7"), false);
@@ -1369,7 +1402,7 @@ mod tests {
         let w = World { setups: vec![project, setup("other", "default", &["/w"])], accounts: accounts(&["default", "orca"]), worktrees: true, spaces: vec!["msg".into()], ..Default::default() };
         let ticket = "EYZFlow Support – Enable Automatic Message and Reply Translation\n\nAcceptance criteria:\n- Messages show translated";
         let repos = vec![s(&room)];
-        let ask = Ask { repos: &repos, name: Some("msg-translation"), title: Some("Translate support messages"), done_when: Some("both languages show"), account: None, setup: Some("EYZFlow"), plan: None, review: None, story: None, home: None, needs_mcp: &[] };
+        let ask = Ask { repos: &repos, name: Some("msg-translation"), title: Some("Translate support messages"), done_when: Some("both languages show"), account: None, setup: Some("EYZFlow"), plan: None, review: None, story: None, home: None, needs_mcp: &[], force: false, model: None, effort: None };
         let p = plan_with(ticket, &ask, &w).unwrap();
         // Only the repo asked for, though the project has two; its account and its role come with the project.
         assert_eq!((p.sessions.len(), p.sessions[0].folder.as_str(), p.sessions[0].why.as_str()), (1, s(&room).as_str(), "the media backend"));
@@ -1519,11 +1552,59 @@ mod tests {
     }
 
     #[test]
+    fn a_launch_says_what_its_sessions_start_on_and_takes_a_model_of_its_own() {
+        let base = temp("launch-model");
+        let app = base.join("app").to_string_lossy().into_owned();
+        std::fs::create_dir_all(&app).unwrap();
+        let w = World { setups: vec![setup("App", "default", &[&app])], accounts: accounts(&["default"]), session_model: (Some("claude-opus-5-6".into()), Some("xhigh".into())), ..Default::default() };
+        let ask = Ask { setup: Some("App"), ..Default::default() };
+        // None asked: the sessions' setting is `tower start`'s to read, and the receipt says it.
+        let p = plan_with("Tidy the checkout page", &ask, &w).unwrap();
+        assert_eq!((p.model.clone(), p.effort.clone()), (None, None));
+        assert!(said(&receipt(&p, &[], None, true)).contains("; Opus 5.6 at xhigh effort (the sessions' setting"));
+        // Asked: handed to each `tower start`.
+        let p = plan_with("Tidy the checkout page", &Ask { model: Some("claude-fable-5-2"), ..ask }, &w).unwrap();
+        assert_eq!((p.model.as_deref(), p.effort.as_deref(), p.assumed["model"].as_str()), (Some("claude-fable-5-2"), None, Some("Fable 5.2 at xhigh effort")));
+        assert!(plan_with("Tidy the checkout page", &Ask { effort: Some("huge"), ..ask }, &w).is_err(), "before anything opens");
+        // Both commands take them.
+        let l = crate::parse_args(&["tower", "launch", "x", "--model", "opus", "--effort", "max"]);
+        assert!(matches!(l, Ok(crate::Cmd::Launch { model: Some(ref m), effort: Some(ref e), .. }) if m == "opus" && e == "max"));
+        let s = crate::parse_args(&["tower", "start", "--name", "s", "--model", "opus", "--effort", "max", "look"]);
+        assert!(matches!(s, Ok(crate::Cmd::Start { model: Some(ref m), effort: Some(ref e), ref task, .. }) if m == "opus" && e == "max" && task == &["look"]));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn launch_and_start_take_needs_mcp() {
         let launch = crate::parse_args(&["tower", "launch", "x", "--needs-mcp", "figma", "--needs-mcp", "sentry,youtrack"]);
         assert!(matches!(launch, Ok(crate::Cmd::Launch { ref needs_mcp, .. }) if needs_mcp == &["figma", "sentry,youtrack"]));
         assert!(crate::parse_args(&["tower", "launch", "x", "--needs-mcp", "figma", "--draft"]).is_err(), "a draft opens nothing");
         let start = crate::parse_args(&["tower", "start", "--name", "s", "--needs-mcp", "sentry", "look"]);
         assert!(matches!(start, Ok(crate::Cmd::Start { ref needs_mcp, ref task, .. }) if needs_mcp == &["sentry"] && task == &["look"]));
+    }
+
+    #[test]
+    fn what_the_user_asked_for_opens_with_force_though_the_disk_is_tight() {
+        let forced = |a: &[&str]| match crate::parse_args(&["tower"].iter().chain(a).copied().collect::<Vec<_>>()) {
+            Ok(crate::Cmd::Launch { force, .. } | crate::Cmd::Start { force, .. } | crate::Cmd::Dispatch { force, .. }) => force,
+            _ => panic!("{a:?}"),
+        };
+        for a in [vec!["launch", "x"], vec!["start", "--name", "s", "look"], vec!["dispatch", "--json", "{}"]] {
+            assert!(!forced(&a));
+            let at = if a[0] == "start" { 3 } else { a.len() };
+            let with: Vec<&str> = a[..at].iter().chain(&["--force"]).chain(&a[at..]).copied().collect();
+            assert!(forced(&with), "{with:?}");
+        }
+        let plan = |more: &[&str]| crate::plans::parse_args(&["new", "--form", "page", "--draft", "{}", "--ticket-file", "t.md"].iter().chain(more).map(|s| s.to_string()).collect::<Vec<_>>()).unwrap().force;
+        assert!(plan(&["--force"]) && !plan(&[]));
+        // A launch hands it on to each session it starts.
+        let base = temp("launch-force");
+        let app = base.join("app").to_string_lossy().into_owned();
+        std::fs::create_dir_all(&app).unwrap();
+        let w = World { setups: vec![setup("App", "default", &[&app])], accounts: accounts(&["default"]), ..Default::default() };
+        for force in [true, false] {
+            assert_eq!(plan_with("Tidy the checkout page", &Ask { setup: Some("App"), force, ..Default::default() }, &w).unwrap().force, force);
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
