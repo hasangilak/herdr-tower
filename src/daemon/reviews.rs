@@ -478,7 +478,7 @@ impl Reviews {
         let settings = folder.join(".claude/settings.local.json");
         if !settings.exists() {
             std::fs::create_dir_all(folder.join(".claude"))?;
-            std::fs::write(&settings, serde_json::to_vec_pretty(&reviews::reviewer_settings())?)?;
+            crate::save::whole(&settings, serde_json::to_vec_pretty(&reviews::reviewer_settings())?)?;
         }
         let folder_s = folder.to_string_lossy().into_owned();
         let r = {

@@ -23,6 +23,7 @@ mod browsers;
 mod calls;
 mod progress;
 mod relay;
+mod save;
 mod scoring;
 mod chat;
 mod choices;
@@ -2078,7 +2079,7 @@ fn automerge_cmd(action: &str) -> Result<()> {
             bail!("couldn't set [prs] auto_merge_low_risk in {}", path.display());
         }
         std::fs::create_dir_all(config::config_dir())?;
-        std::fs::write(&path, new)?;
+        crate::save::whole(&path, new)?;
     }
     if !std::io::stdout().is_terminal() {
         println!("{}", serde_json::json!({ "auto_merge_low_risk": on, "changed": on != now }));
@@ -2101,7 +2102,7 @@ fn youtrack_cmd(action: &str, args: &[String]) -> Result<()> {
         let new = config::with_table_key(&text, "youtrack", key, &value);
         let read = config::Config::from_text(&new).with_context(|| format!("setting [youtrack] {key}"))?.youtrack;
         std::fs::create_dir_all(config::config_dir())?;
-        std::fs::write(&path, new)?;
+        crate::save::whole(&path, new)?;
         Ok(read)
     };
     let quoted = |v: &str| toml::Value::String(v.trim().to_string()).to_string();
@@ -2150,7 +2151,7 @@ fn youtrack_cmd(action: &str, args: &[String]) -> Result<()> {
                     let table = config::with_table_key(&text, "youtrack.repo_projects", &quoted(repo), &quoted(project));
                     let table = if project.trim() == "none" { text.lines().filter(|l| l.split('=').next().map(str::trim) != Some(quoted(repo).as_str())).collect::<Vec<_>>().join("\n") + "\n" } else { table };
                     let read = config::Config::from_text(&table)?.youtrack;
-                    std::fs::write(&path, table)?;
+                    crate::save::whole(&path, table)?;
                     read
                 }
                 "type" | "issue_type" => write("issue_type", quoted(&v))?,
@@ -2255,7 +2256,7 @@ fn youtrack_cmd(action: &str, args: &[String]) -> Result<()> {
                     if !apply {
                         return;
                     }
-                    if let Err(e) = serde_json::to_vec_pretty(d).map_err(anyhow::Error::from).and_then(|b| std::fs::write(&done_path, b).map_err(Into::into)) {
+                    if let Err(e) = serde_json::to_vec_pretty(d).map_err(anyhow::Error::from).and_then(|b| crate::save::whole(&done_path, b).map_err(Into::into)) {
                         eprintln!("couldn't keep {}: {e:#}", done_path.display());
                     }
                 };
@@ -2318,7 +2319,7 @@ fn scoring_cmd(action: &str, value: Option<&str>, low: Option<f64>, medium: Opti
         }
         let read = config::Config::from_text(&new)?.scoring;
         std::fs::create_dir_all(config::config_dir())?;
-        std::fs::write(&path, new)?;
+        crate::save::whole(&path, new)?;
         Ok(read)
     };
     let plain = json_out || !std::io::stdout().is_terminal();
@@ -2444,7 +2445,7 @@ fn todo_tools_cmd(action: &str) -> Result<()> {
             bail!("couldn't set [sessions] todo_tools in {}", path.display());
         }
         std::fs::create_dir_all(config::config_dir())?;
-        std::fs::write(&path, new)?;
+        crate::save::whole(&path, new)?;
     }
     if !std::io::stdout().is_terminal() {
         println!("{}", serde_json::json!({ "todo_tools": on, "changed": on != now }));
@@ -2475,7 +2476,7 @@ fn advisor_cmd(model: &str) -> Result<()> {
             bail!("couldn't set [sessions] advisor in {}", path.display());
         }
         std::fs::create_dir_all(config::config_dir())?;
-        std::fs::write(&path, new)?;
+        crate::save::whole(&path, new)?;
     }
     let now = config::advisor_of(&want);
     let over = now.is_some() && config::advisor_is_over();

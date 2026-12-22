@@ -1254,7 +1254,7 @@ impl Panel {
         };
         // The ticket goes as a file: it can be a long one.
         let file = std::env::temp_dir().join(format!("tower-plan-ticket-{}.md", history::now_ms()));
-        if let Err(e) = std::fs::write(&file, &ticket) {
+        if let Err(e) = crate::save::whole(&file, &ticket) {
             if let Some(full) = self.full.as_mut() {
                 full.notes.insert("plan".into(), (false, format!("Couldn't hand the ticket over: {e}")));
             }
@@ -1434,7 +1434,7 @@ impl Panel {
         let file = std::env::temp_dir().join(format!("tower-launch-story-{}.json", history::now_ms()));
         let handed = self.full.as_ref().is_some_and(|f| f.launch.story_known)
             && !story.is_empty()
-            && serde_json::to_string(&story).ok().is_some_and(|text| std::fs::write(&file, text).is_ok());
+            && serde_json::to_string(&story).ok().is_some_and(|text| crate::save::whole(&file, text).is_ok());
         if handed {
             args.extend(["--story-file".to_string(), file.to_string_lossy().into_owned()]);
         }

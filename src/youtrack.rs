@@ -368,7 +368,7 @@ impl Real {
         let file = match body {
             Some(b) => {
                 let p = std::env::temp_dir().join(format!("tower-youtrack-{}-{}.json", std::process::id(), crate::history::now_ms()));
-                std::fs::write(&p, serde_json::to_vec(b)?)?;
+                crate::save::whole(&p, serde_json::to_vec(b)?)?;
                 Some(p)
             }
             None => None,

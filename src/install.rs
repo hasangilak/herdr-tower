@@ -210,7 +210,7 @@ fn tidy_keys() -> Result<()> {
         }
     }
     if !removed.is_empty() {
-        std::fs::write(&path, serde_json::to_string_pretty(&v)? + "\n")?;
+        crate::save::whole(&path, serde_json::to_string_pretty(&v)? + "\n")?;
         println!("✓ keys.json: took out {} (the orb has them now)", removed.join(", "));
     }
     Ok(())

@@ -817,7 +817,7 @@ impl Config {
         }
         std::fs::create_dir_all(config_dir())?;
         let text = toml::to_string_pretty(&Self::default())?;
-        std::fs::write(&path, format!("# herder-tower settings. Restart with `tower restart` after a change.\n\n{text}"))?;
+        crate::save::whole(&path, format!("# herder-tower settings. Restart with `tower restart` after a change.\n\n{text}"))?;
         Ok(true)
     }
 }

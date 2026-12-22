@@ -1420,7 +1420,7 @@ pub fn report(a: &Args, now: u64) -> Result<Value> {
         Filed::New(f) => {
             let md = dir().join(format!("{}.md", f.id));
             std::fs::create_dir_all(dir())?;
-            std::fs::write(&md, writeup(&f))?;
+            crate::save::whole(&md, writeup(&f))?;
             let before = if f.follows.is_empty() {
                 String::new()
             } else {
@@ -1442,7 +1442,7 @@ pub fn file_own(p: &Path, r: Report, now: u64, open: impl Fn(&str) -> bool) -> R
     let dir = writeups_of(p);
     std::fs::create_dir_all(&dir)?;
     let md = dir.join(format!("{}.md", f.id));
-    std::fs::write(&md, writeup(&f))?;
+    crate::save::whole(&md, writeup(&f))?;
     Ok(json!({ "filed": "new", "id": f.id, "writeup": md, "title": f.report.title,
         "next": format!("Publish {} as an HTML page Artifact (its words as they are), then run `tower finding published {} --url <its link>`: that opens its space.", md.display(), f.id) }))
 }
@@ -1746,7 +1746,7 @@ fn open_claimed(p: &Path, w: &mut dyn World, f: &Finding, now: u64) -> Result<Va
     // The write-up kept with the link, for whoever reads it from the folder.
     let dir = writeups_of(p);
     let _ = std::fs::create_dir_all(&dir);
-    let _ = std::fs::write(dir.join(format!("{}.md", f.id)), format!("{}\nArtifact: {}\n", writeup(&f), f.url));
+    let _ = crate::save::whole(dir.join(format!("{}.md", f.id)), format!("{}\nArtifact: {}\n", writeup(&f), f.url));
     // (The tower's own findings have no session to tell.)
     let told = !f.report.session.is_empty() && w.tell(&f.report.session, &told_finder(&f, false));
     // Whoever found it again before it opened: where it went.
@@ -1889,7 +1889,7 @@ fn cap_cmd(set: CapSet) -> Result<Value> {
         if let Err(e) = config::Config::from_text(&text) {
             bail!("config.toml wouldn't read after that change, so it is left as it is: {e}");
         }
-        std::fs::write(&path, text)?;
+        crate::save::whole(&path, text)?;
     }
     let c = config::Config::load()?.findings;
     let b = load_from(&path());

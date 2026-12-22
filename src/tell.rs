@@ -298,7 +298,7 @@ pub fn set_at(path: &Path, level: Level) -> Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    std::fs::write(path, with_level(&text, level))?;
+    crate::save::whole(path, with_level(&text, level))?;
     Ok(())
 }
 
@@ -308,7 +308,7 @@ pub fn set_voice_at(path: &Path, voice: Voice) -> Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    std::fs::write(path, with_voice(&text, voice))?;
+    crate::save::whole(path, with_voice(&text, voice))?;
     Ok(())
 }
 

@@ -278,7 +278,7 @@ fn write_if_changed(path: &Path, text: &str) -> Result<bool> {
     if std::fs::read_to_string(path).is_ok_and(|was| was == text) {
         return Ok(false);
     }
-    std::fs::write(path, text)?;
+    crate::save::whole(path, text)?;
     Ok(true)
 }
 
@@ -454,7 +454,7 @@ pub fn set(model: Option<&str>, effort: Option<&str>) -> Result<()> {
     Config::write_default_if_missing()?;
     let path = config::config_file();
     let text = std::fs::read_to_string(&path).unwrap_or_default();
-    std::fs::write(&path, with_setting(&text, model, effort)?)?;
+    crate::save::whole(&path, with_setting(&text, model, effort)?)?;
     Ok(())
 }
 

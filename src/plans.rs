@@ -2300,12 +2300,12 @@ pub fn settings(tower: &str, repos: &[String]) -> Value {
 pub fn write_folder(p: &Plan, tower: &str) -> Result<PathBuf> {
     let dir = PathBuf::from(&p.dir);
     std::fs::create_dir_all(dir.join(".claude"))?;
-    std::fs::write(dir.join("ticket.md"), format!("{}\n", p.ticket.trim()))?;
-    std::fs::write(dir.join("draft.json"), serde_json::to_string_pretty(&p.draft)?)?;
+    crate::save::whole(dir.join("ticket.md"), format!("{}\n", p.ticket.trim()))?;
+    crate::save::whole(dir.join("draft.json"), serde_json::to_string_pretty(&p.draft)?)?;
     let text = instructions(p, tower);
-    std::fs::write(dir.join("instructions.md"), &text)?;
-    std::fs::write(dir.join("CLAUDE.md"), &text)?;
-    std::fs::write(dir.join(".claude/settings.json"), serde_json::to_string_pretty(&settings(tower, &repos_of(&p.draft)))?)?;
+    crate::save::whole(dir.join("instructions.md"), &text)?;
+    crate::save::whole(dir.join("CLAUDE.md"), &text)?;
+    crate::save::whole(dir.join(".claude/settings.json"), serde_json::to_string_pretty(&settings(tower, &repos_of(&p.draft)))?)?;
     Ok(dir)
 }
 

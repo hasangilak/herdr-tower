@@ -27,8 +27,8 @@ pub fn write_prompt() -> Result<()> {
     let dir = config::brain_dir();
     std::fs::create_dir_all(&dir)?;
     let text = instructions();
-    std::fs::write(dir.join("CLAUDE.md"), &text)?;
-    std::fs::write(dir.join("AGENTS.md"), &text)?;
+    crate::save::whole(dir.join("CLAUDE.md"), &text)?;
+    crate::save::whole(dir.join("AGENTS.md"), &text)?;
     crate::brains::rewrite_all();
     Ok(())
 }
@@ -64,7 +64,7 @@ pub fn write_files() -> Result<()> {
     }
     write_prompt()?;
     let tower = config::tower_bin().display().to_string();
-    std::fs::write(dir.join(".claude/settings.json"), serde_json::to_string_pretty(&crate::brains::settings(&tower, None))?)?;
+    crate::save::whole(dir.join(".claude/settings.json"), serde_json::to_string_pretty(&crate::brains::settings(&tower, None))?)?;
     Ok(())
 }
 

@@ -817,7 +817,7 @@ impl Plans {
     /// The planner's revised draft: kept, and in its folder too.
     fn revise(&self, id: &str, draft: Value) -> Result<Plan> {
         let p = self.change(|b| b.set_draft(id, draft, now()))?;
-        let _ = std::fs::write(PathBuf::from(&p.dir).join("draft.json"), serde_json::to_string_pretty(&p.draft).unwrap_or_default());
+        let _ = crate::save::whole(PathBuf::from(&p.dir).join("draft.json"), serde_json::to_string_pretty(&p.draft).unwrap_or_default());
         Ok(p)
     }
 
@@ -841,7 +841,7 @@ impl Plans {
     /// open question routed (`route`).
     fn structure(&self, id: &str, v: Value) -> Result<Plan> {
         let p = self.change(|b| b.set_structure(id, &v, now()))?;
-        let _ = std::fs::write(PathBuf::from(&p.dir).join("stages.json"), serde_json::to_string_pretty(&v).unwrap_or_default());
+        let _ = crate::save::whole(PathBuf::from(&p.dir).join("stages.json"), serde_json::to_string_pretty(&v).unwrap_or_default());
         eprintln!("[plans] {id}: {} stage(s), {} assumption(s), {} question(s) ({} open)", p.stages.len(), p.assumptions.len(), p.questions.len(), p.open_questions().len());
         // With a critic, a draft's questions wait for its read (the user sees the plan once, with only the real questions).
         if self.critic.is_none() || p.critic.over() || p.status == plans::Status::Live {
