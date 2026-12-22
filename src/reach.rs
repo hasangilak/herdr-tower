@@ -430,10 +430,9 @@ fn names_file(text: &str, path: &str, name: &str, imports: &[Load]) -> bool {
     if stem.is_empty() || !text.contains(stem) {
         return false;
     }
-    let mut at = 0;
     text.split(|c: char| !(is_ident_char(c) || matches!(c, '/' | '.' | '-' | '@' | '~' | '[' | ']'))).any(|w| {
         // (`split` gives slices of `text`: where one starts says whether an import has it.)
-        at = w.as_ptr() as usize - text.as_ptr() as usize;
+        let at = w.as_ptr() as usize - text.as_ptr() as usize;
         let said = w.strip_suffix(&format!(".{name}")).unwrap_or(w);
         w.contains(['/', '.']) && w.contains(stem) && ends_like(said, path) && !imports.iter().any(|l| l.at == at)
     })

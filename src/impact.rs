@@ -1,8 +1,8 @@
 //! What outside a PR depends on what it changes, and whether the change
 //! breaks it (`docs/quiet-tower.md`, "Breaking changes").
 //!
-//! - **What it changes** (`things`): from the PR's diff, what others can
-//!   use that it removes, renames or changes: public functions, types,
+//! - **What it changes** (`things`): from what merging the PR would change
+//!   in its base as that is now (`prs::fetch_merging`), what others can use that it removes, renames or changes: public functions, types,
 //!   classes and constants (a signature that changes counts), API routes,
 //!   fields of what an API sends or takes (in API-like files), database
 //!   columns a migration drops or renames, config keys it stops reading,
@@ -21,11 +21,10 @@
 //!
 //! The search is by name, so it can find a same-named thing that isn't the
 //! same one: a false alarm sends the PR to the user, never the other way.
-//! What can't be the same one isn't counted: a function or type used from
-//! code in another language (a Go function's name in TypeScript), a Go
-//! name under `internal/` used from another repo (Go lets only its own
-//! module import it), and a local variable (Go's `x := …`), which isn't a
-//! field at all. And a clean check made at the PR's head (`tower impact
+//! What can't be the same one isn't counted: a function's or type's name in
+//! a file that can't call it, in a comment or a sentence, in a repo that
+//! can't get at it, or that is another thing there (`crate::reach`), and a
+//! local variable (Go's `x := …`), which isn't a field at all. And a clean check made at the PR's head (`tower impact
 //! <pr> clean "…"`) clears what the search by name found; a break someone
 //! reported stands.
 
@@ -129,6 +128,9 @@ fn short(sha: &str) -> &str {
 /// - 1: a local variable (`x := …`) and Go's unquoted keys aren't fields; a
 ///   function or type is used only from code in its own language; a Go
 ///   name under `internal/` only from its own repo.
+/// - 2: a function or type is used only from code that can get at it
+///   (`crate::reach`), and what a PR changes is what merging it would change
+///   in its base as that is now (`prs::fetch_merging`).
 pub const RULES: u32 = 2;
 
 /// What depends on a PR's changes, as the tower found it.

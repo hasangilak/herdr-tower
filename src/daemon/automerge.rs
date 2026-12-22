@@ -92,7 +92,7 @@ impl AutoMerger {
             if !pr.head_sha.is_empty() && !self.waits_for_github(&k) {
                 if pushed {
                     self.rescore(&pr);
-                } else if again < AGAIN && (pr.impact.as_ref().is_some_and(|i| i.rules < crate::impact::RULES) || self.base_moved(&pr)) {
+                } else if again < AGAIN && (pr.impact.as_ref().is_some_and(|i| i.unread || i.rules < crate::impact::RULES) || self.base_moved(&pr)) {
                     again += 1;
                     self.rescore(&pr);
                 }
@@ -624,7 +624,7 @@ mod tests {
         prs.on_score(Box::new(move |pr| {
             // No plan predicted it, and nothing outside depends on it: low risk.
             let m = crate::prs::fetch_merging(&gh2, &pr.repo, pr.number).unwrap();
-                let (files, sha) = (m.paths(), m.head);
+            let (files, sha) = (m.paths(), m.head);
             let s = prscore::combine(None, &prscore::real_score(&pr.title, &files), &sha);
             prscore::Scored { score: Some(s), validation: None, impact: Some(crate::impact::Impact { sha, ..Default::default() }) }
         }));
@@ -701,7 +701,7 @@ mod tests {
         let gh2 = gh.clone();
         prs.on_score(Box::new(move |pr| {
             let m = crate::prs::fetch_merging(&gh2, &pr.repo, pr.number).unwrap();
-                let (files, sha) = (m.paths(), m.head);
+            let (files, sha) = (m.paths(), m.head);
             let mut s = prscore::combine(Some(&prscore::score(&ui())), &prscore::real_score(&pr.title, &files), &sha);
             s.planned = Some("p1#2".into());
             prscore::Scored { score: Some(s), validation: Some(planned_checks()), impact: Some(crate::impact::Impact { sha, ..Default::default() }) }
@@ -945,9 +945,9 @@ mod tests {
         let warnings = crate::prs::gate(&pr).warnings;
         assert!(!warnings.iter().any(|w| w.to_lowercase().contains("a breaking change") || w.starts_with("Breaking change")), "{warnings:?}");
         // Read once: the next look leaves it.
-        let read = calls(&gh).matches("pr diff").count();
+        let read = calls(&gh).matches("api graphql").count();
         m.tick();
-        assert_eq!(calls(&gh).matches("pr diff").count(), read);
+        assert_eq!(calls(&gh).matches("api graphql").count(), read);
     }
 
     #[test]
@@ -975,9 +975,9 @@ mod tests {
         let s = pr.score.clone().unwrap();
         assert!(pr.state == "merged" && s.flags == real.flags && !s.line.contains("a breaking change"), "{s:?}");
         // Asked again: by the rules it has now, not read again.
-        let read = calls(&gh).matches("pr diff").count();
+        let read = calls(&gh).matches("api graphql").count();
         super::super::impact_request(&prs, k, "", "", Some("t7"), &roots).unwrap();
-        assert_eq!(calls(&gh).matches("pr diff").count(), read);
+        assert_eq!(calls(&gh).matches("api graphql").count(), read);
     }
 
     #[test]
@@ -1146,10 +1146,9 @@ mod tests {
         assert_eq!(AutoMerger::new(prs.clone(), || true).tick(), ["o/app#12"]);
     }
 
-    /// A real repo behind the fake GitHub: `main`, PR 18 (`lower`, a sign-in file and a
-    /// changed export) and PR 19 stacked on it (`upper`, one file of its own, and one more line
-    /// in a file of the lower one). GitHub says of 19 what `stale` has: once compared with
-    /// where it left its base, it keeps the lower one's files, whatever went in since.
+    /// A real repo behind the fake GitHub: `main`, PR 18 (`lower`: a sign-in file and a changed
+    /// export) and PR 19 stacked on it (`upper`: one file of its own, and one more line in a file
+    /// of the lower one), and a dashboard that calls what they export.
     struct Stacked {
         gh: std::path::PathBuf,
         root: std::path::PathBuf,
@@ -1163,14 +1162,14 @@ mod tests {
             let repo = s.repo();
             std::fs::create_dir_all(&repo).unwrap();
             s.git(&["init", "-q", "-b", "main"]);
-            s.put(&[("package.json", "{\"name\": \"shop-api\"}\n"), ("src/total.ts", "export function total(cart: Cart) {\n  return 1;\n}\n\n\n\nexport const last = 1;\n"), ("src/page.ts", "export const page = 1;\n")]);
+            s.put(&[("package.json", "{\"name\": \"shop-api\"}\n"), ("src/total.ts", "export function total(cart: Cart) {\n  return 1;\n}\n\n\n\nexport const last = 1;\n"), ("src/price.ts", "export function price(item: Item) {\n  return 1;\n}\n")]);
             s.git(&["checkout", "-qb", "lower"]);
             s.put(&[("src/auth/session.ts", "const a = 1;\n"), ("src/total.ts", "export function total(cart: Cart, day: Day) {\n  return 2;\n}\n\n\n\nexport const last = 1;\n")]);
             s.git(&["checkout", "-qb", "upper"]);
             s.put(&[("src/banner.ts", "const b = 1;\n"), ("src/total.ts", "export function total(cart: Cart, day: Day) {\n  return 2;\n}\n\n\n\nexport const last = 2;\n")]);
             s.git(&["checkout", "-q", "main"]);
             // The dashboard calls what the lower one changes.
-            crate::impact::tests::repo(&s.root, "shop-web", &[("package.json", "{\"dependencies\": {\"shop-api\": \"1\"}}\n"), ("src/cart.ts", "import { total } from 'shop-api';\nshow(total(cart));\n")]);
+            crate::impact::tests::repo(&s.root, "shop-web", &[("package.json", "{\"dependencies\": {\"shop-api\": \"1\"}}\n"), ("src/cart.ts", "import { total } from 'shop-api';\nshow(total(cart));\n"), ("src/item.ts", "import { price } from 'shop-api';\nshow(price(item));\n")]);
             s
         }
 
@@ -1304,6 +1303,34 @@ mod tests {
     }
 
     #[test]
+    fn a_stacked_pr_with_a_break_and_credentials_of_its_own_keeps_those_warnings() {
+        for (how, test_merge) in [("merge", "new"), ("merge", "none"), ("squash", "new"), ("squash", "old"), ("squash", "none")] {
+            let s = Stacked::new(&format!("stacked-own-{how}-{test_merge}"));
+            s.git(&["checkout", "-q", "upper"]);
+            s.put(&[("deploy.pem", "x\n"), ("src/price.ts", "export function price(item: Item, day: Day) {\n  return 1;\n}\n")]);
+            s.git(&["checkout", "-q", "main"]);
+            s.answers(Some("main"), "MERGEABLE");
+            let (prs, m) = s.found("A banner");
+            assert_eq!(flags(&prs), ["breaking", "secrets", "auth"], "{how} {test_merge}");
+            let old = s.git(&["rev-parse", "main"]);
+            if how == "merge" {
+                s.git(&["merge", "-q", "--no-ff", "-m", "x", "lower"]);
+            } else {
+                s.git(&["merge", "-q", "--squash", "lower"]);
+                s.git(&["commit", "-qm", "squashed"]);
+            }
+            s.answers(match test_merge { "new" => Some("main"), "old" => Some(old.as_str()), _ => None }, "MERGEABLE");
+            m.tips.lock().unwrap().clear();
+            m.tick();
+            let pr = prs.get(STACKED).unwrap();
+            let i = pr.impact.clone().unwrap();
+            assert_eq!(flags(&prs), ["breaking", "secrets"], "{how} {test_merge}: {:?}", pr.score);
+            assert!(i.line().contains("changes the signature of price, used by shop-web src/item.ts:") && !i.line().contains("total"), "{how} {test_merge}: {}", i.line());
+            assert!(pr.score.as_ref().unwrap().needs_review && pr.score.unwrap().line.contains("deploy.pem"), "{how} {test_merge}");
+        }
+    }
+
+    #[test]
     fn a_reason_its_plan_or_its_title_gives_stays_when_its_base_moves() {
         let s = Stacked::new("stacked-plan");
         s.answers(Some("main"), "MERGEABLE");
@@ -1343,10 +1370,13 @@ mod tests {
         m.failing.lock().unwrap().insert(k.into(), (crate::history::now_ms() - UNREAD_MS, 0));
         assert!(m.tick().is_empty());
         assert_eq!(prscore::auto_path(&prs.get(k).unwrap(), true), Path::Yours("GitHub can't say what merging it changes now".into()));
-        // It answers again: the tower's, and merged against the base as it is.
+        // It answers again: the tower's, and merged against the base as it is (also when that is
+        // the one it was read against, as here once its base is back).
         std::fs::remove_file(gh.with_file_name("merging-71.json")).unwrap();
+        std::fs::write(gh.with_file_name("tip"), "base0").unwrap();
+        m.tips.lock().unwrap().clear();
         m.failing.lock().unwrap().clear();
         assert_eq!(m.tick(), [k]);
-        assert_eq!(prs.get(k).unwrap().impact.unwrap().base, "base1");
+        assert_eq!(prs.get(k).unwrap().impact.unwrap().base, "base0");
     }
 }
