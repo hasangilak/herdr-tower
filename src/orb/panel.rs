@@ -78,6 +78,7 @@ mod clicks;
 mod day;
 mod cli;
 mod gallery;
+mod held;
 mod hold;
 mod home;
 mod launch;
@@ -91,6 +92,7 @@ mod replay;
 mod session;
 mod settings;
 mod space;
+mod stay;
 mod still;
 mod talk;
 pub(crate) use talk::words_at;
@@ -201,6 +203,10 @@ pub struct Panel {
     shown_face: Option<(String, Instant)>,
     /// Where the first screen's sections are (`day`).
     day: day::DayUi,
+    /// The open card as it came up: what comes later waits (`held`).
+    held: Option<held::Held>,
+    /// Where that card stands: what changes around it doesn't move it (`stay`).
+    kept: stay::Kept,
     /// The open card's answers that are in view, by their number key: the
     /// keys answer no other (`card::marks_view`).
     in_view: card::InView,
@@ -435,6 +441,8 @@ impl Panel {
             full: None,
             shown_open: None,
             shown_face: None,
+            held: None,
+            kept: Default::default(),
             merge_face: None,
             day: day::DayUi::default(),
             in_view: Default::default(),
@@ -935,6 +943,7 @@ impl Panel {
         let modified = m.control || m.alt || m.shift || m.platform || m.function;
         let empty = self.text.read(cx).value().is_empty();
         let other = self.asks.other_focused(window, cx).is_some() || self.editing_goal(window, cx);
+        self.still.touch();
         let Some(n) = home::answer_key(&ev.keystroke.key, modified, empty, other) else { return };
         let counts = |this: &mut Self, cx: &mut Context<Self>| match this.key_counts(n, cx) {
             Some(counts) => counts,

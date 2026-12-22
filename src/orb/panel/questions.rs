@@ -21,7 +21,7 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, IconName, Sizable as _, h_flex, v_flex};
 use serde_json::{Value, json};
 
-use super::home::{LINE, SOFT, acts_row, card_box, card_title, cstat, dismiss_mark, kbd, mbtn, meta_row};
+use super::home::{LINE, SOFT, acts_row, card_box, card_title, cstat, dismiss_mark, kbd, mbtn};
 use super::still::Takes;
 use super::{AMBER, NAVY, PALE, Panel, ROSE, glass, message_parts};
 use crate::orb::model::{self, Decision};
@@ -758,7 +758,7 @@ impl Panel {
             h_flex()
                 .gap_2()
                 .items_start()
-                .child(meta_row(Some(&tag), &d.space, &d.badge(), rest).flex_1().min_w_0())
+                .child(self.meta(&tag, d, rest, cx))
                 .child(self.hold_mark(d, cx))
                 .child(self.stands(dismiss_mark(format!("dismiss-{id}")), format!("dismiss-{id}"), None, "Dismiss", cx, move |this, cx| this.dismiss_card(&d2, cx)))
                 .into_any_element(),
@@ -834,6 +834,7 @@ impl Panel {
             out.extend(d.reason().map(|why| cstat(sentence(&why), false)));
             out.extend(set.scores.as_ref().or(d.scores.as_ref()).map(super::home::scores_stat));
         }
+        let mut out: Vec<AnyElement> = vec![self.room("words", 10.0, out, cx)];
         // The dialog's own options a short card's buttons don't already stand
         // for: folded away until asked for (or one of them is chosen).
         let stood_for: Vec<usize> = match &recs {

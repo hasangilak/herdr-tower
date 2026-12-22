@@ -876,7 +876,7 @@ impl Panel {
         // What needs the user here (a muted space's decisions show only here).
         let queue: Vec<Decision> = all.iter().filter(|d| d.live() && d.in_space(name)).cloned().collect();
         let cards = self.queue_items(&queue, false, &|n| format!("{n} more waiting here"), "Nothing needs you here.", cx);
-        let label = self.queue_label("Needs you", cx);
+        let label = self.queue_label("Needs you", &queue, cx);
         if before || !queue.is_empty() {
             items.push(v_flex().w_full().gap(px(10.0)).child(label).children(cards).into_any_element());
         }
@@ -1025,7 +1025,8 @@ impl Panel {
         if options {
             top.extend(switched);
         }
-        top.extend([asks, goal_form, said].into_iter().flatten());
+        // (What comes by itself stands under the cards, so it doesn't push them.)
+        top.extend([asks, goal_form].into_iter().flatten());
         let mut rest: Vec<AnyElement> = vec![];
         if !plan.is_empty() {
             rest.push(self.folded("space:plan", plan_line, block(plan), cx));
@@ -1046,11 +1047,11 @@ impl Panel {
         // Side by side when both have room, as All spaces has it.
         if self.full.as_ref().map(|f| f.pane_w).unwrap_or(900.0) >= super::window::TWO_COLUMNS {
             let col = |parts: Vec<AnyElement>| v_flex().flex_1().min_w_0().gap(px(20.0)).children(parts);
-            let left = [closing, yours, sessions].into_iter().flatten().collect();
+            let left = [yours, said, closing, sessions].into_iter().flatten().collect();
             let right = [brief, goal].into_iter().flatten().chain(rest).collect();
             top.push(h_flex().w_full().gap(px(22.0)).items_start().child(col(left)).child(col(right)).into_any_element());
         } else {
-            top.extend([closing, yours, sessions, brief, goal].into_iter().flatten().chain(rest));
+            top.extend([yours, said, closing, sessions, brief, goal].into_iter().flatten().chain(rest));
         }
         (head, top)
     }

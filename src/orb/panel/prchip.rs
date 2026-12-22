@@ -29,7 +29,7 @@ use crate::orb::look::{self, rgb, rgba};
 use gpui_kit::component::input::Textarea;
 use gpui_kit::component::{Icon, IconName, Sizable as _, h_flex, v_flex};
 
-use super::home::{LINE, SOFT, acts_row, card_box, card_title, cstat, cstat_busy, markdown, mbtn, meta_row};
+use super::home::{LINE, SOFT, acts_row, card_box, card_title, cstat, cstat_busy, markdown, mbtn};
 use super::still::Takes;
 use super::{AMBER, CYAN, Panel, ROSE, glass};
 use crate::orb::model::{self, Decision, PrRef};
@@ -334,7 +334,13 @@ impl Panel {
         if ready.is_empty() { self.pr_lines(d, cx).into_iter().filter(|l| l.pr.open()).collect() } else { ready }
     }
 
+    /// The open card's as that shows them (`held`).
     fn pr_lines(&self, d: &Decision, cx: &gpui::App) -> Vec<Line> {
+        self.held_lines(d, self.live_lines(d, cx))
+    }
+
+    /// The same as the tower has them now.
+    pub(super) fn live_lines(&self, d: &Decision, cx: &gpui::App) -> Vec<Line> {
         let t = self.tower.read(cx);
         d.prs
             .iter()
@@ -652,17 +658,17 @@ impl Panel {
                 el.on_click(cx.listener(move |this, _, _, cx| this.merge_act(&d2, act.clone(), cx)))
             });
         }
+        let mut words: Vec<AnyElement> = vec![card_title(&merge_heading(&lines).unwrap_or_else(|| d.title.clone())), rows.into_any_element()];
+        words.extend(said);
         card_box(true)
             .child(
                 h_flex()
                     .gap_2()
                     .items_start()
-                    .child(meta_row(Some(tag), &d.space, &d.badge(), format!("{} · {}", d.stake(), d.waited(now_ms))).flex_1().min_w_0())
+                    .child(self.meta(tag, d, format!("{} · {}", d.stake(), d.waited(now_ms)), cx))
                     .child(self.hold_mark(d, cx)),
             )
-            .child(card_title(&merge_heading(&lines).unwrap_or_else(|| d.title.clone())))
-            .child(rows)
-            .children(said)
+            .child(self.room("words", 10.0, words, cx))
             .when(!acts.is_empty(), |el| el.child(buttons))
             .child(self.pr_words(d, now_ms, cx))
             .into_any_element()

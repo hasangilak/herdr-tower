@@ -19,7 +19,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Bounds, ClickEvent, Context, FontWeight, MouseDownEvent, MouseUpEvent, Pixels, Point, ScrollEvent, SharedString, Stateful, WeakEntity, anchored, canvas, deferred, div, point, px, rgb};
+use gpui::{AnyElement, Bounds, ClickEvent, Context, FontWeight, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent, SharedString, Stateful, WeakEntity, anchored, canvas, deferred, div, point, px, rgb};
 
 use super::home::settled;
 use super::{AMBER, Panel, glass};
@@ -33,6 +33,8 @@ const REST_MS: u64 = 200;
 const OFF: f32 = 2.0;
 /// How long after an answer went from its place a press there was meant for it.
 const AIMED: Duration = Duration::from_millis(600);
+/// How long after the user's own act what moves is taken for its doing.
+const ACTS: Duration = Duration::from_millis(400);
 /// How far the pointer may go between down and up and still have meant the button.
 const SLIP: f32 = 12.0;
 /// How long the word about a press that didn't count stays.
@@ -125,6 +127,13 @@ struct Places {
     turned: bool,
     /// Where an answer stood until a moment ago.
     left: Vec<(Bounds<Pixels>, Instant)>,
+    /// The last time somebody moved the pointer here, turned the wheel or pressed anything.
+    touched: Option<Instant>,
+    /// The user's last press beside the open card's buttons: what moves
+    /// right after moves by their own hand.
+    acted: Option<Instant>,
+    /// The last press that counted: what goes after it went by the user's own hand.
+    went: Option<Instant>,
     down: Down,
     /// The last press that didn't count: on which button of which card, why, and when.
     said: Option<Said>,
@@ -181,7 +190,9 @@ impl Places {
 
     fn goes_down(&mut self, at: Point<Pixels>, now: Instant) {
         let marks: HashMap<_, _> = self.marks.iter().filter(|(_, m)| m.frame == self.frame && m.bounds.contains(&at)).map(|(id, m)| (id.clone(), (m.clone(), m.stood(now)))).collect();
-        let missed = marks.is_empty() && self.left.iter().any(|(b, gone)| b.contains(&at) && now.saturating_duration_since(*gone) < AIMED);
+        // (Another press right behind one that counted: "not sent" would be taken for that one's.)
+        let own = self.went.is_some_and(|at| now.saturating_duration_since(at) < 2 * AIMED);
+        let missed = marks.is_empty() && !own && self.left.iter().any(|(b, gone)| b.contains(&at) && now.saturating_duration_since(*gone) < AIMED);
         self.down = Down { marks, at: Some(at), missed };
     }
 
@@ -209,6 +220,9 @@ impl Places {
             _ => Some(No::Changed),
         };
         self.refused = no.map(|_| id.clone());
+        if no.is_none() {
+            self.went = Some(Instant::now());
+        }
         no.map_or(Ok(()), |no| Err(Some(no)))
     }
 
@@ -246,6 +260,26 @@ enum Place {
 pub(super) struct Still(Rc<RefCell<Places>>);
 
 impl Still {
+    /// Somebody is at the window.
+    pub(super) fn touch(&self) {
+        self.0.borrow_mut().touched = Some(Instant::now());
+    }
+
+    /// Whether somebody was, in the last `within`.
+    pub(super) fn touched(&self, within: Duration) -> bool {
+        self.0.borrow().touched.is_some_and(|at| at.elapsed() < within)
+    }
+
+    /// The user moves the view themselves just now.
+    pub(super) fn acts(&self) -> bool {
+        self.0.borrow().acted.is_some_and(|at| at.elapsed() < ACTS)
+    }
+
+    /// The wheel turned since the drawing before.
+    pub(super) fn turned(&self) -> bool {
+        self.0.borrow().turned
+    }
+
     pub(super) fn begin(&self) {
         self.0.borrow_mut().begin(Instant::now());
     }
@@ -275,15 +309,26 @@ impl Still {
         canvas(
             |_, _, _| {},
             move |_, _, window, _| {
-                let (down, wheel, up) = (places.clone(), places.clone(), places);
+                let (down, wheel, up, moved) = (places.clone(), places.clone(), places.clone(), places);
+                window.on_mouse_event(move |_: &MouseMoveEvent, phase, _, _| {
+                    if phase.capture() {
+                        moved.borrow_mut().touched = Some(Instant::now());
+                    }
+                });
                 window.on_mouse_event(move |ev: &MouseDownEvent, phase, _, _| {
                     if phase.capture() {
-                        down.borrow_mut().goes_down(ev.position, Instant::now());
+                        let mut down = down.borrow_mut();
+                        down.touched = Some(Instant::now());
+                        down.goes_down(ev.position, Instant::now());
+                        if down.down.marks.is_empty() {
+                            down.acted = Some(Instant::now());
+                        }
                     }
                 });
                 window.on_mouse_event(move |_: &ScrollEvent, phase, _, _| {
                     if phase.capture() {
-                        wheel.borrow_mut().wheel = true;
+                        let mut wheel = wheel.borrow_mut();
+                        (wheel.wheel, wheel.touched) = (true, Some(Instant::now()));
                     }
                 });
                 window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
@@ -328,6 +373,12 @@ impl Still {
         Some(div().absolute().size_0().when(!matches!(no, No::Hidden | No::Gone), |el| el.child(deferred(ring).with_priority(2))).child(deferred(word).with_priority(3)).into_any_element())
     }
 
+    /// Whether the button `id` was drawn in view.
+    #[cfg(test)]
+    pub(super) fn shown(&self, id: &str) -> bool {
+        self.0.borrow().there(&id.to_string().into()).is_some_and(|m| m.shown)
+    }
+
     /// The last thing said of a press that didn't count.
     #[cfg(test)]
     pub(super) fn told(&self) -> Option<No> {
@@ -364,6 +415,7 @@ impl Panel {
     fn counts(&mut self, id: &SharedString, ev: &ClickEvent, takes: Takes, cx: &mut Context<Self>) -> bool {
         let counts = self.still.0.borrow_mut().comes_up(id, ev.click_count(), takes);
         let counts = counts.and_then(|()| if self.fresh() && !matches!(takes, Takes::Typed | Takes::Beside) { Err(Some(No::Changed)) } else { Ok(()) });
+        let counts = counts.and_then(|()| if self.stale() && takes != Takes::Beside { Err(Some(No::Changed)) } else { Ok(()) });
         match counts {
             Err(Some(no)) => self.not_sent(id, no, cx),
             Ok(()) => self.still.0.borrow_mut().said = None,
@@ -387,7 +439,7 @@ impl Panel {
             Err(No::Hidden) if look::before() => Ok(()),
             other => other,
         };
-        let counts = counts.and_then(|()| if self.fresh() { Err(No::Changed) } else { Ok(()) });
+        let counts = counts.and_then(|()| if self.fresh() || self.stale() { Err(No::Changed) } else { Ok(()) });
         match counts {
             Err(no) => self.not_sent(&id, no, cx),
             Ok(()) => self.still.0.borrow_mut().said = None,
@@ -398,6 +450,10 @@ impl Panel {
     /// A press on `id` sent nothing: said there, for a moment.
     pub(super) fn not_sent(&mut self, id: &SharedString, no: No, cx: &mut Context<Self>) {
         self.still.0.borrow_mut().refused = Some(id.clone());
+        if no == No::Changed {
+            // "Look": at what it is now.
+            self.show_news(cx);
+        }
         self.says_no(Place::Button(id.clone(), self.shown_open.clone()), no, cx);
     }
 

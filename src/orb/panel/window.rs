@@ -889,16 +889,36 @@ impl Panel {
             f.settings_scroll.clone()
         });
         let scroll = scroll.or_else(|| (matches!(scope, Scope::All) && !crate::orb::look::before()).then(|| self.day.scroll.clone()));
-        let of_space = self.day.space_scroll(scope.space().filter(|_| !crate::orb::look::before()));
+        let of_space = self.day.space_scroll(match &scope {
+            _ if !crate::orb::look::before() => scope.space(),
+            Scope::All => Some(" all"),
+            Scope::Space(name) => Some(name),
+            _ => None,
+        });
         let scroll = scroll.or(of_space);
         let scroll = scroll.or_else(|| self.full.as_ref().filter(|_| matches!(scope, Scope::New)).map(|f| f.launch_scroll.clone()));
+        // What was just done, with its Undo: at the top of a view, but under one with cards to answer, which it would push down
+        // (there Undo comes last: what is said of it later grows upwards, and the button stays).
+        let below = matches!(scope, Scope::All | Scope::Space(_));
+        let mut undo = undo;
+        if below {
+            undo.reverse();
+        }
+        let mut told = (notice.is_some() || !undo.is_empty()).then(|| v_flex().w_full().flex_none().gap(px(8.0)).children(notice.map(eff)).children(undo).into_any_element());
+        let under = told.take_if(|_| below);
         let pane = div()
             .id(SharedString::from(format!("pane-{}", scope_key(&scope))))
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .when_some(scroll, |el, s| el.track_scroll(&s))
-            .child(v_flex().w_full().gap(px(16.0)).pb(px(4.0)).children(notice.map(eff)).when(!undo.is_empty(), |el| el.child(v_flex().gap(px(8.0)).children(undo))).children(items));
+            .map(|el| {
+                let list = v_flex().w_full().gap(px(16.0)).pb(px(4.0)).children(told.take()).children(items);
+                match scroll {
+                    Some(s) if below => el.track_scroll(&s).child(self.stays(list, &s, cx)),
+                    Some(s) => el.track_scroll(&s).child(list),
+                    None => el.child(list),
+                }
+            });
         h_flex()
             .size_full()
             .items_start()
@@ -914,6 +934,7 @@ impl Panel {
                     .gap(px(16.0))
                     .child(head)
                     .child(pane)
+                    .children(under)
                     .when(!foot.is_empty(), |el| el.child(v_flex().gap(px(8.0)).children(foot)))
                     .when(input, |el| el.child(self.input(window, cx))),
             )
@@ -1268,7 +1289,7 @@ impl Panel {
         // What waits to go to a session, any space's: beside the queue, not in the conversation.
         let pending = self.waiting_to_send(None, cx);
         let waiting = self.waiting_bay(&pending, true, cx).map(|b| div().pt(px(12.0)).child(b));
-        let label = self.queue_label(if crate::orb::look::before() { "Your queue · most waiting work first" } else { "Needs you" }, cx);
+        let label = self.queue_label(if crate::orb::look::before() { "Your queue · most waiting work first" } else { "Needs you" }, &queue, cx);
         let queue_col = v_flex().gap(px(10.0)).child(label).children(cards).children(held).children(waiting);
         let mut missions_col = v_flex().min_w_0().gap(px(8.0)).child(bay_label("Missions")).child(v_flex().gap(px(2.0)).children(rows));
         // Bugs found off a goal that wait for a space of their own, under the missions.

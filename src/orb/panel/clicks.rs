@@ -227,6 +227,13 @@ impl Win<'_> {
         self.read_again();
     }
 
+    /// The whole of `state.json`, and `prs.json`, changed.
+    pub(super) fn has(&mut self, state: Value, prs: &[Value]) {
+        std::fs::write(self.dir.join("state.json"), state.to_string()).unwrap();
+        std::fs::write(self.dir.join("prs.json"), json!({ "prs": prs }).to_string()).unwrap();
+        self.read_again();
+    }
+
     fn read_again(&mut self) {
         let t = self.panel.read_with(self.cx, |p, _| p.tower.clone());
         t.update(self.cx, |t, cx| {
@@ -1209,6 +1216,26 @@ fn a_press_on_a_card_that_has_just_gone_says_so(cx: &mut TestAppContext) {
             }
             assert_eq!(w.panel.read_with(w.cx, |p, _| p.still.told()), Some(No::Gone), "{look:?} {full} held {held}");
             assert!(w.at("not-sent").is_some() && !w.answered("d1"), "{look:?} {full} held {held}");
+        }
+    }
+}
+
+/// A second click right behind the one that answered finds nothing there:
+/// "not sent" would be taken for the answer, which did go.
+#[gpui::test]
+fn a_click_right_behind_an_answer_says_nothing(cx: &mut TestAppContext) {
+    for (look, full) in EVERY {
+        let mut w = Win::open(cx, "behind", look, full, vec![question("d1")], vec![]);
+        wait(READ);
+        let spot = w.answer("d1");
+        w.click(spot, 1, 0);
+        assert!(w.answered("d1"), "{look:?} {full}");
+        w.now_has(vec![], vec![]);
+        w.draw();
+        for n in [2, 1] {
+            wait(120);
+            w.click(spot, n, 0);
+            assert_eq!(w.panel.read_with(w.cx, |p, _| p.still.told()), None, "{look:?} {full} {n}");
         }
     }
 }
