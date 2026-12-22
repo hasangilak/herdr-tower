@@ -82,6 +82,8 @@ pub struct Missions {
     fixes: Arc<dyn Fn() -> (crate::findings::Book, Vec<crate::prs::Pr>) + Send + Sync>,
     /// `[findings] close_when_merged`, as the config reads now (tests: on, unless turned off).
     close_on: Arc<AtomicBool>,
+    /// Each space with a goal driven to it (`crate::drive`).
+    driver: super::drive::Driver,
 }
 
 /// The bug spaces whose fix is merged (`crate::merged`), look after look.
@@ -168,6 +170,11 @@ pub fn kick() {
     }
 }
 
+/// What drives the spaces (None: the daemon isn't up).
+pub fn driver() -> Option<super::drive::Driver> {
+    RUNNING.get().map(|m| m.driver.clone())
+}
+
 /// A PR was merged: the next look comes now, and says what it finds of
 /// the PR's space, should it be a bug space (`Missions::close_merged`).
 pub fn merged(pr: &crate::prs::Pr) {
@@ -192,6 +199,7 @@ fn record(space: &str, status: &str, text: String) {
 impl Missions {
     pub fn new(shared: Shared, decisions: super::decisions::Decisions, agendas: super::agendas::Agendas, tell: impl Fn(crate::agenda::Note) + Send + Sync + 'static) -> Missions {
         Missions {
+            driver: super::drive::Driver::new(crate::config::ui_dir(), Arc::new(super::drive::Live { decisions: decisions.clone(), since_ms: crate::history::now_ms() })),
             shared,
             decisions,
             agendas,
@@ -232,6 +240,17 @@ impl Missions {
     ) -> Missions {
         (self.fixes, self.close) = (Arc::new(fixes), Arc::new(close));
         self
+    }
+
+    /// Driven by `d` (tests).
+    #[cfg(test)]
+    pub fn with_driver(mut self, d: super::drive::Driver) -> Missions {
+        self.driver = d;
+        self
+    }
+
+    pub fn driver(&self) -> &super::drive::Driver {
+        &self.driver
     }
 
     /// With the line run by `f` (tests).
@@ -374,17 +393,23 @@ impl Missions {
         let plans = self.shared.with(|s| s.plans_live.clone());
         // The open PRs (under review, checks running, waiting for a merge), but those whose merge card the user holds.
         let held = self.decisions.held_merge_prs();
-        let prs: Vec<crate::prs::Pr> = crate::prs::daemon().map(|p| p.list()).unwrap_or_default().into_iter().filter(|p| p.open() && !held.iter().any(|k| k.eq_ignore_ascii_case(&p.key()))).collect();
+        let prs: Vec<crate::prs::Pr> = crate::prs::daemon().map(|p| p.list()).unwrap_or_default().into_iter().filter(|p| (p.open() || crate::into_dev::owing(p)) && !held.iter().any(|k| k.eq_ignore_ascii_case(&p.key()))).collect();
         let src = Sources { sessions: Some(&sessions), decisions: &decisions, ledger: &ledger, threads: &threads, towers: &towers, now, auto_close_hours, active: Some(&active_of), waiting: Some(&waiting), plans: &plans, prs: &prs };
         // The first look of this run, or the first in a while (the Mac slept, Herdr
         // couldn't be asked, the clock moved): what wasn't watched isn't a space left alone.
         let away = asked && missions::was_away(lock(&self.looked).replace(now), now);
+        // (Tests drive only with a driver of their own.)
+        // (With config.toml unreadable just now nothing is driven, and no space is ready for that.)
+        let drives = self.driver.settings().enabled;
         let effects = match asked {
             true => spaces::update_in(ui, |s| {
                 if away {
                     missions::after_away(s, now, auto_close_hours);
                 }
-                let facts = src.facts(s);
+                let mut facts = src.facts(s);
+                for (name, f) in facts.iter_mut() {
+                    f.driven = drives && !spaces::muted_in(s, name) && towers.keys().any(|t| t.eq_ignore_ascii_case(name));
+                }
                 missions::step(s, &facts, now, auto_close_hours)
             }),
             false => vec![],
@@ -401,9 +426,36 @@ impl Missions {
         for (name, _) in s.missions.iter().filter(|(_, m)| m.state == State::Closed || m.archived_ms.is_some()) {
             self.decisions.space_over(name, true);
         }
+        // Those that stopped short of their goal: their tower is asked for the next step.
+        if asked {
+            let all = crate::prs::daemon().map(|p| p.list()).unwrap_or_default();
+            let closing: BTreeSet<String> = lock(&self.merged).since.keys().cloned().collect();
+            let accounts = self.shared.with(|s| s.accounts.clone());
+            let waits = |space: &str, here: &[&str]| self.decisions.waiting_in(space, here);
+            self.driver.look(&super::drive::Look {
+                sessions: &sessions,
+                towers: &towers,
+                queued: &waiting,
+                ledger: &ledger,
+                plans: &plans,
+                prs: &all,
+                auto_merge: if cfg!(test) { crate::prscore::Reach::Off } else { super::auto_merge_reach() },
+                waits: &waits,
+                closing: &closing,
+                near: super::drive::near(&accounts, self.driver.settings().usage_stop, now),
+                bugs_paused: !cfg!(test) && crate::findings::load_from(&crate::findings::path()).paused,
+                act: !away,
+                now,
+            });
+        }
         // As it stands after all that.
         let decisions = self.shared.with(|s| s.decisions.clone());
         let mut view = missions::view(&s, &Sources { decisions: &decisions, ..src });
+        for m in view["spaces"].as_array_mut().into_iter().flatten() {
+            if let Some(d) = m["name"].as_str().and_then(|n| self.driver.view(&s, n)) {
+                m["drive"] = d;
+            }
+        }
         // Where each space and session is at, in a few sentences.
         self.brief(&mut view, &ledger, &decisions, now);
         // The bug spaces' line: its first opens when there has been room a while
@@ -414,7 +466,7 @@ impl Missions {
         if let Some(line) = crate::findings::line_now() {
             view["findings"] = line;
         }
-        self.shared.update(|st| st.missions = view.clone());
+        self.shared.update(|st| (st.missions, st.drive) = (view.clone(), self.driver.settings().drives()));
         // A bug space whose fix is merged, nothing at work or waiting there: closed (one a look).
         if asked && !away {
             self.close_merged(&sessions, ui, now);
@@ -456,7 +508,11 @@ impl Missions {
             let ledger = self.agendas.ledger();
             let tasks = |space: &str, here: &[&str]| ledger.in_flight(space, here);
             let towers = super::brains::towers();
-            let look = crate::merged::Look { book: &book, spaces: &s, prs: &prs, here: &here, decisions: &decisions, tasks: &tasks, towers: &towers };
+            // (Tests never read the user's config.)
+            let on = !cfg!(test) && crate::config::Config::live().prs.asks_for_prod();
+            let (line, releases) = self.shared.with(|s| (s.missions["findings"].clone(), s.releases.clone()));
+            let asked = |p: &crate::prs::Pr| super::prod_ask::settling(on, &line, &releases, p, now);
+            let look = crate::merged::Look { book: &book, spaces: &s, prs: &prs, here: &here, decisions: &decisions, tasks: &tasks, towers: &towers, asked: &asked };
             bugs.into_iter().map(|(space, findings)| (space.clone(), findings, crate::merged::verdict(&look, &space))).collect()
         };
         let (close, lines) = lock(&self.merged).step(verdicts, now);
@@ -549,13 +605,15 @@ impl Missions {
                 .filter_map(|d| d["title"].as_str().map(String::from))
                 .collect();
             // Its release track in a line ("prod 14:20 · 1 on dev"), as the state has it.
-            let release = releases
+            let track = releases
                 .as_object()
                 .and_then(|all| all.iter().find(|(k, _)| k.eq_ignore_ascii_case(&name)).map(|(_, v)| v.clone()))
                 .and_then(|v| serde_json::from_value::<crate::releases::Track>(v).ok())
-                .filter(|t| !t.repos.is_empty())
-                .map(|t| t.summary(now))
-                .filter(|s| !s.is_empty());
+                .filter(|t| !t.repos.is_empty());
+            let release = track.as_ref().map(|t| t.summary(now)).filter(|s| !s.is_empty());
+            // A dev that is held keeps every PR there from going in: before what one PR has.
+            let held = track.iter().flat_map(|t| &t.repos).filter_map(|r| Some(r.held.as_ref()?.line(&format!("{} of {}", r.dev, r.repo), now)));
+            let pr_risks = held.chain(pr_risks).collect();
             let mut b = briefs::space(&briefs::SpaceFacts {
                 goal: m["goal"].as_str().unwrap_or(""),
                 state: m["state"].as_str().unwrap_or("open"),
@@ -679,6 +737,45 @@ mod tests {
 
     fn seen(space: &str, address: &str, status: &str) -> Seen {
         Seen { space: space.into(), address: address.into(), name: address.into(), status: status.into(), ..Default::default() }
+    }
+
+    /// 22 Dec: a space was ready the moment its one request was finished, though what counts as
+    /// done wasn't met. Driven, it is ready once each done-when is shown; one that was ready stays so.
+    #[test]
+    fn a_driven_space_is_ready_only_once_its_done_when_is_shown() {
+        let mut s = spaces::Spaces::default();
+        missions::goal_by(&mut s, "shop", Some("Gift cards"), Some("They pay an order"), &missions::Change::by("you"), 1_000);
+        let facts = |driven: bool, finished: usize| BTreeMap::from([("shop".to_string(), missions::Facts { sessions: vec![crate::hc::SessionStatus::Done], finished_requests: finished, driven, ..Default::default() })]);
+        let state = |s: &spaces::Spaces| s.missions["shop"].state;
+        missions::step(&mut s, &facts(true, 1), 2_000, 24);
+        assert_eq!(state(&s), State::Open, "its request is finished, its goal isn't");
+        s.missions.get_mut("shop").unwrap().drive.finish("Gift cards", "They pay an order", "order 12 paid with one", &[], 3_000).unwrap();
+        missions::step(&mut s, &facts(true, 0), 3_000, 24);
+        assert_eq!(state(&s), State::Ready, "shown to be met, with no request of its own");
+        // Its goal is asked for more: open again, and driven. Not driven (off, muted, no tower): as it always was.
+        missions::goal_by(&mut s, "shop", None, Some("They pay an order; refunds work"), &missions::Change::by("you"), 4_000);
+        s.missions.get_mut("shop").unwrap().report = "They pay an order.".into();
+        missions::step(&mut s, &facts(true, 1), 4_000, 24);
+        assert_eq!((state(&s), s.missions["shop"].report.as_str()), (State::Open, ""), "the report was of the smaller goal");
+        missions::step(&mut s, &facts(false, 1), 5_000, 24);
+        assert_eq!(state(&s), State::Ready);
+        // Met and ready, and the user says "drive it again": open and driven, its proofs to be shown anew.
+        let m = s.missions.get_mut("shop").unwrap();
+        (m.state, m.report) = (State::Ready, "Done.".into());
+        for n in 1..=2 {
+            m.drive.show("Gift cards", "They pay an order; refunds work", n, "order 12 paid, refund 3 went back", 5_000).unwrap();
+        }
+        m.drive.finish("Gift cards", "They pay an order; refunds work", "all of it", &[], 5_000).unwrap();
+        m.reopen_ready();
+        m.drive.go(5_500);
+        assert!(m.report.is_empty() && m.drive.met.is_empty() && !m.drive.is_finished("Gift cards", "They pay an order; refunds work"));
+        missions::step(&mut s, &facts(true, 1), 5_600, 24);
+        assert_eq!(state(&s), State::Open);
+        missions::step(&mut s, &facts(false, 1), 5_700, 24);
+        // One that was ready before the tower drove (nothing said its goal was met) stays ready.
+        s.missions.get_mut("shop").unwrap().drive = Default::default();
+        missions::step(&mut s, &facts(true, 0), 6_000, 24);
+        assert_eq!(state(&s), State::Ready);
     }
 
     fn pr(n: u64, session: &str, space: &str) -> crate::prs::Pr {
@@ -890,6 +987,28 @@ mod tests {
         looks(now + 200_000 + ROOM_MS);
         wait();
         assert_eq!(opened.load(Ordering::SeqCst), 1, "the room was gone a look in between");
+        let _ = std::fs::remove_dir_all(ui.parent().unwrap());
+    }
+
+    /// The brief of a space says that its dev is held, and why, before what else is at risk there.
+    #[test]
+    fn a_held_dev_stands_in_the_brief_of_its_space() {
+        use serde_json::json;
+        let (m, shared, ui, _) = missions("held-brief", &Ledger::default());
+        let now = crate::history::now_ms();
+        let of = |held: Option<crate::dev_health::Hold>| {
+            let t = crate::releases::Track { space: "shop".into(), repos: vec![crate::releases::RepoTrack { repo: "o/app".into(), dev: "dev".into(), prod: "main".into(), held, ..Default::default() }], checked_ms: now };
+            shared.update(|s| s.releases = json!({ "Shop": t.view(now) }));
+            let mut v = json!({ "spaces": [{ "name": "shop", "goal": "Gift cards", "state": "open", "sessions": [] }, { "name": "blog", "goal": "Posts", "state": "open", "sessions": [] }] });
+            m.brief(&mut v, &Ledger::default(), &[], now);
+            assert_eq!(v["spaces"][1]["brief"]["risks"], json!([]), "another space's");
+            v["spaces"][0]["brief"].clone()
+        };
+        let at = crate::releases::when(now, now);
+        let b = of(Some(crate::dev_health::Hold { since_ms: now, why: "#12 broke it (Deploy fails)".into() }));
+        assert_eq!(b["risks"], json!([format!("dev of o/app has been held since {at}, because #12 broke it (Deploy fails)")]));
+        assert!(b["stage"].as_str().unwrap().contains(&format!("dev held since {at}")) && b["text"].as_str().unwrap().contains("because #12 broke it"), "{b}");
+        assert_eq!(of(None)["risks"], json!([]));
         let _ = std::fs::remove_dir_all(ui.parent().unwrap());
     }
 

@@ -509,7 +509,7 @@ The state (`GET /v1/state`, event `state`):
                "owner": "t58", "owner_name": "b2c tickets mediaroom",
                "reviewer": "t61", "reviewer_name": "b2c-tickets-review-eyz-mediaroom-serverless-1250",
                "status": "changes", "rounds": 2, "critical": 2, "line": "the totals still lose cents",
-               "decision": null, "created_ms": 1794238300000, "updated_ms": 1794238900000, "ended_ms": null,
+               "decision": null, "untouched": null, "created_ms": 1794238300000, "updated_ms": 1794238900000, "ended_ms": null,
                "chip": "Review: 2 critical, round 2", "…": "and its steps"}]
 }
 ```
@@ -779,8 +779,9 @@ space's sessions that names it ("#786" or its link). A PR:
   "state": "open",                   // open | merged | closed
   "draft": false,
   "mergeable": "mergeable",          // mergeable | conflicting | unknown (GitHub still working it out)
-  "checks": {"state": "failing",     // pending | passing | failing | none
-             "failing": ["CI / lint"], "pending": [], "passed": 4, "total": 5},
+  "checks": {"state": "failing",     // pending | passing | failing | none (nothing ran: no checks, or every one skipped or neutral)
+             "failing": ["CI / lint"], "pending": [], "passed": 4, "total": 5,
+             "skipped": 1},          // those of "passed" that were skipped or neutral; absent when none
   "session": "t58", "name": "b2c tickets mediaroom", "space": "b2c-tickets",
   "waiting": true,                   // its session ended its turn on it, or asked the user to merge
   "found_ms": 1794238300000, "checked_ms": 1794238390000,
@@ -799,7 +800,8 @@ space's sessions that names it ("#786" or its link). A PR:
     "critical": 2,                   // critical issues in the last report
     "reviewer": "t61", "reviewer_name": "b2c-tickets-review-eyz-mediaroom-serverless-1250",
     "line": "Review: 2 critical, round 2",  // what the chip says
-    "base": "dev"                    // the branch it is reviewed for; absent when not known
+    "base": "dev",                   // the branch it is reviewed for; absent when not known
+    "why": "…"                       // why it ended without agreement; only when "ended"
   },
   "score": {                         // whether it needs a human code review ("Review scores" below); absent on a PR found before scores
     "needs_review": true,
@@ -823,12 +825,29 @@ its own files at its head ("…, which the plan didn't predict" when they
 show more). Show `score.line` on the chip and the merge card's row (amber
 when `needs_review`); a merge decision's `prs[]` carry it too, and a PR
 that needs review has its line among the merge's `warnings`. The state's
-`auto_merge` says whether the user turned on the tower's own merges
-(`tower automerge`, off by default): then a low-risk PR into dev that a
-plan predicted, whose checks pass and whose reviewer agreed without
-finding anything, is merged by the tower (`merged_by: "tower"`, `auto`)
-and is no merge decision while it is on its way. Anything that needs
-review, and every merge into main or prod, stays the user's. The open plan
+`auto_merge` says whether the tower merges PRs into dev itself (`tower
+automerge`, off until the user says so; while `auto_merge_asked` is true the user hasn't
+said yet whether it may merge more than it did: show the switch off, with
+that, until its decision is answered): then one whose reviewer agreed and whose CI
+passes is merged by the tower (`merged_by: "tower"`, `auto`) and is no
+merge decision while it is on its way. What stays the user's (a migration,
+secrets, money, deleted data, a merge that reaches outside dev, a break
+nobody has adapted, a hold, a check that failed or didn't run) is a merge
+decision, its reason in the PR's line. A PR may carry `rulings` (its
+reviewer's word on a flag: `{kind, real, vouched, reason, by, sha, at_ms}`;
+`vouched`, `checked` or `dev-only`: it does that and may go into dev),
+`behind` (the PRs it goes into dev with: `{with, done, waits, yours}`),
+`dev_broken` (its dev is broken since a merge of the tower's, and it waits:
+"Deploy fails since #12"), `dev_held` (that dev stays held and the user let its
+card go: "dev has been held since 14:05, because #12 broke it (Deploy fails)";
+the PR is a merge decision then), `held` (`{words, by, at_ms, card}`: the user's hold,
+`card` when it was set on its merge card), `had` (`{sha, names, gone, since_ms,
+late}`: the checks its head commit has had, and which are gone) and, merged
+with checks left for dev, `follow` (`{state, since_ms, failed, why}`; state
+`deploying`, `asked`, `fixing`, `handed` or `done`; also `reminded_ms`, and
+`card`, the id of the decision once one that still fails is the user's). A check's `status` may
+be `after_merge`, and its `when` too: it runs on dev after the merge.
+Every merge into main or prod is the user's. The open plan
 (`plan` in the state) lists its predicted PRs in `prs`: `{n, repo, base,
 title, changes, files, migration, breaking, escalate, after, checks,
 edge_cases, score, pr}` (`pr`: the real PR's key once it opened).
@@ -862,11 +881,15 @@ Track { "space", "summary": "prod 14:20 · 1 on dev", "checked_ms",
     "changes": [ { "number", "title", "url", "base",
                    "stage": "open" | "merged" | "deployed" | "released" | "closed",
                    "merged_ms", "deployed_ms", "released_ms", "release": the release PR's number,
-                   "skipped_dev": merged straight into prod, "stage_line": "on main since 14:20 (release #840)" } ],
+                   "skipped_dev": merged straight into prod,
+                   "not_on_dev": true (absent else; GitHub says dev's latest deploy hasn't got it), "stage_line": "on main since 14:20 (release #840)" } ],
     "releases": [ { "number", "title", "url", "head", "base", "state": "open" | "merged",
                     "merged_ms": when it landed, "carried": [829, 830] } ],   (newest first)
+    "ships": true,   (absent when it has no release PRs at all)
     "deployed": { "sha", "at_ms", "environment",
-                  "via": "Preview deployment" | "<workflow>, run <id> (<event>)" } } ] }
+                  "via": "Preview deployment" | "<workflow>, run <id> (<event>)" },
+    "held": { "since_ms", "why": "#12 broke it (Deploy fails)" } } ] }   (only while the tower merges
+                  nothing but a repair into its dev; also the first of its `lines`, and in `summary`)
 ```
 
 What the Android app needs: on each space (its row in Spaces, and its
@@ -1076,7 +1099,11 @@ it calls `…/confirm` and shows the answer (repo, number, `base`, the
 checks, `method`, every warning); "Merge into <base>" then calls `…/merge`
 with the token. When `needs_override` is set, that button first shows it
 and asks once more ("Merge anyway: the failure is unrelated"), and only
-then sends `override: true`. Afterwards the chip changes by itself (`pr`
+then sends `override: true`. For a release into prod, `merge` and the answer
+of `…/confirm` also carry `details` (a list of lines, absent in `merge` when
+there are none): every change that goes out with it, by name. Its summary is
+in `warnings`, others' work first (one line may say what the sessions answered
+about what is missing); show `details` only when asked. Afterwards the chip changes by itself (`pr`
 event, chat `update`); the Mac tells the session ("The user merged PR #N
 …", queued) and the brain. The brain never merges.
 
@@ -2091,6 +2118,7 @@ stream's `hello` event). A tower from before there were features sends no
 | `jobs` | Jobs sessions left running in the background: `job` on a mission's session, `jobs` and `servers` on each of the state's `agents` (see "Jobs running") |
 | `impact` | Who outside depends on what a PR changes: `impact` on a PR (wherever `score` is) and `dependents` / `outside` on a predicted one (`plan.prs`), and a breaking change's warning among a merge's `warnings` |
 | `validation` | A predicted PR's `checks` and `edge_cases` (`plan.prs`), and `validation` on a PR (wherever `score` is), with the missing checks among a merge's `warnings` |
+| `drive` | The tower drives a space to its goal: `drive` on a mission (`{state, line, next, next_to, next_ms, items, words, notes_today, notes_per_day}`, docs/quiet-tower.md, "Driving"; absent where it isn't driven), and `drive` in the state: whether the switch is on |
 | `scores` | Review scores: `score` and `auto` on a PR (wherever `review` is), a plan's predicted PRs (`plan.prs`), `auto_merge` in the state, `merged_by: "tower"`, and a PR that needs review among a merge's `warnings` |
 | `quiet` | Everything under "The Quiet Tower": the `/v1/decisions`, `/v1/missions`, `/v1/spaces/{space}/…`, `/v1/thread`, `/v1/setups`, `/v1/launch`, `/v1/actions`, `/v1/tell` and `/v1/model` calls; `space` on `POST /v1/ask`, on chat messages, and as a filter of `/v1/history` and `/v1/chat`; the `decisions`, `missions`, `thread` and `action` events; `decisions_count`, `tell_level`, `brain_model` and `brains` in the state |
 

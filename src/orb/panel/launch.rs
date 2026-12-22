@@ -499,8 +499,8 @@ pub(super) fn prs_note(prs: &[crate::prscore::Predicted], auto_on: bool) -> Stri
     let low_dev = prs.iter().any(|p| !p.score.needs_review && crate::prscore::is_dev(&p.base));
     match (low_dev, auto_on) {
         (false, _) => "Each one comes to you to merge.".into(),
-        (true, true) => "The tower merges the low-risk ones into dev itself, once their checks pass and their reviewer finds nothing. Those that need review, and any merge into main or prod, come to you.".into(),
-        (true, false) => "Each one comes to you to merge: auto-merge of low-risk PRs into dev is off (Settings).".into(),
+        (true, true) => "The tower merges them into dev itself, once their reviewer agrees and their CI passes. Those that need review, and any merge into main or prod, come to you.".into(),
+        (true, false) => "Each one comes to you to merge: auto-merge into dev is off (Settings).".into(),
     }
 }
 
@@ -2906,8 +2906,8 @@ mod tests {
         assert_eq!(rows[0].dependents, [("GET /v1/messages and its response".to_string(), "eyzflow-admin-dashboard src/inbox/api.ts loadMessages".to_string(), false)]);
         assert!(rows[1].dependents.is_empty() && rows[1].outside.starts_with("rg over ~/Work for MessageRow"));
         assert_eq!(prs_head(&p.prs), "2 pull requests, 1 needs review");
-        assert!(prs_note(&p.prs, false).contains("auto-merge of low-risk PRs into dev is off"));
-        assert!(prs_note(&p.prs, true).starts_with("The tower merges the low-risk ones into dev itself"));
+        assert!(prs_note(&p.prs, false).contains("auto-merge into dev is off"));
+        assert!(prs_note(&p.prs, true).starts_with("The tower merges them into dev itself"));
         assert_eq!(prs_note(&p.prs[..1], true), "Each one comes to you to merge.", "only a migration: the user's");
         // A plan from before had none.
         assert!(model::plan(&serde_json::json!({ "plan": { "id": "p1", "status": "writing" } })).unwrap().prs.is_empty());
