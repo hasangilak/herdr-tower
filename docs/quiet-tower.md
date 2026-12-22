@@ -2445,15 +2445,21 @@ worked out from GitHub and git, never from what sessions say:
 
 A release PR takes everything on dev to prod, also what others merged there
 since the last one. Its merge card therefore says what else the user's one
-tap ships (`src/to_prod.rs`, read by `src/daemon/releases.rs`), in this
-order:
+tap ships (`src/to_prod.rs`, read by `src/daemon/releases.rs`), in about six
+lines at most and in this order:
 
-1. **Others' work**: "3 changes of others go out with it: #12 “…” (their
-   GitHub name), …". Then PRs of the user's own that no session here
-   followed, and commits no PR explains.
-2. **What isn't in place yet** of the followed ones, each with why: "Not in
-   place yet: #9 “…”: nothing was checked on dev after its merge".
-3. **The rest**, in place.
+1. **Others' work**: how many changes, with their numbers and whose they are
+   (GitHub names; twelve at most, the rest counted). Then PRs of the user's own that no session here followed, and
+   commits no PR explains.
+2. **Yours to decide**: each change that does something only the user decides
+   (a migration, a secret, money), a line each while there is room, else
+   their numbers and the kinds in one line.
+3. **What is missing**, a line for each kind with how many changes lack it
+   ("4 changes: nothing checked on dev after the merge").
+4. **Everything else in it is in place**, with how many.
+
+Under **Details**, and in `tower releases of <pr>`, stands every change by
+name, with all that is missing and why.
 
 - It is read from two places, never from what a session says of its
   release. **GitHub**: every commit between prod and the release's head
@@ -2473,8 +2479,7 @@ order:
 - A push to dev makes the list out of date: the card says it is being read
   until the next look (90 seconds). When GitHub doesn't answer, the list of
   this very head stays; there is none of an earlier one.
-- The card names twelve of each kind and counts the rest; `tower releases
-  of <pr>` names all. Nothing is merged by it: releases are the user's.
+- Nothing is merged by it: releases are the user's.
 
 ### Merging without asking
 
