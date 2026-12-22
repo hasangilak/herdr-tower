@@ -1286,7 +1286,10 @@ impl Asks {
                     if tells {
                         me.tell(&address, &pr_line(&name, &open));
                     }
-                    return;
+                    // (What may be asked beside the merge is read all the same.)
+                    if waits.is_some() || questions::may_wait(&message).is_none() {
+                        return;
+                    }
                 }
             }
             // Idle is not blocked: no card, no alert, no decision.
@@ -1306,10 +1309,7 @@ impl Asks {
                 me.waiting_in(space, &address, &name, hc::created_ms(&t), &message, &request, &context, watched, own);
                 return;
             }
-            if !questions::looks_like_question(&message) {
-                return;
-            }
-            let mut set = questions::text_set(&address, &name, &message, &context);
+            let Some(mut set) = questions::turn_question(&address, &name, &message, &context) else { return };
             set.at_ms = crate::history::now_ms();
             set.created_ms = hc::created_ms(&t);
             set.space = space;
@@ -1499,7 +1499,8 @@ impl Asks {
             set = self.get(&set.id).unwrap_or(set);
         }
         // Claude's own memory or notes, the session's own PR: the tower's yes, nobody asked.
-        if note && self.own_yes(&set) {
+        // (Never to a turn that may ask nothing at all.)
+        if note && !questions::in_doubt(&set) && self.own_yes(&set) {
             return self.get(&set.id).unwrap_or(set);
         }
         // A command the rule finds nothing in is read before anybody is asked about it.
@@ -2052,6 +2053,9 @@ impl Asks {
             let waits = recs.first().and_then(|r| r.options.first()).is_some_and(|o| crate::deploys::said(&o.label, true) == Some(crate::deploys::Said::Wait));
             if set.kind == "text" { self.deploy_read(&probe).filter(|r| !waits || matches!(r, crate::deploys::Read::Held(_))) } else { self.deploy_read(&set) }
         };
+        // The brain read that it does wait for the user: theirs, whatever it would answer.
+        let theirs = questions::in_doubt(&set);
+        let deploy = deploy.filter(|_| !theirs);
         let set = {
             let mut i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let policy = i.policy.clone();
@@ -2076,6 +2080,7 @@ impl Asks {
             let learned = self.learning.lock().unwrap_or_else(|e| e.into_inner()).0.clone();
             let (d, why, scores) = questions::decide_scored(s, decision, reason, &policy, said, &thresholds(), &learned, cwd_of(&s.session).as_deref());
             let (d, why) = match (&own, &deploy) {
+                _ if theirs => ("escalate".to_string(), questions::DOES_WAIT.to_string()),
                 (Some(yes), _) => ("auto".to_string(), yes.clone()),
                 (None, Some(crate::deploys::Read::Held(held))) if d != "auto" && policy != "ask-everything" => (d, held.clone()),
                 _ if d != "auto" && policy != "ask-everything" => match self.standing_yes(s, &scores) {
@@ -4692,6 +4697,122 @@ mod tests {
         assert!(a.get(&aside.id).is_none());
         let line = lines(&record, 1).into_iter().find(|e| e.status.as_deref() == Some("nothing-asked")).expect("a record line");
         assert!(line.session.as_deref() == Some("tw-n3") && line.text.contains("the tower found nothing for you in it"), "{}", line.text);
+    }
+
+    /// Every one asks the user for something, most beside what it says isn't asked.
+    const ASKS: &[(&str, &str)] = &[
+            ("tower's example 1", "You don't need to merge #12, but #13 waits for your yes."),
+            ("tower's example 2", "Nothing is waiting for you except the deploy."),
+            ("and waits", "You don't have to check #12 and #13 waits for your yes."),
+            ("just", "You don't need to look at the code, just confirm the price list."),
+            ("just approve", "You don't need to read all of it, just approve it."),
+            ("only", "You don't have to test it again, only confirm that the text is right."),
+            ("one yes", "You don't need to approve each one: one yes for all of them is enough."),
+            ("anything but", "You don't need to do anything but approve #12."),
+            ("more than", "You don't need to do more than merge #12."),
+            ("nothing but", "Nothing is waiting for you but the merge of #12."),
+            ("nothing, only", "Nothing is waiting for you, only the merge of #12."),
+            ("nothing (brackets)", "Nothing is deployed yet (waiting for your yes)."),
+            ("none (brackets)", "The three PRs are ready, none is merged yet (they need your review)."),
+            ("nothing since", "Nothing is deployed yet since it is waiting for your yes."),
+            ("nothing as", "Nothing is online yet as the price list needs your OK."),
+            ("nothing which", "Nobody has reviewed PR #12 which is waiting for your merge."),
+            ("now that", "Now that nothing fails any more PR #12 needs your merge."),
+            ("was, still is", "PR #12 was waiting for your merge yesterday. It still is."),
+            ("was, and still is", "PR #12 was waiting for your merge, and still is."),
+            ("were, none merged", "Three PRs were waiting for your merge: #12, #13 and #14. None is merged yet."),
+            ("quoted screen", "The deploy page says \"Waiting for your approval\"."),
+            ("quoted, stuck", "I'm stuck: GitHub shows \"1 deploy is waiting for your review\"."),
+            ("two sentences", "Nothing is waiting for you here. In the menu space, PR #12 is."),
+            ("two sentences 2", "You don't need to do anything for the menu. The price list needs your OK."),
+            ("german 1", "Du musst #12 nicht mergen, aber #13 wartet auf dein Ja."),
+            ("german 2", "Hier wartet nichts auf dich, aber bitte prüfe die Preisliste."),
+            ("german 3", "Bei mir ist nichts offen. Ich warte auf deine Freigabe für die Preisliste."),
+            ("control", "PR #12 needs your merge."),
+    ];
+
+    /// None asks for anything.
+    const ASKS_NOTHING: &[&str] = &[
+            "Nothing is waiting for you here.",
+            "Nothing else is waiting for you from my side.",
+            "The price list is live. Nothing in this space is waiting on you right now.",
+            "PR #12 is merged, so there's nothing more for you to do here.",
+            "There\u{2019}s nothing new for you to decide.",
+            "Nothing needs your decision.",
+            "The space has no open requests and nothing waiting for you.",
+            "The menu PR is still open, but you don't need to merge it to use the new version.",
+            "The menu PR is still open, but you don\u{2019}t need to merge it to use the new version.",
+            "You don't have to check it: the tests did.",
+            "The menu session was waiting for your word to print the labels, so I told it that they are printed.",
+            "Its review isn't over, so it isn't waiting for you yet.",
+            "The nightly isn't what I'm waiting for any more: the switch stays off until the tower writes that the user confirmed it.",
+            "I'll also move the \"Waiting for you:\" line into the new row, so it isn't lost.",
+            "I'll also move the \u{201c}Waiting for you:\u{201d} line into the new row, so it isn't lost.",
+    ];
+
+    /// A turn that may ask beside what it says isn't asked is never dropped by
+    /// a rule of words: it is a card at once, or the brain reads it, and with
+    /// no word from the brain it is a card all the same.
+    #[test]
+    fn a_turn_that_may_wait_for_the_user_is_read_and_never_dropped() {
+        let (mut at_once, mut read) = (0, 0);
+        for (i, (what, m)) in ASKS.iter().enumerate() {
+            let (a, told) = asks();
+            let shared = a.shared.clone();
+            let a = a.with_decisions(super::super::decisions::Decisions::telling(shared, || crate::tell::Level::Decisions));
+            if questions::waits_for_user(m).is_some() {
+                at_once += 1;
+                continue;
+            }
+            let mut q = questions::turn_question(&format!("tw-m{i}"), "web", m, "").unwrap_or_else(|| panic!("{what}: dropped unread: {m}"));
+            q.at_ms = crate::history::now_ms();
+            let q = a.asked_after(q, false);
+            let note = self::told(&told, 1);
+            assert!(note.len() == 1 && note[0].contains("may_wait"), "{what}: {note:?}");
+            assert_eq!(open_decisions(&a), 0, "{what}: the brain reads it first");
+            read += 1;
+            for _ in 0..80 {
+                if open_decisions(&a) == 1 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            assert_eq!(open_decisions(&a), 1, "{what}: no word from the brain, and no card: {m}");
+            assert_eq!(a.get(&q.id).map(|s| s.state.decision), Some(Decision::Escalated), "{what}");
+        }
+        println!("R85 of {}: a card at once {at_once}, read by the brain {read}, dropped unread 0", ASKS.len());
+        assert_eq!(at_once + read, ASKS.len());
+        // What asks nothing makes no card before the brain has read it either.
+        for m in ASKS_NOTHING {
+            assert_eq!(questions::waits_for_user(m), None, "{m}");
+        }
+        println!("R85 of {} that ask nothing: read by the brain {}", ASKS_NOTHING.len(), ASKS_NOTHING.iter().filter(|m| questions::turn_question("tw-m", "web", m, "").is_some()).count());
+    }
+
+    /// The brain only says whether such a turn asks: the answer is the user's,
+    /// though the brain would give it. "It asks nothing" closes it, written down.
+    #[test]
+    fn what_the_brain_finds_in_a_turn_that_may_wait_is_the_users() {
+        let (a, _d, _user, record) = recording(None);
+        let ask = |s: &str, m: &str| {
+            let mut q = questions::turn_question(s, "web", m, "").unwrap();
+            q.at_ms = crate::history::now_ms();
+            a.asked_after(q, false)
+        };
+        for (i, m) in ["You don't need to read all of it, just approve it.", "You don't need to test it: the deploy to dev isn't what I'm waiting for, just start the deploy to dev."].into_iter().enumerate() {
+            let q = ask(&format!("tw-u{i}"), m);
+            assert_eq!(a.get(&q.id).map(|s| s.state.decision), Some(Decision::Deciding), "{m}");
+            let v = json!([{ "question": if i == 0 { "Approve the price list?" } else { "Start the deploy to dev?" }, "options": [{ "label": "Yes", "why": "it is ready", "choice": { "other": "Yes, go on." } }] }]);
+            let said = questions::Said { risk: Some(crate::scoring::Risk::Low), confidence: Some(0.99), ..Default::default() };
+            let s = a.recommend_scored(&q.id, &v, Some("auto"), "routine", false, &said).unwrap();
+            assert_eq!((s.state.decision, s.reason.as_str()), (Decision::Escalated, questions::DOES_WAIT), "{m}");
+        }
+        assert_eq!(open_decisions(&a), 2);
+        let q = ask("tw-u9", "You don't need to merge it: the menu is online.");
+        a.recommend(&q.id, &json!([]), None, "", true).unwrap();
+        assert!(a.get(&q.id).is_none());
+        assert_eq!(open_decisions(&a), 2, "it asks nothing: no card");
+        assert!(lines(&record, 1).iter().any(|e| e.status.as_deref() == Some("nothing-asked") && e.session.as_deref() == Some("tw-u9")));
     }
 
     /// A question at the end of a turn that waited on the brain when the

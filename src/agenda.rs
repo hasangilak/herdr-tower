@@ -2410,6 +2410,10 @@ pub fn judge(asked: &[&str], said: &str) -> Verdict {
             return Verdict::Asks(r);
         }
     }
+    // It says what isn't asked, and maybe what is: no rule of words tells.
+    if let Some(r) = crate::questions::may_wait(said) {
+        return Verdict::Unclear(format!("it may be waiting for the user: \"{r}\""));
+    }
     let low = said.to_lowercase().replace(['’', '‘'], "'");
     let fail = FAIL.iter().find(|p| low.contains(*p));
     // Still going ("the job is running and will create it once …"): not a claim it's done.

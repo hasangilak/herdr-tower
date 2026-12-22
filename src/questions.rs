@@ -1667,13 +1667,30 @@ pub fn looks_like_question(message: &str) -> bool {
 /// something to do, and asks or waits for it ("please", "must", "once you",
 /// "waiting for"); or says it waits on the user outright.
 pub fn waits_for_user(message: &str) -> Option<String> {
+    request_in(message, asks_the_user)
+}
+
+/// What a message's end may wait on the user to do, when only what it says is
+/// *not* asked speaks against it ("You don't need to merge #12, but #13 waits
+/// for your yes"): no rule of words tells that from "Nothing is waiting for
+/// you", so the brain reads it (`doubt_set`). None when `waits_for_user` sees
+/// a request, and when nothing in it hands the user anything.
+pub fn may_wait(message: &str) -> Option<String> {
+    if waits_for_user(message).is_some() {
+        return None;
+    }
+    request_in(message, hands_over)
+}
+
+/// The sentence near the end of `message` that `asks` finds a request in, in plain words.
+fn request_in(message: &str, asks: fn(&str) -> bool) -> Option<String> {
     let plain = plain_words(message);
     let chars: Vec<char> = plain.chars().collect();
     let tail: String = chars[chars.len().saturating_sub(700)..].iter().collect();
     let sentences: Vec<String> = split_sentences(&tail);
     // The last few sentences: a request in the middle of a long report isn't where it stopped.
     for (i, s) in sentences.iter().enumerate().rev().take(4) {
-        if asks_the_user(s) {
+        if asks(s) {
             // "… so you need to merge it": what "it" is, from the sentence before.
             let s = match i.checked_sub(1).map(|p| &sentences[p]) {
                 Some(prev) if refers_back(s) => format!("{prev} {s}"),
@@ -1718,7 +1735,7 @@ pub fn ready_only(message: &str) -> bool {
             continue;
         }
         let l = s.to_lowercase().replace(['’', '‘'], "'");
-        if asks_the_user(s) || s.contains('?') || trouble.iter().any(|w| l.contains(w)) {
+        if hands_over(s) || s.contains('?') || trouble.iter().any(|w| l.contains(w)) {
             return false;
         }
     }
@@ -1899,7 +1916,14 @@ fn without_what_is_not_asked(sentence: &str) -> String {
 
 /// One sentence hands something to the user.
 pub(crate) fn asks_the_user(sentence: &str) -> bool {
-    let l = format!(" {} ", without_what_is_not_asked(sentence).replace([',', ';', ':', '(', ')', '"', '\''], " "));
+    hands_over(&without_what_is_not_asked(sentence))
+}
+
+/// The words of `sentence`, taken as they stand, hand something to the user
+/// (also when it says that they needn't: `may_wait`). For what the tower does
+/// by itself when nothing else is asked: there a doubt counts as a request.
+pub(crate) fn hands_over(sentence: &str) -> bool {
+    let l = format!(" {} ", sentence.to_lowercase().replace([',', ';', ':', '(', ')', '"', '\''], " "));
     // Nothing for them to do.
     let nothing = ["do not need", "no need", "nothing for you", "nothing to do", "no action", "you can ignore", "not needed"];
     if nothing.iter().any(|n| l.contains(n)) {
@@ -1998,9 +2022,46 @@ pub fn text_set(session: &str, name: &str, message: &str, context: &str) -> Ques
     q
 }
 
+/// The `reason` of a turn that may wait for the user (`may_wait`), until the
+/// brain has read whether it does.
+pub const MAY_WAIT: &str = "it may be waiting for you";
+
+/// Why such a turn is the user's, once the brain has read a request in it.
+pub const DOES_WAIT: &str = "it waits for you, as the tower reads it";
+
+/// A set for a turn that may wait for the user (`may_wait`: `request`). The
+/// brain says whether it does; what it asks is the user's to answer.
+fn doubt_set(session: &str, name: &str, message: &str, request: &str, context: &str) -> QuestionSet {
+    let mut q = text_set(session, name, message, context);
+    q.title = request.to_string();
+    if let Some(t) = q.tabs.first_mut() {
+        t.question = request.to_string();
+    }
+    q.reason = MAY_WAIT.into();
+    q
+}
+
+/// The brain still has to read whether `set` waits for the user at all.
+pub fn in_doubt(set: &QuestionSet) -> bool {
+    set.kind == "text" && set.reason == MAY_WAIT
+}
+
+/// What the brain is to read of a turn's last message that waits for nothing
+/// outright (`waits_for_user`): a question, or what may be a request. None: it
+/// asks nothing.
+pub fn turn_question(session: &str, name: &str, message: &str, context: &str) -> Option<QuestionSet> {
+    if looks_like_question(message) {
+        return Some(text_set(session, name, message, context));
+    }
+    may_wait(message).map(|r| doubt_set(session, name, message, &r, context))
+}
+
 /// The one-line message the brain gets for a message that may ask the user something.
 pub fn text_note(set: &QuestionSet) -> String {
-    let body = json!({ "id": set.id, "session": set.session, "name": set.name, "asked": set.context, "message": set.detail });
+    let mut body = json!({ "id": set.id, "session": set.session, "name": set.name, "asked": set.context, "message": set.detail });
+    if in_doubt(set) {
+        body["may_wait"] = json!(set.title);
+    }
     format!("[question-text] {} {} {}", set.session, set.id, serde_json::to_string(&body).unwrap_or_default())
 }
 

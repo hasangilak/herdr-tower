@@ -162,7 +162,15 @@ What a sentence says is *not* asked counts for nothing: "Nothing is waiting
 for you here", "you don't need to merge it", "it was waiting for your yes",
 "it isn't waiting for you yet", a quoted "Waiting for you:". Only that part of
 the sentence goes, so "Nothing has changed: #12 still needs your merge" asks
-on. In doubt it asks: a card too many costs a look, one too few a wait.
+on.
+
+Words alone don't always tell ("You don't need to merge #12, but #13 waits for
+your yes"). Where only such a part speaks against a request
+(`questions::may_wait`), the turn is never dropped: the brain reads it, as a
+question at the end of a turn (`[question-text]`, with the sentence as
+`may_wait`). It says `--none`, which is written in the record, or what is
+asked, and that is the user's: never answered by the tower. With no word from
+it in time it is the user's card as it is.
 
 It needs the user as a blocked session does:
 
