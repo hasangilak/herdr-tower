@@ -892,12 +892,15 @@ pub struct Hold {
     /// It is over by itself then ("wait for the nightly"); None: it stands until they say go.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub until_ms: Option<u64>,
+    /// Nobody's words: the file that keeps them couldn't be read (`Holds::load`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unread: bool,
 }
 
 impl Hold {
     pub fn new(space: Option<&str>, words: &str, repos: &[String], now: u64) -> Hold {
         let tonight = self::words(&words.to_lowercase()).iter().any(|w| matches!(w.as_str(), "nightly" | "tonight" | "today"));
-        Hold { at_ms: now, words: crate::agenda::clip(words.trim(), 200), space: space.unwrap_or("").trim().to_string(), repos: repos.to_vec(), until_ms: tonight.then_some(now + DAY_MS) }
+        Hold { at_ms: now, words: crate::agenda::clip(words.trim(), 200), space: space.unwrap_or("").trim().to_string(), repos: repos.to_vec(), until_ms: tonight.then_some(now + DAY_MS), unread: false }
     }
 
     fn stands(&self, now: u64) -> bool {
@@ -911,6 +914,7 @@ impl Hold {
     /// As a card says why it is the user's.
     pub fn why(&self) -> String {
         match self.words.trim() {
+            _ if self.unread => "the file with your word on dev deploys can't be read, so they wait until you say go (tower deploys go)".into(),
             "" => "you said to wait with dev deploys".into(),
             w => format!("you said to wait with dev deploys (\"{}\")", crate::agenda::clip(w, 80)),
         }
@@ -929,8 +933,25 @@ pub fn path() -> PathBuf {
 }
 
 impl Holds {
+    /// No file: they never said to wait. One that is there and can't be read
+    /// (damaged, or a read that failed) may hold any wait: everything waits,
+    /// until it reads again or they say go everywhere.
     pub fn load(path: &Path) -> Holds {
-        std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+        // Said once, not at every look (every PR asks).
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let read = match std::fs::read_to_string(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Holds::default(),
+            Err(e) => Err(e.to_string()),
+            Ok(t) => serde_json::from_str(&t).map_err(|e| e.to_string()),
+        };
+        let failed = read.is_err();
+        let was = SAID.swap(failed, std::sync::atomic::Ordering::Relaxed);
+        read.unwrap_or_else(|e| {
+            if !was {
+                eprintln!("[deploys] {} can't be read ({e}): every dev deploy, and every merge into dev, waits", path.display());
+            }
+            Holds { holds: vec![Hold { unread: true, ..Default::default() }] }
+        })
     }
 
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
@@ -992,6 +1013,30 @@ mod tests {
             Read::Yes(y) => Some(y.choice["other"].as_str().map(String::from).unwrap_or_else(|| y.choice.to_string())),
             Read::Held(_) => None,
         }
+    }
+
+    /// A file that can't be read counts as a wait everywhere: a yes in one
+    /// space doesn't end it, "go" everywhere does, and a word said meanwhile is kept beside it.
+    #[test]
+    fn a_wait_that_cant_be_read_stands_everywhere() {
+        let dir = std::env::temp_dir().join(format!("tower-holds-unread-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("deploys.json");
+        assert_eq!(Holds::load(&path), Holds::default(), "no file: nothing was said");
+        for damaged in [&b""[..], b"{ \"holds\": [ {", b"null", &[0xff, 0xfe]] {
+            std::fs::write(&path, damaged).unwrap();
+            let mut h = Holds::load(&path);
+            let why = h.over(Some("shop"), &["o/app".into()], 5).expect("it waits").why();
+            assert!(why.contains("can't be read") && why.contains("tower deploys go") && !why.contains("you said to wait"), "{why}");
+            assert!(h.over(None, &[], u64::MAX).is_some());
+            assert_eq!(h.go(Some("shop"), &["o/app".into()], 5), 0);
+            h.wait(Hold::new(Some("shop"), "not before the demo", &[], 5), 5);
+            h.save(&path).unwrap();
+            let mut h = Holds::load(&path);
+            assert_eq!((h.holds.len(), h.over(Some("web"), &[], 6).map(|h| h.unread)), (2, Some(true)), "kept as it was: {h:?}");
+            assert_eq!((h.go(None, &[], 6), h.over(Some("shop"), &[], 6)), (2, None));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A later wait takes the place of what it outlasts, and stands beside what outlasts it.

@@ -94,17 +94,15 @@ pub fn broken_raise(pr: &Pr, who: Option<crate::decisions::Who>, title: &str, de
 /// Said once, on a card, after the update that made auto-merge cover more
 /// than low-risk PRs (December 2026), unless the user has set it since
 /// (`[prs] auto_merge`). `config`: config.toml; `said`: the file that keeps
-/// that it was; `known`: the tower knows PRs (a fresh install has nothing
-/// to be told of, unless its settings are an older one's). It is a card in
+/// that it was; `known`: the tower knows PRs (with none, and no settings
+/// either, it is a fresh install: nothing to be told of). It is a card in
 /// their queue, as the tower's other cards about itself are: not spoken.
 pub fn say_wider(decisions: &super::decisions::Decisions, config: &std::path::Path, said: &std::path::Path, known: bool) -> Option<String> {
     if said.exists() {
         return None;
     }
-    let text = match std::fs::read_to_string(config) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-        t => t.map_err(anyhow::Error::from),
-    };
+    let known = known || config.exists();
+    let text = crate::config::read_text(config);
     let before = match text.and_then(|t| Ok(crate::config::Config::from_text(&t)?.prs.auto_merge_unsaid())) {
         Ok(b) => b,
         Err(e) => {
@@ -112,7 +110,7 @@ pub fn say_wider(decisions: &super::decisions::Decisions, config: &std::path::Pa
             return None;
         }
     };
-    let id = match before.filter(|was_on| known || *was_on) {
+    let id = match before.filter(|_| known) {
         None => None,
         Some(was_on) => Some(decisions.offer_auto_merge(Some(crate::decisions::auto_merge_card(was_on)))?),
     };
@@ -553,7 +551,7 @@ fn auto_path(pr: &Pr, on: impl Into<Reach>) -> Path {
 /// meanwhile: what was read goes onto the PR as it is then, in one go.
 pub(crate) fn read_again(prs: &Prs, pr: &Pr, roots: &[std::path::PathBuf]) -> Result<(prscore::Score, String), String> {
     let k = pr.key();
-    let files = match crate::prs::read_files(prs.gh(), &pr.repo, pr.number) {
+    let mut files = match crate::prs::read_files(prs.gh(), &pr.repo, pr.number) {
         Ok(x) => x,
         Err(e) => {
             eprintln!("[automerge] {k}: couldn't read its files: {e:#}");
@@ -565,6 +563,7 @@ pub(crate) fn read_again(prs: &Prs, pr: &Pr, roots: &[std::path::PathBuf]) -> Re
         eprintln!("[automerge] {k}: couldn't read its diff: {e:#}");
         format!("its diff couldn't be read: {e:#}")
     })?;
+    files.no_diff = impact.too_large;
     let mut read = None;
     prs.change(&k, |now| {
         let was = (now.impact.clone(), now.score.clone());
@@ -2547,7 +2546,7 @@ pub(super) mod tests {
                         prs.poll(&k);
                         agree(&prs, &k, "def");
                     }
-                    std::fs::write(gh.with_file_name("diff-12.fails"), "HTTP 406: the diff exceeded the maximum number of lines (20000)").unwrap();
+                    std::fs::write(gh.with_file_name("diff-12.fails"), "could not find pull request diff: HTTP 404: Not Found").unwrap();
                     "its diff couldn't be read: "
                 }
             };
@@ -2950,7 +2949,8 @@ pub(super) mod tests {
         let nothing: &dyn Fn(&Prs, &str) = &|_, _| {};
         assert_eq!(run("asked-low", low, true, nothing), 1);
         assert_eq!(run("asked-default", "", true, nothing), 0, "every merge was theirs");
-        assert_eq!(run("asked-fresh", "", false, nothing), 1, "a fresh install has nobody to ask");
+        assert_eq!(run("asked-fresh", &toml::to_string_pretty(&crate::config::Config::default()).unwrap(), false, nothing), 1, "a fresh install's file says on, and nobody is asked");
+        assert_eq!(run("asked-empty", "", false, nothing), 0, "a file that says nothing is no yes");
         assert_eq!(run("asked-set", "[prs]\nauto_merge = true\n", true, nothing), 1);
         // What the wider rule added: a round of review, a cleared flag, a check left for dev, silence.
         let rounds: &dyn Fn(&Prs, &str) = &|prs, k| agreed(prs, k, 1);
@@ -3286,5 +3286,110 @@ pub(super) mod tests {
             m.ask_another(Part::Files, &prs.get(&k).unwrap(), now + (60 + 6 * i) * MIN);
         }
         assert_eq!(asked(), [13, 13, 14, 15]);
+    }
+
+    // ---- r47c: third look at #47 ----
+
+    /// The file with the user's "wait with dev deploys" can't be read for once.
+    #[test]
+    fn r47c_a_wait_that_cant_be_read_isnt_over() {
+        let dir = std::env::temp_dir().join(format!("tower-r47c-holds-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("deploys.json");
+        let (_, prs, k) = ready("r47c-holds", 12, &["src/Cart.tsx"]);
+        let mut h = crate::deploys::Holds::default();
+        h.wait(crate::deploys::Hold { space: "shop".into(), repos: vec!["o/app".into()], words: "not before the demo".into(), ..Default::default() }, 1);
+        h.save(&path).unwrap();
+        let p = path.clone();
+        let m = AutoMerger::new(prs.clone(), || true).with_deploy_holds(move |pr| crate::deploys::Holds::load(&p).over(pr.space.as_deref(), std::slice::from_ref(&pr.repo), crate::history::now_ms()).map(|h| h.why()));
+        assert!(m.tick().is_empty() && prs.get(&k).unwrap().held.is_some(), "read: it waits");
+        std::fs::write(&path, "{ \"holds\": [ {").unwrap();
+        assert!(m.tick().is_empty(), "merged, though the user said to wait");
+    }
+
+    /// One that waits only because that file can't be read says so, and goes in once it reads again.
+    #[test]
+    fn a_pr_waits_while_the_file_of_waits_cant_be_read() {
+        let (_, prs, k) = ready("holds-unread", 12, &["src/Cart.tsx"]);
+        let path = std::env::temp_dir().join(format!("tower-holds-unread-{}.json", std::process::id()));
+        std::fs::write(&path, "").unwrap();
+        let p = path.clone();
+        let m = AutoMerger::new(prs.clone(), || true).with_deploy_holds(move |pr| crate::deploys::Holds::load(&p).over(pr.space.as_deref(), std::slice::from_ref(&pr.repo), crate::history::now_ms()).map(|h| h.why()));
+        assert!(m.tick().is_empty());
+        let why = prscore::auto_path(&prs.get(&k).unwrap(), true);
+        assert!(matches!(&why, Path::Yours(w) if w.contains("can't be read") && !w.contains("you put it on hold")), "{why:?}");
+        crate::deploys::Holds::default().save(&path).unwrap();
+        assert_eq!(m.tick(), [k]);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// GitHub refuses the diff of a PR over 300 files, at every try: it is the
+    /// user's with that reason, nothing is asked again at that commit, and a
+    /// smaller one pushed later is the tower's again. Any other failure is tried again.
+    #[test]
+    fn a_pr_too_large_for_a_diff_is_the_users_until_it_is_smaller() {
+        let (gh, prs, k) = ready("diff-406", 12, &["src/Cart.tsx"]);
+        let script = std::fs::read_to_string(&gh).unwrap();
+        let first = script.find('\n').unwrap() + 1;
+        let fails = |with: &str| std::fs::write(&gh, format!("{}case \"$*\" in \"pr diff\"*) echo \"$*\" >> \"$0.diffs\"; echo \"{with}\" >&2; exit 1;; esac\n{}", &script[..first], &script[first..])).unwrap();
+        let asked = || std::fs::read_to_string(format!("{}.diffs", gh.display())).unwrap_or_default().lines().count();
+        let m = AutoMerger::new(prs.clone(), || true);
+        fails("could not find pull request diff: HTTP 406: Sorry, the diff exceeded the maximum number of files (300). (https://api.github.com/repos/o/app/pulls/12) PullRequest.diff too_large");
+        github_says(&gh, |v| v["headRefOid"] = json!("h2"));
+        prs.poll(&k);
+        agreed(&prs, &k, 0);
+        assert!((0..3).all(|_| m.tick().is_empty()));
+        assert_eq!(asked(), 1, "it stays so at that commit");
+        let pr = prs.get(&k).unwrap();
+        for said in [format!("{:?}", prscore::auto_path(&pr, true)), crate::prs::gate(&pr).warnings.join("\n")] {
+            assert!(said.contains("GitHub gives no diff of a change that large"), "{said}");
+        }
+        assert!(pr.impact.as_ref().unwrap().line().starts_with("Not searched for who depends on it"));
+        assert_eq!(prscore::for_the_user(std::slice::from_ref(&pr), true).iter().filter(|p| p.waiting).count(), 1);
+        assert!(prs.rule(&k, "unlisted clear I read all of it in the checkout", "t9").is_err());
+        // Found at that size: the same, from the start.
+        assert!(crate::impact::of_pr(&gh, "o/app", 12, "h2", &[]).unwrap().too_large);
+        // GitHub is only down: tried again at the next look.
+        fails("HTTP 502: Bad Gateway");
+        github_says(&gh, |v| v["headRefOid"] = json!("h3"));
+        prs.poll(&k);
+        agreed(&prs, &k, 0);
+        let before = asked();
+        assert!((0..3).all(|_| m.tick().is_empty()) && asked() >= before + 3);
+        std::fs::write(&gh, &script).unwrap();
+        assert_eq!(m.tick(), [k]);
+    }
+
+    /// The user had switched it off; the settings are empty or gone for a moment (written just then).
+    #[test]
+    fn r47c_an_empty_settings_file_switches_nothing_on() {
+        for (how, text) in [("off", "[prs]\nauto_merge = false\n"), ("empty", ""), ("old off", "[prs]\nauto_merge_low_risk = false\n")] {
+            assert_ne!(crate::config::Config::from_text(text).unwrap().prs.reach(true), Reach::On, "{how}");
+        }
+    }
+
+    /// A push after which GitHub refuses the diff for good (over 300 files).
+    #[test]
+    fn r47c_a_pr_whose_diff_github_refuses_reaches_the_user() {
+        for (how, breaks) in [("the diff is read", false), ("the diff is refused", true)] {
+            let (gh, prs, k) = ready("r47c-diff", 12, &["src/Cart.tsx"]);
+            if breaks {
+                let script = std::fs::read_to_string(&gh).unwrap();
+                let first = script.find('\n').unwrap() + 1;
+                std::fs::write(&gh, format!("{}case \"$*\" in \"pr diff\"*) echo \"the diff exceeded the maximum number of files (300)\" >&2; exit 1;; esac\n{}", &script[..first], &script[first..])).unwrap();
+            }
+            github_says(&gh, |v| v["headRefOid"] = json!("h2"));
+            prs.poll(&k);
+            // Its reviewer agrees to the new commit.
+            agreed(&prs, &k, 0);
+            let m = AutoMerger::new(prs.clone(), || true);
+            let mut merged = vec![];
+            for _ in 0..5 {
+                merged.extend(m.tick());
+            }
+            let p = prs.get(&k).unwrap();
+            let shown = prscore::for_the_user(std::slice::from_ref(&p), true)[0].waiting;
+            assert!(!merged.is_empty() || shown, "{how}: neither merged nor the user's: {:?}", prscore::auto_path(&p, true));
+        }
     }
 }
