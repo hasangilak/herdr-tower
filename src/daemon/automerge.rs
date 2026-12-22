@@ -1518,6 +1518,43 @@ mod tests {
         assert_eq!(prs.get(k).unwrap().impact.unwrap().base, "base1");
     }
 
+    /// GitHub takes its time to say that it can't describe the PR, and a break
+    /// is reported meanwhile: the PR becomes the user's, and the report stays.
+    #[test]
+    fn a_break_reported_while_github_has_no_answer_stays() {
+        let gh = fake_gh("silent-break");
+        let (script, says) = (std::fs::read_to_string(&gh).unwrap(), "&& { cat \"$D/merging-$n.json\"");
+        assert!(script.contains(says));
+        std::fs::write(&gh, script.replace(says, "&& { touch \"$D/asked\"; while [ -f \"$D/hold\" ]; do sleep 0.02; done; cat \"$D/merging-$n.json\"")).unwrap();
+        serve(&gh, 12, "dev", &["src/Cart.tsx"], "s1");
+        serve(&gh, 13, "dev", &["src/Page.tsx"], "p1");
+        let prs = found(&gh, 12, &ui(), true);
+        let k = "o/app#12";
+        pass_all(&prs, k);
+        prs.found(&[("o/app".into(), 13)], "t8", "web", Some("shop"), true);
+        prs.set_impact(k, Some(crate::impact::Impact { sha: "s1".into(), base: "base0".into(), rules: crate::impact::RULES, ..Default::default() }));
+        let m = AutoMerger::new(prs.clone(), || true);
+        std::fs::write(gh.with_file_name("tip"), "base1").unwrap();
+        let (hold, asked) = (gh.with_file_name("hold"), gh.with_file_name("asked"));
+        std::fs::write(&hold, "").unwrap();
+        std::fs::write(gh.with_file_name("merging-12.json"), "{\"data\":{\"repository\":null}}").unwrap();
+        let long = super::super::Waited { ms: UNSAID_MS, last_ms: crate::history::now_ms() };
+        m.unsaid.lock().unwrap().insert(k.into(), Unsaid { waited: long, open: super::super::Waited { ms: 0, last_ms: crate::history::now_ms() }, asked_ms: 0 });
+        std::thread::scope(|scope| {
+            let looks = scope.spawn(|| m.tick());
+            let t = std::time::Instant::now();
+            while !asked.exists() {
+                assert!(t.elapsed().as_secs() < 20 && !looks.is_finished(), "GitHub was never asked: {}", calls(&gh));
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            prs.report_impact(k, "breaks", "the till reads the total this takes away", "t9").unwrap();
+            std::fs::remove_file(&hold).unwrap();
+            assert!(looks.join().unwrap().is_empty());
+        });
+        assert!(prs.get(k).unwrap().impact.unwrap().unread, "GitHub can't say, for long enough");
+        stopped_by_the_break(&prs, &gh);
+    }
+
     #[test]
     fn a_pr_github_cant_describe_is_never_merged_and_after_a_while_the_users() {
         let gh = fake_gh("silent");
