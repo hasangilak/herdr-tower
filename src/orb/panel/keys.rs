@@ -4,6 +4,7 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyWindowHandle, App, Bounds, Context, Div, Focusable, KeyDownEvent, Keystroke, Pixels, ScrollHandle, Stateful, Subscription, Window, px};
@@ -178,10 +179,29 @@ impl Panel {
     pub(super) fn listen_keys(window: &Window, cx: &mut Context<Self>) -> Subscription {
         let (me, this) = (window.window_handle(), cx.weak_entity());
         cx.intercept_keystrokes(move |ev, window, cx| {
-            if window.window_handle() == me && this.update(cx, |this, cx| this.go_key(&ev.keystroke, window, cx)).unwrap_or(false) {
+            if window.window_handle() == me && this.update(cx, |this, cx| this.second_press(&ev.keystroke, window, cx) || this.go_key(&ev.keystroke, window, cx)).unwrap_or(false) {
                 cx.stop_propagation();
             }
         })
+    }
+
+    /// Space or Enter right after one that pressed a button, or sent what a
+    /// field of its own held (a card's): the second of a quick two. By then
+    /// another button can stand there ("Close anyway"), or the message has the
+    /// keyboard, here or in the window that just opened, and Enter would send
+    /// what is half written in it. It counts for nothing. With another key in
+    /// between it is meant: "go on" typed after a press keeps its space.
+    fn second_press(&mut self, key: &Keystroke, window: &Window, cx: &mut Context<Self>) -> bool {
+        let last = self.tower.read(cx).entered;
+        let (enter, space) = (key.key == "enter", key.key == "space");
+        let soon = (enter || space) && last.is_some_and(|at| at.elapsed() < Duration::from_millis(super::home::KEY_GAP_MS));
+        let on_button = window.context_stack().iter().any(|c| c.contains(REACH));
+        let sends = enter && !key.modifiers.shift && window.focused(cx).is_some() && !self.message_focused(window, cx);
+        let now = (soon || (enter || space) && on_button || sends).then(Instant::now);
+        if now != last {
+            self.tower.update(cx, |t, _| t.entered = now);
+        }
+        soon
     }
 
     /// A key that goes somewhere. True: it was one.

@@ -30,6 +30,8 @@ pub(super) fn hang() {
 
 /// Longer than an answer has to stand still (`still::STOOD_MS`).
 pub(super) const READ: u64 = 760;
+/// Longer than two quick presses of a key lie apart (`KEY_GAP_MS`).
+pub(super) const KEYS: u64 = 560;
 
 /// Since `at` so much time went by that the question may count as read: this
 /// machine stalled, and what the test is about can't be told.
@@ -1281,5 +1283,177 @@ fn the_other_buttons_as_before_need_their_time_too(cx: &mut TestAppContext) {
         wait(READ);
         w.click(spot, 1, 0);
         assert!(taken(&mut w), "{full}: \"Make it a rule\" is dead");
+    }
+}
+
+/// A key as the Mac sends it, down and up.
+fn key(w: &mut Win, key: &'static str) {
+    let keystroke = gpui::Keystroke::parse(key).unwrap();
+    w.cx.simulate_event(gpui::KeyDownEvent { keystroke: keystroke.clone(), is_held: false, prefer_character_input: false });
+    w.cx.simulate_event(gpui::KeyUpEvent { keystroke });
+    w.draw();
+}
+
+fn tab_to(w: &mut Win, id: &str) {
+    for _ in 0..90 {
+        let to = w.at(id).unwrap_or_else(|| panic!("{id} isn't drawn"));
+        key(w, "tab");
+        if to.contains(&super::keys::AT.get().center()) {
+            return;
+        }
+    }
+    panic!("{id} isn't in reach of Tab");
+}
+
+/// The message holds `text`, not sent yet.
+fn writes(w: &mut Win, text: &'static str) {
+    w.panel.clone().update_in(w.cx, |p, window, cx| p.text.update(cx, |s, cx| s.set_value(text, window, cx)));
+    w.draw();
+}
+
+fn written(w: &mut Win) -> String {
+    w.panel.read_with(w.cx, |p, cx| p.text.read(cx).value().to_string())
+}
+
+/// Enter twice on "Undo", which the tower refuses: the second isn't "Undo it anyway".
+#[gpui::test]
+fn enter_twice_on_undo_doesnt_undo_it_anyway(cx: &mut TestAppContext) {
+    for k in ["enter", "space"] {
+        let mut w = Win::open(cx, "k-act", Choice::Night, true, vec![], vec![]);
+        std::fs::write(w.dir.join("state.json"), json!({ "running": true, "decisions": [], "questions": [], "acts": [{ "id": "a1", "line": "Opened shop.", "state": "open", "undo": { "possible": true } }] }).to_string()).unwrap();
+        w.read_again();
+        let t = w.panel.read_with(w.cx, |p, _| p.tower.clone());
+        t.update(w.cx, |t, cx| {
+            t.nav.say(crate::orb::nav::Scope::All, "Opened shop.".into());
+            t.nav.receipt_of(Some("a1".into()));
+            cx.notify();
+        });
+        w.draw();
+        tower_says(Err("tower undo: not undone: shop has work in it. Undo it anyway with --force"));
+        tab_to(&mut w, "undo-a1");
+        key(&mut w, k);
+        key(&mut w, k);
+        assert_eq!(told(), ["undo a1 --json"], "{k}");
+    }
+}
+
+/// The same on "Resolve and close": a session works there, and the button is "Close anyway" by then.
+#[gpui::test]
+fn enter_twice_on_resolve_doesnt_close_it_anyway(cx: &mut TestAppContext) {
+    let mut w = Win::open(cx, "k-resolve", Choice::Night, true, vec![], vec![]);
+    space_page(&mut w);
+    tower_says(Ok("{}"));
+    w.panel.clone().update(w.cx, |p, cx| p.resolve_from_start("shop", cx));
+    w.draw();
+    tower_says(Err("tower space: a session there works: --force closes it"));
+    tab_to(&mut w, "resolve-go");
+    key(&mut w, "enter");
+    key(&mut w, "enter");
+    assert_eq!(told(), ["space resolve shop"]);
+    // A calm one is meant.
+    wait(KEYS);
+    tower_says(Ok("{}"));
+    key(&mut w, "enter");
+    assert_eq!(told(), ["space resolve shop --force"]);
+}
+
+/// Words stand half written in the message. An answer is given by key, on its button or in the
+/// card's own field, with Enter twice: the second doesn't send them.
+#[gpui::test]
+fn a_second_enter_doesnt_send_what_is_half_written(cx: &mut TestAppContext) {
+    for full in [false, true] {
+        for field in [false, true] {
+            let mut w = Win::open(cx, "k-draft", Choice::Night, full, vec![question("d1"), question("d2")], vec![]);
+            tower_says(Ok("{}"));
+            writes(&mut w, "half a thought");
+            if field {
+                w.panel.clone().update_in(w.cx, |p, window, cx| p.open_other("d1", 0, "", window, cx));
+                w.cx.simulate_input("only on dev");
+                w.draw();
+            } else {
+                tab_to(&mut w, "answer-d1-0");
+            }
+            wait(READ);
+            key(&mut w, "enter");
+            assert!(w.answered("d1"), "{full} {field}");
+            key(&mut w, "enter");
+            assert_eq!(written(&mut w), "half a thought", "{full} {field}: the draft was sent; told {:?}", told());
+        }
+    }
+}
+
+/// The two windows have one draft: Enter that opened the other window, and the second one there.
+#[gpui::test]
+fn a_second_enter_in_the_other_window_counts_for_nothing(cx: &mut TestAppContext) {
+    let mut w = Win::open(cx, "k-two", Choice::Night, false, vec![question("d1")], vec![]);
+    let (tower, mut made) = (w.panel.read_with(w.cx, |p, _| p.tower.clone()), None);
+    let other = w.cx.add_window(|window, cx| {
+        let panel = cx.new(|cx| Panel::full(tower, false, window, cx));
+        made = Some(panel.clone());
+        gpui_kit::base::Root::new(panel, window, cx)
+    });
+    let (panel, mut there) = (made.unwrap(), gpui::VisualTestContext::from_window(other.into(), w.cx));
+    there.run_until_parked();
+    panel.clone().update_in(&mut there, |p, window, cx| {
+        p.text.update(cx, |s, cx| {
+            s.set_value("half a thought", window, cx);
+            s.focus(window, cx);
+        });
+    });
+    there.update(|window, cx| drop(window.draw(cx)));
+    tower_says(Ok("{}"));
+    tab_to(&mut w, "answer-d1-0");
+    wait(READ);
+    key(&mut w, "enter");
+    assert!(w.answered("d1"));
+    for (calm, left) in [(false, "half a thought"), (true, "")] {
+        if calm {
+            wait(KEYS);
+        }
+        there.simulate_event(gpui::KeyDownEvent { keystroke: gpui::Keystroke::parse("enter").unwrap(), is_held: false, prefer_character_input: false });
+        there.run_until_parked();
+        assert_eq!(panel.read_with(&there, |p, cx| p.text.read(cx).value().to_string()), left, "calm: {calm}");
+    }
+}
+
+/// Letters right after a press go to the message, with their spaces.
+#[gpui::test]
+fn what_is_typed_after_a_press_keeps_its_spaces(cx: &mut TestAppContext) {
+    for full in [false, true] {
+        let mut w = Win::open(cx, "k-spaces", Choice::Night, full, vec![question("d1"), question("d2")], vec![]);
+        writes(&mut w, "");
+        tab_to(&mut w, "answer-d1-0");
+        wait(READ);
+        key(&mut w, "enter");
+        assert!(w.answered("d1"), "{full}");
+        for c in "go on now".chars() {
+            // (As the Mac names it: a space is the key "space".)
+            let key = if c == ' ' { "space".to_string() } else { c.to_string() };
+            w.cx.update(|window, cx| window.dispatch_keystroke(gpui::Keystroke { modifiers: Default::default(), key, key_char: Some(c.to_string()) }, cx));
+            w.draw();
+        }
+        assert_eq!(written(&mut w), "go on now", "{full}");
+    }
+}
+
+/// Enter twice on a merge card's button: where the second is what asks to be sure, it has to be calm.
+#[gpui::test]
+fn enter_twice_doesnt_merge(cx: &mut TestAppContext) {
+    for (look, full) in EVERY {
+        // (The new look asks to be sure only where something speaks against it, "As before" each time.)
+        let (id, checks) = if look == Choice::Before { ("merge-m1-0", "passing") } else { ("answer-m1-0", "failing") };
+        let mut w = Win::open(cx, "k-merge", look, full, vec![merge(&[57])], vec![pr(57, "dev", checks)]);
+        tab_to(&mut w, id);
+        wait(READ);
+        key(&mut w, "enter");
+        assert!(!w.merges(), "{look:?} {full}: one press merges");
+        key(&mut w, "enter");
+        assert!(!w.merges(), "{look:?} {full}: merged by a quick second Enter");
+        wait(READ);
+        w.draw();
+        tab_to(&mut w, id);
+        wait(READ);
+        key(&mut w, "enter");
+        assert!(w.merges(), "{look:?} {full}: a calm second one is dead");
     }
 }
