@@ -345,6 +345,13 @@ pub enum Request {
         answers: serde_json::Value,
         #[serde(default = "yes")]
         submit: bool,
+        /// Who gives it: the terminal it runs in, or a press in one of the
+        /// Mac's windows (`peers::PRESSED`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+        /// The user's words it goes by, when a tower or a session gives them (`daemon::word`).
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        said: String,
     },
     /// The brain's recommended answers for a question set.
     Recommend {
@@ -383,7 +390,14 @@ pub enum Request {
         from: Option<String>,
     },
     /// The user dismissed a question set, or a decision (`d…`).
-    Dismiss { id: String },
+    Dismiss {
+        id: String,
+        /// Who gives it, and the user's words it goes by: as for `Answer`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        said: String,
+    },
     /// A decision put on hold (`reason`: the user's words, may be empty),
     /// or let go from hold (`unhold`; `reason`: what brought it back). `by`:
     /// who (`mac`, `phone:<device>`); none: the caller's terminal (`from`)
@@ -634,6 +648,16 @@ mod tests {
         assert_eq!(serde_json::to_string(&show).unwrap(), r#"{"cmd":"plan","action":"show"}"#);
         // A decision is answered through the request a question set is, with its own body.
         let answer: Request = serde_json::from_str(r#"{"cmd":"answer","target":"d0123456789ab","answers":{"choice":1}}"#).unwrap();
-        assert!(matches!(answer, Request::Answer { ref target, ref answers, submit: true } if crate::decisions::is_id(target) && answers["choice"] == 1));
+        assert!(matches!(answer, Request::Answer { ref target, ref answers, submit: true, from: None, .. } if crate::decisions::is_id(target) && answers["choice"] == 1));
+    }
+
+    /// An answer, a dismissal and a hold say who gives them: without it the
+    /// daemon takes anyone's for the user's.
+    #[test]
+    fn what_only_the_user_decides_says_who_gives_it() {
+        for cmd in [r#"{"cmd":"answer","target":"d0123456789ab","answers":{"choice":1},"from":"t5"}"#, r#"{"cmd":"answer","target":"q0123","answers":[],"from":"t5"}"#, r#"{"cmd":"dismiss","id":"d0123456789ab","from":"t5"}"#, r#"{"cmd":"hold","id":"d0123456789ab","reason":"later","from":"t5"}"#] {
+            let r: Request = serde_json::from_str(cmd).unwrap();
+            assert_eq!(serde_json::to_value(&r).unwrap()["from"], "t5", "{cmd}");
+        }
     }
 }
