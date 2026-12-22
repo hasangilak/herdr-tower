@@ -65,7 +65,7 @@ impl Asked {
     /// Beside what is missing, under the card's Details.
     pub fn words(&self) -> String {
         match self.state.as_str() {
-            ANSWERED => format!("its session: \u{201c}{}\u{201d}", self.said),
+            ANSWERED => format!("answered: \u{201c}{}\u{201d}", self.said),
             ENDED => "its session has ended: nobody can bring it any more".into(),
             _ => "asked, no answer yet".into(),
         }

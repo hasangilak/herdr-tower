@@ -4,11 +4,10 @@
 //!
 //! It waits, and looks again at the release track's next round, while the
 //! user talks with that session or stopped its turn, while its space is muted
-//! or the user stopped its driving, and while an account is near its usage
-//! limit. Whether the tower drives has no say: this is no step of work.
+//! or the user stopped its driving, and while the account it runs on is near
+//! its usage limit. Whether the tower drives has no say: this is no step of work.
 
 use super::sendq::Fresh;
-use crate::into_dev::OnDev;
 use crate::prod_ask::{self as ask, KEY, Place};
 use crate::prs::{Pr, Prs};
 use serde_json::Value;
@@ -27,8 +26,8 @@ pub trait Hands: Send + Sync {
     fn ended(&self, pr: &Pr) -> bool;
     /// Why it isn't asked just now.
     fn holds(&self, pr: &Pr, now: u64) -> Option<String>;
-    /// The account that is near its usage limit, or can't be read.
-    fn near(&self, now: u64) -> Option<String>;
+    /// The account that session runs on is near its usage limit, or can't be read.
+    fn near(&self, session: &str, now: u64) -> Option<String>;
     /// A note of this kind waits for that session already.
     fn waits(&self, session: &str) -> bool;
     fn queue(&self, session: &str, text: &str, key: &str) -> anyhow::Result<()>;
@@ -97,13 +96,9 @@ impl ProdAsk {
         }
         // (No note has this key: only what nobody was asked yet.)
         let due = self.asked_by("", None, now);
-        // (Nobody's usage is read for nothing.)
-        if due.is_empty() || self.hands.near(now).is_some() {
-            return;
-        }
         for (session, prs) in due {
             // What is due by the time it goes in is in it anyway (`fresh`).
-            if self.hands.waits(&session) || !self.hands.live(&prs[0]) || prs.iter().any(|p| self.hands.holds(p, now).is_some()) {
+            if self.hands.waits(&session) || self.hands.near(&session, now).is_some() || !self.hands.live(&prs[0]) || prs.iter().any(|p| self.hands.holds(p, now).is_some()) {
                 continue;
             }
             // Each note its own key: what one does with its PRs is no other's business.
@@ -130,7 +125,7 @@ impl ProdAsk {
         // Queued for these too, which are on prod by now, say, or answered.
         let over: Vec<String> = self.prs.list().iter().filter(|p| ask::asked_in(p) == Some(key) && !keys.contains(&p.key())).map(Pr::key).collect();
         self.prs.asked_for_prod(&over, key, 0);
-        let hold = if !self.hands.on() { Some("it is switched off".to_string()) } else { self.hands.near(now).or_else(|| prs.iter().find_map(|p| self.hands.holds(p, now))) };
+        let hold = if !self.hands.on() { Some("it is switched off".to_string()) } else { self.hands.near(session, now).or_else(|| prs.iter().find_map(|p| self.hands.holds(p, now))) };
         if let Some(why) = hold {
             self.prs.asked_for_prod(&keys, key, 0);
             return Fresh::Drop(why);
@@ -185,8 +180,9 @@ impl Hands for Live {
         })
     }
 
-    fn near(&self, now: u64) -> Option<String> {
-        super::drive::near(&self.shared.with(|s| s.accounts.clone()), crate::config::Config::live().drive.usage_stop, now)
+    fn near(&self, session: &str, now: u64) -> Option<String> {
+        let (accounts, its) = self.shared.with(|s| (s.accounts.clone(), s.agents.iter().find(|a| a.address == session).and_then(|a| a.account.clone())));
+        near(accounts, its.as_deref(), crate::config::Config::live().drive.usage_stop, now)
     }
 
     fn waits(&self, session: &str) -> bool {
@@ -196,6 +192,15 @@ impl Hands for Live {
     fn queue(&self, session: &str, text: &str, key: &str) -> anyhow::Result<()> {
         self.sendq.add_keyed_note(session, text, key).map(|_| ())
     }
+}
+
+/// Why nothing is asked on the account `its` (not known which: any) just now.
+/// (Only that one: a day later nobody is asked any more, and another account may be out for days.)
+fn near(mut accounts: Value, its: Option<&str>, stop: f64, now: u64) -> Option<String> {
+    if let (Some(its), Some(list)) = (its, accounts["list"].as_array_mut()) {
+        list.retain(|a| a["name"] == its);
+    }
+    super::drive::near(&accounts, stop, now)
 }
 
 /// Why nobody in `space` is asked anything just now.
@@ -213,6 +218,7 @@ fn space_holds(s: &crate::spaces::Spaces, space: &str) -> Option<String> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::into_dev::OnDev;
     use crate::prod_ask::tests::unseen;
     use serde_json::json;
     use std::sync::Mutex;
@@ -246,7 +252,7 @@ pub(crate) mod tests {
         fn holds(&self, pr: &Pr, _: u64) -> Option<String> {
             self.held.lock().unwrap().contains(&pr.number).then(|| "the user is at it there".into())
         }
-        fn near(&self, _: u64) -> Option<String> {
+        fn near(&self, _: &str, _: u64) -> Option<String> {
             self.near.lock().unwrap().then(|| "the a account is at 95 %".into())
         }
         fn waits(&self, session: &str) -> bool {
@@ -301,6 +307,10 @@ pub(crate) mod tests {
         ask.look(NOW + 200_000);
         ProdAsk::new(store.clone(), hands.clone()).look(NOW + 300_000);
         assert!(hands.waiting.lock().unwrap().is_empty() && (1..=4).all(|n| asked(&store, n)));
+        // Nor after a look at GitHub, which knows nothing of that.
+        store.insert_for_test(unseen(1));
+        assert!(asked(&store, 1));
+        ask.look(NOW + 350_000);
         // Nor does a release that has them all by then.
         hands.tracks.lock().unwrap()["Shop"]["repos"][0]["releases"] = json!([{ "state": "open", "carried": [1, 2, 3, 4] }]);
         ask.look(NOW + 400_000);
@@ -395,6 +405,52 @@ pub(crate) mod tests {
         let on = track(&[(1, "deployed")]);
         assert!(settling(true, &on, &p, NOW) && !settling(false, &on, &p, NOW) && !settling(true, &Value::Null, &p, NOW));
         assert!(!settling(true, &track(&[(1, "released")]), &p, NOW) && !settling(true, &on, &p, NOW + ask::STAYS_MS));
+    }
+
+    #[test]
+    fn only_the_account_it_runs_on_counts() {
+        let accounts = json!({ "list": [{ "name": "a", "seven_day": { "used": 95.0 } }, { "name": "b", "seven_day": { "used": 12.0 } }] });
+        let of = |its: Option<&str>| near(accounts.clone(), its, 90.0, NOW).is_some();
+        assert!(of(Some("a")) && !of(Some("b")));
+        assert!(of(None) && of(Some("gone")), "not known which, or how full: it waits");
+    }
+
+    /// Who may say what was seen on dev: whoever could have looked. Not a tower that is asked how it stands.
+    #[test]
+    fn only_its_session_or_reviewer_says_what_was_seen_on_dev() {
+        use crate::peers::Caller;
+        let mut p = unseen(1);
+        p.review.as_mut().unwrap().reviewer = "t9".into();
+        let (_, _, store) = shop("who", &[p]);
+        let who = |from: Option<&str>| match from {
+            Some("t40") => Caller::Brain("tower-shop".into()),
+            Some("t41") => Caller::Note("tower-shop".into()),
+            Some("t50") => Caller::User,
+            Some(a) => Caller::Session(a.into()),
+            None => Caller::Unknown,
+        };
+        let report = |status: &str, from: Option<&str>| super::super::validate(&store, "o/shop#1", "dev", status, "the list shows 3 rows", from, &who).map(|v| v["dev"]["status"].clone());
+        for from in [Some("t5"), Some("t40"), Some("t41"), None] {
+            for status in ["passed", "failed", "not-run"] {
+                let e = report(status, from).unwrap_err().to_string();
+                assert!(e.contains("only the session of o/shop#1 (t1) or its reviewer (t9) says what was seen of it on dev"), "{from:?} {status}: {e}");
+            }
+        }
+        let p = store.get("o/shop#1").unwrap();
+        assert!(p.for_prod.is_none() && p.follow.is_none(), "nothing was kept of it, and nobody is sent to repair");
+        for from in ["t1", "t9", "t50"] {
+            assert_eq!(report("passed", Some(from)).unwrap(), "passed", "{from}");
+        }
+        // Seen broken, and handed to the space's tower: that tower, or whom it gave it to, says how it ended.
+        report("failed", Some("t1")).unwrap();
+        assert!(report("passed", Some("t40")).is_err());
+        store.change("o/shop#1", |p| {
+            p.follow.as_mut().unwrap().state = "handed".into();
+            true
+        });
+        for from in ["t40", "t5"] {
+            assert_eq!(report("passed", Some(from)).unwrap(), "passed", "{from}");
+        }
     }
 
     #[test]

@@ -3312,11 +3312,16 @@ mod tests {
         let ((ask, hands, store), (q, _d), h) = (shop("sendq", &[crate::prod_ask::tests::unseen(1)]), queue(), Fake::default());
         let a = ask.clone();
         q.on_send(Arc::new(move |k: &str, session: &str| a.fresh(k, session, NOW)));
+        // It has worked for hours, long enough for another session's message to be typed in.
         h.set("t1", "working");
-        let (key, text) = (format!("{}{NOW}", crate::prod_ask::KEY), "as it was queued");
+        h.runs("t1", "claude-code", crate::history::now_ms() - 180 * 60_000);
+        *h.minutes.lock().unwrap() = 10;
+        let (key, text) = (format!("{}t1:{NOW}", crate::prod_ask::KEY), "as it was queued");
         q.add_keyed_note_with(&h, "t1", text, &key).unwrap();
         assert!(q.waits("t1", crate::prod_ask::KEY) && !q.waits("t2", crate::prod_ask::KEY) && !q.waits("t1", "review-push:"));
-        q.tick(&h);
+        for _ in 0..3 {
+            q.tick(&h);
+        }
         assert!(h.sent().is_empty(), "not into its turn");
         // Herdr doesn't take it at first: it stays, and goes in once.
         h.set("t1", "done");

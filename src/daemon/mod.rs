@@ -737,6 +737,8 @@ enum Says {
     Check,
     /// That it breaks nobody (`tower impact … clean`).
     Clean,
+    /// What was seen of it on dev (`tower validate … dev`, `crate::prod_ask`).
+    Look,
 }
 
 /// Who ran a command: `caller`, or a test's.
@@ -748,21 +750,23 @@ type Who<'a> = dyn Fn(Option<&str>) -> crate::peers::Caller + 'a;
 /// counts too, as for a flag. Once it is merged nothing is merged on it: a
 /// tower settles what is left on dev, and once its space's tower has it
 /// (`handed`), whichever session that tower gives it to reports what it ran
-/// there: any the tower can name. Anyone may report a break.
+/// there: any the tower can name. What was seen on dev is its session's or its
+/// reviewer's too, and nobody else's until it was seen broken and handed on: a
+/// tower that wasn't there has seen nothing. Anyone may report a break.
 fn may_report(pr: &crate::prs::Pr, says: Says, from: Option<&str>, who: &Who) -> Result<(), String> {
     use crate::peers::Caller;
     let from = from.map(str::trim).filter(|f| !f.is_empty());
     let reviewer = pr.review.as_ref().map(|r| r.reviewer.as_str()).unwrap_or("");
-    let own = |a: &str| !a.is_empty() && (a == reviewer || says == Says::Check && a == pr.session);
+    let own = |a: &str| !a.is_empty() && (a == reviewer || says != Says::Clean && a == pr.session);
     if from.is_some_and(own) {
         return Ok(());
     }
-    let merged = says == Says::Check && pr.state == "merged";
+    let merged = says != Says::Clean && pr.state == "merged";
     let handed = pr.follow.as_ref().is_some_and(|f| f.state == "handed");
     let you = match who(from) {
         Caller::User => return Ok(()),
         Caller::Session(a) if own(&a) || merged && handed => return Ok(()),
-        Caller::Brain(_) | Caller::Note(_) if merged => return Ok(()),
+        Caller::Brain(_) | Caller::Note(_) if merged && (says == Says::Check || handed) => return Ok(()),
         Caller::Session(a) if a == pr.session => format!("you are {a}, the session of the PR itself"),
         Caller::Session(a) | Caller::Brain(a) | Caller::Note(a) => format!("you are {a}"),
         Caller::Unknown => "the tower can't tell who is calling: run it in that session's own terminal".into(),
@@ -771,6 +775,7 @@ fn may_report(pr: &crate::prs::Pr, says: Says, from: Option<&str>, who: &Who) ->
     let its = if reviewer.is_empty() { "its reviewer (none is on it)".to_string() } else { format!("its reviewer ({reviewer})") };
     Err(match says {
         Says::Check => format!("not kept: only the session of {k} ({}) or {its} says how its checks went; {you}. If it is yours, tell the space's tower.", pr.session),
+        Says::Look => format!("not kept: only the session of {k} ({}) or {its} says what was seen of it on dev; {you}.", pr.session),
         Says::Clean => format!("not kept: only {its} says that {k} breaks nobody; {you}. Tell the reviewer what you ran. A break you found is yours to report: tower impact {k} breaks \"<what breaks, and who uses it>\"."),
     })
 }
@@ -785,7 +790,8 @@ fn validate(prs: &crate::prs::Prs, pr: &str, check: &str, status: &str, evidence
         prs.get(&key).ok_or_else(|| anyhow::anyhow!("no PR {key}"))?
     } else {
         let p = prs.get(&key).ok_or_else(|| anyhow::anyhow!("no PR {key}"))?;
-        may_report(&p, Says::Check, from, who).map_err(anyhow::Error::msg)?;
+        let says = if crate::prod_ask::is_look(&p, check) { Says::Look } else { Says::Check };
+        may_report(&p, says, from, who).map_err(anyhow::Error::msg)?;
         let p = prs.report_check(&key, check, status, evidence, from.unwrap_or(""))?;
         eprintln!("[prs] {key}: check {check} {status} (by {})", from.unwrap_or("?"));
         // A session reports after it pushed: GitHub is asked for its head now, not at the next poll,

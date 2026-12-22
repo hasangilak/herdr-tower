@@ -257,6 +257,8 @@ pub struct GoesOut {
 /// How many lines the card has for it, and how many changes one of them names.
 const LINES: usize = 6;
 const NAMED: usize = 12;
+/// How long the line about what was asked may get before it only counts.
+const ASKED_LINE: usize = 180;
 
 /// "#12, #13 (teammate-a); #14 (teammate-b)": all of them, by who they are from, up to `NAMED`.
 fn by_author(list: &[&Out]) -> String {
@@ -415,7 +417,12 @@ impl GoesOut {
                 out.push(format!("{words}: {}", ids(&list)));
             }
         }
-        let line = out.join("; ");
+        let mut line = out.join("; ");
+        // Too much for a line of the card: how many of each, and which ones under Details.
+        if line.chars().count() > ASKED_LINE {
+            let many = [(crate::prod_ask::ANSWERED, "said why it wasn't looked at"), (crate::prod_ask::ASKED, "asked, no answer yet"), (crate::prod_ask::ENDED, "session ended, nobody to ask")];
+            line = many.iter().map(|(s, w)| (of(s).len(), w)).filter(|(n, _)| *n > 0).map(|(n, w)| format!("{n} {w}")).collect::<Vec<_>>().join("; ") + " (which: under Details)";
+        }
         let first = line.chars().next()?;
         Some(format!("{}{}.", first.to_uppercase(), &line[first.len_utf8()..]))
     }
@@ -926,8 +933,11 @@ pub(crate) mod tests {
         assert_eq!(l[..2], ["5 changes: nothing checked on dev after the merge.", "#1 says \u{201c}no test account on dev\u{201d}; asked, no answer yet: #2, #3; its session has ended, nobody to ask: #4."]);
         assert!(l.len() == 3 && l[2].starts_with("Everything else in it is in place: 1 change"), "{l:?}");
         let d = g.each("h");
-        assert!(d[0].ends_with("missing: nothing checked on dev after the merge (its session: \u{201c}no test account on dev\u{201d})."), "{d:?}");
+        assert!(d[0].ends_with("missing: nothing checked on dev after the merge (answered: \u{201c}no test account on dev\u{201d})."), "{d:?}");
         assert!(d[1].ends_with("(asked, no answer yet).") && d[3].ends_with("(its session has ended: nobody can bring it any more).") && d[4].ends_with("after the merge."), "{d:?}");
+        // A release with a lot of it: how many of each.
+        let long = |n: u64| with(n, ["answered", "asked", "ended"][n as usize % 3], &"a long reason ".repeat(9));
+        assert_eq!(release((1..=40).map(long).collect()).lines("h")[1], "13 said why it wasn't looked at; 14 asked, no answer yet; 13 session ended, nobody to ask (which: under Details).");
         // Many answers: which ones on the card, why under Details. Nothing asked: no line.
         let l = release((1..=3).map(|n| with(n, "answered", "no time")).collect()).lines("h");
         assert_eq!(l[1], "Not looked at, say their sessions (why: under Details): #1, #2, #3.");
@@ -955,7 +965,7 @@ pub(crate) mod tests {
                     let (l, whole) = (g.lines("h"), g.each("h"));
                     assert!((1..=LINES).contains(&l.len()), "{l:?}");
                     assert_eq!(whole.len(), g.changes.len());
-                    assert!(asked.is_none_or(|a| l.contains(&a)), "{l:?}");
+                    assert!(asked.is_none_or(|a| l.contains(&a) && a.chars().count() <= ASKED_LINE + 1), "{l:?}");
                     // Nothing of it is silent on the card, and each change is by name under Details.
                     assert_eq!(l[0].contains("of others go out") || l[0].contains("Somebody else's"), n > 0, "{l:?}");
                     assert_eq!(l.iter().any(|l| l.contains("Yours to decide")), n > 0, "{l:?}");

@@ -2510,13 +2510,15 @@ without a result. The card never waits for an answer.
   again as it goes in: what was answered meanwhile is left out, what came to
   dev since is in it. It waits while the user talks with that session or
   stopped its turn, while its space is muted or its driving stopped, and while
-  an account is near its usage limit (`[drive] usage_stop`) or can't be read.
+  the account that session runs on is near its usage limit (`[drive]
+  usage_stop`) or can't be read.
   Whether the tower drives plays no part.
 - **The answer** is `tower validate <pr> dev passed|failed|not-run --evidence
-  "…"`. *Passed* needs what was seen; words that only say it works are refused
+  "…"`, from the PR's own session or its reviewer (or the user); no tower can
+  say it for them. *Passed* needs what was seen; words that only say it works are refused
   (that is a floor: whether the evidence is good, nobody judges here).
-  *Not-run* with the reason is a full answer: it stands on the card in the
-  session's words, holds nothing up, and isn't asked again. *Failed* means dev
+  *Not-run* with the reason is a full answer: it stands on the card in its
+  own words, holds nothing up, and isn't asked again. *Failed* means dev
   is broken by it: the session is told to fix or revert it, as for a planned
   check that fails there.
 - **On the card**, one line under what is missing: "#12 says “no test account
