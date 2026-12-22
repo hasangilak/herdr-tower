@@ -807,8 +807,8 @@ impl Panel {
         };
         let late = self.late_pick(set, t, cx);
         let own = |i: usize| {
-            let o = &tab.options[i];
-            Answer { pick: late.as_ref().is_some_and(|l| l.trim().eq_ignore_ascii_case(o.label.trim())), tick: tab.multi.then(|| matches!(&chosen, Choice::Opts(v) if v.contains(&i))), ..Answer::new(&o.label, Press::Ask(Key::Opt(i))).why(&o.description) }
+            let (label, why) = crate::questions::own_button(set, tab, i);
+            Answer { pick: late.as_ref().is_some_and(|l| l.trim().eq_ignore_ascii_case(label.trim())), tick: tab.multi.then(|| matches!(&chosen, Choice::Opts(v) if v.contains(&i))), ..Answer::new(&label, Press::Ask(Key::Opt(i))).why(&why) }
         };
         let mut out: Vec<Answer> = vec![];
         for k in keys {

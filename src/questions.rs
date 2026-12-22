@@ -1529,7 +1529,7 @@ pub fn drive(term: &mut dyn Term, set: &QuestionSet, answers: &[Answer], submit:
 
 /// Recommendations as `tower recommend` gives them: `[{tab, options: [{label, why, choice}]}]`
 /// (or `{"tabs": [...]}`), checked against the set: up to three per tab,
-/// each a valid choice.
+/// each a valid choice, and on a menu each says what it does (`plainly`).
 pub fn parse_recs(v: &Value, set: &QuestionSet) -> Result<Vec<TabRecs>> {
     let list = v.get("tabs").unwrap_or(v);
     let recs: Vec<TabRecs> = serde_json::from_value(list.clone())?;
@@ -1549,7 +1549,7 @@ pub fn parse_recs(v: &Value, set: &QuestionSet) -> Result<Vec<TabRecs>> {
         }
         out.push(TabRecs { tab: r.tab, options: kept });
     }
-    Ok(out)
+    Ok(plainly(set, out))
 }
 
 /// The one-line message the tower's brain gets for a new question set.
@@ -4481,6 +4481,90 @@ pub(crate) fn plain_yes(o: &Opt) -> bool {
     (l == "yes" || l.starts_with("yes ")) && !widens(o)
 }
 
+/// A plain no: "No", "No, keep planning", "No, and tell Codex what to do differently".
+fn plain_no(o: &Opt) -> bool {
+    let l = norm(&o.label);
+    (l == "no" || l.starts_with("no ")) && !widens(o)
+}
+
+/// All an option of a menu says. A long one goes on in the line below it
+/// ("Yes, and always allow access to", then the folder), which is read as its
+/// description.
+fn in_full(o: &Opt) -> String {
+    format!("{} {}", o.label.trim(), o.description.trim()).trim().to_string()
+}
+
+/// `tab` asks leave for something (permission, plan, Codex). Not a question
+/// of Claude's, also when it was read off the screen as a prompt: that one has
+/// a line for an answer of one's own, or sends what was chosen.
+fn asks_leave(set: &QuestionSet, tab: &Tab) -> bool {
+    let form = |o: &Opt| {
+        let l = norm(&o.label);
+        l.starts_with("type something") || l == "submit answers"
+    };
+    !matches!(set.kind.as_str(), "claude-ask" | "text") && !tab.options.iter().any(form)
+}
+
+/// The option `i` of `tab` as a button: what it says, and what stands below
+/// it. A prompt's that is more than a plain yes or no says all of it.
+pub fn own_button(set: &QuestionSet, tab: &Tab, i: usize) -> (String, String) {
+    let o = &tab.options[i];
+    let more = !plain_yes(o) && !plain_no(o);
+    if asks_leave(set, tab) && more { (in_full(o), String::new()) } else { (o.label.clone(), o.description.clone()) }
+}
+
+/// The recommendations of a prompt (`asks_leave`) say what they do.
+/// One that picks anything but a plain yes or a plain no ("Yes, and don't ask
+/// again for …") has the dialog's own words, whole, whatever was written for
+/// it, and is never the first, which the card shows as the tower's pick: a
+/// yes that lasts makes way for the plain yes, and with none there, or for
+/// any other pick, nothing is suggested and the card has the dialog's own
+/// options. Claude's questions and text replies are taken as they are.
+pub fn plainly(set: &QuestionSet, recs: Vec<TabRecs>) -> Vec<TabRecs> {
+    let plain = |mut r: TabRecs| {
+        let Some(tab) = set.tabs.get(r.tab).filter(|t| asks_leave(set, t)) else { return r };
+        let picks = |o: &Rec| pick_of(&Answer { tab: r.tab, choice: o.choice.clone(), attachments: vec![] }, tab).map(|p| p.options).unwrap_or_default();
+        let more = |o: &Rec| picks(o).into_iter().map(|i| &tab.options[i]).find(|o| !plain_yes(o) && !plain_no(o));
+        for o in r.options.iter_mut() {
+            if let [i] = picks(o)[..] {
+                o.choice = json!(i);
+            }
+            if let Some(own) = more(o) {
+                o.label = in_full(own);
+            }
+        }
+        let Some(first) = r.options.first().and_then(more) else { return r };
+        let lasting_yes = widens(first) && ["yes", "allow", "always", "approve"].contains(&norm(&first.label).split(' ').next().unwrap_or(""));
+        let Some(yes) = tab.options.iter().position(plain_yes).filter(|_| lasting_yes) else {
+            r.options.clear();
+            return r;
+        };
+        let first = match r.options.iter().position(|o| picks(o) == [yes]) {
+            Some(i) => r.options.remove(i),
+            None => Rec { label: tab.options[yes].label.clone(), why: String::new(), choice: json!(yes) },
+        };
+        r.options.insert(0, first);
+        // Three at most, and a no among them stays.
+        if r.options.len() > 3
+            && let Some(i) = r.options.iter().rposition(|o| more(o).is_some())
+        {
+            r.options.remove(i);
+        }
+        r
+    };
+    recs.into_iter().map(plain).collect()
+}
+
+/// What keeps the tower from giving its first picks itself (`safe_auto`).
+/// None: nothing does, or nothing was recommended yet.
+fn held_back(set: &QuestionSet) -> Option<String> {
+    match first_picks(set) {
+        Some(answers) => safe_auto(set, &answers).err(),
+        None if matches!(set.kind.as_str(), "claude-ask" | "text") => None,
+        None => set.recommendations.as_ref().map(|_| "no plain yes or no was recommended, so nothing is suggested".to_string()),
+    }
+}
+
 /// The tower swapped the brain's pick for the plain yes.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Swap {
@@ -4535,9 +4619,7 @@ pub fn decide(set: &QuestionSet, brain: Option<&str>, brain_reason: &str, policy
     }
     match brain {
         Some("auto") => {
-            if let Some(answers) = first_picks(set)
-                && let Err(why) = safe_auto(set, &answers)
-            {
+            if let Some(why) = held_back(set) {
                 return ("escalate".into(), why);
             }
             ("auto".into(), brain_reason.to_string())
@@ -4628,9 +4710,8 @@ pub fn decide_scored(
         // Keep moving: answered a little sooner (still never high risk).
         let t = if policy == "keep-moving" { crate::scoring::Thresholds { low: (t.low - 0.1).max(0.0), medium: (t.medium - 0.1).max(0.0), learn: t.learn } } else { t.clone() };
         let (auto, why) = by_scores(risk, confidence, &t);
-        let safe = first_picks(set).map(|a| safe_auto(set, &a).map(|_| ()));
-        match (auto, safe) {
-            (true, Some(Err(e))) => ("escalate".into(), e),
+        match (auto, held_back(set)) {
+            (true, Some(held)) => ("escalate".into(), held),
             (true, _) => ("auto".into(), why),
             (false, _) => ("escalate".into(), why),
         }
@@ -6584,6 +6665,37 @@ mod tests {
         ] {
             assert_eq!(must_escalate(&screen_set(name, msg)), None, "{name}");
         }
+    }
+
+    /// What lasts may stand below an option's label, a no may last too, and a question of Claude's
+    /// keeps what was written for it.
+    #[test]
+    fn a_recommendation_on_a_menu_says_all_it_picks() {
+        let opt = |label: &str, description: &str| Opt { label: label.into(), description: description.into(), ..Default::default() };
+        let said = |kind: &str, options: Vec<Opt>, picks: &[usize]| {
+            let set = QuestionSet { kind: kind.into(), tabs: vec![Tab { options, ..Default::default() }], ..Default::default() };
+            let options = picks.iter().map(|i| Rec { label: format!("Mine {i}"), why: "".into(), choice: json!(i) }).collect();
+            plainly(&set, vec![TabRecs { tab: 0, options }]).remove(0).options.into_iter().map(|o| (o.label, o.choice.as_u64().unwrap())).collect::<Vec<_>>()
+        };
+        let own = |l: &[(&str, u64)]| l.iter().map(|(l, c)| (l.to_string(), *c)).collect::<Vec<_>>();
+        let below = || vec![opt("Yes", ""), opt("Yes, allow it", "and don't ask again in this folder"), opt("No", "")];
+        assert_eq!(said("claude-permission", below(), &[2, 1]), own(&[("Mine 2", 2), ("Yes, allow it and don't ask again in this folder", 1)]));
+        assert_eq!(said("claude-permission", below(), &[1, 2]), own(&[("Yes", 0), ("Yes, allow it and don't ask again in this folder", 1), ("Mine 2", 2)]));
+        let folder = || vec![opt("Yes", ""), opt("Yes, and always allow access to", "/work/shop/menu from this project"), opt("No", "")];
+        assert_eq!(said("claude-permission", folder(), &[0, 1]), own(&[("Mine 0", 0), ("Yes, and always allow access to /work/shop/menu from this project", 1)]));
+        let no = || vec![opt("Yes", ""), opt("No, and don't ask again", ""), opt("No", "")];
+        assert_eq!(said("codex", no(), &[1, 0]), own(&[]), "a no that lasts never becomes a yes");
+        assert_eq!(said("codex", no(), &[0, 1]), own(&[("Mine 0", 0), ("No, and don't ask again", 1)]));
+        assert_eq!(said("claude-ask", below(), &[1, 2]), own(&[("Mine 1", 1), ("Mine 2", 2)]));
+        // A question of Claude's read off the screen as a prompt: its suggestion stays, and its own buttons too.
+        let form = |last: &str| vec![opt("Two hours", "for this session"), opt("One hour", ""), opt(last, "")];
+        for last in ["Type something else", "Submit answers"] {
+            assert_eq!(said("claude-permission", form(last), &[0, 1]), own(&[("Mine 0", 0), ("Mine 1", 1)]), "{last}");
+        }
+        let set = |kind: &str, options: Vec<Opt>| QuestionSet { kind: kind.into(), tabs: vec![Tab { options, ..Default::default() }], ..Default::default() };
+        let button = |s: QuestionSet, i: usize| own_button(&s, &s.tabs[0], i);
+        assert_eq!(button(set("claude-permission", form("Type something else")), 0), ("Two hours".to_string(), "for this session".to_string()));
+        assert_eq!(button(set("claude-permission", folder()), 1), ("Yes, and always allow access to /work/shop/menu from this project".to_string(), String::new()));
     }
 
     #[test]

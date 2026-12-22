@@ -981,7 +981,8 @@ impl Panel {
                 .text_size(px(12.0))
                 .text_color(g.muted)
                 .child(if tab.multi { "Tick any of the session’s options" } else { "The session’s own options" });
-            for (i, o) in own.iter().map(|i| (*i, &tab.options[*i])) {
+            for i in own.iter().copied() {
+                let (label, about) = crate::questions::own_button(set, tab, i);
                 let on = matches!(&now, Choice::Opts(v) if v.contains(&i));
                 let (s, multi) = (set.clone(), tab.multi);
                 let mut chip = h_flex()
@@ -999,16 +1000,15 @@ impl Panel {
                     .when(on, |el| el.bg(fill(PALE)).border_color(fill(PALE)).text_color(rgb(NAVY)))
                     .when(!on, |el| el.border_color(rgba(LINE)).hover(|s| s.bg(rgba(SOFT))))
                     .children(key_of(Key::Opt(i)).map(kbd))
-                    .child(div().min_w_0().child(o.label.clone()))
+                    .child(div().min_w_0().child(label.clone()))
                     .when(!busy, |el| {
                         // Ticks go on one after the other, however quick.
-                        self.stands_for(if multi { Takes::Each } else { Takes::Once }, el, format!("own-{id}-{t}-{i}"), key_of(Key::Opt(i)), &o.label, cx, move |this, cx| {
+                        self.stands_for(if multi { Takes::Each } else { Takes::Once }, el, format!("own-{id}-{t}-{i}"), key_of(Key::Opt(i)), &label, cx, move |this, cx| {
                             let current = this.asks.cards.get(&s.id).and_then(|c| c.choices.get(t)).cloned().unwrap_or_default();
                             this.tap(&s, t, toggle(&current, multi, i), cx);
                         })
                     });
-                if !o.description.is_empty() {
-                    let about = o.description.clone();
+                if !about.is_empty() {
                     chip = chip.tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(about.clone()).build(window, cx));
                 }
                 row = row.child(chip);

@@ -456,6 +456,13 @@ With its recommendations the brain gives a decision: `tower recommend <id>
   "Yes, proceed", "Yes, manually approve edits"), and the swap is logged; with
   no plain yes, or any other pick ("No", "Tell Claude what to change"), it
   escalates. This holds for every policy.
+  Its buttons say what they do (`questions::plainly`): one that picks
+  anything but a plain yes or a plain no has the dialog's own words, whole,
+  whatever the brain wrote for it, and is never the tower's pick. A yes that
+  lasts makes way for the plain yes; where there is none, or for any other
+  pick, nothing is suggested and the card has the dialog's own options. A
+  question of Claude's that was read off the screen as a prompt (it has a
+  line for an answer of one's own) keeps its suggestion.
 - **escalate**: the card stays for the user, who hears one sentence: "The
   web session asks: Should I deploy to production? I'd say: Not yet." (held
   for later if another space is in focus, as notices are).

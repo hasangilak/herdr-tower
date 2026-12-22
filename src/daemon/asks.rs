@@ -1063,6 +1063,8 @@ impl Asks {
                 (set.state.decision, set.coming) = (Decision::Escalated, s.coming);
             }
             card::sync(&mut set);
+            // (A prompt's buttons may be from before they said what they do.)
+            set.recommendations = set.recommendations.take().map(|r| questions::plainly(&set, r));
             let t = look(&set.session);
             let why = match &t {
                 _ if !t.same(set.created_ms) => Some(CloseWhy::SessionGone),
@@ -8752,6 +8754,114 @@ pub(super) mod tests {
         // Another session's own question still goes through the brain.
         a.asked_after(text_q("tw-o3", "docs"), false);
         assert_eq!(told(&brain, 1).len(), 1);
+    }
+
+    /// A prompt's buttons say what they do: one that answers more than this once has the dialog's own
+    /// words, whatever a tower wrote for it, and is never the tower's pick. So on the card's set (the
+    /// Mac) and on its decision (the phone), also for a card kept over a restart: each button is
+    /// pressed, and its key is the one its label names.
+    #[test]
+    fn a_prompts_button_says_what_its_key_does() {
+        struct Keys(String, Vec<String>);
+        impl questions::Term for Keys {
+            fn read(&mut self) -> String {
+                if self.1.is_empty() { self.0.clone() } else { String::new() }
+            }
+            fn keys(&mut self, keys: &[&str]) -> Result<()> {
+                self.1.extend(keys.iter().map(|k| k.to_string()));
+                Ok(())
+            }
+            fn paste(&mut self, text: &str) -> Result<()> {
+                self.1.push(text.to_string());
+                Ok(())
+            }
+        }
+        let set = || {
+            let mut s = perm(PERM);
+            (s.created_ms, s.at_ms) = (Some(1), crate::history::now_ms());
+            s
+        };
+        let own: Vec<String> = set().tabs[0].options.iter().map(|o| o.label.clone()).collect();
+        let (lasting, auto_mode) = (own[1].as_str(), own[2].as_str());
+        assert!(lasting.contains("always allow access") && auto_mode.contains("auto mode"), "{own:?}");
+        let r = |label: &str, choice: Value| json!({ "label": label, "why": "It only runs the tests.", "choice": choice });
+        // What a tower recommended; the buttons that come of it, the pick first (none: the dialog's own, no pick).
+        let cases: Vec<(Vec<Value>, Vec<&str>)> = vec![
+            (vec![r("Allow the tests", json!(1)), r("Not now", json!(3))], vec!["Yes", lasting, "Not now"]),
+            (vec![r("Allow the tests", json!({ "option": 2 })), r("Run them once", json!(0)), r("Not now", json!(3))], vec!["Run them once", auto_mode, "Not now"]),
+            (vec![r("Run them", json!(1)), r("Run all", json!({ "options": [2] })), r("Not now", json!(3))], vec!["Yes", lasting, "Not now"]),
+            (vec![r("Run them once", json!(0)), r("Allow the tests", json!(1))], vec!["Run them once", lasting]),
+            (vec![r("Not now", json!(3)), r("Allow the tests", json!(1))], vec!["Not now", lasting]),
+        ];
+        for (recs, want) in cases {
+            for restarted in [false, true] {
+                let what = format!("{recs:?}, restarted: {restarted}");
+                let dir = tmp("says");
+                let path = dir.0.join("questions.json");
+                let run = || {
+                    let (a, _) = asks();
+                    let d = super::super::decisions::Decisions::at(a.shared.clone(), dir.0.join("decisions.json"));
+                    (a.stored_at(path.clone()).with_decisions(d.clone()), d)
+                };
+                let (mut a, mut d) = run();
+                let set = set();
+                a.upsert(set.clone());
+                a.recommend(&set.id, &json!([{ "tab": 0, "options": recs }]), Some("escalate"), "it is the user's", false).unwrap();
+                if restarted {
+                    // As an older tower kept it: the labels a tower wrote, its pick first.
+                    let mut kept = Saved::load(&path);
+                    let old: Vec<questions::Rec> = serde_json::from_value(json!(recs)).unwrap();
+                    kept.sets[0].set.recommendations = Some(vec![questions::TabRecs { tab: 0, options: old.clone() }]);
+                    drop((a, d));
+                    let mut book = crate::decisions::Book::load(&dir.0.join("decisions.json"));
+                    let opt = |r: questions::Rec| crate::decisions::Opt { label: r.label, answers: json!([{ "tab": 0, "choice": r.choice }]), ..Default::default() };
+                    book.open[0].options = old.into_iter().map(opt).collect();
+                    book.save(&dir.0.join("decisions.json")).unwrap();
+                    (a, d) = run();
+                    a.restore_from(kept, &mut |_: &str| Terminal::Unknown, &|_| false, crate::history::now_ms());
+                }
+                let now = a.get(&set.id).unwrap();
+                let card = d.get(&d.for_question(&set.id)[0]).unwrap();
+                let mac: Vec<(String, Value)> = now.recommendations.unwrap()[0].options.iter().map(|o| (o.label.clone(), o.choice.clone())).collect();
+                let phone: Vec<(String, Value)> = card.options.iter().map(|o| (o.label.clone(), o.answers[0]["choice"].clone())).collect();
+                assert_eq!(mac, phone, "{what}");
+                assert_eq!(mac.iter().map(|(l, _)| l.as_str()).collect::<Vec<_>>(), want, "{what}");
+                assert!(card.options[0].pick, "{what}");
+                let open = a.list();
+                for (n, (label, _)) in phone.iter().enumerate() {
+                    let taken = crate::decisions::takers(&card, &json!({ "choice": n, "label": label }), &open);
+                    assert_eq!(taken.unwrap().0.len(), 1, "{what}: the phone's press on {n} is taken");
+                }
+                for (label, choice) in mac {
+                    let mut term = Keys(fixture("claude-permission.txt"), vec![]);
+                    questions::drive(&mut term, &set, &[Answer { tab: 0, choice, attachments: vec![] }], true).unwrap();
+                    let does = set.tabs[0].options.iter().find(|o| term.1 == [o.key.clone()]).unwrap();
+                    let once = ["Yes", "No"].contains(&does.label.as_str());
+                    assert!(once || does.label == label, "{what}: \"{label}\" does \"{}\"", does.label);
+                }
+            }
+        }
+        // No plain yes to put in its place, or no yes at all: nothing is suggested, and an "auto" isn't followed.
+        let plan = || {
+            let s = questions::parse_screen(&fixture("claude-plan.txt")).unwrap();
+            questions::build("t38", "qfix plan", false, &s, None, "approve plan", "")
+        };
+        let mut only = perm(PERM);
+        only.tabs[0].options.remove(0);
+        // (A long one goes on in the line below it: the button has all of it.)
+        (only.tabs[0].options[0].label, only.tabs[0].options[0].description) = ("Yes, and always allow access to".into(), "/work/shop/menu from this project".into());
+        for (set, label, choice) in [(plan(), "Ask for a shorter plan", 2), (only, "Allow the tests", 0)] {
+            for said in ["escalate", "auto"] {
+                let (a, d, _) = deciding(|| crate::tell::Level::Decisions);
+                a.upsert(set.clone());
+                a.recommend(&set.id, &json!([{ "tab": 0, "options": [r(label, json!(choice))] }]), Some(said), "it is fine", false).unwrap();
+                let card = d.get(&d.for_question(&set.id)[0]).unwrap();
+                let own: Vec<String> = set.tabs[0].options.iter().map(|o| format!("{} {}", o.label, o.description).trim().to_string()).collect();
+                assert!(label != "Allow the tests" || own[0] == "Yes, and always allow access to /work/shop/menu from this project");
+                assert_eq!(card.options.iter().map(|o| o.label.as_str()).collect::<Vec<_>>(), own, "{label}, {said}");
+                assert!(card.options.iter().all(|o| !o.pick) && a.get(&set.id).unwrap().state.decision == card::Decision::Escalated, "{label}, {said}");
+            }
+        }
     }
 
     /// The driver presses nothing once the set it answers is over (the
