@@ -72,9 +72,10 @@ pub fn free_at(path: &Path) -> Option<f64> {
 
 const GB: f64 = 1024.0 * 1024.0 * 1024.0;
 
-/// Why nothing opens by itself now (None: it may).
+/// Why nothing opens by itself now (None: it may): the disk, or every
+/// Claude account out of usage where it may be paid (`failover::hold`).
 pub fn hold() -> Option<String> {
-    held(free(), Limits::now().hold)
+    held(free(), Limits::now().hold).or_else(crate::failover::hold)
 }
 
 fn held(free: Option<f64>, limit: u64) -> Option<String> {
@@ -100,7 +101,7 @@ fn by_itself(who: &crate::peers::Caller) -> bool {
 }
 
 fn refusal(why: &str) -> String {
-    format!("not started: {why}: no session opens by itself until there is room again. Give the work to a session that runs, or wait. --force opens it anyway: only for the user's own wish to have this one now")
+    format!("not started: {why}: no session opens by itself until that is over. Give the work to a session that runs, or wait. --force opens it anyway: only for the user's own wish to have this one now")
 }
 
 // ---- one stretch of little room ----
@@ -483,6 +484,10 @@ pub mod tests {
         LEFT.set(Some(8.44));
         assert_eq!(hold().as_deref(), Some("the disk has 8.4 GB left, under 10"));
         LEFT.set(None);
+        // No usage where it wouldn't be paid holds the same starts, in its own words.
+        crate::failover::tests::HOLD.set(Some("every Claude account is out of usage".into()));
+        assert_eq!(hold().as_deref(), Some("every Claude account is out of usage"));
+        crate::failover::tests::HOLD.set(None);
         use crate::peers::Caller;
         assert!(by_itself(&Caller::Brain("tower-shop".into())) && by_itself(&Caller::Session("t5".into())) && by_itself(&Caller::Note("tower".into())));
         assert!(!by_itself(&Caller::User) && !by_itself(&Caller::Unknown), "a shell of the user's; a press on the Mac or the phone");

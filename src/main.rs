@@ -252,11 +252,12 @@ enum Cmd {
     /// A Claude account at its usage limit, and the work moved off it: each session or tower that hits
     /// its account's limit is resumed on the next account with usage (the default first), in its own
     /// terminal, with its conversation and what it was doing. No action: what is out, what moved, what
-    /// waits. `move <session> [--to <account>]`: move one now. `clear`: forget what is out and what waits.
+    /// waits. `move <session> [--to <account>]`: move one now. `clear [<account>]`: the user says that
+    /// account has usage again before its reset (they used a limit reset), or every one: what waits goes on.
     Failover {
         /// status, move or clear.
         action: Option<String>,
-        /// The session to move (its address or name).
+        /// The session to move (its address or name); with `clear`, the account.
         target: Option<String>,
         /// Where to move it (else the next account with usage).
         #[arg(long)]
@@ -1444,7 +1445,7 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Start { account, name, cwd, on, space, new_space, no_watch, agenda, title, plan_id, plan_stage, no_track, no_worktree, no_act, force, needs_mcp, model, effort, task } => {
             // A model or effort that is none: refused before a space or a worktree is made for it.
             let runs = config::RunsOn::of(config::session_model(), model.as_deref(), effort.as_deref())?;
-            // Before a space or a worktree is made for it. (On another machine: not this disk's.)
+            // Before a space or a worktree is made for it. (On another machine: not this disk's, nor these accounts'.)
             if on.is_none() {
                 disk::hold_start(force)?;
             }
@@ -3548,6 +3549,10 @@ fn failover_cmd(action: &str, target: &str, to: &str, json_out: bool) -> Result<
     let s = |v: &Value, k: &str| v[k].as_str().unwrap_or("").to_string();
     match action {
         "move" => println!("Moving {} from the {} account to {}: its conversation resumes in its own terminal.", s(&v, "moving"), s(&v, "from"), s(&v, "to")),
+        "clear" if v["account"].is_string() => match v["forgot_out"].as_u64() {
+            Some(0) => println!("The {} account wasn't out of usage.", s(&v, "account")),
+            _ => println!("The {} account has usage again; {} session(s) waiting for one go on.", s(&v, "account"), v["going_on"]),
+        },
         "clear" => println!("Every account has usage again: forgot {} found out of usage; {} session(s) waiting for one go on.", v["forgot_out"], v["going_on"]),
         _ => {
             for a in v["accounts"].as_array().into_iter().flatten() {

@@ -1099,9 +1099,10 @@ isn't one.
   first account is back: "Every Claude account is out of usage: 2
   sessions wait (fix-login (sandbox), the sandbox tower). The first back
   is orca, at 15:00." It offers **Go on at 15:00** (the default) and
-  **Leave them stopped**. The tower looks every 30 seconds. A session
-  whose own account is back is told to carry on where it is, one that can
-  move to another is moved, and the card follows what still waits.
+  **Leave them stopped**, and says what to do when you used a limit reset
+  (`tower failover clear <account>`). The tower looks every 30 seconds. A
+  session whose own account is back is told to carry on where it is, one
+  that can move to another is moved, and the card follows what still waits.
 - **Claude Code goes on by itself at the reset** ("Continue automatically
   at usage limit" in its /config, on unless turned off). Once the reset
   has come, a session whose screen says so ("Continuing automatically
@@ -1113,42 +1114,47 @@ isn't one.
   before. A tower waiting gets its note (the user's own request) whatever
   its screen says. An account back before its reset (below) has Claude
   Code still waiting for that time, so its sessions get the tower's note.
+- **Paid usage credits don't bring it back.** An account that goes on with
+  paid usage credits stays out for the tower until its real reset; only
+  the session where you switched them on goes on. A turn that goes through
+  on an account that is out looks the same with credits as after a limit
+  reset, so by itself it proves nothing: no new session starts there, none
+  is moved there, and those waiting for the account keep waiting. The
+  session that went on waits no more, and isn't moved while it works.
+  You're told once, in one line: "A turn of fix-login went through on the
+  default account, which is out of usage until Sun 02:00. The tower can't
+  tell a limit reset from paid usage credits, so nothing else goes there
+  until then. If you used a limit reset, say so: tower failover clear
+  default." That holds with credits on before the limit too, where no
+  limit message comes: an account cca records at 100% gets no new session,
+  and a project whose setup names it opens on one that has usage. With
+  every account out, a new session goes where it waits for the reset, not
+  where it may be paid. Where each may be paid, nothing opens by itself
+  until the first is back: the same starts wait, in the same way, as when
+  [the disk gets full](#when-the-disk-gets-full), and yours open.
 - **Back before its reset: a limit reset.** Claude Code's limit resets
-  (5-hour, weekly, a model's, full) refill an account's usage and keep its
-  reset day, so the reset time says nothing of one, and cca keeps the
-  window's highest percent (99% or 100%) until it resets. A turn that
-  goes through on an account the tower holds out does. Usage credits
-  look the same: a turn billed to them goes through too, and the tower
-  can't tell them apart. So it counts a turn only where the limit was
-  seen: on an account out by a limit message, a turn that began after
-  it, or the next turn of a session whose turn had ended on the limit;
-  on one out only by what cca records at 100% (no limit message, as with
-  usage credits on), only that next turn. A turn already under way when
-  the limit came proves nothing. For a model's limit
-  ("You've reached your Fable limit for this week") only a turn on that
-  model counts, by the transcript's last reply. The account is out no
-  more: new sessions start on it again, the sessions waiting for it go on
-  at once (the one whose turn went through already does, so nothing is
-  typed into it), and the card goes when nothing waits. What cca recorded
-  as spent then, and the window the limit named, read as not known ("–")
-  and don't hold it out until they reset or that window hits its limit
-  again (`cca ls` itself still shows the old percent). Sessions moved off
-  it stay where they are. You're told in one line: "The default account
-  has usage again before its weekly limit reset (it was out until Sun
-  02:00): a turn of fix-login went through at 19:20. A limit reset, most
-  likely." The tower learns of a reset only from such a turn: after a
-  limit it moves its sessions off the account, so often nothing runs
-  there, and it stays out. Then prompt a session on it, or run `tower
-  failover clear`: it brings every account back at once (it forgets what
-  the tower found and reads what cca records as spent as refilled), and
-  the sessions waiting go on where they are, each told to. An account
-  that is really still out comes back too: the next session sent there
-  hits its limit and is found out again.
+  refill an account's usage and keep its reset day, and cca keeps a
+  window's highest percent until it resets. The tower takes the account
+  back by itself when a turn went through on it and Claude Code's own count
+  of the plan's usage (kept in the account's `.claude.json`), taken after
+  the limit, has that window really lower: under 90%. Claude Code counts it
+  anew only now and then, and a model's limit ("You've reached your Fable
+  limit for this week") isn't among what the tower reads there, so a limit
+  reset can go unnoticed. Then say so: `tower failover clear default`
+  brings that account back at once, `tower failover clear` every one. New
+  sessions start on it again, the sessions waiting for it go
+  on at once, and the card goes when nothing waits. What cca recorded as
+  spent then, and the window the limit named, read as not known ("–") and
+  don't hold it out until they reset or that window hits its limit again
+  (`cca ls` itself still shows the old percent). Sessions moved off it stay
+  where they are. An account brought back that is really still out hits its
+  limit with the next session sent there and is found out again; with
+  credits on, that session is paid.
 
 ```sh
 tower failover                          # each account: has usage, or out until when; what moved (and any MCP server it lost); what waits
 tower failover move fix-login [--to orca]   # move one now (else to the next account with usage)
-tower failover clear                    # every account has usage again (after a limit reset): the waiting go on
+tower failover clear default            # you used a limit reset on it: it has usage again, and the waiting go on (none named: every account)
 ```
 
 Claude Code drops a conversation's earlier thinking when it is resumed
