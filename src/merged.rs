@@ -62,6 +62,9 @@ pub struct Look<'a> {
     /// Each space's own tower (`daemon::brains::towers`: `{"status": "working", …}`):
     /// not among its sessions, and the close ends it without asking.
     pub towers: &'a BTreeMap<String, Value>,
+    /// Whether the session of a PR in dev is asked for a look at it there, or
+    /// was and may still answer (`daemon::prod_ask::settling`).
+    pub asked: &'a dyn Fn(&Pr) -> bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -116,6 +119,10 @@ pub fn verdict(look: &Look, space: &str) -> Verdict {
     // What it left for dev has no result there yet.
     if let Some(p) = prs.iter().find(|p| crate::into_dev::owing(p)) {
         return Verdict::Hold(format!("{} has checks to run on dev", p.key()));
+    }
+    // For a while its session is still wanted: only it can say what it saw there.
+    if let Some(p) = prs.iter().find(|p| addresses.contains(&p.session.as_str()) && (look.asked)(p)) {
+        return Verdict::Hold(format!("{} is looked at on dev first", p.key()));
     }
     for h in here {
         let who = if h.name.is_empty() || h.name == h.address { h.address.clone() } else { format!("{} ({})", h.name, h.address) };
@@ -223,8 +230,10 @@ pub fn view() -> Result<Value> {
         .flatten()
         .filter_map(|m| Some((m["name"].as_str()?.to_string(), m.get("tower").filter(|t| t.is_object())?.clone())))
         .collect();
-    let look = Look { book: &book, spaces: &spaces, prs: &prs, here: &here, decisions: &decisions, tasks: &tasks, towers: &towers };
-    let on = crate::config::Config::live().findings.close_when_merged;
+    let (cfg, now) = (crate::config::Config::live(), crate::history::now_ms());
+    let asked = |p: &Pr| crate::daemon::prod_ask::settling(cfg.prs.asks_for_prod(), &state["releases"], p, now);
+    let look = Look { book: &book, spaces: &spaces, prs: &prs, here: &here, decisions: &decisions, tasks: &tasks, towers: &towers, asked: &asked };
+    let on = cfg.findings.close_when_merged;
     let list: Vec<Value> = bug_spaces(&book, &spaces)
         .into_iter()
         .map(|(space, findings)| match verdict(&look, &space) {
@@ -305,7 +314,8 @@ mod tests {
         let (b, s) = (book(&[("f1", BUG)]), spaces(&[(BUG, State::Ready)]));
         let no_tasks = |_: &str, _: &[&str]| 0;
         let no_towers = BTreeMap::new();
-        let check = |prs: &[Pr], here: &BTreeMap<String, Vec<Here>>, decisions: &[Value]| verdict(&Look { book: &b, spaces: &s, prs, here, decisions, tasks: &no_tasks, towers: &no_towers }, BUG);
+        let nobody = |_: &Pr| false;
+        let check = |prs: &[Pr], here: &BTreeMap<String, Vec<Here>>, decisions: &[Value]| verdict(&Look { book: &b, spaces: &s, prs, here, decisions, tasks: &no_tasks, towers: &no_towers, asked: &nobody }, BUG);
         let quiet = at(&[(BUG, vec![idle("t1"), idle("t2")])]);
         // Every PR merged into dev: it closes.
         assert_eq!(check(&[pr(12, BUG, "merged", "dev"), pr(14, BUG, "merged", "develop")], &quiet, &[]), Verdict::Close(vec!["o/app#12".into(), "o/app#14".into()]));
@@ -323,6 +333,13 @@ mod tests {
         assert_eq!(check(&[owing.clone()], &quiet, &[]), Verdict::Hold("o/app#12 has checks to run on dev".into()));
         owing.follow = Some(crate::into_dev::Follow { state: "done".into(), ..Default::default() });
         assert!(matches!(check(&[owing], &quiet, &[]), Verdict::Close(_)));
+        // Its session is asked for a look at it on dev: it stays for that, while it is there to answer.
+        let of_one = |session: &str| {
+            let (prs, both) = ([Pr { session: session.into(), ..pr(12, BUG, "merged", "dev") }], |p: &Pr| p.number == 12);
+            verdict(&Look { book: &b, spaces: &s, prs: &prs, here: &quiet, decisions: &[], tasks: &no_tasks, towers: &no_towers, asked: &both }, BUG)
+        };
+        assert_eq!(of_one("t1"), Verdict::Hold("o/app#12 is looked at on dev first".into()));
+        assert!(matches!(of_one("t77"), Verdict::Close(_)), "its session has ended: nobody is left to look");
         // Something of it at work, or waiting on the user: it stays.
         let merged = [pr(12, BUG, "merged", "dev")];
         let with = |h: Here| at(&[(BUG, vec![idle("t1"), h])]);
@@ -333,7 +350,7 @@ mod tests {
         assert_eq!(check(&merged, &with(Here { status: String::new(), ..idle("t2") }), &[]), Verdict::Hold("t2 is starting".into()));
         // Its own tower in a turn (it isn't among its sessions): it stays; ready or blocked, it doesn't hold.
         let tower = |st: &str| [(BUG.to_string(), json!({ "name": "tower-x", "status": st, "address": "t9" }))].into_iter().collect::<BTreeMap<_, _>>();
-        let with_tower = |st: &str| verdict(&Look { book: &b, spaces: &s, prs: &merged, here: &quiet, decisions: &[], tasks: &no_tasks, towers: &tower(st) }, BUG);
+        let with_tower = |st: &str| verdict(&Look { book: &b, spaces: &s, prs: &merged, here: &quiet, decisions: &[], tasks: &no_tasks, towers: &tower(st), asked: &nobody }, BUG);
         assert_eq!(with_tower("working"), Verdict::Hold("its own tower is working".into()));
         assert_eq!(with_tower("starting"), Verdict::Hold("its own tower is starting".into()));
         assert_eq!(with_tower("ready"), Verdict::Close(vec!["o/app#12".into()]));
@@ -344,7 +361,7 @@ mod tests {
         assert_eq!(check(&merged, &quiet, &[held]), Verdict::Hold("a card waits for the user there: Which fixture?".into()));
         // A task still in flight there.
         let one_task = |sp: &str, here: &[&str]| usize::from(sp == BUG && here.contains(&"t1"));
-        assert_eq!(verdict(&Look { book: &b, spaces: &s, prs: &merged, here: &quiet, decisions: &[], tasks: &one_task, towers: &no_towers }, BUG), Verdict::Hold("1 task is still in flight there".into()));
+        assert_eq!(verdict(&Look { book: &b, spaces: &s, prs: &merged, here: &quiet, decisions: &[], tasks: &one_task, towers: &no_towers, asked: &nobody }, BUG), Verdict::Hold("1 task is still in flight there".into()));
         // Nothing live there at all (quiet): it closes, its worktrees with it.
         assert_eq!(check(&merged, &BTreeMap::new(), &[]), Verdict::Close(vec!["o/app#12".into()]));
     }
@@ -368,7 +385,8 @@ mod tests {
         let prs = [pr(12, BUG, "merged", "dev"), pr(20, &nested, "open", "dev")];
         let no_tasks = |_: &str, _: &[&str]| 0;
         let no_towers = BTreeMap::new();
-        let look = Look { book: &b, spaces: &s, prs: &prs, here: &here, decisions: &[], tasks: &no_tasks, towers: &no_towers };
+        let nobody = |_: &Pr| false;
+        let look = Look { book: &b, spaces: &s, prs: &prs, here: &here, decisions: &[], tasks: &no_tasks, towers: &no_towers, asked: &nobody };
         assert_eq!(verdict(&look, BUG), Verdict::Close(vec!["o/app#12".into()]));
         assert_eq!(verdict(&look, &nested), Verdict::Hold("o/app#20 is still open".into()));
     }

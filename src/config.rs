@@ -249,6 +249,11 @@ pub struct PrsCfg {
     /// these are the settings it had last, and nothing is merged on them.
     #[serde(skip)]
     pub unread: bool,
+    /// Once a change is on dev, its session is asked, once, for what the card
+    /// of the release to prod still lacks of it: a look on dev, a planned
+    /// check nobody ran (`crate::prod_ask`). Off: it says what is missing,
+    /// and nobody is asked.
+    pub evidence_for_prod: bool,
     /// Where a PR's dependents are looked for (`crate::impact`): every git
     /// checkout under these folders (`~` allowed).
     pub impact_roots: Vec<String>,
@@ -256,11 +261,16 @@ pub struct PrsCfg {
 
 impl Default for PrsCfg {
     fn default() -> Self {
-        Self { auto_merge: true, auto_merge_low_risk: None, auto_merge_said: false, unread: false, impact_roots: vec!["~/Work".into()] }
+        Self { auto_merge: true, auto_merge_low_risk: None, auto_merge_said: false, unread: false, evidence_for_prod: true, impact_roots: vec!["~/Work".into()] }
     }
 }
 
 impl PrsCfg {
+    /// `evidence_for_prod`, unless the file can't be read just now.
+    pub fn asks_for_prod(&self) -> bool {
+        self.evidence_for_prod && !self.unread
+    }
+
     /// Whether auto-merge is on without the user having set it since it
     /// covers more than low-risk PRs: Some(true) on the word of the older
     /// `auto_merge_low_risk = true`, Some(false) by default. None: they set
@@ -1161,6 +1171,17 @@ mod tests {
         for t in ["", "[prs]\n", "[pr]\nauto_merge = true\n", "[prs]\nauto_merg = true\n", "[prs]\nauto_merge = false\n", "[prs]\nauto_merge = \"true\"\n"] {
             assert!(!Config::looked(Ok(t.into()), &mut None, &mut false).prs.reach(false).merges(), "{t:?}");
         }
+    }
+
+    /// Asking for what prod still needs is on unless the file says no, or can't be read just now.
+    #[test]
+    fn asking_for_prod_has_its_switch() {
+        let asks = |t: &str| Config::from_text(t).unwrap().prs.asks_for_prod();
+        assert!(asks("") && asks("[prs]\nauto_merge = false\n") && asks(&new_file().unwrap()));
+        assert!(!asks("[prs]\nevidence_for_prod = false\n"));
+        let (mut last, mut said) = (None, false);
+        assert!(Config::looked(Ok("[prs]\nauto_merge = false\n".into()), &mut last, &mut said).prs.asks_for_prod());
+        assert!(!Config::looked(Err(anyhow::anyhow!("no permission")), &mut last, &mut said).prs.asks_for_prod());
     }
 
     #[test]

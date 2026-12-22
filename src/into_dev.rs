@@ -787,9 +787,11 @@ pub const ANSWER_MS: u64 = 4 * 60 * 60_000;
 /// while a check still fails on dev, before the user decides after that.
 pub const SILENT_MS: u64 = 24 * 60 * 60_000;
 
-/// The checks of `pr` that dev still owes an answer.
+/// The checks of `pr` that dev still owes an answer. (A look on dev that
+/// showed it broken there is one: `crate::prod_ask`.)
 pub fn owed(pr: &Pr) -> Vec<&Check> {
-    pr.validation.iter().flat_map(|v| v.checks.iter()).filter(|c| c.on_dev() && !c.passed()).collect()
+    let broken = crate::prod_ask::look(pr).filter(|c| c.status == prscore::FAILED);
+    pr.validation.iter().flat_map(|v| v.checks.iter()).filter(|c| c.on_dev() && !c.passed()).chain(broken).collect()
 }
 
 /// It is merged into dev and something of it is still to be shown there:

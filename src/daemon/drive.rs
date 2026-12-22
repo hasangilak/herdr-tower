@@ -786,6 +786,14 @@ pub struct Live {
     pub since_ms: u64,
 }
 
+/// The latest turn of the session `address` ended with the user's Esc, after `since_ms`.
+pub fn stopped(address: &str, since_ms: u64) -> bool {
+    let Some(s) = super::sessions::registry().get(address).filter(|s| !s.transcript.is_empty()) else { return false };
+    let p = Path::new(&s.transcript);
+    let at = p.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64);
+    at.is_some_and(|at| at > since_ms) && std::fs::read_to_string(p).is_ok_and(|t| crate::questions::stopped_by_user(&t))
+}
+
 impl Hands for Live {
     fn settings(&self) -> Settings {
         // (Tests never read the user's config, nor drive on it.)
@@ -849,10 +857,7 @@ impl Hands for Live {
     }
 
     fn stopped(&self, address: &str, since_ms: u64) -> bool {
-        let Some(s) = super::sessions::registry().get(address).filter(|s| !s.transcript.is_empty()) else { return false };
-        let p = Path::new(&s.transcript);
-        let at = p.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64);
-        at.is_some_and(|at| at > since_ms) && std::fs::read_to_string(p).is_ok_and(|t| crate::questions::stopped_by_user(&t))
+        stopped(address, since_ms)
     }
 
     fn record(&self, space: &str, status: &str, text: &str) {

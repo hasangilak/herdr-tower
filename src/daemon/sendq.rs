@@ -898,6 +898,11 @@ impl SendQueue {
         self.add_note_as(h, session, text, false, Some(key))
     }
 
+    /// Whether a note whose key begins with `kind` is there for `session`.
+    pub fn waits(&self, session: &str, kind: &str) -> bool {
+        self.lock().items.iter().any(|i| i.session == session && i.key.as_deref().is_some_and(|k| k.starts_with(kind)))
+    }
+
     /// What a keyed note says as it goes in: `f(key, session)`.
     pub fn on_send(&self, f: FreshFn) {
         *self.fresh.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
@@ -3297,6 +3302,36 @@ mod tests {
         q.tick(&h);
         q.tick(&h);
         assert!(h.sent().is_empty() && q.lock().items.is_empty(), "{:?}", h.sent());
+    }
+
+    /// What prod needs of a change, asked through the queue: never into a
+    /// turn, once, and again only when the send itself failed.
+    #[test]
+    fn what_prod_needs_is_asked_between_turns_and_once() {
+        use crate::daemon::prod_ask::tests::{NOW, shop};
+        let ((ask, hands, store), (q, _d), h) = (shop("sendq", &[crate::prod_ask::tests::unseen(1)]), queue(), Fake::default());
+        let a = ask.clone();
+        q.on_send(Arc::new(move |k: &str, session: &str| a.fresh(k, session, NOW)));
+        h.set("t1", "working");
+        let (key, text) = (format!("{}{NOW}", crate::prod_ask::KEY), "as it was queued");
+        q.add_keyed_note_with(&h, "t1", text, &key).unwrap();
+        assert!(q.waits("t1", crate::prod_ask::KEY) && !q.waits("t2", crate::prod_ask::KEY) && !q.waits("t1", "review-push:"));
+        q.tick(&h);
+        assert!(h.sent().is_empty(), "not into its turn");
+        // Herdr doesn't take it at first: it stays, and goes in once.
+        h.set("t1", "done");
+        *h.send_fails.lock().unwrap() = true;
+        q.tick(&h);
+        assert!(h.sent().is_empty() && q.waits("t1", crate::prod_ask::KEY));
+        *h.send_fails.lock().unwrap() = false;
+        for _ in 0..3 {
+            q.tick(&h);
+        }
+        let sent = h.sent();
+        assert!(sent.len() == 1 && sent[0].contains("validate o/shop#1 dev"), "{sent:?}");
+        assert!(!q.waits("t1", crate::prod_ask::KEY) && store.get("o/shop#1").unwrap().for_prod.unwrap().asked_ms == NOW);
+        ask.look(NOW + 90_000);
+        assert!(!super::super::prod_ask::Hands::waits(&*hands, "t1"));
     }
 
     /// 26 Nov (a launched film space): the bug rule, queued as a note

@@ -36,6 +36,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::into_dev::{self, Stand};
+use crate::prod_ask::Asked;
 use crate::prs::Pr;
 
 /// A commit between prod and a release's head, as GitHub's compare lists it.
@@ -181,6 +182,9 @@ pub struct Out {
     /// What a followed one lacks: evidence somebody can still bring.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub missing: Vec<Point>,
+    /// Its session was asked for that, and what came back (`crate::prod_ask`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asked: Option<Asked>,
     /// What of a followed one the user decides, whatever evidence there is.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub yours: Vec<Point>,
@@ -208,7 +212,7 @@ impl Point {
 }
 
 /// The kinds of `Out::missing`, as the card says them, worst first.
-pub const FAILED: &str = "a planned check failed";
+pub const FAILED: &str = "a check failed";
 pub const REVIEW: &str = "no agreed review";
 pub const UNSEEN: &str = "nobody has looked at what it changes";
 pub const OPEN: &str = "planned checks aren't done";
@@ -277,11 +281,14 @@ fn by_author(list: &[&Out]) -> String {
 
 /// A reason as the card has it: the whole of it is under Details.
 fn short(text: &str) -> String {
-    const MOST: usize = 140;
-    if text.chars().count() <= MOST {
+    cut(text, 140)
+}
+
+fn cut(text: &str, most: usize) -> String {
+    if text.chars().count() <= most {
         return text.into();
     }
-    let cut: String = text.chars().take(MOST).collect();
+    let cut: String = text.chars().take(most).collect();
     format!("{}\u{2026}", cut.rsplit_once(' ').map_or(cut.as_str(), |(whole, _)| whole).trim_end_matches([',', ';', ':']))
 }
 
@@ -345,9 +352,12 @@ impl GoesOut {
         }
         let yours: Vec<&Out> = self.changes.iter().filter(|o| !o.yours.is_empty()).collect();
         let kinds: Vec<(&str, usize)> = MISSING.iter().map(|k| (*k, self.changes.iter().filter(|o| o.missing.iter().any(|p| p.kind == *k)).count())).filter(|(_, n)| *n > 0).collect();
+        let asked = self.asked();
         let ready = self.changes.iter().filter(|o| o.in_place()).count();
+        // What comes after the lines of the user's own: the line of what was asked, and of what is in place.
+        let last = usize::from(asked.is_some()) + usize::from(ready > 0);
         // One line for each change that is the user's, while that leaves room for the others.
-        if out.len() + yours.len() + kinds.len() + usize::from(ready > 0) <= LINES {
+        if out.len() + yours.len() + kinds.len() + last <= LINES {
             out.extend(yours.iter().map(|o| format!("Yours to decide: {}: {}.", o.named(false), short(&o.yours.iter().map(Point::whole).collect::<Vec<_>>().join("; ")))));
         } else if !yours.is_empty() {
             // Their numbers first: a line that is cut on a small card loses its end.
@@ -363,13 +373,51 @@ impl GoesOut {
             }
             out.push(format!("Yours to decide: {} ({}).", each.join(", "), what.join(", ")));
         }
-        if out.len() + kinds.len() + usize::from(ready > 0) <= LINES {
+        if out.len() + kinds.len() + last <= LINES {
             out.extend(kinds.iter().map(|(k, n)| format!("{}: {k}.", changes(*n))));
         } else {
             out.push(format!("Not in place yet: {}.", kinds.iter().map(|(k, n)| format!("{k} ({n})")).collect::<Vec<_>>().join(", ")));
         }
+        out.extend(asked);
         let what = if out.is_empty() { "Everything in it is in place" } else { "Everything else in it is in place" };
         (out, (ready > 0).then(|| format!("{what}: {}, reviewed and checked on dev, nothing for you to decide.", changes(ready))))
+    }
+
+    /// Puts beside what is missing what became of asking for it. `ended`: the session of a PR is gone.
+    pub fn with_asked(mut self, prs: &[Pr], repo: &str, ended: &dyn Fn(&Pr) -> bool) -> GoesOut {
+        // Each session is looked up once.
+        let mut known: BTreeMap<String, bool> = BTreeMap::new();
+        let mut ended = |p: &Pr| *known.entry(p.session.clone()).or_insert_with(|| ended(p));
+        for o in self.changes.iter_mut().filter(|o| !o.missing.is_empty()) {
+            o.asked = prs.iter().find(|p| p.repo == repo && p.number == o.number).and_then(|p| crate::prod_ask::asked(p, || ended(p)));
+        }
+        self
+    }
+
+    /// What became of asking for what is missing, in one line: an answer in
+    /// its own words while they are few.
+    fn asked(&self) -> Option<String> {
+        let of = |state: &str| self.changes.iter().filter(|o| o.asked.as_ref().is_some_and(|a| a.state == state)).collect::<Vec<_>>();
+        let ids = |list: &[&Out]| {
+            let more = if list.len() > NAMED { format!(", {} more", list.len() - NAMED) } else { String::new() };
+            format!("{}{more}", list.iter().take(NAMED).map(|o| o.id()).collect::<Vec<_>>().join(", "))
+        };
+        let mut out = vec![];
+        let said = of(crate::prod_ask::ANSWERED);
+        match said.as_slice() {
+            [] => {}
+            few if few.len() <= 2 => out.extend(few.iter().map(|o| format!("{} says \u{201c}{}\u{201d}", o.id(), cut(&o.asked.as_ref().map(|a| a.said.clone()).unwrap_or_default(), 90)))),
+            many => out.push(format!("not looked at, say their sessions (why: under Details): {}", ids(many))),
+        }
+        for (state, words) in [(crate::prod_ask::ASKED, "asked, no answer yet"), (crate::prod_ask::ENDED, "its session has ended, nobody to ask")] {
+            let list = of(state);
+            if !list.is_empty() {
+                out.push(format!("{words}: {}", ids(&list)));
+            }
+        }
+        let line = out.join("; ");
+        let first = line.chars().next()?;
+        Some(format!("{}{}.", first.to_uppercase(), &line[first.len_utf8()..]))
     }
 
     /// How many changes of others go out with it, as of its head `head`.
@@ -403,7 +451,7 @@ impl GoesOut {
                     _ if o.in_place() => "in place".into(),
                     _ => {
                         let yours = (!o.yours.is_empty()).then(|| format!("yours to decide: {}", words(&o.yours)));
-                        let missing = (!o.missing.is_empty()).then(|| format!("missing: {}", words(&o.missing)));
+                        let missing = (!o.missing.is_empty()).then(|| format!("missing: {}{}", words(&o.missing), o.asked.as_ref().map(|a| format!(" ({})", a.words())).unwrap_or_default()));
                         yours.into_iter().chain(missing).collect::<Vec<_>>().join(". ")
                     }
                 };
@@ -473,7 +521,7 @@ pub fn goes_out(repo: &str, dev: &str, range: &Range, changes: &[(Commit, Option
             Some(p) if mine && m.base == dev && !p.session.trim().is_empty() => (FOLLOWED, missing(p), risks(p)),
             _ => (UNFOLLOWED, vec![], vec![]),
         };
-        Out { sha: c.sha.clone(), number: m.number, title: m.title.clone(), url: m.url.clone(), author: m.author.clone(), whose: whose.into(), missing, yours }
+        Out { sha: c.sha.clone(), number: m.number, title: m.title.clone(), url: m.url.clone(), author: m.author.clone(), whose: whose.into(), missing, yours, asked: None }
     };
     GoesOut { sha: range.head.clone(), prod: range.prod.clone(), changes: changes.iter().map(one).collect(), unread: String::new() }
 }
@@ -481,15 +529,24 @@ pub fn goes_out(repo: &str, dev: &str, range: &Range, changes: &[(Commit, Option
 /// What a followed PR lacks before prod should have it. Empty: its review
 /// agreed to the very commit that was merged, somebody looked at what it
 /// changes, and each of its planned checks passed with evidence, one of them
-/// on dev since the merge.
+/// on dev since the merge, or its session looked at it there
+/// (`crate::prod_ask`).
 pub fn missing(pr: &Pr) -> Vec<Point> {
     let mut out: Vec<Point> = unreviewed(pr).map(|why| Point::new(REVIEW, why)).into_iter().collect();
     if pr.score.is_none() {
         out.push(Point::new(UNSEEN, ""));
     }
     let checks = pr.validation.as_ref().map(|v| v.checks.as_slice()).unwrap_or(&[]);
+    let look = crate::prod_ask::look(pr);
+    let broken = look.filter(|c| c.status == crate::prscore::FAILED);
+    if let Some(c) = broken {
+        out.push(Point::new(FAILED, format!("it failed on dev: {}", crate::agenda::clip(&c.proof, 200))));
+    }
+    let seen = crate::prod_ask::seen(pr);
     if checks.is_empty() {
-        out.push(Point::new(UNPLANNED, ""));
+        if !seen && broken.is_none() {
+            out.push(Point::new(UNPLANNED, ""));
+        }
         return out;
     }
     let names = |list: &[&crate::prscore::Check], how: bool| list.iter().map(|c| if how { format!("{} ({})", c.short(), c.status_word()) } else { c.short() }).collect::<Vec<_>>().join(", ");
@@ -506,7 +563,7 @@ pub fn missing(pr: &Pr) -> Vec<Point> {
     }
     // One that ran before the merge shows the PR's branch, not dev.
     let on_dev = |c: &crate::prscore::Check| c.on_dev() && c.passed() && c.at_ms.zip(pr.merged_ms).is_some_and(|(at, merged)| at >= merged);
-    if failed.is_empty() && open.is_empty() && !checks.iter().any(on_dev) {
+    if failed.is_empty() && open.is_empty() && broken.is_none() && !seen && !checks.iter().any(on_dev) {
         out.push(Point::new(ON_DEV, ""));
     }
     out
@@ -860,6 +917,23 @@ pub(crate) mod tests {
         assert!(g.lines("h")[0].chars().count() < 200 && g.lines("h")[0].ends_with("\u{2026}.") && g.each("h")[0].contains(&long), "{:?}", g.lines("h"));
     }
 
+    /// Under what is missing: that its sessions were asked, and what they said, in their words.
+    #[test]
+    fn the_card_says_what_became_of_asking() {
+        let with = |n: u64, state: &str, said: &str| Out { asked: Some(Asked { state: state.into(), said: said.into() }), ..change(n, &[ON_DEV], &[]) };
+        let g = release(vec![with(1, "answered", "no test account on dev"), with(2, "asked", ""), with(3, "asked", ""), with(4, "ended", ""), change(5, &[ON_DEV], &[]), change(6, &[], &[])]);
+        let l = g.lines("h");
+        assert_eq!(l[..2], ["5 changes: nothing checked on dev after the merge.", "#1 says \u{201c}no test account on dev\u{201d}; asked, no answer yet: #2, #3; its session has ended, nobody to ask: #4."]);
+        assert!(l.len() == 3 && l[2].starts_with("Everything else in it is in place: 1 change"), "{l:?}");
+        let d = g.each("h");
+        assert!(d[0].ends_with("missing: nothing checked on dev after the merge (its session: \u{201c}no test account on dev\u{201d})."), "{d:?}");
+        assert!(d[1].ends_with("(asked, no answer yet).") && d[3].ends_with("(its session has ended: nobody can bring it any more).") && d[4].ends_with("after the merge."), "{d:?}");
+        // Many answers: which ones on the card, why under Details. Nothing asked: no line.
+        let l = release((1..=3).map(|n| with(n, "answered", "no time")).collect()).lines("h");
+        assert_eq!(l[1], "Not looked at, say their sessions (why: under Details): #1, #2, #3.");
+        assert_eq!(release(vec![change(1, &[ON_DEV], &[])]).lines("h").len(), 1);
+    }
+
     #[test]
     fn the_card_has_six_lines_at_most_whatever_is_in_the_release() {
         let every: Vec<&str> = MISSING.to_vec();
@@ -870,10 +944,18 @@ pub(crate) mod tests {
                     all.extend(strays.iter().enumerate().map(|(i, w)| whose(200 + i as u64, w, "")));
                     all.extend((0..n).map(|i| change(300 + i, &every[..kinds], &[("auth", "auth (src/login.ts)")])));
                     all.push(change(1, &[], &[]));
+                    // Of each: a third said why not, a third hasn't answered, a third has ended.
+                    let states = ["answered", "asked", "ended"];
+                    for (i, o) in all.iter_mut().filter(|o| !o.missing.is_empty()).enumerate() {
+                        o.asked = Some(Asked { state: states[i % 3].into(), said: "why ".repeat(i % 3 * 20) });
+                    }
                     let g = release(all);
+                    let asked = g.asked();
+                    assert_eq!(asked.is_some(), n > 0 && kinds > 0);
                     let (l, whole) = (g.lines("h"), g.each("h"));
                     assert!((1..=LINES).contains(&l.len()), "{l:?}");
                     assert_eq!(whole.len(), g.changes.len());
+                    assert!(asked.is_none_or(|a| l.contains(&a)), "{l:?}");
                     // Nothing of it is silent on the card, and each change is by name under Details.
                     assert_eq!(l[0].contains("of others go out") || l[0].contains("Somebody else's"), n > 0, "{l:?}");
                     assert_eq!(l.iter().any(|l| l.contains("Yours to decide")), n > 0, "{l:?}");

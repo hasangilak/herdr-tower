@@ -415,7 +415,7 @@ impl Validation {
 }
 
 /// A check's report as given: its status (passed, failed, not run) and its evidence, which it must have.
-fn reported<'a>(status: &str, proof: &'a str) -> Result<(&'static str, &'a str)> {
+pub(crate) fn reported<'a>(status: &str, proof: &'a str) -> Result<(&'static str, &'a str)> {
     let status = match status.trim().to_lowercase().replace('-', "_").as_str() {
         "passed" | "pass" | "ok" => PASSED,
         "failed" | "fail" => FAILED,

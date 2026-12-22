@@ -508,7 +508,11 @@ impl Missions {
             let ledger = self.agendas.ledger();
             let tasks = |space: &str, here: &[&str]| ledger.in_flight(space, here);
             let towers = super::brains::towers();
-            let look = crate::merged::Look { book: &book, spaces: &s, prs: &prs, here: &here, decisions: &decisions, tasks: &tasks, towers: &towers };
+            // (Tests never read the user's config.)
+            let on = !cfg!(test) && crate::config::Config::live().prs.asks_for_prod();
+            let releases = self.shared.with(|s| s.releases.clone());
+            let asked = |p: &crate::prs::Pr| super::prod_ask::settling(on, &releases, p, now);
+            let look = crate::merged::Look { book: &book, spaces: &s, prs: &prs, here: &here, decisions: &decisions, tasks: &tasks, towers: &towers, asked: &asked };
             bugs.into_iter().map(|(space, findings)| (space.clone(), findings, crate::merged::verdict(&look, &space))).collect()
         };
         let (close, lines) = lock(&self.merged).step(verdicts, now);

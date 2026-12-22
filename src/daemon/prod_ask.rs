@@ -1,0 +1,398 @@
+//! Asks the sessions of what is on dev for what prod still needs of it
+//! (`crate::prod_ask` has the rules): one note a session, through the send
+//! queue, so never into a turn. No session is opened or woken for it.
+//!
+//! It waits, and looks again at the release track's next round, while the
+//! user talks with that session or stopped its turn, while its space is muted
+//! or the user stopped its driving, and while an account is near its usage
+//! limit. Whether the tower drives has no say: this is no step of work.
+
+use super::sendq::Fresh;
+use crate::into_dev::OnDev;
+use crate::prod_ask::{self as ask, KEY, Place};
+use crate::prs::{Pr, Prs};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+/// What the asking needs of the daemon.
+pub trait Hands: Send + Sync {
+    /// `[prs] evidence_for_prod`, as the file says now.
+    fn on(&self) -> bool;
+    /// The release tracks, by space, as the state has them.
+    fn releases(&self) -> Value;
+    /// The session of `pr` is there.
+    fn live(&self, pr: &Pr) -> bool;
+    /// It is gone: Herdr says so (not answering is no answer).
+    fn ended(&self, pr: &Pr) -> bool;
+    /// Why it isn't asked just now.
+    fn holds(&self, pr: &Pr, now: u64) -> Option<String>;
+    /// The account that is near its usage limit, or can't be read.
+    fn near(&self, now: u64) -> Option<String>;
+    /// A note of this kind waits for that session already.
+    fn waits(&self, session: &str) -> bool;
+    fn queue(&self, session: &str, text: &str, key: &str) -> anyhow::Result<()>;
+}
+
+#[derive(Clone)]
+pub struct ProdAsk {
+    prs: Prs,
+    hands: Arc<dyn Hands>,
+}
+
+/// Where `pr` is, from the release tracks.
+pub fn place(releases: &Value, pr: &Pr) -> Place {
+    let mut at = Place { on_dev: super::on_dev(releases, pr), ships: false, going: false, released: false, broken: false };
+    let same = |r: &&Value| r["repo"].as_str().is_some_and(|x| x.eq_ignore_ascii_case(&pr.repo));
+    for r in releases.as_object().into_iter().flat_map(|m| m.values()).flat_map(|t| t["repos"].as_array().into_iter().flatten()).filter(same) {
+        at.ships |= r["ships"].as_bool().unwrap_or(false);
+        at.broken |= !r["held"].is_null();
+        at.released |= r["changes"].as_array().into_iter().flatten().any(|c| c["number"].as_u64() == Some(pr.number) && c["stage"] == "released");
+        at.going |= r["releases"].as_array().into_iter().flatten().any(|x| x["state"] == "open" && x["carried"].as_array().into_iter().flatten().any(|n| n.as_u64() == Some(pr.number)));
+    }
+    // (A release that has it holds it on dev too: a deploy of it was seen, or can't be.)
+    at
+}
+
+/// A bug space stays open for `pr` a while: its session is asked, or was (`ask::settling`).
+pub fn settling(on: bool, releases: &Value, pr: &Pr, now: u64) -> bool {
+    on && ask::settling(pr, now) && {
+        let at = place(releases, pr);
+        at.ships && !at.released
+    }
+}
+
+impl ProdAsk {
+    pub fn new(prs: Prs, hands: Arc<dyn Hands>) -> ProdAsk {
+        ProdAsk { prs, hands }
+    }
+
+    /// The daemon's own.
+    pub fn on(&self) -> bool {
+        self.hands.on()
+    }
+
+    /// Its session has ended (the card: nobody can bring it any more).
+    pub fn ended(&self, pr: &Pr) -> bool {
+        self.hands.ended(pr)
+    }
+
+    /// The PRs of `session` (each session's, with none given) that `key`'s note asks about now.
+    fn asked_by(&self, key: &str, session: Option<&str>, now: u64) -> BTreeMap<String, Vec<Pr>> {
+        let (all, releases) = (self.prs.list(), self.hands.releases());
+        // One taken back since isn't on dev any more.
+        let undone = |p: &Pr| all.iter().any(|x| x.state == "merged" && x.repo == p.repo && x.number != p.number && crate::dev_health::reverts(&p.key(), x));
+        let mut out: BTreeMap<String, Vec<Pr>> = BTreeMap::new();
+        for p in all.iter().filter(|p| p.state == "merged" && session.is_none_or(|s| s == p.session)) {
+            if ask::asks(p, key, &place(&releases, p), now) && !undone(p) {
+                out.entry(p.session.clone()).or_default().push(p.clone());
+            }
+        }
+        out
+    }
+
+    /// One look: a note is queued for each session with something to ask.
+    pub fn look(&self, now: u64) {
+        if !self.hands.on() {
+            return;
+        }
+        let key = format!("{KEY}{now}");
+        let due = self.asked_by(&key, None, now);
+        // (Nobody's usage is read for nothing.)
+        if due.is_empty() || self.hands.near(now).is_some() {
+            return;
+        }
+        for (session, prs) in due {
+            // What is due by the time it goes in is in it anyway (`fresh`).
+            if self.hands.waits(&session) || !self.hands.live(&prs[0]) || prs.iter().any(|p| self.hands.holds(p, now).is_some()) {
+                continue;
+            }
+            // Asked from now on: one the user takes out of the queue isn't put there again.
+            let keys: Vec<String> = prs.iter().map(Pr::key).collect();
+            self.prs.asked_for_prod(&keys, &key, now);
+            match self.hands.queue(&session, &text(&prs), &key) {
+                Ok(()) => eprintln!("[releases] {session} is asked what prod needs of {}", keys.join(", ")),
+                Err(e) => {
+                    self.prs.asked_for_prod(&keys, &key, 0);
+                    eprintln!("[releases] {session} couldn't be asked what prod needs of {}: {e:#}", keys.join(", "));
+                }
+            }
+        }
+    }
+
+    /// The note as it goes in: what is due by now, all in one, asked from this
+    /// moment. Nothing any more, or not now: it doesn't go in (and what is
+    /// still due is asked at a later look).
+    pub fn fresh(&self, key: &str, session: &str, now: u64) -> Fresh {
+        let prs = self.asked_by(key, Some(session), now).remove(session).unwrap_or_default();
+        let keys: Vec<String> = prs.iter().map(Pr::key).collect();
+        let hold = if !self.hands.on() { Some("it is switched off".to_string()) } else { self.hands.near(now).or_else(|| prs.iter().find_map(|p| self.hands.holds(p, now))) };
+        if let Some(why) = hold {
+            self.prs.asked_for_prod(&keys, key, 0);
+            return Fresh::Drop(why);
+        }
+        if prs.is_empty() {
+            return Fresh::Drop("nothing is missing any more".into());
+        }
+        self.prs.asked_for_prod(&keys, key, now);
+        Fresh::Text(text(&prs))
+    }
+}
+
+fn text(prs: &[Pr]) -> String {
+    ask::note(&prs.iter().collect::<Vec<_>>(), &crate::config::tower_bin().display().to_string())
+}
+
+/// The daemon's hands.
+pub struct Live {
+    pub sendq: super::sendq::SendQueue,
+    pub shared: super::state::Shared,
+    /// Since when the daemon knows whose prompts are whose (`typed::talking`).
+    pub since_ms: u64,
+}
+
+impl Hands for Live {
+    fn on(&self) -> bool {
+        // (Tests never read the user's config, nor ask on it.)
+        !cfg!(test) && crate::config::Config::live().prs.asks_for_prod()
+    }
+
+    fn releases(&self) -> Value {
+        self.shared.with(|s| s.releases.clone())
+    }
+
+    fn live(&self, pr: &Pr) -> bool {
+        super::live_session(pr).is_some()
+    }
+
+    fn ended(&self, pr: &Pr) -> bool {
+        match crate::hc::lookup(&pr.session) {
+            crate::hc::Lookup::Found(t) => t["state"] != "live",
+            crate::hc::Lookup::Gone => true,
+            crate::hc::Lookup::Unreachable(_) => false,
+        }
+    }
+
+    fn holds(&self, pr: &Pr, now: u64) -> Option<String> {
+        let s = crate::spaces::load();
+        space_holds(&s, pr.space.as_deref().unwrap_or("")).or_else(|| {
+            let user = super::typed::talking(&pr.session, now, crate::drive::TALK_MS, self.since_ms);
+            (user || super::drive::stopped(&pr.session, 0)).then(|| "the user is at it there".into())
+        })
+    }
+
+    fn near(&self, now: u64) -> Option<String> {
+        super::drive::near(&self.shared.with(|s| s.accounts.clone()), crate::config::Config::live().drive.usage_stop, now)
+    }
+
+    fn waits(&self, session: &str) -> bool {
+        self.sendq.waits(session, KEY)
+    }
+
+    fn queue(&self, session: &str, text: &str, key: &str) -> anyhow::Result<()> {
+        self.sendq.add_keyed_note(session, text, key).map(|_| ())
+    }
+}
+
+/// Why nobody in `space` is asked anything just now.
+fn space_holds(s: &crate::spaces::Spaces, space: &str) -> Option<String> {
+    if crate::spaces::muted_in(s, space) {
+        return Some(format!("\"{space}\" is muted"));
+    }
+    let (name, m) = crate::missions::of(s, space)?;
+    if m.state == crate::missions::State::Closed || m.archived_ms.is_some() || m.closing_ms.is_some() {
+        return Some(format!("\"{name}\" is closed"));
+    }
+    m.drive.stopped.is_some().then(|| format!("the user stopped \"{name}\""))
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::prod_ask::tests::unseen;
+    use serde_json::json;
+    use std::sync::Mutex;
+
+    pub const NOW: u64 = 1_000_000 + 60_000;
+
+    #[derive(Default)]
+    pub struct Fake {
+        pub on: Mutex<bool>,
+        tracks: Mutex<Value>,
+        pub gone: Mutex<Vec<String>>,
+        held: Mutex<Vec<u64>>,
+        near: Mutex<bool>,
+        waiting: Mutex<Vec<(String, String, String)>>,
+        deaf: Mutex<bool>,
+    }
+
+    impl Hands for Fake {
+        fn on(&self) -> bool {
+            *self.on.lock().unwrap()
+        }
+        fn releases(&self) -> Value {
+            self.tracks.lock().unwrap().clone()
+        }
+        fn live(&self, pr: &Pr) -> bool {
+            !self.gone.lock().unwrap().contains(&pr.session)
+        }
+        fn ended(&self, pr: &Pr) -> bool {
+            !self.live(pr)
+        }
+        fn holds(&self, pr: &Pr, _: u64) -> Option<String> {
+            self.held.lock().unwrap().contains(&pr.number).then(|| "the user is at it there".into())
+        }
+        fn near(&self, _: u64) -> Option<String> {
+            self.near.lock().unwrap().then(|| "the a account is at 95 %".into())
+        }
+        fn waits(&self, session: &str) -> bool {
+            self.waiting.lock().unwrap().iter().any(|(s, ..)| s == session)
+        }
+        fn queue(&self, session: &str, text: &str, key: &str) -> anyhow::Result<()> {
+            if *self.deaf.lock().unwrap() {
+                anyhow::bail!("can't reach it");
+            }
+            self.waiting.lock().unwrap().push((session.into(), text.into(), key.into()));
+            Ok(())
+        }
+    }
+
+    fn track(changes: &[(u64, &str)]) -> Value {
+        json!({ "Shop": { "repos": [{ "repo": "o/shop", "ships": true, "deployed": { "sha": "x" }, "changes": changes.iter().map(|(n, s)| json!({ "number": n, "stage": s })).collect::<Vec<_>>(), "releases": [] }] } })
+    }
+
+    pub fn shop(name: &str, prs: &[Pr]) -> (ProdAsk, Arc<Fake>, Prs) {
+        let dir = std::env::temp_dir().join(format!("tower-prod-ask-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Prs::at(dir.join("prs.json"), "/usr/bin/false".into());
+        prs.iter().for_each(|p| store.insert_for_test(p.clone()));
+        let hands = Arc::new(Fake { on: Mutex::new(true), tracks: Mutex::new(track(&prs.iter().map(|p| (p.number, "deployed")).collect::<Vec<_>>())), ..Default::default() });
+        (ProdAsk::new(store.clone(), hands.clone()), hands, store)
+    }
+
+    fn asked(store: &Prs, n: u64) -> bool {
+        store.get(&format!("o/shop#{n}")).unwrap().for_prod.is_some_and(|f| f.asked_ms > 0)
+    }
+
+    /// Two changes of one session in one note, a third session's in its own; asked once, whatever comes after.
+    #[test]
+    fn each_session_is_asked_once_for_all_its_changes() {
+        let (ask, hands, store) = shop("once", &[unseen(1), unseen(2), Pr { session: "t2".into(), ..unseen(3) }]);
+        ask.look(NOW);
+        let sent = hands.waiting.lock().unwrap().clone();
+        assert_eq!(sent.iter().map(|(s, ..)| s.as_str()).collect::<Vec<_>>(), ["t1", "t2"]);
+        assert!(sent[0].1.contains("#1 (o/shop), PR #2 (o/shop)") && !sent[0].1.contains("#3") && sent[1].1.contains("#3"), "{sent:?}");
+        // While it waits a fourth change lands: it goes in with the note there is, not with another.
+        store.insert_for_test(unseen(4));
+        *hands.tracks.lock().unwrap() = track(&[(1, "deployed"), (2, "deployed"), (3, "deployed"), (4, "deployed")]);
+        ask.look(NOW + 90_000);
+        assert_eq!(hands.waiting.lock().unwrap().len(), 2);
+        let Fresh::Text(text) = ask.fresh(&sent[0].2, "t1", NOW + 100_000) else { panic!("it goes in") };
+        assert!(["#1 ", "#2 ", "#4 "].iter().all(|n| text.contains(n)) && !text.contains("#3 "), "{text}");
+        // The send failed and is tried again: the same note.
+        assert_eq!(ask.fresh(&sent[0].2, "t1", NOW + 101_000), Fresh::Text(text));
+        // It went in. Nothing asks again: not the next look, nor a daemon that starts anew.
+        hands.waiting.lock().unwrap().clear();
+        ask.look(NOW + 200_000);
+        ProdAsk::new(store.clone(), hands.clone()).look(NOW + 300_000);
+        assert!(hands.waiting.lock().unwrap().is_empty() && (1..=4).all(|n| asked(&store, n)));
+        // Nor does a release that has them all by then.
+        hands.tracks.lock().unwrap()["Shop"]["repos"][0]["releases"] = json!([{ "state": "open", "carried": [1, 2, 3, 4] }]);
+        ask.look(NOW + 400_000);
+        assert!(hands.waiting.lock().unwrap().is_empty());
+    }
+
+    /// Each guard alone: nobody is asked, and it is made up for when that is over.
+    #[test]
+    fn it_waits_while_it_would_be_in_the_way() {
+        let (ask, hands, store) = shop("guards", &[unseen(1)]);
+        let quiet = |why: &str| {
+            ask.look(NOW);
+            assert!(hands.waiting.lock().unwrap().is_empty() && !asked(&store, 1), "{why}");
+        };
+        *hands.on.lock().unwrap() = false;
+        quiet("switched off");
+        *hands.on.lock().unwrap() = true;
+        *hands.near.lock().unwrap() = true;
+        quiet("near a usage limit");
+        *hands.near.lock().unwrap() = false;
+        hands.held.lock().unwrap().push(1);
+        quiet("the user is there");
+        hands.held.lock().unwrap().clear();
+        hands.gone.lock().unwrap().push("t1".into());
+        quiet("its session has ended: none is opened for it");
+        assert!(ask.ended(&unseen(1)));
+        hands.gone.lock().unwrap().clear();
+        *hands.deaf.lock().unwrap() = true;
+        quiet("the queue didn't take it");
+        *hands.deaf.lock().unwrap() = false;
+        // A PR that takes it back is merged: dev hasn't got it any more.
+        store.insert_for_test(Pr { repo: "o/shop".into(), number: 9, title: "Revert \"change 1\"".into(), head: "revert-1-feat".into(), base: "dev".into(), state: "merged".into(), merged_ms: Some(NOW), session: String::new(), ..Default::default() });
+        quiet("it was reverted");
+        store.insert_for_test(Pr { repo: "o/shop".into(), number: 9, title: "Another change".into(), head: "feat".into(), base: "dev".into(), state: "merged".into(), merged_ms: Some(NOW), session: String::new(), ..Default::default() });
+        ask.look(NOW);
+        assert_eq!(hands.waiting.lock().unwrap().len(), 1);
+    }
+
+    /// Between queueing and going in things move on: it says what is so then.
+    #[test]
+    fn as_it_goes_in_it_is_looked_at_again() {
+        let (ask, hands, store) = shop("fresh", &[unseen(1)]);
+        ask.look(NOW);
+        let key = hands.waiting.lock().unwrap().pop().unwrap().2;
+        // The user is there now, or it was switched off: not sent, and asked at a later look.
+        hands.held.lock().unwrap().push(1);
+        assert!(matches!(ask.fresh(&key, "t1", NOW), Fresh::Drop(_)) && !asked(&store, 1));
+        hands.held.lock().unwrap().clear();
+        ask.look(NOW + 1);
+        let key = hands.waiting.lock().unwrap().pop().unwrap().2;
+        *hands.on.lock().unwrap() = false;
+        assert!(matches!(ask.fresh(&key, "t1", NOW), Fresh::Drop(_)) && !asked(&store, 1));
+        *hands.on.lock().unwrap() = true;
+        // It reported by itself meanwhile, by the same way as anybody would.
+        ask.look(NOW + 2);
+        let key = hands.waiting.lock().unwrap().pop().unwrap().2;
+        let p = store.report_check("o/shop#1", "dev", "passed", "the list shows 3 rows", "t1").unwrap();
+        assert!(crate::to_prod::missing(&p).is_empty(), "{:?}", crate::to_prod::missing(&p));
+        assert!(matches!(ask.fresh(&key, "t1", NOW + 3), Fresh::Drop(_)));
+    }
+
+    #[test]
+    fn where_a_change_is_comes_from_the_release_track() {
+        let p = unseen(1);
+        let of = |v: Value| place(&v, &p);
+        assert_eq!(of(track(&[(1, "deployed")])), crate::prod_ask::tests::PLACE);
+        assert_eq!(of(track(&[(1, "merged")])).on_dev, OnDev::NotYet);
+        assert!(of(track(&[(1, "released")])).released);
+        // One of another repo with its number, or no track at all: nothing is known of it.
+        let mut other = track(&[(1, "deployed")]);
+        other["Shop"]["repos"][0]["repo"] = json!("o/other");
+        for v in [other, Value::Null] {
+            assert_eq!(of(v), Place { on_dev: OnDev::Unknown, ships: false, going: false, released: false, broken: false });
+        }
+        let mut t = track(&[(1, "deployed")]);
+        t["Shop"]["repos"][0]["held"] = json!({ "since_ms": 1, "why": "x" });
+        t["Shop"]["repos"][0]["releases"] = json!([{ "state": "open", "carried": [1] }]);
+        assert!(of(t.clone()).broken && of(t).going);
+        // A bug space waits for it only where there is a prod to go to, switched on, and not for ever.
+        let on = track(&[(1, "deployed")]);
+        assert!(settling(true, &on, &p, NOW) && !settling(false, &on, &p, NOW) && !settling(true, &Value::Null, &p, NOW));
+        assert!(!settling(true, &track(&[(1, "released")]), &p, NOW) && !settling(true, &on, &p, NOW + ask::STAYS_MS));
+    }
+
+    #[test]
+    fn a_space_the_user_has_put_aside_is_left_alone() {
+        let mut s = crate::spaces::Spaces::default();
+        s.missions.insert("Shop".into(), Default::default());
+        assert_eq!(space_holds(&s, "Shop"), None);
+        s.mute.insert("shop".into());
+        assert!(space_holds(&s, "Shop").unwrap().contains("muted"));
+        s.mute.clear();
+        s.missions.get_mut("Shop").unwrap().drive.stopped = Some(Default::default());
+        assert!(space_holds(&s, "Shop").unwrap().contains("stopped"));
+        s.missions.get_mut("Shop").unwrap().drive.stopped = None;
+        s.missions.get_mut("Shop").unwrap().archived_ms = Some(1);
+        assert!(space_holds(&s, "Shop").unwrap().contains("closed"));
+    }
+}

@@ -478,6 +478,8 @@ pub struct Releases {
     shared: Shared,
     github: Arc<Github>,
     held: Arc<Held>,
+    /// Asks the sessions for what the release cards lack.
+    ask: Option<super::prod_ask::ProdAsk>,
 }
 
 /// Since when the dev of a repo is held, and why (`dev_health::Hold`): (repo, its dev).
@@ -491,7 +493,12 @@ pub fn cache_path() -> PathBuf {
 impl Releases {
     /// `cache`: the file what can't change is kept in (none: in memory only).
     pub fn new(prs: Prs, shared: Shared, gh: PathBuf, cache: Option<PathBuf>) -> Releases {
-        Releases { prs, shared, github: Arc::new(Github::new(gh, cache)), held: Arc::new(|_, _| None) }
+        Releases { prs, shared, github: Arc::new(Github::new(gh, cache)), held: Arc::new(|_, _| None), ask: None }
+    }
+
+    pub fn with_ask(mut self, ask: super::prod_ask::ProdAsk) -> Releases {
+        self.ask = Some(ask);
+        self
     }
 
     pub fn with_held(mut self, held: impl Fn(&str, &str) -> Option<crate::dev_health::Hold> + Send + Sync + 'static) -> Releases {
@@ -505,6 +512,9 @@ impl Releases {
         let _ = thread::Builder::new().name("releases".into()).spawn(move || {
             loop {
                 me.refresh();
+                if let Some(a) = &me.ask {
+                    a.look(crate::history::now_ms());
+                }
                 me.say_what_goes_out(crate::history::now_ms());
                 thread::sleep(EVERY);
             }
@@ -520,6 +530,11 @@ impl Releases {
                 // GitHub not answering once doesn't undo what it said of this very head.
                 Err(_) if p.goes_out.as_ref().is_some_and(|o| o.sha == p.head_sha && o.unread.is_empty()) => continue,
                 Err(why) => GoesOut::unread(&p.head_sha, &why),
+            };
+            // Switched off, the card says nothing of asking.
+            let out = match self.ask.as_ref().filter(|a| a.on()) {
+                Some(a) => out.with_asked(&all, &p.repo, &|pr| a.ended(pr)),
+                None => out,
             };
             self.prs.set_goes_out(&p.key(), out);
         }
@@ -808,6 +823,40 @@ echo "fake gh: $*" >&2; exit 1
         r.say_what_goes_out(now + 3);
         let said = warnings();
         assert!(said.iter().any(|w| w.contains("couldn't read everything")) && !said.iter().any(|w| w.contains("in place")), "{said:?}");
+    }
+
+    /// What became of asking stands on the release's card; switched off, the card is as without it.
+    #[test]
+    fn a_release_prs_card_says_what_its_sessions_were_asked() {
+        use crate::to_prod::tests::page;
+        let gh = deploys_gh("asked-for-prod", Path::new("/nonexistent"));
+        answer(&gh, "repos/o/shop/compare/main...m1?per_page=100&page=1", page(1, &[("m1", &["prod0"], "one", "me")]));
+        answer(&gh, "repos/o/shop/commits/m1/pulls?per_page=100", serde_json::json!([{ "number": 1, "merged_at": "2026-12-20T10:00:00Z", "merge_commit_sha": "m1", "title": "change 1", "user": { "login": "me" }, "base": { "ref": "dev" } }]));
+        answer(&gh, "user", serde_json::json!({ "login": "me" }));
+        let (ask, hands, _) = crate::daemon::prod_ask::tests::shop("card", &[]);
+        let prs = Prs::at(gh.with_file_name("prs.json"), gh.clone());
+        let release = Pr { repo: "o/shop".into(), number: 9, head: "dev".into(), base: "main".into(), head_sha: "m1".into(), state: "open".into(), ..Default::default() };
+        prs.insert_for_test(crate::prod_ask::tests::unseen(1));
+        prs.insert_for_test(release.clone());
+        let r = Releases::new(prs.clone(), Shared::new(State::new("off", "test", "test")), gh.clone(), None);
+        let without = r.clone();
+        let r = r.with_ask(ask);
+        let lines = |r: &Releases, now: u64| {
+            r.say_what_goes_out(now);
+            prs.get(&release.key()).unwrap().goes_out.unwrap().lines("m1")
+        };
+        let bare = lines(&without, NO_PR_MS);
+        assert_eq!(bare, ["1 change: nothing checked on dev after the merge."]);
+        assert_eq!(lines(&r, NO_PR_MS), bare, "nobody was asked yet");
+        hands.gone.lock().unwrap().push("t1".into());
+        assert_eq!(lines(&r, NO_PR_MS)[1], "Its session has ended, nobody to ask: #1.");
+        prs.report_check("o/shop#1", "dev", "not-run", "no test account there", "t1").unwrap();
+        assert_eq!(lines(&r, NO_PR_MS)[1], "#1 says \u{201c}no test account there\u{201d}.");
+        *hands.on.lock().unwrap() = false;
+        assert_eq!(lines(&r, NO_PR_MS), bare);
+        // Evidence counts, whoever asked for it.
+        prs.report_check("o/shop#1", "dev", "passed", "the list shows 3 rows", "t1").unwrap();
+        assert!(lines(&r, NO_PR_MS)[0].starts_with("Everything in it is in place: 1 change"));
     }
 
     /// What GitHub itself says of real ranges; only looked at. Each is

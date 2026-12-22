@@ -24,6 +24,7 @@ pub mod missions;
 pub mod narrate;
 pub mod owners;
 pub mod plans;
+pub mod prod_ask;
 pub mod progress;
 pub mod queue;
 pub mod releases;
@@ -366,13 +367,18 @@ pub fn run() -> Result<()> {
         std::sync::Arc::new(reviews::Real { sendq: sendq.clone(), decisions: decisions.clone(), watches: watches.clone() }),
     );
     reviews.start();
+    // What a release's card lacks is asked of the sessions, once, as soon as their change is on dev.
+    let for_prod = prod_ask::ProdAsk::new(prs.clone(), std::sync::Arc::new(prod_ask::Live { sendq: sendq.clone(), shared: shared.clone(), since_ms: crate::history::now_ms() }));
     // A push note to a reviewer says the PR's head as GitHub has it when it goes in (or nothing).
     {
-        let (r, p) = (reviews.clone(), prs.clone());
+        let (r, p, for_prod) = (reviews.clone(), prs.clone(), for_prod.clone());
         sendq.on_send(std::sync::Arc::new(move |key: &str, session: &str| {
             // A step a space's tower handed out on a drive note: not once the user stopped that space.
             if let Some(space) = key.strip_prefix(crate::drive::KEY) {
                 return missions::driver().and_then(|d| d.halted(space, session)).map_or(sendq::Fresh::Keep, sendq::Fresh::Drop);
+            }
+            if key.starts_with(crate::prod_ask::KEY) {
+                return for_prod.fresh(key, session, crate::history::now_ms());
             }
             if key.starts_with(crate::prs::ASK_KEY) { fresh_ask(&p, key) } else { r.fresh_push(key, session) }
         }));
@@ -428,7 +434,7 @@ pub fn run() -> Result<()> {
     // What the tower opened for the user lately, to show with the reply and to undo.
     let acts = acts::Acts::open(shared.clone(), hub.clone());
     // Where each space's changes stand: open, on dev, on prod (from GitHub, never from what sessions say).
-    releases::Releases::new(prs.clone(), shared.clone(), prs.gh().to_path_buf(), Some(releases::cache_path())).with_held(|repo, dev| DEV_WATCH.get().and_then(|d| d.held(repo, dev))).start();
+    releases::Releases::new(prs.clone(), shared.clone(), prs.gh().to_path_buf(), Some(releases::cache_path())).with_held(|repo, dev| DEV_WATCH.get().and_then(|d| d.held(repo, dev))).with_ask(for_prod).start();
     // A space's plan before it is launched, and its planner (`tower plan`).
     let plans = {
         // A stage sees its PRs' checks; the plan's questions go to the brain or the user's queue.

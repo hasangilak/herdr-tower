@@ -335,6 +335,9 @@ pub struct Pr {
     /// Merged into dev: the checks it still owes there, as they go (`crate::into_dev::step`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub follow: Option<crate::into_dev::Follow>,
+    /// Merged into dev: what its session was asked for prod's sake, and its look on dev (`crate::prod_ask`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub for_prod: Option<crate::prod_ask::ForProd>,
     /// A release PR: everything that goes out with it, and whose it is (`crate::to_prod`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub goes_out: Option<crate::to_prod::GoesOut>,
@@ -1760,6 +1763,9 @@ impl Prs {
     /// passed, failed or not run, with its evidence. The PR as it is now.
     pub fn report_check(&self, k: &str, check: &str, status: &str, proof: &str, by: &str) -> Result<Pr> {
         self.try_change(k, |pr| {
+            if crate::prod_ask::is_look(pr, check) {
+                return crate::prod_ask::report(pr, status, proof, by, crate::history::now_ms()).map(|_| true);
+            }
             if !pr.open() && status.to_lowercase().replace('-', "_").starts_with("after") {
                 bail!("{k} is {}: run it on dev now, and report it passed, failed or not-run", pr.state);
             }
@@ -2265,6 +2271,20 @@ impl Prs {
         });
     }
 
+    /// The sessions of these PRs are asked what prod still needs of them by
+    /// the note `note` (`crate::prod_ask`), going in at `now`. 0: it doesn't go
+    /// in after all, and they weren't asked.
+    pub fn asked_for_prod(&self, keys: &[String], note: &str, now: u64) {
+        for k in keys {
+            self.change(k, |pr| {
+                let f = pr.for_prod.get_or_insert_with(Default::default);
+                let was = f.clone();
+                (f.asked_ms, f.note) = (now, if now == 0 { String::new() } else { note.into() });
+                *f != was
+            });
+        }
+    }
+
     /// The question how `key`'s PR was validated (`ASK_KEY`) as it goes in to
     /// its session: its answer is waited for from now, or nothing is asked,
     /// when the PR closed or was reported on while it waited in the queue
@@ -2548,6 +2568,7 @@ fn keep_own(pr: &mut Pr, old: &Pr) {
     (pr.behind, pr.dev_broken, pr.dev_held, pr.undoes) = (old.behind.clone(), old.dev_broken.clone(), old.dev_held.clone(), old.undoes.clone());
     pr.held = old.held.clone();
     pr.follow = old.follow.clone();
+    pr.for_prod = old.for_prod.clone();
     pr.goes_out = old.goes_out.clone();
     pr.fix = old.fix.clone();
     pr.ticket = old.ticket.clone();

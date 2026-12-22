@@ -146,6 +146,9 @@ pub struct RepoTrack {
     pub changes: Vec<Change>,
     /// Newest first; an open one first of all.
     pub releases: Vec<Release>,
+    /// It has release PRs at all, whatever they carried: its dev goes to a prod.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ships: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deployed: Option<Deployed>,
     /// Its dev is broken by a merge of the tower's, which merges nothing but the repair into it.
@@ -258,7 +261,7 @@ pub fn track(space: &str, prs: &[Pr], releases: &[ReleasePr], deployed: &BTreeMa
         releases.reverse();
         // A landed release that carried nothing of this space isn't the space's.
         releases.retain(|r| r.state != "merged" || !r.carried.is_empty());
-        out.repos.push(RepoTrack { repo, dev, prod, changes, releases, deployed: dep, held: None });
+        out.repos.push(RepoTrack { repo, dev, prod, changes, releases, ships: !rels.is_empty(), deployed: dep, held: None });
     }
     out
 }
