@@ -1856,6 +1856,7 @@ impl Asks {
                     if set.command.is_empty() {
                         (set.command, set.dir, set.held) = (o.command.clone(), o.dir.clone(), o.held.clone());
                     }
+                    set.reason = questions::reason_now(&set, &set.reason);
                     (set.does, set.reading) = (o.does.clone(), o.reading);
                     // What a tab was answered with stays known after the screen stops showing it.
                     for (t, was) in set.tabs.iter_mut().zip(&o.tabs) {
@@ -1884,7 +1885,7 @@ impl Asks {
                         set.space = set.space.take().or_else(|| old.space.clone());
                         if old.state.decision == Decision::Escalated {
                             set.state.decision = Decision::Escalated;
-                            set.reason = old.reason.clone();
+                            set.reason = questions::reason_now(&set, &old.reason);
                             set.scores = old.scores.clone();
                         }
                         set.recommendations = old.recommendations.as_ref().map(|recs| {
@@ -2656,7 +2657,11 @@ impl Asks {
     }
 
     /// The tower's own yes to `set` (`own_yes`), when it has one.
+    /// None for one it can't read whole.
     fn own_yes_of(&self, set: &QuestionSet) -> Option<questions::RuleYes> {
+        if questions::unread(set) {
+            return None;
+        }
         if let Some(yes) = questions::memory_yes(set) {
             let label = set.tabs.first().and_then(|t| t.options.get(yes)).map(|o| o.label.clone()).unwrap_or_default();
             return Some(questions::RuleYes { label, choice: json!(yes), why: MEMORY_YES.into() });
@@ -2732,10 +2737,10 @@ impl Asks {
                 eprintln!("[questions] {id} isn't escalated ({why}): {e}");
                 return;
             }
-            s.reason = why.to_string();
+            s.reason = if questions::unread(s) { questions::UNREAD } else { why }.to_string();
             s.clone()
         };
-        eprintln!("[questions] {id} goes to the user: {why}");
+        eprintln!("[questions] {id} goes to the user: {}", set.reason);
         self.publish();
         self.event("update", Some(&set), id);
         self.tell_escalated(&set);
@@ -2813,7 +2818,7 @@ impl Asks {
             if card::apply(s, &Ev::Escalate).is_err() {
                 return;
             }
-            s.reason = why.to_string();
+            s.reason = if questions::unread(s) { questions::UNREAD } else { why }.to_string();
             s.clone()
         };
         self.publish();
@@ -7308,6 +7313,42 @@ mod command_tests {
         // The same one again in a session started anew: no second call.
         a.upsert(prompt("t2", TESTS));
         assert_eq!((answered.lock().unwrap().clone(), asked.lock().unwrap().len()), (vec!["qt1".to_string(), "qt2".into()], 1));
+    }
+
+    /// A prompt of which only the end can be read (beside a side panel a long
+    /// command's start was on no card): whatever the brain says, or if it says
+    /// nothing, the user gets it and its card says why; the tower types
+    /// nothing. Read whole a moment later, the card no longer says so.
+    #[test]
+    fn a_prompt_that_cant_be_read_whole_goes_to_the_user_and_says_so() {
+        let part = || {
+            let mut set = prompt("t1", TESTS);
+            (set.command, set.held, set.cut) = (String::new(), String::new(), true);
+            set
+        };
+        for brain in [Some("auto"), Some("escalate"), None] {
+            let (a, told, answered, asked) = reading(|_| Ok(HARMLESS.into()));
+            let set = a.upsert(part());
+            assert_eq!(set.state.decision, Decision::Deciding);
+            until(|| !told.lock().unwrap().is_empty());
+            match brain {
+                Some(word) => drop(a.recommend_scored("qt1", &json!([{ "tab": 0, "options": [{ "label": "Yes", "choice": 0 }] }]), Some(word), "routine", false, &questions::Said { risk: Some(crate::scoring::Risk::Low), confidence: Some(0.99), ..Default::default() }).unwrap()),
+                None => a.escalate("qt1", "no recommendation came in time"),
+            }
+            let s = a.get("qt1").unwrap();
+            assert_eq!((s.state.decision, s.reason.as_str()), (Decision::Escalated, questions::UNREAD), "{brain:?}");
+            assert!(a.own_yes_of(&s).is_none() && answered.lock().unwrap().is_empty() && asked.lock().unwrap().is_empty(), "{brain:?}");
+            let yes = vec![Answer { tab: 0, choice: json!(0), attachments: vec![] }];
+            assert_eq!(a.recheck(&part(), &yes).unwrap_err(), questions::UNREAD);
+            // Its command came: still the user's, but no longer for that.
+            let s = a.upsert(prompt("t1", TESTS));
+            assert_eq!((s.state.decision, s.reason.as_str()), (Decision::Escalated, "it needs your call"), "{brain:?}");
+        }
+        // A note in Claude's own memory, a dev deploy: no yes of the tower's to a part of a prompt either.
+        let (a, ..) = reading(|_| Ok(HARMLESS.into()));
+        let mut set = part();
+        (set.title, set.detail) = ("Allow: Deploy to dev?".into(), "│ gh workflow run deploy.yml --ref dev".into());
+        assert!(a.own_yes_of(&set).is_none());
     }
 
     /// Claude Code warns of a removal it can't rule out in commands that have
