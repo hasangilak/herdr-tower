@@ -3571,9 +3571,39 @@ fn spoke_in(session: &str, t: Option<&Value>) {
 
 /// Types a reply into a session as the user would (no note saying who sent
 /// it), only while it is idle or done (read again just before), without
-/// control characters, and never at the same time as other keys for it.
+/// control characters, and never at the same time as other keys for it. The
+/// user's own answer: when the session's screen took it instead of the
+/// session, it is typed a second time (`until_in`).
 fn type_into(address: &str, text: &str) -> Result<()> {
     let _typing = hc::typing(address);
+    let since = crate::history::now_ms();
+    let typed = questions::clean_text(text);
+    until_in(|| type_once(address, text), || super::arrived::arrived(address, &typed, since))
+}
+
+/// Types a reply (`go`: whether a turn started on it). When none did and
+/// the transcript says that it isn't there (`look`), once more: what took it
+/// is gone, mostly. An error when the session took neither. (One that comes
+/// only after the second was typed stands there twice. Both stay noted as the
+/// tower's, `type_once`, so it is one answer.)
+fn until_in(go: impl Fn() -> Result<bool>, look: impl Fn() -> Option<bool>) -> Result<()> {
+    let there = || super::arrived::wait(&look, super::arrived::WITHIN_NOT_STARTED);
+    if go()? || there() != Some(false) {
+        return Ok(());
+    }
+    eprintln!("[questions] a reply was typed, and its session didn't take it: once more");
+    match go() {
+        Ok(true) => Ok(()),
+        Ok(false) if there() != Some(false) => Ok(()),
+        Ok(false) => bail!("it was typed twice, and the session took neither"),
+        // It isn't free any more: at work on the first one, when that came after all.
+        Err(_) if there() == Some(true) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Types it once. Whether hc saw the session start on it.
+fn type_once(address: &str, text: &str) -> Result<bool> {
     let status = hc::get(address).map(|t| hc::status_live(&t)).unwrap_or(SessionStatus::Gone);
     let args = send_args(address, &questions::clean_text(text), &status)?;
     // Written down before it is typed: the prompt its hook reports is the tower's reply, not the user's.
@@ -3590,7 +3620,7 @@ fn type_into(address: &str, text: &str) -> Result<()> {
     if !out.status.success() {
         bail!("hc send: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
-    Ok(())
+    Ok(hc::started(&String::from_utf8_lossy(&out.stdout)))
 }
 
 /// `hc send`'s arguments for a reply to a session whose status is `status`
@@ -3598,7 +3628,7 @@ fn type_into(address: &str, text: &str) -> Result<()> {
 /// with `--if idle`). `--` before the terminal and the text, so a reply like
 /// "- yes" isn't taken for a flag.
 fn send_args(address: &str, text: &str, status: &SessionStatus) -> Result<Vec<String>> {
-    let mut args = vec!["send".to_string()];
+    let mut args = vec!["send".to_string(), "--json".to_string()];
     match status {
         SessionStatus::Idle => args.extend(["--if".to_string(), "idle".to_string()]),
         SessionStatus::Done => {}
@@ -7459,11 +7489,45 @@ pub(super) mod tests {
 
     #[test]
     fn replies_go_in_only_when_the_session_is_free() {
-        assert_eq!(send_args("t3", "- yes", &SessionStatus::parse("idle")).unwrap(), ["send", "--if", "idle", "--", "t3", "- yes"]);
-        assert_eq!(send_args("t3", "-x", &SessionStatus::parse("done")).unwrap(), ["send", "--", "t3", "-x"]);
+        assert_eq!(send_args("t3", "- yes", &SessionStatus::parse("idle")).unwrap(), ["send", "--json", "--if", "idle", "--", "t3", "- yes"]);
+        assert_eq!(send_args("t3", "-x", &SessionStatus::parse("done")).unwrap(), ["send", "--json", "--", "t3", "-x"]);
         assert!(send_args("t3", "yes", &SessionStatus::parse("working")).is_err());
         assert!(send_args("t3", "yes", &SessionStatus::parse("blocked")).is_err());
         assert!(send_args("t3", "yes", &SessionStatus::parse("")).is_err());
+    }
+
+    /// The user's answer is typed again when the session's screen took it,
+    /// never when it is there or nobody can tell, and it comes back to them
+    /// when the session takes neither.
+    #[test]
+    fn a_reply_the_session_did_not_take_is_typed_once_more() {
+        // What hc says of a start each time, what the transcript says after each, how often it is typed, whether it is in.
+        for (starts, there, times, ok) in [
+            ([true, true], [Some(false), Some(false)], 1, true),
+            ([false, true], [Some(true), Some(true)], 1, true),
+            ([false, true], [None, None], 1, true),
+            ([false, true], [Some(false), Some(false)], 2, true),
+            ([false, false], [Some(false), Some(true)], 2, true),
+            ([false, false], [Some(false), Some(false)], 2, false),
+        ] {
+            let n = std::cell::Cell::new(0);
+            let go = || {
+                n.set(n.get() + 1);
+                Ok(starts[n.get() - 1])
+            };
+            let said = until_in(go, || there[n.get() - 1]);
+            assert_eq!((n.get(), said.is_ok()), (times, ok), "{starts:?} {there:?}");
+        }
+        assert!(until_in(|| bail!("t3 is working now"), || Some(false)).is_err(), "it isn't free: not typed");
+        // It isn't free for the second one: at work on the first, or on something else.
+        for (came, ok) in [(true, true), (false, false)] {
+            let n = std::cell::Cell::new(0);
+            let go = || {
+                n.set(n.get() + 1);
+                if n.get() == 1 { Ok(false) } else { bail!("t3 is working now") }
+            };
+            assert_eq!(until_in(go, || Some(came && n.get() == 2)).is_ok(), ok);
+        }
     }
 
     #[test]
@@ -7733,6 +7797,46 @@ pub(super) mod tests {
 
     fn cards(d: &super::super::decisions::Decisions) -> Vec<serde_json::Value> {
         d.list(None, false)["decisions"].as_array().unwrap().clone()
+    }
+
+    /// The session took the first one after all, but only once the second was
+    /// typed: it has the same words twice. That is one answer: the card stays
+    /// answered, the words are one request, and neither prompt is taken for
+    /// something the user typed there.
+    #[test]
+    fn a_reply_that_came_late_and_twice_is_one_answer() {
+        use super::super::typed;
+        // Herdr sees the second start a turn, or none (the first is what the session works on).
+        // (What `type_once` does is done here by hand: a note before each, and both are kept.)
+        for (s, second) in [("tw-twice1", true), ("tw-twice2", false)] {
+            let (mut a, d, user, _) = typing();
+            let (went, requests) = (Arc::new(Mutex::new(vec![])), Arc::new(Mutex::new(vec![])));
+            let (w, r) = (went.clone(), requests.clone());
+            a.types = Arc::new(move |to: &str, text: &str| {
+                let n = std::cell::Cell::new(0);
+                let go = || {
+                    n.set(n.get() + 1);
+                    typed::done(typed::note(to, text, "reply"), true);
+                    w.lock().unwrap().push(text.to_string());
+                    Ok(second && n.get() == 2)
+                };
+                until_in(go, || Some(n.get() == 2))
+            });
+            a.requested = Arc::new(move |_: &str, words: &str, _: u64| r.lock().unwrap().push(words.to_string()));
+            turn_ends_on(&a, s, "The price list has two columns. Shall I sort it by name?");
+            let card = cards(&d)[0]["id"].as_str().unwrap().to_string();
+            says_yes(&a, &d, &card);
+            assert_eq!(*went.lock().unwrap(), ["Yes, go ahead", "Yes, go ahead"]);
+            for _ in 0..2 {
+                assert_ne!(typed::whose(s, "Yes, go ahead", None, crate::history::now_ms()), typed::Whose::User);
+                a.typed_by_tower(s, None);
+                a.seen(s, &Value::Null, &SessionStatus::parse("working"));
+                a.seen(s, &Value::Null, &SessionStatus::parse("idle"));
+            }
+            assert_eq!(*requests.lock().unwrap(), ["Yes, go ahead"]);
+            assert_eq!(d.get(&card).unwrap().state, crate::decisions::State::Answered);
+            assert_eq!((cards(&d).len(), user.lock().unwrap().len()), (0, 1), "no card comes back, and nothing more is told");
+        }
     }
 
     /// 22 Dec: two sessions of a space ended on the same last question, one

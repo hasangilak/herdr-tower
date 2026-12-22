@@ -213,6 +213,10 @@ the tower gave itself goes back to the brain (`[queue] <session> didn't get
 your own answer …`), and the user isn't told. It is typed only while the
 session is idle or done (read again just before; `hc send --if idle` when
 idle), never into a dialog.
+What a session shows in place of its input box can take the reply. When Herdr
+sees no turn start on it and the session's transcript doesn't have it, it is
+typed once more; when the session takes neither, the card comes back
+(`until_in`).
 
 When the user replies in the session's own terminal instead (its
 `UserPromptSubmit` hook brings the words, and the tower didn't type them),
