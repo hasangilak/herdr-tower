@@ -521,7 +521,9 @@ pub fn parse_screen(screen: &str) -> Option<Screen> {
         // (It begins at the very left, and the dialog's header is right under it.)
         let rule = lines[..best].iter().rposition(|l| l.starts_with("────")).map(|i| i + 1);
         let start = rule.unwrap_or(0);
-        let headed = lines[start..best].iter().find(|l| !l.trim().is_empty() && !is_rule(l)).is_some_and(|l| header(l));
+        // (And under the header what it asks for: a header alone says nothing of that.)
+        let mut said = lines[start..best].iter().filter(|l| !l.trim().is_empty() && !is_rule(l) && !dashes(l.trim()));
+        let headed = said.next().is_some_and(|l| header(l)) && said.any(|l| !l.contains("requires approval"));
         let bash = bash_block(&lines[start..best]);
         let dashed = lines[start..best].iter().filter(|l| dashes(l.trim())).count();
         let cut = rule.is_none() || !headed || (bash.is_none() && dashed % 2 == 1) || beside(&question);
@@ -4661,7 +4663,8 @@ mod tests {
             assert!(!set.cut && must_escalate(&set).is_none() && flat(&set.detail).contains(&flat(&command)), "{d:?}: {set:?}");
             assert_eq!(must_escalate(&read(&end_of(&screen, 9))), Some(UNREAD), "{d:?}, its start scrolled away");
             // No header under the line: nothing of it, only its rows, or only its notes.
-            for rest in ["", "   echo gone\n", " This command requires approval\n"] {
+            // Nor one with nothing under it but its notes.
+            for rest in ["", "   echo gone\n", " This command requires approval\n", " Bash command\n", " Bash command\n\n This command requires approval\n"] {
                 let set = read(&format!("⏺ I tidy up.\n\n{line}\n{rest}{d}{end}"));
                 assert_eq!((must_escalate(&set), set.title.as_str()), (Some(UNREAD), CUT_TITLE), "{d:?} {rest:?}");
             }
