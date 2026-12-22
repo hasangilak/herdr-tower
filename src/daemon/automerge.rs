@@ -212,6 +212,8 @@ fn too_long(what: &str) -> bool {
 /// How long GitHub has failed for one PR.
 struct Unsaid {
     waited: super::Waited,
+    /// The same, with no other PR to tell whose trouble it is too.
+    open: super::Waited,
     /// How often GitHub had answered (`prs::answers`), and when that last grew.
     answers: u64,
     answered_ms: u64,
@@ -219,6 +221,13 @@ struct Unsaid {
 
 /// A PR GitHub can't answer for this long is the user's.
 const UNSAID_MS: u64 = 30 * 60_000;
+
+/// The same when it can't be told whose trouble it is: GitHub answers
+/// something, and the same about no other PR either.
+const UNTOLD_MS: u64 = 2 * 60 * 60_000;
+
+/// How `Auto::why` says that only GitHub's silence made a PR the user's.
+const TRYING: &str = "of trying, and ";
 
 /// The PRs are looked at every ten seconds, and a look at GitHub may take as long again.
 const LOOK_MS: u64 = 20_000;
@@ -292,8 +301,14 @@ impl AutoMerger {
             }
             // One the tower gave up on at this commit is read again about every five minutes only, for its card.
             let gave_up = pr.auto.as_ref().filter(|a| a.state == "failed" && a.sha == pr.head_sha).map(|a| now.saturating_sub(a.at_ms));
-            if stale && !pr.head_sha.is_empty() && gave_up.is_none_or(|ms| ms % (5 * 60_000) < LOOK_MS) {
+            // (One only GitHub's silence made the user's too, read or not: it may answer by now.)
+            let silence = gave_up.is_some() && pr.auto.as_ref().is_some_and(|a| a.why.contains(TRYING));
+            if (stale || silence) && !pr.head_sha.is_empty() && gave_up.is_none_or(|ms| ms % (5 * 60_000) < LOOK_MS) {
                 unsaid = self.rescore(&pr, now).err().map(|e| (Part::Files, e)).or(unsaid);
+                if silence && unsaid.is_none() {
+                    eprintln!("[automerge] {k}: GitHub answers for it again: the tower's");
+                    self.prs.set_auto(&k, None);
+                }
             }
             if self.prs.get(&k).is_some_and(|p| p.waiting && matches!(auto_path(&p, on), Path::Waits(_))) {
                 self.prs.ask_validation(&k);
@@ -334,7 +349,9 @@ impl AutoMerger {
     /// Half an hour of that and the PR is the user's, with why. Only the time
     /// GitHub answers for something else counts: with it down, or the Mac
     /// offline, there is nothing to decide. Nor with that part of it down:
-    /// the trouble has to be this PR's own (`its_own`).
+    /// the trouble has to be this PR's own (`its_own`). When no other PR
+    /// shows which of the two it is, it is the user's after two hours: two
+    /// in trouble would else wait for each other for ever.
     fn waits_for_github(&self, pr: &Pr, what: Option<(Part, String)>, now: u64) {
         let k = pr.key();
         let Some((part, what)) = what else {
@@ -346,28 +363,35 @@ impl AutoMerger {
         }
         let mut all = self.unsaid.lock().unwrap_or_else(|e| e.into_inner());
         let answers = crate::prs::answers(self.prs.gh());
-        let u = all.entry(k.clone()).or_insert_with(|| Unsaid { waited: super::Waited::from(now), answers, answered_ms: now });
+        let u = all.entry(k.clone()).or_insert_with(|| Unsaid { waited: super::Waited::from(now), open: super::Waited::from(now), answers, answered_ms: now });
         if answers != u.answers {
             (u.answers, u.answered_ms) = (answers, now);
         }
-        if now.saturating_sub(u.answered_ms) > ANSWERING_MS || !self.its_own(part, &k, &what, now) {
+        if now.saturating_sub(u.answered_ms) > ANSWERING_MS {
             u.waited.skip(now);
+            u.open.skip(now);
             return;
         }
-        if u.waited.look(now) < UNSAID_MS {
-            return;
+        let own = self.its_own(part, &k, &what, now);
+        if !own {
+            u.waited.skip(now);
         }
+        let why = match u.open.look(now) {
+            _ if own && u.waited.look(now) >= UNSAID_MS => format!("{} minutes {TRYING}{what}", UNSAID_MS / 60_000),
+            ms if ms >= UNTOLD_MS => format!("{} hours {TRYING}{what} (nor for the other PRs it was asked about, so it may be GitHub)", UNTOLD_MS / 3_600_000),
+            _ => return,
+        };
         all.remove(&k);
         drop(all);
-        let why = format!("{} minutes of trying, and {what}", UNSAID_MS / 60_000);
         eprintln!("[automerge] {k}: the user's now: {why}");
         self.prs.set_auto(&k, Some(Auto { state: "failed".into(), why, sha: pr.head_sha.clone(), at_ms: now }));
     }
 
     /// Asks GitHub the same about another PR, a merged one too, when it
     /// answered for none in the last five minutes: whether that part of it is
-    /// down can't be told from `pr` alone. Once in five minutes, and each time
-    /// the one asked longest ago, so that one with trouble of its own doesn't
+    /// down can't be told from `pr` alone. Once in five minutes: one that was
+    /// fine when last asked, the latest first; else one never asked, then the
+    /// one asked longest ago, so that one with trouble of its own doesn't
     /// decide it for good.
     fn ask_another(&self, part: Part, pr: &Pr, now: u64) {
         let k = pr.key();
@@ -386,7 +410,14 @@ impl AutoMerger {
         probed.insert(part, now);
         drop(probed);
         let all = self.prs.list();
-        let Some(other) = all.iter().filter(|p| p.key() != k).min_by_key(|p| (last.get(&p.key()).map_or(0, |(at, _)| *at), p.repo != pr.repo, std::cmp::Reverse(p.number))) else { return };
+        let Some(other) = all.iter().filter(|p| p.key() != k).min_by_key(|p| {
+            let turn = match last.get(&p.key()) {
+                Some((at, true)) => (0, u64::MAX - at),
+                None => (1, 0),
+                Some((at, false)) => (2, *at),
+            };
+            (turn, p.repo != pr.repo, std::cmp::Reverse(p.number))
+        }) else { return };
         let gh = self.prs.gh();
         let said = match part {
             Part::Look | Part::Merges => crate::prs::fetch(gh, &other.repo, other.number).map(drop),
@@ -3843,10 +3874,81 @@ pub(super) mod tests {
         assert!(at.iter().all(Option::is_some), "hidden for ten hours: {at:?}");
     }
 
-    /// (With no healthy open one there is nobody to ask about it: said, not asserted.)
+    /// (With no healthy open one there is nobody to ask about it: two hours, then.)
     #[test]
     fn r67c_two_prs_github_never_says_merge_cleanly_dont_hide_each_other() {
         let at = [false, true].map(|b| two_in_trouble(Part::Merges, b).0);
-        assert!(at[1].is_some(), "hidden for ten hours: {at:?}");
+        assert!(at.iter().all(Option::is_some), "hidden for ten hours: {at:?}");
+        assert!(at[0] >= Some(120) && at[1] < Some(60), "{at:?}");
+    }
+
+    /// Two PRs whose diffs GitHub doesn't give, and no third one to ask
+    /// about: neither proves anything of the other. After two hours they are
+    /// the user's, and the tower's again once GitHub answers for them.
+    #[test]
+    fn with_nobody_to_go_by_a_pr_is_the_users_after_two_hours_and_the_towers_once_github_answers() {
+        const MIN: u64 = 60_000;
+        let (gh, prs, k) = mergeable("untold", 12, "abc");
+        let k14 = another_unread(&gh, &prs, 14);
+        for n in [12, 14] {
+            std::fs::write(gh.with_file_name(format!("diff-{n}.fails")), "HTTP 502: Bad Gateway (https://api.github.com/repos/o/app/pulls/1)").unwrap();
+        }
+        let m = AutoMerger::new(prs.clone(), || true);
+        let start = crate::history::now_ms();
+        let look = |i: u64, answers: bool| {
+            if answers {
+                crate::prs::answered(prs.gh()); // (the release track's own question)
+            }
+            m.tick_at(start + i * 2 * MIN)
+        };
+        // With GitHub silent for everything there is nothing to decide, however long.
+        let away = |from: &str, to: &str| [12, 14].iter().for_each(|n| std::fs::rename(gh.with_file_name(format!("pr-{n}{from}")), gh.with_file_name(format!("pr-{n}{to}"))).unwrap());
+        away(".json", ".away");
+        for i in 0..100 {
+            look(i, false);
+        }
+        assert_eq!(card(&prs, &k), None);
+        away(".away", ".json");
+        let since = 100;
+        let at = (since..since + 90).find(|i| {
+            look(*i, true);
+            card(&prs, &k).is_some()
+        });
+        let minutes = (at.expect("hidden for three hours") - since) * 2;
+        assert!((110..=126).contains(&minutes), "after {minutes} minutes");
+        let why = prs.get(&k).unwrap().auto.unwrap().why;
+        assert!(why.starts_with("2 hours of trying, and ") && why.contains("so it may be GitHub"), "{why}");
+        assert_eq!(merges(&gh), 0);
+        // It is asked about again now and then; the other one's trouble goes on.
+        std::fs::remove_file(gh.with_file_name("diff-12.fails")).unwrap();
+        let from = at.unwrap() + 1;
+        let merged = (from..from + 12).find_map(|i| look(i, true).first().cloned());
+        assert_eq!(merged, Some(k));
+        assert!(prs.get(&k14).unwrap().open());
+    }
+
+    /// Whom the tower asks about: one that was fine a short while ago, before one it knows nothing of.
+    #[test]
+    fn the_one_asked_about_is_one_that_was_fine() {
+        const MIN: u64 = 60_000;
+        let (gh, prs, k) = mergeable("ask-fine", 12, "abc");
+        for n in [13, 14, 15] {
+            merged_long_ago(&prs, &another_unread(&gh, &prs, n));
+        }
+        let m = AutoMerger::new(prs.clone(), || true);
+        let now = crate::history::now_ms();
+        let asked = || calls(&gh).lines().filter_map(|l| l.strip_prefix("pr diff ")).filter_map(|l| l.split(' ').next()?.parse::<u64>().ok()).collect::<Vec<_>>();
+        m.heard(Part::Files, "o/app#13", now, true, now);
+        m.heard(Part::Files, "o/app#15", now, false, now);
+        // An hour later none of that is news any more.
+        m.ask_another(Part::Files, &prs.get(&k).unwrap(), now + 60 * MIN);
+        assert_eq!(asked(), [13]);
+        // Not any more: then one never asked about, and the one that failed last.
+        std::fs::write(gh.with_file_name("diff-13.fails"), "HTTP 502").unwrap();
+        for i in 1..=3 {
+            std::fs::write(gh.with_file_name(format!("diff-{}.fails", [14, 15, 13][i as usize - 1])), "HTTP 502").unwrap();
+            m.ask_another(Part::Files, &prs.get(&k).unwrap(), now + (60 + 6 * i) * MIN);
+        }
+        assert_eq!(asked(), [13, 13, 14, 15]);
     }
 }
