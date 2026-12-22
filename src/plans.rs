@@ -408,6 +408,9 @@ pub struct Plan {
     /// Since when its planner stands as `planner` says.
     #[serde(skip_serializing_if = "is_zero_ms")]
     pub stands_ms: u64,
+    /// When its planner last got a word to work on: the user's, or the answer to a question.
+    #[serde(skip_serializing_if = "is_zero_ms")]
+    pub word_ms: u64,
 }
 
 /// A separate reviewer's read of a draft plan, before the user sees it.
@@ -921,6 +924,12 @@ impl Plan {
         self.revisions.iter().any(|r| r.status == "proposed") || !self.open_questions().is_empty()
     }
 
+    /// The findings in a change that waits for the user's word.
+    pub fn proposed_findings(&self) -> impl Iterator<Item = &Finding> {
+        let named: Vec<String> = self.revisions.iter().filter(|r| r.status == "proposed").flat_map(|r| r.findings.iter().map(|f| f.to_lowercase())).collect();
+        self.findings.iter().filter(move |f| f.revision.is_none() && named.contains(&f.id.to_lowercase()))
+    }
+
     /// Its questions not answered yet.
     pub fn open_questions(&self) -> Vec<&Question> {
         self.questions.iter().filter(|q| q.is_open()).collect()
@@ -1192,6 +1201,9 @@ impl Book {
             p.thread.drain(..drop);
         }
         p.updated_ms = now;
+        if who == Who::User {
+            p.word_ms = now;
+        }
         Ok(p.clone())
     }
 
@@ -1511,7 +1523,7 @@ impl Book {
         x.status = if apply { "applied".into() } else { "rejected".into() };
         x.proposed = Value::Null;
         let x = x.clone();
-        p.updated_ms = now;
+        (p.updated_ms, p.word_ms) = (now, now);
         Ok(x)
     }
 
@@ -1559,7 +1571,7 @@ impl Book {
         (x.status, x.answer, x.by, x.at_ms) = (Q_ANSWERED.to_string(), answer, if by == "tower" { "tower".into() } else { "you".into() }, Some(now));
         let x = x.clone();
         if let Some(p) = self.plans.iter_mut().find(|p| p.id == id) {
-            p.updated_ms = now;
+            (p.updated_ms, p.word_ms) = (now, now);
         }
         Ok(x)
     }

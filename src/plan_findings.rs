@@ -14,16 +14,18 @@
 //!   tower as one summary with the user's next request. A muted space's only
 //!   with a request made in that space, until that space is closed.
 //! - **Urgent** (`urgent`): harm to production, data being lost, a secret
-//!   out, money going wrong. The planner's first; the tower's at once when
-//!   there is none, when it ends without taking it in, or after `TAKES_MS`.
+//!   out, money going wrong. The tower's at once, whatever its planner does
+//!   with it, and again every minute until it took the note.
 
 use crate::missions::State;
 use crate::plans::{Finding, Plan};
 
-/// An urgent finding no planner took in this long after it was filed goes
-/// to the tower; and one that waits for its planner's turn this long goes
-/// to the user with their next request.
+/// A finding that waits for its planner's turn this long goes to the user
+/// with their next request.
 pub const TAKES_MS: u64 = 10 * 60_000;
+/// A planner has this long to take a finding in: then it has failed, and no
+/// longer keeps the other plans' waiting.
+pub const HOLDS_MS: u64 = 60 * 60_000;
 /// This many planners run at once, at most, when one is started by itself.
 pub const AT_ONCE: usize = 2;
 /// A planner isn't started on an account that has used this much (percent).
@@ -118,7 +120,8 @@ fn read_pointer(p: &Plan, text: &str) -> Option<Vec<Part>> {
     let mut named: Vec<(String, String)> = vec![];
     for w in ws.iter().filter(|w| is_ref(w, 'f') || is_ref(w, 'q')) {
         let words = match p.findings.iter().find(|f| f.id == *w) {
-            Some(f) => f.text.clone(),
+            // (One a revision took in and that is named again is news too.)
+            Some(f) => f.revision.is_none().then(|| f.text.clone())?,
             None => p.questions.iter().find(|q| q.id == *w).map(|q| format!("{} {} {}", q.text, q.why, q.answer))?,
         };
         if !named.iter().any(|(n, _)| n == w) {
@@ -147,10 +150,11 @@ fn read_pointer(p: &Plan, text: &str) -> Option<Vec<Part>> {
     (!turned && sentences(text).iter().all(old)).then(|| vec![Part::Fold { id: about.id.clone(), text: text.to_string() }])
 }
 
-/// Words that say nothing by themselves (never a "not", a "no", an "only").
-const SMALL: &[&str] = &["a", "an", "the", "is", "are", "was", "were", "be", "been", "it", "its", "this", "that", "these", "those", "of", "in", "on", "at", "to", "for", "and", "or", "as", "by", "with", "from"];
-/// Words that turn a sentence round: a line that leaves one out says something else.
-const DENIES: &[&str] = &["not", "no", "never", "only", "without", "cannot", "can't", "isn't", "aren't", "doesn't", "don't", "didn't", "wasn't", "won't", "unless", "except"];
+/// Words that say nothing by themselves (never a "not", a "no", an "only";
+/// nor "from" and "to": "from staging to production").
+const SMALL: &[&str] = &["a", "an", "the", "is", "are", "was", "were", "be", "been", "it", "its", "this", "that", "these", "those", "of", "in", "on", "at", "for", "and", "or", "as", "by", "with"];
+/// Words that turn a sentence round, or leave it open: a line that leaves one out says something else.
+const DENIES: &[&str] = &["not", "no", "never", "only", "without", "cannot", "can't", "isn't", "aren't", "doesn't", "don't", "didn't", "wasn't", "won't", "unless", "except", "if", "may", "might", "could", "maybe", "perhaps", "possibly", "probably"];
 /// How one finding stands to another.
 const RELATES: &[&str] = &["replaces", "replaced", "overrides", "overridden", "supersedes", "superseded", "old", "earlier", "same"];
 /// A line about a finding with one of these changes what it says.
@@ -251,11 +255,40 @@ pub fn urgent(text: &str) -> Option<&'static str> {
 
 // ---- 4: a planner takes them ----
 
+/// The planner of `p` still has finding `f`: given it, or at work on what it
+/// said or heard since, less than `HOLDS_MS` ago.
+pub fn held(p: &Plan, f: &Finding, now: u64) -> bool {
+    let since = p.revisions.last().map_or(0, |r| r.at_ms).max(p.word_ms);
+    f.planner_ms.is_some_and(|given| now.saturating_sub(given.max(since)) < HOLDS_MS)
+}
+
+/// The planner of `p` hangs: a finding it was given is still open, it is past
+/// its time, and nothing of its waits for the user's word.
+pub fn hangs(p: &Plan, now: u64) -> bool {
+    !p.waits_for_word() && p.open_findings().any(|f| f.planner_ms.is_some() && !held(p, f, now))
+}
+
+/// How the space `space` of a plan stands, by the tower's own list.
+pub fn space_facts(s: &crate::spaces::Spaces, space: &str) -> Facts {
+    let m = crate::missions::of(s, space).map(|(_, m)| m);
+    let archived = m.is_some_and(|m| m.archived_ms.is_some() && m.state != State::Closed);
+    Facts {
+        space: m.map(|m| if archived { State::Closed } else { m.state }),
+        archived,
+        closing: m.is_some_and(|m| m.closing_ms.is_some()),
+        muted: crate::spaces::muted_in(s, space),
+        ..Default::default()
+    }
+}
+
 /// What says whether a live plan may have a planner started now.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Facts {
-    /// Where its space stands (None: the tower doesn't have it).
+    /// Where its space stands (None: the tower doesn't have it). An
+    /// archived one is as good as closed.
     pub space: Option<State>,
+    /// It is archived: at rest since a day, and off the list. (A card of its may still be up.)
+    pub archived: bool,
     /// A close of it is under way.
     pub closing: bool,
     pub muted: bool,
@@ -322,22 +355,24 @@ pub fn waits(p: &Plan, f: &Facts, now: u64) -> Option<String> {
 
 // ---- 2 and 3: told once ----
 
-/// What the tower is told at once of an urgent finding, and `because` of
-/// what. A muted space's is for the tower alone: like its cards, the user
-/// isn't told.
-pub fn urgent_note(p: &Plan, f: &Finding, why: &str, because: &str, muted: bool) -> String {
+/// What the tower is told at once of an urgent finding, and who has it
+/// beside the tower (`with`). A muted space's is for the tower alone: like
+/// its cards, the user isn't told.
+pub fn urgent_note(p: &Plan, f: &Finding, why: &str, with: &str, muted: bool) -> String {
     let say = if muted {
         "Its space is muted: say nothing to the user, they find it when they open the space. If work under way there makes it worse, tell its session to hold that step. Change nothing yourself: production, data, secrets and money are the user's."
     } else {
         "Tell the user now, in a sentence. If work under way makes it worse, tell its session to hold that step. Change nothing yourself: production, data, secrets and money are the user's."
     };
-    format!("[plan-finding] {} {} {}: urgent, {why}, and {because}. {say}", p.id, f.id, serde_json::to_string(f).unwrap_or_default())
+    format!("[plan-finding] {} {} {}: urgent: {why}. {with}. {say}", p.id, f.id, serde_json::to_string(f).unwrap_or_default())
 }
 
 /// The findings of `p` the user hasn't been told of, and no planner has:
-/// those filed since the tower collects them (`from_ms`).
-pub fn untold(p: &Plan, from_ms: u64) -> Vec<&Finding> {
-    p.open_findings().filter(|f| f.at_ms >= from_ms && f.told_ms.is_none() && f.planner_ms.is_none()).collect()
+/// those filed since the tower collects them (`from_ms`). `over`: its space
+/// is closed, so nobody gives their word on a change of it any more, and
+/// what is in one that waits is nobody's either.
+pub fn untold(p: &Plan, from_ms: u64, over: bool) -> Vec<&Finding> {
+    p.open_findings().filter(|f| f.planner_ms.is_none()).chain(p.proposed_findings().filter(|_| over)).filter(|f| f.at_ms >= from_ms && f.told_ms.is_none()).collect()
 }
 
 /// One plan's findings that wait for the user, for the tower to tell with
@@ -432,6 +467,14 @@ mod tests {
         for t in ["f1 (both kitchens) is overridden by q4.", "f1: both kitchens go on the list."] {
             assert_eq!(read_line(&q, t), file(t));
         }
+        // Also when it is named beside an open one.
+        let mut two = plan(&[("risk", "The oven has no timer."), ("risk", "The importer skips recipes without a price.")]);
+        for t in ["f1, f2: the importer skips recipes without a price.", "f1; f2 the importer skips recipes without a price."] {
+            assert!(matches!(&read_line(&two, t)[..], [Part::Fold { id, .. }] if id == "f1"), "both are open");
+            two.findings[1].revision = Some(1);
+            assert_eq!(read_line(&two, t), file(t));
+            two.findings[1].revision = None;
+        }
     }
 
     /// "f1 also drops …" went into f1, which the user had been told of
@@ -445,6 +488,11 @@ mod tests {
             // The same words, the other way round, or without their "not".
             ("The import must run before the migration.", "f1: the migration must run before the import."),
             ("The nightly job must not delete the uploads.", "f1: the nightly job must delete the uploads."),
+            ("The copy goes from staging to production.", "f1 the copy goes to staging from production."),
+            // Said for sure, where it was in doubt.
+            ("The importer might skip recipes with two photos.", "f1 the importer skips recipes with two photos."),
+            ("The login may break after the update.", "f1: the login breaks after the update."),
+            ("The migration takes 40 minutes if the cache is cold.", "f1 the migration takes 40 minutes."),
         ] {
             assert_eq!(read_line(&plan(&[("risk", had)]), t), file(t), "{had}");
         }
@@ -534,6 +582,27 @@ mod tests {
         assert_eq!(waits(&paused, &open(), NOW).as_deref(), Some("the user paused it"));
     }
 
+    /// A quiet space is archived a day later: it stays "quiet" and is off the
+    /// list, so nobody asks there. What a muted one had was never told.
+    #[test]
+    fn an_archived_space_is_as_good_as_closed() {
+        use crate::missions::Mission;
+        let mut s = crate::spaces::Spaces { mute: ["Recipes".to_string()].into(), ..Default::default() };
+        let of = |state: State, archived_ms: Option<u64>| Mission { state, archived_ms, ..Default::default() };
+        for (state, at, space, archived) in [
+            (State::Open, None, State::Open, false),
+            (State::Quiet, None, State::Quiet, false),
+            (State::Quiet, Some(NOW), State::Closed, true),
+            (State::Closed, Some(NOW), State::Closed, false),
+        ] {
+            s.missions.insert("Recipes".into(), of(state, at));
+            assert_eq!(space_facts(&s, "recipes"), Facts { space: Some(space), archived, muted: true, ..Default::default() }, "{state:?}");
+        }
+        s.missions.insert("Recipes".into(), Mission { closing_ms: Some(NOW), ..of(State::Ready, None) });
+        assert!(space_facts(&s, "Recipes").closing);
+        assert_eq!(space_facts(&s, "Kitchen"), Facts::default());
+    }
+
     #[test]
     fn a_planner_that_failed_is_tried_again_ever_later() {
         let mut p = plan(&[("risk", "The importer drops recipes with no photo.")]);
@@ -550,7 +619,7 @@ mod tests {
         let mut p = plan(&[("other", "An old one."), ("risk", "Uncertain: the size of the index."), ("other", "The list is sorted by name."), ("assumption-wrong", "Recipes do have a language."), ("risk", "The nightly job deletes the uploads.")]);
         p.findings[0].at_ms = 5;
         p.findings[2].told_ms = Some(NOW);
-        let list = untold(&p, 10);
+        let list = untold(&p, 10, false);
         assert_eq!(list.iter().map(|f| f.id.as_str()).collect::<Vec<_>>(), ["f2", "f4", "f5"], "not one from before, nor one told");
         let s = summary(&p, &list, "its space is muted", "tower");
         assert!(s.starts_with("[plan-findings] The plan of recipe-search (p1) has 3 findings the user wasn't told of; no planner took them (its space is muted). f5 (risk): The nightly job deletes the uploads.; f4 ("), "{s}");
@@ -558,16 +627,16 @@ mod tests {
         // Many: the first dozen, and how many more.
         let many: Vec<(&str, String)> = (0..30).map(|i| ("other", format!("Thing number {i}"))).collect();
         let many = plan(&many.iter().map(|(k, t)| (*k, t.as_str())).collect::<Vec<_>>());
-        let s = summary(&many, &untold(&many, 0), "its space is muted", "tower");
+        let s = summary(&many, &untold(&many, 0, false), "its space is muted", "tower");
         assert!(s.contains("has 30 findings") && s.contains("And 18 more: `tower plan show p1`.") && s.matches("Thing number").count() == 12, "{s}");
         // With its planner, or in a revision: not the user's to hear.
         p.findings[1].planner_ms = Some(NOW);
         p.findings[3].revision = Some(1);
-        assert_eq!(untold(&p, 10).len(), 1);
+        assert_eq!(untold(&p, 10, false).len(), 1);
         // On one line, with the rest where it says it is.
         p.findings[4].text = "Two\nlines".into();
         p.findings[4].also = vec![crate::plans::Also { at_ms: 1, session: "t5".into(), text: "f5, and a third".into() }];
-        assert!(summary(&p, &untold(&p, 10), "", "tower").contains("f5 (risk): Two lines"));
+        assert!(summary(&p, &untold(&p, 10, false), "", "tower").contains("f5 (risk): Two lines"));
         let shown = crate::plans::said(&p.view());
         assert!(shown.contains("Findings no revision took in, newest first (4):\n    f5 (risk): Two lines\n      said again by t5: f5, and a third\n    f3 (other)"), "{shown}");
     }
@@ -610,7 +679,7 @@ mod tests {
             let mut visits = asked.iter().peekable();
             let tell = |p: &mut Plan, at: u64, by: &Option<String>| {
                 let there = by.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(&space));
-                let ids: Vec<String> = untold(p, start).iter().map(|f| f.id.clone()).collect();
+                let ids: Vec<String> = untold(p, start, false).iter().map(|f| f.id.clone()).collect();
                 if ids.is_empty() || (muted && !there) {
                     return;
                 }
@@ -638,12 +707,13 @@ mod tests {
                                 println!("{} {} filed, {}: {short}", clock(f.at_ms), f.id, if planner { "to its planner" } else { "a planner is started for it" });
                                 planner = true;
                                 p.findings.iter_mut().for_each(|x| x.planner_ms = Some(f.at_ms));
-                            } else if let Some(why) = urgent(&text) {
+                            }
+                            if let Some(why) = urgent(&text) {
                                 println!("{} {} filed, URGENT ({why}), a note to the tower at once{}: {short}", clock(f.at_ms), f.id, if muted { ", the user isn't told" } else { "" });
                                 if !muted {
                                     p.findings.last_mut().unwrap().told_ms = Some(f.at_ms);
                                 }
-                            } else {
+                            } else if waits(&p, &facts, f.at_ms).is_some() {
                                 println!("{} {} filed, waits: {short}", clock(f.at_ms), f.id);
                             }
                         }
@@ -653,7 +723,7 @@ mod tests {
             for (at, by) in visits {
                 tell(&mut p, *at, by);
             }
-            let left = untold(&p, start);
+            let left = untold(&p, start, false);
             println!("-- {filed} filed, {folded} folded; {} wait for the user's next request{}", left.len(), if muted { " in that space" } else { "" });
             if !left.is_empty() {
                 println!("-- as the tower would get it then:\n{}", summary(&p, &left, &waits(&p, &facts, start).unwrap_or_default(), "tower"));
@@ -664,8 +734,8 @@ mod tests {
     #[test]
     fn an_urgent_finding_of_a_muted_space_is_for_the_tower_alone() {
         let p = plan(&[("risk", "The nightly job deletes the uploads.")]);
-        let (loud, quiet) = (urgent_note(&p, &p.findings[0], "data is lost", "its planner ended", false), urgent_note(&p, &p.findings[0], "data is lost", "its planner ended", true));
-        assert!(loud.starts_with("[plan-finding] p1 f1 {") && loud.contains("urgent, data is lost, and its planner ended. Tell the user now"));
+        let (loud, quiet) = (urgent_note(&p, &p.findings[0], "data is lost", "No planner has it", false), urgent_note(&p, &p.findings[0], "data is lost", "No planner has it", true));
+        assert!(loud.starts_with("[plan-finding] p1 f1 {") && loud.contains("urgent: data is lost. No planner has it. Tell the user now"));
         assert!(quiet.contains("say nothing to the user") && !quiet.contains("Tell the user"));
     }
 }
