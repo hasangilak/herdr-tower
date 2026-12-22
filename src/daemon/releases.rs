@@ -477,7 +477,11 @@ pub struct Releases {
     prs: Prs,
     shared: Shared,
     github: Arc<Github>,
+    held: Arc<Held>,
 }
+
+/// Since when the dev of a repo is held, and why (`dev_health::Hold`): (repo, its dev).
+type Held = dyn Fn(&str, &str) -> Option<crate::dev_health::Hold> + Send + Sync;
 
 /// Where the daemon keeps what GitHub said that can't change.
 pub fn cache_path() -> PathBuf {
@@ -487,7 +491,12 @@ pub fn cache_path() -> PathBuf {
 impl Releases {
     /// `cache`: the file what can't change is kept in (none: in memory only).
     pub fn new(prs: Prs, shared: Shared, gh: PathBuf, cache: Option<PathBuf>) -> Releases {
-        Releases { prs, shared, github: Arc::new(Github::new(gh, cache)) }
+        Releases { prs, shared, github: Arc::new(Github::new(gh, cache)), held: Arc::new(|_, _| None) }
+    }
+
+    pub fn with_held(mut self, held: impl Fn(&str, &str) -> Option<crate::dev_health::Hold> + Send + Sync + 'static) -> Releases {
+        self.held = Arc::new(held);
+        self
     }
 
     /// Works the tracks out again from now on, every 90 seconds.
@@ -571,7 +580,12 @@ impl Releases {
         let mut spaces: Vec<String> = prs.iter().filter_map(|p| p.space.clone()).collect();
         spaces.sort_by_key(|s| s.to_lowercase());
         spaces.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
-        let out: BTreeMap<String, Value> = spaces.iter().map(|s| (s.clone(), releases::track(s, &prs, &rels, &deployed, &*self.github, now).view(now))).collect();
+        let track = |s: &String| {
+            let mut t = releases::track(s, &prs, &rels, &deployed, &*self.github, now);
+            t.repos.iter_mut().for_each(|r| r.held = (self.held)(&r.repo, &r.dev));
+            t.view(now)
+        };
+        let out: BTreeMap<String, Value> = spaces.iter().map(|s| (s.clone(), track(s))).collect();
         self.github.save();
         let v = serde_json::to_value(&out).unwrap_or_default();
         self.shared.update(|s| s.releases = v.clone());

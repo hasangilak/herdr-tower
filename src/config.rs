@@ -210,7 +210,7 @@ pub struct Config {
     pub brains: Brains,
     /// The PRs sessions open (`[prs]`): whether the tower merges low-risk ones into dev itself.
     pub prs: PrsCfg,
-    /// The tower drives each space with a goal until it is met (`[drive]`, `tower drive`, `crate::drive`): on by default.
+    /// The tower drives each space with a goal until it is met (`[drive]`, `tower drive`, `crate::drive`): off until the file says `enabled = true`.
     pub drive: crate::drive::Settings,
     /// YouTrack tickets for the PRs sessions open (`[youtrack]`, `tower youtrack`): off unless turned on.
     pub youtrack: YoutrackCfg,
@@ -234,9 +234,9 @@ pub struct PrsCfg {
     /// but what stays the user's (`crate::into_dev`): a database migration,
     /// secrets, money, deleting data, a merge that by itself changes
     /// production or anything outside dev, a break nobody has adapted, a hold
-    /// they set, and a check that failed or could have run and didn't. On
-    /// by default; off: every PR is the user's to merge. Every merge into
-    /// main or prod is the user's either way.
+    /// they set, and a check that failed or could have run and didn't. It
+    /// merges only once the user said so (`reach`); off: every PR is the
+    /// user's to merge. Every merge into main or prod is the user's either way.
     pub auto_merge: bool,
     /// Its name until December 2026: what it says counts while the new one
     /// isn't set, so an off set then stays off.
@@ -274,7 +274,7 @@ impl PrsCfg {
     /// `nobody`: there was no one to ask (`daemon::automerge::say_wider`).
     ///
     /// Only an "on" that is in the file switches it on (a fresh install's
-    /// file has one): a file that says nothing may be one that is being
+    /// file has none): a file that says nothing may be one that is being
     /// written, and the user's "off" may be what is missing.
     pub fn reach(&self, nobody: bool) -> crate::prscore::Reach {
         match self.auto_merge_unsaid() {
@@ -857,10 +857,8 @@ impl Config {
             if t.trim().is_empty() && *said {
                 anyhow::bail!("config.toml is empty or gone all at once");
             }
-            let mut cfg = Self::from_text(&t).context("reading config.toml")?;
+            let cfg = Self::from_text(&t).context("reading config.toml")?;
             *said |= !t.trim().is_empty();
-            // Driving is on by default, in a file that says something: an empty one may be missing the user's "off".
-            cfg.drive.enabled &= *said;
             Ok(cfg)
         });
         Self::kept(read, last)
@@ -875,9 +873,9 @@ impl Config {
             }
             Err(e) => {
                 eprintln!("[config] {e:#}; keeping the settings as they last read");
-                // Never read yet: the defaults, but nothing is driven. Either way nothing is merged on a setting that can't be read.
-                let mut cfg = last.clone().unwrap_or_else(|| Config { drive: crate::drive::Settings { enabled: false, ..Default::default() }, ..Default::default() });
-                cfg.prs.unread = true;
+                // Never read yet: the defaults. Either way nothing is merged or driven on a setting that can't be read.
+                let mut cfg = last.clone().unwrap_or_default();
+                (cfg.prs.unread, cfg.drive.unread) = (true, true);
                 cfg
             }
         }
@@ -916,10 +914,16 @@ impl Config {
         if path.exists() {
             return Ok(false);
         }
-        let text = toml::to_string_pretty(&Self::default())?;
-        write_text(&path, &format!("# herder-tower settings. Restart with `tower restart` after a change.\n\n{text}"))?;
+        write_text(&path, &format!("# herder-tower settings. Restart with `tower restart` after a change.\n\n{}", new_file()?))?;
         Ok(true)
     }
+}
+
+/// The defaults as a new config.toml has them. What lets the tower merge by
+/// itself isn't among them: only the user's word switches that on.
+fn new_file() -> Result<String> {
+    let text = toml::to_string_pretty(&Config::default())?;
+    Ok(text.lines().filter(|l| l.trim() != "auto_merge = true").map(|l| format!("{l}\n")).collect())
 }
 
 /// Sets `key = <value>` under `[table]` in a config.toml's text, keeping
@@ -1121,23 +1125,46 @@ mod tests {
         assert_eq!(with_table_key("", "brains", "per_space", "true"), "[brains]\nper_space = true\n");
     }
 
-    /// On unless turned off, under the name it had before too; the new name wins.
+    /// Driven only while the file says exactly `[drive] enabled = true`, and can be read.
     #[test]
-    fn driving_is_on_by_default_and_off_when_the_settings_never_read() {
-        let of = |t: &str| Config::from_text(t).unwrap().drive;
-        assert!(of("").enabled && of("").notes_per_day > 0);
-        assert!(!of(&with_table_key("", "drive", "enabled", "false")).enabled);
-        assert_eq!(of("[drive]\nnotes_per_day = 5\nusage_stop = 80.0\n").notes_per_day, 5);
-        assert!(!Config::kept(Err(anyhow::anyhow!("no")), &mut None).drive.enabled);
-        // Nor is anything driven on an empty file; one that empties later keeps what it said.
+    fn driving_is_off_unless_the_file_says_so_now() {
+        let on = "[drive]\nenabled = true\n";
+        for t in [
+            "", "voice = \"af_bella\"\n", "voice = \"af_bella\"\n\n[driv", "[drive]\n", "[drive]\nenable = true\n", "[drives]\nenabled = true\n", "[drive]\nenabled = \"true\"\n", "[drive]\nenabled = 1\n", "[drive]\nenabled = false\n",
+            "[drive]\nnotes_per_day = 5\n", "enabled = true\n", "[lan]\nenabled = true\n", "[prs]\nauto_merge = true\n",
+        ] {
+            assert!(!Config::looked(Ok(t.into()), &mut None, &mut false).drive.drives(), "{t:?}");
+            // Nor once it was on: what the file says now counts.
+            let (mut last, mut said) = (None, false);
+            assert!(Config::looked(Ok(on.into()), &mut last, &mut said).drive.drives());
+            assert!(!Config::looked(Ok(t.into()), &mut last, &mut said).drive.drives(), "on before: {t:?}");
+        }
         let (mut last, mut said) = (None, false);
-        let mut look = |t: &str| Config::looked(Ok(t.into()), &mut last, &mut said).drive.enabled;
-        assert!(!look("") && look("voice = \"af_bella\"\n") && look(""));
-        assert!(!look("[drive]\nenabled = false\n") && !look("") && !look("voice = \n"));
+        assert!(Config::looked(Ok(on.into()), &mut last, &mut said).drive.drives());
+        let gone = Config::looked(Err(anyhow::anyhow!("no permission")), &mut last, &mut said).drive;
+        assert!(!gone.drives() && gone.enabled, "held, and still known as driven: no space is ready to close for it");
+        assert!(Config::looked(Ok(on.into()), &mut last, &mut said).drive.drives(), "it reads again");
+        // `tower drive on`, and what a new file says.
+        assert!(Config::from_text(&with_table_key("", "drive", "enabled", "true")).unwrap().drive.drives());
+        assert!(!Config::from_text(&new_file().unwrap()).unwrap().drive.drives());
+        assert_eq!(Config::from_text("[drive]\nnotes_per_day = 5\n").unwrap().drive.notes_per_day, 5);
+    }
+
+    /// Nor is merging switched on by a file nobody has written: a new one leaves it to the card that asks the user.
+    #[test]
+    fn a_new_file_switches_no_merging_on() {
+        use crate::prscore::Reach;
+        let text = new_file().unwrap();
+        let cfg = Config::from_text(&text).unwrap();
+        assert_eq!(cfg.prs.reach(false), Reach::Asked { low_risk: false }, "{text}");
+        assert_eq!((cfg.prs.reach(true), cfg.prs.impact_roots), (Reach::Off, PrsCfg::default().impact_roots));
+        for t in ["", "[prs]\n", "[pr]\nauto_merge = true\n", "[prs]\nauto_merg = true\n", "[prs]\nauto_merge = false\n", "[prs]\nauto_merge = \"true\"\n"] {
+            assert!(!Config::looked(Ok(t.into()), &mut None, &mut false).prs.reach(false).merges(), "{t:?}");
+        }
     }
 
     #[test]
-    fn auto_merge_is_on_by_default_and_an_old_off_stays_off() {
+    fn an_old_off_of_auto_merge_stays_off() {
         let on = |t: &str| Config::from_text(t).unwrap().prs.auto_merge;
         assert!(on("") && on("[prs]\nimpact_roots = []\n"));
         assert!(!on("[prs]\nauto_merge_low_risk = false\n") && !on("[prs]\nauto_merge = false\n"));

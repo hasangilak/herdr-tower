@@ -15,21 +15,26 @@ pub const POLICIES: [&str; 3] = ["normal", "keep-moving", "ask-everything"];
 /// they are only filled in). The set as it is now. Pressed in a window: the
 /// user's (`answer_as` for a command).
 pub fn answer(target: &str, answers: Value, submit: bool) -> Result<Value> {
-    answer_as(target, answers, submit, Some(crate::peers::PRESSED.into()))
+    answer_as(target, answers, submit, Some(crate::peers::PRESSED.into()), "")
 }
 
-/// `answer`, given by `from` (`peers::giver`).
-pub fn answer_as(target: &str, answers: Value, submit: bool, from: Option<String>) -> Result<Value> {
-    let r = protocol::send(&Request::Answer { target: target.into(), answers, submit, from })?;
+/// `answer`, given by `from` (`peers::caller`), on what the user `said`.
+pub fn answer_as(target: &str, answers: Value, submit: bool, from: Option<String>, said: &str) -> Result<Value> {
+    let r = protocol::send(&Request::Answer { target: target.into(), answers, submit, from, said: said.trim().into() })?;
     if !r.ok {
         bail!("{}", r.error.unwrap_or_default());
     }
     Ok(r.state.unwrap_or_default())
 }
 
-/// The user doesn't want to answer it here.
+/// The user doesn't want to answer it here (pressed in a window).
 pub fn dismiss(id: &str) -> Result<()> {
-    let r = protocol::send(&Request::Dismiss { id: id.into() })?;
+    dismiss_as(id, Some(crate::peers::PRESSED.into()), "")
+}
+
+/// `dismiss`, given by `from`, on what the user `said`.
+pub fn dismiss_as(id: &str, from: Option<String>, said: &str) -> Result<()> {
+    let r = protocol::send(&Request::Dismiss { id: id.into(), from, said: said.trim().into() })?;
     if !r.ok {
         bail!("{}", r.error.unwrap_or_default());
     }

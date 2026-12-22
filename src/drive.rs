@@ -1,5 +1,5 @@
 //! The tower drives a space to its goal (`[drive]` in config.toml, `tower
-//! drive`, on by default): when every session there has stopped short of
+//! drive`, off until the user switches it on): when every session there has stopped short of
 //! what counts as done, and nothing is at work or on its way, the space's
 //! own tower gets one note (`note`): the goal, each done-when with its
 //! state and evidence, what each session last said is left, and what waits
@@ -39,6 +39,9 @@ pub const TAG: &str = "[drive]";
 pub const SETTLE_MS: u64 = 90_000;
 /// A note its tower's turn ended on with nothing done is sent again after this.
 pub const ANSWER_MS: u64 = 15 * 60_000;
+/// The user's own conversation with a session: nothing goes into it, nor is
+/// a note sent there, until its latest answer to them is this old.
+pub const TALK_MS: u64 = 30 * 60_000;
 /// A PR that has waited this long for its CI or its review isn't moving.
 pub const PR_WAIT_MS: u64 = 2 * 3_600_000;
 /// So many steps in a row with nothing moved: raised, whatever they said.
@@ -241,11 +244,21 @@ pub struct Settings {
     pub notes_per_day: usize,
     /// No notes while an account has used this much of a usage window, in percent.
     pub usage_stop: f64,
+    /// config.toml can't be read just now: these are the settings it had last, and nothing is driven on them.
+    #[serde(skip)]
+    pub unread: bool,
+}
+
+impl Settings {
+    /// Notes and steps on them go out: the file says so now.
+    pub fn drives(&self) -> bool {
+        self.enabled && !self.unread
+    }
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { enabled: true, notes_per_day: 24, usage_stop: 90.0 }
+        Self { enabled: false, notes_per_day: 24, usage_stop: 90.0, unread: false }
     }
 }
 
@@ -272,6 +285,8 @@ pub struct Here {
     pub job: Option<String>,
     /// What it said last, whole.
     pub said: String,
+    /// The user talks with it themselves (`TALK_MS`).
+    pub talk: bool,
 }
 
 /// What one look sees of a space.
@@ -322,6 +337,8 @@ pub enum Hold {
     OnHold(Vec<String>),
     /// The user stopped this session's turn (Esc).
     Esc(String),
+    /// The user talks with this session themselves.
+    Talk(String),
     Moving(String),
     /// All that is left is the user's: what.
     You(Vec<String>),
@@ -344,7 +361,7 @@ impl Hold {
             Hold::Stopped(_) | Hold::Esc(_) | Hold::Dismissed => "stopped",
             Hold::Moving(_) | Hold::Soon | Hold::Reading => "driving",
             Hold::You(_) | Hold::Stuck => "yours",
-            Hold::Near(_) | Hold::Cap(_) | Hold::NoTower(_) | Hold::Still(_) | Hold::OnHold(_) => "held",
+            Hold::Talk(_) | Hold::Near(_) | Hold::Cap(_) | Hold::NoTower(_) | Hold::Still(_) | Hold::OnHold(_) => "held",
         })
     }
 
@@ -365,6 +382,7 @@ impl Hold {
             Hold::Still(what) => format!("Still stuck where you were asked before: {} Say go, or what to do there.", clip(what, 200)),
             Hold::OnHold(what) => format!("What is left is on hold: {}.", list(what, 3).trim_end_matches('.')),
             Hold::Esc(who) => format!("You stopped {who} yourself (Esc)."),
+            Hold::Talk(who) => format!("Held: you talk with {who} yourself. It goes on half an hour after its last answer to you."),
             Hold::Moving(what) => format!("At work: {what}."),
             Hold::You(what) if what.is_empty() => "What is left waits for you.".into(),
             Hold::You(what) => format!("What is left waits for you: {}.", list(what, 3).trim_end_matches('.')),
@@ -566,9 +584,11 @@ impl Drive {
                 }
                 if words.trim() == STOP || word_of(&words) == Some(Word::Stop) {
                     self.stop(&words, now);
-                } else if word_of(&words) == Some(Word::Go) {
-                    self.go(now);
                 } else {
+                    if word_of(&words) == Some(Word::Go) {
+                        self.go(now);
+                    }
+                    // (Its tower reads the words, whatever else they mean by them.)
                     self.answer = words.trim().to_string();
                 }
             }
@@ -639,6 +659,12 @@ impl Drive {
         if self.waiting.len() > WAITING_KEPT {
             self.waiting.remove(0);
         }
+    }
+
+    /// A drive's note went out there today: what its tower hands out since, but
+    /// for the user's words, counts toward the day's.
+    pub fn today(&self, now: u64) -> bool {
+        self.noted_ms > 0 && now.saturating_sub(self.noted_ms) < 24 * 3_600_000
     }
 
     /// What its tower hands out now is on a note of the drive's.
@@ -728,7 +754,7 @@ fn numbered(all: &[String]) -> String {
 /// Why nothing of the drive's may go out there at all, not even a step on a
 /// note its tower has already: it is off, or the user stopped it.
 pub fn barred(space: &Space, d: &Drive, set: &Settings) -> Option<Hold> {
-    if !set.enabled {
+    if !set.drives() {
         return Some(Hold::Off);
     }
     if space.standing {
@@ -745,7 +771,7 @@ pub fn barred(space: &Space, d: &Drive, set: &Settings) -> Option<Hold> {
 
 pub fn verdict(space: &Space, d: &mut Drive, f: &Facts, set: &Settings, still_ms: Option<u64>, esc: &dyn Fn() -> Option<String>, now: u64) -> Verdict {
     let hold = Verdict::Hold;
-    if !set.enabled {
+    if !set.drives() {
         return hold(Hold::Off);
     }
     if space.goal.trim().is_empty() {
@@ -778,6 +804,9 @@ pub fn verdict(space: &Space, d: &mut Drive, f: &Facts, set: &Settings, still_ms
     }
     if let Some(who) = esc() {
         return hold(Hold::Esc(who));
+    }
+    if let Some(h) = f.here.iter().find(|h| h.talk) {
+        return hold(Hold::Talk(h.name.clone()));
     }
     let titles = || f.waits.iter().map(|(_, t)| t.clone()).collect::<Vec<_>>();
     if d.raised.is_some() {
@@ -968,8 +997,9 @@ pub fn word_of(text: &str) -> Option<Word> {
     let has = |w: &str| words.iter().any(|x| x == w);
     let core: Vec<&str> = words.iter().map(String::as_str).filter(|w| !AROUND.contains(w)).collect();
     match core.as_slice() {
-        // ("stop until I say continue", "pause and then continue tomorrow".)
-        [first, rest @ ..] if STOPS.contains(first) && rest.iter().all(|w| GOES.contains(w)) => Some(Word::Stop),
+        [first] if STOPS.contains(first) => Some(Word::Stop),
+        // ("stop until I say continue", "pause and then continue tomorrow"; not "stop that and go on with this".)
+        [first, rest @ ..] if STOPS.contains(first) && rest.iter().all(|w| GOES.contains(w)) && words.iter().any(|w| LATER.contains(&w.as_str())) => Some(Word::Stop),
         ["can" | "could" | "want", "stop" | "pause" | "wait"] => Some(Word::Stop),
         ["don't" | "dont", "go" | "continue"] | ["do", "not", "go" | "continue"] | ["take", "break"] | ["let", "rest"] | ["put", "hold"] | ["no", "more"] => Some(Word::Stop),
         ["mach", "pause"] | ["hör", "auf"] | ["nicht", "weiter"] => Some(Word::Stop),
@@ -1005,6 +1035,10 @@ pub fn view(space: &Space, d: &Drive, v: &Verdict, set: &Settings) -> Option<Val
 mod tests {
     use super::*;
 
+    fn on() -> Settings {
+        Settings { enabled: true, ..Default::default() }
+    }
+
     const T: u64 = 1_800_000_000_000;
 
     fn space() -> Space {
@@ -1022,7 +1056,7 @@ mod tests {
     /// Still for long enough, and nobody pressed Esc.
     fn look(s: &Space, d: &mut Drive, f: &Facts, now: u64) -> Verdict {
         d.follow(f, now - 3_600_000);
-        verdict(s, d, f, &Settings::default(), Some(now - SETTLE_MS), &|| None, now)
+        verdict(s, d, f, &on(), Some(now - SETTLE_MS), &|| None, now)
     }
 
     fn held(v: Verdict) -> Hold {
@@ -1102,7 +1136,7 @@ mod tests {
         // A turn that failed isn't at work: it may be what comes next.
         assert_eq!(look(&s, &mut Drive::default(), &Facts { here: vec![here("web", "error")], ..facts() }, T), Verdict::Note);
         // Only just still.
-        let v = |still| verdict(&s, &mut Drive::default(), &facts(), &Settings::default(), still, &|| None, T);
+        let v = |still| verdict(&s, &mut Drive::default(), &facts(), &on(), still, &|| None, T);
         assert_eq!((v(None), v(Some(T - SETTLE_MS + 1)), v(Some(T - SETTLE_MS))), (Verdict::Hold(Hold::Soon), Verdict::Hold(Hold::Soon), Verdict::Note));
     }
 
@@ -1122,20 +1156,30 @@ mod tests {
         d.go(T);
         assert_eq!(look(&s, &mut d, &f, T), Verdict::Note);
         // A turn they stopped with Esc.
-        let v = verdict(&s, &mut d, &f, &Settings::default(), Some(0), &|| Some("web".into()), T);
+        let v = verdict(&s, &mut d, &f, &on(), Some(0), &|| Some("web".into()), T);
         assert_eq!(v, Verdict::Hold(Hold::Esc("web".into())));
     }
 
     #[test]
     fn only_a_plain_stop_or_go_is_taken_as_one() {
-        for w in ["stop", "Stop.", "please stop", "pause this space for now", "ok, stop working on this", "pause it", "Pause until I say go", "halt everything"] {
+        for w in ["stop", "Stop.", "please stop", "pause this space for now", "ok, stop working on this", "pause it", "Pause until I say go", "pause and then continue tomorrow", "halt everything"] {
             assert_eq!(word_of(w), Some(Word::Stop), "{w}");
         }
         for w in ["go", "go on", "ok, continue", "resume", "go ahead", "carry on", "keep going", "start again"] {
             assert_eq!(word_of(w), Some(Word::Go), "{w}");
         }
-        for w in ["stop the dev server", "pause the video when it ends", "don't stop", "why did it stop", "go through the PR", "continue with the second option", "", "stop using yarn here"] {
+        for w in ["stop the dev server", "pause the video when it ends", "don't stop", "why did it stop", "go through the PR", "continue with the second option", "", "stop using yarn here", "stop that and go on with this", "Stop driving here on Monday, first the tests", "try something else, but ask me first"] {
             assert_eq!(word_of(w), None, "{w}");
+        }
+    }
+
+    /// More than a button's words, or a plain stop, is for its tower: nothing stops, and the words are kept.
+    #[test]
+    fn what_the_user_types_on_the_stuck_card_isnt_lost() {
+        for (words, stops) in [(STOP, true), ("stop", true), ("ok, go on", false), (TRY, false), ("stop that and go on with this", false), ("Stop driving here on Monday, first the tests", false)] {
+            let mut d = Drive::default();
+            assert_eq!(d.answered(Ended::Answered(words.into()), T), stops, "{words}");
+            assert_eq!(d.answer, if stops { "" } else { words }, "{words}");
         }
     }
 
@@ -1218,7 +1262,7 @@ mod tests {
     #[test]
     fn a_days_notes_are_capped_and_none_goes_out_near_a_usage_limit() {
         let (s, mut d, f) = (space(), Drive::default(), facts());
-        let set = Settings { notes_per_day: 3, ..Default::default() };
+        let set = Settings { notes_per_day: 3, ..on() };
         for i in 0..3 {
             d.noted(T + i);
             d.handed(&format!("step number {i} about thing{i}"), "t-web", "web", &format!("m{i}x"), false, T + i);
@@ -1278,10 +1322,10 @@ mod tests {
         let (s, mut d, f) = (space(), Drive::default(), facts());
         d.handed("Write the gift card tests", "t-web", "web", "m0", false, T);
         d.show(&s.goal, &s.done_when, 1, "order 12", T).unwrap();
-        let v = view(&s, &d, &Verdict::Hold(Hold::Moving("web is working".into())), &Settings::default()).unwrap();
+        let v = view(&s, &d, &Verdict::Hold(Hold::Moving("web is working".into())), &on()).unwrap();
         assert_eq!((v["state"].as_str(), v["next"].as_str(), v["next_to"].as_str()), (Some("driving"), Some("Write the gift card tests"), Some("web")));
         assert_eq!((v["items"][0]["met"].as_bool(), v["items"][1]["met"].as_bool()), (Some(true), Some(false)));
-        assert!(view(&s, &d, &Verdict::Hold(Hold::Muted), &Settings::default()).is_none());
+        assert!(view(&s, &d, &Verdict::Hold(Hold::Muted), &on()).is_none());
         let _ = f;
     }
 }

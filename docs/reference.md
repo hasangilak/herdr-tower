@@ -147,7 +147,9 @@ the phone, or just telling the tower. It stays listed under On hold with
 your words but leaves the count and is never said, until it is updated (new
 commits or checks on its PR, its session raises or posts about it), a PR
 your words name merges (or one that reads as what you waited for), or you
-let it go (`tower unhold <id>`).
+let it go (`tower unhold <id>`). A tower or a session does these for you only
+on what you said to it since the card came up (`--user-said "<your words>"`
+when something else came in between); else the card stays yours.
 
 ### The floating panel
 
@@ -561,7 +563,8 @@ missing. A check that only dev can show, once the PR is merged and deployed
 there, is `after-merge`, with "only dev has …" and what that is (a test, a
 build or a type check never is): it doesn't hold the merge, and once dev has the PR
 the tower asks the session to run it there and report. If it fails, the
-session fixes it or reverts the PR. A PR found before the planner predicted it (a follow-up opened
+session fixes it or reverts the PR. A tool pointed at dev (`--target dev`)
+runs from the branch, before the merge, when it only reads there. A PR found before the planner predicted it (a follow-up opened
 while the plan is revised) takes the prediction a later revision adds for
 it, when that prediction's words name it (`web #11`) and its title fits; a
 prediction another PR has is never given to a second one. A PR that took
@@ -1353,7 +1356,7 @@ tower missions                       # every open space as a mission: goal, stat
 tower spaces [--all]                 # every space: focus, goal, state, unread news, sessions (--all: archived and closed ones too)
 tower space goal <space> ["<goal>"] [--done-when "<…>"] [--by you]   # what a space is for and what counts as done (no goal: shows it; "": clears it)
 tower space goal-request <space> "<words>" [--dry-run]   # weigh words as your request there: the goal follows when they add scope
-tower drive on|off|status [<space>]  # the tower drives each space with a goal until it is met (on by default); how each stands, and what holds it
+tower drive on|off|status [<space>]  # the tower drives each space with a goal until it is met (off until you switch it on); how each stands, and what holds it
 tower drive stop <space> "<your words>" | go <space>   # not this one, until you say go (what still waits there is taken back)
 tower drive met <space> <number> "<evidence>" | done <space> "<one line>" | wait <space>   # its tower's answers: a done-when is shown, the goal is met, all that is left waits for you
 tower space standing <space> on|off  # a space you keep: never ready, never closed by the tower, no worktrees
@@ -1368,7 +1371,7 @@ tower review fixed <pr> "…"          # the PR's own session: it fixed what was
 tower review flag <pr> <kind> clear|real "…"   # the reviewer: whether the change really does what was flagged, and why (auth, security: or checked; infrastructure, deploy: or dev-only)
 tower impact <pr> clean|breaks "…"   # the reviewer: whether what uses it still works, each repo by name (anyone may report a break)
 tower impact <pr> adapted --by <pr> "…"   # it does once that PR is in: the tower merges that one right before
-tower dev [status] | ok <repo>[#<pr>] "…"   # whether the devs the tower merged into still work; ok: what fails there needs no repair (yours, or a space's tower's)
+tower dev [status] | ok <repo>[#<pr>] "…"   # whether the devs the tower merged into still work, and since when one is held; ok: what fails there needs no repair (yours, or a space's tower's)
 tower review holds <pr> <check> "…"  # the reviewer: a check left for dev can run before the merge, and how; it holds the merge again
 tower pr hold <pr> ["…"] | go <pr>   # a PR's merge waits for you, until you say go
 tower thread [<space>] [-n 50]       # what the sessions of a space wrote to each other

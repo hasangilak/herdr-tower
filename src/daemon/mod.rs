@@ -41,6 +41,7 @@ pub mod timing;
 pub mod tts;
 pub mod typed;
 pub mod watch;
+mod word;
 pub mod youtrack;
 
 use std::io::{BufRead, BufReader, Write};
@@ -320,7 +321,7 @@ pub fn run() -> Result<()> {
             after_merge(&told, &watches, pr, by)
         }));
         // Open PRs looked at gently; those the tower may merge itself (`[prs] auto_merge`, on
-        // unless the user turns it off) merged, and what a merged one left for dev followed there.
+        // the user's word) merged, and what a merged one left for dev followed there.
         let (prs, decisions, shared) = (prs.clone(), decisions.clone(), shared.clone());
         automerge::say_wider(&decisions, &crate::config::config_file(), &auto_merge_said(), !prs.list().is_empty());
         let merger = automerge::AutoMerger::new(prs.clone(), auto_merge_reach)
@@ -427,7 +428,7 @@ pub fn run() -> Result<()> {
     // What the tower opened for the user lately, to show with the reply and to undo.
     let acts = acts::Acts::open(shared.clone(), hub.clone());
     // Where each space's changes stand: open, on dev, on prod (from GitHub, never from what sessions say).
-    releases::Releases::new(prs.clone(), shared.clone(), prs.gh().to_path_buf(), Some(releases::cache_path())).start();
+    releases::Releases::new(prs.clone(), shared.clone(), prs.gh().to_path_buf(), Some(releases::cache_path())).with_held(|repo, dev| DEV_WATCH.get().and_then(|d| d.held(repo, dev))).start();
     // A space's plan before it is launched, and its planner (`tower plan`).
     let plans = {
         // A stage sees its PRs' checks; the plan's questions go to the brain or the user's queue.
@@ -652,6 +653,7 @@ impl Daemon {
         eprintln!("[terminal] {address} ({name}): the user typed in its terminal: {}", crate::agenda::clip(&words, 120));
         // What the tower has waiting for it may say what the user just did: checked before it goes.
         self.sendq.user_said(address, &words, ev.at_ms);
+        brain::told(address, &words, ev.at_ms);
         // A card a brain raised that it waits on may be settled by these words ("i labeled all").
         self.decisions.typed_in(address, &name, &words);
         // "Don't deploy dev until I've merged the rest": the tower's own yes to dev deploys waits too.
@@ -1123,7 +1125,7 @@ fn space_tower(pr: &crate::prs::Pr) -> Option<crate::decisions::Who> {
 /// release track's word, its session is told as with any instruction, and
 /// its space's tower by a note.
 fn aftercare(sendq: sendq::SendQueue, shared: state::Shared, decisions: decisions::Decisions, watches: watch::Watches) -> automerge::Aftercare {
-    let (settled, asked) = (decisions.clone(), decisions.clone());
+    let (settled, asked, closed) = (decisions.clone(), decisions.clone(), decisions.clone());
     let ask = {
         move |pr: &crate::prs::Pr, title: &str, raise: crate::decisions::Raise| {
             let why = raise.why.clone();
@@ -1154,6 +1156,7 @@ fn aftercare(sendq: sendq::SendQueue, shared: state::Shared, decisions: decision
         raise: std::sync::Arc::new(move |pr, title, detail| ask(pr, title, automerge::broken_raise(pr, live_session(pr).or_else(|| space_tower(pr)).or_else(main_tower), title, detail, &bin))),
         raise_dev: std::sync::Arc::new(move |pr, title, detail| ask_dev(pr, title, automerge::dev_raise(pr, title, detail))),
         answer: std::sync::Arc::new(move |id| asked.get(id).filter(|d| d.state == crate::decisions::State::Answered).map(|d| d.answer)),
+        let_go: std::sync::Arc::new(move |id| closed_unanswered(&closed, id)),
         settle: std::sync::Arc::new(move |id| drop(settled.dismiss(id))),
         on_dev: std::sync::Arc::new(move |pr| on_dev(&shared.with(|s| s.releases.clone()), pr)),
         tell: std::sync::Arc::new(move |pr, text| {
@@ -1172,6 +1175,12 @@ fn aftercare(sendq: sendq::SendQueue, shared: state::Shared, decisions: decision
             }
         }),
     }
+}
+
+/// Whether that decision is over and the user never answered it: they let it go, or it closed with its space.
+fn closed_unanswered(decisions: &decisions::Decisions, id: &str) -> bool {
+    use crate::decisions::State;
+    decisions.get(id).is_some_and(|d| matches!(d.state, State::Dismissed | State::Stopped))
 }
 
 /// The watch on the devs the tower merged into, for `tower dev`.
@@ -1399,6 +1408,11 @@ impl Daemon {
     }
 
     fn handle(&self, req: Request) -> Response {
+        // What only the user decides: theirs, or on what they said (`word`).
+        let req = match self.on_their_word(req) {
+            Ok(r) => r,
+            Err(why) => return Response::err(why),
+        };
         match req {
             Request::Say { text, interrupt, kind, from, brain: named } => {
                 let answer = kind == "answer";
@@ -1812,13 +1826,13 @@ impl Daemon {
                 return Response { ok: true, error: None, state: Some(self.decisions.list(space.as_deref(), all)) };
             }
             // A decision's id: its question sets, its sessions or its task get the answer.
-            Request::Answer { target, answers, submit, from } if crate::decisions::is_id(&target) => {
+            Request::Answer { target, answers, submit, from, .. } if crate::decisions::is_id(&target) => {
                 return match may_answer(self.decisions.get(&target).as_ref(), &answers, || presser(from.as_deref())) {
                     Ok(()) => self.answer_decision(&target, &answers, submit),
                     Err(e) => Response::err(e),
                 };
             }
-            Request::Dismiss { id } if crate::decisions::is_id(&id) => return self.dismiss_decision(&id),
+            Request::Dismiss { id, .. } if crate::decisions::is_id(&id) => return self.dismiss_decision(&id),
             Request::UsersWord { from } => {
                 return match presser(from.as_deref()).users_word() {
                     Ok(()) => Response { ok: true, error: None, state: None },
@@ -1844,7 +1858,7 @@ impl Daemon {
                     None => Response::err(format!("{pr} isn't an open PR the tower knows, or GitHub doesn't say it's merged")),
                 };
             }
-            Request::Dismiss { id } => {
+            Request::Dismiss { id, .. } => {
                 return match self.asks.dismiss(&id) {
                     Ok(()) => Response { ok: true, error: None, state: None },
                     Err(e) => Response::err(format!("{e:#}")),
@@ -1980,12 +1994,16 @@ impl Daemon {
     /// What a brain hands out is the space's next step (`crate::drive`). One
     /// on a note is looked at again as it goes in: the user may stop the space meanwhile.
     fn step(&self, id: u64, session: &str, name: &str, text: &str, t: &crate::agenda::Tag) {
-        let Some(space) = Self::step_space(t, Self::space_at(session)) else { return };
-        let asked = on_whose(t).is_none();
-        if !asked {
+        if t.brain.is_none() {
+            return;
+        }
+        let space = Self::step_space(t, Self::space_at(session)).unwrap_or_default();
+        let on = on_whose(t);
+        if on.is_some() && !space.is_empty() {
             self.sendq.set_key(id, &format!("{}{space}", crate::drive::KEY));
         }
-        self.missions.driver().handed_as(&space, text, session, name, asked, id, crate::history::now_ms());
+        let o = drive::Out { space: &space, own: t.brain_space.as_deref(), session, text, on: on.flatten() };
+        self.missions.driver().handed(&o, name, on.is_none(), id, crate::history::now_ms());
         missions::kick();
     }
 
@@ -2004,9 +2022,10 @@ impl Daemon {
     fn refused_step(&self, from: Option<&str>, tag: Option<&crate::agenda::Tag>, session: &str, text: &str) -> Option<String> {
         // (What the user asks for goes out however often they ask.)
         let tag = Self::brain_tag(from, tag.cloned())?;
+        tag.brain.as_ref()?;
         let on = on_whose(&tag)?;
-        let space = Self::step_space(&tag, Self::space_at(session))?;
-        self.missions.driver().judge(&space, text, on, crate::history::now_ms()).err()
+        let space = Self::step_space(&tag, Self::space_at(session)).unwrap_or_default();
+        self.missions.driver().judge(&drive::Out { space: &space, own: tag.brain_space.as_deref(), session, text, on }, crate::history::now_ms()).err()
     }
 
     /// Who ran it, when a brain did (`from`: its terminal): which brain, its

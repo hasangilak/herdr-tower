@@ -826,7 +826,7 @@ show more). Show `score.line` on the chip and the merge card's row (amber
 when `needs_review`); a merge decision's `prs[]` carry it too, and a PR
 that needs review has its line among the merge's `warnings`. The state's
 `auto_merge` says whether the tower merges PRs into dev itself (`tower
-automerge`, on by default; while `auto_merge_asked` is true the user hasn't
+automerge`, off until the user says so; while `auto_merge_asked` is true the user hasn't
 said yet whether it may merge more than it did: show the switch off, with
 that, until its decision is answered): then one whose reviewer agreed and whose CI
 passes is merged by the tower (`merged_by: "tower"`, `auto`) and is no
@@ -838,7 +838,9 @@ reviewer's word on a flag: `{kind, real, vouched, reason, by, sha, at_ms}`;
 `vouched`, `checked` or `dev-only`: it does that and may go into dev),
 `behind` (the PRs it goes into dev with: `{with, done, waits, yours}`),
 `dev_broken` (its dev is broken since a merge of the tower's, and it waits:
-"Deploy fails since #12"), `held` (`{words, by, at_ms, card}`: the user's hold,
+"Deploy fails since #12"), `dev_held` (that dev stays held and the user let its
+card go: "dev has been held since 14:05, because #12 broke it (Deploy fails)";
+the PR is a merge decision then), `held` (`{words, by, at_ms, card}`: the user's hold,
 `card` when it was set on its merge card), `had` (`{sha, names, gone, since_ms,
 late}`: the checks its head commit has had, and which are gone) and, merged
 with checks left for dev, `follow` (`{state, since_ms, failed, why}`; state
@@ -883,7 +885,9 @@ Track { "space", "summary": "prod 14:20 · 1 on dev", "checked_ms",
     "releases": [ { "number", "title", "url", "head", "base", "state": "open" | "merged",
                     "merged_ms": when it landed, "carried": [829, 830] } ],   (newest first)
     "deployed": { "sha", "at_ms", "environment",
-                  "via": "Preview deployment" | "<workflow>, run <id> (<event>)" } } ] }
+                  "via": "Preview deployment" | "<workflow>, run <id> (<event>)" },
+    "held": { "since_ms", "why": "#12 broke it (Deploy fails)" } } ] }   (only while the tower merges
+                  nothing but a repair into its dev; also the first of its `lines`, and in `summary`)
 ```
 
 What the Android app needs: on each space (its row in Spaces, and its

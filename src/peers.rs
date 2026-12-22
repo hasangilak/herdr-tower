@@ -84,7 +84,7 @@ pub fn giver() -> Option<String> {
 }
 
 pub fn caller_in(terminal: Option<String>) -> Option<String> {
-    terminal.map(|t| t.trim().to_string()).filter(|t| !t.is_empty())
+    terminal.map(|t| t.trim().to_string()).filter(|t| !t.is_empty() && !t.starts_with('@'))
 }
 
 /// The terminal `t` as a sender, when it is an agent session other than a
@@ -545,6 +545,7 @@ mod tests {
         assert_eq!(caller_in(Some(" vps/t2 \n".into())).as_deref(), Some("vps/t2"));
         assert_eq!(caller_in(Some(String::new())), None, "outside Herdr");
         assert_eq!(caller_in(None), None, "a plain shell, the panel, the phone");
+        assert_eq!(caller_in(Some(PRESSED.into())), None, "a command is never a press in a window");
     }
 
     #[test]

@@ -318,6 +318,10 @@ pub struct Pr {
     /// that isn't repaired (`crate::dev_health`); empty: it works, or this is the repair.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub dev_broken: String,
+    /// That dev stays held and the user let the card about it go: since when, and why
+    /// (`dev_health::Dev::left`). It is theirs then, once nothing else is left.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub dev_held: String,
     /// Why it isn't the tower's to merge at all, though it may read like a
     /// repair: it reverts what stays in dev (`dev_health::Dev::stays`); empty: it doesn't.
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -1282,7 +1286,9 @@ pub fn gate(pr: &Pr) -> Gate {
     if pr.open() && !pr.undoes.is_empty() {
         g.warnings.push(format!("{}.", capital(pr.undoes.trim_end_matches('.'))));
     }
-    if pr.open() && !pr.dev_broken.is_empty() {
+    if pr.open() && !pr.dev_held.is_empty() {
+        g.warnings.push(format!("{}.", capital(&pr.dev_held)));
+    } else if pr.open() && !pr.dev_broken.is_empty() {
         g.warnings.push(format!("{} is broken since the tower's last merges: {}.", capital(&pr.base), pr.dev_broken));
     }
     // What it breaks for others, and who uses it.
@@ -1495,18 +1501,20 @@ pub fn merge_own(bin: &Path, repo: &str, number: u64, sha: &str, base: &str, had
 /// The branch the tower merges into itself, the checks the PR had at its last look, and whether it still may (`merge_own`).
 type Own<'a> = (&'a str, Option<&'a Had>, &'a dyn Fn() -> Result<(), String>);
 
+/// How the tower merges into `base` of `repo` itself (`--merge`, …). Err:
+/// `base` is the branch it ships from, or (`Refusal::Changed`) GitHub
+/// couldn't say whether it is.
+pub fn own_method(bin: &Path, repo: &str, base: &str) -> Result<String, Refusal> {
+    let (method, main) = repo_facts(bin, repo).map_err(|e| Refusal::Changed(format!("GitHub couldn't say what the repo's main branch is: {e:#}")))?;
+    if main == base && !has_prod_branch(bin, repo).map_err(|e| Refusal::Changed(format!("GitHub couldn't say which branches the repo has: {e:#}")))? {
+        return Err(Refusal::Blocked(format!("{base} is the only branch it ships from (no main or prod branch), so a merge there may be a release")));
+    }
+    Ok(method)
+}
+
 fn merge_when(bin: &Path, repo: &str, number: u64, sha: &str, override_failing: bool, own: Option<Own<'_>>) -> Result<Pr, Refusal> {
     // Asked first for the tower's own, so nothing stands between its look and its merge.
-    let method = match own {
-        Some((base, ..)) => {
-            let (method, main) = repo_facts(bin, repo).map_err(|e| Refusal::Changed(format!("GitHub couldn't say what the repo's main branch is: {e:#}")))?;
-            if main == base && !has_prod_branch(bin, repo).map_err(|e| Refusal::Changed(format!("GitHub couldn't say which branches the repo has: {e:#}")))? {
-                return Err(Refusal::Blocked(format!("{base} is the only branch it ships from (no main or prod branch), so a merge there may be a release")));
-            }
-            Some(method)
-        }
-        None => None,
-    };
+    let method = own.map(|(base, ..)| own_method(bin, repo, base)).transpose()?;
     let mut pr = Pr { repo: repo.into(), number, had: own.and_then(|(_, had, _)| had.cloned()), ..Default::default() };
     let v = fetch(bin, repo, number).map_err(|e| Refusal::Failed(format!("Couldn't look at it: {e:#}")))?;
     apply_gh(&mut pr, &v);
@@ -1724,11 +1732,12 @@ impl Prs {
         self.try_change(k, |pr| impact_onto(pr, "adapted", text, with, by).map(|_| true))
     }
 
-    /// The PRs it goes in with, and whether its dev works, as of this look.
-    pub fn set_behind(&self, k: &str, behind: Option<crate::into_dev::Behind>, dev_broken: &str, undoes: &str) {
+    /// The PRs it goes in with, and whether its dev works (what is broken
+    /// there, and that hold when the user let it go), as of this look.
+    pub fn set_behind(&self, k: &str, behind: Option<crate::into_dev::Behind>, (dev_broken, dev_held): (&str, &str), undoes: &str) {
         self.change(k, |pr| {
             let was = set(&mut pr.behind, behind);
-            set(&mut pr.dev_broken, dev_broken.to_string()) | set(&mut pr.undoes, undoes.to_string()) | was
+            set(&mut pr.dev_broken, dev_broken.to_string()) | set(&mut pr.dev_held, dev_held.to_string()) | set(&mut pr.undoes, undoes.to_string()) | was
         });
     }
 
@@ -2536,7 +2545,7 @@ fn keep_own(pr: &mut Pr, old: &Pr) {
     pr.asked_body = old.asked_body;
     (pr.asked_validation, pr.validation_wait_ms, pr.validation_told_ms) = (old.asked_validation, old.validation_wait_ms, old.validation_told_ms);
     pr.rulings = old.rulings.clone();
-    (pr.behind, pr.dev_broken, pr.undoes) = (old.behind.clone(), old.dev_broken.clone(), old.undoes.clone());
+    (pr.behind, pr.dev_broken, pr.dev_held, pr.undoes) = (old.behind.clone(), old.dev_broken.clone(), old.dev_held.clone(), old.undoes.clone());
     pr.held = old.held.clone();
     pr.follow = old.follow.clone();
     pr.goes_out = old.goes_out.clone();

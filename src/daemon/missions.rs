@@ -199,7 +199,7 @@ fn record(space: &str, status: &str, text: String) {
 impl Missions {
     pub fn new(shared: Shared, decisions: super::decisions::Decisions, agendas: super::agendas::Agendas, tell: impl Fn(crate::agenda::Note) + Send + Sync + 'static) -> Missions {
         Missions {
-            driver: super::drive::Driver::new(crate::config::ui_dir(), Arc::new(super::drive::Live { decisions: decisions.clone() })),
+            driver: super::drive::Driver::new(crate::config::ui_dir(), Arc::new(super::drive::Live { decisions: decisions.clone(), since_ms: crate::history::now_ms() })),
             shared,
             decisions,
             agendas,
@@ -399,6 +399,7 @@ impl Missions {
         // couldn't be asked, the clock moved): what wasn't watched isn't a space left alone.
         let away = asked && missions::was_away(lock(&self.looked).replace(now), now);
         // (Tests drive only with a driver of their own.)
+        // (With config.toml unreadable just now nothing is driven, and no space is ready for that.)
         let drives = self.driver.settings().enabled;
         let effects = match asked {
             true => spaces::update_in(ui, |s| {
@@ -465,7 +466,7 @@ impl Missions {
         if let Some(line) = crate::findings::line_now() {
             view["findings"] = line;
         }
-        self.shared.update(|st| (st.missions, st.drive) = (view.clone(), drives));
+        self.shared.update(|st| (st.missions, st.drive) = (view.clone(), self.driver.settings().drives()));
         // A bug space whose fix is merged, nothing at work or waiting there: closed (one a look).
         if asked && !away {
             self.close_merged(&sessions, ui, now);
@@ -600,13 +601,15 @@ impl Missions {
                 .filter_map(|d| d["title"].as_str().map(String::from))
                 .collect();
             // Its release track in a line ("prod 14:20 · 1 on dev"), as the state has it.
-            let release = releases
+            let track = releases
                 .as_object()
                 .and_then(|all| all.iter().find(|(k, _)| k.eq_ignore_ascii_case(&name)).map(|(_, v)| v.clone()))
                 .and_then(|v| serde_json::from_value::<crate::releases::Track>(v).ok())
-                .filter(|t| !t.repos.is_empty())
-                .map(|t| t.summary(now))
-                .filter(|s| !s.is_empty());
+                .filter(|t| !t.repos.is_empty());
+            let release = track.as_ref().map(|t| t.summary(now)).filter(|s| !s.is_empty());
+            // A dev that is held keeps every PR there from going in: before what one PR has.
+            let held = track.iter().flat_map(|t| &t.repos).filter_map(|r| Some(r.held.as_ref()?.line(&format!("{} of {}", r.dev, r.repo), now)));
+            let pr_risks = held.chain(pr_risks).collect();
             let mut b = briefs::space(&briefs::SpaceFacts {
                 goal: m["goal"].as_str().unwrap_or(""),
                 state: m["state"].as_str().unwrap_or("open"),
@@ -980,6 +983,28 @@ mod tests {
         looks(now + 200_000 + ROOM_MS);
         wait();
         assert_eq!(opened.load(Ordering::SeqCst), 1, "the room was gone a look in between");
+        let _ = std::fs::remove_dir_all(ui.parent().unwrap());
+    }
+
+    /// The brief of a space says that its dev is held, and why, before what else is at risk there.
+    #[test]
+    fn a_held_dev_stands_in_the_brief_of_its_space() {
+        use serde_json::json;
+        let (m, shared, ui, _) = missions("held-brief", &Ledger::default());
+        let now = crate::history::now_ms();
+        let of = |held: Option<crate::dev_health::Hold>| {
+            let t = crate::releases::Track { space: "shop".into(), repos: vec![crate::releases::RepoTrack { repo: "o/app".into(), dev: "dev".into(), prod: "main".into(), held, ..Default::default() }], checked_ms: now };
+            shared.update(|s| s.releases = json!({ "Shop": t.view(now) }));
+            let mut v = json!({ "spaces": [{ "name": "shop", "goal": "Gift cards", "state": "open", "sessions": [] }, { "name": "blog", "goal": "Posts", "state": "open", "sessions": [] }] });
+            m.brief(&mut v, &Ledger::default(), &[], now);
+            assert_eq!(v["spaces"][1]["brief"]["risks"], json!([]), "another space's");
+            v["spaces"][0]["brief"].clone()
+        };
+        let at = crate::releases::when(now, now);
+        let b = of(Some(crate::dev_health::Hold { since_ms: now, why: "#12 broke it (Deploy fails)".into() }));
+        assert_eq!(b["risks"], json!([format!("dev of o/app has been held since {at}, because #12 broke it (Deploy fails)")]));
+        assert!(b["stage"].as_str().unwrap().contains(&format!("dev held since {at}")) && b["text"].as_str().unwrap().contains("because #12 broke it"), "{b}");
+        assert_eq!(of(None)["risks"], json!([]));
         let _ = std::fs::remove_dir_all(ui.parent().unwrap());
     }
 

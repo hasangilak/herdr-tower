@@ -702,11 +702,23 @@ is asked for, and `state.json` carries them marked `muted: true`.
   are dismissed with it).
 - `tower hold <id> [--reason "<the user's words>"]` and `tower unhold <id>
   [--why "<what is done now>"]`: see "On hold" below.
+- Whose word it is (`src/daemon/word.rs`): these four are the user's to do.
+  A tap on the Mac or the phone and a shell of their own in Herdr go through
+  as they are. From a tower or a session `answer` and `dismiss` go through
+  only on what the user said to it since the card (or the question) asked what
+  it asks now: the turn it is on is on their words, or it gives them with
+  `--user-said "<their words>"` and they are among the last twelve things the
+  user said to it. `hold`: the same, or its reason is in the user's words.
+  `unhold`: the same since it was put on hold; a tower also when what it
+  waited for is done (`--why`). Anything else is refused in one sentence
+  (`ok: false`), and the card stays. The tower's own answers
+  (`tower recommend`) have their own rules and don't come through here.
 - `tower answer` and `tower dismiss` still take a question set's id as
   before; `tower questions` is unchanged.
 - `tower space mute|unmute <space>`.
 - The socket: `{"cmd":"decisions","space":null,"all":false}`; `answer`
-  (`target` a decision id, `answers` the body above) and `dismiss` (`id`);
+  (`target` a decision id, `answers` the body above) and `dismiss` (`id`),
+  both with `from` (who gives it) and `said` (the user's words it goes by);
   `{"cmd":"hold","id","reason","unhold":false,"by":"mac"}` (`by` none: the
   caller's terminal says, a brain's name, else `cli`).
 
@@ -1044,8 +1056,11 @@ state say it without waiting for the next look.
 
 ### Driving
 
-`[drive] enabled` (on by default; `tower drive on|off`, Settings → Goals;
-`drive` in `state.json`). Each look of the missions (about every 20 s)
+`[drive] enabled` (off until the user switches it on: `tower drive on|off`,
+Settings → Goals; `drive` in `state.json`). Only a config.toml that says
+exactly `enabled = true` under `[drive]` drives anything: not one without
+it, with a typo in it, or that can't be read just now (`Settings::drives`).
+Each look of the missions (about every 20 s)
 gathers, for every open space with a goal, what is moving there and what is
 left (`daemon/drive.rs`); the rules are in `drive.rs`. When every session
 is idle or done, nothing moves, and that has held for 90 s, the space's own
@@ -1086,13 +1101,18 @@ question, or with `tower drive met` / `done` / `wait`.
   as the step, and never counted.
 - **The stuck card's answer** (`Drive::answered`): "Try something else" (that
   step isn't sent again), "Stop driving here", or their own words, which are
-  a stop or a go when they read as one, and else stand in the next note word
-  for word. Dismissed, it is a stop that new work of theirs there lifts too.
+  a stop when they are a plain one and nothing else, and else stand in the
+  next note word for word (a plain "go on" too, which starts it afresh). Dismissed, it is a stop that new work of theirs there lifts too.
   Once answered it never comes again for the same reason: the view says it
   is still stuck.
-- **What only the user decides** never goes out on a note, however its tower
-  reads the note: the step is refused, and its tower told to raise it
-  (`crate::orders`). Judged is what a step tells its session to do: a merge
+- **What only the user decides** never goes out without the user's words,
+  however its tower reads its notes: the step is refused, and its tower told
+  to raise it (`crate::orders`). While driving is on, every step a tower
+  hands out on anything but the user's words is read (`Driver::judge`):
+  whatever note it is on, however long ago the drive's went out, and
+  wherever it goes, a space without a goal, a new one or none at all. Which
+  spaces are concerned (the one it goes to and its tower's own) decides on
+  the stop, the day's cap and the third try only. Judged is what a step tells its session to do: a merge
   or push to a shared branch, a production deploy or release, a migration on
   a shared database, a secret read or changed, money, something deleted or
   overwritten, infrastructure, another's work, a hold of theirs lifted. Not
@@ -1108,9 +1128,15 @@ question, or with `tower drive met` / `done` / `wait`.
     too, and its tower told to say in it what is to be done.
   - Not read, not sent: no model, no answer within 30 seconds, or half an
     answer. The user's own words are never read this way.
-- **The cap**: `notes_per_day` (24) notes a space, and as many steps on them;
-  the view says so. None while any account is at
-  `usage_stop` (90) percent of its 5-hour or weekly limit, or out of usage.
+- **The user's own conversation**: a session whose latest prompt the user
+  typed in its terminal is theirs until half an hour after its last answer
+  (`typed::talking`; after a restart of the daemon, one whose prompt it
+  didn't see counts too). Until then no note goes out there, and no step on
+  a note goes into that session.
+- **The cap**: `notes_per_day` (24) notes a space, and as many steps; the
+  view says so. A step counts in its tower's own space wherever it goes.
+  None while any account is at `usage_stop` (90) percent of its 5-hour or
+  weekly limit, out of usage, or its usage can't be read.
 - **The paused bug queue** stays paused: `tower finding play` takes the
   user's word (`peers::Caller`, "Who is calling" below), and so do `tower
   drive stop`, `go` and `on`: a tower on a note and an agent session are
@@ -2452,7 +2478,7 @@ order:
 
 ### Merging without asking
 
-`[prs] auto_merge` (on by default; `tower automerge on|off|status`,
+`[prs] auto_merge` (off until the user says so; `tower automerge on|off|status`,
 Settings → Pull requests; `auto_merge_low_risk`, its name until December
 2026, is still read, so an off set then stays off). While it is off every
 merge is the user's. While it is on, the tower merges a PR into dev itself
@@ -2539,18 +2565,23 @@ the card's own. A later `tower deploys wait` doesn't shorten one that lasts
 longer or stands until "go", and keeps the repos of the one it replaces.
 
 **Asked once, and waited for.** `[prs] auto_merge` covers more than the older
-`auto_merge_low_risk` did, and is on by default. So the first start after
+`auto_merge_low_risk` did. So the first start after
 the update asks on a card, with "Turn it on" and "Turn it off"
 (`daemon::automerge::say_wider`), and until it is answered nothing wider is
 merged (`prscore::Reach::Asked`): low-risk PRs as before where they were
-merged before, else none. Dismissing the card is no yes; Settings and `tower
+merged before, else none. Only a button's own words press it: anything more
+typed on it ("ok, later", "on Monday") goes to the main tower as the user's
+words, and the card stays. Dismissing the card is no yes; Settings and `tower
 automerge on|off` answer it too, and close it. Nobody is asked on a fresh
-install, nor when `auto_merge` is already set or an old off stands. A PR's
+install without a config.toml (merging is off there until `tower automerge
+on`), nor when `auto_merge` is already set or an old off stands. A config.toml
+that doesn't say it, as a new one, brings the card. A PR's
 session is asked how it validated it only while its answer could lead to a
 merge.
 
 **Only an "on" in the file switches it on** (`PrsCfg::reach`). A fresh
-install's config.toml has one. A file without one, empty, cut off or with a
+install's config.toml has none: it merges nothing until the user switches it
+on. A file without one, empty, cut off or with a
 mistake in it merges nothing: the "off" may be what is missing. While the
 file can't be read, or is empty or gone all at once, the daemon keeps every
 other setting as it last read it (`Config::live`), and auto-merge stops until
@@ -2691,6 +2722,20 @@ dev; a cancelled or running one says nothing.
   right before its merge has to find it so; with GitHub silent it waits. The
   user's answer on the card is read once more right before that merge,
   whether GitHub answers or not.
+- **A card about it that is let go** (dismissed, or closed with its space)
+  decides nothing: dev stays held, but not in silence. Its space's tower gets
+  one note, that the repair is work and no decision, and has the session whose
+  PR broke it repair it (`dev_health::let_go`). Every PR the tower would have
+  merged meanwhile is the user's, with the reason "dev has been held since
+  14:05, because #12 broke it (Deploy fails)" (`Pr::dev_held`); one that isn't
+  ready yet waits for what it lacks. The same line stands in `tower dev`, in
+  the release track (`tower releases`) and among the risks in the brief of
+  each space with a change there; those three show it from the first minute of
+  a break. There is no second card for the same break, and it all ends by
+  itself when dev works again.
+- Only a button's own words press it on that card. Anything more ("Merge on
+  Monday, first find out what broke it") goes to the space's tower as the
+  user's words, and dev stays held.
 - `tower dev` shows it. `tower dev ok <repo>#<pr> "<why>"` (without the
   number while only one PR broke something there) says that what fails
   needs no repair, for the user or a space's tower, never for the session
@@ -2713,7 +2758,10 @@ dev container, localhost), nor one not run for what it costs (time, a
 budget), and the reviewer can take one back, which its session can't undo:
 `tower review holds <pr> <check> "<how it can run now>"` (a check's name may
 have several words). A plain `not-run` holds the merge,
-and the session is told how to say that only dev can show it.
+and the session is told how to say that only dev can show it. A check that
+points a tool at dev (`yarn smoke --target dev`) needs no merge: its session
+is told to run it now from its branch, and only when all it does there is
+read.
 
 After the merge, whoever made it, the tower follows those checks
 (`into_dev::step`, `Pr::follow`): once the release track says dev has the

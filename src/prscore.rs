@@ -30,8 +30,8 @@
 //!   (`tower validate`: passed, failed or not run, with its evidence), and
 //!   what it hasn't reported when it finishes its turn on the PR is marked
 //!   not run (`Validation::finished`).
-//! - **Auto-merge** (`auto_path`), behind `[prs] auto_merge` (on unless the
-//!   user turns it off): a PR into dev whose reviewer agreed at its head and
+//! - **Auto-merge** (`auto_path`), behind `[prs] auto_merge` (off until the
+//!   user says so): a PR into dev whose reviewer agreed at its head and
 //!   whose CI checks pass is merged by the tower itself
 //!   (`daemon::automerge`), unless something on the user's list holds it
 //!   (`crate::into_dev`): a real migration, secrets, money, deleted data, a
@@ -447,11 +447,12 @@ pub fn unvalidated_note(pr: &Pr, tower: &str) -> String {
 pub fn unreported_note(pr: &Pr, missing: &[Check], tower: &str) -> String {
     let each: Vec<String> = missing.iter().map(|c| format!("{} {} (how: {}; evidence: {})", c.id, c.what, c.how, c.evidence)).collect();
     format!(
-        "[tower] PR #{} ({}) has planned checks you didn't report when your turn ended: {}. Run each, then report it: {tower} validate {} <check> passed --evidence \"<the test output, a screenshot's path, a log>\" (or failed / not-run, with why). One that only dev can show, once the PR is merged and deployed there: after-merge, with what only dev has that it needs; it doesn't hold the merge, and you run it on dev then. Any other holds the merge until it passed.",
+        "[tower] PR #{} ({}) has planned checks you didn't report when your turn ended: {}. Run each, then report it: {tower} validate {} <check> passed --evidence \"<the test output, a screenshot's path, a log>\" (or failed / not-run, with why). One that only dev can show, once the PR is merged and deployed there: after-merge, with what only dev has that it needs; it doesn't hold the merge, and you run it on dev then. Any other holds the merge until it passed.{}",
         pr.number,
         pr.repo,
         each.join("; "),
-        pr.key()
+        pr.key(),
+        crate::into_dev::run_against_dev(missing.iter())
     )
 }
 
@@ -1473,7 +1474,8 @@ pub fn auto_path(pr: &Pr, reach: impl Into<Reach>) -> Path {
 /// GitHub refused at this commit. Into main or prod: always the user's.
 /// PRs that adapt what it breaks go in first (`into_dev::group`), and
 /// nothing but a repair goes into a dev the tower's last merges broke
-/// (`crate::dev_health`).
+/// (`crate::dev_health`): a PR waits for that, and is the user's, with why,
+/// once they let the card about it go.
 ///
 /// What makes it the user's is said before what it still waits for: a PR
 /// waited for is out of their queue, and one that ends up theirs anyway
@@ -1579,7 +1581,7 @@ fn path_on(pr: &Pr) -> Path {
     if !pr.undoes.is_empty() {
         mine(pr.undoes.clone());
     }
-    if !pr.dev_broken.is_empty() {
+    if !pr.dev_broken.is_empty() && pr.dev_held.is_empty() {
         wait(format!("{} to work again ({})", pr.base, pr.dev_broken));
     }
     if pr.draft {
@@ -1614,6 +1616,8 @@ fn path_on(pr: &Pr) -> Path {
     match (yours, waits) {
         (Some(y), _) => Path::Yours(y),
         (None, Some(w)) => Path::Waits(w),
+        // The tower would merge it now, and nobody is to say when that dev works again.
+        (None, None) if !pr.dev_held.is_empty() => Path::Yours(pr.dev_held.clone()),
         (None, None) => Path::Ready,
     }
 }
