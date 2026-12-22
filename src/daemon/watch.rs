@@ -1792,7 +1792,7 @@ mod tests {
 
         // Its dialog's own card, once the user was asked: that is what they hear.
         let (r, _) = radar();
-        let dialog = |a: &str| crate::questions::QuestionSet { session: a.into(), ..crate::daemon::asks::tests::perm("approve Bash: ls") };
+        let dialog = |a: &str| crate::questions::QuestionSet { id: format!("q-{a}"), session: a.into(), ..crate::daemon::asks::tests::perm("approve Bash: ls") };
         for a in ["tw-p1", "tw-p2"] {
             stops(&r, a, Decisions, true);
             r.asks.upsert(dialog(a));
