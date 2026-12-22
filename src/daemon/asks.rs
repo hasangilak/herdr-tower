@@ -1701,39 +1701,42 @@ impl Asks {
                 // question (may it trust its folder?), or a side question's panel, which needs nobody.
                 let screen = if still { super::aside::screen_of(address) } else { String::new() };
                 self.close_where(address, |s| s.kind != "text", |s| if still && !s.state.answered_here() { CloseWhy::Unread } else { over_why(s, false) }, true);
-                // Blocked on something it can't read: a decision of its own (on
-                // the orb's count, in the queue, with Herdr one tap away), told
-                // as the plain notice was: once at a quiet level.
-                if !had
-                    && let Some(t) = blocked
-                    && !super::watch::left_alone(&t)
-                    // Its usage limit's screen: the failover moves it, nothing for the user to look at.
-                    && !super::failover::at_limit(address)
-                    && !super::aside::needs_nobody(address, &screen)
-                {
-                    let name = hc::spoken_name(&t);
-                    let (mut notice, mut title) = read_blocked(&name, &t["status"], &screen, || super::reviews::account_of_terminal(&t));
-                    match trust_prompt(&screen, folder_of(&t)) {
-                        Some(Trust::Answer) if trust_ours(address, &name, &screen, folder_of(&t)) => return None,
-                        Some(_) => {
-                            title = trust_line(folder_of(&t));
-                            notice = said_by(&name, &title);
-                        }
-                        None => {}
-                    }
-                    let told = match self.decisions.get() {
-                        Some(d) => {
-                            let who = crate::decisions::Who::new(address, &name);
-                            d.blocked(crate::spaces::space_of(&t), who, &title)
-                        }
-                        None => true,
-                    };
-                    if told {
-                        self.tell(address, &notice);
-                    }
+                if !had && let Some(t) = blocked {
+                    self.cant_read(address, &t, &screen);
                 }
                 None
             }
+        }
+    }
+
+    /// `t` is blocked on something the tower can't read, `screen` is all it
+    /// shows: a decision of its own (on the orb's count, in the queue, with
+    /// Herdr one tap away), told as the plain notice was: once at a quiet
+    /// level. Not when there is nothing for the user to look at.
+    fn cant_read(&self, address: &str, t: &Value, screen: &str) {
+        // (Its usage limit's screen: the failover moves it.)
+        if super::watch::left_alone(t) || super::failover::at_limit(address) || super::aside::needs_nobody(address, screen) {
+            return;
+        }
+        let name = hc::spoken_name(t);
+        let (mut notice, mut title) = read_blocked(&name, &t["status"], screen, || super::reviews::account_of_terminal(t));
+        match trust_prompt(screen, folder_of(t)) {
+            Some(Trust::Answer) if trust_ours(address, &name, screen, folder_of(t)) => return,
+            Some(_) => {
+                title = trust_line(folder_of(t));
+                notice = said_by(&name, &title);
+            }
+            None => {}
+        }
+        let told = match self.decisions.get() {
+            Some(d) => {
+                let who = crate::decisions::Who::new(address, &name);
+                d.blocked(crate::spaces::space_of(t), who, &title)
+            }
+            None => true,
+        };
+        if told {
+            self.tell(address, &notice);
         }
     }
 
@@ -7609,6 +7612,25 @@ pub(super) mod tests {
         assert_eq!(n("", ""), "The orb session needs you", "nothing to say: the bare notice");
         let long = format!("approve Bash: {}", "x".repeat(200));
         assert!(n("permission", &long).chars().count() < 120);
+    }
+
+    /// A side question's panel is no card and nobody is told, also with
+    /// something waiting behind it; what the tower can't read is one, once.
+    #[test]
+    fn a_side_questions_panel_is_no_card() {
+        use crate::daemon::progress::tests::drawn;
+        let small = "c to copy \u{b7} f to fork \u{b7} esc to close";
+        let free = drawn(&[], "is the roof tight?", "    It is.", small);
+        let behind = drawn(&[], "is the roof tight?", "    It is.\n\n  A request is waiting for your answer. It shows once this panel closes.", small);
+        let (a, d, told) = deciding(|| crate::tell::Level::Decisions);
+        let cards = |address: &str, screen: &str| {
+            let t = json!({ "address": address, "name": "roof", "state": "live", "status": { "app": "claude-code", "state": "blocked", "msg": "dialog open" } });
+            a.cant_read(address, &t, screen);
+            (d.list(None, false)["count"].as_u64().unwrap(), told.lock().unwrap().len())
+        };
+        assert_eq!(cards("tw-nc1", &free), (0, 0));
+        assert_eq!(cards("tw-nc2", &behind), (0, 0));
+        assert_eq!(cards("tw-nc3", "A drawing of a boat, and nothing else."), (1, 1));
     }
 
     #[test]

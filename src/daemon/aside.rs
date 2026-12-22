@@ -437,6 +437,24 @@ pub mod tests {
         assert_eq!(looked(q, &[behind], true, 2_000), (Some(End { request: true, ..Default::default() }), 1));
     }
 
+    /// Its panel went between the look and the key, or one of the user's own
+    /// stands in its place by then: no Esc.
+    #[test]
+    fn no_esc_when_its_panel_went_meanwhile() {
+        let q = "is it tight?";
+        let behind = drawn(&[], q, &format!("    The roof\n\n{BEHIND}"), SMALL);
+        for (then, escs) in [("❯ ".to_string(), 0), (drawn(&[q], "and the door?", "    It hangs.", SMALL), 0), (behind.clone(), 1)] {
+            let (reads, pressed) = (Cell::new(0), Cell::new(0));
+            let screen = || {
+                reads.set(reads.get() + 1);
+                if reads.get() == 1 { behind.clone() } else { then.clone() }
+            };
+            let esc = || pressed.set(pressed.get() + 1);
+            look(&mut asked(q), &Hands { screen: &screen, esc: &esc, every: Duration::ZERO }, 2_000).unwrap();
+            assert_eq!(pressed.get(), escs, "{then}");
+        }
+    }
+
     #[test]
     fn a_panel_is_the_towers_by_its_question() {
         let a = asked("How is it going? In two or three short sentences.");

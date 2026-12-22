@@ -1003,7 +1003,6 @@ impl Radar {
         match t["status"].as_object_mut() {
             Some(s) => {
                 s.insert("state".into(), was.word().into());
-                s.retain(|k, _| k != "msg" && k != "kind");
             }
             None => t["status"] = was.word().into(),
         }
