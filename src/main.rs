@@ -1614,6 +1614,7 @@ fn run(cli: Cli) -> Result<()> {
             match (none, v["decision"].as_str()) {
                 (true, _) => println!("{id}: closed, it asks nothing."),
                 (_, Some("auto")) => println!("{id}: answering it for the user ({}; {}).", v["reason"].as_str().unwrap_or(""), v["scores"]["line"].as_str().unwrap_or("")),
+                (_, None) => println!("{id}: no card. Claude Code takes this prompt back by itself when nobody answers it; it becomes the user's only if it still stands there after that. Don't raise it."),
                 (_, d) => println!("{id}: for the user to decide ({}; {}).", if d.is_some() { v["reason"].as_str().unwrap_or("") } else { "" }, v["scores"]["line"].as_str().unwrap_or("")),
             }
             Ok(())

@@ -28,6 +28,8 @@ use super::state::Shared;
 use crate::hc::{self, SessionStatus};
 use crate::questions::{self, Answer, QuestionSet};
 
+mod withdrawn;
+
 type Notify = Box<dyn Fn(&str, &str) + Send + Sync>;
 type Note = Arc<dyn Fn(&str) + Send + Sync>;
 /// A session's screen as it is now (None: it couldn't be read).
@@ -489,6 +491,8 @@ struct Inner {
     turns: HashMap<String, Looked>,
     /// The same as the last run left it: what `missed_turn` compares with.
     turns_at_start: HashMap<String, Looked>,
+    /// What Claude Code refused by itself (kept: `Saved::withdrawn`).
+    withdrawn: Vec<withdrawn::Withdrawn>,
 }
 
 impl Inner {
@@ -524,6 +528,8 @@ struct Saved {
     ready_checked: bool,
     /// The last turn the tower looked at, per session (`Asks::turn_looked`).
     turns: HashMap<String, Looked>,
+    /// What Claude Code refused by itself, the latest last (`withdrawn`).
+    withdrawn: Vec<withdrawn::Withdrawn>,
 }
 
 /// A session's last turn looked at: its terminal (created), its turn count, when.
@@ -670,6 +676,8 @@ pub struct Asks {
     /// another text of any of them is another reading.
     reader: Reader,
     readings: Arc<Mutex<Vec<(String, crate::command::Says)>>>,
+    /// What a session's transcript says of a command Claude Code refused by itself.
+    transcripts: withdrawn::Transcripts,
     /// Two threads can publish at once, and the one with the older sets be
     /// the last to write them: the turns taken, the latest one in the
     /// state, the latest one in the decisions.
@@ -736,7 +744,10 @@ impl Asks {
     pub fn new(shared: Shared, hub: Arc<Hub>, policy: &str) -> Asks {
         // To the brain of the asking session's space, when it has one (the note names the session).
         let brain: Note = Arc::new(|text: &str| {
-            if let Err(e) = super::brains::note_about(text, false) {
+            // (News of a session, unlike a question, is told as the user chose to hear of them.)
+            let level = crate::tell::level();
+            let news = text.starts_with("[watch] ");
+            if let Err(e) = super::brains::note_about(&if news { crate::tell::note_at(level, text) } else { text.to_string() }, news && level.quiet()) {
                 eprintln!("[questions] the brain can't take it: {e:#}");
             }
         });
@@ -747,6 +758,7 @@ impl Asks {
             standing: Arc::default(),
             rules: Rules::default(),
             holds: None,
+            transcripts: withdrawn::Transcripts::default(),
             deploys_told: Arc::default(),
             pr_place: Arc::new(move |set: &QuestionSet| pr_place_of(set, &plans.with(|s| s.plans_live.clone()))),
             inner: Arc::new(Mutex::new(Inner::default())),
@@ -937,6 +949,7 @@ impl Asks {
                 noted: i.noted.clone(),
                 ready_checked: true,
                 turns: i.turns.clone(),
+                withdrawn: i.withdrawn.clone(),
             }
         };
         if let Err(e) = saved.write(&store.0) {
@@ -961,6 +974,7 @@ impl Asks {
                 let mut i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 i.turns_at_start = saved.turns.clone();
                 i.turns = saved.turns;
+                i.withdrawn = saved.withdrawn;
             }
             self.publish();
             return;
@@ -1033,6 +1047,7 @@ impl Asks {
             i.noted = saved.noted;
             i.turns_at_start = saved.turns.clone();
             i.turns = saved.turns;
+            i.withdrawn = saved.withdrawn;
             for o in over {
                 i.noted.retain(|n| *n != o.id);
                 i.remember(o);
@@ -1588,13 +1603,7 @@ impl Asks {
 
     /// `set` is the user's after `wait` ms, unless it is decided by then.
     fn left_to_the_user(&self, set: &QuestionSet, wait: u64) {
-        let (me, id) = (self.clone(), set.id.clone());
-        std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(wait));
-            if me.get(&id).is_some_and(|s| s.state == card::SetState::default()) {
-                me.escalate(&id, "no recommendation came in time");
-            }
-        });
+        self.left_undecided(&set.id, wait);
     }
 
     /// Reads a session's dialog again (after an answer, or a new status line).
@@ -1674,6 +1683,8 @@ impl Asks {
             let waits = questions::waits_for_user(&message);
             let watched = reported.lock().unwrap_or_else(|e| e.into_inner()).contains(&address);
             let (name, space) = (hc::spoken_name(&t), crate::spaces::space_of(&t));
+            // Its last step was a command Claude Code refused by itself: a card says so.
+            let context = me.after_refusal(&address, &name, space.clone(), &t, &message, waits.is_some(), context, watched, own);
             // A merge on hold whose PR it names: the session posted something new about it.
             if let Some(d) = me.decisions.get() {
                 d.posted(space.as_deref(), &address, &name, &message);
@@ -1870,7 +1881,7 @@ impl Asks {
                     set.space = set.space.take().or_else(|| o.space.clone());
                     set.state = o.state.clone();
                     if set.command.is_empty() {
-                        (set.command, set.dir, set.held) = (o.command.clone(), o.dir.clone(), o.held.clone());
+                        (set.command, set.dir, set.held, set.own) = (o.command.clone(), o.dir.clone(), o.held.clone(), o.own.clone());
                     }
                     set.reason = questions::reason_now(&set, &set.reason);
                     (set.does, set.reading) = (o.does.clone(), o.reading);
@@ -1953,11 +1964,28 @@ impl Asks {
         // Not all of it can be read: the user's at once, with no recommendation (it would go by a part of it).
         if set.state.decision == Decision::Deciding && questions::unread(&set) {
             self.escalate(&set.id, questions::UNREAD);
+            // (Written down, so that it can be seen how often that is.)
+            (self.record)(crate::history::Entry {
+                kind: "alert".into(),
+                session: Some(set.session.clone()),
+                name: Some(set.name.clone()).filter(|n| !n.is_empty()),
+                space: set.space.clone(),
+                status: Some("unread".into()),
+                text: format!("Only a part of what {} asks to run could be read, so it went to you: {}", if set.name.is_empty() { &set.session } else { &set.name }, clip(set.title.trim(), 200)),
+                record: true,
+                ..Default::default()
+            });
             return self.get(&set.id).unwrap_or(set);
         }
         // Claude's own memory or notes, the session's own PR: the tower's yes, nobody asked.
         // (Never to a turn that may ask nothing at all.)
         if note && !questions::in_doubt(&set) && self.own_yes(&set) {
+            return self.get(&set.id).unwrap_or(set);
+        }
+        // Refused by itself once, and here it is again: the user's at once, with what it does as soon as that is read.
+        if note && let Some(why) = self.refused_before(&set) {
+            self.escalate(&set.id, &why);
+            self.read_command(&set);
             return self.get(&set.id).unwrap_or(set);
         }
         // A command the rule finds nothing in is read before anybody is asked about it.
@@ -1968,14 +1996,7 @@ impl Asks {
         // No word from the brain in time: a newly shown dialog goes to the user as it is; so does a
         // question at the end of a turn (the brain may be busy, out of usage, or restarting).
         if new && set.state.decision == Decision::Deciding {
-            let (me, id) = (self.clone(), set.id.clone());
-            let wait = if set.kind == "text" { self.waits.brain_ms } else { DIALOG_MS } + if first { READER_MS } else { 0 };
-            std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(wait));
-                if me.get(&id).is_some_and(|s| s.state == card::SetState::default()) {
-                    me.escalate(&id, "no recommendation came in time");
-                }
-            });
+            self.left_undecided(&set.id, if set.kind == "text" { self.waits.brain_ms } else { DIALOG_MS } + if first { READER_MS } else { 0 });
         }
         set
     }
@@ -1987,7 +2008,9 @@ impl Asks {
         // (What it may call this, so that the same thing asked twice has one name: `--asks`.)
         let names = self.standing.lock().unwrap_or_else(|e| e.into_inner()).0.names();
         let names = if names.is_empty() { String::new() } else { format!(" asks_names={}", json!(names)) };
-        let text = format!("{text}{names} policy={}", self.policy());
+        // (It is refused by itself when nobody answers: looked at as any other, and no card.)
+        let passes = if self.passing(set).is_some() { " withdraws=yes" } else { "" };
+        let text = format!("{text}{names}{passes} policy={}", self.policy());
         let brain = self.brain.clone();
         std::thread::spawn(move || brain(&text));
     }
@@ -2254,6 +2277,9 @@ impl Asks {
         let (me, id) = (self.clone(), id.to_string());
         std::thread::spawn(move || {
             let Some(x) = me.there(&id) else { return };
+            if me.withdrew(&x) {
+                return;
+            }
             let chosen = if x.set.kind == "text" {
                 // The words come with the prompt hook, which may be a moment behind the radar.
                 let until = crate::history::now_ms() + me.waits.words_ms;
@@ -2520,6 +2546,8 @@ impl Asks {
         // The brain read that it does wait for the user: theirs, whatever it would answer.
         let theirs = questions::in_doubt(&set);
         let deploy = deploy.filter(|_| !theirs);
+        // Refused by itself soon, with no answer: no card for it, whatever is recommended (`withdrawn`).
+        let passes = self.passing(&set).is_some();
         let set = {
             let mut i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let policy = i.policy.clone();
@@ -2556,8 +2584,10 @@ impl Asks {
             eprintln!("[questions] {id}: {} ({}): {d}, {why}", scores.line, scores.risk_why);
             // (The escalate list scores every deploy high: the tower's own yes to a dev one says why instead.)
             s.scores = own.is_none().then_some(scores);
-            card::apply(s, &Ev::Decide { auto: d == "auto" }).map_err(|e| anyhow::anyhow!("{id}: {e}"))?;
-            s.reason = why;
+            if !passes || d == "auto" {
+                card::apply(s, &Ev::Decide { auto: d == "auto" }).map_err(|e| anyhow::anyhow!("{id}: {e}"))?;
+                s.reason = why;
+            }
             s.clone()
         };
         // It waits for the merge of a PR that has its card: asked there, once, and nothing said of this one.
@@ -2566,6 +2596,10 @@ impl Asks {
         }
         self.publish();
         self.event("update", Some(&set), id);
+        if set.state.decision == Decision::Deciding {
+            eprintln!("[questions] {id}: no card, it is taken back by itself when nobody answers");
+            return Ok(set);
+        }
         if set.state.decision == Decision::Auto && [crate::deploys::DEPLOY_YES, crate::deploys::LABEL_YES].contains(&set.reason.as_str()) {
             self.deploy_told(&set.session, turn_now(&set.session), &set.title);
         }
@@ -7686,7 +7720,7 @@ mod command_tests {
 
     const HARMLESS: &str = r#"{"ask": "Run the cart tests?", "summary": "Runs the project's cart tests and shows the last lines.", "effects": {"deletes": "", "production": "", "shared": "", "money": "", "secrets": "", "machine": "", "outside": "", "unsure": ""}}"#;
 
-    fn prompt(session: &str, command: &str) -> QuestionSet {
+    pub(super) fn prompt(session: &str, command: &str) -> QuestionSet {
         let opt = |label: &str, key: &str| Opt { label: label.into(), key: key.into(), ..Default::default() };
         let mut set = QuestionSet {
             id: format!("q{session}"),
@@ -7706,7 +7740,7 @@ mod command_tests {
 
     /// The keeper, what its brain heard, what it went on to answer, and what its reader was asked.
     #[allow(clippy::type_complexity)]
-    fn reading(reply: impl Fn(&str) -> Result<String> + Send + Sync + 'static) -> (Asks, Arc<Mutex<Vec<String>>>, Arc<Mutex<Vec<String>>>, Arc<Mutex<Vec<String>>>) {
+    pub(super) fn reading(reply: impl Fn(&str) -> Result<String> + Send + Sync + 'static) -> (Asks, Arc<Mutex<Vec<String>>>, Arc<Mutex<Vec<String>>>, Arc<Mutex<Vec<String>>>) {
         let (mut a, told) = asks();
         let (answered, asked) = (Arc::new(Mutex::new(vec![])), Arc::new(Mutex::new(vec![])));
         let (l, q) = (answered.clone(), asked.clone());
@@ -7718,7 +7752,7 @@ mod command_tests {
         (a, told, answered, asked)
     }
 
-    fn until(what: impl Fn() -> bool) {
+    pub(super) fn until(what: impl Fn() -> bool) {
         for _ in 0..300 {
             if what() {
                 return;
@@ -7759,13 +7793,21 @@ mod command_tests {
             (set.command, set.held, set.cut) = (String::new(), String::new(), true);
             set
         };
-        let (a, told, answered, asked) = reading(|_| Ok(HARMLESS.into()));
+        let (mut a, told, answered, asked) = reading(|_| Ok(HARMLESS.into()));
         let heard = Arc::new(Mutex::new(vec![]));
         let h = heard.clone();
         a.set_notify(move |_, line| h.lock().unwrap().push(line.to_string()));
+        let lines = Arc::new(Mutex::new(vec![]));
+        let l = lines.clone();
+        a.record = Arc::new(move |e: crate::history::Entry| l.lock().unwrap().push(e));
         let s = a.upsert(part());
         assert_eq!((s.state.decision, s.reason.as_str()), (Decision::Escalated, questions::UNREAD));
         assert_eq!(heard.lock().unwrap().len(), 1);
+        // Written down once, for the record only, however often its screen is read.
+        a.upsert(part());
+        let e = lines.lock().unwrap().clone();
+        assert_eq!((e.len(), e[0].status.as_deref(), e[0].record), (1, Some("unread"), true));
+        assert!(e[0].text.starts_with("Only a part of what Shop asks to run could be read"), "{}", e[0].text);
         assert!(!heard.lock().unwrap()[0].contains("I'd say"), "{heard:?}");
         let word = a.recommend_scored("qt1", &json!([{ "tab": 0, "options": [{ "label": "Yes", "choice": 0 }] }]), Some("auto"), "routine", false, &questions::Said { risk: Some(crate::scoring::Risk::Low), confidence: Some(0.99), ..Default::default() });
         assert!(word.is_err() && a.get("qt1").unwrap().recommendations.is_none(), "no yes is recommended for what nobody could read");
