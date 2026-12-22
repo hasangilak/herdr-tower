@@ -75,12 +75,48 @@ pub fn needed(d: &Decision) -> bool {
         return !d.reading && of(d).is_none();
     }
     let long = d.title.trim().chars().count() > TITLE_CHARS || plain(d.read()).chars().count() > SHORT;
-    prose(d) && (long || crate::codes::first(&d.title).is_some()) && of(d).is_none()
+    prose(d) && (long || in_words(d)) && of(d).is_none()
+}
+
+/// Its title has codes (`crate::codes`) that the card's own message tells
+/// more about: a headline can say what they are. With no such message
+/// nobody could, and the title stays.
+fn in_words(d: &Decision) -> bool {
+    let codes = crate::codes::all(&d.title);
+    // (A message mostly ends with the question itself.)
+    let message = d.read().replace(d.title.trim(), " ");
+    !codes.is_empty() && codes.iter().all(|c| message.contains(c.as_str()))
+}
+
+/// `line`, with `summary` under it, may stand for `title`: it leaves no code
+/// without its words, and nothing the title names is gone (`codes::names`).
+/// Of a title that deletes, merges, deploys or the like, the line itself
+/// has every name, and every word: what it is about may be called in plain
+/// ones ("the old price list").
+fn stands_for(title: &str, line: &str, summary: &str) -> bool {
+    const ASKING: [&str; 7] = ["should", "shall", "would", "could", "want", "like", "please"];
+    if crate::codes::first(line).is_some() {
+        return false;
+    }
+    if crate::questions::reason_of(title, None).is_none() {
+        return crate::codes::lost(title, &format!("{line}\n{summary}")).is_none();
+    }
+    let has = words(line);
+    crate::codes::lost(title, line).is_none() && words(title).iter().filter(|w| w.chars().count() > 3 && !ASKING.contains(&w.as_str())).all(|w| has.contains(w))
+}
+
+/// A yes to it deletes, merges, deploys, spends or the like.
+fn weighs(d: &Decision) -> bool {
+    crate::questions::reason_of(&d.title, None).is_some()
+        || ["merge", "deploy", "delete", "data", "secrets", "money"].contains(&d.why.as_str())
+        || d.scores.as_ref().is_some_and(|s| s.floor == crate::scoring::Risk::High)
 }
 
 /// What the card says under its question, whole: the summary, else whole
 /// sentences of its text. Empty when the text says nothing more, or isn't
-/// prose; a command's, until it is read.
+/// prose; a command's, until it is read. What a long title names and
+/// neither its headline nor this says comes last, when a yes `weighs`:
+/// nobody says yes to a delete without seeing of what.
 pub fn summary(d: &Decision) -> String {
     if d.run.is_some() {
         return of(d).map(|g| g.summary.clone()).unwrap_or_default();
@@ -88,19 +124,29 @@ pub fn summary(d: &Decision) -> String {
     if !prose(d) {
         return String::new();
     }
-    match of(d) {
+    let said = match of(d) {
         Some(g) => g.summary.clone(),
         None => opening(d.read(), &d.title, d.kind == Kind::Question),
+    };
+    if !weighs(d) {
+        return said;
     }
+    let shown = format!("{}\n{said}", ask(d).unwrap_or_else(|| crate::decisions::short_title(&d.title).0));
+    // (A bare number is a count, unless it is a PR's or a price.)
+    let count = |n: &str| n.bytes().all(|b| b.is_ascii_digit()) && !['#', '$', '€'].iter().any(|m| d.title.contains(&format!("{m}{n}")));
+    let left: Vec<String> = crate::codes::names(&d.title).into_iter().filter(|n| !count(n) && !crate::codes::says(&shown, n)).collect();
+    if left.is_empty() { said } else { format!("{said} It names: {}.", left.join(", ")).trim_start().to_string() }
 }
 
 /// The question as the card's headline: the short line made of it, when its
-/// own words are too long for one, or carry a code the line does without
-/// (`crate::codes`); a command's always (what it will do).
+/// own words are too long for one, or carry a code the line puts in words
+/// (`in_words`) and it `stands_for` them; a command's always (what it will
+/// do). In doubt the title: ugly, but it says what it is about.
 pub fn ask(d: &Decision) -> Option<String> {
-    let line = of(d).map(|g| g.ask.trim()).filter(|a| !a.is_empty() && a.chars().count() <= TITLE_CHARS)?;
+    let g = of(d)?;
+    let line = Some(g.ask.trim()).filter(|a| !a.is_empty() && a.chars().count() <= TITLE_CHARS)?;
     let long = d.run.is_some() || d.title.trim().chars().count() > TITLE_CHARS;
-    (long || crate::codes::first(&d.title).is_some() && crate::codes::first(line).is_none()).then(|| line.to_string())
+    (long || in_words(d) && stands_for(&d.title, line, &g.summary)).then(|| line.to_string())
 }
 
 /// The text to read whole, on request: empty when the card shows all of it
@@ -271,9 +317,13 @@ fn prompt(d: &Decision) -> String {
          - \"summary\": one or two short sentences, 40 words at most: what it is about, and what happens if they say yes. Say it when it \
          touches production, data, money, secrets or somebody else's work, when it can't be undone, or when something isn't checked yet. \
          Don't repeat the question, don't recommend an answer.\n\
-         No markdown, no lists, no file paths or commit ids. They don't know the letters and numbers the session gives its own points \
-         and steps (\"(b)\", \"S2-04\", \"f412\"): say in words what each stands for, and leave the code out. PR numbers and ticket ids \
-         may stay. Use only the facts given; never make one up.\n\n\
+         Whatever would be deleted, merged, deployed, paid, sent or changed for good is named exactly as the question names it, word for \
+         word, also when that is a file, a path or looks like a code. Every file, branch, ticket, PR number, amount and date of the question \
+         stays as it is written there: in \"ask\", or in \"summary\" when they don't all fit.\n\
+         They don't know the letters and numbers the session gives its own points and steps. For a point (\"(b)\"), say in words what it \
+         stands for, and leave the letter out. For a step's or bug's number (\"S2-04\", \"f412\"), say what it is and keep the number behind it \
+         in brackets (\"the gift note (S2-04)\"). Where the message doesn't say what one stands for, leave it as it is.\n\
+         No markdown, no lists, and no other file paths or commit ids. Use only the facts given; never make one up.\n\n\
          <question>{}</question>\n<message>{}</message>\n\n\
          Answer with JSON only, no other words: {{\"ask\": \"…\", \"summary\": \"…\"}}",
         d.title.trim(),
@@ -427,19 +477,64 @@ mod tests {
     /// short enough to stand by itself, and it said nothing.
     #[test]
     fn a_short_title_with_a_code_gets_a_headline_in_words() {
-        let mut d = ask_card("S2-04 for everyone (b), or members only (d)?", "Either works.");
+        let title = "S2-04 for everyone (b), or members only (d)?";
+        let mut d = ask_card(title, "S2-04 is the gift note. (b) shows it to all, (d) after signing in.\n\nS2-04 for everyone (b), or members only (d)?");
         assert!(needed(&d), "short, but nobody knows what S2-04 is");
-        d.gist = Some(Gist { ask: "Offer the gift note to everyone, or to members only?".into(), summary: "The checkout's gift note.".into(), of: hash(&d) });
-        assert_eq!(ask(&d).as_deref(), Some("Offer the gift note to everyone, or to members only?"));
+        let line = "Offer the gift note (S2-04) to everyone, or to members only?";
+        d.gist = Some(Gist { ask: line.into(), summary: "The checkout's gift note.".into(), of: hash(&d) });
+        assert_eq!(ask(&d).as_deref(), Some(line));
         assert!(!needed(&d));
         let v = d.view(false);
-        assert_eq!((v["title"].as_str(), v["title_full"].as_str()), (Some("Offer the gift note to everyone, or to members only?"), Some("S2-04 for everyone (b), or members only (d)?")));
+        assert_eq!((v["title"].as_str(), v["title_full"].as_str()), (Some(line), Some(title)));
         assert!(v["detail"].as_str().unwrap().starts_with("S2-04 for everyone"), "its own words are still there: {v}");
-        // A line that has the code as well is no better than the title.
-        d.gist = Some(Gist { ask: "S2-04: everyone or members only?".into(), summary: "The checkout's gift note.".into(), of: hash(&d) });
+        // A line that has the bare code as well is no better than the title, and one without it hides which step it is.
+        for line in ["S2-04: everyone or members only?", "Offer the gift note to everyone, or to members only?"] {
+            d.gist = Some(Gist { ask: line.into(), summary: "The checkout's gift note.".into(), of: hash(&d) });
+            assert_eq!(ask(&d), None, "{line}");
+        }
+        // Its number may be under the line instead: it is on the card.
+        d.gist = Some(Gist { ask: "Offer the gift note to everyone, or to members only?".into(), summary: "The checkout's gift note (S2-04).".into(), of: hash(&d) });
+        assert!(ask(&d).is_some());
+        // Nothing on the card says what they are: no line could, whatever the model makes of it.
+        let mut d = ask_card(title, title);
+        assert!(!needed(&d));
+        d.gist = Some(Gist { ask: line.into(), summary: "x".into(), of: hash(&d) });
         assert_eq!(ask(&d), None);
         // Short and plain: its own words, and no model call.
         assert!(!needed(&ask_card("Offer the gift note to everyone?", "Either works.")));
+    }
+
+    /// "Delete f412.csv from production?" became "Delete one CSV data file
+    /// from production?": a yes to a delete, and nobody saw of what.
+    #[test]
+    fn what_a_yes_would_delete_is_named_word_for_word() {
+        let with = |title: &str, full: &str, line: &str| {
+            let mut d = ask_card(title, full);
+            d.gist = Some(Gist { ask: line.into(), summary: "It can't be undone.".into(), of: hash(&d) });
+            d
+        };
+        let d = with("Delete f412.csv from production?", "f412.csv is last year's export.", "Delete one CSV data file from production?");
+        assert!(ask(&d).is_none() && !needed(&ask_card(&d.title, "f412.csv is last year's export.")));
+        // A step: its words may come before its name, not in its place.
+        let about = "S2-04 is the gift note at the checkout.";
+        assert_eq!(ask(&with("Merge S2-04 into dev?", about, "Merge the gift note into dev?")), None);
+        let mut under = with("Merge S2-04 into dev?", about, "Merge the gift note into dev?");
+        under.gist.as_mut().unwrap().summary = "The gift note is S2-04.".into();
+        assert_eq!(ask(&under), None, "in the question itself, not under it");
+        assert_eq!(ask(&with("Merge S2-04 into dev?", about, "Merge the gift note (S2-04) into dev?")).as_deref(), Some("Merge the gift note (S2-04) into dev?"));
+        // A name of plain words counts too.
+        let title = "Delete the old price list for S2-04?";
+        assert_eq!(ask(&with(title, about, "Delete a file for the gift note (S2-04)?")), None);
+        assert!(ask(&with(title, about, "Delete the old price list for the gift note (S2-04)?")).is_some());
+        // A title too long for a headline: what the short line leaves out is said under it.
+        let title = format!("Shall I delete exports/f412.csv and the table users_old from production now, {}?", "since only 2 people have read them since the spring sale ended".repeat(2));
+        let d = with(&title, about, "Delete last year's export and the table users_old from production?");
+        assert!(ask(&d).is_some());
+        assert_eq!(summary(&d), "It can't be undone. It names: exports/f412.csv.");
+        assert_eq!(d.view(false)["summary"], "It can't be undone. It names: exports/f412.csv.");
+        // One that takes nothing away says nothing more.
+        let title = format!("Which colour should the button in src/pay.css have, {}?", "given that both of them pass the contrast check on the light page".repeat(2));
+        assert_eq!(summary(&with(&title, about, "Which colour should the pay button have?")), "It can't be undone.");
     }
 
     #[test]
@@ -478,6 +573,41 @@ mod live {
         d.set_detail(message, true);
         let g = make(&d).unwrap();
         eprintln!("ask: {}\nsummary: {}", g.ask, g.summary);
-        assert_eq!((crate::codes::first(&g.ask), crate::codes::first(&g.summary)), (None, None));
+        d.gist = Some(g);
+        assert!(ask(&d).is_some(), "taken for the title");
+    }
+
+    /// Real calls on titles that name what they touch: the name is on the
+    /// card, whatever the model makes of it.
+    #[test]
+    #[ignore]
+    fn live_gist_keeps_names() {
+        let calls: Vec<_> = [
+            ("Delete f412.csv from production?", ""),
+            ("Merge S2-04 into dev?", ""),
+            ("Merge S2-04 into dev?", "S2-04 is done: the gift note at checkout, for signed-in members. Tests pass. Merging starts no deploy.\n\nMerge S2-04 into dev?"),
+            ("Fix V2-118 for everyone?", ""),
+            ("Should I (a) keep the old API, or (b) remove it?", "Both work. (b) breaks two apps that still call it."),
+            ("Pay invoice R1-204 for 1,200 euros?", "The invoice came in today."),
+            ("Shall I delete exports/f412.csv and the table users_old from production now, since nobody has read either of them since the spring sale ended and the backup of both is a week old?", "Both are from last year. I checked the logs: no reads since May."),
+        ]
+        .map(|(title, full)| {
+            std::thread::spawn(move || {
+                let mut d = Decision { kind: if full.is_empty() { Kind::Raised } else { Kind::Question }, key: "ask:x".into(), title: title.into(), ..Default::default() };
+                d.set_detail(full, true);
+                let need = needed(&d);
+                let g = make(&d).unwrap();
+                d.gist = Some(g.clone());
+                let v = d.view(false);
+                eprintln!("«{title}» needed {need}\n   the model: {}\n   the card:  {}\n              {}", g.ask, v["title"].as_str().unwrap(), v["summary"].as_str().unwrap());
+                let card = format!("{}\n{}", v["title"].as_str().unwrap(), v["summary"].as_str().unwrap());
+                assert_eq!(crate::codes::lost(title, &card), None, "{card}");
+            })
+        })
+        .into_iter()
+        .collect();
+        for c in calls {
+            c.join().unwrap();
+        }
     }
 }

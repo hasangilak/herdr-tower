@@ -174,11 +174,13 @@ struct Waits {
     /// A question at the end of a turn that the brain didn't decide on in
     /// this long goes to the user as it is (a dialog waits `DIALOG_MS`).
     brain_ms: u64,
+    /// How long the brain has to put a card's words another way.
+    reword_ms: u64,
 }
 
 impl Default for Waits {
     fn default() -> Waits {
-        Waits { screen_ms: 700, words_ms: 6_000, brain_ms: TEXT_BRAIN_MS }
+        Waits { screen_ms: 700, words_ms: 6_000, brain_ms: TEXT_BRAIN_MS, reword_ms: REWORD_MS }
     }
 }
 
@@ -194,6 +196,10 @@ const READINGS: usize = 60;
 /// message, and may be busy with the user. Never longer: a question nobody
 /// decides on is the user's, never nothing (14 Nov: some waited for hours).
 const TEXT_BRAIN_MS: u64 = 120_000;
+/// How long the brain has to put a card's words another way
+/// (`crate::codes`) before its first ones stand: with the waits before it
+/// still less than the two minutes Claude Code gives a prompt.
+const REWORD_MS: u64 = 30_000;
 /// A turn that ended while the tower was down is looked at when it starts,
 /// if the tower last looked at that session no longer ago than this.
 const MISSED_TURN_MS: u64 = 2 * 60 * 60_000;
@@ -794,9 +800,7 @@ impl Asks {
                     let (me, id) = (self.clone(), set.id.clone());
                     std::thread::spawn(move || {
                         std::thread::sleep(std::time::Duration::from_millis(wait));
-                        if me.get(&id).is_some_and(|s| s.state == card::SetState::default()) {
-                            me.escalate(&id, "no recommendation came in time");
-                        }
+                        me.no_word(&id);
                     });
                 }
                 // The tower was to answer it, and stopped first: not typed after a
@@ -1418,6 +1422,7 @@ impl Asks {
                     set.recommendations = o.recommendations.clone();
                     set.reason = o.reason.clone();
                     set.scores = o.scores.clone();
+                    set.first = o.first.clone();
                     set.answered_with = o.answered_with.clone();
                     set.replaces = set.replaces.take().or_else(|| o.replaces.clone());
                     set.created_ms = set.created_ms.or(o.created_ms);
@@ -1514,9 +1519,7 @@ impl Asks {
             let wait = if set.kind == "text" { self.waits.brain_ms } else { DIALOG_MS } + if first { READER_MS } else { 0 };
             std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_millis(wait));
-                if me.get(&id).is_some_and(|s| s.state == card::SetState::default()) {
-                    me.escalate(&id, "no recommendation came in time");
-                }
+                me.no_word(&id);
             });
         }
         set
@@ -2035,21 +2038,54 @@ impl Asks {
             });
             return Ok(set);
         }
-        let (tabs, recs) = if set.kind == "text" {
-            let (tabs, recs) = questions::text_recs(v)?;
-            (Some(tabs), recs)
-        } else {
-            (None, questions::parse_recs(v, &set)?)
-        };
-        // The user's card, in words: a bare code goes back once (one it answers itself is no card).
-        if decision != Some("auto") {
-            let asked = tabs.iter().flatten().map(|t| t.question.as_str());
-            let words: Vec<&str> = asked.chain(recs.iter().flat_map(|r| &r.options).map(|o| o.label.as_str())).collect();
-            if let Some(why) = crate::codes::send_back(id, &words, crate::history::now_ms()) {
-                eprintln!("[questions] {id}: its words go back to the brain once: a code in them");
-                bail!("{why}");
-            }
+        let given = questions::Given { answers: v.clone(), decision: decision.map(String::from), reason: reason.to_string(), said: said.clone() };
+        self.take(set, &given, true)
+    }
+
+    /// Nobody decided on set `id` in time: it is the user's as it is, unless
+    /// the brain has been asked for other words (`first`: its own wait then).
+    fn no_word(&self, id: &str) {
+        if self.get(id).is_some_and(|s| s.state == card::SetState::default() && s.first.is_none()) {
+            self.escalate(id, "no recommendation came in time");
         }
+    }
+
+    /// Set `id` went back to the brain for other words: with none in
+    /// `reword_ms`, its first ones stand.
+    fn reword(&self, id: &str) {
+        let (me, id) = (self.clone(), id.to_string());
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(me.waits.reword_ms));
+            let Some(set) = me.get(&id).filter(|s| s.state == card::SetState::default()) else { return };
+            eprintln!("[questions] {id}: no other words came: the brain's first ones stand");
+            let first = set.first.clone().unwrap_or_default();
+            if let Err(e) = me.take(set, &first, false) {
+                eprintln!("[questions] {id}: nor do its first ones ({e:#})");
+                me.escalate(&id, "no recommendation came in time");
+            }
+        });
+    }
+
+    /// Takes what the brain `given` for `set`: scored, decided, and answered
+    /// or shown. With `check`, a card it makes the user's reads in words: one
+    /// with a bare code in it goes back once (Err: what to do about it), and
+    /// words that then lose a name the first ones had don't stand: those do.
+    fn take(&self, set: QuestionSet, given: &questions::Given, check: bool) -> Result<QuestionSet> {
+        let questions::Given { answers: v, decision, reason, said } = given;
+        let id = set.id.as_str();
+        // The words of the card that are the brain's: a dialog asks in its own.
+        let parse = |v: &Value| -> Result<(Option<Vec<questions::Tab>>, Vec<questions::TabRecs>, Vec<String>)> {
+            let (tabs, recs) = if set.kind == "text" {
+                let (tabs, recs) = questions::text_recs(v)?;
+                (Some(tabs), recs)
+            } else {
+                (None, questions::parse_recs(v, &set)?)
+            };
+            let asked = tabs.iter().flatten().map(|t| t.question.clone());
+            let words = asked.chain(recs.iter().flat_map(|r| &r.options).map(|o| o.label.clone())).collect();
+            Ok((tabs, recs, words))
+        };
+        let (tabs, recs, words) = parse(v)?;
         // A turn's question as the brain put it: a dev deploy or its label is the tower's own yes
         // (unless the brain's own first pick is to wait), and one it holds back says why on the card.
         let deploy = {
@@ -2061,10 +2097,11 @@ impl Asks {
             let waits = recs.first().and_then(|r| r.options.first()).is_some_and(|o| crate::deploys::said(&o.label, true) == Some(crate::deploys::Said::Wait));
             if set.kind == "text" { self.deploy_read(&probe).filter(|r| !waits || matches!(r, crate::deploys::Read::Held(_))) } else { self.deploy_read(&set) }
         };
-        let set = {
+        let decided = {
             let mut i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let policy = i.policy.clone();
-            let Some(s) = i.sets.iter_mut().find(|s| s.id == id) else { bail!("no open question set {id}") };
+            let Some(open) = i.sets.iter_mut().find(|s| s.id == id) else { bail!("no open question set {id}") };
+            let mut s = open.clone();
             if let Some(t) = tabs {
                 s.title = t.first().map(|t| t.question.clone()).unwrap_or_default();
                 s.tabs = t;
@@ -2083,23 +2120,48 @@ impl Asks {
             s.recommendations = Some(recs);
             s.asks = crate::agenda::clip(said.asks.trim(), 80);
             let learned = self.learning.lock().unwrap_or_else(|e| e.into_inner()).0.clone();
-            let (d, why, scores) = questions::decide_scored(s, decision, reason, &policy, said, &thresholds(), &learned, cwd_of(&s.session).as_deref());
+            let (d, why, scores) = questions::decide_scored(&s, decision.as_deref(), reason, &policy, said, &thresholds(), &learned, cwd_of(&s.session).as_deref());
             let (d, why) = match (&own, &deploy) {
                 (Some(yes), _) => ("auto".to_string(), yes.clone()),
                 (None, Some(crate::deploys::Read::Held(held))) if d != "auto" && policy != "ask-everything" => (d, held.clone()),
-                _ if d != "auto" && policy != "ask-everything" => match self.standing_yes(s, &scores) {
+                _ if d != "auto" && policy != "ask-everything" => match self.standing_yes(&s, &scores) {
                     Some(always) => ("auto".to_string(), always),
                     None => (d, why),
                 },
                 _ => (d, why),
             };
             eprintln!("[questions] {id}: {} ({}): {d}, {why}", scores.line, scores.risk_why);
+            // (What the tower answers itself, whatever the brain called it, is no card.)
+            let yours = check && d != "auto";
+            match &open.first {
+                None if yours => {
+                    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+                    if let Some(why) = crate::codes::send_back(&words) {
+                        open.first = Some(given.clone());
+                        drop(i);
+                        eprintln!("[questions] {id}: its words go back to the brain once: a code in them");
+                        self.reword(id);
+                        bail!("{why}");
+                    }
+                }
+                Some(first) if yours => {
+                    if let Some(name) = parse(&first.answers).ok().and_then(|(_, _, had)| crate::codes::lost(&had.join("\n"), &words.join("\n"))) {
+                        let first = first.clone();
+                        drop(i);
+                        eprintln!("[questions] {id}: its new words don't say {name}: the brain's first ones stand");
+                        return self.take(set, &first, false);
+                    }
+                }
+                _ => {}
+            }
             // (The escalate list scores every deploy high: the tower's own yes to a dev one says why instead.)
             s.scores = own.is_none().then_some(scores);
-            card::apply(s, &Ev::Decide { auto: d == "auto" }).map_err(|e| anyhow::anyhow!("{id}: {e}"))?;
+            card::apply(&mut s, &Ev::Decide { auto: d == "auto" }).map_err(|e| anyhow::anyhow!("{id}: {e}"))?;
             s.reason = why;
-            s.clone()
+            *open = s.clone();
+            s
         };
+        let (set, id) = (decided, set.id.as_str());
         self.publish();
         self.event("update", Some(&set), id);
         if set.state.decision == Decision::Auto && [crate::deploys::DEPLOY_YES, crate::deploys::LABEL_YES].contains(&set.reason.as_str()) {
@@ -3405,7 +3467,7 @@ mod tests {
         // No screen is read (no hc), nothing is written, nobody waits long.
         a.screen = Arc::new(|_: &str| None);
         a.record = Arc::new(|_: crate::history::Entry| ());
-        a.waits = Waits { screen_ms: 0, words_ms: 1_500, brain_ms: 400 };
+        a.waits = Waits { screen_ms: 0, words_ms: 1_500, brain_ms: 400, reword_ms: 400 };
         // No model: words that open with "no" or "yes" answer the reply the tower holds.
         a.covers = Arc::new(|_: &str, words: &str, _: &str| Ok(["no", "yes"].iter().any(|w| words.to_lowercase().starts_with(w))));
         (a, told)
@@ -4280,8 +4342,7 @@ mod tests {
     }
 
     /// "(d) and (c)" was what the user could pick. The brain writes it again
-    /// in words; what it writes the second time stands; and what the tower
-    /// answers itself is no card, so it isn't held up.
+    /// in words, and what it writes the second time stands.
     #[test]
     fn a_card_worded_in_codes_goes_back_to_the_brain_once() {
         let recs = |label: &str| json!([{"tab": 0, "options": [{"label": label, "why": "the tests pass", "choice": 0}]}]);
@@ -4301,8 +4362,90 @@ mod tests {
         let id = asked(0xc0de2);
         assert!(a.recommend(&id, &recs("(d)"), None, "", false).is_err());
         assert_eq!(a.recommend(&id, &recs("(d)"), None, "", false).unwrap().recommendations.unwrap()[0].options[0].label, "(d)", "never stuck on its wording");
+        // A file's name is no code, even one that looks like it.
+        let id = asked(0xc0de4);
+        assert!(a.recommend(&id, &recs("Yes, delete f412.csv"), Some("escalate"), "it deletes", false).is_ok());
+        // The brain calls it routine; a push to main is the user's all the same, and so is its card.
         let id = asked(0xc0de3);
-        assert!(a.recommend(&id, &recs("(d)"), Some("auto"), "routine", false).is_ok());
+        assert!(a.recommend(&id, &recs("(d)"), Some("auto"), "routine", false).is_err());
+    }
+
+    fn code_text(a: &Asks, n: &str) -> QuestionSet {
+        a.upsert(QuestionSet { space: Some("Shop".into()), ..questions::text_set(&format!("tw-{n}"), "shop api", "The fix is in.\n\nShall I do (d) and (c), or only (b)?", "") })
+    }
+
+    fn code_recs(x: &str, y: &str) -> Value {
+        json!([{"tab": 0, "question": "What goes in first?", "options": [
+            {"label": x, "why": "the tests pass", "choice": {"other": "(d) and (c), prices first."}},
+            {"label": y, "why": "smaller", "choice": {"other": "Only (b)."}}]}])
+    }
+
+    fn code_labels(s: &QuestionSet) -> Vec<String> {
+        s.recommendations.iter().flatten().flat_map(|r| &r.options).map(|o| o.label.clone()).collect()
+    }
+
+    /// No other words come: the card has the brain's own answers, codes and
+    /// all, never "Go ahead" and "Not yet" on a question of which one.
+    #[test]
+    fn a_card_that_is_never_reworded_keeps_the_brains_first_answers() {
+        let (a, d, user) = deciding(|| crate::tell::Level::Decisions);
+        let set = code_text(&a, "first");
+        assert!(a.recommend(&set.id, &code_recs("(d) and (c)", "Only (b)"), Some("escalate"), "yours", false).is_err());
+        // Its screen is read again meanwhile: the same question, and its first answers with it.
+        code_text(&a, "first");
+        assert!(user.lock().unwrap().is_empty() && a.get(&set.id).unwrap().state.decision == Decision::Deciding);
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        let s = a.get(&set.id).unwrap();
+        assert_eq!((s.state.decision, s.reason.as_str()), (Decision::Escalated, "yours"));
+        assert_eq!(code_labels(&s), ["(d) and (c)", "Only (b)"]);
+        assert_eq!(user.lock().unwrap().len(), 1, "told once");
+        assert_eq!(d.get(&d.for_question(&set.id)[0]).unwrap().options.iter().map(|o| o.label.as_str()).collect::<Vec<_>>(), ["(d) and (c)", "Only (b)"]);
+    }
+
+    /// Asked for other words near the end of its wait, the brain still has
+    /// time to write them; and the session still gets the codes it knows.
+    #[test]
+    fn a_card_sent_back_late_still_waits_for_its_new_words() {
+        let (a, _, user) = deciding(|| crate::tell::Level::Decisions);
+        let set = code_text(&a, "late");
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        assert!(a.recommend(&set.id, &code_recs("(d) and (c)", "Only (b)"), Some("escalate"), "yours", false).is_err());
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        assert!(a.get(&set.id).unwrap().state.decision == Decision::Deciding, "past the first wait");
+        let s = a.recommend(&set.id, &code_recs("Gift note for everyone, prices first", "Only the gift note"), Some("escalate"), "yours", false).unwrap();
+        let pick = Answer { tab: 0, choice: s.recommendations.clone().unwrap()[0].options[0].choice.clone(), attachments: vec![] };
+        assert_eq!(questions::compose_reply(&s, &[pick]).unwrap(), "(d) and (c), prices first.");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert_eq!(code_labels(&a.get(&set.id).unwrap()), ["Gift note for everyone, prices first", "Only the gift note"]);
+        assert_eq!(user.lock().unwrap().len(), 1);
+    }
+
+    /// The brain said "auto", its own scores made it the user's: that card
+    /// is read by the user like any other.
+    #[test]
+    fn a_card_the_scores_make_the_users_is_checked_too() {
+        let (a, _, _) = deciding(|| crate::tell::Level::Decisions);
+        let said = |confidence| questions::Said { risk: Some(crate::scoring::Risk::Medium), confidence: Some(confidence), ..Default::default() };
+        let set = code_text(&a, "unsure");
+        let why = a.recommend_scored(&set.id, &code_recs("(d) and (c)", "Only (b)"), Some("auto"), "routine", false, &said(0.5)).unwrap_err().to_string();
+        assert!(why.contains("sees only the card"), "{why}");
+        // What the tower does answer itself isn't held up, whatever the brain called it.
+        let set = code_text(&a, "sure");
+        let s = a.recommend_scored(&set.id, &code_recs("(d) and (c)", "Only (b)"), Some("escalate"), "yours", false, &said(0.99)).unwrap();
+        assert_eq!(s.state.decision, Decision::Auto);
+    }
+
+    /// New words may explain a name, not drop it.
+    #[test]
+    fn new_words_that_lose_a_name_dont_stand() {
+        let (a, _, _) = deciding(|| crate::tell::Level::Decisions);
+        for (n, new, stands) in [("lost", "Delete the old export", "Delete f412.csv (d)"), ("kept", "Delete last year's export f412.csv", "Delete last year's export f412.csv")] {
+            let set = code_text(&a, n);
+            assert!(a.recommend(&set.id, &code_recs("Delete f412.csv (d)", "Keep it"), Some("escalate"), "yours", false).is_err());
+            let s = a.recommend(&set.id, &code_recs(new, "Keep it"), Some("escalate"), "yours", false).unwrap();
+            assert_eq!(code_labels(&s), [stands, "Keep it"]);
+            assert_eq!(s.state.decision, Decision::Escalated);
+        }
     }
 
     /// The same permission asked in two sessions: one decision with the

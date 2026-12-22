@@ -206,9 +206,19 @@ for multi, or `{"other":"text"}`). The set shows at once with
 The user reads the card, not the session's message. A question or label with
 one of the session's own codes in it ("(d) and (c)", "S2-04", "f412":
 `src/codes.rs`) goes back to the brain once, with why, and it writes it again
-in words. What it writes the second time stands, and what the tower answers
-itself isn't held up. A session's own title with a
-code gets a headline in words (`crate::gist`); `title_full` keeps the title.
+in words. That is checked when the card turns out to be the user's, whatever
+the brain called it; what the tower answers itself isn't held up. The new
+words stand, unless a name is gone from them (a file, a branch, a ticket, a
+PR, an amount); then, or when none come in 30 seconds, the first ones do
+(they are kept in memory only: after a restart in between, the question comes
+without them).
+
+A session's own title with a code gets a headline in words (`crate::gist`)
+when its message says what the code is; `title_full` keeps the title. Words
+are added, no name is taken away: a step's number stays in brackets behind
+them, and in a title that deletes, merges or deploys every word stays. What a
+long title names and its short line leaves out is said under it ("It names:
+exports/f412.csv."), on a card where a yes does one of those.
 
 The brain's
 turn for a `[question]` is never spoken and never kept in the chat (its

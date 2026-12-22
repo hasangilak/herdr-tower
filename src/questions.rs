@@ -162,6 +162,20 @@ pub struct QuestionSet {
     /// space (`decisions`).
     #[serde(skip)]
     pub space: Option<String>,
+    /// What the brain gave for its card before it was asked for other words
+    /// (`crate::codes`): it stands when none come.
+    #[serde(skip)]
+    pub first: Option<Given>,
+}
+
+/// What `tower recommend` gave for a set: the answers, the brain's decision
+/// with why, its risk and confidence.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Given {
+    pub answers: Value,
+    pub decision: Option<String>,
+    pub reason: String,
+    pub said: Said,
 }
 
 /// The same question on both: its title, wording, kind and options (a

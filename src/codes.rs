@@ -8,38 +8,70 @@
 //!
 //! - what the tower's brain writes for a question's card (`tower
 //!   recommend`) with such a code in it goes back to it once, with why
-//!   (`send_back`). The second time it is taken as it is, and a question it
-//!   never comes back to is the user's after a while anyway: none is stuck
-//!   on its wording. (`tower raise` isn't sent back: a raise that isn't
-//!   repeated would be lost);
+//!   (`send_back`). Its first words are kept and stand when no others come,
+//!   or when the new ones lost a name: none is stuck on its wording.
+//!   (`tower raise` isn't sent back: a raise that isn't repeated would be
+//!   lost);
 //! - a headline made of a card's words (`crate::gist`) says what the code
 //!   stands for, also of a title short enough to stand by itself.
 //!
-//! PR numbers and tickets ("#407", "SHOP-12") are the user's own names for
-//! things, and stay.
+//! Whether "S2-04" is a step of a plan or the name of the very thing that
+//! gets deleted can't be told from its letters. So words are added, and
+//! none is taken away: the number stays, in brackets behind what it is
+//! ("the gift note (S2-04)"), and so does every file, branch, ticket, PR
+//! and amount (`names`). An ugly line is better than one that hides what a
+//! yes would delete. Only a list's letter ("(d)") goes, for the words it
+//! points to.
 
-use std::collections::HashMap;
-use std::sync::Mutex;
-
-/// Wording sent back this lately is not sent back again.
-const ONCE_MS: u64 = 5 * 60_000;
-
-/// The first code in `text`, as it stands there. A step's or finding's
-/// number in brackets behind the words that say what it is ("the price
-/// bug (f412)") is a handle, not a riddle: it may stay.
-pub fn first(text: &str) -> Option<String> {
-    let edge = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric());
-    // "(b)", "(b')", "(c-prime)", "(ii)": a point of a list. Not "file(s)".
+/// A point of a list, as "(b)", "(b')", "(c-prime)" or "(ii)": where it is
+/// in `text`, brackets and all. In doubt it is none: not "file(s)", a size
+/// "(M)", "(c) 2026", nor the letters of a list the text spells out itself
+/// ("(a) keep the old one, or (b) remove it").
+fn points(text: &str) -> Vec<(usize, usize)> {
+    let word_before = |i: usize| text[..i].chars().next_back().is_some_and(char::is_alphanumeric);
+    let mut found: Vec<(usize, usize, &str)> = vec![];
     for (i, _) in text.match_indices('(') {
-        let rest = &text[i + 1..];
-        let Some(end) = rest.find(')') else { break };
-        let inner = &rest[..end];
+        let Some(n) = text[i..].find(')') else { break };
+        let (inner, end) = (&text[i + 1..i + n], i + n + 1);
         let letter = inner.strip_suffix("-prime").unwrap_or(inner.trim_end_matches(['\'', '’', '′']));
-        let point = (letter.chars().count() == 1 && letter.chars().all(|c| c.is_ascii_alphabetic())) || ["ii", "iii", "iv", "vi"].contains(&letter);
-        if point && edge(text[..i].chars().next_back()) {
-            return Some(format!("({inner})"));
+        // (One "i" may be the letter, or the word.)
+        let point = (letter.len() == 1 && letter != "i" && letter.bytes().all(|b| b.is_ascii_lowercase())) || ["ii", "iii", "iv", "vi"].contains(&letter);
+        let year = inner == "c" && text[end..].trim_start().chars().take_while(char::is_ascii_digit).count() == 4;
+        if point && !year && !word_before(i) {
+            found.push((i, end, letter));
         }
     }
+    let spelt = |end: usize| {
+        let next = text[end..].split_whitespace().next().unwrap_or("");
+        next.starts_with(char::is_alphabetic) && !["and", "or", "first", "then", "now", "later", "next", "only", "too", "instead"].contains(&next.trim_matches(|c: char| !c.is_alphanumeric()))
+    };
+    if found.len() > 1 && found.iter().zip('a'..).all(|((_, end, l), want)| l.starts_with(want) && spelt(*end)) {
+        return vec![];
+    }
+    found.into_iter().map(|(i, end, _)| (i, end)).collect()
+}
+
+/// `text` without the points of a list.
+fn without_points(text: &str) -> String {
+    let (mut out, mut from) = (String::new(), 0);
+    for (i, end) in points(text) {
+        out.push_str(&text[from..i]);
+        out.push(' ');
+        from = end;
+    }
+    out + &text[from..]
+}
+
+/// The words of `text`, without the marks around them.
+fn words(text: &str) -> impl Iterator<Item = &str> {
+    text.split_whitespace().map(|w| w.trim_matches(|c: char| !c.is_alphanumeric())).map(|w| w.strip_suffix("'s").or(w.strip_suffix("’s")).unwrap_or(w)).filter(|w| !w.is_empty())
+}
+
+/// The codes in `text`, as they stand there: a list's points, and the
+/// numbers of steps and findings. Such a number in brackets behind the words
+/// that say what it is ("the price bug (f412)") is a handle, not a riddle:
+/// it may stay.
+pub fn all(text: &str) -> Vec<String> {
     let mut depth = 0;
     let outside: String = text
         .chars()
@@ -52,37 +84,57 @@ pub fn first(text: &str) -> Option<String> {
             if depth > 0 { ' ' } else { c }
         })
         .collect();
-    outside.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-')).map(|w| w.trim_matches('-')).find(|w| is_code(w)).map(String::from)
+    points(text).into_iter().map(|(i, end)| text[i..end].to_string()).chain(words(&outside).filter(|w| is_number(w)).map(String::from)).collect()
 }
 
-/// "S2-04" (a step of a plan) or "f412" (a finding of the tower's).
-fn is_code(w: &str) -> bool {
+/// The first code in `text`.
+pub fn first(text: &str) -> Option<String> {
+    all(text).into_iter().next()
+}
+
+/// "S2-04" (a step of a plan) or "f412" (a finding of the tower's), and
+/// nothing like them: "V2-118" is somebody's ticket, "f8080" a port, and
+/// with an ending or a folder ("f412.csv", "docs/S2-04.md") it is a file.
+fn is_number(w: &str) -> bool {
     let digits = |s: &str, n: std::ops::RangeInclusive<usize>| n.contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit());
-    if let Some(n) = w.strip_prefix('f') {
-        // (Three digits at least: f16 and f32 are number formats.)
-        return digits(n, 3..=4);
-    }
-    match w.split_once('-') {
-        Some((a, b)) => a.starts_with(|c: char| c.is_ascii_uppercase()) && digits(&a[1..], 1..=2) && digits(b, 1..=3),
-        None => false,
-    }
+    w.strip_prefix('f').is_some_and(|n| digits(n, 3..=3)) || w.strip_prefix('S').and_then(|w| w.split_once('-')).is_some_and(|(a, b)| digits(a, 1..=2) && digits(b, 2..=2))
 }
 
-/// What the brain is told when the words it wrote for a card (`texts`) carry
-/// a code, once per `key` (the question): None, they are taken as they are.
-pub fn send_back(key: &str, texts: &[&str], now: u64) -> Option<String> {
-    static SENT: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
-    let (text, code) = texts.iter().find_map(|t| first(t).map(|c| (t.trim(), c)))?;
-    let mut sent = SENT.lock().unwrap_or_else(|e| e.into_inner());
-    let sent = sent.get_or_insert_with(HashMap::new);
-    sent.retain(|_, at| now.saturating_sub(*at) < ONCE_MS);
-    if sent.insert(key.to_string(), now).is_some() {
-        return None;
+/// What `text` calls by its name, which nothing made of it may lose: each
+/// word with a number, a folder or an ending in it ("f412.csv",
+/// "feat/gift-note", "#407", "1,200", "users_old"), and what stands in
+/// quotes. Not a list's letters.
+pub fn names(text: &str) -> Vec<String> {
+    let text = without_points(text);
+    let mut out: Vec<String> = words(&text).filter(|w| w.contains(|c: char| c.is_ascii_digit() || matches!(c, '/' | '.' | '_'))).map(String::from).collect();
+    for mark in ['`', '"'] {
+        out.extend(text.split(mark).skip(1).step_by(2).map(|q| q.trim().to_string()).filter(|q| !q.is_empty() && text.matches(mark).count() % 2 == 0));
     }
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|n| seen.insert(n.clone()));
+    out
+}
+
+/// `text` has `name` in it, word for word ("#407" isn't in "#4071").
+pub fn says(text: &str, name: &str) -> bool {
+    let edge = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric());
+    text.match_indices(name).any(|(i, _)| edge(text[..i].chars().next_back()) && edge(text[i + name.len()..].chars().next()))
+}
+
+/// The first name of `old` that `new` doesn't have.
+pub fn lost(old: &str, new: &str) -> Option<String> {
+    names(old).into_iter().find(|n| !says(new, n))
+}
+
+/// What the brain is told when the words it wrote for a card (`texts`) carry a code.
+pub fn send_back(texts: &[&str]) -> Option<String> {
+    let (text, code) = texts.iter().find_map(|t| first(t).map(|c| (t.trim(), c)))?;
     Some(format!(
         "\"{}\" has the code {code} in it. The person who decides sees only the card, not the session's message, so a code says nothing to them. \
-         Write each question and each option's label in words that say what it is or does (\"Gift note for everyone, prices first\", not \"(d) and (c)\"), \
-         keep the codes in the reply the session gets (a bug's or step's number may follow its words in brackets), and run the command again now.",
+         Write each question and each option's label in words that say what it is or does (\"Gift note for everyone, prices first\", not \"(d) and (c)\"). \
+         A bug's or step's number may stand in brackets behind its words (\"the gift note (S2-04)\"). Every file, branch, ticket, PR and amount stays \
+         exactly as you wrote it, and so does the name of whatever would be deleted, merged or deployed. Keep the codes in the reply the session gets, \
+         and run the command again now.",
         crate::agenda::clip(text, 120)
     ))
 }
@@ -95,13 +147,17 @@ mod tests {
     fn a_code_is_found_and_plain_words_are_left_alone() {
         for (text, code) in [
             ("(d) and (c-prime)", "(d)"),
+            ("(a) and (b)", "(a)"),
+            ("(a) first, (b) later", "(a)"),
             ("Keep the green one (b')", "(b')"),
             ("Do (ii) first", "(ii)"),
             ("S2-04 for members only?", "S2-04"),
+            ("Is S2-04's switch on?", "S2-04"),
             ("Wait for the f412 fix?", "f412"),
         ] {
             assert_eq!(first(text).as_deref(), Some(code), "{text}");
         }
+        assert_eq!(all("S2-04 as (b) or (d), then f412"), ["(b)", "(d)", "S2-04", "f412"]);
         for text in [
             "Gift note for everyone, prices first",
             "Merge PR #407 into dev?",
@@ -120,13 +176,66 @@ mod tests {
         }
     }
 
+    /// The names a reviewer found taken for codes: a card would have asked
+    /// "Delete one CSV data file from production?", and not said which.
     #[test]
-    fn wording_with_a_code_goes_back_once() {
-        let said = send_back("codes-test-1", &["Which one?", "(d) and (c)"], 1000).unwrap();
+    fn a_real_name_is_not_a_code() {
+        for text in [
+            "Delete f412.csv from production?",
+            "Restore backups/f2024.sql on staging?",
+            "Merge feat/S2-04-gift-note into dev?",
+            "Edit docs/S2-04.md?",
+            "Fix V2-118 for everyone?",
+            "Close P1-33 as done?",
+            "Move K8-7 into this sprint?",
+            "Is SHOP-530 ready?",
+            "Revert commit f412abc?",
+            "Revert commit f4123456?",
+            "Cherry-pick a1b2c3d?",
+            "Run migration 0042_add_col?",
+            "Clear rows A2-40 in the sheet?",
+            "Block the L4-7 rules?",
+            "Ship it in Q4-26?",
+            "Plan it for H1-27?",
+            "Order the hoodie (M) for 40 euros?",
+            "Change the footer to (c) 2026 Acme?",
+            "Use an i7-12 or M4-16 runner?",
+            "Print it on A4-90 paper?",
+            "Pay $1,200 (a month)?",
+            "Set the timeout to f(x)?",
+            "Use port f8080?",
+            "Send 5-10 mails?",
+            "Room B2-14 at noon?",
+            "Should I (a) keep the old API, or (b) remove it?",
+            "Rename (i) to index?",
+            "Turn on E2-4 machines?",
+            "Pay invoice R1-204?",
+        ] {
+            assert_eq!(first(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_name_is_kept_word_for_word() {
+        for (text, all) in [
+            ("Delete f412.csv from production?", vec!["f412.csv"]),
+            ("Merge S2-04 (feat/gift-note) into dev?", vec!["S2-04", "feat/gift-note"]),
+            ("S2-04 for everyone (b), or members only (d)?", vec!["S2-04"]),
+            ("Pay invoice R1-204 for $1,200?", vec!["R1-204", "1,200"]),
+            ("Drop `old orders` and users_old?", vec!["users_old", "old orders"]),
+            ("Offer the gift note to everyone?", vec![]),
+        ] {
+            assert_eq!(names(text), all, "{text}");
+        }
+        assert_eq!(lost("Merge PR #407 into dev?", "Merge the gift note (PR #407) into dev?"), None);
+        assert_eq!(lost("Merge PR #407 into dev?", "Merge PR #4071 into dev?").as_deref(), Some("407"));
+        assert_eq!(lost("Delete f412.csv?", "Delete one CSV data file (f412)?").as_deref(), Some("f412.csv"));
+    }
+
+    #[test]
+    fn wording_with_a_code_goes_back() {
+        let said = send_back(&["Which one?", "(d) and (c)"]).unwrap();
         assert!(said.starts_with("\"(d) and (c)\" has the code (d) in it."), "{said}");
-        assert_eq!(send_back("codes-test-1", &["(d) and (c)"], 2000), None, "taken as it is");
-        assert!(send_back("codes-test-2", &["(d) and (c)"], 2000).is_some(), "another question");
-        assert_eq!(send_back("codes-test-3", &["Gift note for everyone, prices first"], 2000), None);
-        assert!(send_back("codes-test-1", &["(a)"], 2000 + ONCE_MS).is_some(), "long after: a new one");
+        assert_eq!(send_back(&["Gift note for everyone, prices first", "Yes, delete f412.csv"]), None);
     }
 }
