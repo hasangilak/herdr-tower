@@ -137,6 +137,9 @@ draft ──► critic ──► questions ──► approve (launch) ──► 
 5. **Execute** (slice 2). Every task sent from a live plan carries the structured handoff from the gap review (`docs/orchestration-gap-review-2026-11-14.md`): goal, stage, done-when, so far, constraints, uncertain, next. It closes with "end your turn with a Handoff block". Tasks, agenda tasks and PRs carry their stage (`stage: s2`). The spike stage's tasks go first; the build stages wait for its findings.
 6. **Revise** (slice 2).
    - **Findings come in two ways:** sessions report them (`tower plan finding <plan> --kind … "<text>" [--stage s2] [--assumption a1]`), and the Handoff block's `Uncertain` and `Left` lines.
+   - **A line that says nothing new isn't filed** (`src/plan_findings.rs`): a doubt in the same words as an open one, or a line that only lists a finding just filed (`f12, the queue drops …`), goes to that finding, its words kept there (`also`). In doubt it is filed, and `tower plan finding` always is.
+   - **A plan's findings get a planner:** each plan has its own (`tower-planner-p7`), so another plan's never ends or blocks it. A live plan with open findings and none running gets one, looked at every minute: not while its space is muted, closed or quiet, not while the user paused it (`tower plan pause <id>`, `tower plan go <id>`), not on an account that has used 90% of a window, and after one that failed only an hour, then six, then a day later. A live plan's planner ends after half an hour at rest.
+   - **What no planner takes is told once:** it goes to the tower as one `[plan-findings]` summary with the user's next request, a muted space's only with a request made in that space. An urgent one (production in trouble, data lost, a secret out, money going wrong) is a `[plan-finding]` note at once; for a muted space it is the tower's to act on, and the user isn't told.
    - **The planner turns a finding into a revision** (`tower plan revise <plan> --json-file stages.json --why "…" --finding f2`). The tower sizes the change by comparing the structure before and after:
      - **small:** applied, noted in the revision log and on the page;
      - **big:** one card with the diff (the stages, done-whens and risks before and after), applied only on the user's yes.
@@ -154,6 +157,8 @@ draft ──► critic ──► questions ──► approve (launch) ──► 
 | `tower plan assume <id> <a> holds\|broken --evidence "…"` | sessions | 2 |
 | `tower plan finding <id> --kind <k> "<text>" [--stage s] [--assumption a]` | sessions | 2 |
 | `tower plan revise <id> --json-file <f> --why "…" [--finding f]` | planner | 2 |
+| `tower plan keep <id> --why "…" [--finding f]` (what was found changes nothing) | planner | 2 |
+| `tower plan pause <id>`, `tower plan go <id>` (no planner is started meanwhile) | brain | 2 |
 
 ## The UI
 

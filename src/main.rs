@@ -59,6 +59,7 @@ mod names;
 mod orb;
 mod peers;
 mod phone;
+mod plan_findings;
 mod plans;
 mod protocol;
 mod projects;
@@ -685,7 +686,7 @@ enum Cmd {
         json: bool,
     },
     /// A space's plan before it is launched: the tower's planner (a Claude Code terminal of the
-    /// tower's, `tower-planner`) writes the full plan of a draft, publishes it as an Artifact on
+    /// tower's, `tower-planner-p7`) writes the full plan of a draft, publishes it as an Artifact on
     /// your claude.ai account (an HTML page or a whiteboard) and talks it over with you.
     /// `tower plan new --form page|whiteboard --draft '<draft JSON>' --ticket-file <file>`,
     /// `say <id> "<words>" [--as user|planner]` (yours is queued to the planner; the planner's

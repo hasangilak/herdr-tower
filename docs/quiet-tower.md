@@ -1486,12 +1486,12 @@ over. Artifacts can only be published by an interactive Claude Code
 session (a headless `claude -p` has no Artifact tool), so the plan is
 written by one the tower owns: **the planner**.
 
-- **The planner** is a hidden Herdr terminal named `tower-planner`
+- **The planner** is a hidden Herdr terminal named `tower-planner-<id>`
   (labels `tower.role=planner`, `tower.plan=<id>`), started by the daemon
   the way a brain is (`hc run --bg --no-parent --no-notify`; its first-run
   folder question is the tower's to answer, `brain::settle`): `env
   HERDER_TOWER_PLAN=<id> [the tower's HERDER_TOWER_HOME/STATE/DATA/BIN when
-  they aren't the usual ones] cca <the default account> -n tower-planner
+  they aren't the usual ones] cca <the default account> -n tower-planner-<id>
   --model <[brains] model> --effort <[brains] effort> [claude_args] "<its
   first task>"` (plain `claude`, without CLAUDE_CONFIG_DIR, without the
   accounts mod). It always runs Claude Code, whatever `brain` says.
