@@ -13,7 +13,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, Context, FontWeight, SharedString, Window, div, px};
 
 use super::home::{CARD, LINE, SOFT, sign};
-use super::{CYAN, DONE, Panel, card, clock, day_label};
+use super::{AMBER, CYAN, DONE, Panel, card, clock, day_label};
 use crate::history::{self, Entry};
 use crate::orb::look::{fill, glass, rgb, rgba, track};
 use crate::orb::model::{self, Chip, Mission, Missions};
@@ -63,6 +63,9 @@ pub(super) struct Finished {
     pub at: u64,
     pub space: String,
     pub what: What,
+    /// It is known to have gone well: merged, or a space whose goal was met.
+    /// (A receipt, or a closing report, may tell of a failure.)
+    pub met: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -74,9 +77,11 @@ pub(super) enum What {
 }
 
 impl Finished {
-    /// How many things it stands for.
+    /// How many things that got finished it stands for (a space closed
+    /// without a word on its goal is none).
     pub fn count(&self) -> usize {
         match &self.what {
+            What::Said(text) if text == NO_REPORT => 0,
             What::Said(_) => 1,
             What::Merged { prs, .. } => prs.len(),
         }
@@ -109,13 +114,23 @@ fn lower_first(text: &str) -> String {
     }
 }
 
+/// A space that was closed, and nothing says that its goal was met.
+const NO_REPORT: &str = "Closed without a closing report";
+
+/// A closed space's line in the record says that its goal was met
+/// (`crate::missions::closed_text`): only the user's word for it does.
+fn goal_met(text: &str) -> bool {
+    text.split_once(", and it is closed.").is_some_and(|(head, _)| head.contains(" is resolved"))
+}
+
 /// What a closed space leaves behind: its report; without one, the goal it met.
 fn closed_words(text: &str) -> String {
     let Some((head, report)) = text.split_once("it is closed.").or_else(|| text.split_once("is closed.")) else { return text.trim().to_string() };
     match report.trim() {
         "" | "No closing report." => match head.split_once("its goal is achieved (").and_then(|(_, g)| g.rsplit_once("),")) {
             Some((goal, _)) => format!("Closed, its goal met: {}", goal.trim()),
-            None => "Closed".into(),
+            None if goal_met(text) => "Closed, its goal met".into(),
+            None => NO_REPORT.into(),
         },
         report => format!("Closed: {report}"),
     }
@@ -131,7 +146,7 @@ pub(super) fn finished(entries: &[Entry], prs: &BTreeMap<String, Pr>, now: u64) 
         if (e.kind != "receipt" && !closed) || e.text.trim().is_empty() {
             continue;
         }
-        let one = Finished { at: e.at, space: e.space.clone().unwrap_or_default(), what: What::Said(if closed { closed_words(&e.text) } else { e.text.trim().to_string() }) };
+        let one = Finished { at: e.at, met: closed && goal_met(&e.text), space: e.space.clone().unwrap_or_default(), what: What::Said(if closed { closed_words(&e.text) } else { e.text.trim().to_string() }) };
         if !out.iter().any(|f| f.what == one.what && f.space == one.space) {
             out.push(one);
         }
@@ -144,7 +159,7 @@ pub(super) fn finished(entries: &[Entry], prs: &BTreeMap<String, Pr>, now: u64) 
     for ((space, base), mut list) in merged {
         list.sort_by_key(|p| std::cmp::Reverse(p.merged_ms));
         let at = list[0].merged_ms.unwrap_or(0);
-        out.push(Finished { at, space, what: What::Merged { base, prs: list.iter().map(|p| (p.number, card::pr_title(&p.title), p.url.clone())).collect() } });
+        out.push(Finished { at, space, met: true, what: What::Merged { base, prs: list.iter().map(|p| (p.number, card::pr_title(&p.title), p.url.clone())).collect() } });
     }
     out.sort_by_key(|f| std::cmp::Reverse(f.at));
     out
@@ -187,6 +202,27 @@ pub(super) fn doing(m: &Mission) -> (String, Option<(u32, u32)>) {
     (card::plain(words.trim().trim_matches('"')), steps)
 }
 
+/// Who stands still, and why.
+fn stands_words(s: &model::Stands) -> String {
+    if s.held { format!("{} waits: its card is on hold", s.name) } else { format!("{} waits on its own screen, and no card asks you about it", s.name) }
+}
+
+/// What stands still while another session of the same space works.
+fn moving_trouble(m: &Mission) -> Vec<String> {
+    let jobs = m.workers().into_iter().filter(|s| s.job.as_ref().is_some_and(|j| j.stuck)).map(|s| format!("{}: its job may be stuck", s.name));
+    m.stands.iter().map(stands_words).chain(jobs).collect()
+}
+
+/// "1 stands still": the spaces with a session that can't go on and no card
+/// about it. Not those the user put on hold.
+fn still_words(missions: &Missions) -> Option<String> {
+    match missions.open.iter().filter(|m| m.stands.iter().any(|s| !s.held)).count() {
+        0 => None,
+        1 => Some("1 stands still".into()),
+        n => Some(format!("{n} stand still")),
+    }
+}
+
 fn when(at: u64) -> String {
     match day_label(at).as_str() {
         "Today" => clock(at),
@@ -219,6 +255,10 @@ impl Panel {
                 cx.notify();
             }))),
         };
+        // What can't go on by itself is said before what got finished, in amber.
+        if let Some(text) = still_words(missions) {
+            row = row.child("·").child(div().flex_none().text_color(rgb(AMBER)).child(text));
+        }
         if done > 0 {
             row = row.child("·").child(word("to-finished", format!("{done} finished")).on_click(cx.listener(|this, _, window, cx| {
                 this.day.finished.scroll_to(window, cx);
@@ -226,6 +266,44 @@ impl Panel {
             })));
         }
         row.into_any_element()
+    }
+
+    /// The spaces where nothing moves and a session waits for an answer no
+    /// open card asks for: a row each, with who waits and why.
+    pub(super) fn standing_bay(&mut self, missions: &Missions, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let still: Vec<&Mission> = missions.open.iter().filter(|m| m.chip() == Chip::Stands && !m.at_work).collect();
+        if still.is_empty() {
+            return None;
+        }
+        let mut rows = v_flex().w_full().rounded(px(14.0)).bg(rgba(SOFT));
+        for (i, m) in still.into_iter().enumerate() {
+            let name = m.name.clone();
+            let ours = m.stands.iter().any(|s| !s.held);
+            rows = rows.child(
+                h_flex()
+                    .id(SharedString::from(format!("still-{}", m.name)))
+                    .w_full()
+                    .gap(px(9.0))
+                    .items_start()
+                    .px(px(12.0))
+                    .py(px(9.0))
+                    .rounded(px(14.0))
+                    .when(i > 0, |el| el.border_t_1().border_color(rgba(LINE)))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgba(CARD)))
+                    .child(sign(Chip::Stands, 18.0, format!("still-dot-{}", m.name)))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(1.0))
+                            .child(div().truncate().text_size(px(14.0)).line_height(px(19.0)).font_weight(FontWeight::SEMIBOLD).child(m.name.clone()))
+                            .children(m.stands.iter().map(|s| div().text_size(px(13.5)).line_height(px(18.0)).when(ours && !s.held, |el| el.text_color(rgb(AMBER))).child(stands_words(s)))),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| this.show_space(name.clone(), window, cx))),
+            );
+        }
+        Some(v_flex().w_full().gap(px(8.0)).child(label("Standing still".into())).child(rows).into_any_element())
     }
 
     /// The spaces at work, a row each: what it does now, how far it is.
@@ -273,7 +351,8 @@ impl Panel {
                                     .children(steps.map(|(at, of)| step_bar(at, of))),
                             )
                             .when(!words.is_empty(), |el| el.child(div().text_size(px(13.5)).line_height(px(18.0)).line_clamp(2).child(words)))
-                            .child(div().text_size(px(12.5)).line_height(px(17.0)).text_color(g.muted).child(sub.join(" · "))),
+                            .child(div().text_size(px(12.5)).line_height(px(17.0)).text_color(g.muted).child(sub.join(" · ")))
+                            .children(moving_trouble(m).into_iter().map(|t| div().text_size(px(12.5)).line_height(px(17.0)).text_color(rgb(AMBER)).child(t))),
                     )
                     .on_click(cx.listener(move |this, _, window, cx| this.show_space(name.clone(), window, cx))),
             );
@@ -321,7 +400,17 @@ impl Panel {
                     .when(last, |el| el.rounded_b(px(14.0)))
                     .cursor_pointer()
                     .hover(|s| s.bg(rgba(CARD)))
-                    .child(div().w(px(18.0)).flex_none().text_center().text_size(px(12.0)).line_height(px(19.0)).font_weight(FontWeight::BOLD).text_color(rgb(DONE)).child("✓"))
+                    .child(
+                        div()
+                            .w(px(18.0))
+                            .flex_none()
+                            .text_center()
+                            .text_size(px(12.0))
+                            .line_height(px(19.0))
+                            .font_weight(FontWeight::BOLD)
+                            // A tick only for what is known to have gone well.
+                            .map(|el| if f.met { el.text_color(rgb(DONE)).child("✓") } else { el.text_color(g.muted).child("·") }),
+                    )
                     .child(
                         v_flex()
                             .flex_1()
@@ -379,8 +468,11 @@ impl Panel {
     }
 
     /// Something of the tower's own, in a line that opens it.
-    pub(super) fn folded(&mut self, key: &'static str, line: String, inside: AnyElement, cx: &mut Context<Self>) -> AnyElement {
+    /// (`super::worst` has the words and their colour.)
+    pub(super) fn folded(&mut self, key: &'static str, line: super::worst::Said, inside: AnyElement, cx: &mut Context<Self>) -> AnyElement {
         let open = self.acts(cx).bodies.contains(key);
+        let (tone, line) = line;
+        let color = if tone == card::Tone::Plain { glass().muted } else { card::tone(tone) };
         v_flex()
             .w_full()
             .gap(px(6.0))
@@ -393,10 +485,10 @@ impl Panel {
                     .rounded(px(8.0))
                     .cursor_pointer()
                     .text_size(px(13.0))
-                    .text_color(glass().muted)
+                    .text_color(color)
                     .hover(|s| s.text_color(glass().text))
-                    .child(div().w(px(13.0)).text_size(px(17.0)).child(if open { "▾" } else { "▸" }))
-                    .child(line)
+                    .child(div().flex_none().w(px(13.0)).text_size(px(17.0)).child(if open { "▾" } else { "▸" }))
+                    .child(div().min_w_0().child(line))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.act(cx, |a| if !a.bodies.remove(key) { a.bodies.insert(key.to_string()); });
                     })),
@@ -448,12 +540,50 @@ mod tests {
         let list = finished(&entries, &prs, now);
         assert_eq!(list.iter().map(|f| f.words()).collect::<Vec<_>>(), ["Show the total, and keep the cart", "Closed: The pages are live.", "The cart keeps its items."]);
         assert_eq!(list.iter().map(Finished::count).sum::<usize>(), 4);
+        // Ticked: what was merged and the goal that was met; a receipt doesn't say how it went.
+        assert_eq!(list.iter().map(|f| f.met).collect::<Vec<_>>(), [true, true, false]);
+    }
+
+    /// Closed by force, or with a report that tells of a failure: no tick,
+    /// and without any report it doesn't count as finished.
+    #[test]
+    fn only_what_went_well_gets_a_tick() {
+        let closed = |at: u64, text: &str, space: &str| Entry { status: Some("closed".into()), ..entry(at, "space", text, space) };
+        let entries = [
+            closed(H, &crate::missions::closed_text("pay", None, ""), "pay"),
+            closed(2 * H, &crate::missions::closed_text("bank", None, "Stopped half way: the bank refused the test account."), "bank"),
+            closed(3 * H, &crate::missions::closed_text("docs", Some("Docs people find"), "The pages are live."), "docs"),
+            closed(4 * H, &crate::missions::closed_text("tidy", Some(" "), ""), "tidy"),
+            entry(5 * H, "receipt", "The load test could not run.", "cart"),
+        ];
+        let list = finished(&entries, &BTreeMap::new(), 6 * H);
+        assert_eq!(
+            list.iter().map(|f| (f.words(), f.met, f.count())).collect::<Vec<_>>(),
+            [
+                ("The load test could not run.".into(), false, 1),
+                ("Closed, its goal met".into(), true, 1),
+                ("Closed: The pages are live.".into(), true, 1),
+                ("Closed: Stopped half way: the bank refused the test account.".into(), false, 1),
+                ("Closed without a closing report".to_string(), false, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_session_that_waits_is_named_and_not_counted_as_moving() {
+        let stands = |held| model::Stands { name: "api".into(), held };
+        let m = |stands: Vec<model::Stands>| Mission { name: "cart".into(), stands, ..Default::default() };
+        let words = |list: Vec<Mission>| still_words(&Missions { open: list, ..Default::default() });
+        assert_eq!(words(vec![m(vec![])]), None);
+        assert_eq!(words(vec![m(vec![stands(false)]), m(vec![stands(true)])]).as_deref(), Some("1 stands still"), "one on hold is the user's own doing");
+        assert_eq!(moving_trouble(&m(vec![stands(false)])), ["api waits on its own screen, and no card asks you about it"]);
+        assert_eq!(moving_trouble(&m(vec![stands(true)])), ["api waits: its card is on hold"]);
     }
 
     #[test]
     fn a_closed_space_without_a_report_says_the_goal_it_met() {
         assert_eq!(closed_words("docs is resolved: its goal is achieved (Docs people find (fast)), and it is closed. No closing report."), "Closed, its goal met: Docs people find (fast)");
-        assert_eq!(closed_words("docs is closed. No closing report."), "Closed");
+        assert_eq!(closed_words("docs is closed. No closing report."), NO_REPORT);
     }
 
     #[test]

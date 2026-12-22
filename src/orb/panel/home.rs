@@ -351,6 +351,7 @@ pub(super) fn sign(chip: Chip, size: f32, key: impl Into<SharedString>) -> AnyEl
     match chip {
         Chip::Yours(n) => mark.bg(fill(AMBER)).text_color(rgb(NAVY)).child(n.to_string()).into_any_element(),
         Chip::Muted(n) => mark.border_1().border_color(rgb(AMBER)).text_color(rgb(AMBER)).child(n.to_string()).into_any_element(),
+        Chip::Stands => mark.child(div().size(px(9.0)).rounded_full().bg(rgb(AMBER))).into_any_element(),
         // Still: a pulse redraws the whole window sixty times a second for as long as it is open.
         Chip::Working if !look::before() => mark.child(div().size(px(9.0)).rounded_full().bg(rgb(CYAN))).into_any_element(),
         Chip::Working => mark
@@ -379,6 +380,12 @@ pub(super) fn tg(id: impl Into<SharedString>, text: &str, on: bool) -> gpui::Sta
         .when(on, |el| el.bg(fill(PALE)).border_color(fill(PALE)).text_color(rgb(NAVY)))
         .when(!on, |el| el.border_color(rgba(LINE)).text_color(glass().muted).hover(|s| s.bg(rgba(SOFT))))
         .child(text.to_string())
+}
+
+/// Whether the panel names a space under what goes on: one that rests, or a
+/// muted one with a card (its card is in no queue). The others have a row or a card.
+fn chip_shows(chip: Chip) -> bool {
+    matches!(chip, Chip::Done | Chip::Muted(_))
 }
 
 /// What a card offers, in one string: which decision it is, whose question
@@ -594,6 +601,9 @@ impl Panel {
         let state = t.state.as_ref().filter(|_| t.alive).unwrap_or(&Value::Null);
         let mut m = model::missions(state, &t.spaces, &self.live, &known, all);
         m.mark(&t.follows, &model::muted_spaces(all, state, &t.mutes, &t.marks), &t.marks);
+        if !look::before() {
+            m.stand(all, &self.held_decisions(cx), &super::questions::answered_by_tower(state));
+        }
         m
     }
 
@@ -1246,6 +1256,7 @@ impl Panel {
             if !items.is_empty() {
                 parts.push(v_flex().w_full().gap(px(10.0)).children(items).into_any_element());
             }
+            parts.extend(self.standing_bay(missions, cx).filter(|_| alive));
             parts.extend(self.moving_bay(missions, cx).filter(|_| alive));
             parts.extend(self.finished_bay(cx));
             parts.extend(self.space_chips(missions, cx));
@@ -1272,11 +1283,17 @@ impl Panel {
     /// the full window.
     fn space_chips(&mut self, missions: &Missions, cx: &mut Context<Self>) -> Option<AnyElement> {
         let g = glass();
-        // Those at work have their own rows (`moving_bay`), and what needs you is the queue.
-        let chips: Vec<(&model::Mission, Chip)> = missions.chips().into_iter().filter(|(_, c)| look::before() || *c == Chip::Done).collect();
+        // Those at work have their own rows (`moving_bay`), and what needs you is the queue;
+        // but a muted space's cards aren't in it: such a space is named here, first.
+        let chips: Vec<(&model::Mission, Chip)> = missions.chips().into_iter().filter(|(_, c)| look::before() || chip_shows(*c)).collect();
         if (chips.is_empty() || missions.open.is_empty()) && missions.quiet.is_empty() {
             return None;
         }
+        let label = match () {
+            _ if look::before() => "Spaces",
+            _ if chips.iter().any(|(_, c)| matches!(c, Chip::Muted(_))) => "Muted with a card for you, and resting",
+            _ => "Resting",
+        };
         let mut row = h_flex().flex_wrap().gap(px(6.0)).items_center();
         for (i, (m, chip)) in chips.into_iter().enumerate() {
             let name = m.name.clone();
@@ -1316,7 +1333,7 @@ impl Panel {
                     })),
             );
         }
-        Some(v_flex().gap(px(10.0)).child(bay_label(if look::before() { "Spaces" } else { "Resting" })).child(row).into_any_element())
+        Some(v_flex().gap(px(10.0)).child(bay_label(label)).child(row).into_any_element())
     }
 
     /// Above the input: the reply of the tower that was last asked (the
@@ -1954,6 +1971,16 @@ mod tests {
         assert_eq!(whereabouts(&d), "t3");
         d.sessions.clear();
         assert_eq!(whereabouts(&d), "");
+    }
+
+    /// Its card is in no queue: without its chip the panel would say that
+    /// nothing needs the user, and not name it anywhere.
+    #[test]
+    fn a_muted_space_with_a_card_is_named_in_the_panel() {
+        let m = |name: &str, needs, mute, at_work| model::Mission { name: name.into(), needs, mute, at_work, ..Default::default() };
+        let all = Missions { open: vec![m("rests", 0, false, false), m("works", 0, false, true), m("asks", 1, false, false), m("muted", 1, true, false)], ..Default::default() };
+        let shown: Vec<&str> = all.chips().into_iter().filter(|(_, c)| chip_shows(*c)).map(|(m, _)| m.name.as_str()).collect();
+        assert_eq!(shown, ["muted", "rests"]);
     }
 }
 

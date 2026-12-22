@@ -92,6 +92,7 @@ pub(crate) use talk::words_at;
 mod typed;
 mod viewer;
 mod window;
+mod worst;
 
 use crate::orb::shots::{self, Shot};
 

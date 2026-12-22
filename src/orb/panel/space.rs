@@ -40,7 +40,8 @@ use super::home::{CARD, LINE, SOFT, acts_row, bay_label, cstat, empty_box, mbtn,
 use super::launch::field;
 use super::session::last_words;
 use super::window::{bay, eff, lrow, mark_box, nm, pg, whead};
-use super::{AMBER, CYAN, Panel, glass};
+use super::{AMBER, CYAN, Panel, glass, worst};
+use crate::usage::Seat;
 use crate::orb::model::{self, Chip, Decision, GoalStep, Member, Mission, Missions};
 use crate::orb::nav::Scope;
 
@@ -218,7 +219,41 @@ fn stands(m: &Mission, now: u64) -> String {
     if m.standing {
         parts.push("never closes".into());
     }
+    if !m.review {
+        parts.push("PR review is off: you review its PRs yourself".into());
+    }
     parts.join(" · ")
+}
+
+/// What keeps a space's own tower from going on: it is asked something on
+/// its own screen, or waits for an account with usage.
+fn tower_trouble(m: &Mission, seat: Option<&Seat>, now: u64) -> Option<String> {
+    if m.own_tower() && m.tower.as_ref().is_some_and(|t| t.status == "blocked") {
+        return Some("Its own tower waits on its own screen".into());
+    }
+    let (note, color) = super::accounts::seat_note(seat?, now)?;
+    (color == AMBER).then(|| format!("Its own tower: {note}"))
+}
+
+/// What is wrong with a session, all of it: it waits for an account with
+/// usage (or was moved to another), its job, its silence, its browser. With
+/// the colour of each.
+fn session_troubles(s: &Member, seat: Option<&Seat>, now: u64) -> Vec<(String, u32)> {
+    let mut out: Vec<(String, u32)> = vec![];
+    let note = seat.and_then(|x| super::accounts::seat_note(x, now));
+    out.extend(note.clone().filter(|(_, color)| *color == AMBER));
+    if s.job.as_ref().is_some_and(|j| j.stuck) {
+        out.push(("its job may be stuck".into(), AMBER));
+    }
+    if let Some(p) = s.progress.as_ref().filter(|p| s.status == "working" && p.last_ms > 0 && now.saturating_sub(p.last_ms) >= QUIET_PROGRESS_MS) {
+        out.push((format!("quiet for {}", crate::active::short(now.saturating_sub(p.last_ms))), AMBER));
+    }
+    if s.browser.as_ref().is_some_and(|b| !b.shared_with.is_empty()) {
+        out.push(("shares your browser".into(), AMBER));
+    }
+    // Moved to another account and going on: said last, no trouble.
+    out.extend(note.filter(|(_, color)| *color != AMBER));
+    out
 }
 
 /// Its sessions run on more than one account: then a row says which.
@@ -684,14 +719,20 @@ impl Panel {
         let head = if before {
             whead(name, sub, Some(toggles))
         } else {
-            // One line and one button: the counters and the switches are behind it.
+            // A line (and in amber what keeps its own tower from going on) and
+            // one button: the counters and the switches are behind it.
             if options {
                 items.push(v_flex().w_full().p(px(14.0)).gap(px(10.0)).rounded(px(14.0)).bg(rgba(CARD)).child(toggles).child(v_flex().gap(px(2.0)).text_size(px(13.0)).line_height(px(19.0)).text_color(g.muted).children(sub)).into_any_element());
             }
             let button = mbtn("space-options", if options { "Close options" } else { "Options" }, false, None).on_click(cx.listener(move |this, _, _, cx| {
                 this.act(cx, |a| if !a.bodies.remove(&options_key) { a.bodies.insert(options_key.clone()); });
             }));
-            whead(name, vec![div().child(stands(&m, crate::history::now_ms())).into_any_element()], Some(button.into_any_element()))
+            let now = crate::history::now_ms();
+            let (_, groups) = self.usage_now(cx);
+            let seat = groups.iter().find(|g| g.space.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(name))).and_then(|g| g.seats.iter().find(|s| s.tower));
+            let mut lines = vec![div().child(stands(&m, now)).into_any_element()];
+            lines.extend(tower_trouble(&m, seat, now).map(|t| div().text_color(rgb(AMBER)).child(t).into_any_element()));
+            whead(name, lines, Some(button.into_any_element()))
         };
         let switches = std::mem::take(&mut items);
         // Resolve asks first, above everything else here.
@@ -710,10 +751,10 @@ impl Panel {
             items.push(self.goal_card(&m, cx));
         }
         let goal = std::mem::take(&mut items);
-        let mut plan_line = String::new();
+        let mut plan_line = worst::line("Plan", vec![]);
         // The plan it was launched with, while it is live: how far its stages are, and what changed.
         if let Some(p) = self.tower.read(cx).state.as_ref().and_then(|s| model::live_plan(s, name)) {
-            plan_line = super::launch::stages_line(&p);
+            plan_line = worst::plan(&p);
             items.push(self.live_plan_card(&p, cx));
         }
         let plan = std::mem::take(&mut items);
@@ -776,26 +817,25 @@ impl Panel {
         let switched = std::mem::take(&mut items);
         // Its PRs' reviews: where each stands; or that its PRs get none.
         let mut switched = switched;
-        let mut prs_line: Vec<String> = vec![];
         if !m.review {
             let off = eff("PR review is off. A PR a session opens here gets no reviewer: you review it yourself.");
             if before { items.push(off) } else { switched.push(off) }
         } else {
             let lines = review_lines(name, &self.tower.read(cx).prs);
-            if !lines.is_empty() {
-                prs_line.push(format!("{} open", lines.len()));
-            }
             items.extend(lines.into_iter().map(eff));
+        }
+        // The open ones without a review: the line over them counts them, so they are under it.
+        if !before {
+            let rest = worst::unreviewed(name, &self.tower.read(cx).prs);
+            items.extend(rest.into_iter().map(|(t, line)| if t == super::card::Tone::Bad { div().text_color(super::card::tone(t)).child(eff(line)).into_any_element() } else { eff(line) }));
         }
         // Its PRs with conflicts that their sessions are fixing (not in the queue meanwhile), or that came back.
         let fixes = fix_lines(name, &self.tower.read(cx).prs);
-        if !fixes.is_empty() {
-            prs_line.push(format!("{} with conflicts", fixes.len()));
-        }
         items.extend(fixes.into_iter().map(eff));
         // Where its changes stand, repo by repo: on prod, on dev, open; and its releases.
-        if let Some(t) = self.tower.read(cx).state.as_ref().and_then(|s| model::release_track(s, name)) {
-            prs_line.push("what is on dev and prod".into());
+        let track = self.tower.read(cx).state.as_ref().and_then(|s| model::release_track(s, name));
+        let prs_line = worst::prs(name, &self.tower.read(cx).prs, track.is_some());
+        if let Some(t) = track {
             items.push(release_card(&t, crate::history::now_ms()));
         }
         let prs = std::mem::take(&mut items);
@@ -853,7 +893,11 @@ impl Panel {
         let sends = std::mem::take(&mut items);
         if !m.requests.is_empty() {
             let rows = m.requests.iter().enumerate().map(|(i, r)| {
-                let mark = sign(if r.finished() { Chip::Done } else { Chip::Working }, 22.0, format!("request-{i}"));
+                let mark = match () {
+                    // Dropped: over, and not done.
+                    _ if !before && r.dropped() => mark_box(Some(div().text_color(g.muted).child("–").into_any_element())).into_any_element(),
+                    _ => sign(if r.finished() { Chip::Done } else { Chip::Working }, 22.0, format!("request-{i}")),
+                };
                 lrow(mark, nm(&r.title).into_any_element(), Some(pg(&r.progress(), false)), vec![])
             });
             let rows = v_flex().gap(px(2.0)).children(rows).into_any_element();
@@ -892,7 +936,7 @@ impl Panel {
             }
             for (i, s) in workers.iter().enumerate() {
                 if !before {
-                    rows.push(self.session_row(name, s, seat(&s.address).is_some_and(|x| x.account.is_some()) && accounts_differ(&workers), now, cx));
+                    rows.push(self.session_row(name, s, seat(&s.address), accounts_differ(&workers), now, cx));
                     continue;
                 }
                 let label = if s.name.is_empty() { s.address.clone() } else { s.name.clone() };
@@ -953,7 +997,10 @@ impl Panel {
                 let lines = rows.into_iter().enumerate().map(|(i, r)| div().w_full().when(i > 0, |el| el.border_t_1().border_color(rgba(LINE))).child(r));
                 items.push(bay("Sessions", vec![v_flex().w_full().rounded(px(14.0)).bg(rgba(SOFT)).children(lines).into_any_element()]));
                 // Its own tower runs beside them: named under the list, not in it.
-                items.extend(here.as_ref().and_then(|g| g.seats.iter().find(|s| s.tower)).map(|t| {
+                let its = here.as_ref().and_then(|g| g.seats.iter().find(|s| s.tower));
+                let trouble = tower_trouble(&m, its, now);
+                items.extend(trouble.as_ref().map(|t| div().px(px(4.0)).text_size(px(12.5)).text_color(rgb(AMBER)).child(format!("{t}.")).into_any_element()));
+                items.extend(its.filter(|_| trouble.is_none()).map(|t| {
                     let on = t.account.as_deref().map(|a| format!(" on {a}")).unwrap_or_default();
                     div().px(px(4.0)).text_size(px(12.5)).text_color(g.muted).child(format!("It has its own tower{on}.")).into_any_element()
                 }));
@@ -983,18 +1030,16 @@ impl Panel {
             rest.push(self.folded("space:plan", plan_line, block(plan), cx));
         }
         if !prs.is_empty() {
-            rest.push(self.folded("space:prs", format!("Pull requests · {}", prs_line.join(" · ")), block(prs), cx));
+            rest.push(self.folded("space:prs", prs_line, block(prs), cx));
         }
         if !requests.is_empty() {
-            let done = m.requests.iter().filter(|r| r.finished()).count();
-            let line = format!("Requests · {done} of {} done", m.requests.len());
-            rest.push(self.folded("space:requests", line, block(requests), cx));
+            rest.push(self.folded("space:requests", worst::requests(&m.requests), block(requests), cx));
         }
         if !sends.is_empty() {
-            rest.push(self.folded("space:sends", if pending.len() == 1 { "1 message waits for a busy session".into() } else { format!("{} messages wait for busy sessions", pending.len()) }, block(sends), cx));
+            rest.push(self.folded("space:sends", worst::sends(&pending), block(sends), cx));
         }
         if !thread_part.is_empty() {
-            rest.push(self.folded("space:thread", format!("{} between its sessions", if m.thread_count.max(thread.len()) == 1 { "1 message".into() } else { format!("{} messages", m.thread_count.max(thread.len())) }), block(thread_part), cx));
+            rest.push(self.folded("space:thread", (super::card::Tone::Plain, format!("{} between its sessions", if m.thread_count.max(thread.len()) == 1 { "1 message".into() } else { format!("{} messages", m.thread_count.max(thread.len())) })), block(thread_part), cx));
         }
         let rest = (!rest.is_empty()).then(|| v_flex().w_full().gap(px(4.0)).children(rest).into_any_element());
         // Side by side when both have room, as All spaces has it.
@@ -1128,22 +1173,17 @@ impl Panel {
 
     /// A session in its space (the new look): what it does now and its step.
     /// All else about it is in its own view, a click away.
-    fn session_row(&mut self, space: &str, s: &Member, say_account: bool, now: u64, cx: &mut Context<Self>) -> AnyElement {
+    fn session_row(&mut self, space: &str, s: &Member, seat: Option<&Seat>, differ: bool, now: u64, cx: &mut Context<Self>) -> AnyElement {
         let g = glass();
         let label = if s.name.is_empty() { s.address.clone() } else { s.name.clone() };
         let progress = s.progress.as_ref().filter(|_| s.status == "working");
         let words = super::day::doing_of(s).or_else(|| s.last_words()).or_else(|| last_words(&self.entries, &s.address)).map(|w| super::card::plain(w.trim().trim_matches('"')));
-        let quiet = progress.is_some_and(|p| p.last_ms > 0 && now.saturating_sub(p.last_ms) >= QUIET_PROGRESS_MS);
+        let say_account = differ && seat.is_some_and(|x| x.account.is_some());
         let mut meta: Vec<String> = vec![status_word(s.status_shown()).to_string()];
         if say_account {
             meta.extend(s.account.as_ref().map(|a| format!("on {a}")));
         }
-        let trouble = match () {
-            _ if quiet => progress.map(|p| format!("quiet for {}", crate::active::short(now.saturating_sub(p.last_ms)))),
-            _ if s.job.as_ref().is_some_and(|j| j.stuck) => Some("its job may be stuck".to_string()),
-            _ if s.browser.as_ref().is_some_and(|b| !b.shared_with.is_empty()) => Some("shares your browser".to_string()),
-            _ => None,
-        };
+        let troubles = session_troubles(s, seat, now);
         let steps = progress.and_then(|p| p.step.zip(p.steps)).filter(|(_, of)| *of > 1);
         let to = Scope::Session { space: space.to_string(), addr: s.address.clone() };
         h_flex()
@@ -1181,7 +1221,8 @@ impl Panel {
                             .line_height(px(17.0))
                             .text_color(g.muted)
                             .child(meta.join(" · "))
-                            .children(trouble.map(|t| div().text_color(rgb(AMBER)).child(format!("· {t}")))),
+                            .flex_wrap()
+                            .children(troubles.into_iter().map(|(t, color)| div().text_color(rgb(color)).child(format!("· {t}")))),
                     ),
             )
             .on_click(cx.listener(move |this, _, _, cx| this.nav_to(to.clone(), cx)))
@@ -1609,10 +1650,42 @@ mod tests {
     #[test]
     fn the_line_under_a_spaces_name_says_how_it_stands() {
         let member = |name: &str| Member { address: name.into(), name: name.into(), ..Default::default() };
-        let m = Mission { name: "shop".into(), sessions: vec![member("api"), member("web")], follow: true, ..Default::default() };
+        let m = Mission { name: "shop".into(), sessions: vec![member("api"), member("web")], follow: true, review: true, ..Default::default() };
         assert_eq!(stands(&m, 0), "2 sessions · followed");
-        let m = Mission { name: "shop".into(), mute: true, standing: true, ..Default::default() };
+        let m = Mission { name: "shop".into(), mute: true, standing: true, review: true, ..Default::default() };
         assert_eq!(stands(&m, 0), "No session is open · muted · never closes");
+        // With review off its PRs are the user's to read: said here, not only behind Options.
+        let m = Mission { review: false, ..m };
+        assert_eq!(stands(&m, 0), "No session is open · muted · never closes · PR review is off: you review its PRs yourself");
+    }
+
+    #[test]
+    fn a_session_row_says_everything_that_is_wrong() {
+        let now = 100 * 60_000;
+        let seat = |waiting, moving| Seat { waiting, moving, ..Default::default() };
+        let said = |s: &Member, seat: Option<&Seat>| session_troubles(s, seat, now).into_iter().map(|(t, _)| t).collect::<Vec<_>>();
+        let mut s = Member { status: "working".into(), ..Default::default() };
+        assert!(said(&s, Some(&seat(false, false))).is_empty());
+        // Quiet, and its job stuck: both.
+        s.progress = Some(crate::progress::Progress { last_ms: now - 26 * 60_000, ..Default::default() });
+        s.job = Some(crate::running::Shown { stuck: true, ..Default::default() });
+        assert_eq!(said(&s, None), ["its job may be stuck", "quiet for 26m"]);
+        // It can't go on before an account has usage again, whatever its status says.
+        let done = Member { status: "done".into(), ..Default::default() };
+        assert_eq!(session_troubles(&done, Some(&seat(true, false)), now), [("waits for an account with usage".to_string(), AMBER)]);
+        assert_eq!(said(&s, Some(&seat(true, false))).len(), 3);
+        // Moved, and going on: said, in the quiet colour.
+        let moved = Seat { moved: Some(crate::failover::Moved { how: "moved".into(), ..Default::default() }), ..Default::default() };
+        assert_eq!(session_troubles(&done, Some(&moved), now).iter().map(|(_, c)| *c).collect::<Vec<_>>(), [CYAN]);
+    }
+
+    #[test]
+    fn a_spaces_own_tower_that_cant_go_on_is_said() {
+        let own = |status: &str| Mission { name: "cart".into(), tower: Some(model::OwnTower { name: "tower-cart".into(), status: status.into() }), ..Default::default() };
+        assert_eq!(tower_trouble(&own("ready"), None, 0), None);
+        assert_eq!(tower_trouble(&own("blocked"), None, 0).as_deref(), Some("Its own tower waits on its own screen"));
+        assert_eq!(tower_trouble(&own("ready"), Some(&Seat { waiting: true, tower: true, ..Default::default() }), 0).as_deref(), Some("Its own tower: waits for an account with usage"));
+        assert_eq!(tower_trouble(&Mission::default(), Some(&Seat::default()), 0), None);
     }
 
     #[test]

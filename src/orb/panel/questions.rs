@@ -124,6 +124,15 @@ pub(super) fn escalated(state: &Value, dismissed: &HashSet<String>) -> Vec<Quest
     sets
 }
 
+/// The sessions (by address) whose open question the tower answers itself, or
+/// still reads: they go on without the user.
+pub(super) fn answered_by_tower(state: &Value) -> HashSet<String> {
+    let sets = state["questions"].as_array().into_iter().flatten();
+    sets.filter(|s| s["decision"] != "escalate" && matches!(s["status"].as_str(), Some("open" | "answering")))
+        .filter_map(|s| s["session"].as_str().map(String::from))
+        .collect()
+}
+
 /// A card's state, kept while its set is open.
 #[derive(Default)]
 pub(super) struct Card {

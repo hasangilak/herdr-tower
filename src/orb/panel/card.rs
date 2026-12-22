@@ -491,7 +491,7 @@ fn detail(label: &str, text: String) -> AnyElement {
         .into_any_element()
 }
 
-fn tone(t: Tone) -> gpui::Hsla {
+pub(super) fn tone(t: Tone) -> gpui::Hsla {
     match t {
         Tone::Good => rgb(DONE).into(),
         Tone::Mind => rgb(AMBER).into(),

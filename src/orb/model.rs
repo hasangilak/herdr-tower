@@ -780,6 +780,10 @@ pub struct Mission {
     /// A session of it is at work (set by `Missions::settle`).
     #[serde(skip)]
     pub at_work: bool,
+    /// Its sessions that can't go on, though no open card asks the user
+    /// about them (set by `Missions::stand`).
+    #[serde(skip)]
+    pub stands: Vec<Stands>,
     #[serde(deserialize_with = "or_default")]
     pub report: String,
     pub sessions: Vec<Member>,
@@ -805,7 +809,20 @@ impl Mission {
     }
 }
 
+/// A session that waits for an answer nobody is asked for now.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Stands {
+    pub name: String,
+    /// The user put its card on hold.
+    pub held: bool,
+}
+
 impl Request {
+    /// It was dropped: over, and not done.
+    pub fn dropped(&self) -> bool {
+        self.state == "abandoned"
+    }
+
     /// Nothing of it is left to do: done, closed or dropped, or every task of it is.
     pub fn finished(&self) -> bool {
         matches!(self.state.as_str(), "done" | "closed" | "abandoned") || (self.total > 0 && self.done >= self.total)
@@ -835,6 +852,7 @@ impl Mission {
     /// How its chip (and its row in the sidebar) is marked.
     pub fn chip(&self) -> Chip {
         match (self.needs, self.mute) {
+            (0, _) if !self.stands.is_empty() => Chip::Stands,
             (0, _) if self.at_work => Chip::Working,
             (0, _) => Chip::Done,
             (n, true) => Chip::Muted(n),
@@ -1028,6 +1046,8 @@ pub struct Marks {
 pub enum Chip {
     Yours(usize),
     Muted(usize),
+    /// A session of it can't go on, and no open card asks about it.
+    Stands,
     Working,
     Done,
 }
@@ -1220,6 +1240,24 @@ impl Missions {
         }
     }
 
+    /// A blocked session isn't at work, though no open card names it: its
+    /// card is on hold (`held`), or was put away, or there never was one.
+    /// Only one the tower is answering (`answering`, by address) goes on by
+    /// itself. (`settle` counts them all as at work, as the look before does.)
+    pub fn stand(&mut self, all: &[Decision], held: &[Decision], answering: &HashSet<String>) {
+        let names = |list: &[Decision], addr: &str| list.iter().any(|d| d.sessions.iter().any(|s| s.waiting && s.address == addr));
+        for m in &mut self.open {
+            let answered = |s: &Member| answering.contains(&s.address) || all.iter().any(|d| d.state == Stage::Answering && d.sessions.iter().any(|x| x.address == s.address));
+            m.at_work = m.sessions.iter().any(|s| s.status == "working" || s.runs_job() || (s.status == "blocked" && answered(s)));
+            m.stands = m
+                .sessions
+                .iter()
+                .filter(|s| s.status == "blocked" && !is_tower(&s.name) && !answered(s) && !all.iter().any(|d| d.yours() && names(std::slice::from_ref(d), &s.address)))
+                .map(|s| Stands { name: if s.name.is_empty() { s.address.clone() } else { s.name.clone() }, held: names(held, &s.address) })
+                .collect();
+        }
+    }
+
     /// The open spaces as the chips show them: what needs the user first,
     /// then what works, then what rests (as listed within each).
     pub fn chips(&self) -> Vec<(&Mission, Chip)> {
@@ -1227,8 +1265,9 @@ impl Missions {
         out.sort_by_key(|(_, c)| match c {
             Chip::Yours(_) => 0,
             Chip::Muted(_) => 1,
-            Chip::Working => 2,
-            Chip::Done => 3,
+            Chip::Stands => 2,
+            Chip::Working => 3,
+            Chip::Done => 4,
         });
         out
     }
@@ -2432,6 +2471,17 @@ mod tests {
         let mut busy = waits("q", "anna", "t4");
         busy.sessions[0].waiting = false;
         assert!(missions(&state, &spaces, &live, &known, &[busy]).open[2].at_work);
+        // anna's session is blocked, and no open card says so: it stands still, it isn't moving.
+        let still = |all: &[Decision], held: &[Decision], answering: &[&str]| {
+            let mut m = missions(&state, &spaces, &live, &known, all);
+            m.stand(all, held, &answering.iter().map(|a| a.to_string()).collect());
+            (m.open[2].at_work, m.open[2].chip(), m.open[2].stands.iter().map(|s| s.held).collect::<Vec<_>>())
+        };
+        assert_eq!(still(&[], &[], &[]), (false, Chip::Stands, vec![false]));
+        assert_eq!(still(&[], &[waits("q", "anna", "t4")], &[]), (false, Chip::Stands, vec![true]), "its card is on hold");
+        assert_eq!(still(&[waits("q", "anna", "t4")], &[], &[]), (false, Chip::Yours(1), vec![]), "its card is open: that says it");
+        assert_eq!(still(&[], &[], &["t4"]), (true, Chip::Working, vec![]), "the tower answers it itself");
+        assert_eq!(still(&[Decision { state: Stage::Answering, ..waits("q", "anna", "t4") }], &[], &[]).0, true, "your answer goes in");
         // What the tower keeps of a mission in spaces.json is read with it; a closed or archived space is not quiet.
         spaces.missions.insert("sandbox".into(), crate::missions::Mission { done_when: "the plan is agreed".into(), standing: true, ..Default::default() });
         spaces.missions.insert("isa".into(), crate::missions::Mission { state: crate::missions::State::Ready, report: "Released.".into(), ..Default::default() });

@@ -36,7 +36,7 @@ use crate::orb::look::{rgb, rgba};
 use gpui_kit::component::{h_flex, v_flex};
 
 use super::home::{LINE, SOFT, bay_label, cstat, mbtn, minimize_mark, sign, tg};
-use super::{CYAN, Panel, cli, glass, launch, projects, record, space};
+use super::{CYAN, Panel, cli, glass, launch, projects, record, space, worst};
 use crate::history;
 use crate::orb::model::{self, Decision, Missions};
 use crate::orb::nav::{Scope, Side};
@@ -1304,6 +1304,7 @@ impl Panel {
         let held: Vec<Decision> = self.held_decisions(cx).into_iter().filter(|d| !d.muted && !muted.iter().any(|m| d.in_space(m))).collect();
         let held = self.held_bay(&held, cx);
         let mut day: Vec<AnyElement> = vec![];
+        day.extend(self.standing_bay(missions, cx));
         day.extend(self.moving_bay(missions, cx));
         day.extend(self.finished_bay(cx));
         if day.is_empty() && missions.open.is_empty() {
@@ -1311,20 +1312,11 @@ impl Panel {
         }
         let mut folds: Vec<AnyElement> = vec![];
         let pending = self.waiting_to_send(None, cx);
-        let n = pending.len();
         if let Some(inside) = self.waiting_bay(&pending, true, cx) {
-            let line = if n == 1 { "1 message waits for a busy session".to_string() } else { format!("{n} messages wait for busy sessions") };
-            folds.push(self.folded("fold:sends", line, inside, cx));
+            folds.push(self.folded("fold:sends", worst::sends(&pending), inside, cx));
         }
         if let Some(inside) = self.bug_line(&missions.line, cx) {
-            let n = missions.line.queued.len();
-            let line = match (missions.line.paused, n) {
-                (true, 0) => "The bug queue is paused".to_string(),
-                (true, _) => missions.line.side(),
-                (false, 1) => "1 bug waits for a space of its own".into(),
-                (false, _) => format!("{n} bugs wait for spaces of their own"),
-            };
-            folds.push(self.folded("fold:bugs", line, inside, cx));
+            folds.push(self.folded("fold:bugs", worst::bugs(&missions.line), inside, cx));
         }
         if !folds.is_empty() {
             day.push(v_flex().w_full().gap(px(4.0)).children(folds).into_any_element());
