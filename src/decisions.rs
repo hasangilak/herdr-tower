@@ -1155,10 +1155,11 @@ fn question_title(set: &QuestionSet) -> String {
 }
 
 /// A question set that is the user's to answer, as a decision sees it. None:
-/// the tower answers it, or nobody has decided yet.
+/// the tower answers it, nobody has decided yet, or its answers are still
+/// being read (`coming`).
 pub fn asked(set: &QuestionSet) -> Option<Asked> {
     use crate::daemon::card::{Decision as Decided, Phase};
-    if set.state.decision != Decided::Escalated || matches!(set.state.phase, Phase::Closed { .. } | Phase::Dismissed) {
+    if set.coming.is_some() || set.state.decision != Decided::Escalated || matches!(set.state.phase, Phase::Closed { .. } | Phase::Dismissed) {
         return None;
     }
     let kind = match set.kind.as_str() {

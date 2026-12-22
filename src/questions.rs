@@ -76,6 +76,19 @@ pub struct TabRecs {
     pub options: Vec<Rec>,
 }
 
+/// What is said of a card once it comes.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Coming {
+    /// Its sentence (empty: nothing is said).
+    pub line: String,
+    /// Said also while no decision stands for it (`Asks::tells`).
+    pub loud: bool,
+    /// When it comes at the latest, by the tower's clock (after a restart: at once).
+    #[serde(skip)]
+    pub until_ms: u64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct QuestionSet {
@@ -166,6 +179,10 @@ pub struct QuestionSet {
     /// `error` are its words on the wire, written from it.
     #[serde(skip)]
     pub state: crate::daemon::card::SetState,
+    /// The user's, but nobody is shown it yet: its answers are being read
+    /// (`Asks::comes`), since the answers of a card they can see never change.
+    #[serde(skip)]
+    pub coming: Option<Coming>,
     /// When the session's terminal was made: the set is for that terminal
     /// (an address can come back for another one).
     #[serde(skip)]
