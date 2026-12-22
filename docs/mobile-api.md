@@ -1273,7 +1273,8 @@ On a `merge` card, offer a text field under its PRs ("Ask for a change to this P
 - `title`: short enough for a headline (110 characters). A longer question
   gets a short line of its own a few seconds after it opens; until then it is
   cut at a sentence, or ends with "…". One that merges, deploys, deletes, spends
-  or handles a secret stays so: it is read in its own words. With `asked` there,
+  or handles a secret stays so: it is read in its own words (whole up to 170
+  characters). With `asked` there,
   the whole question stands right under it (the first line of `summary`), so
   show the title as it is; without it, show `title_full` for one that ends with
   "…", never the cut one.

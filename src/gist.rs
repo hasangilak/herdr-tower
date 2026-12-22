@@ -118,13 +118,19 @@ fn weighs(d: &Decision) -> bool {
         || d.scores.as_ref().is_some_and(|s| s.floor == crate::scoring::Risk::High)
 }
 
+/// What fits the five lines a card has for its headline.
+const FIVE_LINES: usize = 170;
+
 /// The card's headline: the short line made of its question (`ask`), else
-/// the question itself, or as much of it as reads whole. With what goes to
-/// the detail: all of the question, when the headline is other words.
+/// the question itself, or as much of it as reads whole (one that `weighs`,
+/// as much as the card has room for: its words would only stand there twice).
+/// With what goes to the detail: all of it, when the headline is other words.
 pub fn headline(d: &Decision) -> (String, String) {
+    let title = d.title.trim();
     match ask(d) {
-        Some(ask) => (ask, d.title.trim().to_string()),
-        None => crate::decisions::short_title(&d.title),
+        Some(ask) => (ask, title.to_string()),
+        None if prose(d) && title.chars().count() <= FIVE_LINES && weighs(d) => (title.to_string(), String::new()),
+        None => crate::decisions::short_title(title),
     }
 }
 
@@ -613,7 +619,10 @@ mod tests {
         assert!(ask(&d).is_some(), "no word of it says so: other words on top, and its own right under them");
         d.options = vec![crate::decisions::Opt { label: "Yes, delete it".into(), ..Default::default() }];
         assert_eq!(ask(&d), None, "an answer deletes");
-        // One too long for a headline as well: as much of its own words as fits, and all of them right under it.
+        // A longer one too, while it fits; else as much of its own words as fits, and all of them right under it.
+        let title = "Shall I delete exports/f412.csv and the table users_old from production now, since only two people have opened them this year?";
+        assert!(title.chars().count() > TITLE_CHARS);
+        assert_eq!(shown(&with_line("", title, "Delete last year's export?")), (title.into(), "It can't be undone.".into()));
         let title = format!("Shall I delete exports/f412.csv and the table users_old from production now, {}?", "since only 2 people have read them since the spring sale ended".repeat(2));
         let (headline, under) = shown(&with_line("", &title, "Delete last year's export?"));
         assert!(title.starts_with(headline.strip_suffix('…').unwrap()) && headline.chars().count() <= TITLE_CHARS, "{headline}");
