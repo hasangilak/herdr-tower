@@ -37,6 +37,9 @@ pub struct Watch {
     /// if nobody saw it working.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub turn: Option<u64>,
+    /// The prompt its session stands at was reported. Over once it goes on.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub told: bool,
 }
 
 /// A report owed to the brain.
@@ -153,6 +156,17 @@ impl Book {
         Some(p)
     }
 
+    /// The session on `address` stands at a prompt: that is reported, once,
+    /// and the watch stays for the end of its turn. None when it was, or
+    /// nobody watches it.
+    pub fn fire_prompt(&mut self, address: &str, report: impl FnOnce(&Watch) -> Pending) -> Option<Pending> {
+        let w = self.watches.get_mut(address).filter(|w| !w.told)?;
+        w.told = true;
+        let p = report(w);
+        self.outbox.push(p.clone());
+        Some(p)
+    }
+
     /// A report owed without a watch (an open job). Once per address and
     /// status; a note (the send queue's) once per text.
     pub fn owe(&mut self, p: Pending) -> bool {
@@ -245,7 +259,7 @@ pub fn reconcile(book: &Book, jobs: &[OpenJob], now: &BTreeMap<String, Now>, rea
         match now.get(address) {
             None => out.push(Owed::Watch { address: address.clone(), status: SessionStatus::Gone, was }),
             Some(n) if !n.live || other(n) => out.push(Owed::Watch { address: address.clone(), status: SessionStatus::Exited, was }),
-            Some(n) if n.status.stopped() && (was == SessionStatus::Working || turned(n) || w.turn.is_none() || n.status == SessionStatus::Blocked) => {
+            Some(n) if n.status.stopped() && (matches!(was, SessionStatus::Working | SessionStatus::Blocked) || turned(n) || w.turn.is_none() || n.status == SessionStatus::Blocked) => {
                 out.push(Owed::Watch { address: address.clone(), status: n.status.clone(), was })
             }
             // Still working, or not reporting yet (a first-run question: the trust check has it).
@@ -355,6 +369,25 @@ mod tests {
             ],
             "t5 still works; vps didn't answer, so its session is unknown, not gone"
         );
+    }
+
+    /// A prompt that was reported isn't again after a restart of the tower,
+    /// and the end of that turn still is.
+    #[test]
+    fn a_prompt_is_reported_once_and_the_watch_outlives_a_restart() {
+        let path = std::env::temp_dir().join(format!("tower-watch-told-{}.json", std::process::id()));
+        let mut b = Book::default();
+        b.watches.insert("t5".into(), Watch { turn: Some(3), ..watch("paint the boat shed", "working") });
+        assert!(b.fire_prompt("t5", |_| report("t5", "blocked")).is_some());
+        b.seen.insert("t5".into(), "blocked".into());
+        b.save_to(&path);
+        let mut b = Book::load_from(&path);
+        assert!(b.fire_prompt("t5", |_| report("t5", "blocked")).is_none());
+        let done = BTreeMap::from([("t5".to_string(), Now { live: true, status: "done".into(), created_ms: None, turn: Some(3) })]);
+        assert_eq!(reconcile(&b, &[], &done, |_| true), vec![Owed::Watch { address: "t5".into(), status: "done".into(), was: "blocked".into() }]);
+        assert!(b.fire("t5", |_| report("t5", "done")).is_some() && b.watches.is_empty());
+        assert_eq!(b.outbox.iter().map(|p| p.status.as_str()).collect::<Vec<_>>(), ["blocked", "done"]);
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

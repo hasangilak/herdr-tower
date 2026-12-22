@@ -176,7 +176,7 @@ impl Watches {
         {
             let mut b = lock(&self.book);
             let last = if status == SessionStatus::Starting { b.seen.get(&address).cloned().unwrap_or_default() } else { status };
-            b.watches.insert(address.clone(), Watch { note: note.to_string(), since_ms: crate::history::now_ms(), last, account, created_ms, turn });
+            b.watches.insert(address.clone(), Watch { note: note.to_string(), since_ms: crate::history::now_ms(), last, account, created_ms, turn, told: false });
             Self::save(&b);
         }
         if let Some(r) = self.radar.get() {
@@ -283,9 +283,9 @@ impl Watches {
 
     /// The watch fires: out of the watches, its report into the outbox, in
     /// one write. None when it had fired already (each finish is told once).
-    fn fire(&self, address: &str, report: impl FnOnce(&Watch) -> Pending) -> Option<Pending> {
+    fn fire(&self, address: &str, prompt: bool, report: impl FnOnce(&Watch) -> Pending) -> Option<Pending> {
         let mut b = lock(&self.book);
-        let p = b.fire(address, report)?;
+        let p = if prompt { b.fire_prompt(address, report) } else { b.fire(address, report) }?;
         Self::save(&b);
         Some(p)
     }
@@ -308,6 +308,7 @@ impl Watches {
             && w.last != *status
         {
             w.last = status.clone();
+            w.told &= *status == SessionStatus::Blocked;
             changed = true;
         }
         if changed {
@@ -403,13 +404,18 @@ struct Radar {
     waiting: Arc<Mutex<std::collections::HashSet<String>>>,
     /// Each session's status as last written to the history (`status` lines, `crate::active`).
     written: Arc<Mutex<HashMap<String, &'static str>>>,
+    /// Watched sessions that stopped at a prompt the tower reads, and when (`fire_prompts`).
+    prompts: Arc<Mutex<BTreeMap<String, u64>>>,
 }
+
+/// A prompt the tower answers itself is gone within a second or two. One that stands longer is reported.
+const PROMPT_STANDS_MS: u64 = 5_000;
 
 pub fn start(shared: Shared, mouth: Mouth, alerts: Alerts, watches: Watches, asks: super::asks::Asks, decisions: super::decisions::Decisions) {
     // What was known when the last run ended, before this run's first look updates it.
     let before = watches.snapshot();
     let radar =
-        Radar { shared, mouth, alerts, watches: watches.clone(), asks, decisions, seen: Arc::new(Mutex::new(HashMap::new())), waiting: Arc::default(), written: Arc::default() };
+        Radar { shared, mouth, alerts, watches: watches.clone(), asks, decisions, seen: Arc::new(Mutex::new(HashMap::new())), waiting: Arc::default(), written: Arc::default(), prompts: Arc::default() };
     let _ = watches.radar.set(radar.clone());
     let r = radar.clone();
     radar.asks.set_notify(move |address, text| r.announce(address, text));
@@ -430,6 +436,7 @@ pub fn start(shared: Shared, mouth: Mouth, alerts: Alerts, watches: Watches, ask
                 let mut kicked = cv.wait_timeout_while(kicked, Duration::from_secs(5), |k| !*k).map(|g| g.0).unwrap_or_else(|e| e.into_inner().0);
                 *kicked = false;
                 drop(kicked);
+                r.fire_prompts(crate::history::now_ms());
                 r.deliver_now();
                 r.tell_stands(crate::history::now_ms());
             }
@@ -855,7 +862,16 @@ impl Radar {
         // Blocked on a dialog this machine can read: the questions go through
         // the brain (answered for the user, or told to them), not a plain notice.
         let handled = machine.is_none() && status == SessionStatus::Blocked && matches!(hc::block_kind(t), hc::BlockKind::Question | hc::BlockKind::Permission);
-        let fires = (stopped_working || (status == SessionStatus::Blocked && !handled) || !live) && self.watches.watched(&address);
+        let watched = self.watches.watched(&address);
+        // Such a prompt is mostly answered by the tower in a moment: its watch is kept for what comes
+        // after it, and reports the prompt only when that still stands in a while (`fire_prompts`).
+        let at_prompt = watched && handled && live && stopped_working;
+        if at_prompt {
+            lock(&self.prompts).insert(address.clone(), now);
+        }
+        // (From the prompt right to the end of its turn: nobody saw it work in between.)
+        let from_prompt = was == SessionStatus::Blocked && (status.ready() || status == SessionStatus::Error);
+        let fires = watched && !at_prompt && (stopped_working || from_prompt || (status == SessionStatus::Blocked && !handled) || !live);
 
         // Its open job follows what it does: back to working, blocked on what
         // only a person can answer, done, an error, ended. Not a dialog the
@@ -1097,10 +1113,11 @@ impl Radar {
             spoken: false,
         };
         let r = report.clone();
-        if self.watches.fire(address, move |_| r).is_some() {
+        let watched = self.watches.watched(address);
+        if self.watches.fire(address, true, move |_| r).is_some() {
             let a = address.to_string();
             crate::history::later(move || crate::history::job_update(&a, crate::history::JobState::Blocked, "asks to trust its folder"));
-        } else {
+        } else if !watched {
             self.watches.owe(report);
         }
         self.watches.kick();
@@ -1142,7 +1159,9 @@ impl Radar {
     fn fire_watch(&self, address: &str, name: &str, space: Option<String>, status: &SessionStatus, why: &str) -> bool {
         // Asked of the queue and the ledger before the book is held (the queue tells through the book).
         let has_work = super::asks::has_work(address);
-        let fired = self.watches.fire(address, |w| {
+        // At a prompt it stands in the middle of its turn: the watch stays for the end.
+        let prompt = *status == SessionStatus::Blocked;
+        let fired = self.watches.fire(address, prompt, |w| {
             let (t, a) = (address.to_string(), w.note.clone());
             // What it said at the end of its turn (its hook): often all the brain needs.
             let said = super::sessions::registry().said_since(address, w.since_ms).filter(|_| !status.ended());
@@ -1173,6 +1192,9 @@ impl Radar {
             };
             crate::history::later(move || crate::history::job_watched(&t, job, &a));
             let mut p = report(address, name, space.clone(), status, &w.note, why, "watch");
+            if prompt {
+                p.msg.push_str(" (Its watch goes on: the end of its turn is reported too.)");
+            }
             if let Some(said) = said {
                 let said: String = said.chars().take(1200).collect();
                 let ask = match (&waits, &asks, &first) {
@@ -1293,6 +1315,31 @@ impl Radar {
     /// Whether a session is blocked, as this run last saw it (None: not seen yet).
     fn blocked_now(&self, address: &str) -> Option<bool> {
         lock(&self.seen).get(address).map(|s| s.live && s.status == SessionStatus::Blocked)
+    }
+
+    /// Watched sessions that stopped at a prompt a few seconds ago and still
+    /// stand there: their report goes out now. One that went on keeps its
+    /// watch, for the end of its turn.
+    fn fire_prompts(&self, now_ms: u64) {
+        let stands: Vec<(String, u64)> = lock(&self.prompts).iter().map(|(a, at)| (a.clone(), *at)).collect();
+        for (a, at) in stands {
+            let gone = self.blocked_now(&a) != Some(true);
+            if !gone && now_ms.saturating_sub(at) < PROMPT_STANDS_MS {
+                continue;
+            }
+            {
+                let mut p = lock(&self.prompts);
+                // (Another prompt meanwhile: its time counts.)
+                if p.get(&a) != Some(&at) {
+                    continue;
+                }
+                p.remove(&a);
+            }
+            if !gone && self.watches.watched(&a) {
+                let (name, space) = self.name_space(&a);
+                self.fire_watch(&a, &name, space, &SessionStatus::Blocked, "");
+            }
+        }
     }
 
     /// The sessions that still stand at the prompt their report was about,
@@ -1598,7 +1645,91 @@ mod tests {
             sending: Arc::default(),
             kick: Arc::new((Mutex::new(false), Condvar::new())),
         };
-        (super::Radar { shared, mouth, alerts: Default::default(), watches, asks, decisions, seen: Arc::default(), waiting: Arc::default(), written: Arc::default() }, said)
+        (super::Radar { shared, mouth, alerts: Default::default(), watches, asks, decisions, seen: Arc::default(), waiting: Arc::default(), written: Arc::default(), prompts: Arc::default() }, said)
+    }
+
+    /// A watched session stops at a prompt that is answered a moment later
+    /// (the tower's own yes): nothing is reported, and the watch is still
+    /// there for the end of the turn. Only a prompt that stands is reported.
+    #[test]
+    fn a_prompt_answered_at_once_leaves_the_watch() {
+        use super::PROMPT_STANDS_MS;
+        let see = |r: &super::Radar, a: &str, state: &str, kind: &str| {
+            r.observe(&json!({ "address": a, "name": "menu", "state": "live", "turn": 3, "created_ms": 1, "status": { "app": "claude-code", "state": state, "kind": kind } }), None, true);
+        };
+        let reports = |r: &super::Radar| super::lock(&r.watches.book).outbox.iter().map(|p| p.status.clone()).collect::<Vec<_>>();
+        let start = |a: &str| {
+            let (r, said) = radar();
+            see(&r, a, "working", "");
+            super::lock(&r.watches.book).watches.insert(a.into(), super::Watch { note: "the menu".into(), ..Default::default() });
+            (r, said)
+        };
+        let later = || crate::history::now_ms() + PROMPT_STANDS_MS + 1_000;
+
+        // Answered at once, twice in a turn: only the end is reported.
+        let (r, _said) = start("tw-keep1");
+        for _ in 0..2 {
+            see(&r, "tw-keep1", "blocked", "permission");
+            r.fire_prompts(crate::history::now_ms());
+            see(&r, "tw-keep1", "working", "");
+            r.fire_prompts(later());
+        }
+        assert!(reports(&r).is_empty() && r.watches.watched("tw-keep1"));
+        see(&r, "tw-keep1", "done", "");
+        assert_eq!((reports(&r), r.watches.watched("tw-keep1")), (vec!["done".to_string()], false));
+
+        // It still stands there: reported, once.
+        let (r, _said) = start("tw-keep2");
+        see(&r, "tw-keep2", "blocked", "permission");
+        r.fire_prompts(crate::history::now_ms());
+        assert!(reports(&r).is_empty());
+        r.fire_prompts(later());
+        r.fire_prompts(later());
+        assert_eq!((reports(&r), r.watches.watched("tw-keep2")), (vec!["blocked".to_string()], true));
+
+        // Answered, by whoever, and the turn's end: two reports, each once, whether or not anybody
+        // saw it work in between.
+        for between in [true, false] {
+            let (r, _said) = start("tw-keep6");
+            see(&r, "tw-keep6", "blocked", "permission");
+            r.fire_prompts(later());
+            if between {
+                see(&r, "tw-keep6", "working", "");
+            }
+            for _ in 0..2 {
+                see(&r, "tw-keep6", "idle", "");
+                assert_eq!((reports(&r), r.watches.watched("tw-keep6")), (vec!["blocked".to_string(), "idle".to_string()], false), "{between}");
+                see(&r, "tw-keep6", "working", "");
+            }
+        }
+        // Two prompts that stand, in one turn: each is reported.
+        let (r, _said) = start("tw-keep7");
+        for _ in 0..2 {
+            see(&r, "tw-keep7", "blocked", "question");
+            r.fire_prompts(later());
+            see(&r, "tw-keep7", "working", "");
+        }
+        see(&r, "tw-keep7", "error", "");
+        assert_eq!(reports(&r), ["blocked", "blocked", "error"]);
+
+        // Another prompt right after the first has its own time.
+        let (r, _said) = start("tw-keep3");
+        see(&r, "tw-keep3", "blocked", "permission");
+        super::lock(&r.prompts).insert("tw-keep3".into(), 1);
+        see(&r, "tw-keep3", "working", "");
+        see(&r, "tw-keep3", "blocked", "question");
+        r.fire_prompts(crate::history::now_ms());
+        assert!(reports(&r).is_empty());
+
+        // What the tower can't read is reported as it comes, and so is one that ends at its prompt.
+        let (r, _said) = start("tw-keep4");
+        see(&r, "tw-keep4", "blocked", "");
+        assert_eq!((reports(&r), r.watches.watched("tw-keep4")), (vec!["blocked".to_string()], true));
+        let (r, _said) = start("tw-keep5");
+        see(&r, "tw-keep5", "blocked", "permission");
+        r.gone("tw-keep5");
+        r.fire_prompts(later());
+        assert_eq!(reports(&r), ["exited"]);
     }
 
     /// A side question's panel stands on a session's screen, and something of
