@@ -227,12 +227,19 @@ after 8 seconds:
 - its card is open again and says "Your answer didn't reach the session: …",
   with that answer among its choices, and the user is told once. It isn't
   typed again by itself. For another minute it may still turn up; the card
-  then closes with it, and a second answer from the card is only typed when
-  the first isn't there;
-- no card comes back when its question is over for another reason: the user
-  typed there themselves, the session asks something else by now, its
+  then closes with it. However long after that the user answers the card
+  again, the first answer is looked for once more, and the second is only
+  typed when the first isn't there;
+- no card comes back when the answer went in behind something that stood in
+  the input box already (half a line, a stray key): it is there, and counts
+  as in. The record says so;
+- none comes back either when its question is over for another reason: the
+  user typed there themselves, the session asks something else by now, its
   conversation was started anew (`/clear`), or it has ended. The record has
-  a line on it;
+  a line on it. A line counts as typed by the user only when that is sure.
+  With a doubt their card comes back: a line that still waits in the
+  session's queue, one that waited there since before the answer, or one
+  from before the tower last started;
 - nobody can tell for Codex, another machine, a `/command`, or a text Claude
   Code writes down in other words. The answer counts as in, and the record
   has a line that says so.

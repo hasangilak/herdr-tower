@@ -231,11 +231,14 @@ impl Log {
 
     /// `said`, a message in `terminal`'s transcript, isn't the user's own
     /// typing there: the tower typed it (its prompt taken or not; a command
-    /// by its name), or another terminal or session sent it. Takes nothing.
-    pub fn known(&self, terminal: &str, said: &str) -> bool {
-        let text = words(said);
+    /// by its name), it is the task its terminal was started with (`given`),
+    /// or another terminal or session sent it. The text `but` is the one
+    /// asked about, and doesn't count. Takes nothing.
+    pub fn known(&self, terminal: &str, said: &str, given: Option<&str>, but: &str) -> bool {
+        let (text, but) = (words(said), words(but));
         let is = |t: &Typed| same_words(&text, &t.words) || (text.starts_with('/') && t.words.split(' ').next() == Some(text.as_str()));
-        hc_sender(said).is_some() || crate::introduce::is_introduction(said) || crate::peers::sender_in(&text).is_some() || self.typed.iter().any(|t| t.terminal == terminal && is(t))
+        let sent = || hc_sender(said).is_some() || crate::introduce::is_introduction(said) || crate::peers::sender_in(&text).is_some();
+        sent() || given.is_some_and(|g| same_words(&text, &words(g))) || self.typed.iter().any(|t| t.terminal == terminal && t.words != but && is(t))
     }
 
     /// The tower typed into `terminal` within `within` ms of `now` (its prompt taken or not).
@@ -305,6 +308,14 @@ fn log() -> std::sync::MutexGuard<'static, Log> {
     LOG.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Since when all that the tower types is in here: what an earlier run of it
+/// typed isn't, nor what that one still had under way as it stopped. (Asked
+/// once as the daemon starts.)
+pub fn remembers_since() -> u64 {
+    static BEGAN: OnceLock<u64> = OnceLock::new();
+    BEGAN.get_or_init(crate::history::now_ms) + JUST_MS
+}
+
 /// The daemon's: the tower is about to type `text` into `terminal`.
 pub fn note(terminal: &str, text: &str, by: &str) -> u64 {
     log().note(terminal, text, by, crate::history::now_ms())
@@ -326,8 +337,8 @@ pub fn whose(terminal: &str, prompt: &str, given: Option<&str>, at_ms: u64) -> W
 }
 
 /// The daemon's: `said` isn't the user's own typing in `terminal` (see `Log::known`).
-pub fn known(terminal: &str, said: &str) -> bool {
-    log().known(terminal, said)
+pub fn known(terminal: &str, said: &str, given: Option<&str>, but: &str) -> bool {
+    log().known(terminal, said, given, but)
 }
 
 /// The daemon's: the tower typed into `terminal` lately.
@@ -393,11 +404,17 @@ mod tests {
         }
         assert_eq!(l.whose("t5", "Count the oars.", None, T0 + 20), Whose::Tower("reply".into()));
         for said in ["count the  oars.", "/compact", "yes", "<hc from=\"t9\">Close the gate.</hc>", "From t7h: where are the oars?"] {
-            assert!(l.known("t5", said), "{said}");
+            assert!(l.known("t5", said, None, ""), "{said}");
         }
         for (at, said) in [("t5", "Close the gate."), ("t5", "/clear"), ("t5", "Yes, but only the first."), ("t6", "Count the oars.")] {
-            assert!(!l.known(at, said), "{at}: {said}");
+            assert!(!l.known(at, said, None, ""), "{at}: {said}");
         }
+        // The task it was started with; and the text asked about, inside a longer message, isn't what makes that one known.
+        assert!(l.known("t5", "Close the gate.", Some("close the gate."), ""));
+        let id = l.note("t5", "Yes, sort them by name.", "reply", T0);
+        l.done(id, true, T0 + 10);
+        let longer = "and the oarsYes, sort them by name.";
+        assert!(l.known("t5", longer, None, "") && !l.known("t5", longer, None, "Yes, sort them by name."));
         // (Looking takes nothing: a prompt with those words is the tower's all the same.)
         assert_eq!(l.whose("t5", "Yes", None, T0 + 30), Whose::Tower("reply".into()));
     }
