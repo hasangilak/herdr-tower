@@ -420,11 +420,15 @@ pub struct Agenda {
     /// itself (at `tower tell decisions|results`). Off: nothing is sent
     /// again unasked; the brain hears of the failure and puts it to the user.
     pub retry_failed: bool,
+    /// Whether a task the tower handed out is finished is read in its
+    /// session's last message by a model (`crate::reading`), in the
+    /// background. Off: by the words the two share, as before.
+    pub read_claims: bool,
 }
 
 impl Default for Agenda {
     fn default() -> Self {
-        Self { retry_failed: true }
+        Self { retry_failed: true, read_claims: true }
     }
 }
 

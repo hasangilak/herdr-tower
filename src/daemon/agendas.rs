@@ -12,9 +12,14 @@
 //! more by itself (unless `[agenda] retry_failed = false` in config.toml);
 //! one that failed again after a retry is the user's to decide
 //! (`decisions`, kind `failed`).
+//!
+//! Whether a task the tower handed out is finished is read in its session's
+//! last message (`crate::reading`), by a thread of its own that nobody waits
+//! for (unless `[agenda] read_claims = false`).
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
@@ -24,6 +29,7 @@ use serde_json::json;
 use crate::agenda::{self, Action, Facts, FailedTask, Heard, HookFact, Ledger, Live, Probe, Reg, TaskEv};
 use crate::hc;
 use crate::protocol::Response;
+use crate::reading::{self, Says, ToRead};
 
 /// What the reconciler reads and acts through (set once at the daemon's start).
 #[derive(Clone)]
@@ -35,12 +41,18 @@ pub struct Ctx {
     pub decisions: super::decisions::Decisions,
 }
 
+/// What a session's message says of its task (`reading::read`; tests give their own).
+type Reader = Arc<dyn Fn(&ToRead) -> anyhow::Result<(Says, String)> + Send + Sync>;
+
 #[derive(Clone)]
 pub struct Agendas {
     ledger: Arc<Mutex<Ledger>>,
     path: PathBuf,
     wake: Arc<(Mutex<bool>, Condvar)>,
     ctx: Arc<OnceLock<Ctx>>,
+    reader: Reader,
+    /// The reader is at it: one message at a time.
+    reading: Arc<AtomicBool>,
 }
 
 static RUNNING: OnceLock<Agendas> = OnceLock::new();
@@ -120,6 +132,9 @@ impl Agendas {
             path,
             wake: Arc::new((Mutex::new(false), Condvar::new())),
             ctx: Arc::new(OnceLock::new()),
+            // (Tests never ask the model: `covered::ask_in`.)
+            reader: Arc::new(reading::read),
+            reading: Arc::default(),
         }
     }
 
@@ -249,10 +264,12 @@ impl Agendas {
         } else {
             vec![]
         };
-        let facts = if probes.is_empty() { BTreeMap::new() } else { gather(ctx, &probes) };
+        let mut facts = if probes.is_empty() { BTreeMap::new() } else { gather(ctx, &probes) };
         let quiet = crate::tell::level().quiet();
-        // `[agenda] retry_failed`, read each round: switching it needs no restart.
-        let retry = retries(quiet, &crate::config::Config::live().agenda);
+        // `[agenda]`, read each round: switching it needs no restart.
+        let cfg = crate::config::Config::live().agenda;
+        let retry = retries(quiet, &cfg);
+        facts.values_mut().for_each(|f| f.reads = cfg.read_claims);
         let (actions, failures, notes) = {
             let mut l = self.lock();
             let before = l.clone();
@@ -283,6 +300,51 @@ impl Agendas {
         // A failure's decision is over once its task is sent again, verified or dropped.
         let still = self.lock().failed_twice();
         ctx.decisions.sync_failed(&still);
+        if cfg.read_claims {
+            self.read_soon();
+        }
+    }
+
+    /// The messages that wait to be read, on a thread of their own (one at
+    /// most): the reconciler goes on meanwhile.
+    fn read_soon(&self) {
+        if self.reading.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        /// Free again however the thread ends.
+        struct Free(Arc<AtomicBool>);
+        impl Drop for Free {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+        let (me, free) = (self.clone(), Free(self.reading.clone()));
+        let _ = thread::Builder::new().name("agenda-reader".into()).spawn(move || {
+            let _free = free;
+            me.read_due(&|| crate::config::Config::live().agenda.read_claims);
+        });
+    }
+
+    /// Reads each message that waits for it, one after another, while `on`.
+    /// The ledger is free while the model reads.
+    fn read_due(&self, on: &dyn Fn() -> bool) {
+        while on() {
+            let Some(r) = self.lock().next_to_read(now_ms()) else { return };
+            let got = (self.reader)(&r);
+            match &got {
+                Ok((says, why)) => eprintln!("[agenda] {}: read in its last message: {says:?} ({why})", r.task),
+                Err(e) => eprintln!("[agenda] {}: its last message couldn't be read: {e:#}", r.task),
+            }
+            let state = {
+                let mut l = self.lock();
+                let state = l.was_read(&r, got, now_ms());
+                self.save(&l);
+                state
+            };
+            if state == Some(agenda::TaskState::Verified) {
+                self.kick();
+            }
+        }
     }
 
     /// A task failed. The first time, the tower sends it once more by itself
@@ -563,7 +625,7 @@ fn gather(ctx: &Ctx, probes: &[Probe]) -> BTreeMap<String, Facts> {
         let screen = (p.look && working)
             .then(|| hc::run(&["read", &session, "--lines", "30"]).ok().filter(|o| o.code == 0).map(|o| agenda::screen_hash(&o.stdout)))
             .flatten();
-        out.insert(p.task.clone(), Facts { queue, live: Some(live), hook, question, screen });
+        out.insert(p.task.clone(), Facts { queue, live: Some(live), hook, question, screen, ..Default::default() });
     }
     out
 }
@@ -572,6 +634,64 @@ fn gather(ctx: &Ctx, probes: &[Probe]) -> BTreeMap<String, Facts> {
 mod tests {
     use super::retries;
     use crate::agenda::{FailedTask, Ledger, Reg, Tag, TaskEv};
+
+    /// Reading holds nothing up: the ledger is free while the model reads,
+    /// one message is read at a time, and turned off nothing is.
+    #[test]
+    fn messages_are_read_one_by_one_with_the_ledger_free() {
+        use crate::agenda::{Facts, HookFact, Live, QueueFact, TaskState};
+        use crate::hc::SessionStatus;
+        use crate::reading::{Says, ToRead};
+        use std::sync::{Arc, Mutex};
+
+        assert!(crate::config::Config::default().agenda.read_claims, "on unless the user says otherwise");
+        let off: crate::config::Config = toml::from_str("[agenda]\nread_claims = false\n").unwrap();
+        assert!(!off.agenda.read_claims && off.agenda.retry_failed);
+
+        let dir = std::env::temp_dir().join(format!("herder-tower-agenda-reader-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut a = super::Agendas::at(dir.join("agendas.json"));
+        let now = super::now_ms();
+        let tasks: Vec<String> = {
+            let mut l = a.lock();
+            let agenda = l.open("get the harbour ready", "", "user", 0, &[], now);
+            (1..=3u64)
+                .map(|i| {
+                    let reg = Reg { queue_id: i, session: format!("t{i}"), name: format!("s{i}"), text: format!("Paint shed {i}"), tag: Tag { agenda: Some(agenda.clone()), ..Default::default() }, session_space: None };
+                    let task = l.register(&reg, &Default::default(), now).unwrap().task;
+                    let queue = QueueFact::Delivered { session: format!("t{i}"), at_ms: now, turn_before: Some(1), taken: true, finished: false, next_ms: None };
+                    let live = Live::Here { status: SessionStatus::Idle, created_ms: Some(1), turn: Some(2), name: format!("s{i}"), space: None };
+                    let hook = HookFact { state: SessionStatus::Done, event: "stop".into(), event_ms: now + 9, prompt_ms: now + 1, said: format!("Shed {i} is painted."), said_ms: now + 9, ..Default::default() };
+                    l.step(&[(task.clone(), Facts { queue, live: Some(live), hook: Some(hook), reads: true, ..Default::default() })].into(), now + 10);
+                    task
+                })
+                .collect()
+        };
+        let read: Arc<Mutex<Vec<String>>> = Arc::default();
+        let (seen, ledger) = (read.clone(), a.ledger.clone());
+        a.reader = Arc::new(move |r: &ToRead| {
+            assert!(ledger.try_lock().is_ok(), "the ledger waits for the model");
+            seen.lock().unwrap().push(r.said.clone());
+            match r.said.as_str() {
+                "Shed 1 is painted." => Ok((Says::Finished, "painted".into())),
+                "Shed 2 is painted." => anyhow::bail!("no answer"),
+                _ => Ok((Says::Part, "the door".into())),
+            }
+        });
+        a.read_due(&|| false);
+        assert!(read.lock().unwrap().is_empty(), "switched off: nothing is read");
+        a.read_due(&|| true);
+        assert_eq!(*read.lock().unwrap(), ["Shed 1 is painted.", "Shed 2 is painted.", "Shed 3 is painted."]);
+        a.read_due(&|| true);
+        assert_eq!(read.lock().unwrap().len(), 3, "each once, the unanswered one only later");
+        // On disk, as after every change.
+        let kept = Ledger::load_from(&a.path);
+        let states: Vec<TaskState> = tasks.iter().map(|t| kept.task(t).unwrap().state).collect();
+        assert_eq!(states, [TaskState::Verified, TaskState::DoneClaimed, TaskState::DoneClaimed]);
+        assert_eq!(kept.task(&tasks[2]).unwrap().claim_line(), "a part is still to come: the door");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// `[agenda] retry_failed = false`: a failed task is not sent again by
     /// the tower; the brain hears of it from the ledger's note instead.

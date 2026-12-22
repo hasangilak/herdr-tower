@@ -455,7 +455,8 @@ pub enum AgendaState { Open, Done, Closed, Abandoned }
 | queued, running, blocked, stalled | the session works (Herdr, hooks) | running |
 | any open | the session is blocked (dialog), or its turn ends asking the user | blocked |
 | any open | its turn ends with a message (Stop hook); another instruction went in after it | done-claimed |
-| done-claimed | the message says it's done and names what it was asked | verified |
+| done-claimed, handed out by the tower | the message, read by a model, says all of it is finished (`reading::Says::Finished`) | verified |
+| done-claimed, handed out, `[agenda] read_claims = false` | the message says it's done and names what it was asked | verified |
 | any open | `tower job done`, `tower agenda verify` | verified |
 | any but verified, abandoned | it says it couldn't, StopFailure (but at the account's usage limit: see below), `tower job failed`, `tower agenda fail` | failed |
 | any open | its turn ends at its account's usage limit (StopFailure, read as `limited`) | as it was: not judged while its session moves to another account or waits for one (`daemon::failover::holds`); its next turn there decides |
@@ -478,6 +479,28 @@ receipt.
 The words a turn ends with count only for a task that went in before that
 turn began. The user's answer on a card waits while its session works; it
 becomes their request there as it is typed in, not as they tap.
+
+**Reading the claim** (`src/reading.rs`; `[agenda] read_claims`, on by
+default). What a session says at the end of a turn is read beside the task
+it was handed, by the model the tower reads other messages with
+(`Ledger::next_to_read`, `was_read`), on a thread of its own: the
+reconciler and the sessions never wait for it, and the ledger isn't locked
+meanwhile. The answer is one of four:
+
+| It says | The task |
+|---|---|
+| finished | verified |
+| part: some of it is still to come | done-claimed, and each later message of the session is read for it too, also after another instruction went in (what that turn asks or couldn't do is not this task's). The space's tower gets one note only when nothing has followed for 30 minutes with the session at rest (`GRACE_PART_MS`) |
+| other: about different work | done-claimed; one note after 3 minutes; later messages are read as well |
+| unsure, or no answer in two tries | done-claimed; one note after 3 minutes |
+
+An answer about a message that isn't the session's last any more, or about a
+task settled or sent again meanwhile, says nothing. A session that ends with
+a part still to come leaves the task stalled. A task that is in trouble only
+by what was read (`Task::towers_own`) is the space's tower's to settle: its
+one note never shares a line with anything else, nothing is said aloud, it is
+never in a reminder, never sent again by itself and never a decision. What
+the user typed themselves isn't read.
 
 Refused moves are values (`Refused::Same`, `Settled`, `NotNow`): once a
 task is failed, verified or abandoned, what its session does next is the

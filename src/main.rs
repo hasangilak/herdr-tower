@@ -69,6 +69,7 @@ mod pressed;
 mod prs;
 mod prscore;
 mod questions;
+mod reading;
 mod reviews;
 mod running;
 mod screenshots;
@@ -3623,7 +3624,7 @@ fn agenda_cmd(action: &str, args: &[String], all: bool, force: bool, title: Opti
                 let t: agenda::Task = serde_json::from_value(r["task"].clone()).unwrap_or_default();
                 let why = match t.state {
                     agenda::TaskState::Blocked => t.question.clone(),
-                    agenda::TaskState::DoneClaimed => format!("said: {}", t.said),
+                    agenda::TaskState::DoneClaimed => t.claim_line(),
                     _ => t.why.clone(),
                 };
                 println!(
