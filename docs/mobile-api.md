@@ -1923,7 +1923,7 @@ before.
   "program": "claude",               // or "codex"
   "model": "claude-opus-5-5",        // the setting
   "effort": "high",                  // low | medium | high | xhigh | max
-  "choices": {"models": [{"id": "claude-fable-5-2", "label": "Fable 5.2"}, {"id": "claude-opus-5-5", "label": "Opus 5.5"},
+  "choices": {"models": [{"id": "claude-fable-5-2", "label": "Fable 5.2"}, {"id": "claude-opus-5-6", "label": "Opus 5.6"}, {"id": "claude-opus-5-5", "label": "Opus 5.5"},
                          {"id": "claude-sonnet-5-5", "label": "Sonnet 5.5"}, {"id": "claude-haiku-5-5", "label": "Haiku 5.5"}],
               "efforts": ["low", "medium", "high", "xhigh", "max"]},
   "running": [{"brain": "tower", "space": null, "address": "t7", "model": "sonnet", "effort": "medium", "restart": true}],

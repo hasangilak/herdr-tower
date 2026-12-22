@@ -35,6 +35,7 @@ tower up --show     # ... and show the brain in a Herdr tab
 tower up --no-orb   # ... without the orb
 tower down          # stop the voice and the brains (the orb stays, faded: click it to start again)
 tower model [<model>] [--effort <level>] [--restart]   # what the tower's brains run on (default: claude-opus-5-5 at high effort); a change applies when a brain restarts
+tower session-model [<model>|default] [--effort <level>|default]   # what the sessions the tower opens start on (default: claude-opus-5-6 at xhigh effort)
 tower mute on|off|toggle|status   # the tower says nothing, on the Mac or a phone; cards and replies still appear (kept across restarts)
 tower mac-voice on|off|toggle|status   # play everything it says on this Mac, never on a phone (full window: Settings > Voice; kept in config.toml)
 tower tell [decisions|results|everything]   # how much it tells you: what you must decide (the default), also a receipt per finished request, or every note as before
@@ -663,7 +664,7 @@ started on one model and effort, chosen in the full window's Settings
 
 ```sh
 tower model                                  # the setting, what each running brain was started with, whether a restart is needed
-tower model claude-fable-5-2 --effort high   # claude-fable-5-2, claude-opus-5-5, claude-sonnet-5-5, claude-haiku-5-5, or any name the program takes
+tower model claude-fable-5-2 --effort high   # claude-fable-5-2, claude-opus-5-6, claude-opus-5-5, claude-sonnet-5-5, claude-haiku-5-5, or any name the program takes
 tower model --effort xhigh                   # low | medium | high | xhigh | max
 tower model claude-sonnet-5-5 --restart      # ... and restart the brains now (each starts a new conversation)
 ```
@@ -680,6 +681,27 @@ environment, so a change applies when a brain restarts (`tower model
 `codex_model`, `codex_effort` and `codex_args`, and `tower model` only
 reports that. (A config.toml from before this that still has `claude_model`
 or `claude_effort` keeps what those say until `[brains]` says otherwise.)
+
+**The sessions' model.** Every Claude session the tower opens has a setting
+of its own, apart from the brains': `tower start`, `tower launch`, `tower
+dispatch`, reviewers, bug spaces' sessions and the planner start on Opus 5.6
+at `xhigh` effort unless you choose otherwise, in Settings ("Sessions'
+model", beside "Tower's model") or with `tower session-model`:
+
+```sh
+tower session-model                                   # the setting
+tower session-model claude-fable-5-2 --effort high    # for every session started from now on
+tower session-model default --effort default          # each account's own model and effort
+tower start --model sonnet --effort low --name x "…"  # this one only (tower launch takes both too)
+```
+
+It is `[sessions] model` and `effort` in config.toml, and goes in as `claude
+--model <model> --effort <level>` when the session starts, for that session
+only: `/model` and `/effort` are never typed into one, and no account's
+default changes. One that runs keeps what it was started on, also when the
+tower resumes it or moves it to another account. In a dispatch, a task's
+`"model"` and `"effort"` are for the new session it gets: with a
+`"session"` that runs already they are refused.
 
 ### Claude accounts
 
@@ -1405,6 +1427,7 @@ tower sessions [<t>]                 # what each agent session's hooks said: pro
 tower introduce [<space>] [--dry-run]  # the Claude sessions of a space, told who the others are (done by itself as one joins)
 tower hooks install|remove|status    # the hooks that let the tower see every Claude Code and Codex session
 tower model [<model>] [--effort <level>] [--restart] [--json]   # the model and effort the tower's brains are started on
+tower session-model [<model>|default] [--effort <level>|default] [--json]   # the model and effort the sessions the tower opens are started on
 tower restart [--brain]              # stop and start the voice (the brains keep running); --brain: restart the brains too
 tower status                         # the daemon's state (the brains that run are under `brains`)
 tower doctor                         # check the setup

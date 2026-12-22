@@ -769,8 +769,9 @@ mod tests {
         for text in [&loud, &quiet] {
             assert!(text.contains("## Each space has a tower of its own") && text.contains("a terminal named `tower-<space>`"));
             assert!(text.contains("`tower queue tower-<space> \"<what>\"`") && text.contains("Never start, stop or restart a tower yourself"));
-            assert!(text.contains("tower model <claude-fable-5-2|claude-opus-5-5|claude-sonnet-5-5|claude-haiku-5-5> [--effort <low|medium|high|xhigh|max>]"));
+            assert!(text.contains("tower model <claude-fable-5-2|claude-opus-5-6|claude-opus-5-5|claude-sonnet-5-5|claude-haiku-5-5> [--effort <low|medium|high|xhigh|max>]"));
             assert!(text.contains("in the panel's Settings (\"Tower's model\")") && text.contains("Never type `/model` or `/effort` into a tower"));
+            assert!(text.contains("tower session-model <model> [--effort <level>]") && text.contains("Never type `/model` or `/effort` into a session"));
             assert!(text.contains("the message names it"), "a brain reads its own file again, whichever it is");
         }
         // A space is a mission with an end: launched in one command, closed only on the user's word.

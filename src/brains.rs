@@ -40,8 +40,8 @@ pub const DEFAULT_MODEL: &str = "claude-opus-5-5";
 pub const DEFAULT_EFFORT: &str = "high";
 
 /// The models the picker offers: the name the program takes, and what to call it.
-pub const MODELS: [(&str, &str); 4] =
-    [("claude-fable-5-2", "Fable 5.2"), ("claude-opus-5-5", "Opus 5.5"), ("claude-sonnet-5-5", "Sonnet 5.5"), ("claude-haiku-5-5", "Haiku 5.5")];
+pub const MODELS: [(&str, &str); 5] =
+    [("claude-fable-5-2", "Fable 5.2"), ("claude-opus-5-6", "Opus 5.6"), ("claude-opus-5-5", "Opus 5.5"), ("claude-sonnet-5-5", "Sonnet 5.5"), ("claude-haiku-5-5", "Haiku 5.5")];
 
 /// The effort levels, lowest first.
 pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
@@ -330,6 +330,20 @@ fn arg_value(args: &[String], flag: &str) -> Option<String> {
     found
 }
 
+/// `args` without any `--model` or `--effort` of their own.
+pub fn without_model(args: &[String]) -> Vec<String> {
+    let mut out = vec![];
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == "--model" || a == "--effort" {
+            it.next();
+        } else if !a.starts_with("--model=") && !a.starts_with("--effort=") {
+            out.push(a.clone());
+        }
+    }
+    out
+}
+
 /// The command a brain called `name` is started with, by which program
 /// `which` is (`claude` or `codex`). `dir`: its folder; `tower`: this
 /// program, for Codex's hook. For Claude Code, the model and effort of
@@ -469,7 +483,7 @@ pub struct Running {
 }
 
 /// "Opus 5.5 at high effort", "sonnet", "its program's own model".
-fn on(model: Option<&str>, effort: Option<&str>) -> String {
+pub fn on(model: Option<&str>, effort: Option<&str>) -> String {
     match (model.map(label), effort) {
         (Some(m), Some(e)) => format!("{m} at {e} effort"),
         (Some(m), None) => m,

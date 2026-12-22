@@ -2327,7 +2327,8 @@ pub fn tower_env() -> Vec<(String, String)> {
 /// The planner's command line: `env` (this plan's id, and the tower's
 /// folders when they are not the usual ones) then `cca <the default
 /// account>` (or plain `claude` without the accounts mod), named
-/// `tower-planner`, on the brains' model and effort, with its first task.
+/// `tower-planner`, on the sessions' model and effort (`[sessions] model`),
+/// not the towers' own, with its first task.
 pub fn argv(p: &Plan, cfg: &crate::config::Config, cca: Option<&str>, account: Option<&str>, tower: &str, env: &[(String, String)]) -> Result<Vec<String>> {
     let mut a: Vec<String> = vec!["env".into(), "-u".into(), "CLAUDECODE".into(), "-u".into(), "CLAUDE_CODE_ENTRYPOINT".into()];
     if cca.is_none() || account.is_none() {
@@ -2336,8 +2337,13 @@ pub fn argv(p: &Plan, cfg: &crate::config::Config, cca: Option<&str>, account: O
     }
     a.push(format!("{ENV_PLAN}={}", p.id));
     a.extend(env.iter().map(|(k, v)| format!("{k}={v}")));
-    // Its model and effort are the brains' (`tower model`), as a brain's are.
-    let brain = crate::brains::argv("claude", &planner_name(&p.id), &p.dir, tower, cfg)?;
+    // Started as a brain is, but on the sessions' model and effort (`tower session-model`):
+    // neither the brains' setting nor a model in the brain's own arguments is the planner's.
+    let mut cfg = cfg.clone();
+    let (model, effort) = cfg.sessions.runs_on();
+    (cfg.brains.model, cfg.brains.effort) = (model.unwrap_or_default(), effort.unwrap_or_default());
+    cfg.claude_args = crate::brains::without_model(&cfg.claude_args);
+    let brain = crate::brains::argv("claude", &planner_name(&p.id), &p.dir, tower, &cfg)?;
     match (cca, account) {
         (Some(cca), Some(acc)) => a.extend([cca.to_string(), acc.to_string()]),
         _ => a.push("claude".into()),
@@ -3486,16 +3492,22 @@ mod tests {
             assert!(deny.contains(&d), "{d}: {deny:?}");
         }
         assert_eq!(s["permissions"]["additionalDirectories"], json!(["/w/eyz/eyzflow"]));
-        // Its command line: the plan's id and the tower's own folders in its environment, the default account, the brains' model.
+        // Its command line: the plan's id and the tower's own folders in its environment, the default account, the sessions' model.
         let mut b = Book::default();
         let (p, _) = b.add(Form::Page, "t", draft(), |id| PathBuf::from(format!("/s/{id}")), 1);
         let mut cfg = crate::config::Config::default();
-        cfg.brains.model = "claude-opus-5-5".into();
-        cfg.brains.effort = "high".into();
+        // (The brains' own model, by its setting or by their arguments, isn't the planner's.)
+        cfg.brains.model = "claude-haiku-5-5".into();
+        cfg.brains.effort = "low".into();
+        cfg.claude_args = ["--model", "sonnet", "--effort=max", "--verbose"].map(String::from).to_vec();
         let env = vec![("HERDER_TOWER_STATE".to_string(), "/sb/state".to_string())];
         let a = argv(&p, &cfg, Some("/bin/cca"), Some("default"), "/bin/tower", &env).unwrap();
         let at = a.iter().position(|w| w == "/bin/cca").unwrap();
-        assert_eq!(&a[at..at + 8], ["/bin/cca", "default", "-n", planner_name(&p.id).as_str(), "--model", "claude-opus-5-5", "--effort", "high"]);
+        assert_eq!(&a[at..a.len() - 1], ["/bin/cca", "default", "-n", planner_name(&p.id).as_str(), "--model", "claude-opus-5-6", "--effort", "xhigh", "--verbose"]);
+        cfg.sessions.model = "claude-fable-5-2".into();
+        cfg.sessions.effort = "default".into();
+        let b = argv(&p, &cfg, Some("/bin/cca"), Some("default"), "/bin/tower", &env).unwrap();
+        assert_eq!(&b[at..b.len() - 1], ["/bin/cca", "default", "-n", planner_name(&p.id).as_str(), "--model", "claude-fable-5-2", "--verbose"], "the setting's; the account's own effort");
         assert!(a[..at].contains(&"HERDER_TOWER_PLAN=p1".to_string()) && a[..at].contains(&"HERDER_TOWER_STATE=/sb/state".to_string()), "{a:?}");
         assert!(!a.contains(&"CLAUDE_CONFIG_DIR".to_string()), "cca picks the account's folder itself");
         assert!(a.last().unwrap().starts_with("[plan p1] Read instructions.md"));

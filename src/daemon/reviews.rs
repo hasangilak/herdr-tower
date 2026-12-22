@@ -1237,6 +1237,8 @@ mod tests {
             .map(String::from)
             .to_vec();
         assert_eq!(&args[..want.len()], &want[..], "{args:?}");
+        // It names no model: `tower start` gives it the sessions' (`[sessions] model`).
+        assert!(!args.iter().any(|a| a == "--model" || a == "--effort"), "{args:?}");
         let task = args.last().unwrap();
         assert!(task.contains("You are the reviewer of PR #12 in o/app") && task.contains("CRITICAL issues only") && task.contains("tower queue t3"), "{task}");
         assert!(task.contains("The space's goal: \"Fix the login redirect\""));

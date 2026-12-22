@@ -2069,7 +2069,7 @@ mod tests {
         );
         assert_eq!(
             (m["choices"]["models"].as_array().map(Vec::len), m["choices"]["efforts"].as_array().map(Vec::len), &m["restarted"]),
-            (Some(4), Some(5), &json!([]))
+            (Some(crate::brains::MODELS.len()), Some(5), &json!([]))
         );
         for k in ["running", "restart_needed", "locked_by_args", "locked", "says"] {
             assert!(m.get(k).is_some(), "the report has {k}");

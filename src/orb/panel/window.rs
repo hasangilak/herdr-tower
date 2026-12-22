@@ -202,6 +202,9 @@ pub(super) struct FullUi {
     pub space_tower: Option<bool>,
     /// The brains' model and effort as just chosen here, until the state says them too.
     pub model: Option<(Option<String>, Option<String>)>,
+    /// The sessions' model and effort just chosen, likewise (`tower session-model`): its own,
+    /// so neither card's choice is ever taken for the other's.
+    pub session_model: Option<(Option<String>, Option<String>)>,
     /// The sidebar's open spaces in the order they keep while the window is
     /// up (`side_order`): a card or a session at work doesn't move a row.
     pub side_order: Vec<String>,
@@ -277,6 +280,7 @@ impl FullUi {
             resize: None,
             space_tower: None,
             model: None,
+            session_model: None,
             side_order: vec![],
             settings_scroll: scroll.clone(),
             launch_scroll: gpui::ScrollHandle::new(),
