@@ -394,7 +394,7 @@ fn toggle_mac_voice(cx: &mut App) {
 fn tower(args: &'static [&'static str], cx: &mut App) {
     cx.background_executor()
         .spawn(async move {
-            match Command::new(config::tower_bin()).args(args).stdin(Stdio::null()).output() {
+            match crate::peers::pressed(Command::new(config::tower_bin()).args(args)).stdin(Stdio::null()).output() {
                 Ok(o) if o.status.success() => true,
                 Ok(o) => {
                     let msg = String::from_utf8_lossy(if o.stderr.is_empty() { &o.stdout } else { &o.stderr }).trim().to_string();

@@ -28,6 +28,13 @@
 //!     A `pull_request` run is a PR's check, never dev's deploy; nor a run
 //!     whose job that says deploy was skipped or failed (`deploy_ran`).
 //!
+//! For each open release PR, what goes out with it (`crate::to_prod`, on its
+//! merge card): the commits between prod and its head (`gh api
+//! repos/<repo>/compare/<prod>...<head>`, page by page, once per pair of
+//! commits) and the PR each commit on dev's own line is the merge of (`gh
+//! api repos/<repo>/commits/<sha>/pulls`, once; one that has none is asked
+//! about again after ten minutes).
+//!
 //! What can't change (a commit in another's history, a merged PR's merge
 //! commit) is kept in `releases-cache.json` in the state folder, so a
 //! restart starts warm: its first refresh asks only what is new.
@@ -45,6 +52,7 @@ use serde_json::Value;
 use super::state::Shared;
 use crate::prs::{Pr, Prs};
 use crate::releases::{self, Deployed, Git, ReleasePr};
+use crate::to_prod::{self, GoesOut, Merge as MergeOf, Range};
 
 /// How often the tracks are worked out again.
 const EVERY: Duration = Duration::from_secs(90);
@@ -54,6 +62,10 @@ const FOLLOW_MS: u64 = 14 * 24 * 3_600_000;
 const KEEP: usize = 5_000;
 /// A repo's deploy workflows are looked for again after this long.
 const FLOWS_MS: u64 = 3_600_000;
+/// A commit GitHub knew no merged PR for is asked about again after this long.
+const NO_PR_MS: u64 = 10 * 60_000;
+/// How many pages of a hundred commits a release is read for.
+const PAGES: usize = 30;
 
 /// What is kept across restarts: answers that can't change.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -81,6 +93,12 @@ pub struct Github {
     flows: Mutex<HashMap<String, (u64, Vec<(u64, String)>)>>,
     /// (repo, run): its deploy ran (`deploy_ran`), once its jobs were read.
     ran: Mutex<HashMap<(String, u64), bool>>,
+    /// (repo, prod's commit, a release's head): the commits between them.
+    ranges: Mutex<HashMap<(String, String, String), Arc<Range>>>,
+    /// (repo, commit): the PR it is the merge of, and when that was asked.
+    origins: Mutex<HashMap<(String, String), (Option<MergeOf>, u64)>>,
+    /// The account `gh` is signed in with.
+    me: Mutex<String>,
     /// Something new to write.
     dirty: Mutex<bool>,
 }
@@ -94,6 +112,7 @@ fn gh_text(bin: &Path, args: &[&str]) -> Option<String> {
     if !out.status.success() {
         return None;
     }
+    crate::prs::answered(bin);
     String::from_utf8(out.stdout).ok()
 }
 
@@ -157,6 +176,9 @@ impl Github {
             tips: Mutex::new(HashMap::new()),
             flows: Mutex::new(HashMap::new()),
             ran: Mutex::new(HashMap::new()),
+            ranges: Mutex::new(HashMap::new()),
+            origins: Mutex::new(HashMap::new()),
+            me: Mutex::new(String::new()),
             dirty: Mutex::new(false),
         }
     }
@@ -366,6 +388,72 @@ impl Github {
     }
 }
 
+impl Github {
+    /// The commits between `repo`'s branch `prod` and `head`, all of them.
+    fn range(&self, repo: &str, prod: &str, head: &str) -> Result<Arc<Range>, String> {
+        let page = |n: usize| gh_json(&self.gh, &["api", &format!("repos/{repo}/compare/{prod}...{head}?per_page=100&page={n}")]).ok_or("GitHub didn't answer");
+        let mut r = Range { head: head.into(), ..Default::default() };
+        // The first page says where prod is now: read before against that, it is known.
+        let mut got = r.add(&page(1)?).ok_or("GitHub's answer has no commits")?;
+        let k = (repo.to_string(), r.prod.clone(), head.to_string());
+        if let Some(r) = lock(&self.ranges).get(&k) {
+            return Ok(r.clone());
+        }
+        let mut n = 1;
+        while got == 100 && !r.whole() && n < PAGES {
+            n += 1;
+            got = r.add(&page(n)?).ok_or("prod moved while it was read")?;
+        }
+        let r = Arc::new(r);
+        if r.whole() {
+            let mut kept = lock(&self.ranges);
+            // Each push and each release makes another: only the last few are asked for again.
+            if kept.len() >= 50 {
+                kept.clear();
+            }
+            kept.insert(k, r.clone());
+        }
+        Ok(r)
+    }
+
+    /// The PR that `sha` is the merge commit of. Err: GitHub didn't say.
+    fn merge_at(&self, repo: &str, sha: &str, now: u64) -> Result<Option<MergeOf>, String> {
+        let k = (repo.to_string(), sha.to_string());
+        if let Some((m, _)) = lock(&self.origins).get(&k).filter(|(m, at)| m.is_some() || now.saturating_sub(*at) < NO_PR_MS) {
+            return Ok(m.clone());
+        }
+        let v = gh_json(&self.gh, &["api", &format!("repos/{repo}/commits/{sha}/pulls?per_page=100")]).filter(Value::is_array);
+        let m = MergeOf::from_gh(&v.ok_or_else(|| format!("GitHub didn't say which PR {} is from", sha.chars().take(7).collect::<String>()))?, sha);
+        lock(&self.origins).insert(k, (m.clone(), now));
+        Ok(m)
+    }
+
+    /// The account `gh` is signed in with; "": it couldn't be told.
+    fn me(&self) -> String {
+        let mut me = lock(&self.me);
+        if me.is_empty() {
+            *me = gh_json(&self.gh, &["api", "user"]).and_then(|v| v["login"].as_str().map(String::from)).unwrap_or_default();
+        }
+        me.clone()
+    }
+
+    /// What goes out with the release PR `p`, `all` being the PRs the tower has. Err: why it can't be told.
+    pub fn goes_out(&self, p: &Pr, all: &[Pr], now: u64) -> Result<GoesOut, String> {
+        let range = self.range(&p.repo, &p.base, &p.head_sha)?;
+        // Dev's own line, a few at a time; the rest finds them known.
+        let line: Vec<&str> = range.line().iter().map(|c| c.sha.as_str()).collect();
+        if !line.is_empty() {
+            thread::scope(|s| {
+                for part in line.chunks(line.len().div_ceil(8)) {
+                    s.spawn(move || part.iter().for_each(|sha| drop(self.merge_at(&p.repo, sha, now))));
+                }
+            });
+        }
+        let changes = range.changes(&|sha| self.merge_at(&p.repo, sha, now))?;
+        Ok(to_prod::goes_out(&p.repo, &p.head, &range, &changes, all, &self.me()))
+    }
+}
+
 impl Git for Github {
     fn contains(&self, repo: &str, commit: &str, tip: &str) -> Option<bool> {
         if commit == tip {
@@ -389,7 +477,11 @@ pub struct Releases {
     prs: Prs,
     shared: Shared,
     github: Arc<Github>,
+    held: Arc<Held>,
 }
+
+/// Since when the dev of a repo is held, and why (`dev_health::Hold`): (repo, its dev).
+type Held = dyn Fn(&str, &str) -> Option<crate::dev_health::Hold> + Send + Sync;
 
 /// Where the daemon keeps what GitHub said that can't change.
 pub fn cache_path() -> PathBuf {
@@ -399,7 +491,12 @@ pub fn cache_path() -> PathBuf {
 impl Releases {
     /// `cache`: the file what can't change is kept in (none: in memory only).
     pub fn new(prs: Prs, shared: Shared, gh: PathBuf, cache: Option<PathBuf>) -> Releases {
-        Releases { prs, shared, github: Arc::new(Github::new(gh, cache)) }
+        Releases { prs, shared, github: Arc::new(Github::new(gh, cache)), held: Arc::new(|_, _| None) }
+    }
+
+    pub fn with_held(mut self, held: impl Fn(&str, &str) -> Option<crate::dev_health::Hold> + Send + Sync + 'static) -> Releases {
+        self.held = Arc::new(held);
+        self
     }
 
     /// Works the tracks out again from now on, every 90 seconds.
@@ -408,9 +505,24 @@ impl Releases {
         let _ = thread::Builder::new().name("releases".into()).spawn(move || {
             loop {
                 me.refresh();
+                me.say_what_goes_out(crate::history::now_ms());
                 thread::sleep(EVERY);
             }
         });
+    }
+
+    /// What goes out with each open release PR, worked out now and kept on it.
+    pub fn say_what_goes_out(&self, now: u64) {
+        let all = self.prs.list();
+        for p in all.iter().filter(|p| p.open() && !p.head_sha.is_empty() && ReleasePr::is_release(&p.head, &p.base)) {
+            let out = match self.github.goes_out(p, &all, now) {
+                Ok(o) => o,
+                // GitHub not answering once doesn't undo what it said of this very head.
+                Err(_) if p.goes_out.as_ref().is_some_and(|o| o.sha == p.head_sha && o.unread.is_empty()) => continue,
+                Err(why) => GoesOut::unread(&p.head_sha, &why),
+            };
+            self.prs.set_goes_out(&p.key(), out);
+        }
     }
 
     /// Every space's track, worked out now and shown in the state.
@@ -468,7 +580,12 @@ impl Releases {
         let mut spaces: Vec<String> = prs.iter().filter_map(|p| p.space.clone()).collect();
         spaces.sort_by_key(|s| s.to_lowercase());
         spaces.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
-        let out: BTreeMap<String, Value> = spaces.iter().map(|s| (s.clone(), releases::track(s, &prs, &rels, &deployed, &*self.github, now).view(now))).collect();
+        let track = |s: &String| {
+            let mut t = releases::track(s, &prs, &rels, &deployed, &*self.github, now);
+            t.repos.iter_mut().for_each(|r| r.held = (self.held)(&r.repo, &r.dev));
+            t.view(now)
+        };
+        let out: BTreeMap<String, Value> = spaces.iter().map(|s| (s.clone(), track(s))).collect();
         self.github.save();
         let v = serde_json::to_value(&out).unwrap_or_default();
         self.shared.update(|s| s.releases = v.clone());
@@ -610,7 +727,7 @@ mark() {{ printf %s "$1" | LC_ALL=C tr -c 'A-Za-z0-9._-' '_'; }}
 if [ "$1 $2" = "pr list" ]; then all="$*"; r="${{all##*--repo }}"; f="$D/list-$(mark "${{r%% *}}").json"; [ -f "$f" ] && cat "$f" || echo '[]'; exit 0; fi
 if [ "$1" = api ]; then
   case "$2" in
-    */compare/*) r="${{2##*/}}"; a="${{r%%...*}}"; b="${{r##*...}}"; if git -C '{}' merge-base --is-ancestor "$a" "$b"; then echo '{{"status":"ahead"}}'; else echo '{{"status":"diverged"}}'; fi; exit 0 ;;
+    */compare/*) f="$D/api/$(mark "$2")"; [ -f "$f" ] && {{ cat "$f"; exit 0; }}; r="${{2##*/}}"; a="${{r%%...*}}"; b="${{r##*...}}"; if git -C '{}' merge-base --is-ancestor "$a" "$b"; then echo '{{"status":"ahead"}}'; else echo '{{"status":"diverged"}}'; fi; exit 0 ;;
     *) f="$D/api/$(mark "$2")"; [ -f "$f" ] && {{ cat "$f"; exit 0; }} ;;
   esac
 fi
@@ -628,6 +745,89 @@ echo "fake gh: $*" >&2; exit 1
     fn answer(gh: &Path, path: &str, body: impl ToString) {
         let file: String = path.chars().map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c } else { '_' }).collect();
         std::fs::write(gh.with_file_name("api").join(file), body.to_string()).unwrap();
+    }
+
+    /// What goes out with an open release PR, from GitHub's answers to its card.
+    #[test]
+    fn a_release_prs_card_says_whose_work_goes_out_with_it() {
+        use crate::to_prod::tests::{followed, page};
+        let gh = deploys_gh("goes-out", Path::new("/nonexistent"));
+        let api = "repos/o/shop";
+        let compare = |head: &str, n: usize| format!("{api}/compare/main...{head}?per_page=100&page={n}");
+        // 101 commits, on two pages: #1 of a session here with the 98 commits it brought, #2 of teammate-a, and a push.
+        let names: Vec<String> = (0..98).map(|i| format!("b{i}")).collect();
+        let parents: Vec<[&str; 1]> = (0..98).map(|i| [if i == 0 { "prod0" } else { names[i - 1].as_str() }]).collect();
+        let mut list: Vec<(&str, &[&str], &str, &str)> = names.iter().zip(&parents).map(|(n, p)| (n.as_str(), p.as_slice(), "work", "me")).collect();
+        list.extend([("m1", &["prod0", "b97"][..], "Merge pull request #1", "me"), ("m2", &["m1"][..], "two (#2)", "teammate-a"), ("m3", &["m2"][..], "quick fix (#1)", "me")]);
+        answer(&gh, &compare("m3", 1), page(101, &list[..100]));
+        answer(&gh, &compare("m3", 2), page(101, &list[100..]));
+        let pulls = |n: u64, sha: &str, who: &str| serde_json::json!([{ "number": n, "merged_at": "2026-12-20T10:00:00Z", "merge_commit_sha": sha, "title": format!("change {n}"), "user": { "login": who }, "base": { "ref": "dev" } }]);
+        let of = |sha: &str| format!("{api}/commits/{sha}/pulls?per_page=100");
+        answer(&gh, &of("m1"), pulls(1, "m1", "me"));
+        answer(&gh, &of("m2"), pulls(2, "m2", "teammate-a"));
+        answer(&gh, &of("m3"), "[]");
+        answer(&gh, "user", serde_json::json!({ "login": "me" }));
+        let prs = Prs::at(gh.with_file_name("prs.json"), gh.clone());
+        let release = Pr { repo: "o/shop".into(), number: 9, title: "release".into(), head: "dev".into(), base: "main".into(), head_sha: "m3".into(), state: "open".into(), mergeable: "mergeable".into(), ..Default::default() };
+        // A PR into dev is no release: nothing is asked about it.
+        let feature = Pr { number: 10, head: "feat".into(), base: "dev".into(), head_sha: "f1".into(), ..release.clone() };
+        for p in [followed(1, "m1"), release.clone(), feature.clone()] {
+            prs.insert_for_test(p);
+        }
+        let r = Releases::new(prs.clone(), Shared::new(State::new("off", "test", "test")), gh.clone(), None);
+        let now = 100 * NO_PR_MS;
+        assert!(crate::prs::gate(&prs.get(&release.key()).unwrap()).warnings.iter().any(|w| w.contains("still reading")), "before the first look");
+        r.say_what_goes_out(now);
+        let warnings = || crate::prs::gate(&prs.get(&release.key()).unwrap()).warnings;
+        let said = warnings();
+        let at = |what: &str| said.iter().position(|w| w.contains(what)).unwrap_or_else(|| panic!("{what}: {said:?}"));
+        assert!(at("ships to production") < at("Somebody else's change goes out with it: #2") && at("#2") < at("no PR explains: m3"), "{said:?}");
+        let details = crate::prs::gate(&prs.get(&release.key()).unwrap()).view()["details"].clone();
+        assert!(details.as_array().is_some_and(|d| d.len() == 3 && d[2] == "#1 \u{201c}change 1\u{201d}: in place."), "{details}");
+        assert!(at("Everything else in it is in place") > at("no PR explains"), "{said:?}");
+        assert!(!said.iter().any(|w| w.contains("b97")), "what #1 brought is #1's: {said:?}");
+        assert!(prs.get(&feature.key()).unwrap().goes_out.is_none());
+        // The next look asks only where prod is; a commit without a PR again after ten minutes.
+        let asked = |what: &str| crate::prs::tests::calls(&gh).matches(what).count();
+        let (pages, froms) = (asked("/compare/"), asked("/pulls"));
+        r.say_what_goes_out(now + 1);
+        assert_eq!((asked("/compare/"), asked("/pulls")), (pages + 1, froms));
+        r.say_what_goes_out(now + NO_PR_MS);
+        assert_eq!(asked("/pulls"), froms + 1);
+        // GitHub stops answering: what it said of this head stays.
+        let was = prs.get(&release.key()).unwrap().goes_out;
+        std::fs::remove_dir_all(gh.with_file_name("api")).unwrap();
+        r.say_what_goes_out(now + 2);
+        assert_eq!(prs.get(&release.key()).unwrap().goes_out, was);
+        // A push it can't be asked about: no list of before stands in for it.
+        prs.change(&release.key(), |p| {
+            p.head_sha = "m4".into();
+            true
+        });
+        assert!(warnings().iter().any(|w| w.contains("still reading")), "{:?}", warnings());
+        r.say_what_goes_out(now + 3);
+        let said = warnings();
+        assert!(said.iter().any(|w| w.contains("couldn't read everything")) && !said.iter().any(|w| w.contains("in place")), "{said:?}");
+    }
+
+    /// What GitHub itself says of real ranges; only looked at. Each is
+    /// `owner/repo|<prod: a branch or commit>|<dev branch>|<head commit>`:
+    /// `HERDER_TOWER_REPLAY=<a copy of prs.json> HERDER_TOWER_LIVE_RANGES="…" cargo test what_goes_out_as_github_says -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "asks GitHub, about repos given at run time"]
+    fn what_goes_out_as_github_says() {
+        let var = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("give {k}"));
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(var("HERDER_TOWER_REPLAY")).unwrap()).unwrap();
+        let prs: Vec<Pr> = v["prs"].as_array().unwrap().iter().filter_map(|p| serde_json::from_value(p.clone()).ok()).collect();
+        let gh = Github::new(PathBuf::from("gh"), None);
+        for one in var("HERDER_TOWER_LIVE_RANGES").split_whitespace() {
+            let [repo, prod, dev, head] = one.split('|').collect::<Vec<_>>()[..] else { panic!("{one}") };
+            let p = Pr { repo: repo.into(), base: prod.into(), head: dev.into(), head_sha: head.into(), state: "open".into(), ..Default::default() };
+            let started = std::time::Instant::now();
+            let g = gh.goes_out(&p, &prs, crate::history::now_ms()).unwrap();
+            println!("RANGE {}", serde_json::json!({ "repo": repo, "head": head, "ms": started.elapsed().as_millis() as u64, "goes_out": g }));
+            g.lines(head).iter().for_each(|l| println!("  {l}"));
+        }
     }
 
     fn run(id: u64, event: &str, branch: &str, sha: &str, at: &str) -> Value {

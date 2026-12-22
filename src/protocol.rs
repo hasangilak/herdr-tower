@@ -176,7 +176,7 @@ pub enum Request {
     /// `pr` (its key, its link, or `#12`: the caller's own), `check` (its id;
     /// empty: show the PR's checks), `status` (`passed`, `failed`,
     /// `not-run`), `evidence`. A PR the tower doesn't know yet is looked up
-    /// first, as the caller's.
+    /// first. `from`: who reports it (the PR's session or its reviewer).
     Validate {
         pr: String,
         #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -191,10 +191,25 @@ pub enum Request {
     /// Who depends on a PR's changes (`tower impact`): `pr` (its key, its
     /// link, or `#12`), `verdict` (`breaks` or `clean`; empty: show it),
     /// `text` (what breaks and who uses it, or what was compiled or run).
+    /// `clean` is the PR's reviewer's alone.
     Impact {
         pr: String,
         #[serde(default, skip_serializing_if = "String::is_empty")]
         verdict: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        text: String,
+        /// `adapted`: the PRs that adapt what it breaks.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        with: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+    },
+    /// `tower dev …` (`crate::dev_health`): `status`, or `ok` (what fails on
+    /// that repo's dev holds nothing, with why).
+    Dev {
+        action: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        repo: String,
         #[serde(default, skip_serializing_if = "String::is_empty")]
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -208,6 +223,38 @@ pub enum Request {
         /// Who asked: `mac`, `phone:<device>`, `cli`.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         by: String,
+    },
+    /// `tower drive …` (`crate::drive`): `status`, `met`, `done`, `wait`,
+    /// `stop`, `go`.
+    Drive {
+        action: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        space: String,
+        /// `met`: the done-when's number.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        item: Option<usize>,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+    },
+    /// Whether the terminal `from` carries the user's word (`peers::Caller`):
+    /// for a command that does its own work, before it lets go what they held
+    /// (dev deploys, the paused bug queue).
+    UsersWord {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+    },
+    /// The user's word on a PR's merge (`tower pr hold <pr> "<words>"`): it
+    /// waits for them; `go`: it no longer does.
+    HoldPr {
+        pr: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        words: String,
+        #[serde(default)]
+        go: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
     },
     /// A PR the tower didn't see opened (`tower pr track <pr> --session
     /// <address>`): that session's (the caller's when none is given), in
@@ -345,6 +392,13 @@ pub enum Request {
         answers: serde_json::Value,
         #[serde(default = "yes")]
         submit: bool,
+        /// Who gives it: the terminal it runs in, or a press in one of the
+        /// Mac's windows (`peers::PRESSED`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+        /// The user's words it goes by, when a tower or a session gives them (`daemon::word`).
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        said: String,
     },
     /// The brain's recommended answers for a question set.
     Recommend {
@@ -383,7 +437,23 @@ pub enum Request {
         from: Option<String>,
     },
     /// The user dismissed a question set, or a decision (`d…`).
-    Dismiss { id: String },
+    Dismiss {
+        id: String,
+        /// Who gives it, and the user's words it goes by: as for `Answer`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        said: String,
+    },
+    /// A tower takes back a decision it raised itself, because `why`: it is
+    /// moot (`word::Daemon::take_back_raise`). `from`: the caller's terminal.
+    TakeBack {
+        id: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        why: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+    },
     /// A decision put on hold (`reason`: the user's words, may be empty),
     /// or let go from hold (`unhold`; `reason`: what brought it back). `by`:
     /// who (`mac`, `phone:<device>`); none: the caller's terminal (`from`)
@@ -634,6 +704,16 @@ mod tests {
         assert_eq!(serde_json::to_string(&show).unwrap(), r#"{"cmd":"plan","action":"show"}"#);
         // A decision is answered through the request a question set is, with its own body.
         let answer: Request = serde_json::from_str(r#"{"cmd":"answer","target":"d0123456789ab","answers":{"choice":1}}"#).unwrap();
-        assert!(matches!(answer, Request::Answer { ref target, ref answers, submit: true } if crate::decisions::is_id(target) && answers["choice"] == 1));
+        assert!(matches!(answer, Request::Answer { ref target, ref answers, submit: true, from: None, .. } if crate::decisions::is_id(target) && answers["choice"] == 1));
+    }
+
+    /// An answer, a dismissal and a hold say who gives them: without it the
+    /// daemon takes anyone's for the user's.
+    #[test]
+    fn what_only_the_user_decides_says_who_gives_it() {
+        for cmd in [r#"{"cmd":"answer","target":"d0123456789ab","answers":{"choice":1},"from":"t5"}"#, r#"{"cmd":"answer","target":"q0123","answers":[],"from":"t5"}"#, r#"{"cmd":"dismiss","id":"d0123456789ab","from":"t5"}"#, r#"{"cmd":"hold","id":"d0123456789ab","reason":"later","from":"t5"}"#] {
+            let r: Request = serde_json::from_str(cmd).unwrap();
+            assert_eq!(serde_json::to_value(&r).unwrap()["from"], "t5", "{cmd}");
+        }
     }
 }

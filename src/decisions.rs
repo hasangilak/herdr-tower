@@ -97,6 +97,31 @@ pub const ALWAYS_WHY: &str = "always";
 /// a card per version (`claude-code:<version>`), and its `why`.
 pub const CLAUDE_CODE_KEY: &str = "claude-code:";
 pub const CLAUDE_CODE_WHY: &str = "claude-code";
+/// What auto-merge covers since December 2026, asked once: nothing wider is
+/// merged until it is answered (`prscore::Reach::Asked`,
+/// `daemon::automerge::say_wider`): its key, and its `why`.
+pub const AUTO_MERGE_KEY: &str = "auto-merge-wider";
+pub const AUTO_MERGE_WHY: &str = "auto-merge";
+
+/// That card. `was_on`: the user had it on for low-risk PRs (else it was off).
+pub fn auto_merge_card(was_on: bool) -> crate::failover::Card {
+    // (First what happens meanwhile: the end of it is behind "Show all of it".)
+    let (title, until) = if was_on {
+        ("The tower can now merge more than low-risk PRs into dev", "Until you answer, it merges low-risk PRs only, as before.")
+    } else {
+        ("The tower can now merge PRs into dev by itself", "Until you answer, every merge stays yours, as before.")
+    };
+    crate::failover::Card {
+        title: title.into(),
+        detail: format!(
+            "{until} Switched on, it merges every PR into dev once its reviewer agrees and its CI passes. Still yours: a database migration, secrets, money, deleting data, a merge that by itself changes production or anything outside dev, a break nobody has adapted, a PR you hold, one with a check that failed or could have run and didn't, and every merge into main or prod. When one of its merges breaks dev, only the repair goes in until dev works. You can change it any time in Settings, or with `tower automerge on|off`."
+        ),
+        options: vec![
+            ("Turn it on".into(), "the tower merges into dev".into(), "on".into(), true),
+            ("Turn it off".into(), "every PR is yours to merge".into(), "off".into(), false),
+        ],
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -335,6 +360,10 @@ pub struct Hold {
     pub weighed: Vec<String>,
     /// How it stood when it was held, to tell an update from what it was.
     pub seen: Seen,
+    /// A merge card's: it is on its PRs as well (`prs::Pr::held`), so the
+    /// tower doesn't merge one meanwhile. False: held before that was kept.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub on_prs: bool,
     /// The tower held it itself, until then at most (a merge raise waiting
     /// for its PR's merge card): only that, not an update, brings it back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -526,6 +555,11 @@ pub struct Decision {
     /// gh run 446… for #992"); a session with none hears what to do in general.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub follow_ups: BTreeMap<String, String>,
+    /// Who put it to the user with `tower raise`, each once: a tower's name,
+    /// a session's address. A tower takes back only what it alone raised
+    /// (`Book::take_back`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub raised_by: Vec<String>,
 }
 
 /// More the user asked for on a merge card's PRs, sent to their sessions.
@@ -547,7 +581,7 @@ pub struct PrNote {
 impl Decision {
     /// `tower raise`d by a brain: not a question's card, nor one of the tower's own.
     pub fn raised_by_a_brain(&self) -> bool {
-        matches!(self.kind, Kind::Raised | Kind::Choice) && ![REOPEN_WHY, ACCOUNTS_WHY, HERDR_WHY, PLAN_WHY, ALWAYS_WHY, CLAUDE_CODE_WHY, "review"].contains(&self.why.as_str())
+        matches!(self.kind, Kind::Raised | Kind::Choice) && ![REOPEN_WHY, ACCOUNTS_WHY, HERDR_WHY, PLAN_WHY, ALWAYS_WHY, CLAUDE_CODE_WHY, AUTO_MERGE_WHY, "review"].contains(&self.why.as_str())
     }
 
     /// Whether the session at `address` asks it, or asked it.
@@ -769,7 +803,7 @@ pub fn rule_for(kind: Kind, why: &str, title: &str, space: Option<&str>, answer:
         return None;
     }
     // What to put back after a restart, and waiting for an account's reset, are asked each time.
-    if why == REOPEN_WHY || why == ACCOUNTS_WHY || why == PLAN_WHY || why == HERDR_WHY || why == ALWAYS_WHY || why == CLAUDE_CODE_WHY {
+    if why == REOPEN_WHY || why == ACCOUNTS_WHY || why == PLAN_WHY || why == HERDR_WHY || why == ALWAYS_WHY || why == CLAUDE_CODE_WHY || why == AUTO_MERGE_WHY {
         return None;
     }
     if always_yours(title) || always_yours(why) || always_yours(answer) {
@@ -1745,6 +1779,14 @@ impl Book {
         Some(d.clone())
     }
 
+    /// It needs no answer any more, because of `why`.
+    pub fn over(&mut self, id: &str, why: &str, now: u64) -> Option<Decision> {
+        self.close(id, State::Stopped, now)?;
+        let d = self.closed.iter_mut().rev().find(|c| c.id == id)?;
+        d.answer = why.trim().to_string();
+        Some(d.clone())
+    }
+
     /// What an open decision is being answered with (a question's answer
     /// goes in through its dialog, and the decision closes when that does):
     /// kept, so the answer can be made a rule afterwards.
@@ -1927,7 +1969,7 @@ impl Book {
         let at = std::mem::take(&mut self.at_review);
         for d in self.open.iter_mut().filter(|d| d.hold.is_none()) {
             let Some(p) = Self::merge_wait_prs(d, &at, |p| (p.repo.as_str(), p.number, p.space.as_deref())).into_iter().next() else { continue };
-            d.hold = Some(Hold { reason: REVIEW_WAITS.into(), by: "tower".into(), since_ms: now, until_prs: vec![], weighed: vec![], seen: d.seen(), expires_ms: None });
+            d.hold = Some(Hold { reason: REVIEW_WAITS.into(), by: "tower".into(), since_ms: now, until_prs: vec![], weighed: vec![], seen: d.seen(), on_prs: false, expires_ms: None });
             self.review_held.push((d.id.clone(), format!("{}#{}", p.repo, p.number)));
         }
         self.at_review = at;
@@ -1963,6 +2005,25 @@ impl Book {
 
     /// The PRs (`owner/name#n`) whose merge card the user put on hold:
     /// they said not yet, so the PR waits on them, not on its space.
+    /// The merge cards the user holds whose PRs don't have the hold yet: their
+    /// PRs and the hold, given once (they have it from now on).
+    pub fn holds_off_their_prs(&mut self) -> Vec<(Vec<String>, Hold)> {
+        let held = self.open.iter_mut().filter(|d| d.kind == Kind::Merge);
+        held.filter_map(|d| {
+            let h = d.hold.as_mut().filter(|h| !h.on_prs && h.expires_ms.is_none() && h.reason != REVIEW_WAITS)?;
+            h.on_prs = true;
+            Some((d.prs.iter().map(|p| p.key.clone()).collect(), h.clone()))
+        })
+        .collect()
+    }
+
+    /// The hold of merge card `id` was put on its PRs.
+    pub fn hold_on_prs(&mut self, id: &str) {
+        if let Some(h) = self.open.iter_mut().find(|d| d.id == id && d.kind == Kind::Merge).and_then(|d| d.hold.as_mut()) {
+            h.on_prs = true;
+        }
+    }
+
     pub fn held_merge_prs(&self) -> Vec<String> {
         self.open.iter().filter(|d| d.kind == Kind::Merge && d.hold.is_some()).flat_map(|d| d.prs.iter().map(|p| p.key.clone())).collect()
     }
@@ -2179,6 +2240,12 @@ impl Book {
         self.own_card(ACCOUNTS_KEY, ACCOUNTS_WHY, card, now)
     }
 
+    /// What auto-merge covers now, on a card of the tower's own (None: the
+    /// user has said it elsewhere, so an open one stops).
+    pub fn auto_merge_wider(&mut self, card: Option<crate::failover::Card>, now: u64) -> Option<Raised> {
+        self.own_card(AUTO_MERGE_KEY, AUTO_MERGE_WHY, card, now)
+    }
+
     /// The card saying Herdr's window isn't answering though Herdr runs
     /// (`daemon::herdr`), as it should stand now (None: it answers, or is
     /// closed: an open one stops).
@@ -2268,7 +2335,10 @@ impl Book {
             return Raised { id: d.id.clone(), fresh: false, folded: by_key.is_none(), count: d.count, waiting: d.waiting() };
         }
         // Asked again of what the user answered lately: no card; the brain hears their answer.
-        if let Some(id) = self.answered_lately(&r, &key, now) {
+        // (A stuck space's card isn't: its answer is followed once, `crate::drive`.)
+        if r.why != crate::drive::STUCK
+            && let Some(id) = self.answered_lately(&r, &key, now)
+        {
             return Raised { id, fresh: false, folded: true, count: 1, waiting: 0 };
         }
         let merge = r.why.trim().eq_ignore_ascii_case("merge") && merge_subject(&r.text, &r.detail) != Subject::None;
@@ -2302,6 +2372,7 @@ impl Book {
                 until_prs: vec![],
                 weighed: vec![],
                 seen,
+                on_prs: false,
                 expires_ms: Some(now + RAISE_WAITS_MS),
             });
         }
@@ -2610,7 +2681,7 @@ impl Book {
             }
         }
         until.retain(|u| !own.contains(u));
-        d.hold = Some(Hold { reason, by: by.trim().to_string(), since_ms: now, until_prs: until, weighed: vec![], seen: d.seen(), expires_ms: None });
+        d.hold = Some(Hold { reason, by: by.trim().to_string(), since_ms: now, until_prs: until, weighed: vec![], seen: d.seen(), on_prs: false, expires_ms: None });
         d.back = None;
         Ok(d.clone())
     }
@@ -2678,6 +2749,56 @@ impl Book {
         for (id, why) in done {
             let _ = self.unhold(&id, &why, now);
         }
+    }
+
+    /// `who` raised `id`. `joined`: it was open already; with nobody noted on
+    /// it (from before this was kept, or the tower's own), somebody else's too.
+    pub fn note_raiser(&mut self, id: &str, who: &str, joined: bool) {
+        let Some(d) = self.open.iter_mut().find(|d| d.id == id) else { return };
+        if joined && d.raised_by.is_empty() {
+            d.raised_by.push("somebody else".into());
+        }
+        if !d.raised_by.iter().any(|r| r == who) {
+            d.raised_by.push(who.to_string());
+        }
+    }
+
+    /// The tower `who` takes back what it raised itself, because `why` (it is
+    /// moot): over with no answer, and it says who took it back and why. Only
+    /// a raise no one else made: what a session asks, a PR's merge card and
+    /// the tower's own cards stay, and so does what the user put on hold or
+    /// is answering. Err: why it stays, in one sentence.
+    pub fn take_back(&mut self, id: &str, who: &str, why: &str, now: u64) -> Result<Decision, String> {
+        let no = |why: String| Err(format!("Not taken back: {why}."));
+        let why = why.split_whitespace().collect::<Vec<_>>().join(" ");
+        let Some(d) = self.open.iter_mut().find(|d| d.id == id) else {
+            return no(match self.find(id) {
+                Some(d) => format!("{id} is {} already", d.state.word()),
+                None => format!("there is no decision {id} (tower decisions lists them)"),
+            });
+        };
+        let others: Vec<&str> = d.raised_by.iter().map(String::as_str).filter(|r| *r != who).collect();
+        let stays = match d.kind {
+            Kind::Merge => Some("it is a PR's merge card, which goes when the PR is merged or closed".to_string()),
+            Kind::Raised | Kind::Choice if d.raised_by.is_empty() => Some("no tower is known to have raised it, so it stays the user's".into()),
+            Kind::Raised | Kind::Choice if !others.is_empty() => Some(format!("{} raised it, so it isn't {who}'s alone to take back", others.join(" and "))),
+            Kind::Raised | Kind::Choice => None,
+            _ => Some("no tower raised it: it is what a session asks or where one is stuck, so it stays the user's".into()),
+        };
+        if let Some(stays) = stays {
+            return no(stays);
+        }
+        if d.state != State::Open {
+            return no("the user's answer to it is on its way".into());
+        }
+        if d.hold.as_ref().is_some_and(|h| h.by != "tower") {
+            return no("the user put it on hold, so it stays there for them".into());
+        }
+        if why.is_empty() {
+            return no("say why it is moot, with --why \"<what is so now>\"".into());
+        }
+        (d.by, d.answer) = (who.to_string(), format!("taken back: {}", clip(&why, 300)));
+        Ok(self.close(id, State::Stopped, now).expect("open"))
     }
 
     /// The user dismissed it. A merge's PRs make no decision again while
@@ -2775,6 +2896,8 @@ pub enum Act {
     PrNote { to: Vec<(String, String)>, prs: Vec<String>, text: String },
     /// A Claude Code update's changes: looked into (a finding in the tower's own repo), or dismissed.
     ClaudeCode { version: String, look: bool, label: String },
+    /// What auto-merge covers now: it stays on, or is turned off.
+    AutoMerge { on: bool, label: String },
 }
 
 /// What a PR's session is sent when the user asks for more on its merge
@@ -2808,6 +2931,12 @@ fn note_targets<'a>(d: &'a Decision, pick: &[String], text: &str) -> Vec<&'a PrR
         })
         .collect();
     if in_words.is_empty() { d.prs.iter().collect() } else { in_words }
+}
+
+/// Whether words the user typed are that button's, and nothing else.
+pub fn presses(label: &str, text: &str) -> bool {
+    let plain = |s: &str| s.trim().trim_end_matches(['.', '!']).to_lowercase();
+    plain(label) == plain(text)
 }
 
 /// What answering `d` with `body` does: `{"choice": n}` (an option's index),
@@ -2959,6 +3088,28 @@ pub fn act(d: &Decision, body: &Value, submit: bool) -> Result<Act> {
                 (None, None) => bail!("give {{\"choice\": 0}} (look into it) or {{\"choice\": 1}} (dismiss)"),
             };
             Ok(Act::ClaudeCode { version, look, label })
+        }
+        // What auto-merge covers now. Only a button's own words press it: "ok, later" and "on Monday" switch nothing.
+        Kind::Choice if d.why == AUTO_MERGE_WHY => {
+            let (on, label) = match (choice, other) {
+                (Some(n), _) => {
+                    let o = option(n)?;
+                    (o.text == "on", o.label.trim().to_string())
+                }
+                (None, Some(text)) => {
+                    match d.options.iter().find(|o| presses(&o.label, text)) {
+                        Some(o) => (o.text == "on", o.label.trim().to_string()),
+                        // Typed on the card: the main tower gets the words, and the card stays for its answer.
+                        None if body.get("by").and_then(Value::as_str).is_some_and(|b| b == "mac" || b.starts_with("phone:")) => {
+                            let note = format!("About \"{}\": the user says: {text}\nNothing was switched by that: the card stays open until they press one of its buttons.", clip(d.title.trim().trim_end_matches('.'), 240));
+                            return Ok(Act::PrNote { to: vec![(crate::brain::name(), note)], prs: vec![], text: text.to_string() });
+                        }
+                        None => bail!("{}: only \"Turn it on\" or \"Turn it off\" answers it, by the user's plain word (--choice 0 or 1). Anything else switches nothing", d.id),
+                    }
+                }
+                (None, None) => bail!("give {{\"choice\": 0}} (turn it on) or {{\"choice\": 1}} (turn it off)"),
+            };
+            Ok(Act::AutoMerge { on, label })
         }
         // Herdr not answering: the user restarts it; nothing is sent, nothing done.
         Kind::Choice if d.why == HERDR_WHY => {
@@ -4950,5 +5101,65 @@ mod tests {
         let v = d.view(false);
         assert_eq!((v["state"].as_str(), v["answer"].as_str(), v["closed_ms"].as_u64()), (Some("answered"), Some("go ahead"), Some(2 * MIN)));
         assert!(d.row().ends_with("-> answered: go ahead"), "{}", d.row());
+    }
+
+    /// A tower takes back what it alone raised, with a reason; everything else stays the user's.
+    #[test]
+    fn a_tower_takes_back_only_its_own_raise() {
+        let raise = |text: &str| Raise { space: Some("Shop".into()), who: Some(Who::new("t1", "api")), why: "design".into(), text: text.into(), ..Default::default() };
+        let mut b = Book::default();
+        let id = b.raise(raise("Tabs or a sidebar?"), 1).id;
+        b.note_raiser(&id, "tower-shop", false);
+        b.note_raiser(&id, "tower-shop", false);
+        let no = |b: &mut Book, id: &str, who: &str, why: &str| {
+            let before = b.clone();
+            let e = b.take_back(id, who, why, 9).unwrap_err();
+            assert_eq!(*b, before, "nothing changes: {e}");
+            assert!(e.starts_with("Not taken back: ") && e.ends_with('.') && e.matches(". ").count() == 0, "one sentence: {e}");
+            e
+        };
+        assert!(no(&mut b, &id, "tower-shop", "  ").contains("--why"));
+        assert!(no(&mut b, &id, "tower", "it is moot").contains("tower-shop raised it"));
+        assert!(no(&mut b, "d000000000000", "tower-shop", "it is moot").contains("no decision"));
+        let d = b.take_back(&id, "tower-shop", "the page was  dropped", 9).unwrap();
+        assert_eq!((d.state, d.by.as_str(), d.answer.as_str(), d.closed_ms), (State::Stopped, "tower-shop", "taken back: the page was dropped", Some(9)));
+        assert!(b.open.is_empty() && d.row().contains("taken back: the page was dropped (by tower-shop)"), "{}", d.row());
+        assert!(no(&mut b, &id, "tower-shop", "again").contains("stopped already"));
+
+        // Raised by another too, by nobody the tower knows (from before it noted that), or by a session.
+        let two = b.raise(raise("Which logo?"), 20).id;
+        b.note_raiser(&two, "tower-shop", false);
+        b.note_raiser(&two, "t1", false);
+        assert!(no(&mut b, &two, "tower-shop", "it is moot").contains("t1 raised it"));
+        let old = b.raise(raise("Which font?"), 21).id;
+        assert!(no(&mut b, &old, "tower-shop", "it is moot").contains("no tower is known"));
+        let joined = b.raise(raise("Which font?"), 21);
+        assert!(!joined.fresh && joined.id == old);
+        b.note_raiser(&old, "tower-shop", !joined.fresh);
+        assert!(no(&mut b, &old, "tower-shop", "it is moot").contains("somebody else raised it"));
+
+        // The user has it in hand: on hold, or answering.
+        let held = b.raise(raise("Which colour?"), 22).id;
+        b.note_raiser(&held, "tower-shop", false);
+        b.hold(&held, "after the fair", "mac", 23).unwrap();
+        assert!(no(&mut b, &held, "tower-shop", "it is moot").contains("on hold"));
+        let going = b.raise(raise("Which size?"), 24).id;
+        b.note_raiser(&going, "tower-shop", false);
+        b.open.iter_mut().find(|d| d.id == going).unwrap().state = State::Answering;
+        assert!(no(&mut b, &going, "tower-shop", "it is moot").contains("on its way"));
+
+        // Every other kind, whoever is said to have raised it.
+        for kind in [Kind::Merge, Kind::Question, Kind::Permission, Kind::Failed, Kind::Blocked] {
+            let x = b.raise(raise(&format!("Is it {}?", kind.word())), 30).id;
+            b.note_raiser(&x, "tower-shop", false);
+            b.open.iter_mut().find(|d| d.id == x).unwrap().kind = kind;
+            let e = no(&mut b, &x, "tower-shop", "it is moot");
+            assert!(e.contains(if kind == Kind::Merge { "merge card" } else { "no tower raised it" }), "{e}");
+        }
+
+        // Moot, taken back, and needed again a moment later: the same card, which says how it ended.
+        let again = b.raise(raise("Tabs or a sidebar?"), 31);
+        let d = b.find(&again.id).unwrap();
+        assert!(d.raised_by.is_empty() && d.by.is_empty() && d.again.as_ref().is_some_and(|a| a.why.contains("the page was dropped")), "{d:?}");
     }
 }

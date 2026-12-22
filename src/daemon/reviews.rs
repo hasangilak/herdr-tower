@@ -29,6 +29,10 @@ use crate::reviews::{self, Book, Review};
 /// A reviewer that hasn't opened this long after its review began never will.
 const OPEN_MS: u64 = 5 * 60_000;
 
+/// A reviewer idle this long with its review open stopped without a word.
+/// (Of 58 reviews in December, each said something within 15 minutes of its start.)
+const SILENT_MS: u64 = 30 * 60_000;
+
 /// A space as the reviews need it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SpaceNow {
@@ -48,6 +52,9 @@ pub trait Hands: Send + Sync {
     /// Whether that terminal is live (and, with `created_ms`, still the
     /// same one). None: Herdr couldn't say.
     fn alive(&self, address: &str, created_ms: Option<u64>) -> Option<bool>;
+    /// The reviewer at `address` sits at its prompt: its turn is over, it
+    /// asks nobody anything, and no message is on its way to it, or from it to `owner`.
+    fn idle(&self, address: &str, owner: &str) -> bool;
     /// The live terminals' names here (None: Herdr couldn't be asked).
     fn names(&self) -> Option<Vec<(String, String)>>;
     fn space(&self, space: &str) -> SpaceNow;
@@ -57,6 +64,10 @@ pub trait Hands: Send + Sync {
     /// or memory, `findings::hold_for_space`); None: it may start.
     fn room(&self, _space: &str) -> Option<String> {
         None
+    }
+    /// The tower merges PRs into dev itself (`[prs] auto_merge`): their reviewer rules on what would hold one.
+    fn auto_merge(&self) -> bool {
+        false
     }
     fn label(&self, address: &str, labels: &[String]);
     /// Ends a terminal (`hc kill`, then `hc rm`).
@@ -100,6 +111,10 @@ pub struct Reviews {
     /// (`carry_over`) before it ends.
     owner_gone: Arc<Mutex<std::collections::HashMap<String, u64>>>,
     owner_grace_ms: u64,
+    /// The reviewers that sit idle with their review open, by review: the
+    /// address, and for how long (counted by the looks: not while the tower
+    /// or the Mac was off).
+    idle: Arc<Mutex<std::collections::HashMap<String, (String, super::Waited)>>>,
     /// The heavy parts (opening, ending) run on threads of their own; tests run them in place.
     background: bool,
 }
@@ -180,6 +195,7 @@ impl Reviews {
             told: Arc::default(),
             owner_gone: Arc::default(),
             owner_grace_ms: crate::reopen::GRACE_MS,
+            idle: Arc::default(),
             background: false,
         }
     }
@@ -218,6 +234,17 @@ impl Reviews {
     /// The PR's chip and the state say where `key`'s review stands.
     fn publish(&self, key: &str) {
         let now = crate::history::now_ms();
+        let over = {
+            let mut b = lock(&self.book);
+            let over = b.touched(key);
+            if over.is_some() {
+                self.save(&b);
+            }
+            over
+        };
+        if let Some(id) = over.filter(|id| self.hands.decision_open(id)) {
+            self.hands.settle(&id);
+        }
         let (brief, views) = {
             let b = lock(&self.book);
             (b.get(key).map(Review::brief), b.views(now))
@@ -283,11 +310,22 @@ impl Reviews {
         }
         // Cheap first: most updates are of PRs not agreed, or not moved.
         if !lock(&self.book).get(&pr.key()).is_some_and(|r| r.moved_past(&pr.head_sha)) {
+            self.back_at_agreed(pr);
             return None;
         }
         let space = pr.space.clone().filter(|s| !s.trim().is_empty()).or_else(|| self.get(&pr.key()).map(|r| r.space))?;
         let sp = self.hands.space(&space);
         if sp.closed || !sp.review {
+            // Nobody reads what was pushed: the user decides on it, not a reviewer who never comes.
+            let why = if sp.closed { "new commits since the agreement, and its space is closed" } else { "new commits since the agreement, and reviews are off in its space" };
+            let mut b = lock(&self.book);
+            let lapsed = b.unread(&pr.key(), why);
+            self.save(&b);
+            drop(b);
+            if let Some(r) = lapsed {
+                self.hands.record(&r, &format!("The agreement on {} no longer counts: {why}", r.short()));
+                self.publish(&r.key);
+            }
             return None;
         }
         let (was, r) = {
@@ -301,6 +339,20 @@ impl Reviews {
         self.hands.record(&r, &format!("{} got commits after its review agreed ({}): it is reviewed again", r.short(), r.line));
         self.publish(&r.key);
         Some((was, r))
+    }
+
+    /// Its branch is back at the commit its review agreed on, after commits
+    /// nobody read: the agreement counts again.
+    fn back_at_agreed(&self, pr: &Pr) {
+        let mut b = lock(&self.book);
+        if !b.get(&pr.key()).is_some_and(|r| !r.unread.is_empty() && r.agreed_on() == pr.head_sha) {
+            return;
+        }
+        let Some(r) = b.unread(&pr.key(), "") else { return };
+        self.save(&b);
+        drop(b);
+        self.hands.record(&r, &format!("The agreement on {} counts again: its branch is back at that commit", r.short()));
+        self.publish(&r.key);
     }
 
     /// Commits pushed to a PR still under review (a fix, a rebase, a
@@ -434,8 +486,17 @@ impl Reviews {
         if let Err(e) = res {
             let why = format!("its reviewer didn't open: {e:#}");
             eprintln!("[reviews] {key}: {why}");
-            self.end_review(key, &why);
+            if self.end_review(key, &why).is_some() {
+                self.to_the_user(key);
+            }
         }
+    }
+
+    /// Its review is over without agreement and nobody goes on with it: the
+    /// PR, if still open, is the user's now, with why. Its session's turn
+    /// may never be seen to end, and with neither it would show nowhere.
+    fn to_the_user(&self, key: &str) {
+        self.prs.wait_for_user(key);
     }
 
     fn try_open(&self, key: &str) -> Result<()> {
@@ -494,7 +555,12 @@ impl Reviews {
             return Ok(());
         }
         let sp = self.hands.space(&r.space);
-        let task = reviews::instructions(&r, &sp.goal, &sp.done_when, deps.as_ref());
+        let mut task = reviews::instructions(&r, &sp.goal, &sp.done_when, deps.as_ref());
+        if self.hands.auto_merge()
+            && let Some(pr) = self.prs.get(key).filter(|p| crate::prscore::is_dev(&p.base))
+        {
+            task += &reviews::into_dev_lines(&pr);
+        }
         let mut args: Vec<String> = ["start", "--no-act", "--no-watch", "--no-track", "--no-worktree", "--name", &name, "--cwd", &folder_s, "--space", &r.space].map(String::from).to_vec();
         // Its room was asked before its checkout was made (`open_reviewer`): `tower start`
         // doesn't ask again, so a change in those seconds never ends the review.
@@ -614,8 +680,12 @@ impl Reviews {
     }
 
     /// Every review not over, looked at: its PR closed, its space closed or
-    /// its review off, its reviewer gone (or never opened). The keys ended.
+    /// its review off, its reviewer gone (or never opened, or silent). The keys ended.
     pub fn sweep(&self) -> Vec<String> {
+        self.sweep_at(crate::history::now_ms())
+    }
+
+    fn sweep_at(&self, now: u64) -> Vec<String> {
         // Agreed ones whose PR was pushed to since (a push the tower didn't hear while it was down).
         let agreed: Vec<String> = lock(&self.book).reviews.iter().filter(|r| r.status == reviews::Status::Agreed).map(|r| r.key.clone()).collect();
         for key in agreed {
@@ -640,8 +710,8 @@ impl Reviews {
             let me = self.clone();
             self.run(move || me.open_reviewer(&r.key));
         }
-        let now = crate::history::now_ms();
         let active: Vec<Review> = lock(&self.book).active().cloned().collect();
+        lock(&self.idle).retain(|k, _| active.iter().any(|r| r.key == *k));
         let opening = lock(&self.opening).clone();
         let mut ended = vec![];
         for r in active {
@@ -664,16 +734,77 @@ impl Reviews {
                 _ if r.reviewer.is_empty() => self.unopened(&r, now),
                 _ => match self.hands.alive(&r.reviewer, r.reviewer_created_ms) {
                     Some(false) => Some("its reviewer session ended".to_string()),
+                    Some(true) if self.silent(&r, now) => match self.replace(&r, now) {
+                        true => None,
+                        false => Some("its reviewer stopped without a word, and so did the one before it".to_string()),
+                    },
                     _ => None,
                 },
             };
-            if let Some(why) = why
-                && self.end_review(&r.key, &why).is_some()
-            {
-                ended.push(r.key.clone());
+            if let Some(why) = why {
+                if self.end_review(&r.key, &why).is_some() {
+                    if sp.review && !sp.closed {
+                        self.to_the_user(&r.key);
+                    }
+                    ended.push(r.key.clone());
+                }
+            } else if r.left_alone(now) && pr.as_ref().is_some_and(|p| p.open() && p.held.is_none()) && self.hands.idle(&r.owner, &r.owner) {
+                // (Its PR on hold is with the user already; its session at work may be on it now.)
+                self.left_alone(&r, now);
             }
         }
         ended
+    }
+
+    /// What its reviewer found has lain untouched for a day: the user is asked, on one card.
+    fn left_alone(&self, r: &Review, now: u64) {
+        let id = self.hands.raise(r).unwrap_or_default();
+        let mut b = lock(&self.book);
+        b.left(&r.key, &id, now);
+        self.save(&b);
+        drop(b);
+        self.hands.record(r, &format!("Nobody has fixed what {} found in {} for a day: the user is asked", r.reviewer_name, r.short()));
+        self.publish(&r.key);
+    }
+
+    /// Its reviewer has been idle for `SILENT_MS` with its review open (while
+    /// the PR's session fixes what it found, it rightly waits).
+    fn silent(&self, r: &Review, now: u64) -> bool {
+        let mut idle = lock(&self.idle);
+        if r.status != reviews::Status::Reviewing || !self.hands.idle(&r.reviewer, &r.owner) {
+            idle.remove(&r.key);
+            return false;
+        }
+        let e = idle.entry(r.key.clone()).or_insert_with(|| (r.reviewer.clone(), super::Waited::from(now)));
+        if e.0 != r.reviewer {
+            *e = (r.reviewer.clone(), super::Waited::from(now));
+        }
+        e.1.look(now) >= SILENT_MS
+    }
+
+    /// Another reviewer in the place of the silent one, once a review. False: it had one already.
+    fn replace(&self, r: &Review, now: u64) -> bool {
+        let line = format!("{} ({}) stopped without a word: another reviewer takes over", r.reviewer_name, r.reviewer);
+        let taken = {
+            let mut b = lock(&self.book);
+            let out = b.replace(&r.key, &r.reviewer, &line, now);
+            if out.is_some() {
+                lock(&self.opening).insert(r.key.clone());
+                self.save(&b);
+            }
+            out
+        };
+        let Some((was, r)) = taken else {
+            // It said something this very moment: looked at again next time.
+            return self.get(&r.key).is_none_or(|x| x.status != reviews::Status::Reviewing || x.reviewer != r.reviewer);
+        };
+        lock(&self.idle).remove(&r.key);
+        eprintln!("[reviews] {}: {line}", r.key);
+        self.hands.record(&r, &format!("{line} ({})", r.short()));
+        self.publish(&r.key);
+        let me = self.clone();
+        self.run(move || me.review_again(&was, &r.key));
+        true
     }
 
     /// The conversation of the PR session at `from` goes on at `to` (made at
@@ -728,7 +859,62 @@ impl Reviews {
             "show" => {
                 let b = lock(&self.book);
                 let key = find(&b)?;
-                Ok(json!({ "review": b.get(&key).map(Review::view) }))
+                let view = b.get(&key).map(Review::view);
+                drop(b);
+                // What it still has to rule on, and what was left for dev.
+                let pr = self.prs.get(&key);
+                let to_rule: Vec<Value> = pr
+                    .iter()
+                    .flat_map(|p| crate::into_dev::to_rule(p).into_iter().map(move |(kind, what)| json!({ "how": crate::into_dev::how(p, &kind, "tower"), "kind": kind, "what": what })))
+                    .collect();
+                let on_dev: Vec<Value> = pr.iter().flat_map(crate::into_dev::owed).map(|c| json!({ "check": c.id, "what": c.what, "how": c.how, "why": c.proof })).collect();
+                Ok(json!({ "review": view, "to_rule": to_rule, "on_dev": on_dev }))
+            }
+            // Its reviewer's ruling on what a word or a path flagged, or on a check left for dev (`crate::into_dev`).
+            "flag" | "holds" => {
+                let (key, reviewer) = {
+                    let b = lock(&self.book);
+                    let key = find(&b)?;
+                    let reviewer = b.get(&key).map(|r| r.reviewer.clone()).unwrap_or_default();
+                    (key, reviewer)
+                };
+                // The user's own word counts as well, from a shell of theirs in Herdr. A tower's
+                // doesn't (the user decides the merge on its card), nor that of a caller it can't name.
+                let theirs = by != reviewer && crate::peers::who_is(Some(by), &|t| self.hands.terminal(t)) == crate::peers::Caller::User;
+                if !theirs && (by.is_empty() || by != reviewer) {
+                    bail!(
+                        "only the reviewer of {key} rules on it{}{}",
+                        if reviewer.is_empty() { String::new() } else { format!(" ({reviewer})") },
+                        if by.is_empty() { ", and the tower can't tell who is calling" } else { "" }
+                    );
+                }
+                let who = if theirs { "user" } else { by };
+                let pr = if action == "flag" {
+                    self.prs.rule(&key, text, who)?
+                } else {
+                    // The command line joins its words, and a check a session named itself has several: the
+                    // longest name of one left for dev that it begins with, else its first word.
+                    let said = text.trim();
+                    let left: Vec<String> = self.prs.get(&key).iter().flat_map(crate::into_dev::owed).map(|c| c.id.clone()).collect();
+                    let named = |id: &str| said.get(..id.len()).is_some_and(|s| s.eq_ignore_ascii_case(id)) && said[id.len()..].starts_with(char::is_whitespace);
+                    let (check, why) = match left.iter().filter(|id| !id.is_empty() && named(id)).max_by_key(|id| id.len()) {
+                        Some(id) => said.split_at(id.len()),
+                        None => said.split_once(char::is_whitespace).unwrap_or((said, "")),
+                    };
+                    if check.is_empty() || why.trim().is_empty() {
+                        bail!("tower review holds {key} <check> \"<how it can run before the merge>\"");
+                    }
+                    let pr = self.prs.holds_after_all(&key, check, why, who)?;
+                    let note = format!("[tower] Your PR's reviewer says {check} of {key} can run before the merge, so it holds it: {}. Run it now and report it: tower validate {key} {check} passed|failed --evidence \"<what shows it>\"", why.trim());
+                    if let Err(e) = self.hands.note(&pr.session, &note) {
+                        eprintln!("[reviews] {key}: couldn't tell its session {} about {check}: {e:#}", pr.session);
+                    }
+                    pr
+                };
+                if let Some(r) = self.get(&key) {
+                    self.hands.record(&r, &format!("{} ruled on {}: {}", if r.reviewer_name.is_empty() { "Its reviewer" } else { &r.reviewer_name }, r.short(), text.trim()));
+                }
+                Ok(json!({ "pr": key, "to_rule": crate::into_dev::to_rule(&pr).into_iter().map(|(k, _)| k).collect::<Vec<_>>(), "rulings": pr.rulings, "line": pr.score.map(|s| s.line) }))
             }
             "sweep" => Ok(json!({ "ended": self.sweep() })),
             "report" => {
@@ -778,15 +964,25 @@ impl Reviews {
             "agree" => {
                 let key = find(&lock(&self.book))?;
                 self.may_agree(&key, by)?;
+                let before = self.get(&key).map(|r| r.again_from);
                 // The commit it agrees on: the PR's head on GitHub now (into the store too, so
                 // the store's next word never takes the review back to an older head), else as last seen.
                 self.prs.poll(&key);
+                // (A push seen just now began the review again: whoever agreed before isn't its reviewer any more.)
+                if self.get(&key).map(|r| r.again_from) != before {
+                    bail!("not agreed: commits were pushed to {key} since, and its review began again");
+                }
                 let (sha, into) = self.prs.get(&key).map(|p| (p.head_sha, p.base)).unwrap_or_default();
                 {
                     let mut b = lock(&self.book);
                     let same = b.agree_base(&key, &into);
                     self.save(&b);
                     same?;
+                }
+                // Merged by the tower once it agrees: what only a word or a path says of it is ruled on
+                // first, at this commit (after it, its reviewer is gone and it would be the user's).
+                if let Some(p) = self.prs.get(&key).filter(|p| p.open() && self.hands.auto_merge()) {
+                    self.rulings_due(&p)?;
                 }
                 // What its reviewer reviewed: its checkout's commit (where it checked the PR out), else the review's head.
                 let reviewed = self.get(&key).map(|r| r.folder).filter(|f| !f.is_empty()).and_then(|f| checkout_head(&f)).unwrap_or_default();
@@ -812,8 +1008,25 @@ impl Reviews {
                 });
                 Ok(json!({ "review": r.view(), "ends": r.reviewer }))
             }
-            other => bail!("tower review {other}: use list, show <pr>, report <pr> --critical <n> \"<line>\", agree <pr> [\"<line>\"] or fixed <pr> \"<line>\""),
+            other => bail!("tower review {other}: use list, show <pr>, report <pr> --critical <n> \"<line>\", agree <pr> [\"<line>\"], flag <pr> <kind> clear|checked|dev-only|real \"<why>\", holds <pr> <check> \"<how>\" or fixed <pr> \"<line>\""),
         }
+    }
+
+    /// Refused while its reviewer has flags of `pr` to rule on, with how: what
+    /// it does is read at its head first, should it have been pushed to.
+    fn rulings_due(&self, pr: &crate::prs::Pr) -> Result<()> {
+        let mut pr = pr.clone();
+        if crate::prscore::is_dev(&pr.base) && pr.score.as_ref().is_some_and(|s| s.sha != pr.head_sha) {
+            // (Tests never search the user's checkouts.)
+            let roots = if cfg!(test) { vec![] } else { crate::impact::roots() };
+            let _ = super::automerge::read_again(&self.prs, &pr, &roots);
+            pr = self.prs.get(&pr.key()).unwrap_or(pr);
+        }
+        let due = crate::into_dev::rule_lines(&pr, "tower");
+        if due.is_empty() {
+            return Ok(());
+        }
+        bail!("not agreed yet. {due}Then agree again.")
     }
 
     /// The tower merges on an agreement (`daemon::automerge`), so only the
@@ -870,12 +1083,23 @@ impl Hands for Real {
         crate::findings::hold_for_space(space)
     }
 
+    fn auto_merge(&self) -> bool {
+        crate::config::Config::live().prs.auto_merge
+    }
+
     fn alive(&self, address: &str, created_ms: Option<u64>) -> Option<bool> {
         match crate::hc::lookup(address) {
             crate::hc::Lookup::Found(t) => Some(t["state"] == "live" && created_ms.is_none_or(|c| crate::hc::created_ms(&t).is_none_or(|x| x == c))),
             crate::hc::Lookup::Gone => Some(false),
             crate::hc::Lookup::Unreachable(_) => None,
         }
+    }
+
+    fn idle(&self, address: &str, owner: &str) -> bool {
+        let Some(t) = crate::hc::get(address) else { return false };
+        let stopped = matches!(crate::hc::status_live(&t), crate::hc::SessionStatus::Idle | crate::hc::SessionStatus::Done | crate::hc::SessionStatus::Error);
+        // (At its account's limit it waits for one: the failover's to bring on.)
+        stopped && !super::failover::at_limit(address) && !self.sendq.items().iter().any(|i| i.parked.is_none() && (i.session == address || i.session == owner && i.from.as_ref().is_some_and(|f| f.address == address)))
     }
 
     fn names(&self) -> Option<Vec<(String, String)>> {
@@ -926,7 +1150,8 @@ impl Hands for Real {
     }
 
     fn raise(&self, r: &Review) -> Option<String> {
-        let (title, detail, options) = reviews::stuck_decision(r);
+        let stuck = r.status == reviews::Status::Stuck;
+        let (title, detail, options) = if stuck { reviews::stuck_decision(r) } else { reviews::untouched_decision(r) };
         let who = |address: &str, name: &str| -> Option<crate::decisions::Who> {
             let t = crate::hc::get(address).filter(|t| t["state"] == "live")?;
             let name = if name.is_empty() { crate::hc::spoken_name(&t) } else { name.to_string() };
@@ -934,8 +1159,8 @@ impl Hands for Real {
         };
         let base = crate::decisions::Raise { space: Some(r.space.clone()), who: who(&r.owner, &r.owner_name), why: "review".into(), text: title.clone(), detail, options };
         let (raised, _, told) = self.decisions.raise(base.clone());
-        // The reviewer is in it too: the answer goes to both.
-        if let Some(w) = who(&r.reviewer, &r.reviewer_name) {
+        // Stuck, the reviewer is in it too: the answer goes to both.
+        if stuck && let Some(w) = who(&r.reviewer, &r.reviewer_name) {
             self.decisions.raise(crate::decisions::Raise { who: Some(w), ..base });
         }
         let entry = crate::history::Entry {
@@ -953,7 +1178,8 @@ impl Hands for Real {
         if told && raised.fresh {
             self.watches.raise(&r.owner, &crate::decisions::said(&r.owner_name, &title, None));
         }
-        eprintln!("[reviews] {}: stuck after {} rounds: {} for the user", r.key, r.rounds, raised.id);
+        let why = if stuck { format!("stuck after {} rounds", r.rounds) } else { "untouched for a day".into() };
+        eprintln!("[reviews] {}: {why}: {} for the user", r.key, raised.id);
         Some(raised.id)
     }
 
@@ -1005,26 +1231,39 @@ mod tests {
         gone: Mutex<HashSet<String>>,
         owner: Mutex<Value>,
         open_decisions: Mutex<HashSet<String>>,
+        /// The tower merges PRs into dev itself.
+        auto: std::sync::atomic::AtomicBool,
         /// Why a new process in a bug space waits now (None: room).
         room: Mutex<Option<String>>,
         /// Run once while a checkout's dependencies install (what happens meanwhile).
         during_install: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         /// Where a PR's repo is looked for when its session works in another.
         roots: Mutex<Vec<PathBuf>>,
+        /// The reviewers that sit at their prompt.
+        idle: Mutex<HashSet<String>>,
+        /// The address the next reviewer opens at (none: t9).
+        next: Mutex<Option<String>>,
     }
 
     impl Hands for Fake {
+        fn auto_merge(&self) -> bool {
+            self.auto.load(std::sync::atomic::Ordering::SeqCst)
+        }
         fn room(&self, _space: &str) -> Option<String> {
             lock(&self.room).clone()
         }
         fn terminal(&self, address: &str) -> Option<Value> {
             match address {
                 "t9" => Some(json!({ "address": "t9", "created_ms": 900, "labels": { "tower.role": "reviewer" } })),
+                "t40" => Some(json!({ "address": "t40", "name": "tower-shop", "status": { "app": "claude" } })),
                 _ => Some(lock(&self.owner).clone()),
             }
         }
         fn alive(&self, address: &str, _: Option<u64>) -> Option<bool> {
             Some(!lock(&self.gone).contains(address))
+        }
+        fn idle(&self, address: &str, _: &str) -> bool {
+            lock(&self.idle).contains(address)
         }
         fn names(&self) -> Option<Vec<(String, String)>> {
             Some(vec![("t3".into(), "fix-login-shop".into())])
@@ -1034,7 +1273,8 @@ mod tests {
         }
         fn start(&self, args: &[String]) -> Result<Value> {
             lock(&self.started).push(args.to_vec());
-            Ok(json!({ "address": "t9", "created_ms": 900 }))
+            let at = lock(&self.next).clone().unwrap_or_else(|| "t9".into());
+            Ok(json!({ "address": at, "created_ms": 900 }))
         }
         fn label(&self, address: &str, labels: &[String]) {
             lock(&self.calls).push(format!("label {address} {}", labels.join(" ")));
@@ -1214,6 +1454,111 @@ mod tests {
         let v = reviews.request("agree", "#12", None, "fine", Some(&addr)).unwrap();
         assert_eq!(v["review"]["status"], "agreed");
         assert!(prs.get("o/app#12").unwrap().review.unwrap().agreed_at(&d));
+    }
+
+    /// 22 Dec, the review of #56: a reviewer that stopped without a word,
+    /// its session still open, kept its PR from the user for good. Half an
+    /// hour idle and another takes over, once; then the PR is the user's, with why.
+    #[test]
+    fn a_silent_reviewer_is_replaced_once_and_then_the_pr_is_the_users() {
+        const MIN: u64 = 60_000;
+        let (reviews, hands, prs, base) = setup("silent");
+        let r2 = reviews.clone();
+        prs.on_change(Box::new(move |op, pr| r2.pr_changed(op, pr)));
+        // Its session is kept at work: its turn on the PR is never seen to end.
+        prs.found(&[("o/app".into(), 12)], "t3", "shop", Some("fix-login"), false);
+        let k = "o/app#12";
+        let ended = |c: &str| lock(&hands.calls).iter().filter(|x| *x == c).count();
+        let mut at = crate::history::now_ms();
+        let mut looks = |minutes: u64| {
+            let mut out = vec![];
+            for _ in 0..minutes / 2 {
+                at += 2 * MIN;
+                out.extend(reviews.sweep_at(at));
+            }
+            out
+        };
+        // At work for hours: nobody hurries it.
+        assert!(looks(180).is_empty());
+        // Idle, but at work again before the half hour is over: from the start.
+        lock(&hands.idle).insert("t9".into());
+        looks(28);
+        lock(&hands.idle).clear();
+        looks(2);
+        lock(&hands.idle).insert("t9".into());
+        looks(28);
+        // While the PR's session fixes what it found, it rightly waits.
+        reviews.request("report", k, Some(1), "The redirect loops", Some("t9")).unwrap();
+        looks(120);
+        reviews.request("fixed", k, None, "no loop any more", Some("t3")).unwrap();
+        looks(28);
+        assert_eq!((lock(&hands.started).len(), ended("end t9")), (1, 0));
+        // Half an hour of nothing: it ends, and another opens in its place, told where it stood.
+        *lock(&hands.next) = Some("t10".into());
+        assert!(looks(6).is_empty(), "the review goes on");
+        let r = reviews.get(k).unwrap();
+        assert_eq!((r.status.word(), r.reviewer.as_str(), r.rounds, r.replaced), ("reviewing", "t10", 1, true));
+        assert_eq!((lock(&hands.started).len(), ended("end t9")), (2, 1));
+        assert!(base.join(".tower-worktrees/fix-login/review-shop-12").exists(), "its own checkout");
+        let task = lock(&hands.started)[1].last().unwrap().clone();
+        assert!(task.contains("its first reviewer stopped without a word. It had reported: \"The redirect loops\"; the owner since: \"no loop any more\"."), "{task}");
+        assert!(!prs.get(k).unwrap().waiting, "nobody's to merge yet");
+        // The one that was replaced has no say any more.
+        assert!(reviews.request("agree", k, None, "fine", Some("t9")).is_err());
+        // The second one stops as well: over, and the user's, though the session's turn never ended.
+        lock(&hands.idle).insert("t10".into());
+        assert_eq!(looks(34), [k]);
+        assert_eq!((lock(&hands.started).len(), ended("end t10")), (2, 1), "no third one");
+        let pr = prs.get(k).unwrap();
+        let why = "its reviewer stopped without a word, and so did the one before it";
+        assert!(pr.waiting && pr.ready_for_user());
+        assert!(crate::prs::gate(&pr).warnings.contains(&format!("Its review ended without agreement: {why}.")), "{:?}", crate::prs::gate(&pr).warnings);
+        let dev = Pr { base: "dev".into(), score: Some(Default::default()), impact: Some(Default::default()), ..pr.clone() };
+        assert_eq!(crate::prscore::auto_path(&dev, true), crate::prscore::Path::Yours(format!("its review ended without agreement: {why}")));
+        let mut b = crate::decisions::Book::default();
+        assert_eq!(b.sync_merges(&crate::prscore::for_the_user(&prs.list(), true), 1).fresh.len(), 1, "a merge card");
+    }
+
+    /// A review that ends because somebody is gone (its reviewer, or the PR's
+    /// own session) leaves the PR to the user, also when no turn's end was
+    /// ever seen on it. One the user ended themselves (its space closed, its
+    /// review off) brings no card.
+    #[test]
+    fn a_pr_whose_review_nobody_goes_on_with_is_the_users() {
+        for (gone, why) in [("t9", "its reviewer session ended"), ("t3", "the PR's own session ended"), ("", "review was turned off for fix-login")] {
+            let (mut reviews, hands, prs, _) = setup(&format!("nobody-{gone}"));
+            reviews.owner_grace_ms = 0;
+            prs.found(&[("o/app".into(), 12)], "t3", "shop", Some("fix-login"), false);
+            let pr = prs.get("o/app#12").unwrap();
+            reviews.pr_changed("open", &pr);
+            assert!(!prs.get("o/app#12").unwrap().waiting);
+            match gone {
+                "" => lock(&hands.off).insert("fix-login".into()),
+                a => lock(&hands.gone).insert(a.into()),
+            };
+            assert_eq!(reviews.sweep(), ["o/app#12"], "{why}");
+            let pr = prs.get("o/app#12").unwrap();
+            assert_eq!((pr.review.as_ref().unwrap().why.as_str(), pr.waiting), (why, !gone.is_empty()));
+            let mut b = crate::decisions::Book::default();
+            assert_eq!(b.sync_merges(&crate::prscore::for_the_user(&prs.list(), true), 1).fresh.len(), usize::from(!gone.is_empty()), "{why}");
+        }
+    }
+
+    /// One replaced for one commit has its reviewer replaced again for the next.
+    #[test]
+    fn a_review_begun_again_may_have_its_reviewer_replaced_again() {
+        let mut b = Book::default();
+        let pr = Pr { repo: "o/app".into(), number: 12, state: "open".into(), head_sha: "aaaaaaa1".into(), session: "t3".into(), ..Default::default() };
+        b.begin(&pr, None, None, 1);
+        b.started("o/app#12", "t9", None, 2);
+        assert!(b.replace("o/app#12", "t8", "x", 3).is_none(), "not the one on it");
+        assert!(b.replace("o/app#12", "t9", "x", 3).is_some());
+        b.started("o/app#12", "t10", None, 4);
+        assert!(b.replace("o/app#12", "t10", "x", 5).is_none(), "once");
+        b.agree("o/app#12", "fine", "t10", "aaaaaaa1", 6).unwrap();
+        b.reopen(&Pr { head_sha: "bbbbbbb2".into(), ..pr }, 7).unwrap();
+        b.started("o/app#12", "t11", None, 8);
+        assert!(b.replace("o/app#12", "t11", "x", 9).is_some());
     }
 
     #[test]
@@ -1734,6 +2079,64 @@ mod tests {
         }
     }
 
+    /// The PR `setup` serves, into dev instead of main.
+    fn into_dev(prs: &Prs) {
+        github_says(prs, |v| v["baseRefName"] = json!("dev"));
+    }
+
+    /// While the tower merges into dev itself, nobody looks after the
+    /// reviewer: it rules on what only a word or a path flagged before it agrees.
+    #[test]
+    fn a_reviewer_rules_on_what_a_path_flagged_before_it_agrees() {
+        let (reviews, hands, prs, _) = setup("rulings");
+        into_dev(&prs);
+        lock(&hands.owner)["status"] = json!({ "app": "claude" });
+        hands.auto.store(true, std::sync::atomic::Ordering::SeqCst);
+        prs.on_score(Box::new(|pr| {
+            let s = crate::prscore::combine(None, &crate::prscore::real_score("Keep the token", &["scripts/harness/auth/store.ts".to_string()]), &pr.head_sha);
+            crate::prscore::Scored { score: Some(s), validation: None, impact: Some(crate::impact::Impact { sha: pr.head_sha.clone(), ..Default::default() }) }
+        }));
+        found(&prs, &reviews, "t3", "shop");
+        let k = "o/app#12";
+        let reviewer = reviews.get(k).unwrap().reviewer;
+        // Its task says so, with the command.
+        let task = lock(&hands.started)[0].last().unwrap().clone();
+        assert!(task.contains("tower review flag o/app#12 auth clear|checked|real") && task.contains("nobody looks at it after you"), "{task}");
+        let e = reviews.request("agree", k, None, "fine", Some(&reviewer)).unwrap_err().to_string();
+        assert!(e.contains("not agreed yet") && e.contains("tower review flag o/app#12 auth clear|checked|real"), "{e}");
+        assert_eq!(reviews.request("show", k, None, "", Some(&reviewer)).unwrap()["to_rule"][0]["kind"], "auth");
+        // Only its reviewer rules on it.
+        for by in [Some("t3"), Some("t40"), None, Some("")] {
+            assert!(reviews.request("flag", k, None, "auth clear Only the test harness reads it.", by).is_err(), "{by:?}: its own session, a tower, or nobody the tower can name");
+            assert!(reviews.request("holds", k, None, "Totals \"run it on a copy\"", by).is_err(), "{by:?}");
+        }
+        assert!(prs.get(k).unwrap().rulings.is_empty());
+        // Told that it may add what the tower didn't find.
+        assert!(task.contains("tower review flag o/app#12 <") && task.contains("When the diff does one it didn't find"), "{task}");
+        let v = reviews.request("flag", k, None, "auth clear Only the test harness reads it.", Some(&reviewer)).unwrap();
+        assert_eq!(v["to_rule"], json!([]));
+        assert_eq!(prs.get(k).unwrap().rulings[0].by, reviewer);
+        // A check its session left for dev, taken back: its session is told, and it holds the merge.
+        prs.report_check(k, "Totals on dev", "after-merge", "only dev has the orders", "t3").unwrap();
+        assert_eq!(reviews.request("show", k, None, "", Some(&reviewer)).unwrap()["on_dev"][0]["check"], "Totals on dev");
+        assert!(reviews.request("holds", k, None, "Totals", Some(&reviewer)).is_err(), "say how");
+        reviews.request("agree", k, None, "fine", Some(&reviewer)).unwrap();
+        assert_eq!(reviews.get(k).unwrap().status, reviews::Status::Agreed);
+
+        // Auto-merge off: every merge is the user's, and nothing is asked of the reviewer.
+        let (reviews, hands, prs, _) = setup("rulings-off");
+        into_dev(&prs);
+        prs.on_score(Box::new(|pr| crate::prscore::Scored {
+            score: Some(crate::prscore::combine(None, &crate::prscore::real_score("Keep the token", &["src/auth/store.ts".to_string()]), &pr.head_sha)),
+            validation: None,
+            impact: None,
+        }));
+        found(&prs, &reviews, "t3", "shop");
+        assert!(!lock(&hands.started)[0].last().unwrap().contains("tower review flag"));
+        let reviewer = reviews.get(k).unwrap().reviewer;
+        reviews.request("agree", k, None, "fine", Some(&reviewer)).unwrap();
+    }
+
     /// PR 12 as GitHub has it from now on, with `change` made to it.
     fn github_says(prs: &Prs, change: impl Fn(&mut Value)) {
         let f = prs.gh().with_file_name("pr-12.json");
@@ -1797,5 +2200,246 @@ mod tests {
         bring(&prs, &reviews.path);
         assert_eq!(prs.get(k).unwrap().review.unwrap().base, "dev");
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// A check a session named itself has its whole sentence as its name.
+    #[test]
+    fn r47b_its_reviewer_takes_back_a_check_named_in_several_words() {
+        let (reviews, _h, prs, _) = setup("r47b-holds");
+        into_dev(&prs);
+        found(&prs, &reviews, "t3", "shop");
+        let k = "o/app#12";
+        let reviewer = reviews.get(k).unwrap().reviewer;
+        prs.report_check(k, "Totals on dev", "after-merge", "only dev has the orders", "t3").unwrap();
+        let shown = reviews.request("show", k, None, "", Some(&reviewer)).unwrap()["on_dev"][0]["check"].as_str().unwrap().to_string();
+        // As the command line joins them (`text.join(" ")`).
+        let r = reviews.request("holds", k, None, &[shown.as_str(), "seed the orders and run it here"].join(" "), Some(&reviewer));
+        assert!(r.is_ok(), "{r:?}");
+    }
+
+    /// Agreed, then a push the tower hasn't seen, then the same reviewer agrees again.
+    #[test]
+    fn r47b_agreeing_again_after_a_push_doesnt_cover_it() {
+        let (reviews, _h, prs, _) = setup("r47b-again");
+        into_dev(&prs);
+        found(&prs, &reviews, "t3", "shop");
+        let k = "o/app#12";
+        let reviewer = reviews.get(k).unwrap().reviewer;
+        reviews.request("agree", k, None, "fine", Some(&reviewer)).unwrap();
+        github_says(&prs, |v| v["headRefOid"] = json!("fffffff1"));
+        let r = reviews.request("agree", k, None, "still fine", Some(&reviewer));
+        let now = reviews.get(k).unwrap();
+        assert!(r.is_err() || !matches!(now.status, reviews::Status::Agreed) , "{r:?} {:?} {}", now.status, now.agreed_sha);
+        assert_ne!(now.agreed_sha, "fffffff1");
+    }
+
+    /// Its reviewer found something, its session's turns end, and no fix ever
+    /// comes: after a day the user hears of it, once, on a card of its own
+    /// (a merge card would offer to merge what the reviewer found).
+    #[test]
+    fn r67_a_pr_whose_session_never_fixes_what_was_found_reaches_the_user() {
+        let (reviews, hands, prs, base) = setup("r67-never-fixed");
+        found(&prs, &reviews, "t3", "fix-login");
+        let k = "o/app#12";
+        reviews.request("report", k, Some(1), "The redirect loops", Some("t9")).unwrap();
+        lock(&hands.idle).extend(["t3".to_string(), "t9".to_string()]);
+        const HOUR: u64 = 60 * 60_000;
+        let start = crate::history::now_ms();
+        let hours = |from: u64, to: u64| {
+            for h in from * 6..to * 6 {
+                reviews.sweep_at(start + h * HOUR / 6);
+                if h % 12 == 0 {
+                    prs.found(&[("o/app".into(), 12)], "t3", "shop", Some("fix-login"), true); // its turn ended again
+                }
+            }
+        };
+        let cards = || lock(&hands.calls).iter().filter(|c| c.starts_with("raise ")).count();
+        let settled = || lock(&hands.calls).iter().filter(|c| c.starts_with("settle ")).count();
+        hours(1, 24);
+        assert_eq!(cards(), 0, "a day, not less");
+        // At work when the day is over: it may be on it.
+        lock(&hands.idle).remove("t3");
+        hours(24, 26);
+        assert_eq!(cards(), 0);
+        lock(&hands.idle).insert("t3".into());
+        // On hold, it is with the user already.
+        prs.set_held(k, Some(crate::into_dev::Held { words: "after the demo".into(), by: "mac".into(), at_ms: 1, card: true }));
+        hours(26, 28);
+        assert_eq!(cards(), 0);
+        prs.set_held(k, None);
+        hours(28, 90);
+        assert_eq!((cards(), settled()), (1, 0), "once, and it stays");
+        let merge = crate::decisions::Book::default().sync_merges(&crate::prscore::for_the_user(&prs.list(), true), 1).fresh;
+        assert!(merge.is_empty(), "one card, not a second one to merge it");
+        let r = reviews.get(k).unwrap();
+        assert_eq!(r.status, reviews::Status::Changes, "a fix still goes to its reviewer");
+        let (title, detail, options) = reviews::untouched_decision(&r);
+        assert!(title.ends_with("found in PR #12 (o/app): The redirect loops") && detail.contains("shop (t3)"), "{title} / {detail}");
+        assert!(options[0].pick && options[0].text.contains("tower review fixed o/app#12"), "{options:?}");
+        // Its session says it is fixed: the card is over, and nothing it left behind keeps the next one away.
+        reviews.request("fixed", k, None, "no loop any more", Some("t3")).unwrap();
+        assert_eq!((settled(), reviews.get(k).unwrap().untouched), (1, None));
+        let told = || lock(&hands.notes).iter().filter(|(to, _)| to == "t3").count();
+        let before = told();
+        reviews.request("report", k, Some(1), "It still loops on Safari", Some("t9")).unwrap();
+        assert_eq!(told(), before + 1, "its session is told as ever");
+        let r = reviews.get(k).unwrap();
+        assert!(!r.left_alone(r.updated_ms + 24 * HOUR - 1) && r.left_alone(r.updated_ms + 24 * HOUR));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    // ---- the second read of #67 ----
+
+    /// Agreed; then its space is closed, or its review switched off; then a
+    /// commit comes (GitHub's "Update branch" is one): no reviewer is asked
+    /// again, and it waits for one, shown nowhere.
+    #[test]
+    fn r67c_a_push_nobody_reviews_any_more_doesnt_hide_the_pr() {
+        let mut hidden = vec![];
+        for closed in [true, false] {
+            let (reviews, hands, prs, base) = setup(&format!("r67c-push-{closed}"));
+            found(&prs, &reviews, "t3", "fix-login");
+            let k = "o/app#12";
+            reviews.request("agree", k, None, "fine", Some("t9")).unwrap();
+            lock(if closed { &hands.closed } else { &hands.off }).insert("fix-login".into());
+            let head = "f".repeat(40);
+            serve(prs.gh(), 12, "OPEN", json!([{"__typename":"CheckRun","name":"test","status":"COMPLETED","conclusion":"SUCCESS"}]), &head);
+            prs.poll(k);
+            let start = crate::history::now_ms();
+            for h in 0..72 {
+                reviews.sweep_at(start + h * 60 * 60_000);
+                prs.found(&[("o/app".into(), 12)], "t3", "shop", Some("fix-login"), true);
+            }
+            let p = prs.get(k).unwrap();
+            let dev = Pr {
+                base: "dev".into(),
+                score: Some(crate::prscore::Score { sha: head.clone(), ..Default::default() }),
+                impact: Some(crate::impact::Impact { sha: head.clone(), ..Default::default() }),
+                asked_validation: true,
+                validation_wait_ms: 0,
+                ..p
+            };
+            let path = crate::prscore::auto_path(&dev, true);
+            let mut b = crate::decisions::Book::default();
+            let cards = b.sync_merges(&crate::prscore::for_the_user(&[dev], true), 1).fresh.len();
+            println!("R67C push, closed {closed}: after three days {cards} cards; {path:?}; reviewers opened {}", lock(&hands.started).len());
+            hidden.extend((cards != 1).then_some(if closed { "its space closed" } else { "its review switched off" }));
+            let _ = std::fs::remove_dir_all(base);
+        }
+        assert!(hidden.is_empty(), "hidden for three days: {hidden:?}");
+    }
+
+    /// Agreed, pushed to in a space that doesn't review; then `back`: the branch is
+    /// at the agreed commit again, or the space reviews again (no new commit).
+    #[test]
+    fn the_way_back_after_a_push_nobody_reviewed() {
+        let mut wrong = vec![];
+        for back in ["the agreed commit", "the space reviews"] {
+            let (reviews, hands, prs, base) = setup(&format!("way-back-{}", back.len()));
+            found(&prs, &reviews, "t3", "fix-login");
+            let k = "o/app#12";
+            let first = prs.get(k).unwrap().head_sha;
+            reviews.request("agree", k, None, "fine", Some("t9")).unwrap();
+            lock(&hands.off).insert("fix-login".into());
+            let ok = || json!([{"__typename":"CheckRun","name":"test","status":"COMPLETED","conclusion":"SUCCESS"}]);
+            serve(prs.gh(), 12, "OPEN", ok(), &"f".repeat(40));
+            prs.poll(k);
+            let mid = prs.get(k).unwrap().review.map(|r| (r.status, r.why));
+            assert!(mid.as_ref().is_some_and(|m| m.0 == "ended"), "{mid:?}");
+            if back == "the agreed commit" {
+                serve(prs.gh(), 12, "OPEN", ok(), &first);
+            } else {
+                lock(&hands.off).clear();
+            }
+            let n = lock(&hands.started).len();
+            let start = crate::history::now_ms();
+            for h in 0..5 {
+                prs.poll(k);
+                reviews.sweep_at(start + h * 60 * 60_000);
+                prs.found(&[("o/app".into(), 12)], "t3", "shop", Some("fix-login"), true);
+            }
+            let end = prs.get(k).unwrap().review.map(|r| (r.status, r.sha, r.why));
+            let more = lock(&hands.started).len() - n;
+            let fine = match back {
+                "the agreed commit" => more == 0 && end.as_ref().is_some_and(|e| e.0 == "agreed"),
+                _ => more == 1 || end.as_ref().is_some_and(|e| e.0 != "ended"),
+            };
+            wrong.extend((!fine).then_some(back));
+            let _ = std::fs::remove_dir_all(base);
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
+    /// A reviewer whose account is at its limit isn't silent: the real check
+    /// (`Real::idle`) with a stand-in for Herdr. In a process of its own,
+    /// for the stand-in is named by the environment and the failover is one for all.
+    #[test]
+    fn r67c_a_reviewer_at_its_accounts_limit_isnt_silent() {
+        let dir = std::env::temp_dir().join(format!("tower-at-limit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let hc = dir.join("hc");
+        std::fs::write(&hc, "#!/bin/sh\nD=\"${0%/*}\"\necho \"$*\" >> \"$D/calls\"\ncase \"$1\" in get) cat \"$D/t9.json\" ;; read) cat \"$D/screen\" ;; *) exit 1 ;; esac\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hc, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let me = "daemon::reviews::tests::r67c_in_its_own_process";
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", me, "--ignored", "--nocapture", "--test-threads=1"])
+            .env("HERDER_TOWER_HC", &hc)
+            .env("HERDER_TOWER_HOME", dir.join("home"))
+            .env("HERDER_TOWER_STATE", dir.join("state"))
+            .env("HERDER_TOWER_DATA", dir.join("data"))
+            .env("TOWER_AT_LIMIT_DIR", &dir)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+        println!("{}", said.lines().filter(|l| l.contains("R67C")).collect::<Vec<_>>().join("\n"));
+        assert!(out.status.success() && said.contains("1 passed"), "{said}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[ignore = "run by r67c_a_reviewer_at_its_accounts_limit_isnt_silent, in a process of its own"]
+    fn r67c_in_its_own_process() {
+        let Some(dir) = std::env::var_os("TOWER_AT_LIMIT_DIR").map(PathBuf::from) else { return };
+        let write = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
+        let t9 = |state: &str| json!({ "address": "t9", "state": "live", "name": "review-shop-12", "status": { "state": state, "app": "claude-code" } }).to_string();
+        let (asked, limit) = ("❯ \n", "⎿  You've hit your weekly limit · resets Dec 24 at 3pm (Europe/Berlin)\n❯ \n");
+        write("t9.json", &t9("idle"));
+        write("screen", limit);
+        let shared = super::super::state::Shared::new(super::super::state::State::new("ptt", "test", "test"));
+        let decisions = super::super::decisions::Decisions::at(shared, dir.join("decisions.json"));
+        let sendq = super::super::sendq::SendQueue::at(dir.join("queue.json"));
+        // (The failover runs, as in the daemon.)
+        let failover = super::super::failover::Failover::open(decisions.clone(), sendq.clone());
+        failover.r67c_runs();
+        let watches = super::super::watch::Watches::default();
+        let hands = Arc::new(Real { sendq, decisions, watches });
+        let prs = Prs::at(dir.join("prs.json"), dir.join("no-gh"));
+        let reviews = Reviews::at(dir.join("reviews.json"), dir.join("own"), prs, None, hands);
+        let pr = Pr { repo: "o/app".into(), number: 12, state: "open".into(), head_sha: "aaaaaaa1".into(), session: "t3".into(), ..Default::default() };
+        lock(&reviews.book).begin(&pr, None, None, 1);
+        lock(&reviews.book).started("o/app#12", "t9", None, 2);
+        let r = reviews.get("o/app#12").unwrap();
+        let start = crate::history::now_ms();
+        // `silent` only: replacing one would start a session.
+        let mut at = 0;
+        let mut silent_within = |minutes: u64| {
+            (0..minutes / 2).find_map(|i| {
+                at += 2;
+                reviews.silent(&r, start + at * 60_000).then_some(i * 2)
+            })
+        };
+        assert_eq!(silent_within(180), None, "at its limit for three hours: its screen says so");
+        // The failover keeps it until an account is back; its screen says nothing of it.
+        write("screen", asked);
+        failover.r67c_waits("t9", true);
+        assert_eq!(silent_within(180), None, "held by the failover for three hours");
+        failover.r67c_waits("t9", false);
+        let after = silent_within(60);
+        println!("R67C at its limit: never silent in 180 minutes by its screen, nor in 180 held by the failover; its account back, silent after {after:?}");
+        assert!(after.is_some_and(|m| (28..=34).contains(&m)), "the half hour counts from when its account is back: {after:?}");
+        write("t9.json", &t9("working"));
+        assert_eq!(silent_within(60), None, "at work");
     }
 }
