@@ -1231,7 +1231,7 @@ pub(super) mod tests {
     /// own words, or a space with no goal, need no reader.
     #[test]
     fn a_step_on_a_note_goes_out_only_once_it_is_read() {
-        let mut s = Shop::new("reader");
+        let s = Shop::new("reader");
         let now = s.settle(T);
         assert!(s.d.refuses("shop", "Write the gift card tests").is_ok());
         assert!(s.d.refuses("shop", "Write the gift card tests").is_ok());
