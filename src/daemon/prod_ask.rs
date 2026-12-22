@@ -66,7 +66,7 @@ pub fn on_dev_since(releases: &Value, pr: &mut Pr) -> bool {
 /// What a session is told whose look on dev the tower sees no deploy for yet.
 pub fn too_early(releases: &Value, pr: &Pr) -> Option<String> {
     let look = ask::look(pr).filter(|c| c.passed())?;
-    let before = ask::early(pr) || super::on_dev(releases, pr) == crate::into_dev::OnDev::NotYet && pr.for_prod.as_ref().is_some_and(|f| f.dev_ms == 0);
+    let before = super::on_dev(releases, pr) == crate::into_dev::OnDev::NotYet && pr.for_prod.as_ref().is_some_and(|f| f.dev_ms == 0);
     before.then(|| format!("The tower sees no deploy of dev with {} yet. If you looked before it was there, look again once it is and report again: tower validate {} {} {} --evidence \"\u{2026}\"", pr.key(), pr.key(), ask::LOOK, look.status))
 }
 
@@ -486,6 +486,7 @@ pub(crate) mod tests {
         assert!(!on_dev_since(&at("deployed", Some(NOW + 500)), &mut p) && since(&p) == NOW + 5);
         ask::report(&mut p, "passed", "the list shows 3 rows", "t1", NOW + 6).unwrap();
         assert_eq!(too_early(&at("deployed", Some(NOW + 500)), &p), None);
+        assert_eq!(too_early(&at("merged", None), &p), None, "dev had it before, and an older commit is deployed there now");
         assert!(!on_dev_since(&at("deployed", Some(NOW + 500)), &mut p) && ask::seen(&p));
         // The same number in another repo is another change.
         let mut other = Pr { repo: "o/other".into(), ..unseen(1) };

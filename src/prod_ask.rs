@@ -399,6 +399,10 @@ pub(crate) mod tests {
         assert_eq!(kinds(&p), [ON_DEV], "it is still missing");
         assert_eq!(asked(&p, || true, || false), Some(Asked { state: ANSWERED.into(), said: "no test account on dev".into() }), "also once it has ended");
         assert!(!due(&p, &PLACE, MERGED + 3 * MIN) && !settling(&p, MERGED + 3 * MIN) && !into_dev::owing(&p) && p.follow.is_none());
+        // Said without having been asked: nor is it asked then.
+        let mut p = unseen(1);
+        report(&mut p, "not-run", "no test account on dev", "t1", MERGED + MIN).unwrap();
+        assert!(!due(&p, &PLACE, MERGED + 2 * MIN) && asked(&p, || false, || false).unwrap().state == ANSWERED);
         // What it said of a check before the merge is no answer to this.
         let mut p = unseen(1);
         p.validation.as_mut().unwrap().checks.push(check("c2", prscore::NOT_RUN, Some(MERGED - 5)));
@@ -426,6 +430,11 @@ pub(crate) mod tests {
         assert_eq!(state(&p, true, true).as_deref(), Some(ENDED), "it was asked");
         report(&mut p, "not-run", "no test account on dev", "t1", MERGED + 2 * MIN).unwrap();
         assert_eq!(state(&p, true, true).as_deref(), Some(ANSWERED));
+        // It looked without having been asked, and a planned check of it has no result.
+        let mut p = unseen(1);
+        p.validation.as_mut().unwrap().checks.push(check("c2", prscore::PLANNED, None));
+        report(&mut p, "passed", "the list shows 3 rows", "t1", MERGED + MIN).unwrap();
+        assert_eq!(state(&p, true, true).as_deref(), Some(ENDED));
     }
 
     /// The bug space stays for the answer, and no longer.
