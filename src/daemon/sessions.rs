@@ -327,7 +327,8 @@ impl Sessions {
         // A copy of the conversation it had (Claude Code went on with it under
         // a new id, as on another account): the same conversation, so what it
         // asked and said stays.
-        let copy = ev.event == "start" && !ev.session_id.is_empty() && !ev.forked_from.is_empty() && ev.forked_from == s.session_id;
+        // (So does one whose conversation was compacted.)
+        let copy = ev.event == "compact" || ev.event == "start" && !ev.session_id.is_empty() && !ev.forked_from.is_empty() && ev.forked_from == s.session_id;
         if copy {
             s.session_id = ev.session_id.clone();
         }
@@ -374,6 +375,8 @@ impl Sessions {
                 }
                 Change::Started
             }
+            // Its conversation was compacted: it goes on with what it does, or stays idle.
+            "compact" => Change::Nothing,
             "prompt" => {
                 s.state = SessionStatus::Working;
                 s.prompt = text;
@@ -657,6 +660,25 @@ mod tests {
         assert_eq!(Sessions::at(p.clone()).get("t5").unwrap().said, "Fixed it; tests pass.");
         // An idle reminder after the turn is no question.
         assert_eq!(r.apply(&ev("notify", "Claude is waiting for your input", t0 + 4)), Change::Nothing);
+        let _ = std::fs::remove_file(p);
+    }
+
+    /// A long turn's conversation is compacted on the way: the session works
+    /// on, and what it says of itself then still counts. After a turn, it stays done.
+    #[test]
+    fn a_compaction_leaves_the_session_as_it_is() {
+        let (r, p) = reg();
+        let t0 = crate::history::now_ms();
+        r.apply(&ev("start", "", t0));
+        r.apply(&ev("prompt", "paint the boat shed", t0 + 1));
+        assert_eq!(r.apply(&ev("compact", "", t0 + 2)), Change::Nothing);
+        let s = r.get("t5").unwrap();
+        assert_eq!((s.state, s.prompt.as_str(), s.event_ms), (SessionStatus::Working, "paint the boat shed", t0 + 2));
+        assert_eq!(r.apply(&ev("notify", "Claude needs your permission to use Bash", t0 + 3)), Change::Waiting);
+        r.apply(&ev("stop", "Painted.", t0 + 4));
+        r.apply(&AgentEvent { session_id: "s2".into(), ..ev("compact", "", t0 + 5) });
+        let s = r.get("t5").unwrap();
+        assert_eq!((s.state, s.said.as_str(), s.session_id.as_str()), (SessionStatus::Done, "Painted.", "s2"));
         let _ = std::fs::remove_file(p);
     }
 
