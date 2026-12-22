@@ -1724,6 +1724,8 @@ pub struct Deck {
     /// What was answered here lately, newest last: each can be taken back
     /// until it goes (`Left`).
     left: Vec<Left>,
+    /// How many answers were given here (`Left::n`).
+    given: u64,
     /// Cards whose answer didn't go, and why.
     trouble: HashMap<String, String>,
 }
@@ -1738,6 +1740,10 @@ pub enum Send {
     Answer { target: String, body: Value },
     /// These PRs of a merge card, in order (`crate::daemon::merges`).
     Merge { card: String, prs: Vec<String> },
+    /// One PR, at the commit its card showed (`sha`): with another one there
+    /// by now it is refused, and its card is back (`crate::prs::merge`).
+    /// `anyway`: although a check fails.
+    MergeOne { key: String, repo: String, number: u64, sha: String, anyway: bool },
 }
 
 impl Send {
@@ -1752,6 +1758,17 @@ impl Send {
                 }
                 Ok(())
             }
+            Send::MergeOne { key, repo, number, sha, anyway } => {
+                if sha.is_empty() {
+                    anyhow::bail!("Not merged: the tower hasn't looked at this pull request yet.");
+                }
+                if let Err(e) = crate::prs::merge(&crate::prs::gh_bin(), &repo, number, &sha, anyway) {
+                    anyhow::bail!("Not merged: {}", e.message());
+                }
+                // The daemon asks GitHub too, then tells the session and the brain.
+                let _ = crate::protocol::send(&crate::protocol::Request::PrMerged { pr: key, by: "mac".into() });
+                Ok(())
+            }
         }
     }
 }
@@ -1761,6 +1778,8 @@ impl Send {
 pub struct Left {
     /// The decision it answers.
     pub id: String,
+    /// Which answer it is: one given again after an Undo is another.
+    pub n: u64,
     pub said: String,
     /// "Always" is offered with it.
     pub rule: Option<RuleOffer>,
@@ -1802,15 +1821,17 @@ impl Deck {
     }
 
     /// An answer was given to `id` here: it goes after `TAKE_BACK_MS`
-    /// (`goes`), unless it is taken back.
-    pub fn leave(&mut self, id: &str, said: String, rule: Option<RuleOffer>, send: Send, now_ms: u64) {
+    /// (`goes`, with the number it returns), unless it is taken back.
+    pub fn leave(&mut self, id: &str, said: String, rule: Option<RuleOffer>, send: Send, now_ms: u64) -> u64 {
         self.left.retain(|l| l.send.is_some() || now_ms.saturating_sub(l.at_ms) < RULE_MS);
         for l in &mut self.left {
             l.rule = None;
         }
         self.trouble.remove(id);
         self.look_away();
-        self.left.push(Left { id: id.to_string(), said, rule, at_ms: now_ms, send: Some(send) });
+        self.given += 1;
+        self.left.push(Left { id: id.to_string(), n: self.given, said, rule, at_ms: now_ms, send: Some(send) });
+        self.given
     }
 
     /// Undo: it is not sent, and its card is the one showing. False when it went already.
@@ -1821,9 +1842,10 @@ impl Deck {
         true
     }
 
-    /// Its moment is over: what to send now (None: it was taken back).
-    pub fn goes(&mut self, id: &str) -> Option<Send> {
-        self.left.iter_mut().find(|l| l.id == id && l.send.is_some())?.send.take()
+    /// The moment of answer `n` to `id` is over: what to send now (None: it
+    /// was taken back; another answer given since has its own moment).
+    pub fn goes(&mut self, id: &str, n: u64) -> Option<Send> {
+        self.left.iter_mut().find(|l| l.id == id && l.n == n && l.send.is_some())?.send.take()
     }
 
     /// It didn't go: its line is over, and its card says why.
@@ -2430,20 +2452,35 @@ mod tests {
         deck.leave("d1", "Yes".into(), None, send("d1"), 1_000);
         assert_eq!(deck.last_left(1_500).map(|l| (l.said.clone(), l.open(1_500))), Some(("Yes".into(), true)));
         assert!(deck.take_back("d1"));
-        assert!(deck.goes("d1").is_none(), "nothing is sent");
+        assert!(deck.goes("d1", 1).is_none(), "nothing is sent");
         assert!(deck.last_left(1_600).is_none());
         // Given again, and gone: Undo comes too late, and it goes once.
-        deck.leave("d1", "No".into(), None, send("d1"), 2_000);
-        assert!(deck.goes("d1").is_some());
+        let n = deck.leave("d1", "No".into(), None, send("d1"), 2_000);
+        assert!(deck.goes("d1", n).is_some());
         assert!(!deck.take_back("d1"));
-        assert!(deck.goes("d1").is_none());
+        assert!(deck.goes("d1", n).is_none());
+    }
+
+    /// Yes, Undo, then No within the first one's moment: the timer of the
+    /// Yes still comes, and must not send the No (it was given just now).
+    #[test]
+    fn an_answer_given_again_after_an_undo_has_its_whole_moment() {
+        let mut deck = Deck::default();
+        let first = deck.leave("d1", "Yes".into(), None, send("d1"), 0);
+        assert!(deck.take_back("d1"));
+        let second = deck.leave("d1", "No".into(), None, send("d1"), 3_000);
+        assert!(deck.goes("d1", first).is_none(), "the first one's timer, 4 s after it: the second is 1 s old");
+        assert!(deck.take_back("d1"), "and can still be taken back");
+        let third = deck.leave("d1", "No".into(), None, send("d1"), 3_500);
+        assert!(deck.goes("d1", second).is_none());
+        assert!(deck.goes("d1", third).is_some(), "its own moment is over: it goes");
     }
 
     #[test]
     fn an_answer_that_did_not_go_says_why_on_its_card() {
         let mut deck = Deck::default();
-        deck.leave("d1", "Yes".into(), None, send("d1"), 0);
-        deck.goes("d1");
+        let n = deck.leave("d1", "Yes".into(), None, send("d1"), 0);
+        deck.goes("d1", n);
         deck.failed("d1", "the question changed".into());
         assert_eq!(deck.trouble("d1"), Some("the question changed"));
         assert!(deck.last_left(10).is_none(), "nothing says it was answered");

@@ -888,6 +888,8 @@ impl Panel {
             f.settings_scroll.clone()
         });
         let scroll = scroll.or_else(|| (matches!(scope, Scope::All) && !crate::orb::look::before()).then(|| self.day.scroll.clone()));
+        let of_space = self.day.space_scroll(scope.space().filter(|_| !crate::orb::look::before()));
+        let scroll = scroll.or(of_space);
         let scroll = scroll.or_else(|| self.full.as_ref().filter(|_| matches!(scope, Scope::New)).map(|f| f.launch_scroll.clone()));
         let pane = div()
             .id(SharedString::from(format!("pane-{}", scope_key(&scope))))

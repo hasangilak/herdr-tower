@@ -721,7 +721,10 @@ impl Panel {
         let Some(d) = all.iter().find(|d| d.id == id && d.yours()) else { return false };
         if !look::before() {
             let Some(a) = self.card_answers(d, cx).into_iter().nth(n) else { return false };
-            self.do_press(d, a.press, cx);
+            // Out of view, or not what is drawn any more: nobody read it there. The key does nothing.
+            if self.in_view.borrow().contains(&n) && self.as_drawn(&id, cx) {
+                self.do_press(d, a.press, cx);
+            }
             return true;
         }
         if d.kind == Kind::Merge && !d.prs.is_empty() {

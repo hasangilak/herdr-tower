@@ -337,12 +337,13 @@ pub(crate) fn leave(tower: &gpui::Entity<Tower>, id: &str, said: String, rule: O
             return;
         }
         let merge = matches!(send, model::Send::Merge { .. });
-        t.deck.leave(id, said, rule, send, crate::history::now_ms());
+        let one = if let model::Send::MergeOne { key, .. } = &send { Some(key.clone()) } else { None };
+        let n = t.deck.leave(id, said, rule, send, crate::history::now_ms());
         cx.notify();
         let id = id.to_string();
         cx.spawn(async move |tower, cx| {
             cx.background_executor().timer(Duration::from_millis(model::TAKE_BACK_MS)).await;
-            let Ok(Some(send)) = tower.update(cx, |t, _| t.deck.goes(&id)) else { return };
+            let Ok(Some(send)) = tower.update(cx, |t, _| t.deck.goes(&id, n)) else { return };
             let r = cx.background_executor().spawn(async move { send.go() }).await;
             if merge && r.is_ok() {
                 // The daemon says it merges a moment later: the card stays away until then.
@@ -350,8 +351,11 @@ pub(crate) fn leave(tower: &gpui::Entity<Tower>, id: &str, said: String, rule: O
             }
             let _ = tower.update(cx, |t, cx| {
                 t.acts.sent_over(&id);
-                if let Err(e) = r {
-                    t.deck.failed(&id, format!("{e:#}"));
+                match (r, one) {
+                    (Err(e), _) => t.deck.failed(&id, format!("{e:#}")),
+                    // Merged: off its card at once, before `prs.json` says so.
+                    (Ok(()), Some(key)) => t.acts.merged_one(key),
+                    (Ok(()), None) => {}
                 }
                 cx.notify();
             });

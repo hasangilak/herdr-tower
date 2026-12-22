@@ -93,19 +93,110 @@ pub(super) fn shown_order(d: &Decision) -> Vec<usize> {
 }
 
 /// What answering it may do that can't be taken back, in a word or two for
-/// the small line. From why it is the user's (`Decision::why`).
+/// the small line. From why it is the user's (`Decision::why`, in the words
+/// of `crate::questions::reason_of`); a permission's command that migrates a
+/// database, which those rules let through; else that its risk is high.
 pub(super) fn stake_word(d: &Decision) -> Option<&'static str> {
     let why = d.why.to_lowercase();
     let has = |words: &[&str]| words.iter().any(|w| why.contains(w));
+    let command = || [d.title_full.as_str(), d.title.as_str(), d.detail.as_str(), d.full.as_str()].join("\n");
     match () {
         _ if d.kind == Kind::Merge => None,
         _ if has(&["delete", "overwrite", "destroy", "removes"]) => Some("deletes"),
+        _ if has(&["dangerous removal", "rule out an rm"]) => Some("may delete files"),
+        _ if has(&["shared branch"]) => Some("changes a shared branch"),
+        _ if has(&["git history"]) => Some("rewrites git history"),
+        _ if has(&["as root"]) => Some(if command().split_whitespace().any(|w| matches!(w, "sudo" | "doas")) { "runs as root" } else { "changes permissions" }),
+        _ if has(&["kills processes"]) => Some("kills processes"),
+        _ if has(&["skips the checks"]) => Some("skips the checks"),
+        _ if has(&["infrastructure"]) => Some("touches infrastructure"),
+        _ if has(&["claude session may do"]) => Some("changes what sessions may do"),
         _ if has(&["deploy", "release"]) => Some("deploys"),
         _ if has(&["money", "billing", "costs"]) => Some("costs money"),
         _ if has(&["secret", "credential"]) => Some("touches secrets"),
         _ if has(&["production"]) => Some("changes production"),
+        _ if d.kind == Kind::Permission && migrates(&command()) => Some("migrates a database"),
+        _ if d.scores.as_ref().is_some_and(|s| s.risk == crate::scoring::Risk::High) => Some("high risk"),
         _ => None,
     }
+}
+
+/// Whether a command changes a database's tables by its migrations: `npm
+/// run db:migrate`, `manage.py migrate`, `alembic upgrade head`, `prisma
+/// migrate deploy`. Not one that only looks, or writes a migration's file.
+fn migrates(command: &str) -> bool {
+    command.to_lowercase().split(['\n', ';', '&', '|']).any(|part| {
+        let words: Vec<&str> = part.split_whitespace().map(|w| w.trim_matches(|c: char| !c.is_alphanumeric())).filter(|w| !w.is_empty()).collect();
+        // Words about one, not one that runs.
+        if words.iter().find(|w| !matches!(**w, "allow" | "bash" | "run")).is_some_and(|w| matches!(*w, "git" | "gh" | "grep" | "rg" | "echo" | "cat" | "ls")) {
+            return false;
+        }
+        words.iter().enumerate().any(|(i, w)| {
+            let next = words.get(i + 1).copied().unwrap_or("");
+            let looks = |w: &str| ["status", "diff", "make", "new", "create", "generate", "list", "help"].iter().any(|x| w.contains(x));
+            match *w {
+                "alembic" => words[i + 1..].iter().any(|w| matches!(*w, "upgrade" | "downgrade")),
+                "goose" | "dbmate" => matches!(next, "up" | "down" | "migrate"),
+                "push" => i > 0 && matches!(words[i - 1], "db" | "drizzle-kit"),
+                "migrate" => !looks(next),
+                w => w.split(':').any(|x| x == "migrate") && !looks(w),
+            }
+        })
+    })
+}
+
+/// What the open card offers, in one string: `home::face`, the question of
+/// several that shows, the commits its PRs show, and each answer with what a
+/// press on it does (not what is ticked: ticks go on one after the other).
+/// While it stays the same, the same place and the same number mean the same.
+pub(super) fn offer_face(d: &Decision, step: usize, lines: &[Line], answers: &[Answer]) -> String {
+    let heads: Vec<&str> = lines.iter().map(|l| l.pr.head_sha.as_str()).collect();
+    let offers: Vec<String> = answers.iter().map(|a| format!("{}\u{1e}{:?}", a.label, a.press)).collect();
+    format!("{}|{step}|{}|{}", super::home::face(d), heads.join("\u{1f}"), offers.join("\u{1f}"))
+}
+
+/// The open card's answers that are in view, by their place (`marks_view`).
+pub(super) type InView = std::rc::Rc<std::cell::RefCell<std::collections::HashSet<usize>>>;
+
+/// Laid over answer `i`: notes, each time it is laid out, whether at least
+/// half of it is in view (a scrolled view shows only a part of what it holds).
+pub(super) fn marks_view(i: usize, seen: &InView) -> AnyElement {
+    let seen = seen.clone();
+    gpui::canvas(
+        move |bounds, window, _| {
+            let shown = bounds.intersect(&window.content_mask().bounds);
+            if shown.size.width > px(0.0) && shown.size.height * 2.0 >= bounds.size.height {
+                seen.borrow_mut().insert(i);
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+    .into_any_element()
+}
+
+/// What a confirmed merge sends. One PR: at the commit its card shows, as
+/// the cards before did. Several: the tower's chain, which merges them in order.
+fn merge_send(card: &str, lines: &[Line], keys: Vec<String>, anyway: bool) -> model::Send {
+    match (keys.as_slice(), keys.first().and_then(|k| lines.iter().find(|l| l.key == *k))) {
+        ([_], Some(l)) => model::Send::MergeOne { key: l.key.clone(), repo: l.pr.repo.clone(), number: l.pr.number, sha: l.pr.head_sha.clone(), anyway },
+        _ => model::Send::Merge { card: card.to_string(), prs: keys },
+    }
+}
+
+/// How many of a merge card's PRs show whole: a few; of many the first (the
+/// rest under Details), so the buttons stay in view.
+fn shown_lines(lines: &[Line], open: bool) -> usize {
+    if open || lines.len() <= 4 { lines.len() } else { 3 }
+}
+
+/// Of the PRs a merge card folds away, those its button merges with
+/// something to mind: they are said over the button all the same.
+fn folded_minds(lines: &[Line], show: usize) -> Vec<&Line> {
+    lines[show.min(lines.len())..].iter().filter(|l| l.clean() && !pr_facts(l).1.is_empty()).collect()
 }
 
 /// Why it came to the user, as a sentence they can read: the reason without
@@ -216,13 +307,14 @@ fn merge_headline(lines: &[Line]) -> String {
 /// something to mind, or with a failing check, it is asked once more, as before.
 pub(super) fn merge_answers(lines: &[Line], acts: Vec<(String, bool, MergeAct)>) -> Vec<Answer> {
     let clean: Vec<&Line> = lines.iter().filter(|l| l.clean()).collect();
-    // One press where it can be put right again: not into production, and
-    // nothing red. What to mind is on the card, over the button that says so.
-    let easy = !clean.is_empty() && clean.iter().all(|l| !crate::prs::is_prod(&l.pr.base) && pr_facts(l).1.iter().all(|(t, _)| *t != Tone::Bad));
+    // One press where it can be put right again: into a dev branch (not
+    // production, nor one the tower can't tell), and nothing red. What to mind is on the card, over the button that says so.
+    let easy = !clean.is_empty() && clean.iter().all(|l| crate::prscore::is_dev(&l.pr.base) && pr_facts(l).1.iter().all(|(t, _)| *t != Tone::Bad));
     let mind = clean.iter().any(|l| !pr_facts(l).1.is_empty());
     let mut bases: Vec<&str> = clean.iter().map(|l| l.pr.base.as_str()).collect();
     bases.dedup();
     let into = bases.join(", then ");
+    let merge_into = |base: &str| if base.is_empty() { "Yes, merge it".to_string() } else { format!("Yes, merge into {base}") };
     let mut out: Vec<Answer> = acts
         .into_iter()
         .map(|(label, primary, act)| match act {
@@ -245,15 +337,15 @@ pub(super) fn merge_answers(lines: &[Line], acts: Vec<(String, bool, MergeAct)>)
             // Its checks fail: the card says which, one more press merges it all the same.
             MergeAct::Ask(ref k) if primary_after_failure(lines, k) => {
                 let base = lines.iter().find(|l| l.key == *k).map_or("", |l| l.pr.base.as_str());
-                Answer::new(format!("Merge into {base} anyway…"), Press::Merge(act))
+                Answer::new(if base.is_empty() { "Merge it anyway…".to_string() } else { format!("Merge into {base} anyway…") }, Press::Merge(act))
             }
             MergeAct::Override(k) | MergeAct::Go(k, true) => {
                 let base = lines.iter().find(|l| l.key == k).map_or("", |l| l.pr.base.as_str());
-                Answer::new(format!("Yes, merge into {base}"), Press::Merge(MergeAct::Go(k, true))).pick(primary)
+                Answer::new(merge_into(base), Press::Merge(MergeAct::Go(k, true))).pick(primary)
             }
             MergeAct::Go(ref k, false) => {
                 let base = lines.iter().find(|l| l.key == *k).map_or(into.as_str(), |l| l.pr.base.as_str());
-                Answer::new(format!("Yes, merge into {base}"), Press::Merge(act)).pick(primary)
+                Answer::new(merge_into(base), Press::Merge(act)).pick(primary)
             }
             act => Answer::new(label, Press::Merge(act)).pick(primary),
         })
@@ -295,6 +387,14 @@ fn again(lines: Vec<&Line>) -> String {
     let mut bases: Vec<&str> = lines.iter().map(|l| l.pr.base.as_str()).filter(|b| crate::prs::is_prod(b)).collect();
     bases.dedup();
     let red = lines.iter().any(|l| pr_facts(l).1.iter().any(|(t, _)| *t == Tone::Bad));
+    // Neither production by its name nor a dev branch: said, so it is no surprise.
+    let mut other: Vec<&str> = lines.iter().map(|l| l.pr.base.as_str()).filter(|b| !crate::prs::is_prod(b) && !crate::prscore::is_dev(b)).collect();
+    other.dedup();
+    if bases.is_empty() && !other.is_empty() {
+        let named: Vec<&str> = other.into_iter().filter(|b| !b.is_empty()).collect();
+        let what = if named.is_empty() { "The tower doesn't know which branch this goes into".to_string() } else { format!("This goes into {}, not into a dev branch", named.join(", ")) };
+        return if red { format!("{what}, with something red above. Merge it anyway?") } else { format!("{what}. Merge it?") };
+    }
     match (bases.is_empty(), red) {
         (false, true) => format!("This ships to production ({}), with something red above. Merge it anyway?", bases.join(", ")),
         (false, false) => format!("This ships to production ({}). Go?", bases.join(", ")),
@@ -421,8 +521,17 @@ fn facts(l: &Line) -> Vec<AnyElement> {
         );
     }
     let mut out = vec![row.into_any_element()];
-    out.extend(mind.into_iter().map(|(t, line)| div().text_size(px(13.0)).line_height(px(18.0)).text_color(tone(t)).line_clamp(3).child(line).into_any_element()));
+    out.extend(mind_lines(mind));
     out
+}
+
+fn mind_lines(mind: Vec<(Tone, String)>) -> impl Iterator<Item = AnyElement> {
+    mind.into_iter().map(|(t, line)| div().text_size(px(13.0)).line_height(px(18.0)).text_color(tone(t)).line_clamp(3).child(line).into_any_element())
+}
+
+/// Only what to mind about a PR, a line each.
+fn minds_of(l: &Line) -> Vec<AnyElement> {
+    mind_lines(pr_facts(l).1).collect()
 }
 
 impl Panel {
@@ -558,8 +667,7 @@ impl Panel {
             out.push(v_flex().gap(px(3.0)).children(facts(l)).into_any_element());
         } else {
             out.push(headline(&merge_headline(lines)));
-            // A few whole; of many, the first (the rest under Details), so the buttons stay in view.
-            let show = if open || lines.len() <= 4 { lines.len() } else { 3 };
+            let show = shown_lines(lines, open);
             let some_go = lines.iter().any(Line::clean);
             for l in &lines[..show] {
                 let out_of = l.held_back().filter(|_| some_go);
@@ -576,8 +684,22 @@ impl Panel {
                         .into_any_element(),
                 );
             }
-            if show < lines.len() {
-                out.push(cstat(format!("and {} more, under Details", lines.len() - show), false));
+            let minds = folded_minds(lines, show);
+            for l in &minds {
+                out.push(
+                    v_flex()
+                        .gap(px(2.0))
+                        .pl(px(10.0))
+                        .border_l_2()
+                        .border_color(rgba(LINE))
+                        .child(div().text_size(px(13.0)).line_height(px(18.0)).truncate().child(format!("#{} {}", l.pr.number, pr_title(&l.pr.title))))
+                        .children(minds_of(l))
+                        .into_any_element(),
+                );
+            }
+            match lines.len() - show - minds.len() {
+                0 => {}
+                n => out.push(cstat(format!("and {n} more, under Details"), false)),
             }
         }
         // Where its merge stands: under way, stopped, or asked once more.
@@ -673,6 +795,8 @@ impl Panel {
             let row = !a.why.is_empty() || a.tick.is_some() || (a.pick && answers.len() > 1 && answers.iter().any(|x| !x.why.is_empty()));
             let el = v_flex()
                 .id(SharedString::from(format!("answer-{}-{i}", d.id)))
+                .relative()
+                .child(marks_view(i, &self.in_view))
                 .min_h(px(38.0))
                 .justify_center()
                 .px(px(12.0))
@@ -710,14 +834,36 @@ impl Panel {
         col.when(shorts > 0, |c| c.child(short)).into_any_element()
     }
 
-    /// A click on an answer. A card that only now took another's place takes
-    /// none: the click was meant for the one before.
+    /// A click on an answer.
     fn press_answer(&mut self, d: &Decision, press: Press, cx: &mut Context<Self>) {
-        let fresh = self.shown_face.as_ref().is_some_and(|(_, since)| !super::home::settled(since.elapsed().as_millis() as u64));
-        if fresh && self.arrived {
-            return;
+        if self.takes_click(d, cx) {
+            self.do_press(d, press, cx);
         }
-        self.do_press(d, press, cx);
+    }
+
+    /// Whether a click on `d`'s card is meant for what it shows. A card that
+    /// only now took another's place takes none, nor one that went on to its
+    /// next question or its merge's last step: the second click of a double
+    /// one was meant for what stood there before.
+    fn takes_click(&mut self, d: &Decision, cx: &mut Context<Self>) -> bool {
+        let fresh = self.shown_face.as_ref().is_some_and(|(_, since)| !super::home::settled(since.elapsed().as_millis() as u64));
+        !(fresh && self.arrived) && self.as_drawn(&d.id, cx)
+    }
+
+    /// The open card `id` still offers what was drawn of it.
+    pub(super) fn as_drawn(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
+        let Some(d) = self.decisions(cx).into_iter().find(|d| d.id == id && d.yours()) else { return false };
+        let now = self.offer_of(&d, cx);
+        self.shown_face.as_ref().is_some_and(|(drawn, _)| *drawn == now)
+    }
+
+    /// `offer_face` of `d` as it is now.
+    fn offer_of(&mut self, d: &Decision, cx: &mut Context<Self>) -> String {
+        let set = if d.kind == Kind::Merge { None } else { self.set_of(d, cx) };
+        let step = set.map_or(0, |s| self.step_of(&s));
+        let lines = if d.kind == Kind::Merge { self.card_lines(d, cx) } else { vec![] };
+        let answers = self.card_answers(d, cx);
+        offer_face(d, step, &lines, &answers)
     }
 
     /// What an answer does, by its button or its number key.
@@ -736,16 +882,15 @@ impl Panel {
                     self.ask_key(&set, key, cx);
                 }
             }
-            Press::Merge(MergeAct::GoAll(keys)) => self.leave_merge(d, keys, cx),
-            // One PR, confirmed: the tower merges it, as it does several.
-            Press::Merge(MergeAct::Go(key, false)) => self.leave_merge(d, vec![key], cx),
+            Press::Merge(MergeAct::GoAll(keys)) => self.leave_merge(d, keys, false, cx),
+            Press::Merge(MergeAct::Go(key, anyway)) => self.leave_merge(d, vec![key], anyway, cx),
             Press::Merge(act) => self.merge_act(d, act, cx),
             Press::Resolve(key) => self.resolve_conflicts(&key, cx),
             Press::Show(a) => self.show_in_herdr(&a, cx),
         }
     }
 
-    fn leave_merge(&mut self, d: &Decision, keys: Vec<String>, cx: &mut Context<Self>) {
+    fn leave_merge(&mut self, d: &Decision, keys: Vec<String>, anyway: bool, cx: &mut Context<Self>) {
         let n: Vec<&str> = keys.iter().map(|k| k.rsplit('#').next().unwrap_or("")).collect();
         let said = match n.as_slice() {
             [one] => format!("Merging #{one}"),
@@ -757,7 +902,8 @@ impl Panel {
                 a.steps.remove(k);
             }
         });
-        self.leave(&d.id, said, None, model::Send::Merge { card: d.id.clone(), prs: keys }, cx);
+        let send = merge_send(&d.id, &self.card_lines(d, cx), keys, anyway);
+        self.leave(&d.id, said, None, send, cx);
     }
 
     /// An answer given here: its card goes at once, and the answer itself
@@ -836,6 +982,7 @@ impl Panel {
                             .gap(px(6.0))
                             .items_center()
                             .child(mbtn(format!("send-{id}"), if merge { "Ask for it" } else { "Send" }, false, None).on_click(cx.listener(move |this, _, _, cx| match &s2 {
+                                _ if !this.takes_click(&d2, cx) => {}
                                 Some((set, t)) => this.commit(set, *t, cx),
                                 None => this.answer_words(&d2.id, cx),
                             })))
@@ -860,7 +1007,7 @@ impl Panel {
         // Ticks go together, once there are some.
         if let Some((s, t)) = set.filter(|_| answers.iter().any(|a| a.tick == Some(true))) {
             let (n, last) = (answers.iter().filter(|a| a.tick == Some(true)).count(), t + 1 >= s.tabs.len());
-            let s = s.clone();
+            let (s, d2) = (s.clone(), d.clone());
             out.push(
                 div()
                     .id(SharedString::from(format!("ticks-{id}")))
@@ -877,7 +1024,11 @@ impl Panel {
                     .text_size(px(14.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(format!("{} {n} ticked", if last { "Send" } else { "Next, with" }))
-                    .on_click(cx.listener(move |this, _, _, cx| this.commit(&s, t, cx)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.takes_click(&d2, cx) {
+                            this.commit(&s, t, cx);
+                        }
+                    }))
                     .into_any_element(),
             );
         }
@@ -1023,7 +1174,8 @@ impl Panel {
             self.tower.update(cx, |t, _| t.deck.shows(&d.id));
         }
         self.shown_open = open.as_ref().map(|d| d.id.clone());
-        let face = open.as_ref().map(super::home::face);
+        let face = open.as_ref().map(|d| self.offer_of(d, cx));
+        self.in_view.borrow_mut().clear();
         if self.shown_face.as_ref().map(|(f, _)| f) != face.as_ref() {
             // It took another's place by itself, or was picked by the user.
             self.arrived = !std::mem::take(&mut self.picked);
@@ -1115,6 +1267,7 @@ impl Panel {
     /// Picked from the rest: it is the card showing, at once.
     fn pick_card(&mut self, id: &str, cx: &mut Context<Self>) {
         self.picked = true;
+        self.day.to_top();
         self.pick(id, cx);
     }
 
@@ -1137,6 +1290,9 @@ impl Panel {
                         .child(div().flex_1().min_w_0().child(cstat_busy(line)))
                         .child(mbtn(format!("stop-{}", r.id), "Stop", false, None).on_click(cx.listener(move |this, _, _, cx| this.merge_act(&d2, MergeAct::Stop(id.clone()), cx))))
                         .into_any_element();
+                }
+                if d.kind == Kind::Merge {
+                    return div().px(px(4.0)).child(cstat_busy(format!("Merging: {}…", row_title(d, &self.card_lines(d, cx)).trim_start_matches("Merge: ")))).into_any_element();
                 }
                 let to = super::home::whereabouts(d);
                 div().px(px(4.0)).child(cstat_busy(format!("Your answer goes in{}: {}", if to.is_empty() { String::new() } else { format!(" ({to})") }, plain(d.headline())))).into_any_element()
@@ -1328,5 +1484,150 @@ mod tests {
         assert_eq!(stake_word(&d("it deletes or overwrites")), Some("deletes"));
         assert_eq!(stake_word(&d("it deploys or releases")), Some("deploys"));
         assert_eq!(stake_word(&d("design")), None);
+    }
+
+    /// Each reason the tower's rules give (`crate::questions::reason_of`) for a
+    /// real command has a word on the card, Details closed.
+    #[test]
+    fn every_high_risk_reason_has_a_word_on_the_card() {
+        for (command, word) in [
+            ("git push --force origin main", "changes a shared branch"),
+            ("git rebase -i main", "rewrites git history"),
+            ("sudo launchctl list", "runs as root"),
+            ("chown -R build out", "changes permissions"),
+            ("pkill node", "kills processes"),
+            ("git commit --no-verify -m wip", "skips the checks"),
+            ("terraform apply", "touches infrastructure"),
+            ("rm -rf build", "deletes"),
+        ] {
+            let why = crate::questions::reason_of(command, Some(command)).unwrap_or_else(|| panic!("{command}: no reason"));
+            let d = Decision { kind: Kind::Permission, why: why.into(), title_full: format!("Allow Bash: {command}?"), detail: command.into(), ..Default::default() };
+            assert_eq!(stake_word(&d), Some(word), "{command}: {why}");
+        }
+        assert_eq!(stake_word(&Decision { kind: Kind::Permission, why: crate::questions::RM_WARNED.into(), ..Default::default() }), Some("may delete files"));
+        // Scored high for another reason: said too.
+        let high = crate::scoring::Scores { risk: crate::scoring::Risk::High, ..Default::default() };
+        assert_eq!(stake_word(&Decision { why: "it changes how the shop bills".into(), scores: Some(high), ..Default::default() }), Some("high risk"));
+    }
+
+    #[test]
+    fn a_command_that_migrates_a_database_says_so() {
+        let d = |command: &str| Decision { kind: Kind::Permission, why: "medium risk, confidence 0.60 is under 0.75".into(), title_full: format!("Allow Bash: {command}?"), detail: command.into(), ..Default::default() };
+        for command in ["npm run db:migrate", "python manage.py migrate", "alembic upgrade head", "cd api && npx prisma migrate deploy", "bin/rails db:migrate", "npx knex migrate:latest", "supabase db push"] {
+            assert_eq!(stake_word(&d(command)), Some("migrates a database"), "{command}");
+        }
+        for command in ["npx prisma migrate status", "npx knex migrate:make add_carts", "alembic history", "git commit -m 'migrate the cart'", "grep -rn migrate src", "npm test"] {
+            assert_eq!(stake_word(&d(command)), None, "{command}");
+        }
+    }
+
+    #[test]
+    fn only_a_dev_branch_is_merged_into_at_one_press() {
+        for base in ["dev", "develop", "development"] {
+            let first = offered(&[line(1, base, "passing", Step::Idle)], false);
+            assert!(matches!(first[0].press, Press::Merge(MergeAct::GoAll(_))), "{base}: {:?}", first[0].press);
+        }
+        for base in ["trunk", "stable", "release/1.4", "staging", "Main", ""] {
+            let idle = [line(1, base, "passing", Step::Idle)];
+            let first = offered(&idle, false);
+            assert!(matches!(first[0].press, Press::Merge(MergeAct::Start(_))), "{base:?} merges at one press: {:?}", first[0].press);
+            assert!(first[0].label.ends_with('…'));
+        }
+        // Asked, it says where to; the button never ends in "into".
+        assert_eq!(again(vec![&line(1, "trunk", "passing", Step::Confirm)]), "This goes into trunk, not into a dev branch. Merge it?");
+        assert_eq!(again(vec![&line(1, "", "passing", Step::Confirm)]), "The tower doesn't know which branch this goes into. Merge it?");
+        assert_eq!(offered(&[line(1, "", "passing", Step::Confirm)], false)[0].label, "Yes, merge it");
+    }
+
+    fn at(mut l: Line, sha: &str) -> Line {
+        l.pr.head_sha = sha.into();
+        l
+    }
+
+    /// What `prs::merge` refuses another commit by ("It has new commits since you confirmed").
+    #[test]
+    fn one_pr_is_merged_at_the_commit_its_card_showed() {
+        let lines = [at(line(1, "main", "passing", Step::Confirm), "a1"), at(line(2, "main", "failing", Step::Idle), "b1")];
+        let one = |key: &str, sha: &str, number, anyway| model::Send::MergeOne { key: key.into(), repo: "acme/shop".into(), number, sha: sha.into(), anyway };
+        assert_eq!(merge_send("d1", &lines, vec!["acme/shop#1".into()], false), one("acme/shop#1", "a1", 1, false));
+        assert_eq!(merge_send("d1", &lines, vec!["acme/shop#2".into()], true), one("acme/shop#2", "b1", 2, true));
+        // Several go in order, as they did.
+        let both = vec!["acme/shop#1".to_string(), "acme/shop#2".to_string()];
+        assert_eq!(merge_send("d1", &lines, both.clone(), false), model::Send::Merge { card: "d1".into(), prs: both });
+        // A commit the tower doesn't know is not merged at all.
+        let e = merge_send("d1", &[line(3, "dev", "passing", Step::Idle)], vec!["acme/shop#3".into()], false).go().unwrap_err();
+        assert!(e.to_string().contains("hasn't looked at this pull request"), "{e}");
+    }
+
+    /// What a double click's second half is held against (`Panel::takes_click`).
+    #[test]
+    fn a_card_that_went_on_to_its_next_step_is_another_offer() {
+        let d = Decision { id: "d1".into(), kind: Kind::Question, question_id: Some("q".into()), ..Default::default() };
+        let yes_no = |tick: Option<bool>| -> Vec<Answer> { ["Yes", "No"].iter().enumerate().map(|(i, l)| Answer { tick, ..Answer::new(*l, Press::Ask(Key::Opt(i))) }).collect() };
+        // The next of two questions, with the same answers in the same places.
+        assert_ne!(offer_face(&d, 0, &[], &yes_no(None)), offer_face(&d, 1, &[], &yes_no(None)));
+        // Ticks go on one after the other.
+        assert_eq!(offer_face(&d, 0, &[], &yes_no(Some(false))), offer_face(&d, 0, &[], &yes_no(Some(true))));
+        // A merge: asked once more, and a push meanwhile.
+        let m = Decision { id: "d2".into(), kind: Kind::Merge, ..Default::default() };
+        let face = |l: Line| offer_face(&m, 0, std::slice::from_ref(&l), &offered(std::slice::from_ref(&l), false));
+        assert_ne!(face(line(1, "main", "passing", Step::Idle)), face(line(1, "main", "passing", Step::Confirm)));
+        assert_ne!(face(line(1, "dev", "failing", Step::Idle)), face(line(1, "dev", "failing", Step::Confirm)));
+        assert_ne!(face(at(line(1, "dev", "passing", Step::Idle), "a1")), face(at(line(1, "dev", "passing", Step::Idle), "a2")));
+        assert_eq!(face(at(line(1, "dev", "passing", Step::Idle), "a1")), face(at(line(1, "dev", "passing", Step::Idle), "a1")));
+    }
+
+    #[test]
+    fn what_to_mind_in_a_pr_folded_away_is_said_over_the_button() {
+        let mut lines: Vec<Line> = (1..=5).map(|n| line(n, "dev", "passing", Step::Idle)).collect();
+        assert!(folded_minds(&lines, shown_lines(&lines, false)).is_empty());
+        lines[4].pr.score = Some(crate::prscore::Score { needs_review: true, line: "Needs review: a database migration (db/0042_orders.sql).".into(), flags: vec!["migration".into()], ..Default::default() });
+        let minds = folded_minds(&lines, shown_lines(&lines, false));
+        assert_eq!(minds.iter().map(|l| l.pr.number).collect::<Vec<_>>(), [5]);
+        assert!(pr_facts(minds[0]).1[0].1.contains("migration"));
+        // One the button leaves out isn't merged: under Details it is enough.
+        lines[3].pr.draft = true;
+        lines[3].gate = crate::prs::gate(&lines[3].pr);
+        assert_eq!(folded_minds(&lines, 3).len(), 1);
+        assert!(folded_minds(&lines, shown_lines(&lines, true)).is_empty(), "Details open: all of them show");
+    }
+
+    /// A scrolled view with two answers in it, as the panel's.
+    struct Scrolled {
+        ui: super::super::day::DayUi,
+        seen: InView,
+    }
+
+    impl gpui::Render for Scrolled {
+        fn render(&mut self, _: &mut gpui::Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.seen.borrow_mut().clear();
+            let answer = |i| div().relative().flex_none().w_full().h(px(40.0)).child(marks_view(i, &self.seen));
+            div().size_full().child(
+                div().id("scrolled").h(px(200.0)).w(px(300.0)).overflow_y_scroll().track_scroll(&self.ui.scroll).child(
+                    v_flex().w_full().child(answer(0)).child(div().flex_none().h(px(145.0))).child(answer(1)).child(div().flex_none().h(px(1000.0))),
+                ),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn a_number_key_answers_only_what_is_in_view(cx: &mut gpui::TestAppContext) {
+        let (root, cx) = cx.add_window_view(|_, _| Scrolled { ui: Default::default(), seen: Default::default() });
+        let look = |cx: &mut gpui::VisualTestContext| {
+            root.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+            cx.update(|window, cx| drop(window.draw(cx)));
+            let mut seen: Vec<usize> = root.read_with(cx, |r, _| r.seen.borrow().iter().copied().collect());
+            seen.sort();
+            seen
+        };
+        assert_eq!(look(cx), [0], "the second has only 15 of its 40 points in view");
+        root.read_with(cx, |r, _| r.ui.scroll.set_offset(gpui::point(px(0.0), px(-30.0))));
+        assert_eq!(look(cx), [1], "a little down: the first is nearly gone");
+        root.read_with(cx, |r, _| r.ui.scroll.set_offset(gpui::point(px(0.0), px(-600.0))));
+        assert!(look(cx).is_empty(), "scrolled away: no key answers");
+        // A card picked from the list is scrolled to.
+        root.read_with(cx, |r, _| r.ui.to_top());
+        assert_eq!(look(cx), [0]);
     }
 }

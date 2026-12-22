@@ -26,6 +26,8 @@ const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 /// Where the sections are, to scroll to them.
 pub(super) struct DayUi {
     pub scroll: gpui::ScrollHandle,
+    /// The space showing in the full window, and how far its view is scrolled.
+    space: (String, gpui::ScrollHandle),
     pub moving: gpui::ScrollAnchor,
     pub finished: gpui::ScrollAnchor,
 }
@@ -33,7 +35,25 @@ pub(super) struct DayUi {
 impl Default for DayUi {
     fn default() -> Self {
         let scroll = gpui::ScrollHandle::new();
-        Self { moving: gpui::ScrollAnchor::for_handle(scroll.clone()), finished: gpui::ScrollAnchor::for_handle(scroll.clone()), scroll }
+        Self { moving: gpui::ScrollAnchor::for_handle(scroll.clone()), finished: gpui::ScrollAnchor::for_handle(scroll.clone()), scroll, space: Default::default() }
+    }
+}
+
+impl DayUi {
+    /// The space view's own scrolling: a space opened anew starts at its top.
+    pub fn space_scroll(&mut self, name: Option<&str>) -> Option<gpui::ScrollHandle> {
+        let name = name.unwrap_or("");
+        if self.space.0 != name {
+            self.space = (name.to_string(), gpui::ScrollHandle::new());
+        }
+        (!name.is_empty()).then(|| self.space.1.clone())
+    }
+
+    /// To the top, where the open card is.
+    pub fn to_top(&self) {
+        for s in [&self.scroll, &self.space.1] {
+            s.set_offset(gpui::point(px(0.0), px(0.0)));
+        }
     }
 }
 
