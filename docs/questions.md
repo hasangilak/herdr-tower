@@ -207,18 +207,32 @@ The user reads the card, not the session's message. A question or label with
 one of the session's own codes in it ("(d) and (c)", "S2-04", "f412":
 `src/codes.rs`) goes back to the brain once, with why, and it writes it again
 in words. That is checked when the card turns out to be the user's, whatever
-the brain called it; what the tower answers itself isn't held up. The new
-words stand, unless a name is gone from them (a file, a branch, a ticket, a
-PR, an amount); then, or when none come in 30 seconds, the first ones do
-(they are kept in memory only: after a restart in between, the question comes
-without them).
+the brain called it; what the tower answers itself isn't held up. When no
+other words come in 30 seconds, the first ones stand (they are kept in memory
+only: after a restart in between, the question comes without them).
 
-A session's own title with a code gets a headline in words (`crate::gist`)
-when its message says what the code is; `title_full` keeps the title. Words
-are added, no name is taken away: a step's number stays in brackets behind
-them, and in a title that deletes, merges or deploys every word stays. What a
-long title names and its short line leaves out is said under it ("It names:
-exports/f412.csv."), on a card where a yes does one of those.
+**The first words stay on the card, word for word.** No rule tells whether
+new words still say the same ("into dev" can become "into main"), so nothing
+depends on one:
+
+- A question with other words on top has its own right under them ("As asked:
+  S2-04 as (b) or (d)?"), an answer its own under its new label ("First
+  called: (b)"). That is decided by comparing the two, letter by letter.
+- One that merges, deploys, deletes, spends or handles a secret (its words
+  say so, or its card does: `src/stakes.rs`) keeps its own words on top. An
+  answer's new ones stand under it then ("In other words: …"), and so they do
+  when a file, a branch, a ticket, a PR or an amount is gone from them. Such a
+  question is spoken in its own words too.
+- Only words change (`codes::reword`): how the question is decided and scored,
+  which answers there are, their order and what each one sends stay the first
+  version's. New words find their answer by what it sends. When a question or
+  an answer is missing, or nobody can say which is which, the first version
+  stands.
+
+A session's own title with a code, or too long for a headline, gets one in
+words (`crate::gist`) when its message says what the code is. The same goes
+for it: its own words stand under it, whole, and one that merges, deploys or
+deletes keeps them as the headline too, as much of them as fits there.
 
 The brain's
 turn for a `[question]` is never spoken and never kept in the chat (its

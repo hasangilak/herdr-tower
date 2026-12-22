@@ -8,12 +8,16 @@
 //!
 //! - what the tower's brain writes for a question's card (`tower
 //!   recommend`) with such a code in it goes back to it once, with why
-//!   (`send_back`). Its first words are kept and stand when no others come,
-//!   or when the new ones lost a name: none is stuck on its wording.
-//!   (`tower raise` isn't sent back: a raise that isn't repeated would be
-//!   lost);
+//!   (`send_back`). Its first words are kept, and stand when no others come:
+//!   none is stuck on its wording. (`tower raise` isn't sent back: a raise
+//!   that isn't repeated would be lost);
 //! - a headline made of a card's words (`crate::gist`) says what the code
 //!   stands for, also of a title short enough to stand by itself.
+//!
+//! Either way the first words stay on the card, word for word, under the new
+//! ones (`reword`, `gist::own`). No rule tells whether new words still say
+//! the same ("into dev" can become "into main"), so none has to: new words
+//! help to read a card, and can't hide anything.
 //!
 //! Whether "S2-04" is a step of a plan or the name of the very thing that
 //! gets deleted can't be told from its letters. So words are added, and
@@ -22,6 +26,8 @@
 //! and amount (`names`). An ugly line is better than one that hides what a
 //! yes would delete. Only a list's letter ("(d)") goes, for the words it
 //! points to.
+
+use crate::questions::{Rec, Tab, TabRecs};
 
 /// A point of a list, as "(b)", "(b')", "(c-prime)" or "(ii)": where it is
 /// in `text`, brackets and all. In doubt it is none: not "file(s)", a size
@@ -134,9 +140,77 @@ pub fn send_back(texts: &[&str]) -> Option<String> {
          Write each question and each option's label in words that say what it is or does (\"Gift note for everyone, prices first\", not \"(d) and (c)\"). \
          A bug's or step's number stays, in brackets behind its words (\"the gift note (S2-04)\"). Every file, branch, ticket, PR and amount stays \
          exactly as you wrote it, and so does the name of whatever would be deleted, merged or deployed: words that lose one are not taken. \
-         Keep the codes in the reply the session gets, and run the command again now.",
+         Only the words change: the same questions with the same answers, and each answer's \"choice\" exactly as you gave it, codes and all \
+         (the session knows them, and your new words are matched to the old ones by it). Run the command again now.",
         crate::agenda::clip(text, 120)
     ))
+}
+
+/// What stands before an answer's first label, under its new one.
+pub const WAS: &str = "First called: ";
+/// What stands before an answer's new label, under the first one, when that one stays.
+const ALSO: &str = "In other words: ";
+
+/// The brain's first version of a card (`tabs`, `first`) with the words of
+/// its second (`new_tabs`: None when a dialog asks in its own words; `new`).
+///
+/// Only words change: which answers there are, their order and what each one
+/// sends are the first version's. An answer is matched to its new words by
+/// what it sends, never by its place alone: the same answers in another
+/// order would have the wrong first words under them. What had other words
+/// before keeps them (`was`, and the first line of an answer's `why`).
+/// Where a yes does something for good (`gist::for_good`), or a name is
+/// gone from the new words, the first ones stay on top.
+///
+/// None: the second version isn't the same card (a question or an answer is
+/// missing, or can't be told which it is), and the first one stands.
+pub fn reword(tabs: &[Tab], first: &[TabRecs], new_tabs: Option<&[Tab]>, new: &[TabRecs]) -> Option<(Vec<Tab>, Vec<TabRecs>)> {
+    let mut tabs = tabs.to_vec();
+    if let Some(new_tabs) = new_tabs {
+        if new_tabs.len() != tabs.len() {
+            return None;
+        }
+        for (i, (t, n)) in tabs.iter_mut().zip(new_tabs).enumerate() {
+            let (own, now) = (t.question.trim().to_string(), n.question.trim());
+            let answers = first.iter().find(|r| r.tab == i).map(|r| r.options.as_slice()).unwrap_or_default();
+            if now != own && !crate::gist::asks_for_good(&own, answers) && lost(&own, now).is_none() {
+                (t.question, t.was) = (now.to_string(), own);
+            }
+        }
+    }
+    let mut out = vec![];
+    for had in first {
+        let now = new.iter().find(|r| r.tab == had.tab).map(|r| r.options.as_slice()).unwrap_or_default();
+        let mut found: Vec<Option<usize>> = vec![];
+        for o in &had.options {
+            found.push((0..now.len()).find(|n| now[*n].choice == o.choice && !found.contains(&Some(*n))));
+        }
+        // One that sends something else now, and one left without its words: those two are the same.
+        if let [open] = (0..found.len()).filter(|i| found[*i].is_none()).collect::<Vec<_>>()[..] {
+            let left: Vec<usize> = (0..now.len()).filter(|n| !found.contains(&Some(*n))).collect();
+            if let [only] = left[..] {
+                found[open] = Some(only);
+            }
+        }
+        let options = had.options.iter().zip(found).map(|(o, n)| Some(worded(o, &now[n?]))).collect::<Option<Vec<_>>>()?;
+        out.push(TabRecs { tab: had.tab, options });
+    }
+    Some((tabs, out))
+}
+
+/// Answer `o` in the words of `new`, the same answer.
+fn worded(o: &Rec, new: &Rec) -> Rec {
+    let (own, now) = (o.label.trim(), new.label.trim());
+    let why = if new.why.trim().is_empty() { o.why.trim() } else { new.why.trim() };
+    let under = |line: String| if why.is_empty() { line } else { format!("{line}\n{why}") };
+    if now == own {
+        return Rec { why: why.to_string(), ..o.clone() };
+    }
+    if crate::gist::for_good(own) || lost(own, now).is_some() {
+        return Rec { why: under(format!("{ALSO}{now}")), ..o.clone() };
+    }
+    // (With new words goes what they were written for.)
+    Rec { label: now.to_string(), was: own.to_string(), why: under(format!("{WAS}{own}")), choice: new.choice.clone() }
 }
 
 #[cfg(test)]

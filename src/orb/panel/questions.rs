@@ -1184,7 +1184,7 @@ mod tests {
     }
 
     fn asked(tabs: usize, recs: Option<usize>, status: &str) -> QuestionSet {
-        let one = Tab { title: "DB".into(), question: "Which database?".into(), options: vec![Opt::default(), Opt::default(), Opt::default(), Opt::default()], multi: false, allows_other: true, answered: false, answer: String::new() };
+        let one = Tab { title: "DB".into(), question: "Which database?".into(), options: vec![Opt::default(), Opt::default(), Opt::default(), Opt::default()], multi: false, allows_other: true, answered: false, answer: String::new(), ..Default::default() };
         QuestionSet {
             id: "q".into(),
             kind: "claude-ask".into(),
@@ -1224,15 +1224,15 @@ mod tests {
 
     fn tab(multi: bool) -> Tab {
         let opt = |l: &str| Opt { label: l.into(), description: String::new(), key: String::new() };
-        Tab { title: "DB".into(), question: "Which database?".into(), options: vec![opt("Postgres"), opt("SQLite"), opt("MySQL")], multi, allows_other: true, answered: false, answer: String::new() }
+        Tab { title: "DB".into(), question: "Which database?".into(), options: vec![opt("Postgres"), opt("SQLite"), opt("MySQL")], multi, allows_other: true, answered: false, answer: String::new(), ..Default::default() }
     }
 
     fn recs() -> TabRecs {
         TabRecs {
             tab: 0,
             options: vec![
-                Rec { label: "SQLite".into(), why: "one file".into(), choice: json!(1) },
-                Rec { label: "Postgres".into(), why: String::new(), choice: json!(0) },
+                Rec { label: "SQLite".into(), why: "one file".into(), choice: json!(1), ..Default::default() },
+                Rec { label: "Postgres".into(), why: String::new(), choice: json!(0), ..Default::default() },
             ],
         }
     }

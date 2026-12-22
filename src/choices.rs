@@ -25,8 +25,8 @@ use crate::questions::Rec;
 /// The generic buttons, while nothing more fitting is known.
 pub fn generic() -> Vec<Rec> {
     vec![
-        Rec { label: "Go ahead".into(), why: String::new(), choice: json!({ "other": "Go ahead with what you proposed." }) },
-        Rec { label: "Not yet".into(), why: String::new(), choice: json!({ "other": "Not yet: hold off and wait for me." }) },
+        Rec { label: "Go ahead".into(), why: String::new(), choice: json!({ "other": "Go ahead with what you proposed." }), ..Default::default() },
+        Rec { label: "Not yet".into(), why: String::new(), choice: json!({ "other": "Not yet: hold off and wait for me." }), ..Default::default() },
     ]
 }
 
@@ -78,7 +78,7 @@ fn parse(out: &str) -> Result<Vec<Rec>> {
         }
         let label = if label.chars().count() > 48 { format!("{}…", label.chars().take(47).collect::<String>().trim_end()) } else { label.to_string() };
         let why = if recs.is_empty() { o["why"].as_str().unwrap_or("").trim().to_string() } else { String::new() };
-        recs.push(Rec { label, why, choice: json!({ "other": instruction }) });
+        recs.push(Rec { label, why, choice: json!({ "other": instruction }), ..Default::default() });
         if recs.len() == 3 {
             break;
         }

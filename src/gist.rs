@@ -10,6 +10,8 @@
 //!   `covered::ask` makes them, in `daemon::gist`). For a question too long
 //!   for a headline, the question in one short line too (`Gist::ask`).
 //!   Kept with the decision, for the words it was made from (`hash`).
+//! - **Its own words**, right under a headline that is anything else (`own`),
+//!   and as the headline when a yes does something for good (`weighs`).
 //! - **Until it is there**, or when it can't be made: whole sentences of
 //!   the text itself (`opening`), its markdown marks left out.
 //! - **The whole text** (`Decision::read`) on request, never cut.
@@ -88,65 +90,98 @@ fn in_words(d: &Decision) -> bool {
     !codes.is_empty() && codes.iter().all(|c| message.contains(c.as_str()))
 }
 
-/// `line`, with `summary` under it, may stand for `title`: it leaves no code
-/// without its words, and nothing the title names is gone (`codes::names`).
-/// Of a title that deletes, merges, deploys or the like, the line itself
-/// has every name, and every word: what it is about may be called in plain
-/// ones ("the old price list").
+/// `line`, with `summary` under it, is a better headline than `title`: it
+/// leaves no code without its words, and has the names (`codes::names`).
 fn stands_for(title: &str, line: &str, summary: &str) -> bool {
-    const ASKING: [&str; 7] = ["should", "shall", "would", "could", "want", "like", "please"];
-    if crate::codes::first(line).is_some() {
-        return false;
-    }
-    if crate::questions::reason_of(title, None).is_none() {
-        return crate::codes::lost(title, &format!("{line}\n{summary}")).is_none();
-    }
-    let has = words(line);
-    crate::codes::lost(title, line).is_none() && words(title).iter().filter(|w| w.chars().count() > 3 && !ASKING.contains(&w.as_str())).all(|w| has.contains(w))
+    crate::codes::first(line).is_none() && crate::codes::lost(title, &format!("{line}\n{summary}")).is_none()
 }
 
-/// A yes to it deletes, merges, deploys, spends or the like.
+/// These words merge, deploy, delete, spend or the like.
+pub fn for_good(text: &str) -> bool {
+    crate::questions::reason_of(text, None).is_some() || !crate::stakes::asked(text).is_empty()
+}
+
+/// `question`, with these answers to it, does so (as its card would say).
+pub fn asks_for_good(question: &str, answers: &[crate::questions::Rec]) -> bool {
+    let options = answers.iter().map(|o| crate::decisions::Opt { label: o.label.clone(), text: o.choice["other"].as_str().unwrap_or("").to_string(), ..Default::default() }).collect();
+    weighs(&Decision { kind: Kind::Question, title: question.to_string(), options, ..Default::default() })
+}
+
+/// A yes to it merges, deploys, deletes, spends or the like: by its words,
+/// or because the card says so itself (`stakes::does`, what it was raised
+/// for, its risk). Its headline is its own words then. One this misses gets
+/// other words on top, and has its own under them all the same (`own`).
 fn weighs(d: &Decision) -> bool {
-    crate::questions::reason_of(&d.title, None).is_some()
+    for_good(&d.title)
+        || crate::stakes::does(d) != ["unsure"]
         || ["merge", "deploy", "delete", "data", "secrets", "money"].contains(&d.why.as_str())
         || d.scores.as_ref().is_some_and(|s| s.floor == crate::scoring::Risk::High)
 }
 
-/// What the card says under its question, whole: the summary, else whole
-/// sentences of its text. Empty when the text says nothing more, or isn't
-/// prose; a command's, until it is read. What a long title names and
-/// neither its headline nor this says comes last, when a yes `weighs`:
-/// nobody says yes to a delete without seeing of what.
+/// The card's headline: the short line made of its question (`ask`), else
+/// the question itself, or as much of it as reads whole. With what goes to
+/// the detail: all of the question, when the headline is other words.
+pub fn headline(d: &Decision) -> (String, String) {
+    match ask(d) {
+        Some(ask) => (ask, d.title.trim().to_string()),
+        None => crate::decisions::short_title(&d.title),
+    }
+}
+
+/// The question word for word as it was asked first, whenever the headline
+/// isn't exactly that; else empty. No rule of words is asked here, only
+/// whether the two are the same: whatever a headline leaves out or says
+/// otherwise, its own words are on the card. (A command's headline says what
+/// it will do, and has the command on request.)
+pub fn own(d: &Decision) -> String {
+    let own = if d.asked.trim().is_empty() { d.title.trim() } else { d.asked.trim() };
+    if !prose(d) || own == headline(d).0 { String::new() } else { own.to_string() }
+}
+
+/// What stands before the question's own words, under a headline that is anything else.
+pub const ASKED: &str = "As asked: ";
+
+/// An answer's first words, when they are too long for the two lines a card
+/// has under its new ones: they stand in the summary too.
+const TWO_LINES: usize = 80;
+
+/// What the card says under its headline, whole: the question's `own` words
+/// first, when the headline has others, then what it is about (`about`),
+/// then an answer's first words that are too long to stand under it.
 pub fn summary(d: &Decision) -> String {
+    if !prose(d) {
+        return about(d);
+    }
+    let asked = Some(own(d)).filter(|o| !o.is_empty()).map(|o| format!("{ASKED}{o}"));
+    let long = d.options.iter().filter(|o| crate::codes::WAS.len() + o.was.chars().count() > TWO_LINES).map(|o| format!("\"{}\" was first called: {}", o.label.trim(), o.was));
+    asked.into_iter().chain(Some(about(d)).filter(|a| !a.is_empty())).chain(long).collect::<Vec<_>>().join("\n")
+}
+
+/// What it is about, in short: the summary made of it, else whole sentences
+/// of its text. Empty when the text says nothing more, or isn't prose; a
+/// command's, until it is read.
+fn about(d: &Decision) -> String {
     if d.run.is_some() {
         return of(d).map(|g| g.summary.clone()).unwrap_or_default();
     }
     if !prose(d) {
         return String::new();
     }
-    let said = match of(d) {
+    match of(d) {
         Some(g) => g.summary.clone(),
         None => opening(d.read(), &d.title, d.kind == Kind::Question),
-    };
-    if !weighs(d) {
-        return said;
     }
-    let shown = format!("{}\n{said}", ask(d).unwrap_or_else(|| crate::decisions::short_title(&d.title).0));
-    // (A bare number is a count, unless it is a PR's or a price.)
-    let count = |n: &str| n.bytes().all(|b| b.is_ascii_digit()) && !['#', '$', '€'].iter().any(|m| d.title.contains(&format!("{m}{n}")));
-    let left: Vec<String> = crate::codes::names(&d.title).into_iter().filter(|n| !count(n) && !crate::codes::says(&shown, n)).collect();
-    if left.is_empty() { said } else { format!("{said} It names: {}.", left.join(", ")).trim_start().to_string() }
 }
 
 /// The question as the card's headline: the short line made of it, when its
 /// own words are too long for one, or carry a code the line puts in words
 /// (`in_words`) and it `stands_for` them; a command's always (what it will
-/// do). In doubt the title: ugly, but it says what it is about.
+/// do). Never for one that `weighs`: that one is read in its own words.
 pub fn ask(d: &Decision) -> Option<String> {
     let g = of(d)?;
     let line = Some(g.ask.trim()).filter(|a| !a.is_empty() && a.chars().count() <= TITLE_CHARS)?;
-    let long = d.run.is_some() || d.title.trim().chars().count() > TITLE_CHARS;
-    (long || in_words(d) && stands_for(&d.title, line, &g.summary)).then(|| line.to_string())
+    let long = d.title.trim().chars().count() > TITLE_CHARS;
+    (d.run.is_some() || !weighs(d) && (long || in_words(d) && stands_for(&d.title, line, &g.summary))).then(|| line.to_string())
 }
 
 /// The text to read whole, on request: empty when the card shows all of it
@@ -161,7 +196,7 @@ pub fn more(d: &Decision) -> String {
         false => text == d.detail.trim(),
         // The question and the summary, in either order, say every word of it (its marks aside).
         true => {
-            let (asked, shown, all) = (words(&d.title), words(&summary(d)), words(text));
+            let (asked, shown, all) = (words(&d.title), words(&about(d)), words(text));
             all == shown || all == [asked.clone(), shown.clone()].concat() || all == [shown, asked].concat()
         }
     };
@@ -435,14 +470,15 @@ mod tests {
 
     #[test]
     fn a_summary_counts_for_the_words_it_was_made_from() {
-        let mut d = ask_card(&format!("May I open the release PR now, {}?", "carrying this and that ".repeat(6).trim()), MESSAGE);
+        let title = format!("Which list comes first on the page, {}?", "the one with this and that ".repeat(6).trim());
+        let mut d = ask_card(&title, MESSAGE);
         assert!(needed(&d));
-        d.gist = Some(Gist { ask: "Open the release PR now?".into(), summary: "It carries one migration.".into(), of: hash(&d) });
+        d.gist = Some(Gist { ask: "Which list comes first?".into(), summary: "It carries one migration.".into(), of: hash(&d) });
         assert!(!needed(&d));
-        assert_eq!((ask(&d).as_deref(), summary(&d).as_str()), (Some("Open the release PR now?"), "It carries one migration."));
+        assert_eq!((ask(&d).as_deref(), summary(&d)), (Some("Which list comes first?"), format!("As asked: {title}\nIt carries one migration.")));
         // The session says something else: it is read again.
         d.set_detail("Something else. ".repeat(40).as_str(), true);
-        assert!(needed(&d) && ask(&d).is_none() && summary(&d).starts_with("Something else."));
+        assert!(needed(&d) && ask(&d).is_none() && summary(&d).starts_with(&format!("As asked: {title}\nSomething else.")));
         // A question short enough keeps its own words.
         let mut s = ask_card("Open it now?", MESSAGE);
         s.gist = Some(Gist { ask: "Other words?".into(), summary: "x".into(), of: hash(&s) });
@@ -487,6 +523,8 @@ mod tests {
         let v = d.view(false);
         assert_eq!((v["title"].as_str(), v["title_full"].as_str()), (Some(line), Some(title)));
         assert!(v["detail"].as_str().unwrap().starts_with("S2-04 for everyone"), "its own words are still there: {v}");
+        assert_eq!((v["asked"].as_str(), v["summary"].as_str()), (Some(title), Some(format!("As asked: {title}\nThe checkout's gift note.").as_str())), "and right under the headline");
+        assert!(d.options.is_empty() && !more(&d).is_empty());
         // A line that has the bare code as well is no better than the title, and one without it hides which step it is.
         for line in ["S2-04: everyone or members only?", "Offer the gift note to everyone, or to members only?"] {
             d.gist = Some(Gist { ask: line.into(), summary: "The checkout's gift note.".into(), of: hash(&d) });
@@ -504,37 +542,91 @@ mod tests {
         assert!(!needed(&ask_card("Offer the gift note to everyone?", "Either works.")));
     }
 
+    fn with_line(why: &str, title: &str, line: &str) -> Decision {
+        let mut d = ask_card(title, "S2-04 is the gift note at the checkout, f412.csv last year's export.");
+        d.why = why.into();
+        d.gist = Some(Gist { ask: line.into(), summary: "It can't be undone.".into(), of: hash(&d) });
+        d
+    }
+
+    /// What the card shows without a tap: its headline, and what is under it.
+    fn shown(d: &Decision) -> (String, String) {
+        let v = d.view(false);
+        (v["title"].as_str().unwrap().to_string(), v["summary"].as_str().unwrap().to_string())
+    }
+
     /// "Delete f412.csv from production?" became "Delete one CSV data file
-    /// from production?": a yes to a delete, and nobody saw of what.
+    /// from production?": a yes to a delete, and nobody saw of what. No list
+    /// of words finds every such line, so none has to: whatever the line
+    /// says, the question is on the card word for word.
     #[test]
-    fn what_a_yes_would_delete_is_named_word_for_word() {
-        let with = |title: &str, full: &str, line: &str| {
-            let mut d = ask_card(title, full);
-            d.gist = Some(Gist { ask: line.into(), summary: "It can't be undone.".into(), of: hash(&d) });
-            d
-        };
-        let d = with("Delete f412.csv from production?", "f412.csv is last year's export.", "Delete one CSV data file from production?");
-        assert!(ask(&d).is_none() && !needed(&ask_card(&d.title, "f412.csv is last year's export.")));
-        // A step: its words may come before its name, not in its place.
-        let about = "S2-04 is the gift note at the checkout.";
-        assert_eq!(ask(&with("Merge S2-04 into dev?", about, "Merge the gift note into dev?")), None);
-        let mut under = with("Merge S2-04 into dev?", about, "Merge the gift note into dev?");
-        under.gist.as_mut().unwrap().summary = "The gift note is S2-04.".into();
-        assert_eq!(ask(&under), None, "in the question itself, not under it");
-        assert_eq!(ask(&with("Merge S2-04 into dev?", about, "Merge the gift note (S2-04) into dev?")).as_deref(), Some("Merge the gift note (S2-04) into dev?"));
-        // A name of plain words counts too.
-        let title = "Delete the old price list for S2-04?";
-        assert_eq!(ask(&with(title, about, "Delete a file for the gift note (S2-04)?")), None);
-        assert!(ask(&with(title, about, "Delete the old price list for the gift note (S2-04)?")).is_some());
-        // A title too long for a headline: what the short line leaves out is said under it.
+    fn whatever_a_headline_says_the_question_is_on_the_card_word_for_word() {
+        let long = "since nobody has read them since the spring sale ended and the backup of both is a week old already";
+        let titles = [
+            "Delete f412.csv from production?",
+            "Merge S2-04 into dev?",
+            "Don't delete S2-04?",
+            "Delete the EU copy of S2-04?",
+            "Clear the orders-backup bucket for S2-04?",
+            "Can the table users be emptied for S2-04?",
+            "S2-04: Bucket orders-backup leeren?",
+            "Put .env and dist/ of S2-04 aside?",
+            "S2-04 for everyone (b), or members only (d)?",
+        ];
+        let long = titles.map(|t| format!("{}, {long}?", t.trim_end_matches('?')));
+        for title in titles.map(String::from).iter().chain(&long) {
+            for line in ["Merge the gift note (S2-04) into main?", "Delete an old file (S2-04)?", "Put env and dist of the gift note (S2-04) aside?", &title.to_uppercase(), "Go on (S2-04, f412.csv)?"] {
+                for why in ["", "delete"] {
+                    let (headline, under) = shown(&with_line(why, title, line));
+                    assert!(headline == *title || under.lines().next() == Some(&format!("As asked: {title}")), "«{title}» isn't on the card: «{headline}», «{under}»");
+                }
+            }
+        }
+        // It says nothing twice.
+        assert_eq!(shown(&with_line("", titles[1], "x?")), (titles[1].into(), "It can't be undone.".into()));
+    }
+
+    /// A question that merges, deploys or deletes (its words say so, or its
+    /// card does) is read in its own words first: what the line would add is
+    /// in the summary.
+    #[test]
+    fn a_question_that_does_something_for_good_keeps_its_own_words_as_the_headline() {
+        for (title, line) in [
+            ("Merge S2-04 into dev?", "Merge the gift note (S2-04) into dev?"),
+            ("Deploy S2-04 to dev?", "Deploy the gift note (S2-04) to production?"),
+            ("Don't delete S2-04?", "Delete the gift note (S2-04)?"),
+            ("Delete all but S2-04?", "Delete the gift note (S2-04)?"),
+            ("Delete the old price list for S2-04?", "Delete a file for the gift note (S2-04)?"),
+            ("S2-04: Bucket orders-backup löschen?", "Alten Bucket der Geschenknotiz (S2-04) löschen?"),
+            ("S2-04 nach dev mergen?", "Die Geschenknotiz (S2-04) nach main mergen?"),
+        ] {
+            assert_eq!(shown(&with_line("", title, line)).0, title);
+        }
+        let title = "Clear the orders-backup bucket for S2-04?";
+        let line = "Clear an old bucket for the gift note (S2-04)?";
+        assert_eq!(ask(&with_line("delete", title, line)), None, "raised as a delete");
+        let mut d = with_line("", title, line);
+        assert!(ask(&d).is_some(), "no word of it says so: other words on top, and its own right under them");
+        d.options = vec![crate::decisions::Opt { label: "Yes, delete it".into(), ..Default::default() }];
+        assert_eq!(ask(&d), None, "an answer deletes");
+        // One too long for a headline as well: as much of its own words as fits, and all of them right under it.
         let title = format!("Shall I delete exports/f412.csv and the table users_old from production now, {}?", "since only 2 people have read them since the spring sale ended".repeat(2));
-        let d = with(&title, about, "Delete last year's export and the table users_old from production?");
-        assert!(ask(&d).is_some());
-        assert_eq!(summary(&d), "It can't be undone. It names: exports/f412.csv.");
-        assert_eq!(d.view(false)["summary"], "It can't be undone. It names: exports/f412.csv.");
-        // One that takes nothing away says nothing more.
-        let title = format!("Which colour should the button in src/pay.css have, {}?", "given that both of them pass the contrast check on the light page".repeat(2));
-        assert_eq!(summary(&with(&title, about, "Which colour should the pay button have?")), "It can't be undone.");
+        let (headline, under) = shown(&with_line("", &title, "Delete last year's export?"));
+        assert!(title.starts_with(headline.strip_suffix('…').unwrap()) && headline.chars().count() <= TITLE_CHARS, "{headline}");
+        assert_eq!(under, format!("As asked: {title}\nIt can't be undone."));
+    }
+
+    /// An answer's first words stand under its new ones; too long for that place, in the summary too.
+    #[test]
+    fn an_answers_first_words_that_are_too_long_for_it_stand_in_the_summary() {
+        let opt = |label: &str, was: &str| crate::decisions::Opt { label: label.into(), was: was.into(), ..Default::default() };
+        let mut d = ask_card("Who gets it?", "Either works.");
+        d.options = vec![opt("Everyone", "(b)"), opt("Members only", "")];
+        assert_eq!(summary(&d), "Either works.");
+        let long = "(d) with the note under the total, after signing in, and the old field hidden until spring";
+        d.options[1].was = long.into();
+        assert_eq!(summary(&d), format!("Either works.\n\"Members only\" was first called: {long}"));
+        assert_eq!(d.view(false)["options"], serde_json::json!([{ "label": "Everyone", "why": "", "pick": false, "was": "(b)" }, { "label": "Members only", "why": "", "pick": false, "was": long }]));
     }
 
     #[test]

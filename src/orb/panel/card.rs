@@ -260,6 +260,13 @@ pub(super) fn plain(text: &str) -> String {
     text
 }
 
+/// A card's question as it is shown: without the tower's own numbers, unless
+/// an answer does something for good. Of what is said word for word then:
+/// "Delete the tables (f20, f31)?".
+fn title_of(d: &Decision) -> String {
+    if d.for_good() { d.headline().to_string() } else { plain(d.headline()) }
+}
+
 /// A PR's title as what it does: without the ticket and the commit's prefix
 /// (`API-311 feat(cards): refresh a saved card` is `Refresh a saved card`).
 pub(super) fn pr_title(title: &str) -> String {
@@ -461,7 +468,7 @@ pub(super) fn pr_facts(l: &Line) -> (Vec<(Tone, String)>, Vec<(Tone, String)>) {
 /// A row of the queue behind the open card: what it is, in the words the card would use.
 pub(super) fn row_title(d: &Decision, lines: &[Line]) -> String {
     match lines {
-        _ if d.kind != Kind::Merge => plain(d.headline()),
+        _ if d.kind != Kind::Merge => title_of(d),
         [] => d.title.clone(),
         [one] => format!("Merge: {}", pr_title(&one.pr.title)),
         many => merge_headline(many),
@@ -602,7 +609,7 @@ impl Panel {
 
     /// A decision with no dialog and no PR: its question, and what it is about.
     fn plain_words(&self, d: &Decision, open: bool) -> Vec<AnyElement> {
-        let mut out = vec![headline(&plain(d.headline()), open).into_any_element()];
+        let mut out = vec![headline(&title_of(d), open).into_any_element()];
         if d.kind == Kind::Blocked {
             out.push(about(&crate::decisions::blocked_hint(&d.title)));
         } else if let Some(text) = summary_of(d, &d.detail) {
@@ -635,7 +642,16 @@ impl Panel {
             let question = if tab.question.is_empty() { set.title.clone() } else { tab.question.clone() };
             // One question: the decision's own short words for it (a permission's says what it would allow).
             let own = n == 1 && !d.headline().trim().is_empty();
-            out.push(headline(&plain(if own { d.headline() } else { &question }), open).into_any_element());
+            let words = match own {
+                true => title_of(d),
+                false if d.for_good() => question,
+                false => plain(&question),
+            };
+            out.push(headline(&words, open).into_any_element());
+            // (The first question's are in the summary.)
+            if t > 0 && !tab.was.is_empty() {
+                out.push(about(&format!("{}{}", crate::gist::ASKED, tab.was)));
+            }
             if t == 0
                 && let Some(text) = summary_of(d, if set.detail.trim().is_empty() { &d.detail } else { &set.detail })
             {
@@ -1106,7 +1122,7 @@ impl Panel {
             out.push(detail("Risk", risk_line(s)));
         }
         // What each answer means, whole, where its row cut it.
-        for a in self.card_answers(d, cx).into_iter().filter(|a| a.why.chars().count() > 90) {
+        for a in self.card_answers(d, cx).into_iter().filter(|a| a.why.chars().count() > 90 || a.why.contains('\n')) {
             out.push(detail(if a.pick { "The pick" } else { "Or" }, format!("{}: {}", a.label, a.why)));
         }
         let auto_on = self.tower.read(cx).s("auto_merge").as_bool().unwrap_or(false);
@@ -1141,7 +1157,7 @@ impl Panel {
             }
             return out;
         }
-        let asked = Some(d.title_full.trim()).filter(|t| !t.is_empty() && *t != d.headline().trim() && !whole.contains(*t));
+        let asked = Some(d.title_full.trim()).filter(|t| !t.is_empty() && *t != d.headline().trim() && *t != d.asked && !whole.contains(*t));
         let text = asked.into_iter().chain(Some(whole.as_str()).filter(|t| !t.is_empty())).collect::<Vec<_>>().join("\n\n");
         if !text.is_empty() {
             out.push(markdown(&format!("text:{}", d.id), &text));
@@ -1374,7 +1390,9 @@ impl Panel {
 /// that is only the question again.
 fn summary_of(d: &Decision, text: &str) -> Option<String> {
     if !d.summary.trim().is_empty() {
-        return Some(plain(&d.summary));
+        // (With what was asked first in it, or an answer's first words: word for word.)
+        let first = !d.asked.is_empty() || d.options.iter().any(|o| o.why.starts_with(crate::codes::WAS));
+        return Some(if first { d.summary.trim().to_string() } else { plain(&d.summary) });
     }
     // A command or a plan isn't prose: "Details" has it.
     if text.trim().is_empty() || crate::decisions::normalise(text) == crate::decisions::normalise(&d.title_full) {
@@ -1418,6 +1436,26 @@ mod tests {
             let expect = if same.starts_with("Use s3") { "Use s3: it is cheaper than a disk" } else { same };
             assert_eq!(plain(same), expect);
         }
+    }
+
+    /// What a yes would delete is on the card with its numbers, and so is what was asked first.
+    #[test]
+    fn first_words_and_a_delete_are_shown_as_they_are() {
+        let d = |v: serde_json::Value| serde_json::from_value::<Decision>(v).unwrap();
+        let ask = serde_json::json!({ "kind": "question", "title": "Delete the tables (f20, f31)?", "does": ["delete"], "summary": "Nobody reads them (f20)." });
+        assert_eq!((title_of(&d(ask.clone())), summary_of(&d(ask), "")), ("Delete the tables (f20, f31)?".into(), Some("Nobody reads them.".into())));
+        // An older tower says nothing of it, and `unsure` is no delete.
+        for does in [serde_json::json!(null), serde_json::json!(["unsure"])] {
+            assert_eq!(title_of(&d(serde_json::json!({ "kind": "question", "title": "Ship the ranker (s5 p2)?", "does": does }))), "Ship the ranker?");
+        }
+        let first = serde_json::json!({ "kind": "question", "title": "Put the lists aside?", "asked": "Put it aside (f20, f31)?", "summary": "As asked: Put it aside (f20, f31)?\nNobody reads them." });
+        assert_eq!(summary_of(&d(first), "").unwrap(), "As asked: Put it aside (f20, f31)?\nNobody reads them.");
+        let answer = serde_json::json!({ "kind": "question", "title": "Which?", "summary": "\"The lists\" was first called: Take (f20)", "options": [{ "label": "The lists", "why": "First called: Take (f20)", "pick": true }] });
+        assert_eq!(summary_of(&d(answer), "").unwrap(), "\"The lists\" was first called: Take (f20)");
+        // Cut, with the whole right under it: the headline stays short. Without, it is the whole.
+        let cut = serde_json::json!({ "kind": "question", "title": "Shall I delete the old…", "title_full": "Shall I delete the old lists?", "asked": "Shall I delete the old lists?", "full": "All of it." });
+        assert_eq!((d(cut.clone()).headline(), d(cut).unshown()), ("Shall I delete the old…", Some(("", "All of it."))));
+        assert_eq!(d(serde_json::json!({ "kind": "question", "title": "Shall I delete the old…", "title_full": "Shall I delete the old lists?" })).headline(), "Shall I delete the old lists?");
     }
 
     #[test]

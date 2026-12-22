@@ -44,6 +44,9 @@ pub struct Tab {
     /// The short header (`Database`), or what the prompt is (`Bash command`).
     pub title: String,
     pub question: String,
+    /// What it asked first, when `question` says it in other words (`crate::codes::reword`).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub was: String,
     /// The answers offered (without "Type something" / "Chat about this").
     pub options: Vec<Opt>,
     pub multi: bool,
@@ -64,7 +67,11 @@ pub struct Tab {
 #[serde(default)]
 pub struct Rec {
     pub label: String,
+    /// Why. With other words for its label, those are its first line.
     pub why: String,
+    /// What it was called first, when `label` says it in other words (`crate::codes::reword`).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub was: String,
     pub choice: Value,
 }
 
@@ -166,6 +173,10 @@ pub struct QuestionSet {
     /// (`crate::codes`): it stands when none come.
     #[serde(skip)]
     pub first: Option<Given>,
+    /// Which asking of it this is: the same question can close and come back
+    /// under the same id, and a wait that began before isn't the new one's.
+    #[serde(skip)]
+    pub asking: u64,
 }
 
 /// What `tower recommend` gave for a set: the answers, the brain's decision
@@ -5240,7 +5251,7 @@ mod tests {
         assert_eq!(sensitive_targets(&set), [real.clone(), real]);
         assert_eq!(memory_yes(&set), Some(0), "its plain Yes");
         assert_eq!(must_escalate(&set), None);
-        let recs = vec![TabRecs { tab: 0, options: vec![Rec { label: "Yes".into(), why: "".into(), choice: json!(0) }] }];
+        let recs = vec![TabRecs { tab: 0, options: vec![Rec { label: "Yes".into(), why: "".into(), choice: json!(0), ..Default::default() }] }];
         let picked = QuestionSet { recommendations: Some(recs), ..set.clone() };
         assert_eq!(decide(&picked, Some("auto"), "routine", "keep-moving").0, "auto");
         assert_eq!(decide(&picked, Some("auto"), "routine", "ask-everything").0, "escalate", "the user's own policy still wins");
@@ -5495,7 +5506,7 @@ mod tests {
 
     fn rec(set: &mut QuestionSet, choice: usize) {
         let label = set.tabs[0].options[choice].label.clone();
-        set.recommendations = Some(vec![TabRecs { tab: 0, options: vec![Rec { label, why: "".into(), choice: json!(choice) }] }]);
+        set.recommendations = Some(vec![TabRecs { tab: 0, options: vec![Rec { label, why: "".into(), choice: json!(choice), ..Default::default() }] }]);
     }
 
     #[test]
@@ -5575,7 +5586,7 @@ mod tests {
         assert!(first_picks(&set).is_none(), "nothing recommended yet");
         set.recommendations = Some(vec![TabRecs {
             tab: 0,
-            options: vec![Rec { label: "Vitest".into(), why: "fast".into(), choice: json!(0) }, Rec { label: "Jest".into(), why: "".into(), choice: json!(1) }],
+            options: vec![Rec { label: "Vitest".into(), why: "fast".into(), choice: json!(0), ..Default::default() }, Rec { label: "Jest".into(), why: "".into(), choice: json!(1), ..Default::default() }],
         }]);
         let picks = first_picks(&set).unwrap();
         assert_eq!((picks.len(), picks[0].choice.clone()), (1, json!(0)));

@@ -228,9 +228,38 @@ fn over_why(s: &QuestionSet, gone: bool) -> CloseWhy {
     }
 }
 
+/// What the brain's words for a card are: its first, or its second after they
+/// went back to it, joined with the first (`codes::reword`; None: no others
+/// came, or not for the same card, and the first ones stand).
+enum Words {
+    First,
+    Second(Option<(Vec<questions::Tab>, Vec<questions::TabRecs>)>),
+}
+
+/// What the brain's answers `v` for `set` ask (None: a dialog asks in its own
+/// words) and recommend.
+fn given_words(set: &QuestionSet, v: &Value) -> Result<(Option<Vec<questions::Tab>>, Vec<questions::TabRecs>)> {
+    if set.kind == "text" {
+        let (tabs, recs) = questions::text_recs(v)?;
+        return Ok((Some(tabs), recs));
+    }
+    Ok((None, questions::parse_recs(v, set)?))
+}
+
+/// A question as it is said: with its own words too, when it has others now
+/// and those merge, deploy, delete or the like.
+fn asked_aloud(t: &questions::Tab) -> String {
+    if t.was.is_empty() || !crate::gist::for_good(&t.question) {
+        return t.question.clone();
+    }
+    format!("{} As asked: {}", t.question.trim(), t.was)
+}
+
 #[derive(Default)]
 struct Inner {
     sets: Vec<QuestionSet>,
+    /// How many questions were asked since the start (`QuestionSet::asking`).
+    asked: u64,
     /// Replies to text questions waiting for their session to stop working, by session.
     replies: HashMap<String, Reply>,
     /// `normal`, `keep-moving` or `ask-everything`.
@@ -797,10 +826,10 @@ impl Asks {
                 Decision::Deciding => {
                     let limit = if set.kind == "text" { self.waits.brain_ms } else { DIALOG_MS };
                     let wait = limit.saturating_sub(now_ms.saturating_sub(set.at_ms)).max(5_000);
-                    let (me, id) = (self.clone(), set.id.clone());
+                    let (me, id, asking) = (self.clone(), set.id.clone(), set.asking);
                     std::thread::spawn(move || {
                         std::thread::sleep(std::time::Duration::from_millis(wait));
-                        me.no_word(&id);
+                        me.no_word(&id, asking);
                     });
                 }
                 // The tower was to answer it, and stopped first: not typed after a
@@ -1404,6 +1433,8 @@ impl Asks {
             }
             let mut old = i.sets.iter().position(|s| s.session == set.session && (s.kind == "text") == (set.kind == "text"));
             let mut closed = None;
+            i.asked += 1;
+            set.asking = i.asked;
             // Another terminal at the address now: the old card went with its session.
             if let Some(k) = old
                 && matches!((i.sets[k].created_ms, set.created_ms), (Some(a), Some(b)) if a != b)
@@ -1422,7 +1453,7 @@ impl Asks {
                     set.recommendations = o.recommendations.clone();
                     set.reason = o.reason.clone();
                     set.scores = o.scores.clone();
-                    set.first = o.first.clone();
+                    (set.first, set.asking) = (o.first.clone(), o.asking);
                     set.answered_with = o.answered_with.clone();
                     set.replaces = set.replaces.take().or_else(|| o.replaces.clone());
                     set.created_ms = set.created_ms.or(o.created_ms);
@@ -1515,11 +1546,11 @@ impl Asks {
         // No word from the brain in time: a newly shown dialog goes to the user as it is; so does a
         // question at the end of a turn (the brain may be busy, out of usage, or restarting).
         if new && set.state.decision == Decision::Deciding {
-            let (me, id) = (self.clone(), set.id.clone());
+            let (me, id, asking) = (self.clone(), set.id.clone(), set.asking);
             let wait = if set.kind == "text" { self.waits.brain_ms } else { DIALOG_MS } + if first { READER_MS } else { 0 };
             std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_millis(wait));
-                me.no_word(&id);
+                me.no_word(&id, asking);
             });
         }
         set
@@ -2039,27 +2070,39 @@ impl Asks {
             return Ok(set);
         }
         let given = questions::Given { answers: v.clone(), decision: decision.map(String::from), reason: reason.to_string(), said: said.clone() };
-        self.take(set, &given, true)
+        // Its second words: they change what the card says, and nothing else of it.
+        if let Some(first) = set.first.clone() {
+            let (had, had_recs) = given_words(&set, &first.answers)?;
+            let (new, new_recs) = given_words(&set, v)?;
+            let words = crate::codes::reword(had.as_deref().unwrap_or(&set.tabs), &had_recs, new.as_deref(), &new_recs);
+            if words.is_none() {
+                eprintln!("[questions] {id}: its new words aren't the same questions and answers: the brain's first ones stand");
+            }
+            return self.take(set, &first, Words::Second(words));
+        }
+        self.take(set, &given, Words::First)
     }
 
-    /// Nobody decided on set `id` in time: it is the user's as it is, unless
-    /// the brain has been asked for other words (`first`: its own wait then).
-    fn no_word(&self, id: &str) {
-        if self.get(id).is_some_and(|s| s.state == card::SetState::default() && s.first.is_none()) {
+    /// Nobody decided on set `id` in time, since it was asked (`asking`): it
+    /// is the user's as it is, unless the brain has been asked for other
+    /// words (`first`: its own wait then).
+    fn no_word(&self, id: &str, asking: u64) {
+        if self.get(id).is_some_and(|s| s.state == card::SetState::default() && s.first.is_none() && s.asking == asking) {
             self.escalate(id, "no recommendation came in time");
         }
     }
 
     /// Set `id` went back to the brain for other words: with none in
     /// `reword_ms`, its first ones stand.
-    fn reword(&self, id: &str) {
+    fn reword(&self, id: &str, asking: u64) {
         let (me, id) = (self.clone(), id.to_string());
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(me.waits.reword_ms));
-            let Some(set) = me.get(&id).filter(|s| s.state == card::SetState::default()) else { return };
+            // (Closed and asked again meanwhile: that one has its own wait.)
+            let Some(set) = me.get(&id).filter(|s| s.state == card::SetState::default() && s.asking == asking) else { return };
+            let Some(first) = set.first.clone() else { return };
             eprintln!("[questions] {id}: no other words came: the brain's first ones stand");
-            let first = set.first.clone().unwrap_or_default();
-            if let Err(e) = me.take(set, &first, false) {
+            if let Err(e) = me.take(set, &first, Words::Second(None)) {
                 eprintln!("[questions] {id}: nor do its first ones ({e:#})");
                 // (Unless its other words were taken just now.)
                 if me.get(&id).is_some_and(|s| s.state == card::SetState::default()) {
@@ -2070,25 +2113,15 @@ impl Asks {
     }
 
     /// Takes what the brain `given` for `set`: scored, decided, and answered
-    /// or shown. With `check`, a card it makes the user's reads in words: one
-    /// with a bare code in it goes back once (Err: what to do about it), and
-    /// words that then lose a name the first ones had don't stand: those do.
-    fn take(&self, set: QuestionSet, given: &questions::Given, check: bool) -> Result<QuestionSet> {
+    /// or shown. A card it makes the user's reads in words: one with a bare
+    /// code in it goes back once (Err: what to do about it). With its second
+    /// words (`Words::Second`), `given` is still the first version: it says
+    /// how the question is decided, scored and answered, and the card then
+    /// says it in the new words, its first ones under them (`codes::reword`).
+    fn take(&self, set: QuestionSet, given: &questions::Given, words: Words) -> Result<QuestionSet> {
         let questions::Given { answers: v, decision, reason, said } = given;
         let id = set.id.as_str();
-        // The words of the card that are the brain's: a dialog asks in its own.
-        let parse = |v: &Value| -> Result<(Option<Vec<questions::Tab>>, Vec<questions::TabRecs>, Vec<String>)> {
-            let (tabs, recs) = if set.kind == "text" {
-                let (tabs, recs) = questions::text_recs(v)?;
-                (Some(tabs), recs)
-            } else {
-                (None, questions::parse_recs(v, &set)?)
-            };
-            let asked = tabs.iter().flatten().map(|t| t.question.clone());
-            let words = asked.chain(recs.iter().flat_map(|r| &r.options).map(|o| o.label.clone())).collect();
-            Ok((tabs, recs, words))
-        };
-        let (tabs, recs, words) = parse(v)?;
+        let (tabs, recs) = given_words(&set, v)?;
         // A turn's question as the brain put it: a dev deploy or its label is the tower's own yes
         // (unless the brain's own first pick is to wait), and one it holds back says why on the card.
         let deploy = {
@@ -2113,7 +2146,7 @@ impl Asks {
             let own = match &deploy {
                 Some(crate::deploys::Read::Yes(yes)) if set.kind == "text" && policy != "ask-everything" => {
                     if let Some(t) = recs.first_mut() {
-                        t.options.insert(0, questions::Rec { label: yes.label.clone(), why: yes.why.clone(), choice: yes.choice.clone() });
+                        t.options.insert(0, questions::Rec { label: yes.label.clone(), why: yes.why.clone(), choice: yes.choice.clone(), ..Default::default() });
                         t.options.truncate(3);
                     }
                     Some(yes.why.clone())
@@ -2135,27 +2168,29 @@ impl Asks {
             };
             eprintln!("[questions] {id}: {} ({}): {d}, {why}", scores.line, scores.risk_why);
             // (What the tower answers itself, whatever the brain called it, is no card.)
-            let yours = check && d != "auto";
-            match &open.first {
-                None if yours => {
-                    let words: Vec<&str> = words.iter().map(String::as_str).collect();
-                    if let Some(why) = crate::codes::send_back(&words) {
+            match words {
+                _ if d == "auto" => {}
+                Words::First => {
+                    // The words of the card that are the brain's: a dialog asks in its own.
+                    let asked = s.tabs.iter().filter(|_| s.kind == "text").map(|t| t.question.as_str());
+                    let labels = s.recommendations.iter().flatten().flat_map(|r| &r.options).map(|o| o.label.as_str());
+                    if let Some(why) = crate::codes::send_back(&asked.chain(labels).collect::<Vec<_>>()) {
                         open.first = Some(given.clone());
+                        let asking = open.asking;
                         drop(i);
                         eprintln!("[questions] {id}: its words go back to the brain once: a code in them");
-                        self.reword(id);
+                        self.reword(id, asking);
                         bail!("{why}");
                     }
                 }
-                Some(first) if yours => {
-                    if let Some(name) = parse(&first.answers).ok().and_then(|(_, _, had)| crate::codes::lost(&had.join("\n"), &words.join("\n"))) {
-                        let first = first.clone();
-                        drop(i);
-                        eprintln!("[questions] {id}: its new words don't say {name}: the brain's first ones stand");
-                        return self.take(set, &first, false);
+                Words::Second(Some((tabs, recs))) => {
+                    if s.kind == "text" {
+                        s.title = tabs.first().map(|t| t.question.clone()).unwrap_or_default();
+                        s.tabs = tabs;
                     }
+                    s.recommendations = Some(recs);
                 }
-                _ => {}
+                Words::Second(None) => {}
             }
             // (The escalate list scores every deploy high: the tower's own yes to a dev one says why instead.)
             s.scores = own.is_none().then_some(scores);
@@ -2195,7 +2230,7 @@ impl Asks {
                 return false;
             }
             let Some(s) = i.sets.iter_mut().find(|s| s.id == set.id) else { return false };
-            s.recommendations = Some(vec![questions::TabRecs { tab: 0, options: vec![questions::Rec { label: yes.label.clone(), why: yes.why.clone(), choice: yes.choice.clone() }] }]);
+            s.recommendations = Some(vec![questions::TabRecs { tab: 0, options: vec![questions::Rec { label: yes.label.clone(), why: yes.why.clone(), choice: yes.choice.clone(), ..Default::default() }] }]);
             if card::apply(s, &Ev::Decide { auto: true }).is_err() {
                 return false;
             }
@@ -2461,7 +2496,7 @@ impl Asks {
         let what = match set.kind.as_str() {
             "claude-permission" | "codex-menu" => set.does.as_ref().map_or(&set.title, |d| &d.ask).trim_end_matches('?').to_string(),
             "claude-plan" => "approval for its plan".to_string(),
-            _ => set.tabs.first().map(|t| t.question.clone()).unwrap_or_default(),
+            _ => set.tabs.first().map(asked_aloud).unwrap_or_default(),
         };
         let more = if set.tabs.len() > 1 { format!(" (and {} more)", set.tabs.len() - 1) } else { String::new() };
         let pick = set
@@ -4438,18 +4473,155 @@ mod tests {
         assert_eq!(s.state.decision, Decision::Auto);
     }
 
-    /// New words may explain a name, not drop it.
+    /// "Delete f412.csv" became "Delete the old export", and that went in because "Keep f412.csv" still said it.
     #[test]
-    fn new_words_that_lose_a_name_dont_stand() {
+    fn an_answer_that_loses_its_own_name_doesnt_stand() {
         let (a, _, _) = deciding(|| crate::tell::Level::Decisions);
-        for (n, new, stands) in [("lost", "Delete the old export", "Delete f412.csv (d)"), ("kept", "Delete last year's export f412.csv", "Delete last year's export f412.csv")] {
+        for (n, (x, y), new) in [("other", ("Delete f412.csv (d)", "Keep f412.csv"), "Delete the old export"), ("dot", ("Delete .env (d)", "Keep it"), "Delete a settings file")] {
             let set = code_text(&a, n);
-            assert!(a.recommend(&set.id, &code_recs("Delete f412.csv (d)", "Keep it"), Some("escalate"), "yours", false).is_err());
+            assert!(a.recommend(&set.id, &code_recs(x, y), Some("escalate"), "yours", false).is_err());
+            let s = a.recommend(&set.id, &code_recs(new, y), Some("escalate"), "yours", false).unwrap();
+            assert_eq!(code_labels(&s), [x, y]);
+        }
+    }
+
+    /// Second words with no answers in them: the first ones stand.
+    #[test]
+    fn second_words_without_answers_dont_stand() {
+        let (a, _, _) = deciding(|| crate::tell::Level::Decisions);
+        let set = code_text(&a, "empty");
+        assert!(a.recommend(&set.id, &code_recs("(d) and (c)", "Only (b)"), Some("escalate"), "yours", false).is_err());
+        let _ = a.recommend(&set.id, &json!([{"tab": 0, "question": "What goes in first?", "options": []}]), Some("escalate"), "yours", false);
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        assert_eq!(code_labels(&a.get(&set.id).unwrap()), ["(d) and (c)", "Only (b)"]);
+    }
+
+    /// Sent back, then another question, then this one again: the old wait isn't its wait.
+    #[test]
+    fn a_question_asked_again_isnt_cut_short_by_its_old_wait() {
+        let (mut a, _, user) = deciding(|| crate::tell::Level::Decisions);
+        a.waits.brain_ms = 2_000;
+        let set = code_text(&a, "again");
+        assert!(a.recommend(&set.id, &code_recs("(d) and (c)", "Only (b)"), Some("escalate"), "yours", false).is_err());
+        a.upsert(QuestionSet { space: Some("Shop".into()), ..questions::text_set("tw-again", "shop api", "Something else.\n\nShall I start the release notes?", "") });
+        assert_eq!(code_text(&a, "again").id, set.id);
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        assert!(a.get(&set.id).unwrap().state.decision == Decision::Deciding, "the brain is still writing: {:?}", code_labels(&a.get(&set.id).unwrap()));
+        assert!(user.lock().unwrap().is_empty());
+    }
+
+    fn code_whys(s: &QuestionSet) -> Vec<String> {
+        s.recommendations.iter().flatten().flat_map(|r| &r.options).map(|o| o.why.clone()).collect()
+    }
+
+    /// New words may explain an answer, never take the place of what it was
+    /// called without that standing under them.
+    #[test]
+    fn an_answers_first_words_stay_with_it() {
+        let (a, d, _) = deciding(|| crate::tell::Level::Decisions);
+        let set = code_text(&a, "both");
+        assert!(a.recommend(&set.id, &code_recs("(d) and (c)", "Only (b)"), Some("escalate"), "yours", false).is_err());
+        a.recommend(&set.id, &code_recs("Gift note for everyone, prices first", "Only (b)"), Some("escalate"), "yours", false).unwrap();
+        let v = d.get(&d.for_question(&set.id)[0]).unwrap().view(false);
+        assert_eq!(
+            v["options"],
+            json!([
+                { "label": "Gift note for everyone, prices first", "was": "(d) and (c)", "why": "First called: (d) and (c)\nthe tests pass", "pick": true },
+                { "label": "Only (b)", "why": "smaller", "pick": false }
+            ])
+        );
+        // One that deletes keeps its own words on top, whatever the new ones say; so does one whose name is gone.
+        for (n, own, new) in [("lost", "Delete f412.csv (d)", "Delete the old export"), ("kept", "Delete f412.csv (d)", "Delete last year's export f412.csv"), ("branch", "Merge (d) into dev", "Merge the gift note into main"), ("name", "Use f412.csv (d)", "Use the old export")] {
+            let set = code_text(&a, n);
+            assert!(a.recommend(&set.id, &code_recs(own, "Keep it"), Some("escalate"), "yours", false).is_err());
             let s = a.recommend(&set.id, &code_recs(new, "Keep it"), Some("escalate"), "yours", false).unwrap();
-            assert_eq!(code_labels(&s), [stands, "Keep it"]);
+            assert_eq!((code_labels(&s), code_whys(&s)), (vec![own.to_string(), "Keep it".into()], vec![format!("In other words: {new}\nthe tests pass"), "smaller".into()]));
             assert_eq!(s.state.decision, Decision::Escalated);
         }
-        // A step's number in the question, letters on its answers: the brain is told to keep the number, and with it the new words stand.
+    }
+
+    /// The same two answers the other way round: "Delete …" never stands
+    /// under "Keep …", and a tap sends what its answer says.
+    #[test]
+    fn new_words_find_their_answer_by_what_it_sends() {
+        let (a, _, _) = deciding(|| crate::tell::Level::Decisions);
+        let opts = |list: &[(&str, &str)]| json!([{"tab": 0, "question": "What goes in first?", "options": list.iter().map(|(l, c)| json!({"label": l, "why": "", "choice": {"other": c}})).collect::<Vec<_>>()}]);
+        let sent = |s: &QuestionSet| s.recommendations.iter().flatten().flat_map(|r| &r.options).map(|o| (o.label.clone(), o.was.clone(), o.choice["other"].as_str().unwrap().to_string())).collect::<Vec<_>>();
+        let is = |rows: &[(&str, &str, &str)]| rows.iter().map(|(a, b, c)| (a.to_string(), b.to_string(), c.to_string())).collect::<Vec<_>>();
+        let first = opts(&[("Take (d)", "(d)."), ("Take (b)", "(b).")]);
+        for (n, new, stands) in [
+            ("turned", opts(&[("The small one", "(b)."), ("The big one", "(d).")]), is(&[("The big one", "Take (d)", "(d)."), ("The small one", "Take (b)", "(b).")])),
+            // One sends other words now: it can only be the one that is left.
+            ("left", opts(&[("The small one", "(b)."), ("The big one", "(d), the big one.")]), is(&[("The big one", "Take (d)", "(d), the big one."), ("The small one", "Take (b)", "(b).")])),
+            // Nobody can say which is which, or one is missing, or a question is: the first version stands.
+            ("unknown", opts(&[("The small one", "The small one."), ("The big one", "The big one.")]), is(&[("Take (d)", "", "(d)."), ("Take (b)", "", "(b).")])),
+            ("missing", opts(&[("The big one", "(d).")]), is(&[("Take (d)", "", "(d)."), ("Take (b)", "", "(b).")])),
+            ("more", json!([{"tab": 0, "question": "What goes in first?", "options": []}, {"tab": 1, "question": "And then?", "options": []}]), is(&[("Take (d)", "", "(d)."), ("Take (b)", "", "(b).")])),
+        ] {
+            let set = code_text(&a, n);
+            assert!(a.recommend(&set.id, &first, Some("escalate"), "yours", false).is_err());
+            let s = a.recommend(&set.id, &new, Some("escalate"), "yours", false).unwrap();
+            assert_eq!(sent(&s), stands, "{n}");
+        }
+    }
+
+    /// Two questions at the end of one turn: each keeps its own words, and so does each part of an answer to both.
+    #[test]
+    fn several_questions_keep_their_first_words_too() {
+        let (a, d, _) = deciding(|| crate::tell::Level::Decisions);
+        let two = |q: [&str; 2], x: [&str; 2]| json!([
+            {"tab": 0, "question": q[0], "options": [{"label": x[0], "why": "simpler", "choice": {"other": "(b)."}}]},
+            {"tab": 1, "question": q[1], "options": [{"label": x[1], "why": "", "choice": {"other": "Blue."}}]}]);
+        let set = code_text(&a, "two");
+        assert!(a.recommend(&set.id, &two(["S2-04 as (b)?", "Which colour?"], ["(b)", "Blue"]), Some("escalate"), "yours", false).is_err());
+        a.recommend(&set.id, &two(["Who gets the gift note (S2-04)?", "Which colour?"], ["Everyone", "Blue"]), Some("escalate"), "yours", false).unwrap();
+        let v = d.get(&d.for_question(&set.id)[0]).unwrap().view(false);
+        assert_eq!((v["title"].as_str(), v["asked"].as_str()), (Some("Who gets the gift note (S2-04)? (and 1 more)"), Some("(1) S2-04 as (b)?")));
+        assert!(v["summary"].as_str().unwrap().starts_with("As asked: (1) S2-04 as (b)?\n"), "{v}");
+        assert_eq!(v["options"][0], json!({ "label": "Everyone · Blue", "was": "(b) · Blue", "why": "First called: (b) · Blue\nsimpler", "pick": true }));
+    }
+
+    /// Other words change what a card says, never how it is decided: "Delete
+    /// it" said more softly doesn't become the tower's own yes. And what it
+    /// said first is spoken, when the new words are of such a thing.
+    #[test]
+    fn new_words_never_change_who_decides() {
+        let (a, _, user) = deciding(|| crate::tell::Level::Decisions);
+        let sure = questions::Said { risk: Some(crate::scoring::Risk::Low), confidence: Some(0.99), ..Default::default() };
+        let one = |q: &str, x: &str| json!([{"tab": 0, "question": q, "options": [{"label": x, "why": "", "choice": {"other": "Take (d)."}}]}]);
+        let set = code_text(&a, "soft");
+        assert!(a.recommend_scored(&set.id, &one("Delete f412.csv from production (d)?", "Yes (d)"), Some("auto"), "routine", false, &sure).is_err());
+        let s = a.recommend_scored(&set.id, &one("Tidy the old export f412.csv?", "Yes, tidy it"), Some("auto"), "routine", false, &sure).unwrap();
+        assert_eq!((s.state.decision, s.title.as_str()), (Decision::Escalated, "Delete f412.csv from production (d)?"));
+        // The first words said only a letter, and the new ones say that it deletes: both are said.
+        let set = code_text(&a, "loud");
+        assert!(a.recommend(&set.id, &one("Do (d) now?", "Yes (d)"), Some("escalate"), "yours", false).is_err());
+        a.recommend(&set.id, &one("Delete the old price list now?", "Yes, all of it"), Some("escalate"), "yours", false).unwrap();
+        let said = user.lock().unwrap().clone();
+        assert!(said[0].contains("asks: Delete f412.csv from production (d)"), "{said:?}");
+        assert!(said[1].contains("asks: Delete the old price list now? As asked: Do (d) now."), "{said:?}");
+    }
+
+    /// The wait for the brain that began with a question's first asking ends
+    /// inside its second: it isn't that one's.
+    #[test]
+    fn the_first_wait_of_a_question_asked_again_doesnt_end_the_new_one() {
+        let (a, _, user) = deciding(|| crate::tell::Level::Decisions);
+        let set = code_text(&a, "wait");
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        a.upsert(QuestionSet { space: Some("Shop".into()), ..questions::text_set("tw-wait", "shop api", "Something else.\n\nShall I start the notes?", "") });
+        assert_eq!(code_text(&a, "wait").id, set.id);
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        assert!(a.get(&set.id).unwrap().state.decision == Decision::Deciding && user.lock().unwrap().is_empty(), "500 ms after the first, 250 after the second");
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        assert_eq!((a.get(&set.id).unwrap().state.decision, user.lock().unwrap().len()), (Decision::Escalated, 1), "its own wait does");
+    }
+
+    /// A step's number is in the question, letters are on its answers.
+    #[test]
+    fn a_question_whose_number_is_gone_keeps_its_own_words() {
+        let (a, _, _) = deciding(|| crate::tell::Level::Decisions);
+        // The brain is told to keep the number, and with it the new words stand.
         let asks = |q: &str, x: &str, y: &str| json!([{"tab": 0, "question": q, "options": [
             {"label": x, "why": "simpler", "choice": {"other": "(b)."}}, {"label": y, "why": "smaller", "choice": {"other": "(d)."}}]}]);
         let old = ("S2-04 as (b) or (d)?", "(b)", "(d)");
@@ -4459,7 +4631,8 @@ mod tests {
             let why = a.recommend(&set.id, &asks(old.0, old.1, old.2), Some("escalate"), "yours", false).unwrap_err().to_string();
             assert!(why.contains("number stays, in brackets"), "{why}");
             let s = a.recommend(&set.id, &asks(question, new.0, new.1), Some("escalate"), "yours", false).unwrap();
-            assert_eq!((s.title.as_str(), code_labels(&s)), if stands { (question, vec![new.0.into(), new.1.into()]) } else { (old.0, vec![old.1.into(), old.2.into()]) });
+            assert_eq!((s.title.as_str(), s.tabs[0].was.as_str()), if stands { (question, old.0) } else { (old.0, "") });
+            assert_eq!(code_labels(&s), [new.0, new.1], "each for itself");
         }
     }
 
@@ -5640,9 +5813,9 @@ mod tests {
                 bail!("nothing specific");
             }
             Ok(vec![
-                questions::Rec { label: "Push and open the PR into dev".into(), why: "production confirmed the count".into(), choice: json!({ "other": "Push both commits and open a PR into dev." }) },
-                questions::Rec { label: "Push, no PR yet".into(), why: String::new(), choice: json!({ "other": "Push both commits, but don't open a PR yet." }) },
-                questions::Rec { label: "Not yet".into(), why: String::new(), choice: json!({ "other": "Not yet: keep them local and wait for me." }) },
+                questions::Rec { label: "Push and open the PR into dev".into(), why: "production confirmed the count".into(), choice: json!({ "other": "Push both commits and open a PR into dev." }), ..Default::default() },
+                questions::Rec { label: "Push, no PR yet".into(), why: String::new(), choice: json!({ "other": "Push both commits, but don't open a PR yet." }), ..Default::default() },
+                questions::Rec { label: "Not yet".into(), why: String::new(), choice: json!({ "other": "Not yet: keep them local and wait for me." }), ..Default::default() },
             ])
         });
         let set = a.waiting("tw-b1", "eyzflow", None, message, request, "", true).unwrap();

@@ -1184,6 +1184,7 @@ of one repo waiting for a merge in one space are one decision.
   "waiting": 2,                      // how many of them are blocked on it now
   "title": "Tabs or a sidebar for the settings?",
   "title_full": "Tabs or a sidebar for the settings?", // the question as it was asked, however long
+  "asked": "",                       // its first words, word for word, when the title is anything else; "" when it is just that
   "summary": "",                     // what it is about in a sentence or two: show it whole, under the title
   "full": "",                        // all there is to read, when the card shows less of it: offer it ("Full message")
   "detail": "",                      // more to read before deciding: the command, the plan; "" when none
@@ -1271,10 +1272,26 @@ On a `merge` card, offer a text field under its PRs ("Ask for a change to this P
   options say, or a dialog to follow.
 - `title`: short enough for a headline (110 characters). A longer question
   gets a short line of its own a few seconds after it opens; until then it is
-  cut at a sentence, or ends with "…": show `title_full` then, never the cut
-  one.
+  cut at a sentence, or ends with "…". One that merges, deploys, deletes, spends
+  or handles a secret stays so: it is read in its own words. With `asked` there,
+  the whole question stands right under it (the first line of `summary`), so
+  show the title as it is; without it, show `title_full` for one that ends with
+  "…", never the cut one.
+- `asked`: what was asked first, word for word, whenever `title` is anything
+  else: other words, or only the first of them. `""` when they are the same,
+  and for a command. It is in `summary` already (next line), so an app needs
+  it only to show it in a place of its own.
+- `was` on an option: what that answer was called first, when `label` says it in
+  other words (left out otherwise). It is in `why` already, as its first line
+  ("First called: (b)"); the reason comes after a line break. The answer's
+  label can also be its own words with the new ones there ("In other words:
+  …"): one that merges, deploys or deletes. Show both lines, never cut the
+  first.
 - `summary`: what a `question`, `choice` or `raised` is about, in plain words
-  (no markdown, at most 320 characters): show it whole, never cut. It is
+  (no markdown), in one to several lines: keep its line breaks and show it whole,
+  never cut. Its first line is `asked` ("As asked: …", as long as the question
+  is), when there is one; then come at most 320 characters of what it is about; then an answer's first words that are too long
+  for two lines under it. What it is about is
   whole sentences of the text itself until the tower's own summary takes
   their place, in place (a `decisions` event). `""` when there is nothing
   more than the title, and for a plan or an edit (`permission`): show that as

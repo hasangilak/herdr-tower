@@ -206,6 +206,9 @@ impl Who {
 pub struct Opt {
     pub label: String,
     pub why: String,
+    /// What it was called first, when `label` says it in other words (the first line of `why` says so).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub was: String,
     /// The tower's pick (at most one).
     pub pick: bool,
     /// A question's option: the answers that choose it (`[{"tab", "choice"}]`).
@@ -452,6 +455,9 @@ pub struct Decision {
     pub asked_by: Vec<String>,
     /// What is asked, in one line.
     pub title: String,
+    /// What was asked first, when `title` says it in other words (`crate::codes::reword`).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub asked: String,
     /// What it is about, to read before deciding (cut to about `DETAIL`
     /// characters): a question's set's detail (the command a permission
     /// would run, the plan, the message that asks), `tower raise --detail`.
@@ -648,13 +654,20 @@ impl Decision {
                 v
             })
             .collect();
-        let options: Vec<Value> = self.options.iter().map(|o| json!({ "label": o.label, "why": o.why, "pick": o.pick })).collect();
+        let options: Vec<Value> = self
+            .options
+            .iter()
+            .map(|o| {
+                let mut v = json!({ "label": o.label, "why": o.why, "pick": o.pick });
+                if !o.was.is_empty() {
+                    v["was"] = json!(o.was);
+                }
+                v
+            })
+            .collect();
         // A long title shows its decision, in the short line made of it, else as much of it as
         // reads whole; the rest (all of it, when the headline is other words) leads the detail.
-        let (title, rest) = match crate::gist::ask(self) {
-            Some(ask) => (ask, self.title.trim().to_string()),
-            None => short_title(&self.title),
-        };
+        let (title, rest) = crate::gist::headline(self);
         let detail = match (rest.is_empty(), self.detail.trim().is_empty()) {
             (true, _) => self.detail.clone(),
             (false, true) => rest,
@@ -669,6 +682,7 @@ impl Decision {
             "waiting": self.waiting(),
             "title": title,
             "title_full": self.title,
+            "asked": crate::gist::own(self),
             "detail": detail,
             "summary": crate::gist::summary(self),
             "full": crate::gist::more(self),
@@ -948,6 +962,8 @@ pub struct Asked {
     /// What a turn ended on, not a dialog its session stands still at.
     pub turn_end: bool,
     pub title: String,
+    /// What it asked first, when `title` says it in other words.
+    pub asked: String,
     /// The set's detail, as the decision shows it (`detail_of`).
     pub detail: String,
     /// All of it, when that is cut (a message whole, not only its end).
@@ -993,11 +1009,25 @@ pub fn options_of(set: &QuestionSet) -> Vec<Opt> {
             let picked = r.choice.as_array().cloned().unwrap_or_else(|| vec![r.choice.clone()]);
             picked.iter().filter_map(|c| set.tabs[t].options.get(c.as_u64()? as usize)).map(|o| o.label.trim().to_string()).filter(|l| l != r.label.trim()).collect()
         };
+        // What the answers to several questions were called first, under what they are called now.
+        let was = |i: usize| -> String {
+            let first = |t: usize| Some(of(t)[i].was.trim()).filter(|w| !w.is_empty());
+            if (0..tabs).all(|t| first(t).is_none()) { String::new() } else { (0..tabs).map(|t| first(t).unwrap_or(of(t)[i].label.trim())).collect::<Vec<_>>().join(" · ") }
+        };
+        let why = |i: usize| -> String {
+            let (one, was) = (&of(0)[i], was(i));
+            if tabs < 2 || was.is_empty() {
+                return one.why.clone();
+            }
+            let reason = if one.was.is_empty() { one.why.as_str() } else { one.why.split_once('\n').map_or("", |(_, r)| r) };
+            format!("{}{was}\n{reason}", crate::codes::WAS).trim_end().to_string()
+        };
         if n > 0 {
             return (0..n)
                 .map(|i| Opt {
                     label: (0..tabs).map(|t| of(t)[i].label.trim()).collect::<Vec<_>>().join(" · "),
-                    why: of(0)[i].why.clone(),
+                    why: why(i),
+                    was: was(i),
                     pick: i == 0,
                     answers: Value::Array((0..tabs).map(|t| json!({ "tab": t, "choice": of(t)[i].choice })).collect()),
                     picks: (0..tabs).flat_map(|t| picks(t, &of(t)[i])).collect::<Vec<_>>().join(" · "),
@@ -1048,6 +1078,15 @@ fn question_title(set: &QuestionSet) -> String {
     }
 }
 
+/// What `set` asked first, where a question of it has other words now: one
+/// question's own, or each one's in a line with its number.
+fn asked_first(set: &QuestionSet) -> String {
+    match set.tabs.as_slice() {
+        [one] => one.was.clone(),
+        many => many.iter().enumerate().filter(|(_, t)| !t.was.is_empty()).map(|(i, t)| format!("({}) {}", i + 1, t.was)).collect::<Vec<_>>().join("\n"),
+    }
+}
+
 /// A question set that is the user's to answer, as a decision sees it. None:
 /// the tower answers it, or nobody has decided yet.
 pub fn asked(set: &QuestionSet) -> Option<Asked> {
@@ -1084,6 +1123,7 @@ pub fn asked(set: &QuestionSet) -> Option<Asked> {
         space: set.space.clone(),
         who: Who { address: set.session.clone(), name: set.name.clone(), waiting: true, question_id: Some(set.id.clone()) },
         title,
+        asked: asked_first(set),
         detail,
         full: full_cut(text, set.kind == "text"),
         run,
@@ -1874,7 +1914,7 @@ impl Book {
             // Its card is its first session's set.
             if let Some(lead) = d.sessions.first().and_then(|w| mine.iter().find(|a| a.who.address == w.address)) {
                 d.kind = lead.kind;
-                d.title = lead.title.clone();
+                (d.title, d.asked) = (lead.title.clone(), lead.asked.clone());
                 d.detail = lead.detail.clone();
                 d.full = lead.full.clone();
                 (d.run, d.reading) = (lead.run.clone(), lead.reading);
@@ -3097,7 +3137,7 @@ mod tests {
     #[test]
     fn a_long_question_shows_a_short_line_and_a_summary_and_keeps_all_of_it_to_read() {
         let message = format!("Dev is ahead of production.\n\n{}\n\nMay I open the release PR now? The merge stays yours.", "- **One** change, tested on staging.\n".repeat(60));
-        let question = format!("May I open the release PR from dev into main now, carrying {}and leaving the merge to you?", "the cache switch that stays off, ".repeat(4));
+        let question = format!("May I show the new list on the start page first, with {}and the rest after that?", "the small cards that stay closed, ".repeat(4));
         let mut set = questions::text_set("t5", "web", &message, "release it");
         assert!(set.detail.chars().count() == 1500 && set.message == message, "the set keeps the message whole");
         set.tabs[0].question = question.clone();
@@ -3110,13 +3150,14 @@ mod tests {
         // Until its words are made: whole sentences of it, the question as it was asked.
         let v = d.view(false);
         assert!(v["summary"].as_str().unwrap().ends_with("The merge stays yours."), "{v}");
-        assert!(!v["summary"].as_str().unwrap().contains(['*', '…']));
+        assert!(v["summary"].as_str().unwrap().starts_with(&format!("As asked: {question}\n")) && !v["summary"].as_str().unwrap().contains(['*', '…']));
         assert_eq!((v["full"].as_str().unwrap(), v["title_full"].as_str().unwrap()), (message.as_str(), question.as_str()));
-        // Made: its headline and its summary; the question whole leads the detail, for an app that knows neither.
+        assert!(v["title"].as_str().unwrap().ends_with('…') && v["asked"] == json!(question), "{v}");
+        // Made: its headline and its summary, the question whole between them; it leads the detail too, for an app that knows neither.
         let of = crate::gist::hash(&d);
-        b.open[0].gist = Some(crate::gist::Gist { ask: "Open the release PR from dev into main now?".into(), summary: "It carries one switch, still off.".into(), of });
+        b.open[0].gist = Some(crate::gist::Gist { ask: "Show the new list on the start page first?".into(), summary: "It carries one switch, still off.".into(), of });
         let v = b.find(&id).unwrap().view(false);
-        assert_eq!((v["title"].as_str().unwrap(), v["summary"].as_str().unwrap()), ("Open the release PR from dev into main now?", "It carries one switch, still off."));
+        assert_eq!((v["title"].as_str().unwrap(), v["summary"].as_str().unwrap()), ("Show the new list on the start page first?", format!("As asked: {question}\nIt carries one switch, still off.").as_str()));
         assert!(v["detail"].as_str().unwrap().starts_with(&question));
         // The same set seen again keeps them; they survive the file.
         b.sync_questions(&[asked(&set).unwrap()], &|_| State::Stopped, 9);
@@ -3269,7 +3310,7 @@ mod tests {
         assert_eq!(take.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["qb"]);
         // A set whose answers were read again (recommendations came) since the decision was kept: look again.
         let mut recommended = b.clone();
-        recommended.recommendations = Some(vec![crate::questions::TabRecs { tab: 0, options: vec![crate::questions::Rec { label: "Keep it".into(), why: "it is in use".into(), choice: json!(1) }] }]);
+        recommended.recommendations = Some(vec![crate::questions::TabRecs { tab: 0, options: vec![crate::questions::Rec { label: "Keep it".into(), why: "it is in use".into(), choice: json!(1), ..Default::default() }] }]);
         assert!(takers(&d2, &json!({ "choice": 0 }), &answers, &[recommended, c.clone()]).is_err());
         // The answers a window sends for the set it drew go to that set, and to those that offer the same.
         let (take, skip) = takers(&d2, &json!({ "answers": [{ "tab": 0, "choice": 0 }], "shown": "qc" }), &answers, &left).unwrap();
@@ -3507,8 +3548,9 @@ mod tests {
                     label: "Wait for Monday".into(),
                     why: "nobody is on call tonight".into(),
                     choice: json!({ "other": "Wait for Monday." }),
+                    ..Default::default()
                 },
-                questions::Rec { label: "Deploy now".into(), why: "the checks pass".into(), choice: json!({ "other": "Deploy now." }) },
+                questions::Rec { label: "Deploy now".into(), why: "the checks pass".into(), choice: json!({ "other": "Deploy now." }), ..Default::default() },
             ],
         }]);
         // Not the user's yet: the brain hasn't said.
@@ -4656,7 +4698,7 @@ mod tests {
             .iter()
             .map(|q| questions::Tab { title: "Reply".into(), question: q.to_string(), allows_other: true, ..Default::default() })
             .collect();
-        let rec = |label: &str, words: &str| questions::Rec { label: label.into(), why: String::new(), choice: json!({ "other": words }) };
+        let rec = |label: &str, words: &str| questions::Rec { label: label.into(), why: String::new(), choice: json!({ "other": words }), ..Default::default() };
         set.recommendations = Some(vec![
             questions::TabRecs { tab: 0, options: vec![rec("Keep it local for now", keep), rec("Push and open a PR into dev", "Push your branch and open the PR into dev.")] },
             questions::TabRecs { tab: 1, options: vec![rec("No, its own page", "Keep it as its own page."), rec("Yes, later", "Plan a short version later.")] },
