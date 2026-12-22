@@ -1942,6 +1942,12 @@ impl Deck {
         self.left.last().filter(|l| now_ms.saturating_sub(l.at_ms) < l.life()).cloned()
     }
 
+    /// What was answered here and can still be taken back, in its order: the card, and the words.
+    #[cfg(test)]
+    pub fn left_now(&self) -> Vec<(String, String)> {
+        self.left.iter().filter(|l| l.send.is_some()).map(|l| (l.id.clone(), l.said.clone())).collect()
+    }
+
     /// The decisions whose answer can still be taken back.
     pub fn leaving_ids(&self) -> HashSet<String> {
         self.left.iter().filter(|l| l.send.is_some()).map(|l| l.id.clone()).collect()

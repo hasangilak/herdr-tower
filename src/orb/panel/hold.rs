@@ -189,7 +189,7 @@ impl Panel {
                 )
                 .child(
                     acts_row()
-                        .child(mbtn(format!("hold-go-{id}"), "Hold", true, None).on_click(cx.listener(move |this, _, _, cx| this.hold_entered(&id, cx))))
+                        .child(self.sends_words(mbtn(format!("hold-go-{id}"), "Hold", true, None), format!("hold-go-{id}"), cx, move |this, cx| this.hold_entered(&id, cx)))
                         .child(mbtn(format!("hold-cancel-{id2}"), "Cancel", false, None).on_click(cx.listener(|this, _, _, cx| {
                             this.hold.field = None;
                             cx.notify();
