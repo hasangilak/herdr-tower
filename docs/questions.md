@@ -194,22 +194,21 @@ others get their own and are told. The decision's options are
 the recommendations (the first is the pick), and `tower answer <decision
 id> --choice <n>` answers every set in it. It closes with its sets.
 
-What a session raises itself (`tower raise` from its own terminal) is a card
-of its own, whoever else raises the same. What a **tower** raises about several
-sessions is one card, only word for word: the same line, the same `--detail`,
-and the same options with the same words behind them; with no detail it is its
-session's own. A session that raises something else after that, also in like
-words, leaves the card for its own. (A cause of the whole account that towers
-raise, such as billing, is one card in any words.)
+**A raise** (`tower raise`) is a card of its own too, whoever raises it. It is
+an open one again only when it says the same to the letter about the same
+session: line, detail, options and the words behind them. With anything else
+in it, it gets another card, also when its session has one in like words, and
+the open one stays as the user read it. One about a session that has
+ended never joins a living session's card. A card has several sessions only
+when the tower opens it for all of them at once (a review its reviewer and its
+session don't agree on), or when towers raise one cause of the whole account
+(billing, an expired token, an outage). A merge raise goes into its PR's merge
+card: the PR is the same in any words.
 
-**An earlier answer.** A raise within half an hour of its answer gets that
-answer again, with no card, only when it is about the same session and says the
-same to the letter: line, detail, options and the words behind them. Even then
-never where a yes does something that matters (`stakes::each_time`: a merge, a
-deploy, a deletion, data, secrets, money, or a word that could mean one of
-them, anywhere in it): that is a new card, told like any other, which says
-"Asked again, 3 minutes after you answered "Yes"". A merge whose PR has merged
-needs no answer: the raise ends with its PR.
+**No answer counts twice.** What is raised again after its answer is always a
+new card, told like any other. Within half an hour it says "Asked again, 3
+minutes after you answered: Yes". A merge whose PR has merged needs no answer:
+the raise ends with its PR.
 
 ## Recommendations
 

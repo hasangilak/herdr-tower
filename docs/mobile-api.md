@@ -1260,13 +1260,14 @@ On a `merge` card, offer a text field under its PRs ("Ask for a change to this P
   user again after it closed is another decision, with another id.
 - `key` is the space and what is asked, lowercased, punctuation dropped (with
   ` @<session>` behind it when another open decision has the same words). A
-  session's question, or what it raises itself, is a decision of its own,
-  whoever else asks the same. What a tower raises again word for word, or a
-  cause of the whole account (such as billing), makes no second decision: it
-  adds 1 to `count`, moves `last_ms`, and adds its session to `sessions`.
-  `first_ms` is when it opened and never moves.
+  session's question, and what is raised about it, is a decision of its own,
+  whoever else asks the same. The very same raise again about the same session
+  makes no second decision: it adds 1 to `count` and moves `last_ms`. So does
+  a cause of the whole account (such as billing) that towers raise about
+  others, which also adds their sessions to `sessions`. `first_ms` is when it
+  opened and never moves.
 - `again` (or null): it was asked before. `{"why","at_ms"}`: show `why` on the
-  card ("Asked again, 3 minutes after you answered "Yes""); there `at_ms` is
+  card ("Asked again, 3 minutes after you answered: Yes"); there `at_ms` is
   when they answered. A raise asked again after its answer is a new decision
   with a new id: notify for it.
 - `sessions` are the sessions it is about. `waiting` on a session: blocked
@@ -1315,8 +1316,8 @@ On a `merge` card, offer a text field under its PRs ("Ask for a change to this P
   (a Codex approval's command, the plan to approve for a plan); for a
   `question`, its question set's detail (the message that asks, its end
   kept, so it starts with "…" when cut); for `choice` and `raised`, what the
-  tower gave with it (`tower raise --detail`; raised again with another, it
-  changes in place, the same id); `""` for a `merge` (its `prs` say it) and
+  tower gave with it (`tower raise --detail`; raised with another, it is
+  another decision); `""` for a `merge` (its `prs` say it) and
   whenever there is nothing more. A tower from before this has no `detail`:
   read a missing one as `""`.
 - `why`: the reason a question went to the user (the tower's words), the
@@ -1446,8 +1447,8 @@ enough to do it:
 2. A decision is **new** when its id is not in that set. Notify for it
    when it is new, `muted` is `false` and `state` is `open`. Then add it.
 3. Everything else is a change to something already shown, and is silent:
-   - the same thing asked or raised again (another session, the same
-     line, another PR of the repo) is the same `id` with a higher `count`,
+   - the very same raise again, another PR of the repo, or another session
+     with the same account-wide cause is the same `id` with a higher `count`,
      a later `last_ms`, and maybe one more entry in `sessions` or `prs`.
      Never a new id;
    - `waiting` going up or down, `options` or `pick` changing, `state`
