@@ -1782,25 +1782,28 @@ fn is_heading(sentence: &str) -> bool {
 }
 
 /// What a message at a turn's end asks of the user, so that the same question
-/// asked again reads the same: the whole message, commands as they are
-/// written. The report in front, in paragraphs of its own, is left out only
-/// when every sentence that asks says itself exactly what it is about ("Shall
-/// I merge #12?"): any other may mean what the report says ("Shall I run the
-/// import script?", on staging or in production). In doubt it is another
-/// question, and is said: one told twice costs a look, one kept silent is a
-/// yes to something unseen.
+/// asked again reads the same: the whole message, whatever its case and the
+/// punctuation around its words, commands as they are written. No part of it
+/// is left out, not even a report in front: "Shall I merge #12 anyway?" is
+/// another question once the report says that the order tests fail. One told
+/// twice costs a look, one kept silent is a yes to something unseen.
 pub fn what_it_asks(message: &str) -> String {
-    let paras = paragraphs(message);
-    let asks = |s: &String| ends_asking(s) || asks_the_user(s) || offers(&s.to_lowercase());
-    let asking: Vec<&String> = paras.iter().flat_map(|p| &p.said).filter(|s| asks(s)).collect();
-    let mut from = 0;
-    if !asking.is_empty() && asking.iter().all(|s| names_exactly(s) && !points_back(s)) {
-        let first = |here: &dyn Fn(&String) -> bool| paras.iter().position(|p| p.said.iter().any(here)).unwrap_or(0);
-        // (A question in quotes is somebody else's, mostly: it counts, but says nothing of where the message's own is.)
-        let quoted = |s: &String| s.split_whitespace().any(|w| !w.contains("://") && w.contains(QUESTION_MARKS));
-        from = first(&|s| asks(s) || quoted(s));
+    let (mut words, mut code) = (vec![], false);
+    for line in message.lines().map(str::trim) {
+        if line.starts_with("```") {
+            code = !code;
+        } else if code {
+            words.push(line.to_string());
+        } else {
+            // (Links stay: `[text](url)` is its text and where it goes. "**Shall I?** It takes a minute." is two sentences.)
+            for s in split_sentences(&line.replace("](", " ").replace('[', "").replace("**", "")) {
+                words.extend(bare_words(without_lead(&s)));
+            }
+            // A command once more, letter by letter: `-d` and `-D` are two.
+            words.extend(line.split('`').skip(1).step_by(2).map(String::from));
+        }
     }
-    paras[from..].iter().flat_map(Para::words).collect::<Vec<_>>().join(" ")
+    words.join(" ")
 }
 
 /// What the turn's end `set` is about asks (`what_it_asks`), and the words the
@@ -1808,73 +1811,15 @@ pub fn what_it_asks(message: &str) -> String {
 /// the ones taken from the message itself: a wait's, or its last question.)
 pub fn turn_asks(set: &QuestionSet) -> String {
     let mut asks = what_it_asks(if set.message.is_empty() { &set.detail } else { &set.message });
-    let own = last_question(&set.detail);
-    for t in set.tabs.iter().filter(|t| !is_wait(&set.reason) && t.question != own) {
-        asks = format!("{asks} | {}", bare_words(&t.question).join(" "));
+    let own = what_it_asks(&last_question(&set.detail));
+    for t in set.tabs.iter().filter(|_| !is_wait(&set.reason)).map(|t| what_it_asks(&t.question)).filter(|t| *t != own) {
+        asks = format!("{asks} | {t}");
     }
     asks
 }
 
 /// Latin and Persian (Arabic).
 const QUESTION_MARKS: [char; 2] = ['?', '؟'];
-
-/// The sentence is a question of the message's own: not one in quotes ("The
-/// bot asks: 'Which one do you mean?'").
-fn ends_asking(sentence: &str) -> bool {
-    let t = sentence.trim_end_matches([')', '*', '_', '`', '.', ' ']);
-    t.ends_with(QUESTION_MARKS)
-}
-
-/// A paragraph of a message: its sentences, and its code as it is written.
-#[derive(Default)]
-struct Para {
-    said: Vec<String>,
-    code: Vec<String>,
-}
-
-impl Para {
-    fn words(&self) -> Vec<String> {
-        self.said.iter().flat_map(|s| bare_words(without_lead(s))).chain(self.code.iter().cloned()).collect()
-    }
-}
-
-/// The paragraphs of a message: a blank line ends one, but not in a block of
-/// code, nor before the next point of a list.
-fn paragraphs(message: &str) -> Vec<Para> {
-    let mut out: Vec<Para> = vec![];
-    let (mut code, mut fresh) = (false, true);
-    for line in message.lines() {
-        let t = line.trim();
-        let fence = t.starts_with("```");
-        if t.is_empty() && !code {
-            fresh = true;
-            continue;
-        }
-        if out.is_empty() || fresh && !is_point(t) {
-            out.push(Para::default());
-        }
-        fresh = false;
-        let Some(p) = out.last_mut() else { continue };
-        if fence {
-            code = !code;
-        } else if code {
-            p.code.push(t.to_string());
-        } else {
-            p.code.extend(t.split('`').skip(1).step_by(2).map(String::from));
-            // (Links stay: `[text](url)` is its text and where it goes. "**Shall I?** It takes a minute." asks.)
-            p.said.extend(split_sentences(&t.replace("](", " ").replace('[', "").replace("**", "")));
-        }
-    }
-    out
-}
-
-/// A line that is a point of a list ("- …", "2. …", "b) …").
-fn is_point(line: &str) -> bool {
-    let b = line.as_bytes();
-    let digits = b.iter().take_while(|c| c.is_ascii_digit()).count();
-    let mark = if digits > 0 { digits } else { usize::from(b.first().is_some_and(u8::is_ascii_alphabetic)) };
-    ["- ", "* ", "• ", "| "].iter().any(|m| line.starts_with(m)) || (mark > 0 && matches!(b.get(mark), Some(b'.' | b')')) && b.get(mark + 1) == Some(&b' '))
-}
 
 /// "Still open: please confirm …": what only says that it is asked again.
 fn without_lead(sentence: &str) -> &str {
@@ -1901,30 +1846,6 @@ fn bare_words(text: &str) -> Vec<String> {
         .map(|w| if w.chars().all(char::is_alphabetic) { w.to_lowercase() } else { w })
         .filter(|w| !matches!(w.as_str(), "please" | "bitte"))
         .collect()
-}
-
-/// An "it", a "them" or a "this" stands for something said before; so does a
-/// "that" with nothing of its own after it ("test that on your phone", not
-/// "confirm that I print the labels").
-fn points_back(sentence: &str) -> bool {
-    let words = bare_words(sentence);
-    words.iter().enumerate().any(|(i, w)| match w.as_str() {
-        "it" | "its" | "them" | "they" | "their" | "this" | "these" | "those" | "both" | "either" | "es" | "ihn" | "sie" | "dies" | "diese" | "dieses" | "diesen" | "beide" => true,
-        "that" | "das" => words.get(i + 1).is_none_or(|n| {
-            matches!(
-                n.as_str(),
-                "on" | "in" | "at" | "to" | "for" | "with" | "from" | "by" | "before" | "after" | "once" | "when" | "if" | "and" | "or" | "now" | "today" | "too" | "is" | "goes" | "as" | "auf" | "im" | "am" | "vor" | "nach" | "und" | "oder" | "so" | "jetzt"
-            )
-        }),
-        _ => false,
-    })
-}
-
-/// The sentence says itself exactly what it is about: the number of a PR or
-/// an issue, or a link. (Not a file or a command: the same one can be meant
-/// for another place, "Shall I run `npm run import`?".)
-fn names_exactly(sentence: &str) -> bool {
-    sentence.split_whitespace().any(|w| w.contains("://") || w.split('#').skip(1).any(|n| n.starts_with(|c: char| c.is_ascii_digit())))
 }
 
 /// Markdown and code out of the way, links as their text, one line.
@@ -5155,6 +5076,13 @@ mod tests {
             // One of two questions names its PR, the other doesn't; or it names it and points back as well.
             ("The menu is old.\n\nShall I merge #12?\n\nShall I delete the old page?", "The price list is old.\n\nShall I merge #12?\n\nShall I delete the old page?"),
             ("The old menu is still there.\n\nShall I delete it once #12 is merged?", "The price list is still there.\n\nShall I delete it once #12 is merged?"),
+            // A number or a link doesn't say everything either.
+            ("**Staging**\n\nShall I deploy #12 now?", "**Production**\n\nShall I deploy #12 now?"),
+            ("- print the labels\n\nShall I merge #12 and do the rest?", "- delete the paid orders\n\nShall I merge #12 and do the rest?"),
+            ("1. Keep the orders.\n2. Drop the orders table.\n\nShall I go with #2?", "1. Keep the menu.\n2. Drop the old menu.\n\nShall I go with #2?"),
+            ("All checks pass.\n\nShall I merge #12 anyway?", "The order tests fail.\n\nShall I merge #12 anyway?"),
+            ("The menu page runs.\n\nPlease check http://localhost:3000 on your phone.", "The checkout runs.\n\nPlease check http://localhost:3000 on your phone."),
+            ("The page is done.\n\nPlease merge PR #12 into dev.", "Nothing new.\n\nPlease merge PR #12 into dev."),
             // Behind it.
             ("Shall I go ahead? That would delete the old menu.", "Shall I go ahead? That would delete all orders."),
             ("Please review the PR.\nhttps://github.com/acme/shop/pull/12", "Please review the PR.\nhttps://github.com/acme/shop/pull/14"),
@@ -5183,25 +5111,19 @@ mod tests {
         }
     }
 
-    /// Its case and the punctuation around its words don't matter. Nor does a
-    /// report in front of it, in paragraphs of its own, when it says itself by
-    /// a number or a link what it is about.
+    /// Its case, the punctuation around its words and a "still open" in front don't matter.
     #[test]
-    fn the_same_question_after_another_report_asks_the_same() {
+    fn the_same_message_again_asks_the_same() {
         for (old, new) in [
-            ("I haven't started.\n\nCan you confirm #12?", "The shop is unchanged.\n\nCan you confirm #12?"),
-            ("The page is done, 12 tests pass.\n\nPlease confirm issue #7 for the spring sale.", "Nothing new.\n\nPlease confirm **issue #7** for the spring sale!"),
+            ("The page is done, 12 tests pass.\n\nPlease confirm the price list for the spring sale.", "The page is done: 12 tests pass.\nPlease confirm the **price list** for the spring sale!"),
             ("Please confirm the price list for the spring sale.", "Still open: please confirm the price list for the spring sale."),
             ("Bitte bestätige die Preisliste für den Frühling.", "Noch offen: bitte bestätige die Preisliste für den Frühling."),
-            ("The checks of the first one pass.\n\nPlease merge PR #12 into dev.", "The checks run again.\n\n- one\n\n- two\n\nPlease merge PR #12 into dev."),
-            ("Done.\n\nPlease merge the PR: https://github.com/acme/shop/pull/12", "All green now.\n\nPlease merge [the PR](https://github.com/acme/shop/pull/12)."),
-            ("Der Drucker ist an.\n\nSoll ich #12 jetzt mergen?", "Der Drucker wartet.\n\nSoll ich #12 jetzt mergen?"),
-            ("چاپگر روشن است.\n\nPR #12 را ادغام کنم؟", "چاپگر منتظر است.\n\nPR #12 را ادغام کنم؟"),
+            ("Done.\n\nPlease merge the PR: https://github.com/acme/shop/pull/12", "Done.\n\nPlease merge [the PR](https://github.com/acme/shop/pull/12)."),
+            ("چاپگر روشن است.\n\nبرچسب‌ها را چاپ کنم؟", "چاپگر روشن است. برچسب‌ها را چاپ کنم؟"),
             ("Shall I delete the old labels in the archive, or keep them?", "It is still open, waiting for the user: shall I delete the old labels in the archive, or keep them?"),
         ] {
             assert_eq!(what_it_asks(old), what_it_asks(new), "{new}");
         }
-        // Nothing in it asks in so many words: all of it counts.
         assert_eq!(what_it_asks("The menu, or the price list first."), "the menu or the price list first");
         assert_eq!(what_it_asks(""), "");
     }
