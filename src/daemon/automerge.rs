@@ -68,6 +68,8 @@ pub struct Aftercare {
     pub raise: Arc<dyn Fn(&Pr, &str, &str) -> Option<String> + Send + Sync>,
     /// The user is asked about a dev that stays broken since that PR (title, detail): the decision's id.
     pub raise_dev: Arc<dyn Fn(&Pr, &str, &str) -> Option<String> + Send + Sync>,
+    /// What the user answered to that decision, once they did.
+    pub answer: Arc<dyn Fn(&str) -> Option<String> + Send + Sync>,
     /// That decision isn't needed any more.
     pub settle: Arc<dyn Fn(&str) + Send + Sync>,
 }
@@ -90,16 +92,20 @@ pub fn broken_raise(pr: &Pr, who: Option<crate::decisions::Who>, title: &str, de
     crate::decisions::Raise { space: pr.space.clone(), who, why: BROKEN_WHY.into(), text: title.into(), detail: detail.into(), options }
 }
 
+/// How the answer that lets the merges go on begins (`dev_raise`): the
+/// daemon acts on it itself, whoever the card's words go to.
+pub const MERGE_ON: &str = "Merge on";
+
 /// The user's decision about a dev that is still broken after the tower's
 /// merge of `pr`, for `who` (its space's tower, else its session).
-pub fn dev_raise(pr: &Pr, who: Option<crate::decisions::Who>, title: &str, detail: &str, tower: &str) -> crate::decisions::Raise {
+pub fn dev_raise(pr: &Pr, who: Option<crate::decisions::Who>, title: &str, detail: &str) -> crate::decisions::Raise {
     let n = pr.number;
     let about = format!("About {} of {}, broken since PR #{n}", pr.base, pr.repo);
     let opt = |label: String, why: &str, pick: bool, text: String| crate::decisions::Opt { label, why: why.into(), pick, text, ..Default::default() };
     let options = vec![
         opt(format!("Revert PR #{n}"), "dev works again; the change comes back in a new PR", true, format!("{about}: the user wants that PR reverted. If no PR does that yet, open it now (gh pr revert {n} --repo {}); the tower merges it once its reviewer agrees.", pr.repo)),
         opt(format!("Repair it, keep PR #{n}"), "nothing else goes into that dev until the repair is in", false, format!("{about}: the user wants it kept and repaired. Have it repaired in a PR into {} with \"#{n}\" in its title.", pr.base)),
-        opt(format!("Merge on, #{n} is fine"), "what fails there doesn't matter", false, format!("{about}: the user says what fails there doesn't matter. Let the merges go on: {tower} dev ok {} \"the user says it doesn't matter\".", pr.repo)),
+        opt(format!("{MERGE_ON}, #{n} is fine"), "what fails there doesn't matter", false, format!("{about}: the user says what fails there doesn't matter. The tower merges into it again; nothing to do.")),
     ];
     crate::decisions::Raise { space: pr.space.clone(), who, why: BROKEN_WHY.into(), text: title.into(), detail: detail.into(), options }
 }
@@ -214,6 +220,8 @@ impl AutoMerger {
         if let Some(d) = &self.dev {
             d.tick(now);
         }
+        // The others as this look found them: taken again after each merge.
+        let mut all = self.prs.list();
         for pr in self.prs.list().into_iter().filter(Pr::open) {
             let k = pr.key();
             // Read at an older commit, or by older rules than the search's now.
@@ -232,7 +240,7 @@ impl AutoMerger {
             }
             self.prs.validation_waited(&k, now);
             self.hold_with_deploys(&k);
-            self.stand_with(&k, on);
+            self.stand_with(&k, on, &all);
             let Some(pr) = self.prs.get(&k) else { continue };
             let path = auto_path(&pr, on);
             // It would be the tower's, and nobody else is on it: only GitHub is waited for.
@@ -246,7 +254,10 @@ impl AutoMerger {
                 continue;
             }
             match self.merge(&pr) {
-                Ok(()) => merged.push(k),
+                Ok(()) => {
+                    merged.push(k);
+                    all = self.prs.list();
+                }
                 Err(why) => {
                     eprintln!("[automerge] {k}: not merged: {why}");
                     self.waits_for_github(&pr, Some(why).filter(|_| ours), now);
@@ -310,11 +321,10 @@ impl AutoMerger {
 
     /// The PRs that `k` goes into dev with, and whether that dev works, as
     /// of now: what `auto_path` reads of others.
-    fn stand_with(&self, k: &str, on: bool) {
-        let all = self.prs.list();
-        let Some(pr) = all.iter().find(|p| p.key() == k && prscore::is_dev(&p.base)) else { return };
-        let broken = self.dev.as_ref().map(|d| d.holds(pr)).unwrap_or_default();
-        self.prs.set_behind(k, into_dev::group(pr, &all, &|p| Self::alone(p, on)), &broken);
+    fn stand_with(&self, k: &str, on: bool, all: &[Pr]) {
+        let Some(pr) = self.prs.get(k).filter(|p| prscore::is_dev(&p.base)) else { return };
+        let broken = self.dev.as_ref().map(|d| d.holds(&pr)).unwrap_or_default();
+        self.prs.set_behind(k, into_dev::group(&pr, all, &|p| Self::alone(p, on)), &broken);
     }
 
     /// The first of PRs that go in together: each of the others as GitHub
@@ -419,7 +429,7 @@ impl AutoMerger {
             d.before_merge(&pr.repo, &pr.base, crate::history::now_ms());
         }
         self.others_ready(pr)?;
-        self.stand_with(&k, true);
+        self.stand_with(&k, true, &self.prs.list());
         // What its files and GitHub show now, against what holds a merge.
         let pr = self.last_look(pr, &sha)?;
         let why = merged_why(&pr);
@@ -1521,6 +1531,7 @@ pub(super) mod tests {
                 s3.lock().unwrap().push(format!("user: {title} | {detail}"));
                 Some("d2".into())
             }),
+            answer: Arc::new(|_| None),
             settle: Arc::new(move |id| s4.lock().unwrap().push(format!("settled: {id}"))),
         }
     }
@@ -2854,7 +2865,33 @@ pub(super) mod tests {
         let may = |a: &str, w: Caller| super::super::may_say_dev(a, &w).is_ok();
         assert!(may("status", Caller::Unknown) && may("ok", Caller::User) && may("ok", Caller::Brain("t50".into())) && may("ok", Caller::Note("t50".into())));
         assert!(!may("ok", Caller::Session("t7".into())) && !may("ok", Caller::Unknown));
-        let r = dev_raise(&Pr { repo: "o/app".into(), number: 12, base: "dev".into(), ..Default::default() }, None, "t", "d", "tower");
-        assert!(r.options.iter().all(|o| o.label.contains("#12")) && r.options[2].text.contains("tower dev ok o/app"));
+        let r = dev_raise(&Pr { repo: "o/app".into(), number: 12, base: "dev".into(), ..Default::default() }, None, "t", "d");
+        assert!(r.options.iter().all(|o| o.label.contains("#12")) && r.options[2].label.starts_with(MERGE_ON));
+    }
+
+    /// The user's "Merge on" is done by the daemon itself: no session or tower has to run it.
+    #[test]
+    fn the_users_word_that_a_dev_is_fine_lets_the_merges_go_on() {
+        const MIN: u64 = 60_000;
+        let (gh, prs, _, said, _) = broken_dev("dev-word", true);
+        let other = another(&gh, &prs, 20, "t30", "c5");
+        let word = Arc::new(std::sync::Mutex::new(None));
+        let w = word.clone();
+        let after = Aftercare { answer: Arc::new(move |id| (id == "d2").then(|| w.lock().unwrap().clone()).flatten()), ..aftercare(Arc::new(std::sync::Mutex::new(OnDev::NotYet)), said, true) };
+        let d = super::super::dev_watch::DevWatch::open(prs.clone(), gh.with_file_name("dev-health-2.json"), after, |_| None);
+        std::fs::remove_file(gh.with_file_name("revert-12")).ok();
+        let now = crate::history::now_ms();
+        for i in 1..=125 {
+            d.tick(now + i * MIN);
+        }
+        let pr = prs.get(&other).unwrap();
+        *word.lock().unwrap() = Some("Repair it, keep PR #12".to_string());
+        d.tick(now + 126 * MIN);
+        assert_ne!(d.holds(&pr), "", "another answer");
+        *word.lock().unwrap() = Some(format!("{MERGE_ON}, #12 is fine"));
+        d.tick(now + 127 * MIN);
+        assert_eq!(d.holds(&pr), "");
+        d.tick(now + 130 * MIN);
+        assert_eq!(d.holds(&pr), "", "and it isn't found broken again by the same failure");
     }
 }

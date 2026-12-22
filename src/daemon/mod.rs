@@ -1102,7 +1102,7 @@ fn space_tower(pr: &crate::prs::Pr) -> Option<crate::decisions::Who> {
 /// release track's word, its session is told as with any instruction, and
 /// its space's tower by a note.
 fn aftercare(sendq: sendq::SendQueue, shared: state::Shared, decisions: decisions::Decisions, watches: watch::Watches) -> automerge::Aftercare {
-    let settled = decisions.clone();
+    let (settled, asked) = (decisions.clone(), decisions.clone());
     let ask = {
         move |pr: &crate::prs::Pr, title: &str, raise: crate::decisions::Raise| {
             let (raised, _, told) = decisions.raise(raise);
@@ -1126,12 +1126,12 @@ fn aftercare(sendq: sendq::SendQueue, shared: state::Shared, decisions: decision
         }
     };
     let (ask, bin) = (std::sync::Arc::new(ask), crate::config::tower_bin().display().to_string());
-    let (ask_dev, bin_dev) = (ask.clone(), bin.clone());
+    let ask_dev = ask.clone();
     automerge::Aftercare {
         // To its session, or to its space's tower when that has ended.
         raise: std::sync::Arc::new(move |pr, title, detail| ask(pr, title, automerge::broken_raise(pr, live_session(pr).or_else(|| space_tower(pr)), title, detail, &bin))),
-        // To its space's tower, which may say that dev is fine.
-        raise_dev: std::sync::Arc::new(move |pr, title, detail| ask_dev(pr, title, automerge::dev_raise(pr, space_tower(pr).or_else(|| live_session(pr)), title, detail, &bin_dev))),
+        raise_dev: std::sync::Arc::new(move |pr, title, detail| ask_dev(pr, title, automerge::dev_raise(pr, space_tower(pr).or_else(|| live_session(pr)), title, detail))),
+        answer: std::sync::Arc::new(move |id| asked.get(id).filter(|d| d.state == crate::decisions::State::Answered).map(|d| d.answer)),
         settle: std::sync::Arc::new(move |id| drop(settled.dismiss(id))),
         on_dev: std::sync::Arc::new(move |pr| on_dev(&shared.with(|s| s.releases.clone()), pr)),
         tell: std::sync::Arc::new(move |pr, text| {

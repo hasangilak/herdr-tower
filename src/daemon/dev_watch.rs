@@ -37,8 +37,8 @@ fn gh(bin: &Path, args: &[&str]) -> Result<String> {
 /// What GitHub shows of `base` of `repo` now.
 fn look(bin: &Path, repo: &str, base: &str) -> Result<Seen> {
     let (owner, name) = repo.split_once('/').context("no owner/repo")?;
-    let commits = gh(bin, &["api", "graphql", "-f", &format!("query={}", health::QUERY), "-f", &format!("o={owner}"), "-f", &format!("n={name}"), "-f", &format!("b=refs/heads/{base}")])?;
     let runs = gh(bin, &["api", &format!("repos/{repo}/actions/runs?branch={base}&per_page=60&exclude_pull_requests=true")])?;
+    let commits = gh(bin, &["api", "graphql", "-f", &format!("query={}", health::QUERY), "-f", &format!("o={owner}"), "-f", &format!("n={name}"), "-f", &format!("b=refs/heads/{base}")])?;
     let (commits, runs): (Value, Value) = (serde_json::from_str(&commits)?, serde_json::from_str(&runs)?);
     health::read(&commits, &runs, base).with_context(|| format!("GitHub shows no commits of {base}"))
 }
@@ -124,6 +124,7 @@ impl DevWatch {
                 return;
             }
         };
+        self.users_word(repo, base);
         let prs = self.prs.list();
         let tower = crate::config::tower_bin().display().to_string();
         let mut d = {
@@ -150,6 +151,18 @@ impl DevWatch {
             self.act(&mut d, act, &mut acts, &tower);
             self.keep(&d);
         }
+    }
+
+    /// The user answered on its card that what fails there doesn't matter.
+    fn users_word(&self, repo: &str, base: &str) {
+        let card = self.lock().iter().find(|d| d.repo == repo && d.base == base).and_then(|d| d.broken.as_ref()).map(|b| b.card.clone()).filter(|c| !c.is_empty());
+        let Some(said) = card.and_then(|c| (self.after.answer)(&c)).filter(|a| a.starts_with(super::automerge::MERGE_ON)) else { return };
+        let mut all = self.lock();
+        if let Some(d) = all.iter_mut().find(|d| d.repo == repo && d.base == base) {
+            eprintln!("[dev] {base} of {repo}: the user says \"{said}\"");
+            d.leave("the user said so on its card");
+        }
+        self.save(&all);
     }
 
     fn keep(&self, d: &Dev) {
@@ -235,8 +248,7 @@ impl DevWatch {
                     bail!("{}", if broken.is_empty() { format!("no dev of {repo} is broken by a merge of the tower's") } else { format!("{repo} is more than one repo here: name it whole, owner/repo") });
                 };
                 let d = &mut all[i];
-                let b = d.broken.take().unwrap_or_default();
-                d.fine.extend(b.checks.iter().map(|c| (c.clone(), why.to_string())));
+                let b = d.leave(why);
                 d.looked_ms = now;
                 eprintln!("[dev] {} of {}: {} holds nothing: {why}", d.base, d.repo, b.line());
                 self.save(&all);
@@ -253,5 +265,44 @@ impl DevWatch {
             "broken": d.broken, "line": d.broken.as_ref().map(|b| b.line()),
             "holds_nothing": d.fine.iter().map(|(c, w)| json!({ "check": c, "why": w })).collect::<Vec<_>>(),
         })).collect::<Vec<_>>()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What GitHub shows of real devs, and what the watch makes of it: only
+    /// looked at, nobody is told anything.
+    /// `HERDER_TOWER_REPLAY=<a copy of prs.json> HERDER_TOWER_LIVE_DEVS="owner/repo …" cargo test devs_as_github_shows_them -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "asks GitHub, about repos given at run time"]
+    fn devs_as_github_shows_them() {
+        let var = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("give {k}"));
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(var("HERDER_TOWER_REPLAY")).unwrap()).unwrap();
+        let prs: Vec<Pr> = v["prs"].as_array().unwrap().iter().filter_map(|p| serde_json::from_value(p.clone()).ok()).collect();
+        for repo in var("HERDER_TOWER_LIVE_DEVS").split_whitespace() {
+            let s = look(Path::new("gh"), repo, "dev").unwrap();
+            let ours: Vec<&Pr> = prs.iter().filter(|p| p.repo == repo && p.base == "dev" && p.merged_by.as_deref() == Some("tower")).collect();
+            let there = ours.iter().filter(|p| s.commits.contains(&p.merge_commit)).count();
+            println!("\n{repo}: {} commits of dev, {} verdicts ({} of runs); {there} of the tower's {} merges among them", s.commits.len(), s.verdicts.len(), s.verdicts.iter().filter(|v| v.run).count(), ours.len());
+            let mut checks: Vec<&str> = s.verdicts.iter().map(|v| v.check.as_str()).collect();
+            checks.sort();
+            checks.dedup();
+            for c in checks {
+                let ok = s.verdicts.iter().filter(|v| v.check == c && v.ok).count();
+                println!("  {c}: {ok} passed, {} failed", s.verdicts.iter().filter(|v| v.check == c && !v.ok).count());
+            }
+            for f in s.failing() {
+                println!("  fails now: {f:?}");
+            }
+            // As it stands, and as it would with every merge the tower's.
+            let all: Vec<Pr> = prs.iter().cloned().map(|p| Pr { merged_by: Some("tower".into()), ..p }).collect();
+            for (who, prs) in [("the tower's merges", &prs), ("were all merges the tower's", &all)] {
+                let mut d = Dev { repo: repo.into(), base: "dev".into(), ..Default::default() };
+                let acts = health::step(&mut d, &s, prs, "tower", 1);
+                println!("  {who}: {}", d.broken.map(|b| format!("broken: {} (sure: {}) {acts:?}", b.line(), b.sure)).unwrap_or_else(|| "works".into()));
+            }
+        }
     }
 }

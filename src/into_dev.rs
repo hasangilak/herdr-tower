@@ -144,7 +144,7 @@ pub fn stands(pr: &Pr) -> Vec<(String, Stand)> {
         out.push((
             r.kind.clone(),
             match (r.real, !r.sha.is_empty() && r.sha == pr.head_sha) {
-                (true, true) if !r.vouched.is_empty() => Stand::Free(r.reason.clone()),
+                (true, true) if vouch(&r.kind) == Some(r.vouched.as_str()) => Stand::Free(r.reason.clone()),
                 (true, true) => Stand::Users(format!("{what}, found by its reviewer: {}", r.reason)),
                 (true, false) => Stand::Unruled(format!("{what}{}", before(r))),
                 (false, _) => Stand::Free(String::new()),
@@ -799,6 +799,19 @@ mod tests {
         let card = |key: &str| book.closed.iter().rev().filter(|d| d.kind == crate::decisions::Kind::Merge).flat_map(|d| d.prs.iter()).find(|p| p.key == key).map(|p| p.validation.clone());
         let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(store).unwrap()).unwrap();
         let prs: Vec<Pr> = v["prs"].as_array().unwrap().iter().filter_map(|p| serde_json::from_value(p.clone()).ok()).collect();
+        // Reviews kept before December 2026 don't say for which branch, some not at which
+        // commit: taken as agreed for its base, at its head.
+        let whole = |p: &mut Pr| {
+            let (base, head) = (p.base.clone(), p.head_sha.clone());
+            if let Some(r) = p.review.as_mut().filter(|r| r.status == "agreed") {
+                if r.base.is_empty() {
+                    r.base = base;
+                }
+                if r.sha.is_empty() {
+                    r.sha = head;
+                }
+            }
+        };
         // Its reviewer's word on every flag: `how` for one it can vouch for, real for one it can't.
         let vouched = |p: &Pr| {
             let mut p = p.clone();
@@ -819,6 +832,7 @@ mod tests {
             if let Some(v) = card(&p.key()) {
                 p.validation = v;
             }
+            whole(&mut p);
             p
         };
         if keys.trim() == "all" {
@@ -846,6 +860,7 @@ mod tests {
             let mut p = pr.clone();
             println!("\n{key} into {} · merged by {} · CI {} · review {:?}", p.base, p.merged_by.as_deref().unwrap_or("?"), p.checks.state, p.review.as_ref().map(|r| (r.status.as_str(), r.rounds)));
             (p.state, p.waiting, p.auto, p.merged_ms, p.mergeable) = ("open".into(), true, None, None, "mergeable".into());
+            whole(&mut p);
             match card(key) {
                 Some(v) => p.validation = v,
                 None => println!("  (no closed card kept: its checks as they are now)"),
