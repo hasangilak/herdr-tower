@@ -953,7 +953,7 @@ impl Panel {
         let other = self.asks.other_focused(window, cx).is_some() || self.editing_goal(window, cx);
         self.still.touch();
         let Some(n) = home::answer_key(&ev.keystroke.key, modified, empty, other) else { return };
-        if self.over.is_some() {
+        if self.keeps_keys(cx) {
             // The card it was meant for is over, and the next isn't there yet.
             return cx.stop_propagation();
         }

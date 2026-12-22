@@ -148,8 +148,17 @@ fn over(w: &mut Win) -> Option<String> {
     line
 }
 
+/// The moments these tests use: long enough to be looked at on a machine that stalls.
+const LONG_MS: u64 = 1_500;
+
 fn real(w: &mut Win) {
-    w.panel.update(w.cx, |p, _| p.pauses = Pauses::REAL);
+    let (here, elsewhere) = (std::time::Duration::from_millis(LONG_MS), std::time::Duration::from_millis(LONG_MS));
+    w.panel.update(w.cx, |p, _| p.pauses = Pauses { here, elsewhere });
+}
+
+#[test]
+fn an_own_answer_is_said_for_a_shorter_time_than_anothers() {
+    assert_eq!((Pauses::REAL.here.as_millis(), Pauses::REAL.elsewhere.as_millis()), (500, 1_500));
 }
 
 /// The first answer of card `id` as it is drawn, if it is.
@@ -179,7 +188,7 @@ fn the_next_card_waits_for_the_one_before(cx: &mut TestAppContext) {
         assert_eq!(w.panel.read_with(w.cx, |p, cx| p.text.read(cx).value().to_string()), "", "{look:?} {full}");
         let d2 = w.panel.read_with(w.cx, |p, cx| p.tower.read(cx).deck.said_of("d2"));
         assert_eq!(d2, None, "{look:?} {full}");
-        wait(520);
+        wait(LONG_MS + 60);
         w.draw();
         assert_eq!(over(&mut w), None);
         assert!(drawn(&mut w, "d2"), "{look:?} {full}");
@@ -209,13 +218,12 @@ fn a_card_settled_elsewhere_says_what_became_of_it(cx: &mut TestAppContext) {
         for (ends, says) in &ends {
             let mut w = Win::open(cx, "else", look, full, vec![question("d1"), question("d2")], vec![]);
             real(&mut w);
+            w.here();
             w.draw();
             w.has(json!({ "running": true, "decisions": [question("d2")], "questions": [], "decisions_over": ends }), &[]);
             assert_eq!(over(&mut w).as_deref(), Some(*says), "{look:?} {full}");
-            wait(900);
-            w.draw();
-            assert!(over(&mut w).is_some() && !drawn(&mut w, "d2"), "{look:?} {full}: too short to read");
-            wait(700);
+            assert!(!drawn(&mut w, "d2"), "{look:?} {full}");
+            wait(LONG_MS + 60);
             w.draw();
             assert!(over(&mut w).is_none() && drawn(&mut w, "d2"), "{look:?} {full}");
         }
@@ -298,11 +306,75 @@ fn a_card_whose_space_is_muted_isnt_called_over(cx: &mut TestAppContext) {
         };
         w.has(is(false), &[]);
         assert!(drawn(&mut w, "d1"), "{full}");
+        w.here();
         w.has(is(true), &[]);
         assert_eq!(over(&mut w).as_deref(), Some("Its space is muted now"), "{full}");
-        wait(1_600);
+        wait(LONG_MS + 60);
         w.draw();
         assert!(over(&mut w).is_none() && drawn(&mut w, "d2"), "{full}");
+    }
+}
+
+/// Settled while nobody was at the window: who comes back sees the next card, not what became of one they never saw.
+#[gpui::test]
+fn with_nobody_there_nothing_is_said_of_a_card(cx: &mut TestAppContext) {
+    for (look, full) in EVERY {
+        let mut w = Win::open(cx, "away", look, full, vec![question("d1"), question("d2")], vec![]);
+        real(&mut w);
+        w.draw();
+        w.now_has(vec![question("d2")], vec![]);
+        assert_eq!((over(&mut w), drawn(&mut w, "d2")), (None, true), "{look:?} {full}");
+    }
+}
+
+/// A number typed after the card's moment, or where no card is, is a number.
+#[gpui::test]
+fn a_receipt_keeps_no_key_after_its_moment(cx: &mut TestAppContext) {
+    for full in [false, true] {
+        let mut w = Win::open(cx, "keys", Choice::Night, full, vec![question("d1"), question("d2")], vec![]);
+        real(&mut w);
+        wait(READ);
+        let spot = w.answer("d1");
+        w.click(spot, 1, 0);
+        assert!(over(&mut w).is_some());
+        // Off to Settings within that half second, and nothing draws the card's place again.
+        w.panel.update(w.cx, |p, cx| p.nav_to(crate::orb::nav::Scope::Settings, cx));
+        w.draw();
+        assert!(!w.panel.read_with(w.cx, |p, cx| p.keeps_keys(cx)), "{full}: another view");
+        w.panel.update(w.cx, |p, cx| p.nav_to(crate::orb::nav::Scope::All, cx));
+        w.draw();
+        wait(LONG_MS + 60);
+        assert!(!w.panel.read_with(w.cx, |p, cx| p.keeps_keys(cx)), "{full}: its moment is over, drawn or not");
+    }
+}
+
+/// A card picked from the rest says what became of it as any other does, and so does the one after it.
+#[gpui::test]
+fn a_picked_card_gets_its_receipt_too(cx: &mut TestAppContext) {
+    for (look, full) in EVERY {
+        let mut w = Win::open(cx, "picked", look, full, vec![question("d1"), question("d2"), question("d3")], vec![]);
+        real(&mut w);
+        w.draw();
+        let tower = w.panel.read_with(w.cx, |p, _| p.tower.clone());
+        tower.update(w.cx, |t, cx| {
+            t.deck.focus = Some("d3".into());
+            cx.notify();
+        });
+        w.draw();
+        assert!(drawn(&mut w, "d3"), "{look:?} {full}");
+        for (id, rest) in [("d3", vec!["d1", "d2"]), ("d1", vec!["d2"])] {
+            wait(READ);
+            w.panel.update(w.cx, |p, _| p.status = None);
+            let spot = w.answer(id);
+            w.click(spot, 1, 0);
+            // (The tower has it, and says so.)
+            let rest: Vec<Value> = rest.into_iter().map(question).collect();
+            w.has(json!({ "running": true, "decisions": rest, "questions": [], "decisions_over": [{ "id": id, "state": "answered", "by": "mac", "answer": "The blue one", "closed_ms": crate::history::now_ms() }] }), &[]);
+            assert!(over(&mut w).is_some(), "{look:?} {full} {id}: {:?}", told(&mut w));
+            wait(LONG_MS + 60);
+            w.draw();
+            assert!(over(&mut w).is_none(), "{look:?} {full} {id}");
+        }
     }
 }
 

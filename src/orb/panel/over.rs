@@ -15,6 +15,7 @@ use gpui_kit::component::{h_flex, v_flex};
 use serde_json::Value;
 
 use super::card::plain;
+use super::held::AWAY;
 use super::home::{CARD, LINE};
 use super::{DONE, Panel, glass};
 use crate::orb::look::{self, rgb, rgba};
@@ -88,17 +89,25 @@ impl Panel {
         self.over.as_ref().map(|o| o.id.as_str()).or(self.shown_open.as_deref())
     }
 
+    /// The number keys belong to a card that is over: the next isn't there yet.
+    /// (By the clock and the view: where no card is drawn, nothing takes `over` away.)
+    pub(super) fn keeps_keys(&self, cx: &App) -> bool {
+        self.over.as_ref().is_some_and(|o| o.since.elapsed() < o.long && o.scope == self.scope_key(cx))
+    }
+
     /// The card that was open has left `queue`: what stands in its place for
     /// a moment. `None`: the next card may come.
     pub(super) fn just_over(&mut self, queue: &[Decision], cx: &mut Context<Self>) -> Option<AnyElement> {
         let open = |id: &str| queue.iter().any(|d| d.id == id && d.yours());
         let scope = self.scope_key(cx);
-        let picked = self.tower.read(cx).deck.focus.is_some();
+        // (One picked and answered is no pick any more.)
+        let picked = self.tower.read(cx).deck.focus.as_deref().is_some_and(open);
         self.over.take_if(|o| picked || o.scope != scope || o.since.elapsed() >= o.long || open(&o.id));
         if self.over.is_none() {
             let gone = self.held.as_ref().filter(|h| !picked && h.scope == scope && !open(&h.d.id)).map(|h| h.d.clone())?;
             let (line, long) = self.what_became(&gone, queue, cx);
-            if long.is_zero() {
+            // (With nobody at the window it is no news: whoever comes back sees the next card.)
+            if long.is_zero() || !self.still.touched(AWAY) {
                 return None;
             }
             self.over = Some(Over { id: gone.id.clone(), scope, line, title: plain(gone.headline()), high: self.kept.high(), since: Instant::now(), long });

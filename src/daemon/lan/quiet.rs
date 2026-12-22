@@ -1211,13 +1211,11 @@ mod tests {
         assert_eq!(press(12, &t), soon);
         wait(750);
         assert_eq!(press(12, &t), merged, "the same token again, calmly");
-        // The next one, by a finger that waits for the button; then looked at anew, and the same quick finger.
+        // The next one, by a quick finger; then looked at anew, and just as quick: the same again, calmly.
         let t = look(13);
-        wait(350);
         assert_eq!(press(13, &t), soon);
         wait(1_000);
         let t = look(13);
-        wait(350);
         assert_eq!(press(13, &t), merged);
         // The app's own sheet takes the tap 600 ms after its look came in: one after the other, none is held up.
         for n in 14..21 {

@@ -1271,7 +1271,7 @@ impl Panel {
         if alive {
             return None;
         }
-        (self.shown_open, self.shown_face, self.held) = (None, None, None);
+        (self.shown_open, self.shown_face, self.held, self.over) = (None, None, None, None);
         // Nothing is asked, and nothing is lost.
         let mut items = vec![empty_box(if starting { "The tower is starting…" } else { "The tower is off. Your sessions keep running." })];
         if !starting {
