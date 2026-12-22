@@ -582,6 +582,18 @@ impl Plans {
         }
     }
 
+    /// Every place is taken, and a plan that may have a planner waits for one.
+    fn crowded(&self) -> bool {
+        let none: Vec<Plan> = {
+            let b = lock(&self.book);
+            if b.plans.iter().filter(|p| runs(p)).count() < rules::AT_ONCE {
+                return false;
+            }
+            b.live().into_iter().filter(|p| p.address.is_none() && p.open_findings().next().is_some()).cloned().collect()
+        };
+        none.iter().any(|p| rules::waits(p, &(self.world.facts)(p), now()).is_none())
+    }
+
     fn look_at(&self, id: &str, address: &str) {
         let word = match (self.world.look)(address) {
             hc::Lookup::Found(t) if t["state"].as_str().is_none_or(|s| s == "live") => hc::status_word(&t).unwrap_or_else(|| "starting".into()),
@@ -590,19 +602,15 @@ impl Plans {
         };
         // A live plan's planner that has rested a while goes: a program each, and nothing to do.
         // (Not while a change or a question of its waits for the user: what they say is for it.)
-        let rested = {
+        let (rested, done) = {
             let b = lock(&self.book);
-            // (Its place is needed: they are all taken, and another plan's findings wait.)
-            let needed = || b.plans.iter().filter(|p| runs(p)).count() >= rules::AT_ONCE && b.plans.iter().any(|p| p.status == plans::Status::Live && p.address.is_none() && p.open_findings().next().is_some());
-            b.get(id).is_some_and(|p| {
-                let rest = now().saturating_sub(p.stands_ms);
-                p.status == plans::Status::Live
-                    && p.planner == word
-                    && matches!(word.as_str(), "idle" | "done")
-                    && !p.waits_for_word()
-                    && (rest >= RESTS_MS || (rest >= MAKES_ROOM_MS && p.open_findings().next().is_none() && needed()))
+            b.get(id).map_or((false, false), |p| {
+                let rests = p.status == plans::Status::Live && p.planner == word && matches!(word.as_str(), "idle" | "done") && !p.waits_for_word();
+                let long = |ms: u64| rests && now().saturating_sub(p.stands_ms) >= ms;
+                (long(RESTS_MS), long(MAKES_ROOM_MS) && p.open_findings().next().is_none())
             })
         };
+        let rested = rested || (done && self.crowded());
         let word = if rested {
             eprintln!("[plans] {id}: its planner ({address}) is at rest: ended");
             (self.world.stop)(address);
@@ -1628,6 +1636,11 @@ mod tests {
             b.plans[0].stands_ms -= MAKES_ROOM_MS;
             Ok(b.plans[0].clone())
         }).unwrap();
+        // (Not for plans that can't have one now, as in a muted space.)
+        lock(&fake.facts).muted = true;
+        looks();
+        assert!(lock(&fake.stopped).is_empty(), "nobody can take its place");
+        lock(&fake.facts).muted = false;
         looks();
         assert_eq!((lock(&fake.stopped).clone(), fake.started()), (vec!["planner-of-p1".to_string()], vec!["p1".to_string(), "p2".into(), "p3".into()]));
         // A draft's planner takes a place while it works, not while it waits for the user.
