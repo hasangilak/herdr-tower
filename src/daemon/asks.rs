@@ -37,6 +37,9 @@ type StatusOf = Arc<dyn Fn(&str) -> SessionStatus + Send + Sync>;
 type Types = Arc<dyn Fn(&str, &str) -> Result<()> + Send + Sync>;
 /// Writes a line in the history.
 type Record = Arc<dyn Fn(crate::history::Entry) + Send + Sync>;
+/// The user's own words in an answer became a request in a session (its
+/// address, the words, when they went in): `agendas::answered_on_card`.
+type Requested = Arc<dyn Fn(&str, &str, u64) + Send + Sync>;
 /// Whether what the user typed in a session (its name, their words) answers
 /// what the reply the tower holds for it answers (that reply): then the
 /// reply is moot (`covered::answers_held`; tests give their own).
@@ -84,6 +87,9 @@ struct Reply {
     /// Its card, to put back when it is taken back (`Asks::take_back`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     card: Option<Box<SavedSet>>,
+    /// The user's own words in it: their request in that session once it is in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    request: Option<String>,
 }
 
 /// An answer that was still on its way, taken back.
@@ -256,6 +262,7 @@ impl Reply {
             asked: set.title.clone(),
             own: !by_user,
             card: Some(Box::new(SavedSet::of(set))),
+            request: None,
         }
     }
 
@@ -630,6 +637,8 @@ pub struct Asks {
     types: Types,
     /// Writes a line in the history (tests keep what it would have been).
     record: Record,
+    /// What of an answer is a request there; tests keep it.
+    requested: Requested,
     waits: Waits,
     covers: Covers,
     /// The buttons of a card that is the user's with nothing to tap (`give_buttons`).
@@ -757,6 +766,7 @@ impl Asks {
                     crate::history::later(move || crate::history::append(e));
                 }
             }),
+            requested: Arc::new(super::agendas::answered_on_card),
             waits: Waits::default(),
             covers: Arc::new(crate::covered::answers_held),
             // (Tests never ask the model: they give their own, else the generic buttons stay.)
@@ -1234,10 +1244,15 @@ impl Asks {
                 self.inner.lock().unwrap_or_else(|e| e.into_inner()).went_on.remove(address);
             }
             if let Some(r) = self.due_reply(address, status, turn_of(t), hc::created_ms(t), t["status_ms"].as_u64(), crate::history::now_ms()) {
+                let at_ms = crate::history::now_ms();
                 match (self.types)(address, &r.words()) {
                     Ok(()) => {
                         eprintln!("[questions] {address}: the waiting reply to {} went in", r.set);
                         self.inner.lock().unwrap_or_else(|e| e.into_inner()).replied(&r.set);
+                        // The session works on it from now on.
+                        if let Some(words) = &r.request {
+                            (self.requested)(address, words, at_ms);
+                        }
                     }
                     Err(e) => {
                         eprintln!("[questions] {address}: typing it failed: {e:#}");
@@ -3100,17 +3115,21 @@ impl Asks {
                 e => anyhow::Error::new(e).context(set.id.clone()),
             });
         }
+        // Words of the user's own in it: their request in that session (what it works on once they
+        // are in: until then its turn is about something else, and would tick them off as it ends).
+        // (The tower's own answer is nobody's request.)
+        let request = questions::users_words(answers).filter(|_| by_user);
         if queued {
-            let r = Reply::to(set, &text, t.as_ref(), &status, by_user, crate::history::now_ms());
+            let r = Reply { request, ..Reply::to(set, &text, t.as_ref(), &status, by_user, crate::history::now_ms()) };
             self.inner.lock().unwrap_or_else(|e| e.into_inner()).replies.insert(set.session.clone(), r);
         } else {
+            // (Its turn begins while that is typed: when it went in is before.)
+            let at_ms = crate::history::now_ms();
             (self.types)(&set.session, &text)?;
             self.inner.lock().unwrap_or_else(|e| e.into_inner()).replied(&set.id);
-        }
-        // Words of the user's own in it: their request in that session (what it works on now).
-        // (The tower's own answer is nobody's request.)
-        if by_user && let Some(words) = questions::users_words(answers) {
-            super::agendas::answered_on_card(&set.session, &words);
+            if let Some(words) = &request {
+                (self.requested)(&set.session, words, at_ms);
+            }
         }
         // The user's answer: a card a brain raised about this session that it settles closes with
         // it, as when they type in its terminal: the session got the answer once, and nothing sends
@@ -5515,7 +5534,7 @@ pub(super) mod tests {
             for (addr, created) in [("t39", 1), ("t40", 1)] {
                 a.inner.lock().unwrap().replies.insert(
                     addr.into(),
-                    Reply { set: format!("q-{addr}"), text: "yes".into(), at_ms: now, turn: Some(3), last: SessionStatus::Working, created_ms: Some(created), name: format!("{addr} name"), asked: String::new(), own: false, card: None },
+                    Reply { set: format!("q-{addr}"), text: "yes".into(), at_ms: now, turn: Some(3), last: SessionStatus::Working, created_ms: Some(created), name: format!("{addr} name"), asked: String::new(), own: false, card: None, request: None },
                 );
             }
             // t41: open when the tower stopped, idle by its start (answered in the terminal meanwhile).
@@ -5826,7 +5845,7 @@ pub(super) mod tests {
 
     #[test]
     fn waiting_replies_expire() {
-        let r = Reply { set: "q1".into(), text: "yes".into(), at_ms: 1_000, turn: Some(4), last: SessionStatus::Working, created_ms: None, name: String::new(), asked: String::new(), own: false, card: None };
+        let r = Reply { set: "q1".into(), text: "yes".into(), at_ms: 1_000, turn: Some(4), last: SessionStatus::Working, created_ms: None, name: String::new(), asked: String::new(), own: false, card: None, request: None };
         assert_eq!(r.stale(2_000, Some(4), &SessionStatus::parse("working"), None), None, "still on the turn it waits for");
         assert_eq!(r.stale(2_000, Some(5), &SessionStatus::parse("idle"), None), None, "that turn ended: it goes in");
         assert!(r.stale(2_000, Some(5), &SessionStatus::parse("working"), None).is_some(), "stopped and started again on its own");
@@ -6031,6 +6050,81 @@ pub(super) mod tests {
                 assert!(matches!(a.take_back(&q.id, &Word::Tap), Err(NotBack::WentIn(None))), "{at}: once");
             }
         }
+    }
+
+    /// The user's words in an answer are a request in that session once they
+    /// are in: while they wait for a turn to end, that turn is about
+    /// something else, and its end would tick them off. Never there when the
+    /// answer never goes in, nor for the tower's own.
+    #[test]
+    fn an_answer_that_waits_is_no_request_before_it_goes_in() {
+        let (working, idle) = (SessionStatus::parse("working"), SessionStatus::parse("idle"));
+        let free = |turn: u64| json!({ "terminal_id": "x", "state": "live", "status": { "state": "idle" }, "turn": turn, "created_ms": 1 });
+        // (Typed in, the requests), in the order they came.
+        let watched = |fails: bool| {
+            let (mut a, _) = asks();
+            let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+            let (t, r) = (seen.clone(), seen.clone());
+            // (Typing takes a while, and the session begins on it before that is over.)
+            let begun = Arc::new(AtomicU64::new(0));
+            let b = begun.clone();
+            a.types = Arc::new(move |to: &str, text: &str| {
+                if fails {
+                    bail!("the terminal is closed");
+                }
+                b.store(crate::history::now_ms(), Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                t.lock().unwrap().push(format!("{to} got: {text}"));
+                Ok(())
+            });
+            a.requested = Arc::new(move |to: &str, words: &str, at_ms: u64| {
+                let late = at_ms.saturating_sub(begun.load(Ordering::SeqCst));
+                r.lock().unwrap().push(if late > 0 { format!("{late} ms after its turn began") } else { format!("{to} works on: {words}") });
+            });
+            (a, seen)
+        };
+        let words = "Paint the boat shed green.";
+        // It waits: nothing yet, however often the session is looked at; then it goes in, and is a request from then on.
+        for restarted in [false, true] {
+            let (a, seen) = watched(false);
+            answered_at_work(&a, "t5", words, true);
+            a.seen("t5", &at_work(4), &working);
+            assert!(seen.lock().unwrap().is_empty(), "still at work on something else: {:?}", seen.lock().unwrap());
+            if restarted {
+                let mut i = a.inner.lock().unwrap();
+                let kept = serde_json::to_string(&i.replies).unwrap();
+                i.replies = serde_json::from_str(&kept).unwrap();
+            }
+            a.seen("t5", &free(5), &idle);
+            let got = seen.lock().unwrap().clone();
+            assert_eq!(got.len(), 2, "restarted {restarted}: {got:?}");
+            assert!(got[0].starts_with("t5 got: ") && got[0].contains(words), "{got:?}");
+            assert_eq!(got[1], format!("t5 works on: {words}"));
+            a.seen("t5", &free(5), &idle);
+            assert_eq!(seen.lock().unwrap().len(), 2, "once");
+        }
+        // Taken back, or not to be typed in: nobody works on it.
+        let (a, seen) = watched(false);
+        let q = answered_at_work(&a, "t5", words, true);
+        a.take_back(&q.id, &Word::Tap).unwrap();
+        a.seen("t5", &free(5), &idle);
+        assert!(seen.lock().unwrap().is_empty(), "{:?}", seen.lock().unwrap());
+        let (a, seen) = watched(true);
+        answered_at_work(&a, "t5", words, true);
+        a.seen("t5", &free(5), &idle);
+        assert!(seen.lock().unwrap().is_empty(), "{:?}", seen.lock().unwrap());
+        // The tower's own answer is nobody's request.
+        let (a, seen) = watched(false);
+        answered_at_work(&a, "t5", words, false);
+        a.seen("t5", &free(5), &idle);
+        let got = seen.lock().unwrap().clone();
+        assert_eq!(got.len(), 1, "typed in, no request: {got:?}");
+        // A free session has it at once.
+        let (a, seen) = watched(false);
+        let q = a.asked_after(text_q("t5", "shop"), true);
+        let answer = [Answer { tab: 0, choice: json!({ "options": [], "other": words }), attachments: vec![] }];
+        a.reply_to(&a.get(&q.id).unwrap(), &answer, true, Some(free(4))).unwrap();
+        assert_eq!(seen.lock().unwrap()[1..], [format!("t5 works on: {words}")]);
     }
 
     /// The turn ends in the moment the answer is taken back: it goes in, or
@@ -7105,7 +7199,7 @@ pub(super) mod tests {
     #[test]
     fn a_reply_the_tower_held_is_not_sent_once_the_user_answers_in_the_terminal() {
         let (a, _d, user, record) = recording(None);
-        let r = Reply { set: "q1".into(), text: "Yes, open the PR.".into(), at_ms: 1_000, turn: Some(4), last: SessionStatus::Blocked, created_ms: None, name: "web".into(), asked: String::new(), own: false, card: None };
+        let r = Reply { set: "q1".into(), text: "Yes, open the PR.".into(), at_ms: 1_000, turn: Some(4), last: SessionStatus::Blocked, created_ms: None, name: "web".into(), asked: String::new(), own: false, card: None, request: None };
         a.inner.lock().unwrap_or_else(|e| e.into_inner()).replies.insert("tw-r1".into(), r);
         assert!(a.typed_there("tw-r1", "no, wait", crate::history::now_ms()));
         assert!(a.inner.lock().unwrap_or_else(|e| e.into_inner()).replies.is_empty());
@@ -7121,7 +7215,7 @@ pub(super) mod tests {
     #[test]
     fn words_about_something_else_leave_the_held_reply_to_go() {
         let (a, _d, _user, record) = recording(None);
-        let r = Reply { set: "q1".into(), text: "Yes, open the release PR.".into(), at_ms: 1_000, turn: Some(4), last: SessionStatus::Blocked, created_ms: None, name: "shop".into(), asked: String::new(), own: false, card: None };
+        let r = Reply { set: "q1".into(), text: "Yes, open the release PR.".into(), at_ms: 1_000, turn: Some(4), last: SessionStatus::Blocked, created_ms: None, name: "shop".into(), asked: String::new(), own: false, card: None, request: None };
         a.inner.lock().unwrap_or_else(|e| e.into_inner()).replies.insert("tw-r2".into(), r);
         assert!(!a.typed_there("tw-r2", "https://claude.ai/artifact/X keep in mind to update this artifact", crate::history::now_ms()), "new work, not an answer");
         assert!(a.inner.lock().unwrap_or_else(|e| e.into_inner()).replies.contains_key("tw-r2"), "the card's answer still waits");
@@ -7129,14 +7223,14 @@ pub(super) mod tests {
         // A check that fails keeps it too.
         let (mut b, _d, _user, _record) = recording(None);
         b.covers = Arc::new(|_: &str, _: &str, _: &str| Err(anyhow::anyhow!("claude: timed out")));
-        let r = Reply { set: "q2".into(), text: "Yes, open the release PR.".into(), at_ms: 1_000, turn: Some(4), last: SessionStatus::Blocked, created_ms: None, name: "shop".into(), asked: String::new(), own: false, card: None };
+        let r = Reply { set: "q2".into(), text: "Yes, open the release PR.".into(), at_ms: 1_000, turn: Some(4), last: SessionStatus::Blocked, created_ms: None, name: "shop".into(), asked: String::new(), own: false, card: None, request: None };
         b.inner.lock().unwrap_or_else(|e| e.into_inner()).replies.insert("tw-r3".into(), r);
         assert!(!b.typed_there("tw-r3", "yes do it", crate::history::now_ms()));
         assert!(b.inner.lock().unwrap_or_else(|e| e.into_inner()).replies.contains_key("tw-r3"));
         // The very words of the reply need no model.
         let (mut c, _d, _user, _record) = recording(None);
         c.covers = Arc::new(|_: &str, _: &str, _: &str| Err(anyhow::anyhow!("not asked")));
-        let r = Reply { set: "q3".into(), text: "Yes, open the release PR.".into(), at_ms: 1_000, turn: Some(4), last: SessionStatus::Blocked, created_ms: None, name: "shop".into(), asked: String::new(), own: false, card: None };
+        let r = Reply { set: "q3".into(), text: "Yes, open the release PR.".into(), at_ms: 1_000, turn: Some(4), last: SessionStatus::Blocked, created_ms: None, name: "shop".into(), asked: String::new(), own: false, card: None, request: None };
         c.inner.lock().unwrap_or_else(|e| e.into_inner()).replies.insert("tw-r4".into(), r);
         assert!(c.typed_there("tw-r4", "yes, open the release PR.", crate::history::now_ms()));
         assert!(!c.inner.lock().unwrap_or_else(|e| e.into_inner()).replies.contains_key("tw-r4"));
