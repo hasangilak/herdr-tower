@@ -576,6 +576,9 @@ struct Saved {
     /// Kept by a tower that makes no card of a turn that only says its
     /// session is ready (false: an older one's file, looked through once).
     ready_checked: bool,
+    /// Kept by a tower whose buttons send no more than their card shows
+    /// (false: an older one's file, whose answers send their labels from now on).
+    labels: bool,
     /// The last turn the tower looked at, per session (`Asks::turn_looked`).
     turns: HashMap<String, Looked>,
     /// What Claude Code refused by itself, the latest last (`withdrawn`).
@@ -609,6 +612,15 @@ impl SavedSet {
         SavedSet { set: s.clone(), created_ms: s.created_ms, space: s.space.clone(), coming: s.coming.clone() }
     }
 
+    /// Its answers send what their labels say (`choices::labelled`).
+    fn labelled(&mut self) {
+        if self.set.kind == "text" {
+            for t in self.set.recommendations.iter_mut().flatten() {
+                t.options = crate::choices::labelled(std::mem::take(&mut t.options));
+            }
+        }
+    }
+
     /// The card again, open and undecided.
     fn into_set(self) -> QuestionSet {
         let mut set = self.set;
@@ -622,12 +634,16 @@ impl SavedSet {
 impl Saved {
     fn load(path: &std::path::Path) -> Saved {
         let Ok(text) = std::fs::read_to_string(path) else { return Saved::default() };
-        serde_json::from_str(&text).unwrap_or_else(|e| {
+        let mut saved: Saved = serde_json::from_str(&text).unwrap_or_else(|e| {
             let aside = path.with_extension(format!("bad-{}.json", crate::history::now_ms()));
             let _ = std::fs::copy(path, &aside);
             eprintln!("[questions] {} unreadable ({e}); kept as {}", path.display(), aside.display());
             Saved::default()
-        })
+        });
+        if !saved.labels {
+            saved.sets.iter_mut().chain(saved.replies.values_mut().filter_map(|r| r.card.as_deref_mut())).for_each(SavedSet::labelled);
+        }
+        saved
     }
 
     fn write(&self, path: &std::path::Path) -> Result<()> {
@@ -1007,6 +1023,7 @@ impl Asks {
                 replies: i.replies.clone(),
                 noted: i.noted.clone(),
                 ready_checked: true,
+                labels: true,
                 turns: i.turns.clone(),
                 withdrawn: i.withdrawn.clone(),
             }
@@ -5437,6 +5454,74 @@ pub(super) mod tests {
         let u = user.clone();
         a.set_notify(move |addr, text| u.lock().unwrap_or_else(|e| e.into_inner()).push(format!("{addr}: {text}")));
         (a, d, user)
+    }
+
+    /// A card kept from before an update sends its labels, on the card and in the queue, and pressed there
+    /// that is what goes in. So does the card that comes when its session went on and asks the same again.
+    /// The generic ones stay as they are, and so does all that this tower kept itself.
+    #[test]
+    fn a_card_kept_from_before_an_update_sends_its_labels() {
+        let one = |label: &str, sends: &str| questions::Rec { label: label.into(), why: String::new(), choice: json!({ "other": sends }) };
+        let hidden = || vec![one("Paint the gate blue", "Paint the gate blue, and only if it is dry the fence as well."), one("Not yet", "Leave the gate, and sweep the yard first.")];
+        let cut = vec![one("Paint the gate and the fence behind it blue, and…", "Paint both blue, and send the bill."), one("Not yet", "Not yet.")];
+        let new = vec![one("Paint the gate blue…", "Paint the gate blue…"), one("Not yet", "Not yet")];
+        let go = "Go ahead with what you proposed.";
+        for (what, recs, older, sends) in [
+            ("hidden words", hidden(), true, "Paint the gate blue"),
+            ("this tower's own file", hidden(), false, "Paint the gate blue, and only if it is dry the fence as well."),
+            ("cut", cut, true, go),
+            ("generic", crate::choices::generic(), true, go),
+            ("sends its label", new, true, "Paint the gate blue…"),
+        ] {
+            // Its card is there again, or its session went on meanwhile and asks the same once more. A
+            // tower's own scores say nothing about who wrote the answers: one may pass a question on
+            // without any, and it gets its buttons then.
+            for (again, scored) in [(false, false), (false, true), (true, false)] {
+                let what = format!("{what}, asked again: {again}, scored: {scored}");
+                let dir = tmp("labels");
+                let (questions_at, decisions_at) = (dir.0.join("questions.json"), dir.0.join("decisions.json"));
+                let run = || {
+                    let (a, _) = asks();
+                    let d = super::super::decisions::Decisions::at(a.shared.clone(), decisions_at.clone());
+                    (a.stored_at(questions_at.clone()).with_decisions(d.clone()), d)
+                };
+                {
+                    let (a, _d) = run();
+                    let mut set = questions::wait_set("tw-l1", "yard", GATE, GATE_ASK, "");
+                    set.created_ms = Some(1);
+                    set.recommendations = Some(vec![questions::TabRecs { tab: 0, options: recs.clone() }]);
+                    set.scores = scored.then(Default::default);
+                    a.upsert(set);
+                }
+                for path in [&questions_at, &decisions_at].into_iter().filter(|_| older) {
+                    let mut file: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+                    assert_eq!(file.as_object_mut().unwrap().remove("labels"), Some(json!(true)), "{what}");
+                    std::fs::write(path, file.to_string()).unwrap();
+                }
+                let (mut a, d) = run();
+                let typed = Arc::new(Mutex::new(vec![]));
+                let t = typed.clone();
+                a.types = Arc::new(move |_: &str, text: &str| {
+                    t.lock().unwrap().push(text.to_string());
+                    Ok(())
+                });
+                a.status_of = Arc::new(|_: &str| SessionStatus::Idle);
+                let mut look = |_: &str| Terminal::Live { created_ms: Some(1), status: SessionStatus::parse(if again { "working" } else { "done" }) };
+                a.restore_from(Saved::load(&questions_at), &mut look, &|_| false, crate::history::now_ms());
+                assert_eq!(a.list().len(), usize::from(!again), "{what}");
+                if again {
+                    a.waiting("tw-l1", "yard", Some(2), GATE, GATE_ASK, "", false).unwrap();
+                }
+                let set = a.list().remove(0);
+                let card = d.for_question(&set.id)[0].clone();
+                let on_set: Vec<Value> = set.recommendations.unwrap()[0].options.iter().map(|o| json!([o.label, o.choice["other"]])).collect();
+                let on_card: Vec<Value> = d.get(&card).unwrap().options.iter().map(|o| json!([o.label, o.answers[0]["choice"]["other"]])).collect();
+                assert_eq!(on_set, on_card, "{what}");
+                let send = |_: &str, _: &str| -> Result<Value> { panic!("it is typed") };
+                super::super::decisions::tests::answered_with(&d, &a, &card, &json!({ "choice": 0 }), &send);
+                assert_eq!(*typed.lock().unwrap(), [sends], "{what}");
+            }
+        }
     }
 
     /// Three sessions end their turns waiting for the same thing: a decision

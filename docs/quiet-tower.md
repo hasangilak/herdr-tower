@@ -517,14 +517,14 @@ set (one question, no recommendations, the user's) now comes with them
   tools, nothing kept): a short label each, the tower's pick first with
   why ("Push and open the PR", "Push, no PR yet", "Not yet"). A button
   sends its label, word for word, and nothing else: a label is never cut,
-  a reason may be. (It used to send an instruction the model wrote beside
-  the label, and the card never showed that: a condition or a "don't" in
-  it went out unread.) A tower's own answers may say more in the reply,
+  a reason may be. The same goes for a card kept from before an update
+  (`choices::labelled`). A tower's own answers may say more in the reply,
   how the work is done, but decide nothing the label doesn't
   say (`assets/tower-core.md`);
 - "Go ahead" ("Go ahead with what you proposed.") and "Not yet" ("Not
   yet: hold off and wait for me."), when the call fails, brings fewer than
-  two, or takes longer than fifteen seconds (`OWN_MS`).
+  two, or takes longer than fifteen seconds (`OWN_MS`). Only these two send
+  more than their label: the same thing in a whole sentence.
 
 **The answers on a card never change once somebody can see it.** (22 Dec:
 a card came with the generic ones, and its own took their place seconds
