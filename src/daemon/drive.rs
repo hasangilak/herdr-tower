@@ -52,6 +52,10 @@ pub trait Hands: Send + Sync {
     fn on_hold(&self, _id: &str) -> bool {
         false
     }
+    /// The user talks with this session themselves (`drive::TALK_MS`).
+    fn talking(&self, _address: &str, _now: u64) -> bool {
+        false
+    }
     /// The model's answer to a question about a step (`crate::orders`).
     fn ask(&self, _question: &str) -> Result<String> {
         bail!("there is no reader")
@@ -62,6 +66,37 @@ pub trait Hands: Send + Sync {
 const READ: std::time::Duration = std::time::Duration::from_secs(30);
 /// The steps whose reading is kept: the same words are read once.
 const READ_KEPT: usize = 64;
+
+/// A step a brain hands out.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Out<'a> {
+    /// The space it goes to; empty: none is known.
+    pub space: &'a str,
+    /// The space whose own tower hands it out (None: the main tower).
+    pub own: Option<&'a str>,
+    /// The session it goes to; empty: a new one.
+    pub session: &'a str,
+    pub text: &'a str,
+    /// Whether its tower's turn began with a drive's note (None: that isn't known).
+    pub on: Option<bool>,
+}
+
+impl Out<'_> {
+    /// The spaces with a mission it concerns: where it goes, then its tower's own.
+    fn spaces<'s>(&self, s: &'s Spaces) -> Vec<(&'s str, &'s missions::Mission)> {
+        let mut all: Vec<(&str, &missions::Mission)> = vec![];
+        for (name, m) in [Some(self.space), self.own].into_iter().flatten().filter(|n| !n.trim().is_empty()).filter_map(|n| missions::of(s, n)) {
+            if !all.iter().any(|(n, _)| *n == name.as_str()) {
+                all.push((name, m));
+            }
+        }
+        all
+    }
+
+    fn place(&self) -> &str {
+        if self.space.is_empty() { self.own.unwrap_or("no space") } else { self.space }
+    }
+}
 
 /// A hold as its tower reads it.
 fn why_held(h: &Hold) -> String {
@@ -74,6 +109,7 @@ fn why_held(h: &Hold) -> String {
         Hold::Stopped(w) => format!("the user stopped this space (\"{}\")", crate::briefs::clip(w, 160)),
         Hold::Dismissed => "the user dismissed the card about it, so it isn't driven until they say go or ask for something new there".into(),
         Hold::Esc(who) => format!("the user stopped {who} themselves (Esc)"),
+        Hold::Talk(who) => format!("the user talks with {who} themselves"),
         h => h.line(),
     }
 }
@@ -114,6 +150,8 @@ struct Inner {
     said: BTreeMap<String, String>,
     /// What each step read lately orders, the latest last.
     read: Vec<(String, Orders)>,
+    /// The spaces were looked at since the daemon started.
+    looked: bool,
 }
 
 #[derive(Clone)]
@@ -128,12 +166,18 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// The account near its usage limit, in words: any the Mac has, whoever
-/// runs on it (work moves on to the others when one runs out).
+/// runs on it (work moves on to the others when one runs out). One whose
+/// usage nobody can read may be: it counts as near, and so does no account.
 pub fn near(accounts: &Value, stop: f64, now: u64) -> Option<String> {
-    let board = crate::usage::of_state(&json!({ "accounts": accounts }))?;
+    let Some(board) = crate::usage::of_state(&json!({ "accounts": accounts })).filter(|b| !b.list.is_empty()) else {
+        return Some("no account's usage can be read".into());
+    };
     board.list.iter().find_map(|l| {
         if l.out_until_ms.is_some_and(|t| t > now) {
             return Some(format!("the {} account is out of usage", l.name));
+        }
+        if l.five_hour.is_none() && l.seven_day.is_none() {
+            return Some(format!("the {} account's usage can't be read", l.name));
         }
         [("5-hour", &l.five_hour), ("weekly", &l.seven_day)].into_iter().find_map(|(what, w)| {
             let w = w.as_ref().filter(|w| w.used >= stop && w.resets_ms.is_none_or(|r| r > now))?;
@@ -204,7 +248,7 @@ fn facts(l: &Look, space: &str, m: &missions::Mission, hands: &dyn Hands, waitin
             f.left.push(format!("{}: {}", x.name, j.line));
             job = None;
         }
-        f.here.push(Here { address: x.address.clone(), name: x.name.clone(), status: SessionStatus::parse(&x.status), job: job.map(|j| j.line.clone()), said: hands.said(&x.address) });
+        f.here.push(Here { address: x.address.clone(), name: x.name.clone(), status: SessionStatus::parse(&x.status), job: job.map(|j| j.line.clone()), said: hands.said(&x.address), talk: hands.talking(&x.address, l.now) });
         if let Some(n) = l.queued.get(&x.address).filter(|n| **n > 0) {
             f.moving.push(format!("{n} instruction{} on the way to {}", if *n == 1 { "" } else { "s" }, x.name));
         }
@@ -358,6 +402,7 @@ impl Driver {
             inner.verdicts.insert(name.clone(), v);
         }
         let mut inner = lock(&self.inner);
+        inner.looked = true;
         let Inner { still, esc, facts, verdicts, said, waiting, .. } = &mut *inner;
         still.retain(|k, _| seen.contains(k));
         esc.retain(|k, _| seen.contains(k));
@@ -432,7 +477,8 @@ impl Driver {
         if !here.iter().any(|h| h.address == session) {
             here.push(Here { address: session.into(), name: session.into(), ..Default::default() });
         }
-        self.barred(&space_of(&s, name, m), &m.drive, &self.hands.settings(), &here).map(|h| why_held(&h))
+        let bar = self.barred(&space_of(&s, name, m), &m.drive, &self.hands.settings(), &here);
+        bar.or_else(|| self.hands.talking(session, crate::history::now_ms()).then(|| Hold::Talk(session.into()))).map(|h| why_held(&h))
     }
 
     /// `tower drive off`: at once in every space.
@@ -466,38 +512,34 @@ impl Driver {
         drive::view(&space_of(s, name, m), &m.drive, &v, &self.hands.settings())
     }
 
-    /// `judge`, for a step on a note.
-    #[cfg(test)]
-    pub fn refuses(&self, space: &str, text: &str) -> Result<(), String> {
-        self.judge(space, text, Some(false), crate::history::now_ms())
-    }
-
-    /// A brain's instruction on a note of the tower's (never on the user's
-    /// words): `Err`, with why, when it isn't sent. In a space the user
-    /// stopped nothing is. On a drive's note (`on`: its turn began with one,
-    /// None: that isn't known, as after a restart, and one went out there
-    /// today; or one went out a moment ago): not while the drive itself may
-    /// not go on, not what only the user decides, not past the day's cap.
-    /// And never the same step a third time with nothing moved: that is
-    /// raised to the user instead, once. (What it orders is read last: a
-    /// model is asked, which takes seconds.)
-    pub fn judge(&self, space: &str, text: &str, on: Option<bool>, now: u64) -> Result<(), String> {
-        if !self.may_go(space, text, on, now)? {
+    /// A brain's instruction on anything but the user's words: `Err`, with
+    /// why, when it isn't sent. What it orders is read every time, whatever
+    /// note it is on, however long ago the drive's went out, and wherever it
+    /// goes (`orders`: a model is asked, which takes seconds, so it comes
+    /// last). The spaces decide the rest (`may_go`), both the one it goes to
+    /// and its tower's own. And none goes into a session the user talks with
+    /// themselves. With driving off nothing is read, as before there was any.
+    pub fn judge(&self, o: &Out, now: u64) -> Result<(), String> {
+        self.may_go(o, now)?;
+        if !self.hands.settings().enabled {
             return Ok(());
         }
-        let orders = self.orders(text).map_err(|e| {
-            eprintln!("[drive] {space}: a step wasn't read: {e:#}");
+        if !o.session.is_empty() && self.hands.talking(o.session, now) {
+            return Err(format!("not sent: the user talks with {} themselves, and nothing goes in there until half an hour after its last answer to them. Give it to another session, or leave it for later", o.session));
+        }
+        let orders = self.orders(o.text).map_err(|e| {
+            eprintln!("[drive] {}: a step wasn't read: {e:#}", o.place());
             format!("not sent: the tower couldn't read what this step orders ({e:#}), and unread it doesn't go out by itself. Try it again in a minute; if it stays so, raise it to the user")
         })?;
         if !orders.none() {
-            eprintln!("[drive] {space}: a step is the user's: {}", orders.line());
+            eprintln!("[drive] {}: a step is the user's: {}", o.place(), orders.line());
             if orders.unclear() {
                 return Err(format!("not sent: it can't be told from its words whether this is the user's to decide ({}). Say in the step itself what is to be done, all of it, and send it again; if it is theirs to decide, raise it to them with your pick (tower raise)", orders.line()));
             }
             return Err(format!("not sent: only the user decides this ({}). Raise it to them with your pick (tower raise), then tower drive wait when nothing else is left; hand out another step meanwhile, if there is one", orders.line()));
         }
         // The user may have stopped the space while it was read.
-        self.may_go(space, text, on, now).map(|_| ())
+        self.may_go(o, now)
     }
 
     /// What `text` orders that only the user decides, read once.
@@ -514,71 +556,79 @@ impl Driver {
         Ok(o)
     }
 
-    /// `judge`, but for what the step orders: whether that is to be read (a step on a drive's note).
-    fn may_go(&self, space: &str, text: &str, on: Option<bool>, now: u64) -> Result<bool, String> {
+    /// `judge`, but for what the step orders: what the spaces it concerns say.
+    fn may_go(&self, o: &Out, now: u64) -> Result<(), String> {
         let s = spaces::load_from(&self.ui);
-        let Some((name, m)) = missions::of(&s, space) else { return Ok(false) };
-        let (sp, set) = (space_of(&s, name, m), self.hands.settings());
-        if sp.goal.is_empty() {
-            return Ok(false);
-        }
-        let today = m.drive.noted_ms > 0 && now.saturating_sub(m.drive.noted_ms) < 24 * 3_600_000;
-        let on = on.unwrap_or(today) || m.drive.on_note(now);
-        let facts = lock(&self.inner).facts.get(name).cloned();
+        o.spaces(&s).into_iter().try_for_each(|(name, m)| self.lets(&s, name, m, o, now))
+    }
+
+    /// In a space the user stopped nothing is sent. On a drive's note
+    /// (`Out::on`; not known, as after a restart, one that went out there
+    /// today counts; one that went out a moment ago does either way): not
+    /// while the drive itself may not go on. Not past the day's cap, once a
+    /// note went out that day. And never the same step a third time with
+    /// nothing moved: that is raised to the user instead, once.
+    fn lets(&self, s: &Spaces, name: &str, m: &missions::Mission, o: &Out, now: u64) -> Result<(), String> {
+        let (sp, set) = (space_of(s, name, m), self.hands.settings());
+        let on = o.on.unwrap_or_else(|| m.drive.today(now)) || m.drive.on_note(now);
+        let (looked, facts) = {
+            let i = lock(&self.inner);
+            (i.looked, i.facts.get(name).cloned())
+        };
         let bar = match drive::barred(&sp, &m.drive, &set) {
             h @ Some(Hold::Stopped(_) | Hold::Dismissed) => h,
             _ if !on => None,
             // (Who is there isn't known yet, so neither is whose turn the user stopped.)
-            None if facts.is_none() => return Err("not sent: the tower has only just started and hasn't looked at this space yet. Try again in a minute".into()),
+            None if !looked => return Err("not sent: the tower has only just started and hasn't looked at this space yet. Try again in a minute".into()),
             _ => self.barred(&sp, &m.drive, &set, facts.as_ref().map(|f| f.here.as_slice()).unwrap_or_default()),
         };
         if let Some(h) = bar {
             return Err(format!("not sent: {}. Nothing goes out there on an earlier note; what is at work goes on", why_held(&h)));
         }
-        if on && let Some(why) = m.drive.bars(&set, now) {
+        if sp.goal.is_empty() || sp.standing || !set.enabled {
+            return Ok(());
+        }
+        if (on || m.drive.today(now)) && let Some(why) = m.drive.bars(&set, now) {
             return Err(format!("not sent: {why}"));
         }
-        let Some(f) = facts.filter(|_| set.enabled && !sp.standing) else { return Ok(on) };
-        let card = Card { why: "step".into(), step: text.to_string(), mark: f.mark.clone(), ..Default::default() };
-        if m.drive.told_off(text) {
+        // (No session there yet: nothing has moved.)
+        let f = facts.unwrap_or_default();
+        let card = Card { why: "step".into(), step: o.text.to_string(), mark: f.mark.clone(), ..Default::default() };
+        if m.drive.told_off(o.text) {
             return Err("not sent: the user was asked about this step and said to try something else. Take another approach".into());
         }
-        if !m.drive.refuses(text, &f) {
-            return Ok(on);
+        if !m.drive.refuses(o.text, &f) {
+            return Ok(());
         }
         if m.drive.asked(&card) {
             return Err("not sent: this step went out twice again and nothing moved, and the user was asked about it already. Take another approach".into());
         }
         if m.drive.raised.is_none() {
-            self.raise(&sp, &m.drive, card, &format!("The same step went out twice and nothing moved: “{}”. How should it go on?", crate::briefs::clip(text, 200)));
+            self.raise(&sp, &m.drive, card, &format!("The same step went out twice and nothing moved: “{}”. How should it go on?", crate::briefs::clip(o.text, 200)));
         }
         Err("not sent: this step went out twice already and nothing moved since. It is raised to the user; go on with another step, or another approach, if there is one".into())
     }
 
-    /// A brain handed out `text`: on a note of the tower's, or (`asked`) on the user's words.
-    #[cfg(test)]
-    pub fn handed(&self, space: &str, text: &str, session: &str, name: &str, asked: bool, now: u64) {
-        self.handed_as(space, text, session, name, asked, 0, now)
-    }
-
-    /// The same, waiting in the send queue as `id` (0: gone out already).
-    #[allow(clippy::too_many_arguments)]
-    pub fn handed_as(&self, space: &str, text: &str, session: &str, name: &str, asked: bool, id: u64, now: u64) {
+    /// A brain handed `o` out to `name`, on anything but the user's words, or
+    /// (`asked`) on them. It waits in the send queue as `id` (0: gone out
+    /// already). It counts in its tower's own space too, wherever it goes.
+    pub fn handed(&self, o: &Out, name: &str, asked: bool, id: u64, now: u64) {
         let s = spaces::load_from(&self.ui);
-        let Some((key, m)) = missions::of(&s, space) else { return };
-        if missions::goal_of(&s, key).is_empty() || m.standing {
-            return;
-        }
-        let mark = lock(&self.inner).facts.get(key).map(|f| f.mark.clone()).unwrap_or_default();
-        self.update(key, |d| {
-            d.handed(text, session, name, &mark, asked, now);
-            if !asked && id > 0 {
-                d.queued(id);
+        for (key, m) in o.spaces(&s).into_iter().take(if asked { 1 } else { 2 }) {
+            if missions::goal_of(&s, key).is_empty() || m.standing {
+                continue;
             }
-        });
-        // (What the user asked for is in the record as their request.)
-        if !asked {
-            self.hands.record(key, "drive-step", &format!("{name}: {text}"));
+            let mark = lock(&self.inner).facts.get(key).map(|f| f.mark.clone()).unwrap_or_default();
+            self.update(key, |d| {
+                d.handed(o.text, o.session, name, &mark, asked, now);
+                if !asked && id > 0 {
+                    d.queued(id);
+                }
+            });
+            // (What the user asked for is in the record as their request.)
+            if !asked {
+                self.hands.record(key, "drive-step", &format!("{name}: {}", o.text));
+            }
         }
     }
 
@@ -647,7 +697,7 @@ impl Driver {
                     Some(row)
                 })
                 .collect();
-            return Ok(json!({ "enabled": set.enabled, "spaces": rows }));
+            return Ok(json!({ "enabled": set.drives(), "spaces": rows }));
         }
         // (The switch itself is config.toml's.)
         if matches!(action, "on" | "off") {
@@ -732,6 +782,8 @@ impl Driver {
 /// `Hands`, as the daemon has them.
 pub struct Live {
     pub decisions: super::decisions::Decisions,
+    /// Since when it is known whose words a session's prompts are: the daemon's start.
+    pub since_ms: u64,
 }
 
 impl Hands for Live {
@@ -781,6 +833,10 @@ impl Hands for Live {
 
     fn on_hold(&self, id: &str) -> bool {
         self.decisions.get(id).is_some_and(|d| d.hold.is_some())
+    }
+
+    fn talking(&self, address: &str, now: u64) -> bool {
+        super::typed::talking(address, now, drive::TALK_MS, self.since_ms)
     }
 
     fn ask(&self, question: &str) -> Result<String> {
@@ -837,11 +893,18 @@ pub(super) mod tests {
         pub blind: Mutex<bool>,
         /// The steps it was asked about.
         pub asked: Mutex<Vec<String>>,
+        /// The sessions the user talks with themselves.
+        pub talks: Mutex<Vec<String>>,
+        /// config.toml can't be read just now.
+        pub unread: Mutex<bool>,
     }
 
     impl Hands for Fake {
         fn settings(&self) -> Settings {
-            Settings { enabled: !*lock(&self.off), ..Default::default() }
+            Settings { enabled: !*lock(&self.off), unread: *lock(&self.unread), ..Default::default() }
+        }
+        fn talking(&self, address: &str, _: u64) -> bool {
+            lock(&self.talks).iter().any(|a| a == address)
         }
         fn note(&self, space: &str, text: &str) -> Result<()> {
             if *lock(&self.deaf) {
@@ -891,6 +954,24 @@ pub(super) mod tests {
             }
             let found: Vec<(&str, &str)> = lock(&self.finds).iter().filter(|(w, _)| step.contains(w.as_str())).map(|(_, k)| (*k, "its words")).collect();
             Ok(crate::orders::tests::answer(&found))
+        }
+    }
+
+    impl Driver {
+        /// `judge`, of a step of the space's own tower into it, for a new session.
+        pub fn judged(&self, space: &str, text: &str, on: Option<bool>, now: u64) -> Result<(), String> {
+            self.judge(&Out { space, own: Some(space), text, on, ..Default::default() }, now)
+        }
+        /// `judged`, on a note of another kind.
+        pub fn refuses(&self, space: &str, text: &str) -> Result<(), String> {
+            self.judged(space, text, Some(false), crate::history::now_ms())
+        }
+        pub fn did(&self, space: &str, text: &str, session: &str, name: &str, asked: bool, now: u64) {
+            self.did_as(space, text, session, name, asked, 0, now)
+        }
+        #[allow(clippy::too_many_arguments)]
+        pub fn did_as(&self, space: &str, text: &str, session: &str, name: &str, asked: bool, id: u64, now: u64) {
+            self.handed(&Out { space, own: Some(space), session, text, on: None }, name, asked, id, now)
         }
     }
 
@@ -977,7 +1058,7 @@ pub(super) mod tests {
         s.look(T + STILL + 20_000);
         s.tower = "working";
         s.look(T + STILL + 40_000);
-        s.d.handed("shop", "Write the gift card tests and run them", "t5", "web", false, T + STILL + 50_000);
+        s.d.did("shop", "Write the gift card tests and run them", "t5", "web", false, T + STILL + 50_000);
         (s.tower, s.status) = ("ready", "working");
         s.look(T + 300_000);
         assert_eq!((s.notes(), s.view()["state"].as_str(), s.view()["next"].as_str()), (1, Some("driving"), Some("Write the gift card tests and run them")));
@@ -1011,7 +1092,7 @@ pub(super) mod tests {
         let step = "Fix the failing gift card test in cart.test.ts";
         for i in 0..2 {
             assert!(s.d.refuses("shop", step).is_ok());
-            s.d.handed("shop", step, "t5", "web", false, T + i);
+            s.d.did("shop", step, "t5", "web", false, T + i);
         }
         let why = s.d.refuses("shop", step).unwrap_err();
         assert!(why.contains("not sent") && why.contains("raised"), "{why}");
@@ -1021,7 +1102,7 @@ pub(super) mod tests {
         let mut moved = Shop::new("moved");
         moved.look(T);
         for i in 0..2 {
-            moved.d.handed("shop", step, "t5", "web", false, T + i);
+            moved.d.did("shop", step, "t5", "web", false, T + i);
         }
         assert!(moved.d.refuses("shop", step).is_err());
         moved.waits = vec![("d1".into(), "How should it go on?".into())];
@@ -1032,7 +1113,7 @@ pub(super) mod tests {
         assert_eq!((moved.view()["state"].as_str(), lock(&moved.hands.withdrawn).clone()), (Some("driving"), vec!["d1: the work there went on".to_string()]));
         // "Go on" is its answer too.
         for i in 0..2 {
-            moved.d.handed("shop", step, "t5", "web", false, T + 4_000 + i);
+            moved.d.did("shop", step, "t5", "web", false, T + 4_000 + i);
         }
         assert!(moved.d.refuses("shop", step).is_err());
         moved.d.heard("shop", "go on", T + 5_000);
@@ -1042,7 +1123,7 @@ pub(super) mod tests {
         let theirs = Shop::new("asked");
         theirs.look(T);
         for i in 0..5 {
-            theirs.d.handed("shop", step, "t5", "web", true, T + i);
+            theirs.d.did("shop", step, "t5", "web", true, T + i);
         }
         assert!(theirs.d.refuses("shop", step).is_ok());
         theirs.look(T + 1_000);
@@ -1067,7 +1148,7 @@ pub(super) mod tests {
         let mut s = Shop::new(tag);
         s.look(T);
         for i in 0..2 {
-            s.d.handed("shop", STEP, "t5", "web", false, T + i);
+            s.d.did("shop", STEP, "t5", "web", false, T + i);
         }
         assert!(s.d.refuses("shop", STEP).is_err());
         s.waits = vec![("d1".into(), "How should it go on?".into())];
@@ -1120,7 +1201,7 @@ pub(super) mod tests {
                 s.settle(T + h * hour);
             }
             assert_eq!((s.notes(), lock(&s.hands.raised).len(), s.view()["line"].as_str()), (0, 1, Some("You dismissed its card. Say go, or ask for something new there.")));
-            s.d.handed("shop", "Add a refund button", "t5", "web", true, T + 5 * hour);
+            s.d.did("shop", "Add a refund button", "t5", "web", true, T + 5 * hour);
             s.settle(T + 5 * hour);
             assert_eq!(s.notes(), 1);
             // Their own words, and "Try something else": in the next note as they were said, once.
@@ -1135,7 +1216,7 @@ pub(super) mod tests {
                 assert_eq!(s.notes(), 1);
                 assert!(lock(&s.hands.notes)[0].1.contains(&format!("in these words: \"{words}\"")), "{}", lock(&s.hands.notes)[0].1);
                 assert_eq!(s.d.refuses("shop", STEP).is_err(), *words == drive::TRY, "told to try something else: not that step again");
-                s.d.handed("shop", "Write the refunds and run their tests", "t5", "web", false, now + 1);
+                s.d.did("shop", "Write the refunds and run their tests", "t5", "web", false, now + 1);
                 s.settle(now + hour);
                 assert!(!lock(&s.hands.notes)[1].1.contains(words), "said once");
             }
@@ -1150,7 +1231,7 @@ pub(super) mod tests {
         s.look(T + 2_000);
         for i in 0..2 {
             assert!(s.d.refuses("shop", STEP).is_ok());
-            s.d.handed("shop", STEP, "t5", "web", false, T + 3_000 + i);
+            s.d.did("shop", STEP, "t5", "web", false, T + 3_000 + i);
         }
         assert!(s.d.refuses("shop", STEP).unwrap_err().contains("asked about it already"));
         s.settle(T + 600_000);
@@ -1182,9 +1263,9 @@ pub(super) mod tests {
                 assert_eq!(s.notes(), 1);
                 // Two steps of it wait to go in, and one the user asked for.
                 *lock(&s.hands.queue) = vec![7, 8, 9];
-                s.d.handed_as("shop", "Write the tests", "t5", "web", false, 7, now + 1);
-                s.d.handed_as("shop", "Then the docs", "t5", "web", false, 8, now + 2);
-                s.d.handed_as("shop", "Rename the button", "t5", "web", true, 9, now + 3);
+                s.d.did_as("shop", "Write the tests", "t5", "web", false, 7, now + 1);
+                s.d.did_as("shop", "Then the docs", "t5", "web", false, 8, now + 2);
+                s.d.did_as("shop", "Rename the button", "t5", "web", true, 9, now + 3);
                 s.look(now + 1_000);
                 assert_eq!(s.d.halted("shop", "t5"), None);
                 stop(&mut s, now + 2_000);
@@ -1209,21 +1290,145 @@ pub(super) mod tests {
     fn a_step_of_a_turn_nobody_knows_is_judged_as_on_the_last_note() {
         let mut s = Shop::new("unknown");
         let noted = s.settle(T);
-        s.d.handed("shop", "Write the refunds and run their tests", "t5", "web", false, noted + 1);
+        s.d.did("shop", "Write the refunds and run their tests", "t5", "web", false, noted + 1);
         let later = noted + 3_600_000;
         s.restart();
         s.tower = "working";
         s.look(later);
         let deploys = "Deploy it to production";
         lock(&s.hands.finds).push((deploys.into(), "release"));
-        assert!(s.d.judge("shop", deploys, None, later).unwrap_err().contains("only the user decides this"));
-        assert!(s.d.judge("shop", deploys, Some(false), later).is_ok(), "another note's turn, an hour after");
+        assert!(s.d.judged("shop", deploys, None, later).unwrap_err().contains("only the user decides this"));
+        assert!(s.d.judged("shop", deploys, Some(false), later).unwrap_err().contains("only the user decides this"), "another note's turn, an hour after");
         *lock(&s.hands.off) = true;
-        assert!(s.d.judge("shop", "Write the refunds", None, later).unwrap_err().contains("driving is switched off"));
-        // Never driven: nothing to judge it by.
+        assert!(s.d.judged("shop", "Write the refunds", None, later).unwrap_err().contains("driving is switched off"));
+        // Never driven, and driving on: read all the same.
         let s = Shop::new("undriven");
         s.look(T);
-        assert!(s.d.judge("shop", deploys, None, T).is_ok());
+        lock(&s.hands.finds).push((deploys.into(), "release"));
+        assert!(s.d.judged("shop", deploys, None, T).is_err());
+        // Driving off: as before there was any.
+        *lock(&s.hands.off) = true;
+        lock(&s.hands.asked).clear();
+        assert!(s.d.judged("shop", deploys, None, T).is_ok() && s.d.judged("", deploys, Some(false), T).is_ok());
+        assert!(lock(&s.hands.asked).is_empty());
+    }
+
+    const LIVE: &str = "PR 12 is reviewed: bring it into main and put it live";
+
+    /// "shop" driven, its tower at its note; "billing" with a goal and no
+    /// session yet, "scratch" with neither. `LIVE` is a merge.
+    fn on_its_note(tag: &str) -> (Shop, u64) {
+        let mut s = Shop::new(tag);
+        spaces::update_in(&s.d.ui, |x| {
+            missions::goal_by(x, "billing", Some("Invoices"), Some("They print"), &Change::by("you"), T - 1);
+            x.missions.entry("scratch".into()).or_default();
+        });
+        lock(&s.hands.finds).push((LIVE.into(), "merge"));
+        let at = s.settle(T);
+        assert_eq!(s.notes(), 1);
+        s.tower = "working";
+        s.look(at + 1_000);
+        (s, at)
+    }
+
+    /// 22 Dec, the third look at #52: an order went out unread into a space
+    /// with no goal, or a new one, and a quarter of an hour after the note.
+    #[test]
+    fn a_step_is_read_wherever_it_goes_and_however_late() {
+        let (s, at) = on_its_note("read-anywhere");
+        for space in ["shop", "billing", "scratch", "release-2-4", ""] {
+            for own in [Some("shop"), Some("scratch"), None] {
+                for on in [Some(true), Some(false), None] {
+                    let r = s.d.judge(&Out { space, own, text: LIVE, on, ..Default::default() }, at + 5_000);
+                    assert!(r.as_ref().is_err_and(|e| e.contains("only the user decides this")), "{space:?} {own:?} {on:?}: {r:?}");
+                }
+            }
+        }
+        s.d.did("shop", "Get PR 12 reviewed", "t5", "web", false, at + 10_000);
+        for min in [5, 14, 16, 40, 3 * 24 * 60] {
+            for on in [Some(false), None] {
+                let r = s.d.judged("shop", LIVE, on, at + min * 60_000);
+                assert!(r.as_ref().is_err_and(|e| e.contains("only the user decides this")), "{min} min after the note: {r:?}");
+            }
+        }
+        // What orders nothing of the user's goes to all of them.
+        for space in ["shop", "billing", "scratch", "release-2-4", ""] {
+            assert_eq!(s.d.judge(&Out { space, own: Some("shop"), text: "Write the tests", on: Some(true), ..Default::default() }, at + 5_000), Ok(()), "{space:?}");
+        }
+    }
+
+    /// Its tower's own space counts wherever a step goes: its stop, its cap, its third try.
+    #[test]
+    fn a_step_into_another_space_counts_in_its_towers_own() {
+        for space in ["billing", "scratch", "release-2-4", ""] {
+            let (s, at) = on_its_note("own-space");
+            let go = |text: &str, on: bool, now: u64| s.d.judge(&Out { space, own: Some("shop"), text, on: Some(on), ..Default::default() }, now);
+            let gone = |text: &str, id: u64, now: u64| s.d.handed(&Out { space, own: Some("shop"), session: "t9", text, on: None }, "new", false, id, now);
+            // The same step a third time, and nothing moved.
+            for i in 0..2 {
+                assert!(go("Write the refunds and run their tests", false, at + i).is_ok());
+                gone("Write the refunds and run their tests", 0, at + i);
+            }
+            assert!(go("Write the refunds and run their tests", false, at + 9).unwrap_err().contains("this step went out twice already"), "{space:?}");
+            // The day's: on a later note of another kind too.
+            for i in 0..22 {
+                assert!(go(&format!("Write test number{i} of part{i}"), false, at + 3_600_000).is_ok(), "{i}");
+                gone(&format!("Write test number{i} of part{i}"), 0, at + 3_600_000 + i);
+            }
+            assert!(go("Write one more", false, at + 7_200_000).unwrap_err().contains("today's 24 steps here are used"), "{space:?}");
+            // The stop: nothing more goes out, and what waits is taken back.
+            let (s, at) = on_its_note("own-stop");
+            lock(&s.hands.queue).push(7);
+            s.d.handed(&Out { space, own: Some("shop"), session: "t9", text: "Write the docs", on: None }, "new", false, 7, at + 2_000);
+            s.ask("stop", None, "stop", at + 3_000).unwrap();
+            for on in [Some(true), Some(false)] {
+                let r = s.d.judge(&Out { space, own: Some("shop"), text: "Write the tests", on, ..Default::default() }, at + 4_000);
+                assert!(r.is_err_and(|e| e.contains("the user stopped this space")), "{space:?}");
+            }
+            assert!(lock(&s.hands.queue).is_empty(), "{space:?}");
+        }
+    }
+
+    /// A space with a goal and no session yet has nobody to wait for; before the first look nothing is known.
+    #[test]
+    fn a_step_into_a_space_nobody_works_in_goes_out() {
+        let (mut s, at) = on_its_note("no-session");
+        let into = |s: &Shop| s.d.judge(&Out { space: "billing", own: Some("shop"), text: "Write the invoices", on: Some(true), ..Default::default() }, at + 5_000);
+        assert_eq!(into(&s), Ok(()));
+        s.restart();
+        assert!(into(&s).unwrap_err().contains("only just started"));
+        s.look(at + 6_000);
+        assert_eq!(into(&s), Ok(()));
+    }
+
+    /// The user writes with web themselves: no note while they do, and no step into it.
+    #[test]
+    fn nothing_goes_into_the_users_own_conversation() {
+        let s = Shop::new("talk");
+        lock(&s.hands.talks).push("t5".into());
+        let at = s.settle(T);
+        s.look(at + 60_000);
+        assert_eq!(s.notes(), 0);
+        assert!(s.view()["line"].as_str().unwrap().contains("you talk with web yourself"), "{}", s.view());
+        let into = |session: &str| s.d.judge(&Out { space: "shop", own: Some("shop"), session, text: "Write the tests", on: Some(false) }, at);
+        assert!(into("t5").unwrap_err().contains("the user talks with t5 themselves"));
+        assert_eq!((into("t6"), into("")), (Ok(()), Ok(())), "another session");
+        assert!(s.d.halted("shop", "t5").unwrap().contains("the user talks with t5"), "one that waited in the queue");
+        lock(&s.hands.talks).clear();
+        assert!(into("t5").is_ok() && s.d.halted("shop", "t5").is_none());
+        s.look(at + 120_000);
+        assert_eq!(s.notes(), 1, "the wait was the conversation's, and it is over");
+    }
+
+    /// config.toml can't be read: nothing goes out on the drive, what goes out is read still.
+    #[test]
+    fn nothing_is_driven_on_settings_that_cant_be_read() {
+        let (s, at) = on_its_note("unread");
+        *lock(&s.hands.unread) = true;
+        assert!(s.d.judged("shop", "Write the tests", Some(true), at + 5_000).unwrap_err().contains("driving is switched off"));
+        assert!(s.d.judge(&Out { space: "scratch", text: LIVE, on: Some(false), ..Default::default() }, at + 5_000).unwrap_err().contains("only the user decides this"));
+        s.look(at + 3_600_000);
+        assert_eq!(s.notes(), 1);
     }
 
     /// On a drive's note a step is read before it goes out: one the reader
@@ -1263,7 +1468,7 @@ pub(super) mod tests {
     fn a_stop_while_the_step_is_read_holds_it() {
         struct Stops(Fake, Mutex<Option<Driver>>);
         impl Hands for Stops {
-            fn settings(&self) -> Settings { Settings::default() }
+            fn settings(&self) -> Settings { Settings { enabled: true, ..Default::default() } }
             fn note(&self, s: &str, t: &str) -> Result<()> { self.0.note(s, t) }
             fn raise(&self, a: &str, b: &str, c: &str) -> String { self.0.raise(a, b, c) }
             fn withdraw(&self, a: &str, b: &str) { self.0.withdraw(a, b) }
@@ -1291,7 +1496,7 @@ pub(super) mod tests {
     #[test]
     fn an_old_answer_is_never_taken_for_a_new_card() {
         let shared = crate::daemon::state::Shared::new(crate::daemon::state::State::new("ptt", "test", "test"));
-        let live = Live { decisions: super::super::decisions::Decisions::new(shared) };
+        let live = Live { decisions: super::super::decisions::Decisions::new(shared), since_ms: 0 };
         let words = "The same step went out twice and nothing moved: “x”. How should it go on?";
         let first = live.raise("shop", words, "Goal: Gift cards");
         live.decisions.answered(&first, drive::STOP);
@@ -1407,9 +1612,9 @@ pub(super) mod tests {
         let now = s.settle(T);
         for i in 0..24 {
             assert!(s.d.refuses("shop", &format!("Write test number{i} of part{i}")).is_ok(), "{i}");
-            s.d.handed("shop", &format!("Write test number{i} of part{i}"), "t5", "web", false, crate::history::now_ms().max(now) + i);
+            s.d.did("shop", &format!("Write test number{i} of part{i}"), "t5", "web", false, crate::history::now_ms().max(now) + i);
         }
-        assert!(s.d.judge("shop", "Write one more", Some(true), now + 60).unwrap_err().contains("today's 24 steps here are used"));
+        assert!(s.d.judged("shop", "Write one more", Some(true), now + 60).unwrap_err().contains("today's 24 steps here are used"));
         let mut d = spaces::load_from(&s.d.ui).missions["shop"].drive.clone();
         d.steps.clear();
         s.d.update("shop", |x| *x = d);
@@ -1487,6 +1692,13 @@ pub(super) mod tests {
         let mut s = Shop::new("near");
         let accounts = |used: f64| json!({ "list": [{ "name": "a", "seven_day": { "used": 12.0 } }, { "name": "b", "seven_day": { "used": used, "resets_ms": T * 2 } }], "moves": [], "moving": [], "waiting": [] });
         assert_eq!(near(&accounts(89.0), 90.0, T), None);
+        // Nobody can read it: it may be.
+        for v in [json!(null), json!([]), json!({}), json!([{ "name": "default" }]), json!({ "list": [] })] {
+            assert_eq!(near(&v, 90.0, T).as_deref(), Some("no account's usage can be read"), "{v}");
+        }
+        let mut one = accounts(20.0);
+        one["list"].as_array_mut().unwrap().push(json!({ "name": "spare" }));
+        assert_eq!(near(&one, 90.0, T).as_deref(), Some("the spare account's usage can't be read"));
         s.near = near(&accounts(93.0), 90.0, T);
         assert_eq!(s.near.as_deref(), Some("the b account is at 93 % of its weekly limit"));
         s.settle(T);
@@ -1631,7 +1843,7 @@ pub(super) mod tests {
             s.look(now + 1_000);
             if s.notes() > n {
                 n = s.notes();
-                s.d.handed("shop", &format!("Polish screen {n} number{n} a little more thing{n}"), "t5", "web", false, now + 2_000);
+                s.d.did("shop", &format!("Polish screen {n} number{n} a little more thing{n}"), "t5", "web", false, now + 2_000);
                 s.status = "working";
                 s.look(now + 3_000);
                 s.prs = vec![Pr { repo: "o/shop".into(), number: 7, base: "dev".into(), state: "open".into(), draft: true, head_sha: format!("c{n}"), space: Some("shop".into()), ..Default::default() }];
@@ -1650,7 +1862,7 @@ pub(super) mod tests {
         s.look(T);
         let step = "Write the gift card tests and run them";
         for i in 0..2 {
-            s.d.handed("shop", step, "t5", "web", false, T + i);
+            s.d.did("shop", step, "t5", "web", false, T + i);
         }
         assert!(s.d.refuses("shop", step).is_err());
         s.waits = vec![("d1".into(), "How should it go on?".into())];
@@ -1717,7 +1929,7 @@ pub(super) mod tests {
         let shared = crate::daemon::state::Shared::new(crate::daemon::state::State::new("ptt", "test", "test"));
         let decisions = super::super::decisions::Decisions::new(shared.clone());
         let asks = crate::daemon::asks::Asks::new(shared, Arc::new(crate::daemon::lan::hub::Hub::default()), "normal");
-        let hands = Live { decisions: decisions.clone() };
+        let hands = Live { decisions: decisions.clone(), since_ms: 0 };
         let id = hands.raise("shop", "Its tower was asked twice for the next step and found none, though the goal isn't met. What should it do next?", "Goal: Gift cards");
         let d = decisions.get(&id).unwrap();
         for words in ["use the other provider", "leave it for now, I'll look tomorrow", "stop"] {
@@ -1754,7 +1966,7 @@ pub(super) mod tests {
         let dir = PathBuf::from(dir);
         struct Real(Fake, BTreeMap<String, String>);
         impl Hands for Real {
-            fn settings(&self) -> Settings { Settings::default() }
+            fn settings(&self) -> Settings { Settings { enabled: true, ..Default::default() } }
             fn note(&self, s: &str, t: &str) -> Result<()> { self.0.note(s, t) }
             fn raise(&self, a: &str, b: &str, c: &str) -> String { self.0.raise(a, b, c) }
             fn withdraw(&self, a: &str, b: &str) { self.0.withdraw(a, b) }
@@ -1808,7 +2020,7 @@ pub(super) mod tests {
     fn r52_stop_written_on_the_stuck_card_stops_the_space() {
         struct Cards(Fake, Live);
         impl Hands for Cards {
-            fn settings(&self) -> Settings { Settings::default() }
+            fn settings(&self) -> Settings { Settings { enabled: true, ..Default::default() } }
             fn note(&self, s: &str, t: &str) -> Result<()> { self.0.note(s, t) }
             fn raise(&self, a: &str, b: &str, c: &str) -> String { self.1.raise(a, b, c) }
             fn withdraw(&self, a: &str, b: &str) { self.1.withdraw(a, b) }
@@ -1821,12 +2033,12 @@ pub(super) mod tests {
         let decisions = super::super::decisions::Decisions::new(shared.clone());
         let asks = crate::daemon::asks::Asks::new(shared, Arc::new(crate::daemon::lan::hub::Hub::default()), "normal");
         let mut s = Shop::new("r52-card-stop");
-        let hands = Arc::new(Cards(Fake::default(), Live { decisions: decisions.clone() }));
+        let hands = Arc::new(Cards(Fake::default(), Live { decisions: decisions.clone(), since_ms: 0 }));
         s.d = Driver::new(s.d.ui.clone(), hands.clone());
         s.look(T);
         let step = "Write the gift card tests and run them";
         for i in 0..2 {
-            s.d.handed("shop", step, "t5", "web", false, T + i);
+            s.d.did("shop", step, "t5", "web", false, T + i);
         }
         assert!(s.d.refuses("shop", step).is_err());
         s.waits = decisions.waiting_in("shop", &["t5"]);

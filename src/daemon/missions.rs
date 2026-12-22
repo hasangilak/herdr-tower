@@ -199,7 +199,7 @@ fn record(space: &str, status: &str, text: String) {
 impl Missions {
     pub fn new(shared: Shared, decisions: super::decisions::Decisions, agendas: super::agendas::Agendas, tell: impl Fn(crate::agenda::Note) + Send + Sync + 'static) -> Missions {
         Missions {
-            driver: super::drive::Driver::new(crate::config::ui_dir(), Arc::new(super::drive::Live { decisions: decisions.clone() })),
+            driver: super::drive::Driver::new(crate::config::ui_dir(), Arc::new(super::drive::Live { decisions: decisions.clone(), since_ms: crate::history::now_ms() })),
             shared,
             decisions,
             agendas,
@@ -399,6 +399,7 @@ impl Missions {
         // couldn't be asked, the clock moved): what wasn't watched isn't a space left alone.
         let away = asked && missions::was_away(lock(&self.looked).replace(now), now);
         // (Tests drive only with a driver of their own.)
+        // (With config.toml unreadable just now nothing is driven, and no space is ready for that.)
         let drives = self.driver.settings().enabled;
         let effects = match asked {
             true => spaces::update_in(ui, |s| {
@@ -465,7 +466,7 @@ impl Missions {
         if let Some(line) = crate::findings::line_now() {
             view["findings"] = line;
         }
-        self.shared.update(|st| (st.missions, st.drive) = (view.clone(), drives));
+        self.shared.update(|st| (st.missions, st.drive) = (view.clone(), self.driver.settings().drives()));
         // A bug space whose fix is merged, nothing at work or waiting there: closed (one a look).
         if asked && !away {
             self.close_merged(&sessions, ui, now);

@@ -307,8 +307,8 @@ enum Cmd {
         #[arg(default_value = "status")]
         action: String,
     },
-    /// Whether the tower merges PRs into dev itself (`[prs] auto_merge`, on unless you turn it
-    /// off): each whose reviewer agrees and whose CI passes. Yours stay a database migration,
+    /// Whether the tower merges PRs into dev itself (`[prs] auto_merge`, off until you
+    /// say so): each whose reviewer agrees and whose CI passes. Yours stay a database migration,
     /// secrets, money, deleting data, a real infrastructure or deploy change, a real auth or
     /// security change, a confirmed break for someone else's code, one you hold (`tower pr hold`),
     /// one with a check that failed or could have run and didn't, and every merge into main or prod.
@@ -318,7 +318,7 @@ enum Cmd {
         #[arg(default_value = "status")]
         action: String,
     },
-    /// The tower drives each space with a goal until it is met: when every session there has
+    /// The tower drives each space with a goal until it is met (off until you switch it on): when every session there has
     /// stopped short of what counts as done, the space's own tower is asked for the next step.
     /// `on`, `off`, `status [<space>]` (default: how each space stands, and why). `stop <space>
     /// "<your words>"` and `go <space>` are yours, for one space. Its tower's answers: `met <space>
