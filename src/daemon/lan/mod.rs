@@ -2301,8 +2301,10 @@ pub const MAX_FILE_BYTES: usize = 50 * 1024 * 1024;
 
 /// What the brain is doing now, as the panel's working line shows it:
 /// `{word, detail, since_ms, at_ms, done_ms}`, or null between turns.
+/// None in tests: the file is the running tower's own, and its work would be
+/// a `state` event more in a test's stream.
 fn work_value() -> Value {
-    match crate::activity::read() {
+    match crate::activity::read().filter(|_| !cfg!(test)) {
         Some(w) if w.since_ms > 0 => {
             json!({ "word": w.word, "detail": w.detail, "since_ms": w.since_ms, "at_ms": w.at_ms, "done_ms": w.done_ms })
         }
@@ -3595,11 +3597,27 @@ mod tests {
         let now = Arc::new(Mutex::new(ts(false, "127.0.0.1")));
         let seen = now.clone();
         let lan = Lan::with_paths(ctx, dir.join("devices.json"), dir.join("lan")).with_detect(move || seen.lock().unwrap().clone());
-        let addr = lan.start(&crate::config::Lan { port: 0, ..lan_cfg("::1", "auto") }).unwrap();
+        // The same port on both, let go and taken again: one the system gives no other test meanwhile
+        // (`port: 0` gets one from 49152 up).
+        let free = |p: &u16| TcpListener::bind(("127.0.0.1", *p)).is_ok() && TcpListener::bind(("::1", *p)).is_ok();
+        let port = (0..500).map(|i| 21_000 + ((std::process::id() + i * 37) % 20_000) as u16).find(free).expect("a free port");
+        let addr = lan.start(&crate::config::Lan { port, ..lan_cfg("::1", "auto") }).unwrap();
         let stop = lan.running.lock().unwrap().as_ref().unwrap().stop.clone();
         let fp = lan.info()["fingerprint"].as_str().unwrap().to_string();
         let tail = SocketAddr::from(([127, 0, 0, 1], addr.port()));
         let tailnet = json!({"kind": "tailscale", "host": "127.0.0.1", "port": addr.port(), "dns_name": "mac.tail1234.ts.net"});
+        // Nothing answers there, now or within two seconds: a program another test starts at that
+        // moment holds a copy of every open socket until it runs, a few milliseconds.
+        let closed = |at: SocketAddr| {
+            let until = Instant::now() + Duration::from_secs(2);
+            while TcpStream::connect_timeout(&at, Duration::from_millis(300)).is_ok() {
+                if Instant::now() > until {
+                    return false;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            true
+        };
         // Off and on again, as the user does: each time it's listened on, never "Address already in use".
         for round in 0..3 {
             *now.lock().unwrap() = ts(true, "127.0.0.1");
@@ -3614,7 +3632,7 @@ mod tests {
             let info = lan.info();
             let seen = (info["tailscale"]["listening"].as_bool(), &info["tailscale"]["error"]);
             assert_eq!(seen, (Some(false), &Value::Null), "round {round}");
-            assert!(TcpStream::connect_timeout(&tail, Duration::from_millis(300)).is_err(), "round {round}: the old socket is closed");
+            assert!(closed(tail), "round {round}: the old socket is closed");
             assert_eq!(call(addr, &fp, "GET", "/v1/hello", None, "").unwrap().0, 401, "round {round}: the LAN goes on");
         }
         // Its address changes while it runs: the old socket goes, the new address is tried.
@@ -3626,15 +3644,15 @@ mod tests {
         let info = lan.info();
         assert_eq!(info["tailscale"]["listening"], false);
         assert!(info["tailscale"]["error"].as_str().is_some_and(|e| e.contains("100.100.100.100")), "{info}");
-        assert!(TcpStream::connect_timeout(&tail, Duration::from_millis(300)).is_err(), "the old address is let go");
+        assert!(closed(tail), "the old address is let go");
         // And back to the first: listened on again.
         *now.lock().unwrap() = ts(true, "127.0.0.1");
         lan.recheck_tailscale(&stop);
         let info = lan.info();
         assert_eq!((info["tailscale"]["listening"].as_bool(), &info["tailscale"]["error"]), (Some(true), &Value::Null), "{info}");
         lan.stop();
-        assert!(TcpStream::connect_timeout(&tail, Duration::from_millis(300)).is_err(), "stopping closes every socket");
-        assert!(TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_err(), "stopping closes every socket");
+        assert!(closed(tail), "stopping closes every socket");
+        assert!(closed(addr), "stopping closes every socket");
         LOOPBACK_TAILNET.with(|c| c.set(false));
         let _ = std::fs::remove_dir_all(&dir);
     }
