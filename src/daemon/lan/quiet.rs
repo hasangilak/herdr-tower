@@ -686,8 +686,11 @@ mod tests {
         fn in_space(&self, _: &str) -> Option<Vec<String>> {
             Some(vec!["t1".into()])
         }
-        fn shared(&self, _: &crate::worktrees::Place, _: &[String]) -> Option<&'static str> {
+        fn shared(&self, _: &crate::worktrees::Place, _: &[String]) -> Option<String> {
             None
+        }
+        fn ignored(&self, _: &crate::worktrees::Place) -> Vec<String> {
+            vec![]
         }
         fn forget(&self, _: &crate::acts::Opened) {}
         fn end(&self, _: &str) -> std::result::Result<(), String> {
