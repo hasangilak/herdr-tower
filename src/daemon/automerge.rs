@@ -95,10 +95,17 @@ pub fn broken_raise(pr: &Pr, who: Option<crate::decisions::Who>, title: &str, de
     crate::decisions::Raise { space: pr.space.clone(), who, why: BROKEN_WHY.into(), text: title.into(), detail: detail.into(), options }
 }
 
-/// How the answers of that card begin (`dev_raise`).
-pub const REVERT: &str = "Revert PR";
-pub const KEEP: &str = "Repair it";
-pub const MERGE_ON: &str = "Merge on";
+/// The answers of that card about PR `n` (`dev_raise`). Only the whole one
+/// is it: "Merge on Monday, first …" are the user's own words.
+pub fn revert_it(n: &str) -> String {
+    format!("Revert PR #{n}")
+}
+pub fn keep_it(n: &str) -> String {
+    format!("Repair it, keep PR #{n}")
+}
+pub fn merge_on(n: &str) -> String {
+    format!("Merge on, #{n} is fine")
+}
 /// Its `why`, which the Mac and the phone show as it is: not `BROKEN_WHY`,
 /// whose card is about one PR's checks.
 pub const BROKEN_DEV_WHY: &str = "Dev is broken since the tower merged this PR";
@@ -107,12 +114,12 @@ pub const BROKEN_DEV_WHY: &str = "Dev is broken since the tower merged this PR";
 /// merge of `pr`. It is sent to nobody: the daemon does what they answer
 /// (`DevWatch::users_answer`), whoever is still there.
 pub fn dev_raise(pr: &Pr, title: &str, detail: &str) -> crate::decisions::Raise {
-    let n = pr.number;
+    let n = pr.number.to_string();
     let opt = |label: String, why: &str, pick: bool| crate::decisions::Opt { label, why: why.into(), pick, ..Default::default() };
     let options = vec![
-        opt(format!("{REVERT} #{n}"), "dev works again; the change comes back in a new PR", true),
-        opt(format!("{KEEP}, keep PR #{n}"), "nothing else goes into that dev until the repair is in", false),
-        opt(format!("{MERGE_ON}, #{n} is fine"), "what fails there doesn't matter", false),
+        opt(revert_it(&n), "dev works again; the change comes back in a new PR", true),
+        opt(keep_it(&n), "nothing else goes into that dev until the repair is in", false),
+        opt(merge_on(&n), "what fails there doesn't matter", false),
     ];
     crate::decisions::Raise { space: pr.space.clone(), who: None, why: BROKEN_DEV_WHY.into(), text: title.into(), detail: detail.into(), options }
 }
@@ -3076,7 +3083,7 @@ pub(super) mod tests {
         assert!(may("status", Caller::Unknown) && may("ok", Caller::User) && may("ok", Caller::Brain("t50".into())) && may("ok", Caller::Note("t50".into())));
         assert!(!may("ok", Caller::Session("t7".into())) && !may("ok", Caller::Unknown));
         let r = dev_raise(&Pr { repo: "o/app".into(), number: 12, base: "dev".into(), ..Default::default() }, "t", "d");
-        assert!(r.options.iter().all(|o| o.label.contains("#12")) && r.options[2].label.starts_with(MERGE_ON));
+        assert!(r.options.iter().all(|o| o.label.contains("#12")) && r.options[2].label == merge_on("12"));
     }
 
     /// The daemon's own queue, kept in `file`, and the watch's way to it.
@@ -4728,5 +4735,54 @@ pub(super) mod tests {
         std::fs::remove_file(gh.with_file_name("pr-13.json")).unwrap();
         let a = flips(&gh, &prs, &m, "o/app#12");
         assert_eq!((a.0, a.1), (1, true), "partner: {a:?}");
+    }
+
+    /// The whole way: its session's own revert goes in at minute 40, its deploy runs.
+    #[test]
+    fn rv72b_own_revert_in_and_the_tower_opens_no_second() {
+        const MIN: u64 = 60_000;
+        let (gh, prs, m, _, d) = broken_dev("rv72b-own", true);
+        let now = crate::history::now_ms();
+        for i in 1..=10 {
+            d.tick(now + i * MIN);
+        }
+        revert_of_12(&gh, &prs, 30, Some("t7"));
+        for i in 11..40 {
+            d.tick(now + i * MIN);
+        }
+        agreed(&prs, "o/app#30", 0);
+        assert_eq!(m.tick_at(now + 40 * MIN), ["o/app#30"]);
+        prs.change("o/app#30", |p| {
+            p.merged_ms = Some(now + 40 * MIN);
+            p.closed_ms = p.merged_ms;
+            true
+        });
+        std::fs::write(gh.with_file_name("list.json"), "[]").unwrap();
+        serve(&gh, 31, "dev", &["src/Cart.tsx"], "r2");
+        std::fs::write(gh.with_file_name("revert-12"), "31").unwrap();
+        dev_shows(&gh, &["c3", "c2", "c1"], &[("c2", false), ("c1", true)]);
+        for i in 41..=52 {
+            m.tick_at(now + i * MIN);
+        }
+        assert_eq!(calls(&gh).matches("pr revert 12").count(), 0);
+    }
+
+    /// The user's own words that begin like one of the answers.
+    #[test]
+    fn rv72b_own_words_that_begin_like_an_answer() {
+        let mut bad = vec![];
+        for (words, but) in [("Merge on Monday, first find out what broke it", "works"), ("Revert PR 12 only if Jo can't repair it today", "revert"), ("Merge on, #12 is fine", "")] {
+            let (gh, _, q, d, id, _, now) = dev_card(&format!("rv72b-words-{}", words.len()), true);
+            let before = calls(&gh).matches("pr revert").count();
+            answers(&q, &id, json!({ "other": words }));
+            d.tick(now);
+            d.tick(now + 2 * 60_000);
+            let s = d.request("status", "", "", 1).unwrap();
+            let reverts = calls(&gh).matches("pr revert").count() - before;
+            if but == "works" && s[0]["works"] == true || but == "revert" && reverts > 0 {
+                bad.push(words);
+            }
+        }
+        assert!(bad.is_empty(), "taken for an answer they aren't: {bad:?}");
     }
 }

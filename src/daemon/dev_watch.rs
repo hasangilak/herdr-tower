@@ -278,6 +278,11 @@ impl DevWatch {
                     // Broken by it once more, by another check maybe: not reverted over their word.
                     return hand(&k, format!("It isn't reverted: {}", x.why));
                 }
+                // Reverted already (its session did, or somebody on GitHub), and not deployed yet: that is the one.
+                if let Some(r) = self.prs.list().into_iter().find(|p| p.state == "merged" && p.base == base && b.undone_by(p)) {
+                    self.change(repo, base, &k, |b| b.revert = r.key());
+                    return None;
+                }
                 if !b.wanted && !(self.on)() {
                     return hand(&k, "The tower's merging into dev is off, so it opens no revert".into());
                 }
@@ -342,10 +347,12 @@ impl DevWatch {
 
     /// The user's answer about what `pr` broke.
     fn answered(&self, repo: &str, base: &str, pr: &str, said: &str, now: u64) -> Vec<Act> {
-        use super::automerge::{KEEP, MERGE_ON, REVERT};
+        let n = pr.rsplit_once('#').map(|(_, n)| n).unwrap_or("");
+        let is = |label: String| said.trim() == label;
+        let (to_revert, to_keep, to_go_on) = (is(super::automerge::revert_it(n)), is(super::automerge::keep_it(n)), is(super::automerge::merge_on(n)));
         eprintln!("[dev] {base} of {repo}, broken since {pr}: the user says \"{said}\"");
         let on_card = format!("the user answered \u{201c}{said}\u{201d}");
-        if said.starts_with(MERGE_ON) {
+        if to_go_on {
             let mut all = self.lock();
             let b = all.iter_mut().find(|d| d.repo == repo && d.base == base).and_then(|d| d.leave(pr, &on_card, now));
             self.save(&all);
@@ -355,11 +362,11 @@ impl DevWatch {
         let closed = |k: &str| out.iter().any(|o| o == k) || self.prs.get(k).is_none_or(|p| p.state == "closed");
         let Some(b) = self.change(repo, base, pr, |b| {
             b.answered = true;
-            b.wanted = said.starts_with(REVERT);
+            b.wanted = to_revert;
             if !b.revert.is_empty() && closed(&b.revert) {
                 b.revert.clear();
             }
-            if said.starts_with(REVERT) && b.revert.is_empty() {
+            if to_revert && b.revert.is_empty() {
                 // Opened at this look (`health::step`).
                 b.to("reverting");
             }
@@ -373,16 +380,15 @@ impl DevWatch {
             all.iter_mut().find(|d| d.repo == repo && d.base == base).map(f);
             self.save(&all);
         };
-        if said.starts_with(REVERT) {
+        if to_revert {
             // (One it closed stays out: `revert` opens another.)
             word(&|d| d.kept.retain(|k| k.pr != b.pr));
             return vec![];
         }
-        if said.starts_with(KEEP) {
+        if to_keep {
             // What reverts it goes (`close_reverts`).
             word(&|d| d.keep(&b, &on_card, true, now));
         }
-        let n = b.pr.rsplit_once('#').map(|(_, n)| n).unwrap_or("");
         self.change(repo, base, pr, |b| b.to("handed"));
         vec![Act::Hand(b.pr.clone(), format!("{base} of {repo} is broken ({}: {}), and the user answered its card: \"{said}\". Do that: a PR into {base} that repairs it, with \"#{n}\" in its title, goes in ahead of everything else.", b.line(), b.url))]
     }
@@ -404,7 +410,7 @@ impl DevWatch {
         };
         why.or_else(|| {
             let said = self.cards(&pr.repo, &pr.base).into_iter().filter(|(k, _)| undone.contains(k)).find_map(|(k, card)| Some((k, (self.after.answer)(&card)?)));
-            said.filter(|(_, said)| !said.starts_with(super::automerge::REVERT)).map(|(k, said)| format!("it reverts {k}, and the user answered \u{201c}{said}\u{201d}"))
+            said.filter(|(k, said)| said.trim() != super::automerge::revert_it(k.rsplit_once('#').map(|(_, n)| n).unwrap_or(""))).map(|(k, said)| format!("it reverts {k}, and the user answered \u{201c}{said}\u{201d}"))
         })
     }
 
