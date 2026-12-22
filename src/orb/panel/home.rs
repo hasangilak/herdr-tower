@@ -219,8 +219,10 @@ pub(super) fn card_title(text: &str) -> AnyElement {
 }
 
 /// A line of how it stands, under a card's title; `bad`: something went wrong.
-/// A question's scores on its card: "Risk medium (it reaches a remote
-/// service) · confidence 0.62 · yours: …" (amber when high).
+/// A question's risk on its card: "Risk medium (it reaches a remote
+/// service)" (amber when high). How sure the tower was, as a number, says
+/// nothing to the user, and why it is theirs is the line above (`reason`)
+/// or the badge.
 pub(super) fn scores_stat(s: &crate::scoring::Scores) -> AnyElement {
     cstat(scores_text(s), s.risk == crate::scoring::Risk::High)
 }
@@ -229,12 +231,6 @@ pub(super) fn scores_text(s: &crate::scoring::Scores) -> String {
     let mut out = format!("Risk {}", s.risk.word());
     if !s.risk_why.trim().is_empty() {
         out.push_str(&format!(" ({})", s.risk_why.trim()));
-    }
-    if s.brain_confidence.is_some() {
-        out.push_str(&format!(" · confidence {:.2}", s.confidence));
-    }
-    if s.decided == "escalate" && !s.decided_why.trim().is_empty() && s.decided_why.trim() != s.risk_why.trim() {
-        out.push_str(&format!(" · yours: {}", s.decided_why.trim()));
     }
     out
 }
@@ -1764,6 +1760,21 @@ pub(super) fn empty_box(text: &str) -> AnyElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cards_risk_is_words_without_the_confidence_or_the_reason_again() {
+        let scores = crate::scoring::Scores {
+            risk: crate::scoring::Risk::Medium,
+            risk_why: "it reaches a remote service".into(),
+            confidence: 0.5,
+            brain_confidence: Some(0.5),
+            decided: "escalate".into(),
+            decided_why: "medium risk, and the tower isn't sure enough".into(),
+            ..Default::default()
+        };
+        assert_eq!(scores_text(&scores), "Risk medium (it reaches a remote service)");
+        assert_eq!(scores_text(&crate::scoring::Scores { risk_why: String::new(), ..scores }), "Risk medium");
+    }
     use crate::orb::model::SessionRef;
 
     #[test]
