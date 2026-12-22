@@ -7,6 +7,7 @@ pub mod asks;
 pub mod brains;
 pub mod card;
 mod book;
+pub mod claude_code;
 pub mod decisions;
 mod desk;
 pub mod failover;
@@ -145,6 +146,8 @@ pub fn run() -> Result<()> {
     // The PRs sessions open: every change goes to the phones (`pr` event),
     // and those that wait for a merge are one decision per repo and space.
     let prs = crate::prs::Prs::open_daemon();
+    // Before anyone hears of them: a review's word kept by an older tower lacks what this one reads of it.
+    reviews::bring(&prs, &crate::reviews::path());
     {
         let (hub, decisions, all, waits) = (hub.clone(), decisions.clone(), prs.clone(), asks.clone());
         prs.on_change(Box::new(move |op, pr| {
@@ -345,6 +348,8 @@ pub fn run() -> Result<()> {
     reopen::Reopen::open(decisions.clone()).start();
     // Herdr's window, checked every minute: hung while Herdr runs, the user is told on one card.
     herdr::start(decisions.clone());
+    // Claude Code updates: what of each may touch what the tower reads, on one card per version.
+    claude_code::start(decisions.clone());
     // A session or a tower at its Claude account's usage limit, moved to the next account with usage.
     let failover = failover::Failover::open(decisions.clone(), sendq.clone());
     failover.start();
@@ -440,13 +445,13 @@ pub fn run() -> Result<()> {
         let sendq = sendq.clone();
         prs.on_unreported(Box::new(move |pr, missing| {
             if pr.session.is_empty() {
-                return;
+                return false;
             }
             let tower = crate::config::tower_bin().display().to_string();
             // None missing: a PR no plan predicted, with no validation reported (only while auto-merge can use it).
             let note = if missing.is_empty() {
                 if !crate::config::Config::live().prs.auto_merge_low_risk {
-                    return;
+                    return false;
                 }
                 crate::prscore::unvalidated_note(pr, &tower)
             } else {
@@ -454,7 +459,9 @@ pub fn run() -> Result<()> {
             };
             if let Err(e) = sendq.add_note(&pr.session, &note) {
                 eprintln!("[prs] {}: couldn't tell {} about its unreported checks: {e:#}", pr.key(), pr.session);
+                return false;
             }
+            true
         }));
     }
     let daemon = Daemon { cfg, shared, mouth, narrator, ears, watches, lan, asks, sendq, prs, agendas, introducer, decisions, missions, brains, acts, plans, reviews, failover, running };
@@ -536,7 +543,8 @@ impl Daemon {
     /// and its decisions are `to`'s, and none of them ends for `from`
     /// having gone. Not while `from` still runs (two terminals on one
     /// conversation: which one is it is not known, so nothing moves).
-    fn carry_over(&self, from: &str, to: &str, t: Option<&serde_json::Value>) {
+    /// `origin`: the conversation `to`'s is a copy of, if it is one (`AgentEvent::forked_from`).
+    fn carry_over(&self, from: &str, to: &str, t: Option<&serde_json::Value>, origin: &str) {
         if from == to || crate::hc::get(from).is_some_and(|f| f["state"] == "live") {
             return;
         }
@@ -545,7 +553,7 @@ impl Daemon {
         let prs = self.prs.carry_over(from, to, &name, space.as_deref());
         let reviews = self.reviews.carry_over(from, to, t.and_then(crate::hc::created_ms));
         self.decisions.carry_over(from, to, space.as_deref());
-        sessions::registry().moved(from, to);
+        sessions::registry().moved(from, to, origin);
         eprintln!(
             "[sessions] {to} goes on with {from}'s conversation: {} PR(s) and {} review(s) are its now{}",
             prs.len(),
@@ -1212,12 +1220,19 @@ impl Daemon {
                 if event.event == "stop-failed" && crate::failover::limit_of(&event.error, &event.text, crate::history::now_ms()).is_some() {
                     event.event = "limited".into();
                 }
+                // A copy of a conversation (Claude Code's "copy to this account and continue"): which one, by its transcript.
+                if event.event == "start" && event.forked_from.is_empty() {
+                    event.forked_from = sessions::copy_of(&event.transcript).unwrap_or_default();
+                    if !event.forked_from.is_empty() {
+                        eprintln!("[sessions] {}: {} goes on as a copy of {}", event.terminal, event.session_id, event.forked_from);
+                    }
+                }
                 // The same conversation resumed in another terminal: where it was before.
                 let before = sessions::registry().predecessor(&event);
                 let was = sessions::registry().get(&event.terminal);
                 let change = sessions::registry().apply(&event);
                 if let Some(from) = before {
-                    self.carry_over(&from, &event.terminal, terminal.as_ref());
+                    self.carry_over(&from, &event.terminal, terminal.as_ref(), &event.forked_from);
                 }
                 if let sessions::Change::Limited(text) = &change {
                     let hit = failover::Hit {

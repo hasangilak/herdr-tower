@@ -546,7 +546,7 @@ fn start(t: &Task, name: &str, cwd: &str, own_worktree: bool, after: &[u64], tag
         ));
     }
     args.push(t.instruction.clone());
-    let me = std::env::current_exe()?;
+    let me = crate::config::this_program()?;
     let mut cmd = Command::new(me);
     cmd.arg("start").args(&args);
     let out = hc::output_within(cmd, "tower start", Duration::from_secs(180))?;

@@ -93,6 +93,10 @@ pub const HERDR_WHY: &str = "herdr";
 /// (`always:<kind>`), and its `why`.
 pub const ALWAYS_KEY: &str = "always:";
 pub const ALWAYS_WHY: &str = "always";
+/// What of a Claude Code update may touch the tower (`crate::claude_code`):
+/// a card per version (`claude-code:<version>`), and its `why`.
+pub const CLAUDE_CODE_KEY: &str = "claude-code:";
+pub const CLAUDE_CODE_WHY: &str = "claude-code";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -346,6 +350,13 @@ pub const AGAIN_MS: u64 = 10 * 60_000;
 /// One the user answered this recently, asked again by the same session
 /// (a dialog that came straight back), is the same card again, told again.
 pub const AGAIN_ANSWERED_MS: u64 = 2 * 60_000;
+/// What a session's turn ended on that nobody answered (the session only
+/// went on: a note of the tower's, a job that ended), asked again by it this
+/// recently in the same or like words, is the same card again, and not told
+/// again. 19 and 20 Dec: one question came as three cards and another as
+/// four, each a new one for the phone to notify; of the 183 waits of two
+/// weeks, 16 were such repeats.
+pub const AGAIN_UNANSWERED_MS: u64 = 60 * 60_000;
 /// A title longer than this is cut where it reads whole; the rest leads its detail.
 pub const TITLE_CHARS: usize = 110;
 
@@ -430,6 +441,11 @@ pub struct Decision {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub space: Option<String>,
     pub sessions: Vec<Who>,
+    /// The sessions that asked it and left it (their question is over), by
+    /// address: a closed question has no other trace of whose it was. Only
+    /// `unanswered_again` goes by it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub asked_by: Vec<String>,
     /// What is asked, in one line.
     pub title: String,
     /// What it is about, to read before deciding (cut to about `DETAIL`
@@ -527,7 +543,17 @@ pub struct PrNote {
 impl Decision {
     /// `tower raise`d by a brain: not a question's card, nor one of the tower's own.
     pub fn raised_by_a_brain(&self) -> bool {
-        matches!(self.kind, Kind::Raised | Kind::Choice) && ![REOPEN_WHY, ACCOUNTS_WHY, HERDR_WHY, PLAN_WHY, ALWAYS_WHY, "review"].contains(&self.why.as_str())
+        matches!(self.kind, Kind::Raised | Kind::Choice) && ![REOPEN_WHY, ACCOUNTS_WHY, HERDR_WHY, PLAN_WHY, ALWAYS_WHY, CLAUDE_CODE_WHY, "review"].contains(&self.why.as_str())
+    }
+
+    /// Whether the session at `address` asks it, or asked it.
+    fn is_of(&self, address: &str) -> bool {
+        self.sessions.iter().any(|w| w.address == address) || self.asked_by.iter().any(|a| a == address)
+    }
+
+    /// Over as answered, but with no answer known: its session only went on.
+    pub fn unanswered(&self) -> bool {
+        self.state == State::Answered && self.answer.trim().is_empty()
     }
 
     /// On hold: out of the count and never told (see `Hold`).
@@ -738,7 +764,7 @@ pub fn rule_for(kind: Kind, why: &str, title: &str, space: Option<&str>, answer:
         return None;
     }
     // What to put back after a restart, and waiting for an account's reset, are asked each time.
-    if why == REOPEN_WHY || why == ACCOUNTS_WHY || why == PLAN_WHY || why == HERDR_WHY || why == ALWAYS_WHY {
+    if why == REOPEN_WHY || why == ACCOUNTS_WHY || why == PLAN_WHY || why == HERDR_WHY || why == ALWAYS_WHY || why == CLAUDE_CODE_WHY {
         return None;
     }
     if always_yours(title) || always_yours(why) || always_yours(answer) {
@@ -914,6 +940,8 @@ pub struct Asked {
     pub space: Option<String>,
     /// Its session, with the set's id.
     pub who: Who,
+    /// What a turn ended on, not a dialog its session stands still at.
+    pub turn_end: bool,
     pub title: String,
     /// The set's detail, as the decision shows it (`detail_of`).
     pub detail: String,
@@ -1041,6 +1069,7 @@ pub fn asked(set: &QuestionSet) -> Option<Asked> {
         key: ask_key(set.space.as_deref(), &question_text(set)),
         scores: set.scores.clone(),
         kind,
+        turn_end: set.kind == "text",
         space: set.space.clone(),
         who: Who { address: set.session.clone(), name: set.name.clone(), waiting: true, question_id: Some(set.id.clone()) },
         title,
@@ -1520,6 +1549,8 @@ impl Book {
         if !d.key.is_empty()
             && let Some(i) = self.closed.iter().rposition(|c| {
                 let ago = c.closed_ms.map(|t| now.saturating_sub(t)).unwrap_or(u64::MAX);
+                // Those still on it when it closed: a question's have left it by then, so a prompt asked
+                // again is a new card, notified (what a turn ended on: `unanswered_again`).
                 let same_who = c.sessions.iter().any(|w| d.sessions.iter().any(|x| x.address == w.address));
                 c.key == d.key
                     && !self.open.iter().any(|o| o.id == c.id)
@@ -1537,16 +1568,9 @@ impl Book {
                 (_, a) if !a.is_empty() => format!("it ended: {}", clip(a, 120)),
                 (s, _) => format!("it was {}", s.word()),
             };
-            d.id = old.id.clone();
-            d.first_ms = old.first_ms;
-            d.count = old.count + 1;
-            d.last_ms = now;
-            d.again = Some(Back { why: format!("Asked again: {how}"), at_ms: now });
             // One that only stopped isn't said again; one the user answered is a new ask, said as one.
             d.told = old.told && old.state != State::Answered;
-            let id = d.id.clone();
-            self.open.push(d);
-            return id;
+            return self.back(old, d, &how, now);
         }
         if d.first_ms == 0 || d.first_ms > now {
             d.first_ms = now;
@@ -1562,6 +1586,31 @@ impl Book {
         let id = d.id.clone();
         self.open.push(d);
         id
+    }
+
+    /// `old`, over, is asked again as `d`: the same card (its id), which says so.
+    fn back(&mut self, old: Decision, mut d: Decision, how: &str, now: u64) -> String {
+        d.id = old.id.clone();
+        d.first_ms = old.first_ms;
+        d.count = old.count + 1;
+        d.last_ms = now;
+        d.again = Some(Back { why: format!("Asked again: {how}"), at_ms: now });
+        self.open.push(d);
+        old.id
+    }
+
+    /// The card nobody answered that `a`, a turn's end, asks again (`AGAIN_UNANSWERED_MS`).
+    fn unanswered_again(&self, a: &Asked, now: u64) -> Option<usize> {
+        self.closed.iter().rposition(|c| {
+            a.turn_end
+                && c.kind == a.kind
+                && c.unanswered()
+                && c.space == a.space
+                && c.closed_ms.is_some_and(|t| now.saturating_sub(t) < AGAIN_UNANSWERED_MS)
+                && c.is_of(&a.who.address)
+                && (c.key == a.key || like_words(&c.title, &a.title))
+                && !self.open.iter().any(|o| o.id == c.id)
+        })
     }
 
     /// Closes an open decision as `state`. None: it isn't open.
@@ -1755,7 +1804,14 @@ impl Book {
                         told: a.replaces.is_some(),
                         ..Default::default()
                     };
-                    let id = self.add(d, now);
+                    let id = match self.unanswered_again(a, now) {
+                        Some(i) => {
+                            let old = self.closed.remove(i);
+                            let told = old.told || d.told;
+                            self.back(old, Decision { told, ..d }, "its session went on without an answer", now)
+                        }
+                        None => self.add(d, now),
+                    };
                     // A raise about the same session asking the same (its tower raised what its
                     // dialog asks now, `same_ask`): the dialog is where it is answered, once.
                     let over: Vec<(String, bool)> = self
@@ -1790,12 +1846,16 @@ impl Book {
         let mut over = vec![];
         for d in self.open.iter_mut().filter(|d| d.kind.asks()) {
             let mine: Vec<&Asked> = asked.iter().filter(|a| a.key == d.key).collect();
+            let answering = d.state == State::Answering;
             let mut left = d.left;
             d.sessions.retain(|w| {
                 let stays = mine.iter().any(|a| a.who.address == w.address);
                 if !stays {
                     let how = w.question_id.as_deref().map(ended).unwrap_or(State::Stopped);
                     left = Some(left.map_or(how, |l| l.over(how)));
+                    if !d.asked_by.contains(&w.address) {
+                        d.asked_by.push(w.address.clone());
+                    }
                 }
                 stays
             });
@@ -1818,6 +1878,10 @@ impl Book {
             }
             d.state = if mine.iter().any(|a| a.answering) { State::Answering } else { State::Open };
             if d.sessions.is_empty() {
+                // An answer was going in: never one nobody answered (`unanswered`).
+                if answering && d.answer.is_empty() {
+                    d.answer = "answered from the tower".into();
+                }
                 over.push((d.id.clone(), d.left.unwrap_or(State::Stopped)));
             }
         }
@@ -2114,6 +2178,12 @@ impl Book {
     /// "Always do this?" for the kind of question `kind`.
     pub fn always(&mut self, kind: &str, card: crate::failover::Card, now: u64) -> Option<Raised> {
         self.own_card(&format!("{ALWAYS_KEY}{kind}"), ALWAYS_WHY, Some(card), now)
+    }
+
+    /// What of Claude Code `version` may touch the tower (`crate::claude_code::card`):
+    /// its card, raised or changed in place while it is open.
+    pub fn claude_code(&mut self, version: &str, card: crate::failover::Card, now: u64) -> Option<Raised> {
+        self.own_card(&format!("{CLAUDE_CODE_KEY}{}", version.trim()), CLAUDE_CODE_WHY, Some(card), now)
     }
 
     /// A card of the tower's own, one of its kind (`key`): raised, changed
@@ -2692,6 +2762,8 @@ pub enum Act {
     SendEach { to: Vec<(Who, String)>, label: String },
     /// More for a merge card's PRs: each session gets its PRs' message (address, text); the card stays open for the merge.
     PrNote { to: Vec<(String, String)>, prs: Vec<String>, text: String },
+    /// A Claude Code update's changes: looked into (a finding in the tower's own repo), or dismissed.
+    ClaudeCode { version: String, look: bool, label: String },
 }
 
 /// What a PR's session is sent when the user asks for more on its merge
@@ -2854,6 +2926,28 @@ pub fn act(d: &Decision, body: &Value, submit: bool) -> Result<Act> {
                 (None, None) => bail!("give {{\"choice\": 0}} (always do this) or {{\"choice\": 1}} (keep asking me)"),
             };
             Ok(Act::Always { kind, yes, label })
+        }
+        // A Claude Code update's changes: a finding for the tower's own repo, or nothing.
+        Kind::Choice if d.why == CLAUDE_CODE_WHY => {
+            let version = d.key.strip_prefix(CLAUDE_CODE_KEY).unwrap_or("").to_string();
+            let (look, label) = match (choice, other) {
+                (Some(n), _) => {
+                    let o = option(n)?;
+                    (o.text == crate::claude_code::LOOK, o.label.trim().to_string())
+                }
+                (None, Some(text)) => {
+                    let l = text.to_lowercase();
+                    let ws: Vec<&str> = l.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+                    let no = ws.iter().any(|w| matches!(*w, "dismiss" | "no" | "nothing" | "ignore" | "skip" | "don" | "not" | "never"));
+                    let yes = ws.iter().any(|w| matches!(*w, "look" | "yes" | "check" | "investigate" | "fix" | "finding" | "do"));
+                    if no == yes {
+                        bail!("{}: say \"look into it\" or \"dismiss\"", d.id);
+                    }
+                    (yes, text.to_string())
+                }
+                (None, None) => bail!("give {{\"choice\": 0}} (look into it) or {{\"choice\": 1}} (dismiss)"),
+            };
+            Ok(Act::ClaudeCode { version, look, label })
         }
         // Herdr not answering: the user restarts it; nothing is sent, nothing done.
         Kind::Choice if d.why == HERDR_WHY => {
@@ -3246,6 +3340,79 @@ mod tests {
 
     fn who(address: &str) -> Option<Who> {
         Some(Who::new(address, &format!("s-{address}")))
+    }
+
+    /// 19 Dec: "still waiting on your answer" after each note the session
+    /// got: every one a new card, and a new notification on the phone.
+    #[test]
+    fn what_nobody_answered_asked_again_within_the_hour_is_the_same_card_and_not_told_again() {
+        let mut b = Book::default();
+        let ask = |b: &mut Book, id: &str, session: &str, text: &str, now: u64| {
+            let mut set = waits(session, "shop api", "Shop", text);
+            set.id = id.into();
+            let fresh = b.sync_questions(&asked_all(std::slice::from_ref(&set)), &|_| State::Answered, now).fresh;
+            let d = b.open.iter().find(|d| d.question_id.as_deref() == Some(id) || d.sessions.iter().any(|w| w.question_id.as_deref() == Some(id))).unwrap();
+            (d.id.clone(), d.told, d.count, d.again.as_ref().map(|a| a.why.clone()), fresh.len())
+        };
+        // Its session goes on without an answer, then ends its turn on the same thing.
+        let goes_on = |b: &mut Book, answer: &str, now: u64| {
+            let ch = b.sync_questions(&[], &|_| State::Answered, now);
+            assert_eq!(ch.closed.len(), 1);
+            b.closed.last_mut().unwrap().answer = answer.into();
+        };
+        let (first, told, ..) = ask(&mut b, "q1", "t1", "Please confirm the price list for the spring sale.", MIN);
+        assert!(!told);
+        b.claim_told(&first);
+        goes_on(&mut b, "", 5 * MIN);
+        let again = ask(&mut b, "q2", "t1", "Please confirm the price list for the spring sale.", 9 * MIN);
+        assert_eq!((again.0.as_str(), again.1, again.2), (first.as_str(), true, 2));
+        assert_eq!(again.3.as_deref(), Some("Asked again: its session went on without an answer"));
+        // In like words, half an hour on: the same card still, with its new words.
+        goes_on(&mut b, "", 10 * MIN);
+        let words = ask(&mut b, "q3", "t1", "Still open: please confirm the price list for the spring sale.", 40 * MIN);
+        assert_eq!((words.0.as_str(), words.1, words.2), (first.as_str(), true, 3));
+        assert_eq!(b.open.iter().find(|d| d.id == first).unwrap().title, "Still open: please confirm the price list for the spring sale.");
+        // Another thing, or another session asking the same: cards of their own, told.
+        goes_on(&mut b, "", 41 * MIN);
+        let other = ask(&mut b, "q4", "t1", "Please sign in to the label printer.", 42 * MIN);
+        assert!(other.0 != first && !other.1);
+        goes_on(&mut b, "", 43 * MIN);
+        let theirs = ask(&mut b, "q5", "t2", "Please confirm the price list for the spring sale.", 44 * MIN);
+        assert!(theirs.0 != first && !theirs.1);
+        // The user answered it: asked once more, it is a new question. So is one asked again hours later.
+        goes_on(&mut b, "Confirmed", 45 * MIN);
+        let after = ask(&mut b, "q6", "t2", "Please confirm the price list for the spring sale.", 50 * MIN);
+        assert!(after.0 != theirs.0 && !after.1);
+        goes_on(&mut b, "", 51 * MIN);
+        let late = ask(&mut b, "q7", "t2", "Please confirm the price list for the spring sale.", 51 * MIN + AGAIN_UNANSWERED_MS);
+        assert!(late.0 != after.0 && !late.1);
+    }
+
+    /// A session stands still at a prompt: asked again, even straight after
+    /// the last one was over, it is a new card, which the phone notifies
+    /// (by its id) and the Mac says. Only what a turn ended on may come back
+    /// as the same card untold (`unanswered_again`).
+    #[test]
+    fn a_prompt_asked_again_straight_away_is_a_new_card_and_told() {
+        let prompt = |id: &str| {
+            let tab = questions::Tab { title: "Permission".into(), question: "Do you want to proceed?".into(), options: vec![questions::Opt { label: "Yes".into(), key: "1".into(), ..Default::default() }], ..Default::default() };
+            let mut set = QuestionSet { id: id.into(), session: "t1".into(), name: "web".into(), kind: "claude-permission".into(), title: "Allow Bash: make labels?".into(), detail: "make labels".into(), tabs: vec![tab], ..Default::default() };
+            set.space = Some("Shop".into());
+            set.state.decision = crate::daemon::card::Decision::Escalated;
+            set
+        };
+        // How the first one was over: answered (nothing known, on its card, in its terminal), or it only stopped.
+        for (how, state, answer) in [("no answer known", State::Answered, ""), ("on its card", State::Answered, "Yes"), ("in its terminal", State::Answered, "in its terminal: Yes"), ("stopped", State::Stopped, "")] {
+            let mut b = Book::default();
+            let id = b.sync_questions(&asked_all(&[prompt("q1")]), &|_| state, MIN).fresh[0].clone();
+            b.claim_told(&id);
+            assert_eq!(b.sync_questions(&[], &|_| state, 2 * MIN).closed.len(), 1);
+            b.closed.last_mut().unwrap().answer = answer.into();
+            let again = b.sync_questions(&asked_all(&[prompt("q2")]), &|_| state, 3 * MIN).fresh;
+            assert_eq!(again.len(), 1, "{how}");
+            assert_ne!(again[0], id, "{how}: an id the phone has not seen");
+            assert!(!b.find(&again[0]).unwrap().told, "{how}");
+        }
     }
 
     /// 13 Nov: the brain raised "build the search layer?" for t12v, then

@@ -519,7 +519,12 @@ pub fn writeup(f: &Finding) -> String {
     let or = |t: &str, none: &str| if t.trim().is_empty() { none.to_string() } else { t.trim().to_string() };
     let places = if r.places.is_empty() { "- (not given)".to_string() } else { r.places.iter().map(|p| format!("- `{p}`")).collect::<Vec<_>>().join("\n") };
     let mut s = format!("# {}\n\n", r.title.trim());
-    s += &format!("Found {} by {} ({}) in the space \"{}\", while it worked on that space's own goal. Spun out by the tower ({}).\n\n", when(f.at), or(&r.session_name, &r.session), r.session, r.space, f.id);
+    if r.session.is_empty() && r.space.is_empty() {
+        // Found by the tower itself (its Claude Code watch): no session, no space.
+        s += &format!("Found {} by {}. Spun out by the tower ({}).\n\n", when(f.at), or(&r.session_name, "the tower"), f.id);
+    } else {
+        s += &format!("Found {} by {} ({}) in the space \"{}\", while it worked on that space's own goal. Spun out by the tower ({}).\n\n", when(f.at), or(&r.session_name, &r.session), r.session, r.space, f.id);
+    }
     if !f.follows.is_empty() {
         s += &format!(
             "## Found before\n\nThe same bug, or the same symptom, was found before as {} and spun out to the space \"{}\"{}, which has closed since: fixed for the cause found then, resolved, or left. This report is what was found now: check it against that one's fix first.\n\n",
@@ -602,6 +607,17 @@ pub fn fork_position(order: &[String], source: &str, new: &str) -> Option<usize>
     Some(if me < src { src + 1 } else { src + 2 })
 }
 
+/// The `space.move` that puts `new` right after `source` (its id and
+/// position), from `herdr-app ls` (`v`): Herdr's own order, every space in
+/// it (the planner's own too: `space.move` counts them all). None: nothing
+/// to move.
+pub fn fork_move(v: &Value, source: &str, new: &str) -> Option<(String, usize)> {
+    let list = crate::spaces::windows_all_from(v);
+    let order: Vec<String> = list.iter().map(|w| w.name.clone()).collect();
+    let to = fork_position(&order, source, new)?;
+    Some((list.iter().find(|w| w.name.eq_ignore_ascii_case(new.trim()))?.id.clone(), to))
+}
+
 /// The spun-out space `new` right after `source` in Herdr's window, and the
 /// link kept on its mission (`Mission::spun_from`). Says what it did.
 fn place_after(source: &str, new: &str) -> String {
@@ -614,14 +630,16 @@ fn place_after(source: &str, new: &str) -> String {
             m.spun_from = Some(source.to_string());
         }
     });
-    let Some(list) = crate::spaces::windows_open() else { return "Herdr's window didn't answer: not placed".into() };
-    let order: Vec<String> = list.iter().map(|w| w.name.clone()).collect();
-    let (Some(to), Some(me)) = (fork_position(&order, source, new), list.iter().find(|w| w.name.eq_ignore_ascii_case(new))) else {
+    let ls = std::process::Command::new(crate::config::herdr_app_bin()).arg("ls").stdin(std::process::Stdio::null()).output();
+    let Some(v) = ls.ok().and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok()).filter(|v| v["spaces"].is_array()) else {
+        return "Herdr's window didn't answer: not placed".into();
+    };
+    let Some((id, to)) = fork_move(&v, source, new) else {
         return format!("right after {source}");
     };
     let index = to.to_string();
     let ok = std::process::Command::new(crate::config::herdr_app_bin())
-        .args(["do", "space.move", "--id", &me.id, "--index", &index])
+        .args(["do", "space.move", "--id", &id, "--index", &index])
         .stdin(std::process::Stdio::null())
         .output()
         .is_ok_and(|o| o.status.success());
@@ -686,14 +704,19 @@ pub fn told_finder_dropped(f: &Finding) -> String {
 /// the panel, the phone and `tower finding queue`).
 pub fn told_user_line(f: &Finding, place: usize, why: &str) -> String {
     let title = f.report.title.trim().trim_end_matches('.');
-    format!("A bug {} found off its goal in {} waits in line for a space, number {place} ({why}): {title} ({}, {}).", or_name(&f.report), f.report.space, f.id, f.url)
+    format!("A bug {} found{} waits in line for a space, number {place} ({why}): {title} ({}, {}).", or_name(&f.report), found_in(&f.report), f.id, f.url)
 }
 
 /// The user's one line.
 pub fn told_user(f: &Finding) -> String {
     let title = f.report.title.trim().trim_end_matches('.');
     let before = if f.follows.is_empty() { String::new() } else { format!(" It was found before as {}, whose space \"{}\" has closed since.", f.follows, f.follows_space) };
-    format!("A bug {} found off its goal in {} is spun out to the new space \"{}\": {title} ({}).{before}", or_name(&f.report), f.report.space, f.spun_to, f.url)
+    format!("A bug {} found{} is spun out to the new space \"{}\": {title} ({}).{before}", or_name(&f.report), found_in(&f.report), f.spun_to, f.url)
+}
+
+/// " off its goal in <space>", or nothing for what the tower found itself (no space).
+fn found_in(r: &Report) -> String {
+    if r.space.trim().is_empty() { String::new() } else { format!(" off its goal in {}", r.space) }
 }
 
 fn or_name(r: &Report) -> String {
@@ -1409,6 +1432,21 @@ pub fn report(a: &Args, now: u64) -> Result<Value> {
     }
 }
 
+/// Files a finding the tower made itself (its Claude Code watch: no
+/// session found it, in no space) in book `p`, and writes it up beside it:
+/// always a new one (`Apart::all`: a report like an older one is another
+/// release's), to publish (`published`). `open`: as `file_apart` takes it.
+pub fn file_own(p: &Path, r: Report, now: u64, open: impl Fn(&str) -> bool) -> Result<Value> {
+    let filed = update_at(p, |b| file_apart(b, r, now, open, &Apart { all: true, from: vec![] }));
+    let (Filed::New(f) | Filed::Again(f)) = filed;
+    let dir = writeups_of(p);
+    std::fs::create_dir_all(&dir)?;
+    let md = dir.join(format!("{}.md", f.id));
+    std::fs::write(&md, writeup(&f))?;
+    Ok(json!({ "filed": "new", "id": f.id, "writeup": md, "title": f.report.title,
+        "next": format!("Publish {} as an HTML page Artifact (its words as they are), then run `tower finding published {} --url <its link>`: that opens its space.", md.display(), f.id) }))
+}
+
 // ---- opening spaces ----
 
 /// What opening a finding's space touches: Herdr, the sessions, the user
@@ -1709,7 +1747,8 @@ fn open_claimed(p: &Path, w: &mut dyn World, f: &Finding, now: u64) -> Result<Va
     let dir = writeups_of(p);
     let _ = std::fs::create_dir_all(&dir);
     let _ = std::fs::write(dir.join(format!("{}.md", f.id)), format!("{}\nArtifact: {}\n", writeup(&f), f.url));
-    let told = w.tell(&f.report.session, &told_finder(&f, false));
+    // (The tower's own findings have no session to tell.)
+    let told = !f.report.session.is_empty() && w.tell(&f.report.session, &told_finder(&f, false));
     // Whoever found it again before it opened: where it went.
     for addr in again_addresses(&f) {
         let _ = w.tell(&addr, &told_finder(&f, true));
@@ -2428,6 +2467,23 @@ mod tests {
         let mut f = b.findings[0].clone();
         f.again.push("s › first (t1pd)".into());
         assert_eq!(again_addresses(&f), ["t1pm"]);
+    }
+
+    /// Herdr's `space.move` counts every space in its window, the planner's
+    /// own too (which the tower lists as none of the user's): the position
+    /// is counted in Herdr's own list.
+    #[test]
+    fn a_spun_out_space_is_placed_by_herdrs_own_order_the_planners_space_counted() {
+        let sp = |id: &str, name: &str, terminal: Option<&str>| json!({ "id": id, "name": name, "tabs": [{ "id": format!("tb-{id}"), "terminals": [{ "terminal": "t1", "name": terminal }] }] });
+        let v = json!({ "spaces": [
+            sp("sp-plan", "planner: recipe-search", Some(crate::plans::PLANNER)),
+            sp("sp-src", "support", None),
+            sp("sp-b", "billing-report", None),
+            sp("sp-new", "support \u{203a} bug-x", None),
+        ]});
+        assert_eq!(fork_move(&v, "support", "support \u{203a} bug-x"), Some(("sp-new".into(), 3)), "third in Herdr's list: right after support");
+        assert_eq!(fork_move(&v, "support", "billing-report"), None, "right after it already");
+        assert_eq!(fork_move(&v, "nowhere", "support \u{203a} bug-x"), None);
     }
 
     #[test]

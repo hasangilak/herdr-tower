@@ -138,6 +138,11 @@ fn on_available_account(argv: Vec<String>) -> Vec<String> {
     if argv.first().map(String::as_str) != Some("claude") {
         return argv;
     }
+    // With Claude Code's switch to keep its advisor, when the tower has it: `tower start` in it asks for one by it.
+    crate::accounts::with_env(crate::accounts::session_env(false, config::advisor_kept()), on_account(argv))
+}
+
+fn on_account(argv: Vec<String>) -> Vec<String> {
     let (Ok(list), Some(cca)) = (crate::accounts::list(), crate::accounts::cca_bin()) else { return argv };
     match (list.first(), crate::failover::first_available(&list, crate::history::now_ms())) {
         (Some(first), Some(other)) if first.name != other => {
@@ -210,18 +215,29 @@ pub fn trust_reply(text: &str) -> Option<bool> {
 /// The keys that pick its yes (`yes`) or its no on a folder-trust question
 /// on screen ("Yes, I trust this folder" / "No, exit"), from where its
 /// cursor is. None: no such question shows.
+///
+/// Only the dialog at the bottom of the screen counts: from its cursor up to
+/// the rule over it (no rule: the whole screen). The conversation above it
+/// is no question: its prompts start with `❯` too, and one may start with
+/// "yes" and speak of trust. Read whole, a screen with Claude Code's account
+/// dialog under such a conversation gave keys that `settle` pressed into
+/// that dialog.
 pub fn trust_keys(screen: &str, yes: bool) -> Option<Vec<&'static str>> {
-    let lower = screen.to_lowercase();
-    if !lower.contains("trust") {
+    let all: Vec<&str> = screen.lines().collect();
+    let cursor_on = |l: &str| l.trim_start().starts_with(['❯', '›', '>']);
+    let rule = |l: &str| l.trim().chars().count() > 10 && l.trim().chars().all(|c| matches!(c, '─' | '━' | '▔' | '╌' | '-'));
+    let last_cursor = all.iter().rposition(|l| cursor_on(l))?;
+    let top = all[..last_cursor].iter().rposition(|l| rule(l)).map_or(0, |i| i + 1);
+    let lines = &all[top..];
+    if !lines.iter().any(|l| l.to_lowercase().contains("trust")) {
         return None;
     }
-    let lines: Vec<&str> = screen.lines().collect();
     // An option's words, past its cursor and its number ("❯ 1. Yes, …").
     let option = |l: &str| {
         let l = l.trim_start().trim_start_matches(['❯', '›', '>']).trim_start();
         l.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == ')').trim_start().to_lowercase()
     };
-    let yes = lines.iter().position(|l| {
+    let yes = lines.iter().rposition(|l| {
         let l = option(l);
         if yes {
             l.starts_with("yes") && (l.contains("trust") || l.contains("proceed") || l.contains("allow"))
@@ -229,13 +245,13 @@ pub fn trust_keys(screen: &str, yes: bool) -> Option<Vec<&'static str>> {
             l.starts_with("no") && (l.contains("exit") || l.contains("trust") || l.contains("quit"))
         }
     })?;
-    let cursor =
-        lines.iter().position(|l| l.trim_start().starts_with('❯') || l.trim_start().starts_with('›') || l.trim_start().starts_with('>'));
-    match cursor {
-        Some(c) if c < yes => Some(std::iter::repeat_n("down", yes - c).chain(["enter"]).collect()),
-        Some(c) if c > yes => Some(std::iter::repeat_n("up", c - yes).chain(["enter"]).collect()),
-        _ => Some(vec!["enter"]),
-    }
+    // Its cursor: the dialog's, the last on the screen.
+    let cursor = last_cursor - top;
+    Some(match cursor.cmp(&yes) {
+        std::cmp::Ordering::Less => std::iter::repeat_n("down", yes - cursor).chain(["enter"]).collect(),
+        std::cmp::Ordering::Greater => std::iter::repeat_n("up", cursor - yes).chain(["enter"]).collect(),
+        std::cmp::Ordering::Equal => vec!["enter"],
+    })
 }
 
 /// A brain to hand something to.
@@ -769,5 +785,35 @@ mod tests {
         let screen = " Do you trust the files in this folder?\n ❯ 1. Yes, proceed\n   2. No, exit";
         assert_eq!(trust_answer(screen), Some(vec!["enter"]));
         assert_eq!(trust_answer("Welcome to Claude Code"), None);
+    }
+
+    /// Only the dialog at the bottom of the screen is read. After a move to
+    /// another account `settle` looks at a resumed session whose
+    /// conversation is on screen above the dialog, and its prompts start
+    /// with `❯` too. Read whole, the account dialog under prompts like these
+    /// gave four downs and an Enter, which press "Change login", or "Copy …
+    /// and continue" and then its "Continue".
+    #[test]
+    fn only_the_dialog_at_the_bottom_is_a_trust_question() {
+        let talk = "❯ fix the folder check\n\n⏺ Done: it reads the folder first.\n\n❯ yes, allow it to trust its own folders\n\n⏺ Done.\n\n";
+        let rule = "▔".repeat(60);
+        let account = format!(
+            "{talk}{rule}\n  This session belongs to another account\n\n  Started as    another account\n  Logged in as  user@example.com\n\n  ❯ Exit Claude Code\n    Change login\n    Copy to user@example.com and continue\n\n  enter to confirm · esc to exit\n"
+        );
+        assert_eq!(trust_keys(&account, true), None);
+        assert_eq!(trust_keys(&account, false), None);
+        let confirm = format!(
+            "{talk}{rule}\n  Copy this session to user@example.com?\n\n  Continuing this conversation in a new account shares its history with that account.\n\n    Continue\n  ❯ Go Back\n\n  enter to confirm · esc to cancel\n"
+        );
+        assert_eq!(trust_answer(&confirm), None);
+        // A trust question under the same conversation: its own cursor and options.
+        let trust = format!(
+            "{talk}{}\n Accessing workspace:\n\n /w/shop\n\n Quick safety check: Is this a project you created or one you trust?\n\n ❯ No, exit\n   Yes, I trust this folder\n\n enter to confirm · esc to cancel\n",
+            "─".repeat(60)
+        );
+        assert_eq!(trust_answer(&trust), Some(vec!["down", "enter"]));
+        assert_eq!(trust_keys(&trust, false), Some(vec!["enter"]));
+        // A prompt that only quotes the question is none.
+        assert_eq!(trust_answer(&format!("{talk}{}\n❯ \n{}\n", "─".repeat(60), "─".repeat(60))), None);
     }
 }

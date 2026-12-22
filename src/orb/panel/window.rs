@@ -31,11 +31,12 @@
 
 use std::collections::{HashMap, HashSet};
 
-use gpui::{AnyElement, App, Context, FontWeight, SharedString, Window, div, prelude::*, px, rgb, rgba};
+use gpui::{AnyElement, App, Context, FontWeight, SharedString, Window, div, prelude::*, px};
+use crate::orb::look::{self, rgb, rgba};
 use gpui_kit::component::{h_flex, v_flex};
 
 use super::home::{LINE, SOFT, bay_label, cstat, mbtn, minimize_mark, sign, tg};
-use super::{CYAN, Panel, cli, glass, launch, projects, record, space};
+use super::{CYAN, Panel, cli, glass, launch, projects, record, space, worst};
 use crate::history;
 use crate::orb::model::{self, Decision, Missions};
 use crate::orb::nav::{Scope, Side};
@@ -51,6 +52,8 @@ const TALK_MIN_W: f32 = 280.0;
 const PANE_PAD: f32 = 36.0;
 /// The queue's column beside the missions (of the 688 the pane has).
 const QUEUE_W: f32 = 350.0;
+/// From this width a view has two columns.
+pub(super) const TWO_COLUMNS: f32 = QUEUE_W + 22.0 + 300.0;
 /// The pane is laid out in two columns from this width (All spaces' queue
 /// beside its missions, Settings' cards two by two), else in one.
 pub(super) const TWO_COLS_W: f32 = 700.0;
@@ -546,6 +549,7 @@ impl Panel {
     pub(super) fn nav_to(&mut self, to: Scope, cx: &mut Context<Self>) {
         self.tower.update(cx, |t, cx| {
             t.nav.go(to);
+            t.deck.look_away();
             cx.notify();
         });
         cx.notify();
@@ -887,6 +891,9 @@ impl Panel {
             }
             f.settings_scroll.clone()
         });
+        let scroll = scroll.or_else(|| (matches!(scope, Scope::All) && !crate::orb::look::before()).then(|| self.day.scroll.clone()));
+        let of_space = self.day.space_scroll(scope.space().filter(|_| !crate::orb::look::before()));
+        let scroll = scroll.or(of_space);
         let scroll = scroll.or_else(|| self.full.as_ref().filter(|_| matches!(scope, Scope::New)).map(|f| f.launch_scroll.clone()));
         let pane = div()
             .id(SharedString::from(format!("pane-{}", scope_key(&scope))))
@@ -954,6 +961,10 @@ impl Panel {
         let g = glass();
         let here = scope.side();
         let status = self.status_el(all, missions, cx);
+        let calm = {
+            let t = self.tower.read(cx);
+            t.starting.is_none() && !matches!(t.phase(), "off" | "listening" | "armed")
+        };
         let yours = model::yours(&model::main_queue(all, &missions.muted()));
         let item = |id: SharedString, mark: AnyElement, name: &str, small: String, on: bool| {
             h_flex()
@@ -982,7 +993,7 @@ impl Panel {
             n => sign(model::Chip::Yours(n), 22.0, "side-all"),
         };
         let mut list = v_flex().w_full().gap(px(2.0)).child(
-            item("side-all".into(), all_mark, "All spaces", "the main tower".into(), here == Side::All)
+            item("side-all".into(), all_mark, "All spaces", if crate::orb::look::before() { "the main tower".into() } else { String::new() }, here == Side::All)
                 .on_click(cx.listener(|this, _, _, cx| this.nav_to(Scope::All, cx))),
         );
         if !missions.open.is_empty() {
@@ -1097,8 +1108,9 @@ impl Panel {
             }
         }
         // Bugs waiting for a space of their own: one line, to All, where they are
-        // listed (and paused or played).
-        if !missions.line.queued.is_empty() || missions.line.paused {
+        // listed (and paused or played). (All spaces has the same line itself.)
+        let there = matches!(scope, Scope::All) && !crate::orb::look::before();
+        if (!missions.line.queued.is_empty() || missions.line.paused) && !there {
             let n = missions.line.queued.len();
             list = list.child(
                 h_flex()
@@ -1162,7 +1174,8 @@ impl Panel {
                             // Into the orb, kept as it is (as Esc, or a click on the orb, does); the orb brings it back.
                             .child(minimize_mark("minimize-full").on_click(cx.listener(|this, _, window, cx| crate::orb::minimize_full(&this.tower.clone(), window, cx)))),
                     )
-                    .child(div().text_size(px(12.5)).text_color(g.muted).child(status))
+                    // (The count is on All spaces' row, and is that view's title.)
+                    .when(crate::orb::look::before() || !calm, |el| el.child(div().text_size(px(12.5)).text_color(g.muted).child(status)))
                     .children(hint),
             )
             .child(div().id("side-list").flex_1().min_h_0().overflow_y_scroll().child(list))
@@ -1182,6 +1195,9 @@ impl Panel {
     /// Every space (W1 to W4): the queue, most waiting work first, beside
     /// the open spaces as missions.
     fn all_view(&mut self, all: &[Decision], missions: &Missions, cx: &mut Context<Self>) -> (AnyElement, Vec<AnyElement>) {
+        if !crate::orb::look::before() {
+            return self.day_view(all, missions, cx);
+        }
         let g = glass();
         let mut sub = vec![format!("{} open", missions.open.len())];
         if !missions.quiet.is_empty() {
@@ -1217,7 +1233,7 @@ impl Panel {
                 .into_any_element();
             let mut under = vec![];
             if !about.is_empty() {
-                under.push(div().text_size(px(13.0)).line_height(px(18.0)).text_color(g.muted).line_clamp(2).child(about).into_any_element());
+                under.push(div().text_size(px(13.0)).line_height(px(18.0)).text_color(g.muted).map(look::lines(2)).child(about).into_any_element());
             }
             under.push(
                 div()
@@ -1255,7 +1271,8 @@ impl Panel {
         // What waits to go to a session, any space's: beside the queue, not in the conversation.
         let pending = self.waiting_to_send(None, cx);
         let waiting = self.waiting_bay(&pending, true, cx).map(|b| div().pt(px(12.0)).child(b));
-        let queue_col = v_flex().gap(px(10.0)).child(bay_label("Your queue · most waiting work first")).children(cards).children(held).children(waiting);
+        let label = self.queue_label(if crate::orb::look::before() { "Your queue · most waiting work first" } else { "Needs you" }, cx);
+        let queue_col = v_flex().gap(px(10.0)).child(label).children(cards).children(held).children(waiting);
         let mut missions_col = v_flex().min_w_0().gap(px(8.0)).child(bay_label("Missions")).child(v_flex().gap(px(2.0)).children(rows));
         // Bugs found off a goal that wait for a space of their own, under the missions.
         if let Some(line) = self.bug_line(&missions.line, cx) {
@@ -1266,6 +1283,56 @@ impl Panel {
             h_flex().w_full().gap(px(22.0)).items_start().child(queue_col.w(px(QUEUE_W)).flex_none()).child(missions_col.flex_1()).into_any_element()
         } else {
             v_flex().w_full().gap(px(22.0)).child(queue_col.w_full()).child(missions_col.w_full()).into_any_element()
+        };
+        (head, vec![cols])
+    }
+
+    /// All spaces: what needs you, what is moving, what got finished, as the
+    /// panel has it; side by side when both have room. The tower's own lines
+    /// (what waits to be sent, bugs that wait for a space) are folded under it.
+    fn day_view(&mut self, all: &[Decision], missions: &Missions, cx: &mut Context<Self>) -> (AnyElement, Vec<AnyElement>) {
+        let (title, line) = self.head_words(all, missions, cx);
+        let head = h_flex()
+            .w_full()
+            .gap(px(16.0))
+            .items_start()
+            .child(v_flex().flex_1().min_w_0().child(title).child(line))
+            .child(mbtn("new-space", "+ New space", false, None).on_click(cx.listener(|this, _, _, cx| this.nav_to(Scope::New, cx))))
+            .into_any_element();
+        let queue = model::main_queue(all, &missions.muted());
+        let cards = match self.off_items(cx) {
+            Some(off) => off,
+            None => self.queue_items(&queue, true, &|_| String::new(), "", cx),
+        };
+        let muted = missions.muted();
+        let held: Vec<Decision> = self.held_decisions(cx).into_iter().filter(|d| !d.muted && !muted.iter().any(|m| d.in_space(m))).collect();
+        let held = self.held_bay(&held, cx);
+        let mut day: Vec<AnyElement> = vec![];
+        day.extend(self.standing_bay(missions, cx));
+        day.extend(self.moving_bay(missions, cx));
+        day.extend(self.finished_bay(cx));
+        if day.is_empty() && missions.open.is_empty() {
+            day.push(div().px(px(4.0)).text_size(px(14.0)).line_height(px(20.0)).text_color(glass().muted).child("Nothing is going on. Say or type what you want done, and the tower opens a space for it.").into_any_element());
+        }
+        let mut folds: Vec<AnyElement> = vec![];
+        let pending = self.waiting_to_send(None, cx);
+        if let Some(inside) = self.waiting_bay(&pending, true, cx) {
+            folds.push(self.folded("fold:sends", worst::sends(&pending), inside, cx));
+        }
+        if let Some(inside) = self.bug_line(&missions.line, cx) {
+            folds.push(self.folded("fold:bugs", worst::bugs(&missions.line), inside, cx));
+        }
+        if !folds.is_empty() {
+            day.push(v_flex().w_full().gap(px(4.0)).children(folds).into_any_element());
+        }
+        let pane_w = self.full.as_ref().map(|f| f.pane_w).unwrap_or(900.0);
+        let some = !cards.is_empty() || held.is_some();
+        let queue_col = v_flex().gap(px(10.0)).children(cards).children(held);
+        let day_col = v_flex().min_w_0().gap(px(20.0)).children(day);
+        let cols = match () {
+            _ if !some => day_col.w_full().max_w(px(760.0)).into_any_element(),
+            _ if pane_w >= TWO_COLUMNS => h_flex().w_full().gap(px(22.0)).items_start().child(queue_col.flex_1().min_w_0()).child(day_col.flex_1()).into_any_element(),
+            _ => v_flex().w_full().gap(px(20.0)).child(queue_col.w_full()).child(day_col.w_full()).into_any_element(),
         };
         (head, vec![cols])
     }
@@ -1298,11 +1365,11 @@ impl Panel {
                 .text_color(g.muted)
                 .child(place.to_string())
                 .into_any_element();
-            let title = div().min_w_0().text_size(px(14.0)).line_height(px(18.0)).line_clamp(2).child(q.title.clone()).into_any_element();
+            let title = div().min_w_0().text_size(px(14.0)).line_height(px(18.0)).map(look::lines(2)).child(q.title.clone()).into_any_element();
             let mut under = vec![div().text_size(px(12.0)).line_height(px(16.0)).text_color(g.faint).truncate().child(q.line(now)).into_any_element()];
             if !q.error.is_empty() {
                 let said = if q.stuck { format!("Didn’t open three times, so it waits for First: {}", q.error) } else { format!("Didn’t open last time: {}", q.error) };
-                under.push(div().text_size(px(12.0)).line_height(px(16.0)).text_color(g.faint).line_clamp(2).child(said).into_any_element());
+                under.push(div().text_size(px(12.0)).line_height(px(16.0)).text_color(g.faint).map(look::lines(2)).child(said).into_any_element());
             }
             let (bump_id, drop_id, url) = (id.clone(), id.clone(), q.url.clone());
             let mut acts = h_flex().gap(px(6.0)).pt(px(4.0));

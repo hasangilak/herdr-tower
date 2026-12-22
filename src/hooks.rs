@@ -301,6 +301,7 @@ pub fn agent_event(app: &str, terminal: &str, v: &Value) -> Option<crate::daemon
         at_ms: crate::history::now_ms(),
         error: if event == "stop-failed" { v["error"].as_str().unwrap_or("").to_string() } else { String::new() },
         pid: agent_pid(),
+        forked_from: String::new(),
     })
 }
 

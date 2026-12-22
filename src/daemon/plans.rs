@@ -1180,22 +1180,220 @@ mod tests {
         let labels: Vec<&str> = args.iter().enumerate().filter(|(i, _)| *i > 0 && args[i - 1] == "--label").map(|(_, a)| a.as_str()).collect();
         assert_eq!(labels, ["tower.role=planner", "tower.plan=p7"]);
         assert!(crate::brain::brain_of(&json!({ "name": plans::PLANNER, "labels": { "herdr.space": "sp1", "where": "M5 Pro / planner: watchlist-filter" } })).is_some(), "in a tab still the tower's own, never a session of the space");
-        // Its tab: in the space the window shows (the one it is planned from: the space planned isn't there yet).
+        // Its tab: in the space planned when Herdr has it, else a space of its own (see `drive`).
         let w = |id: &str, name: &str, active: bool| crate::spaces::Window { id: id.into(), name: name.into(), folder: String::new(), machine: None, active };
         let windows = vec![w("sp1", "M5 Pro", true), w("sp2", "sandbox", false)];
-        let shown = |id: &str| (id == "sp1").then(|| "tb-chat".to_string());
-        let t = plans::planner_tab("watchlist-filter", "t9", &windows, &shown).unwrap();
-        assert_eq!((t.space.as_str(), t.name.as_str()), ("sp1", "planner: watchlist-filter"));
-        let words: Vec<String> = t.steps.iter().map(|s| s.join(" ")).collect();
-        assert_eq!(words, ["terminal.keep --terminal t9 --place tab", "tab.rename --id tab --name planner: watchlist-filter", "tab.select --id tb-chat"], "the tab the user had stays shown");
-        // The space planned is there already: in it, and the window back where it was.
-        let t = plans::planner_tab("Sandbox", "t9", &windows, &shown).unwrap();
-        let words: Vec<String> = t.steps.iter().map(|s| s.join(" ")).collect();
-        assert_eq!(t.space_name, "sandbox");
-        assert_eq!(words, ["space.select --id sp2", "terminal.keep --terminal t9 --place tab", "tab.rename --id tab --name planner: Sandbox", "space.select --id sp1"]);
+        let t = plans::planner_tab("watchlist-filter", "t9", "/w/plans/p7", &windows).unwrap();
+        assert_eq!((t.space, t.space_name.as_str(), t.name.as_str(), t.address.as_str(), t.dir.as_str()), (None, "planner: watchlist-filter", "planner: watchlist-filter", "t9", "/w/plans/p7"));
+        let t = plans::planner_tab("Sandbox", "t9", "/w/plans/p7", &windows).unwrap();
+        assert_eq!((t.space.as_deref(), t.space_name.as_str(), t.name.as_str()), (Some("sp2"), "sandbox", "planner: Sandbox"));
         // Herdr's window isn't open: no tab (it runs as before).
-        assert!(plans::planner_tab("x", "t9", &[], &shown).is_none());
+        assert!(plans::planner_tab("x", "t9", "/w/plans/p7", &[]).is_none());
         assert_eq!(plans::planner_tab_name(""), "planner");
+        // Where a terminal's tab is, in `herdr-app ls`.
+        let ls = json!({ "spaces": [
+            { "id": "sp1", "tabs": [{ "id": "tb1", "terminals": [{ "terminal": "t1" }] }] },
+            { "id": "sp2", "tabs": [{ "id": "tb2", "terminals": [] }, { "id": "adopt:tb:t9", "terminals": [{ "terminal": "t8" }, { "terminal": "t9" }] }] },
+        ]});
+        assert_eq!(plans::tab_of(&ls, "t9"), Some(("sp2".into(), "adopt:tb:t9".into())));
+        assert_eq!(plans::tab_of(&ls, "t7"), None);
+    }
+
+    /// Herdr, as far as the planner's tab goes (as probed, 2026-12-18): a
+    /// running terminal labelled `herdr.space=<id>` is adopted as a tab of
+    /// that space a moment later, the window left as it is; `space.new
+    /// --focus false` leaves the window as it is; a space goes with its last
+    /// tab; `terminal.park` takes the tab away (the terminal runs on).
+    struct FakeHerdr {
+        shown: String,
+        /// (space id, tab ids).
+        spaces: Vec<(String, Vec<String>)>,
+        calls: Vec<String>,
+        /// The planner's `herdr.space` label.
+        label: Option<String>,
+        /// Where Herdr put the planner's tab (seen after `adopt_after` looks).
+        tab: Option<(String, String)>,
+        looks: std::cell::Cell<usize>,
+        adopt_after: usize,
+        /// Herdr never adopts it.
+        adopt_never: bool,
+        /// Herdr adopts it into this space instead.
+        adopt_into: Option<String>,
+        new_says_space: bool,
+        label_fails: bool,
+        rename_fails: bool,
+        parked: bool,
+    }
+
+    impl FakeHerdr {
+        fn new(shown: &str) -> FakeHerdr {
+            let spaces = vec![(shown.to_string(), vec!["tb-work".to_string()]), ("sp2".into(), vec!["tb-other".into()])];
+            FakeHerdr {
+                shown: shown.into(),
+                spaces,
+                calls: vec![],
+                label: None,
+                tab: None,
+                looks: Default::default(),
+                adopt_after: 0,
+                adopt_never: false,
+                adopt_into: None,
+                new_says_space: true,
+                label_fails: false,
+                rename_fails: false,
+                parked: false,
+            }
+        }
+
+        fn tabs(&self, space: &str) -> Option<Vec<String>> {
+            self.spaces.iter().find(|(id, _)| id == space).map(|(_, t)| t.clone())
+        }
+
+        fn close(&mut self, tab: &str) {
+            for (_, tabs) in self.spaces.iter_mut() {
+                tabs.retain(|t| t != tab);
+            }
+            self.spaces.retain(|(_, tabs)| !tabs.is_empty());
+            if self.tab.as_ref().is_some_and(|(_, t)| t == tab) {
+                self.tab = None;
+            }
+        }
+
+        /// Nothing moved the window, nor gave the planner a tab by showing a space.
+        fn window_untouched(&self) -> bool {
+            !self.calls.iter().any(|c| c.starts_with("space.select") || c.starts_with("terminal.keep") || c.starts_with("tab.select"))
+        }
+    }
+
+    impl plans::PlannerHands for FakeHerdr {
+        fn herdr(&mut self, args: &[String]) -> Result<Value> {
+            self.calls.push(args.join(" "));
+            let arg = |flag: &str| args.iter().position(|a| a == flag).map(|i| args[i + 1].clone()).unwrap_or_default();
+            match args[0].as_str() {
+                "space.new" => {
+                    self.spaces.push(("sp-made".into(), vec!["tb-shell".into()]));
+                    assert_eq!(arg("--focus"), "false", "the window is left as it is");
+                    Ok(if self.new_says_space { json!({ "space": "sp-made", "tab": "tb-shell", "terminal": "t-shell" }) } else { json!({ "tab": "tb-shell" }) })
+                }
+                "space.select" => {
+                    self.shown = arg("--id");
+                    Ok(json!({ "ok": true }))
+                }
+                "tab.rename" if self.rename_fails => bail!("no such tab"),
+                "terminal.park" => {
+                    if let Some((_, tab)) = self.tab.clone() {
+                        self.close(&tab);
+                    }
+                    self.parked = true;
+                    Ok(json!({ "pending": true }))
+                }
+                "tab.close" => {
+                    self.close(&arg("--id"));
+                    Ok(json!({ "ok": true }))
+                }
+                _ => Ok(json!({ "ok": true })),
+            }
+        }
+
+        fn label(&mut self, address: &str, kv: &str) -> Result<()> {
+            self.calls.push(format!("label {address} {kv}"));
+            if self.label_fails {
+                bail!("no terminal {address}");
+            }
+            let (k, v) = kv.split_once('=').unwrap();
+            assert_eq!(k, plans::LABEL_HERDR_SPACE);
+            if v.is_empty() {
+                self.label = None;
+                return Ok(());
+            }
+            self.label = Some(v.to_string());
+            let into = self.adopt_into.clone().unwrap_or_else(|| v.to_string());
+            if !self.adopt_never
+                && let Some((_, tabs)) = self.spaces.iter_mut().find(|(id, _)| *id == into)
+            {
+                let tab = format!("adopt:tb:{address}");
+                tabs.push(tab.clone());
+                self.tab = Some((into, tab));
+            }
+            Ok(())
+        }
+
+        fn tab_of(&self, _address: &str) -> Option<(String, String)> {
+            self.looks.set(self.looks.get() + 1);
+            self.tab.clone().filter(|_| self.looks.get() > self.adopt_after)
+        }
+
+        fn pause(&self) {}
+    }
+
+    /// 2026-12-18: a plan for a new space had its planner's tab put in the
+    /// space the window showed, an existing space of other work; and giving
+    /// a tab showed the space it went in for a while, where keys typed
+    /// meanwhile could go.
+    #[test]
+    fn a_new_spaces_planner_gets_a_space_of_its_own_never_the_one_the_window_shows() {
+        let w = |id: &str, name: &str, active: bool| crate::spaces::Window { id: id.into(), name: name.into(), folder: String::new(), machine: None, active };
+        let windows = vec![w("sp-work", "billing-report", true), w("sp2", "sandbox", false)];
+        let t = plans::planner_tab("recipe-search", "t9", "/w/plans/p3", &windows).unwrap();
+        let drive = |h: &mut FakeHerdr| plans::drive(&t, h, 3);
+        let work = Some(vec!["tb-work".to_string()]);
+        let mut h = FakeHerdr::new("sp-work");
+        let notes = drive(&mut h).unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(h.tab, Some(("sp-made".into(), "adopt:tb:t9".into())), "its tab in the space made for it: {:?}", h.calls);
+        assert_eq!(h.tabs("sp-work"), work, "the space the user looks at is as it was");
+        assert_eq!(h.tabs("sp-made"), Some(vec!["adopt:tb:t9".to_string()]), "its shell closed: the space goes with the planner's tab");
+        assert!(h.window_untouched() && h.shown == "sp-work", "never shown for it: {:?}", h.calls);
+        assert_eq!(
+            h.calls,
+            [
+                "space.new --name planner: recipe-search --focus false --folder /w/plans/p3",
+                "label t9 herdr.space=sp-made",
+                "tab.rename --id adopt:tb:t9 --name planner: recipe-search",
+                "tab.close --id tb-shell --confirmed true",
+            ]
+        );
+        // Herdr adopts it a moment later: looked for again.
+        let mut h = FakeHerdr::new("sp-work");
+        h.adopt_after = 2;
+        drive(&mut h).unwrap();
+        assert_eq!((h.tab.clone().map(|t| t.0), h.looks.get()), (Some("sp-made".into()), 3));
+        // Never: the label off, the space made for it gone.
+        let mut h = FakeHerdr::new("sp-work");
+        h.adopt_never = true;
+        assert!(drive(&mut h).is_err());
+        assert_eq!((h.looks.get(), h.label.clone(), h.tabs("sp-made"), h.tabs("sp-work")), (3, None, None, work.clone()), "{:?}", h.calls);
+        // In another space (the one the user looks at): taken away again.
+        let mut h = FakeHerdr::new("sp-work");
+        h.adopt_into = Some("sp-work".into());
+        assert!(drive(&mut h).is_err());
+        assert!(h.parked && h.tab.is_none() && h.label.is_none(), "{:?}", h.calls);
+        assert_eq!((h.tabs("sp-work"), h.tabs("sp-made")), (work.clone(), None));
+        // Herdr made a space but didn't say which: its shell closed, no label.
+        let mut h = FakeHerdr::new("sp-work");
+        h.new_says_space = false;
+        assert!(drive(&mut h).is_err());
+        assert!(h.tabs("sp-made").is_none() && h.label.is_none() && !h.calls.iter().any(|c| c.starts_with("label")), "{:?}", h.calls);
+        // The label can't be set: the space made for it goes.
+        let mut h = FakeHerdr::new("sp-work");
+        h.label_fails = true;
+        assert!(drive(&mut h).is_err());
+        assert!(h.tabs("sp-made").is_none() && h.tab.is_none(), "{:?}", h.calls);
+        // The rename fails: its tab stays, and that is said.
+        let mut h = FakeHerdr::new("sp-work");
+        h.rename_fails = true;
+        assert_eq!(drive(&mut h).unwrap().len(), 1);
+        assert_eq!(h.tabs("sp-made"), Some(vec!["adopt:tb:t9".to_string()]));
+        // A plan for a space there is: its tab there, no space made, nothing closed.
+        let t = plans::planner_tab("sandbox", "t9", "/w/plans/p3", &windows).unwrap();
+        let mut h = FakeHerdr::new("sp-work");
+        plans::drive(&t, &mut h, 3).unwrap();
+        assert_eq!(h.calls, ["label t9 herdr.space=sp2", "tab.rename --id adopt:tb:t9 --name planner: sandbox"]);
+        assert_eq!((h.tabs("sp2"), h.shown.as_str()), (Some(vec!["tb-other".to_string(), "adopt:tb:t9".to_string()]), "sp-work"));
+        let mut h = FakeHerdr::new("sp-work");
+        h.adopt_never = true;
+        assert!(plans::drive(&t, &mut h, 3).is_err());
+        assert_eq!((h.label.clone(), h.tabs("sp2")), (None, Some(vec!["tb-other".to_string()])), "the space planned is left as it was");
     }
 
     #[test]
@@ -1659,62 +1857,49 @@ mod tests {
 
 /// Starts the planner of `p` in a hidden Herdr terminal: its folder written
 /// first. Returns its address.
-/// The tab each of Herdr's spaces shows now, by the space's id (`herdr-app ls`).
-fn shown_tabs() -> std::collections::HashMap<String, String> {
-    let out = std::process::Command::new(config::herdr_app_bin()).arg("ls").stdin(std::process::Stdio::null()).output();
-    let v: Value = out.ok().and_then(|o| serde_json::from_slice(&o.stdout).ok()).unwrap_or_default();
-    v["spaces"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|s| Some((s["id"].as_str()?.to_string(), s["tabs"].as_array()?.iter().find(|t| t["active"] == true)?["id"].as_str()?.to_string())))
-        .collect()
-}
+/// Herdr, as `plans::drive` drives it for the planner's tab.
+struct RealHands;
 
-/// Gives the planner's hidden terminal a tab (`plans::planner_tab`), once
-/// it runs. Herdr is driven by its own commands, never by keys: the
-/// planner's name, labels and address stay as they were, so the tower
-/// reads and writes it as before.
-fn show_planner(p: &Plan, address: &str) -> Result<Option<plans::PlannerTab>> {
-    let planned = p.draft["space"].as_str().unwrap_or("");
-    let tabs = shown_tabs();
-    let Some(t) = plans::planner_tab(planned, address, &crate::spaces::windows(), &|id| tabs.get(id).cloned()) else { return Ok(None) };
-    let herdr = |args: &[String]| -> Result<Value> {
+impl plans::PlannerHands for RealHands {
+    fn herdr(&mut self, args: &[String]) -> Result<Value> {
         let o = std::process::Command::new(config::herdr_app_bin()).arg("do").args(args).stdin(std::process::Stdio::null()).output()?;
         let v: Value = serde_json::from_slice(&o.stdout).unwrap_or_default();
         match v.get("error") {
             Some(e) => bail!("herdr-app {}: {}", args.first().map(String::as_str).unwrap_or(""), e.as_str().unwrap_or("")),
             None => Ok(v),
         }
-    };
-    let mut tab = String::new();
-    for step in &t.steps {
-        let step: Vec<String> = step.iter().map(|a| if a == "tab" && !tab.is_empty() { tab.clone() } else { a.clone() }).collect();
-        if step[0] == "terminal.keep" {
-            // Herdr knows the terminal once it runs (a moment after `hc run`).
-            let mut last = None;
-            for _ in 0..20 {
-                match herdr(&step) {
-                    Ok(v) => {
-                        tab = v["tab"].as_str().unwrap_or("").to_string();
-                        last = None;
-                        break;
-                    }
-                    Err(e) => last = Some(e),
-                }
-                thread::sleep(Duration::from_millis(250));
-            }
-            if let Some(e) = last {
-                return Err(e);
-            }
-            continue;
+    }
+
+    fn label(&mut self, address: &str, kv: &str) -> Result<()> {
+        let out = hc::run(&["label", address, kv])?;
+        if out.code != 0 {
+            bail!("hc label: {}{}", out.stderr.trim(), out.stdout.trim());
         }
-        if step[0] == "tab.rename" && tab.is_empty() {
-            continue;
-        }
-        if let Err(e) = herdr(&step) {
-            eprintln!("[plans] {}: {e:#}", p.id);
-        }
+        Ok(())
+    }
+
+    fn tab_of(&self, address: &str) -> Option<(String, String)> {
+        let out = std::process::Command::new(config::herdr_app_bin()).arg("ls").stdin(std::process::Stdio::null()).output().ok()?;
+        plans::tab_of(&serde_json::from_slice(&out.stdout).ok()?, address)
+    }
+
+    fn pause(&self) {
+        thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// Gives the planner's hidden terminal a tab (`plans::planner_tab`), once
+/// it runs. Herdr is driven by its own commands and the terminal's labels,
+/// never by keys, and the window is never moved for it: the planner's
+/// name, labels and address stay as they were, so the tower reads and
+/// writes it as before.
+fn show_planner(p: &Plan, address: &str) -> Result<Option<plans::PlannerTab>> {
+    let planned = p.draft["space"].as_str().unwrap_or("");
+    // All of Herdr's spaces: one planned may be a planner's own (never taken: see `planner_tab`).
+    let Some(t) = plans::planner_tab(planned, address, &p.dir, &crate::spaces::windows_all()) else { return Ok(None) };
+    // Herdr adopts the terminal a moment after the label (and knows it a moment after `hc run`): 5 s at most.
+    for note in plans::drive(&t, &mut RealHands, 20)? {
+        eprintln!("[plans] {}: {note}", p.id);
     }
     Ok(Some(t))
 }

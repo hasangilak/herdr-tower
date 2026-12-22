@@ -1195,10 +1195,18 @@ pub fn auto_path(pr: &Pr, on: bool) -> Path {
         // No plan: its session's own checks, reported with evidence (`tower validate`).
         // (Waited for while its session is on it; once its turn on it ended without one, the user's,
         // until its session reports them: a waiting PR is hidden from the queue, and this may never come.)
-        None if unplanned && !pr.waiting => return Path::Waits("its session to report how it validated it (tower validate)".into()),
-        Some(v) if unplanned && v.checks.is_empty() && !pr.waiting => return Path::Waits("its session to report how it validated it (tower validate)".into()),
-        None if unplanned => return yours("its session hasn't reported how it validated it (tower validate)"),
-        Some(v) if unplanned && v.checks.is_empty() => return yours("its session hasn't reported how it validated it (tower validate)"),
+        // Once it was asked, its answer is waited for too, a few minutes at most (`Prs::validation_waited`).
+        v if unplanned && v.as_ref().is_none_or(|v| v.checks.is_empty()) => {
+            // Only where the answer decides it: one that is the user's anyway (no reviewer, failing checks) doesn't wait for it.
+            let asked = !pr.asked_validation || pr.validation_wait_ms > 0;
+            let passed = || Validation { checks: vec![Check { status: "passed".into(), ..Default::default() }], ..Default::default() };
+            let decides = || !matches!(auto_path(&Pr { validation: Some(passed()), ..pr.clone() }, on), Path::Yours(_));
+            return if !pr.waiting || (asked && decides()) {
+                Path::Waits("its session to report how it validated it (tower validate)".into())
+            } else {
+                yours("its session hasn't reported how it validated it (tower validate)")
+            };
+        }
         Some(v) if unplanned && v.any_bad() => return Path::Yours(format!("its checks didn't all pass: {}", v.missing_line())),
         None => return yours("its plan lists no checks for it"),
         Some(v) if v.checks.is_empty() => return yours("its plan lists no checks for it"),
@@ -1224,6 +1232,13 @@ pub fn auto_path(pr: &Pr, on: bool) -> Path {
         None => return yours("no reviewer looked at it"),
         // Agreed on an older commit: what was pushed since waits for its review.
         Some(r) if r.outdated(&pr.head_sha) => return Path::Waits("its reviewer, for the commits pushed since it agreed".into()),
+        // Agreed on for another branch (its base was changed since), or for one not known: not this merge.
+        Some(r) if r.status == "agreed" && r.base != pr.base => {
+            return Path::Yours(match r.base.as_str() {
+                "" => format!("whether it was reviewed for {} isn't known", pr.base),
+                was => format!("it was reviewed for merging into {was}, and merges into {} now", pr.base),
+            });
+        }
         Some(r) if r.status == "agreed" && r.rounds == 0 && r.critical == 0 => {}
         Some(r) if r.status == "reviewing" && r.rounds == 0 => return Path::Waits("its reviewer".into()),
         Some(r) if r.status == "agreed" => return Path::Yours(format!("its reviewer found critical issues first ({} round{})", r.rounds, if r.rounds == 1 { "" } else { "s" })),
@@ -1598,7 +1613,7 @@ pub(crate) mod tests {
             mergeable: "mergeable".into(),
             waiting: true,
             checks: crate::prs::Checks { state: "passing".into(), passed: 1, total: 1, ..Default::default() },
-            review: Some(crate::reviews::Brief { status: "agreed".into(), ..Default::default() }),
+            review: Some(crate::reviews::Brief { status: "agreed".into(), base: "dev".into(), ..Default::default() }),
             score: Some(Score { line: LOW_LINE.into(), planned: Some("p1#2".into()), sha: "abc".into(), ..Default::default() }),
             validation: Some(Validation {
                 checks: vec![Check { id: "c1".into(), what: "It works".into(), how: "npm test".into(), evidence: "test output".into(), status: PASSED.into(), ..Default::default() }],
@@ -1629,7 +1644,11 @@ pub(crate) mod tests {
         let files = ["src/shared/utils/date/date-text.ts", "src/shared/utils/date/date-text.test.ts"];
         let mut pr = unplanned("dev", &files);
         assert!(!pr.score.as_ref().unwrap().needs_review, "{:?}", pr.score);
-        // While its session is on it, the tower waits for its validation; its turn over without one: the user's.
+        // While its session is on it, or was just asked, the tower waits for its validation; no answer: the user's.
+        assert!(matches!(auto_path(&pr, true), Path::Waits(_)), "about to be asked");
+        pr.asked_validation = true;
+        assert!(matches!(auto_path(&Pr { validation_wait_ms: 1, ..pr.clone() }, true), Path::Waits(_)), "asked: its answer is waited for");
+        assert!(matches!(auto_path(&Pr { asked_validation: false, draft: true, ..pr.clone() }, true), Path::Yours(_)), "a draft isn't asked about");
         assert_eq!(auto_path(&Pr { waiting: false, ..pr.clone() }, true), Path::Waits("its session to report how it validated it (tower validate)".into()));
         assert_eq!(auto_path(&pr, true), Path::Yours("its session hasn't reported how it validated it (tower validate)".into()));
         // Its session reports its own checks with evidence (`tower validate <pr> "<what>" passed --evidence …`): it merges by itself.
@@ -1657,7 +1676,7 @@ pub(crate) mod tests {
         assert_eq!(with_checks(Pr { checks: crate::prs::Checks { state: "none".into(), ..Default::default() }, ..unplanned("dev", &files) }), Path::Yours("no checks ran on it".into()));
         // No reviewer, or one that found something; a breaking change: the user's.
         assert_eq!(with_checks(Pr { review: None, ..unplanned("dev", &files) }), Path::Yours("no reviewer looked at it".into()));
-        assert!(matches!(with_checks(Pr { review: Some(crate::reviews::Brief { status: "agreed".into(), rounds: 1, critical: 1, ..Default::default() }), ..unplanned("dev", &files) }), Path::Yours(_)));
+        assert!(matches!(with_checks(Pr { review: Some(crate::reviews::Brief { status: "agreed".into(), base: "dev".into(), rounds: 1, critical: 1, ..Default::default() }), ..unplanned("dev", &files) }), Path::Yours(_)));
         // New dependencies, auth, secrets: needs review.
         assert!(matches!(with_checks(unplanned("dev", &["package.json"])), Path::Yours(w) if w.starts_with("Needs review")));
     }
@@ -1675,8 +1694,17 @@ pub(crate) mod tests {
         assert_eq!(auto_path(&low_pr("main"), true), Path::Yours("it merges into main: that ships to production".into()));
         assert_eq!(auto_path(&low_pr("feature/x"), true), Path::Yours("it merges into feature/x, not dev".into()));
         assert!(matches!(with(&|p| p.score = Some(score(&ev("x", "", &["db/migrations/1.sql"])))), Path::Yours(w) if w.starts_with("Needs review: a database migration")));
-        // No plan, and its session reported nothing of how it validated it: the user's.
-        assert_eq!(with(&|p| { p.score.as_mut().unwrap().planned = None; p.validation = None; }), Path::Yours("its session hasn't reported how it validated it (tower validate)".into()));
+        // No plan, and its session, asked, reported nothing of how it validated it: the user's.
+        let unreported = |p: &mut Pr| {
+            (p.score.as_mut().unwrap().planned, p.validation) = (None, None);
+            (p.asked_validation, p.validation_wait_ms) = (true, 1);
+        };
+        let yours = Path::Yours("its session hasn't reported how it validated it (tower validate)".into());
+        assert_eq!(with(&|p| { unreported(p); p.validation_wait_ms = 0; }), yours);
+        // Its answer is waited for only where it decides: not without a reviewer, or on failing checks.
+        assert!(matches!(with(&unreported), Path::Waits(_)));
+        assert_eq!(with(&|p| { unreported(p); p.review = None; }), yours);
+        assert_eq!(with(&|p| { unreported(p); p.checks.state = "failing".into(); }), yours);
         assert_eq!(with(&|p| p.score = None), Path::Yours("it has no review score".into()));
         // Who depends on what it changes: checked at its head, and nothing breaks.
         assert_eq!(with(&|p| p.impact = None), Path::Yours("who depends on what it changes wasn't checked".into()));

@@ -76,7 +76,7 @@ pub fn asked(path: &Path, detail: &str) -> Option<Call> {
     if let Some(c) = one_of(of(pending(&own), path), detail) {
         return Some(c);
     }
-    one_of(helpers(&path.with_extension("").join("subagents")).iter().filter_map(|p| tail(p).map(|t| of(pending(&t), p))).flatten().collect(), detail)
+    one_of(helpers(path, HELPER_AGE).iter().take(HELPERS).filter_map(|p| tail(p).map(|t| of(pending(&t), p))).flatten().collect(), detail)
 }
 
 // ---- what a session made ----
@@ -198,10 +198,11 @@ fn one_of(calls: Vec<Call>, detail: &str) -> Option<Call> {
     one(shown.iter().copied().filter(|c| shows_all(detail, &c.command)).collect()).or_else(|| one(shown))
 }
 
-/// The transcripts of a session's helper agents that may wait now, the latest first.
-fn helpers(dir: &Path) -> Vec<PathBuf> {
+/// The transcripts of the helper agents (subagents, workflows) of the
+/// session whose own is at `transcript`, written to within `age`, the latest first.
+pub(crate) fn helpers(transcript: &Path, age: std::time::Duration) -> Vec<PathBuf> {
     let mut found: Vec<(SystemTime, PathBuf)> = vec![];
-    let mut dirs = vec![(dir.to_path_buf(), 0)];
+    let mut dirs = vec![(transcript.with_extension("").join("subagents"), 0)];
     while let Some((d, depth)) = dirs.pop() {
         for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
             let (path, Ok(meta)) = (e.path(), e.metadata()) else { continue };
@@ -211,14 +212,14 @@ fn helpers(dir: &Path) -> Vec<PathBuf> {
                 }
             } else if path.extension().is_some_and(|x| x == "jsonl")
                 && let Ok(at) = meta.modified()
-                && at.elapsed().unwrap_or_default() < HELPER_AGE
+                && at.elapsed().unwrap_or_default() < age
             {
                 found.push((at, path));
             }
         }
     }
     found.sort_by(|a, b| b.0.cmp(&a.0));
-    found.into_iter().take(HELPERS).map(|(_, p)| p).collect()
+    found.into_iter().map(|(_, p)| p).collect()
 }
 
 /// A file's end (its first line there may be cut: no JSON, so left out).

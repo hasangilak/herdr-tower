@@ -223,7 +223,7 @@ impl Reopen {
             }
             (chosen, book.folders.clone())
         };
-        let windows = crate::spaces::windows_open().context("Herdr's window doesn't answer: open Herdr, then reopen them")?;
+        let (windows, shown) = crate::spaces::windows_shown_open().context("Herdr's window doesn't answer: open Herdr, then reopen them")?;
         let cca = crate::accounts::cca_bin().map(|p| p.to_string_lossy().into_owned());
         let default_account = crate::accounts::list().ok().and_then(|l| crate::accounts::default_of(&l));
         let refs: Vec<&Kept> = chosen.iter().collect();
@@ -243,7 +243,7 @@ impl Reopen {
                 .collect();
             return Ok(json!({ "dry_run": true, "steps": rows, "brain": brain_down().then_some("would start") }));
         }
-        let was_shown = windows.iter().find(|w| w.active).map(|w| w.id.clone());
+        let was_shown = shown.map(|w| w.id);
         let done = reopen::run(steps, &Real);
         // The window shows what it showed.
         if let Some(id) = was_shown

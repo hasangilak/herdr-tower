@@ -1,6 +1,6 @@
 //! Where the tower keeps things, and the settings in `~/.config/herder-tower/config.toml`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -11,7 +11,7 @@ pub fn home() -> PathBuf {
 
 /// `~/.config/herder-tower`: config.toml and the brain's folder.
 pub fn config_dir() -> PathBuf {
-    std::env::var_os("HERDER_TOWER_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".config/herder-tower"))
+    std::env::var_os("HERDER_TOWER_HOME").map(PathBuf::from).unwrap_or_else(|| tests_own("config").unwrap_or_else(|| home().join(".config/herder-tower")))
 }
 
 /// The folder the tower's agent (the brain) runs in: its CLAUDE.md, AGENTS.md and hooks.
@@ -26,7 +26,13 @@ pub fn brains_dir() -> PathBuf {
 
 /// `~/.local/state/herder-tower`: the daemon's socket.
 pub fn state_dir() -> PathBuf {
-    std::env::var_os("HERDER_TOWER_STATE").map(PathBuf::from).unwrap_or_else(|| home().join(".local/state/herder-tower"))
+    std::env::var_os("HERDER_TOWER_STATE").map(PathBuf::from).unwrap_or_else(|| tests_own("state").unwrap_or_else(|| home().join(".local/state/herder-tower")))
+}
+
+/// Under test, a folder of the test run's own: no test reads or writes the
+/// user's files, and none reaches the running tower's socket.
+pub fn tests_own(name: &str) -> Option<PathBuf> {
+    cfg!(test).then(|| std::env::temp_dir().join(format!("herder-tower-test-{}", std::process::id())).join(name))
 }
 
 /// The folder the Herdr mod watches. Only `state.json` lives here, so the
@@ -41,17 +47,28 @@ pub fn socket_path() -> PathBuf {
 
 /// `~/.local/share/herder-tower`: Whisper models, the history, attached files.
 pub fn data_dir() -> PathBuf {
-    std::env::var_os("HERDER_TOWER_DATA").map(PathBuf::from).unwrap_or_else(|| home().join(".local/share/herder-tower"))
+    std::env::var_os("HERDER_TOWER_DATA").map(PathBuf::from).unwrap_or_else(|| tests_own("data").unwrap_or_else(|| home().join(".local/share/herder-tower")))
 }
 
 pub fn config_file() -> PathBuf {
     config_dir().join("config.toml")
 }
 
+/// Under test, where a program of the user's isn't: a click on a drawn panel
+/// runs `tower ask`, `tower answer` and more, and the installed `tower` hands
+/// them to the running one, whatever folders the test has. A test that means
+/// to start one brings a stand-in.
+pub fn tests_none(name: &str) -> Option<PathBuf> {
+    cfg!(test).then(|| PathBuf::from("/nonexistent").join(name))
+}
+
 /// The `hc` binary: on PATH, else where Herdr installs it.
 pub fn hc_bin() -> PathBuf {
     if let Some(p) = std::env::var_os("HERDER_TOWER_HC") {
         return PathBuf::from(p);
+    }
+    if let Some(none) = tests_none("hc") {
+        return none;
     }
     for dir in std::env::var("PATH").unwrap_or_default().split(':') {
         for name in ["hc", "herdr-core"] {
@@ -67,19 +84,34 @@ pub fn hc_bin() -> PathBuf {
 /// The `herdr-app` program (Herdr's window: its spaces and tabs): on PATH,
 /// or `HERDER_TOWER_HERDR_APP` (a stand-in, for trying things out).
 pub fn herdr_app_bin() -> PathBuf {
-    std::env::var_os("HERDER_TOWER_HERDR_APP").filter(|p| !p.is_empty()).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("herdr-app"))
+    std::env::var_os("HERDER_TOWER_HERDR_APP").filter(|p| !p.is_empty()).map(PathBuf::from).or_else(|| tests_none("herdr-app")).unwrap_or_else(|| PathBuf::from("herdr-app"))
 }
 
 /// This program, as installed (a stable path for hooks and the mod).
 pub fn tower_bin() -> PathBuf {
-    if let Some(p) = std::env::var_os("HERDER_TOWER_BIN") {
-        return PathBuf::from(p);
-    }
     let installed = home().join(".local/bin/tower");
+    let given = std::env::var_os("HERDER_TOWER_BIN").map(PathBuf::from);
+    if let Some(none) = tests_none("tower") {
+        return given.filter(|p| !same_program(p, &installed)).unwrap_or(none);
+    }
+    if let Some(p) = given {
+        return p;
+    }
     if installed.exists() {
         return installed;
     }
     std::env::current_exe().unwrap_or(installed)
+}
+
+/// `a` is `b`, also by a link or another way to it.
+fn same_program(a: &Path, b: &Path) -> bool {
+    a == b || a.canonicalize().is_ok_and(|a| b.canonicalize().is_ok_and(|b| a == b))
+}
+
+/// This program itself, to start again. Under test that is the test run, and
+/// it isn't started from inside one.
+pub fn this_program() -> std::io::Result<PathBuf> {
+    if cfg!(test) { Ok(tower_bin()) } else { std::env::current_exe() }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -183,6 +215,9 @@ pub struct Config {
     /// The spaces bugs found off a goal are spun out to (`[findings]`): how
     /// many work at once, the rest waiting in line (`crate::findings`).
     pub findings: FindingsCfg,
+    /// The Claude Code watch (`[claude_code]`, `tower claude-code`): what
+    /// of an update may touch the tower, on a card.
+    pub claude_code: ClaudeCodeCfg,
     /// What `tower launch` opens (`[[setups]]`, `tower setups`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub setups: Vec<Setup>,
@@ -334,6 +369,25 @@ impl Default for FindingsCfg {
             stop_idle_towers_after_s: 120,
             close_when_merged: true,
         }
+    }
+}
+
+/// `[claude_code]` in config.toml: when Claude Code updates, the tower
+/// reads what changed (its changelog, and the text new in its binary) for
+/// what touches what it reads, and says so on a card (`crate::claude_code`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClaudeCodeCfg {
+    /// Look at each update (on by default). Off: no card, no fetch.
+    pub watch: bool,
+    /// The tower's own checkout, where "Look into it" files a finding
+    /// (empty: the checkout this tower was built from).
+    pub repo: String,
+}
+
+impl Default for ClaudeCodeCfg {
+    fn default() -> Self {
+        Self { watch: true, repo: String::new() }
     }
 }
 
@@ -531,6 +585,7 @@ impl Default for Config {
             prs: PrsCfg::default(),
             youtrack: YoutrackCfg::default(),
             findings: FindingsCfg::default(),
+            claude_code: ClaudeCodeCfg::default(),
             setups: vec![],
         }
     }
@@ -648,17 +703,62 @@ impl RunsOn {
     }
 }
 
+#[cfg(test)]
+mod advisor_tests {
+    use super::*;
+
+    #[test]
+    fn the_advisor_is_over_from_5_january_2027_unless_its_switch_keeps_it() {
+        assert_eq!(ADVISOR_ENDS_MS, (20_809 + 14) * 86_400_000, "14 days after 22 December 2026, day 20,809 since 1970");
+        assert!(!advisor_over(ADVISOR_ENDS_MS - 1, false));
+        assert!(advisor_over(ADVISOR_ENDS_MS, false));
+        assert!(!advisor_over(ADVISOR_ENDS_MS, true));
+    }
+}
+
 /// An `[sessions] advisor` value as a model, None for "", "off" or "none".
 pub fn advisor_of(v: &str) -> Option<String> {
     let v = v.trim();
     (!v.is_empty() && !["off", "none"].contains(&v.to_ascii_lowercase().as_str())).then(|| v.to_string())
 }
 
-/// `[sessions] advisor` now (fable when config.toml can't be read; always
+/// When Claude Code's advisor turns off for claude.ai subscriptions and
+/// Console accounts: 5 January 2027, 0:00 UTC (code.claude.com/docs/en/advisor).
+pub const ADVISOR_ENDS_MS: u64 = 1_799_107_200_000;
+
+/// Whether the advisor is over at `now`. What `--advisor` does from then on
+/// isn't documented, and an advisor Claude Code doesn't accept stops it at
+/// its start ("… cannot be used as an advisor", exit 1): a session the tower
+/// opens or resumes then goes without. `kept`: Claude Code's own switch to
+/// keep it, `CLAUDE_CODE_ENABLE_DEPRECATED_ADVISOR=1`.
+pub fn advisor_over(now: u64, kept: bool) -> bool {
+    now >= ADVISOR_ENDS_MS && !kept
+}
+
+/// Claude Code's own switch to keep its advisor (`advisor_over`).
+pub const KEEP_ADVISOR: &str = "CLAUDE_CODE_ENABLE_DEPRECATED_ADVISOR";
+
+/// Whether the tower's own environment has `KEEP_ADVISOR` on. Herdr starts
+/// what it opens in an environment of its own, so the tower puts the switch
+/// on each start line: a session's (`accounts::session_env`), and a tower's
+/// own (`brain`, `plans::tower_env`), whose `tower start` reads it here.
+pub fn advisor_kept() -> bool {
+    !cfg!(test) && std::env::var(KEEP_ADVISOR).is_ok_and(|v| v == "1")
+}
+
+/// `advisor_over` now, with the switch as the tower's own environment has it.
+pub fn advisor_is_over() -> bool {
+    !cfg!(test) && advisor_over(crate::history::now_ms(), advisor_kept())
+}
+
+/// `[sessions] advisor` now (none once it is over; fable when config.toml can't be read; always
 /// fable in tests, which never read the user's config).
 pub fn advisor() -> Option<String> {
     if cfg!(test) {
         return advisor_of(DEFAULT_ADVISOR);
+    }
+    if advisor_is_over() {
+        return None;
     }
     advisor_of(&Config::load().map(|c| c.sessions.advisor).unwrap_or_else(|_| DEFAULT_ADVISOR.into()))
 }
@@ -929,5 +1029,45 @@ mod tests {
         let f = with_table_key(other, "brains", "model", "\"y\"");
         assert_eq!(f, "[tell]\nlevel = \"results\"\n\n[brains] # the towers\n# model = \"old\"\neffort = \"low\"\nmodel = \"y\"\n");
         assert_eq!(with_table_key("", "brains", "per_space", "true"), "[brains]\nper_space = true\n");
+    }
+}
+
+#[cfg(test)]
+mod sealed_tests {
+    use super::*;
+
+    /// A click test once typed into the user's running tower, through the
+    /// installed `tower`. Whatever a test starts is a stand-in, or nowhere.
+    #[test]
+    fn no_test_starts_a_program_of_the_users_or_touches_their_folders() {
+        let installed = home().join(".local/bin/tower");
+        for (p, given) in [
+            (tower_bin(), "HERDER_TOWER_BIN"),
+            (this_program().unwrap(), "HERDER_TOWER_BIN"),
+            (hc_bin(), "HERDER_TOWER_HC"),
+            (herdr_app_bin(), "HERDER_TOWER_HERDR_APP"),
+            (crate::prs::gh_bin(), "HERDER_TOWER_GH"),
+            (crate::accounts::cca_bin().unwrap_or_else(|| "/nonexistent/cca".into()), "TOWER_CCA"),
+            (crate::daemon::lan::tailscale::find_cli().unwrap_or_else(|| "/nonexistent/tailscale".into()), "HERDER_TOWER_TAILSCALE"),
+        ] {
+            assert!(!same_program(&p, &installed), "{} is the installed tower", p.display());
+            assert!(std::env::var_os(given).is_some() || !p.exists(), "{} would really run", p.display());
+        }
+        for (dir, users) in [(state_dir(), ".local/state/herder-tower"), (data_dir(), ".local/share/herder-tower"), (config_dir(), ".config/herder-tower")] {
+            assert!(!same_program(&dir, &home().join(users)), "{} is the user's", dir.display());
+        }
+    }
+
+    #[test]
+    fn a_link_to_the_installed_tower_is_the_installed_tower() {
+        let dir = std::env::temp_dir().join(format!("herder-tower-same-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (real, link, other) = (dir.join("tower"), dir.join("link"), dir.join("other"));
+        std::fs::write(&real, "").unwrap();
+        std::fs::write(&other, "").unwrap();
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(same_program(&link, &real) && same_program(&real, &real));
+        assert!(!same_program(&other, &real) && !same_program(&dir.join("none"), &real));
     }
 }

@@ -470,7 +470,10 @@ pub fn resume_argv(k: &Kept, cca: Option<&str>, default_account: Option<&str>, t
     match k.app.as_str() {
         "claude-code" => {
             let account = k.account.as_deref().or(default_account);
-            let mut a: Vec<String> = if todo_tools { vec!["env".into(), crate::accounts::TODO_TOOLS.into()] } else { vec![] };
+            // It may go back on another account than it started on (the default one, when its own isn't known):
+            // in place, as the tower moves sessions (`accounts::NO_ACCOUNT_DIALOG`).
+            let mut a: Vec<String> = vec!["env".into(), crate::accounts::NO_ACCOUNT_DIALOG.into()];
+            a.extend(crate::accounts::session_env(todo_tools, crate::config::advisor_kept()));
             match (cca, account) {
                 (Some(cca), Some(acc)) => a.extend([cca.into(), acc.into()]),
                 _ => a.push("claude".into()),
@@ -827,25 +830,25 @@ mod tests {
             session_id: id.into(),
             app: "claude-code".into(),
             cwd: cwd.into(),
-            account: Some("orca".into()),
+            account: Some("spare".into()),
             ..Default::default()
         };
-        let kept_shell_one = k("sandbox", "t7h", "sandbox-eyzflow", "s-1", "/w/eyzflow");
-        let mut in_a_tab = k("sandbox", "t7j", "sandbox-mediaroom", "s-2", "/w/media room");
+        let kept_shell_one = k("sandbox", "t7h", "sandbox-storefront", "s-1", "/w/storefront");
+        let mut in_a_tab = k("sandbox", "t7j", "sandbox-gallery", "s-2", "/w/gallery app");
         in_a_tab.account = None;
         in_a_tab.labels.insert("tower.port".into(), "3002".into());
-        let mut first = k("zendesk", "t10h", "zendesk-eyzflow", "s-3", "/w/.tower-worktrees/zendesk/eyzflow");
-        first.labels.insert("tower.worktree".into(), "/w/.tower-worktrees/zendesk/eyzflow".into());
+        let mut first = k("zendesk", "t10h", "zendesk-storefront", "s-3", "/w/.tower-worktrees/zendesk/storefront");
+        first.labels.insert("tower.worktree".into(), "/w/.tower-worktrees/zendesk/storefront".into());
         let second = Kept { app: "codex".into(), ..k("zendesk", "t10j", "zendesk-api", "s-4", "/w/tw/api") };
         let gone = k("sandbox", "t7k", "sandbox-project", "s-5", "/w/removed");
-        let windows = vec![Window { id: "sp-sandbox".into(), name: "sandbox".into(), folder: "/w/eyzflow".into(), machine: None, active: false }];
-        let get = |a: &str| (a == "t7h").then(|| shell("t7h", "sandbox / sandbox-eyzflow", "s-1"));
+        let windows = vec![Window { id: "sp-sandbox".into(), name: "sandbox".into(), folder: "/w/storefront".into(), machine: None, active: false }];
+        let get = |a: &str| (a == "t7h").then(|| shell("t7h", "sandbox / sandbox-storefront", "s-1"));
         let exists = |p: &str| p != "/w/removed";
         let folders = BTreeMap::from([("zendesk".to_string(), "/w/tw".to_string())]);
         let chosen = [&kept_shell_one, &in_a_tab, &first, &second, &gone];
         let steps = plan(&chosen, &windows, &folders, &get, &exists, Some("/bin/cca"), Some("default"), false);
-        assert_eq!(steps[0].1, Ok(Step::Type { address: "t7h".into(), line: "cd /w/eyzflow && /bin/cca orca -n sandbox-eyzflow --advisor fable --resume s-1".into() }), "the tower's advisor, as it had none");
-        assert!(matches!(&steps[1].1, Ok(Step::Tab { space_id, argv, .. }) if space_id == "sp-sandbox" && argv[..2] == ["/bin/cca".to_string(), "default".to_string()]), "its account not known: the default one");
+        assert_eq!(steps[0].1, Ok(Step::Type { address: "t7h".into(), line: "cd /w/storefront && env CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1 /bin/cca spare -n sandbox-storefront --advisor fable --resume s-1".into() }), "the tower's advisor, as it had none");
+        assert!(matches!(&steps[1].1, Ok(Step::Tab { space_id, argv, .. }) if space_id == "sp-sandbox" && argv[..4] == ["env", "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1", "/bin/cca", "default"]), "its account not known: the default one");
         assert!(matches!(&steps[2].1, Ok(Step::Space { name, folder, home, .. }) if name == "zendesk" && folder == "/w/tw" && home.as_deref() == Some("/w/.tower-worktrees/zendesk")), "{:?}", steps[2].1);
         assert!(matches!(&steps[3].1, Ok(Step::Tab { space_id, argv, .. }) if space_id.is_empty() && argv == &["codex", "resume", "s-4"]));
         assert_eq!(steps[4].1, Err("its folder /w/removed is gone".into()));
@@ -853,11 +856,11 @@ mod tests {
         let done = run(steps, &hands);
         assert_eq!(done.iter().map(|d| d.how.as_str()).collect::<Vec<_>>(), ["typed", "tab", "space", "tab", "failed"]);
         let calls = hands.calls.lock().unwrap().clone();
-        assert_eq!(calls[0], "type t7h cd /w/eyzflow && /bin/cca orca -n sandbox-eyzflow --advisor fable --resume s-1");
-        assert_eq!(calls[1], "tab sp-sandbox sandbox-mediaroom /w/media room /bin/cca default -n sandbox-mediaroom --advisor fable --resume s-2");
-        assert_eq!(calls[2], "label t50 tower.port=3002 tower.name=sandbox-mediaroom", "what the tower gave it goes with it");
-        assert!(calls[3].starts_with("space zendesk /w/tw zendesk-eyzflow ") && calls[3].ends_with(" home /w/.tower-worktrees/zendesk"), "{}", calls[3]);
+        assert_eq!(calls[0], "type t7h cd /w/storefront && env CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1 /bin/cca spare -n sandbox-storefront --advisor fable --resume s-1");
+        assert_eq!(calls[1], "tab sp-sandbox sandbox-gallery /w/gallery app env CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1 /bin/cca default -n sandbox-gallery --advisor fable --resume s-2");
+        assert_eq!(calls[2], "label t50 tower.port=3002 tower.name=sandbox-gallery", "what the tower gave it goes with it");
+        assert!(calls[3].starts_with("space zendesk /w/tw zendesk-storefront ") && calls[3].ends_with(" home /w/.tower-worktrees/zendesk"), "{}", calls[3]);
         assert_eq!(calls[5], "tab sp-new zendesk-api /w/tw/api codex resume s-4", "into the space made a step ago");
-        assert_eq!(shell_line("/w/media room", &["claude".into(), "it's".into()]), r"cd '/w/media room' && claude 'it'\''s'");
+        assert_eq!(shell_line("/w/gallery app", &["claude".into(), "it's".into()]), r"cd '/w/gallery app' && claude 'it'\''s'");
     }
 }

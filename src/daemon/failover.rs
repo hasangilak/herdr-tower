@@ -519,6 +519,9 @@ impl Failover {
         if let Some(plan) = t["labels"][crate::plans::LABEL_PLAN].as_str().filter(|p| !p.is_empty()) {
             env.push((crate::plans::ENV_PLAN.to_string(), plan.to_string()));
         }
+        // On the other account it goes on in place: not stopped at Claude Code's account dialog, nor a copy under a new id.
+        let (k, v) = crate::accounts::NO_ACCOUNT_DIALOG.split_once('=').unwrap_or_default();
+        env.push((k.to_string(), v.to_string()));
         // A session (not a tower's brain) keeps its task list on where it goes (`[sessions] todo_tools`).
         if crate::brain::brain_of(&t).is_none() && crate::config::todo_tools() {
             let (k, v) = crate::accounts::TODO_TOOLS.split_once('=').unwrap_or_default();
@@ -1261,12 +1264,12 @@ mod tests {
         let now = crate::history::now_ms();
         let (f, fake, _, dir) = setup(Fake {
             t: Mutex::new(session("t5", "fix-login")),
-            accounts: vec![acc("default"), acc("orca")],
+            accounts: vec![acc("default"), acc("spare")],
             now,
             ..Default::default()
         });
         let v = f.limited(hit("t5"));
-        assert_eq!((v["moving"].as_bool(), v["from"].as_str(), v["to"].as_str()), (Some(true), Some("default"), Some("orca")), "{v}");
+        assert_eq!((v["moving"].as_bool(), v["from"].as_str(), v["to"].as_str()), (Some(true), Some("default"), Some("spare")), "{v}");
         assert!(f.holding("t5"), "the agenda leaves its task alone meanwhile");
         settled(&f, "t5");
         let calls = fake.calls();
@@ -1275,18 +1278,18 @@ mod tests {
             [
                 "keep t5 true".to_string(),
                 "end 77".into(),
-                "type t5 cd /w/app && exec env CLAUDE_CODE_ENABLE_TODO_TOOLS=1 /u/cca orca -n fix-login --model claude-opus-5-5 --advisor fable --resume s-1".into(),
+                "type t5 cd /w/app && exec env CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1 CLAUDE_CODE_ENABLE_TODO_TOOLS=1 /u/cca spare -n fix-login --model claude-opus-5-5 --advisor fable --resume s-1".into(),
                 "settle t5".into()
             ]
         );
         assert_eq!(calls[4], "keep t5 false", "kept as it was");
         assert!(
-            calls[5].starts_with("tell moved fix-login moved from the default account to orca: default hit its 5-hour limit (back at "),
+            calls[5].starts_with("tell moved fix-login moved from the default account to spare: default hit its 5-hour limit (back at "),
             "{}",
             calls[5]
         );
         assert!(
-            calls[6].starts_with("note t5 The Claude account default hit its 5-hour limit, so the tower moved you to the orca account")
+            calls[6].starts_with("note t5 The Claude account default hit its 5-hour limit, so the tower moved you to the spare account")
                 && calls[6].ends_with("fix the login bug"),
             "{}",
             calls[6]
@@ -1294,7 +1297,7 @@ mod tests {
         assert_eq!(calls.len(), 7, "told once: {calls:?}");
         assert!(!f.holding("t5"));
         let b = failover::load_from(&dir.join("failover.json"));
-        assert!(b.out.contains_key("default") && b.moves.len() == 1 && b.moves[0].to == "orca" && b.waiting.is_empty());
+        assert!(b.out.contains_key("default") && b.moves.len() == 1 && b.moves[0].to == "spare" && b.waiting.is_empty());
         // Not a limit: nothing happens.
         let mut plain = hit("t5");
         plain.text = "API Error: overloaded".into();

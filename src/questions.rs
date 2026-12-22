@@ -253,12 +253,19 @@ fn is_rule(l: &str) -> bool {
     t.chars().count() > 10 && t.chars().all(|c| matches!(c, '─' | '━' | '▔' | '╌' | '-'))
 }
 
+/// Whether line `l` holds the key hint `hint` (given in lower case), in
+/// either case: Claude Code 2.1.341 put its dialogs' hints in lower case
+/// ("enter to confirm · esc to cancel", once "Enter to confirm · Esc to cancel").
+fn has_hint(l: &str, hint: &str) -> bool {
+    l.to_lowercase().contains(hint)
+}
+
+/// A dialog's footer of key hints, under its options.
 fn is_footer(l: &str) -> bool {
-    let t = l.trim();
-    t.starts_with("Enter to select")
-        || t.starts_with("Esc to cancel")
-        || t.starts_with("Press enter to confirm")
-        || t.contains("Esc to cancel")
+    let t = l.trim().to_lowercase();
+    t.starts_with("enter to select")
+        || t.starts_with("press enter to confirm")
+        || has_hint(&t, "esc to cancel")
         || t.starts_with("ctrl+g to edit")
 }
 
@@ -340,11 +347,13 @@ fn question_then_options(lines: &[&str], at: usize) -> Option<(String, usize)> {
 
 /// A dialog the tower doesn't know by its question (Claude Code's of
 /// another kind): numbered options, one under the cursor, with the footer
-/// (`Esc to cancel`) under them; its question is the line above them. So
+/// (`esc to cancel`, in either case) under them; its question is the line above them. So
 /// it is a question set too (the brain's, or the user's with its options),
 /// not a session blocked on something only its own screen can answer.
+/// (Options without numbers, as in the folder-trust and account dialogs,
+/// aren't read: their answer is pressed by number.)
 fn menu(lines: &[&str]) -> Option<Screen> {
-    let foot = last_index(lines, |l| l.contains("Esc to cancel"))?;
+    let foot = last_index(lines, |l| has_hint(l, "esc to cancel"))?;
     let last = lines[..foot].iter().rposition(|l| option_line(l).is_some())?;
     // Up through its options (and their indented descriptions) to the first.
     let mut first = last;
@@ -1466,12 +1475,51 @@ pub fn last_assistant_text(jsonl: &str) -> Option<String> {
     last
 }
 
+/// Whether the user stopped this turn themselves (Esc): Claude Code writes
+/// "[Request interrupted by user]" as the turn's last entry, and only what
+/// they typed at its prompt since (`/model`, a `!` command) after it.
+pub fn stopped_by_user(jsonl: &str) -> bool {
+    let mut stopped = false;
+    for line in jsonl.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        if v["isSidechain"] == true {
+            continue;
+        }
+        match v["type"].as_str() {
+            Some("assistant") => stopped = false,
+            Some("user") => {
+                let c = &v["message"]["content"];
+                let text = c.as_str().or_else(|| c.as_array().into_iter().flatten().find_map(|b| b["text"].as_str())).unwrap_or("").trim_start();
+                if text.starts_with("[Request interrupted by user") {
+                    stopped = true;
+                } else if !["<local-command", "<command-", "<bash-"].iter().any(|t| text.starts_with(t)) {
+                    stopped = false;
+                }
+            }
+            _ => {}
+        }
+    }
+    stopped
+}
+
+/// Claude Code's own line under a turn the user stopped (Esc). It asks what
+/// to do instead, but nobody asked them anything: they are at its prompt.
+fn says_stopped(line: &str) -> bool {
+    let l = line.trim().trim_start_matches(['⎿', '∷', '⏺', ' ']).to_lowercase();
+    l.starts_with("interrupted") && l.contains("what should claude do instead")
+}
+
 /// The last message on a Claude Code or Codex screen, without the
 /// interface around it (the prompt box, the status lines, tool calls).
+/// None on a turn the user stopped.
 pub fn message_from_screen(screen: &str) -> Option<String> {
     let lines: Vec<&str> = screen.lines().map(|l| l.trim_end()).collect();
     // Where the input box begins: the last rule, or Codex's prompt line.
     let end = lines.iter().rposition(|l| is_rule(l) || l.trim_start().starts_with("› ")).unwrap_or(lines.len());
+    // Right above it: only the prompt (empty), rules and empty lines between.
+    if lines[..end].iter().rev().find(|l| !matches!(l.trim(), "" | "❯") && !is_rule(l)).is_some_and(|l| says_stopped(l)) {
+        return None;
+    }
     // The last message bullet above it (Claude ⏺, Codex •), skipping tool calls.
     let start = (0..end).rev().find(|&i| {
         let t = lines[i].trim_start();
@@ -4210,6 +4258,50 @@ mod tests {
         assert_eq!(parse_screen("⏺ Two ways:\n\n  1. first\n  2. second\n\n Esc to cancel\n"), None, "no option under a cursor");
     }
 
+    /// Claude Code 2.1.341 put its dialogs' key hints in lower case ("enter
+    /// to confirm · esc to cancel"). A menu reads the same from the old
+    /// footer and the new, and so does a real 2.1.352 one: the options a
+    /// usage limit offers. Dialogs whose options have no numbers aren't
+    /// menus: the account dialog (a blocked session's notice), and the
+    /// folder-trust question, which the tower answers itself (`brain::trust_keys`).
+    #[test]
+    fn a_menu_reads_with_its_key_hints_in_either_case() {
+        let old = fixture("claude-unknown-menu.txt");
+        let lower = old.replace("Enter to confirm · Esc to cancel", "enter to confirm · esc to cancel");
+        assert_ne!(old, lower);
+        assert_eq!(parse_screen(&lower), parse_screen(&old));
+        assert_eq!(
+            parse_screen(&lower).map(|s| (s.kind, s.question, s.options.len())),
+            Some(("menu".into(), "Use this MCP server?".into(), 3))
+        );
+        let limit = parse_screen(&fixture("claude-limit-menu.txt")).unwrap();
+        assert_eq!((limit.kind.as_str(), limit.question.as_str(), limit.cursor()), ("menu", "What do you want to do?", Some(1)));
+        assert_eq!(
+            limit.options.iter().map(|o| (o.label.as_str(), o.description.as_str())).collect::<Vec<_>>(),
+            [
+                ("Stop and wait for limit to reset", ""),
+                ("Wait here, then continue automatically at Dec 20 at 2am", ""),
+                ("Switch to usage credits", "")
+            ]
+        );
+        for footer in [
+            "Enter to select · Tab/Arrow keys to navigate",
+            "enter to select · tab/arrow keys to navigate",
+            "  Press enter to confirm",
+            "  press enter to confirm",
+            " tab to amend · esc to cancel",
+        ] {
+            assert!(is_footer(footer), "{footer}");
+        }
+        // However far in its footer is drawn, it is never an option's description.
+        let deep = fixture("claude-limit-menu.txt").replace("\n  enter to confirm", "\n      enter to confirm");
+        assert_eq!(parse_screen(&deep).map(|s| s.options), Some(limit.options.clone()));
+        assert_eq!(parse_screen(&fixture("claude-account-dialog.txt")), None, "its options have no numbers");
+        let trust = " Quick safety check: Is this a project you created or one you trust?\n\n ❯ No, exit\n   Yes, I trust this folder\n\n enter to confirm · esc to cancel\n";
+        assert_eq!(parse_screen(trust), None);
+        assert_eq!(crate::brain::trust_keys(trust, true), Some(vec!["down", "enter"]));
+    }
+
     #[test]
     fn the_users_own_words_in_an_answer_are_what_they_typed_or_said_not_what_they_picked() {
         let a = |choice: Value| Answer { tab: 0, choice, attachments: vec![] };
@@ -4769,9 +4861,34 @@ mod tests {
     }
 
     #[test]
+    fn a_turn_the_user_stopped_is_known_from_its_transcript() {
+        let user = |t: &str| json!({"type": "user", "message": {"content": [{"type": "text", "text": t}]}}).to_string();
+        let typed = |t: &str| json!({"type": "user", "message": {"content": t}}).to_string();
+        let said = |t: &str| json!({"type": "assistant", "message": {"content": [{"type": "text", "text": t}]}}).to_string();
+        let tool = json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "a", "content": "ok"}]}}).to_string();
+        let esc = "[Request interrupted by user]";
+        let t = |l: &[String]| stopped_by_user(&l.join("\n"));
+        assert!(t(&[typed("go"), said("Looking."), tool.clone(), user(esc)]));
+        assert!(t(&[typed("go"), user("[Request interrupted by user for tool use]")]), "at a tool's prompt");
+        // A command typed at its prompt since starts no turn.
+        assert!(t(&[typed("go"), user(esc), typed("<local-command-caveat>Run directly</local-command-caveat>"), typed("<command-name>/model</command-name>"), typed("<local-command-stdout>Set</local-command-stdout>")]));
+        // They went on, and the next turn ended on its own.
+        assert!(!t(&[typed("go"), user(esc), typed("continue"), said("Done. Shall I push it?")]));
+        assert!(!t(&[typed("go"), said("Shall I push it?")]));
+        assert!(!t(&[]));
+    }
+
+    #[test]
     fn messages_from_screens_and_transcripts() {
         let screen = "❯ do it\n⏺ Bash(npm test)\n  ⎿  ok\n⏺ The tests pass.\n  Want me to open the PR?\n✻ Worked for 9s\n──────────\n❯ \n──────────\n";
         assert_eq!(message_from_screen(screen).as_deref(), Some("The tests pass.\nWant me to open the PR?"));
+        // Esc: Claude Code's own line, whether or not something was said before it. Words like it in a message are the message's.
+        for before in ["⏺ Read 2 files, ran 3 shell commands\n\n", "⏺ Looking at the tests. Should they stay?\n", ""] {
+            let stopped = format!("❯ go\n{before}  ⎿  Interrupted · What should Claude do instead?\n\n{0}\n❯ \n{0}\n", "─".repeat(40));
+            assert_eq!(message_from_screen(&stopped), None, "{stopped}");
+        }
+        let about = "⏺ The line \"Interrupted · What should Claude do instead?\" is Claude Code's.\n  Shall I leave it out?\n✻ Worked for 2s\n──────────\n❯ \n";
+        assert!(message_from_screen(about).unwrap().ends_with("Shall I leave it out?"));
         let codex = "› fix it\n• Ran cargo test\n• Fixed. Should I also update the docs?\n\n› Ask Codex to do anything\n";
         assert_eq!(message_from_screen(codex).as_deref(), Some("Fixed. Should I also update the docs?"));
         let jsonl = r#"{"type":"user","message":{"content":"go"}}

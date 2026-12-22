@@ -422,8 +422,10 @@ the new space's own conversation opens with how it was created.
 **A draft is planned before it opens.** `tower plan new --form
 page|whiteboard --draft '<the draft's JSON>' --ticket-file <file>` (New
 space's **Plan as a page** / **Plan as a whiteboard**) starts the tower's
-planner: one Claude Code terminal the tower owns (`tower-planner`, hidden,
-on the default account and the `[brains]` model and effort, in
+planner: one Claude Code terminal the tower owns (`tower-planner`, shown in
+a tab called `planner: <space>`: in that space when Herdr has it, else in
+a space of its own of that name, which goes when the planner ends, never
+in the space the window shows; on the default account and the `[brains]` model and effort, in
 `~/.local/state/herder-tower/plans/<id>/` with `ticket.md`, `draft.json`,
 `instructions.md` and the `plan.md` it writes). It writes the full plan,
 publishes it as an Artifact on your claude.ai account (an HTML page, or a
@@ -523,7 +525,9 @@ money, new dependencies, security) or **Low risk**, with why. The real PR
 carries its prediction's score, read again on its own files, on its row of
 the merge card. With **auto-merge** on (Settings → Pull requests, `tower
 automerge on`; off unless you turn it on) the tower merges a low-risk PR
-into dev itself once its checks pass and its reviewer found nothing;
+into dev itself once its checks pass and its reviewer found nothing. A
+session that didn't say how it checked its PR is asked once, and the merge
+card waits up to ten minutes for its answer;
 anything that needs review, and every merge into main or prod, stays
 yours.
 
@@ -928,6 +932,12 @@ todo_tools = false` in config.toml (`tower todo-tools off`, or Sessions in
 the panel's Settings) turns that off, for sessions started from then on.
 Without a task list, the line is the call at work, else its latest words.
 
+Claude Code turns its advisor off on 5 January 2027, and from then on the
+tower starts sessions without `--advisor`. To keep it, start the tower with
+Claude Code's own switch, `CLAUDE_CODE_ENABLE_DEPRECATED_ADVISOR=1`, in its
+environment: the tower passes it on to every session it opens, reopens or
+moves, and to its own terminals.
+
 `tower progress <session> [question]` (and How is it going? in a session's
 view, and the phone) asks the session itself without stopping it. A working
 Claude Code session gets the question as its own `/btw` side question: the
@@ -1088,6 +1098,61 @@ tower failover clear                    # every account has usage again (after a
 Claude Code drops a conversation's earlier thinking when it is resumed
 under another organization ("Claude can't use thinking from another
 organization"). The conversation itself goes on.
+
+#### When Claude Code updates
+
+The tower reads Claude Code from the outside: its hooks' payloads, its
+dialogs on screen, its usage-limit messages, its transcripts, the flags it
+starts it with. An update can change any of them without a word to the
+tower. So when the newest installed Claude Code changes (a new folder in
+`~/.local/share/claude/versions`), the daemon looks at what changed, and
+tells you on one card which of the changes touch what the tower reads, so
+they get fixed before they break it.
+
+- **What the tower reads** is a table in the code (`TOUCH` in
+  `src/claude_code.rs`): each surface (dialog footers, permission prompts,
+  the usage-limit wording, login screens, hook events and fields, launch
+  and resume flags, transcript fields, background jobs, the /btw panel, the
+  status line's `rate_limits`, and what the tower does itself: going on at
+  a limit's reset, sleep and wait loops), the file that reads it, and the
+  strings that file matches, as they are written there. A test checks that
+  each is still in its file.
+- **Two sources.** The changelog (fetched from Claude Code's GitHub repo
+  with a plain GET: no token, nothing of yours), its sections since the
+  last version read; and the text of the new binary against the one before
+  (its printable runs, as `strings` has them), because some changes never
+  reach the changelog, and the changelog lags a release or so.
+- **What matches.** Case-insensitive, on word boundaries. In the
+  changelog, a line about another surface (`[VSCode]`, `Windows:`, a cloud
+  runner…) is left out. In a binary only prose counts (three words or more
+  around the match), only for what Claude Code shows or writes (not names
+  of hooks, fields or flags: those changes are in the changelog), and only
+  when its words next to the match are nowhere in the older binary as they
+  are written: "Esc to cancel" turned "esc to cancel" is a change.
+- **One card per version**, only when something matches: "Claude Code
+  2.1.353: 12 changes may touch the tower". Its text counts them by surface,
+  then lists each, most likely to break first (a changelog line that says
+  "(breaking)" on top), with the surface and the file it touches. **Look into it** files a finding in the tower's own repo
+  (`[claude_code] repo`, else the checkout the tower was built from): the
+  main tower publishes it and a bug space opens for it, whose session
+  checks each change against the code and opens a PR. **Dismiss** does
+  nothing.
+- **The first look** only notes the version installed: nothing is raised.
+- **A changelog that lags** is read again every 6 hours until it has the
+  version: its lines join the version's card while it is open, or come on
+  a card of their own once it is answered or dismissed.
+- **No model call.** Matching is plain text: an update costs you no usage.
+  The watch looks every 10 minutes, on a background-priority thread; a
+  version's binary is read once, when it is new (about 300 MB, a few
+  seconds). `[claude_code] watch = false` turns it off. What it handled is
+  kept in `~/.local/state/herder-tower/claude-code.json`.
+
+```sh
+tower claude-code                                   # the newest installed, and what the watch handled
+tower claude-code changes                           # what the last update changed that may touch the tower (no card)
+tower claude-code changes --since 2.1.341 --to 2.1.353    # a range (the binary of --since, or the newest older one installed)
+tower claude-code changes --changelog ./CHANGELOG.md --json  # a copy of the changelog instead of fetching it; as JSON
+```
 
 ### Questions: answered for you, or with a tap
 

@@ -365,6 +365,93 @@ question set behind it (a raise) has that block now too.
   again (`tower agenda requeue`); a task that fails after any retry is
   still a `failed` decision.
 
+### The first screen (the Mac)
+
+The panel and the full window's All spaces say three things, in this order
+(`src/orb/panel/day.rs`):
+
+- **What needs you**: the title ("3 need you", "Nothing needs you"), the open
+  card, and the next three as rows ("Show all 9").
+- **Moving**: each space at work, what its last active session does now
+  (`day::doing`: the item of its task list, else its job or its last words),
+  the step it is at, and how long the space has been at work. A session that
+  waits on its own screen, with no open card about it, doesn't move: its
+  space is under **Standing still**, and "1 stands still" is in the line
+  under the title (`Missions::stand`; not one whose card is on hold). For
+  20 seconds after it stopped it still moves (`Stopped`): the tower reads what
+  it asks, and answers most itself.
+- **Finished in the last day** (`day::finished`): the receipts, what was
+  merged (one row per space and branch, named by what the changes do) and the
+  spaces that closed, newest first. A click shows all of a row. Only what was
+  merged and a space whose goal was met have a tick; a space that closed
+  without a report says so, and isn't counted.
+
+The line under the title counts the last two ("2 moving · 8 finished"); a
+click there scrolls to them. The tower's own lines (messages that wait for a
+busy session, bugs that wait for a space) are folded to a line each. A muted
+space with a card for the user is named in the panel, above those that rest.
+
+A line that stands for several things, here and in a space, takes the words
+and the colour of the worst of them (`src/orb/panel/worst.rs`): "1 message
+won't go on its own · 2 more wait for busy sessions" in amber, "Plan · stage 2
+is failing · …" in red. With
+Settings › Look › As before it is the queue beside the missions, as it was.
+
+### Inside a space (the Mac)
+
+A space's view goes from what needs the user to what they look up
+(`space_view` in `src/orb/panel/space.rs` builds its parts in one place and
+orders them at the end):
+
+1. Its name and one line: how many sessions, how long at work, followed or
+   muted, PR review off; in amber under it, its own tower when it can't go on. **Options** holds the rest: goal, follow, mute, PR review, resolve,
+   and the times.
+2. What needs the user here, or the closing report once its goal is met.
+3. Its sessions: what each does now and its step. Amber says all that is
+   wrong with one (it waits for an account with usage, a job that may be
+   stuck, quiet). The rest about a session is in
+   its own view, a click away.
+4. Where it is (the brief) and its goal.
+5. A line each, opened by a click: the plan, its pull requests, its requests,
+   messages that wait, messages between its sessions.
+
+From two columns' width, 4 and 5 are beside 2 and 3.
+
+### One card for every kind (the Mac)
+
+`src/orb/panel/card.rs` draws every decision the same way, top to bottom:
+
+1. A small line: its space, how long it waits, and in red what can't be
+   undone ("deletes", "deploys", "costs money").
+2. The question. For a merge, what the change does (its PR's title without
+   ticket and `feat(x):`), not its number.
+3. The whole summary, never cut. A merge adds "#12 into dev", what is good
+   about it in a word each, and what to mind on a line each.
+4. The answers. The tower's pick is first, is key 1, and is the only filled
+   button, with its reason under it. The others follow.
+5. "Something else…" for your own words, and **Details**: who asks, why it
+   came to you, the risk in a sentence, the whole message, command or
+   description, the reviews.
+
+What the tower counts by (`q14`, `s5 p2`, `c2`) is left out of a headline
+(`card::plain`) and is only in the whole message under Details.
+
+- **Undo**: a press takes the card away at once and sends the answer after 4
+  seconds (`model::TAKE_BACK_MS`). Until then the line under the header has
+  Undo, and nothing was sent. The answer goes though the panel is closed; if
+  the tower's window app is stopped in those 4 seconds, nothing was sent and
+  the card is back. An answer that doesn't go brings its card back with why.
+- **It stays**: a more urgent decision that comes in is a line above the open
+  card, not in its place. A click within 0.6 s of a card changing by itself
+  does nothing: it was meant for the one before.
+- **Merging** into dev is one press (with Undo). Into production, into a
+  branch the tower doesn't know as dev, or past a failing check, it asks once
+  more. One PR is merged at the commit its card showed: with a new commit
+  since, it isn't, and the card is back. Several go one after the other
+  (`tower merge`), each at its head then. While the tower merges, its card is one
+  line with Stop, and doesn't count as yours.
+- **Settings › Look › As before** has the cards as they were.
+
 ### Every card has buttons
 
 A card the brain doesn't read used to come with nothing to tap: a turn
@@ -780,8 +867,8 @@ Act { "id": "r" + 12 hex digits, "kind": "start" | "launch",
 ## Make it a rule
 
 After a card is answered on the Mac, its receipt line stays about 8 seconds
-(`model::RULE_MS`), or until the next card is answered, and carries "Make
-it a rule" (`home::make_rule`). It asks the tower of that decision's space,
+(`model::RULE_MS`), or until the next card is answered, and carries "Always"
+("Make it a rule" with the look as before; `home::make_rule`). It asks the tower of that decision's space,
 as a typed request (`tower ask [--space <space>] …`, so a space's own tower
 when it has one):
 
@@ -1501,6 +1588,30 @@ written by one the tower owns: **the planner**.
   space's brain (`brains::is_space_brain` and `brains::is_ours` say no: no
   note or request is routed to it, `tower model --restart` leaves it), and
   a space called "planner" has the brain `tower-planner-space`.
+- **Its tab** (`plans::planner_tab`, `plans::drive`): once it runs, the
+  daemon gives it a tab called `planner: <the space planned>`, the window
+  never moved for it (nothing the user types meanwhile goes to it): the
+  planner is labelled with the space (`hc label <it> herdr.space=<id>`),
+  and Herdr adopts a running terminal so labelled as a tab of that space
+  (`adopt:tb:<terminal>`), wherever the window is. In the space planned
+  when Herdr has it; else in a space of its own made for it (`space.new
+  --focus false`, in its folder, the name of its tab), whose first tab (a
+  shell) is closed once the planner's tab is there, so the space goes with
+  the planner's tab when it is stopped. Never in the space the window
+  shows: that is other work. No tab in 5 s (20 looks, 250 ms apart), or a
+  tab in another space (`terminal.park` takes it away): the label off, the
+  space made for it closed, and it runs hidden. Its own space is the
+  tower's (`plans::is_planner_space`: named as its tab, and holding the
+  planner; a space planned that was there is the user's still, even with
+  only the planner's tab left): `spaces::windows`, `spaces::tree` and
+  `spaces::live` leave it out, so no session opens in it (a launch of the
+  space planned makes that space) and no list of spaces shows it (`tower
+  spaces`, the panel, the phone). The planner itself is in no space of
+  the user's, wherever its tab is (`spaces::space_of`): what is written
+  about it names none. What needs Herdr's own state reads every space: the
+  space the window shows, given back after `tower start` and `tower
+  reopen` (`spaces::windows_shown_open`), and a bug space's position
+  (`findings::fork_move`). Herdr's window not open: it runs hidden.
 - **Its folder** is `<state dir>/plans/<id>/`: `ticket.md`, `draft.json`
   (the draft, as the planner last revised it), `instructions.md` (also its
   `CLAUDE.md`), the `plan.md` it writes, and `.claude/settings.json`: it
@@ -1835,6 +1946,11 @@ queue`, a peer message). It keeps the record and escalates.
   to both sessions (step 3). No note to the owner while it waits; a round
   after the user answered notes the owner again; never a second decision.
 - `tower review agree <pr> ["<line>"]` (the reviewer): `agreed`, over.
+  Only the PR's reviewer, in its own session: the PR's own session, any
+  other, and a caller the tower can't name are refused. So is an agreement
+  on a commit the PR has moved past, and one on a PR whose base was changed
+  on GitHub since its review began (once: the reviewer looks at what it
+  changes there, and agrees again).
 
 ### The end
 
@@ -2173,14 +2289,32 @@ only when all of these hold:
 - its checks pass (none running, none failing; a PR with no checks is the
   user's);
 - its reviewer agreed without finding anything critical (agreed in round
-  0): a PR with no reviewer, one whose reviewer found something (even if
-  fixed since), or a review that ended without agreement is the user's;
+  0), for the branch it merges into: a PR with no reviewer, one whose
+  reviewer found something (even if fixed since), a review that ended
+  without agreement, or one for another branch is the user's;
 - the tower hasn't failed to merge it at this commit.
+
+A PR no plan predicted needs the checks its session ran, reported with
+evidence. A session that reported none is asked once
+(`Prs::ask_validation`): at its turn's end on the PR, or at the next look
+once the PR waits for its merge (no turn end is seen while monitors run or
+a Stop hook holds the turn). Its answer is waited for, ten minutes at most
+(`VALIDATION_WAIT_MS`), and only where it decides: a PR that is the user's
+anyway (no reviewer, failing checks) has its card at once, and so has one
+whose session is gone. Its session reports check by check, so the merge
+waits until nothing more was reported for 45 seconds.
 
 Every ten seconds the daemon's PR thread looks (`AutoMerger::tick`): a
 ready PR's files are read once more right before the merge (a migration
-that came in with the last push stops it), then `prs::merge` merges it
-pinned to that head commit, with the repo's own method, never `--admin`.
+that came in with the last push stops it), then the PR itself is asked of
+GitHub again and judged by all of the above (`AutoMerger::last_look`): its
+base changed, a check running again or failing, or no checks at all, and
+it isn't merged; the next look sees it as it is. (Fewer checks than a
+moment before, those left all passed: left for one look.) `prs::merge_own` then merges it
+pinned to that head commit, with the repo's own method, never `--admin`,
+after one more look at its head, its base and its checks. (GitHub pins a
+merge to the head only: a base changed in the instant between that look and
+the merge isn't seen.)
 GitHub is asked, `merged_by` is `tower`, `auto` says how it went, and the
 session and the brain are told as after any merge ("The tower merged PR #N
 (…) into dev itself: low risk, into dev; its checks passed and its
@@ -2563,7 +2697,7 @@ where the full window is, `panel/` the views).
     three-way choice "Off / Decisions / Replies and decisions" with
     "Always on this Mac" as its own switch, questions policy, Follow and
     Mute, behaviors, phone, accounts, projects), a session's own view.
-- Number keys answer the open card. Cards are C1 to C6.
+- Number keys answer the open card, while the answer is in view. Cards are C1 to C6.
 - One model feeds both sizes: answering or picking a card in one shows in
   the other.
 

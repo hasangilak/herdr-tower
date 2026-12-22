@@ -2805,9 +2805,16 @@ fn last_message(address: &str, t: &Value) -> Option<String> {
     if hc::agent_app(t).as_deref() == Some("claude-code")
         && !address.contains('/')
         && let Some(pid) = t["foreground"]["pid"].as_u64()
-        && let Some(text) = questions::transcript_of(pid as u32).and_then(|j| questions::last_assistant_text(&j))
+        && let Some(j) = questions::transcript_of(pid as u32)
     {
-        return Some(text);
+        // Esc: the user is at its prompt, and it asked nothing. What its screen says then
+        // ("Interrupted · What should Claude do instead?") was twice a card for them, 22 Dec.
+        if questions::stopped_by_user(&j) {
+            return None;
+        }
+        if let Some(text) = questions::last_assistant_text(&j) {
+            return Some(text);
+        }
     }
     let screen = hc::run(&["read", address, "--lines", "60"]).ok()?.stdout;
     questions::message_from_screen(&screen)
@@ -2834,6 +2841,17 @@ fn is_set_id(s: &str) -> bool {
     s.len() == 13 && s.starts_with('q') && s[1..].chars().all(|c| c.is_ascii_hexdigit())
 }
 
+/// The dialog on a blocked session's screen (`text`) that is the user's or
+/// the brain's to answer. A usage limit's own menu ("Stop and wait for
+/// limit to reset", "Switch to usage credits") isn't, while the failover
+/// runs (`failover`): it moves the session or has it wait, and says so in
+/// one line (`failover::at_limit`). That menu became readable when Claude
+/// Code's key hints went lower case.
+fn dialog_on(text: &str, failover: bool) -> Option<questions::Screen> {
+    let screen = questions::parse_screen(text)?;
+    (screen.kind != "menu" || !failover || !super::failover::limit_on_screen(text)).then_some(screen)
+}
+
 pub fn detect(address: &str) -> Option<QuestionSet> {
     // When the screen was read: a set read before its dialog was answered in the terminal is stale.
     let read_ms = crate::history::now_ms();
@@ -2842,7 +2860,7 @@ pub fn detect(address: &str) -> Option<QuestionSet> {
         return None;
     }
     let screen_text = hc::run(&["read", address]).ok()?.stdout;
-    let screen = questions::parse_screen(&screen_text)?;
+    let screen = dialog_on(&screen_text, super::failover::get().is_some())?;
     let app = hc::agent_app(&t).unwrap_or_default();
     let transcript = if matches!(screen.kind.as_str(), "ask" | "review") && app == "claude-code" {
         t["foreground"]["pid"].as_u64().and_then(|p| questions::transcript_of(p as u32)).and_then(|j| questions::transcript_questions(&j))
@@ -3299,6 +3317,21 @@ mod tests {
             assert_eq!(of(folder), Some(Trust::Ask), "{folder}");
         }
         assert_eq!(trust_prompt_in("Which database?\n \u{276f} 1. Postgres", "/s/reviews/shop-review-web-12", Path::new("/s/reviews")), None);
+        // Never a menu of the user's: its options have no numbers (`questions::menu`).
+        assert_eq!(dialog_on(REVIEWER_TRUST, true), None);
+    }
+
+    /// With key hints in lower case, the menu a usage limit shows ("Stop and
+    /// wait for limit to reset", "Switch to usage credits") reads as a
+    /// dialog. It is the failover's all the same: it moves the session or
+    /// has it wait. Other menus still read while the failover runs.
+    #[test]
+    fn a_usage_limits_own_menu_is_the_failovers() {
+        let limit = fixture("claude-limit-menu.txt");
+        assert_eq!(dialog_on(&limit, true), None, "the failover moves it, or has it wait");
+        assert_eq!(dialog_on(&limit, false).map(|s| (s.kind, s.options.len())), Some(("menu".into(), 3)), "with no failover: the user's");
+        let menu = fixture("claude-unknown-menu.txt").replace("Enter to confirm · Esc to cancel", "enter to confirm · esc to cancel");
+        assert_eq!(dialog_on(&menu, true).map(|s| s.question), Some("Use this MCP server?".into()));
     }
 
     /// The folder as the system has it (Herdr's), and the state folder
