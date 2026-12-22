@@ -561,7 +561,8 @@ missing. A check that only dev can show, once the PR is merged and deployed
 there, is `after-merge`, with "only dev has …" and what that is (a test, a
 build or a type check never is): it doesn't hold the merge, and once dev has the PR
 the tower asks the session to run it there and report. If it fails, the
-session fixes it or reverts the PR. A PR found before the planner predicted it (a follow-up opened
+session fixes it or reverts the PR. A tool pointed at dev (`--target dev`)
+runs from the branch, before the merge, when it only reads there. A PR found before the planner predicted it (a follow-up opened
 while the plan is revised) takes the prediction a later revision adds for
 it, when that prediction's words name it (`web #11`) and its title fits; a
 prediction another PR has is never given to a second one. A PR that took
