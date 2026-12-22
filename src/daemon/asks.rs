@@ -3008,8 +3008,15 @@ impl Asks {
 }
 
 /// All a set asks, for whoever weighs an answer to it: each question in its
-/// order, and for one at a turn's end what it says it is about.
+/// order, and for one at a turn's end what it says it is about and the end of
+/// its message (what it is about can stand further up).
 fn asked_line(set: &QuestionSet) -> String {
+    let asked = only_asked(set);
+    let said = set.detail.trim();
+    if set.kind != "text" || said.is_empty() || said == asked { asked } else { format!("{asked}\n\nIt came at the end of this message:\n{said}") }
+}
+
+fn only_asked(set: &QuestionSet) -> String {
     let line = questions::asks_line(set);
     if set.tabs.len() < 2 && !line.is_empty() {
         return line;
@@ -6741,7 +6748,12 @@ pub(super) mod tests {
         let (a, ..) = typing();
         turn_ends_on(&a, "tw-aw1", "The staging database is full. Shall I delete the old backups?");
         turn_ends_on(&a, "tw-aw2", "The test orders are in the archive. Please confirm that I delete them tonight.");
-        assert_eq!(a.asks_now("tw-aw1"), "The staging database is full. Shall I delete the old backups?");
+        assert!(a.asks_now("tw-aw1").starts_with("The staging database is full. Shall I delete the old backups?"));
+        // What it is about can stand further up: "ja" to this closed the raise "Merge PR #12 into main?".
+        turn_ends_on(&a, "tw-aw4", "PR #14 adds the price list. Its checks are green. I looked at the phone too. Nothing else changed.\n\nShall I merge it now?");
+        assert!(a.asks_now("tw-aw4").contains("PR #14 adds the price list."), "{}", a.asks_now("tw-aw4"));
+        turn_ends_on(&a, "tw-aw5", "Pick the button: round or square?");
+        assert!(a.asks_now("tw-aw5").contains("Pick the button"), "{}", a.asks_now("tw-aw5"));
         assert!(a.asks_now("tw-aw2").contains("confirm that I delete them tonight"), "{}", a.asks_now("tw-aw2"));
         assert_eq!(a.asks_now("tw-aw3"), "", "nothing open there");
         // A dialog: its question, or all of them.
@@ -6889,10 +6901,16 @@ pub(super) mod tests {
 
     /// Waits until the set's buttons are no longer the generic ones (or a second has gone by).
     fn own_buttons(a: &Asks, id: &str) -> Vec<String> {
+        // (Its decision has them a moment after the question itself: waited for too.)
+        let there = |labels: &[String]| {
+            let Some(d) = a.decisions.get() else { return true };
+            d.for_question(id).iter().all(|c| d.get(c).is_some_and(|c| c.options.iter().map(|o| &o.label).eq(labels)))
+        };
         for _ in 0..200 {
             let recs = a.get(id).and_then(|s| s.recommendations).and_then(|r| r.first().cloned()).map(|t| t.options).unwrap_or_default();
-            if !crate::choices::is_generic(&recs) {
-                return recs.iter().map(|r| r.label.clone()).collect();
+            let labels: Vec<String> = recs.iter().map(|r| r.label.clone()).collect();
+            if !crate::choices::is_generic(&recs) && there(&labels) {
+                return labels;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
