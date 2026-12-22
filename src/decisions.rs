@@ -460,6 +460,9 @@ pub struct AskedBack {
     /// A tower has it. (Not yet when the daemon stops: asked again then.)
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub told: bool,
+    /// No tower could be reached with it, and why. (Asked again when the daemon starts.)
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub unreached: String,
     /// The answer, once it was put on the card (`tower explain`), by whom, and when.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub answer: String,
@@ -2186,9 +2189,21 @@ impl Book {
 
     /// A tower has the question that was typed on `id` at `at`.
     pub fn asked_on(&mut self, id: &str, at: u64) {
-        if let Some(a) = self.open.iter_mut().find(|d| d.id == id).and_then(|d| d.asked_back.iter_mut().find(|a| a.at_ms == at)) {
-            a.told = true;
+        let Some(d) = self.open.iter_mut().find(|d| d.id == id) else { return };
+        let Some(a) = d.asked_back.iter_mut().find(|a| a.at_ms == at) else { return };
+        a.told = true;
+        if !std::mem::take(&mut a.unreached).is_empty() {
+            d.say_asked();
         }
+    }
+
+    /// No tower could be reached (`why`) with the question typed on `id` at
+    /// `at`: its line on the card says so. Not when it is answered by now.
+    pub fn asked_nobody(&mut self, id: &str, at: u64, why: &str) {
+        let Some(d) = self.open.iter_mut().find(|d| d.id == id) else { return };
+        let Some(a) = d.asked_back.iter_mut().find(|a| a.at_ms == at && a.answer.is_empty()) else { return };
+        a.unreached = why.trim().to_string();
+        d.say_asked();
     }
 
     /// The user did something else with `id` while their words were being

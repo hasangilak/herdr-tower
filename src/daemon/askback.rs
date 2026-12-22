@@ -124,8 +124,9 @@ fn hand_on(d: &Decisions, card: &Decision, at: u64, ask: &Asks) {
     for n in 0..TRIES {
         if n > 0 {
             thread::sleep(BETWEEN);
-            // They decided it meanwhile: nobody waits for the answer.
-            if d.get(&card.id).is_none_or(|d| d.closed_ms.is_some()) {
+            // They decided it meanwhile, or it is answered: nobody waits for one.
+            let waits = |c: &Decision| c.closed_ms.is_none() && c.asked_back.iter().any(|a| a.at_ms == at && a.answer.is_empty());
+            if !d.get(&card.id).is_some_and(|c| waits(&c)) {
                 return;
             }
         }
@@ -135,8 +136,7 @@ fn hand_on(d: &Decisions, card: &Decision, at: u64, ask: &Asks) {
         }
     }
     eprintln!("[decisions] {}: the question on it couldn't be handed on: {last}", card.id);
-    let why = format!("Your question \"{}\" reached nobody ({}). Asked", asked_back::quoted(&asked.words), crate::brain::spoken_error(&last).trim_end_matches('.'));
-    d.change(|b, now| b.say_on(&card.id, &why, now));
+    d.change(|b, _| b.asked_nobody(&card.id, at, &crate::brain::spoken_error(&last)));
 }
 
 /// Words that were being read when the daemon stopped: a question each, so
@@ -364,7 +364,10 @@ pub(crate) mod tests {
         r.says.send(Ok(false)).unwrap();
         until(|| r.d.get(&id).unwrap().again.is_some_and(|a| a.why.contains("reached nobody")));
         let d = r.d.get(&id).unwrap();
-        assert_eq!(d.again.unwrap().why, "Your question \"and who made it?\" reached nobody (The tower isn't running. Start it with tower up). Asked");
+        assert_eq!(
+            d.again.unwrap().why,
+            "1. Waiting for the answer to \"which menu is it?\"\n2. Your question \"and who made it?\" reached nobody (The tower isn't running. Start it with tower up). Asked"
+        );
         assert_eq!(d.asked_back.iter().map(|a| a.words.as_str()).collect::<Vec<_>>(), ["which menu is it?", "and who made it?"]);
         // A session's own answer says so. Nothing asked on it: nothing to answer. In a muted space the answer stands on the card only.
         explain(&r.d, &id, Some(2), "Anna.", "shop app").unwrap();
@@ -376,6 +379,76 @@ pub(crate) mod tests {
         let other = r.d.raise(Raise { detail: String::new(), space: None, who: None, why: "design".into(), text: "Tabs or a sidebar?".into(), options: vec![], by_tower: false }).0.id;
         assert!(explain(&r.d, &other, None, "Tabs.", TOWER).unwrap_err().contains("asked nothing"));
         assert!(explain(&r.d, "d000000000000", Some(1), "Tabs.", TOWER).is_err());
+    }
+
+    /// A session answers while the tower still can't be reached: its answer
+    /// stays on the card, however late the last try fails.
+    #[test]
+    fn an_answer_that_came_while_nobody_could_be_reached_stays_on_the_card() {
+        // It comes during the first try, or during the last.
+        for k in [1, TRIES] {
+            let r = rig();
+            let id = r.raise();
+            let at = r.d.change(|b, now| b.read_words(&id, "which menu is it?", now)).unwrap();
+            let card = r.d.change(|b, _| b.words_read(&id, at, false)).unwrap();
+            // (Another one waits beside it: that is no reason to go on with this one.)
+            thread::sleep(Duration::from_millis(2));
+            let other = r.d.change(|b, now| b.read_words(&id, "and who made it?", now)).unwrap();
+            r.d.change(|b, _| b.words_read(&id, other, false)).unwrap();
+            let tries = Arc::new(Mutex::new(0));
+            let (d, i, n) = (r.d.clone(), id.clone(), tries.clone());
+            let ask: Asks = Box::new(move |_, _| {
+                *n.lock().unwrap() += 1;
+                if *n.lock().unwrap() == k {
+                    // (Later than the other was asked, on the clock too: what happened last stands last.)
+                    thread::sleep(Duration::from_millis(2));
+                    explain(&d, &i, Some(1), "The one for the spring sale", "shop app").unwrap();
+                }
+                anyhow::bail!("brain-absent")
+            });
+            hand_on(&r.d, &card, at, &ask);
+            let card = r.d.get(&id).unwrap();
+            assert_eq!(
+                card.again.unwrap().why,
+                "2. Waiting for the answer to \"and who made it?\"\n1. You asked \"which menu is it?\": The one for the spring sale. Answered by shop app",
+                "try {k}"
+            );
+            assert_eq!(card.asked_back[0].unreached, "", "try {k}: the phone hears of no failure either");
+            assert_eq!(*tries.lock().unwrap(), k, "nobody is asked any more once it is answered");
+        }
+    }
+
+    /// One that reached nobody says so under its own number: an answer to
+    /// another stays. Reached after all, or answered, it says that instead.
+    #[test]
+    fn a_question_that_reached_nobody_takes_no_other_answer_off_the_card() {
+        let r = rig();
+        let id = r.raise();
+        let ask = |words: &str, there: bool| {
+            let at = r.d.change(|b, now| b.read_words(&id, words, now)).unwrap();
+            let card = r.d.change(|b, _| b.words_read(&id, at, false)).unwrap();
+            let to: Asks = Box::new(move |_, _| if there { Ok(()) } else { anyhow::bail!("brain-absent") });
+            hand_on(&r.d, &card, at, &to);
+        };
+        let says = || r.d.get(&id).unwrap().again.unwrap().why;
+        ask("which menu is it?", true);
+        explain(&r.d, &id, Some(1), "The one for the spring sale", TOWER).unwrap();
+        thread::sleep(Duration::from_millis(2));
+        ask("and who made it?", false);
+        const FIRST: &str = "1. You asked \"which menu is it?\": The one for the spring sale. Answered by the tower.";
+        const NOBODY: &str = "Your question \"and who made it?\" reached nobody (The tower isn't running. Start it with tower up).";
+        assert_eq!(says(), format!("{FIRST}\n2. {NOBODY} Asked"));
+        // The daemon starts again, and this time a tower has it.
+        resume(&r.d, |_, _| Ok(()));
+        until(|| says() == format!("{FIRST}\n2. Waiting for the answer to \"and who made it?\", asked"));
+        explain(&r.d, &id, Some(2), "Anna.", TOWER).unwrap();
+        assert!(says().ends_with("2. You asked \"and who made it?\": Anna. Answered by the tower"), "{}", says());
+        // With another one behind it, its line ends without a time.
+        thread::sleep(Duration::from_millis(2));
+        ask("and who made it?", false);
+        thread::sleep(Duration::from_millis(2));
+        ask("is it printed?", true);
+        assert!(says().ends_with(&format!("3. {NOBODY}\n4. Waiting for the answer to \"is it printed?\", asked")), "{}", says());
     }
 
     /// Two questions on one card: the towers answer in any order, and each

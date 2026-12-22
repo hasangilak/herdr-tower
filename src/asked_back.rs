@@ -115,6 +115,11 @@ pub fn waits_line(words: &str) -> String {
     format!("Waiting for the answer to \"{}\", asked", quoted(words))
 }
 
+/// The card's line when no tower could be reached with it, and why.
+pub fn nobody_line(words: &str, why: &str) -> String {
+    format!("Your question \"{}\" reached nobody ({}). Asked", quoted(words), why.trim_end_matches('.'))
+}
+
 /// The card's line once it has the answer, and from whom. (With the time behind it, too.)
 pub fn answer_line(words: &str, answer: &str, by: &str) -> String {
     format!("You asked \"{}\": {} Answered{}", quoted(words), ended(answer), if by.is_empty() { String::new() } else { format!(" by {by}") })
@@ -143,9 +148,13 @@ pub fn line(asked: &[AskedBack]) -> Option<(String, u64)> {
         .enumerate()
         .map(|(i, a)| {
             let last = i + 1 == shown.len();
-            let says = if a.answer.is_empty() { waits_line(&a.words) } else { answer_line(&a.words, &a.answer, &a.by) };
+            let says = match (a.answer.is_empty(), a.unreached.is_empty()) {
+                (false, _) => answer_line(&a.words, &a.answer, &a.by),
+                (true, false) => nobody_line(&a.words, &a.unreached),
+                (true, true) => waits_line(&a.words),
+            };
             // (The time stands behind the last one only.)
-            let says = if last { says } else { says.strip_suffix(", asked").map_or_else(|| format!("{says}."), String::from) };
+            let says = if last { says } else { says.strip_suffix(", asked").or(says.strip_suffix(" Asked")).map_or_else(|| format!("{says}."), String::from) };
             if several { format!("{}. {says}", a.n) } else { says }
         })
         .collect();

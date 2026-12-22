@@ -1582,6 +1582,7 @@ it so. The card is `open` then, and `again` says who did it and with which words
   "answer": "Yes, on two phones.",  // "" while it waits
   "by": "the tower",                // who answered: "the tower", or a session's name; "" while it waits
   "answered_ms": 1794171290000      // null while it waits
+  // "unreached": "…"               // only while no tower could be reached with it: why
 }]
 ```
 
