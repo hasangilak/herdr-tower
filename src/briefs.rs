@@ -553,6 +553,20 @@ mod tests {
     }
 
     #[test]
+    fn a_claim_that_was_read_says_how_its_task_stands() {
+        use crate::reading::{Reading, Says};
+        let says = |s: Option<Says>| {
+            let mut t = task("a1.1", "Paint the oars", TaskState::DoneClaimed, 10 * MIN);
+            t.reading = Some(Reading { says: s, ..Default::default() });
+            state_word(&t)
+        };
+        assert_eq!(says(Some(Says::Part)), "a part is still to come");
+        assert_eq!(says(Some(Says::Failed)), "it says it couldn't, or not all of it; not checked yet");
+        assert_eq!(says(Some(Says::Other)), "it last spoke of other work; not checked yet");
+        assert_eq!([says(Some(Says::Unsure)), says(None)], ["it says done; not checked yet"; 2]);
+    }
+
+    #[test]
     fn a_sessions_brief_says_what_it_was_asked_did_does_and_waits_on() {
         let mut verified = task("a1.1", "Rename Unanswered to Knowledge gaps", TaskState::Verified, 10 * MIN);
         verified.why = "its last message matches: tests pass, screenshot sent".into();
