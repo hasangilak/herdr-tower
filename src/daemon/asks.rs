@@ -1985,7 +1985,7 @@ impl Asks {
     /// state), or another in its place (the old one closes: replaced when it
     /// is the same dialog read again). A set being answered isn't replaced:
     /// the answer reads the screen again when its keys are in.
-    fn upsert(&self, mut set: QuestionSet) -> QuestionSet {
+    pub(super) fn upsert(&self, mut set: QuestionSet) -> QuestionSet {
         // The user's from the start, at the end of a turn: its card comes with its answers.
         if set.kind == "text" && set.state.decision == Decision::Escalated {
             set.coming.get_or_insert_default().until_ms = self.clock.now() + self.waits.own_ms;
