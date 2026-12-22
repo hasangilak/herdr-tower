@@ -1056,7 +1056,7 @@ impl Panel {
                             .items_center()
                             .child(self.sends_words(mbtn(format!("send-{id}"), if merge { "Ask for it" } else { "Send" }, false, None), format!("send-{id}"), cx, move |this, cx| match &s2 {
                                 _ if !this.as_drawn(&d2.id, cx) => this.not_sent(&format!("send-{}", d2.id).into(), No::Changed, cx),
-                                Some((set, t)) => this.commit(set, *t, cx),
+                                Some((set, t)) => this.commit_words(set, *t, cx),
                                 None => this.answer_words(&d2.id, cx),
                             }))
                             .child(mbtn(format!("words-cancel-{id}"), "Cancel", false, None).on_click(cx.listener(move |this, _, _, cx| this.close_pr_words(&id2, cx))))

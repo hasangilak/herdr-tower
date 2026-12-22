@@ -82,6 +82,8 @@ mod gallery;
 mod held;
 #[cfg(test)]
 mod held_tests;
+#[cfg(test)]
+mod press_tests;
 mod hold;
 mod home;
 #[cfg(test)]
