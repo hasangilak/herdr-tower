@@ -506,14 +506,15 @@ pub struct Decision {
     /// On hold (see `Hold`); None: it waits for the user.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hold: Option<Hold>,
-    /// It was on hold and came back, or its answer was taken back: why (its card says so).
+    /// It was on hold and came back: why (its card says so).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub back: Option<Back>,
     /// Where its answer went: what may still be on its way, and can be taken back.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub via: Vec<Via>,
     /// It closed and was asked again soon after, under its key: how it
-    /// ended then (its card says so, and stays the same card).
+    /// ended then (its card says so, and stays the same card). Or its answer
+    /// was taken back before it went in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub again: Option<Back>,
     /// A merge card: what the user asked to have added to its PRs, as sent
@@ -1648,7 +1649,8 @@ impl Book {
         d.state = State::Open;
         d.answer.clear();
         d.via.retain(|v| !who.iter().any(|w| w.address == v.session));
-        d.back = Some(Back { why: why.into(), at_ms: now });
+        // (Its own line, with the time. Not `back`: that is "Back from hold", and rings the phone.)
+        (d.back, d.again) = (None, Some(Back { why: why.into(), at_ms: now }));
         true
     }
 

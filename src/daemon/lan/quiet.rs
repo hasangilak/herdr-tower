@@ -1172,7 +1172,7 @@ mod tests {
         assert_eq!(r.stranger("POST", &format!("/v1/decisions/{id}/take-back")), 401);
         let (st, v) = r.post(&format!("/v1/decisions/{id}/take-back"), "{}");
         assert_eq!((st, v["taken_back"].clone(), v["decision"]["state"].as_str()), (200, json!(["tw-q-t"]), Some("open")), "{v}");
-        assert_eq!(v["decision"]["back"]["why"], "Your answer was taken back before it went in: \"Open it.\"");
+        assert_eq!(v["decision"]["again"]["why"], "Your answer was taken back before it went in: \"Open it.\"");
         assert!(r.get("/v1/decisions").1["answers_waiting"].as_array().unwrap().is_empty());
         // Again, or one that went in: it says so. One nobody has: a 404.
         let (st, v) = r.post(&format!("/v1/questions/{q}/take-back"), "{}");

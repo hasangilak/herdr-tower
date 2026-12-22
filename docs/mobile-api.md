@@ -1481,9 +1481,10 @@ them). A `WaitingAnswer`:
 when shop's turn ends" with Undo, also when the card itself is over
 already. Undo is `POST /v1/decisions/{decision}/take-back` (with no
 `decision`: `/v1/questions/{question}/take-back`). After it the card is in
-the queue again with its choices; its `back.why` says that the answer was
-taken back. On `409 went_in`, say that it went in, and when (`at_ms`). It
-goes in or it is taken back, never both.
+the queue again with its choices; its `again` (`{"why", "at_ms"}`, the line
+on a card that was asked again) says that the answer was taken back, and
+when. It isn't new: don't notify it. On `409 went_in`, say that it went in,
+and when (`at_ms`). It goes in or it is taken back, never both.
 
 ### A mission
 

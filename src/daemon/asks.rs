@@ -5507,7 +5507,8 @@ pub(super) mod tests {
                 assert_eq!((set.state.phase.clone(), set.state.decision, set.tabs.clone(), set.answered_with.as_str()), (Phase::Open, Decision::Escalated, q.tabs.clone(), ""), "{at}");
                 assert_eq!((card.state, card.closed_ms, card.answer.as_str(), card.count, card.title.as_str()), (crate::decisions::State::Open, None, "", before.count, before.title.as_str()), "{at}");
                 assert_eq!(card.options.len(), before.options.len(), "{at}: with its choices");
-                assert_eq!(card.back.as_ref().unwrap().why, "Your answer was taken back before it went in: \"Open it.\"", "{at}");
+                assert_eq!(card.again.as_ref().unwrap().why, "Your answer was taken back before it went in: \"Open it.\"", "{at}");
+                assert!(card.back.is_none(), "{at}: it wasn't on hold");
                 assert_eq!((open_decisions(&a), a.waiting_answers().len(), user.lock().unwrap().len()), (1, 0, told), "{at}: one card, and nothing said: they did it");
                 // The turn ends: nothing goes in.
                 let done = SessionStatus::parse("done");
@@ -5559,7 +5560,7 @@ pub(super) mod tests {
         let Err(NotBack::WentIn(Some(at))) = a.take_back(&q.id, true) else { panic!("it went in") };
         let said = NotBack::WentIn(Some(at)).say(&q.id);
         assert_eq!(said, format!("Not taken back: the answer to {} went in already, at {}", q.id, crate::spaces::chrono_hm(at)));
-        assert!(d.get(&d.answered_by(&q.id).unwrap()).unwrap().back.is_none());
+        assert!(d.get(&d.answered_by(&q.id).unwrap()).unwrap().again.is_none());
     }
 
     /// One card, two sessions: in one the answer is, the other still works.
@@ -5617,14 +5618,14 @@ pub(super) mod tests {
             if waits {
                 assert_eq!(r.unwrap()["taken_back"], json!(["tw-tb6"]));
                 assert_eq!((card.state, card.closed_ms, card.options.len(), card.via.len()), (crate::decisions::State::Open, None, 2, 0));
-                assert_eq!(card.back.unwrap().why, "Your answer was taken back before it went in: \"A sidebar\"");
+                assert_eq!(card.again.unwrap().why, "Your answer was taken back before it went in: \"A sidebar\"");
                 assert_eq!(open_decisions(&a), 1);
                 // Answered anew: that one goes.
                 super::super::decisions::tests::answered_with(&d, &a, &id, &json!({ "choice": 0 }), &send);
                 assert_eq!(d.get(&id).unwrap().answer, "Tabs");
             } else {
                 assert!(r.unwrap_err().to_string().contains("went in already, at "));
-                assert_eq!((card.state, card.back, open_decisions(&a)), (crate::decisions::State::Answered, None, 0));
+                assert_eq!((card.state, card.again, open_decisions(&a)), (crate::decisions::State::Answered, None, 0));
             }
         }
     }
