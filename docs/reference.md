@@ -533,7 +533,8 @@ didn't, and every merge into main or prod. A flag that comes only from a
 word or a file's name is a guess: the PR's reviewer says whether the change
 really does that, and why, before it agrees, and a cleared one holds
 nothing. A session that didn't say how it checked its PR is asked once, and
-the merge waits up to ten minutes for its answer.
+the merge waits for its answer, ten minutes from when it reads the question
+and half an hour at most; with none, the merge's record says so.
 
 **Every PR says how it is validated.** The plan gives each PR its checks
 (what each shows, the exact test, command or live step, the evidence it

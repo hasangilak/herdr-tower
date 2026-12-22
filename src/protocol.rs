@@ -210,7 +210,7 @@ pub enum Request {
         by: String,
     },
     /// `tower drive …` (`crate::drive`): `status`, `met`, `done`, `wait`,
-    /// `stop`, `go`; `may-play`: whether `from` may start the paused bug queue.
+    /// `stop`, `go`.
     Drive {
         action: String,
         #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -220,6 +220,13 @@ pub enum Request {
         item: Option<usize>,
         #[serde(default, skip_serializing_if = "String::is_empty")]
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+    },
+    /// Whether the terminal `from` carries the user's word (`peers::Caller`):
+    /// for a command that does its own work, before it lets go what they held
+    /// (dev deploys, the paused bug queue).
+    UsersWord {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<String>,
     },

@@ -182,6 +182,7 @@ impl Review {
             reviewer_name: self.reviewer_name.clone(),
             line: String::new(),
             sha: if self.status == Status::Agreed { self.agreed_on().to_string() } else { String::new() },
+            base: self.base.clone(),
         };
         b.line = match self.waiting() {
             true => format!("Review waits to open: {}", self.waits),
@@ -254,6 +255,9 @@ pub struct Brief {
     /// The head commit an agreement is on ("": not agreed).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub sha: String,
+    /// The branch it was reviewed for ("": not known).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub base: String,
 }
 
 impl Brief {
@@ -478,6 +482,7 @@ pub fn into_dev_lines(pr: &crate::prs::Pr) -> String {
     if !due.is_empty() {
         s += &format!(" {}", due.replacen("The tower merges this PR into dev itself once you agree, unless it does something that stays the user's. It", "Unless it does something that stays the user's: the tower", 1).trim_end());
     }
+    s += &format!("\n{}", crate::into_dev::add_line(pr, "tower"));
     s += &format!(
         "\nJust before you agree, look at tower review show {key}: `to_rule` is what you still have to rule on (agreeing is refused until you have), and `on_dev` the checks its session left for dev, after the merge. One of those that can run before the merge: tower review holds {key} <check> \"<how it can run now>\" (it then holds the merge until it passed)."
     );
@@ -866,6 +871,22 @@ impl Book {
         Ok(r.clone())
     }
 
+    /// The PR merges into `base` on GitHub now, not into the branch its
+    /// reviewer was told: what is agreed on isn't what would be merged.
+    /// Refused once, the review for that branch from here on.
+    pub fn agree_base(&mut self, key: &str, base: &str) -> Result<()> {
+        let Some(r) = self.get_mut(key) else { bail!("no review of {key}") };
+        if r.status.over() || base.is_empty() || r.base == base {
+            return Ok(());
+        }
+        let was = std::mem::replace(&mut r.base, base.to_string());
+        if was.is_empty() {
+            return Ok(());
+        }
+        let (n, repo) = (r.number, &r.repo);
+        bail!("not agreed: you reviewed PR #{n} for merging into {was}, and on GitHub it merges into {base} now. Look at what it changes there (gh pr diff {n} --repo {repo}), then agree again (or report what is critical).")
+    }
+
     /// Commits were pushed to a PR still under review (`pr`, at its new
     /// head: a fix, or a rebase or force-push that left the commit it began
     /// at on no branch): the review follows it to that head. None when it
@@ -898,6 +919,9 @@ impl Book {
         let line = format!("new commits since the agreement on {}: reviewed again at {}", short(was.agreed_on()), short(&pr.head_sha));
         r.again_from = was.agreed_on().to_string();
         r.head_sha = pr.head_sha.clone();
+        if !pr.base.is_empty() {
+            r.base = pr.base.clone();
+        }
         r.agreed_sha = String::new();
         r.status = Status::Reviewing;
         (r.rounds, r.critical) = (0, 0);

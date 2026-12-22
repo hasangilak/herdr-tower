@@ -178,6 +178,13 @@ impl Decisions {
     /// Changes the book, keeps it, and publishes the queue as it stands
     /// now. The book is held until the state has it, so two changes at once
     /// never leave the older queue in the state.
+    /// Something kept with a card that shows nowhere.
+    pub fn keep(&self, f: impl FnOnce(&mut Book)) {
+        let mut b = lock(&self.book);
+        f(&mut b);
+        self.save(&b);
+    }
+
     fn change<R>(&self, f: impl FnOnce(&mut Book, u64) -> R) -> R {
         let now = crate::history::now_ms();
         let (r, back, review_held) = {
@@ -1142,6 +1149,14 @@ impl Decisions {
                 self.answered(id, &label);
                 Ok(json!({ "ok": true, "id": id, "state": "answered", "answer": label }))
             }
+            Act::AutoMerge { on, label } => {
+                // (Written before the card closes: one that couldn't be stays to be tried again.)
+                if let Err(e) = crate::config::set_auto_merge(&crate::config::config_file(), on) {
+                    return Err(Refused::Failed(format!("{e:#}")));
+                }
+                self.answered(id, &label);
+                Ok(json!({ "ok": true, "id": id, "state": "answered", "answer": label, "auto_merge": on }))
+            }
             Act::ClaudeCode { look: false, .. } => match self.dismiss(id) {
                 Ok(d) => Ok(json!({ "ok": true, "id": id, "state": d.state.word() })),
                 Err(e) => Err(Refused::Failed(format!("{e:#}"))),
@@ -1266,6 +1281,11 @@ impl Decisions {
     pub fn offer_claude_code(&self, version: &str, card: crate::failover::Card) -> Option<(String, bool)> {
         let key = format!("{}{}", decisions::CLAUDE_CODE_KEY, version.trim());
         self.offer_own(&key, Some(card), "claude-code", "Claude Code changed what the tower reads", |b, c, now| b.claude_code(version, c?, now))
+    }
+
+    /// What auto-merge covers since it is wider (`super::automerge::say_wider`): its card's id.
+    pub fn offer_auto_merge(&self, card: crate::failover::Card) -> Option<String> {
+        self.offer_own(decisions::AUTO_MERGE_KEY, Some(card), "auto-merge", "what auto-merge covers now", |b, c, now| b.auto_merge_wider(c?, now)).map(|(id, _)| id)
     }
 
     /// A card of the tower's own (`key`), changed only when its words or options did.
