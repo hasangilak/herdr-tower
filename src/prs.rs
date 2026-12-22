@@ -122,7 +122,21 @@ fn unvalidated(pr: &Pr) -> bool {
         && !pr.asked_validation
         && crate::prscore::is_dev(&pr.base)
         && pr.score.as_ref().is_some_and(|s| !s.needs_review && s.planned.is_none())
-        && pr.validation.as_ref().is_none_or(|v| v.checks.is_empty())
+        && no_checks(pr)
+}
+
+/// None of its checks is known: neither planned nor reported.
+fn no_checks(pr: &Pr) -> bool {
+    pr.validation.as_ref().is_none_or(|v| v.checks.is_empty())
+}
+
+/// How long its merge card waits for its session's answer once it was asked
+/// how it validated it. Of the 58 answers from 25 Nov to 21 Dec, half came
+/// within 46 seconds and 51 within this.
+pub const VALIDATION_WAIT_MS: u64 = 10 * 60_000;
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// One pull request, as the chip shows it.
@@ -193,6 +207,12 @@ pub struct Pr {
     /// into dev that no plan predicted: `prscore::unvalidated_note`).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub asked_validation: bool,
+    /// When it was told that (unix ms), while the tower still waits for its
+    /// answer: its merge card waits as long (`VALIDATION_WAIT_MS` at most),
+    /// or the user merges by hand what the tower would have a minute later.
+    /// 0: nothing is waited for.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub validation_wait_ms: u64,
     /// How its plan said it is validated (its checks and edge cases), and
     /// where each check stands (`tower validate`); none when no plan predicted it.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1242,8 +1262,9 @@ pub type OnMerged = Box<dyn Fn(&Pr, &str) + Send + Sync>;
 pub type OnScore = Box<dyn Fn(&Pr) -> crate::prscore::Scored + Send + Sync>;
 
 /// Its session finished its turn on a PR without reporting these planned
-/// checks (now marked not run): the daemon tells the session.
-pub type OnUnreported = Box<dyn Fn(&Pr, &[crate::prscore::Check]) + Send + Sync>;
+/// checks (now marked not run): the daemon tells the session. False when it
+/// wasn't told (it is gone, or there is nothing to ask for).
+pub type OnUnreported = Box<dyn Fn(&Pr, &[crate::prscore::Check]) -> bool + Send + Sync>;
 /// Who opened a PR (`opener` over the sessions here), given the one that
 /// mentions it (empty: none). `only_it`: whether that one's own `gh pr create`
 /// opened it, nobody else looked at (Some(it) if so).
@@ -1402,6 +1423,14 @@ impl Prs {
         }
         self.store(pr.clone(), "update", true);
         Ok(pr)
+    }
+
+    /// Its session reported its checks that long ago.
+    #[cfg(test)]
+    pub fn reported_ago(&self, k: &str, ms: u64) {
+        let mut pr = self.get(k).unwrap();
+        pr.validation.iter_mut().flat_map(|v| v.checks.iter_mut()).for_each(|c| c.at_ms = c.at_ms.map(|t| t - ms));
+        self.store(pr, "update", true);
     }
 
     /// Its session reports one of its planned checks (`tower validate`):
@@ -1678,14 +1707,14 @@ impl Prs {
                     // mention of it isn't that).
                     let unreported = if waiting && pr.session == session { pr.validation.as_mut().map(|v| v.finished(now)).unwrap_or_default() } else { vec![] };
                     let ask = waiting && pr.session == session && unvalidated(&pr);
-                    if waiting && (!pr.waiting || !unreported.is_empty() || ask) {
+                    if waiting && (!pr.waiting || !unreported.is_empty()) {
                         pr.waiting = true;
-                        pr.asked_validation |= ask;
                         self.store(pr.clone(), "update", true);
                     }
                     self.told_unreported(&pr, &unreported);
                     if ask {
-                        self.told_unvalidated(&pr);
+                        self.ask_validation(&k);
+                        pr = self.get(&k).unwrap_or(pr);
                     }
                     open.push(pr);
                 }
@@ -1732,7 +1761,6 @@ impl Prs {
             // Found as its session finished its turn on it: none of its checks was reported.
             let unreported = if waiting { pr.validation.as_mut().map(|v| v.finished(now)).unwrap_or_default() } else { vec![] };
             let ask = waiting && unvalidated(&pr);
-            pr.asked_validation |= ask;
             eprintln!(
                 "[prs] {k} by {} ({}): {} into {}, {}{}",
                 pr.session,
@@ -1767,7 +1795,8 @@ impl Prs {
             }
             self.told_unreported(&pr, &unreported);
             if ask {
-                self.told_unvalidated(&pr);
+                self.ask_validation(&k);
+                pr = self.get(&k).unwrap_or(pr);
             }
             open.push(pr);
         }
@@ -1835,14 +1864,39 @@ impl Prs {
         self.mid_turn.lock().unwrap_or_else(|e| e.into_inner()).remove(session).unwrap_or_default()
     }
 
-    /// Its session finished its turn on a low-risk PR into dev that no plan
-    /// predicted, with none of its own checks reported: told once (empty
-    /// `missing`: `on_unreported` sends `prscore::unvalidated_note` then).
-    fn told_unvalidated(&self, pr: &Pr) {
-        eprintln!("[prs] {}: no validation reported by its session: asking it once", pr.key());
-        if let Some(f) = self.on_unreported.get() {
-            f(pr, &[]);
+    /// A low-risk PR into dev that no plan predicted waits for its merge with
+    /// none of its session's own checks reported: the session is told once
+    /// (empty `missing`: `on_unreported` sends `prscore::unvalidated_note`
+    /// then), and its answer is waited for. At its turn's end on the PR, or
+    /// at the auto-merge's next look when no turn end was seen (monitors
+    /// left running, a Stop hook): 19 Dec, two agreed at 03:15 waited for
+    /// the user until 09:45 because nobody had asked. True when it was told.
+    pub fn ask_validation(&self, k: &str) -> bool {
+        let Some(pr) = self.get(k).filter(unvalidated) else { return false };
+        eprintln!("[prs] {k}: no validation reported by its session: asking it once");
+        let told = self.on_unreported.get().is_some_and(|f| f(&pr, &[]));
+        // (Its session may have reported meanwhile.)
+        let Some(mut pr) = self.get(k) else { return told };
+        pr.asked_validation = true;
+        // Nobody to answer (its session is gone): nothing to wait for, the user's at once.
+        pr.validation_wait_ms = if told && no_checks(&pr) { crate::history::now_ms() } else { 0 };
+        self.store(pr, "update", true);
+        told
+    }
+
+    /// Its session answered, or didn't in time: its answer isn't waited for
+    /// any more, and what is the user's by now gets its merge card.
+    pub fn validation_waited(&self, k: &str, now: u64) {
+        let Some(mut pr) = self.get(k).filter(|p| p.validation_wait_ms > 0) else { return };
+        let late = now.saturating_sub(pr.validation_wait_ms) >= VALIDATION_WAIT_MS;
+        if !late && no_checks(&pr) {
+            return;
         }
+        if no_checks(&pr) {
+            eprintln!("[prs] {k}: its session didn't say how it validated it in {} minutes: the user's", VALIDATION_WAIT_MS / 60_000);
+        }
+        pr.validation_wait_ms = 0;
+        self.store(pr, "update", true);
     }
 
     fn told_unreported(&self, pr: &Pr, unreported: &[crate::prscore::Check]) {
@@ -2029,6 +2083,7 @@ fn keep_own(pr: &mut Pr, old: &Pr) {
     pr.impact = old.impact.clone();
     pr.described = old.described.clone();
     pr.asked_body = old.asked_body;
+    (pr.asked_validation, pr.validation_wait_ms) = (old.asked_validation, old.validation_wait_ms);
     pr.fix = old.fix.clone();
     pr.ticket = old.ticket.clone();
 }
@@ -2656,7 +2711,10 @@ remote:   https://github.com/acme/shop/pull/new/feat/titles", "2026-12-11T10:55:
         prs.on_change(Box::new(move |op, pr| o2.lock().unwrap().push(format!("{op} {} {}", pr.key(), pr.session))));
         let told = Arc::new(Mutex::new(0));
         let t2 = told.clone();
-        prs.on_unreported(Box::new(move |_, _| *t2.lock().unwrap() += 1));
+        prs.on_unreported(Box::new(move |_, _| {
+            *t2.lock().unwrap() += 1;
+            true
+        }));
         let (pr, how) = prs.track("o/app", 41, "t3", "api", Some("ctx")).unwrap();
         assert_eq!((how, pr.session.as_str(), pr.name.as_str(), pr.space.as_deref(), pr.waiting), ("tracked", "t3", "api", Some("ctx"), true));
         assert_eq!(ops.lock().unwrap()[0], "open o/app#41 t3", "stored as found: its review begins");

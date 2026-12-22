@@ -2201,6 +2201,16 @@ only when all of these hold:
   fixed since), or a review that ended without agreement is the user's;
 - the tower hasn't failed to merge it at this commit.
 
+A PR no plan predicted needs the checks its session ran, reported with
+evidence. A session that reported none is asked once
+(`Prs::ask_validation`): at its turn's end on the PR, or at the next look
+once the PR waits for its merge (no turn end is seen while monitors run or
+a Stop hook holds the turn). Its answer is waited for, ten minutes at most
+(`VALIDATION_WAIT_MS`), and only where it decides: a PR that is the user's
+anyway (no reviewer, failing checks) has its card at once, and so has one
+whose session is gone. Its session reports check by check, so the merge
+waits until nothing more was reported for 45 seconds.
+
 Every ten seconds the daemon's PR thread looks (`AutoMerger::tick`): a
 ready PR's files are read once more right before the merge (a migration
 that came in with the last push stops it), then `prs::merge` merges it

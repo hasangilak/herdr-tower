@@ -524,7 +524,9 @@ money, new dependencies, security) or **Low risk**, with why. The real PR
 carries its prediction's score, read again on its own files, on its row of
 the merge card. With **auto-merge** on (Settings → Pull requests, `tower
 automerge on`; off unless you turn it on) the tower merges a low-risk PR
-into dev itself once its checks pass and its reviewer found nothing;
+into dev itself once its checks pass and its reviewer found nothing. A
+session that didn't say how it checked its PR is asked once, and the merge
+card waits up to ten minutes for its answer;
 anything that needs review, and every merge into main or prod, stays
 yours.
 
