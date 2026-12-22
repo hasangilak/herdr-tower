@@ -173,12 +173,13 @@ impl Places {
     /// Number key `key` (0 for key 1): the button it presses, and whether it counts.
     fn keyed(&self, key: usize, now: Instant) -> Option<(SharedString, Result<(), No>)> {
         let (id, m) = self.marks.iter().find(|(_, m)| m.frame == self.frame && m.key == Some(key))?;
-        let counts = if !m.shown {
-            Err(No::Hidden)
-        } else if m.stood(now) {
-            Ok(())
-        } else {
+        // (First whether it stood: out of view or not, what came up only just now is nobody's answer.)
+        let counts = if !m.stood(now) {
             Err(m.was)
+        } else if !m.shown {
+            Err(No::Hidden)
+        } else {
+            Ok(())
         };
         Some((id.clone(), counts))
     }
@@ -292,7 +293,9 @@ impl Panel {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn stands_for(&self, takes: Takes, el: Stateful<gpui::Div>, id: impl Into<SharedString>, key: Option<usize>, what: impl Into<String>, cx: &mut Context<Self>, then: impl Fn(&mut Self, &mut Context<Self>) + 'static) -> Stateful<gpui::Div> {
         let id = id.into();
-        el.relative().child(self.still.mark(id.clone(), key, what.into())).on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+        // It says its words under what the card asks: under another question the same "Yes" is another answer.
+        let what = format!("{}\u{1d}{}", what.into(), self.shown_face.as_ref().map_or("", |(face, _)| face.as_str()));
+        el.relative().child(self.still.mark(id.clone(), key, what)).on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
             if this.counts(&id, ev, takes, cx) {
                 then(this, cx)
             }
@@ -311,6 +314,12 @@ impl Panel {
         counts.is_ok()
     }
 
+    /// Whether a button of the open card answers to number key `key`.
+    pub(super) fn has_key(&self, key: usize) -> bool {
+        let p = self.still.0.borrow();
+        p.marks.values().any(|m| m.frame == p.frame && m.key == Some(key))
+    }
+
     /// Whether number key `key` counts for the open card: `None` when no
     /// button of it answers to that number.
     pub(super) fn key_counts(&mut self, key: usize, cx: &mut Context<Self>) -> Option<bool> {
@@ -318,9 +327,9 @@ impl Panel {
         let counts = match counts {
             // (As before, a key answers a card longer than the window too.)
             Err(No::Hidden) if look::before() => Ok(()),
-            Ok(()) if self.fresh() => Err(No::Changed),
             other => other,
         };
+        let counts = counts.and_then(|()| if self.fresh() { Err(No::Changed) } else { Ok(()) });
         match counts {
             Err(no) => self.not_sent(&id, no, cx),
             Ok(()) => self.still.0.borrow_mut().said = None,

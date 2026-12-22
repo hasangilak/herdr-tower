@@ -943,6 +943,9 @@ impl Panel {
         if self.keyed.is_some_and(|at| ev.is_held || at.elapsed() < Duration::from_millis(home::KEY_GAP_MS)) || !ev.is_held && !counts(self, cx) {
             // Held, pressed twice, or meant for what was there a moment ago (`still`, which says so): no answer.
             cx.stop_propagation();
+        } else if ev.is_held && self.has_key(n) {
+            // Held on after a press that didn't count: it isn't typed either.
+            cx.stop_propagation();
         } else if !ev.is_held && self.press_number(n, cx) {
             self.keyed = Some(Instant::now());
             cx.stop_propagation();

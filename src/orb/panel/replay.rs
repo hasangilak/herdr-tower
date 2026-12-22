@@ -78,6 +78,8 @@ pub(super) struct Told {
     right: usize,
     wrong: usize,
     nothing: usize,
+    /// ... of these: held back, and said so.
+    held: usize,
     /// What went wrong, in words.
     lines: Vec<String>,
 }
@@ -294,7 +296,10 @@ pub(super) fn round(cx: &mut TestAppContext, look: Choice, full: bool, seed: usi
         }
         let meant = |(card, said): &(String, String)| if id == "d3" || id == "d6" { card == &id || card.contains('#') } else { card == &id && said == &words };
         match did.as_slice() {
-            [] => told.nothing += 1,
+            [] => {
+                told.nothing += 1;
+                told.held += w.panel.read_with(w.cx, |p, _| p.still.told()).is_some() as usize;
+            }
             list if list.iter().all(meant) => told.right += 1,
             list => {
                 told.wrong += 1;
@@ -328,14 +333,15 @@ fn replay(cx: &mut TestAppContext, look: Choice, full: bool) -> Told {
         println!("  {l}");
     }
     println!(
-        "{look:?} {}: {} presses, moved {} (within the last 300 ms {}), did what was meant {}, something else {}, nothing {}",
+        "{look:?} {}: {} presses, moved {} (within the last 300 ms {}), did what was meant {}, something else {}, nothing {} (held back {})",
         if full { "window" } else { "panel" },
         told.presses,
         told.moved,
         told.moved_late,
         told.right,
         told.wrong,
-        told.nothing
+        told.nothing,
+        told.held
     );
     told
 }

@@ -154,7 +154,8 @@ fn migrates(command: &str) -> bool {
 pub(super) fn offer_face(d: &Decision, step: usize, lines: &[Line], answers: &[Answer]) -> String {
     let heads: Vec<&str> = lines.iter().map(|l| l.pr.head_sha.as_str()).collect();
     let offers: Vec<String> = answers.iter().map(|a| format!("{}\u{1e}{:?}", a.label, a.press)).collect();
-    format!("{}|{step}|{}|{}", super::home::face(d), heads.join("\u{1f}"), offers.join("\u{1f}"))
+    // And what it asks: the same "Yes" under another question is another answer.
+    format!("{}|{step}|{}|{}|{}|{}", super::home::face(d), heads.join("\u{1f}"), offers.join("\u{1f}"), d.headline(), d.summary)
 }
 
 /// The open card's answers that are in view, by their place (`marks_view`).
@@ -869,10 +870,13 @@ impl Panel {
     /// `offer_face` of `d` as it is now.
     pub(super) fn offer_of(&mut self, d: &Decision, cx: &mut Context<Self>) -> String {
         let set = if d.kind == Kind::Merge { None } else { self.set_of(d, cx) };
-        let step = set.map_or(0, |s| self.step_of(&s));
+        let (step, asks) = set.map_or((0, String::new()), |s| {
+            let step = self.step_of(&s);
+            (step, s.tabs.get(step).map(|t| t.question.clone()).unwrap_or_default())
+        });
         let lines = if d.kind == Kind::Merge { self.card_lines(d, cx) } else { vec![] };
         let answers = self.card_answers(d, cx);
-        offer_face(d, step, &lines, &answers)
+        format!("{}|{asks}", offer_face(d, step, &lines, &answers))
     }
 
     /// What an answer does, by its button or its number key.
