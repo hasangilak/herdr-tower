@@ -653,3 +653,28 @@ fn the_spaces_name_is_whole_and_moves_no_answer(cx: &mut TestAppContext) {
         }
     }
 }
+
+/// A name that comes late, goes or is another one while the card is open waits behind the word, as other texts do.
+#[gpui::test]
+fn another_name_moves_no_answer(cx: &mut TestAppContext) {
+    let long = "checkout-redesign \u{203A} bug-currency-for-guests-abroad";
+    let named = |name: &str| {
+        let mut d = question("d1");
+        d["space"] = json!(name);
+        d
+    };
+    for (look, full) in EVERY {
+        for (first, then) in [("", long), ("shop", long), (long, "shop"), (long, "")] {
+            let what = format!("{look:?} {full} \u{201C}{first}\u{201D}, then \u{201C}{then}\u{201D}");
+            let mut w = Win::open(cx, "named", look, full, vec![named(first)], vec![]);
+            w.here();
+            wait(READ);
+            let was = w.answer("d1");
+            w.now_has(vec![named(then)], vec![]);
+            w.draw();
+            assert_eq!((w.answer("d1"), news(&mut w)), (was, News::More), "{what}");
+            w.click(was, 1, 0);
+            assert!(w.answered("d1"), "{what}: {:?}", told(&mut w));
+        }
+    }
+}

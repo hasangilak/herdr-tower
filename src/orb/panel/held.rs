@@ -107,6 +107,7 @@ impl Held {
         news = news.max(keep(&first.detail, &mut d.detail, News::Changed));
         news = news.max(keep(&first.full, &mut d.full, News::More));
         news = news.max(keep(&first.why, &mut d.why, News::More));
+        news = news.max(keep(&first.space, &mut d.space, News::More));
         if first.scores != d.scores {
             d.scores = first.scores.clone();
             news = news.max(News::More);
