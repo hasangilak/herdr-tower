@@ -55,6 +55,8 @@ enum Fit {
 pub(super) struct Words {
     /// What they say: other words are read anew.
     text: String,
+    /// With what Details adds to them.
+    more: bool,
     scroll: ScrollHandle,
     seen: Rc<RefCell<Seen>>,
 }
@@ -154,9 +156,18 @@ impl Panel {
     }
 
     /// `parts`, the text of card `d`, which says `text`: over its answers, in their box.
-    pub(super) fn words_box(&mut self, text: String, parts: Vec<AnyElement>, for_good: bool, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    /// `more`: its Details are open, and a merge card's text has more of the same then.
+    pub(super) fn words_box(&mut self, (text, more): (String, bool), parts: Vec<AnyElement>, for_good: bool, cx: &mut Context<Self>) -> Vec<AnyElement> {
         if self.words.text != text {
-            self.words = Words { text, ..Default::default() };
+            self.words = Words { text, more, ..Default::default() };
+        } else if self.words.more != more {
+            // It lies anew. What was read to its end stays read; else its parts are elsewhere by now.
+            self.words.more = more;
+            let mut seen = self.words.seen.borrow_mut();
+            seen.fit = Fit::New;
+            if seen.all.is_none() {
+                seen.was.clear();
+            }
         }
         let (view, window) = (self.kept.view(), self.window_high);
         {

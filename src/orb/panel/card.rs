@@ -573,9 +573,9 @@ impl Panel {
         let says = {
             let asks = set.as_ref().map(|s| (step, s.detail.as_str(), s.tabs.iter().map(|t| (t.question.as_str(), t.was.as_str(), t.also.as_str())).collect::<Vec<_>>()));
             let does: Vec<_> = lines.iter().map(|l| (&l.key, &l.pr.head_sha, &l.pr.title, &l.pr.body, &l.pr.described)).collect();
-            format!("{} {:?} {:?} {:?} {asks:?} {does:?} {}", d.id, d.headline(), d.summary, d.detail, open && !lines.is_empty())
+            format!("{} {:?} {:?} {:?} {asks:?} {does:?}", d.id, d.headline(), d.summary, d.detail)
         };
-        body.extend(self.words_box(says, words, super::words::for_good(d), cx));
+        body.extend(self.words_box((says, open && !lines.is_empty()), words, super::words::for_good(d), cx));
         if let Some(why) = self.tower.read(cx).deck.trouble(&d.id) {
             let id = format!("trouble-{}", d.id);
             body.push(div().debug_selector(move || id).child(cstat(sentence(why), true)).into_any_element());
@@ -1028,6 +1028,7 @@ impl Panel {
             let key = format!("text:{}", d.id);
             div()
                 .id(SharedString::from(format!("details-{}", d.id)))
+                .debug_selector(|| format!("details-{}", d.id))
                 .reach()
                 .flex_none()
                 .h(px(34.0))

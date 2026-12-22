@@ -4,7 +4,7 @@
 use gpui::{ScrollDelta, TestAppContext, size};
 use serde_json::{Value, json};
 
-use super::super::clicks::{EVERY, READ, Win, merge, question, wait};
+use super::super::clicks::{EVERY, READ, Win, merge, pr, question, wait};
 use super::super::held::News;
 use super::super::{H, W};
 use super::*;
@@ -240,6 +240,46 @@ fn a_merge_into_main_is_for_good() {
         serde_json::from_value::<Decision>(m).unwrap()
     };
     assert_eq!((for_good(&of("main")), for_good(&of("dev"))), (true, false));
+}
+
+/// "Details" on a merge card adds to its text: what was read to its end stays read, what wasn't is still to be read.
+#[gpui::test]
+fn details_dont_start_the_reading_again(cx: &mut TestAppContext) {
+    let body = "The page for saved cards, with one list for all of them. It stays off until the switch is turned on, and the old page is as it was, with all its links and its own address.";
+    let title = "One page for all saved cards, with a list that shows the newest first, a switch that keeps it off for now, and the old page left where it was until everybody has moved over to it";
+    let ns = [57, 58, 59, 60];
+    let list: Vec<Value> = ns.iter().map(|n| { let mut p = pr(*n, "main", "passing"); (p["title"], p["body"]) = (json!(title), json!(body)); p }).collect();
+    for (look, full) in NEW {
+        for reads in [true, false] {
+            let mut m = merge(&ns);
+            for p in m["prs"].as_array_mut().unwrap() {
+                p["base"] = json!("main");
+            }
+            let mut w = open(cx, "details", look, full, vec![m], list.clone());
+            for _ in 0..12 {
+                if !reads || read(&mut w) {
+                    break;
+                }
+                wheel(&mut w, -80.0);
+            }
+            wait(READ);
+            w.draw();
+            let had = read(&mut w);
+            assert_eq!(had, reads, "{full}: for a text longer than its box");
+            let to = w.at("details-m1").expect("no Details").center();
+            w.click(to, 1, 0);
+            for _ in 0..4 {
+                w.draw();
+            }
+            assert!(at(&mut w).1 > 1.0, "{full}: with its Details the text has room for all");
+            assert_eq!(read(&mut w), had, "{full} {reads}");
+            wait(READ);
+            w.draw();
+            w.key_1();
+            let refused = told(&mut w);
+            assert_eq!(refused, if had { None } else { Some(No::Unread) }, "{full} {reads}");
+        }
+    }
 }
 
 /// A session's own question has no rule that says so, but its words do.
