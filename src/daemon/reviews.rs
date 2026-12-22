@@ -1836,4 +1836,33 @@ mod tests {
         let reviewer = reviews.get(k).unwrap().reviewer;
         reviews.request("agree", k, None, "fine", Some(&reviewer)).unwrap();
     }
+
+    /// Review of #47 (fails at 7fe0c9af9): once the tower merges on an agreement, only the reviewer's counts.
+    #[test]
+    fn r47_only_its_reviewer_agrees() {
+        let (reviews, hands, prs, _) = setup("r47-agree");
+        into_dev(&prs);
+        let f = prs.gh().with_file_name("pr-12.json");
+        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        v["statusCheckRollup"] = json!([{"__typename":"CheckRun","name":"test","status":"COMPLETED","conclusion":"SUCCESS"}]);
+        v["title"] = json!("Show the total");
+        v["files"] = json!([{ "path": "src/Cart.tsx", "additions": 1, "deletions": 0 }]);
+        std::fs::write(&f, v.to_string()).unwrap();
+        lock(&hands.owner)["status"] = json!({ "app": "claude" });
+        hands.auto.store(true, std::sync::atomic::Ordering::SeqCst);
+        prs.on_score(Box::new(|pr| crate::prscore::Scored {
+            score: Some(crate::prscore::combine(None, &crate::prscore::real_score("Show the total", &["src/Cart.tsx".to_string()]), &pr.head_sha)),
+            validation: None,
+            impact: Some(crate::impact::Impact { sha: pr.head_sha.clone(), ..Default::default() }),
+        }));
+        found(&prs, &reviews, "t3", "shop");
+        let k = "o/app#12";
+        assert_eq!(reviews.get(k).unwrap().reviewer, "t9");
+        prs.report_check(k, "Cart tests", "passed", "12 passed", "t3").unwrap();
+        prs.reported_ago(k, 60_000);
+        // t3 is the PR's own session; t9 has said nothing.
+        let own = reviews.request("agree", k, None, "fixed, all good", Some("t3")).map(|_| ()).map_err(|e| e.to_string());
+        let merged = super::super::automerge::AutoMerger::new(prs.clone(), || true).tick();
+        assert_eq!((own.is_err(), merged), (true, Vec::<String>::new()));
+    }
 }

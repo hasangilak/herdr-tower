@@ -545,4 +545,20 @@ mod tests {
             }
         }
     }
+
+    /// Review of #47 (fails at 7fe0c9af9): a dev server, and a run against dev that only a budget stopped, run before the merge.
+    #[test]
+    fn r47_a_check_that_can_run_before_the_merge_isnt_left_for_dev() {
+        let c = |what: &str, how: &str| Check { id: "c1".into(), what: what.into(), how: how.into(), ..Default::default() };
+        let let_through: Vec<String> = [
+            (c("The settings page renders", "npm run dev, open localhost:3000/settings, screenshot"), "no time now"),
+            (c("The smoke run", "scripts/smoke.sh --target dev"), "the test budget is spent"),
+            (c("The cart's unit tests", "npm test in the dev container"), "it takes long"),
+        ]
+        .iter()
+        .filter(|(check, why)| claim(check, why).is_ok())
+        .map(|(check, why)| format!("{} ({why})", check.how))
+        .collect();
+        assert!(let_through.is_empty(), "{let_through:#?}");
+    }
 }
