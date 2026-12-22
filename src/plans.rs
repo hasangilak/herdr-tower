@@ -46,7 +46,8 @@ use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-/// The planner's terminal: one at a time.
+/// The planner's terminal, as an older tower called every plan's: starting
+/// one ended another's. Each plan has its own name now (`planner_name`).
 pub const PLANNER: &str = "tower-planner";
 /// The labels its terminal carries: what it is, and which plan it writes.
 pub const LABEL_ROLE: &str = "tower.role";
@@ -57,6 +58,8 @@ pub const WHITEBOARD_TYPE: &str = "https://claude.ai/artifact/PLsEyfjXbDUM1iasW7
 pub const BRIEF_CHARS: usize = 6_000;
 /// The planner's environment says which plan it writes: its `tower plan say` is its answer.
 pub const ENV_PLAN: &str = "HERDER_TOWER_PLAN";
+/// The findings a planner's first task lists, at most (the newest).
+const TASK_FINDINGS: usize = 40;
 /// Closed plans kept in the store (the newest).
 const KEEP_CLOSED: usize = 20;
 /// A chat message, at most (a pasted log is cut).
@@ -67,7 +70,13 @@ const THREAD_MAX: usize = 200;
 /// The planner is a terminal of this name: a `tower-…` terminal that is no
 /// space's brain.
 pub fn is_planner(name: &str) -> bool {
-    name == PLANNER
+    name == PLANNER || name.strip_prefix(PLANNER).and_then(|r| r.strip_prefix("-p")).is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// The terminal's name of the planner of plan `id`: `tower-planner-p7`. One
+/// per plan, so the planner of one never ends, nor waits for, another's.
+pub fn planner_name(id: &str) -> String {
+    format!("{PLANNER}-{id}")
 }
 
 /// Where the planner's tab goes in Herdr: the space being planned when
@@ -390,6 +399,18 @@ pub struct Plan {
     /// Where each stage stood when last looked at, to tell what changed.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub stage_seen: std::collections::BTreeMap<String, String>,
+    /// The user stopped its work for now (`tower plan pause`): no planner is started for it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paused_ms: Option<u64>,
+    /// The planners started for its findings since one took any in.
+    #[serde(skip_serializing_if = "crate::plan_findings::Tries::is_none")]
+    pub tries: crate::plan_findings::Tries,
+    /// Since when its planner stands as `planner` says.
+    #[serde(skip_serializing_if = "is_zero_ms")]
+    pub stands_ms: u64,
+    /// When its planner last got a word to work on: the user's, or the answer to a question.
+    #[serde(skip_serializing_if = "is_zero_ms")]
+    pub word_ms: u64,
 }
 
 /// A separate reviewer's read of a draft plan, before the user sees it.
@@ -514,7 +535,7 @@ pub fn parse_handoff(text: &str) -> Option<Handoff> {
         if l.starts_with("```") {
             break;
         }
-        let none = |v: &str| matches!(v.trim().trim_end_matches('.').to_lowercase().as_str(), "" | "none" | "nothing" | "n/a" | "-");
+        let none = crate::plan_findings::says_none;
         if let Some((k, v)) = l.split_once(':')
             && !k.contains(' ')
             && ["status", "done", "evidence", "left", "uncertain", "findings", "needs", "next"].contains(&k.trim_matches('*').to_lowercase().as_str())
@@ -534,7 +555,7 @@ pub fn parse_handoff(text: &str) -> Option<Handoff> {
             }
         } else if key == "findings" && l.starts_with('-') {
             let v = l.trim_start_matches('-').trim();
-            if !v.is_empty() && !matches!(v.to_lowercase().as_str(), "none" | "nothing") {
+            if !none(v) {
                 h.findings.push(finding_of(v));
             }
         } else if l.is_empty() {
@@ -614,6 +635,28 @@ pub struct Finding {
     /// The revision that took it in.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub revision: Option<u32>,
+    /// What sessions said of it again (`crate::plan_findings`): no findings of their own.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub also: Vec<Also>,
+    /// When the user was told of it, by the tower.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub told_ms: Option<u64>,
+    /// When the tower was told of it at once, as urgent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub urgent_ms: Option<u64>,
+    /// When the plan's planner got it (one that ends without taking it in leaves it open).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub planner_ms: Option<u64>,
+}
+
+/// A finding said again: by which session, in which words.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Also {
+    pub at_ms: u64,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub session: String,
+    pub text: String,
 }
 
 /// A change to a plan's stages, assumptions or questions.
@@ -869,6 +912,24 @@ impl Plan {
         self.status != Status::Closed
     }
 
+    /// Its findings no revision took in, nor one that waits for the user's
+    /// word: what a planner has to look at.
+    pub fn open_findings(&self) -> impl Iterator<Item = &Finding> {
+        let proposed: Vec<String> = self.revisions.iter().filter(|r| r.status == "proposed").flat_map(|r| r.findings.iter().map(|f| f.to_lowercase())).collect();
+        self.findings.iter().filter(move |f| f.revision.is_none() && !proposed.contains(&f.id.to_lowercase()))
+    }
+
+    /// A change or a question of its planner's waits for the user: what they say is for it.
+    pub fn waits_for_word(&self) -> bool {
+        self.revisions.iter().any(|r| r.status == "proposed") || !self.open_questions().is_empty()
+    }
+
+    /// The findings in a change that waits for the user's word.
+    pub fn proposed_findings(&self) -> impl Iterator<Item = &Finding> {
+        let named: Vec<String> = self.revisions.iter().filter(|r| r.status == "proposed").flat_map(|r| r.findings.iter().map(|f| f.to_lowercase())).collect();
+        self.findings.iter().filter(move |f| f.revision.is_none() && named.contains(&f.id.to_lowercase()))
+    }
+
     /// Its questions not answered yet.
     pub fn open_questions(&self) -> Vec<&Question> {
         self.questions.iter().filter(|q| q.is_open()).collect()
@@ -957,6 +1018,7 @@ impl Plan {
             "critic": self.critic,
             "spikes_pending": self.spikes_pending,
             "account": self.account,
+            "paused_ms": self.paused_ms,
         })
     }
 
@@ -1007,6 +1069,10 @@ pub struct Book {
     pub plans: Vec<Plan>,
     /// The last id's number.
     pub next: u64,
+    /// Since when findings no planner takes are collected for the user: those
+    /// before were told one by one as they came.
+    #[serde(skip_serializing_if = "is_zero_ms")]
+    pub collects_ms: u64,
 }
 
 /// A PR of a space that took no prediction when it was found, open or
@@ -1135,6 +1201,9 @@ impl Book {
             p.thread.drain(..drop);
         }
         p.updated_ms = now;
+        if who == Who::User {
+            p.word_ms = now;
+        }
         Ok(p.clone())
     }
 
@@ -1230,11 +1299,71 @@ impl Book {
             stage: stage.trim().to_string(),
             assumption: assumption.trim().to_string(),
             session: session.trim().to_string(),
-            revision: None,
+            ..Default::default()
         };
         p.findings.push(f.clone());
         p.updated_ms = now;
         Ok(f)
+    }
+
+    /// Finding `f` said again by `session`: its words are kept there (once).
+    pub fn also(&mut self, id: &str, f: &str, text: &str, session: &str, now: u64) -> Result<()> {
+        let p = self.open_mut(id)?;
+        let Some(f) = p.findings.iter_mut().find(|x| x.id == f) else { bail!("plan {id} has no finding {f:?}") };
+        if !f.also.iter().any(|a| a.text == text) {
+            f.also.push(Also { at_ms: now, session: session.to_string(), text: tidy_msg(text) });
+            p.updated_ms = now;
+        }
+        Ok(())
+    }
+
+    /// The findings `ids` of plan `id` (none named: every open one) are with its planner now.
+    pub fn given(&mut self, id: &str, ids: &[String], now: u64) {
+        let Ok(p) = self.open_mut(id) else { return };
+        for f in p.findings.iter_mut().filter(|f| f.revision.is_none() && (ids.is_empty() || ids.contains(&f.id))) {
+            f.planner_ms = Some(now);
+        }
+    }
+
+    /// The user was told of the findings `ids` of plan `id`.
+    pub fn told(&mut self, id: &str, ids: &[String], now: u64) {
+        let Some(p) = self.plans.iter_mut().find(|p| p.id == id) else { return };
+        for f in p.findings.iter_mut().filter(|f| ids.contains(&f.id)) {
+            f.told_ms.get_or_insert(now);
+        }
+    }
+
+    /// The tower was told at once of the urgent findings `ids` of plan `id`.
+    pub fn urged(&mut self, id: &str, ids: &[String], now: u64) {
+        let Some(p) = self.plans.iter_mut().find(|p| p.id == id) else { return };
+        for f in p.findings.iter_mut().filter(|f| ids.contains(&f.id)) {
+            f.urgent_ms.get_or_insert(now);
+        }
+    }
+
+    /// A planner is started for the findings of the live plan `id`: one more
+    /// try, until one takes any in.
+    pub fn trying(&mut self, id: &str, now: u64) -> Result<Plan> {
+        let p = self.open_mut(id)?;
+        p.tries = crate::plan_findings::Tries { n: p.tries.n + 1, at_ms: now, why: String::new() };
+        (p.planner, p.stands_ms) = ("starting".into(), now);
+        Ok(p.clone())
+    }
+
+    /// That planner didn't start: why. The plan stays live.
+    pub fn not_started(&mut self, id: &str, why: &str, now: u64) -> Result<Plan> {
+        let p = self.open_mut(id)?;
+        p.tries.why = clip_words_to(why, 200);
+        (p.planner, p.stands_ms, p.address) = ("gone".into(), now, None);
+        Ok(p.clone())
+    }
+
+    /// The user stopped the work on plan `id` for now, or goes on with it.
+    pub fn pause(&mut self, id: &str, on: bool, now: u64) -> Result<Plan> {
+        let p = self.open_mut(id)?;
+        p.paused_ms = on.then(|| p.paused_ms.unwrap_or(now));
+        p.updated_ms = now;
+        Ok(p.clone())
     }
 
     /// An assumption checked: it holds, or it is broken (then it is a finding too).
@@ -1307,22 +1436,37 @@ impl Book {
             p.spikes_pending.clear();
         }
         p.revisions.push(r.clone());
+        p.tries = Default::default();
         p.updated_ms = now;
         Ok(r)
     }
 
-    /// The planner's word that a spike's findings change nothing: noted as
-    /// a revision of no change, and the stages after it go on.
-    pub fn keep(&mut self, id: &str, why: &str, now: u64) -> Result<Revision> {
+    /// The planner's word that findings change nothing: noted as a revision
+    /// of no change, and the stages after a spike go on. `findings`: which;
+    /// none named: those its planner was given (all open ones, when it was
+    /// given none), never one that came in meanwhile.
+    pub fn keep(&mut self, id: &str, why: &str, findings: &[String], now: u64) -> Result<Revision> {
         let p = self.plans.iter_mut().find(|p| p.id == id && p.status != Status::Closed).ok_or_else(|| anyhow::anyhow!("no open or live plan {id}"))?;
         if why.trim().is_empty() {
             bail!("say why nothing changes: --why \"…\"");
         }
-        let taken: Vec<String> = p.findings.iter().filter(|f| f.revision.is_none()).map(|f| f.id.clone()).collect();
+        if let Some(f) = findings.iter().find(|f| !p.findings.iter().any(|x| x.id.eq_ignore_ascii_case(f))) {
+            bail!("plan {id} has no finding {f:?}");
+        }
+        let open = |f: &&Finding| f.revision.is_none();
+        let given = p.findings.iter().filter(open).any(|f| f.planner_ms.is_some());
+        let taken: Vec<String> = p
+            .findings
+            .iter()
+            .filter(open)
+            .filter(|f| if findings.is_empty() { !given || f.planner_ms.is_some() } else { findings.iter().any(|x| x.eq_ignore_ascii_case(&f.id)) })
+            .map(|f| f.id.clone())
+            .collect();
         let n = p.revisions.len() as u32 + 1;
-        for f in p.findings.iter_mut().filter(|f| f.revision.is_none()) {
+        for f in p.findings.iter_mut().filter(|f| taken.contains(&f.id)) {
             f.revision = Some(n);
         }
+        p.tries = Default::default();
         let r = Revision { n, at_ms: now, by: "planner".into(), why: tidy_msg(why), findings: taken, changes: vec![], size: "none".into(), status: "kept".into(), card: None, proposed: Value::Null };
         p.spikes_pending.clear();
         p.revisions.push(r.clone());
@@ -1379,7 +1523,7 @@ impl Book {
         x.status = if apply { "applied".into() } else { "rejected".into() };
         x.proposed = Value::Null;
         let x = x.clone();
-        p.updated_ms = now;
+        (p.updated_ms, p.word_ms) = (now, now);
         Ok(x)
     }
 
@@ -1427,7 +1571,7 @@ impl Book {
         (x.status, x.answer, x.by, x.at_ms) = (Q_ANSWERED.to_string(), answer, if by == "tower" { "tower".into() } else { "you".into() }, Some(now));
         let x = x.clone();
         if let Some(p) = self.plans.iter_mut().find(|p| p.id == id) {
-            p.updated_ms = now;
+            (p.updated_ms, p.word_ms) = (now, now);
         }
         Ok(x)
     }
@@ -1561,9 +1705,15 @@ impl Book {
         Ok(p.clone())
     }
 
-    /// The planner couldn't: why.
+    /// The planner couldn't: why. (A live plan stays its space's: only this
+    /// planner's try failed.)
     pub fn failed(&mut self, id: &str, why: &str, now: u64) -> Result<Plan> {
         let p = self.open_mut(id)?;
+        if p.status == Status::Live {
+            p.tries = crate::plan_findings::Tries { n: p.tries.n.max(1), at_ms: now, why: clip_words_to(why, 200) };
+            p.updated_ms = now;
+            return Ok(p.clone());
+        }
         p.status = Status::Failed;
         p.why = match why.trim() {
             "" => "the planner couldn't publish the plan".to_string(),
@@ -1582,6 +1732,10 @@ impl Book {
         if launched.is_some() && !p.stages.is_empty() && p.status != Status::Closed {
             p.status = Status::Live;
             p.address = None;
+            // Its planner ends with this: what it had and didn't take in is open again.
+            for f in p.findings.iter_mut().filter(|f| f.revision.is_none()) {
+                f.planner_ms = None;
+            }
         } else if p.is_open() {
             p.status = Status::Closed;
             p.closed_ms = Some(now);
@@ -1600,9 +1754,13 @@ impl Book {
         if p.planner == word {
             return false;
         }
-        p.planner = word.to_string();
+        (p.planner, p.stands_ms) = (word.to_string(), now);
         if word == "gone" {
             p.address = None;
+            // What it was given and didn't take in is open again.
+            for f in p.findings.iter_mut().filter(|f| f.revision.is_none()) {
+                f.planner_ms = None;
+            }
             if p.status == Status::Writing {
                 p.status = Status::Failed;
                 p.why = "the planner's terminal ended before it published the plan".into();
@@ -1873,8 +2031,8 @@ pub fn finding_note(p: &Plan, f: &Finding, tower: &str) -> String {
     let about = if about.is_empty() { String::new() } else { format!(" (about {})", about.join(", ")) };
     let who = if f.session.is_empty() { String::new() } else { format!(" from {}", f.session) };
     format!(
-        "[plan {}] Finding {}{who}, {}{about}: {}\n\nRevise the plan for it as instructions.md says (\"6. A live plan\"): `{t} plan revise {} --json-file stages.json --why \"…\" --finding {}`, then plan.md and the artifact. If it changes nothing, say so with `{t} plan say {} \"…\"`.",
-        p.id, f.id, f.kind, f.text, p.id, f.id, p.id
+        "[plan {}] Finding {}{who}, {}{about}: {}\n\nRevise the plan for it as instructions.md says (\"6. A live plan\"): `{t} plan revise {} --json-file stages.json --why \"…\" --finding {}`, then plan.md and the artifact. If it changes nothing: `{t} plan keep {} --why \"…\" --finding {}`.",
+        p.id, f.id, f.kind, f.text, p.id, f.id, p.id, f.id
     )
 }
 
@@ -2059,7 +2217,7 @@ pub fn instructions(p: &Plan, tower: &str) -> String {
     s += "Once the space is launched the plan stays live: its sessions report what they find (an assumption that proved wrong, a PR that has to split, a new risk, a check that can't run), and you revise the plan for it. A finding reaches you as `[plan <id>] Finding f2 …`.\n\n";
     s += &format!("- Change `stages.json` for it and run `{t} plan revise {id} --json-file stages.json --why \"<what made it change, in a sentence>\" --finding f2`. The tower compares it with the plan as it is: a small change (a check added or reworded, a PR split inside a stage, an assumption or a question added) is applied at once and noted; a big one (a stage added or removed, a stage's done-when changed, a check or an assumption dropped) goes to the user as one card with what changes, and is applied only on their yes. It says which.\n");
     s += "- Put it in `plan.md` and republish the same artifact: the tower's version at the top (`tower plan show` says it; never a count of your own), and a \"What changed\" section, newest first, each revision with what changed, why, and the finding that caused it.\n";
-    s += &format!("- A finding that changes nothing: say why with `{t} plan keep {id} --why \"…\"` (it is noted as a revision of no change), and leave the plan as it is.\n");
+    s += &format!("- A finding that changes nothing: say why with `{t} plan keep {id} --why \"…\"` (it is noted as a revision of no change; `--finding f2` for that one alone), and leave the plan as it is. A finding you neither revise for nor keep stays open, and you are asked again.\n");
     s += &format!("- A spike stage done: what it found reaches you as a finding. The stages after it wait until you take it in: `{t} plan revise …` when the plan changes, `{t} plan keep {id} --why \"…\"` when it doesn't.\n");
     s += "- Sessions end their turns on the plan's tasks with a Handoff block; what it says is uncertain, what failed or blocked, and the findings it lists reach you as findings too.\n\n";
     s += "## Never\n\n";
@@ -2074,12 +2232,24 @@ pub fn instructions(p: &Plan, tower: &str) -> String {
 pub fn first_task(p: &Plan, tower: &str) -> String {
     let t = tower_word(tower);
     if p.status == Status::Live {
-        let waiting: Vec<String> = p.findings.iter().filter(|f| f.revision.is_none()).map(|f| format!("{} ({}): {}", f.id, f.kind, clip_words_to(&f.text, 400))).collect();
+        let said = |f: &Finding| if f.also.is_empty() { String::new() } else { format!(" (said again: {})", clip_words_to(&f.also.iter().map(|a| a.text.as_str()).collect::<Vec<_>>().join(" "), 200)) };
+        let mut waiting: Vec<String> = p.open_findings().map(|f| format!("{} ({}): {}{}", f.id, f.kind, clip_words_to(&f.text, 400), said(f))).collect();
+        if waiting.len() > TASK_FINDINGS {
+            let older = waiting.len() - TASK_FINDINGS;
+            waiting.drain(..older);
+            waiting.insert(0, format!("{older} older ones (`{t} plan show {} --json` has every finding: `findings`, those with no `revision`)", p.id));
+        }
+        // One the user turned down is not asked again: another way, or none.
+        let turned_down: Vec<String> = p.revisions.iter().filter(|r| r.status == "rejected" && r.findings.iter().any(|f| p.open_findings().any(|x| x.id.eq_ignore_ascii_case(f)))).map(|r| format!("for {} (\"{}\")", r.findings.join(", "), r.why)).collect();
+        let turned_down = if turned_down.is_empty() { String::new() } else { format!(" The user said no to a change {}: find another way or keep the plan, never the same change again.", turned_down.join(", ")) };
         return format!(
-            "[plan {}] The plan is live: the space {} was launched with it, and its sessions are at work. Read instructions.md (\"6. A live plan\"), plan.md and stages.json. Findings waiting: {}. Revise the plan for them with `{t} plan revise {} --json-file stages.json --why \"<what made it change>\" --finding <ids>`, put it in plan.md, republish the same artifact with what changed, and run `{t} plan published {} --url <its link>`. Then wait for more.",
+            "[plan {}] The plan is live: the space {} was launched with it, and its sessions are at work. Read instructions.md (\"6. A live plan\"), plan.md and stages.json. The plan is version {} now: where plan.md is behind it, or behind an answer to one of its questions (`{t} plan show {} --json` has both), bring it up first. Findings waiting: {}. Revise the plan for them with `{t} plan revise {} --json-file stages.json --why \"<what made it change>\" --finding <ids>`, put it in plan.md, republish the same artifact with what changed, and run `{t} plan published {} --url <its link>`. Those that change nothing: `{t} plan keep {} --why \"<why>\" --finding <ids>`. Leave none open.{turned_down} Then wait for more.",
             p.id,
             p.launched.as_deref().unwrap_or("of it"),
+            p.version,
+            p.id,
             if waiting.is_empty() { "none yet".to_string() } else { waiting.join("; ") },
+            p.id,
             p.id,
             p.id
         );
@@ -2167,7 +2337,7 @@ pub fn argv(p: &Plan, cfg: &crate::config::Config, cca: Option<&str>, account: O
     a.push(format!("{ENV_PLAN}={}", p.id));
     a.extend(env.iter().map(|(k, v)| format!("{k}={v}")));
     // Its model and effort are the brains' (`tower model`), as a brain's are.
-    let brain = crate::brains::argv("claude", PLANNER, &p.dir, tower, cfg)?;
+    let brain = crate::brains::argv("claude", &planner_name(&p.id), &p.dir, tower, cfg)?;
     match (cca, account) {
         (Some(cca), Some(acc)) => a.extend([cca.to_string(), acc.to_string()]),
         _ => a.push("claude".into()),
@@ -2392,7 +2562,7 @@ pub struct Args {
     pub json: bool,
 }
 
-const USAGE: &str = "tower plan finding <id> --kind <kind> \"<what was found>\" [--stage s] [--assumption a] | assume <id> <a> holds|broken --evidence \"<…>\" | revise <id> --json-file stages.json --why \"<…>\" [--finding f1] | new --form page|whiteboard --draft '<draft JSON>' --ticket-file <file> | say <id> \"<words>\" [--as user|planner] | draft <id> --json-file <file> | prs <id> --json-file <file> | stages <id> --json-file <file> | answer <id> <question> \"<answer>\" [--by tower|you] | ask <id> <question> | check <id> <stage> <check> passed|failed|not-run --evidence \"<…>\" | published <id> --url <link> | failed <id> \"<why>\" | remap <id> <n> <pr> (the plan's predicted PR n is that real PR) | show [<id>] [--json] | close [<id>] | list";
+const USAGE: &str = "tower plan finding <id> --kind <kind> \"<what was found>\" [--stage s] [--assumption a] | assume <id> <a> holds|broken --evidence \"<…>\" | revise <id> --json-file stages.json --why \"<…>\" [--finding f1] | new --form page|whiteboard --draft '<draft JSON>' --ticket-file <file> | say <id> \"<words>\" [--as user|planner] | draft <id> --json-file <file> | prs <id> --json-file <file> | stages <id> --json-file <file> | answer <id> <question> \"<answer>\" [--by tower|you] | ask <id> <question> | check <id> <stage> <check> passed|failed|not-run --evidence \"<…>\" | published <id> --url <link> | failed <id> \"<why>\" | remap <id> <n> <pr> (the plan's predicted PR n is that real PR) | keep <id> --why \"<…>\" [--finding f1] | pause <id> (its work is stopped for now: no planner is started for it) | go <id> | show [<id>] [--json] | close [<id>] | list";
 
 /// Reads `tower plan …`'s words (after `plan`): the action, its flags, the id, the words.
 pub fn parse_args(raw: &[String]) -> Result<Args> {
@@ -2469,8 +2639,9 @@ pub fn parse_args(raw: &[String]) -> Result<Args> {
         }
         "assume" if a.id.is_none() || a.words.split_whitespace().count() != 2 || a.evidence.is_none() => bail!("tower plan assume <id> <assumption> holds|broken --evidence \"<what showed it>\""),
         "revise" if a.id.is_none() || a.json_file.is_none() || a.why.is_none() => bail!("tower plan revise <id> --json-file stages.json --why \"<what made it change>\" [--finding f1,f2]"),
-        "keep" if a.id.is_none() || a.why.is_none() => bail!("tower plan keep <id> --why \"<why what was found changes nothing>\""),
-        "say" | "failed" | "draft" | "prs" | "stages" | "answer" | "ask" | "check" | "finding" | "assume" | "revise" | "keep" | "remap" | "published" | "show" | "close" | "list" => {}
+        "keep" if a.id.is_none() || a.why.is_none() => bail!("tower plan keep <id> --why \"<why what was found changes nothing>\" [--finding f1,f2]"),
+        "pause" | "go" if a.id.is_none() => bail!("tower plan {} <id>", a.action),
+        "say" | "failed" | "draft" | "prs" | "stages" | "answer" | "ask" | "check" | "finding" | "assume" | "revise" | "keep" | "pause" | "go" | "remap" | "published" | "show" | "close" | "list" => {}
         other => bail!("tower plan {other}: {USAGE}"),
     }
     if !a.words.is_empty() && !matches!(a.action.as_str(), "say" | "failed" | "answer" | "ask" | "check" | "finding" | "assume" | "remap") {
@@ -2507,6 +2678,11 @@ pub fn request(a: &Args) -> Result<Value> {
     Ok(r.state.unwrap_or_default())
 }
 
+/// `--finding f1,f2`.
+fn finding_ids(a: &Args) -> Vec<String> {
+    a.finding.clone().unwrap_or_default().split([',', ' ']).map(str::trim).filter(|f| !f.is_empty()).map(String::from).collect()
+}
+
 /// What `answer`, `ask` and `check` name, for the daemon.
 fn body_of(a: &Args) -> Option<Value> {
     let w: Vec<&str> = a.words.split_whitespace().collect();
@@ -2516,9 +2692,15 @@ fn body_of(a: &Args) -> Option<Value> {
         "remap" => Some(json!({ "n": w.first().and_then(|n| n.trim_start_matches('#').parse::<u32>().ok()), "pr": w.get(1).copied().unwrap_or("") })),
         "check" => Some(json!({ "stage": w.first(), "check": w.get(1), "status": w.get(2), "evidence": a.evidence.clone().unwrap_or_default() })),
         "finding" => Some(json!({ "kind": a.kind, "text": a.words, "stage": a.stage.clone().unwrap_or_default(), "assumption": a.assumption.clone().unwrap_or_default(), "session": a.session.clone().unwrap_or_default() })),
+        "keep" => Some(json!({ "findings": finding_ids(a) })),
         "assume" => Some(json!({ "assumption": w.first(), "status": w.get(1), "evidence": a.evidence.clone().unwrap_or_default(), "session": a.session.clone().unwrap_or_default() })),
         _ => None,
     }
+}
+
+/// A text on one line.
+pub fn one_line(t: &str) -> String {
+    t.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// A plan in words.
@@ -2530,7 +2712,7 @@ pub fn said(v: &Value) -> String {
         out += &format!("\n  {u}");
     }
     if v["blocked"] == true {
-        out += "\n  The planner waits on a question in its terminal (tower show tower-planner).";
+        out += &format!("\n  The planner waits on a question in its terminal (tower show {}).", v["address"].as_str().map(String::from).unwrap_or_else(|| planner_name(id)));
     }
     if let Some(w) = v["why"].as_str().filter(|w| !w.is_empty()) {
         out += &format!("\n  {w}");
@@ -2540,6 +2722,20 @@ pub fn said(v: &Value) -> String {
         out += "\n  Pull requests:";
         for line in crate::prscore::said(&prs).lines() {
             out += &format!("\n    {line}");
+        }
+    }
+    if v["paused_ms"].is_u64() {
+        out += &format!("\n  Paused: no planner is started for it (tower plan go {id}).");
+    }
+    let findings: Vec<Finding> = serde_json::from_value(v["findings"].clone()).unwrap_or_default();
+    let open: Vec<&Finding> = findings.iter().rev().filter(|f| f.revision.is_none()).collect();
+    if !open.is_empty() {
+        out += &format!("\n  Findings no revision took in, newest first ({}):", open.len());
+        for f in open {
+            out += &format!("\n    {} ({}{}): {}", f.id, f.kind, if f.stage.is_empty() { String::new() } else { format!(", {}", f.stage) }, one_line(&f.text));
+            for a in &f.also {
+                out += &format!("\n      said again{}: {}", if a.session.is_empty() { String::new() } else { format!(" by {}", a.session) }, one_line(&a.text));
+            }
         }
     }
     for m in v["thread"].as_array().into_iter().flatten() {
@@ -2647,7 +2843,7 @@ pub fn cmd(raw: &[String]) -> Result<()> {
             let file = a.json_file.clone().unwrap_or_default();
             let text = std::fs::read_to_string(&file).map_err(|e| anyhow::anyhow!("--json-file {file}: {e}"))?;
             let v: Value = serde_json::from_str(text.trim()).map_err(|e| anyhow::anyhow!("--json-file {file}: not JSON ({e})"))?;
-            let findings: Vec<String> = a.finding.clone().unwrap_or_default().split([',', ' ']).map(str::trim).filter(|f| !f.is_empty()).map(String::from).collect();
+            let findings = finding_ids(&a);
             let sent = crate::protocol::send(&crate::protocol::Request::Plan {
                 action: "revise".into(),
                 id,
@@ -3292,7 +3488,7 @@ mod tests {
         let env = vec![("HERDER_TOWER_STATE".to_string(), "/sb/state".to_string())];
         let a = argv(&p, &cfg, Some("/bin/cca"), Some("default"), "/bin/tower", &env).unwrap();
         let at = a.iter().position(|w| w == "/bin/cca").unwrap();
-        assert_eq!(&a[at..at + 8], ["/bin/cca", "default", "-n", PLANNER, "--model", "claude-opus-5-5", "--effort", "high"]);
+        assert_eq!(&a[at..at + 8], ["/bin/cca", "default", "-n", planner_name(&p.id).as_str(), "--model", "claude-opus-5-5", "--effort", "high"]);
         assert!(a[..at].contains(&"HERDER_TOWER_PLAN=p1".to_string()) && a[..at].contains(&"HERDER_TOWER_STATE=/sb/state".to_string()), "{a:?}");
         assert!(!a.contains(&"CLAUDE_CONFIG_DIR".to_string()), "cca picks the account's folder itself");
         assert!(a.last().unwrap().starts_with("[plan p1] Read instructions.md"));

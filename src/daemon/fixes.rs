@@ -89,7 +89,8 @@ pub fn tick(prs: &Prs, hands: &dyn Hands, now: u64) {
 /// started for it) to fix `what`: the fix as it now stands.
 fn ask(pr: &Pr, what: &str, tries: u32, hands: &dyn Hands, now: u64) -> Fix {
     let k = pr.key();
-    let text = fixes::ask_text(pr, what, tries, &k);
+    // (Whoever isn't its own session is told its branch, and to leave the one it is on alone.)
+    let text = |own: bool| fixes::ask_text(pr, what, tries, &k, own);
     let mut fix = Fix { what: what.into(), head_asked: pr.head_sha.clone(), asked_ms: now, tries, ..Default::default() };
     // Whom: the one asked last time if still there, else the PR's own, else another in its repo.
     let asked_before = pr.fix.as_ref().map(|f| (f.to.clone(), f.to_name.clone())).filter(|(a, _)| !a.is_empty());
@@ -97,11 +98,10 @@ fn ask(pr: &Pr, what: &str, tries: u32, hands: &dyn Hands, now: u64) -> Fix {
     let space = pr.space.clone().unwrap_or_default();
     let there = asked_before.into_iter().chain(own).find(|(a, _)| hands.alive(a)).or_else(|| (!space.is_empty()).then(|| hands.find(&space, &pr.repo)).flatten());
     let told = match there {
-        Some((address, name)) => hands.tell(&address, &text).map(|q| (address, name, q)),
+        Some((address, name)) => hands.tell(&address, &text(address == pr.session)).map(|q| (address, name, q)),
         None if space.is_empty() => Err(anyhow::anyhow!("it has no space to start a session in")),
-        None => hands
-            .start(&space, &pr.repo, &format!("You take over PR #{n}: check out its branch first (`gh pr checkout {n} --repo {repo}`). {text}", n = pr.number, repo = pr.repo))
-            .map(|(a, n)| (a, n, None)),
+        // (It may start in the space's own worktree, where others work.)
+        None => hands.start(&space, &pr.repo, &text(false)).map(|(a, n)| (a, n, None)),
     };
     match told {
         Ok((address, name, queued)) => {
@@ -331,6 +331,7 @@ mod tests {
             repo: "eyzhub/eyzflow".into(),
             number: 841,
             base: "dev".into(),
+            head: "feat/answers".into(),
             state: "open".into(),
             mergeable: mergeable.into(),
             merge_state: state.into(),
@@ -364,7 +365,7 @@ mod tests {
         let told = hands.told.lock().unwrap().clone();
         assert_eq!(told.len(), 1);
         assert_eq!(told[0].0, "t13y");
-        for words in ["merge origin/dev into it", "resolve the conflicts", "run its checks and tests again, and push", "Don't merge the PR yourself"] {
+        for words in ["merge the latest dev into it", "resolve the conflicts", "run its checks and tests again, and push", "No force push, no rebase, and merge nothing"] {
             assert!(told[0].1.contains(words), "{words}: {}", told[0].1);
         }
         assert!(!told[0].1.contains("didn't fix it"), "a fresh try: {}", told[0].1);
@@ -390,7 +391,7 @@ mod tests {
         assert!(resolve(&prs, &hands, k, "mac", 1).unwrap().1);
         let started = hands.started.lock().unwrap().clone();
         assert_eq!((started[0].0.as_str(), started[0].1.as_str()), ("sooner-chatbot-answers", "eyzhub/eyzflow"));
-        assert!(started[0].2.starts_with("You take over PR #841: check out its branch first (`gh pr checkout 841 --repo eyzhub/eyzflow`)."), "{}", started[0].2);
+        assert!(started[0].2.contains(", branch feat/answers) conflicts with dev") && started[0].2.contains("HEAD:feat/answers"), "{}", started[0].2);
         // Nobody at all: it says so, and stays the user's.
         let prs = store("resolve-nobody");
         prs.put(pr("conflicting", "dirty", "c1"), "found");
@@ -418,6 +419,7 @@ mod tests {
         let told = hands.told.lock().unwrap().clone();
         assert_eq!(told.len(), 1, "once: {told:?}");
         assert_eq!(told[0].0, "t13y");
+        assert!(told[0].1.starts_with("Your PR #841") && told[0].1.contains("branch feat/answers)") && told[0].1.contains("`git branch --show-current`"), "{told:?}");
         let f = prs.get("eyzhub/eyzflow#841").unwrap().fix.unwrap();
         assert_eq!((f.what.as_str(), f.to.as_str(), f.head_asked.as_str(), f.tries, f.back), ("conflicts", "t13y", "a1", 1, None));
 
@@ -426,7 +428,15 @@ mod tests {
         prs.put(pr("mergeable", "behind", "a1"), "found");
         let hands = Fake { other: Some(("t20".into(), "eyzflow 2".into())), ..Default::default() };
         tick(&prs, &hands, 1_000);
-        assert_eq!(hands.told.lock().unwrap()[0].0, "t20");
+        let (to, text) = hands.told.lock().unwrap()[0].clone();
+        assert_eq!(to, "t20");
+        assert!(text.contains("It isn't your PR") && text.contains("HEAD:feat/answers"), "{text}");
+        // Asked a second time (it pushed, and it is behind still): it isn't its own by then either.
+        let p = prs.list().remove(0);
+        prs.put(Pr { head_sha: "a2".into(), ..p }, "update");
+        let hands = Fake { alive: vec!["t20".into()], ..Default::default() };
+        tick(&prs, &hands, 2_000);
+        assert!(hands.told.lock().unwrap()[0].1.contains("HEAD:feat/answers"));
         assert_eq!(prs.get("eyzhub/eyzflow#841").unwrap().fix.unwrap().to_name, "eyzflow 2");
 
         // None in the repo: one started there, told to check the branch out first.
@@ -436,7 +446,7 @@ mod tests {
         tick(&prs, &hands, 1_000);
         let started = hands.started.lock().unwrap().clone();
         assert_eq!((started.len(), started[0].0.as_str(), started[0].1.as_str()), (1, "sooner-chatbot-answers", "eyzhub/eyzflow"));
-        assert!(started[0].2.starts_with("You take over PR #841: check out its branch first (`gh pr checkout 841 --repo eyzhub/eyzflow`)."), "{}", started[0].2);
+        assert!(started[0].2.contains(", branch feat/answers) conflicts with dev") && started[0].2.contains("HEAD:feat/answers"), "{}", started[0].2);
         assert_eq!(prs.get("eyzhub/eyzflow#841").unwrap().fix.unwrap().to, "t77");
 
         // Nobody at all: the user's at once, with why.
@@ -499,7 +509,7 @@ mod tests {
         }
         let told = hands.told.lock().unwrap().clone();
         assert_eq!(told.len(), 1, "told once: {told:?}");
-        assert!(told[0].0 == "t13y" && told[0].1.starts_with("Your PR #841 (eyzhub/eyzflow) conflicts with dev"), "{told:?}");
+        assert!(told[0].0 == "t13y" && told[0].1.starts_with("Your PR #841 (") && told[0].1.contains(", branch gaps-draft) conflicts with dev"), "{told:?}");
         assert_eq!(crate::fixes::line(&prs.get(k).unwrap()).as_deref(), Some("Being fixed by sooner eyzflow: resolving its conflicts with dev."));
         // It pushed; GitHub works it out: still not the user's.
         serve("UNKNOWN", "UNKNOWN", "a2");
