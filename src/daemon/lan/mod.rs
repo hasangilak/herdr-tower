@@ -1338,10 +1338,6 @@ impl Lan {
             },
             ("POST", ["questions", id, "answer"]) => return Some(self.answer_questions(req, device, id)),
             ("DELETE", ["questions", id]) => {
-                // (Before it goes: its card is found by it.)
-                if let Some(t) = self.tower() {
-                    t.left(id, &format!("phone:{}", device.id));
-                }
                 match self.ctx.asks.dismiss(id) {
                     Ok(()) => Response::json(200, &json!({ "dismissed": id })),
                     Err(_) => Response::error(404, "no_question", "no open question set with that id"),
@@ -1981,25 +1977,8 @@ impl Lan {
         }
     }
 
-    /// Whether this phone's app says which words were tapped, or how long
-    /// their card stood: with this answer (`body`), or with one before.
-    fn tells(&self, device: &auth::Device, body: &Value) -> bool {
-        let says = |v: &Value| v["label"].is_string() || v["shown_ms"].is_u64();
-        if device.tells {
-            return true;
-        }
-        if !says(body) && !body["answers"].as_array().is_some_and(|a| a.iter().any(says)) {
-            return false;
-        }
-        if let Err(e) = self.devices.update(|d| d.tells(&device.id)) {
-            eprintln!("[phone] {}: not noted that its app says what was tapped: {e:#}", device.name);
-        }
-        true
-    }
-
     /// The refusal of an answer that can't have been meant for its card (`crate::pressed`).
     fn not_meant(&self, device: &auth::Device, target: &str, mut body: Value) -> Option<Response> {
-        body["tells"] = json!(self.tells(device, &body));
         body["by"] = json!(format!("phone:{}", device.id));
         match self.tower()?.meant(target, &body) {
             Err(super::decisions::Refused::Soon(soon)) => Some(quiet::too_soon(&soon)),

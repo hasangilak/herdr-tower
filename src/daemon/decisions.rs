@@ -77,15 +77,8 @@ pub struct Decisions {
     /// PRs a session ended its turn on before their merge card was made
     /// (under review): the user is told once, when that card comes.
     tell_on_card: Arc<Mutex<std::collections::BTreeSet<String>>>,
-    /// Who pressed what last (`crate::pressed`): an answer that can't have been meant isn't carried out.
+    /// What was pressed too soon lately (`crate::pressed`): an answer that can't have been meant isn't carried out.
     presses: Arc<Mutex<crate::pressed::Presses>>,
-    /// Since when each open decision offers just these answers (`pressed::now`); none: since before this run.
-    offers: Arc<Mutex<std::collections::HashMap<String, u64>>>,
-}
-
-/// What a decision offers to press: its question, and its answers in their order.
-fn offer(d: &Decision) -> (&str, Vec<&str>) {
-    (d.title.as_str(), d.options.iter().map(|o| o.label.as_str()).collect())
 }
 
 fn in_muted(d: &Decision, muted: &[String]) -> bool {
@@ -107,7 +100,6 @@ impl Decisions {
             gone_grace_ms: crate::reopen::GRACE_MS,
             tell_on_card: Arc::default(),
             presses: Arc::default(),
-            offers: Arc::default(),
         }
     }
 
@@ -201,13 +193,6 @@ impl Decisions {
             let review_held = std::mem::take(&mut b.review_held);
             if *b != before {
                 self.save(&b);
-                let mut offers = lock(&self.offers);
-                offers.retain(|id, _| b.open.iter().any(|d| d.id == *id));
-                for d in &b.open {
-                    if before.open.iter().find(|o| o.id == d.id).is_none_or(|o| offer(o) != offer(d) || (o.held() && !d.held())) {
-                        offers.insert(d.id.clone(), crate::pressed::now());
-                    }
-                }
             }
             let (list, count, held) = self.views(&b, now);
             self.shared.update(|s| {
@@ -995,58 +980,31 @@ fn tapped(body: &Value) -> bool {
 impl Decisions {
     /// Whether an answer was meant for this card (`crate::pressed`): `target`
     /// is a decision, a question set or a PR; `body` as it was sent, with who
-    /// sends it (`by`) and how long the card stood still for them
-    /// (`shown_ms`). `tells`: a phone whose app says so with its answers, or
-    /// the words of what was tapped (`auth::Device::tells`): nothing is
-    /// guessed for it. Taken, the card is the sender's last one.
+    /// sends it (`by`) and how long the card stood still for them (`shown_ms`).
     pub fn meant(&self, target: &str, body: &Value) -> Result<(), Refused> {
-        let by = body["by"].as_str().unwrap_or("").trim().to_string();
-        let d = self.card_of(target);
-        let card = d.as_ref().map_or(target, |d| d.id.as_str());
-        let now = crate::pressed::now();
-        let mut presses = lock(&self.presses);
-        // A merge is always a tap. Its button came up for this very PR when its token was given out (`token_ms`):
-        // that is what counts, not when the one before it was merged. (The app's own sheet takes no tap for
-        // 600 ms after its look, and has no Merge button on a refusal: what it lets through goes in here too.)
+        // A merge is always a tap. Its button came up for this very PR when its token was given out (`token_ms`),
+        // for an app that doesn't say how long. (The app's own sheet takes no tap for 600 ms after its look, and
+        // has no Merge button on a refusal: what it lets through goes in here too.)
         let merge = target.contains('#');
         if !merge && !tapped(body) {
-            if !by.is_empty() {
-                presses.left(&by, card, now);
-            }
             return Ok(());
         }
-        let risky = d.as_ref().is_some_and(|d| {
-                d.kind == decisions::Kind::Merge || d.scores.as_ref().is_some_and(|s| s.risk == crate::scoring::Risk::High) || crate::stakes::does(d).iter().any(|w| *w != "unsure")
-            });
+        let by = body["by"].as_str().unwrap_or("").trim();
+        let d = self.card_of(target);
+        let card = d.as_ref().map_or(target, |d| d.id.as_str());
         // The question and the answer's words, as the card has them now.
         let asked = d.as_ref().map(|d| d.title.as_str());
         let words = d.as_ref().and_then(|d| d.options.get(body["choice"].as_u64()? as usize)).map(|o| o.label.as_str());
         let press = crate::pressed::Press {
-            by: &by,
+            by,
             card,
             what: if merge { target.to_string() } else { json!([body.get("choice"), body.get("answers"), body.as_array(), asked, words]).to_string() },
             shown_ms: body.get("shown_ms").and_then(Value::as_u64).or(body["token_ms"].as_u64().filter(|ms| *ms < 600)),
-            guess: !merge && by.starts_with("phone:") && body["tells"] != json!(true),
-            since: lock(&self.offers).get(card).copied(),
-            risky,
         };
-        presses.take(&press, now).map_err(|soon| {
+        lock(&self.presses).take(&press, crate::pressed::now()).map_err(|soon| {
             eprintln!("[decisions] {card}: an answer from {by} not carried out: its card was up {} ms, {} at least", soon.shown_ms, soon.need_ms);
             Refused::Soon(soon)
         })
-    }
-
-    /// `by` took this card away (dismissed, on hold): what stands in its place is new to them.
-    pub fn left(&self, target: &str, by: &str) {
-        let card = self.card_of(target).map_or(target.to_string(), |d| d.id);
-        lock(&self.presses).left(by, &card, crate::pressed::now());
-    }
-
-    /// Every card has stood there for a while, and nobody pressed anything lately.
-    #[cfg(test)]
-    pub fn stood(&self) {
-        *lock(&self.presses) = Default::default();
-        lock(&self.offers).clear();
     }
 
     /// The open decision that is `target`, asks it or merges it.

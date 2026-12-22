@@ -1232,16 +1232,10 @@ still good. The same answer again, 700 ms or more after the refusal (and
 within a minute), always goes in. `409 changed`: the answer at that number is another one now; look
 again.
 
-A phone that never sent a `label` or a `shown_ms` runs an app from before
-them, which sends each answer the moment it is tapped. It is held to the
-longest its card can have been in view: since that phone's last answer,
-dismissal, hold or merge on another card, or since this card came up or its
-question or answers changed. Under 1.5 s (3 s for high risk, or an answer
-that can't be taken back) it is `too_soon` too. A merge without a
-`shown_ms` is held to 600 ms since its confirm's answer, for every phone. The first `label` or
-`shown_ms` a phone sends ends that for good (until it is paired anew): how
-close its answers come then says nothing. Words typed or said are never too
-soon.
+An answer without `shown_ms` is taken as it comes, so an app that leaves it
+out protects nobody from an answer meant for another card. A merge without
+one is held to 600 ms since its confirm's answer. Words typed or said are
+never too soon.
 
 On a `merge` card, offer a text field under its PRs ("Ask for a change to this PR…"): what is typed is sent with `POST /v1/decisions/{id}/answer` `{"other": "…"}` and the card stays open for the merge. Show its `notes` on the card ("You asked: …", with when), so the user sees it went.
 
