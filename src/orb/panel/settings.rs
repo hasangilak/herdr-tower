@@ -56,6 +56,16 @@ pub(super) fn todo_tools_line(on: bool) -> &'static str {
     }
 }
 
+/// The same, while the user hasn't answered what it covers now
+/// (`prscore::Reach::Asked`; `low_risk`: low-risk PRs are merged meanwhile).
+pub(super) fn auto_merge_asked_line(low_risk: bool) -> &'static str {
+    if low_risk {
+        "Waiting for you: the tower merges low-risk PRs into dev, as before. Switch it on and it merges every PR into dev once its reviewer agrees and its CI passes; what only you decide (a migration, secrets, money, deleted data, infrastructure, auth, a confirmed break), and every merge into main or prod, still comes to you."
+    } else {
+        "Waiting for you: every PR comes to you to merge. Switch it on and the tower merges PRs into dev itself once their reviewer agrees and their CI passes; what only you decide (a migration, secrets, money, deleted data, infrastructure, auth, a confirmed break), and every merge into main or prod, still comes to you."
+    }
+}
+
 /// What the auto-merge switch means, in a line.
 pub(super) fn auto_merge_line(on: bool) -> &'static str {
     if on {
@@ -499,7 +509,10 @@ impl Panel {
         );
 
         // Pull requests: whether the tower merges reviewed ones into dev itself.
-        let said_auto = self.tower.read(cx).s("auto_merge").as_bool().unwrap_or(false);
+        // (Asked and not answered: shown off, so that one tap switches on all it covers now.)
+        let merges = self.tower.read(cx).s("auto_merge").as_bool().unwrap_or(false);
+        let asked = self.tower.read(cx).s("auto_merge_asked").as_bool().unwrap_or(false);
+        let said_auto = merges && !asked;
         if let Some(full) = self.full.as_mut()
             && full.auto_merge == Some(said_auto)
         {
@@ -510,9 +523,9 @@ impl Panel {
             "Pull requests",
             vec![
                 seg()
-                    .child(tg("automerge", "Merge reviewed PRs into dev myself", auto_on).on_click(cx.listener(move |this, _, _, cx| this.set_auto_merge(!auto_on, cx))))
+                    .child(tg("automerge", "Merge reviewed PRs into dev for you", auto_on).on_click(cx.listener(move |this, _, _, cx| this.set_auto_merge(!auto_on, cx))))
                     .into_any_element(),
-                para(auto_merge_line(auto_on)),
+                para(if asked && !auto_on { auto_merge_asked_line(merges) } else { auto_merge_line(auto_on) }),
             ]
             .into_iter()
             .chain(self.said("automerge"))

@@ -16,7 +16,7 @@
 //!   is read again at every look, with the commit it was made at. A push
 //!   asks again. One the plan declares is no guess: it stays the user's.
 //! - **Checks only dev can run** (`prscore::AFTER`): said so by the plan
-//!   (`"when": "after_merge"`) or by the PR's session, with why (`claim`).
+//!   (`"when": "after_merge"`, `"why"`) or by the PR's session, with why (`claim`).
 //!   They don't hold the merge. A check that runs on any checkout can't be
 //!   put off so, and the reviewer can take a claim back (`tower review holds`).
 //! - **After the merge** (`Follow`, `step`): once dev has the change, the
@@ -57,6 +57,10 @@ pub struct Held {
     /// they said to wait with dev deploys, and a merge into dev may start one.
     pub by: String,
     pub at_ms: u64,
+    /// Put on it with its merge card: letting the card go ends it. (One said
+    /// of the PR itself stays until they let the PR go.)
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub card: bool,
 }
 
 /// `Held::by` of a hold that follows the user's word on dev deploys.
@@ -154,6 +158,10 @@ pub fn add_line(pr: &Pr, tower: &str) -> String {
 fn stand(pr: &Pr, kind: &str, reason: &str, from: &str) -> Stand {
     if !is_users(kind) {
         return Stand::Free(String::new());
+    }
+    // Nobody can vouch for files nobody listed.
+    if kind == prscore::UNLISTED {
+        return Stand::Users(reason.to_string());
     }
     // A break is ruled on by compiling or running the code that uses it (`tower impact`): one that
     // was found stands until somebody other than the PR's own session finds none at its head (its
@@ -271,6 +279,9 @@ pub fn read_ruling(pr: &Pr, text: &str, by: &str, now: u64) -> Result<Ruling> {
     if let Some(s) = pr.score.as_ref().filter(|_| !real)
         && let Some((k, r)) = s.flags.iter().zip(&s.reasons).find(|(k, _)| **k == kind)
     {
+        if k == prscore::UNLISTED {
+            bail!("GitHub doesn't list all of {}'s files: that merge is the user's, so there is nothing to clear", pr.key());
+        }
         if migration_file(k, from_of(s, k, r), r) {
             bail!("{} adds or changes a migration file: that merge is always the user's, so there is nothing to clear", pr.key());
         }
@@ -289,17 +300,28 @@ pub fn read_ruling(pr: &Pr, text: &str, by: &str, now: u64) -> Result<Ruling> {
 
 // ---- checks only dev can run ----
 
-fn says(text: &str, phrases: &[&str]) -> bool {
+/// The first of `phrases` (words in a row) that `text` says.
+fn said<'a>(text: &str, phrases: &[&'a str]) -> Option<&'a str> {
     let t = format!(" {} ", text.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" "));
-    phrases.iter().any(|p| t.contains(&format!(" {p} ")))
+    phrases.iter().find(|p| t.contains(&format!(" {p} "))).copied()
 }
 
-/// Said of a check, what it runs against is the deployed dev. ("dev" alone
-/// says nothing: `npm run dev`, a dev container, a dev server.)
+fn says(text: &str, phrases: &[&str]) -> bool {
+    said(text, phrases).is_some()
+}
+
+/// A reason that names the deployed dev. ("dev" alone says nothing: `npm
+/// run dev`, a dev container, a dev server.)
 const DEPLOYED: &[&str] = &["deploy", "deploys", "deployed", "deployment", "staging"];
 
+/// A reason that says what dev alone has.
+const ONLY_DEV: &[&str] = &["only dev", "only on dev", "only in dev", "only the dev", "dev only", "dev alone", "dev is the only", "only staging", "only on staging", "staging only", "staging alone"];
+
+/// Only that it isn't there yet: no reason why it has to be.
+const NOT_YET: &[&str] = &["happened yet", "deployed yet", "merged yet", "not deployed", "isn t deployed", "not merged", "isn t merged"];
+
 /// It runs on the machine of whoever runs it, whatever else it says.
-const LOCAL: &[&str] = &["run dev", "yarn dev", "pnpm dev", "bun dev", "next dev", "dev server", "dev container", "devcontainer", "dev mode", "localhost", "127 0 0 1", "docker compose", "locally"];
+const LOCAL: &[&str] = &["dev branch", "run dev", "yarn dev", "pnpm dev", "bun dev", "next dev", "dev server", "dev container", "devcontainer", "dev mode", "localhost", "127 0 0 1", "docker compose", "locally"];
 
 /// What any checkout runs.
 const ANYWHERE: &[&str] = &[
@@ -311,25 +333,23 @@ const ANYWHERE: &[&str] = &[
 const COSTS: &[&str] = &["budget", "quota", "no time", "takes long", "takes too long", "too long", "too slow"];
 
 /// Whether a check may be put off until dev has the PR: why not. Only what
-/// nothing before the merge can show: its own words name neither a local run
-/// nor a test, build or type check (those run on any checkout), and they or
-/// `why` say what the deployed dev has. One not run for what it costs could
-/// have run before the merge, and still holds it (20 Dec: a smoke suite
-/// "--target dev", not run because the month's test budget was gone).
+/// nothing before the merge can show. Its own words name neither a local run
+/// nor a test, build or type check any checkout runs, whatever else they say
+/// ("deploy script unit tests", "type check with the staging config"); and
+/// `why` says what dev alone has, for every one of them, its plan's too. One
+/// not run for what it costs could have run before the merge, and still holds
+/// it (20 Dec: a smoke suite "--target dev", not run because the month's test
+/// budget was gone).
 pub fn claim(c: &Check, why: &str) -> Result<()> {
     let own = format!("{} {}", c.what, c.how);
     if says(why, COSTS) {
         bail!("{} waits for time or a budget, not for dev: it can run before the merge, so it holds it (report it not-run, with why, until it ran)", c.short());
     }
-    if says(&own, LOCAL) || (says(&own, ANYWHERE) && !says(&own, DEPLOYED)) {
-        bail!("{} runs on any checkout: run it before the merge and report it passed or failed (or not-run, with why: it then holds the merge)", c.short());
+    if let Some(it) = said(&own, LOCAL).or_else(|| said(&own, ANYWHERE)) {
+        bail!("{} runs on any checkout (\"{it}\"): run it before the merge and report it passed or failed (or not-run, with why: it then holds the merge)", c.short());
     }
-    if says(&own, DEPLOYED) || says(&own, &["on dev"]) {
-        return Ok(());
-    }
-    let only_dev = says(why, &["only dev", "only on dev", "only in dev", "only the dev", "dev only", "only staging", "only on staging"]);
-    if !only_dev && !says(why, DEPLOYED) {
-        bail!("say what only dev has that {} needs, after its deploy: --evidence \"<why it can't run before the merge>\"", c.short());
+    if !says(why, ONLY_DEV) && (!says(why, DEPLOYED) || says(why, NOT_YET)) {
+        bail!("say what only dev has that {} needs (\"only dev has …\"): that is why it can't run before the merge", c.short());
     }
     Ok(())
 }
@@ -337,7 +357,7 @@ pub fn claim(c: &Check, why: &str) -> Result<()> {
 /// What a session that reports a check as not run is told at once.
 pub fn not_run_hint(key: &str, c: &Check) -> String {
     format!(
-        "Not run, it holds the merge until it is, and the PR waits for the user. If only dev can show it, once this PR is merged and deployed there, say so and it no longer holds: tower validate {key} \"{}\" after-merge --evidence \"<why it can't run before>\". The tower then asks you to run it on dev.",
+        "Not run, it holds the merge until it is, and the PR waits for the user. If only dev can show it, once this PR is merged and deployed there, say so and it no longer holds: tower validate {key} \"{}\" after-merge --evidence \"<what only dev has that it needs>\". The tower then asks you to run it on dev.",
         c.id
     )
 }
@@ -536,9 +556,9 @@ mod tests {
         let c = |what: &str, how: &str| Check { id: "c1".into(), what: what.into(), how: how.into(), ..Default::default() };
         for (check, why) in [
             (c("The totals match", "open the cart"), "only the dev database has the orders"),
-            (c("Live on dev: the job runs", "start it there"), ""),
+            (c("Live on dev: the job runs", "start it there"), "only dev has the job's queue"),
             (c("The worker picks it up", "run it in the real images"), "they are built when dev is deployed; no paid run from here"),
-            (c("The deployed route answers", "npm test -- --url the deployed dev"), ""),
+            (c("The deployed route answers", "curl the deployed dev"), "the route is new: only the deployed dev answers there"),
         ] {
             assert!(claim(&check, why).is_ok(), "{check:?} {why}");
         }
@@ -551,6 +571,10 @@ mod tests {
             (c("The smoke run", "scripts/smoke.sh"), "I'd rather look on dev"),
             (c("The rail highlights it", "open it"), "not looked at running; it changes only for one cue, none known on dev"),
             (c("A look at it running", "open it"), "nothing to look at"),
+            // Whatever its own words say, every one needs what only dev has for it.
+            (c("Live on dev: the job runs", "start it there"), ""),
+            (c("Live on dev: the job runs", "start it there"), "it isn't deployed yet"),
+            (c("The deployed route answers", "npm test -- --url the deployed dev"), "only dev has the route"),
         ] {
             assert!(claim(&check, why).is_err(), "{check:?} {why}");
         }
@@ -661,4 +685,32 @@ mod tests {
         .collect();
         assert!(let_through.is_empty(), "{let_through:#?}");
     }
+
+    #[test]
+    fn r47b_what_any_checkout_runs_isnt_left_for_dev() {
+        let c = |what: &str, how: &str| Check { id: "c1".into(), what: what.into(), how: how.into(), ..Default::default() };
+        let mut taken = vec![];
+        for (what, how, why) in [
+            ("Deploy script unit tests", "cargo test deploy", ""),
+            ("The deployment config parses", "npm test -- deploy.test.ts", ""),
+            ("Types are right in what the deploy ships", "tsc --noEmit -p shop.json", ""),
+            ("Type check passes with the staging config", "tsc -p tsconfig.staging.json", ""),
+            ("The import page lists the orders", "npm test on dev branch", ""),
+            ("The import page lists the orders", "pnpm vitest run", "the deploy hasn't happened yet"),
+        ] {
+            if claim(&c(what, how), why).is_ok() {
+                taken.push(format!("{what} | {how} | {why}"));
+            }
+        }
+        assert!(taken.is_empty(), "{taken:#?}");
+        // What only dev has goes, with why.
+        for (what, how, why) in [
+            ("Totals on dev", "open /cart on dev", "only dev has the orders"),
+            ("Mail goes out", "send one", "only dev has the mail key"),
+            ("Smoke suite against the deployed dev", "npx playwright test --target dev after the deploy", "it goes through the deployed gateway"),
+        ] {
+            assert!(claim(&c(what, how), why).is_ok(), "{what}");
+        }
+    }
+
 }

@@ -208,6 +208,9 @@ pub struct PrsCfg {
     /// isn't set, so an off set then stays off.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_merge_low_risk: Option<bool>,
+    /// config.toml sets `auto_merge` itself (`from_text`).
+    #[serde(skip)]
+    pub auto_merge_said: bool,
     /// Where a PR's dependents are looked for (`crate::impact`): every git
     /// checkout under these folders (`~` allowed).
     pub impact_roots: Vec<String>,
@@ -215,19 +218,28 @@ pub struct PrsCfg {
 
 impl Default for PrsCfg {
     fn default() -> Self {
-        Self { auto_merge: true, auto_merge_low_risk: None, impact_roots: vec!["~/Work".into()] }
+        Self { auto_merge: true, auto_merge_low_risk: None, auto_merge_said: false, impact_roots: vec!["~/Work".into()] }
     }
 }
 
-/// Whether auto-merge is on without the user having set it since it covers
-/// more than low-risk PRs: Some(true) on the word of the older
-/// `auto_merge_low_risk = true`, Some(false) by default. None: they set
-/// `[prs] auto_merge`, or an old off stands. `text`: config.toml's.
-pub fn auto_merge_unsaid(text: &str) -> Result<Option<bool>> {
-    let cfg = Config::from_text(text)?;
-    let raw: toml::Value = toml::from_str(text)?;
-    let set = raw.get("prs").and_then(|p| p.get("auto_merge")).is_some();
-    Ok((cfg.prs.auto_merge && !set).then(|| cfg.prs.auto_merge_low_risk == Some(true)))
+impl PrsCfg {
+    /// Whether auto-merge is on without the user having set it since it
+    /// covers more than low-risk PRs: Some(true) on the word of the older
+    /// `auto_merge_low_risk = true`, Some(false) by default. None: they set
+    /// `[prs] auto_merge`, or an old off stands.
+    pub fn auto_merge_unsaid(&self) -> Option<bool> {
+        (self.auto_merge && !self.auto_merge_said).then_some(self.auto_merge_low_risk == Some(true))
+    }
+
+    /// How far auto-merge goes: held back while the user hasn't answered the
+    /// card on what it covers now (both its answers set `auto_merge`).
+    /// `nobody`: there was no one to ask (`daemon::automerge::say_wider`).
+    pub fn reach(&self, nobody: bool) -> crate::prscore::Reach {
+        match self.auto_merge_unsaid() {
+            Some(low_risk) if !nobody => crate::prscore::Reach::Asked { low_risk },
+            _ => self.auto_merge.into(),
+        }
+    }
 }
 
 /// Sets `[prs] auto_merge` in the config.toml at `path`. Whether what is in force changed.
@@ -765,9 +777,8 @@ impl Config {
             (false, Some(e)) => (cfg.brains.effort, cfg.brains.effort_from_old_key) = (e, true),
             (false, None) => cfg.brains.effort = defaults.effort,
         }
-        if let Some(old) = cfg.prs.auto_merge_low_risk
-            && raw.get("prs").and_then(|p| p.get("auto_merge")).is_none()
-        {
+        cfg.prs.auto_merge_said = raw.get("prs").and_then(|p| p.get("auto_merge")).is_some();
+        if let Some(old) = cfg.prs.auto_merge_low_risk.filter(|_| !cfg.prs.auto_merge_said) {
             cfg.prs.auto_merge = old;
         }
         Ok(cfg)

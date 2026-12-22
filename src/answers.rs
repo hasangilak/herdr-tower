@@ -12,9 +12,15 @@ pub const POLICIES: [&str; 3] = ["normal", "keep-moving", "ask-everything"];
 
 /// Answers a question set (`target`: its id, or a session's address) with
 /// `answers` (`[{tab, choice, attachments?}]`); `submit` sends them (else
-/// they are only filled in). The set as it is now.
+/// they are only filled in). The set as it is now. Pressed in a window: the
+/// user's (`answer_as` for a command).
 pub fn answer(target: &str, answers: Value, submit: bool) -> Result<Value> {
-    let r = protocol::send(&Request::Answer { target: target.into(), answers, submit })?;
+    answer_as(target, answers, submit, Some(crate::peers::PRESSED.into()))
+}
+
+/// `answer`, given by `from` (`peers::giver`).
+pub fn answer_as(target: &str, answers: Value, submit: bool, from: Option<String>) -> Result<Value> {
+    let r = protocol::send(&Request::Answer { target: target.into(), answers, submit, from })?;
     if !r.ok {
         bail!("{}", r.error.unwrap_or_default());
     }

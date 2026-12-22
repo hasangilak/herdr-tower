@@ -50,6 +50,38 @@ pub fn caller() -> Option<String> {
     caller_in(std::env::var("HC_TERMINAL_ID").ok())
 }
 
+/// Set on every command the Mac's windows run: the user pressed it there.
+/// (The windows keep the `HC_TERMINAL_ID` of whatever restarted them, often a
+/// session's: a Stop pressed in one was taken for that session's.)
+pub const PRESSED_ENV: &str = "HERDER_TOWER_PRESSED";
+/// Who gives such a command (`giver`): no terminal's address. Taken for the
+/// user's word only where a window has a button for it (`by_button`):
+/// auto-merge's switch, and its card.
+pub const PRESSED: &str = "@mac";
+static PRESSED_HERE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Read once, as the program starts, and not passed on to what it starts.
+pub fn take_pressed() {
+    if PRESSED_HERE.set(std::env::var_os(PRESSED_ENV).is_some()).is_ok() {
+        // SAFETY: called first thing in `main`, before any other thread runs.
+        unsafe { std::env::remove_var(PRESSED_ENV) };
+    }
+}
+
+/// A command of the windows' (`cmd`): pressed by the user, and no terminal's.
+pub fn pressed(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    cmd.env(PRESSED_ENV, "1").env_remove("HC_TERMINAL_ID")
+}
+
+/// Who gives a command that a window has a button for: the terminal it runs
+/// in, or the user, who pressed it there.
+pub fn giver() -> Option<String> {
+    match PRESSED_HERE.get() {
+        Some(true) => Some(PRESSED.into()),
+        _ => caller(),
+    }
+}
+
 pub fn caller_in(terminal: Option<String>) -> Option<String> {
     terminal.map(|t| t.trim().to_string()).filter(|t| !t.is_empty())
 }
@@ -72,7 +104,7 @@ pub fn sender_of(t: &Value) -> Option<Sender> {
 /// user decides (letting go what they held, a flag of a PR) asks it first.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Caller {
-    /// The user, in a shell of their own in Herdr.
+    /// The user, in a shell of their own in Herdr, or in one of the Mac's windows.
     User,
     /// A tower, on what the user said.
     Brain(String),
@@ -112,6 +144,11 @@ pub fn who(from: Option<&str>) -> Caller {
         hc::Lookup::Found(v) => Some(v),
         _ => None,
     })
+}
+
+/// A command a window has a button for was pressed there (`giver`).
+pub fn by_button(from: Option<&str>) -> bool {
+    from == Some(PRESSED)
 }
 
 /// `who`, with what looks a terminal up. A shell or a program a session
@@ -713,6 +750,15 @@ mod tests {
         let look = |a: &str| [&shell, &session, &its_shell, &deeper, &orphan, &daemon].into_iter().find(|t| t["address"] == a).cloned();
         let who = |from: Option<&str>| who_is(from, &look);
         assert_eq!(who(Some("t1")), Caller::User);
+        // What a window runs carries no terminal, whichever session last restarted it; that it was
+        // pressed counts only where it has a button.
+        assert!(by_button(Some(PRESSED)) && !by_button(Some("t2")) && !by_button(None));
+        assert_eq!(who(Some(PRESSED)), Caller::Unknown);
+        let mut cmd = std::process::Command::new("tower");
+        cmd.env("HC_TERMINAL_ID", "t2");
+        pressed(&mut cmd);
+        let env: Vec<_> = cmd.get_envs().map(|(k, v)| (k.to_str().unwrap(), v.is_some())).collect();
+        assert_eq!(env, [("HC_TERMINAL_ID", false), (PRESSED_ENV, true)]);
         for from in ["t2", "t3", "t4"] {
             assert_eq!(who(Some(from)), Caller::Session("t2".into()), "{from}: the session, or what it runs");
         }

@@ -97,25 +97,26 @@ pub const ALWAYS_WHY: &str = "always";
 /// a card per version (`claude-code:<version>`), and its `why`.
 pub const CLAUDE_CODE_KEY: &str = "claude-code:";
 pub const CLAUDE_CODE_WHY: &str = "claude-code";
-/// What auto-merge covers since December 2026, said once
-/// (`daemon::automerge::say_wider`): its key, and its `why`.
+/// What auto-merge covers since December 2026, asked once: nothing wider is
+/// merged until it is answered (`prscore::Reach::Asked`,
+/// `daemon::automerge::say_wider`): its key, and its `why`.
 pub const AUTO_MERGE_KEY: &str = "auto-merge-wider";
 pub const AUTO_MERGE_WHY: &str = "auto-merge";
 
 /// That card. `was_on`: the user had it on for low-risk PRs (else it was off).
 pub fn auto_merge_card(was_on: bool) -> crate::failover::Card {
-    let (title, before) = if was_on {
-        ("The tower now merges more than low-risk PRs into dev", "You had it merge low-risk PRs into dev by itself.")
+    let (title, before, until) = if was_on {
+        ("The tower can now merge more than low-risk PRs into dev", "You had it merge low-risk PRs into dev by itself.", "Until you answer, it merges low-risk PRs only, as before.")
     } else {
-        ("The tower now merges PRs into dev by itself", "Until this update every merge was yours.")
+        ("The tower can now merge PRs into dev by itself", "Until this update every merge was yours.", "Until you answer, every merge stays yours.")
     };
     crate::failover::Card {
         title: title.into(),
         detail: format!(
-            "{before} From now on it merges every PR into dev once its reviewer agrees and its CI passes. Still yours: a database migration, secrets, money, deleting data, a real infrastructure, deploy, auth or security change, a confirmed break for someone else's code, a PR you hold, one with a check that failed or could have run and didn't, and every merge into main or prod. You can change it any time in Settings, or with `tower automerge off`."
+            "{before} Switched on, it merges every PR into dev once its reviewer agrees and its CI passes. Still yours: a database migration, secrets, money, deleting data, a real infrastructure, deploy, auth or security change, a confirmed break for someone else's code, a PR you hold, one with a check that failed or could have run and didn't, and every merge into main or prod. {until} You can change it any time in Settings, or with `tower automerge on|off`."
         ),
         options: vec![
-            ("Keep it on".into(), "the tower merges into dev".into(), "on".into(), true),
+            ("Turn it on".into(), "the tower merges into dev".into(), "on".into(), true),
             ("Turn it off".into(), "every PR is yours to merge".into(), "off".into(), false),
         ],
     }
@@ -2211,9 +2212,10 @@ impl Book {
         self.own_card(ACCOUNTS_KEY, ACCOUNTS_WHY, card, now)
     }
 
-    /// What auto-merge covers now, on a card of the tower's own.
-    pub fn auto_merge_wider(&mut self, card: crate::failover::Card, now: u64) -> Option<Raised> {
-        self.own_card(AUTO_MERGE_KEY, AUTO_MERGE_WHY, Some(card), now)
+    /// What auto-merge covers now, on a card of the tower's own (None: the
+    /// user has said it elsewhere, so an open one stops).
+    pub fn auto_merge_wider(&mut self, card: Option<crate::failover::Card>, now: u64) -> Option<Raised> {
+        self.own_card(AUTO_MERGE_KEY, AUTO_MERGE_WHY, card, now)
     }
 
     /// The card saying Herdr's window isn't answering though Herdr runs
@@ -3013,11 +3015,11 @@ pub fn act(d: &Decision, body: &Value, submit: bool) -> Result<Act> {
                     let off = ws.iter().any(|w| matches!(*w, "off" | "no" | "stop" | "never"));
                     let on = ws.iter().any(|w| matches!(*w, "on" | "keep" | "yes" | "ok" | "okay" | "fine"));
                     if off == on || ws.len() > 4 || ws.iter().any(|w| matches!(*w, "not" | "don" | "but")) {
-                        bail!("{}: say \"keep it on\" or \"turn it off\"", d.id);
+                        bail!("{}: say \"turn it on\" or \"turn it off\"", d.id);
                     }
                     (on, text.to_string())
                 }
-                (None, None) => bail!("give {{\"choice\": 0}} (keep it on) or {{\"choice\": 1}} (turn it off)"),
+                (None, None) => bail!("give {{\"choice\": 0}} (turn it on) or {{\"choice\": 1}} (turn it off)"),
             };
             Ok(Act::AutoMerge { on, label })
         }

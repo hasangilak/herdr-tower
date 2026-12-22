@@ -2212,6 +2212,13 @@ one are in `src/into_dev.rs`.
   (`tower deploys wait`), since a merge into dev deploys it in most repos;
 - a PR with no reviewer, or whose review ended or got stuck; failing CI, or
   none; conflicts; a draft; a merge GitHub refused at this commit;
+- a check its head commit had that is gone from GitHub's list and isn't back
+  after fifteen minutes with nothing else running (`prs::Had`): the merge
+  waits for it until then, across restarts, and is never made on the checks
+  that are left. A new commit starts afresh;
+- a PR whose files GitHub doesn't list in full (`prs::read_files` reads all
+  pages; `prscore::UNLISTED`): nobody can clear that. When the list couldn't
+  be read, or a push came between, it is read again instead;
 - a PR into dev in a repo that ships from nowhere else: dev is its main
   branch and it has no branch named main, master, prod, production, release
   or live (`prs::has_prod_branch`), so a merge may be a release;
@@ -2225,13 +2232,24 @@ words). A session, anything a session started, and a tower on a note of the
 tower's are refused, and so is a caller the tower can't name (no
 `HC_TERMINAL_ID`, or Herdr doesn't answer): it isn't taken for the user.
 The card's buttons on the Mac and the phone are the user's as ever. Anyone
-may hold a PR.
+may hold a PR. Switching auto-merge on (`tower automerge on`, or a yes on its
+card) takes their word too; switching it off is anyone's.
 
-**Said once.** `[prs] auto_merge` covers more than the older
+**Holds don't undo each other.** A merge card's hold (`Held::card`) neither
+replaces nor ends one set on the PR itself, and letting the card go ends only
+the card's own. A later `tower deploys wait` doesn't shorten one that lasts
+longer or stands until "go", and keeps the repos of the one it replaces.
+
+**Asked once, and waited for.** `[prs] auto_merge` covers more than the older
 `auto_merge_low_risk` did, and is on by default. So the first start after
-the update says on a card what the tower merges from now on, with "Keep it
-on" and "Turn it off" (`daemon::automerge::say_wider`). Not on a fresh
-install, nor when `auto_merge` is already set or an old off stands.
+the update asks on a card, with "Turn it on" and "Turn it off"
+(`daemon::automerge::say_wider`), and until it is answered nothing wider is
+merged (`prscore::Reach::Asked`): low-risk PRs as before where they were
+merged before, else none. Dismissing the card is no yes; Settings and `tower
+automerge on|off` answer it too, and close it. Nobody is asked on a fresh
+install, nor when `auto_merge` is already set or an old off stands. A PR's
+session is asked how it validated it only while its answer could lead to a
+merge.
 
 **A flag from a word or a path is a guess.** Each reason of a score has a
 source (`Score::from`): `word` (its title says "aws"), `path` (a file
@@ -2252,11 +2270,15 @@ is the user's. What the plan declares is no guess: the reviewer can't clear it.
 
 **Checks only dev can run.** A planned check with `"when": "after_merge"`,
 or one its session reports `after-merge` with why, doesn't hold the merge
-(`prscore::AFTER`). A test, a build or a type check can't be put off so
-(`into_dev::claim`), nor one that names a local run (`npm run dev`, a dev
-container, localhost), nor one not run for what it costs (time, a budget),
-and the reviewer can take one back, which its session can't undo: `tower review holds
-<pr> <check> "<how it can run now>"`. A plain `not-run` holds the merge,
+(`prscore::AFTER`). Each needs its reason, and the reason has to say what
+only dev has that the check needs (its data, its keys, the deployed app); in
+a plan that is the check's `"why"`. "It isn't deployed yet" is none. A check
+that names a test, a build or a type check can't be put off so, whatever else
+it says (`into_dev::claim`), nor one that names a local run (`npm run dev`, a
+dev container, localhost), nor one not run for what it costs (time, a
+budget), and the reviewer can take one back, which its session can't undo:
+`tower review holds <pr> <check> "<how it can run now>"` (a check's name may
+have several words). A plain `not-run` holds the merge,
 and the session is told how to say that only dev can show it.
 
 After the merge, whoever made it, the tower follows those checks

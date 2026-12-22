@@ -65,6 +65,77 @@ pub struct Checks {
     pub off: Vec<String>,
 }
 
+/// The checks a PR's head commit has had, by name, so that one gone from
+/// GitHub's list is missed: those left may all have passed without it. It
+/// waits for it to come back (a workflow run again makes its later jobs'
+/// checks as it reaches them); a quarter of an hour with nothing running and
+/// without it, and the merge is the user's (`Prs::checks_waited`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Had {
+    pub sha: String,
+    pub names: Vec<String>,
+    /// Those not there now.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub gone: Vec<String>,
+    /// Since when one is gone and no other is running (unix ms; 0: not so).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub since_ms: u64,
+    /// It was waited for long enough.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub late: bool,
+}
+
+/// How long a check that is gone is waited for.
+pub const GONE_MS: u64 = 15 * 60_000;
+
+impl Had {
+    /// As of a look at GitHub: `there`, the checks of `sha` it lists now.
+    fn after(was: Option<Had>, sha: &str, there: Vec<String>, checks: &Checks, now: u64) -> Had {
+        let was = was.filter(|h| h.sha == sha).unwrap_or_default();
+        // A workflow switched off since is no check of the PR any more.
+        let off = |n: &str| checks.off.iter().any(|w| n == w || n.strip_prefix(w.as_str()).is_some_and(|r| r.starts_with(" / ")));
+        let gone: Vec<String> = was.names.iter().filter(|n| !there.contains(n) && !off(n)).cloned().collect();
+        let since_ms = match () {
+            _ if gone.is_empty() || !checks.pending.is_empty() => 0,
+            _ if was.since_ms > 0 => was.since_ms,
+            _ => now,
+        };
+        let names = there.into_iter().chain(gone.iter().cloned()).collect();
+        Had { sha: sha.to_string(), names, gone, since_ms, late: was.late && since_ms > 0 }
+    }
+
+    fn due(&self, now: u64) -> bool {
+        !self.late && self.since_ms > 0 && now.saturating_sub(self.since_ms) >= GONE_MS
+    }
+}
+
+/// The names of the checks in a rollup, each once, but those of the workflows in `off`.
+fn check_names(v: &Value, off: &[String]) -> Vec<String> {
+    let mut names: Vec<String> = v
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| !c["workflowName"].as_str().is_some_and(|w| off.iter().any(|o| o.eq_ignore_ascii_case(w))))
+        .map(check_name)
+        .filter(|n| !n.is_empty())
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// How a check of a rollup is named: a status by its context, a run by its workflow and its own name.
+fn check_name(c: &Value) -> String {
+    if c["__typename"] == "StatusContext" || c.get("context").is_some() {
+        return c["context"].as_str().unwrap_or("").to_string();
+    }
+    match (c["workflowName"].as_str().filter(|w| !w.is_empty()), c["name"].as_str().unwrap_or("")) {
+        (Some(w), n) if w != n => format!("{w} / {n}"),
+        (_, n) => n.to_string(),
+    }
+}
+
 /// The `gh` the tower asks about a repo's workflows (the real tower's: set by `Prs::at`).
 static GH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
@@ -234,6 +305,9 @@ pub struct Pr {
     /// The user said to wait with its merge (`tower hold`, `tower pr hold`): theirs until they say go.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub held: Option<crate::into_dev::Held>,
+    /// The checks its head commit has had, and which of them is gone now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub had: Option<Had>,
     /// Merged into dev: the checks it still owes there, as they go (`crate::into_dev::step`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub follow: Option<crate::into_dev::Follow>,
@@ -957,7 +1031,10 @@ pub fn apply_gh(pr: &mut Pr, v: &Value) {
         pr.merge_commit = c.to_string();
     }
     // A workflow the repo switched off: its runs (an old failure among them) are no check of the PR.
-    pr.checks = rollup_without(&v["statusCheckRollup"], &disabled_workflows(&pr.repo));
+    let off = disabled_workflows(&pr.repo);
+    pr.checks = rollup_without(&v["statusCheckRollup"], &off);
+    let names = check_names(&v["statusCheckRollup"], &off);
+    pr.had = pr.open().then(|| Had::after(pr.had.take(), &pr.head_sha, names, &pr.checks, crate::history::now_ms()));
     if let Some(b) = v.get("body").and_then(Value::as_str) {
         pr.body = Some(b.trim().to_string());
     }
@@ -987,7 +1064,7 @@ pub fn rollup_without(v: &Value, off: &[String]) -> Checks {
                 "PENDING" | "EXPECTED" => 1,
                 _ => 2,
             };
-            (c["context"].as_str().unwrap_or("").to_string(), c["startedAt"].as_str().or(c["createdAt"].as_str()).unwrap_or("").to_string(), outcome)
+            (check_name(c), c["startedAt"].as_str().or(c["createdAt"].as_str()).unwrap_or("").to_string(), outcome)
         } else {
             let outcome = if c["status"].as_str().unwrap_or("") != "COMPLETED" {
                 1
@@ -997,11 +1074,7 @@ pub fn rollup_without(v: &Value, off: &[String]) -> Checks {
                     _ => 2,
                 }
             };
-            let name = match (c["workflowName"].as_str().filter(|w| !w.is_empty()), c["name"].as_str().unwrap_or("")) {
-                (Some(w), n) if w != n => format!("{w} / {n}"),
-                (_, n) => n.to_string(),
-            };
-            (name, c["startedAt"].as_str().unwrap_or("").to_string(), outcome)
+            (check_name(c), c["startedAt"].as_str().unwrap_or("").to_string(), outcome)
         };
         if name.is_empty() {
             continue;
@@ -1207,12 +1280,45 @@ pub fn update_branch(bin: &Path, repo: &str, number: u64) -> Result<()> {
     gh(bin, &["pr", "update-branch", &number.to_string(), "--repo", repo]).map(|_| ())
 }
 
-/// The files a PR changes and its head commit, as GitHub has them now
-/// (`gh pr view --json files,headRefOid`): what its score reads.
+/// The files a PR changes, as GitHub has them now.
+#[derive(Debug, Clone, Default)]
+pub struct Files {
+    pub files: Vec<String>,
+    /// Its head commit.
+    pub sha: String,
+    /// How many it changes, where GitHub doesn't list them all (0: it does).
+    pub of: usize,
+}
+
+/// `gh pr view` names the first hundred files only, GitHub's paged list three thousand.
+const FIRST_FILES: usize = 100;
+
+/// The files a PR changes and its head commit (`gh pr view --json
+/// files,headRefOid`): what its score reads. All of them: those after the
+/// first hundred from GitHub's paged list, unless a push came between the
+/// two (Err: read again at the next look).
+pub fn read_files(bin: &Path, repo: &str, number: u64) -> Result<Files> {
+    let view = |fields: &str| -> Result<Value> { serde_json::from_str(&gh(bin, &["pr", "view", &number.to_string(), "--repo", repo, "--json", fields])?).context("reading gh's answer") };
+    let head = |v: &Value| v["headRefOid"].as_str().unwrap_or("").to_string();
+    let v = view("files,headRefOid,changedFiles")?;
+    let (mut files, sha) = (crate::prscore::files_of(&v), head(&v));
+    let all = v["changedFiles"].as_u64().map(|n| n as usize);
+    if all.map_or(files.len() >= FIRST_FILES, |n| files.len() < n) {
+        let out = gh(bin, &["api", "--paginate", &format!("repos/{repo}/pulls/{number}/files?per_page=100"), "--jq", ".[].filename"])?;
+        files = out.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect();
+        let now = head(&view("headRefOid")?);
+        if now != sha {
+            bail!("a new commit ({now}) came while its files were read");
+        }
+    }
+    let of = all.filter(|n| files.len() < *n).unwrap_or(0);
+    Ok(Files { files, sha, of })
+}
+
+/// `read_files`, as tests score a PR by them.
+#[cfg(test)]
 pub fn fetch_files(bin: &Path, repo: &str, number: u64) -> Result<(Vec<String>, String)> {
-    let out = gh(bin, &["pr", "view", &number.to_string(), "--repo", repo, "--json", "files,headRefOid"])?;
-    let v: Value = serde_json::from_str(&out).context("reading gh's answer")?;
-    Ok((crate::prscore::files_of(&v), v["headRefOid"].as_str().unwrap_or("").to_string()))
+    read_files(bin, repo, number).map(|f| (f.files, f.sha))
 }
 
 /// The repo's default merge method for this user: `--merge`, `--squash` or `--rebase`.
@@ -1389,6 +1495,7 @@ pub struct Prs {
     on_merged: Arc<OnceLock<OnMerged>>,
     on_score: Arc<OnceLock<OnScore>>,
     on_unreported: Arc<OnceLock<OnUnreported>>,
+    asks_when: Arc<OnceLock<Box<dyn Fn() -> bool + Send + Sync>>>,
     on_owner: Arc<OnceLock<OnOwner>>,
     /// Phone confirmations: token → (key, device, head sha, until).
     tokens: Arc<Mutex<BTreeMap<String, Token>>>,
@@ -1456,6 +1563,7 @@ impl Prs {
             on_merged: Arc::default(),
             on_score: Arc::default(),
             on_unreported: Arc::default(),
+            asks_when: Arc::default(),
             on_owner: Arc::default(),
             tokens: Arc::default(),
             mid_turn: Arc::default(),
@@ -1487,6 +1595,11 @@ impl Prs {
     /// How the session that opened a PR is found (else it is the one that names it).
     pub fn on_owner(&self, f: OnOwner) {
         let _ = self.on_owner.set(f);
+    }
+
+    /// Whether the tower merges on what a session says of its own checks now (`ask_validation`).
+    pub fn asks_when(&self, f: Box<dyn Fn() -> bool + Send + Sync>) {
+        let _ = self.asks_when.set(f);
     }
 
     /// Who is told when a session finished its turn on a PR with planned checks unreported.
@@ -1978,8 +2091,14 @@ impl Prs {
     /// the user until 09:45 because nobody had asked. True when it was told.
     pub fn ask_validation(&self, k: &str) -> bool {
         let Some(pr) = self.get(k).filter(unvalidated) else { return false };
+        // The tower is starting: nobody can be asked yet, which is no answer. The next look asks.
+        let Some(ask) = self.on_unreported.get() else { return false };
+        // Nor while its answer would merge nothing (auto-merge off): it is asked once it would.
+        if self.asks_when.get().is_some_and(|f| !f()) {
+            return false;
+        }
         eprintln!("[prs] {k}: no validation reported by its session: asking it once");
-        let told = self.on_unreported.get().is_some_and(|f| f(&pr, &[]));
+        let told = ask(&pr, &[]);
         // (Its session may have reported meanwhile.)
         let Some(mut pr) = self.get(k) else { return told };
         // (A free one may have read it already: `fresh_ask` said when.)
@@ -2005,6 +2124,22 @@ impl Prs {
             eprintln!("[prs] {k}: its session didn't say how it validated it in time: its review and its CI decide");
         }
         pr.validation_wait_ms = 0;
+        self.store(pr, "update", true);
+    }
+
+    /// A check its head commit had is gone for good (`Had`), as GitHub says
+    /// once more: what is left isn't merged on, the PR is the user's.
+    pub fn checks_waited(&self, k: &str, now: u64) {
+        let due = |p: &Pr| p.open() && p.had.as_ref().is_some_and(|h| h.due(now));
+        if !self.get(k).is_some_and(|p| due(&p)) {
+            return;
+        }
+        self.poll(k);
+        let Some(mut pr) = self.get(k).filter(|p| p.error.is_none() && due(p)) else { return };
+        if let Some(h) = pr.had.as_mut() {
+            eprintln!("[prs] {k}: {} didn't come back: the user's to merge", h.gone.join(", "));
+            h.late = true;
+        }
         self.store(pr, "update", true);
     }
 
@@ -2508,6 +2643,7 @@ echo "$*" >> "$D/calls.log"
 case "$1 $2" in
   "pr view") f="$D/pr-$3.json"; [ -f "$f" ] && cat "$f" || { echo "no pull requests found" >&2; exit 1; } ;;
   "repo view") cat "$D/repo.json" 2>/dev/null || echo '{"viewerDefaultMergeMethod":"SQUASH","defaultBranchRef":{"name":"main"}}' ;;
+  "api --paginate") cat "$D/files.txt" 2>/dev/null || exit 1 ;;
   "api graphql") cat "$D/branches.json" 2>/dev/null || exit 1 ;;
   "pr diff") f="$D/diff-$3.patch"; [ -f "$f" ] && cat "$f"; true ;;
   "pr merge") sed -i '' 's/"state":"OPEN"/"state":"MERGED"/' "$D/pr-$3.json" ;;

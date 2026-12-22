@@ -362,6 +362,9 @@ pub enum Request {
         answers: serde_json::Value,
         #[serde(default = "yes")]
         submit: bool,
+        /// Who gives it (`peers::giver`): asked where only the user may.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
     },
     /// The brain's recommended answers for a question set.
     Recommend {
@@ -640,6 +643,6 @@ mod tests {
         assert_eq!(serde_json::to_string(&show).unwrap(), r#"{"cmd":"plan","action":"show"}"#);
         // A decision is answered through the request a question set is, with its own body.
         let answer: Request = serde_json::from_str(r#"{"cmd":"answer","target":"d0123456789ab","answers":{"choice":1}}"#).unwrap();
-        assert!(matches!(answer, Request::Answer { ref target, ref answers, submit: true } if crate::decisions::is_id(target) && answers["choice"] == 1));
+        assert!(matches!(answer, Request::Answer { ref target, ref answers, submit: true, from: None } if crate::decisions::is_id(target) && answers["choice"] == 1));
     }
 }
