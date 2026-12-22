@@ -5473,7 +5473,7 @@ pub(super) mod tests {
             for restarted in [false, true] {
                 let at = format!("seen at work {seen}, restarted {restarted}");
                 let (mut a, d, user) = deciding(|| crate::tell::Level::Decisions);
-                a.waits.card_ms = 60;
+                (a.waits.card_ms, a.waits.words_ms) = (60, 60);
                 let q = answered_at_work(&a, "tw-tb1", "Open it.", true);
                 let id = d.for_question(&q.id)[0].clone();
                 let before = d.get(&id).unwrap();
@@ -5499,8 +5499,9 @@ pub(super) mod tests {
                 let told = user.lock().unwrap().len();
                 let p = a.take_back(&q.id, true).unwrap();
                 assert_eq!((p.session.as_str(), p.text.as_str(), p.own), ("tw-tb1", "Open it.", false), "{at}");
-                // Its own timer, and the next looks at a session that works on: nothing closes it again.
-                std::thread::sleep(std::time::Duration::from_millis(150));
+                // Its own timer, and the next looks at a session that works on (nobody typed there): nothing closes it again.
+                a.seen("tw-tb1", &at_work(4), &working);
+                std::thread::sleep(std::time::Duration::from_millis(300));
                 a.seen("tw-tb1", &at_work(4), &working);
                 let (set, card) = (a.get(&q.id).expect(&at), d.get(&id).unwrap());
                 assert_eq!((set.state.phase.clone(), set.state.decision, set.tabs.clone(), set.answered_with.as_str()), (Phase::Open, Decision::Escalated, q.tabs.clone(), ""), "{at}");
