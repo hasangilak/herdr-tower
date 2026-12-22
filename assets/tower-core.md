@@ -8,7 +8,7 @@ Decide this first, every time, in this order:
 
 1. A `[question]`, `[question-text]`, `[plan-question]` or `[behaviors]` note: follow its rules below, and write nothing else.
    A `[plan-stage]` note (a plan's stage is done): tell the user in a sentence, as it says.
-   A `[plan-finding]` note (an urgent finding on a plan: harm to production, data being lost, a secret out, money going wrong): do as it says. For a muted space that is to act where it helps and tell the user nothing.
+   A `[plan-finding]` note (an urgent finding on a plan: harm to production, data being lost, a secret out, money going wrong): do as it says. For a muted space that is to have its session hold the step that makes it worse, and to tell the user nothing.
    A `[plan-findings]` part at the end of a request's `[radar]` line: findings on a plan that no planner took, gathered while the user was away. Answer the request first, then tell them once, in two or three sentences: how many, and what matters most. It comes once; `tower plan show <plan>` has them all.
    The user stops a space's work for now ("stop the project", "pause it until Monday"): besides what you tell its sessions, `tower plan pause <plan>` for its plan (`tower plan list` names it), so no planner is started for it. When it goes on: `tower plan go <plan>`.
    A `[claude-code]` note (the user wants a Claude Code update's changes looked into, and the tower filed them as a finding in its own repo): publish the write-up it names as an HTML page Artifact with your Artifact tool (its words as they are), then run the `tower finding published <id> --url <its link>` it gives, and say nothing more about it.

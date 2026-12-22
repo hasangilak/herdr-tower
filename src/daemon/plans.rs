@@ -81,12 +81,14 @@ impl World {
             facts: Arc::new(facts_of),
             start: Arc::new(run_planner),
             look: Arc::new(hc::lookup),
-            stop: Arc::new(|a: &str| drop(brain::stop(a))),
+            stop: Arc::new(|a: &str| {
+                brain::stop(a);
+            }),
             tell: Arc::new(move |a: &str, note: &str| sendq.add_note(a, note).map(|_| ())),
         }
     }
 
-    /// Tests and a test tower start no planner in the user's Herdr, and end none.
+    /// Tests start no planner in the user's Herdr, and end none.
     fn none() -> World {
         World { facts: Arc::new(|_| Facts::default()), start: Arc::new(|_| bail!("no planner runs in a test")), look: Arc::new(hc::lookup), stop: Arc::new(|_| ()), tell: Arc::new(|_, _| bail!("no planner runs in a test")) }
     }
@@ -198,7 +200,7 @@ impl Plans {
         for p in book.plans.iter_mut().filter(|p| p.address.is_some() && p.stands_ms == 0) {
             p.stands_ms = now();
         }
-        let world = if cfg!(test) || super::watch::test_daemon() { World::none() } else { World::real(sendq.clone()) };
+        let world = if cfg!(test) { World::none() } else { World::real(sendq.clone()) };
         let plans = Plans { book: Arc::new(Mutex::new(book)), path, shared, sendq, hands: Arc::default(), decisions: None, pr_checks: None, planned_checks: None, pr_door: None, brain: None, brain_ms: BRAIN_MS, critic: None, stage_tasks: None, handoffs: Arc::default(), world, starting: Arc::default() };
         plans.publish(&lock(&plans.book));
         plans
@@ -571,7 +573,9 @@ impl Plans {
             hc::Lookup::Unreachable(_) => return,
         };
         // A live plan's planner that has rested a while goes: a program each, and nothing to do.
-        let rested = lock(&self.book).get(id).is_some_and(|p| p.status == plans::Status::Live && p.planner == word && matches!(word.as_str(), "idle" | "done") && now().saturating_sub(p.stands_ms) >= RESTS_MS);
+        // (Not while a change or a question of its waits for the user: what they say is for it.)
+        let waits_for_word = |p: &Plan| p.revisions.iter().any(|r| r.status == "proposed") || !p.open_questions().is_empty();
+        let rested = lock(&self.book).get(id).is_some_and(|p| p.status == plans::Status::Live && p.planner == word && matches!(word.as_str(), "idle" | "done") && now().saturating_sub(p.stands_ms) >= RESTS_MS && !waits_for_word(p));
         let word = if rested {
             eprintln!("[plans] {id}: its planner ({address}) has rested for {} minutes: ended", RESTS_MS / 60_000);
             (self.world.stop)(address);
@@ -992,6 +996,9 @@ impl Plans {
         if lock(&self.starting).contains(id) {
             return Ok(());
         }
+        if super::watch::test_daemon() {
+            return no("a test tower starts none by itself");
+        }
         let facts = (self.world.facts)(&p);
         if let Some(why) = rules::waits(&p, &facts, now()) {
             return Err((why, facts.muted));
@@ -1410,6 +1417,12 @@ mod tests {
         lock(&fake.facts).muted = false;
         lock(&fake.facts).used = 95.0;
         assert!(plans.waiting(None).unwrap().0.contains("has 1 finding "));
+        plans.revise_waiting();
+        assert!(fake.started().is_empty(), "nor on an account near its limit");
+        lock(&fake.facts).used = 20.0;
+        lock(&fake.facts).space = Some(crate::missions::State::Closed);
+        plans.revise_waiting();
+        assert!(fake.started().is_empty(), "nor in a closed space");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1518,10 +1531,18 @@ mod tests {
         plans.look(true);
         plans.look(true);
         assert!(lock(&fake.stopped).is_empty(), "it rests since now");
+        // Its big change waits for the user's word: it stays for that, however long.
+        let mut big = plain_structure();
+        big["stages"][1]["done_when"] = json!("Every recipe has a language");
+        assert_eq!(plans.revise_structure("p1", &big, "Recipes have a language", &[], "planner").unwrap()["revision"]["status"], "proposed");
         plans.change(|b| {
             b.plans[0].stands_ms -= RESTS_MS;
             Ok(b.plans[0].clone())
         }).unwrap();
+        plans.look(true);
+        assert!(lock(&fake.stopped).is_empty(), "the user's word is for it");
+        let n = plan_of(&plans, "p1").revisions.last().unwrap().n;
+        plans.change(|b| b.decide_revision("p1", n, true, now()).map(|_| b.get("p1").cloned().unwrap())).unwrap();
         plans.look(true);
         assert_eq!((lock(&fake.stopped).clone(), plan_of(&plans, "p1").address), (vec!["planner-of-p1".to_string()], None));
         plans.revise_waiting();

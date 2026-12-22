@@ -2215,9 +2215,11 @@ pub fn first_task(p: &Plan, tower: &str) -> String {
         let turned_down: Vec<String> = p.revisions.iter().filter(|r| r.status == "rejected" && r.findings.iter().any(|f| p.open_findings().any(|x| x.id.eq_ignore_ascii_case(f)))).map(|r| format!("for {} (\"{}\")", r.findings.join(", "), r.why)).collect();
         let turned_down = if turned_down.is_empty() { String::new() } else { format!(" The user said no to a change {}: find another way or keep the plan, never the same change again.", turned_down.join(", ")) };
         return format!(
-            "[plan {}] The plan is live: the space {} was launched with it, and its sessions are at work. Read instructions.md (\"6. A live plan\"), plan.md and stages.json. Findings waiting: {}. Revise the plan for them with `{t} plan revise {} --json-file stages.json --why \"<what made it change>\" --finding <ids>`, put it in plan.md, republish the same artifact with what changed, and run `{t} plan published {} --url <its link>`. Those that change nothing: `{t} plan keep {} --why \"<why>\" --finding <ids>`. Leave none open.{turned_down} Then wait for more.",
+            "[plan {}] The plan is live: the space {} was launched with it, and its sessions are at work. Read instructions.md (\"6. A live plan\"), plan.md and stages.json. The plan is version {} now: where plan.md is behind it, or behind an answer to one of its questions (`{t} plan show {} --json` has both), bring it up first. Findings waiting: {}. Revise the plan for them with `{t} plan revise {} --json-file stages.json --why \"<what made it change>\" --finding <ids>`, put it in plan.md, republish the same artifact with what changed, and run `{t} plan published {} --url <its link>`. Those that change nothing: `{t} plan keep {} --why \"<why>\" --finding <ids>`. Leave none open.{turned_down} Then wait for more.",
             p.id,
             p.launched.as_deref().unwrap_or("of it"),
+            p.version,
+            p.id,
             if waiting.is_empty() { "none yet".to_string() } else { waiting.join("; ") },
             p.id,
             p.id,

@@ -328,9 +328,9 @@ pub fn waits(p: &Plan, f: &Facts, now: u64) -> Option<String> {
 /// for the tower alone: like its cards, the user isn't told.
 pub fn urgent_note(p: &Plan, f: &Finding, why: &str, muted: bool) -> String {
     let say = if muted {
-        "Its space is muted: say nothing to the user, they find it when they open the space. If work under way there makes it worse, tell its session now."
+        "Its space is muted: say nothing to the user, they find it when they open the space. If work under way there makes it worse, tell its session to hold that step. Change nothing yourself: production, data, secrets and money are the user's."
     } else {
-        "Tell the user now, in a sentence. If work under way makes it worse, tell its session too."
+        "Tell the user now, in a sentence. If work under way makes it worse, tell its session to hold that step. Change nothing yourself: production, data, secrets and money are the user's."
     };
     format!("[plan-finding] {} {} {}: urgent, {why}, and no planner can take it now. {say}", p.id, f.id, serde_json::to_string(f).unwrap_or_default())
 }
