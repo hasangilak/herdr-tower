@@ -496,11 +496,13 @@ meanwhile. The answer is one of four:
 
 An answer about a message that isn't the session's last any more, or about a
 task settled or sent again meanwhile, says nothing. A session that ends with
-a part still to come leaves the task stalled. A task that is in trouble only
-by what was read (`Task::towers_own`) is the space's tower's to settle: its
-one note never shares a line with anything else, nothing is said aloud, it is
-never in a reminder, never sent again by itself and never a decision. What
-the user typed themselves isn't read.
+a part still to come leaves the task stalled, and that is one more note. A
+task that is in trouble only by what was read (`Task::towers_own`) is the
+space's tower's to settle: its note never shares a line with anything else
+and ends with `TOWERS_ONLY`, nothing is said aloud, it is never in a
+reminder, never sent again by itself and never a decision. (Stalled for any
+other reason, an error or no progress, it is told as ever.) What the user
+typed themselves isn't read.
 
 Refused moves are values (`Refused::Same`, `Settled`, `NotNow`): once a
 task is failed, verified or abandoned, what its session does next is the

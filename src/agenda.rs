@@ -464,10 +464,27 @@ impl Task {
         now.saturating_sub(from) >= grace
     }
 
+    /// Why it stands still when its session has ended and what was read in
+    /// its last words doesn't finish it.
+    fn left_open(&self) -> Option<String> {
+        let r = self.reading.as_ref()?;
+        r.says.filter(|s| *s != Says::Finished).map(|_| format!("its session ended, and {}", r.line()))
+    }
+
     /// In trouble only by what was read in its session's words: its space's
-    /// tower looks at it, once, and the user is never asked.
+    /// tower looks at it, and the user is never asked. (One that stalls for
+    /// any other reason, an error, no progress, is told as ever.)
     fn towers_own(&self) -> bool {
-        self.reading.is_some() && matches!(self.state, TaskState::DoneClaimed | TaskState::Stalled)
+        match self.state {
+            TaskState::DoneClaimed => self.reading.is_some(),
+            TaskState::Stalled => self.left_open().is_some_and(|w| w == self.why),
+            _ => false,
+        }
+    }
+
+    /// Whether its last message is to be read now.
+    fn to_be_read(&self, now: u64) -> bool {
+        self.state == TaskState::DoneClaimed && self.reading.as_ref().is_some_and(|r| r.due(now))
     }
 
     fn who(&self) -> String {
@@ -1609,6 +1626,14 @@ impl Ledger {
                 let typed = typed_there(&a.origin, t);
                 let reads = f.reads && !typed;
                 notice_progress(t, f, now);
+                // Turned off before its message was read: by its words after all.
+                if !reads && t.reading.as_ref().is_some_and(|r| r.says.is_none()) {
+                    t.reading = None;
+                    if t.state == TaskState::DoneClaimed && let Verdict::Done(how) = judge(&t.asked(), &t.said) {
+                        let _ = t.apply(TaskEv::Verify { how }, now);
+                        continue;
+                    }
+                }
                 // (Not looked at: a job it started still runs, or it moves to another account.)
                 if let Some(r) = &mut t.reading && matches!(f.live, None | Some(Live::Here { status: SessionStatus::Working, .. })) {
                     r.at_work(now);
@@ -1640,6 +1665,11 @@ impl Ledger {
         actions
     }
 
+    /// Whether a message waits to be read.
+    pub fn has_to_read(&self, now: u64) -> bool {
+        self.agendas.iter().filter(|a| a.live()).flat_map(|a| a.tasks.iter()).any(|t| t.to_be_read(now))
+    }
+
     /// The next message to be read, marked as asked: a handed-out task whose
     /// session ended its turn, and nobody knows yet whether that finishes it.
     pub fn next_to_read(&mut self, now: u64) -> Option<ToRead> {
@@ -1648,7 +1678,7 @@ impl Ledger {
             .iter_mut()
             .filter(|a| a.live())
             .flat_map(|a| a.tasks.iter_mut())
-            .find(|t| t.state == TaskState::DoneClaimed && t.reading.as_ref().is_some_and(|r| r.due(now)))?;
+            .find(|t| t.to_be_read(now))?;
         t.reading.get_or_insert_default().asked_ms = now;
         Some(ToRead { task: t.id.clone(), asked: t.asked().into_iter().map(String::from).collect(), said: t.said.clone(), delivered_ms: t.delivered_ms })
     }
@@ -1709,9 +1739,9 @@ impl Ledger {
             // Each to its own task's space: a note per space (per session, for a task with none known).
             let mut groups: Vec<NoteGroup> = vec![];
             for t in a.tasks.iter_mut().filter(|t| t.state.trouble() && !typed_there(&a.origin, t)) {
-                // (One note for what was read, whatever its session says or does after it.)
+                // (One note for what was read, whatever its session says after it.)
                 let key = match t.state {
-                    _ if t.towers_own() => "read".to_string(),
+                    TaskState::DoneClaimed if t.towers_own() => "read".to_string(),
                     TaskState::Blocked => format!("{}:{}", t.state.word(), t.question),
                     _ => format!("{}:{}", t.state.word(), t.why),
                 };
@@ -1729,7 +1759,7 @@ impl Ledger {
             }
             if !groups.is_empty() {
                 for g in groups {
-                    let end = if g.towers_own { "This is yours to settle: don't raise it or ask the user about it." } else { "Tell the user in a line or two, unless you are handling it." };
+                    let end = if g.towers_own { TOWERS_ONLY } else { "Tell the user in a line or two, unless you are handling it." };
                     out.push(Note {
                         session: g.session,
                         name: g.name,
@@ -1742,7 +1772,7 @@ impl Ledger {
                 continue;
             }
             // Told already and still unfinished: a reminder now and then (to each task's own space).
-            // (Not of what was read in a message: its one note was the space's tower's.)
+            // (Not of what was read in a message: its note was the space's tower's.)
             let again = |t: &&Task| t.state.trouble() && !t.told.is_empty() && !t.towers_own();
             let stuck: Vec<&Task> = a.tasks.iter().filter(again).filter(|t| !typed_there(&a.origin, t)).collect();
             let last = a.reminded_ms.max(stuck.iter().map(|t| t.told_ms).max().unwrap_or(0));
@@ -2334,11 +2364,7 @@ fn assess(t: &Task, f: &Facts, reads: bool, now: u64) -> Vec<Assessed> {
         Some(Live::Exited) | Some(Live::Gone) => match claim {
             // Its last words are read first; what they leave open, nobody there will finish.
             Some(said) if reads && t.said != said => judged(&mut out, said),
-            Some(_) if reads && let Some(r) = &t.reading => {
-                if r.says.is_some_and(|s| s != Says::Finished) {
-                    out.extend(stall(format!("its session ended, and {}", r.line())));
-                }
-            }
+            Some(_) if reads && t.reading.is_some() => out.extend(t.left_open().into_iter().flat_map(stall)),
             // Its last words settle it if they can; a claim nobody could check, from a session
             // that is gone now, will never be checked: stalled.
             Some(said) => match judge(&t.asked(), &said) {
@@ -2361,6 +2387,9 @@ fn assess(t: &Task, f: &Facts, reads: bool, now: u64) -> Vec<Assessed> {
     }
     out
 }
+
+/// How a note ends that is only for the tower that gets it, never for the user.
+pub const TOWERS_ONLY: &str = "This is yours to settle: don't raise it or ask the user about it.";
 
 /// What stands for a last message the tower doesn't have.
 const NOT_KEPT: &str = "(its turn ended before the next instruction went in; its last words weren't kept)";
@@ -3055,7 +3084,8 @@ mod tests {
         for no in ["Tell the user", "Remind", "ask the user which"] {
             assert!(!n.msg.contains(no), "{no}: {}", n.msg);
         }
-        // Never again: not as a reminder, not for its next message, not when its session has ended.
+        // Never again: not as a reminder, not for its next message. When its session ends
+        // nothing can follow any more: that is one more note, and it is only the tower's too.
         let at = now + 101 * min;
         l.step(&turn_ended(&task, "The brushes are clean.", now, at, None), at);
         let r = l.next_to_read(at).unwrap();
@@ -3068,7 +3098,9 @@ mod tests {
                 l.step(&gone, t);
                 assert_eq!(l.task(&task).unwrap().state, TaskState::Stalled);
             }
-            assert!(l.news(t).is_empty(), "hour {h}");
+            let notes = l.news(t + 5 * min);
+            assert_eq!(notes.len(), usize::from(h == 30), "hour {h}");
+            assert!(notes.iter().all(|n| n.speech.is_empty() && n.msg.contains("its session ended, and a part is still to come") && n.msg.ends_with(TOWERS_ONLY)), "{notes:?}");
             assert!(l.failures(true, t).is_empty() && l.failed_twice().is_empty(), "nothing to decide for anyone");
         }
     }
@@ -3102,6 +3134,47 @@ mod tests {
             assert_eq!(notes.len(), 1, "{line}");
             assert!(notes[0].msg.contains(line) && notes[0].msg.contains("This is yours to settle") && notes[0].speech.is_empty(), "{}", notes[0].msg);
             assert!(l.news(now + 48 * 60 * min).is_empty() && l.failures(true, now + 48 * 60 * min).is_empty());
+        }
+    }
+
+    /// What was read once doesn't keep a later, ordinary trouble from the user.
+    #[test]
+    fn a_task_that_was_read_and_stalls_for_another_reason_is_told_as_ever() {
+        let now = 10_000_000;
+        let min = 60_000;
+        for told in [false, true] {
+            let (mut l, task) = shed("user", now);
+            let said = "The shed is green. The oars come next.";
+            l.step(&turn_ended(&task, said, now, now + min, None), now + min);
+            let r = l.next_to_read(now + min).unwrap();
+            l.was_read(&r, read_as(Says::Part, "the oars aren't up yet"), now + min);
+            assert_eq!(l.news(now + 32 * min).len(), 1);
+            let mut at = now + 40 * min;
+            // It asks, is answered, works, and then nothing moves any more (or its session breaks).
+            let mut f = turn_ended(&task, said, now, now + min, None);
+            for status in [SessionStatus::Blocked, SessionStatus::Working] {
+                let f = f.get_mut(&task).unwrap();
+                f.live = here(status.clone());
+                if status == SessionStatus::Working {
+                    f.hook = f.hook.take().map(|h| HookFact { state: status, event: "prompt".into(), event_ms: at, prompt_ms: at, ..h });
+                }
+                l.step(&BTreeMap::from([(task.clone(), f.clone())]), at);
+                at += min;
+            }
+            assert_eq!(l.task(&task).unwrap().state, TaskState::Running);
+            if told {
+                f.get_mut(&task).unwrap().hook = None;
+                f.get_mut(&task).unwrap().live = here(SessionStatus::Error);
+            } else {
+                at += STALL_MS;
+            }
+            l.step(&f, at);
+            let t = l.task(&task).unwrap();
+            assert_eq!(t.state, TaskState::Stalled, "{}", t.why);
+            let notes = l.news(at + min);
+            assert_eq!(notes.len(), 1);
+            assert!(notes[0].msg.contains("is stalled") && notes[0].msg.contains("Tell the user in a line or two") && !notes[0].speech.is_empty(), "{}", notes[0].msg);
+            assert_eq!(l.news(at + min + REMIND_MS).len(), 1, "and a reminder, as ever");
         }
     }
 
@@ -3169,6 +3242,18 @@ mod tests {
         f.get_mut(&task).unwrap().reads = false;
         l.step(&f, now + 61_000);
         assert_eq!((l.task(&task).unwrap().state, l.next_to_read(now + 61_000)), (TaskState::Verified, None));
+        // Switched off while a message waited to be read: by its words after all.
+        for (said, state) in [("Done: the boat shed is green and the oars hang on the north wall.", TaskState::Verified), ("The lamps are up.", TaskState::DoneClaimed)] {
+            let (mut l, task) = shed("user", now);
+            let mut f = turn_ended(&task, said, now, now + 60_000, None);
+            l.step(&f, now + 61_000);
+            assert!(l.has_to_read(now + 61_000));
+            f.get_mut(&task).unwrap().reads = false;
+            l.step(&f, now + 62_000);
+            assert!(!l.has_to_read(u64::MAX));
+            assert_eq!(l.task(&task).unwrap().state, state);
+            assert_eq!(l.agendas[0].state, if state == TaskState::Verified { AgendaState::Done } else { AgendaState::Open });
+        }
     }
 
     #[test]

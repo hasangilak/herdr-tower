@@ -308,7 +308,7 @@ impl Agendas {
     /// The messages that wait to be read, on a thread of their own (one at
     /// most): the reconciler goes on meanwhile.
     fn read_soon(&self) {
-        if self.reading.swap(true, Ordering::SeqCst) {
+        if !self.lock().has_to_read(now_ms()) || self.reading.swap(true, Ordering::SeqCst) {
             return;
         }
         /// Free again however the thread ends.
