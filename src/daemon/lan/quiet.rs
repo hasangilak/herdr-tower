@@ -145,6 +145,11 @@ impl Lan {
         };
         // What is typed goes into a terminal: no control characters.
         clean_json(&mut body);
+        // A question's answers as a bare list: the same, with room for who sends them.
+        if body.is_array() {
+            body = json!({ "answers": body });
+        }
+        let tells = self.tells(device, &body);
         if !files.is_empty() {
             // Files go with a question's typed answers: saved only for a set that is open.
             let Some(set) = d["question_id"].as_str().and_then(|q| self.ctx.asks.get(q)) else {
@@ -172,6 +177,7 @@ impl Lan {
         let submit = body.get("submit").and_then(Value::as_bool).unwrap_or(true);
         // Who answered it: this phone (its card and the record say so).
         if let Some(o) = body.as_object_mut() {
+            o.insert("tells".into(), json!(tells));
             o.insert("by".into(), json!(format!("phone:{}", device.id)));
         }
         match t.answer(id, &body, submit) {
@@ -1175,6 +1181,173 @@ mod tests {
         assert_eq!(r.delete(&format!("/v1/decisions/{c}")).0, 200);
         assert_eq!(code(&r.tap(&answer(&d), r#"{"choice":0}"#).1), Some("too_soon"));
         assert_eq!(r.tap(&answer(&d), r#"{"other":"on Monday"}"#).0, 200);
+    }
+
+    /// An app that holds its answers back for an Undo sends them right behind
+    /// each other, however long they were read. It says which words were
+    /// tapped (0.139 and later): from the first time on nothing is guessed
+    /// for that phone, also after a restart. Paired anew it starts over.
+    #[test]
+    fn a_phone_that_says_what_was_tapped_is_held_to_no_guess() {
+        let r = rig("tells");
+        let raise = |t: &str| r.raise("Shop", t, &["Yes", "No"]);
+        let cards = ["One?", "Two?", "Three?", "Four?", "Five?", "Six?", "Seven?", "Eight?"].map(raise);
+        r.tower.decisions.stood();
+        let answer = |id: &str| format!("/v1/decisions/{id}/answer");
+        let words = r#"{"choice":0,"label":"Yes"}"#;
+        // Before: the app of today says only the number, and its second one is refused.
+        assert_eq!(r.tap(&answer(&cards[0]), r#"{"choice":0}"#).0, 200);
+        assert_eq!(code(&r.tap(&answer(&cards[1]), r#"{"choice":0}"#).1), Some("too_soon"));
+        // Updated: three well-read answers, all sent at once.
+        let from = std::time::Instant::now();
+        for c in &cards[1..4] {
+            let (st, v) = r.tap(&answer(c), words);
+            assert_eq!(st, 200, "{v}");
+        }
+        assert!(from.elapsed().as_millis() < u128::from(crate::pressed::UNSAID_MS), "close together, or this test says nothing");
+        // From then on for what says nothing of itself too: a merge right behind them, a card right behind one put away.
+        assert_eq!(code(&r.tap("/v1/prs/o/app/12/merge", r#"{"token":"t"}"#).1), Some("bad_token"));
+        assert_eq!(r.delete(&format!("/v1/decisions/{}", cards[4])).0, 200);
+        assert_eq!(r.tap(&answer(&cards[5]), r#"{"choice":0}"#).0, 200);
+        // What it does say still counts: the time, and the words.
+        assert_eq!(code(&r.tap(&answer(&cards[6]), r#"{"choice":0,"label":"Yes","shown_ms":90}"#).1), Some("too_soon"));
+        assert_eq!(code(&r.tap(&answer(&cards[6]), r#"{"choice":0,"label":"No"}"#).1), Some("changed"));
+        // The tower starts again: it is on file.
+        let again = Lan::with_paths(r.lan.ctx.clone(), r.dir.join("devices.json"), r.dir.join("lan")).with_history(r.history.clone());
+        again.attach(r.tower.clone());
+        let lan = crate::config::Lan { enabled: true, port: 0, bind: "127.0.0.1".into(), allow_public: false, tailscale: "off".into(), ..Default::default() };
+        let addr = again.start(&lan).unwrap();
+        let fp = again.info()["fingerprint"].as_str().unwrap().to_string();
+        let tap = |token: &str, id: &str| call(addr, &fp, "POST", &answer(id), Some(token), r#"{"choice":0}"#).unwrap();
+        assert_eq!((tap(&r.token, &cards[6]).0, tap(&r.token, &cards[7]).0), (200, 200));
+        // Paired: nothing is known of its app yet, a phone that was here before included.
+        let pair = || {
+            let code = again.pair().unwrap()["code"].as_str().unwrap().to_string();
+            let v = call(addr, &fp, "POST", "/v1/pair", None, &format!(r#"{{"code":"{code}","name":"Fold","install_id":"install-0001"}}"#)).unwrap().1;
+            (v["token"].as_str().unwrap().to_string(), v["device"]["id"].as_str().unwrap().to_string())
+        };
+        let ((token, id), more) = (pair(), ["Nine?", "Ten?", "Eleven?", "Twelve?", "Thirteen?"].map(raise));
+        r.tower.decisions.stood();
+        assert_eq!(tap(&token, &more[0]).0, 200);
+        assert_eq!(code(&tap(&token, &more[1]).1), Some("too_soon"));
+        assert_eq!(call(addr, &fp, "POST", &answer(&more[1]), Some(&token), words).unwrap().0, 200);
+        assert_eq!(tap(&token, &more[2]).0, 200, "its first words");
+        let (token, same) = pair();
+        assert_eq!(same, id);
+        assert_eq!(code(&tap(&token, &more[3]).1), Some("too_soon"));
+    }
+
+    /// A plan's question is changed in place: same card, same "Yes" and "No", another question.
+    #[test]
+    fn another_question_with_the_same_answers_is_new() {
+        let r = rig("plan-anew");
+        let ask = |title: &str| crate::decisions::PlanAsk {
+            plan: "p1".into(),
+            question: "q1".into(),
+            space: Some("Shop".into()),
+            title: title.into(),
+            detail: String::new(),
+            options: vec![("Yes".into(), String::new(), true), ("No".into(), String::new(), false)],
+        };
+        let id = r.tower.decisions.plan_question(ask("Keep the old names?")).0;
+        r.tower.decisions.stood();
+        assert_eq!(r.tower.decisions.plan_question(ask("Send the mail to all customers?")).0, id, "the same card");
+        let (st, v) = r.tap(&format!("/v1/decisions/{id}/answer"), r#"{"choice":0}"#);
+        assert_eq!((st, code(&v)), (409, Some("too_soon")), "{v}");
+        // It changes once more: the number refused a moment ago is no second yes to this one.
+        std::thread::sleep(std::time::Duration::from_millis(crate::pressed::AGAIN_MS + 50));
+        r.tower.decisions.plan_question(ask("Delete the old price table?"));
+        assert_eq!(code(&r.tap(&format!("/v1/decisions/{id}/answer"), r#"{"choice":0}"#).1), Some("too_soon"));
+        std::thread::sleep(std::time::Duration::from_millis(crate::pressed::AGAIN_MS + 50));
+        assert_ne!(code(&r.tap(&format!("/v1/decisions/{id}/answer"), r#"{"choice":0}"#).1), Some("too_soon"), "the same again, calmly");
+    }
+
+    /// Merge all from a phone: one after the other, each leaves the card. A
+    /// merge has its own second step, so none is held up by a guess.
+    #[test]
+    fn the_merges_of_one_card_dont_hold_each_other_up() {
+        let r = rig("merges");
+        let pr = |number| crate::prs::Pr {
+            repo: "o/app".into(),
+            number,
+            base: "dev".into(),
+            state: "open".into(),
+            mergeable: "mergeable".into(),
+            checks: crate::prs::Checks { state: "passing".into(), ..Default::default() },
+            session: "tw-lan-quiet-s2".into(),
+            name: "api".into(),
+            space: Some("Shop".into()),
+            waiting: true,
+            found_ms: crate::history::now_ms(),
+            ..Default::default()
+        };
+        let all = [12, 13].map(pr);
+        r.tower.decisions.sync_prs(&all);
+        let card = |n: usize| r.tower.decisions.for_prs(&all[n..=n]).first().cloned();
+        assert_eq!(card(0), card(1), "one card");
+        r.tower.decisions.stood();
+        // (No token here is good: past the check of the press, that is what is said.)
+        let merge = |n: u64, body: &str| code(&r.tap(&format!("/v1/prs/o/app/{n}/merge"), body).1).map(String::from);
+        assert_eq!(merge(12, r#"{"token":"t"}"#).as_deref(), Some("bad_token"));
+        r.tower.decisions.sync_prs(&[crate::prs::Pr { state: "merged".into(), ..all[0].clone() }, all[1].clone()]);
+        assert!(card(0).is_none() && card(1).is_some(), "it left the card, which stays");
+        assert_eq!(merge(13, r#"{"token":"t"}"#).as_deref(), Some("bad_token"));
+        // What stands in a merged card's place is new, though.
+        let b = r.raise("Shop", "Blue or red?", &["The first", "The second"]);
+        r.tower.decisions.stood();
+        assert_eq!(merge(13, r#"{"token":"t"}"#).as_deref(), Some("bad_token"));
+        assert_eq!(code(&r.tap(&format!("/v1/decisions/{b}/answer"), r#"{"choice":0}"#).1), Some("too_soon"));
+        // Where the app says how long the button stood, that counts.
+        assert_eq!(merge(13, r#"{"token":"t","shown_ms":100}"#).as_deref(), Some("too_soon"), "where the app says it, it counts");
+    }
+
+    /// A merge counts from its confirm's answer, whichever app sends it: its button came up only then.
+    #[test]
+    fn a_merge_right_behind_its_confirm_isnt_carried_out() {
+        let r = rig("merge-token");
+        let gone = |ms: u64| r.tower.decisions.meant("o/app#12", &json!({ "by": "phone:d9", "tells": true, "token_ms": ms }));
+        assert!(matches!(gone(180), Err(Refused::Soon(s)) if (s.shown_ms, s.need_ms) == (180, 700)));
+        assert_eq!(gone(700), Ok(()));
+        // What the app says itself goes first.
+        let says = json!({ "by": "phone:d9", "tells": true, "token_ms": 5_000, "shown_ms": 90 });
+        assert!(r.tower.decisions.meant("o/app#12", &says).is_err());
+    }
+
+    /// Put away by its own call, a question leaves its place to the next card, as any dismissed one.
+    #[test]
+    fn a_question_put_away_is_a_card_put_away() {
+        let r = rig("question-away");
+        let set = r.tower.asks.waiting("tw-lan-quiet-q11", "api", None, "Ready. Shall I go on?", "Go on?", "", false).unwrap();
+        let b = r.raise("Shop", "Blue or red?", &["The first", "The second"]);
+        r.tower.decisions.stood();
+        assert_eq!(r.delete(&format!("/v1/questions/{}", set.id)).0, 200);
+        let (st, v) = r.tap(&format!("/v1/decisions/{b}/answer"), r#"{"choice":0}"#);
+        assert_eq!((st, code(&v)), (409, Some("too_soon")), "{v}");
+    }
+
+    /// Commands, the tower, the Mac's window and typed words: no time is guessed for them.
+    #[test]
+    fn what_is_no_tap_on_a_phone_is_never_too_soon() {
+        let r = rig("no-tap");
+        let from = ["", "tower", "tower-shop", "cli", "mac"].map(|by| json!({ "choice": 0, "by": by }));
+        for (i, body) in from.into_iter().chain([json!({ "other": "neither", "by": "phone:d9" })]).enumerate() {
+            let id = r.raise("Shop", &format!("Question number {i}, which one?"), &["The first", "The second"]);
+            assert!(r.tower.answer(&id, &body, true).is_ok(), "{body}");
+        }
+    }
+
+    /// The answers sent as a bare list are a tap of this phone too.
+    #[test]
+    fn a_bare_list_is_a_tap_too() {
+        let r = rig("bare-list");
+        let a = r.raise("Shop", "Tabs or a sidebar?", &["The first", "The second"]);
+        let set = r.tower.asks.waiting("tw-lan-quiet-q10", "api", None, "Ready. Shall I go on?", "Go on?", "", false).unwrap();
+        r.tower.decisions.sync_questions(&r.tower.asks.list(), &|_| crate::decisions::State::Stopped, &|| true);
+        let id = r.get("/v1/decisions").1["decisions"].as_array().unwrap().iter().find(|d| d["question_id"] == json!(set.id)).unwrap()["id"].as_str().unwrap().to_string();
+        r.tower.decisions.stood();
+        assert_eq!(r.tap(&format!("/v1/decisions/{a}/answer"), r#"{"choice":0}"#).0, 200);
+        let (st, v) = r.tap(&format!("/v1/decisions/{id}/answer"), r#"[{"tab":0,"choice":0}]"#);
+        assert_eq!((st, code(&v)), (409, Some("too_soon")), "{v}");
     }
 
     /// An app that says how long the card stood still is taken at its word.

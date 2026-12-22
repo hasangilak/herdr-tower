@@ -1219,23 +1219,29 @@ way gets an answer nobody chose. So send with every tapped answer
   (`shown`, the question set's id, with `answers`).
 - `shown_ms`: how long the card, with these answers in these places, had
   stood still in view when the finger went **down**, by a clock that only
-  goes forward. From 0 again when another card takes its place, an answer
-  moves or changes, a scroll ends, or the app comes to the front. Kept from
-  the press when the app holds the answer back for an Undo.
+  goes forward. From 0 again when another card or question takes its place,
+  an answer changes, or moves by anything but the user's own scroll, and
+  when the app comes to the front. Kept from the press when the app holds
+  the answer back for an Undo.
 
 Under 700 ms nothing is carried out and the card stays open: `409
 {"error": {"code": "too_soon", "message": "Not sent: the card had only just
 come up. Please look and tap again.", "shown_ms": 240, "need_ms": 700}}`.
 Show `message` on the card, where it moves no answer. A merge's token is
-still good. The same answer again, 700 ms or more after the refusal, always
-goes in. `409 changed`: the answer at that number is another one now; look
+still good. The same answer again, 700 ms or more after the refusal (and
+within a minute), always goes in. `409 changed`: the answer at that number is another one now; look
 again.
 
-An app that doesn't send `shown_ms` is held to the longest its card can have
-been in view: since that phone's last answer, dismissal, hold or merge on
-another card, or since this card came up or its answers changed. Under
-1.5 s (3 s for a merge, high risk, or an answer that can't be taken back) it
-is `too_soon` too. Words typed or said are never too soon.
+A phone that never sent a `label` or a `shown_ms` runs an app from before
+them, which sends each answer the moment it is tapped. It is held to the
+longest its card can have been in view: since that phone's last answer,
+dismissal, hold or merge on another card, or since this card came up or its
+question or answers changed. Under 1.5 s (3 s for high risk, or an answer
+that can't be taken back) it is `too_soon` too. A merge without a
+`shown_ms` is held to 700 ms since its confirm's answer, for every phone. The first `label` or
+`shown_ms` a phone sends ends that for good (until it is paired anew): how
+close its answers come then says nothing. Words typed or said are never too
+soon.
 
 On a `merge` card, offer a text field under its PRs ("Ask for a change to this PR…"): what is typed is sent with `POST /v1/decisions/{id}/answer` `{"other": "…"}` and the card stays open for the merge. Show its `notes` on the card ("You asked: …", with when), so the user sees it went.
 

@@ -83,9 +83,9 @@ pub struct Decisions {
     offers: Arc<Mutex<std::collections::HashMap<String, u64>>>,
 }
 
-/// What a decision offers to press: its answers in their order, its PRs.
-fn offer(d: &Decision) -> (Vec<&str>, Vec<&str>) {
-    (d.options.iter().map(|o| o.label.as_str()).collect(), d.prs.iter().map(|p| p.key.as_str()).collect())
+/// What a decision offers to press: its question, and its answers in their order.
+fn offer(d: &Decision) -> (&str, Vec<&str>) {
+    (d.title.as_str(), d.options.iter().map(|o| o.label.as_str()).collect())
 }
 
 fn in_muted(d: &Decision, muted: &[String]) -> bool {
@@ -995,14 +995,17 @@ impl Decisions {
     /// Whether an answer was meant for this card (`crate::pressed`): `target`
     /// is a decision, a question set or a PR; `body` as it was sent, with who
     /// sends it (`by`) and how long the card stood still for them
-    /// (`shown_ms`). Taken, the card is the sender's last one.
+    /// (`shown_ms`). `tells`: a phone whose app says so with its answers, or
+    /// the words of what was tapped (`auth::Device::tells`): nothing is
+    /// guessed for it. Taken, the card is the sender's last one.
     pub fn meant(&self, target: &str, body: &Value) -> Result<(), Refused> {
         let by = body["by"].as_str().unwrap_or("").trim().to_string();
         let d = self.card_of(target);
         let card = d.as_ref().map_or(target, |d| d.id.as_str());
         let now = crate::pressed::now();
         let mut presses = lock(&self.presses);
-        // A merge is always a tap (its token was given out for one).
+        // A merge is always a tap. Its button came up for this very PR when its token was given out (`token_ms`):
+        // that is what counts, not when the one before it was merged.
         let merge = target.contains('#');
         if !merge && !tapped(body) {
             if !by.is_empty() {
@@ -1010,15 +1013,18 @@ impl Decisions {
             }
             return Ok(());
         }
-        let risky = merge
-            || d.as_ref().is_some_and(|d| {
+        let risky = d.as_ref().is_some_and(|d| {
                 d.kind == decisions::Kind::Merge || d.scores.as_ref().is_some_and(|s| s.risk == crate::scoring::Risk::High) || crate::stakes::does(d).iter().any(|w| *w != "unsure")
             });
+        // The question and the answer's words, as the card has them now.
+        let asked = d.as_ref().map(|d| d.title.as_str());
+        let words = d.as_ref().and_then(|d| d.options.get(body["choice"].as_u64()? as usize)).map(|o| o.label.as_str());
         let press = crate::pressed::Press {
             by: &by,
             card,
-            what: if merge { target.to_string() } else { json!([body.get("choice"), body.get("answers"), body.as_array()]).to_string() },
-            shown_ms: body.get("shown_ms").and_then(Value::as_u64),
+            what: if merge { target.to_string() } else { json!([body.get("choice"), body.get("answers"), body.as_array(), asked, words]).to_string() },
+            shown_ms: body.get("shown_ms").and_then(Value::as_u64).or(body["token_ms"].as_u64()),
+            guess: !merge && by.starts_with("phone:") && body["tells"] != json!(true),
             since: lock(&self.offers).get(card).copied(),
             risky,
         };
