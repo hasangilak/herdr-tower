@@ -1334,6 +1334,11 @@ fn same_words(a: (&str, &str, &str, &[Opt]), b: (&str, &str, &str, &[Opt])) -> b
     a.0.trim() == b.0.trim() && a.1 == b.1 && a.2 == b.2 && a.3 == b.3 && a.2.chars().count() < READ
 }
 
+/// What is tapped, and what that sends, is the same on both, in the same places.
+fn same_options(a: &[Opt], b: &[Opt]) -> bool {
+    a.iter().map(|o| (&o.label, &o.answers)).eq(b.iter().map(|o| (&o.label, &o.answers)))
+}
+
 /// The PR a merge raise is about.
 #[derive(Debug, Clone, PartialEq)]
 enum Subject {
@@ -1955,6 +1960,8 @@ impl Book {
                     && same
                     && !self.open.iter().any(|o| o.id == c.id)
                     && match c.state {
+                        // (What a turn ended on, with other answers: it isn't told again, so it is a new card.)
+                        State::Stopped if d.turn_end && !same_options(&c.options, &d.options) => false,
                         State::Stopped => ago < AGAIN_MS && (c.kind == Kind::Merge || same_who),
                         // (Not a prompt the tower can't read: it may be another one, and is said, so under an id the phone has not seen.)
                         State::Answered => ago < AGAIN_ANSWERED_MS && same_who && c.kind != Kind::Blocked,
@@ -2008,26 +2015,26 @@ impl Book {
         old.id
     }
 
-    /// The card nobody answered that `a`, a turn's end, asks again (`AGAIN_UNANSWERED_MS`).
-    fn unanswered_again(&self, a: &Asked, now: u64) -> Option<usize> {
-        self.closed.iter().rposition(|c| {
-            a.turn_end
-                && c.kind == a.kind
-                && c.unanswered()
-                && c.space == a.space
-                && c.closed_ms.is_some_and(|t| now.saturating_sub(t) < AGAIN_UNANSWERED_MS)
-                && c.is_of(&a.who.address)
-                && c.keyed(&a.key)
-                && !self.open.iter().any(|o| o.id == c.id)
-        })
+    /// The last card of what `a`, a turn's end, asks, when that went away with
+    /// nobody's answer (`AGAIN_UNANSWERED_MS`).
+    fn left_at(&self, a: &Asked, now: u64) -> Option<usize> {
+        let i = self.closed.iter().rposition(|c| a.turn_end && c.turn_end && c.kind == a.kind && c.space == a.space && c.is_of(&a.who.address) && c.keyed(&a.key))?;
+        let c = &self.closed[i];
+        let lately = c.closed_ms.is_some_and(|t| now.saturating_sub(t) < AGAIN_UNANSWERED_MS);
+        (lately && (c.unanswered() || c.state == State::Stopped) && !self.open.iter().any(|o| o.id == c.id)).then_some(i)
     }
 
-    /// The card of what `a`'s session asks that went away with nobody's
-    /// answer, its last one: it may come back.
+    /// The card nobody answered that `a` asks again. Only with the answers that
+    /// were on it: it isn't told again, and who knows it by its id taps what
+    /// they saw there. With others it is a new card.
+    fn unanswered_again(&self, a: &Asked, now: u64) -> Option<usize> {
+        self.left_at(a, now).filter(|i| self.closed[*i].unanswered() && same_options(&self.closed[*i].options, &a.options))
+    }
+
+    /// The card whose answers `a` is to be asked with: what it asks may come
+    /// back as that card.
     pub fn left_open(&self, a: &Asked, now: u64) -> Option<&Decision> {
-        let its = |c: &&Decision| c.turn_end && c.kind == a.kind && c.is_of(&a.who.address) && c.keyed(&a.key);
-        let lately = |c: &&Decision| c.closed_ms.is_some_and(|t| now.saturating_sub(t) < AGAIN_UNANSWERED_MS);
-        self.closed.iter().rev().find(its).filter(lately).filter(|c| c.unanswered() || c.state == State::Stopped)
+        self.left_at(a, now).map(|i| &self.closed[i])
     }
 
     /// The answer of `id` was taken back before it went in to `who`: it
@@ -2319,6 +2326,7 @@ impl Book {
                         space: a.space.clone(),
                         sessions: vec![a.who.clone()],
                         turn_end: a.turn_end,
+                        options: a.options.clone(),
                         first_ms: a.at_ms,
                         // The same dialog under another key, beside others who asked its old words: told with them.
                         told: a.replaces.is_some() && !parted,
@@ -4328,6 +4336,29 @@ mod tests {
             assert!(b.left_open(&asks("t1"), 2 * MIN + AGAIN_UNANSWERED_MS).is_none(), "long ago");
             b.closed[0].answer = "Yes, by name.".into();
             assert_eq!(b.left_open(&asks("t1"), 3 * MIN).is_some(), over == State::Stopped, "{over:?}, with an answer");
+        }
+    }
+
+    /// A card that isn't told again has the answers it had: with others, what is asked again is a new card.
+    #[test]
+    fn a_card_comes_back_under_its_id_only_with_the_answers_it_had() {
+        let asks = |label: &str, sends: &str, id: &str| {
+            let rec = crate::questions::Rec { label: label.into(), why: String::new(), choice: json!({ "other": sends }) };
+            let set = QuestionSet { id: id.into(), recommendations: Some(vec![crate::questions::TabRecs { tab: 0, options: vec![rec] }]), ..ends("t1", "Shall I sort the list by name?") };
+            asked(&set).unwrap()
+        };
+        for over in [State::Answered, State::Stopped] {
+            for (label, sends, same) in [("Sort it", "Sort it.", true), ("Keep it", "Keep it.", false), ("Sort it", "Sort it by date.", false)] {
+                let mut b = Book::default();
+                let id = b.sync_questions(&[asks("Sort it", "Sort it.", "q1")], &|_| State::Stopped, MIN).fresh[0].clone();
+                b.claim_told(&id);
+                b.sync_questions(&[], &|_| over, 2 * MIN);
+                let again = b.sync_questions(&[asks(label, sends, "q2")], &|_| State::Stopped, 3 * MIN).fresh[0].clone();
+                // (One that only stopped had left its session by then: a new card, as before.)
+                let back = same && over == State::Answered;
+                assert_eq!((again == id, b.open[0].told), (back, back), "{over:?}, {label}: {sends}");
+                assert_eq!((b.open.len(), b.open[0].options[0].label.as_str()), (1, label));
+            }
         }
     }
 

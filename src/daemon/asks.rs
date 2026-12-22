@@ -249,6 +249,7 @@ impl NotBack {
 /// What became of its session.
 const ENDED: &str = "it has ended";
 const REPLACED: &str = "it has ended, and another session is in its place";
+const WENT_ON: &str = "it stopped and went on without your answer in the meantime";
 
 impl Reply {
     /// `text` in answer to `set`, for its session as it is now (`t`, `hc get`).
@@ -297,7 +298,7 @@ impl Reply {
         if let (Some(then), Some(now)) = (self.turn, turn) {
             // One stop is the one it waits for; working again after it, or a second stop, is a turn of its own.
             if now > then + 1 || (now > then && *status == SessionStatus::Working) {
-                return Some("it stopped and went on without your answer in the meantime");
+                return Some(WENT_ON);
             }
             if !status.ready() {
                 return None;
@@ -545,6 +546,36 @@ impl Inner {
         self.went_in.push((set.to_string(), crate::history::now_ms()));
         let over = self.went_in.len().saturating_sub(KEEP_PAST);
         self.went_in.drain(..over);
+    }
+
+    /// The question that `r` was the reply to, open again: that never went in.
+    /// Its card: still there, over since its session was seen at work, or (after
+    /// a restart) as the reply kept it. `theirs`: the user's, as they saw it if
+    /// they had it; else undecided, as when it came. Taken out: the caller puts it in.
+    fn opened_again(&mut self, r: &mut Reply, theirs: bool) -> Option<QuestionSet> {
+        let at = self.sets.iter().position(|s| s.id == r.set);
+        let old = self.past.iter().position(|s| s.id == r.set);
+        let card = match (at, old) {
+            (Some(n), _) => Some(self.sets.remove(n)),
+            (None, Some(n)) => Some(self.past.remove(n)),
+            (None, None) => r.card.take().map(|c| c.into_set()),
+        };
+        card.map(|mut s| {
+            if card::apply(&mut s, &Ev::TakenBack { theirs }).is_err() {
+                s.state = card::SetState { phase: Phase::Open, decision: if theirs { Decision::Escalated } else { Decision::Deciding } };
+                card::sync(&mut s);
+            }
+            // (Answered before its card had come: it is there from now on.)
+            if s.coming.take().is_some() {
+                with_answers(&mut s, None);
+            }
+            // (A tower's late answer: the card is the one they saw.)
+            if theirs {
+                as_seen_before(&mut s);
+            }
+            s.answered_with.clear();
+            s
+        })
     }
 
     fn remember(&mut self, set: QuestionSet) {
@@ -1165,10 +1196,45 @@ impl Asks {
         let words = r.text.trim();
         if r.own {
             let asked = if r.asked.trim().is_empty() { String::new() } else { format!(" to \"{}\"", clip(&r.asked, 200)) };
+            // Its session still waits for an answer, and has none.
+            let theirs = ![ENDED, REPLACED, WENT_ON].contains(&why) && self.unanswered_after_all(address, r, why);
+            let now = if theirs { "It is the user's card now: leave it to them." } else { "That is nothing for the user. If it still matters, queue it again." };
             let why = why.replace("your answer", "it");
-            return (self.brain)(&format!("[queue] {address} ({who}) didn't get your own answer{asked}: {why}. That is nothing for the user. It said: \"{words}\". If it still matters, queue it again."));
+            return (self.brain)(&format!("[queue] {address} ({who}) didn't get your own answer{asked}: {why}. {now} It said: \"{words}\"."));
         }
         self.tell(address, &format!("Your reply to {who} didn't go in: {why}.\n\nYou wrote: \"{words}\""));
+    }
+
+    /// The tower's own answer `r` didn't go in, for `why`, and its question is
+    /// still open: the user's card, as they saw it if they had it. Whether it is
+    /// (not when its session has asked something else since).
+    fn unanswered_after_all(&self, address: &str, r: &Reply, why: &str) -> bool {
+        let set = {
+            let mut i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if i.sets.iter().any(|s| s.session == address && s.kind == "text" && s.id != r.set) {
+                return false;
+            }
+            let Some(mut set) = i.opened_again(&mut r.clone(), true) else { return false };
+            set.reason = format!("answering it didn't work: {why}");
+            i.sets.push(set.clone());
+            set
+        };
+        eprintln!("[questions] {} goes to the user: {}", set.id, set.reason);
+        self.card_back(&set.id, &format!("The tower's own answer to it didn't go in: {why}"), None);
+        self.event("update", Some(&set), &set.id);
+        self.tell_escalated(&set);
+        true
+    }
+
+    /// The card of the set `id` is there again, and says `why`; without one, the
+    /// set gets a new one.
+    fn card_back(&self, id: &str, why: &str, anew: Option<u64>) {
+        let back = || self.decisions.get().is_some_and(|d| d.answer_back(id, why, anew));
+        let there = back();
+        self.publish();
+        if !there {
+            back();
+        }
     }
 
     fn tell(&self, address: &str, text: &str) {
@@ -1602,30 +1668,7 @@ impl Asks {
             word.allows(own, at_ms)?;
             let anew = word.anew(at_ms);
             let Some(mut r) = i.replies.remove(&address) else { return Err(NotBack::WentIn(None)) };
-            // Its card: still there, over since its session was seen at work, or (after a restart) as the reply kept it.
-            let at = i.sets.iter().position(|s| s.id == id);
-            let old = i.past.iter().position(|s| s.id == id);
-            let card = match (at, old) {
-                (Some(n), _) => Some(i.sets.remove(n)),
-                (None, Some(n)) => Some(i.past.remove(n)),
-                (None, None) => r.card.take().map(|c| c.into_set()),
-            };
-            let set = card.map(|mut s| {
-                if card::apply(&mut s, &Ev::TakenBack { theirs }).is_err() {
-                    s.state = card::SetState { phase: Phase::Open, decision: if theirs { Decision::Escalated } else { Decision::Deciding } };
-                    card::sync(&mut s);
-                }
-                // (Answered before its card had come: it is there from now on.)
-                if s.coming.take().is_some() {
-                    with_answers(&mut s, None);
-                }
-                // (That tower's late answer: the card is the one they saw.)
-                if theirs {
-                    as_seen_before(&mut s);
-                }
-                s.answered_with.clear();
-                s
-            });
+            let set = i.opened_again(&mut r, theirs);
             if let Some(s) = &set {
                 i.sets.push(s.clone());
                 if let Some(since) = anew {
@@ -1638,12 +1681,7 @@ impl Asks {
         };
         eprintln!("[questions] {address}: the waiting reply to {id} is taken back ({}; {word:?})", if r.own { "the tower's own" } else { "the user's" });
         let why = if r.own { format!("The tower's answer was taken back before it went in: \"{}\"", clip(r.text.trim(), 160)) } else { word.why(&r.text) };
-        let back = || self.decisions.get().is_some_and(|d| d.answer_back(id, &why, anew));
-        let there = back();
-        self.publish();
-        if !there {
-            back();
-        }
+        self.card_back(id, &why, anew);
         self.event("update", set.as_ref(), id);
         if let Some(s) = set.filter(|s| s.state.decision == Decision::Deciding) {
             self.left_to_the_user(&s, self.word_ms(&s));
@@ -2882,6 +2920,7 @@ impl Asks {
             }
             s.clone()
         };
+        let set = self.as_it_was(set);
         // It waits for the merge of a PR that has its card: asked there, once, and nothing said of this one.
         if theirs && self.fold_waits_into_merges().iter().any(|f| f == id) {
             return Ok(set);
@@ -3092,7 +3131,6 @@ impl Asks {
     /// Goes to the user after all (unless it can't: answered, the user typing it).
     fn escalate(&self, id: &str, why: &str) {
         let until_ms = self.clock.now() + self.waits.own_ms;
-        let before = self.get(id).and_then(|s| self.answers_before(&s));
         let set = {
             let mut i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let Some(s) = i.sets.iter_mut().find(|s| s.id == id) else { return };
@@ -3105,11 +3143,12 @@ impl Asks {
             s.reason = if questions::in_doubt(s) { format!("{}: maybe, {why}", questions::WAITS) } else { why.to_string() };
             // Read, but with nothing to tap: its answers first.
             if s.kind == "text" && s.tabs.len() == 1 && !has_answers(s) {
-                (s.coming, s.recommendations) = (Some(questions::Coming { line: ask_said(s), loud: true, until_ms }), before);
+                s.coming = Some(questions::Coming { line: ask_said(s), loud: true, until_ms });
                 card::sync(s);
             }
             s.clone()
         };
+        let set = self.as_it_was(set);
         eprintln!("[questions] {id} goes to the user: {why}");
         self.publish();
         self.event("update", Some(&set), id);
@@ -3198,6 +3237,24 @@ impl Asks {
     fn answers_before(&self, set: &QuestionSet) -> Option<Vec<questions::TabRecs>> {
         let options = self.decisions.get()?.had_answers(set)?;
         Some(vec![questions::TabRecs { tab: 0, options }])
+    }
+
+    /// `set` is the user's now, and says what its card will. When what it asks
+    /// had one that went away with nobody's answer, that one comes back, with
+    /// the answers they saw on it, whoever has read it again since.
+    fn as_it_was(&self, set: QuestionSet) -> QuestionSet {
+        if set.kind != "text" || set.tabs.len() != 1 || set.state.decision != Decision::Escalated {
+            return set;
+        }
+        let Some(before) = self.answers_before(&set) else { return set };
+        let mut i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match i.sets.iter_mut().find(|s| s.id == set.id && matches!(s.state.phase, Phase::Open | Phase::Failed { .. })) {
+            Some(s) => {
+                s.recommendations = Some(before);
+                s.clone()
+            }
+            None => set,
+        }
     }
 
     /// The user's card after all, said to nobody: they are in its dialog already.
@@ -8592,7 +8649,7 @@ pub(super) mod tests {
     #[test]
     fn a_late_answer_that_comes_to_nothing_leaves_the_card_as_they_saw_it() {
         let red = json!([{ "question": "Which paint?", "options": [{ "label": "Red", "why": "", "choice": { "other": "Red." } }] }]);
-        for how in ["it fails", "the user is in it", "read again", "a restart", "taken back", "taken back after a restart", "decided anew"] {
+        for how in ["it fails", "the user is in it", "read again", "a restart", "taken back", "taken back after a restart", "decided anew", "it waits, and isn't typed", "it waits over a restart, and isn't typed", "it waits, and is half an hour late"] {
             let dir = tmp("late");
             let path = dir.0.join("questions.json");
             let run = || {
@@ -8638,6 +8695,22 @@ pub(super) mod tests {
                     }
                     assert_eq!(a.take_back(&id, &Word::Tap).unwrap().text, "Red.", "{how}");
                 }
+                // (Nothing types in a test: that fails.)
+                _ if how.starts_with("it waits") => {
+                    let set = a.get(&id).unwrap();
+                    a.reply_to(&set, &questions::first_picks(&set).unwrap(), false, Some(at_work(4))).unwrap();
+                    if how.contains("restart") {
+                        over_and_restarted(&a, "tw-c11");
+                    }
+                    let mut at_rest = json!({ "address": "tw-c11", "state": "live", "status": "idle", "turn": 5 });
+                    if how.contains("late") {
+                        let long_ago = crate::history::now_ms() - REPLY_TTL_MS - 1_000;
+                        a.inner.lock().unwrap().replies.get_mut("tw-c11").unwrap().at_ms = long_ago;
+                        at_rest["status_ms"] = long_ago.into();
+                    }
+                    a.seen("tw-c11", &at_rest, &SessionStatus::parse("idle"));
+                    assert!(a.waiting_answers().is_empty() && a.get(&id).unwrap().reason.starts_with("answering it didn't work: "), "{how}");
+                }
                 _ => {
                     if how == "read again" {
                         a.upsert(questions::wait_set("tw-c11", "yard", GATE, GATE_ASK, ""));
@@ -8665,6 +8738,107 @@ pub(super) mod tests {
         a.recommend_from(Some("tower-yard"), &id, &red, Some("auto"), "", false, &questions::Said::default()).unwrap();
         a.escalate(&id, "answering it didn't work");
         assert_eq!(seen_cards(&d, &a), [[("Red".to_string(), "Red.".to_string())]]);
+    }
+
+    /// The tower's own answer waited for the turn's end and didn't go in. While its session still
+    /// waits, that question is a card, with what the tower picked, and is said; that tower hears whose
+    /// it is now. One whose session went on, ended or has asked something else is nobody's.
+    #[test]
+    fn the_towers_answer_that_never_went_in_is_the_users_while_its_session_waits() {
+        for (how, theirs) in [("not typed", true), ("went on", false), ("ended", false), ("asked something else", false)] {
+            let (mut a, d, user, _) = recording(None);
+            a.clock = Clock::still();
+            a.answers = Arc::new(|_: &Asks, _: &str| ());
+            let heard = Arc::new(Mutex::new(vec![]));
+            let h = heard.clone();
+            a.brain = Arc::new(move |text: &str| h.lock().unwrap().push(text.to_string()));
+            let set = a.upsert(text_q("tw-c14", "yard"));
+            let open_it = json!([{ "question": "Want me to open the PR, or wait?", "options": [{ "label": "Open it", "why": "", "choice": { "other": "Open it." } }] }]);
+            a.recommend(&set.id, &open_it, Some("auto"), "routine", false).unwrap();
+            let set = a.get(&set.id).unwrap();
+            assert_eq!(a.reply_to(&set, &questions::first_picks(&set).unwrap(), false, Some(at_work(4))).unwrap().state.phase, Phase::Queued);
+            heard.lock().unwrap().clear();
+            let at_rest = |turn: u64| json!({ "address": "tw-c14", "state": "live", "status": "idle", "turn": turn });
+            match how {
+                "not typed" => a.seen("tw-c14", &at_rest(5), &SessionStatus::parse("idle")),
+                "went on" => a.seen("tw-c14", &at_rest(7), &SessionStatus::parse("idle")),
+                "ended" => a.seen("tw-c14", &Value::Null, &SessionStatus::Gone),
+                _ => {
+                    a.inner.lock().unwrap().sets.clear();
+                    a.upsert(questions::text_set("tw-c14", "yard", "The hinges are dry. Shall I oil them?", ""));
+                    heard.lock().unwrap().clear();
+                    a.seen("tw-c14", &at_rest(5), &SessionStatus::parse("idle"));
+                }
+            }
+            a_moment();
+            let cards: Vec<Vec<(String, String)>> = if theirs { vec![vec![("Open it".into(), "Open it.".into())]] } else { vec![] };
+            assert_eq!((seen_cards(&d, &a), user.lock().unwrap().len()), (cards, usize::from(theirs)), "{how}");
+            let heard = heard.lock().unwrap().join(" | ");
+            assert_eq!((heard.contains("It is the user's card now"), heard.contains("nothing for the user")), (theirs, !theirs), "{how}: {heard}");
+        }
+    }
+
+    /// The same is asked again after its card went away with nobody's answer, and the brain reads it
+    /// once more, or the tower asked first is silent once more: the card they saw, not told again. Put
+    /// in other words by the brain it is another question: a card of its own, and said.
+    #[test]
+    fn whoever_reads_it_again_a_card_comes_back_as_they_saw_it() {
+        let says = |question: &str, a: &str, b: &str| {
+            let one = |l: &str| json!({ "label": l, "why": "", "choice": { "other": format!("{l}.") } });
+            json!([{ "question": question, "options": [one(a), one(b)] }])
+        };
+        const ASK: &str = "The list is done. Shall I sort it by name?";
+        const STILL: &str = "Still open: shall I sort it by name?";
+        let ask = "Shall I sort it by name?";
+        for (first, then, up, question, same) in [(ASK, ASK, false, ask, true), (ask, STILL, true, ask, true), (ask, STILL, false, ask, true), (ASK, ASK, false, "Keep the order of the list?", false)] {
+            for auto in [false, true] {
+                let (mut a, d, user, _) = recording(None);
+                a.clock = Clock::still();
+                a.answers = Arc::new(|a: &Asks, id: &str| a.escalate(id, "answering it didn't work"));
+                let q = a.asked_after(questions::text_set("tw-c15", "list", first, ""), false);
+                a.recommend(&q.id, &says(ask, "Sort it", "Not yet"), Some("escalate"), "", false).unwrap();
+                let card = |a: &Asks| (seen_cards(&d, a), a.shared.get().decisions[0]["id"].clone());
+                let was = card(&a);
+                assert_eq!((was.0[0][0].0.as_str(), user.lock().unwrap().len()), ("Sort it", 1));
+                if !up {
+                    goes_on(&a, "tw-c15");
+                    assert_eq!(open_decisions(&a), 0);
+                }
+                let q = a.asked_after(questions::text_set("tw-c15", "list", then, ""), false);
+                let sure = questions::Said { risk: Some(crate::scoring::Risk::Low), confidence: Some(0.99), ..Default::default() };
+                a.recommend_scored(&q.id, &says(question, "Keep it as it is", "Sort it by date"), Some(if auto { "auto" } else { "escalate" }), "", false, &sure).unwrap();
+                until("a card", || open_decisions(&a) == 1);
+                a_moment();
+                let now = card(&a);
+                assert_eq!((now == was, now.1 == was.1, user.lock().unwrap().len()), (same, same, if same { 1 } else { 2 }), "{then}, up: {up}, {question}, auto: {auto}: {now:?}");
+            }
+        }
+
+        // A tower that was asked first and says nothing, twice.
+        for (said, away) in [(GATE, true), (GATE, false), (GATE_ASK, true), (GATE_ASK, false)] {
+            let (mut a, d, user, _) = recording(None);
+            a.clock = Clock::still();
+            let read = reader(&mut a);
+            let put = |a: &Asks| {
+                a.put_to(QuestionSet { at_ms: a.clock.now(), created_ms: Some(1), ..questions::wait_set("tw-c16", "yard", said, GATE_ASK, "") }, "tower-yard");
+                a_moment();
+            };
+            put(&a);
+            a.clock.forward(a.waits.tower_ms);
+            read.send(Some(own_answers("the gate"))).unwrap();
+            until("its card", || seen_cards(&d, &a) == [as_seen(&own_answers("the gate"))]);
+            until("it is said", || user.lock().unwrap().len() == 1);
+            let id = a.shared.get().decisions[0]["id"].clone();
+            if away {
+                goes_on(&a, "tw-c16");
+            }
+            put(&a);
+            a.clock.forward(a.waits.tower_ms);
+            let _ = read.send(Some(own_answers("the wall")));
+            until("its card", || open_decisions(&a) == 1);
+            a_moment();
+            assert_eq!((seen_cards(&d, &a), &a.shared.get().decisions[0]["id"], user.lock().unwrap().len()), (vec![as_seen(&own_answers("the gate"))], &id, 1), "{said}, away: {away}");
+        }
     }
 
     /// Answered by its id before its card had come: it isn't said. Taken back

@@ -407,9 +407,12 @@ Where it differs from the design above:
 - **Restart**: a restored set the brain never decided gets its 40 s wait
   again; one decided `auto` but not typed goes to the user (the tower doesn't
   type after a restart without a fresh look); one being typed comes back
-  `failed`, to try again. Any dropped waiting reply (too old, moved on,
-  gone, other terminal) is told, not only logged: the user's answer to the
-  user, one the tower gave itself to the brain (`Asks::not_in`).
+  `failed`: the user's own answer is on its card, to try again, and one the
+  tower was typing goes to the user after five seconds. Any dropped waiting
+  reply (too old, moved on, gone, other terminal, not typed) is told, not only
+  logged: the user's answer to the user, one the tower gave itself to the
+  brain (`Asks::not_in`); and when its session still waits, the question is
+  the user's card again.
 - **SessionStatus::Blocked has no kind inside**: the kind is read with
   `hc::block_kind`, so a status compares equal exactly when the old strings
   did. Unknown words are kept (`Other(String)`) rather than mapped away, in
