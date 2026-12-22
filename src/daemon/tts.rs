@@ -155,7 +155,7 @@ fn save_mute(path: &Path, on: bool, was: Voice) -> Result<()> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         }
-        std::fs::write(path, format!("{was}\n")).with_context(|| format!("writing {}", path.display()))?;
+        crate::save::whole(path, format!("{was}\n")).with_context(|| format!("writing {}", path.display()))?;
     } else {
         match std::fs::remove_file(path) {
             Ok(()) => {}

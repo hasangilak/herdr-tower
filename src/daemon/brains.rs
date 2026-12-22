@@ -191,7 +191,7 @@ pub fn gone(address: &str) {
 }
 
 /// Where what is about `space` goes now.
-fn target(space: Option<&str>) -> Target {
+pub(super) fn target(space: Option<&str>) -> Target {
     let Some(b) = get() else { return Target::main() };
     let known: Vec<Known> = lock(&b.inner).known.values().cloned().collect();
     match brains::route(space, settings().brains.per_space, &known) {
@@ -270,7 +270,7 @@ pub fn in_space(space: &str, text: &str) -> String {
 
 /// The space `asked` names among those the state has (its whole name in
 /// any case, else as it was asked).
-fn space_named(shared: &Shared, asked: &str) -> String {
+pub(super) fn space_named(shared: &Shared, asked: &str) -> String {
     let names: Vec<String> = shared.with(|s| s.missions["spaces"].as_array().into_iter().flatten().filter_map(|m| m["name"].as_str().map(String::from)).collect());
     crate::spaces::resolve(asked, &names).unwrap_or_else(|| asked.trim().to_string())
 }

@@ -901,7 +901,7 @@ mod tests {
         spaces::update_in(&ui, |s| {
             s.read_ms.insert("Shop".into(), 5);
         });
-        let raised = m.decisions.raise(Raise { detail: String::new(), space: Some("Shop".into()), who: None, why: "design".into(), text: "Tabs or a sidebar?".into(), options: vec![] }).0.id;
+        let raised = m.decisions.raise(Raise { by_tower: true, detail: String::new(), space: Some("Shop".into()), who: None, why: "design".into(), text: "Tabs or a sidebar?".into(), options: vec![] }).0.id;
         m.decisions.sync_prs(&[pr(88, "t1", "Shop")]);
         let v = m.settle(Some(vec![seen("Shop", "t1", "working"), seen("Docs", "t7", "idle")]), &ui, now, 24);
         // First sight: both are missions, open; the one that needs the user first.
@@ -1027,7 +1027,7 @@ mod tests {
         // ready without a second note; the brief shows the report throughout.
         let mut t = now + 300_000;
         for round in 0..3 {
-            let d = m.decisions.raise(Raise { detail: String::new(), space: Some("Shop".into()), who: None, why: "deploy".into(), text: format!("Deploy it ({round})?"), options: vec![] }).0.id;
+            let d = m.decisions.raise(Raise { by_tower: true, detail: String::new(), space: Some("Shop".into()), who: None, why: "deploy".into(), text: format!("Deploy it ({round})?"), options: vec![] }).0.id;
             let v = m.settle(Some(vec![seen("Shop", "t1", "idle")]), &ui, t, 24);
             assert_eq!((v["spaces"][0]["state"].as_str(), v["spaces"][0]["report"].as_str(), v["spaces"][0]["needs"].as_u64()), (Some("open"), Some("The checkout is live."), Some(1)));
             m.decisions.answered(&d, "yes");

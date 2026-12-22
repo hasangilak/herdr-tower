@@ -402,7 +402,7 @@ GET /v1/decisions
 }
 ```
 
-The same thing raised again about the other session is the same decision (section 10 shows the two events):
+The same thing raised again about the other session was the same decision when this was recorded (section 10 shows the two events). Since December 2026 it is a decision of its own, with its own id, and its answer goes to its own session; only the very same raise about the same session still counts up:
 
 ```
 on the Mac$ tower raise t4 --why design "tabs or a sidebar for the settings"
@@ -942,6 +942,7 @@ GET /v1/state
     "choices": {
       "models": [
         {"id": "claude-fable-5-2", "label": "Fable 5.2"},
+        {"id": "claude-opus-5-6", "label": "Opus 5.6"},
         {"id": "claude-opus-5-5", "label": "Opus 5.5"},
         {"id": "claude-sonnet-5-5", "label": "Sonnet 5.5"},
         {"id": "claude-haiku-5-5", "label": "Haiku 5.5"}

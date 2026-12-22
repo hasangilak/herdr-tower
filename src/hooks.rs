@@ -362,7 +362,7 @@ fn handoff_text(command: &str) -> Option<String> {
         let words = shell_words(part.trim());
         let w: Vec<&str> = words.iter().map(String::as_str).collect();
         let rest = match w.as_slice() {
-            ["tower", "queue", s, rest @ ..] if !["list", "cancel", "retarget"].contains(s) => rest,
+            ["tower", "queue", s, rest @ ..] if !["list", "cancel", "retarget", "force"].contains(s) => rest,
             ["hc", "send", rest @ ..] => {
                 // Options, then the terminal, then the text.
                 let mut r = rest;
@@ -455,7 +455,6 @@ fn is_brain_dir(cwd: &str) -> bool {
 
 /// No daemon to take it: kept for its next start (a bounded file).
 fn spool(ev: &crate::daemon::sessions::AgentEvent) {
-    use std::io::Write;
     let path = crate::daemon::sessions::spool_path();
     if std::fs::metadata(&path).is_ok_and(|m| m.len() > 2 << 20) {
         return;
@@ -463,8 +462,8 @@ fn spool(ev: &crate::daemon::sessions::AgentEvent) {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    if let (Ok(mut f), Ok(line)) = (std::fs::OpenOptions::new().create(true).append(true).open(&path), serde_json::to_string(ev)) {
-        let _ = f.write_all(format!("{line}\n").as_bytes());
+    if let Ok(line) = serde_json::to_string(ev) {
+        let _ = crate::save::line(&path, &line);
     }
 }
 

@@ -31,7 +31,7 @@ impl Lan {
             ("GET", ["decisions"]) => t().map(|t| Response::json(200, &t.decisions(q("space"), q("all") == Some("1")))),
             ("GET", ["decisions", id]) => t().and_then(|t| decision(t, id)).map(|d| Response::json(200, &json!({ "decision": d }))),
             ("POST", ["decisions", id, "answer"]) => t().and_then(|t| self.answer_decision(t, req, device, id)),
-            ("DELETE", ["decisions", id]) => t().and_then(|t| dismiss_decision(t, device, id)),
+            ("DELETE", ["decisions", id]) => t().and_then(|t| dismiss_decision(t, id)),
             // An answer that hasn't gone in yet, taken back (a question set's too, by its own id).
             ("POST", ["decisions" | "questions", id, "take-back"]) => t().and_then(|t| take_back(t, id)),
             // On hold (`{"reason": "<the user's words>"}`, may be empty), and back.
@@ -151,7 +151,6 @@ impl Lan {
         if body.is_array() {
             body = json!({ "answers": body });
         }
-        let tells = self.tells(device, &body);
         if !files.is_empty() {
             // Files go with a question's typed answers: saved only for a set that is open.
             let Some(set) = d["question_id"].as_str().and_then(|q| self.ctx.asks.get(q)) else {
@@ -179,7 +178,6 @@ impl Lan {
         let submit = body.get("submit").and_then(Value::as_bool).unwrap_or(true);
         // Who answered it: this phone (its card and the record say so).
         if let Some(o) = body.as_object_mut() {
-            o.insert("tells".into(), json!(tells));
             o.insert("by".into(), json!(format!("phone:{}", device.id)));
         }
         match t.answer(id, &body, submit) {
@@ -449,9 +447,8 @@ pub(super) fn too_soon(soon: &crate::pressed::Soon) -> Response {
 
 /// `DELETE /v1/decisions/{id}`: out of the queue, nothing sent. One that is
 /// over already says how it ended.
-fn dismiss_decision(t: &dyn Tower, device: &auth::Device, id: &str) -> Answered {
+fn dismiss_decision(t: &dyn Tower, id: &str) -> Answered {
     decision(t, id)?;
-    t.left(id, &format!("phone:{}", device.id));
     match t.dismiss(id) {
         Ok(v) => Ok(Response::json(200, &json!({ "dismissed": id, "state": v["state"] }))),
         Err(Refused::Unknown(_)) => Err(Response::error(404, "no_decision", "no decision with that id")),
@@ -483,7 +480,6 @@ fn hold_decision(t: &dyn Tower, req: &Request, device: &auth::Device, id: &str, 
     decision(t, id)?;
     let body = req.json().unwrap_or_default();
     let words = body[if unhold { "why" } else { "reason" }].as_str().unwrap_or("");
-    t.left(id, &format!("phone:{}", device.id));
     match t.hold(id, words, unhold, &format!("phone:{}", device.id)) {
         Ok(d) => Ok(Response::json(200, &json!({ "decision": d }))),
         Err(Refused::Unknown(_)) => Err(Response::error(404, "no_decision", "no decision with that id")),
@@ -659,7 +655,11 @@ mod tests {
         /// Herdr's spaces the tower keeps nothing about.
         live: Vec<String>,
         world: World,
-        sent: Mutex<Vec<(String, String)>>,
+        sent: Arc<Mutex<Vec<(String, String)>>>,
+        /// What the reader says of words typed on a card (none: it can't be reached).
+        settles: Arc<Mutex<Option<bool>>>,
+        /// What the towers of the spaces were told: (space, note).
+        notes: Arc<Mutex<Vec<(String, String)>>>,
         asked: Mutex<Vec<Asked>>,
         level: Mutex<String>,
         model: Mutex<(String, String, Vec<String>)>,
@@ -731,6 +731,24 @@ mod tests {
         }
     }
 
+    /// Carries an answer out: what would be sent is kept in `sent`.
+    fn carry_out(decisions: &Decisions, asks: &Asks, sent: &Mutex<Vec<(String, String)>>, id: &str, body: &Value, submit: bool) -> Result<Value, Refused> {
+        let send = |session: &str, text: &str| -> Result<Value> {
+            let mut sent = sent.lock().unwrap();
+            sent.push((session.to_string(), text.to_string()));
+            Ok(json!({ "session": session, "name": session, "queue_id": sent.len(), "sent": true }))
+        };
+        let agenda = |c: &crate::agenda::Cmd| crate::protocol::Response {
+            ok: true,
+            error: None,
+            state: Some(json!({ "action": c.action, "task": c.target })),
+        };
+        let reopen = |_: &crate::reopen::Pick| -> Result<Value> { anyhow::bail!("nothing to reopen here") };
+        let accounts = |_: bool| -> Result<Value> { anyhow::bail!("no sessions wait for an account here") };
+        let plan = |_: &str, _: &str, _: &str| -> Result<Value> { anyhow::bail!("no plan here") };
+        decisions.answer_with(id, body, submit, &Carry { asks, send: &send, agenda: &agenda, reopen: &reopen, accounts: &accounts, plan: &plan })
+    }
+
     impl Tower for Fake {
         fn decisions(&self, space: Option<&str>, all: bool) -> Value {
             self.decisions.refresh();
@@ -740,20 +758,23 @@ mod tests {
             self.decisions.view(id)
         }
         fn answer(&self, id: &str, body: &Value, submit: bool) -> Result<Value, Refused> {
-            let send = |session: &str, text: &str| -> Result<Value> {
-                let mut sent = self.sent.lock().unwrap();
-                sent.push((session.to_string(), text.to_string()));
-                Ok(json!({ "session": session, "name": session, "queue_id": sent.len(), "sent": true }))
+            use crate::daemon::askback;
+            let (decisions, asks, sent) = (self.decisions.clone(), self.asks.clone(), self.sent.clone());
+            let (i, b) = (id.to_string(), body.clone());
+            let now = move || carry_out(&decisions, &asks, &sent, &i, &b, submit);
+            let (settles, notes) = (self.settles.clone(), self.notes.clone());
+            let reads: askback::Reads = Arc::new(move |_, _| settles.lock().unwrap().ok_or_else(|| anyhow::anyhow!("no model in tests")));
+            let then = askback::Then {
+                answer: Box::new(now.clone()),
+                ask: Box::new(move |space, note| {
+                    notes.lock().unwrap().push((space.unwrap_or("").into(), note.into()));
+                    Ok(())
+                }),
             };
-            let agenda = |c: &crate::agenda::Cmd| crate::protocol::Response {
-                ok: true,
-                error: None,
-                state: Some(json!({ "action": c.action, "task": c.target })),
-            };
-            let reopen = |_: &crate::reopen::Pick| -> Result<Value> { anyhow::bail!("nothing to reopen here") };
-            let accounts = |_: bool| -> Result<Value> { anyhow::bail!("no sessions wait for an account here") };
-            let plan = |_: &str, _: &str, _: &str| -> Result<Value> { anyhow::bail!("no plan here") };
-            self.decisions.answer_with(id, body, submit, &Carry { asks: &self.asks, send: &send, agenda: &agenda, reopen: &reopen, accounts: &accounts, plan: &plan })
+            askback::first(&self.decisions, id, body, submit, reads, then).map_or_else(now, Ok)
+        }
+        fn card_of(&self, set: &str) -> Option<String> {
+            self.decisions.for_question(set).into_iter().next()
         }
         fn take_back(&self, id: &str) -> Result<Value, Refused> {
             if !crate::decisions::is_id(id) {
@@ -764,9 +785,6 @@ mod tests {
         }
         fn meant(&self, target: &str, body: &Value) -> Result<(), Refused> {
             self.decisions.meant(target, body)
-        }
-        fn left(&self, target: &str, by: &str) {
-            self.decisions.left(target, by);
         }
         fn dismiss(&self, id: &str) -> Result<Value, Refused> {
             self.decisions.dismiss_with(id, &self.asks)
@@ -990,7 +1008,9 @@ mod tests {
             asks: asks.clone(),
             live: vec!["Scratch".into()],
             world,
-            sent: Mutex::default(),
+            sent: Arc::default(),
+            settles: Arc::default(),
+            notes: Arc::default(),
             asked: Mutex::default(),
             level: Mutex::new("decisions".into()),
             model: Mutex::new((crate::brains::DEFAULT_MODEL.into(), crate::brains::DEFAULT_EFFORT.into(), vec!["tower".into()])),
@@ -1019,12 +1039,7 @@ mod tests {
         fn get(&self, path: &str) -> (u16, Value) {
             call(self.addr, &self.fp, "GET", path, Some(&self.token), "").unwrap()
         }
-        /// Calmly: every card was in view for a while (`tap`: as fast as it comes).
         fn post(&self, path: &str, body: &str) -> (u16, Value) {
-            self.tower.decisions.stood();
-            self.tap(path, body)
-        }
-        fn tap(&self, path: &str, body: &str) -> (u16, Value) {
             call(self.addr, &self.fp, "POST", path, Some(&self.token), body).unwrap()
         }
         fn delete(&self, path: &str) -> (u16, Value) {
@@ -1042,7 +1057,7 @@ mod tests {
                 .collect();
             self.tower
                 .decisions
-                .raise(Raise { detail: String::new(), space: Some(space.into()), who: None, why: "design".into(), text: text.into(), options })
+                .raise(Raise { by_tower: true, detail: String::new(), space: Some(space.into()), who: None, why: "design".into(), text: text.into(), options })
                 .0
                 .id
         }
@@ -1218,84 +1233,40 @@ mod tests {
         r.end();
     }
 
-    /// The app from before says nothing about time: an answer right behind
-    /// its last one, on another card, isn't carried out. Again, calmly, it is.
+    /// 22 Dec: the user typed a question on a card, and the card closed. On
+    /// the phone it stays, for a raised card and for a session's question,
+    /// by either call the app has; the answer comes back onto it.
     #[test]
-    fn an_answer_right_behind_the_last_one_isnt_carried_out() {
-        let r = rig("too-soon");
-        let [a, b, c] = ["Tabs or a sidebar?", "Blue or red?", "Keep the old names?"].map(|t| r.raise("Shop", t, &["The first", "The second"]));
-        let answer = |id: &str| format!("/v1/decisions/{id}/answer");
-        let state = |id: &str| r.get(&format!("/v1/decisions/{id}")).1["decision"]["state"].as_str().unwrap_or("").to_string();
-        r.tower.decisions.stood();
-        assert_eq!(r.tap(&answer(&a), r#"{"choice":0}"#).0, 200);
-        let (st, v) = r.tap(&answer(&b), r#"{"choice":1}"#);
-        assert_eq!((st, code(&v), v["error"]["message"].as_str(), v["error"]["need_ms"].as_u64()), (409, Some("too_soon"), Some(crate::pressed::TOO_SOON), Some(1500)), "{v}");
-        assert_eq!((state(&b).as_str(), r.get("/v1/decisions").1["count"].as_u64()), ("open", Some(2)), "it stays");
-        assert_eq!(r.tap(&answer(&b), r#"{"choice":1}"#).0, 409, "the second tap of a double one");
-        std::thread::sleep(std::time::Duration::from_millis(crate::pressed::AGAIN_MS + 50));
-        let (st, v) = r.tap(&answer(&b), r#"{"choice":1}"#);
-        assert_eq!((st, v["answer"].as_str()), (200, Some("The second")), "the same again, calmly: {v}");
-        // One put away takes its place with it, as an answered one does; typed words are no tap.
-        r.tower.decisions.stood();
-        let d = r.raise("Shop", "Roll it out today?", &["Yes", "No"]);
-        r.tower.decisions.stood();
-        assert_eq!(r.delete(&format!("/v1/decisions/{c}")).0, 200);
-        assert_eq!(code(&r.tap(&answer(&d), r#"{"choice":0}"#).1), Some("too_soon"));
-        assert_eq!(r.tap(&answer(&d), r#"{"other":"on Monday"}"#).0, 200);
-    }
-
-    /// An app that holds its answers back for an Undo sends them right behind
-    /// each other, however long they were read. It says which words were
-    /// tapped (0.139 and later): from the first time on nothing is guessed
-    /// for that phone, also after a restart. Paired anew it starts over.
-    #[test]
-    fn a_phone_that_says_what_was_tapped_is_held_to_no_guess() {
-        let r = rig("tells");
-        let raise = |t: &str| r.raise("Shop", t, &["Yes", "No"]);
-        let cards = ["One?", "Two?", "Three?", "Four?", "Five?", "Six?", "Seven?", "Eight?"].map(raise);
-        r.tower.decisions.stood();
-        let answer = |id: &str| format!("/v1/decisions/{id}/answer");
-        let words = r#"{"choice":0,"label":"Yes"}"#;
-        // Before: the app of today says only the number, and its second one is refused.
-        assert_eq!(r.tap(&answer(&cards[0]), r#"{"choice":0}"#).0, 200);
-        assert_eq!(code(&r.tap(&answer(&cards[1]), r#"{"choice":0}"#).1), Some("too_soon"));
-        // Updated: three well-read answers, all sent at once.
-        let from = std::time::Instant::now();
-        for c in &cards[1..4] {
-            let (st, v) = r.tap(&answer(c), words);
-            assert_eq!(st, 200, "{v}");
+    fn a_question_typed_on_the_phone_leaves_the_card_open() {
+        let r = rig("asked-back");
+        let ship = r.raise("Shop", "Shall I put the new menu online?", &["Yes", "Not yet"]);
+        let (set, own) = crate::daemon::asks::tests::open_question(&r.tower.asks, &r.tower.decisions, "tw-q-a");
+        *r.tower.settles.lock().unwrap() = Some(false);
+        let words = r#"{"other":"which menu is it?"}"#;
+        let (st, v) = r.post(&format!("/v1/decisions/{ship}/answer"), words);
+        assert_eq!((st, v["state"].as_str(), v["reading"].as_bool()), (200, Some("answering"), Some(true)), "{v}");
+        let (st, v) = r.post(&format!("/v1/questions/{set}/answer"), r#"{"answers":[{"tab":0,"choice":{"options":[],"other":"what is in it?"}}],"submit":true}"#);
+        assert_eq!((st, v["ok"].as_bool()), (200, Some(true)), "{v}");
+        crate::daemon::askback::tests::until(|| r.tower.notes.lock().unwrap().len() == 2);
+        for (id, asked) in [(&ship, "which menu is it?"), (&own, "what is in it?")] {
+            let (_, v) = r.get(&format!("/v1/decisions/{id}"));
+            let d = &v["decision"];
+            assert_eq!((d["state"].as_str(), d["asked_back"][0]["words"].as_str(), d["asked_back"][0]["answer"].as_str()), (Some("open"), Some(asked), Some("")), "{v}");
+            assert_eq!(d["again"]["why"], format!("Waiting for the answer to \"{asked}\", asked"));
+            assert!(d["answer"].is_null() && d["back"].is_null(), "{v}");
         }
-        assert!(from.elapsed().as_millis() < u128::from(crate::pressed::UNSAID_MS), "close together, or this test says nothing");
-        // From then on for what says nothing of itself too: a merge right behind them, a card right behind one put away.
-        assert_eq!(code(&r.tap("/v1/prs/o/app/12/merge", r#"{"token":"t"}"#).1), Some("bad_token"));
-        assert_eq!(r.delete(&format!("/v1/decisions/{}", cards[4])).0, 200);
-        assert_eq!(r.tap(&answer(&cards[5]), r#"{"choice":0}"#).0, 200);
-        // What it does say still counts: the time, and the words.
-        assert_eq!(code(&r.tap(&answer(&cards[6]), r#"{"choice":0,"label":"Yes","shown_ms":90}"#).1), Some("too_soon"));
-        assert_eq!(code(&r.tap(&answer(&cards[6]), r#"{"choice":0,"label":"No"}"#).1), Some("changed"));
-        // The tower starts again: it is on file.
-        let again = Lan::with_paths(r.lan.ctx.clone(), r.dir.join("devices.json"), r.dir.join("lan")).with_history(r.history.clone());
-        again.attach(r.tower.clone());
-        let lan = crate::config::Lan { enabled: true, port: 0, bind: "127.0.0.1".into(), allow_public: false, tailscale: "off".into(), ..Default::default() };
-        let addr = again.start(&lan).unwrap();
-        let fp = again.info()["fingerprint"].as_str().unwrap().to_string();
-        let tap = |token: &str, id: &str| call(addr, &fp, "POST", &answer(id), Some(token), r#"{"choice":0}"#).unwrap();
-        assert_eq!((tap(&r.token, &cards[6]).0, tap(&r.token, &cards[7]).0), (200, 200));
-        // Paired: nothing is known of its app yet, a phone that was here before included.
-        let pair = || {
-            let code = again.pair().unwrap()["code"].as_str().unwrap().to_string();
-            let v = call(addr, &fp, "POST", "/v1/pair", None, &format!(r#"{{"code":"{code}","name":"Fold","install_id":"install-0001"}}"#)).unwrap().1;
-            (v["token"].as_str().unwrap().to_string(), v["device"]["id"].as_str().unwrap().to_string())
-        };
-        let ((token, id), more) = (pair(), ["Nine?", "Ten?", "Eleven?", "Twelve?", "Thirteen?"].map(raise));
-        r.tower.decisions.stood();
-        assert_eq!(tap(&token, &more[0]).0, 200);
-        assert_eq!(code(&tap(&token, &more[1]).1), Some("too_soon"));
-        assert_eq!(call(addr, &fp, "POST", &answer(&more[1]), Some(&token), words).unwrap().0, 200);
-        assert_eq!(tap(&token, &more[2]).0, 200, "its first words");
-        let (token, same) = pair();
-        assert_eq!(same, id);
-        assert_eq!(code(&tap(&token, &more[3]).1), Some("too_soon"));
+        assert!(r.tower.sent.lock().unwrap().is_empty(), "no session was sent the question");
+        assert_eq!(r.tower.asks.get(&set).unwrap().status, "open");
+        // The answer, and then the user's: it settles the card as ever.
+        crate::daemon::askback::explain(&r.tower.decisions, &ship, Some(1), "The one for the spring sale", "the tower").unwrap();
+        let (_, v) = r.get(&format!("/v1/decisions/{ship}"));
+        let a = &v["decision"]["asked_back"][0];
+        assert_eq!((a["n"].as_u64(), a["answer"].as_str(), a["by"].as_str()), (Some(1), Some("The one for the spring sale"), Some("the tower")));
+        assert_eq!(a["answered_ms"], v["decision"]["again"]["at_ms"], "both in the same event, with the same time");
+        assert_eq!(v["decision"]["again"]["why"], "You asked \"which menu is it?\": The one for the spring sale. Answered by the tower");
+        let (st, v) = r.post(&format!("/v1/decisions/{ship}/answer"), r#"{"choice":0}"#);
+        assert_eq!((st, v["state"].as_str(), v["answer"].as_str()), (200, Some("answered"), Some("Yes")), "{v}");
+        r.end();
     }
 
     /// A plan's question is changed in place: same card, same "Yes" and "No", another question.
@@ -1311,104 +1282,110 @@ mod tests {
             options: vec![("Yes".into(), String::new(), true), ("No".into(), String::new(), false)],
         };
         let id = r.tower.decisions.plan_question(ask("Keep the old names?")).0;
-        r.tower.decisions.stood();
-        assert_eq!(r.tower.decisions.plan_question(ask("Send the mail to all customers?")).0, id, "the same card");
-        let (st, v) = r.tap(&format!("/v1/decisions/{id}/answer"), r#"{"choice":0}"#);
-        assert_eq!((st, code(&v)), (409, Some("too_soon")), "{v}");
-        // It changes once more: the number refused a moment ago is no second yes to this one.
+        let press = || code(&r.post(&format!("/v1/decisions/{id}/answer"), r#"{"choice":0,"label":"Yes","shown_ms":90}"#).1).map(String::from);
+        assert_eq!(press().as_deref(), Some("too_soon"));
+        // It changes: the number refused a moment ago is no second yes to this one.
         std::thread::sleep(std::time::Duration::from_millis(crate::pressed::AGAIN_MS + 50));
-        r.tower.decisions.plan_question(ask("Delete the old price table?"));
-        assert_eq!(code(&r.tap(&format!("/v1/decisions/{id}/answer"), r#"{"choice":0}"#).1), Some("too_soon"));
+        assert_eq!(r.tower.decisions.plan_question(ask("Delete the old price table?")).0, id, "the same card");
+        assert_eq!(press().as_deref(), Some("too_soon"));
+        assert_eq!(press().as_deref(), Some("too_soon"), "the second tap of a double one");
         std::thread::sleep(std::time::Duration::from_millis(crate::pressed::AGAIN_MS + 50));
-        assert_ne!(code(&r.tap(&format!("/v1/decisions/{id}/answer"), r#"{"choice":0}"#).1), Some("too_soon"), "the same again, calmly");
+        assert_ne!(press().as_deref(), Some("too_soon"), "the same again, calmly");
     }
 
-    /// Merge all from a phone: one after the other, each leaves the card. A
-    /// merge has its own second step, so none is held up by a guess.
+    /// Merges with real tokens (`gh` is a stand-in), as a hand on the phone's merge sheet does it.
     #[test]
-    fn the_merges_of_one_card_dont_hold_each_other_up() {
+    fn merges_go_in_as_a_hand_presses_them() {
+        use crate::prs::tests::{calls, fake_gh, serve};
         let r = rig("merges");
-        let pr = |number| crate::prs::Pr {
-            repo: "o/app".into(),
-            number,
-            base: "dev".into(),
-            state: "open".into(),
-            mergeable: "mergeable".into(),
-            checks: crate::prs::Checks { state: "passing".into(), ..Default::default() },
-            session: "tw-lan-quiet-s2".into(),
-            name: "api".into(),
-            space: Some("Shop".into()),
-            waiting: true,
-            found_ms: crate::history::now_ms(),
-            ..Default::default()
+        let gh = fake_gh("press-merges");
+        let all = 12..21;
+        for n in all.clone() {
+            serve(&gh, n, "OPEN", json!([{ "__typename": "CheckRun", "name": "lint", "status": "COMPLETED", "conclusion": "SUCCESS" }]), "abc");
+        }
+        let prs = crate::prs::Prs::at(gh.with_file_name("prs.json"), gh.clone());
+        prs.found(&all.clone().map(|n| ("o/app".to_string(), n)).collect::<Vec<_>>(), "t58", "shop", Some("Shop"), true);
+        r.tower.decisions.sync_prs(&prs.list());
+        let mut ctx = r.lan.ctx.clone();
+        ctx.prs = prs.clone();
+        let lan = Lan::with_paths(ctx, r.dir.join("devices.json"), r.dir.join("lan-merges")).with_history(r.history.clone());
+        lan.attach(r.tower.clone());
+        let addr = lan.start(&crate::config::Lan { enabled: true, port: 0, bind: "127.0.0.1".into(), allow_public: false, tailscale: "off".into(), ..Default::default() }).unwrap();
+        let fp = lan.info()["fingerprint"].as_str().unwrap().to_string();
+        let post = |path: String, body: String| call(addr, &fp, "POST", &path, Some(&r.token), &body).unwrap();
+        let look = |n: u64| {
+            let (st, v) = post(format!("/v1/prs/o/app/{n}/confirm"), "{}".into());
+            assert_eq!(st, 200, "{v}");
+            v["token"].as_str().unwrap().to_string()
         };
-        let all = [12, 13].map(pr);
-        r.tower.decisions.sync_prs(&all);
-        let card = |n: usize| r.tower.decisions.for_prs(&all[n..=n]).first().cloned();
-        assert_eq!(card(0), card(1), "one card");
-        r.tower.decisions.stood();
-        // (No token here is good: past the check of the press, that is what is said.)
-        let merge = |n: u64, body: &str| code(&r.tap(&format!("/v1/prs/o/app/{n}/merge"), body).1).map(String::from);
-        assert_eq!(merge(12, r#"{"token":"t"}"#).as_deref(), Some("bad_token"));
-        r.tower.decisions.sync_prs(&[crate::prs::Pr { state: "merged".into(), ..all[0].clone() }, all[1].clone()]);
-        assert!(card(0).is_none() && card(1).is_some(), "it left the card, which stays");
-        assert_eq!(merge(13, r#"{"token":"t"}"#).as_deref(), Some("bad_token"));
-        // What stands in a merged card's place is new, though.
-        let b = r.raise("Shop", "Blue or red?", &["The first", "The second"]);
-        r.tower.decisions.stood();
-        assert_eq!(merge(13, r#"{"token":"t"}"#).as_deref(), Some("bad_token"));
-        assert_eq!(code(&r.tap(&format!("/v1/decisions/{b}/answer"), r#"{"choice":0}"#).1), Some("too_soon"));
-        // Where the app says how long the button stood, that counts.
-        assert_eq!(merge(13, r#"{"token":"t","shown_ms":100}"#).as_deref(), Some("too_soon"), "where the app says it, it counts");
+        let press = |n: u64, token: &str| {
+            let (st, v) = post(format!("/v1/prs/o/app/{n}/merge"), format!(r#"{{"token":"{token}"}}"#));
+            r.tower.decisions.sync_prs(&prs.list());
+            (st, code(&v).unwrap_or("merged").to_string())
+        };
+        let wait = |ms: u64| std::thread::sleep(Duration::from_millis(ms));
+        let (merged, soon) = ((200, "merged".to_string()), (409, "too_soon".to_string()));
+        // Pressed as the button came up: a double tap. Its token is still good.
+        let t = look(12);
+        assert_eq!(press(12, &t), soon);
+        wait(750);
+        assert_eq!(press(12, &t), merged, "the same token again, calmly");
+        // The next one, by a quick finger; then looked at anew, and just as quick: the same again, calmly.
+        let t = look(13);
+        assert_eq!(press(13, &t), soon);
+        wait(1_000);
+        let t = look(13);
+        assert_eq!(press(13, &t), merged);
+        // The app's own sheet takes the tap 600 ms after its look came in: one after the other, none is held up.
+        for n in 14..21 {
+            let t = look(n);
+            wait(600);
+            assert_eq!(press(n, &t), merged, "#{n}");
+        }
+        let log = calls(&gh);
+        for n in all {
+            assert_eq!(log.matches(&format!("pr merge {n} ")).count(), 1, "#{n}: {log}");
+        }
     }
 
     /// A merge counts from its confirm's answer, whichever app sends it: its button came up only then.
     #[test]
     fn a_merge_right_behind_its_confirm_isnt_carried_out() {
         let r = rig("merge-token");
-        let gone = |ms: u64| r.tower.decisions.meant("o/app#12", &json!({ "by": "phone:d9", "tells": true, "token_ms": ms }));
+        let gone = |ms: u64| r.tower.decisions.meant("o/app#12", &json!({ "by": "phone:d9", "token_ms": ms }));
         assert!(matches!(gone(180), Err(Refused::Soon(s)) if (s.shown_ms, s.need_ms) == (180, 700)));
         assert_eq!(gone(600), Ok(()), "as long as the app's own sheet waits");
         // What the app says itself goes first.
-        let says = json!({ "by": "phone:d9", "tells": true, "token_ms": 5_000, "shown_ms": 90 });
+        let says = json!({ "by": "phone:d9", "token_ms": 5_000, "shown_ms": 90 });
         assert!(r.tower.decisions.meant("o/app#12", &says).is_err());
     }
 
-    /// Put away by its own call, a question leaves its place to the next card, as any dismissed one.
+    /// Commands, the tower, typed words and an app that says no time: none is too soon, however close they come.
     #[test]
-    fn a_question_put_away_is_a_card_put_away() {
-        let r = rig("question-away");
-        let set = r.tower.asks.waiting("tw-lan-quiet-q11", "api", None, "Ready. Shall I go on?", "Go on?", "", false).unwrap();
-        let b = r.raise("Shop", "Blue or red?", &["The first", "The second"]);
-        r.tower.decisions.stood();
-        assert_eq!(r.delete(&format!("/v1/questions/{}", set.id)).0, 200);
-        let (st, v) = r.tap(&format!("/v1/decisions/{b}/answer"), r#"{"choice":0}"#);
-        assert_eq!((st, code(&v)), (409, Some("too_soon")), "{v}");
-    }
-
-    /// Commands, the tower, the Mac's window and typed words: no time is guessed for them.
-    #[test]
-    fn what_is_no_tap_on_a_phone_is_never_too_soon() {
-        let r = rig("no-tap");
-        let from = ["", "tower", "tower-shop", "cli", "mac"].map(|by| json!({ "choice": 0, "by": by }));
-        for (i, body) in from.into_iter().chain([json!({ "other": "neither", "by": "phone:d9" })]).enumerate() {
+    fn what_says_no_time_is_never_too_soon() {
+        let r = rig("no-time");
+        let from = ["", "tower", "tower-shop", "cli", "mac", "phone:d9", "phone:d9"].map(|by| json!({ "choice": 0, "by": by }));
+        for (i, body) in from.into_iter().chain([json!({ "other": "neither", "by": "phone:d9", "shown_ms": 0 })]).enumerate() {
             let id = r.raise("Shop", &format!("Question number {i}, which one?"), &["The first", "The second"]);
             assert!(r.tower.answer(&id, &body, true).is_ok(), "{body}");
         }
     }
 
-    /// The answers sent as a bare list are a tap of this phone too.
+    /// The answers of a question sent as a bare list go in as under their name.
     #[test]
-    fn a_bare_list_is_a_tap_too() {
+    fn a_bare_list_goes_in_as_answers_do() {
         let r = rig("bare-list");
-        let a = r.raise("Shop", "Tabs or a sidebar?", &["The first", "The second"]);
-        let set = r.tower.asks.waiting("tw-lan-quiet-q10", "api", None, "Ready. Shall I go on?", "Go on?", "", false).unwrap();
-        r.tower.decisions.sync_questions(&r.tower.asks.list(), &|_| crate::decisions::State::Stopped, &|| true);
-        let id = r.get("/v1/decisions").1["decisions"].as_array().unwrap().iter().find(|d| d["question_id"] == json!(set.id)).unwrap()["id"].as_str().unwrap().to_string();
-        r.tower.decisions.stood();
-        assert_eq!(r.tap(&format!("/v1/decisions/{a}/answer"), r#"{"choice":0}"#).0, 200);
-        let (st, v) = r.tap(&format!("/v1/decisions/{id}/answer"), r#"[{"tab":0,"choice":0}]"#);
-        assert_eq!((st, code(&v)), (409, Some("too_soon")), "{v}");
+        let one = |n: u64, body: &str| {
+            let set = r.tower.asks.waiting(&format!("tw-lan-quiet-b{n}"), "api", None, &format!("Ready. Shall I start part {n}?"), &format!("Start part {n}?"), "", false).unwrap();
+            r.tower.decisions.sync_questions(&r.tower.asks.list(), &|_| crate::decisions::State::Stopped, &|| true);
+            let id = r.tower.decisions.for_question(&set.id)[0].clone();
+            let (st, v) = r.post(&format!("/v1/decisions/{id}/answer"), body);
+            (st, code(&v).map(String::from), v["state"].clone())
+        };
+        let (list, named) = (one(1, r#"[{"tab":0,"choice":0}]"#), one(2, r#"{"answers":[{"tab":0,"choice":0}]}"#));
+        assert_eq!(list, named);
+        assert_ne!(list.1.as_deref(), Some("too_soon"));
+        assert_eq!(one(3, r#"{"answers":[{"tab":0,"choice":0}],"shown_ms":90}"#).1.as_deref(), Some("too_soon"));
     }
 
     /// An app that says how long the card stood still is taken at its word.
@@ -1417,19 +1394,19 @@ mod tests {
         let r = rig("shown-ms");
         let [a, b] = ["Tabs or a sidebar?", "Blue or red?"].map(|t| r.raise("Shop", t, &["The first", "The second"]));
         let answer = |id: &str| format!("/v1/decisions/{id}/answer");
-        let (st, v) = r.tap(&answer(&a), r#"{"choice":0,"label":"The first","shown_ms":240}"#);
+        let (st, v) = r.post(&answer(&a), r#"{"choice":0,"label":"The first","shown_ms":240}"#);
         assert_eq!((st, code(&v), v["error"]["shown_ms"].as_u64(), v["error"]["need_ms"].as_u64()), (409, Some("too_soon"), Some(240), Some(700)), "{v}");
-        let (st, v) = r.tap(&answer(&a), r#"{"choice":0,"label":"The second","shown_ms":900}"#);
+        let (st, v) = r.post(&answer(&a), r#"{"choice":0,"label":"The second","shown_ms":900}"#);
         assert_eq!((st, code(&v)), (409, Some("changed")), "that number is another answer now: {v}");
-        assert_eq!(r.tap(&answer(&a), r#"{"choice":0,"label":"The first","shown_ms":900}"#).0, 200);
+        assert_eq!(r.post(&answer(&a), r#"{"choice":0,"label":"The first","shown_ms":900}"#).0, 200);
         // Right behind it, and yet seen for long enough (two cards in view).
-        assert_eq!(r.tap(&answer(&b), r#"{"choice":0,"label":"The first","shown_ms":900}"#).0, 200);
+        assert_eq!(r.post(&answer(&b), r#"{"choice":0,"label":"The first","shown_ms":900}"#).0, 200);
         assert!(r.tower.sent.lock().unwrap().iter().all(|(_, text)| !text.contains("The second")));
         // A merge, and a question's own call: the same, and the merge's token isn't used up.
-        let merge = |ms: u64| code(&r.tap("/v1/prs/o/app/12/merge", &format!(r#"{{"token":"t","shown_ms":{ms}}}"#)).1).map(String::from);
+        let merge = |ms: u64| code(&r.post("/v1/prs/o/app/12/merge", &format!(r#"{{"token":"t","shown_ms":{ms}}}"#)).1).map(String::from);
         assert_eq!((merge(100).as_deref(), merge(900).as_deref()), (Some("too_soon"), Some("bad_token")));
         let set = r.tower.asks.waiting("tw-lan-quiet-q9", "api", None, "Ready. Shall I go on?", "Go on?", "", false).unwrap();
-        let ask = |ms: u64| code(&r.tap(&format!("/v1/questions/{}/answer", set.id), &format!(r#"{{"answers":[{{"tab":0,"choice":0}}],"shown_ms":{ms}}}"#)).1).map(String::from);
+        let ask = |ms: u64| code(&r.post(&format!("/v1/questions/{}/answer", set.id), &format!(r#"{{"answers":[{{"tab":0,"choice":0}}],"shown_ms":{ms}}}"#)).1).map(String::from);
         assert_eq!(ask(100).as_deref(), Some("too_soon"));
         assert_ne!(ask(900).as_deref(), Some("too_soon"));
     }
@@ -1659,7 +1636,7 @@ mod tests {
         let d = &r.tower.decisions;
         let choice = r.raise("Shop", "Tabs or a sidebar for settings?", &["Tabs", "A sidebar"]);
         let risky = r.raise("Shop", "Deploy the cart change to production?", &["Yes", "No"]);
-        let plain = d.raise(Raise { detail: String::new(), space: Some("Shop".into()), who: None, why: "waiting".into(), text: "The APK needs testing".into(), options: vec![] }).0.id;
+        let plain = d.raise(Raise { by_tower: true, detail: String::new(), space: Some("Shop".into()), who: None, why: "waiting".into(), text: "The APK needs testing".into(), options: vec![] }).0.id;
         assert_eq!(r.stranger("POST", &format!("/v1/decisions/{choice}/rule")), 401);
         // Not answered yet: nothing to make a rule of.
         let (st, v) = r.post(&format!("/v1/decisions/{choice}/rule"), "{}");
@@ -1698,24 +1675,20 @@ mod tests {
         ];
         let d = &r.tower.decisions;
         let id = d
-            .raise(Raise {
-                detail: String::new(),
-                space: Some("Shop".into()),
-                who: who("tw-q-a"),
-                why: "design".into(),
-                text: "Tabs or a sidebar?".into(),
-                options,
-            })
+            .raise_for(
+                Raise {
+                    by_tower: true,
+                    detail: "The settings page has nine groups.".into(),
+                    space: Some("Shop".into()),
+                    who: who("tw-q-a"),
+                    why: "design".into(),
+                    text: "Tabs or a sidebar?".into(),
+                    options,
+                },
+                who("tw-q-b").into_iter().collect(),
+            )
             .0
             .id;
-        d.raise(Raise {
-            detail: String::new(),
-            space: Some("Shop".into()),
-            who: who("tw-q-b"),
-            why: "design".into(),
-            text: "tabs or a sidebar".into(),
-            options: vec![],
-        });
         let (st, v) = r.post(&format!("/v1/decisions/{id}/answer"), r#"{"choice":0}"#);
         assert_eq!((st, v["state"].as_str(), v["sent"].as_array().map(Vec::len)), (200, Some("answered"), Some(2)), "{v}");
         assert_eq!(
@@ -1774,26 +1747,27 @@ mod tests {
         assert_eq!(missions["spaces"].as_array().map(Vec::len), Some(SPACES.len()));
 
         // A new decision: an id the phone has not seen.
-        let ship = r.raise("B2C support", "Ship it on Friday?", &["Yes", "No"]);
+        let columns = |who: Option<crate::decisions::Who>, text: &str| Raise {
+            by_tower: true,
+            detail: "The two new columns.".into(),
+            space: Some("B2C support".into()),
+            who,
+            why: "deploy".into(),
+            text: text.into(),
+            options: ["Yes", "No"].map(|l| crate::decisions::Opt { label: l.into(), ..Default::default() }).into(),
+        };
+        let api = || Some(crate::decisions::Who::new("tw-q-c", "api"));
+        let ship = r.tower.decisions.raise(columns(api(), "Ship it on Friday?")).0.id;
         let e = ev.next("decisions");
         assert_eq!(e["count"], 2);
         let new: Vec<String> = ids(&e).into_iter().filter(|id| !ids(&first).contains(id)).collect();
         assert_eq!(new, [ship.clone()], "the one to notify for");
         let was = e["decisions"].as_array().unwrap().iter().find(|d| d["id"] == ship.as_str()).unwrap().clone();
         assert_eq!((was["count"].as_u64(), was["state"].as_str(), was["muted"].as_bool()), (Some(1), Some("open"), Some(false)));
-        // The same thing again (another session, the same line): the same id; `count` and `last_ms` move.
+        // The very same again: the same id; `count` and `last_ms` move.
         std::thread::sleep(Duration::from_millis(5));
         let d = &r.tower.decisions;
-        let again = d
-            .raise(Raise {
-                detail: String::new(),
-                space: Some("B2C support".into()),
-                who: Some(crate::decisions::Who::new("tw-q-c", "api")),
-                why: "deploy".into(),
-                text: "ship it on friday".into(),
-                options: vec![],
-            })
-            .0;
+        let again = d.raise(columns(api(), "Ship it on Friday?")).0;
         assert_eq!((again.id.as_str(), again.fresh), (ship.as_str(), false));
         let e2 = ev.next("decisions");
         assert_eq!(ids(&e2).iter().filter(|id| !ids(&e).contains(id)).count(), 0, "no new id: nothing to notify for");
@@ -1814,6 +1788,11 @@ mod tests {
         assert_eq!(r.post(&format!("/v1/decisions/{ship}/answer"), r#"{"choice":0}"#).0, 200);
         let e4 = ev.next("decisions");
         assert_eq!((ids(&e4).contains(&ship), e4["count"].as_u64()), (false, Some(1)));
+        // ... and what became of it, for a screen that still shows it.
+        let over = &e4["over"][0];
+        assert_eq!((over["id"].as_str(), over["state"].as_str(), over["answer"].as_str()), (Some(ship.as_str()), Some("answered"), Some("Yes")), "{e4}");
+        assert!(over["by"].as_str().is_some_and(|by| by.starts_with("phone:")) && over["closed_ms"].is_u64(), "{over}");
+        assert!(e3["over"].as_array().is_some_and(Vec::is_empty) && r.get("/v1/state").1.get("decisions_over").is_none());
         // The state said only its count each time: a small event.
         assert_eq!(r.get("/v1/state").1["decisions_count"], 1);
 
@@ -2153,7 +2132,7 @@ mod tests {
         );
         assert_eq!(
             (m["choices"]["models"].as_array().map(Vec::len), m["choices"]["efforts"].as_array().map(Vec::len), &m["restarted"]),
-            (Some(4), Some(5), &json!([]))
+            (Some(crate::brains::MODELS.len()), Some(5), &json!([]))
         );
         for k in ["running", "restart_needed", "locked_by_args", "locked", "says"] {
             assert!(m.get(k).is_some(), "the report has {k}");

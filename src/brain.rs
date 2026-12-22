@@ -27,8 +27,8 @@ pub fn write_prompt() -> Result<()> {
     let dir = config::brain_dir();
     std::fs::create_dir_all(&dir)?;
     let text = instructions();
-    std::fs::write(dir.join("CLAUDE.md"), &text)?;
-    std::fs::write(dir.join("AGENTS.md"), &text)?;
+    crate::save::whole(dir.join("CLAUDE.md"), &text)?;
+    crate::save::whole(dir.join("AGENTS.md"), &text)?;
     crate::brains::rewrite_all();
     Ok(())
 }
@@ -64,7 +64,7 @@ pub fn write_files() -> Result<()> {
     }
     write_prompt()?;
     let tower = config::tower_bin().display().to_string();
-    std::fs::write(dir.join(".claude/settings.json"), serde_json::to_string_pretty(&crate::brains::settings(&tower, None))?)?;
+    crate::save::whole(dir.join(".claude/settings.json"), serde_json::to_string_pretty(&crate::brains::settings(&tower, None))?)?;
     Ok(())
 }
 
@@ -331,7 +331,8 @@ pub fn told(who: &str, text: &str, at_ms: u64) {
 }
 
 /// What the user said to `who` lately, and when (in this run of the daemon):
-/// whether words a session gives as the user's are theirs (`Asks::take_back`).
+/// whether what a tower or a session does for them, or words it gives as
+/// theirs, are (`word`, `Asks::take_back`).
 pub fn heard(who: &str) -> Vec<(u64, String)> {
     told_lately().lock().unwrap_or_else(|e| e.into_inner()).get(who).cloned().unwrap_or_default()
 }
@@ -375,12 +376,15 @@ pub struct Turn {
     /// anything else (a note of the tower's, a finding, a plan's): Some(false);
     /// not known (nothing given to it since the tower started): None.
     pub user: Option<bool>,
+    /// The user's words came in while it was on this turn, and it took them
+    /// between two steps (a turn of its own only when it had ended).
+    pub took: bool,
 }
 
 impl Turn {
     /// The turn a prompt begins.
     pub fn of_prompt(prompt: &str) -> Turn {
-        Turn { watch: is_news_prompt(prompt), note: is_note_prompt(prompt), question: is_question_prompt(prompt), user: Some(from_the_user(prompt)) }
+        Turn { watch: is_news_prompt(prompt), note: is_note_prompt(prompt), question: is_question_prompt(prompt), user: Some(from_the_user(prompt)), took: false }
     }
 }
 
@@ -393,6 +397,14 @@ pub fn turn_of(brain: &str) -> Turn {
 
 pub fn set_turn(brain: &str, turn: Turn) {
     TURNS.lock().unwrap_or_else(|e| e.into_inner()).insert(brain.to_string(), turn);
+}
+
+/// The brain called `brain` took `prompt` between two steps of the turn it is
+/// on: the user's words are what it works on from then on too.
+pub fn took(brain: &str, prompt: &str) {
+    if from_the_user(prompt) {
+        TURNS.lock().unwrap_or_else(|e| e.into_inner()).entry(brain.to_string()).or_default().took = true;
+    }
 }
 
 /// A brain is gone: nothing is kept of its turn.
@@ -433,13 +445,21 @@ pub fn is_note_prompt(text: &str) -> bool {
 }
 
 /// What a note starts with (`[space]`: a space is ready to close and wants
-/// its closing report, see `missions`).
-const NOTE_TAGS: [&str; 5] = ["[watch]", "[queue]", "[agenda]", "[session]", "[space]"];
+/// its closing report, see `missions`; `[card]`: the user asks something on
+/// a card, see `asked_back`).
+const NOTE_TAGS: [&str; 7] = ["[watch]", "[queue]", "[agenda]", "[session]", "[space]", "[card]", DISK_TAG];
+
+/// The Mac's disk gets full: whose folders are big (`crate::disk`). About no
+/// one session, though it names some.
+pub const DISK_TAG: &str = "[disk]";
 
 /// The session a note is about: the first address in it (`t5`, `vps/t2`).
 /// None for a note about no one session.
 pub fn note_session(prompt: &str) -> Option<String> {
-    let start = NOTE_TAGS.iter().filter_map(|tag| prompt.find(tag).map(|i| i + tag.len())).min()?;
+    let (start, tag) = NOTE_TAGS.iter().filter_map(|tag| prompt.find(tag).map(|i| (i + tag.len(), *tag))).min()?;
+    if tag == DISK_TAG {
+        return None;
+    }
     prompt[start..]
         .split_whitespace()
         .map(|w| w.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '/' && c != '-' && c != '_'))
@@ -532,7 +552,7 @@ pub fn note_to(to: &Target, text: &str, record: bool) -> Result<()> {
     }
     // A busy brain takes it after its turn; the transcript says when.
     if status.as_deref() != Some("working") {
-        set_turn(&to.name, Turn { watch: is_news_prompt(text), note: is_note_prompt(text), question: text.starts_with("[question") || text.starts_with("[behaviors]"), user: Some(from_the_user(text)) });
+        set_turn(&to.name, Turn { watch: is_news_prompt(text), note: is_note_prompt(text), question: text.starts_with("[question") || text.starts_with("[behaviors]"), user: Some(from_the_user(text)), took: false });
     }
     Ok(())
 }
@@ -779,12 +799,12 @@ mod tests {
         assert_eq!(turn_of(own), Turn::default(), "nothing known: an answer to the user");
         set_turn(own, Turn::of_prompt("[watch] t5 (app) is now done. You had asked it: x."));
         set_turn(main, Turn::of_prompt("[voice] what's left? [radar] t5 app: done"));
-        assert_eq!(turn_of(own), Turn { watch: true, note: true, question: false, user: Some(false) });
+        assert_eq!(turn_of(own), Turn { watch: true, note: true, question: false, user: Some(false), took: false });
         assert_eq!(turn_of(main), Turn { user: Some(true), ..Turn::default() }, "the other brain's note doesn't make this one's turn a note: the user's words");
         set_turn(main, Turn::of_prompt("[question] t5 q1 {}"));
         assert_eq!((turn_of(main).question, turn_of(own).question), (true, false));
         set_turn(own, Turn::of_prompt("[session] From Shop › api (t5): the build is green"));
-        assert_eq!(turn_of(own), Turn { watch: false, note: true, question: false, user: Some(false) });
+        assert_eq!(turn_of(own), Turn { watch: false, note: true, question: false, user: Some(false), took: false });
         forget_turn(own);
         forget_turn(main);
         assert_eq!((turn_of(own), turn_of(main)), (Turn::default(), Turn::default()));

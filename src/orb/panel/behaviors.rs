@@ -16,6 +16,7 @@ use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 
 use super::home::Once as _;
+use super::keys::Reach as _;
 use super::{NAVY, PALE, Panel, ROSE, ago, glass};
 use crate::behaviors::{Behavior, Change, Op, Patch};
 
@@ -364,6 +365,7 @@ impl Panel {
         out.push(
             v_flex()
                 .id("behaviors-core")
+                .reach()
                 .px_3()
                 .py_2()
                 .gap_1()
@@ -391,6 +393,7 @@ impl Panel {
             out.push(
                 h_flex()
                     .id("behaviors-history")
+                    .reach()
                     .pt_2()
                     .cursor_pointer()
                     .child(div().flex_1().text_xs().font_weight(FontWeight::MEDIUM).text_color(g.faint).child("RECENT CHANGES"))
@@ -434,6 +437,7 @@ impl Panel {
         let enabled = b.enabled;
         v_flex()
             .id(SharedString::from(format!("behavior-{}", b.id)))
+            .reach()
             .px_3()
             .py_2()
             .gap(px(3.0))
@@ -559,6 +563,7 @@ impl Panel {
                     div()
                         .id("behavior-delete")
                         .debug_selector(|| "behavior-delete".into())
+                        .reach()
                         .px_3()
                         .py(px(5.0))
                         .rounded_full()
@@ -625,7 +630,7 @@ impl Panel {
         let field = |label: &str, f: &Entity<TextareaState>| {
             v_flex()
                 .gap_1()
-                .child(div().text_xs().text_color(g.faint).child(label.to_uppercase()))
+                .child(small_head(label))
                 .child(
                     div()
                         .px_3()
@@ -645,6 +650,7 @@ impl Panel {
             chips.push(
                 div()
                     .id(SharedString::from(format!("category-{i}")))
+                    .reach()
                     .px_2()
                     .py(px(3.0))
                     .rounded_full()
@@ -676,8 +682,15 @@ impl Panel {
 
 }
 
+fn small_head(text: &str) -> gpui::Div {
+    if look::before() {
+        return div().text_xs().font_weight(FontWeight::MEDIUM).text_color(glass().faint).child(text.to_uppercase());
+    }
+    super::home::bay_label(text).px(px(0.0))
+}
+
 fn section(title: &str) -> AnyElement {
-    div().pt_2().text_xs().font_weight(FontWeight::MEDIUM).text_color(glass().faint).child(title.to_uppercase()).into_any_element()
+    small_head(title).pt_2().into_any_element()
 }
 
 fn source_badge(source: &str) -> AnyElement {
@@ -716,6 +729,7 @@ fn pill(id: &'static str, text: &'static str, filled: bool) -> gpui::Stateful<gp
     let g = glass();
     div()
         .id(id)
+        .reach()
         .flex_none()
         .px_3()
         .py(px(5.0))

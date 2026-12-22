@@ -457,7 +457,7 @@ Review it for CRITICAL issues only:\n\
 Nothing else: no style, naming, nits or suggestions. What isn't critical, leave out.\n\n\
 Does it break other people's code? The tower searched every repo under ~/Work for what uses what this PR changes: tower impact {key} lists them (repo, file, the function each is in). For each, check it still works: type-check or compile it, run its tests against this change where you can, and search the other repos for what the tower missed (git grep). A break is a critical issue: post it as the others, naming what breaks and who uses it, and report it: tower impact {key} breaks \"<what breaks, and who uses it: repo, file, function>\". Nothing breaks: tower impact {key} clean \"<what you compiled, type-checked or ran>\".\n\n\
 1. Post each critical issue as a review comment on the PR, inline where you can, opening with \"Critical:\": gh api repos/{repo}/pulls/{n}/comments -f body='Critical: …' -f commit_id=<the commit you reviewed: git rev-parse HEAD in your checkout, {sha} as this begins> -f path=<file> -F line=<line> -f side=RIGHT (one that has no line: gh pr comment {n} --repo {repo} --body 'Critical: …').\n\
-2. Message the owner yourself, with the list and the links: tower queue {addr} \"<the critical issues, each with its link>\". The tower doesn't pass your messages on: you two talk directly.\n\
+2. Message the owner yourself, with the list and the links, and name the PR's branch ({branch}): tower queue {addr} \"<the branch, and the critical issues, each with its link>\". The tower doesn't pass your messages on: you two talk directly.\n\
 3. Report to the tower: tower review report {key} --critical <n> \"<one line>\".\n\n\
 None critical: approve it at once (gh pr review {n} --repo {repo} --approve --body \"<a short note, naming the commit you reviewed as your checkout has it: git rev-parse --short HEAD; never a commit from this message, which the PR may have moved past>\"), tell the owner in a line (tower queue {addr} \"…\"), then tower review agree {key} \"<one line>\".\n\
 When the owner says it's fixed: check again (gh pr checkout {n} --repo {repo} --detach first), then agree (approve as above, then tower review agree {key}), or post what is still critical, tell the owner, and report again. After {ROUNDS} rounds without agreement the tower puts it to the user, and their word comes to both of you.\n\
@@ -467,6 +467,7 @@ Never merge, close or push; never edit, commit or change the owner's code or bra
         owner = if r.owner_name.is_empty() { "its session".to_string() } else { r.owner_name.clone() },
         addr = r.owner,
         space = r.space,
+        branch = crate::fixes::On::from(r).branch(),
     )
 }
 
@@ -507,12 +508,14 @@ pub fn pushed_note(r: &Review, was: &str) -> String {
 pub fn owner_note(r: &Review) -> String {
     let who = if r.reviewer_name.is_empty() { r.reviewer.clone() } else { format!("{} {}", r.reviewer_name, r.reviewer) };
     format!(
-        "[tower] The reviewer ({who}) left {n} critical comment{s} on PR #{num} ({repo}): fix {them}, push, answer each thread, then tell the reviewer (tower queue {addr} \"…\"). If you like, tell the tower too: tower review fixed {key} \"<one line>\".",
+        "[tower] The reviewer ({who}) left {n} critical comment{s} on PR #{num} ({repo}, branch {branch}). On the PR's branch, fix {them}, push, answer each thread, then tell the reviewer (tower queue {addr} \"…\"). If you like, tell the tower too: tower review fixed {key} \"<one line>\".\n\n{place}",
         n = r.critical,
         s = if r.critical == 1 { "" } else { "s" },
         them = if r.critical == 1 { "it" } else { "them" },
         num = r.number,
         repo = r.repo,
+        branch = crate::fixes::On::from(r).branch(),
+        place = crate::fixes::on_its_branch(&[r.into()], false),
         addr = r.reviewer,
         key = r.key,
     )
@@ -554,7 +557,8 @@ pub fn stuck_decision(r: &Review) -> (String, String, Vec<crate::decisions::Opt>
             "Side with the reviewer",
             "the owner fixes what is still critical",
             format!(
-                "{about}: the user sides with the reviewer. Owner: fix what the reviewer still calls critical, push, answer the threads and tell the reviewer. Reviewer: check it again, then agree (tower review agree {key}).",
+                "{about}: the user sides with the reviewer.\n\nReviewer: once it is fixed, check it again, then agree (tower review agree {key}).\n\nOwner: on the PR's branch, fix what the reviewer still calls critical, push, answer the threads and tell the reviewer. {place}",
+                place = crate::fixes::on_its_branch(&[r.into()], false),
                 key = r.key
             ),
         ),
@@ -1226,7 +1230,8 @@ mod tests {
             "no style, naming, nits",
             "opening with \"Critical:\"",
             "gh api repos/acme/shop/pulls/12/comments -f body='Critical: …' -f commit_id=<the commit you reviewed: git rev-parse HEAD in your checkout, abc123 as this begins>",
-            "tower queue t3 \"<the critical issues, each with its link>\"",
+            "tower queue t3 \"<the branch, and the critical issues, each with its link>\"",
+            "name the PR's branch (",
             "The tower doesn't pass your messages on",
             "tower review report acme/shop#12 --critical <n> \"<one line>\"",
             "None critical: approve it at once (gh pr review 12 --repo acme/shop --approve",
@@ -1290,13 +1295,11 @@ mod tests {
         let k = begun(&mut b, 12);
         let rep = b.report(&k, 2, "SQL injection in the search; a crash on empty carts", "t9", false, 30).unwrap();
         let note = owner_note(&rep.review);
-        assert_eq!(
-            note,
-            "[tower] The reviewer (fix-login-review-shop-12 t9) left 2 critical comments on PR #12 (acme/shop): fix them, push, answer each thread, then tell the reviewer (tower queue t9 \"…\"). If you like, tell the tower too: tower review fixed acme/shop#12 \"<one line>\"."
-        );
+        let head = rep.review.head.clone();
+        assert!(!head.is_empty() && note.starts_with(&format!("[tower] The reviewer (fix-login-review-shop-12 t9) left 2 critical comments on PR #12 (acme/shop, branch {head}). On the PR's branch, fix them, push, answer each thread, then tell the reviewer (tower queue t9 \"…\"). If you like, tell the tower too: tower review fixed acme/shop#12 \"<one line>\".\n\nLook first which branch you are on")), "{note}");
         assert!(!note.contains("SQL") && !note.contains("crash"), "the content is the reviewer's to send");
         let one = owner_note(&Review { critical: 1, ..rep.review.clone() });
-        assert!(one.contains("left 1 critical comment on PR #12 (acme/shop): fix it, push"));
+        assert!(one.contains("left 1 critical comment on PR #12 (acme/shop, ") && one.contains(" On the PR's branch, fix it, push"), "{one}");
     }
 
     #[test]

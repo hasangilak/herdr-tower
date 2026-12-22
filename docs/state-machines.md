@@ -259,6 +259,7 @@ pub enum DeliveryState { Sent, Taken, Finished }   // Delivered{taken, finished}
 | (new) | Delivered | session ready and nothing ahead of it: sent at once | `add_with` → `work` |
 | WaitingFor | Waiting | every `after` id finished | `after_done` |
 | WaitingFor | Parked(AfterCancelled) | an `after` id was cancelled | `deliver`, `start_round` |
+| ToStart | ToStart | too little room on the disk, without `--force` (`tower queue force`): it waits, its space's tower is told once | `start_round` |
 | ToStart | Delivered / Parked(StartFailed) | started, or `tower start` failed | `start_round` |
 | Waiting | Claimed | the session is ready and may take it (`may_send`) | `deliver` |
 | Claimed | Delivered(Sent) | `hc send` succeeded | `went_in` |

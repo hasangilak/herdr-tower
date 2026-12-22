@@ -32,14 +32,14 @@ pub trait Tower: Send + Sync {
     fn decision(&self, id: &str) -> Option<Value>;
     /// `tower answer <decision>`: `{"choice": n}`, `{"other": "…"}`, or its question's answers.
     fn answer(&self, id: &str, body: &Value, submit: bool) -> Result<Value, Refused>;
+    /// The open decision that stands for a question set.
+    fn card_of(&self, set: &str) -> Option<String>;
     /// `tower take-back <decision or question set>`, by the user.
     fn take_back(&self, id: &str) -> Result<Value, Refused>;
     /// Whether an answer to `target` (a decision, a question set, a PR to
     /// merge) was meant for it (`Decisions::meant`): `body` has who sends it
     /// (`by`) and how long its card stood still in view (`shown_ms`).
     fn meant(&self, target: &str, body: &Value) -> Result<(), Refused>;
-    /// `by` took this card out of their view.
-    fn left(&self, target: &str, by: &str);
     /// `tower dismiss <decision>`.
     fn dismiss(&self, id: &str) -> Result<Value, Refused>;
     /// `tower hold <decision>` (`words`: the user's), or `tower unhold` (`unhold`; `words`: why).

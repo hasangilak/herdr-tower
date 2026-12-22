@@ -54,6 +54,22 @@ It is a `claude-permission` (answered by its option's number), for the brain
 and, when put to the user, with its options on the Mac and the phone. Only a
 screen with no such menu gives no question set (the `blocked` card).
 
+A side panel open beside the chat is no part of a dialog. Its border stands
+in one column over many rows (from the top of the screen, or beside the
+answer under the cursor), and every row is read up to it (`own_side`). A
+table inside a command begins under the dialog's header and ends before its
+answers, so it stays whole.
+
+**Only a part of a prompt.** A prompt can be taller than its terminal: its
+start has scrolled away. Its whole command then comes from the session's
+transcript. When that doesn't have it, or something the tower doesn't know
+stands beside the dialog, the set has `cut: true`, and it is the user's at
+once: its `reason` says that only a part of it can be read and that they
+should look at the session first, its title is "Allow this? Only a part of it
+can be read here", no answer is recommended, and the tower never answers it,
+whatever its other rules say (`questions::unread`). A file prompt is judged
+by the files its question names, so a long diff doesn't matter.
+
 Every change of herdr-core's status line (a new tab, a new question) reads
 the screen again, and so does the user answering the dialog in the terminal
 tab by tab (which changes nothing in herdr-core's status): while a dialog of
@@ -72,10 +88,18 @@ the session still shows it.
 
 What a turn ended on is different: when nobody answered it (its session only
 went on, after a note or a job that ended) and the same session ends a turn
-on it again within an hour, in the same or like words, it is the same card
-again. It keeps its id, says "Asked again: its session went on without an
-answer", shows the new words, and isn't told or notified a second time
-(`AGAIN_UNANSWERED_MS`). One the user answered is a new question.
+on the same question again within an hour, it is the same card again. It
+keeps its id, says "Asked again: its session went on without an answer", shows
+the new message, and isn't told or notified a second time
+(`AGAIN_UNANSWERED_MS`). One the user answered is a new question. The same
+question is the same word for word, case and the punctuation around the words
+aside (`questions::what_it_asks`): the whole message, commands as they are
+written. A report in front of it counts too: "Shall I merge #12 anyway?" is
+another question once the report says that the order tests fail. Once the brain
+has read the question, its wording counts as well (`turn_asks`): that is what
+the card says. In doubt it is told: a question told twice costs a look, one
+kept silent is a yes to something the user never saw. The same holds while the
+card is still up.
 
 A turn the user stopped with Esc asks nothing: Claude Code's own line under
 it ("Interrupted · What should Claude do instead?") makes no card.
@@ -103,6 +127,7 @@ it ("Interrupted · What should Claude do instead?") makes no card.
   "status": "open",                // open | answering | answered | failed
   "error": null,                   // why answering stopped
   "exact": true,
+  "cut": true,                     // only a part of the prompt is on its screen; left out otherwise
   "at_ms": 1794171202515
 }
 ```
@@ -136,7 +161,9 @@ answers; the user's only with words they said to it since they answered
 the whole sentence those words stand in, and when it may not ask for that
 ("don't take it back", a "yes" to something else) a model reads it first
 (`Asks::meant`). Then the card says who did it and with which sentence, and
-they are told once. A terminal the
+they are told once. Words typed on a card that are still being read
+(`daemon::askback`) are the user's answer here too: the same word is needed,
+and they are told the same way. A terminal the
 tower knows no session in is not taken for the user. The tower's own
 taken back is undecided again, and the user's after the usual wait.
 
@@ -170,6 +197,40 @@ you typed in its terminal"), with no `[question-text]` note to the brain,
 and not said. docs/quiet-tower.md, "Answered in the session's own
 terminal", has the whole of it.
 
+## A question back
+
+Words typed on a card that ask something ("is it tested?") don't settle it
+(`src/asked_back.rs`, `src/daemon/askback.rs`). This holds for every card
+that takes words, on the Mac and the phone. What `tower answer` types from a
+terminal is an answer as ever.
+
+1. Words that clearly ask nothing ("do it", "the second one, on Monday") are
+   an answer at once (`may_ask`). A question needs no question mark and may
+   stand behind a yes ("sure but is it backed up"), so any question's word, a
+   condition or a "but" is enough to have the words read.
+2. The others are read by the model, a few seconds: do they settle the card?
+   "Yes, why not?" does, "can you make it red instead?" says what to do. "Yes,
+   but is it tested?" doesn't. Meanwhile the card shows as one whose answer
+   goes in; a merge card stays as it is. When unsure, or when it can't be
+   read, they count as a question.
+3. A question leaves the card open, with its answers and "Waiting for the
+   answer to …". The tower of its space gets it at once as a `[card]` note,
+   whoever raised the card: the session that asked may be busy for an hour. If
+   no tower had it when the daemon stopped, it is asked at the next start.
+4. `tower explain <card> --question <n> "<answer>"` puts the answer on the card
+   with who gave it, and says it to the user, at every level of telling (not in
+   a muted space). Every question on a card has its number, in the note and on
+   the card; without it the command is refused as soon as there is more than one.
+
+Whatever else the user does with the card while its words are read (an
+answer, Undo, dismiss, other words) wins, and the reading is dropped: never
+both. Put on hold meanwhile, an answer isn't carried out: the card says so, and it is
+said aloud;
+a question is still asked. Words that were being read when the tower stopped
+count as a question.
+On a card with several questions the whole card stays open, and its other
+answers are given again.
+
 ## Waiting for you
 
 A turn can also end handing something to the user without asking a
@@ -180,6 +241,37 @@ question test). In its last few sentences, one addressed to the user ("you",
 decide, log in, install …) and asks or waits for it ("please", "must",
 "need to", "once you", "waiting for"), or a plain "waiting for your …",
 "over to you", "bitte …". Links are left out of it.
+
+What a sentence says is *not* asked counts for nothing: "Nothing is waiting
+for you here", "you don't need to merge it", "it was waiting for your yes",
+"it isn't waiting for you yet", a quoted "Waiting for you:". Only that part of
+the sentence goes, so "Nothing has changed: #12 still needs your merge" asks
+on.
+
+Words alone don't always tell ("You don't need to merge #12, but #13 waits for
+your yes"). Where only such a part speaks against a request
+(`questions::may_wait`), the turn is never dropped: the brain reads it, as a
+question at the end of a turn (`[question-text]`, with the sentence as
+`may_wait`). It says `--none`, which is written in the record, or what is
+asked, and that is the user's: never answered by the tower. From then on it is
+a wait like any other: held while its PR's review runs, and no second card
+beside the merge card when it asks for that merge and nothing else: every word
+of it is one that "Should PR #12 be merged now?" is made of. With any other
+word ("… or close it?", "… with the old prices?", a branch: "Merge dev into
+main?" is a release), beside a second question, or with two PRs named, it is a
+card of its own. With no word from the brain
+in time it is the user's card as it is ("maybe, no recommendation came in
+time").
+
+A session's own words are held to the same (`decisions::merge_ask`): what is
+to be merged is the PR itself, into its own base. "Please merge dev into
+main", "once you merge main into it", "dev waits for your merge" and the same
+in German are a card and an alert of their own, though the message names one
+PR only; that PR's merge doesn't close a wait for a release. In doubt it is a
+card of its own.
+
+"… waits for your …" and "wartet auf dein …" are heard for such a merge and for
+a release (`decisions::no_prs_merge`), not for a PR's: its merge card asks it.
 
 It needs the user as a blocked session does:
 
@@ -206,11 +298,40 @@ it to wait for instructions), makes no card, no alert and no decision.
 
 A set that is the user's (`decision: escalate`, a wait card too) is a
 **decision** (`src/decisions.rs`, docs/quiet-tower.md step 3): one per
-space and what is asked. The same thing asked by another session of the
-space joins that decision (`waiting` counts them) instead of making a
-second one; each session keeps its own set here. The decision's options are
+space and what is asked. Each session has its own, also when others end on the
+very same message: its answer goes to who is on it, and nobody can tell from
+the words whether two sessions mean the same ("I will reset my local database
+right after it. PR #12 is green. Shall I merge it?"). Several sessions that
+wait for the merge of one PR still meet: their waits go into its merge card.
+Two open cards with the same last question carry the sentence before it in
+their title. A card an older tower shared stays its first session's; the
+others get their own and are told. The decision's options are
 the recommendations (the first is the pick), and `tower answer <decision
 id> --choice <n>` answers every set in it. It closes with its sets.
+
+**A raise** (`tower raise`) is a card of its own too, whoever raises it. It is
+an open one again only when it says the same to the letter about the same
+session: line, detail, options and the words behind them. With anything else
+in it, it gets another card, also when its session has one in like words, and
+the open one stays as the user read it. A question its session asks itself
+takes its place only in the very same words, when the raise has no more to
+read: one card, told once. Otherwise both are cards, both are told, and an
+answer to the question that settles the raise too (a model reads that) closes
+it. One
+about a session that has ended never joins a living session's card. A card has several sessions only
+when the tower opens it for all of them at once (a review its reviewer and its
+session don't agree on), or when towers raise one cause of the whole account
+(billing, an expired token, an outage). There every session hears the same: the
+button you pressed, by its label, that this is no yes to anything the card
+doesn't name, and to start again what the cause had stopped. The words behind
+a button (`"text"`) are one session's, and you didn't read them, so they
+aren't sent. A merge raise goes into its PR's merge
+card: the PR is the same in any words.
+
+**No answer counts twice.** What is raised again after its answer is always a
+new card, told like any other. Within half an hour it says "Asked again, 3
+minutes after you answered: Yes". A merge whose PR has merged needs no answer:
+the raise ends with its PR.
 
 ## Recommendations
 
@@ -491,7 +612,7 @@ itself).
 
 Questions go through the brain: the user hears only escalated ones, in one
 sentence with the tower's pick, once per decision: at `tower tell
-decisions|results` the same thing asked by another session of the space
+decisions|results` a session that joins a decision
 says nothing (at `everything` each set is said, as before). Other blocked sessions (and dialogs the tower
 can't read) get the notice from herdr-core's status line, in a sentence: "The orb session asks: Which
 database should the app use?", "… asks to run touch /tmp/x", "… has a plan

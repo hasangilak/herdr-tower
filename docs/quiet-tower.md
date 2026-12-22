@@ -121,13 +121,13 @@ At level `decisions` or `results`:
     list of `{"label","why","text"}` (or plain words), the recommended one
     first; `--detail` is what the line can't say (the command it would run,
     the plan, the change), the decision's `detail`, cut to about 600
-    characters with an ellipsis (raised again with one, the card shows the
-    newer). It writes a history entry of kind `raised` (`id` = the
+    characters with an ellipsis. It writes a history entry of kind `raised` (`id` = the
     decision's, `session`, `name`, `space`, `why`, `text`, `options`;
     `record: true` when it was raised before) and, the first time, the
     alert a session that needs the user makes ("<name> needs you: <text>.
     I'd say: <pick>", shown, said once, held by the focus like any such
-    alert). Raised again it is the same decision and says nothing.
+    alert). Raised again to the letter while it is open, it is the same
+    decision and says nothing; in other words it is another one.
   - `tower receipt [--agenda <id>] "<one line>"` is the single receipt for a
     finished request. It is shown (a tower message in the chat) and spoken
     at level `results` (and `everything`), or when one of the request's
@@ -318,22 +318,27 @@ question set behind it (a raise) has that block now too.
   whitespace one space, cut to 300 characters. What a question set asks is
   every question of the set; for a menu, its title and a hash of its detail
   (another command or plan is another decision).
-- **One key per decision.** The same key again updates `last_ms`, adds
-  one to `count` and adds the session to `sessions`; it never makes a second
-  decision. Three sessions asking the same thing are one decision with
-  `waiting: 3`. Each session keeps its own question set (`questions` is
-  unchanged); the decision's `question_id` is its first session's, and
-  each row of `sessions` has its own.
+- **One key per decision.** The same key again updates `last_ms` and adds
+  one to `count`; it never makes a second decision. Three sessions asking
+  the same thing are three decisions, each with its session's own question
+  set (`question_id`): the second and third key have ` @<session>` behind
+  them (docs/questions.md, "Decisions"). A raise is one of its own as well.
+  Only what the tower opens for several sessions at once, and what towers
+  raise about one cause of the whole account, is one decision with
+  `waiting: 3`.
 - A merge decision's `prs` are in order: a non-production base first
   (`prs::is_prod`: main, master, prod, production, release, live are
   production), then by number. It changes in place as PRs open, merge,
   close or their checks move; `count` goes up when another PR joins.
-- A `tower raise` about something already in front of the user joins that
-  decision instead of making one (the answer says `"new": false,
-  "folded": true`): `--why merge` naming a PR number a merge decision of
-  that space lists (or, naming none, about one of its sessions); `--why
-  waiting|blocked|question` about a session with an open question
-  decision; `--why failed` about a session with an open failed decision.
+- A `tower raise --why merge` naming a PR number a merge decision of that
+  space lists (or, naming none, about one of its sessions) joins that
+  decision instead of making one (the answer says `"new": false, "folded":
+  true`). No other raise joins what only sounds like it: until December 2026
+  one about a session with an open question went into that question, and most
+  of them were about something else and never seen.
+- A `tower raise` of what the user answered within the last half hour is a
+  new decision, whose `again.why` says when they answered the last one
+  (docs/questions.md, "No answer counts twice").
 - **A failed task.** The tower did not retry by itself before: a failed
   task was told to the brain, which asked the user or ran `tower agenda
   requeue`. Now, at `decisions` and `results`, a task that fails (its
@@ -417,6 +422,38 @@ orders them at the end):
 
 From two columns' width, 4 and 5 are beside 2 and 3.
 
+### Finding things, and the keyboard (the Mac)
+
+**The record** has one field (`src/orb/panel/find.rs`). Every word has to be
+in an entry's text or place; "today" and "yesterday" are days. It searches
+the live history and the files put aside when that got too long, off the UI
+thread, and shows the newest 200. A row opens to all it says. The chips narrow
+it to what you said, decisions, what finished or what went wrong; opened from
+a space it starts with that space only.
+
+**Keys** (`src/orb/panel/keys.rs`, listed in Settings): 1 to 9 answer the open
+card, the arrows go through the cards, ⌘Z takes the last answer back, ⌘I shows
+a card's details, ⌘F finds, ⌘N, ⌘, and ⌘0 to ⌘9 go somewhere, ⌘[ goes back.
+Arrows and ⌘Z do this only while the message is empty; with words in it they
+are the message's own.
+
+**Tab** goes through every button: what is shown, then the sidebar, then the
+message. Space or Enter presses one, and letters typed there go to the
+message. A new button gets `.reach()` (`.reach_filled(true)` when it has a
+fill of its own), which also makes its list scroll to it.
+
+### Settings (the Mac)
+
+`src/orb/panel/prefs.rs`: a row for each setting, in groups by what it is
+about (what reaches you, look and voice, how it works, bugs, phone,
+keyboard). A row has the setting's name, one plain sentence on what its
+choice does now, and the choice at the right. How it works exactly is behind
+**More**. Something that is on or off is a switch. `settings.rs` is the view
+from before; both set the same things.
+
+Amber is for what needs the user (`asking`). The main button of any other
+place is blue.
+
 ### One card for every kind (the Mac)
 
 `src/orb/panel/card.rs` draws every decision the same way, top to bottom:
@@ -436,14 +473,27 @@ From two columns' width, 4 and 5 are beside 2 and 3.
 What the tower counts by (`q14`, `s5 p2`, `c2`) is left out of a headline
 (`card::plain`) and is only in the whole message under Details.
 
+- **The open card stays put.** While it is open nothing moves its answers:
+  new cards, another order, settled ones and counts change only what is below
+  or beside it, and a more urgent decision is said in the line over it, not
+  put in its place. Words that come late (a summary, reasons, a PR's description,
+  the tower's own answers) wait behind "New details" in its first line. When
+  what it says isn't so any more (another text, another pick, something new
+  to mind) that word is "This changed", and a press then sends nothing and
+  shows what is. With nobody at the window for a minute everything shows at
+  once (`orb/panel/held.rs`, `stay.rs`).
+- **The next card waits.** After your own answer the next card stands there at
+  once, and the line over it says what you did. Its answers are paler until
+  they take a press: once they have stood still for 0.7 s, for a click and a
+  number key alike. A card settled elsewhere while you read it says so in its
+  place first, as high as it was and for a second and a half ("Answered on your
+  phone: Yes"); a card picked from the list, Undo and another view don't wait
+  for that (`over.rs`, `still.rs`).
 - **Undo**: a press takes the card away at once and sends the answer after 4
   seconds (`model::TAKE_BACK_MS`). Until then the line under the header has
   Undo, and nothing was sent. The answer goes though the panel is closed; if
   the tower's window app is stopped in those 4 seconds, nothing was sent and
   the card is back. An answer that doesn't go brings its card back with why.
-- **It stays**: a more urgent decision that comes in is a line above the open
-  card, not in its place. A click within 0.6 s of a card changing by itself
-  does nothing: it was meant for the one before.
 - **Merging** into dev is one press (with Undo). Into production, into a
   branch the tower doesn't know as dev, or past a failing check, it asks once
   more. One PR is merged at the commit its card showed: with a new commit
@@ -708,11 +758,34 @@ is asked for, and `state.json` carries them marked `muted: true`.
   are dismissed with it).
 - `tower hold <id> [--reason "<the user's words>"]` and `tower unhold <id>
   [--why "<what is done now>"]`: see "On hold" below.
+- Whose word it is (`src/daemon/word.rs`): these four are the user's to do.
+  A tap on the Mac or the phone and a shell of their own in Herdr go through
+  as they are. From a tower or a session `answer` and `dismiss` go through
+  only on what the user said to it since the card (or the question) asked what
+  it asks now: the turn it is on is on their words, or it gives them with
+  `--user-said "<their words>"` and they are whole sentences of the last
+  twelve things the user said to it (a piece can say the opposite). What a
+  session or a tower has `tower ask` say goes in as its own message, as
+  `tower queue` sends it, and never counts as theirs. `tower plan answer` on a
+  question that is on a card of theirs goes by the same rule. `hold`: the same, or its reason is in the user's words.
+  An answer the user took back (`tower take-back`, Undo) uses up what they said
+  before: only words from then on answer the card.
+  `unhold`: the same since it was put on hold; a tower also when what it
+  waited for is done (`--why`). Anything else is refused in one sentence
+  (`ok: false`), and the card stays. The tower's own answers
+  (`tower recommend`) have their own rules and don't come through here.
+- `tower take-back <id> --why "<what makes it moot>"`: a tower takes back its
+  own raise (`Decision::raised_by` is that tower alone). It ends as `stopped`,
+  `by` the tower and `answer` "taken back: …", in the record too, and no
+  session is told. Refused for what a session asks, for a raise somebody else
+  made (too), a PR's merge card, one the user put on hold or is answering,
+  and without a reason.
 - `tower answer` and `tower dismiss` still take a question set's id as
   before; `tower questions` is unchanged.
 - `tower space mute|unmute <space>`.
 - The socket: `{"cmd":"decisions","space":null,"all":false}`; `answer`
-  (`target` a decision id, `answers` the body above) and `dismiss` (`id`);
+  (`target` a decision id, `answers` the body above) and `dismiss` (`id`),
+  both with `from` (who gives it) and `said` (the user's words it goes by);
   `{"cmd":"hold","id","reason","unhold":false,"by":"mac"}` (`by` none: the
   caller's terminal says, a brain's name, else `cli`).
 
@@ -741,8 +814,7 @@ card, means the card is still the user's but not now. Holding it
   hold: <title>. <why>.", said as a raise is), with `back.why` on its card:
   - updated since it was held (`Decision::update_since` against
     `Hold::seen`): a PR's head commit (`PrRef::sha`) or checks changed, a PR
-    joined it, it came up again (`count`: raised again, another session
-    asked), what it asks changed, more detail. A review or score moving is
+    joined it, it came up again (`count`: raised again), what it asks changed, more detail. A review or score moving is
     not an update;
   - its session posted about it: a session in its space ends its turn with
     a message naming a held merge's PR (`Decisions::posted`);
@@ -768,6 +840,11 @@ card, means the card is still the user's but not now. Holding it
   others, newest hold first (left out of the phone's state, as `decisions`
   is: the phone has them in `GET /v1/decisions`' `on_hold` and the
   `decisions` event).
+- `decisions_over`: those that closed in the minute before the queue last
+  changed, newest first: `{id, state, by, answer, closed_ms}`. A window that still shows such a card
+  says for a moment what became of it ("Answered on your phone: Yes") before
+  the next one takes its place. The phone has them in the `decisions`
+  event's `over`.
 - `questions` is unchanged.
 
 `decisions.json`: `{"open": [Decision], "closed": [Decision], "settled_prs":
@@ -2118,12 +2195,13 @@ before it is shown (`score_found`): the plan its space was launched with
 (the latest) is asked for the prediction it is (`plans::Book::match_pr`:
 the same repo, not matched yet, the same base first, then the title that
 shares the most words, then the first in order; a PR found again keeps its
-prediction), and the PR's own title and files at its head are read (`gh pr
-view --json files,headRefOid`). The score is the prediction's with what the
+prediction), and the PR's own title and the files merging it would change in
+its base as that is now are read (`prs::fetch_merging`). The score is the prediction's with what the
 files show added; what they show and the plan didn't is said so ("…, which
 the plan didn't predict"). A PR no plan predicted is scored on its own
 title and files. A push since (its head moved) is read again at the next
-look. The score is on the PR (`score`, in `prs.json`, `GET /v1/prs`, the
+look, and so is one whose base moved since: when the PR it was stacked on
+went in, the reasons that were the other's go with it. The score is on the PR (`score`, in `prs.json`, `GET /v1/prs`, the
 `pr` event), on the merge card's row and in a merge decision's `prs[]`; a
 PR that needs review has its line among the merge's warnings and is never
 the tower's pick; the space's view adds the word to each PR's line.
@@ -2166,8 +2244,8 @@ release, so it is part of every PR from the plan on (`prscore::Validation`):
 A PR check also establishes whether the change breaks other people's
 functionality (`src/impact.rs`):
 
-- **What it changes** that others can use, read from its diff (`gh pr
-  diff`): public functions, types and constants it removes, renames or
+- **What it changes** that others can use, read from what merging it would
+  change in its base's newest commit (below): public functions, types and constants it removes, renames or
   whose parameters it changes (`export` in JS/TS, `pub` in Rust, a capital
   in Go, a module-level name in Python, what isn't `private` in
   Kotlin/Java/Swift); API routes it no longer has; fields of what an API
@@ -2183,13 +2261,50 @@ functionality (`src/impact.rs`):
   words; a route by its fixed part): the PR's own repo outside the files
   the PR changes, and every other repo (the dashboard that calls a
   serverless API, the SDK, the mobile app). Docs, lockfiles and built
-  files don't count; nor does a definition of the same name. Nor what
-  can't be the same one: a function or type used from code in another
-  language (a Go function's name in TypeScript; YAML, JSON and shell still
-  count, as a `serverless.yml` names a handler), or a Go one under
-  `internal/` used from another repo (Go lets only its own module import
-  it). Routes, fields, columns, config keys and events cross languages.
-  Each use is named: repo, file, line, and the function it is in.
+  files don't count; nor does a definition of the same name. Routes,
+  fields, columns, config keys and events count wherever their name
+  stands: they do cross languages and repos. Each use is named: repo,
+  file, line, and the function it is in.
+- **A function's or type's name** is often only a word (`left` in a
+  stylesheet), so a line with it counts only when it can be a use
+  (`src/reach.rs`):
+  - in a file that can call it: code in its language, or a settings file
+    or script that names the file it is in (a `serverless.yml`'s
+    `handler: src/cart.total`);
+  - in another repo, only when that can get at the PR's: it names the
+    repo or one of its packages in a manifest, an import, a workflow or a
+    path beside it. A Go name under `internal/` never. When the PR's repo
+    isn't checked out here nobody can tell, and every use counts;
+  - not in a comment or a sentence (code in a string's `${…}` counts);
+  - in the PR's own repo, not when it is another thing of that name: a
+    script that never loads the changed file, a Kotlin, Java or Go file
+    of another package that doesn't import it, another module's or type's
+    in Rust (`describe::ask` for `fixes::ask`), a method called with
+    another number of arguments.
+
+  What it can't tell stays a use.
+- **A route is removed** when a line with it goes out of the code, not when
+  one goes out of a test (a test file, a Rust file's `mod tests`), and not
+  when it still stands there: the same call with it on a new line or left
+  in the same file (`:id` and `{order}` are the same parameter), or, for a
+  line that only went to it (`fetch(…)`, `router.push(…)`), any line of the
+  repo's code. In doubt it is removed.
+- **What merging it changes** is judged against the base as it is now, not
+  against where the PR once left it (`gh pr diff`): for a PR stacked on
+  another, GitHub goes on giving the other's changes as its own after that
+  was merged. Read is GitHub's own test merge, when it is of the PR's head
+  into the base's newest commit; else the head compared with that commit,
+  without the files that are the same in both and, when the two merge
+  without a conflict, without removed lines the base no longer has. The
+  base's newest commit is asked once a minute: when it moved, the PR is
+  read again (searched again only when what it changes differs), and the
+  reasons its files gave before are replaced; its plan's stay, and so does
+  a break someone reported. Before the tower merges one itself it asks
+  once more, and leaves it when the base has moved since. When GitHub
+  can't say, nothing is merged. After half an hour of that the PR is the
+  user's, and only the time GitHub describes another PR counts: with it
+  down there is nothing to decide. When it answers, but describes no other
+  PR either, it is two hours.
 - **The reviewer** (when the space has one) is told to check them: compile
   or type-check them, run their tests against the change, search for what
   the tower missed, and report: `tower impact <pr> breaks "<what breaks,
@@ -2218,8 +2333,8 @@ functionality (`src/impact.rs`):
   checked that nothing does (`outside`); a dependent it breaks makes it a
   breaking change in the plan already, shown under its row ("⚠ Breaks").
 
-The search is by name: a same-named thing that isn't the same one is a
-false alarm, which sends the PR to the user; never the other way.
+The search is by name: a same-named thing it can't tell from the changed
+one is a false alarm, which sends the PR to the user; never the other way.
 
 ### The release track: dev and prod
 
@@ -2497,6 +2612,7 @@ that moment, it goes to the main brain too. Nothing is dropped.
 |---|---|---|
 | `[watch]`, `[queue]`, `[agenda]` (the radar's outbox) | the session's (`where`), as the radar knows it | that space's brain, else main |
 | `[space]` (a space is ready to close) | the space | that space's brain, else main |
+| `[disk]` (the disk gets full: its sessions' biggest folders) | those of the sessions named, or the space a worktree was made for | that space's brain, else main (one note for all of those) |
 | `[question]`, `[question-text]` | the space of the session the note names (`brain::session_in`) | that space's brain, else main |
 | `[session]`: a session runs `tower queue tower "…"` | the sender's | the sender's own space's brain; from a space without one: main |
 | `[session]`: a session runs `tower queue tower-<slug> "…"` | | that brain, as addressed |
@@ -2569,10 +2685,10 @@ model = "claude-opus-5-5"   # the default when the key is absent
 effort = "high"             # low | medium | high | xhigh | max; the default when absent
 ```
 
-- The picker offers `claude-fable-5-2` (Fable 5.2), `claude-opus-5-5`
-  (Opus 5.5), `claude-sonnet-5-5` (Sonnet 5.5) and `claude-haiku-5-5`
+- The picker offers `claude-fable-5-2` (Fable 5.2), `claude-opus-5-6`
+  (Opus 5.6), `claude-opus-5-5` (Opus 5.5), `claude-sonnet-5-5` (Sonnet 5.5) and `claude-haiku-5-5`
   (Haiku 5.5). The command line takes any other name the program does (an
-  alias, a full name), as typed; one of the four may be given by its
+  alias, a full name), as typed; one of the five may be given by its
   picker name ("opus 5.5").
 - **How it is applied.** A brain is started as `claude -n <its name>
   --model <model> --effort <effort> <claude_args…>` (`brains::argv`):
@@ -3083,8 +3199,8 @@ answer to `POST /v1/decisions/{id}/answer` has `rule` (`{"can", "text"}`).
 **New, or changed.** The app notifies for a new decision and for nothing
 else, from the `decisions` event alone: it keeps the ids it has seen, and a
 decision whose id it has not seen, that is not `muted` and is `open`, is
-new. An id is a decision's for its whole life; the same key again (another
-session, the same line raised again, another PR of the repo) changes
+new. An id is a decision's for its whole life; the same again (the very same
+raise, another PR of the repo, a cause of the whole account) changes
 `count`, `last_ms`, `sessions` or `prs`, never the id; the same thing
 needing the user again after it closed is another decision, with another
 id. A muted space's decision is seen and never notified.

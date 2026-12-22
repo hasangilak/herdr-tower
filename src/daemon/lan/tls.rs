@@ -58,13 +58,10 @@ impl Identity {
 }
 
 fn write_private(path: &Path, data: &[u8]) -> Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
-    std::io::Write::write_all(&mut f, data)?;
-    Ok(())
+    Ok(crate::save::secret(path, data)?)
 }
 
 /// The fingerprint grouped for reading aloud or comparing by eye: `ab12 cd34 …`.

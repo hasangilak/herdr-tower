@@ -59,6 +59,11 @@ pub enum Request {
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         space: Option<String>,
+        /// The terminal it was run in (none: a window of the Mac's, or a
+        /// shell outside Herdr). A session's or a tower's is its message,
+        /// not something the user said (`daemon::word`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
     },
     /// Take back the request at `at` (its `at` in the history): its brain
     /// is stopped if it is still on it, and the chat says no answer comes.
@@ -75,7 +80,8 @@ pub enum Request {
         account: Option<String>,
     },
     /// The send queue: `add` (`session`, `text`, `after`, `from`), `list`, `cancel`
-    /// (`id`), `retarget` (`id` to `session`), `track` (`session`, `text`:
+    /// (`id`), `retarget` (`id` to `session`), `force` (`id`: a start that
+    /// waits opens also with little room on the disk), `track` (`session`, `text`:
     /// a session started with that task, for `after`).
     Queue {
         action: String,
@@ -345,6 +351,13 @@ pub enum Request {
         answers: serde_json::Value,
         #[serde(default = "yes")]
         submit: bool,
+        /// Who gives it: the terminal it runs in, or a press in one of the
+        /// Mac's windows (`peers::PRESSED`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+        /// The user's words it goes by, when a tower or a session gives them (`daemon::word`).
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        said: String,
     },
     /// The brain's recommended answers for a question set.
     Recommend {
@@ -383,18 +396,40 @@ pub enum Request {
         from: Option<String>,
     },
     /// The user dismissed a question set, or a decision (`d…`).
-    Dismiss { id: String },
+    Dismiss {
+        id: String,
+        /// Who gives it, and the user's words it goes by: as for `Answer`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        said: String,
+    },
     /// An answer that is still on its way (to a question set, or a decision
     /// `d…`) taken back: it never goes in, and its card is open again.
     /// `said`: the user's words for it, from a session that asks for them.
     /// `by`: the user's own tap (`mac`). `from`: the caller's terminal; one
-    /// without a session isn't taken for the user.
+    /// without a session isn't taken for the user. With `why`: a tower takes
+    /// back a decision it raised itself, which is moot
+    /// (`word::Daemon::take_back_raise`).
     TakeBack {
         id: String,
         #[serde(default, skip_serializing_if = "String::is_empty")]
         said: String,
         #[serde(default, skip_serializing_if = "String::is_empty")]
         by: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        why: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+    },
+    /// What the user asked back on an open decision (`d…`), answered: `text`
+    /// goes onto its card, under question `question` (none: it has only one).
+    /// `from`: the caller's terminal, which says who answers.
+    Explain {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        question: Option<u32>,
+        text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<String>,
     },
@@ -603,7 +638,7 @@ mod tests {
         assert!(matches!(serde_json::from_str::<Request>(r#"{"cmd":"ask","text":"what's left?"}"#).unwrap(), Request::Ask { space: None, .. }));
         let there: Request = serde_json::from_str(r#"{"cmd":"ask","text":"what's left?","space":"Sandbox"}"#).unwrap();
         assert!(matches!(there, Request::Ask { space: Some(ref s), .. } if s == "Sandbox"));
-        assert_eq!(serde_json::to_string(&Request::Ask { text: "x".into(), space: None }).unwrap(), r#"{"cmd":"ask","text":"x"}"#);
+        assert_eq!(serde_json::to_string(&Request::Ask { text: "x".into(), space: None, from: None }).unwrap(), r#"{"cmd":"ask","text":"x"}"#);
         // The brains' model: asked, set, set and restarted.
         assert!(matches!(serde_json::from_str::<Request>(r#"{"cmd":"model"}"#).unwrap(), Request::Model { model: None, effort: None, restart: false }));
         let set: Request = serde_json::from_str(r#"{"cmd":"model","model":"claude-fable-5-2","effort":"high","restart":true}"#).unwrap();
@@ -648,6 +683,16 @@ mod tests {
         assert_eq!(serde_json::to_string(&show).unwrap(), r#"{"cmd":"plan","action":"show"}"#);
         // A decision is answered through the request a question set is, with its own body.
         let answer: Request = serde_json::from_str(r#"{"cmd":"answer","target":"d0123456789ab","answers":{"choice":1}}"#).unwrap();
-        assert!(matches!(answer, Request::Answer { ref target, ref answers, submit: true } if crate::decisions::is_id(target) && answers["choice"] == 1));
+        assert!(matches!(answer, Request::Answer { ref target, ref answers, submit: true, from: None, .. } if crate::decisions::is_id(target) && answers["choice"] == 1));
+    }
+
+    /// An answer, a dismissal and a hold say who gives them: without it the
+    /// daemon takes anyone's for the user's.
+    #[test]
+    fn what_only_the_user_decides_says_who_gives_it() {
+        for cmd in [r#"{"cmd":"answer","target":"d0123456789ab","answers":{"choice":1},"from":"t5"}"#, r#"{"cmd":"answer","target":"q0123","answers":[],"from":"t5"}"#, r#"{"cmd":"dismiss","id":"d0123456789ab","from":"t5"}"#, r#"{"cmd":"hold","id":"d0123456789ab","reason":"later","from":"t5"}"#] {
+            let r: Request = serde_json::from_str(cmd).unwrap();
+            assert_eq!(serde_json::to_value(&r).unwrap()["from"], "t5", "{cmd}");
+        }
     }
 }

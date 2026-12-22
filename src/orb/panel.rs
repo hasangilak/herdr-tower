@@ -75,14 +75,23 @@ mod behaviors;
 mod card;
 #[cfg(test)]
 mod clicks;
-mod day;
 mod cli;
+mod day;
+mod find;
 mod gallery;
+mod held;
+#[cfg(test)]
+mod held_tests;
 mod hold;
 mod home;
+#[cfg(test)]
+mod key_tests;
+mod keys;
 mod launch;
+mod over;
 mod phone;
 mod prchip;
+mod prefs;
 mod projects;
 mod questions;
 mod record;
@@ -91,6 +100,7 @@ mod replay;
 mod session;
 mod settings;
 mod space;
+mod stay;
 mod still;
 mod talk;
 pub(crate) use talk::words_at;
@@ -100,6 +110,7 @@ mod window;
 mod worst;
 
 use crate::orb::shots::{self, Shot};
+use keys::Reach as _;
 
 /// A screenshot's thumbnail: being made, made (its file), or it can't be.
 #[derive(Clone)]
@@ -194,15 +205,27 @@ pub struct Panel {
     full: Option<window::FullUi>,
     /// The open card as last drawn: the one the number keys answer.
     shown_open: Option<String>,
+    /// The queue as last drawn, for the arrows.
+    shown_queue: Vec<String>,
+    /// The record's field and what it found.
+    find: find::FindUi,
     /// What that card offers (`card::offer_face`; `home::face` as before),
     /// and since when it shows just that: a card that only now took the place of another (or whose
     /// answers changed under the eye) isn't answered by a key already on
     /// its way.
     shown_face: Option<(String, Instant)>,
-    /// The answers that are being taken back (`card::pull_answer`).
-    taking_back: std::collections::HashSet<String>,
+    /// The answers that are being taken back, each with when it was given
+    /// (`card::pull_answer`): the state lists them a moment longer.
+    taking_back: std::collections::HashMap<String, u64>,
     /// Where the first screen's sections are (`day`).
     day: day::DayUi,
+    /// The open card as it came up: what comes later waits (`held`).
+    held: Option<held::Held>,
+    /// What stands in the place of the card before, for a moment (`over`), and for how long.
+    over: Option<over::Over>,
+    says: std::time::Duration,
+    /// Where that card stands: what changes around it doesn't move it (`stay`).
+    kept: stay::Kept,
     /// The open card's answers that are in view, by their number key: the
     /// keys answer no other (`card::marks_view`).
     in_view: card::InView,
@@ -322,6 +345,9 @@ impl Panel {
         }
         let text = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 6).submit_on_enter(true).placeholder("Tell the tower…"));
         let subs = vec![
+            Self::listen_keys(window, cx),
+            // What had the keyboard is gone (a button that was pressed, a field of another view): the message has it.
+            cx.on_focus_lost(window, |this, window, cx| this.focus_field(window, cx)),
             cx.subscribe_in(&text, window, |this, _, ev: &InputEvent, window, cx| match ev {
                 InputEvent::PressEnter { shift: false, .. } => this.send(window, cx),
                 InputEvent::Change => {
@@ -436,8 +462,14 @@ impl Panel {
             peek,
             full: None,
             shown_open: None,
+            shown_queue: vec![],
+            find: Default::default(),
             shown_face: None,
             taking_back: Default::default(),
+            held: None,
+            over: None,
+            says: over::says(),
+            kept: Default::default(),
             merge_face: None,
             day: day::DayUi::default(),
             in_view: Default::default(),
@@ -759,7 +791,7 @@ impl Panel {
         };
         let dir = history::attachments_dir().join(history::now_ms().to_string());
         let path = dir.join(format!("pasted-image.{ext}"));
-        if std::fs::create_dir_all(&dir).is_ok() && std::fs::write(&path, image.bytes()).is_ok() {
+        if std::fs::create_dir_all(&dir).is_ok() && crate::save::whole(&path, image.bytes()).is_ok() {
             self.attach(vec![path], window, cx);
         }
     }
@@ -924,6 +956,8 @@ impl Panel {
     fn show_full(&mut self, to: super::nav::Scope, window: &mut Window, cx: &mut Context<Self>) {
         let beside = super::mac::Win::of(window).map(|w| w.frame());
         super::open_full(&self.tower.clone(), Some(to), beside, None, true, true, cx);
+        // Opened by Enter: the second of a quick two counts from when it is there.
+        self.tower.update(cx, |t, _| t.entered = t.entered.map(|_| Instant::now()));
     }
 
     /// A bare digit answers the open card of the view showing (1 is its
@@ -938,7 +972,12 @@ impl Panel {
         let modified = m.control || m.alt || m.shift || m.platform || m.function;
         let empty = self.text.read(cx).value().is_empty();
         let other = self.asks.other_focused(window, cx).is_some() || self.editing_goal(window, cx);
+        self.still.touch();
         let Some(n) = home::answer_key(&ev.keystroke.key, modified, empty, other) else { return };
+        if self.keeps_keys(cx) {
+            // The card it was meant for is over, and the next isn't there yet.
+            return cx.stop_propagation();
+        }
         let counts = |this: &mut Self, cx: &mut Context<Self>| match this.key_counts(n, cx) {
             Some(counts) => counts,
             None => !(this.fresh() && this.shown_open.is_some()),
@@ -981,7 +1020,11 @@ impl Render for Panel {
         // Its selectable words are numbered from the top again (`talk::words`).
         talk::words_frame();
         // The message field is the input of the view showing: its own kept text.
+        let view = self.draft_key.clone();
         self.follow_draft(window, cx);
+        if self.draft_key != view {
+            self.still.elsewhere();
+        }
         self.sync_hold(window, cx);
         let g = glass();
         // The input says where it goes: the tower, a space's own, or a change to the behaviors.
@@ -993,11 +1036,12 @@ impl Render for Panel {
         let body: AnyElement = if self.full.is_some() {
             self.full_view(window, cx)
         } else {
+            keys::show_went(std::slice::from_ref(&self.day.scroll), &self.still, window);
             // The queue, the spaces, and above the input the tower's last reply.
             let all = self.decisions(cx);
             let missions = self.missions(&all, cx);
             let (header, list, foot) = (self.home_header(&all, &missions, cx), self.home_view(&all, &missions, cx), self.home_foot(None, cx));
-            v_flex().size_full().child(header).child(list).children(foot).child(self.input(window, cx)).into_any_element()
+            v_flex().size_full().child(header).child(list).children(foot).child(keys::part(div(), keys::MESSAGE).child(self.input(window, cx))).into_any_element()
         };
         #[cfg(test)]
         clicks::hang();
@@ -1013,7 +1057,9 @@ impl Render for Panel {
             // A bare digit answers the open card, before the message field takes it.
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| this.number_key(ev, window, cx)))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                if ev.keystroke.key == "escape" {
+                if this.type_on(ev, window, cx) {
+                    cx.stop_propagation();
+                } else if ev.keystroke.key == "escape" && !this.find_escape(window, cx) {
                     // The full window goes into the orb as it is; the floating panel closes.
                     if this.full.is_some() {
                         super::minimize_full(&this.tower.clone(), window, cx);
@@ -1024,9 +1070,10 @@ impl Render for Panel {
             }))
             .drag_over::<ExternalPaths>(|style, _, _, _| style.border_color(rgba(0xffffffcc)).bg(rgba(0x8fb0d84d)))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| this.attach(paths.paths().to_vec(), window, cx)))
-            .child(self.still.watch())
+            .child(self.still.watch(cx.weak_entity()))
             .child(body)
             .children(self.still.said(self.shown_open.as_deref()))
+            .child(self.still.wakes(cx.weak_entity()))
             // Timed only while a test drives it (`drive`).
             .when(super::drive::file().is_some(), |el| el.child(gpui::canvas(|_, _, _| {}, |_, _, _, _| super::drive::frame_ends()).absolute().size_0()))
     }
@@ -1040,6 +1087,7 @@ impl Panel {
         let round = |id: &'static str, icon: IconName| {
             div()
                 .id(id)
+                .reach()
                 .size(px(32.0))
                 .flex_none()
                 .flex()

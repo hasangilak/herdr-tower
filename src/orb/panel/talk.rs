@@ -23,6 +23,7 @@ use crate::orb::look::{rgb, rgba};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 
+use super::keys::Reach as _;
 use super::home::{ActShown, LINE, SOFT, bay_label, cstat, cstat_busy};
 use super::{AMBER, CYAN, Panel, glass};
 use crate::history::{self, Entry};
@@ -391,6 +392,7 @@ pub(super) fn link_chips(key: &str, text: &str, session: Option<&str>) -> Option
         let session = session.map(String::from);
         div()
             .id(SharedString::from(format!("link-{}-{i}", words_id(key, text))))
+            .reach()
             .min_w_0()
             .max_w_full()
             .truncate()
@@ -642,6 +644,7 @@ pub(super) fn pending_row(p: &Pending, open: bool, with_space: bool, toggle: Opt
                 .children(toggle.map(|f| {
                     div()
                         .id(SharedString::from(format!("{key}-fold")))
+                        .reach()
                         .text_size(px(12.0))
                         .text_color(g.faint)
                         .cursor_pointer()
@@ -713,6 +716,7 @@ impl Panel {
                     .child(
                         div()
                             .id("story-fold")
+                            .reach()
                             .flex_none()
                             .text_size(px(12.0))
                             .text_color(g.faint)
@@ -794,6 +798,7 @@ impl Panel {
                             .child(
                                 div()
                                     .id(SharedString::from(format!("take-back-{at}")))
+                                    .reach()
                                     .flex_none()
                                     .text_size(px(12.0))
                                     .text_color(g.faint)
