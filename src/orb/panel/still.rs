@@ -89,6 +89,9 @@ pub(super) enum Takes {
     Typed,
 }
 
+/// A button is measured inside its border, and may have moved by `OFF` since: a press on its edge is one on it.
+const EDGE: f32 = 1.0 + OFF;
+
 #[derive(Debug, Clone)]
 struct Mark {
     bounds: Bounds<Pixels>,
@@ -204,7 +207,7 @@ impl Places {
     }
 
     fn goes_down(&mut self, at: Point<Pixels>, now: Instant) {
-        let marks: HashMap<_, _> = self.marks.iter().filter(|(_, m)| m.frame == self.frame && m.bounds.contains(&at)).map(|(id, m)| (id.clone(), (m.clone(), m.stood(now)))).collect();
+        let marks: HashMap<_, _> = self.marks.iter().filter(|(_, m)| m.frame == self.frame && m.bounds.dilate(px(EDGE)).contains(&at)).map(|(id, m)| (id.clone(), (m.clone(), m.stood(now)))).collect();
         // (Another press right behind one that counted: "not sent" would be taken for that one's.)
         let own = self.went.is_some_and(|at| now.saturating_duration_since(at) < 2 * AIMED);
         let missed = marks.is_empty() && !own && self.left.iter().any(|(b, gone)| b.contains(&at) && now.saturating_duration_since(*gone) < AIMED);
@@ -529,6 +532,8 @@ impl Panel {
         };
         let counts = counts.and_then(|()| if self.fresh() && !matches!(takes, Takes::Typed | Takes::Beside) { Err(Some(No::Changed)) } else { Ok(()) });
         let counts = counts.and_then(|()| if self.stale() && takes != Takes::Beside { Err(Some(No::Changed)) } else { Ok(()) });
+        // (Beside the card nothing of the card changed: the button itself came up there.)
+        let counts = counts.map_err(|no| no.map(|no| if takes == Takes::Beside && no == No::Changed { No::New } else { no }));
         match counts {
             Err(Some(no)) => self.not_sent(id, no, cx),
             Ok(()) => {

@@ -69,7 +69,9 @@ impl Panel {
             child: list.into_any_element(),
             kept: self.kept.clone(),
             card: self.in_place().map(|id| format!("{scope:?}|{id}")),
-            free: self.still.acts() || !self.still.touched(AWAY),
+            // (At "Resolve …?" the user is at that box: it stays, and the card under it gives way. The other
+            // way round, the tower's "no" would push "Close anyway" up to where they have just pressed.)
+            free: self.still.acts() || !self.still.touched(AWAY) || scope.space().is_some_and(|s| self.resolving(s)),
             turned: self.still.turned(),
             scroll: scroll.clone(),
         }

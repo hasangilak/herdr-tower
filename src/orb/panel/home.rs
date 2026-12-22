@@ -1559,12 +1559,10 @@ impl Panel {
         row = row.child(if busy {
             cstat_busy("Undoing…")
         } else if held.is_some() {
-            mbtn(format!("undo-{id}"), "Undo anyway", false, None)
-                .px(px(12.0))
-                .py(px(4.0))
-                .text_size(px(12.0))
-                .on_press(cx.listener(move |this, _, _, cx| this.undo_act(&id, true, cx)))
-                .into_any_element()
+            // (It comes up by itself, where "Undo" stood: it has to have stood.)
+            let button = SharedString::from(format!("undo-{id}"));
+            let el = mbtn(button.clone(), "Undo anyway", false, None).px(px(12.0)).py(px(4.0)).text_size(px(12.0));
+            self.stands_for(super::still::Takes::Beside, el, button, None, "Undo anyway", cx, move |this, cx| this.undo_act(&id, true, cx)).into_any_element()
         } else {
             mbtn(format!("undo-{id}"), "Undo", false, None)
                 .px(px(12.0))
