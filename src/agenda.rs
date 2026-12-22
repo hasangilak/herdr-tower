@@ -491,6 +491,10 @@ pub struct Agenda {
     /// When its receipt was given (`tower receipt`): one per request.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub receipt_ms: Option<u64>,
+    /// Typed in a session's window: a tower heard that what was handed out
+    /// for it is done. Once, also when more is handed out later.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub last_word: bool,
 }
 
 impl Agenda {
@@ -537,6 +541,12 @@ impl Agenda {
             s += &format!(", {a} abandoned");
         }
         s
+    }
+
+    /// The space whose tower hears that it is done: its tasks' one, else,
+    /// for a request typed in a session's window, the one that is in.
+    fn told_in(&self) -> Option<String> {
+        self.space().or_else(|| self.tasks.iter().find(|t| typed_there(&self.origin, t)).and_then(|t| t.space.clone()))
     }
 
     /// The one space its tasks share, if they do (for the focus).
@@ -610,6 +620,14 @@ impl Agenda {
 /// How much earlier than a task went in its own turn may have begun, by the
 /// clocks of the two that say so (the turn's hook, and the tower as it typed).
 const TURN_SLACK_MS: u64 = 1_000;
+
+/// How long a request typed in a session's window is done before a tower
+/// hears so (more may be handed out for it), and how long the user is quiet
+/// there, and with that tower, before it does (`Ledger::news_while`).
+pub const LAST_WORD_MS: u64 = 2 * 60_000;
+
+/// How many of a finished request's tasks its note names (the last ones).
+const NAMED_DONE: usize = 8;
 
 /// The origin of the user's own work typed in a session's terminal (see `Ledger::typed`).
 pub const TERMINAL: &str = "terminal";
@@ -1588,17 +1606,47 @@ impl Ledger {
     /// agendas all done (two tasks or more: one finished session is its watch's news),
     /// and reminders of what is still unfinished. Marks them told.
     pub fn news(&mut self, now: u64) -> Vec<Note> {
+        self.news_while(now, &|_| false)
+    }
+
+    /// `news`; `talking`: whether the user talks with the tower of this space
+    /// now (None: the main one). The last word on what they typed in a
+    /// session's window waits for the end of that.
+    pub fn news_while(&mut self, now: u64, talking: &dyn Fn(Option<&str>) -> bool) -> Vec<Note> {
         let mut out = vec![];
+        // The windows the user is at: they typed there a moment ago, or a turn of theirs just ended.
+        let at_window: BTreeSet<String> = self
+            .agendas
+            .iter()
+            .flat_map(|a| a.tasks.iter().filter(|t| typed_there(&a.origin, t)))
+            .filter(|t| now.saturating_sub(t.since_ms.max(t.delivered_ms)) < LAST_WORD_MS)
+            .map(|t| t.session.clone())
+            .collect();
         for a in self.agendas.iter_mut() {
-            // The user's own work in a terminal: the brain hears nothing of it, nor that all of
-            // such a request is done. (Of what was handed out for it, it hears what went wrong.)
-            a.told_done |= a.origin == TERMINAL && a.state == AgendaState::Done;
+            // What the user typed in a terminal and saw end there: the brain hears nothing of it.
+            // What was handed out for it they didn't see: once all of it is settled, it hears so.
+            if a.origin == TERMINAL && a.state == AgendaState::Done && !a.told_done {
+                let handed = a.tasks.iter().any(|t| !t.queue_ids.is_empty() && t.state == TaskState::Verified);
+                if !handed || a.last_word || a.receipt_ms.is_some() {
+                    a.told_done = true;
+                    continue;
+                }
+                let there = a.tasks.iter().any(|t| typed_there(&a.origin, t) && at_window.contains(&t.session));
+                if there || a.closed_ms.is_some_and(|c| now.saturating_sub(c) < LAST_WORD_MS) || talking(a.told_in().as_deref()) {
+                    continue;
+                }
+                a.last_word = true;
+            }
             if a.state == AgendaState::Done && !a.told_done {
                 a.told_done = true;
                 if a.tasks.len() >= 2 {
-                    let titles: Vec<String> = a.tasks.iter().map(|t| format!("{} ({})", t.title, t.state)).collect();
+                    let last = a.tasks.len().saturating_sub(NAMED_DONE);
+                    let mut titles: Vec<String> = a.tasks[last..].iter().map(|t| format!("{} ({})", t.title, t.state)).collect();
+                    if last > 0 {
+                        titles.push(format!("and {last} more"));
+                    }
                     out.push(Note {
-                        space: a.space(),
+                        space: a.told_in(),
                         msg: format!(
                             "[agenda] {} is done: every task is settled ({}): {}. The user asked: \"{}\". Tell them in one line that it's all done.",
                             a.id,
@@ -3701,7 +3749,112 @@ mod tests {
         let a = l.agenda_mut(&mine.agenda).unwrap();
         a.settle(at + 400_000);
         assert_eq!(a.state, AgendaState::Done);
-        assert!(l.news(at + 500_000).is_empty());
+        // (What it hears then: `a_request_typed_in_a_window_gets_its_last_word_once`.)
+    }
+
+    /// The user types a request in a session's own window, and a tower hands
+    /// parts of it to other sessions (`--agenda`): nobody sees those end. When
+    /// all of it is settled, that tower hears so once, as for any request.
+    #[test]
+    fn a_request_typed_in_a_window_gets_its_last_word_once() {
+        let now = 10_000_000;
+        let nobody = |_: Option<&str>| false;
+        let typed = |l: &mut Ledger, words: &str, at: u64| {
+            l.typed(&Typed { session: "t1".into(), name: "harbour".into(), created_ms: Some(1), space: Some("Harbour".into()), words: words.into(), at_ms: at }, at)
+        };
+        let hand = |l: &mut Ledger, agenda: &str, id: u64, text: &str, at: u64| {
+            let tag = Tag { agenda: Some(agenda.into()), space: Some("Harbour".into()), ..Default::default() };
+            l.register(&Reg { queue_id: id, session: format!("t{id}"), name: format!("s{id}"), text: text.into(), tag, session_space: None }, &Heard::default(), at).unwrap().task
+        };
+        let settle = |l: &mut Ledger, agenda: &str, task: &str, ev: TaskEv, at: u64| {
+            l.apply(task, ev, at).unwrap();
+            l.agenda_mut(agenda).unwrap().settle(at);
+        };
+        let done = || TaskEv::Verify { how: "checked".into() };
+        let mut l = Ledger::default();
+        let r = typed(&mut l, "get the boat list and the tide table in order", now);
+        let (boats, tides) = (hand(&mut l, &r.agenda, 11, "Sort the boat list.", now + 1_000), hand(&mut l, &r.agenda, 12, "Rebuild the tide table.", now + 1_000));
+        settle(&mut l, &r.agenda, &r.task, done(), now + 5_000);
+        settle(&mut l, &r.agenda, &boats, done(), now + 60_000);
+        assert!(l.news_while(now + 900_000, &nobody).is_empty(), "the tide table is still open");
+        let end = now + 1_000_000;
+        settle(&mut l, &r.agenda, &tides, done(), end);
+        assert!(l.news_while(end + LAST_WORD_MS - 1, &nobody).is_empty(), "more may be handed out in a moment");
+        // The user talks with that tower: it waits, and isn't lost.
+        for at in [end + LAST_WORD_MS, end + 20 * LAST_WORD_MS] {
+            assert!(l.news_while(at, &|s| s == Some("Harbour")).is_empty(), "the user talks with the tower");
+        }
+        // They are at work in the window they typed it in: the same.
+        let later = end + 21 * LAST_WORD_MS;
+        let more = typed(&mut l, "what does the winch cost", later);
+        assert!(l.news_while(later + LAST_WORD_MS - 1, &nobody).is_empty(), "they just typed there");
+        let read = later + LAST_WORD_MS - 1;
+        settle(&mut l, &more.agenda, &more.task, done(), read);
+        assert!(l.news_while(read + LAST_WORD_MS - 1, &nobody).is_empty(), "its turn just ended: they read it");
+        // Then once.
+        let at = read + LAST_WORD_MS;
+        let mut kept: Ledger = serde_json::from_str(&serde_json::to_string(&l).unwrap()).unwrap();
+        for l in [&mut l, &mut kept] {
+            let notes = l.news_while(at, &nobody);
+            assert_eq!(notes.len(), 1, "{notes:?}");
+            assert!(notes[0].msg.starts_with(&format!("[agenda] {} is done: every task is settled (", r.agenda)) && notes[0].msg.contains("get the boat list and the tide table in order"), "{}", notes[0].msg);
+            assert_eq!(notes[0].space.as_deref(), Some("Harbour"));
+            // Not again, not when one more thing is handed out for it, and its receipt can be given.
+            assert!(l.news_while(at + 1_000, &nobody).is_empty());
+            let extra = hand(l, &r.agenda, 13, "Print the tide table.", at + 2_000);
+            settle(l, &r.agenda, &extra, done(), at + 3_000);
+            assert!(l.news_while(at + 100 * LAST_WORD_MS, &nobody).is_empty(), "never twice");
+            assert!(l.receipt(&r.agenda, at + 200 * LAST_WORD_MS).is_ok_and(|(_, _, asked)| asked), "the user asked for it");
+        }
+    }
+
+    #[test]
+    fn what_was_only_typed_or_dropped_or_told_gets_no_last_word() {
+        let (now, nobody) = (10_000_000, |_: Option<&str>| false);
+        let late = now + 1_000 * LAST_WORD_MS;
+        // `parts`: what was handed out for it, and how that ended; `then`: before the tower looks.
+        let words = |parts: &[TaskEv], then: &dyn Fn(&mut Ledger, &str)| {
+            let mut l = Ledger::default();
+            let r = l.typed(&Typed { session: "t1".into(), name: "harbour".into(), created_ms: Some(1), space: Some("Harbour".into()), words: "count the boats".into(), at_ms: now }, now);
+            for (i, ev) in parts.iter().enumerate() {
+                let tag = Tag { agenda: Some(r.agenda.clone()), ..Default::default() };
+                let t = l.register(&Reg { queue_id: 20 + i as u64, session: "t9".into(), name: "s9".into(), text: format!("count pier {i}"), tag, session_space: None }, &Heard::default(), now).unwrap().task;
+                l.apply(&t, ev.clone(), now + 1_000).unwrap();
+            }
+            l.apply(&r.task, TaskEv::Verify { how: "its turn ended".into() }, now + 2_000).unwrap();
+            l.agenda_mut(&r.agenda).unwrap().settle(now + 2_000);
+            then(&mut l, &r.agenda);
+            l.news_while(late, &nobody).len()
+        };
+        let (done, gone) = (|| TaskEv::Verify { how: "checked".into() }, || TaskEv::Abandon { why: "not needed".into() });
+        assert_eq!(words(&[], &|_, _| {}), 0, "answered there, in the turn they saw");
+        assert_eq!(words(&[gone(), gone()], &|_, _| {}), 0, "all of it dropped");
+        assert_eq!(words(&[done(), gone()], &|_, _| {}), 1);
+        assert_eq!(words(&[done()], &|_, _| {}), 1, "one is enough: the user didn't see it end");
+        assert_eq!(words(&[done()], &|l, a| drop(l.receipt(a, now + 3_000).unwrap())), 0, "its receipt is out");
+        // Something else typed in that window never ends (its session was closed): that holds nothing up.
+        let stuck = |l: &mut Ledger, _: &str| {
+            let r = l.typed(&Typed { session: "t1".into(), name: "harbour".into(), created_ms: Some(1), space: Some("Harbour".into()), words: "paint the pier".into(), at_ms: now + 4_000 }, now + 4_000);
+            l.apply(&r.task, TaskEv::Stall { why: "its session exited before it finished".into() }, now + 5_000).unwrap();
+        };
+        assert_eq!(words(&[done()], &stuck), 1);
+        // Done before this version ran: told of nothing now.
+        assert_eq!(words(&[done()], &|l, a| l.agenda_mut(a).unwrap().told_done = true), 0);
+    }
+
+    #[test]
+    fn a_done_note_names_a_few_tasks_and_counts_the_rest() {
+        let now = 10_000_000;
+        let mut l = Ledger::default();
+        let a = l.open("tidy the harbour", "", "user", now, &[], now);
+        for i in 0..30u64 {
+            let tag = Tag { agenda: Some(a.clone()), ..Default::default() };
+            let t = l.register(&Reg { queue_id: 1 + i, session: "t9".into(), name: "s9".into(), text: format!("clean pier {i}"), tag, session_space: None }, &Heard::default(), now).unwrap().task;
+            l.apply(&t, TaskEv::Verify { how: "checked".into() }, now).unwrap();
+        }
+        l.agenda_mut(&a).unwrap().settle(now);
+        let notes = l.news(now + 1);
+        assert!(notes[0].msg.contains("(30/30 verified)") && notes[0].msg.contains("clean pier 29") && notes[0].msg.contains("and 22 more"), "{}", notes[0].msg);
     }
 
     /// Agendas shaped like those an older tower kept (when a session's

@@ -472,8 +472,11 @@ of origin `terminal`) is never news for a brain (`Ledger::news` skips it),
 is never sent again or made a decision when it fails (`failures`), and
 doesn't count as work asked of its session (`at_work_on`, the idle check).
 What a tower hands out for such a request is listed in the same agenda and
-is a task like any other: checked, sent again, told. The agenda owes no
-receipt.
+is a task like any other: checked, sent again, told. Once all of it is
+settled, the tower of its space hears so, one time (`last_word`): two
+minutes after the last task, and not while the user talks with that tower
+or is at the window they typed it in (`news_while`). What was only typed,
+and so seen, owes nothing.
 
 The words a turn ends with count only for a task that went in before that
 turn began. The user's answer on a card waits while its session works; it

@@ -260,7 +260,7 @@ impl Agendas {
             l.attach_jobs(&jobs);
             // Before the news: a failure the tower handles itself isn't told as one.
             let failures = l.failures(retry, now);
-            let notes = l.news(now);
+            let notes = l.news_while(now, &|space| super::brains::talking(space, now));
             let pruned = l.prune(now);
             if pruned > 0 {
                 eprintln!("[agenda] {pruned} settled agenda(s) older than a month dropped");
