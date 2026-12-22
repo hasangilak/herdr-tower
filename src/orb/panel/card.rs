@@ -593,7 +593,7 @@ impl Panel {
             .children(stake_word(d).map(|w| div().flex_none().font_weight(FontWeight::SEMIBOLD).text_color(rgb(ROSE)).child(w)))
             .child(div().flex_1())
             .child(self.hold_mark(d, cx))
-            .when(d.kind != Kind::Merge, |el| el.child(dismiss_mark(format!("dismiss-{}", d.id)).on_click(cx.listener(move |this, _, _, cx| this.dismiss_card(&d2, cx)))))
+            .when(d.kind != Kind::Merge, |el| el.child(dismiss_mark(format!("dismiss-{}", d.id)).on_click(cx.listener(move |this, ev, _, cx| if this.meant(ev) { this.dismiss_card(&d2, cx) }))))
             .into_any_element()
     }
 
@@ -855,8 +855,19 @@ impl Panel {
     /// its merge's last step. The second click of a double one was meant for
     /// what stood there before.
     fn takes_click(&mut self, d: &Decision, cx: &mut Context<Self>) -> bool {
-        let fresh = self.shown_face.as_ref().is_some_and(|(_, since)| !super::home::settled(since.elapsed().as_millis() as u64));
-        !fresh && self.as_drawn(&d.id, cx)
+        !self.fresh() && self.as_drawn(&d.id, cx)
+    }
+
+    /// The open card has offered what it shows for less than half a second.
+    pub(super) fn fresh(&self) -> bool {
+        self.shown_face.as_ref().is_some_and(|(_, since)| !super::home::settled(since.elapsed().as_millis() as u64))
+    }
+
+    /// Whether click `ev` is meant for the open card's button it came to:
+    /// its x, and every answer of a card in "As before". As `takes_click`,
+    /// and never the second click of a double one, however late it is handled.
+    pub(super) fn meant(&self, ev: &gpui::ClickEvent) -> bool {
+        ev.click_count() < 2 && !self.fresh()
     }
 
     /// The open card `id` still offers what was drawn of it.
@@ -867,7 +878,7 @@ impl Panel {
     }
 
     /// `offer_face` of `d` as it is now.
-    fn offer_of(&mut self, d: &Decision, cx: &mut Context<Self>) -> String {
+    pub(super) fn offer_of(&mut self, d: &Decision, cx: &mut Context<Self>) -> String {
         let set = if d.kind == Kind::Merge { None } else { self.set_of(d, cx) };
         let step = set.map_or(0, |s| self.step_of(&s));
         let lines = if d.kind == Kind::Merge { self.card_lines(d, cx) } else { vec![] };
