@@ -1252,9 +1252,9 @@ pub(super) mod tests {
             ("button", |s, now| drop(s.ask("stop", None, "", now).unwrap()), "the user stopped this space"),
             ("words", |s, now| s.d.heard("shop", "wait", now), "the user stopped this space (\"wait\")"),
             ("off", |s, now| { *lock(&s.hands.off) = true; s.ask("off", None, "", now).unwrap(); }, "driving is switched off"),
-            ("mute", |s, _| drop(spaces::update_in(&s.d.ui, |x| spaces::set_mute(x, "shop", true))), "the user muted this space"),
+            ("mute", |s, _| { spaces::update_in(&s.d.ui, |x| spaces::set_mute(x, "shop", true)); }, "the user muted this space"),
             ("esc", |s, _| lock(&s.hands.esc).push("t5".into()), "the user stopped web themselves (Esc)"),
-            ("closed", |s, _| drop(spaces::update_in(&s.d.ui, |x| x.missions.get_mut("shop").unwrap().state = State::Closed)), "the space is closed"),
+            ("closed", |s, _| { spaces::update_in(&s.d.ui, |x| x.missions.get_mut("shop").unwrap().state = State::Closed); }, "the space is closed"),
         ];
         for (what, stop, why) in stops {
             for restart in [false, true] {
@@ -1757,7 +1757,7 @@ pub(super) mod tests {
             ("stop, its button", r52_steps_go_out("r52-stop", |s, now| drop(s.ask("stop", None, "", now).unwrap()))),
             ("stop, in words", r52_steps_go_out("r52-heard", |s, now| s.d.heard("shop", "pause this for now", now))),
             ("tower drive off", r52_steps_go_out("r52-off", |s, _| *lock(&s.hands.off) = true)),
-            ("muted", r52_steps_go_out("r52-mute", |s, _| drop(spaces::update_in(&s.d.ui, |x| spaces::set_mute(x, "shop", true))))),
+            ("muted", r52_steps_go_out("r52-mute", |s, _| { spaces::update_in(&s.d.ui, |x| spaces::set_mute(x, "shop", true)); })),
             ("Esc in its session", r52_steps_go_out("r52-esc", |s, _| lock(&s.hands.esc).push("t5".into()))),
         ]
         .into_iter()
