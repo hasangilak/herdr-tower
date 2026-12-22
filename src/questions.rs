@@ -2086,6 +2086,20 @@ pub fn must_escalate(set: &QuestionSet) -> Option<&'static str> {
         .or_else(|| rm_warning(set).then_some(RM_WARNED))
 }
 
+/// What a session asks at the end of its turn, for one who reads the answer
+/// to it: the end of its message, and its questions with their numbers, as
+/// the reply has them (`compose_reply`).
+pub fn asked_whole(set: &QuestionSet) -> String {
+    let said = if set.detail.trim().is_empty() { set.message.trim() } else { set.detail.trim() };
+    let asked: Vec<&str> = set.tabs.iter().map(|t| t.question.trim()).filter(|q| !q.is_empty()).collect();
+    let asked = match &asked[..] {
+        [] => set.title.trim().to_string(),
+        [one] => one.to_string(),
+        all => all.iter().enumerate().map(|(i, q)| format!("{}. {q}", i + 1)).collect::<Vec<_>>().join("\n"),
+    };
+    if said.is_empty() || said == asked { asked } else { format!("{asked}\n\nIt came at the end of this message:\n{said}") }
+}
+
 /// A question at the end of a turn, for the 90/10 rule: what it asks (its
 /// questions, as the brain put them, and their options) and what each
 /// answer would do (the recommendations: their labels and the replies they
@@ -4095,6 +4109,15 @@ mod tests {
 
     /// A turn end that asks the user outright is theirs, never "asks nothing"
     /// (the eight of 14 Nov's audit, and the Android session's "Want me to do both?").
+    #[test]
+    fn a_question_is_told_whole_to_who_reads_its_answer() {
+        let mut set = text_set("t1", "web", "The film is done.\n\nPush it? And which font?", "");
+        set.tabs = ["Push it?", "Which font?"].iter().map(|q| Tab { question: q.to_string(), ..Default::default() }).collect();
+        let whole = asked_whole(&set);
+        assert!(whole.starts_with("1. Push it?\n2. Which font?\n\nIt came at the end of this message:\n") && whole.contains("The film is done."), "{whole}");
+        assert_eq!(asked_whole(&text_set("t1", "web", "Shall I deploy?", "")), "Shall I deploy?");
+    }
+
     #[test]
     fn a_message_that_asks_the_user_outright() {
         assert!(asks_directly("I can close 2, 3 and 4 now.\n\nThat's the herder-tower session's code (`t12w`), so I'd ask it to add one rather than edit its repo. Want me to do both?"));

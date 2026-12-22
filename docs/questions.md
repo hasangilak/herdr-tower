@@ -200,7 +200,9 @@ session: line, detail, options and the words behind them. With anything else
 in it, it gets another card, also when its session has one in like words, and
 the open one stays as the user read it. A question its session asks itself
 never takes its place either: both are cards, both are told, and an answer to
-the question that settles the raise too (a model reads that) closes it. One
+the question that settles the raise too closes it. A model reads that, with
+the question the answer was given to: a yes to "Merge PR #13?" is none to
+"Merge PR #12?". The same goes for words typed in the session's terminal. One
 about a session that has ended never joins a living session's card. A card has several sessions only
 when the tower opens it for all of them at once (a review its reviewer and its
 session don't agree on), or when towers raise one cause of the whole account

@@ -72,27 +72,44 @@ pub fn answers_question(name: &str, question: &str, users: &str, message: &str) 
     }
 }
 
-/// Whether `words`, which the user typed into a session's (`name`) own
-/// terminal, settle `card`: what the tower showed them about that session
-/// (its title, what it said, its answers). They did what it asked, decided
-/// it, or made it moot. Words about something else, or that only start on
-/// it, don't. One headless call, as `judge`'s.
-pub fn settles_card(name: &str, card: &str, words: &str) -> Result<bool> {
-    let prompt = format!(
-        "A tower that runs coding agents' terminal sessions showed the user a card about one session (\"{}\"), waiting for them. \
-         Then the user typed something into that session's own terminal.\n\
-         Decide whether what they typed settles the card: they say they did what it asked, they decide it, or they make it moot. \
-         Words about something else, a question back, or words that only start on it do NOT settle it. When unsure, they do NOT.\n\n\
-         <card>{}</card>\n<typed_in_the_session>{}</typed_in_the_session>\n\n\
-         Answer with JSON only, no other words: {{\"settles\": true}} or {{\"settles\": false}}.",
-        if name.is_empty() { "the session" } else { name },
-        clip(card, 3000),
-        clip(words, 2000)
-    );
-    let v: Value = crate::ticket::parse_reply(&ask(&prompt)?)?;
+/// Whether `words`, which the user wrote to a session (`name`), in its own
+/// terminal or as the answer on its question's card, settle `card`: what the
+/// tower showed them about that session (its title, what it said, its
+/// answers). They did what it asked, decided it, or made it moot. Words about
+/// something else, or that only start on it, don't. `asked`: the question the
+/// session had open then. One headless call, as `judge`'s.
+pub fn settles_card(name: &str, card: &str, asked: Option<&str>, words: &str) -> Result<bool> {
+    let v: Value = crate::ticket::parse_reply(&ask(&settles_prompt(name, card, asked, words))?)?;
     match v["settles"].as_bool() {
         Some(b) => Ok(b),
         None => bail!("the answer has no \"settles\""),
+    }
+}
+
+/// What the model is asked by `settles_card`. The session's question is part
+/// of it: a bare "Yes." to "Merge PR #13?" was read as a yes to the card
+/// "Merge PR #12?", every time.
+fn settles_prompt(name: &str, card: &str, asked: Option<&str>, words: &str) -> String {
+    let name = if name.is_empty() { "the session" } else { name };
+    let head = format!("A tower that runs coding agents' terminal sessions showed the user a card about one session (\"{name}\"), waiting for them. ");
+    let end = "Answer with JSON only, no other words: {\"settles\": true} or {\"settles\": false}.";
+    let (card, words) = (clip(card, 3000), clip(words, 2000));
+    match asked.map(str::trim).filter(|q| !q.is_empty()) {
+        Some(q) => format!(
+            "{head}The session also had a question of its own open. Then the user wrote something to that session.\n\
+             Decide whether what they wrote settles the card. Most likely it is the answer to the session's question: then read it together with that question, \
+             and see whether the card asks the very same thing, or whether the answer decides it or makes it moot. \
+             A card about another step, another thing, another place or the opposite is NOT settled by it, however alike it sounds, and also when the bare words would fit it. \
+             It also settles the card when the words themselves say that they did or decided what the card asks. When unsure, it is NOT settled.\n\n\
+             <card>{card}</card>\n<session_question>{}</session_question>\n<user_wrote>{words}</user_wrote>\n\n{end}",
+            clip(q, 3000)
+        ),
+        None => format!(
+            "{head}Then the user typed something into that session's own terminal.\n\
+             Decide whether what they typed settles the card: they say they did what it asked, they decide it, or they make it moot. \
+             Words about something else, a question back, or words that only start on it do NOT settle it. When unsure, they do NOT.\n\n\
+             <card>{card}</card>\n<typed_in_the_session>{words}</typed_in_the_session>\n\n{end}"
+        ),
     }
 }
 
@@ -262,6 +279,15 @@ mod tests {
     }
 
     #[test]
+    fn the_question_is_part_of_what_is_asked_about_a_card() {
+        let with = settles_prompt("web", "Merge PR #12?", Some("Merge PR #13?"), "Yes.");
+        for part in ["<card>Merge PR #12?</card>", "<session_question>Merge PR #13?</session_question>", "<user_wrote>Yes.</user_wrote>"] {
+            assert!(with.contains(part), "{with}");
+        }
+        assert!(!settles_prompt("web", "Merge PR #12?", Some(" "), "Yes.").contains("session_question"));
+    }
+
+    #[test]
     fn a_merge_note_is_covered_by_the_users_own_merged() {
         let note = "PR #787 (eyzhub/eyzflow) into dev was merged on GitHub.";
         assert_eq!(merged_note(note), Some(787));
@@ -360,8 +386,8 @@ mod live_card {
     #[ignore]
     fn settles_card_live() {
         let card = "Check 4 fresh search labels (group F) on the labelling page, about 2 minutes; your answers set the fresh real-query test for v3 and the 2.6B model\nGroup F: schimanski, pfaffen, pfaffer, thank. Page: the labelling page, chip F.\nAnswers: I will label them / Later";
-        let yes = super::settles_card("eyz search llm", card, "i labeled all").unwrap();
-        let no = super::settles_card("eyz search llm", card, "also rerun the v2 eval tonight").unwrap();
+        let yes = super::settles_card("eyz search llm", card, None, "i labeled all").unwrap();
+        let no = super::settles_card("eyz search llm", card, None, "also rerun the v2 eval tonight").unwrap();
         println!("SETTLES yes={yes} no={no}");
         assert!(yes && !no);
     }

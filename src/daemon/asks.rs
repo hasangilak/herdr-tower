@@ -1877,6 +1877,12 @@ impl Asks {
         });
     }
 
+    /// What the session at `address` asks now at the end of its turn, whole (`questions::asked_whole`).
+    pub fn open_question(&self, address: &str) -> Option<String> {
+        let i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        i.sets.iter().rev().find(|s| s.session == address && s.kind == "text" && s.status != "answered").map(questions::asked_whole)
+    }
+
     /// The user typed `words` into the session's own terminal (its prompt
     /// hook said so, and nothing the tower typed): a question the session
     /// asked at the end of its turn is answered with them; and a reply the
@@ -2665,7 +2671,7 @@ impl Asks {
         // it, as when they type in its terminal: the session got the answer once, and nothing sends
         // it again from a card left behind. (Never on the tower's own answer.)
         if by_user && let Some(d) = self.decisions.get() {
-            d.answered_its_question(&set.session, &set.name, &text);
+            d.answered_its_question(&set.session, &set.name, questions::asked_whole(set), &text);
         }
         let done = {
             let mut i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -5376,6 +5382,55 @@ mod tests {
             plan: &|_, _, _| unreachable!(),
         };
         d.answer_with(id, &json!({ "other": "Yes, go ahead" }), true, &carry).unwrap()
+    }
+
+    /// The user's answer to a session's question is weighed against each raise
+    /// about that session, and one it settles closes. What weighs it gets the
+    /// question too: a bare yes to "Merge PR #13?" was read as a yes to the
+    /// raise "Merge PR #12?", and that one was gone. The same for a yes typed in
+    /// the session's terminal while its question is open.
+    #[test]
+    fn an_answer_is_weighed_against_a_raise_together_with_its_question() {
+        for in_terminal in [false, true] {
+            for settles in [false, true] {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let tx = Mutex::new(tx);
+                let (a, _) = asks();
+                let mut d = super::super::decisions::Decisions::telling(a.shared.clone(), || crate::tell::Level::Decisions);
+                d.settles = Arc::new(move |_: &str, card: &str, asked: Option<&str>, words: &str| {
+                    tx.lock().unwrap().send((card.to_string(), asked.map(String::from), words.to_string())).unwrap();
+                    Ok(settles)
+                });
+                let mut a = a.with_decisions(d.clone());
+                a.types = Arc::new(|_: &str, _: &str| Ok(()));
+                a.status_of = Arc::new(|_: &str| SessionStatus::Idle);
+                turn_ends_on(&a, "tw-w1", "PR #13 renames the menu. Shall I merge PR #13 into dev?");
+                let question = cards(&d)[0]["id"].as_str().unwrap().to_string();
+                let raise = crate::decisions::Raise { space: Some("Shop".into()), who: Some(crate::decisions::Who::new("tw-w1", "web")), why: "direction".into(), text: "Take the old prices out with PR #12?".into(), by_tower: true, ..Default::default() };
+                let (card, ..) = d.raise(raise);
+                assert_eq!(cards(&d).len(), 2);
+                if in_terminal {
+                    d.typed_in("tw-w1", "web", a.open_question("tw-w1"), "Yes, go ahead");
+                } else {
+                    says_yes(&a, &d, &question);
+                }
+                let (read, asked, words) = rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+                assert_eq!((read.as_str(), words.as_str()), ("Take the old prices out with PR #12?", "Yes, go ahead"));
+                let asked = asked.expect("the question is read too");
+                assert!(asked.starts_with("Shall I merge PR #13 into dev?") && asked.contains("PR #13 renames the menu."), "{asked}");
+                // Settled: closed with where it was said. Not settled: it still waits for its own answer.
+                let state = || d.get(&card.id).unwrap().state;
+                for _ in 0..200 {
+                    if state() != crate::decisions::State::Open || !settles {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                assert_eq!(state() == crate::decisions::State::Open, !settles, "terminal: {in_terminal}");
+            }
+        }
+        // Nothing asked: the words alone, as before.
+        assert_eq!(asks().0.open_question("tw-w1"), None);
     }
 
     fn cards(d: &super::super::decisions::Decisions) -> Vec<serde_json::Value> {
