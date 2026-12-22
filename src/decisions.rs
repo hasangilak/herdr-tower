@@ -1159,6 +1159,15 @@ impl Decision {
     fn keyed(&self, key: &str) -> bool {
         self.key == key || words_key(&self.key) == key
     }
+
+    /// Whether a question (kept under `key`, shown as `title`) asks just what a
+    /// raise of `line` says: the line to the letter, and nothing else in its
+    /// message. (Anything less may be about something else: "step 4", "off"
+    /// for "on", "./shop" for "/shop".)
+    fn says_just(key: &str, title: &str, space: Option<&str>, line: &str) -> bool {
+        let words = words_key(key);
+        title.trim() == line.trim() && (words == turn_key(space, &crate::questions::what_it_asks(line)) || words == ask_key(space, line))
+    }
 }
 
 impl Raise {
@@ -1831,9 +1840,36 @@ impl Book {
                         }
                         None => self.add(d, now),
                     };
-                    // (A raise about the same session stays beside it, however alike: its
-                    // answer is for what the user read. An answer that settles both closes both,
-                    // `Decisions::answered_its_question`.)
+                    // A raise about just that session in the very same words, with nothing more to read:
+                    // the question is where it is answered, and what was told of the raise is told of it.
+                    // (Any other raise stays beside it, however alike: its answer is for what the user
+                    // read. An answer that settles both closes both, `Decisions::answered_its_question`.)
+                    let over: Vec<(String, bool)> = self
+                        .open
+                        .iter()
+                        .filter(|r| {
+                            matches!(r.kind, Kind::Raised | Kind::Choice)
+                                && r.key.starts_with("raise:")
+                                && r.full.trim().is_empty()
+                                && r.detail.trim().is_empty()
+                                && matches!(&r.sessions[..], [w] if w.address == a.who.address)
+                                && Decision::says_just(&a.key, &a.title, r.space.as_deref(), &r.title)
+                        })
+                        .map(|r| (r.id.clone(), r.told))
+                        .collect();
+                    if over.iter().any(|(_, told)| *told)
+                        && let Some(q) = self.open.iter_mut().find(|q| q.id == id)
+                    {
+                        q.told = true;
+                    }
+                    for (rid, _) in over {
+                        if self.close(&rid, State::Stopped, now).is_some()
+                            && let Some(c) = self.closed.iter_mut().rev().find(|c| c.id == rid)
+                        {
+                            c.answer = format!("asked in its session's own question {id}");
+                            ch.closed.push(c.clone());
+                        }
+                    }
                     seats.push((a, id.clone()));
                     ch.fresh.push(id);
                 }
@@ -2222,7 +2258,12 @@ impl Book {
             Some(key) => self.open.iter().position(|d| d.by_tower && d.keyed(key)),
             None => self.open.iter().position(|d| r.is(&who, d)),
         };
-        if let Some(i) = at.or_else(|| self.merge_card_of(&r, &who)) {
+        // Its session's own question says just that already, and the raise brings nothing more.
+        let asked = || {
+            let bare = account.is_none() && r.detail.trim().is_empty() && r.options.is_empty();
+            self.open.iter().position(|d| bare && d.kind.asks() && matches!((&d.sessions[..], &who[..]), ([x], [y]) if x.address == y.address) && Decision::says_just(&d.key, &d.title, r.space.as_deref(), &r.text))
+        };
+        if let Some(i) = at.or_else(|| self.merge_card_of(&r, &who)).or_else(asked) {
             let d = &mut self.open[i];
             d.count += 1;
             d.last_ms = now;
@@ -4755,15 +4796,17 @@ mod tests {
     }
 
     /// A raise and a question of its own session are two cards, each told,
-    /// whichever comes first and however alike they sound. The question took
+    /// whichever comes first and however alike they sound. Only in the very same
+    /// words, with nothing more in the raise, they are one, told once. The question took
     /// the raise's place when their lines were alike or both offered the same
     /// answer, and nothing was said: "try step 4" came silent in the place of
     /// "try step 3", and a deploy went away behind the name of a test page.
     /// (19 and 26 Nov the user answered the same thing on both cards: an answer
     /// that settles both closes both now, `Decisions::answered_its_question`.)
     #[test]
-    fn a_sessions_own_question_never_takes_a_raises_place() {
+    fn a_sessions_own_question_takes_a_raises_place_only_in_the_very_same_words() {
         let plain = |r: &'static str, q: &'static str| (r, q, "");
+        let same = "Please confirm the price list for the spring sale.";
         for (r, q, answer) in [
             plain("Please try step 3 of the checkout on your phone.", "Please try step 4 of the checkout on your phone."),
             plain("Please confirm that I switch the banner of the shop off.", "Please confirm that I switch the banner of the shop on."),
@@ -4771,14 +4814,21 @@ mod tests {
             // The question says what the raise didn't.
             plain("Shall I deploy to production?", "The orders migration fails on two tables.\n\nShall I deploy to production?"),
             plain("Ship only the menu to production, or all of dev?", "The shop's production release: ship only the menu, or all of dev?"),
+            // The words are the same, the signs aren't.
+            plain("Shall I delete ./shop?", "Shall I delete /shop?"),
+            plain("Shall I delete *.png?", "Shall I delete .png?"),
             // Both offer the same answer.
             ("Deploy the shop to production?", "Shall I rename the test page?", "Not yet, wait until I tell you."),
             ("The film is done: push it, and settle the font first?", "Push and publish the film?", "Keep the film local and unpushed for now; no PR."),
-            // The very same words: the raise can say more in its detail and its answers.
-            plain("Please confirm the price list for the spring sale.", "Please confirm the price list for the spring sale."),
+            // The very same words, and the raise has more to read (`detail`, below).
+            (same, same, "detail"),
+            // The very same words, and that is all: one card, told once.
+            plain(same, same),
         ] {
+            let (detail, answer) = if answer == "detail" { ("Two prices are below cost.", "") } else { ("", answer) };
+            let cards = if r == q && detail.is_empty() { 1 } else { 2 };
             let options = if answer.is_empty() { vec![] } else { vec![Opt { label: "Not now".into(), text: answer.into(), ..Default::default() }] };
-            let raise = Raise { space: Some("Shop".into()), who: who("t1"), why: "direction".into(), text: r.into(), detail: String::new(), options, by_tower: true };
+            let raise = Raise { space: Some("Shop".into()), who: who("t1"), why: "direction".into(), text: r.into(), detail: detail.into(), options, by_tower: true };
             let mut set = if answer.is_empty() && questions::waits_for_user(q).is_some() { waits("t1", "shop api", "Shop", q) } else { ends("t1", q) };
             if !answer.is_empty() {
                 set.recommendations = Some(vec![questions::TabRecs { tab: 0, options: vec![questions::Rec { label: "Not now".into(), why: String::new(), choice: json!({ "other": answer }) }] }]);
@@ -4793,13 +4843,13 @@ mod tests {
                         vec![raised.clone()]
                     } else {
                         let ch = b.sync_questions(&asked_all(std::slice::from_ref(&set)), &|_| State::Stopped, now);
-                        assert!(ch.closed.is_empty(), "{q}");
+                        assert_eq!(ch.closed.len(), usize::from(cards == 1 && raise_first && n == 1), "{q}");
                         ch.fresh
                     };
                     told += ids.iter().filter(|id| b.claim_told(id) == Some(true)).count();
                 }
-                assert_eq!((b.open.len(), told), (2, 2), "{r} / {q} (raise first: {raise_first})");
-                assert!(b.open.iter().any(|d| d.id == raised && d.title == r), "{r}");
+                assert_eq!((b.open.len(), told), (cards, cards), "{r} / {q} (raise first: {raise_first})");
+                assert!(cards == 1 || b.open.iter().any(|d| d.id == raised && d.title == r), "{r}");
             }
         }
     }
