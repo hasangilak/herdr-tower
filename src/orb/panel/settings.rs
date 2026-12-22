@@ -65,6 +65,15 @@ pub(super) fn auto_merge_line(on: bool) -> &'static str {
     }
 }
 
+/// What the driving switch means, in a line.
+pub(super) fn drive_line(on: bool) -> &'static str {
+    if on {
+        "When every session of a space has stopped short of its goal, its tower hands out the next step, until each thing that counts as done is shown. What only you can decide still comes to you. Stop a single space in its own view."
+    } else {
+        "Off: a space whose sessions have stopped waits for you. On, its tower hands out the next step toward its goal until it is met."
+    }
+}
+
 /// What a questions policy means, in a line.
 /// What the bug spaces' cap does.
 fn bug_cap_line(cap: u64) -> String {
@@ -201,6 +210,23 @@ impl Panel {
                 && let Some(full) = this.full.as_mut()
             {
                 full.auto_merge = None;
+            }
+        });
+    }
+
+    /// `tower drive on|off`: switched at once, and back if the tower refuses.
+    fn set_drive(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.running("drive") {
+            return;
+        }
+        if let Some(full) = self.full.as_mut() {
+            full.drive = Some(on);
+        }
+        self.run("drive", vec!["drive".into(), if on { "on" } else { "off" }.into()], cx, |this, result, _| {
+            if result.is_err()
+                && let Some(full) = this.full.as_mut()
+            {
+                full.drive = None;
             }
         });
     }
@@ -519,6 +545,25 @@ impl Panel {
             .collect(),
         );
 
+        // Goals: whether the tower drives each space until its goal is met.
+        let said_drive = self.tower.read(cx).s("drive").as_bool().unwrap_or(false);
+        if let Some(full) = self.full.as_mut()
+            && full.drive == Some(said_drive)
+        {
+            full.drive = None;
+        }
+        let drive_on = self.full.as_ref().and_then(|f| f.drive).unwrap_or(said_drive);
+        let goals = card(
+            "Goals",
+            vec![
+                seg().child(tg("drive", "Drive each space to its goal", drive_on).on_click(cx.listener(move |this, _, _, cx| this.set_drive(!drive_on, cx)))).into_any_element(),
+                para(drive_line(drive_on)),
+            ]
+            .into_iter()
+            .chain(self.said("drive"))
+            .collect(),
+        );
+
         // Sessions: whether the ones the tower starts keep a task list (step N of M).
         let said_todo = crate::config::todo_tools();
         if let Some(full) = self.full.as_mut()
@@ -679,7 +724,7 @@ impl Panel {
         // Two by two when the pane has room, else one under another.
         let cols = if self.full.as_ref().map(|f| f.pane_w).unwrap_or(900.0) >= super::window::TWO_COLS_W { 2 } else { 1 };
         let grid = |cards: Vec<AnyElement>| div().w_full().grid().grid_cols(cols).gap(px(12.0)).children(cards).into_any_element();
-        (head, vec![v_flex().w_full().gap(px(12.0)).child(grid(vec![tell, brain, voice, questions, scoring, prs, sessions, bugs, follow, behaviors])).child(phone).child(grid(vec![accounts, setups])).into_any_element()])
+        (head, vec![v_flex().w_full().gap(px(12.0)).child(grid(vec![tell, brain, voice, questions, scoring, prs, goals, sessions, bugs, follow, behaviors])).child(phone).child(grid(vec![accounts, setups])).into_any_element()])
     }
 }
 

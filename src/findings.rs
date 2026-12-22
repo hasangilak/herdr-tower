@@ -1966,6 +1966,17 @@ fn print_line(v: &Value) {
     }
 }
 
+/// Whether whoever runs this may start the paused line: anybody but a brain
+/// on a note of the tower's (the daemon knows its turns).
+fn may_play() -> bool {
+    let from = crate::peers::caller();
+    if from.is_none() || !crate::protocol::is_running() {
+        return true;
+    }
+    let ask = crate::protocol::Request::Drive { action: "may-play".into(), space: String::new(), item: None, text: String::new(), from };
+    crate::protocol::send(&ask).ok().and_then(|r| r.state).is_none_or(|v| v["may"].as_bool() != Some(false))
+}
+
 pub fn cmd(a: Args) -> Result<()> {
     let now = history::now_ms();
     let v = match a.action.as_str() {
@@ -2016,6 +2027,10 @@ pub fn cmd(a: Args) -> Result<()> {
         // The user's: no bug space opens by itself while it is paused.
         "pause" | "play" | "resume" => {
             let on = a.action == "pause";
+            // Started again by the user's word only: a tower on a note of its own (driving a space, say) may not.
+            if !on && !may_play() {
+                bail!("the user paused the bug queue: it starts again on their word only, and this turn isn't theirs");
+            }
             let changed = update_at(&path(), |b| set_paused(b, on, now));
             let b = load_from(&path());
             let n = line(&b).len();

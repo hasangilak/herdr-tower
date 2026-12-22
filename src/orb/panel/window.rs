@@ -176,6 +176,8 @@ pub(super) struct FullUi {
     pub voice: Option<String>,
     /// Auto-merge of PRs into dev, as just switched here, until the state says it too.
     pub auto_merge: Option<bool>,
+    /// Driving spaces to their goals, as just switched here, until the state says it too.
+    pub drive: Option<bool>,
     /// Task lists for the sessions the tower starts, as just switched here (until config.toml says it too).
     pub todo_tools: Option<bool>,
     /// The scoring preset just picked here (until config.toml says it too).
@@ -261,6 +263,7 @@ impl FullUi {
             record: vec![],
             tell: None,
             auto_merge: None,
+            drive: None,
             todo_tools: None,
             scoring: None,
             bug_cap: None,

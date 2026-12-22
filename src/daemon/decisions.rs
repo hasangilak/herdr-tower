@@ -434,6 +434,13 @@ impl Decisions {
         lock(&self.book).open.iter().filter(|d| d.kind == decisions::Kind::Merge).map(|d| (d.id.clone(), d.space.clone(), d.prs.iter().map(|p| (p.repo.clone(), p.number)).collect())).collect()
     }
 
+    /// What waits for the user in `space`, or on a session of it (`here`):
+    /// each open decision's id and title, those on hold too.
+    pub fn waiting_in(&self, space: &str, here: &[&str]) -> Vec<(String, String)> {
+        let b = lock(&self.book);
+        b.open.iter().filter(|d| d.in_space(space) || d.sessions.iter().any(|w| here.contains(&w.address.as_str()))).map(|d| (d.id.clone(), d.title.clone())).collect()
+    }
+
     /// `tower raise`: the decision it is, as it stands, and whether the user
     /// is told now (the first time; every time while the tower tells everything).
     pub fn raise(&self, r: Raise) -> (Raised, Decision, bool) {

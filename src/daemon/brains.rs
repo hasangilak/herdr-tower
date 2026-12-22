@@ -245,6 +245,16 @@ pub fn note(space: Option<&str>, text: &str, record: bool) -> Result<()> {
     }
 }
 
+/// Hands a note to the space's own tower, and to no other: it is that
+/// tower's to act on (`crate::drive`).
+pub fn note_own(space: &str, text: &str) -> Result<()> {
+    let to = target(Some(space));
+    if to.space.is_none() {
+        anyhow::bail!("{space} has no tower of its own that can take it now");
+    }
+    brain::note_to(&to, text, true)
+}
+
 /// The words the main brain gets when a space's own can't take what was
 /// asked there: the space is named in front (as the panel did it before
 /// spaces had towers).
@@ -386,7 +396,9 @@ impl Brains {
         // A daemon that tests the tower beside the real one keeps its hands
         // off the real tower's brains: it knows none, starts and stops
         // none, and everything of its own goes to its own main brain.
-        if !super::watch::test_daemon() {
+        // (`HERDER_TOWER_TEST_BRAINS=1`: a tower of its own for each of its
+        // test spaces. Only those run from its folders are its: `brains::is_ours`.)
+        if !super::watch::test_daemon() || std::env::var_os("HERDER_TOWER_TEST_BRAINS").is_some_and(|v| v == "1") {
             let _ = RUNNING.set(b.clone());
         }
         b.publish();

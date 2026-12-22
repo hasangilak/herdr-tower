@@ -762,7 +762,7 @@ mod tests {
             assert!(text.contains("tower hold <id> --reason") && text.contains("tower unhold <id>") && text.contains("never dismiss it"));
         }
         // A quiet level: the tower's own decisions aren't raised again, and a session's message to the brain is a note.
-        assert!(quiet.contains("never raise what the tower put there itself") && quiet.contains("`[watch]`, `[queue]`, `[agenda]`, `[session]` or `[space]` note"));
+        assert!(quiet.contains("never raise what the tower put there itself") && quiet.contains("`[watch]`, `[queue]`, `[agenda]`, `[session]`, `[space]` or `[drive]` note"));
         assert!(quiet.contains("Messages that start with `[session]` come from a session that wrote to you"));
         assert!(!loud.contains("come from a session that wrote to you"), "telling everything, a session's instruction to the brain is handled as it was");
         assert!(loud.contains("Messages that start with `[session]` come from another tower handing you something"), "one tower writes to another at every level");

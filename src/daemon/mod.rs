@@ -10,6 +10,7 @@ mod book;
 pub mod claude_code;
 pub mod decisions;
 mod desk;
+pub mod drive;
 pub mod failover;
 pub mod goals;
 pub mod herdr;
@@ -1209,6 +1210,22 @@ impl Daemon {
                     Err(e) => Response::err(format!("{e:#}")),
                 };
             }
+            Request::Drive { action, space, item, text, from } => {
+                // The bug queue the user paused is started by their word only: not by a brain on a note.
+                if action == "may-play" {
+                    let note = Self::brain_tag(from.as_deref(), None).is_some_and(|t| t.brain.is_some() && t.relay);
+                    return Response { ok: true, error: None, state: Some(serde_json::json!({ "may": !note })) };
+                }
+                return match self.missions.driver().request(&action, &space, item, &text, session_of(from.as_deref()).as_deref(), crate::history::now_ms()) {
+                    Ok(v) => {
+                        if action != "status" {
+                            missions::kick();
+                        }
+                        Response { ok: true, error: None, state: Some(v) }
+                    }
+                    Err(e) => Response::err(format!("{e:#}")),
+                };
+            }
             Request::HoldPr { pr, words, go, from } => {
                 return match hold_pr(&self.prs, &pr, &words, go, from.as_deref(), session_of(from.as_deref()).as_deref()) {
                     Ok(v) => {
@@ -1269,6 +1286,9 @@ impl Daemon {
                 };
             }
             Request::Queue { action, session, text, id, after, start, tag, from } => {
+                if let Some(why) = Some(action.as_str()).filter(|a| matches!(*a, "add" | "start")).and_then(|a| self.refused_step(from.as_deref(), tag.as_ref(), if a == "start" { "" } else { &session }, &text)) {
+                    return Response::err(why);
+                }
                 if action == "start" {
                     return match self.sendq.add_start(&session, &text, &start, &after) {
                         Ok(id) => {
@@ -1587,7 +1607,29 @@ impl Daemon {
         if queue_id == 0 {
             return None;
         }
+        // What a brain hands out on a note of the tower's is the space's next step (`crate::drive`).
+        if let Some(space) = tag.as_ref().and_then(|t| Self::step_space(t, session)) {
+            self.missions.driver().handed(&space, text, session, name, crate::history::now_ms());
+        }
         self.agendas.register(crate::agenda::Reg { queue_id, session: session.into(), name: name.into(), text: text.into(), tag: tag.unwrap_or_default(), session_space: None })
+    }
+
+    /// The space `tag`'s work is a step of: a brain's, on a note of the
+    /// tower's, for a session of a space (or one it starts in its own). None:
+    /// the user's own words, or a session's.
+    fn step_space(tag: &crate::agenda::Tag, session: &str) -> Option<String> {
+        if tag.brain.is_none() || !tag.relay {
+            return None;
+        }
+        let of = || crate::hc::get(session).as_ref().and_then(crate::spaces::space_of);
+        Some(session).filter(|s| !s.is_empty()).and_then(|_| of()).or_else(|| tag.space.clone()).or_else(|| tag.brain_space.clone())
+    }
+
+    /// Why a brain's instruction isn't sent: the same step a third time with nothing moved.
+    fn refused_step(&self, from: Option<&str>, tag: Option<&crate::agenda::Tag>, session: &str, text: &str) -> Option<String> {
+        let tag = Self::brain_tag(from, tag.cloned())?;
+        let space = Self::step_space(&tag, session)?;
+        self.missions.driver().refuses(&space, text).err()
     }
 
     /// Who ran it, when a brain did (`from`: its terminal): which brain, its

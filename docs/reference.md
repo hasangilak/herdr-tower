@@ -1324,6 +1324,9 @@ tower missions                       # every open space as a mission: goal, stat
 tower spaces [--all]                 # every space: focus, goal, state, unread news, sessions (--all: archived and closed ones too)
 tower space goal <space> ["<goal>"] [--done-when "<…>"] [--by you]   # what a space is for and what counts as done (no goal: shows it; "": clears it)
 tower space goal-request <space> "<words>" [--dry-run]   # weigh words as your request there: the goal follows when they add scope
+tower drive on|off|status [<space>]  # the tower drives each space with a goal until it is met (on by default); how each stands, and what holds it
+tower drive stop <space> "<your words>" | go <space>   # not this one, until you say go
+tower drive met <space> <number> "<evidence>" | done <space> "<one line>" | wait <space>   # its tower's answers: a done-when is shown, the goal is met, all that is left waits for you
 tower space standing <space> on|off  # a space you keep: never ready, never closed by the tower, no worktrees
 tower space report <space> "<text>"  # its closing report (the brain writes it when the space is ready)
 tower space close <space> [--force]  # end its sessions, remove its clean worktrees, archive it
@@ -1584,6 +1587,9 @@ for **Herdr Core**, because the voice runs in a Herdr terminal.
   `HERDER_TOWER_STATE` path for its socket, `HERDER_TOWER_DATA`, and
   `HERDER_TOWER_BRAIN` naming a terminal that doesn't exist) handles only
   test sessions, so the two never answer, announce or report the same one.
+  It starts no brains, unless `HERDER_TOWER_TEST_BRAINS=1`: then each of
+  its test spaces gets a tower of its own, run from its own
+  `HERDER_TOWER_HOME` and told its state, data and binary.
   Give it a config with `talk_key = "off"`, `[lan] enabled = false` and the
   alerts off. Commands that make or close spaces and worktrees (`tower
   launch`, `tower start --space`, `tower space close`) can be tried against

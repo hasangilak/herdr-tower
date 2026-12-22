@@ -183,6 +183,9 @@ pub struct Mission {
     /// source and placed right after it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub spun_from: Option<String>,
+    /// How the tower drives it to its goal (`crate::drive`).
+    #[serde(skip_serializing_if = "crate::drive::Drive::is_empty")]
+    pub drive: crate::drive::Drive,
 }
 
 /// One version of a space's goal: what it became, when, and what made it so.
@@ -252,6 +255,7 @@ impl Default for Mission {
             chat: false,
             goal_cleared: false,
             spun_from: None,
+            drive: Default::default(),
         }
     }
 }
@@ -273,6 +277,8 @@ impl Mission {
             chat: self.chat,
             goal_cleared: self.goal_cleared,
             spun_from: self.spun_from.take(),
+            // The user's stop is kept until they say go.
+            drive: crate::drive::Drive { stopped: self.drive.stopped.take(), ..Default::default() },
             ..Mission::born(now)
         };
     }
@@ -406,6 +412,8 @@ pub struct Facts {
     /// Its open PRs (by its name, or made by one of its sessions): under
     /// review, its checks running, or waiting for the user's merge.
     pub prs: usize,
+    /// The tower drives it (`crate::drive`: on, not muted, a tower of its own).
+    pub driven: bool,
 }
 
 impl Facts {
@@ -443,7 +451,8 @@ pub fn step(s: &mut Spaces, facts: &BTreeMap<String, Facts>, now: u64, auto_clos
     let mut out = vec![];
     for name in names {
         let f = facts.get(&name).cloned().unwrap_or_default();
-        let has_goal = !goal_of(s, &name).is_empty();
+        let goal = goal_of(s, &name).to_string();
+        let has_goal = !goal.is_empty();
         // Kept under another spelling of its name ("sandbox", before "Sandbox" was there): kept still.
         let kept = !s.missions.contains_key(&name) && s.missions.iter().any(|(k, m)| m.standing && k.trim().eq_ignore_ascii_case(name.trim()));
         let m = s.missions.entry(name.clone()).or_insert_with(|| Mission { standing: kept, ..Mission::born(now) });
@@ -492,13 +501,19 @@ pub fn step(s: &mut Spaces, facts: &BTreeMap<String, Facts>, now: u64, auto_clos
         // A session at work (or waiting on the user) there: not finished, whatever its requests say.
         let settled = f.settled() && !f.sessions.iter().any(SessionStatus::passing);
         let may_end = m.may_end(has_goal);
+        // Driven, what counts as done has to be shown before it is ready: its
+        // requests being finished is when the next step is due, not the end.
+        // (One that is ready stays so, unless its goal was met and has been
+        // changed since: then there is more to do.)
+        let met = m.drive.is_finished(&goal, &m.done_when);
+        let short = f.driven && !m.done_when.trim().is_empty() && !met;
         match m.state {
-            State::Open if may_end && settled && f.finished_requests > 0 => {
+            State::Open if may_end && settled && !short && (f.finished_requests > 0 || met) => {
                 m.state = State::Ready;
                 m.ready_since_ms = Some(now);
                 out.push(Effect::Ready(name.clone()));
             }
-            State::Ready if !(may_end && settled) => {
+            State::Ready if !(may_end && settled) || (short && m.drive.finished.is_some()) => {
                 m.state = State::Open;
                 (m.ready_since_ms, m.idle_since_ms, m.wait_until_ms) = (None, None, None);
                 // Its report stays, and so does the ask: a question or a small

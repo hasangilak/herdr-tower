@@ -82,6 +82,8 @@ pub struct Missions {
     fixes: Arc<dyn Fn() -> (crate::findings::Book, Vec<crate::prs::Pr>) + Send + Sync>,
     /// `[findings] close_when_merged`, as the config reads now (tests: on, unless turned off).
     close_on: Arc<AtomicBool>,
+    /// Each space with a goal driven to it (`crate::drive`).
+    driver: super::drive::Driver,
 }
 
 /// The bug spaces whose fix is merged (`crate::merged`), look after look.
@@ -168,6 +170,11 @@ pub fn kick() {
     }
 }
 
+/// What drives the spaces (None: the daemon isn't up).
+pub fn driver() -> Option<super::drive::Driver> {
+    RUNNING.get().map(|m| m.driver.clone())
+}
+
 /// A PR was merged: the next look comes now, and says what it finds of
 /// the PR's space, should it be a bug space (`Missions::close_merged`).
 pub fn merged(pr: &crate::prs::Pr) {
@@ -192,6 +199,7 @@ fn record(space: &str, status: &str, text: String) {
 impl Missions {
     pub fn new(shared: Shared, decisions: super::decisions::Decisions, agendas: super::agendas::Agendas, tell: impl Fn(crate::agenda::Note) + Send + Sync + 'static) -> Missions {
         Missions {
+            driver: super::drive::Driver::new(crate::config::ui_dir(), Arc::new(super::drive::Live { decisions: decisions.clone() })),
             shared,
             decisions,
             agendas,
@@ -232,6 +240,17 @@ impl Missions {
     ) -> Missions {
         (self.fixes, self.close) = (Arc::new(fixes), Arc::new(close));
         self
+    }
+
+    /// Driven by `d` (tests).
+    #[cfg(test)]
+    pub fn with_driver(mut self, d: super::drive::Driver) -> Missions {
+        self.driver = d;
+        self
+    }
+
+    pub fn driver(&self) -> &super::drive::Driver {
+        &self.driver
     }
 
     /// With the line run by `f` (tests).
@@ -379,12 +398,17 @@ impl Missions {
         // The first look of this run, or the first in a while (the Mac slept, Herdr
         // couldn't be asked, the clock moved): what wasn't watched isn't a space left alone.
         let away = asked && missions::was_away(lock(&self.looked).replace(now), now);
+        // (Tests drive only with a driver of their own.)
+        let drives = self.driver.settings().enabled;
         let effects = match asked {
             true => spaces::update_in(ui, |s| {
                 if away {
                     missions::after_away(s, now, auto_close_hours);
                 }
-                let facts = src.facts(s);
+                let mut facts = src.facts(s);
+                for (name, f) in facts.iter_mut() {
+                    f.driven = drives && !spaces::muted_in(s, name) && towers.keys().any(|t| t.eq_ignore_ascii_case(name));
+                }
                 missions::step(s, &facts, now, auto_close_hours)
             }),
             false => vec![],
@@ -401,9 +425,36 @@ impl Missions {
         for (name, _) in s.missions.iter().filter(|(_, m)| m.state == State::Closed || m.archived_ms.is_some()) {
             self.decisions.space_over(name, true);
         }
+        // Those that stopped short of their goal: their tower is asked for the next step.
+        if asked {
+            let all = crate::prs::daemon().map(|p| p.list()).unwrap_or_default();
+            let closing: BTreeSet<String> = lock(&self.merged).since.keys().cloned().collect();
+            let accounts = self.shared.with(|s| s.accounts.clone());
+            let waits = |space: &str, here: &[&str]| self.decisions.waiting_in(space, here);
+            self.driver.look(&super::drive::Look {
+                sessions: &sessions,
+                towers: &towers,
+                queued: &waiting,
+                ledger: &ledger,
+                plans: &plans,
+                prs: &all,
+                auto_merge: !cfg!(test) && crate::config::Config::live().prs.auto_merge,
+                waits: &waits,
+                closing: &closing,
+                near: super::drive::near(&accounts, self.driver.settings().usage_stop, now),
+                bugs_paused: !cfg!(test) && crate::findings::load_from(&crate::findings::path()).paused,
+                act: !away,
+                now,
+            });
+        }
         // As it stands after all that.
         let decisions = self.shared.with(|s| s.decisions.clone());
         let mut view = missions::view(&s, &Sources { decisions: &decisions, ..src });
+        for m in view["spaces"].as_array_mut().into_iter().flatten() {
+            if let Some(d) = m["name"].as_str().and_then(|n| self.driver.view(&s, n)) {
+                m["drive"] = d;
+            }
+        }
         // Where each space and session is at, in a few sentences.
         self.brief(&mut view, &ledger, &decisions, now);
         // The bug spaces' line: its first opens when there has been room a while
@@ -414,7 +465,7 @@ impl Missions {
         if let Some(line) = crate::findings::line_now() {
             view["findings"] = line;
         }
-        self.shared.update(|st| st.missions = view.clone());
+        self.shared.update(|st| (st.missions, st.drive) = (view.clone(), drives));
         // A bug space whose fix is merged, nothing at work or waiting there: closed (one a look).
         if asked && !away {
             self.close_merged(&sessions, ui, now);
@@ -679,6 +730,31 @@ mod tests {
 
     fn seen(space: &str, address: &str, status: &str) -> Seen {
         Seen { space: space.into(), address: address.into(), name: address.into(), status: status.into(), ..Default::default() }
+    }
+
+    /// 22 Dec: a space was ready the moment its one request was finished, though what counts as
+    /// done wasn't met. Driven, it is ready once each done-when is shown; one that was ready stays so.
+    #[test]
+    fn a_driven_space_is_ready_only_once_its_done_when_is_shown() {
+        let mut s = spaces::Spaces::default();
+        missions::goal_by(&mut s, "shop", Some("Gift cards"), Some("They pay an order"), &missions::Change::by("you"), 1_000);
+        let facts = |driven: bool, finished: usize| BTreeMap::from([("shop".to_string(), missions::Facts { sessions: vec![crate::hc::SessionStatus::Done], finished_requests: finished, driven, ..Default::default() })]);
+        let state = |s: &spaces::Spaces| s.missions["shop"].state;
+        missions::step(&mut s, &facts(true, 1), 2_000, 24);
+        assert_eq!(state(&s), State::Open, "its request is finished, its goal isn't");
+        s.missions.get_mut("shop").unwrap().drive.finish("Gift cards", "They pay an order", "order 12 paid with one", &[], 3_000).unwrap();
+        missions::step(&mut s, &facts(true, 0), 3_000, 24);
+        assert_eq!(state(&s), State::Ready, "shown to be met, with no request of its own");
+        // Its goal is asked for more: open again, and driven. Not driven (off, muted, no tower): as it always was.
+        missions::goal_by(&mut s, "shop", None, Some("They pay an order; refunds work"), &missions::Change::by("you"), 4_000);
+        missions::step(&mut s, &facts(true, 1), 4_000, 24);
+        assert_eq!(state(&s), State::Open);
+        missions::step(&mut s, &facts(false, 1), 5_000, 24);
+        assert_eq!(state(&s), State::Ready);
+        // One that was ready before the tower drove (nothing said its goal was met) stays ready.
+        s.missions.get_mut("shop").unwrap().drive = Default::default();
+        missions::step(&mut s, &facts(true, 0), 6_000, 24);
+        assert_eq!(state(&s), State::Ready);
     }
 
     fn pr(n: u64, session: &str, space: &str) -> crate::prs::Pr {

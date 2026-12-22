@@ -127,7 +127,12 @@ pub fn launch_space(space: &str, mission: &serde_json::Value, cfg: &Config) -> R
     let (dir, _) = crate::brains::write_space_files(space, mission)?;
     let dir = dir.display().to_string();
     let tower = config::tower_bin().display().to_string();
-    let argv = on_available_account(crate::brains::argv(&cfg.brain, &name, &dir, &tower, cfg)?);
+    let mut argv = on_available_account(crate::brains::argv(&cfg.brain, &name, &dir, &tower, cfg)?);
+    // A tower run beside the real one: what its brain runs reaches that one, not the real one.
+    let env = crate::plans::tower_env();
+    if !env.is_empty() {
+        argv = std::iter::once("env".to_string()).chain(env.iter().map(|(k, v)| format!("{k}={v}"))).chain(argv).collect();
+    }
     run(&name, &dir, &argv, &[format!("{}={space}", crate::brains::LABEL_SPACE)])
 }
 
@@ -413,12 +418,16 @@ pub fn is_note_prompt(text: &str) -> bool {
 }
 
 /// What a note starts with (`[space]`: a space is ready to close and wants
-/// its closing report, see `missions`).
-const NOTE_TAGS: [&str; 5] = ["[watch]", "[queue]", "[agenda]", "[session]", "[space]"];
+/// its closing report, see `missions`; `[drive]`: one that stopped short of
+/// its goal, see `drive`).
+const NOTE_TAGS: [&str; 6] = ["[watch]", "[queue]", "[agenda]", "[session]", "[space]", crate::drive::TAG];
 
 /// The session a note is about: the first address in it (`t5`, `vps/t2`).
-/// None for a note about no one session.
+/// None for a note about no one session (`[drive]`: about its whole space).
 pub fn note_session(prompt: &str) -> Option<String> {
+    if prompt.contains(crate::drive::TAG) {
+        return None;
+    }
     let start = NOTE_TAGS.iter().filter_map(|tag| prompt.find(tag).map(|i| i + tag.len())).min()?;
     prompt[start..]
         .split_whitespace()

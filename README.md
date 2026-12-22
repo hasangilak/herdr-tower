@@ -153,6 +153,11 @@ Every PR a space's sessions open is followed through to production:
   data, infrastructure, auth, a confirmed break, a PR you hold, and every
   merge into main or prod stay yours. A PR whose
   conflicts its session can't resolve comes back to you.
+- The tower **drives** each space to its goal: when its sessions stop short
+  of it, the space's own tower hands out the next step, until each thing
+  that counts as done is shown with evidence. It asks you only what you
+  alone can decide. `tower drive stop <space>` holds one space, `tower
+  drive off` all of them.
 - The **release track** shows where each change stands, repo by repo: open,
   on dev, on prod.
 
@@ -216,7 +221,7 @@ The brain uses the same commands you do. `tower <command> --help` says more.
 
 | | |
 |---|---|
-| Spaces | `launch "<goal>"`, `plan`, `space goal/close/resolve`, `spaces`, `missions`, `brief`, `setups`, `focus`, `digest` |
+| Spaces | `launch "<goal>"`, `plan`, `drive`, `space goal/close/resolve`, `spaces`, `missions`, `brief`, `setups`, `focus`, `digest` |
 | Sessions | `start`, `dispatch`, `queue`, `agents`, `sessions`, `progress`, `thread`, `introduce`, `show`, `reopen` |
 | Work | `agenda`, `job-running`, `history`, `summary`, `screenshot`, `screenshots` |
 | Decisions | `decisions`, `answer`, `hold`, `unhold`, `dismiss`, `questions`, `policy`, `raise`, `undo`, `acts` |
@@ -241,6 +246,7 @@ picks up a change). The main settings:
 | `[sessions] introduce`, `todo_tools` | Sessions in a space introduced to each other; a task list for the sessions it starts |
 | `[queue]`, `[agenda]` | Delivering to busy sessions, re-trying failed tasks |
 | `[prs] auto_merge` | The tower merges reviewed PRs into dev itself (on) |
+| `[drive] enabled`, `notes_per_day`, `usage_stop` | The tower drives each space to its goal (on); how often a day it asks a space's tower for the next step (24), and how full an account's limit may be before it holds (90 %) |
 | `[lan]` | The phone API (off until `tower phone enable`) |
 | `voice`, `mode`, `talk_key`, `wake_words`, `language` | How it speaks and hears |
 

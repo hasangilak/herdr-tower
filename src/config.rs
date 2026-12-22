@@ -178,6 +178,8 @@ pub struct Config {
     pub brains: Brains,
     /// The PRs sessions open (`[prs]`): whether the tower merges low-risk ones into dev itself.
     pub prs: PrsCfg,
+    /// The tower drives each space with a goal until it is met (`[drive]`, `tower drive`, `crate::drive`): on by default.
+    pub drive: crate::drive::Settings,
     /// YouTrack tickets for the PRs sessions open (`[youtrack]`, `tower youtrack`): off unless turned on.
     pub youtrack: YoutrackCfg,
     /// The spaces bugs found off a goal are spun out to (`[findings]`): how
@@ -555,6 +557,7 @@ impl Default for Config {
             queue: Queue::default(),
             brains: Brains::default(),
             prs: PrsCfg::default(),
+            drive: Default::default(),
             youtrack: YoutrackCfg::default(),
             findings: FindingsCfg::default(),
             claude_code: ClaudeCodeCfg::default(),
@@ -708,8 +711,12 @@ impl Config {
             }
             Err(e) => {
                 eprintln!("[config] {e:#}; keeping the settings as they last read");
-                // Never read yet: the defaults, but nothing is merged on a setting that couldn't be read.
-                last.clone().unwrap_or_else(|| Config { prs: PrsCfg { auto_merge: false, ..Default::default() }, ..Default::default() })
+                // Never read yet: the defaults, but nothing is merged nor driven on a setting that couldn't be read.
+                last.clone().unwrap_or_else(|| Config {
+                    prs: PrsCfg { auto_merge: false, ..Default::default() },
+                    drive: crate::drive::Settings { enabled: false, ..Default::default() },
+                    ..Default::default()
+                })
             }
         }
     }
@@ -893,6 +900,15 @@ mod tests {
     }
 
     /// On unless turned off, under the name it had before too; the new name wins.
+    #[test]
+    fn driving_is_on_by_default_and_off_when_the_settings_never_read() {
+        let of = |t: &str| Config::from_text(t).unwrap().drive;
+        assert!(of("").enabled && of("").notes_per_day > 0);
+        assert!(!of(&with_table_key("", "drive", "enabled", "false")).enabled);
+        assert_eq!(of("[drive]\nnotes_per_day = 5\nusage_stop = 80.0\n").notes_per_day, 5);
+        assert!(!Config::kept(Err(anyhow::anyhow!("no")), &mut None).drive.enabled);
+    }
+
     #[test]
     fn auto_merge_is_on_by_default_and_an_old_off_stays_off() {
         let on = |t: &str| Config::from_text(t).unwrap().prs.auto_merge;

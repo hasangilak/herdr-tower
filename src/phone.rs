@@ -506,7 +506,11 @@ fn daemon(action: &str, arg: &str) -> Result<Value> {
 }
 
 pub fn ago(ms: u64) -> String {
-    let s = crate::history::now_ms().saturating_sub(ms) / 1000;
+    ago_from(ms, crate::history::now_ms())
+}
+
+pub fn ago_from(ms: u64, now: u64) -> String {
+    let s = now.saturating_sub(ms) / 1000;
     match s {
         0..60 => "just now".into(),
         60..3600 => format!("{} min ago", s / 60),

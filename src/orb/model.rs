@@ -796,6 +796,51 @@ pub struct Mission {
     pub active: Option<crate::active::Active>,
     /// Where it is at, in a few sentences (`crate::briefs`).
     pub brief: Option<crate::briefs::SpaceBrief>,
+    /// How the tower drives it to its goal (`crate::drive::view`; none where it doesn't).
+    pub drive: Option<Driving>,
+}
+
+/// How the tower drives a space (`missions[].drive`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Driving {
+    /// `driving`, `yours` (it waits for the user), `stopped` (by the user), `held` or `finished`.
+    pub state: String,
+    pub line: String,
+    /// The latest step its tower handed out, to whom and when.
+    pub next: Option<String>,
+    pub next_to: Option<String>,
+    pub next_ms: Option<u64>,
+    /// Each done-when, and what shows it.
+    pub items: Vec<DoneWhen>,
+    /// `finished`: what was reached, in its tower's words.
+    pub words: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DoneWhen {
+    pub text: String,
+    pub met: bool,
+    pub evidence: Option<String>,
+}
+
+impl Driving {
+    /// The card's head: what the tower does about the goal now.
+    pub fn title(&self) -> &'static str {
+        match self.state.as_str() {
+            "yours" => "The tower waits for you",
+            "stopped" => "Not driven: you stopped it",
+            "held" => "The tower holds the next step",
+            "finished" => "The goal is met",
+            _ => "The tower is driving",
+        }
+    }
+
+    /// The user can stop it, or (stopped, stuck, or said to be met) send it on.
+    pub fn can_stop(&self) -> bool {
+        matches!(self.state.as_str(), "driving" | "held" | "yours")
+    }
 }
 
 impl Mission {

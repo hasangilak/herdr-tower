@@ -935,7 +935,8 @@ state say it without waiting for the next look.
   spaces`, `tower missions` and `state.json`; its merges close then.
 - **ready**: it has a goal, isn't standing, has at least one request
   (agenda) finished since the mission began and its goal was set, no
-  unfinished one, and no open decision. The daemon
+  unfinished one, and no open decision. A space the tower drives (below)
+  is ready only once each of its done-whens is shown. The daemon
   then asks the brain once for a closing report, in a note: `[space]
   "<name>" looks finished: … Write its closing report now …: tower space
   report "<name>" "<the report>"`. `[space]` is a note tag
@@ -953,6 +954,58 @@ state say it without waiting for the next look.
 - A space with **no goal** is not a mission yet: it is never ready, so the
   tower never closes it, and its sessions get no worktrees (step 10). It
   is listed with the others (`goal: ""`), goes quiet and is archived.
+
+### Driving
+
+`[drive] enabled` (on by default; `tower drive on|off`, Settings → Goals;
+`drive` in `state.json`). Each look of the missions (about every 20 s)
+gathers, for every open space with a goal, what is moving there and what is
+left (`daemon/drive.rs`); the rules are in `drive.rs`. When every session
+is idle or done, nothing moves, and that has held for 90 s, the space's own
+tower gets one `[drive]` note: the goal, each done-when with its state and
+evidence, what each session last said is left, what is open there, and what
+waits for the user. It answers by handing out a step, by raising a
+question, or with `tower drive met` / `done` / `wait`.
+
+- **Moving** (no note): an instruction on its way, a task queued or
+  running, a job in the background, a PR under review, in CI or about to be
+  merged by the tower (for 2 hours of the same wait, then it is "left"),
+  checks a merged PR runs on dev.
+- **Never**: a space that is standing, muted, ready, quiet, closed or about
+  to be closed; one with no goal, or with no tower of its own (`[brains]
+  per_space` off); one the user stopped, by `tower drive stop`, the view's
+  button, a plain "stop"/"pause" typed in the space, or Esc in one of its
+  sessions. Their words are kept, and it stays stopped until "go".
+- **Waiting for the user**: with `tower drive wait`, no note until one of
+  the decisions open there is answered.
+- **The same step** handed out twice with nothing moved since is refused
+  the third time and raised to the user, once. Four different steps with
+  nothing moved are raised too. "Moved" is a done-when shown, a PR opened,
+  pushed to, merged or with a check passed, a plan's stage done, or the
+  step's own task verified.
+- **The cap**: `notes_per_day` (24) a space. None while any account is at
+  `usage_stop` (90) percent of its 5-hour or weekly limit, or out of usage.
+- **The paused bug queue** stays paused: `tower finding play` is refused to
+  a tower on a note.
+- A note not answered is sent again after 15 minutes. One the space's tower
+  can't take isn't counted, and never goes to the main tower.
+
+A step is what the space's tower queues or starts on such a note; the
+latest is shown in the space's view as the next step. `tower drive done` is
+refused while a done-when isn't shown or anything there is still open. When
+the goal or its done-when changes, it is driven again.
+
+In `spaces.json` a mission keeps it as `drive`; in `missions` of
+`state.json` it reads:
+
+```
+"drive": { "state": "driving" | "yours" | "stopped" | "held" | "finished",
+           "line": why, in a sentence,
+           "next", "next_to", "next_ms": the latest step, or null,
+           "items": [ { "text", "met": bool, "evidence" or null } ],
+           "words": what was reached, or null,
+           "notes_today": n, "notes_per_day": n }     // absent where it isn't driven
+```
 
 A "live session" is an agent session (Claude Code, Codex) in the space:
 not a plain program, not a brain (`tower`, `tower-…`), not `tower-voice`.
@@ -2431,6 +2484,7 @@ that moment, it goes to the main brain too. Nothing is dropped.
 |---|---|---|
 | `[watch]`, `[queue]`, `[agenda]` (the radar's outbox) | the session's (`where`), as the radar knows it | that space's brain, else main |
 | `[space]` (a space is ready to close) | the space | that space's brain, else main |
+| `[drive]` (a space stopped short of its goal) | the space | that space's brain, else nobody: it is tried again |
 | `[question]`, `[question-text]` | the space of the session the note names (`brain::session_in`) | that space's brain, else main |
 | `[session]`: a session runs `tower queue tower "…"` | the sender's | the sender's own space's brain; from a space without one: main |
 | `[session]`: a session runs `tower queue tower-<slug> "…"` | | that brain, as addressed |

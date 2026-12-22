@@ -39,6 +39,7 @@ mod failover;
 mod gist;
 mod goals;
 mod draft;
+mod drive;
 mod findings;
 mod fixes;
 mod hc;
@@ -311,6 +312,20 @@ enum Cmd {
         /// on, off or status (default).
         #[arg(default_value = "status")]
         action: String,
+    },
+    /// The tower drives each space with a goal until it is met: when every session there has
+    /// stopped short of what counts as done, the space's own tower is asked for the next step.
+    /// `on`, `off`, `status [<space>]` (default: how each space stands, and why). `stop <space>
+    /// "<your words>"` and `go <space>` are yours, for one space. Its tower's answers: `met <space>
+    /// <number> "<evidence>"` (that done-when is shown), `done <space> "<one line>"` (the goal is
+    /// met: every done-when has its evidence), `wait <space>` (all that is left waits for you).
+    Drive {
+        #[arg(default_value = "status")]
+        action: String,
+        space: Option<String>,
+        text: Vec<String>,
+        #[arg(long)]
+        json: bool,
     },
     /// Dev deploys: the tower starts them, and adds the deploy label to PRs into dev, without asking
     /// (production, and a deploy that carries a database migration, stay yours). `wait` makes them
@@ -1296,6 +1311,7 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Automerge { action } => automerge_cmd(&action),
+        Cmd::Drive { action, space, text, json } => drive_cmd(&action, space.as_deref().unwrap_or(""), &text, json),
         Cmd::Deploys { action, words, space } => deploys_cmd(&action, &words.join(" "), space.as_deref(), &deploys::path(), history::now_ms()).map(|l| println!("{l}")),
         Cmd::Youtrack { action, args } => youtrack_cmd(&action, &args),
         Cmd::ClaudeCode { action, since, to, changelog, json } => claude_code::cmd(&action, since.as_deref(), to.as_deref(), changelog.as_deref(), json),
@@ -2081,6 +2097,69 @@ fn automerge_cmd(action: &str) -> Result<()> {
         println!("Auto-merge is on: the tower merges a PR into dev itself once its reviewer agrees and its CI passes. Yours: a database migration, secrets, money, deleting data, a real infrastructure or deploy change, a real auth or security change, a confirmed break for someone else's code, a PR you hold, one with a check that failed or could have run and didn't, and every merge into main or prod.");
     } else {
         println!("Auto-merge is off: every PR is yours to merge.");
+    }
+    Ok(())
+}
+
+/// `tower drive …` (`crate::drive`): the switch is `[drive] enabled` in
+/// config.toml, read by the daemon as it goes; the rest it answers itself.
+fn drive_cmd(action: &str, space: &str, text: &[String], json: bool) -> Result<()> {
+    let action = action.trim();
+    let json = json || !std::io::stdout().is_terminal();
+    if matches!(action, "on" | "off") {
+        // "on <space>" would read as switching that space alone.
+        if !space.trim().is_empty() {
+            bail!("tower drive {action} is for every space; for one: tower drive stop|go \"{}\"", space.trim());
+        }
+        let on = action == "on";
+        let path = config::config_file();
+        let was = std::fs::read_to_string(&path).unwrap_or_default();
+        let now = config::Config::from_text(&was)?.drive.enabled;
+        if on != now {
+            let new = config::with_table_key(&was, "drive", "enabled", if on { "true" } else { "false" });
+            // Kept only once it reads back as asked.
+            if config::Config::from_text(&new)?.drive.enabled != on {
+                bail!("couldn't set [drive] enabled in {}", path.display());
+            }
+            std::fs::create_dir_all(config::config_dir())?;
+            std::fs::write(&path, new)?;
+            missions::poke();
+        }
+        if json {
+            println!("{}", serde_json::json!({ "drive": on, "changed": on != now }));
+        } else if on {
+            println!("Driving is on: when a space with a goal stops short of it, its tower hands out the next step, until every done-when is shown. For one space: tower drive stop <space> \"<your words>\".");
+        } else {
+            println!("Driving is off: a space that stops waits for you.");
+        }
+        return Ok(());
+    }
+    let (item, words) = match (action, text.split_first()) {
+        ("met", Some((n, rest))) => (Some(n.trim_end_matches('.').parse::<usize>().map_err(|_| anyhow::anyhow!("\"{n}\" is no number: tower drive met <space> <number> \"<evidence>\""))?), rest.join(" ")),
+        _ => (None, text.join(" ")),
+    };
+    let r = protocol::send(&Request::Drive { action: action.into(), space: space.trim().into(), item, text: words, from: peers::caller() })?;
+    if !r.ok {
+        bail!("{}", r.error.unwrap_or_default());
+    }
+    let v = r.state.unwrap_or_default();
+    if json {
+        println!("{}", serde_json::to_string_pretty(&v)?);
+        return Ok(());
+    }
+    if action != "status" {
+        println!("{}", v["next"].as_str().unwrap_or("Done."));
+        return Ok(());
+    }
+    println!("Driving is {}.", if v["enabled"] == true { "on" } else { "off" });
+    for s in v["spaces"].as_array().into_iter().flatten() {
+        println!("\n{} · {}\n  {}", s["space"].as_str().unwrap_or(""), s["state"].as_str().unwrap_or(""), s["line"].as_str().unwrap_or(""));
+        if let Some(next) = s["next"].as_str() {
+            println!("  latest step, to {}: {}", s["next_to"].as_str().unwrap_or("?"), briefs::clip(next, 200));
+        }
+        for (n, i) in s["items"].as_array().into_iter().flatten().enumerate() {
+            println!("  {} {}. {}{}", if i["met"] == true { "✓" } else { "·" }, n + 1, i["text"].as_str().unwrap_or(""), i["evidence"].as_str().map(|e| format!(" ({})", briefs::clip(e, 120))).unwrap_or_default());
+        }
     }
     Ok(())
 }

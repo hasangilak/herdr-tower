@@ -110,6 +110,10 @@ pub struct State {
     /// The tower merges reviewed PRs into dev itself (`[prs]
     /// auto_merge`, `tower automerge`): on unless the user turned it off.
     pub auto_merge: bool,
+    /// The tower drives each space with a goal until it is met (`[drive]`,
+    /// `tower drive`): on unless the user turned it off. How each stands is
+    /// in its mission (`drive`).
+    pub drive: bool,
     /// What the sessions of each space wrote to each other (see `peers`):
     /// by space, the last 50 each, newest last:
     /// `{at, from, from_name, to, to_name, text, space, delivered}`.
@@ -290,6 +294,7 @@ impl State {
             behaviors: serde_json::Value::Null,
             tell_level: crate::tell::Level::default().word().into(),
             auto_merge: false,
+            drive: false,
             threads: Default::default(),
             decisions: vec![],
             decisions_count: 0,
