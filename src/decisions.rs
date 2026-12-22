@@ -89,6 +89,9 @@ pub const ACCOUNTS_WHY: &str = "accounts";
 /// (`Book::herdr_hung`): its key, and its `why`.
 pub const HERDR_KEY: &str = "herdr-hung";
 pub const HERDR_WHY: &str = "herdr";
+/// The card saying the Mac's disk is almost full (`Book::disk_full`): its key, and its `why`.
+pub const DISK_KEY: &str = "disk-full";
+pub const DISK_WHY: &str = "disk";
 /// "Always do this?" (`crate::standing`): a card per kind of question
 /// (`always:<kind>`), and its `why`.
 pub const ALWAYS_KEY: &str = "always:";
@@ -575,7 +578,7 @@ pub struct PrNote {
 impl Decision {
     /// `tower raise`d by a brain: not a question's card, nor one of the tower's own.
     pub fn raised_by_a_brain(&self) -> bool {
-        matches!(self.kind, Kind::Raised | Kind::Choice) && ![REOPEN_WHY, ACCOUNTS_WHY, HERDR_WHY, PLAN_WHY, ALWAYS_WHY, CLAUDE_CODE_WHY, "review"].contains(&self.why.as_str())
+        matches!(self.kind, Kind::Raised | Kind::Choice) && ![REOPEN_WHY, ACCOUNTS_WHY, HERDR_WHY, DISK_WHY, PLAN_WHY, ALWAYS_WHY, CLAUDE_CODE_WHY, "review"].contains(&self.why.as_str())
     }
 
     /// Whether the session at `address` asks it, or asked it.
@@ -797,7 +800,7 @@ pub fn rule_for(kind: Kind, why: &str, title: &str, space: Option<&str>, answer:
         return None;
     }
     // What to put back after a restart, and waiting for an account's reset, are asked each time.
-    if why == REOPEN_WHY || why == ACCOUNTS_WHY || why == PLAN_WHY || why == HERDR_WHY || why == ALWAYS_WHY || why == CLAUDE_CODE_WHY {
+    if why == REOPEN_WHY || why == ACCOUNTS_WHY || why == PLAN_WHY || why == HERDR_WHY || why == DISK_WHY || why == ALWAYS_WHY || why == CLAUDE_CODE_WHY {
         return None;
     }
     if always_yours(title) || always_yours(why) || always_yours(answer) {
@@ -2253,6 +2256,12 @@ impl Book {
         self.own_card(HERDR_KEY, HERDR_WHY, card, now)
     }
 
+    /// The card saying the Mac's disk is almost full (`crate::disk`), as it
+    /// should stand now (None: there is room again, an open one stops).
+    pub fn disk_full(&mut self, card: Option<crate::failover::Card>, now: u64) -> Option<Raised> {
+        self.own_card(DISK_KEY, DISK_WHY, card, now)
+    }
+
     /// "Always do this?" for the kind of question `kind`.
     pub fn always(&mut self, kind: &str, card: crate::failover::Card, now: u64) -> Option<Raised> {
         self.own_card(&format!("{ALWAYS_KEY}{kind}"), ALWAYS_WHY, Some(card), now)
@@ -3078,8 +3087,8 @@ pub fn act(d: &Decision, body: &Value, submit: bool) -> Result<Act> {
             };
             Ok(Act::ClaudeCode { version, look, label })
         }
-        // Herdr not answering: the user restarts it; nothing is sent, nothing done.
-        Kind::Choice if d.why == HERDR_WHY => {
+        // Herdr not answering, a disk almost full: the user sees to it; nothing is sent, nothing done.
+        Kind::Choice if d.why == HERDR_WHY || d.why == DISK_WHY => {
             let label = match (choice, other) {
                 (Some(n), _) => option(n)?.label.trim().to_string(),
                 (None, Some(text)) => text.to_string(),

@@ -35,6 +35,7 @@ mod daemon;
 mod decisions;
 mod deploys;
 mod describe;
+mod disk;
 mod dispatch;
 mod failover;
 mod gist;
@@ -175,6 +176,10 @@ enum Cmd {
         /// Only say where each task would go.
         #[arg(long)]
         dry_run: bool,
+        /// Open its new sessions though the disk has little room left (`[disk]`): only when the
+        /// user asked for them.
+        #[arg(long)]
+        force: bool,
     },
     /// The agenda ledger: every request of the user's and the tasks handed out for it, until each
     /// is verified or dropped. `tower agenda` (open ones), `tasks` (what's unfinished), `show <id>`,
@@ -609,8 +614,9 @@ enum Cmd {
         /// Not kept as an act of its own: `tower launch` keeps one for the whole space.
         #[arg(long, hide = true)]
         no_act: bool,
-        /// Start it even in a bug space that has no room for it now (`[findings]`: bug work's
-        /// process cap, or memory too tight): by default it waits, and says why.
+        /// Start it though the disk has little room left (`[disk]`), or in a bug space that has no
+        /// room for it now (`[findings]`: bug work's process cap, or memory too tight): by default
+        /// it isn't started, and says why.
         #[arg(long)]
         force: bool,
         /// An MCP server its task needs (Figma, Sentry, YouTrack, or a server's own name; repeat it, or
@@ -639,6 +645,9 @@ enum Cmd {
         /// The space's name (default: the goal's first two words that carry meaning, made unique).
         #[arg(long)]
         name: Option<String>,
+        /// Open it though the disk has little room left (`[disk]`): only when the user asked for it.
+        #[arg(long)]
+        force: bool,
         /// Print the plan and do nothing.
         #[arg(long)]
         dry_run: bool,
@@ -1281,7 +1290,7 @@ fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Model { model, effort, restart, json } => brains::cmd_model(model, effort, restart, json),
         Cmd::Queue { args } => queue_cmd(&args),
-        Cmd::Dispatch { json, dry_run } => dispatch::run(&json, dry_run),
+        Cmd::Dispatch { json, dry_run, force } => dispatch::run(&json, dry_run, force),
         Cmd::Progress { session, question, by, json } => progress_cmd(session.as_deref(), &question.join(" "), &by, json),
         Cmd::Sessions { terminal } => {
             let v = protocol::send(&Request::Sessions)?.state.unwrap_or_default();
@@ -1390,11 +1399,15 @@ fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Agents { all } => agents(all),
         Cmd::Start { account, name, cwd, on, space, new_space, no_watch, agenda, title, plan_id, plan_stage, no_track, no_worktree, no_act, force, needs_mcp, task } => {
+            // Before a space or a worktree is made for it. (On another machine: not this disk's.)
+            if on.is_none() {
+                disk::hold_start(force)?;
+            }
             let tag = (!no_track).then(|| agenda::Tag { agenda, title: title.unwrap_or_default(), plan_id: plan_id.unwrap_or_default(), stage: plan_stage.unwrap_or_default(), ..Default::default() });
             let space = space.map(|s| spaces::Asked { name: s, new: new_space });
             start(account.as_deref(), &name, cwd, on.as_deref(), space.as_ref(), no_watch, tag, &task.join(" "), no_worktree, !no_act, force, &needs_mcp)
         }
-        Cmd::Launch { goal, setup, name, dry_run, draft, adjust, prior, repo, title, done_when, account, plan, review, no_review, story_file, needs_mcp, json } => {
+        Cmd::Launch { goal, setup, name, force, dry_run, draft, adjust, prior, repo, title, done_when, account, plan, review, no_review, story_file, needs_mcp, json } => {
             let goal = goal.join(" ");
             if draft {
                 ticket::cmd(&goal, setup.as_deref(), adjust.as_deref(), prior.as_deref(), json)
@@ -1418,6 +1431,7 @@ fn run(cli: Cli) -> Result<()> {
                     needs_mcp: &needs_mcp,
                     // Run by a space's own tower with no --name: into its space, never a new one by accident.
                     home: home_space.as_deref(),
+                    force,
                 };
                 launch::cmd(&goal, &ask, dry_run, json)
             }

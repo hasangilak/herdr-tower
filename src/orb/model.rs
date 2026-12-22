@@ -412,6 +412,7 @@ impl Decision {
     pub fn stake(&self) -> String {
         match (self.kind, self.waiting) {
             (_, 0) if self.why == crate::decisions::HERDR_WHY => "The tower can't reach Herdr".into(),
+            (_, 0) if self.why == crate::decisions::DISK_WHY => "Everything stops on a full disk".into(),
             (_, 0) => "Nothing is blocked".into(),
             (Kind::Failed, 1) => "1 session stopped".into(),
             (Kind::Failed, n) => format!("{n} sessions stopped"),
@@ -2338,6 +2339,8 @@ mod tests {
         // Herdr not answering: no session waits, the tower itself is stuck.
         let herdr = Decision { why: crate::decisions::HERDR_WHY.into(), ..decision("a", "s", 0, 0) };
         assert_eq!(herdr.stake(), "The tower can't reach Herdr");
+        let disk = Decision { why: crate::decisions::DISK_WHY.into(), ..decision("a", "s", 0, 0) };
+        assert_eq!(disk.stake(), "Everything stops on a full disk");
     }
 
     #[test]

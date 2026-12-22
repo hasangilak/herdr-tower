@@ -1339,6 +1339,18 @@ impl Decisions {
         self.offer_own(decisions::HERDR_KEY, card, "herdr", "Herdr's window isn't answering", |b, c, now| b.herdr_hung(c, now))
     }
 
+    /// The card saying the Mac's disk is almost full (`super::disk`), as it
+    /// should stand now (None: an open one stops). Its id, and whether the
+    /// user is told now (the first time).
+    pub fn offer_disk(&self, card: Option<crate::failover::Card>) -> Option<(String, bool)> {
+        self.offer_own(decisions::DISK_KEY, card, "disk", "the Mac's disk is almost full", |b, c, now| b.disk_full(c, now))
+    }
+
+    /// Whether that card is open (on hold too).
+    pub fn disk_card_open(&self) -> bool {
+        lock(&self.book).open.iter().any(|d| d.key == decisions::DISK_KEY)
+    }
+
     /// "Always do this?" (`crate::standing`) for a kind of question: its
     /// card's id. Shown in the queue; nothing is said about it.
     pub fn offer_always(&self, kind: &str, card: crate::failover::Card) -> Option<String> {

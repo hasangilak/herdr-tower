@@ -30,6 +30,7 @@ pub mod reviews;
 pub mod running;
 pub mod sendq;
 mod describe;
+mod disk;
 mod gist;
 pub mod fixes;
 pub mod sessions;
@@ -349,6 +350,8 @@ pub fn run() -> Result<()> {
     reopen::Reopen::open(decisions.clone()).start();
     // Herdr's window, checked every minute: hung while Herdr runs, the user is told on one card.
     herdr::start(decisions.clone());
+    // The disk the tower's state lies on: its towers hear of it when it gets tight, the user when it is almost full.
+    disk::start(decisions.clone());
     // Claude Code updates: what of each may touch what the tower reads, on one card per version.
     claude_code::start(decisions.clone());
     // A session or a tower at its Claude account's usage limit, moved to the next account with usage.
