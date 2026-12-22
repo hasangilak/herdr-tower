@@ -279,6 +279,29 @@ pub struct Panel {
     _poll: Task<()>,
 }
 
+/// The history as a panel uses it: read whole, away from the UI thread.
+struct Read {
+    /// The file's time when it was read.
+    at: Option<SystemTime>,
+    entries: Vec<history::Entry>,
+    jobs: Vec<history::Job>,
+    shots: Vec<Shot>,
+    /// The full window's record.
+    record: Option<Vec<record::Row>>,
+}
+
+impl Read {
+    /// None while the file is as it was (`seen`). `record`: its rows too.
+    fn since(seen: Option<SystemTime>, record: bool) -> Option<Read> {
+        let at = std::fs::metadata(history::path()).and_then(|m| m.modified()).ok();
+        if at.is_some() && at == seen {
+            return None;
+        }
+        let entries = history::load();
+        Some(Read { at, jobs: history::jobs(&entries), shots: shots::load(), record: record.then(record::load), entries })
+    }
+}
+
 impl Panel {
     pub fn new(tower: Entity<Tower>, peek: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         // GPUI Kit's own controls (the text field, its tokens) sit on the white
@@ -369,8 +392,13 @@ impl Panel {
                     }
                 }
                 tick += 1;
+                // Read away from the UI thread: a full history takes a tenth of a second.
+                let Ok((seen, rows)) = this.update(cx, |this, _| (this.loaded, this.full.is_some())) else { break };
+                let news = cx.background_executor().spawn(async move { Read::since(seen, rows) }).await;
                 let alive = this.update(cx, |this, cx| {
-                    this.reload(cx);
+                    if let Some(news) = news {
+                        this.take_read(news, cx);
+                    }
                     // What the view showing reads by itself (a session's screen, the phones).
                     this.full_tick(cx);
                     // The listening timer and how long decisions have waited tick.
@@ -645,18 +673,15 @@ impl Panel {
         }
     }
 
-    fn reload(&mut self, cx: &mut Context<Self>) {
-        let modified = std::fs::metadata(history::path()).and_then(|m| m.modified()).ok();
-        if modified.is_some() && modified == self.loaded {
-            return;
-        }
-        self.loaded = modified;
-        self.entries = history::load();
-        self.jobs = history::jobs(&self.entries);
-        self.shots = shots::load();
-        if let Some(full) = self.full.as_mut() {
-            full.record = record::load();
-        }
+    /// What was read of the history, in place of what was here.
+    fn take_read(&mut self, read: Read, cx: &mut Context<Self>) {
+        // (The full window opened while a panel's was read: its record is read with the next look.)
+        self.loaded = read.at.filter(|_| self.full.is_none() || read.record.is_some());
+        let old = (std::mem::replace(&mut self.entries, read.entries), std::mem::replace(&mut self.shots, read.shots));
+        self.jobs = read.jobs;
+        let rows = self.full.as_mut().zip(read.record).map(|(full, rows)| std::mem::replace(&mut full.record, rows));
+        // Tens of thousands of entries take a while to free, too.
+        cx.background_executor().spawn(async move { drop((old, rows)) }).detach();
         cx.notify();
     }
 
