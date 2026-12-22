@@ -64,6 +64,10 @@ pub struct Checks {
     /// not counted, whatever their last run says (by name).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub off: Vec<String>,
+    /// Which run of each in `failing` that is (when it began, and GitHub's
+    /// job): run again on the same commit it is another. The tower's own (`Pr::view`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub which: Vec<String>,
 }
 
 /// The `gh` the tower asks about a repo's workflows (the real tower's: set by `Prs::at`).
@@ -296,6 +300,11 @@ impl Pr {
         let mut v = serde_json::to_value(self).unwrap_or_default();
         v["key"] = json!(self.key());
         v["merge"] = gate(self).view();
+        for (of, own) in [("checks", "which"), ("failed", "of")] {
+            if let Some(o) = v.get_mut(of).and_then(Value::as_object_mut) {
+                o.remove(own);
+            }
+        }
         v
     }
 
@@ -959,8 +968,8 @@ pub fn rollup(v: &Value) -> Checks {
 /// `rollup`, leaving out the runs of the workflows in `off` (switched off in
 /// the repo: `disabled_workflows`), which `Checks::off` names.
 pub fn rollup_without(v: &Value, off: &[String]) -> Checks {
-    // name → (when, outcome): outcome 0 passed, 1 pending, 2 failed.
-    let mut latest: BTreeMap<String, (String, u8)> = BTreeMap::new();
+    // name → (when, outcome, which run): outcome 0 passed, 1 pending, 2 failed.
+    let mut latest: BTreeMap<String, (String, u8, String)> = BTreeMap::new();
     let mut skipped: Vec<String> = vec![];
     for c in v.as_array().into_iter().flatten() {
         if let Some(w) = c["workflowName"].as_str().filter(|w| off.iter().any(|o| o.eq_ignore_ascii_case(w))) {
@@ -994,19 +1003,26 @@ pub fn rollup_without(v: &Value, off: &[String]) -> Checks {
         if name.is_empty() {
             continue;
         }
-        match latest.get(&name) {
-            Some((w, _)) if *w > when => {}
+        let url = c["detailsUrl"].as_str().or(c["targetUrl"].as_str()).unwrap_or("");
+        let which = format!("{when} {}", url.rsplit('/').next().unwrap_or(""));
+        match latest.get_mut(&name) {
+            Some((w, ..)) if *w > when => {}
+            // (Two that began at the same moment: the same name for them however GitHub sorts them.)
+            Some(l) if l.0 == when => (l.1, l.2) = (outcome, which.max(l.2.clone())),
             _ => {
-                latest.insert(name, (when, outcome));
+                latest.insert(name, (when, outcome, which));
             }
         }
     }
     let mut c = Checks { total: latest.len(), off: skipped, ..Default::default() };
-    for (name, (_, o)) in latest {
+    for (name, (_, o, which)) in latest {
         match o {
             0 => c.passed += 1,
             1 => c.pending.push(name),
-            _ => c.failing.push(name),
+            _ => {
+                c.failing.push(name);
+                c.which.push(which);
+            }
         }
     }
     c.state = if !c.failing.is_empty() {
@@ -1611,14 +1627,12 @@ impl Prs {
         p
     }
 
-    /// As the tower opens it, `on`: whether it repairs failed checks by itself (None: that can't be read
-    /// just now). Before any card is made of it: else one it repairs came up at every start.
-    pub(crate) fn opened(self, on: Option<bool>) -> Prs {
-        if let Some(on) = on {
-            self.set_repairs(on);
-            let now = crate::history::now_ms();
-            self.lock().values_mut().for_each(|p| p.failed = crate::failed::seen(p.failed.as_ref(), p, on, now));
-        }
+    /// As the tower opens it, `on`: whether it repairs failed checks by itself. Before any card
+    /// is made of it: else one it repairs came up at every start.
+    pub(crate) fn opened(self, on: bool) -> Prs {
+        self.set_repairs(on);
+        let now = crate::history::now_ms();
+        self.lock().values_mut().for_each(|p| p.failed = crate::failed::seen(p.failed.as_ref(), p, on, now));
         self
     }
 

@@ -95,10 +95,10 @@ mod tests {
         // The job can't be read: no answer, not "never ran".
         assert!(read(&bin, &p).is_err());
         put(&bin, "repos-acme-shop-actions-jobs-7", &json!({ "runner_id": 3, "steps": [{ "number": 2, "name": "Run npm test", "conclusion": "failure" }] }).to_string());
-        assert_eq!(read(&bin, &p).unwrap(), [Run { name: "CI / test".into(), came: Came::Failed, why: "Run npm test".into(), job: Some(7) }]);
+        assert_eq!(read(&bin, &p).unwrap(), [Run { name: "CI / test".into(), came: Came::Failed, why: "Run npm test".into(), job: Some(7), ..Default::default() }]);
         put(&bin, "repos-acme-shop-actions-jobs-7", &json!({ "runner_id": 0, "steps": [] }).to_string());
         put(&bin, "repos-acme-shop-check-runs-7-annotations", &json!([{ "annotation_level": "failure", "message": "No minutes left." }]).to_string());
-        assert_eq!(read(&bin, &p).unwrap()[0], Run { name: "CI / test".into(), came: Came::Never, why: "\u{201c}No minutes left\u{201d}".into(), job: None });
+        assert_eq!(read(&bin, &p).unwrap()[0], Run { name: "CI / test".into(), came: Came::Never, why: "\u{201c}No minutes left\u{201d}".into(), ..Default::default() });
         // GitHub is further than the tower: another head, or it passes by now.
         for v in [view("a2", "FAILURE"), view("a1", "SUCCESS"), "not json".into()] {
             put(&bin, "view", &v);
@@ -112,7 +112,7 @@ mod tests {
 
     #[test]
     fn r24_a_log_is_read_with_the_gh_that_is_there() {
-        let run = Run { name: "CI / test".into(), came: Came::Failed, why: "Run npm test".into(), job: Some(7) };
+        let run = Run { name: "CI / test".into(), came: Came::Failed, why: "Run npm test".into(), job: Some(7), ..Default::default() };
         let log = "2026-01-01T10:00:00.1234567Z \u{1b}[31mFAIL \u{1b}[39m src/cart.spec.ts\n2026-01-01T10:00:00.1234567Z ##[error]Process completed with exit code 1.\n";
         for old in [false, true] {
             let bin = fake(if old { "old" } else { "new" }, old);

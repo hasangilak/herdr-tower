@@ -261,19 +261,15 @@ impl Default for PrsCfg {
 }
 
 /// `[prs] repair_failed_checks` as config.toml's `text` has it now, for what
-/// the tower starts by itself. None: it can't be read just now, so nobody is
-/// asked on it, and nothing that goes on is broken off.
-pub fn repairs_checks(text: Result<String>) -> Option<bool> {
-    text.and_then(|t| Config::from_text(&t)).ok().map(|c| c.prs.repair_failed_checks)
+/// the tower starts by itself: on only while the file says so. One that isn't
+/// there or can't be read is off, so that a failed check gets its card.
+pub fn repairs_checks(text: Result<String>) -> bool {
+    text.and_then(|t| Config::from_text(&t)).is_ok_and(|c| c.prs.repair_failed_checks)
 }
 
 /// `repairs_checks` of the file as it is now.
-pub fn repairs_checks_now() -> Option<bool> {
-    repairs_checks(match std::fs::read_to_string(config_file()) {
-        // No file: nothing says on.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-        r => r.map_err(Into::into),
-    })
+pub fn repairs_checks_now() -> bool {
+    repairs_checks(std::fs::read_to_string(config_file()).map_err(Into::into))
 }
 
 /// `[youtrack]` in config.toml: a YouTrack ticket for each PR a session
@@ -994,13 +990,13 @@ mod tests {
     #[test]
     fn r24_failed_checks_are_repaired_by_itself_only_if_the_file_says_so() {
         for t in ["", "[prs]\n", "[prs]\nauto_merge_low_risk = true\n", "[prs]\nrepair_failed_checks = false\n", "[prs]\nrepair_failed_check = true\n", "repair_failed_checks = true\n"] {
-            assert_eq!(repairs_checks(Ok(t.into())), Some(false), "{t:?}");
+            assert!(!repairs_checks(Ok(t.into())), "{t:?}");
         }
         for t in ["[prs]\nrepair_failed_checks = \"true\"\n", "[prs]\nrepair_failed_checks = 1\n", "[prs]\nrepair_failed_checks = tr"] {
-            assert_eq!(repairs_checks(Ok(t.into())), None, "{t:?}");
+            assert!(!repairs_checks(Ok(t.into())), "{t:?}");
         }
-        assert_eq!(repairs_checks(Err(anyhow::anyhow!("no"))), None);
-        assert_eq!(repairs_checks(Ok("[prs]\nrepair_failed_checks = true\n".into())), Some(true));
+        assert!(!repairs_checks(Err(anyhow::anyhow!("no"))));
+        assert!(repairs_checks(Ok("[prs]\nrepair_failed_checks = true\n".into())));
         assert!(!Config::default().prs.repair_failed_checks);
     }
 

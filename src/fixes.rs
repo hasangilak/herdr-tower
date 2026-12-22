@@ -24,8 +24,10 @@
 //!   conflicts), or it pushed nothing within `FIX_MS` of reading it; or
 //!   nobody could be asked. Then it is on its merge card, with why.
 //!
-//! A check that failed is repaired the same way (`crate::failed`): by itself
-//! only with `[prs] repair_failed_checks` on, always when the user presses.
+//! A check that failed is repaired much the same way (`crate::failed`): by
+//! itself only with `[prs] repair_failed_checks` on and only by the PR's own
+//! session; at the user's press always, by another that is free or a new one
+//! when its own is gone.
 //!
 //! A PR the user's "Merge all N" is merging is the chain's (`crate::merges`,
 //! which asks its session itself): left alone here.

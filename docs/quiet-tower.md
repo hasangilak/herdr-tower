@@ -2392,21 +2392,31 @@ machine, cancelled, stopped because its time was up). The tower reads once
 for each commit which it was (`crate::failed`), by what the job did and not
 by GitHub's words: it had a machine, and one of its steps ended in failure.
 
-- **The card says it**: "CI / test never ran: GitHub never started it",
-  with GitHub's own reason when there is one. A check that never ran is
-  still no pass: merging takes the same extra step as before. For another
-  service's check GitHub doesn't show whether it ran; the card says that.
+- **The card says it**: "CI / test never ran: it was cancelled". When
+  GitHub starts nothing until somebody pays, that is said in plain words,
+  once for all of them, and GitHub's own sentence stands behind it: "GitHub
+  didn't start these 12 checks: the test minutes are used up or a payment is
+  missing (CI / lint, CI / test, CI / types and 9 more). GitHub says: …". A
+  check that never ran is still no pass: merging takes the same extra step
+  as before. For another service's check GitHub doesn't show whether it ran;
+  the card says that. Run again on the same commit, a check is read again.
 - **"Have it repaired"** is there when a check really failed (`tower pr
   resolve <pr>`): the PR's session is told which check, in which step, and
-  the lines of its log that say what failed. As with conflicts it goes
-  through the session's queue, to another session of the space when its own
-  is gone, else to a new one. Meanwhile the PR is on no merge card.
-- **Two tries**, once for each commit. The card comes back once the checks
+  the lines of its log that say what failed. It goes through the session's
+  queue. Is that session gone, another one of the space in the PR's repo has
+  it that is free: at its prompt, nothing running or waiting for it, no
+  reviewer and no planner. Else a new one is started. Meanwhile the PR is on
+  no merge card.
+- **Two tries**, once for each commit, so one press can send two messages:
+  the second when the repair is pushed and a check fails again, whatever the
+  switch below says. The card comes back once the checks
   passed (not while they run again), or after the second try, or an hour
   without a push, or when the session says it can't (`tower pr cant-fix`),
   each with the reason on it.
-- **By itself** the tower asks the session only with `[prs]
-  repair_failed_checks = true` in config.toml. Off (the default) nobody is
+- **By itself** the tower asks only with `[prs] repair_failed_checks =
+  true` in config.toml, and only the PR's own session. Is that gone, nobody
+  else is asked and none is started: the card is there, says so, and has the
+  button. Off (the default, and as long as the file can't be read) nobody is
   asked unless you press, and no card waits for anything. Switched off
   while a repair of its own goes on, the card is there again within seconds
   and a notice not read yet is taken back; one you pressed for goes on.
@@ -2414,7 +2424,9 @@ by GitHub's words: it had a machine, and one of its steps ended in failure.
   draft, or a PR whose branch is `dev` or `main` itself (a release), where a
   repair would be a push straight to it. If GitHub doesn't answer, the card
   comes as it always did.
-- A "Merge all" chain asks for repairs itself, as before.
+- A "Merge all" chain asks for repairs itself, as before, once it is read
+  what the checks did. Did none of them ever run, nobody is asked: the PR
+  comes back to you with the reason.
 
 ### Merging without asking
 

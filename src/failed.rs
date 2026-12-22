@@ -9,9 +9,13 @@
 //! - **On the card**: which checks failed and which never ran, and why
 //!   (`words`). With one that really failed (`real`) the user can have it
 //!   repaired by a press (`tower pr resolve`), as with conflicts.
-//! - **By itself** the tower asks the PR's session only while config.toml
-//!   says `[prs] repair_failed_checks = true`. Without it nobody is asked,
-//!   and no merge card waits for anything.
+//! - **By itself** the tower asks only while config.toml says `[prs]
+//!   repair_failed_checks = true` (one that can't be read says nothing), and
+//!   only the PR's own session. Without either nobody is asked, no session
+//!   is started, and the merge card is there. At the user's press another
+//!   session that is free has it when the PR's own is gone, else a new one.
+//! - **A check run again** on the same commit is another run, and is read
+//!   anew (`Checks::which`).
 //! - **Once for each commit, twice at most** (`may_ask`), then it is the
 //!   user's, until its checks pass. A check that is running again after the
 //!   push hasn't passed yet: only one that did ends the repair (`seen`).
@@ -61,6 +65,9 @@ pub struct Run {
     pub came: Came,
     /// The step that failed; else why it never ran, or why that isn't known.
     pub why: String,
+    /// GitHub's own sentence, when `why` says it in plain words.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub said: String,
     /// GitHub's job, whose log has the lines.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub job: Option<u64>,
@@ -78,6 +85,9 @@ pub struct Failed {
     /// None: not read yet.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub runs: Option<Vec<Run>>,
+    /// Which runs of the checks those are (`Checks::which`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub of: Vec<String>,
     /// Looks that didn't come through, and when the last look was.
     pub misses: u8,
     pub looked_ms: u64,
@@ -110,9 +120,7 @@ pub fn seen(was: Option<&Failed>, pr: &Pr, by_itself: bool, now: u64) -> Option<
     }
     if failing {
         f.total = f.total.max(pr.checks.total);
-        // Another one failed since, or one of them passes by now.
-        let same = |runs: &Vec<Run>| runs.len() == pr.checks.failing.len() && runs.iter().all(|r| pr.checks.failing.contains(&r.name));
-        if f.runs.as_ref().is_some_and(|r| !same(r)) {
+        if f.runs.as_ref().is_some_and(|r| !same(&f, r, pr)) {
             (f.runs, f.misses) = (None, 0);
         }
         return Some(f);
@@ -124,6 +132,13 @@ pub fn seen(was: Option<&Failed>, pr: &Pr, by_itself: bool, now: u64) -> Option<
     // Running again: what they come to then is read then.
     (f.runs, f.misses) = (None, 0);
     Some(f)
+}
+
+/// What was read (`runs`) is of the checks that fail now: no other one failed
+/// since, none of them passes by now, and none was run again on the same
+/// commit (then it may have failed in another way: `Checks::which`).
+fn same(f: &Failed, runs: &[Run], pr: &Pr) -> bool {
+    f.of == pr.checks.which && runs.len() == pr.checks.failing.len() && runs.iter().all(|r| pr.checks.failing.contains(&r.name))
 }
 
 /// What is known of its head, when a check failed there.
@@ -138,10 +153,10 @@ pub fn to_read(pr: &Pr, now: u64) -> bool {
     })
 }
 
-/// `f` once `runs` were read at `now`, or once a look didn't come through.
-pub fn read(f: &Failed, runs: Option<Vec<Run>>, now: u64) -> Failed {
+/// `f` once `runs` were read at `now` of `pr`'s checks, or once a look didn't come through.
+pub fn read(f: &Failed, pr: &Pr, runs: Option<Vec<Run>>, now: u64) -> Failed {
     let misses = if runs.is_some() { f.misses } else { f.misses.saturating_add(1) };
-    Failed { runs, misses, looked_ms: now, ..f.clone() }
+    Failed { runs, of: pr.checks.which.clone(), misses, looked_ms: now, ..f.clone() }
 }
 
 /// The tower asks about it by itself, if it is asked about at all: the
@@ -169,6 +184,18 @@ pub fn real(pr: &Pr) -> bool {
 /// `real`, and the tower asks its session by itself.
 pub fn by_itself(pr: &Pr) -> bool {
     real(pr) && at_head(pr).is_some_and(|f| own(pr, f))
+}
+
+/// Whether a chain (`crate::merges`) may have its session repair them: not
+/// when none of them ever ran. None: that isn't read yet. (GitHub doesn't
+/// say it: as if they had run.)
+pub fn repairable(pr: &Pr) -> Option<bool> {
+    let f = at_head(pr)?;
+    match &f.runs {
+        Some(r) if same(f, r, pr) => Some(r.iter().any(|r| r.came != Came::Never)),
+        None if f.misses >= READS => Some(true),
+        _ => None,
+    }
 }
 
 /// The names of those that really failed; before that is known, of all.
@@ -215,7 +242,12 @@ pub fn step(pr: &Pr, f: &Fix, trouble: Option<&'static str>, now: u64, unread: b
     }
     if f.asking.is_some() {
         // An earlier run of the tower ended while it was asking.
-        return if real(pr) { Act::Ask { what: CHECKS, tries: f.tries.max(1) } } else { Act::Nothing };
+        if real(pr) {
+            return Act::Ask { what: CHECKS, tries: f.tries.max(1) };
+        }
+        if at_head(pr).is_some_and(|k| k.misses >= READS) {
+            return Act::Back("the tower stopped before it had asked anybody, and GitHub doesn't say now what its checks did".into());
+        }
     }
     if unread {
         return if pushed && real(pr) { Act::Follow } else { Act::Nothing };
@@ -241,16 +273,60 @@ pub fn step(pr: &Pr, f: &Fix, trouble: Option<&'static str>, now: u64, unread: b
 pub fn words(pr: &Pr) -> Option<String> {
     let runs = at_head(pr)?.runs.as_ref().filter(|r| r.iter().any(|r| r.came != Came::Failed))?;
     let failed: Vec<&str> = runs.iter().filter(|r| r.came == Came::Failed).map(|r| r.name.as_str()).collect();
-    let mut out = vec![];
+    let mut out: Vec<String> = vec![];
     if !failed.is_empty() {
         out.push(format!("{} check{} failing: {}", failed.len(), if failed.len() == 1 { "" } else { "s" }, failed.join(", ")));
     }
-    out.extend(runs.iter().filter_map(|r| match r.came {
-        Came::Failed => None,
-        Came::Never => Some(format!("{} never ran: {}", r.name, r.why)),
-        Came::Unknown => Some(format!("{} failed, but {}", r.name, r.why)),
-    }));
+    // The same reason for several of them is said once.
+    let mut told: Vec<&Run> = vec![];
+    for r in runs.iter().filter(|r| r.came != Came::Failed) {
+        if told.iter().any(|t| alike(t, r)) {
+            continue;
+        }
+        told.push(r);
+        let all: Vec<&str> = runs.iter().filter(|o| alike(o, r)).map(|o| o.name.as_str()).collect();
+        let (n, one) = (all.len(), all.len() == 1);
+        let why = if one { r.why.as_str() } else { them(&r.why) };
+        let names = if n > 4 { format!("{} and {} more", all[..3].join(", "), n - 3) } else { all.join(", ") };
+        let mut line = match (r.came, r.why == MINUTES) {
+            (Came::Never, true) if one => format!("GitHub didn't start {names}: {why}"),
+            (Came::Never, true) => format!("GitHub didn't start these {n} checks: {why} ({names})"),
+            (Came::Never, _) if one => format!("{names} never ran: {why}"),
+            (Came::Never, _) => format!("{n} checks never ran: {why} ({names})"),
+            _ if one => format!("{names} failed, but {why}"),
+            _ => format!("{n} checks failed, but {why} ({names})"),
+        };
+        if !r.said.is_empty() {
+            line.push_str(&format!(". GitHub says: {}", r.said));
+        }
+        out.push(line);
+    }
     Some(out.join("; "))
+}
+
+/// Never ran for the same reason (or can't be told for the same).
+fn alike(a: &Run, b: &Run) -> bool {
+    (a.came, &a.why, &a.said) == (b.came, &b.why, &b.said)
+}
+
+/// Why GitHub starts nothing for an account that has to pay first, in plain words.
+const MINUTES: &str = "the test minutes are used up or a payment is missing";
+
+/// The tower's own reasons, of one check and of several.
+const WHYS: [(&str, &str); 9] = [
+    ("it was cancelled", "they were cancelled"),
+    ("GitHub stopped it: its time was up", "GitHub stopped them: their time was up"),
+    ("GitHub couldn't start it", "GitHub couldn't start them"),
+    ("it waits for an approval on GitHub", "they wait for an approval on GitHub"),
+    ("GitHub gave it up", "GitHub gave them up"),
+    ("GitHub never started it", "GitHub never started them"),
+    ("it was stopped before one of its steps failed", "they were stopped before one of their steps failed"),
+    ("GitHub couldn't get its machine ready", "GitHub couldn't get their machines ready"),
+    ("GitHub doesn't show whether it really ran", "GitHub doesn't show whether they really ran"),
+];
+
+fn them(why: &str) -> &str {
+    WHYS.iter().find(|(one, _)| *one == why).map_or(why, |(_, all)| all)
 }
 
 /// What the second confirmation of a merge says after `Pr::checks_line`.
@@ -345,7 +421,7 @@ fn job_of(entry: &Value) -> Option<u64> {
 /// What one of them did. `job` and `notes` read GitHub's job and its
 /// annotations. Err: GitHub didn't answer.
 pub fn came(entry: &Value, name: &str, job: impl Fn(u64) -> anyhow::Result<Value>, notes: impl Fn(u64) -> anyhow::Result<Value>) -> anyhow::Result<Run> {
-    let run = |came: Came, why: String| Run { name: name.into(), came, why, job: None };
+    let run = |came: Came, why: String| Run { name: name.into(), came, why, ..Default::default() };
     let never = |why: &str| Ok(run(Came::Never, why.into()));
     match entry["conclusion"].as_str().unwrap_or("") {
         "CANCELLED" => return never("it was cancelled"),
@@ -360,13 +436,22 @@ pub fn came(entry: &Value, name: &str, job: impl Fn(u64) -> anyhow::Result<Value
     };
     let j = job(id)?;
     let steps = j["steps"].as_array().ok_or_else(|| anyhow::anyhow!("GitHub's answer about job {id} has no steps"))?;
-    // GitHub's own reason, in its words: the first failure noted on the job.
+    // GitHub's own reason: the first failure noted on the job.
     let noted = || {
         let v = notes(id).ok()?;
         let said = v.as_array()?.iter().find(|a| a["annotation_level"] == "failure")?["message"].as_str()?.split_whitespace().collect::<Vec<_>>().join(" ");
-        (!said.is_empty()).then(|| format!("\u{201c}{}\u{201d}", crate::agenda::clip(said.trim_end_matches('.'), 200)))
+        (!said.is_empty()).then(|| {
+            let quoted = format!("\u{201c}{}\u{201d}", crate::agenda::clip(said.trim_end_matches('.'), 200));
+            // Nothing runs until somebody pays: in plain words, its own behind them.
+            let low = said.to_lowercase();
+            let pay = ["billing", "spending limit", "payment"].iter().any(|w| low.contains(w));
+            if pay { (MINUTES.to_string(), quoted) } else { (quoted, String::new()) }
+        })
     };
-    let or = |why: &str| run(Came::Never, noted().unwrap_or_else(|| why.into()));
+    let or = |why: &str| {
+        let (why, said) = noted().unwrap_or_else(|| (why.into(), String::new()));
+        Run { said, ..run(Came::Never, why) }
+    };
     // No machine, or nothing done on it: it never started, whatever GitHub calls it.
     if steps.is_empty() || j["runner_id"].as_u64().unwrap_or(0) == 0 {
         return Ok(or("GitHub never started it"));
@@ -470,7 +555,7 @@ pub mod tests {
     const MIN: u64 = 60_000;
 
     pub fn run(name: &str, came: Came, why: &str) -> Run {
-        Run { name: name.into(), came, why: why.into(), job: (came == Came::Failed).then_some(7) }
+        Run { name: name.into(), came, why: why.into(), job: (came == Came::Failed).then_some(7), ..Default::default() }
     }
 
     /// PR #12 of a made-up shop, handed to the user, with its checks in `state`.
@@ -500,7 +585,7 @@ pub mod tests {
     fn known(p: Pr, was: &Pr, on: bool, now: u64, runs: &[Run]) -> Pr {
         let mut p = Pr { failed: seen(was.failed.as_ref(), &p, on, now), fix: was.fix.clone(), ..p };
         if to_read(&p, now) {
-            p.failed = Some(read(p.failed.as_ref().unwrap(), Some(runs.to_vec()), now));
+            p.failed = Some(read(p.failed.as_ref().unwrap(), &p, Some(runs.to_vec()), now));
         }
         p
     }
@@ -525,7 +610,7 @@ pub mod tests {
         let of = |e: &Value, j: Value, notes: Value| came(e, "CI / test", |id| { assert_eq!(id, 7); Ok(j.clone()) }, |_| Ok(notes.clone())).unwrap();
         let ok = step(1, "Set up job", "success");
         let real = of(&entry("FAILURE"), job(3, vec![ok.clone(), step(2, "Run npm test", "failure")]), json!([]));
-        assert_eq!(real, Run { name: "CI / test".into(), came: Came::Failed, why: "Run npm test".into(), job: Some(7) });
+        assert_eq!(real, Run { name: "CI / test".into(), came: Came::Failed, why: "Run npm test".into(), job: Some(7), ..Default::default() });
         // Never started: a failure to GitHub, with nothing done. Its own reason is what the card says.
         let note = json!([{ "annotation_level": "warning", "message": "an old action" }, { "annotation_level": "failure", "message": "The job was not started:\nno minutes are left." }]);
         for j in [job(0, vec![]), job(0, vec![step(2, "Run npm test", "failure")]), job(3, vec![])] {
@@ -534,6 +619,11 @@ pub mod tests {
         }
         for j in [job(0, vec![]), job(3, vec![])] {
             assert_eq!(of(&entry("FAILURE"), j, json!([])).why, "GitHub never started it");
+        }
+        // Nothing runs until somebody pays: that in plain words, GitHub's own kept beside them.
+        for message in ["The job was not started because recent account payments have failed or your spending limit needs to be increased.", "The job was not started because your account is locked due to a billing issue."] {
+            let r = of(&entry("FAILURE"), job(0, vec![]), json!([{ "annotation_level": "failure", "message": message }]));
+            assert_eq!((r.came, r.why.as_str(), r.said), (Came::Never, MINUTES, format!("\u{201c}{}\u{201d}", message.trim_end_matches('.'))));
         }
         // The machine was lost or stopped: no step says failure. Or the machine never got ready.
         for steps in [vec![ok.clone(), step(2, "Run npm test", "cancelled")], vec![ok.clone(), json!({ "number": 2, "name": "Run npm test", "conclusion": null })]] {
@@ -679,7 +769,7 @@ pub mod tests {
         dark.fix = p.fix.clone();
         for _ in 0..READS {
             assert_eq!(step(&dark, 50 * MIN, false), Act::Nothing);
-            dark.failed = Some(read(dark.failed.as_ref().unwrap(), None, 50 * MIN));
+            dark.failed = Some(read(dark.failed.as_ref().unwrap(), &dark, None, 50 * MIN));
         }
         assert_eq!(step(&dark, 50 * MIN, false), Act::Back("CI / test still fails after its session's repair".into()));
         // Fewer checks than before pass: repaired, after a while.
@@ -753,6 +843,71 @@ pub mod tests {
         assert_eq!((step(&p, MIN, false), with_user(&Pr { fix: None, ..p })), (Act::Clear, true));
     }
 
+    /// What keeps many checks from running is said once, in plain words first, on the card and at the second confirmation.
+    #[test]
+    fn r24_one_reason_is_said_once() {
+        let named = |n: usize, run: &Run| (0..n).map(|i| Run { name: format!("CI / job {i}"), ..run.clone() }).collect::<Vec<_>>();
+        let with = |runs: Vec<Run>| {
+            let mut p = pr("a1", "failing");
+            p.checks.failing = runs.iter().map(|r| r.name.clone()).collect();
+            known(p, &Pr::default(), false, 0, &runs)
+        };
+        let said = "\u{201c}The job was not started because recent account payments have failed\u{201d}";
+        let pay = Run { said: said.into(), ..run("", Came::Never, MINUTES) };
+        assert_eq!(with(named(1, &pay)).checks_line(), format!("GitHub didn't start CI / job 0: {MINUTES}. GitHub says: {said}"));
+        assert_eq!(with(named(3, &pay)).checks_line(), format!("GitHub didn't start these 3 checks: {MINUTES} (CI / job 0, CI / job 1, CI / job 2). GitHub says: {said}"));
+        for n in [3, 12, 40] {
+            let p = with(named(n, &pay));
+            for text in [p.checks_line(), gate(&p).needs_override.unwrap()] {
+                assert_eq!((text.matches(MINUTES).count(), text.matches(said).count()), (1, 1), "{text}");
+                assert!(text.starts_with(&format!("GitHub didn't start these {n} checks: ")) && text.chars().count() < 400, "{text}");
+            }
+        }
+        assert!(with(named(12, &pay)).checks_line().contains("(CI / job 0, CI / job 1, CI / job 2 and 9 more)"));
+        // Another reason of GitHub's, and the tower's own words, of several.
+        let lost = run("", Came::Never, "\u{201c}The runner lost communication\u{201d}");
+        assert_eq!(with(named(2, &lost)).checks_line(), "2 checks never ran: \u{201c}The runner lost communication\u{201d} (CI / job 0, CI / job 1)");
+        for (one, all) in WHYS {
+            let (came, says) = if one.contains("doesn't show") { (Came::Unknown, "2 checks failed, but") } else { (Came::Never, "2 checks never ran:") };
+            assert_eq!(with(named(2, &run("", came, one))).checks_line(), format!("{says} {all} (CI / job 0, CI / job 1)"));
+        }
+        // Each reason for itself, after those that really failed.
+        let mut mixed = [named(1, &failed_run()[0]), named(2, &pay)].concat();
+        (mixed[0].name, mixed[1].name) = ("CI / test".into(), "CI / lint".into());
+        mixed.push(run("CI / zoo", Came::Never, "it was cancelled"));
+        assert_eq!(with(mixed).checks_line(), format!("1 check failing: CI / test; GitHub didn't start these 2 checks: {MINUTES} (CI / lint, CI / job 1). GitHub says: {said}; CI / zoo never ran: it was cancelled"));
+    }
+
+    /// What GitHub answers for a check run again on the same commit is another run, wherever its name comes from.
+    #[test]
+    fn r24_a_run_is_told_from_the_one_before() {
+        let check = |at: &str, job: u64| json!({ "__typename": "CheckRun", "workflowName": "CI", "name": "test", "status": "COMPLETED", "conclusion": "FAILURE", "startedAt": at, "detailsUrl": format!("https://github.com/acme/shop/actions/runs/4/job/{job}") });
+        let status = |at: &str| json!({ "__typename": "StatusContext", "context": "host", "state": "ERROR", "startedAt": at, "targetUrl": "https://host.example.com/9" });
+        let of = |v: Vec<Value>| rollup(&Value::Array(v)).which;
+        let first = of(vec![check("2026-01-01T10:00:00Z", 7), status("2026-01-01T10:00:00Z")]);
+        assert_eq!((first.len(), &first), (2, &of(vec![status("2026-01-01T10:00:00Z"), check("2026-01-01T10:00:00Z", 7)])), "the same, however GitHub sorts them");
+        for again in [vec![check("2026-01-01T11:00:00Z", 8), status("2026-01-01T10:00:00Z")], vec![check("2026-01-01T10:00:00Z", 8), status("2026-01-01T10:00:00Z")], vec![check("2026-01-01T10:00:00Z", 7), status("2026-01-01T11:00:00Z")]] {
+            assert_ne!(of(again.clone()), first, "{again:?}");
+        }
+        // Two of one name that began together keep one name; one that never began has one too.
+        let two = |a, b| of(vec![check("2026-01-01T10:00:00Z", a), check("2026-01-01T10:00:00Z", b)]);
+        assert_eq!(two(7, 8), two(8, 7));
+        let mut never = check("", 7);
+        never.as_object_mut().unwrap().remove("startedAt");
+        assert_ne!(of(vec![never.clone()]), of(vec![check("", 8)]));
+        // It isn't the phone's or the panel's to know.
+        let p = Pr { checks: rollup(&json!([never])), ..pr("a1", "failing") };
+        assert!(!p.checks.which.is_empty() && p.view()["checks"].get("which").is_none() && p.view()["checks"]["failing"][0] == "CI / test");
+        let read = known(p.clone(), &Pr::default(), true, 0, &failed_run());
+        assert!(!read.failed.as_ref().unwrap().of.is_empty() && read.view()["failed"].get("of").is_none() && read.view()["failed"]["sha"] == "a1");
+        // Read once, it stays read until it is another run.
+        let known = known(p.clone(), &Pr::default(), true, 0, &failed_run());
+        assert!(real(&known) && seen(known.failed.as_ref(), &p, true, MIN).unwrap().runs.is_some());
+        let mut later = p.clone();
+        later.checks = rollup(&json!([check("2026-01-01T11:00:00Z", 8)]));
+        assert!(seen(known.failed.as_ref(), &later, true, MIN).unwrap().runs.is_none());
+    }
+
     #[test]
     fn r24_what_is_never_asked_about() {
         let with = |f: &dyn Fn(&mut Pr)| {
@@ -819,13 +974,13 @@ pub mod tests {
         p.failed = seen(None, &p, true, 0);
         for n in 1..=READS {
             assert!(to_read(&p, 0) && !with_user(&p), "{n}");
-            p.failed = Some(read(p.failed.as_ref().unwrap(), None, 0));
+            p.failed = Some(read(p.failed.as_ref().unwrap(), &p, None, 0));
         }
         assert!(!to_read(&p, AGAIN_MS - 1) && with_user(&p) && !real(&p));
         assert_eq!(p.checks_line(), "1 check failing: CI / test");
         // Read late, it is a line and an answer more on the card: that isn't taken away any more.
         assert!(to_read(&p, AGAIN_MS));
-        p.failed = Some(read(p.failed.as_ref().unwrap(), Some(failed_run()), AGAIN_MS));
+        p.failed = Some(read(p.failed.as_ref().unwrap(), &p, Some(failed_run()), AGAIN_MS));
         assert_eq!((real(&p), with_user(&p), step(&p, AGAIN_MS, false)), (true, true, Act::Nothing));
     }
 
