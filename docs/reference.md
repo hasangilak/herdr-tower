@@ -207,7 +207,9 @@ in amber until it is agreed); its button asks about one (a review that
 isn't agreed is said among what to mind, and the merge is still yours), "Confirm" merges it (a PR whose
 checks fail takes a third step, from its own row; a draft or a conflict is
 held back). "Merge all 3" is confirmed once for the whole chain, and the
-tower merges the PRs in order by itself: it waits for GitHub between
+tower merges the PRs in order by itself, each as the card showed it (one with
+a new commit since, or that goes into another branch by now, stays on the
+card and says so): it waits for GitHub between
 them, has a PR that fell behind or conflicts fixed by its session, and
 only hands one back to you (once, saying why) when it can't be fixed. What the brain raised shows its choices as buttons, the
 tower's pick in amber with its reason, and Other; a task that failed twice

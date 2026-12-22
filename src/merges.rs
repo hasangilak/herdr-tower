@@ -18,9 +18,17 @@
 //!   still fail after its fix, conflicts still there after it, a draft, a
 //!   rule of GitHub's (a required review), a merge GitHub refuses, or a wait
 //!   that ran out. The chain stops there; the PRs after it stay on the card.
-//! - Merging is still the user's: they confirmed this chain, and a PR that
-//!   changed meanwhile is merged only by its own fix and only when its
-//!   checks pass. Never `--admin`, always pinned to the head looked at.
+//! - **What the card showed.** The press names each PR with the commit and
+//!   the base its card showed (`Shown`). One that is another by then
+//!   (`unseen`) was never confirmed: the chain stops there. What is pushed
+//!   after the press is part of seeing the merge through; another base isn't
+//!   (`moved`), but for the one GitHub gives a PR when the PR it was stacked
+//!   on lands.
+//! - Merging is still the user's: they confirmed this chain, and a PR is
+//!   merged only when its checks pass. Never `--admin`, always pinned to the
+//!   head looked at.
+
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
@@ -82,7 +90,11 @@ pub struct Link {
     /// `owner/repo#n`.
     pub key: String,
     pub number: u64,
+    /// The branch it goes into, as the user confirmed it.
     pub base: String,
+    /// Its own branch: one stacked on it moves to `base` when it lands.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub branch: String,
     pub step: Step,
     /// When its step began: its waits are counted from here.
     pub since_ms: u64,
@@ -92,6 +104,9 @@ pub struct Link {
     /// Its head commit when the fix was asked for: a new one is its push.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub head_asked: String,
+    /// What the user hadn't seen of it when they pressed (`unseen`): the chain stops there.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub unseen: String,
     /// Merges GitHub refused that the next look didn't explain.
     #[serde(skip_serializing_if = "is_zero")]
     pub refused: u32,
@@ -99,6 +114,40 @@ pub struct Link {
 
 fn is_zero(n: &u32) -> bool {
     *n == 0
+}
+
+/// What a merge card showed of its PRs when its button was pressed, by key.
+pub type Shown = BTreeMap<String, As>;
+
+/// One PR as the card showed it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct As {
+    /// Its head commit.
+    pub head: String,
+    /// The branch it merges into.
+    pub base: String,
+}
+
+/// What the user can't have seen of `pr` (as GitHub has it at the press) on
+/// a card that showed it so: said after its number. None: nothing.
+pub fn unseen(shown: &As, pr: &Pr) -> Option<String> {
+    match () {
+        _ if shown.head.is_empty() || shown.base.is_empty() => Some("wasn't read yet when the card showed it".into()),
+        _ if pr.head_sha != shown.head => Some("has a new commit since the card showed it".into()),
+        _ if pr.base != shown.base => Some(elsewhere(&pr.base, &shown.base)),
+        _ => None,
+    }
+}
+
+fn elsewhere(now: &str, shown: &str) -> String {
+    format!("merges into {now} now, not into {shown} as the card showed")
+}
+
+/// `pr` goes into another branch than the user confirmed of `link`, and not
+/// because the PR of `chain` it was stacked on landed there.
+fn moved(chain: &Chain, link: &Link, pr: &Pr) -> bool {
+    pr.base != link.base && !chain.links.iter().any(|l| l.step == Step::Merged && l.branch == link.base && l.base == pr.base)
 }
 
 /// One "Merge all N", as the user confirmed it.
@@ -120,7 +169,7 @@ pub struct Chain {
 
 impl Chain {
     pub fn new(id: &str, card: &str, space: Option<String>, by: &str, prs: &[Pr], now: u64) -> Chain {
-        let links = prs.iter().map(|p| Link { key: p.key(), number: p.number, base: p.base.clone(), since_ms: now, ..Default::default() }).collect();
+        let links = prs.iter().map(|p| Link { key: p.key(), number: p.number, base: p.base.clone(), branch: p.head.clone(), since_ms: now, ..Default::default() }).collect();
         Chain { id: id.into(), card: card.into(), space, by: by.into(), links, started_ms: now, stopped: false }
     }
 
@@ -154,6 +203,9 @@ pub fn decide(link: &Link, pr: &Pr, now: u64) -> Do {
         "merged" => return Do::Landed,
         "closed" => return Do::Skip("it was closed".into()),
         _ => {}
+    }
+    if !link.unseen.is_empty() {
+        return Do::Back(format!("it {}", link.unseen));
     }
     if pr.draft {
         return Do::Back("it's a draft".into());
@@ -306,7 +358,16 @@ pub fn tick(chain: &mut Chain, w: &dyn World, now: u64) -> Tick {
             return Tick::Later;
         }
     };
-    match decide(link, &pr, now) {
+    let what = match decide(link, &pr, now) {
+        // (Merged or closed already: nothing to merge anywhere.)
+        d @ (Do::Landed | Do::Skip(_) | Do::Back(_)) => d,
+        _ if moved(&snapshot, link, &pr) => Do::Back(format!("it {}", elsewhere(&pr.base, &link.base))),
+        d => {
+            link.base = pr.base.clone();
+            d
+        }
+    };
+    match what {
         Do::Landed => {
             let ours = link.step == Step::Merging;
             set(link, Step::Merged, now);
@@ -544,6 +605,38 @@ mod tests {
         run(&mut chain, &w, 0);
         assert_eq!(w.did.borrow().as_slice(), ["landed #6 by github"]);
         assert_eq!(chain.links[1].step, Step::Skipped("it was closed".into()));
+    }
+
+    /// #2 was built on #1's branch: when #1 lands and its branch goes, GitHub gives #2 the base #1 went
+    /// into. That is the press seen through; any other base isn't, nor that one before #1 is in.
+    #[test]
+    fn a_stacked_pr_follows_the_one_below_it_and_goes_nowhere_else() {
+        let into = |n: u64, base: &str, sha: &str| Pr { base: base.into(), head: format!("part-{n}"), ..pr(n, "open", "mergeable", "clean", "passing", sha) };
+        let confirmed = [into(1, "dev", "a1"), into(2, "part-1", "b1")];
+        for (goes, merged) in [("dev", true), ("part-1", true), ("main", false)] {
+            let w = Fake::default();
+            w.script(1, vec![into(1, "dev", "a1")]);
+            w.script(2, vec![into(2, goes, "b1")]);
+            let mut chain = Chain::new("m6", "d1", None, "mac", &confirmed, 0);
+            run(&mut chain, &w, 0);
+            let last = w.did.borrow().last().cloned().unwrap();
+            assert_eq!(last, if merged { "landed #2 by mac" } else { "back #2: it merges into main now, not into part-1 as the card showed" }, "{goes}");
+        }
+        // A stack of three: each moves to where the one below it went.
+        let w = Fake::default();
+        for (n, sha) in [(1, "a1"), (2, "b1"), (3, "c1")] {
+            w.script(n, vec![into(n, "dev", sha)]);
+        }
+        let mut chain = Chain::new("m8", "d1", None, "mac", &[into(1, "dev", "a1"), into(2, "part-1", "b1"), into(3, "part-2", "c1")], 0);
+        run(&mut chain, &w, 0);
+        assert!(chain.links.iter().all(|l| l.step == Step::Merged), "{chain:?}");
+        // The one below wasn't merged: its base is nobody's confirmation.
+        let w = Fake::default();
+        w.script(1, vec![pr(1, "closed", "", "", "", "a1")]);
+        w.script(2, vec![into(2, "dev", "b1")]);
+        let mut chain = Chain::new("m7", "d1", None, "mac", &confirmed, 0);
+        run(&mut chain, &w, 0);
+        assert_eq!(w.did.borrow().as_slice(), ["back #2: it merges into dev now, not into part-1 as the card showed"]);
     }
 
     #[test]

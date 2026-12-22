@@ -186,8 +186,8 @@ pub(super) fn marks_view(i: usize, seen: &InView) -> AnyElement {
 /// the cards before did. Several: the tower's chain, which merges them in order.
 fn merge_send(card: &str, lines: &[Line], keys: Vec<String>, anyway: bool) -> model::Send {
     match (keys.as_slice(), keys.first().and_then(|k| lines.iter().find(|l| l.key == *k))) {
-        ([_], Some(l)) => model::Send::MergeOne { key: l.key.clone(), repo: l.pr.repo.clone(), number: l.pr.number, sha: l.pr.head_sha.clone(), anyway },
-        _ => model::Send::Merge { card: card.to_string(), prs: keys },
+        ([_], Some(l)) => model::Send::MergeOne { key: l.key.clone(), repo: l.pr.repo.clone(), number: l.pr.number, sha: l.pr.head_sha.clone(), base: l.pr.base.clone(), anyway },
+        _ => model::Send::Merge { card: card.to_string(), prs: keys, shown: super::prchip::shown(lines) },
     }
 }
 
@@ -1764,12 +1764,15 @@ mod tests {
     #[test]
     fn one_pr_is_merged_at_the_commit_its_card_showed() {
         let lines = [at(line(1, "main", "passing", Step::Confirm), "a1"), at(line(2, "main", "failing", Step::Idle), "b1")];
-        let one = |key: &str, sha: &str, number, anyway| model::Send::MergeOne { key: key.into(), repo: "acme/shop".into(), number, sha: sha.into(), anyway };
+        let one = |key: &str, sha: &str, number, anyway| model::Send::MergeOne { key: key.into(), repo: "acme/shop".into(), number, sha: sha.into(), base: "main".into(), anyway };
         assert_eq!(merge_send("d1", &lines, vec!["acme/shop#1".into()], false), one("acme/shop#1", "a1", 1, false));
         assert_eq!(merge_send("d1", &lines, vec!["acme/shop#2".into()], true), one("acme/shop#2", "b1", 2, true));
         // Several go in order, as they did.
         let both = vec!["acme/shop#1".to_string(), "acme/shop#2".to_string()];
-        assert_eq!(merge_send("d1", &lines, both.clone(), false), model::Send::Merge { card: "d1".into(), prs: both });
+        // With what the card showed of each of its PRs, one that isn't merged with them too.
+        let lines = [lines[0].clone(), lines[1].clone(), at(line(3, "dev", "failing", Step::Idle), "c1")];
+        let shown = [(1, "a1", "main"), (2, "b1", "main"), (3, "c1", "dev")].map(|(n, head, base)| (format!("acme/shop#{n}"), crate::merges::As { head: head.into(), base: base.into() })).into();
+        assert_eq!(merge_send("d1", &lines, both.clone(), false), model::Send::Merge { card: "d1".into(), prs: both, shown });
         // A commit the tower doesn't know is not merged at all.
         let e = merge_send("d1", &[line(3, "dev", "passing", Step::Idle)], vec!["acme/shop#3".into()], false).go().unwrap_err();
         assert!(e.to_string().contains("hasn't looked at this pull request"), "{e}");

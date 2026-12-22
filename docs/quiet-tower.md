@@ -1895,12 +1895,27 @@ worktree with the same `worktrees::add`).
 ## Merge all: the tower merges the chain
 
 A merge card's button names the PRs that can go cleanly ("Merge all 3").
-For one PR it asks, and "Confirm" merges it from the window, as before.
+For one PR it asks, and "Confirm" merges it from the window, as before: at
+the commit and into the branch its card showed (`prs::merge`), or not at all.
 For several, the one confirmation ("Confirm: merge all 3 in order") is
 for the whole chain, and the daemon merges it (`crate::merges`,
-`daemon::merges`; `{"cmd":"merge_chain","action":"start","card":…,"prs":[keys],"by":"mac"}`),
+`daemon::merges`; `{"cmd":"merge_chain","action":"start","card":…,"prs":[keys],"shown":{key:{"head","base"}},"by":"mac"}`),
 each chain on a thread of its own with a look every 15 s:
 
+- **Only what the card showed.** An open card changes in place: a PR joins
+  it, one gets a new commit, or goes into another branch. So the press names
+  the PRs to merge (`prs`) and what the card showed of each of its PRs
+  (`shown`: head commit and base), and GitHub is asked about each before
+  anything is merged (`merges::unseen`). A PR that isn't named is never
+  merged. One that is another by now stops the chain there: it and those
+  after it stay on the card, whose row says why, and the answer's `says`
+  names it, as it does one that came to the card since. Is it the first in
+  turn, nothing is merged. A press that doesn't say what its card showed (a
+  window from before it did) is refused whole, and so is one GitHub has no
+  answer to. Only the press counts: what is pushed after it, such as the fix
+  the chain asked for, never comes back as a question. Another base after
+  the press does, except the one GitHub gives a PR when the PR it was
+  stacked on lands.
 - **In order, one at a time.** The next PR starts only once GitHub says
   the one before is merged.
 - **Waits are not failures.** Right after a merge GitHub works out again

@@ -468,7 +468,8 @@ pub enum Request {
     },
     /// "Merge all N" on a merge card (see `crate::merges`): `start` merges
     /// `prs` (keys, in order) of the merge decision `card` one after the
-    /// other, by itself, as `by` (`mac`, `phone:<device>`) confirmed them;
+    /// other, by itself, as `by` (`mac`, `phone:<device>`) confirmed them:
+    /// `shown` is what the card showed of each of its PRs at the press;
     /// `stop` (`id`, or the card's running one) merges nothing more; `list`.
     MergeChain {
         action: String,
@@ -478,6 +479,8 @@ pub enum Request {
         card: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         prs: Vec<String>,
+        #[serde(default, skip_serializing_if = "crate::merges::Shown::is_empty")]
+        shown: crate::merges::Shown,
         #[serde(default, skip_serializing_if = "String::is_empty")]
         by: String,
     },
@@ -575,6 +578,8 @@ fn wait_for(req: &Request) -> Duration {
         Request::Model { .. } | Request::Brains { .. } | Request::Plan { .. } => Duration::from_secs(45),
         // A PR the tower doesn't know yet is looked up on GitHub first.
         Request::Validate { .. } | Request::Impact { .. } | Request::CantFix { .. } => Duration::from_secs(30),
+        // GitHub is asked about each of its PRs first.
+        Request::MergeChain { .. } => Duration::from_secs(75),
         // A session may be started for it (`tower start` takes a while).
         Request::ResolvePr { .. } => Duration::from_secs(200),
         // GitHub asked, its files read and who depends on it searched.

@@ -59,6 +59,9 @@ pub const API: u32 = 1;
 /// `impact`: who outside depends on what a PR changes (`impact` on a PR,
 /// `dependents` and `outside` on a predicted one), and a breaking change's warning.
 /// `releases`: each space's release track (`releases` in the state, `GET /v1/releases`).
+/// Never `merge_chain`: an app that knows that name sends several PRs without
+/// what it showed of them. A tower that takes several from a phone names it
+/// `merge_chain_shown` (docs/mobile-api.md, "Several PRs at one press").
 pub const FEATURES: &[&str] = &["quiet", "acts", "pairing", "bonjour", "reviews", "scores", "validation", "impact", "releases", "accounts", "jobs", "browsers", "progress", "scoring", "tasks", "resolve", "open-on-mac"];
 const MAX_CONNECTIONS: usize = 32;
 /// Connections open at once from one address.
@@ -1457,13 +1460,13 @@ impl Lan {
                 if let Some(no) = self.not_meant(device, &key, json!({ "shown_ms": body["shown_ms"], "token_ms": self.ctx.prs.token_age(token) })) {
                     return Some(no);
                 }
-                let Some(sha) = self.ctx.prs.take_token(token, &key, &device.id) else {
+                let Some(seen) = self.ctx.prs.take_token(token, &key, &device.id) else {
                     return Some(Response::error(403, "bad_token", "confirm first (POST …/confirm): the token is missing, used, for another PR or device, or older than two minutes"));
                 };
                 let Some(number) = n.parse::<u64>().ok() else { return Some(Response::error(404, "no_pr", "bad PR number")) };
                 let repo_name = format!("{owner}/{repo}");
                 let override_failing = body["override"].as_bool().unwrap_or(false);
-                match crate::prs::merge(self.ctx.prs.gh(), &repo_name, number, &sha, override_failing) {
+                match crate::prs::merge(self.ctx.prs.gh(), &repo_name, number, &seen.head, &seen.base, override_failing) {
                     Ok(_) => {
                         eprintln!("[phone] {} merged {key}", device.name);
                         let pr = self.ctx.prs.report_merged(&key, &format!("phone:{}", device.id)).or_else(|| self.ctx.prs.get(&key));

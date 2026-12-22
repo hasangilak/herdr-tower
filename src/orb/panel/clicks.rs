@@ -1427,6 +1427,22 @@ fn an_answer_that_goes_in_leaves_the_next_ones_undo_unpressed(cx: &mut TestAppCo
     });
 }
 
+/// "Merge both" says what the card showed of each of its PRs, in the old look too.
+#[gpui::test]
+fn a_chain_is_started_with_what_its_card_showed(cx: &mut TestAppContext) {
+    let w = Win::open(cx, "shown", Choice::Night, false, vec![merge(&[1, 2, 3])], vec![pr(1, "dev", "passing"), pr(2, "main", "passing"), pr(3, "main", "failing")]);
+    crate::protocol::SENT.set(Some(vec![]));
+    w.panel.update(w.cx, |p, cx| {
+        let d = p.decisions(cx).into_iter().find(|d| d.id == "m1").unwrap();
+        p.merge_act(&d, super::prchip::MergeAct::GoAll(vec!["acme/shop#1".into(), "acme/shop#2".into()]), cx);
+    });
+    w.cx.run_until_parked();
+    let sent = crate::protocol::SENT.take().unwrap();
+    let start = sent.iter().find(|r| r["cmd"] == "merge_chain").expect("nothing was sent");
+    assert_eq!((&start["action"], &start["prs"]), (&json!("start"), &json!(["acme/shop#1", "acme/shop#2"])));
+    assert_eq!(start["shown"], json!({ "acme/shop#1": { "head": "sha1", "base": "dev" }, "acme/shop#2": { "head": "sha2", "base": "main" }, "acme/shop#3": { "head": "sha3", "base": "main" } }));
+}
+
 /// It went in before the tower could take it back: its line stays while the
 /// state has it, and Undo can be pressed again.
 #[gpui::test]

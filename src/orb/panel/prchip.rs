@@ -53,14 +53,14 @@ pub(super) enum Step {
 
 impl Panel {
     /// Merges it as confirmed (in the background), then tells the daemon.
-    pub(super) fn merge_pr(&mut self, key: &str, repo: &str, number: u64, sha: &str, override_failing: bool, cx: &mut Context<Self>) {
+    pub(super) fn merge_pr(&mut self, key: &str, repo: &str, number: u64, sha: &str, base: &str, override_failing: bool, cx: &mut Context<Self>) {
         self.act(cx, |a| a.steps.insert(key.to_string(), Step::Merging));
         cx.notify();
-        let (key, repo, sha) = (key.to_string(), repo.to_string(), sha.to_string());
+        let (key, repo, sha, base) = (key.to_string(), repo.to_string(), sha.to_string(), base.to_string());
         let task = cx.background_executor().spawn({
             let (key, repo) = (key.clone(), repo.clone());
             async move {
-                let r = crate::prs::merge(&crate::prs::gh_bin(), &repo, number, &sha, override_failing);
+                let r = crate::prs::merge(&crate::prs::gh_bin(), &repo, number, &sha, &base, override_failing);
                 if r.is_ok() {
                     // The daemon asks GitHub too, then tells the session and the brain.
                     let _ = crate::protocol::send(&crate::protocol::Request::PrMerged { pr: key, by: "mac".into() });
@@ -217,6 +217,11 @@ pub(super) enum MergeAct {
     /// Stop the tower's chain (its id): nothing more is merged.
     Stop(String),
     Cancel(String),
+}
+
+/// What a merge card's lines show of its PRs: with "Merge all N" goes what the user saw.
+pub(super) fn shown(lines: &[Line]) -> crate::merges::Shown {
+    lines.iter().map(|l| (l.key.clone(), crate::merges::As { head: l.pr.head_sha.clone(), base: l.pr.base.clone() })).collect()
 }
 
 /// A "Merge all N" the daemon runs for a card (its `merges` in the state).
@@ -387,13 +392,16 @@ impl Panel {
                 a.steps.remove(&k);
                 a.chain.remove(&card);
             }),
-            MergeAct::GoAll(keys) => self.merge_chain(&card, keys, cx),
+            MergeAct::GoAll(keys) => {
+                let shown = self::shown(&self.merge_lines(d, cx));
+                self.merge_chain(&card, keys, shown, cx)
+            }
             MergeAct::Stop(id) => {
-                let req = crate::protocol::Request::MergeChain { action: "stop".into(), id, card: card.clone(), prs: vec![], by: String::new() };
+                let req = crate::protocol::Request::MergeChain { action: "stop".into(), id, card: card.clone(), prs: vec![], shown: Default::default(), by: String::new() };
                 cx.background_executor().spawn(async move { drop(crate::protocol::send(&req)) }).detach();
             }
             MergeAct::Go(k, anyway) => match self.tower.read(cx).prs.get(&k).cloned() {
-                Some(pr) => self.merge_pr(&k, &pr.repo, pr.number, &pr.head_sha, anyway, cx),
+                Some(pr) => self.merge_pr(&k, &pr.repo, pr.number, &pr.head_sha, &pr.base, anyway, cx),
                 None => self.act(cx, |a| drop(a.steps.insert(k, Step::Failed("the tower hasn't looked at this pull request yet".into())))),
             },
         }
@@ -418,7 +426,7 @@ impl Panel {
     }
 
     /// "Merge all N", confirmed: the daemon merges them in order from now on.
-    fn merge_chain(&mut self, card: &str, keys: Vec<String>, cx: &mut Context<Self>) {
+    fn merge_chain(&mut self, card: &str, keys: Vec<String>, shown: crate::merges::Shown, cx: &mut Context<Self>) {
         let first = keys.first().cloned().unwrap_or_default();
         self.act(cx, |a| {
             for k in &keys {
@@ -426,7 +434,7 @@ impl Panel {
             }
             a.steps.insert(first.clone(), Step::Merging);
         });
-        let req = crate::protocol::Request::MergeChain { action: "start".into(), id: String::new(), card: card.to_string(), prs: keys.clone(), by: "mac".into() };
+        let req = crate::protocol::Request::MergeChain { action: "start".into(), id: String::new(), card: card.to_string(), prs: keys.clone(), shown, by: "mac".into() };
         let task = cx.background_executor().spawn(async move { crate::protocol::send(&req) });
         let card = card.to_string();
         cx.spawn(async move |this, cx| {
