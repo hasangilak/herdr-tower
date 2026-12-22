@@ -32,6 +32,8 @@ impl Lan {
             ("GET", ["decisions", id]) => t().and_then(|t| decision(t, id)).map(|d| Response::json(200, &json!({ "decision": d }))),
             ("POST", ["decisions", id, "answer"]) => t().and_then(|t| self.answer_decision(t, req, device, id)),
             ("DELETE", ["decisions", id]) => t().and_then(|t| dismiss_decision(t, device, id)),
+            // An answer that hasn't gone in yet, taken back (a question set's too, by its own id).
+            ("POST", ["decisions" | "questions", id, "take-back"]) => t().and_then(|t| take_back(t, id)),
             // On hold (`{"reason": "<the user's words>"}`, may be empty), and back.
             ("POST", ["decisions", id, "hold"]) => t().and_then(|t| hold_decision(t, req, device, id, false)),
             ("POST", ["decisions", id, "unhold"]) => t().and_then(|t| hold_decision(t, req, device, id, true)),
@@ -436,6 +438,7 @@ fn refused(t: &dyn Tower, id: &str, r: Refused) -> Response {
             _ => Response::error(409, question_code(errors.first().map(|(_, why)| why.as_str()).unwrap_or("")), &r.to_string()),
         },
         Refused::Failed(why) => Response::error(409, "cannot_answer", why),
+        Refused::NotBack { id, why } => not_back(id, why),
     }
 }
 
@@ -454,6 +457,24 @@ fn dismiss_decision(t: &dyn Tower, device: &auth::Device, id: &str) -> Answered 
         Err(Refused::Unknown(_)) => Err(Response::error(404, "no_decision", "no decision with that id")),
         Err(e) => Err(Response::error(409, "cannot_dismiss", &e.to_string())),
     }
+}
+
+/// `POST /v1/decisions/{id}/take-back`: the answer never goes in, and its
+/// card waits again. `409 went_in` when it did already (`at_ms`: when, or null).
+fn take_back(t: &dyn Tower, id: &str) -> Answered {
+    match t.take_back(id) {
+        Ok(mut v) => {
+            v["decision"] = t.decision(id).unwrap_or_default();
+            Ok(Response::json(200, &v))
+        }
+        Err(e) => Err(refused(t, id, e)),
+    }
+}
+
+/// An answer that can't be taken back: it went in already (`at_ms`: when, or null).
+fn not_back(id: &str, why: &crate::daemon::asks::NotBack) -> Response {
+    let at = if let crate::daemon::asks::NotBack::WentIn(at) = why { *at } else { None };
+    Response::json(409, &json!({ "error": { "code": "went_in", "message": why.say(id), "at_ms": at } }))
 }
 
 /// `POST /v1/decisions/{id}/hold` (`{"reason"}`) and `/unhold` (`{"why"}`):
@@ -733,6 +754,13 @@ mod tests {
             let accounts = |_: bool| -> Result<Value> { anyhow::bail!("no sessions wait for an account here") };
             let plan = |_: &str, _: &str, _: &str| -> Result<Value> { anyhow::bail!("no plan here") };
             self.decisions.answer_with(id, body, submit, &Carry { asks: &self.asks, send: &send, agenda: &agenda, reopen: &reopen, accounts: &accounts, plan: &plan })
+        }
+        fn take_back(&self, id: &str) -> Result<Value, Refused> {
+            if !crate::decisions::is_id(id) {
+                let p = self.asks.take_back(id, &crate::daemon::asks::Word::Tap).map_err(|why| Refused::NotBack { id: id.to_string(), why })?;
+                return Ok(json!({ "ok": true, "id": id, "state": "open", "taken_back": [p.session] }));
+            }
+            self.decisions.take_back_with(id, &crate::daemon::asks::Word::Tap, &self.asks, &|_| Err(crate::daemon::asks::NotBack::WentIn(Some(7_000))))
         }
         fn meant(&self, target: &str, body: &Value) -> Result<(), Refused> {
             self.decisions.meant(target, body)
@@ -1160,6 +1188,34 @@ mod tests {
         r.delete(&format!("/v1/decisions/{other}"));
         let (st, v) = r.post(&format!("/v1/decisions/{other}/hold"), "{}");
         assert_eq!((st, code(&v)), (409, Some("closed")), "{v}");
+    }
+
+    /// The phone's Undo while an answer still waits: `take-back`, by the
+    /// decision's id or its question's; the calls list what can be.
+    #[test]
+    fn an_answer_that_waits_is_taken_back_from_the_phone() {
+        let r = rig("take-back");
+        let (q, id) = crate::daemon::asks::tests::waits_at_work(&r.tower.asks, &r.tower.decisions, "tw-q-t");
+        let (_, v) = r.get("/v1/decisions");
+        let w = &v["answers_waiting"][0];
+        assert_eq!((w["question"].as_str(), w["decision"].as_str(), w["answer"].as_str(), w["own"].as_bool()), (Some(q.as_str()), Some(id.as_str()), Some("Open it."), Some(false)), "{v}");
+        assert_eq!(r.get("/v1/state").1["answers_waiting"][0]["question"], q.as_str());
+        assert_eq!(r.stranger("POST", &format!("/v1/decisions/{id}/take-back")), 401);
+        let (st, v) = r.post(&format!("/v1/decisions/{id}/take-back"), "{}");
+        assert_eq!((st, v["taken_back"].clone(), v["decision"]["state"].as_str()), (200, json!(["tw-q-t"]), Some("open")), "{v}");
+        assert_eq!(v["decision"]["again"]["why"], "Your answer was taken back before it went in: \"Open it.\"");
+        assert!(r.get("/v1/decisions").1["answers_waiting"].as_array().unwrap().is_empty());
+        // Again, or one that went in: it says so. One nobody has: a 404.
+        let (st, v) = r.post(&format!("/v1/questions/{q}/take-back"), "{}");
+        assert_eq!((st, code(&v), &v["error"]["at_ms"]), (409, Some("went_in"), &Value::Null), "{v}");
+        let ship = r.raise("Shop", "Tabs or a sidebar?", &["Tabs", "A sidebar"]);
+        assert_eq!(r.post(&format!("/v1/decisions/{ship}/answer"), r#"{"choice":0}"#).0, 200);
+        let given = r.tower.decisions.get(&ship).unwrap().closed_ms;
+        assert!(given.is_some());
+        let (st, v) = r.post(&format!("/v1/decisions/{ship}/take-back"), "{}");
+        assert_eq!((st, code(&v), v["error"]["at_ms"].as_u64()), (409, Some("went_in"), given), "{v}");
+        assert_eq!(r.post("/v1/decisions/d000000000000/take-back", "{}").0, 404);
+        r.end();
     }
 
     /// The app from before says nothing about time: an answer right behind

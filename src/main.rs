@@ -931,14 +931,21 @@ enum Cmd {
         #[arg(long, default_value = "")]
         user_said: String,
     },
-    /// A tower takes back a decision it raised itself that is moot (`tower raise`; its id is in
-    /// `tower decisions`): it leaves the user's queue, no session is told, and the record says who
-    /// took it back, when and why. Only its own raise: never what a session asks, another tower's
-    /// raise, a PR's merge card, or one the user put on hold.
+    /// Take back an answer that hasn't gone in yet (a question set's or a decision's id): it waits
+    /// for its session's turn to end, or in the queue. It never goes in, and its card is open again
+    /// with its choices. One that went in already says so, and when. A session takes back the
+    /// tower's own answers; the user's only on their word, copied from what they told it since:
+    /// `--user-said "<their words>"`. The user has Undo on the card.
+    /// With `--why`, a tower takes back a decision it raised itself that is moot (`tower raise`):
+    /// it leaves the user's queue, no session is told, and the record says who took it back, when
+    /// and why. Never what a session asks, another tower's raise, a PR's merge card, or one the
+    /// user put on hold.
     TakeBack {
         id: String,
-        /// What makes it moot, in a few words: "PR #12 was closed".
         #[arg(long, default_value = "")]
+        user_said: String,
+        /// What makes a raise of the tower's own moot, in a few words: "PR #12 was closed".
+        #[arg(long, default_value = "", conflicts_with = "user_said")]
         why: String,
     },
     /// Put a decision on hold (`tower decisions` has its id): it stays listed, under On hold with
@@ -1548,18 +1555,10 @@ fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
+        Cmd::TakeBack { id, user_said, why } => take_back_cmd(&id, &user_said, &why),
         Cmd::Dismiss { id, user_said } => {
             answers::dismiss_as(&id, peers::caller(), &user_said)?;
             println!("Dismissed {id}.");
-            Ok(())
-        }
-        Cmd::TakeBack { id, why } => {
-            let r = protocol::send(&Request::TakeBack { id: id.trim().into(), why, from: peers::caller() })?;
-            if !r.ok {
-                bail!("{}", r.error.unwrap_or_default());
-            }
-            let v = r.state.unwrap_or_default();
-            println!("Taken back: \"{}\" is off the user's queue ({}). No session was told.", v["title"].as_str().unwrap_or(""), v["why"].as_str().unwrap_or(""));
             Ok(())
         }
         Cmd::Hold { id, reason } => hold_cmd(&id, &reason, false),
@@ -2584,6 +2583,28 @@ fn ok(req: Request) -> Result<()> {
 /// An id as `tower queue list` prints it (`#3` or `3`).
 fn queue_id(s: &str) -> Result<u64> {
     s.trim_start_matches('#').parse().map_err(|_| anyhow::anyhow!("{s} isn't an id (tower queue list shows them)"))
+}
+
+/// `tower take-back <id>`: an answer, or (`why`) a raise of the tower's own.
+fn take_back_cmd(id: &str, said: &str, why: &str) -> Result<()> {
+    let r = protocol::send(&Request::TakeBack { id: id.trim().into(), said: said.trim().into(), why: why.trim().into(), by: String::new(), from: peers::caller() })?;
+    if !r.ok {
+        bail!("{}", r.error.unwrap_or_default());
+    }
+    let v = r.state.unwrap_or_default();
+    if !why.trim().is_empty() {
+        println!("Taken back: \"{}\" is off the user's queue ({}). No session was told.", v["title"].as_str().unwrap_or(""), v["why"].as_str().unwrap_or(""));
+        return Ok(());
+    }
+    let list = |k: &str| v[k].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(", ");
+    let went = list("went_in");
+    let went = if went.is_empty() { String::new() } else { format!(" It had gone in already to {went}.") };
+    if v["own"] == true && said.trim().is_empty() {
+        println!("Taken back: the tower's answer to {id} doesn't go in to {}. It is open again: decide it anew with `tower recommend {id}`, or it goes to the user.", list("taken_back"));
+    } else {
+        println!("Taken back: the answer to {id} doesn't go in to {}. Its card is open again.{went}", list("taken_back"));
+    }
+    Ok(())
 }
 
 /// `tower decisions`: what only the user can decide, in queue order.

@@ -1209,7 +1209,11 @@ impl Panel {
         let queue = model::main_queue(all, &missions.muted());
         let mut cards = match self.off_items(cx) {
             Some(off) => off,
-            None => self.queue_items(&queue, true, &|_| "After that".to_string(), "Your queue is empty.", cx),
+            None => {
+                let mut items = self.queue_items(&queue, true, &|_| "After that".to_string(), "Your queue is empty.", cx);
+                items.extend(self.answers_waiting(None, cx));
+                items
+            }
         };
         if self.shown_open.is_some() {
             cards.push(div().px(px(4.0)).text_size(px(12.0)).text_color(g.faint).line_height(px(16.0)).child("Click the window, then press a number to answer.").into_any_element());
@@ -1299,7 +1303,11 @@ impl Panel {
         let queue = model::main_queue(all, &missions.muted());
         let cards = match self.off_items(cx) {
             Some(off) => off,
-            None => self.queue_items(&queue, true, &|_| String::new(), "", cx),
+            None => {
+                let mut items = self.queue_items(&queue, true, &|_| String::new(), "", cx);
+                items.extend(self.answers_waiting(None, cx));
+                items
+            }
         };
         let muted = missions.muted();
         let held: Vec<Decision> = self.held_decisions(cx).into_iter().filter(|d| !d.muted && !muted.iter().any(|m| d.in_space(m))).collect();

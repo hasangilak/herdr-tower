@@ -513,8 +513,12 @@ pub struct Decision {
     /// It was on hold and came back: why (its card says so).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub back: Option<Back>,
+    /// Where its answer went: what may still be on its way, and can be taken back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub via: Vec<Via>,
     /// It closed and was asked again soon after, under its key: how it
-    /// ended then (its card says so, and stays the same card).
+    /// ended then (its card says so, and stays the same card). Or its answer
+    /// was taken back before it went in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub again: Option<Back>,
     /// A merge card: what the user asked to have added to its PRs, as sent
@@ -531,6 +535,19 @@ pub struct Decision {
     /// (`Book::take_back`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub raised_by: Vec<String>,
+}
+
+/// A session a decision's answer went to: as the reply to its question set,
+/// or as an instruction in the send queue.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Via {
+    pub session: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub question: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queue: Option<u64>,
 }
 
 /// More the user asked for on a merge card's PRs, sent to their sessions.
@@ -1629,6 +1646,38 @@ impl Book {
         })
     }
 
+    /// The answer of `id` was taken back before it went in to `who`: it
+    /// waits for the user again, asked by those, and says so (`why`). They
+    /// answered it, so it isn't said again. False: no decision has that id,
+    /// or it is asked anew under another by now.
+    pub fn answer_back(&mut self, id: &str, who: &[Who], why: &str, now: u64) -> bool {
+        if let Some(i) = self.closed.iter().rposition(|d| d.id == id) {
+            if self.open.iter().any(|o| o.id == id || o.key == self.closed[i].key) {
+                return false;
+            }
+            let mut d = self.closed.remove(i);
+            (d.closed_ms, d.left) = (None, None);
+            d.sessions = who.to_vec();
+            d.told = true;
+            self.open.push(d);
+        }
+        let Some(d) = self.open.iter_mut().find(|d| d.id == id) else { return false };
+        d.state = State::Open;
+        d.answer.clear();
+        d.via.retain(|v| !who.iter().any(|w| w.address == v.session));
+        // (Its own line, with the time. Not `back`: that is "Back from hold", and rings the phone.)
+        (d.back, d.again) = (None, Some(Back { why: why.into(), at_ms: now }));
+        true
+    }
+
+    /// The decision answered with the reply to the question set `set`, or
+    /// the one that stands for it: the newest.
+    pub fn of_question(&self, set: &str) -> Option<&Decision> {
+        self.open.iter().rev().chain(self.closed.iter().rev()).find(|d| {
+            d.question_id.as_deref() == Some(set) || d.via.iter().any(|v| v.question.as_deref() == Some(set)) || d.sessions.iter().any(|w| w.question_id.as_deref() == Some(set))
+        })
+    }
+
     /// Closes an open decision as `state`. None: it isn't open.
     /// A plan's open question cards, as its questions are now (`questions`:
     /// each one's id and its card, if it has one): a card whose question is
@@ -1748,6 +1797,13 @@ impl Book {
         let d = self.closed.iter_mut().rev().find(|c| c.id == id)?;
         d.answer = with.trim().to_string();
         Some(d.clone())
+    }
+
+    /// Where the answer to `id` went.
+    pub fn note_via(&mut self, id: &str, via: Vec<Via>) {
+        if let Some(d) = self.open.iter_mut().chain(self.closed.iter_mut()).find(|d| d.id == id) {
+            d.via = via;
+        }
     }
 
     /// What an open decision is being answered with (a question's answer

@@ -331,7 +331,8 @@ pub fn told(who: &str, text: &str, at_ms: u64) {
 }
 
 /// What the user said to `who` lately, and when (in this run of the daemon):
-/// whether what a tower or a session does for them is on their word (`word`).
+/// whether what a tower or a session does for them, or words it gives as
+/// theirs, are (`word`, `Asks::take_back`).
 pub fn heard(who: &str) -> Vec<(u64, String)> {
     told_lately().lock().unwrap_or_else(|e| e.into_inner()).get(who).cloned().unwrap_or_default()
 }

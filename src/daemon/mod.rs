@@ -1339,7 +1339,9 @@ impl Daemon {
             // A decision's id: its question sets, its sessions or its task get the answer.
             Request::Answer { target, answers, submit, .. } if crate::decisions::is_id(&target) => return self.answer_decision(&target, &answers, submit),
             Request::Dismiss { id, .. } if crate::decisions::is_id(&id) => return self.dismiss_decision(&id),
-            Request::TakeBack { id, why, from } => return self.take_back_raise(&id, &why, from.as_deref()),
+            // With a reason: a tower's own raise that is moot. Else an answer that is still on its way.
+            Request::TakeBack { id, why, from, .. } if !why.trim().is_empty() => return self.take_back_raise(&id, &why, from.as_deref()),
+            Request::TakeBack { id, said, by, from, .. } => return self.take_back_said(&id, &said, &by, from.as_deref()),
             Request::Hold { id, reason, unhold, by, from } => return self.hold(&id, &reason, unhold, &by, from.as_deref()),
             Request::Answer { target, answers, submit, .. } => {
                 let answers: Vec<crate::questions::Answer> = match serde_json::from_value(answers) {
@@ -1912,6 +1914,52 @@ impl Daemon {
             b => b.to_string(),
         };
         match self.decisions.hold_with(id, reason, unhold, &by) {
+            Ok(v) => Response { ok: true, error: None, state: Some(v) },
+            Err(e) => Response::err(e),
+        }
+    }
+
+    /// `tower take-back`, Undo on a card: an answer that is still on its way
+    /// (`Decisions::take_back_with`, `Asks::take_back`), on whose `word`.
+    fn take_back(&self, id: &str, word: &asks::Word) -> Result<serde_json::Value, decisions::Refused> {
+        if !crate::decisions::is_id(id) {
+            let p = self.asks.take_back(id, word).map_err(|why| decisions::Refused::NotBack { id: id.to_string(), why })?;
+            return Ok(serde_json::json!({ "ok": true, "id": id, "state": "open", "taken_back": [p.session], "went_in": [], "own": p.own }));
+        }
+        let cancel = |n: u64| match self.sendq.cancel(n) {
+            Ok(_) => Ok(()),
+            Err(_) => Err(asks::NotBack::WentIn(match self.sendq.fact(n) {
+                crate::agenda::QueueFact::Delivered { at_ms, .. } => Some(at_ms),
+                _ => None,
+            })),
+        };
+        self.decisions.take_back_with(id, word, &self.asks, &cancel)
+    }
+
+    /// `take_back`, as a request asks for it. The user's own answer only by
+    /// their tap (`by`: the Mac, a phone), or by a session (a space's tower
+    /// too) with words they said to it since they answered. A terminal the
+    /// tower knows no session in is nobody's word: a session may run there.
+    fn take_back_said(&self, id: &str, said: &str, by: &str, from: Option<&str>) -> Response {
+        let brain = from.and_then(brains::name_at);
+        // (What it heard is kept by its name for a brain, by its terminal for any other session.)
+        let session = || from.and_then(|f| self.shared.with(|s| s.agents.iter().find(|a| a.address == f).map(|a| (f.to_string(), if a.name.is_empty() { f.to_string() } else { a.name.clone() }))));
+        let (who, heard) = match brain {
+            Some(b) => ("the tower".to_string(), brain::heard(&b)),
+            None => session().map_or(("a terminal".to_string(), vec![]), |(at, name)| (name, brain::heard(&at))),
+        };
+        let word = if by == "mac" || by.starts_with("phone:") {
+            asks::Word::Tap
+        } else if said.trim().is_empty() {
+            asks::Word::Tower
+        } else {
+            asks::Word::Said { who, words: said.trim().into(), heard }
+        };
+        let word = match self.asks.meant(id, word, &crate::covered::wants_back) {
+            Ok(word) => word,
+            Err(why) => return Response::err(decisions::Refused::NotBack { id: id.to_string(), why }),
+        };
+        match self.take_back(id, &word) {
             Ok(v) => Response { ok: true, error: None, state: Some(v) },
             Err(e) => Response::err(e),
         }

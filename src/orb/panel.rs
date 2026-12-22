@@ -199,6 +199,8 @@ pub struct Panel {
     /// answers changed under the eye) isn't answered by a key already on
     /// its way.
     shown_face: Option<(String, Instant)>,
+    /// The answers that are being taken back (`card::pull_answer`).
+    taking_back: std::collections::HashSet<String>,
     /// Where the first screen's sections are (`day`).
     day: day::DayUi,
     /// The open card's answers that are in view, by their number key: the
@@ -435,6 +437,7 @@ impl Panel {
             full: None,
             shown_open: None,
             shown_face: None,
+            taking_back: Default::default(),
             merge_face: None,
             day: day::DayUi::default(),
             in_view: Default::default(),

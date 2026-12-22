@@ -1285,10 +1285,37 @@ impl Panel {
         self.pick(id, cx);
     }
 
-    /// Answers that still go in (their session is busy): a line each, no card.
+    /// The user's answers that wait for their session's turn to end: a line
+    /// each with Undo, for as long as they wait. `space`: that one's only.
+    /// (Below the queue: they come and go by themselves, and above it that
+    /// would move the cards under a tap.)
+    pub(super) fn answers_waiting(&mut self, space: Option<&str>, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let t = self.tower.read(cx);
+        let leaving = t.deck.leaving_ids();
+        model::waiting_answers(t.state.as_ref().unwrap_or(&serde_json::Value::Null), space)
+            .into_iter()
+            .filter(|w| !leaving.contains(w.target()) && !self.taking_back.contains(w.target()))
+            .map(|w| {
+                let id = w.target().to_string();
+                h_flex()
+                    .w_full()
+                    .px(px(4.0))
+                    .gap(px(8.0))
+                    .items_center()
+                    .child(div().flex_1().min_w_0().child(cstat_busy(w.line())))
+                    .child(mbtn(format!("undo-{id}"), "Undo", false, None).on_click(cx.listener(move |this, _, _, cx| this.pull_answer(&id, cx))))
+                    .into_any_element()
+            })
+            .collect()
+    }
+
+    /// Answers that still go in (their session is busy): a line each, no
+    /// card. (One that waits for a turn to end has its own: `answers_waiting`.)
     fn on_its_way(&mut self, queue: &[Decision], cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let leaving = self.tower.read(cx).deck.leaving_ids();
-        let list: Vec<&Decision> = queue.iter().filter(|d| d.state == Stage::Answering && !leaving.contains(&d.id)).collect();
+        let t = self.tower.read(cx);
+        let leaving = t.deck.leaving_ids();
+        let waiting = model::waiting_answers(t.state.as_ref().unwrap_or(&serde_json::Value::Null), None);
+        let list: Vec<&Decision> = queue.iter().filter(|d| d.state == Stage::Answering && !leaving.contains(&d.id) && !waiting.iter().any(|w| w.target() == d.id)).collect();
         list.into_iter()
             .map(|d| {
                 // The tower merges it: how far it is, and a way to stop it.
@@ -1312,6 +1339,30 @@ impl Panel {
                 div().px(px(4.0)).child(cstat_busy(format!("Your answer goes in{}: {}", if to.is_empty() { String::new() } else { format!(" ({to})") }, plain(d.headline())))).into_any_element()
             })
             .collect()
+    }
+
+    /// Undo on an answer that waits for its session: the daemon takes it
+    /// back, and its card is open again. A refusal (it went in) says so above the input.
+    fn pull_answer(&mut self, id: &str, cx: &mut Context<Self>) {
+        if !self.taking_back.insert(id.to_string()) {
+            return;
+        }
+        let (id, id2) = (id.to_string(), id.to_string());
+        let task = cx.background_executor().spawn(async move { crate::protocol::send(&crate::protocol::Request::TakeBack { id: id2, said: String::new(), why: String::new(), by: "mac".into(), from: None }) });
+        cx.spawn(async move |this, cx| {
+            let r = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.taking_back.remove(&id);
+                match r {
+                    Ok(r) if r.ok => {}
+                    Ok(r) => this.status = Some((false, r.error.unwrap_or_else(|| "It couldn't be taken back.".into()))),
+                    Err(e) => this.status = Some((false, format!("It couldn't be taken back: {e:#}"))),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     /// What was just answered, on the line that is always there (so nothing

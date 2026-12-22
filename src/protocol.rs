@@ -398,10 +398,19 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         said: String,
     },
-    /// A tower takes back a decision it raised itself, because `why`: it is
-    /// moot (`word::Daemon::take_back_raise`). `from`: the caller's terminal.
+    /// An answer that is still on its way (to a question set, or a decision
+    /// `d…`) taken back: it never goes in, and its card is open again.
+    /// `said`: the user's words for it, from a session that asks for them.
+    /// `by`: the user's own tap (`mac`). `from`: the caller's terminal; one
+    /// without a session isn't taken for the user. With `why`: a tower takes
+    /// back a decision it raised itself, which is moot
+    /// (`word::Daemon::take_back_raise`).
     TakeBack {
         id: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        said: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        by: String,
         #[serde(default, skip_serializing_if = "String::is_empty")]
         why: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]

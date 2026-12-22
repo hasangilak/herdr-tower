@@ -709,6 +709,8 @@ is asked for, and `state.json` carries them marked `muted: true`.
   it asks now: the turn it is on is on their words, or it gives them with
   `--user-said "<their words>"` and they are among the last twelve things the
   user said to it. `hold`: the same, or its reason is in the user's words.
+  An answer the user took back (`tower take-back`, Undo) uses up what they said
+  before: only words from then on answer the card.
   `unhold`: the same since it was put on hold; a tower also when what it
   waited for is done (`--why`). Anything else is refused in one sentence
   (`ok: false`), and the card stays. The tower's own answers

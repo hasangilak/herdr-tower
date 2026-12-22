@@ -274,6 +274,47 @@ impl HoldOf {
     }
 }
 
+/// An answer of the user's that still waits for its session's turn to end (the state's `answers_waiting`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WaitingAnswer {
+    pub question: String,
+    pub decision: Option<String>,
+    pub session: String,
+    pub name: String,
+    pub space: Option<String>,
+    pub answer: String,
+    /// The tower's own.
+    pub own: bool,
+    pub at_ms: u64,
+}
+
+impl WaitingAnswer {
+    /// What Undo takes back: its card, else its question.
+    pub fn target(&self) -> &str {
+        self.decision.as_deref().unwrap_or(&self.question)
+    }
+
+    /// Its line: `Your answer goes in when shop's turn ends: "Yes, open it."`
+    pub fn line(&self) -> String {
+        let who = if self.name.is_empty() { &self.session } else { &self.name };
+        format!("Your answer goes in when {who}'s turn ends: \"{}\"", self.answer.split_whitespace().collect::<Vec<_>>().join(" "))
+    }
+}
+
+/// The user's answers that wait, oldest first: one for each card (`space`: those of it only).
+pub fn waiting_answers(state: &Value, space: Option<&str>) -> Vec<WaitingAnswer> {
+    let all: Vec<WaitingAnswer> = state["answers_waiting"].as_array().into_iter().flatten().filter_map(|v| serde_json::from_value(v.clone()).ok()).collect();
+    let mut out: Vec<WaitingAnswer> = vec![];
+    for w in all.into_iter().filter(|w| !w.own && !w.question.is_empty()) {
+        let here = space.is_none_or(|s| w.space.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(s)));
+        if here && !out.iter().any(|o| o.target() == w.target()) {
+            out.push(w);
+        }
+    }
+    out
+}
+
 /// The open decisions on hold, newest hold first (the state's `decisions_held`).
 pub fn held(state: &Value) -> Vec<Decision> {
     state["decisions_held"].as_array().map(|a| a.iter().filter_map(|v| serde_json::from_value::<Decision>(v.clone()).ok()).filter(|d| !d.id.is_empty()).collect()).unwrap_or_default()
@@ -2041,6 +2082,18 @@ pub fn receipt_text(what: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The user's answers that wait, one line for each card, each taken back by its card's id; the tower's own have none.
+    #[test]
+    fn an_answer_that_waits_has_a_line_with_its_undo() {
+        let w = |q: &str, d: &str, space: &str, answer: &str, own: bool| json!({ "question": q, "decision": if d.is_empty() { Value::Null } else { json!(d) }, "session": "t5", "name": "shop", "space": space, "title": "Open it?", "answer": answer, "own": own, "at_ms": 5 });
+        let state = json!({ "answers_waiting": [w("q1", "d1", "Shop", "Yes,\n open it.", false), w("q2", "d1", "Shop", "Yes, open it.", false), w("q3", "", "Docs", "Not yet", false), w("q4", "d4", "Shop", "Yes", true)] });
+        let all = waiting_answers(&state, None);
+        assert_eq!(all.iter().map(WaitingAnswer::target).collect::<Vec<_>>(), ["d1", "q3"]);
+        assert_eq!(all[0].line(), "Your answer goes in when shop's turn ends: \"Yes, open it.\"");
+        assert_eq!(waiting_answers(&state, Some("docs")).iter().map(WaitingAnswer::target).collect::<Vec<_>>(), ["q3"]);
+        assert!(waiting_answers(&json!({}), None).is_empty() && waiting_answers(&Value::Null, None).is_empty());
+    }
 
     /// Paused, the line says so and what still holds it after Play; else
     /// why the room is full, or that the first opens soon.
