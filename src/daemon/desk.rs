@@ -45,6 +45,10 @@ impl Tower for Daemon {
         self.decide(id, body, submit)
     }
 
+    fn take_back(&self, id: &str) -> Result<Value, Refused> {
+        Daemon::take_back(self, id, true)
+    }
+
     fn dismiss(&self, id: &str) -> Result<Value, Refused> {
         self.decisions.dismiss_with(id, &self.asks)
     }

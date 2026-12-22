@@ -384,6 +384,19 @@ pub enum Request {
     },
     /// The user dismissed a question set, or a decision (`d…`).
     Dismiss { id: String },
+    /// An answer that is still on its way (to a question set, or a decision
+    /// `d…`) taken back: it never goes in, and its card is open again.
+    /// `said`: the user's words for it, from a session that asks for them.
+    /// `by`, `from`: as in `Hold`; with neither, the user typed it.
+    TakeBack {
+        id: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        said: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        by: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+    },
     /// A decision put on hold (`reason`: the user's words, may be empty),
     /// or let go from hold (`unhold`; `reason`: what brought it back). `by`:
     /// who (`mac`, `phone:<device>`); none: the caller's terminal (`from`)

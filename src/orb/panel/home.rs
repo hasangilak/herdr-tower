@@ -1253,7 +1253,11 @@ impl Panel {
         let queue = model::main_queue(all, &missions.muted());
         let items = match self.off_items(cx) {
             Some(off) => off,
-            None => self.queue_items(&queue, true, &|n| format!("{n} more waiting"), if look::before() { "Nothing needs you." } else { "" }, cx),
+            None => {
+                let mut items = self.queue_items(&queue, true, &|n| format!("{n} more waiting"), if look::before() { "Nothing needs you." } else { "" }, cx);
+                items.extend(self.answers_waiting(None, cx));
+                items
+            }
         };
         if !look::before() {
             // What needs you, what is moving, what got finished, and the spaces that rest.

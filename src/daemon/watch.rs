@@ -899,6 +899,7 @@ impl Radar {
 
     /// A question a session asks, told to the user (`asks`): as a blocked
     /// session's notice, held for another space in focus as usual.
+    /// (Only its first paragraph is spoken.)
     fn announce(&self, address: &str, text: &str) {
         let (name, space) = self.name_space(address);
         // Its session by its space and what it works on: as it is written, and as it is said.
@@ -908,7 +909,7 @@ impl Radar {
         }
         self.shared.alert(address, &text, "blocked");
         if self.alerts.blocked {
-            self.mouth.needs_you(said, None);
+            self.mouth.needs_you(said.split("\n\n").next().unwrap_or_default(), None);
         }
     }
 

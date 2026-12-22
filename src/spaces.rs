@@ -878,7 +878,7 @@ fn digest_text(space: &str, items: &[&Entry], s: &Spaces) -> String {
     out
 }
 
-fn chrono_hm(ms: u64) -> String {
+pub(crate) fn chrono_hm(ms: u64) -> String {
     let secs = (ms / 1000) as libc::time_t;
     // SAFETY: localtime_r fills the struct we own.
     let t = unsafe {

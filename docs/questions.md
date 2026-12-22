@@ -126,14 +126,26 @@ closes it. A text question set closes by itself when the session starts
 working again (it got a prompt from anywhere), and can be dismissed
 (`DELETE /v1/questions/{id}`, `tower dismiss <id>`).
 
+A reply that still waits for its session's turn to end can be taken back
+(`tower take-back <id>`, Undo on the Mac and the phone): it never goes in and
+its card is open again, saying so. It goes in or it is taken back, never
+both: both take it out of the same place, under one lock
+(`Asks::take_back`, `Asks::due_reply`). A session takes back the tower's own
+answers; the user's only with their words (`--user-said`). The tower's own
+taken back is undecided again, and the user's after the usual wait.
+
 Its answer is **one reply** typed into the session as the user would (no
 sender note): the chosen recommendation's text or the user's own words
 (typed or spoken, with files attached as the panel does), several questions
 numbered `1.`, `2.`, …. If the session is working again by then, the reply
-waits (`status: queued`) and goes in when that turn ends. A waiting reply
-is dropped (and logged) when the session is gone, after 30 minutes, or when
-the session finished and started a turn of its own meanwhile (herdr-core's
-turn count; a dialog on the way doesn't count). It is typed only while the
+waits (`status: queued`) and goes in when that turn ends, however long the
+turn takes, a restart of the tower included. A waiting reply is dropped when
+the session is gone, when it finished and started a turn of its own meanwhile
+(herdr-core's turn count; a dialog on the way doesn't count), or when that
+turn ended over 30 minutes ago (the tower wasn't there to type it). The
+user's answer then comes back to them, with the reason and their words; one
+the tower gave itself goes back to the brain (`[queue] <session> didn't get
+your own answer …`), and the user isn't told. It is typed only while the
 session is idle or done (read again just before; `hc send --if idle` when
 idle), never into a dialog.
 

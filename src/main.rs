@@ -920,6 +920,15 @@ enum Cmd {
     },
     /// Dismiss a question set, or a decision (it shows no more; nothing is sent).
     Dismiss { id: String },
+    /// Take back an answer that hasn't gone in yet (a question set's or a decision's id): it waits
+    /// for its session's turn to end, or in the queue. It never goes in, and its card is open again
+    /// with its choices. One that went in already says so, and when. A session takes back the
+    /// tower's own answers; the user's only on their word: `--user-said "<their words>"`.
+    TakeBack {
+        id: String,
+        #[arg(long, default_value = "")]
+        user_said: String,
+    },
     /// Put a decision on hold (`tower decisions` has its id): it stays listed, under On hold with
     /// your words, but is not counted, not said and not reminded until it is updated (new commits
     /// or checks on its PRs, its session raises it again), what it waits for looks done (a PR
@@ -1523,6 +1532,7 @@ fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
+        Cmd::TakeBack { id, user_said } => take_back_cmd(&id, &user_said),
         Cmd::Dismiss { id } => {
             answers::dismiss(&id)?;
             println!("Dismissed {id}.");
@@ -2550,6 +2560,24 @@ fn ok(req: Request) -> Result<()> {
 /// An id as `tower queue list` prints it (`#3` or `3`).
 fn queue_id(s: &str) -> Result<u64> {
     s.trim_start_matches('#').parse().map_err(|_| anyhow::anyhow!("{s} isn't an id (tower queue list shows them)"))
+}
+
+/// `tower take-back <id>`.
+fn take_back_cmd(id: &str, said: &str) -> Result<()> {
+    let r = protocol::send(&Request::TakeBack { id: id.trim().into(), said: said.trim().into(), by: String::new(), from: peers::caller() })?;
+    if !r.ok {
+        bail!("{}", r.error.unwrap_or_default());
+    }
+    let v = r.state.unwrap_or_default();
+    let list = |k: &str| v[k].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(", ");
+    let went = list("went_in");
+    let went = if went.is_empty() { String::new() } else { format!(" It had gone in already to {went}.") };
+    if v["own"] == true && said.trim().is_empty() {
+        println!("Taken back: the tower's answer to {id} doesn't go in to {}. It is open again: decide it anew with `tower recommend {id}`, or it goes to the user.", list("taken_back"));
+    } else {
+        println!("Taken back: the answer to {id} doesn't go in to {}. Its card is open again.{went}", list("taken_back"));
+    }
+    Ok(())
 }
 
 /// `tower decisions`: what only the user can decide, in queue order.

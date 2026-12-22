@@ -178,7 +178,7 @@ impl Decisions {
     /// Changes the book, keeps it, and publishes the queue as it stands
     /// now. The book is held until the state has it, so two changes at once
     /// never leave the older queue in the state.
-    fn change<R>(&self, f: impl FnOnce(&mut Book, u64) -> R) -> R {
+    pub(super) fn change<R>(&self, f: impl FnOnce(&mut Book, u64) -> R) -> R {
         let now = crate::history::now_ms();
         let (r, back, review_held) = {
             let mut b = lock(&self.book);
@@ -830,7 +830,9 @@ impl Decisions {
         let list: Vec<Value> = b.ordered(now).into_iter().filter(|d| wanted(d) && !d.held()).map(|d| d.view(in_muted(d, &muted))).collect();
         // On hold: listed apart, not counted.
         let held: Vec<Value> = held_views(&b, &muted).into_iter().filter(|v| b.find(v["id"].as_str().unwrap_or("")).is_some_and(wanted)).collect();
-        let mut v = json!({ "space": space, "count": list.len(), "decisions": list, "on_hold": held });
+        // Answers that wait for their session's turn to end: each can be taken back.
+        let waiting: Vec<Value> = self.shared.with(|s| s.answers_waiting.clone()).into_iter().filter(|v| space.is_none() || v["space"].as_str().is_some_and(|s| space.as_deref().is_some_and(|w| w.eq_ignore_ascii_case(s)))).collect();
+        let mut v = json!({ "space": space, "count": list.len(), "decisions": list, "on_hold": held, "answers_waiting": waiting });
         if all {
             // Those that are over go without all there was to read (each may be pages long): one of them by its id has it.
             let over = |d: &Decision| {
@@ -928,6 +930,12 @@ fn rule_view(d: &Decision, answer: &str) -> Value {
     json!({ "can": text.is_some(), "text": text })
 }
 
+/// Where an answer went that the queue took (`Carry::send`'s word).
+fn queued_to(sent: &Value) -> Option<decisions::Via> {
+    let s = |k: &str| sent[k].as_str().unwrap_or("").to_string();
+    Some(decisions::Via { session: s("session"), name: s("name"), question: None, queue: Some(sent["queue_id"].as_u64().filter(|n| *n > 0)?) })
+}
+
 /// Why an answer to a decision (or its dismissal) was refused. As a
 /// sentence it is what `tower answer` prints; the phone API gives each its
 /// own status and code.
@@ -946,12 +954,15 @@ pub enum Refused {
     Questions(Vec<(String, String)>),
     /// It fits, and couldn't be carried out (the queue, the agenda ledger).
     Failed(String),
+    /// Its answer isn't taken back (`take_back`), and why.
+    NotBack { id: String, why: super::asks::NotBack },
 }
 
 impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Refused::Unknown(id) => write!(f, "no decision {id} (`tower decisions` lists them)"),
+            Refused::NotBack { id, why } => f.write_str(&why.say(id)),
             Refused::Closed { id, state } => write!(f, "already answered: {id} is {} already", state.word()),
             Refused::Merge(why) | Refused::Bad(why) | Refused::Failed(why) => f.write_str(why),
             Refused::Questions(errors) => f.write_str(&errors.iter().map(|(session, why)| format!("{session}: {why}")).collect::<Vec<_>>().join("; ")),
@@ -998,16 +1009,21 @@ impl Decisions {
                     Ok(t) => t,
                     Err(why) => return Err(Refused::Bad(why)),
                 };
-                let (mut answered, mut errors) = (vec![], skipped);
+                let (mut answered, mut errors, mut via) = (vec![], skipped, vec![]);
                 for (session, set) in sets.iter().filter(|(_, set)| take.iter().any(|t| &t.id == set) || !open.iter().any(|o| &o.id == set)) {
                     match with.asks.answer(set, &answers, submit) {
-                        Ok(s) => answered.push(json!({ "session": session, "question": s.id, "status": s.status })),
+                        Ok(s) => {
+                            via.push(decisions::Via { session: s.session.clone(), name: s.name.clone(), question: Some(s.id.clone()), queue: None });
+                            answered.push(json!({ "session": session, "question": s.id, "status": s.status }));
+                        }
                         Err(e) => errors.push((session.clone(), format!("{e:#}"))),
                     }
                 }
                 if answered.is_empty() {
                     return Err(Refused::Questions(errors));
                 }
+                self.change(|b, _| b.note_via(id, via));
+                with.asks.refresh_waiting();
                 // Its sets close as their dialogs go, and the decision with them.
                 let state = self.get(id).map(|d| d.state).filter(|s| *s != State::Open).unwrap_or(State::Answering);
                 let errors: Vec<String> = errors.iter().map(|(session, why)| format!("{session}: {why}")).collect();
@@ -1035,6 +1051,7 @@ impl Decisions {
                 if sent.is_empty() && !to.is_empty() {
                     return Err(Refused::Failed(format!("its answer couldn't be sent: {}", errors.join("; "))));
                 }
+                self.change(|b, _| b.note_via(id, sent.iter().filter_map(queued_to).collect()));
                 self.answered(id, &label);
                 Ok(json!({ "ok": true, "id": id, "state": "answered", "answer": label, "sent": sent, "errors": errors }))
             }
@@ -1049,6 +1066,7 @@ impl Decisions {
                 if sent.is_empty() && !to.is_empty() {
                     return Err(Refused::Failed(format!("its answer couldn't be sent: {}", errors.join("; "))));
                 }
+                self.change(|b, _| b.note_via(id, sent.iter().filter_map(queued_to).collect()));
                 self.answered(id, &label);
                 let rule = rule_view(&d, &label);
                 Ok(json!({ "ok": true, "id": id, "state": "answered", "answer": label, "sent": sent, "errors": errors, "rule": rule }))
@@ -1282,6 +1300,60 @@ impl Decisions {
         Some((raised.id, told))
     }
 
+    /// The answer to the question set `set` was taken back: the decision it
+    /// answered waits for the user again, and says so (`why`). False: none did.
+    pub fn answer_back(&self, set: &str, why: &str) -> bool {
+        self.change(|b, now| {
+            let Some(d) = b.of_question(set) else { return false };
+            let (id, was) = (d.id.clone(), d.via.iter().find(|v| v.question.as_deref() == Some(set)).cloned());
+            // (Who asks it, the question sets say next: `sync_questions`.)
+            let who: Vec<decisions::Who> = was.iter().map(|v| decisions::Who { question_id: Some(set.into()), ..decisions::Who::new(&v.session, &v.name) }).collect();
+            b.answer_back(&id, &who, why, now)
+        })
+    }
+
+    /// The decision that was answered with the reply to `set`.
+    pub fn answered_by(&self, set: &str) -> Option<String> {
+        lock(&self.book).of_question(set).map(|d| d.id.clone())
+    }
+
+    /// `tower take-back <decision>`, Undo on its card: what of its answer is
+    /// still on its way (a reply that waits for its session's turn to end, an
+    /// instruction in the queue: `cancel` takes that out of it) never goes in,
+    /// and the decision waits for the user again. `theirs`: the user did it,
+    /// or said so. Refused when all of it went in already, saying when.
+    pub fn take_back_with(&self, id: &str, theirs: bool, asks: &Asks, cancel: &dyn Fn(u64) -> Result<(), super::asks::NotBack>) -> Result<Value, Refused> {
+        use super::asks::NotBack;
+        let Some(d) = self.get(id) else { return Err(Refused::Unknown(id.to_string())) };
+        let refused = |why: NotBack| Refused::NotBack { id: id.to_string(), why };
+        let (mut back, mut waits, mut went) = (vec![], vec![], None);
+        for v in &d.via {
+            let r = match (&v.question, v.queue) {
+                (Some(q), _) => asks.take_back(q, theirs).map(|_| ()),
+                // (What is in the queue for a card is the user's word.)
+                (None, Some(_)) if !theirs => Err(NotBack::TheUsers),
+                (None, Some(n)) => cancel(n).map(|_| waits.push(decisions::Who::new(&v.session, &v.name))),
+                (None, None) => continue,
+            };
+            match r {
+                Ok(()) => back.push(v.session.clone()),
+                Err(NotBack::WentIn(at)) => went = went.max(at),
+                Err(why) => return Err(refused(why)),
+            }
+        }
+        if back.is_empty() {
+            // (An answer that needed no session went in when it was given.)
+            let given = d.closed_ms.filter(|_| d.state.word() == "answered");
+            return Err(refused(NotBack::WentIn(went.or(given))));
+        }
+        if !waits.is_empty() {
+            let why = format!("Your answer was taken back before it went in: \"{}\"", crate::gist::cut_at_word(d.answer.trim(), 160));
+            self.change(|b, now| b.answer_back(id, &waits, &why, now));
+        }
+        let went: Vec<&str> = d.via.iter().map(|v| v.session.as_str()).filter(|s| !back.iter().any(|b| b == s)).collect();
+        Ok(json!({ "ok": true, "id": id, "state": self.get(id).map(|d| d.state.word()), "taken_back": back, "went_in": went }))
+    }
+
     /// `tower dismiss <decision>`: out of the queue, with nothing sent. A
     /// question's sets are dismissed with it. One that is over already
     /// says how it ended.
@@ -1397,9 +1469,18 @@ fn entry_of(d: &Decision) -> crate::history::Entry {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::decisions::{Kind, Who};
+
+    /// Answers `id`, what goes to a session through `send`, and nothing else asked for.
+    pub fn answered_with(d: &Decisions, asks: &Asks, id: &str, body: &Value, send: &dyn Fn(&str, &str) -> Result<Value>) -> Value {
+        let agenda = |_: &crate::agenda::Cmd| -> crate::protocol::Response { panic!("no agenda") };
+        let reopen = |_: &crate::reopen::Pick| -> Result<Value> { panic!("no reopen") };
+        let accounts = |_: bool| -> Result<Value> { panic!("no accounts") };
+        let plan = |_: &str, _: &str, _: &str| -> Result<Value> { panic!("no plan") };
+        d.answer_with(id, body, true, &Carry { asks, send, agenda: &agenda, reopen: &reopen, accounts: &accounts, plan: &plan }).unwrap()
+    }
 
     fn shared() -> Shared {
         Shared::new(super::super::state::State::new("ptt", "test", "test"))
