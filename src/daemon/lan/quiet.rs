@@ -31,7 +31,7 @@ impl Lan {
             ("GET", ["decisions"]) => t().map(|t| Response::json(200, &t.decisions(q("space"), q("all") == Some("1")))),
             ("GET", ["decisions", id]) => t().and_then(|t| decision(t, id)).map(|d| Response::json(200, &json!({ "decision": d }))),
             ("POST", ["decisions", id, "answer"]) => t().and_then(|t| self.answer_decision(t, req, device, id)),
-            ("DELETE", ["decisions", id]) => t().and_then(|t| dismiss_decision(t, id)),
+            ("DELETE", ["decisions", id]) => t().and_then(|t| dismiss_decision(t, device, id)),
             // On hold (`{"reason": "<the user's words>"}`, may be empty), and back.
             ("POST", ["decisions", id, "hold"]) => t().and_then(|t| hold_decision(t, req, device, id, false)),
             ("POST", ["decisions", id, "unhold"]) => t().and_then(|t| hold_decision(t, req, device, id, true)),
@@ -420,6 +420,8 @@ fn refused(t: &dyn Tower, id: &str, r: Refused) -> Response {
         Refused::Closed { id, state } => closed(id, state.word()),
         Refused::Merge(_) => merge_error(&now),
         Refused::Bad(why) => Response::error(400, "bad_answer", why),
+        Refused::Changed(why) => Response::error(409, "changed", why),
+        Refused::Soon(soon) => too_soon(soon),
         Refused::Questions(errors) => match now["state"].as_str() {
             // Its question went meanwhile (answered in the session, the session gone): it is over.
             Some(state @ ("answered" | "dismissed" | "stopped")) => {
@@ -431,10 +433,16 @@ fn refused(t: &dyn Tower, id: &str, r: Refused) -> Response {
     }
 }
 
+/// An answer that can't have been meant for the card it names (`crate::pressed`): nothing was sent, the card stays.
+pub(super) fn too_soon(soon: &crate::pressed::Soon) -> Response {
+    Response::json(409, &json!({ "error": { "code": "too_soon", "message": crate::pressed::TOO_SOON, "shown_ms": soon.shown_ms, "need_ms": soon.need_ms } }))
+}
+
 /// `DELETE /v1/decisions/{id}`: out of the queue, nothing sent. One that is
 /// over already says how it ended.
-fn dismiss_decision(t: &dyn Tower, id: &str) -> Answered {
+fn dismiss_decision(t: &dyn Tower, device: &auth::Device, id: &str) -> Answered {
     decision(t, id)?;
+    t.left(id, &format!("phone:{}", device.id));
     match t.dismiss(id) {
         Ok(v) => Ok(Response::json(200, &json!({ "dismissed": id, "state": v["state"] }))),
         Err(Refused::Unknown(_)) => Err(Response::error(404, "no_decision", "no decision with that id")),
@@ -448,6 +456,7 @@ fn hold_decision(t: &dyn Tower, req: &Request, device: &auth::Device, id: &str, 
     decision(t, id)?;
     let body = req.json().unwrap_or_default();
     let words = body[if unhold { "why" } else { "reason" }].as_str().unwrap_or("");
+    t.left(id, &format!("phone:{}", device.id));
     match t.hold(id, words, unhold, &format!("phone:{}", device.id)) {
         Ok(d) => Ok(Response::json(200, &json!({ "decision": d }))),
         Err(Refused::Unknown(_)) => Err(Response::error(404, "no_decision", "no decision with that id")),
@@ -719,6 +728,12 @@ mod tests {
             let plan = |_: &str, _: &str, _: &str| -> Result<Value> { anyhow::bail!("no plan here") };
             self.decisions.answer_with(id, body, submit, &Carry { asks: &self.asks, send: &send, agenda: &agenda, reopen: &reopen, accounts: &accounts, plan: &plan })
         }
+        fn meant(&self, target: &str, body: &Value) -> Result<(), Refused> {
+            self.decisions.meant(target, body)
+        }
+        fn left(&self, target: &str, by: &str) {
+            self.decisions.left(target, by);
+        }
         fn dismiss(&self, id: &str) -> Result<Value, Refused> {
             self.decisions.dismiss_with(id, &self.asks)
         }
@@ -970,7 +985,12 @@ mod tests {
         fn get(&self, path: &str) -> (u16, Value) {
             call(self.addr, &self.fp, "GET", path, Some(&self.token), "").unwrap()
         }
+        /// Calmly: every card was in view for a while (`tap`: as fast as it comes).
         fn post(&self, path: &str, body: &str) -> (u16, Value) {
+            self.tower.decisions.stood();
+            self.tap(path, body)
+        }
+        fn tap(&self, path: &str, body: &str) -> (u16, Value) {
             call(self.addr, &self.fp, "POST", path, Some(&self.token), body).unwrap()
         }
         fn delete(&self, path: &str) -> (u16, Value) {
@@ -1129,6 +1149,55 @@ mod tests {
         r.delete(&format!("/v1/decisions/{other}"));
         let (st, v) = r.post(&format!("/v1/decisions/{other}/hold"), "{}");
         assert_eq!((st, code(&v)), (409, Some("closed")), "{v}");
+    }
+
+    /// The app from before says nothing about time: an answer right behind
+    /// its last one, on another card, isn't carried out. Again, calmly, it is.
+    #[test]
+    fn an_answer_right_behind_the_last_one_isnt_carried_out() {
+        let r = rig("too-soon");
+        let [a, b, c] = ["Tabs or a sidebar?", "Blue or red?", "Keep the old names?"].map(|t| r.raise("Shop", t, &["The first", "The second"]));
+        let answer = |id: &str| format!("/v1/decisions/{id}/answer");
+        let state = |id: &str| r.get(&format!("/v1/decisions/{id}")).1["decision"]["state"].as_str().unwrap_or("").to_string();
+        r.tower.decisions.stood();
+        assert_eq!(r.tap(&answer(&a), r#"{"choice":0}"#).0, 200);
+        let (st, v) = r.tap(&answer(&b), r#"{"choice":1}"#);
+        assert_eq!((st, code(&v), v["error"]["message"].as_str(), v["error"]["need_ms"].as_u64()), (409, Some("too_soon"), Some(crate::pressed::TOO_SOON), Some(1500)), "{v}");
+        assert_eq!((state(&b).as_str(), r.get("/v1/decisions").1["count"].as_u64()), ("open", Some(2)), "it stays");
+        assert_eq!(r.tap(&answer(&b), r#"{"choice":1}"#).0, 409, "the second tap of a double one");
+        std::thread::sleep(std::time::Duration::from_millis(crate::pressed::AGAIN_MS + 50));
+        let (st, v) = r.tap(&answer(&b), r#"{"choice":1}"#);
+        assert_eq!((st, v["answer"].as_str()), (200, Some("The second")), "the same again, calmly: {v}");
+        // One put away takes its place with it, as an answered one does; typed words are no tap.
+        r.tower.decisions.stood();
+        let d = r.raise("Shop", "Roll it out today?", &["Yes", "No"]);
+        r.tower.decisions.stood();
+        assert_eq!(r.delete(&format!("/v1/decisions/{c}")).0, 200);
+        assert_eq!(code(&r.tap(&answer(&d), r#"{"choice":0}"#).1), Some("too_soon"));
+        assert_eq!(r.tap(&answer(&d), r#"{"other":"on Monday"}"#).0, 200);
+    }
+
+    /// An app that says how long the card stood still is taken at its word.
+    #[test]
+    fn an_answer_says_how_long_its_card_was_in_view() {
+        let r = rig("shown-ms");
+        let [a, b] = ["Tabs or a sidebar?", "Blue or red?"].map(|t| r.raise("Shop", t, &["The first", "The second"]));
+        let answer = |id: &str| format!("/v1/decisions/{id}/answer");
+        let (st, v) = r.tap(&answer(&a), r#"{"choice":0,"label":"The first","shown_ms":240}"#);
+        assert_eq!((st, code(&v), v["error"]["shown_ms"].as_u64(), v["error"]["need_ms"].as_u64()), (409, Some("too_soon"), Some(240), Some(700)), "{v}");
+        let (st, v) = r.tap(&answer(&a), r#"{"choice":0,"label":"The second","shown_ms":900}"#);
+        assert_eq!((st, code(&v)), (409, Some("changed")), "that number is another answer now: {v}");
+        assert_eq!(r.tap(&answer(&a), r#"{"choice":0,"label":"The first","shown_ms":900}"#).0, 200);
+        // Right behind it, and yet seen for long enough (two cards in view).
+        assert_eq!(r.tap(&answer(&b), r#"{"choice":0,"label":"The first","shown_ms":900}"#).0, 200);
+        assert!(r.tower.sent.lock().unwrap().iter().all(|(_, text)| !text.contains("The second")));
+        // A merge, and a question's own call: the same, and the merge's token isn't used up.
+        let merge = |ms: u64| code(&r.tap("/v1/prs/o/app/12/merge", &format!(r#"{{"token":"t","shown_ms":{ms}}}"#)).1).map(String::from);
+        assert_eq!((merge(100).as_deref(), merge(900).as_deref()), (Some("too_soon"), Some("bad_token")));
+        let set = r.tower.asks.waiting("tw-lan-quiet-q9", "api", None, "Ready. Shall I go on?", "Go on?", "", false).unwrap();
+        let ask = |ms: u64| code(&r.tap(&format!("/v1/questions/{}/answer", set.id), &format!(r#"{{"answers":[{{"tab":0,"choice":0}}],"shown_ms":{ms}}}"#)).1).map(String::from);
+        assert_eq!(ask(100).as_deref(), Some("too_soon"));
+        assert_ne!(ask(900).as_deref(), Some("too_soon"));
     }
 
     #[test]

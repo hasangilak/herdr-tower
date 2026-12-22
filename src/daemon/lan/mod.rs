@@ -1336,7 +1336,7 @@ impl Lan {
                 Some(s) => Response::json(200, &serde_json::to_value(s).unwrap_or_default()),
                 None => Response::error(404, "no_question", "no open question set with that id"),
             },
-            ("POST", ["questions", id, "answer"]) => return Some(self.answer_questions(req, id)),
+            ("POST", ["questions", id, "answer"]) => return Some(self.answer_questions(req, device, id)),
             ("DELETE", ["questions", id]) => match self.ctx.asks.dismiss(id) {
                 Ok(()) => Response::json(200, &json!({ "dismissed": id })),
                 Err(_) => Response::error(404, "no_question", "no open question set with that id"),
@@ -1450,6 +1450,10 @@ impl Lan {
             ("POST", ["prs", owner, repo, n, "merge"]) => {
                 let key = format!("{owner}/{repo}#{n}");
                 let body = req.json().unwrap_or_default();
+                // (Before the token is taken: the same tap again needs it.)
+                if let Some(no) = self.not_meant(device, &key, json!({ "shown_ms": body["shown_ms"] })) {
+                    return Some(no);
+                }
                 let token = body["token"].as_str().unwrap_or("");
                 let Some(sha) = self.ctx.prs.take_token(token, &key, &device.id) else {
                     return Some(Response::error(403, "bad_token", "confirm first (POST …/confirm): the token is missing, used, for another PR or device, or older than two minutes"));
@@ -1927,7 +1931,7 @@ impl Lan {
     /// `POST /v1/questions/{id}/answer`: JSON `{answers, submit}`, or
     /// multipart with that JSON as a `json` part and files for a tab's typed
     /// answer as parts named `tab<N>` (saved like the panel's attachments).
-    fn answer_questions(&self, req: &Request, id: &str) -> Response {
+    fn answer_questions(&self, req: &Request, device: &auth::Device, id: &str) -> Response {
         let Some(set) = self.ctx.asks.get(id) else {
             return Response::error(404, "no_question", "no open question set with that id");
         };
@@ -1957,6 +1961,9 @@ impl Lan {
         if let Err(r) = attach_tab_files(&mut answers, &files) {
             return r;
         }
+        if let Some(no) = self.not_meant(device, id, json!({ "answers": body["answers"], "shown_ms": body["shown_ms"] })) {
+            return no;
+        }
         let submit = body["submit"].as_bool().unwrap_or(true);
         match self.ctx.asks.answer(id, &answers, submit) {
             Ok(set) => Response::json(200, &json!({ "ok": true, "id": set.id, "submitted": submit })),
@@ -1964,6 +1971,15 @@ impl Lan {
                 let msg = format!("{e:#}");
                 Response::error(409, question_code(&msg), &msg)
             }
+        }
+    }
+
+    /// The refusal of an answer that can't have been meant for its card (`crate::pressed`).
+    fn not_meant(&self, device: &auth::Device, target: &str, mut body: Value) -> Option<Response> {
+        body["by"] = json!(format!("phone:{}", device.id));
+        match self.tower()?.meant(target, &body) {
+            Err(super::decisions::Refused::Soon(soon)) => Some(quiet::too_soon(&soon)),
+            _ => None,
         }
     }
 
