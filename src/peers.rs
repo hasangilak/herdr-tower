@@ -57,7 +57,7 @@ pub const PRESSED_ENV: &str = "HERDER_TOWER_PRESSED";
 /// Who gives such a command (`giver`): no terminal's address. Taken for the
 /// user's word only where a window has a button for it (`by_button`):
 /// auto-merge's switch and its card, driving a space, and starting the paused
-/// bug queue.
+/// bug queue. A terminal's name is never this one (`caller_in`).
 pub const PRESSED: &str = "@mac";
 static PRESSED_HERE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 

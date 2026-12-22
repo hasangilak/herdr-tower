@@ -119,7 +119,7 @@ fn at(c: Choice) -> u8 {
 /// Chosen in Settings: shown at once, and kept.
 pub fn choose(c: Choice) -> std::io::Result<()> {
     CHOICE.store(at(c), Ordering::Relaxed);
-    std::fs::write(file(), serde_json::to_vec(&Kept { look: c })?)
+    crate::save::whole(file(), serde_json::to_vec(&Kept { look: c })?)
 }
 
 /// The Mac's appearance as a window has it now. True when it changed.
@@ -439,6 +439,19 @@ mod tests {
         assert_eq!(serde_json::from_str::<Kept>(r#"{"look":"night"}"#).unwrap().look, Choice::Night);
         // One it doesn't know: the Mac's.
         assert_eq!(serde_json::from_str::<Kept>("{}").unwrap().look, Choice::Mac);
+    }
+
+    /// A panel's colours are the look's: `gpui::rgb`'s are the night's, too light to
+    /// read by day. (`viewer.rs` is the pictures' own window, dark in every look.)
+    #[test]
+    fn a_panel_takes_its_colours_from_the_look() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/orb/panel");
+        for f in std::fs::read_dir(dir).unwrap().flatten().filter(|f| f.file_name() != "viewer.rs") {
+            let text = std::fs::read_to_string(f.path()).unwrap();
+            for list in text.split("use gpui::{").skip(1).filter_map(|t| t.split("};").next()) {
+                assert!(!list.split(',').any(|n| matches!(n.trim(), "rgb" | "rgba")), "{}: use look's rgb", f.path().display());
+            }
+        }
     }
 
     /// A lamp under dark text is a `fill`: drawn with `rgb` it is a dark ink by day.

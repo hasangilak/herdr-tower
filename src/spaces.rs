@@ -153,7 +153,7 @@ pub fn update_in<R>(ui_dir: &Path, f: impl FnOnce(&mut Spaces) -> R) -> R {
     if s != before {
         if let Some(text) = unreadable {
             let aside = dir.join(format!("spaces.bad-{}.json", history::now_ms()));
-            match std::fs::write(&aside, text) {
+            match crate::save::whole(&aside, text) {
                 Ok(()) => eprintln!("[spaces] {} doesn't read; kept as {} before it is written again", path_in(ui_dir).display(), aside.display()),
                 Err(e) => eprintln!("[spaces] {} doesn't read, and couldn't be kept aside ({e})", path_in(ui_dir).display()),
             }
@@ -878,7 +878,7 @@ fn digest_text(space: &str, items: &[&Entry], s: &Spaces) -> String {
     out
 }
 
-fn chrono_hm(ms: u64) -> String {
+pub(crate) fn chrono_hm(ms: u64) -> String {
     let secs = (ms / 1000) as libc::time_t;
     // SAFETY: localtime_r fills the struct we own.
     let t = unsafe {

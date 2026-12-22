@@ -190,6 +190,7 @@ don't change in step 1.
 | Queued | Closed{AnsweredHere} | the session goes idle/done and the reply goes in | `seen` → `due_reply` |
 | Queued | Closed{SessionGone/TimedOut} | gone, too old (`REPLY_TTL_MS`), or the session moved on | `due_reply` → `Reply::stale` |
 | any open | Dismissed | the user dismisses | `dismiss` |
+| Queued, or closed as answered while its reply waits | Open | its answer is taken back | `take_back` |
 | any but Answering | Closed{Replaced{by}} | the same dialog read again under a new id (same session, kind, tab titles) | `upsert` with `questions::redrawn` (today's fix). Today it replaces even an Answering set: the new rule waits for the typing to end |
 | any | Closed{Unblocked / AnsweredElsewhere} | the radar sees the session not blocked; or an answer finds no dialog | `seen` → `close_where`; `answer_as` "already answered" (today's fix) |
 | any | Closed{SessionGone} | the session ended | `Radar::gone` → `seen(.., "")` |
@@ -221,8 +222,9 @@ sets, plus the waiting replies. At start, after the snapshot:
 - If it shows another id that is a redraw, it becomes Replaced, with what
   still fits carried over (as `upsert` does now).
 - Otherwise it is Closed{Unblocked/SessionGone}: dropped quietly.
-- A waiting reply whose session is still on the same terminal waits again,
-  under the same staleness rules. Otherwise the user is told it didn't go in.
+- A waiting reply whose session is still on the same terminal waits again;
+  the first look at the session, which knows its turns, says whether it is
+  still in time. Otherwise whose answer it was is told that it didn't go in.
 
 ---
 
@@ -257,6 +259,7 @@ pub enum DeliveryState { Sent, Taken, Finished }   // Delivered{taken, finished}
 | (new) | Delivered | session ready and nothing ahead of it: sent at once | `add_with` → `work` |
 | WaitingFor | Waiting | every `after` id finished | `after_done` |
 | WaitingFor | Parked(AfterCancelled) | an `after` id was cancelled | `deliver`, `start_round` |
+| ToStart | ToStart | too little room on the disk, without `--force` (`tower queue force`): it waits, its space's tower is told once | `start_round` |
 | ToStart | Delivered / Parked(StartFailed) | started, or `tower start` failed | `start_round` |
 | Waiting | Claimed | the session is ready and may take it (`may_send`) | `deliver` |
 | Claimed | Delivered(Sent) | `hc send` succeeded | `went_in` |
@@ -405,7 +408,8 @@ Where it differs from the design above:
   again; one decided `auto` but not typed goes to the user (the tower doesn't
   type after a restart without a fresh look); one being typed comes back
   `failed`, to try again. Any dropped waiting reply (too old, moved on,
-  gone, other terminal) is now told to the user, not only logged.
+  gone, other terminal) is told, not only logged: the user's answer to the
+  user, one the tower gave itself to the brain (`Asks::not_in`).
 - **SessionStatus::Blocked has no kind inside**: the kind is read with
   `hc::block_kind`, so a status compares equal exactly when the old strings
   did. Unknown words are kept (`Other(String)`) rather than mapped away, in
@@ -461,13 +465,20 @@ pub enum AgendaState { Open, Done, Closed, Abandoned }
 | failed, never retried (`retries` 0), at `tower tell decisions|results`, unless `[agenda] retry_failed = false` | the daemon sends it once more by itself | queued (`retries` 1) |
 | failed after a retry | it becomes a `failed` decision for the user (`raised`), once | failed |
 | any but verified | the queue id cancelled, `tower agenda abandon`, `close --force` | abandoned |
-| done-claimed, of an agenda of origin `terminal` | (the user saw its turn end there) | verified |
+| done-claimed, typed by the user in a terminal | (they saw its turn end there) | verified |
 | any, of origin `terminal` | more typed in its terminal while it is unfinished | running |
 
-An agenda of origin `terminal` is never news for a brain (`Ledger::news`
-skips it), is never sent again or made a decision when it fails
-(`failures`), owes no receipt, and doesn't count as work asked of its
-session (`at_work_on`, the idle check).
+What the user typed (`typed_there`: a task without a queue id, in an agenda
+of origin `terminal`) is never news for a brain (`Ledger::news` skips it),
+is never sent again or made a decision when it fails (`failures`), and
+doesn't count as work asked of its session (`at_work_on`, the idle check).
+What a tower hands out for such a request is listed in the same agenda and
+is a task like any other: checked, sent again, told. The agenda owes no
+receipt.
+
+The words a turn ends with count only for a task that went in before that
+turn began. The user's answer on a card waits while its session works; it
+becomes their request there as it is typed in, not as they tap.
 
 Refused moves are values (`Refused::Same`, `Settled`, `NotNow`): once a
 task is failed, verified or abandoned, what its session does next is the

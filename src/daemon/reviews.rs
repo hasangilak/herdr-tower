@@ -53,8 +53,8 @@ pub trait Hands: Send + Sync {
     fn space(&self, space: &str) -> SpaceNow;
     /// `tower start` with these arguments: what it printed.
     fn start(&self, args: &[String]) -> Result<Value>;
-    /// Why one more Claude process in `space` waits now (a bug space's room
-    /// or memory, `findings::hold_for_space`); None: it may start.
+    /// Why one more Claude process in `space` waits now (the disk, or a bug
+    /// space's room or memory, `findings::hold_for_space`); None: it may start.
     fn room(&self, _space: &str) -> Option<String> {
         None
     }
@@ -482,7 +482,7 @@ impl Reviews {
         let settings = folder.join(".claude/settings.local.json");
         if !settings.exists() {
             std::fs::create_dir_all(folder.join(".claude"))?;
-            std::fs::write(&settings, serde_json::to_vec_pretty(&reviews::reviewer_settings())?)?;
+            crate::save::whole(&settings, serde_json::to_vec_pretty(&reviews::reviewer_settings())?)?;
         }
         let folder_s = folder.to_string_lossy().into_owned();
         let r = {
@@ -947,10 +947,24 @@ fn checkout_head(folder: &str) -> Option<String> {
 
 /// The daemon's hands: Herdr, this program's `tower start`, the send queue,
 /// the decisions and the radar's alerts, the history.
+/// Why no reviewer may open in `space` now: the disk's room, in every space; a bug space's own.
+fn room_now(space: &str) -> Option<String> {
+    crate::disk::hold().or_else(|| crate::findings::hold_for_space(space))
+}
+
 pub struct Real {
     pub sendq: super::sendq::SendQueue,
     pub decisions: super::decisions::Decisions,
     pub watches: super::watch::Watches,
+}
+
+/// The user's card for a review that is stuck: one for its session and its
+/// reviewer (those `who` finds alive), who both hear the answer.
+fn raise_stuck(decisions: &super::decisions::Decisions, r: &Review, who: impl Fn(&str, &str) -> Option<crate::decisions::Who>) -> (crate::decisions::Raised, crate::decisions::Decision, bool) {
+    let (text, detail, options) = reviews::stuck_decision(r);
+    let both = [who(&r.owner, &r.owner_name), who(&r.reviewer, &r.reviewer_name)];
+    let raise = crate::decisions::Raise { space: Some(r.space.clone()), who: None, why: "review".into(), text, detail, options, by_tower: true };
+    decisions.raise_for(raise, both.into_iter().flatten().collect())
 }
 
 impl Hands for Real {
@@ -959,7 +973,7 @@ impl Hands for Real {
     }
 
     fn room(&self, space: &str) -> Option<String> {
-        crate::findings::hold_for_space(space)
+        room_now(space)
     }
 
     fn auto_merge(&self) -> bool {
@@ -1022,18 +1036,13 @@ impl Hands for Real {
     }
 
     fn raise(&self, r: &Review) -> Option<String> {
-        let (title, detail, options) = reviews::stuck_decision(r);
+        let title = reviews::stuck_decision(r).0;
         let who = |address: &str, name: &str| -> Option<crate::decisions::Who> {
             let t = crate::hc::get(address).filter(|t| t["state"] == "live")?;
             let name = if name.is_empty() { crate::hc::spoken_name(&t) } else { name.to_string() };
             Some(crate::decisions::Who::new(address, &name))
         };
-        let base = crate::decisions::Raise { space: Some(r.space.clone()), who: who(&r.owner, &r.owner_name), why: "review".into(), text: title.clone(), detail, options };
-        let (raised, _, told) = self.decisions.raise(base.clone());
-        // The reviewer is in it too: the answer goes to both.
-        if let Some(w) = who(&r.reviewer, &r.reviewer_name) {
-            self.decisions.raise(crate::decisions::Raise { who: Some(w), ..base });
-        }
+        let (raised, _, told) = raise_stuck(&self.decisions, r, who);
         let entry = crate::history::Entry {
             kind: "raised".into(),
             id: Some(raised.id.clone()),
@@ -1330,6 +1339,8 @@ mod tests {
             .map(String::from)
             .to_vec();
         assert_eq!(&args[..want.len()], &want[..], "{args:?}");
+        // It names no model: `tower start` gives it the sessions' (`[sessions] model`).
+        assert!(!args.iter().any(|a| a == "--model" || a == "--effort"), "{args:?}");
         let task = args.last().unwrap();
         assert!(task.contains("You are the reviewer of PR #12 in o/app") && task.contains("CRITICAL issues only") && task.contains("tower queue t3"), "{task}");
         assert!(task.contains("The space's goal: \"Fix the login redirect\""));
@@ -1589,7 +1600,7 @@ mod tests {
         let notes = lock(&hands.notes).clone();
         assert_eq!(notes.len(), 1);
         assert_eq!(notes[0].0, "t3");
-        assert!(notes[0].1.contains("left 2 critical comments on PR #12 (o/app)") && !notes[0].1.contains("SQL"), "{}", notes[0].1);
+        assert!(notes[0].1.contains("left 2 critical comments on PR #12 (o/app, branch ") && !notes[0].1.contains("SQL"), "{}", notes[0].1);
         assert_eq!(prs.get("o/app#12").unwrap().review.unwrap().line, "Review: 2 critical, round 1");
         assert!(crate::prs::gate(&prs.get("o/app#12").unwrap()).warnings.iter().any(|w| w.starts_with("The review isn't agreed")), "the merge card says so");
         reviews.request("fixed", "#12", None, "fixed both", Some("t3")).unwrap();
@@ -1957,6 +1968,35 @@ mod tests {
         bring(&prs, &reviews.path);
         assert_eq!(prs.get(k).unwrap().review.unwrap().base, "dev");
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// The user's answer on a stuck review reaches its session and its
+    /// reviewer: one card, put for them both. One of them gone, it is the
+    /// other's; and raised again, it is that card.
+    #[test]
+    fn a_stuck_reviews_answer_reaches_both_its_session_and_its_reviewer() {
+        let r = Review { key: "acme/shop#12".into(), repo: "acme/shop".into(), number: 12, space: "Shop".into(), owner: "t1".into(), reviewer: "t2".into(), rounds: 3, critical: 1, line: "totals lose cents".into(), ..Default::default() };
+        for (alive, hear) in [(vec!["t1", "t2"], vec!["t1", "t2"]), (vec!["t2"], vec!["t2"]), (vec!["t1"], vec!["t1"])] {
+            let decisions = super::super::decisions::Decisions::new(crate::daemon::state::Shared::new(crate::daemon::state::State::new("ptt", "test", "test")));
+            let put = || raise_stuck(&decisions, &r, |a, n| alive.contains(&a).then(|| crate::decisions::Who::new(a, n)));
+            let (raised, d, _) = put();
+            assert!(raised.fresh && !put().0.fresh);
+            match crate::decisions::act(&d, &serde_json::json!({ "choice": 1 }), true).unwrap() {
+                crate::decisions::Act::Send { to, text, .. } => {
+                    assert_eq!(to.iter().map(|w| w.address.as_str()).collect::<Vec<_>>(), hear);
+                    assert!(text.contains("the user sides with the reviewer"), "{text}");
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_reviewer_waits_for_room_on_the_disk_in_any_space() {
+        assert_eq!(room_now("Shop"), None);
+        crate::disk::tests::LEFT.set(Some(7.0));
+        assert_eq!(room_now("Shop").as_deref(), Some("the disk has 7.0 GB left, under 10"));
+        crate::disk::tests::LEFT.set(None);
     }
 
     /// A check a session named itself has its whole sentence as its name.

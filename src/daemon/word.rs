@@ -4,6 +4,9 @@
 //! only on what they said to it since the thing came up: it works on those
 //! words now, or it gives them (`--user-said`) and they are among what it
 //! heard. Else it is refused, in one sentence, and what waits stays as it was.
+//! What a session or a tower has `tower ask` say is its own message, none of
+//! theirs (`asked_by_another`), and a plan's question on their card is
+//! answered (`tower plan answer`) by the same rule.
 //!
 //! The phone never comes through here (its requests are the daemon's own,
 //! `desk`), nor does `tower recommend`: its own rules decide what the tower
@@ -70,16 +73,16 @@ pub fn may(act: Act, caller: &Caller, word: &Word, since: u64, said: &str) -> Re
     }
     let mut lately = word.heard.iter().rev().filter(|(at, _)| *at > since).map(|(_, w)| w);
     if !said.is_empty() {
-        return match lately.find(|w| quotes(w, said)) {
+        return match lately.find(|w| says(w, said)) {
             Some(w) => Ok(Some(w.clone())),
-            None => Err(format!("{no}: those words aren't in what the user said to {who} since {since_when}, so {stays}.")),
+            None => Err(format!("{no}: those words aren't a whole sentence of what the user said to {who} since {since_when}, so {stays}.")),
         };
     }
     match lately.next() {
         None => Err(format!("{no}: the user has said nothing to {who} since {since_when}, so {stays}.")),
         Some(_) if !word.on_it => {
             let how = match act {
-                Act::Answer | Act::Dismiss => "if they did decide it since it came up, give their words with --user-said \"<what they said>\"",
+                Act::Answer | Act::Dismiss => "if they did decide it since it came up, give the whole sentence with --user-said \"<what they said>\"",
                 Act::Hold => "if they did say to wait, give their words as they said them with --reason",
                 Act::Unhold => "if what it waited for is done, a tower says so with --why",
             };
@@ -108,10 +111,34 @@ pub fn may_unhold(caller: &Caller, word: &Word, held: u64, why: &str) -> Result<
     }
 }
 
+/// The words of `s`, case and signs aside.
+fn plain(s: &str) -> Vec<String> {
+    s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
+}
+
+/// Whether `words` are one or more whole sentences in a row of what the user
+/// `said`, word for word (case and signs aside). A piece of one may say the
+/// opposite ("not the second one"), or leave out what it hangs on ("once the
+/// build is green").
+fn says(said: &str, words: &str) -> bool {
+    let mut sentences = vec![vec![]];
+    for line in said.lines() {
+        for word in line.split_whitespace() {
+            sentences.last_mut().unwrap().extend(plain(word));
+            if word.trim_end_matches(['"', '\'', ')', '”', '’', '»']).ends_with(['.', '!', '?', '…']) {
+                sentences.push(vec![]);
+            }
+        }
+        sentences.push(vec![]);
+    }
+    sentences.retain(|s| !s.is_empty());
+    let words = plain(words);
+    !words.is_empty() && (0..sentences.len()).any(|i| (i + 1..=sentences.len()).any(|j| sentences[i..j].concat() == words))
+}
+
 /// Whether `words` stand in what the user `said`, word for word (case and
 /// signs aside): two or more in a row, or all they said.
 fn quotes(said: &str, words: &str) -> bool {
-    let plain = |s: &str| s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect::<Vec<_>>();
     let (said, words) = (plain(said), plain(words));
     !words.is_empty() && (said == words || words.len() > 1 && said.windows(words.len()).any(|w| w == words))
 }
@@ -153,6 +180,15 @@ fn runs_an_agent(t: &Value) -> bool {
     let agent = |a: &Value| a.as_str().is_some_and(|a| ["claude", "cca", "codex"].contains(&a.rsplit('/').next().unwrap_or("")));
     let argv = |v: &Value, first: usize| v.as_array().is_some_and(|a| a.iter().take(first).any(agent));
     argv(&t["argv"], usize::MAX) || argv(&t["foreground"]["argv"], 2)
+}
+
+/// A plan's question answered by a command, as the answer to its card that it
+/// is. None: anything else, or a question that isn't on a card (`card`).
+fn plan_answer(req: &Request, card: &dyn Fn(&str, &str) -> Option<String>) -> Option<Request> {
+    let Request::Plan { action, id, body: Some(b), .. } = req else { return None };
+    let word = |k: &str| b[k].as_str().map(String::from);
+    let target = (action == "answer").then(|| card(id, &word("question")?)).flatten()?;
+    Some(Request::Answer { target, answers: Value::Null, submit: true, from: word("from"), said: word("said").unwrap_or_default() })
 }
 
 /// What waits for the user under a name, and since when it asks what it asks now.
@@ -235,6 +271,29 @@ fn tower_of(caller: &Caller) -> Result<&str, String> {
     }
 }
 
+/// Whose `tower ask` is, when it isn't the user's own.
+#[derive(Debug, PartialEq)]
+enum Asker {
+    /// A session, or a tower: a message of its own.
+    Another,
+    /// The tower it is meant for.
+    Itself,
+    /// A terminal is named, and it can't be told whose.
+    Unknown,
+}
+
+/// Who has `tower ask` say something to the tower called `to`. None: the
+/// user, in a window, in a shell of their own, or in one outside Herdr
+/// (`from`: none), as they always could.
+fn asker(caller: &Caller, from: Option<&str>, to: &str) -> Option<Asker> {
+    match caller {
+        Caller::User => None,
+        Caller::Unknown => from.is_some_and(|f| !f.trim().is_empty()).then_some(Asker::Unknown),
+        Caller::Brain(b) | Caller::Note(b) if b == to => Some(Asker::Itself),
+        Caller::Brain(_) | Caller::Note(_) | Caller::Session(_) => Some(Asker::Another),
+    }
+}
+
 impl Daemon {
     /// `tower take-back <id> --why`: a tower takes back its own raise that is
     /// moot. It needs no word of the user's: nothing is answered or sent.
@@ -249,9 +308,29 @@ impl Daemon {
         }
     }
 
+    /// `tower ask` run by a session or a tower: its message, as `tower queue`
+    /// sends it, and never something the user said. None: the user's own.
+    pub(super) fn asked_by_another(&self, text: &str, space: Option<&str>, from: Option<&str>) -> Option<Response> {
+        let space = space.map(str::trim).filter(|s| !s.is_empty()).map(|s| brains::space_named(&self.shared, s));
+        let to = brains::target(space.as_deref());
+        Some(match asker(&giver(from).0, from, &to.name)? {
+            Asker::Another => {
+                // Its space has no tower of its own: the main one gets it, with the space named.
+                let text = space.as_deref().filter(|_| to.space.is_none()).map_or(text.to_string(), |s| brains::in_space(s, text));
+                self.queue("add", &to.terminal, &text, None, &[], None, from)
+            }
+            Asker::Itself => Response::err("tower ask is for the user: you are the tower it would ask"),
+            Asker::Unknown => Response::err("the tower can't tell whose terminal this comes from: tower queue <a session, or tower> \"<text>\" sends a message"),
+        })
+    }
+
     /// `req`, as it may be carried out: what only the user decides comes from
     /// them, or on their word (`as_theirs`). Err: why not, for who asked.
     pub(super) fn on_their_word(&self, req: Request) -> Result<Request, String> {
+        // A plan's question that is on a card of theirs is answered as the card is.
+        if let Some(card) = plan_answer(&req, &|plan, q| self.decisions.plan_card(plan, q)) {
+            return self.on_their_word(card).map(|_| req);
+        }
         let (Request::Answer { from, .. } | Request::Dismiss { from, .. } | Request::Hold { from, .. }) = &req else { return Ok(req) };
         let (caller, word) = giver(from.as_deref());
         as_theirs(req, &caller, &word, &|target| {
@@ -305,7 +384,9 @@ mod tests {
         }
         // They said it, and a note came in before the tower was done: it gives their words.
         let later = word(false, &[(UP + 5, "Yes, the second one, once the build is green."), (UP + 9, "and what else?")]);
-        assert_eq!(may(Act::Answer, &tower(false), &later, UP, "the second one"), said("Yes, the second one, once the build is green."));
+        assert_eq!(may(Act::Answer, &tower(false), &later, UP, "yes, the second one, once the build is green"), said("Yes, the second one, once the build is green."));
+        // A piece of it leaves out what it hangs on.
+        assert!(may(Act::Answer, &tower(false), &later, UP, "the second one").is_err());
         // One word is a quote only when it is all they said.
         assert!(may(Act::Answer, &tower(false), &later, UP, "yes").is_err());
         assert_eq!(may(Act::Answer, &tower(false), &word(false, &[(UP + 5, "Yes!")]), UP, "yes"), said("Yes!"));
@@ -380,7 +461,7 @@ mod tests {
         }
         // They said it: each goes through, on their turn, and on a later note with their words.
         let theirs = [(UP + 200, "yes, the second one")];
-        for (caller, word, said) in [(tower(true), word(true, &theirs), ""), (tower(false), word(false, &theirs), "the second one"), (Caller::User, Word::default(), "")] {
+        for (caller, word, said) in [(tower(true), word(true, &theirs), ""), (tower(false), word(false, &theirs), "yes, the second one"), (Caller::User, Word::default(), "")] {
             for req in each_way(said) {
                 let (asked, bare_unhold) = (format!("{caller:?} {req:?}"), matches!(&req, Request::Hold { unhold: true, .. }));
                 let r = as_theirs(req, &caller, &word, &waits);
@@ -389,6 +470,57 @@ mod tests {
         }
         // They said to wait, and the same words don't let it go again.
         assert!(as_theirs(hold(CARD, "", true), &tower(true), &word(true, &[(UP + 50, "not now")]), &waits).is_err());
+    }
+
+    #[test]
+    fn words_given_are_whole_sentences_of_theirs() {
+        let heard = "No, not the second one. Take the first!\nAnd what is running on v1.2? Don’t deploy it (yet).";
+        for given in ["no, not the second one", "Take the first", "No, not the second one. Take the first!", "and what is running on v1.2", "Don't deploy it yet.", "Take the first! And what is running on v1.2?"] {
+            assert!(says(heard, given), "{given}");
+        }
+        for given in ["the second one", "deploy it", "deploy it yet", "what is running", "take", "2", "", "…"] {
+            assert!(!says(heard, given), "{given}");
+        }
+        // Dictated, without a sign: all of it.
+        assert!(says("yes the second one but not today", "Yes, the second one, but not today."));
+        assert!(!says("yes the second one but not today", "yes the second one"));
+        // On a note, a question of theirs about something else is no answer in pieces.
+        assert!(may(Act::Answer, &tower(false), &word(false, &[(UP + 5, "what is running on the shop?")]), UP, "what is running").is_err());
+    }
+
+    /// What a session has `tower ask` say is its own message: the tower heard it as the user's, and dismissed a card on it.
+    #[test]
+    fn a_session_that_asks_the_tower_is_not_the_user() {
+        let session = Caller::Session("t5".into());
+        assert_eq!(asker(&session, Some("t5"), "tower"), Some(Asker::Another));
+        assert_eq!(asker(&tower(false), Some("t2"), "tower"), Some(Asker::Another), "a space's to the main one");
+        assert_eq!((asker(&tower(true), Some("t2"), "tower-shop"), asker(&tower(false), Some("t2"), "tower-shop")), (Some(Asker::Itself), Some(Asker::Itself)));
+        assert_eq!(asker(&Caller::Unknown, Some("t98"), "tower"), Some(Asker::Unknown));
+        // The user: in a shell of their own, in a window or a shell outside Herdr (no terminal).
+        for (caller, from) in [(Caller::User, Some("t1")), (Caller::Unknown, None), (Caller::Unknown, Some(" "))] {
+            assert_eq!(asker(&caller, from, "tower"), None, "{caller:?}");
+        }
+        let source = include_str!("mod.rs");
+        let ask = &source[source.find("Request::Ask {").unwrap()..];
+        assert!(ask.find("self.asked_by_another(").unwrap() < ask.find("stt::deliver_to(").unwrap(), "before it is heard as theirs");
+        assert!(include_str!("../orb/panel/cli.rs").contains("crate::peers::pressed(Command::new("), "a window's is the user's");
+    }
+
+    #[test]
+    fn a_plans_question_on_their_card_is_answered_as_the_card() {
+        use serde_json::json;
+        let plan = |action: &str, body: Value| -> Request { serde_json::from_value(json!({ "cmd": "plan", "action": action, "id": "p9", "body": body })).unwrap() };
+        let card = |plan: &str, q: &str| (plan == "p9" && q == "q6").then(|| CARD.to_string());
+        let given = json!({ "question": "q6", "answer": "its own call", "by": "you", "from": "t1", "said": "yes, its own call" });
+        let as_card = plan_answer(&plan("answer", given.clone()), &card).unwrap();
+        assert!(matches!(&as_card, Request::Answer { target, from: Some(f), said, .. } if target == CARD && f == "t1" && said == "yes, its own call"), "{as_card:?}");
+        // On a note it is refused; on their words it goes through.
+        assert!(as_theirs(as_card.clone(), &tower(false), &word(false, &[]), &waits).is_err());
+        assert!(as_theirs(as_card, &tower(false), &word(false, &[(UP + 5, "Yes, its own call.")]), &waits).is_ok());
+        // One that isn't on a card is the tower's to answer (90/10), and nothing else of a plan's is asked.
+        assert!(plan_answer(&plan("answer", json!({ "question": "q7", "answer": "yes", "by": "tower" })), &card).is_none());
+        assert!(plan_answer(&plan("ask", given), &card).is_none());
+        assert!(plan_answer(&plan("show", Value::Null), &card).is_none());
     }
 
     #[test]

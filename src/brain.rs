@@ -27,8 +27,8 @@ pub fn write_prompt() -> Result<()> {
     let dir = config::brain_dir();
     std::fs::create_dir_all(&dir)?;
     let text = instructions();
-    std::fs::write(dir.join("CLAUDE.md"), &text)?;
-    std::fs::write(dir.join("AGENTS.md"), &text)?;
+    crate::save::whole(dir.join("CLAUDE.md"), &text)?;
+    crate::save::whole(dir.join("AGENTS.md"), &text)?;
     crate::brains::rewrite_all();
     Ok(())
 }
@@ -64,7 +64,7 @@ pub fn write_files() -> Result<()> {
     }
     write_prompt()?;
     let tower = config::tower_bin().display().to_string();
-    std::fs::write(dir.join(".claude/settings.json"), serde_json::to_string_pretty(&crate::brains::settings(&tower, None))?)?;
+    crate::save::whole(dir.join(".claude/settings.json"), serde_json::to_string_pretty(&crate::brains::settings(&tower, None))?)?;
     Ok(())
 }
 
@@ -336,7 +336,8 @@ pub fn told(who: &str, text: &str, at_ms: u64) {
 }
 
 /// What the user said to `who` lately, and when (in this run of the daemon):
-/// whether what a tower or a session does for them is on their word (`word`).
+/// whether what a tower or a session does for them, or words it gives as
+/// theirs, are (`word`, `Asks::take_back`).
 pub fn heard(who: &str) -> Vec<(u64, String)> {
     told_lately().lock().unwrap_or_else(|e| e.into_inner()).get(who).cloned().unwrap_or_default()
 }
@@ -457,8 +458,13 @@ fn is_drive_prompt(text: &str) -> bool {
 
 /// What a note starts with (`[space]`: a space is ready to close and wants
 /// its closing report, see `missions`; `[drive]`: one that stopped short of
-/// its goal, see `drive`).
-const NOTE_TAGS: [&str; 6] = ["[watch]", "[queue]", "[agenda]", "[session]", "[space]", crate::drive::TAG];
+/// its goal, see `drive`; `[card]`: the user asks something on a card, see
+/// `asked_back`).
+const NOTE_TAGS: [&str; 8] = ["[watch]", "[queue]", "[agenda]", "[session]", "[space]", "[card]", crate::drive::TAG, DISK_TAG];
+
+/// The Mac's disk gets full: whose folders are big (`crate::disk`). About no
+/// one session, though it names some.
+pub const DISK_TAG: &str = "[disk]";
 
 /// The session a note is about: the first address in it (`t5`, `vps/t2`).
 /// None for a note about no one session (`[drive]`: about its whole space).
@@ -466,7 +472,10 @@ pub fn note_session(prompt: &str) -> Option<String> {
     if prompt.contains(crate::drive::TAG) {
         return None;
     }
-    let start = NOTE_TAGS.iter().filter_map(|tag| prompt.find(tag).map(|i| i + tag.len())).min()?;
+    let (start, tag) = NOTE_TAGS.iter().filter_map(|tag| prompt.find(tag).map(|i| (i + tag.len(), *tag))).min()?;
+    if tag == DISK_TAG {
+        return None;
+    }
     prompt[start..]
         .split_whitespace()
         .map(|w| w.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '/' && c != '-' && c != '_'))

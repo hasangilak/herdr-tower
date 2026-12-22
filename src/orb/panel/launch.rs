@@ -7,8 +7,8 @@
 //! - **The projects** are the tower's (`tower setups --json`): each a name,
 //!   an account, what it is and its repos with their roles. None picked, the
 //!   tower's brain picks; one picked keeps a draft to its repos.
-//! - **A goal whose first line names the repos** ("open sessions in eyzflow
-//!   and mediaroom: …"): what the tower will do is its own word, the receipt
+//! - **A goal whose first line names the repos** ("open sessions in shop
+//!   and api: …"): what the tower will do is its own word, the receipt
 //!   of `tower launch … --dry-run --json` (`plan_from`, once the typing
 //!   pauses), and Launch is the confirm.
 //! - **Any other goal** (a pasted ticket): the button is "Draft the space",
@@ -76,6 +76,7 @@ use gpui_kit::component::input::{Textarea, TextareaState};
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use serde_json::Value;
 
+use super::keys::Reach as _;
 use super::home::{LINE, SOFT, acts_row, bay_label, cstat, cstat_busy, dismiss_mark, mbtn, tg};
 use super::window::whead;
 use super::{AMBER, CYAN, NAVY, PALE, Panel, cli, glass};
@@ -1254,7 +1255,7 @@ impl Panel {
         };
         // The ticket goes as a file: it can be a long one.
         let file = std::env::temp_dir().join(format!("tower-plan-ticket-{}.md", history::now_ms()));
-        if let Err(e) = std::fs::write(&file, &ticket) {
+        if let Err(e) = crate::save::whole(&file, &ticket) {
             if let Some(full) = self.full.as_mut() {
                 full.notes.insert("plan".into(), (false, format!("Couldn't hand the ticket over: {e}")));
             }
@@ -1434,7 +1435,7 @@ impl Panel {
         let file = std::env::temp_dir().join(format!("tower-launch-story-{}.json", history::now_ms()));
         let handed = self.full.as_ref().is_some_and(|f| f.launch.story_known)
             && !story.is_empty()
-            && serde_json::to_string(&story).ok().is_some_and(|text| std::fs::write(&file, text).is_ok());
+            && serde_json::to_string(&story).ok().is_some_and(|text| crate::save::whole(&file, text).is_ok());
         if handed {
             args.extend(["--story-file".to_string(), file.to_string_lossy().into_owned()]);
         }
@@ -1686,6 +1687,7 @@ impl Panel {
             let url = p.url.clone().unwrap_or_default();
             let open = div()
                 .id("plan-open")
+                .reach()
                 .flex_none()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(CYAN))
@@ -2083,6 +2085,7 @@ impl Panel {
                 .child(
                     h_flex()
                         .id(SharedString::from(format!("draft-{i}")))
+                        .reach()
                         .gap(px(6.0))
                         .items_center()
                         .pl(px(12.0))
@@ -2250,9 +2253,9 @@ impl Panel {
         // What the first line is for (the goal itself is in the conversation), until it names the repos.
         let first_line = (!ui.names_repos(&goal)).then(|| {
             if ui.drafts() {
-                "A first line that names the repos (\"open sessions in eyzflow and mediaroom\") skips the draft."
+                "A first line that names the repos (\"open sessions in shop and api\") skips the draft."
             } else {
-                "The first line says what to open (\"open sessions in eyzflow and mediaroom\"); the rest can be the whole ticket, and goes to the sessions as it is."
+                "The first line says what to open (\"open sessions in shop and api\"); the rest can be the whole ticket, and goes to the sessions as it is."
             }
         });
 

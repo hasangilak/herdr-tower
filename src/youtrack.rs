@@ -368,7 +368,7 @@ impl Real {
         let file = match body {
             Some(b) => {
                 let p = std::env::temp_dir().join(format!("tower-youtrack-{}-{}.json", std::process::id(), crate::history::now_ms()));
-                std::fs::write(&p, serde_json::to_vec(b)?)?;
+                crate::save::whole(&p, serde_json::to_vec(b)?)?;
                 Some(p)
             }
             None => None,
@@ -425,11 +425,7 @@ impl Real {
     }
 
     fn gh(&self, args: &[&str]) -> Result<String> {
-        let out = Command::new(&self.gh).args(args).stdin(Stdio::null()).output().with_context(|| format!("running {}", self.gh.display()))?;
-        if !out.status.success() {
-            bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
-        }
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        crate::prs::gh_within(&self.gh, args, crate::prs::ASK_LIMIT)
     }
 }
 

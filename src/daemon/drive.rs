@@ -879,7 +879,7 @@ impl Hands for Live {
     fn raise(&self, space: &str, text: &str, detail: &str) -> String {
         let opt = |label: &str, why: &str, pick| crate::decisions::Opt { label: label.into(), why: why.into(), pick, ..Default::default() };
         let options = vec![opt(drive::TRY, "its tower takes another approach", true), opt(drive::STOP, "nothing more goes out there until you say go", false)];
-        let (raised, ..) = self.decisions.raise(crate::decisions::Raise { space: Some(space.into()), who: None, why: drive::STUCK.into(), text: text.into(), detail: detail.into(), options });
+        let (raised, ..) = self.decisions.raise(crate::decisions::Raise { space: Some(space.into()), who: None, why: drive::STUCK.into(), text: text.into(), detail: detail.into(), options, by_tower: true });
         eprintln!("[drive] {space}: raised ({}): {text}", raised.id);
         raised.id
     }

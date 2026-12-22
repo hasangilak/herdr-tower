@@ -79,6 +79,11 @@ mod tests {
         d.raise(Raise { space: Some("shop".into()), text: text.into(), detail: detail.into(), why: "design".into(), ..Default::default() }).0.id
     }
 
+    /// A card that says something else later: "Always do this?", changed in place.
+    fn always(d: &Decisions, detail: &str) -> String {
+        d.offer_always("mails", crate::failover::Card { title: "Always send both delivery mails?".into(), detail: detail.into(), options: vec![] }).unwrap()
+    }
+
     fn made(d: &Decision) -> Result<Gist> {
         Ok(Gist { ask: "One mail or two?".into(), summary: "Shoppers get one mail instead of two.".into(), of: gist::hash(d) })
     }
@@ -120,7 +125,7 @@ mod tests {
     #[test]
     fn a_call_that_fails_is_tried_three_times_and_the_card_shows_its_own_sentences() {
         let d = Decisions::new(shared());
-        let id = raised(&d, "Keep both delivery mails?", &"The shop sends two of them now. ".repeat(30));
+        let id = always(&d, &"The shop sends two of them now. ".repeat(30));
         let calls = Cell::new(0);
         let fails = |_: &Decision| {
             calls.set(calls.get() + 1);
@@ -134,7 +139,7 @@ mod tests {
         let v = d.get(&id).unwrap().view(false);
         assert!(v["summary"].as_str().unwrap().starts_with("The shop sends two of them now."), "{v}");
         // It says something else: another try.
-        raised(&d, "Keep both delivery mails?", &"Other words about the same mails. ".repeat(30));
+        assert_eq!(always(&d, &"Other words about the same mails. ".repeat(30)), id);
         assert!(round(&d, &mut failed, 10 * RETRY_MS, &made));
         assert!(gist::of(&d.get(&id).unwrap()).is_some());
     }
@@ -142,9 +147,9 @@ mod tests {
     #[test]
     fn words_made_of_what_a_card_no_longer_says_are_dropped() {
         let d = Decisions::new(shared());
-        let id = raised(&d, "Keep both delivery mails?", &"The shop sends two of them now. ".repeat(30));
+        let id = always(&d, &"The shop sends two of them now. ".repeat(30));
         let old = made(&d.get(&id).unwrap()).unwrap();
-        raised(&d, "Keep both delivery mails?", &"Other words about the same mails. ".repeat(30));
+        assert_eq!(always(&d, &"Other words about the same mails. ".repeat(30)), id);
         assert!(!d.set_gist(&id, old));
         assert!(d.get(&id).unwrap().gist.is_none());
     }

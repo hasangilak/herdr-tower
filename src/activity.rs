@@ -33,7 +33,12 @@ fn path() -> std::path::PathBuf {
     config::ui_dir().join("work.json")
 }
 
+/// (None in tests: the file is the running tower's, and its work of that
+/// moment would come into what a test sees.)
 pub fn read() -> Option<Work> {
+    if cfg!(test) {
+        return None;
+    }
     serde_json::from_str(&std::fs::read_to_string(path()).ok()?).ok()
 }
 

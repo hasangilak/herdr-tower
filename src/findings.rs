@@ -981,6 +981,8 @@ pub struct Room {
     pub limits: Limits,
     /// What macOS says about memory, when it was read.
     pub memory: Option<Memory>,
+    /// Why the disk has no room for more (`crate::disk::hold`).
+    pub disk: Option<String>,
     /// Herdr didn't answer when asked just now: a space can't open.
     pub herdr_down: bool,
     /// The user paused the line (`Book::paused`).
@@ -1024,7 +1026,7 @@ impl Room {
         self.room_full()
     }
 
-    /// Why none may open by the room alone (Herdr, the caps, memory), a
+    /// Why none may open by the room alone (Herdr, the disk, the caps, memory), a
     /// pause aside: what still holds the line once it plays.
     pub fn room_full(&self) -> Option<String> {
         if self.herdr_down {
@@ -1032,6 +1034,9 @@ impl Room {
         }
         if self.unlisted {
             return Some("Herdr's terminals couldn't be listed: what bug work runs isn't known".into());
+        }
+        if self.disk.is_some() {
+            return self.disk.clone();
         }
         let n = self.taken();
         if self.limits.spaces > 0 && n as u64 >= self.limits.spaces {
@@ -1064,10 +1069,13 @@ impl Room {
 
     /// Why one more Claude process for the bug space `space` (its tower, a
     /// reviewer, a session) must wait now (None: it may start). Within its
-    /// space's 3 it waits only for memory; past them, for room too.
+    /// space's 3 it waits only for the disk and memory; past them, for room too.
     pub fn hold_for(&self, space: &str) -> Option<String> {
         if self.unlisted {
             return Some("Herdr's terminals couldn't be listed: what bug work runs isn't known".into());
+        }
+        if self.disk.is_some() {
+            return self.disk.clone();
         }
         if let Some(why) = self.tight() {
             return Some(why);
@@ -1420,7 +1428,7 @@ pub fn report(a: &Args, now: u64) -> Result<Value> {
         Filed::New(f) => {
             let md = dir().join(format!("{}.md", f.id));
             std::fs::create_dir_all(dir())?;
-            std::fs::write(&md, writeup(&f))?;
+            crate::save::whole(&md, writeup(&f))?;
             let before = if f.follows.is_empty() {
                 String::new()
             } else {
@@ -1442,7 +1450,7 @@ pub fn file_own(p: &Path, r: Report, now: u64, open: impl Fn(&str) -> bool) -> R
     let dir = writeups_of(p);
     std::fs::create_dir_all(&dir)?;
     let md = dir.join(format!("{}.md", f.id));
-    std::fs::write(&md, writeup(&f))?;
+    crate::save::whole(&md, writeup(&f))?;
     Ok(json!({ "filed": "new", "id": f.id, "writeup": md, "title": f.report.title,
         "next": format!("Publish {} as an HTML page Artifact (its words as they are), then run `tower finding published {} --url <its link>`: that opens its space.", md.display(), f.id) }))
 }
@@ -1514,6 +1522,7 @@ impl Live {
         };
         let mut r = room_in(book, &holds, self.sessions, self.limits, now);
         (r.memory, r.herdr_down, r.unlisted) = (self.memory, self.herdr_down, self.procs.is_none());
+        r.disk = crate::disk::hold();
         r
     }
 }
@@ -1559,7 +1568,9 @@ fn reviewers() -> Vec<(String, String)> {
 
 /// Why one more Claude process for `space` must wait now, when it is a bug
 /// space (None: it isn't one, or it may start): the bug spaces' towers,
-/// reviewers and extra sessions ask this before they start.
+/// reviewers and extra sessions ask this before they start. The disk isn't
+/// in it: who asks here has asked for that (`crate::disk`), and a start of
+/// the user's own opens in spite of it.
 pub fn hold_for_space(space: &str) -> Option<String> {
     if cfg!(test) {
         return None;
@@ -1569,7 +1580,7 @@ pub fn hold_for_space(space: &str) -> Option<String> {
         return None;
     }
     let world = Live::seen(None);
-    world.room(&b, history::now_ms()).hold_for(space)
+    Room { disk: None, ..world.room(&b, history::now_ms()) }.hold_for(space)
 }
 
 /// The live Claude Code and Codex sessions among `hc ls`'s terminals.
@@ -1746,7 +1757,7 @@ fn open_claimed(p: &Path, w: &mut dyn World, f: &Finding, now: u64) -> Result<Va
     // The write-up kept with the link, for whoever reads it from the folder.
     let dir = writeups_of(p);
     let _ = std::fs::create_dir_all(&dir);
-    let _ = std::fs::write(dir.join(format!("{}.md", f.id)), format!("{}\nArtifact: {}\n", writeup(&f), f.url));
+    let _ = crate::save::whole(dir.join(format!("{}.md", f.id)), format!("{}\nArtifact: {}\n", writeup(&f), f.url));
     // (The tower's own findings have no session to tell.)
     let told = !f.report.session.is_empty() && w.tell(&f.report.session, &told_finder(&f, false));
     // Whoever found it again before it opened: where it went.
@@ -1824,6 +1835,8 @@ pub fn line_view(book: &Book, room: &Room, p: &Path) -> Value {
             "swap_used_gb": m.map(|m| (m.swap_used_gb() * 10.0).round() / 10.0),
             "tight": room.tight(),
         },
+        // Why the disk has no room for more bug work (null: it has).
+        "disk": room.disk,
         "herdr_down": room.herdr_down,
         // Paused by the user: nothing opens by itself until they play it.
         // `room_full`: what holds it besides (after Play), as `full` says it.
@@ -2775,6 +2788,7 @@ mod tests {
             };
             let mut r = room_in(book, &holds, self.sessions, self.limits, now);
             (r.memory, r.herdr_down) = (self.memory, self.herdr_down);
+            r.disk = crate::disk::hold();
             r
         }
     }
@@ -3463,6 +3477,26 @@ mod tests {
         // The line's view says what is counted, of what, and what runs.
         let view = line_view(&load_from(&p), &w.room(&load_from(&p), 35_000), &p);
         assert_eq!((view["session_cap"].as_u64(), view["sessions"].as_u64(), view["processes"].as_u64()), (Some(7), Some(7), Some(6)));
+    }
+
+    #[test]
+    fn bug_work_waits_for_room_on_the_disk_and_stops_no_tower_for_it() {
+        let p = book_file("disk");
+        four_bugs(&p);
+        let mut w = Fake { limits: Limits { spaces: 4, ..Default::default() }, ..Default::default() };
+        crate::disk::tests::LEFT.set(Some(9.4));
+        let v = published_in(&p, &mut w, "f1", &url("f1"), 10_000).unwrap();
+        assert_eq!(v["queued"].as_bool(), Some(true), "{v}");
+        let room = w.room(&load_from(&p), 11_000);
+        let why = "the disk has 9.4 GB left, under 10";
+        assert_eq!((room.full().as_deref(), room.hold_for("Shop › bug-cart").as_deref()), (Some(why), Some(why)));
+        // Not memory: no idle tower of a bug space is stopped for it (that frees no disk).
+        assert_eq!(room.tight(), None);
+        let view = line_view(&load_from(&p), &room, &p);
+        assert_eq!((view["full"].as_str(), view["disk"].as_str()), (Some(why), Some(why)));
+        crate::disk::tests::LEFT.set(Some(12.0));
+        assert_eq!(w.room(&load_from(&p), 12_000).full(), None);
+        crate::disk::tests::LEFT.set(None);
     }
 
     /// A finding waiting in line for its space is told nothing that would

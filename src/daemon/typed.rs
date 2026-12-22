@@ -318,7 +318,7 @@ pub fn given_task(t: &serde_json::Value) -> Option<String> {
     let last = *argv.last()?;
     // A flag's value or a bare flag is no task.
     let before = argv.get(argv.len().wrapping_sub(2)).copied().unwrap_or("");
-    if last.starts_with('-') || (before.starts_with('-') && !before.starts_with("--") && before.len() == 2) {
+    if last.starts_with('-') || (before.starts_with('-') && !before.starts_with("--") && before.len() == 2) || ["--model", "--effort", "--advisor"].contains(&before) {
         return None;
     }
     Some(last.to_string())

@@ -78,6 +78,11 @@ pub struct Score {
     /// that, or a search by newer rules finds nothing (`without_impact`).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub from_impact: bool,
+    /// The flags its last reading gave it (its title, its files, who depends
+    /// on it), not its plan or an earlier commit: they go when what was read
+    /// was another PR's changes (`unread`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub read: Vec<String>,
     /// Where each kind's reason comes from: `word`, `path`, `search` or
     /// `plan` (`crate::into_dev`: which of them the reviewer may clear).
     /// None for a score from before that was kept.
@@ -827,12 +832,15 @@ fn reasons_line(reasons: &[String]) -> String {
 /// PR shows and the plan didn't is said so.
 pub fn combine(predicted: Option<&Score>, real: &Score, sha: &str) -> Score {
     let mut s = predicted.cloned().unwrap_or_default();
+    // What an earlier commit showed and this one doesn't stays, as something no reading takes back.
+    s.read.retain(|f| real.flags.contains(f));
     let mut unplanned: Vec<String> = vec![];
     for (k, r) in real.flags.iter().zip(&real.reasons) {
         if !s.flags.contains(k) {
             s.flags.push(k.clone());
             s.reasons.push(r.clone());
             unplanned.push(r.clone());
+            s.read.push(k.clone());
             s.from_impact |= k == "breaking" && real.from_impact;
             s.from.extend(real.from.get(k).map(|f| (k.clone(), f.clone())));
         } else if let Some(f) = guess(real, k)
@@ -870,18 +878,20 @@ pub fn real_score(title: &str, files: &[String]) -> Score {
 pub const UNLISTED: &str = "unlisted";
 
 /// `s` with that flag, or without it, as its files were read just now.
-pub fn with_unlisted(mut s: Score, read: &crate::prs::Files) -> Score {
+pub fn with_unlisted(mut s: Score, read: &crate::prs::Merging) -> Score {
     let had = s.flags.iter().position(|f| f == UNLISTED);
-    if had.is_none() && read.of == 0 && !read.no_diff {
+    if had.is_none() && read.of == 0 && !read.too_large {
         return s;
     }
     if let Some(i) = had {
         s.flags.remove(i);
         s.reasons.remove(i);
         s.from.remove(UNLISTED);
+        s.read.retain(|f| f != UNLISTED);
     }
-    if read.of > 0 || read.no_diff {
+    if read.of > 0 || read.too_large {
         s.flags.push(UNLISTED.into());
+        s.read.push(UNLISTED.into());
         s.reasons.push(if read.of > 0 {
             format!("it changes {} files and GitHub lists only {} of them", read.of, read.files.len())
         } else {
@@ -940,6 +950,7 @@ pub fn union(a: &Score, b: &Score) -> Score {
         if !s.flags.contains(k) {
             s.flags.push(k.clone());
             s.reasons.push(r.clone());
+            s.read.push(k.clone());
             s.from_impact |= k == "breaking" && b.from_impact;
             s.from.extend(b.from.get(k).map(|f| (k.clone(), f.clone())));
         }
@@ -968,10 +979,28 @@ pub fn without_impact(s: &Score, legacy: Option<&str>) -> Score {
     if i < out.reasons.len() {
         out.reasons.remove(i);
     }
+    out.read.retain(|f| f != "breaking");
     out.from_impact = false;
     out.needs_review = !out.reasons.is_empty();
     out.line = if out.needs_review { format!("Needs review: {}", reasons_line(&out.reasons)) } else { LOW_LINE.to_string() };
     out
+}
+
+/// Its score without what its last reading gave it; None when nothing is left
+/// and no plan predicted it. For a PR read against an older base, when it may
+/// have had another PR's changes in it. In a score from before `read` was
+/// kept: all of it without a plan, else nothing (its plan's can't be told apart).
+pub fn unread(s: &Score) -> Option<Score> {
+    if s.planned.is_none() && s.flags.iter().all(|f| s.read.is_empty() || s.read.contains(f)) {
+        return None;
+    }
+    let (flags, reasons) = s.flags.iter().cloned().zip(s.reasons.iter().cloned()).filter(|(f, _)| !s.read.contains(f)).unzip();
+    let mut out = Score { flags, reasons, read: vec![], sha: String::new(), from_impact: s.from_impact && !s.read.iter().any(|f| f == "breaking"), ..s.clone() };
+    // (Where a flag that goes came from goes with it: found again another way, it isn't its reviewer's to clear.)
+    out.from.retain(|f, _| out.flags.contains(f));
+    out.needs_review = !out.reasons.is_empty();
+    out.line = if out.needs_review { format!("Needs review: {}", reasons_line(&out.reasons)) } else { LOW_LINE.to_string() };
+    Some(out)
 }
 
 // ---- reading the planner's list ----
@@ -1413,6 +1442,9 @@ fn path_on(pr: &Pr) -> Path {
             if i.breaks() && !s.flags.iter().any(|k| k == "breaking") {
                 mine(format!("Breaking change: {}", i.breaking().join("; ")));
             }
+            if i.unread {
+                mine("GitHub can't say what merging it changes now".into());
+            }
             if i.sha != pr.head_sha {
                 wait("its dependents checked at its head commit".into());
             }
@@ -1551,6 +1583,21 @@ pub(crate) mod tests {
     }
 
     /// A plan leaves a check for dev only with what dev alone has; its reviewer reads that reason.
+    /// The PR it was stacked on went in, and with it the file that gave a flag:
+    /// what gave it then says nothing of the same flag found another way.
+    #[test]
+    fn a_flag_that_goes_takes_where_it_came_from_along() {
+        let mut old = combine(None, &real_score("Cart", &["src/auth/session.ts".into(), "infra/main.tf".into()]), "h1");
+        old.planned = Some("p1#1".into());
+        assert_eq!(old.from.get("auth").map(String::as_str), Some(crate::into_dev::PATH), "{old:?}");
+        let left = unread(&old).unwrap();
+        assert!(left.flags.is_empty() && left.from.is_empty() && !left.needs_review, "{left:?}");
+        // One its plan gave stays, with where it came from.
+        old.read.retain(|f| f != "auth");
+        let left = unread(&old).unwrap();
+        assert_eq!((left.flags, left.from.into_keys().collect::<Vec<_>>()), (vec!["auth".to_string()], vec!["auth".to_string()]));
+    }
+
     #[test]
     fn a_plan_says_why_a_check_waits_for_dev() {
         let of = |how: &str, why: Value| {

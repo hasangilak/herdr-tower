@@ -156,6 +156,8 @@ pub struct Nav {
     pub scope: Scope,
     /// The record shows this space only (none: every space).
     pub rec_filter: Option<String>,
+    /// The record was gone to: its field takes the keyboard, once.
+    pub find: bool,
     /// A goal the launcher opens on (`HERDER_TOWER_ORB_WINDOW=show:new=<goal>`),
     /// until the window has taken it.
     pub goal: Option<String>,
@@ -184,6 +186,7 @@ impl Nav {
     /// space; a notice stays only where it was said.
     pub fn go(&mut self, to: Scope) {
         if to == Scope::Record && self.scope != Scope::Record {
+            self.find = true;
             self.rec_filter = match &self.scope {
                 Scope::Space(name) => Some(name.clone()),
                 Scope::Session { space, .. } if !space.is_empty() => Some(space.clone()),
