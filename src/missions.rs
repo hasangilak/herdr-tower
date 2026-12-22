@@ -222,6 +222,9 @@ pub struct Change {
     pub why: String,
 }
 
+/// Who changed a goal: a space's tower on a note of the tower's, or a session; not on the user's words.
+pub const BY_NOTE: &str = "note";
+
 impl Change {
     pub fn by(who: &str) -> Change {
         Change { by: who.to_string(), ..Default::default() }
@@ -1038,7 +1041,12 @@ pub fn set_goal(space: &str, goal: Option<&str>, done_when: Option<&str>, by: Op
         return Ok(brief(&spaces::load(), &name));
     }
     let now = history::now_ms();
-    let change = Change::by(by.map(str::trim).filter(|b| !b.is_empty()).unwrap_or("tower"));
+    // (A tower on a note, or a session: no word of the user's. What counts as done is then still what they set: `drive`.)
+    let given = || match crate::peers::giver().map(|from| crate::protocol::send(&crate::protocol::Request::UsersWord { from: Some(from) })) {
+        Some(Ok(r)) if !r.ok => BY_NOTE,
+        _ => "tower",
+    };
+    let change = Change::by(by.map(str::trim).filter(|b| !b.is_empty()).unwrap_or_else(given));
     let v = spaces::update(|s| goal_by(s, &name, goal, done_when, &change, now));
     poke();
     Ok(v)

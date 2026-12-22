@@ -536,7 +536,7 @@ impl Panel {
             "Pull requests",
             vec![
                 seg()
-                    .child(tg("automerge", "Merge reviewed PRs into dev myself", auto_on).on_click(cx.listener(move |this, _, _, cx| this.set_auto_merge(!auto_on, cx))))
+                    .child(tg("automerge", "Merge reviewed PRs into dev for you", auto_on).on_click(cx.listener(move |this, _, _, cx| this.set_auto_merge(!auto_on, cx))))
                     .into_any_element(),
                 para(auto_merge_line(auto_on)),
             ]

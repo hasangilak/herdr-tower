@@ -756,7 +756,7 @@ mod tests {
         let m = s.missions.get_mut("shop").unwrap();
         (m.state, m.report) = (State::Ready, "Done.".into());
         for n in 1..=2 {
-            m.drive.show("Gift cards", "They pay an order; refunds work", n, "seen", 5_000).unwrap();
+            m.drive.show("Gift cards", "They pay an order; refunds work", n, "order 12 paid, refund 3 went back", 5_000).unwrap();
         }
         m.drive.finish("Gift cards", "They pay an order; refunds work", "all of it", &[], 5_000).unwrap();
         m.reopen_ready();
