@@ -52,6 +52,8 @@ pub fn card_text(d: &Decision) -> String {
 
 /// How a decision back from hold is said (`Decisions::on_back`).
 type Say = Box<dyn Fn(&Decision, &str) + Send + Sync>;
+/// `crate::covered::settles_card`: a session's name, a card's text, the question the session had open, the user's words.
+pub(super) type Settles = Arc<dyn Fn(&str, &str, Option<&str>, &str) -> anyhow::Result<bool> + Send + Sync>;
 
 #[derive(Clone)]
 pub struct Decisions {
@@ -69,6 +71,8 @@ pub struct Decisions {
     /// Whether a PR that merged is what a hold's words wait for (the
     /// daemon's: one model call, see `judge_merged`); none in tests.
     judge: Option<fn(&str, &Pr) -> Option<bool>>,
+    /// Whether the user's words to a session settle a card raised about it (one model call).
+    pub(super) settles: Settles,
     /// Sessions seen gone, and since when (`session_gone_later`): their
     /// decisions wait `gone_grace_ms` for the conversation to go on in
     /// another terminal (`carry_over`) before they leave them.
@@ -103,6 +107,7 @@ impl Decisions {
             level: crate::tell::level,
             back: Arc::default(),
             judge: None,
+            settles: Arc::new(crate::covered::settles_card),
             gone: Arc::default(),
             gone_grace_ms: crate::reopen::GRACE_MS,
             tell_on_card: Arc::default(),
@@ -623,8 +628,9 @@ impl Decisions {
     /// brain raised that it waits on is weighed (`settles`: do the words
     /// settle it?), and one they settle closes, answered there, and is
     /// written down. Off the caller's thread: the weighing is a model call.
-    pub fn typed_in(&self, address: &str, name: &str, words: &str) {
-        self.settles_raised(address, name, words, "in its terminal");
+    /// `asked`: the question the session has open, which the words may answer.
+    pub fn typed_in(&self, address: &str, name: &str, asked: Option<String>, words: &str) {
+        self.settles_raised(address, name, asked, words, "in its terminal");
     }
 
     /// The user answered the question `address`'s session asked at the end
@@ -632,17 +638,18 @@ impl Decisions {
     /// it waits on is weighed as `typed_in` weighs words typed there, and
     /// one they settle closes, answered there. 26 Nov: the raise left beside
     /// the answered question sent its first option's words again.
-    pub fn answered_its_question(&self, address: &str, name: &str, words: &str) {
-        self.settles_raised(address, name, words, "in its own question");
+    /// (With the question, `asked`: "Yes." alone would settle any of them.)
+    pub fn answered_its_question(&self, address: &str, name: &str, asked: String, words: &str) {
+        self.settles_raised(address, name, Some(asked), words, "in its own question");
     }
 
-    fn settles_raised(&self, address: &str, name: &str, words: &str, place: &'static str) {
+    fn settles_raised(&self, address: &str, name: &str, asked: Option<String>, words: &str, place: &'static str) {
         if lock(&self.book).raised_for(address).is_empty() {
             return;
         }
         let (me, address, name, words) = (self.clone(), address.to_string(), name.to_string(), words.to_string());
         std::thread::spawn(move || {
-            me.settled_with(&address, &words, place, &|d: &Decision, w: &str| crate::covered::settles_card(&name, &card_text(d), w));
+            me.settled_with(&address, &words, place, &|d: &Decision, w: &str| (me.settles)(&name, &card_text(d), asked.as_deref(), w));
         });
     }
 

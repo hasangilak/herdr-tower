@@ -629,7 +629,7 @@ impl Daemon {
         // What the tower has waiting for it may say what the user just did: checked before it goes.
         self.sendq.user_said(address, &words, ev.at_ms);
         // A card a brain raised that it waits on may be settled by these words ("i labeled all").
-        self.decisions.typed_in(address, &name, &words);
+        self.decisions.typed_in(address, &name, self.asks.open_question(address), &words);
         // "Don't deploy dev until I've merged the rest": the tower's own yes to dev deploys waits too.
         self.asks.heard_on_deploys(space.as_deref(), &words, &[], false);
         if self.asks.typed_there(address, &words, ev.at_ms) {
