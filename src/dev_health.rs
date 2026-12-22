@@ -1145,16 +1145,14 @@ mod tests {
         assert!(!reverts("o/api#12", &pr("revert-12-feat-12", "")), "another repo's");
     }
 
-    // ---- the second look at #72 ----
-
-    fn rv72b_revert(commit: &str, merged_min: u64) -> Pr {
+    fn own_revert(commit: &str, merged_min: u64) -> Pr {
         Pr { head: "revert-12-feat-12".into(), title: "Revert \"Change 12\" (#12)".into(), session: "t12".into(), found_ms: (merged_min - 20) * MIN, merged_ms: Some(merged_min * MIN), closed_ms: Some(merged_min * MIN), ..merged(30, commit) }
     }
 
     /// Told to repair it or to revert it, its session reverted it: in at
     /// minute 40, and dev's deploy of that takes ten minutes.
     #[test]
-    fn rv72b_its_sessions_own_revert_is_in_and_deploys() {
+    fn a_sessions_own_revert_that_is_in_and_deploys_is_waited_for() {
         let mut bad = vec![];
         for sure in [true, false] {
             let before: &[&str] = if sure { &["c2", "c1"] } else { &["c2", "cafe1234", "c1"] };
@@ -1163,7 +1161,7 @@ mod tests {
             looks(&mut d, &seen(before, &runs), &[merged(12, "c2")], 1_000 * MIN, 41);
             assert_eq!((d.broken[0].sure, d.broken[0].state.as_str()), (sure, "asked"));
             let after: Vec<&str> = std::iter::once("c3").chain(before.iter().copied()).collect();
-            let prs = [merged(12, "c2"), rv72b_revert("c3", 1_041)];
+            let prs = [merged(12, "c2"), own_revert("c3", 1_041)];
             let acts = looks(&mut d, &seen(&after, &runs), &prs, 1_041 * MIN, 10);
             bad.extend((!acts.is_empty()).then_some(sure));
             // And once it is deployed: over.
@@ -1177,7 +1175,7 @@ mod tests {
     /// Between two looks (the Mac slept) it passed with #12 in it, and
     /// failed again after that: at a later commit, or at the same one by night.
     #[test]
-    fn rv72b_it_passed_with_it_in_while_the_mac_slept_and_fails_again() {
+    fn it_passed_with_it_in_while_the_mac_slept_and_fails_again() {
         let mut bad = vec![];
         let first = [run("Deploy", "push", "c2", "failure", 5), run("Deploy", "push", "c1", "success", 1)];
         let mac = |n: u64, c: &str| Pr { merged_by: Some("mac".into()), session: String::new(), ..merged(n, c) };

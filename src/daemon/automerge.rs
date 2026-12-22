@@ -4741,9 +4741,9 @@ pub(super) mod tests {
 
     /// The whole way: its session's own revert goes in at minute 40, its deploy runs.
     #[test]
-    fn rv72b_own_revert_in_and_the_tower_opens_no_second() {
+    fn its_sessions_own_revert_is_in_and_the_tower_opens_no_second() {
         const MIN: u64 = 60_000;
-        let (gh, prs, m, _, d) = broken_dev("rv72b-own", true);
+        let (gh, prs, m, _, d) = broken_dev("own-revert", true);
         let now = crate::history::now_ms();
         for i in 1..=10 {
             d.tick(now + i * MIN);
@@ -4771,10 +4771,10 @@ pub(super) mod tests {
 
     /// The user's own words that begin like one of the answers.
     #[test]
-    fn rv72b_own_words_that_begin_like_an_answer() {
+    fn the_users_own_words_that_begin_like_an_answer_are_none() {
         let mut bad = vec![];
         for (words, but) in [("Merge on Monday, first find out what broke it", "works"), ("Revert PR 12 only if Jo can't repair it today", "revert"), ("Merge on, #12 is fine", "")] {
-            let (gh, _, q, d, id, _, now) = dev_card(&format!("rv72b-words-{}", words.len()), true);
+            let (gh, _, q, d, id, _, now) = dev_card(&format!("own-words-{}", words.len()), true);
             let before = calls(&gh).matches("pr revert").count();
             answers(&q, &id, json!({ "other": words }));
             d.tick(now);
