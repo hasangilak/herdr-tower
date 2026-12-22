@@ -5,7 +5,8 @@
 
 use std::time::{Duration, Instant};
 
-use gpui::{AnyElement, Context, FontWeight, div, prelude::*, px, rgb, rgba};
+use gpui::{AnyElement, Context, FontWeight, div, prelude::*, px};
+use crate::orb::look::{fill, rgb, rgba};
 use gpui_kit::component::{h_flex, v_flex};
 
 use super::home::{LINE, acts_row, bay_label, cstat, empty_box, mbtn, tg};
@@ -278,7 +279,7 @@ impl Panel {
                         .font_family("Menlo")
                         .text_size(px(11.5))
                         .line_height(px(17.0))
-                        .text_color(rgb(PALE))
+                        .text_color(fill(PALE))
                         .child(match (self.session.screen.is_empty(), self.session.read_at.is_some()) {
                             (false, _) => self.session.screen.clone(),
                             (true, true) => "Nothing to read: it isn’t on this Mac, or Herdr isn’t open.".to_string(),

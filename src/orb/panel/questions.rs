@@ -14,7 +14,8 @@
 
 use std::collections::{HashMap, HashSet};
 
-use gpui::{AnyElement, App, Context, Entity, FontWeight, SharedString, Window, div, prelude::*, px, rgb, rgba};
+use gpui::{AnyElement, App, Context, Entity, FontWeight, SharedString, Window, div, prelude::*, px};
+use crate::orb::look::{fill, rgb, rgba};
 use gpui_kit::component::input::{InputContent, InputEvent, Textarea, TextareaState};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, IconName, Sizable as _, h_flex, v_flex};
@@ -817,7 +818,7 @@ impl Panel {
                             .rounded(px(12.0))
                             .border_1()
                             .cursor_pointer()
-                            .when(on, |el| el.bg(rgb(AMBER)).border_color(rgb(AMBER)).text_color(rgb(NAVY)))
+                            .when(on, |el| el.bg(fill(AMBER)).border_color(fill(AMBER)).text_color(rgb(NAVY)))
                             .when(!on, |el| el.border_color(rgba(LINE)).hover(|s| s.bg(rgba(SOFT))))
                             .child(
                                 h_flex()
@@ -856,7 +857,7 @@ impl Panel {
                     .rounded(px(11.0))
                     .border_1()
                     .cursor_pointer()
-                    .when(on, |el| el.bg(rgb(PALE)).border_color(rgb(PALE)).text_color(rgb(NAVY)))
+                    .when(on, |el| el.bg(fill(PALE)).border_color(fill(PALE)).text_color(rgb(NAVY)))
                     .when(!on, |el| el.border_color(rgba(LINE)).hover(|s| s.bg(rgba(SOFT))))
                     .children(key_of(Key::Opt(i)).map(kbd))
                     .child(div().min_w_0().child(o.label.clone()))
@@ -890,7 +891,7 @@ impl Panel {
                             .px(px(12.0))
                             .py(px(9.0))
                             .rounded(px(12.0))
-                            .bg(g.pill)
+                            .bg(g.pill).border_1().border_color(g.pill_edge)
                             .cursor_pointer()
                             .text_size(px(13.0))
                             .line_clamp(2)
@@ -912,7 +913,7 @@ impl Panel {
                             .pr_1()
                             .py_1()
                             .rounded(px(12.0))
-                            .bg(g.pill)
+                            .bg(g.pill).border_1().border_color(g.pill_edge)
                             .text_color(g.pill_text)
                             .child(
                                 div().flex_1().min_w_0().child(
@@ -930,7 +931,7 @@ impl Panel {
                                     .rounded_full()
                                     .cursor_pointer()
                                     .text_color(g.pill_muted)
-                                    .hover(|s| s.bg(rgb(0xeef1f5)))
+                                    .hover(|s| s.bg(g.pill_hover))
                                     .child(Icon::new(IconName::Plus).small())
                                     .on_click(cx.listener(|this, _, window, cx| this.pick_other_files(window, cx))),
                             )
@@ -1055,7 +1056,7 @@ fn working(text: &str) -> AnyElement {
         .items_center()
         .text_xs()
         .text_color(glass().muted)
-        .child(Spinner::new().xsmall().color(rgb(0xffffff).into()))
+        .child(Spinner::new().xsmall().color(glass().muted))
         .child(text.to_string())
         .into_any_element()
 }

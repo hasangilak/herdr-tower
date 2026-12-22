@@ -29,13 +29,14 @@ use std::time::Duration;
 
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, AsyncApp, Context, FontWeight, SharedString, div, prelude::*, pulsating_between,
-    px, rgb, rgba,
+    px,
 };
+use crate::orb::look::{fill, rgb, rgba};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, IconName, Sizable as _, h_flex, v_flex};
 use serde_json::{Value, json};
 
-use super::{AMBER, CYAN, NAVY, PALE, Panel, ROSE, glass, span, working_words};
+use super::{AMBER, CYAN, DONE, NAVY, PALE, Panel, ROSE, glass, span, working_words};
 use crate::history::{self, Entry};
 use crate::orb::Tower;
 use crate::orb::model::{self, Chip, Decision, Kind, Missions, Stage};
@@ -87,7 +88,7 @@ pub(super) fn meta_row(tag: Option<&str>, space: &str, why: &str, rest: String) 
                 .px(px(8.0))
                 .py(px(1.0))
                 .rounded_full()
-                .bg(rgb(PALE))
+                .bg(fill(PALE))
                 .text_color(rgb(NAVY))
                 .text_size(px(11.0))
                 .font_weight(FontWeight::BOLD)
@@ -149,7 +150,7 @@ pub(super) fn summary_line(text: &str) -> AnyElement {
 pub(super) fn markdown(key: &str, text: &str) -> AnyElement {
     use gpui_kit::base::text::{TextView, TextViewStyle};
     let g = glass();
-    // For light text on the glass: without these a table and inline code keep a white ground.
+    // For text on the glass: without these a table and inline code keep a white ground.
     let code: gpui::Hsla = rgba(0x00000038).into();
     let ground = |c: gpui::Hsla| gpui::StyleRefinement::default().bg(c);
     // A table's cells wrap, so all of it is in view; one of many columns
@@ -159,7 +160,7 @@ pub(super) fn markdown(key: &str, text: &str) -> AnyElement {
         table.overflow.x = Some(gpui::Overflow::Scroll);
     }
     let style = TextViewStyle::default()
-        .with_dark(true)
+        .with_dark(crate::orb::look::now() != crate::orb::look::Look::Day)
         .with_foreground(g.muted)
         .with_muted_foreground(g.faint)
         .with_link(rgb(CYAN).into())
@@ -252,7 +253,7 @@ pub(super) fn cstat_busy(text: impl Into<SharedString>) -> AnyElement {
         .items_center()
         .text_size(px(13.0))
         .text_color(glass().muted)
-        .child(Spinner::new().xsmall().color(rgb(0xffffff).into()))
+        .child(Spinner::new().xsmall().color(glass().muted))
         .child(div().min_w_0().child(text.into()))
         .into_any_element()
 }
@@ -264,7 +265,7 @@ pub(super) fn kbd(n: usize) -> gpui::Div {
         .px(px(5.0))
         .rounded(px(5.0))
         .bg(rgb(NAVY))
-        .text_color(rgb(PALE))
+        .text_color(fill(PALE))
         .text_size(px(10.0))
         .line_height(px(15.0))
         .font_weight(FontWeight::BOLD)
@@ -286,7 +287,7 @@ pub(super) fn mbtn(id: impl Into<SharedString>, label: &str, primary: bool, key:
         .cursor_pointer()
         .text_size(px(13.0))
         .font_weight(FontWeight::SEMIBOLD)
-        .when(primary, |el| el.bg(rgb(AMBER)).border_color(rgb(AMBER)).text_color(rgb(NAVY)).hover(|s| s.bg(rgb(0xffd98a))))
+        .when(primary, |el| el.bg(fill(AMBER)).border_color(fill(AMBER)).text_color(rgb(NAVY)).hover(|s| s.bg(fill(0xffd98a))))
         .when(!primary, |el| el.border_color(rgba(LINE)).hover(|s| s.bg(rgba(SOFT))))
         .children(key.map(kbd))
         .child(div().min_w_0().child(label.to_string()))
@@ -341,7 +342,7 @@ pub(super) fn sign(chip: Chip, size: f32, key: impl Into<SharedString>) -> AnyEl
     let mark =
         div().size(px(size)).flex_none().rounded_full().flex().items_center().justify_center().text_size(px((size * 0.6).round())).font_weight(FontWeight::BOLD);
     match chip {
-        Chip::Yours(n) => mark.bg(rgb(AMBER)).text_color(rgb(NAVY)).child(n.to_string()).into_any_element(),
+        Chip::Yours(n) => mark.bg(fill(AMBER)).text_color(rgb(NAVY)).child(n.to_string()).into_any_element(),
         Chip::Muted(n) => mark.border_1().border_color(rgb(AMBER)).text_color(rgb(AMBER)).child(n.to_string()).into_any_element(),
         Chip::Working => mark
             .child(div().size(px(9.0)).rounded_full().bg(rgb(CYAN)).with_animation(
@@ -350,7 +351,7 @@ pub(super) fn sign(chip: Chip, size: f32, key: impl Into<SharedString>) -> AnyEl
                 |el, d| el.opacity(d),
             ))
             .into_any_element(),
-        Chip::Done => mark.text_color(rgb(CYAN)).child("✓").into_any_element(),
+        Chip::Done => mark.text_color(rgb(DONE)).child("✓").into_any_element(),
     }
 }
 
@@ -366,7 +367,7 @@ pub(super) fn tg(id: impl Into<SharedString>, text: &str, on: bool) -> gpui::Sta
         .cursor_pointer()
         .text_size(px(12.0))
         .font_weight(FontWeight::SEMIBOLD)
-        .when(on, |el| el.bg(rgb(PALE)).border_color(rgb(PALE)).text_color(rgb(NAVY)))
+        .when(on, |el| el.bg(fill(PALE)).border_color(fill(PALE)).text_color(rgb(NAVY)))
         .when(!on, |el| el.border_color(rgba(LINE)).text_color(glass().muted).hover(|s| s.bg(rgba(SOFT))))
         .child(text.to_string())
 }
@@ -1014,7 +1015,7 @@ impl Panel {
                     .border_color(rgba(LINE))
                     .text_size(px(13.0))
                     .text_color(g.muted)
-                    .child(div().flex_none().font_weight(FontWeight::BOLD).text_color(rgb(CYAN)).child("✓"))
+                    .child(div().flex_none().font_weight(FontWeight::BOLD).text_color(rgb(DONE)).child("✓"))
                     .child(div().flex_1().min_w_0().child(r.text.clone()))
                     .children(rule)
                     .into_any_element(),
@@ -1404,7 +1405,7 @@ impl Panel {
                     .px(px(12.0))
                     .py(px(9.0))
                     .rounded(px(12.0))
-                    .bg(g.pill)
+                    .bg(g.pill).border_1().border_color(g.pill_edge)
                     .cursor_pointer()
                     .text_size(px(13.0))
                     .text_color(if kept.is_some() { g.pill_text } else { g.pill_muted })
@@ -1423,7 +1424,7 @@ impl Panel {
                 v_flex()
                     .gap(px(8.0))
                     .child(
-                        div().px_2().py_1().rounded(px(12.0)).bg(g.pill).text_color(g.pill_text).child(
+                        div().px_2().py_1().rounded(px(12.0)).bg(g.pill).border_1().border_color(g.pill_edge).text_color(g.pill_text).child(
                             gpui_kit::component::input::Textarea::new(&field).appearance(false).bordered(false).small().w_full().text_size(px(14.0)).text_color(g.pill_text),
                         ),
                     )

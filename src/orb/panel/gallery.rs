@@ -4,7 +4,8 @@
 //! Thumbnails are made the first time one is drawn, in the background, and
 //! kept on disk.
 
-use gpui::{AnyElement, Context, FontWeight, ObjectFit, SharedString, StyledImage as _, div, img, prelude::*, px, rgba};
+use gpui::{AnyElement, Context, FontWeight, ObjectFit, SharedString, StyledImage as _, div, img, prelude::*, px};
+use crate::orb::look::rgba;
 use gpui_kit::component::{h_flex, v_flex};
 
 use super::{Panel, Thumb, ago, badge, glass, viewer};

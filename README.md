@@ -172,6 +172,8 @@ The same tower, four ways in:
 - **The Mac panel**: the full window (every space, the queue, the record,
   screenshots sessions sent, projects, settings) and a floating panel beside
   the orb.
+  It has a day and a night look and follows the Mac's (Settings › Look, which
+  also has "As before", the glass it had until December 2026).
 - **The phone**: the Android app, [herdr-tower-android](https://github.com/hasangilak/herdr-tower-android),
   pairs over the local network or Tailscale and has the same queue, spaces,
   briefs, progress, merges and voice ([docs/mobile-api.md](docs/mobile-api.md);

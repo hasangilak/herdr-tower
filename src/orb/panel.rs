@@ -34,14 +34,15 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use gpui::{
-    AnyElement, App, AsyncApp, ClipboardEntry, Context, Entity, ExternalPaths, FontWeight, Hsla, Image, ImageFormat, KeyDownEvent, PathPromptOptions,
-    Render, Subscription, Task, Window, div, prelude::*, px, rgb, rgba,
+    AnyElement, App, AsyncApp, ClipboardEntry, Context, Entity, ExternalPaths, FontWeight, Image, ImageFormat, KeyDownEvent, PathPromptOptions,
+    Render, Subscription, Task, Window, div, prelude::*, px,
 };
 use gpui_kit::component::input::{InlineToken, InputContent, InputEvent, RopeExt as _, Textarea, TextareaState};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, IconName, Sizable as _, Theme, ThemeMode, h_flex, v_flex};
 
 use super::Tower;
+use super::look::{self, Glass, fill, glass, rgb, rgba};
 use crate::history::{self, Entry, Job};
 
 /// The floating panel's size, in points.
@@ -56,37 +57,12 @@ pub const FULL_MIN_H: f32 = 520.0;
 /// Their corners (the window is rounded to match, by `mac::Win::glass`).
 pub const RADIUS: f32 = 28.0;
 
-/// The glass: white on a cool blue tint over the blurred desktop.
-struct Glass {
-    tint: Hsla,
-    text: Hsla,
-    muted: Hsla,
-    faint: Hsla,
-    bubble_tower: Hsla,
-    edge: Hsla,
-    pill: Hsla,
-    pill_text: Hsla,
-    pill_muted: Hsla,
-}
-
-fn glass() -> Glass {
-    Glass {
-        tint: rgba(0x4a6280a6).into(),
-        text: rgba(0xffffffff).into(),
-        muted: rgba(0xffffffcc).into(),
-        faint: rgba(0xffffffa3).into(),
-        bubble_tower: rgba(0xffffff26).into(),
-        edge: rgba(0xffffff4d).into(),
-        pill: rgba(0xfffffff0).into(),
-        pill_text: rgb(0x1d2330).into(),
-        pill_muted: rgb(0x8a93a3).into(),
-    }
-}
-
 /// The orb's own colours (its calm, listening and speaking looks), for
 /// accents on the glass.
 const PALE: u32 = 0xcce0ff;
 const CYAN: u32 = 0x59d9ff;
+/// Done, a tick: green (the glass from before had it in `CYAN`: `look`).
+const DONE: u32 = 0x59d9fe;
 const AMBER: u32 = 0xffcf70;
 const ROSE: u32 = 0xff8f8f;
 const NAVY: u32 = 0x16233a;
@@ -278,8 +254,7 @@ impl Panel {
         // GPUI Kit's own controls (the text field, its tokens) sit on the white
         // pill; its Root paints the theme's background behind every window,
         // which would hide the glass.
-        Theme::change(ThemeMode::Light, Some(window), cx);
-        Theme::update(cx, |t| t.tokens.background = gpui::transparent_black().into());
+        dress(window, cx);
         // The queue is looked at: the tower looks at the PRs that wait for a merge again (one merged on GitHub goes).
         cx.background_executor().spawn(async { cli::tower(&["decisions", "--json"]) }).detach();
         let text = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 6).submit_on_enter(true).placeholder("Tell the tower…"));
@@ -312,6 +287,8 @@ impl Panel {
                 }
                 cx.notify();
             }),
+            // The Mac turned light or dark: the window follows, if the look does.
+            cx.observe_window_appearance(window, |_, window, cx| dress(window, cx)),
             // The window of the two that has the keyboard is the one dictation writes in.
             cx.observe_window_activation(window, |this, window, cx| {
                 // A test's window must never have the keyboard (`mac::ghost`): said if it ever does.
@@ -903,6 +880,15 @@ impl Panel {
     }
 }
 
+/// The look as it is now (`look`), GPUI Kit's controls with it: at a window's
+/// start, when the Mac turns light or dark, and when another look is chosen.
+fn dress(window: &mut Window, cx: &mut App) {
+    look::sees(window.appearance());
+    Theme::change(if look::dark_controls() { ThemeMode::Dark } else { ThemeMode::Light }, Some(window), cx);
+    Theme::update(cx, |t| t.tokens.background = gpui::transparent_black().into());
+    cx.refresh_windows();
+}
+
 impl Drop for Panel {
     fn drop(&mut self) {
         // Closed with a draft in it: the voice sends again.
@@ -914,6 +900,7 @@ impl Drop for Panel {
 
 impl Render for Panel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        super::drive::frame_begins();
         // Its selectable words are numbered from the top again (`talk::words`).
         talk::words_frame();
         // The message field is the input of the view showing: its own kept text.
@@ -959,6 +946,8 @@ impl Render for Panel {
             .drag_over::<ExternalPaths>(|style, _, _, _| style.border_color(rgba(0xffffffcc)).bg(rgba(0x8fb0d84d)))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| this.attach(paths.paths().to_vec(), window, cx)))
             .child(body)
+            // Timed only while a test drives it (`drive`).
+            .when(super::drive::file().is_some(), |el| el.child(gpui::canvas(|_, _, _| {}, |_, _, _, _| super::drive::frame_ends()).absolute().size_0()))
     }
 }
 
@@ -977,8 +966,8 @@ impl Panel {
                 .justify_center()
                 .rounded_full()
                 .cursor_pointer()
-                .text_color(rgb(0x8a93a3))
-                .hover(|s| s.bg(rgb(0xeef1f5)).text_color(rgb(0x1d2330)))
+                .text_color(g.pill_muted)
+                .hover(|s| s.bg(g.pill_hover).text_color(g.pill_text))
                 .child(Icon::new(icon).small())
         };
         let right: AnyElement = match listening {
@@ -989,10 +978,10 @@ impl Panel {
                 .px_3()
                 .py(px(6.0))
                 .rounded_full()
-                .bg(rgb(0xeef1f5))
+                .bg(g.pill_hover)
                 .text_sm()
                 .text_color(g.pill_muted)
-                .child(div().size(px(7.0)).rounded_full().bg(rgb(0x9aa3b2)))
+                .child(div().size(px(7.0)).rounded_full().bg(g.pill_muted))
                 .child(format!("{:02}:{:02}", secs / 60, secs % 60))
                 .into_any_element(),
             None => h_flex()
@@ -1010,12 +999,12 @@ impl Panel {
                         .items_center()
                         .justify_center()
                         .rounded_full()
-                        .bg(if can_send { rgb(0x1d2330) } else { rgb(0xd5dae2) })
-                        .text_color(rgb(0xffffff))
-                        .when(can_send, |el| el.cursor_pointer().hover(|s| s.bg(rgb(0x2f3746))))
+                        .bg(if can_send { g.send } else { g.send_off })
+                        .text_color(g.on_send)
+                        .when(can_send, |el| el.cursor_pointer().hover(|s| s.opacity(0.85)))
                         .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
                         .child(if self.sending {
-                            Spinner::new().small().color(rgb(0xffffff).into()).into_any_element()
+                            Spinner::new().small().color(g.on_send).into_any_element()
                         } else {
                             Icon::new(IconName::ArrowUp).small().into_any_element()
                         }),
@@ -1086,7 +1075,7 @@ impl Panel {
         // The floating panel's has its margins; the full window's pane has its own.
         div()
             .when(self.full.is_none(), |el| el.px_4().pb_4().pt_2())
-            .child(div().w_full().rounded(px(26.0)).bg(g.pill).shadow_lg().text_color(g.pill_text).child(pill))
+            .child(div().w_full().rounded(px(26.0)).bg(g.pill).border_1().border_color(g.pill_edge).shadow_lg().text_color(g.pill_text).child(pill))
             .into_any_element()
     }
 }
@@ -1112,7 +1101,7 @@ fn badge(account: &str, quiet: bool, g: &Glass) -> AnyElement {
     if quiet {
         el.border_1().border_color(g.edge).text_color(g.muted).child(account.to_string())
     } else {
-        el.bg(rgb(account_hue(account))).text_color(rgb(NAVY)).font_weight(FontWeight::MEDIUM).child(account.to_string())
+        el.bg(fill(account_hue(account))).text_color(rgb(NAVY)).font_weight(FontWeight::MEDIUM).child(account.to_string())
     }
     .into_any_element()
 }

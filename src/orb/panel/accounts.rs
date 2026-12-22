@@ -27,7 +27,8 @@
 //! It follows the state: the daemon writes the board again when usage
 //! changes (it looks every 15 s) and at once when the failover acts.
 
-use gpui::{AnyElement, Context, FontWeight, SharedString, div, prelude::*, px, relative, rgb, rgba};
+use gpui::{AnyElement, Context, FontWeight, SharedString, div, prelude::*, px, relative};
+use crate::orb::look::{fill, rgb, rgba, track};
 use gpui_kit::component::{h_flex, v_flex};
 
 use super::home::{CARD, LINE, SOFT, bay_label, empty_box};
@@ -75,7 +76,7 @@ fn bar(used: f64, h: f32) -> AnyElement {
         .w_full()
         .h(px(h))
         .rounded_full()
-        .bg(rgba(0xffffff24))
+        .bg(track())
         .child(div().h_full().w(relative(filled)).rounded_full().bg(rgb(colour)))
         .into_any_element()
 }
@@ -297,7 +298,7 @@ impl Panel {
                 .rounded_full()
                 .border_1()
                 .text_size(px(12.0))
-                .when(on, |el| el.bg(rgb(CYAN)).border_color(rgb(CYAN)).text_color(rgb(0x0b1220)).font_weight(FontWeight::SEMIBOLD))
+                .when(on, |el| el.bg(fill(CYAN)).border_color(fill(CYAN)).text_color(rgb(0x0b1220)).font_weight(FontWeight::SEMIBOLD))
                 .when(!on, |el| el.border_color(rgba(LINE)).text_color(g.muted).cursor_pointer().hover(|s| s.bg(rgba(SOFT))))
                 .child(word)
                 .when(!on, |el| el.on_click(cx.listener(move |this, _, _, cx| this.pick_browser(&name, b2.clone(), cx))))
