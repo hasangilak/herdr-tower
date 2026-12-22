@@ -1051,7 +1051,8 @@ impl SendQueue {
             Look::Gone => bail!("no session {session}"),
             Look::Unreachable(e) => bail!("can't reach {session} right now ({e}); try again in a moment"),
         };
-        if s.status == SessionStatus::Starting {
+        // (Being restarted on an update, it reports none for a moment: it waits for that.)
+        if s.status == SessionStatus::Starting && !super::restart::holds(&s.address) {
             // A first-run folder-trust question holds it (it reports no status
             // until it is past it): a yes or no to it is answered on it, by its keys.
             if let Some(yes) = trust
@@ -1679,8 +1680,9 @@ impl SendQueue {
     }
 
     fn session_round(&self, h: &dyn Sessions, session: &str) {
-        // Moving to another Claude account, or waiting for one: what waits for it stays until it runs again.
-        if super::failover::holds(session) {
+        // Moving to another Claude account, waiting for one, or being restarted on
+        // an update: what waits for it stays until it runs again.
+        if super::failover::holds(session) || super::restart::holds(session) {
             return;
         }
         let now = crate::history::now_ms();
@@ -1846,6 +1848,10 @@ impl SendQueue {
                 if b.said.contains_key(&s.address) && s.status_ms.is_some_and(|t| t <= now && now - t < SETTLE_MS) {
                     return;
                 }
+            }
+            // Its restart on an update began meanwhile (that looks for a claim here once it holds the session).
+            if super::restart::holds(&s.address) {
+                return;
             }
             // Claimed, on disk, before it's typed.
             if let Err(e) = b.items[pos].apply(ItemEv::Claim { now_ms: now, turn: s.turn, busy }) {
@@ -2168,6 +2174,12 @@ static RUNNING: OnceLock<SendQueue> = OnceLock::new();
 /// Everything waiting in the daemon's queue (for the phone API).
 pub fn current_items() -> Vec<Item> {
     RUNNING.get().map(|q| q.items()).unwrap_or_default()
+}
+
+/// The daemon's queue is typing into `session` this moment, or typed a
+/// message in that it hasn't taken yet.
+pub fn going_in(session: &str) -> bool {
+    current_items().iter().any(|i| i.session == session && matches!(i.state(), ItemState::Claimed { .. })) || typed_in_while_working(session)
 }
 
 /// The daemon's queue typed a message into `session` while it worked, and
@@ -2662,6 +2674,35 @@ mod tests {
         h.sessions.lock().unwrap().insert("t9".into(), ("".into(), Some(5), None));
         let err = q.add_with(&h, "t9", "yes", &[], None).unwrap_err().to_string();
         assert!(err.contains("hasn't started"), "{err}");
+    }
+
+    /// While a session is restarted on a Claude Code update nothing goes in,
+    /// not even in the moment it reports no status; all of it does afterwards, in order.
+    #[test]
+    fn what_comes_while_a_session_is_restarted_waits_for_it() {
+        use super::super::restart::hold_in_test;
+        let (q, _d) = queue();
+        let h = Fake::default();
+        h.set("rq1", "idle");
+        hold_in_test("rq1", true);
+        let (one, ..) = q.add_with(&h, "rq1", "first", &[], None).unwrap();
+        assert!(matches!(one, Added::Queued { .. }), "{one:?}");
+        h.set("rq1", "");
+        q.add_with(&h, "rq1", "second", &[], None).unwrap();
+        h.set("rq1", "idle");
+        q.tick(&h);
+        // Past the first look when the hold came: not claimed either.
+        let Look::Live(s) = h.look("rq1") else { panic!() };
+        q.deliver(&h, &s);
+        // Nor is it taken for gone, should its conversation have to be resumed.
+        let was = h.sessions.lock().unwrap().remove("rq1").unwrap();
+        q.tick(&h);
+        h.sessions.lock().unwrap().insert("rq1".into(), was);
+        assert!(h.sent.lock().unwrap().is_empty() && q.items().iter().all(|i| matches!(i.state(), ItemState::Waiting)), "{:?}", q.items());
+        hold_in_test("rq1", false);
+        q.tick(&h);
+        assert_eq!(h.sent.lock().unwrap().clone(), [("rq1".to_string(), "first".to_string())]);
+        assert_eq!(q.items().len(), 1, "the second after that one's turn");
     }
 
     /// What the user typed in a session themselves is checked against what

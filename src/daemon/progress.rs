@@ -91,6 +91,9 @@ fn hc_plain(args: &[&str], limit: Duration) -> Result<hc::Output> {
 /// Asks a working Claude Code session `question` with `/btw`, and closes its
 /// overlay. Err: why it couldn't (said to the user with the fallback).
 pub fn btw(address: &str, question: &str) -> Result<String, String> {
+    if super::restart::holds(address) {
+        return Err("it is being restarted on a Claude Code update".into());
+    }
     if btw_answer(&screen_of(address)).is_some() {
         return Err("a side question is already open on its screen".into());
     }
@@ -217,6 +220,13 @@ mod tests {
       I'm on item 2: src/browsers.rs doesn't exist, so that line count failed. Item 1 is done (66 Rust files in src), and items 3–5 (build-cache wait, tests in src/brain.rs, one-line summary) are
       left; the harness also blocked the sleep 45 waits.
     ↑/↓ to scroll · c to copy · f to fork · Esc to close";
+
+    #[test]
+    fn no_side_question_goes_into_a_session_that_is_restarted() {
+        super::super::restart::hold_in_test("bt1", true);
+        assert_eq!(btw("bt1", "How far are you?").unwrap_err(), "it is being restarted on a Claude Code update");
+        super::super::restart::hold_in_test("bt1", false);
+    }
 
     #[test]
     fn the_btw_answer_is_read_off_the_overlay() {

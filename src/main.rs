@@ -70,6 +70,7 @@ mod protocol;
 mod projects;
 mod releases;
 mod reopen;
+mod restart;
 mod pressed;
 mod prs;
 mod prscore;
@@ -378,6 +379,15 @@ enum Cmd {
     /// TaskUpdate tools only with CLAUDE_CODE_ENABLE_TODO_TOOLS=1). For sessions started from now on.
     /// `[sessions] todo_tools` in config.toml.
     TodoTools {
+        /// on, off or status (default).
+        #[arg(default_value = "status")]
+        action: String,
+    },
+    /// Whether an idle Claude Code session is restarted on an update that is installed ("Update
+    /// installed · /restart to apply"; on by default): the same conversation, name, model, effort and
+    /// permission mode, and ultracode on again if it was on. `[sessions] restart_on_update` in
+    /// config.toml. (`tower restart` is the tower itself.)
+    AutoRestart {
         /// on, off or status (default).
         #[arg(default_value = "status")]
         action: String,
@@ -1381,6 +1391,7 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Youtrack { action, args } => youtrack_cmd(&action, &args),
         Cmd::ClaudeCode { action, since, to, changelog, json } => claude_code::cmd(&action, since.as_deref(), to.as_deref(), changelog.as_deref(), json),
         Cmd::TodoTools { action } => todo_tools_cmd(&action),
+        Cmd::AutoRestart { action } => auto_restart_cmd(&action),
         Cmd::Advisor { model } => advisor_cmd(&model),
         Cmd::SessionModel { model, effort, json } => session_model_cmd(model.as_deref(), effort.as_deref(), json),
         Cmd::Scoring { action, value, low, medium, json } => scoring_cmd(&action, value.as_deref(), low, medium, json),
@@ -2505,26 +2516,46 @@ fn chrono_hm(ms: u64) -> String {
     format!("{:02}-{:02} {:02}:{:02}", tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min)
 }
 
-/// `tower todo-tools on|off|status`: `[sessions] todo_tools` in config.toml.
-fn todo_tools_cmd(action: &str) -> Result<()> {
+/// `tower <cmd> on|off|status`: the switch `key` of `[sessions]` in
+/// config.toml (`of`: as a config has it). How it is now, and how it was.
+fn sessions_switch(cmd: &str, key: &str, action: &str, of: fn(&config::Sessions) -> bool) -> Result<(bool, bool)> {
     let path = config::config_file();
     let text = std::fs::read_to_string(&path).unwrap_or_default();
-    let now = config::Config::from_text(&text)?.sessions.todo_tools;
+    let now = of(&config::Config::from_text(&text)?.sessions);
     let on = match action.trim() {
         "on" => true,
         "off" => false,
         "status" | "" => now,
-        _ => bail!("tower todo-tools on|off|status"),
+        _ => bail!("tower {cmd} on|off|status"),
     };
     if on != now {
-        let new = config::with_table_key(&text, "sessions", "todo_tools", if on { "true" } else { "false" });
+        let new = config::with_table_key(&text, "sessions", key, if on { "true" } else { "false" });
         // Kept only once it reads back as asked.
-        if config::Config::from_text(&new)?.sessions.todo_tools != on {
-            bail!("couldn't set [sessions] todo_tools in {}", path.display());
+        if of(&config::Config::from_text(&new)?.sessions) != on {
+            bail!("couldn't set [sessions] {key} in {}", path.display());
         }
         std::fs::create_dir_all(config::config_dir())?;
         crate::save::whole(&path, new)?;
     }
+    Ok((on, now))
+}
+
+/// `tower auto-restart on|off|status`: `[sessions] restart_on_update` in config.toml.
+fn auto_restart_cmd(action: &str) -> Result<()> {
+    let (on, was) = sessions_switch("auto-restart", "restart_on_update", action, |s| s.restart_on_update)?;
+    if !std::io::stdout().is_terminal() {
+        println!("{}", serde_json::json!({ "restart_on_update": on, "changed": on != was }));
+    } else if on {
+        println!("On: an idle Claude Code session is restarted on an installed update, and ultracode is turned on again if it was on.");
+    } else {
+        println!("Off: a session stays on the Claude Code it runs until you type /restart in it (that turns ultracode off).");
+    }
+    Ok(())
+}
+
+/// `tower todo-tools on|off|status`: `[sessions] todo_tools` in config.toml.
+fn todo_tools_cmd(action: &str) -> Result<()> {
+    let (on, now) = sessions_switch("todo-tools", "todo_tools", action, |s| s.todo_tools)?;
     if !std::io::stdout().is_terminal() {
         println!("{}", serde_json::json!({ "todo_tools": on, "changed": on != now }));
     } else if on {

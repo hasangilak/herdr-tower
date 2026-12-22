@@ -132,6 +132,10 @@ repos and writes the plan as a page on your claude.ai account:
   a warning when two sessions share your Chrome.
 - **After a restart.** What a restart of the Mac or of Herdr closed is
   reopened, each session resuming its own conversation (`tower reopen`).
+- **Claude Code updates.** A session that says "Update installed · /restart to
+  apply" is restarted on it once it has been idle for a few minutes: the same
+  conversation, name, model, effort and permission mode, and ultracode on again
+  if it was on (`tower auto-restart off` turns that off).
 
 <p align="center">
   <img src="docs/screenshots/session-progress.webp" width="760" alt="A session: its progress line, How is it going?, the decision it waits on, what it was asked and last said">
@@ -222,7 +226,7 @@ The brain uses the same commands you do. `tower <command> --help` says more.
 | Work | `agenda`, `job-running`, `history`, `summary`, `screenshot`, `screenshots` |
 | Decisions | `decisions`, `answer`, `take-back`, `explain`, `hold`, `unhold`, `dismiss`, `questions`, `policy`, `raise`, `undo`, `acts` |
 | PRs | `review`, `pr`, `automerge`, `deploys`, `validate`, `impact`, `releases` |
-| Accounts | `accounts --usage`, `failover`, `todo-tools` |
+| Accounts | `accounts --usage`, `failover`, `todo-tools`, `auto-restart` |
 | Run | `up`, `down`, `restart`, `status`, `doctor`, `orb`, `install`, `model` |
 | Talk | `ask`, `tell`, `say`, `talk`, `hush`, `mode`, `mute`, `mac-voice` |
 | Phone | `phone enable / pair / devices / network` |
@@ -239,7 +243,7 @@ picks up a change). The main settings:
 | `[scoring] low`, `medium`, `learn` | The confidence it needs to answer for you, by risk (0.6 and 0.85; high risk never), and whether your answers teach it (`tower scoring preset fewer\|balanced\|careful`, Settings) |
 | `[tell] level` | How much it tells you: `decisions`, `results`, `everything` |
 | `[spaces]` | Worktrees per space, dev ports, when a quiet space closes |
-| `[sessions] introduce`, `todo_tools` | Sessions in a space introduced to each other; a task list for the sessions it starts |
+| `[sessions] introduce`, `todo_tools`, `restart_on_update` | Sessions in a space introduced to each other; a task list for the sessions it starts; idle sessions restarted on a Claude Code update |
 | `[queue]`, `[agenda]` | Delivering to busy sessions, re-trying failed tasks |
 | `[prs] auto_merge_low_risk` | The tower merges low-risk PRs into dev itself (off) |
 | `[lan]` | The phone API (off until `tower phone enable`) |

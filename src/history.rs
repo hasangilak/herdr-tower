@@ -36,7 +36,9 @@ pub struct Entry {
     /// names that message), `unanswered` (no answer will come to the
     /// request `reply_to` names: `status` says why, `empty`, `failed` or
     /// `taken-back`), and others (`queue`, `screenshot`, `pr`,
-    /// `behavior`, `introduce`, `answered`).
+    /// `behavior`, `introduce`, `answered`, `restart`: a session restarted on
+    /// a Claude Code update, or not: `status` is `restarted`, `refused` or
+    /// `failed`; always `record`).
     pub kind: String,
     /// The session's address (`t3`, `vps/t2`).
     #[serde(skip_serializing_if = "Option::is_none")]

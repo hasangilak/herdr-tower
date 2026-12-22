@@ -1223,6 +1223,70 @@ tower claude-code changes --since 2.1.341 --to 2.1.353    # a range (the binary 
 tower claude-code changes --changelog ./CHANGELOG.md --json  # a copy of the changelog instead of fetching it; as JSON
 ```
 
+#### Restarting sessions on an update
+
+Claude Code installs an update beside the one a session runs, and says so
+over the session's input box: "Update installed · /restart to apply".
+`/restart` keeps the conversation, its name, model, effort and permission
+mode, but turns ultracode off (that is on for one start only). The tower does
+it for you, in every Claude Code session on this Mac:
+
+- **When.** The session has been idle for five minutes, and nothing on its
+  screen, in its hooks or from the tower happened in them; no shell, job or
+  agent of its own runs; its input box is there and empty, with no draft put
+  aside (ctrl+s); no question or card about it waits for you, no answer or
+  message is on its way to it, and it isn't moving to another account. Every
+  one of these is asked twice, the second time once the session is held.
+  "Update installed · Restart to update", without the slash (as with Remote
+  Control connected), is another offer: such a session is left alone.
+- **Held.** From then until it is over, what waits for it in the queue, an
+  answer of yours and its agenda's checks wait, and go on afterwards.
+- **How.** `/effort status` says its effort and whether ultracode is on, then
+  `/restart`. Once it is back, the conversation, name, model, effort and
+  permission mode are compared with what they were, and `/effort ultracode`
+  turns ultracode on for that session only. No setting of the account changes.
+- **Not as it was.** The tower resumes its conversation once with what it had,
+  in the same terminal (or in a tab of its space, should the terminal be
+  gone). If that doesn't do it: one card. It doesn't try that update there
+  again. This ends the session's program, so the tower looks once more right
+  before, and does it only for what nobody but the restart can have changed.
+- **You were there.** Once you typed, sent, answered or chose something after
+  the restart, what is different is yours: it stays, and the record says so.
+  Another conversation you opened there is left alone, and a session you ended
+  stays ended. Ultracode waits until your text is sent or cleared, for up to
+  half an hour, then for you (a card).
+- **A question the new version comes up with** is yours, as any other;
+  ultracode follows once it is answered. Two the tower answers itself, as
+  Claude Code asks them only because it was started again and one answer
+  leaves the session as it was: whether to go on from a summary or with the
+  whole conversation (the whole), and whether a folder may be added again
+  (yes, for exactly the folders it was started with, `--add-dir`).
+- **It says no.** Claude Code refuses while work of its own runs in the
+  background, and in a few sessions it can't start again. Nothing changed
+  then, and the tower asks again after half an hour, two, six and then every
+  24 hours; not at all where the reason stays.
+- **Left alone:** the towers' own terminals, the planner and the reviewers,
+  Codex, other machines, and a `/loop` that paces itself, while it waits for
+  its next wake-up (a restart drops it).
+- One session at a time: while one waits for you, no other is restarted. One
+  that went well is a line in the record (`tower history`), with no card and
+  nothing said.
+
+`[sessions] restart_on_update = false` in config.toml (`tower auto-restart
+off`, or Settings) turns it off. What it is in the middle of is in
+`~/.local/state/herder-tower/restarts.json`; a daemon that ends in between
+goes on from there. The daemon's log says why a session with an update waits
+(`[restart] t5 has a Claude Code update and waits: …`).
+
+The model is put right only where one was picked in the session and nothing
+answered since: only then does the transcript say for sure which one it was.
+Else a difference is a word in the record (a model chosen with alt+p leaves
+no trace, and `/restart` keeps it).
+
+What `/restart` itself doesn't keep, and the tower doesn't put back: an
+`--advisor` given on the command line (the one in Claude Code's settings
+counts from then on).
+
 ### Questions: answered for you, or with a tap
 
 When a session asks something, the tower reads it as a **question set**:

@@ -392,6 +392,9 @@ pub fn turn_text(jsonl: &str) -> String {
     let mut creates: Vec<(String, Option<String>)> = vec![];
     for line in jsonl.lines() {
         let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        if crate::questions::own_command(&v) {
+            continue;
+        }
         let c = &v["message"]["content"];
         match v["type"].as_str() {
             Some("user") => {
@@ -2601,6 +2604,8 @@ pub(crate) mod tests {
         // The PR it created, not the ones `gh pr list` showed, nor the earlier turn's.
         assert_eq!(links(&t), vec![("o/r".to_string(), 7)], "{t}");
         assert!(t.contains("PR is open."));
+        // Restarted on an update since: still that turn's.
+        assert_eq!(turn_text(&format!("{jsonl}{}\n", crate::questions::tests::rows_of_a_restart().join("\n"))), t);
     }
 
     fn gh_json(state: &str, mergeable: &str, checks: Value) -> Value {

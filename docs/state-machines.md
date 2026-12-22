@@ -378,6 +378,7 @@ broke today. Steps 3–5 are independent of each other.
 | Job | `history.rs`: `JobState`, `JobState::next(&JobEv)`, `follow`/`job_follow` | `history.jsonl` as before (job words) |
 | Session status | `hc.rs`: `SessionStatus`, `status`, `status_live`, `block_kind` | its word everywhere (`watches.json`, `sessions.json`, `questions.json`, the state's agents) |
 | Decision | `decisions.rs`: `Book` (`sync_questions`, `sync_merges`, `raise`, `failed`, `session_gone`, `space_over`, `answered`, `dismiss`), `State` | `decisions.json` (new): the open ones, the last 50 closed, `settled_prs` |
+| Restart on an update (a conversation) | `restart.rs`: `Entry`, `Stage` (later, restarting, back, mending, done, refused, failed); `daemon/restart.rs` takes each step | `restarts.json` (new), by the conversation's id, written before each step |
 | Mission (a space) | `missions.rs`: `State` (open, quiet, ready, closed), `step` (one look at every space: its sessions, requests and decisions in, `Effect`s out), `close` | `spaces.json`: `missions`, by space name |
 
 Where it differs from the design above:

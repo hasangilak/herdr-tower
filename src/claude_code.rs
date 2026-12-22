@@ -273,6 +273,15 @@ pub const TOUCH: &[Touch] = &[
         weight: 3,
     },
     Touch {
+        surface: "restarting on an update",
+        file: "src/restart.rs",
+        patterns: &["Update installed", "Current effort level: ", "Ultracode on", "Successfully updated from", "Successfully downgraded from", "Session resumed", "Resume full session"],
+        words: &["/restart", "ultracode", "update installed", "effort level"],
+        reads: true,
+        binary: true,
+        weight: 4,
+    },
+    Touch {
         surface: "headless calls",
         file: "src/ticket.rs",
         patterns: &["--output-format", "--no-session-persistence", "--strict-mcp-config", "disableAllHooks"],

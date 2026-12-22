@@ -603,6 +603,13 @@ fn look(session: &str) -> Live {
     }
 }
 
+/// Nothing to judge while its session moves to another account, waits for
+/// one or is restarted on an update, or while a job it started runs (its
+/// turn's end isn't the work's; the tower is told when the job ends or goes quiet).
+fn left_unjudged(session: &str) -> bool {
+    session.is_empty() || super::failover::holds(session) || super::restart::holds(session) || super::running::holds(session)
+}
+
 /// The facts for each probed task: one look per session, outside the ledger's lock.
 fn gather(ctx: &Ctx, probes: &[Probe]) -> BTreeMap<String, Facts> {
     let mut lives: BTreeMap<String, Live> = BTreeMap::new();
@@ -615,10 +622,7 @@ fn gather(ctx: &Ctx, probes: &[Probe]) -> BTreeMap<String, Facts> {
             agenda::QueueFact::Waiting { session, .. } if !session.is_empty() => session.clone(),
             _ => p.session.clone(),
         };
-        // Nothing to judge while its session moves to another account, or
-        // waits for one, or while a job it started runs (its turn's end isn't
-        // the work's; the tower is told when the job ends or goes quiet).
-        if session.is_empty() || super::failover::holds(&session) || super::running::holds(&session) {
+        if left_unjudged(&session) {
             out.insert(p.task.clone(), Facts { queue, ..Default::default() });
             continue;
         }
@@ -652,6 +656,14 @@ mod tests {
 
     /// Reading holds nothing up: the ledger is free while the model reads,
     /// one message is read at a time, and turned off nothing is.
+    #[test]
+    fn a_session_that_is_restarted_is_not_judged() {
+        super::super::restart::hold_in_test("ag1", true);
+        assert!(super::left_unjudged("ag1") && !super::left_unjudged("ag2"));
+        super::super::restart::hold_in_test("ag1", false);
+        assert!(!super::left_unjudged("ag1"));
+    }
+
     #[test]
     fn messages_are_read_one_by_one_with_the_ledger_free() {
         use crate::agenda::{Facts, HookFact, Live, QueueFact, TaskState};
