@@ -2459,7 +2459,9 @@ longer or stands until "go", and keeps the repos of the one it replaces.
 the update asks on a card, with "Turn it on" and "Turn it off"
 (`daemon::automerge::say_wider`), and until it is answered nothing wider is
 merged (`prscore::Reach::Asked`): low-risk PRs as before where they were
-merged before, else none. Dismissing the card is no yes; Settings and `tower
+merged before, else none. Only a button's own words press it: anything more
+typed on it ("ok, later", "on Monday") goes to the main tower as the user's
+words, and the card stays. Dismissing the card is no yes; Settings and `tower
 automerge on|off` answer it too, and close it. Nobody is asked on a fresh
 install, nor when `auto_merge` is already set or an old off stands. A PR's
 session is asked how it validated it only while its answer could lead to a
