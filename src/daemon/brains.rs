@@ -200,6 +200,22 @@ pub(super) fn target(space: Option<&str>) -> Target {
     }
 }
 
+/// Whether the user talks with the tower that hears about `space` (None: the
+/// main one) now: its turn is theirs, or they were with it a moment ago.
+pub fn talking(space: Option<&str>, now: u64) -> bool {
+    let to = target(space);
+    let t = crate::hc::get(&to.terminal);
+    let status = t.as_ref().map(|t| (crate::hc::status_live(t), t["status_ms"].as_u64().unwrap_or(0)));
+    in_talk(brain::turn_of(&to.name).user == Some(true), status, brain::last_asked(&to.name).map(|(at, _)| at), now)
+}
+
+/// `talking`, from what is known: whether the tower's latest turn began with
+/// the user's words, its status and since when, and when they last asked it.
+fn in_talk(theirs: bool, status: Option<(crate::hc::SessionStatus, u64)>, asked: Option<u64>, now: u64) -> bool {
+    let lately = |at: u64| now.saturating_sub(at) < crate::agenda::LAST_WORD_MS;
+    asked.is_some_and(lately) || (theirs && status.is_some_and(|(s, since)| s.passing() || (s.ready() && lately(since))))
+}
+
 /// Where a session's message for the main brain goes instead: the address
 /// of its own space's brain, when that space has one that can take it (a
 /// session's own tower is its space's). None: as it was addressed.
@@ -743,6 +759,28 @@ impl Brains {
 mod tests {
     use super::*;
     use crate::hc::SessionStatus;
+
+    #[test]
+    fn a_tower_is_in_talk_during_the_users_turn_and_a_moment_after() {
+        use crate::hc::SessionStatus as S;
+        let (now, short, long) = (10_000_000u64, 60_000u64, 3_600_000u64);
+        let at = |s: &str, ago: u64| Some((S::parse(s), now - ago));
+        for (theirs, status, asked, want) in [
+            // Their turn: as long as it runs, and also when it asks them something.
+            (true, at("working", long), Some(now - long), true),
+            (true, at("blocked", long), None, true),
+            (true, at("idle", short), Some(now - long), true),
+            (true, at("idle", long), Some(now - long), false),
+            // They asked just now (its turn hasn't begun, or a note's is on first).
+            (false, at("working", short), Some(now - short), true),
+            // A note's turn is no talk, nor is a tower that is gone or has ended.
+            (false, at("working", short), None, false),
+            (true, None, None, false),
+            (true, Some((S::Exited, now)), Some(now - long), false),
+        ] {
+            assert_eq!(in_talk(theirs, status.clone(), asked, now), want, "{theirs} {status:?} {asked:?}");
+        }
+    }
 
     #[test]
     fn a_test_daemon_restarts_no_brain() {

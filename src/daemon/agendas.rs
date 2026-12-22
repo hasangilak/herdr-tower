@@ -13,7 +13,7 @@
 //! one that failed again after a retry is the user's to decide
 //! (`decisions`, kind `failed`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
@@ -264,6 +264,10 @@ impl Agendas {
         let quiet = crate::tell::level().quiet();
         // `[agenda] retry_failed`, read each round: switching it needs no restart.
         let retry = retries(quiet, &crate::config::Config::live().agenda);
+        // Who may hear a last word now: asked of Herdr here, not with the ledger locked. (One that
+        // comes up only in this round waits for the next.)
+        let owed = self.lock().last_words(now);
+        let free: BTreeSet<Option<String>> = owed.into_iter().filter(|s| !super::brains::talking(s.as_deref(), now)).collect();
         let (actions, failures, notes) = {
             let mut l = self.lock();
             let before = l.clone();
@@ -271,7 +275,7 @@ impl Agendas {
             l.attach_jobs(&jobs);
             // Before the news: a failure the tower handles itself isn't told as one.
             let failures = l.failures(retry, now);
-            let notes = l.news(now);
+            let notes = l.news_while(now, &|space| !free.contains(&space.map(String::from)));
             let pruned = l.prune(now);
             if pruned > 0 {
                 eprintln!("[agenda] {pruned} settled agenda(s) older than a month dropped");
