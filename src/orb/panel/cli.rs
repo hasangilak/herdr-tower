@@ -31,8 +31,7 @@ pub(super) fn tower<S: AsRef<str>>(args: &[S]) -> Result<String, String> {
     }) {
         return said;
     }
-    // The user's own: not the terminal's of whichever session last restarted the windows.
-    match Command::new(&bin).args(args.iter().map(|a| a.as_ref())).env_remove("HC_TERMINAL_ID").stdin(Stdio::null()).output() {
+    match crate::peers::pressed(Command::new(&bin).args(args.iter().map(|a| a.as_ref()))).stdin(Stdio::null()).output() {
         Ok(o) if o.status.success() => Ok(String::from_utf8_lossy(&o.stdout).trim().to_string()),
         Ok(o) => Err(error_line(sub, &String::from_utf8_lossy(&o.stderr), &String::from_utf8_lossy(&o.stdout))),
         Err(e) => Err(format!("{}: {e}", bin.display())),

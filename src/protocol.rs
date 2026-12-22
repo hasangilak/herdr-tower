@@ -215,6 +215,38 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         by: String,
     },
+    /// `tower drive …` (`crate::drive`): `status`, `met`, `done`, `wait`,
+    /// `stop`, `go`.
+    Drive {
+        action: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        space: String,
+        /// `met`: the done-when's number.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        item: Option<usize>,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+    },
+    /// Whether the terminal `from` carries the user's word (`peers::Caller`):
+    /// for a command that does its own work, before it lets go what they held
+    /// (dev deploys, the paused bug queue).
+    UsersWord {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+    },
+    /// The user's word on a PR's merge (`tower pr hold <pr> "<words>"`): it
+    /// waits for them; `go`: it no longer does.
+    HoldPr {
+        pr: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        words: String,
+        #[serde(default)]
+        go: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+    },
     /// A PR the tower didn't see opened (`tower pr track <pr> --session
     /// <address>`): that session's (the caller's when none is given), in
     /// `space` (else the session's), as one found at its turn's end.

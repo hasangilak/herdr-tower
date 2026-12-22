@@ -148,9 +148,17 @@ Every PR a space's sessions open is followed through to production:
   breaking change, secrets, infrastructure, auth, money…) or is low risk;
   **validation** lists the plan's checks for it with their proof; **impact**
   names who outside depends on what it changes.
-- The merge card merges it, or a **chain** of PRs in order; with `tower
-  automerge on` the tower merges low-risk PRs into dev itself. A PR whose
+- The merge card merges it, or a **chain** of PRs in order. A PR into dev
+  the tower merges itself once its reviewer agrees and its CI passes
+  (once you have switched that on: `tower automerge on`); migrations, secrets, money, deleted
+  data, infrastructure, auth, a confirmed break, a PR you hold, and every
+  merge into main or prod stay yours. A PR whose
   conflicts its session can't resolve comes back to you.
+- Switched on (`tower drive on`), the tower **drives** each space to its goal: when its sessions stop short
+  of it, the space's own tower hands out the next step, until each thing
+  that counts as done is shown with evidence. It asks you only what you
+  alone can decide. `tower drive stop <space>` holds one space, `tower
+  drive off` all of them.
 - The **release track** shows where each change stands, repo by repo: open,
   on dev, on prod.
 
@@ -216,7 +224,7 @@ The brain uses the same commands you do. `tower <command> --help` says more.
 
 | | |
 |---|---|
-| Spaces | `launch "<goal>"`, `plan`, `space goal/close/resolve`, `spaces`, `missions`, `brief`, `setups`, `focus`, `digest` |
+| Spaces | `launch "<goal>"`, `plan`, `drive`, `space goal/close/resolve`, `spaces`, `missions`, `brief`, `setups`, `focus`, `digest` |
 | Sessions | `start`, `dispatch`, `queue`, `agents`, `sessions`, `progress`, `thread`, `introduce`, `show`, `reopen` |
 | Work | `agenda`, `job-running`, `history`, `summary`, `screenshot`, `screenshots` |
 | Decisions | `decisions`, `answer`, `take-back`, `explain`, `hold`, `unhold`, `dismiss`, `questions`, `policy`, `raise`, `undo`, `acts` |
@@ -240,7 +248,8 @@ picks up a change). The main settings:
 | `[spaces]` | Worktrees per space, dev ports, when a quiet space closes |
 | `[sessions] introduce`, `todo_tools` | Sessions in a space introduced to each other; a task list for the sessions it starts |
 | `[queue]`, `[agenda]` | Delivering to busy sessions, re-trying failed tasks |
-| `[prs] auto_merge_low_risk` | The tower merges low-risk PRs into dev itself (off) |
+| `[prs] auto_merge` | The tower merges reviewed PRs into dev itself (off until you say so) |
+| `[drive] enabled`, `notes_per_day`, `usage_stop` | The tower drives each space to its goal (off until you say so); how often a day it asks a space's tower for the next step (24), and how full an account's limit may be before it holds (90 %) |
 | `[lan]` | The phone API (off until `tower phone enable`) |
 | `voice`, `mode`, `talk_key`, `wake_words`, `language` | How it speaks and hears |
 

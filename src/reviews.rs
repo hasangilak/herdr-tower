@@ -471,6 +471,25 @@ Never merge, close or push; never edit, commit or change the owner's code or bra
     )
 }
 
+/// What the reviewer of a PR into dev that the tower merges itself is told
+/// on top (`crate::into_dev`): what it rules on, and the checks left for dev.
+pub fn into_dev_lines(pr: &crate::prs::Pr) -> String {
+    let key = pr.key();
+    let mut s = format!(
+        "\n\nThis PR goes into {}, and the tower merges it itself once you agree and its CI passes: nobody looks at it after you.",
+        pr.base
+    );
+    let due = crate::into_dev::rule_lines(pr, "tower");
+    if !due.is_empty() {
+        s += &format!(" {}", due.replacen("The tower merges this PR into dev itself once you agree, unless it does something that stays the user's. It", "Unless it does something that stays the user's: the tower", 1).trim_end());
+    }
+    s += &format!("\n{}", crate::into_dev::add_line(pr, "tower"));
+    s += &format!(
+        "\nJust before you agree, look at tower review show {key}: `to_rule` is what you still have to rule on (agreeing is refused until you have), and `on_dev` the checks its session left for dev, after the merge. One of those that can run before the merge: tower review holds {key} <check> \"<how it can run now>\" (it then holds the merge until it passed)."
+    );
+    s
+}
+
 /// A review's line once its PR was pushed to under review: the head it is
 /// reviewed at now (`head`), and the one it was at (`was`).
 fn pushed_line(was: &str, head: &str) -> String {

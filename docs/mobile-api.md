@@ -823,12 +823,24 @@ the files merging it changes ("…, which the plan didn't predict" when they
 show more). Show `score.line` on the chip and the merge card's row (amber
 when `needs_review`); a merge decision's `prs[]` carry it too, and a PR
 that needs review has its line among the merge's `warnings`. The state's
-`auto_merge` says whether the user turned on the tower's own merges
-(`tower automerge`, off by default): then a low-risk PR into dev that a
-plan predicted, whose checks pass and whose reviewer agreed without
-finding anything, is merged by the tower (`merged_by: "tower"`, `auto`)
-and is no merge decision while it is on its way. Anything that needs
-review, and every merge into main or prod, stays the user's. The open plan
+`auto_merge` says whether the tower merges PRs into dev itself (`tower
+automerge`, off until the user says so; while `auto_merge_asked` is true the user hasn't
+said yet whether it may merge more than it did: show the switch off, with
+that, until its decision is answered): then one whose reviewer agreed and whose CI
+passes is merged by the tower (`merged_by: "tower"`, `auto`) and is no
+merge decision while it is on its way. What stays the user's (a migration,
+secrets, money, deleted data, infrastructure or a deploy, auth or security,
+a confirmed break, a hold, a check that failed or didn't run) is a merge
+decision, its reason in the PR's line. A PR may carry `rulings` (its
+reviewer's word on what a word or a path flagged: `{kind, real, reason, by,
+sha, at_ms}`), `held` (`{words, by, at_ms, card}`: the user's hold, `card` when it was set
+on its merge card), `had` (`{sha, names, gone, since_ms, late}`: the checks
+its head commit has had, and which are gone) and, merged
+with checks left for dev, `follow` (`{state, since_ms, failed, why}`; state
+`deploying`, `asked`, `fixing`, `handed` or `done`; also `reminded_ms`, and
+`card`, the id of the decision once one that still fails is the user's). A check's `status` may
+be `after_merge`, and its `when` too: it runs on dev after the merge.
+Every merge into main or prod is the user's. The open plan
 (`plan` in the state) lists its predicted PRs in `prs`: `{n, repo, base,
 title, changes, files, migration, breaking, escalate, after, checks,
 edge_cases, score, pr}` (`pr`: the real PR's key once it opened).
@@ -2181,6 +2193,7 @@ stream's `hello` event). A tower from before there were features sends no
 | `jobs` | Jobs sessions left running in the background: `job` on a mission's session, `jobs` and `servers` on each of the state's `agents` (see "Jobs running") |
 | `impact` | Who outside depends on what a PR changes: `impact` on a PR (wherever `score` is) and `dependents` / `outside` on a predicted one (`plan.prs`), and a breaking change's warning among a merge's `warnings` |
 | `validation` | A predicted PR's `checks` and `edge_cases` (`plan.prs`), and `validation` on a PR (wherever `score` is), with the missing checks among a merge's `warnings` |
+| `drive` | The tower drives a space to its goal: `drive` on a mission (`{state, line, next, next_to, next_ms, items, words, notes_today, notes_per_day}`, docs/quiet-tower.md, "Driving"; absent where it isn't driven), and `drive` in the state: whether the switch is on |
 | `scores` | Review scores: `score` and `auto` on a PR (wherever `review` is), a plan's predicted PRs (`plan.prs`), `auto_merge` in the state, `merged_by: "tower"`, and a PR that needs review among a merge's `warnings` |
 | `quiet` | Everything under "The Quiet Tower": the `/v1/decisions`, `/v1/missions`, `/v1/spaces/{space}/…`, `/v1/thread`, `/v1/setups`, `/v1/launch`, `/v1/actions`, `/v1/tell` and `/v1/model` calls; `space` on `POST /v1/ask`, on chat messages, and as a filter of `/v1/history` and `/v1/chat`; the `decisions`, `missions`, `thread` and `action` events; `decisions_count`, `tell_level`, `brain_model` and `brains` in the state |
 

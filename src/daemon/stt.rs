@@ -310,6 +310,10 @@ pub fn deliver_to(shared: &Shared, mouth: &Mouth, text: &str, ack: Option<Durati
         s.hearing.clear();
         s.error.clear();
     });
+    // A plain stop or go for a space holds at once, whatever its tower makes of it (or if it can't take it).
+    if let (Some(space), Some(d)) = (space, super::missions::driver()) {
+        d.heard(space, text, now_ms());
+    }
     match super::brains::ask(space, text, shared, source) {
         Ok(()) => {
             timing::mark("sent to the brain");

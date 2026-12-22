@@ -768,6 +768,9 @@ impl Panel {
         let brief = std::mem::take(&mut items);
         let editing_goal = self.full.as_ref().and_then(|f| f.edit.as_ref()).is_some_and(|e| e.space == name);
         if !m.standing && !m.goal.trim().is_empty() && !editing_goal {
+            if let Some(d) = &m.drive {
+                items.push(self.drive_card(&m.name, d, busy, cx));
+            }
             items.push(self.goal_card(&m, cx));
         }
         let goal = std::mem::take(&mut items);
@@ -825,8 +828,10 @@ impl Panel {
             );
         }
         let goal_form = std::mem::take(&mut items);
-        // What the last command for this space said, if it failed.
-        items.extend(self.said(&place));
+        // What the last command for this space said, if it failed (by its drive button, when it has one).
+        if m.drive.is_none() || m.standing || m.goal.trim().is_empty() || editing_goal {
+            items.extend(self.said(&place));
+        }
         let said = std::mem::take(&mut items);
         if m.follow {
             items.push(eff("Following. This space’s results reach you as they land."));
@@ -1532,6 +1537,83 @@ pub(super) fn chat_line(m: &Mission) -> Option<&'static str> {
 }
 
 impl Panel {
+    /// How the tower drives the space: what it does now, the latest step it
+    /// handed out, and the user's stop or go.
+    fn drive_card(&self, space: &str, d: &model::Driving, busy: bool, cx: &mut Context<Self>) -> AnyElement {
+        let g = glass();
+        let color = match d.state.as_str() {
+            "yours" => rgb(AMBER).into(),
+            "driving" | "finished" => rgb(CYAN).into(),
+            _ => g.muted,
+        };
+        let now = crate::history::now_ms();
+        let (label, waits, asking) = self.full.as_ref().map_or(("", true, false), |f| {
+            let mut all = f.drive_buttons.borrow_mut();
+            let b = all.entry(space.to_string()).or_default();
+            (b.show(d.button(), now), b.waits(), b.asking)
+        });
+        let off = busy || waits;
+        let place = format!("space:{space}");
+        let press = |yes: bool| {
+            let name = space.to_string();
+            cx.listener(move |this: &mut Self, _: &gpui::ClickEvent, _: &mut gpui::Window, cx: &mut Context<Self>| {
+                let done = this.full.as_ref().and_then(|f| f.drive_buttons.borrow_mut().get_mut(&name).map(|b| b.press(yes, crate::history::now_ms())));
+                if let Some(model::DrivePress::Run(verb)) = done {
+                    let n = name.clone();
+                    this.run(&format!("space:{name}"), vec!["drive".into(), verb.into(), name.clone()], cx, move |this, result, _| {
+                        if result.is_err()
+                            && let Some(b) = this.full.as_ref().map(|f| f.drive_buttons.borrow_mut()).as_mut().and_then(|all| all.get_mut(&n))
+                        {
+                            b.failed();
+                        }
+                    });
+                }
+                cx.notify();
+            })
+        };
+        let step = d.next.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let to = [d.next_to.clone().filter(|s| !s.is_empty()).map(|s| format!("to {s}")), d.next_ms.map(crate::phone::ago)].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+        v_flex()
+            .w_full()
+            .px(px(16.0))
+            .py(px(14.0))
+            .gap(px(8.0))
+            .rounded(px(18.0))
+            .bg(rgba(CARD))
+            .border_1()
+            .border_color(rgba(LINE))
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(div().flex_none().size(px(7.0)).rounded_full().bg(color))
+                    .child(div().flex_1().min_w_0().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).text_color(g.text).child(d.title()))
+                    .when(!asking, |el| el.child(mbtn("drive-switch", label, false, None).when(off, |el| el.opacity(0.5)).when(!off, |el| el.on_click(press(false))))),
+            )
+            // Refused: said by the button.
+            .children(self.said(&place))
+            .when(asking, |el| {
+                let no = space.to_string();
+                el.child(div().text_size(px(13.5)).line_height(px(20.0)).text_color(g.text).child("Work on it again? What was shown as done is checked anew.")).child(
+                    acts_row().child(mbtn("drive-again", "Work on it again", false, None).on_click(press(true))).child(mbtn("drive-leave", "Leave it", false, None).on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(b) = this.full.as_ref().map(|f| f.drive_buttons.borrow_mut()).as_mut().and_then(|all| all.get_mut(&no)) {
+                            b.asking = false;
+                        }
+                        cx.notify();
+                    }))),
+                )
+            })
+            .child(div().text_size(px(13.0)).line_height(px(19.0)).text_color(g.muted).child(d.words.clone().filter(|w| !w.trim().is_empty()).unwrap_or_else(|| d.line.clone())))
+            .children(step.map(|s| {
+                v_flex()
+                    .pt(px(2.0))
+                    .gap(px(3.0))
+                    .child(h_flex().flex_wrap().items_center().gap(px(6.0)).child(bay_label("Next step").px(px(0.0))).child(div().text_size(px(12.0)).text_color(g.faint).child(to.clone())))
+                    .child(div().text_size(px(13.5)).line_height(px(20.0)).text_color(g.text).child(crate::launch::clip_words(s, 320)))
+            }))
+            .into_any_element()
+    }
+
     /// A space's Goal card: who last set the goal and when ("updated by
     /// your request at 3:55 PM"), the goal, what counts as done as a list,
     /// the request that changed it; and its earlier versions, folded.
@@ -1555,7 +1637,15 @@ impl Panel {
                     el.child(div().text_size(px(12.0)).line_height(px(17.0)).text_color(g.faint).child(format!("Your request: {}", quote(&s.request))))
                 })
         };
-        let done = done_items(m.done_when.trim());
+        // Each done-when, ticked with what shows it once it is met.
+        let shown = m.drive.as_ref().map(|d| d.items.as_slice()).unwrap_or_default();
+        let done: Vec<(String, Option<String>)> = crate::drive::done_items(m.done_when.trim())
+            .into_iter()
+            .map(|t| {
+                let by = shown.iter().find(|i| i.met && i.text == t).map(|i| i.evidence.clone().unwrap_or_default());
+                (t, by)
+            })
+            .collect();
         let n = earlier.len();
         v_flex()
             .w_full()
@@ -1580,14 +1670,23 @@ impl Panel {
                 div().text_size(px(12.5)).line_height(px(18.0)).text_color(g.muted).child(format!("Your request: {}{why}", quote(&s.request)))
             }))
             .when(!done.is_empty(), |el| {
-                el.child(div().pt(px(4.0)).child(bay_label("Done when").px(px(0.0)))).child(v_flex().gap(px(8.0)).children(done.into_iter().map(|d| {
+                el.child(div().pt(px(4.0)).child(bay_label("Done when").px(px(0.0)))).child(v_flex().gap(px(8.0)).children(done.into_iter().map(|(d, by)| {
                     h_flex()
                         .items_start()
                         .gap(px(10.0))
                         .text_size(px(13.5))
                         .line_height(px(20.0))
-                        .child(div().flex_none().text_color(g.faint).child("•"))
-                        .child(div().flex_1().min_w_0().text_color(g.text).child(d))
+                        .child(match by {
+                            Some(_) => div().flex_none().text_color(rgb(CYAN)).child("✓"),
+                            None => div().flex_none().text_color(g.faint).child("•"),
+                        })
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .child(div().text_color(g.text).child(d))
+                                .children(by.filter(|b| !b.trim().is_empty()).map(|b| div().text_size(px(12.0)).line_height(px(17.0)).text_color(g.faint).child(crate::launch::clip_words(b.trim(), 220)))),
+                        )
                 })))
             })
             .when(n > 0, |el| {
@@ -1607,24 +1706,6 @@ impl Panel {
             })
             .into_any_element()
     }
-}
-
-/// What counts as done, a condition each: split where the goal joined them
-/// ("; ", or its lines), without list marks.
-fn done_items(done_when: &str) -> Vec<String> {
-    done_when
-        .split(['\n', ';'])
-        .map(|s| s.trim().trim_start_matches(['-', '*', '•']).trim())
-        .map(|s| s.trim_end_matches('…').trim())
-        .filter(|s| !s.is_empty())
-        .map(|s| {
-            let mut c = s.chars();
-            match c.next() {
-                Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
-                None => String::new(),
-            }
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -1669,12 +1750,57 @@ mod tests {
     }
 
     #[test]
+    fn the_drive_card_says_what_the_tower_does_and_offers_the_other_word() {
+        let of = |state: &str| model::Driving { state: state.into(), ..Default::default() };
+        assert_eq!((of("driving").title(), of("driving").can_stop()), ("The tower is driving", true));
+        assert_eq!((of("yours").title(), of("yours").can_stop()), ("The tower waits for you", true));
+        assert_eq!((of("stopped").title(), of("stopped").can_stop()), ("Not driven: you stopped it", false));
+        assert!(!of("finished").can_stop());
+    }
+
+    /// A second press never undoes the first, however fast the state follows.
+    #[test]
+    fn a_double_press_on_the_drive_button_stops_and_does_not_start_again() {
+        use model::{DriveButton, DrivePress, DriveWord};
+        const T: u64 = 1_000_000;
+        // The state follows at once: 60, 250 and 450 ms after the press the button's word is too new.
+        for gap in [60, 250, 450] {
+            let mut b = DriveButton::default();
+            assert_eq!(b.show(DriveWord::Stop, T), "Stop driving");
+            assert_eq!(b.press(false, T + 10), DrivePress::Run("stop"));
+            assert_eq!(b.show(DriveWord::Go, T + 20), "Drive it again");
+            assert_eq!(b.press(false, T + 10 + gap), DrivePress::Nothing, "{gap} ms");
+            assert_eq!(b.press(false, T + 20 + model::UNREAD_MS), DrivePress::Run("go"), "read, and pressed");
+        }
+        // It follows a second late: "Stopping…" until then, and no press counts.
+        let mut b = DriveButton::default();
+        b.show(DriveWord::Stop, T);
+        b.press(false, T);
+        assert_eq!((b.show(DriveWord::Stop, T + 900), b.press(false, T + 1_200)), ("Stopping…", DrivePress::Nothing));
+        assert_eq!(b.show(DriveWord::Go, T + 1_300), "Drive it again");
+        // Refused: it can be pressed again.
+        let mut b = DriveButton::default();
+        b.show(DriveWord::Stop, T);
+        b.press(false, T);
+        b.failed();
+        assert_eq!((b.show(DriveWord::Stop, T + 50), b.press(false, T + 700)), ("Stop driving", DrivePress::Run("stop")));
+        // A met goal is asked about first, and the answer isn't the second half of a double click.
+        let mut b = DriveButton::default();
+        b.show(DriveWord::Again, T);
+        assert_eq!((b.press(false, T + 1_000), b.asking), (DrivePress::Ask, true));
+        assert_eq!(b.press(true, T + 1_300), DrivePress::Nothing);
+        assert_eq!(b.press(true, T + 2_000), DrivePress::Run("go"));
+    }
+
+    #[test]
     fn done_when_is_a_list_a_condition_each() {
+        use crate::drive::done_items;
         assert_eq!(
             done_items("Incoming support messages have a Translate Message option; the user's message language is detected automatically;  "),
             ["Incoming support messages have a Translate Message option", "The user's message language is detected automatically"]
         );
         assert_eq!(done_items("- one\n- two"), ["One", "Two"]);
+        assert_eq!(done_items("python3 greet.py prints Hallo; `npm test` passes"), ["python3 greet.py prints Hallo", "`npm test` passes"]);
         assert!(done_items("").is_empty());
     }
 

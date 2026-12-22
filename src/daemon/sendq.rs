@@ -274,6 +274,11 @@ pub struct Item {
 }
 
 impl Item {
+    /// A step a tower handed out on a note, while driving is on (`crate::drive`).
+    fn is_step(&self) -> bool {
+        self.key.as_deref().is_some_and(|k| k.starts_with(crate::drive::KEY))
+    }
+
     /// Its state, as far as the item itself tells (`Book::state` also knows
     /// whether what it waits for is done).
     pub fn state(&self) -> ItemState {
@@ -466,6 +471,9 @@ struct Book {
     /// the way, not deleted (newest last).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     expired: Vec<Item>,
+    /// Sessions whose waiting steps (`Item::is_step`) are looked at again only then (`Fresh::Wait`).
+    #[serde(skip)]
+    held: BTreeMap<String, u64>,
     /// Sessions seen working, by address: at which turn count, and since when
     /// the queue first saw it so (Herdr's `status_ms` may say longer).
     #[serde(skip)]
@@ -802,7 +810,12 @@ pub enum Fresh {
     Text(String),
     /// Nothing: it would only say what is no longer so (why, for the log).
     Drop(String),
+    /// Not now: it waits on, and is looked at again in a moment (why, for the log).
+    Wait(String),
 }
+
+/// How long a session's steps (`drive::KEY`) wait before they are looked at again (`Fresh::Wait`).
+const WAIT_MS: u64 = 15_000;
 
 /// Looks at a keyed note as it goes in: its key and its session.
 pub type FreshFn = Arc<dyn Fn(&str, &str) -> Fresh + Send + Sync>;
@@ -1312,7 +1325,26 @@ impl SendQueue {
             }
             ready
         };
+        let fresh = self.fresh.lock().unwrap_or_else(|e| e.into_inner()).clone();
         for item in ready {
+            // (A tower's: did the user stop its space meanwhile?)
+            let looked = item.key.as_ref().zip(fresh.as_ref()).map(|(k, f)| f(k, ""));
+            if let Some(Fresh::Wait(_)) = looked {
+                let mut b = self.lock();
+                if let Some(i) = b.items.iter_mut().find(|i| i.id == item.id) {
+                    let _ = i.apply(ItemEv::Release);
+                }
+                let _ = self.save(&b);
+                continue;
+            }
+            if let Some(Fresh::Drop(why)) = looked {
+                let mut b = self.lock();
+                b.items.retain(|i| i.id != item.id);
+                b.cancelled.insert(item.id);
+                let _ = self.save(&b);
+                eprintln!("[queue] #{} not started: {why}", item.id);
+                continue;
+            }
             let result = h.start(&item.start);
             let mut b = self.lock();
             let now = crate::history::now_ms();
@@ -1413,6 +1445,15 @@ impl SendQueue {
     /// The delivery `id` was typed in while its session worked (it reads it when that turn ends).
     pub fn typed_while_working(&self, id: u64) -> bool {
         self.lock().delivered.iter().any(|d| d.id == id && d.busy)
+    }
+
+    /// `id` is looked at again as it goes in, as `key` (`on_send`).
+    pub fn set_key(&self, id: u64, key: &str) {
+        let mut b = self.lock();
+        if let Some(i) = b.items.iter_mut().find(|i| i.id == id) {
+            i.key = Some(key.to_string());
+            let _ = self.save(&b);
+        }
     }
 
     /// Takes one out by hand (the only way one leaves undelivered).
@@ -1742,7 +1783,10 @@ impl SendQueue {
         let (item, busy) = {
             let mut b = self.lock();
             let (pos, busy) = if b.may_send(s, now) {
-                let Some(pos) = b.items.iter().position(|i| i.session == s.address && !matches!(i.state(), ItemState::Parked(_))) else { return };
+                // (A tower's steps that wait on let what others sent there go first, and stay in order.)
+                let held = b.held.get(&s.address).is_some_and(|until| now < *until);
+                let next = |i: &Item| i.session == s.address && !matches!(i.state(), ItemState::Parked(_)) && !(held && i.is_step());
+                let Some(pos) = b.items.iter().position(next) else { return };
                 (pos, false)
             } else {
                 // Only a Claude Code session, working, is worth the setting's read.
@@ -1835,6 +1879,20 @@ impl SendQueue {
         if let (Some(k), Some(f)) = (item.key.clone(), fresh) {
             match f(&k, &s.address) {
                 Fresh::Keep => {}
+                Fresh::Wait(why) => {
+                    let mut b = self.lock();
+                    if let Some(i) = b.items.iter_mut().find(|i| i.id == item.id) {
+                        let _ = i.apply(ItemEv::Release);
+                        // Nothing was typed: the next turn there isn't on this one.
+                        (i.busy, i.turn_before) = (false, None);
+                    }
+                    let _ = self.save(&b);
+                    // (Said once, not every time it is looked at.)
+                    if b.held.insert(s.address.clone(), now + WAIT_MS).is_none() {
+                        eprintln!("[queue] #{} for {} waits on: {why}", item.id, s.address);
+                    }
+                    return;
+                }
                 Fresh::Text(t) => {
                     let t = hc::clean(t.trim());
                     let mut b = self.lock();
@@ -1865,6 +1923,9 @@ impl SendQueue {
         };
         let result = h.send(&s.address, &typed, busy);
         let mut b = self.lock();
+        if item.is_step() {
+            b.held.remove(&s.address);
+        }
         match result {
             Ok(()) => {
                 if rider.is_some() {
@@ -2159,6 +2220,19 @@ pub fn waiting_counts() -> BTreeMap<String, usize> {
 /// What waits for each session, in order (sessions to start aside).
 pub fn waiting_lines() -> BTreeMap<String, Vec<super::state::WaitingLine>> {
     RUNNING.get().map(|q| q.lock().lines()).unwrap_or_default()
+}
+
+/// Takes these out, unless they are going in right now: what each was, "to web: …".
+pub fn take_back(ids: &[u64]) -> Vec<String> {
+    let Some(q) = RUNNING.get() else { return vec![] };
+    ids.iter().filter_map(|id| q.cancel(*id).ok()).map(|i| format!("to {}: {}", i.name, i.text)).collect()
+}
+
+/// Those of them that still wait.
+pub fn still_queued(ids: &[u64]) -> Vec<u64> {
+    let Some(q) = RUNNING.get() else { return vec![] };
+    let b = q.lock();
+    ids.iter().copied().filter(|id| b.items.iter().any(|i| i.id == *id)).collect()
 }
 
 pub fn wire(w: Wiring) {
@@ -3394,6 +3468,256 @@ mod tests {
         assert!(items.iter().any(|i| i.id == work && i.parked == Some(ParkWhy::Gone)));
         assert!(items.iter().any(|i| i.quiet && i.session == "t1" && i.text.contains("Your message to t2-name (t2) was not delivered")));
         assert_eq!(h.peers().len(), 1);
+    }
+
+    use super::super::drive::{Driver, Out, tests::Fake as Hands};
+
+    /// A space "shop" and its driver, with the queue as the daemon wires the two.
+    struct Steps {
+        h: Fake,
+        q: SendQueue,
+        dir: Dir,
+        hands: Arc<Hands>,
+        d: Driver,
+    }
+
+    impl Steps {
+        fn new(set: &dyn Fn(&Steps)) -> Steps {
+            let (q, dir) = queue();
+            let ui = dir.0.join("ui");
+            std::fs::create_dir_all(&ui).unwrap();
+            crate::spaces::update_in(&ui, |s| crate::missions::goal_by(s, "shop", Some("Gift cards"), Some("They pay"), &crate::missions::Change::by("you"), 1));
+            let hands = Arc::new(Hands::default());
+            let s = Steps { h: Fake::default(), d: Driver::new(ui, hands.clone()), q, dir, hands };
+            s.wire();
+            set(&s);
+            s
+        }
+
+        fn wire(&self) {
+            let d = self.d.clone();
+            self.q.on_send(Arc::new(move |k: &str, session: &str| if k.starts_with(crate::drive::KEY) { d.fresh(k, session) } else { Fresh::Keep }));
+        }
+
+        /// The tower starts again: the queue and the spaces from their files.
+        fn restart(&mut self) {
+            self.q = SendQueue::at(self.dir.0.join("queue.json"));
+            self.d = Driver::new(self.dir.0.join("ui"), self.hands.clone());
+            self.wire();
+            self.q.recover(&self.h);
+        }
+
+        /// Its tower hands `text` to t5 on a note (`Out::on`), as `tower queue` does. Err: the gate refuses it.
+        fn hands_out(&self, text: &str, on: Option<bool>) -> Result<u64, String> {
+            let (o, now) = (Out { space: "shop", own: Some("shop"), session: "t5", text, on }, crate::history::now_ms());
+            self.d.judge(&o, now)?;
+            let (Added::Queued { id, .. }, ..) = self.q.add_with(&self.h, "t5", text, &[], None).unwrap() else { return Ok(0) };
+            self.d.gone_out(&self.q, &o, "web", false, id, now);
+            Ok(id)
+        }
+
+        /// t5 has ended its turn: what goes in, in how many ever looks.
+        fn frees(&self) -> Vec<String> {
+            self.h.set("t5", "done");
+            for _ in 0..4 {
+                self.q.tick(&self.h);
+                settle(&self.q);
+                self.h.turn("t5");
+            }
+            self.h.sent()
+        }
+    }
+
+    const TWO: [&str; 2] = ["The API is on the branch now: build the form on it", "Then its tests"];
+
+    /// Driving is off, and a space's tower hands something out on a report, to
+    /// a session at work. Off is as if there were no driving: whatever makes
+    /// an instruction wait, it goes in as it does without a driver, and the
+    /// queue's file is the same.
+    #[test]
+    fn with_driving_off_every_step_that_waits_goes_in() {
+        type Set = &'static dyn Fn(&Steps);
+        let off: Set = &|s| *s.hands.off.lock().unwrap() = true;
+        let muted: Set = &|s| { crate::spaces::update_in(&s.dir.0.join("ui"), |x| x.mute.insert("shop".into())); };
+        let standing: Set = &|s| { crate::spaces::update_in(&s.dir.0.join("ui"), |x| x.missions.get_mut("shop").unwrap().standing = true); };
+        let stopped: Set = &|s| s.d.heard("shop", "stop", crate::history::now_ms());
+        let talks: Set = &|s| s.hands.talks.lock().unwrap().push("t5".into());
+        let nothing: Set = &|_| {};
+        // What the queue does with the two, and the file it leaves, without a driver.
+        let plain = |waits: &str, restart: bool| {
+            let mut s = Steps::new(&|_| {});
+            s.h.set("t5", waits);
+            for t in TWO {
+                s.q.add_with(&s.h, "t5", t, &[], None).unwrap();
+            }
+            if restart {
+                s.restart();
+            }
+            s.q.tick(&s.h);
+            let items = serde_json::to_value(&s.q.lock().items).unwrap();
+            (items, s.frees())
+        };
+        let same = |v: &serde_json::Value| {
+            let mut v = v.clone();
+            v.as_array_mut().unwrap().iter_mut().for_each(|i| i["at_ms"] = serde_json::Value::Null);
+            v
+        };
+        for waits in ["working", "blocked", "error"] {
+            for restart in [false, true] {
+                let (items, sent) = plain(waits, restart);
+                assert_eq!(sent, TWO, "{waits}: the control");
+                for (tag, more) in [("", nothing), ("muted", muted), ("standing", standing), ("stopped", stopped), ("the user talks with it", talks)] {
+                    for on in [Some(false), None] {
+                        // (`more` before it is handed out, and while it waits.)
+                        for late in [false, true] {
+                            let what = format!("{waits}, {tag}, {on:?}, restart {restart}, late {late}");
+                            let mut s = Steps::new(off);
+                            s.h.set("t5", waits);
+                            if !late {
+                                more(&s);
+                            }
+                            for t in TWO {
+                                assert!(s.hands_out(t, on).is_ok_and(|id| id > 0), "{what}");
+                            }
+                            if late {
+                                more(&s);
+                            }
+                            if restart {
+                                s.restart();
+                            }
+                            s.q.tick(&s.h);
+                            assert_eq!(same(&serde_json::to_value(&s.q.lock().items).unwrap()), same(&items), "{what}");
+                            assert_eq!(s.frees(), sent, "{what}");
+                            assert!(s.hands.told.lock().unwrap().is_empty(), "{what}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Driving is on, and a step on another note waits: what the gate lets out goes in.
+    #[test]
+    fn a_step_the_gate_let_out_goes_in() {
+        type Set = &'static dyn Fn(&Steps);
+        let sets: [(&str, Set); 4] = [
+            ("driving on", &|_| {}),
+            ("config.toml can't be read", &|s| *s.hands.unread.lock().unwrap() = true),
+            ("a muted space", &|s| { crate::spaces::update_in(&s.dir.0.join("ui"), |x| x.mute.insert("shop".into())); }),
+            ("a standing space", &|s| { crate::spaces::update_in(&s.dir.0.join("ui"), |x| x.missions.get_mut("shop").unwrap().standing = true); }),
+        ];
+        for (tag, set) in sets {
+            for restart in [false, true] {
+                let mut s = Steps::new(set);
+                s.h.set("t5", "working");
+                for t in TWO {
+                    s.hands_out(t, Some(false)).unwrap();
+                }
+                if restart {
+                    s.restart();
+                }
+                assert_eq!(s.frees(), TWO, "{tag}, restart {restart}");
+            }
+        }
+        // Switched off while they wait: as main has it from then on. Stopped by the user: they stay out.
+        let s = Steps::new(&|_| {});
+        s.h.set("t5", "working");
+        s.hands_out(TWO[0], Some(false)).unwrap();
+        *s.hands.off.lock().unwrap() = true;
+        assert_eq!(s.frees(), [TWO[0]]);
+        let s = Steps::new(&|_| {});
+        s.h.set("t5", "working");
+        s.hands_out(TWO[0], Some(false)).unwrap();
+        s.d.heard("shop", "stop", crate::history::now_ms());
+        assert!(s.frees().is_empty() && s.q.lock().items.is_empty());
+    }
+
+    /// The user starts to talk with the session a step waits for: it waits on, what
+    /// the user has sent there goes in meanwhile, and the steps keep their order.
+    #[test]
+    fn a_step_waits_while_the_user_talks_with_its_session() {
+        for restart in [false, true] {
+            let mut s = Steps::new(&|_| {});
+            s.h.set("t5", "working");
+            for t in TWO {
+                s.hands_out(t, Some(false)).unwrap();
+            }
+            s.hands.talks.lock().unwrap().push("t5".into());
+            // (On the user's words: no step of a note's.)
+            s.q.add_with(&s.h, "t5", "Rename the button", &[], None).unwrap();
+            assert_eq!(s.frees(), ["Rename the button"]);
+            assert_eq!(s.q.lock().items.iter().map(|i| (i.text.as_str(), i.state(), i.tries, i.turn_before)).collect::<Vec<_>>(), TWO.map(|t| (t, ItemState::Waiting, 0, None)));
+            if restart {
+                s.restart();
+                assert_eq!(s.frees(), ["Rename the button"]);
+            }
+            // Over: they go in, at the next look at them.
+            s.hands.talks.lock().unwrap().clear();
+            assert_eq!(s.frees().len(), 1, "looked at again in a moment, not at every tick");
+            s.q.lock().held.values_mut().for_each(|until| *until = 0);
+            assert_eq!(s.frees(), ["Rename the button", TWO[0], TWO[1]]);
+            assert!(s.q.lock().held.is_empty());
+        }
+    }
+
+    /// A session to start that waits for another instruction: the same rules.
+    #[test]
+    fn a_session_a_step_starts_later_is_looked_at_then() {
+        for (off, stop, starts) in [(true, true, true), (false, false, true), (false, true, false)] {
+            let s = Steps::new(&|_| {});
+            *s.hands.off.lock().unwrap() = off;
+            s.h.set("t5", "working");
+            let first = s.hands_out("Build the form", Some(false)).unwrap();
+            let start: Vec<String> = ["--name", "docs", "Write the docs"].map(String::from).to_vec();
+            let id = s.q.add_start("docs", "Write the docs", &start, &[first]).unwrap();
+            let o = Out { space: "shop", own: Some("shop"), session: "", text: "Write the docs", on: Some(false) };
+            s.d.gone_out(&s.q, &o, "docs", false, id, crate::history::now_ms());
+            if stop {
+                s.d.heard("shop", "stop", crate::history::now_ms());
+            }
+            s.frees();
+            s.q.tick(&s.h);
+            assert_eq!(s.h.sent().iter().any(|t| t == "Write the docs"), starts, "off {off}, stopped {stop}: {:?}", s.h.sent());
+        }
+    }
+
+    /// A PR's session asked how it validated it while it works: its ten
+    /// minutes don't run out in the queue. They start as the question goes
+    /// in, and it isn't put at all once the PR is merged.
+    #[test]
+    fn the_validation_question_starts_its_clock_as_it_goes_in() {
+        let ask = |tag: &str, n: u64, status: &str| {
+            let (h, (q, dir)) = (Fake::default(), queue());
+            h.set("t7", status);
+            let (gh, prs, _) = super::super::automerge::tests::unplanned(tag, n, "dev", &["src/Cart.tsx"]);
+            let p = prs.clone();
+            q.on_send(Arc::new(move |k: &str, _: &str| super::super::fresh_ask(&p, k)));
+            q.add_keyed_note_with(&h, "t7", "how did you validate it?", &format!("{}o/app#{n}", crate::prs::ASK_KEY)).unwrap();
+            (h, q, prs, gh, dir)
+        };
+        let told = |prs: &crate::prs::Prs, n: u64| prs.get(&format!("o/app#{n}")).unwrap().validation_told_ms;
+        let (h, q, prs, _, _dir) = ask("ask-busy", 21, "working");
+        q.tick(&h);
+        assert_eq!((h.sent().len(), told(&prs, 21)), (0, 0), "it works: not read yet");
+        h.set("t7", "done");
+        q.tick(&h);
+        q.tick(&h);
+        assert_eq!(h.sent().len(), 1);
+        let at = told(&prs, 21);
+        assert!(at > 0);
+        // Its asking, noted after a free session has read it, keeps when that was.
+        prs.ask_validation("o/app#21");
+        assert_eq!(told(&prs, 21), at);
+
+        // Merged while it waited: dropped.
+        let (h, q, prs, gh, _dir) = ask("ask-merged", 22, "working");
+        crate::prs::tests::serve(&gh, 22, "MERGED", serde_json::json!([]), "h1");
+        prs.poll("o/app#22");
+        assert_eq!(prs.get("o/app#22").unwrap().state, "merged");
+        h.set("t7", "done");
+        q.tick(&h);
+        q.tick(&h);
+        assert!(h.sent().is_empty() && q.lock().items.is_empty(), "{:?}", h.sent());
     }
 
     /// 26 Nov (a launched film space): the bug rule, queued as a note

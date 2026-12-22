@@ -113,6 +113,10 @@ pub fn verdict(look: &Look, space: &str) -> Verdict {
     if let Some(p) = prs.iter().find(|p| !crate::prscore::is_dev(&p.base)) {
         return Verdict::Hold(format!("{} was merged into {}, not dev", p.key(), if p.base.is_empty() { "another branch" } else { &p.base }));
     }
+    // What it left for dev has no result there yet.
+    if let Some(p) = prs.iter().find(|p| crate::into_dev::owing(p)) {
+        return Verdict::Hold(format!("{} has checks to run on dev", p.key()));
+    }
     for h in here {
         let who = if h.name.is_empty() || h.name == h.address { h.address.clone() } else { format!("{} ({})", h.name, h.address) };
         match SessionStatus::parse(&h.status) {
@@ -313,6 +317,12 @@ mod tests {
         // An open PR made by one of its sessions, whatever space it was filed under, holds it too.
         let by_session = Pr { session: "t2".into(), space: None, ..pr(15, "", "open", "dev") };
         assert_eq!(check(&[pr(12, BUG, "merged", "dev"), by_session], &quiet, &[]), Verdict::Hold("o/app#15 is still open".into()));
+        // Merged with a check left for dev: it stays until that has a result there.
+        let left = crate::prscore::Check { id: "c1".into(), status: crate::prscore::AFTER.into(), when: crate::prscore::AFTER.into(), ..Default::default() };
+        let mut owing = Pr { validation: Some(crate::prscore::Validation { checks: vec![left], ..Default::default() }), ..pr(12, BUG, "merged", "dev") };
+        assert_eq!(check(&[owing.clone()], &quiet, &[]), Verdict::Hold("o/app#12 has checks to run on dev".into()));
+        owing.follow = Some(crate::into_dev::Follow { state: "done".into(), ..Default::default() });
+        assert!(matches!(check(&[owing], &quiet, &[]), Verdict::Close(_)));
         // Something of it at work, or waiting on the user: it stays.
         let merged = [pr(12, BUG, "merged", "dev")];
         let with = |h: Here| at(&[(BUG, vec![idle("t1"), h])]);

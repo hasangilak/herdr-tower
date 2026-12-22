@@ -1099,7 +1099,8 @@ state say it without waiting for the next look.
   spaces`, `tower missions` and `state.json`; its merges close then.
 - **ready**: it has a goal, isn't standing, has at least one request
   (agenda) finished since the mission began and its goal was set, no
-  unfinished one, and no open decision. The daemon
+  unfinished one, and no open decision. A space the tower drives (below)
+  is ready only once each of its done-whens is shown. The daemon
   then asks the brain once for a closing report, in a note: `[space]
   "<name>" looks finished: … Write its closing report now …: tower space
   report "<name>" "<the report>"`. `[space]` is a note tag
@@ -1117,6 +1118,124 @@ state say it without waiting for the next look.
 - A space with **no goal** is not a mission yet: it is never ready, so the
   tower never closes it, and its sessions get no worktrees (step 10). It
   is listed with the others (`goal: ""`), goes quiet and is archived.
+
+### Driving
+
+`[drive] enabled` (off until the user switches it on: `tower drive on|off`,
+Settings → Goals; `drive` in `state.json`). Only a config.toml that says
+exactly `enabled = true` under `[drive]` drives anything: not one without
+it, with a typo in it, or that can't be read just now (`Settings::drives`).
+Each look of the missions (about every 20 s)
+gathers, for every open space with a goal, what is moving there and what is
+left (`daemon/drive.rs`); the rules are in `drive.rs`. When every session
+is idle or done, nothing moves, and that has held for 90 s, the space's own
+tower gets one `[drive]` note: the goal, each done-when with its state and
+evidence, what each session last said is left, what is open there, and what
+waits for the user. It answers by handing out a step, by raising a
+question, or with `tower drive met` / `done` / `wait`.
+
+- **Moving** (no note): an instruction on its way, a task queued or
+  running, a job in the background, a PR under review, in CI or about to be
+  merged by the tower (for 2 hours of the same wait, then it is "left"),
+  checks a merged PR runs on dev.
+- **Never**: a space that is standing, muted, ready, quiet, closed or about
+  to be closed; one with no goal, or with no tower of its own (`[brains]
+  per_space` off); one the user stopped, by `tower drive stop`, the view's
+  button, a plain "stop"/"pause"/"wait"/"leave it for now" typed in the
+  space (`word_of`, German too), or Esc in one of its sessions. Their words
+  are kept, and it stays stopped until "go". One that names a later time
+  ("continue tomorrow") is no go.
+- **A stop holds for everything not yet sent**: the button, the words, the
+  stuck card, `tower drive off`, a mute, a close and Esc alike. The space's
+  tower is told, once, and the steps it handed out on a note that still wait
+  in the send queue are taken out (`Driver::halt`); each is also looked at
+  again as it goes in (its queue key `drive:<space>`, `Driver::halted`). A
+  step on a note its tower has already is refused, with why
+  (`Driver::judge`). What sessions are at work on goes on.
+- **Words that are no plain stop or go**: no note until the space's tower
+  has had its turn on them (15 minutes at most).
+- **Waiting for the user**: with `tower drive wait`, no note until one of
+  the decisions open there is answered.
+- **The same step** handed out twice with nothing moved since is refused
+  the third time and raised to the user, once. Four different steps with
+  nothing moved are raised too. "Moved" is a done-when shown, a PR opened,
+  pushed to, merged or with a check passed, a plan's stage done, or another
+  task there verified (the step being done once more is no progress). The
+  card goes by itself once something moves, the goal is met, or the user
+  says "go on". What the tower hands out on the user's own words is shown
+  as the step, and never counted.
+- **The stuck card's answer** (`Drive::answered`): "Try something else" (that
+  step isn't sent again), "Stop driving here", or their own words, which are
+  a stop when they are a plain one and nothing else, and else stand in the
+  next note word for word (a plain "go on" too, which starts it afresh). Dismissed, it is a stop that new work of theirs there lifts too.
+  Once answered it never comes again for the same reason: the view says it
+  is still stuck.
+- **What only the user decides** never goes out without the user's words,
+  however its tower reads its notes: the step is refused, and its tower told
+  to raise it (`crate::orders`). While driving is on, every step a tower
+  hands out on anything but the user's words is read (`Driver::judge`):
+  whatever note it is on, however long ago the drive's went out, and
+  wherever it goes, a space without a goal, a new one or none at all. Which
+  spaces are concerned (the one it goes to and its tower's own) decides on
+  the stop, the day's cap and the third try only. Judged is what a step tells its session to do: a merge
+  or push to a shared branch, a production deploy or release, a migration on
+  a shared database, a secret read or changed, money, something deleted or
+  overwritten, infrastructure, another's work, a hold of theirs lifted. Not
+  what it mentions: a review of a migration, a test of a delete button or
+  "merge nothing" goes out, and so does a session's daily work (its branch
+  pushed, its PR into dev, dev merged into its branch, a dev deploy without
+  a migration).
+  - A model reads each step (`orders::prompt`, on `[brains] model`, about
+    two seconds, the same words once) and quotes the words that order it;
+    the refusal shows them. Commands that merge, push to a shared branch or
+    lift a hold are refused by rule, whatever it says (`orders::by_rule`).
+  - A step it can't tell from its words ("go on with step 4") is refused
+    too, and its tower told to say in it what is to be done.
+  - Not read, not sent: no model, no answer within 30 seconds, or half an
+    answer. The user's own words are never read this way.
+- **The user's own conversation**: a session whose latest prompt the user
+  typed in its terminal is theirs until half an hour after its last answer
+  (`typed::talking`; after a restart of the daemon, one whose prompt it
+  didn't see counts too). Until then no note goes out there, and no step on
+  a note goes into that session.
+- **The cap**: `notes_per_day` (24) notes a space, and as many steps; the
+  view says so. A step counts in its tower's own space wherever it goes.
+  None while any account is at `usage_stop` (90) percent of its 5-hour or
+  weekly limit, out of usage, or its usage can't be read.
+- **The paused bug queue** stays paused: `tower finding play` takes the
+  user's word (`peers::Caller`, "Who is calling" below), and so do `tower
+  drive stop`, `go` and `on`: a tower on a note and an agent session are
+  refused. A caller that can't be named may stop a space, not start one;
+  `tower drive off` is anyone's.
+- A note not answered is sent again after 15 minutes. One the space's tower
+  can't take isn't counted, and never goes to the main tower.
+
+A step is what the space's tower queues or starts on such a note; the
+latest is shown in the space's view as the next step. `tower drive done` is
+refused while a done-when isn't shown or anything there is still open: a
+session at work or on a question, a decision (one on hold too), a task, a PR
+on its way; and before the first look after a start. It says what. Evidence
+that only says "done", or repeats the condition, isn't taken. What is owed
+is the done-when the user last set or saw (`Drive::agreed`): a condition the
+space's own tower took out on a note still has to be shown. When
+the goal or its done-when changes after that, the space is open again, its
+closing report is dropped (a new one is written at the end), what was shown
+stays shown, and it is driven on. "Drive it again" in the view (`tower
+drive go`) opens it too, with every done-when to be shown anew; the button
+asks first. It is the button "Stop driving" was: no press counts for 600 ms
+after its word changed, and it says "Stopping…" until the state follows.
+
+In `spaces.json` a mission keeps it as `drive`; in `missions` of
+`state.json` it reads:
+
+```
+"drive": { "state": "driving" | "yours" | "stopped" | "held" | "finished",
+           "line": why, in a sentence,
+           "next", "next_to", "next_ms": the latest step, or null,
+           "items": [ { "text", "met": bool, "evidence" or null } ],
+           "words": what was reached, or null,
+           "notes_today": n, "notes_per_day": n }     // absent where it isn't driven
+```
 
 A "live session" is an agent session (Claude Code, Codex) in the space:
 not a plain program, not a brain (`tower`, `tower-…`), not `tower-voice`.
@@ -2065,7 +2184,12 @@ Review { "key": "owner/repo#12", "repo", "number", "url", "title", "base", "head
   "noted_owner": bool, "decision": id or null}`; `agree <pr> ["<line>"]`:
   `{"review", "ends": the reviewer's address}`; `fixed <pr> "<line>"`:
   `{"review"}`. A review that is over refuses them.
-- The socket: `{"cmd":"review","action":"list"|"show"|"report"|"agree"|"fixed"|"sweep","pr","critical","text","from"}`.
+- `tower review flag <pr> <kind> real|clear "<why>"` and `tower review holds
+  <pr> <check> "<how it can run now>"` (the reviewer of a PR into dev; see
+  "Merging without asking"): `{"pr", "to_rule": [kind], "rulings", "line"}`.
+  `show` has what it still rules on (`to_rule`: `{kind, what, how}`) and the
+  checks left for dev (`on_dev`: `{check, what, how, why}`).
+- The socket: `{"cmd":"review","action":"list"|"show"|"report"|"agree"|"flag"|"holds"|"fixed"|"sweep","pr","critical","text","from"}`.
 - History: kind `review` (`id` the PR's key, `status`, `record: true`):
   opened, each round, fixed, agreed, ended. Never a chat message.
 
@@ -2218,8 +2342,9 @@ release, so it is part of every PR from the plan on (`prscore::Validation`):
   to report each (`plans::checks_text`).
 - **On the real PR.** The PR matched to its prediction carries them
   (`validation`: each check `planned`, until reported). Its session reports
-  each with `tower validate <pr> <check> passed|failed|not-run --evidence
-  "<the test output, a screenshot's path, a log, or why it wasn't run>"`
+  each with `tower validate <pr> <check> passed|failed|not-run|after-merge
+  --evidence "<the test output, a screenshot's path, a log, why it wasn't
+  run, or why only dev can show it>"`
   (`<pr>`: its key, its link, or `#12`, its own; a PR the tower doesn't know
   yet is looked up on GitHub first, as the caller's). `tower validate <pr>`
   shows where they stand. When the session finishes its turn on the PR
@@ -2386,38 +2511,151 @@ worked out from GitHub and git, never from what sessions say:
 
 ### Merging without asking
 
-`[prs] auto_merge_low_risk` (off by default; `tower automerge on|off|status`,
-Settings → Pull requests). While it is off every merge is the user's, as
-before. While it is on, the tower merges a PR itself (`prscore::auto_path`)
-only when all of these hold:
+`[prs] auto_merge` (off until the user says so; `tower automerge on|off|status`,
+Settings → Pull requests; `auto_merge_low_risk`, its name until December
+2026, is still read, so an off set then stays off). While it is off every
+merge is the user's. While it is on, the tower merges a PR into dev itself
+(`prscore::auto_path`) once **its reviewer agreed** at its head commit
+(one kept without its commit doesn't count), after however many rounds, and **its CI passes**. The rules on what holds
+one are in `src/into_dev.rs`.
 
-- a plan predicted it (`score.planned`), and it is scored low risk, read on
-  its own files at its head commit;
-- who depends on what it changes was checked at its head commit, and
-  nothing breaks (no breaking change);
-- every check its plan lists for it passed, with its evidence: one not
-  reported yet is waited for (no decision meanwhile), one failed or not run
-  makes it the user's, and a planned PR with no checks is the user's;
-- it merges into dev (`dev`, `develop`, `development`): never main or prod;
-- it is open, no draft, without conflicts, and GitHub says it merges
-  cleanly;
-- its checks pass (none running, none failing; a PR with no checks is the
-  user's);
-- its reviewer agreed without finding anything critical (agreed in round
-  0), for the branch it merges into: a PR with no reviewer, one whose
-  reviewer found something (even if fixed since), a review that ended
-  without agreement, or one for another branch is the user's;
-- the tower hasn't failed to merge it at this commit.
+**What stays the user's:**
 
-A PR no plan predicted needs the checks its session ran, reported with
-evidence. A session that reported none is asked once
-(`Prs::ask_validation`): at its turn's end on the PR, or at the next look
-once the PR waits for its merge (no turn end is seen while monitors run or
-a Stop hook holds the turn). Its answer is waited for, ten minutes at most
-(`VALIDATION_WAIT_MS`), and only where it decides: a PR that is the user's
-anyway (no reviewer, failing checks) has its card at once, and so has one
-whose session is gone. Its session reports check by check, so the merge
-waits until nothing more was reported for 45 seconds.
+- a database migration (a PR that adds or changes a migration file always:
+  no reviewer can clear it; nor what its plan declares), secrets, money, deleting data, a real
+  infrastructure or deploy change, a real auth or security change, and a
+  confirmed break for someone else's code (new dependencies aren't on this
+  list);
+- a check that failed, or that could have run before the merge and didn't;
+- a hold they set: on the merge card (`tower hold`), on the PR (`tower pr
+  hold <pr> "<words>"`, until `tower pr go <pr>`), a merge card held before
+  its hold was kept with the PR included, or on dev deploys
+  (`tower deploys wait`), since a merge into dev deploys it in most repos;
+- a PR with no reviewer, or whose review ended or got stuck; failing CI, or
+  none; conflicts; a draft; a merge GitHub refused at this commit;
+- a check its head commit had that is gone from GitHub's list and isn't back
+  after fifteen minutes with nothing else running (`prs::Had`): the merge
+  waits for it until then, across restarts, and is never made on the checks
+  that are left. A new commit starts afresh;
+- a PR whose files GitHub doesn't list in full (`prs::read_files` reads all
+  pages; `prscore::UNLISTED`): nobody can clear that. When the list couldn't
+  be read, or a push came between, it is read again instead;
+- a PR GitHub gives no diff of (over 300 files; `Impact::too_large`): who
+  depends on it can't be searched, so it is the user's with that reason, until
+  a smaller commit. Any other failure to read a diff is tried again;
+- a PR into dev in a repo that ships from nowhere else: dev is its main
+  branch and it has no branch named main, master, prod, production, release
+  or live (`prs::has_prod_branch`), so a merge may be a release;
+- every merge into main or prod, always.
+
+**Who is calling** (`peers::who`, `peers::Caller`). Letting go what the user
+holds (`tower pr go`, `tower unhold` on a merge card, `tower deploys go`)
+takes their word: a shell of their own in Herdr, or a tower working on what
+they said (one the daemon knows, on a turn known to have begun with their
+words). A session, anything a session started, and a tower on a note of the
+tower's are refused, and so is a caller the tower can't name (no
+`HC_TERMINAL_ID`, or Herdr doesn't answer): it isn't taken for the user.
+The card's buttons on the Mac and the phone are the user's as ever, and so is
+what a window's button for auto-merge, for driving or for the bug queue runs
+(`peers::pressed`: the windows keep the `HC_TERMINAL_ID` of whatever
+restarted them, so they don't pass it on). Anyone may hold a PR. Switching
+auto-merge on (`tower automerge on`, or a yes on its card) takes their word
+too; switching it off is anyone's. This keeps a session or a tower from
+lifting a hold by mistake; it is no lock: a program that hides where it runs
+(`hc run --no-parent`, another terminal's id) passes for the user.
+
+**Holds don't undo each other.** A merge card's hold (`Held::card`) neither
+replaces nor ends one set on the PR itself, and letting the card go ends only
+the card's own. A later `tower deploys wait` doesn't shorten one that lasts
+longer or stands until "go", and keeps the repos of the one it replaces.
+
+**Asked once, and waited for.** `[prs] auto_merge` covers more than the older
+`auto_merge_low_risk` did. So the first start after
+the update asks on a card, with "Turn it on" and "Turn it off"
+(`daemon::automerge::say_wider`), and until it is answered nothing wider is
+merged (`prscore::Reach::Asked`): low-risk PRs as before where they were
+merged before, else none. Only a button's own words press it: anything more
+typed on it ("ok, later", "on Monday") goes to the main tower as the user's
+words, and the card stays. Dismissing the card is no yes; Settings and `tower
+automerge on|off` answer it too, and close it. Nobody is asked on a fresh
+install without a config.toml (merging is off there until `tower automerge
+on`), nor when `auto_merge` is already set or an old off stands. A config.toml
+that doesn't say it, as a new one, brings the card. A PR's
+session is asked how it validated it only while its answer could lead to a
+merge.
+
+**Only an "on" in the file switches it on** (`PrsCfg::reach`). A fresh
+install's config.toml has none: it merges nothing until the user switches it
+on. A file without one, empty, cut off or with a
+mistake in it merges nothing: the "off" may be what is missing. While the
+file can't be read, or is empty or gone all at once, the daemon keeps every
+other setting as it last read it (`Config::live`), and auto-merge stops until
+it reads again. The tower changes config.toml in one step
+(`config::write_text`: a new file, then a rename), so nobody reads half of
+one, and it writes nothing over a file it can't read.
+
+**A wait that can't be read stands.** `deploys.json` keeps the user's word to
+wait with dev deploys. When it is there and can't be read, everything waits,
+in every space (`Holds::load`), and the PR says so; it goes on once the file
+reads again, or with `tower deploys go`.
+
+**A flag from a word or a path is a guess.** Each reason of a score has a
+source (`Score::from`): `word` (its title says "aws"), `path` (a file
+under `auth/`), `search` (something uses a name it removes) or `plan` (its
+plan declares it). The first three are ruled on by the PR's reviewer
+before it agrees: `tower review flag <pr> <kind> real|clear "<why>"`, and a
+break by `tower impact <pr> breaks|clean "<what it ran>"`. The ruling is
+kept with its reason and the commit it was made at (`Pr::rulings`), beside
+the score, which is read again at every push; it counts at that commit
+only. After a push the reviewer is asked again, about the file the PR has
+now, and told what was found real before and why. What the diff does and
+the tower didn't find, the reviewer adds: `tower review flag <pr> <kind>
+real "<why>"` with any kind that is the user's (its task says so). Only the PR's reviewer rules,
+or the user from a shell of theirs in Herdr. Real: the user's, with the reason. Cleared: it holds nothing, and the
+reason is in the merge's note. `tower review agree` is refused while one is
+open, and says how to rule on it. A flag that turns up after the agreement
+is the user's. What the plan declares is no guess: the reviewer can't clear it.
+
+**Checks only dev can run.** A planned check with `"when": "after_merge"`,
+or one its session reports `after-merge` with why, doesn't hold the merge
+(`prscore::AFTER`). Each needs its reason, in the words "only dev has …" and
+with what that is (its data, its keys, the deployed app); in a plan that is
+the check's `"why"`. "After the deploy" and "it isn't deployed yet" say when,
+not why, and "only dev has it" names nothing: refused. A check that names a
+test, a build or a type check can't be put off so, whatever else it says
+(`into_dev::claim`), nor one that names a program any checkout runs (`npx
+playwright test`, `yarn e2e`, `cargo build`), a local run (`npm run dev`, a
+dev container, localhost), nor one not run for what it costs (time, a
+budget), and the reviewer can take one back, which its session can't undo:
+`tower review holds <pr> <check> "<how it can run now>"` (a check's name may
+have several words). A plain `not-run` holds the merge,
+and the session is told how to say that only dev can show it.
+
+After the merge, whoever made it, the tower follows those checks
+(`into_dev::step`, `Pr::follow`): once the release track says dev has the
+PR, its session is asked, once, to run them there and report. (Where the
+tower sees no deploys of that repo it asks after 15 minutes and says so;
+where it does and none came, after two hours.) One that fails: its session
+fixes it in a new PR, or reverts. A second failure, one it can't run, no
+answer in four hours, or a session that has ended goes to its space's
+tower, once, and once more after a day (`into_dev::SILENT_MS`); that tower
+settles one without a run by reporting it `not-run` with why. When a check
+still fails on dev a day after that, the user decides on a card: revert it,
+keep it and fix it, or leave it. Until then the space is neither ready nor closed.
+
+**How its session validated it.** A PR no plan predicted needs no checks
+to merge, but its session is asked once what it ran (`Prs::ask_validation`):
+at its turn's end on the PR, or at the next look once the PR waits for its
+merge (no turn end is seen while monitors run or a Stop hook holds the
+turn). The merge waits for the answer, ten minutes from when the session
+read the question (`VALIDATION_WAIT_MS`), at most half an hour from when it
+was asked (`VALIDATION_QUEUED_MS`: a session at work reads it when its turn
+ends). With no answer, or its session gone, its review and its CI decide, and
+the merge's record says that no check of it was reported. A
+question whose PR has merged or was reported on meanwhile isn't put any
+more (`Prs::fresh_ask`). Its session reports check by check, so the merge
+waits until nothing more was reported for 45 seconds. A planned PR whose
+plan lists no checks is the user's.
 
 Every ten seconds the daemon's PR thread looks (`AutoMerger::tick`): a
 ready PR's files are read once more right before the merge (a migration
@@ -2432,13 +2670,14 @@ merge to the head only: a base changed in the instant between that look and
 the merge isn't seen.)
 GitHub is asked, `merged_by` is `tower`, `auto` says how it went, and the
 session and the brain are told as after any merge ("The tower merged PR #N
-(…) into dev itself: low risk, into dev; its checks passed and its
-reviewer found nothing."). A merge GitHub refuses (branch protection, a
-required review) is kept as `auto: failed` with why: the PR is the user's
-from then on, until a new commit. While a PR is on its way (checks
-running, its reviewer reading, or ready) it is no merge decision: it waits
-for nobody; once it falls off the way (checks fail, the reviewer finds
-something, its files need review), its decision comes as before.
+(…) into dev itself: its reviewer agreed, its CI passes and nothing of it
+is yours to decide", with what its reviewer cleared and the checks left for
+dev). A merge GitHub refuses (branch protection, a required review) is kept
+as `auto: failed` with why: the PR is the user's from then on, until a new
+commit. While a PR is on its way (checks running, its reviewer reading, its
+session fixing what the reviewer found, or ready) it is no merge decision:
+it waits for nobody. What makes one the user's is said before what it still
+waits for, so its decision comes at once.
 
 ## What you type in a session and what the tower queues for it
 
@@ -2606,6 +2845,7 @@ that moment, it goes to the main brain too. Nothing is dropped.
 |---|---|---|
 | `[watch]`, `[queue]`, `[agenda]` (the radar's outbox) | the session's (`where`), as the radar knows it | that space's brain, else main |
 | `[space]` (a space is ready to close) | the space | that space's brain, else main |
+| `[drive]` (a space stopped short of its goal) | the space | that space's brain, else nobody: it is tried again |
 | `[disk]` (the disk gets full: its sessions' biggest folders) | those of the sessions named, or the space a worktree was made for | that space's brain, else main (one note for all of those) |
 | `[question]`, `[question-text]` | the space of the session the note names (`brain::session_in`) | that space's brain, else main |
 | `[session]`: a session runs `tower queue tower "…"` | the sender's | the sender's own space's brain; from a space without one: main |
