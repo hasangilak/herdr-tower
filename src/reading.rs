@@ -151,8 +151,8 @@ pub fn prompt(r: &ToRead) -> String {
          Answer with JSON only: {{\"says\": \"finished\" | \"part\" | \"failed\" | \"other\" | \"unsure\", \"why\": \"<at most 15 words>\"}}\n\
          - \"finished\": the message reports on this task, and what was asked is done. Ideas for later, and steps the task didn't ask for (a merge or a review left to somebody else), don't matter. \
          A task that asks for nothing (a note, thanks, for information) is finished, whatever the message is about.\n\
-         - \"part\": it reports on this task, and something that was asked is still to be done, is still running, or waits for something, and the session means to go on with it.\n\
-         - \"failed\": it reports on this task and says that it, or a part of it, could not be done or was given up, and nothing it says suggests that the session goes on with it by itself.\n\
+         - \"part\": it reports on this task, but something that was asked is still to be done, is still running, or waits for something.\n\
+         - \"failed\": it reports on this task and says that it, or a part of it, could not be done or was given up, and nothing it says suggests that the session goes on with it by itself. Then it is this, not \"part\".\n\
          - \"other\": it reports on different work; this task isn't what it is about, or hasn't begun.\n\
          - \"unsure\": the two texts don't tell.\n\n\
          <task>\n{task}\n</task>\n\n<message>\n{said}\n</message>\n"
@@ -195,11 +195,11 @@ mod tests {
     }
 
     #[test]
-    fn an_answer_is_one_of_four_words_or_none() {
+    fn an_answer_is_one_of_five_words_or_none() {
         let says = |t: &str| parse(t).ok().map(|(s, _)| s);
         assert_eq!(parse(r#"{"says": "part", "why": "the door isn't painted"}"#).unwrap(), (Says::Part, "the door isn't painted".to_string()));
         assert_eq!(says(r#"{"type":"result","subtype":"success","result":"```json\n{\"says\": \"finished\"}\n```"}"#), Some(Says::Finished));
-        assert_eq!([says(r#"{"says": "other"}"#), says(r#"{"says": "unsure"}"#)], [Some(Says::Other), Some(Says::Unsure)]);
+        assert_eq!([says(r#"{"says": "failed"}"#), says(r#"{"says": "other"}"#), says(r#"{"says": "unsure"}"#)], [Some(Says::Failed), Some(Says::Other), Some(Says::Unsure)]);
         for no in [r#"{"says": "yes"}"#, r#"{"why": "?"}"#, "finished", "", r#"{"says": null}"#] {
             assert_eq!(says(no), None, "{no}");
         }
