@@ -2451,8 +2451,12 @@ one are in `src/into_dev.rs`.
   only when GitHub says so (a diff that is too long) or answers the same
   about another PR (`its_own`). It asks about another one itself when it had
   no answer about any for five minutes, a merged one too (`ask_another`):
-  another that fails as well is no answer. With no other PR at all,
-  GitHub's words decide;
+  another that fails as well is no answer, and one that was fine a short
+  while ago is asked about first. With no other PR at all, GitHub's words
+  decide. When none of that tells whose trouble it is, while GitHub answers
+  something, the PR is the user's after two hours (`UNTOLD_MS`). It is asked
+  about again every five minutes, and once GitHub answers for it whole, it is
+  the tower's again;
 - a check its head commit had that is gone from GitHub's list and isn't back
   after fifteen minutes with nothing else running (`prs::Had`): the merge
   waits for it until then, across restarts, and is never made on the checks
