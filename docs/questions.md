@@ -203,9 +203,10 @@ ended never joins a living session's card. A card has several sessions only
 when the tower opens it for all of them at once (a review its reviewer and its
 session don't agree on), or when towers raise one cause of the whole account
 (billing, an expired token, an outage). There every session hears the same: the
-button you pressed, by its label, and to start again what it had stopped. The
-words behind a button (`"text"`) are one session's, and you didn't read them,
-so they aren't sent. A merge raise goes into its PR's merge
+button you pressed, by its label, that this is no yes to anything the card
+doesn't name, and to start again what the cause had stopped. The words behind
+a button (`"text"`) are one session's, and you didn't read them, so they
+aren't sent. A merge raise goes into its PR's merge
 card: the PR is the same in any words.
 
 **No answer counts twice.** What is raised again after its answer is always a

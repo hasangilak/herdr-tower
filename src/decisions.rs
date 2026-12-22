@@ -906,8 +906,9 @@ pub fn account_cause(text: &str, detail: &str) -> Option<String> {
 }
 
 /// What every session on an account-wide card hears behind the user's answer: the same for all, so
-/// that nobody is sent words the user didn't read.
-const ACCOUNT_WIDE_THEN: &str = " It is for every session this stops, and for this cause only. Once it is out of the way, start again what it stopped of yours (a CI check that never ran: `gh run rerun <its run id> --repo <its repo>`) and report the result. Anything else you wanted, ask on its own.";
+/// that nobody is sent words the user didn't read. The line and the button were one session's
+/// ("Merge #14 without its checks?"): a yes to them is no yes to what another one wants.
+const ACCOUNT_WIDE_THEN: &str = " Several sessions hear this. It answers only what is quoted, and is no yes to anything of yours that isn't named there: ask for that on its own. Once the cause is out of the way, start again what it stopped of yours (a CI check that never ran: `gh run rerun <its run id> --repo <its repo>`) and report the result.";
 
 /// One decision for an account-wide cause, across every space (`account_cause`).
 pub fn account_key(cause: &str) -> String {
@@ -3166,6 +3167,11 @@ mod tests {
             assert_eq!(to.len(), 4);
             assert!(text.contains(says) && text.contains("start again what it stopped of yours") && !text.contains("44602011182") && !text.contains("Billing is fixed"), "{text}");
         }
+        // A card kept by an older tower, with what it would have told each: it loads, and that is gone.
+        let mut kept = serde_json::to_value(&b).unwrap();
+        kept["open"][0]["follow_ups"] = json!({ "t1t8": rerun993 });
+        let back: Book = serde_json::from_value(kept).unwrap();
+        assert_eq!(back.open, b.open);
         // A later one with other words and answers changes nothing the user may have read.
         let read = (b.open[0].title.clone(), b.open[0].detail.clone(), b.open[0].options.clone());
         b.raise(raise("Backups", "t1s4", "GitHub Actions jobs don't start: the spending limit is reached", "Merge without the checks?", own("Merge it.")), 5);
@@ -5166,6 +5172,19 @@ mod tests {
         let v = d.view(false);
         assert_eq!((v["state"].as_str(), v["answer"].as_str(), v["closed_ms"].as_u64()), (Some("answered"), Some("go ahead"), Some(2 * MIN)));
         assert!(d.row().ends_with("-> answered: go ahead"), "{}", d.row());
+    }
+
+    /// The one with a wish of its own came first, so its line and its button are the card. A yes to them
+    /// names whose it is, and says to the other that it is no yes to anything of its own.
+    #[test]
+    fn a_yes_on_an_account_wide_card_is_for_what_it_quotes() {
+        let raise = |a: &str, ask: &str, label: &str, sends: &str| Raise { by_tower: true, who: who(a), why: "money".into(), text: format!("GitHub Actions billing: the payment failed and no job starts. {ask}"), options: vec![Opt { label: label.into(), text: sends.into(), ..Default::default() }], ..Default::default() };
+        let mut b = Book::default();
+        let card = b.raise(raise("t2", "Merge #14 without its checks?", "Merge without checks", "Merge #14 now, without waiting for its checks."), MIN);
+        assert_eq!(b.raise(raise("t1", "Fix the billing?", "Fixed it", ""), 2 * MIN).id, card.id);
+        let Act::Send { to, text, .. } = act(b.find(&card.id).unwrap(), &json!({ "choice": 0 }), true).unwrap() else { panic!() };
+        assert_eq!(to.len(), 2);
+        assert!(text.starts_with("About \"GitHub Actions billing: the payment failed and no job starts. Merge #14 without its checks?\": the user decided: Merge without checks. Several sessions hear this. It answers only what is quoted, and is no yes to anything of yours that isn't named there"), "{text}");
     }
 
     /// On a card for a cause of the whole account the user reads one line and
