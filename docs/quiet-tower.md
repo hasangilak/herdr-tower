@@ -2483,14 +2483,17 @@ name, with all that is missing and why.
   or deploy change its reviewer vouched for there (`checked`, `dev-only`)
   counts again, and so does every item of its plan's escalate list.
 - A look on dev counts too: `tower validate <pr> dev passed --evidence "<what
-  was seen there>"`, once the PR is merged into dev (below).
+  was seen there>"`, once the PR is merged into dev (below). It counts from the
+  first deploy of dev the release track sees with the change on. One from
+  before that shows nothing of it: the card says "looked at before dev had it",
+  and the session is told so when it reports.
 - A push to dev makes the list out of date: the card says it is being read
   until the next look (90 seconds). When GitHub doesn't answer, the list of
   this very head stays; there is none of an earlier one.
 - Nothing is merged by it: releases are the user's.
 
-**What is missing is asked for** (`src/prod_ask.rs`, sent by
-`src/daemon/prod_ask.rs`), since most of it only the session that made the
+**What is missing is asked for**, once `[prs] evidence_for_prod = true` is in
+config.toml (`src/prod_ask.rs`, sent by `src/daemon/prod_ask.rs`), since most of it only the session that made the
 change can say: whether it works on dev, and what became of a planned check
 without a result. The card never waits for an answer.
 
@@ -2511,7 +2514,8 @@ without a result. The card never waits for an answer.
   dev since is in it. It waits while the user talks with that session or
   stopped its turn, while its space is muted or its driving stopped, and while
   the account that session runs on is near its usage limit (`[drive]
-  usage_stop`) or can't be read.
+  usage_stop`) or can't be read, and while another bug waits for the place of
+  its bug space.
   Whether the tower drives plays no part.
 - **The answer** is `tower validate <pr> dev passed|failed|not-run --evidence
   "…"`, from the PR's own session or its reviewer (or the user); no tower can
@@ -2523,15 +2527,16 @@ without a result. The card never waits for an answer.
   check that fails there.
 - **On the card**, one line under what is missing: "#12 says “no test account
   on dev”; no answer yet: #14; nobody left to ask: #9" (its session has
-  ended). When that gets too long, only the numbers, and then only how many.
+  ended); "not asked, space closed: #7". When that gets too long, only the numbers, and then only how many.
   Under Details it stands with each change.
 - **A bug space** whose fix is in dev closes itself a minute after the merge.
   For this it stays open until its session has answered, 45 minutes after the
-  merge at most, and only while that session is there.
+  merge at most, and only while that session is there. When another bug waits
+  for its place it closes at once, without the answer.
 
-`[prs] evidence_for_prod` in config.toml (on unless it says `false`, and off
-while the file can't be read) switches the asking off: the card then says what
-is missing as before, no bug space waits, and an answer given anyway counts.
+It is off until config.toml says `[prs] evidence_for_prod = true`, and while
+the file can't be read: the card then says what is missing as before, no bug
+space waits, and an answer given anyway counts.
 
 ### Merging without asking
 

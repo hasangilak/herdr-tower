@@ -251,8 +251,8 @@ pub struct PrsCfg {
     pub unread: bool,
     /// Once a change is on dev, its session is asked, once, for what the card
     /// of the release to prod still lacks of it: a look on dev, a planned
-    /// check nobody ran (`crate::prod_ask`). Off: it says what is missing,
-    /// and nobody is asked.
+    /// check nobody ran (`crate::prod_ask`). Off until the file says `true`:
+    /// the card says what is missing, and nobody is asked.
     pub evidence_for_prod: bool,
     /// Where a PR's dependents are looked for (`crate::impact`): every git
     /// checkout under these folders (`~` allowed).
@@ -261,7 +261,7 @@ pub struct PrsCfg {
 
 impl Default for PrsCfg {
     fn default() -> Self {
-        Self { auto_merge: true, auto_merge_low_risk: None, auto_merge_said: false, unread: false, evidence_for_prod: true, impact_roots: vec!["~/Work".into()] }
+        Self { auto_merge: true, auto_merge_low_risk: None, auto_merge_said: false, unread: false, evidence_for_prod: false, impact_roots: vec!["~/Work".into()] }
     }
 }
 
@@ -1173,14 +1173,23 @@ mod tests {
         }
     }
 
-    /// Asking for what prod still needs is on unless the file says no, or can't be read just now.
+    /// Sessions are asked for what prod still needs only while the file says exactly `[prs] evidence_for_prod = true`, and can be read.
     #[test]
-    fn asking_for_prod_has_its_switch() {
-        let asks = |t: &str| Config::from_text(t).unwrap().prs.asks_for_prod();
-        assert!(asks("") && asks("[prs]\nauto_merge = false\n") && asks(&new_file().unwrap()));
-        assert!(!asks("[prs]\nevidence_for_prod = false\n"));
+    fn asking_for_prod_is_off_unless_the_file_says_so_now() {
+        let on = "[prs]\nevidence_for_prod = true\n";
+        let new = new_file().unwrap();
+        for t in [
+            "", "[prs]\n", "[prs]\nauto_merge = true\n", "[prs]\nevidence_for_prod = false\n", "[prs]\nevidence_for_prod = \"true\"\n", "[prs]\nevidence_for_prod = 1\n", "[prs]\nevidence_for_pro = true\n", "evidence_for_prod = true\n",
+            "[drive]\nenabled = true\nevidence_for_prod = true\n", "[prs]\nevidence_for_prod = tr", new.as_str(),
+        ] {
+            assert!(!Config::looked(Ok(t.into()), &mut None, &mut false).prs.asks_for_prod(), "{t:?}");
+            // Nor once it was on: what the file says now counts.
+            let (mut last, mut said) = (None, false);
+            assert!(Config::looked(Ok(on.into()), &mut last, &mut said).prs.asks_for_prod());
+            assert!(!Config::looked(Ok(t.into()), &mut last, &mut said).prs.asks_for_prod(), "on before: {t:?}");
+        }
         let (mut last, mut said) = (None, false);
-        assert!(Config::looked(Ok("[prs]\nauto_merge = false\n".into()), &mut last, &mut said).prs.asks_for_prod());
+        assert!(Config::looked(Ok(on.into()), &mut last, &mut said).prs.asks_for_prod());
         assert!(!Config::looked(Err(anyhow::anyhow!("no permission")), &mut last, &mut said).prs.asks_for_prod());
     }
 

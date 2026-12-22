@@ -1931,6 +1931,16 @@ impl Prs {
         self.try_change(k, |pr| Ok(f(pr))).ok()
     }
 
+    /// Each PR as `f` changes it, their file written once. (No listener hears of it.)
+    pub(crate) fn change_each(&self, mut f: impl FnMut(&mut Pr) -> bool) -> usize {
+        let mut all = self.lock();
+        let n = all.values_mut().filter_map(|pr| f(pr).then_some(())).count();
+        if n > 0 {
+            self.save(&mut all);
+        }
+        n
+    }
+
     /// `change`, with one that may refuse: nothing is changed then.
     fn try_change(&self, k: &str, f: impl FnOnce(&mut Pr) -> Result<bool>) -> Result<Pr> {
         let pr = {

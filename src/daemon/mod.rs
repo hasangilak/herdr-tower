@@ -1637,7 +1637,14 @@ impl Daemon {
             }
             Request::Validate { pr, check, status, evidence, from } => {
                 return match validate(&self.prs, &pr, &check, &status, &evidence, from.as_deref(), &caller) {
-                    Ok(v) => Response { ok: true, error: None, state: Some(v) },
+                    Ok(mut v) => {
+                        if let Some(p) = v["pr"].as_str().and_then(|k| self.prs.get(k)).filter(|p| crate::prod_ask::is_look(p, &check))
+                            && let Some(h) = self.shared.with(|s| prod_ask::too_early(&s.releases, &p))
+                        {
+                            v["hint"] = h.into();
+                        }
+                        Response { ok: true, error: None, state: Some(v) }
+                    }
                     Err(e) => Response::err(format!("{e:#}")),
                 };
             }

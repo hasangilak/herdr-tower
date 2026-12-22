@@ -533,7 +533,7 @@ impl Releases {
             };
             // Switched off, the card says nothing of asking.
             let out = match self.ask.as_ref().filter(|a| a.on()) {
-                Some(a) => out.with_asked(&all, &p.repo, &|pr| a.ended(pr)),
+                Some(a) => out.with_asked(&all, &p.repo, &|pr| a.ended(pr), &|pr| a.closed(pr)),
                 None => out,
             };
             self.prs.set_goes_out(&p.key(), out);
@@ -604,6 +604,8 @@ impl Releases {
         self.github.save();
         let v = serde_json::to_value(&out).unwrap_or_default();
         self.shared.update(|s| s.releases = v.clone());
+        // Since when dev has each merged change, and whether a look there came before that.
+        self.prs.change_each(|p| p.state == "merged" && super::prod_ask::on_dev_since(&v, p));
         eprintln!("[releases] {} space(s), {} repo(s) in {} ms", out.len(), repos.len(), started.elapsed().as_millis());
         out
     }
@@ -850,6 +852,8 @@ echo "fake gh: $*" >&2; exit 1
         assert_eq!(lines(&r, NO_PR_MS), bare, "nobody was asked yet");
         hands.gone.lock().unwrap().push("t1".into());
         assert_eq!(lines(&r, NO_PR_MS)[1], "Nobody left to ask: #1.");
+        hands.shut.lock().unwrap().push(1);
+        assert_eq!(lines(&r, NO_PR_MS)[1], "Not asked, space closed: #1.");
         prs.report_check("o/shop#1", "dev", "not-run", "no test account there", "t1").unwrap();
         assert_eq!(lines(&r, NO_PR_MS)[1], "#1 says \u{201c}no test account there\u{201d}.");
         *hands.on.lock().unwrap() = false;
@@ -957,7 +961,7 @@ echo "fake gh: $*" >&2; exit 1
         for (id, minute) in [(23, 75), (22, 72), (21, 55)] {
             status(id, "success", minute);
         }
-        let r = Releases::new(prs, Shared::new(State::new("off", "test", "test")), gh.clone(), None);
+        let r = Releases::new(prs.clone(), Shared::new(State::new("off", "test", "test")), gh.clone(), None);
         let stages = |out: &BTreeMap<String, Value>, repo: usize| -> Vec<(u64, String, Option<u64>)> {
             out["checkout"]["repos"][repo]["changes"].as_array().unwrap().iter().map(|c| (c["number"].as_u64().unwrap(), c["stage"].as_str().unwrap().to_string(), c["deployed_ms"].as_u64())).collect()
         };
@@ -985,6 +989,9 @@ echo "fake gh: $*" >&2; exit 1
         deployments(serde_json::json!([{ "id": 24, "sha": d14, "ref": d14, "environment": "Preview" }, { "id": 21, "sha": m11, "ref": m11, "environment": "Preview" }]));
         status(24, "success", 80);
         assert_eq!(stages(&r.refresh(), 1), [(11, "deployed".into(), at(80)), (12, "deployed".into(), at(80))]);
+        // Since when dev has each: the first deploy seen with it, not the latest.
+        let since = |n: u64| prs.get(&format!("acme/shop-web#{n}")).and_then(|p| p.for_prod).map(|f| f.dev_ms);
+        assert_eq!((since(11), since(12)), (at(55), at(80)));
         // That deploy failed: the last one that went through counts.
         status(24, "failure", 80);
         assert_eq!(stages(&r.refresh(), 1), [(11, "deployed".into(), at(55)), (12, "merged".into(), None)]);

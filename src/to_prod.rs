@@ -218,7 +218,8 @@ pub const UNSEEN: &str = "nobody has looked at what it changes";
 pub const OPEN: &str = "planned checks aren't done";
 pub const UNPLANNED: &str = "no checks were planned";
 pub const ON_DEV: &str = "nothing checked on dev after the merge";
-const MISSING: [&str; 6] = [FAILED, REVIEW, UNSEEN, OPEN, UNPLANNED, ON_DEV];
+pub const EARLY: &str = "looked at before dev had it";
+const MISSING: [&str; 7] = [FAILED, REVIEW, UNSEEN, OPEN, UNPLANNED, ON_DEV, EARLY];
 
 impl Out {
     /// Followed, with nothing missing and nothing for the user to decide.
@@ -382,13 +383,13 @@ impl GoesOut {
         (out, (ready > 0).then(|| format!("{what}: {}, reviewed and checked on dev, nothing for you to decide.", changes(ready))))
     }
 
-    /// Puts beside what is missing what became of asking for it. `ended`: the session of a PR is gone.
-    pub fn with_asked(mut self, prs: &[Pr], repo: &str, ended: &dyn Fn(&Pr) -> bool) -> GoesOut {
+    /// Puts beside what is missing what became of asking for it. `ended`: the session of a PR is gone; `closed`: so is its space.
+    pub fn with_asked(mut self, prs: &[Pr], repo: &str, ended: &dyn Fn(&Pr) -> bool, closed: &dyn Fn(&Pr) -> bool) -> GoesOut {
         // Each session is looked up once.
         let mut known: BTreeMap<String, bool> = BTreeMap::new();
         let mut ended = |p: &Pr| *known.entry(p.session.clone()).or_insert_with(|| ended(p));
         for o in self.changes.iter_mut().filter(|o| !o.missing.is_empty()) {
-            o.asked = prs.iter().find(|p| p.repo == repo && p.number == o.number).and_then(|p| crate::prod_ask::asked(p, || ended(p)));
+            o.asked = prs.iter().find(|p| p.repo == repo && p.number == o.number).and_then(|p| crate::prod_ask::asked(p, || ended(p), || closed(p)));
         }
         self
     }
@@ -396,12 +397,12 @@ impl GoesOut {
     /// What became of asking for what is missing, in one line the card shows
     /// whole: with an answer in its own words, else which changes, else how many.
     fn asked(&self) -> Option<String> {
-        use crate::prod_ask::{ANSWERED, ASKED, ENDED};
+        use crate::prod_ask::{ANSWERED, ASKED, CLOSED, ENDED};
         let of = |state: &str| self.changes.iter().filter(|o| o.asked.as_ref().is_some_and(|a| a.state == state)).collect::<Vec<_>>();
         let which = |list: &[&Out]| list.iter().map(|o| o.id()).collect::<Vec<_>>().join(", ");
         let count = |list: &[&Out]| list.len().to_string();
         let line = |quote: bool, each: &dyn Fn(&[&Out]) -> String| {
-            let kinds = [(ANSWERED, "not looked at", " (why: Details)"), (ASKED, "no answer yet", ""), (ENDED, "nobody left to ask", "")];
+            let kinds = [(ANSWERED, "not looked at", " (why: Details)"), (ASKED, "no answer yet", ""), (ENDED, "nobody left to ask", ""), (CLOSED, "not asked, space closed", "")];
             let one = |(state, words, more): (&str, &str, &str)| match of(state).as_slice() {
                 [] => None,
                 [o] if quote && state == ANSWERED => Some(format!("{} says \u{201c}{}\u{201d}", o.id(), o.asked.as_ref().map_or("", |a| a.said.as_str()))),
@@ -524,7 +525,7 @@ pub fn goes_out(repo: &str, dev: &str, range: &Range, changes: &[(Commit, Option
 /// What a followed PR lacks before prod should have it. Empty: its review
 /// agreed to the very commit that was merged, somebody looked at what it
 /// changes, and each of its planned checks passed with evidence, one of them
-/// on dev since the merge, or its session looked at it there
+/// on dev since the merge, or its session looked at it there once dev had it
 /// (`crate::prod_ask`).
 pub fn missing(pr: &Pr) -> Vec<Point> {
     let mut out: Vec<Point> = unreviewed(pr).map(|why| Point::new(REVIEW, why)).into_iter().collect();
@@ -538,9 +539,10 @@ pub fn missing(pr: &Pr) -> Vec<Point> {
         out.push(Point::new(FAILED, format!("it failed on dev: {}", crate::agenda::clip(&c.proof, 200))));
     }
     let seen = crate::prod_ask::seen(pr);
+    let early = crate::prod_ask::early(pr);
     if checks.is_empty() {
         if !seen && broken.is_none() {
-            out.push(Point::new(UNPLANNED, ""));
+            out.push(Point::new(if early { EARLY } else { UNPLANNED }, ""));
         }
         return out;
     }
@@ -559,7 +561,7 @@ pub fn missing(pr: &Pr) -> Vec<Point> {
     // One that ran before the merge shows the PR's branch, not dev.
     let on_dev = |c: &crate::prscore::Check| c.on_dev() && c.passed() && c.at_ms.zip(pr.merged_ms).is_some_and(|(at, merged)| at >= merged);
     if failed.is_empty() && open.is_empty() && broken.is_none() && !seen && !checks.iter().any(on_dev) {
-        out.push(Point::new(ON_DEV, ""));
+        out.push(Point::new(if early { EARLY } else { ON_DEV }, ""));
     }
     out
 }
@@ -926,6 +928,10 @@ pub(crate) mod tests {
         // A release with a lot of it: how many of each.
         let long = |n: u64| with(n, ["answered", "asked", "ended"][n as usize % 3], &"a long reason ".repeat(9));
         assert_eq!(release((1..=40).map(long).collect()).lines("h")[1], "Not looked at: 13 (why: Details); no answer yet: 14; nobody left to ask: 13.");
+        // Closed before anybody asked.
+        let g = release(vec![with(1, "closed", ""), with(2, "ended", "")]);
+        assert_eq!(g.lines("h")[1], "Nobody left to ask: #2; not asked, space closed: #1.");
+        assert!(g.each("h")[0].ends_with("(not asked, its space was closed)."), "{:?}", g.each("h"));
         // One answer too long for the line: it is under Details.
         let l = release(vec![with(1, "answered", &"a long reason ".repeat(9)), with(2, "asked", "")]).lines("h");
         assert_eq!(l[1], "Not looked at: #1 (why: Details); no answer yet: #2.");

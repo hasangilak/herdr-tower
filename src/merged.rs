@@ -63,7 +63,8 @@ pub struct Look<'a> {
     /// not among its sessions, and the close ends it without asking.
     pub towers: &'a BTreeMap<String, Value>,
     /// Whether the session of a PR in dev is asked for a look at it there, or
-    /// was and may still answer (`daemon::prod_ask::settling`).
+    /// was and may still answer (`daemon::prod_ask::settling`). Nobody's is
+    /// while another bug waits for the place its space holds.
     pub asked: &'a dyn Fn(&Pr) -> bool,
 }
 
@@ -231,7 +232,7 @@ pub fn view() -> Result<Value> {
         .filter_map(|m| Some((m["name"].as_str()?.to_string(), m.get("tower").filter(|t| t.is_object())?.clone())))
         .collect();
     let (cfg, now) = (crate::config::Config::live(), crate::history::now_ms());
-    let asked = |p: &Pr| crate::daemon::prod_ask::settling(cfg.prs.asks_for_prod(), &state["releases"], p, now);
+    let asked = |p: &Pr| crate::daemon::prod_ask::settling(cfg.prs.asks_for_prod(), &state["missions"]["findings"], &state["releases"], p, now);
     let look = Look { book: &book, spaces: &spaces, prs: &prs, here: &here, decisions: &decisions, tasks: &tasks, towers: &towers, asked: &asked };
     let on = cfg.findings.close_when_merged;
     let list: Vec<Value> = bug_spaces(&book, &spaces)

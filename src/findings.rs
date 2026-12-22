@@ -1844,6 +1844,13 @@ pub fn line_now() -> Option<Value> {
     Some(line_view(&b, &room, &path()))
 }
 
+/// Whether a finding waits for the place a bug space holds, as `line_view`
+/// has it: the line plays, Herdr answers, and only room is missing.
+pub fn place_wanted(line: &Value) -> bool {
+    let yes = |k: &str| line[k].as_bool().unwrap_or(false);
+    line["room_full"].is_string() && !yes("paused") && !yes("herdr_down") && !yes("unlisted") && line["queued"].as_array().into_iter().flatten().any(|f| f["stuck"] != true)
+}
+
 /// What `tower finding cap` may set: each None is left as it is.
 #[derive(Debug, Clone, Default)]
 pub struct CapSet<'a> {
@@ -2928,6 +2935,7 @@ mod tests {
         let room = w.room(&b, 62_000);
         let v = line_view(&b, &room, &p);
         assert_eq!((v["paused"].as_bool(), v["paused_at"].as_u64(), v["full"].as_str(), v["room_full"].is_null()), (Some(true), Some(11_000), Some(PAUSED), true));
+        assert!(!place_wanted(&v));
         // A bug space at work isn't held by it.
         assert_eq!(room.hold_for(&first), None);
         // Play: the first in line opens at the next look...
@@ -2939,6 +2947,13 @@ mod tests {
         assert_eq!((b.paused, b.paused_at, ids(&p)), (false, 0, vec!["f2".to_string()]));
         let v = line_view(&b, &w.room(&b, 66_000), &p);
         assert_eq!((v["paused"].as_bool(), v["full"].as_str(), v["room_full"].as_str()), (Some(false), Some("2 bug spaces at work, at most 2 at once"), Some("2 bug spaces at work, at most 2 at once")));
+        // The place one of them holds is wanted: only while the line plays, somebody waits in it who can open, and Herdr answers.
+        assert!(place_wanted(&v) && !place_wanted(&Value::Null));
+        for (k, x) in [("paused", json!(true)), ("herdr_down", json!(true)), ("unlisted", json!(true)), ("room_full", Value::Null), ("queued", json!([])), ("queued", json!([{ "id": "f2", "stuck": true }]))] {
+            let mut v = v.clone();
+            v[k] = x;
+            assert!(!place_wanted(&v), "{k}");
+        }
         // A book from before plays; a playing one writes no such key.
         let old: Book = serde_json::from_str(r#"{"findings": [], "next": 3}"#).unwrap();
         assert!(!old.paused);

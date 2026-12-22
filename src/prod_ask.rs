@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use crate::into_dev::{self, Follow, OnDev};
 use crate::prs::Pr;
 use crate::prscore::{self, Check};
-use crate::to_prod::{self, ON_DEV, OPEN, UNPLANNED};
+use crate::to_prod::{self, EARLY, ON_DEV, OPEN, UNPLANNED};
 
 /// The look on dev after the merge, as `tower validate <pr> dev …` names it.
 pub const LOOK: &str = "dev";
@@ -47,14 +47,25 @@ pub struct ForProd {
     /// The look on dev, as it was last reported.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub look: Option<Check>,
+    /// When the first deploy of dev the tower saw with it was done (0: it saw none yet).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub dev_ms: u64,
+    /// The look came before that: what it saw wasn't this change.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub early: bool,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// What became of asking, for a change that still lacks something.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Asked {
-    /// `asked` (no answer yet), `answered` (`said`), or `ended`: its session
-    /// is gone, and nobody can bring it any more.
+    /// `asked` (no answer yet), `answered` (`said`), `ended`: its session is
+    /// gone, and nobody can bring it any more; or `closed`: so is its space,
+    /// before anybody asked.
     pub state: String,
     /// What was said instead of evidence, in its words.
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -67,6 +78,7 @@ impl Asked {
         match self.state.as_str() {
             ANSWERED => format!("answered: \u{201c}{}\u{201d}", self.said),
             ENDED => "its session has ended: nobody can bring it any more".into(),
+            CLOSED => "not asked, its space was closed".into(),
             _ => "asked, no answer yet".into(),
         }
     }
@@ -75,6 +87,7 @@ impl Asked {
 pub const ASKED: &str = "asked";
 pub const ANSWERED: &str = "answered";
 pub const ENDED: &str = "ended";
+pub const CLOSED: &str = "closed";
 
 /// Where a merged PR is, as the release track has it (`daemon::prod_ask`).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -98,9 +111,49 @@ pub fn look(pr: &Pr) -> Option<&Check> {
     pr.for_prod.as_ref()?.look.as_ref()
 }
 
-/// Its look on dev showed that it works.
+/// Its look on dev showed that it works, and dev had it by then.
 pub fn seen(pr: &Pr) -> bool {
-    look(pr).is_some_and(|c| c.passed() && !c.proof.trim().is_empty())
+    look(pr).is_some_and(|c| c.passed() && !c.proof.trim().is_empty()) && !early(pr)
+}
+
+/// It was seen to work on dev before dev had it.
+pub fn early(pr: &Pr) -> bool {
+    pr.for_prod.as_ref().is_some_and(|f| f.early && f.look.as_ref().is_some_and(Check::passed))
+}
+
+/// What the release track sees of dev, kept on `pr`: `deploy`, when the
+/// latest deploy there that has it was done. The first one seen counts (each
+/// later deploy has it too), and a look before that one was too early, as is
+/// one while the track sees deploys and none has it. Whether anything changed.
+pub fn on_dev_since(pr: &mut Pr, at: OnDev, deploy: Option<u64>) -> bool {
+    if merged(pr).is_none() {
+        return false;
+    }
+    let was = pr.for_prod.clone().unwrap_or_default();
+    let mut f = was.clone();
+    if f.dev_ms == 0 {
+        f.dev_ms = deploy.unwrap_or(0);
+    }
+    f.early = match (f.look.as_ref().and_then(|c| c.at_ms), at) {
+        (None, _) => false,
+        (Some(look), _) if f.dev_ms > 0 => look < f.dev_ms,
+        (Some(_), OnDev::NotYet) => true,
+        (Some(_), OnDev::Yes) => false,
+        // Its deploys can't be seen just now.
+        (Some(_), OnDev::Unknown) => f.early,
+    };
+    let changed = f != was;
+    if changed {
+        pr.for_prod = Some(f);
+    }
+    changed
+}
+
+/// Its session has said what it has to say: a look that counts, or anything since it was asked.
+fn answered(pr: &Pr) -> bool {
+    let asked = pr.for_prod.as_ref().map_or(0, |f| f.asked_ms);
+    let since = |c: &Check| asked > 0 && !c.by.is_empty() && c.at_ms.is_some_and(|at| at >= asked);
+    look(pr).is_some_and(|c| !early(pr) || since(c)) || pr.validation.iter().flat_map(|v| v.checks.iter()).any(since)
 }
 
 /// Nobody has said anything of it: planned, or marked not run by the tower
@@ -109,17 +162,22 @@ fn unsaid(c: &Check) -> bool {
     c.status == prscore::PLANNED || c.status == prscore::NOT_RUN && c.by.is_empty()
 }
 
+/// Of the kinds of missing things that a session brings.
+fn brings(p: &to_prod::Point) -> bool {
+    [OPEN, UNPLANNED, ON_DEV, EARLY].contains(&p.kind.as_str())
+}
+
 /// What of `pr` only its session can say, and hasn't: whether it looked on
 /// dev, and its planned checks without any result. None: nothing lacks, or
 /// what does isn't its to bring (a review), or it was seen to fail.
 fn wants(pr: &Pr) -> Option<(bool, Vec<&Check>)> {
     let lacks = to_prod::missing(pr);
-    if !lacks.iter().any(|p| [OPEN, UNPLANNED, ON_DEV].contains(&p.kind.as_str())) || lacks.iter().any(|p| p.kind == to_prod::FAILED) {
+    if !lacks.iter().any(brings) || lacks.iter().any(|p| p.kind == to_prod::FAILED) {
         return None;
     }
     let checks = || pr.validation.iter().flat_map(|v| v.checks.iter());
     // Asked for its checks on dev, it has said what there is to say of dev.
-    let look = look(pr).is_none() && pr.follow.is_none() && !checks().any(|c| c.on_dev() && c.passed());
+    let look = (look(pr).is_none() || early(pr)) && pr.follow.is_none() && !checks().any(|c| c.on_dev() && c.passed());
     let left: Vec<&Check> = checks().filter(|c| !c.on_dev() && (unsaid(c) || c.passed() && c.proof.trim().is_empty())).collect();
     (look || !left.is_empty()).then_some((look, left))
 }
@@ -148,16 +206,15 @@ pub fn asks(pr: &Pr, key: &str, at: &Place, now: u64) -> bool {
 }
 
 /// A bug space whose fix is in dev stays open a while for `pr`: its session
-/// is asked soon, or was and may still answer.
+/// is asked soon, or was and may still answer. No longer once it has.
 pub fn settling(pr: &Pr, now: u64) -> bool {
-    merged(pr).is_some_and(|at| now.saturating_sub(at) < STAYS_MS) && !pr.session.trim().is_empty() && wants(pr).is_some()
+    merged(pr).is_some_and(|at| now.saturating_sub(at) < STAYS_MS) && !pr.session.trim().is_empty() && wants(pr).is_some() && !answered(pr)
 }
 
 /// What came of asking, for the card. None: nothing lacks that a session
-/// brings, or nobody was asked yet. `ended`: its session is gone.
-pub fn asked(pr: &Pr, ended: impl FnOnce() -> bool) -> Option<Asked> {
-    let kinds = to_prod::missing(pr);
-    if !kinds.iter().any(|p| [OPEN, UNPLANNED, ON_DEV].contains(&p.kind.as_str())) {
+/// brings, or nobody was asked yet. `ended`: its session is gone; `closed`: so is its space.
+pub fn asked(pr: &Pr, ended: impl FnOnce() -> bool, closed: impl FnOnce() -> bool) -> Option<Asked> {
+    if !to_prod::missing(pr).iter().any(brings) {
         return None;
     }
     let of = |state: &str, said: String| Some(Asked { state: state.into(), said });
@@ -167,14 +224,14 @@ pub fn asked(pr: &Pr, ended: impl FnOnce() -> bool) -> Option<Asked> {
     if let Some(c) = unrun.filter(after).max_by_key(|c| (c.id == LOOK, c.at_ms)) {
         return of(ANSWERED, crate::agenda::clip(c.proof.trim(), 200));
     }
+    let was = pr.for_prod.as_ref().is_some_and(|f| f.asked_ms > 0) || pr.follow.as_ref().is_some_and(|f| matches!(f.state.as_str(), "asked" | "handed"));
     if ended() {
-        return of(ENDED, String::new());
+        return of(if !was && look(pr).is_none() && closed() { CLOSED } else { ENDED }, String::new());
     }
     // It looked, and what is left are checks it said nothing of.
-    if look(pr).is_some() {
+    if look(pr).is_some() && (!early(pr) || answered(pr)) {
         return None;
     }
-    let was = pr.for_prod.as_ref().is_some_and(|f| f.asked_ms > 0) || pr.follow.as_ref().is_some_and(|f| matches!(f.state.as_str(), "asked" | "handed"));
     if was { of(ASKED, String::new()) } else { None }
 }
 
@@ -243,7 +300,9 @@ pub fn report(pr: &mut Pr, status: &str, proof: &str, by: &str, now: u64) -> Res
         bail!("it failed on dev when it was looked at: fix or revert it, then report what is there now");
     }
     let look = Check { id: LOOK.into(), what: "It works on dev".into(), how: "a look at it on dev".into(), when: prscore::AFTER.into(), status: status.into(), proof: proof.chars().take(2_000).collect(), by: by.into(), at_ms: Some(now), ..Default::default() };
-    pr.for_prod.get_or_insert_with(Default::default).look = Some(look);
+    let f = pr.for_prod.get_or_insert_with(Default::default);
+    // (Whether dev had it by then: `on_dev_since`, at the track's next round.)
+    (f.look, f.early) = (Some(look), false);
     if status == prscore::FAILED && !pr.follow.as_ref().is_some_and(Follow::open) {
         pr.follow = Some(Follow { state: "asked".into(), since_ms: now.saturating_sub(1), ..Default::default() });
     }
@@ -331,28 +390,123 @@ pub(crate) mod tests {
     #[test]
     fn not_looked_is_a_full_answer() {
         let mut p = unseen(1);
-        assert_eq!(asked(&p, || false), None, "nobody was asked yet");
-        assert_eq!(asked(&p, || true).unwrap().state, ENDED);
+        assert_eq!(asked(&p, || false, || false), None, "nobody was asked yet");
+        assert_eq!(asked(&p, || true, || false).unwrap().state, ENDED);
         assert!(due(&p, &PLACE, MERGED + MIN));
-        p.for_prod = Some(ForProd { asked_ms: MERGED + MIN, note: "for-prod:1".into(), look: None });
-        assert_eq!(asked(&p, || false).unwrap().state, ASKED);
+        p.for_prod = Some(ForProd { asked_ms: MERGED + MIN, note: "for-prod:1".into(), ..Default::default() });
+        assert_eq!(asked(&p, || false, || false).unwrap().state, ASKED);
         report(&mut p, "not-run", "no test account on dev", "t1", MERGED + 2 * MIN).unwrap();
         assert_eq!(kinds(&p), [ON_DEV], "it is still missing");
-        assert_eq!(asked(&p, || true), Some(Asked { state: ANSWERED.into(), said: "no test account on dev".into() }), "also once it has ended");
+        assert_eq!(asked(&p, || true, || false), Some(Asked { state: ANSWERED.into(), said: "no test account on dev".into() }), "also once it has ended");
         assert!(!due(&p, &PLACE, MERGED + 3 * MIN) && !settling(&p, MERGED + 3 * MIN) && !into_dev::owing(&p) && p.follow.is_none());
         // What it said of a check before the merge is no answer to this.
         let mut p = unseen(1);
         p.validation.as_mut().unwrap().checks.push(check("c2", prscore::NOT_RUN, Some(MERGED - 5)));
-        assert_eq!(asked(&p, || false), None);
+        assert_eq!(asked(&p, || false, || false), None);
         // The tower's own words about its checks on dev aren't the session's.
         let mut p = unseen(1);
         p.validation.as_mut().unwrap().checks.push(Check { when: prscore::AFTER.into(), ..check("c2", prscore::AFTER, None) });
         p.follow = Some(Follow { state: "handed".into(), why: "its checks on dev have no result yet".into(), ..Default::default() });
-        assert_eq!(asked(&p, || false), Some(Asked { state: ASKED.into(), said: String::new() }));
+        assert_eq!(asked(&p, || false, || false), Some(Asked { state: ASKED.into(), said: String::new() }));
         p.validation.as_mut().unwrap().checks[1] = Check { when: prscore::AFTER.into(), ..check("c2", prscore::NOT_RUN, Some(MERGED + 5)) };
-        assert_eq!(asked(&p, || false).unwrap().said, "output of c2");
+        assert_eq!(asked(&p, || false, || false).unwrap().said, "output of c2");
         // Nothing lacks that it could bring.
-        assert_eq!(asked(&Pr { review: None, ..followed(1, "m1") }, || true), None);
+        assert_eq!(asked(&Pr { review: None, ..followed(1, "m1") }, || true, || false), None);
+    }
+
+    /// Its space went before anybody asked: that is said, and not that its session didn't answer.
+    #[test]
+    fn a_closed_space_that_was_never_asked_is_said_so() {
+        let state = |p: &Pr, ended: bool, closed: bool| asked(p, || ended, || closed).map(|a| a.state);
+        let mut p = unseen(1);
+        assert_eq!(state(&p, true, true).as_deref(), Some(CLOSED));
+        assert_eq!(asked(&p, || true, || true).unwrap().words(), "not asked, its space was closed");
+        assert_eq!((state(&p, true, false).as_deref(), state(&p, false, true)), (Some(ENDED), None), "its session lives on elsewhere: it can still be asked");
+        p.for_prod = Some(ForProd { asked_ms: MERGED + MIN, ..Default::default() });
+        assert_eq!(state(&p, true, true).as_deref(), Some(ENDED), "it was asked");
+        report(&mut p, "not-run", "no test account on dev", "t1", MERGED + 2 * MIN).unwrap();
+        assert_eq!(state(&p, true, true).as_deref(), Some(ANSWERED));
+    }
+
+    /// The bug space stays for the answer, and no longer.
+    #[test]
+    fn a_bug_space_stays_until_the_answer_is_in() {
+        let two = || {
+            let mut p = unseen(1);
+            p.validation.as_mut().unwrap().checks.push(check("c2", prscore::PLANNED, None));
+            p.for_prod = Some(ForProd { asked_ms: MERGED + MIN, ..Default::default() });
+            p
+        };
+        let now = MERGED + 3 * MIN;
+        assert!(settling(&two(), now));
+        // Whatever it answered, though a planned check still has no result.
+        for (status, proof) in [("passed", "the list shows 3 rows"), ("not-run", "no test account on dev")] {
+            let mut p = two();
+            report(&mut p, status, proof, "t1", MERGED + 2 * MIN).unwrap();
+            assert!(kinds(&p).contains(&OPEN.to_string()) && !settling(&p, now), "{status}");
+        }
+        let mut p = two();
+        p.validation.as_mut().unwrap().checks[1] = check("c2", prscore::NOT_RUN, Some(MERGED + 2 * MIN));
+        assert!(!settling(&p, now), "it said why a check of it didn't run");
+        // What was said before it was asked is no answer, nor what the tower marked itself.
+        p.validation.as_mut().unwrap().checks[1].at_ms = Some(MERGED - 5);
+        assert!(settling(&p, now));
+        p.validation.as_mut().unwrap().checks[1] = Check { by: String::new(), ..check("c2", prscore::NOT_RUN, Some(MERGED + 2 * MIN)) };
+        assert!(settling(&p, now));
+    }
+
+    /// A look counts from the first deploy with the change on: a later deploy takes nothing back.
+    #[test]
+    fn a_look_before_dev_had_it_shows_nothing_of_it() {
+        let looked = |at: u64| {
+            let mut p = unseen(1);
+            report(&mut p, "passed", "the list shows 3 rows", "t1", at).unwrap();
+            p
+        };
+        let (look, deploy) = (MERGED + 5 * MIN, MERGED + 10 * MIN);
+        // The tower sees deploys, and none with it: not there yet. Then the deploy comes, after the look.
+        let mut p = looked(look);
+        assert!(on_dev_since(&mut p, OnDev::NotYet, None) && !on_dev_since(&mut p, OnDev::NotYet, None), "only a change is one");
+        assert_eq!(kinds(&p), [EARLY]);
+        assert!(on_dev_since(&mut p, OnDev::Yes, Some(deploy)));
+        assert_eq!((kinds(&p), p.for_prod.as_ref().unwrap().dev_ms), (vec![EARLY.to_string()], deploy));
+        let mut none = Pr { validation: None, ..p.clone() };
+        assert_eq!(kinds(&none), [EARLY], "nor does it stand for the checks nobody planned");
+        // Nobody asked it yet: it is asked, once, and that isn't answered by the look of before.
+        assert!(due(&p, &PLACE, deploy + MIN) && settling(&p, deploy + MIN) && note(&[&p], "tower").contains("validate o/shop#1 dev"));
+        p.for_prod.as_mut().unwrap().asked_ms = deploy + MIN;
+        assert_eq!(asked(&p, || false, || false).unwrap().state, ASKED);
+        assert!(!due(&p, &PLACE, deploy + 2 * MIN));
+        // The next look is the one that counts.
+        for p in [&mut p, &mut none] {
+            report(p, "passed", "the list shows 3 rows", "t1", deploy + 2 * MIN).unwrap();
+            assert!(!on_dev_since(p, OnDev::Yes, Some(deploy + 60 * MIN)), "a later deploy has it too");
+            assert_eq!(kinds(p), [""; 0]);
+        }
+        // The track was behind: it was deployed before the look, and the next round says so.
+        let mut p = looked(look);
+        on_dev_since(&mut p, OnDev::NotYet, None);
+        assert!(on_dev_since(&mut p, OnDev::Yes, Some(look - MIN)) && kinds(&p).is_empty());
+        // No deploys to be seen: nothing is claimed, and what was known stays.
+        let mut p = looked(look);
+        assert!(!on_dev_since(&mut p, OnDev::Unknown, None) && kinds(&p).is_empty());
+        on_dev_since(&mut p, OnDev::NotYet, None);
+        assert!(!on_dev_since(&mut p, OnDev::Unknown, None) && kinds(&p) == [EARLY]);
+        // On prod by the time it is first seen: when dev had it isn't known.
+        assert!(on_dev_since(&mut p, OnDev::Yes, None) && kinds(&p).is_empty());
+        // One that failed is broken either way, and "I didn't look" stays what it is.
+        let mut p = unseen(1);
+        report(&mut p, "failed", "500 on /search", "t1", look).unwrap();
+        on_dev_since(&mut p, OnDev::Yes, Some(deploy));
+        assert_eq!(kinds(&p), [FAILED]);
+        let mut p = unseen(1);
+        report(&mut p, "not-run", "no test account on dev", "t1", look).unwrap();
+        on_dev_since(&mut p, OnDev::Yes, Some(deploy));
+        assert_eq!((kinds(&p), asked(&p, || false, || false).unwrap().state), (vec![ON_DEV.to_string()], ANSWERED.to_string()));
+        // Nothing is kept of one that isn't merged into dev.
+        for mut p in [Pr { state: "open".into(), ..unseen(1) }, Pr { base: "main".into(), ..unseen(1) }] {
+            assert!(!on_dev_since(&mut p, OnDev::Yes, Some(deploy)) && p.for_prod.is_none());
+        }
     }
 
     /// Seen broken there, dev is broken by it: followed as a planned check that fails is.
@@ -362,7 +516,7 @@ pub(crate) mod tests {
         report(&mut p, "failed", "500 on /search", "t1", MERGED + 5).unwrap();
         assert_eq!(kinds(&p), [FAILED]);
         assert!(missing(&p)[0].what.contains("500 on /search"));
-        assert!(into_dev::owing(&p) && !due(&p, &PLACE, MERGED + MIN) && asked(&p, || true).is_none());
+        assert!(into_dev::owing(&p) && !due(&p, &PLACE, MERGED + MIN) && asked(&p, || true, || false).is_none());
         let (f, step) = into_dev::step(&p, OnDev::Yes, "tower", MERGED + 6);
         assert!(f.state == "fixing" && matches!(&step, Step::Tell(t) if t.contains("500 on /search") && t.contains("gh pr revert")), "{f:?} {step:?}");
         p.follow = Some(f);
@@ -426,7 +580,7 @@ pub(crate) mod tests {
         // The tower marks what its session never reported "not run" itself: that is no answer of the session's.
         let marked = |at: u64| with(&|p| p.validation.as_mut().unwrap().checks.push(Check { by: String::new(), ..check("c4", prscore::NOT_RUN, Some(at)) }));
         assert!(note(&[&marked(MERGED - 5)], "tower").contains("c4 shows c4"));
-        assert_eq!(asked(&marked(MERGED + 5), || false), None, "nor on the card");
+        assert_eq!(asked(&marked(MERGED + 5), || false, || false), None, "nor on the card");
         // Seen on dev already, by a check of its plan: only the one without a result is asked for.
         let p = with(&|p| p.validation.as_mut().unwrap().checks.extend([check("c2", prscore::PLANNED, None), Check { when: prscore::AFTER.into(), ..check("c3", prscore::PASSED, Some(MERGED + 5)) }]));
         let said = note(&[&p], "tower");
@@ -440,7 +594,7 @@ pub(crate) mod tests {
     fn the_same_note_may_ask_again() {
         let mut p = unseen(1);
         assert!(asks(&p, "for-prod:7", &PLACE, MERGED + MIN));
-        p.for_prod = Some(ForProd { asked_ms: MERGED + MIN, note: "for-prod:7".into(), look: None });
+        p.for_prod = Some(ForProd { asked_ms: MERGED + MIN, note: "for-prod:7".into(), ..Default::default() });
         assert!(asks(&p, "for-prod:7", &PLACE, MERGED + 2 * MIN) && !asks(&p, "for-prod:8", &PLACE, MERGED + 2 * MIN));
         report(&mut p, "passed", "3 rows", "t1", MERGED + 5).unwrap();
         assert!(!asks(&p, "for-prod:7", &PLACE, MERGED + 2 * MIN));

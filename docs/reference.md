@@ -588,13 +588,13 @@ and what is missing with how many changes lack it, then that everything else
 is in place. Details and `tower releases of <pr>` name every change. It is
 read from GitHub's commits, never from a title.
 
-What is missing is asked for early: once a change is on dev, the session
-that made it gets one question, between turns: what did you see of it there?
+With `[prs] evidence_for_prod = true` in config.toml (off without it), what is
+missing is asked for early: once a change is on dev, the session that made it
+gets one question, between turns: what did you see of it there?
 It answers `tower validate <pr> dev passed|failed|not-run --evidence "<what
 it saw, or why it didn't look>"`. "I didn't look" is a full answer and
 stands on the card in its words; the card never waits for one. No session is
-opened or woken for it. `[prs] evidence_for_prod = false` in config.toml
-switches the asking off.
+opened or woken for it.
 
 **Every space has a release track.** Per repo, each of its PRs open,
 merged into dev, on dev (deployed) or on prod, with when, and each release
@@ -826,9 +826,9 @@ made by one of its sessions) is merged into dev (`dev`, `develop` or
 works or waits on the user: no session working, blocked or starting, no
 job left running, no instruction waiting to be sent, no card open for the
 user (held ones too), no task in flight, and its own tower not in a turn.
-Where a repo has releases to prod it also waits until the session has said
-what it saw on dev, 45 minutes after the merge at most (`[prs]
-evidence_for_prod`). A PR closed without a merge holds the
+With `[prs] evidence_for_prod` on, where a repo has releases to prod, it also
+waits until the session has said what it saw on dev: 45 minutes after the
+merge at most, and not while another bug waits for its place. A PR closed without a merge holds the
 space, as one merged into another branch does. Only a bug space: the space a
 finding was spun out to (`findings.json` says so), never a standing one, nor
 one closed, archived or closing; a space merely named like one is never

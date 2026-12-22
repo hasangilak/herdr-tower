@@ -4,8 +4,9 @@
 //!
 //! It waits, and looks again at the release track's next round, while the
 //! user talks with that session or stopped its turn, while its space is muted
-//! or the user stopped its driving, and while the account it runs on is near
-//! its usage limit. Whether the tower drives has no say: this is no step of work.
+//! or the user stopped its driving, while the account it runs on is near its
+//! usage limit, and while another bug waits for the place of its bug space.
+//! Whether the tower drives has no say: this is no step of work.
 
 use super::sendq::Fresh;
 use crate::prod_ask::{self as ask, KEY, Place};
@@ -24,6 +25,8 @@ pub trait Hands: Send + Sync {
     fn live(&self, pr: &Pr) -> bool;
     /// It is gone: Herdr says so (not answering is no answer).
     fn ended(&self, pr: &Pr) -> bool;
+    /// Its space is closed.
+    fn closed(&self, pr: &Pr) -> bool;
     /// Why it isn't asked just now.
     fn holds(&self, pr: &Pr, now: u64) -> Option<String>;
     /// The account that session runs on is near its usage limit, or can't be read.
@@ -52,9 +55,26 @@ pub fn place(releases: &Value, pr: &Pr) -> Place {
     at
 }
 
-/// A bug space stays open for `pr` a while: its session is asked, or was (`ask::settling`).
-pub fn settling(on: bool, releases: &Value, pr: &Pr, now: u64) -> bool {
-    on && ask::settling(pr, now) && {
+/// `ask::on_dev_since`, from the release tracks.
+pub fn on_dev_since(releases: &Value, pr: &mut Pr) -> bool {
+    let of = |r: &Value| r["repo"].as_str().is_some_and(|x| x.eq_ignore_ascii_case(&pr.repo));
+    let tracks = releases.as_object().into_iter().flat_map(|m| m.values()).flat_map(|t| t["repos"].as_array().into_iter().flatten());
+    let deploy = tracks.filter(|r| of(r)).flat_map(|r| r["changes"].as_array().into_iter().flatten()).filter(|c| c["number"].as_u64() == Some(pr.number)).find_map(|c| c["deployed_ms"].as_u64());
+    ask::on_dev_since(pr, super::on_dev(releases, pr), deploy)
+}
+
+/// What a session is told whose look on dev the tower sees no deploy for yet.
+pub fn too_early(releases: &Value, pr: &Pr) -> Option<String> {
+    let look = ask::look(pr).filter(|c| c.passed())?;
+    let before = ask::early(pr) || super::on_dev(releases, pr) == crate::into_dev::OnDev::NotYet && pr.for_prod.as_ref().is_some_and(|f| f.dev_ms == 0);
+    before.then(|| format!("The tower sees no deploy of dev with {} yet. If you looked before it was there, look again once it is and report again: tower validate {} {} {} --evidence \"\u{2026}\"", pr.key(), pr.key(), ask::LOOK, look.status))
+}
+
+/// A bug space stays open for `pr` a while: its session is asked, or was
+/// (`ask::settling`). Not while another bug waits for its place (`line`: the
+/// bugs' line, `findings::line_view`).
+pub fn settling(on: bool, line: &Value, releases: &Value, pr: &Pr, now: u64) -> bool {
+    on && !crate::findings::place_wanted(line) && ask::settling(pr, now) && {
         let at = place(releases, pr);
         at.ships && !at.released
     }
@@ -73,6 +93,11 @@ impl ProdAsk {
     /// Its session has ended (the card: nobody can bring it any more).
     pub fn ended(&self, pr: &Pr) -> bool {
         self.hands.ended(pr)
+    }
+
+    /// Its space is closed (the card: it wasn't asked before that).
+    pub fn closed(&self, pr: &Pr) -> bool {
+        self.hands.closed(pr)
     }
 
     /// The PRs of `session` (each session's, with none given) that `key`'s note asks about now.
@@ -172,9 +197,14 @@ impl Hands for Live {
         }
     }
 
+    fn closed(&self, pr: &Pr) -> bool {
+        closed(&crate::spaces::load(), pr.space.as_deref().unwrap_or("")).is_some()
+    }
+
     fn holds(&self, pr: &Pr, now: u64) -> Option<String> {
-        let s = crate::spaces::load();
-        space_holds(&s, pr.space.as_deref().unwrap_or("")).or_else(|| {
+        let (s, space) = (crate::spaces::load(), pr.space.as_deref().unwrap_or(""));
+        let line = self.shared.with(|s| s.missions["findings"].clone());
+        space_holds(&s, space).or_else(|| gives_way(&line, &crate::findings::load_from(&crate::findings::path()), space)).or_else(|| {
             let user = super::typed::talking(&pr.session, now, crate::drive::TALK_MS, self.since_ms);
             (user || super::drive::stopped(&pr.session, 0)).then(|| "the user is at it there".into())
         })
@@ -203,15 +233,26 @@ fn near(mut accounts: Value, its: Option<&str>, stop: f64, now: u64) -> Option<S
     super::drive::near(&accounts, stop, now)
 }
 
+/// The name of `space`, if it is closed.
+fn closed(s: &crate::spaces::Spaces, space: &str) -> Option<String> {
+    let (name, m) = crate::missions::of(s, space)?;
+    (m.state == crate::missions::State::Closed || m.archived_ms.is_some() || m.closing_ms.is_some()).then(|| name.to_string())
+}
+
+/// A bug space whose place another bug waits for (`line`) closes without having been asked.
+fn gives_way(line: &Value, book: &crate::findings::Book, space: &str) -> Option<String> {
+    (crate::findings::place_wanted(line) && crate::findings::is_bug_space(book, space)).then(|| format!("another bug waits for the place of \"{space}\""))
+}
+
 /// Why nobody in `space` is asked anything just now.
 fn space_holds(s: &crate::spaces::Spaces, space: &str) -> Option<String> {
     if crate::spaces::muted_in(s, space) {
         return Some(format!("\"{space}\" is muted"));
     }
-    let (name, m) = crate::missions::of(s, space)?;
-    if m.state == crate::missions::State::Closed || m.archived_ms.is_some() || m.closing_ms.is_some() {
+    if let Some(name) = closed(s, space) {
         return Some(format!("\"{name}\" is closed"));
     }
+    let (name, m) = crate::missions::of(s, space)?;
     m.drive.stopped.is_some().then(|| format!("the user stopped \"{name}\""))
 }
 
@@ -231,6 +272,7 @@ pub(crate) mod tests {
         tracks: Mutex<Value>,
         pub gone: Mutex<Vec<String>>,
         held: Mutex<Vec<u64>>,
+        pub shut: Mutex<Vec<u64>>,
         near: Mutex<bool>,
         waiting: Mutex<Vec<(String, String, String)>>,
         deaf: Mutex<bool>,
@@ -248,6 +290,9 @@ pub(crate) mod tests {
         }
         fn ended(&self, pr: &Pr) -> bool {
             !self.live(pr)
+        }
+        fn closed(&self, pr: &Pr) -> bool {
+            self.shut.lock().unwrap().contains(&pr.number)
         }
         fn holds(&self, pr: &Pr, _: u64) -> Option<String> {
             self.held.lock().unwrap().contains(&pr.number).then(|| "the user is at it there".into())
@@ -409,8 +454,42 @@ pub(crate) mod tests {
         assert!(of(t.clone()).broken && of(t).going);
         // A bug space waits for it only where there is a prod to go to, switched on, and not for ever.
         let on = track(&[(1, "deployed")]);
-        assert!(settling(true, &on, &p, NOW) && !settling(false, &on, &p, NOW) && !settling(true, &Value::Null, &p, NOW));
-        assert!(!settling(true, &track(&[(1, "released")]), &p, NOW) && !settling(true, &on, &p, NOW + ask::STAYS_MS));
+        let free = json!({ "room_full": null, "queued": [{ "id": "f2" }] });
+        assert!(settling(true, &free, &on, &p, NOW) && !settling(false, &free, &on, &p, NOW) && !settling(true, &free, &Value::Null, &p, NOW));
+        assert!(!settling(true, &free, &track(&[(1, "released")]), &p, NOW) && !settling(true, &free, &on, &p, NOW + ask::STAYS_MS));
+        // Another bug waits for its place: it closes at once, and its session isn't asked any more. Another space's is.
+        let full = json!({ "room_full": "4 bug spaces at work, at most 4 at once", "queued": [{ "id": "f2" }] });
+        assert!(!settling(true, &full, &on, &p, NOW));
+        let book = crate::findings::Book { findings: vec![crate::findings::Finding { id: "f1".into(), state: "spun-out".into(), spun_to: "Shop \u{203a} bug-cart".into(), ..Default::default() }], ..Default::default() };
+        assert!(gives_way(&full, &book, "Shop \u{203a} bug-cart").unwrap().contains("another bug waits"));
+        assert_eq!((gives_way(&full, &book, "Shop"), gives_way(&free, &book, "Shop \u{203a} bug-cart")), (None, None));
+    }
+
+    /// The first deploy seen with it is kept, and its session is told when it looked too soon.
+    #[test]
+    fn since_when_dev_has_it_comes_from_the_release_track() {
+        let at = |stage: &str, deployed: Option<u64>| {
+            let mut t = track(&[(2, "deployed"), (1, stage)]);
+            t["Shop"]["repos"][0]["changes"][0]["deployed_ms"] = json!(7);
+            t["Shop"]["repos"][0]["changes"][1]["deployed_ms"] = json!(deployed);
+            t
+        };
+        let since = |p: &Pr| p.for_prod.as_ref().map_or(0, |f| f.dev_ms);
+        let mut p = unseen(1);
+        assert!(!on_dev_since(&at("merged", None), &mut p) && since(&p) == 0);
+        ask::report(&mut p, "passed", "the list shows 3 rows", "t1", NOW).unwrap();
+        let said = too_early(&at("merged", None), &p).unwrap();
+        assert!(said.contains("no deploy of dev with o/shop#1 yet") && said.contains("tower validate o/shop#1 dev passed"), "{said}");
+        assert_eq!(too_early(&Value::Null, &p), None, "it sees no deploys at all");
+        assert!(on_dev_since(&at("merged", None), &mut p) && ask::early(&p));
+        assert!(on_dev_since(&at("deployed", Some(NOW + 5)), &mut p) && since(&p) == NOW + 5 && ask::early(&p));
+        assert!(!on_dev_since(&at("deployed", Some(NOW + 500)), &mut p) && since(&p) == NOW + 5);
+        ask::report(&mut p, "passed", "the list shows 3 rows", "t1", NOW + 6).unwrap();
+        assert_eq!(too_early(&at("deployed", Some(NOW + 500)), &p), None);
+        assert!(!on_dev_since(&at("deployed", Some(NOW + 500)), &mut p) && ask::seen(&p));
+        // The same number in another repo is another change.
+        let mut other = Pr { repo: "o/other".into(), ..unseen(1) };
+        assert!(!on_dev_since(&at("deployed", Some(NOW)), &mut other));
     }
 
     #[test]
@@ -463,7 +542,7 @@ pub(crate) mod tests {
     fn a_space_the_user_has_put_aside_is_left_alone() {
         let mut s = crate::spaces::Spaces::default();
         s.missions.insert("Shop".into(), Default::default());
-        assert_eq!(space_holds(&s, "Shop"), None);
+        assert_eq!((space_holds(&s, "Shop"), closed(&s, "Shop"), closed(&s, "")), (None, None, None));
         s.mute.insert("shop".into());
         assert!(space_holds(&s, "Shop").unwrap().contains("muted"));
         s.mute.clear();
@@ -478,7 +557,7 @@ pub(crate) mod tests {
                 1 => m.closing_ms = Some(1),
                 _ => m.state = crate::missions::State::Closed,
             }
-            assert!(space_holds(&s, "Shop").unwrap().contains("closed"));
+            assert!(space_holds(&s, "Shop").unwrap().contains("closed") && closed(&s, "shop").is_some());
         }
     }
 }
