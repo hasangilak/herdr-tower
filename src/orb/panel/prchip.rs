@@ -96,9 +96,10 @@ impl Panel {
 const UNREAD: std::time::Duration = std::time::Duration::from_millis(600);
 
 /// Whether `act` says yes to a question that came up only just now
-/// (`asked`: how long ago). Cancel and Stop always go.
+/// (`asked`: how long ago), or stops the merges that began by the press
+/// before. Cancel always goes.
 fn too_soon(act: &MergeAct, asked: Option<std::time::Duration>) -> bool {
-    matches!(act, MergeAct::Override(_) | MergeAct::Go(..) | MergeAct::GoAll(_)) && asked.is_some_and(|ago| ago < UNREAD)
+    matches!(act, MergeAct::Override(_) | MergeAct::Go(..) | MergeAct::GoAll(_) | MergeAct::Stop(_)) && asked.is_some_and(|ago| ago < UNREAD)
 }
 
 /// One PR of a merge card: where its merge stands and whether it may go.
@@ -653,7 +654,7 @@ impl Panel {
             let (d2, act) = (d.clone(), act.clone());
             let (bid, what) = (format!("merge-{}-{i}", d.id), format!("{label}\u{1e}{act:?}"));
             let el = mbtn(bid.clone(), label, *primary, Some(i));
-            // Cancel and Stop always go: they send nothing.
+            // Cancel always goes: it sends nothing.
             buttons = buttons.child(if too_soon(&act, Some(std::time::Duration::ZERO)) || matches!(act, MergeAct::Start(_) | MergeAct::Ask(_)) {
                 self.stands_for(Takes::First, el, bid, Some(i), what, cx, move |this, cx| this.merge_act(&d2, act.clone(), cx))
             } else {
@@ -910,11 +911,11 @@ mod tests {
     fn a_double_click_doesnt_answer_the_question_it_brought_up() {
         let ms = std::time::Duration::from_millis;
         let key = || "acme/shop#57".to_string();
-        for act in [MergeAct::Override(key()), MergeAct::Go(key(), true), MergeAct::Go(key(), false), MergeAct::GoAll(vec![key()])] {
+        for act in [MergeAct::Override(key()), MergeAct::Go(key(), true), MergeAct::Go(key(), false), MergeAct::GoAll(vec![key()]), MergeAct::Stop("m1".into())] {
             assert!(too_soon(&act, Some(ms(10))) && too_soon(&act, Some(ms(500))), "{act:?}");
             assert!(!too_soon(&act, Some(ms(600))) && !too_soon(&act, None), "{act:?}");
         }
-        for act in [MergeAct::Start(key()), MergeAct::Ask(key()), MergeAct::Cancel(key()), MergeAct::Stop("m1".into())] {
+        for act in [MergeAct::Start(key()), MergeAct::Ask(key()), MergeAct::Cancel(key())] {
             assert!(!too_soon(&act, Some(ms(10))), "{act:?}");
         }
     }

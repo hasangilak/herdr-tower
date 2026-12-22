@@ -249,3 +249,46 @@ fn a_press_meant_for_the_old_order_of_a_merge_card_counts_for_no_other(cx: &mut 
         }
     }
 }
+
+/// "As before", the merges are confirmed and begin, and "Stop merging" comes up where that was pressed: the second click or key of a double one doesn't stop them.
+#[gpui::test]
+fn a_double_press_on_merge_all_doesnt_stop_it_as_before(cx: &mut TestAppContext) {
+    let stops = || crate::protocol::SENT.with_borrow(|s| s.iter().flatten().filter(|r| r["cmd"] == "merge_chain" && r["action"] == "stop").count());
+    for full in [false, true] {
+        for by_key in [false, true] {
+            let what = format!("full {full}, by key {by_key}");
+            let list = [pr(57, "dev", "passing"), pr(58, "dev", "passing")];
+            let mut w = Win::open(cx, "stops", Choice::Before, full, vec![merge(&[57, 58])], list.to_vec());
+            crate::protocol::SENT.set(Some(vec![]));
+            let press = |w: &mut Win| {
+                if by_key {
+                    w.key_1();
+                } else {
+                    let at = w.button();
+                    w.click(at, 1, 0);
+                }
+            };
+            wait(READ);
+            w.here();
+            // "Merge all", and then its confirmation.
+            press(&mut w);
+            wait(READ);
+            press(&mut w);
+            let merges = json!([{ "id": "mc1", "card": "m1", "over": false, "links": [
+                { "key": "acme/shop#57", "number": 57, "line": "waiting for its checks", "step": { "step": "checks" } },
+                { "key": "acme/shop#58", "number": 58, "line": "is next", "step": { "step": "next" } } ] }]);
+            w.has(json!({ "running": true, "decisions": [merge(&[57, 58])], "questions": [], "merges": merges }), &list);
+            let says = w.panel.update(w.cx, |p, cx| {
+                let d = p.decisions(cx).remove(0);
+                p.merge_acts(&d, cx)[0].0.clone()
+            });
+            assert_eq!(says, "Stop merging", "{what}: this test shows nothing");
+            press(&mut w);
+            assert_eq!(stops(), 0, "{what}: the second press stopped it");
+            wait(READ);
+            press(&mut w);
+            assert_eq!(stops(), 1, "{what}: \"Stop merging\" is dead");
+            crate::protocol::SENT.set(None);
+        }
+    }
+}
