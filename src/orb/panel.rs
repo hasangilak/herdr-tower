@@ -930,8 +930,7 @@ impl Panel {
         let empty = self.text.read(cx).value().is_empty();
         let other = self.asks.other_focused(window, cx).is_some() || self.editing_goal(window, cx);
         let Some(n) = home::answer_key(&ev.keystroke.key, modified, empty, other) else { return };
-        let fresh = self.shown_face.as_ref().is_some_and(|(_, since)| !home::settled(since.elapsed().as_millis() as u64));
-        if self.keyed.is_some_and(|at| ev.is_held || at.elapsed() < Duration::from_millis(home::KEY_GAP_MS)) || (fresh && self.shown_open.is_some()) {
+        if self.keyed.is_some_and(|at| ev.is_held || at.elapsed() < Duration::from_millis(home::KEY_GAP_MS)) || (self.fresh() && self.shown_open.is_some()) {
             // Held, pressed twice, or meant for the card that was there a moment ago: no answer.
             cx.stop_propagation();
         } else if !ev.is_held && self.press_number(n, cx) {

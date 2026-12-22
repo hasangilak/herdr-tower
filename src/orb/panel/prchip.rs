@@ -29,6 +29,7 @@ use crate::orb::look::{self, rgb, rgba};
 use gpui_kit::component::input::Textarea;
 use gpui_kit::component::{Icon, IconName, Sizable as _, h_flex, v_flex};
 
+use super::home::Once as _;
 use super::home::{LINE, SOFT, acts_row, card_box, card_title, cstat, cstat_busy, markdown, mbtn, meta_row};
 use super::{AMBER, CYAN, Panel, ROSE, glass};
 use crate::orb::model::{self, Decision, PrRef};
@@ -721,7 +722,7 @@ impl Panel {
                         ),
                 );
                 let mut row = acts_row();
-                row = row.child(mbtn(format!("pr-words-send-{id}"), "Send to its session", false, None).on_click(cx.listener(move |this, _, _, cx| this.answer_words(&id2, cx))));
+                row = row.child(mbtn(format!("pr-words-send-{id}"), "Send to its session", false, None).on_press(cx.listener(move |this, _, _, cx| this.answer_words(&id2, cx))));
                 row = row.child(mbtn(format!("pr-words-cancel-{id}"), "Cancel", false, None).on_click(cx.listener(move |this, _, _, cx| this.close_pr_words(&id3, cx))));
                 out = out.child(row);
             }

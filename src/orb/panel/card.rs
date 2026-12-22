@@ -22,6 +22,7 @@ use gpui_kit::component::input::Textarea;
 use gpui_kit::component::{Icon, IconName, Sizable as _, h_flex, v_flex};
 use serde_json::json;
 
+use super::home::Once as _;
 use super::home::{CARD, LINE, SOFT, cstat, cstat_busy, dismiss_mark, kbd, markdown, mbtn, verbatim};
 use super::prchip::{Line, MergeAct, Step};
 use super::questions::{Choice, Key, answered_there_line, sentence, there, unread};
@@ -593,7 +594,7 @@ impl Panel {
             .children(stake_word(d).map(|w| div().flex_none().font_weight(FontWeight::SEMIBOLD).text_color(rgb(ROSE)).child(w)))
             .child(div().flex_1())
             .child(self.hold_mark(d, cx))
-            .when(d.kind != Kind::Merge, |el| el.child(dismiss_mark(format!("dismiss-{}", d.id)).on_click(cx.listener(move |this, _, _, cx| this.dismiss_card(&d2, cx)))))
+            .when(d.kind != Kind::Merge, |el| el.child(dismiss_mark(format!("dismiss-{}", d.id)).on_click(cx.listener(move |this, ev, _, cx| if this.meant(ev) { this.dismiss_card(&d2, cx) }))))
             .into_any_element()
     }
 
@@ -855,8 +856,19 @@ impl Panel {
     /// its merge's last step. The second click of a double one was meant for
     /// what stood there before.
     fn takes_click(&mut self, d: &Decision, cx: &mut Context<Self>) -> bool {
-        let fresh = self.shown_face.as_ref().is_some_and(|(_, since)| !super::home::settled(since.elapsed().as_millis() as u64));
-        !fresh && self.as_drawn(&d.id, cx)
+        !self.fresh() && self.as_drawn(&d.id, cx)
+    }
+
+    /// The open card has offered what it shows for less than half a second.
+    pub(super) fn fresh(&self) -> bool {
+        self.shown_face.as_ref().is_some_and(|(_, since)| !super::home::settled(since.elapsed().as_millis() as u64))
+    }
+
+    /// Whether click `ev` is meant for the open card's button it came to:
+    /// its x, and every answer of a card in "As before". As `takes_click`,
+    /// and never the second click of a double one, however late it is handled.
+    pub(super) fn meant(&self, ev: &gpui::ClickEvent) -> bool {
+        ev.click_count() < 2 && !self.fresh()
     }
 
     /// The open card `id` still offers what was drawn of it.
@@ -867,7 +879,7 @@ impl Panel {
     }
 
     /// `offer_face` of `d` as it is now.
-    fn offer_of(&mut self, d: &Decision, cx: &mut Context<Self>) -> String {
+    pub(super) fn offer_of(&mut self, d: &Decision, cx: &mut Context<Self>) -> String {
         let set = if d.kind == Kind::Merge { None } else { self.set_of(d, cx) };
         let step = set.map_or(0, |s| self.step_of(&s));
         let lines = if d.kind == Kind::Merge { self.card_lines(d, cx) } else { vec![] };
@@ -990,7 +1002,7 @@ impl Panel {
                             .w_full()
                             .gap(px(6.0))
                             .items_center()
-                            .child(mbtn(format!("send-{id}"), if merge { "Ask for it" } else { "Send" }, false, None).on_click(cx.listener(move |this, _, _, cx| match &s2 {
+                            .child(mbtn(format!("send-{id}"), if merge { "Ask for it" } else { "Send" }, false, None).on_press(cx.listener(move |this, _, _, cx| match &s2 {
                                 _ if !this.takes_click(&d2, cx) => {}
                                 Some((set, t)) => this.commit(set, *t, cx),
                                 None => this.answer_words(&d2.id, cx),
@@ -1020,6 +1032,7 @@ impl Panel {
             out.push(
                 div()
                     .id(SharedString::from(format!("ticks-{id}")))
+                    .debug_selector(|| format!("ticks-{id}"))
                     .w_full()
                     .h(px(38.0))
                     .flex()
@@ -1033,7 +1046,7 @@ impl Panel {
                     .text_size(px(14.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(format!("{} {n} ticked", if last { "Send" } else { "Next, with" }))
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_press(cx.listener(move |this, _, _, cx| {
                         if this.takes_click(&d2, cx) {
                             this.commit(&s, t, cx);
                         }
@@ -1316,7 +1329,8 @@ impl Panel {
         self.tick_receipts(cx);
         let small = |id: String, text: &'static str| {
             div()
-                .id(SharedString::from(id))
+                .id(SharedString::from(id.clone()))
+                .debug_selector(|| id.clone())
                 .flex_none()
                 .px(px(9.0))
                 .rounded_full()
@@ -1338,11 +1352,11 @@ impl Panel {
                 .line_height(px(20.0))
                 .child(div().flex_none().font_weight(FontWeight::BOLD).text_color(rgb(DONE)).child("✓"))
                 .child(div().flex_1().min_w_0().truncate().text_color(g.text).child(l.said.clone()))
-                .when(l.open(now), |el| el.child(small(format!("take-back-{id}"), "Undo").on_click(cx.listener(move |this, _, _, cx| this.undo_answer(&id, cx)))))
+                .when(l.open(now), |el| el.child(small(format!("take-back-{id}"), "Undo").on_press(cx.listener(move |this, _, _, cx| this.undo_answer(&id, cx)))))
                 .children(l.rule.clone().map(|offer| {
                     small(format!("rule-{id2}"), "Always")
                         .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Make this answer a rule: the tower gives it by itself from now on").build(window, cx))
-                        .on_click(cx.listener(move |this, _, _, cx| this.make_rule(&id2, offer.clone(), cx)))
+                        .on_press(cx.listener(move |this, _, _, cx| this.make_rule(&id2, offer.clone(), cx)))
                 }))
                 .into_any_element(),
         )
