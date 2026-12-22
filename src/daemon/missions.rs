@@ -733,8 +733,8 @@ mod tests {
         Seen { space: space.into(), address: address.into(), name: address.into(), status: status.into(), ..Default::default() }
     }
 
-    /// 22 Dec: a space was ready the moment its one request was finished, though what counts as
-    /// done wasn't met. Driven, it is ready once each done-when is shown; one that was ready stays so.
+    /// A space is ready the moment its one request is finished, though what counts as
+    /// done isn't met. Driven, it is ready once each done-when is shown; one that was ready stays so.
     #[test]
     fn a_driven_space_is_ready_only_once_its_done_when_is_shown() {
         let mut s = spaces::Spaces::default();

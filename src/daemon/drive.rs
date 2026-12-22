@@ -1426,8 +1426,8 @@ pub(super) mod tests {
         (s, at)
     }
 
-    /// 22 Dec, the third look at #52: an order went out unread into a space
-    /// with no goal, or a new one, and a quarter of an hour after the note.
+    /// An order is read too in a space with no goal, or a new one, and a
+    /// quarter of an hour after the note.
     #[test]
     fn a_step_is_read_wherever_it_goes_and_however_late() {
         let (s, at) = on_its_note("read-anywhere");
@@ -1538,8 +1538,8 @@ pub(super) mod tests {
         assert!(s.d.judged("shop", "Write the tests", Some(false), at + 3_800_000).unwrap_err().contains("the user stopped this space"));
     }
 
-    /// 22 Dec, the fourth look at #52: with driving off a look took back what
-    /// a tower had handed out on a report, and told it that nothing is driven.
+    /// With driving off, a look takes back nothing a tower handed out on a
+    /// report, and doesn't tell it that nothing is driven.
     #[test]
     fn with_driving_off_nothing_is_noted_down_taken_back_or_told() {
         let mut s = Shop::new("off-is-main");
