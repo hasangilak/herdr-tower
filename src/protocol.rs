@@ -552,6 +552,12 @@ pub fn send(req: &Request) -> Result<Response> {
     send_within(req, wait_for(req))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// What a test's window sends to the tower, when it listens (`Some`): it says yes to all of it.
+    pub static SENT: std::cell::RefCell<Option<Vec<serde_json::Value>>> = const { std::cell::RefCell::new(None) };
+}
+
 /// How long an answer may take: typing a dialog's answers, a queue that
 /// reaches another machine, and a dispatch take longer than the rest.
 fn wait_for(req: &Request) -> Duration {
@@ -580,6 +586,11 @@ fn wait_for(req: &Request) -> Duration {
 }
 
 pub fn send_within(req: &Request, wait: Duration) -> Result<Response> {
+    #[cfg(test)]
+    if let Some(sent) = SENT.with_borrow_mut(|s| s.as_mut().map(|s| s.push(serde_json::to_value(req).unwrap_or_default()))) {
+        let () = sent;
+        return Ok(Response { ok: true, error: None, state: None });
+    }
     let path = config::socket_path();
     let mut stream = UnixStream::connect(&path)
         .with_context(|| format!("the tower's voice isn't running (no {}); start it with `tower up`", path.display()))?;

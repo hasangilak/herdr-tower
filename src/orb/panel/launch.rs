@@ -899,6 +899,11 @@ impl LaunchUi {
         format!("{what}:{}", self.id)
     }
 
+    #[cfg(test)]
+    pub(super) fn has_setups(&mut self, names: &[&str]) {
+        self.setups = Some(names.iter().map(|n| Setup { name: n.to_string(), ..Default::default() }).collect());
+    }
+
     /// The saved projects, once the tower was asked.
     pub(super) fn setups(&self) -> Option<&[Setup]> {
         self.setups.as_deref()

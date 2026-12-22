@@ -86,9 +86,12 @@ mod prchip;
 mod projects;
 mod questions;
 mod record;
+#[cfg(test)]
+mod replay;
 mod session;
 mod settings;
 mod space;
+mod still;
 mod talk;
 pub(crate) use talk::words_at;
 mod typed;
@@ -201,6 +204,8 @@ pub struct Panel {
     /// The open card's answers that are in view, by their number key: the
     /// keys answer no other (`card::marks_view`).
     in_view: card::InView,
+    /// Where its buttons stand, and since when: a press counts only on one that stood still.
+    still: still::Still,
     /// "As before": the merge question the open card shows (its first
     /// button), and since when: a yes counts only once it was there a while
     /// (`prchip::too_soon`).
@@ -433,6 +438,7 @@ impl Panel {
             merge_face: None,
             day: day::DayUi::default(),
             in_view: Default::default(),
+            still: Default::default(),
             keyed: None,
             receipt_tick: None,
             undoing: None,
@@ -930,9 +936,15 @@ impl Panel {
         let empty = self.text.read(cx).value().is_empty();
         let other = self.asks.other_focused(window, cx).is_some() || self.editing_goal(window, cx);
         let Some(n) = home::answer_key(&ev.keystroke.key, modified, empty, other) else { return };
-        let fresh = self.shown_face.as_ref().is_some_and(|(_, since)| !home::settled(since.elapsed().as_millis() as u64));
-        if self.keyed.is_some_and(|at| ev.is_held || at.elapsed() < Duration::from_millis(home::KEY_GAP_MS)) || (fresh && self.shown_open.is_some()) {
-            // Held, pressed twice, or meant for the card that was there a moment ago: no answer.
+        let counts = |this: &mut Self, cx: &mut Context<Self>| match this.key_counts(n, cx) {
+            Some(counts) => counts,
+            None => !(this.fresh() && this.shown_open.is_some()),
+        };
+        if self.keyed.is_some_and(|at| ev.is_held || at.elapsed() < Duration::from_millis(home::KEY_GAP_MS)) || !ev.is_held && !counts(self, cx) {
+            // Held, pressed twice, or meant for what was there a moment ago (`still`, which says so): no answer.
+            cx.stop_propagation();
+        } else if ev.is_held && self.has_key(n) {
+            // Held on after a press that didn't count: it isn't typed either.
             cx.stop_propagation();
         } else if !ev.is_held && self.press_number(n, cx) {
             self.keyed = Some(Instant::now());
@@ -962,6 +974,7 @@ impl Drop for Panel {
 impl Render for Panel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         super::drive::frame_begins();
+        self.still.begin();
         // Its selectable words are numbered from the top again (`talk::words`).
         talk::words_frame();
         // The message field is the input of the view showing: its own kept text.
@@ -1008,7 +1021,9 @@ impl Render for Panel {
             }))
             .drag_over::<ExternalPaths>(|style, _, _, _| style.border_color(rgba(0xffffffcc)).bg(rgba(0x8fb0d84d)))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| this.attach(paths.paths().to_vec(), window, cx)))
+            .child(self.still.watch())
             .child(body)
+            .children(self.still.said(self.shown_open.as_deref()))
             // Timed only while a test drives it (`drive`).
             .when(super::drive::file().is_some(), |el| el.child(gpui::canvas(|_, _, _| {}, |_, _, _, _| super::drive::frame_ends()).absolute().size_0()))
     }
