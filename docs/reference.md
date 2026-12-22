@@ -999,7 +999,8 @@ view, and the phone) asks the session itself without stopping it. A working
 Claude Code session gets the question as its own `/btw` side question: the
 daemon types it (as itself: typed as a session's message, `<hc from=…>`, it
 would be a queued prompt, not a command), reads the answer off the overlay,
-and closes the overlay with Esc only while it still shows (Esc on a working
+and closes the overlay with Esc, also when no answer came in time. It presses
+Esc only while the overlay stands at the bottom of the screen (Esc on a working
 session without it would stop its turn). Nothing of it enters the session's
 conversation. Any other session, or one whose answer doesn't show within
 90 s, is answered from its transcript, and says why. The question and the
