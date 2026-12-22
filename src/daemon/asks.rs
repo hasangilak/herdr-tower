@@ -3604,11 +3604,12 @@ mod tests {
     /// The session's turn is over with nobody's answer: its next one is the tower's note.
     fn goes_on(a: &Asks, session: &str) {
         a.seen(session, &Value::Null, &SessionStatus::parse("working"));
+        // Closed, and noted as answered there: only then can the note be said to be the tower's.
         for _ in 0..100 {
-            if !a.list().iter().any(|s| s.session == session) {
+            if a.inner.lock().unwrap().there.iter().any(|x| x.set.session == session && !x.recorded) {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            std::thread::sleep(std::time::Duration::from_millis(20));
         }
         a.typed_by_tower(session, None);
         std::thread::sleep(std::time::Duration::from_millis(1_800));
