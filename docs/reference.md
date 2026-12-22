@@ -590,7 +590,7 @@ off:
 [disk]
 note_under_gb = 20   # each space's tower hears of its sessions' biggest folders, once
 hold_under_gb = 10   # no session, reviewer or bug space opens by itself
-card_under_gb = 5    # you get one card
+card_under_gb = 5    # you get one card (earlier when a PR has waited 30 minutes for its reviewer)
 ```
 
 - **The note.** Only then are folders measured: in the background, at low
@@ -614,7 +614,11 @@ card_under_gb = 5    # you get one card
   task in the queue: once it could go, its space's tower hears of it one
   time, and `tower queue force <id>` opens it when you want it now. Each
   opens by itself once there is room.
-- **The card** closes by itself.
+- **The card** closes by itself. It is one card, and it comes before 5 GB
+  once a PR has waited 30 minutes for its reviewer because of the disk: it
+  says how many PRs wait. Those aren't told one by one. More of them, or
+  less than 5 GB, change its words. If you had put it away by then, it comes
+  back once when the disk is almost full.
 
 A stretch of little room ends a tenth above its limit (22 GB for the note),
 so a disk that swings around it isn't told of again and again, and a restart
