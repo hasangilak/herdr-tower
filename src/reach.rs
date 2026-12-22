@@ -959,8 +959,8 @@ mod tests {
         scan(&parse_diff(diff), pr, &[root.to_path_buf()]).dependents.iter().map(|d| format!("{} {} {}:{}", d.uses, d.repo, d.file, d.line)).collect()
     }
 
-    /// 22 Dec: a round's merge card said "removes left, used by … index.css:15 and 7 more". A program
-    /// that exports nothing, whose removed names are also words of a stylesheet, a sentence, a comment.
+    /// A program that exports nothing, and whose removed names are also words of a stylesheet, a
+    /// sentence and a comment: its merge card warned of all of them.
     #[test]
     fn a_program_that_exports_nothing_breaks_no_stylesheet_and_no_sentence() {
         let r = root("words");
