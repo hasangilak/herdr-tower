@@ -41,6 +41,7 @@ tower tell [decisions|results|everything]   # how much it tells you: what you mu
 tower tell --voice off|decisions|replies    # what it says out loud: nothing, a decision once and nothing else, or its answers too (the default)
 tower undo [<id>] [--force]         # take back what the tower just opened for you (a session, a launched space); tower acts lists what it opened and what it assumed
 tower decisions [--space <space>]   # what only you can decide, most pressing first; tower answer <id> --choice <n> | --other "…", tower dismiss <id>
+tower take-back <id> --why "…"       # a tower takes back its own raise that is moot; the record says who, when and why
 tower hold <id> [--reason "…"]      # on hold: listed under On hold, not counted or said, back when it changes or what it waits for is done
 tower unhold <id> [--why "…"]       # back to waiting for you: counted again, said once
 tower orb           # just the orb
@@ -147,7 +148,9 @@ the phone, or just telling the tower. It stays listed under On hold with
 your words but leaves the count and is never said, until it is updated (new
 commits or checks on its PR, its session raises or posts about it), a PR
 your words name merges (or one that reads as what you waited for), or you
-let it go (`tower unhold <id>`).
+let it go (`tower unhold <id>`). A tower or a session does these for you only
+on what you said to it since the card came up (`--user-said "<your words>"`
+when something else came in between); else the card stays yours.
 
 ### The floating panel
 
@@ -510,7 +513,11 @@ nothing between them: it sends the PR's session one short note per round
 shows the review on the PR's chip and the merge card ("Reviewing…",
 "Review: 2 critical, round 2", "Review: agreed"), and after three rounds
 without agreement puts it to you as one decision ("Side with the owner",
-"Side with the reviewer", "I'll look"), whose answer goes to both. Merging
+"Side with the reviewer", "I'll look"), whose answer goes to both. When the
+session stops and nobody touches what the reviewer found for a day (no
+commit, no word, no other report), that comes to you once, on one card
+("Have it fixed", "Close the PR", "Leave it"), gone as soon as somebody does.
+Merging
 stays yours: a review that isn't agreed is said on the merge card, never
 in the way. Agreed, the PR merged or closed, the space closed or its
 review turned off, the reviewer ends; the record stays (`tower review`).
@@ -523,26 +530,48 @@ the escalate list: secrets, infrastructure, deploys, auth, deleting data,
 money, new dependencies, security) or **Low risk**, with why. The real PR
 carries its prediction's score, read again on its own files, on its row of
 the merge card. With **auto-merge** on (Settings → Pull requests, `tower
-automerge on`; off unless you turn it on) the tower merges a low-risk PR
-into dev itself once its checks pass and its reviewer found nothing. A
-session that didn't say how it checked its PR is asked once, and the merge
-card waits up to ten minutes for its answer;
-anything that needs review, and every merge into main or prod, stays
-yours.
+automerge off` turns it off) the tower merges a PR into dev itself once its
+reviewer agrees and its CI passes. After an update that widens what it merges
+it asks you on a card first, and until you answer it merges no more than
+before. These stay yours: a database migration,
+secrets, money, mails or messages to customers, deleting data, a merge that by itself changes production or
+anything outside dev, a break nobody has adapted, a
+PR you hold (`tower pr hold <pr> "<words>"`, or Hold on its card; `tower pr
+go <pr>` lets it go), one with a check that failed or could have run and
+didn't, one with a check that disappeared from GitHub and wasn't back in
+fifteen minutes, one whose files GitHub doesn't list in full, and every merge
+into main or prod. The PR's reviewer says of each
+flag whether the change really does that, and why, before it agrees. A
+cleared one holds nothing, and neither does an auth change it checked itself
+(naming what), infrastructure or deploy code whose merge changes nothing
+outside dev, or a break that is adapted: when that is done in a PR of its
+own, the tower merges that one right before. After each of its merges the
+tower looks at dev. When a deploy or a check that passed before fails since
+then, the PR's session repairs it in a new PR, or the tower opens the one
+that reverts it (closed again when dev works or you say it is fine), and nothing else goes into that dev until it works
+(`tower dev`); after two hours you have a card. A session that didn't say how it checked its PR is asked once, and
+the merge waits for its answer, ten minutes from when it reads the question
+and half an hour at most; with none, the merge's record says so.
 
 **Every PR says how it is validated.** The plan gives each PR its checks
 (what each shows, the exact test, command or live step, the evidence it
 produces) and the edge cases each check covers, shown beside its score. The
-PR's session reports each check with its evidence (`tower validate`); what
-it doesn't report counts as not run. A PR whose planned checks haven't all
-passed is never merged by the tower, and its merge card says which are
-missing. A PR found before the planner predicted it (a follow-up opened
+PR's session, or its reviewer, reports each check with its evidence (`tower
+validate`; from any other session it is refused); what it doesn't report
+counts as not run. A PR with a check that failed or
+wasn't run is never merged by the tower, and its merge card says which are
+missing. A check that only dev can show, once the PR is merged and deployed
+there, is `after-merge`, with "only dev has …" and what that is (a test, a
+build or a type check never is): it doesn't hold the merge, and once dev has the PR
+the tower asks the session to run it there and report. If it fails, the
+session fixes it or reverts the PR. A tool pointed at dev (`--target dev`)
+runs from the branch, before the merge, when it only reads there. A PR found before the planner predicted it (a follow-up opened
 while the plan is revised) takes the prediction a later revision adds for
 it, when that prediction's words name it (`web #11`) and its title fits; a
 prediction another PR has is never given to a second one. A PR that took
 the wrong prediction says which it is: `tower validate <pr> --predicted
 p3:2` (one another PR has is refused; `tower plan remap <plan> <n> <pr>`
-moves it).
+moves it: a tower's or yours, not a session's).
 
 **Every PR is checked for what it breaks.** The tower reads each PR's diff,
 finds what it removes, renames or changes that others use (functions,
@@ -550,7 +579,8 @@ API routes and fields, DB columns, events, config keys, shared types) and
 searches every repo under ~/Work for who uses them. Anything it would break
 makes it "Needs review: a breaking change", with a warning that names what
 breaks and who uses it (repo, file, function); the reviewer checks the
-dependents' builds and tests too. Nothing depends on it: it says so.
+dependents' builds and tests too, and only the reviewer can say that nothing
+breaks after all. Nothing depends on it: it says so.
 
 **Every space has a release track.** Per repo, each of its PRs open,
 merged into dev, on dev (deployed) or on prod, with when, and each release
@@ -1322,6 +1352,9 @@ tower missions                       # every open space as a mission: goal, stat
 tower spaces [--all]                 # every space: focus, goal, state, unread news, sessions (--all: archived and closed ones too)
 tower space goal <space> ["<goal>"] [--done-when "<…>"] [--by you]   # what a space is for and what counts as done (no goal: shows it; "": clears it)
 tower space goal-request <space> "<words>" [--dry-run]   # weigh words as your request there: the goal follows when they add scope
+tower drive on|off|status [<space>]  # the tower drives each space with a goal until it is met (off until you switch it on); how each stands, and what holds it
+tower drive stop <space> "<your words>" | go <space>   # not this one, until you say go (what still waits there is taken back)
+tower drive met <space> <number> "<evidence>" | done <space> "<one line>" | wait <space>   # its tower's answers: a done-when is shown, the goal is met, all that is left waits for you
 tower space standing <space> on|off  # a space you keep: never ready, never closed by the tower, no worktrees
 tower space report <space> "<text>"  # its closing report (the brain writes it when the space is ready)
 tower space close <space> [--force]  # end its sessions, remove its clean worktrees, archive it
@@ -1331,6 +1364,12 @@ tower space review <space> on|off    # whether the PRs its sessions open get a r
 tower review [list] | show <pr> [--json]   # the PRs' reviews: who reviews which PR, its rounds, where it stands (reviews.json)
 tower review report <pr> --critical <n> "…" | agree <pr> ["…"]   # the reviewer's word: a round's critical issues, or agreement (it ends then)
 tower review fixed <pr> "…"          # the PR's own session: it fixed what was critical (optional: the next report is what counts)
+tower review flag <pr> <kind> clear|real "…"   # the reviewer: whether the change really does what was flagged, and why (auth, security: or checked; infrastructure, deploy: or dev-only)
+tower impact <pr> clean|breaks "…"   # the reviewer: whether what uses it still works, each repo by name (anyone may report a break)
+tower impact <pr> adapted --by <pr> "…"   # it does once that PR is in: the tower merges that one right before
+tower dev [status] | ok <repo>[#<pr>] "…"   # whether the devs the tower merged into still work, and since when one is held; ok: what fails there needs no repair (yours, or a space's tower's)
+tower review holds <pr> <check> "…"  # the reviewer: a check left for dev can run before the merge, and how; it holds the merge again
+tower pr hold <pr> ["…"] | go <pr>   # a PR's merge waits for you, until you say go
 tower thread [<space>] [-n 50]       # what the sessions of a space wrote to each other
 tower raise <t> --why <kind> "<the decision>" [--options '[…]']   # put a decision to the user (the brain does this)
 tower receipt [--agenda <id>] "…"    # the one line for a finished request (the brain does this)
@@ -1579,6 +1618,9 @@ for **Herdr Core**, because the voice runs in a Herdr terminal.
   `HERDER_TOWER_STATE` path for its socket, `HERDER_TOWER_DATA`, and
   `HERDER_TOWER_BRAIN` naming a terminal that doesn't exist) handles only
   test sessions, so the two never answer, announce or report the same one.
+  It starts no brains, unless `HERDER_TOWER_TEST_BRAINS=1`: then each of
+  its test spaces gets a tower of its own, run from its own
+  `HERDER_TOWER_HOME` and told its state, data and binary.
   Give it a config with `talk_key = "off"`, `[lan] enabled = false` and the
   alerts off. Commands that make or close spaces and worktrees (`tower
   launch`, `tower start --space`, `tower space close`) can be tried against

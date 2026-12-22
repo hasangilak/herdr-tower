@@ -1109,7 +1109,8 @@ impl Panel {
         for a in self.card_answers(d, cx).into_iter().filter(|a| a.why.chars().count() > 90) {
             out.push(detail(if a.pick { "The pick" } else { "Or" }, format!("{}: {}", a.label, a.why)));
         }
-        let auto_on = self.tower.read(cx).s("auto_merge").as_bool().unwrap_or(false);
+        let auto = |k: &str| self.tower.read(cx).s(k).as_bool().unwrap_or(false);
+        let reach = crate::prscore::Reach::of(auto("auto_merge"), auto("auto_merge_asked"));
         for l in lines {
             let many = lines.len() > 1;
             if many {
@@ -1121,7 +1122,7 @@ impl Panel {
             out.extend(l.score().map(|(line, _)| detail("Risk", sentence(&crate::prscore::short(&line)))));
             out.extend(l.pr.validation.as_ref().filter(|v| !v.checks.is_empty()).map(|v| detail("Tests", tests_line(v))));
             out.extend(l.impact().map(|(line, _)| detail("Affects", sentence(&line))));
-            out.extend(crate::prscore::auto_line(&l.pr, auto_on).map(|line| detail("Merging", sentence(&line))));
+            out.extend(crate::prscore::auto_line(&l.pr, reach).map(|line| detail("Merging", sentence(&line))));
             if let Some(b) = l.pr.body.as_deref().filter(|b| !b.trim().is_empty()) {
                 out.push(markdown(&l.key, b));
             }

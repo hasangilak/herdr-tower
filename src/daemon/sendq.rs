@@ -1254,7 +1254,19 @@ impl SendQueue {
             }
             ready
         };
+        let fresh = self.fresh.lock().unwrap_or_else(|e| e.into_inner()).clone();
         for item in ready {
+            // (A drive's: stopped meanwhile?)
+            if let (Some(k), Some(f)) = (&item.key, &fresh)
+                && let Fresh::Drop(why) = f(k, "")
+            {
+                let mut b = self.lock();
+                b.items.retain(|i| i.id != item.id);
+                b.cancelled.insert(item.id);
+                let _ = self.save(&b);
+                eprintln!("[queue] #{} not started: {why}", item.id);
+                continue;
+            }
             let result = h.start(&item.start);
             let mut b = self.lock();
             let now = crate::history::now_ms();
@@ -1353,6 +1365,15 @@ impl SendQueue {
     /// The delivery `id` was typed in while its session worked (it reads it when that turn ends).
     pub fn typed_while_working(&self, id: u64) -> bool {
         self.lock().delivered.iter().any(|d| d.id == id && d.busy)
+    }
+
+    /// `id` is looked at again as it goes in, as `key` (`on_send`).
+    pub fn set_key(&self, id: u64, key: &str) {
+        let mut b = self.lock();
+        if let Some(i) = b.items.iter_mut().find(|i| i.id == id) {
+            i.key = Some(key.to_string());
+            let _ = self.save(&b);
+        }
     }
 
     /// Takes one out by hand (the only way one leaves undelivered).
@@ -2089,6 +2110,19 @@ pub fn waiting_counts() -> BTreeMap<String, usize> {
 /// What waits for each session, in order (sessions to start aside).
 pub fn waiting_lines() -> BTreeMap<String, Vec<super::state::WaitingLine>> {
     RUNNING.get().map(|q| q.lock().lines()).unwrap_or_default()
+}
+
+/// Takes these out, unless they are going in right now: what each was, "to web: …".
+pub fn take_back(ids: &[u64]) -> Vec<String> {
+    let Some(q) = RUNNING.get() else { return vec![] };
+    ids.iter().filter_map(|id| q.cancel(*id).ok()).map(|i| format!("to {}: {}", i.name, i.text)).collect()
+}
+
+/// Those of them that still wait.
+pub fn still_queued(ids: &[u64]) -> Vec<u64> {
+    let Some(q) = RUNNING.get() else { return vec![] };
+    let b = q.lock();
+    ids.iter().copied().filter(|id| b.items.iter().any(|i| i.id == *id)).collect()
 }
 
 pub fn wire(w: Wiring) {
@@ -3224,6 +3258,45 @@ mod tests {
         assert!(items.iter().any(|i| i.id == work && i.parked == Some(ParkWhy::Gone)));
         assert!(items.iter().any(|i| i.quiet && i.session == "t1" && i.text.contains("Your message to t2-name (t2) was not delivered")));
         assert_eq!(h.peers().len(), 1);
+    }
+
+    /// 19 Dec: a PR's session was asked how it validated it while it worked;
+    /// its ten minutes ran out in the queue. They start as it goes in, and it
+    /// isn't put at all once the PR is merged.
+    #[test]
+    fn the_validation_question_starts_its_clock_as_it_goes_in() {
+        let ask = |tag: &str, n: u64, status: &str| {
+            let (h, (q, dir)) = (Fake::default(), queue());
+            h.set("t7", status);
+            let (gh, prs, _) = super::super::automerge::tests::unplanned(tag, n, "dev", &["src/Cart.tsx"]);
+            let p = prs.clone();
+            q.on_send(Arc::new(move |k: &str, _: &str| super::super::fresh_ask(&p, k)));
+            q.add_keyed_note_with(&h, "t7", "how did you validate it?", &format!("{}o/app#{n}", crate::prs::ASK_KEY)).unwrap();
+            (h, q, prs, gh, dir)
+        };
+        let told = |prs: &crate::prs::Prs, n: u64| prs.get(&format!("o/app#{n}")).unwrap().validation_told_ms;
+        let (h, q, prs, _, _dir) = ask("ask-busy", 21, "working");
+        q.tick(&h);
+        assert_eq!((h.sent().len(), told(&prs, 21)), (0, 0), "it works: not read yet");
+        h.set("t7", "done");
+        q.tick(&h);
+        q.tick(&h);
+        assert_eq!(h.sent().len(), 1);
+        let at = told(&prs, 21);
+        assert!(at > 0);
+        // Its asking, noted after a free session has read it, keeps when that was.
+        prs.ask_validation("o/app#21");
+        assert_eq!(told(&prs, 21), at);
+
+        // Merged while it waited: dropped.
+        let (h, q, prs, gh, _dir) = ask("ask-merged", 22, "working");
+        crate::prs::tests::serve(&gh, 22, "MERGED", serde_json::json!([]), "h1");
+        prs.poll("o/app#22");
+        assert_eq!(prs.get("o/app#22").unwrap().state, "merged");
+        h.set("t7", "done");
+        q.tick(&h);
+        q.tick(&h);
+        assert!(h.sent().is_empty() && q.lock().items.is_empty(), "{:?}", h.sent());
     }
 
     /// 26 Nov (a launched film space): the bug rule, queued as a note

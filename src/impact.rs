@@ -26,8 +26,8 @@
 //! name under `internal/` used from another repo (Go lets only its own
 //! module import it), and a local variable (Go's `x := …`), which isn't a
 //! field at all. And a clean check made at the PR's head (`tower impact
-//! <pr> clean "…"`) clears what the search by name found; a break someone
-//! reported stands.
+//! <pr> clean "…"`, its reviewer's alone to say) clears what the search by
+//! name found; a break someone reported stands.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -101,8 +101,11 @@ impl Dependent {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Report {
-    /// `breaks` or `clean`.
+    /// `breaks`, `clean`, or `adapted` (nothing that uses it breaks once the PRs `with` are in).
     pub verdict: String,
+    /// `adapted`: those PRs (`owner/repo#12`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub with: Vec<String>,
     pub text: String,
     pub by: String,
     pub at_ms: u64,
@@ -149,11 +152,15 @@ pub struct Impact {
     /// The rules it was found by (`RULES`; 0: before they were counted).
     #[serde(default)]
     pub rules: u32,
+    /// Nothing was searched: GitHub gives no diff of a change this large. Its
+    /// merge is the user's (`prscore::UNLISTED`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub too_large: bool,
 }
 
 impl Default for Impact {
     fn default() -> Self {
-        Impact { repo: String::new(), things: vec![], dependents: vec![], searched: vec![], reports: vec![], sha: String::new(), checked_ms: 0, rules: RULES }
+        Impact { repo: String::new(), things: vec![], dependents: vec![], searched: vec![], reports: vec![], sha: String::new(), checked_ms: 0, rules: RULES, too_large: false }
     }
 }
 
@@ -176,10 +183,33 @@ impl Impact {
         if self.cleared().is_some() { &[] } else { &self.dependents }
     }
 
+    /// Its reviewer's word at the head commit the search read that other PRs
+    /// adapt what it breaks, when that is the latest.
+    pub fn adapted(&self) -> Option<&Report> {
+        self.reports.last().filter(|r| r.verdict == "adapted" && !self.sha.is_empty() && r.sha == self.sha)
+    }
+
+    /// The repos the search named that `text` says nothing of, and that none
+    /// of the PRs `with` is in: how those stand is still to be said. Not
+    /// `own`, the PR's repo itself: its CI compiles that.
+    pub fn unsaid(&self, own: &str, text: &str, with: &[String]) -> Vec<String> {
+        let own = own.rsplit('/').next().unwrap_or("").to_lowercase();
+        let text = text.to_lowercase();
+        let mut out: Vec<String> = vec![];
+        for d in self.counted() {
+            let r = d.repo.to_lowercase();
+            let adapts = with.iter().filter_map(|k| k.rsplit_once('#')).any(|(repo, _)| repo.rsplit('/').next().is_some_and(|n| n.eq_ignore_ascii_case(&r)));
+            if r != own && !adapts && !text.contains(&r) && !out.contains(&d.repo) {
+                out.push(d.repo.clone());
+            }
+        }
+        out
+    }
+
     /// Something outside uses what it changes (and no clean check at its
     /// head cleared that), or a break was reported.
     pub fn breaks(&self) -> bool {
-        !self.counted().is_empty() || self.reports.iter().any(|r| r.verdict == "breaks")
+        !self.counted().is_empty() || self.adapted().is_some() || self.reports.iter().any(|r| r.verdict == "breaks")
     }
 
     /// Why a clean check given doesn't clear it, while it still breaks:
@@ -225,6 +255,9 @@ impl Impact {
             })
             .collect();
         out.extend(self.reports.iter().filter(|r| r.verdict == "breaks").map(|r| r.text.clone()));
+        if out.is_empty() {
+            out.extend(self.adapted().map(|r| r.text.clone()));
+        }
         out
     }
 
@@ -236,7 +269,14 @@ impl Impact {
             if breaking.len() > 2 {
                 s += &format!("; and {} more", breaking.len() - 2);
             }
+            if let Some(r) = self.adapted() {
+                s += &format!("; adapted by {}, to go in first", r.with.join(" and "));
+            }
             return s;
+        }
+        if self.too_large {
+            let said = self.reports.last().map(|r| format!("; checked: {}", r.text)).unwrap_or_default();
+            return format!("Not searched for who depends on it: GitHub gives no diff of a change this large{said}");
         }
         // What the search by name found, cleared by a clean check at its head.
         if let Some(r) = self.cleared().filter(|_| !self.dependents.is_empty()) {
@@ -285,13 +325,14 @@ impl Impact {
         let verdict = match verdict.trim().to_lowercase().as_str() {
             "breaks" | "break" | "broken" => "breaks",
             "clean" | "none" | "ok" => "clean",
-            v => anyhow::bail!("a report is breaks or clean, not {v:?}"),
+            "adapted" => "adapted",
+            v => anyhow::bail!("a report is breaks, clean or adapted, not {v:?}"),
         };
         let text = text.trim();
         if text.is_empty() {
             anyhow::bail!("say what: breaks \"<what breaks, and who uses it: repo, file, function>\", clean \"<what you compiled, type-checked or ran>\"");
         }
-        self.reports.push(Report { verdict: verdict.into(), text: text.chars().take(600).collect(), by: by.into(), at_ms: now, sha: sha.into() });
+        self.reports.push(Report { with: vec![], verdict: verdict.into(), text: text.chars().take(600).collect(), by: by.into(), at_ms: now, sha: sha.into() });
         Ok(())
     }
 }
@@ -916,10 +957,25 @@ pub fn fetch_diff(bin: &Path, repo: &str, number: u64) -> anyhow::Result<String>
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// GitHub's refusal of a diff over its limits (300 files, 20,000 lines): "HTTP
+/// 406: Sorry, the diff exceeded the maximum number of files (300)". It stays
+/// so at that commit; any other failure may be over at the next look.
+pub fn refused(says: &str) -> bool {
+    let says = says.to_lowercase();
+    ["http 406", "too_large", "too large", "exceeded the maximum"].iter().any(|w| says.contains(w))
+}
+
 /// What depends on a real PR's changes at `sha` (its diff from GitHub).
+/// `too_large`: GitHub refuses that diff for good.
 pub fn of_pr(bin: &Path, repo: &str, number: u64, sha: &str, roots: &[PathBuf]) -> anyhow::Result<Impact> {
-    let diff = fetch_diff(bin, repo, number)?;
-    let mut i = scan(&parse_diff(&diff), repo, roots);
+    let mut i = match fetch_diff(bin, repo, number) {
+        Ok(diff) => scan(&parse_diff(&diff), repo, roots),
+        Err(e) if refused(&e.to_string()) => {
+            eprintln!("[impact] {repo}#{number}: {e:#}");
+            Impact { too_large: true, ..Default::default() }
+        }
+        Err(e) => return Err(e),
+    };
     i.sha = sha.to_string();
     i.checked_ms = crate::history::now_ms();
     Ok(i)
@@ -1159,7 +1215,7 @@ diff --git a/src/api/messages.ts b/src/api/messages.ts
         let found = i.dependents.len();
         assert!(i.breaks() && found == 5 && i.uncleared("h2").is_none(), "no clean check given, nothing to explain: {found}");
         // Recorded before the tower kept the commit a check is made at: clears nothing, and says so.
-        i.reports.push(Report { verdict: "clean".into(), text: "tsc in shop-web".into(), by: "t9".into(), at_ms: 1, sha: String::new() });
+        i.reports.push(Report { verdict: "clean".into(), text: "tsc in shop-web".into(), by: "t9".into(), at_ms: 1, sha: String::new(), ..Default::default() });
         assert!(i.breaks());
         assert_eq!(
             i.uncleared("h2").unwrap(),

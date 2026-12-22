@@ -1877,7 +1877,7 @@ fn cap_cmd(set: CapSet) -> Result<Value> {
     if ints.iter().any(|(_, v)| v.is_some()) || memory.is_some() {
         config::Config::write_default_if_missing()?;
         let path = config::config_file();
-        let mut text = std::fs::read_to_string(&path).unwrap_or_default();
+        let mut text = config::read_text(&path)?;
         for (key, v) in ints {
             if let Some(n) = v {
                 text = config::with_table_key(&text, "findings", key, &n.to_string());
@@ -1889,7 +1889,7 @@ fn cap_cmd(set: CapSet) -> Result<Value> {
         if let Err(e) = config::Config::from_text(&text) {
             bail!("config.toml wouldn't read after that change, so it is left as it is: {e}");
         }
-        std::fs::write(&path, text)?;
+        config::write_text(&path, &text)?;
     }
     let c = config::Config::load()?.findings;
     let b = load_from(&path());
@@ -2016,6 +2016,10 @@ pub fn cmd(a: Args) -> Result<()> {
         // The user's: no bug space opens by itself while it is paused.
         "pause" | "play" | "resume" => {
             let on = a.action == "pause";
+            // Started again by the user's word only: a tower on a note of its own (driving a space, say) may not, nor a session.
+            if !on && let Err(e) = crate::users_word(crate::peers::giver()) {
+                bail!("the user paused the bug queue, and it starts again on their word only. {e}");
+            }
             let changed = update_at(&path(), |b| set_paused(b, on, now));
             let b = load_from(&path());
             let n = line(&b).len();

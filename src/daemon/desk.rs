@@ -58,7 +58,7 @@ impl Tower for Daemon {
     }
 
     fn hold(&self, id: &str, words: &str, unhold: bool, by: &str) -> Result<Value, Refused> {
-        self.decisions.hold_with(id, words, unhold, by)
+        self.hold_decision(id, words, unhold, by)
     }
 
     fn missions(&self) -> Value {

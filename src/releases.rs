@@ -148,6 +148,9 @@ pub struct RepoTrack {
     pub releases: Vec<Release>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deployed: Option<Deployed>,
+    /// Its dev is broken by a merge of the tower's, which merges nothing but the repair into it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub held: Option<crate::dev_health::Hold>,
 }
 
 /// A space's release track.
@@ -255,7 +258,7 @@ pub fn track(space: &str, prs: &[Pr], releases: &[ReleasePr], deployed: &BTreeMa
         releases.reverse();
         // A landed release that carried nothing of this space isn't the space's.
         releases.retain(|r| r.state != "merged" || !r.carried.is_empty());
-        out.repos.push(RepoTrack { repo, dev, prod, changes, releases, deployed: dep });
+        out.repos.push(RepoTrack { repo, dev, prod, changes, releases, deployed: dep, held: None });
     }
     out
 }
@@ -286,7 +289,8 @@ impl RepoTrack {
     /// change that skipped dev.
     pub fn lines(&self, now: u64) -> Vec<String> {
         let nums = |list: &[u64]| list.iter().map(|n| format!("#{n}")).collect::<Vec<_>>().join(", ");
-        let mut out: Vec<String> = self.on_prod().into_iter().map(|(at, list)| format!("On {} since {}: {}", self.prod, when(at, now), nums(&list))).collect();
+        let mut out: Vec<String> = self.held.iter().map(|h| h.line(&self.dev, now)).collect();
+        out.extend(self.on_prod().into_iter().map(|(at, list)| format!("On {} since {}: {}", self.prod, when(at, now), nums(&list))));
         let dev: Vec<u64> = self.on_dev_not_prod().iter().map(|c| c.number).collect();
         if !dev.is_empty() {
             out.push(format!("On {}, not on {}: {}", self.dev, self.prod, nums(&dev)));
@@ -352,6 +356,9 @@ impl Track {
         }
         if open > 0 && parts.is_empty() {
             parts.push(format!("{open} PR{} open", if open == 1 { "" } else { "s" }));
+        }
+        if let Some((r, h)) = self.repos.iter().filter_map(|r| Some((r, r.held.as_ref()?))).min_by_key(|(_, h)| h.since_ms) {
+            parts.push(format!("{} held since {}", r.dev, when(h.since_ms, now)));
         }
         parts.join(" · ")
     }
@@ -580,6 +587,13 @@ pub(crate) mod tests {
         assert!(lines.contains(&"#850 went to main without dev first, against the dev-then-prod rule".to_string()), "{lines:?}");
         assert!(lines.contains(&"On dev, not on main: #829".to_string()), "{lines:?}");
         assert_eq!(t.summary(now), format!("prod {} · 1 on dev", when(now - 5 * MIN, now)));
+        // Its dev is held: first of all, and in the summary.
+        let mut held = t.clone();
+        held.repos[0].held = Some(crate::dev_health::Hold { since_ms: now - 10 * MIN, why: "#829 broke it (Deploy fails)".into() });
+        let at = when(now - 10 * MIN, now);
+        assert_eq!(held.view(now)["repos"][0]["lines"][0], format!("dev has been held since {at}, because #829 broke it (Deploy fails)"));
+        assert_eq!(held.summary(now), format!("{} · dev held since {at}", t.summary(now)));
+        assert_eq!(held.repos[0].lines(now)[1..], lines[..]);
         // Another space's PRs aren't this one's.
         assert!(track("other", &prs, &[], &BTreeMap::new(), &g, now).repos.is_empty());
     }

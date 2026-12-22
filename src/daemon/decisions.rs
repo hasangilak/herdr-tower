@@ -81,6 +81,8 @@ pub struct Decisions {
     presses: Arc<Mutex<crate::pressed::Presses>>,
     /// Since when each open decision offers just these answers (`pressed::now`); none: since before this run.
     offers: Arc<Mutex<std::collections::HashMap<String, u64>>>,
+    /// The same by the clock on the wall, for what the user said (`asked_since`); a hold's end doesn't move it.
+    asked: Arc<Mutex<std::collections::HashMap<String, u64>>>,
 }
 
 /// What a decision offers to press: its question, and its answers in their order.
@@ -108,6 +110,7 @@ impl Decisions {
             tell_on_card: Arc::default(),
             presses: Arc::default(),
             offers: Arc::default(),
+            asked: Arc::default(),
         }
     }
 
@@ -189,6 +192,13 @@ impl Decisions {
     /// Changes the book, keeps it, and publishes the queue as it stands
     /// now. The book is held until the state has it, so two changes at once
     /// never leave the older queue in the state.
+    /// Something kept with a card that shows nowhere.
+    pub fn keep(&self, f: impl FnOnce(&mut Book)) {
+        let mut b = lock(&self.book);
+        f(&mut b);
+        self.save(&b);
+    }
+
     fn change<R>(&self, f: impl FnOnce(&mut Book, u64) -> R) -> R {
         let now = crate::history::now_ms();
         let (r, back, review_held) = {
@@ -206,6 +216,13 @@ impl Decisions {
                 for d in &b.open {
                     if before.open.iter().find(|o| o.id == d.id).is_none_or(|o| offer(o) != offer(d) || (o.held() && !d.held())) {
                         offers.insert(d.id.clone(), crate::pressed::now());
+                    }
+                }
+                let mut asked = lock(&self.asked);
+                asked.retain(|id, _| b.open.iter().any(|d| d.id == *id));
+                for d in &b.open {
+                    if before.open.iter().find(|o| o.id == d.id).is_none_or(|o| offer(o) != offer(d)) {
+                        asked.insert(d.id.clone(), now);
                     }
                 }
             }
@@ -277,6 +294,15 @@ impl Decisions {
     /// How a decision that comes back from hold is said (the daemon's).
     pub fn on_back(&self, say: impl Fn(&Decision, &str) + Send + Sync + 'static) {
         let _ = self.back.set(Box::new(say));
+    }
+
+    /// Since when the open decision `id` asks what it asks now, with these
+    /// answers, and since when it is on hold (else the same). None: it isn't open.
+    pub fn asked_since(&self, id: &str) -> Option<(u64, u64)> {
+        let d = self.get(id).filter(|d| d.closed_ms.is_none())?;
+        let before_this_run = d.first_ms.max(d.again.as_ref().map_or(0, |a| a.at_ms));
+        let since = lock(&self.asked).get(id).copied().unwrap_or(before_this_run);
+        Some((since, d.hold.as_ref().map_or(since, |h| h.since_ms)))
     }
 
     /// Puts `id` on hold (`reason`: the user's words, may be empty; `by`:
@@ -450,6 +476,13 @@ impl Decisions {
 
     pub fn open_merges(&self) -> Vec<(String, Option<String>, Vec<(String, u64)>)> {
         lock(&self.book).open.iter().filter(|d| d.kind == decisions::Kind::Merge).map(|d| (d.id.clone(), d.space.clone(), d.prs.iter().map(|p| (p.repo.clone(), p.number)).collect())).collect()
+    }
+
+    /// What waits for the user in `space`, or on a session of it (`here`):
+    /// each open decision's id and title, those on hold too.
+    pub fn waiting_in(&self, space: &str, here: &[&str]) -> Vec<(String, String)> {
+        let b = lock(&self.book);
+        b.open.iter().filter(|d| d.in_space(space) || d.sessions.iter().any(|w| here.contains(&w.address.as_str()))).map(|d| (d.id.clone(), d.title.clone())).collect()
     }
 
     /// `tower raise`: the decision it is, as it stands, and whether the user
@@ -810,10 +843,33 @@ impl Decisions {
         }
     }
 
+    /// What it asked needs no answer any more (`crate::drive`: the space went on): over,
+    /// with why, and no answer of the user's. (Closed already: nothing.)
+    pub fn over(&self, id: &str, why: &str) {
+        if let Some(d) = self.change(|b, now| b.over(id, why, now)) {
+            eprintln!("[decisions] {id}: {why}");
+            record(&d);
+        }
+    }
+
     /// The user dismissed it.
     pub fn dismiss(&self, id: &str) -> Result<Decision> {
         let d = self.change(|b, now| b.dismiss(id, now))?;
         eprintln!("[decisions] {id} dismissed: {}", d.title);
+        record(&d);
+        Ok(d)
+    }
+
+    /// `who` raised it, new or `joined` to an open one (`Book::take_back` goes by it).
+    pub fn note_raiser(&self, id: &str, who: &str, joined: bool) {
+        self.change(|b, _| b.note_raiser(id, who, joined));
+    }
+
+    /// The tower `who` takes back its own raise, because `why`: written down
+    /// with both, and no session hears of it.
+    pub fn take_back_raise(&self, id: &str, who: &str, why: &str) -> Result<Decision, String> {
+        let d = self.change(|b, now| b.take_back(id, who, why, now))?;
+        eprintln!("[decisions] {id} taken back by {who}: {} ({})", d.title, d.answer);
         record(&d);
         Ok(d)
     }
@@ -1221,6 +1277,14 @@ impl Decisions {
                 self.answered(id, &label);
                 Ok(json!({ "ok": true, "id": id, "state": "answered", "answer": label }))
             }
+            Act::AutoMerge { on, label } => {
+                // (Written before the card closes: one that couldn't be stays to be tried again.)
+                if let Err(e) = crate::config::set_auto_merge(&crate::config::config_file(), on) {
+                    return Err(Refused::Failed(format!("{e:#}")));
+                }
+                self.answered(id, &label);
+                Ok(json!({ "ok": true, "id": id, "state": "answered", "answer": label, "auto_merge": on }))
+            }
             Act::ClaudeCode { look: false, .. } => match self.dismiss(id) {
                 Ok(d) => Ok(json!({ "ok": true, "id": id, "state": d.state.word() })),
                 Err(e) => Err(Refused::Failed(format!("{e:#}"))),
@@ -1345,6 +1409,12 @@ impl Decisions {
     pub fn offer_claude_code(&self, version: &str, card: crate::failover::Card) -> Option<(String, bool)> {
         let key = format!("{}{}", decisions::CLAUDE_CODE_KEY, version.trim());
         self.offer_own(&key, Some(card), "claude-code", "Claude Code changed what the tower reads", |b, c, now| b.claude_code(version, c?, now))
+    }
+
+    /// What auto-merge covers since it is wider (`super::automerge::say_wider`): its card's id.
+    /// None: said in Settings or by command, so an open card stops.
+    pub fn offer_auto_merge(&self, card: Option<crate::failover::Card>) -> Option<String> {
+        self.offer_own(decisions::AUTO_MERGE_KEY, card, "auto-merge", "what auto-merge covers now", |b, c, now| b.auto_merge_wider(c, now)).map(|(id, _)| id)
     }
 
     /// A card of the tower's own (`key`), changed only when its words or options did.
@@ -1511,6 +1581,21 @@ mod tests {
         }
     }
 
+    /// The record says who took a raise back, and why; the user's queue has it no more.
+    #[test]
+    fn a_raise_taken_back_is_written_down_with_who_and_why() {
+        let s = shared();
+        let d = Decisions::telling(s.clone(), || Level::Decisions);
+        let id = d.raise(raise("Shop", "t1", "Tabs or a sidebar?")).0.id;
+        d.note_raiser(&id, "tower-shop", false);
+        assert!(d.take_back_raise(&id, "tower", "it is moot").is_err());
+        assert_eq!(s.get().decisions_count, 1);
+        let over = d.take_back_raise(&id, "tower-shop", "the page was dropped").unwrap();
+        assert_eq!((s.get().decisions_count, s.get().decisions.len()), (0, 0));
+        let e = entry_of(&over);
+        assert_eq!((e.source.as_deref(), e.status.as_deref(), e.text.as_str()), (Some("tower-shop"), Some("stopped"), "Tabs or a sidebar? -> taken back: the page was dropped"));
+    }
+
     /// 26 Nov: the user answered a session's own question on its card; the
     /// card a brain raised about the same session closes with that answer,
     /// and says where it was given.
@@ -1650,6 +1735,47 @@ mod tests {
             found_ms: 1_000,
             ..Default::default()
         }
+    }
+
+    /// Since when a card asks what it asks now: what the user said before
+    /// that is no answer to it. It moves with its question or its answers and
+    /// when it is asked again, not with a hold.
+    #[test]
+    fn a_card_says_since_when_it_asks_what_it_asks() {
+        let d = Decisions::telling(shared(), || Level::Decisions);
+        let wait = || std::thread::sleep(std::time::Duration::from_millis(4));
+        let since = |id: &str| d.asked_since(id).map(|s| s.0);
+        let t0 = crate::history::now_ms();
+        let (r, ..) = d.raise(raise("Shop", "t1", "Ship the release?"));
+        let up = since(&r.id).unwrap();
+        assert!(up >= t0);
+        wait();
+        d.refresh();
+        d.hold(&r.id, "not now", "tower-shop").unwrap();
+        let (still, held) = d.asked_since(&r.id).unwrap();
+        assert!(still == up && held > up);
+        d.unhold(&r.id, "").unwrap();
+        assert_eq!(d.asked_since(&r.id), Some((up, up)));
+        wait();
+        // Other answers under the same card.
+        d.change(|b, _| b.open.iter_mut().find(|x| x.id == r.id).unwrap().options.push(crate::decisions::Opt { label: "Only to staging".into(), ..Default::default() }));
+        let moved = since(&r.id).unwrap();
+        assert!(moved > up);
+        // Over, and asked again soon after as the same card.
+        d.dismiss(&r.id).unwrap();
+        assert_eq!(d.asked_since(&r.id), None);
+        assert_eq!(d.asked_since("d000000000000"), None);
+        wait();
+        d.change(|b, now| {
+            let mut again = b.closed.iter().find(|x| x.id == r.id).unwrap().clone();
+            (again.closed_ms, again.again) = (None, Some(crate::decisions::Back { why: "Asked again".into(), at_ms: now }));
+            b.open.push(again);
+        });
+        assert!(since(&r.id).unwrap() > moved);
+        // A card of an earlier run: since it came up, or was asked again.
+        lock(&d.asked).clear();
+        let c = d.get(&r.id).unwrap();
+        assert_eq!(since(&r.id), Some(c.again.unwrap().at_ms));
     }
 
     /// On hold: listed apart (the state's `decisions_held`, `tower

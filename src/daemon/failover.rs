@@ -207,6 +207,22 @@ impl Failover {
         }
     }
 
+    /// The one that runs, without its tick (which moves sessions).
+    #[cfg(test)]
+    pub(super) fn r67c_runs(&self) {
+        let _ = RUNNING.set(self.clone());
+    }
+
+    /// `address` waits for an account, or no longer.
+    #[cfg(test)]
+    pub(super) fn r67c_waits(&self, address: &str, waits: bool) {
+        let mut b = lock(&self.book);
+        b.waiting.retain(|w| w.address != address);
+        if waits {
+            b.waiting.push(serde_json::from_value(serde_json::json!({ "address": address })).unwrap());
+        }
+    }
+
     /// Runs it: the tick that looks at what waits for an account.
     pub fn start(&self) {
         let _ = RUNNING.set(self.clone());
