@@ -309,7 +309,9 @@ impl Panel {
         // which would hide the glass.
         dress(window, cx);
         // The queue is looked at: the tower looks at the PRs that wait for a merge again (one merged on GitHub goes).
-        cx.background_executor().spawn(async { cli::tower(&["decisions", "--json"]) }).detach();
+        if !cfg!(test) {
+            cx.background_executor().spawn(async { cli::tower(&["decisions", "--json"]) }).detach();
+        }
         let text = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 6).submit_on_enter(true).placeholder("Tell the tower…"));
         let subs = vec![
             cx.subscribe_in(&text, window, |this, _, ev: &InputEvent, window, cx| match ev {
@@ -1174,6 +1176,9 @@ fn account_hue(name: &str) -> u32 {
 /// The accounts sessions can run on, the default first (as the accounts mod
 /// lists them, and `tower accounts` has them); none without the mod.
 fn accounts() -> Vec<String> {
+    if cfg!(test) {
+        return vec![];
+    }
     crate::accounts::list().map(|l| l.into_iter().map(|a| a.name).collect()).unwrap_or_default()
 }
 

@@ -290,7 +290,7 @@ pub fn link(pr: &Pr, t: &Ticket, remote: &dyn Remote) -> Result<u64> {
 // ---- the token ----
 
 fn security() -> &'static str {
-    "/usr/bin/security"
+    if cfg!(test) { "/nonexistent/security" } else { "/usr/bin/security" }
 }
 
 /// The token: `HERDER_TOWER_YOUTRACK_TOKEN`, else the Keychain's. Never logged.

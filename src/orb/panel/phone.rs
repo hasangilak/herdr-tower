@@ -514,6 +514,9 @@ impl Panel {
                     .child(div().flex_1().min_w_0().text_size(px(13.0)).line_height(px(18.0)).text_color(g.muted).child(line))
                     .when(open, |el| {
                         el.child(mbtn("open-tailscale", "Open Tailscale", false, None).on_click(cx.listener(|_, _, _, cx| {
+                            if cfg!(test) {
+                                return;
+                            }
                             cx.background_executor().spawn(async { std::process::Command::new("open").args(["-a", "Tailscale"]).status() }).detach();
                         })))
                     })

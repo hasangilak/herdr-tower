@@ -413,6 +413,9 @@ fn tower(args: &'static [&'static str], cx: &mut App) {
 /// A macOS notification (the orb has no room for errors).
 fn notify_error(msg: &str) {
     eprintln!("[orb] {msg}");
+    if cfg!(test) {
+        return;
+    }
     let quote = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
     let script = format!("display notification {} with title \"Tower\"", quote(&clip(msg, 200)));
     let _ = Command::new("osascript").args(["-e", &script]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
@@ -2062,7 +2065,7 @@ pub fn spawn() -> Result<bool> {
     use std::os::unix::process::CommandExt;
     std::fs::create_dir_all(config::state_dir())?;
     let log = std::fs::OpenOptions::new().create(true).append(true).open(config::state_dir().join("orb.log"))?;
-    let mut cmd = Command::new(std::env::current_exe()?);
+    let mut cmd = Command::new(config::this_program()?);
     cmd.arg("orb").stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
     // Its own session: it outlives `tower up` and the terminal that ran it.
     // SAFETY: setsid is async-signal-safe.

@@ -150,6 +150,9 @@ pub fn cca_bin() -> Option<PathBuf> {
     {
         return Some(PathBuf::from(p));
     }
+    if cfg!(test) {
+        return None;
+    }
     let home = dirs::home_dir().unwrap_or_default();
     let on_path = std::env::var_os("PATH").into_iter().flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>()).map(|d| d.join("cca"));
     on_path.chain([home.join(".local/bin/cca"), home.join(".config/herdr-app/mods/claude-accounts/cca")]).find(|p| p.is_file())
