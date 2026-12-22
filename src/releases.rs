@@ -116,6 +116,9 @@ pub struct Change {
     pub release: Option<u64>,
     /// Merged straight into prod, not through dev (against the user's rule).
     pub skipped_dev: bool,
+    /// GitHub says that dev's latest deploy doesn't have it (not only that it couldn't say).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub not_on_dev: bool,
 }
 
 /// A release to prod, and what of the space it carried.
@@ -226,13 +229,17 @@ pub fn track(space: &str, prs: &[Pr], releases: &[ReleasePr], deployed: &BTreeMa
                             c.released_ms = r.merged_ms;
                             "released".into()
                         }
-                        None => match &dep {
-                            Some(d) if !commit.is_empty() && git.contains(&repo, commit, &d.sha) == Some(true) => {
-                                c.deployed_ms = Some(d.at_ms);
-                                "deployed".into()
+                        None => {
+                            let there = dep.as_ref().filter(|_| !commit.is_empty()).and_then(|d| Some((git.contains(&repo, commit, &d.sha)?, d.at_ms)));
+                            c.not_on_dev = there.is_some_and(|(has, _)| !has);
+                            match there {
+                                Some((true, at)) => {
+                                    c.deployed_ms = Some(at);
+                                    "deployed".into()
+                                }
+                                _ => "merged".into(),
                             }
-                            _ => "merged".into(),
-                        },
+                        }
                     }
                 }
                 _ => "closed".into(),
@@ -575,6 +582,28 @@ pub(crate) mod tests {
         assert_eq!(v["repos"][0]["on_prod"][0]["prs"], serde_json::json!([830]));
         assert_eq!(v["repos"][0]["changes"][2]["stage_line"], "open, into dev");
         assert_eq!(v["summary"], t.summary(now));
+    }
+
+    /// That dev hasn't got a change is said only when Git says so, not when nobody could tell.
+    #[test]
+    fn not_on_dev_is_said_only_when_it_is_known() {
+        struct Says(Option<bool>);
+        impl Git for Says {
+            fn contains(&self, _: &str, _: &str, _: &str) -> Option<bool> {
+                self.0
+            }
+        }
+        let one = pr(1, "dev", "merged", "m1", Some(5));
+        let dep: BTreeMap<String, Deployed> = [(one.repo.clone(), Deployed { sha: "d1".into(), at_ms: 9, ..Default::default() })].into();
+        let of = |p: &Pr, dep: &BTreeMap<String, Deployed>, says: Option<bool>| {
+            let c = track("checkout", std::slice::from_ref(p), &[], dep, &Says(says), 10).repos.remove(0).changes.remove(0);
+            (c.stage, c.not_on_dev, c.deployed_ms)
+        };
+        assert_eq!(of(&one, &dep, Some(true)), ("deployed".into(), false, Some(9)));
+        assert_eq!(of(&one, &dep, Some(false)), ("merged".into(), true, None));
+        assert_eq!(of(&one, &dep, None), ("merged".into(), false, None), "GitHub didn't answer");
+        assert_eq!(of(&one, &BTreeMap::new(), Some(false)), ("merged".into(), false, None), "no deploy is known");
+        assert_eq!(of(&pr(1, "dev", "open", "", None), &dep, Some(false)), ("open".into(), false, None));
     }
 
     #[test]

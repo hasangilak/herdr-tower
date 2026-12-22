@@ -605,7 +605,7 @@ impl Releases {
         let v = serde_json::to_value(&out).unwrap_or_default();
         self.shared.update(|s| s.releases = v.clone());
         // Since when dev has each merged change, and whether a look there came before that.
-        self.prs.change_each(|p| p.state == "merged" && super::prod_ask::on_dev_since(&v, p));
+        self.prs.change_each(|p| p.state == "merged" && super::prod_ask::on_dev_since(&v, p, now));
         eprintln!("[releases] {} space(s), {} repo(s) in {} ms", out.len(), repos.len(), started.elapsed().as_millis());
         out
     }
@@ -975,6 +975,8 @@ echo "fake gh: $*" >&2; exit 1
         for never in ["workflows/12/runs", "workflows/14/runs", "workflows/15/runs", "smoke.yml", "old.yml"] {
             assert!(!calls.contains(never), "{never} asked:\n{calls}");
         }
+        let absent = |out: &BTreeMap<String, Value>, repo: usize| out["checkout"]["repos"][repo]["changes"].as_array().unwrap().iter().map(|c| c["not_on_dev"] == true).collect::<Vec<_>>();
+        assert_eq!((absent(&out, 0), absent(&out, 1)), (vec![false, false, true], vec![false, true]));
         // The preview of dev at #11's merge counts; the newer preview of a PR's branch (it holds #12) doesn't, nor production (of #12's merge).
         assert_eq!(stages(&out, 1), [(11, "deployed".into(), at(55)), (12, "merged".into(), None)], "{}", out["checkout"]);
         assert!(!calls.contains("deployments/23/statuses") && !calls.contains("deployments/22/statuses"), "{calls}");

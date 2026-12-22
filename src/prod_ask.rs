@@ -121,11 +121,14 @@ pub fn early(pr: &Pr) -> bool {
     pr.for_prod.as_ref().is_some_and(|f| f.early && f.look.as_ref().is_some_and(Check::passed))
 }
 
-/// What the release track sees of dev, kept on `pr`: `deploy`, when the
-/// latest deploy there that has it was done. The first one seen counts (each
-/// later deploy has it too), and a look before that one was too early, as is
-/// one while the track sees deploys and none has it. Whether anything changed.
-pub fn on_dev_since(pr: &mut Pr, at: OnDev, deploy: Option<u64>) -> bool {
+/// What a round of the release track (begun at `now`) sees of dev, kept on
+/// `pr`: `deploy`, when the latest deploy there was done if that has it (the
+/// first one seen counts: each later one has it too), or `absent`: GitHub
+/// says that it hasn't. A look from before such a round was too early,
+/// unless a deploy from before the look turns up with it after all (GitHub
+/// left the latest one out for once). Not known is never called too early.
+/// Whether anything changed.
+pub fn on_dev_since(pr: &mut Pr, absent: bool, deploy: Option<u64>, now: u64) -> bool {
     if merged(pr).is_none() {
         return false;
     }
@@ -134,13 +137,10 @@ pub fn on_dev_since(pr: &mut Pr, at: OnDev, deploy: Option<u64>) -> bool {
     if f.dev_ms == 0 {
         f.dev_ms = deploy.unwrap_or(0);
     }
-    f.early = match (f.look.as_ref().and_then(|c| c.at_ms), at) {
-        (None, _) => false,
-        (Some(look), _) if f.dev_ms > 0 => look < f.dev_ms,
-        (Some(_), OnDev::NotYet) => true,
-        (Some(_), OnDev::Yes) => false,
-        // Its deploys can't be seen just now.
-        (Some(_), OnDev::Unknown) => f.early,
+    f.early = match f.look.as_ref().and_then(|c| c.at_ms) {
+        Some(look) if f.dev_ms > 0 => f.early && look < f.dev_ms,
+        Some(look) => f.early || absent && look <= now,
+        None => false,
     };
     let changed = f != was;
     if changed {
@@ -473,11 +473,12 @@ pub(crate) mod tests {
             p
         };
         let (look, deploy) = (MERGED + 5 * MIN, MERGED + 10 * MIN);
-        // The tower sees deploys, and none with it: not there yet. Then the deploy comes, after the look.
+        // A round after the look: what is deployed there hasn't got it. Then the deploy comes.
         let mut p = looked(look);
-        assert!(on_dev_since(&mut p, OnDev::NotYet, None) && !on_dev_since(&mut p, OnDev::NotYet, None), "only a change is one");
+        assert!(!on_dev_since(&mut p, true, None, look - 1), "that round had begun before the look");
+        assert!(on_dev_since(&mut p, true, None, look + MIN) && !on_dev_since(&mut p, true, None, look + 2 * MIN), "only a change is one");
         assert_eq!(kinds(&p), [EARLY]);
-        assert!(on_dev_since(&mut p, OnDev::Yes, Some(deploy)));
+        assert!(on_dev_since(&mut p, false, Some(deploy), deploy + MIN));
         assert_eq!((kinds(&p), p.for_prod.as_ref().unwrap().dev_ms), (vec![EARLY.to_string()], deploy));
         let mut none = Pr { validation: None, ..p.clone() };
         assert_eq!(kinds(&none), [EARLY], "nor does it stand for the checks nobody planned");
@@ -489,32 +490,35 @@ pub(crate) mod tests {
         // The next look is the one that counts.
         for p in [&mut p, &mut none] {
             report(p, "passed", "the list shows 3 rows", "t1", deploy + 2 * MIN).unwrap();
-            assert!(!on_dev_since(p, OnDev::Yes, Some(deploy + 60 * MIN)), "a later deploy has it too");
+            assert!(!on_dev_since(p, false, Some(deploy + 60 * MIN), deploy + 61 * MIN), "a later deploy has it too");
+            // Dev goes back to an older commit: what was seen there was seen.
+            assert!(!on_dev_since(p, true, None, deploy + 90 * MIN));
             assert_eq!(kinds(p), [""; 0]);
         }
-        // The track was behind: it was deployed before the look, and the next round says so.
+        // GitHub had left the latest deploy out: it was there before the look, and a later round says so.
         let mut p = looked(look);
-        on_dev_since(&mut p, OnDev::NotYet, None);
-        assert!(on_dev_since(&mut p, OnDev::Yes, Some(look - MIN)) && kinds(&p).is_empty());
-        // No deploys to be seen: nothing is claimed, and what was known stays.
+        on_dev_since(&mut p, true, None, look + MIN);
+        assert!(on_dev_since(&mut p, false, Some(look - MIN), look + 2 * MIN) && kinds(&p).is_empty());
+        // Whether dev has it couldn't be said: nothing is claimed, and what was known stays.
         let mut p = looked(look);
-        assert!(!on_dev_since(&mut p, OnDev::Unknown, None) && kinds(&p).is_empty());
-        on_dev_since(&mut p, OnDev::NotYet, None);
-        assert!(!on_dev_since(&mut p, OnDev::Unknown, None) && kinds(&p) == [EARLY]);
-        // On prod by the time it is first seen: when dev had it isn't known.
-        assert!(on_dev_since(&mut p, OnDev::Yes, None) && kinds(&p).is_empty());
+        assert!(!on_dev_since(&mut p, false, None, look + MIN) && kinds(&p).is_empty());
+        // Nor when it is first seen there with a later deploy: an earlier one may have had it.
+        assert!(on_dev_since(&mut p, false, Some(deploy), deploy + MIN) && kinds(&p).is_empty());
+        let mut p = looked(look);
+        on_dev_since(&mut p, true, None, look + MIN);
+        assert!(!on_dev_since(&mut p, false, None, look + 2 * MIN) && kinds(&p) == [EARLY]);
         // One that failed is broken either way, and "I didn't look" stays what it is.
         let mut p = unseen(1);
         report(&mut p, "failed", "500 on /search", "t1", look).unwrap();
-        on_dev_since(&mut p, OnDev::Yes, Some(deploy));
+        on_dev_since(&mut p, true, None, look + MIN);
         assert_eq!(kinds(&p), [FAILED]);
         let mut p = unseen(1);
         report(&mut p, "not-run", "no test account on dev", "t1", look).unwrap();
-        on_dev_since(&mut p, OnDev::Yes, Some(deploy));
+        on_dev_since(&mut p, true, None, look + MIN);
         assert_eq!((kinds(&p), asked(&p, || false, || false).unwrap().state), (vec![ON_DEV.to_string()], ANSWERED.to_string()));
         // Nothing is kept of one that isn't merged into dev.
         for mut p in [Pr { state: "open".into(), ..unseen(1) }, Pr { base: "main".into(), ..unseen(1) }] {
-            assert!(!on_dev_since(&mut p, OnDev::Yes, Some(deploy)) && p.for_prod.is_none());
+            assert!(!on_dev_since(&mut p, false, Some(deploy), deploy) && p.for_prod.is_none());
         }
     }
 

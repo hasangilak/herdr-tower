@@ -881,7 +881,8 @@ Track { "space", "summary": "prod 14:20 · 1 on dev", "checked_ms",
     "changes": [ { "number", "title", "url", "base",
                    "stage": "open" | "merged" | "deployed" | "released" | "closed",
                    "merged_ms", "deployed_ms", "released_ms", "release": the release PR's number,
-                   "skipped_dev": merged straight into prod, "stage_line": "on main since 14:20 (release #840)" } ],
+                   "skipped_dev": merged straight into prod,
+                   "not_on_dev": true (absent else; GitHub says dev's latest deploy hasn't got it), "stage_line": "on main since 14:20 (release #840)" } ],
     "releases": [ { "number", "title", "url", "head", "base", "state": "open" | "merged",
                     "merged_ms": when it landed, "carried": [829, 830] } ],   (newest first)
     "ships": true,   (absent when it has no release PRs at all)

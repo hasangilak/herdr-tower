@@ -55,18 +55,25 @@ pub fn place(releases: &Value, pr: &Pr) -> Place {
     at
 }
 
-/// `ask::on_dev_since`, from the release tracks.
-pub fn on_dev_since(releases: &Value, pr: &mut Pr) -> bool {
-    let of = |r: &Value| r["repo"].as_str().is_some_and(|x| x.eq_ignore_ascii_case(&pr.repo));
+/// `pr` in the release tracks: whether GitHub says that dev's latest deploy
+/// hasn't got it, and when that was done if it has.
+fn on_track(releases: &Value, pr: &Pr) -> (bool, Option<u64>) {
     let tracks = releases.as_object().into_iter().flat_map(|m| m.values()).flat_map(|t| t["repos"].as_array().into_iter().flatten());
-    let deploy = tracks.filter(|r| of(r)).flat_map(|r| r["changes"].as_array().into_iter().flatten()).filter(|c| c["number"].as_u64() == Some(pr.number)).find_map(|c| c["deployed_ms"].as_u64());
-    ask::on_dev_since(pr, super::on_dev(releases, pr), deploy)
+    let its = tracks.filter(|r| r["repo"].as_str().is_some_and(|x| x.eq_ignore_ascii_case(&pr.repo)));
+    let c = its.flat_map(|r| r["changes"].as_array().into_iter().flatten()).find(|c| c["number"].as_u64() == Some(pr.number));
+    c.map_or((false, None), |c| (c["not_on_dev"] == true, c["deployed_ms"].as_u64()))
 }
 
-/// What a session is told whose look on dev the tower sees no deploy for yet.
+/// `ask::on_dev_since`, from the release tracks as the round begun at `now` made them.
+pub fn on_dev_since(releases: &Value, pr: &mut Pr, now: u64) -> bool {
+    let (absent, deploy) = on_track(releases, pr);
+    ask::on_dev_since(pr, absent, deploy, now)
+}
+
+/// What a session is told that looked on dev while what is deployed there hasn't got its change.
 pub fn too_early(releases: &Value, pr: &Pr) -> Option<String> {
     let look = ask::look(pr).filter(|c| c.passed())?;
-    let before = super::on_dev(releases, pr) == crate::into_dev::OnDev::NotYet && pr.for_prod.as_ref().is_some_and(|f| f.dev_ms == 0);
+    let before = on_track(releases, pr).0 && pr.for_prod.as_ref().is_some_and(|f| f.dev_ms == 0);
     before.then(|| format!("The tower sees no deploy of dev with {} yet. If you looked before it was there, look again once it is and report again: tower validate {} {} {} --evidence \"\u{2026}\"", pr.key(), pr.key(), ask::LOOK, look.status))
 }
 
@@ -472,25 +479,30 @@ pub(crate) mod tests {
             let mut t = track(&[(2, "deployed"), (1, stage)]);
             t["Shop"]["repos"][0]["changes"][0]["deployed_ms"] = json!(7);
             t["Shop"]["repos"][0]["changes"][1]["deployed_ms"] = json!(deployed);
+            t["Shop"]["repos"][0]["changes"][1]["not_on_dev"] = json!(stage == "merged");
             t
         };
         let since = |p: &Pr| p.for_prod.as_ref().map_or(0, |f| f.dev_ms);
         let mut p = unseen(1);
-        assert!(!on_dev_since(&at("merged", None), &mut p) && since(&p) == 0);
+        assert!(!on_dev_since(&at("merged", None), &mut p, NOW) && since(&p) == 0);
         ask::report(&mut p, "passed", "the list shows 3 rows", "t1", NOW).unwrap();
         let said = too_early(&at("merged", None), &p).unwrap();
         assert!(said.contains("no deploy of dev with o/shop#1 yet") && said.contains("tower validate o/shop#1 dev passed"), "{said}");
         assert_eq!(too_early(&Value::Null, &p), None, "it sees no deploys at all");
-        assert!(on_dev_since(&at("merged", None), &mut p) && ask::early(&p));
-        assert!(on_dev_since(&at("deployed", Some(NOW + 5)), &mut p) && since(&p) == NOW + 5 && ask::early(&p));
-        assert!(!on_dev_since(&at("deployed", Some(NOW + 500)), &mut p) && since(&p) == NOW + 5);
+        // Nor is anything claimed when GitHub couldn't say whether dev has it, or no track lists it.
+        for unsure in [track(&[(1, "merged")]), track(&[(2, "deployed")]), Value::Null] {
+            assert!(too_early(&unsure, &p).is_none() && !on_dev_since(&unsure, &mut p, NOW + 1) && ask::seen(&p), "{unsure}");
+        }
+        assert!(on_dev_since(&at("merged", None), &mut p, NOW + 1) && ask::early(&p));
+        assert!(on_dev_since(&at("deployed", Some(NOW + 5)), &mut p, NOW + 5) && since(&p) == NOW + 5 && ask::early(&p));
+        assert!(!on_dev_since(&at("deployed", Some(NOW + 500)), &mut p, NOW + 500) && since(&p) == NOW + 5);
         ask::report(&mut p, "passed", "the list shows 3 rows", "t1", NOW + 6).unwrap();
         assert_eq!(too_early(&at("deployed", Some(NOW + 500)), &p), None);
         assert_eq!(too_early(&at("merged", None), &p), None, "dev had it before, and an older commit is deployed there now");
-        assert!(!on_dev_since(&at("deployed", Some(NOW + 500)), &mut p) && ask::seen(&p));
+        assert!(!on_dev_since(&at("deployed", Some(NOW + 500)), &mut p, NOW + 500) && ask::seen(&p));
         // The same number in another repo is another change.
         let mut other = Pr { repo: "o/other".into(), ..unseen(1) };
-        assert!(!on_dev_since(&at("deployed", Some(NOW)), &mut other));
+        assert!(!on_dev_since(&at("deployed", Some(NOW)), &mut other, NOW));
     }
 
     #[test]

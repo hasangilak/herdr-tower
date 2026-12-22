@@ -2483,10 +2483,11 @@ name, with all that is missing and why.
   or deploy change its reviewer vouched for there (`checked`, `dev-only`)
   counts again, and so does every item of its plan's escalate list.
 - A look on dev counts too: `tower validate <pr> dev passed --evidence "<what
-  was seen there>"`, once the PR is merged into dev (below). It counts from the
-  first deploy of dev the release track sees with the change on. One from
-  before that shows nothing of it: the card says "looked at before dev had it",
-  and the session is told so when it reports.
+  was seen there>"`, once the PR is merged into dev (below). One from before
+  the change was there shows nothing of it: when GitHub says after the look
+  that dev's latest deploy hasn't got the change, the card says "looked at
+  before dev had it", and the session is told so when it reports. Where the
+  tower can't tell, it claims nothing.
 - A push to dev makes the list out of date: the card says it is being read
   until the next look (90 seconds). When GitHub doesn't answer, the list of
   this very head stays; there is none of an earlier one.
