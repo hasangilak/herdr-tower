@@ -1577,6 +1577,21 @@ pub(crate) mod tests {
     }
 
     /// A plan leaves a check for dev only with what dev alone has; its reviewer reads that reason.
+    /// The PR it was stacked on went in, and with it the file that gave a flag:
+    /// what gave it then says nothing of the same flag found another way.
+    #[test]
+    fn a_flag_that_goes_takes_where_it_came_from_along() {
+        let mut old = combine(None, &real_score("Cart", &["src/auth/session.ts".into(), "infra/main.tf".into()]), "h1");
+        old.planned = Some("p1#1".into());
+        assert_eq!(old.from.get("auth").map(String::as_str), Some(crate::into_dev::PATH), "{old:?}");
+        let left = unread(&old).unwrap();
+        assert!(left.flags.is_empty() && left.from.is_empty() && !left.needs_review, "{left:?}");
+        // One its plan gave stays, with where it came from.
+        old.read.retain(|f| f != "auth");
+        let left = unread(&old).unwrap();
+        assert_eq!((left.flags, left.from.into_keys().collect::<Vec<_>>()), (vec!["auth".to_string()], vec!["auth".to_string()]));
+    }
+
     #[test]
     fn a_plan_says_why_a_check_waits_for_dev() {
         let of = |how: &str, why: Value| {
