@@ -582,6 +582,10 @@ mod tests {
                 }
             }
         }
+        // Letter by letter: "dist/" and "dist" are the same words, and may not be the same thing.
+        let (title, line) = ("Put dist/ of S2-04 aside?", "Put dist of (S2-04) aside?");
+        assert_eq!(crate::decisions::normalise(title), crate::decisions::normalise(line));
+        assert_eq!(shown(&with_line("", title, line)), (line.into(), format!("As asked: {title}\nIt can't be undone.")));
         // It says nothing twice.
         assert_eq!(shown(&with_line("", titles[1], "x?")), (titles[1].into(), "It can't be undone.".into()));
     }
