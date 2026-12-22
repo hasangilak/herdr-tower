@@ -664,6 +664,17 @@ pub fn is_test_file(p: &str) -> bool {
         || (stem.ends_with("tests") && name.ends_with(".kt"))
 }
 
+/// What a path names of money.
+const MONEY: &[&str] = &["billing", "payment", "payments", "stripe", "invoice", "invoices", "pricing", "subscription", "subscriptions"];
+
+/// The kinds of a file: its first (`file_kind`), and money beside one its
+/// reviewer may vouch for (`terraform/billing/stripe.tf`, `src/auth/payments.ts`).
+fn file_kinds(path: &str) -> Vec<&'static str> {
+    let first = file_kind(path);
+    let money = first.is_some_and(|k| crate::into_dev::vouch(k).is_some()) && path_words(path).iter().any(|w| MONEY.contains(&w.as_str()));
+    first.into_iter().chain(money.then_some("money")).collect()
+}
+
 pub fn file_kind(path: &str) -> Option<&'static str> {
     let p = path.trim().trim_start_matches("./").to_lowercase();
     if p.is_empty() {
@@ -731,7 +742,7 @@ pub fn file_kind(path: &str) -> Option<&'static str> {
         return Some("auth");
     }
     // Money.
-    if word(&["billing", "payment", "payments", "stripe", "invoice", "invoices", "pricing", "subscription", "subscriptions"]) {
+    if word(MONEY) {
         return Some("money");
     }
     // A dependency manifest (a lockfile alone is the same dependencies).
@@ -750,16 +761,17 @@ pub fn file_kind(path: &str) -> Option<&'static str> {
 /// where it comes from: `crate::into_dev::source_of`).
 pub fn hits(e: &Evidence) -> Vec<(&'static str, String, &'static str)> {
     use crate::into_dev::{PATH, PLAN, WORD};
-    let mut out: Vec<(&'static str, String, &'static str)> = vec![];
-    let mut add = |kind: &'static str, what: String, from: &'static str| {
-        if !out.iter().any(|(k, ..)| *k == kind) {
-            out.push((kind, format!("{} ({})", kind_words(kind), what), from));
-        }
+    let mut out: Vec<(&'static str, Vec<String>, &'static str)> = vec![];
+    // One place says a kind; what the plan declares is said whole.
+    let mut add = |kind: &'static str, what: String, from: &'static str| match out.iter_mut().find(|(k, ..)| *k == kind) {
+        Some((_, said, _)) if from == PLAN && !said.contains(&what) => said.push(what),
+        Some(_) => {}
+        None => out.push((kind, vec![what], from)),
     };
     // The files of each kind: the first, and how many more.
     let mut by_kind: Vec<(&'static str, Vec<&str>)> = vec![];
     for f in e.files.iter().map(|f| f.trim()).filter(|f| !f.is_empty()) {
-        if let Some(k) = file_kind(f) {
+        for k in file_kinds(f) {
             match by_kind.iter_mut().find(|(x, _)| *x == k) {
                 Some((_, list)) => list.push(f),
                 None => by_kind.push((k, vec![f])),
@@ -785,9 +797,15 @@ pub fn hits(e: &Evidence) -> Vec<(&'static str, String, &'static str)> {
         }
         add("breaking", what, PLAN);
     }
+    // Each item under every kind it names: its reviewer may let one of them through.
     for x in e.escalate.iter().map(|x| x.trim()).filter(|x| !x.is_empty()) {
-        let kind = word_hits(x).first().map(|(k, _)| *k).unwrap_or("escalate");
-        add(kind, x.to_string(), PLAN);
+        let kinds = word_hits(x);
+        if kinds.is_empty() {
+            add("escalate", x.to_string(), PLAN);
+        }
+        for (k, _) in kinds {
+            add(k, x.to_string(), PLAN);
+        }
     }
     for (k, _) in &by_kind {
         let what = files_of(k).unwrap_or_default();
@@ -797,7 +815,7 @@ pub fn hits(e: &Evidence) -> Vec<(&'static str, String, &'static str)> {
         add(k, words, WORD);
     }
     out.sort_by_key(|(k, ..)| weight(k));
-    out
+    out.into_iter().map(|(k, said, from)| (k, format!("{} ({})", kind_words(k), said.join("; ")), from)).collect()
 }
 
 /// What a low-risk PR's card says it isn't.
@@ -1385,7 +1403,7 @@ fn path_on(pr: &Pr) -> Path {
         mine(format!("the tower couldn't merge it: {}", a.why));
     }
     if let Some(h) = &pr.held {
-        mine(if h.words.trim().is_empty() { "you put it on hold".into() } else { format!("you put it on hold: \u{201c}{}\u{201d}", h.words.trim()) });
+        mine(h.line());
     }
     if !is_dev(&pr.base) {
         mine(if crate::prs::is_prod(&pr.base) {
@@ -1618,6 +1636,24 @@ pub(crate) mod tests {
         // The escalate list in the planner's words, filed by its kind.
         let e = Evidence { title: "Webhooks".into(), escalate: vec!["a new AWS SQS queue".into(), "something only the user knows".into()], ..Default::default() };
         assert_eq!(score(&e).flags, ["infrastructure", "escalate"]);
+    }
+
+    /// A file its reviewer may vouch for, and that is about money too: both are asked about.
+    #[test]
+    fn money_beside_infrastructure_or_auth_is_a_flag_of_its_own() {
+        for (f, kinds) in [
+            ("terraform/billing/stripe.tf", vec!["infrastructure", "money"]),
+            ("infra/payments/queue.ts", vec!["infrastructure", "money"]),
+            ("src/auth/payments.ts", vec!["auth", "money"]),
+            ("src/login/pricing.ts", vec!["auth", "money"]),
+            ("terraform/main.tf", vec!["infrastructure"]),
+            ("src/billing/total.ts", vec!["money"]),
+            ("src/auth/payments.spec.ts", vec![]),
+        ] {
+            let mut found = real_score("Orders", &[f.into()]).flags;
+            found.sort();
+            assert_eq!(found, kinds, "{f}");
+        }
     }
 
     #[test]

@@ -66,7 +66,8 @@ pub struct Ruling {
 pub struct Held {
     pub words: String,
     /// `mac`, `phone:<device>`, a tower that heard them say so; `deploys`:
-    /// they said to wait with dev deploys, and a merge into dev may start one.
+    /// they said to wait with dev deploys, and a merge into dev may start one;
+    /// `dev`: the tower itself, on a revert nobody needs.
     pub by: String,
     pub at_ms: u64,
     /// Put on it with its merge card: letting the card go ends it. (One said
@@ -77,12 +78,25 @@ pub struct Held {
 
 /// `Held::by` of a hold that follows the user's word on dev deploys.
 pub const BY_DEPLOYS: &str = "deploys";
+/// `Held::by` of a hold on a PR that reverts what stays in dev (`dev_health::Kept`).
+pub const BY_DEV: &str = "dev";
 
 /// Where a flag comes from.
 pub const WORD: &str = "word";
 pub const PATH: &str = "path";
 pub const SEARCH: &str = "search";
 pub const PLAN: &str = "plan";
+
+impl Held {
+    /// Why its merge waits, as its card and the merge's warnings say it.
+    pub fn line(&self) -> String {
+        match (self.by.as_str(), self.words.trim()) {
+            (BY_DEV, w) => format!("on hold: {w}"),
+            (_, "") => "you put it on hold".into(),
+            (_, w) => format!("you put it on hold: \u{201c}{w}\u{201d}"),
+        }
+    }
+}
 
 /// The kinds that stay the user's when they are real. New dependencies
 /// aren't among them.
@@ -308,7 +322,7 @@ pub fn rule_lines(pr: &Pr, tower: &str) -> String {
     );
     let has = |v: &str| open.iter().any(|(k, _)| vouch(k) == Some(v));
     if has(CHECKED) {
-        s += "- checked (auth, security): it does, and you looked at that change itself: who may do what before and after it, and what stops everyone else. Name the files and functions you checked. For what its plan put on the escalate list: you checked that its merge into dev touches no secrets, spends no money, deletes no data and changes nothing outside dev. The tower then merges it.\n";
+        s += "- checked (auth, security): it does, and you looked at that change itself: who may do what before and after it, and what stops everyone else. Name the files and functions you checked. For what its plan put on the escalate list: you checked that its merge into dev touches no secrets, spends no money, deletes no data and changes nothing outside dev. The tower doesn't know what such an item means, so say for each one, by name, what the merge does about money and prices, about customers, and about deleting: where it does any of these, it is real. The tower then merges it.\n";
     }
     if has(DEV_ONLY) {
         s += "- dev-only (infrastructure, deploy): it does, and its merge into dev changes nothing outside dev. Look at what a push to dev starts (.github/workflows, the host's settings) and at which account, stage and resources that touches. Code for production that only a later release applies is dev-only; a merge that by itself changes production, or a resource dev shares with it, is real. The tower then merges it.\n";

@@ -2519,7 +2519,7 @@ before it agrees: `tower review flag <pr> <kind> <word> "<why>"`:
 | Word | What it says | Then |
 |---|---|---|
 | `clear` | the change doesn't do that | it holds nothing |
-| `checked` (auth, security, what a plan put on the escalate list) | it does, and the reviewer looked at that change itself, naming the files or functions it checked | it holds nothing |
+| `checked` (auth, security, what a plan put on the escalate list in words the tower doesn't know) | it does, and the reviewer looked at that change itself, naming the files or functions it checked | it holds nothing |
 | `dev-only` (infrastructure, deploy) | it does, and what the merge starts changes nothing outside dev | it holds nothing |
 | `real` | it does | the user's |
 
@@ -2567,12 +2567,19 @@ dev; a cancelled or running one says nothing.
 - **Broken** is a check that passed before and fails since a merge of the
   tower's. One that failed before that merge too, or never passed there,
   holds nothing: it isn't that merge's. (A workflow that only failed lately is
-  asked for its last pass.)
+  asked for its last pass.) Nor does one that passed at that merge's own
+  commit and fails there later, as a nightly run or a deploy started again
+  may: no commit did that. The tower remembers what passed where
+  (`Dev::passed`), since GitHub shows only the last try of a run. A newer
+  merge that check fails at as well is asked, and never reverted on that.
 - **Its session** is told once, with the run: repair it in a new PR, or
   revert. With its session gone, or no such PR in 45 minutes, the tower opens
   the PR that reverts it (`gh pr revert`), but only when that merge is the
   only commit since the last pass; else its space's tower takes it. Both go
-  the same way as any PR: a reviewer, its CI, the rules above.
+  the same way as any PR: a reviewer, its CI, the rules above. Once a repair
+  is in, the 45 minutes count from its merge, and no revert goes in while no
+  check has said whether it helped; with nothing said by then, the space's
+  tower takes it.
 - **Nothing else goes into that dev** by the tower until the check passes
   there again (`Pr::dev_broken`; the PR says it waits for dev). What goes in:
   the revert, a PR its session opened since, one opened since with the
@@ -2583,7 +2590,15 @@ dev; a cancelled or running one says nothing.
   Mac sleeps doesn't count) the user has a card: revert it, repair it, or
   merge on. The daemon does what they answer, so no session or tower has to
   be there for it: it opens the revert, or has the space's tower see to the
-  repair (a revert that is open is then held), or merges into that dev again.
+  repair, or merges into that dev again.
+- **What works isn't taken out.** Once dev works again with the merge in it,
+  or the user or a tower says that it stays (the card's "Repair it" and
+  "Merge on", `tower dev ok`), every PR that reverts it is put on hold, also
+  one its session opened, and for a week also one opened later
+  (`Dev::kept`; 45 minutes when dev just works again). Whoever has that PR is
+  told to close it. The user can let it go in (`tower pr go`), and their
+  newer "Revert" on a card does the same. Their answer is read right before
+  each merge there, whether GitHub answers or not.
 - `tower dev` shows it. `tower dev ok <repo> "<why>"` says that what fails
   needs no repair, for the user or a space's tower, never for the session
   whose PR broke it: that check then holds nothing until it passed again.

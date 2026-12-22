@@ -15,7 +15,13 @@
 //! A check that failed before the merge too is not its doing and holds
 //! nothing, and neither does one still running, one that was cancelled (a
 //! newer push took its place), or a deploy GitHub shows nothing of. The
-//! checks of a PR whose head is dev (a release) aren't dev's.
+//! checks of a PR whose head is dev (a release) aren't dev's. A check that
+//! passed at a commit once isn't broken by that commit, whatever it says
+//! there later (a nightly run, a deploy started again: `Dev::passed`).
+//!
+//! What was merged stays when it needn't go: once dev works again, or the
+//! user or a tower says that it is fine, no PR that reverts it is merged by
+//! the tower (`Dev::kept`).
 
 use crate::prs::Pr;
 use serde::{Deserialize, Serialize};
@@ -65,6 +71,8 @@ pub struct Failing {
     pub passed: bool,
     /// The workflow it is a run of (`Verdict::workflow`).
     pub workflow: u64,
+    /// It fails by now at that last one too: maybe no commit's doing at all.
+    pub shaky: bool,
 }
 
 /// `gh api graphql` for dev's commits and what its host says of each.
@@ -171,8 +179,9 @@ impl Seen {
         self.of(check).first().map(|(_, v)| v.ok)
     }
 
-    /// What fails on it now.
-    pub fn failing(&self) -> Vec<Failing> {
+    /// What fails on it now. `passed`: what passed at which commit at earlier
+    /// looks; GitHub shows only the last try of a run that was started again.
+    pub fn failing(&self, passed: &[(String, String)]) -> Vec<Failing> {
         let mut checks: Vec<&str> = self.verdicts.iter().map(|v| v.check.as_str()).collect();
         checks.sort();
         checks.dedup();
@@ -180,9 +189,17 @@ impl Seen {
             .into_iter()
             .filter_map(|c| {
                 let all = self.of(c);
-                let failed = all.iter().take_while(|(_, v)| !v.ok).last()?;
-                let passed = all.iter().find(|(_, v)| v.ok).map(|(i, _)| *i);
-                Some(Failing { check: c.into(), url: all[0].1.url.clone(), from: self.commits[failed.0..passed.unwrap_or(self.commits.len())].to_vec(), passed: passed.is_some(), workflow: all[0].1.workflow })
+                let once = |v: &Verdict| v.ok || passed.iter().any(|(k, sha)| k == c && *sha == v.sha) || self.verdicts.iter().any(|o| o.check == c && o.sha == v.sha && o.ok);
+                let failed = all.iter().take_while(|(_, v)| !once(v)).last()?;
+                let passed = all.iter().find(|(_, v)| once(v));
+                Some(Failing {
+                    check: c.into(),
+                    url: all[0].1.url.clone(),
+                    from: self.commits[failed.0..passed.map_or(self.commits.len(), |(i, _)| *i)].to_vec(),
+                    passed: passed.is_some(),
+                    workflow: all[0].1.workflow,
+                    shaky: passed.is_some_and(|(_, v)| !v.ok),
+                })
             })
             .collect()
     }
@@ -213,6 +230,16 @@ pub struct Broken {
     pub state: String,
     /// The PR that reverts it, once there is one.
     pub revert: String,
+    /// The user answered that it is to be reverted.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub wanted: bool,
+    /// The last PR that went in to repair it, how long ago (counted as
+    /// `waited_ms` is), and that no check has said yet whether it helped.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub repair: String,
+    pub repair_ms: u64,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub untold: bool,
     /// How long it has been so while the tower looked (a Mac asleep doesn't
     /// count), and how long in this state.
     pub waited_ms: u64,
@@ -235,6 +262,46 @@ pub struct Dev {
     /// ok`), with why: until they pass again.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub fine: Vec<(String, String)>,
+    /// Which check passed at which of its commits, as looks found it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub passed: Vec<(String, String)>,
+    /// The PRs that stay in it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub kept: Vec<Kept>,
+}
+
+/// A merged PR that stays in dev: the tower merges none that reverts it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Kept {
+    /// Its key, and the one the tower had opened to revert it, if any.
+    pub pr: String,
+    pub revert: String,
+    pub why: String,
+    /// The user or a tower said so; false: dev works again with it in.
+    pub said: bool,
+    pub until_ms: u64,
+    /// The PRs put on hold for it: once each, so the user can let one go.
+    pub held: Vec<String>,
+}
+
+impl Kept {
+    /// Whether `pr` would take it out.
+    pub fn undone_by(&self, pr: &Pr) -> bool {
+        reverts(&self.pr, pr) || pr.key() == self.revert
+    }
+}
+
+/// Whether `pr` takes merged PR `k` back: `gh pr revert`'s branch, or a title that says so.
+pub fn reverts(k: &str, pr: &Pr) -> bool {
+    let Some((repo, n)) = k.rsplit_once('#') else { return false };
+    let title = pr.title.to_lowercase();
+    pr.repo == repo && pr.key() != k && (pr.head.starts_with(&format!("revert-{n}-")) || title.starts_with("revert") && title.matches("revert").count() == 1 && names(&pr.title, n))
+}
+
+/// Whether a title names PR `n`: "#12", not "#120".
+fn names(title: &str, n: &str) -> bool {
+    title.split(|c: char| !(c.is_alphanumeric() || c == '#')).any(|w| w == format!("#{n}"))
 }
 
 /// What is to be done about a dev.
@@ -261,8 +328,7 @@ pub fn repairs(b: &Broken, pr: &Pr) -> bool {
         return true;
     }
     let Some((repo, n)) = b.pr.rsplit_once('#') else { return false };
-    let names = pr.title.split(|c: char| !(c.is_alphanumeric() || c == '#')).any(|w| w == format!("#{n}"));
-    pr.repo == repo && pr.key() != b.pr && (pr.key() == b.revert || pr.head.starts_with(&format!("revert-{n}-")) || pr.found_ms >= b.since_ms && names)
+    pr.repo == repo && pr.key() != b.pr && (pr.key() == b.revert || pr.head.starts_with(&format!("revert-{n}-")) || pr.found_ms >= b.since_ms && names(&pr.title, n))
 }
 
 impl Dev {
@@ -280,17 +346,27 @@ impl Dev {
         now.saturating_sub(self.looked_ms) >= every
     }
 
-    /// What fails on it holds nothing any more, until it passes again: what it was.
-    pub fn leave(&mut self, why: &str) -> Broken {
+    /// What fails on it holds nothing any more, until it passes again, and
+    /// the PR it was blamed on stays: what it was.
+    pub fn leave(&mut self, why: &str, now: u64) -> Broken {
         let b = self.broken.take().unwrap_or_default();
         self.fine.extend(b.checks.iter().map(|c| (c.clone(), why.to_string())));
+        self.keep(&b, why, true, now + WATCH_MS);
         b
+    }
+
+    /// The PR `b` was blamed on stays in it until `until_ms`: what reverts it isn't merged.
+    pub fn keep(&mut self, b: &Broken, why: &str, said: bool, until_ms: u64) {
+        self.kept.retain(|k| k.pr != b.pr);
+        self.kept.push(Kept { pr: b.pr.clone(), revert: b.revert.clone(), why: why.into(), said, until_ms, held: vec![] });
     }
 
     /// Why `pr` isn't merged into it now; empty: it may be.
     pub fn holds(&self, pr: &Pr, session: &str) -> String {
         match &self.broken {
             Some(b) if !(repairs(b, pr) || !session.is_empty() && pr.session == session && pr.found_ms >= b.since_ms) => b.line(),
+            // A repair is in, and may have helped: the revert would take out what works.
+            Some(b) if b.untold && !b.wanted && (reverts(&b.pr, pr) || pr.key() == b.revert) => format!("{}, {} is in, and no check has said yet whether it helped", b.line(), b.repair),
             _ => String::new(),
         }
     }
@@ -314,10 +390,14 @@ pub fn step(d: &mut Dev, seen: &Seen, prs: &[Pr], tower: &str, now: u64) -> Vec<
     let passed = now.saturating_sub(d.looked_ms).min(2 * 60_000);
     d.looked_ms = now;
     d.fine.retain(|(c, _)| seen.passes(c) != Some(true));
+    d.passed.extend(seen.verdicts.iter().filter(|v| v.ok).map(|v| (v.check.clone(), v.sha.clone())));
+    d.passed.retain(|(_, sha)| seen.commits.contains(sha));
+    d.passed.sort();
+    d.passed.dedup();
     let ours = |sha: &str| prs.iter().find(|p| p.repo == d.repo && p.merged_by.as_deref() == Some("tower") && p.merge_commit == sha);
     // What fails since a merge of the tower's.
     let new: Vec<(Failing, Vec<&Pr>)> = seen
-        .failing()
+        .failing(&d.passed)
         .into_iter()
         // One that never passed there says nothing of a merge.
         .filter(|f| f.passed && !d.fine.iter().any(|(c, _)| *c == f.check))
@@ -336,12 +416,18 @@ pub fn step(d: &mut Dev, seen: &Seen, prs: &[Pr], tower: &str, now: u64) -> Vec<
             let pr = from.iter().find(|p| f.from.first() == Some(&p.merge_commit)).unwrap_or(&from[0]);
             // What else came in between, the tower's or not.
             let named = |c: &String| prs.iter().find(|p| p.repo == d.repo && p.merge_commit == *c).map(|p| p.key()).unwrap_or_else(|| format!("commit {}", c.chars().take(7).collect::<String>()));
+            let mut others: Vec<&String> = vec![];
+            for c in new.iter().flat_map(|(f, _)| &f.from).filter(|c| **c != pr.merge_commit) {
+                if !others.contains(&c) {
+                    others.push(c);
+                }
+            }
             let mut b = Broken {
                 checks: new.iter().map(|(f, _)| f.check.clone()).collect(),
                 url: f.url.clone(),
                 pr: pr.key(),
-                others: f.from.iter().filter(|c| **c != pr.merge_commit).map(named).collect(),
-                sure: f.from.len() == 1,
+                sure: others.is_empty() && !new.iter().any(|(f, _)| f.shaky),
+                others: others.into_iter().map(named).collect(),
                 since_ms: now,
                 ..Default::default()
             };
@@ -350,7 +436,7 @@ pub fn step(d: &mut Dev, seen: &Seen, prs: &[Pr], tower: &str, now: u64) -> Vec<
             d.broken = Some(b);
         }
         Some(b) => {
-            (b.waited_ms, b.state_ms) = (b.waited_ms + passed, b.state_ms + passed);
+            (b.waited_ms, b.state_ms, b.repair_ms) = (b.waited_ms + passed, b.state_ms + passed, b.repair_ms + passed);
             for (f, _) in &new {
                 if !b.checks.contains(&f.check) {
                     b.checks.push(f.check.clone());
@@ -359,6 +445,14 @@ pub fn step(d: &mut Dev, seen: &Seen, prs: &[Pr], tower: &str, now: u64) -> Vec<
             b.checks.retain(|c| seen.passes(c) != Some(true));
             if b.checks.is_empty() {
                 let b = d.broken.take().unwrap_or_default();
+                // (Unless a revert is what repaired it: then it isn't in any more.)
+                if !prs.iter().any(|p| p.state == "merged" && p.base == d.base && (reverts(&b.pr, p) || p.key() == b.revert)) {
+                    let why = format!("{} works again with #{} in it", d.base, b.pr.rsplit_once('#').map(|(_, n)| n).unwrap_or(""));
+                    // (What the user or a tower said of it before stands.)
+                    if !d.kept.iter().any(|k| k.pr == b.pr && k.said && now < k.until_ms) {
+                        d.keep(&b, &why, false, now + FIX_MS);
+                    }
+                }
                 if !b.card.is_empty() {
                     acts.push(Act::Settle(b.card.clone()));
                 }
@@ -372,6 +466,12 @@ pub fn step(d: &mut Dev, seen: &Seen, prs: &[Pr], tower: &str, now: u64) -> Vec<
             let open = all.iter().any(|p| p.open());
             // A repair that is in, and it fails there too.
             let failed = all.iter().find(|p| p.state == "merged" && b.checks.iter().any(|c| seen.ran_with(c, &p.merge_commit)));
+            // The last one that went in: its deploy takes its time, and the wait counts from its merge.
+            let last = all.iter().filter(|p| p.state == "merged" && !reverts(&b.pr, p) && p.key() != b.revert).max_by_key(|p| p.merged_ms.or(p.closed_ms)).map(|p| (p.key(), b.checks.iter().any(|c| seen.ran_with(c, &p.merge_commit))));
+            if let Some((k, _)) = last.as_ref().filter(|(k, _)| *k != b.repair) {
+                (b.repair, b.repair_ms) = (k.clone(), 0);
+            }
+            b.untold = last.is_some_and(|(_, ran)| !ran);
             let why = match b.state.as_str() {
                 "handed" => None,
                 // Decided (by the user on their card, or before the daemon stopped) and not opened yet;
@@ -382,6 +482,9 @@ pub fn step(d: &mut Dev, seen: &Seen, prs: &[Pr], tower: &str, now: u64) -> Vec<
                 }
                 _ if open => None,
                 _ if failed.is_some() => failed.map(|p| format!("{} is in, and it still fails", p.key())),
+                "asked" if b.untold && b.repair_ms < FIX_MS => None,
+                // (Not reverted under its own repair: that may be what the deploy waits for.)
+                "asked" if b.untold => Some(format!("{} is in, and {} minutes later no check has said whether it helped", b.repair, FIX_MS / 60_000)),
                 "asked" if b.state_ms >= FIX_MS && b.sure => {
                     b.to("reverting");
                     acts.push(Act::Revert(b.pr.clone()));
@@ -397,6 +500,7 @@ pub fn step(d: &mut Dev, seen: &Seen, prs: &[Pr], tower: &str, now: u64) -> Vec<
             if b.card.is_empty() && b.waited_ms >= USER_MS {
                 let n = b.pr.rsplit_once('#').map(|(_, n)| n).unwrap_or("").to_string();
                 let how = match (b.state.as_str(), b.revert.as_str()) {
+                    _ if b.untold => format!("{} is in, and no check has said yet whether it helped.", b.repair),
                     ("reverting", r) if !r.is_empty() => format!("{r} reverts it and isn't in yet."),
                     ("asked", _) => "Its session is on a fix that isn't in yet.".into(),
                     _ => "Its space's tower is on it.".into(),
@@ -511,8 +615,8 @@ mod tests {
         let said: Vec<(&str, &str, bool)> = s.verdicts.iter().map(|v| (v.check.as_str(), v.sha.as_str(), v.ok)).collect();
         assert_eq!(said, [("Vercel", "c3", false), ("Vercel", "c1", true), ("Deploy functions", "c2", false), ("Deploy", "older", true)]);
         // Failed at c3, and at c2 it hadn't ended: either may be it.
-        let f = s.failing();
-        assert_eq!(f.iter().find(|f| f.check == "Vercel").unwrap(), &Failing { check: "Vercel".into(), url: "https://vercel.com/x".into(), from: vec!["c3".into(), "c2".into()], passed: true, workflow: 0 });
+        let f = s.failing(&[]);
+        assert_eq!(f.iter().find(|f| f.check == "Vercel").unwrap(), &Failing { check: "Vercel".into(), url: "https://vercel.com/x".into(), from: vec!["c3".into(), "c2".into()], passed: true, ..Default::default() });
         assert!(read(&json!({ "data": { "repository": { "ref": null } } }), &runs, "dev").is_none());
     }
 
@@ -520,7 +624,7 @@ mod tests {
     #[test]
     fn a_check_run_again_counts_as_its_last_run() {
         let s = seen(&["c2", "c1"], &[run("Deploy", "push", "c2", "failure", 5), run("Deploy", "push", "c2", "success", 9), run("Deploy", "push", "c1", "success", 1)]);
-        assert!(s.failing().is_empty());
+        assert!(s.failing(&[]).is_empty());
     }
 
     #[test]
@@ -680,5 +784,58 @@ mod tests {
         assert_eq!([at(5, 1), at(60, 1), at(60, 5), at(600, 5), at(600, 15)], [true, false, true, false, true]);
         assert!(!Dev::default().due(0, WATCH_MS), "a week after the last merge");
         assert!(Dev { broken: Some(Broken::default()), ..dev() }.due(0, WATCH_MS), "but while it is broken");
+    }
+
+    /// It passed at the merge's own commit, and fails there later (a nightly
+    /// run, a deploy started again, a token that ran out): not that merge's
+    /// doing. A newer merge it fails at too may be the cause or not: told,
+    /// and never reverted on that.
+    #[test]
+    fn a_check_that_passed_at_the_merge_doesnt_blame_it_later() {
+        let prs = [merged(12, "c2"), merged(11, "c1"), merged(13, "c3")];
+        for (event, name) in [("schedule", "Nightly e2e"), ("workflow_dispatch", "Deploy"), ("push", "Deploy")] {
+            let s = seen(&["c2", "c1", "c0"], &[run(name, event, "c2", "failure", 50), run(name, event, "c2", "success", 20), run(name, event, "c1", "success", 1)]);
+            let mut d = dev();
+            assert!(looks(&mut d, &s, &prs, 1_000 * MIN, 50).is_empty() && d.broken.is_none(), "{event}");
+            // Not among what GitHub shows any more: remembered.
+            let s = seen(&["c2", "c1", "c0"], &[run(name, event, "c2", "failure", 50), run(name, event, "c1", "success", 1)]);
+            assert!(looks(&mut d, &s, &prs, 1_050 * MIN, 50).is_empty() && d.broken.is_none(), "{event}");
+            let s = seen(&["c3", "c2", "c1"], &[run(name, event, "c3", "failure", 55), run(name, event, "c2", "failure", 50), run(name, event, "c1", "success", 1)]);
+            let acts = looks(&mut d, &s, &prs, 1_100 * MIN, 60);
+            assert!(matches!(&acts[..], [Act::Tell(a, _), Act::Hand(b, _)] if a == "o/app#13" && b == "o/app#13"), "{event}: {acts:?}");
+        }
+        // Commits that aren't seen any more are forgotten.
+        let mut d = dev();
+        step(&mut d, &seen(&["c2", "c1"], &[run("Deploy", "push", "c1", "success", 1)]), &prs, "tower", MIN);
+        assert_eq!(d.passed, [("Deploy".to_string(), "c1".to_string())]);
+        step(&mut d, &seen(&["c4", "c3"], &[run("Deploy", "push", "c4", "success", 9)]), &prs, "tower", 2 * MIN);
+        assert_eq!(d.passed, [("Deploy".to_string(), "c4".to_string())]);
+    }
+
+    /// Two checks broken by two merges: the session that is asked hears of
+    /// the other merge too, and nothing is reverted on a guess.
+    #[test]
+    fn two_breaks_of_two_merges_name_both() {
+        let prs = [merged(12, "c2"), merged(13, "c3")];
+        let s = seen(&["c3", "c2", "c1"], &[run("Deploy", "push", "c3", "failure", 9), run("Deploy", "push", "c2", "success", 5), run("CI", "push", "c3", "failure", 9), run("CI", "push", "c2", "failure", 5), run("CI", "push", "c1", "success", 1)]);
+        let mut d = dev();
+        let acts = looks(&mut d, &s, &prs, 1_000 * MIN, 60);
+        assert!(matches!(&acts[..], [Act::Tell(k, a), Act::Hand(_, b)] if k == "o/app#12" && a.contains("o/app#13") && b.contains("o/app#13")), "{acts:?}");
+    }
+
+    #[test]
+    fn what_takes_a_pr_back_is_known_by_its_branch_or_its_title() {
+        let pr = |head: &str, title: &str| Pr { head: head.into(), title: title.into(), ..merged(30, "") };
+        for (head, title, yes) in [
+            ("revert-12-feat-12", "Back to the old cart", true),
+            ("undo-cart", "Revert \"Show the total\" (#12)", true),
+            ("revert-120-feat", "Revert \"x\" (#120)", false),
+            // The one that brings it back again.
+            ("revert-30-revert-12-feat-12", "Revert \"Revert \"Show the total\" (#12)\"", false),
+            ("fix-cart", "Repair the cart after #12", false),
+        ] {
+            assert_eq!(reverts("o/app#12", &pr(head, title)), yes, "{head}, {title}");
+        }
+        assert!(!reverts("o/api#12", &pr("revert-12-feat-12", "")), "another repo's");
     }
 }

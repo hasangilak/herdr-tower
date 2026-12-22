@@ -3065,6 +3065,26 @@ pub(super) mod tests {
         assert!(r.options.iter().all(|o| o.label.contains("#12")) && r.options[2].label.starts_with(MERGE_ON));
     }
 
+    /// The daemon's own queue, kept in `file`, and the watch's way to it.
+    fn queue(gh: &std::path::Path, file: &str, said: &Said) -> (super::super::decisions::Decisions, Aftercare) {
+        let shared = super::super::state::Shared::new(super::super::state::State::new("ptt", "test", "test"));
+        let q = super::super::decisions::Decisions::at(shared, gh.with_file_name(file));
+        let (r, a, s) = (q.clone(), q.clone(), q.clone());
+        let after = Aftercare {
+            raise_dev: Arc::new(move |pr, title, detail| Some(r.raise(dev_raise(pr, title, detail)).0.id)),
+            answer: Arc::new(move |id| a.get(id).filter(|d| d.state == crate::decisions::State::Answered).map(|d| d.answer)),
+            settle: Arc::new(move |id| drop(s.dismiss(id))),
+            ..aftercare(Arc::new(std::sync::Mutex::new(OnDev::NotYet)), said.clone(), false)
+        };
+        (q, after)
+    }
+
+    /// The open cards about a broken dev.
+    fn dev_cards(q: &super::super::decisions::Decisions) -> Vec<crate::decisions::Decision> {
+        let listed = q.list(None, false);
+        listed["decisions"].as_array().or(listed.as_array()).into_iter().flatten().filter_map(|c| q.get(c["id"].as_str()?)).filter(|c| c.why == BROKEN_DEV_WHY).collect()
+    }
+
     /// The daemon's own queue, a dev broken for two hours with nobody left
     /// there, and its card: (gh, prs, the queue, the watch, the card's id, what the tower was told, the time).
     fn dev_card(tag: &str, sure: bool) -> (std::path::PathBuf, Prs, super::super::decisions::Decisions, super::super::dev_watch::DevWatch, String, Said, u64) {
@@ -3073,23 +3093,13 @@ pub(super) mod tests {
         if !sure {
             dev_shows(&gh, &["c3", "c2", "c1"], &[("c3", false), ("c1", true)]);
         }
-        let shared = super::super::state::Shared::new(super::super::state::State::new("ptt", "test", "test"));
-        let q = super::super::decisions::Decisions::at(shared, gh.with_file_name("decisions.json"));
-        let (r, a, s) = (q.clone(), q.clone(), q.clone());
-        let after = Aftercare {
-            raise_dev: Arc::new(move |pr, title, detail| Some(r.raise(dev_raise(pr, title, detail)).0.id)),
-            answer: Arc::new(move |id| a.get(id).filter(|d| d.state == crate::decisions::State::Answered).map(|d| d.answer)),
-            settle: Arc::new(move |id| drop(s.dismiss(id))),
-            ..aftercare(Arc::new(std::sync::Mutex::new(OnDev::NotYet)), said.clone(), false)
-        };
+        let (q, after) = queue(&gh, "decisions.json", &said);
         let d = super::super::dev_watch::DevWatch::open(prs.clone(), gh.with_file_name("dev-health-2.json"), after, |_| None);
         let now = crate::history::now_ms();
         for i in (1..=125).step_by(2) {
             d.tick(now + i * MIN);
         }
-        let listed = q.list(None, false);
-        let ids: Vec<String> = listed["decisions"].as_array().or(listed.as_array()).into_iter().flatten().filter_map(|c| c["id"].as_str().map(String::from)).collect();
-        let card = ids.iter().filter_map(|id| q.get(id)).find(|c| c.why == BROKEN_DEV_WHY).unwrap_or_else(|| panic!("{listed}"));
+        let card = dev_cards(&q).pop().expect("a card");
         assert!(card.sessions.is_empty() && card.options.len() == 3, "{card:?}");
         (gh, prs, q.clone(), d, card.id.clone(), said, now + 126 * MIN)
     }
@@ -3950,5 +3960,286 @@ pub(super) mod tests {
             m.ask_another(Part::Files, &prs.get(&k).unwrap(), now + (60 + 6 * i) * MIN);
         }
         assert_eq!(asked(), [13, 13, 14, 15]);
+    }
+
+    // ---- a dev that needs no repair any more, and what a plan declares ----
+
+    /// The PR that takes #12 back, as `gh pr revert 12` makes it: `session`'s, or not known to the tower yet.
+    fn revert_of_12(gh: &std::path::Path, prs: &Prs, n: u64, session: Option<&str>) -> String {
+        serve(gh, n, "dev", &["src/Cart.tsx"], "r1");
+        merges_as(gh, n, "c3");
+        let f = gh.with_file_name(format!("pr-{n}.json"));
+        std::fs::write(&f, std::fs::read_to_string(&f).unwrap().replace(&format!("\"feat-{n}\""), "\"revert-12-feat-12\"").replace(&format!("\"PR {n}\""), "\"Revert \\\"PR 12\\\" (#12)\"")).unwrap();
+        std::fs::write(gh.with_file_name("list.json"), json!([{ "number": n, "headRefName": "revert-12-feat-12", "isCrossRepository": false }]).to_string()).unwrap();
+        let k = format!("o/app#{n}");
+        if let Some(t) = session {
+            prs.found(&[("o/app".into(), n)], t, "web", Some("shop"), true);
+            prs.report_check(&k, "It takes back o/app#12 and nothing else", "passed", "nothing added", t).unwrap();
+            prs.reported_ago(&k, 60_000);
+        }
+        k
+    }
+
+    /// The tower opened the revert, or the session did; then the deploy, started again, passes: #12 stays.
+    #[test]
+    fn a_revert_isnt_merged_once_dev_works_again() {
+        const MIN: u64 = 60_000;
+        for by_its_session in [false, true] {
+            let (gh, prs, m, said, d) = broken_dev(&format!("dev-heals-{by_its_session}"), by_its_session);
+            let now = crate::history::now_ms();
+            if by_its_session {
+                assert!(m.tick_at(now + MIN).is_empty());
+                revert_of_12(&gh, &prs, 30, Some("t7"));
+                assert_eq!(d.holds(&prs.get("o/app#30").unwrap()), "", "while dev is broken it may go in");
+            } else {
+                serve(&gh, 30, "dev", &["src/Cart.tsx"], "r1");
+                merges_as(&gh, 30, "c3");
+                std::fs::write(gh.with_file_name("revert-12"), "30").unwrap();
+                assert!(m.tick_at(now + 2 * MIN).is_empty());
+            }
+            assert!(prs.get("o/app#30").unwrap().open());
+            // The service is back: the deploy of the very same commit passes.
+            dev_shows(&gh, &["c2", "c1"], &[("c2", true), ("c1", true)]);
+            assert!(m.tick_at(now + 4 * MIN).is_empty());
+            // Its reviewer, who started before that, agrees.
+            agreed(&prs, "o/app#30", 0);
+            assert!(m.tick_at(now + 6 * MIN).is_empty() && prs.get("o/app#30").unwrap().open(), "a change that works was taken out of dev");
+            let Path::Yours(why) = auto_path(&prs.get("o/app#30").unwrap(), true) else { panic!("not the user's") };
+            assert_eq!(why, "on hold: it reverts o/app#12, and dev works again with #12 in it");
+            assert_eq!(said.lock().unwrap().iter().filter(|s| s.contains("doesn't merge o/app#30") && s.contains("gh pr close 30")).count(), 1, "{said:?}");
+            // The user wants it out all the same: they let it go, and it isn't held a second time.
+            prs.set_held("o/app#30", None);
+            assert_eq!(m.tick_at(now + 8 * MIN), ["o/app#30"]);
+        }
+    }
+
+    /// "Merge on, #12 is fine", or `tower dev ok`: no revert of #12 goes in
+    /// after that, neither one that is open, nor one opened later, nor with
+    /// GitHub silent at that look.
+    #[test]
+    fn the_users_merge_on_isnt_answered_with_the_revert() {
+        const MIN: u64 = 60_000;
+        for (how, when, silent) in [("card", "open", false), ("card", "open", true), ("card", "later", false), ("tower dev ok", "open", false), ("tower dev ok", "later", false)] {
+            let name = format!("{how}, the revert {when}, GitHub silent: {silent}");
+            let (gh, prs, q, d, id, said, now) = dev_card(&format!("dev-fine-{}-{when}-{silent}", how.len()), true);
+            let open = || {
+                revert_of_12(&gh, &prs, 30, Some("t50"));
+                agreed(&prs, "o/app#30", 0);
+            };
+            if when == "open" {
+                open();
+            }
+            if how == "card" { answers(&q, &id, json!({ "choice": 2 })) } else { drop(d.request("ok", "o/app", "a service was down", now).unwrap()) }
+            if silent {
+                std::fs::remove_file(gh.with_file_name("dev-runs.json")).unwrap();
+            }
+            let m = AutoMerger::new(prs.clone(), || true).with_dev_watch(d.clone());
+            assert!(m.tick_at(now).is_empty(), "{name}");
+            if when == "later" {
+                open();
+            }
+            for i in 1..4 {
+                assert!(m.tick_at(now + i * 2 * MIN).is_empty(), "{name}");
+            }
+            let why = prs.get("o/app#30").unwrap().held.unwrap().line();
+            assert!(why.contains("it reverts o/app#12") && why.contains(if how == "card" { "the user answered \u{201c}Merge on, #12 is fine\u{201d}" } else { "a service was down" }), "{name}: {why}");
+            assert_eq!(said.lock().unwrap().iter().filter(|s| s.contains("doesn't merge o/app#30")).count(), 1, "{name}: {said:?}");
+        }
+    }
+
+    /// #12 breaks another check later: the tower doesn't revert it over the
+    /// user's word. When they then say to revert it, the revert it held goes in.
+    #[test]
+    fn a_kept_pr_is_reverted_only_on_the_users_newer_word() {
+        const MIN: u64 = 60_000;
+        let (gh, prs, q, d, id, said, now) = dev_card("dev-newer-word", true);
+        // (One it couldn't open, before the card.)
+        let reverts = || calls(&gh).matches("pr revert").count();
+        let before = reverts();
+        revert_of_12(&gh, &prs, 30, Some("t50"));
+        agreed(&prs, "o/app#30", 0);
+        answers(&q, &id, json!({ "choice": 2 }));
+        let m = AutoMerger::new(prs.clone(), || true).with_dev_watch(d.clone());
+        assert!(m.tick_at(now).is_empty() && prs.get("o/app#30").unwrap().held.is_some());
+        // (Hours later. The queue's clock is the real one, and the same card within half an hour of its answer is none.)
+        let (q, after) = queue(&gh, "decisions-later.json", &said);
+        let d = super::super::dev_watch::DevWatch::open(prs.clone(), gh.with_file_name("dev-health-2.json"), after, |_| None);
+        let m = AutoMerger::new(prs.clone(), || true).with_dev_watch(d);
+        // A check that passed before #12 and fails with it, for the first time now.
+        let f = gh.with_file_name("dev-runs.json");
+        let mut runs: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        for (sha, end) in [("c2", "failure"), ("c1", "success")] {
+            let mut r = runs["workflow_runs"][0].clone();
+            (r["name"], r["workflow_id"], r["head_sha"], r["conclusion"]) = (json!("CI"), json!(8), json!(sha), json!(end));
+            runs["workflow_runs"].as_array_mut().unwrap().push(r);
+        }
+        std::fs::write(&f, runs.to_string()).unwrap();
+        for i in 1..=65 {
+            assert!(m.tick_at(now + i * 2 * MIN).is_empty());
+        }
+        assert!(said.lock().unwrap().iter().any(|s| s.contains("CI fails since #12") && s.contains("It isn't reverted: the user answered")), "{said:?}");
+        assert_eq!(reverts(), before);
+        let card = dev_cards(&q).pop().expect("a second card");
+        answers(&q, &card.id, json!({ "choice": 0 }));
+        let merged = (66..70).find_map(|i| m.tick_at(now + i * 2 * MIN).first().cloned());
+        assert_eq!(merged.as_deref(), Some("o/app#30"), "{:?}", prs.get("o/app#30").unwrap().held);
+        assert_eq!(reverts(), before, "the one that was open");
+    }
+
+    /// Its session's repair goes in at minute 44, or at minute 100 after a
+    /// longer review, and its deploy still runs: nothing is reverted under
+    /// it. When no result comes in 45 minutes, its space's tower looks.
+    #[test]
+    fn no_revert_while_a_repair_is_deploying() {
+        const MIN: u64 = 60_000;
+        for at in [44, 100] {
+            let (gh, prs, m, said, d) = broken_dev(&format!("dev-repair-{at}"), true);
+            let now = crate::history::now_ms();
+            for i in 1..=20 {
+                d.tick(now + i * MIN);
+            }
+            let fix = another(&gh, &prs, 21, "t7", "c3");
+            // (Opened after the break: the test's clock runs ahead of the store's.)
+            prs.change(&fix, |p| {
+                p.found_ms = now + 20 * MIN;
+                p.review.as_mut().unwrap().status = "reviewing".into();
+                true
+            });
+            for i in 21..at {
+                d.tick(now + i * MIN);
+            }
+            // The session opened a revert as well, to be safe, and it is agreed on.
+            revert_of_12(&gh, &prs, 30, Some("t7"));
+            std::fs::write(gh.with_file_name("revert-12"), "31").unwrap();
+            agreed(&prs, &fix, 0);
+            assert_eq!(m.tick_at(now + at * MIN), [fix.clone()]);
+            // (Merged now, by the test's clock.)
+            prs.change(&fix, |p| {
+                p.merged_ms = Some(now + at * MIN);
+                p.closed_ms = p.merged_ms;
+                true
+            });
+            // Not deployed yet: GitHub shows the commit, and no result for it.
+            dev_shows(&gh, &["c3", "c2", "c1"], &[("c2", false), ("c1", true)]);
+            d.tick(now + (at + 1) * MIN);
+            assert_eq!(d.holds(&prs.get("o/app#30").unwrap()), "Deploy fails since #12, o/app#21 is in, and no check has said yet whether it helped");
+            agreed(&prs, "o/app#30", 0);
+            assert!(m.tick_at(now + (at + 2) * MIN).is_empty(), "the revert, over a repair that may have helped");
+            // (Given up again: nothing is open any more.)
+            prs.change("o/app#30", |p| {
+                p.state = "closed".into();
+                true
+            });
+            let handed = || said.lock().unwrap().iter().filter(|s| s.starts_with("tower: ") && s.contains("o/app#21 is in, and 45 minutes later no check has said whether it helped")).count();
+            for i in 3..=44 {
+                d.tick(now + (at + i) * MIN);
+            }
+            assert_eq!(handed(), 0, "{said:?}");
+            for i in 45..=60 {
+                d.tick(now + (at + i) * MIN);
+            }
+            assert_eq!((handed(), calls(&gh).matches("pr revert 12").count()), (1, 0), "at minute {at}: {said:?}");
+        }
+    }
+
+    /// The nightly run, end to end: it passed at the merge's commit, and
+    /// fails there the night after. Or the same run started again fails:
+    /// GitHub shows only that last try, and the tower remembers the pass.
+    #[test]
+    fn a_later_failure_doesnt_revert_what_the_check_passed_with() {
+        const MIN: u64 = 60_000;
+        for again in [false, true] {
+            let (gh, prs, _, said, _) = broken_dev(&format!("dev-nightly-{again}"), false);
+            let d = super::super::dev_watch::DevWatch::open(prs.clone(), gh.with_file_name("dev-health-9.json"), aftercare(Arc::new(std::sync::Mutex::new(OnDev::NotYet)), said.clone(), false), |_| None);
+            let run = |sha: &str, ok: bool, day: u32| json!({ "name": "Nightly e2e", "path": ".github/workflows/nightly.yml", "event": "schedule", "workflow_id": 9, "head_branch": "dev", "head_sha": sha, "status": "completed", "conclusion": if ok { "success" } else { "failure" }, "html_url": "https://github.com/o/app/actions/runs/9", "updated_at": format!("2026-12-{day:02}T02:00:00Z") });
+            let show = |runs: Vec<Value>| std::fs::write(gh.with_file_name("dev-runs.json"), json!({ "workflow_runs": runs }).to_string()).unwrap();
+            serve(&gh, 30, "dev", &["src/Cart.tsx"], "r1");
+            std::fs::write(gh.with_file_name("revert-12"), "30").unwrap();
+            let now = crate::history::now_ms();
+            show(vec![run("c2", true, 21), run("c1", true, 20)]);
+            d.tick(now + MIN);
+            let after = if again { vec![run("c2", false, 21), run("c1", true, 20)] } else { vec![run("c2", false, 22), run("c2", true, 21), run("c1", true, 20)] };
+            show(after);
+            // (Another start of the daemon knows it still.)
+            let d = d.again();
+            for i in 2..=5 {
+                d.tick(now + i * MIN);
+            }
+            assert_eq!(calls(&gh).matches("pr revert 12").count(), 0, "started again: {again}");
+            assert_eq!(d.request("status", "", "", 1).unwrap()[0]["works"], true);
+        }
+    }
+
+    /// Said in a sentence that names a second danger first: money and
+    /// deleted data stay the user's, whatever its reviewer says of the first.
+    #[test]
+    fn what_a_plan_declares_counts_under_every_kind_it_names() {
+        let (_, prs, k) = ready("plan-kinds", 12, &["src/Cart.tsx"]);
+        // What the reviewer can say of each flag: that it isn't so, or that it may go in.
+        let rule = |s: &prscore::Score, clear: bool| {
+            prs.change(&k, |p| {
+                p.score = Some(prscore::Score { sha: p.head_sha.clone(), ..s.clone() });
+                p.rulings.clear();
+                true
+            });
+            assert!(matches!(auto_path(&prs.get(&k).unwrap(), true), Path::Yours(_)), "nothing said of it: {:?}", s.reasons);
+            for kind in &s.flags {
+                let word = if clear { "clear" } else { into_dev::vouch(kind).unwrap_or("real") };
+                let _ = prs.rule(&k, &format!("{kind} {word} I read handler() in src/orders/job.ts, the merge changes nothing outside dev"), "t9");
+            }
+            auto_path(&prs.get(&k).unwrap(), true)
+        };
+        let plan = |items: &[&str], migration: bool| prscore::score(&prscore::Evidence { title: "Orders".into(), migration, escalate: items.iter().map(|x| x.to_string()).collect(), ..Default::default() });
+        for item in [
+            "an AWS Lambda that purges orders older than a year",
+            "a deploy script that deletes all test orders",
+            "a new SQS queue on AWS for Stripe refunds",
+            "login: hard delete of accounts on logout",
+            "a rollout that overwrites the saved addresses",
+        ] {
+            let s = plan(&[item], false);
+            assert_eq!(s.flags.len(), 2, "{item}: {:?}", s.flags);
+            for clear in [true, false] {
+                assert!(matches!(rule(&s, clear), Path::Yours(_)), "{item}, cleared: {clear}");
+            }
+        }
+        // Every item is said, also two of one kind, and one of a kind the plan declares anyway.
+        for (items, migration) in [(["a new AWS queue for dev", "AWS: the DNS entry of the live shop"], false), (["a new font licence", "sends an email to every customer"], false), (["a migration of the carts", "a backfill of the totals"], true)] {
+            let s = plan(&items, migration);
+            assert!(s.flags.len() == 1 && items.iter().all(|i| s.reasons[0].contains(i)), "{:?}", s.reasons);
+        }
+        // One in words the tower doesn't know is its reviewer's to judge, who is told what to look for.
+        let s = plan(&["raises the price of the Pro plan", "sends an email to every customer"], false);
+        assert_eq!(s.flags, ["escalate"]);
+        prs.change(&k, |p| {
+            p.score = Some(prscore::Score { sha: p.head_sha.clone(), ..s.clone() });
+            p.rulings.clear();
+            true
+        });
+        let task = into_dev::rule_lines(&prs.get(&k).unwrap(), "tower");
+        for word in ["raises the price of the Pro plan", "every customer", "money and prices", "about customers", "about deleting", "it is real"] {
+            assert!(task.contains(word), "{word}: {task}");
+        }
+        assert_eq!(rule(&s, false), Path::Ready);
+    }
+
+    /// What the phone gets of a PR that waits: it reads the merge's warnings, not every field.
+    #[test]
+    fn a_hold_and_a_check_that_is_gone_are_among_the_merges_warnings() {
+        let (_, prs, k) = ready("gate-hold", 12, &["src/Cart.tsx"]);
+        let warnings = || crate::prs::gate(&prs.get(&k).unwrap()).warnings;
+        assert_eq!(warnings(), Vec::<String>::new());
+        prs.set_held(&k, Some(into_dev::Held { words: "not before Monday".into(), by: "mac".into(), at_ms: 1, card: true }));
+        prs.change(&k, |p| {
+            p.had = Some(crate::prs::Had { sha: p.head_sha.clone(), names: vec!["CI".into()], gone: vec!["CI".into()], since_ms: 1, late: true });
+            true
+        });
+        assert_eq!(warnings(), ["You put it on hold: \u{201c}not before Monday\u{201d}.", "A check it had is gone: CI."]);
+        // Of another commit, or once it is merged, neither says anything.
+        prs.change(&k, |p| {
+            (p.head_sha, p.held) = ("h2".into(), None);
+            true
+        });
+        assert!(!warnings().iter().any(|w| w.contains("gone") || w.contains("hold")), "{:?}", warnings());
     }
 }

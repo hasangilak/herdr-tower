@@ -1254,6 +1254,13 @@ pub fn gate(pr: &Pr) -> Gate {
     if let Some(b) = pr.behind.as_ref().filter(|b| pr.open() && !b.done.is_empty()) {
         g.warnings.push(format!("{} {} in already, made for this one: dev has only half of the change until it is in too.", b.done.join(" and "), if b.done.len() == 1 { "is" } else { "are" }));
     }
+    // (Said here too for a client that doesn't read these of the PR.)
+    if let Some(h) = pr.held.as_ref().filter(|_| pr.open()) {
+        g.warnings.push(format!("{}.", capital(h.line().trim_end_matches('.'))));
+    }
+    if let Some(h) = pr.had.as_ref().filter(|h| pr.open() && h.sha == pr.head_sha && !h.gone.is_empty()) {
+        g.warnings.push(format!("A check it had is gone: {}.", h.gone.join(", ")));
+    }
     if pr.open() && !pr.dev_broken.is_empty() {
         g.warnings.push(format!("{} is broken since the tower's last merges: {}.", capital(&pr.base), pr.dev_broken));
     }

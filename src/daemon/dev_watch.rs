@@ -5,6 +5,7 @@
 
 use super::automerge::Aftercare;
 use crate::dev_health::{self as health, Act, Broken, Dev, Seen};
+use crate::into_dev::{BY_DEV, Held};
 use crate::prs::{Pr, Prs};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -42,7 +43,7 @@ fn look(bin: &Path, repo: &str, base: &str) -> Result<Seen> {
     let commits: Value = serde_json::from_str(&gh(bin, &["api", "graphql", "-f", &format!("query={}", health::QUERY), "-f", &format!("o={owner}"), "-f", &format!("n={name}"), "-f", &format!("b=refs/heads/{base}")])?)?;
     let mut seen = health::read(&commits, &recent, base).with_context(|| format!("GitHub shows no commits of {base}"))?;
     // A workflow that only fails among the recent runs: whether it ever passed, and when last.
-    for id in seen.failing().iter().filter(|f| !f.passed).map(|f| f.workflow).filter(|id| *id > 0).collect::<std::collections::BTreeSet<_>>() {
+    for id in seen.failing(&[]).iter().filter(|f| !f.passed).map(|f| f.workflow).filter(|id| *id > 0).collect::<std::collections::BTreeSet<_>>() {
         seen.add_runs(&runs(&format!("workflows/{id}/runs?status=success&per_page=1&"))?, base);
     }
     Ok(seen)
@@ -61,6 +62,12 @@ fn revert(bin: &Path, pr: &Pr, why: &str) -> Result<(u64, bool)> {
     let out = gh(bin, &["pr", "revert", &pr.number.to_string(), "--repo", &pr.repo, "--title", &title, "--body", &body])?;
     let n = out.split_whitespace().rev().find_map(crate::reviews::pr_of).map(|(_, n)| n).with_context(|| format!("gh didn't say which PR it opened: {}", out.trim()))?;
     Ok((n, true))
+}
+
+/// The session of the PR that was blamed hears that nothing is to be repaired.
+fn fine(b: &Broken, repo: &str, base: &str, why: &str) -> Act {
+    let n = b.pr.rsplit_once('#').map(|(_, n)| n).unwrap_or("");
+    Act::Tell(b.pr.clone(), format!("[tower] {} on {base} of {repo}, and {why}. Nothing more to do for it: your PR #{n} stays, and a PR that reverts it isn't merged.", b.line()))
 }
 
 impl DevWatch {
@@ -119,24 +126,23 @@ impl DevWatch {
     /// Before the tower merges into `base` of `repo`: how it is right now,
     /// when a merge of the tower's there may still be running its checks.
     pub fn before_merge(&self, repo: &str, base: &str, now: u64) {
-        if self.merged_into().iter().any(|(r, b, at)| r == repo && b == base && now.saturating_sub(*at) < health::WATCH_MS) {
+        let known = self.lock().iter().any(|d| d.repo == repo && d.base == base && (d.broken.is_some() || !d.kept.is_empty()));
+        if known || self.merged_into().iter().any(|(r, b, at)| r == repo && b == base && now.saturating_sub(*at) < health::WATCH_MS) {
             self.look(repo, base, now);
         }
     }
 
     fn look(&self, repo: &str, base: &str, now: u64) {
-        let seen = match look(self.prs.gh(), repo, base) {
-            Ok(s) => s,
-            // Nothing learned: a dev taken for broken stays so, one for working too.
-            Err(e) => {
-                eprintln!("[dev] {base} of {repo} couldn't be looked at: {e:#}");
-                return;
-            }
-        };
+        let seen = look(self.prs.gh(), repo, base);
         let tower = crate::config::tower_bin().display().to_string();
-        let mut acts: std::collections::VecDeque<Act> = self.users_answer(repo, base).into();
+        // (What the user answered counts whether GitHub says anything or not.)
+        let mut acts: std::collections::VecDeque<Act> = self.users_answer(repo, base, now).into();
         let prs = self.prs.list();
-        {
+        // Nothing learned: a dev taken for broken stays so, one for working too.
+        if let Err(e) = &seen {
+            eprintln!("[dev] {base} of {repo} couldn't be looked at: {e:#}");
+        }
+        if let Ok(seen) = seen {
             // Judged and kept in one step, before anything is said: a daemon that stops in between says nothing twice.
             let mut all = self.lock();
             let i = all.iter().position(|d| d.repo == repo && d.base == base).unwrap_or_else(|| {
@@ -152,8 +158,44 @@ impl DevWatch {
             }
             self.save(&all);
         }
+        self.keep_out(repo, base, now);
         while let Some(act) = acts.pop_front() {
             acts.extend(self.act(repo, base, act, &tower));
+        }
+    }
+
+    /// The open PRs that would take out of it what stays (`Dev::kept`) are
+    /// put on hold, once each, and whoever has one hears why. One opened
+    /// later is found at the next look: there is one right before each merge.
+    fn keep_out(&self, repo: &str, base: &str, now: u64) {
+        let open: Vec<Pr> = self.prs.list().into_iter().filter(|p| p.open() && p.repo == repo && p.base == base).collect();
+        let mut out = vec![];
+        {
+            let mut all = self.lock();
+            let Some(d) = all.iter_mut().find(|d| d.repo == repo && d.base == base) else { return };
+            let was = d.kept.len();
+            d.kept.retain(|k| now < k.until_ms);
+            for k in &mut d.kept {
+                let found: Vec<&Pr> = open.iter().filter(|p| k.undone_by(p) && !k.held.contains(&p.key())).collect();
+                for p in found {
+                    k.held.push(p.key());
+                    out.push((p.clone(), k.pr.clone(), k.why.clone()));
+                }
+            }
+            if out.is_empty() && was == d.kept.len() {
+                return;
+            }
+            self.save(&all);
+        }
+        for (p, of, why) in out {
+            eprintln!("[dev] {} isn't merged, it reverts {of}: {why}", p.key());
+            if p.held.is_none() {
+                self.prs.set_held(&p.key(), Some(Held { words: format!("it reverts {of}, and {why}"), by: BY_DEV.into(), at_ms: now, card: false }));
+            }
+            let text = format!("[tower] The tower doesn't merge {} ({}): it reverts {of}, and {why}. Close it when nobody needs it any more (gh pr close {} --repo {}). When it is still wanted, that is the user's to say.", p.key(), p.url, p.number, p.repo);
+            if !(self.after.tell)(&p, &text) {
+                (self.after.hand)(&p, text.trim_start_matches("[tower] "));
+            }
         }
     }
 
@@ -189,6 +231,19 @@ impl DevWatch {
             }
             Act::Revert(k) => {
                 let b = self.change(repo, base, |b| b.clone())?;
+                let said = {
+                    let mut all = self.lock();
+                    let d = all.iter_mut().find(|d| d.repo == repo && d.base == base)?;
+                    // (That dev worked with it in is over.)
+                    d.kept.retain(|x| x.pr != k || x.said);
+                    let said = d.kept.iter().find(|x| x.pr == k).cloned();
+                    self.save(&all);
+                    said
+                };
+                if let Some(x) = said {
+                    // Broken by it once more, by another check maybe: not reverted over their word.
+                    return hand(format!("It isn't reverted: {}", x.why));
+                }
                 let opened = self.prs.get(&k).with_context(|| format!("{k} went from the store")).and_then(|pr| {
                     let (n, new) = revert(self.prs.gh(), &pr, &format!("{} on {base} since that merge ({}).", b.line(), b.url))?;
                     let (session, name) = (self.owner)(&pr).unwrap_or_else(|| (pr.session.clone(), pr.name.clone()));
@@ -202,6 +257,7 @@ impl DevWatch {
                 match opened {
                     Ok((pr, r)) => {
                         self.change(repo, base, |b| b.revert = r.key());
+                        self.wanted_again(&r.key());
                         eprintln!("[dev] {base} of {repo}: {} reverts {k}", r.key());
                         (self.after.tell)(&pr, &format!("[tower] The tower opened {} ({}): it reverts your PR #{}, since {} on {base} and it isn't repaired. It goes in once its reviewer agrees and its CI passes. Bring your change back in a new PR when it works.", r.key(), r.url, pr.number, b.line()));
                         None
@@ -227,24 +283,31 @@ impl DevWatch {
         }
     }
 
+    /// The hold the watch put on this revert goes: it is needed after all.
+    fn wanted_again(&self, revert: &str) {
+        if self.prs.get(revert).and_then(|p| p.held).is_some_and(|h| h.by == BY_DEV) {
+            self.prs.set_held(revert, None);
+        }
+    }
+
     /// What the user answered on its card, done here once: no session or
     /// tower has to be there to run it.
-    fn users_answer(&self, repo: &str, base: &str) -> Vec<Act> {
+    fn users_answer(&self, repo: &str, base: &str, now: u64) -> Vec<Act> {
         use super::automerge::{KEEP, MERGE_ON, REVERT};
         let open = |b: &mut Broken| (!b.card.is_empty() && !b.answered).then(|| b.card.clone());
         let Some(said) = self.change(repo, base, open).flatten().and_then(|c| (self.after.answer)(&c)) else { return vec![] };
         eprintln!("[dev] {base} of {repo}: the user says \"{said}\"");
+        let on_card = format!("the user answered \u{201c}{said}\u{201d}");
         if said.starts_with(MERGE_ON) {
             let mut all = self.lock();
-            if let Some(d) = all.iter_mut().find(|d| d.repo == repo && d.base == base) {
-                d.leave("the user said so on its card");
-            }
+            let b = all.iter_mut().find(|d| d.repo == repo && d.base == base).map(|d| d.leave(&on_card, now));
             self.save(&all);
-            return vec![];
+            return b.map(|b| fine(&b, repo, base, &on_card)).into_iter().collect();
         }
         let closed = |k: &str| self.prs.get(k).is_none_or(|p| p.state == "closed");
         let Some(b) = self.change(repo, base, |b| {
             b.answered = true;
+            b.wanted = said.starts_with(REVERT);
             if !b.revert.is_empty() && closed(&b.revert) {
                 b.revert.clear();
             }
@@ -256,12 +319,22 @@ impl DevWatch {
         }) else {
             return vec![];
         };
+        // The newest word counts, also over an earlier one that it stays.
+        let word = |f: &dyn Fn(&mut Dev)| {
+            let mut all = self.lock();
+            all.iter_mut().find(|d| d.repo == repo && d.base == base).map(f);
+            self.save(&all);
+        };
         if said.starts_with(REVERT) {
+            word(&|d| d.kept.retain(|k| k.pr != b.pr));
+            for p in self.prs.list().iter().filter(|p| p.open() && p.base == base && (health::reverts(&b.pr, p) || p.key() == b.revert)) {
+                self.wanted_again(&p.key());
+            }
             return vec![];
         }
-        if said.starts_with(KEEP) && !b.revert.is_empty() {
-            // The one that reverts it isn't merged over their word.
-            self.prs.set_held(&b.revert, Some(crate::into_dev::Held { words: format!("{said}: {}", b.line()), by: "your answer on the card".into(), at_ms: crate::history::now_ms(), card: false }));
+        if said.starts_with(KEEP) {
+            // What reverts it isn't merged over their word (`keep_out`).
+            word(&|d| d.keep(&b, &on_card, true, now + health::WATCH_MS));
         }
         let n = b.pr.rsplit_once('#').map(|(_, n)| n).unwrap_or("");
         self.change(repo, base, |b| b.to("handed"));
@@ -294,11 +367,17 @@ impl DevWatch {
                     bail!("{}", if broken.is_empty() { format!("no dev of {repo} is broken by a merge of the tower's") } else { format!("{repo} is more than one repo here: name it whole, owner/repo") });
                 };
                 let d = &mut all[i];
-                let b = d.leave(why);
+                let why = format!("what fails there needs no repair: {why}");
+                let b = d.leave(&why, now);
                 d.looked_ms = now;
                 eprintln!("[dev] {} of {}: {} holds nothing: {why}", d.base, d.repo, b.line());
+                let (r, base) = (d.repo.clone(), d.base.clone());
                 self.save(&all);
                 drop(all);
+                self.keep_out(&r, &base, now);
+                if let Act::Tell(k, text) = fine(&b, &r, &base, &why) {
+                    self.prs.get(&k).map(|p| (self.after.tell)(&p, &text));
+                }
                 if !b.card.is_empty() {
                     (self.after.settle)(&b.card);
                 }
@@ -339,7 +418,7 @@ mod tests {
                 let ok = s.verdicts.iter().filter(|v| v.check == c && v.ok).count();
                 println!("  {c}: {ok} passed, {} failed", s.verdicts.iter().filter(|v| v.check == c && !v.ok).count());
             }
-            for f in s.failing() {
+            for f in s.failing(&[]) {
                 println!("  fails now: {f:?}");
             }
             // As it stands, and as it would with every merge the tower's.

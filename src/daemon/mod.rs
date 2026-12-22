@@ -1330,11 +1330,13 @@ fn score_found(plans: &plans::Plans, gh: &std::path::Path, pr: &crate::prs::Pr, 
     // just before it is kept: a revision while its diff was read (a second or two) is seen here,
     // and one after it is kept offers it its predictions (`Plans::late_link`).
     let predicted = plans.match_pr(pr, files);
+    // (Scored now: the plan may have been kept by a tower that filed what it declares otherwise.)
+    let declared = predicted.as_ref().map(|(_, p)| crate::prscore::score(&p.evidence()));
     let mut real = crate::prscore::real_score(&pr.title, files);
     if let Some(i) = &impact {
         real = crate::prscore::union(&real, &i.score());
     }
-    let mut s = crate::prscore::with_unlisted(crate::prscore::combine(predicted.as_ref().map(|(_, p)| &p.score), &real, sha), &read);
+    let mut s = crate::prscore::with_unlisted(crate::prscore::combine(declared.as_ref(), &real, sha), &read);
     let validation = predicted.as_ref().map(|(_, p)| p.validation());
     s.planned = predicted.map(|(id, p)| format!("{id}#{}", p.n));
     crate::prscore::Scored { score: Some(s), validation, impact }
