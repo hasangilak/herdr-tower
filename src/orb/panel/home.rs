@@ -31,7 +31,7 @@ use gpui::{
     Animation, AnimationExt as _, AnyElement, App, AsyncApp, Context, FontWeight, SharedString, div, prelude::*, pulsating_between,
     px,
 };
-use crate::orb::look::{fill, rgb, rgba};
+use crate::orb::look::{self, fill, rgb, rgba};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, IconName, Sizable as _, h_flex, v_flex};
 use serde_json::{Value, json};
@@ -56,6 +56,10 @@ pub(super) const KEY_GAP_MS: u64 = 500;
 
 // ---------------------------------------------------------------------------
 // Pieces every card is made of.
+
+/// Whether it speaks: a speaker with its sound, and one crossed out.
+const SPEAKER: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 9.5v5h3.5L11 19V5L6.5 9.5z"/><path d="M15 9a4.2 4.2 0 0 1 0 6"/><path d="M18 6a8.5 8.5 0 0 1 0 12"/></svg>"#;
+const SPEAKER_OFF: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 9.5v5h3.5L11 19V5L6.5 9.5z"/><path d="M15.5 9.5l5 5"/><path d="M20.5 9.5l-5 5"/></svg>"#;
 
 /// A section's heading: `SPACES`, `2 MORE WAITING`.
 pub(super) fn bay_label(text: &str) -> gpui::Div {
@@ -113,7 +117,7 @@ pub(super) fn meta_row(tag: Option<&str>, space: &str, why: &str, rest: String) 
 }
 
 /// A command or a plan on a card, as it is, in the small monospace block.
-fn verbatim(text: String) -> AnyElement {
+pub(super) fn verbatim(text: String) -> AnyElement {
     div().px_2().py_1().rounded(px(8.0)).bg(rgba(0x0000002e)).font_family("Menlo").text_xs().child(text).into_any_element()
 }
 
@@ -233,7 +237,7 @@ pub(super) fn scores_text(s: &crate::scoring::Scores) -> String {
 }
 
 /// The session a blocked card's "Show in Herdr" shows: the one waiting, else its first.
-fn blocked_address(d: &Decision) -> Option<String> {
+pub(super) fn blocked_address(d: &Decision) -> Option<String> {
     d.sessions.iter().find(|s| s.waiting).or(d.sessions.first()).map(|s| s.address.clone())
 }
 
@@ -565,7 +569,9 @@ impl Panel {
                 d.title = model::merge_title(d.prs.len());
             }
             let sending = acts.sent.contains(&d.id) || d.question_id.as_ref().is_some_and(|q| acts.sent.contains(q));
-            if d.state == Stage::Open && sending {
+            // One the tower merges right now asks nothing either.
+            let merging = !look::before() && d.kind == Kind::Merge && super::prchip::Run::of(state, &d.id).is_some_and(|r| !r.over);
+            if d.state == Stage::Open && (sending || merging) {
                 d.state = Stage::Answering;
             }
             true
@@ -630,6 +636,12 @@ impl Panel {
         }
         // Words with files are for this once; plain words can be a rule.
         let answer = if kept.is_empty() { text.trim().to_string() } else { String::new() };
+        if !look::before() {
+            let rule = self.decisions(cx).iter().find(|d| d.id == id).and_then(|d| model::rule_offer(d, &answer));
+            let body = json!({ "other": history::compose(&text, &kept), "by": "mac" });
+            self.leave(id, format!("“{said}”"), rule, model::Send::Answer { target: id.to_string(), body }, cx);
+            return;
+        }
         self.answer_decision(id, json!({ "other": history::compose(&text, &kept) }), &format!("“{said}”"), &answer, cx);
     }
 
@@ -702,6 +714,11 @@ impl Panel {
         let Some(id) = self.shown_open.clone() else { return false };
         let all = self.decisions(cx);
         let Some(d) = all.iter().find(|d| d.id == id && d.yours()) else { return false };
+        if !look::before() {
+            let Some(a) = self.card_answers(d, cx).into_iter().nth(n) else { return false };
+            self.do_press(d, a.press, cx);
+            return true;
+        }
         if d.kind == Kind::Merge && !d.prs.is_empty() {
             let Some((_, _, act)) = self.merge_acts(d, cx).into_iter().nth(n) else { return false };
             self.merge_act(d, act, cx);
@@ -824,7 +841,7 @@ impl Panel {
     /// "Make it a rule" on a receipt: asks the tower of that space, as a
     /// typed request would, to make the answer a standing rule. The tower's
     /// own behavior flow does the rest (it shows what changed, and can be undone).
-    fn make_rule(&mut self, id: &str, offer: model::RuleOffer, cx: &mut Context<Self>) {
+    pub(super) fn make_rule(&mut self, id: &str, offer: model::RuleOffer, cx: &mut Context<Self>) {
         let now = history::now_ms();
         self.tower.update(cx, |t, cx| {
             t.deck.rule_asked(id, now);
@@ -877,7 +894,7 @@ impl Panel {
     }
 
     /// While a receipt shows: draw again soon, so it goes on time.
-    fn tick_receipts(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn tick_receipts(&mut self, cx: &mut Context<Self>) {
         if self.receipt_tick.is_some() {
             return;
         }
@@ -917,6 +934,9 @@ impl Panel {
 
     /// "Tower", Mute and Full window, and the status line.
     pub(super) fn home_header(&mut self, all: &[Decision], missions: &Missions, cx: &mut Context<Self>) -> AnyElement {
+        if !look::before() {
+            return self.home_head(all, missions, cx);
+        }
         let g = glass();
         let status = self.status_el(all, missions, cx);
         let t = self.tower.read(cx);
@@ -952,6 +972,88 @@ impl Panel {
             .into_any_element()
     }
 
+    /// The floating panel's head in two lines that never change their height:
+    /// how many need you, Mute and the full window; under it what was just
+    /// answered (with Undo), or what else goes on.
+    fn home_head(&mut self, all: &[Decision], missions: &Missions, cx: &mut Context<Self>) -> AnyElement {
+        let g = glass();
+        let t = self.tower.read(cx);
+        let phase = if t.starting.is_some() { "starting" } else { t.phase() };
+        let (alive, muted, open) = (t.alive, t.muted(), t.full.is_some() && !t.full_hidden);
+        let (n, rest) = model::status_line(model::yours(&model::main_queue(all, &missions.muted())), missions.working());
+        let (title, amber): (String, bool) = match phase {
+            "off" => ("The tower is off".into(), false),
+            "starting" => ("Starting…".into(), false),
+            "listening" | "armed" => ("Listening…".into(), false),
+            _ => match n {
+                Some(n) => (n, true),
+                None => ("Nothing needs you".into(), false),
+            },
+        };
+        let working = missions.working();
+        let rest = match (phase, amber) {
+            ("off", _) => "Your sessions keep running".to_string(),
+            (_, true) => rest.trim_start_matches(['·', ' ']).to_string(),
+            _ if working == 0 => "Nothing is moving".to_string(),
+            _ => format!("{working} working"),
+        };
+        let answered = self.answered_line(cx);
+        let round = |id: &'static str, icon: Icon, on: bool, tip: &'static str| {
+            div()
+                .id(id)
+                .size(px(30.0))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .cursor_pointer()
+                .text_color(if on { g.text } else { g.muted })
+                .when(on, |el| el.bg(rgba(CARD)))
+                .hover(|s| s.bg(rgba(SOFT)).text_color(glass().text))
+                .child(icon.small())
+                .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx))
+        };
+        v_flex()
+            .px(px(20.0))
+            .pt(px(14.0))
+            .pb(px(8.0))
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap(px(2.0))
+                    .child(div().flex_1().text_size(px(20.0)).line_height(px(28.0)).font_weight(FontWeight::SEMIBOLD).when(amber, |el| el.text_color(rgb(AMBER))).child(title))
+                    // The tower-wide mute (`tower mute`): nothing is said, on the Mac or a phone.
+                    .when(alive, |el| {
+                        let (icon, tip) = if muted { (Icon::default().data(SPEAKER_OFF), "Muted: it says nothing. Click to let it speak") } else { (Icon::default().data(SPEAKER), "Mute: it says nothing, here or on the phone") };
+                        el.child(round("mute", icon, muted, tip).on_click(cx.listener(|_, _, _, cx| crate::orb::toggle_mute(cx))))
+                    })
+                    .child(round("full-window", Icon::new(IconName::Maximize), open, "Full window").on_click(cx.listener(|this, _, window, cx| {
+                        let beside = crate::orb::mac::Win::of(window).map(|w| w.frame());
+                        crate::orb::toggle_full(&this.tower.clone(), beside, cx);
+                    }))),
+            )
+            .child(div().h(px(22.0)).text_size(px(13.0)).line_height(px(20.0)).text_color(g.muted).child(match answered {
+                Some(line) => line,
+                None => div().truncate().child(rest).into_any_element(),
+            }))
+            .children(self.phone_hint(cx))
+            .into_any_element()
+    }
+
+    /// The label over a queue; in its place, while it shows, what was just answered.
+    pub(super) fn queue_label(&mut self, label: &str, cx: &mut Context<Self>) -> AnyElement {
+        if look::before() {
+            return bay_label(label).into_any_element();
+        }
+        let line = self.answered_line(cx);
+        div().h(px(22.0)).px(px(4.0)).child(match line {
+            Some(line) => line,
+            None => div().text_size(px(13.0)).line_height(px(20.0)).text_color(glass().muted).child(label.to_string()).into_any_element(),
+        })
+        .into_any_element()
+    }
+
     /// A queue as its cards: what was just answered (for a moment), the
     /// answers on their way into a session, the open card (tagged `Next` or
     /// `Picked` when `tagged`), and the rest as rows under `rest_label`.
@@ -965,6 +1067,9 @@ impl Panel {
         empty: &str,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
+        if !look::before() {
+            return self.cards(queue, !tagged, empty, cx);
+        }
         let g = glass();
         let now = history::now_ms();
         let (focus, receipts): (Option<String>, Vec<model::Receipt>) = {
@@ -1118,7 +1223,7 @@ impl Panel {
         let queue = model::main_queue(all, &missions.muted());
         let items = match self.off_items(cx) {
             Some(off) => off,
-            None => self.queue_items(&queue, true, &|n| format!("{n} more waiting"), "Nothing needs you.", cx),
+            None => self.queue_items(&queue, true, &|n| format!("{n} more waiting"), if look::before() { "Nothing needs you." } else { "" }, cx),
         };
         let spaces = self.space_chips(missions, cx);
         div()

@@ -123,6 +123,11 @@ pub fn now() -> Look {
     choice().look(DARK.load(Ordering::Relaxed) == 1)
 }
 
+/// "As before" is chosen: the layout from before December 2026 too, not only its colours.
+pub fn before() -> bool {
+    choice() == Choice::Before
+}
+
 /// The glass itself, and what is written on it.
 pub struct Glass {
     pub tint: Hsla,

@@ -769,7 +769,8 @@ impl Panel {
         // What needs the user here (a muted space's decisions show only here).
         let queue: Vec<Decision> = all.iter().filter(|d| d.live() && d.in_space(name)).cloned().collect();
         let cards = self.queue_items(&queue, false, &|n| format!("{n} more waiting here"), "Nothing needs you here.", cx);
-        items.push(bay("Needs you", cards));
+        let label = self.queue_label("Needs you", cx);
+        items.push(v_flex().w_full().gap(px(10.0)).child(label).children(cards).into_any_element());
         // What the user put on hold here: listed, not counted.
         let held: Vec<Decision> = self.held_decisions(cx).into_iter().filter(|d| d.in_space(name)).collect();
         if !held.is_empty() {

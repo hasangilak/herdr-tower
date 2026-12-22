@@ -1719,9 +1719,139 @@ pub struct Deck {
     /// Those whose answer was going in when last looked at.
     going: HashSet<String>,
     receipts: Vec<Receipt>,
+    /// The card showing: it stays so until it is answered or left.
+    showing: Option<String>,
+    /// What was answered here lately, newest last: each can be taken back
+    /// until it goes (`Left`).
+    left: Vec<Left>,
+    /// Cards whose answer didn't go, and why.
+    trouble: HashMap<String, String>,
+}
+
+/// How long an answer given here waits for an Undo before it goes.
+pub const TAKE_BACK_MS: u64 = 4000;
+
+/// What an answer sends to the daemon once it goes.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Send {
+    /// `tower answer`: a decision's or a question set's.
+    Answer { target: String, body: Value },
+    /// These PRs of a merge card, in order (`crate::daemon::merges`).
+    Merge { card: String, prs: Vec<String> },
+}
+
+impl Send {
+    /// Sends it (blocking: from the background).
+    pub fn go(self) -> anyhow::Result<()> {
+        match self {
+            Send::Answer { target, body } => crate::answers::answer(&target, body, true).map(|_| ()),
+            Send::Merge { card, prs } => {
+                let r = crate::protocol::send(&crate::protocol::Request::MergeChain { action: "start".into(), id: String::new(), card, prs, by: "mac".into() })?;
+                if !r.ok {
+                    anyhow::bail!("{}", r.error.unwrap_or_else(|| "the tower said no".into()));
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// An answer given here: the line that says so, and what it sends.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Left {
+    /// The decision it answers.
+    pub id: String,
+    pub said: String,
+    /// "Always" is offered with it.
+    pub rule: Option<RuleOffer>,
+    pub at_ms: u64,
+    /// None once it went.
+    pub send: Option<Send>,
+}
+
+impl Left {
+    /// It can still be taken back.
+    pub fn open(&self, now_ms: u64) -> bool {
+        self.send.is_some() && now_ms.saturating_sub(self.at_ms) < TAKE_BACK_MS
+    }
+
+    /// How long its line shows: until it goes, longer while it offers a rule.
+    fn life(&self) -> u64 {
+        if self.rule.is_some() { RULE_MS } else { TAKE_BACK_MS }
+    }
 }
 
 impl Deck {
+    /// Which card to show of `queue`: the one picked, else the one showing
+    /// (`open_card` falls back to the first when it is gone).
+    pub fn at(&self, queue: &[Decision]) -> Option<String> {
+        let live = |id: &&String| queue.iter().any(|d| d.yours() && d.id == **id);
+        self.focus.as_ref().filter(live).or(self.showing.as_ref().filter(live)).cloned()
+    }
+
+    /// This card shows now.
+    pub fn shows(&mut self, id: &str) {
+        if self.showing.as_deref() != Some(id) {
+            self.showing = Some(id.to_string());
+        }
+    }
+
+    /// The queue was left (closed, another view): the next look starts at its first card.
+    pub fn look_away(&mut self) {
+        (self.showing, self.focus) = (None, None);
+    }
+
+    /// An answer was given to `id` here: it goes after `TAKE_BACK_MS`
+    /// (`goes`), unless it is taken back.
+    pub fn leave(&mut self, id: &str, said: String, rule: Option<RuleOffer>, send: Send, now_ms: u64) {
+        self.left.retain(|l| l.send.is_some() || now_ms.saturating_sub(l.at_ms) < RULE_MS);
+        for l in &mut self.left {
+            l.rule = None;
+        }
+        self.trouble.remove(id);
+        self.look_away();
+        self.left.push(Left { id: id.to_string(), said, rule, at_ms: now_ms, send: Some(send) });
+    }
+
+    /// Undo: it is not sent, and its card is the one showing. False when it went already.
+    pub fn take_back(&mut self, id: &str) -> bool {
+        let Some(i) = self.left.iter().position(|l| l.id == id && l.send.is_some()) else { return false };
+        self.left.remove(i);
+        (self.focus, self.showing) = (None, Some(id.to_string()));
+        true
+    }
+
+    /// Its moment is over: what to send now (None: it was taken back).
+    pub fn goes(&mut self, id: &str) -> Option<Send> {
+        self.left.iter_mut().find(|l| l.id == id && l.send.is_some())?.send.take()
+    }
+
+    /// It didn't go: its line is over, and its card says why.
+    pub fn failed(&mut self, id: &str, why: String) {
+        self.left.retain(|l| l.id != id);
+        self.trouble.insert(id.to_string(), why);
+    }
+
+    /// Why the last answer to `id` didn't go.
+    pub fn trouble(&self, id: &str) -> Option<&str> {
+        self.trouble.get(id).map(String::as_str)
+    }
+
+    /// A new try: what went wrong before is over.
+    pub fn settle(&mut self, id: &str) {
+        self.trouble.remove(id);
+    }
+
+    /// The last answer given here, while its line shows.
+    pub fn last_left(&self, now_ms: u64) -> Option<Left> {
+        self.left.last().filter(|l| now_ms.saturating_sub(l.at_ms) < l.life()).cloned()
+    }
+
+    /// The decisions whose answer can still be taken back.
+    pub fn leaving_ids(&self) -> HashSet<String> {
+        self.left.iter().filter(|l| l.send.is_some()).map(|l| l.id.clone()).collect()
+    }
+
     /// Picks a card: it is the open one while it is the user's.
     pub fn pick(&mut self, id: &str) {
         self.focus = Some(id.to_string());
@@ -1747,6 +1877,9 @@ impl Deck {
 
     /// The user took a receipt's offer: it says so for a moment, and offers nothing more.
     pub fn rule_asked(&mut self, id: &str, now_ms: u64) {
+        if let Some(l) = self.left.iter_mut().find(|l| l.id == id) {
+            (l.said, l.rule) = ("The tower makes it a rule".into(), None);
+        }
         if let Some(r) = self.receipts.iter_mut().find(|r| r.id == id) {
             (r.text, r.rule, r.at_ms) = ("Asked the tower to make it a rule.".into(), None, now_ms);
         }
@@ -1786,6 +1919,7 @@ impl Deck {
         if self.focus.as_ref().is_some_and(|f| !all.iter().any(|d| d.yours() && &d.id == f)) {
             self.focus = None;
         }
+        self.trouble.retain(|id, _| live.contains(id));
         self.going = all.iter().filter(|d| d.state == Stage::Answering).map(|d| d.id.clone()).collect();
         self.seen = live;
         added
@@ -2284,6 +2418,51 @@ mod tests {
         let m = missions(&state, &spaces, &live, &known, &[]);
         assert_eq!((m.open[0].done_when.as_str(), m.open[0].standing, m.open[1].ready(), m.open[1].report.as_str()), ("the plan is agreed", true, true, "Released."));
         assert_eq!(m.quiet, ["empty"]);
+    }
+
+    fn send(target: &str) -> Send {
+        Send::Answer { target: target.into(), body: serde_json::json!({ "choice": 0 }) }
+    }
+
+    #[test]
+    fn an_answer_can_be_taken_back_until_it_goes() {
+        let mut deck = Deck::default();
+        deck.leave("d1", "Yes".into(), None, send("d1"), 1_000);
+        assert_eq!(deck.last_left(1_500).map(|l| (l.said.clone(), l.open(1_500))), Some(("Yes".into(), true)));
+        assert!(deck.take_back("d1"));
+        assert!(deck.goes("d1").is_none(), "nothing is sent");
+        assert!(deck.last_left(1_600).is_none());
+        // Given again, and gone: Undo comes too late, and it goes once.
+        deck.leave("d1", "No".into(), None, send("d1"), 2_000);
+        assert!(deck.goes("d1").is_some());
+        assert!(!deck.take_back("d1"));
+        assert!(deck.goes("d1").is_none());
+    }
+
+    #[test]
+    fn an_answer_that_did_not_go_says_why_on_its_card() {
+        let mut deck = Deck::default();
+        deck.leave("d1", "Yes".into(), None, send("d1"), 0);
+        deck.goes("d1");
+        deck.failed("d1", "the question changed".into());
+        assert_eq!(deck.trouble("d1"), Some("the question changed"));
+        assert!(deck.last_left(10).is_none(), "nothing says it was answered");
+        deck.settle("d1");
+        assert_eq!(deck.trouble("d1"), None);
+    }
+
+    #[test]
+    fn the_card_showing_stays_when_a_more_urgent_one_comes_in() {
+        let d = |id: &str| Decision { id: id.into(), ..Default::default() };
+        let mut deck = Deck::default();
+        deck.shows("d1");
+        assert_eq!(deck.at(&[d("d2"), d("d1")]).as_deref(), Some("d1"), "d2 came in before it");
+        assert_eq!(deck.at(&[d("d2")]), None, "it is over: the first one shows");
+        // Picked by the user: that one. The panel closed: from the first again.
+        deck.pick("d2");
+        assert_eq!(deck.at(&[d("d1"), d("d2")]).as_deref(), Some("d2"));
+        deck.look_away();
+        assert_eq!(deck.at(&[d("d1"), d("d2")]), None);
     }
 
     #[test]

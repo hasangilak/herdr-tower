@@ -326,6 +326,40 @@ fn pid_alive(pid: i32) -> bool {
 // ---------------------------------------------------------------------------
 // Running `tower` and `hc`, off the UI thread.
 
+/// An answer given on a card (`model::Deck::leave`): the card goes at once,
+/// the answer after a moment in which it can be taken back. The tower's own
+/// entity keeps it, so it goes though the window it was given in closes; if
+/// the orb itself is stopped in that moment nothing was sent, and the card
+/// is back.
+pub(crate) fn leave(tower: &gpui::Entity<Tower>, id: &str, said: String, rule: Option<model::RuleOffer>, send: model::Send, cx: &mut gpui::App) {
+    tower.update(cx, |t, cx| {
+        if !t.acts.sends(id) {
+            return;
+        }
+        let merge = matches!(send, model::Send::Merge { .. });
+        t.deck.leave(id, said, rule, send, crate::history::now_ms());
+        cx.notify();
+        let id = id.to_string();
+        cx.spawn(async move |tower, cx| {
+            cx.background_executor().timer(Duration::from_millis(model::TAKE_BACK_MS)).await;
+            let Ok(Some(send)) = tower.update(cx, |t, _| t.deck.goes(&id)) else { return };
+            let r = cx.background_executor().spawn(async move { send.go() }).await;
+            if merge && r.is_ok() {
+                // The daemon says it merges a moment later: the card stays away until then.
+                cx.background_executor().timer(Duration::from_millis(2500)).await;
+            }
+            let _ = tower.update(cx, |t, cx| {
+                t.acts.sent_over(&id);
+                if let Err(e) = r {
+                    t.deck.failed(&id, format!("{e:#}"));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    });
+}
+
 /// Mutes the tower, or unmutes it.
 fn toggle_mute(cx: &mut App) {
     tower(&["mute", "toggle"], cx);
@@ -774,6 +808,8 @@ impl Orb {
         let Some(win) = self.win else { return };
         self.hover = None;
         self.close_caption(cx);
+        // Opened again: it starts at the first card.
+        self.tower.update(cx, |t, _| t.deck.look_away());
         let orb = win.frame();
         let Some(screen) = mac::screen_at(orb.x + orb.w / 2.0, orb.y + orb.h / 2.0) else { return };
         let (w, h) = (panel::W as f64, panel::H as f64);

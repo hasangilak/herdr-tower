@@ -365,6 +365,38 @@ question set behind it (a raise) has that block now too.
   again (`tower agenda requeue`); a task that fails after any retry is
   still a `failed` decision.
 
+### One card for every kind (the Mac)
+
+`src/orb/panel/card.rs` draws every decision the same way, top to bottom:
+
+1. A small line: its space, how long it waits, and in red what can't be
+   undone ("deletes", "deploys", "costs money").
+2. The question. For a merge, what the change does (its PR's title without
+   ticket and `feat(x):`), not its number.
+3. The whole summary, never cut. A merge adds "#12 into dev", what is good
+   about it in a word each, and what to mind on a line each.
+4. The answers. The tower's pick is first, is key 1, and is the only filled
+   button, with its reason under it. The others follow.
+5. "Something else…" for your own words, and **Details**: who asks, why it
+   came to you, the risk in a sentence, the whole message, command or
+   description, the reviews.
+
+What the tower counts by (`q14`, `s5 p2`, `c2`) is left out of a headline
+(`card::plain`) and is only in the whole message under Details.
+
+- **Undo**: a press takes the card away at once and sends the answer after 4
+  seconds (`model::TAKE_BACK_MS`). Until then the line under the header has
+  Undo, and nothing was sent. The answer goes though the panel is closed; if
+  the tower's window app is stopped in those 4 seconds, nothing was sent and
+  the card is back. An answer that doesn't go brings its card back with why.
+- **It stays**: a more urgent decision that comes in is a line above the open
+  card, not in its place. A click within 0.6 s of a card changing by itself
+  does nothing: it was meant for the one before.
+- **Merging** into dev is one press (with Undo). Into production, or past a
+  failing check, it asks once more. While the tower merges, its card is one
+  line with Stop, and doesn't count as yours.
+- **Settings › Look › As before** has the cards as they were.
+
 ### Every card has buttons
 
 A card the brain doesn't read used to come with nothing to tap: a turn
@@ -780,8 +812,8 @@ Act { "id": "r" + 12 hex digits, "kind": "start" | "launch",
 ## Make it a rule
 
 After a card is answered on the Mac, its receipt line stays about 8 seconds
-(`model::RULE_MS`), or until the next card is answered, and carries "Make
-it a rule" (`home::make_rule`). It asks the tower of that decision's space,
+(`model::RULE_MS`), or until the next card is answered, and carries "Always"
+("Make it a rule" with the look as before; `home::make_rule`). It asks the tower of that decision's space,
 as a typed request (`tower ask [--space <space>] …`, so a space's own tower
 when it has one):
 

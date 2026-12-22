@@ -15,7 +15,7 @@
 use std::collections::{HashMap, HashSet};
 
 use gpui::{AnyElement, App, Context, Entity, FontWeight, SharedString, Window, div, prelude::*, px};
-use crate::orb::look::{fill, rgb, rgba};
+use crate::orb::look::{self, fill, rgb, rgba};
 use gpui_kit::component::input::{InputContent, InputEvent, Textarea, TextareaState};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, IconName, Sizable as _, h_flex, v_flex};
@@ -277,6 +277,11 @@ impl Asks {
         self.other.as_ref().filter(|(oid, _, _)| oid == id).map(|(_, _, f)| f.clone())
     }
 
+    /// The same, when it is open on that question.
+    pub(super) fn other_open(&self, id: &str, tab: usize) -> Option<Entity<TextareaState>> {
+        self.other.as_ref().filter(|(oid, ot, _)| oid == id && *ot == tab).map(|(_, _, f)| f.clone())
+    }
+
     /// Lets the open "Other" field go (what it held was sent).
     pub(super) fn close_other(&mut self) {
         self.other = None;
@@ -333,7 +338,7 @@ impl Panel {
     }
 
     /// The set's typed answer for a tab: the open field's, else the one kept.
-    fn other_of(&self, id: &str, tab: usize, cx: &App) -> InputContent {
+    pub(super) fn other_of(&self, id: &str, tab: usize, cx: &App) -> InputContent {
         if let Some((oid, ot, field)) = &self.asks.other
             && oid == id
             && *ot == tab
@@ -341,6 +346,36 @@ impl Panel {
             return field.read(cx).content();
         }
         self.asks.cards.get(id).and_then(|c| c.others.get(tab).cloned().flatten()).unwrap_or_else(|| InputContent::new(""))
+    }
+
+    /// The question of `set` its card shows (`tabs.len()`: the review).
+    pub(super) fn step_of(&mut self, set: &QuestionSet) -> usize {
+        let n = set.tabs.len();
+        let c = self.asks.cards.entry(set.id.clone()).or_default();
+        follow_dialog(c, set);
+        c.step = c.step.min(if n > 1 { n } else { 0 });
+        if c.tabs.is_empty() {
+            c.tabs = set.tabs.clone();
+        }
+        if set.status != "failed" {
+            c.again = false;
+        }
+        c.step
+    }
+
+    /// It stopped, and the user wants another go.
+    pub(super) fn again(&self, id: &str) -> bool {
+        self.asks.cards.get(id).is_some_and(|c| c.again)
+    }
+
+    /// What was chosen on question `t`.
+    pub(super) fn chosen(&self, id: &str, t: usize) -> Choice {
+        self.asks.cards.get(id).and_then(|c| c.choices.get(t)).cloned().unwrap_or_default()
+    }
+
+    /// (Its answer goes in, why it didn't, what to say of it.)
+    pub(super) fn card_notes(&self, id: &str) -> (bool, Option<String>, Option<String>) {
+        self.asks.cards.get(id).map(|c| (c.sending, c.error.clone(), c.note.clone())).unwrap_or_default()
     }
 
     /// Opens "Other" on a question, or on a decision's card (`tab` 0),
@@ -452,7 +487,7 @@ impl Panel {
         cx.notify();
     }
 
-    fn go(&mut self, id: &str, step: usize, cx: &mut Context<Self>) {
+    pub(super) fn go(&mut self, id: &str, step: usize, cx: &mut Context<Self>) {
         self.keep_other(cx);
         self.asks.cards.entry(id.to_string()).or_default().step = step;
         cx.notify();
@@ -516,6 +551,21 @@ impl Panel {
             _ => None,
         };
         let decision = asked.map(|d| d.id).unwrap_or_else(|| set.id.clone());
+        if !look::before() {
+            let target = if crate::decisions::is_id(&decision) { decision.clone() } else { set.id.clone() };
+            let given = answers.len();
+            let body = if crate::decisions::is_id(&target) { json!({ "answers": answers, "shown": set.id }) } else { Value::Array(answers) };
+            let said = match (set.tabs.len(), given) {
+                (1, _) => self.answer_summary(set, 0, cx).unwrap_or_else(|| "Answered".into()),
+                (_, 0) => "Sent as answered in the terminal".into(),
+                (_, 1) => "1 answer".into(),
+                (_, k) => format!("{k} answers"),
+            };
+            if let Some(card) = self.asks.cards.get_mut(&set.id) {
+                (card.error, card.note, card.again) = (None, None, false);
+            }
+            return self.leave(&decision, said, rule, model::Send::Answer { target, body }, cx);
+        }
         let target = if crate::decisions::is_id(&decision) { decision.clone() } else { set.id.clone() };
         self.tower.update(cx, |t, cx| {
             t.deck.answered_with(&decision, said, rule);
@@ -575,7 +625,7 @@ impl Panel {
         cx.notify();
     }
 
-    fn answer_summary(&self, set: &QuestionSet, t: usize, cx: &App) -> Option<String> {
+    pub(super) fn answer_summary(&self, set: &QuestionSet, t: usize, cx: &App) -> Option<String> {
         let recs = set.recommendations.as_ref().and_then(|r| r.iter().find(|r| r.tab == t));
         let choice = self.asks.cards.get(&set.id).and_then(|c| c.choices.get(t)).cloned().unwrap_or_default();
         let (text, files) = message_parts(&self.other_of(&set.id, t, cx));
@@ -629,7 +679,25 @@ impl Panel {
     }
 
     /// The question is answered: send it, or on to the next one.
-    fn commit(&mut self, set: &QuestionSet, t: usize, cx: &mut Context<Self>) {
+    pub(super) fn commit(&mut self, set: &QuestionSet, t: usize, cx: &mut Context<Self>) {
+        if !look::before() && set.tabs.len() > 1 {
+            // On to the next one nothing was chosen for. After the last they
+            // go together (Undo brings them back, to look at all of them):
+            // unless some were answered in the terminal, which are shown first.
+            let chosen = |c: Option<&Card>, i: usize| c.and_then(|c| c.choices.get(i)).is_some_and(|c| *c != Choice::None);
+            let card = self.asks.cards.get(&set.id);
+            let n = set.tabs.len();
+            let next = (t + 1..n).chain(0..t).find(|i| !there(set, *i) && !chosen(card, *i));
+            let any_there = (0..n).any(|i| there(set, i));
+            if let Some(next) = next {
+                return self.go(&set.id, next, cx);
+            }
+            self.go(&set.id, n, cx);
+            if !any_there && t < n {
+                self.submit(set, cx);
+            }
+            return;
+        }
         if set.tabs.len() == 1 { self.submit(set, cx) } else { self.go(&set.id, next_open(set, t), cx) }
     }
 

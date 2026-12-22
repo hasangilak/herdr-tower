@@ -543,6 +543,7 @@ impl Panel {
     pub(super) fn nav_to(&mut self, to: Scope, cx: &mut Context<Self>) {
         self.tower.update(cx, |t, cx| {
             t.nav.go(to);
+            t.deck.look_away();
             cx.notify();
         });
         cx.notify();
@@ -1252,7 +1253,8 @@ impl Panel {
         // What waits to go to a session, any space's: beside the queue, not in the conversation.
         let pending = self.waiting_to_send(None, cx);
         let waiting = self.waiting_bay(&pending, true, cx).map(|b| div().pt(px(12.0)).child(b));
-        let queue_col = v_flex().gap(px(10.0)).child(bay_label("Your queue · most waiting work first")).children(cards).children(held).children(waiting);
+        let label = self.queue_label(if crate::orb::look::before() { "Your queue · most waiting work first" } else { "Needs you" }, cx);
+        let queue_col = v_flex().gap(px(10.0)).child(label).children(cards).children(held).children(waiting);
         let mut missions_col = v_flex().min_w_0().gap(px(8.0)).child(bay_label("Missions")).child(v_flex().gap(px(2.0)).children(rows));
         // Bugs found off a goal that wait for a space of their own, under the missions.
         if let Some(line) = self.bug_line(&missions.line, cx) {

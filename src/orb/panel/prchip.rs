@@ -99,18 +99,18 @@ pub(super) struct Line {
 
 impl Line {
     /// It can be merged now with one confirmation: nothing blocks it and no check fails.
-    fn clean(&self) -> bool {
+    pub(super) fn clean(&self) -> bool {
         self.gate.blocked.is_none() && self.gate.needs_override.is_none()
     }
 
     /// Why it stays out of the card's merge ("it's a draft"): what keeps it from being `clean`.
-    fn held_back(&self) -> Option<String> {
+    pub(super) fn held_back(&self) -> Option<String> {
         crate::prs::held_back(self.gate.blocked.as_deref(), self.gate.needs_override.is_some())
     }
 
     /// Where its review stands, for its row (`crate::reviews::chip_line`)
     /// and in what colour: agreed is good news, the rest is to mind.
-    fn review(&self) -> Option<(String, u32)> {
+    pub(super) fn review(&self) -> Option<(String, u32)> {
         let r = self.pr.review.as_ref()?;
         // Agreed on an older commit than the PR's head: said so, in amber, never "agreed".
         let (line, good) = crate::reviews::chip_at(r, &self.pr.head_sha);
@@ -124,7 +124,7 @@ impl Line {
 
     /// Whether it needs a human code review, for its row (`crate::prscore`):
     /// the score's line, amber when a person must read it.
-    fn score(&self) -> Option<(String, u32)> {
+    pub(super) fn score(&self) -> Option<(String, u32)> {
         let s = self.pr.score.as_ref()?;
         Some((s.line.clone(), if s.needs_review { AMBER } else { CYAN }))
     }
@@ -132,19 +132,19 @@ impl Line {
     /// Who outside depends on what it changes, for its row: a breaking
     /// change, what breaks and who uses it (rose, bad news first), or that
     /// nothing outside depends on it (quiet).
-    fn impact(&self) -> Option<(String, bool)> {
+    pub(super) fn impact(&self) -> Option<(String, bool)> {
         let i = self.pr.impact.as_ref()?;
         Some((i.line(), i.breaks()))
     }
 
     /// What breaks, each on a line of its own (the warning box's).
-    fn breaking(&self) -> Vec<String> {
+    pub(super) fn breaking(&self) -> Vec<String> {
         self.pr.impact.as_ref().map(crate::impact::Impact::breaking).unwrap_or_default()
     }
 
     /// The score's line, unless the breaking-change warning already says all
     /// of it (its only reason is the break).
-    fn score_shown(&self) -> Option<(String, u32)> {
+    pub(super) fn score_shown(&self) -> Option<(String, u32)> {
         let only_break = self.pr.score.as_ref().is_some_and(|s| s.flags == ["breaking"]);
         if only_break && !self.breaking().is_empty() {
             return None;
@@ -154,7 +154,7 @@ impl Line {
 
     /// Its plan's checks, for its row: all passed (cyan), or which are
     /// missing and how they stand (amber, or rose when one failed).
-    fn validation(&self) -> Option<(String, u32)> {
+    pub(super) fn validation(&self) -> Option<(String, u32)> {
         let v = self.pr.validation.as_ref().filter(|v| !v.checks.is_empty())?;
         let color = match () {
             _ if v.all_passed() => CYAN,
@@ -310,7 +310,19 @@ fn others_line(this: &Line, lines: &[Line]) -> Option<String> {
 impl Panel {
     /// The PRs of a merge decision as `prs.json` has them now (one the tower
     /// doesn't know yet, as the decision describes it).
-    fn merge_lines(&self, d: &Decision, cx: &gpui::App) -> Vec<Line> {
+    pub(super) fn merge_lines(&self, d: &Decision, cx: &gpui::App) -> Vec<Line> {
+        // A draft, or one still under review, isn't the user's yet (as the daemon leaves it out).
+        self.pr_lines(d, cx).into_iter().filter(|l| l.pr.open() && l.pr.ready_for_user()).collect()
+    }
+
+    /// The same for the card's own words: when none is the user's yet (a
+    /// review began again a moment ago), what they are is still said.
+    pub(super) fn card_lines(&self, d: &Decision, cx: &gpui::App) -> Vec<Line> {
+        let ready = self.merge_lines(d, cx);
+        if ready.is_empty() { self.pr_lines(d, cx).into_iter().filter(|l| l.pr.open()).collect() } else { ready }
+    }
+
+    fn pr_lines(&self, d: &Decision, cx: &gpui::App) -> Vec<Line> {
         let t = self.tower.read(cx);
         d.prs
             .iter()
@@ -327,8 +339,6 @@ impl Panel {
                 };
                 Line { step: t.acts.steps.get(&key).cloned().unwrap_or_default(), gate, pr, key }
             })
-            // A draft, or one still under review, isn't the user's yet (as the daemon leaves it out).
-            .filter(|l| l.pr.open() && l.pr.ready_for_user())
             .collect()
     }
 
@@ -715,7 +725,7 @@ impl Panel {
     }
 
     /// Closes a merge card's field, keeping nothing of it.
-    fn close_pr_words(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub(super) fn close_pr_words(&mut self, id: &str, cx: &mut Context<Self>) {
         self.asks.close_other();
         crate::unsent::clear(&crate::unsent::Key::others_of(id));
         self.asks.forget_typed(id);
@@ -1082,7 +1092,7 @@ mod tests {
 /// The button a merge card's PR gets for its conflicts: "Resolve conflicts"
 /// (or "Bring up to date", only behind its base) while nobody is on them;
 /// None when it merges cleanly or its session is fixing it.
-fn resolve_label(pr: &Pr) -> Option<&'static str> {
+pub(super) fn resolve_label(pr: &Pr) -> Option<&'static str> {
     let what = crate::fixes::trouble(pr)?;
     if pr.fix.as_ref().is_some_and(|f| f.back.is_none() && !f.to.is_empty()) {
         return None;
