@@ -727,7 +727,7 @@ fn go_can(s: &Source, file: &str, code: &str, home: &Home, name: &str) -> bool {
 // ---- words and code ----
 
 /// A line that only says something.
-fn comment_line(line: &str) -> bool {
+pub fn comment_line(line: &str) -> bool {
     let t = line.trim_start();
     ["//", "#", "*", "/*", "<!--", "--"].iter().any(|c| t.starts_with(c))
 }

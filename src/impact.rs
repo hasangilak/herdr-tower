@@ -130,7 +130,8 @@ fn short(sha: &str) -> &str {
 ///   name under `internal/` only from its own repo.
 /// - 2: a function or type is used only from code that can get at it
 ///   (`crate::reach`), and what a PR changes is what merging it would change
-///   in its base as that is now (`prs::fetch_merging`).
+///   in its base as that is now (`prs::fetch_merging`); a line out of a test
+///   removes no route, nor does one whose route still stands (`stands`).
 pub const RULES: u32 = 2;
 
 /// What depends on a PR's changes, as the tower found it.
@@ -323,12 +324,24 @@ pub struct FileDiff {
     pub gone: bool,
     pub removed: Vec<String>,
     pub added: Vec<String>,
+    /// Those of them that stand in a Rust file's `mod tests`.
+    pub removed_tests: Vec<String>,
+    pub added_tests: Vec<String>,
 }
 
 /// The files of a unified diff (`gh pr diff`, `git diff`).
 pub fn parse_diff(diff: &str) -> Vec<FileDiff> {
     let mut out: Vec<FileDiff> = vec![];
+    // Whether the file as it was, and as it becomes, is in its tests here (what a hunk begins in, its heading says).
+    let (mut was, mut is) = (false, false);
     for line in diff.lines() {
+        if let Some((_, heading)) = line.strip_prefix("@@").and_then(|l| l.split_once("@@")) {
+            was = opens_tests(heading.trim_start()).unwrap_or(false);
+            is = was;
+        } else if let Some(begins) = line.get(1..).and_then(opens_tests) {
+            was = if line.starts_with([' ', '-']) { begins } else { was };
+            is = if line.starts_with([' ', '+']) { begins } else { is };
+        }
         if let Some(rest) = line.strip_prefix("diff --git ") {
             // The same path twice, whatever is in it; else (moved) its new one. With other
             // letters than ASCII it stands in quotes, the letters as numbers.
@@ -353,11 +366,22 @@ pub fn parse_diff(diff: &str) -> Vec<FileDiff> {
         } else if line.starts_with("--- ") || line.starts_with("@@") {
         } else if let Some(l) = line.strip_prefix('-') {
             f.removed.push(l.to_string());
+            if was && f.path.ends_with(".rs") {
+                f.removed_tests.push(l.to_string());
+            }
         } else if let Some(l) = line.strip_prefix('+') {
             f.added.push(l.to_string());
+            if is && f.path.ends_with(".rs") {
+                f.added_tests.push(l.to_string());
+            }
         }
     }
     out
+}
+
+/// Whether a Rust file's tests begin with this line; None: it begins nothing (it is indented, a bracket, an attribute).
+fn opens_tests(line: &str) -> Option<bool> {
+    line.starts_with(is_ident_char).then(|| line.split_once("mod ").is_some_and(|(_, m)| m.starts_with("test")))
 }
 
 pub fn is_ident_char(c: char) -> bool {
@@ -610,6 +634,73 @@ fn route_of(line: &str) -> Option<String> {
     literals(line).into_iter().find(|s| s.starts_with('/') && s.len() >= 4 && s.chars().any(|c| c.is_alphabetic()) && !s.contains(' ') && !s.starts_with("//"))
 }
 
+/// A route as a line has it: its parameters made alike (`{id}`, `:id`), and
+/// the call it stands in (`app.get(`).
+fn route_at(line: &str) -> Option<(String, String)> {
+    let route = route_of(line)?;
+    let alike = |s: &str| if s.starts_with([':', '{', '<', '[']) || s.contains("${") { "{}".to_string() } else { s.to_string() };
+    let call = line[..line.find(&route)?].trim_end_matches(['"', '\'', '`']).split_whitespace().last().unwrap_or("").to_string();
+    Some((route.split('/').map(alike).collect::<Vec<_>>().join("/"), call))
+}
+
+/// Whether a line in this call only goes to its route: it was never the route itself.
+fn goes_to(call: &str) -> bool {
+    ["fetch(", ".push(", ".replace(", "redirect("].iter().any(|c| call.ends_with(c)) || call.contains("axios")
+}
+
+/// Whether a route the diff takes lines of still stands in the PR's repo
+/// (`own`: its checkouts), so that nothing is removed:
+/// - the same call with it is left in the same file (another file may be another server's);
+/// - or the lines only went to it, and code there still has it.
+fn stands(t: &Thing, files: &[FileDiff], own: &[&Repo]) -> bool {
+    let removed: Vec<(&FileDiff, &String)> = files.iter().flat_map(|f| outside_tests(f, &f.removed, &f.removed_tests).into_iter().map(move |l| (f, l))).filter(|(_, l)| route_of(l).as_deref() == Some(&t.name)).collect();
+    let key = t.name.split([':', '{', '$']).next().unwrap_or("").trim_end_matches('/').to_string();
+    if own.is_empty() || removed.is_empty() || key.len() < 4 {
+        return false;
+    }
+    let left = |r: &Repo| -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = grep(&r.path, &[&key], false).into_iter().filter(|(p, _, l)| !crate::prscore::is_test_file(&p.to_lowercase()) && !crate::reach::comment_line(l)).map(|(p, _, l)| (p, l)).collect();
+        // The checkout still has the lines the PR takes out: each away once.
+        for f in files {
+            for l in &f.removed {
+                if let Some(i) = out.iter().position(|(p, x)| (*p == f.path || Some(p) == f.was.as_ref()) && x.trim() == l.trim()) {
+                    out.remove(i);
+                }
+            }
+        }
+        // (A Rust file's tests stand in the file itself.)
+        out.retain(|(p, l)| !p.ends_with(".rs") || !only_in_tests(&r.path.join(p), l));
+        out
+    };
+    own.iter().all(|r| {
+        let left = left(r);
+        removed.iter().all(|(f, l)| {
+            let Some((route, call)) = route_at(l) else { return false };
+            left.iter().any(|(p, x)| route_at(x).is_some_and(|(r, c)| r == route && (goes_to(&call) || (*p == f.path && c == call))))
+        })
+    })
+}
+
+/// Whether a line of a Rust file stands in its tests and nowhere else.
+fn only_in_tests(file: &Path, line: &str) -> bool {
+    let mut in_tests = false;
+    std::fs::read_to_string(file).is_ok_and(|text| {
+        text.lines().all(|l| {
+            in_tests = opens_tests(l).unwrap_or(in_tests);
+            in_tests || l.trim() != line.trim()
+        })
+    })
+}
+
+/// `lines` of a diff's file without those of its tests.
+fn outside_tests<'a>(f: &FileDiff, lines: &'a [String], tests: &[String]) -> Vec<&'a String> {
+    if crate::prscore::is_test_file(&f.path.to_lowercase()) {
+        return vec![];
+    }
+    let mut tests = tests.to_vec();
+    lines.iter().filter(|l| tests.iter().position(|t| t == *l).map(|i| tests.remove(i)).is_none()).collect()
+}
+
 /// A config key a line reads (`process.env.TRANSLATE_KEY`, `os.environ["X"]`, `env::var("X")`).
 fn config_of(line: &str) -> Option<String> {
     for p in ["process.env.", "import.meta.env.", "process.env[\"", "process.env['", "os.environ[\"", "os.environ['", "os.environ.get(\"", "os.getenv(\"", "env::var(\"", "getenv(\"", "System.getenv(\""] {
@@ -682,6 +773,9 @@ pub fn things(files: &[FileDiff]) -> Vec<Thing> {
     let added_defs: Vec<(String, String, &'static str, &str)> =
         files.iter().flat_map(|f| f.added.iter().filter_map(move |l| definition(l).map(|(k, n)| (n, params(l), k, f.path.as_str())))).collect();
     let all_added: String = files.iter().flat_map(|f| f.added.iter()).cloned().collect::<Vec<_>>().join("\n");
+    let code: Vec<&String> = files.iter().flat_map(|f| outside_tests(f, &f.added, &f.added_tests)).collect();
+    let added_code: String = code.iter().map(|l| l.as_str()).collect::<Vec<_>>().join("\n");
+    let added_routes: Vec<Option<(String, String)>> = code.iter().map(|l| route_at(l)).filter(Option::is_some).collect();
     for f in files {
         let removed_defs: Vec<(&'static str, String, String)> = f.removed.iter().filter_map(|l| definition(l).map(|(k, n)| (k, n, params(l)))).collect();
         for (kind, name, before) in &removed_defs {
@@ -702,10 +796,13 @@ pub fn things(files: &[FileDiff]) -> Vec<Thing> {
             }
         }
         // Routes, config keys and events no longer in what it adds.
-        for l in &f.removed {
-            if let Some(r) = route_of(l).filter(|r| !all_added.contains(r.as_str())) {
+        for l in outside_tests(f, &f.removed, &f.removed_tests) {
+            // (What only a test says is no route: neither one gone nor one that is there.)
+            if let Some(r) = route_of(l).filter(|r| !added_code.contains(r.as_str()) && !added_routes.contains(&route_at(l))) {
                 push(Thing { kind: "route".into(), name: r, change: "removed".into(), renamed_to: None, file: f.path.clone() });
             }
+        }
+        for l in &f.removed {
             if let Some(k) = config_of(l).filter(|k| !all_added.contains(k.as_str())) {
                 push(Thing { kind: "config".into(), name: k, change: "unread".into(), renamed_to: None, file: f.path.clone() });
             }
@@ -881,8 +978,11 @@ fn is_prs_repo(r: &Repo, pr_repo: &str) -> bool {
 /// Who uses what the diff changes: every checkout under `roots`, the PR's
 /// own (`pr_repo`) outside the files the PR changes.
 pub fn scan(files: &[FileDiff], pr_repo: &str, roots: &[PathBuf]) -> Impact {
-    let things = things(files);
+    let mut things = things(files);
     let repos = repos_under(roots);
+    let own: Vec<bool> = repos.iter().map(|r| is_prs_repo(r, pr_repo)).collect();
+    let mine: Vec<&Repo> = repos.iter().zip(&own).filter(|(_, o)| **o).map(|(r, _)| r).collect();
+    things.retain(|t| t.kind != "route" || !stands(t, files, &mine));
     let changed: Vec<&str> = files.iter().flat_map(|f| std::iter::once(f.path.as_str()).chain(f.was.as_deref())).collect();
     let mut impact = Impact {
         repo: crate::prscore::folder_name(pr_repo).to_string(),
@@ -898,8 +998,7 @@ pub fn scan(files: &[FileDiff], pr_repo: &str, roots: &[PathBuf]) -> Impact {
     let route_key = |t: &Thing| t.name.split([':', '{']).next().unwrap_or(&t.name).trim_end_matches('/').to_string();
     let words: Vec<String> = things.iter().filter(|t| t.kind != "route").map(|t| t.name.clone()).collect();
     let routes: Vec<String> = things.iter().filter(|t| t.kind == "route").map(route_key).filter(|r| r.len() >= 4).collect();
-    let own: Vec<bool> = repos.iter().map(|r| is_prs_repo(r, pr_repo)).collect();
-    let reach = crate::reach::Reach::new(files, pr_repo, &repos.iter().zip(&own).filter(|(_, o)| **o).map(|(r, _)| r).collect::<Vec<_>>());
+    let reach = crate::reach::Reach::new(files, pr_repo, &mine);
     for (r, &own) in repos.iter().zip(&own) {
         let mut hits = grep(&r.path, &words.iter().map(String::as_str).collect::<Vec<_>>(), true);
         hits.extend(grep(&r.path, &routes.iter().map(String::as_str).collect::<Vec<_>>(), false));
@@ -1295,5 +1394,66 @@ diff --git a/src/api/messages.ts b/src/api/messages.ts
             ("new.ts", Some("old.ts"), "", false),
             ("gr\\303\\274n.ts", None, "1a2b3c4", false),
         ]);
+    }
+
+    /// The routes `diff` takes away from a repo with these files, and which another repo's app calls.
+    fn routes(name: &str, files: &[(&str, &str)], diff: &str) -> Vec<String> {
+        let root = std::env::temp_dir().join(format!("tower-impact-routes-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        repo(&root, "till", files);
+        repo(&root, "phone", &[("app/Api.kt", "package app\n\nfun close(id: String) = http.delete(\"/v1/orders/$id\")\n")]);
+        let i = scan(&parse_diff(diff), "acme/till", &[root]);
+        assert_eq!(i.breaks(), !i.things.is_empty(), "{:#?}", i.dependents);
+        i.things.iter().map(|t| format!("{} {}", t.kind, t.name)).collect()
+    }
+
+    /// A round's merge card said it removes a route the phone app calls: only lines of a test had
+    /// gone that call it, each with a name of its own for the id.
+    #[test]
+    fn a_line_out_of_a_test_removes_no_route() {
+        let none = Vec::<String>::new();
+        let rs = "fn serve(r: Request) {\n    match parts(&r) {\n        [\"v1\", \"orders\", id] => close(id),\n    }\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn closes() {\n        assert_eq!(r.delete(&format!(\"/v1/orders/{c}\")).0, 200);\n    }\n}\n";
+        let line = "-        assert_eq!(r.delete(&format!(\"/v1/orders/{c}\")).0, 200);\n";
+        let hunk = |heading: &str, body: &str| format!("diff --git a/src/web.rs b/src/web.rs\n--- a/src/web.rs\n+++ b/src/web.rs\n@@ -11 +11 @@{heading}\n{body}");
+        assert_eq!(routes("rs", &[("src/web.rs", rs)], &hunk(" mod tests {", line)), none);
+        // Where its tests begin inside the hunk; a test file of its own.
+        assert_eq!(routes("rs2", &[("src/web.rs", rs)], &hunk(" fn serve(r: Request) {", &format!(" }}\n \n #[cfg(test)]\n mod tests {{\n{line}"))), none);
+        assert_eq!(routes("ts", &[("tests/orders.test.ts", "")], &hunk("", "-  await api.delete('/v1/orders/7');\n").replace("src/web.rs", "tests/orders.test.ts")), none);
+        // The same line in its code, or where nobody can tell: a route gone.
+        let gone = ["route /v1/orders/{c}"];
+        assert_eq!(routes("code", &[("src/web.rs", "")], &hunk(" fn serve(r: Request) {", line)), gone);
+        assert_eq!(routes("untold", &[("src/web.rs", "")], &hunk("", line)), gone);
+        // After its tests comes code again.
+        assert_eq!(routes("after", &[("src/web.rs", "")], &hunk(" mod tests {", &format!(" }}\n fn more() {{\n{line}"))), gone);
+        // In both: the one in the code counts.
+        assert_eq!(routes("both", &[("src/web.rs", rs)], &format!("{}@@ -2 +2 @@ fn serve(r: Request) {{\n{line}", hunk(" mod tests {", line))), gone);
+        // A new test that it is gone doesn't bring it back.
+        let app = "-app.delete('/v1/orders/:id', close);\n";
+        let test = "diff --git a/tests/orders.test.ts b/tests/orders.test.ts\n--- a/tests/orders.test.ts\n+++ b/tests/orders.test.ts\n@@ -1 +1 @@\n+expect((await api.delete('/v1/orders/:id')).status).toBe(404);\n";
+        assert_eq!(routes("404", &[("src/web.ts", "")], &format!("{}{test}", hunk("", app).replace("web.rs", "web.ts"))), ["route /v1/orders/:id"]);
+    }
+
+    #[test]
+    fn a_route_that_still_stands_in_the_new_code_is_not_removed() {
+        let none = Vec::<String>::new();
+        let gone = ["route /v1/orders/:id"];
+        let d = |body: &str| format!("diff --git a/src/web.ts b/src/web.ts\n--- a/src/web.ts\n+++ b/src/web.ts\n@@ -1 +1 @@\n{body}");
+        let web = "app.get('/v1/orders/:id', show);\napp.delete('/v1/orders/:id', close);\n";
+        // Its parameter only has another name now.
+        assert_eq!(routes("renamed", &[("src/web.ts", web)], &d("-app.delete('/v1/orders/:id', close);\n+app.delete('/v1/orders/:order', close);\n")), none);
+        // It stood there twice, and one is left.
+        assert_eq!(routes("twice", &[("src/web.ts", &format!("{web}app.delete('/v1/orders/:id', close);\n"))], &d("-app.delete('/v1/orders/:id', close);\n")), none);
+        // Its other method, a call to it, a comment and a test are no longer the route itself, and another file may be another server's.
+        let more = [("src/web.ts", web), ("src/call.ts", "// app.delete('/v1/orders/:id')\napi.delete('/v1/orders/:id');\n"), ("tests/web.test.ts", "app.delete('/v1/orders/:id', close);\n"), ("other/web.ts", web)];
+        assert_eq!(routes("gone", &more, &d("-app.delete('/v1/orders/:id', close);\n")), gone);
+        // What only went there never was the route: with it still in the code nothing is removed, else nobody can tell.
+        let went = d("-  await fetch('/v1/orders/:id');\n");
+        assert_eq!(routes("went", &more, &went), none);
+        assert_eq!(routes("went-alone", &[("src/web.ts", "  await fetch('/v1/orders/:id');\n")], &went), gone);
+        // The PR's repo isn't here to ask.
+        let root = std::env::temp_dir().join(format!("tower-impact-routes-away-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        repo(&root, "phone", &[("app/Api.kt", "fun close(id: String) = http.delete(\"/v1/orders/$id\")\n")]);
+        assert!(scan(&parse_diff(&went), "acme/till", &[root]).breaks());
     }
 }

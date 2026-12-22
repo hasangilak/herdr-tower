@@ -48,15 +48,32 @@ pub struct AutoMerger {
     roots: Arc<dyn Fn() -> Vec<std::path::PathBuf> + Send + Sync>,
     /// The newest commit of each base, by repo and branch, and when GitHub was asked.
     tips: Arc<Mutex<HashMap<(String, String), (u64, Option<String>)>>>,
-    /// The PRs GitHub can't describe: since when, and when it was last asked.
-    failing: Arc<Mutex<HashMap<String, (u64, u64)>>>,
+    /// The PRs GitHub can't describe, by key.
+    unsaid: Arc<Mutex<HashMap<String, Unsaid>>>,
+    /// The last PR GitHub was asked to describe, when, and whether it did.
+    asked: Arc<Mutex<Option<(String, u64, bool)>>>,
+}
+
+/// How long GitHub has failed to say what merging one PR changes.
+struct Unsaid {
+    waited: super::Waited,
+    /// The same, with no other PR to tell whose trouble it is too.
+    open: super::Waited,
+    asked_ms: u64,
 }
 
 /// How often GitHub is asked whether a base has moved, and again for a PR it couldn't describe.
 const TIP_MS: u64 = 60_000;
 
-/// How long GitHub may fail to say what a PR changes before the PR is the user's.
-const UNREAD_MS: u64 = 10 * 60_000;
+/// A PR GitHub can't describe for this long is the user's.
+const UNSAID_MS: u64 = 30 * 60_000;
+
+/// The same when it can't be told whose trouble it is: GitHub answers
+/// something, and describes no other PR either.
+const UNTOLD_MS: u64 = 2 * 60 * 60_000;
+
+/// GitHub answered something within this: it isn't silent for everything.
+const ANSWERING_MS: u64 = 5 * 60_000;
 
 /// How many PRs one look reads again because their base moved or the
 /// search's rules are newer: each takes some seconds, and every other PR's
@@ -65,7 +82,7 @@ const AGAIN: usize = 3;
 
 impl AutoMerger {
     pub fn new(prs: Prs, on: impl Fn() -> bool + Send + Sync + 'static) -> AutoMerger {
-        AutoMerger { prs, on: Arc::new(on), roots: Arc::new(Vec::new), tips: Arc::default(), failing: Arc::default() }
+        AutoMerger { prs, on: Arc::new(on), roots: Arc::new(Vec::new), tips: Arc::default(), unsaid: Arc::default(), asked: Arc::default() }
     }
 
     /// Where its dependents are looked for (the daemon's: `[prs] impact_roots`).
@@ -136,21 +153,56 @@ impl AutoMerger {
     fn rescore(&self, pr: &Pr) -> Option<(prscore::Score, String)> {
         let (k, now) = (pr.key(), crate::history::now_ms());
         let Some(m) = merging(&self.prs, pr) else {
-            let since = self.failing.lock().unwrap().entry(k.clone()).and_modify(|f| f.1 = now).or_insert((now, now)).0;
-            // Not for one bad minute of GitHub's: a card would come and go.
-            if let Some(i) = pr.impact.clone().filter(|i| !i.unread && now.saturating_sub(since) >= UNREAD_MS) {
+            if self.unsaid_too_long(pr, now) && let Some(i) = pr.impact.clone().filter(|i| !i.unread) {
                 self.prs.set_impact(&k, Some(crate::impact::Impact { unread: true, ..i }));
             }
             return None;
         };
-        self.failing.lock().unwrap().remove(&k);
+        self.unsaid.lock().unwrap().remove(&k);
+        *self.asked.lock().unwrap() = Some((k, now, true));
         self.tips.lock().unwrap().insert((pr.repo.clone(), pr.base.clone()), (now, Some(m.base.clone())));
         Some(judge(&self.prs, pr, &m, &*self.roots))
     }
 
+    /// GitHub couldn't describe `pr` once more: whether that is so for long
+    /// enough to be the user's. Half an hour of it, and only the time GitHub
+    /// describes another PR counts: with it down, or the Mac offline, there is
+    /// nothing to decide, and every open PR would come up at once. When it
+    /// answers, but no other PR shows whose trouble it is: two hours.
+    fn unsaid_too_long(&self, pr: &Pr, now: u64) -> bool {
+        let k = pr.key();
+        let own = self.describes_another(&k, now);
+        let answers = own || self.prs.list().iter().any(|p| p.error.is_none() && now.saturating_sub(p.checked_ms) <= ANSWERING_MS);
+        let mut all = self.unsaid.lock().unwrap();
+        let u = all.entry(k).or_insert_with(|| Unsaid { waited: super::Waited::from(now), open: super::Waited::from(now), asked_ms: now });
+        u.asked_ms = now;
+        if !own {
+            u.waited.skip(now);
+        }
+        if !answers {
+            u.open.skip(now);
+            return false;
+        }
+        (own && u.waited.look(now) >= UNSAID_MS) || u.open.look(now) >= UNTOLD_MS
+    }
+
+    /// Whether GitHub describes another PR than `k`, asked once in five minutes: another one when the last failed too.
+    fn describes_another(&self, k: &str, now: u64) -> bool {
+        let last = self.asked.lock().unwrap().clone();
+        if let Some((_, _, ok)) = last.as_ref().filter(|(p, at, _)| p != k && now.saturating_sub(*at) <= ANSWERING_MS) {
+            return *ok;
+        }
+        let failed = |p: &Pr| self.unsaid.lock().unwrap().contains_key(&p.key()) || last.as_ref().is_some_and(|(l, _, ok)| !ok && *l == p.key());
+        let all = self.prs.list();
+        let Some(other) = all.iter().filter(|p| p.key() != k).min_by_key(|p| (failed(p), !p.open(), p.checked_ms)) else { return false };
+        let ok = merging(&self.prs, other).is_some();
+        *self.asked.lock().unwrap() = Some((other.key(), now, ok));
+        ok
+    }
+
     /// Whether GitHub couldn't describe this PR just now: not asked again at every look.
     fn waits_for_github(&self, k: &str) -> bool {
-        self.failing.lock().unwrap().get(k).is_some_and(|(_, last)| crate::history::now_ms().saturating_sub(*last) < TIP_MS)
+        self.unsaid.lock().unwrap().get(k).is_some_and(|u| crate::history::now_ms().saturating_sub(u.asked_ms) < TIP_MS)
     }
 
     /// The PR as GitHub has it now, judged once more right before its merge
@@ -1385,18 +1437,54 @@ mod tests {
         std::fs::write(gh.with_file_name("tip"), "base1").unwrap();
         std::fs::write(gh.with_file_name("merging-71.json"), "{\"data\":{\"repository\":null}}").unwrap();
         assert!(m.tick().is_empty() && !calls(&gh).contains("pr merge"));
-        // One bad minute makes no card; ten do, and it says why.
-        assert_eq!(prscore::auto_path(&prs.get(k).unwrap(), true), Path::Ready);
-        m.failing.lock().unwrap().insert(k.into(), (crate::history::now_ms() - UNREAD_MS, 0));
-        assert!(m.tick().is_empty());
-        assert_eq!(prscore::auto_path(&prs.get(k).unwrap(), true), Path::Yours("GitHub can't say what merging it changes now".into()));
+        let path = || prscore::auto_path(&prs.get(k).unwrap(), true);
+        let waited = |own: u64, open: u64| {
+            let w = |ms: u64| super::super::Waited { ms, last_ms: crate::history::now_ms() };
+            m.unsaid.lock().unwrap().insert(k.into(), Unsaid { waited: w(own), open: w(open), asked_ms: 0 });
+            *m.asked.lock().unwrap() = None;
+            assert!(m.tick().is_empty());
+        };
+        // One bad minute makes no card, and neither does an hour when GitHub describes no other PR.
+        assert_eq!(path(), Path::Ready);
+        waited(UNSAID_MS * 2, UNSAID_MS * 2);
+        assert_eq!(path(), Path::Ready);
+        // It describes another one: the trouble is this PR's own, and half an hour of it makes it the user's.
+        serve(&gh, 72, "dev", &["src/Page.tsx"], "p1");
+        prs.found(&[("o/app".into(), 72)], "t8", "web", Some("shop"), true);
+        let users = Path::Yours("GitHub can't say what merging it changes now".into());
+        waited(UNSAID_MS - 60_000, 0);
+        assert_eq!(path(), Path::Ready);
+        waited(UNSAID_MS, 0);
+        assert_eq!(path(), users);
+        prs.set_impact(k, Some(crate::impact::Impact { unread: false, ..prs.get(k).unwrap().impact.unwrap() }));
+        // It can't describe that one either: after two hours, as long as it answers something at all.
+        std::fs::write(gh.with_file_name("merging-72.json"), "{\"data\":{\"repository\":null}}").unwrap();
+        waited(UNSAID_MS, UNTOLD_MS - 60_000);
+        assert_eq!(path(), Path::Ready);
+        let files: Vec<_> = [71, 72].map(|n| (gh.with_file_name(format!("pr-{n}.json")), gh.with_file_name(format!("away-{n}.json")))).into();
+        for (at, away) in &files {
+            std::fs::rename(at, away).unwrap();
+        }
+        for n in [71, 72] {
+            prs.poll(&format!("o/app#{n}"));
+        }
+        waited(UNSAID_MS, UNTOLD_MS);
+        assert!(!prs.get(k).unwrap().impact.unwrap().unread, "silent for everything: nothing to decide");
+        for (at, away) in &files {
+            std::fs::rename(away, at).unwrap();
+        }
+        for n in [71, 72] {
+            prs.poll(&format!("o/app#{n}"));
+        }
+        waited(UNSAID_MS, UNTOLD_MS);
+        assert_eq!(path(), users);
         // It answers again: the tower's, and merged against the base as it is (also when that is
         // the one it was read against, as here once its base is back).
         std::fs::remove_file(gh.with_file_name("merging-71.json")).unwrap();
         std::fs::write(gh.with_file_name("tip"), "base0").unwrap();
         m.tips.lock().unwrap().clear();
-        m.failing.lock().unwrap().clear();
-        assert_eq!(m.tick(), [k]);
+        m.unsaid.lock().unwrap().clear();
+        assert!(m.tick().contains(&k.to_string()));
         assert_eq!(prs.get(k).unwrap().impact.unwrap().base, "base0");
     }
 }

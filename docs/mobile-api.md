@@ -1069,8 +1069,8 @@ renderTotal", and the tower never merges it. Show that warning on the
 PR's chip and its merge-card row, in rose; when nothing breaks, show
 "Nothing outside depends on what it changes (…; searched N repos)"
 quietly. `unread: true` (absent otherwise): GitHub hasn't been able to say
-for ten minutes what merging it changes now, and what stands here is from
-before. A predicted PR has `dependents: [{what, used_by, breaks}]` and
+for half an hour or more what merging it changes now, and what stands here
+is from before. A predicted PR has `dependents: [{what, used_by, breaks}]` and
 `outside` (how the planner checked, or that nothing depends on it).
 
 Show "Waiting for you" when `waiting` and `state` is `open`. The Merge

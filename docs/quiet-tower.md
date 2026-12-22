@@ -2200,6 +2200,12 @@ functionality (`src/impact.rs`):
     another number of arguments.
 
   What it can't tell stays a use.
+- **A route is removed** when a line with it goes out of the code, not when
+  one goes out of a test (a test file, a Rust file's `mod tests`), and not
+  when it still stands there: the same call with it on a new line or left
+  in the same file (`:id` and `{order}` are the same parameter), or, for a
+  line that only went to it (`fetch(…)`, `router.push(…)`), any line of the
+  repo's code. In doubt it is removed.
 - **What merging it changes** is judged against the base as it is now, not
   against where the PR once left it (`gh pr diff`): for a PR stacked on
   another, GitHub goes on giving the other's changes as its own after that
@@ -2212,7 +2218,10 @@ functionality (`src/impact.rs`):
   reasons its files gave before are replaced; its plan's stay, and so does
   a break someone reported. Before the tower merges one itself it asks
   once more, and leaves it when the base has moved since. When GitHub
-  can't say, nothing is merged, and after ten minutes the PR is the user's.
+  can't say, nothing is merged. After half an hour of that the PR is the
+  user's, and only the time GitHub describes another PR counts: with it
+  down there is nothing to decide. When it answers, but describes no other
+  PR either, it is two hours.
 - **The reviewer** (when the space has one) is told to check them: compile
   or type-check them, run their tests against the change, search for what
   the tower missed, and report: `tower impact <pr> breaks "<what breaks,

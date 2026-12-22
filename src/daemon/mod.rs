@@ -908,6 +908,32 @@ fn score_found(plans: &plans::Plans, gh: &std::path::Path, pr: &crate::prs::Pr, 
     crate::prscore::Scored { score: Some(s), validation, impact }
 }
 
+/// A stretch of time as the daemon's looks saw it: each look adds what
+/// passed since the one before, two minutes at most: hours the Mac slept
+/// or the tower was off count for nothing.
+struct Waited {
+    ms: u64,
+    last_ms: u64,
+}
+
+impl Waited {
+    fn from(now: u64) -> Waited {
+        Waited { ms: 0, last_ms: now }
+    }
+
+    /// Still so at `now`: how long by now.
+    fn look(&mut self, now: u64) -> u64 {
+        self.ms += now.saturating_sub(self.last_ms).min(2 * 60_000);
+        self.last_ms = now;
+        self.ms
+    }
+
+    /// The time since the last look doesn't count.
+    fn skip(&mut self, now: u64) {
+        self.last_ms = now;
+    }
+}
+
 fn after_merge(sendq: &sendq::SendQueue, watches: &watch::Watches, pr: &crate::prs::Pr, by: &str) {
     let (who, whom) = match by {
         "mac" => ("the user", " from the Mac"),
