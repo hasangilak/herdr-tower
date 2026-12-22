@@ -955,6 +955,16 @@ enum Cmd {
         #[arg(long, default_value = "")]
         user_said: String,
     },
+    /// A tower takes back a decision it raised itself that is moot (`tower raise`; its id is in
+    /// `tower decisions`): it leaves the user's queue, no session is told, and the record says who
+    /// took it back, when and why. Only its own raise: never what a session asks, another tower's
+    /// raise, a PR's merge card, or one the user put on hold.
+    TakeBack {
+        id: String,
+        /// What makes it moot, in a few words: "PR #12 was closed".
+        #[arg(long, default_value = "")]
+        why: String,
+    },
     /// Put a decision on hold (`tower decisions` has its id): it stays listed, under On hold with
     /// your words, but is not counted, not said and not reminded until it is updated (new commits
     /// or checks on its PRs, its session raises it again), what it waits for looks done (a PR
@@ -1572,6 +1582,15 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Dismiss { id, user_said } => {
             answers::dismiss_as(&id, peers::caller(), &user_said)?;
             println!("Dismissed {id}.");
+            Ok(())
+        }
+        Cmd::TakeBack { id, why } => {
+            let r = protocol::send(&Request::TakeBack { id: id.trim().into(), why, from: peers::caller() })?;
+            if !r.ok {
+                bail!("{}", r.error.unwrap_or_default());
+            }
+            let v = r.state.unwrap_or_default();
+            println!("Taken back: \"{}\" is off the user's queue ({}). No session was told.", v["title"].as_str().unwrap_or(""), v["why"].as_str().unwrap_or(""));
             Ok(())
         }
         Cmd::Hold { id, reason } => hold_cmd(&id, &reason, false),

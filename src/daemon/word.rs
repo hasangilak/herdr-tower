@@ -14,7 +14,7 @@ use serde_json::Value;
 use super::{Daemon, brains, typed};
 use crate::brain;
 use crate::peers::{self, Caller};
-use crate::protocol::Request;
+use crate::protocol::{Request, Response};
 
 /// What is asked for, in the words a refusal begins with.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -202,6 +202,9 @@ fn as_theirs(req: Request, caller: &Caller, word: &Word, waits: &dyn Fn(&str) ->
             if set.is_some() && act == Act::Answer && matches!(caller, Caller::Brain(_) | Caller::Note(_)) {
                 why = format!("{} (your own pick for it goes in with tower recommend).", why.trim_end_matches('.'));
             }
+            if act == Act::Dismiss && matches!(caller, Caller::Brain(_) | Caller::Note(_)) && set.is_none() {
+                why = format!("{} (a raise of your own that is moot goes with tower take-back).", why.trim_end_matches('.'));
+            }
             eprintln!("[word] {act:?} {target} by {} refused: {why}", caller.name());
             return Err(why);
         }
@@ -212,7 +215,40 @@ fn as_theirs(req: Request, caller: &Caller, word: &Word, waits: &dyn Fn(&str) ->
     })
 }
 
+/// Who raises something from the terminal `from`, for `Decision::raised_by`:
+/// a tower by its name, a session by its address.
+pub fn raiser(from: Option<&str>) -> String {
+    match giver(from).0 {
+        Caller::Brain(b) | Caller::Note(b) => b,
+        Caller::Session(a) => a,
+        Caller::User => "the user".into(),
+        Caller::Unknown => "someone the tower doesn't know".into(),
+    }
+}
+
+/// Which tower `caller` is, for taking back what it raised. Err: it is none.
+fn tower_of(caller: &Caller) -> Result<&str, String> {
+    match caller {
+        Caller::Brain(b) | Caller::Note(b) => Ok(b),
+        Caller::User => Err("Not taken back: this is a tower's way to take back what it raised itself; tower dismiss takes a card off for the user.".into()),
+        Caller::Session(_) | Caller::Unknown => Err("Not taken back: only the tower that raised it takes it back.".into()),
+    }
+}
+
 impl Daemon {
+    /// `tower take-back <id> --why`: a tower takes back its own raise that is
+    /// moot. It needs no word of the user's: nothing is answered or sent.
+    pub(super) fn take_back_raise(&self, id: &str, why: &str, from: Option<&str>) -> Response {
+        let caller = giver(from).0;
+        match tower_of(&caller).and_then(|who| self.decisions.take_back_raise(id.trim(), who, why)) {
+            Ok(d) => Response { ok: true, error: None, state: Some(serde_json::json!({ "id": d.id, "state": d.state.word(), "title": d.title, "by": d.by, "why": d.answer })) },
+            Err(e) => {
+                eprintln!("[word] take-back {id} by {}: {e}", caller.name());
+                Response::err(e)
+            }
+        }
+    }
+
     /// `req`, as it may be carried out: what only the user decides comes from
     /// them, or on their word (`as_theirs`). Err: why not, for who asked.
     pub(super) fn on_their_word(&self, req: Request) -> Result<Request, String> {
@@ -411,5 +447,17 @@ mod tests {
         assert!(may_unhold(&tower(false), &early, UP, "the filters are merged").is_ok());
         assert!(may_unhold(&tower(false), &early, UP, " ").is_err());
         assert!(may_unhold(&tower(true), &word(true, &[(UP + 5, "go ahead with it")]), UP, "").is_ok());
+    }
+
+    /// Taking back a raise is a tower's, on a note as well as on the user's words; nobody else's.
+    #[test]
+    fn only_a_tower_takes_back_a_raise() {
+        for c in [Caller::Brain("tower-shop".into()), Caller::Note("tower-shop".into())] {
+            assert_eq!(tower_of(&c), Ok("tower-shop"));
+        }
+        assert!(tower_of(&Caller::User).unwrap_err().contains("tower dismiss"));
+        for c in [Caller::Session("t5".into()), Caller::Unknown] {
+            assert!(tower_of(&c).unwrap_err().contains("only the tower that raised it"), "{c:?}");
+        }
     }
 }
