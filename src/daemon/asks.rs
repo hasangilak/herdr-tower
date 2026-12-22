@@ -4115,6 +4115,7 @@ mod tests {
         a.escalate(&set.id, "the release scope is the user's");
         a.publish();
         let raised = d.raise(crate::decisions::Raise {
+            by_tower: true,
             space: Some(space.into()),
             who: Some(crate::decisions::Who::new("t1mv", "eyz mediaroom serverles")),
             why: "deploy".into(),

@@ -1502,6 +1502,7 @@ mod tests {
 
     fn raise(space: &str, session: &str, text: &str) -> Raise {
         Raise {
+            by_tower: true,
             detail: "What it is about, in the tower's words.".into(),
             space: Some(space.into()),
             who: Some(Who::new(session, &format!("s-{session}"))),
@@ -1772,7 +1773,7 @@ mod tests {
         assert_eq!((s.get().decisions.len(), s.get().decisions_count), (0, 0));
         let (r, made, _) = d.raise(raise("Shop", "t1", "Tabs or a sidebar?"));
         assert!(r.fresh && made.kind == Kind::Raised);
-        d.raise(raise("Shop", "t2", "tabs or a sidebar"));
+        d.raise(raise("Shop", "t2", "Tabs or a sidebar?"));
         d.sync_prs(&[pr(89, "main", "t3"), pr(88, "dev", "t4")]);
         let st = s.get();
         assert_eq!((st.decisions.len(), st.decisions_count), (2, 2));
@@ -1858,8 +1859,8 @@ mod tests {
         let (first, _, told) = quiet.raise(raise("Shop", "t1", "Deploy the tickets change?"));
         assert!(first.fresh && told, "the first time: one alert, one sentence");
         // Two more sessions raise the same thing: one decision, three waiting, nothing said again.
-        let (again, _, told_again) = quiet.raise(raise("Shop", "t2", "deploy the tickets change"));
-        let (third, d, told_third) = quiet.raise(raise("Shop", "t3", "Deploy the tickets change?!"));
+        let (again, _, told_again) = quiet.raise(raise("Shop", "t2", "Deploy the tickets change?"));
+        let (third, d, told_third) = quiet.raise(raise("Shop", "t3", "Deploy the tickets change?"));
         assert_eq!((again.id.as_str(), third.id.as_str(), d.waiting(), d.count), (first.id.as_str(), first.id.as_str(), 3, 3));
         assert!(!told_again && !told_third, "a repeat says nothing at `decisions`");
         assert!(!quiet.tells(std::slice::from_ref(&first.id), true), "nor does a question or a merge that joins it");

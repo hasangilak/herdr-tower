@@ -99,6 +99,32 @@ pub fn does(d: &Decision) -> Vec<&'static str> {
     out
 }
 
+/// Whether the user is asked about `d` every time, however lately they said
+/// yes to just that: a merge, a deploy, a deletion, data, secrets, money, and
+/// whatever could be one of them. Read widely, unlike `does`: in all it says,
+/// its detail and its answers too, wherever the word stands, and in any
+/// category but those known to be harmless. A word too many costs a card.
+pub fn each_time(d: &Decision) -> bool {
+    /// How such a word begins.
+    const STEMS: &[&str] = &[
+        "merg", "deploy", "redeploy", "releas", "publish", "ship", "promot", "rollout", "rollback", "production", "delet", "remov", "eras", "destroy", "truncat", "overwrit", "purg", "discard",
+        "clear", "clean", "wipe", "wiping", "drop", "push", "forc", "send", "sent", "prun", "reset", "revert", "restor", "replac", "migrat", "backup", "databas", "dataset", "schema", "secret", "password", "passphras", "credential", "token", "apikey",
+        "certificat", "permission", "purchas", "spend", "refund", "subscri", "billing", "invoic", "payment", "price", "pricing", "quota", "money", "budget", "charg", "customer", "lösch",
+        "entfern", "verwerf", "überschreib", "zurücksetz", "veröffentlich", "ausroll", "zusammenführ", "passwort", "passwört", "zugang", "schlüssel", "geheim", "daten", "bezahl", "kauf",
+        "kosten", "rechnung", "geld",
+    ];
+    /// Those that are a word of their own only ("live", not "lively").
+    const WORDS: &[&str] = &[
+        "prod", "live", "data", "db", "sql", "table", "tables", "rm", "key", "keys", "env", "pay", "pays", "paid", "paying", "buy", "buys", "buying", "bought", "cost", "costs", "card", "email", "emails", "users",
+    ];
+    const HARMLESS: &[&str] = &["design", "waiting", "question", "blocked", "failed", "review", ""];
+    let says = |t: &str| t.contains(['$', '€', '£']) || t.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| WORDS.contains(&w) || STEMS.iter().any(|s| w.starts_with(s)));
+    !HARMLESS.contains(&d.why.trim().to_lowercase().as_str())
+        || does(d) != ["unsure"]
+        || crate::decisions::account_cause(&d.title, d.read()).is_some()
+        || [d.title.as_str(), &d.detail, d.read()].into_iter().chain(d.options.iter().flat_map(|o| said(o).into_iter().chain([o.why.as_str()]))).any(says)
+}
+
 /// All an option says: its label, the words sent when it is chosen, and
 /// what it picks in the session's dialog when that is called something else.
 fn said(o: &Opt) -> Vec<&str> {

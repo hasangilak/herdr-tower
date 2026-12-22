@@ -1761,8 +1761,10 @@ impl Daemon {
                 store.mentioned(&linked, &address, &name, space.as_deref(), true);
             }
         }
+        // (Who raised it isn't known: the session itself, so a card of its own.)
+        let by_tower = from.and_then(crate::hc::get).is_some_and(|t| brain::brain_of(&t).is_some());
         let (raised, d, told) =
-            self.decisions.raise(crate::decisions::Raise { space: space.clone(), who, why: why.trim().to_string(), text: text.clone(), detail: crate::hc::clean(detail), options: choices });
+            self.decisions.raise(crate::decisions::Raise { space: space.clone(), who, why: why.trim().to_string(), text: text.clone(), detail: crate::hc::clean(detail), options: choices, by_tower });
         let entry = crate::history::Entry {
             kind: "raised".into(),
             id: Some(raised.id.clone()),

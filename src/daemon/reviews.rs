@@ -932,7 +932,7 @@ impl Hands for Real {
             let name = if name.is_empty() { crate::hc::spoken_name(&t) } else { name.to_string() };
             Some(crate::decisions::Who::new(address, &name))
         };
-        let base = crate::decisions::Raise { space: Some(r.space.clone()), who: who(&r.owner, &r.owner_name), why: "review".into(), text: title.clone(), detail, options };
+        let base = crate::decisions::Raise { space: Some(r.space.clone()), who: who(&r.owner, &r.owner_name), why: "review".into(), text: title.clone(), detail, options, by_tower: true };
         let (raised, _, told) = self.decisions.raise(base.clone());
         // The reviewer is in it too: the answer goes to both.
         if let Some(w) = who(&r.reviewer, &r.reviewer_name) {

@@ -334,6 +334,11 @@ question set behind it (a raise) has that block now too.
   that space lists (or, naming none, about one of its sessions); `--why
   waiting|blocked|question` about a session with an open question
   decision; `--why failed` about a session with an open failed decision.
+- A `tower raise` of what the user answered within the last half hour gets
+  that answer (`"settled"`) and no card only for the same session, to the
+  letter the same, and where nothing hangs on it; else it is a new decision,
+  whose `again.why` says when they answered the last one (docs/questions.md,
+  "An earlier answer").
 - **A failed task.** The tower did not retry by itself before: a failed
   task was told to the brain, which asked the user or ran `tower agenda
   requeue`. Now, at `decisions` and `results`, a task that fails (its
