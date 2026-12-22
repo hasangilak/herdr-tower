@@ -819,7 +819,7 @@ API, contract or schema change; something public removed or renamed), or
 anything on the tower's escalate list (secrets, infrastructure, deploys,
 auth, deleting data, money, new dependencies, security); else it is **low
 risk**. A PR a plan predicted carries its prediction's score, read again on
-its own files at its head ("…, which the plan didn't predict" when they
+the files merging it changes ("…, which the plan didn't predict" when they
 show more). Show `score.line` on the chip and the merge card's row (amber
 when `needs_review`); a merge decision's `prs[]` carry it too, and a PR
 that needs review has its line among the merge's `warnings`. The state's
@@ -1057,8 +1057,9 @@ with its `line` under its name, and count its space as at work.
 [{kind: function | type | route | field | column | config | event, name,
 change: removed | renamed | signature | unread, renamed_to, file}],
 dependents: [{repo, file, line, uses, within, text}], searched: [repo
-names], reports: [{verdict: breaks | clean, text, by, at_ms}], sha,
-checked_ms}`: what it changes that others can use, who uses it (the
+names], reports: [{verdict: breaks | clean, text, by, at_ms}], sha, base,
+checked_ms, unread}`: what merging it changes in its base's newest commit
+(`base`) that others can use, who uses it (the
 function each use is in: `within`), and what the reviewer found running
 the dependents' tests. When anything uses what it changes, or a report says
 it breaks, the PR is a breaking change: its `score` says "Needs review: a
@@ -1067,7 +1068,9 @@ formatTotal to formatAmount, used by shop-web src/cart/Total.tsx:4 in
 renderTotal", and the tower never merges it. Show that warning on the
 PR's chip and its merge-card row, in rose; when nothing breaks, show
 "Nothing outside depends on what it changes (…; searched N repos)"
-quietly. A predicted PR has `dependents: [{what, used_by, breaks}]` and
+quietly. `unread: true` (absent otherwise): GitHub hasn't been able to say
+for ten minutes what merging it changes now, and what stands here is from
+before. A predicted PR has `dependents: [{what, used_by, breaks}]` and
 `outside` (how the planner checked, or that nothing depends on it).
 
 Show "Waiting for you" when `waiting` and `state` is `open`. The Merge
