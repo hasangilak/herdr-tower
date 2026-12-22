@@ -1418,11 +1418,11 @@ fn the_head_says_that_an_answer_waits(cx: &mut TestAppContext) {
 }
 
 /// Undo far down in the list: the card it opens is in view, whether the
-/// tower's new state comes before its yes or after.
+/// tower's new state comes before its (slow) yes, soon after it or late.
 #[gpui::test]
 fn undo_shows_the_card_it_opens(cx: &mut TestAppContext) {
     for look in [Choice::Night, Choice::Before] {
-        for full in [false, true] {
+        for (full, after) in [false, true].into_iter().flat_map(|f| [None, Some(300), Some(900)].map(|a| (f, a))) {
             crate::protocol::SENT.set(Some(vec![]));
             let mut w = Win::open(cx, "undo-top", look, full, vec![], vec![]);
             w.cx.simulate_resize(if full { size(px(1100.0), px(520.0)) } else { size(px(super::W), px(460.0)) });
@@ -1433,15 +1433,22 @@ fn undo_shows_the_card_it_opens(cx: &mut TestAppContext) {
             w.draw();
             wait(READ);
             let p = w.place("undo-d20");
-            w.click(p, 1, 0);
-            assert_eq!(taken_back(), ["d20"], "{look:?}, full {full}");
-            wait(300);
             cards.push(question("d20"));
-            w.has(waiting(&cards, &[]), &[]);
+            if let Some(ms) = after {
+                w.click(p, 1, 0);
+                wait(ms);
+                w.has(waiting(&cards, &[]), &[]);
+            } else {
+                // The yes that comes when the card is back already, and the press is a while ago.
+                w.has(waiting(&cards, &[]), &[]);
+                w.panel.update(w.cx, |p, cx| p.pull_answer("d20", 1, cx));
+            }
             w.draw();
+            w.draw();
+            assert_eq!(taken_back(), ["d20"], "{look:?}, full {full}, {after:?}");
             let a = w.answer("d20");
             let high = if full { 520.0 } else { 460.0 };
-            assert!(a.y > px(60.0) && a.y < px(high), "{look:?}, full {full}: its answers are at {a:?}");
+            assert!(a.y > px(60.0) && a.y < px(high), "{look:?}, full {full}, {after:?}: its answers are at {a:?}");
             crate::protocol::SENT.set(None);
         }
     }

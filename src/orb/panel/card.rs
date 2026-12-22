@@ -1372,7 +1372,11 @@ impl Panel {
                             .map(look::lines(2))
                             .text_ellipsis()
                             .child(line)
-                            .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(whole.clone()).build(window, cx)),
+                            .tooltip(move |window, cx| {
+                                // (Its plain text is one line, which the window's edge cuts.)
+                                let whole = whole.clone();
+                                gpui_kit::component::tooltip::Tooltip::element(move |_, _| div().max_w(px(300.0)).py(px(3.0)).child(whole.clone())).build(window, cx)
+                            }),
                     )
                     .child(button),
             );
@@ -1415,7 +1419,7 @@ impl Panel {
     /// Undo on an answer that waits for its session: the daemon takes it
     /// back, and its card is open again, the one showing (as after Undo on
     /// the last answer). A refusal (it went in) says so above the input.
-    fn pull_answer(&mut self, id: &str, at_ms: u64, cx: &mut Context<Self>) {
+    pub(super) fn pull_answer(&mut self, id: &str, at_ms: u64, cx: &mut Context<Self>) {
         if self.taking_back.insert(id.to_string(), at_ms) == Some(at_ms) {
             return;
         }
@@ -1428,7 +1432,7 @@ impl Panel {
                     Ok(r) if r.ok => {
                         this.day.to_top();
                         return this.tower.update(cx, |t, cx| {
-                            t.deck.opens(&id);
+                            t.deck.opens(&id, history::now_ms());
                             cx.notify();
                         });
                     }
