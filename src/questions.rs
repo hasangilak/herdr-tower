@@ -1808,20 +1808,21 @@ fn request_in(message: &str, asks: fn(&str) -> bool) -> Option<String> {
 /// what that refers back to, and what is listed to choose from; not the
 /// report before it ("I pushed the branch").
 pub fn the_users(message: &str) -> bool {
-    let (asked, options) = asked_and_options(message);
+    let (asked, options) = asked_and_options(message, false);
     asked.iter().any(|s| on_the_list(s)) || options.iter().any(|l| reason_of(l, None).is_some() || crate::spend::spends(l))
 }
 
 /// What `message` asks at its end, in its own words, and the options it lists.
-pub(crate) fn asked_parts(message: &str) -> Vec<String> {
-    let (asked, options) = asked_and_options(message);
+/// `about`: each with the sentence before it, whether it points there or not.
+pub(crate) fn asked_parts(message: &str, about: bool) -> Vec<String> {
+    let (asked, options) = asked_and_options(message, about);
     asked.into_iter().chain(options).collect()
 }
 
 /// The sentences from the first one near the end of `message` that asks
 /// something, each with what it is about when it doesn't name it; and the
 /// lines of its lists.
-fn asked_and_options(message: &str) -> (Vec<String>, Vec<String>) {
+fn asked_and_options(message: &str, about: bool) -> (Vec<String>, Vec<String>) {
     let plain = plain_words(message);
     let chars: Vec<char> = plain.chars().collect();
     let tail: String = chars[chars.len().saturating_sub(1500)..].iter().collect();
@@ -1832,7 +1833,7 @@ fn asked_and_options(message: &str) -> (Vec<String>, Vec<String>) {
     // "It can be deleted. It's old. Shall I?": a question that names nothing is about what stands before it.
     let bare = |s: &str| s.split_whitespace().count() <= 5 || ["go ahead", "proceed", "do so", "go on"].iter().any(|w| s.to_lowercase().contains(w));
     let asked = sentences.iter().enumerate().skip(from).map(|(i, s)| {
-        let before = if bare(s) { 2 } else { usize::from(refers_back(s)) };
+        let before = if bare(s) { 2 } else { usize::from(about || refers_back(s)) };
         sentences[i.saturating_sub(before)..=i].join(" ")
     });
     let listed = |l: &str| {
@@ -4987,6 +4988,7 @@ mod tests {
             "I'm done. Should I push it to main?",
             "The branch is behind. Let me know whether a force push is fine.",
             "Soll ich den Release PR mergen?",
+            "Two printers would do.\n\n1. The old one\n2. The small one for 89 €\n\nWhich printer should I take for the labels of the boats?",
             "Shall I release/publish the price list now?",
             "Please approve the release in deploy/prod/values.yaml.",
             "Should I change deploy/prod/values.yaml for the new printer?",

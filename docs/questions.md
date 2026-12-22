@@ -422,7 +422,15 @@ clean`, `git checkout -- .`, `git reset`, `git restore`, `docker rm`, `docker
 system prune`, `DROP`, `DELETE FROM`), rewriting git history (`git rebase`),
 running as root or changing permissions (`sudo`, `chmod -R`, `chown`), killing
 processes (`kill -9`, `pkill`), skipping the checks (`--no-verify`),
-infrastructure, secrets or money always escalates. Right before an answer is
+infrastructure, secrets or money always escalates. Money is read in a module of
+its own (`src/spend.rs`): buying, booking, ordering, renting, upgrading or
+renewing a plan, subscribing, paying, an answer with a price, in English and
+German, in the question, its options and the sentence before it. What has been
+paid already ("the run cost 2 dollars, shall I commit?") and what a shop's
+software is made of ("the buy button") doesn't count, nor what the session's
+task says. No yes of the tower's own (a PR, a dev deploy, "Always do this")
+covers such a question. Beside these words the brain reads each question
+itself, and money is the user's there as well. Right before an answer is
 typed for the user the dialog is read again, and the policy, this rule and
 the menu check run on what it shows now; if one fails, it escalates instead.
 

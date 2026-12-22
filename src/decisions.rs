@@ -825,6 +825,7 @@ pub fn always_yours(text: &str) -> bool {
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
         .any(|w| WORDS.contains(&w) || STEMS.iter().any(|stem| w.strip_prefix(stem).is_some_and(|rest| rest.len() <= 5)))
+        || crate::spend::spends(text)
 }
 
 /// What the user would say to make the answer they just gave a standing
