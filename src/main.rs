@@ -308,6 +308,7 @@ enum Cmd {
     /// secrets, money, deleting data, a real infrastructure or deploy change, a real auth or
     /// security change, a confirmed break for someone else's code, one you hold (`tower pr hold`),
     /// one with a check that failed or could have run and didn't, and every merge into main or prod.
+    /// `on` takes your word; `off` is anyone's.
     Automerge {
         /// on, off or status (default).
         #[arg(default_value = "status")]
@@ -1503,7 +1504,7 @@ fn run(cli: Cli) -> Result<()> {
             if decision && let Some(o) = answers.as_object_mut() {
                 o.insert("by".into(), serde_json::json!(crate::peers::caller().map(|t| format!("terminal:{t}")).unwrap_or_else(|| "cli".into())));
             }
-            let v = answers::answer(&target, answers, !no_submit)?;
+            let v = answers::answer_as(&target, answers, !no_submit, peers::giver())?;
             if !decision {
                 println!("Answered{}.", if no_submit { " (filled in, not sent)" } else { "" });
             } else if std::io::stdout().is_terminal() {
@@ -2074,19 +2075,27 @@ fn deploys_cmd(action: &str, words: &str, space: Option<&str>, path: &std::path:
 }
 
 /// `tower automerge on|off|status`: `[prs] auto_merge` in config.toml,
-/// which the daemon reads as it goes (no restart).
+/// which the daemon reads as it goes (no restart). `on` takes the user's word; `off`, and asking, anyone's.
 fn automerge_cmd(action: &str) -> Result<()> {
     let path = config::config_file();
-    let now = config::Config::from_text(&std::fs::read_to_string(&path).unwrap_or_default())?.prs.auto_merge;
-    let (on, changed) = match action.trim() {
-        "on" => (true, config::set_auto_merge(&path, true)?),
-        "off" => (false, config::set_auto_merge(&path, false)?),
-        "status" | "" => (now, false),
+    let said = config::state_dir().join("auto-merge-wider-said");
+    let reach = config::Config::from_text(&std::fs::read_to_string(&path).unwrap_or_default())?.prs.reach(daemon::automerge::nobody_to_ask(&said));
+    let (now, changed) = match action.trim() {
+        "on" => {
+            users_word(peers::giver()).map_err(|e| anyhow::anyhow!("auto-merge is switched on by the user. {e}"))?;
+            let changed = config::set_auto_merge(&path, true)? || reach.asked();
+            (prscore::Reach::On, changed)
+        }
+        "off" => (prscore::Reach::Off, config::set_auto_merge(&path, false)?),
+        "status" | "" => (reach, false),
         _ => bail!("tower automerge on|off|status"),
     };
     if !std::io::stdout().is_terminal() {
-        println!("{}", serde_json::json!({ "auto_merge": on, "changed": changed }));
-    } else if on {
+        println!("{}", serde_json::json!({ "auto_merge": now.merges(), "asked": now.asked(), "changed": changed }));
+    } else if now.asked() {
+        let until = if now.merges() { "until then it merges low-risk PRs only, as before" } else { "until then every merge is yours" };
+        println!("Auto-merge waits for you to say whether the tower may merge every reviewed PR into dev: {until}. Answer its card (tower decisions), or tower automerge on|off.");
+    } else if now.merges() {
         println!("Auto-merge is on: the tower merges a PR into dev itself once its reviewer agrees and its CI passes. Yours: a database migration, secrets, money, deleting data, a real infrastructure or deploy change, a real auth or security change, a confirmed break for someone else's code, a PR you hold, one with a check that failed or could have run and didn't, and every merge into main or prod.");
     } else {
         println!("Auto-merge is off: every PR is yours to merge.");
@@ -4242,6 +4251,18 @@ pub(crate) fn parse_args(args: &[&str]) -> Result<Cmd, clap::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The user said to wait until they say go; later a session says "wait, not today".
+    #[test]
+    fn r47b_a_later_wait_doesnt_end_the_users_open_one() {
+        let f = std::env::temp_dir().join(format!("r47b-deploys-{}.json", std::process::id()));
+        let day = 24 * 60 * 60_000;
+        deploys_cmd("wait", "until I say go", Some("shop"), &f, 1_000).unwrap();
+        deploys_cmd("wait", "not today", Some("shop"), &f, 2_000).unwrap();
+        let on = |now| deploys::Holds::load(&f).over(Some("shop"), &[], now).is_some();
+        assert!(on(3_000));
+        assert!(on(2_000 + 2 * day), "gone after a day, and nobody said go");
+    }
 
     /// "Show in Herdr" brought Herdr nowhere: the window switched to the
     /// session behind the app in front. What brings it forward is the app

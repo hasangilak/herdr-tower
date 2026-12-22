@@ -438,7 +438,7 @@ impl Missions {
                 ledger: &ledger,
                 plans: &plans,
                 prs: &all,
-                auto_merge: !cfg!(test) && crate::config::Config::live().prs.auto_merge,
+                auto_merge: if cfg!(test) { crate::prscore::Reach::Off } else { super::auto_merge_reach() },
                 waits: &waits,
                 closing: &closing,
                 near: super::drive::near(&accounts, self.driver.settings().usage_stop, now),

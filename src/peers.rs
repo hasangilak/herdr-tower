@@ -55,8 +55,9 @@ pub fn caller() -> Option<String> {
 /// session's: a Stop pressed in one was taken for that session's.)
 pub const PRESSED_ENV: &str = "HERDER_TOWER_PRESSED";
 /// Who gives such a command (`giver`): no terminal's address. Taken for the
-/// user's word only where a window has a button for it (`by_button`): driving a
-/// space, and starting the paused bug queue.
+/// user's word only where a window has a button for it (`by_button`):
+/// auto-merge's switch and its card, driving a space, and starting the paused
+/// bug queue.
 pub const PRESSED: &str = "@mac";
 static PRESSED_HERE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
