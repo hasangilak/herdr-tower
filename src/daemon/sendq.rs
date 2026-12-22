@@ -2880,6 +2880,24 @@ mod tests {
         }
     }
 
+    /// One was tried before its session ended, and no transcript can say
+    /// whether it went in. The terminal it is reopened in counts its own
+    /// turns: a higher count there doesn't mean that it did.
+    #[test]
+    fn another_terminals_count_says_nothing_of_what_waited() {
+        let (q, _d) = queue();
+        let h = Fake::default();
+        h.set("t5", "working");
+        q.add_with(&h, "t5", "Paint the boat shed.", &[], None).unwrap();
+        q.lock().items[0].turn_before = Some(3);
+        h.sessions.lock().unwrap().remove("t5");
+        q.tick(&h);
+        h.sessions.lock().unwrap().insert("t9".into(), ("idle".into(), Some(200), Some(40)));
+        assert_eq!(q.follow("t5", "t9"), 1);
+        q.tick(&h);
+        assert_eq!(*h.sent.lock().unwrap(), [("t9".to_string(), "Paint the boat shed.".to_string())]);
+    }
+
     /// What a tower queued is typed as that tower's, at once or later, also after a restart; the
     /// user's from the panel, a session's message and a note are not.
     #[test]
