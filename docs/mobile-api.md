@@ -1247,11 +1247,12 @@ On a `merge` card, offer a text field under its PRs ("Ask for a change to this P
   its `title` is that in one line ("Run the cart tests?"): show those, and
   the command (`full`, code, not markdown) on request only.
 - `does`: what an answer may do that can't be taken back, for a word in red
-  on the card ("deletes"): `merge`, `deploy` (a merge into production too),
-  `delete`, `spend`, `secrets` (it makes, shows, moves or ends a password, a
-  token or a key), in that order. Each only when it is certain: the verb that
-  asks, an option's label and the words it sends, in English or German, the
-  command, the category it was raised under. Not from `why`: a rule is
+  on the card ("may delete", never "deletes"): `merge`, `deploy` (a merge into
+  production too), `delete`, `spend`, `secrets` (it makes, shows, moves or ends
+  a password, a token or a key), in that order. Each because a word says so:
+  the verb that asks, an option's label and the words it sends, in English or
+  German, the command, the category it was raised under. That can be wrong: a
+  "Drop shadow" to choose says `delete`. Not from `why`: a rule is
   careful, and says "it deploys or releases" of a question that only reads
   production. **It is never empty**: when none of them was found it is
   `["unsure"]`. That is no danger to show in red, and no promise either: the

@@ -3,9 +3,10 @@
 //! alone when none of them is found. It is never empty: that no word was
 //! found doesn't make an answer harmless, and no list of words can.
 //!
-//! The five only when it is certain: the verb of the sentence that asks, of
-//! an option or of what choosing it sends, the command a permission would
-//! run, the category the tower raised it under, a merge's base. Never the rule that sent it to the user (`why` of a question):
+//! The five where a word says so: the verb of the sentence that asks, of an
+//! option or of what choosing it sends, the command a permission would run,
+//! the category the tower raised it under, a merge's base. It can be a thing
+//! after all ("Drop shadow"): an app says "may delete". Never the rule that sent it to the user (`why` of a question):
 //! that one is careful on purpose, and says "it deploys or releases" of a
 //! question that only reads production.
 
