@@ -21,6 +21,7 @@
 //! text (Enter keeps it), and while the cursor is on typed text, numbers and
 //! arrows go into the text: Up leaves it.
 
+use unicode_width::UnicodeWidthChar;
 use std::time::Duration;
 
 use anyhow::{Result, bail};
@@ -402,8 +403,54 @@ pub fn same_question(on_screen: &str, question: &str) -> bool {
     s == q || s.strip_suffix('…').is_some_and(|head| head.chars().count() >= 12 && q.starts_with(head))
 }
 
+/// How far to the right a side panel's border stands at least, and over how
+/// many rows. (The gutter of a command is further to the left.)
+const PANEL_COL: usize = 20;
+const PANEL_ROWS: usize = 8;
+
+/// The chat's own side of `screen`: with a side panel open beside it (a mod
+/// of Claude Code), a row goes on past the chat's edge with the panel's
+/// border and words, which are no part of a dialog. The edge is a border in
+/// one and the same column over many rows without a gap, the answer under the
+/// cursor among them (or, with no dialog up, a row where the chat is empty):
+/// a table in a command ends before the answers do. Rows the panel doesn't
+/// reach stay whole.
+fn own_side(screen: &str) -> std::borrow::Cow<'_, str> {
+    let rows: Vec<&str> = screen.lines().collect();
+    // Where a border stands in a row, near `col`: (the byte, the column). Something
+    // the terminal draws wider than it says may push it over by one or two.
+    let border = |l: &str, col: Option<usize>| -> Option<(usize, usize)> {
+        let mut at = 0;
+        let mut best: Option<(usize, usize)> = None;
+        for (i, c) in l.char_indices() {
+            if matches!(c, '│' | '┃') && at >= PANEL_COL && col.is_none_or(|w| at.abs_diff(w) <= 2) && best.is_none_or(|(_, b)| col.is_some_and(|w| at.abs_diff(w) < b.abs_diff(w))) {
+                best = Some((i, at));
+            }
+            at += c.width().unwrap_or(0);
+        }
+        best
+    };
+    let at = rows
+        .iter()
+        .rposition(|l| option_line(l).is_some_and(|(cursor, ..)| cursor))
+        .or_else(|| rows.iter().rposition(|l| border(l, None).is_some_and(|(i, _)| l[..i].trim().is_empty())));
+    let Some((at, (_, col))) = at.and_then(|at| Some((at, border(rows[at], None)?))) else { return screen.into() };
+    let has = |l: &&str| border(l, Some(col)).is_some();
+    let top = rows[..at].iter().rposition(|l| !has(&l)).map_or(0, |i| i + 1);
+    let end = rows[at..].iter().position(|l| !has(&l)).map_or(rows.len(), |i| at + i);
+    if end - top < PANEL_ROWS {
+        return screen.into();
+    }
+    let own = |(i, l): (usize, &&str)| match border(l, Some(col)) {
+        Some((b, _)) if (top..end).contains(&i) => l[..b].trim_end().to_string(),
+        _ => l.to_string(),
+    };
+    rows.iter().enumerate().map(own).collect::<Vec<_>>().join("\n").into()
+}
+
 /// What dialog the screen shows, if any it knows.
 pub fn parse_screen(screen: &str) -> Option<Screen> {
+    let screen = own_side(screen);
     let lines: Vec<&str> = screen.lines().map(|l| l.trim_end()).collect();
     let bar = last_index(&lines, |l| tab_bar(l).is_some());
     let review = last_index(&lines, |l| l.trim() == "Review your answers");
@@ -1532,6 +1579,7 @@ pub fn chosen_on_screen(set: &QuestionSet, screen: &str) -> Option<String> {
     if parse_screen(screen).is_some_and(|s| set.tabs.iter().any(|t| same_question(&s.question, &t.question)) && s.detail.trim() == set.detail.trim()) {
         return None;
     }
+    let screen = own_side(screen);
     let lines: Vec<&str> = screen.lines().map(|l| l.trim_end()).filter(|l| !is_rule(l)).collect();
     let plain = |s: &str| crate::introduce::task_from_prompt(s).unwrap_or_else(|| s.split_whitespace().collect::<Vec<_>>().join(" "));
     let last = |f: &dyn Fn(&str) -> bool| lines.iter().rev().take(80).map(|l| l.trim()).find(|l| f(&l.to_lowercase())).map(str::to_string);
@@ -4167,6 +4215,7 @@ pub fn picked_line(set: &QuestionSet) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use unicode_width::UnicodeWidthStr;
 
     /// A turn end that asks the user outright is theirs, never "asks nothing"
     /// (the eight of 14 Nov's audit, and the Android session's "Want me to do both?").
@@ -4193,6 +4242,82 @@ mod tests {
 
     fn fixture(name: &str) -> String {
         std::fs::read_to_string(format!("{}/tests/fixtures/questions/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap()
+    }
+
+    /// `screen` as it is read with a side panel open beside the chat: its
+    /// border in one column, down to `below` rows from the end. What stands in
+    /// the panel looks like a dialog here and there.
+    fn beside_a_panel(screen: &str, col: usize, below: usize) -> String {
+        const PANEL: &[&str] = &["  Boat list", "", "  Do you want to proceed?", "  ❯ 1. Yes, all of it", "    2. No", "  Esc to cancel", "────────────────────", "  - The jetty photos", "    are uploaded │ 12", "  Bash command", "  rm -rf ~/boats"];
+        let rows: Vec<&str> = screen.lines().collect();
+        let to = rows.len() - below;
+        let with = |(i, l): (usize, &&str)| if i < to { format!("{l}{}│{}", " ".repeat(col.saturating_sub(l.width())), PANEL[i % PANEL.len()]) } else { l.to_string() };
+        rows.iter().enumerate().map(with).collect::<Vec<_>>().join("\n")
+    }
+
+    /// Every dialog the tower reads is read the same with a side panel open:
+    /// up to its own edge, whatever the panel says, and whether it goes down
+    /// to the screen's end or leaves the last rows to the chat.
+    #[test]
+    fn a_side_panel_is_no_part_of_the_dialog_beside_it() {
+        let mut read = 0;
+        for f in std::fs::read_dir(format!("{}/tests/fixtures/questions", env!("CARGO_MANIFEST_DIR"))).unwrap() {
+            let name = f.unwrap().file_name().into_string().unwrap();
+            if !name.ends_with(".txt") {
+                continue;
+            }
+            let plain = fixture(&name);
+            let wide = plain.lines().map(|l| l.width()).max().unwrap();
+            let is = parse_screen(&plain);
+            read += usize::from(is.is_some());
+            for (col, below) in [(wide.max(40), 0), (wide.max(40) + 3, 0), (wide.max(40) + 1, 2)] {
+                assert_eq!(parse_screen(&beside_a_panel(&plain, col, below)), is, "{name}, border at {col}, {below} rows below it");
+            }
+        }
+        assert!(read >= 20, "{read} dialogs");
+    }
+
+    /// What a card is made of: its title, its answers, its command, and
+    /// whether it is the user's. (Beside a panel the prompt was taken for a
+    /// menu of another kind: "Yes │ …", and its command wasn't on the card.)
+    #[test]
+    fn a_card_beside_a_side_panel_shows_the_prompt_and_nothing_else() {
+        let line = "─".repeat(78);
+        let dash = "╌".repeat(76);
+        for (command, theirs) in [("ls boats", false), ("rm -rf ~/boats", true), ("echo '船の一覧 ⚓ 🚣' && vercel deploy --prod", true)] {
+            let plain = format!("⏺ I look at the boats first.\n\n\n\n{line}\n Bash command\n Look at the boat list\n{dash}\n {command}\n{dash}\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n Esc to cancel · Tab to amend\n");
+            let card = |screen: &str| build("t5", "shed", false, &parse_screen(screen).expect("a prompt"), None, "", "");
+            for screen in [plain.clone(), beside_a_panel(&plain, 80, 0), beside_a_panel(&plain, 80, 1)] {
+                let set = card(&screen);
+                assert_eq!((set.kind.as_str(), set.title.as_str()), ("claude-permission", "Allow: Look at the boat list?"));
+                assert_eq!(set.tabs[0].options.iter().map(|o| o.label.as_str()).collect::<Vec<_>>(), ["Yes", "No"]);
+                assert_eq!(shell_command(&set), Some(format!("Look at the boat list\n{command}")));
+                assert_eq!(must_escalate(&set).is_some(), theirs, "{command}");
+                assert_eq!(set.id, card(&plain).id);
+            }
+        }
+    }
+
+    /// Only a panel's border is an edge: a table in a command stays whole,
+    /// however long it is, and so does one in the conversation above it.
+    #[test]
+    fn a_table_in_a_command_is_no_side_panel() {
+        let line = "─".repeat(100);
+        let dash = "╌".repeat(98);
+        let rows: String = (1..=12).map(|n| format!(" │ {:<30}│ jetty {n:<12}│ rm -rf ~/boats/{n}\n", format!("boat {n}"))).collect();
+        let screen = format!("{}\n{line}\n Bash command\n Write the boat table\n{dash}\n │ cat > boats.txt <<'E'\n{rows} │ E\n{dash}\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n Esc to cancel\n", rows.replace(" │ ", "   "));
+        let s = parse_screen(&screen).unwrap();
+        assert_eq!(s.detail.matches("rm -rf ~/boats/").count(), 12, "{}", s.detail);
+    }
+
+    /// What was chosen in the terminal is read up to the same edge.
+    #[test]
+    fn what_was_chosen_beside_a_side_panel_is_the_answer_alone() {
+        let ask = build("t37", "boats", false, &parse_screen(&fixture("claude-ask-tab1.txt")).unwrap(), None, "", "");
+        let after = fixture("claude-ask-answered.txt");
+        let chosen = chosen_on_screen(&ask, &after);
+        assert!(chosen.is_some());
+        assert_eq!(chosen_on_screen(&ask, &beside_a_panel(&after, 200, 5)), chosen);
     }
 
     /// A permission card's title says what is asked, on a phone with no
