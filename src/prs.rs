@@ -905,7 +905,7 @@ pub fn repo_at(dir: &Path) -> Option<String> {
 
 /// Branch names that are a base, never a PR's own: pushing one opens nothing.
 pub fn is_base_branch(b: &str) -> bool {
-    matches!(b, "main" | "master" | "dev" | "develop" | "development" | "staging" | "stage" | "prod" | "production" | "release" | "gh-pages")
+    is_prod(b) || matches!(b.to_lowercase().as_str(), "dev" | "develop" | "development" | "staging" | "stage" | "gh-pages")
 }
 
 // ---- what GitHub says ----
@@ -1373,6 +1373,47 @@ pub fn fetch_merging(bin: &Path, repo: &str, number: u64) -> Result<Merging> {
     Ok(Merging { files, head, base })
 }
 
+const LANDED: &str = "query($owner:String!,$name:String!,$branch:String!,$ref:String!){repository(owner:$owner,name:$name){\
+defaultBranchRef{name} ref(qualifiedName:$ref){target{oid}} \
+from:pullRequests(headRefName:$branch,last:20){nodes{state baseRefName headRefOid mergedAt isCrossRepository}} \
+into:pullRequests(baseRefName:$branch,states:MERGED){totalCount}}}";
+
+/// A branch this many PRs went into is one that lives on, whatever its name.
+const LIVES_ON: u64 = 10;
+
+/// Where `branch` has landed, if it has: its own PR is merged, so nothing
+/// takes along what goes into it now. For a PR that is in it already, with
+/// when that was (`merged_ms`): whether it came too late. Never a branch
+/// that lives on (dev, main, the repo's default, one many PRs went into),
+/// nor one with a PR of its own still open.
+pub fn landed(bin: &Path, repo: &str, branch: &str, merged_ms: Option<u64>) -> Result<Option<String>> {
+    if is_base_branch(branch) {
+        return Ok(None);
+    }
+    let (owner, name) = repo.split_once('/').with_context(|| format!("{repo} is no owner/repo"))?;
+    let given = [format!("query={LANDED}"), format!("owner={owner}"), format!("name={name}"), format!("branch={branch}"), format!("ref=refs/heads/{branch}")];
+    let args: Vec<&str> = ["api", "graphql"].into_iter().chain(given.iter().flat_map(|g| ["-f", g.as_str()])).collect();
+    let v: Value = serde_json::from_str(&gh(bin, &args)?).context("reading gh's answer")?;
+    let repo = &v["data"]["repository"];
+    if !repo.is_object() {
+        bail!("GitHub doesn't say what became of {branch}");
+    }
+    Ok(landed_in(repo, branch, merged_ms))
+}
+
+fn landed_in(repo: &Value, branch: &str, merged_ms: Option<u64>) -> Option<String> {
+    let own: Vec<&Value> = repo["from"]["nodes"].as_array()?.iter().filter(|p| p["isCrossRepository"] != true).collect();
+    let at = |p: &Value| p["mergedAt"].as_str().and_then(crate::releases::ms_of_iso);
+    let last = own.iter().filter(|p| p["state"] == "MERGED").max_by_key(|p| at(p))?;
+    let over = match merged_ms {
+        Some(ms) => at(last).is_some_and(|l| l < ms),
+        // It stands where its PR left it (or is gone).
+        None => repo["ref"].is_null() || repo["ref"]["target"]["oid"] == last["headRefOid"],
+    };
+    let lives_on = repo["defaultBranchRef"]["name"] == branch || repo["into"]["totalCount"].as_u64().unwrap_or(0) >= LIVES_ON || own.iter().any(|p| p["state"] == "OPEN");
+    (over && !lives_on).then(|| last["baseRefName"].as_str().unwrap_or("its base").to_string())
+}
+
 /// What `head` changes since it left `base` (two commits), as GitHub compares them.
 pub fn fetch_changes(bin: &Path, repo: &str, base: &str, head: &str) -> Result<Vec<crate::impact::FileDiff>> {
     let text = gh(bin, &["api", &format!("repos/{repo}/compare/{base}...{head}"), "-H", "Accept: application/vnd.github.diff"])?;
@@ -1393,6 +1434,12 @@ fn tree(bin: &Path, repo: &str, commit: &str) -> Option<std::collections::HashMa
 pub fn fetch_tip(bin: &Path, repo: &str, branch: &str) -> Result<String> {
     let tip = gh(bin, &["api", &format!("repos/{repo}/git/ref/heads/{branch}"), "--jq", ".object.sha"])?.trim().to_string();
     if tip.is_empty() { bail!("GitHub gives no commit for {branch}") } else { Ok(tip) }
+}
+
+/// The commit before `sha` on the branch it was made on: its first parent.
+pub fn parent(bin: &Path, repo: &str, sha: &str) -> Result<String> {
+    let of = gh(bin, &["api", &format!("repos/{repo}/commits/{sha}"), "--jq", ".parents[0].sha"])?.trim().to_string();
+    if of.is_empty() { bail!("GitHub gives no commit before {sha}") } else { Ok(of) }
 }
 
 /// The repo's default merge method for this user: `--merge`, `--squash` or `--rebase`.
@@ -1440,8 +1487,8 @@ impl Refusal {
 /// `override_failing`: they said the failing checks are unrelated). Looks
 /// at the PR again first; the gate holds then as it did. The repo's own
 /// default method, never `--admin`, pinned to `sha`, and only into `base`,
-/// as they saw it (empty: they weren't shown it). Returns the PR as
-/// GitHub has it afterwards.
+/// as they saw it (empty: they weren't shown it), never into a branch that
+/// has landed itself (`landed`). Returns the PR as GitHub has it afterwards.
 pub fn merge(bin: &Path, repo: &str, number: u64, sha: &str, base: &str, override_failing: bool) -> Result<Pr, Refusal> {
     merge_when(bin, repo, number, sha, base, override_failing, None)
 }
@@ -1487,6 +1534,11 @@ fn merge_when(bin: &Path, repo: &str, number: u64, sha: &str, base: &str, overri
         && !override_failing
     {
         return Err(Refusal::NeedsOverride(o));
+    }
+    match landed(bin, repo, &pr.base, None) {
+        Ok(None) => {}
+        Ok(Some(to)) => return Err(Refusal::Blocked(format!("{} is in {to} already, and nothing takes this along from there: change its base to {to} first.", pr.base))),
+        Err(e) => return Err(Refusal::Failed(format!("Couldn't see whether {} is in already: {e:#}", pr.base))),
     }
     let method = method.unwrap_or_else(|| merge_method(bin, repo));
     let n = number.to_string();
@@ -2715,6 +2767,38 @@ pub(crate) mod tests {
         assert_eq!(g.warnings, vec!["1 check is still running.", "GitHub hasn't worked out yet whether it merges cleanly."]);
         assert_eq!(pr.view()["merge"]["can"], true);
         assert_eq!(pr.view()["key"], "o/app#12");
+    }
+
+    /// A branch is in when its own PR is, nothing of it is open, and it went no further since.
+    #[test]
+    fn a_branch_has_landed_when_its_own_pr_has() {
+        let own = |state: &str, at: &str| json!({ "state": state, "baseRefName": "dev", "headRefOid": "a1", "mergedAt": at, "isCrossRepository": false });
+        let of = |tip: Value, own: Vec<Value>, into: u64| json!({ "defaultBranchRef": { "name": "trunk" }, "ref": tip, "from": { "nodes": own }, "into": { "totalCount": into } });
+        let at = |sha: &str| json!({ "target": { "oid": sha } });
+        let in_at = |t: &str| own("MERGED", t);
+        let ten = "2026-12-01T10:00:00Z";
+        let ms = |t: &str| crate::releases::ms_of_iso(t);
+        let dev = Some("dev".to_string());
+        for (how, repo, branch, merged, want) in [
+            ("it stands where its PR left it", of(at("a1"), vec![in_at(ten)], 1), "part-1", None, &dev),
+            ("it is gone", of(Value::Null, vec![in_at(ten)], 1), "part-1", None, &dev),
+            ("not merged yet", of(at("a1"), vec![own("OPEN", "")], 0), "part-1", None, &None),
+            ("closed", of(at("a1"), vec![own("CLOSED", "")], 0), "part-1", None, &None),
+            ("another PR of it is open", of(at("a1"), vec![in_at(ten), own("OPEN", "")], 0), "part-1", None, &None),
+            ("it went on", of(at("a2"), vec![in_at(ten)], 0), "part-1", None, &None),
+            ("a fork's branch of that name", of(at("a1"), vec![json!({ "state": "MERGED", "baseRefName": "dev", "headRefOid": "a1", "mergedAt": ten, "isCrossRepository": true })], 0), "part-1", None, &None),
+            ("the repo's default", of(at("a1"), vec![in_at(ten)], 1), "trunk", None, &None),
+            ("many went into it", of(at("a1"), vec![in_at(ten)], LIVES_ON), "live-shop", None, &None),
+            // A PR that is in it already: before it landed, it went along; after, it stays there.
+            ("merged into it before", of(at("a1"), vec![in_at(ten)], 1), "part-1", ms("2026-12-01T09:00:00Z"), &None),
+            ("merged into it after", of(at("a2"), vec![in_at(ten)], 1), "part-1", ms("2026-12-01T11:00:00Z"), &dev),
+            ("it landed twice", of(at("a2"), vec![in_at(ten), in_at("2026-12-01T12:00:00Z")], 1), "part-1", ms("2026-12-01T11:00:00Z"), &None),
+        ] {
+            assert_eq!(&landed_in(&repo, branch, merged), want, "{how}");
+        }
+        // Dev, main and the like: nobody is asked.
+        assert_eq!(landed(Path::new("/usr/bin/false"), "acme/shop", "dev", None).unwrap(), None);
+        assert!(landed(Path::new("/usr/bin/false"), "acme/shop", "part-1", None).is_err());
     }
 
     #[test]

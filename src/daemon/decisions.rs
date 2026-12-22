@@ -369,7 +369,11 @@ impl Decisions {
 
     /// The PRs as they are now: those waiting for a merge are one decision per repo and space.
     pub fn sync_prs(&self, prs: &[Pr]) {
-        let ch = self.round("a merge", |b, now| b.sync_merges(prs, now));
+        let in_chain = super::merges::get().map(|m| m.holding()).unwrap_or_default();
+        let ch = self.round("a merge", |b, now| {
+            b.in_chain = in_chain;
+            b.sync_merges(prs, now)
+        });
         self.tell_new_merges(&ch.fresh);
         // A PR that merged or closed meanwhile is told of no more.
         lock(&self.tell_on_card).retain(|k| prs.iter().any(|p| p.key() == *k && p.open()));
