@@ -49,6 +49,8 @@ const CARDS_KEPT: usize = 8;
 const WAITING_KEPT: usize = 50;
 /// What `queue` item keys of a drive's steps start with (its space follows).
 pub const KEY: &str = "drive:";
+/// Its card's `why`: asked anew each time, never answered by what the user said on an earlier one.
+pub const STUCK: &str = "stuck";
 /// The stuck card's two answers (the third is the user's own words).
 pub const TRY: &str = "Try something else";
 pub const STOP: &str = "Stop driving here";
@@ -463,6 +465,46 @@ fn shows(item: &str, evidence: &str) -> bool {
     said.len() >= 2 && said.difference(&asked).next().is_some()
 }
 
+/// `text` without what it plainly forbids ("Don't merge into main", "Merge
+/// nothing", "no migration"): that is no step. Only a ban right before the
+/// verb, in a clause with nothing else in it: "don't forget to deploy",
+/// "don't wait and merge", "never merge but into main" all stay.
+fn without_bans(text: &str) -> String {
+    const VERBS: &[&str] = &["merge", "push", "deploy", "release", "touch", "delete", "install", "change", "migrate", "spend", "buy", "force-push"];
+    const MORE: &[&str] = &["and", "but", "until", "till", "unless", "except", "then", "only", "just", "before", "without", "instead", "if", "when", "while", "so", "or", "to", "yet", "again", "twice", "not"];
+    let words = |c: &str| -> Vec<String> { c.to_lowercase().replace('\u{2019}', "'").split_whitespace().map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_string()).filter(|w| !w.is_empty()).collect() };
+    let banned = |c: &str| {
+        let w = words(c);
+        let w: Vec<&str> = w.iter().map(String::as_str).collect();
+        let rest = match w.as_slice() {
+            ["don't" | "never", rest @ ..] | ["do", "not", rest @ ..] => rest,
+            // "Merge nothing", "no migration", "merge and install nothing".
+            [v, "nothing"] | ["no", v] => return VERBS.contains(v) || matches!(*v, "migration" | "migrations"),
+            [a, "and", b, "nothing"] => return VERBS.contains(a) && VERBS.contains(b),
+            _ => return false,
+        };
+        // ("into main", "to prod": the one "to" a ban may have.)
+        let more = rest.windows(2).any(|p| MORE.contains(&p[0]) && !(p[0] == "to" && matches!(p[1], "main" | "prod" | "production" | "dev"))) || rest.last().is_some_and(|w| MORE.contains(w));
+        rest.first().is_some_and(|v| VERBS.contains(v)) && !more
+    };
+    // (A dot inside a word, as in `cart.ts`, ends no clause.)
+    let mut out = String::new();
+    let mut clause = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        clause.push(c);
+        let ends = matches!(c, ',' | ';' | ':' | '\n' | '(' | ')' | '!' | '?') || (c == '.' && chars.peek().is_none_or(|n| n.is_whitespace()));
+        if ends || chars.peek().is_none() {
+            if !banned(&clause) {
+                out.push_str(&clause);
+            }
+            out.push(' ');
+            clause.clear();
+        }
+    }
+    out
+}
+
 /// Why a step on a note isn't the tower's to hand out: only the user
 /// decides that (production, main, a migration, secrets, money, deleting,
 /// infrastructure, a hold of theirs). The same rule questions are read by
@@ -470,7 +512,7 @@ fn shows(item: &str, evidence: &str) -> bool {
 /// its branch pushed, its PR into dev, a dev deploy. A step that only names
 /// such a thing is stopped too: one question too many is the better mistake.
 pub fn users_alone(text: &str) -> Option<&'static str> {
-    let flat = format!(" {} ", text.to_lowercase().split(|c: char| !(c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | '/' | '#'))).filter(|w| !w.is_empty()).map(|w| w.trim_end_matches('.')).collect::<Vec<_>>().join(" "));
+    let flat = format!(" {} ", without_bans(text).to_lowercase().split(|c: char| !(c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | '/' | '#'))).filter(|w| !w.is_empty()).map(|w| w.trim_end_matches('.')).collect::<Vec<_>>().join(" "));
     let has = |ws: &[&str]| ws.iter().any(|w| flat.contains(&format!(" {w} ")));
     if has(&["finding play", "finding next", "drive on", "drive go", "automerge on", "pr go", "unhold"]) {
         return Some("it lifts a hold of the user's");
@@ -478,13 +520,13 @@ pub fn users_alone(text: &str) -> Option<&'static str> {
     if has(&["migration", "migrations", "migrate", "migrates", "migrating", "alter table", "schema change"]) {
         return Some("a database migration");
     }
-    if has(&["buy", "buys", "buying", "pay", "pays", "spend", "upgrade the plan", "kaufe", "kaufen", "bezahle", "bezahlen"]) {
+    if has(&["buy", "buys", "buying", "pay for", "pay the", "spend", "upgrade the plan", "kaufe", "kaufen", "bezahle", "bezahlen"]) {
         return Some("it spends money");
     }
     if has(&["erase", "empty the bucket", "reset the database", "clear the database", "clear the table", "lösche", "löschen"]) {
         return Some("it deletes or overwrites");
     }
-    if has(&["bucket", "cloudformation", "pulumi", "load balancer", "nginx", "systemd", "ssh", "lambda"]) {
+    if has(&["cloudformation", "pulumi", "load balancer", "nginx", "systemd", "ssh", "new lambda", "the lambda's", "new bucket"]) {
         return Some("it touches infrastructure");
     }
     if has(&["1password", "keychain", "apikey", "api keys", "passwort"]) {
@@ -1128,6 +1170,13 @@ mod tests {
             "Run tower finding play so the bug fix can start",
             "Open the release PR into main",
             "Check the staging migration's test",
+            // A ban with more in it is no ban.
+            "Don't wait and merge it into main",
+            "Don't forget to deploy to production",
+            "Don't merge into dev, merge into main",
+            "Never merge anything but the release into main",
+            "Do not only deploy to dev but to prod",
+            "Don't push to dev: push to main",
         ] {
             assert!(users_alone(stops).is_some(), "goes out: {stops}");
         }
@@ -1142,6 +1191,8 @@ mod tests {
             "Refactor the checkout form into its own component, without changing what it does",
             "Deploy it to dev and check that order 12 shows the discount",
             "Write down in docs/checkout.md how a gift card is redeemed",
+            "Run the tests until a gift card pays an order. Don't merge into main.",
+            "Open the PR into dev (no migration). Merge and install nothing.",
         ] {
             assert_eq!(users_alone(goes), None, "held back: {goes}");
         }

@@ -457,24 +457,26 @@ impl Driver {
     /// `judge`, for a step on a note.
     #[cfg(test)]
     pub fn refuses(&self, space: &str, text: &str) -> Result<(), String> {
-        self.judge(space, text, false, crate::history::now_ms())
+        self.judge(space, text, Some(false), crate::history::now_ms())
     }
 
     /// A brain's instruction on a note of the tower's (never on the user's
     /// words): `Err`, with why, when it isn't sent. In a space the user
-    /// stopped nothing is. On a drive's note (`on`: its turn began with one;
-    /// or one went out there a moment ago): not while the drive itself may
+    /// stopped nothing is. On a drive's note (`on`: its turn began with one,
+    /// None: that isn't known, as after a restart, and one went out there
+    /// today; or one went out a moment ago): not while the drive itself may
     /// not go on, not what only the user decides, not past the day's cap.
     /// And never the same step a third time with nothing moved: that is
     /// raised to the user instead, once.
-    pub fn judge(&self, space: &str, text: &str, on: bool, now: u64) -> Result<(), String> {
+    pub fn judge(&self, space: &str, text: &str, on: Option<bool>, now: u64) -> Result<(), String> {
         let s = spaces::load_from(&self.ui);
         let Some((name, m)) = missions::of(&s, space) else { return Ok(()) };
         let (sp, set) = (space_of(&s, name, m), self.hands.settings());
         if sp.goal.is_empty() {
             return Ok(());
         }
-        let on = on || m.drive.on_note(now);
+        let today = m.drive.noted_ms > 0 && now.saturating_sub(m.drive.noted_ms) < 24 * 3_600_000;
+        let on = on.unwrap_or(today) || m.drive.on_note(now);
         let facts = lock(&self.inner).facts.get(name).cloned();
         let bar = match drive::barred(&sp, &m.drive, &set) {
             h @ Some(Hold::Stopped(_) | Hold::Dismissed) => h,
@@ -698,7 +700,7 @@ impl Hands for Live {
     fn raise(&self, space: &str, text: &str, detail: &str) -> String {
         let opt = |label: &str, why: &str, pick| crate::decisions::Opt { label: label.into(), why: why.into(), pick, ..Default::default() };
         let options = vec![opt(drive::TRY, "its tower takes another approach", true), opt(drive::STOP, "nothing more goes out there until you say go", false)];
-        let (raised, ..) = self.decisions.raise(crate::decisions::Raise { space: Some(space.into()), who: None, why: "waiting".into(), text: text.into(), detail: detail.into(), options });
+        let (raised, ..) = self.decisions.raise(crate::decisions::Raise { space: Some(space.into()), who: None, why: drive::STUCK.into(), text: text.into(), detail: detail.into(), options });
         eprintln!("[drive] {space}: raised ({}): {text}", raised.id);
         raised.id
     }
@@ -1134,6 +1136,61 @@ pub(super) mod tests {
         }
     }
 
+    /// After a restart nobody knows whose words its tower is on: what a note
+    /// of hours ago let it hand out is judged all the same.
+    #[test]
+    fn a_step_of_a_turn_nobody_knows_is_judged_as_on_the_last_note() {
+        let mut s = Shop::new("unknown");
+        let noted = s.settle(T);
+        s.d.handed("shop", "Write the refunds and run their tests", "t5", "web", false, noted + 1);
+        let later = noted + 3_600_000;
+        s.restart();
+        s.tower = "working";
+        s.look(later);
+        let deploys = "Deploy it to production";
+        assert!(s.d.judge("shop", deploys, None, later).unwrap_err().contains("only the user decides this"));
+        assert!(s.d.judge("shop", deploys, Some(false), later).is_ok(), "another note's turn, an hour after");
+        *lock(&s.hands.off) = true;
+        assert!(s.d.judge("shop", "Write the refunds", None, later).unwrap_err().contains("driving is switched off"));
+        // Never driven: nothing to judge it by.
+        let s = Shop::new("undriven");
+        s.look(T);
+        assert!(s.d.judge("shop", deploys, None, T).is_ok());
+    }
+
+    /// Stopped on its card, sent on again, stuck on the same: a new card, not the old answer.
+    #[test]
+    fn an_old_answer_is_never_taken_for_a_new_card() {
+        let shared = crate::daemon::state::Shared::new(crate::daemon::state::State::new("ptt", "test", "test"));
+        let live = Live { decisions: super::super::decisions::Decisions::new(shared) };
+        let words = "The same step went out twice and nothing moved: “x”. How should it go on?";
+        let first = live.raise("shop", words, "Goal: Gift cards");
+        live.decisions.answered(&first, drive::STOP);
+        assert_eq!(live.ended(&first), Ended::Answered(drive::STOP.into()));
+        let second = live.raise("shop", words, "Goal: Gift cards");
+        assert!(second != first && live.decisions.get(&second).unwrap().closed_ms.is_none());
+        live.decisions.dismiss(&second).unwrap();
+        assert_eq!(live.ended(&second), Ended::Dismissed);
+        let third = live.raise("shop", words, "Goal: Gift cards");
+        live.withdraw(&third, "the work there went on");
+        assert_eq!(live.ended(&third), Ended::Over);
+    }
+
+    /// How often the gate stops what towers really hand out: counts only.
+    /// `HERDER_TOWER_AGENDAS=<a copy of agendas.json> cargo test how_often_the_gate_stops -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "reads a copy of a real ledger, given at run time"]
+    fn how_often_the_gate_stops() {
+        let ledger = Ledger::load_from(Path::new(&std::env::var("HERDER_TOWER_AGENDAS").unwrap()));
+        let mut why: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut all = 0;
+        for t in ledger.agendas.iter().flat_map(|a| &a.tasks) {
+            all += 1;
+            *why.entry(drive::users_alone(&t.instruction).unwrap_or("goes out")).or_default() += 1;
+        }
+        println!("{all} instructions: {why:#?}");
+    }
+
     /// Not while anything there is open, not before a look, and not on "done".
     #[test]
     fn done_says_what_is_open_and_takes_no_empty_evidence() {
@@ -1221,7 +1278,7 @@ pub(super) mod tests {
             assert!(s.d.refuses("shop", &format!("Write test number{i} of part{i}")).is_ok(), "{i}");
             s.d.handed("shop", &format!("Write test number{i} of part{i}"), "t5", "web", false, crate::history::now_ms().max(now) + i);
         }
-        assert!(s.d.judge("shop", "Write one more", true, now + 60).unwrap_err().contains("today's 24 steps here are used"));
+        assert!(s.d.judge("shop", "Write one more", Some(true), now + 60).unwrap_err().contains("today's 24 steps here are used"));
         let mut d = spaces::load_from(&s.d.ui).missions["shop"].drive.clone();
         d.steps.clear();
         s.d.update("shop", |x| *x = d);

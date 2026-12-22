@@ -2313,7 +2313,10 @@ impl Book {
             return Raised { id: d.id.clone(), fresh: false, folded: by_key.is_none(), count: d.count, waiting: d.waiting() };
         }
         // Asked again of what the user answered lately: no card; the brain hears their answer.
-        if let Some(id) = self.answered_lately(&r, &key, now) {
+        // (A stuck space's card isn't: its answer is followed once, `crate::drive`.)
+        if r.why != crate::drive::STUCK
+            && let Some(id) = self.answered_lately(&r, &key, now)
+        {
             return Raised { id, fresh: false, folded: true, count: 1, waiting: 0 };
         }
         let merge = r.why.trim().eq_ignore_ascii_case("merge") && merge_subject(&r.text, &r.detail) != Subject::None;

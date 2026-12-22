@@ -1041,12 +1041,7 @@ pub fn set_goal(space: &str, goal: Option<&str>, done_when: Option<&str>, by: Op
         return Ok(brief(&spaces::load(), &name));
     }
     let now = history::now_ms();
-    // (A tower on a note, or a session: no word of the user's. What counts as done is then still what they set: `drive`.)
-    let given = || match crate::peers::giver().map(|from| crate::protocol::send(&crate::protocol::Request::UsersWord { from: Some(from) })) {
-        Some(Ok(r)) if !r.ok => BY_NOTE,
-        _ => "tower",
-    };
-    let change = Change::by(by.map(str::trim).filter(|b| !b.is_empty()).unwrap_or_else(given));
+    let change = Change::by(by.map(str::trim).filter(|b| !b.is_empty()).unwrap_or("tower"));
     let v = spaces::update(|s| goal_by(s, &name, goal, done_when, &change, now));
     poke();
     Ok(v)
@@ -1055,6 +1050,13 @@ pub fn set_goal(space: &str, goal: Option<&str>, done_when: Option<&str>, by: Op
 /// `tower space goal <space> ["<goal>"] [--done-when "<…>"] [--by you]` (and
 /// `tower space agenda`): with neither, it prints the goal and its history.
 pub fn cmd_goal(space: String, goal: Option<String>, done_when: Option<String>, by: Option<String>) -> Result<()> {
+    // Asked of the daemon, whatever `--by` says: a tower on a note, or a session, isn't on the user's word.
+    // (What counts as done is then still what they set: `drive::Drive::agreed`.)
+    let theirs = || match crate::protocol::is_running() {
+        true => crate::protocol::send(&crate::protocol::Request::UsersWord { from: crate::peers::giver() }).is_ok_and(|r| r.ok),
+        false => true,
+    };
+    let by = if (goal.is_some() || done_when.is_some()) && !theirs() { Some(BY_NOTE.to_string()) } else { by };
     let v = set_goal(&space, goal.as_deref(), done_when.as_deref(), by.as_deref())?;
     let name = v["space"].as_str().unwrap_or("");
     let done = v["done_when"].as_str().filter(|d| !d.is_empty()).map(|d| format!(" Done when: {d}.")).unwrap_or_default();

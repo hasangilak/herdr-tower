@@ -737,7 +737,7 @@ impl GoalStep {
             "you" => "set by you",
             "launch" => "set at launch",
             "tower" => "set by the tower",
-            "note" => "changed by its tower, not on your word",
+            "note" => "changed, not on your word",
             _ => "set",
         }
     }
