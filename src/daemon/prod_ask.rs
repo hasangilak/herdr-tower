@@ -50,7 +50,6 @@ pub fn place(releases: &Value, pr: &Pr) -> Place {
         at.released |= r["changes"].as_array().into_iter().flatten().any(|c| c["number"].as_u64() == Some(pr.number) && c["stage"] == "released");
         at.going |= r["releases"].as_array().into_iter().flatten().any(|x| x["state"] == "open" && x["carried"].as_array().into_iter().flatten().any(|n| n.as_u64() == Some(pr.number)));
     }
-    // (A release that has it holds it on dev too: a deploy of it was seen, or can't be.)
     at
 }
 
@@ -67,7 +66,7 @@ impl ProdAsk {
         ProdAsk { prs, hands }
     }
 
-    /// The daemon's own.
+    /// Switched on.
     pub fn on(&self) -> bool {
         self.hands.on()
     }
@@ -96,8 +95,8 @@ impl ProdAsk {
         if !self.hands.on() {
             return;
         }
-        let key = format!("{KEY}{now}");
-        let due = self.asked_by(&key, None, now);
+        // (No note has this key: only what nobody was asked yet.)
+        let due = self.asked_by("", None, now);
         // (Nobody's usage is read for nothing.)
         if due.is_empty() || self.hands.near(now).is_some() {
             return;
@@ -107,6 +106,8 @@ impl ProdAsk {
             if self.hands.waits(&session) || !self.hands.live(&prs[0]) || prs.iter().any(|p| self.hands.holds(p, now).is_some()) {
                 continue;
             }
+            // Each note its own key: what one does with its PRs is no other's business.
+            let key = format!("{KEY}{session}:{now}");
             // Asked from now on: one the user takes out of the queue isn't put there again.
             let keys: Vec<String> = prs.iter().map(Pr::key).collect();
             self.prs.asked_for_prod(&keys, &key, now);
@@ -121,11 +122,14 @@ impl ProdAsk {
     }
 
     /// The note as it goes in: what is due by now, all in one, asked from this
-    /// moment. Nothing any more, or not now: it doesn't go in (and what is
-    /// still due is asked at a later look).
+    /// moment. Nothing any more, or not now: it doesn't go in, and what it was
+    /// queued for wasn't asked (a later look asks for what is due then).
     pub fn fresh(&self, key: &str, session: &str, now: u64) -> Fresh {
         let prs = self.asked_by(key, Some(session), now).remove(session).unwrap_or_default();
         let keys: Vec<String> = prs.iter().map(Pr::key).collect();
+        // Queued for these too, which are on prod by now, say, or answered.
+        let over: Vec<String> = self.prs.list().iter().filter(|p| ask::asked_in(p) == Some(key) && !keys.contains(&p.key())).map(Pr::key).collect();
+        self.prs.asked_for_prod(&over, key, 0);
         let hold = if !self.hands.on() { Some("it is switched off".to_string()) } else { self.hands.near(now).or_else(|| prs.iter().find_map(|p| self.hands.holds(p, now))) };
         if let Some(why) = hold {
             self.prs.asked_for_prod(&keys, key, 0);
@@ -350,6 +354,18 @@ pub(crate) mod tests {
         *hands.on.lock().unwrap() = false;
         assert!(matches!(ask.fresh(&key, "t1", NOW), Fresh::Drop(_)) && !asked(&store, 1));
         *hands.on.lock().unwrap() = true;
+        // Dev broke, or prod got it, while the note waited: it isn't asked, and the card doesn't say it was.
+        for (over, why) in [(json!({ "since_ms": 1, "why": "x" }), "dev is broken"), (json!(null), "on prod")] {
+            ask.look(NOW + 2);
+            let key = hands.waiting.lock().unwrap().pop().unwrap().2;
+            let was = hands.tracks.lock().unwrap().clone();
+            {
+                let mut t = hands.tracks.lock().unwrap();
+                if over.is_null() { t["Shop"]["repos"][0]["changes"][0]["stage"] = json!("released") } else { t["Shop"]["repos"][0]["held"] = over }
+            }
+            assert!(matches!(ask.fresh(&key, "t1", NOW + 2), Fresh::Drop(_)) && !asked(&store, 1), "{why}");
+            *hands.tracks.lock().unwrap() = was;
+        }
         // It reported by itself meanwhile, by the same way as anybody would.
         ask.look(NOW + 2);
         let key = hands.waiting.lock().unwrap().pop().unwrap().2;

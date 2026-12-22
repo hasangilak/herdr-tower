@@ -28,7 +28,7 @@ use crate::to_prod::{self, ON_DEV, OPEN, UNPLANNED};
 
 /// The look on dev after the merge, as `tower validate <pr> dev …` names it.
 pub const LOOK: &str = "dev";
-/// Begins the queue's key of such a note; when it was queued follows.
+/// Begins the queue's key of such a note; whom it is for and when it was queued follow.
 pub const KEY: &str = "for-prod:";
 /// Asked at most this long after its merge. (Later only while an open release has it.)
 pub const WITHIN_MS: u64 = 24 * 60 * 60_000;
@@ -124,8 +124,8 @@ fn wants(pr: &Pr) -> Option<(bool, Vec<&Check>)> {
     (look || !left.is_empty()).then_some((look, left))
 }
 
-/// Whether the session of `pr` is asked now.
-pub fn due(pr: &Pr, at: &Place, now: u64) -> bool {
+/// Whether there is something to ask the session of `pr` now, asked before or not.
+fn open(pr: &Pr, at: &Place, now: u64) -> bool {
     let Some(merged) = merged(pr) else { return false };
     let since = now.saturating_sub(merged);
     let there = match at.on_dev {
@@ -133,15 +133,18 @@ pub fn due(pr: &Pr, at: &Place, now: u64) -> bool {
         OnDev::Unknown => since >= into_dev::UNSEEN_MS,
         OnDev::NotYet => false,
     };
-    let asked = pr.for_prod.as_ref().is_some_and(|f| f.asked_ms > 0);
-    there && at.ships && !at.released && !at.broken && (at.going || since < WITHIN_MS) && !asked && !pr.session.trim().is_empty() && !into_dev::owing(pr) && wants(pr).is_some()
+    there && at.ships && !at.released && !at.broken && (at.going || since < WITHIN_MS) && !pr.session.trim().is_empty() && !into_dev::owing(pr) && wants(pr).is_some()
 }
 
-/// Whether the note `key` asks about `pr` as it goes in: it is due, or this
-/// very note asked already and has to be sent again.
+/// The note that asked about `pr`, if one did.
+pub fn asked_in(pr: &Pr) -> Option<&str> {
+    pr.for_prod.as_ref().filter(|f| f.asked_ms > 0).map(|f| f.note.as_str())
+}
+
+/// Whether the note `key` asks about `pr`: nobody was asked yet, or it was
+/// this very note, which goes in only now or has to be sent again.
 pub fn asks(pr: &Pr, key: &str, at: &Place, now: u64) -> bool {
-    let again = pr.for_prod.as_ref().is_some_and(|f| f.asked_ms > 0 && f.note == key);
-    due(pr, at, now) || again && !into_dev::owing(pr) && wants(pr).is_some()
+    asked_in(pr).is_none_or(|note| note == key) && open(pr, at, now)
 }
 
 /// A bug space whose fix is in dev stays open a while for `pr`: its session
@@ -257,6 +260,11 @@ pub(crate) mod tests {
     const MERGED: u64 = 1_000_000;
     const MIN: u64 = 60_000;
     pub const PLACE: Place = Place { on_dev: OnDev::Yes, ships: true, going: false, released: false, broken: false };
+
+    /// A note nobody has had yet asks about it.
+    fn due(p: &Pr, at: &Place, now: u64) -> bool {
+        asks(p, "for-prod:new", at, now)
+    }
 
     fn check(id: &str, status: &str, at_ms: Option<u64>) -> Check {
         Check { id: id.into(), what: format!("shows {id}"), status: status.into(), by: if at_ms.is_some() { "t1".into() } else { String::new() }, proof: if at_ms.is_some() { format!("output of {id}") } else { String::new() }, at_ms, ..Default::default() }
