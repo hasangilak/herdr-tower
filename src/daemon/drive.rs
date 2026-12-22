@@ -1609,6 +1609,33 @@ pub(super) mod tests {
         assert!(s.d.held(false).unwrap().starts_with("the user stopped"));
     }
 
+    /// A step into another space, waiting: the user's stop of either one holds it.
+    #[test]
+    fn a_step_into_another_space_waits_on_the_stop_of_both() {
+        for stopped in ["shop", "docs"] {
+            let s = Shop::new(&format!("two-{stopped}"));
+            spaces::update_in(&s.d.ui, |x| missions::goal_by(x, "docs", Some("The help pages"), Some("They are online"), &Change::by("you"), T - 1));
+            let at = s.settle(T);
+            let key = s.d.key(&Out { space: "docs", own: Some("shop"), session: "t9", text: "Write the docs", on: Some(false) }, at).unwrap();
+            assert!(matches!(s.d.fresh(&key, "t9"), Fresh::Keep), "{key}");
+            s.d.heard(stopped, "stop", at + 1);
+            assert!(matches!(s.d.fresh(&key, "t9"), Fresh::Drop(why) if why.starts_with("the user stopped")), "{stopped}: {key}");
+        }
+    }
+
+    /// Right after a restart nothing is known of the sessions: the drive's own
+    /// step waits for the first look, one on another note doesn't.
+    #[test]
+    fn the_drives_own_step_waits_for_the_first_look_after_a_restart() {
+        let mut s = Shop::new("first-look");
+        let at = s.settle(T);
+        assert_eq!((s.d.held(true), s.d.held(false)), (None, None));
+        s.restart();
+        assert_eq!((s.d.held(true).as_deref(), s.d.held(false)), (Some("waits: the tower has only just started"), None));
+        s.look(at + 1_000);
+        assert_eq!((s.d.held(true), s.d.held(false)), (None, None));
+    }
+
     /// On a drive's note a step is read before it goes out: one the reader
     /// can't read doesn't, the same words aren't read twice, and the user's
     /// own words, or a space with no goal, need no reader.
