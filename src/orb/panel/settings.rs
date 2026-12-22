@@ -7,6 +7,9 @@
 //!   tower brain is started on (the main one, and each space's own), what
 //!   the running brain uses, and "Restart the tower's brain" when a
 //!   restart is needed for the choice to apply.
+//! - **Sessions' model** (`tower session-model`), beside it: the model and
+//!   the effort every session the tower opens is started on (reviewers, bug
+//!   spaces and the planner too), or the account's own.
 //! - **Voice**: what it says out loud, `Off`, `Decisions` or `Replies and
 //!   decisions` (`tower tell --voice`; off is `tower mute`), and, as a
 //!   switch of its own, whether everything it says plays on this Mac
@@ -129,6 +132,14 @@ fn model_line(m: &model::BrainModel) -> String {
     } else {
         format!("{} A change applies when the tower’s brain restarts.", m.says)
     }
+}
+
+/// What the sessions' model card says under its choices.
+fn session_model_line(runs: &crate::config::RunsOn) -> String {
+    format!(
+        "The sessions the tower opens start on {}: those you ask for, launches, dispatches, reviewers, bug spaces and the planner. For sessions started from now on: one that runs keeps its own, and your accounts’ defaults stay as they are.",
+        runs.says()
+    )
 }
 
 /// What the talk key is, as the state's `talk_key` says it.
@@ -330,6 +341,31 @@ impl Panel {
         });
     }
 
+    /// `tower session-model <model>` or `tower session-model --effort <level>`:
+    /// chosen at once, and back if the tower refuses. For the next session it
+    /// opens: nothing is typed into one that runs.
+    fn set_session_model(&mut self, model: Option<String>, effort: Option<String>, cx: &mut Context<Self>) {
+        if self.running("session-model") {
+            return;
+        }
+        if let Some(full) = self.full.as_mut() {
+            let chosen = full.session_model.get_or_insert_with(Default::default);
+            chosen.0 = model.clone().or(chosen.0.take());
+            chosen.1 = effort.clone().or(chosen.1.take());
+        }
+        let mut args = vec!["session-model".to_string()];
+        args.extend(model);
+        if let Some(e) = effort {
+            args.extend(["--effort".to_string(), e]);
+        }
+        // Kept once it has run: config.toml says the same then, or what it was.
+        self.run("session-model", args, cx, |this, _, _| {
+            if let Some(full) = this.full.as_mut() {
+                full.session_model = None;
+            }
+        });
+    }
+
     /// "Restart the tower's brain": `tower model --restart`, so every brain
     /// that runs starts again on the setting.
     fn restart_brains(&mut self, cx: &mut Context<Self>) {
@@ -455,6 +491,26 @@ impl Panel {
                 card("Tower’s model", items)
             }
         };
+
+        // The model the sessions it opens start on (config.toml's, read here as the task lists' switch is).
+        let kept = crate::config::session_model();
+        let chosen = self.full.as_ref().and_then(|f| f.session_model.clone()).unwrap_or_default();
+        const OWN: &str = "default";
+        let own = |v: Option<String>| v.unwrap_or_else(|| OWN.to_string());
+        let (model_now, effort_now) = (chosen.0.unwrap_or_else(|| own(kept.0)), chosen.1.unwrap_or_else(|| own(kept.1)));
+        let mut models = seg();
+        for (id, label) in crate::brains::MODELS.into_iter().chain([(OWN, "Account’s own")]) {
+            models = models.child(tg(SharedString::from(format!("session-model-{id}")), label, model_now == id).on_click(cx.listener(move |this, _, _, cx| this.set_session_model(Some(id.to_string()), None, cx))));
+        }
+        let mut efforts = seg();
+        for (id, label) in crate::brains::EFFORTS.into_iter().map(|e| (e, e)).chain([(OWN, "Account’s own")]) {
+            efforts = efforts.child(tg(SharedString::from(format!("session-effort-{id}")), label, effort_now == id).on_click(cx.listener(move |this, _, _, cx| this.set_session_model(None, Some(id.to_string()), cx))));
+        }
+        let runs = crate::config::RunsOn::of((None, None), Some(&model_now), Some(&effort_now));
+        let session_model = card(
+            "Sessions’ model",
+            vec![models.into_any_element(), efforts.into_any_element()].into_iter().chain(runs.ok().map(|r| para(session_model_line(&r)))).chain(self.said("session-model")).collect(),
+        );
 
         // Voice: what it says out loud, and (a switch of its own) where.
         let voice = card(
@@ -679,7 +735,7 @@ impl Panel {
         // Two by two when the pane has room, else one under another.
         let cols = if self.full.as_ref().map(|f| f.pane_w).unwrap_or(900.0) >= super::window::TWO_COLS_W { 2 } else { 1 };
         let grid = |cards: Vec<AnyElement>| div().w_full().grid().grid_cols(cols).gap(px(12.0)).children(cards).into_any_element();
-        (head, vec![v_flex().w_full().gap(px(12.0)).child(grid(vec![tell, brain, voice, questions, scoring, prs, sessions, bugs, follow, behaviors])).child(phone).child(grid(vec![accounts, setups])).into_any_element()])
+        (head, vec![v_flex().w_full().gap(px(12.0)).child(grid(vec![tell, voice, brain, session_model, questions, scoring, prs, sessions, bugs, follow, behaviors])).child(phone).child(grid(vec![accounts, setups])).into_any_element()])
     }
 }
 
@@ -722,6 +778,17 @@ mod tests {
         let mut codex = crate::config::Config::default();
         codex.brain = "codex".into();
         assert!(said(&codex, &[]).starts_with("The tower's brain is Codex") && !said(&codex, &[]).contains("A change applies"));
+    }
+
+    #[test]
+    fn the_sessions_card_says_what_they_start_on() {
+        let line = |m: &str, e: &str| session_model_line(&crate::config::RunsOn::of((None, None), Some(m), Some(e)).unwrap());
+        assert!(line("claude-opus-5-6", "xhigh").starts_with("The sessions the tower opens start on Opus 5.6 at xhigh effort: "));
+        assert!(line("default", "default").contains("start on the account's own model: ") && line("default", "high").contains("the account's own model at high effort"));
+        // The setting it opens with, and that model is one of the choices.
+        let (m, e) = crate::config::session_model();
+        assert_eq!((m.as_deref(), e.as_deref()), (Some("claude-opus-5-6"), Some("xhigh")));
+        assert!(crate::brains::MODELS.iter().any(|(id, _)| Some(*id) == m.as_deref()));
     }
 
     #[test]

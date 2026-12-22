@@ -565,16 +565,88 @@ pub struct Sessions {
     /// (`claude --advisor <model>`, as `/advisor <model>` sets it): fable
     /// unless set; "" or "off": none. `tower advisor <model>|off`.
     pub advisor: String,
+    /// The model the Claude sessions the tower opens start on (`claude
+    /// --model <model>`): each `tower start`, so a launch's, a dispatch's,
+    /// the reviewers' and the bug spaces' too, and the planner. "" or
+    /// "default": none is passed, the account's own. The towers' own model is
+    /// `[brains] model`. `tower session-model <model>`, the panel's Settings;
+    /// `--model` on `tower start` and `tower launch` wins for that one.
+    pub model: String,
+    /// Their effort (`claude --effort <level>`), likewise.
+    pub effort: String,
+}
+
+impl Sessions {
+    /// The model and effort a session is started on: None passes no flag
+    /// (the account's own). A value the program wouldn't take (a typo in
+    /// config.toml) counts as unset, so no session fails to start on it.
+    pub fn runs_on(&self) -> (Option<String>, Option<String>) {
+        let of = |v: &str, parse: fn(&str) -> Result<String>, unset: &str| (!is_accounts_own(v)).then(|| parse(v).unwrap_or_else(|_| unset.to_string()));
+        (of(&self.model, crate::brains::parse_model, DEFAULT_SESSION_MODEL), of(&self.effort, crate::brains::parse_effort, DEFAULT_SESSION_EFFORT))
+    }
 }
 
 impl Default for Sessions {
     fn default() -> Self {
-        Self { introduce: true, todo_tools: true, advisor: DEFAULT_ADVISOR.into() }
+        Self { introduce: true, todo_tools: true, advisor: DEFAULT_ADVISOR.into(), model: DEFAULT_SESSION_MODEL.into(), effort: DEFAULT_SESSION_EFFORT.into() }
     }
 }
 
 /// The advisor the tower's sessions get unless `[sessions] advisor` says otherwise.
 pub const DEFAULT_ADVISOR: &str = "fable";
+
+/// The model and effort the tower's sessions start on unless `[sessions]
+/// model` and `effort` say otherwise (the towers' own: `brains::DEFAULT_MODEL`).
+pub const DEFAULT_SESSION_MODEL: &str = "claude-opus-5-6";
+pub const DEFAULT_SESSION_EFFORT: &str = "xhigh";
+
+/// A `[sessions] model` or `effort` that leaves it to the account.
+pub fn is_accounts_own(v: &str) -> bool {
+    v.trim().is_empty() || v.trim().eq_ignore_ascii_case("default")
+}
+
+/// `[sessions] model` and `effort` now, as `Sessions::runs_on` (the defaults
+/// when config.toml can't be read, and in tests, which never read the user's).
+pub fn session_model() -> (Option<String>, Option<String>) {
+    if cfg!(test) {
+        return Sessions::default().runs_on();
+    }
+    Config::load().map(|c| c.sessions).unwrap_or_default().runs_on()
+}
+
+/// What a session is started on, and why, for its receipt.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunsOn {
+    /// None: no `--model` is passed (the account's own).
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub why: &'static str,
+}
+
+impl RunsOn {
+    /// `set` (`[sessions]`), with what this start asked for (`--model`,
+    /// `--effort`; "default": the account's own) before it.
+    pub fn of(set: (Option<String>, Option<String>), model: Option<&str>, effort: Option<&str>) -> Result<Self> {
+        let asked = |v: Option<&str>, parse: fn(&str) -> Result<String>| v.map(|v| if is_accounts_own(v) { Ok(None) } else { parse(v).map(Some) }).transpose();
+        let (m, e) = (asked(model, crate::brains::parse_model)?, asked(effort, crate::brains::parse_effort)?);
+        let why = match (&m, &e) {
+            (Some(_), Some(_)) => "as asked",
+            (Some(_), None) => "the model as asked, the effort as the sessions' setting has it",
+            (None, Some(_)) => "the effort as asked, the model as the sessions' setting has it",
+            (None, None) => "the sessions' setting: none was asked for",
+        };
+        Ok(Self { model: m.unwrap_or(set.0), effort: e.unwrap_or(set.1), why })
+    }
+
+    /// "Opus 5.6 at xhigh effort", "the account's own model".
+    pub fn says(&self) -> String {
+        match (&self.model, &self.effort) {
+            (None, None) => "the account's own model".into(),
+            (None, Some(e)) => format!("the account's own model at {e} effort"),
+            (m, e) => crate::brains::on(m.as_deref(), e.as_deref()),
+        }
+    }
+}
 
 /// An `[sessions] advisor` value as a model, None for "", "off" or "none".
 pub fn advisor_of(v: &str) -> Option<String> {

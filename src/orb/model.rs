@@ -2229,7 +2229,7 @@ mod tests {
         assert!(b.says.starts_with("The tower's brain runs on sonnet"));
         // What the daemon writes is what the window reads.
         let own = brain_model(&json!({ "brain_model": crate::brains::report(&crate::config::Config::default(), &[]) })).unwrap();
-        assert_eq!((own.model.as_str(), own.effort.as_str(), own.models.len(), own.efforts.len(), own.restart_needed), ("claude-opus-5-5", "high", 4, 5, false));
+        assert_eq!((own.model.as_str(), own.effort.as_str(), own.models.len(), own.efforts.len(), own.restart_needed), ("claude-opus-5-5", "high", crate::brains::MODELS.len(), 5, false));
         // An older tower says neither: no picker, and no space has its own.
         assert!(brain_model(&json!({})).is_none() && brain_model(&json!({ "brain_model": null })).is_none());
         assert!(!has_own_tower(&json!({}), "sandbox"));

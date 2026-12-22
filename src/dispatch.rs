@@ -97,6 +97,13 @@ pub struct Task {
     /// its account lacks one another account has. What no account has is said.
     #[serde(default, deserialize_with = "one_or_many")]
     pub needs_mcp: Vec<String>,
+    /// The model and effort a new session for it starts on, instead of the
+    /// sessions' setting (`tower start --model`, `--effort`). A session that
+    /// runs already keeps its own: nothing is typed into it to change it.
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
 }
 
 /// A name, or a list of them.
@@ -267,6 +274,9 @@ pub fn run(json_text: &str, dry_run: bool) -> Result<()> {
                 if needs_any && let Some(note) = mcp_note(t, l.and_then(|l| l.account.as_deref()), l.map(|l| l.cwd.as_str()).unwrap_or(""), &map, &accounts) {
                     line.push_str(&format!(" (MCP: {note})"));
                 }
+                if t.model.is_some() || t.effort.is_some() {
+                    line.push_str(" (it keeps the model and effort it runs on: the task's are for a new session)");
+                }
                 (line, id, task)
             }
             Route::Start { name, cwd, worktree, why } => {
@@ -334,6 +344,13 @@ pub fn check(plan: &Plan) -> Result<Vec<usize>> {
         }
         if t.session.is_none() && t.project.trim().is_empty() {
             bail!("task {} needs a project folder or a session", t.id);
+        }
+        if t.model.is_some() || t.effort.is_some() {
+            // A running session keeps its own: `/model` is never typed into one.
+            if let Some(s) = &t.session {
+                bail!("task {} names a model or effort for {s}, which runs already and keeps its own: leave out `session` for a new one, or leave out `model` and `effort`", t.id);
+            }
+            crate::config::RunsOn::of((None, None), t.model.as_deref(), t.effort.as_deref()).with_context(|| format!("task {}", t.id))?;
         }
     }
     for t in &plan.tasks {
@@ -478,7 +495,7 @@ fn start_args(t: &Task, name: &str, cwd: &str, own_worktree: bool) -> Vec<String
     if own_worktree {
         args.push("--no-worktree".into());
     }
-    for (flag, v) in [("--space", &t.space), ("--account", &t.account), ("--on", &t.on)] {
+    for (flag, v) in [("--space", &t.space), ("--account", &t.account), ("--on", &t.on), ("--model", &t.model), ("--effort", &t.effort)] {
         if let Some(v) = v {
             args.extend([flag.to_string(), v.clone()]);
         }
@@ -681,7 +698,25 @@ mod tests {
             constraints: None,
             uncertain: None,
             needs_mcp: vec![],
+            model: None,
+            effort: None,
         }
+    }
+
+    #[test]
+    fn a_task_may_name_the_model_of_its_new_session_never_of_one_that_runs() {
+        let tmp = std::env::temp_dir().to_string_lossy().into_owned();
+        let p: Plan = serde_json::from_value(json!({ "tasks": [{ "id": "a", "project": tmp, "instruction": "x", "model": "Fable 5.2", "effort": "low" }, { "id": "b", "project": tmp, "instruction": "y" }] })).unwrap();
+        assert!(check(&p).is_ok());
+        let args = start_args(&p.tasks[0], "s", &tmp, false);
+        assert_eq!(args[4..], ["--model", "Fable 5.2", "--effort", "low"]);
+        assert_eq!(start_args(&p.tasks[1], "s", &tmp, false).len(), 4, "none named: tower start's own setting");
+        // Refused before anything starts: a session that runs already, and what is no effort.
+        let with = |t: Task| check(&Plan { request: String::new(), agenda: None, tasks: vec![t] }).map_err(|e| format!("{e:#}"));
+        let e = with(Task { session: Some("t5".into()), model: Some("claude-opus-5-6".into()), ..task("a", &tmp, &[]) }).unwrap_err();
+        assert!(e.contains("t5, which runs already and keeps its own"), "{e}");
+        let e = with(Task { effort: Some("huge".into()), ..task("a", &tmp, &[]) }).unwrap_err();
+        assert!(e.starts_with("task a: effort is low, medium"), "{e}");
     }
 
     #[test]

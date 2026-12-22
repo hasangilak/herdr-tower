@@ -2429,10 +2429,10 @@ model = "claude-opus-5-5"   # the default when the key is absent
 effort = "high"             # low | medium | high | xhigh | max; the default when absent
 ```
 
-- The picker offers `claude-fable-5-2` (Fable 5.2), `claude-opus-5-5`
-  (Opus 5.5), `claude-sonnet-5-5` (Sonnet 5.5) and `claude-haiku-5-5`
+- The picker offers `claude-fable-5-2` (Fable 5.2), `claude-opus-5-6`
+  (Opus 5.6), `claude-opus-5-5` (Opus 5.5), `claude-sonnet-5-5` (Sonnet 5.5) and `claude-haiku-5-5`
   (Haiku 5.5). The command line takes any other name the program does (an
-  alias, a full name), as typed; one of the four may be given by its
+  alias, a full name), as typed; one of the five may be given by its
   picker name ("opus 5.5").
 - **How it is applied.** A brain is started as `claude -n <its name>
   --model <model> --effort <effort> <claude_args…>` (`brains::argv`):
