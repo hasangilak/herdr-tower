@@ -529,11 +529,6 @@ pub struct Decision {
     /// to their sessions (`Act::PrNote`), oldest first. The card stays open.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<PrNote>,
-    /// An account-wide decision's (`account_key`): what each session is told
-    /// when the user settles it (its address: its own raise's pick, as "re-run
-    /// gh run 446… for #992"); a session with none hears what to do in general.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub follow_ups: BTreeMap<String, String>,
     /// A tower raised it (`Raise::by_tower`): what towers raise of one account-wide cause goes on one such card.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub by_tower: bool,
@@ -947,12 +942,10 @@ pub fn account_cause(text: &str, detail: &str) -> Option<String> {
     Some(format!("{provider}:{cause}"))
 }
 
-/// What choosing a raise's own pick tells its session: that option's words (else its label).
-fn pick_text(options: &[Opt]) -> Option<String> {
-    let o = options.iter().find(|o| o.pick).or(options.first())?;
-    let t = if o.text.trim().is_empty() { o.label.trim() } else { o.text.trim() };
-    (!t.is_empty()).then(|| t.to_string())
-}
+/// What every session on an account-wide card hears behind the user's answer: the same for all, so
+/// that nobody is sent words the user didn't read. The line and the button were one session's
+/// ("Merge #14 without its checks?"): a yes to them is no yes to what another one wants.
+const ACCOUNT_WIDE_THEN: &str = " Several sessions hear this. It answers only what is quoted, and is no yes to anything of yours that isn't named there: ask for that on its own. Once the cause is out of the way, start again what it stopped of yours (a CI check that never ran: `gh run rerun <its run id> --repo <its repo>`) and report the result.";
 
 /// One decision for an account-wide cause, across every space (`account_cause`).
 pub fn account_key(cause: &str) -> String {
@@ -2305,10 +2298,6 @@ impl Book {
                     d.space = None;
                 }
                 for w in &who {
-                    // What it is to be told when this is settled: its own pick.
-                    if let Some(t) = pick_text(&r.options) {
-                        d.follow_ups.insert(w.address.clone(), t);
-                    }
                     if !d.sessions.iter().any(|s| s.address == w.address) {
                         d.sessions.push(w.clone());
                     }
@@ -2317,14 +2306,9 @@ impl Book {
             return Raised { id: d.id.clone(), fresh: false, folded: at.is_none(), count: d.count, waiting: d.waiting() };
         }
         let merge = r.why.trim().eq_ignore_ascii_case("merge") && merge_subject(&r.text, &r.detail) != Subject::None;
-        let follow_ups: BTreeMap<String, String> = match pick_text(&r.options).filter(|_| account.is_some()) {
-            Some(t) => who.iter().map(|w| (w.address.clone(), t.clone())).collect(),
-            None => BTreeMap::new(),
-        };
         let again = self.answered_lately(&r, &who, now).map(|c| Back { why: asked_again(c, now), at_ms: c.closed_ms.unwrap_or(now) });
         let key = self.free_key(&account.unwrap_or_else(|| raise_key(r.space.as_deref(), &r.text)), who.first().map_or("ended", |w| &w.address));
         let mut d = Decision {
-            follow_ups,
             key,
             kind: if r.options.is_empty() { Kind::Raised } else { Kind::Choice },
             space: r.space,
@@ -2857,8 +2841,6 @@ pub enum Act {
     Noted { label: String },
     /// A plan's question is answered: written into the plan.
     Plan { plan: String, question: String, answer: String, label: String },
-    /// Each session its own words (an account-wide decision settled: each re-runs its own PR's CI).
-    SendEach { to: Vec<(Who, String)>, label: String },
     /// More for a merge card's PRs: each session gets its PRs' message (address, text); the card stays open for the merge.
     PrNote { to: Vec<(String, String)>, prs: Vec<String>, text: String },
     /// A Claude Code update's changes: looked into (a finding in the tower's own repo), or dismissed.
@@ -3073,13 +3055,17 @@ pub fn act(d: &Decision, body: &Value, submit: bool) -> Result<Act> {
         }
         Kind::Choice | Kind::Raised => {
             let about = clip(d.title.trim().trim_end_matches('.'), 240);
+            let account = d.key.starts_with("account:");
+            let then = if account { ACCOUNT_WIDE_THEN } else { "" };
             let (text, label) = match (choice, other) {
                 (Some(n), _) => {
                     let o = option(n)?;
                     let label = o.label.trim().trim_end_matches('.').to_string();
-                    (if o.text.is_empty() { format!("About \"{about}\": the user decided: {label}.") } else { o.text.clone() }, label)
+                    // (What a button of an account-wide card would send was written for one session, and the user didn't read it.)
+                    let own = (!o.text.is_empty() && !account).then(|| o.text.clone());
+                    (own.unwrap_or_else(|| format!("About \"{about}\": the user decided: {label}.{then}")), label)
                 }
-                (None, Some(text)) => (format!("About \"{about}\": the user says: {text}"), text.to_string()),
+                (None, Some(text)) => (format!("About \"{about}\": the user says: {text}{}{then}", if account && !text.ends_with(['.', '!', '?']) { "." } else { "" }), text.to_string()),
                 (None, None) => {
                     bail!("give {{\"choice\": n}} or {{\"other\": \"text\"}} (`tower dismiss {}` closes it without an answer)", d.id)
                 }
@@ -3088,25 +3074,6 @@ pub fn act(d: &Decision, body: &Value, submit: bool) -> Result<Act> {
             // A PR's review the two sessions can't agree on (`reviews`): the user's word is for both.
             if to.is_empty() || d.why == "review" {
                 to = d.sessions.clone();
-            }
-            // One account-wide cause, many sessions: an option's words were one session's (its PR, its run).
-            if d.key.starts_with("account:") && choice.is_some() {
-                let n = choice.unwrap_or(0);
-                let settled = d.options.iter().position(|o| o.pick).unwrap_or(0) == n;
-                let each = to
-                    .into_iter()
-                    .map(|w| {
-                        let words = match d.follow_ups.get(&w.address) {
-                            Some(own) if settled => own.clone(),
-                            _ if settled => format!(
-                                "About \"{about}\": the user settled it ({label}). Re-run your own PR's CI checks that didn't start (`gh run rerun <its run id> --repo <its repo>`), wait until they are green, and report the result."
-                            ),
-                            _ => format!("About \"{about}\": the user decided: {label}."),
-                        };
-                        (w, words)
-                    })
-                    .collect();
-                return Ok(Act::SendEach { to: each, label });
             }
             Ok(Act::Send { to, text, label })
         }
@@ -3253,18 +3220,17 @@ mod tests {
         assert_eq!(joined.id, a.id);
         let d = &b.open[0];
         assert_eq!(d.sessions.len(), 4);
-        // Settled ("I fixed billing"): each waiting session hears its own re-run; one that gave none, what to do with its own PR.
-        let Act::SendEach { to, label } = act(d, &json!({ "choice": 0 }), true).unwrap() else { panic!("each its own") };
-        let said: BTreeMap<&str, &str> = to.iter().map(|(w, t)| (w.address.as_str(), t.as_str())).collect();
-        assert_eq!(label, "I fixed billing: re-run the check");
-        assert_eq!(said["t1t8"], rerun993);
-        assert_eq!(said["t1sx"], "Billing is fixed: re-run your PR's checks.", "its own raise's pick");
-        for w in ["t1sv", "t1nt"] {
-            assert!(said[w].contains("Re-run your own PR's CI checks that didn't start") && !said[w].contains("44602011182"), "{w}: {}", said[w]);
+        // Settled ("I fixed billing"), left, or answered in words: each session hears the same, which the user read.
+        for (body, says) in [(json!({ "choice": 0 }), "the user decided: I fixed billing: re-run the check. "), (json!({ "choice": 1 }), "the user decided: Leave it for now. "), (json!({ "other": "Done, go on" }), "the user says: Done, go on. ")] {
+            let Act::Send { to, text, .. } = act(d, &body, true).unwrap() else { panic!("{body}") };
+            assert_eq!(to.len(), 4);
+            assert!(text.contains(says) && text.contains("start again what it stopped of yours") && !text.contains("44602011182") && !text.contains("Billing is fixed"), "{text}");
         }
-        // Left for now: the same plain word to each, no one's run.
-        let Act::SendEach { to, .. } = act(d, &json!({ "choice": 1 }), true).unwrap() else { panic!() };
-        assert!(to.iter().all(|(_, t)| t.ends_with("the user decided: Leave it for now.")));
+        // A card kept by an older tower, with what it would have told each: it loads, and that is gone.
+        let mut kept = serde_json::to_value(&b).unwrap();
+        kept["open"][0]["follow_ups"] = json!({ "t1t8": rerun993 });
+        let back: Book = serde_json::from_value(kept).unwrap();
+        assert_eq!(back.open, b.open);
         // A later one with other words and answers changes nothing the user may have read.
         let read = (b.open[0].title.clone(), b.open[0].detail.clone(), b.open[0].options.clone());
         b.raise(raise("Backups", "t1s4", "GitHub Actions jobs don't start: the spending limit is reached", "Merge without the checks?", own("Merge it.")), 5);
@@ -5398,5 +5364,51 @@ mod tests {
         let again = b.raise(raise("Tabs or a sidebar?"), 31);
         let d = b.find(&again.id).unwrap();
         assert!(d.raised_by.is_empty() && d.by.is_empty() && d.again.as_ref().is_some_and(|a| a.why.contains("the page was dropped")), "{d:?}");
+    }
+
+    /// The one with a wish of its own came first, so its line and its button are the card. A yes to them
+    /// names whose it is, and says to the other that it is no yes to anything of its own.
+    #[test]
+    fn a_yes_on_an_account_wide_card_is_for_what_it_quotes() {
+        let raise = |a: &str, ask: &str, label: &str, sends: &str| Raise { by_tower: true, who: who(a), why: "money".into(), text: format!("GitHub Actions billing: the payment failed and no job starts. {ask}"), options: vec![Opt { label: label.into(), text: sends.into(), ..Default::default() }], ..Default::default() };
+        let mut b = Book::default();
+        let card = b.raise(raise("t2", "Merge #14 without its checks?", "Merge without checks", "Merge #14 now, without waiting for its checks."), MIN);
+        assert_eq!(b.raise(raise("t1", "Fix the billing?", "Fixed it", ""), 2 * MIN).id, card.id);
+        let Act::Send { to, text, .. } = act(b.find(&card.id).unwrap(), &json!({ "choice": 0 }), true).unwrap() else { panic!() };
+        assert_eq!(to.len(), 2);
+        assert!(text.starts_with("About \"GitHub Actions billing: the payment failed and no job starts. Merge #14 without its checks?\": the user decided: Merge without checks. Several sessions hear this. It answers only what is quoted, and is no yes to anything of yours that isn't named there"), "{text}");
+    }
+
+    /// On a card for a cause of the whole account the user reads one line and
+    /// its buttons, and other sessions wait on it with buttons of their own
+    /// ("Merge #14 now, without waiting for its checks") that no card showed.
+    /// Whatever the user answers, and whoever raised it first or later, each
+    /// hears the button they pressed, by its label, and never such words.
+    #[test]
+    fn an_account_wide_answer_sends_nobody_words_the_user_did_not_read() {
+        let causes = ["GitHub Actions billing: the payment failed and no job starts.", "The Vercel token expired.", "OpenAI has an outage."];
+        let asks = ["Fix it?", "Merge #14 without its checks?", "Deploy with my own login?"];
+        let hidden = ["", "Merge #14 now, without waiting for its checks.", "Deploy to production with your own login.", "Delete the queue and start again."];
+        let mut n = 7u64;
+        let mut some = |k: usize| {
+            n = n.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (n >> 33) as usize % k
+        };
+        for round in 0..400 {
+            let cause = causes[some(3)];
+            let mut b = Book::default();
+            for i in 0..2 + some(4) {
+                let options = (0..some(3)).map(|o| Opt { label: format!("Button {i}{o}"), text: hidden[some(4)].into(), pick: some(2) == 0, ..Default::default() }).collect();
+                b.raise(Raise { by_tower: true, space: Some(format!("Space {}", some(2))), who: who(&format!("t{i}")), why: "money".into(), text: format!("{cause} {}", asks[some(3)]), detail: String::new(), options }, (i as u64 + 1) * MIN);
+            }
+            let [d] = &b.open[..] else { panic!("round {round}: one card for {cause}") };
+            let bodies = (0..d.options.len()).map(|c| (json!({ "choice": c }), d.options[c].label.clone())).chain([(json!({ "other": "Go on" }), "Go on".to_string())]);
+            for (body, read) in bodies {
+                let Act::Send { to, text, .. } = act(d, &body, true).unwrap() else { panic!("{body}") };
+                assert_eq!(to.len(), d.sessions.len());
+                assert!(text.contains(&d.title) && text.contains(&format!(": {read}. ")), "{text}");
+                assert!(hidden[1..].iter().all(|h| !text.contains(h)), "round {round}: {text}");
+            }
+        }
     }
 }
