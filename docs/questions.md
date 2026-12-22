@@ -132,15 +132,18 @@ its card is open again, saying so. It goes in or it is taken back, never
 both: both take it out of the same place, under one lock
 (`Asks::take_back`, `Asks::due_reply`). A session takes back the tower's own
 answers; the user's only with words they said to it since they answered
-(`--user-said`, compared with what they told it: `asks::Word`). Then the card
-says who did it and with which words, and they are told once. A terminal the
+(`--user-said`, compared with what they told it: `asks::Word`). What counts is
+the whole sentence those words stand in, and when it may not ask for that
+("don't take it back", a "yes" to something else) a model reads it first
+(`Asks::meant`). Then the card says who did it and with which sentence, and
+they are told once. A terminal the
 tower knows no session in is not taken for the user. The tower's own
 taken back is undecided again, and the user's after the usual wait.
 
 A reply that waited says what it answers when it goes in: `About "Want me to
 open the PR, or wait?": Yes, open it.` The turn it waited for may have ended
 with another question by then. (An answer that is a command, `/compact`, goes
-in as it is.)
+in as it is; one that begins with a path, `/var/data`, is no command.)
 
 Its answer is **one reply** typed into the session as the user would (no
 sender note): the chosen recommendation's text or the user's own words
