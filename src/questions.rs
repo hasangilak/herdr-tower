@@ -4494,12 +4494,12 @@ mod tests {
     fn the_end_of_a_memory_note_is_no_yes() {
         let whole = fixture("claude-permission-memory-note.txt").replace("{home}", &crate::config::home().to_string_lossy());
         let of = |screen: &str| build("t5", "shed", false, &parse_screen(screen).unwrap(), None, "", "");
-        assert!(memory_yes(&of(&whole)).is_some());
+        assert_eq!(must_escalate(&of(&whole)), None);
         let l: Vec<&str> = whole.lines().collect();
         let last = l.iter().rposition(|l| l.contains("tail -1")).unwrap();
         let end = of(&l[last..].join("\n"));
         assert!(end.cut && memory_yes(&end).is_none() && must_escalate(&end) == Some(UNREAD));
-        assert!(memory_yes(&QuestionSet { cut: false, ..end }).is_some(), "what is left of it alone reads as a note");
+        assert_eq!(must_escalate(&QuestionSet { cut: false, ..end }), None, "what is left of it alone reads as a note");
     }
 
     /// An answer with a border in its own words is no edge.
