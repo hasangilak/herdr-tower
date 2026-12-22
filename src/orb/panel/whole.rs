@@ -261,7 +261,7 @@ mod tests {
     #[gpui::test]
     fn a_text_is_cut_or_it_isnt(cx: &mut TestAppContext) {
         let mut w = Win::open(cx, "flips", Choice::Night, false, vec![question("d1")], vec![]);
-        for text in ["What is left:\n\n- the evaluation, which runs now and needs about two hours\n\n- the docs page\n\n- the choice\n\n- the old index", &["one\n\n\n"; 9].concat(), &[LONG, "\n", LONG].concat(), "All\nof\nit.", ""] {
+        for text in ["What is left:\n\n- the evaluation, which runs now and needs about two hours\n\n- the docs page\n\n- the choice\n\n- the old index", &["one\n\n\n"; 9].concat(), &[LONG, "\n", LONG].concat(), "All\nof\nit.", "", "Done.\n", "Done.\r\nAll.", "One\ttwo.", "Done. \n\n"] {
             let at = says(&mut w, text);
             let seen: Vec<bool> = (0..6)
                 .map(|_| {
