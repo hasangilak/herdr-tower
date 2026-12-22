@@ -72,10 +72,17 @@ the session still shows it.
 
 What a turn ended on is different: when nobody answered it (its session only
 went on, after a note or a job that ended) and the same session ends a turn
-on it again within an hour, in the same or like words, it is the same card
-again. It keeps its id, says "Asked again: its session went on without an
-answer", shows the new words, and isn't told or notified a second time
-(`AGAIN_UNANSWERED_MS`). One the user answered is a new question.
+on the same question again within an hour, it is the same card again. It
+keeps its id, says "Asked again: its session went on without an answer", shows
+the new message, and isn't told or notified a second time
+(`AGAIN_UNANSWERED_MS`). One the user answered is a new question. The same
+question is the same sentence word for word, case and punctuation aside
+(`questions::what_it_asks`): the sentences that ask, the choices under them,
+and the numbers, files, commands and links in them. What stands in front of
+them doesn't matter, unless the sentence names nothing itself ("Shall I go
+ahead?", "Please approve the command"): then the one before it belongs to it.
+"Merge #14" after "merge #12" is told, and so is the same request in other
+words. The same holds while the card is still up.
 
 A turn the user stopped with Esc asks nothing: Claude Code's own line under
 it ("Interrupted · What should Claude do instead?") makes no card.

@@ -354,8 +354,8 @@ pub const AGAIN_MS: u64 = 10 * 60_000;
 pub const AGAIN_ANSWERED_MS: u64 = 2 * 60_000;
 /// What a session's turn ended on that nobody answered (the session only
 /// went on: a note of the tower's, a job that ended), asked again by it this
-/// recently in the same words, or in others that say nothing new
-/// (`same_again`), is the same card again, and not told again. 19 and 20
+/// recently in the same words (`questions::what_it_asks`: whatever stands
+/// in front of them), is the same card again, and not told again. 19 and 20
 /// Dec: one question came as three cards and another as four, each a new one
 /// for the phone to notify; of the 183 waits of two weeks, 16 were such
 /// repeats.
@@ -863,6 +863,16 @@ pub fn ask_key(space: Option<&str>, text: &str) -> String {
     format!("ask:{}:{}", space_part(space), normalise(text))
 }
 
+/// What a turn ended on, by what it asks (`questions::what_it_asks`): the
+/// same again is the same decision, anything else in it is another one.
+fn turn_key(space: Option<&str>, asks: &str) -> String {
+    let mut short: String = asks.chars().take(KEY_TEXT).collect();
+    if short.len() < asks.len() {
+        short = format!("{short} {}", &crate::daemon::lan::auth::sha256_hex(asks.as_bytes())[..12]);
+    }
+    format!("ask:{}:{short}", space_part(space))
+}
+
 /// The merges of one repo in one space.
 pub fn merge_key(space: Option<&str>, repo: &str) -> String {
     format!("merge:{}:{}", space_part(space), repo.trim().to_lowercase())
@@ -1072,7 +1082,10 @@ pub fn asked(set: &QuestionSet) -> Option<Asked> {
     };
     let detail = if run.as_ref().is_some_and(|r| r.whole) { detail_cut(text, false) } else { detail_of(set) };
     Some(Asked {
-        key: ask_key(set.space.as_deref(), &question_text(set)),
+        key: match set.kind.as_str() {
+            "text" => turn_key(set.space.as_deref(), &crate::questions::what_it_asks(if set.message.is_empty() { &set.detail } else { &set.message })),
+            _ => ask_key(set.space.as_deref(), &question_text(set)),
+        },
         scores: set.scores.clone(),
         kind,
         turn_end: set.kind == "text",
@@ -1164,44 +1177,6 @@ fn telling_words(t: &str) -> std::collections::BTreeSet<String> {
         .filter(|w| w.len() > 2 && !w.chars().all(|c| c.is_ascii_digit()))
         .filter(|w| !["the", "and", "for", "you", "your", "with", "this", "that", "into", "from", "now", "its", "are", "was"].contains(&w.as_str()))
         .collect()
-}
-
-/// `new` says more than `old` did of what the user decides ("the page on
-/// staging", then "on production"), or turns it round (a "not"): never
-/// `old` again, however alike the words.
-fn weightier(old: &str, new: &str) -> bool {
-    let reason = |t: &str| crate::questions::reason_of(t, None);
-    let (x, y) = (telling_words(old), telling_words(new));
-    let more = y.difference(&x);
-    more.clone().any(|w| reason(w).is_some() || ["not", "don't", "never", "without", "instead", "stop", "cancel"].contains(&w.as_str())) || (reason(new).is_some() && reason(new) != reason(old))
-}
-
-/// Words that only say it is still asked.
-const STILL_ASKED: &[&str] = &["still", "please", "waiting", "waits", "i'm", "noch", "bitte", "warte", "wartet", "weiterhin"];
-/// Words that turn a line round by being left out as much as by being added.
-/// (And every "…n't".)
-const TURNS_ROUND: &[&str] = &["no", "not", "none", "never", "without", "only", "instead", "unless", "except", "cannot", "nicht", "nichts", "kein", "keine", "keinen", "keiner", "keinem", "nie", "ohne", "nur", "statt"];
-/// Words that make the order of the others say something ("from staging to production").
-const PUTS_IN_ORDER: &[&str] = &["from", "to", "into", "onto", "before", "after", "over", "than", "then", "instead", "von", "nach", "vor", "in", "statt", "dann"];
-
-/// `new` asks what `old` asked, so surely that it takes its place unsaid:
-/// like words, and not one in `new` that says something `old` didn't (the
-/// spring sale, then the summer sale; the header, then the header and the
-/// footer), no new number, no "not" gone, nothing `weightier`, and the same
-/// order where the order tells. In doubt it isn't: a question said twice
-/// costs less than one never said.
-fn same_again(old: &str, new: &str) -> bool {
-    let numbers = |t: &str| -> Vec<String> { t.split(|c: char| !c.is_ascii_digit()).filter(|n| !n.is_empty()).map(String::from).collect() };
-    let words = |t: &str| -> Vec<String> { t.split(|c: char| !c.is_alphanumeric() && c != '\'').map(str::to_lowercase).filter(|w| !w.is_empty()).collect() };
-    let (x, y, had) = (telling_words(old), telling_words(new), numbers(old));
-    // ("open" says nothing new in "still open", and does in "open the page".)
-    let open = ["still open", "noch offen"].iter().any(|t| new.to_lowercase().contains(t));
-    let only_asks = |w: &String| STILL_ASKED.contains(&w.as_str()) || (open && matches!(w.as_str(), "open" | "offen"));
-    let (a, b) = (words(old), words(new));
-    let turns = |of: &[String]| -> std::collections::BTreeSet<String> { of.iter().filter(|w| TURNS_ROUND.contains(&w.as_str()) || w.ends_with("n't")).cloned().collect() };
-    let kept = |of: &[String], other: &std::collections::BTreeSet<String>| -> Vec<String> { of.iter().filter(|w| other.contains(*w) && !only_asks(w)).cloned().collect() };
-    let ordered = !a.iter().chain(&b).any(|w| PUTS_IN_ORDER.contains(&w.as_str())) || kept(&a, &y) == kept(&b, &x);
-    like_words(old, new) && y.difference(&x).all(only_asks) && numbers(new).iter().all(|n| had.contains(n)) && turns(&a) == turns(&b) && ordered && !weightier(old, new)
 }
 
 /// Two lines that ask the same thing in other words: most of their words
@@ -1655,25 +1630,8 @@ impl Book {
                 && c.space == a.space
                 && c.closed_ms.is_some_and(|t| now.saturating_sub(t) < AGAIN_UNANSWERED_MS)
                 && c.is_of(&a.who.address)
-                && (c.key == a.key || same_again(&c.title, &a.title))
+                && c.key == a.key
                 && !self.open.iter().any(|o| o.id == c.id)
-        })
-    }
-
-    /// The open card that `a`, a turn's end, asks again in other words: what
-    /// that session's last turn ended on, no longer asked (`asked`: all that
-    /// is), with nobody else on it and no answer going in.
-    fn still_up(&self, a: &Asked, asked: &[Asked]) -> Option<usize> {
-        self.open.iter().position(|d| {
-            a.turn_end
-                && d.turn_end
-                && d.kind == a.kind
-                && d.state != State::Answering
-                && d.space == a.space
-                && d.sessions.len() == 1
-                && d.sessions[0].address == a.who.address
-                && same_again(&d.title, &a.title)
-                && !asked.iter().any(|x| x.key == d.key)
         })
     }
 
@@ -1835,14 +1793,24 @@ impl Book {
     /// closes. `ended`: how a question set that is over ended, by its id.
     pub fn sync_questions(&mut self, asked: &[Asked], ended: &dyn Fn(&str) -> State, now: u64) -> Changes {
         let mut ch = Changes::default();
-        // The same dialog read again under other words, or a turn that ended on the same thing
-        // in other words: its decision follows it.
+        // A turn ends on what its session asked just before, and that one is being answered, or was
+        // a dialog: it is over, and this is asked anew.
+        for a in asked.iter().filter(|a| a.turn_end) {
+            if let Some(d) = self.open.iter_mut().find(|d| {
+                d.key == a.key && (d.state == State::Answering || !d.turn_end) && d.sessions.len() == 1 && d.sessions[0].address == a.who.address && d.sessions[0].question_id != a.who.question_id
+            }) {
+                d.key.push_str(" (over)");
+            }
+        }
+        // The same dialog read again under other words, or the very same question under another
+        // key (one stored before the key said what is asked): its decision follows it.
         for a in asked {
             if self.open.iter().any(|d| d.key == a.key) {
                 continue;
             }
             let read_again = a.replaces.as_deref().and_then(|old| self.open.iter().position(|d| d.kind.asks() && d.sessions.len() == 1 && d.sessions[0].question_id.as_deref() == Some(old)));
-            if let Some(i) = read_again.or_else(|| self.still_up(a, asked)) {
+            let itself = || self.open.iter().position(|d| d.kind.asks() && d.sessions.iter().any(|w| w.question_id.is_some() && w.question_id == a.who.question_id) && !asked.iter().any(|x| x.key == d.key));
+            if let Some(i) = read_again.or_else(itself) {
                 self.open[i].key = a.key.clone();
             }
         }
@@ -3484,11 +3452,11 @@ mod tests {
         }
     }
 
-    /// The card is still up when its session's turn ends on the same thing in
-    /// other words: it carries on, told already. Never another thing's card,
-    /// nor one others wait on too, nor one whose answer is going in.
+    /// The card is still up when its session's turn ends on the same thing
+    /// again: it carries on, told already. Never another thing's card, nor
+    /// a dialog's, nor one whose answer is going in.
     #[test]
-    fn a_turn_that_ends_on_the_same_thing_in_other_words_keeps_the_card_that_is_up() {
+    fn a_turn_that_ends_on_the_same_thing_again_keeps_the_card_that_is_up() {
         let ask = |session: &str, id: &str, text: &str| {
             let mut set = waits(session, "shop api", "Shop", text);
             set.id = id.into();
@@ -3512,15 +3480,10 @@ mod tests {
         let ch = sync(&mut b, &[ask("t1", "q3", "Please sign in to the label printer.")], 3 * MIN);
         assert_eq!((ch.fresh.len(), ch.closed.len()), (1, 1));
         assert!(ch.fresh[0] != id && !b.find(&ch.fresh[0]).unwrap().told);
-        // Another session's words like them: its own too.
+        // Another session asks the same: it joins the card, as two that ask the same do.
         let (mut b, id) = first(&[]);
         let ch = sync(&mut b, &[ask("t1", "q1", "Please confirm the price list for the spring sale."), ask("t2", "q4", "Still open: please confirm the price list for the spring sale.")], 2 * MIN);
-        assert!(ch.fresh.len() == 1 && ch.fresh[0] != id);
-        // Two sessions wait on it: the one that says it otherwise leaves it to the other.
-        let theirs = ask("t2", "q5", "Please confirm the price list for the spring sale.");
-        let (mut b, id) = first(std::slice::from_ref(&theirs));
-        let ch = sync(&mut b, &[theirs, ask("t1", "q6", "Still open: please confirm the price list for the spring sale.")], 2 * MIN);
-        assert!(ch.fresh.len() == 1 && ch.fresh[0] != id && b.find(&id).unwrap().sessions.len() == 1);
+        assert!(ch.fresh.is_empty() && b.find(&id).unwrap().sessions.len() == 2);
         // What was up is a dialog (it only goes with an answer, or dismissed): a new question.
         let (mut b, id) = first(&[]);
         b.open[0].turn_end = false;
@@ -3531,44 +3494,6 @@ mod tests {
         b.open[0].state = State::Answering;
         let ch = sync(&mut b, &[ask("t1", "q7", "Still open: please confirm the price list for the spring sale.")], 2 * MIN);
         assert!(ch.fresh.len() == 1 && ch.fresh[0] != id);
-    }
-
-    /// Only what is surely asked again stays unsaid.
-    #[test]
-    fn like_words_about_another_thing_are_not_the_same_again() {
-        let list = "Please confirm the price list for the spring sale.";
-        for new in ["Still open: please confirm the price list for the spring sale.", "Confirm the price list for the spring sale", "Please confirm the price list for the spring sale, I'm waiting."] {
-            assert!(same_again(list, new), "{new}");
-        }
-        let german = "Bitte bestätige die Preisliste für den Frühling.";
-        for new in ["Noch offen: bitte bestätige die Preisliste für den Frühling.", german] {
-            assert!(same_again(german, new), "{new}");
-        }
-        assert!(same_again("Shall I copy the menu from staging to the shop?", "Still open: shall I copy the menu from staging to the shop?"));
-        for (old, new) in [
-            // Another thing in one's place, or one more.
-            (list, "Please confirm the price list for the summer sale."),
-            (german, "Bitte bestätige die Preisliste für den Sommer."),
-            ("Please approve the header design.", "Please approve the header design and the footer design."),
-            ("Please approve the header design of the menu.", "Please open the header design of the menu and approve it."),
-            ("Shall I print the labels of step 3 again?", "Shall I print the labels of step 4 again?"),
-            ("Shall I put the new menu page on staging?", "Shall I put the new menu page on production?"),
-            ("Shall I put the new menu page up?", "Shall I put the new menu page up on production?"),
-            ("Shall I tidy the old menu pages in the archive?", "Shall I tidy and delete the old menu pages in the archive?"),
-            // The same words, turned round: a "not" more or less, or the other way.
-            ("Shall I keep the old menu page online?", "Shall I not keep the old menu page online?"),
-            ("Shall I not keep the old menu page online?", "Shall I keep the old menu page online?"),
-            ("Shall I send the customers no reminder about the menu?", "Shall I send the customers a reminder about the menu?"),
-            ("The old menu page isn't needed any more, delete it?", "The old menu page is needed any more, delete it?"),
-            ("Soll ich die alte Seite nicht behalten?", "Soll ich die alte Seite behalten?"),
-            ("Shall I copy the menu from staging to production?", "Shall I copy the menu from production to staging?"),
-            ("Shall I print the labels before the menu?", "Shall I print the menu before the labels?"),
-        ] {
-            assert!(like_words(old, new) && !same_again(old, new), "{new}");
-        }
-        for new in ["Shall I put the new menu page on production?", "Shall I not put the new menu page on staging?"] {
-            assert!(weightier("Shall I put the new menu page on staging?", new), "{new}");
-        }
     }
 
     /// A second prompt the tower can't read is said on the Mac: under an id
