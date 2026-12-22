@@ -41,6 +41,7 @@ use super::home::{CARD, LINE, SOFT, acts_row, bay_label, cstat, empty_box, mbtn,
 use super::keys::Reach as _;
 use super::launch::field;
 use super::session::last_words;
+use super::still::Takes;
 use super::window::{bay, eff, lrow, mark_box, nm, pg, whead};
 use super::{AMBER, CYAN, Panel, glass, worst};
 use crate::usage::Seat;
@@ -569,6 +570,11 @@ impl Panel {
         });
     }
 
+    /// "Resolve …?" is open for `space`.
+    pub(super) fn resolving(&self, space: &str) -> bool {
+        self.full.as_ref().and_then(|f| f.resolve.as_ref()).is_some_and(|r| r.space == space)
+    }
+
     /// "Resolve …?" as it stands above a space's cards, with what it would end once that is known.
     #[cfg(test)]
     pub(super) fn asks_to_resolve(&mut self, space: &str, preview: Option<serde_json::Value>, cx: &mut Context<Self>) {
@@ -638,6 +644,7 @@ impl Panel {
         let refused = self.full.as_ref().and_then(|f| f.notes.get(&format!("resolve:{name}"))).is_some_and(|(ok, text)| !ok && refused_close(text));
         let (lines, held) = preview.as_ref().map(resolve_lines).unwrap_or_default();
         let force = refused || !held.is_empty();
+        let go = if busy { "Resolving…" } else if force { "Close anyway" } else { "Resolve and close" };
         let (n1, n2) = (name.to_string(), name.to_string());
         let bullet = |text: String| {
             h_flex()
@@ -673,9 +680,10 @@ impl Panel {
                 .child(
                     acts_row()
                         .child(
-                            mbtn("resolve-go", if busy { "Resolving…" } else if force { "Close anyway" } else { "Resolve and close" }, true, None)
+                            // (It ends what works there, and comes up by itself, where another button stood: it has to have stood.)
+                            mbtn("resolve-go", go, true, None)
                                 .when(busy || preview.is_none(), |el| el.opacity(0.5))
-                                .when(!busy && preview.is_some(), |el| el.on_press(cx.listener(move |this, _, _, cx| this.resolve_space(&n1, force, cx)))),
+                                .map(|el| if busy || preview.is_none() { el } else { self.stands_for(Takes::Beside, el, "resolve-go", None, go, cx, move |this, cx| this.resolve_space(&n1, force, cx)) }),
                         )
                         .child(mbtn("resolve-cancel", "Cancel", false, None).on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(full) = this.full.as_mut() {
@@ -884,7 +892,8 @@ impl Panel {
                                 el.on_press(cx.listener(move |this, _, _, cx| this.close_space(&n, false, cx)))
                             }))
                             .when(refused && !busy, |el| {
-                                el.child(mbtn("space-close-anyway", "Close anyway", false, None).on_press(cx.listener(move |this, _, _, cx| this.close_space(&n2, true, cx))))
+                                let anyway = mbtn("space-close-anyway", "Close anyway", false, None);
+                                el.child(self.stands_for(Takes::Beside, anyway, "space-close-anyway", None, "Close anyway", cx, move |this, cx| this.close_space(&n2, true, cx)))
                             }),
                     )
                     .into_any_element(),

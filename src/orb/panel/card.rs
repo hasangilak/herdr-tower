@@ -1456,14 +1456,14 @@ impl Panel {
                 if let Some(r) = self.run_of(d, cx).filter(|r| !r.over) {
                     let now = r.links.iter().find(|(_, l)| l != "merged" && !l.starts_with("passed over")).or(r.links.last());
                     let line = now.map(|(k, l)| format!("Merging #{}: {l}", k.rsplit('#').next().unwrap_or(""))).unwrap_or_else(|| "Merging…".into());
-                    let (d2, id) = (d.clone(), r.id.clone());
+                    let (d2, id, stop) = (d.clone(), r.id.clone(), SharedString::from(format!("stop-{}", r.id)));
                     return h_flex()
                         .w_full()
                         .px(px(4.0))
                         .gap(px(8.0))
                         .items_center()
                         .child(div().flex_1().min_w_0().child(cstat_busy(line)))
-                        .child(mbtn(format!("stop-{}", r.id), "Stop", false, None).on_click(cx.listener(move |this, _, _, cx| this.merge_act(&d2, MergeAct::Stop(id.clone()), cx))))
+                        .child(self.stands_for(Takes::Beside, mbtn(stop.clone(), "Stop", false, None), stop, None, "Stop", cx, move |this, cx| this.merge_act(&d2, MergeAct::Stop(id.clone()), cx)))
                         .into_any_element();
                 }
                 if d.kind == Kind::Merge {
