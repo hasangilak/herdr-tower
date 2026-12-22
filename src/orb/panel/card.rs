@@ -455,24 +455,6 @@ pub(super) fn pr_facts(l: &Line) -> (Vec<(Tone, String)>, Vec<(Tone, String)>) {
     (good, mind)
 }
 
-/// Who gets the answer, when more than one session waits for it, and what each
-/// asks: those with the same words in one line.
-pub(super) fn each_asks(d: &Decision) -> Vec<String> {
-    let mut said: Vec<(&str, Vec<&str>)> = vec![];
-    for s in d.sessions.iter().filter(|s| d.sessions.len() > 1 && !s.asks.is_empty()) {
-        match said.iter_mut().find(|(asks, _)| *asks == s.asks) {
-            Some((_, who)) => who.push(s.label()),
-            None => said.push((&s.asks, vec![s.label()])),
-        }
-    }
-    let line = |(asks, who): (&str, Vec<&str>)| match who.as_slice() {
-        [one] => format!("{one} asks: {asks}"),
-        [first @ .., last] => format!("{} and {last} each ask, and each gets your answer: {asks}", first.join(", ")),
-        [] => String::new(),
-    };
-    said.into_iter().map(line).collect()
-}
-
 /// A row of the queue behind the open card: what it is, in the words the card would use.
 pub(super) fn row_title(d: &Decision, lines: &[Line]) -> String {
     match lines {
@@ -655,9 +637,6 @@ impl Panel {
                 && let Some(text) = summary_of(d, if set.detail.trim().is_empty() { &d.detail } else { &set.detail })
             {
                 out.push(about(&text));
-            }
-            if t == 0 {
-                out.extend(each_asks(d).into_iter().map(|line| cstat(line, false)));
             }
             if set.recommendations.is_none() && crate::questions::is_wait(&set.reason) {
                 out.push(about("It waits for you to do this. Reply when it's done."));

@@ -994,7 +994,7 @@ impl Decisions {
                 };
                 // Only where it means what the card showed: another session may ask the same in a dialog that offers other answers.
                 let open: Vec<crate::questions::QuestionSet> = sets.iter().filter_map(|(_, set)| with.asks.get(set)).collect();
-                let (take, skipped) = match decisions::takers(&d, body, &answers, &open) {
+                let (take, skipped) = match decisions::takers(&d, body, &open) {
                     Ok(t) => t,
                     Err(why) => return Err(Refused::Bad(why)),
                 };

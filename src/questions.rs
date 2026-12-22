@@ -162,10 +162,6 @@ pub struct QuestionSet {
     /// space (`decisions`).
     #[serde(skip)]
     pub space: Option<String>,
-    /// The repo its session works in (empty: not known): "PR #12" is another
-    /// PR in another repo (`shared_ask`).
-    #[serde(skip)]
-    pub place: String,
 }
 
 /// The same question on both: its title, wording, kind and options (a
@@ -195,22 +191,6 @@ pub fn redrawn(old: &QuestionSet, new: &QuestionSet) -> bool {
 /// they didn't see).
 pub fn answers_still_fit(old: &QuestionSet, new: &QuestionSet, answers: &[Answer]) -> bool {
     redrawn(old, new) && answers.iter().all(|a| matches!((old.tabs.get(a.tab), new.tabs.get(a.tab)), (Some(o), Some(n)) if same_tab(o, n)))
-}
-
-/// Answers put together on the card of `shown` mean the same in `other`
-/// (another session that asks the same): every tab they answer offers there
-/// the options the card showed, in that order. An option is chosen by its
-/// place, so the same place under other options is another answer; words
-/// that are only typed mean the same anywhere.
-pub fn answers_mean_the_same(shown: &QuestionSet, other: &QuestionSet, answers: &[Answer]) -> bool {
-    answers.iter().all(|a| {
-        let typed = a.choice.as_object().is_some_and(|o| o.get("other").is_some_and(Value::is_string) && !o.contains_key("option") && !o.contains_key("options") && !o.contains_key("spoken"));
-        match (shown.tabs.get(a.tab), other.tabs.get(a.tab)) {
-            (Some(x), Some(y)) if typed => x.allows_other == y.allows_other,
-            (Some(x), Some(y)) => x.multi == y.multi && x.options.iter().map(|o| o.label.trim()).eq(y.options.iter().map(|o| o.label.trim())),
-            _ => false,
-        }
-    })
 }
 
 // ---- reading the screen ----
@@ -1891,57 +1871,6 @@ pub fn is_wait(reason: &str) -> bool {
 /// the session's own terminal: theirs, as it is, with no note to the brain.
 pub const TYPED_THERE: &str = "asked at the end of a turn you typed in its terminal";
 
-/// What two sessions must have in common to share a card, and with it the
-/// user's one answer. None: in doubt, so a card of its own. 22 Dec: two
-/// sessions ended on "Shall I delete the old backups?", one about staging and
-/// one about production; they were one card, and one yes went to both.
-///
-/// Only a question at the end of a turn has it: its whole message (the
-/// sentence that asks, what stands before it, the choices), in the same repo,
-/// when it names the PR and asks for nothing but its merge or its closing
-/// (`only_the_pr`). A dialog doesn't show what its session said before it;
-/// "Shall I go ahead?" says nothing of what it goes ahead with; and whatever
-/// it runs, deletes or publishes may be each session's own.
-pub fn shared_ask(set: &QuestionSet) -> Option<String> {
-    let said = message_of(set).split_whitespace().collect::<Vec<_>>().join(" ");
-    // (A message too long to keep whole starts with `…`: what was cut isn't known.)
-    if set.kind != "text" || set.place.is_empty() || said.starts_with('…') {
-        return None;
-    }
-    let low = said.to_lowercase();
-    let named = low.contains("://") || !crate::decisions::pr_numbers(&low).is_empty();
-    let code = ["`dev`", "`main`", "`master`"].iter().fold(low.clone(), |t, b| t.replace(b, "")).contains('`');
-    let path = low.split(' ').any(|w| w.contains('/') && !w.contains("://") && !w.contains('#'));
-    let own = ["worktree", "folder", "directory", "this branch", "my branch", "locally"].iter().any(|w| low.contains(w));
-    (named && !code && !path && !own && only_the_pr(message_of(set))).then(|| format!("{}\n{said}", set.place))
-}
-
-/// All that `message` asks is to merge or close the PR: then it is the same
-/// thing whichever session does it. Told by what a sentence that asks is made
-/// of, these words and nothing else. "Shall I throw away my changes?", "Shall
-/// I merge it and drop the test database?" and what nobody thought of here
-/// hold another word, and are each session's own.
-fn only_the_pr(message: &str) -> bool {
-    const ACTS: [&str; 7] = ["merge", "merging", "close", "closing", "mergen", "schließen", "schliessen"];
-    #[rustfmt::skip]
-    const BESIDE: [&str; 57] = [
-        "shall", "should", "can", "could", "may", "i", "we", "you", "do", "want", "me", "to", "would", "like", "please", "ok", "okay", "is", "it", "this", "the", "pr", "pull", "request",
-        "into", "in", "dev", "main", "master", "now", "still", "waiting", "waits", "for", "on", "your", "needs", "ready", "or", "not", "wait", "yet",
-        "soll", "sollen", "ich", "wir", "es", "ihn", "den", "jetzt", "bitte", "nach", "noch", "oder", "nicht", "wartet", "auf",
-    ];
-    let known = |w: &str| {
-        let bare = w.trim_matches(|c: char| !c.is_alphanumeric() && c != '#').to_lowercase();
-        let number = |t: &str| t.rsplit_once('#').is_some_and(|(_, n)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
-        bare.is_empty() || ACTS.contains(&bare.as_str()) || BESIDE.contains(&bare.as_str()) || number(&bare) || (bare.contains("://") && bare.contains("/pull/"))
-    };
-    let sentences = split_sentences(&plain_words(message));
-    let asks = |s: &String| looks_like_question(s) || asks_the_user(s);
-    // (From the first that asks to the end: what comes after a question may add to it.)
-    let Some(first) = sentences.iter().position(asks) else { return false };
-    let words: Vec<&str> = sentences[first..].iter().flat_map(|s| s.split_whitespace()).collect();
-    words.iter().all(|w| known(w)) && words.iter().any(|w| ACTS.contains(&w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase().as_str()))
-}
-
 /// All a turn's end said, as far as it is kept.
 fn message_of(set: &QuestionSet) -> &str {
     if set.message.is_empty() { &set.detail } else { &set.message }
@@ -1949,7 +1878,7 @@ fn message_of(set: &QuestionSet) -> &str {
 
 /// What a turn's end asks and the sentence before it, which says of what
 /// ("The staging database is full. Shall I delete the old backups?"): what
-/// its card says for each session, when more than one asks in the same words.
+/// its card says while another one ends on the same words.
 /// In the message's own words, also when the brain has put it in others.
 pub fn asks_line(set: &QuestionSet) -> String {
     let Some(asked) = set.tabs.first().map(|t| t.question.trim()).filter(|q| set.kind == "text" && !q.is_empty()) else { return String::new() };

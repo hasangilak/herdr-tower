@@ -183,26 +183,22 @@ it to wait for instructions), makes no card, no alert and no decision.
 
 A set that is the user's (`decision: escalate`, a wait card too) is a
 **decision** (`src/decisions.rs`, docs/quiet-tower.md step 3): one per
-space and what is asked. Its answer goes to every session on it, so another
-session of the space joins it only when everything its question stands on is
-the same (`questions::shared_ask`): it ended its turn on the same message,
-word for word, in the same repo, and all it asks is to merge or close the PR it
-names. `waiting` counts them, the card says for each what it asks, and each
-session keeps its own set here. Anything else is two cards, told by the words
-of the sentences that ask (`questions::only_the_pr`): a word that isn't on
-that short list ("Shall I throw away my changes?", "Shall I merge it and drop
-the test database?") makes it each session's own. So does a repo that isn't
-known, and a dialog or a permission (what its session said before it isn't on
-the screen). Two open cards with the same last
-question carry the sentence before it in their title. A session whose words
-change stays on its card while it is alone there, and leaves a shared one. The
-same is looked at once more as an answer goes out. The decision's options are
+space and what is asked. Each session has its own, also when others end on the
+very same message: its answer goes to who is on it, and nobody can tell from
+the words whether two sessions mean the same ("I will reset my local database
+right after it. PR #12 is green. Shall I merge it?"). Several sessions that
+wait for the merge of one PR still meet: their waits go into its merge card.
+Two open cards with the same last question carry the sentence before it in
+their title. A card an older tower shared stays its first session's; the
+others get their own and are told. The decision's options are
 the recommendations (the first is the pick), and `tower answer <decision
 id> --choice <n>` answers every set in it. It closes with its sets.
 
-A tower's raises follow it too: another session's joins only with the same line,
-the same `--detail` and the same options; with no detail it is its session's own.
-(A cause of the whole account, such as billing, stays one card.)
+A tower's raise is shared by several sessions only word for word: the same
+line, the same `--detail`, and the same options with the same words behind
+them; with no detail it is its session's own. One that raises something else
+after that, also in like words, leaves the card for its own. (A cause of the
+whole account, such as billing, stays one card.)
 
 ## Recommendations
 

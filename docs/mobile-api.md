@@ -1222,17 +1222,17 @@ On a `merge` card, offer a text field under its PRs ("Ask for a change to this P
 - A `kind` the app doesn't know (a newer tower's) is still the user's: show it as a plain card with its `title` and `sessions` and count it; never leave it out.
 - `id` is stable for the life of the decision. The same thing needing the
   user again after it closed is another decision, with another id.
-- `key` is the space and what is asked, lowercased, punctuation dropped
-  (with ` @<session>` behind it when another open decision has the same words
-  about something else). A session that asks the same about the same joins the
-  decision: it adds 1 to `count`, moves `last_ms`, and adds itself to
-  `sessions`. `first_ms` is when it opened and never moves.
+- `key` is the space and what is asked, lowercased, punctuation dropped (with
+  ` @<session>` behind it when another open decision has the same words). A
+  session's question is a decision of its own, whoever else asks the same. A
+  raise that comes again word for word, or a cause of the whole account (such
+  as billing), makes no second decision: it adds 1 to `count`, moves
+  `last_ms`, and adds its session to `sessions`. `first_ms` is when it opened
+  and never moves.
 - `sessions` are the sessions it is about. `waiting` on a session: blocked
   on it now (false: it works on something else meanwhile); `question_id`
   on a session of a `question` or `permission`: that session's own
-  question set; `asks` (only when there is more than one session, and only for
-  a question at the end of a turn): what that session asks, with the sentence
-  before it. The answer goes to all of them. The decision's `question_id` is its first session's: the
+  question set. The decision's `question_id` is its first session's: the
   set to show as the card's steps (`GET /v1/questions/{id}`, or
   `questions` in the state) when it has several questions, more than its
   options say, or a dialog to follow.

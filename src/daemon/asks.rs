@@ -35,8 +35,6 @@ type Screen = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 /// How a session is now, and a reply typed into it.
 type StatusOf = Arc<dyn Fn(&str) -> SessionStatus + Send + Sync>;
 type Types = Arc<dyn Fn(&str, &str) -> Result<()> + Send + Sync>;
-/// The repo a session works in (empty: not known).
-type RepoOf = Arc<dyn Fn(&str) -> String + Send + Sync>;
 /// Writes a line in the history.
 type Record = Arc<dyn Fn(crate::history::Entry) + Send + Sync>;
 /// Whether what the user typed in a session (its name, their words) answers
@@ -314,8 +312,6 @@ struct SavedSet {
     created_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     space: Option<String>,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    place: String,
 }
 
 impl Saved {
@@ -390,10 +386,9 @@ pub struct Asks {
     decisions: Arc<std::sync::OnceLock<super::decisions::Decisions>>,
     /// A session's screen as it is now (`hc read`); tests give their own.
     screen: Screen,
-    /// A reply's way into its session, and the repo a session works in; tests give their own.
+    /// A reply's way into its session; tests give their own.
     status_of: StatusOf,
     types: Types,
-    repo_of: RepoOf,
     /// Writes a line in the history (tests keep what it would have been).
     record: Record,
     waits: Waits,
@@ -517,7 +512,6 @@ impl Asks {
             screen: Arc::new(|address: &str| hc::run(&["read", address, "--lines", "60"]).ok().filter(|o| o.code == 0).map(|o| o.stdout)),
             status_of: Arc::new(|address: &str| hc::get(address).map(|t| hc::status_live(&t)).unwrap_or(SessionStatus::Gone)),
             types: Arc::new(type_into),
-            repo_of: Arc::new(|address: &str| hc::get(address).and_then(|t| super::reviews::repo_of_terminal(&t)).map(|p| p.display().to_string()).unwrap_or_default()),
             record: Arc::new(|e: crate::history::Entry| {
                 // Tests never write the history.
                 if !cfg!(test) {
@@ -688,7 +682,7 @@ impl Asks {
         let saved = {
             let i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             Saved {
-                sets: i.sets.iter().map(|s| SavedSet { set: s.clone(), created_ms: s.created_ms, space: s.space.clone(), place: s.place.clone() }).collect(),
+                sets: i.sets.iter().map(|s| SavedSet { set: s.clone(), created_ms: s.created_ms, space: s.space.clone() }).collect(),
                 dismissed: i.dismissed.clone(),
                 replies: i.replies.clone(),
                 noted: i.noted.clone(),
@@ -742,8 +736,6 @@ impl Asks {
             let mut set = s.set;
             set.created_ms = s.created_ms;
             set.space = s.space;
-            // (An older tower didn't keep it: a card its sessions really share stays one.)
-            set.place = if s.place.is_empty() && set.kind == "text" { (self.repo_of)(&set.session) } else { s.place };
             set.state = card::SetState::from_wire(&set.status, set.decision.as_deref(), set.error.as_deref());
             card::sync(&mut set);
             let t = look(&set.session);
@@ -1402,10 +1394,6 @@ impl Asks {
     /// is the same dialog read again). A set being answered isn't replaced:
     /// the answer reads the screen again when its keys are in.
     fn upsert(&self, mut set: QuestionSet) -> QuestionSet {
-        // Where it asks: the same words in another repo are about another thing (`questions::shared_ask`).
-        if set.kind == "text" && set.place.is_empty() {
-            set.place = (self.repo_of)(&set.session);
-        }
         let (new, note, closed) = {
             let mut i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             // Dismissed while the session still shows it: it stays away.
@@ -4246,13 +4234,12 @@ mod tests {
         (a, d, user)
     }
 
-    /// Three sessions end their turns waiting for the same thing: one
-    /// decision with three waiting, one alert, one sentence. It closes when
-    /// they are answered, dismissed, or gone.
+    /// Three sessions end their turns waiting for the same thing: a decision
+    /// each, each said once. One closes when its session is answered,
+    /// dismissed, or gone, and leaves the others alone.
     #[test]
-    fn the_same_wait_from_three_sessions_is_one_decision_said_once() {
-        let (mut a, d, user) = deciding(|| crate::tell::Level::Decisions);
-        a.repo_of = Arc::new(|_: &str| "/w/shop".to_string());
+    fn the_same_wait_from_three_sessions_is_three_decisions_each_said_once() {
+        let (a, d, user) = deciding(|| crate::tell::Level::Decisions);
         let said = || user.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let msg = "PR #1273 is ready. Still waiting on you: merging #1273 into dev.";
         let req = questions::waits_for_user(msg).unwrap();
@@ -4260,35 +4247,28 @@ mod tests {
         let first = a.waiting("tw-d1", "web", None, msg, &req, "", true).unwrap();
         a.waiting("tw-d2", "api", None, msg, &req, "", false).unwrap();
         a.waiting("tw-d3", "sdk", None, msg, &req, "", false).unwrap();
-        assert_eq!(said(), vec![format!("tw-d1: web waits for you: {}", req.trim_end_matches('.'))], "said once, for the first");
+        assert_eq!(said(), [("tw-d1", "web"), ("tw-d2", "api"), ("tw-d3", "sdk")].map(|(t, n)| format!("{t}: {n} waits for you: {}", req.trim_end_matches('.'))));
         let st = a.shared.get();
-        assert_eq!(st.questions.len(), 3, "each session keeps its card");
-        assert_eq!((st.decisions.len(), st.decisions_count), (1, 1), "one decision");
-        let v = &st.decisions[0];
-        assert_eq!((v["kind"].as_str(), v["waiting"].as_u64(), v["count"].as_u64(), v["state"].as_str()), (Some("question"), Some(3), Some(3), Some("open")));
-        assert_eq!((v["title"].as_str(), v["why"].as_str(), v["question_id"].as_str()), (Some(req.as_str()), Some(questions::WAITS), Some(first.id.as_str())));
-        let id = v["id"].as_str().unwrap().to_string();
-        assert_eq!(d.for_question(&first.id), vec![id.clone()]);
+        assert_eq!((st.questions.len(), st.decisions.len(), st.decisions_count), (3, 3, 3));
+        let id = d.for_question(&first.id)[0].clone();
+        let v = st.decisions.iter().find(|v| v["id"] == id.as_str()).unwrap();
+        assert_eq!((v["kind"].as_str(), v["waiting"].as_u64(), v["count"].as_u64(), v["state"].as_str()), (Some("question"), Some(1), Some(1), Some("open")));
+        assert_eq!((v["why"].as_str(), v["question_id"].as_str()), (Some(questions::WAITS), Some(first.id.as_str())));
         // One of them works again, on what the user typed there (its hook says so): two wait.
         a.seen("tw-d1", &json!({}), &SessionStatus::Working);
         a.typed_there("tw-d1", "merged it, go on", crate::history::now_ms());
-        let st = a.shared.get();
-        assert_eq!((st.decisions.len(), st.decisions[0]["waiting"].as_u64(), st.decisions[0]["id"].as_str()), (1, Some(2), Some(id.as_str())));
-        // One is dismissed, the last one's session ends: the decision is over, as answered (one of them was).
+        assert_eq!((a.shared.get().decisions_count, d.get(&id).map(|d| d.state)), (2, Some(crate::decisions::State::Answered)));
+        // One is dismissed, the last one's session ends.
         let second = a.list().into_iter().find(|s| s.session == "tw-d2").unwrap();
+        let two = d.for_question(&second.id)[0].clone();
         a.dismiss(&second.id).unwrap();
-        assert_eq!(a.shared.get().decisions_count, 1);
+        assert_eq!((a.shared.get().decisions_count, d.get(&two).map(|d| d.state)), (1, Some(crate::decisions::State::Dismissed)));
         a.seen("tw-d3", &Value::Null, &SessionStatus::Gone);
         assert_eq!((a.shared.get().decisions.len(), a.shared.get().decisions_count), (0, 0));
-        assert_eq!(d.get(&id).map(|d| d.state), Some(crate::decisions::State::Answered));
         // The same wait later is a new decision, said again.
         a.waiting("tw-d4", "docs", None, msg, &req, "", false).unwrap();
-        assert_eq!(said().len(), 2);
-        assert_ne!(a.shared.get().decisions[0]["id"].as_str(), Some(id.as_str()));
-        // Dismissed, it is over as dismissed.
-        let fourth = a.list().into_iter().find(|s| s.session == "tw-d4").unwrap();
-        a.dismiss(&fourth.id).unwrap();
-        assert_eq!(d.list(None, true)["closed"][0]["state"], "dismissed");
+        assert_eq!(said().len(), 4);
+        assert!(![id, two].contains(&a.shared.get().decisions[0]["id"].as_str().unwrap().to_string()));
     }
 
     /// The same permission asked in two sessions: two decisions, each with the
@@ -5357,9 +5337,9 @@ mod tests {
         assert_eq!(lines(&record, 2).len(), 2);
     }
 
-    /// Asks that type nowhere: what would go into which session, all of them idle, in the repo `repo` says.
+    /// Asks that type nowhere: what would go into which session, all of them idle.
     #[allow(clippy::type_complexity)]
-    fn typing(repo: fn(&str) -> &'static str) -> (Asks, super::super::decisions::Decisions, Arc<Mutex<Vec<String>>>, Arc<Mutex<Vec<(String, String)>>>) {
+    fn typing() -> (Asks, super::super::decisions::Decisions, Arc<Mutex<Vec<String>>>, Arc<Mutex<Vec<(String, String)>>>) {
         let (mut a, d, user) = deciding(|| crate::tell::Level::Decisions);
         let typed = Arc::new(Mutex::new(vec![]));
         let t = typed.clone();
@@ -5368,7 +5348,6 @@ mod tests {
             Ok(())
         });
         a.status_of = Arc::new(|_: &str| SessionStatus::Idle);
-        a.repo_of = Arc::new(move |s: &str| repo(s).to_string());
         (a, d, user, typed)
     }
 
@@ -5415,7 +5394,7 @@ mod tests {
             ("two PRs", "PR #12 is green. Shall I merge it now?", "PR #14 is green. Shall I merge it now?"),
             ("said two sentences before", "PR #12 empties the staging database. It has 40 GB. Shall I go ahead?", "PR #12 empties the production database. It has 40 GB. Shall I go ahead?"),
         ] {
-            let (a, d, user, typed) = typing(|_| "/w/shop");
+            let (a, d, user, typed) = typing();
             turn_ends_on(&a, "tw-y1", staging);
             turn_ends_on(&a, "tw-y2", production);
             let open = cards(&d);
@@ -5435,7 +5414,7 @@ mod tests {
 
     #[test]
     fn two_cards_with_the_same_last_question_say_what_each_is_about() {
-        let (a, d, ..) = typing(|_| "/w/shop");
+        let (a, d, ..) = typing();
         turn_ends_on(&a, "tw-t1", "The staging database is full. Shall I delete the old backups?");
         assert_eq!(cards(&d)[0]["title"], "Shall I delete the old backups?", "alone it is only its question");
         turn_ends_on(&a, "tw-t2", "The production database is full. Shall I delete the old backups?");
@@ -5444,78 +5423,38 @@ mod tests {
         assert_eq!(titles, ["The production database is full. Shall I delete the old backups?", "The staging database is full. Shall I delete the old backups?"]);
     }
 
-    /// The other way round: they really ask the same, so it is one card, said once, and one yes for all.
+    /// The same message word for word, in three sessions: three cards all the same. What is each one's own can stand
+    /// anywhere in it, and the yes goes to every session on a card.
     #[test]
-    fn three_sessions_that_ask_the_same_stay_one_card_and_one_yes_answers_them_all() {
-        for message in ["PR #12 adds the price list. Its checks are green. Shall I merge it into dev?", "PR #12 adds the price list. Still waiting on you: merging #12 into dev."] {
-            // The fourth works in another repo: its #12 is another PR.
-            let (a, d, user, typed) = typing(|s| if s == "tw-s4" { "/w/menu" } else { "/w/shop" });
+    fn the_same_message_in_three_sessions_is_three_cards_and_a_yes_goes_to_one() {
+        for message in [
+            "PR #12 adds the price list. Its checks are green. Shall I merge it into dev?",
+            "I will reset my local database right after it. PR #12 is green. Shall I merge it?",
+            "PR #12 is merged. My test database is still open. Shall I close it now?",
+            "Shall I go ahead?",
+        ] {
+            let (a, d, user, typed) = typing();
             for s in ["tw-s1", "tw-s2", "tw-s3"] {
                 turn_ends_on(&a, s, message);
             }
-            let open = cards(&d);
-            assert_eq!((open.len(), open[0]["waiting"].as_u64(), user.lock().unwrap().len()), (1, Some(3), 1), "{open:?}");
-            // It says for each of them what it asks.
-            for w in open[0]["sessions"].as_array().unwrap() {
-                let asks = w["asks"].as_str().unwrap();
-                assert!(message.contains(asks) && asks.contains(if message.contains('?') { "Its checks are green. Shall I merge it into dev?" } else { "merging #12 into dev" }), "{asks}");
+            for _ in 0..2 {
+                a.publish();
+                let open = cards(&d);
+                assert_eq!((open.len(), user.lock().unwrap().len()), (3, 3), "{message}: {open:?}");
+                assert!(open.iter().all(|c| c["waiting"] == 1), "{message}");
             }
-            turn_ends_on(&a, "tw-s4", message);
-            assert_eq!(cards(&d).len(), 2, "the same words in another repo are its own card");
-            says_yes(&a, &d, open[0]["id"].as_str().unwrap());
-            let mut to: Vec<String> = typed.lock().unwrap().iter().map(|(s, _)| s.clone()).collect();
-            to.sort();
-            assert_eq!(to, ["tw-s1", "tw-s2", "tw-s3"]);
+            let second = cards(&d).into_iter().find(|c| c["sessions"][0]["address"] == "tw-s2").unwrap();
+            says_yes(&a, &d, second["id"].as_str().unwrap());
+            assert_eq!(*typed.lock().unwrap(), [("tw-s2".to_string(), "Yes, go ahead".to_string())], "{message}");
+            let open = |c: &serde_json::Value| d.get(c["id"].as_str().unwrap()).unwrap().state == crate::decisions::State::Open;
+            assert_eq!(cards(&d).iter().filter(|c| open(c)).map(|c| c["sessions"][0]["address"].as_str().unwrap().to_string()).collect::<std::collections::BTreeSet<_>>(), ["tw-s1".to_string(), "tw-s3".to_string()].into(), "{message}: the others still wait");
         }
     }
 
-    /// Its words changed after the card was drawn: looked at again as the answer goes out.
+    /// The brain reads each session's question for itself, in words of its own: two messages that
+    /// only end the same are two cards also when it gives them the same words.
     #[test]
-    fn a_shared_yes_stays_out_of_a_session_whose_repo_or_words_are_others_by_then() {
-        let (a, d, _, typed) = typing(|_| "/w/shop");
-        let message = "PR #12 adds the price list. Shall I merge it into dev?";
-        turn_ends_on(&a, "tw-r1", message);
-        let second = turn_ends_on(&a, "tw-r2", message);
-        let card = cards(&d)[0]["id"].as_str().unwrap().to_string();
-        a.inner.lock().unwrap().sets.iter_mut().find(|s| s.id == second).unwrap().detail = "PR #14 drops the price list. Shall I merge it into dev?".into();
-        let v = says_yes(&a, &d, &card);
-        assert_eq!(typed.lock().unwrap().iter().map(|(s, _)| s.as_str()).collect::<Vec<_>>(), ["tw-r1"]);
-        assert!(v["errors"][0].as_str().unwrap().starts_with("tw-r2: it may ask about something else"), "{v}");
-    }
-
-    /// The repo is kept over a restart, and read again for the cards of a
-    /// tower that didn't keep it: the card stays shared, and nobody is told again.
-    #[test]
-    fn a_shared_card_is_still_shared_after_a_restart() {
-        let dir = tmp("shared-restart");
-        let path = dir.0.join("questions.json");
-        let repo: RepoOf = Arc::new(|_: &str| "/w/shop".to_string());
-        let mut a = stored(&path).0;
-        a.repo_of = repo.clone();
-        let message = "PR #12 adds the price list. Shall I merge it into dev?";
-        for s in ["tw-k1", "tw-k2"] {
-            turn_ends_on(&a, s, message);
-        }
-        let kept = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(kept.matches("\"place\": \"/w/shop\"").count(), 2, "{kept}");
-        for (older, repo) in [(false, Arc::new(|_: &str| String::new()) as RepoOf), (true, repo)] {
-            let mut saved = Saved::load(&path);
-            if older {
-                saved.sets.iter_mut().for_each(|s| s.place.clear());
-            }
-            let (mut b, d, user) = deciding(|| crate::tell::Level::Decisions);
-            b.repo_of = repo;
-            b.restore_from(saved, &mut |_| Terminal::Live { created_ms: None, status: SessionStatus::Idle }, &|_| true, crate::history::now_ms());
-            b.publish();
-            let open = cards(&d);
-            assert_eq!((open.len(), open[0]["waiting"].as_u64(), user.lock().unwrap().len()), (1, Some(2), 0), "an older tower's: {older}, {open:?}");
-        }
-    }
-
-    /// The brain reads each session's question for itself, in words of its own: the same message
-    /// is still one card and one answer; two messages that only end the same are two.
-    #[test]
-    fn what_the_brain_makes_of_it_neither_parts_the_same_question_nor_joins_two() {
+    fn what_the_brain_makes_of_it_joins_no_two() {
         let read = |a: &Asks, session: &str, message: &str, words: &str| {
             let set = QuestionSet { space: Some("Shop".into()), ..questions::text_set(session, session, message, "") };
             let id = a.asked_after(set, false).id;
@@ -5523,26 +5462,9 @@ mod tests {
             a.recommend(&id, &recs, Some("escalate"), "yours", false).unwrap();
             id
         };
-        let sent = |typed: &Arc<Mutex<Vec<(String, String)>>>| {
-            let mut to: Vec<String> = typed.lock().unwrap().iter().map(|(s, _)| s.clone()).collect();
-            to.sort();
-            to
-        };
-        let (a, d, user, typed) = typing(|_| "/w/shop");
-        let message = "PR #12 adds the price list.\n\nShall I merge it into dev?";
-        for (s, words) in [("tw-w1", "Merge PR #12 into dev?"), ("tw-w2", "May the price list go into dev?"), ("tw-w3", "PR #12 into dev now?")] {
-            read(&a, s, message, words);
-        }
-        for _ in 0..2 {
-            a.publish();
-            let open = cards(&d);
-            assert_eq!((open.len(), open[0]["waiting"].as_u64(), user.lock().unwrap().len()), (1, Some(3), 1), "{open:?}");
-        }
-        says_yes(&a, &d, cards(&d)[0]["id"].as_str().unwrap());
-        assert_eq!(sent(&typed), ["tw-w1", "tw-w2", "tw-w3"]);
-
+        let sent = |typed: &Arc<Mutex<Vec<(String, String)>>>| typed.lock().unwrap().iter().map(|(s, _)| s.clone()).collect::<Vec<_>>();
         for words in [None, Some("Run the import script?")] {
-            let (a, d, user, typed) = typing(|_| "/w/shop");
+            let (a, d, user, typed) = typing();
             for (s, base) in [("tw-w4", "staging"), ("tw-w5", "production")] {
                 let message = format!("The {base} database is empty.\n\nShall I run the import script?");
                 match words {
