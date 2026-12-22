@@ -198,11 +198,6 @@ pub struct Panel {
     shown_face: Option<(String, Instant)>,
     /// Where the first screen's sections are (`day`).
     day: day::DayUi,
-    /// That card took another's place by itself (not picked by the user):
-    /// a click right then was meant for the one before (`card`).
-    arrived: bool,
-    /// The user picked the card that shows next.
-    picked: bool,
     /// The open card's answers that are in view, by their number key: the
     /// keys answer no other (`card::marks_view`).
     in_view: card::InView,
@@ -436,9 +431,7 @@ impl Panel {
             shown_open: None,
             shown_face: None,
             merge_face: None,
-            arrived: false,
             day: day::DayUi::default(),
-            picked: false,
             in_view: Default::default(),
             keyed: None,
             receipt_tick: None,

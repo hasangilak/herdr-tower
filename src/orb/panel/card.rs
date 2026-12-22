@@ -793,10 +793,11 @@ impl Panel {
         // One filled button on a card: once something is ticked, that is the one that sends the ticks.
         let ticked = answers.iter().any(|a| a.tick == Some(true));
         for (i, a) in answers.iter().enumerate() {
-            let (d2, press) = (d.clone(), a.press.clone());
+            let (d2, press, ticks) = (d.clone(), a.press.clone(), a.tick.is_some());
             let row = !a.why.is_empty() || a.tick.is_some() || (a.pick && answers.len() > 1 && answers.iter().any(|x| !x.why.is_empty()));
             let el = v_flex()
                 .id(SharedString::from(format!("answer-{}-{i}", d.id)))
+                .debug_selector(|| format!("answer-{}-{i}", d.id))
                 .relative()
                 .child(marks_view(i, &self.in_view))
                 .min_h(px(38.0))
@@ -825,7 +826,12 @@ impl Panel {
                     el.child(div().text_size(px(12.5)).line_height(px(17.0)).when(!a.pick || ticked, |el| el.text_color(g.muted)).map(look::lines(2)).child(a.why.clone()))
                         .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(why.clone()).build(window, cx))
                 })
-                .on_click(cx.listener(move |this, _, _, cx| this.press_answer(&d2, press.clone(), cx)));
+                .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _, cx| {
+                    // Never the second click of a double one, however late it is handled (macOS counts them by when they were made); ticks take each.
+                    if ev.click_count() < 2 || ticks {
+                        this.press_answer(&d2, press.clone(), cx)
+                    }
+                }));
             if row {
                 col = col.child(el.w_full());
             } else {
@@ -843,13 +849,14 @@ impl Panel {
         }
     }
 
-    /// Whether a click on `d`'s card is meant for what it shows. A card that
-    /// only now took another's place takes none, nor one that went on to its
-    /// next question or its merge's last step: the second click of a double
-    /// one was meant for what stood there before.
+    /// Whether a click on `d`'s card is meant for what it shows. In its first
+    /// half second a card takes none, however it came: in another's place,
+    /// picked from the rest, back by Undo, or gone on to its next question or
+    /// its merge's last step. The second click of a double one was meant for
+    /// what stood there before.
     fn takes_click(&mut self, d: &Decision, cx: &mut Context<Self>) -> bool {
         let fresh = self.shown_face.as_ref().is_some_and(|(_, since)| !super::home::settled(since.elapsed().as_millis() as u64));
-        !(fresh && self.arrived) && self.as_drawn(&d.id, cx)
+        !fresh && self.as_drawn(&d.id, cx)
     }
 
     /// The open card `id` still offers what was drawn of it.
@@ -1178,8 +1185,6 @@ impl Panel {
         let face = open.as_ref().map(|d| self.offer_of(d, cx));
         self.in_view.borrow_mut().clear();
         if self.shown_face.as_ref().map(|(f, _)| f) != face.as_ref() {
-            // It took another's place by itself, or was picked by the user.
-            self.arrived = !std::mem::take(&mut self.picked);
             self.shown_face = face.map(|f| (f, std::time::Instant::now()));
         }
         let Some(d) = open else {
@@ -1227,6 +1232,7 @@ impl Panel {
                 rows = rows.child(
                     v_flex()
                         .id(SharedString::from(format!("queue-{id}")))
+                        .debug_selector(|| format!("queue-{id}"))
                         .w_full()
                         .px(px(14.0))
                         .py(px(8.0))
@@ -1267,7 +1273,6 @@ impl Panel {
 
     /// Picked from the rest: it is the card showing, at once.
     fn pick_card(&mut self, id: &str, cx: &mut Context<Self>) {
-        self.picked = true;
         self.day.to_top();
         self.pick(id, cx);
     }
@@ -1345,17 +1350,12 @@ impl Panel {
 
     /// Undo on the last answer: nothing is sent, and its card is back.
     pub(super) fn undo_answer(&mut self, id: &str, cx: &mut Context<Self>) {
-        let back = self.tower.update(cx, |t, cx| {
-            let back = t.deck.take_back(id);
-            if back {
+        self.tower.update(cx, |t, cx| {
+            if t.deck.take_back(id) {
                 t.acts.sent.remove(id);
             }
             cx.notify();
-            back
         });
-        if back {
-            self.picked = true;
-        }
         cx.notify();
     }
 }

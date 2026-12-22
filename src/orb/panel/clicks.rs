@@ -1,5 +1,5 @@
-//! Real clicks on a drawn panel: what a double click on a merge card, or on
-//! its row in the queue, does. Nothing leaves the test: `gh`, the socket and
+//! Real clicks on a drawn panel: what a double click on a card, or on its
+//! row in the queue, does. Nothing leaves the test: `gh`, the socket and
 //! the user's files are the test run's own (`config::state_dir`,
 //! `prs::gh_bin`).
 
@@ -56,8 +56,12 @@ fn merge(prs: &[u64]) -> Value {
 
 /// A card that stands before it in the queue.
 fn before_it() -> Value {
+    question("d1")
+}
+
+fn question(id: &str) -> Value {
     let now = crate::history::now_ms();
-    json!({ "id": "d1", "key": "raise:d1", "kind": "choice", "space": "shop", "sessions": [], "waiting": 1, "title": "Which logo?", "why": "design",
+    json!({ "id": id, "key": format!("raise:{id}"), "kind": "choice", "space": "shop", "sessions": [], "waiting": 1, "title": "Which logo?", "why": "design",
         "options": [{ "label": "The blue one", "why": "", "pick": true }, { "label": "The red one", "why": "" }], "prs": [], "first_ms": now - 90_000, "last_ms": now, "count": 1, "state": "open" })
 }
 
@@ -154,6 +158,11 @@ impl Win<'_> {
         })
     }
 
+    /// Card `id` was answered: its answer is on its way (the new card).
+    fn answered(&mut self, id: &str) -> bool {
+        self.panel.read_with(self.cx, |p, cx| p.tower.read(cx).acts.sent.contains(id))
+    }
+
     /// `state.json` and `prs.json` changed.
     fn now_has(&mut self, cards: Vec<Value>, prs: Vec<Value>) {
         write(&self.dir, cards, prs);
@@ -203,6 +212,16 @@ fn quick_clicks(cx: &mut TestAppContext, look: Choice, full: bool) {
 }
 
 #[gpui::test]
+fn quick_clicks_on_a_failing_pr_merge_nothing(cx: &mut TestAppContext) {
+    quick_clicks(cx, Choice::Night, false);
+}
+
+#[gpui::test]
+fn quick_clicks_merge_nothing_in_the_full_window(cx: &mut TestAppContext) {
+    quick_clicks(cx, Choice::Night, true);
+}
+
+#[gpui::test]
 fn quick_clicks_merge_nothing_as_before(cx: &mut TestAppContext) {
     quick_clicks(cx, Choice::Before, false);
 }
@@ -234,6 +253,21 @@ fn row_twice(cx: &mut TestAppContext, look: Choice, full: bool, base: &str, chec
 }
 
 #[gpui::test]
+fn a_double_click_on_its_row_merges_nothing_into_dev(cx: &mut TestAppContext) {
+    row_twice(cx, Choice::Night, false, "dev", "passing", None);
+}
+
+#[gpui::test]
+fn a_double_click_on_its_row_merges_nothing_in_the_full_window(cx: &mut TestAppContext) {
+    row_twice(cx, Choice::Night, true, "dev", "passing", None);
+}
+
+#[gpui::test]
+fn a_double_click_on_its_row_answers_no_question_left_open(cx: &mut TestAppContext) {
+    row_twice(cx, Choice::Night, false, "main", "failing", Some(Step::Confirm));
+}
+
+#[gpui::test]
 fn a_double_click_on_its_row_answers_no_question_left_open_as_before(cx: &mut TestAppContext) {
     row_twice(cx, Choice::Before, false, "main", "failing", Some(Step::Override));
 }
@@ -252,6 +286,11 @@ fn hung(cx: &mut TestAppContext, look: Choice, step: Option<Step>) {
     let b = w.button();
     w.click(b, 2, 0);
     assert!(!w.merges(), "{look:?}: merged by a double click while the window hung");
+}
+
+#[gpui::test]
+fn a_double_click_merges_nothing_when_the_window_hangs(cx: &mut TestAppContext) {
+    hung(cx, Choice::Night, None);
 }
 
 #[gpui::test]
@@ -281,4 +320,46 @@ fn a_question_that_grew_takes_no_yes_at_once_as_before(cx: &mut TestAppContext) 
     let b = w.button();
     w.click(b, 1, 0);
     assert!(w.merges(), "its button is dead");
+}
+
+/// Every card is as careful as a merge's: a question, a permission.
+fn row_of_a_question_twice(cx: &mut TestAppContext, full: bool) {
+    let mut w = Win::open(cx, "question", Choice::Night, full, vec![question("d1"), question("d2")], vec![]);
+    wait(READ);
+    let row = w.place("queue-d2");
+    let at = Instant::now();
+    w.click(row, 1, 0);
+    let b = w.place("answer-d2-0");
+    for n in [2, 1] {
+        w.click(b, n, 0);
+        if n == 1 && stalled(at) {
+            return;
+        }
+        assert!(!w.answered("d2"), "click {n} right behind the row's answered it");
+    }
+    wait(READ);
+    let b = w.place("answer-d2-0");
+    w.click(b, 1, 0);
+    assert!(w.answered("d2"), "its answer is dead");
+}
+
+#[gpui::test]
+fn a_double_click_on_a_questions_row_answers_nothing(cx: &mut TestAppContext) {
+    row_of_a_question_twice(cx, false);
+}
+
+#[gpui::test]
+fn a_double_click_on_a_questions_row_answers_nothing_in_the_full_window(cx: &mut TestAppContext) {
+    row_of_a_question_twice(cx, true);
+}
+
+#[gpui::test]
+fn one_double_click_answers_one_card_when_the_window_hangs(cx: &mut TestAppContext) {
+    let mut w = Win::open(cx, "one", Choice::Night, false, vec![question("d1"), question("d2")], vec![]);
+    wait(READ);
+    let b = w.place("answer-d1-0");
+    w.click(b, 1, READ);
+    let next = w.place("answer-d2-0");
+    w.click(next, 2, 0);
+    assert_eq!((w.answered("d1"), w.answered("d2")), (true, false));
 }
