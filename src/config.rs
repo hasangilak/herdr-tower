@@ -30,9 +30,15 @@ pub fn state_dir() -> PathBuf {
 }
 
 /// Under test, a folder of the test run's own: no test reads or writes the
-/// user's files, and none reaches the running tower's socket.
+/// user's files, and none reaches the running tower's socket. It begins
+/// empty: an earlier run may have had the same process id.
 pub fn tests_own(name: &str) -> Option<PathBuf> {
-    cfg!(test).then(|| std::env::temp_dir().join(format!("herder-tower-test-{}", std::process::id())).join(name))
+    static EMPTIED: std::sync::Once = std::sync::Once::new();
+    cfg!(test).then(|| {
+        let dir = std::env::temp_dir().join(format!("herder-tower-test-{}", std::process::id()));
+        EMPTIED.call_once(|| drop(std::fs::remove_dir_all(&dir)));
+        dir.join(name)
+    })
 }
 
 /// The folder the Herdr mod watches. Only `state.json` lives here, so the
