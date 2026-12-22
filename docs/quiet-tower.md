@@ -2519,13 +2519,28 @@ before it agrees: `tower review flag <pr> <kind> <word> "<why>"`:
 | Word | What it says | Then |
 |---|---|---|
 | `clear` | the change doesn't do that | it holds nothing |
-| `checked` (auth, security, what a plan put on the escalate list in words the tower doesn't know) | it does, and the reviewer looked at that change itself, naming the files or functions it checked | it holds nothing |
+| `checked` (auth, security) | it does, and the reviewer looked at that change itself, naming the files or functions it checked | it holds nothing |
+| `checked` (`escalate`: what a plan put on the escalate list in words the tower doesn't know) | each item, with a line of its own | it holds nothing |
 | `dev-only` (infrastructure, deploy) | it does, and what the merge starts changes nothing outside dev | it holds nothing |
 | `real` | it does | the user's |
 
 A migration, secrets, money and deleted data have only `clear` and `real`
 (`into_dev::vouch`). A word that vouches takes its reason: too short a one,
 or `checked` without naming any code, is refused.
+
+**The plan's escalate list.** The planner wanted a decision on each item. One
+that names a kind the tower knows counts as that kind, under every kind it
+names (`prscore::declared_kinds`, with more words than a title is searched
+for: price, cost, paid, delete, remove, token), and money, deleting, secrets
+and a migration are then the user's whatever the reviewer says. Any other
+item is the reviewer's to judge, and only into dev: it writes one line per
+item, after the item's words, on why the merge is none of money, customers,
+data, access or law (`into_dev::Line`). An item without its line, a line that
+says nothing or one in doubt ("probably", "not sure") is refused, and an item
+the plan got later has none: the user's. The lines are in the ruling, in the
+reviewer's approval on the PR, among the merge's warnings and in the record
+of the merge. The score keeps the whole list (`Score::escalate`) for a merge
+further than dev, where each item counts again.
 
 **Breaking changes.** What the search by name found, or a plan declares, is
 ruled on by running the code that uses it: `tower impact <pr> clean "<what

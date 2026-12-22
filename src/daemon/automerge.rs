@@ -1606,7 +1606,8 @@ pub(super) mod tests {
             p.rulings.push(into_dev::Ruling { kind: kind.into(), real, reason: "as the diff shows".into(), by: "t9".into(), sha: "h1".into(), at_ms: 1, ..Default::default() });
             p
         };
-        for kind in ["migration", "secrets", "money", "data", "infrastructure", "deploy", "auth", "security", "escalate"] {
+        // (What a plan escalates in unknown words is ruled on item by item: a_reviewer_lets_an_escalated_item_through….)
+        for kind in ["migration", "secrets", "money", "data", "infrastructure", "deploy", "auth", "security"] {
             assert!(matches!(prscore::auto_path(&ruled(pr(kind, into_dev::WORD), kind, true), true), Path::Yours(_)), "{kind}, real");
             assert_eq!(prscore::auto_path(&ruled(pr(kind, into_dev::WORD), kind, false), true), Path::Ready, "{kind}, cleared");
             // What its plan declares: a migration, secrets, money and deleted data are no guess to clear.
@@ -4208,19 +4209,117 @@ pub(super) mod tests {
             let s = plan(&items, migration);
             assert!(s.flags.len() == 1 && items.iter().all(|i| s.reasons[0].contains(i)), "{:?}", s.reasons);
         }
-        // One in words the tower doesn't know is its reviewer's to judge, who is told what to look for.
-        let s = plan(&["raises the price of the Pro plan", "sends an email to every customer"], false);
-        assert_eq!(s.flags, ["escalate"]);
+        // Words only a plan's item is searched for: a title that says them flags nothing.
+        for (item, kind) in [("raises the price of the Pro plan", "money"), ("a live test that costs about 5 euros", "money"), ("removes orders older than a year", "data"), ("new tokens for the partner", "secrets")] {
+            let s = plan(&[item], false);
+            assert_eq!(s.flags, [kind], "{item}");
+            assert_eq!(prscore::real_score(item, &[]).flags, Vec::<String>::new(), "{item}, as a title");
+            for clear in [true, false] {
+                assert!(matches!(rule(&s, clear), Path::Yours(_)), "{item}, cleared: {clear}");
+            }
+        }
+    }
+
+    /// A PR whose plan put `items` on its escalate list, agreed on, into `base`.
+    fn escalated(tag: &str, items: &[&str], base: &str) -> (Prs, String) {
+        let (_, prs, k) = ready(tag, 12, &["src/Cart.tsx"]);
+        let s = prscore::score(&prscore::Evidence { title: "Orders".into(), escalate: items.iter().map(|x| x.to_string()).collect(), ..Default::default() });
         prs.change(&k, |p| {
             p.score = Some(prscore::Score { sha: p.head_sha.clone(), ..s.clone() });
             p.rulings.clear();
+            p.base = base.into();
+            p.review.as_mut().unwrap().base = base.into();
             true
         });
+        (prs, k)
+    }
+
+    const FONT: &str = "a new font licence: the font is free for any use, and nobody outside sees dev";
+    const MAIL: &str = "sends an email to every customer: only the template changes here, the job that sends it is off on dev";
+
+    /// (Edge 1.) Into dev the reviewer's word is enough. Into main it decides
+    /// nothing, and the PR still carries every item of the list, for whoever judges that merge.
+    #[test]
+    fn an_escalated_item_a_reviewer_let_through_is_the_users_again_beyond_dev() {
+        let items = ["a new font licence", "raises the price of the Pro plan"];
+        for (base, goes) in [("dev", true), ("main", false), ("prod", false)] {
+            let (prs, k) = escalated(&format!("edge-base-{base}"), &items[..1], base);
+            prs.rule(&k, &format!("escalate checked {FONT}"), "t9").unwrap();
+            assert_eq!(auto_path(&prs.get(&k).unwrap(), true) == Path::Ready, goes, "into {base}");
+        }
+        let (prs, k) = escalated("edge-items", &items, "dev");
+        prs.rule(&k, &format!("escalate checked {FONT}"), "t9").unwrap();
+        assert_eq!(prs.get(&k).unwrap().score.unwrap().escalate, items);
+        // Read again at a later commit: the items stay with it.
+        let s = prs.get(&k).unwrap().score.unwrap();
+        assert_eq!(prscore::combine(Some(&s), &prscore::real_score("Orders", &["src/a.ts".into()]), "h2").escalate, items);
+    }
+
+    /// (Edge 2.) A line for each item, by its words, that says why; in doubt
+    /// it is the user's. The lines are on the PR and in the merge's record.
+    #[test]
+    fn a_reviewer_lets_an_escalated_item_through_only_with_a_line_of_its_own() {
+        let (prs, k) = escalated("edge-lines", &["a new font licence", "sends an email to every customer"], "dev");
+        let path = || auto_path(&prs.get(&k).unwrap(), true);
         let task = into_dev::rule_lines(&prs.get(&k).unwrap(), "tower");
-        for word in ["raises the price of the Pro plan", "every customer", "money and prices", "about customers", "about deleting", "it is real"] {
+        for word in ["a new font licence: <why", "sends an email to every customer: <why", "money, customers, data, access, law", "in doubt", "approval on the PR"] {
             assert!(task.contains(word), "{word}: {task}");
         }
-        assert_eq!(rule(&s, false), Path::Ready);
+        for (said, why) in [
+            (FONT.to_string(), "no line on \u{201c}sends an email to every customer\u{201d}"),
+            ("I looked at both and neither is a problem for dev".into(), "no line on"),
+            (format!("{FONT} | sends an email to every customer: fine"), "doesn't say why"),
+            (format!("{FONT} | sends an email to every customer: probably only the template, the job is off"), "in doubt it is the user's"),
+        ] {
+            for word in ["checked", "clear"] {
+                let e = prs.rule(&k, &format!("escalate {word} {said}"), "t9").unwrap_err().to_string();
+                assert!(e.contains(why) && e.contains("escalate real"), "{e}");
+                assert!(matches!(path(), Path::Yours(_)), "{said}");
+            }
+        }
+        for sep in [" | ", "; ", "\n"] {
+            prs.rule(&k, &format!("escalate checked {MAIL}{sep}{}", FONT.replace("a new font licence", "\u{201c}A new font licence\u{201d}")), "t9").unwrap();
+            assert_eq!(path(), Path::Ready);
+        }
+        let pr = prs.get(&k).unwrap();
+        let (warnings, record) = (crate::prs::gate(&pr).warnings.join("\n"), merged_why(&pr));
+        for line in [FONT, MAIL] {
+            let (item, why) = line.split_once(": ").unwrap();
+            assert!(pr.rulings[0].lines.contains(&into_dev::Line { item: item.into(), why: why.into() }), "{:?}", pr.rulings);
+            for place in [&warnings, &record] {
+                assert!(place.contains(item) && place.contains(why), "{place}");
+            }
+        }
+        // The plan was changed and brings one more: nobody has a line on it.
+        prs.change(&k, |p| {
+            p.score.as_mut().unwrap().escalate.push("a new partner sees the roadmap".into());
+            true
+        });
+        assert!(matches!(path(), Path::Yours(w) if w.contains("no line on \u{201c}a new partner sees the roadmap\u{201d}")));
+        // Kept before the items were: nobody can have a line on them.
+        prs.change(&k, |p| {
+            p.score.as_mut().unwrap().escalate.clear();
+            true
+        });
+        assert!(matches!(path(), Path::Yours(_)) && prs.rule(&k, &format!("escalate checked {FONT}"), "t9").is_err());
+    }
+
+    /// (Edge 3.) What the tower knows (money, prices, deleting, secrets, a
+    /// migration) never reaches the reviewer's judgement, alone or beside an item that does.
+    #[test]
+    fn an_escalated_item_in_words_the_tower_knows_is_the_users_whatever_its_reviewer_says() {
+        for (item, kind) in [("raises the price of the Pro plan", "money"), ("charges cards in live mode", "money"), ("deletes the old carts", "data"), ("a new api key for the partner", "secrets"), ("a backfill of the totals", "migration")] {
+            for items in [vec![item], vec!["a new font licence", item]] {
+                let (prs, k) = escalated(&format!("edge-known-{kind}-{}-{}", item.len(), items.len()), &items, "dev");
+                let asked = into_dev::rule_lines(&prs.get(&k).unwrap(), "tower");
+                assert!(!asked.contains(item), "its reviewer isn't asked: {asked}");
+                let _ = prs.rule(&k, &format!("escalate checked {FONT} | {item}: it changes nothing for anybody outside dev"), "t9");
+                for word in ["clear", "checked", "dev-only"] {
+                    assert!(prs.rule(&k, &format!("{kind} {word} I read handler() in src/orders/job.ts, it changes nothing outside dev"), "t9").is_err(), "{item}: {word}");
+                }
+                assert!(matches!(auto_path(&prs.get(&k).unwrap(), true), Path::Yours(w) if w.contains(item)), "{item}");
+            }
+        }
     }
 
     /// What the phone gets of a PR that waits: it reads the merge's warnings, not every field.

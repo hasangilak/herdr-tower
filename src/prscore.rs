@@ -83,9 +83,27 @@ pub struct Score {
     /// None for a score from before that was kept.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub from: BTreeMap<String, String>,
+    /// What its plan put on the escalate list, item by item, whatever kinds
+    /// they count under: a merge further than dev asks about each again.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub escalate: Vec<String>,
 }
 
 impl Score {
+    /// The items of its plan's escalate list that are its reviewer's to
+    /// judge: those in words the tower doesn't know.
+    pub fn judged(&self) -> Vec<&str> {
+        self.escalate.iter().map(String::as_str).filter(|x| declared_kinds(x).is_empty()).collect()
+    }
+
+    fn escalates(&mut self, items: &[String]) {
+        for x in items.iter().map(|x| x.trim()).filter(|x| !x.is_empty()) {
+            if !self.escalate.iter().any(|i| i == x) {
+                self.escalate.push(x.to_string());
+            }
+        }
+    }
+
     /// "Needs review" or "Low risk", for a badge.
     pub fn word(&self) -> &'static str {
         if self.needs_review { "Needs review" } else { "Low risk" }
@@ -756,6 +774,37 @@ pub fn file_kind(path: &str) -> Option<&'static str> {
     None
 }
 
+/// More words for an item of a plan's escalate list. In a title they would
+/// say too much ("the price tag component"); here the planner has called for
+/// a decision already, and a word too many only leaves it with the user.
+const DECLARED: &[(&str, &[&str])] = &[
+    (
+        "money",
+        &[
+            "money", "price", "prices", "priced", "cost", "costs", "costing", "charge", "charges", "charged", "charging", "fee", "fees", "pay", "pays", "paid", "paying", "payout", "payouts",
+            "spend", "spends", "spending", "discount", "discounts", "tax", "taxes", "vat",
+        ],
+    ),
+    (
+        "data",
+        &["delete", "deletes", "deleted", "deleting", "deletion", "erase", "erases", "erased", "erasing", "remove", "removes", "removed", "removing", "removal"],
+    ),
+    ("secrets", &["token", "tokens", "certificate", "certificates"]),
+    ("migration", &["schema"]),
+];
+
+/// The kinds an item of a plan's escalate list names; none: words the tower doesn't know.
+fn declared_kinds(item: &str) -> Vec<&'static str> {
+    let mut kinds: Vec<&'static str> = word_hits(item).into_iter().map(|(k, _)| k).collect();
+    let ws = tokens(item);
+    for (k, words) in DECLARED {
+        if !kinds.contains(k) && spoken(&ws, words).is_some() {
+            kinds.push(k);
+        }
+    }
+    kinds
+}
+
 /// Everything found in `e`, one reason per kind (the planner's own word
 /// first, then the files, then the words), heaviest first: (kind, reason,
 /// where it comes from: `crate::into_dev::source_of`).
@@ -799,11 +848,11 @@ pub fn hits(e: &Evidence) -> Vec<(&'static str, String, &'static str)> {
     }
     // Each item under every kind it names: its reviewer may let one of them through.
     for x in e.escalate.iter().map(|x| x.trim()).filter(|x| !x.is_empty()) {
-        let kinds = word_hits(x);
+        let kinds = declared_kinds(x);
         if kinds.is_empty() {
             add("escalate", x.to_string(), PLAN);
         }
-        for (k, _) in kinds {
+        for k in kinds {
             add(k, x.to_string(), PLAN);
         }
     }
@@ -828,7 +877,9 @@ pub fn score(e: &Evidence) -> Score {
     let flags: Vec<String> = found.iter().map(|(k, ..)| k.to_string()).collect();
     let from = found.iter().map(|(k, _, f)| (k.to_string(), f.to_string())).collect();
     let line = if reasons.is_empty() { LOW_LINE.to_string() } else { format!("Needs review: {}", reasons_line(&reasons)) };
-    Score { needs_review: !reasons.is_empty(), line, reasons, flags, from, ..Default::default() }
+    let mut s = Score { needs_review: !reasons.is_empty(), line, reasons, flags, from, ..Default::default() };
+    s.escalates(&e.escalate);
+    s
 }
 
 /// The first two reasons, and how many more.
@@ -948,6 +999,7 @@ pub fn say_gone(s: &mut Score, real: &Score) {
 /// and who depends on what it changes): every reason of both.
 pub fn union(a: &Score, b: &Score) -> Score {
     let mut s = a.clone();
+    s.escalates(&b.escalate);
     for (k, r) in b.flags.iter().zip(&b.reasons) {
         if !s.flags.contains(k) {
             s.flags.push(k.clone());

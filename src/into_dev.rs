@@ -18,7 +18,9 @@
 //!   does and may go in: an auth change it `checked` itself, naming what; an
 //!   infrastructure or deploy change whose merge is `dev-only` (`vouch`).
 //!   A migration, secrets, money and deleted data have no such third answer,
-//!   and one of those the plan declares is no guess to clear.
+//!   and one of those the plan declares is no guess to clear. An item of the
+//!   plan's escalate list in words the tower doesn't know is the reviewer's,
+//!   with a line of its own (`Line`): an item without one is the user's.
 //! - **Breaks** (`Stand::With`, `group`): the reviewer says that nothing that
 //!   uses it breaks (`tower impact <pr> clean`), or nothing does once other
 //!   PRs are in (`tower impact <pr> adapted --by <pr>`): the tower merges
@@ -53,12 +55,26 @@ pub struct Ruling {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub vouched: String,
     pub reason: String,
+    /// Its line on each item of the plan's escalate list (`escalate` only).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub lines: Vec<Line>,
     /// The reviewer's address.
     pub by: String,
     /// The head commit it was made at: it counts at that one only.
     pub sha: String,
     pub at_ms: u64,
 }
+
+/// Why an item of a plan's escalate list isn't the user's, by the PR's reviewer.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Line {
+    pub item: String,
+    pub why: String,
+}
+
+/// What none of those items may be about, as the reviewer is told.
+pub const NONE_OF: &str = "money, customers, data, access, law";
 
 /// The user said to wait with a PR's merge: it stands until they say go.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -214,6 +230,20 @@ fn stand(pr: &Pr, kind: &str, reason: &str, from: &str) -> Stand {
     if kind == prscore::UNLISTED {
         return Stand::Users(reason.to_string());
     }
+    // What its plan put on the escalate list in words the tower doesn't know: item by item. One
+    // its reviewer has no line on is the user's, also when a later look at the plan brought it.
+    if kind == "escalate" {
+        let items = pr.score.as_ref().map(|s| s.judged()).unwrap_or_default();
+        return match ruling(pr, kind) {
+            _ if items.is_empty() => Stand::Users(format!("{reason}, from before its items were kept one by one")),
+            None => Stand::Unruled(reason.to_string()),
+            Some(r) if r.real && r.vouched != CHECKED => Stand::Users(format!("{reason}, confirmed by its reviewer: {}", r.reason)),
+            Some(r) => match items.iter().find(|i| !r.lines.iter().any(|l| l.item == **i)) {
+                Some(i) => Stand::Users(format!("{reason}; its reviewer has no line on \u{201c}{i}\u{201d}")),
+                None => Stand::Free(r.reason.clone()),
+            },
+        };
+    }
     // A break is ruled on by compiling or running the code that uses it (`tower impact`), one its
     // plan declares too: one that was found stands until somebody other than the PR's own session
     // finds none at its head (its fix, or everything that uses it is adapted), or names the PRs
@@ -276,22 +306,94 @@ pub fn to_rule(pr: &Pr) -> Vec<(String, String)> {
 /// What the reviewer of `pr` said of each flag that holds nothing any more,
 /// for the merge's word: ("its reviewer checked the auth change", why).
 pub fn cleared(pr: &Pr) -> Vec<(String, String)> {
+    let lines = |k: &str| ruling(pr, k).map(|r| r.lines.as_slice()).unwrap_or(&[]);
     stands(pr)
         .into_iter()
-        .filter_map(|(k, s)| match s {
+        .flat_map(|(k, s)| match s {
+            // Each item with its line.
+            Stand::Free(_) if !lines(&k).is_empty() => lines(&k).iter().map(|l| (format!("its reviewer on \u{201c}{}\u{201d}, from its plan's escalate list", l.item), l.why.clone())).collect(),
             Stand::Free(why) if !why.is_empty() => {
                 let said = match ruling(pr, &k).filter(|r| r.real).map(|r| r.vouched.as_str()) {
-                    Some(CHECKED) if k == "escalate" => "its reviewer checked what its plan put on the escalate list".to_string(),
                     Some(CHECKED) => format!("its reviewer checked the {k} change itself"),
                     Some(DEV_ONLY) => format!("its reviewer found that its {k} change stays in dev"),
                     _ => format!("its reviewer cleared {k}"),
                 };
-                Some((said, why))
+                vec![(said, why)]
             }
-            Stand::With(prs, why) => Some((format!("it goes in with {}", prs.join(" and ")), why)),
-            _ => None,
+            Stand::With(prs, why) => vec![(format!("it goes in with {}", prs.join(" and ")), why)],
+            _ => vec![],
         })
         .collect()
+}
+
+/// How the reviewer of `pr` rules on one of its flags: `rule_how`, and for
+/// the plan's escalate list a line to fill in for each item.
+pub fn how(pr: &Pr, kind: &str, tower: &str) -> String {
+    let key = pr.key();
+    if kind != "escalate" {
+        return rule_how(&key, kind, tower);
+    }
+    // (As it can stand between double quotes in a shell; read back by its words alone.)
+    let plain = |x: &str| x.chars().map(|c| if matches!(c, '"' | '`' | '$' | '\\' | '!' | '\n') { ' ' } else { c }).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ");
+    let items = pr.score.as_ref().map(|s| s.judged()).unwrap_or_default();
+    let lines = items.iter().map(|i| format!("{}: <why it is none of these>", plain(i))).collect::<Vec<_>>().join(" | ");
+    format!("{tower} review flag {key} escalate checked \"{lines}\" (or clear, the same way, when the diff doesn't do it), or: {tower} review flag {key} escalate real \"<which one, and why>\"")
+}
+
+/// The reviewer's line on each of `items` in `text`: "<the item's words>:
+/// <why>", one after the other. Err: what is missing.
+fn lines_of(items: &[&str], text: &str) -> Result<Vec<Line>> {
+    // Its words, each with where it ends.
+    let mut words: Vec<(String, usize, usize)> = vec![];
+    for (i, c) in text.char_indices() {
+        match words.last_mut() {
+            Some((w, _, end)) if c.is_alphanumeric() && *end == i => {
+                w.extend(c.to_lowercase());
+                *end = i + c.len_utf8();
+            }
+            _ if c.is_alphanumeric() => words.push((c.to_lowercase().collect(), i, i + c.len_utf8())),
+            _ => {}
+        }
+    }
+    let names = |x: &str| x.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect::<Vec<_>>();
+    let mut by_length: Vec<&str> = items.to_vec();
+    by_length.sort_by_key(|x| std::cmp::Reverse(names(x).len()));
+    // Where each item is named, with a colon after it: (the item, from, to). The longest
+    // first: "a licence" isn't named by "a new font licence: …".
+    let mut at: Vec<(&str, usize, usize)> = vec![];
+    for item in by_length {
+        let want = names(item);
+        let found = (0..(words.len() + 1).saturating_sub(want.len())).filter(|_| !want.is_empty()).find_map(|i| {
+            let here = &words[i..i + want.len()];
+            let (from, to) = (here[0].1, here[want.len() - 1].2);
+            let colon = text[to..].char_indices().find(|(_, c)| !(c.is_whitespace() || matches!(c, '"' | '\'' | '\u{201c}' | '\u{201d}' | '`' | ')' | '.')))?;
+            (here.iter().map(|w| &w.0).eq(want.iter()) && colon.1 == ':' && !at.iter().any(|(_, a, b)| from < *b && to > *a)).then_some((from, to + colon.0 + 1))
+        });
+        let Some((from, to)) = found else { bail!("there is no line on \u{201c}{item}\u{201d}") };
+        at.push((item, from, to));
+    }
+    at.sort_by_key(|(_, from, _)| *from);
+    let mut out = vec![];
+    for (i, (item, _, to)) in at.iter().enumerate() {
+        let end = at.get(i + 1).map_or(text.len(), |(_, from, _)| *from);
+        let why = text[*to..end.max(*to)].trim_matches(|c: char| c.is_whitespace() || matches!(c, '|' | ';' | ',' | '-' | '"' | '\u{201c}' | '\u{201d}'));
+        if why.split_whitespace().count() < 5 {
+            bail!("the line on \u{201c}{item}\u{201d} doesn't say why it is none of these: {NONE_OF}");
+        }
+        if let Some(w) = doubt(why) {
+            bail!("the line on \u{201c}{item}\u{201d} says {w:?}: in doubt it is the user's, so it is real");
+        }
+        out.push(Line { item: item.to_string(), why: why.chars().take(300).collect() });
+    }
+    Ok(out)
+}
+
+/// The words of somebody who isn't sure.
+fn doubt(why: &str) -> Option<&'static str> {
+    let said = format!(" {} ", why.to_lowercase().split(|c: char| !(c.is_alphanumeric() || c == '\'')).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" "));
+    ["not sure", "unsure", "unclear", "not clear", "in doubt", "probably", "presumably", "maybe", "perhaps", "i think", "i guess", "i assume", "seems", "can't tell", "cannot tell", "don't know", "should be fine"]
+        .into_iter()
+        .find(|w| said.contains(&format!(" {w} ")))
 }
 
 /// How the reviewer rules on one: the command, for its instructions and a refused agreement.
@@ -302,7 +404,6 @@ pub fn rule_how(key: &str, kind: &str, tower: &str) -> String {
         );
     }
     match vouch(kind) {
-        Some(CHECKED) if kind == "escalate" => format!("{tower} review flag {key} escalate clear|checked|real \"<why, from the diff>\""),
         Some(CHECKED) => format!("{tower} review flag {key} {kind} clear|checked|real \"<what it lets whom do now, and the files and functions you checked>\""),
         Some(v) => format!("{tower} review flag {key} {kind} clear|{v}|real \"<what the merge itself starts and changes>\""),
         None => format!("{tower} review flag {key} {kind} clear|real \"<why, from the diff>\""),
@@ -320,9 +421,12 @@ pub fn rule_lines(pr: &Pr, tower: &str) -> String {
 - clear: it doesn't do that. A word in a title, a test, a doc or a tool nobody deploys isn't it.\n\
 - real: it does, and the user decides the merge. Always for a migration, secrets or how one is kept, money, and deleting data.\n",
     );
-    let has = |v: &str| open.iter().any(|(k, _)| vouch(k) == Some(v));
+    let has = |v: &str| open.iter().any(|(k, _)| k != "escalate" && vouch(k) == Some(v));
     if has(CHECKED) {
-        s += "- checked (auth, security): it does, and you looked at that change itself: who may do what before and after it, and what stops everyone else. Name the files and functions you checked. For what its plan put on the escalate list: you checked that its merge into dev touches no secrets, spends no money, deletes no data and changes nothing outside dev. The tower doesn't know what such an item means, so say for each one, by name, what the merge does about money and prices, about customers, and about deleting: where it does any of these, it is real. The tower then merges it.\n";
+        s += "- checked (auth, security): it does, and you looked at that change itself: who may do what before and after it, and what stops everyone else. Name the files and functions you checked. The tower then merges it.\n";
+    }
+    if open.iter().any(|(k, _)| k == "escalate") {
+        s += &format!("- the plan's escalate list (escalate): the planner wanted a decision on these, and the tower doesn't know what they mean. Look at each, and say in one line of its own, after the item's words, why its merge into dev is none of these: {NONE_OF}. One that is any of them, or that you are in doubt about, makes it real, and an item without its line is the user's too. Put the same lines into your approval on the PR.\n");
     }
     if has(DEV_ONLY) {
         s += "- dev-only (infrastructure, deploy): it does, and its merge into dev changes nothing outside dev. Look at what a push to dev starts (.github/workflows, the host's settings) and at which account, stage and resources that touches. Code for production that only a later release applies is dev-only; a merge that by itself changes production, or a resource dev shares with it, is real. The tower then merges it.\n";
@@ -332,7 +436,7 @@ pub fn rule_lines(pr: &Pr, tower: &str) -> String {
     }
     s += "Not sure: real.\n";
     for (k, r) in &open {
-        s += &format!("- {r}: {}\n", rule_how(&pr.key(), k, tower));
+        s += &format!("- {r}: {}\n", how(pr, k, tower));
     }
     s
 }
@@ -363,7 +467,7 @@ pub fn read_ruling(pr: &Pr, text: &str, by: &str, now: u64) -> Result<Ruling> {
         w => bail!("a flag is clear, real{}, not {w:?}", vouch(&kind).map(|v| format!(" or {v}")).unwrap_or_default()),
     };
     if vouched.is_some() && vouched != vouch(&kind) {
-        bail!("{kind} is {}: {}", vouch(&kind).map(|v| format!("clear, {v} or real")).unwrap_or_else(|| "clear or real, and when it is real the user decides".into()), rule_how(&pr.key(), &kind, "tower"));
+        bail!("{kind} is {}: {}", vouch(&kind).map(|v| format!("clear, {v} or real")).unwrap_or_else(|| "clear or real, and when it is real the user decides".into()), how(pr, &kind, "tower"));
     }
     if let Some(s) = pr.score.as_ref().filter(|_| !real)
         && let Some((k, r)) = s.flags.iter().zip(&s.reasons).find(|(k, _)| **k == kind)
@@ -382,7 +486,15 @@ pub fn read_ruling(pr: &Pr, text: &str, by: &str, now: u64) -> Result<Ruling> {
         bail!("say why, from the diff: tower review flag {} {kind} {word} \"<why>\"", pr.key());
     }
     // The tower merges on this word alone, so it says what was looked at.
-    let how = rule_how(&pr.key(), &kind, "tower");
+    let how = how(pr, &kind, "tower");
+    let mut lines = vec![];
+    if kind == "escalate" && (!real || vouched.is_some()) {
+        let items = pr.score.as_ref().map(|s| s.judged()).unwrap_or_default();
+        if items.is_empty() {
+            bail!("{}'s plan put something on the escalate list that wasn't kept item by item: that merge is the user's", pr.key());
+        }
+        lines = lines_of(&items, reason).map_err(|e| anyhow::anyhow!("{e}. {how}"))?;
+    }
     match vouched {
         Some(_) if reason.split_whitespace().count() < 6 => bail!("nobody looks at it after you, so say what you looked at: {how}"),
         Some(CHECKED) if kind != "escalate" && !names_code(reason) => bail!("name what you checked, the files or functions of the change: {how}"),
@@ -391,7 +503,8 @@ pub fn read_ruling(pr: &Pr, text: &str, by: &str, now: u64) -> Result<Ruling> {
     if pr.head_sha.is_empty() {
         bail!("the tower doesn't know {}'s head commit yet: try again in a moment", pr.key());
     }
-    Ok(Ruling { kind, real, vouched: vouched.unwrap_or("").into(), reason: reason.chars().take(600).collect(), by: by.into(), sha: pr.head_sha.clone(), at_ms: now })
+    let reason = if lines.is_empty() { reason.chars().take(600).collect() } else { lines.iter().map(|l| format!("{}: {}", l.item, l.why)).collect::<Vec<_>>().join("; ") };
+    Ok(Ruling { kind, real, vouched: vouched.unwrap_or("").into(), reason, lines, by: by.into(), sha: pr.head_sha.clone(), at_ms: now })
 }
 
 /// Names something of the code: a path or a file, a function, a type.
@@ -870,7 +983,10 @@ mod tests {
                         let r = crate::impact::Report { verdict: "clean".into(), text: "as ruled".into(), by: "reviewer".into(), sha: p.head_sha.clone(), ..Default::default() };
                         p.impact.get_or_insert_with(Default::default).reports.push(r);
                     }
-                    v => p.rulings.push(Ruling { real: v.is_some(), vouched: v.unwrap_or("").into(), kind, reason: "as ruled".into(), by: "reviewer".into(), sha: p.head_sha.clone(), at_ms: 1 }),
+                    v => {
+                        let lines = p.score.iter().filter(|_| kind == "escalate").flat_map(|s| s.judged()).map(|i| Line { item: i.into(), why: "as ruled".into() }).collect();
+                        p.rulings.push(Ruling { real: v.is_some(), vouched: v.unwrap_or("").into(), kind, reason: "as ruled".into(), lines, by: "reviewer".into(), sha: p.head_sha.clone(), at_ms: 1 })
+                    }
                 }
             }
             p

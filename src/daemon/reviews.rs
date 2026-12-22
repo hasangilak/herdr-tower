@@ -850,8 +850,7 @@ impl Reviews {
                 let pr = self.prs.get(&key);
                 let to_rule: Vec<Value> = pr
                     .iter()
-                    .flat_map(crate::into_dev::to_rule)
-                    .map(|(kind, what)| json!({ "how": crate::into_dev::rule_how(&key, &kind, "tower"), "kind": kind, "what": what }))
+                    .flat_map(|p| crate::into_dev::to_rule(p).into_iter().map(move |(kind, what)| json!({ "how": crate::into_dev::how(p, &kind, "tower"), "kind": kind, "what": what })))
                     .collect();
                 let on_dev: Vec<Value> = pr.iter().flat_map(crate::into_dev::owed).map(|c| json!({ "check": c.id, "what": c.what, "how": c.how, "why": c.proof })).collect();
                 Ok(json!({ "review": view, "to_rule": to_rule, "on_dev": on_dev }))
