@@ -445,6 +445,15 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         said: String,
     },
+    /// A tower takes back a decision it raised itself, because `why`: it is
+    /// moot (`word::Daemon::take_back_raise`). `from`: the caller's terminal.
+    TakeBack {
+        id: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        why: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+    },
     /// A decision put on hold (`reason`: the user's words, may be empty),
     /// or let go from hold (`unhold`; `reason`: what brought it back). `by`:
     /// who (`mac`, `phone:<device>`); none: the caller's terminal (`from`)
