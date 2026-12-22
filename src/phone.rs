@@ -520,7 +520,7 @@ pub fn set_question_policy(policy: &str) -> Result<()> {
     config::Config::write_default_if_missing()?;
     let path = config::config_file();
     let text = std::fs::read_to_string(&path).unwrap_or_default();
-    std::fs::write(&path, with_top_level(&text, "question_policy", &format!("\"{policy}\"")))?;
+    crate::save::whole(&path, with_top_level(&text, "question_policy", &format!("\"{policy}\"")))?;
     Ok(())
 }
 
@@ -529,7 +529,7 @@ pub fn set_voice_on_mac(on: bool) -> Result<()> {
     config::Config::write_default_if_missing()?;
     let path = config::config_file();
     let text = std::fs::read_to_string(&path).unwrap_or_default();
-    std::fs::write(&path, with_top_level(&text, "voice_on_mac", if on { "true" } else { "false" }))?;
+    crate::save::whole(&path, with_top_level(&text, "voice_on_mac", if on { "true" } else { "false" }))?;
     Ok(())
 }
 
@@ -565,7 +565,7 @@ fn set_enabled(on: bool) -> Result<()> {
     config::Config::write_default_if_missing()?;
     let path = config::config_file();
     let text = std::fs::read_to_string(&path).unwrap_or_default();
-    std::fs::write(&path, with_enabled(&text, on))?;
+    crate::save::whole(&path, with_enabled(&text, on))?;
     Ok(())
 }
 
@@ -668,7 +668,6 @@ mod tests {
             last_seen_ms: crate::history::now_ms() - 3 * 3_600_000,
             audio_route: "phone".into(),
             install_id: None,
-            tells: false,
             networks: vec![known("192.168.2", Some("Home"), "192.168.2.211", 5), known("10.10.30", None, "10.10.30.9", 2)],
         };
         let here = Here { range: Some("10.10.30".into()), name: Some("Office".into()), lan: Some(("10.10.30.116".into(), 7843)), tailnet: None };

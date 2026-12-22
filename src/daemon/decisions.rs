@@ -77,13 +77,14 @@ pub struct Decisions {
     /// PRs a session ended its turn on before their merge card was made
     /// (under review): the user is told once, when that card comes.
     tell_on_card: Arc<Mutex<std::collections::BTreeSet<String>>>,
-    /// Who pressed what last (`crate::pressed`): an answer that can't have been meant isn't carried out.
+    /// What was pressed too soon lately (`crate::pressed`): an answer that can't have been meant isn't carried out.
     presses: Arc<Mutex<crate::pressed::Presses>>,
-    /// Since when each open decision offers just these answers (`pressed::now`); none: since before this run.
-    offers: Arc<Mutex<std::collections::HashMap<String, u64>>>,
+    /// Since when each open decision asks just this, with these answers (`asked_since`); none: since before this run.
+    /// A hold's end doesn't move it.
+    asked: Arc<Mutex<std::collections::HashMap<String, u64>>>,
 }
 
-/// What a decision offers to press: its question, and its answers in their order.
+/// What a decision asks: its question, and its answers in their order.
 fn offer(d: &Decision) -> (&str, Vec<&str>) {
     (d.title.as_str(), d.options.iter().map(|o| o.label.as_str()).collect())
 }
@@ -107,7 +108,7 @@ impl Decisions {
             gone_grace_ms: crate::reopen::GRACE_MS,
             tell_on_card: Arc::default(),
             presses: Arc::default(),
-            offers: Arc::default(),
+            asked: Arc::default(),
         }
     }
 
@@ -121,17 +122,9 @@ impl Decisions {
     }
 
     pub fn at(shared: Shared, path: PathBuf) -> Decisions {
-        let mut book = Book::load(&path);
+        let book = Book::load(&path);
         if !book.open.is_empty() {
             eprintln!("[decisions] {} open from before", book.open.len());
-        }
-        // Raised about one account-wide cause in several spaces before they were matched so: one card.
-        let folded = book.fold_account_wide(crate::history::now_ms());
-        for (kept, gone) in &folded {
-            eprintln!("[decisions] {} joined {kept}: one account-wide cause", gone.join(", "));
-        }
-        if !folded.is_empty() {
-            let _ = book.save(&path);
         }
         let d = Decisions { book: Arc::new(Mutex::new(book)), path: Some(Arc::new(path)), ..Decisions::new(shared) };
         d.refresh();
@@ -189,7 +182,7 @@ impl Decisions {
     /// Changes the book, keeps it, and publishes the queue as it stands
     /// now. The book is held until the state has it, so two changes at once
     /// never leave the older queue in the state.
-    fn change<R>(&self, f: impl FnOnce(&mut Book, u64) -> R) -> R {
+    pub(super) fn change<R>(&self, f: impl FnOnce(&mut Book, u64) -> R) -> R {
         let now = crate::history::now_ms();
         let (r, back, review_held) = {
             let mut b = lock(&self.book);
@@ -201,11 +194,11 @@ impl Decisions {
             let review_held = std::mem::take(&mut b.review_held);
             if *b != before {
                 self.save(&b);
-                let mut offers = lock(&self.offers);
-                offers.retain(|id, _| b.open.iter().any(|d| d.id == *id));
+                let mut asked = lock(&self.asked);
+                asked.retain(|id, _| b.open.iter().any(|d| d.id == *id));
                 for d in &b.open {
-                    if before.open.iter().find(|o| o.id == d.id).is_none_or(|o| offer(o) != offer(d) || (o.held() && !d.held())) {
-                        offers.insert(d.id.clone(), crate::pressed::now());
+                    if before.open.iter().find(|o| o.id == d.id).is_none_or(|o| offer(o) != offer(d)) {
+                        asked.insert(d.id.clone(), now);
                     }
                 }
             }
@@ -214,6 +207,7 @@ impl Decisions {
                 s.decisions = list;
                 s.decisions_count = count;
                 s.decisions_held = held;
+                s.decisions_over = over_views(&b, now);
             });
             // One opened, closed, held or back: each mission counts what its
             // space needs (`needs`), so the missions are looked at now, not
@@ -274,9 +268,29 @@ impl Decisions {
         }
     }
 
+    /// Says `line` about `d`, what the user themselves asked for: at every
+    /// level, though they were told of `d` before. Not in a muted space, nor on hold.
+    pub(super) fn say(&self, d: &Decision, line: &str) {
+        if !d.held()
+            && !in_muted(d, &(self.muted)())
+            && let Some(say) = self.back.get()
+        {
+            say(d, line);
+        }
+    }
+
     /// How a decision that comes back from hold is said (the daemon's).
     pub fn on_back(&self, say: impl Fn(&Decision, &str) + Send + Sync + 'static) {
         let _ = self.back.set(Box::new(say));
+    }
+
+    /// Since when the open decision `id` asks what it asks now, with these
+    /// answers, and since when it is on hold (else the same). None: it isn't open.
+    pub fn asked_since(&self, id: &str) -> Option<(u64, u64)> {
+        let d = self.get(id).filter(|d| d.closed_ms.is_none())?;
+        let before_this_run = d.first_ms.max(d.again.as_ref().map_or(0, |a| a.at_ms));
+        let since = lock(&self.asked).get(id).copied().unwrap_or(before_this_run);
+        Some((since, d.hold.as_ref().map_or(since, |h| h.since_ms)))
     }
 
     /// Puts `id` on hold (`reason`: the user's words, may be empty; `by`:
@@ -448,14 +462,21 @@ impl Decisions {
         lock(&self.book).held_merge_prs()
     }
 
-    pub fn open_merges(&self) -> Vec<(String, Option<String>, Vec<(String, u64)>)> {
-        lock(&self.book).open.iter().filter(|d| d.kind == decisions::Kind::Merge).map(|d| (d.id.clone(), d.space.clone(), d.prs.iter().map(|p| (p.repo.clone(), p.number)).collect())).collect()
+    /// The open merge cards: the card, its space, and its PRs (repo, number, base).
+    #[allow(clippy::type_complexity)]
+    pub fn open_merges(&self) -> Vec<(String, Option<String>, Vec<(String, u64, String)>)> {
+        lock(&self.book).open.iter().filter(|d| d.kind == decisions::Kind::Merge).map(|d| (d.id.clone(), d.space.clone(), d.prs.iter().map(|p| (p.repo.clone(), p.number, p.base.clone())).collect())).collect()
     }
 
     /// `tower raise`: the decision it is, as it stands, and whether the user
     /// is told now (the first time; every time while the tower tells everything).
     pub fn raise(&self, r: Raise) -> (Raised, Decision, bool) {
-        let raised = self.change(|b, now| b.raise(r, now));
+        self.raise_for(r, vec![])
+    }
+
+    /// `raise`, one card for the sessions `also` too (`decisions::Book::raise_for`).
+    pub fn raise_for(&self, r: Raise, also: Vec<decisions::Who>) -> (Raised, Decision, bool) {
+        let raised = self.change(|b, now| b.raise_for(r, also, now));
         let d = self.get(&raised.id).unwrap_or_default();
         let told = self.tells(std::slice::from_ref(&raised.id), true);
         (raised, d, told)
@@ -626,8 +647,9 @@ impl Decisions {
     /// brain raised that it waits on is weighed (`settles`: do the words
     /// settle it?), and one they settle closes, answered there, and is
     /// written down. Off the caller's thread: the weighing is a model call.
-    pub fn typed_in(&self, address: &str, name: &str, words: &str) {
-        self.settles_raised(address, name, words, "in its terminal");
+    /// `asked`: the question it had open there, which the words answer first (none: empty).
+    pub fn typed_in(&self, address: &str, name: &str, asked: &str, words: &str) {
+        self.settles_raised(address, name, asked, words, "in its terminal");
     }
 
     /// The user answered the question `address`'s session asked at the end
@@ -635,17 +657,17 @@ impl Decisions {
     /// it waits on is weighed as `typed_in` weighs words typed there, and
     /// one they settle closes, answered there. 26 Nov: the raise left beside
     /// the answered question sent its first option's words again.
-    pub fn answered_its_question(&self, address: &str, name: &str, words: &str) {
-        self.settles_raised(address, name, words, "in its own question");
+    pub fn answered_its_question(&self, address: &str, name: &str, asked: &str, words: &str) {
+        self.settles_raised(address, name, asked, words, "in its own question");
     }
 
-    fn settles_raised(&self, address: &str, name: &str, words: &str, place: &'static str) {
+    fn settles_raised(&self, address: &str, name: &str, asked: &str, words: &str, place: &'static str) {
         if lock(&self.book).raised_for(address).is_empty() {
             return;
         }
-        let (me, address, name, words) = (self.clone(), address.to_string(), name.to_string(), words.to_string());
+        let (me, address, name, asked, words) = (self.clone(), address.to_string(), name.to_string(), asked.to_string(), words.to_string());
         std::thread::spawn(move || {
-            me.settled_with(&address, &words, place, &|d: &Decision, w: &str| crate::covered::settles_card(&name, &card_text(d), w));
+            me.settled_with(&address, &words, place, &|d: &Decision, w: &str| crate::covered::settles_card(&name, &card_text(d), &asked, w));
         });
     }
 
@@ -818,6 +840,20 @@ impl Decisions {
         Ok(d)
     }
 
+    /// `who` raised it, new or `joined` to an open one (`Book::take_back` goes by it).
+    pub fn note_raiser(&self, id: &str, who: &str, joined: bool) {
+        self.change(|b, _| b.note_raiser(id, who, joined));
+    }
+
+    /// The tower `who` takes back its own raise, because `why`: written down
+    /// with both, and no session hears of it.
+    pub fn take_back_raise(&self, id: &str, who: &str, why: &str) -> Result<Decision, String> {
+        let d = self.change(|b, now| b.take_back(id, who, why, now))?;
+        eprintln!("[decisions] {id} taken back by {who}: {} ({})", d.title, d.answer);
+        record(&d);
+        Ok(d)
+    }
+
     /// `tower decisions`: the queue in order. No space: the main queue (muted
     /// spaces left out). `space` (its name, or a part): that space's, muted
     /// or not. `all`: the last ones that closed too, newest first.
@@ -848,7 +884,9 @@ impl Decisions {
         let list: Vec<Value> = b.ordered(now).into_iter().filter(|d| wanted(d) && !d.held()).map(|d| d.view(in_muted(d, &muted))).collect();
         // On hold: listed apart, not counted.
         let held: Vec<Value> = held_views(&b, &muted).into_iter().filter(|v| b.find(v["id"].as_str().unwrap_or("")).is_some_and(wanted)).collect();
-        let mut v = json!({ "space": space, "count": list.len(), "decisions": list, "on_hold": held });
+        // Answers that wait for their session's turn to end: each can be taken back.
+        let waiting: Vec<Value> = self.shared.with(|s| s.answers_waiting.clone()).into_iter().filter(|v| space.is_none() || v["space"].as_str().is_some_and(|s| space.as_deref().is_some_and(|w| w.eq_ignore_ascii_case(s)))).collect();
+        let mut v = json!({ "space": space, "count": list.len(), "decisions": list, "on_hold": held, "answers_waiting": waiting });
         if all {
             // Those that are over go without all there was to read (each may be pages long): one of them by its id has it.
             let over = |d: &Decision| {
@@ -946,6 +984,12 @@ fn rule_view(d: &Decision, answer: &str) -> Value {
     json!({ "can": text.is_some(), "text": text })
 }
 
+/// Where an answer went that the queue took (`Carry::send`'s word).
+fn queued_to(sent: &Value) -> Option<decisions::Via> {
+    let s = |k: &str| sent[k].as_str().unwrap_or("").to_string();
+    Some(decisions::Via { session: s("session"), name: s("name"), question: None, queue: Some(sent["queue_id"].as_u64().filter(|n| *n > 0)?) })
+}
+
 /// Why an answer to a decision (or its dismissal) was refused. As a
 /// sentence it is what `tower answer` prints; the phone API gives each its
 /// own status and code.
@@ -968,12 +1012,15 @@ pub enum Refused {
     Questions(Vec<(String, String)>),
     /// It fits, and couldn't be carried out (the queue, the agenda ledger).
     Failed(String),
+    /// Its answer isn't taken back (`take_back`), and why.
+    NotBack { id: String, why: super::asks::NotBack },
 }
 
 impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Refused::Unknown(id) => write!(f, "no decision {id} (`tower decisions` lists them)"),
+            Refused::NotBack { id, why } => f.write_str(&why.say(id)),
             Refused::Closed { id, state } => write!(f, "already answered: {id} is {} already", state.word()),
             Refused::Merge(why) | Refused::Bad(why) | Refused::Changed(why) | Refused::Failed(why) => f.write_str(why),
             Refused::Soon(_) => f.write_str(crate::pressed::TOO_SOON),
@@ -994,58 +1041,31 @@ fn tapped(body: &Value) -> bool {
 impl Decisions {
     /// Whether an answer was meant for this card (`crate::pressed`): `target`
     /// is a decision, a question set or a PR; `body` as it was sent, with who
-    /// sends it (`by`) and how long the card stood still for them
-    /// (`shown_ms`). `tells`: a phone whose app says so with its answers, or
-    /// the words of what was tapped (`auth::Device::tells`): nothing is
-    /// guessed for it. Taken, the card is the sender's last one.
+    /// sends it (`by`) and how long the card stood still for them (`shown_ms`).
     pub fn meant(&self, target: &str, body: &Value) -> Result<(), Refused> {
-        let by = body["by"].as_str().unwrap_or("").trim().to_string();
-        let d = self.card_of(target);
-        let card = d.as_ref().map_or(target, |d| d.id.as_str());
-        let now = crate::pressed::now();
-        let mut presses = lock(&self.presses);
-        // A merge is always a tap. Its button came up for this very PR when its token was given out (`token_ms`):
-        // that is what counts, not when the one before it was merged. (The app's own sheet takes no tap for
-        // 600 ms after its look, and has no Merge button on a refusal: what it lets through goes in here too.)
+        // A merge is always a tap. Its button came up for this very PR when its token was given out (`token_ms`),
+        // for an app that doesn't say how long. (The app's own sheet takes no tap for 600 ms after its look, and
+        // has no Merge button on a refusal: what it lets through goes in here too.)
         let merge = target.contains('#');
         if !merge && !tapped(body) {
-            if !by.is_empty() {
-                presses.left(&by, card, now);
-            }
             return Ok(());
         }
-        let risky = d.as_ref().is_some_and(|d| {
-                d.kind == decisions::Kind::Merge || d.scores.as_ref().is_some_and(|s| s.risk == crate::scoring::Risk::High) || crate::stakes::does(d).iter().any(|w| *w != "unsure")
-            });
+        let by = body["by"].as_str().unwrap_or("").trim();
+        let d = self.card_of(target);
+        let card = d.as_ref().map_or(target, |d| d.id.as_str());
         // The question and the answer's words, as the card has them now.
         let asked = d.as_ref().map(|d| d.title.as_str());
         let words = d.as_ref().and_then(|d| d.options.get(body["choice"].as_u64()? as usize)).map(|o| o.label.as_str());
         let press = crate::pressed::Press {
-            by: &by,
+            by,
             card,
             what: if merge { target.to_string() } else { json!([body.get("choice"), body.get("answers"), body.as_array(), asked, words]).to_string() },
             shown_ms: body.get("shown_ms").and_then(Value::as_u64).or(body["token_ms"].as_u64().filter(|ms| *ms < 600)),
-            guess: !merge && by.starts_with("phone:") && body["tells"] != json!(true),
-            since: lock(&self.offers).get(card).copied(),
-            risky,
         };
-        presses.take(&press, now).map_err(|soon| {
+        lock(&self.presses).take(&press, crate::pressed::now()).map_err(|soon| {
             eprintln!("[decisions] {card}: an answer from {by} not carried out: its card was up {} ms, {} at least", soon.shown_ms, soon.need_ms);
             Refused::Soon(soon)
         })
-    }
-
-    /// `by` took this card away (dismissed, on hold): what stands in its place is new to them.
-    pub fn left(&self, target: &str, by: &str) {
-        let card = self.card_of(target).map_or(target.to_string(), |d| d.id);
-        lock(&self.presses).left(by, &card, crate::pressed::now());
-    }
-
-    /// Every card has stood there for a while, and nobody pressed anything lately.
-    #[cfg(test)]
-    pub fn stood(&self) {
-        *lock(&self.presses) = Default::default();
-        lock(&self.offers).clear();
     }
 
     /// The open decision that is `target`, asks it or merges it.
@@ -1089,20 +1109,25 @@ impl Decisions {
                 };
                 // Only where it means what the card showed: another session may ask the same in a dialog that offers other answers.
                 let open: Vec<crate::questions::QuestionSet> = sets.iter().filter_map(|(_, set)| with.asks.get(set)).collect();
-                let (take, skipped) = match decisions::takers(&d, body, &answers, &open) {
+                let (take, skipped) = match decisions::takers(&d, body, &open) {
                     Ok(t) => t,
                     Err(why) => return Err(Refused::Changed(why)),
                 };
-                let (mut answered, mut errors) = (vec![], skipped);
+                let (mut answered, mut errors, mut via) = (vec![], skipped, vec![]);
                 for (session, set) in sets.iter().filter(|(_, set)| take.iter().any(|t| &t.id == set) || !open.iter().any(|o| &o.id == set)) {
                     match with.asks.answer(set, &answers, submit) {
-                        Ok(s) => answered.push(json!({ "session": session, "question": s.id, "status": s.status })),
+                        Ok(s) => {
+                            via.push(decisions::Via { session: s.session.clone(), name: s.name.clone(), question: Some(s.id.clone()), queue: None });
+                            answered.push(json!({ "session": session, "question": s.id, "status": s.status }));
+                        }
                         Err(e) => errors.push((session.clone(), format!("{e:#}"))),
                     }
                 }
                 if answered.is_empty() {
                     return Err(Refused::Questions(errors));
                 }
+                self.change(|b, _| b.note_via(id, via));
+                with.asks.refresh_waiting();
                 // Its sets close as their dialogs go, and the decision with them.
                 let state = self.get(id).map(|d| d.state).filter(|s| *s != State::Open).unwrap_or(State::Answering);
                 let errors: Vec<String> = errors.iter().map(|(session, why)| format!("{session}: {why}")).collect();
@@ -1119,20 +1144,6 @@ impl Decisions {
                 let rule = rule_view(&d, said.as_deref().unwrap_or(""));
                 Ok(json!({ "ok": true, "id": id, "state": state.word(), "answered": answered, "errors": errors, "rule": rule }))
             }
-            Act::SendEach { to, label } => {
-                let (mut sent, mut errors) = (vec![], vec![]);
-                for (w, text) in &to {
-                    match (with.send)(&w.address, text) {
-                        Ok(v) => sent.push(v),
-                        Err(e) => errors.push(format!("{}: {e:#}", w.address)),
-                    }
-                }
-                if sent.is_empty() && !to.is_empty() {
-                    return Err(Refused::Failed(format!("its answer couldn't be sent: {}", errors.join("; "))));
-                }
-                self.answered(id, &label);
-                Ok(json!({ "ok": true, "id": id, "state": "answered", "answer": label, "sent": sent, "errors": errors }))
-            }
             Act::Send { to, text, label } => {
                 let (mut sent, mut errors) = (vec![], vec![]);
                 for w in &to {
@@ -1144,6 +1155,7 @@ impl Decisions {
                 if sent.is_empty() && !to.is_empty() {
                     return Err(Refused::Failed(format!("its answer couldn't be sent: {}", errors.join("; "))));
                 }
+                self.change(|b, _| b.note_via(id, sent.iter().filter_map(queued_to).collect()));
                 self.answered(id, &label);
                 let rule = rule_view(&d, &label);
                 Ok(json!({ "ok": true, "id": id, "state": "answered", "answer": label, "sent": sent, "errors": errors, "rule": rule }))
@@ -1259,6 +1271,13 @@ impl Decisions {
         (raised.id, told)
     }
 
+    /// The open card of a plan's question (no plan named: of any).
+    pub fn plan_card(&self, plan: &str, question: &str) -> Option<String> {
+        let (plan, question) = (plan.trim(), question.trim());
+        let names = |d: &&Decision| decisions::plan_of_key(&d.key).is_some_and(|(p, q)| (plan.is_empty() || p == plan) && q.eq_ignore_ascii_case(question));
+        lock(&self.book).open.iter().find(names).map(|d| d.id.clone())
+    }
+
     /// A plan question's card is over: answered elsewhere (the brain, the
     /// CLI), with `with`. Nothing when it isn't open.
     pub fn plan_answered(&self, plan: &str, question: &str, with: &str) -> Option<Decision> {
@@ -1333,6 +1352,18 @@ impl Decisions {
         self.offer_own(decisions::HERDR_KEY, card, "herdr", "Herdr's window isn't answering", |b, c, now| b.herdr_hung(c, now))
     }
 
+    /// The card saying the Mac's disk is almost full (`super::disk`), as it
+    /// should stand now (None: an open one stops). Its id, and whether the
+    /// user is told now (the first time).
+    pub fn offer_disk(&self, card: Option<crate::failover::Card>) -> Option<(String, bool)> {
+        self.offer_own(decisions::DISK_KEY, card, "disk", "the Mac's disk is almost full", |b, c, now| b.disk_full(c, now))
+    }
+
+    /// Whether that card is open (on hold too).
+    pub fn disk_card_open(&self) -> bool {
+        lock(&self.book).open.iter().any(|d| d.key == decisions::DISK_KEY)
+    }
+
     /// "Always do this?" (`crate::standing`) for a kind of question: its
     /// card's id. Shown in the queue; nothing is said about it.
     pub fn offer_always(&self, kind: &str, card: crate::failover::Card) -> Option<String> {
@@ -1377,6 +1408,99 @@ impl Decisions {
         Some((raised.id, told))
     }
 
+    /// The answer to the question set `set` was taken back: the decision it
+    /// answered waits for the user again, and says so (`why`), asked anew
+    /// since `anew` (`asks::Word::anew`). False: none did.
+    pub fn answer_back(&self, set: &str, why: &str, anew: Option<u64>) -> bool {
+        let id = self.change(|b, now| {
+            let d = b.of_question(set)?;
+            let (id, was) = (d.id.clone(), d.via.iter().find(|v| v.question.as_deref() == Some(set)).cloned());
+            // (Who asks it, the question sets say next: `sync_questions`.)
+            let who: Vec<decisions::Who> = was.iter().map(|v| decisions::Who { question_id: Some(set.into()), ..decisions::Who::new(&v.session, &v.name) }).collect();
+            b.answer_back(&id, &who, why, now).then_some(id)
+        });
+        if let Some(id) = &id {
+            self.asks_anew(id, anew);
+        }
+        id.is_some()
+    }
+
+    /// The user took back what they answered `id` with: it asks since `since`.
+    fn asks_anew(&self, id: &str, since: Option<u64>) {
+        if let Some(since) = since {
+            lock(&self.asked).insert(id.to_string(), since);
+        }
+    }
+
+    /// The decision that was answered with the reply to `set`.
+    pub fn answered_by(&self, set: &str) -> Option<String> {
+        lock(&self.book).of_question(set).map(|d| d.id.clone())
+    }
+
+    /// `tower take-back <decision>`, Undo on its card: what of its answer is
+    /// still on its way (a reply that waits for its session's turn to end, an
+    /// instruction in the queue: `cancel` takes that out of it) never goes in,
+    /// and the decision waits for the user again. `word`: on whose. Refused
+    /// when all of it went in already, saying when.
+    pub fn take_back_with(&self, id: &str, word: &super::asks::Word, asks: &Asks, cancel: &dyn Fn(u64) -> Result<(), super::asks::NotBack>) -> Result<Value, Refused> {
+        use super::asks::NotBack;
+        let Some(d) = self.get(id) else { return Err(Refused::Unknown(id.to_string())) };
+        let refused = |why: NotBack| Refused::NotBack { id: id.to_string(), why };
+        // Its words are still being read: nothing of them went anywhere. They are the user's all
+        // the same. (Whose word it is and the end of the reading are one step.)
+        let unread = self.change(|b, now| {
+            let (typed, words) = b.open.iter().find(|d| d.id == id)?.being_read()?;
+            if let Err(why) = word.allows(false, typed) {
+                return Some(Err(why));
+            }
+            b.stop_reading(id);
+            if *word != super::asks::Word::Tap {
+                b.say_taken(id, &word.why(&words), now);
+            }
+            Some(Ok(words))
+        });
+        if let Some(words) = unread {
+            let words = words.map_err(refused)?;
+            let who: Vec<&str> = d.sessions.iter().map(|w| if w.name.is_empty() { w.address.as_str() } else { w.name.as_str() }).collect();
+            let to = if who.is_empty() { format!("\"{}\"", crate::gist::cut_at_word(d.title.trim(), 100)) } else { who.join(" and ") };
+            asks.told_back(word, d.sessions.first().map_or("", |w| w.address.as_str()), &to, &words);
+            return Ok(json!({ "ok": true, "id": id, "state": "open", "taken_back": [], "went_in": [] }));
+        }
+        let (mut back, mut waits, mut went) = (vec![], vec![], None);
+        let mut words = d.answer.clone();
+        for v in &d.via {
+            let r = match (&v.question, v.queue) {
+                (Some(q), _) => asks.pull(q, word).map(|p| {
+                    if words.trim().is_empty() {
+                        words = p.text;
+                    }
+                }),
+                // (What is in the queue for a card is the user's word.)
+                (None, Some(n)) => word.allows(false, d.closed_ms.unwrap_or(0)).and_then(|_| cancel(n)).map(|_| waits.push(decisions::Who::new(&v.session, &v.name))),
+                (None, None) => continue,
+            };
+            match r {
+                Ok(()) => back.push(v.session.clone()),
+                Err(NotBack::WentIn(at)) => went = went.max(at),
+                Err(why) => return Err(refused(why)),
+            }
+        }
+        if back.is_empty() {
+            // (An answer that needed no session went in when it was given.)
+            let given = d.closed_ms.filter(|_| d.state.word() == "answered");
+            return Err(refused(NotBack::WentIn(went.or(given))));
+        }
+        if !waits.is_empty() {
+            let why = word.why(&d.answer);
+            self.change(|b, now| b.answer_back(id, &waits, &why, now));
+            self.asks_anew(id, word.anew(d.closed_ms.unwrap_or(0)));
+        }
+        let who: Vec<&str> = d.via.iter().filter(|v| back.contains(&v.session)).map(|v| if v.name.is_empty() { v.session.as_str() } else { v.name.as_str() }).collect();
+        asks.told_back(word, &back[0], &who.join(" and "), &words);
+        let went: Vec<&str> = d.via.iter().map(|v| v.session.as_str()).filter(|s| !back.iter().any(|b| b == s)).collect();
+        Ok(json!({ "ok": true, "id": id, "state": self.get(id).map(|d| d.state.word()), "taken_back": back, "went_in": went }))
+    }
+
     /// `tower dismiss <decision>`: out of the queue, with nothing sent. A
     /// question's sets are dismissed with it. One that is over already
     /// says how it ended.
@@ -1410,6 +1534,16 @@ impl Decisions {
 }
 
 /// A decision that is over, written down (kind `decision`, for the record).
+/// How long a decision that closed is still named in the state.
+const OVER_MS: u64 = 60_000;
+
+/// What closed in the last minute, newest first, and by whom.
+fn over_views(book: &Book, now: u64) -> Vec<Value> {
+    let mut over: Vec<&Decision> = book.closed.iter().filter(|d| d.closed_ms.is_some_and(|at| now.saturating_sub(at) < OVER_MS)).collect();
+    over.sort_by_key(|d| std::cmp::Reverse(d.closed_ms));
+    over.into_iter().take(20).map(|d| json!({ "id": d.id, "state": d.state.word(), "by": d.by, "answer": d.answer, "closed_ms": d.closed_ms })).collect()
+}
+
 /// The open decisions on hold as the state carries them, newest hold first.
 fn held_views(book: &Book, muted: &[String]) -> Vec<Value> {
     // The tower's own holds (a merge raise waiting for its merge card) are no one's to see: the card is what shows.
@@ -1492,9 +1626,18 @@ fn entry_of(d: &Decision) -> crate::history::Entry {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::decisions::{Kind, Who};
+
+    /// Answers `id`, what goes to a session through `send`, and nothing else asked for.
+    pub fn answered_with(d: &Decisions, asks: &Asks, id: &str, body: &Value, send: &dyn Fn(&str, &str) -> Result<Value>) -> Value {
+        let agenda = |_: &crate::agenda::Cmd| -> crate::protocol::Response { panic!("no agenda") };
+        let reopen = |_: &crate::reopen::Pick| -> Result<Value> { panic!("no reopen") };
+        let accounts = |_: bool| -> Result<Value> { panic!("no accounts") };
+        let plan = |_: &str, _: &str, _: &str| -> Result<Value> { panic!("no plan") };
+        d.answer_with(id, body, true, &Carry { asks, send, agenda: &agenda, reopen: &reopen, accounts: &accounts, plan: &plan }).unwrap()
+    }
 
     fn shared() -> Shared {
         Shared::new(super::super::state::State::new("ptt", "test", "test"))
@@ -1502,13 +1645,29 @@ mod tests {
 
     fn raise(space: &str, session: &str, text: &str) -> Raise {
         Raise {
-            detail: String::new(),
+            by_tower: true,
+            detail: "What it is about, in the tower's words.".into(),
             space: Some(space.into()),
             who: Some(Who::new(session, &format!("s-{session}"))),
             why: "design".into(),
             text: text.into(),
             options: vec![],
         }
+    }
+
+    /// The record says who took a raise back, and why; the user's queue has it no more.
+    #[test]
+    fn a_raise_taken_back_is_written_down_with_who_and_why() {
+        let s = shared();
+        let d = Decisions::telling(s.clone(), || Level::Decisions);
+        let id = d.raise(raise("Shop", "t1", "Tabs or a sidebar?")).0.id;
+        d.note_raiser(&id, "tower-shop", false);
+        assert!(d.take_back_raise(&id, "tower", "it is moot").is_err());
+        assert_eq!(s.get().decisions_count, 1);
+        let over = d.take_back_raise(&id, "tower-shop", "the page was dropped").unwrap();
+        assert_eq!((s.get().decisions_count, s.get().decisions.len()), (0, 0));
+        let e = entry_of(&over);
+        assert_eq!((e.source.as_deref(), e.status.as_deref(), e.text.as_str()), (Some("tower-shop"), Some("stopped"), "Tabs or a sidebar? -> taken back: the page was dropped"));
     }
 
     /// 26 Nov: the user answered a session's own question on its card; the
@@ -1535,7 +1694,7 @@ mod tests {
         r.options = vec![crate::decisions::Opt { label: "I will label them".into(), pick: true, ..Default::default() }, crate::decisions::Opt { label: "Later".into(), ..Default::default() }];
         let (card, ..) = d.raise(r);
         let (other, ..) = d.raise(raise("search-llm", "t12t", "Ship the ranker to 10% first?"));
-        assert_eq!(card_text(&d.get(&card.id).unwrap()), "Check 4 fresh search labels (group F) on the labelling page\nAnswers: I will label them / Later");
+        assert_eq!(card_text(&d.get(&card.id).unwrap()), "Check 4 fresh search labels (group F) on the labelling page\nWhat it is about, in the tower's words.\nAnswers: I will label them / Later");
         // Words about something else: it stays.
         let asked = std::sync::Mutex::new(vec![]);
         let judge = |c: &Decision, w: &str| -> anyhow::Result<bool> {
@@ -1609,9 +1768,13 @@ mod tests {
         let got = sent.lock().unwrap().clone();
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].0, "t1qx");
-        assert_eq!(
-            got[0].1,
-            "[tower] Before merging PR #987 (o/app, into dev), the user wants more on it: On #987, also rename the Year filter to Release year.\n\nMake this change on it: commit it on the PR's branch and push, so it carries it. Then say in a line or two what you changed. Don't merge it: the user still does, from its merge card."
+        let (words, rest) = got[0].1.split_once("\n\n").unwrap();
+        assert!(words.starts_with("[tower] Before merging PR #987 (o/app, branch ") && words.ends_with(", into dev), the user wants more on it: On #987, also rename the Year filter to Release year."), "{words}");
+        assert!(
+            rest.starts_with(
+                "On the PR's branch, make this change: commit it and push, so it carries it. Then say in a line or two what you changed. Don't merge it: the user still does, from the merge card.\n\nLook first which branch you are on"
+            ),
+            "{rest}"
         );
         // The card stays open for the merge, and keeps what went.
         let c = d.get(&card).unwrap();
@@ -1635,7 +1798,7 @@ mod tests {
         assert_eq!(d.get(&card).unwrap().notes.len(), 3);
     }
 
-    fn pr(n: u64, base: &str, session: &str) -> Pr {
+    pub fn pr(n: u64, base: &str, session: &str) -> Pr {
         Pr {
             repo: "o/app".into(),
             number: n,
@@ -1650,6 +1813,70 @@ mod tests {
             found_ms: 1_000,
             ..Default::default()
         }
+    }
+
+    /// Since when a card asks what it asks now: what the user said before
+    /// that is no answer to it. It moves with its question or its answers and
+    /// when it is asked again, not with a hold.
+    #[test]
+    fn a_card_says_since_when_it_asks_what_it_asks() {
+        let d = Decisions::telling(shared(), || Level::Decisions);
+        let wait = || std::thread::sleep(std::time::Duration::from_millis(4));
+        let since = |id: &str| d.asked_since(id).map(|s| s.0);
+        let t0 = crate::history::now_ms();
+        let (r, ..) = d.raise(raise("Shop", "t1", "Ship the release?"));
+        let up = since(&r.id).unwrap();
+        assert!(up >= t0);
+        wait();
+        d.refresh();
+        d.hold(&r.id, "not now", "tower-shop").unwrap();
+        let (still, held) = d.asked_since(&r.id).unwrap();
+        assert!(still == up && held > up);
+        d.unhold(&r.id, "").unwrap();
+        assert_eq!(d.asked_since(&r.id), Some((up, up)));
+        wait();
+        // Other answers under the same card.
+        d.change(|b, _| b.open.iter_mut().find(|x| x.id == r.id).unwrap().options.push(crate::decisions::Opt { label: "Only to staging".into(), ..Default::default() }));
+        let moved = since(&r.id).unwrap();
+        assert!(moved > up);
+        // Over, and asked again soon after as the same card.
+        d.dismiss(&r.id).unwrap();
+        assert_eq!(d.asked_since(&r.id), None);
+        assert_eq!(d.asked_since("d000000000000"), None);
+        wait();
+        d.change(|b, now| {
+            let mut again = b.closed.iter().find(|x| x.id == r.id).unwrap().clone();
+            (again.closed_ms, again.again) = (None, Some(crate::decisions::Back { why: "Asked again".into(), at_ms: now }));
+            b.open.push(again);
+        });
+        assert!(since(&r.id).unwrap() > moved);
+        // A card of an earlier run: since it came up, or was asked again.
+        lock(&d.asked).clear();
+        let c = d.get(&r.id).unwrap();
+        assert_eq!(since(&r.id), Some(c.again.unwrap().at_ms));
+    }
+
+    /// A window that still shows a card says what became of it: who answered it, and with what.
+    #[test]
+    fn what_closed_just_now_is_named_with_who_closed_it() {
+        let s = shared();
+        let d = Decisions::telling(s.clone(), || Level::Decisions);
+        let [a, b, c] = ["Ship the release?", "Tabs or a sidebar?", "Rename the guide?"].map(|t| d.raise(raise("Shop", "t1", t)).0.id);
+        assert!(s.get().decisions_over.is_empty());
+        d.change(|book, _| book.note_by(&a, "phone:p1"));
+        d.change(|book, now| book.answered(&a, "Yes", now));
+        d.dismiss(&b).unwrap();
+        let over = |s: &Shared| s.get().decisions_over.iter().map(|v| (v["id"].as_str().unwrap().to_string(), v["state"].as_str().unwrap().to_string(), v["by"].as_str().unwrap().to_string(), v["answer"].as_str().unwrap().to_string())).collect::<Vec<_>>();
+        let mut now = over(&s);
+        now.sort();
+        let mut is = vec![(a.clone(), "answered".to_string(), "phone:p1".to_string(), "Yes".to_string()), (b, "dismissed".into(), String::new(), String::new())];
+        is.sort();
+        assert_eq!(now, is);
+        assert!(!over(&s).iter().any(|o| o.0 == c), "it is open");
+        // A minute later it is no news any more.
+        let book = lock(&d.book).clone();
+        let at = book.closed.iter().filter_map(|x| x.closed_ms).max().unwrap();
+        assert_eq!((over_views(&book, at + OVER_MS - 5_000).len(), over_views(&book, at + OVER_MS).len()), (2, 0));
     }
 
     /// On hold: listed apart (the state's `decisions_held`, `tower
@@ -1677,7 +1904,7 @@ mod tests {
         // Never told while held, whatever asks.
         assert!(!d.tells(std::slice::from_ref(&r.id), true));
         // Raised again (its session posted something new): back in the queue, counted, and told once.
-        d.raise(raise("Shop", "t1", "ship the release"));
+        d.raise(raise("Shop", "t1", "Ship the release?"));
         let st = s.get();
         assert_eq!((st.decisions_count, st.decisions_held.len()), (2, 0));
         assert_eq!(st.decisions.iter().find(|v| v["id"] == r.id.as_str()).unwrap()["back"]["why"], "it came up again");
@@ -1770,9 +1997,9 @@ mod tests {
         let s = shared();
         let d = Decisions::new(s.clone());
         assert_eq!((s.get().decisions.len(), s.get().decisions_count), (0, 0));
-        let (r, made, _) = d.raise(raise("Shop", "t1", "Tabs or a sidebar?"));
-        assert!(r.fresh && made.kind == Kind::Raised);
-        d.raise(raise("Shop", "t2", "tabs or a sidebar"));
+        let both = || d.raise_for(raise("Shop", "t1", "Tabs or a sidebar?"), vec![Who::new("t2", "s-t2")]);
+        let (r, made, _) = both();
+        assert!(r.fresh && made.kind == Kind::Raised && !both().0.fresh);
         d.sync_prs(&[pr(89, "main", "t3"), pr(88, "dev", "t4")]);
         let st = s.get();
         assert_eq!((st.decisions.len(), st.decisions_count), (2, 2));
@@ -1857,10 +2084,12 @@ mod tests {
         let quiet = Decisions::new(shared());
         let (first, _, told) = quiet.raise(raise("Shop", "t1", "Deploy the tickets change?"));
         assert!(first.fresh && told, "the first time: one alert, one sentence");
-        // Two more sessions raise the same thing: one decision, three waiting, nothing said again.
-        let (again, _, told_again) = quiet.raise(raise("Shop", "t2", "deploy the tickets change"));
-        let (third, d, told_third) = quiet.raise(raise("Shop", "t3", "Deploy the tickets change?!"));
-        assert_eq!((again.id.as_str(), third.id.as_str(), d.waiting(), d.count), (first.id.as_str(), first.id.as_str(), 3, 3));
+        // It raises the very same twice more: one decision, nothing said again.
+        let (again, _, told_again) = quiet.raise(raise("Shop", "t1", "Deploy the tickets change?"));
+        let (third, d, told_third) = quiet.raise(raise("Shop", "t1", "Deploy the tickets change?"));
+        assert_eq!((again.id.as_str(), third.id.as_str(), d.waiting(), d.count), (first.id.as_str(), first.id.as_str(), 1, 3));
+        // Another session's is its own, and told.
+        assert!(quiet.raise(raise("Shop", "t2", "Deploy the tickets change?")).2);
         assert!(!told_again && !told_third, "a repeat says nothing at `decisions`");
         assert!(!quiet.tells(std::slice::from_ref(&first.id), true), "nor does a question or a merge that joins it");
         // Something no decision stands for is told as it was before.
@@ -1868,7 +2097,7 @@ mod tests {
         // The tower tells everything: the old alert each time, as before there were decisions.
         let loud = Decisions::telling(shared(), || Level::Everything);
         assert!(loud.raise(raise("Shop", "t1", "Deploy the tickets change?")).2);
-        let (same, _, told) = loud.raise(raise("Shop", "t2", "Deploy the tickets change?"));
+        let (same, _, told) = loud.raise(raise("Shop", "t1", "Deploy the tickets change?"));
         assert!(!same.fresh && told, "still one decision, and the alert it always made");
         assert_eq!(loud.shared.get().decisions.len(), 1);
         // A failure is the brain's to say then; at a quiet level the tower says it, once.
@@ -1993,14 +2222,13 @@ mod tests {
         let after = Decisions::at(s.clone(), path.clone());
         assert_eq!((s.get().decisions.len(), s.get().decisions_count), (2, 2));
         assert_eq!(after.get(&r.id).map(|d| (d.title, d.told)), Some(("Tabs or a sidebar?".to_string(), true)));
-        let (same, _, told) = after.raise(raise("Shop", "t3", "Tabs or a sidebar?"));
-        assert_eq!((same.id.as_str(), same.fresh, same.waiting, told), (r.id.as_str(), false, 2, false));
+        let (same, _, told) = after.raise(raise("Shop", "t1", "Tabs or a sidebar?"));
+        assert_eq!((same.id.as_str(), same.fresh, same.waiting, told), (r.id.as_str(), false, 1, false));
         // What was open at the start was told by the run before: the merge too.
         after.told_all();
         assert!(!after.tells_merge(&[pr(88, "dev", "t2")], true));
         // Its session is gone: the raise is over; the dismissal is kept.
         after.session_gone("t1");
-        after.session_gone("t3");
         assert_eq!(after.get(&r.id).map(|d| d.state), Some(State::Stopped));
         let merge = after.for_prs(&[pr(88, "dev", "t2")])[0].clone();
         assert_eq!(after.dismiss(&merge).map(|d| d.state).ok(), Some(State::Dismissed));

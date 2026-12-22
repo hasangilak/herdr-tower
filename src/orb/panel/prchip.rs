@@ -29,7 +29,9 @@ use crate::orb::look::{self, rgb, rgba};
 use gpui_kit::component::input::Textarea;
 use gpui_kit::component::{Icon, IconName, Sizable as _, h_flex, v_flex};
 
-use super::home::{LINE, SOFT, acts_row, card_box, card_title, cstat, cstat_busy, markdown, mbtn, meta_row};
+use super::keys::Reach as _;
+use super::home::{LINE, SOFT, acts_row, card_box, card_title, cstat, cstat_busy, markdown, mbtn};
+use super::still::Takes;
 use super::{AMBER, CYAN, Panel, ROSE, glass};
 use crate::orb::model::{self, Decision, PrRef};
 use crate::describe::About;
@@ -333,7 +335,13 @@ impl Panel {
         if ready.is_empty() { self.pr_lines(d, cx).into_iter().filter(|l| l.pr.open()).collect() } else { ready }
     }
 
+    /// The open card's as that shows them (`held`).
     fn pr_lines(&self, d: &Decision, cx: &gpui::App) -> Vec<Line> {
+        self.held_lines(d, self.live_lines(d, cx))
+    }
+
+    /// The same as the tower has them now.
+    pub(super) fn live_lines(&self, d: &Decision, cx: &gpui::App) -> Vec<Line> {
         let t = self.tower.read(cx);
         d.prs
             .iter()
@@ -537,7 +545,7 @@ impl Panel {
                             .text_size(px(11.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(ROSE))
-                            .child(format!("NOT IN THIS MERGE · {}", why.to_uppercase()))
+                            .child(if crate::orb::look::before() { format!("NOT IN THIS MERGE · {}", why.to_uppercase()) } else { format!("Not in this merge: {why}") })
                     }))
                     .child(
                         h_flex()
@@ -555,6 +563,7 @@ impl Panel {
                         el.child(
                             div()
                                 .id(SharedString::from(format!("merge-body-{}", l.key)))
+                                .reach()
                                 .mt(px(2.0))
                                 .text_size(px(12.0))
                                 .font_weight(FontWeight::SEMIBOLD)
@@ -597,10 +606,7 @@ impl Panel {
                         div().mt(px(4.0)).child(
                             mbtn(format!("resolve-{}", l.key), if sending { "Asking its session…" } else { label }, false, None)
                                 .when(sending, |el| el.opacity(0.6))
-                                .when(!sending, |el| el.on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.resolve_conflicts(&key, cx);
-                                }))),
+                                .when(!sending, |el| self.stands(el.on_click(|_, _, cx| cx.stop_propagation()), format!("resolve-{}", l.key), None, label, cx, move |this, cx| this.resolve_conflicts(&key, cx))),
                         )
                     }))
                     .children(crate::prscore::auto_line(&l.pr, auto_on).map(|line| div().text_size(px(12.0)).line_height(px(16.0)).text_color(g.faint).child(line)))
@@ -649,22 +655,22 @@ impl Panel {
             let el = mbtn(bid.clone(), label, *primary, Some(i));
             // Cancel and Stop always go: they send nothing.
             buttons = buttons.child(if too_soon(&act, Some(std::time::Duration::ZERO)) || matches!(act, MergeAct::Start(_) | MergeAct::Ask(_)) {
-                self.stands(el, bid, Some(i), what, cx, move |this, cx| this.merge_act(&d2, act.clone(), cx))
+                self.stands_for(Takes::First, el, bid, Some(i), what, cx, move |this, cx| this.merge_act(&d2, act.clone(), cx))
             } else {
                 el.on_click(cx.listener(move |this, _, _, cx| this.merge_act(&d2, act.clone(), cx)))
             });
         }
+        let mut words: Vec<AnyElement> = vec![card_title(&merge_heading(&lines).unwrap_or_else(|| d.title.clone())), rows.into_any_element()];
+        words.extend(said);
         card_box(true)
             .child(
                 h_flex()
                     .gap_2()
                     .items_start()
-                    .child(meta_row(Some(tag), &d.space, &d.badge(), format!("{} · {}", d.stake(), d.waited(now_ms))).flex_1().min_w_0())
+                    .child(self.meta(tag, d, format!("{} · {}", d.stake(), d.waited(now_ms)), cx))
                     .child(self.hold_mark(d, cx)),
             )
-            .child(card_title(&merge_heading(&lines).unwrap_or_else(|| d.title.clone())))
-            .child(rows)
-            .children(said)
+            .child(self.room("words", 10.0, words, cx))
             .when(!acts.is_empty(), |el| el.child(buttons))
             .child(self.pr_words(d, now_ms, cx))
             .into_any_element()
@@ -709,6 +715,7 @@ impl Panel {
                         .child(
                             div()
                                 .id(SharedString::from(format!("pr-words-add-{id}")))
+                                .reach()
                                 .size(px(26.0))
                                 .flex()
                                 .flex_none()
@@ -733,6 +740,7 @@ impl Panel {
                 out = out.child(
                     div()
                         .id(SharedString::from(format!("pr-words-{id}")))
+                        .reach()
                         .px(px(12.0))
                         .py(px(9.0))
                         .rounded(px(12.0))
@@ -1135,7 +1143,8 @@ mod tests {
 /// None when it merges cleanly or its session is fixing it.
 pub(super) fn resolve_label(pr: &Pr) -> Option<&'static str> {
     let what = crate::fixes::trouble(pr)?;
-    if pr.fix.as_ref().is_some_and(|f| f.back.is_none() && !f.to.is_empty()) {
+    // (Or somebody is being asked right now.)
+    if pr.fix.as_ref().is_some_and(|f| f.taken()) {
         return None;
     }
     Some(if what == "conflicts" { "Resolve conflicts" } else { "Bring up to date" })

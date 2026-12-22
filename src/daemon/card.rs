@@ -153,6 +153,9 @@ pub enum Ev {
     Reply { queued: bool },
     /// The user hides a dialog that is still up.
     Dismiss,
+    /// Its reply was taken back before it went in: it is open again, the
+    /// user's (`theirs`), else undecided as when it came.
+    TakenBack { theirs: bool },
     /// It is over.
     Close(CloseWhy),
 }
@@ -174,6 +177,8 @@ pub enum Refused {
     Decided,
     /// Typing results for a set that isn't being typed into.
     NotAnswering,
+    /// No reply to it waits to go in.
+    NotWaiting,
 }
 
 impl std::fmt::Display for Refused {
@@ -186,6 +191,7 @@ impl std::fmt::Display for Refused {
             Refused::NotTheTowers => "the tower answers only what was decided auto",
             Refused::Decided => "it is decided already",
             Refused::NotAnswering => "no answer is going in",
+            Refused::NotWaiting => "no answer to it waits to go in",
         })
     }
 }
@@ -205,6 +211,10 @@ impl SetState {
         use Phase::*;
         let d = self.decision;
         let to = |phase: Phase| Ok(SetState { phase, decision: d });
+        // (With its reply waiting, its card is over as soon as its session is seen at work.)
+        if let (Ev::TakenBack { theirs }, Queued | Closed { why: CloseWhy::AnsweredHere }) = (ev, &self.phase) {
+            return Ok(SetState { phase: Open, decision: if *theirs { Decision::Escalated } else { Decision::Deciding } });
+        }
         if let Closed { why } = &self.phase {
             return Err(Refused::Closed(why.clone()));
         }
@@ -238,6 +248,8 @@ impl SetState {
             (Ev::Submitted | Ev::Filled | Ev::Stopped { .. }, _) => Err(Refused::NotAnswering),
 
             (Ev::Dismiss, Open | Failed { .. } | Answered | Queued) => to(Dismissed),
+            (Ev::TakenBack { .. }, Answering { .. }) => Err(Refused::AlreadyGoingIn),
+            (Ev::TakenBack { .. }, _) => Err(Refused::NotWaiting),
 
             // Returned above already; the compiler can't tell.
             (_, Closed { why }) => Err(Refused::Closed(why.clone())),

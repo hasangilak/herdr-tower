@@ -50,8 +50,12 @@ pub fn caller() -> Option<String> {
     caller_in(std::env::var("HC_TERMINAL_ID").ok())
 }
 
+/// Who gives what the user presses in one of the Mac's windows: no terminal's
+/// address, and nothing a command can say of itself (`caller_in`).
+pub const PRESSED: &str = "@mac";
+
 pub fn caller_in(terminal: Option<String>) -> Option<String> {
-    terminal.map(|t| t.trim().to_string()).filter(|t| !t.is_empty())
+    terminal.map(|t| t.trim().to_string()).filter(|t| !t.is_empty() && !t.starts_with('@'))
 }
 
 /// The terminal `t` as a sender, when it is an agent session other than a
@@ -66,6 +70,72 @@ pub fn sender_of(t: &Value) -> Option<Sender> {
         return None;
     }
     Some(Sender { address: address.to_string(), name: hc::spoken_name(t), space: crate::spaces::space_of(t) })
+}
+
+/// Who ran a `tower` command, as far as the tower can tell: what only the
+/// user decides (letting go what they held, a flag of a PR) asks it first.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Caller {
+    /// The user, in a shell of their own in Herdr, or in one of the Mac's windows.
+    User,
+    /// A tower, on what the user said.
+    Brain(String),
+    /// A tower on a note of the tower's, or on something not known: nobody asked it for this.
+    Note(String),
+    /// An agent session, or something it runs (its address).
+    Session(String),
+    /// No terminal named, or one Herdr can't look at. Not the user: a
+    /// session that lost its name looks the same.
+    Unknown,
+}
+
+impl Caller {
+    /// As kept with what it did: a session's address, a tower's name, else `cli`.
+    pub fn name(&self) -> String {
+        match self {
+            Caller::Session(x) | Caller::Brain(x) | Caller::Note(x) => x.clone(),
+            Caller::User | Caller::Unknown => "cli".into(),
+        }
+    }
+}
+
+/// `from` (`caller`), looked up in Herdr.
+pub fn who(from: Option<&str>) -> Caller {
+    who_is(from, &|t| match hc::lookup(t) {
+        hc::Lookup::Found(v) => Some(v),
+        _ => None,
+    })
+}
+
+/// A command a window has a button for was pressed there (`giver`).
+pub fn by_button(from: Option<&str>) -> bool {
+    from == Some(PRESSED)
+}
+
+/// `who`, with what looks a terminal up. A shell or a program a session
+/// started (its terminal's parent) is that session's.
+pub fn who_is(from: Option<&str>, look: &dyn Fn(&str) -> Option<Value>) -> Caller {
+    let Some(mut t) = from.map(str::trim).filter(|f| !f.is_empty()).and_then(look) else { return Caller::Unknown };
+    for _ in 0..8 {
+        if let Some(b) = crate::brain::brain_of(&t) {
+            return Caller::Brain(b.to_string());
+        }
+        if let Some(s) = sender_of(&t) {
+            return Caller::Session(s.address);
+        }
+        // What the daemon runs in its own terminal is nobody's word.
+        if hc::name(&t) == Some(crate::brain::VOICE_NAME) {
+            return Caller::Unknown;
+        }
+        // `parent`: its address, or its facts.
+        let parent = t["parent"].as_str().or_else(|| t["parent"]["address"].as_str()).unwrap_or("").to_string();
+        if parent.is_empty() {
+            return Caller::User;
+        }
+        let Some(p) = look(&parent) else { return Caller::Unknown };
+        t = p;
+    }
+    Caller::Unknown
 }
 
 /// What `tower queue <session> "<text>"` is, by who ran it.
@@ -435,6 +505,7 @@ mod tests {
         assert_eq!(caller_in(Some(" vps/t2 \n".into())).as_deref(), Some("vps/t2"));
         assert_eq!(caller_in(Some(String::new())), None, "outside Herdr");
         assert_eq!(caller_in(None), None, "a plain shell, the panel, the phone");
+        assert_eq!(caller_in(Some(PRESSED.into())), None, "a command is never a press in a window");
     }
 
     #[test]
@@ -628,5 +699,30 @@ mod tests {
         assert_eq!(t["Docs"][0]["text"].as_str().unwrap().chars().count(), STATE_TEXT + 1, "a long one is cut short");
         push(&mut t, &msg(1000, "t2", "t1", "Shop", "newest"));
         assert_eq!((t["Shop"].len(), t["Shop"][KEEP - 1]["text"].as_str()), (KEEP, Some("newest")));
+    }
+
+    #[test]
+    fn who_is_calling_is_the_user_only_when_the_tower_can_tell() {
+        let shell = json!({ "address": "t1", "status": {} });
+        let session = json!({ "address": "t2", "status": { "app": "claude" }, "name": "fix-login" });
+        let its_shell = json!({ "address": "t3", "status": {}, "parent": "t2" });
+        let deeper = json!({ "address": "t4", "status": {}, "parent": { "address": "t3" } });
+        let orphan = json!({ "address": "t5", "status": {}, "parent": "t99" });
+        let daemon = json!({ "address": "t6", "status": {}, "name": "tower-voice" });
+        let look = |a: &str| [&shell, &session, &its_shell, &deeper, &orphan, &daemon].into_iter().find(|t| t["address"] == a).cloned();
+        let who = |from: Option<&str>| who_is(from, &look);
+        assert_eq!(who(Some("t1")), Caller::User);
+        // What a window runs carries no terminal, whichever session last restarted it; that it was
+        // pressed counts only where it has a button.
+        assert!(by_button(Some(PRESSED)) && !by_button(Some("t2")) && !by_button(None));
+        assert_eq!(who(Some(PRESSED)), Caller::Unknown);
+        for from in ["t2", "t3", "t4"] {
+            assert_eq!(who(Some(from)), Caller::Session("t2".into()), "{from}: the session, or what it runs");
+        }
+        // No name, one Herdr can't find (it hangs, or is restarting), or one whose starter can't be found.
+        // Nor what the daemon itself runs.
+        for from in [None, Some(""), Some(" "), Some("t98"), Some("t5"), Some("t6")] {
+            assert_eq!(who(from), Caller::Unknown, "{from:?}");
+        }
     }
 }

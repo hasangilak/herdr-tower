@@ -271,7 +271,7 @@ pub fn chips_of_start(a: &Value) -> Vec<Assumed> {
 
 /// What `tower launch` assumed (`assumed` in its receipt), as chips.
 pub fn chips_of_launch(a: &Value) -> Vec<Assumed> {
-    let mut out = chips(a, &["setup", "account", "name"]);
+    let mut out = chips(a, &["setup", "account", "model", "name"]);
     if let Some(why) = a["worktrees_why"].as_str() {
         out.push(Assumed { what: "worktrees".into(), value: if a["worktrees"] == true { "worktrees".into() } else { "no worktrees".into() }, why: why.into() });
     }

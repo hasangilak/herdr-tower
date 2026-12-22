@@ -219,7 +219,7 @@ The brain uses the same commands you do. `tower <command> --help` says more.
 | Spaces | `launch "<goal>"`, `plan`, `space goal/close/resolve`, `spaces`, `missions`, `brief`, `setups`, `focus`, `digest` |
 | Sessions | `start`, `dispatch`, `queue`, `agents`, `sessions`, `progress`, `thread`, `introduce`, `show`, `reopen` |
 | Work | `agenda`, `job-running`, `history`, `summary`, `screenshot`, `screenshots` |
-| Decisions | `decisions`, `answer`, `hold`, `unhold`, `dismiss`, `questions`, `policy`, `raise`, `undo`, `acts` |
+| Decisions | `decisions`, `answer`, `take-back`, `explain`, `hold`, `unhold`, `dismiss`, `questions`, `policy`, `raise`, `undo`, `acts` |
 | PRs | `review`, `pr`, `automerge`, `deploys`, `validate`, `impact`, `releases` |
 | Accounts | `accounts --usage`, `failover`, `todo-tools` |
 | Run | `up`, `down`, `restart`, `status`, `doctor`, `orb`, `install`, `model` |
