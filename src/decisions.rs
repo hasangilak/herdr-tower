@@ -1247,30 +1247,6 @@ fn same_words(a: (&str, &str, &str, &[Opt]), b: (&str, &str, &str, &[Opt])) -> b
     a.0.trim() == b.0.trim() && a.1 == b.1 && a.2 == b.2 && a.3 == b.3 && a.2.chars().count() < READ
 }
 
-/// The words of a line that say something, numbers aside.
-fn telling_words(t: &str) -> std::collections::BTreeSet<String> {
-    t.split(|c: char| !c.is_alphanumeric() && c != '\'')
-        .map(|w| w.to_lowercase())
-        .filter(|w| w.len() > 2 && !w.chars().all(|c| c.is_ascii_digit()))
-        .filter(|w| !["the", "and", "for", "you", "your", "with", "this", "that", "into", "from", "now", "its", "are", "was"].contains(&w.as_str()))
-        .collect()
-}
-
-/// Two lines that ask the same thing in other words: most of their words
-/// alike (numbers aside), and no PR number one names that the other doesn't.
-pub fn like_words(a: &str, b: &str) -> bool {
-    let (x, y) = (telling_words(a), telling_words(b));
-    if x.is_empty() || y.is_empty() {
-        return false;
-    }
-    let (na, nb) = (pr_numbers(a), pr_numbers(b));
-    if !na.is_empty() && !nb.is_empty() && na.iter().all(|n| !nb.contains(n)) {
-        return false;
-    }
-    let both = x.intersection(&y).count() as f64;
-    both / (x.union(&y).count() as f64) >= 0.55
-}
-
 /// The PR a merge raise is about.
 #[derive(Debug, Clone, PartialEq)]
 enum Subject {
