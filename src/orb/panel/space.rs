@@ -36,6 +36,7 @@ use crate::orb::look::{self, rgb, rgba};
 use gpui_kit::component::input::{InputEvent, RopeExt as _, TextareaState};
 use gpui_kit::component::{h_flex, v_flex};
 
+use super::home::Once as _;
 use super::home::{CARD, LINE, SOFT, acts_row, bay_label, cstat, empty_box, mbtn, sign, tg};
 use super::launch::field;
 use super::session::last_words;
@@ -655,7 +656,7 @@ impl Panel {
                         .child(
                             mbtn("resolve-go", if busy { "Resolving…" } else if force { "Close anyway" } else { "Resolve and close" }, true, None)
                                 .when(busy || preview.is_none(), |el| el.opacity(0.5))
-                                .when(!busy && preview.is_some(), |el| el.on_click(cx.listener(move |this, _, _, cx| this.resolve_space(&n1, force, cx)))),
+                                .when(!busy && preview.is_some(), |el| el.on_press(cx.listener(move |this, _, _, cx| this.resolve_space(&n1, force, cx)))),
                         )
                         .child(mbtn("resolve-cancel", "Cancel", false, None).on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(full) = this.full.as_mut() {
@@ -866,10 +867,10 @@ impl Panel {
                     .child(
                         acts_row()
                             .child(mbtn("space-close", if busy { "Closing…" } else { "Close this space" }, true, None).when(busy, |el| el.opacity(0.5)).when(!busy, |el| {
-                                el.on_click(cx.listener(move |this, _, _, cx| this.close_space(&n, false, cx)))
+                                el.on_press(cx.listener(move |this, _, _, cx| this.close_space(&n, false, cx)))
                             }))
                             .when(refused && !busy, |el| {
-                                el.child(mbtn("space-close-anyway", "Close anyway", false, None).on_click(cx.listener(move |this, _, _, cx| this.close_space(&n2, true, cx))))
+                                el.child(mbtn("space-close-anyway", "Close anyway", false, None).on_press(cx.listener(move |this, _, _, cx| this.close_space(&n2, true, cx))))
                             }),
                     )
                     .into_any_element(),

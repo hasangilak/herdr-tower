@@ -1533,6 +1533,8 @@ pub type OnUnreported = Box<dyn Fn(&Pr, &[crate::prscore::Check]) -> bool + Send
 /// opened it, nobody else looked at (Some(it) if so).
 pub type OnOwner = Box<dyn Fn(&Pr, &str, bool) -> Option<Claimant> + Send + Sync>;
 
+/// How long a phone's merge token is good.
+const TOKEN_MS: u64 = 2 * MIN;
 /// A phone's confirmation: the PR's key, the device, the head commit, until when.
 type Token = (String, String, String, u64);
 
@@ -2375,14 +2377,21 @@ impl Prs {
         pr.checked_ms = crate::history::now_ms();
         self.put(pr.clone(), "update");
         let g = gate(&pr);
+        let method = merge_method(&self.gh, &pr.repo).trim_start_matches("--").to_string();
+        // (Last: how old it is says how long its button can have been there, `token_age`.)
         let token = token();
-        let until = crate::history::now_ms() + 2 * MIN;
+        let until = crate::history::now_ms() + TOKEN_MS;
         let mut t = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
         let now = crate::history::now_ms();
         t.retain(|_, (_, _, _, u)| *u > now);
         t.insert(token.clone(), (k.into(), device.into(), pr.head_sha.clone(), until));
-        let method = merge_method(&self.gh, &pr.repo).trim_start_matches("--").to_string();
         Ok((token, pr, g, method))
+    }
+
+    /// How long ago a phone got this token: the button it confirms with can't have been there for longer.
+    pub fn token_age(&self, token: &str) -> Option<u64> {
+        let t = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
+        t.get(token).map(|(.., until)| (crate::history::now_ms() + TOKEN_MS).saturating_sub(*until))
     }
 
     /// Takes a phone's token (once): the head commit it was given for.
@@ -2976,6 +2985,7 @@ esac
         assert_eq!((pr.head_sha.as_str(), g.blocked.is_none(), method.as_str()), ("abc", true, "squash"));
         assert_eq!(prs.take_token(&token, "o/app#12", "d_other"), None, "another device can't use it");
         let (token, ..) = prs.confirm("o/app#12", "d_phone").unwrap();
+        assert!(prs.token_age(&token).is_some_and(|ms| ms < 60_000) && prs.token_age("another").is_none());
         assert_eq!(prs.take_token(&token, "o/app#12", "d_phone").as_deref(), Some("abc"));
         assert_eq!(prs.take_token(&token, "o/app#12", "d_phone"), None, "once");
         // Not merged yet: nothing to report.
