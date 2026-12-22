@@ -772,6 +772,29 @@ print("fake gh: " + " ".join(a), file=sys.stderr); sys.exit(1)
         }
     }
 
+    /// #2's merge rewrote its commits, so #3's new head can't be followed back: what it changes is just what the
+    /// two showed, and #3's reviewer, who agreed to its part, isn't waited for.
+    #[test]
+    fn a_stack_whose_commits_were_rewritten_is_compared() {
+        let (dir, m, keys, mut shown) = card_of_three("rewritten", [("seen1", "dev"), ("seen2", "b3"), ("seen3", "main")]);
+        for (k, base) in keys.iter().zip(["dev", "b3", "main"]) {
+            shown.get_mut(k).unwrap().base = base.into();
+        }
+        let f = dir.join("scenario.json");
+        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        let mut after = v["3"]["looks"][0].clone();
+        after["headRefOid"] = "m2".into();
+        v["3"]["looks"].as_array_mut().unwrap().push(after);
+        v["parents"] = json!({ "m2": "rewritten" });
+        let (cart, total) = (("src/cart.ts", "a"), ("src/total.ts", "b"));
+        v["changes"] = json!({ "seen3": adds(&[cart]), "seen3...seen2": adds(&[total]), "m2": adds(&[cart, total]) });
+        std::fs::write(&f, v.to_string()).unwrap();
+        let press = [keys[1].clone(), keys[2].clone()];
+        m.request("start", "", "d1", &Press { prs: &press, shown: &shown, now: press.to_vec() }, "mac").unwrap();
+        assert_eq!(merged(&dir, &m), ["2", "3"], "{:?}", lock(&m.chains)[0].links);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// #1 is in, its branch stays, and GitHub never moves #2 on: neither the chain nor a press of its own merges it there.
     #[test]
     fn nothing_goes_into_a_branch_that_is_in_against_a_fake_github() {
