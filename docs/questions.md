@@ -54,6 +54,22 @@ It is a `claude-permission` (answered by its option's number), for the brain
 and, when put to the user, with its options on the Mac and the phone. Only a
 screen with no such menu gives no question set (the `blocked` card).
 
+A side panel open beside the chat is no part of a dialog. Its border stands
+in one column over many rows (from the top of the screen, or beside the
+answer under the cursor), and every row is read up to it (`own_side`). A
+table inside a command begins under the dialog's header and ends before its
+answers, so it stays whole.
+
+**Only a part of a prompt.** A prompt can be taller than its terminal: its
+start has scrolled away. Its whole command then comes from the session's
+transcript. When that doesn't have it, or something the tower doesn't know
+stands beside the dialog, the set has `cut: true`, and it is the user's at
+once: its `reason` says that only a part of it can be read and that they
+should look at the session first, its title is "Allow this? Only a part of it
+can be read here", no answer is recommended, and the tower never answers it,
+whatever its other rules say (`questions::unread`). A file prompt is judged
+by the files its question names, so a long diff doesn't matter.
+
 Every change of herdr-core's status line (a new tab, a new question) reads
 the screen again, and so does the user answering the dialog in the terminal
 tab by tab (which changes nothing in herdr-core's status): while a dialog of
@@ -111,6 +127,7 @@ it ("Interrupted · What should Claude do instead?") makes no card.
   "status": "open",                // open | answering | answered | failed
   "error": null,                   // why answering stopped
   "exact": true,
+  "cut": true,                     // only a part of the prompt is on its screen; left out otherwise
   "at_ms": 1794171202515
 }
 ```
