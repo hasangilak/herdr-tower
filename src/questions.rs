@@ -21,6 +21,7 @@
 //! text (Enter keeps it), and while the cursor is on typed text, numbers and
 //! arrows go into the text: Up leaves it.
 
+use unicode_width::UnicodeWidthChar;
 use std::time::Duration;
 
 use anyhow::{Result, bail};
@@ -89,6 +90,9 @@ pub struct QuestionSet {
     pub title: String,
     /// More to read: the command, the plan.
     pub detail: String,
+    /// Only a part of the prompt could be read from its screen (`unread`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub cut: bool,
     /// A message's whole text (kind `text`), when `detail` holds only its
     /// end: what the card shows when the user asks for all of it.
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -221,6 +225,9 @@ pub struct Screen {
     /// The review tab's lines (questions and answers).
     pub review: Vec<String>,
     pub detail: String,
+    /// Not all of the dialog is there to read: its start has scrolled away,
+    /// or something else stands beside it.
+    pub cut: bool,
 }
 
 impl Screen {
@@ -360,7 +367,15 @@ fn menu(lines: &[&str]) -> Option<Screen> {
     let own: Vec<&str> = lines[start..first].iter().map(|l| ungutter(l)).filter(|l| !l.is_empty() && !is_rule(l)).collect();
     let q = own.iter().rposition(|l| l.ends_with('?')).or_else(|| own.len().checked_sub(1))?;
     let detail = own.iter().enumerate().filter(|(i, _)| *i != q).map(|(_, l)| *l).collect::<Vec<_>>().join("\n");
-    Some(Screen { kind: "menu".into(), question: own[q].to_string(), detail, options, ..Default::default() })
+    // A permission's question that isn't read as one, or no question at all
+    // over the options: a prompt of which only this part can be read.
+    let cut = own.iter().any(|l| l.starts_with("Do you want to ")) || !own[q].ends_with('?') || beside(own[q]);
+    Some(Screen { kind: "menu".into(), question: own[q].to_string(), detail, options, cut, ..Default::default() })
+}
+
+/// A dialog's question with a gap in it: what stands after the gap is no part of it.
+fn beside(question: &str) -> bool {
+    question.contains("   ")
 }
 
 /// The tab bar: `←  ☐ Database  ☒ Features  ✔ Submit  →`, or ` ☐ Color` for one question.
@@ -402,8 +417,57 @@ pub fn same_question(on_screen: &str, question: &str) -> bool {
     s == q || s.strip_suffix('…').is_some_and(|head| head.chars().count() >= 12 && q.starts_with(head))
 }
 
+/// How far to the right a side panel's border stands at least, and over how
+/// many rows. (The gutter of a command is further to the left.)
+const PANEL_COL: usize = 20;
+const PANEL_ROWS: usize = 8;
+
+/// The chat's own side of `screen`: with a side panel open beside it (a mod
+/// of Claude Code), a row goes on past the chat's edge with the panel's
+/// border and words, which are no part of a dialog. The edge is a border in
+/// one and the same column over many rows without a gap, from the top of the
+/// screen or beside the answer under the cursor: a table in a command begins
+/// under the dialog's header and ends before its answers. Rows the panel
+/// doesn't reach (it ends a few above the last) stay whole.
+fn own_side(screen: &str) -> std::borrow::Cow<'_, str> {
+    let rows: Vec<&str> = screen.lines().collect();
+    // Where borders stand in a row: (the byte, the column).
+    let borders = |l: &str| -> Vec<(usize, usize)> {
+        let mut at = 0;
+        let mut out = vec![];
+        for (i, c) in l.char_indices() {
+            if matches!(c, '│' | '┃') && at >= PANEL_COL {
+                out.push((i, at));
+            }
+            at += c.width().unwrap_or(0);
+        }
+        out
+    };
+    let all: Vec<Vec<(usize, usize)>> = rows.iter().map(|l| borders(l)).collect();
+    // The one at `col`: something the terminal draws wider than it says may push it over by one or two.
+    let near = |i: usize, col: usize| all[i].iter().min_by_key(|(_, c)| c.abs_diff(col)).filter(|(_, c)| c.abs_diff(col) <= 2).map(|(b, _)| *b);
+    let cursor = rows.iter().rposition(|l| option_line(l).is_some_and(|(cursor, ..)| cursor));
+    let mut edge: Vec<Option<usize>> = vec![None; rows.len()];
+    for at in [(!rows.is_empty()).then_some(0), cursor].into_iter().flatten() {
+        for (_, col) in &all[at] {
+            let top = (0..at).rev().find(|i| near(*i, *col).is_none()).map_or(0, |i| i + 1);
+            let end = (at..rows.len()).find(|i| near(*i, *col).is_none()).unwrap_or(rows.len());
+            if end - top >= PANEL_ROWS {
+                for i in top..end {
+                    edge[i] = near(i, *col).into_iter().chain(edge[i]).min();
+                }
+            }
+        }
+    }
+    if edge.iter().all(Option::is_none) {
+        return screen.into();
+    }
+    rows.iter().zip(edge).map(|(l, e)| e.map_or(*l, |e| l[..e].trim_end())).collect::<Vec<_>>().join("\n").into()
+}
+
 /// What dialog the screen shows, if any it knows.
 pub fn parse_screen(screen: &str) -> Option<Screen> {
+    let screen = own_side(screen);
     let lines: Vec<&str> = screen.lines().map(|l| l.trim_end()).collect();
     let bar = last_index(&lines, |l| tab_bar(l).is_some());
     let review = last_index(&lines, |l| l.trim() == "Review your answers");
@@ -452,10 +516,18 @@ pub fn parse_screen(screen: &str) -> Option<Screen> {
     };
     if Some(best) == perm {
         let (question, first) = question_then_options(&lines, best)?;
-        let start = lines[..best].iter().rposition(|l| l.trim_start().starts_with("────")).map(|i| i + 1).unwrap_or(0);
-        let detail = bash_block(&lines[start..best]).unwrap_or_else(|| block(start, best));
+        // The rule over it isn't on screen (or it is one in the command itself,
+        // with only the lower of its dashed lines under it): its start has scrolled away.
+        // (It begins at the very left, and the dialog's header is right under it.)
+        let rule = lines[..best].iter().rposition(|l| l.starts_with("────")).map(|i| i + 1);
+        let start = rule.unwrap_or(0);
+        let headed = lines[start..best].iter().find(|l| !l.trim().is_empty() && !is_rule(l)).is_some_and(|l| header(l));
+        let bash = bash_block(&lines[start..best]);
+        let dashed = lines[start..best].iter().filter(|l| dashes(l.trim())).count();
+        let cut = rule.is_none() || !headed || (bash.is_none() && dashed % 2 == 1) || beside(&question);
+        let detail = bash.unwrap_or_else(|| block(start, best));
         let options = options_from(&lines, first);
-        return (!options.is_empty()).then(|| Screen { kind: "permission".into(), question, detail, options, ..Default::default() });
+        return (!options.is_empty()).then(|| Screen { kind: "permission".into(), question, detail, options, cut, ..Default::default() });
     }
     if Some(best) == plan {
         let from = last_index(&lines[..best], |l| l.contains("Here is Claude's plan")).map(|i| i + 1).unwrap_or(best);
@@ -479,6 +551,18 @@ pub fn parse_screen(screen: &str) -> Option<Screen> {
     })
 }
 
+/// Whether a permission prompt can begin with `l`: its header stands a space
+/// in ("Bash command", "Edit file"), what it shows further in, and its notes
+/// come last.
+fn header(l: &str) -> bool {
+    l.len() - l.trim_start().len() < 3 && !l.contains("requires approval")
+}
+
+/// The dashed line over and under what a prompt shows of a command or a file.
+fn dashes(l: &str) -> bool {
+    l.chars().count() > 10 && l.chars().all(|c| c == '╌')
+}
+
 /// A Bash prompt's text, when its header is on screen: the command is what
 /// stands between its dashed lines, each line of it behind a `│`. Claude
 /// Code draws that gutter for a command of several lines only; one of a
@@ -490,7 +574,7 @@ fn bash_block(lines: &[&str]) -> Option<String> {
     let mut out = vec![header.to_string()];
     let mut inside = false;
     for l in lines {
-        if l.chars().count() > 10 && l.chars().all(|c| c == '╌') {
+        if dashes(l) {
             inside = !inside;
         } else if inside && !l.starts_with('│') {
             out.push(format!("│ {l}"));
@@ -630,7 +714,7 @@ fn opts(screen: &Screen) -> Vec<Opt> {
 /// The question set a screen (and, for Claude's questions, its transcript) shows.
 /// `hc_msg`: herdr-core's one-line status (`approve Bash: touch /tmp/x`).
 pub fn build(session: &str, name: &str, codex: bool, screen: &Screen, transcript: Option<Vec<Tab>>, hc_msg: &str, context: &str) -> QuestionSet {
-    let mut q = QuestionSet { session: session.into(), name: name.into(), context: context.into(), status: "open".into(), ..Default::default() };
+    let mut q = QuestionSet { session: session.into(), name: name.into(), context: context.into(), status: "open".into(), cut: screen.cut, ..Default::default() };
     match screen.kind.as_str() {
         "ask" | "review" => {
             q.kind = "claude-ask".into();
@@ -708,12 +792,15 @@ pub fn build(session: &str, name: &str, codex: bool, screen: &Screen, transcript
     q
 }
 
+/// `set_command`: what the screen shows isn't the transcript's command as a whole.
+const OTHER_COMMAND: &str = "the screen shows another command than the transcript's, or only a part of it";
+
 /// `set` is the prompt of `call`: its whole command, where it runs, and
 /// what its agent says it is for when the prompt's start has scrolled away
 /// (the title was a line from the middle of the code then).
 pub fn set_command(set: &mut QuestionSet, call: crate::calls::Call) {
     set.held = if !crate::calls::shows_all(&set.detail, &call.command) {
-        "the screen shows another command than the transcript's, or only a part of it".into()
+        OTHER_COMMAND.into()
     } else if call.unboxed {
         "it asks to run outside its sandbox".into()
     } else {
@@ -721,6 +808,8 @@ pub fn set_command(set: &mut QuestionSet, call: crate::calls::Call) {
     };
     if !call.what.is_empty() && !set.detail.lines().next().is_some_and(crate::calls::bash_header) {
         set.title = format!("Allow: {}?", crate::gist::cut_at_word(call.what.trim_end_matches(['.', ':', '?']), 90));
+    } else if set.title == CUT_TITLE {
+        set.title = format!("Allow Bash: {}?", crate::gist::cut_at_word(call.command.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim(), 90));
     }
     (set.command, set.dir) = (call.command, call.dir);
 }
@@ -740,11 +829,16 @@ fn permission_title(hc_msg: &str, screen: &Screen) -> String {
             Some(("Update" | "Edit" | "Write" | "MultiEdit" | "NotebookEdit", path)) => format!("Allow editing {}?", file_name(path)),
             _ => format!("Allow {m}?"),
         },
+        // (A line from the middle of a command says nothing of what it does.)
+        None if screen.cut && !says_more => CUT_TITLE.into(),
         None if screen.kind == "menu" => screen.question.clone(),
         None if says_more => asked.to_string(),
         None => command_purpose(&screen.detail).or_else(|| first_said(&screen.detail)).map(|w| format!("Allow: {w}?")).unwrap_or_else(|| "Allow this?".into()),
     }
 }
+
+/// The title of a prompt whose start isn't on its screen.
+const CUT_TITLE: &str = "Allow this? Only a part of it can be read here";
 
 /// A dialog's first line that says what it is about, when it isn't a Bash
 /// command's ("Delete file", "Fetch https://…", a path): with the line
@@ -1532,6 +1626,7 @@ pub fn chosen_on_screen(set: &QuestionSet, screen: &str) -> Option<String> {
     if parse_screen(screen).is_some_and(|s| set.tabs.iter().any(|t| same_question(&s.question, &t.question)) && s.detail.trim() == set.detail.trim()) {
         return None;
     }
+    let screen = own_side(screen);
     let lines: Vec<&str> = screen.lines().map(|l| l.trim_end()).filter(|l| !is_rule(l)).collect();
     let plain = |s: &str| crate::introduce::task_from_prompt(s).unwrap_or_else(|| s.split_whitespace().collect::<Vec<_>>().join(" "));
     let last = |f: &dyn Fn(&str) -> bool| lines.iter().rev().take(80).map(|l| l.trim()).find(|l| f(&l.to_lowercase())).map(str::to_string);
@@ -2275,6 +2370,10 @@ pub fn compose_reply(set: &QuestionSet, answers: &[Answer]) -> Result<String> {
 /// that only writes Claude's own memory or notes (`memory_yes`) is none of
 /// these.
 pub fn must_escalate(set: &QuestionSet) -> Option<&'static str> {
+    // Before all that: what can't be read whole.
+    if unread(set) {
+        return Some(UNREAD);
+    }
     if memory_yes(set).is_some() {
         return None;
     }
@@ -2289,6 +2388,29 @@ pub fn must_escalate(set: &QuestionSet) -> Option<&'static str> {
     reason_of(&text, command.as_deref())
         .or_else(|| cut_with_rm_warning(set).then_some("Claude Code can't rule out an rm, and the command's start isn't shown"))
         .or_else(|| rm_warning(set).then_some(RM_WARNED))
+}
+
+/// Why a prompt that can't be read whole is the user's: its card says so.
+pub const UNREAD: &str = "only a part of what it would run can be read here: look at the session itself before you say yes";
+
+/// A prompt of which only a part could be read: its start has scrolled away
+/// or something stands beside it, and the transcript didn't give its
+/// command (or one that needn't be it). Whatever else it does isn't on its card, so no yes of the
+/// tower's, however harmless the rest looks. (A file prompt is judged by the
+/// files it names, which its question says.)
+pub fn unread(set: &QuestionSet) -> bool {
+    set.cut && matches!(set.kind.as_str(), "claude-permission" | "codex-menu" | "unknown") && (set.command.is_empty() || set.held == OTHER_COMMAND) && file_write(set).is_none()
+}
+
+/// A card's reason after its prompt was read again: `was`, unless what can be
+/// read of it changed.
+pub fn reason_now(set: &QuestionSet, was: &str) -> String {
+    match (unread(set), was == UNREAD) {
+        _ if was.is_empty() => String::new(),
+        (true, _) => UNREAD.into(),
+        (false, true) => must_escalate(set).unwrap_or("it needs your call").into(),
+        _ => was.into(),
+    }
 }
 
 /// A question at the end of a turn, for the 90/10 rule: what it asks (its
@@ -3847,6 +3969,10 @@ pub fn memory_yes(set: &QuestionSet) -> Option<usize> {
         return None;
     }
     let home = crate::config::home().to_string_lossy().into_owned();
+    // (Of a part of a prompt nobody knows what else it writes.)
+    if unread(set) {
+        return None;
+    }
     if let Some(files) = file_write_targets(set) {
         if files.is_empty() || !files.iter().all(|p| claude_folder_file(p, &home)) {
             return None;
@@ -4157,6 +4283,9 @@ pub fn safe_auto(set: &QuestionSet, answers: &[Answer]) -> Result<(Vec<Answer>, 
 /// brain's first recommendation must be one the tower may give (`safe_auto`),
 /// whatever the policy.
 pub fn decide(set: &QuestionSet, brain: Option<&str>, brain_reason: &str, policy: &str) -> (String, String) {
+    if unread(set) {
+        return ("escalate".into(), UNREAD.into());
+    }
     if policy == "ask-everything" {
         return ("escalate".into(), "you asked to decide everything yourself".into());
     }
@@ -4248,7 +4377,9 @@ pub fn decide_scored(
         line: line(risk, said.confidence.map(|_| confidence)),
         ..Default::default()
     };
-    let (d, why) = if policy == "ask-everything" {
+    let (d, why) = if unread(set) {
+        ("escalate".to_string(), UNREAD.to_string())
+    } else if policy == "ask-everything" {
         ("escalate".to_string(), "you asked to decide everything yourself".to_string())
     } else if let Some(why) = hard {
         ("escalate".into(), why.into())
@@ -4297,6 +4428,7 @@ pub fn picked_line(set: &QuestionSet) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use unicode_width::UnicodeWidthStr;
 
     /// A turn end that asks the user outright is theirs, never "asks nothing"
     /// (the eight of 14 Nov's audit, and the Android session's "Want me to do both?").
@@ -4323,6 +4455,232 @@ mod tests {
 
     fn fixture(name: &str) -> String {
         std::fs::read_to_string(format!("{}/tests/fixtures/questions/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap()
+    }
+
+    /// `screen` as it is read with a side panel open beside the chat, under
+    /// some empty rows: its border in one column from the top of the screen
+    /// down to `below` rows from the end. What stands in the panel looks like
+    /// a dialog here and there.
+    fn beside_a_panel(screen: &str, col: usize, below: usize) -> String {
+        const PANEL: &[&str] = &["  Boat list", "", "  Do you want to proceed?", "  ❯ 1. Yes, all of it", "    2. No", "  Esc to cancel", "────────────────────", "  - The jetty photos", "    are uploaded │ 12", "  Bash command", "  rm -rf ~/boats"];
+        let screen = format!("{}{screen}", "\n".repeat(12));
+        let rows: Vec<&str> = screen.lines().collect();
+        let to = rows.len() - below;
+        let with = |(i, l): (usize, &&str)| if i < to { format!("{l}{}│{}", " ".repeat(col.saturating_sub(l.width())), PANEL[i % PANEL.len()]) } else { l.to_string() };
+        rows.iter().enumerate().map(with).collect::<Vec<_>>().join("\n")
+    }
+
+    /// Every dialog the tower reads is read the same with a side panel open:
+    /// up to its own edge, whatever the panel says, and whether it goes down
+    /// to the screen's end or leaves the last rows to the chat (its answers
+    /// among them).
+    #[test]
+    fn a_side_panel_is_no_part_of_the_dialog_beside_it() {
+        let mut read = 0;
+        for f in std::fs::read_dir(format!("{}/tests/fixtures/questions", env!("CARGO_MANIFEST_DIR"))).unwrap() {
+            let name = f.unwrap().file_name().into_string().unwrap();
+            if !name.ends_with(".txt") {
+                continue;
+            }
+            let plain = fixture(&name);
+            let wide = plain.lines().map(|l| l.width()).max().unwrap();
+            let is = parse_screen(&plain);
+            read += usize::from(is.is_some());
+            for (col, below) in [(wide.max(40), 0), (wide.max(40) + 3, 0), (wide.max(40) + 1, 2), (wide.max(40), 6)] {
+                assert_eq!(parse_screen(&beside_a_panel(&plain, col, below)), is, "{name}, border at {col}, {below} rows below it");
+            }
+        }
+        assert!(read >= 20, "{read} dialogs");
+    }
+
+    /// What a card is made of: its title, its answers, its command, and
+    /// whether it is the user's. (Beside a panel the prompt was taken for a
+    /// menu of another kind: "Yes │ …", and its command wasn't on the card.)
+    #[test]
+    fn a_card_beside_a_side_panel_shows_the_prompt_and_nothing_else() {
+        let line = "─".repeat(78);
+        let dash = "╌".repeat(76);
+        for (command, theirs) in [("ls boats", false), ("rm -rf ~/boats", true), ("echo '船の一覧 ⚓ 🚣' && vercel deploy --prod", true), ("echo '☁\u{fe0f} over the boats'", false)] {
+            let plain = format!("⏺ I look at the boats first.\n\n\n\n{line}\n Bash command\n Look at the boat list\n{dash}\n {command}\n{dash}\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n Esc to cancel · Tab to amend\n");
+            let card = |screen: &str| build("t5", "shed", false, &parse_screen(screen).expect("a prompt"), None, "", "");
+            let titled = beside_a_panel(&plain, 80, 0).replacen("│  Boat list", "┌─ Boats ──", 1);
+            for screen in [plain.clone(), beside_a_panel(&plain, 80, 0), beside_a_panel(&plain, 80, 1), beside_a_panel(&plain, 80, 7), titled] {
+                let set = card(&screen);
+                assert_eq!((set.kind.as_str(), set.title.as_str()), ("claude-permission", "Allow: Look at the boat list?"));
+                assert_eq!(set.tabs[0].options.iter().map(|o| o.label.as_str()).collect::<Vec<_>>(), ["Yes", "No"]);
+                assert_eq!(shell_command(&set), Some(format!("Look at the boat list\n{command}")));
+                assert_eq!(must_escalate(&set).is_some(), theirs, "{command}");
+                assert_eq!(set.id, card(&plain).id);
+            }
+        }
+    }
+
+    /// Only a panel's border is an edge: a table in a command stays whole,
+    /// however long it is, and so does one in the conversation above it.
+    #[test]
+    fn a_table_in_a_command_is_no_side_panel() {
+        let line = "─".repeat(100);
+        let dash = "╌".repeat(98);
+        let rows: String = (1..=12).map(|n| format!(" │ {:<30}│ jetty {n:<12}│ rm -rf ~/boats/{n}\n", format!("boat {n}"))).collect();
+        let screen = format!("{}\n{line}\n Bash command\n Write the boat table\n{dash}\n │ cat > boats.txt <<'E'\n{rows} │ E\n{dash}\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n Esc to cancel\n", rows.replace(" │ ", "   "));
+        let s = parse_screen(&screen).unwrap();
+        assert_eq!(s.detail.matches("rm -rf ~/boats/").count(), 12, "{}", s.detail);
+        // Its start scrolled away, the table from the top of the screen on: it
+        // may be a panel then, and either way it isn't read whole.
+        let end = parse_screen(&end_of(&screen, 21)).unwrap();
+        assert_eq!(must_escalate(&build("t5", "shed", false, &end, None, "", "")), Some(UNREAD));
+    }
+
+    /// A Bash prompt whose command is `first` and fourteen harmless lines.
+    fn long_prompt(first: &str) -> (String, String) {
+        let command = format!("{first}{}", (1..=14).map(|n| format!("\necho \"jetty {n} is painted\"")).collect::<String>());
+        let gutter = command.lines().map(|l| format!(" │ {l}\n")).collect::<String>();
+        let (line, dash) = ("─".repeat(78), "╌".repeat(76));
+        (format!("⏺ I paint them now.\n\n{line}\n Bash command\n Paint the jetties\n{dash}\n{gutter}{dash}\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n Esc to cancel\n"), command)
+    }
+
+    fn end_of(screen: &str, rows: usize) -> String {
+        let l: Vec<&str> = screen.lines().collect();
+        l[l.len().saturating_sub(rows)..].join("\n")
+    }
+
+    fn first_yes(set: &QuestionSet) -> QuestionSet {
+        let yes = Rec { label: "Yes".into(), why: String::new(), choice: json!(0) };
+        QuestionSet { recommendations: Some(vec![TabRecs { tab: 0, options: vec![yes] }]), ..set.clone() }
+    }
+
+    /// Beside a side panel a long command's start was on no card, and a yes of
+    /// the tower's could go by what was left of it. What can't be read whole is
+    /// the user's, says so, and no word of the tower's changes that.
+    #[test]
+    fn a_command_that_cant_be_read_whole_is_never_the_towers_and_says_so() {
+        for first in ["rm -rf ~/boats", "vercel deploy --prod", "git push --force origin main", "echo start"] {
+            let (screen, command) = long_prompt(first);
+            let over = format!("{}\n", "─".repeat(78));
+            let odd = |words: &dyn Fn(&str) -> &'static str| -> String { screen.lines().map(|l| format!("{l}{}┆  {}\n", " ".repeat(80usize.saturating_sub(l.width())), words(l))).collect() };
+            let quiet = odd(&|_| "the boat list");
+            let undashed = screen.lines().filter(|l| !dashes(l.trim())).collect::<Vec<_>>().join("\n");
+            let parts = [
+                ("its start scrolled away", end_of(&screen, 18)),
+                ("beside a panel", end_of(&beside_a_panel(&screen, 80, 0), 18)),
+                ("beside a panel that ends above the answers", end_of(&beside_a_panel(&screen, 80, 6), 18)),
+                ("under a rule of its own", format!("{over}{}", end_of(&screen, 18))),
+                ("its start scrolled away, without dashed lines", end_of(&undashed, 17)),
+                ("beside something with another border", quiet.clone()),
+                ("beside that, its start scrolled away", end_of(&quiet, 18)),
+                ("beside another border and questions", odd(&|_| "which boat?")),
+                ("beside another border and questions over it", odd(&|l| if l.contains("proceed") { "the boat list" } else { "which boat?" })),
+                ("under a menu's options", end_of(&screen, 18).replace("Do you want to proceed?", "echo done")),
+            ];
+            for (which, part) in &parts {
+                let codex = *which == "under a menu's options";
+                let set = first_yes(&build("t5", "shed", codex, &parse_screen(part).unwrap(), None, "", ""));
+                assert_eq!(must_escalate(&set), Some(UNREAD), "{first}, {which}: {}", set.detail);
+                assert_eq!(memory_yes(&set), None);
+                let sure = Said { risk: Some(crate::scoring::Risk::Low), confidence: Some(0.99), ..Default::default() };
+                for policy in ["normal", "keep-moving", "ask-everything"] {
+                    assert_eq!(decide(&set, Some("auto"), "routine", policy), ("escalate".to_string(), UNREAD.to_string()), "{first}, {which}");
+                    let (d, why, scores) = decide_scored(&set, Some("auto"), "routine", policy, &sure, &Default::default(), &Default::default(), None);
+                    assert_eq!((d.as_str(), why.as_str(), scores.risk), ("escalate", UNREAD, crate::scoring::Risk::High), "{first}, {which}");
+                }
+                if !which.contains("beside a") && !which.contains("beside s") || which.starts_with("beside a panel") {
+                    assert!(!set.title.contains("jetty") && !set.detail.contains(first), "{first}, {which}: {}", set.title);
+                }
+            }
+            // The transcript gives the command: it is read whole, and by its own words.
+            for part in [&parts[0].1, &parts[1].1, &parts[2].1] {
+                let mut set = first_yes(&build("t5", "shed", false, &parse_screen(part).unwrap(), None, "", ""));
+                assert!(crate::calls::shows_all(&set.detail, &command), "{}", set.detail);
+                set_command(&mut set, crate::calls::Call { command: command.clone(), ..Default::default() });
+                assert_eq!((set.title.as_str(), set.held.as_str(), shell_command(&set).is_some_and(|c| c.contains(first))), (format!("Allow Bash: {first}?").as_str(), "", true));
+                let why = must_escalate(&set);
+                assert!(why != Some(UNREAD) && why.is_some() == (first != "echo start"), "{first}: {why:?}");
+                assert_eq!(decide(&set, Some("auto"), "routine", "normal").0 == "auto", first == "echo start");
+                let cut = QuestionSet { command: String::new(), ..set.clone() };
+                assert_eq!((reason_now(&cut, "it costs money").as_str(), reason_now(&cut, "").as_str()), (UNREAD, ""));
+                assert_eq!((reason_now(&set, UNREAD), reason_now(&set, "it costs money")), (why.unwrap_or("it needs your call").to_string(), "it costs money".to_string()));
+            }
+            // It gives one the screen shows something else of: still not read whole.
+            let mut other = first_yes(&build("t5", "shed", false, &parse_screen(&parts[0].1).unwrap(), None, "", ""));
+            set_command(&mut other, crate::calls::Call { command: format!("{command}\necho \"and one more\""), ..Default::default() });
+            assert_eq!((other.held.as_str(), must_escalate(&other)), (OTHER_COMMAND, Some(UNREAD)));
+            // All of it on the screen: as ever.
+            let whole = build("t5", "shed", false, &parse_screen(&screen).unwrap(), None, "", "");
+            assert!(!whole.cut && must_escalate(&whole) != Some(UNREAD) && whole.detail.contains(first));
+        }
+    }
+
+    /// A prompt is read whole, or its card says so: with lines of its own in
+    /// the command, drawn with dashed lines around it or without.
+    #[test]
+    fn a_prompt_is_read_whole_or_its_card_says_so() {
+        let (line, dash) = ("─".repeat(78), format!("{}\n", "╌".repeat(76)));
+        let command = format!("echo first a look at every boat there is before anything else is done, and && echo boats && echo {} && echo gone", "─".repeat(120));
+        let shown: String = command.chars().collect::<Vec<_>>().chunks(74).map(|c| format!("   {}\n", c.iter().collect::<String>())).collect();
+        let read = |screen: &str| build("t5", "shed", false, &parse_screen(screen).unwrap(), None, "", "");
+        let flat = |s: &str| s.chars().filter(|c| !c.is_whitespace() && *c != '│').collect::<String>();
+        for d in [dash.as_str(), ""] {
+            let end = "\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n Esc to cancel\n";
+            let screen = format!("⏺ I tidy up.\n\n{line}\n Bash command\n Tidy up the boats\n{d}{shown}{d}{end}");
+            let set = read(&screen);
+            assert!(!set.cut && must_escalate(&set).is_none() && flat(&set.detail).contains(&flat(&command)), "{d:?}: {set:?}");
+            assert_eq!(must_escalate(&read(&end_of(&screen, 9))), Some(UNREAD), "{d:?}, its start scrolled away");
+            // No header under the line: nothing of it, only its rows, or only its notes.
+            for rest in ["", "   echo gone\n", " This command requires approval\n"] {
+                let set = read(&format!("⏺ I tidy up.\n\n{line}\n{rest}{d}{end}"));
+                assert_eq!((must_escalate(&set), set.title.as_str()), (Some(UNREAD), CUT_TITLE), "{d:?} {rest:?}");
+            }
+        }
+    }
+
+    /// A long file prompt is judged by its files, and a dialog of another
+    /// kind that is all on its screen is read as before.
+    #[test]
+    fn a_file_prompt_and_a_whole_menu_arent_unread() {
+        let line = "─".repeat(78);
+        let diff: String = (1..=20).map(|n| format!(" {n:>3} +  the jetty of boat {n}\n")).collect();
+        let edit = format!("{line}\n Edit file\n boats.md\n{}\n{diff}{}\n Do you want to make this edit to boats.md?\n ❯ 1. Yes\n   2. No\n\n Esc to cancel\n", "╌".repeat(76), "╌".repeat(76));
+        let set = build("t5", "shed", false, &parse_screen(&end_of(&edit, 15)).unwrap(), None, "", "");
+        assert!(set.cut && !unread(&set) && must_escalate(&set).is_none(), "{set:?}");
+        assert_eq!(set.title, "Do you want to make this edit to boats.md?");
+        let menu = format!("{line}\n New MCP server found: boat-db\n\n Use this MCP server?\n ❯ 1. Yes\n   2. No\n\n Esc to cancel\n");
+        let set = build("t5", "shed", false, &parse_screen(&menu).unwrap(), None, "", "");
+        assert!(!set.cut && must_escalate(&set).is_none() && set.title == "Use this MCP server?");
+        let odd: String = menu.lines().map(|l| format!("{l}{}┆  which boat?\n", " ".repeat(80usize.saturating_sub(l.width())))).collect();
+        assert_eq!(must_escalate(&build("t5", "shed", false, &parse_screen(&odd).unwrap(), None, "", "")), Some(UNREAD));
+    }
+
+    /// The end of a prompt that writes a note in Claude's own memory: what
+    /// ran before the note isn't on the card, so it isn't the tower's yes.
+    #[test]
+    fn the_end_of_a_memory_note_is_no_yes() {
+        let whole = fixture("claude-permission-memory-note.txt").replace("{home}", &crate::config::home().to_string_lossy());
+        let of = |screen: &str| build("t5", "shed", false, &parse_screen(screen).unwrap(), None, "", "");
+        assert_eq!(must_escalate(&of(&whole)), None);
+        let l: Vec<&str> = whole.lines().collect();
+        let last = l.iter().rposition(|l| l.contains("tail -1")).unwrap();
+        let end = of(&l[last..].join("\n"));
+        assert!(end.cut && memory_yes(&end).is_none() && must_escalate(&end) == Some(UNREAD));
+        assert_eq!(must_escalate(&QuestionSet { cut: false, ..end }), None, "what is left of it alone reads as a note");
+    }
+
+    /// An answer with a border in its own words is no edge.
+    #[test]
+    fn an_answer_with_a_border_in_it_stays_whole() {
+        let line = "─".repeat(90);
+        let screen = format!("{line}\n Which layout for the boat list?\n\n ❯ 1. Boats on the left side │ jetties on the right\n   2. Jetties on the left side │ boats on the right\n\n Esc to cancel\n");
+        let s = parse_screen(&screen).unwrap();
+        assert_eq!(s.options.iter().map(|o| o.label.as_str()).collect::<Vec<_>>(), ["Boats on the left side │ jetties on the right", "Jetties on the left side │ boats on the right"]);
+    }
+
+    /// What was chosen in the terminal is read up to the same edge.
+    #[test]
+    fn what_was_chosen_beside_a_side_panel_is_the_answer_alone() {
+        let ask = build("t37", "boats", false, &parse_screen(&fixture("claude-ask-tab1.txt")).unwrap(), None, "", "");
+        let after = fixture("claude-ask-answered.txt");
+        let chosen = chosen_on_screen(&ask, &after);
+        assert!(chosen.is_some());
+        assert_eq!(chosen_on_screen(&ask, &beside_a_panel(&after, 200, 5)), chosen);
     }
 
     /// A permission card's title says what is asked, on a phone with no

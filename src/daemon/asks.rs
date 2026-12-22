@@ -1872,6 +1872,7 @@ impl Asks {
                     if set.command.is_empty() {
                         (set.command, set.dir, set.held) = (o.command.clone(), o.dir.clone(), o.held.clone());
                     }
+                    set.reason = questions::reason_now(&set, &set.reason);
                     (set.does, set.reading) = (o.does.clone(), o.reading);
                     // What a tab was answered with stays known after the screen stops showing it.
                     for (t, was) in set.tabs.iter_mut().zip(&o.tabs) {
@@ -1900,7 +1901,7 @@ impl Asks {
                         set.space = set.space.take().or_else(|| old.space.clone());
                         if old.state.decision == Decision::Escalated {
                             set.state.decision = Decision::Escalated;
-                            set.reason = old.reason.clone();
+                            set.reason = questions::reason_now(&set, &old.reason);
                             set.scores = old.scores.clone();
                         }
                         set.recommendations = old.recommendations.as_ref().map(|recs| {
@@ -1948,6 +1949,11 @@ impl Asks {
         // The user's with nothing to tap (a wait, a question after their own turn): buttons.
         if set.kind == "text" && set.state.decision == Decision::Escalated && self.give_buttons(&set.id) {
             set = self.get(&set.id).unwrap_or(set);
+        }
+        // Not all of it can be read: the user's at once, with no recommendation (it would go by a part of it).
+        if set.state.decision == Decision::Deciding && questions::unread(&set) {
+            self.escalate(&set.id, questions::UNREAD);
+            return self.get(&set.id).unwrap_or(set);
         }
         // Claude's own memory or notes, the session's own PR: the tower's yes, nobody asked.
         // (Never to a turn that may ask nothing at all.)
@@ -2683,7 +2689,11 @@ impl Asks {
     }
 
     /// The tower's own yes to `set` (`own_yes`), when it has one.
+    /// None for one it can't read whole.
     fn own_yes_of(&self, set: &QuestionSet) -> Option<questions::RuleYes> {
+        if questions::unread(set) {
+            return None;
+        }
         if let Some(yes) = questions::memory_yes(set) {
             let label = set.tabs.first().and_then(|t| t.options.get(yes)).map(|o| o.label.clone()).unwrap_or_default();
             return Some(questions::RuleYes { label, choice: json!(yes), why: MEMORY_YES.into() });
@@ -4449,6 +4459,9 @@ pub(super) mod tests {
             assert!(told(&brain, 1).is_empty());
             assert_eq!(a.recheck(&set, &pick(0)).unwrap(), pick(0));
             assert!(a.recheck(&set, &pick(1)).is_err(), "never another option");
+            // Only a part of it could be read: what else it starts isn't known.
+            let part = QuestionSet { cut: true, ..set.clone() };
+            assert!(a.own_yes_of(&set).is_some() && a.own_yes_of(&part).is_none() && a.recheck(&part, &pick(0)).is_err(), "{cmd}");
         }
         for (i, (cmd, base, workflow, migrations)) in [
             ("gh workflow run deploy.yml --ref main", "dev", deploys, vec![]),
@@ -7733,6 +7746,35 @@ mod command_tests {
         // The same one again in a session started anew: no second call.
         a.upsert(prompt("t2", TESTS));
         assert_eq!((answered.lock().unwrap().clone(), asked.lock().unwrap().len()), (vec!["qt1".to_string(), "qt2".into()], 1));
+    }
+
+    /// A prompt of which only the end can be read (beside a side panel a long
+    /// command's start was on no card): the user gets it at once and its card
+    /// says why; the tower recommends no answer and types nothing. Read whole
+    /// a moment later, the card no longer says so.
+    #[test]
+    fn a_prompt_that_cant_be_read_whole_goes_to_the_user_and_says_so() {
+        let part = || {
+            let mut set = prompt("t1", TESTS);
+            (set.command, set.held, set.cut) = (String::new(), String::new(), true);
+            set
+        };
+        let (a, told, answered, asked) = reading(|_| Ok(HARMLESS.into()));
+        let heard = Arc::new(Mutex::new(vec![]));
+        let h = heard.clone();
+        a.set_notify(move |_, line| h.lock().unwrap().push(line.to_string()));
+        let s = a.upsert(part());
+        assert_eq!((s.state.decision, s.reason.as_str()), (Decision::Escalated, questions::UNREAD));
+        assert_eq!(heard.lock().unwrap().len(), 1);
+        assert!(!heard.lock().unwrap()[0].contains("I'd say"), "{heard:?}");
+        let word = a.recommend_scored("qt1", &json!([{ "tab": 0, "options": [{ "label": "Yes", "choice": 0 }] }]), Some("auto"), "routine", false, &questions::Said { risk: Some(crate::scoring::Risk::Low), confidence: Some(0.99), ..Default::default() });
+        assert!(word.is_err() && a.get("qt1").unwrap().recommendations.is_none(), "no yes is recommended for what nobody could read");
+        assert!(told.lock().unwrap().is_empty() && asked.lock().unwrap().is_empty() && answered.lock().unwrap().is_empty());
+        let yes = vec![Answer { tab: 0, choice: json!(0), attachments: vec![] }];
+        assert_eq!(a.recheck(&part(), &yes).unwrap_err(), questions::UNREAD);
+        // Its command came: still the user's, but no longer for that.
+        let s = a.upsert(prompt("t1", TESTS));
+        assert_eq!((s.state.decision, s.reason.as_str()), (Decision::Escalated, "it needs your call"));
     }
 
     /// Claude Code warns of a removal it can't rule out in commands that have
