@@ -4795,6 +4795,22 @@ mod tests {
         assert_eq!(b.find(&id).unwrap().hold.as_ref().map(|h| h.reason.as_str()), Some("after the demo"));
     }
 
+    /// The same session asks again with another sign before a name: another
+    /// question, told. ("Shall I delete ./shop?", then "… /shop?", was silent.)
+    #[test]
+    fn a_question_about_another_path_is_told() {
+        for (x, y) in [("./shop", "/shop"), ("../shop", "./shop"), (".env", "env"), ("*.png", ".png"), ("_old", "old")] {
+            let mut b = Book::default();
+            let mut told = 0;
+            for q in [x, y] {
+                let set = ends("t1", &format!("Shall I delete {q}?"));
+                let fresh = b.sync_questions(&asked_all(std::slice::from_ref(&set)), &|_| State::Stopped, MIN).fresh;
+                told += fresh.iter().filter(|id| b.claim_told(id) == Some(true)).count();
+            }
+            assert_eq!(told, 2, "{x}, then {y}");
+        }
+    }
+
     /// A raise and a question of its own session are two cards, each told,
     /// whichever comes first and however alike they sound. Only in the very same
     /// words, with nothing more in the raise, they are one, told once. The question took

@@ -1825,7 +1825,8 @@ fn bare_words(text: &str) -> Vec<String> {
     let around = |c: char| matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | '؟' | '،' | '؛' | '"' | '“' | '”' | '„' | '«' | '»' | '(' | ')' | '[' | ']' | '{' | '}' | '`' | '_' | '…' | '|' | '•');
     text.split_whitespace()
         // ("isn't" is one word, whichever apostrophe it has.)
-        .map(|w| w.trim_matches(around).replace(['\'', '’', '‘'], ""))
+        // (What a name starts with is part of it: "./shop" isn't "/shop", ".env" isn't "env".)
+        .map(|w| w.trim_end_matches(around).trim_start_matches(|c| around(c) && !matches!(c, '.' | '_')).replace(['\'', '’', '‘'], ""))
         .filter(|w| !w.is_empty() && !["-", "–", "—", "*"].contains(&w.as_str()))
         .map(|w| if w.chars().all(char::is_alphabetic) { w.to_lowercase() } else { w })
         .filter(|w| !matches!(w.as_str(), "please" | "bitte"))
