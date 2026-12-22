@@ -185,6 +185,10 @@ impl Stretch {
         // (0 for the card: the user wants none, for the PRs neither.)
         let late = reviews > 0 && l.card > 0 && if self.card.is_some() { !above(free, l.hold) } else { free < l.hold as f64 };
         if !full && !late {
+            // (Put away, and still little room: remembered, so the next PR that waits long doesn't bring it again.)
+            if !open && self.card.as_ref().is_some_and(|c| c.only_reviews) && !above(free, l.hold) {
+                return due;
+            }
             due.over = self.card.is_some() || open;
             (self.card, self.full_said) = (None, false);
             return due;
