@@ -51,10 +51,25 @@ fn since(ms: u64) -> String {
 }
 
 /// The line on a card asked again: how the last time ended, and when. One that says how long ago
-/// ("Asked again, 3 minutes after you answered: Yes") has its time already.
+/// ("Asked again, 3 minutes after you answered: Yes") has its time already, and an answer that was
+/// taken back needs none.
 fn again_line(why: &str, when: &str) -> String {
     let why = why.trim().trim_end_matches('.');
-    if why.starts_with("Asked again,") { why.to_string() } else { format!("{why} at {when}") }
+    if why.starts_with("Asked again:") { format!("{why} at {when}") } else { why.to_string() }
+}
+
+/// Why `d` is back, from hold or answered before.
+fn back_words(d: &Decision) -> Option<String> {
+    if let Some(b) = d.back.as_ref().filter(|b| !b.why.trim().is_empty()) {
+        return Some(format!("Back from hold: {}", b.why.trim()));
+    }
+    // The same card asked again: how it ended the time before ("Asked again: you answered “go ahead”").
+    let a = d.again.as_ref().filter(|a| !a.why.trim().is_empty())?;
+    Some(again_line(&a.why, &super::talk::when(a.at_ms)))
+}
+
+fn back_el(words: String) -> gpui::Div {
+    div().text_size(px(12.0)).line_height(px(17.0)).text_color(rgb(AMBER)).child(words)
 }
 
 impl Panel {
@@ -206,15 +221,21 @@ impl Panel {
         )
     }
 
-    /// The line on a card that came back from hold: why.
-    pub(super) fn back_line(d: &Decision) -> Option<AnyElement> {
-        let line = |text: String| div().text_size(px(12.0)).line_height(px(17.0)).text_color(rgb(AMBER)).child(text).into_any_element();
-        if let Some(b) = d.back.as_ref().filter(|b| !b.why.trim().is_empty()) {
-            return Some(line(format!("Back from hold: {}", b.why.trim())));
-        }
-        // The same card asked again: how it ended the time before ("Asked again: you answered “go ahead”").
-        let a = d.again.as_ref().filter(|a| !a.why.trim().is_empty())?;
-        Some(line(again_line(&a.why, &super::talk::when(a.at_ms))))
+    /// The line over a card that came back: why. Three lines of it, `whole` with the card's Details.
+    pub(super) fn back_line(d: &Decision, whole: bool) -> Option<AnyElement> {
+        Some(back_el(back_words(d)?).debug_selector(|| "back-line".into()).when(!whole, look::lines(3)).into_any_element())
+    }
+
+    /// What that line says by now, when that came while the card was open: under
+    /// the card, where it moves none of its answers.
+    pub(super) fn late_line(&self) -> Option<AnyElement> {
+        let words = self.held.as_ref()?.late.clone()?;
+        Some(back_el(words).px(px(4.0)).debug_selector(|| "late-line".into()).into_any_element())
+    }
+
+    /// `live`'s words, when they aren't those of `first`.
+    pub(super) fn late_words(first: &Decision, live: &Decision) -> Option<String> {
+        back_words(live).filter(|w| back_words(first).as_ref() != Some(w))
     }
 
     /// The "On hold" section's cards: what each is, the user's words, what
@@ -276,5 +297,6 @@ mod tests {
     fn a_card_asked_again_says_when_once() {
         assert_eq!(again_line("Asked again, 3 minutes after you answered: Yes", "12:36 PM"), "Asked again, 3 minutes after you answered: Yes");
         assert_eq!(again_line("Asked again: it ended: merged elsewhere.", "12:36 PM"), "Asked again: it ended: merged elsewhere at 12:36 PM");
+        assert_eq!(again_line("Your answer was taken back before it went in: \"Yes.\"", "12:36 PM"), "Your answer was taken back before it went in: \"Yes.\"");
     }
 }

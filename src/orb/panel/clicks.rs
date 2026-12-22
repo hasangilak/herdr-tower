@@ -1283,3 +1283,198 @@ fn the_other_buttons_as_before_need_their_time_too(cx: &mut TestAppContext) {
         assert!(taken(&mut w), "{full}: \"Make it a rule\" is dead");
     }
 }
+
+/// `state.json` with `cards` open, and answers of the user's that wait for a turn to end.
+fn waiting(cards: &[Value], waits: &[&str]) -> Value {
+    let w: Vec<Value> = waits.iter().map(|d| json!({ "question": format!("q-{d}"), "decision": d, "session": "t5", "name": "menu", "space": "shop", "title": "Which logo?", "answer": format!("Yes to {d}"), "own": false, "at_ms": 1 })).collect();
+    json!({ "running": true, "decisions": cards, "decisions_count": cards.len(), "questions": [], "answers_waiting": w, "missions": { "spaces": [{ "name": "shop", "state": "active", "sessions": [] }] } })
+}
+
+/// What the tower was asked to take back.
+fn taken_back() -> Vec<String> {
+    crate::protocol::SENT.with_borrow(|s| s.iter().flatten().filter(|r| r["cmd"] == "take_back").map(|r| r["id"].as_str().unwrap_or("").to_string()).collect())
+}
+
+/// `n` cards the user hasn't answered, so many that the last ones are under "Show all".
+fn many(n: usize) -> Vec<Value> {
+    (1..=n)
+        .map(|i| {
+            let mut q = question(&format!("d{i}"));
+            q["title"] = json!(format!("Question number {i}?"));
+            q
+        })
+        .collect()
+}
+
+/// The panel, the full window and a space's page, in the new look and as before, all of it in view.
+fn each_place(cx: &mut TestAppContext, check: impl Fn(&mut Win, &str)) {
+    for look in [Choice::Night, Choice::Before] {
+        for place in ["panel", "window", "space"] {
+            crate::protocol::SENT.set(Some(vec![]));
+            let mut w = Win::open(cx, "waits", look, place != "panel", vec![], vec![]);
+            w.cx.simulate_resize(size(px(if place == "panel" { super::W } else { 1400.0 }), px(4000.0)));
+            if place == "space" {
+                w.has(waiting(&[], &[]), &[]);
+                w.panel.clone().update(w.cx, |p, cx| p.nav_to(crate::orb::nav::Scope::Space("shop".into()), cx));
+            }
+            check(&mut w, &format!("{look:?}, {place}"));
+            crate::protocol::SENT.set(None);
+        }
+    }
+}
+
+/// Of two answers that wait, a double click on Undo takes back the one: with a
+/// long queue its card is one more under "Show all", and the next Undo comes
+/// up right there.
+#[gpui::test]
+fn a_double_click_takes_back_one_answer_that_waits(cx: &mut TestAppContext) {
+    each_place(cx, |w, at| {
+        let mut cards = many(9);
+        w.has(waiting(&cards, &["d20", "d21"]), &[]);
+        wait(READ);
+        let p = w.place("undo-d20");
+        w.click(p, 1, 0);
+        assert_eq!(taken_back(), ["d20"], "{at}: its Undo is dead");
+        assert!(w.at("undo-d20").is_none(), "{at}: it is back until the tower's state is in");
+        w.click(p, 2, 0);
+        cards.push(question("d20"));
+        w.has(waiting(&cards, &["d21"]), &[]);
+        w.click(p, 2, 0);
+        assert_eq!(taken_back(), ["d20"], "{at}: the next one's too");
+        assert_eq!(w.panel.read_with(w.cx, |p, _| p.shown_open.clone()).as_deref(), Some("d20"), "{at}: its card isn't the open one");
+        wait(READ);
+        let p = w.place("undo-d21");
+        w.click(p, 1, 0);
+        assert_eq!(taken_back(), ["d20", "d21"], "{at}: the other's Undo is dead");
+    });
+}
+
+/// The first answer goes in by itself, and the next one's Undo comes up where
+/// its was: the press meant for the first takes nothing back, and says so.
+#[gpui::test]
+fn an_answer_that_goes_in_leaves_the_next_ones_undo_unpressed(cx: &mut TestAppContext) {
+    each_place(cx, |w, at| {
+        for (cards, first, next) in [(vec![], "d20", "d21"), (many(1), "d30", "d31")] {
+            crate::protocol::SENT.set(Some(vec![]));
+            w.has(waiting(&cards, &[first, next]), &[]);
+            wait(READ);
+            let p = w.place(&format!("undo-{first}"));
+            w.has(waiting(&cards, &[next]), &[]);
+            let up = Instant::now();
+            assert!(w.at(&format!("undo-{next}")).unwrap().contains(&p), "{at}: it no longer comes up in its place, this test shows nothing");
+            w.click(p, 1, 0);
+            if stalled(up) {
+                continue;
+            }
+            assert_eq!(taken_back(), Vec::<String>::new(), "{at}, {} cards", cards.len());
+            assert!(w.panel.read_with(w.cx, |p, _| p.still.told()).is_some() && w.at("not-sent").is_some(), "{at}, {} cards: and nothing was said", cards.len());
+            wait(READ);
+            w.click(p, 1, 0);
+            assert_eq!(taken_back(), [next], "{at}: its calm press is dead");
+        }
+    });
+}
+
+/// It went in before the tower could take it back: its line stays while the
+/// state has it, and Undo can be pressed again.
+#[gpui::test]
+fn an_answer_that_isnt_taken_back_has_its_line_again(cx: &mut TestAppContext) {
+    let mut w = Win::open(cx, "refused", Choice::Night, false, vec![], vec![]);
+    w.has(waiting(&[], &["d20"]), &[]);
+    wait(READ);
+    let p = w.place("undo-d20");
+    // (No tower: the test's window can't reach one.)
+    w.click(p, 1, 0);
+    assert!(w.at("undo-d20").is_some(), "its line is gone, and it still waits");
+    assert!(w.panel.read_with(w.cx, |p, _| p.status.clone()).is_some_and(|(ok, _)| !ok), "nobody says that it failed");
+    // Taken back, answered anew, and waiting again: another answer, with a line of its own.
+    crate::protocol::SENT.set(Some(vec![]));
+    wait(READ);
+    w.click(p, 1, 0);
+    assert!(w.at("undo-d20").is_none());
+    let mut state = waiting(&[], &["d20"]);
+    state["answers_waiting"][0]["at_ms"] = json!(2);
+    w.has(state, &[]);
+    assert!(w.at("undo-d20").is_some(), "the new answer's line never shows");
+    crate::protocol::SENT.set(None);
+}
+
+/// "1 answer waits" is in the head, which doesn't change its height for it.
+#[gpui::test]
+fn the_head_says_that_an_answer_waits(cx: &mut TestAppContext) {
+    for full in [false, true] {
+        let mut w = Win::open(cx, "head", Choice::Night, full, vec![], vec![]);
+        // (Low, so the lines under the queue are out of view.)
+        w.cx.simulate_resize(if full { size(px(1100.0), px(520.0)) } else { size(px(super::W), px(460.0)) });
+        let cards = many(9);
+        w.has(waiting(&cards, &[]), &[]);
+        assert!(w.at("to-answers").is_none());
+        let answer = w.answer("d1");
+        w.has(waiting(&cards, &["d20"]), &[]);
+        assert_eq!(w.answer("d1"), answer, "full {full}: the card moved");
+        assert!(!w.panel.read_with(w.cx, |p, _| p.still.shown("undo-d20")), "full {full}: its line is in view anyway, this test shows nothing");
+        assert!(w.at("to-answers").is_some(), "full {full}: nothing says that it waits");
+    }
+}
+
+/// Undo far down in the list: the card it opens is in view, whether the
+/// tower's new state comes before its yes or after.
+#[gpui::test]
+fn undo_shows_the_card_it_opens(cx: &mut TestAppContext) {
+    for look in [Choice::Night, Choice::Before] {
+        for full in [false, true] {
+            crate::protocol::SENT.set(Some(vec![]));
+            let mut w = Win::open(cx, "undo-top", look, full, vec![], vec![]);
+            w.cx.simulate_resize(if full { size(px(1100.0), px(520.0)) } else { size(px(super::W), px(460.0)) });
+            let mut cards = many(9);
+            w.has(waiting(&cards, &["d20"]), &[]);
+            let position = if full { gpui::point(px(900.0), px(300.0)) } else { gpui::point(px(190.0), px(250.0)) };
+            w.cx.simulate_event(gpui::ScrollEvent { position, delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(-5000.0))), ..Default::default() });
+            w.draw();
+            wait(READ);
+            let p = w.place("undo-d20");
+            w.click(p, 1, 0);
+            assert_eq!(taken_back(), ["d20"], "{look:?}, full {full}");
+            wait(300);
+            cards.push(question("d20"));
+            w.has(waiting(&cards, &[]), &[]);
+            w.draw();
+            let a = w.answer("d20");
+            let high = if full { 520.0 } else { 460.0 };
+            assert!(a.y > px(60.0) && a.y < px(high), "{look:?}, full {full}: its answers are at {a:?}");
+            crate::protocol::SENT.set(None);
+        }
+    }
+}
+
+/// An answer that waits is said once: not as a card "Sending your answer" too.
+#[gpui::test]
+fn an_answer_that_waits_is_said_once_as_before(cx: &mut TestAppContext) {
+    let mut w = Win::open(cx, "once", Choice::Before, false, vec![], vec![]);
+    let mut going = question("d20");
+    going["state"] = json!("answering");
+    w.has(waiting(&[going.clone()], &[]), &[]);
+    assert!(w.at("sending-d20").is_some(), "one that goes in at once has its card");
+    w.has(waiting(&[going], &["d20"]), &[]);
+    assert!(w.at("sending-d20").is_none() && w.at("undo-d20").is_some());
+}
+
+/// Why a card is back changes while it is open (a question of the user's on it
+/// is answered): that stands under it, and its answers stay where they are.
+#[gpui::test]
+fn why_a_card_is_back_moves_no_answer(cx: &mut TestAppContext) {
+    each_place(cx, |w, at| {
+        let mut card = question("d1");
+        card["again"] = json!({ "why": "You asked: \"Which one is cheaper?\"", "at_ms": 1 });
+        w.has(waiting(&[card.clone()], &[]), &[]);
+        assert!(w.at("back-line").is_some() && w.at("late-line").is_none(), "{at}");
+        let was = w.answer("d1");
+        wait(READ);
+        // Somebody is at it.
+        w.cx.simulate_mouse_move(was, None, Modifiers::default());
+        card["again"]["why"] = json!(format!("You asked: \"Which one is cheaper?\" The tower: {}", "the blue one, by a little. ".repeat(12)));
+        w.has(waiting(&[card.clone()], &[]), &[]);
+        assert_eq!(w.answer("d1"), was, "{at}: its answers moved");
+        assert!(w.at("late-line").is_some(), "{at}: and what came isn't said");
+    });
+}

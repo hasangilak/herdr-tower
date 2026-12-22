@@ -1222,6 +1222,7 @@ impl Panel {
             sub.push(format!("{} quiet", missions.quiet.len()));
         }
         sub.push("the main tower".into());
+        sub.extend(self.waits_words(cx));
         let head = whead(
             "All spaces",
             vec![div().child(sub.join(" · ")).into_any_element()],

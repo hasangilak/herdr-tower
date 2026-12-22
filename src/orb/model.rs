@@ -1848,6 +1848,8 @@ impl Receipt {
 /// showing. Kept with the tower's state, so every view has the same.
 #[derive(Debug, Default)]
 pub struct Deck {
+    /// Taken back, and not in the queue yet: it opens once it is (`opens`).
+    coming: Option<String>,
     /// The decision picked to be the open card.
     pub focus: Option<String>,
     /// The request (its time) whose reply the user closed.
@@ -1958,7 +1960,7 @@ impl Deck {
 
     /// The queue was left (closed, another view): the next look starts at its first card.
     pub fn look_away(&mut self) {
-        (self.showing, self.focus) = (None, None);
+        (self.showing, self.focus, self.coming) = (None, None, None);
     }
 
     /// An answer was given to `id` here: it goes after `TAKE_BACK_MS`
@@ -2041,7 +2043,13 @@ impl Deck {
 
     /// Picks a card: it is the open one while it is the user's.
     pub fn pick(&mut self, id: &str) {
-        self.focus = Some(id.to_string());
+        (self.focus, self.coming) = (Some(id.to_string()), None);
+    }
+
+    /// The same for a card that is the user's again, as soon as the state has it.
+    pub fn opens(&mut self, id: &str) {
+        self.pick(id);
+        self.coming = Some(id.to_string());
     }
 
     /// The user answered `id` here; `text` is what its receipt will say.
@@ -2105,6 +2113,9 @@ impl Deck {
         }
         if self.focus.as_ref().is_some_and(|f| !all.iter().any(|d| d.yours() && &d.id == f)) {
             self.focus = None;
+        }
+        if self.coming.as_ref().is_some_and(|c| all.iter().any(|d| d.yours() && &d.id == c)) {
+            self.focus = self.coming.take();
         }
         self.trouble.retain(|id, _| live.contains(id));
         self.going = all.iter().filter(|d| d.state == Stage::Answering).map(|d| d.id.clone()).collect();
@@ -2717,6 +2728,18 @@ mod tests {
         assert_eq!(deck.at(&[d("d1"), d("d2")]).as_deref(), Some("d2"));
         deck.look_away();
         assert_eq!(deck.at(&[d("d1"), d("d2")]), None);
+        // Taken back, and in the queue only a moment later: it opens then, unless another was picked meanwhile.
+        for other in [false, true] {
+            deck.opens("d3");
+            deck.sync(&[d("d1"), d("d2")], 0);
+            assert_eq!(deck.at(&[d("d1"), d("d2")]), None);
+            if other {
+                deck.pick("d2");
+            }
+            let all = [d("d1"), d("d2"), d("d3")];
+            deck.sync(&all, 0);
+            assert_eq!(deck.at(&all).as_deref(), Some(if other { "d2" } else { "d3" }));
+        }
     }
 
     #[test]

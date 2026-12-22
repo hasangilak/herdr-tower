@@ -1262,7 +1262,7 @@ impl Panel {
                                 .child(div().min_w_0().truncate().child(sub.join(" · ")))
                                 .children(stake_word(r).map(|w| div().flex_none().text_color(rgb(ROSE)).child(w))),
                         )
-                        .on_click(cx.listener(move |this, _, _, cx| this.pick_card(&id, cx))),
+                        .on_press(cx.listener(move |this, _, _, cx| this.pick_card(&id, cx))),
                 );
             }
             items.push(rows.into_any_element());
@@ -1305,11 +1305,11 @@ impl Panel {
     /// The card with what belongs around it: why it is back from hold, its links, and Hold's field.
     fn decision_card_new(&mut self, d: &Decision, here: bool, now: u64, cx: &mut Context<Self>) -> AnyElement {
         let card = self.card(d, here, now, cx);
-        let back = Panel::back_line(d);
+        let back = Panel::back_line(d, self.acts(cx).bodies.contains(&format!("text:{}", d.id)));
         let strip = self.hold_strip(d, cx);
         let words = [d.title.as_str(), d.detail.as_str(), d.why.as_str()].join("\n");
         let links = super::talk::link_chips(&format!("card-{}", d.id), &words, d.sessions.first().map(|s| s.address.as_str())).map(|c| div().px(px(4.0)).child(c));
-        v_flex().w_full().gap(px(8.0)).children(back.map(|b| div().px(px(4.0)).child(b))).child(card).children(links).children(strip).into_any_element()
+        v_flex().w_full().gap(px(8.0)).children(back.map(|b| div().px(px(4.0)).child(b))).child(card).children(self.late_line()).children(links).children(strip).into_any_element()
     }
 
     /// Picked from the rest: it is the card showing, at once.
@@ -1318,28 +1318,66 @@ impl Panel {
         self.pick(id, cx);
     }
 
+    /// The user's answers that wait for their session's turn to end, without
+    /// those being taken back. `space`: that one's only.
+    pub(super) fn waits_for_turn(&self, space: Option<&str>, cx: &App) -> Vec<model::WaitingAnswer> {
+        let t = self.tower.read(cx);
+        let leaving = t.deck.leaving_ids();
+        let mut all = model::waiting_answers(t.state.as_ref().unwrap_or(&serde_json::Value::Null), space);
+        all.retain(|w| !leaving.contains(w.target()) && self.taking_back.get(w.target()) != Some(&w.at_ms));
+        all
+    }
+
+    /// "1 answer waits": said where it always shows (`Panel::glance`), as
+    /// their lines are under the queue.
+    pub(super) fn waits_words(&self, cx: &App) -> Option<String> {
+        match self.waits_for_turn(None, cx).len() {
+            0 => None,
+            1 => Some("1 answer waits".into()),
+            n => Some(format!("{n} answers wait")),
+        }
+    }
+
     /// The user's answers that wait for their session's turn to end: a line
     /// each with Undo, for as long as they wait. `space`: that one's only.
     /// (Below the queue: they come and go by themselves, and above it that
-    /// would move the cards under a tap.)
-    pub(super) fn answers_waiting(&mut self, space: Option<&str>, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let t = self.tower.read(cx);
-        let leaving = t.deck.leaving_ids();
-        model::waiting_answers(t.state.as_ref().unwrap_or(&serde_json::Value::Null), space)
-            .into_iter()
-            .filter(|w| !leaving.contains(w.target()) && !self.taking_back.contains(w.target()))
-            .map(|w| {
-                let id = w.target().to_string();
+    /// would move the cards under a tap. No spinner: it may be an hour, and
+    /// one that turns draws the whole window again and again.)
+    pub(super) fn answers_waiting(&mut self, space: Option<&str>, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let waits = self.waits_for_turn(space, cx);
+        if waits.is_empty() {
+            return None;
+        }
+        let mut lines = v_flex().id("answers-waiting").w_full().gap(px(8.0)).when(space.is_none(), |el| el.anchor_scroll(Some(self.day.answers.clone())));
+        for w in waits {
+            let (id, at, line) = (w.target().to_string(), w.at_ms, w.line());
+            let whole = line.clone();
+            let undo = format!("undo-{id}");
+            // One may go in, or be taken back, and the next one's Undo stands there: that press isn't for it.
+            let button = self.stands_for(Takes::Beside, mbtn(undo.clone(), "Undo", false, None), undo, None, "Undo", cx, move |this, cx| this.pull_answer(&id, at, cx));
+            lines = lines.child(
                 h_flex()
                     .w_full()
                     .px(px(4.0))
                     .gap(px(8.0))
                     .items_center()
-                    .child(div().flex_1().min_w_0().child(cstat_busy(w.line())))
-                    .child(mbtn(format!("undo-{id}"), "Undo", false, None).on_click(cx.listener(move |this, _, _, cx| this.pull_answer(&id, cx))))
-                    .into_any_element()
-            })
-            .collect()
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("waits-{}", w.target())))
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(13.0))
+                            .line_height(px(18.0))
+                            .text_color(glass().muted)
+                            .map(look::lines(2))
+                            .text_ellipsis()
+                            .child(line)
+                            .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(whole.clone()).build(window, cx)),
+                    )
+                    .child(button),
+            );
+        }
+        Some(lines.into_any_element())
     }
 
     /// Answers that still go in (their session is busy): a line each, no
@@ -1375,9 +1413,10 @@ impl Panel {
     }
 
     /// Undo on an answer that waits for its session: the daemon takes it
-    /// back, and its card is open again. A refusal (it went in) says so above the input.
-    fn pull_answer(&mut self, id: &str, cx: &mut Context<Self>) {
-        if !self.taking_back.insert(id.to_string()) {
+    /// back, and its card is open again, the one showing (as after Undo on
+    /// the last answer). A refusal (it went in) says so above the input.
+    fn pull_answer(&mut self, id: &str, at_ms: u64, cx: &mut Context<Self>) {
+        if self.taking_back.insert(id.to_string(), at_ms) == Some(at_ms) {
             return;
         }
         let (id, id2) = (id.to_string(), id.to_string());
@@ -1385,12 +1424,19 @@ impl Panel {
         cx.spawn(async move |this, cx| {
             let r = task.await;
             let _ = this.update(cx, |this, cx| {
+                let why = match r {
+                    Ok(r) if r.ok => {
+                        this.day.to_top();
+                        return this.tower.update(cx, |t, cx| {
+                            t.deck.opens(&id);
+                            cx.notify();
+                        });
+                    }
+                    Ok(r) => r.error.unwrap_or_else(|| "It couldn't be taken back.".into()),
+                    Err(e) => format!("It couldn't be taken back: {e:#}"),
+                };
                 this.taking_back.remove(&id);
-                match r {
-                    Ok(r) if r.ok => {}
-                    Ok(r) => this.status = Some((false, r.error.unwrap_or_else(|| "It couldn't be taken back.".into()))),
-                    Err(e) => this.status = Some((false, format!("It couldn't be taken back: {e:#}"))),
-                }
+                this.status = Some((false, why));
                 cx.notify();
             });
         })

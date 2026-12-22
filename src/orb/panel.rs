@@ -204,8 +204,9 @@ pub struct Panel {
     /// answers changed under the eye) isn't answered by a key already on
     /// its way.
     shown_face: Option<(String, Instant)>,
-    /// The answers that are being taken back (`card::pull_answer`).
-    taking_back: std::collections::HashSet<String>,
+    /// The answers that are being taken back, each with when it was given
+    /// (`card::pull_answer`): the state lists them a moment longer.
+    taking_back: std::collections::HashMap<String, u64>,
     /// Where the first screen's sections are (`day`).
     day: day::DayUi,
     /// The open card as it came up: what comes later waits (`held`).
