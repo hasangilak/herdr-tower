@@ -514,9 +514,14 @@ set (one question, no recommendations, the user's) now comes with them
 
 - two or three of its own, read from what the session said by one
   headless call (the default account, `[brains] model` at low effort, no
-  tools, nothing kept): a short label and the instruction it sends, the
-  tower's pick first with why ("Push and open the PR", "Push only, no
-  PR", "Not yet");
+  tools, nothing kept): a short label each, the tower's pick first with
+  why ("Push and open the PR", "Push, no PR yet", "Not yet"). A button
+  sends its label, word for word, and nothing else: a label is never cut,
+  a reason may be. (It used to send an instruction the model wrote beside
+  the label, and the card never showed that: a condition or a "don't" in
+  it went out unread.) A tower's own answers may say more in the reply,
+  how the work is done, but decide nothing the label doesn't
+  say (`assets/tower-core.md`);
 - "Go ahead" ("Go ahead with what you proposed.") and "Not yet" ("Not
   yet: hold off and wait for me."), when the call fails, brings fewer than
   two, or takes longer than fifteen seconds (`OWN_MS`).
