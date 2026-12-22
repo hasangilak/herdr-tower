@@ -1,9 +1,12 @@
-//! What stands in the place of a card that has just left the queue.
+//! What stands in the place of a card that somebody else has just settled.
 //!
-//! The next card doesn't slide under the finger: for a moment the place of
-//! the one before says what became of it, as high as that card was. Then the
-//! next one stands there. It can be read at once; a press on it counts once
-//! its answers have stood for a while, and they are paler until then (`still`).
+//! After an answer of the user's own the next card stands there at once: they
+//! know what they just did, and the line over the queue says it, with Undo.
+//! But a card that goes while they read it (answered on the phone, not needed
+//! any more) isn't simply another one from one moment to the next: its place
+//! says what became of it first, as high as it was. Either way the next one
+//! can be read from its first moment, and takes a press once its answers have
+//! stood for a while; they are paler until then (`still`).
 //!
 //! A card the user picks, another view and Undo don't wait for it.
 
@@ -21,31 +24,12 @@ use super::{DONE, Panel, glass};
 use crate::orb::look::{self, rgb, rgba};
 use crate::orb::model::{self, Decision, Kind, Stage};
 
-/// How long it says what the user just did here themselves, and what became
-/// of a card without them.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct Pauses {
-    pub here: Duration,
-    pub elsewhere: Duration,
-}
+/// How long it says so.
+pub(super) const SAYS: Duration = Duration::from_millis(1_500);
 
-impl Pauses {
-    pub(super) const REAL: Pauses = Pauses { here: Duration::from_millis(500), elsewhere: Duration::from_millis(1_500) };
-    #[cfg(test)]
-    pub(super) const NONE: Pauses = Pauses { here: Duration::ZERO, elsewhere: Duration::ZERO };
-}
-
-impl Default for Pauses {
-    /// (A test that isn't about them has the next card at once.)
-    #[cfg(test)]
-    fn default() -> Self {
-        Self::NONE
-    }
-
-    #[cfg(not(test))]
-    fn default() -> Self {
-        Self::REAL
-    }
+/// The same for a new window. (A test that isn't about it has the next card at once.)
+pub(super) fn says() -> Duration {
+    if cfg!(test) { Duration::ZERO } else { SAYS }
 }
 
 pub(super) struct Over {
@@ -71,7 +55,6 @@ fn became(d: &Decision, how: Option<&Decision>, merged: bool) -> String {
         Stage::Stopped if d.kind == Kind::Merge => "Not ready to merge any more".into(),
         Stage::Stopped | Stage::Open => "Not needed any more".into(),
         Stage::Answered | Stage::Answering => match how.by.as_str() {
-            "mac" => with("You answered"),
             by if by.starts_with("phone") => with("Answered on your phone"),
             by if by.starts_with("tower") => with("The tower answered"),
             _ => with("Answered"),
@@ -95,21 +78,23 @@ impl Panel {
         self.over.as_ref().is_some_and(|o| o.since.elapsed() < o.long && o.scope == self.scope_key(cx))
     }
 
-    /// The card that was open has left `queue`: what stands in its place for
-    /// a moment. `None`: the next card may come.
+    /// The card that was open has left `queue`, and not by the user's hand:
+    /// what stands in its place for a moment. `None`: the next card may come.
     pub(super) fn just_over(&mut self, queue: &[Decision], cx: &mut Context<Self>) -> Option<AnyElement> {
         let open = |id: &str| queue.iter().any(|d| d.id == id && d.yours());
         let scope = self.scope_key(cx);
         // (One picked and answered is no pick any more.)
         let picked = self.tower.read(cx).deck.focus.as_deref().is_some_and(open);
+        // (Undo ends it itself: `undo_answer`.)
         self.over.take_if(|o| picked || o.scope != scope || o.since.elapsed() >= o.long || open(&o.id));
         if self.over.is_none() {
             let gone = self.held.as_ref().filter(|h| !picked && h.scope == scope && !open(&h.d.id)).map(|h| h.d.clone())?;
-            let (line, long) = self.what_became(&gone, queue, cx);
             // (With nobody at the window it is no news: whoever comes back sees the next card.)
+            let long = self.says;
             if long.is_zero() || !self.still.touched(AWAY) {
                 return None;
             }
+            let line = self.what_became(&gone, queue, cx)?;
             self.over = Some(Over { id: gone.id.clone(), scope, line, title: plain(gone.headline()), high: self.kept.high(), since: Instant::now(), long });
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(long + Duration::from_millis(10)).await;
@@ -150,33 +135,30 @@ impl Panel {
         self.over.as_ref().map(|o| o.line.clone())
     }
 
-    /// What became of `d`, and how long that is said.
-    fn what_became(&self, d: &Decision, queue: &[Decision], cx: &App) -> (String, Duration) {
-        let Pauses { here, elsewhere } = self.pauses;
+    /// What became of `d` without the user. `None`: they did it here, just now.
+    fn what_became(&self, d: &Decision, queue: &[Decision], cx: &App) -> Option<String> {
         let t = self.tower.read(cx);
-        if let Some(said) = t.deck.said_of(&d.id) {
-            // (An answer to a question is named as one; a merge says itself what it does.)
-            let own = d.kind == Kind::Merge || said.starts_with("Answered");
-            return (if own { said } else { format!("You answered: {said}") }, here);
-        }
-        if t.acts.dismissed.contains(&d.id) || d.question_id.as_ref().is_some_and(|q| t.acts.dismissed.contains(q)) {
-            return ("Put away".into(), here);
-        }
         let state = t.state.as_ref().unwrap_or(&Value::Null);
-        if self.hold.holding(&d.id) || t.acts.held_here(&d.id) || model::held(state).iter().any(|h| h.id == d.id) {
-            return ("On hold".into(), here);
-        }
         let all = |is: &dyn Fn(&str) -> bool| !d.prs.is_empty() && d.prs.iter().all(|p| is(&p.key()));
-        if all(&|key| t.acts.merged.contains(key)) {
-            return ("Merged".into(), here);
-        }
-        let merged = all(&|key| t.prs.get(key).is_some_and(|pr| pr.state == "merged"));
         let how = queue.iter().find(|x| x.id == d.id).cloned().or_else(|| model::over(state, &d.id));
+        let here = t.deck.said_of(&d.id).is_some()
+            || t.acts.dismissed.contains(&d.id)
+            || d.question_id.as_ref().is_some_and(|q| t.acts.dismissed.contains(q))
+            || self.hold.holding(&d.id)
+            || t.acts.held_here(&d.id)
+            || all(&|key| t.acts.merged.contains(key))
+            || how.as_ref().is_some_and(|h| h.by == "mac");
+        if here {
+            return None;
+        }
+        if model::held(state).iter().any(|h| h.id == d.id) {
+            return Some("On hold".into());
+        }
         // It is open, and only gone from this list.
         if let Some(there) = self.decisions(cx).into_iter().find(|x| x.id == d.id && x.yours()) {
-            return (if there.muted { "Its space is muted now" } else { "Not in this list any more" }.into(), elsewhere);
+            return Some(if there.muted { "Its space is muted now" } else { "Not in this list any more" }.into());
         }
-        let own = how.as_ref().is_some_and(|h| h.by == "mac");
-        (became(d, how.as_ref(), merged), if own { here } else { elsewhere })
+        let merged = all(&|key| t.prs.get(key).is_some_and(|pr| pr.state == "merged"));
+        Some(became(d, how.as_ref(), merged))
     }
 }

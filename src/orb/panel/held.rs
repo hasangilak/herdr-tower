@@ -119,7 +119,7 @@ impl Held {
         }
         for o in &mut d.options {
             if let Some(was) = first.options.iter().find(|w| w.label == o.label) {
-                news = news.max(keep(&was.why, &mut o.why, News::More));
+                news = news.max(keep(&was.why, &mut o.why, News::Changed));
                 if other {
                     o.pick = was.pick;
                 }
@@ -146,7 +146,7 @@ impl Held {
                 for r in now.iter_mut() {
                     for o in &mut r.options {
                         if let Some(why) = olds.get(&(r.tab, &o.label)) {
-                            news = news.max(keep(why, &mut o.why, News::More));
+                            news = news.max(keep(why, &mut o.why, News::Changed));
                         }
                     }
                 }

@@ -325,7 +325,7 @@ pub(super) fn round(cx: &mut TestAppContext, look: Choice, at: Where, seed: usiz
         w.draw();
     }
     // The next card comes as it does for the user.
-    w.panel.update(w.cx, |p, _| p.pauses = super::over::Pauses::REAL);
+    w.panel.update(w.cx, |p, _| p.says = super::over::SAYS);
     // What a command of the user's said, at the top of the view.
     let notice = |w: &mut Win, n: usize| {
         let t = w.panel.read_with(w.cx, |p, _| p.tower.clone());

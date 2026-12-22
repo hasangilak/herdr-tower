@@ -1389,6 +1389,8 @@ impl Panel {
 
     /// Undo on the last answer: nothing is sent, and its card is back.
     pub(super) fn undo_answer(&mut self, id: &str, cx: &mut Context<Self>) {
+        // (Its card comes at once, whatever is being said in the place.)
+        self.over = None;
         self.tower.update(cx, |t, cx| {
             if t.deck.take_back(id) {
                 t.acts.sent.remove(id);

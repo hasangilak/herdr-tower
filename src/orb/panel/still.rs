@@ -309,6 +309,13 @@ impl Still {
         self.0.borrow_mut().begin(Instant::now());
     }
 
+    /// Another view shows: nobody aims at the answers of the one before.
+    pub(super) fn elsewhere(&self) {
+        let mut p = self.0.borrow_mut();
+        p.marks.clear();
+        p.left.clear();
+    }
+
     /// Laid over the button `id`, which says `what` and answers to number `key`.
     fn mark(&self, id: SharedString, key: Option<usize>, what: String) -> AnyElement {
         let places = self.0.clone();
