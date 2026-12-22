@@ -28,12 +28,13 @@ use gpui::{
     SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, canvas, div, point, prelude::FluentBuilder as _, px,
     size,
 };
-use crate::orb::look::{fill, rgb, rgba};
+use crate::orb::look::{self, fill, rgb, rgba};
 use gpui_kit::component::input::{InputEvent, RopeExt as _, TextareaState};
 use gpui_kit::component::{Icon, IconName, Sizable as _, h_flex, v_flex};
 use serde_json::Value;
 
 use super::home::Once as _;
+use super::keys::Reach as _;
 use super::home::{CARD, LINE, SOFT, acts_row, bay_label, mbtn, tg};
 use super::launch::field;
 use super::{AMBER, CYAN, DONE, NAVY, PALE, Panel, ROSE, glass};
@@ -455,6 +456,7 @@ impl Panel {
         Some(
             div()
                 .id("phone-hint")
+                .reach()
                 .flex_none()
                 .cursor_pointer()
                 .text_size(px(12.0))
@@ -482,7 +484,11 @@ impl Panel {
             return phone_box(vec![small("Looking…", g.muted)], None);
         };
         let on = st.url.is_some();
-        let switch = if on {
+        let switch = if !look::before() {
+            // (On, too, when it starts with a tower that is off now.)
+            let set = on || (st.enabled && !st.voice);
+            Some(super::prefs::switch("phone-switch", set).when(!busy, |el| el.on_click(cx.listener(move |this, _, _, cx| this.phone_switch(!set, cx)))).into_any_element())
+        } else if on {
             Some(tg("phone-off", "Turn off", false).when(!busy, |el| el.on_click(cx.listener(|this, _, _, cx| this.phone_switch(false, cx)))).into_any_element())
         } else {
             None
@@ -493,10 +499,11 @@ impl Panel {
             let (line, button) = match (st.voice, st.enabled) {
                 (false, true) => ("The phone API is on, and starts with the tower: phones can’t reach it while the tower is off.", false),
                 (false, false) => ("The phone API is off, and the tower isn’t running.", true),
+                (true, _) if !look::before() => ("Turn it on to pair a phone on this Wi-Fi or on Tailscale.", true),
                 (true, _) => ("The phone API is off: phones can’t reach the tower.", true),
             };
             items.push(text(line, g.muted));
-            if button {
+            if button && look::before() {
                 items.push(
                     acts_row()
                         .child(mbtn("phone-on", if busy { "Turning on…" } else { "Turn on" }, true, None).when(!busy, |el| el.on_click(cx.listener(|this, _, _, cx| this.phone_switch(true, cx)))))
@@ -595,6 +602,7 @@ impl Panel {
             .child(
                 div()
                     .id("network-name")
+                    .reach()
                     .flex_none()
                     .px(px(8.0))
                     .py(px(2.0))
@@ -678,6 +686,7 @@ impl Panel {
                             .child(
                                 div()
                                     .id("phone-new-code")
+                                    .reach()
                                     .p(px(4.0))
                                     .rounded_full()
                                     .cursor_pointer()
@@ -689,6 +698,7 @@ impl Panel {
                             .child(
                                 div()
                                     .id("phone-pair-done")
+                                    .reach()
                                     .px(px(8.0))
                                     .py(px(2.0))
                                     .rounded_full()
@@ -742,6 +752,7 @@ impl Panel {
                     .child(
                         div()
                             .id(SharedString::from(format!("rename-{id}")))
+                            .reach()
                             .flex_none()
                             .px(px(6.0))
                             .py(px(1.0))
@@ -775,6 +786,7 @@ impl Panel {
         let remove = div()
             .id(SharedString::from(format!("revoke-{}", d.id)))
             .debug_selector(|| format!("revoke-{}", d.id))
+            .reach()
             .flex_none()
             .px(px(10.0))
             .py(px(3.0))
@@ -866,7 +878,10 @@ fn phone_box(items: Vec<AnyElement>, switch: Option<AnyElement>) -> AnyElement {
             h_flex()
                 .items_center()
                 .gap(px(8.0))
-                .child(div().flex_1().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).child("Phone"))
+                .child(match look::before() {
+                    true => div().flex_1().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).child("Phone"),
+                    false => div().flex_1().text_size(px(14.0)).font_weight(FontWeight::MEDIUM).child("Let phones reach this tower"),
+                })
                 .children(switch),
         )
         .children(items)
@@ -1000,7 +1015,6 @@ mod tests {
             last_seen_ms: 0,
             audio_route: "phone".into(),
             install_id: None,
-            tells: false,
             networks: vec![],
         }
     }

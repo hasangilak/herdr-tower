@@ -668,7 +668,6 @@ mod tests {
             last_seen_ms: crate::history::now_ms() - 3 * 3_600_000,
             audio_route: "phone".into(),
             install_id: None,
-            tells: false,
             networks: vec![known("192.168.2", Some("Home"), "192.168.2.211", 5), known("10.10.30", None, "10.10.30.9", 2)],
         };
         let here = Here { range: Some("10.10.30".into()), name: Some("Office".into()), lan: Some(("10.10.30.116".into(), 7843)), tailnet: None };

@@ -10,7 +10,8 @@
 //!
 //! Every such button carries a mark (`Still::mark`), which notes at each
 //! drawing where it is and what it says. The user's own wheel moves a button
-//! without making it new: they moved it.
+//! without making it new: they moved it. A press that finds no answer where
+//! one stood a moment ago says so too.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -18,18 +19,28 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Bounds, ClickEvent, Context, FontWeight, MouseDownEvent, Pixels, Point, ScrollEvent, SharedString, Stateful, anchored, canvas, deferred, div, point, px, rgb};
+use gpui::{AnyElement, Bounds, ClickEvent, Context, FontWeight, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent, SharedString, Stateful, WeakEntity, anchored, canvas, deferred, div, point, px};
+use serde_json::{Value, json};
 
 use super::home::settled;
 use super::{AMBER, Panel, glass};
-use crate::orb::look;
+use crate::orb::look::{self, rgb};
 
 /// How long an answer has to stand still before a press on it counts.
 pub(super) const STOOD_MS: u64 = 700;
+/// How pale it is until then: seen to wait, and read from its first moment
+/// (at 0.6 its words had a contrast of 2.7 at night; 4.5 is what small text needs).
+const WAITS: f32 = 0.8;
 /// How long after the user's own scroll.
 const REST_MS: u64 = 200;
 /// How far it may be off and still be in its place.
 const OFF: f32 = 2.0;
+/// How long after an answer went from its place a press there was meant for it.
+const AIMED: Duration = Duration::from_millis(600);
+/// How long after the user's own act what moves is taken for its doing.
+const ACTS: Duration = Duration::from_millis(400);
+/// How far the pointer may go between down and up and still have meant the button.
+const SLIP: f32 = 12.0;
 /// How long the word about a press that didn't count stays.
 const SAID: Duration = Duration::from_millis(2_600);
 
@@ -44,6 +55,8 @@ pub(super) enum No {
     Changed,
     /// It isn't in view (a number key).
     Hidden,
+    /// There is no answer any more where one stood a moment ago.
+    Gone,
 }
 
 impl No {
@@ -53,6 +66,7 @@ impl No {
             No::Moved => "Not sent: it moved just before. Press again.",
             No::Changed => "Not sent: the card had just changed. Look, then press again.",
             No::Hidden => "Not sent: this answer is out of view. Scroll to it first.",
+            No::Gone => "Not sent: this answer had just gone from here. Look, then press again.",
         }
     }
 }
@@ -64,6 +78,11 @@ pub(super) enum Takes {
     Once,
     /// The same, and quick ones after it one by one (ticks).
     Each,
+    /// The first click of a series only, whatever became of it (a merge):
+    /// the second half of a double click never merges.
+    First,
+    /// As `Once`, for a button beside the card: what the card asks is none of its business.
+    Beside,
     /// It sends what the user typed on this card: they were at it all along,
     /// so it need not have stood for long. It still is the button that the
     /// press began on.
@@ -73,6 +92,8 @@ pub(super) enum Takes {
 #[derive(Debug, Clone)]
 struct Mark {
     bounds: Bounds<Pixels>,
+    /// How far the lists it is in were scrolled.
+    offset: f32,
     /// At least half of it is in view.
     shown: bool,
     what: String,
@@ -96,15 +117,35 @@ impl Mark {
 #[derive(Debug, Default)]
 struct Down {
     marks: HashMap<SharedString, (Mark, bool)>,
+    /// When.
+    when: Option<Instant>,
+    at: Option<Point<Pixels>>,
+    /// Nothing did, but an answer had a moment before.
+    missed: bool,
 }
 
 #[derive(Debug, Default)]
 struct Places {
     marks: HashMap<SharedString, Mark>,
     frame: u64,
-    /// How far the wheel turned since the last drawing, and before it.
-    wheel: f32,
-    turned: f32,
+    /// The wheel turned since the last drawing, and before it.
+    wheel: bool,
+    turned: bool,
+    /// Where an answer stood until a moment ago.
+    left: Vec<(Bounds<Pixels>, Instant)>,
+    /// The last time somebody moved the pointer here, turned the wheel or pressed anything.
+    touched: Option<Instant>,
+    /// The user's last press beside the open card's buttons: what moves
+    /// right after moves by their own hand.
+    acted: Option<Instant>,
+    /// An answer changed, or moved, in this drawing: it isn't drawn as one that waits yet.
+    stirred: bool,
+    /// When the next answer has stood long enough: drawn again then.
+    wakes: Option<Instant>,
+    /// The last press that counted: what goes after it went by the user's own hand.
+    went: Option<Instant>,
+    /// How long what it landed on had stood there, for the tower (`signed`).
+    stood: Option<(Instant, u64)>,
     down: Down,
     /// The last press that didn't count: on which button of which card, why, and when.
     said: Option<Said>,
@@ -114,16 +155,25 @@ struct Places {
 
 impl Places {
     /// A drawing begins.
-    fn begin(&mut self) {
+    fn begin(&mut self, now: Instant) {
         self.frame += 1;
         self.turned = std::mem::take(&mut self.wheel);
         let last = self.frame.saturating_sub(2);
-        self.marks.retain(|_, m| m.frame > last);
+        self.left.retain(|(_, at)| now.saturating_duration_since(*at) < AIMED);
+        let left = &mut self.left;
+        self.marks.retain(|_, m| {
+            if m.frame <= last {
+                left.push((m.bounds, now));
+            }
+            m.frame > last
+        });
     }
 
-    fn drawn(&mut self, id: SharedString, key: Option<usize>, what: String, bounds: Bounds<Pixels>, shown: bool, now: Instant) {
+    #[allow(clippy::too_many_arguments)]
+    fn drawn(&mut self, id: SharedString, key: Option<usize>, what: String, bounds: Bounds<Pixels>, offset: f32, shown: bool, now: Instant) {
         let turned = self.turned;
-        let mark = |since, was, scrolled| Mark { bounds, shown, what: what.clone(), key, since, was, scrolled, frame: self.frame };
+        let since_when = self.marks.get(&id).map(|m| m.since);
+        let mark = |since, was, scrolled| Mark { bounds, offset, shown, what: what.clone(), key, since, was, scrolled, frame: self.frame };
         let next = match self.marks.get(&id) {
             None => mark(now, No::New, None),
             Some(had) if had.what != what => mark(now, No::Changed, None),
@@ -133,14 +183,18 @@ impl Places {
                 let (dw, dh) = (off(had.bounds.size.width, bounds.size.width), off(had.bounds.size.height, bounds.size.height));
                 if dx <= OFF && dy <= OFF && dw <= OFF && dh <= OFF {
                     // (Measured from where it came to stand: it doesn't creep away.)
-                    Mark { bounds: had.bounds, ..mark(had.since, had.was, had.scrolled) }
-                } else if turned > 0.0 && dx <= OFF && dw <= OFF && dh <= OFF && dy <= turned + OFF {
+                    Mark { bounds: had.bounds, offset: had.offset, ..mark(had.since, had.was, had.scrolled) }
+                } else if turned && dx <= OFF && dw <= OFF && dh <= OFF && (f32::from(bounds.origin.y - had.bounds.origin.y) - (offset - had.offset)).abs() <= OFF {
+                    // (Just as far as its list was scrolled: nothing pushed it on the way.)
                     mark(had.since, had.was, Some(now))
                 } else {
+                    self.left.push((had.bounds, now));
                     mark(now, No::Moved, None)
                 }
             }
         };
+        // (One that is new was drawn paler already: `young`.)
+        self.stirred |= since_when.is_some_and(|had| had != next.since);
         self.marks.insert(id, next);
     }
 
@@ -150,7 +204,20 @@ impl Places {
     }
 
     fn goes_down(&mut self, at: Point<Pixels>, now: Instant) {
-        self.down.marks = self.marks.iter().filter(|(_, m)| m.frame == self.frame && m.bounds.contains(&at)).map(|(id, m)| (id.clone(), (m.clone(), m.stood(now)))).collect();
+        let marks: HashMap<_, _> = self.marks.iter().filter(|(_, m)| m.frame == self.frame && m.bounds.contains(&at)).map(|(id, m)| (id.clone(), (m.clone(), m.stood(now)))).collect();
+        // (Another press right behind one that counted: "not sent" would be taken for that one's.)
+        let own = self.went.is_some_and(|at| now.saturating_duration_since(at) < 2 * AIMED);
+        let missed = marks.is_empty() && !own && self.left.iter().any(|(b, gone)| b.contains(&at) && now.saturating_duration_since(*gone) < AIMED);
+        self.down = Down { marks, when: Some(now), at: Some(at), missed };
+    }
+
+    /// The button came up at `at`, and whatever is there has had its click:
+    /// whether the press was meant for an answer that is gone.
+    fn missed(&mut self, at: Point<Pixels>) -> bool {
+        let down = std::mem::take(&mut self.down);
+        let slip = |a: Pixels, b: Pixels| (f32::from(a) - f32::from(b)).abs();
+        down.at.is_some_and(|d| slip(d.x, at.x) <= SLIP && slip(d.y, at.y) <= SLIP)
+            && (down.missed || down.marks.iter().any(|(id, (had, _))| self.there(id).is_none_or(|is| is.since != had.since && !is.bounds.contains(&at))))
     }
 
     /// The press on `id` ended, the `count`th of a quick series. `Err(None)`:
@@ -158,15 +225,42 @@ impl Places {
     /// double click whose first did what was meant).
     fn comes_up(&mut self, id: &SharedString, count: usize, takes: Takes) -> Result<(), Option<No>> {
         let again = self.refused.take().is_some_and(|had| had == *id);
-        if count > 1 && takes != Takes::Each && !again {
+        self.stood = None;
+        let down = self.down.marks.remove(id);
+        if count > 1 && takes != Takes::Each && (!again || takes == Takes::First) {
             return Err(None);
         }
-        let no = match (self.down.marks.remove(id), self.there(id)) {
+        let no = match (down, self.there(id)) {
             (Some((had, stood)), Some(is)) if had.what == is.what && had.since == is.since => (!stood && takes != Takes::Typed).then_some(had.was),
             (_, Some(is)) => Some(is.was),
             _ => Some(No::Changed),
         };
         self.refused = no.map(|_| id.clone());
+        if no.is_none() {
+            let now = Instant::now();
+            self.went = Some(now);
+            // (Typed words are never too soon: the tower is told nothing of how long their button was there.)
+            let since = self.there(id).map(|m| m.since).filter(|_| !matches!(takes, Takes::Typed | Takes::Beside));
+            self.stood = since.zip(self.down.when).map(|(since, down)| (now, down.saturating_duration_since(since).as_millis() as u64));
+        }
+        no.map_or(Ok(()), |no| Err(Some(no)))
+    }
+
+    /// The press on `id` came by Space or Enter, where Tab had gone: by the
+    /// rule of the number keys, for no pointer was on it.
+    fn typed_on(&mut self, id: &SharedString, takes: Takes, now: Instant) -> Result<(), Option<No>> {
+        (self.stood, self.refused) = (None, None);
+        let no = match self.there(id) {
+            None => Some(No::Changed),
+            Some(m) if takes != Takes::Typed && !m.stood(now) => Some(m.was),
+            Some(m) => (takes != Takes::Typed && !m.shown).then_some(No::Hidden),
+        };
+        if no.is_none() {
+            self.went = Some(now);
+            if !matches!(takes, Takes::Typed | Takes::Beside) {
+                self.key_goes(id, now);
+            }
+        }
         no.map_or(Ok(()), |no| Err(Some(no)))
     }
 
@@ -183,14 +277,25 @@ impl Places {
         };
         Some((id.clone(), counts))
     }
+
+    /// It counts: how long that button had stood there.
+    fn key_goes(&mut self, id: &SharedString, now: Instant) {
+        self.stood = self.there(id).map(|m| (now, now.saturating_duration_since(m.since).as_millis() as u64));
+    }
 }
 
 #[derive(Debug, Clone)]
 struct Said {
-    id: SharedString,
-    card: Option<String>,
+    /// At which button, and of which card; or where nothing is any more.
+    place: Place,
     no: No,
     at: Instant,
+}
+
+#[derive(Debug, Clone)]
+enum Place {
+    Button(SharedString, Option<String>),
+    Spot(Point<Pixels>),
 }
 
 /// The marks of a window's open card.
@@ -198,19 +303,59 @@ struct Said {
 pub(super) struct Still(Rc<RefCell<Places>>);
 
 impl Still {
+    /// Somebody is at the window.
+    pub(super) fn touch(&self) {
+        self.0.borrow_mut().touched = Some(Instant::now());
+    }
+
+    /// Whether somebody was, in the last `within`.
+    pub(super) fn touched(&self, within: Duration) -> bool {
+        self.0.borrow().touched.is_some_and(|at| at.elapsed() < within)
+    }
+
+    /// A key of the user's took them somewhere: what moves now moves by their hand.
+    pub(super) fn act(&self) {
+        let now = Some(Instant::now());
+        let mut p = self.0.borrow_mut();
+        (p.acted, p.touched) = (now, now);
+    }
+
+    /// The list goes to what Tab went to, in this very drawing: as if by the wheel.
+    pub(super) fn turns(&self) {
+        let mut p = self.0.borrow_mut();
+        (p.turned, p.touched) = (true, Some(Instant::now()));
+    }
+
+    /// The user moves the view themselves just now.
+    pub(super) fn acts(&self) -> bool {
+        self.0.borrow().acted.is_some_and(|at| at.elapsed() < ACTS)
+    }
+
+    /// The wheel turned since the drawing before.
+    pub(super) fn turned(&self) -> bool {
+        self.0.borrow().turned
+    }
+
     pub(super) fn begin(&self) {
-        self.0.borrow_mut().begin();
+        self.0.borrow_mut().begin(Instant::now());
+    }
+
+    /// Another view shows: nobody aims at the answers of the one before.
+    pub(super) fn elsewhere(&self) {
+        let mut p = self.0.borrow_mut();
+        p.marks.clear();
+        p.left.clear();
     }
 
     /// Laid over the button `id`, which says `what` and answers to number `key`.
     fn mark(&self, id: SharedString, key: Option<usize>, what: String) -> AnyElement {
         let places = self.0.clone();
         canvas(
-            |_, _, _| {},
-            move |bounds, _, window, _| {
+            |_, window, _| f32::from(window.element_offset().y),
+            move |bounds, offset, window, _| {
                 let seen = bounds.intersect(&window.content_mask().bounds);
                 let shown = seen.size.width > px(0.0) && seen.size.height * 2.0 >= bounds.size.height;
-                places.borrow_mut().drawn(id, key, what, bounds, shown, Instant::now());
+                places.borrow_mut().drawn(id, key, what, bounds, offset, shown, Instant::now());
             },
         )
         .absolute()
@@ -220,23 +365,75 @@ impl Still {
         .into_any_element()
     }
 
-    /// Sees every press and every turn of the wheel in the window first.
-    pub(super) fn watch(&self) -> AnyElement {
+    /// Sees every press and every turn of the wheel in the window first, and
+    /// the end of a press last, once whatever is there has had its click.
+    pub(super) fn watch(&self, panel: WeakEntity<Panel>) -> AnyElement {
         let places = self.0.clone();
         canvas(
             |_, _, _| {},
             move |_, _, window, _| {
-                let (down, wheel) = (places.clone(), places);
+                let (down, wheel, up, moved) = (places.clone(), places.clone(), places.clone(), places);
+                window.on_mouse_event(move |_: &MouseMoveEvent, phase, _, _| {
+                    if phase.capture() {
+                        moved.borrow_mut().touched = Some(Instant::now());
+                    }
+                });
                 window.on_mouse_event(move |ev: &MouseDownEvent, phase, _, _| {
                     if phase.capture() {
-                        down.borrow_mut().goes_down(ev.position, Instant::now());
+                        let mut down = down.borrow_mut();
+                        down.touched = Some(Instant::now());
+                        down.goes_down(ev.position, Instant::now());
+                        if down.down.marks.is_empty() {
+                            down.acted = Some(Instant::now());
+                        }
                     }
                 });
-                window.on_mouse_event(move |ev: &ScrollEvent, phase, window, _| {
+                window.on_mouse_event(move |_: &ScrollEvent, phase, _, _| {
                     if phase.capture() {
-                        wheel.borrow_mut().wheel += f32::from(ev.delta.pixel_delta(window.line_height()).y).abs();
+                        let mut wheel = wheel.borrow_mut();
+                        (wheel.wheel, wheel.touched) = (true, Some(Instant::now()));
                     }
                 });
+                window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
+                    if phase.bubble() && up.borrow_mut().missed(ev.position) {
+                        let _ = panel.update(cx, |this, cx| this.says_no(Place::Spot(ev.position), No::Gone, cx));
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_0()
+        .into_any_element()
+    }
+
+    /// Button `id` takes no press yet: it is drawn paler until it does.
+    fn young(&self, id: &SharedString) -> bool {
+        self.0.borrow().marks.get(id).is_none_or(|m| (m.since.elapsed().as_millis() as u64) < STOOD_MS)
+    }
+
+    /// Painted after the buttons: the window is drawn again once they take a
+    /// press, and at once when one of them has just moved.
+    pub(super) fn wakes(&self, panel: WeakEntity<Panel>) -> AnyElement {
+        let places = self.0.clone();
+        canvas(
+            |_, _, _| {},
+            move |_, _, window, cx| {
+                let mut p = places.borrow_mut();
+                if std::mem::take(&mut p.stirred) {
+                    let panel = panel.clone();
+                    window.on_next_frame(move |_, cx| {
+                        let _ = panel.update(cx, |_, cx| cx.notify());
+                    });
+                }
+                let (now, stood) = (Instant::now(), Duration::from_millis(STOOD_MS + 5));
+                let next = p.marks.values().filter(|m| m.frame == p.frame).map(|m| m.since + stood).filter(|at| *at > now).min();
+                let Some(at) = next.filter(|at| p.wakes.is_none_or(|w| w <= now || w > *at)) else { return };
+                p.wakes = Some(at);
+                cx.spawn(async move |cx| {
+                    cx.background_executor().timer(at - now).await;
+                    let _ = panel.update(cx, |_, cx| cx.notify());
+                })
+                .detach();
             },
         )
         .absolute()
@@ -248,8 +445,11 @@ impl Still {
     /// It takes no press itself, and goes with its card (`open`: the one that shows).
     pub(super) fn said(&self, open: Option<&str>) -> Option<AnyElement> {
         let places = self.0.borrow();
-        let Said { id, no, .. } = places.said.as_ref().filter(|s| s.at.elapsed() < SAID && s.card.as_deref() == open)?;
-        let b = places.marks.get(id)?.bounds;
+        let Said { place, no, .. } = places.said.as_ref().filter(|s| s.at.elapsed() < SAID)?;
+        let b = match place {
+            Place::Button(id, card) => places.marks.get(id).filter(|_| card.as_deref() == open)?.bounds,
+            Place::Spot(at) => Bounds::new(*at - point(px(24.0), px(14.0)), gpui::size(px(48.0), px(28.0))),
+        };
         let g = glass();
         let ring = anchored().position(b.origin).child(div().w(b.size.width).h(b.size.height).rounded(px(12.0)).border_2().border_color(rgb(AMBER)));
         let word = anchored().anchor(gpui::Anchor::BottomLeft).position(point(b.origin.x, b.origin.y - px(4.0))).snap_to_window_with_margin(px(8.0)).child(
@@ -268,7 +468,24 @@ impl Still {
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(no.line()),
         );
-        Some(div().absolute().size_0().when(*no != No::Hidden, |el| el.child(deferred(ring).with_priority(2))).child(deferred(word).with_priority(3)).into_any_element())
+        Some(div().absolute().size_0().when(!matches!(no, No::Hidden | No::Gone), |el| el.child(deferred(ring).with_priority(2))).child(deferred(word).with_priority(3)).into_any_element())
+    }
+
+    /// The last press was refused with `no`.
+    pub(super) fn just_said(&self, no: No) -> bool {
+        self.0.borrow().said.as_ref().is_some_and(|s| s.no == no && s.at.elapsed() < SAID)
+    }
+
+    /// The one of these buttons that is drawn.
+    pub(super) fn one_of(&self, ids: impl IntoIterator<Item = String>) -> Option<SharedString> {
+        let p = self.0.borrow();
+        ids.into_iter().map(SharedString::from).find(|id| p.there(id).is_some())
+    }
+
+    /// Whether the button `id` was drawn in view.
+    #[cfg(test)]
+    pub(super) fn shown(&self, id: &str) -> bool {
+        self.0.borrow().there(&id.to_string().into()).is_some_and(|m| m.shown)
     }
 
     /// The last thing said of a press that didn't count.
@@ -294,8 +511,10 @@ impl Panel {
     pub(super) fn stands_for(&self, takes: Takes, el: Stateful<gpui::Div>, id: impl Into<SharedString>, key: Option<usize>, what: impl Into<String>, cx: &mut Context<Self>, then: impl Fn(&mut Self, &mut Context<Self>) + 'static) -> Stateful<gpui::Div> {
         let id = id.into();
         // It says its words under what the card asks: under another question the same "Yes" is another answer.
-        let what = format!("{}\u{1d}{}", what.into(), self.shown_face.as_ref().map_or("", |(face, _)| face.as_str()));
-        el.relative().child(self.still.mark(id.clone(), key, what)).on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+        let face = self.shown_face.as_ref().filter(|_| takes != Takes::Beside).map_or("", |(face, _)| face.as_str());
+        let what = format!("{}\u{1d}{face}", what.into());
+        let waits = !matches!(takes, Takes::Typed | Takes::Beside) && self.still.young(&id);
+        el.relative().when(waits, |el| el.opacity(WAITS)).child(self.still.mark(id.clone(), key, what)).on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
             if this.counts(&id, ev, takes, cx) {
                 then(this, cx)
             }
@@ -304,11 +523,20 @@ impl Panel {
 
     /// Whether click `ev` on the open card's button `id` counts; says so when it doesn't.
     fn counts(&mut self, id: &SharedString, ev: &ClickEvent, takes: Takes, cx: &mut Context<Self>) -> bool {
-        let counts = self.still.0.borrow_mut().comes_up(id, ev.click_count(), takes);
-        let counts = counts.and_then(|()| if self.fresh() && takes != Takes::Typed { Err(Some(No::Changed)) } else { Ok(()) });
+        let counts = match ev {
+            ClickEvent::Keyboard(_) => self.still.0.borrow_mut().typed_on(id, takes, Instant::now()),
+            _ => self.still.0.borrow_mut().comes_up(id, ev.click_count(), takes),
+        };
+        let counts = counts.and_then(|()| if self.fresh() && !matches!(takes, Takes::Typed | Takes::Beside) { Err(Some(No::Changed)) } else { Ok(()) });
+        let counts = counts.and_then(|()| if self.stale() && takes != Takes::Beside { Err(Some(No::Changed)) } else { Ok(()) });
         match counts {
             Err(Some(no)) => self.not_sent(id, no, cx),
-            Ok(()) => self.still.0.borrow_mut().said = None,
+            Ok(()) => {
+                self.still.0.borrow_mut().said = None;
+                if takes != Takes::Beside {
+                    self.tower.update(cx, |t, _| t.deck.stays());
+                }
+            }
             Err(None) => {}
         }
         counts.is_ok()
@@ -329,21 +557,45 @@ impl Panel {
             Err(No::Hidden) if look::before() => Ok(()),
             other => other,
         };
-        let counts = counts.and_then(|()| if self.fresh() { Err(No::Changed) } else { Ok(()) });
+        let counts = counts.and_then(|()| if self.fresh() || self.stale() { Err(No::Changed) } else { Ok(()) });
         match counts {
             Err(no) => self.not_sent(&id, no, cx),
-            Ok(()) => self.still.0.borrow_mut().said = None,
+            Ok(()) => {
+                let mut p = self.still.0.borrow_mut();
+                p.said = None;
+                p.key_goes(&id, Instant::now());
+            }
         }
         Some(counts.is_ok())
     }
 
+    /// `body`, an answer given on a card here, with who gives it and how long
+    /// what was pressed had stood still: the tower checks that too
+    /// (`crate::pressed`). Nothing of the time where no press sent it (Enter
+    /// after typed words, a test's own start).
+    pub(super) fn signed(&self, mut body: Value) -> Value {
+        if let Some(o) = body.as_object_mut() {
+            o.insert("by".into(), json!("mac"));
+            // (The very press under way: an older one says nothing about this answer.)
+            if let Some((_, ms)) = self.still.0.borrow_mut().stood.take().filter(|(at, _)| at.elapsed() < Duration::from_secs(1)) {
+                o.insert("shown_ms".into(), json!(ms));
+            }
+        }
+        body
+    }
+
     /// A press on `id` sent nothing: said there, for a moment.
     pub(super) fn not_sent(&mut self, id: &SharedString, no: No, cx: &mut Context<Self>) {
-        {
-            let mut p = self.still.0.borrow_mut();
-            p.said = Some(Said { id: id.clone(), card: self.shown_open.clone(), no, at: Instant::now() });
-            p.refused = Some(id.clone());
+        self.still.0.borrow_mut().refused = Some(id.clone());
+        if no == No::Changed {
+            // "Look": at what it is now.
+            self.show_news(cx);
         }
+        self.says_no(Place::Button(id.clone(), self.shown_open.clone()), no, cx);
+    }
+
+    fn says_no(&mut self, place: Place, no: No, cx: &mut Context<Self>) {
+        self.still.0.borrow_mut().said = Some(Said { place, no, at: Instant::now() });
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SAID + Duration::from_millis(20)).await;
             let _ = this.update(cx, |_, cx| cx.notify());
@@ -380,10 +632,15 @@ mod tests {
         }
 
         fn draw(&mut self, ms: u64, buttons: &[(&str, &str, f32)]) {
-            self.p.begin();
+            self.scrolled(ms, 0.0, buttons);
+        }
+
+        /// The list was scrolled by `offset` when it was drawn.
+        fn scrolled(&mut self, ms: u64, offset: f32, buttons: &[(&str, &str, f32)]) {
+            self.p.begin(self.start + Duration::from_millis(ms));
             for (i, (id, what, y)) in buttons.iter().enumerate() {
                 let b = Bounds::new(point(px(10.0), px(*y)), size(px(300.0), px(38.0)));
-                self.p.drawn(id.to_string().into(), Some(i), what.to_string(), b, *y < 600.0, self.start + Duration::from_millis(ms));
+                self.p.drawn(id.to_string().into(), Some(i), what.to_string(), b, offset, *y < 600.0, self.start + Duration::from_millis(ms));
             }
         }
 
@@ -463,23 +720,76 @@ mod tests {
     fn the_users_own_scroll_doesnt_make_an_answer_new() {
         let mut d = Drawn::new();
         d.draw(0, &[YES]);
-        d.p.wheel += 60.0;
-        d.draw(3_000, &[("yes", "Yes", 40.0)]);
+        d.p.wheel = true;
+        d.scrolled(3_000, -60.0, &[("yes", "Yes", 40.0)]);
         d.down(3_000 + REST_MS - 1, 50.0);
         assert!(d.up("yes", 1).is_err(), "it was still moving");
         d.down(3_000 + REST_MS, 50.0);
         assert_eq!(d.up("yes", 1), Ok(()));
-        // Further than the wheel turned: something else moved it.
-        d.p.wheel += 10.0;
-        d.draw(4_000, &[("yes", "Yes", 140.0)]);
-        d.down(4_300, 150.0);
+        // The wheel turned, and something pushed it in the same drawing: the list went another way than the answer.
+        for (offset, y) in [(-60.0, 80.0), (-100.0, 40.0), (0.0, 40.0)] {
+            let mut d = Drawn::new();
+            d.draw(0, &[YES]);
+            d.p.wheel = true;
+            d.scrolled(4_000, offset, &[("yes", "Yes", y)]);
+            d.down(4_300, y + 10.0);
+            assert_eq!(d.up("yes", 1), Err(Some(No::Moved)), "scrolled by {offset}, now at {y}");
+        }
+        // The wheel turned at the last drawing, not at this one (the window scrolled by itself).
+        d.p.wheel = true;
+        d.scrolled(6_000, -60.0, &[("yes", "Yes", 40.0)]);
+        d.scrolled(6_100, 0.0, &[("yes", "Yes", 100.0)]);
+        d.down(6_400, 110.0);
         assert_eq!(d.up("yes", 1), Err(Some(No::Moved)));
-        // The wheel turned at the last drawing, not at this one.
-        d.p.wheel += 60.0;
-        d.draw(6_000, &[("yes", "Yes", 100.0)]);
-        d.draw(6_100, &[("yes", "Yes", 60.0)]);
-        d.down(6_400, 70.0);
-        assert_eq!(d.up("yes", 1), Err(Some(No::Moved)));
+    }
+
+    /// The second half of a double click never merges, also when the first came too early.
+    #[test]
+    fn a_merge_takes_only_the_first_click_of_a_series() {
+        let mut d = Drawn::new();
+        d.draw(0, &[YES]);
+        let up = |d: &mut Drawn, n| d.p.comes_up(&"yes".into(), n, Takes::First);
+        d.down(450, 120.0);
+        assert_eq!(up(&mut d, 1), Err(Some(No::New)));
+        for (ms, n) in [(770, 2), (1_000, 3)] {
+            d.down(ms, 120.0);
+            assert_eq!(up(&mut d, n), Err(None));
+        }
+        d.down(1_600, 120.0);
+        assert_eq!(up(&mut d, 1), Ok(()), "the calm one after it");
+    }
+
+    /// Pressed where an answer stood until a moment ago: it says so.
+    #[test]
+    fn a_press_on_an_answer_that_has_just_gone_isnt_silent() {
+        let at = |y: f32| point(px(50.0), px(y));
+        // It moved away, or its card went, before the button went down.
+        for then in [vec![("yes", "Yes", 300.0)], vec![]] {
+            let mut d = Drawn::new();
+            d.draw(0, &[YES]);
+            d.draw(5_000, &then);
+            d.draw(5_010, &then);
+            d.down(5_200, 120.0);
+            assert!(d.p.missed(at(120.0)), "{then:?}");
+            assert!(!d.p.missed(at(120.0)), "said once");
+            // Dragged away, or long after: nothing was meant.
+            d.down(5_250, 120.0);
+            assert!(!d.p.missed(at(160.0)));
+            d.draw(6_000, &then);
+            d.down(6_000, 120.0);
+            assert!(!d.p.missed(at(120.0)));
+        }
+        // It went while the button was held.
+        let mut d = Drawn::new();
+        d.draw(0, &[YES]);
+        d.down(2_000, 120.0);
+        d.draw(2_050, &[]);
+        assert!(d.p.missed(at(120.0)));
+        // One that is there answers for itself.
+        d.draw(4_000, &[YES]);
+        d.down(5_000, 120.0);
+        assert_eq!(d.up("yes", 1), Ok(()));
+        assert!(!d.p.missed(at(120.0)));
     }
 
     #[test]

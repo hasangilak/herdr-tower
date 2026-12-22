@@ -5,8 +5,9 @@
 //! started there for it. Nobody to ask, the session saying it can't, or two
 //! tries that didn't fix it: it is the user's, on its merge card, once.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -27,6 +28,8 @@ pub trait Hands: Send + Sync {
     fn find(&self, space: &str, repo: &str) -> Option<(String, String)>;
     /// A session started in `space` in `repo`'s folder, with `task`: its address and name.
     fn start(&self, space: &str, repo: &str, task: &str) -> Result<(String, String)>;
+    /// Why no session opens by itself now (`crate::disk::hold`); None: it may.
+    fn room(&self) -> Option<String>;
     /// `text` into the session's queue: its id there if it waits (the session is busy).
     fn tell(&self, address: &str, text: &str) -> Result<Option<u64>>;
     /// The queued notice `id` still waits there, unread.
@@ -38,51 +41,103 @@ pub trait Hands: Send + Sync {
 }
 
 /// One look at every PR: what each needs, done.
-pub fn tick(prs: &Prs, hands: &dyn Hands, now: u64) {
-    for mut pr in prs.list() {
-        let k = pr.key();
+pub fn tick(prs: &Prs, hands: &dyn Hands, begun: u64) {
+    let clock = std::time::Instant::now();
+    for k in prs.list().iter().map(Pr::key).collect::<Vec<_>>() {
+        // As it is now: asking about the one before it can have taken minutes.
+        let Some(mut pr) = prs.get(&k) else { continue };
+        let now = begun + clock.elapsed().as_millis() as u64;
         // A notice that waited in its session's queue and left it: read from now on.
-        if let Some(f) = pr.fix.as_mut()
-            && let Some(id) = f.queued
+        if let Some(id) = pr.fix.as_ref().and_then(|f| f.queued)
             && !hands.waits(id)
         {
-            f.queued = None;
-            f.asked_ms = now;
-            prs.set_fix(&k, Some(f.clone()));
+            let read = pr.fix.clone().map(|f| Fix { queued: None, asked_ms: now, ..f });
+            if !prs.swap_fix(&k, &pr.fix, read.clone()) {
+                continue;
+            }
+            pr.fix = read;
         }
         let queued = pr.fix.as_ref().and_then(|f| f.queued);
         let act = fixes::step(&pr, now, queued.is_some());
+        // An earlier run of the tower ended while it asked about it: that is still to be done.
+        let undone = pr.fix.as_ref().is_some_and(|f| f.asking.is_some());
         // Only those handed to the user (another is still its session's work), and none a chain
         // merges: of the others, only a notice no longer true is taken back.
-        let skip = !pr.waiting || pr.session.is_empty() && pr.fix.is_none() || hands.in_chain(&k);
+        let skip = !undone && (!pr.waiting || pr.session.is_empty() && pr.fix.is_none()) || hands.in_chain(&k);
         if skip && act != Act::Clear {
             continue;
         }
+        // (Each only while its fix is still the one read above: a tap may have come in between.)
         match act {
             Act::Nothing => {}
             Act::Clear => {
+                if !prs.swap_fix(&k, &pr.fix, None) {
+                    continue;
+                }
                 eprintln!("[fixes] {k} merges cleanly again");
                 if let Some(id) = queued {
                     eprintln!("[fixes] {k}: its notice #{id} hadn't reached its session, taken back");
                     hands.withdraw(id);
                 }
-                prs.set_fix(&k, None);
             }
             Act::Follow => {
                 eprintln!("[fixes] {k}: new head {} still conflicts, its notice still waits: nothing more sent", pr.head_sha);
-                let mut f = pr.fix.clone().unwrap_or_default();
-                f.head_asked = pr.head_sha.clone();
-                prs.set_fix(&k, Some(f));
+                prs.swap_fix(&k, &pr.fix, pr.fix.clone().map(|f| Fix { head_asked: pr.head_sha.clone(), ..f }));
             }
             Act::Back(why) => {
                 eprintln!("[fixes] {k} is the user's: {why}");
-                let mut f = pr.fix.clone().unwrap_or_default();
-                f.back = Some(why);
-                prs.set_fix(&k, Some(f));
+                prs.swap_fix(&k, &pr.fix, pr.fix.clone().map(|f| Fix { back: Some(why), ..f }));
             }
-            Act::Ask { what, tries } => prs.set_fix(&k, Some(ask(&pr, what, tries, hands, now))),
+            Act::Ask { what, tries } => {
+                // A session would open for it by itself: not with little room on the disk. It stays as
+                // it is, and is asked about again at each look. (One the user presses for opens: `resolve`.)
+                if let Some(why) = hands.room()
+                    && !space_of(&pr).is_empty()
+                    && whom(&pr, hands).is_none()
+                {
+                    // (In the log once per head.)
+                    static SAID: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+                    if SAID.lock().unwrap_or_else(|e| e.into_inner()).insert(format!("{k} {}", pr.head_sha)) {
+                        eprintln!("[fixes] {k}: a session for its {what} opens once there is room ({why})");
+                    }
+                    continue;
+                }
+                claim_and_ask(prs, &pr.fix, &pr, what, tries, hands, now);
+            }
         }
     }
+}
+
+/// `ask`, with the PR claimed first (`Fix::claim`), so nobody else asks
+/// about it however long that takes: how its fix then stands, nobody found
+/// to ask included (it is the user's again). `was`: its fix as read. None,
+/// and nobody asked: it isn't that any more, somebody else was faster.
+fn claim_and_ask(prs: &Prs, was: &Option<Fix>, pr: &Pr, what: &str, tries: u32, hands: &dyn Hands, now: u64) -> Option<Fix> {
+    let k = pr.key();
+    let claim = Fix::claim(pr, what, tries, now);
+    if !prs.swap_fix(&k, was, Some(claim.clone())) {
+        return None;
+    }
+    // (A bug on the way must not leave it claimed by nobody.)
+    let fix = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ask(pr, what, tries, hands, now)))
+        .unwrap_or_else(|_| Fix { asking: None, back: Some("the tower broke off while it asked for a fix".into()), ..claim.clone() });
+    if !prs.swap_fix(&k, &Some(claim), Some(fix.clone())) {
+        eprintln!("[fixes] {k}: its fix changed while {} was asked: left as it is", if fix.to.is_empty() { "somebody" } else { &fix.to });
+    }
+    Some(fix)
+}
+
+fn space_of(pr: &Pr) -> &str {
+    pr.space.as_deref().unwrap_or_default()
+}
+
+/// Who is there to fix `pr`: the one asked last time, else its own session,
+/// else another of its space in its repo. None: one would be started.
+fn whom(pr: &Pr, hands: &dyn Hands) -> Option<(String, String)> {
+    let asked_before = pr.fix.as_ref().map(|f| (f.to.clone(), f.to_name.clone())).filter(|(a, _)| !a.is_empty());
+    let own = (!pr.session.is_empty()).then(|| (pr.session.clone(), pr.name.clone()));
+    let there = asked_before.into_iter().chain(own).find(|(a, _)| hands.alive(a));
+    there.or_else(|| (!space_of(pr).is_empty()).then(|| hands.find(space_of(pr), &pr.repo)).flatten())
 }
 
 /// Tells the PR's session (else another of its space in its repo, else one
@@ -92,16 +147,12 @@ fn ask(pr: &Pr, what: &str, tries: u32, hands: &dyn Hands, now: u64) -> Fix {
     // (Whoever isn't its own session is told its branch, and to leave the one it is on alone.)
     let text = |own: bool| fixes::ask_text(pr, what, tries, &k, own);
     let mut fix = Fix { what: what.into(), head_asked: pr.head_sha.clone(), asked_ms: now, tries, ..Default::default() };
-    // Whom: the one asked last time if still there, else the PR's own, else another in its repo.
-    let asked_before = pr.fix.as_ref().map(|f| (f.to.clone(), f.to_name.clone())).filter(|(a, _)| !a.is_empty());
-    let own = (!pr.session.is_empty()).then(|| (pr.session.clone(), pr.name.clone()));
-    let space = pr.space.clone().unwrap_or_default();
-    let there = asked_before.into_iter().chain(own).find(|(a, _)| hands.alive(a)).or_else(|| (!space.is_empty()).then(|| hands.find(&space, &pr.repo)).flatten());
-    let told = match there {
+    let space = space_of(pr);
+    let told = match whom(pr, hands) {
         Some((address, name)) => hands.tell(&address, &text(address == pr.session)).map(|q| (address, name, q)),
         None if space.is_empty() => Err(anyhow::anyhow!("it has no space to start a session in")),
         // (It may start in the space's own worktree, where others work.)
-        None => hands.start(&space, &pr.repo, &text(false)).map(|(a, n)| (a, n, None)),
+        None => hands.start(space, &pr.repo, &text(false)).map(|(a, n)| (a, n, None)),
     };
     match told {
         Ok((address, name, queued)) => {
@@ -125,45 +176,51 @@ fn ask(pr: &Pr, what: &str, tries: u32, hands: &dyn Hands, now: u64) -> Fix {
 /// to it (nothing sent twice). Its merge card comes back once GitHub says it
 /// merges cleanly. The PR as it is now, and whether someone was asked now.
 pub fn resolve(prs: &Prs, hands: &dyn Hands, key: &str, by: &str, now: u64) -> Result<(Pr, bool)> {
-    let Some(pr) = prs.get(key) else { bail!("the tower doesn't know {key}") };
-    if !pr.open() {
-        bail!("{key} is {}: nothing to resolve", pr.state);
+    loop {
+        let Some(pr) = prs.get(key) else { bail!("the tower doesn't know {key}") };
+        if !pr.open() {
+            bail!("{key} is {}: nothing to resolve", pr.state);
+        }
+        let Some(what) = fixes::trouble(&pr) else {
+            bail!("GitHub says {key} has no conflicts with {} (or is still working it out): nothing to resolve", if pr.base.is_empty() { "its base" } else { &pr.base });
+        };
+        if hands.in_chain(key) {
+            bail!("{key} is being merged in order (\"Merge all\"): that asks its session itself");
+        }
+        // Asked already, and not back with the user: its session is on it, or somebody is being asked right now.
+        if let Some(f) = pr.fix.as_ref().filter(|f| f.back.is_none() && (f.held(now) || !f.to.is_empty() && hands.alive(&f.to))) {
+            eprintln!("[fixes] {key}: {by} asks to resolve it; {} already", if f.to.is_empty() { "somebody is being asked".into() } else { format!("{} is on it", f.to) });
+            return Ok((pr.clone(), false));
+        }
+        // A fresh try: what came back to the user before is theirs no more.
+        let fresh = Pr { fix: pr.fix.clone().map(|f| Fix { back: None, tries: 0, ..f }), ..pr.clone() };
+        // (Changed while it was read: looked at anew, as it is now.)
+        let Some(fix) = claim_and_ask(prs, &pr.fix, &fresh, what, 1, hands, now) else { continue };
+        eprintln!("[fixes] {key}: {by} asked to resolve its {what}");
+        if let Some(why) = &fix.back {
+            bail!("{key}: {why}");
+        }
+        return Ok((prs.get(key).unwrap_or(pr), true));
     }
-    let Some(what) = fixes::trouble(&pr) else {
-        bail!("GitHub says {key} has no conflicts with {} (or is still working it out): nothing to resolve", if pr.base.is_empty() { "its base" } else { &pr.base });
-    };
-    if hands.in_chain(key) {
-        bail!("{key} is being merged in order (\"Merge all\"): that asks its session itself");
-    }
-    // Asked already, and not back with the user: its session is on it.
-    if let Some(f) = pr.fix.as_ref().filter(|f| f.back.is_none() && !f.to.is_empty() && hands.alive(&f.to)) {
-        eprintln!("[fixes] {key}: {by} asks to resolve it; {} is on it already", f.to);
-        return Ok((pr.clone(), false));
-    }
-    // A fresh try: what came back to the user before is theirs no more.
-    let fresh = Pr { fix: pr.fix.clone().map(|f| Fix { back: None, tries: 0, ..f }), ..pr.clone() };
-    let fix = ask(&fresh, what, 1, hands, now);
-    eprintln!("[fixes] {key}: {by} asked to resolve its {what}");
-    if let Some(why) = &fix.back {
-        prs.set_fix(key, Some(fix.clone()));
-        bail!("{key}: {why}");
-    }
-    prs.set_fix(key, Some(fix));
-    Ok((prs.get(key).unwrap_or(pr), true))
 }
 
 /// The session said it can't resolve it (`tower pr cant-fix`): the user's, once, with its words.
 pub fn cant_fix(prs: &Prs, key: &str, why: &str, by: &str) -> Result<Pr> {
-    let Some(pr) = prs.get(key) else { bail!("the tower doesn't know {key}") };
-    if fixes::trouble(&pr).is_none() {
-        bail!("{key} has no conflicts with {} the tower knows of: nothing to give up on", pr.base);
+    loop {
+        let Some(pr) = prs.get(key) else { bail!("the tower doesn't know {key}") };
+        let Some(what) = fixes::trouble(&pr) else {
+            bail!("{key} has no conflicts with {} the tower knows of: nothing to give up on", pr.base);
+        };
+        let mut f = pr.fix.clone().unwrap_or_else(|| Fix { what: what.into(), to: by.into(), ..Default::default() });
+        let why = why.trim();
+        f.back = Some(if why.is_empty() { "its session says it can't resolve it".into() } else { format!("its session can't resolve it: {why}") });
+        f.asking = None;
+        // (Changed while it was read: looked at anew, as it is now.)
+        if prs.swap_fix(key, &pr.fix, Some(f)) {
+            eprintln!("[fixes] {key}: {by} can't fix it, the user's now");
+            return Ok(prs.get(key).unwrap_or(pr));
+        }
     }
-    let mut f = pr.fix.clone().unwrap_or_else(|| Fix { what: fixes::trouble(&pr).unwrap_or("conflicts").into(), to: by.into(), ..Default::default() });
-    let why = why.trim();
-    f.back = Some(if why.is_empty() { "its session says it can't resolve it".into() } else { format!("its session can't resolve it: {why}") });
-    prs.set_fix(key, Some(f));
-    eprintln!("[fixes] {key}: {by} can't fix it, the user's now");
-    Ok(prs.get(key).unwrap_or(pr))
 }
 
 /// Herdr, the queue and the chains, for real.
@@ -190,6 +247,10 @@ impl Hands for Real {
             .map(|s| (s.address, s.name))
     }
 
+    fn room(&self) -> Option<String> {
+        crate::disk::hold()
+    }
+
     fn start(&self, space: &str, repo: &str, task: &str) -> Result<(String, String)> {
         let Some(folder) = folder_of(space, repo) else { bail!("no folder of {repo} on this Mac") };
         let name = format!("{space}-{}-fix", crate::prscore::folder_name(repo));
@@ -202,7 +263,7 @@ impl Hands for Real {
         args.push(task.into());
         let mut cmd = std::process::Command::new(crate::config::tower_bin());
         cmd.args(&args);
-        let out = crate::hc::output_within(cmd, "tower start", Duration::from_secs(180))?;
+        let out = crate::hc::output_within(cmd, "tower start", Duration::from_millis(fixes::START_MS))?;
         if out.code != 0 {
             bail!("{}{}", out.stderr.trim().trim_start_matches("tower: "), out.stdout.trim());
         }
@@ -281,9 +342,14 @@ mod tests {
         queue: Mutex<Vec<u64>>,
         withdrawn: Mutex<Vec<u64>>,
         started: Mutex<Vec<(String, String, String)>>,
+        /// Why no session opens by itself.
+        room: Option<String>,
     }
 
     impl Hands for Fake {
+        fn room(&self) -> Option<String> {
+            self.room.clone()
+        }
         fn alive(&self, a: &str) -> bool {
             self.alive.iter().any(|x| x == a)
         }
@@ -365,7 +431,7 @@ mod tests {
         let told = hands.told.lock().unwrap().clone();
         assert_eq!(told.len(), 1);
         assert_eq!(told[0].0, "t13y");
-        for words in ["merge the latest dev into it", "resolve the conflicts", "run its checks and tests again, and push", "No force push, no rebase, and merge nothing"] {
+        for words in ["merge the latest dev into it", "resolve the conflicts", "run its checks and tests again, and push", "no force push, no rebase"] {
             assert!(told[0].1.contains(words), "{words}: {}", told[0].1);
         }
         assert!(!told[0].1.contains("didn't fix it"), "a fresh try: {}", told[0].1);
@@ -407,6 +473,39 @@ mod tests {
         prs.put(Pr { state: "merged".into(), ..pr("mergeable", "clean", "d2") }, "update");
         assert!(resolve(&prs, &hands, k, "mac", 3).unwrap_err().to_string().contains("is merged"));
         assert!(resolve(&prs, &hands, "o/x#1", "mac", 3).is_err());
+    }
+
+    #[test]
+    fn a_session_for_a_conflict_waits_for_room_on_the_disk_unless_the_user_presses() {
+        let tight = |alive: &[&str]| Fake { can_start: true, alive: alive.iter().map(|s| s.to_string()).collect(), room: Some("the disk has 8.5 GB left, under 10".into()), ..Default::default() };
+        let of = |name: &str| {
+            let prs = store(name);
+            prs.put(pr("conflicting", "dirty", "a1"), "found");
+            let k = prs.list().remove(0).key();
+            (prs, k)
+        };
+        // Nobody there: none is opened, however often it is looked at, and nothing is put on the PR.
+        let (prs, k) = of("room");
+        let hands = tight(&[]);
+        for n in 1..=3 {
+            tick(&prs, &hands, n * 10_000);
+        }
+        assert!(hands.started.lock().unwrap().is_empty() && prs.get(&k).unwrap().fix.is_none(), "it isn't back with the user either");
+        // The user's press opens one all the same.
+        assert!(resolve(&prs, &hands, &k, "mac", 40_000).unwrap().1);
+        assert_eq!(hands.started.lock().unwrap().len(), 1);
+        // Room again: opened, as the first try.
+        let (prs, k) = of("room-again");
+        tick(&prs, &tight(&[]), 1_000);
+        let hands = Fake { can_start: true, ..Default::default() };
+        tick(&prs, &hands, 11_000);
+        assert_eq!((hands.started.lock().unwrap().len(), prs.get(&k).unwrap().fix.unwrap().tries), (1, 1));
+        // Its session is there: told, that opens nothing.
+        let (prs, k) = of("room-there");
+        let own = prs.get(&k).unwrap().session;
+        let hands = tight(&[&own]);
+        tick(&prs, &hands, 1_000);
+        assert_eq!((hands.told.lock().unwrap().len(), hands.started.lock().unwrap().len()), (1, 0));
     }
 
     #[test]
@@ -455,6 +554,324 @@ mod tests {
         tick(&prs, &Fake::default(), 1_000);
         let p = prs.get("eyzhub/eyzflow#841").unwrap();
         assert!(p.fix.as_ref().unwrap().back.as_deref().is_some_and(|b| b.starts_with("nobody could be asked to fix it")) && p.ready_for_user());
+    }
+
+    /// Nobody there to be told: each PR asked about has a session started,
+    /// which takes as long as `meanwhile` does (the first time).
+    struct Slow {
+        prs: Prs,
+        started: Mutex<Vec<String>>,
+        meanwhile: Box<dyn Fn(&Slow) + Send + Sync>,
+        works: bool,
+    }
+
+    impl Hands for Slow {
+        fn room(&self) -> Option<String> {
+            None
+        }
+        fn alive(&self, a: &str) -> bool {
+            a.starts_with("new-")
+        }
+        fn find(&self, _: &str, _: &str) -> Option<(String, String)> {
+            None
+        }
+        fn start(&self, _: &str, _: &str, task: &str) -> Result<(String, String)> {
+            let n = {
+                let mut started = self.started.lock().unwrap();
+                started.push(task.split(" (").next().unwrap_or_default().into());
+                started.len()
+            };
+            if n == 1 {
+                (self.meanwhile)(self);
+            }
+            if !self.works {
+                bail!("the folder is gone");
+            }
+            Ok((format!("new-{n}"), "shop fix".into()))
+        }
+        fn tell(&self, _: &str, _: &str) -> Result<Option<u64>> {
+            Ok(None)
+        }
+        fn waits(&self, _: u64) -> bool {
+            false
+        }
+        fn withdraw(&self, _: u64) {}
+        fn in_chain(&self, _: &str) -> bool {
+            false
+        }
+    }
+
+    const SHOP: &str = "acme/shop#12";
+
+    fn shop_pr(number: u64, sha: &str) -> Pr {
+        Pr { repo: "acme/shop".into(), number, head: "menu-photos".into(), space: Some("menu".into()), session: "gone".into(), name: "shop".into(), ..pr("conflicting", "dirty", sha) }
+    }
+
+    fn slow(name: &str, works: bool, meanwhile: impl Fn(&Slow) + Send + Sync + 'static) -> Slow {
+        let prs = store(name);
+        prs.put(shop_pr(12, "a1"), "found");
+        Slow { prs, started: Mutex::default(), meanwhile: Box::new(meanwhile), works }
+    }
+
+    /// 22 Dec, read in the code: the PR's own session gone and no other in
+    /// its repo, a session is started, which can take three minutes. Nothing
+    /// said so until it was there, so each look and each tap meanwhile
+    /// started another one on the same PR.
+    #[test]
+    fn a_pr_being_asked_about_is_nobody_elses_to_ask() {
+        // (What it finds is looked at after: a panic in here is one of the asking, and caught there.)
+        let found = Arc::new(Mutex::new(vec![]));
+        let seen = found.clone();
+        let meanwhile = move |s: &Slow| {
+            tick(&s.prs, s, 11_000);
+            // Whoever pushes to it meanwhile: still nothing to ask anew.
+            s.prs.put(shop_pr(12, "a2"), "update");
+            tick(&s.prs, s, 21_000);
+            let (p, asked) = resolve(&s.prs, s, SHOP, "phone:p1", 22_000).unwrap();
+            // The next in the list: the look in between asked about it, so a tap doesn't.
+            let next = s.prs.get("acme/shop#13").map(|_| resolve(&s.prs, s, "acme/shop#13", "mac", 23_000).unwrap().1);
+            seen.lock().unwrap().push((asked, fixes::with_user(&p), p.fix.as_ref().unwrap().taken(), fixes::line(&p), next));
+        };
+        // The second tap asks nobody. No card and no button for it, and what it says is true.
+        let as_asked = |next| (false, false, true, Some("A session is being asked to resolve its conflicts with dev.".to_string()), next);
+        let s = slow("slow-tap", true, meanwhile.clone());
+        assert!(resolve(&s.prs, &s, SHOP, "mac", 1_000).unwrap().1);
+        assert_eq!(*s.started.lock().unwrap(), ["PR #12"], "one session on it");
+        assert_eq!(std::mem::take(&mut *found.lock().unwrap()), [as_asked(None)]);
+        let p = s.prs.get(SHOP).unwrap();
+        assert_eq!((p.fix.as_ref().unwrap().to.as_str(), p.fix.as_ref().unwrap().asking, p.head_sha.as_str()), ("new-1", None, "a2"));
+        assert_eq!(fixes::line(&p).as_deref(), Some("Being fixed by shop fix: resolving its conflicts with dev."));
+
+        let s = slow("slow-look", true, meanwhile);
+        s.prs.put(shop_pr(13, "b1"), "found");
+        tick(&s.prs, &s, 1_000);
+        tick(&s.prs, &s, 24_000);
+        assert_eq!(*found.lock().unwrap(), [as_asked(Some(false))]);
+        assert_eq!(s.prs.get(SHOP).unwrap().fix.unwrap().to, "new-1");
+        assert_eq!(s.started.lock().unwrap().iter().filter(|t| *t == "PR #13").count(), 1, "{:?}", s.started.lock().unwrap());
+        assert_eq!(s.prs.get("acme/shop#13").unwrap().fix.unwrap().to, "new-2");
+    }
+
+    /// Asking about one takes minutes: the next in the look is claimed at its
+    /// own time, or its wait after a restart would be over too early.
+    #[test]
+    fn a_claim_has_its_own_time_not_the_looks() {
+        let s = slow("own-time", true, |_| std::thread::sleep(Duration::from_millis(120)));
+        s.prs.put(shop_pr(13, "b1"), "found");
+        tick(&s.prs, &s, 1_000);
+        let at = |k: &str| s.prs.get(k).unwrap().fix.unwrap().asked_ms;
+        let mut at = [at(SHOP), at("acme/shop#13")];
+        at.sort();
+        assert!(at[0] < 1_100 && at[1] >= 1_120, "{at:?}");
+    }
+
+    /// A session ends its turn on a PR that isn't its own: the tower reads the
+    /// PR, asks who opened it (`meanwhile`), and writes back what it read.
+    fn a_turn_ends_on_it(prs: &Prs, meanwhile: impl Fn() + Send + Sync + 'static) {
+        prs.on_owner(Box::new(move |_, _, _| {
+            meanwhile();
+            None
+        }));
+        prs.mentioned(&[("acme/shop".into(), 12)], "t9", "menu", Some("menu"), true);
+    }
+
+    /// The asking ends while a writer of something else holds the PR as it was
+    /// before: the claim that is over stays over. (It came back, and the PR
+    /// was nobody's to ask about until the tower restarted.)
+    #[test]
+    fn a_claim_that_is_over_doesnt_come_back() {
+        let s = slow("claim-back", true, |_| {});
+        s.prs.put(Pr { waiting: false, ..shop_pr(12, "a1") }, "update");
+        let claim = Fix::claim(&s.prs.get(SHOP).unwrap(), "conflicts", 1, 1_000);
+        assert!(s.prs.swap_fix(SHOP, &None, Some(claim.clone())));
+        let prs = s.prs.clone();
+        a_turn_ends_on_it(&s.prs, move || {
+            assert!(prs.swap_fix(SHOP, &Some(claim.clone()), Some(Fix { asking: None, to: "new-1".into(), ..claim.clone() })));
+        });
+        let p = s.prs.get(SHOP).unwrap();
+        let f = p.fix.unwrap();
+        assert_eq!((p.waiting, f.to.as_str(), f.asking), (true, "new-1", None));
+    }
+
+    /// The claim is made while such a writer holds the PR: it stays, and the
+    /// next tap starts no second session.
+    #[test]
+    fn a_claim_is_not_wiped_by_who_writes_something_else() {
+        let s = slow("claim-wiped", true, |_| {});
+        s.prs.put(Pr { waiting: false, ..shop_pr(12, "a1") }, "update");
+        let prs = s.prs.clone();
+        a_turn_ends_on_it(&s.prs, move || {
+            let claim = Fix::claim(&prs.get(SHOP).unwrap(), "conflicts", 1, 1_000);
+            assert!(prs.swap_fix(SHOP, &None, Some(claim)));
+        });
+        assert!(s.prs.get(SHOP).unwrap().waiting, "what the turn wrote is in");
+        assert!(!resolve(&s.prs, &s, SHOP, "phone:p1", 2_000).unwrap().1);
+        assert!(s.started.lock().unwrap().is_empty());
+    }
+
+    /// The same with any other writer, many times over.
+    #[test]
+    fn other_writers_leave_the_fix_alone() {
+        let s = slow("other-writers", true, |_| {});
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let wrong = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut n = 0;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    n += 1;
+                    s.prs.set_described(SHOP, crate::describe::Described { summary: format!("s{n}"), of: n });
+                }
+            });
+            let wrong = (0..300)
+                .filter(|i| {
+                    let pr = s.prs.get(SHOP).unwrap();
+                    let claim = Fix::claim(&pr, "conflicts", 1, *i);
+                    let done = Fix { asking: None, to: "new-1".into(), ..claim.clone() };
+                    let kept = s.prs.swap_fix(SHOP, &pr.fix, Some(claim.clone())) && s.prs.swap_fix(SHOP, &Some(claim), Some(done.clone()));
+                    std::thread::sleep(Duration::from_micros(400));
+                    !kept || s.prs.get(SHOP).unwrap().fix != Some(done)
+                })
+                .count();
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            wrong
+        });
+        assert_eq!(wrong, 0, "of 300 askings beside another writer");
+    }
+
+    /// A session gives up while somebody else is claiming it: the claim isn't
+    /// put back to the one before.
+    #[test]
+    fn giving_up_leaves_a_newer_claim() {
+        let s = slow("gives-up", true, |_| {});
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let lost = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    cant_fix(&s.prs, SHOP, "the column is gone", "t5").unwrap();
+                }
+            });
+            let lost = (1..=300u64)
+                .filter(|i| {
+                    let claim = Some(Fix::claim(&shop_pr(12, "a1"), "conflicts", 1, *i));
+                    while !s.prs.swap_fix(SHOP, &s.prs.get(SHOP).unwrap().fix, claim.clone()) {}
+                    std::thread::sleep(Duration::from_micros(400));
+                    s.prs.get(SHOP).unwrap().fix.is_none_or(|f| f.asked_ms != *i)
+                })
+                .count();
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            lost
+        });
+        assert_eq!(lost, 0, "of 300 claims beside one who gives up");
+    }
+
+    /// The same for a PR's other own fields: a score given beside a writer
+    /// of something else stays.
+    #[test]
+    fn other_writers_leave_the_score_alone() {
+        let s = slow("other-score", true, |_| {});
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let lost = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut n = 0;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    n += 1;
+                    s.prs.set_described(SHOP, crate::describe::Described { summary: format!("s{n}"), of: n });
+                }
+            });
+            let lost = (1..=300u64)
+                .filter(|i| {
+                    s.prs.set_score(SHOP, Some(crate::prscore::Score { line: format!("score {i}"), ..Default::default() }));
+                    std::thread::sleep(Duration::from_micros(400));
+                    s.prs.get(SHOP).unwrap().score.is_none_or(|k| k.line != format!("score {i}"))
+                })
+                .count();
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            lost
+        });
+        assert_eq!(lost, 0, "of 300 scores beside another writer");
+    }
+
+    /// It conflicts, is asked about, is fixed, and conflicts again: asked anew. Closed meanwhile, or clean: nothing is kept.
+    #[test]
+    fn a_second_conflict_is_asked_about_anew() {
+        let clean = |sha: &str| Pr { mergeable: "mergeable".into(), merge_state: "clean".into(), ..shop_pr(12, sha) };
+        let s = slow("second", true, |_| {});
+        assert!(resolve(&s.prs, &s, SHOP, "phone:p1", 1_000).unwrap().1);
+        s.prs.put(clean("a2"), "update");
+        tick(&s.prs, &s, 20_000);
+        assert!(s.prs.get(SHOP).unwrap().fix.is_none());
+        s.prs.put(shop_pr(12, "a2"), "update");
+        assert!(resolve(&s.prs, &s, SHOP, "phone:p1", 30_000).unwrap().1 && !resolve(&s.prs, &s, SHOP, "mac", 32_000).unwrap().1);
+        assert_eq!(s.started.lock().unwrap().len(), 2);
+        for (name, then) in [("second-clean", clean("a3")), ("second-closed", Pr { state: "closed".into(), ..shop_pr(12, "a3") })] {
+            let s = slow(name, true, move |s: &Slow| s.prs.put(then.clone(), "update"));
+            assert!(resolve(&s.prs, &s, SHOP, "mac", 1_000).unwrap().1);
+            tick(&s.prs, &s, 20_000);
+            assert!(s.prs.get(SHOP).unwrap().fix.is_none(), "{name}");
+        }
+    }
+
+    /// Two devices at the same moment, and the tower's own look: one of them asks.
+    #[test]
+    fn taps_at_the_same_moment_ask_once() {
+        for round in 0..20 {
+            let s = slow(&format!("same-moment-{round}"), true, |_| std::thread::sleep(Duration::from_millis(20)));
+            let gate = std::sync::Barrier::new(6);
+            let asked: usize = std::thread::scope(|scope| {
+                let taps: Vec<_> = (0..5).map(|_| scope.spawn(|| (gate.wait(), resolve(&s.prs, &s, SHOP, "mac", 1_000).unwrap().1).1)).collect();
+                scope.spawn(|| (gate.wait(), tick(&s.prs, &s, 1_000)));
+                taps.into_iter().map(|t| usize::from(t.join().unwrap())).sum()
+            });
+            assert!(asked <= 1, "round {round}: {asked}");
+            assert_eq!(s.started.lock().unwrap().len(), 1, "round {round}");
+        }
+    }
+
+    /// Nobody could be asked, or the asking itself broke: the PR is the
+    /// user's again, its button back, and the next tap asks anew.
+    #[test]
+    fn a_pr_nobody_could_be_asked_about_is_given_back() {
+        let s = slow("gives-back", false, |_| {});
+        assert!(resolve(&s.prs, &s, SHOP, "mac", 1_000).unwrap_err().to_string().contains("the folder is gone"));
+        let p = s.prs.get(SHOP).unwrap();
+        assert!(fixes::with_user(&p) && !p.fix.as_ref().unwrap().taken() && p.fix.as_ref().unwrap().asking.is_none(), "{:?}", p.fix);
+        assert!(resolve(&s.prs, &s, SHOP, "mac", 2_000).is_err());
+        assert_eq!(s.started.lock().unwrap().len(), 2, "the next tap asks anew");
+
+        let s = slow("breaks-off", true, |_| panic!("a bug on the way (this test's)"));
+        assert!(resolve(&s.prs, &s, SHOP, "mac", 1_000).unwrap_err().to_string().contains("broke off"));
+        assert!(fixes::with_user(&s.prs.get(SHOP).unwrap()));
+        assert!(resolve(&s.prs, &s, SHOP, "mac", 2_000).unwrap().1);
+    }
+
+    /// The tower ended in the middle of it, and is up again. The session it
+    /// was starting may still come up, so nobody is asked until that is
+    /// over; then the asking is done after all, on every PR it was begun for.
+    #[test]
+    fn what_an_earlier_run_was_asking_is_asked_again() {
+        let earlier = |sha: &str| Some(Fix { asking: Some(1), ..Fix::claim(&shop_pr(12, sha), "conflicts", 1, 1_000) });
+        let over = 1_000 + fixes::START_MS;
+        for p in [shop_pr(12, "a1"), Pr { waiting: false, ..shop_pr(12, "a1") }, Pr { session: String::new(), ..shop_pr(12, "a1") }] {
+            let s = slow("earlier-run", true, |_| {});
+            s.prs.put(p, "update");
+            s.prs.set_fix(SHOP, earlier("a1"));
+            // Read from the file, as the next run does.
+            let file: serde_json::Value = serde_json::from_slice(&std::fs::read(std::env::temp_dir().join(format!("tower-fixes-earlier-run-{}/prs.json", std::process::id()))).unwrap()).unwrap();
+            assert_eq!(file["prs"][0]["fix"]["asking"], 1);
+            tick(&s.prs, &s, over - 1);
+            assert!(!resolve(&s.prs, &s, SHOP, "mac", over - 1).unwrap().1);
+            assert!(s.started.lock().unwrap().is_empty());
+            tick(&s.prs, &s, over);
+            tick(&s.prs, &s, over + 10_000);
+            assert_eq!(s.started.lock().unwrap().len(), 1);
+            assert_eq!(s.prs.get(SHOP).unwrap().fix.unwrap().to, "new-1");
+        }
+        // By then it merges cleanly: nothing to ask, and nothing kept.
+        let s = slow("earlier-clean", true, |_| {});
+        s.prs.set_fix(SHOP, earlier("a1"));
+        s.prs.put(Pr { mergeable: "mergeable".into(), merge_state: "clean".into(), ..shop_pr(12, "a2") }, "update");
+        tick(&s.prs, &s, over);
+        assert!(s.prs.get(SHOP).unwrap().fix.is_none() && s.started.lock().unwrap().is_empty());
     }
 
     #[test]

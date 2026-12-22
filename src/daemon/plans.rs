@@ -817,7 +817,7 @@ impl Plans {
     /// The planner's revised draft: kept, and in its folder too.
     fn revise(&self, id: &str, draft: Value) -> Result<Plan> {
         let p = self.change(|b| b.set_draft(id, draft, now()))?;
-        let _ = std::fs::write(PathBuf::from(&p.dir).join("draft.json"), serde_json::to_string_pretty(&p.draft).unwrap_or_default());
+        let _ = crate::save::whole(PathBuf::from(&p.dir).join("draft.json"), serde_json::to_string_pretty(&p.draft).unwrap_or_default());
         Ok(p)
     }
 
@@ -841,7 +841,7 @@ impl Plans {
     /// open question routed (`route`).
     fn structure(&self, id: &str, v: Value) -> Result<Plan> {
         let p = self.change(|b| b.set_structure(id, &v, now()))?;
-        let _ = std::fs::write(PathBuf::from(&p.dir).join("stages.json"), serde_json::to_string_pretty(&v).unwrap_or_default());
+        let _ = crate::save::whole(PathBuf::from(&p.dir).join("stages.json"), serde_json::to_string_pretty(&v).unwrap_or_default());
         eprintln!("[plans] {id}: {} stage(s), {} assumption(s), {} question(s) ({} open)", p.stages.len(), p.assumptions.len(), p.questions.len(), p.open_questions().len());
         // With a critic, a draft's questions wait for its read (the user sees the plan once, with only the real questions).
         if self.critic.is_none() || p.critic.over() || p.status == plans::Status::Live {
@@ -1109,6 +1109,10 @@ impl Plans {
         }
         if super::watch::test_daemon() {
             return no("a test tower starts none by itself");
+        }
+        // (No try of it: the look every minute starts it once there is room.)
+        if let Some(why) = crate::disk::hold() {
+            return Err(Not { why, turn: true });
         }
         let facts = (self.world.facts)(&p);
         if let Some(why) = rules::waits(&p, &facts, now()) {
@@ -1537,6 +1541,20 @@ mod tests {
         assert_eq!(fake.started(), ["p1", "p2", "p1"]);
         assert_eq!(plans::planner_name("p12"), "tower-planner-p12");
         assert!(plans::is_planner("tower-planner-p12") && plans::is_planner("tower-planner") && !plans::is_planner("tower-planner-space") && !plans::is_planner("tower-planner-p"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_planner_for_findings_waits_for_room_on_the_disk() {
+        let (plans, fake, _, dir) = live_plans("room", &["recipes"]);
+        crate::disk::tests::LEFT.set(Some(8.5));
+        assert_eq!(told_to(&plans, "p1", "The importer drops recipes with no photo"), "a planner, when it is its turn");
+        plans.revise_waiting();
+        assert!(fake.started().is_empty() && lock(&plans.starting).is_empty() && plan_of(&plans, "p1").tries.n == 0, "no try of it");
+        crate::disk::tests::LEFT.set(None);
+        plans.revise_waiting();
+        soon("p1's planner", || plan_of(&plans, "p1").address.is_some() && lock(&plans.starting).is_empty());
+        assert_eq!(fake.started(), ["p1"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

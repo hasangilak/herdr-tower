@@ -1,7 +1,7 @@
 //! What still holds a reviewed PR's merge into dev, and what is followed
 //! after it (`docs/quiet-tower.md`, "Merges into dev").
 //!
-//! The user's rule (2026-12-22): the tower merges every PR into dev whose
+//! The user's rule: the tower merges every PR into dev whose
 //! reviewer agrees and whose CI passes, except what stays theirs: a
 //! database migration, secrets, money, deleting data, a real infrastructure
 //! or deploy change, a real auth or security change, a confirmed break for
@@ -354,8 +354,8 @@ const COSTS: &[&str] = &["budget", "quota", "no time", "takes long", "takes too 
 /// `why` says what dev alone has ("only dev has the orders"), for every one of
 /// them, its plan's too: that it runs after the deploy is when, not why. One
 /// not run for what it costs could have run before the merge, and still holds
-/// it (20 Dec: a smoke suite "--target dev", not run because the month's test
-/// budget was gone).
+/// it (a smoke suite "--target dev", not run because the month's test budget
+/// is gone).
 pub fn claim(c: &Check, why: &str) -> Result<()> {
     let own = format!("{} {}", c.what, c.how);
     if says(why, COSTS) {

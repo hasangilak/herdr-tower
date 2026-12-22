@@ -97,6 +97,13 @@ pub struct Task {
     /// its account lacks one another account has. What no account has is said.
     #[serde(default, deserialize_with = "one_or_many")]
     pub needs_mcp: Vec<String>,
+    /// The model and effort a new session for it starts on, instead of the
+    /// sessions' setting (`tower start --model`, `--effort`). A session that
+    /// runs already keeps its own: nothing is typed into it to change it.
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
 }
 
 /// A name, or a list of them.
@@ -204,7 +211,7 @@ pub fn mcp_note(t: &Task, account: Option<&str>, folder: &str, map: &crate::mcps
     (!c.notes.is_empty()).then(|| c.notes.join("; "))
 }
 
-pub fn run(json_text: &str, dry_run: bool) -> Result<()> {
+pub fn run(json_text: &str, dry_run: bool, force: bool) -> Result<()> {
     let mut plan: Plan = serde_json::from_str(json_text).context("the plan: {\"tasks\":[{\"id\",\"project\",\"instruction\",\"after\"}]}")?;
     // A task that names no space (nor a session) is for the space of whoever
     // runs it: a space's tower's own, never the one the window shows.
@@ -237,6 +244,10 @@ pub fn run(json_text: &str, dry_run: bool) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&v)?);
         return Ok(());
     }
+    // New sessions here wait while the disk is tight: said before anything of the plan goes out.
+    if order.iter().any(|&i| plan.tasks[i].on.is_none() && matches!(routes[&plan.tasks[i].id], Route::Start { .. })) {
+        crate::disk::hold_start(force).context("nothing of this plan was handed out")?;
+    }
     // One agenda for the whole plan: the user's words, every task in it.
     let agenda = open_agenda(&plan);
     // In order: what a task waits for has a queue id before it does.
@@ -267,11 +278,14 @@ pub fn run(json_text: &str, dry_run: bool) -> Result<()> {
                 if needs_any && let Some(note) = mcp_note(t, l.and_then(|l| l.account.as_deref()), l.map(|l| l.cwd.as_str()).unwrap_or(""), &map, &accounts) {
                     line.push_str(&format!(" (MCP: {note})"));
                 }
+                if t.model.is_some() || t.effort.is_some() {
+                    line.push_str(" (it keeps the model and effort it runs on: the task's are for a new session)");
+                }
                 (line, id, task)
             }
             Route::Start { name, cwd, worktree, why } => {
                 let cwd = if *worktree { make_worktree(cwd, name)? } else { cwd.clone() };
-                let (mut line, id, task) = start(t, name, &cwd, *worktree, &after, tag)?;
+                let (mut line, id, task) = start(t, name, &cwd, *worktree, &after, tag, force)?;
                 if let Some(why) = why {
                     line.push_str(&format!(" (not queued for {why})"));
                 }
@@ -334,6 +348,13 @@ pub fn check(plan: &Plan) -> Result<Vec<usize>> {
         }
         if t.session.is_none() && t.project.trim().is_empty() {
             bail!("task {} needs a project folder or a session", t.id);
+        }
+        if t.model.is_some() || t.effort.is_some() {
+            // A running session keeps its own: `/model` is never typed into one.
+            if let Some(s) = &t.session {
+                bail!("task {} names a model or effort for {s}, which runs already and keeps its own: leave out `session` for a new one, or leave out `model` and `effort`", t.id);
+            }
+            crate::config::RunsOn::of((None, None), t.model.as_deref(), t.effort.as_deref()).with_context(|| format!("task {}", t.id))?;
         }
     }
     for t in &plan.tasks {
@@ -478,7 +499,7 @@ fn start_args(t: &Task, name: &str, cwd: &str, own_worktree: bool) -> Vec<String
     if own_worktree {
         args.push("--no-worktree".into());
     }
-    for (flag, v) in [("--space", &t.space), ("--account", &t.account), ("--on", &t.on)] {
+    for (flag, v) in [("--space", &t.space), ("--account", &t.account), ("--on", &t.on), ("--model", &t.model), ("--effort", &t.effort)] {
         if let Some(v) = v {
             args.extend([flag.to_string(), v.clone()]);
         }
@@ -490,8 +511,11 @@ fn start_args(t: &Task, name: &str, cwd: &str, own_worktree: bool) -> Vec<String
     args
 }
 
-fn start(t: &Task, name: &str, cwd: &str, own_worktree: bool, after: &[u64], tag: crate::agenda::Tag) -> Result<(String, u64, Value)> {
+fn start(t: &Task, name: &str, cwd: &str, own_worktree: bool, after: &[u64], tag: crate::agenda::Tag, force: bool) -> Result<(String, u64, Value)> {
     let mut args = start_args(t, name, cwd, own_worktree);
+    if force {
+        args.push("--force".into());
+    }
     // Its place in the agenda (a start held back is the queue's item already: `--no-track`).
     if let Some(a) = &tag.agenda {
         args.extend(["--agenda".into(), a.clone()]);
@@ -681,7 +705,25 @@ mod tests {
             constraints: None,
             uncertain: None,
             needs_mcp: vec![],
+            model: None,
+            effort: None,
         }
+    }
+
+    #[test]
+    fn a_task_may_name_the_model_of_its_new_session_never_of_one_that_runs() {
+        let tmp = std::env::temp_dir().to_string_lossy().into_owned();
+        let p: Plan = serde_json::from_value(json!({ "tasks": [{ "id": "a", "project": tmp, "instruction": "x", "model": "Fable 5.2", "effort": "low" }, { "id": "b", "project": tmp, "instruction": "y" }] })).unwrap();
+        assert!(check(&p).is_ok());
+        let args = start_args(&p.tasks[0], "s", &tmp, false);
+        assert_eq!(args[4..], ["--model", "Fable 5.2", "--effort", "low"]);
+        assert_eq!(start_args(&p.tasks[1], "s", &tmp, false).len(), 4, "none named: tower start's own setting");
+        // Refused before anything starts: a session that runs already, and what is no effort.
+        let with = |t: Task| check(&Plan { request: String::new(), agenda: None, tasks: vec![t] }).map_err(|e| format!("{e:#}"));
+        let e = with(Task { session: Some("t5".into()), model: Some("claude-opus-5-6".into()), ..task("a", &tmp, &[]) }).unwrap_err();
+        assert!(e.contains("t5, which runs already and keeps its own"), "{e}");
+        let e = with(Task { effort: Some("huge".into()), ..task("a", &tmp, &[]) }).unwrap_err();
+        assert!(e.starts_with("task a: effort is low, medium"), "{e}");
     }
 
     #[test]

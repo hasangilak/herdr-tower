@@ -239,7 +239,7 @@ impl Panel {
                             .child(div().text_size(px(12.0)).text_color(rgb(AMBER)).child("It waits for your answer"))
                             .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).map(look::lines(2)).child(d.title.clone())),
                     )
-                    .child(mbtn("session-card", "Open its card", true, None).on_click(cx.listener(move |this, _, _, cx| {
+                    .child(super::home::asking("session-card", "Open its card").on_click(cx.listener(move |this, _, _, cx| {
                         this.pick(&id, cx);
                         this.nav_to(to.clone(), cx);
                     })))

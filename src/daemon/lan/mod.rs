@@ -1338,10 +1338,6 @@ impl Lan {
             },
             ("POST", ["questions", id, "answer"]) => return Some(self.answer_questions(req, device, id)),
             ("DELETE", ["questions", id]) => {
-                // (Before it goes: its card is found by it.)
-                if let Some(t) = self.tower() {
-                    t.left(id, &format!("phone:{}", device.id));
-                }
                 match self.ctx.asks.dismiss(id) {
                     Ok(()) => Response::json(200, &json!({ "dismissed": id })),
                     Err(_) => Response::error(404, "no_question", "no open question set with that id"),
@@ -1926,6 +1922,7 @@ impl Lan {
             o.remove("missions");
             o.remove("decisions");
             o.remove("decisions_held");
+            o.remove("decisions_over");
             // What the tower opened lately: each is a chat message and an `act` event.
             o.remove("acts");
         }
@@ -1971,6 +1968,20 @@ impl Lan {
             return no;
         }
         let submit = body["submit"].as_bool().unwrap_or(true);
+        // Words that may ask something back go the way of its card, where they are read first.
+        let given = json!({ "answers": answers, "submit": submit, "shown": id, "by": format!("phone:{}", device.id) });
+        if crate::asked_back::words(&given).is_some_and(|w| crate::asked_back::may_ask(&w))
+            && let Some(t) = self.tower()
+            && let Some(card) = t.card_of(id)
+        {
+            return match t.answer(&card, &given, submit) {
+                Ok(_) => Response::json(200, &json!({ "ok": true, "id": id, "submitted": submit })),
+                Err(e) => {
+                    let msg = e.to_string();
+                    Response::error(409, question_code(&msg), &msg)
+                }
+            };
+        }
         match self.ctx.asks.answer(id, &answers, submit) {
             Ok(set) => Response::json(200, &json!({ "ok": true, "id": set.id, "submitted": submit })),
             Err(e) => {
@@ -1980,25 +1991,8 @@ impl Lan {
         }
     }
 
-    /// Whether this phone's app says which words were tapped, or how long
-    /// their card stood: with this answer (`body`), or with one before.
-    fn tells(&self, device: &auth::Device, body: &Value) -> bool {
-        let says = |v: &Value| v["label"].is_string() || v["shown_ms"].is_u64();
-        if device.tells {
-            return true;
-        }
-        if !says(body) && !body["answers"].as_array().is_some_and(|a| a.iter().any(says)) {
-            return false;
-        }
-        if let Err(e) = self.devices.update(|d| d.tells(&device.id)) {
-            eprintln!("[phone] {}: not noted that its app says what was tapped: {e:#}", device.name);
-        }
-        true
-    }
-
     /// The refusal of an answer that can't have been meant for its card (`crate::pressed`).
     fn not_meant(&self, device: &auth::Device, target: &str, mut body: Value) -> Option<Response> {
-        body["tells"] = json!(self.tells(device, &body));
         body["by"] = json!(format!("phone:{}", device.id));
         match self.tower()?.meant(target, &body) {
             Err(super::decisions::Refused::Soon(soon)) => Some(quiet::too_soon(&soon)),
@@ -2123,8 +2117,8 @@ impl Lan {
         // What the state says besides its counter: only a change there is a `state` event.
         let mut said = stateless(&state);
         // The queue and the missions as last sent: each has its own event, sent when it changes.
-        let (mut decisions, mut count, mut missions, mut held) =
-            self.ctx.shared.with(|s| (s.decisions.clone(), s.decisions_count, s.missions.clone(), s.decisions_held.clone()));
+        let (mut decisions, mut count, mut missions, mut held, over) =
+            self.ctx.shared.with(|s| (s.decisions.clone(), s.decisions_count, s.missions.clone(), s.decisions_held.clone(), s.decisions_over.clone()));
         let net = self.network_now();
         let hello = json!({
             "api": API, "device": device.id, "voice": voice, "features": FEATURES,
@@ -2132,7 +2126,7 @@ impl Lan {
         });
         let mut ok = send(w, "hello", &hello)
             && send(w, "state", &state)
-            && send(w, "decisions", &decisions_event(&decisions, count, &held))
+            && send(w, "decisions", &decisions_event(&decisions, count, &held, &over))
             && send(w, "missions", &missions);
         let history = self.history.clone();
         let mut tail = Tail::end(&history);
@@ -2162,10 +2156,11 @@ impl Lan {
                     said = now;
                     ok = send(w, "state", &state);
                 }
-                let (d, c, m, h) = self.ctx.shared.with(|s| (s.decisions.clone(), s.decisions_count, s.missions.clone(), s.decisions_held.clone()));
+                let (d, c, m, h, over) =
+                    self.ctx.shared.with(|s| (s.decisions.clone(), s.decisions_count, s.missions.clone(), s.decisions_held.clone(), s.decisions_over.clone()));
                 if ok && (d != decisions || c != count || h != held) {
                     (decisions, count, held) = (d, c, h);
-                    ok = send(w, "decisions", &decisions_event(&decisions, count, &held));
+                    ok = send(w, "decisions", &decisions_event(&decisions, count, &held, &over));
                 }
                 if ok && m != missions {
                     missions = m;
@@ -2582,10 +2577,11 @@ fn thread_event(line: usize, entry: &Value) -> Option<Value> {
 }
 
 /// The `decisions` event: every open decision in queue order, each saying
-/// whether its space is muted, and how many are in the main queue.
-/// The `decisions` event: the queue, its count, and those on hold apart (not counted).
-fn decisions_event(list: &[Value], count: usize, held: &[Value]) -> Value {
-    json!({ "count": count, "decisions": list, "on_hold": held })
+/// whether its space is muted, and how many are in the main queue; those on
+/// hold apart (not counted), and those that closed in the last minute, with
+/// who answered each.
+fn decisions_event(list: &[Value], count: usize, held: &[Value], over: &[Value]) -> Value {
+    json!({ "count": count, "decisions": list, "on_hold": held, "over": over })
 }
 
 /// `t3`, `vps/t3`, a name: letters, digits, `-`, `_`, one `/`, starting
