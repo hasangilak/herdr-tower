@@ -55,6 +55,39 @@ pub struct Fix {
     /// The notice's id in the session's queue while it waits there, unread.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub queued: Option<u64>,
+    /// Somebody is being asked right now and nobody has it yet (`to` is
+    /// empty): the run of the tower that asks (`run`). Starting a session
+    /// takes minutes, and meanwhile the PR is nobody else's to ask about.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asking: Option<u64>,
+}
+
+/// How long starting a session to fix one may take, until it is given up.
+pub const START_MS: u64 = 180_000;
+
+/// This run of the tower. What an earlier one was asking when it ended never comes to an end by itself.
+pub fn run() -> u64 {
+    static RUN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *RUN.get_or_init(crate::history::now_ms)
+}
+
+impl Fix {
+    /// Somebody is about to be asked to fix `what` of `pr`.
+    pub fn claim(pr: &Pr, what: &str, tries: u32, now: u64) -> Fix {
+        Fix { what: what.into(), head_asked: pr.head_sha.clone(), asked_ms: now, tries, asking: Some(run()), ..Default::default() }
+    }
+
+    /// Somebody is being asked right now. An earlier run of the tower was:
+    /// so for as long as the session it was starting may still come up
+    /// (it is found then, not started twice); after that, nobody has it.
+    pub fn held(&self, now: u64) -> bool {
+        self.asking.is_some_and(|by| by == run() || now.saturating_sub(self.asked_ms) < START_MS)
+    }
+
+    /// Somebody has it or is being asked, and it isn't back with the user.
+    pub fn taken(&self) -> bool {
+        self.back.is_none() && (!self.to.is_empty() || self.asking.is_some())
+    }
 }
 
 /// What keeps it from merging that its session fixes: `conflicts` or `behind`.
@@ -116,6 +149,10 @@ pub fn step(pr: &Pr, now: u64, unread: bool) -> Act {
             None => Act::Nothing,
         };
     };
+    // Being asked about right now: whatever GitHub says meanwhile, that comes to its end first.
+    if f.held(now) {
+        return Act::Nothing;
+    }
     let Some(what) = trouble else {
         // Pushed, and GitHub hasn't worked it out again yet: wait for it.
         if pr.open() && !pr.draft && unknown(pr) && f.back.is_none() {
@@ -126,6 +163,10 @@ pub fn step(pr: &Pr, now: u64, unread: bool) -> Act {
     };
     if f.back.is_some() {
         return Act::Nothing;
+    }
+    // The tower ended while it was asking: asked again.
+    if f.asking.is_some() {
+        return Act::Ask { what, tries: f.tries.max(1) };
     }
     let pushed = pr.head_sha != f.head_asked;
     if unread {
@@ -290,6 +331,12 @@ pub fn line(pr: &Pr) -> Option<String> {
     let f = pr.fix.as_ref()?;
     trouble(pr)?;
     let who = if f.to_name.is_empty() { f.to.as_str() } else { f.to_name.as_str() };
+    if f.asking.is_some() && f.back.is_none() {
+        return Some(match f.what.as_str() {
+            "conflicts" => format!("A session is being asked to resolve its conflicts with {}.", pr.base),
+            _ => format!("A session is being asked to bring it up to date with {}.", pr.base),
+        });
+    }
     let doing = match f.what.as_str() {
         "conflicts" => format!("resolving its conflicts with {}", pr.base),
         _ => format!("bringing it up to date with {}", pr.base),
