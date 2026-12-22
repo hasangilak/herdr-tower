@@ -376,7 +376,8 @@ impl Task {
                 if self.state == TaskState::DoneClaimed && self.said == said {
                     return Err(Refused::Same);
                 }
-                if self.said != said && let Some(r) = &mut self.reading {
+                // (A turn that ended without a word it could read says nothing new.)
+                if self.said != said && !no_words(&said) && let Some(r) = &mut self.reading {
                     r.again(now);
                 }
                 self.said = said;
@@ -1647,7 +1648,7 @@ impl Ledger {
             .iter_mut()
             .filter(|a| a.live())
             .flat_map(|a| a.tasks.iter_mut())
-            .find(|t| t.state == TaskState::DoneClaimed && !no_words(&t.said) && t.reading.as_ref().is_some_and(|r| r.due(now)))?;
+            .find(|t| t.state == TaskState::DoneClaimed && t.reading.as_ref().is_some_and(|r| r.due(now)))?;
         t.reading.get_or_insert_default().asked_ms = now;
         Some(ToRead { task: t.id.clone(), asked: t.asked().into_iter().map(String::from).collect(), said: t.said.clone(), delivered_ms: t.delivered_ms })
     }
@@ -3003,6 +3004,15 @@ mod tests {
         l.step(&turn_ended(&task, "Lamps and oars are both up.", now, now + 600_000, Some(now + 100_000)), now + 601_000);
         let r = l.next_to_read(now + 601_000).unwrap();
         assert_eq!(l.was_read(&r, read_as(Says::Finished, "the oars are up"), now + 602_000), Some(TaskState::Verified));
+        // A turn that ends without a word says nothing new.
+        let (mut l, task) = shed("user", now);
+        l.step(&turn_ended(&task, "The shed is green. The oars come next.", now, now + 60_000, None), now + 61_000);
+        let r = l.next_to_read(now + 61_000).unwrap();
+        l.was_read(&r, read_as(Says::Part, "the oars aren't up yet"), now + 62_000);
+        l.apply(&task, TaskEv::Blocked { question: "Which hooks?".into() }, now + 63_000).unwrap();
+        l.apply(&task, TaskEv::Claimed { said: NO_MESSAGE.into() }, now + 64_000).unwrap();
+        assert_eq!(l.next_to_read(now + 65_000), None);
+        assert_eq!(l.task(&task).unwrap().claim_line(), "a part is still to come: the oars aren't up yet");
         // One that was finished, or never read as open, ends with the next instruction, as before.
         let (mut l, task) = shed("user", now);
         l.step(&turn_ended(&task, "The lamps are up.", now, now + 200_000, Some(now + 100_000)), now + 201_000);
@@ -3100,7 +3110,7 @@ mod tests {
         let now = 10_000_000;
         let (mut l, task) = shed("user", now);
         let a = l.agendas[0].id.clone();
-        let reg = Reg { queue_id: 2, session: "t6".into(), name: "jetty".into(), text: "Fix the jetty lamps".into(), tag: Tag { agenda: Some(a), ..Default::default() }, session_space: Some("Harbour".into()) };
+        let reg = Reg { queue_id: 2, session: "t6".into(), name: "jetty".into(), text: "Fix the jetty lamps".into(), tag: Tag { agenda: Some(a), ..Default::default() }, session_space: Some("B2C".into()) };
         let lamps = l.register(&reg, &Heard::default(), now).unwrap().task;
         l.step(&turn_ended(&task, "The jetty photos are uploaded.", now, now + 60_000, None), now + 60_000);
         let r = l.next_to_read(now + 60_000).unwrap();
@@ -3108,6 +3118,7 @@ mod tests {
         l.apply(&lamps, TaskEv::Stall { why: "its session hit an error".into() }, now + 60_000).unwrap();
         let notes = l.news(now + 600_000);
         assert_eq!(notes.len(), 2);
+        assert!(notes.iter().all(|n| n.space.as_deref() == Some("B2C")), "both of one space");
         let (own, users): (Vec<&Note>, Vec<&Note>) = notes.iter().partition(|n| n.speech.is_empty());
         assert!(own[0].msg.contains(&task) && !own[0].msg.contains("lamps"), "{}", own[0].msg);
         assert!(users[0].msg.contains("lamps") && users[0].msg.contains("Tell the user") && !users[0].msg.contains("photos"), "{}", users[0].msg);
@@ -3147,6 +3158,7 @@ mod tests {
         f.get_mut(&typed).unwrap().queue = QueueFact::Unknown;
         l.step(&f, now + 61_000);
         assert_eq!((l.task(&typed).unwrap().state, l.next_to_read(now + 61_000)), (TaskState::Verified, None), "they saw its turn end");
+        assert_eq!(l.task(&typed).unwrap().reading, None);
         // Handed out for something typed in a terminal: read, like all handed-out work.
         let (mut l, task) = shed(TERMINAL, now);
         l.step(&turn_ended(&task, "The oars come tomorrow.", now, now + 60_000, None), now + 61_000);
