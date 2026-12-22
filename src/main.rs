@@ -76,6 +76,7 @@ mod shell;
 mod space_drafts;
 mod spaces;
 mod split;
+mod stakes;
 mod standing;
 mod tell;
 mod text;
