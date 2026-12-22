@@ -2320,6 +2320,8 @@ impl Book {
                 None => {
                     // It was on a card an older tower shared: this one is new to the user.
                     let parted = self.open.iter().any(|d| d.kind.asks() && d.keyed(&a.key) && d.is_of(&a.who.address));
+                    // (One that was still the tower's to answer had no card: nobody was told of it.)
+                    let had = a.replaces.as_deref().is_some_and(|old| self.open.iter().any(|d| d.sessions.iter().any(|w| w.question_id.as_deref() == Some(old))));
                     let d = Decision {
                         key: self.free_key(&a.key, &a.who.address),
                         kind: a.kind,
@@ -2329,7 +2331,7 @@ impl Book {
                         options: a.options.clone(),
                         first_ms: a.at_ms,
                         // The same dialog under another key, beside others who asked its old words: told with them.
-                        told: a.replaces.is_some() && !parted,
+                        told: had && !parted,
                         ..Default::default()
                     };
                     let id = match self.unanswered_again(a, now) {

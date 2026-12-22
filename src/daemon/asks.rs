@@ -14,7 +14,7 @@
 //! A set that is the user's is a decision (`decisions`): the same thing
 //! asked by several sessions of a space is one, told once.
 
-use std::collections::HashMap; use std::path::Path;
+use std::collections::{HashMap, HashSet}; use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -34,8 +34,9 @@ type Notify = Box<dyn Fn(&str, &str) + Send + Sync>;
 type Note = Arc<dyn Fn(&str) + Send + Sync>;
 /// A session's screen as it is now (None: it couldn't be read).
 type Screen = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
-/// How a session is now, and a reply typed into it.
-type StatusOf = Arc<dyn Fn(&str) -> SessionStatus + Send + Sync>;
+/// What Herdr says of a session now, what its terminal shows, and a reply typed into it.
+type Finds = Arc<dyn Fn(&str) -> hc::Lookup + Send + Sync>;
+type Looks = Arc<dyn Fn(&str) -> Shown + Send + Sync>;
 type Types = Arc<dyn Fn(&str, &str) -> Result<()> + Send + Sync>;
 /// Writes a line in the history.
 type Record = Arc<dyn Fn(crate::history::Entry) + Send + Sync>;
@@ -504,6 +505,8 @@ struct Inner {
     policy: String,
     /// The status line herdr-core last gave per session: a new one means a new screen to read.
     msgs: HashMap<String, String>,
+    /// Sessions whose dialog couldn't be looked at: the radar's next round does (`Asks::look_due`).
+    look_again: HashSet<String>,
     /// Sets the brain was told about. A set's id leaves when the session
     /// stops showing it (answered, gone), so the same dialog asked again is
     /// told again.
@@ -722,8 +725,10 @@ pub struct Asks {
     decisions: Arc<std::sync::OnceLock<super::decisions::Decisions>>,
     /// A session's screen as it is now (`hc read`); tests give their own.
     screen: Screen,
+    /// A session's dialog, looked at once; tests give their own.
+    looks: Looks,
     /// A reply's way into its session; tests give their own.
-    status_of: StatusOf,
+    finds: Finds,
     types: Types,
     /// Writes a line in the history (tests keep what it would have been).
     record: Record,
@@ -857,7 +862,8 @@ impl Asks {
             towers: Arc::new(|tower: &str, text: &str| super::brains::note_named(tower, text)),
             decisions: Arc::default(),
             screen: Arc::new(|address: &str| hc::run(&["read", address, "--lines", "60"]).ok().filter(|o| o.code == 0).map(|o| o.stdout)),
-            status_of: Arc::new(|address: &str| hc::get(address).map(|t| hc::status_live(&t)).unwrap_or(SessionStatus::Gone)),
+            looks: Arc::new(look),
+            finds: Arc::new(hc::lookup),
             types: Arc::new(type_into),
             record: Arc::new(|e: crate::history::Entry| {
                 // Tests never write the history.
@@ -1298,6 +1304,11 @@ impl Asks {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).sets.clone()
     }
 
+    /// Its dialog couldn't be looked at the last time: once more, though nothing about it has changed.
+    pub fn look_due(&self, address: &str) -> bool {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).look_again.contains(address)
+    }
+
     /// An answer waits for the turn of this session to end.
     pub fn answer_waits(&self, address: &str) -> bool {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).replies.contains_key(address)
@@ -1384,6 +1395,7 @@ impl Asks {
         let blocked = *status == SessionStatus::Blocked;
         self.reply_sees(address, status);
         if !blocked {
+            self.inner.lock().unwrap_or_else(|e| e.into_inner()).look_again.remove(address);
             let gone = status.ended();
             self.close_where(address, |s| s.kind != "text", |s| over_why(s, gone), true);
             if gone {
@@ -1441,7 +1453,7 @@ impl Asks {
             // isn't shown, nor given to the brain, until it is whole (or after a
             // few seconds, as much as there is).
             for _ in 0..10 {
-                if !detect(&address).is_some_and(|s| s.kind == "claude-ask" && !s.exact) {
+                if !matches!((me.looks)(&address), Shown::Dialog(s) if s.kind == "claude-ask" && !s.exact) {
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(800));
@@ -1737,11 +1749,32 @@ impl Asks {
 
     /// Reads a session's dialog again (after an answer, or a new status line).
     pub fn refresh(&self, address: &str) -> Option<QuestionSet> {
-        match detect(address) {
-            Some(set) => Some(self.upsert(set)),
-            None => {
+        let shown = (self.looks)(address);
+        {
+            // Herdr said nothing, or a question nobody answered can't be read at the moment (its card
+            // goes): the radar's next round looks at it again.
+            let mut i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let again = match &shown {
+                Shown::Unknown(_) => true,
+                Shown::Unread(_) => i.sets.iter().any(|s| s.session == address && s.kind != "text" && !s.state.answered_here()),
+                _ => false,
+            };
+            if again {
+                i.look_again.insert(address.to_string());
+                i.msgs.remove(address);
+            } else {
+                i.look_again.remove(address);
+            }
+        }
+        match shown {
+            Shown::Dialog(set) => Some(self.upsert(*set)),
+            Shown::Unknown(e) => {
+                eprintln!("[questions] {address}: Herdr doesn't say what it shows ({e}); looking again in a moment");
+                None
+            }
+            Shown::Nothing | Shown::Unread(_) => {
                 let had = self.list().iter().any(|s| s.session == address && s.kind != "text");
-                let blocked = hc::get(address).filter(|t| hc::status(t) == SessionStatus::Blocked);
+                let blocked = if let Shown::Unread(t) = shown { Some(t) } else { None };
                 // Still blocked, on a screen it can't read now: not answered, only out of sight.
                 let still = blocked.is_some();
                 self.close_where(address, |s| s.kind != "text", |s| if still && !s.state.answered_here() { CloseWhy::Unread } else { over_why(s, false) }, true);
@@ -3098,7 +3131,9 @@ impl Asks {
             }
             None => questions::picked_line(&set),
         };
-        match self.answer_as(id, &answers, true, true) {
+        // (Its dialog may be read again as the answer goes in: it is for that set then.)
+        let mut on = set.id.clone();
+        match self.answer_as(id, &answers, true, true, &mut on) {
             Ok(now) => {
                 let scored = set.scores.as_ref().map(|s| format!(" ({}; risk: {})", s.line, s.risk_why)).unwrap_or_default();
                 let line = format!("answered for you: {picked}, because {}{scored}", if set.reason.is_empty() { "it's routine" } else { &set.reason });
@@ -3114,15 +3149,15 @@ impl Asks {
             }
             Err(e) => {
                 if let Some(held) = e.downcast_ref::<Held>() {
-                    self.escalate(&set.id, &held.0);
+                    self.escalate(&on, &held.0);
                 } else if let Some(busy) = e.downcast_ref::<Busy>() {
                     eprintln!("[questions] {}: not answering {id}: {busy}", set.session);
-                    self.escalate_quietly(&set.id, &busy.0);
+                    self.escalate_quietly(&on, &busy.0);
                 } else if e.downcast_ref::<Late>().is_some() || e.downcast_ref::<Refused>().is_some() {
                     // Answered (or closed) meanwhile: nothing for the user to do.
                     eprintln!("[questions] {}: not answering {id} for the user: {e:#}", set.session);
                 } else {
-                    self.escalate(&set.id, &format!("answering it didn't work: {e:#}"));
+                    self.escalate(&on, &format!("answering it didn't work: {e:#}"));
                 }
             }
         }
@@ -3317,13 +3352,13 @@ impl Asks {
     /// read now). The dialog is read again first: answers go to what it
     /// shows now, and nothing is typed if it changed.
     pub fn answer(&self, target: &str, answers: &[Answer], submit: bool) -> Result<QuestionSet> {
-        self.answer_as(target, answers, submit, false)
+        self.answer_as(target, answers, submit, false, &mut String::new())
     }
 
     /// `auto`: the tower answers for the user, so the policy, the rule and
     /// the menu check are applied again to the screen as it is now (a `Held`
     /// error when it must go to the user after all).
-    fn answer_as(&self, target: &str, answers: &[Answer], submit: bool, auto: bool) -> Result<QuestionSet> {
+    fn answer_as(&self, target: &str, answers: &[Answer], submit: bool, auto: bool, on: &mut String) -> Result<QuestionSet> {
         let by = if auto { Answerer::Tower } else { Answerer::User };
         let mut known = self.get(target);
         if let Some(k) = &known {
@@ -3351,12 +3386,21 @@ impl Asks {
             }
         }
         let address = known.as_ref().map(|s| s.session.clone()).unwrap_or_else(|| target.to_string());
-        let Some(mut now) = detect(&address) else {
+        let shown = (self.looks)(&address);
+        if let Shown::Unknown(e) = &shown {
+            bail!(no_word(&address, e));
+        }
+        let blind = matches!(shown, Shown::Unread(_));
+        let Shown::Dialog(now) = shown else {
+            // The tower's own answer, to a dialog it can't read at the moment: that still waits, for the user then.
+            if auto && blind {
+                bail!(Held("its dialog can't be read right now".into()));
+            }
             if let Some(k) = &known {
                 // Answered in the session (or it moved on): its card goes (the one
                 // it was read again as too), nothing is typed. Still blocked on a
                 // screen the tower can't read: not answered, and said so.
-                let why = if hc::get(&address).is_some_and(|t| hc::status(&t) == SessionStatus::Blocked) { CloseWhy::Unread } else { CloseWhy::AnsweredElsewhere };
+                let why = if blind { CloseWhy::Unread } else { CloseWhy::AnsweredElsewhere };
                 self.close_where(&address, |s| s.kind != "text", |_| why.clone(), true);
                 bail!(Late(why.late(&k.id, if k.name.is_empty() { &k.session } else { &k.name })));
             }
@@ -3366,6 +3410,7 @@ impl Asks {
             }
             bail!("{address} shows no question it can answer now")
         };
+        let mut now = *now;
         if let Some(k) = &known
             && k.id != now.id
         {
@@ -3374,6 +3419,7 @@ impl Asks {
                 // what was answered is unchanged, so it goes in.
                 eprintln!("[questions] {} is {} read again; the answers still fit", k.id, now.id);
                 now = self.upsert(now);
+                on.clone_from(&now.id);
                 // The tower's own answer carries over to the set it was decided for.
                 if auto && now.state.decision == Decision::Deciding {
                     let _ = self.transition(&now.id, &Ev::Decide { auto: true });
@@ -3583,13 +3629,19 @@ impl Asks {
     /// is idle or done, else when it is.
     /// `by_user`: the user's answer (not one the tower gave itself).
     fn reply(&self, set: &QuestionSet, answers: &[Answer], by_user: bool) -> Result<QuestionSet> {
-        self.reply_to(set, answers, by_user, hc::get(&set.session))
+        let t = match (self.finds)(&set.session) {
+            hc::Lookup::Found(t) => Some(t),
+            hc::Lookup::Gone => None,
+            // Not gone: the question stays as it is.
+            hc::Lookup::Unreachable(e) => bail!(no_word(&set.session, &e)),
+        };
+        self.reply_to(set, answers, by_user, t)
     }
 
     /// `reply`, with the session's terminal as it is now (`t`; none: it is gone).
     fn reply_to(&self, set: &QuestionSet, answers: &[Answer], by_user: bool, t: Option<Value>) -> Result<QuestionSet> {
         let text = questions::compose_reply(set, answers)?;
-        let status = t.as_ref().map(hc::status_live).unwrap_or_else(|| (self.status_of)(&set.session));
+        let status = t.as_ref().map_or(SessionStatus::Gone, hc::status_live);
         let queued = !status.ready();
         if queued && (status.ended() || status == SessionStatus::Starting) {
             self.close_where(&set.session, |s| s.id == set.id, |_| CloseWhy::SessionGone, true);
@@ -3660,6 +3712,13 @@ impl Asks {
     }
 }
 
+/// Herdr said nothing about `address` (`why`): nobody knows how its session is, so nothing was
+/// typed there, and nothing is taken for over.
+fn no_word(address: &str, why: &str) -> &'static str {
+    eprintln!("[questions] {address}: Herdr doesn't say how it is ({why}); nothing is typed");
+    "Herdr doesn't answer right now, so nothing was typed"
+}
+
 /// The user's answer went into `session` (`t`: its terminal): the turn it starts is on their word.
 fn spoke_in(session: &str, t: Option<&Value>) {
     super::sessions::registry().given(session, None, t.and_then(turn_of));
@@ -3670,7 +3729,11 @@ fn spoke_in(session: &str, t: Option<&Value>) {
 /// control characters, and never at the same time as other keys for it.
 fn type_into(address: &str, text: &str) -> Result<()> {
     let _typing = hc::typing(address);
-    let status = hc::get(address).map(|t| hc::status_live(&t)).unwrap_or(SessionStatus::Gone);
+    let status = match hc::lookup(address) {
+        hc::Lookup::Found(t) => hc::status_live(&t),
+        hc::Lookup::Gone => SessionStatus::Gone,
+        hc::Lookup::Unreachable(e) => bail!(no_word(address, &e)),
+    };
     let args = send_args(address, &questions::clean_text(text), &status)?;
     // Written down before it is typed: the prompt its hook reports is the tower's reply, not the user's.
     let id = super::typed::note(address, text, "reply");
@@ -3881,16 +3944,47 @@ fn dialog_on(text: &str, failover: bool) -> Option<questions::Screen> {
     (screen.kind != "menu" || !failover || !super::failover::limit_on_screen(text)).then_some(screen)
 }
 
+/// What a session's terminal shows, looked at once.
+pub enum Shown {
+    /// A dialog, read.
+    Dialog(Box<QuestionSet>),
+    /// It waits on something the tower can't read (its terminal).
+    Unread(Value),
+    /// No dialog: it does something else, or is gone.
+    Nothing,
+    /// Herdr said nothing (too slow, not running): neither answered nor gone.
+    Unknown(String),
+}
+
+/// The dialog a session waits on, when it can be read.
 pub fn detect(address: &str) -> Option<QuestionSet> {
+    match look(address) {
+        Shown::Dialog(set) => Some(*set),
+        _ => None,
+    }
+}
+
+fn look(address: &str) -> Shown {
     // When the screen was read: a set read before its dialog was answered in the terminal is stale.
     let read_ms = crate::history::now_ms();
-    let t = hc::get(address)?;
+    let t = match hc::lookup(address) {
+        hc::Lookup::Found(t) => t,
+        hc::Lookup::Gone => return Shown::Nothing,
+        hc::Lookup::Unreachable(e) => return Shown::Unknown(e),
+    };
     if hc::status(&t) != SessionStatus::Blocked {
-        return None;
+        return Shown::Nothing;
     }
-    let screen_text = hc::run(&["read", address]).ok()?.stdout;
-    let screen = dialog_on(&screen_text, super::failover::get().is_some())?;
-    let app = hc::agent_app(&t).unwrap_or_default();
+    let screen = hc::run(&["read", address]).ok().map(|o| o.stdout);
+    match screen.and_then(|text| read_dialog(address, &t, &text, read_ms)) {
+        Some(set) => Shown::Dialog(Box::new(set)),
+        None => Shown::Unread(t),
+    }
+}
+
+fn read_dialog(address: &str, t: &Value, screen_text: &str, read_ms: u64) -> Option<QuestionSet> {
+    let screen = dialog_on(screen_text, super::failover::get().is_some())?;
+    let app = hc::agent_app(t).unwrap_or_default();
     let transcript = if matches!(screen.kind.as_str(), "ask" | "review") && app == "claude-code" {
         t["foreground"]["pid"].as_u64().and_then(|p| questions::transcript_of(p as u32)).and_then(|j| questions::transcript_questions(&j))
     } else {
@@ -3899,7 +3993,7 @@ pub fn detect(address: &str) -> Option<QuestionSet> {
     let addr = t["address"].as_str().unwrap_or(address).to_string();
     let context = crate::history::jobs(&crate::history::load()).into_iter().find(|j| j.session == addr && j.open()).map(|j| j.title).unwrap_or_default();
     let msg = t["status"]["msg"].as_str().unwrap_or("");
-    let mut set = questions::build(&addr, &hc::spoken_name(&t), app == "codex", &screen, transcript, msg, &context);
+    let mut set = questions::build(&addr, &hc::spoken_name(t), app == "codex", &screen, transcript, msg, &context);
     // A Bash prompt: its whole command from the transcript (the screen may
     // have scrolled its start away), when it is the one the screen shows.
     if set.kind == "claude-permission"
@@ -3915,8 +4009,8 @@ pub fn detect(address: &str) -> Option<QuestionSet> {
         }
     }
     set.at_ms = read_ms;
-    set.created_ms = hc::created_ms(&t);
-    set.space = crate::spaces::space_of(&t);
+    set.created_ms = hc::created_ms(t);
+    set.space = crate::spaces::space_of(t);
     Some(set)
 }
 
@@ -5681,7 +5775,8 @@ pub(super) mod tests {
 
     #[test]
     fn answering_a_card_whose_dialog_is_gone_closes_it() {
-        let (a, _t) = asks();
+        let (mut a, _t) = asks();
+        a.looks = Arc::new(|_: &str| Shown::Nothing);
         let (_, mut whole) = gutter_sets();
         // A session that doesn't exist: no dialog to read now.
         whole.session = "t-qfix-nowhere-0".into();
@@ -5806,7 +5901,8 @@ pub(super) mod tests {
 
     #[test]
     fn a_card_being_answered_isnt_replaced_until_its_keys_are_in() {
-        let (a, _) = asks();
+        let (mut a, _) = asks();
+        a.looks = Arc::new(|_: &str| Shown::Nothing);
         let (mut half, mut whole) = gutter_sets();
         half.session = "t-qfix-nowhere-1".into();
         whole.session = half.session.clone();
@@ -7797,7 +7893,7 @@ pub(super) mod tests {
             t.lock().unwrap().push((to.to_string(), text.to_string()));
             Ok(())
         });
-        a.status_of = Arc::new(|_: &str| SessionStatus::Idle);
+        a.finds = Arc::new(|_: &str| hc::Lookup::Found(json!({ "state": "live", "status": "idle" })));
         (a, d, user, typed)
     }
 
@@ -8203,7 +8299,7 @@ pub(super) mod tests {
         let (saw, title) = (seen_cards(&d, &a), a.shared.get().decisions[0]["title"].clone());
         a.answers = Arc::new(|a: &Asks, id: &str| a.auto_answer(id));
         a.types = Arc::new(|_: &str, _: &str| bail!("its terminal is gone"));
-        a.status_of = Arc::new(|_: &str| SessionStatus::Idle);
+        a.finds = Arc::new(|_: &str| hc::Lookup::Found(json!({ "state": "live", "status": "idle" })));
         own(&a, &id, &v, Some("auto"), false).unwrap();
         until("it is the user's again", || a.get(&id).is_some_and(|s| s.state.decision == Decision::Escalated));
         let now = a.get(&id).unwrap();
@@ -8839,6 +8935,164 @@ pub(super) mod tests {
             a_moment();
             assert_eq!((seen_cards(&d, &a), &a.shared.get().decisions[0]["id"], user.lock().unwrap().len()), (vec![as_seen(&own_answers("the gate"))], &id, 1), "{said}, away: {away}");
         }
+    }
+
+    /// A made-up session's dialog `set`, which the tower is to answer: not begun yet.
+    fn to_answer(a: &Asks, set: QuestionSet) -> QuestionSet {
+        let set = a.upsert(set);
+        let red = |tab: usize| json!({ "tab": tab, "options": [{ "label": "Red", "why": "", "choice": 0 }, { "label": "Blue", "why": "", "choice": 1 }] });
+        let recs = Value::Array((0..set.tabs.len()).map(red).collect());
+        decided_auto(a, &set.id, questions::parse_recs(&recs, &set).unwrap())
+    }
+
+    fn dialog_of(session: &str) -> QuestionSet {
+        let screen = questions::parse_screen(&fixture("claude-ask-single.txt")).unwrap();
+        questions::build(session, "colours", false, &screen, None, "", "")
+    }
+
+    /// Decided for the tower to answer. (`recommend` starts that in a thread of its own.)
+    fn decided_auto(a: &Asks, id: &str, recs: Vec<questions::TabRecs>) -> QuestionSet {
+        let mut i = a.inner.lock().unwrap();
+        let s = i.sets.iter_mut().find(|s| s.id == id).unwrap();
+        s.recommendations = Some(recs);
+        card::apply(s, &Ev::Decide { auto: true }).unwrap();
+        s.clone()
+    }
+
+    fn lost(why: &str) -> String {
+        format!("hc get took longer than {why}")
+    }
+
+    /// Herdr says nothing at the moment an answer goes in: that is no word on the session, so its
+    /// question stays. The tower's own answer: the user's card, said once. The user's: they hear that
+    /// it didn't go in, and their card stays. Only a session that is gone takes its question along.
+    #[test]
+    fn no_word_from_herdr_loses_no_question() {
+        for dialog in [false, true] {
+            for (gone, by_user) in [(false, false), (false, true), (true, false), (true, true)] {
+                let (mut a, _, user, _) = recording(None);
+                a.clock = Clock::still();
+                a.finds = Arc::new(move |_: &str| if gone { hc::Lookup::Gone } else { hc::Lookup::Unreachable(lost("8s")) });
+                a.looks = Arc::new(move |_: &str| if gone { Shown::Nothing } else { Shown::Unknown(lost("8s")) });
+                let set = if dialog {
+                    to_answer(&a, dialog_of("tw-h1"))
+                } else {
+                    let set = a.upsert(text_q("tw-h1", "yard"));
+                    decided_auto(&a, &set.id, vec![questions::TabRecs { tab: 0, options: own_answers("the gate") }])
+                };
+                let at = format!("dialog: {dialog}, gone: {gone}, by the user: {by_user}");
+                if by_user {
+                    a.escalate(&set.id, "yours to say");
+                    let e = a.answer(&set.id, &questions::first_picks(&set).unwrap(), true).unwrap_err();
+                    assert_eq!((e.downcast_ref::<Late>().is_some(), e.to_string().starts_with("Herdr doesn't answer right now")), (gone, !gone), "{at}: {e:#}");
+                } else {
+                    a.auto_answer(&set.id);
+                }
+                a.clock.forward(60 * 60_000);
+                a_moment();
+                let left = usize::from(!gone);
+                assert_eq!((open_decisions(&a), a.list().len(), user.lock().unwrap().len()), (left, left, if by_user { 1 } else { left }), "{at}");
+                if !gone {
+                    let set = a.list().remove(0);
+                    assert_eq!((set.state.phase, set.state.decision), (Phase::Open, Decision::Escalated), "{at}");
+                    assert!(by_user || set.reason.contains("Herdr doesn't answer right now"), "{at}: {}", set.reason);
+                }
+            }
+        }
+    }
+
+    /// The dialog's screen can't be read as the tower answers it: it still waits, so it is the user's.
+    /// The user's own answer to it: as before, they hear to answer it in the session.
+    #[test]
+    fn a_dialog_that_cannot_be_read_as_the_tower_answers_it_is_the_users() {
+        for by_user in [false, true] {
+            let (mut a, _, user, _) = recording(None);
+            a.looks = Arc::new(|_: &str| Shown::Unread(json!({ "state": "live", "status": { "state": "blocked" } })));
+            let set = to_answer(&a, dialog_of("tw-h2"));
+            if by_user {
+                a.escalate(&set.id, "yours to say");
+                let e = a.answer(&set.id, &questions::first_picks(&set).unwrap(), true).unwrap_err();
+                assert!(e.to_string().contains("answer it in the session"), "{e:#}");
+                assert_eq!(a.past(&set.id).unwrap().state.phase, Phase::Closed { why: CloseWhy::Unread });
+            } else {
+                a.auto_answer(&set.id);
+                assert_eq!((open_decisions(&a), user.lock().unwrap().len()), (1, 1));
+            }
+        }
+    }
+
+    /// The tower answers a dialog that is read once more, whole now, under another id: when its keys
+    /// don't go in, or may not, that one is the user's card.
+    #[test]
+    fn an_answer_that_stops_on_a_dialog_read_again_is_the_users() {
+        for how in ["the keys stop", "it may not", "the user is in it"] {
+            let (mut a, _, user, _) = recording(None);
+            let mut whole = dialog_of("tw-h3");
+            if how == "the user is in it" {
+                // (On its second question by now.)
+                whole.tabs.push(questions::Tab { title: "Size".into(), question: "Pick a size".into(), ..whole.tabs[0].clone() });
+            }
+            // (The same words, but for a space too many.)
+            let mut half = QuestionSet { id: "q00000000007".into(), ..whole.clone() };
+            half.tabs[0].question = whole.tabs[0].question.replacen(' ', "  ", 1);
+            whole.current_tab = whole.tabs.len() - 1;
+            let shows = whole.clone();
+            a.looks = Arc::new(move |_: &str| Shown::Dialog(Box::new(shows.clone())));
+            let half = to_answer(&a, half);
+            if how == "it may not" {
+                a.set_policy("ask-everything");
+            }
+            a.auto_answer(&half.id);
+            until("the user's", || a.list().iter().any(|s| s.id == whole.id && s.state.decision == Decision::Escalated && s.state.phase == Phase::Open));
+            a_moment();
+            assert_eq!((a.list().len(), open_decisions(&a)), (1, 1), "{how}");
+            assert_eq!(user.lock().unwrap().len(), usize::from(how != "the user is in it"), "{how}");
+        }
+    }
+
+    /// A dialog that can't be looked at is looked at again on the radar's next round, though its
+    /// status hasn't changed: a new one gets its card then, and one that has its card keeps it.
+    #[test]
+    fn a_dialog_that_could_not_be_looked_at_is_looked_at_again() {
+        let (mut a, _, user, _) = recording(None);
+        let now = Arc::new(Mutex::new("no word"));
+        let n = now.clone();
+        a.looks = Arc::new(move |_: &str| match *n.lock().unwrap() {
+            "no word" => Shown::Unknown(lost("8s")),
+            "unreadable" => Shown::Unread(json!({ "address": "tw-h5", "state": "live", "status": { "state": "blocked" } })),
+            _ => Shown::Dialog(Box::new(QuestionSet { exact: true, ..dialog_of("tw-h5") })),
+        });
+        let blocked = json!({ "address": "tw-h5", "state": "live", "status": { "state": "blocked", "msg": "asks" } });
+        let look = |a: &Asks| {
+            a.seen("tw-h5", &blocked, &SessionStatus::Blocked);
+            until("it was looked at", || a.inner.lock().unwrap().reading.is_empty());
+        };
+        look(&a);
+        assert!(a.list().is_empty() && a.look_due("tw-h5"), "a new one, and no word");
+        *now.lock().unwrap() = "there";
+        look(&a);
+        assert!(a.list().len() == 1 && !a.look_due("tw-h5"));
+        a.escalate(&a.list()[0].id.clone(), "yours to say");
+        let card = a.shared.get().decisions[0]["id"].clone();
+        *now.lock().unwrap() = "no word";
+        a.refresh("tw-h5");
+        assert_eq!((a.shared.get().decisions.len(), &a.shared.get().decisions[0]["id"], a.look_due("tw-h5")), (1, &card, true), "it stays");
+        // Read again, and then not to be read: that card goes, and the next round looks for it.
+        *now.lock().unwrap() = "there";
+        look(&a);
+        assert!(!a.look_due("tw-h5"));
+        *now.lock().unwrap() = "unreadable";
+        a.refresh("tw-h5");
+        assert!(open_decisions(&a) == 0 && a.look_due("tw-h5"));
+        *now.lock().unwrap() = "there";
+        look(&a);
+        assert!(a.list().len() == 1 && !a.look_due("tw-h5"));
+        // Nothing waits there any more: no look is due.
+        *now.lock().unwrap() = "no word";
+        a.refresh("tw-h5");
+        a.seen("tw-h5", &Value::Null, &SessionStatus::parse("working"));
+        assert!(a.list().is_empty() && !a.look_due("tw-h5"));
+        assert_eq!(user.lock().unwrap().len(), 1);
     }
 
     /// Answered by its id before its card had come: it isn't said. Taken back

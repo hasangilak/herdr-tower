@@ -413,6 +413,12 @@ Where it differs from the design above:
   logged: the user's answer to the user, one the tower gave itself to the
   brain (`Asks::not_in`); and when its session still waits, the question is
   the user's card again.
+- **No word from Herdr** (`hc::Lookup::Unreachable`, `Shown::Unknown`: too
+  slow, not running) is neither "gone" nor "answered": no set closes for it.
+  The tower's own answer then goes to the user as a card; the user's own says
+  that it didn't go in, and its card stays. A dialog that couldn't be looked at
+  is looked at on the radar's next round (`Asks::look_due`), and one that can't
+  be read as the tower answers it goes to the user.
 - **SessionStatus::Blocked has no kind inside**: the kind is read with
   `hc::block_kind`, so a status compares equal exactly when the old strings
   did. Unknown words are kept (`Other(String)`) rather than mapped away, in
