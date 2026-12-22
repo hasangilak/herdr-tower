@@ -999,7 +999,7 @@ impl Panel {
                 // Its own tower runs beside them: named under the list, not in it.
                 let its = here.as_ref().and_then(|g| g.seats.iter().find(|s| s.tower));
                 let trouble = tower_trouble(&m, its, now);
-                items.extend(trouble.as_ref().map(|t| div().px(px(4.0)).text_size(px(12.5)).text_color(rgb(AMBER)).child(format!("{t}.")).into_any_element()));
+                // (What keeps it from going on is said under the space's name.)
                 items.extend(its.filter(|_| trouble.is_none()).map(|t| {
                     let on = t.account.as_deref().map(|a| format!(" on {a}")).unwrap_or_default();
                     div().px(px(4.0)).text_size(px(12.5)).text_color(g.muted).child(format!("It has its own tower{on}.")).into_any_element()

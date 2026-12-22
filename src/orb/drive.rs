@@ -16,7 +16,8 @@
 //!   mark <words>          said in the log
 //!
 //! Each step is said in the log once done (`[drive] <step>`), so a script
-//! can wait for it. Only with `HERDER_TOWER_ORB_GHOST=1`: never the user's own orb.
+//! can wait for it. Only with `HERDER_TOWER_ORB_GHOST=1`: never the user's own orb,
+//! and only in a debug build: a release build has none of this.
 //! While it is on, `frame` times each drawing of a panel.
 
 use std::cell::RefCell;

@@ -1013,7 +1013,7 @@ impl Panel {
                 .bg(g.pill_hover)
                 .text_sm()
                 .text_color(g.pill_muted)
-                .child(div().size(px(7.0)).rounded_full().bg(g.pill_muted))
+                .child(div().size(px(7.0)).rounded_full().bg(g.listening))
                 .child(format!("{:02}:{:02}", secs / 60, secs % 60))
                 .into_any_element(),
             None => h_flex()
@@ -1033,7 +1033,7 @@ impl Panel {
                         .rounded_full()
                         .bg(if can_send { g.send } else { g.send_off })
                         .text_color(g.on_send)
-                        .when(can_send, |el| el.cursor_pointer().hover(|s| s.opacity(0.85)))
+                        .when(can_send, |el| el.cursor_pointer().hover(look::send_under))
                         .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
                         .child(if self.sending {
                             Spinner::new().small().color(g.on_send).into_any_element()
@@ -1107,7 +1107,7 @@ impl Panel {
         // The floating panel's has its margins; the full window's pane has its own.
         div()
             .when(self.full.is_none(), |el| el.px_4().pb_4().pt_2())
-            .child(div().w_full().rounded(px(26.0)).bg(g.pill).border_1().border_color(g.pill_edge).shadow_lg().text_color(g.pill_text).child(pill))
+            .child(div().w_full().rounded(px(26.0)).bg(g.pill).map(look::edged).shadow_lg().text_color(g.pill_text).child(pill))
             .into_any_element()
     }
 }

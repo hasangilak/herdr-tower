@@ -27,7 +27,7 @@ use super::prchip::{Line, MergeAct, Step};
 use super::questions::{Choice, Key, answered_there_line, sentence, there, unread};
 use super::{AMBER, DONE, NAVY, PALE, Panel, ROSE, glass};
 use crate::history;
-use crate::orb::look::{fill, rgb, rgba};
+use crate::orb::look::{self, fill, rgb, rgba};
 use crate::orb::model::{self, Decision, Kind, Stage};
 use crate::questions::QuestionSet;
 
@@ -957,7 +957,7 @@ impl Panel {
                 v_flex()
                     .gap(px(8.0))
                     .child(
-                        h_flex().items_end().pl_2().pr_1().py_1().rounded(px(12.0)).bg(g.pill).border_1().border_color(g.pill_edge).text_color(g.pill_text).child(
+                        h_flex().items_end().pl_2().pr_1().py_1().rounded(px(12.0)).bg(g.pill).map(look::edged).text_color(g.pill_text).child(
                             div().flex_1().min_w_0().child(Textarea::new(&field).appearance(false).bordered(false).small().w_full().text_size(px(14.0)).text_color(g.pill_text)),
                         )
                         .child(
@@ -1047,8 +1047,7 @@ impl Panel {
                     .items_center()
                     .rounded(px(12.0))
                     .bg(g.pill)
-                    .border_1()
-                    .border_color(g.pill_edge)
+                    .map(look::edged)
                     .cursor_pointer()
                     .text_size(px(13.0))
                     .text_color(if kept.is_some() { g.pill_text } else { g.pill_muted })

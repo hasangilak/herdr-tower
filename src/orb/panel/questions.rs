@@ -968,7 +968,7 @@ impl Panel {
                             .px(px(12.0))
                             .py(px(9.0))
                             .rounded(px(12.0))
-                            .bg(g.pill).border_1().border_color(g.pill_edge)
+                            .bg(g.pill).map(look::edged)
                             .cursor_pointer()
                             .text_size(px(13.0))
                             .line_clamp(2)
@@ -990,7 +990,7 @@ impl Panel {
                             .pr_1()
                             .py_1()
                             .rounded(px(12.0))
-                            .bg(g.pill).border_1().border_color(g.pill_edge)
+                            .bg(g.pill).map(look::edged)
                             .text_color(g.pill_text)
                             .child(
                                 div().flex_1().min_w_0().child(
@@ -1133,7 +1133,7 @@ fn working(text: &str) -> AnyElement {
         .items_center()
         .text_xs()
         .text_color(glass().muted)
-        .child(Spinner::new().xsmall().color(glass().muted))
+        .child(Spinner::new().xsmall().color(glass().busy))
         .child(text.to_string())
         .into_any_element()
 }

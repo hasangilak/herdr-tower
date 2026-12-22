@@ -161,7 +161,13 @@ impl Win {
 /// keyboard, so a strip of one left on screen can't catch what the user
 /// clicks or types. The test hooks dispatch their own events, which still work.
 pub fn ghost() -> bool {
-    std::env::var_os("HERDER_TOWER_ORB_GHOST").is_some()
+    says_on(std::env::var("HERDER_TOWER_ORB_GHOST").ok().as_deref())
+}
+
+/// A switch in the environment: `0`, `off`, `no`, `false` and nothing are
+/// off (a real orb started with `…GHOST=0` must take its clicks).
+fn says_on(v: Option<&str>) -> bool {
+    !matches!(v.map(|v| v.trim().to_ascii_lowercase()).as_deref(), None | Some("" | "0" | "off" | "no" | "false"))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -235,4 +241,17 @@ pub fn screens() -> Vec<Rect> {
 pub fn screen_at(x: f64, y: f64) -> Option<Rect> {
     let all = screens();
     all.iter().find(|s| s.contains(x, y)).or(all.first()).copied()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_ghost_named_off_is_no_ghost() {
+        for off in [None, Some(""), Some("0"), Some("off"), Some("No"), Some(" false ")] {
+            assert!(!says_on(off), "{off:?}");
+        }
+        assert!(says_on(Some("1")) && says_on(Some("yes")));
+    }
 }

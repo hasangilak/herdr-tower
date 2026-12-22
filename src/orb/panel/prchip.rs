@@ -25,7 +25,7 @@
 //! show it.
 
 use gpui::{AnyElement, Context, FontWeight, SharedString, div, prelude::*, px};
-use crate::orb::look::{rgb, rgba};
+use crate::orb::look::{self, rgb, rgba};
 use gpui_kit::component::input::Textarea;
 use gpui_kit::component::{Icon, IconName, Sizable as _, h_flex, v_flex};
 
@@ -675,7 +675,7 @@ impl Panel {
                         .pr_1()
                         .py_1()
                         .rounded(px(12.0))
-                        .bg(g.pill).border_1().border_color(g.pill_edge)
+                        .bg(g.pill).map(look::edged)
                         .text_color(g.pill_text)
                         .child(div().flex_1().min_w_0().child(Textarea::new(&field).appearance(false).bordered(false).small().w_full().text_size(px(14.0)).text_color(g.pill_text)))
                         .child(
@@ -708,7 +708,7 @@ impl Panel {
                         .px(px(12.0))
                         .py(px(9.0))
                         .rounded(px(12.0))
-                        .bg(g.pill).border_1().border_color(g.pill_edge)
+                        .bg(g.pill).map(look::edged)
                         .cursor_pointer()
                         .text_size(px(13.0))
                         .line_clamp(2)

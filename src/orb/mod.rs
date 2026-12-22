@@ -32,11 +32,23 @@
 //! and never key (`mac::ghost`): for a test window beside the real tower.
 //! `HERDER_TOWER_ORB_LOOK=mac|day|night|before` opens the windows in that look
 //! (`look`), whatever is kept; `HERDER_TOWER_ORB_DRIVE=<file>` uses a test
-//! copy's windows as a person would (`drive`).
+//! copy's windows as a person would (`drive`; a debug build only).
 //! `HERDER_TOWER_ORB_MINIMIZE=1` minimizes the full window once, as its
 //! button does, and brings it back with the orb's click.
 
+#[cfg(debug_assertions)]
 mod drive;
+/// The test driver is no part of a release build: nothing can press a
+/// button of the user's own orb through a file.
+#[cfg(not(debug_assertions))]
+mod drive {
+    pub fn file() -> Option<std::path::PathBuf> {
+        None
+    }
+    pub fn frame_begins() {}
+    pub fn frame_ends() {}
+    pub fn start(_: gpui::Entity<super::Tower>, _: &mut gpui::App) {}
+}
 mod liquid;
 mod look;
 mod mac;

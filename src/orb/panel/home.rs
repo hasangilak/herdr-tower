@@ -260,7 +260,7 @@ pub(super) fn cstat_busy(text: impl Into<SharedString>) -> AnyElement {
         .items_center()
         .text_size(px(13.0))
         .text_color(glass().muted)
-        .child(Spinner::new().xsmall().color(glass().muted))
+        .child(Spinner::new().xsmall().color(glass().busy))
         .child(div().min_w_0().child(text.into()))
         .into_any_element()
 }
@@ -1562,7 +1562,7 @@ impl Panel {
                     .px(px(12.0))
                     .py(px(9.0))
                     .rounded(px(12.0))
-                    .bg(g.pill).border_1().border_color(g.pill_edge)
+                    .bg(g.pill).map(look::edged)
                     .cursor_pointer()
                     .text_size(px(13.0))
                     .text_color(if kept.is_some() { g.pill_text } else { g.pill_muted })
@@ -1581,7 +1581,7 @@ impl Panel {
                 v_flex()
                     .gap(px(8.0))
                     .child(
-                        div().px_2().py_1().rounded(px(12.0)).bg(g.pill).border_1().border_color(g.pill_edge).text_color(g.pill_text).child(
+                        div().px_2().py_1().rounded(px(12.0)).bg(g.pill).map(look::edged).text_color(g.pill_text).child(
                             gpui_kit::component::input::Textarea::new(&field).appearance(false).bordered(false).small().w_full().text_size(px(14.0)).text_color(g.pill_text),
                         ),
                     )
