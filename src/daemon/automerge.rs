@@ -1352,6 +1352,26 @@ mod tests {
     }
 
     #[test]
+    fn a_base_that_moves_between_the_reading_and_the_merge_leaves_it_for_the_next_look() {
+        let gh = fake_gh("moves");
+        serve(&gh, 73, "dev", &["src/Cart.tsx"], "s1");
+        let prs = found(&gh, 73, &ui(), true);
+        let k = "o/app#73";
+        pass_all(&prs, k);
+        let m = AutoMerger::new(prs.clone(), || true);
+        // GitHub describes it against base0; by the time of the merge its base is at base1.
+        let old = json!({ "data": { "repository": { "pullRequest": { "state": "OPEN", "mergeable": "MERGEABLE", "headRefOid": "s1", "baseRef": { "target": { "oid": "base0" } }, "potentialMergeCommit": { "oid": "made-73", "parents": { "nodes": [{ "oid": "base0" }, { "oid": "s1" }] } } } } } });
+        std::fs::write(gh.with_file_name("merging-73.json"), old.to_string()).unwrap();
+        std::fs::write(gh.with_file_name("tip"), "base1").unwrap();
+        assert!(m.tick().is_empty() && !calls(&gh).contains("pr merge"));
+        // No failure to tell the user of: the next look reads it against base1, and merges it.
+        assert!(prs.get(k).unwrap().auto.is_none());
+        std::fs::remove_file(gh.with_file_name("merging-73.json")).unwrap();
+        assert_eq!(m.tick(), [k]);
+        assert_eq!(prs.get(k).unwrap().impact.unwrap().base, "base1");
+    }
+
+    #[test]
     fn a_pr_github_cant_describe_is_never_merged_and_after_a_while_the_users() {
         let gh = fake_gh("silent");
         serve(&gh, 71, "dev", &["src/Cart.tsx"], "s1");
