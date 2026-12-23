@@ -1161,7 +1161,8 @@ impl Decision {
         if said.is_empty() && self.title != was.title {
             said.push("what it asks changed".into());
         }
-        if said.is_empty() && self.detail != was.detail && !self.detail.trim().is_empty() {
+        // (Not a prompt's countdown, which another time stands in at every look, nor that it is over.)
+        if said.is_empty() && !crate::questions::same_words(&self.detail, &was.detail) && !self.detail.trim().is_empty() {
             said.push("it has more to read".into());
         }
         (!said.is_empty()).then(|| said.join("; "))
