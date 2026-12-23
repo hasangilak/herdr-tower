@@ -1006,6 +1006,8 @@ impl Radar {
             }
             None => t["status"] = was.word().into(),
         }
+        // (Its turn count went up for that all the same: `Asks::seen`.)
+        t["behind_panel"] = true.into();
         Some(t)
     }
 
@@ -1798,6 +1800,41 @@ mod tests {
                 assert!(!r.watches.watched(&a), "{was}");
             }
             assert!(blocked || r.shared.get().alerts.is_empty() && said.try_recv().is_err());
+        }
+    }
+
+    /// The user's answer waits for its session's turn to end, and something
+    /// stops that turn: Herdr's count goes up for it. It waits on, with a
+    /// side question's panel over that (the user's, or the tower's own) as without one.
+    #[test]
+    fn an_answer_waits_through_what_comes_up_behind_a_panel() {
+        use crate::daemon::aside::SCREENS;
+        use crate::daemon::progress::tests::drawn;
+        let small = "c to copy \u{b7} f to fork \u{b7} esc to close";
+        let q = "is the roof tight?";
+        let behind = drawn(&[], q, "    It is.\n\n  A request is waiting for your answer. It shows once this panel closes.", small);
+        let free = drawn(&[], q, "    It is.", small);
+        let prompt = "\n Do you want to proceed?\n \u{276f} 1. Yes\n   2. No\n\n Esc to cancel\n".to_string();
+        let (asks_for, dialog) = (("permission", "approve Bash: touch roof.txt"), ("", "dialog open"));
+        let rows = [("no panel", &prompt, asks_for, false), ("a request", &behind, asks_for, false), ("a request, the tower's panel", &behind, asks_for, true), ("a job's end", &free, dialog, false)];
+        for (n, (what, screen, (kind, msg), own)) in rows.into_iter().enumerate() {
+            let a = format!("tw-behind{n}");
+            let (r, _said) = radar();
+            let see = |state: &str, turn: u64| {
+                let (kind, msg) = if state == "blocked" { (kind, msg) } else { ("", "") };
+                r.observe(&json!({ "address": a, "name": "roof", "state": "live", "turn": turn, "created_ms": 1, "status": { "app": "claude-code", "state": state, "kind": kind, "msg": msg } }), None, true);
+                r.asks.waiting_answers().len()
+            };
+            see("working", 4);
+            crate::daemon::asks::tests::answered_at_work(&r.asks, &a, "Yes, both.", true);
+            if own {
+                crate::daemon::aside::tests::asked_there(&a, q, screen.clone());
+            } else {
+                SCREENS.lock().unwrap().insert(a.clone(), screen.clone());
+            }
+            let up = [see("blocked", 5), see("blocked", 5)];
+            SCREENS.lock().unwrap().remove(&a);
+            assert_eq!((up, see("working", 5)), ([1, 1], 1), "{what}: (while it is up, at work again)");
         }
     }
 

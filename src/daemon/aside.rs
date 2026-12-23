@@ -897,6 +897,12 @@ pub mod tests {
         SCREENS.lock().unwrap().remove("tw-way");
     }
 
+    /// For other tests: the tower's own question, its panel on the screen of `address`.
+    pub fn asked_there(address: &str, question: &str, screen: String) {
+        SCREENS.lock().unwrap().insert(address.into(), screen);
+        book().asked.insert(address.into(), Asked { at_ms: crate::history::now_ms(), ..asked(question) });
+    }
+
     /// One of the tower's own makes way at once, and its question is over.
     #[test]
     fn the_towers_own_panel_makes_way() {
