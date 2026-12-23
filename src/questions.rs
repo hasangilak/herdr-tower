@@ -2314,7 +2314,7 @@ const OUTRIGHT: [&str; 14] = [
 /// for you:". Only that part goes, so "Nothing has changed: it still needs
 /// your merge" and "You don't need to merge it, but I need your yes" ask as
 /// before. In doubt it stays: a card too many costs a look, one too few a wait.
-fn without_what_is_not_asked(sentence: &str) -> String {
+fn without_what_is_not_asked(sentence: &str, needless_too: bool) -> String {
     let mut s = format!(" {} ", sentence.to_lowercase().replace(['\u{2019}', '\u{2018}'], "'").split_whitespace().collect::<Vec<_>>().join(" "));
     let asks_outright = |t: &str| OUTRIGHT.iter().any(|o| t.contains(o));
     // In quotes: what a card or another session says.
@@ -2368,7 +2368,7 @@ fn without_what_is_not_asked(sentence: &str) -> String {
         });
         let spared = [" you don't need ", " you don't have to ", " you needn't ", " you do not need ", " you do not have to "].iter().any(|n| p.contains(n));
         // "Nothing else that you have to check", "nothing you must sign".
-        let needless = p.split_once(" nothing ").is_some_and(|(_, after)| {
+        let needless = needless_too && p.split_once(" nothing ").is_some_and(|(_, after)| {
             let mut w = after.split(' ').skip_while(|w| ["else", "more", "left", "that"].contains(w));
             w.next() == Some("you") && matches!((w.next(), w.next()), (Some("must"), _) | (Some("need" | "have"), Some("to")))
         });
@@ -2379,7 +2379,7 @@ fn without_what_is_not_asked(sentence: &str) -> String {
 
 /// One sentence hands something to the user.
 pub(crate) fn asks_the_user(sentence: &str) -> bool {
-    hands_over(&without_what_is_not_asked(sentence))
+    hands_over(&without_what_is_not_asked(sentence, true))
 }
 
 /// The words of `sentence`, taken as they stand, hand something to the user
@@ -2419,7 +2419,9 @@ pub(crate) fn hands_over(sentence: &str) -> bool {
 /// The same, or it has the session merge once the user did or said something:
 /// it may wait for that.
 fn may_hand_over(sentence: &str) -> bool {
-    hands_over(sentence) || crate::decisions::merges_after_them(sentence)
+    // (As it stands, or without all but "nothing you have to …": beside that an older "no need" would keep the whole
+    // sentence from being read, also what it leaves open: "…, and nothing you have to test but the merge of #12".)
+    hands_over(sentence) || hands_over(&without_what_is_not_asked(sentence, false)) || crate::decisions::merges_after_them(sentence)
 }
 
 /// A text set for a turn that waits on the user (`waits_for_user`): its
@@ -7224,7 +7226,7 @@ pub(crate) mod tests {
             assert!(waits_for_user(m).is_some(), "{m}");
         }
         // Whether something is left, no rule of words tells: the tower reads it.
-        for m in ["Nothing you have to test but the merge of PR #12.", "There's nothing you need to test for PR #12, but PR #14 waits for your merge."] {
+        for m in ["You do not need to deploy, and there is nothing you have to test but the merge of PR #12.", "There's nothing for you in the queue and nothing you need to check but the price list.", "Nothing you have to test but the merge of PR #12.", "There's nothing you need to test for PR #12, but PR #14 waits for your merge."] {
             assert!(waits_for_user(m).is_none() && in_doubt(&turn_question("t1", "web", m, "").unwrap()), "{m}");
         }
     }
