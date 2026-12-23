@@ -2326,8 +2326,8 @@ pub const TYPED_THERE: &str = "asked at the end of a turn you typed in its termi
 /// taken from there (`text_set`, `wait_set`, `doubt_set`). Any other a tower worded, and its session never saw it.
 pub fn in_its_own_words(message: &str, question: &str) -> bool {
     let asks = what_it_asks(question);
-    let own = std::iter::once(last_question(message)).chain(waits_all(message)).chain(may_wait_all(message));
-    own.into_iter().any(|q| what_it_asks(&q) == asks)
+    // (All a turn waits for is among what it may.)
+    std::iter::once(last_question(message)).chain(may_wait_all(message)).any(|q| what_it_asks(&q) == asks)
 }
 
 /// All a turn's end said, as far as it is kept.
