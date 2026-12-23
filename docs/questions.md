@@ -453,8 +453,8 @@ With its recommendations the brain gives a decision: `tower recommend <id>
   ("Yes, and use auto mode", "Yes, and always allow access to /tmp",
   "Yes, and don't ask again for …", "allow all edits during this session",
   bypass permissions, auto-accept edits) is swapped for the plain yes ("Yes",
-  "Yes, proceed", "Yes, manually approve edits"), and the swap is logged; with
-  no plain yes, or any other pick ("No", "Tell Claude what to change"), it
+  "Yes, proceed", "Yes, manually approve edits"); with no
+  plain yes, or any other pick ("No", "Tell Claude what to change"), it
   escalates. This holds for every policy.
   Which yes and which no are plain is a list of what Claude Code and Codex
   really write (`PLAIN_YES`, `PLAIN_NO`); any other is none, so a new one
@@ -464,6 +464,8 @@ With its recommendations the brain gives a decision: `tower recommend <id>
   whatever the brain wrote for it, and is never the tower's pick. A yes that
   lasts makes way for the plain yes; where there is none, or for any other
   pick, nothing is suggested and the card has the dialog's own options. A
+  plan's own no ("Tell Claude what to change") only waits for words: it says
+  so, and what the brain would ask for is its reason. A
   question of Claude's that was read off the screen as a prompt (it has a
   line for an answer of one's own) keeps its suggestion.
 - **escalate**: the card stays for the user, who hears one sentence: "The

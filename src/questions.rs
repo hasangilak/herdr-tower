@@ -4482,9 +4482,10 @@ pub fn widens(o: &Opt) -> bool {
 /// Code and Codex word it. A prompt of theirs with other words is none, so
 /// what it does is read by the user: that costs a suggestion, and the other
 /// way round it would cost a permission.
-const PLAIN_YES: [&str; 7] = [
+const PLAIN_YES: [&str; 8] = [
     "yes",
     "yes proceed",
+    "yes run it",
     "yes just this once",
     "yes grant these permissions for this turn",
     "yes manually approve edits",
@@ -4493,7 +4494,7 @@ const PLAIN_YES: [&str; 7] = [
 ];
 
 /// The same for a no: it stops nothing but this.
-const PLAIN_NO: [&str; 7] = [
+const PLAIN_NO: [&str; 8] = [
     "no",
     "no and tell claude what to do differently",
     "no and tell codex what to do differently",
@@ -4501,13 +4502,18 @@ const PLAIN_NO: [&str; 7] = [
     "no continue without permissions",
     "no keep planning",
     "no stay in plan mode",
+    WITH_WORDS,
 ];
+
+/// A plan's own no: it waits for the user's words, and nothing else is sent.
+const WITH_WORDS: &str = "tell claude what to change";
 
 /// What a prompt's option says, without the key behind it ("(y)", "(esc)")
 /// and without what a panel beside the prompt shows on its line.
 fn option_words(o: &Opt) -> String {
+    let is_key = |k: &str| k.chars().count() == 1 || ["esc", "tab", "enter"].contains(&k) || k.contains('+') && !k.contains(' ');
     let l = o.label.split('│').next().unwrap_or("").trim();
-    let key = l.strip_suffix(')').and_then(|l| l.rsplit_once('(')).filter(|(_, k)| k.chars().count() <= 12 && !k.contains(' '));
+    let key = l.strip_suffix(')').and_then(|l| l.rsplit_once('(')).filter(|(_, k)| is_key(k));
     norm(key.map_or(l, |(l, _)| l))
 }
 
@@ -4556,8 +4562,15 @@ fn asks_leave(set: &QuestionSet, tab: &Tab) -> bool {
 /// it. A prompt's that is more than a plain yes or no says all of it.
 pub fn own_button(set: &QuestionSet, tab: &Tab, i: usize) -> (String, String) {
     let o = &tab.options[i];
-    let more = !plain_yes(o) && !plain_no(o);
-    if asks_leave(set, tab) && more { (in_full(o), String::new()) } else { (o.label.clone(), o.description.clone()) }
+    if !asks_leave(set, tab) {
+        return (o.label.clone(), o.description.clone());
+    }
+    match plain_yes(o) || plain_no(o) {
+        // (Below a plan's own no stands a key that approves: this isn't it.)
+        true if option_words(o) == WITH_WORDS => (o.label.clone(), String::new()),
+        true => (o.label.clone(), o.description.clone()),
+        false => (in_full(o), String::new()),
+    }
 }
 
 /// The recommendations of a prompt (`asks_leave`) say what they do.
@@ -4566,7 +4579,9 @@ pub fn own_button(set: &QuestionSet, tab: &Tab, i: usize) -> (String, String) {
 /// it, and is never the first, which the card shows as the tower's pick: a
 /// yes that lasts makes way for the plain yes, and with none there, or for
 /// any other pick, nothing is suggested and the card has the dialog's own
-/// options. Claude's questions and text replies are taken as they are.
+/// options. A plan's own no may be first, but it only waits for words: what was
+/// written for it ("Ask for a shorter plan") isn't sent, so that is its reason.
+/// Claude's questions and text replies are taken as they are.
 pub fn plainly(set: &QuestionSet, recs: Vec<TabRecs>) -> Vec<TabRecs> {
     let plain = |mut r: TabRecs| {
         let Some(tab) = set.tabs.get(r.tab).filter(|t| asks_leave(set, t)) else { return r };
@@ -4578,6 +4593,10 @@ pub fn plainly(set: &QuestionSet, recs: Vec<TabRecs>) -> Vec<TabRecs> {
             }
             if let Some(own) = more(o) {
                 o.label = in_full(own);
+            }
+            if let Some(own) = picks(o).first().map(|i| &tab.options[*i]).filter(|own| option_words(own) == WITH_WORDS && own.label != o.label) {
+                let advice = std::mem::replace(&mut o.label, own.label.clone());
+                o.why = [advice, std::mem::take(&mut o.why)].into_iter().filter(|t| !t.trim().is_empty()).collect::<Vec<_>>().join(": ");
             }
         }
         let Some(first) = r.options.first().and_then(more) else { return r };
@@ -6750,14 +6769,18 @@ mod tests {
     #[test]
     fn only_a_known_plain_yes_or_no_counts_as_one() {
         let opt = |label: &str| Opt { label: label.into(), ..Default::default() };
-        for (options, plain) in [
-            (&["Yes, just this once", "Yes, and allow this host for this conversation", "Yes, and allow this host in the future", "No, and block this host in the future"][..], Some(0)),
-            (&["Yes, for this session", "Yes, and remember this directory", "No"], None),
-            (&["Yes, I trust this folder", "No, exit"], None),
-            (&["Yes, trust this repository", "No, stay put"], None),
-            (&["Yes, allow external imports", "No, disable external imports"], None),
-            (&["Yes, remove the limit", "No, keep the limit"], None),
-            (&["Yes, buy usage credits", "No, keep my current model"], None),
+        // (`instead`: known to last, so it makes way for the plain yes. Any other yes is just not suggested.)
+        for (options, plain, instead) in [
+            (&["Yes, just this once", "Yes, and allow this host for this conversation", "Yes, and allow this host in the future", "No, and block this host in the future"][..], Some(0), true),
+            (&["Yes, for this session", "Yes, and remember this directory", "No"], None, false),
+            (&["Yes", "Yes, allow reading from garden-notes/ from this project", "Yes, and allow access to garden-notes/ and sort commands", "No"], Some(0), false),
+            (&["Yes", "Yes, and allow garden-notes/ and shop-notes/ access and sort commands", "No"], Some(0), false),
+            (&["Yes, run it", "Yes, and don't ask again for this workflow", "No"], Some(0), true),
+            (&["Yes, I trust this folder", "No, exit"], None, false),
+            (&["Yes, trust this repository", "No, stay put"], None, false),
+            (&["Yes, allow external imports", "No, disable external imports"], None, false),
+            (&["Yes, remove the limit", "No, keep the limit"], None, false),
+            (&["Yes, buy usage credits", "No, keep my current model"], None, false),
         ] {
             for kind in ["claude-permission", "codex"] {
                 for (i, words) in options.iter().enumerate().filter(|(i, w)| Some(*i) != plain && **w != "No") {
@@ -6771,7 +6794,7 @@ mod tests {
                     }
                     set.recommendations = Some(plainly(&set, recs(&[i])));
                     let shown: Vec<(&str, u64)> = set.recommendations.as_ref().unwrap()[0].options.iter().map(|o| (o.label.as_str(), o.choice.as_u64().unwrap())).collect();
-                    let yes = plain.filter(|_| words.starts_with("Yes"));
+                    let yes = plain.filter(|_| instead && words.starts_with("Yes"));
                     assert_eq!(shown, yes.map_or(vec![], |y| vec![(options[y], y as u64), (*words, i as u64)]), "{kind}: {words}");
                     assert_eq!(decide(&set, Some("auto"), "it is fine", "normal").0, if yes.is_some() { "auto" } else { "escalate" }, "{kind}: {words}");
                     let given = safe_auto(&set, &[Answer { tab: 0, choice: json!(i), attachments: vec![] }]).ok().map(|(a, _)| a[0].choice.as_u64().unwrap() as usize);
@@ -6780,13 +6803,13 @@ mod tests {
             }
         }
         for key in ["", " (y)", " (esc)", " (shift+tab)", "      │   ↓ 18 more"] {
-            for (l, yes) in ["Yes", "Yes, proceed", "Yes, just this once", "Yes, implement this plan"].map(|l| (l, true)).into_iter().chain(["No", "No, keep planning", "No, and tell Codex what to do differently"].map(|l| (l, false))) {
+            for (l, yes) in ["Yes", "Yes, proceed", "Yes, run it", "Yes, just this once", "Yes, implement this plan"].map(|l| (l, true)).into_iter().chain(["No", "No, keep planning", "No, and tell Codex what to do differently"].map(|l| (l, false))) {
                 let o = opt(&format!("{l}{key}"));
                 assert_eq!((plain_yes(&o), plain_no(&o)), (yes, !yes), "{}", o.label);
             }
         }
         // More than a key behind it counts.
-        assert!(!plain_yes(&opt("Yes (and for every other folder)")) && !plain_no(&opt("No (never here)")));
+        assert!(!["Yes (and for every other folder)", "Yes (always)"].iter().any(|l| plain_yes(&opt(l))) && !plain_no(&opt("No (never here)")));
     }
 
     #[test]

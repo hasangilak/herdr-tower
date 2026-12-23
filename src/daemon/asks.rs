@@ -3018,7 +3018,8 @@ impl Asks {
 
     /// The tower answers it itself: recommendation 1 for every question, once,
     /// logged. On a menu only a plain one-time yes: a pick that would stop
-    /// future prompts is swapped for it (and the swap logged), else it escalates.
+    /// future prompts made way for it as it came in (`questions::plainly`),
+    /// else it escalates.
     fn auto_answer(&self, id: &str) {
         let Some(set) = self.get(id) else { return };
         let Some(answers) = questions::first_picks(&set) else {
@@ -8841,7 +8842,7 @@ pub(super) mod tests {
                 }
             }
         }
-        // No plain yes to put in its place, or no yes at all: nothing is suggested, and an "auto" isn't followed.
+        // No plain yes to put in its place: nothing is suggested, and an "auto" isn't followed.
         let plan = || {
             let s = questions::parse_screen(&fixture("claude-plan.txt")).unwrap();
             questions::build("t38", "qfix plan", false, &s, None, "approve plan", "")
@@ -8850,18 +8851,41 @@ pub(super) mod tests {
         only.tabs[0].options.remove(0);
         // (A long one goes on in the line below it: the button has all of it.)
         (only.tabs[0].options[0].label, only.tabs[0].options[0].description) = ("Yes, and always allow access to".into(), "/work/shop/menu from this project".into());
-        for (set, label, choice) in [(plan(), "Ask for a shorter plan", 2), (only, "Allow the tests", 0)] {
+        for (set, label, choice) in [(only, "Allow the tests", 0)] {
             for said in ["escalate", "auto"] {
                 let (a, d, _) = deciding(|| crate::tell::Level::Decisions);
                 a.upsert(set.clone());
                 a.recommend(&set.id, &json!([{ "tab": 0, "options": [r(label, json!(choice))] }]), Some(said), "it is fine", false).unwrap();
                 let card = d.get(&d.for_question(&set.id)[0]).unwrap();
                 let own: Vec<String> = set.tabs[0].options.iter().map(|o| format!("{} {}", o.label, o.description).trim().to_string()).collect();
-                assert!(label != "Allow the tests" || own[0] == "Yes, and always allow access to /work/shop/menu from this project");
+                assert_eq!(own[0], "Yes, and always allow access to /work/shop/menu from this project");
                 assert_eq!(card.options.iter().map(|o| o.label.as_str()).collect::<Vec<_>>(), own, "{label}, {said}");
                 assert!(card.options.iter().all(|o| !o.pick) && a.get(&set.id).unwrap().state.decision == card::Decision::Escalated, "{label}, {said}");
             }
         }
+        // A plan's own no only waits for words: it says so, whether or not the tower is for it, and what the
+        // tower would ask for is its reason. The key that approves, below it in the terminal, isn't on it.
+        let no = "Tell Claude what to change";
+        for (label, why, reason) in [
+            ("Ask for a shorter plan", "", "Ask for a shorter plan"),
+            ("Ask for a shorter plan", "it has nine steps", "Ask for a shorter plan: it has nine steps"),
+            (no, "it has nine steps", "it has nine steps"),
+        ] {
+            for said in ["escalate", "auto"] {
+                let (a, d, _) = deciding(|| crate::tell::Level::Decisions);
+                let set = plan();
+                a.upsert(set.clone());
+                let advice = json!({ "label": label, "why": why, "choice": 2 });
+                a.recommend(&set.id, &json!([{ "tab": 0, "options": [advice] }]), Some(said), "it is long", false).unwrap();
+                let card = d.get(&d.for_question(&set.id)[0]).unwrap();
+                assert_eq!(card.options.iter().map(|o| (o.label.as_str(), o.why.as_str(), o.pick)).collect::<Vec<_>>(), [(no, reason, true)], "{said}");
+                assert_eq!(a.get(&set.id).unwrap().state.decision, card::Decision::Escalated, "{said}");
+            }
+        }
+        let set = plan();
+        assert_eq!(questions::own_button(&set, &set.tabs[0], 2), (no.to_string(), String::new()));
+        let shown = crate::decisions::options_of(&set);
+        assert_eq!((shown[2].label.as_str(), shown[2].why.as_str()), (no, ""));
     }
 
     /// The driver presses nothing once the set it answers is over (the
