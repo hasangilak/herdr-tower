@@ -1388,6 +1388,47 @@ mod tests {
         assert_eq!(one(3, r#"{"answers":[{"tab":0,"choice":0}],"shown_ms":90}"#).1.as_deref(), Some("too_soon"));
     }
 
+    /// A card came back, and its first answer is there after all when the user
+    /// answers it again, on the card and on the question's own page. The same
+    /// answer: an answer like any other. Another one: "changed", with a
+    /// sentence that says so, and the card is open still. Typed words that are
+    /// read first (the app was told so): the card says it.
+    #[test]
+    fn a_first_answer_that_came_after_all_is_no_error_and_loses_no_words() {
+        let r = rig("first-answer");
+        *r.tower.settles.lock().unwrap() = Some(true);
+        let back = |n: usize| {
+            let set = r.tower.asks.waiting(&format!("tw-lan-quiet-f{n}"), "boats", None, "The list is ready. Shall I sort it by name?", "Sort it by name?", "", false).unwrap();
+            r.tower.decisions.sync_questions(&r.tower.asks.list(), &|_| crate::decisions::State::Stopped, &|| true);
+            r.tower.asks.first_came_late(&set, "Yes, by name.");
+            let id = r.tower.decisions.for_question(&set.id)[0].clone();
+            (id, set.id)
+        };
+        let answer = |words: &str| json!({ "answers": [{ "tab": 0, "choice": { "options": [], "other": words } }], "shown_ms": 900 }).to_string();
+        let sentence = "Not sent: your first answer reached boats after all: “Yes, by name.” Your new answer is still here. Send it again if it should go in too.";
+        for page in [false, true] {
+            let at = |id: &str, set: &str| if page { format!("/v1/questions/{set}/answer") } else { format!("/v1/decisions/{id}/answer") };
+            let (id, set) = back(usize::from(page));
+            let (st, v) = r.post(&at(&id, &set), &answer("Yes, by name."));
+            assert_eq!((st, v["ok"].as_bool()), (200, Some(true)), "page {page}: {v}");
+            assert!(page || v["state"] == "answered", "{v}");
+            assert_eq!(r.tower.decisions.get(&id).unwrap().state, crate::decisions::State::Answered, "page {page}");
+            let (id, set) = back(2 + usize::from(page));
+            let (st, v) = r.post(&at(&id, &set), &answer("No, by length."));
+            assert_eq!((st, code(&v), v["error"]["message"].as_str()), (409, Some("changed"), Some(sentence)), "page {page}");
+            assert_eq!(r.tower.decisions.get(&id).unwrap().state, crate::decisions::State::Open, "page {page}");
+            let (id, set) = back(4 + usize::from(page));
+            let words = "Could it be by length instead?";
+            assert_eq!(r.post(&at(&id, &set), &answer(words)).0, 200, "page {page}: it is read first");
+            let card = || r.tower.decisions.get(&id).unwrap();
+            let says = || card().again.is_some_and(|a| a.why.starts_with("Your first answer reached boats after all"));
+            crate::daemon::askback::tests::until(|| says() && card().state == crate::decisions::State::Open);
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(says(), "page {page}: {:?}", card().again);
+            assert_eq!(card().options.last().unwrap().label, words, "page {page}: their words are one tap away");
+        }
+    }
+
     /// An app that says how long the card stood still is taken at its word.
     #[test]
     fn an_answer_says_how_long_its_card_was_in_view() {

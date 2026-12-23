@@ -358,6 +358,20 @@ impl std::fmt::Display for Late {
 
 impl std::error::Error for Late {}
 
+/// The first answer to a card that came back is in its session after all, and
+/// the user gave another one: nothing was typed, and the card is open still
+/// (`landed`). What they read of it.
+#[derive(Debug)]
+pub struct FirstThere(pub String);
+
+impl std::fmt::Display for FirstThere {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for FirstThere {}
+
 /// Closed sets remembered, so a late action on one hears how it ended.
 const KEEP_PAST: usize = 100;
 
@@ -3266,6 +3280,10 @@ impl Asks {
                     e => anyhow::Error::new(e).context(k.id.clone()),
                 });
             }
+            // Its first answer may be there after all: then nothing is typed, and nothing learned twice.
+            if !auto && k.kind == "text" && let Some(done) = self.first_answer_first(k, answers)? {
+                return Ok(done);
+            }
             // The user's own answer: with the tower's pick, or another (the confidence learns).
             if !auto {
                 self.learn(k, answers);
@@ -3520,9 +3538,6 @@ impl Asks {
 
     /// `reply`, with the session's terminal as it is now (`t`; none: it is gone).
     fn reply_to(&self, set: &QuestionSet, answers: &[Answer], by_user: bool, t: Option<Value>) -> Result<QuestionSet> {
-        if by_user {
-            self.first_answer_first(set)?;
-        }
         let text = questions::compose_reply(set, answers)?;
         let status = t.as_ref().map(hc::status_live).unwrap_or_else(|| (self.status_of)(&set.session));
         let queued = !status.ready();
@@ -3601,9 +3616,9 @@ impl Asks {
 /// session, it is typed a second time (`until_in`).
 fn type_into(address: &str, text: &str) -> Result<()> {
     let _typing = hc::typing(address);
-    let since = crate::history::now_ms();
+    let from = super::arrived::places(address);
     let typed = questions::clean_text(text);
-    until_in(|| type_once(address, text), || super::arrived::arrived(address, &typed, since))
+    until_in(|| type_once(address, text), || super::arrived::arrived_behind(address, &typed, &from))
 }
 
 /// Types a reply (`go`: whether a turn started on it). When none did and

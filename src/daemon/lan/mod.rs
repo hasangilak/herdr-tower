@@ -1978,7 +1978,8 @@ impl Lan {
                 Ok(_) => Response::json(200, &json!({ "ok": true, "id": id, "submitted": submit })),
                 Err(e) => {
                     let msg = e.to_string();
-                    Response::error(409, question_code(&msg), &msg)
+                    let changed = matches!(e, super::decisions::Refused::Changed(_));
+                    Response::error(409, if changed { "changed" } else { question_code(&msg) }, &msg)
                 }
             };
         }
@@ -1986,7 +1987,8 @@ impl Lan {
             Ok(set) => Response::json(200, &json!({ "ok": true, "id": set.id, "submitted": submit })),
             Err(e) => {
                 let msg = format!("{e:#}");
-                Response::error(409, question_code(&msg), &msg)
+                let changed = e.downcast_ref::<super::asks::FirstThere>().is_some();
+                Response::error(409, if changed { "changed" } else { question_code(&msg) }, &msg)
             }
         }
     }

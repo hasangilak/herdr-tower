@@ -1113,18 +1113,21 @@ impl Decisions {
                     Ok(t) => t,
                     Err(why) => return Err(Refused::Changed(why)),
                 };
-                let (mut answered, mut errors, mut via) = (vec![], skipped, vec![]);
+                let (mut answered, mut errors, mut via, mut first) = (vec![], skipped, vec![], None);
                 for (session, set) in sets.iter().filter(|(_, set)| take.iter().any(|t| &t.id == set) || !open.iter().any(|o| &o.id == set)) {
                     match with.asks.answer(set, &answers, submit) {
                         Ok(s) => {
                             via.push(decisions::Via { session: s.session.clone(), name: s.name.clone(), question: Some(s.id.clone()), queue: None });
                             answered.push(json!({ "session": session, "question": s.id, "status": s.status }));
                         }
-                        Err(e) => errors.push((session.clone(), format!("{e:#}"))),
+                        Err(e) => {
+                            first = first.or(e.downcast_ref::<super::asks::FirstThere>().map(|f| f.0.clone()));
+                            errors.push((session.clone(), format!("{e:#}")));
+                        }
                     }
                 }
                 if answered.is_empty() {
-                    return Err(Refused::Questions(errors));
+                    return Err(first.map_or(Refused::Questions(errors), Refused::Changed));
                 }
                 self.change(|b, _| b.note_via(id, via));
                 with.asks.refresh_waiting();

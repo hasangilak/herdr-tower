@@ -7,13 +7,14 @@
 //! while it works. So the transcript is asked, and only a transcript that is
 //! surely this session's own says that something isn't there.
 
-use std::io::{BufRead, Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::typed::{self, words};
+use super::typed::{self, plain, words};
 use crate::hc;
 
 /// How long a message may take into the transcript (a moment; more on a busy Mac).
@@ -62,6 +63,49 @@ pub fn arrived(address: &str, text: &str, since_ms: u64) -> Option<bool> {
     in_transcripts(&written_by(address)?, text, since_ms)
 }
 
+/// How long a transcript was before something was typed into its session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Place {
+    path: PathBuf,
+    len: u64,
+}
+
+/// Where the transcripts of the session at `address` end now: what is typed
+/// there from here on stands behind that.
+pub fn places(address: &str) -> Vec<Place> {
+    let len = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
+    written_by(address).unwrap_or_default().into_iter().map(|(path, _)| Place { len: len(&path), path }).collect()
+}
+
+/// `arrived`, for a text typed after its transcripts ended at `from`: read
+/// from there on, whatever the times of the lines. None as well when the
+/// session writes another transcript by now (`/clear`, a move to another account).
+pub fn arrived_behind(address: &str, text: &str, from: &[Place]) -> Option<bool> {
+    behind(&written_by(address)?, text, from)
+}
+
+fn behind(paths: &[(PathBuf, bool)], text: &str, from: &[Place]) -> Option<bool> {
+    let there = |p: &PathBuf| Some(lines_behind(from.iter().find(|x| x.path == *p)?)?.iter().flat_map(messages).any(|said| same(text, &said)));
+    if paths.iter().any(|(p, _)| there(p) == Some(true)) {
+        return Some(true);
+    }
+    // (The first that is surely its own is the one it writes now.)
+    let (now, _) = paths.iter().find(|(_, its_own)| *its_own)?;
+    there(now).filter(|_| !rewritten(text))
+}
+
+/// The lines of a transcript behind `from`. None: it can't be read, or is another by now.
+fn lines_behind(from: &Place) -> Option<Vec<Value>> {
+    let mut f = std::fs::File::open(&from.path).ok()?;
+    if f.metadata().ok()?.len() < from.len {
+        return None;
+    }
+    f.seek(SeekFrom::Start(from.len)).ok()?;
+    let mut bytes = vec![];
+    f.read_to_end(&mut bytes).ok()?;
+    Some(String::from_utf8_lossy(&bytes).lines().filter_map(|l| serde_json::from_str(l).ok()).collect())
+}
+
 /// The transcripts the session at `address` may write (`may_write`). None:
 /// another machine's session, or another program.
 fn written_by(address: &str) -> Option<Vec<(PathBuf, bool)>> {
@@ -85,38 +129,21 @@ pub enum Hand {
     Theirs,
 }
 
-/// What came in at `address` since `since_ms` in place of the answer `text`.
-/// Only what is surely the user's own counts as theirs: with any doubt the
-/// answer counts as lost, and they are asked again.
-pub fn by_hand(address: &str, text: &str, since_ms: u64) -> Option<Hand> {
-    let paths = written_by(address)?;
+/// What came in at `address` in place of the answer `text`, since its
+/// transcripts ended at `from`. Only what is surely the user's own counts as
+/// theirs: with any doubt the answer counts as lost, and they are asked again.
+pub fn by_hand(address: &str, text: &str, from: &[Place]) -> Option<Hand> {
     let given = hc::get(address).as_ref().and_then(typed::given_task);
-    typed_there(&paths, text, since_ms, typed::remembers_since(), &|said| typed::known(address, said, given.as_deref(), text))
-}
-
-/// The conversation at `address` was started anew since `since_ms` (`/clear`):
-/// the transcript it writes now has nothing from before. (Claude Code writes
-/// the command itself down only with the next message. A copy of the old
-/// conversation, as on another account, has the old times.)
-pub fn anew(address: &str, since_ms: u64) -> bool {
-    written_by(address).is_some_and(|paths| paths.iter().find(|(_, its_own)| *its_own).is_some_and(|(p, _)| begins_after(p, since_ms)))
-}
-
-/// The first line of the transcript at `path` that has a time is from
-/// `since_ms` or later, or none has one yet. One that can't be read says nothing.
-fn begins_after(path: &Path, since_ms: u64) -> bool {
-    let Ok(f) = std::fs::File::open(path) else { return false };
-    let time = |l: std::io::Result<String>| serde_json::from_str::<Value>(&l.ok()?).ok()?["timestamp"].as_str().and_then(crate::releases::ms_of_iso);
-    std::io::BufReader::new(f).lines().find_map(time).is_none_or(|first| first >= since_ms)
+    typed_there(text, from, typed::remembers_since(), &|said| typed::known(address, said, given.as_deref(), text))
 }
 
 /// `by_hand`, in the transcripts it may write; `known`: the tower typed it,
 /// or another session, which nobody can tell of a line from before
 /// `remembers_ms` (an earlier run of the tower's may have typed that one).
-fn typed_there(paths: &[(PathBuf, bool)], text: &str, since_ms: u64, remembers_ms: u64, known: &dyn Fn(&str) -> bool) -> Option<Hand> {
-    let lines: Vec<Value> = paths.iter().filter_map(|(p, _)| lines_since(p, since_ms).ok()).flatten().collect();
+fn typed_there(text: &str, from: &[Place], remembers_ms: u64, known: &dyn Fn(&str) -> bool) -> Option<Hand> {
+    let lines: Vec<Value> = from.iter().filter_map(lines_behind).flatten().collect();
     let said: Vec<(&Value, String)> = lines.iter().filter_map(|v| Some((v, persons(v)?))).filter(|(_, said)| !known(said)).collect();
-    if said.iter().any(|(_, said)| holds(said, text)) {
+    if said.iter().any(|(_, said)| ends_with(said, text)) {
         return Some(Hand::Behind);
     }
     let (waits, taken): (Vec<_>, Vec<_>) = said.iter().filter(|(v, _)| time(v) >= remembers_ms).partition(|(v, _)| v["type"] == "queue-operation");
@@ -130,11 +157,12 @@ fn typed_there(paths: &[(PathBuf, bool)], text: &str, since_ms: u64, remembers_m
     taken.iter().any(theirs).then_some(Hand::Theirs)
 }
 
-/// The message `said` has the answer `text` in it: as it was typed, behind
-/// what stood in the input box, or (a long one) with something after it.
-fn holds(said: &str, text: &str) -> bool {
-    let (said, text) = (words(said), words(text));
-    !text.is_empty() && (said.ends_with(&text) || text.len() >= LONG && said.contains(&text))
+/// The whole answer `text` stands at the end of the message `said`, as it
+/// was typed: it went in behind what stood in the input box. (Anywhere else
+/// it may be the user's own words: a "Yes" stands in many.)
+fn ends_with(said: &str, text: &str) -> bool {
+    let text = plain(text);
+    !text.is_empty() && plain(said).ends_with(&text)
 }
 
 /// The message a line of the transcript says a person gave: Claude Code
@@ -291,6 +319,21 @@ mod tests {
         path
     }
 
+    /// Where the transcript at `p` ends now.
+    fn ended(p: &Path) -> Place {
+        Place { path: p.into(), len: std::fs::metadata(p).unwrap().len() }
+    }
+
+    fn add(p: &Path, lines: &[Value]) {
+        let mut all = std::fs::read_to_string(p).unwrap();
+        all.extend(lines.iter().map(|l| format!("{l}\n")));
+        std::fs::write(p, all).unwrap();
+    }
+
+    fn long(s: u64) -> Value {
+        json!({ "type": "assistant", "timestamp": at(s), "message": { "content": "x".repeat(20_000) } })
+    }
+
     fn user(s: u64, text: &str) -> Value {
         json!({ "type": "user", "timestamp": at(s), "message": { "role": "user", "content": text } })
     }
@@ -327,25 +370,6 @@ mod tests {
             ("Paint the third boat shed.", 1, "never came"),
         ] {
             assert!(!found(text, since_s), "{text}: {why}");
-        }
-    }
-
-    /// A conversation that was cleared has nothing from before; right after
-    /// that it is a title only. A copy of the old one has the old times.
-    #[test]
-    fn a_conversation_started_anew_has_nothing_from_before() {
-        let title = || json!({ "type": "custom-title", "customTitle": "boats" });
-        for (n, (lines, anew)) in [
-            (vec![title()], true),
-            (vec![title(), json!({ "type": "attachment", "timestamp": at(30) }), user(31, "Hello.")], true),
-            (vec![title(), user(1, "Count the oars."), user(31, "Hello.")], false),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let p = file(&format!("anew{n}"), &lines);
-            assert_eq!(begins_after(&p, ms(20)), anew, "{n}");
-            assert!(!begins_after(&p.with_file_name("none.jsonl"), ms(20)));
         }
     }
 
@@ -418,17 +442,23 @@ mod tests {
             (vec![by("human", 20, &format!("And the oars. {answer}"))], behind),
             (vec![by("human", 12, &format!("And the oars{answer}"))], behind),
             (vec![waits(20, &format!("x{answer}"))], behind),
-            (vec![by("human", 20, &format!("{answer} And the oars."))], behind),
+            // Not at its end: the user's own words.
+            (vec![by("human", 20, &format!("{answer} And the oars."))], theirs),
             (vec![waits(20, &format!("<agent-message from=\"a1\">They said: {answer}"))], None),
         ]
         .into_iter()
         .enumerate()
         {
-            let p = file(&format!("hand{n}"), &lines);
-            assert_eq!(typed_there(&[(p, true)], answer, ms(10), ms(15), &typed_by_the_tower), hand, "{n}");
+            // (What stood there before the answer was typed isn't looked at.)
+            let old: Vec<Value> = lines.iter().filter(|l| time(l) < ms(10)).cloned().collect();
+            let p = file(&format!("hand{n}"), &old);
+            let from = [ended(&p)];
+            add(&p, &lines[old.len()..]);
+            assert_eq!(typed_there(answer, &from, ms(15), &typed_by_the_tower), hand, "{n}");
         }
-        // A short answer behind half a line, or behind one sign; but it stands in many.
-        assert!(holds("and the oarsYes", "Yes") && holds(".yes", "Yes") && holds("Yes", "Yes") && !holds("Yes, but only the first.", "yes") && !holds("Well.", ""));
+        // A short answer behind half a line, or behind one sign; in the middle of a longer message it isn't one.
+        assert!(ends_with("and the oarsYes", "Yes") && ends_with(".Yes", "Yes") && ends_with("Yes", "Yes"));
+        assert!(!ends_with("Paint it. Yes, but only the first.", "Yes") && !ends_with("Oh yes", "Yes") && !ends_with("Well.", ""));
     }
 
     /// What Claude Code writes down in other words isn't "not there": nobody
@@ -458,13 +488,40 @@ mod tests {
     /// A line from before it stands behind the message, far from it: it is found all the same.
     #[test]
     fn a_message_is_found_behind_lines_out_of_order() {
-        let long = |s: u64| json!({ "type": "assistant", "timestamp": at(s), "message": { "content": "x".repeat(20_000) } });
-        let mut lines: Vec<Value> = (0..70).map(|i| long(i)).collect();
+        let mut lines: Vec<Value> = (0..70).map(long).collect();
         lines.push(user(200, "Close the gate."));
         lines.extend((0..15).map(|i| long(if i == 9 { 150 } else { 210 + i })));
         let p = file("order", &lines);
         assert_eq!(since(&p, ms(190)).unwrap(), ["Close the gate."]);
         assert_eq!(in_transcripts(&[(p, true)], "Close the gate.", ms(200)), Some(true));
+    }
+
+    /// An answer is looked for behind where its transcript ended, however much
+    /// follows it and whatever its lines say of their time. In another
+    /// transcript, or one that is shorter by now, nobody can tell.
+    #[test]
+    fn an_answer_is_looked_for_behind_where_its_transcript_ended() {
+        let p = file("behind", &[user(1, "Close the gate."), long(2)]);
+        let from = [ended(&p)];
+        let ask = |paths: &[(&PathBuf, bool)]| behind(&paths.iter().map(|(p, own)| ((*p).clone(), *own)).collect::<Vec<_>>(), "Close the gate.", &from);
+        assert_eq!(ask(&[(&p, true)]), Some(false), "said before, not since");
+        add(&p, &[long(50)]);
+        assert_eq!(ask(&[(&p, true)]), Some(false));
+        assert_eq!(ask(&[(&p, false)]), None, "it may write another");
+        // Another one by now (cleared, moved to another account), whatever it says: also when the old one is there still.
+        let other = file("behind2", &[user(1, "Close the gate."), user(60, "Hello.")]);
+        assert_eq!(ask(&[(&other, true)]), None);
+        assert_eq!(ask(&[(&other, true), (&p, true)]), None);
+        // There, 300 KB back, and an older line behind it.
+        add(&p, &[user(60, "Close the gate.")]);
+        add(&p, &(0..15).map(|i| long(if i == 9 { 3 } else { 61 + i })).collect::<Vec<_>>());
+        assert_eq!(ask(&[(&p, true)]), Some(true));
+        assert_eq!(ask(&[(&other, true), (&p, false)]), Some(true), "it arrived before the session went on elsewhere");
+        // Claude Code writes the path of a picture down in other words.
+        assert_eq!(behind(&[(p.clone(), true)], "Hang it like /tmp/gate.png", &from), None);
+        std::fs::write(&p, "").unwrap();
+        assert_eq!(ask(&[(&p, true)]), None);
+        assert_eq!(behind(&[(p, true)], "Close the gate.", &[]), None);
     }
 
     /// Only the end is read, as far back as the message was typed.

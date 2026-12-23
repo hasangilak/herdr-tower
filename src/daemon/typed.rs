@@ -260,10 +260,14 @@ fn hc_sender(prompt: &str) -> Option<String> {
     Some(from.to_string())
 }
 
-/// A text's words for comparing: without what delivered it (`<hc from=…>`,
-/// `<pasted_content …>` and their ends), without control characters, every
-/// run of whitespace one space, in lower case.
+/// A text's words for comparing: as `plain` has them, in lower case.
 pub fn words(text: &str) -> String {
+    plain(text).to_lowercase()
+}
+
+/// A text without what delivered it (`<hc from=…>`, `<pasted_content …>` and
+/// their ends), without control characters, every run of whitespace one space.
+pub fn plain(text: &str) -> String {
     let mut out = String::new();
     let mut rest = text;
     while let Some(i) = rest.find('<') {
@@ -282,7 +286,7 @@ pub fn words(text: &str) -> String {
         }
     }
     out.push_str(rest);
-    crate::hc::clean(&out).split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+    crate::hc::clean(&out).split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// The same words: equal, or (for a text long enough to tell) the start of

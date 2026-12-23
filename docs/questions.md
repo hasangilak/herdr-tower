@@ -219,8 +219,8 @@ typed once more; when the session takes neither, the card comes back
 (`until_in`).
 
 The turn Herdr saw may have been about something else, so the user's own
-answer is looked for in the transcript as well (`src/daemon/asks/landed.rs`).
-Until it is there, nothing that hangs on it is done: its words are no request
+answer is looked for in the transcript as well (`src/daemon/asks/landed.rs`),
+behind where that ended before the first key. Until it is there, nothing that hangs on it is done: its words are no request
 in that session yet, and no card beside it closes. When it still isn't there
 after 8 seconds:
 
@@ -228,21 +228,30 @@ after 8 seconds:
   with that answer among its choices, and the user is told once. It isn't
   typed again by itself. For another minute it may still turn up; the card
   then closes with it. However long after that the user answers the card
-  again, the first answer is looked for once more, and the second is only
-  typed when the first isn't there;
-- no card comes back when the answer went in behind something that stood in
-  the input box already (half a line, a stray key): it is there, and counts
-  as in. The record says so;
+  again, the first answer is looked for once more (below);
+- no card comes back when the whole answer stands at the end of a longer
+  message: it went in behind something that stood in the input box already
+  (half a line, a stray key), and counts as in. The record says so;
 - none comes back either when its question is over for another reason: the
-  user typed there themselves, the session asks something else by now, its
-  conversation was started anew (`/clear`), or it has ended. The record has
-  a line on it. A line counts as typed by the user only when that is sure.
+  user typed there themselves, the session asks something else by now, or it
+  has ended. The record has a line on it. A line counts as typed by the user only when that is sure.
   With a doubt their card comes back: a line that still waits in the
   session's queue, one that waited there since before the answer, or one
   from before the tower last started;
-- nobody can tell for Codex, another machine, a `/command`, or a text Claude
-  Code writes down in other words. The answer counts as in, and the record
-  has a line that says so.
+- nobody can tell for Codex, another machine, a `/command`, a text Claude
+  Code writes down in other words, or a session that writes another
+  transcript by now (`/clear`, a move to another account). The answer counts
+  as in, and the record has a line that says so.
+
+The user answers a card that came back, and the first answer is there after
+all. The same answer: nothing is typed, the card closes, and it is an answer
+like any other. Another one: nothing is typed either. The card stays open,
+says "Your first answer reached … after all: …" and has the new answer among
+its choices; the answer itself is refused as `changed`, with a sentence that
+begins with "Not sent". Two seconds after that, their next answer is typed: it
+is their word, now that they know. That holds over a restart, and nothing but
+their answer, a dismissal, or the question being over closes that card. When
+nobody can tell whether the first is there, the second is typed.
 
 A dialog is answered with keys, so the result of its call tells. One that
 still stands there after 8 seconds without a result is open again; one that is
