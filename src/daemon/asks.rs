@@ -553,6 +553,17 @@ impl Inner {
         self.went_in.drain(..over);
     }
 
+    /// `set` leaves the list, answered in its session's own terminal: kept
+    /// with the words the user typed there, if they came already. A word that
+    /// the prompt wasn't the user's counts from the last look (`since`) on.
+    fn went_there(&mut self, set: &QuestionSet, now: u64, since: u64) {
+        self.there.retain(|x| now.saturating_sub(x.closed_ms) < THERE_KEEP_MS && x.set.id != set.id);
+        self.typed_words.retain(|_, (_, at)| now.saturating_sub(*at) < THERE_KEEP_MS);
+        let words = if set.kind == "text" { self.typed_words.remove(&set.session).map(|(w, _)| w) } else { None };
+        let not_users = set.kind == "text" && words.is_none() && self.not_users.get(&set.session).is_some_and(|(at, _)| *at >= since);
+        self.there.push(There { set: set.clone(), decision: None, over: false, closed_ms: now, words, not_users, recorded: false });
+    }
+
     fn remember(&mut self, set: QuestionSet) {
         self.past.retain(|p| p.id != set.id);
         self.past.push(set);
@@ -1441,7 +1452,7 @@ impl Asks {
                     }
                     drop(i);
                     // No word whose prompt it was: the session went on, so it was answered there.
-                    me.close_where(&address, |s| s.kind == "text" && s.at_ms <= seen_ms, |s| over_why(s, false), true);
+                    me.close_since(&address, |s| s.kind == "text" && s.at_ms <= seen_ms, |s| over_why(s, false), true, now);
                     return;
                 }
             }
@@ -2116,6 +2127,8 @@ impl Asks {
         };
         // Another dialog in place of one the tower didn't answer: that one was answered in its terminal.
         if let Some(c) = closed.as_ref().filter(|c| c.kind != "text" && c.state.phase == Phase::Closed { why: CloseWhy::Unblocked }) {
+            let now = self.clock.now();
+            self.inner.lock().unwrap_or_else(|e| e.into_inner()).went_there(c, now, now);
             self.answered_there(vec![c.clone()]);
         }
         self.publish();
@@ -2272,9 +2285,31 @@ impl Asks {
     /// the brain again); without it (the user dismissed a dialog still up)
     /// they stay known.
     fn close_where(&self, address: &str, which: impl Fn(&QuestionSet) -> bool, why: impl Fn(&QuestionSet) -> CloseWhy, over: bool) {
+        self.close_since(address, which, why, over, self.clock.now());
+    }
+
+    /// `close_where`, for what was last looked at `since`: a word about the
+    /// session's prompt that came after that look still counts (`answered_there`).
+    fn close_since(&self, address: &str, which: impl Fn(&QuestionSet) -> bool, why: impl Fn(&QuestionSet) -> CloseWhy, over: bool, since: u64) {
+        let (gone, there) = self.take_out(address, which, why, over, since);
+        // Their decisions close first, as answered there (the queue published next leaves them out).
+        self.answered_there(there);
+        if !gone.is_empty() {
+            self.publish();
+            for id in gone {
+                self.event("closed", None, &id);
+            }
+        }
+    }
+
+    /// `close_since`, its first half: the ids that leave the list, and those
+    /// the user answered in its terminal, which are kept as such (`There`) in
+    /// the same step, so a word about them finds them here or there.
+    fn take_out(&self, address: &str, which: impl Fn(&QuestionSet) -> bool, why: impl Fn(&QuestionSet) -> CloseWhy, over: bool, since: u64) -> (Vec<String>, Vec<QuestionSet>) {
         let mut there: Vec<QuestionSet> = vec![];
         let gone: Vec<String> = {
             let mut i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let now = self.clock.now();
             let ids: Vec<String> = i.sets.iter().filter(|s| s.session == address && which(s)).map(|s| s.id.clone()).collect();
             let dialog = i.sets.iter().any(|s| s.session == address && which(s) && s.kind != "text");
             // A dialog's status line is read again next time it blocks.
@@ -2290,6 +2325,7 @@ impl Asks {
                 // Closing never fails but for a re-read while typing, which isn't closed here.
                 let _ = card::apply(&mut s, &Ev::Close(w));
                 if answered_there {
+                    i.went_there(&s, now, since);
                     there.push(s.clone());
                 }
                 i.remember(s);
@@ -2308,14 +2344,7 @@ impl Asks {
             }
             ids
         };
-        // Their decisions close first, as answered there (the queue published next leaves them out).
-        self.answered_there(there);
-        if !gone.is_empty() {
-            self.publish();
-            for id in gone {
-                self.event("closed", None, &id);
-            }
-        }
+        (gone, there)
     }
 
     /// Sets the session stopped showing without the tower answering them:
@@ -2323,21 +2352,17 @@ impl Asks {
     /// each stood in closes now, as answered (the Mac's windows and the phone
     /// lose its card with the next state), nothing is said, and a line in the
     /// record follows in a moment with what was chosen: what the screen shows
-    /// for a dialog, the words the user typed for a text question.
+    /// for a dialog, the words the user typed for a text question. (They are
+    /// in `Inner::there` already, `went_there`.)
     fn answered_there(&self, sets: Vec<QuestionSet>) {
-        let now = self.clock.now();
         for set in sets {
             let decided = self.decisions.get().map(|d| d.answered_in_terminal(&set.id)).unwrap_or_default();
             let (decision, over) = match decided.first() {
                 Some((id, over)) => (Some(id.clone()), *over),
                 None => (None, false),
             };
-            {
-                let mut i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                i.there.retain(|x| now.saturating_sub(x.closed_ms) < THERE_KEEP_MS && x.set.id != set.id);
-                i.typed_words.retain(|_, (_, at)| now.saturating_sub(*at) < THERE_KEEP_MS);
-                let words = if set.kind == "text" { i.typed_words.remove(&set.session).map(|(w, _)| w) } else { None };
-                i.there.push(There { set: set.clone(), decision, over, closed_ms: now, words, not_users: false, recorded: false });
+            if let Some(x) = self.inner.lock().unwrap_or_else(|e| e.into_inner()).there.iter_mut().rev().find(|x| x.set.id == set.id) {
+                (x.decision, x.over) = (decision, over);
             }
             eprintln!("[questions] {} ({}): its session went on without the tower: answered in its terminal", set.id, set.session);
             self.record_there_later(&set.id);
@@ -2622,8 +2647,15 @@ impl Asks {
             answered = true;
         }
         // Its question, still open: these words answer it.
-        if self.list().iter().any(|s| s.session == address && s.kind == "text") {
-            self.inner.lock().unwrap_or_else(|e| e.into_inner()).typed_words.insert(address.to_string(), (words.clone(), at_ms));
+        let open = {
+            let mut i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let open = i.sets.iter().any(|s| s.session == address && s.kind == "text");
+            if open {
+                i.typed_words.insert(address.to_string(), (words.clone(), at_ms));
+            }
+            open
+        };
+        if open {
             self.close_where(address, |s| s.kind == "text", |_| CloseWhy::Unblocked, true);
             return true;
         }
@@ -2648,8 +2680,9 @@ impl Asks {
     /// turn stays open while it works on it (`went_on`), and one the radar
     /// closed a moment ago was not the user's to have answered there.
     pub fn typed_by_tower(&self, address: &str, turn: Option<u64>) {
-        let now = self.clock.now();
         let mut i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        // (Its time once it has the lock: a look before that couldn't see it, and is older.)
+        let now = self.clock.now();
         i.not_users.insert(address.to_string(), (now, turn));
         if matches!(i.went_on.get(address), Some(WentOn::Waiting(_))) {
             i.went_on.insert(address.to_string(), WentOn::Kept);
@@ -4407,6 +4440,54 @@ pub(super) mod tests {
         let four = a.waiting("tw-again", "shop", None, other, other, "", false).unwrap();
         assert_ne!(d.for_question(&four.id), card);
         assert_eq!(user.lock().unwrap().len(), 2);
+    }
+
+    /// The word that the prompt wasn't the user's comes just as the question
+    /// closes, after the last look for one.
+    #[test]
+    fn a_word_that_comes_as_the_question_closes_counts() {
+        let ask = "Please confirm the price list for the spring sale.";
+        for (word, unanswered) in [(true, true), (false, false)] {
+            let (mut a, d, _, _) = recording(None);
+            (a.clock, a.waits.words_ms) = (Clock::still(), 60);
+            let set = a.waiting("tw-gap", "shop", None, ask, ask, "", false).unwrap();
+            let card = d.for_question(&set.id)[0].clone();
+            // (An older word was about another prompt.)
+            a.typed_by_tower("tw-gap", None);
+            a.clock.forward(1);
+            let since = a.clock.now();
+            if word {
+                a.typed_by_tower("tw-gap", None);
+            }
+            a.close_since("tw-gap", |s| s.kind == "text", |_| CloseWhy::Unblocked, true, since);
+            // (Written down here: by itself that waits for the words, on a clock that stands still.)
+            a.record_there(&set.id, None);
+            assert_eq!(d.get(&card).unwrap().unanswered(), unanswered, "the word came: {word}");
+        }
+    }
+
+    /// The user's own words come just then, or whose prompt it was: the
+    /// question left the list, and its decision isn't closed yet.
+    #[test]
+    fn a_word_that_comes_between_the_list_and_the_decision_counts() {
+        let ask = "Please confirm the price list for the spring sale.";
+        for users in [true, false] {
+            let (mut a, d, _, _) = recording(None);
+            (a.clock, a.waits.words_ms) = (Clock::still(), 60);
+            let set = a.waiting("tw-gap2", "shop", None, ask, ask, "", false).unwrap();
+            let card = d.for_question(&set.id)[0].clone();
+            let (gone, there) = a.take_out("tw-gap2", |s| s.kind == "text", |_| CloseWhy::Unblocked, true, a.clock.now() + 1);
+            assert_eq!(gone, [set.id.clone()]);
+            if users {
+                assert!(a.typed_there("tw-gap2", "yes, it is right", a.clock.now()), "an answer, no new work");
+            } else {
+                a.typed_by_tower("tw-gap2", None);
+            }
+            a.answered_there(there);
+            until("its words are taken", || a.there(&set.id).is_some_and(|x| x.recorded));
+            until("its answer stands", || d.get(&card).unwrap().answer.contains("yes, it is right") == users);
+            assert_eq!(d.get(&card).unwrap().unanswered(), !users);
+        }
     }
 
     /// Its session works on and nobody says whose prompt that was: it was

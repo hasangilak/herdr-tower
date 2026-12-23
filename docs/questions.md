@@ -248,6 +248,8 @@ terminal is an answer as ever.
    answer to …". The tower of its space gets it at once as a `[card]` note,
    whoever raised the card: the session that asked may be busy for an hour. If
    no tower had it when the daemon stopped, it is asked at the next start.
+   When none can be reached, that question's line says so and why; an answer
+   that comes all the same stands there instead, and nobody is asked again.
 4. `tower explain <card> --question <n> "<answer>"` puts the answer on the card
    with who gave it, and says it to the user, at every level of telling (not in
    a muted space). Every question on a card has its number, in the note and on

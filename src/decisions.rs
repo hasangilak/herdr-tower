@@ -460,6 +460,14 @@ pub struct AskedBack {
     /// A tower has it. (Not yet when the daemon stops: asked again then.)
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub told: bool,
+    /// No tower could be reached with it, and why. (Asked again when the daemon starts.)
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub unreached: String,
+    /// When that was: the time of its line on the card then. (A time that is
+    /// no question's and no answer's: how a phone app that doesn't read
+    /// `unreached` knows that nobody has the question.)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unreached_ms: Option<u64>,
     /// The answer, once it was put on the card (`tower explain`), by whom, and when.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub answer: String,
@@ -467,6 +475,17 @@ pub struct AskedBack {
     pub by: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub answered_ms: Option<u64>,
+}
+
+impl AskedBack {
+    /// As the phone gets it: `unreached` only while nobody has it.
+    fn view(&self) -> Value {
+        let mut v = json!({ "n": self.n, "words": self.words, "at_ms": self.at_ms, "answer": self.answer, "by": self.by, "answered_ms": self.answered_ms });
+        if self.answer.is_empty() && !self.unreached.is_empty() {
+            v["unreached"] = self.unreached.as_str().into();
+        }
+        v
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -635,6 +654,11 @@ impl Decision {
         }
     }
 
+    /// The card's line is still the one about what was asked back on it.
+    fn says_asked(&self) -> bool {
+        self.back.is_none() && crate::asked_back::line(&self.asked_back) == self.again.as_ref().map(|b| (b.why.clone(), b.at_ms))
+    }
+
     /// The words the user typed on it that are being read now: when (the last
     /// of them), and what.
     pub fn being_read(&self) -> Option<(u64, String)> {
@@ -798,7 +822,7 @@ impl Decision {
             "hold": self.hold.as_ref().map(|h| json!({ "reason": h.reason, "by": h.by, "since_ms": h.since_ms, "until_prs": h.until_prs })),
             "back": self.back.as_ref().map(|b| json!({ "why": b.why, "at_ms": b.at_ms })),
             "again": self.again.as_ref().map(|b| json!({ "why": b.why, "at_ms": b.at_ms })),
-            "asked_back": self.asked_back.iter().filter(|a| !a.reading).map(|a| json!({ "n": a.n, "words": a.words, "at_ms": a.at_ms, "answer": a.answer, "by": a.by, "answered_ms": a.answered_ms })).collect::<Vec<_>>(),
+            "asked_back": self.asked_back.iter().filter(|a| !a.reading).map(AskedBack::view).collect::<Vec<_>>(),
             "notes": self.notes,
             "too": self.too,
         })
@@ -2212,8 +2236,32 @@ impl Book {
 
     /// A tower has the question that was typed on `id` at `at`.
     pub fn asked_on(&mut self, id: &str, at: u64) {
-        if let Some(a) = self.open.iter_mut().find(|d| d.id == id).and_then(|d| d.asked_back.iter_mut().find(|a| a.at_ms == at)) {
-            a.told = true;
+        let Some(d) = self.open.iter_mut().find(|d| d.id == id) else { return };
+        let own = d.says_asked();
+        let Some(a) = d.asked_back.iter_mut().find(|a| a.at_ms == at) else { return };
+        a.told = true;
+        let was = std::mem::take(&mut a.unreached);
+        a.unreached_ms = None;
+        // (A newer line, "Back from hold …", stays.)
+        if !was.is_empty() && own {
+            d.say_asked();
+        }
+    }
+
+    /// No tower could be reached (`why`) with the question typed on `id` at
+    /// `at`: its line on the card says so. Not when it is answered by now.
+    pub fn asked_nobody(&mut self, id: &str, at: u64, why: &str, now: u64) {
+        let Some(d) = self.open.iter_mut().find(|d| d.id == id) else { return };
+        let own = d.says_asked();
+        // (No other question's time, nor an answer's.)
+        let taken: Vec<u64> = d.asked_back.iter().flat_map(|a| [Some(a.at_ms), a.answered_ms]).flatten().collect();
+        let Some(a) = d.asked_back.iter_mut().find(|a| a.at_ms == at && a.answer.is_empty()) else { return };
+        // Tried in vain once more, at a start: the user knows it, and a newer line stays.
+        let known = !a.unreached.is_empty();
+        a.unreached = why.trim().to_string();
+        a.unreached_ms = a.unreached_ms.or_else(|| (now..).find(|t| !taken.contains(t)));
+        if own || !known {
+            d.say_asked();
         }
     }
 
@@ -2248,6 +2296,7 @@ impl Book {
         let d = self.open.iter_mut().find(|d| d.id == id)?;
         let a = d.asked_back.iter_mut().find(|a| !a.reading && a.n == n)?;
         (a.answer, a.by, a.answered_ms, a.told) = (answer.trim().to_string(), by.trim().to_string(), Some(now), true);
+        (a.unreached, a.unreached_ms) = (String::new(), None);
         d.say_asked();
         Some(d.clone())
     }
