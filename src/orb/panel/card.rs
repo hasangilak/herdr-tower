@@ -773,7 +773,7 @@ impl Panel {
         }
         match active.map(|l| (l, &l.step)) {
             Some((l, Step::Merging)) => out.push(cstat_busy(format!("Merging #{}…", l.pr.number))),
-            Some((_, Step::Failed(e))) => out.push(cstat(format!("Not merged: {e}"), true)),
+            Some((_, Step::Failed(e))) => out.push(cstat(super::prchip::not_merged(e), true)),
             Some((l, _)) => {
                 let asked = again(if self.acts(cx).chain.contains(&d.id) { lines.iter().filter(|l| l.clean()).collect() } else { vec![l] });
                 out.push(div().text_size(px(14.0)).line_height(px(20.0)).font_weight(FontWeight::MEDIUM).text_color(rgb(AMBER)).child(asked).into_any_element());

@@ -217,6 +217,7 @@ impl Tower {
             model::settle_marks(&mut self.marks, state, &all, &self.follows, &self.mutes);
             self.count = model::count(&all, &model::muted_spaces(&all, state, &self.mutes, &self.marks));
             self.deck.sync(&all, now);
+            self.deck.begun(state);
             self.stopped.sees(state, now);
         } else {
             self.count = 0;

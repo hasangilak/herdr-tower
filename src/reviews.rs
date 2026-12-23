@@ -615,8 +615,9 @@ pub fn pr_of(text: &str) -> Option<(Option<String>, u64)> {
 }
 
 impl Book {
+    /// The reviews kept at `path`, to look something up in (one that can't be read: none).
     pub fn load_from(path: &Path) -> Book {
-        std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+        crate::kept::read(path).unwrap_or_default()
     }
 
     /// Written whole through a temporary file and a rename.
@@ -625,9 +626,7 @@ impl Book {
             std::fs::create_dir_all(dir)?;
         }
         let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
-        std::fs::rename(&tmp, path)?;
-        Ok(())
+        Ok(crate::save::by(&tmp, path, &crate::kept::bytes(self)?)?)
     }
 
     pub fn get(&self, key: &str) -> Option<&Review> {
