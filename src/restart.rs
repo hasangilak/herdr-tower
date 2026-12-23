@@ -814,9 +814,8 @@ pub fn refused_line(e: &Entry, said: &str) -> String {
 pub fn stays_card(e: &Entry) -> Card {
     Card {
         title: format!("{} stays on Claude Code {} for now", e.called, e.from),
-        detail: format!(
-            "The tower couldn't begin its restart on {} so far, and keeps trying. To do it yourself, type `/restart` in its terminal; if ultracode was on there, `/effort ultracode` after it turns it on again.",
-            e.to
+        detail: String::from(
+            "The tower couldn't begin its restart on the update so far, and keeps trying. To do it yourself, type `/restart` in its terminal; if ultracode was on there, `/effort ultracode` after it turns it on again."
         ),
         options: vec![("Noted".into(), "nothing is sent to the session".into(), "restart:noted".into(), false)],
     }

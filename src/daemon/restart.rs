@@ -736,6 +736,12 @@ impl Restarts {
                 }
                 Came::Refused(said) => {
                     e.refused(&said, w.now());
+                    // (It did go in: the card that says it couldn't be begun, and
+                    // to type /restart, isn't true any more, and no miss counts.)
+                    if e.stays {
+                        w.card(id, None);
+                    }
+                    (e.stays, e.missed) = (false, 0);
                     eprintln!("[restart] {} ({}) says no: {said}", e.address, e.called);
                     if !e.told {
                         e.told = true;
@@ -2067,7 +2073,7 @@ mod tests {
             assert_eq!((b.cards().len(), last(&b)), (1, Some(true)), "{stuck}");
             let card = lock(&b.world.0).cards[0].1.clone().unwrap();
             assert_eq!(card.title, "fix-login (Shop) stays on Claude Code 9.0.1 for now");
-            assert!(card.detail.contains("type `/restart` in its terminal") && card.detail.contains("9.0.2"), "{}", card.detail);
+            assert!(card.detail.contains("type `/restart` in its terminal"), "{}", card.detail);
             // It goes in at last: the card goes, and nothing else is said.
             b.set(|s| s.stuck = "");
             b.pass(25 * 60);
@@ -2129,11 +2135,35 @@ mod tests {
         assert_eq!((b.see(|s| s.hung), b.cards().len()), (hung + 3, 2));
     }
 
+    const BUSY_NOW: &str = "Can't restart while work is running in the background. Wait for it to finish or stop it in /tasks, then try again.";
+
+    #[test]
+    fn a_no_takes_the_card_away_that_it_could_not_be_begun() {
+        let never = "Can't restart. This session isn't being saved.";
+        for (a, why, stage) in [("rs70", never, Stage::Refused), ("rs71", BUSY_NOW, Stage::Later)] {
+            let b = Bench::new(a).with(|s| s.stuck = "/");
+            b.pass(30);
+            assert!(matches!(lock(&b.world.0).cards[..], [(_, Some(_))]), "{a}");
+            b.set(|s| (s.stuck, s.does) = ("", Does::Refuses(why)));
+            b.pass(60);
+            assert_eq!((b.restarts() > 0, b.stage(), b.records().len()), (true, Some(stage), 1), "{a}");
+            assert!(matches!(lock(&b.world.0).cards[..], [(_, Some(_)), (_, None)]), "{a}: the history says it now, not the card");
+        }
+        // Nothing said that /restart went in, but its no did: counted anew.
+        let b = Bench::new("rs72").with(|s| s.stuck = "/");
+        b.pass(12);
+        b.set(|s| (s.stuck, s.unsaid, s.does) = ("", true, Does::Refuses(BUSY_NOW)));
+        b.pass(12);
+        assert_eq!((b.see(|s| s.hung), b.restarts()), (2, 1));
+        b.set(|s| s.stuck = "/effort");
+        b.pass(24);
+        assert_eq!((b.see(|s| s.hung), b.cards().len()), (4, 0));
+    }
+
     #[test]
     fn only_misses_in_a_row_count_and_a_worse_card_stays() {
         // Twice nothing went in, then /restart did and was refused for now: counted anew.
-        let busy = "Can't restart while work is running in the background. Wait for it to finish or stop it in /tasks, then try again.";
-        let b = Bench::new("rs66").with(|s| (s.stuck, s.does) = ("/effort", Does::Refuses(busy)));
+        let b = Bench::new("rs66").with(|s| (s.stuck, s.does) = ("/effort", Does::Refuses(BUSY_NOW)));
         b.pass(12);
         b.set(|s| s.stuck = "");
         b.pass(12);
