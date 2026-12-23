@@ -395,6 +395,42 @@ fn flat(s: &str) -> String {
     out
 }
 
+/// `tail -4 a.txt` where `s` begins (`-n 4` and `--lines=4` too, and `head`):
+/// how long that is, and how rtk says it.
+fn lines_of(s: &str) -> Option<(usize, String)> {
+    let blank = |s: &str| s.len() - s.trim_start_matches([' ', '\t']).len();
+    let past = |s: &str| (blank(s) > 0).then(|| s[blank(s)..].to_string());
+    let (name, flag) = [("tail", "--tail-lines"), ("head", "--max-lines")].into_iter().find(|(n, _)| s.starts_with(n))?;
+    let r = past(&s[name.len()..])?;
+    let r = ["--lines=", "--lines", "-n", "-"].iter().find_map(|f| r.strip_prefix(f))?;
+    let r = &r[blank(r)..];
+    let number = &r[..r.len() - r.trim_start_matches(|c: char| c.is_ascii_digit()).len()];
+    let r = past(&r[number.len()..]).filter(|_| !number.is_empty())?;
+    let file = r.split(|c: char| c.is_whitespace() || ";|&<>()".contains(c)).next().filter(|f| !f.is_empty())?;
+    Some((s.len() - (r.len() - file.len()), format!("rtk read {file} {flag} {number}")))
+}
+
+/// `command` with the words the hook has for `tail` and `head` with a number
+/// (`tail -4 a.txt` runs as `rtk read a.txt --tail-lines 4`), where the
+/// screen has them (`shown`, `flat`): it leaves some as they are, in a loop
+/// or before a pipe.
+fn hooked(command: &str, shown: &str) -> String {
+    let (mut out, mut at) = (String::with_capacity(command.len()), 0);
+    while let Some(c) = command[at..].chars().next() {
+        match lines_of(&command[at..]).filter(|(_, to)| shown.contains(&flat(to))) {
+            Some((len, to)) => {
+                out.push_str(&to);
+                at += len;
+            }
+            None => {
+                out.push(c);
+                at += c.len_utf8();
+            }
+        }
+    }
+    out
+}
+
 /// The command's lines on screen, out of their gutter, up to Claude Code's own words.
 fn lines(detail: &str) -> Vec<&str> {
     detail.lines().take_while(|l| !claude_notice(l) && !sensitive_line(l)).filter(|l| l.trim_start().starts_with('│')).map(ungutter).filter(|l| !l.is_empty()).collect()
@@ -404,8 +440,8 @@ fn lines(detail: &str) -> Vec<&str> {
 /// command line on screen (wrapped, so spaces don't count; a cut `…` taken
 /// off) is in it.
 pub fn shows(detail: &str, command: &str) -> bool {
-    let whole = flat(command);
     let shown: Vec<String> = lines(detail).iter().map(|l| flat(l.trim_end_matches('…'))).filter(|l| !l.is_empty()).collect();
+    let whole = flat(&hooked(command, &shown.concat()));
     !shown.is_empty() && shown.iter().all(|l| whole.contains(l.as_str()))
 }
 
@@ -413,7 +449,8 @@ pub fn shows(detail: &str, command: &str) -> bool {
 /// start has scrolled away, its end. What the tower says yes to itself is
 /// this command, not one that only has the same lines in it.
 pub fn shows_all(detail: &str, command: &str) -> bool {
-    let (whole, shown) = (flat(command), flat(&lines(detail).join("\n")));
+    let shown = flat(&lines(detail).join("\n"));
+    let whole = flat(&hooked(command, &shown));
     let from_the_start = detail.lines().next().is_some_and(bash_header);
     match from_the_start {
         true => whole == shown,
@@ -564,6 +601,50 @@ mod tests {
         assert!(stopped(&[line("m2", "/w", &bash("b", "ls", "")), became("b", 8, Some("done")), says.clone()]).is_none());
         assert!(stopped(&[says.clone(), r#"{"type":"user","message":{"content":"Go on"}}"#.into(), says.clone()]).is_none());
         assert!(stopped_in(&[first.clone(), became("a", 5, Some("done")), says].join("\n")).is_none());
+    }
+
+    /// The hook runs `tail` and `head` with a number as `rtk read`, and leaves some as they are.
+    #[test]
+    fn a_prompt_shows_its_command_where_the_hook_says_tail_and_head_its_own_way() {
+        let detail = |shown: &str| format!("Bash command\nLook\n{}\nThis command requires approval", shown.lines().map(|l| format!("│ {l}")).collect::<Vec<_>>().join("\n"));
+        for (command, shown) in [
+            ("tail -4 a.txt", "rtk read a.txt --tail-lines 4"),
+            ("tail -n 4 a.txt", "rtk read a.txt --tail-lines 4"),
+            ("tail --lines=4 a.txt", "rtk read a.txt --tail-lines 4"),
+            ("tail --lines 4 a.txt", "rtk read a.txt --tail-lines 4"),
+            ("tail  -4   a.txt", "rtk read a.txt --tail-lines 4"),
+            ("head -5 a.txt", "rtk read a.txt --max-lines 5"),
+            ("head --lines=5 a.txt", "rtk read a.txt --max-lines 5"),
+            ("head -n 5 a.txt", "head -n 5 a.txt"),
+            ("tail -4 \"$S/a.txt\" 2>/dev/null; ls", "rtk read \"$S/a.txt\" --tail-lines 4 2>/dev/null; rtk ls"),
+            ("cd /w\ntail -4 a.txt && head -3 ä.txt || ls", "cd /w\nrtk read a.txt --tail-lines 4 && rtk read ä.txt --max-lines 3 || rtk ls"),
+            ("tail -4 a.txt | grep x; tail -4 b.txt", "tail -4 a.txt | rtk grep x; rtk read b.txt --tail-lines 4"),
+            ("for f in a b; do tail -4 $f; done; tail -1 c", "for f in a b; do tail -4 $f; done; rtk read c --tail-lines 1"),
+            ("time tail -4 a.txt", "time rtk read a.txt --tail-lines 4"),
+            // Wrapped in the middle of it.
+            ("tail -4 $S/runs/one.txt; ls", "rtk read $S/ru\nns/one.txt --tail-li\nnes 4; rtk ls"),
+        ] {
+            assert!(shows(&detail(shown), command) && shows_all(&detail(shown), command), "{command} | {shown}");
+        }
+        for (command, shown) in [
+            ("tail -4 a.txt", "rtk read a.txt --tail-lines 40"),
+            ("tail -40 a.txt", "rtk read a.txt --tail-lines 4"),
+            ("tail -4 a.txt", "rtk read b.txt --tail-lines 4"),
+            ("tail -4 a.txt", "rtk read a.txt --max-lines 4"),
+            ("head -4 a.txt", "rtk read a.txt --tail-lines 4"),
+            ("tail -4 a.txt", "rtk read a.txt"),
+            ("cat a.txt", "rtk read a.txt --tail-lines 4"),
+            ("tail -f a.txt", "rtk read a.txt --tail-lines 4"),
+            ("tail -c 4 a.txt", "rtk read a.txt --tail-lines 4"),
+            ("./tail -4 a.txt", "rtk read a.txt --tail-lines 4"),
+            ("tail -4 a.txt; ls", "rtk read a.txt --tail-lines 4; rtk rm a.txt"),
+            ("tail -4 a.txt", "rtk read a.txt --tail-lines 4; rm -rf b"),
+            ("rm -rf b; tail -4 a.txt", "rtk read a.txt --tail-lines 4"),
+            // One of the two only, and the screen has both the hook's way: in doubt it is no match.
+            ("tail -4 a.txt | cat; tail -4 a.txt", "rtk read a.txt --tail-lines 4 | cat; tail -4 a.txt"),
+        ] {
+            assert!(!shows_all(&detail(shown), command), "{command} | {shown}");
+        }
     }
 
     #[test]

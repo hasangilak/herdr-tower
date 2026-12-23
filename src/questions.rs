@@ -5315,6 +5315,16 @@ pub(crate) mod tests {
         assert_eq!(with(&|s| s.command.clear()), None);
         assert_eq!(with(&|s| (s.cut, s.command) = (true, String::new())), None);
         assert_eq!(with(&|s| s.kind = "codex-menu".into()), None);
+        // The hook has words of its own for some of it (`calls`), and the terminal wraps it: known whole all the same.
+        let written = "cat a.txt; S=/tmp/claude-1/s/7/scratchpad; tail -4 $S/runs.txt 2>/dev/null; grep -c \"boats\" $S/list.txt; for r in \"a b\" \"c d\"; do set -- ${(s: :)r}; tail -2 $1; done; date +%H:%M";
+        let shown = "rtk read a.txt; S=/tmp/claude-1/s/7/scratchpad; rtk read\n$S/runs.txt --tail-lines 4 2>/dev/null; rtk grep -c \"boats\" $S/list.txt; for r in \"a b\"\n \"c d\"; do set -- ${(s: :)r}; tail -2 $1; done; date +%H:%M";
+        let of = |shown: &str| {
+            let mut s = removal_prompt(shown, &[WARNS, TICKS]);
+            set_command(&mut s, crate::calls::Call { command: written.into(), dir: "/Users/me/work/shed".into(), ..Default::default() });
+            (crate::calls::shows(&s.detail, written), passes(&s))
+        };
+        assert_eq!(of(shown), (true, Some(vec![])));
+        assert_eq!(of(&shown.replace("--tail-lines 4", "--tail-lines 5")), (false, None));
         // A time it can't read: two minutes, Claude Code's own.
         assert_eq!(withdraws_ms(&removal_prompt(plain, &["⚠ Claude Code will automatically block this request soon"])), Some(1_120_000));
     }
