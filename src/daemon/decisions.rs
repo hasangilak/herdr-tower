@@ -763,6 +763,21 @@ impl Decisions {
             .collect()
     }
 
+    /// The answers the user saw on the card of what `set` asks, when it went
+    /// away with nobody's answer (`Book::left_open`). None when each answered
+    /// several questions: what is asked now may be one.
+    pub fn had_answers(&self, set: &QuestionSet) -> Option<Vec<crate::questions::Rec>> {
+        let state = super::card::SetState { phase: super::card::Phase::Open, decision: super::card::Decision::Escalated };
+        let a = crate::decisions::asked(&QuestionSet { state, coming: None, ..set.clone() })?;
+        let b = lock(&self.book);
+        let one = |o: &crate::decisions::Opt| match o.answers.as_array()?.as_slice() {
+            [a] => Some(crate::questions::Rec { label: o.label.clone(), why: o.why.clone(), choice: a["choice"].clone() }),
+            _ => None,
+        };
+        let had: Option<Vec<_>> = b.left_open(&a, crate::history::now_ms())?.options.iter().map(one).collect();
+        had.filter(|h| !h.is_empty())
+    }
+
     /// The open merge decisions that list any of these PRs.
     pub fn for_prs(&self, prs: &[Pr]) -> Vec<String> {
         let keys: Vec<String> = prs.iter().map(Pr::key).collect();

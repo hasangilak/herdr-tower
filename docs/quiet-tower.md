@@ -549,8 +549,17 @@ answers are there the card is still to come (`QuestionSet::coming`): it is
 no decision, isn't said and isn't counted, and panels and phones read its
 set as undecided. It comes once (`Asks::comes`), and what is read later is
 thrown away. When the tower restarts in between, it comes at once with the
-generic ones, and is said. Asked again in the same words, a card keeps the
-answers it had, also one that was over and comes back.
+generic ones, and is said.
+
+Asked again in the same words, a card that is up keeps its answers (and its
+questions, when the brain made two of them). One that went away with nobody's
+answer comes back with the answers it had (`Book::left_open`, for an hour),
+whoever has read the question again since; once it was answered or dismissed,
+they are read anew. With other answers it never comes back: it is a new card,
+under an id of its own, and is said. A tower that was asked first and answers
+late takes the card away; when its answer doesn't go in, at once or after
+waiting for the turn to end, the card is there again as the user saw it
+(`QuestionSet::seen`).
 
 They are the set's recommendations for its one question, so the card's
 rows, the decision's `options` (the phone's buttons) and the reply typed

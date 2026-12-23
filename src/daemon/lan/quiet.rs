@@ -959,6 +959,8 @@ mod tests {
         go: Sender<()>,
         /// What the phone's takes are handed to (the transcriber's end).
         stt: Mutex<Receiver<crate::daemon::mic::Utterance>>,
+        /// The sessions have ended. Until then Herdr doesn't answer about them.
+        ended: Arc<std::sync::atomic::AtomicBool>,
     }
 
     const SPACES: [&str; 4] = ["Shop", "B2C support", "Docs", "Q&A / ünï"];
@@ -980,6 +982,12 @@ mod tests {
         let muted = ui.clone();
         let decisions = Decisions::new(shared.clone()).muted_by(move || spaces::load_from(&muted).mute.into_iter().collect());
         let asks = Asks::new(shared.clone(), hub.clone(), "normal").telling_no_brain().with_decisions(decisions.clone());
+        let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let e = ended.clone();
+        let asks = asks.finding(move |_| match e.load(std::sync::atomic::Ordering::SeqCst) {
+            true => crate::hc::Lookup::Gone,
+            false => crate::hc::Lookup::Unreachable("hc get took longer than 8s".into()),
+        });
         // Two folders that are no git checkouts: a session each, no worktrees.
         let repos: Vec<String> = ["eyzflow", "mediaroom"].iter().map(|r| dir.join("work").join(r).to_string_lossy().into_owned()).collect();
         for r in &repos {
@@ -1035,7 +1043,7 @@ mod tests {
         let paired = call(addr, &fp, "POST", "/v1/pair", None, &format!(r#"{{"code":"{code}","name":"Pixel 9"}}"#)).unwrap().1;
         assert_eq!(paired["features"], json!(FEATURES), "a phone knows what this tower has from the moment it pairs");
         let (token, device) = (paired["token"].as_str().unwrap().to_string(), paired["device"]["id"].as_str().unwrap().to_string());
-        Rig { lan, dir, addr, fp, token, device, tower, history, go, stt: Mutex::new(takes) }
+        Rig { lan, dir, addr, fp, token, device, tower, history, go, stt: Mutex::new(takes), ended }
     }
 
     impl Rig {
@@ -1594,7 +1602,13 @@ mod tests {
         let pick = r.raise("Shop", "Blue or green?", &["Blue", "Green"]);
         let (st, v) = r.post(&format!("/v1/decisions/{pick}/interpret"), r#"{"text":"the second one"}"#);
         assert_eq!((st, &v["answer"], &v["choice"]["options"]), (200, &json!({ "choice": 1 }), &json!([1])), "{v}");
+        // Herdr doesn't answer when the answer comes: nothing went in, and the card stays.
+        let (st, v) = answer(&asked, r#"{"other":"merged"}"#);
+        assert_eq!((st, code(&v)), (409, Some("cannot_answer")), "{v}");
+        assert!(v["error"]["message"].as_str().unwrap().contains("nothing was typed"), "{v}");
+        assert!(ids(&r.get("/v1/decisions").1).contains(&asked));
         // Its session is gone when the answer comes: the question went with it, and so did the decision.
+        r.ended.store(true, std::sync::atomic::Ordering::SeqCst);
         let (st, v) = answer(&asked, r#"{"other":"merged"}"#);
         assert_eq!((st, code(&v), v["error"]["state"].as_str()), (409, Some("closed"), Some("stopped")), "{v}");
         assert!(v["error"]["message"].as_str().unwrap().contains("isn't there any more"), "{v}");
