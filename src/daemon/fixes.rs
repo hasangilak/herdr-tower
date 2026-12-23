@@ -1037,6 +1037,8 @@ mod tests {
         works: bool,
         /// The PR's own session is there: that is asked, and takes as long.
         own: bool,
+        /// A look takes the time it takes. (Else none: a test says when it is, to the millisecond.)
+        clock: bool,
     }
 
     impl Slow {
@@ -1057,6 +1059,9 @@ mod tests {
     }
 
     impl Hands for Slow {
+        fn took(&self, since: std::time::Instant) -> u64 {
+            if self.clock { since.elapsed().as_millis() as u64 } else { 0 }
+        }
         fn tell_again(&self, a: &str, t: &str) -> Result<Option<u64>> {
             self.tell(a, t)
         }
@@ -1092,7 +1097,7 @@ mod tests {
     fn slow(name: &str, works: bool, meanwhile: impl Fn(&Slow) + Send + Sync + 'static) -> Slow {
         let prs = store(name);
         prs.put(shop_pr(12, "a1"), "found");
-        Slow { prs, started: Mutex::default(), meanwhile: Box::new(meanwhile), works, own: false }
+        Slow { prs, started: Mutex::default(), meanwhile: Box::new(meanwhile), works, own: false, clock: false }
     }
 
     /// Read in the code: the PR's own session gone and none free in
@@ -1138,7 +1143,7 @@ mod tests {
     /// own time, or its wait after a restart would be over too early.
     #[test]
     fn a_claim_has_its_own_time_not_the_looks() {
-        let s = Slow { own: true, ..slow("own-time", true, |_| std::thread::sleep(Duration::from_millis(120))) };
+        let s = Slow { own: true, clock: true, ..slow("own-time", true, |_| std::thread::sleep(Duration::from_millis(120))) };
         s.prs.put(shop_pr(13, "b1"), "found");
         tick(&s.prs, &s, 1_000);
         let at = |k: &str| s.prs.get(k).unwrap().fix.unwrap().asked_ms;
