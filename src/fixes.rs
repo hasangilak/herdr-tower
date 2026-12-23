@@ -119,7 +119,14 @@ impl Fix {
         self.to.is_empty() && self.back.is_none() && self.gone_ms.is_some()
     }
 
+    /// Nobody was ever asked about it, and nobody is: its session has it, as it
+    /// never handed it to the user, but isn't there (`daemon::fixes::left_alone`).
+    pub fn looked_for(&self) -> bool {
+        self.unasked() && self.tries == 0
+    }
+
     /// `what` of `pr` with nobody asked about it: its session hasn't been there since `since`.
+    /// `tries`: 0 when nobody is to be (`looked_for`).
     pub fn nobody(pr: &Pr, what: &str, tries: u32, since: u64, now: u64) -> Fix {
         Fix { what: what.into(), head_asked: pr.head_sha.clone(), asked_ms: now, tries, gone_ms: Some(since), ..Default::default() }
     }

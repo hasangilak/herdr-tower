@@ -2574,6 +2574,11 @@ no merge card for as long as that session has it.
   it is there. The same when it ended before it read the message, which is
   taken back at once, or with nothing pushed. A PR the tower knows no session
   of has its card at once. The card says which, and has the button.
+- **Not handed to you yet**, a PR is its session's own work, conflict or not:
+  nobody is asked, and there is no card. Did that session end with it in
+  conflict, nobody has it: it is looked for for the same three minutes, and
+  then the card comes, with the same words. Is it there again before that, it
+  has the PR as before, and nothing is sent to it.
 - **A session that is busy** for an hour, or waits for you itself, and hasn't
   read the message: the card comes and says "its session is busy and hasn't
   read it yet". The message stays in its queue, and whichever comes first has
