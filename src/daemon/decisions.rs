@@ -367,6 +367,11 @@ impl Decisions {
             return Err(self.merge_held(&was, &open, words, by));
         }
         let d = self.held_by(&prs, by, |b, now| b.hold_over(id, &open, words, by, now)).map_err(|e| Refused::Failed(format!("{e:#}")))?;
+        // (Another card on hold has one of them by now, and that is the one held: the others wait all the same.)
+        let rest: Vec<decisions::PrRef> = open.iter().filter(|p| !d.prs.iter().any(|r| r.key == p.key())).map(decisions::PrRef::of).collect();
+        if let Some((hears, _)) = self.on_hold.get().filter(|_| !rest.is_empty()) {
+            hears(&Decision { prs: rest, hold: d.hold.clone(), ..was.clone() });
+        }
         Ok(Some((d, was)))
     }
 
@@ -2621,6 +2626,34 @@ pub(super) mod tests {
             let (r, ..) = d.raise(raise("Shop", "t1", "Which colour for the door in #7?"));
             d.dismiss(&r.id).unwrap();
             assert!(matches!(d.hold_with(&r.id, "", false, "mac"), Err(Refused::Closed { .. })) && d.gone_since(&r.id).is_none());
+        }
+    }
+
+    /// A card with two PRs went, and one of them is on another card by now, on hold or not. The one that went is put on
+    /// hold: both wait, as the answer says.
+    #[test]
+    fn a_hold_on_a_card_that_went_holds_each_of_its_prs() {
+        for other in ["on hold", "open", "none"] {
+            let d = Decisions::telling(shared(), || Level::Decisions);
+            let heard = Arc::new(Mutex::new(vec![]));
+            let hears = heard.clone();
+            let at = |n: u64, space: &str| Pr { space: Some(space.into()), ..pr(n, "dev", "t1") };
+            let now = vec![(false, at(7, "boats")), (false, at(8, "shop"))];
+            d.on_hold(move |d| hears.lock().unwrap().extend(d.prs.iter().map(|p| p.number)), move |_| Ok(now.clone()));
+            d.sync_prs(&[at(7, "shop"), at(8, "shop")]);
+            let id = d.merge_card();
+            d.sync_prs(&[]);
+            if other != "none" {
+                d.sync_prs(&[at(7, "boats")]);
+                assert_ne!(d.merge_card(), id);
+            }
+            if other == "on hold" {
+                d.hold_with(&d.merge_card(), "", false, "mac").unwrap();
+                heard.lock().unwrap().clear();
+            }
+            let v = d.hold_with(&id, "", false, "mac").unwrap();
+            assert_eq!(v["says"], "Its card was gone already. It is back, on hold: only your press merges PRs #7 and #8.");
+            assert_eq!(*heard.lock().unwrap(), [7, 8], "another card with #7: {other}");
         }
     }
 
