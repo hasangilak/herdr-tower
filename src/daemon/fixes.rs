@@ -434,12 +434,14 @@ fn free(t: &serde_json::Value, seen: &crate::missions::Seen, waiting: bool) -> b
 /// `quotes`: what the logs of its failed checks say; `pressed`: the user asked for it.
 fn ask(pr: &Pr, what: &str, tries: u32, quotes: &[(Run, Option<String>)], hands: &dyn Hands, now: u64, pressed: bool) -> Fix {
     let k = pr.key();
-    // (Whoever isn't its own session is told its branch, and to leave the one it is on alone.)
+    // (Whoever isn't its own session is told its branch, and to leave the one it is on alone. So is one that is
+    // free at the address of its own, which ended.)
+    let own = |a: &str| a == pr.session && !pr.strangers.iter().any(|s| s == a);
     let text = |own: bool| if what == CHECKS { failed::ask_text(pr, tries, own, quotes) } else { fixes::ask_text(pr, what, tries, &k, own) };
     let mut fix = Fix { what: what.into(), head_asked: pr.head_sha.clone(), base: pr.base.clone(), asked_ms: now, tries, ..Default::default() };
     let space = space_of(pr);
     let told = match whom(pr, hands, pressed) {
-        Some((address, name)) => if pressed { hands.tell_again(&address, &text(address == pr.session)) } else { hands.tell(&address, &text(address == pr.session)) }.map(|q| (address, name, q)),
+        Some((address, name)) => if pressed { hands.tell_again(&address, &text(own(&address))) } else { hands.tell(&address, &text(own(&address))) }.map(|q| (address, name, q)),
         // (It ended since it was looked for.)
         None if !pressed => Err(anyhow::anyhow!("its session can't be reached")),
         None if space.is_empty() => Err(anyhow::anyhow!("it has no space to start a session in")),
@@ -606,6 +608,11 @@ pub(super) fn left_over(sendq: &SendQueue, id: u64) -> bool {
 /// Whether another session is at the address message `id` waits for. (Its own ended.)
 pub(super) fn another_there(sendq: &SendQueue, id: u64) -> bool {
     sendq.items().iter().any(|i| i.id == id && matches!(i.state(), ItemState::Parked(ParkWhy::Replaced)))
+}
+
+/// Whether message `id` is parked: nobody types it by itself any more.
+pub(super) fn parked(sendq: &SendQueue, id: u64) -> bool {
+    sendq.items().iter().any(|i| i.id == id && matches!(i.state(), ItemState::Parked(_)))
 }
 
 /// No hand-over takes this long (`hc send` has a minute, and may wait for the one before it).
@@ -2207,6 +2214,12 @@ mod tests {
         let mut s = s;
         (s.hands.alive, s.hands.idle) = (vec!["t5".into(), "t9".into()], Some(("t9".into(), "other".into())));
         assert_eq!(resolve(&s.prs, &s, SHOP, "mac", 6 * 60_000).unwrap().0.fix.unwrap().to, "t9");
+        // Is just that one the free one, it takes the PR over as any other: it isn't told that it is its own.
+        let mut s = gone("another-there-free");
+        s.hands.idle = Some(("t5".into(), "shop-two".into()));
+        assert_eq!(resolve(&s.prs, &s, SHOP, "mac", 3 * 60_000).unwrap().0.fix.unwrap().to, "t5");
+        let said = s.hands.told.lock().unwrap().last().unwrap().1.clone();
+        assert!(said.starts_with("PR #") && said.contains("It isn't your PR"), "{said}");
         // Its own goes on in another terminal within these minutes: that one is asked.
         let mut s = gone("another-there-moved");
         s.hands.alive = vec!["t5".into(), "t7".into()];
