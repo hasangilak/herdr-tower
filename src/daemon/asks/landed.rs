@@ -929,8 +929,6 @@ impl Asks {
 
 /// `g` is kept until it is known what became of it, in place of the card's one before.
 fn keep(i: &mut Inner, g: Going) {
-    // (Of one that waited: from here on this says where it is.)
-    i.taken.retain(|_, r| r.set != g.reply.set);
     // (One that waits for the next answer to a card that is over by now is of no more use.)
     i.going.retain(|o| o.reply.set != g.reply.set && (!o.rests(g.typed_ms) || i.sets.iter().any(|s| s.id == o.reply.set)));
     i.going.push(g);

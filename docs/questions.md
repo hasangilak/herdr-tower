@@ -303,8 +303,7 @@ Only when the tower stopped meanwhile does the next one look for it. There: the
 question is over. Else it is the user's from then on, its card says what became
 of "The tower's own answer", and no tower answers it any more. While one is
 typed, the user's answer to the same question is refused ("answers are already
-going in"). An answer that waited for its turn stays in the file as waiting
-until it has that it goes in, so a stop in between loses none.
+going in").
 
 When the user replies in the session's own terminal instead (its
 `UserPromptSubmit` hook brings the words, and the tower didn't type them),

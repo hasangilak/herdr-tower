@@ -232,35 +232,6 @@ fn settled_at_the_start(way: Way, by_user: bool, n: &str, there: &Terminal, is_t
     assert_eq!((r.heard(), r.typed()), (vec![], vec![]), "{at}");
 }
 
-/// The tower stops between taking a waiting answer out and noting that it
-/// goes in, and something else is written down meanwhile: it waits still, and
-/// the next one types it, once.
-#[test]
-fn a_waiting_answer_is_kept_until_it_is_noted() {
-    for by_user in [true, false] {
-        let (dir, left) = (tmp(&format!("stop-taken-{by_user}")), tmp(&format!("stop-taken2-{by_user}")));
-        let mut r = run(&dir.0, |_| ());
-        let q = r.a.asked_after(asks_now(), by_user);
-        r.a.reply_to(&q, &says(YES), by_user, Some(row("working", 4))).unwrap();
-        let (me, copy) = (r.a.clone(), copies(&dir.0, &left.0));
-        r.a.arrivals.places = Arc::new(move |_: &str| {
-            me.publish();
-            copy();
-            vec![]
-        });
-        r.seen("done", 5);
-        assert_eq!((r.typed().len(), Saved::load(&dir.0.join("questions.json")).replies.len()), (1, 0));
-        let saved = Saved::load(&left.0.join("questions.json"));
-        assert_eq!((saved.replies.len(), saved.going.len()), (1, 0), "by the user {by_user}");
-        let r = next(&left.0, &live("done", 5), Some(true));
-        assert_eq!(r.a.waiting_answers().len(), 1);
-        r.seen("done", 5);
-        r.seen("done", 5);
-        assert!(r.typed().len() == 1 && r.typed()[0].ends_with(YES), "by the user {by_user}: {:?}", r.typed());
-        until("nothing waits", || r.a.waiting_answers().is_empty() && Saved::load(&left.0.join("questions.json")).replies.is_empty());
-    }
-}
-
 /// A card whose answer may be in already: before the user's next one is
 /// typed, the first is looked for once more. There, with the same words:
 /// nothing is typed. There, with others: the card says so, and the next one goes in.
@@ -436,6 +407,9 @@ fn no_tower_answers_what_may_be_answered() {
         assert!(r.a.told_by_tower("tower-harbour", HERE, "Yes, open it, please.").is_empty(), "{is_there:?}");
         let picks = json!([{ "label": "Open the PR", "why": "it is tested", "instruction": "Open the PR." }]);
         assert!(r.a.recommend(&id, &picks, Some("auto"), "", true).is_err());
+        // (Nor with one that was decided before the card said so.)
+        let set = r.a.get(&id).unwrap();
+        assert!(r.a.reply_to(&set, &says(NO), false, Some(row("done", 5))).unwrap_err().is::<Late>());
         r.a.clock.forward(60_000);
         short(80);
         let set = r.a.get(&id).unwrap();
