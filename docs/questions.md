@@ -135,7 +135,9 @@ Nobody says yes to it for the user. What becomes of it:
 
 The countdown is no part of what the prompt asks: ticking, gone, or only just
 begun, and on however many lines a narrow terminal draws it, it is the same
-prompt with the same id (`questions::steady`). An answer from a card ends it
+prompt with the same id (`questions::steady`). One too tall for its terminal
+shows a few more lines of its start in the countdown's place: the same prompt
+read again (`questions::redrawn`), so its card goes on. An answer from a card ends it
 too, with the key that goes before every answer, and goes in all the same.
 
 ## The question set

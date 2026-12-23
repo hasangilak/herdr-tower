@@ -10639,6 +10639,26 @@ pub(super) mod tests {
         assert_eq!(open_decisions(&a), 1);
     }
 
+    /// A prompt too tall for its terminal shows more of its start once its countdown is gone: the card goes on, told once.
+    #[test]
+    fn a_tall_prompt_keeps_its_card_when_its_countdown_goes() {
+        let (a, d, user, _) = recording(None);
+        let lines = |from: usize| (from..=30).map(|i| format!("│ echo \"line {i} of the list\"")).collect::<Vec<_>>().join("\n");
+        let count = "⚠ Claude Code will automatically block this request in 1:41, to avoid holding up an unattended session";
+        let counts = QuestionSet { id: "q-counts".into(), detail: format!("{}\n{count}", lines(5)), cut: true, ..perm(PERM) };
+        let gone = QuestionSet { id: "q-gone".into(), detail: lines(3), ..counts.clone() };
+        // (Not all of it can be read: theirs at once.)
+        a.upsert(counts.clone());
+        let (card, told) = (d.for_question(&counts.id)[0].clone(), user.lock().unwrap().len());
+        a.upsert(gone.clone());
+        assert_eq!((open_decisions(&a), d.for_question(&gone.id)[0].as_str(), user.lock().unwrap().len()), (1, card.as_str(), told));
+        assert_eq!(a.get(&gone.id).unwrap().state.decision, Decision::Escalated);
+        assert_eq!(a.past(&counts.id).unwrap().state.phase, Phase::Closed { why: CloseWhy::Replaced { by: gone.id.clone() } });
+        // Another line in it: another prompt, and this one was answered in its terminal.
+        a.upsert(QuestionSet { id: "q-other".into(), detail: lines(3).replace("line 30", "line 31"), ..gone.clone() });
+        assert_eq!(a.past(&gone.id).unwrap().state.phase, Phase::Closed { why: CloseWhy::Unblocked });
+    }
+
     /// A dialog that can't be looked at is looked at again on the radar's next round, though its
     /// status hasn't changed: a new one gets its card then, and one that has its card keeps it.
     #[test]

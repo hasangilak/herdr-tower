@@ -230,7 +230,24 @@ pub fn redrawn(old: &QuestionSet, new: &QuestionSet) -> bool {
     old.session == new.session
         && old.kind == new.kind
         && old.tabs.iter().map(|t| &t.title).eq(new.tabs.iter().map(|t| &t.title))
-        && (old.kind == "claude-ask" || steady(&old.detail).trim() == steady(&new.detail).trim())
+        && (old.kind == "claude-ask" || same_words(&old.detail, &new.detail))
+}
+
+/// Two readings of a prompt say the same but for its countdown.
+fn same_words(a: &str, b: &str) -> bool {
+    steady(a).trim() == steady(b).trim() || moved_up(a, b) || moved_up(b, a)
+}
+
+/// `gone` is `counts` once its countdown is gone, where the terminal is too
+/// low for all of it: what stood over the countdown moved down into its
+/// place, and a few more lines of the command's start show. All that was
+/// there still is, in the same order. Not for any other line that is new.
+fn moved_up(counts: &str, gone: &str) -> bool {
+    let Some((its, _)) = countdown(counts).filter(|_| countdown(gone).is_none()) else { return false };
+    let lines = |s: &str| s.lines().map(ungutter).filter(|l| !l.is_empty()).map(String::from).collect::<Vec<_>>();
+    let (was, now) = (lines(&steady(counts)), lines(gone));
+    // (Its own lines, and the empty one over them.)
+    !was.is_empty() && now.len() > was.len() && now.len() - was.len() <= its.len() + 1 && now.ends_with(&was)
 }
 
 /// `new` is `old`'s dialog read again and asks nothing else: what could be
@@ -1500,7 +1517,8 @@ pub fn drive(term: &mut dyn Term, set: &QuestionSet, answers: &[Answer], submit:
     // A prompt shows: the keys are for the one that does once they go in at once. (Not at Codex's: `takes_f12`. Its
     // screen says so, not the set's kind: "Do you want to …?" is one kind for both.)
     let shown = term.read();
-    if parse_screen(&shown).is_some() && crate::hc::takes_f12(&shown) {
+    let first = parse_screen(&shown);
+    if first.is_some() && crate::hc::takes_f12(&shown) {
         term.free().map_err(|e| Stopped { step: "the prompt".into(), message: format!("{e:#}; nothing pressed") })?;
     }
     if set.kind != "claude-ask" {
@@ -1515,9 +1533,13 @@ pub fn drive(term: &mut dyn Term, set: &QuestionSet, answers: &[Answer], submit:
         // too: the same prompt all the same.)
         let same = |x: &Screen| x.question == set.tabs[0].question && steady(&x.detail) == steady(&set.detail);
         let before = parse_screen(&term.read());
-        if !before.as_ref().is_some_and(same) {
-            return Err(Stopped { step, message: "the prompt on screen isn't this one; nothing pressed".into() });
-        }
+        // (Too tall for its terminal, it shows more of its start with the countdown gone: this one, if it was a moment ago.)
+        let taller = |x: &Screen| x.question == set.tabs[0].question && first.as_ref().is_some_and(|f| same(f) && moved_up(&f.detail, &x.detail));
+        let detail = match before.filter(|x| same(x) || taller(x)) {
+            Some(x) => steady(&x.detail),
+            None => return Err(Stopped { step, message: "the prompt on screen isn't this one; nothing pressed".into() }),
+        };
+        let same = |x: &Screen| x.question == set.tabs[0].question && (steady(&x.detail) == detail || moved_up(&set.detail, &x.detail));
         term.keys(&[&n]).map_err(|e| Stopped { step: step.clone(), message: e.to_string() })?;
         term.settle();
         // Some menus act on the number at once; others move the cursor and wait for Enter.
@@ -1793,7 +1815,7 @@ pub fn end_of_message(screen: &str) -> Option<String> {
 /// say (a permission granted only shows its command running), or still
 /// shows the dialog.
 pub fn chosen_on_screen(set: &QuestionSet, screen: &str) -> Option<String> {
-    if parse_screen(screen).is_some_and(|s| set.tabs.iter().any(|t| same_question(&s.question, &t.question)) && steady(&s.detail).trim() == steady(&set.detail).trim()) {
+    if parse_screen(screen).is_some_and(|s| set.tabs.iter().any(|t| same_question(&s.question, &t.question)) && same_words(&s.detail, &set.detail)) {
         return None;
     }
     let screen = own_side(screen);
@@ -8107,6 +8129,100 @@ mod countdown {
             }
             let mut term = Ends { lines, by_first: true, enter: false, another: true, freed: false, keys: vec![] };
             assert!(drive(&mut term, &read(&drawn(lines)), &yes, true).is_err() && term.keys.is_empty(), "{lines}");
+        }
+    }
+
+    /// A command of `n` lines (`line`: its line `i`) in a terminal of 24 rows, its countdown drawn like `ends` ("": gone):
+    /// only the end of it shows, and one line more of its start for each row that is free (2.1.357).
+    fn tall(n: usize, line: &dyn Fn(usize) -> String, ends: &str) -> String {
+        let (rule, dash) = ("─".repeat(100), "╌".repeat(100));
+        let command = (1..=n).map(|i| format!(" │ {}\n", line(i))).collect::<String>();
+        let ends = if ends.is_empty() { String::new() } else { format!("\n{ends}") };
+        let whole = format!("{rule}\n Bash command\n Look at the results\n{dash}\n{command}{dash}\n\n │ Claude Code can't be sure it read this command the way the shell will, so it can't rule out a dangerous removal.\n{ends}\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n");
+        let rows: Vec<&str> = whole.lines().collect();
+        let over = rows.len().saturating_sub(22);
+        let foot = if over > 0 { format!(" ↑ {over} more lines\n") } else { "\n".into() };
+        format!("{}\n{foot} tab to amend · esc to cancel\n", rows[over..].join("\n"))
+    }
+
+    fn step(i: usize) -> String {
+        format!("echo \"line {i} of the list\"")
+    }
+
+    /// Too tall for its terminal, a prompt shows more of its start once its countdown is gone: the same prompt, whose card
+    /// goes on and whose answer goes in. Another line in it is another prompt all the same.
+    #[test]
+    fn a_tall_prompt_whose_countdown_goes_is_no_other_prompt() {
+        // (From all of it to none of its start: with 7 lines its header is there, with 9 only once the countdown is gone.)
+        for (n, lines) in (4..40).flat_map(|n| DRAWN.map(|l| (n, l))) {
+            let (counts, gone) = (read(&tall(n, &step, lines)), read(&tall(n, &step, "")));
+            let what = format!("{n} lines, {lines}");
+            assert!(withdraws_ms(&counts).is_some() && withdraws_ms(&gone).is_none(), "{what}");
+            assert!(redrawn(&counts, &gone) && same_dialog(&counts, &gone) && redrawn(&gone, &counts), "{what}: {}\n--\n{}", counts.detail, gone.detail);
+            assert!(answers_still_fit(&counts, &gone, &[Answer { tab: 0, choice: json!(0), attachments: vec![] }]), "{what}");
+            assert_eq!(chosen_on_screen(&counts, &tall(n, &step, "")), None, "{what}");
+            // The same length, and one of the lines that show both times is another; one more under them; the warning gone.
+            let last = |i: usize| if i == n { "rm -rf build".to_string() } else { step(i) };
+            for other in [tall(n, &last, ""), tall(n + 1, &last, ""), tall(n + 1, &step, ""), tall(n, &step, "").replace("a dangerous removal", "much")] {
+                assert!(!redrawn(&counts, &read(&other)), "{what}: {other}");
+            }
+        }
+        // Many lines more over it aren't what its countdown left free.
+        let (counts, all) = (read(&tall(40, &step, DRAWN[0])), tall(40, &step, ""));
+        let more = all.replacen(" │ ", " │ make\n │ make\n │ make\n │ ", 1);
+        assert!(redrawn(&counts, &read(&all)) && !redrawn(&counts, &read(&more)));
+        // And lines more over it without a countdown that went: another one.
+        let quiet = |n| read(&tall(n, &step, ""));
+        let shorter = QuestionSet { detail: quiet(40).detail.lines().skip(1).collect::<Vec<_>>().join("\n"), ..quiet(40) };
+        assert!(!redrawn(&shorter, &quiet(40)) && !redrawn(&quiet(40), &shorter));
+    }
+
+    #[test]
+    fn an_answer_goes_into_a_tall_prompt_too() {
+        /// The key before the answer ends its countdown (`by_first`), else the number does; `then`: what shows after the first.
+        struct Tall {
+            counts: String,
+            then: String,
+            by_first: bool,
+            enter: bool,
+            freed: bool,
+            keys: Vec<String>,
+        }
+        impl Term for Tall {
+            fn read(&mut self) -> String {
+                match self.keys.last() {
+                    Some(k) if k == "enter" || !self.enter => "⏺ Bash(Look at the results)\n  ⎿  Running…\n".into(),
+                    None if !(self.by_first && self.freed) => self.counts.clone(),
+                    _ => self.then.clone(),
+                }
+            }
+            fn keys(&mut self, keys: &[&str]) -> Result<()> {
+                self.keys.extend(keys.iter().map(|k| k.to_string()));
+                Ok(())
+            }
+            fn paste(&mut self, _: &str) -> Result<()> {
+                bail!("nothing to paste")
+            }
+            fn free(&mut self) -> Result<()> {
+                self.freed = true;
+                Ok(())
+            }
+        }
+        let yes = [Answer { tab: 0, choice: json!(0), attachments: vec![] }];
+        for (n, lines) in [7, 9, 10, 12, 30].into_iter().flat_map(|n| DRAWN.map(|l| (n, l))) {
+            let term = |then: String, by_first, enter| Tall { counts: tall(n, &step, lines), then, by_first, enter, freed: false, keys: vec![] };
+            let set = read(&tall(n, &step, lines));
+            for (by_first, enter) in [(true, false), (true, true), (false, false), (false, true)] {
+                let mut t = term(tall(n, &step, ""), by_first, enter);
+                drive(&mut t, &set, &yes, true).unwrap_or_else(|e| panic!("{e}: {n} lines, {by_first} {enter} {lines}"));
+                assert_eq!(t.keys, if enter { vec!["1", "enter"] } else { vec!["1"] }, "{n} lines, {by_first} {lines}");
+            }
+            // Another prompt by then gets nothing; nor does this one, when the card's was another before the key already.
+            let last = |i: usize| if i == n { "rm -rf build".to_string() } else { step(i) };
+            let mut t = term(tall(n, &last, ""), true, false);
+            assert!(drive(&mut t, &set, &yes, true).is_err() && t.keys.is_empty(), "{n} lines, {lines}");
+            let mut t = term(tall(n, &step, ""), true, false);
+            assert!(drive(&mut t, &read(&tall(n, &last, lines)), &yes, true).is_err() && t.keys.is_empty(), "{n} lines, {lines}");
         }
     }
 
