@@ -8884,6 +8884,48 @@ pub(super) mod tests {
         }
     }
 
+    /// Another answer came to wait for the same session while this one found a panel: one waits for a session at a
+    /// time, the one that was given last. The other goes back to whose it was, when it is to another question.
+    #[test]
+    fn of_two_answers_that_wait_the_last_one_stays() {
+        let now = crate::history::now_ms();
+        for (n, (later, same)) in [(true, false), (false, false), (true, true), (false, true)].into_iter().enumerate() {
+            for own in [false, true] {
+                let (at, what) = (format!("tw-two{n}{own}"), format!("the other one later {later}, to the same question {same}, own {own}"));
+                let (mut a, heard, brain) = listening();
+                let first = Reply { text: "Two coats.".into(), ..waits(now - 60_000, own) };
+                let set = if same { first.set.clone() } else { "q2".into() };
+                let other = Reply { text: "Paint it blue.".into(), set, ..waits(if later { now - 30_000 } else { now - 90_000 }, own) };
+                let (typed, me, once) = (Arc::new(Mutex::new(Vec::<String>::new())), Arc::new(Mutex::new(None::<Asks>)), AtomicU64::new(1));
+                let (t, m, s, o) = (typed.clone(), me.clone(), at.clone(), other.clone());
+                a.types = Arc::new(move |_: &str, text: &str| {
+                    if once.swap(0, Ordering::SeqCst) == 1 {
+                        m.lock().unwrap().as_ref().unwrap().inner.lock().unwrap().replies.insert(s.clone(), o.clone());
+                        return Err(AtWork("t5".into()).into());
+                    }
+                    t.lock().unwrap().push(text.to_string());
+                    Ok(())
+                });
+                *me.lock().unwrap() = Some(a.clone());
+                a.inner.lock().unwrap().replies.insert(at.clone(), first);
+                let see = |state: &str, turn: u64| a.seen(&at, &json!({ "turn": turn, "created_ms": 1 }), &SessionStatus::parse(state));
+                see("idle", 5);
+                let (stays, goes) = if later { ("Paint it blue.", "Two coats.") } else { ("Two coats.", "Paint it blue.") };
+                assert_eq!(a.inner.lock().unwrap().replies.get(&at).map(|r| r.text.clone()).as_deref(), Some(stays), "{what}");
+                see("working", 5);
+                see("idle", 6);
+                see("idle", 6);
+                let typed = typed.lock().unwrap().clone();
+                assert!(typed.len() == 1 && typed[0].contains(stays), "{what}: {typed:?}");
+                let (user, brain) = (heard.lock().unwrap().clone(), brain.lock().unwrap().clone());
+                let (hears, not) = if own { (&brain, &user) } else { (&user, &brain) };
+                assert_eq!((hears.len(), not.len()), (usize::from(!same), 0), "{what}: {user:?} {brain:?}");
+                assert!(hears.iter().all(|l| l.contains(goes) && l.contains("an answer to its next question took its place")), "{what}: {hears:?}");
+                *me.lock().unwrap() = None;
+            }
+        }
+    }
+
     /// The tower held an answer back for a panel, and its session goes on once
     /// that is closed: it waits for the next stop, and goes in once.
     #[test]

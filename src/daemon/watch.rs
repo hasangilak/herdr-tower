@@ -1459,10 +1459,7 @@ impl Radar {
                 let whole = if a.contains('/') || row.status.is_none() && !before.watches.contains_key(&a) { None } else { row.whole() };
                 called.insert(a.clone(), whole.as_ref().map_or_else(|| (hc::spoken_name(&row.thin()), row.space().map(String::from)), |t| (hc::spoken_name(t), crate::spaces::space_of(t))));
                 let t = whole.unwrap_or_else(|| row.thin());
-                let mut status = hc::status(&t);
-                if only_a_panel(&a, &status) {
-                    status = before.seen.get(&a).filter(|s| **s != SessionStatus::Blocked).cloned().unwrap_or(SessionStatus::Working);
-                }
+                let status = at_start(&a, hc::status(&t), before.seen.get(&a));
                 now.insert(
                     a.clone(),
                     Now {
@@ -1655,6 +1652,15 @@ fn only_a_panel(address: &str, status: &SessionStatus) -> bool {
     *status == SessionStatus::Blocked && !address.contains('/') && super::aside::needs_nobody(address, super::aside::screen_of(address).as_deref())
 }
 
+/// What `address` counts as at a start of the tower: blocked by nothing but a side question's panel, it is what the
+/// last run saw it do before that (`was`), or at work.
+fn at_start(address: &str, status: SessionStatus, was: Option<&SessionStatus>) -> SessionStatus {
+    if !only_a_panel(address, &status) {
+        return status;
+    }
+    was.filter(|s| **s != SessionStatus::Blocked).cloned().unwrap_or(SessionStatus::Working)
+}
+
 /// A session this daemon leaves alone (no alerts, cards, reports or jobs):
 /// test sessions for the real tower, and every other session for a test
 /// daemon, so the two never answer, announce or report the same session.
@@ -1685,6 +1691,25 @@ fn say_status(status: &str) -> &str {
 mod tests {
     use super::is_test;
     use serde_json::json;
+
+    /// The tower starts while a side question's panel stands somewhere: that session isn't blocked, so nothing is
+    /// told of it. With anything else there it is.
+    #[test]
+    fn at_a_start_a_side_questions_panel_blocks_nobody() {
+        use super::{SessionStatus, at_start};
+        use crate::daemon::aside::SCREENS;
+        let [blocked, idle, working] = ["blocked", "idle", "working"].map(SessionStatus::parse);
+        let panel = crate::daemon::progress::tests::drawn(&[], "is the roof tight?", "    It is.", "c to copy \u{b7} f to fork \u{b7} esc to close");
+        SCREENS.lock().unwrap().extend([("tw-start1".to_string(), panel), ("tw-start2".into(), "A drawing of a boat.".into())]);
+        let counts = |at: &str, status: &SessionStatus, was: Option<&SessionStatus>| at_start(at, status.clone(), was);
+        assert_eq!(counts("tw-start1", &blocked, Some(&idle)), idle);
+        assert_eq!((counts("tw-start1", &blocked, None), counts("tw-start1", &blocked, Some(&blocked))), (working.clone(), working));
+        assert_eq!((counts("tw-start2", &blocked, Some(&idle)), counts("far/tw-start1", &blocked, Some(&idle))), (blocked.clone(), blocked));
+        assert_eq!(counts("tw-start1", &idle, None), idle);
+        for at in ["tw-start1", "tw-start2"] {
+            SCREENS.lock().unwrap().remove(at);
+        }
+    }
 
     /// A radar of a test's own: what the user is shown (its state), and what is said.
     fn radar() -> (super::Radar, std::sync::mpsc::Receiver<crate::daemon::tts::Msg>) {
