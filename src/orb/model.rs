@@ -351,6 +351,12 @@ impl Decision {
         self.state == Stage::Open
     }
 
+    /// Why it came back from hold. (An answer that never arrived sets `back` too, so that the
+    /// phone rings for it: `again` says the very same then, and that is the card's line.)
+    pub fn from_hold(&self) -> Option<&BackOf> {
+        self.back.as_ref().filter(|b| self.again.as_ref() != Some(*b))
+    }
+
     /// In `space` (any case, as the daemon matches a space's name).
     pub fn in_space(&self, space: &str) -> bool {
         !self.space.is_empty() && self.space.eq_ignore_ascii_case(space.trim())
@@ -2178,6 +2184,15 @@ pub fn receipt_text(what: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// An answer that never arrived sets `back` for the phone's sake: here its own line is shown.
+    #[test]
+    fn a_lost_answer_is_not_back_from_hold() {
+        let line = |why: &str| Some(super::BackOf { why: why.into(), at_ms: 7 });
+        let of = |back, again| super::Decision { back, again, ..Default::default() }.from_hold().is_some();
+        assert!(of(line("the oars are counted"), None) && of(line("the oars are counted"), line("Asked again.")));
+        assert!(!of(line("Your answer didn't arrive."), line("Your answer didn't arrive.")) && !of(None, line("Asked again.")));
+    }
+
     use super::*;
 
     /// The user's answers that wait, one line for each card, each taken back by its card's id; the tower's own have none.

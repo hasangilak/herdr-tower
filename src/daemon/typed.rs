@@ -292,7 +292,7 @@ pub fn plain(text: &str) -> String {
 /// The same words: equal, or (for a text long enough to tell) the start of
 /// the shorter is in the longer one (a prompt can come with more around it,
 /// or cut).
-fn same_words(a: &str, b: &str) -> bool {
+pub fn same_words(a: &str, b: &str) -> bool {
     if a.is_empty() || b.is_empty() {
         return false;
     }

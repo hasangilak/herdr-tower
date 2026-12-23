@@ -220,7 +220,7 @@ impl Panel {
             let short = !whole && text.contains(TAKEN_BACK);
             div().text_size(px(12.0)).line_height(px(17.0)).text_color(rgb(AMBER)).when(short, look::lines(3)).child(text).into_any_element()
         };
-        if let Some(b) = d.back.as_ref().filter(|b| !b.why.trim().is_empty()) {
+        if let Some(b) = d.from_hold().filter(|b| !b.why.trim().is_empty()) {
             return Some(line(format!("Back from hold: {}", b.why.trim())));
         }
         // The same card asked again: how it ended the time before ("Asked again: you answered “go ahead”").

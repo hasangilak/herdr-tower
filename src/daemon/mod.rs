@@ -521,6 +521,10 @@ impl Daemon {
             typed::Order::Same => {}
         }
         if whose != typed::Whose::User {
+            // The words of an answer that never arrived, its card open again: the user gives it there themselves (or it came late).
+            if self.asks.said_there(&whose, &ev.terminal, &ev.text, crate::hc::turn(t), ev.at_ms) {
+                return;
+            }
             eprintln!("[terminal] {}: a prompt from {whose:?}, not the user's", ev.terminal);
             self.asks.typed_by_tower(&ev.terminal, crate::hc::turn(t));
             return;

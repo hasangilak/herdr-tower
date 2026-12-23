@@ -1117,6 +1117,11 @@ impl Decisions {
                 for (session, set) in sets.iter().filter(|(_, set)| take.iter().any(|t| &t.id == set) || !open.iter().any(|o| &o.id == set)) {
                     match with.asks.answer(set, &answers, submit) {
                         Ok(s) => {
+                            // (Its card is open again already, for another answer the user gave meanwhile: not this one's any more.)
+                            if with.asks.waits_for_another(set) {
+                                answered.push(json!({ "session": session, "question": s.id, "status": s.status }));
+                                continue;
+                            }
                             via.push(decisions::Via { session: s.session.clone(), name: s.name.clone(), question: Some(s.id.clone()), queue: None });
                             answered.push(json!({ "session": session, "question": s.id, "status": s.status }));
                         }
@@ -1129,7 +1134,10 @@ impl Decisions {
                 if answered.is_empty() {
                     return Err(first.map_or(Refused::Questions(errors), Refused::Changed));
                 }
-                self.change(|b, _| b.note_via(id, via));
+                let noted = !via.is_empty();
+                if noted {
+                    self.change(|b, _| b.note_via(id, via));
+                }
                 with.asks.refresh_waiting();
                 // Its sets close as their dialogs go, and the decision with them.
                 let state = self.get(id).map(|d| d.state).filter(|s| *s != State::Open).unwrap_or(State::Answering);
@@ -1141,7 +1149,7 @@ impl Decisions {
                     _ => None,
                 }
                 .filter(|l| !l.is_empty());
-                if let Some(label) = &said {
+                if let Some(label) = said.as_ref().filter(|_| noted) {
                     self.change(|b, _| b.note_answer(id, label));
                 }
                 let rule = rule_view(&d, said.as_deref().unwrap_or(""));
@@ -1414,15 +1422,16 @@ impl Decisions {
     /// The answer to the question set `set` was taken back: the decision it
     /// answered waits for the user again, and says so (`why`), asked anew
     /// since `anew` (`asks::Word::anew`). `asker`: whose question it is, for
-    /// one that wasn't answered on its card. False: none did.
-    pub fn answer_back(&self, set: &str, asker: Option<decisions::Who>, why: &str, anew: Option<u64>) -> bool {
+    /// one that wasn't answered on its card. `how`: what became
+    /// of the answer. False: none did.
+    pub fn answer_back(&self, set: &str, asker: Option<decisions::Who>, why: &str, anew: Option<u64>, how: decisions::Reopened) -> bool {
         let id = self.change(|b, now| {
             let d = b.of_question(set)?;
             let (id, was) = (d.id.clone(), d.via.iter().find(|v| v.question.as_deref() == Some(set)).cloned());
             // (Who asks it, the question sets say next: `sync_questions`.)
             let on_it = was.map(|v| decisions::Who { question_id: Some(set.into()), ..decisions::Who::new(&v.session, &v.name) });
             let who: Vec<decisions::Who> = on_it.or(asker).into_iter().collect();
-            b.answer_back(&id, &who, why, now).then_some(id)
+            b.answer_back(&id, &who, why, now, how).then_some(id)
         });
         if let Some(id) = &id {
             self.asks_anew(id, anew);
@@ -1497,7 +1506,7 @@ impl Decisions {
         }
         if !waits.is_empty() {
             let why = word.why(&d.answer);
-            self.change(|b, now| b.answer_back(id, &waits, &why, now));
+            self.change(|b, now| b.answer_back(id, &waits, &why, now, decisions::Reopened::AsItWas));
             self.asks_anew(id, word.anew(d.closed_ms.unwrap_or(0)));
         }
         let who: Vec<&str> = d.via.iter().filter(|v| back.contains(&v.session)).map(|v| if v.name.is_empty() { v.session.as_str() } else { v.name.as_str() }).collect();

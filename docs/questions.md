@@ -228,7 +228,8 @@ after 8 seconds:
   with that answer among its choices, and the user is told once. It isn't
   typed again by itself. For another minute it may still turn up; the card
   then closes with it. However long after that the user answers the card
-  again, the first answer is looked for once more (below);
+  again, the first answer is looked for once more (below). It closes as well
+  when the user gives the same answer in the session's own terminal;
 - no card comes back when the whole answer stands at the end of a longer
   message: it went in behind something that stood in the input box already
   (half a line, a stray key), and counts as in. The record says so;
@@ -242,6 +243,22 @@ after 8 seconds:
   Code writes down in other words, or a session that writes another
   transcript by now (`/clear`, a move to another account). The answer counts
   as in, and the record has a line that says so.
+
+One look that fails (Herdr doesn't answer) decides nothing: the next one
+does, and only when none of them worked can nobody tell. An answer that was
+typed and that the session didn't take is a lost answer like any other.
+
+One answer to a question goes in at a time. While the first is being typed
+and looked for, also right after a restart, a second one isn't typed. The
+same words count as answered. Other words are refused as `changed` ("Not
+sent: your first answer is still on its way into …") and are among the card's
+choices as soon as it is known what became of the first. After three minutes
+the first one holds nothing up any more.
+
+A question the user's answer to went in is theirs, also while its card is open
+again: the word of a tower that was asked first isn't typed over it and
+doesn't close it, a restart leaves the card open while its session works, and
+it is on hold no longer. (One whose answer they took back is as it was.)
 
 The user answers a card that came back, and the first answer is there after
 all. The same answer: nothing is typed, the card closes, and it is an answer

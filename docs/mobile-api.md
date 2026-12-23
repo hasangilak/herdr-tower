@@ -1249,6 +1249,12 @@ it as it is, and keep the user's words. The card is still `open`, `again` is a
 new line with a new `at_ms`, and the new words are its last choice. Sent
 again two seconds after that or later, the new answer goes in.
 
+An answer to a card whose first answer is still on its way into the session is
+the same: a plain `200` for the same words, `409 changed` for others, with a
+`message` that begins with "Not sent: your first answer is still on its way".
+Nothing new was typed. A moment later the card has a new `again`, or is open
+with it, and the new words are among its choices.
+
 An answer without `shown_ms` is taken as it comes, so an app that leaves it
 out protects nobody from an answer meant for another card. A merge without
 one is held to 600 ms since its confirm's answer. Words typed or said are
@@ -1512,6 +1518,11 @@ saying so to a tower in chat (the tower holds it with their words).
   when the user lets it go (`/unhold`, the Mac's "Back to waiting", `tower
   unhold`). Its `back` says why: `{"why": "PR #829 merged, which it waited
   for", "at_ms"}`; it stays on the card until it is answered or held again.
+- A card whose answer didn't reach its session has `back` too, with the very
+  same `why` and `at_ms` as its `again` ("Your answer didn't reach the session:
+  …"): the user can't know of it, so notify it once like any card that is
+  back. It means nothing else. The card is open and not on hold, also when it
+  was answered from there. An app that shows both lines shows this one once.
 - It can still be answered, merged or dismissed while held, as any other.
 
 **What the app needs for it:** an "On hold" section (from `on_hold`, per

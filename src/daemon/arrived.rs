@@ -21,6 +21,8 @@ use crate::hc;
 pub const WITHIN: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 8 });
 /// The same, when Herdr waited for its turn already and saw none start.
 pub const WITHIN_NOT_STARTED: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 2 });
+/// How long Herdr is asked again when it doesn't answer, while somebody waits for it.
+pub const INSIST: Duration = Duration::from_millis(2_500);
 /// Between two looks.
 const EVERY: Duration = Duration::from_millis(150);
 /// A clock's own small differences.
@@ -39,6 +41,22 @@ impl std::fmt::Display for NotStarted {
 }
 
 impl std::error::Error for NotStarted {}
+
+/// Herdr didn't answer when it was asked about a session: that says nothing
+/// yet, and it is asked again.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NoWord;
+
+/// Asks until there is an answer, for `within`.
+pub fn insist<T>(ask: impl Fn() -> Result<T, NoWord>, within: Duration) -> Result<T, NoWord> {
+    let from = Instant::now();
+    loop {
+        match ask() {
+            Err(NoWord) if from.elapsed() < within => std::thread::sleep(EVERY),
+            said => return said,
+        }
+    }
+}
 
 /// Asks `look` until it says yes, for `within`. "Can't tell" is an answer.
 pub fn wait(look: impl Fn() -> Option<bool>, within: Duration) -> Option<bool> {
@@ -60,7 +78,7 @@ pub fn arrived(address: &str, text: &str, since_ms: u64) -> Option<bool> {
     if text.trim_start().starts_with(['/', '!', '#']) {
         return None;
     }
-    in_transcripts(&written_by(address)?, text, since_ms)
+    in_transcripts(&written_by(address).ok()??, text, since_ms)
 }
 
 /// How long a transcript was before something was typed into its session.
@@ -74,14 +92,26 @@ pub struct Place {
 /// there from here on stands behind that.
 pub fn places(address: &str) -> Vec<Place> {
     let len = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
-    written_by(address).unwrap_or_default().into_iter().map(|(path, _)| Place { len: len(&path), path }).collect()
+    // (Without it nobody can tell later: a call that fails on a busy Mac is made again.)
+    let paths = insist(|| written_by(address), INSIST).ok().flatten().unwrap_or_default();
+    paths.into_iter().map(|(path, _)| Place { len: len(&path), path }).collect()
 }
 
 /// `arrived`, for a text typed after its transcripts ended at `from`: read
 /// from there on, whatever the times of the lines. None as well when the
 /// session writes another transcript by now (`/clear`, a move to another account).
-pub fn arrived_behind(address: &str, text: &str, from: &[Place]) -> Option<bool> {
-    behind(&written_by(address)?, text, from)
+pub fn arrived_behind(address: &str, text: &str, from: &[Place]) -> Result<Option<bool>, NoWord> {
+    if a_command(text) {
+        return Ok(None);
+    }
+    Ok(written_by(address)?.and_then(|paths| behind(&paths, text, from)))
+}
+
+/// `/clear`, `!ls`: written down in other words. ("/srv/boats, not the other
+/// one" and "#12 first" are words like any other.)
+pub fn a_command(text: &str) -> bool {
+    let first = text.split_whitespace().next().unwrap_or("");
+    first.starts_with('!') || first.strip_prefix('/').is_some_and(|name| !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || "-_:".contains(c)))
 }
 
 fn behind(paths: &[(PathBuf, bool)], text: &str, from: &[Place]) -> Option<bool> {
@@ -107,17 +137,21 @@ fn lines_behind(from: &Place) -> Option<Vec<Value>> {
 }
 
 /// The transcripts the session at `address` may write (`may_write`). None:
-/// another machine's session, or another program.
-fn written_by(address: &str) -> Option<Vec<(PathBuf, bool)>> {
+/// another machine's session, another program, or none any more.
+fn written_by(address: &str) -> Result<Option<Vec<(PathBuf, bool)>>, NoWord> {
     if address.contains('/') {
-        return None;
+        return Ok(None);
     }
-    let t = hc::get(address)?;
+    let t = match hc::lookup(address) {
+        hc::Lookup::Found(t) => t,
+        hc::Lookup::Gone => return Ok(None),
+        hc::Lookup::Unreachable(_) => return Err(NoWord),
+    };
     if hc::agent_app(&t).as_deref() != Some("claude-code") {
-        return None;
+        return Ok(None);
     }
     let hooks = super::sessions::registry().get(address).map(|h| (PathBuf::from(h.transcript), h.prompt_ms));
-    Some(may_write(&t, hooks, crate::questions::transcript_path_of))
+    Ok(Some(may_write(&t, hooks, crate::questions::transcript_path_of)))
 }
 
 /// What a session's transcript has in place of the answer that is looked for.
@@ -302,6 +336,32 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// A call that fails says nothing yet: the next one may. Not for ever.
+    #[test]
+    fn a_failed_call_is_made_again() {
+        let n = std::cell::Cell::new(0);
+        let ask = |good: u32| {
+            n.set(0);
+            insist(|| { n.set(n.get() + 1); if n.get() >= good { Ok(good) } else { Err(NoWord) } }, Duration::from_millis(400))
+        };
+        assert_eq!((ask(1), n.get()), (Ok(1), 1));
+        assert_eq!((ask(2), n.get()), (Ok(2), 2));
+        assert_eq!(ask(1_000), Err(NoWord));
+        assert!(n.get() > 1);
+    }
+
+    /// Only a command of the session's own is written down in other words.
+    #[test]
+    fn a_path_or_a_number_is_no_command() {
+        for c in ["/clear", " /model opus", "/plugin:do-it now", "!ls -l"] {
+            assert!(a_command(c), "{c}");
+            assert_eq!(arrived_behind("t0", c, &[]), Ok(None), "{c}");
+        }
+        for c in ["#12 first, then #14", "/srv/boats, not the other one", "/etc.", "/", "Yes.", ""] {
+            assert!(!a_command(c), "{c}");
+        }
+    }
+
     /// Seconds after ten o'clock, as a transcript writes them.
     fn at(s: u64) -> String {
         format!("2027-03-01T10:{:02}:{:02}.000Z", s / 60, s % 60)
@@ -433,6 +493,8 @@ mod tests {
             (vec![waits(20, "Paint the pier.")], None),
             (vec![waits(20, "Paint the pier."), read("human", 21, "Paint the pier.")], theirs),
             (vec![waits(20, "Paint the pier."), queued.clone()], theirs),
+            // Taken from there, and noted as another session's.
+            (vec![waits(20, "Where are the oars?"), read("peer", 21, "Where are the oars?")], None),
             // It waited there since before the answer was typed: whose it is can't be told.
             (vec![waits(5, "Paint the pier."), read("human", 21, "Paint the pier.")], None),
             (vec![waits(5, "Paint the pier."), queued], None),

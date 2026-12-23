@@ -183,6 +183,11 @@ pub struct QuestionSet {
     /// (`Asks::comes`), since the answers of a card they can see never change.
     #[serde(skip)]
     pub coming: Option<Coming>,
+    /// The user's answer went in, and it is open again all the same (it never arrived, or they
+    /// gave another one): theirs alone. No tower answers it any more, and no restart closes it
+    /// because its session works. (Not for one they took back.)
+    #[serde(skip)]
+    pub answered_once: bool,
     /// When the session's terminal was made: the set is for that terminal
     /// (an address can come back for another one).
     #[serde(skip)]

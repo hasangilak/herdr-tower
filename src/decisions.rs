@@ -1899,6 +1899,18 @@ pub struct Book {
     pub review_held: Vec<(String, String)>,
 }
 
+/// What became of the answer of a card that is open again (`Book::answer_back`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Reopened {
+    /// It never went in: the card is as it was, on hold when it was.
+    AsItWas,
+    /// It went in and never arrived. The user can't know: their phone rings (it does for
+    /// `back`), and the card is on hold no longer.
+    Lost,
+    /// It is there, and the user gave another one, which the card offers: on hold no longer either.
+    Another,
+}
+
 impl Book {
     /// The book in `path`. A file that doesn't parse is kept aside and the book starts empty.
     pub fn load(path: &Path) -> Book {
@@ -2025,8 +2037,9 @@ impl Book {
     /// The answer of `id` was taken back before it went in to `who`: it
     /// waits for the user again, asked by those, and says so (`why`). They
     /// answered it, so it isn't said again. False: no decision has that id,
-    /// or it is asked anew under another by now.
-    pub fn answer_back(&mut self, id: &str, who: &[Who], why: &str, now: u64) -> bool {
+    /// or it is asked anew under another by now. `how`: what
+    /// became of the answer.
+    pub fn answer_back(&mut self, id: &str, who: &[Who], why: &str, now: u64, how: Reopened) -> bool {
         if let Some(i) = self.closed.iter().rposition(|d| d.id == id) {
             if self.open.iter().any(|o| o.id == id || o.key == self.closed[i].key) {
                 return false;
@@ -2041,8 +2054,12 @@ impl Book {
         d.state = State::Open;
         d.answer.clear();
         d.via.retain(|v| !who.iter().any(|w| w.address == v.session));
-        // (Its own line, with the time. Not `back`: that is "Back from hold", and rings the phone.)
-        (d.back, d.again) = (None, Some(Back { why: why.into(), at_ms: now }));
+        // (Its own line, with the time. `back` is "Back from hold", and rings the phone.)
+        let line = Back { why: why.into(), at_ms: now };
+        (d.back, d.again) = ((how == Reopened::Lost).then(|| line.clone()), Some(line));
+        if how != Reopened::AsItWas {
+            d.hold = None;
+        }
         true
     }
 
