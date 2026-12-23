@@ -14,8 +14,9 @@
 //! another terminal. Then, or when it ended with nothing pushed (`orphaned`),
 //! the PR is the user's: another session has it, or one is started for it,
 //! only when they press. One too busy to read the notice for `FIX_MS`: the
-//! user has it too, and the notice waits on (`unread`). So no PR is out of
-//! sight with nobody on it.
+//! user has it too, and the notice waits on (`unread`); one that was typed in
+//! and that its session never took waits as well. So no PR is out of sight
+//! with nobody on it.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -24,7 +25,7 @@ use std::time::Duration;
 
 use anyhow::{Result, bail};
 
-use super::sendq::SendQueue;
+use super::sendq::{Item, ItemState, ParkWhy, SendQueue};
 use crate::failed::{self, CHECKS, Run};
 use crate::fixes::{self, Act, BUSY, ENDED, FIX_MS, Fix, NOBODY};
 use crate::prs::{Pr, Prs};
@@ -53,8 +54,13 @@ pub trait Hands: Send + Sync {
     fn tell(&self, address: &str, text: &str) -> Result<Option<u64>>;
     /// `tell` at the user's press: though it was told the same a moment ago (it came back since).
     fn tell_again(&self, address: &str, text: &str) -> Result<Option<u64>>;
-    /// The queued notice `id` still waits there, unread.
+    /// The queued notice `id` still waits there, unread: also while it is typed in (`going_in`), as
+    /// what a session's screen swallowed comes back.
     fn waits(&self, id: u64) -> bool;
+    /// It is being typed in right now: whether its session has it shows in a moment, and until then it can't be taken back.
+    fn going_in(&self, _id: u64) -> bool {
+        false
+    }
     /// Its session ended before it read the notice `id`: that lies in its queue, for nobody.
     fn left_over(&self, _id: u64) -> bool {
         false
@@ -116,6 +122,10 @@ pub fn tick(prs: &Prs, hands: &dyn Hands, begun: u64) {
         let now = begun + hands.took(clock);
         let Some(looked) = look(prs, hands, pr, on, now) else { continue };
         pr = looked;
+        // Its notice is being typed in: whether it is read or still waits, the next look sees.
+        if pr.fix.as_ref().and_then(|f| f.queued).is_some_and(|id| hands.going_in(id)) {
+            continue;
+        }
         // A notice that waited in its session's queue and left it: read from now on.
         if let Some(id) = pr.fix.as_ref().and_then(|f| f.queued)
             && !hands.waits(id)
@@ -438,8 +448,9 @@ pub fn resolve(prs: &Prs, hands: &dyn Hands, key: &str, by: &str, now: u64) -> R
                 continue;
             }
             if !hands.withdraw(id) {
-                eprintln!("[fixes] {key}: {by} asks to resolve it; {} reads its notice #{id} just now", f.to);
-                prs.swap_fix(key, &was, Some(f.clone().read(now)));
+                eprintln!("[fixes] {key}: {by} asks to resolve it; {} is getting its notice #{id} just now", f.to);
+                // (Does it come back unread, so does the card, at the next look: `asked_ms` stays.)
+                prs.swap_fix(key, &was, Some(if hands.waits(id) { Fix { back: None, ..f.clone() } } else { f.clone().read(now) }));
                 return Ok((prs.get(key).unwrap_or(pr), false));
             }
             busy = Some(f.clone());
@@ -531,7 +542,26 @@ pub(super) fn waiting(added: super::sendq::Added) -> Option<u64> {
 /// Whether message `id` waits for a session that is gone. (The queue parks what is left then, not when
 /// Herdr doesn't answer or the session moves to another account.)
 pub(super) fn left_over(sendq: &SendQueue, id: u64) -> bool {
-    sendq.items().iter().any(|i| i.id == id && matches!(i.state(), super::sendq::ItemState::Parked(_)))
+    left(&sendq.items(), id, &ended)
+}
+
+/// No hand-over takes this long (`hc send` has a minute, and may wait for the one before it).
+const HAND_OVER_MS: u64 = 3 * 60_000;
+
+/// Whether `items` has message `id` typed in right now. A claim older than that is one a crash left,
+/// which the queue clears at its next start: until then nobody types it, and it waits.
+fn typed_now(items: &[Item], id: u64, now: u64) -> bool {
+    items.iter().any(|i| i.id == id && matches!(i.state(), ItemState::Claimed { since_ms, .. } if now.saturating_sub(since_ms) < HAND_OVER_MS))
+}
+
+/// The same of the queue's `items`. One parked for anything else, as when its session never took
+/// it, is that session's as long as it hasn't `ended`: the queue doesn't park it a second time.
+fn left(items: &[Item], id: u64, ended: &dyn Fn(&str) -> bool) -> bool {
+    items.iter().find(|i| i.id == id).is_some_and(|i| match i.state() {
+        ItemState::Parked(ParkWhy::Gone | ParkWhy::Replaced) => true,
+        ItemState::Parked(_) => ended(&i.session),
+        _ => false,
+    })
 }
 
 impl Hands for Real {
@@ -578,8 +608,11 @@ impl Hands for Real {
     }
 
     fn waits(&self, id: u64) -> bool {
-        // Being typed in right now counts as read.
-        self.sendq.items().iter().any(|i| i.id == id && !matches!(i.state(), super::sendq::ItemState::Claimed { .. }))
+        self.sendq.items().iter().any(|i| i.id == id)
+    }
+
+    fn going_in(&self, id: u64) -> bool {
+        typed_now(&self.sendq.items(), id, crate::history::now_ms())
     }
 
     fn left_over(&self, id: u64) -> bool {
@@ -673,6 +706,10 @@ mod tests {
         started: Mutex<Vec<(String, String, String)>>,
         /// What the queue has left to give is typed in this moment: it can't be taken back.
         reading: bool,
+        /// The same of these, and they stay in the queue until their session has them.
+        typing: Mutex<Vec<u64>>,
+        /// Where a notice stands is a real queue's to say (`Shop::queue`).
+        real: Mutex<Option<Real>>,
         /// The cards sessions have open with the user (whose, its id), and those dismissed or on hold.
         cards: Mutex<Vec<(String, String)>>,
         aside: Mutex<Vec<String>>,
@@ -717,12 +754,21 @@ mod tests {
             Ok(Some(id))
         }
         fn waits(&self, id: u64) -> bool {
-            self.queue.lock().unwrap().contains(&id)
+            self.real.lock().unwrap().as_ref().map_or_else(|| self.queue.lock().unwrap().contains(&id), |r| r.waits(id))
+        }
+        fn going_in(&self, id: u64) -> bool {
+            self.real.lock().unwrap().as_ref().map_or_else(|| self.typing.lock().unwrap().contains(&id), |r| r.going_in(id))
         }
         fn left_over(&self, id: u64) -> bool {
-            self.left_over.lock().unwrap().contains(&id)
+            self.real.lock().unwrap().as_ref().map_or_else(|| self.left_over.lock().unwrap().contains(&id), |r| left(&r.sendq.items(), id, &|a| self.ended(a)))
         }
         fn withdraw(&self, id: u64) -> bool {
+            if let Some(r) = &*self.real.lock().unwrap() {
+                return r.withdraw(id);
+            }
+            if self.going_in(id) {
+                return false;
+            }
             let mut queue = self.queue.lock().unwrap();
             let there = queue.contains(&id) && !self.reading;
             queue.retain(|&i| i != id);
@@ -1441,6 +1487,9 @@ mod tests {
         fn waits(&self, id: u64) -> bool {
             self.hands.waits(id)
         }
+        fn going_in(&self, id: u64) -> bool {
+            self.hands.going_in(id)
+        }
         fn left_over(&self, id: u64) -> bool {
             self.hands.left_over(id)
         }
@@ -1935,6 +1984,136 @@ mod tests {
         assert_eq!(fixes::line(&s.at("a1", "failing", 60)).as_deref(), Some("Not repaired: its session is busy and hasn't read it yet. Yours to look at."));
         s.reads(id);
         assert!(!s.at("a1", "failing", 61).ready_for_user() && s.told() == 1);
+    }
+
+    /// Typed in, and its session's screen swallowed it, however often: nobody read it. The card says
+    /// that after its hour, not that nothing was pushed, and the session is asked once.
+    #[test]
+    fn r27_a_notice_that_is_typed_in_hasnt_been_read_yet() {
+        let typed = |s: &Shop, ids: &[u64]| *s.hands.typing.lock().unwrap() = ids.to_vec();
+        let (s, id) = Shop::busy("typing-lost", 10);
+        for min in [11, 13, 15] {
+            typed(&s, &[id]);
+            assert!(!s.conflicts("a1", min).ready_for_user());
+            typed(&s, &[]);
+            assert!(!s.conflicts("a1", min + 1).ready_for_user());
+        }
+        // (Parked by then, and its session is there.)
+        assert!(!s.conflicts("a1", 59).ready_for_user());
+        let p = s.conflicts("a1", 60);
+        assert_eq!((back(&p), p.fix.as_ref().unwrap().queued, s.told()), (Some(BUSY), Some(id), 1));
+        // Typed in once more just then: the card stays as it is until that is known.
+        typed(&s, &[id]);
+        assert_eq!(back(&s.conflicts("a1", 61)), Some(BUSY));
+        // It arrived: it is on it from then on.
+        typed(&s, &[]);
+        s.reads(id);
+        assert!(!s.conflicts("a1", 62).ready_for_user() && !s.conflicts("a1", 121).ready_for_user());
+        assert_eq!(back(&s.conflicts("a1", 122)), Some("its session didn't push a fix within 60 minutes"));
+        // Nothing left to fix while it is typed in: it can't be taken back then, but is once it came back.
+        let (s, id) = Shop::busy("typing-clean", 10);
+        typed(&s, &[id]);
+        s.prs.put(menu("a2", true), "update");
+        tick(&s.prs, &s, 11 * 60_000);
+        assert!(s.prs.get(SHOP).unwrap().fix.is_some() && s.hands.withdrawn.lock().unwrap().is_empty());
+        typed(&s, &[]);
+        tick(&s.prs, &s, 12 * 60_000);
+        assert!(s.prs.get(SHOP).unwrap().fix.is_none() && *s.hands.withdrawn.lock().unwrap() == [id]);
+        // Pressed while it is typed in: nobody else is asked yet, and the card goes. Did it arrive,
+        // its session has it; did it come back, so does the card, and the next press asks another.
+        for arrives in [true, false] {
+            let (mut s, id) = Shop::busy(&format!("typing-press-{arrives}"), 60);
+            (s.hands.idle, s.hands.alive) = (Some(("t9".into(), "other".into())), vec!["t5".into(), "t9".into()]);
+            typed(&s, &[id]);
+            for _ in 0..2 {
+                let (p, asked) = resolve(&s.prs, &s, SHOP, "mac", 61 * 60_000).unwrap();
+                assert!(!asked && !p.ready_for_user() && s.told() == 1);
+            }
+            assert!(!s.conflicts("a1", 61).ready_for_user());
+            typed(&s, &[]);
+            if arrives {
+                s.reads(id);
+                assert!(!s.conflicts("a1", 62).ready_for_user() && !s.conflicts("a1", 121).ready_for_user());
+                continue;
+            }
+            assert_eq!(back(&s.conflicts("a1", 62)), Some(BUSY));
+            let (p, asked) = resolve(&s.prs, &s, SHOP, "mac", 63 * 60_000).unwrap();
+            assert_eq!((asked, p.fix.unwrap().to.as_str(), s.hands.withdrawn.lock().unwrap().clone()), (true, "t9", vec![id]));
+        }
+    }
+
+    /// A queue as its file has it: these messages for t5, each with what its state adds.
+    fn queue_with(tag: &str, items: &[(u64, serde_json::Value)]) -> Real {
+        let dir = std::env::temp_dir().join(format!("tower-fixes-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let items: Vec<serde_json::Value> = items
+            .iter()
+            .map(|(id, more)| {
+                let mut v = serde_json::json!({ "id": id, "session": "t5", "name": "shop", "text": format!("fix it {id}"), "at_ms": 1 });
+                v.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+                v
+            })
+            .collect();
+        std::fs::write(dir.join("queue.json"), serde_json::json!({ "next_id": 900, "items": items }).to_string()).unwrap();
+        let shared = crate::daemon::state::Shared::new(crate::daemon::state::State::new("off", "test", "test"));
+        Real { sendq: SendQueue::at(dir.join("queue.json")), gh: "/nonexistent/gh".into(), decisions: crate::daemon::decisions::Decisions::new(shared) }
+    }
+
+    fn parked(why: &str) -> serde_json::Value {
+        serde_json::json!({ "parked": why, "parked_ms": 5 })
+    }
+
+    /// The same by a real queue: a live session swallows its notice three times, with a look in each
+    /// typing, and it is parked. One note, and after its hour the card says why.
+    #[test]
+    fn r27_a_notice_a_live_session_never_takes() {
+        let wait = || serde_json::json!({});
+        let typed = || serde_json::json!({ "sending_ms": crate::history::now_ms() });
+        let at = |s: &mut Shop, id: u64, min: u64, state: serde_json::Value| {
+            *s.hands.real.lock().unwrap() = Some(queue_with("never-taken", &[(id, state)]));
+            s.conflicts("a1", min)
+        };
+        let swallowed = |name: &str| {
+            let (mut s, id) = Shop::busy(name, 1);
+            for min in [2, 4, 6] {
+                assert!(!at(&mut s, id, min, typed()).ready_for_user() && !at(&mut s, id, min + 1, wait()).ready_for_user());
+            }
+            assert!(!at(&mut s, id, 8, parked("not-taken")).ready_for_user());
+            assert_eq!((s.prs.get(SHOP).unwrap().fix.unwrap().queued, s.told()), (Some(id), 1), "asked once, and it hasn't read it");
+            (s, id)
+        };
+        let (mut s, id) = swallowed("swallowed");
+        assert!(!at(&mut s, id, 59, parked("not-taken")).ready_for_user());
+        assert_eq!((back(&at(&mut s, id, 60, parked("not-taken"))), s.told()), (Some(BUSY), 1));
+        // It ends later on, and the queue doesn't park it anew: that is said then.
+        s.hands.alive = vec![];
+        assert_eq!(back(&s.conflicts("a1", 61)), Some(NOBODY));
+        assert!(!s.hands.waits(id), "taken back");
+        // It ends before its hour is over: looked for again, and the user's after a few minutes.
+        let (mut s, _) = swallowed("swallowed-ends");
+        s.hands.alive = vec![];
+        assert!(!s.conflicts("a1", 20).ready_for_user());
+        assert_eq!((back(&s.conflicts("a1", 23)), s.told()), (Some(NOBODY), 1));
+        // A crash left it as if it were typed in: the card comes all the same.
+        let (mut s, id) = Shop::busy("claim-left", 1);
+        assert_eq!(back(&at(&mut s, id, 60, serde_json::json!({ "sending_ms": 5 }))), Some(BUSY));
+    }
+
+    /// What the queue says of a notice, by where that stands there.
+    #[test]
+    fn r27_what_the_queue_says_of_a_notice() {
+        let claimed = |at: u64| serde_json::json!({ "sending_ms": at });
+        let hands = queue_with("queue-says", &[(1, serde_json::json!({})), (2, claimed(crate::history::now_ms())), (3, parked("gone")), (4, parked("replaced")), (5, parked("not-taken")), (6, claimed(5))]);
+        let of = |f: &dyn Fn(u64) -> bool| (1..=7).filter(|id| f(*id)).collect::<Vec<u64>>();
+        // Typed in is unread as well, and not to be taken back; what was delivered (7) is neither.
+        assert_eq!(of(&|id| hands.waits(id)), [1, 2, 3, 4, 5, 6]);
+        // (6 a crash left that way: nobody types it.)
+        assert_eq!(of(&|id| hands.going_in(id)), [2]);
+        assert!(!hands.withdraw(2) && hands.waits(2));
+        // Never taken by a session that is there: that one's still, until it ends.
+        let items = hands.sendq.items();
+        assert_eq!(of(&|id| left(&items, id, &|_| false)), [3, 4]);
+        assert_eq!(of(&|id| left(&items, id, &|a| a == "t5")), [3, 4, 5]);
     }
 
     /// Its session waits for the user with a card of its own: that one says it, and there is no second.

@@ -513,6 +513,8 @@ pub trait World {
     fn left_over(&self, id: u64) -> bool;
     /// The request `id` still waits in its session's queue, unread.
     fn waits(&self, id: u64) -> bool;
+    /// It is being typed in right now: read or not shows in a moment, and it can't be taken back until then.
+    fn going_in(&self, id: u64) -> bool;
     /// `link`'s session is too busy to read its request: that stays in its queue, and the PR is the user's too.
     fn hand_over(&self, link: &Link, pr: &Pr, now: u64);
     /// Takes it back: nobody is to act on it any more.
@@ -573,6 +575,11 @@ fn follow(link: &mut Link, pr: &Pr, w: &dyn World, now: u64) {
     }
 }
 
+/// Its request is on its way into its session.
+fn typing(link: &Link, w: &dyn World) -> bool {
+    link.queued.is_some_and(|id| w.going_in(id))
+}
+
 /// Takes the request back that its session hasn't read: whoever reads it later would push to a
 /// PR nobody waits for any more.
 fn take_back(link: &mut Link, w: &dyn World) {
@@ -601,6 +608,9 @@ fn orphaned(link: &mut Link, pr: &Pr, w: &dyn World, now: u64) -> Option<&'stati
 pub fn tick(chain: &mut Chain, w: &dyn World, now: u64) -> Tick {
     if chain.over() {
         if chain.stopped {
+            if chain.links.iter().any(|l| typing(l, w)) {
+                return Tick::Later;
+            }
             chain.links.iter_mut().for_each(|l| take_back(l, w));
         }
         return Tick::Over;
@@ -613,7 +623,12 @@ pub fn tick(chain: &mut Chain, w: &dyn World, now: u64) -> Tick {
     if link.step == Step::Queued {
         link.since_ms = now;
     }
-    let pr = match w.look(&link.key) {
+    let looked = w.look(&link.key);
+    // (Whatever GitHub says, its request can't be taken back this moment.)
+    if typing(link, w) {
+        return Tick::Later;
+    }
+    let pr = match looked {
         Ok(pr) => pr,
         Err(e) => {
             // GitHub out of reach: as any other wait.
@@ -774,6 +789,8 @@ mod tests {
         unread: bool,
         /// Read after so many looks at it (0: it waits on).
         reads: std::cell::Cell<u32>,
+        /// Whether it is being typed in, look by look (then: it isn't).
+        typed: RefCell<VecDeque<bool>>,
         gone: RefCell<VecDeque<bool>>,
         /// What a newer head commit brings, and how often that was asked.
         brings: RefCell<BTreeMap<String, Brings>>,
@@ -866,6 +883,9 @@ mod tests {
             let n = self.reads.get();
             self.reads.set(n.saturating_sub(1));
             n != 1
+        }
+        fn going_in(&self, _: u64) -> bool {
+            self.typed.borrow_mut().pop_front().unwrap_or(false)
         }
         fn hand_over(&self, link: &Link, _: &Pr, _: u64) {
             self.did.borrow_mut().push(format!("#{} stays with {} in {:?}", link.number, link.to, link.queued));
@@ -1126,6 +1146,30 @@ mod tests {
             let (did, _, _) = of(&waits(), vec![stuck("a1", "dirty"), stuck("a1", "dirty"), Pr { state: state.into(), ..stuck("a1", "dirty") }]);
             assert!(did[0] == "withdraw 7" && did.last().unwrap() == last, "{did:?}");
         }
+        // Typed in at that moment, it can't be taken back: that waits for the next look, whatever GitHub says.
+        for after in [Pr { state: "merged".into(), ..stuck("a1", "dirty") }, stuck("a2", "clean"), Pr { state: "?".into(), ..stuck("a1", "") }] {
+            let w = waits();
+            *w.typed.borrow_mut() = [false, true, true].into();
+            w.brings.borrow_mut().insert("a2".into(), migration());
+            // (A chain that waits for its session's push bears with GitHub's silence; one that waits for GitHub doesn't.)
+            let before = if after.state == "?" { stuck("a2", "unknown") } else { stuck("a1", "dirty") };
+            w.script(1, vec![stuck("a1", "dirty"), before, after.clone()]);
+            let mut chain = Chain::new("m7", "d1", None, "mac", &[stuck("a1", "clean")], 0);
+            let at = |chain: &mut Chain, n: u64| tick(chain, &w, if n < 2 { n * POLL_MS } else { n * RECOMPUTE_MS + POLL_MS });
+            assert_eq!([0, 1, 2, 3].map(|n| at(&mut chain, n)), [0; 4].map(|_| Tick::Later), "{after:?}");
+            assert_eq!((w.did.borrow().len(), chain.links[0].queued), (1, Some(7)), "{after:?}");
+            at(&mut chain, 4);
+            assert_eq!((w.did.borrow()[1].as_str(), chain.links[0].queued), ("withdraw 7", None), "{after:?}");
+        }
+        // The user stops the chain while it is typed in: the same.
+        let w = waits();
+        *w.typed.borrow_mut() = [true].into();
+        w.script(1, vec![stuck("a1", "dirty")]);
+        let mut chain = Chain::new("m7", "d1", None, "mac", &[stuck("a1", "clean")], 0);
+        assert_eq!(tick(&mut chain, &w, 0), Tick::Later);
+        chain.stopped = true;
+        assert_eq!([1, 2].map(|n| tick(&mut chain, &w, n * POLL_MS)), [Tick::Later, Tick::Over]);
+        assert_eq!(w.did.borrow()[1..], ["withdraw 7"]);
         // The user stops the chain: nobody reads later what it asked for. (Read by then, there is nothing to take back.)
         for (reads, did) in [(0, vec!["withdraw 7"]), (1, vec![])] {
             let w = Fake { reads: std::cell::Cell::new(reads), ..waits() };

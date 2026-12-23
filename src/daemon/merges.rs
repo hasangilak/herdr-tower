@@ -357,6 +357,10 @@ impl merges::World for Real {
         self.hands().waits(id)
     }
 
+    fn going_in(&self, id: u64) -> bool {
+        self.hands().going_in(id)
+    }
+
     fn hand_over(&self, link: &merges::Link, pr: &Pr, now: u64) {
         let f = Fix {
             what: link.fix.clone().unwrap_or_default(),

@@ -2535,14 +2535,16 @@ no merge card for as long as that session has it.
   read the message: the card comes and says "its session is busy and hasn't
   read it yet". The message stays in its queue, and whichever comes first has
   the PR: takes the session it up, the card goes by itself, and the hour for
-  its push counts from then.
+  its push counts from then. A message that was typed in and never arrived
+  counts as not read, and isn't sent a second time beside the first.
 - **One card, not two.** Has that session a card of its own with you, no
   second one comes: that card says "Its PR #12 has a conflict, too." Dismiss
   it or put it on hold, and the conflict has its own card. Answer it, and the
   session goes on: its hour counts anew.
 - **"Resolve conflicts"** (`tower pr resolve <pr>`) asks the PR's own
   session. Is that gone, or was it too busy to read the message (which is
-  taken back first; is it reading it that moment, it has it), another one of the space in the PR's repo has it
+  taken back first; is it being typed in that moment, the card goes, and is
+  back soon if the message didn't arrive), another one of the space in the PR's repo has it
   that is free: at its prompt, nothing running or waiting for it, no reviewer
   and no planner. Else a new one is started.
 
