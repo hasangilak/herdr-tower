@@ -2048,7 +2048,10 @@ each chain on a thread of its own with a look every 15 s:
   of the chain is never put back to the user for it. A session that ended
   isn't waited for: is it not there again within three minutes, in another
   terminal, the PR is back. Did it never read the request, that is taken back
-  at once, and asked anew when it is there. The same when it pushed its fix,
+  at once, and asked anew when it is there. One it was asked before your
+  press and hasn't read stands, and nothing more is sent, when it is for the
+  same repair and the same branch; else it is taken back, and the right one
+  is asked. The same when it pushed its fix,
   and its reviewer wants changes to it. A request unread for an hour, as the
   session is busy: the PR is back too, and the request waits on in its queue
   (see "A PR that conflicts"). It is taken back when nobody needs it any

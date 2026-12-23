@@ -309,6 +309,20 @@ impl Real {
         !another && !pr.session.is_empty() && live(&pr.session)
     }
 
+    /// Asked about `pr` before the user pressed, and its session hasn't read that yet: once is
+    /// enough, when it asks for `what` and names the branch it goes into now. Else it is no
+    /// longer true: taken back, and the right one is asked.
+    fn asked_already(&self, pr: &Pr, what: &str) -> Option<u64> {
+        let f = self.prs.get(&pr.key())?.fix.filter(|f| f.to == pr.session)?;
+        let id = f.queued.filter(|id| merges::World::waits(self, *id))?;
+        if f.what == what && f.base == pr.base {
+            return Some(id);
+        }
+        eprintln!("[merges] {}: #{id} asked for something else ({}, into {}), and nobody had read it", pr.key(), f.what, if f.base.is_empty() { "?" } else { &f.base });
+        merges::World::withdraw(self, id);
+        None
+    }
+
     /// The queue and the cards, as `daemon::fixes` asks them.
     fn hands(&self) -> super::fixes::Real {
         super::fixes::Real { sendq: self.sendq.clone(), gh: self.prs.gh().to_path_buf(), decisions: self.decisions.clone() }
@@ -406,6 +420,7 @@ impl merges::World for Real {
             to: link.to.clone(),
             to_name: pr.name.clone(),
             head_asked: link.head_asked.clone(),
+            base: pr.base.clone(),
             asked_ms: link.since_ms,
             tries: 1,
             queued: link.queued,
@@ -428,12 +443,11 @@ impl merges::World for Real {
         super::fixes::ended(&pr.session)
     }
 
-    fn ask(&self, pr: &Pr, text: &str) -> Result<Option<u64>> {
+    fn ask(&self, pr: &Pr, what: &str, text: &str) -> Result<Option<u64>> {
         if !self.its_own_there(pr, &crate::hc::is_live) {
             bail!("its session isn't running");
         }
-        // Asked already, before the user pressed, and it hasn't read that yet: once is enough.
-        if let Some(id) = self.prs.get(&pr.key()).and_then(|p| p.fix).filter(|f| f.to == pr.session).and_then(|f| f.queued).filter(|id| self.waits(*id)) {
+        if let Some(id) = self.asked_already(pr, what) {
             return Ok(Some(id));
         }
         let (added, ..) = self.sendq.add(&pr.session, text, &[])?;
@@ -649,6 +663,31 @@ print("fake gh: " + " ".join(a), file=sys.stderr); sys.exit(1)
         assert!(m.prs.swap_fix(&keys[0], &None, of(7)) && m.prs.swap_fix(&keys[1], &None, of(8)));
         m.world().withdraw(7);
         assert_eq!([0, 1].map(|n| m.prs.get(&keys[n]).unwrap().fix), [None, of(8)]);
+    }
+
+    /// Asked before the press and not read yet: that stands when it asks for just this. Is it another repair,
+    /// or does the PR go into another branch by now, it is taken back first: nobody has two that differ.
+    #[test]
+    fn an_unread_request_stands_only_for_the_same_repair_into_the_same_branch() {
+        for (what, base, stands) in [("conflicts", "dev", true), ("checks", "dev", false), ("conflicts", "main", false), ("conflicts", "", false)] {
+            let (dir, m, keys, _) = card_of_three(&format!("stands-{what}-{base}"), [("a1", "CLEAN"), ("b1", "CLEAN"), ("c1", "CLEAN")]);
+            std::fs::write(dir.join("queue.json"), json!({ "next_id": 9, "items": [{ "id": 7, "session": "t5", "name": "shop", "text": "fix it", "at_ms": 1 }] }).to_string()).unwrap();
+            let m = Merges { sendq: SendQueue::at(dir.join("queue.json")), ..m };
+            let fix = Some(Fix { what: what.into(), base: base.into(), to: "t5".into(), queued: Some(7), ..Default::default() });
+            assert!(m.prs.swap_fix(&keys[0], &None, fix.clone()));
+            let pr = Pr { session: "t5".into(), base: "dev".into(), ..m.prs.get(&keys[0]).unwrap() };
+            assert_eq!(m.world().asked_already(&pr, "conflicts"), stands.then_some(7), "{what} {base}");
+            let left = (m.world().waits(7), m.prs.get(&keys[0]).unwrap().fix);
+            assert_eq!(left, if stands { (true, fix) } else { (false, None) }, "{what} {base}");
+            // Another session's isn't looked at.
+            assert_eq!(m.world().asked_already(&Pr { session: "t6".into(), ..pr.clone() }, "conflicts"), None);
+            // One that a chain asked and left with its session stands as well.
+            let mut link = Chain::new("m1", "d1", None, "mac", std::slice::from_ref(&pr), 0).links.remove(0);
+            (link.fix, link.to, link.queued) = (Some("conflicts".into()), "t5".into(), Some(7));
+            m.world().hand_over(&link, &pr, 0);
+            assert_eq!(m.world().asked_already(&pr, "conflicts"), stands.then_some(7), "{what} {base}: handed over");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// A chain's request is left in the queue, and another session is at its address: the PR knows it, once.

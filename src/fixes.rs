@@ -62,6 +62,9 @@ pub struct Fix {
     pub to_name: String,
     /// Its head commit when asked: a new one is its push.
     pub head_asked: String,
+    /// The branch it went into when asked, as the request names it (empty: not known).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub base: String,
     /// When it was asked (when the notice reached the session, once it waited in its queue).
     pub asked_ms: u64,
     pub tries: u32,

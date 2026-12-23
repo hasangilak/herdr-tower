@@ -506,9 +506,9 @@ pub trait World {
     fn merge(&self, pr: &Pr, sha: &str) -> Result<Pr, Refusal>;
     /// Brings its branch up to date on GitHub (`gh pr update-branch`).
     fn update_branch(&self, pr: &Pr) -> anyhow::Result<()>;
-    /// Hands its session the request to fix it (Err: it has none to ask):
+    /// Hands its session the request to fix `what` (Err: it has none to ask):
     /// the message's id while it waits for the session.
-    fn ask(&self, pr: &Pr, text: &str) -> anyhow::Result<Option<u64>>;
+    fn ask(&self, pr: &Pr, what: &str, text: &str) -> anyhow::Result<Option<u64>>;
     /// Whether that message was still waiting when its session ended.
     fn left_over(&self, id: u64) -> bool;
     /// ... If another session is at `address` now, that one is never asked about `pr`: noted.
@@ -696,7 +696,7 @@ pub fn tick(chain: &mut Chain, w: &dyn World, now: u64) -> Tick {
         }
         Do::Fix(what) => {
             let text = fix_request(&pr, &what, before);
-            let asked = match w.ask(&pr, &text) {
+            let asked = match w.ask(&pr, &what, &text) {
                 Ok(queued) => {
                     (link.to, link.queued, link.gone_ms) = (pr.session.clone(), queued, None);
                     Ok(format!("its session is {}", doing_words(&what, &pr.base)))
@@ -917,7 +917,7 @@ mod tests {
         fn ended(&self, _: &Pr) -> bool {
             self.gone.borrow_mut().pop_front().unwrap_or(false)
         }
-        fn ask(&self, pr: &Pr, text: &str) -> anyhow::Result<Option<u64>> {
+        fn ask(&self, pr: &Pr, _: &str, text: &str) -> anyhow::Result<Option<u64>> {
             let away = self.away.get().min(if self.did.borrow().is_empty() { 0 } else { u32::MAX });
             if self.no_session.contains(&pr.number) || away > 0 {
                 self.away.set(away.saturating_sub(1));

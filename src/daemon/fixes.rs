@@ -436,7 +436,7 @@ fn ask(pr: &Pr, what: &str, tries: u32, quotes: &[(Run, Option<String>)], hands:
     let k = pr.key();
     // (Whoever isn't its own session is told its branch, and to leave the one it is on alone.)
     let text = |own: bool| if what == CHECKS { failed::ask_text(pr, tries, own, quotes) } else { fixes::ask_text(pr, what, tries, &k, own) };
-    let mut fix = Fix { what: what.into(), head_asked: pr.head_sha.clone(), asked_ms: now, tries, ..Default::default() };
+    let mut fix = Fix { what: what.into(), head_asked: pr.head_sha.clone(), base: pr.base.clone(), asked_ms: now, tries, ..Default::default() };
     let space = space_of(pr);
     let told = match whom(pr, hands, pressed) {
         Some((address, name)) => if pressed { hands.tell_again(&address, &text(address == pr.session)) } else { hands.tell(&address, &text(address == pr.session)) }.map(|q| (address, name, q)),
@@ -2212,7 +2212,10 @@ mod tests {
         s.hands.alive = vec!["t5".into(), "t7".into()];
         s.prs.carry_over("t5", "t7", "shop", None);
         tick(&s.prs, &s, 3 * 60_000);
-        assert_eq!((s.prs.get(SHOP).unwrap().fix.unwrap().to.as_str(), s.told()), ("t7", 2));
+        let p = s.prs.get(SHOP).unwrap();
+        let f = p.fix.unwrap();
+        assert_eq!((f.to.as_str(), s.told()), ("t7", 2));
+        assert!(!p.base.is_empty() && f.base == p.base, "the branch its request names");
         // The one that is there now has it itself.
         let s = gone("another-there-its");
         s.prs.carry_over("t5", "t5", "shop-two", None);
