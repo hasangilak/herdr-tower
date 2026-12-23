@@ -1973,15 +1973,17 @@ impl Prs {
         self.stop_for(keys, number)
     }
 
-    /// (The user's own stop is the newer word than a chain's end; never the other way round.)
+    /// (The user's own stop is the newer word than a chain's end; never the other way round.
+    /// Said once more it counts from then: a press put in place just now is older than it.)
     fn stop_for(&self, keys: &[String], behind: &str) -> Vec<String> {
         let now = crate::history::now_ms();
         let stop = |pr: &mut Pr| {
-            if !pr.open() || pr.stopped_ms.is_some() && (pr.stopped_behind.is_empty() || !behind.is_empty()) {
+            if !pr.open() || !behind.is_empty() && pr.stopped_ms.is_some() {
                 return Change::None;
             }
+            let as_before = pr.stopped_ms.is_some() && pr.stopped_behind.is_empty();
             (pr.stopped_ms, pr.stopped_behind) = (Some(now), behind.to_string());
-            Change::Told("update")
+            if as_before { Change::Quiet } else { Change::Told("update") }
         };
         keys.iter().filter(|k| self.change(k, stop).is_some()).cloned().collect()
     }
@@ -2024,11 +2026,15 @@ impl Prs {
         });
     }
 
-    /// The user pressed for `k` again: what they stopped before is over.
-    pub fn press_again(&self, k: &str) {
+    /// The user pressed for `k` again, at `pressed_ms`: what they stopped before that is over.
+    /// (A stop since then is the newer word: it stands.)
+    pub fn press_again(&self, k: &str, pressed_ms: u64) {
         self.change(k, |pr| {
-            pr.stopped_behind.clear();
-            if pr.stopped_ms.take().is_some() { Change::Told("update") } else { Change::None }
+            if pr.stopped_ms.is_none_or(|at| at > pressed_ms) {
+                return Change::None;
+            }
+            (pr.stopped_ms, pr.stopped_behind) = (None, String::new());
+            Change::Told("update")
         });
     }
 
@@ -4319,8 +4325,8 @@ remote:   https://github.com/acme/shop/pull/new/feat/titles", "2026-12-11T10:55:
         assert!(!prs.is_out(&k(1)));
     }
 
-    /// A stop is the time of its first press, only for what can still be merged; and a PR the store
-    /// doesn't know (any more) isn't merged either.
+    /// A stop is told once and only of what can still be merged, and counts from the last time it was said;
+    /// and a PR the store doesn't know (any more) isn't merged either.
     #[test]
     fn a_stop_is_told_once_and_only_of_what_is_open() {
         let gh = fake_gh("stop-once");
@@ -4335,10 +4341,15 @@ remote:   https://github.com/acme/shop/pull/new/feat/titles", "2026-12-11T10:55:
         assert_eq!(prs.stop_merging(&keys), keys[..1]);
         let at = prs.get("o/app#1").unwrap().stopped_ms.unwrap();
         std::thread::sleep(Duration::from_millis(3));
-        assert!(prs.stop_merging(&keys).is_empty());
-        assert_eq!((prs.get("o/app#1").unwrap().stopped_ms, prs.get("o/app#2").unwrap().stopped_ms, told.lock().unwrap().len()), (Some(at), None, 1));
+        assert_eq!(prs.stop_merging(&keys), keys[..1]);
+        let (first, at) = (at, prs.get("o/app#1").unwrap().stopped_ms.unwrap());
+        assert!(at > first);
+        assert_eq!((prs.get("o/app#2").unwrap().stopped_ms, told.lock().unwrap().len()), (None, 1));
         assert_eq!(keys.each_ref().map(|k| prs.stopped(k).err()), [Some("you stopped the merging".into()), None, Some("it went from the store".into())]);
-        keys.iter().for_each(|k| prs.press_again(k));
+        // (A press from before the stop lifts nothing.)
+        keys.iter().for_each(|k| prs.press_again(k, at - 1));
+        assert_eq!((prs.get("o/app#1").unwrap().stopped_ms, told.lock().unwrap().len()), (Some(at), 1));
+        keys.iter().for_each(|k| prs.press_again(k, at));
         assert_eq!((prs.stopped(&keys[0]), told.lock().unwrap().len()), (Ok(()), 2));
     }
 

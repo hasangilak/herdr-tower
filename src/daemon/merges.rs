@@ -214,8 +214,8 @@ impl Merges {
             lock(&self.chains).retain(|c| c.id != chain.id);
             bail!("Not merged: {} was put on hold meanwhile. Press once more when it is to go in.", number(k));
         }
-        // This press is the newer word than a stop before it. (After the chain has them: the tower's own merges leave them to it.)
-        keys.iter().for_each(|k| self.prs.press_again(k));
+        // This press is the newer word than a stop before it, not than one since the chain is there. (After the chain has them: the tower's own merges leave them to it.)
+        keys.iter().for_each(|k| self.prs.press_again(k, pressed));
         // And than a hold before it: the card is on hold no longer.
         self.decisions.pressed(keys, pressed);
         keys.iter().for_each(|k| self.prs.let_go(k, pressed));
@@ -1568,6 +1568,29 @@ print("fake gh: " + " ".join(a), file=sys.stderr); sys.exit(1)
             assert_eq!((merged(&dir, &m), m.decisions.held_merge_prs().len()), (["1", "2", "3"].map(String::from).to_vec(), 0), "{when}: the next press");
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// "Stop merging" while an older stop is lifted for the press: it is the newer word. Nothing is merged, and each PR
+    /// stays the user's until the next press.
+    #[test]
+    fn a_stop_during_the_press_is_the_newer_word() {
+        let (dir, m, keys, shown) = of_three("press-stop");
+        let press = Press { prs: &keys, shown: &shown, now: keys.clone() };
+        m.prs.stop_merging(&keys);
+        thread::sleep(Duration::from_millis(3));
+        // (Once the first one's older stop is lifted, before the next one's.)
+        let (me, once) = (m.clone(), std::sync::atomic::AtomicBool::new(true));
+        as_in_the_daemon(&m, move |pr| {
+            if pr.number == 1 && pr.stopped_ms.is_none() && once.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                me.request("stop", "", &me.decisions.merge_card(), &Press { prs: &[], shown: &Shown::new(), now: vec![] }, "mac").unwrap();
+            }
+        });
+        m.request("start", "", &m.decisions.merge_card(), &press, "mac").unwrap();
+        assert_eq!(merged(&dir, &m), Vec::<String>::new());
+        assert_eq!(keys.iter().map(|k| m.prs.stopped(k)).collect::<Vec<_>>(), vec![Err::<(), _>("you stopped the merging".to_string()); 3]);
+        m.request("start", "", &m.decisions.merge_card(), &press, "mac").unwrap();
+        assert_eq!(merged(&dir, &m), ["1", "2", "3"], "the next press");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Pressed for two of the three on a card on hold: those go in, the card is on hold no longer, and the third stays the user's.

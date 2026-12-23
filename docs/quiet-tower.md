@@ -2146,7 +2146,8 @@ each chain on a thread of its own with a look every 15 s:
   merge` goes out). The PRs it still had to merge stay the user's
   (`stopped_ms` in `prs.json`): the tower merges none of them by itself,
   over a restart too, whatever is pushed or agreed meanwhile, until the user
-  presses to merge them again. The state
+  presses to merge them again. (A press lifts what was said before it: a stop
+  since then stands.) The state
   carries every chain as `merges` (`{id, card, space, by, links: [{key,
   number, base, step: {step, why}, line}], over, stopped}`), the ones that
   ended for an hour.

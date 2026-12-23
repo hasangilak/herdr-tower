@@ -1868,7 +1868,7 @@ mod tests {
         assert_eq!(prscore::auto_path(&pr, true), Path::Yours("you stopped its merge".into()));
         assert!(!calls(&gh).contains("pr merge"), "{}", calls(&gh));
         // Pressed for again (it is what the new "Merge all" does): the tower's again.
-        prs.press_again(&k);
+        prs.press_again(&k, crate::history::now_ms());
         assert!(prs.get(&k).unwrap().stopped_ms.is_none() && prscore::auto_path(&prs.get(&k).unwrap(), true) != Path::Yours("you stopped its merge".into()));
     }
 
