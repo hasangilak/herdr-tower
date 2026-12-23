@@ -2119,6 +2119,9 @@ mod tests {
         hands.no_spaces.store(true, std::sync::atomic::Ordering::SeqCst);
         assert!(reviews.waits().unwrap().contains("spaces can't be read"));
         assert!(reviews.sweep().is_empty() && !reviews.get("o/app#12").unwrap().status.over());
+        // Closed in this moment: the look that knows the spaces again ends its review, not this one.
+        reviews.pr_changed("closed", &crate::prs::Pr { state: "closed".into(), ..prs.get("o/app#12").unwrap() });
+        assert!(!reviews.get("o/app#12").unwrap().status.over());
         hands.no_spaces.store(false, std::sync::atomic::Ordering::SeqCst);
         std::fs::write(base.join("prs.json"), "{").unwrap();
         let blind = Prs::at(base.join("prs.json"), prs.gh().to_path_buf());

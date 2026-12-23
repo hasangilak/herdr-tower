@@ -4847,6 +4847,29 @@ mod tests {
     use super::*;
     use unicode_width::UnicodeWidthStr;
 
+    /// The same dialog, or the session's next one with the same titles: by what could be read of both.
+    #[test]
+    fn a_dialog_read_again_asks_the_same() {
+        let tab = |q: &str, options: &[&str]| Tab { title: "Shed".into(), question: q.into(), options: options.iter().map(|o| Opt { label: o.to_string(), ..Default::default() }).collect(), ..Default::default() };
+        let set = |kind: &str, tabs: &[Tab]| QuestionSet { session: "t5".into(), kind: kind.into(), detail: "touch boats.txt".into(), tabs: tabs.to_vec(), ..Default::default() };
+        let whole = tab("Which boat?", &["The red one", "The blue one"]);
+        for (kind, other, same) in [
+            ("claude-ask", whole.clone(), true),
+            ("claude-ask", tab("", &[]), true),
+            ("claude-ask", tab("Which boat?", &[]), true),
+            ("claude-ask", tab("Which oars?", &[]), false),
+            ("claude-ask", tab("Which oars?", &["The red one", "The blue one"]), false),
+            ("claude-ask", tab("Which boat?", &["The red one", "None"]), false),
+            // (A menu is about the one thing it shows, whatever its question reads like.)
+            ("claude-permission", tab("Make the file?", &["Yes", "No"]), true),
+        ] {
+            let (a, b) = (set(kind, &[whole.clone(), whole.clone()]), set(kind, &[whole.clone(), other.clone()]));
+            assert_eq!((same_dialog(&a, &b), same_dialog(&b, &a)), (same, same), "{kind} {other:?}");
+        }
+        let there = QuestionSet { session: "t6".into(), ..set("claude-ask", std::slice::from_ref(&whole)) };
+        assert!(!same_dialog(&set("claude-ask", std::slice::from_ref(&whole)), &there), "another session's");
+    }
+
     /// A turn end that asks the user outright is theirs, never "asks nothing"
     /// (the eight of 14 Nov's audit, and the Android session's "Want me to do both?").
     /// Whose usage is read hangs on this folder: a process whose environment
