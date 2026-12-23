@@ -1521,9 +1521,18 @@ for **Herdr Core**, because the voice runs in a Herdr terminal.
   queued instructions don't follow). A turn counted by Herdr that ended
   since the last look is a finish, even if nobody saw it working.
 - The send queue (`tower queue`) claims an instruction on disk before it
-  types it, and after a restart checks Herdr's turn count: moved means it
-  went in, so nothing is typed twice. A session that ends parks what waits
-  for it (`retarget` or `cancel`); a machine out of reach is waited for,
+  types it, and counts it as delivered once it is in the session's
+  transcript (`src/daemon/arrived.rs`): what a session shows in place of its
+  input box can take the keys. What didn't arrive is typed again when the
+  session is free, after one more look whether it came late, so nothing is
+  typed twice; after three times it is parked and its tower told. Which
+  transcript a session writes now, Claude Code says itself (its
+  `sessions/<pid>.json`), so this holds for the towers too, which have no
+  hooks. Where no transcript can say (Codex, another machine, a `/command`,
+  a text Claude Code writes down in other words, such as a picture's path),
+  Herdr's word and its turn count do. A session that ends parks what waits
+  for it (`retarget` or `cancel`); reopened in another terminal, it gets
+  that after all, what had reached it left out. A machine out of reach is waited for,
   not given up on. What you type in a session's own terminal is checked
   against what waits for it, and a message your words already cover ("merged
   on dev" before "PR #787 was merged") is not sent. A space's conversation
