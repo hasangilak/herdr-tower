@@ -677,14 +677,14 @@ mod tests {
     /// Hands that end whatever they are asked to, and never touch Herdr.
     struct Easy;
     impl crate::acts::Hands for Easy {
-        fn runs(&self, _: &crate::acts::Opened) -> bool {
-            true
+        fn runs(&self, _: &crate::acts::Opened) -> Option<bool> {
+            Some(true)
         }
         fn dirty(&self, _: &crate::worktrees::Place) -> Option<String> {
             None
         }
-        fn in_space(&self, _: &str) -> Vec<String> {
-            vec!["t1".into()]
+        fn in_space(&self, _: &str) -> Option<Vec<String>> {
+            Some(vec!["t1".into()])
         }
         fn shared(&self, _: &crate::worktrees::Place, _: &[String]) -> Option<String> {
             None

@@ -4,7 +4,7 @@
 //! room, over a restart of the daemon too (`disk.json`).
 
 use crate::disk::{Knows, Limits, Looked, Others, Stretch, Time, Weighed, Working, card, for_card, notes, weights};
-use crate::hc::Lookup;
+use crate::hc::{Lookup, Row};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -89,11 +89,10 @@ impl World for Real {
 /// `rows`: `hc ls` (None: it didn't answer). A row says neither which app a
 /// session is nor which space it is in, so each is looked up whole.
 /// `scratch`: its scratchpads (None: not known).
-fn working(rows: Option<&[Value]>, whole: &dyn Fn(&str) -> Lookup, scratch: &dyn Fn(&Value) -> Option<Vec<String>>) -> (Vec<Working>, bool, bool) {
+fn working(rows: Option<&[Row]>, whole: &dyn Fn(&str) -> Lookup, scratch: &dyn Fn(&Value) -> Option<Vec<String>>) -> (Vec<Working>, bool, bool) {
     let (mut found, mut all, mut known) = (vec![], rows.is_some(), true);
     for row in rows.unwrap_or_default() {
-        let Some(address) = row["address"].as_str() else { continue };
-        let t = match whole(address) {
+        let t = match whole(&row.address) {
             Lookup::Found(t) => t,
             Lookup::Gone => continue,
             Lookup::Unreachable(_) => {
@@ -108,10 +107,10 @@ fn working(rows: Option<&[Value]>, whole: &dyn Fn(&str) -> Lookup, scratch: &dyn
         let scratch = scratch(&t).unwrap_or_default();
         known &= !scratch.is_empty() || app.as_deref() != Some("claude-code");
         found.push(Working {
-            address: address.to_string(),
+            address: row.address.clone(),
             name: crate::hc::spoken_name(&t),
             space: crate::spaces::space_of(&t),
-            cwd: row["cwd"].as_str().unwrap_or("").to_string(),
+            cwd: row.cwd.clone(),
             scratch,
         });
     }
@@ -247,7 +246,7 @@ mod tests {
     /// A row of `hc ls` has no app and no space: the sessions are found all the same.
     #[test]
     fn the_sessions_are_found_from_the_rows_herdr_lists() {
-        let row = |a: &str, agent: &str, cwd: &str| json!({ "address": a, "agent": agent, "cwd": cwd, "state": "live", "status": "idle", "turn": 3, "where": "Shop / menu" });
+        let row = |a: &str, agent: &str, cwd: &str| crate::hc::row(json!({ "address": a, "agent": agent, "cwd": cwd, "state": "live", "status": "idle", "turn": 3, "where": "Shop / menu" }));
         let rows = [row("t5", "claude-code", "/w/shop"), row("t6", "zsh", "/w/shop"), row("t7", "codex", "/w/docs"), row("t8", "claude-code", "/w/shop")];
         let whole = |a: &str| match a {
             "t5" => Lookup::Found(json!({ "address": a, "cwd": "/w/shop", "state": "live", "status": { "app": "claude-code", "state": "idle" }, "labels": { "where": "Shop / menu", "tower.name": "menu" } })),

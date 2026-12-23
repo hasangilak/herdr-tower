@@ -250,8 +250,12 @@ pub struct Real<'a> {
 }
 
 impl Hands for Real<'_> {
-    fn runs(&self, s: &Opened) -> bool {
-        hc::get(&s.address).is_some_and(|t| t["state"] == "live" && crate::acts::same_terminal(s, &t))
+    fn runs(&self, s: &Opened) -> Option<bool> {
+        match hc::lookup(&s.address) {
+            hc::Lookup::Found(t) => Some(t["state"] == "live" && crate::acts::same_terminal(s, &t)),
+            hc::Lookup::Gone => Some(false),
+            hc::Lookup::Unreachable(_) => None,
+        }
     }
 
     fn dirty(&self, place: &Place) -> Option<String> {
@@ -264,14 +268,8 @@ impl Hands for Real<'_> {
         }
     }
 
-    fn in_space(&self, space: &str) -> Vec<String> {
-        let get = |a: &str| hc::get(a);
-        crate::missions::scan(&get, &|_| None)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|s| s.space.trim().eq_ignore_ascii_case(space.trim()))
-            .map(|s| s.address)
-            .collect()
+    fn in_space(&self, space: &str) -> Option<Vec<String>> {
+        crate::missions::in_space(space)
     }
 
     fn shared(&self, place: &Place, mine: &[String]) -> Option<String> {
@@ -297,13 +295,7 @@ impl Hands for Real<'_> {
     }
 
     fn end(&self, address: &str) -> Result<(), String> {
-        let killed = hc::run(&["kill", address]);
-        let _ = hc::run(&["rm", address]);
-        match killed {
-            Ok(o) if o.code == 0 || !hc::is_live(address) => Ok(()),
-            Ok(o) => Err(o.stderr.trim().to_string()),
-            Err(e) => Err(format!("{e:#}")),
-        }
+        hc::end(address)
     }
 
     fn remove(&self, space: Option<&str>, place: &Place) -> Removal {
@@ -354,14 +346,14 @@ mod tests {
     /// Hands that end whatever they are asked to.
     struct Easy;
     impl Hands for Easy {
-        fn runs(&self, _: &Opened) -> bool {
-            true
+        fn runs(&self, _: &Opened) -> Option<bool> {
+            Some(true)
         }
         fn dirty(&self, _: &Place) -> Option<String> {
             None
         }
-        fn in_space(&self, _: &str) -> Vec<String> {
-            vec![]
+        fn in_space(&self, _: &str) -> Option<Vec<String>> {
+            Some(vec![])
         }
         fn shared(&self, _: &Place, _: &[String]) -> Option<String> {
             None

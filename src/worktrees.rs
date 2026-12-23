@@ -811,7 +811,7 @@ pub fn take_back_among(place: &Place, branch_too: bool, terminals: &[serde_json:
     r
 }
 
-/// The live terminal among `terminals` (each as `hc get` or `hc ls` has it)
+/// The live terminal among `terminals` (each as `hc get` has it)
 /// that works in a worktree: it runs in that folder or under it, or was
 /// given it by the tower (its label).
 pub fn who_is_in<'a>(place: &Place, terminals: &'a [Value]) -> Option<&'a Value> {
@@ -909,9 +909,8 @@ pub fn handed_ports() -> BTreeSet<u16> {
     hc::list_on(None)
         .unwrap_or_default()
         .iter()
-        .filter(|t| t["state"].as_str().is_none_or(|s| s == "live"))
-        .filter_map(|t| t["address"].as_str())
-        .filter_map(hc::get)
+        .filter(|t| t.live)
+        .filter_map(hc::Row::whole)
         .filter_map(|t| given(&t).port)
         .collect()
 }
@@ -1130,7 +1129,7 @@ pub(crate) mod tests {
         let made = ensure(&repo, "Bug totals").unwrap().unwrap();
         assert!(made.fresh && made.branch_made);
         // A session working in it after all (Herdr made it late): kept.
-        let late = [serde_json::json!({ "address": "t9", "name": "bug-totals-shop", "cwd": made.place.path })];
+        let late = [serde_json::json!({ "address": "t9", "labels": { "tower.name": "bug-totals-shop" }, "cwd": made.place.path })];
         assert_eq!(take_back_among(&made.place, true, &late), Removal::Kept("bug-totals-shop works in it".into()));
         assert_eq!(take_back_among(&made.place, made.branch_made, &[]), Removal::Removed);
         assert!(!Path::new(&made.place.path).exists(), "its folder is gone");

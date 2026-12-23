@@ -2125,27 +2125,64 @@ fn ack_delay(cfg: &Config) -> Option<Duration> {
 }
 
 /// The session `who` names for a relayed message from `me` in `space`: an
-/// address (here, or `machine/t2`), or the name of a session in that space.
-/// None: nobody it can be (`To do: …`), or `me` itself.
+/// address (here, or `machine/t2`), or the whole name of a session in that
+/// space. None: nobody it can be (`To do: …`), or `me` itself.
 fn relay_target(space: Option<&str>, who: &str, me: &str) -> Option<String> {
     let who = who.trim();
     let address = |w: &str| w.starts_with('t') && w.len() > 1 && w[1..].chars().all(|c| c.is_ascii_alphanumeric());
-    let found = if address(who) || who.split_once('/').is_some_and(|(m, a)| !m.is_empty() && address(a)) {
-        crate::hc::get(who).and_then(|t| t["address"].as_str().map(String::from)).or_else(|| who.contains('/').then(|| who.to_string()))
+    let there = who.split_once('/').is_some_and(|(m, a)| !m.is_empty() && address(a));
+    let found = if there {
+        crate::hc::get(who).and_then(|t| t["address"].as_str().map(String::from)).or_else(|| Some(who.to_string()))
     } else {
-        let list = crate::hc::list_on(None).ok()?;
-        list.iter().find(|t| {
-            let in_space = space.is_none_or(|s| crate::spaces::space_of(t).as_deref() == Some(s));
-            let name = crate::hc::name(t).unwrap_or("");
-            in_space && (name.eq_ignore_ascii_case(who) || crate::hc::spoken_name(t).eq_ignore_ascii_case(who))
-        }).and_then(|t| t["address"].as_str().map(String::from))
+        // (`theme` looks like an address, and Herdr finds a terminal by its name too: only one of this space is meant by a name.)
+        crate::hc::get(who).filter(|t| address(who) && t["address"] == who).map(|_| who.to_string()).or_else(|| named(&crate::hc::list_on(None).ok()?, &crate::hc::Row::whole, space, who))
     };
     found.filter(|a| a != me)
+}
+
+/// The address of the session called `who` in `space`, when it is one alone.
+/// What it is called is in its whole record only (`whole`): a session of a
+/// space has its name as a label. Its own name, letter for letter, not what it
+/// is called for short nor its folder's: a line for the user ("To deploy: run
+/// …") must not reach the session that happens to work in `deploy`.
+fn named(rows: &[crate::hc::Row], whole: &dyn Fn(&crate::hc::Row) -> Option<serde_json::Value>, space: Option<&str>, who: &str) -> Option<String> {
+    let mut fit = rows
+        .iter()
+        // (A plain program takes no message.)
+        .filter(|r| r.live && r.status.is_some() && space.is_none_or(|s| r.space() == Some(s)))
+        .filter(|r| whole(r).is_some_and(|t| crate::hc::name(&t) == Some(who)));
+    let one = fit.next()?;
+    if let Some(two) = fit.next() {
+        eprintln!("[relay] {} and {} are both called {who}: the line to it goes to neither", one.address, two.address);
+        return None;
+    }
+    Some(one.address.clone())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `To menu: …` from a session of a space reaches the one called so
+    /// there: its name is a label, which no row of `hc ls` has.
+    #[test]
+    fn a_line_to_a_session_finds_it_by_its_name_in_its_space() {
+        use serde_json::json;
+        let mut rows = [("t1", "Shop / shop-menu"), ("t2", "Docs / menu"), ("t3", "Shop / prices"), ("t4", ""), ("t5", "Office / menu"), ("t6", "Shop / prices")].map(|(a, w)| crate::hc::row(json!({ "address": a, "agent": "claude-code", "cwd": "/w/deploy", "state": "live", "status": "idle", "where": w })));
+        // (A shell in its tab: no session.)
+        rows[5].status = None;
+        let whole = |r: &crate::hc::Row| {
+            let label = r.place.split(" / ").nth(1)?;
+            Some(json!({ "address": r.address, "cwd": "/w/deploy", "labels": { "where": r.place, "tower.name": label } }))
+        };
+        let to = |space: Option<&str>, who: &str| named(&rows, &whole, space, who);
+        for (who, address) in [("shop-menu", Some("t1")), ("menu", None), ("deploy", None), ("prices", Some("t3")), ("Prices", None), ("To do", None), ("t2", None)] {
+            assert_eq!(to(Some("Shop"), who).as_deref(), address, "{who}");
+        }
+        assert_eq!(to(Some("Docs"), "menu").as_deref(), Some("t2"), "each space has its own");
+        assert_eq!(to(None, "menu"), None, "two are called so: neither is guessed");
+        assert_eq!(named(&rows, &|_| None, Some("Shop"), "prices"), None, "Herdr doesn't answer");
+    }
 
     /// The PRs a revision may give a prediction late: those of its space
     /// that took none, open or merged. Not one closed unmerged, one another
