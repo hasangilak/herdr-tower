@@ -2063,6 +2063,16 @@ impl Book {
         true
     }
 
+    /// The open card `id` has the answers of `set` as it is now, when it is
+    /// the question that stands on it: its first session's (`sync_questions`).
+    pub fn offers(&mut self, id: &str, set: &QuestionSet) {
+        if let Some(d) = self.open.iter_mut().find(|d| d.id == id)
+            && d.sessions.first().is_some_and(|w| w.question_id.as_deref() == Some(&set.id))
+        {
+            d.options = options_of(set);
+        }
+    }
+
     /// The decision answered with the reply to the question set `set`, or
     /// the one that stands for it: the newest.
     pub fn of_question(&self, set: &str) -> Option<&Decision> {

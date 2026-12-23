@@ -1253,7 +1253,9 @@ An answer to a card whose first answer is still on its way into the session is
 the same: a plain `200` for the same words, `409 changed` for others, with a
 `message` that begins with "Not sent: your first answer is still on its way".
 Nothing new was typed. A moment later the card has a new `again`, or is open
-with it, and the new words are among its choices.
+with it, and the new words are among its choices (both in the same state). If
+its question is over by then, no card comes: a note says that neither went in,
+with both.
 
 An answer without `shown_ms` is taken as it comes, so an app that leaves it
 out protects nobody from an answer meant for another card. A merge without
@@ -1530,7 +1532,8 @@ space and in the main queue, muted spaces' left out of the main one as
 their decisions are) showing each card's title, `hold.reason` in quotes,
 who held it and since when, and a "Back to waiting" button (`/unhold`); a
 Hold action on every card that asks for an optional reason (`/hold`);
-"Back from hold: `back.why`" on a card that has `back`; the badge from
+"Back from hold: `back.why`" on a card that has `back` (only `back.why`,
+without those words, when `again` is the very same line); the badge from
 `count` as before (held ones are already out of it); and notification
 rule 5. Without these, an app built before this treats a held decision as
 gone from the queue (rule 4) and doesn't show it, which is safe: it is not

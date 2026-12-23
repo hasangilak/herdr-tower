@@ -1424,7 +1424,7 @@ mod tests {
             let says = || card().again.is_some_and(|a| a.why.starts_with("Your first answer reached boats after all"));
             // (Their words are one tap away.)
             let offers = || card().options.last().is_some_and(|o| o.label == words);
-            crate::daemon::askback::tests::until(|| says() && card().state == crate::decisions::State::Open && offers());
+            crate::daemon::askback::tests::until(|| says() && card().state == crate::decisions::State::Open);
             std::thread::sleep(Duration::from_millis(50));
             assert!(says() && offers(), "page {page}: {:?}", card());
         }

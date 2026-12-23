@@ -193,10 +193,14 @@ fn typed_there(text: &str, from: &[Place], remembers_ms: u64, known: &dyn Fn(&st
 
 /// The whole answer `text` stands at the end of the message `said`, as it
 /// was typed: it went in behind what stood in the input box. (Anywhere else
-/// it may be the user's own words: a "Yes" stands in many.)
+/// it may be the user's own words: a "Yes" stands in many.) One word that
+/// only ends another one, or a number, doesn't: "1" in "fix #31".
 fn ends_with(said: &str, text: &str) -> bool {
-    let text = plain(text);
-    !text.is_empty() && plain(said).ends_with(&text)
+    let (said, text) = (plain(said), plain(text));
+    let Some(before) = said.strip_suffix(&*text).filter(|_| !text.is_empty()) else { return false };
+    let part = |c: char| c.is_alphanumeric() || c == '#';
+    let goes_on = text.starts_with(|c: char| c.is_lowercase() || c.is_numeric()) && before.ends_with(part);
+    !goes_on || text.contains(' ')
 }
 
 /// The message a line of the transcript says a person gave: Claude Code
@@ -521,6 +525,13 @@ mod tests {
         // A short answer behind half a line, or behind one sign; in the middle of a longer message it isn't one.
         assert!(ends_with("and the oarsYes", "Yes") && ends_with(".Yes", "Yes") && ends_with("Yes", "Yes"));
         assert!(!ends_with("Paint it. Yes, but only the first.", "Yes") && !ends_with("Oh yes", "Yes") && !ends_with("Well.", ""));
+        // One word that only ends another one, or a number, is no answer. More than one is.
+        for (said, text) in [("Paint boat 31", "1"), ("Look at #1", "1"), ("Lead them to the casino", "no"), ("Open your eyes", "yes")] {
+            assert!(!ends_with(said, text), "{said:?} {text:?}");
+        }
+        for (said, text) in [("Paint boat 3, 1", "1"), ("Paint the pier. no", "no"), ("and the oarsyes please", "yes please"), ("1", "1")] {
+            assert!(ends_with(said, text), "{said:?} {text:?}");
+        }
     }
 
     /// What Claude Code writes down in other words isn't "not there": nobody

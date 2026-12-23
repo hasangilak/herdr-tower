@@ -1686,8 +1686,7 @@ impl Asks {
     /// answered with, which says `why`, asked anew since `anew`.
     /// `how`: what became of that answer.
     fn shown_again(&self, id: &str, set: Option<&QuestionSet>, why: &str, anew: Option<u64>, how: Reopened) {
-        let asker = || set.map(|s| crate::decisions::Who { question_id: Some(id.into()), ..crate::decisions::Who::new(&s.session, &s.name) });
-        let back = || self.decisions.get().is_some_and(|d| d.answer_back(id, asker(), why, anew, how));
+        let back = || self.decisions.get().is_some_and(|d| d.answer_back(id, set, why, anew, how));
         let there = back();
         self.publish();
         if !there {
@@ -3573,11 +3572,16 @@ impl Asks {
             bail!(Late(format!("already answered: the user answered {}", set.id)));
         }
         if queued {
-            let wait = |i: &mut Inner| drop(i.replies.insert(set.session.clone(), r));
+            let mut before = None;
+            let wait = |i: &mut Inner| before = i.replies.insert(set.session.clone(), r);
             if !by_user {
                 wait(&mut self.inner.lock().unwrap_or_else(|e| e.into_inner()));
             } else if let Some(done) = self.the_one(set, &text, false, wait)? {
                 return Ok(done);
+            }
+            // (One waits for a session at a time: an answer to an earlier question of its own that still did goes back.)
+            if let Some(old) = before.filter(|o| o.set != set.id) {
+                self.not_in(&set.session, &old, "an answer to its next question took its place");
             }
         } else if by_user {
             going = self.type_in(&set.session, r, text.clone(), t.as_ref(), false)?;

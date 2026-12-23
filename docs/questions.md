@@ -232,13 +232,15 @@ after 8 seconds:
   when the user gives the same answer in the session's own terminal;
 - no card comes back when the whole answer stands at the end of a longer
   message: it went in behind something that stood in the input box already
-  (half a line, a stray key), and counts as in. The record says so;
+  (half a line, a stray key), and counts as in. The record says so. (One
+  word that only ends another one, or a number, isn't it: "1" in "#31");
 - none comes back either when its question is over for another reason: the
   user typed there themselves, the session asks something else by now, or it
-  has ended. The record has a line on it. An answer that waited for the
-  turn's end and couldn't be typed then, or wasn't taken, comes back to the
-  user in words all the same ("Your reply to … didn't go in"): no card says
-  so. A line counts as typed by the user only when that is sure.
+  has ended. No card says so then, so the user has their words back in a note
+  ("Your reply to … didn't go in: …"), once, and the record has a line. The
+  words of another answer they gave meanwhile stand in it as well. The same
+  holds for an answer that waited for the turn's end and couldn't be typed
+  then. A line counts as typed by the user only when that is sure.
   With a doubt their card comes back: a line that still waits in the
   session's queue, one that waited there since before the answer, or one
   from before the tower last started;
@@ -253,10 +255,14 @@ typed and that the session didn't take is a lost answer like any other.
 
 One answer to a question goes in at a time. While the first is being typed
 and looked for, also right after a restart, a second one isn't typed. The
-same words count as answered. Other words are refused as `changed` ("Not
-sent: your first answer is still on its way into …") and are among the card's
-choices as soon as it is known what became of the first. After three minutes
-the first one holds nothing up any more.
+same words count as answered; when the first then fails before anything was
+typed, the card says so, as whoever sent the second reads no error. Other
+words are refused as `changed` ("Not sent: your first answer is still on its
+way into …") and are among the card's choices in the moment it is open again,
+as soon as it is known what became of the first. After three minutes the
+first one holds nothing up any more. (`changed` comes only while the first is
+being typed, or after a restart. While it is looked for, the card is answered:
+another answer is refused as `answered`, and its words aren't kept.)
 
 A question the user's answer to went in is theirs, also while its card is open
 again: the word of a tower that was asked first isn't typed over it and
