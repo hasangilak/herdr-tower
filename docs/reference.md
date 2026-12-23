@@ -1149,9 +1149,10 @@ isn't one.
   anew only now and then, and a model's limit ("You've reached your Fable
   limit for this week") isn't among what the tower reads there, so a limit
   reset can go unnoticed. Then say so: `tower failover clear default`
-  brings that account back at once, `tower failover clear` every one. New
-  sessions start on it again, the sessions waiting for it go
-  on at once, and the card goes when nothing waits. What cca recorded as
+  brings that account back at once, `tower failover clear` every one (while
+  the accounts mod doesn't answer, only those the tower itself found out of
+  usage, and it says so). New sessions start on it again, the sessions
+  waiting for it go on at once, and the card goes when nothing waits. What cca recorded as
   spent then, and the window the limit named, read as not known ("–") and
   don't hold it out until they reset or that window hits its limit again
   (`cca ls` itself still shows the old percent). Sessions moved off it stay
