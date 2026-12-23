@@ -235,7 +235,10 @@ after 8 seconds:
   (half a line, a stray key), and counts as in. The record says so;
 - none comes back either when its question is over for another reason: the
   user typed there themselves, the session asks something else by now, or it
-  has ended. The record has a line on it. A line counts as typed by the user only when that is sure.
+  has ended. The record has a line on it. An answer that waited for the
+  turn's end and couldn't be typed then, or wasn't taken, comes back to the
+  user in words all the same ("Your reply to … didn't go in"): no card says
+  so. A line counts as typed by the user only when that is sure.
   With a doubt their card comes back: a line that still waits in the
   session's queue, one that waited there since before the answer, or one
   from before the tower last started;

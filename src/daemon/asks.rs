@@ -7140,9 +7140,12 @@ pub(super) mod tests {
         a.take_back(&q.id, &Word::Tap).unwrap();
         a.seen("t5", &free(5), &idle);
         assert!(seen.lock().unwrap().is_empty(), "{:?}", seen.lock().unwrap());
-        let (a, seen) = watched(true);
+        // (It is looked for all the same once typing failed, and isn't there either.)
+        let (mut a, seen) = watched(true);
+        a.arrivals.there = Arc::new(|_: &str, _: &str, _: &[super::super::arrived::Place]| Ok(Some(false)));
         answered_at_work(&a, "t5", words, true);
         a.seen("t5", &free(5), &idle);
+        std::thread::sleep(std::time::Duration::from_millis(100));
         assert!(seen.lock().unwrap().is_empty(), "{:?}", seen.lock().unwrap());
         // The tower's own answer is nobody's request.
         let (a, seen) = watched(false);

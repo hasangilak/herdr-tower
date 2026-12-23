@@ -1422,10 +1422,11 @@ mod tests {
             assert_eq!(r.post(&at(&id, &set), &answer(words)).0, 200, "page {page}: it is read first");
             let card = || r.tower.decisions.get(&id).unwrap();
             let says = || card().again.is_some_and(|a| a.why.starts_with("Your first answer reached boats after all"));
-            crate::daemon::askback::tests::until(|| says() && card().state == crate::decisions::State::Open);
+            // (Their words are one tap away.)
+            let offers = || card().options.last().is_some_and(|o| o.label == words);
+            crate::daemon::askback::tests::until(|| says() && card().state == crate::decisions::State::Open && offers());
             std::thread::sleep(Duration::from_millis(50));
-            assert!(says(), "page {page}: {:?}", card().again);
-            assert_eq!(card().options.last().unwrap().label, words, "page {page}: their words are one tap away");
+            assert!(says() && offers(), "page {page}: {:?}", card());
         }
     }
 
