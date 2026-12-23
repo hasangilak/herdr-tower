@@ -1555,6 +1555,13 @@ impl Asks {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).replies.contains_key(address)
     }
 
+    /// An answer is on its way into this session: it waits for that, it is typed this moment, or it is still looked
+    /// for there. (Nothing restarts the session meanwhile, `restart`.)
+    pub fn answer_on_its_way(&self, address: &str) -> bool {
+        let i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        i.replies.contains_key(address) || i.taken.contains_key(address) || i.goes_into(address, crate::history::now_ms())
+    }
+
     /// The session waits for the user to act (an open wait card: `waiting`).
     pub fn waits_on(&self, address: &str) -> bool {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).sets.iter().any(|s| s.session == address && questions::is_wait(&s.reason))
@@ -1865,8 +1872,8 @@ impl Asks {
 
     /// Whether a reply waits for `address` that `due_reply` would take now.
     fn reply_goes(&self, address: &str, status: &SessionStatus, turn: Option<u64>, created_ms: Option<u64>, since: Option<u64>, now_ms: u64) -> bool {
-        let i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        i.replies.get(address).is_some_and(|r| r.due(status, turn, created_ms, since, now_ms) == Due::Now)
+        let due = |r: &Reply| r.due(status, turn, created_ms, since, now_ms) == Due::Now;
+        !super::restart::holds(address) && self.inner.lock().unwrap_or_else(|e| e.into_inner()).replies.get(address).is_some_and(due)
     }
 
     /// A reply waiting for `address`, taken when it may go in now (`status`
@@ -1874,6 +1881,10 @@ impl Asks {
     /// another terminal is at its address now), the session moved on without
     /// it, or it is too old: logged, and whose answer it was hears so (`not_in`).
     fn due_reply(&self, address: &str, status: &SessionStatus, turn: Option<u64>, created_ms: Option<u64>, since: Option<u64>, now_ms: u64) -> Option<Reply> {
+        // Being restarted on an update: it goes in afterwards.
+        if super::restart::holds(address) {
+            return None;
+        }
         let (taken, dropped) = {
             let mut i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let why = match i.replies.get(address)?.due(status, turn, created_ms, since, now_ms) {
@@ -4047,6 +4058,8 @@ impl Asks {
     fn reply_to(&self, set: &QuestionSet, answers: &[Answer], by_user: bool, t: Option<Value>) -> Result<QuestionSet> {
         let text = questions::compose_reply(set, answers)?;
         let status = t.as_ref().map_or(SessionStatus::Gone, hc::status_live);
+        // Being restarted on an update (it reports nothing for a moment): the answer waits for that.
+        let status = if super::restart::holds(&set.session) && !status.ended() { SessionStatus::Working } else { status };
         let mut queued = !status.ready();
         if queued && (status.ended() || status == SessionStatus::Starting) {
             self.close_where(&set.session, |s| s.id == set.id, |_| CloseWhy::SessionGone, true);
@@ -8204,6 +8217,33 @@ pub(super) mod tests {
         let answer = [Answer { tab: 0, choice: json!({ "options": [], "other": words }), attachments: vec![] }];
         a.reply_to(&a.get(&q.id).unwrap(), &answer, true, Some(free(4))).unwrap();
         assert_eq!(seen.lock().unwrap()[1..], [format!("t5 works on: {words}")]);
+    }
+
+    /// The user answers a session that is being restarted on a Claude Code
+    /// update: it isn't typed into it now, nor lost; it goes in afterwards.
+    #[test]
+    fn an_answer_to_a_session_that_is_restarted_goes_in_afterwards() {
+        use super::super::restart::hold_in_test;
+        let (mut a, _) = asks();
+        let typed: Arc<Mutex<Vec<String>>> = Arc::default();
+        let t = typed.clone();
+        a.types = Arc::new(move |_: &str, text: &str| {
+            t.lock().unwrap().push(text.into());
+            Ok(())
+        });
+        let answer = [Answer { tab: 0, choice: json!({ "options": [], "other": "Yes, both." }), attachments: vec![] }];
+        for (at, state) in [("ra1", json!({ "state": "idle" })), ("ra2", Value::Null)] {
+            hold_in_test(at, true);
+            let q = a.asked_after(text_q(at, "shop"), true);
+            let now = json!({ "terminal_id": "x", "state": "live", "status": state, "turn": 4, "created_ms": 1 });
+            assert_eq!(a.reply_to(&a.get(&q.id).unwrap(), &answer, true, Some(now)).unwrap().state.phase, Phase::Queued, "{at}");
+            let free = json!({ "terminal_id": "x", "state": "live", "status": { "state": "idle" }, "turn": 4, "created_ms": 1, "status_ms": crate::history::now_ms() });
+            a.seen(at, &free, &SessionStatus::Idle);
+            assert!(typed.lock().unwrap().is_empty() && a.answer_waits(at), "{at}");
+            hold_in_test(at, false);
+            a.seen(at, &free, &SessionStatus::Idle);
+            assert!(std::mem::take(&mut *typed.lock().unwrap())[0].contains("Yes, both."), "{at}");
+        }
     }
 
     /// The turn ends in the moment the answer is taken back: it goes in, or

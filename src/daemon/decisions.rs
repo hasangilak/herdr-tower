@@ -764,6 +764,12 @@ impl Decisions {
         })
     }
 
+    /// The user is asked something about the session at `address`: an open
+    /// decision names it. (Not a merge: that waits for nothing in its terminal.)
+    pub fn asks_about(&self, address: &str) -> bool {
+        lock(&self.book).open.iter().any(|d| d.kind != decisions::Kind::Merge && d.sessions.iter().any(|w| w.address == address))
+    }
+
     /// The open decisions that stand for a question set.
     pub fn for_question(&self, set: &str) -> Vec<String> {
         lock(&self.book)
@@ -1489,6 +1495,14 @@ impl Decisions {
     /// Whether that card is open (on hold too).
     pub fn unread_card_open(&self, file: &str) -> bool {
         lock(&self.book).open.iter().any(|d| d.key.strip_prefix(decisions::UNREAD_KEY) == Some(file))
+    }
+
+    /// The card for a session that isn't as it was after its restart on a
+    /// Claude Code update (`super::restart`), by its conversation (None: an
+    /// open one stops). Its id, and whether the user is told now.
+    pub fn offer_restart(&self, conversation: &str, card: Option<crate::failover::Card>) -> Option<(String, bool)> {
+        let key = format!("{}{conversation}", decisions::RESTART_KEY);
+        self.offer_own(&key, card, "restart", "a session's Claude Code update didn't go as it should", |b, c, now| b.restarted_wrong(conversation, c, now))
     }
 
     /// "Always do this?" (`crate::standing`) for a kind of question: its

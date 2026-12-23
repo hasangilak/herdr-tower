@@ -307,6 +307,35 @@ impl Reopen {
     }
 }
 
+/// Resumes the conversation of one session that isn't lost to a restart of
+/// Herdr: in its own terminal when a shell stands there, else in a tab of
+/// its space. Where it is now. (What waited for it doesn't follow it there:
+/// the caller holds the new terminal first.)
+pub(super) fn resume_one(k: &Kept) -> Result<String> {
+    use crate::reopen::Hands;
+    let cca = crate::accounts::cca_bin().map(|p| p.to_string_lossy().into_owned());
+    let default_account = crate::accounts::list().ok().and_then(|l| crate::accounts::default_of(&l));
+    if crate::hc::get(&k.address).is_some_and(|t| reopen::kept_shell(&t)) {
+        let argv = reopen::resume_argv(k, cca.as_deref(), default_account.as_deref(), crate::config::todo_tools()).context("the tower can't resume it")?;
+        Real.type_line(&k.address, &crate::failover::resume_line(&k.cwd, &argv))?;
+        return Ok(k.address.clone());
+    }
+    if k.space.is_empty() {
+        bail!("its terminal is gone, and it was in no space");
+    }
+    let (windows, shown) = crate::spaces::windows_shown_open().context("Herdr's window doesn't answer")?;
+    let steps = reopen::plan(&[k], &windows, &Default::default(), &|a| crate::hc::get(a), &|p| Path::new(p).exists(), cca.as_deref(), default_account.as_deref(), crate::config::todo_tools());
+    let done = reopen::run(steps, &Real).pop().context("nothing was resumed")?;
+    // The window shows what it showed.
+    if let Some(w) = shown {
+        let _ = std::process::Command::new(crate::config::herdr_app_bin()).args(["do", "space.select", "--id", &w.id]).stdin(std::process::Stdio::null()).output();
+    }
+    if done.how == "failed" {
+        bail!("{}", done.why);
+    }
+    Ok(done.address)
+}
+
 /// Herdr, for real: `hc send` into a kept shell, `herdr-app do tab.new` / `space.new`.
 struct Real;
 

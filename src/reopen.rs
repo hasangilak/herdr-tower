@@ -147,14 +147,14 @@ fn label(t: &Value, key: &str) -> Option<String> {
 }
 
 /// "space / tab" → the tab.
-fn tab_of(t: &Value) -> String {
+pub fn tab_of(t: &Value) -> String {
     let place = t["labels"]["where"].as_str().or_else(|| t["where"].as_str()).unwrap_or("");
     place.split_once(" / ").map(|(_, tab)| tab.trim().to_string()).unwrap_or_default()
 }
 
 /// The tower's own labels on a terminal, to carry over (not its session:
 /// a resumed one labels itself; not the test mark, which `test` says).
-fn tower_labels(t: &Value) -> BTreeMap<String, String> {
+pub fn tower_labels(t: &Value) -> BTreeMap<String, String> {
     t["labels"]
         .as_object()
         .into_iter()

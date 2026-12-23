@@ -517,6 +517,11 @@ fn own_side(screen: &str) -> std::borrow::Cow<'_, str> {
     rows.iter().zip(edge).map(|(l, e)| e.map_or(*l, |e| l[..e].trim_end())).collect::<Vec<_>>().join("\n").into()
 }
 
+/// A side column (a mod's panel) stands beside the chat on `screen`.
+pub fn has_side(screen: &str) -> bool {
+    matches!(own_side(screen), std::borrow::Cow::Owned(_))
+}
+
 /// What dialog the screen shows, if any it knows.
 pub fn parse_screen(screen: &str) -> Option<Screen> {
     let screen = own_side(screen);
@@ -722,6 +727,14 @@ pub fn transcript_of(pid: u32) -> Option<String> {
     let start = bytes.len().saturating_sub(2 * 1024 * 1024);
     let tail = String::from_utf8_lossy(&bytes[start..]).into_owned();
     Some(tail.split_once('\n').map(|(_, rest)| rest.to_string()).filter(|_| start > 0).unwrap_or(tail))
+}
+
+/// What the `claude` running as `pid` writes down of its session
+/// (`sessions/<pid>.json` in its config folder): `sessionId`, `name`,
+/// `version`, `status`.
+pub fn session_file_of(pid: u32) -> Option<Value> {
+    let roots = config_dir_of(pid).into_iter().chain([dirs::home_dir()?.join(".claude")]);
+    roots.filter_map(|r| std::fs::read_to_string(r.join("sessions").join(format!("{pid}.json"))).ok()).find_map(|t| serde_json::from_str(&t).ok())
 }
 
 /// A process's command and its environment, as `ps` shows them.
@@ -1611,11 +1624,33 @@ pub fn brain_note(set: &QuestionSet) -> String {
 
 // ---- questions asked in plain text, at the end of a turn ----
 
+/// A transcript row that is no part of the conversation: a command of a
+/// restart on an update (`/effort`, `/restart`) with what it printed, or the
+/// "No response requested." Claude Code writes for a conversation it resumed.
+/// It starts no turn, and says nothing. (Any other command may be a prompt, a
+/// skill or a `/goal`: those start a turn.)
+pub fn own_command(row: &Value) -> bool {
+    let c = &row["message"]["content"];
+    let text = || c.as_str().or_else(|| c.as_array()?.iter().find_map(|b| b["text"].as_str())).unwrap_or("").trim_start().to_string();
+    match row["type"].as_str() {
+        Some("user") => {
+            let t = text();
+            let name = t.strip_prefix("<command-name>/").and_then(|t| t.split('<').next());
+            t.starts_with("<local-command-") || (row["rowSource"] == "local" && matches!(name, Some("effort" | "restart" | "update")))
+        }
+        Some("assistant") => row["message"]["model"] == "<synthetic>" && text().trim_end() == "No response requested.",
+        _ => false,
+    }
+}
+
 /// The last thing the assistant wrote in a Claude Code transcript (JSONL).
 pub fn last_assistant_text(jsonl: &str) -> Option<String> {
     let mut last: Option<String> = None;
     for line in jsonl.lines() {
         let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        if own_command(&v) {
+            continue;
+        }
         match v["type"].as_str() {
             Some("assistant") => {
                 for b in v["message"]["content"].as_array().into_iter().flatten() {
@@ -4911,7 +4946,7 @@ pub fn picked_line(set: &QuestionSet) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use unicode_width::UnicodeWidthStr;
 
@@ -6112,6 +6147,49 @@ mod tests {
             let text = m["text"].as_str().unwrap();
             assert_eq!(looks_like_question(text), m["asks"].as_bool().unwrap(), "{text}");
         }
+    }
+
+    /// What Claude Code writes when the tower restarts a session on an update
+    /// (`crate::restart`): `/effort status`, `/restart`, and the answer to
+    /// nothing a resumed conversation gets. Nobody asked anything.
+    pub(crate) fn rows_of_a_restart() -> Vec<String> {
+        let typed = |t: &str| json!({"type": "user", "rowSource": "local", "message": {"role": "user", "content": t}}).to_string();
+        let caveat = json!({"type": "user", "isMeta": true, "rowSource": "harness", "message": {"role": "user", "content": "<local-command-caveat>The command below was run directly.</local-command-caveat>"}}).to_string();
+        let name = |c: &str, args: &str| format!("<command-name>/{c}</command-name>\n            <command-message>{c}</command-message>\n            <command-args>{args}</command-args>");
+        let system = |t: &str| json!({"type": "system", "subtype": "local_command", "content": t}).to_string();
+        vec![
+            caveat.clone(),
+            typed(&name("effort", "status")),
+            typed("<local-command-stdout>Current effort level: high (Thorough) · Ultracode on</local-command-stdout>"),
+            system(&name("restart", "")),
+            system("<local-command-stdout>Successfully updated from 9.0.1 to version 9.0.2</local-command-stdout>"),
+            json!({"type": "assistant", "message": {"model": "<synthetic>", "content": [{"type": "text", "text": "No response requested."}]}}).to_string(),
+            caveat,
+            typed(&name("effort", "ultracode")),
+            typed("<local-command-stdout>Ultracode on (this session only): dynamic workflows on every task. Effort stays high.</local-command-stdout>"),
+        ]
+    }
+
+    /// `/goal …` typed at the prompt, whose turn begins with it.
+    pub(crate) fn rows_of_a_goal() -> Vec<String> {
+        let typed = |t: &str| json!({"type": "user", "rowSource": "local", "timestamp": "2026-01-05T10:05:00.000Z", "message": {"role": "user", "content": t}}).to_string();
+        vec![
+            typed("<command-name>/goal</command-name>\n            <command-message>goal</command-message>\n            <command-args>all tests pass</command-args>"),
+            typed("<local-command-stdout>Goal set: all tests pass</local-command-stdout>"),
+        ]
+    }
+
+    #[test]
+    fn a_restart_on_an_update_is_no_turn_and_says_nothing() {
+        let said = json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "Done. Shall I push it?"}]}}).to_string();
+        let mut rows = vec![json!({"type": "user", "message": {"content": "fix it"}}).to_string(), said];
+        rows.extend(rows_of_a_restart());
+        assert_eq!(last_assistant_text(&rows.join("\n")).as_deref(), Some("Done. Shall I push it?"));
+        // One that begins a turn is written the same way, and does.
+        assert_eq!(last_assistant_text(&[rows.clone(), rows_of_a_goal()].concat().join("\n")), None);
+        // A command that is a prompt (a skill) still starts a turn.
+        rows.push(json!({"type": "user", "message": {"content": "<command-message>commit</command-message>\n<command-name>/commit</command-name>"}}).to_string());
+        assert_eq!(last_assistant_text(&rows.join("\n")), None);
     }
 
     #[test]

@@ -30,6 +30,7 @@ pub mod progress;
 pub mod queue;
 pub mod releases;
 pub mod reopen;
+mod restart;
 pub mod reviews;
 pub mod running;
 pub mod sendq;
@@ -188,6 +189,8 @@ pub fn run() -> Result<()> {
     let ears = mic::start(cfg.mode.clone(), cfg.input_device.clone(), cfg.vad.clone(), shared.clone(), mouth.clone(), utt_tx)?;
     hotkey::start(&cfg.talk_key, ears.clone(), shared.clone(), mouth.clone());
     let watches = watch::Watches::default();
+    // Before anything looks at the sessions: those in the middle of a restart are held.
+    restart::hold_again();
     watch::start(shared.clone(), mouth.clone(), cfg.alerts.clone(), watches.clone(), asks.clone(), decisions.clone());
     {
         let asks = asks.clone();
@@ -383,6 +386,8 @@ pub fn run() -> Result<()> {
     disk::start(decisions.clone());
     // Claude Code updates: what of each may touch what the tower reads, on one card per version.
     claude_code::start(decisions.clone());
+    // And the sessions that wait for a restart on one: restarted while they are idle, ultracode on again.
+    restart::start(decisions.clone(), asks.clone(), sendq.clone());
     // A session or a tower at its Claude account's usage limit, moved to the next account with usage.
     let failover = failover::Failover::open(decisions.clone(), sendq.clone());
     failover.start();

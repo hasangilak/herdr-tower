@@ -356,7 +356,7 @@ fn stopped_in(jsonl: &str) -> Option<Call> {
         let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
         let content = &v["message"]["content"];
         // The next prompt: another turn.
-        if v["type"] == "user" && v["isMeta"] != true && (content.is_string() || content.as_array().is_some_and(|a| a.iter().any(|b| b["type"] == "text"))) {
+        if v["type"] == "user" && v["isMeta"] != true && !crate::questions::own_command(&v) && (content.is_string() || content.as_array().is_some_and(|a| a.iter().any(|b| b["type"] == "text"))) {
             last = None;
         }
         for c in content.as_array().into_iter().flatten() {
@@ -557,6 +557,8 @@ mod tests {
         let stopped = |more: &[String]| stopped_in(&[&[first.clone(), became("a", 5, None)], more].concat().join("\n"));
         let call = stopped(&[says.clone()]).unwrap();
         assert_eq!((call.command.as_str(), call.what.as_str(), call.dir.as_str()), ("rm -rf out", "Clear the output", "/w"));
+        // Restarted on an update since: that is no turn.
+        assert!(stopped(&[vec![says.clone()], crate::questions::tests::rows_of_a_restart()].concat()).is_some());
         // It went on with another call; or that was an earlier turn.
         assert!(stopped(&[line("m2", "/w", &bash("b", "ls", "")), became("b", 8, Some("done")), says.clone()]).is_none());
         assert!(stopped(&[says.clone(), r#"{"type":"user","message":{"content":"Go on"}}"#.into(), says.clone()]).is_none());

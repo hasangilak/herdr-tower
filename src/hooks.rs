@@ -475,7 +475,7 @@ fn last_prompt(path: &str) -> Option<String> {
     let mut last = None;
     for line in data.lines() {
         let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
-        if v["type"] != "user" || v["isMeta"] == true {
+        if v["type"] != "user" || v["isMeta"] == true || crate::questions::own_command(&v) {
             continue;
         }
         let c = &v["message"]["content"];
@@ -495,6 +495,9 @@ fn last_assistant_text(path: &str) -> Option<String> {
     let mut last = None;
     for line in data.lines() {
         let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        if crate::questions::own_command(&v) {
+            continue;
+        }
         match v["type"].as_str() {
             Some("assistant") => {
                 if let Some(blocks) = v["message"]["content"].as_array() {
@@ -533,6 +536,23 @@ mod tests {
         let (ppid, name) = parent_of(std::process::id()).unwrap();
         assert_eq!(ppid, std::os::unix::process::parent_id());
         assert!(!name.is_empty());
+    }
+
+    #[test]
+    fn a_restart_on_an_update_is_no_prompt_and_no_answer() {
+        let f = std::env::temp_dir().join(format!("tower-hooks-restart-{}.jsonl", crate::history::now_ms()));
+        let mut rows = vec![
+            json!({"type": "user", "message": {"content": "fix it"}}).to_string(),
+            json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "Fixed."}]}}).to_string(),
+        ];
+        rows.extend(crate::questions::tests::rows_of_a_restart());
+        std::fs::write(&f, rows.join("\n")).unwrap();
+        let path = f.to_string_lossy();
+        assert_eq!((last_prompt(&path).as_deref(), last_assistant_text(&path).as_deref()), (Some("fix it"), Some("Fixed.")));
+        // `/goal …` is written the same way, and is one.
+        std::fs::write(&f, [rows, crate::questions::tests::rows_of_a_goal()].concat().join("\n")).unwrap();
+        assert!(last_prompt(&path).is_some_and(|p| p.contains("all tests pass")));
+        let _ = std::fs::remove_file(&f);
     }
 
     #[test]

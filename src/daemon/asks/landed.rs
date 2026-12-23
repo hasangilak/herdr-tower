@@ -287,12 +287,17 @@ pub(super) enum Went {
 }
 
 /// Not a key of an answer went, by the error it came to: a side question's panel is open there (from a phone nobody
-/// can close it), or its session began to work just then. (Never of one that was typed once: `until_in`.)
+/// can close it), or its session began to work, or to be restarted, just then. (Never of one that was typed once: `until_in`.)
 fn not_a_key(e: &anyhow::Error) -> bool {
     e.is::<crate::daemon::aside::InTheWay>() || e.is::<AtWork>()
 }
 
 impl Inner {
+    /// An answer is typed into `address` this moment, or isn't known to be in yet.
+    pub(super) fn goes_into(&self, address: &str, now: u64) -> bool {
+        self.going.iter().any(|g| g.session == address && (g.typing || g.goes_in(now)))
+    }
+
     /// The answer that waits for `address`, or that waited and is typed this moment.
     pub(super) fn on_its_way(&self, address: &str) -> Option<Reply> {
         let typed = || self.going.iter().find(|g| g.session == address && g.typing && !g.beside).map(|g| &g.reply);
@@ -409,6 +414,22 @@ impl Asks {
         Ok(Some(Went::Waits))
     }
 
+    /// For the tests of what waits for an answer: one was typed into `address` a moment ago, and is looked for.
+    #[cfg(test)]
+    pub fn goes_in_test(&self, address: &str) {
+        let (now, set) = (crate::history::now_ms(), QuestionSet { id: "q-goes-in".into(), session: address.into(), ..Default::default() });
+        self.keep_going(Going::new(address, Reply::to(&set, "Yes.", None, &SessionStatus::Idle, true, now), "Yes.".into(), now));
+    }
+
+    /// Types `typed` into `address`, unless a restart of it on an update began since that was looked at. (Each says
+    /// first what it does and looks for the other then: the restart for an answer on its way, this for a restart.)
+    fn types_in(&self, address: &str, typed: &str) -> Result<()> {
+        if crate::daemon::restart::holds(address) {
+            return Err(AtWork(address.into()).into());
+        }
+        (self.types)(address, typed)
+    }
+
     /// Types the user's answer `r` into its session (`typed`: its words
     /// there; `t`: its terminal; `waited`: for its session's turn to end).
     /// It is looked for next (`look_first`), once its card says that it is
@@ -438,7 +459,7 @@ impl Asks {
         if one?.is_some() {
             return Ok(Went::Not);
         }
-        let went = (self.types)(address, &typed);
+        let went = self.types_in(address, &typed);
         self.is_typed(&g);
         let Err(e) = went else { return Ok(Went::In(Some(g))) };
         if not_a_key(&e)
@@ -493,7 +514,7 @@ impl Asks {
         if !free {
             return Ok(Went::Not);
         }
-        let Err(e) = (self.types)(address, typed) else { return Ok(Went::In(None)) };
+        let Err(e) = self.types_in(address, typed) else { return Ok(Went::In(None)) };
         if not_a_key(&e)
             && let Some(went) = self.back_to_wait(&g, waited, None)?
         {
@@ -2359,6 +2380,83 @@ mod tests {
         until(|| next.requests.lock().unwrap().len() == 1 && next.a.waits_for_another(&q.id));
         nap(100);
         assert_eq!((next.a.get(&q.id).unwrap().state.phase, next.typed.lock().unwrap().len()), (Phase::Open, 0));
+    }
+
+    /// The session is restarted on an update while it rests. An answer on its way there holds that off for as long
+    /// as nobody knows that it is in; one that waits, too. Once it is in, or its card is open again, it doesn't.
+    #[test]
+    fn a_restart_waits_for_an_answer_on_its_way() {
+        for (n, comes) in [true, false].into_iter().enumerate() {
+            for towers in [false, true] {
+                let what = format!("comes {comes}, the tower's own {towers}");
+                let there = says(&[None]);
+                let mut s = shed(&there);
+                let at = format!("tw-land31{n}{towers}");
+                let (q, _) = s.asked(&at);
+                // Seen as it is typed: nothing waits for the turn to end, and yet something is on its way.
+                let (seen, me) = (Arc::new(Mutex::new(vec![])), Arc::new(Mutex::new(None::<Asks>)));
+                let (n, m, a, said) = (seen.clone(), me.clone(), at.clone(), there.clone());
+                s.a.types = Arc::new(move |_: &str, _: &str| {
+                    let asks = m.lock().unwrap().clone().unwrap();
+                    n.lock().unwrap().push((asks.answer_waits(&a), asks.answer_on_its_way(&a)));
+                    // (From here on its transcript is read: not there yet.)
+                    *said.lock().unwrap() = vec![Some(false)];
+                    Ok(())
+                });
+                s.a.arrivals.within = Duration::from_millis(400);
+                *me.lock().unwrap() = Some(s.a.clone());
+                assert!(!s.a.answer_on_its_way(&at), "{what}");
+                let free = json!({ "terminal_id": "x", "state": "live", "status": { "state": "idle" }, "turn": 5, "created_ms": 1 });
+                s.a.reply_to(&s.a.get(&q.id).unwrap(), &own(YES), !towers, Some(free)).unwrap();
+                assert_eq!(*seen.lock().unwrap(), [(false, true)], "{what}");
+                if !towers {
+                    assert!(!s.a.answer_waits(&at) && s.a.answer_on_its_way(&at), "{what}: it is still looked for");
+                }
+                if comes {
+                    *there.lock().unwrap() = vec![Some(true)];
+                }
+                until(|| !s.a.answer_on_its_way(&at));
+                assert_eq!(s.a.get(&q.id).is_some_and(|q| q.state.phase == Phase::Open), !towers && !comes, "{what}: only a lost one is asked again");
+                *me.lock().unwrap() = None;
+            }
+        }
+    }
+
+    /// The restart begins after the session was looked at, before the first key: nothing is typed into it, and the
+    /// answer waits for the end of that, wherever it came from. Then it goes in, once.
+    #[test]
+    fn an_answer_waits_for_a_restart_that_begins_just_then() {
+        use crate::daemon::restart::hold_in_test;
+        for (n, (waited, towers)) in [(false, false), (false, true), (true, false), (true, true)].into_iter().enumerate() {
+            let what = format!("waited {waited}, the tower's own {towers}");
+            let mut s = shed(&says(&[Some(true)]));
+            let at = format!("tw-land32{n}");
+            let (q, _) = s.asked(&at);
+            // (Read right before it is noted as going in.)
+            let (a, once) = (at.clone(), std::sync::atomic::AtomicBool::new(true));
+            s.a.arrivals.places = Arc::new(move |_: &str| {
+                if once.swap(false, Ordering::SeqCst) {
+                    hold_in_test(&a, true);
+                }
+                vec![nothing_came()]
+            });
+            let t = |state: &str, turn: u64| json!({ "terminal_id": "x", "state": "live", "status": { "state": state }, "turn": turn, "created_ms": 1, "status_ms": crate::history::now_ms() });
+            let set = s.a.get(&q.id).unwrap();
+            let done = s.a.reply_to(&set, &own(YES), !towers, Some(t(if waited { "working" } else { "idle" }, 5))).unwrap();
+            assert_eq!(done.state.phase, if waited { done.state.phase.clone() } else { Phase::Queued }, "{what}");
+            let turn = if waited { 6 } else { 5 };
+            for _ in 0..3 {
+                s.a.seen(&at, &t("idle", turn), &SessionStatus::Idle);
+            }
+            assert!(s.typed.lock().unwrap().is_empty() && s.a.answer_waits(&at), "{what}: it waits");
+            hold_in_test(&at, false);
+            for _ in 0..3 {
+                s.a.seen(&at, &t("idle", turn), &SessionStatus::Idle);
+            }
+            assert_eq!(s.typed.lock().unwrap().len(), 1, "{what}: once");
+            until(|| !s.a.answer_on_its_way(&at));
+            assert_eq!(s.told(), 0, "{what}: nobody hears that it didn't go in");
+        }
     }
 
     /// The card's own way: what the first press says of its answer isn't noted on a card that is open for another one by then.

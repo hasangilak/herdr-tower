@@ -354,6 +354,9 @@ fn look(address: &str, at_ms: u64, now_please: bool) -> Option<(Asked, End)> {
 /// panel. Err: why there is no answer now (said with the fallback). One that
 /// comes later goes to `from`, the session that asks, and into the record.
 pub fn ask(address: &str, question: &str, from: Option<&str>) -> Result<String, String> {
+    if super::restart::holds(address) {
+        return Err("it is being restarted on a Claude Code update".into());
+    }
     match screen_of(address) {
         None => return Err("its screen can't be read now".into()),
         Some(s) if panel(&s).is_some() => return Err("a side question is already open on its screen".into()),
@@ -626,6 +629,13 @@ pub mod tests {
 
     fn end(answer: &str) -> Option<End> {
         Some(End { answer: answer.into(), ..Default::default() })
+    }
+
+    #[test]
+    fn no_side_question_goes_into_a_session_that_is_restarted() {
+        super::super::restart::hold_in_test("bt1", true);
+        assert_eq!(ask("bt1", "How far are you?", None).unwrap_err(), "it is being restarted on a Claude Code update");
+        super::super::restart::hold_in_test("bt1", false);
     }
 
     /// Every way a question of the tower's ends: Esc once while its panel

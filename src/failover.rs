@@ -589,7 +589,7 @@ pub fn said_back(at: &str, by: &str) -> String {
 
 /// The model families a limit can be of ("You've reached your Fable limit
 /// for this week").
-const FAMILIES: [&str; 4] = ["fable", "opus", "sonnet", "haiku"];
+pub const FAMILIES: [&str; 4] = ["fable", "opus", "sonnet", "haiku"];
 
 /// Whether a turn that went through on `model` (asked only for a model's
 /// limit) went past the limit at all: any model does for the account's own

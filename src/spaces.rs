@@ -533,6 +533,18 @@ pub fn windows_shown_open() -> Option<(Vec<Window>, Option<Window>)> {
     v["spaces"].is_array().then(|| windows_shown_from(&v))
 }
 
+/// The terminals Herdr's window shows now: those in the shown tab of the shown space.
+pub fn shown() -> Vec<String> {
+    let Ok(out) = std::process::Command::new(config::herdr_app_bin()).arg("ls").stdin(std::process::Stdio::null()).output() else { return vec![] };
+    shown_from(&serde_json::from_slice(&out.stdout).unwrap_or_default())
+}
+
+pub fn shown_from(v: &Value) -> Vec<String> {
+    let shown = |l: &Value| l.as_array().into_iter().flatten().filter(|x| x["active"] == true).cloned().collect::<Vec<Value>>();
+    let tabs = shown(&v["spaces"]).iter().flat_map(|s| shown(&s["tabs"])).collect::<Vec<_>>();
+    tabs.iter().flat_map(|t| t["terminals"].as_array().into_iter().flatten()).filter_map(|t| t["terminal"].as_str().map(String::from)).collect()
+}
+
 /// `windows_from`, and the space `herdr-app ls` (`v`) shows.
 pub fn windows_shown_from(v: &Value) -> (Vec<Window>, Option<Window>) {
     (windows_from(v), windows_all_from(v).into_iter().find(|w| w.active))
@@ -1060,6 +1072,17 @@ fn picks_a_space_by_part_of_its_name() {
     assert!(e.contains("no space matches") && e.contains("\"M5 Pro\""), "{e}");
     assert!(pick_window("x", &[]).unwrap_err().to_string().contains("isn't open"));
     assert!(pick_window(" ", &l).is_err());
+}
+
+#[test]
+fn only_the_shown_tab_of_the_shown_space_is_shown() {
+    let tab = |active: bool, t: &str| json!({ "active": active, "terminals": [{ "terminal": t }, { "terminal": format!("{t}b") }] });
+    let v = json!({ "spaces": [
+        { "active": false, "tabs": [tab(true, "t1")] },
+        { "active": true, "tabs": [tab(false, "t2"), tab(true, "t3")] },
+    ] });
+    assert_eq!(shown_from(&v), ["t3", "t3b"]);
+    assert!(shown_from(&json!({})).is_empty() && shown_from(&json!({ "spaces": [{ "active": true }] })).is_empty());
 }
 
 #[test]
