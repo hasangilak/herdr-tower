@@ -3922,6 +3922,20 @@ mod tests {
         assert_eq!(sends(&b), first);
     }
 
+    /// A merge card carries what the button of each of its PRs sends, once, and named by its PR.
+    #[test]
+    fn a_merge_card_says_what_a_prs_own_button_sends() {
+        let back = crate::fixes::Fix { what: "conflicts".into(), back: Some("its session says it can't resolve it".into()), ..Default::default() };
+        let stuck = Pr { mergeable: "conflicting".into(), merge_state: "dirty".into(), fix: Some(back), ..pr(12, "dev", "t1", "Shop", "passing") };
+        let mut b = Book::default();
+        b.sync_merges(&[stuck.clone(), pr(13, "dev", "t2", "Shop", "passing")], MIN);
+        let v = b.open[0].view(false);
+        let sends = v["sends"].as_array().unwrap();
+        assert_eq!((sends.len(), v["prs"].as_array().unwrap().len()), (1, 2), "{v}");
+        assert_eq!((sends[0]["question"].as_str(), sends[0]["label"].as_str()), (Some(stuck.key().as_str()), Some("Resolve conflicts")));
+        assert!(v["prs"].as_array().unwrap().iter().all(|p| p.get("repair").is_none()));
+    }
+
     /// The tower's answers to a question too, each question's every one.
     #[test]
     fn a_questions_card_says_what_each_answer_sends() {
