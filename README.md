@@ -150,7 +150,8 @@ Every PR a space's sessions open is followed through to production:
   names who outside depends on what it changes.
 - The merge card merges it, or a **chain** of PRs in order; with `tower
   automerge on` the tower merges low-risk PRs into dev itself. A PR whose
-  conflicts its session can't resolve comes back to you. A check that failed
+  conflicts its session can't resolve, or whose session is gone, comes back to
+  you. A check that failed
   can be repaired by its session at a press; one that never ran says so.
 - The **release track** shows where each change stands, repo by repo: open,
   on dev, on prod.

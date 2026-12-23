@@ -242,12 +242,12 @@ pub enum ItemState {
     WaitingFor(Vec<u64>),
     /// Waits for its session to be ready (idle/done, gap and take rules).
     Waiting,
-    /// Claimed on disk before typing; `turn_before` decides after a crash.
+    /// Claimed on disk before typing; the transcript, else `turn_before`, decides after a crash.
     Claimed { since_ms: u64, turn_before: Option<u64> },
     /// Won't go on its own; the brain was told once.
     Parked(ParkWhy),
 }
-pub enum ParkWhy { Gone, Replaced, AfterCancelled, StartFailed }
+pub enum ParkWhy { Gone, Replaced, AfterCancelled, StartFailed, NotTaken }
 
 pub enum DeliveryState { Sent, Taken, Finished }   // Delivered{taken, finished}
 // Removed from `items`: Delivered (moved to `delivered`) or Cancelled (id in `cancelled`).
@@ -262,12 +262,16 @@ pub enum DeliveryState { Sent, Taken, Finished }   // Delivered{taken, finished}
 | ToStart | ToStart | too little room on the disk, without `--force` (`tower queue force`): it waits, its space's tower is told once | `start_round` |
 | ToStart | Delivered / Parked(StartFailed) | started, or `tower start` failed | `start_round` |
 | Waiting | Claimed | the session is ready and may take it (`may_send`) | `deliver` |
-| Claimed | Delivered(Sent) | `hc send` succeeded | `went_in` |
+| Claimed | Delivered(Sent) | typed, and it is in the session's transcript (`arrived`); where no transcript can say: `hc send` succeeded and saw a turn start | `went_in` |
 | Claimed | Waiting (tries+1) | `hc send` failed | `deliver` |
-| Claimed | Delivered / Waiting | at start: did the turn count move? | `recover` |
+| Claimed | Waiting (`lost`+1) | typed, and it didn't reach the session | `lost` |
+| Claimed | Delivered / Waiting | at start: is it in the transcript? (none to ask: did the turn count move?) | `recover` |
+| Waiting (tried before) | Delivered(Sent) | before it is typed again: it is in the transcript after all | `deliver` |
+| Waiting | Parked(NotTaken) | lost three times (a message goes back to its sender, a note is let go) | `lost` |
 | Waiting / WaitingFor | Parked(Gone) | the session is exited or gone | `session_round` → `park` |
 | Waiting / WaitingFor | Parked(Replaced) | same address, other `created_ms` | `session_round` |
 | Parked | Waiting | `tower queue retarget <id> <session>` | `retarget_with` |
+| Parked(Gone) | Waiting / WaitingFor | its session was reopened in another terminal (tried before: its transcript is asked first) | `follow` |
 | Waiting / Parked | Cancelled | `tower queue cancel` (refused while Claimed) | `cancel` |
 | Sent → Taken → Finished | | turn count moved; then the session was ready again; or the session ended | `follow`, `session_round` |
 
@@ -407,9 +411,18 @@ Where it differs from the design above:
 - **Restart**: a restored set the brain never decided gets its 40 s wait
   again; one decided `auto` but not typed goes to the user (the tower doesn't
   type after a restart without a fresh look); one being typed comes back
-  `failed`, to try again. Any dropped waiting reply (too old, moved on,
-  gone, other terminal) is told, not only logged: the user's answer to the
-  user, one the tower gave itself to the brain (`Asks::not_in`).
+  `failed`: the user's own answer is on its card, to try again, and one the
+  tower was typing goes to the user after five seconds. Any dropped waiting
+  reply (too old, moved on, gone, other terminal, not typed) is told, not only
+  logged: the user's answer to the user, one the tower gave itself to the
+  brain (`Asks::not_in`); and when its session still waits, the question is
+  the user's card again.
+- **No word from Herdr** (`hc::Lookup::Unreachable`, `Shown::Unknown`: too
+  slow, not running) is neither "gone" nor "answered": no set closes for it.
+  The tower's own answer then goes to the user as a card; the user's own says
+  that it didn't go in, and its card stays. A dialog that couldn't be looked at
+  is looked at on the radar's next round (`Asks::look_due`), and one that can't
+  be read as the tower answers it goes to the user.
 - **SessionStatus::Blocked has no kind inside**: the kind is read with
   `hc::block_kind`, so a status compares equal exactly when the old strings
   did. Unknown words are kept (`Other(String)`) rather than mapped away, in

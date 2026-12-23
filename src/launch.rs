@@ -906,7 +906,7 @@ fn world() -> Result<World> {
         setups: cfg.setups,
         spaces,
         open,
-        names: crate::hc::list_on(None).unwrap_or_default().iter().filter_map(|t| crate::hc::name(t).map(String::from)).collect(),
+        names: crate::dispatch::names_of(&crate::hc::list_on(None).unwrap_or_default(), &crate::hc::Row::whole).into_iter().collect(),
         accounts: crate::accounts::list().unwrap_or_default(),
         worktrees: cfg.spaces.worktrees,
         standing: kept.missions.iter().filter(|(_, m)| m.standing).map(|(n, _)| n.clone()).collect(),

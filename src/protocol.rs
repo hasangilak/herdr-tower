@@ -471,7 +471,8 @@ pub enum Request {
     },
     /// "Merge all N" on a merge card (see `crate::merges`): `start` merges
     /// `prs` (keys, in order) of the merge decision `card` one after the
-    /// other, by itself, as `by` (`mac`, `phone:<device>`) confirmed them;
+    /// other, by itself, as `by` (`mac`, `phone:<device>`) confirmed them:
+    /// `shown` is what the card showed of each of its PRs at the press;
     /// `stop` (`id`, or the card's running one) merges nothing more; `list`.
     MergeChain {
         action: String,
@@ -481,6 +482,8 @@ pub enum Request {
         card: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         prs: Vec<String>,
+        #[serde(default, skip_serializing_if = "crate::merges::Shown::is_empty")]
+        shown: crate::merges::Shown,
         #[serde(default, skip_serializing_if = "String::is_empty")]
         by: String,
     },
@@ -545,6 +548,11 @@ pub struct Response {
 }
 
 impl Response {
+    /// What it says to the user of what it did, if anything (a merge's PRs that it left out).
+    pub fn says(&self) -> String {
+        self.state.as_ref().and_then(|s| s["says"].as_str()).unwrap_or_default().to_string()
+    }
+
     pub fn err(e: impl ToString) -> Self {
         Self { ok: false, error: Some(e.to_string()), state: None }
     }
@@ -558,6 +566,8 @@ pub fn send(req: &Request) -> Result<Response> {
 thread_local! {
     /// What a test's window sends to the tower, when it listens (`Some`): it says yes to all of it.
     pub static SENT: std::cell::RefCell<Option<Vec<serde_json::Value>>> = const { std::cell::RefCell::new(None) };
+    /// ... and this with the next yes.
+    pub static WITH: std::cell::RefCell<Option<serde_json::Value>> = const { std::cell::RefCell::new(None) };
 }
 
 /// How long an answer may take: typing a dialog's answers, a queue that
@@ -578,6 +588,8 @@ fn wait_for(req: &Request) -> Duration {
         Request::Model { .. } | Request::Brains { .. } | Request::Plan { .. } => Duration::from_secs(45),
         // A PR the tower doesn't know yet is looked up on GitHub first.
         Request::Validate { .. } | Request::Impact { .. } | Request::CantFix { .. } => Duration::from_secs(30),
+        // GitHub is asked about each of its PRs first.
+        Request::MergeChain { .. } => Duration::from_secs(75),
         // A session may be started for it (`tower start` takes a while).
         Request::ResolvePr { .. } => Duration::from_secs(200),
         // GitHub asked, its files read and who depends on it searched.
@@ -591,7 +603,7 @@ pub fn send_within(req: &Request, wait: Duration) -> Result<Response> {
     #[cfg(test)]
     if let Some(sent) = SENT.with_borrow_mut(|s| s.as_mut().map(|s| s.push(serde_json::to_value(req).unwrap_or_default()))) {
         let () = sent;
-        return Ok(Response { ok: true, error: None, state: None });
+        return Ok(Response { ok: true, error: None, state: WITH.take() });
     }
     let path = config::socket_path();
     let mut stream = UnixStream::connect(&path)

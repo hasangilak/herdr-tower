@@ -98,6 +98,30 @@ fn the_answer_to_a_question_on_the_card_waits_behind_a_word(cx: &mut TestAppCont
     }
 }
 
+/// That its session's PR has a conflict too comes late, and moves nothing either.
+#[gpui::test]
+fn what_else_its_session_has_waits_behind_a_word(cx: &mut TestAppContext) {
+    let mut more = question("d1");
+    more["too"] = json!(["Its PR #12 has a conflict, too."]);
+    for (look, full) in EVERY {
+        let mut w = Win::open(cx, "too", look, full, vec![question("d1")], vec![]);
+        w.here();
+        wait(READ);
+        let was = w.answer("d1");
+        w.now_has(vec![more.clone()], vec![]);
+        w.draw();
+        assert_eq!((w.answer("d1"), news(&mut w)), (was, News::More), "{look:?} {full}");
+        let word = w.at("card-news").expect("the word").center();
+        w.click(word, 1, 0);
+        w.draw();
+        assert!(w.answer("d1").y > was.y + gpui::px(15.0) && news(&mut w) == News::None, "{look:?} {full}: it doesn't show");
+        wait(READ);
+        let spot = w.answer("d1");
+        w.click(spot, 1, 0);
+        assert!(w.answered("d1"), "{look:?} {full}");
+    }
+}
+
 /// An answer may still be given while more waits to be read; not when what the card says isn't so any more.
 #[gpui::test]
 fn a_press_on_what_isnt_so_any_more_shows_what_is(cx: &mut TestAppContext) {

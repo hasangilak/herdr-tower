@@ -40,7 +40,7 @@ use super::keys::Reach as _;
 use super::{AMBER, CYAN, DONE, NAVY, PALE, Panel, ROSE, glass, span, working_words};
 use crate::history::{self, Entry};
 use crate::orb::Tower;
-use crate::orb::model::{self, Chip, Decision, Kind, Missions, Stage};
+use crate::orb::model::{self, Chip, Decision, Kind, Missions, Opt, Stage};
 use crate::orb::nav::Scope;
 use crate::questions::QuestionSet;
 
@@ -422,7 +422,9 @@ fn chip_shows(chip: Chip) -> bool {
 /// it shows, its answers in order, its PRs. While this stays the same, a
 /// number means the same thing.
 pub(super) fn face(d: &Decision) -> String {
-    let options: Vec<&str> = d.options.iter().map(|o| o.label.as_str()).collect();
+    // (What the tower writes to a merge card's PRs is on none: its buttons go by the PRs.)
+    let own = d.kind != Kind::Merge || d.prs.is_empty();
+    let options: Vec<&str> = d.options.iter().filter(|_| own).map(|o| o.label.as_str()).collect();
     let prs: Vec<&str> = d.prs.iter().map(|p| p.key.as_str()).collect();
     format!("{}|{}|{}|{}", d.id, d.question_id.as_deref().unwrap_or(""), options.join("\u{1f}"), prs.join("\u{1f}"))
 }
@@ -661,7 +663,8 @@ impl Panel {
 
     /// A decision that isn't a question set or a merge: one of its options,
     /// by its place (`tower answer <id> --choice <n>`).
-    fn answer_plain(&mut self, id: &str, choice: usize, label: &str, cx: &mut Context<Self>) {
+    fn answer_plain(&mut self, id: &str, at: usize, o: &Opt, cx: &mut Context<Self>) {
+        let (choice, label) = (o.place.unwrap_or(at), o.label.as_str());
         // With what the card showed at that number: the tower refuses it if that changed meanwhile.
         self.answer_decision(id, json!({ "choice": choice, "label": label }), label, label, cx);
     }
@@ -704,8 +707,13 @@ impl Panel {
         let short: String = words.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(60).collect();
         self.status = Some((true, format!("Sending to the PR's session: “{short}”")));
         let task = cx.background_executor().spawn({
-            let id = id.to_string();
-            async move { crate::answers::answer(&id, json!({ "other": words, "by": "mac" }), true) }
+            let (id, mut body) = (id.to_string(), json!({ "other": words, "by": "mac" }));
+            // (Not to the session of one that came since: it isn't on the card yet.)
+            let pr = self.words_for(&id, body["other"].as_str().unwrap_or(""), cx);
+            if !pr.is_null() {
+                body["pr"] = pr;
+            }
+            async move { crate::answers::answer(&id, body, true) }
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -760,12 +768,18 @@ impl Panel {
         cx.notify();
     }
 
+    /// The open card, when what is drawn now has it. (A view with no queue in it leaves `shown_open` as it was.)
+    pub(super) fn on_screen(&self) -> Option<&String> {
+        self.shown_open.as_ref().filter(|_| self.shown_in == self.still.frame())
+    }
+
     /// A number key on the open card (`n`: 0 for key 1). False when the
     /// card has no such answer: the key is typed as any other.
     pub(super) fn press_number(&mut self, n: usize, cx: &mut Context<Self>) -> bool {
-        let Some(id) = self.shown_open.clone() else { return false };
+        let Some(id) = self.on_screen().cloned() else { return false };
         let all = self.decisions(cx);
         let Some(d) = all.iter().find(|d| d.id == id && d.yours()) else { return false };
+        let d = &self.as_shown(d, cx);
         if !look::before() {
             let Some(a) = self.card_answers(d, cx).into_iter().nth(n) else { return false };
             // Out of view, or not what is drawn any more: nobody read it there. The key does nothing.
@@ -794,7 +808,7 @@ impl Panel {
             return true;
         }
         let Some(o) = d.options.get(n) else { return false };
-        self.answer_plain(&d.id, n, &o.label, cx);
+        self.answer_plain(&d.id, n, o, cx);
         true
     }
 
@@ -867,7 +881,7 @@ impl Panel {
             eprintln!("[orb] HERDER_TOWER_ORB_ANSWER: {id} has no option {choice}");
             return;
         };
-        self.answer_plain(&d.id, choice, &o.label.clone(), cx);
+        self.answer_plain(&d.id, choice, o, cx);
         if rule {
             let id = d.id.clone();
             cx.spawn(async move |this, cx| {
@@ -1157,6 +1171,7 @@ impl Panel {
         }
         let open = self.holds(open, cx);
         self.shown_open = open.as_ref().map(|d| d.id.clone());
+        self.shown_in = self.still.frame();
         self.shown_queue = queue.iter().filter(|d| d.yours()).map(|d| d.id.clone()).collect();
         // Since when it shows just these answers (see `settled`, `meant`).
         let now_face = open.as_ref().map(|d| self.offer_of(d, cx));
@@ -1299,7 +1314,8 @@ impl Panel {
         if alive {
             return None;
         }
-        (self.shown_open, self.shown_face, self.held, self.over) = (None, None, None, None);
+        self.lets_go();
+        (self.shown_open, self.shown_face, self.over) = (None, None, None);
         self.shown_queue.clear();
         // Nothing is asked, and nothing is lost.
         let mut items = vec![empty_box(if starting { "The tower is starting…" } else { "The tower is off. Your sessions keep running." })];
@@ -1620,9 +1636,9 @@ impl Panel {
         let kept = self.other_kept(&id);
         let mut acts = acts_row();
         for (i, o) in d.options.iter().enumerate() {
-            let (id2, label) = (d.id.clone(), o.label.clone());
+            let (id2, o2) = (d.id.clone(), o.clone());
             let (bid, key) = (format!("act-{id}-{i}"), (i < 9).then_some(i));
-            acts = acts.child(self.stands(mbtn(bid.clone(), &o.label, o.pick, key), bid, key, &o.label, cx, move |this, cx| this.answer_plain(&id2, i, &label, cx)));
+            acts = acts.child(self.stands(mbtn(bid.clone(), &o.label, o.pick, key), bid, key, &o.label, cx, move |this, cx| this.answer_plain(&id2, i, &o2, cx)));
         }
         // Who it is about: its sessions, those that wait first.
         let mut who: Vec<&str> = d.sessions.iter().filter(|s| s.waiting).map(|s| s.label()).collect();
@@ -1893,7 +1909,6 @@ mod tests {
 
     #[test]
     fn a_number_is_for_the_card_that_has_been_showing() {
-        use crate::orb::model::Opt;
         let card = |id: &str, set: &str, labels: &[&str]| Decision {
             id: id.into(),
             question_id: Some(set.into()),

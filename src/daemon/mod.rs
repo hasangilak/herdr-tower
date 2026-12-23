@@ -2,6 +2,7 @@
 
 pub mod acts;
 pub mod agendas;
+mod arrived;
 pub mod automerge;
 pub mod askback;
 pub mod asks;
@@ -377,7 +378,7 @@ pub fn run() -> Result<()> {
     };
     running.start();
     // "Merge all N": a merge card's PRs, merged in order by the tower.
-    merges::Merges::new(shared.clone(), prs.clone(), sendq.clone()).start();
+    merges::Merges::new(shared.clone(), prs.clone(), sendq.clone(), decisions.clone()).start();
     // What each PR in the merge queue does, in words (its description summarized); one without asks its session for one.
     describe::start(prs.clone(), sendq.clone());
     // What each question in front of the user is about, in a sentence or two.
@@ -385,7 +386,7 @@ pub fn run() -> Result<()> {
     // A YouTrack ticket for each PR sessions open in the owners' repos (`[youtrack]`, off unless turned on).
     youtrack::start(prs.clone());
     // A PR in the user's merge queue that conflicts with its base (or fell behind it): its session fixes it first.
-    fixes::start(prs.clone(), std::sync::Arc::new(fixes::Real { sendq: sendq.clone(), gh: prs.gh().to_path_buf() }));
+    fixes::start(prs.clone(), std::sync::Arc::new(fixes::Real { sendq: sendq.clone(), gh: prs.gh().to_path_buf(), decisions: decisions.clone() }));
     // What the tower opened for the user lately, to show with the reply and to undo.
     let acts = acts::Acts::open(shared.clone(), hub.clone());
     // Where each space's changes stand: open, on dev, on prod (from GitHub, never from what sessions say).
@@ -576,6 +577,8 @@ impl Daemon {
         let prs = self.prs.carry_over(from, to, &name, space.as_deref());
         let reviews = self.reviews.carry_over(from, to, t.and_then(crate::hc::created_ms));
         self.decisions.carry_over(from, to, space.as_deref());
+        // What waits for it goes with it (a notice about one of those PRs, too).
+        self.sendq.follow(from, to);
         sessions::registry().moved(from, to, origin);
         eprintln!(
             "[sessions] {to} goes on with {from}'s conversation: {} PR(s) and {} review(s) are its now{}",
@@ -909,21 +912,21 @@ fn sync_merges(decisions: &decisions::Decisions, prs: &crate::prs::Prs) {
 /// and every checkout under `roots`), which makes it a breaking change
 /// when anything uses what it removes or changes.
 fn score_found(plans: &plans::Plans, gh: &std::path::Path, pr: &crate::prs::Pr, roots: &[std::path::PathBuf]) -> crate::prscore::Scored {
-    let (files, sha, impact) = match crate::prs::fetch_merging(gh, &pr.repo, pr.number) {
+    let (files, names, sha, impact) = match crate::prs::fetch_merging(gh, &pr.repo, pr.number) {
         Ok(m) => {
             let i = crate::impact::of_pr(&pr.repo, &m, roots);
             eprintln!("[prs] {}: {}", pr.key(), i.line());
-            (m.paths(), m.head, Some(i))
+            (m.paths(), m.names(), m.head, Some(i))
         }
         Err(e) => {
             eprintln!("[prs] {}: couldn't read what merging it changes: {e:#}", pr.key());
-            (vec![], String::new(), None)
+            (vec![], vec![], String::new(), None)
         }
     };
     // Its prediction, by its title and its files: none when it shows it is none. Matched last,
     // just before it is kept: a revision while its diff was read (a second or two) is seen here,
     // and one after it is kept offers it its predictions (`Plans::late_link`).
-    let predicted = plans.match_pr(pr, &files);
+    let predicted = plans.match_pr(pr, &names);
     let mut real = crate::prscore::real_score(&pr.title, &files);
     if let Some(i) = &impact {
         real = crate::prscore::union(&real, &i.score());
@@ -1226,9 +1229,10 @@ impl Daemon {
                 return self.queue(&action, &session, &text, id, &after, tag, from.as_deref());
             }
             Request::Agenda { ledger } => return self.agendas.request(&ledger),
-            Request::MergeChain { action, id, card, prs, by } => {
+            Request::MergeChain { action, id, card, prs, shown, by } => {
+                let now = self.decisions.get(&card).into_iter().flat_map(|d| d.prs).map(|p| p.key).collect();
                 return match merges::get() {
-                    Some(m) => match m.request(&action, &id, &card, &prs, if by.is_empty() { "mac" } else { &by }) {
+                    Some(m) => match m.request(&action, &id, &card, &merges::Press { prs: &prs, shown: &shown, now }, if by.is_empty() { "mac" } else { &by }) {
                         Ok(v) => Response { ok: true, error: None, state: Some(v) },
                         Err(e) => Response::err(format!("{e:#}")),
                     },
@@ -1675,7 +1679,7 @@ impl Daemon {
     /// this daemon's queue and sessions: the PR's view, its fix, its chip's
     /// line, and whether someone was asked now (false: one is on it already).
     pub fn resolve_pr(&self, key: &str, by: &str) -> anyhow::Result<serde_json::Value> {
-        let hands = fixes::Real { sendq: self.sendq.clone(), gh: self.prs.gh().to_path_buf() };
+        let hands = fixes::Real { sendq: self.sendq.clone(), gh: self.prs.gh().to_path_buf(), decisions: self.decisions.clone() };
         let (pr, asked) = fixes::resolve(&self.prs, &hands, key, by, crate::history::now_ms())?;
         Ok(serde_json::json!({ "pr": pr.view(), "fix": pr.fix, "line": crate::fixes::line(&pr), "asked": asked }))
     }
@@ -2121,27 +2125,64 @@ fn ack_delay(cfg: &Config) -> Option<Duration> {
 }
 
 /// The session `who` names for a relayed message from `me` in `space`: an
-/// address (here, or `machine/t2`), or the name of a session in that space.
-/// None: nobody it can be (`To do: …`), or `me` itself.
+/// address (here, or `machine/t2`), or the whole name of a session in that
+/// space. None: nobody it can be (`To do: …`), or `me` itself.
 fn relay_target(space: Option<&str>, who: &str, me: &str) -> Option<String> {
     let who = who.trim();
     let address = |w: &str| w.starts_with('t') && w.len() > 1 && w[1..].chars().all(|c| c.is_ascii_alphanumeric());
-    let found = if address(who) || who.split_once('/').is_some_and(|(m, a)| !m.is_empty() && address(a)) {
-        crate::hc::get(who).and_then(|t| t["address"].as_str().map(String::from)).or_else(|| who.contains('/').then(|| who.to_string()))
+    let there = who.split_once('/').is_some_and(|(m, a)| !m.is_empty() && address(a));
+    let found = if there {
+        crate::hc::get(who).and_then(|t| t["address"].as_str().map(String::from)).or_else(|| Some(who.to_string()))
     } else {
-        let list = crate::hc::list_on(None).ok()?;
-        list.iter().find(|t| {
-            let in_space = space.is_none_or(|s| crate::spaces::space_of(t).as_deref() == Some(s));
-            let name = crate::hc::name(t).unwrap_or("");
-            in_space && (name.eq_ignore_ascii_case(who) || crate::hc::spoken_name(t).eq_ignore_ascii_case(who))
-        }).and_then(|t| t["address"].as_str().map(String::from))
+        // (`theme` looks like an address, and Herdr finds a terminal by its name too: only one of this space is meant by a name.)
+        crate::hc::get(who).filter(|t| address(who) && t["address"] == who).map(|_| who.to_string()).or_else(|| named(&crate::hc::list_on(None).ok()?, &crate::hc::Row::whole, space, who))
     };
     found.filter(|a| a != me)
+}
+
+/// The address of the session called `who` in `space`, when it is one alone.
+/// What it is called is in its whole record only (`whole`): a session of a
+/// space has its name as a label. Its own name, letter for letter, not what it
+/// is called for short nor its folder's: a line for the user ("To deploy: run
+/// …") must not reach the session that happens to work in `deploy`.
+fn named(rows: &[crate::hc::Row], whole: &dyn Fn(&crate::hc::Row) -> Option<serde_json::Value>, space: Option<&str>, who: &str) -> Option<String> {
+    let mut fit = rows
+        .iter()
+        // (A plain program takes no message.)
+        .filter(|r| r.live && r.status.is_some() && space.is_none_or(|s| r.space() == Some(s)))
+        .filter(|r| whole(r).is_some_and(|t| crate::hc::name(&t) == Some(who)));
+    let one = fit.next()?;
+    if let Some(two) = fit.next() {
+        eprintln!("[relay] {} and {} are both called {who}: the line to it goes to neither", one.address, two.address);
+        return None;
+    }
+    Some(one.address.clone())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `To menu: …` from a session of a space reaches the one called so
+    /// there: its name is a label, which no row of `hc ls` has.
+    #[test]
+    fn a_line_to_a_session_finds_it_by_its_name_in_its_space() {
+        use serde_json::json;
+        let mut rows = [("t1", "Shop / shop-menu"), ("t2", "Docs / menu"), ("t3", "Shop / prices"), ("t4", ""), ("t5", "Office / menu"), ("t6", "Shop / prices")].map(|(a, w)| crate::hc::row(json!({ "address": a, "agent": "claude-code", "cwd": "/w/deploy", "state": "live", "status": "idle", "where": w })));
+        // (A shell in its tab: no session.)
+        rows[5].status = None;
+        let whole = |r: &crate::hc::Row| {
+            let label = r.place.split(" / ").nth(1)?;
+            Some(json!({ "address": r.address, "cwd": "/w/deploy", "labels": { "where": r.place, "tower.name": label } }))
+        };
+        let to = |space: Option<&str>, who: &str| named(&rows, &whole, space, who);
+        for (who, address) in [("shop-menu", Some("t1")), ("menu", None), ("deploy", None), ("prices", Some("t3")), ("Prices", None), ("To do", None), ("t2", None)] {
+            assert_eq!(to(Some("Shop"), who).as_deref(), address, "{who}");
+        }
+        assert_eq!(to(Some("Docs"), "menu").as_deref(), Some("t2"), "each space has its own");
+        assert_eq!(to(None, "menu"), None, "two are called so: neither is guessed");
+        assert_eq!(named(&rows, &|_| None, Some("Shop"), "prices"), None, "Herdr doesn't answer");
+    }
 
     /// The PRs a revision may give a prediction late: those of its space
     /// that took none, open or merged. Not one closed unmerged, one another

@@ -2986,19 +2986,22 @@ fn agent_rows(all: bool) -> (Vec<Value>, Vec<Value>) {
     for (machine, list) in lists {
         match list {
             Ok(list) => {
-                for t in list {
-                    let status = hc::status_word(&t);
-                    let name = t["name"].as_str().unwrap_or("");
+                for row in list {
+                    let name = row.name.as_deref().unwrap_or("");
                     // The tower's own terminals (its brains, its voice) are no agents to steer.
                     if name == brain::VOICE_NAME || (machine.is_none() && brain::is_brain_name(name)) {
                         continue;
                     }
-                    if status.is_none() && !all {
+                    if row.status.is_none() && !all {
                         continue;
                     }
+                    // Read whole here: a row has neither the name given in a space, nor what it does and is titled.
+                    // (Another machine's stays a row: each look is a trip there.)
+                    let t = if machine.is_none() { row.whole() } else { None }.unwrap_or_else(|| row.thin());
+                    let status = hc::status_word(&t);
                     // `hc ls` has the reporting app (or else the program) as `agent`.
-                    let app = hc::agent_app(&t).or_else(|| t["agent"].as_str().map(String::from));
-                    let account = if machine.is_none() { accounts::of_address(t["address"].as_str().unwrap_or("")) } else { None };
+                    let app = hc::agent_app(&t).or_else(|| Some(row.agent.clone()).filter(|a| !a.is_empty()));
+                    let account = if machine.is_none() { accounts::of_terminal(&t) } else { None };
                     let (jobs, servers) = if machine.is_none() { running(t["address"].as_str().unwrap_or("")) } else { (vec![], json!([])) };
                     rows.push(json!({
                         "address": t["address"],
@@ -3560,7 +3563,13 @@ fn failover_cmd(action: &str, target: &str, to: &str, json_out: bool) -> Result<
             Some(0) => println!("The {} account wasn't out of usage.", s(&v, "account")),
             _ => println!("The {} account has usage again; {} session(s) waiting for one go on.", s(&v, "account"), v["going_on"]),
         },
-        "clear" => println!("Every account has usage again: forgot {} found out of usage; {} session(s) waiting for one go on.", v["forgot_out"], v["going_on"]),
+        "clear" => match v["unread"].as_str() {
+            Some(why) => println!(
+                "Forgot {} the tower had found out of usage; {} session(s) waiting for one go on. The accounts mod didn't answer ({why}), so what it counts as spent stays: say it again once it answers.",
+                v["forgot_out"], v["going_on"]
+            ),
+            None => println!("Every account has usage again: forgot {} found out of usage; {} session(s) waiting for one go on.", v["forgot_out"], v["going_on"]),
+        },
         _ => {
             for a in v["accounts"].as_array().into_iter().flatten() {
                 let out = match (a["out_until"].as_str(), a["back"]["at"].as_str()) {

@@ -923,7 +923,9 @@ impl Hands for Real {
 
     fn names(&self) -> Option<Vec<(String, String)>> {
         let list = crate::hc::list_on(None).ok()?;
-        Some(list.iter().filter_map(|t| Some((t["address"].as_str()?.to_string(), crate::hc::name(t)?.to_string()))).collect())
+        // (A session in a space's tab has its name as a label: only its whole record says it.)
+        let name = |r: &crate::hc::Row| r.name.clone().or_else(|| r.whole().as_ref().and_then(crate::hc::name).map(String::from));
+        Some(list.iter().filter_map(|r| Some((r.address.clone(), name(r)?))).collect())
     }
 
     fn space(&self, space: &str) -> SpaceNow {
