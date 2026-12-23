@@ -456,6 +456,9 @@ With its recommendations the brain gives a decision: `tower recommend <id>
   "Yes, proceed", "Yes, manually approve edits"), and the swap is logged; with
   no plain yes, or any other pick ("No", "Tell Claude what to change"), it
   escalates. This holds for every policy.
+  Which yes and which no are plain is a list of what Claude Code and Codex
+  really write (`PLAIN_YES`, `PLAIN_NO`); any other is none, so a new one
+  costs a suggestion and never a permission.
   Its buttons say what they do (`questions::plainly`): one that picks
   anything but a plain yes or a plain no has the dialog's own words, whole,
   whatever the brain wrote for it, and is never the tower's pick. A yes that

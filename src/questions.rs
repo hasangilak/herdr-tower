@@ -3452,7 +3452,7 @@ pub fn open_pr_yes(set: &QuestionSet, at: &PrPlace) -> Option<RuleYes> {
             // (Its plain "Yes" when the question itself only asks it.)
             let pick = tab.options.iter().position(|o| {
                 let text = format!("{} {}", o.label, o.description);
-                !negated(&text) && (pr_question(&text, at).is_some_and(|b| b == base || !names_branch(&text)) || (plain_yes(o) && !negated(&tab.question)))
+                !negated(&text) && (pr_question(&text, at).is_some_and(|b| b == base || !names_branch(&text)) || (says_yes(o) && !negated(&tab.question)))
             });
             match pick {
                 Some(i) if names_branch(&format!("{} {} {}", tab.question, tab.options[i].label, tab.options[i].description)) => Some(RuleYes { label: tab.options[i].label.clone(), choice: json!(i), why: pr_yes_why(&base) }),
@@ -4467,6 +4467,9 @@ pub fn widens(o: &Opt) -> bool {
         "never ask",
         "this session",
         "the session",
+        "this conversation",
+        "in the future",
+        "remember this",
         "bypass",
         "skip permissions",
         "yolo",
@@ -4475,16 +4478,60 @@ pub fn widens(o: &Opt) -> bool {
     .any(|p| t.contains(&format!(" {p} ")))
 }
 
-/// A plain one-time yes: "Yes", "Yes, proceed (y)", "Yes, manually approve edits".
+/// The yes of a prompt that counts for this once and nothing more, as Claude
+/// Code and Codex word it. A prompt of theirs with other words is none, so
+/// what it does is read by the user: that costs a suggestion, and the other
+/// way round it would cost a permission.
+const PLAIN_YES: [&str; 7] = [
+    "yes",
+    "yes proceed",
+    "yes just this once",
+    "yes grant these permissions for this turn",
+    "yes manually approve edits",
+    "yes implement this plan",
+    "yes enter plan mode",
+];
+
+/// The same for a no: it stops nothing but this.
+const PLAIN_NO: [&str; 7] = [
+    "no",
+    "no and tell claude what to do differently",
+    "no and tell codex what to do differently",
+    "no continue without running it",
+    "no continue without permissions",
+    "no keep planning",
+    "no stay in plan mode",
+];
+
+/// What a prompt's option says, without the key behind it ("(y)", "(esc)")
+/// and without what a panel beside the prompt shows on its line.
+fn option_words(o: &Opt) -> String {
+    let l = o.label.split('│').next().unwrap_or("").trim();
+    let key = l.strip_suffix(')').and_then(|l| l.rsplit_once('(')).filter(|(_, k)| k.chars().count() <= 12 && !k.contains(' '));
+    norm(key.map_or(l, |(l, _)| l))
+}
+
+/// A plain one-time yes of a prompt: "Yes", "Yes, proceed (y)", "Yes, manually approve edits".
 pub(crate) fn plain_yes(o: &Opt) -> bool {
-    let l = norm(&o.label);
-    (l == "yes" || l.starts_with("yes ")) && !widens(o)
+    PLAIN_YES.contains(&option_words(o).as_str()) && !widens(o)
 }
 
 /// A plain no: "No", "No, keep planning", "No, and tell Codex what to do differently".
 fn plain_no(o: &Opt) -> bool {
+    PLAIN_NO.contains(&option_words(o).as_str()) && !widens(o)
+}
+
+/// A yes to a question of Claude's own, in whatever words it wrote it
+/// ("Yes, open the PR"), and for no longer than this once.
+pub(crate) fn says_yes(o: &Opt) -> bool {
     let l = norm(&o.label);
-    (l == "no" || l.starts_with("no ")) && !widens(o)
+    (l == "yes" || l.starts_with("yes ")) && !widens(o)
+}
+
+/// A yes that lasts, for which the plain yes may be given instead. (A no that
+/// lasts never becomes a yes.)
+fn lasting_yes(o: &Opt) -> bool {
+    widens(o) && ["yes", "allow", "always", "approve"].contains(&norm(&o.label).split(' ').next().unwrap_or(""))
 }
 
 /// All an option of a menu says. A long one goes on in the line below it
@@ -4534,8 +4581,7 @@ pub fn plainly(set: &QuestionSet, recs: Vec<TabRecs>) -> Vec<TabRecs> {
             }
         }
         let Some(first) = r.options.first().and_then(more) else { return r };
-        let lasting_yes = widens(first) && ["yes", "allow", "always", "approve"].contains(&norm(&first.label).split(' ').next().unwrap_or(""));
-        let Some(yes) = tab.options.iter().position(plain_yes).filter(|_| lasting_yes) else {
+        let Some(yes) = tab.options.iter().position(plain_yes).filter(|_| lasting_yes(first)) else {
             r.options.clear();
             return r;
         };
@@ -4591,7 +4637,7 @@ pub fn safe_auto(set: &QuestionSet, answers: &[Answer]) -> Result<(Vec<Answer>, 
     if plain_yes(o) {
         return Ok((answers.to_vec(), None));
     }
-    if !widens(o) {
+    if !lasting_yes(o) {
         return Err(format!("only a plain yes is answered for you on a prompt like this, and it would pick \"{}\"", o.label));
     }
     match tab.options.iter().position(plain_yes) {
@@ -6698,6 +6744,51 @@ mod tests {
         assert_eq!(button(set("claude-permission", folder()), 1), ("Yes, and always allow access to /work/shop/menu from this project".to_string(), String::new()));
     }
 
+    /// Prompts of Claude Code and Codex whose yes counts for more than this once in other words than
+    /// `widens` knows: whatever a tower wrote for it and with "auto", its button has the prompt's own
+    /// words, it isn't suggested, and the tower doesn't give it.
+    #[test]
+    fn only_a_known_plain_yes_or_no_counts_as_one() {
+        let opt = |label: &str| Opt { label: label.into(), ..Default::default() };
+        for (options, plain) in [
+            (&["Yes, just this once", "Yes, and allow this host for this conversation", "Yes, and allow this host in the future", "No, and block this host in the future"][..], Some(0)),
+            (&["Yes, for this session", "Yes, and remember this directory", "No"], None),
+            (&["Yes, I trust this folder", "No, exit"], None),
+            (&["Yes, trust this repository", "No, stay put"], None),
+            (&["Yes, allow external imports", "No, disable external imports"], None),
+            (&["Yes, remove the limit", "No, keep the limit"], None),
+            (&["Yes, buy usage credits", "No, keep my current model"], None),
+        ] {
+            for kind in ["claude-permission", "codex"] {
+                for (i, words) in options.iter().enumerate().filter(|(i, w)| Some(*i) != plain && **w != "No") {
+                    let mut set = QuestionSet { kind: kind.into(), tabs: vec![Tab { options: options.iter().map(|l| opt(l)).collect(), ..Default::default() }], ..Default::default() };
+                    assert_eq!(own_button(&set, &set.tabs[0], i), (words.to_string(), String::new()));
+                    let mine = |i: usize| Rec { label: "Allow the download".into(), why: "".into(), choice: json!(i) };
+                    let recs = |picks: &[usize]| vec![TabRecs { tab: 0, options: picks.iter().map(|i| mine(*i)).collect() }];
+                    // As the second answer, where there is a plain yes to stand first.
+                    if let Some(yes) = plain {
+                        assert_eq!(plainly(&set, recs(&[yes, i]))[0].options[1].label, *words);
+                    }
+                    set.recommendations = Some(plainly(&set, recs(&[i])));
+                    let shown: Vec<(&str, u64)> = set.recommendations.as_ref().unwrap()[0].options.iter().map(|o| (o.label.as_str(), o.choice.as_u64().unwrap())).collect();
+                    let yes = plain.filter(|_| words.starts_with("Yes"));
+                    assert_eq!(shown, yes.map_or(vec![], |y| vec![(options[y], y as u64), (*words, i as u64)]), "{kind}: {words}");
+                    assert_eq!(decide(&set, Some("auto"), "it is fine", "normal").0, if yes.is_some() { "auto" } else { "escalate" }, "{kind}: {words}");
+                    let given = safe_auto(&set, &[Answer { tab: 0, choice: json!(i), attachments: vec![] }]).ok().map(|(a, _)| a[0].choice.as_u64().unwrap() as usize);
+                    assert_eq!(given, yes, "{kind}: {words}");
+                }
+            }
+        }
+        for key in ["", " (y)", " (esc)", " (shift+tab)", "      │   ↓ 18 more"] {
+            for (l, yes) in ["Yes", "Yes, proceed", "Yes, just this once", "Yes, implement this plan"].map(|l| (l, true)).into_iter().chain(["No", "No, keep planning", "No, and tell Codex what to do differently"].map(|l| (l, false))) {
+                let o = opt(&format!("{l}{key}"));
+                assert_eq!((plain_yes(&o), plain_no(&o)), (yes, !yes), "{}", o.label);
+            }
+        }
+        // More than a key behind it counts.
+        assert!(!plain_yes(&opt("Yes (and for every other folder)")) && !plain_no(&opt("No (never here)")));
+    }
+
     #[test]
     fn the_tower_never_turns_prompts_off() {
         let a = |i: usize| vec![Answer { tab: 0, choice: json!(i), attachments: vec![] }];
@@ -6716,6 +6807,10 @@ mod tests {
         // Codex: 1 yes, 2 don't ask again, 3 no.
         let c = screen_set("codex-approval.txt", "");
         assert_eq!(safe_auto(&c, &a(1)).unwrap().0, a(0));
+        // A no that lasts is no yes: it goes to the user, however sure the tower is.
+        let mut no = p.clone();
+        no.tabs[0].options[3].label = "No, and don't ask again".into();
+        assert!(safe_auto(&no, &a(3)).is_err());
         // No plain yes to fall back on: it goes to the user.
         let only = Opt { label: "Yes, and don't ask again for this command".into(), key: "1".into(), ..Default::default() };
         let mut menu = p.clone();
