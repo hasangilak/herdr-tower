@@ -132,6 +132,9 @@ Nobody says yes to it for the user. What becomes of it:
 - Still on the screen 20 seconds after its time: the user's. So it is at once
   when its countdown is gone and it still stands there: any key at the prompt
   ends the countdown for good, and nothing takes the prompt back after that.
+  (One taller than its terminal is read again then, `questions::redrawn`: the
+  user's after the usual wait.) Its card says "Its countdown is over, and it
+  still waits for an answer."
 
 The countdown is no part of what the prompt asks: ticking, gone, or only just
 begun, and on however many lines a narrow terminal draws it, it is the same

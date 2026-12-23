@@ -113,7 +113,7 @@ pub const AGAIN: &str = "Claude Code refused the same removal before, as nobody 
 /// Why another one soon after a refusal is (what was refused follows).
 const SOON: &str = "Claude Code refused a removal of this session a moment ago, as nobody answered in time";
 /// Why a prompt is the user's that should have been gone.
-pub const STANDS: &str = "it would have been taken back by itself, and it still stands there";
+pub const STANDS: &str = "its countdown is over, and it still waits for an answer";
 
 impl Asks {
     /// Until when (ms) the prompt `set` stays with its space's tower: it is
