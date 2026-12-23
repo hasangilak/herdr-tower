@@ -294,11 +294,20 @@ fn asker(caller: &Caller, from: Option<&str>, to: &str) -> Option<Asker> {
     }
 }
 
-/// What waits under the decision `id`. (One that is over waits for nothing; put on `hold`, a merge card
-/// that went is back with that, so it goes by the user's word as an open one does.)
-fn waits_at(decisions: &super::decisions::Decisions, id: &str, hold: bool) -> Waits {
-    let gone = || decisions.gone_since(id).filter(|_| hold).map(|at| (at, at));
+/// What waits under the decision `id`. (One that is over waits for nothing. But a merge card that went is back when it
+/// is put on hold, and dismissed it still says that its PR waits: `late`, it goes by the user's word as an open one does.)
+fn waits_at(decisions: &super::decisions::Decisions, id: &str, late: bool) -> Waits {
+    let gone = || decisions.gone_since(id).filter(|_| late).map(|at| (at, at));
     decisions.asked_since(id).or_else(gone).map_or(Waits::Over, |(since, held)| Waits::Decision { since, held })
+}
+
+/// `req` counts on a card that is over too (`waits_at`).
+fn late(decisions: &super::decisions::Decisions, req: &Request) -> bool {
+    match req {
+        Request::Hold { unhold, .. } => !unhold,
+        Request::Dismiss { id, .. } => decisions.get(id).is_some_and(|d| d.kind == crate::decisions::Kind::Merge),
+        _ => false,
+    }
 }
 
 impl Daemon {
@@ -340,10 +349,10 @@ impl Daemon {
         }
         let (Request::Answer { from, .. } | Request::Dismiss { from, .. } | Request::Hold { from, .. }) = &req else { return Ok(req) };
         let (caller, word) = giver(from.as_deref());
-        let hold = matches!(req, Request::Hold { unhold: false, .. });
+        let late = late(&self.decisions, &req);
         as_theirs(req, &caller, &word, &|target| {
             if crate::decisions::is_id(target) {
-                return waits_at(&self.decisions, target, hold);
+                return waits_at(&self.decisions, target, late);
             }
             match self.asks.asked_since(target) {
                 Some((id, since)) => Waits::Set { id, since },
@@ -430,6 +439,9 @@ mod tests {
         assert_eq!((waits_at(&d, &id, true), waits_at(&d, &id, false), waits_at(&d, CARD, true)), (Waits::Decision { since: UP, held: UP }, Waits::Over, Waits::Over));
         let hold = |word: &Word| as_theirs(Request::Hold { id: id.clone(), reason: String::new(), unhold: false, by: String::new(), from: Some("t1".into()) }, &tower(true), word, &|t| waits_at(&d, t, true));
         assert!(hold(&word(true, &[(UP - 1, "merge what is ready")])).is_err() && hold(&word(true, &[(UP + 5, "not now")])).is_ok());
+        // Dismissed late, it still says that its PR waits: so does that. (Another card that is over is only told so.)
+        assert!(late(&d, &dismiss(&id, "")) && !late(&d, &dismiss(CARD, "")) && !late(&d, &answer(&id, Value::Null, "")));
+        assert!(as_theirs(dismiss(&id, ""), &tower(false), &word(false, &[]), &|t| waits_at(&d, t, true)).is_err());
     }
 
     const CARD: &str = "d0123456789ab";

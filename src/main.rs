@@ -1650,8 +1650,8 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Dismiss { id, user_said } => {
-            answers::dismiss_as(&id, peers::caller(), &user_said)?;
-            println!("Dismissed {id}.");
+            let says = answers::dismiss_as(&id, peers::caller(), &user_said)?;
+            println!("Dismissed {id}.{}{says}", if says.is_empty() { "" } else { " " });
             Ok(())
         }
         Cmd::Hold { id, reason } => hold_cmd(&id, &reason, false),

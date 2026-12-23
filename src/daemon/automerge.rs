@@ -1942,6 +1942,71 @@ mod tests {
 
     const HELD: &str = "you put its merge on hold, so it waits for your press";
 
+    /// They dismissed its merge card, on the phone or in a shell, or as the tower took the PR over: it isn't merged behind
+    /// their back, whatever turns green, over a restart too. Once something changed on it, it is theirs again, on a new
+    /// card: only their press merges it. (A card that the tower itself takes away says nothing of its PR.)
+    #[test]
+    fn a_pr_whose_merge_card_was_dismissed_isnt_merged_by_itself() {
+        const DISMISSED: &str = "you dismissed its merge card, so it waits for your press";
+        for (n, how) in ["dismissed", "as it was taken over", "by the tower itself"].into_iter().enumerate() {
+            let gh = fake_gh(&format!("auto-wiped-{n}"));
+            let k = "o/app#61".to_string();
+            serve(&gh, 61, "dev", &["src/Cart.tsx"], "s1");
+            let checks = |how: &str| github_says_of(&gh, 61, |v| v["statusCheckRollup"][0]["conclusion"] = how.into());
+            checks("FAILURE");
+            let prs = found(&gh, 61, &ui(), true);
+            let (cards, _, m) = with_cards(&gh, &prs);
+            let asks = super::super::asks::Asks::new(super::super::Shared::new(crate::daemon::state::State::new("off", "test", "test")), Default::default(), "normal");
+            let id = cards.merge_card();
+            let listed = |cards: &super::super::decisions::Decisions| cards.list(None, false)["decisions"].as_array().unwrap().len();
+            let green = |prs: &Prs| {
+                checks("SUCCESS");
+                prs.poll(&k);
+                pass_all(prs, &k);
+            };
+            match how {
+                "by the tower itself" => {
+                    cards.dismiss(&id).unwrap();
+                    green(&prs);
+                    assert_eq!(m.tick(), [k], "that is no word of theirs");
+                    continue;
+                }
+                "dismissed" => {
+                    assert_eq!(cards.dismiss_with(&id, &asks).unwrap(), json!({ "id": id, "state": "dismissed" }));
+                    assert_eq!((listed(&cards), m.tick()), (0, vec![]), "away");
+                    // (The same again changes nothing.)
+                    prs.poll(&k);
+                    assert_eq!(listed(&cards), 0);
+                    green(&prs);
+                }
+                _ => {
+                    green(&prs);
+                    assert_eq!(cards.get(&id).unwrap().state, crate::decisions::State::Stopped, "it went by itself");
+                    assert_eq!(cards.dismiss_with(&id, &asks).unwrap(), json!({ "id": id, "state": "stopped" }));
+                }
+            }
+            let stays = |prs: &Prs, cards: &super::super::decisions::Decisions, m: &AutoMerger, what: &str| {
+                assert_eq!((m.tick(), prscore::auto_path(&prs.get(&k).unwrap(), true)), (vec![], Path::Yours(DISMISSED.into())), "{how}: {what}");
+                assert_eq!(listed(cards), 1, "{how}: {what}, it is in front of them");
+            };
+            stays(&prs, &cards, &m, "green");
+            drop((prs, cards, m));
+            let prs = Prs::at(gh.with_file_name("prs-61.json"), gh.clone());
+            let (cards, merges, m) = with_cards(&gh, &prs);
+            stays(&prs, &cards, &m, "started anew");
+            assert!(!calls(&gh).contains("pr merge"), "{how}: {}", calls(&gh));
+            let pr = prs.get(&k).unwrap();
+            let shown = [(k.clone(), crate::merges::As { head: pr.head_sha.clone(), base: pr.base.clone() })].into();
+            merges.request("start", "", &cards.merge_card(), &super::super::merges::Press { prs: std::slice::from_ref(&k), shown: &shown, now: vec![k.clone()] }, "mac").unwrap();
+            assert_eq!((prs.get(&k).unwrap().held_ms, prs.get(&k).unwrap().held_as), (None, crate::prs::HeldAs::Hold));
+            let t = std::time::Instant::now();
+            while !calls(&gh).contains("pr merge") {
+                assert!(t.elapsed().as_secs() < 20, "{how}: {}", calls(&gh));
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+    }
+
     /// "Not now" on its merge card is a word to the tower's own merges too. The PR was the user's as its checks failed.
     /// They pass, it gets a commit, its reviewer agrees, the tower starts anew: it stays theirs. So it does once the
     /// card waits for them again, whoever let it go and whatever brought it back: only their press merges it.

@@ -1168,7 +1168,7 @@ of them run with `curl` against a tower, with what came back.
 | `POST /v1/decisions/{id}/hold` | `{"reason": "wait for the ingest filters, then we go for prod"}` (optional: the user's words) | Puts it on hold: `200 {"decision": Decision}` with its `hold`. Held again, the reason is the new one. A merge card that is over counts too while a PR of it is open: it is back, on hold. `says` beside `decision`, when it is there, is what the user has to know of it ("GitHub is merging PR #12 at this moment: …"): show it as it is. `404 no_decision`, `409 closed` (it is over already; of a merge card, and of what asked for a merge, the `message` says what became of its PRs and which wait: show it). |
 | `POST /v1/decisions/{id}/unhold` | `{"why": "…"}` (optional; none: "you let it go from hold") | Back in the queue: `200 {"decision": Decision}` with `hold: null` and its `back`. A merge waits for the user's press from then on: the tower doesn't merge it by itself. `409 not_on_hold`, `404 no_decision`, `409 closed`. |
 | `POST /v1/decisions/{id}/take-back` | | The answer never goes in and the card waits again: `200 {"state": "open", "taken_back": [session], "went_in": [session], "decision": Decision}`. `409 went_in` with `at_ms` (when, or null) when it is in its session already, `404 no_decision`. `POST /v1/questions/{id}/take-back` is the same for a question set's id. |
-| `DELETE /v1/decisions/{id}` | | Dismisses it: out of the queue, nothing sent (a question's sets are dismissed with it). `200 {"dismissed": id, "state": "dismissed"}`; for one that is over already, `200` with the `state` it ended in. `404 no_decision`; `409 cannot_dismiss` (it can't go now: its answer is going in, say). |
+| `DELETE /v1/decisions/{id}` | | Dismisses it: out of the queue, nothing sent (a question's sets are dismissed with it). The PRs of a merge aren't merged by the tower itself from then on: each is a new card once its commit, its checks or its review changes. `200 {"dismissed": id, "state": "dismissed"}`, with `says` when there is something to say of it (what GitHub was merging already); for one that is over already, `200` with the `state` it ended in. `404 no_decision`; `409 cannot_dismiss` (it can't go now: its answer is going in, say). |
 | `POST /v1/decisions/{id}/interpret` | `{"tab": 0, "text": "the second one"}` | A spoken answer as a choice, to show before sending (below). |
 | `POST /v1/decisions/{id}/voice?tab=N` | a WAV take | The same from a recording, with `heard`. |
 | `GET /v1/missions` | | `{"spaces": [Mission], "quiet": [name], "closed_today": [name]}` |
@@ -1498,14 +1498,15 @@ done. Each of the decision's `prs` has what the app needs:
  "note": "checks passing",         // the checks in words ("1 check failing: lint")
  "session": "t58",
  "merge": {"can": true, "blocked": null, "needs_override": null, "warnings": []},
- "held": true}                     // its merge was on hold: only the user's press merges it since then (left out when not)
+ "held": true}                     // its merge was on hold, or its card dismissed: only the user's press merges it since then (left out when not)
 ```
 
 `repo` is `owner/name`: call `POST /v1/prs/{owner}/{name}/{number}/confirm`,
 show its answer, then `…/merge` with the token (see "PRs"). `merge` is what
 a PR chip has. When its PRs are merged or closed the decision closes by
 itself (`answered` when one merged); `DELETE` takes it out of the queue
-without merging, and those PRs make no decision again while they wait.
+without merging, and the tower merges those PRs by itself no more: each
+makes no decision again until its commit, its checks or its review changes.
 
 **A spoken answer** (`…/interpret` with text from `/v1/transcribe`, or
 `…/voice` with a WAV take) is read against the decision before anything is

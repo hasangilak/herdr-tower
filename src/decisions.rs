@@ -408,6 +408,10 @@ pub struct Hold {
     /// Those of them the user pressed to merge since: on hold no longer.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub pressed: Vec<String>,
+    /// No hold: they dismissed the merge card, and its merges wait as those of one on hold do. (Only on its way to
+    /// `daemon::merges`: no card has it.)
+    #[serde(skip)]
+    pub wiped: bool,
 }
 
 /// A merge raise about a PR with no merge card yet waits this long for
@@ -493,6 +497,26 @@ pub struct Seen {
     pub count: u32,
     pub title: String,
     pub detail: String,
+}
+
+/// What a PR showed on its merge card when the user dismissed that: its commit, its checks, and what its review says.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Stood {
+    pub sha: String,
+    pub checks: String,
+    pub review: String,
+}
+
+impl Stood {
+    fn of(p: &PrRef) -> Stood {
+        Stood { sha: p.sha.clone(), checks: p.checks.clone(), review: p.review.as_ref().map(|r| r.line.clone()).unwrap_or_default() }
+    }
+
+    /// (A commit not known at the moment is no other one.)
+    fn is_still(&self, now: &Stood) -> bool {
+        (self.sha.is_empty() || now.sha.is_empty() || self.sha == now.sha) && self.checks == now.checks && self.review == now.review
+    }
 }
 
 /// Why a decision that was on hold came back, and when: its card says so.
@@ -2558,10 +2582,14 @@ pub struct Book {
     #[serde(skip_serializing)]
     pub labels: bool,
     /// Waiting PRs that make no merge decision again, by their key: the user
-    /// dismissed theirs, or their space was closed or archived. Forgotten
-    /// once the PR no longer waits.
+    /// dismissed theirs (`dismissed_prs`), or their space was closed or
+    /// archived. Forgotten once the PR no longer waits.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub settled_prs: BTreeMap<String, State>,
+    /// How those stood whose merge card the user dismissed, by their key: once one stands otherwise (`Stood`) it is
+    /// a card again.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub dismissed_prs: BTreeMap<String, Stood>,
     /// Decisions on hold that came back in this change (id, why), for the
     /// daemon to tell once (`Decisions::change` takes them).
     #[serde(skip)]
@@ -3596,6 +3624,15 @@ impl Book {
         let of = |k: &str| prs.iter().find(|p| p.key() == k);
         let waiting: Vec<&Pr> = prs.iter().filter(|p| p.open() && (ready(p) || pressed(p) || held_on(p).is_some())).collect();
         self.settled_prs.retain(|k, _| waiting.iter().any(|p| p.key() == *k));
+        // One they dismissed is theirs again once something changed on it. (How it stood isn't known of one an older
+        // tower dismissed: as it stands now, then.)
+        for p in &waiting {
+            let (k, now) = (p.key(), Stood::of(&PrRef::of(p)));
+            if self.settled_prs.get(&k) == Some(&State::Dismissed) && !self.dismissed_prs.entry(k.clone()).or_insert_with(|| now.clone()).is_still(&now) {
+                self.settled_prs.remove(&k);
+            }
+        }
+        self.dismissed_prs.retain(|k, _| self.settled_prs.contains_key(k));
         let mut groups: BTreeMap<String, Vec<&Pr>> = BTreeMap::new();
         for p in waiting.iter().filter(|p| !self.settled_prs.contains_key(&p.key())) {
             groups.entry(held_on(p).unwrap_or_else(|| merge_key(p.space.as_deref(), &p.repo))).or_default().push(p);
@@ -4473,8 +4510,8 @@ impl Book {
         Ok(self.close(id, State::Stopped, now).expect("open"))
     }
 
-    /// The user dismissed it. A merge's PRs make no decision again while
-    /// they wait; a question's sets are dismissed by the daemon.
+    /// The user dismissed it. A merge's PRs make no decision again until
+    /// something changes on them (`Stood`); a question's sets are dismissed by the daemon.
     pub fn dismiss(&mut self, id: &str, now: u64) -> Result<Decision> {
         let Some(d) = self.open.iter().find(|d| d.id == id) else {
             match self.find(id) {
@@ -4483,6 +4520,7 @@ impl Book {
             }
         };
         for p in d.prs.clone() {
+            self.dismissed_prs.insert(p.key.clone(), Stood::of(&p));
             self.settled_prs.insert(p.key, State::Dismissed);
         }
         Ok(self.close(id, State::Dismissed, now).expect("open"))
@@ -6745,6 +6783,53 @@ mod tests {
         let more = [prs[0].clone(), pr(90, "dev", "t1", "Shop", "passing")];
         assert_eq!(b.sync_merges(&more, 4 * MIN).fresh.len(), 1);
         assert_eq!(b.open[0].prs.iter().map(|p| p.number).collect::<Vec<_>>(), [90]);
+    }
+
+    /// Once something changes on a PR they dismissed (a push, its checks, its review), it is a card again, a new one that
+    /// is told as such, over a restart too: that PR alone, not the other one of that card. Nothing else brings it back.
+    /// One an older tower dismissed goes by how it stands now.
+    #[test]
+    fn a_dismissed_merge_is_back_once_something_changed_on_it() {
+        let said = |line: &str| Some(crate::reviews::Brief { status: "agreed".into(), sha: "s1".into(), line: line.into(), ..Default::default() });
+        let own = |n: u64| Pr { head_sha: "s1".into(), review: said("Review: agreed"), ..pr(n, "dev", "t1", "Shop", "passing") };
+        type To = fn(&mut Pr);
+        let ways: [(&str, To, bool); 8] = [
+            ("a push", |p| (p.head_sha, p.review.as_mut().unwrap().sha) = ("s2".into(), "s2".into()), true),
+            ("its checks", |p| p.checks.state = "failing".into(), true),
+            ("its review", |p| p.review.as_mut().unwrap().line = "Review: stuck after 3 rounds".into(), true),
+            ("nothing", |_| (), false),
+            ("its commit isn't known", |p| p.head_sha.clear(), false),
+            ("its title", |p| p.title = "Another".into(), false),
+            ("its score", |p| p.score = Some(Default::default()), false),
+            ("on hold on its own now", |p| p.held_ms = Some(7), false),
+        ];
+        let path = std::env::temp_dir().join(format!("tower-decisions-dismissed-{}.json", std::process::id()));
+        for (older, looked) in [(false, true), (false, false), (true, true)] {
+            for (what, change, back) in ways {
+                let mut b = Book::default();
+                let id = b.sync_merges(&[own(88), own(89)], MIN).fresh[0].clone();
+                b.dismiss(&id, 2 * MIN).unwrap();
+                if older {
+                    b.dismissed_prs.clear();
+                }
+                b.save(&path).unwrap();
+                let mut b = Book::load(&path);
+                if looked {
+                    assert!(b.sync_merges(&[own(88), own(89)], 3 * MIN).fresh.is_empty(), "{what}");
+                }
+                let mut now = own(88);
+                change(&mut now);
+                let ch = b.sync_merges(&[now.clone(), own(89)], 4 * MIN);
+                assert_eq!(b.open.iter().map(|d| (d.id != id, d.told, d.prs.iter().map(|p| p.number).collect::<Vec<_>>())).collect::<Vec<_>>(), if back { vec![(true, false, vec![88])] } else { vec![] }, "{what}, older {older}, looked at {looked}");
+                assert_eq!((ch.fresh.len(), b.dismissed_prs.len()), if back { (1, 1) } else { (0, 2) }, "{what}");
+                // It stays there, and the other one away.
+                assert!(b.sync_merges(&[now, own(89)], 5 * MIN).fresh.is_empty() && b.open.len() == back as usize, "{what}");
+                // Neither is known any more: nothing is kept of them.
+                b.sync_merges(&[], 6 * MIN);
+                assert!(b.dismissed_prs.is_empty() && b.settled_prs.is_empty());
+            }
+        }
+        let _ = std::fs::remove_file(&path);
     }
 
     /// A card of before an update that is over keeps its answers too, for when its session asks the same

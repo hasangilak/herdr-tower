@@ -622,8 +622,17 @@ below; the decision stays the user's (nothing is answered by itself).
 - When a space goes quiet (its last session is gone) what was raised there
   and its failed tasks close (`stopped`), its merges stay; when it is
   closed or archived its merges close too (`Book::space_over`). The PRs of
-  a merge closed that way, and of a dismissed one, make no decision again
-  while they wait (`settled_prs` in `decisions.json`).
+  a merge closed that way make no decision again while they wait
+  (`settled_prs` in `decisions.json`).
+- A merge card the user dismisses (on the phone, or with `tower dismiss`)
+  isn't merged behind their back: from then on only their press merges its
+  PRs, as with a card on hold (below), and a "Merge all" under way stops.
+  Each of them makes no decision again until something changes on it: its
+  commit, its checks or what its review says (`dismissed_prs` has how it
+  stood). Then it is a new card, told as one, and says that they dismissed
+  the last one (`Pr::held_as`). It counts too on a card that went a moment
+  before, as when the tower takes the PR over, and what GitHub is merging at
+  that moment is said (`says`).
 - A decision raised about a session that had already ended has no sessions
   and stays until it is answered or dismissed.
 - The last 50 that closed are kept (`tower decisions --all`).
@@ -826,7 +835,7 @@ is asked for, and `state.json` carries them marked `muted: true`.
     panel's chip, the phone's `/v1/prs/{key}/confirm` then `/merge`), by
     `prs[].key`. Nothing merges through the socket.
 - `tower dismiss <id>`: out of the queue, nothing sent (a question's sets
-  are dismissed with it).
+  are dismissed with it; a merge's PRs then wait for the user's press).
 - `tower hold <id> [--reason "<the user's words>"]` and `tower unhold <id>
   [--why "<what is done now>"]`: see "On hold" below.
 - Whose word it is (`src/daemon/word.rs`): these four are the user's to do.

@@ -1893,8 +1893,11 @@ impl Decisions {
     /// dialog changes under it: one the user hasn't seen stays open.
     pub fn dismiss_shown(&self, id: &str, shown: &[String], asks: &Asks) -> Result<Value, Refused> {
         let Some(d) = self.get(id) else { return Err(Refused::Unknown(id.to_string())) };
+        let merges = d.kind == decisions::Kind::Merge;
         if d.closed_ms.is_some() {
-            return Ok(json!({ "id": id, "state": d.state.word() }));
+            // (A merge card that went by itself just before: the tower takes its PR over, say. Their word counts all the same.)
+            let says = if merges && d.state == State::Stopped { self.not_behind_their_back(&d) } else { String::new() };
+            return Ok(dismissed(id, d.state, &says));
         }
         if d.kind.asks() {
             let unseen = d.sessions.iter().filter_map(|w| w.question_id.as_deref()).any(|q| asks.another_than(shown, q));
@@ -1918,11 +1921,34 @@ impl Decisions {
                 Some(_) => Err(Refused::Failed(errors.join("; "))),
             };
         }
+        let says = if merges { self.not_behind_their_back(&d) } else { String::new() };
         match self.dismiss(id) {
-            Ok(d) => Ok(json!({ "id": id, "state": d.state.word() })),
+            Ok(d) => Ok(dismissed(id, d.state, &says)),
             Err(e) => Err(Refused::Failed(format!("{e:#}"))),
         }
     }
+
+    /// The user dismisses the merge card `d`: nothing of it is merged until they press for it, by the tower itself or
+    /// by a "Merge all" under way. (Before the card goes: in between the tower could take a PR of it over.) What is to
+    /// be said of it: what GitHub was merging already.
+    fn not_behind_their_back(&self, d: &Decision) -> String {
+        let hold = decisions::Hold { since_ms: crate::history::now_ms(), wiped: true, ..Default::default() };
+        let theirs = Decision { hold: Some(hold), ..d.clone() };
+        if let Some((hears, _)) = self.on_hold.get() {
+            hears(&theirs);
+        }
+        let out: Vec<String> = self.stand(&theirs).and_then(Result::ok).unwrap_or_default().iter().filter(|(out, p)| *out && p.open()).map(|(_, p)| p.key()).collect();
+        if out.is_empty() { String::new() } else { format!("GitHub is merging {} at this moment: that came too late for it.", decisions::in_numbers(&out)) }
+    }
+}
+
+/// What dismissing the decision `id` answers.
+fn dismissed(id: &str, state: State, says: &str) -> Value {
+    let mut v = json!({ "id": id, "state": state.word() });
+    if !says.is_empty() {
+        v["says"] = says.into();
+    }
+    v
 }
 
 /// A decision that is over, written down (kind `decision`, for the record).

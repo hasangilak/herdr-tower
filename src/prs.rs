@@ -231,6 +231,9 @@ pub struct Pr {
     /// `held_ms`, and not known to be so: the cards on hold couldn't be read (`Decisions::holds_lost`).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub held_unknown: bool,
+    /// What made it `held_ms`, when that isn't a hold.
+    #[serde(skip_serializing_if = "HeldAs::hold")]
+    pub held_as: HeldAs,
     /// What made it `stopped_ms`, when that isn't "Stop merging".
     #[serde(skip_serializing_if = "StoppedAs::said")]
     pub stopped_as: StoppedAs,
@@ -293,6 +296,24 @@ impl StoppedAs {
     }
 }
 
+/// What the user did that its merge waits for their press (`Pr::held_ms`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HeldAs {
+    /// They dismissed its merge card.
+    Dismissed,
+    /// They put it on hold. (Or a later tower wrote a word for it that this one doesn't know.)
+    #[default]
+    #[serde(other)]
+    Hold,
+}
+
+impl HeldAs {
+    fn hold(&self) -> bool {
+        *self == HeldAs::Hold
+    }
+}
+
 impl Pr {
     /// Why the tower doesn't merge it by itself, when it is stopped (`stopped_ms`).
     pub fn stopped_line(&self) -> String {
@@ -309,7 +330,12 @@ impl Pr {
 
     /// Why it isn't merged by itself, when its merge card was put on hold (`held_ms`).
     pub fn held_line(&self) -> Option<String> {
-        self.held_ms.map(|_| if self.held_unknown { HOLDS_LOST.into() } else { "you put its merge on hold, so it waits for your press".into() })
+        let why = match self.held_as {
+            _ if self.held_unknown => HOLDS_LOST,
+            HeldAs::Hold => "you put its merge on hold, so it waits for your press",
+            HeldAs::Dismissed => "you dismissed its merge card, so it waits for your press",
+        };
+        self.held_ms.map(|_| why.into())
     }
 
     /// What a merge card's step on it was taken against: its commit, its
@@ -2094,23 +2120,29 @@ impl Prs {
     /// has them wait for the user. It stands over a restart. Their keys, as marked. (Said again of the same
     /// hold it changes nothing.)
     pub fn hold_merging(&self, keys: &[String], since_ms: u64) -> Vec<String> {
-        self.hold_for(keys, since_ms, false)
+        self.hold_for(keys, since_ms, false, HeldAs::Hold)
+    }
+
+    /// The same when they dismissed the merge card of these PRs: none of them goes in behind their back.
+    pub fn dismissed_merging(&self, keys: &[String], at_ms: u64) -> Vec<String> {
+        self.hold_for(keys, at_ms, false, HeldAs::Dismissed)
     }
 
     /// The same for every open PR when the cards on hold couldn't be read: what isn't known counts as held.
     pub fn holds_unknown(&self, now: u64) -> Vec<String> {
         let new: Vec<String> = self.list().iter().filter(|p| p.held_ms.is_none()).map(Pr::key).collect();
-        self.hold_for(&new, now, true)
+        self.hold_for(&new, now, true, HeldAs::Hold)
     }
 
-    fn hold_for(&self, keys: &[String], since_ms: u64, unknown: bool) -> Vec<String> {
+    fn hold_for(&self, keys: &[String], since_ms: u64, unknown: bool, how: HeldAs) -> Vec<String> {
         let mark = |pr: &mut Pr| {
             let known = pr.held_ms.is_some() && pr.held_unknown == unknown;
             if !pr.open() || known && pr.held_ms >= Some(since_ms) {
                 return Change::None;
             }
-            (pr.held_ms, pr.held_unknown) = (Some(since_ms), unknown);
-            if known { Change::Quiet } else { Change::Told("update") }
+            let as_before = known && pr.held_as == how;
+            (pr.held_ms, pr.held_unknown, pr.held_as) = (Some(since_ms), unknown, how);
+            if as_before { Change::Quiet } else { Change::Told("update") }
         };
         keys.iter().filter(|k| self.change(k, mark).is_some()).cloned().collect()
     }
@@ -2122,7 +2154,7 @@ impl Prs {
             if pr.held_ms.is_none_or(|at| at > at_ms) {
                 return Change::None;
             }
-            (pr.held_ms, pr.held_unknown) = (None, false);
+            (pr.held_ms, pr.held_unknown, pr.held_as) = (None, false, HeldAs::Hold);
             Change::Told("update")
         });
     }
@@ -3125,7 +3157,7 @@ fn keep_own(pr: &mut Pr, old: &Pr) {
     pr.score = old.score.clone();
     pr.auto = old.auto.clone();
     (pr.stopped_ms, pr.stopped_behind, pr.stopped_as) = (old.stopped_ms, old.stopped_behind.clone(), old.stopped_as);
-    (pr.held_ms, pr.held_unknown) = (old.held_ms, old.held_unknown);
+    (pr.held_ms, pr.held_unknown, pr.held_as) = (old.held_ms, old.held_unknown, old.held_as);
     pr.validation = old.validation.clone();
     pr.impact = old.impact.clone();
     pr.described = old.described.clone();
