@@ -811,6 +811,13 @@ impl Decision {
         all
     }
 
+    /// Something of theirs is behind an answer they gave since, which can still wait for its
+    /// session (`other_not_in`): for a day, longer than any does.
+    fn hides(&self, now: u64) -> bool {
+        let words = !self.nobodys.is_empty() || self.asked_back.iter().any(|a| a.with_nobody());
+        words && self.else_ms.is_some() && self.closed_ms.is_some_and(|t| now.saturating_sub(t) < 24 * 3_600_000)
+    }
+
     /// The user did something with it, short of answering: it is on hold or
     /// was, or they typed on it. A tower takes nothing of that back.
     pub fn touched(&self) -> bool {
@@ -887,6 +894,11 @@ impl Decision {
         self.sessions.iter().filter(|w| w.waiting).count()
     }
 
+    /// When it asked last: as it came, or as it came back.
+    pub fn asked_ms(&self) -> u64 {
+        self.first_ms.max(self.again.as_ref().map_or(0, |a| a.at_ms))
+    }
+
     /// Sessions waiting x how long they have (in ms, so a minute is not a step).
     pub fn weight(&self, now: u64) -> u64 {
         self.waiting() as u64 * now.saturating_sub(self.first_ms)
@@ -894,11 +906,6 @@ impl Decision {
 
     /// In `space` (any case); a decision in no space is in none.
     pub fn in_space(&self, space: &str) -> bool {
-    /// When it asked last: as it came, or as it came back.
-    pub fn asked_ms(&self) -> u64 {
-        self.first_ms.max(self.again.as_ref().map_or(0, |a| a.at_ms))
-    }
-
         self.space.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(space.trim()))
     }
 
@@ -2389,10 +2396,13 @@ impl Book {
             self.owed.extend(d.unheard().into_iter().map(|of| Owed { card: d.id.clone(), of, why: OVER.into(), ..Default::default() }));
         }
         self.closed.push(d.clone());
-        if self.closed.len() > KEEP_CLOSED {
-            let n = self.closed.len() - KEEP_CLOSED;
-            self.closed.drain(..n);
-        }
+        // (Not one that has words of theirs behind an answer that may still come to nothing.)
+        let mut over = self.closed.len().saturating_sub(KEEP_CLOSED);
+        self.closed.retain(|d| {
+            let goes = over > 0 && !d.hides(now);
+            over -= usize::from(goes);
+            !goes
+        });
         Some(d)
     }
 
@@ -6562,17 +6572,46 @@ mod tests {
     fn a_long_title_shows_its_decision_and_the_rest_leads_its_detail() {
         assert_eq!(short_title("Merge PR #1578 into dev (eyzhub/eyz-mediaroom-serverless)"), ("Merge PR #1578 into dev (eyzhub/eyz-mediaroom-serverless)".to_string(), String::new()));
         let long = "Should the backend session turn the notification settings flag on in production for EYZMEDIA now? #1562 and the dashboard release are live, and with the flag off people keep getting every email.";
+        assert!(d.first_ms < 2 * MIN && d.asked_ms() == 5 * MIN, "it asks since then: {} {}", d.first_ms, d.asked_ms());
         let (t, rest) = short_title(long);
         assert_eq!(t, "Should the backend session turn the notification settings flag on in production for EYZMEDIA now?");
         assert!(rest.starts_with("#1562 and the dashboard release are live"));
         let flat = "a ".repeat(30) + &"word ".repeat(40);
         let (t, rest) = short_title(&flat);
+    /// What they typed is behind an answer that waits for its session: their card is kept until that can't come
+    /// to nothing any more, however many are closed meanwhile. Any other goes as before.
+    #[test]
+    fn a_closed_card_with_words_behind_an_answer_outlives_the_others() {
+        for (typed, hours, kept) in [(true, 3, true), (true, 25, false), (false, 3, false)] {
+            let mut b = Book::default();
+            let mut close = |b: &mut Book, n: u64, now: u64, typed: bool| {
+                let text = format!("Which colour has boat {n}?");
+                let id = b.raise(Raise { detail: String::new(), space: Some("Shop".into()), who: who("t1"), why: "design".into(), text, options: vec![], by_tower: false }, now).id;
+                if typed {
+                    let at = b.read_words(&id, "blue, if there is any left", &[], now).unwrap();
+                    b.words_read(&id, at, true);
+                    b.not_in(&id, at, "the dialog was closed", now + 2);
+                }
+                b.answers_else(&id, now + 3);
+                b.answers_in(&id);
+                b.answered(&id, "Red", now + 4);
+                id
+            };
+            let id = close(&mut b, 0, 1_000, typed);
+            for n in 1..=(KEEP_CLOSED as u64 + 5) {
+                close(&mut b, n, 1_000 + hours * 3_600_000, false);
+            }
+            assert_eq!((b.find(&id).is_some(), b.closed.len()), (kept, KEEP_CLOSED), "{typed} {hours}");
+            b.other_not_in(&id, "that one didn't reach shop app");
+            assert_eq!(b.owed.iter().map(|o| o.of.words.as_str()).collect::<Vec<_>>(), if kept { vec!["blue, if there is any left"] } else { vec![] }, "{typed} {hours}");
+        }
+    }
+
         assert!(t.ends_with('…') && t.chars().count() <= TITLE_CHARS + 1 && rest.starts_with('…'), "{t} | {rest}");
         let d = Decision { title: long.into(), detail: "More below.".into(), ..Default::default() };
         let v = d.view(false);
         assert_eq!(v["title"], "Should the backend session turn the notification settings flag on in production for EYZMEDIA now?");
         assert!(v["detail"].as_str().unwrap().starts_with("#1562 and the dashboard") && v["detail"].as_str().unwrap().ends_with("\n\nMore below."));
-        assert!(d.first_ms < 2 * MIN && d.asked_ms() == 5 * MIN, "it asks since then: {} {}", d.first_ms, d.asked_ms());
         assert_eq!(v["title_full"], long);
     }
 
