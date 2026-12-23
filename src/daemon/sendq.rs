@@ -437,6 +437,9 @@ pub struct Delivered {
     /// (Herdr's count moved past it, or its hooks said its turn stopped since).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub free_ms: Option<u64>,
+    /// The tower that gave it (`Item::by`), and when it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<(String, u64)>,
 }
 
 impl Delivered {
@@ -594,6 +597,13 @@ impl Book {
             }),
             Err(_) => Book::default(),
         }
+    }
+
+    /// What `tower` gave `session` since `since`, oldest first: what went in, and what waits.
+    fn wrote(&self, tower: &str, session: &str, since: u64) -> Vec<String> {
+        let went_in = self.delivered.iter().filter(|d| d.session == session && d.by.as_ref().is_some_and(|(by, at)| by == tower && *at >= since)).map(|d| &d.text);
+        let waits = self.items.iter().filter(|i| i.session == session && i.by.as_deref() == Some(tower) && i.at_ms >= since).map(|i| &i.text);
+        went_in.chain(waits).cloned().collect()
     }
 
     fn save_to(&self, path: &Path) -> Result<()> {
@@ -2091,6 +2101,7 @@ impl SendQueue {
             at_ms: now,
             turn_before: item.turn_before,
             busy: item.busy,
+            by: item.by.clone().map(|tower| (tower, item.at_ms)),
             ..Default::default()
         });
         if item.quiet {
@@ -2351,6 +2362,12 @@ pub fn waiting_counts() -> BTreeMap<String, usize> {
         }
     }
     out
+}
+
+/// What `tower` wrote to `session` since `since`, by the queue's file: it
+/// has each before it is typed. (A start asks before the queue is open.)
+pub fn wrote(tower: &str, session: &str, since: u64) -> Vec<String> {
+    Book::load_from(&config::state_dir().join("queue.json")).wrote(tower, session, since)
 }
 
 /// What waits for each session, in order (sessions to start aside).
@@ -3366,6 +3383,28 @@ mod tests {
         // A retry just after it went in: "sent", not again.
         assert!(matches!(q.add_with(&f, "t5", "add a test", &[], None).unwrap().0, Added::Sent { .. }));
         assert_eq!(f.sent().len(), 1);
+    }
+
+    /// A start reads what a tower wrote to a session from the file: as it waits, and once it went in.
+    #[test]
+    fn what_a_tower_wrote_is_in_the_file() {
+        let (q, d) = queue();
+        let f = Fake::default();
+        f.set("t5", "working");
+        let wrote = |tower: &str, session: &str, since: u64| Book::load_from(&d.0.join("queue.json")).wrote(tower, session, since);
+        let from = crate::history::now_ms();
+        q.add_as(&f, "t5", "add a test", &[], None, Some("tower-yard"), false).unwrap();
+        for goes_in in [false, true] {
+            if goes_in {
+                f.set("t5", "idle");
+                q.tick(&f);
+                assert!(q.items().is_empty());
+            }
+            assert_eq!(wrote("tower-yard", "t5", from), ["add a test"], "went in {goes_in}");
+            assert!(wrote("tower-shop", "t5", from).is_empty() && wrote("tower-yard", "t6", from).is_empty() && wrote("tower-yard", "t5", crate::history::now_ms() + 1).is_empty());
+        }
+        q.add_with(&f, "t5", "and one of the user's", &[], None).unwrap();
+        assert_eq!(wrote("tower-yard", "t5", from).len(), 1);
     }
 
     /// The user asks for the same once more: it goes, though it went in a moment ago; while it waits, it is one.
