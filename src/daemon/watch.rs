@@ -1626,7 +1626,7 @@ pub fn test_daemon() -> bool {
 
 /// Whether a session of this Mac is blocked by nothing but a side question's panel (`aside`).
 fn only_a_panel(address: &str, status: &SessionStatus) -> bool {
-    *status == SessionStatus::Blocked && !address.contains('/') && super::aside::needs_nobody(address, &super::aside::screen_of(address))
+    *status == SessionStatus::Blocked && !address.contains('/') && super::aside::needs_nobody(address, super::aside::screen_of(address).as_deref())
 }
 
 /// A session this daemon leaves alone (no alerts, cards, reports or jobs):

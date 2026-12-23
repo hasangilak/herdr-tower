@@ -43,16 +43,19 @@ pub struct Panel {
 ///
 /// It takes the place of the input box: its footer is the last line on the
 /// screen, and the questions stand right under its upper edge (`▔`), the one
-/// it answers last. The same words anywhere else (a conversation about it)
-/// are no panel: an Esc for them would stop the session's turn. The answer
-/// is indented deeper than the questions; a line that isn't is the panel's
-/// own word ("A request is waiting for your answer. …").
+/// it answers last. (Of those before it five at most, and above them a line
+/// such as "(+2 earlier /btw)".) The same words anywhere else (a conversation
+/// about it) are no panel: an Esc for them would stop the session's turn. The
+/// answer is indented deeper than the questions; a line that isn't is the
+/// panel's own word ("A request is waiting for your answer. …").
 pub fn panel(screen: &str) -> Option<Panel> {
     let lines: Vec<&str> = screen.lines().collect();
     let end = lines.iter().rposition(|l| !l.trim().is_empty()).filter(|i| footer(lines[*i]))?;
     let edge = lines[..end].iter().rposition(|l| l.trim_start().starts_with("▔▔▔"))?;
-    let asked = lines[edge + 1..end].iter().take_while(|l| l.trim_start().starts_with("/btw")).last()?;
-    let first = edge + 1 + lines[edge + 1..end].iter().take_while(|l| l.trim_start().starts_with("/btw")).count();
+    let earlier = |l: &str| l.trim().starts_with("(+") && l.trim().ends_with("earlier /btw)");
+    let top = edge + 1 + usize::from(earlier(lines[edge + 1]));
+    let first = top + lines[top..end].iter().take_while(|l| l.trim_start().starts_with("/btw")).count();
+    let asked = lines[top..first].last()?;
     let depth = |l: &str| l.len() - l.trim_start().len();
     let (mut answer, mut request, mut cut) = (String::new(), false, false);
     let mut new_paragraph = false;
@@ -211,6 +214,21 @@ pub mod tests {
         assert_eq!(btw_answer(&two).as_deref(), Some("Both hang."));
         let writing = drawn(&["is the roof tight?"], "and the doors?", "    ✳ Answering…", "tab to browse · x to clear history · esc to close");
         assert!(at_work(&btw_answer(&writing).unwrap()));
+    }
+
+    /// From the seventh on, the questions before it are cut, and a line above
+    /// them says how many.
+    #[test]
+    fn a_panel_is_read_however_many_were_asked_before() {
+        let five = ["one?", "two?", "three?", "four?", "five?"];
+        let shown = drawn(&five, "is the roof tight?", "    It is.", "c to copy · f to fork · esc to close");
+        let cut = shown.replacen("  /btw one?\n", "  (+12 earlier /btw)\n  /btw one?\n", 1);
+        assert_ne!(shown, cut);
+        let read = Some(Panel { question: "is the roof tight?".into(), answer: "It is.".into(), request: false });
+        assert_eq!((panel(&shown), panel(&cut)), (read.clone(), read));
+        // Only that line, and only with a question under it.
+        assert_eq!(panel(&shown.replacen("  /btw one?\n", "  Shortcuts\n  /btw one?\n", 1)), None);
+        assert_eq!(panel("▔▔▔▔▔▔▔▔\n  (+12 earlier /btw)\n    It is.\n\n  esc to close"), None);
     }
 
     /// An Esc for an overlay that isn't there would stop the session's turn.

@@ -1665,7 +1665,7 @@ impl Daemon {
                     }
                 }
             }
-            "list" => ok(serde_json::json!({ "items": self.sendq.items() })),
+            "list" => ok(serde_json::json!({ "items": self.sendq.items(), "in_the_way": self.sendq.covered_up() })),
             "cancel" => match id.map(|id| self.sendq.cancel(id)) {
                 Some(Ok(item)) => ok(serde_json::json!({ "cancelled": item })),
                 Some(Err(e)) => Response::err(format!("{e:#}")),

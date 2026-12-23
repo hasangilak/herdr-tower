@@ -1012,12 +1012,19 @@ question until its panel is closed (`side-questions.json`,
 `src/daemon/aside.rs`): an answer that comes after the 90 s goes to the session
 that asked as a note, and into the record; after ten minutes, or when
 something of the session's waits behind the panel, or an instruction is to go
-in, the panel is closed all the same. A panel is never a card or an alert, and
-nothing is typed under it: one of the user's own is left alone, and only when
-a request waited behind it for two minutes is there a card that says so. Any other session, or one whose answer doesn't show within
-90 s, is answered from its transcript, and says why. The question and the
-answer go into the history (`kind: progress`) and the session's thread. The
-brain asks this way when the user asks how something is going.
+in, the panel is closed all the same. The Esc is noted before it is pressed
+and never pressed twice; a screen that can't be read changes nothing.
+
+A panel is never a card or an alert, and nothing is typed under it: one of the
+user's own is left alone, and what is to go in waits until it is closed, an
+answer of the user's too. Only when a request of the session's waited behind
+one for two minutes is there a card that says so. When instructions wait that
+long, the brain gets one note, and `tower queue list` says why they wait.
+
+Any other session, or one whose answer doesn't show within 90 s, is answered
+from its transcript, and says why. The question and the answer go into the
+history (`kind: progress`) and the session's thread. The brain asks this way
+when the user asks how something is going.
 
 #### A session with a job running
 

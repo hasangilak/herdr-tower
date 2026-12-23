@@ -71,6 +71,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::arrived::{self, NotStarted};
+use super::aside::InTheWay;
 use crate::hc::SessionStatus;
 use crate::{config, hc};
 
@@ -87,6 +88,8 @@ const LOST_TRIES: usize = 3;
 const LOST_WAIT_MS: [u64; 2] = [GAP_MS, 60_000];
 /// The brain hears about a machine out of reach after this long.
 const UNREACHABLE_TELL_MS: u64 = 10 * 60_000;
+/// And about something on a free session's screen that keeps its instructions out, after this long.
+const COVERED_TELL_MS: u64 = 2 * 60_000;
 /// The same instruction again within this long is a retry, not a new one.
 const RETRY_MS: u64 = 10 * 60_000;
 /// Deliveries remembered (for retries and `after`).
@@ -533,6 +536,15 @@ fn turn_says(item: &Item, s: &Session) -> (bool, bool) {
     (moved, moved && carries(item))
 }
 
+/// Something on a free session's screen keeps out what waits for it (`Book::covered_up`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct CoveredUp {
+    since_ms: u64,
+    why: InTheWay,
+    /// Its brain heard it.
+    told: bool,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Book {
     next_id: u64,
@@ -559,6 +571,9 @@ struct Book {
     /// Sessions in a status nothing goes into (`error`, ...), told once.
     #[serde(default)]
     stuck: BTreeMap<String, String>,
+    /// Sessions that could take what waits for them, but for something on their screen (`SendQueue::in_the_way`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    covered_up: BTreeMap<String, CoveredUp>,
     /// Parked for a week with nobody retargeting or cancelling them: out of
     /// the way, not deleted (newest last).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1727,7 +1742,13 @@ impl SendQueue {
     fn tick(&self, h: &dyn Sessions) {
         self.expire_round(h, crate::history::now_ms());
         self.start_round(h);
-        let sessions = self.lock().sessions(crate::history::now_ms());
+        let sessions = {
+            let mut b = self.lock();
+            // (Nothing waits there any more: the next one's time starts anew.)
+            let waits: BTreeSet<String> = b.covered_up.keys().filter(|s| b.waiting_for(s) > 0).cloned().collect();
+            b.covered_up.retain(|s, _| waits.contains(s));
+            b.sessions(crate::history::now_ms())
+        };
         thread::scope(|scope| {
             for session in sessions {
                 if !self.busy.lock().unwrap_or_else(|e| e.into_inner()).insert(session.clone()) {
@@ -1884,6 +1905,50 @@ impl SendQueue {
         }
     }
 
+    /// What waits for `s` could go in now, and `way` says whether something
+    /// on its screen keeps it out (None: it couldn't, for another reason).
+    /// Its brain hears it once when that lasts: the session is idle, so
+    /// nothing else would say that its instructions don't arrive.
+    fn in_the_way(&self, h: &dyn Sessions, s: &Session, way: Option<Result<(), InTheWay>>, now: u64) {
+        let mut b = self.lock();
+        let why = match way {
+            Some(Err(why)) => why,
+            // (It works again: what stands there when it is free is timed anew, but the same panel isn't told twice.)
+            None if b.covered_up.get(&s.address).is_none_or(|c| c.told) => return,
+            _ => {
+                if b.covered_up.remove(&s.address).is_some() {
+                    let _ = self.save(&b);
+                }
+                return;
+            }
+        };
+        let n = b.waiting_for(&s.address);
+        let was = b.covered_up.get(&s.address).cloned();
+        let mut c = was.clone().unwrap_or(CoveredUp { since_ms: now, why, told: false });
+        c.why = why;
+        if !c.told && now.saturating_sub(c.since_ms) >= COVERED_TELL_MS {
+            c.told = true;
+            h.tell(Note {
+                space: None,
+                session: s.address.clone(),
+                name: s.name.clone(),
+                msg: format!("[queue] {} ({}) takes nothing now, with {n} instruction(s) waiting for it: {}.", s.address, s.name, why.for_the_brain(&s.address)),
+                speech: why.aloud(&s.name),
+            });
+        }
+        if was.as_ref() != Some(&c) {
+            b.covered_up.insert(s.address.clone(), c);
+            if let Err(e) = self.save(&b) {
+                eprintln!("[queue] {e:#}");
+            }
+        }
+    }
+
+    /// Why what waits for each session doesn't go in though it could, for `tower queue list`.
+    pub fn covered_up(&self) -> BTreeMap<String, String> {
+        self.lock().covered_up.iter().map(|(s, c)| (s.clone(), c.why.to_string())).collect()
+    }
+
     /// The session's next instruction, if it may take one now; or, while it
     /// works, a message from another session that may be typed in anyway
     /// (`Book::busy_pick`).
@@ -1897,7 +1962,8 @@ impl SendQueue {
         // A side question's panel on its screen would take what is typed: the tower's own is closed for
         // it (not while the book is held), under one of the user's own it waits.
         let due = self.lock().takes_one(s, now, || h.busy_minutes());
-        let clear = due && h.make_way(&s.address);
+        let way = due.then(|| h.make_way(&s.address));
+        self.in_the_way(h, s, way, now);
         let (item, busy) = {
             let mut b = self.lock();
             let Some((pos, busy)) = b.next_for(s, now, || h.busy_minutes()) else { return };
@@ -1965,7 +2031,7 @@ impl SendQueue {
                     return;
                 }
             }
-            if !clear {
+            if way != Some(Ok(())) {
                 return;
             }
             // Claimed, on disk, before it's typed.
@@ -2293,9 +2359,9 @@ trait Sessions: Sync {
         self.send(session, text, busy)
     }
     /// Makes sure that nothing on `session`'s screen takes what is typed
-    /// (`aside::make_way`). False: something of the user's does.
-    fn make_way(&self, _session: &str) -> bool {
-        true
+    /// (`aside::make_way`). Err: something does.
+    fn make_way(&self, _session: &str) -> Result<(), InTheWay> {
+        Ok(())
     }
     /// Whether `text`, typed into `session` at `since_ms` or later, reached
     /// it (`arrived`). None: nobody can tell.
@@ -2417,8 +2483,8 @@ impl Sessions for Herdr {
         super::typed::done(id, sent.is_ok());
         if sent? { Ok(()) } else { Err(NotStarted.into()) }
     }
-    fn make_way(&self, session: &str) -> bool {
-        session.contains('/') || super::aside::make_way(session)
+    fn make_way(&self, session: &str) -> Result<(), InTheWay> {
+        if session.contains('/') { Ok(()) } else { super::aside::make_way(session) }
     }
     fn arrived(&self, session: &str, text: &str, since_ms: u64) -> Option<bool> {
         arrived::arrived(session, text, since_ms)
@@ -2528,7 +2594,8 @@ fn option(start: &[String], name: &str) -> Option<String> {
     options(start).windows(2).find(|w| w[0] == name).map(|w| w[1].clone())
 }
 
-/// One line per instruction waiting, for `tower queue list`.
+/// One line per instruction waiting, for `tower queue list`. (`status_of`:
+/// what its session is, and why nothing goes in though it is free.)
 pub fn describe(items: &[Item], status_of: impl Fn(&str) -> Option<String>) -> Vec<String> {
     let starts = || match crate::disk::hold() {
         Some(why) => format!("starts when it may (not now: {why})"),
@@ -2725,8 +2792,8 @@ mod tests {
             }
             Ok(())
         }
-        fn make_way(&self, session: &str) -> bool {
-            !self.panels.lock().unwrap().contains(session)
+        fn make_way(&self, session: &str) -> Result<(), InTheWay> {
+            if self.panels.lock().unwrap().contains(session) { Err(InTheWay::Theirs) } else { Ok(()) }
         }
         fn arrived(&self, session: &str, text: &str, since_ms: u64) -> Option<bool> {
             self.reached.lock().unwrap().get(session).map(|r| r.iter().any(|(at, t)| *at >= since_ms && arrived::same(text, t)))
@@ -3643,6 +3710,81 @@ mod tests {
         h.panels.lock().unwrap().clear();
         q.tick(&h);
         assert_eq!((h.sent().len(), q.items().len()), (1, 0));
+    }
+
+    /// Its session is idle, so nothing else says that it doesn't arrive: its
+    /// brain hears so once when the panel stays, and the list says why. Once
+    /// the panel is gone it goes in, and another one's time starts anew.
+    #[test]
+    fn what_a_panel_keeps_out_is_told_once() {
+        let (q, _d) = queue();
+        let h = Fake::default();
+        h.set("t5", "idle");
+        let panel = |on: bool| {
+            *h.panels.lock().unwrap() = if on { BTreeSet::from(["t5".to_string()]) } else { BTreeSet::new() };
+        };
+        let back = |q: &SendQueue, ms: u64| q.lock().covered_up.values_mut().for_each(|c| c.since_ms -= ms);
+        panel(true);
+        q.add_with(&h, "t5", "Paint the boat shed.", &[], None).unwrap();
+        q.add_with(&h, "t5", "Then the doors.", &[], None).unwrap();
+        q.tick(&h);
+        back(&q, COVERED_TELL_MS - 5_000);
+        q.tick(&h);
+        assert_eq!(h.notes(), Vec::<String>::new(), "somebody reads an answer: not yet");
+        back(&q, 5_000);
+        for _ in 0..3 {
+            q.tick(&h);
+            back(&q, COVERED_TELL_MS);
+        }
+        let notes = h.notes();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].starts_with("[queue] t5 (") && notes[0].contains("2 instruction(s)") && notes[0].contains(&InTheWay::Theirs.for_the_brain("t5")), "{}", notes[0]);
+        assert_eq!(q.covered_up(), BTreeMap::from([("t5".to_string(), InTheWay::Theirs.to_string())]));
+        assert_eq!((h.sent().len(), q.items()[0].tries), (0, 0));
+        // Told before a restart: not again after it.
+        let q = {
+            let path = q.path.clone();
+            drop(q);
+            SendQueue::at(path)
+        };
+        q.tick(&h);
+        assert_eq!(h.notes().len(), 1);
+        // Closed: it goes in.
+        panel(false);
+        q.tick(&h);
+        assert_eq!((h.sent().len(), q.covered_up().len()), (1, 0));
+        // It worked on that one. Another panel, later: not told at once.
+        h.turn("t5");
+        h.set("t5", "working");
+        q.tick(&h);
+        settle(&q);
+        panel(true);
+        h.set("t5", "idle");
+        q.tick(&h);
+        assert_eq!(q.covered_up().len(), 1);
+        assert_eq!(h.notes().iter().filter(|n| n.contains("takes nothing now")).count(), 1);
+        // It works for an hour, and a panel stands there at its end: timed from then on.
+        back(&q, 3_600_000);
+        h.set("t5", "working");
+        q.tick(&h);
+        assert!(q.covered_up().is_empty());
+        h.set("t5", "idle");
+        q.tick(&h);
+        assert_eq!(h.notes().iter().filter(|n| n.contains("takes nothing now")).count(), 1);
+        // One that was told stays told while the session works in between.
+        back(&q, COVERED_TELL_MS);
+        for status in ["idle", "working", "idle", "idle"] {
+            h.set("t5", status);
+            q.tick(&h);
+            back(&q, COVERED_TELL_MS);
+        }
+        assert_eq!(h.notes().iter().filter(|n| n.contains("takes nothing now")).count(), 2);
+        // What waited is cancelled: nothing is kept of it.
+        for i in q.items() {
+            q.cancel(i.id).unwrap();
+        }
+        q.tick(&h);
+        assert!(q.covered_up().is_empty());
     }
 
     /// Lost three times, and there after all: sent to the same session again

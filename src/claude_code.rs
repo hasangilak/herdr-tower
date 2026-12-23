@@ -339,7 +339,7 @@ pub const TOUCH: &[Touch] = &[
     Touch {
         surface: "the /btw panel",
         file: "src/daemon/progress.rs",
-        patterns: &["/btw", "Esc to close", "Esc to dismiss"],
+        patterns: &["/btw", "Esc to close", "Esc to dismiss", "waiting for your answer", "earlier /btw"],
         words: &["side question", "side chat"],
         reads: true,
         binary: true,
