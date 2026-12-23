@@ -72,7 +72,7 @@ impl Default for Transcripts {
 }
 
 /// The transcript of a Claude Code session on this Mac.
-fn transcript(address: &str, t: &Value) -> Option<PathBuf> {
+pub(super) fn transcript(address: &str, t: &Value) -> Option<PathBuf> {
     questions::transcript_path_of(process(address, t, &hc::get)?)
 }
 

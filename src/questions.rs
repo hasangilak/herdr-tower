@@ -196,6 +196,11 @@ pub struct QuestionSet {
     /// late: what stands on it again when that answer doesn't go in.
     #[serde(skip)]
     pub seen: Option<Box<Seen>>,
+    /// The user's answer went in, and it is open again all the same (it never arrived, or they
+    /// gave another one): theirs alone. No tower answers it any more, and no restart closes it
+    /// because its session works. (Not for one they took back.)
+    #[serde(skip)]
+    pub answered_once: bool,
     /// When the session's terminal was made: the set is for that terminal
     /// (an address can come back for another one).
     #[serde(skip)]

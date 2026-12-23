@@ -569,7 +569,9 @@ they are read anew. With other answers it never comes back: it is a new card,
 under an id of its own, and is said. A tower that was asked first and answers
 late takes the card away; when its answer doesn't go in, at once or after
 waiting for the turn to end, the card is there again as the user saw it
-(`QuestionSet::seen`).
+(`QuestionSet::seen`). When the user's own answer never arrived, or another
+one they gave wasn't sent, those words stand behind the answers it had, which
+keep their places (`landed.rs`, `offer_again`).
 
 They are the set's recommendations for its one question, so the card's
 rows, the decision's `options` (the phone's buttons) and the reply typed

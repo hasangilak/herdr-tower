@@ -191,6 +191,7 @@ don't change in step 1.
 | Queued | Closed{SessionGone/TimedOut} | gone, too old (`REPLY_TTL_MS`), or the session moved on | `due_reply` → `Reply::stale` |
 | any open | Dismissed | the user dismisses | `dismiss` |
 | Queued, or closed as answered while its reply waits | Open | its answer is taken back | `take_back` |
+| Answered, or closed as answered | Open, the user's | their answer isn't in the session's transcript, and nobody else answered it there | `landed.rs`: `look_for` → `not_there` |
 | any but Answering | Closed{Replaced{by}} | the same dialog read again under a new id (same session, kind, tab titles) | `upsert` with `questions::redrawn` (today's fix). Today it replaces even an Answering set: the new rule waits for the typing to end |
 | any | Closed{Unblocked / AnsweredElsewhere} | the radar sees the session not blocked; or an answer finds no dialog | `seen` → `close_where`; `answer_as` "already answered" (today's fix) |
 | any | Closed{SessionGone} | the session ended | `Radar::gone` → `seen(.., "")` |
@@ -410,13 +411,16 @@ Where it differs from the design above:
   session's own terminal".
 - **Restart**: a restored set the brain never decided gets its 40 s wait
   again; one decided `auto` but not typed goes to the user (the tower doesn't
-  type after a restart without a fresh look); one being typed comes back
-  `failed`: the user's own answer is on its card, to try again, and one the
-  tower was typing goes to the user after five seconds. Any dropped waiting
+  type after a restart without a fresh look); a dialog being answered comes
+  back `failed`: the user's own answer is on its card, to try again, and one the
+  tower was answering goes to the user after five seconds. An answer in words is
+  noted before it is typed (`asks/landed.rs`), and the session's transcript says
+  whether its question is over or open again. Any dropped waiting
   reply (too old, moved on, gone, other terminal, not typed) is told, not only
   logged: the user's answer to the user, one the tower gave itself to the
   brain (`Asks::not_in`); and when its session still waits, the question is
-  the user's card again.
+  the user's card again. Only one of the tower's own that steps back because
+  another answer to the same question goes in is just logged.
 - **No word from Herdr** (`hc::Lookup::Unreachable`, `Shown::Unknown`: too
   slow, not running) is neither "gone" nor "answered": no set closes for it.
   The tower's own answer then goes to the user as a card; the user's own says

@@ -560,7 +560,7 @@ each have their own call and their own event (`GET /v1/decisions`,
 | `GET /v1/mute` | | `{"muted": bool}`: the tower-wide mute (`tower mute`). The state has it too (`muted`). |
 | `POST /v1/mute` | `{"muted": true}` | Mutes the tower (or unmutes it with `false`): it stops talking now (the phones get `hush`), the clips waiting to be fetched are dropped, and it says nothing on the Mac or any phone until unmuted. Text, chat and questions go on. Kept across restarts. |
 | `POST /v1/mode` | `{"mode": "ptt"\|"handsfree"\|"off"}` | The Mac microphone's mode. |
-| `POST /v1/questions/{id}/answer` | `{"answers":[{"tab":0,"choice":1},{"tab":1,"choice":{"options":[0,2],"other":"…"}}],"submit":true}`; or multipart: that JSON as a part named `json`, files for tab N's typed answer as parts named `tab<N>` | Types the answers into the session's dialog, checking the screen after each step, then submits after checking the review. `200 {"ok":true,"id","submitted"}`; `409 {"error":{"code":"stopped"\|"changed"\|"answered"\|"cannot_answer","message":"where and why"}}` (`answered`: the dialog was answered in the session meanwhile, and the set is closed; `changed`: the dialog asks something else now, and the set under its new id is in the questions, with `replaces` naming the old one when it is the same dialog read again); `400 bad_tab` (an answer for a tab the set doesn't have; nothing is typed or saved); `404`. Every tab's files are checked before any is saved. What was answered in the session's terminal stands: answers for those tabs are left out, and the keys start where the dialog is. When every answer sent was for such a tab, nothing is typed: `409 cannot_answer` ("Nothing was typed: … answered in its terminal already; still open: …", or "…; only Submit is left"); the set stays open. `{"answers": [], "submit": true}` submits a dialog whose questions are all answered; with one still open it is `409 cannot_answer` ("Not every question is answered yet: … still open"). |
+| `POST /v1/questions/{id}/answer` | `{"answers":[{"tab":0,"choice":1},{"tab":1,"choice":{"options":[0,2],"other":"…"}}],"submit":true}`; or multipart: that JSON as a part named `json`, files for tab N's typed answer as parts named `tab<N>` | Types the answers into the session's dialog, checking the screen after each step, then submits after checking the review. `200 {"ok":true,"id","submitted"}`; `409 {"error":{"code":"stopped"\|"changed"\|"answered"\|"cannot_answer","message":"where and why"}}` (`answered`: the dialog was answered in the session meanwhile, and the set is closed; `changed`: the dialog asks something else now, and the set under its new id is in the questions, with `replaces` naming the old one when it is the same dialog read again; or the first answer to a card that came back is in its session after all, `POST /v1/decisions/{id}/answer` below); `400 bad_tab` (an answer for a tab the set doesn't have; nothing is typed or saved); `404`. Every tab's files are checked before any is saved. What was answered in the session's terminal stands: answers for those tabs are left out, and the keys start where the dialog is. When every answer sent was for such a tab, nothing is typed: `409 cannot_answer` ("Nothing was typed: … answered in its terminal already; still open: …", or "…; only Submit is left"); the set stays open. `{"answers": [], "submit": true}` submits a dialog whose questions are all answered; with one still open it is `409 cannot_answer` ("Not every question is answered yet: … still open"). |
 | `DELETE /v1/questions/{id}` | | Dismisses it (a text question that isn't one, or one the user answers in the terminal). |
 | `PUT /v1/questions-policy` | `{"policy": "normal"\|"keep-moving"\|"ask-everything"}` | Saved in the Mac's config. |
 | `POST /v1/prs/{owner}/{repo}/{number}/confirm` | `{}` | Step one of a merge: GitHub is asked again, and the answer says what merging would do: `{"token","expires_ms","pr":{…},"method":"merge"\|"squash"\|"rebase","can":bool,"blocked":null\|"why","needs_override":null\|"what fails","warnings":["…"]}`. Show it to the user; the token is for this phone, this PR and its head commit as shown, for two minutes, once. `404 no_pr`, `503 github`. |
@@ -1242,6 +1242,22 @@ still good. The same answer again, 700 ms or more after the refusal (and
 within a minute), always goes in. `409 changed`: the answer at that number is another one now; look
 again.
 
+A card that came back since its answer didn't reach the session
+(`again`), answered once more, and the first answer is there after all: the
+same answer is a plain `200`, state `answered`. Another one is `409 changed`
+with a `message` that begins with "Not sent: your first answer reached": show
+it as it is, and keep the user's words. The card is still `open`, `again` is a
+new line with a new `at_ms`, and the new words are its last choice. Sent
+again two seconds after that or later, the new answer goes in.
+
+An answer to a card whose first answer is still on its way into the session is
+the same: a plain `200` for the same words, `409 changed` for others, with a
+`message` that begins with "Not sent: your first answer is still on its way".
+Nothing new was typed. A moment later the card has a new `again`, or is open
+with it, and the new words are among its choices (both in the same state). If
+its question is over by then, no card comes: a note says that neither went in,
+with both.
+
 An answer without `shown_ms` is taken as it comes, so an app that leaves it
 out protects nobody from an answer meant for another card. A merge without
 one is held to 600 ms since its confirm's answer. Words typed or said are
@@ -1505,6 +1521,11 @@ saying so to a tower in chat (the tower holds it with their words).
   when the user lets it go (`/unhold`, the Mac's "Back to waiting", `tower
   unhold`). Its `back` says why: `{"why": "PR #829 merged, which it waited
   for", "at_ms"}`; it stays on the card until it is answered or held again.
+- A card whose answer didn't reach its session has `back` too, with the very
+  same `why` and `at_ms` as its `again` ("Your answer didn't reach the session:
+  …"): the user can't know of it, so notify it once like any card that is
+  back. It means nothing else. The card is open and not on hold, also when it
+  was answered from there. An app that shows both lines shows this one once.
 - It can still be answered, merged or dismissed while held, as any other.
 
 **What the app needs for it:** an "On hold" section (from `on_hold`, per
@@ -1512,7 +1533,8 @@ space and in the main queue, muted spaces' left out of the main one as
 their decisions are) showing each card's title, `hold.reason` in quotes,
 who held it and since when, and a "Back to waiting" button (`/unhold`); a
 Hold action on every card that asks for an optional reason (`/hold`);
-"Back from hold: `back.why`" on a card that has `back`; the badge from
+"Back from hold: `back.why`" on a card that has `back` (only `back.why`,
+without those words, when `again` is the very same line); the badge from
 `count` as before (held ones are already out of it); and notification
 rule 5. Without these, an app built before this treats a held decision as
 gone from the queue (rule 4) and doesn't show it, which is safe: it is not
