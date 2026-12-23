@@ -76,7 +76,7 @@ fn history_in(dir: &Path, address: &str, lines: u32, now: SystemTime, run: &dyn 
         match run(&["read", address, "--lines", &lines.to_string()], HISTORY_WITHIN) {
             Err(e) if e.is::<TooLong>() => {
                 eprintln!("[hc] {address}: only its screen is read for the next hour ({e:#})");
-                let _ = mark.write_all(b"slow");
+                let _ = mark.0.write_all(b"slow");
             }
             // (No answer at all says nothing about that terminal.)
             out => return out,
@@ -105,16 +105,27 @@ pub fn free(address: &str) -> Result<()> {
 /// Terminal `address` for one look above its screen, until this is dropped.
 /// None: somebody else is at it, in this program or another, or it took too
 /// long there less than an hour ago (the file has a word in it since then).
-fn history_mark(dir: &Path, address: &str, now: SystemTime) -> Option<File> {
+fn history_mark(dir: &Path, address: &str, now: SystemTime) -> Option<Mark> {
     std::fs::create_dir_all(dir).ok()?;
     let mark = File::options().create(true).truncate(false).write(true).open(dir.join(address.replace('/', "_"))).ok()?;
     mark.try_lock().ok()?;
-    let had = mark.metadata().ok()?;
+    let mark = Mark(mark);
+    let had = mark.0.metadata().ok()?;
     if had.len() > 0 && now.duration_since(had.modified().ok()?).is_ok_and(|ago| ago < SCREEN_ONLY) {
         return None;
     }
-    mark.set_len(0).ok()?;
+    mark.0.set_len(0).ok()?;
     Some(mark)
+}
+
+/// A terminal's file, locked until this is dropped. Unlocked by hand then: a program that somebody else here
+/// starts in that moment has the file open too for a few milliseconds, and would hold the lock on.
+struct Mark(File);
+
+impl Drop for Mark {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
 }
 
 /// A program that was given up after its time.
@@ -697,6 +708,21 @@ mod tests {
         assert_eq!(read("mini/t6", 0, 3), is("screen", "mini/t6 0"));
         assert_eq!(read("t5", 40, 61), is("history", "t5 40"), "an hour later it may have it");
         assert_eq!(read("t5", 40, 62), is("history", "t5 40"), "and what was is forgotten");
+    }
+
+    /// Whoever is done with a terminal leaves it to the next one at once, also while a program that somebody
+    /// else started in between still has its file open.
+    #[test]
+    fn a_terminals_mark_is_let_go_at_once() {
+        let dir = crate::config::tests_own("history-marks-test").unwrap();
+        let mark = || history_mark(&dir, "t5", SystemTime::now());
+        let first = mark().unwrap();
+        // (As a program has it that was started just now.)
+        let started = first.0.try_clone().unwrap();
+        assert!(mark().is_none(), "one at a time");
+        drop(first);
+        assert!(mark().is_some());
+        drop(started);
     }
 
     /// A row of `hc ls` has nine things and no more; the rest is only in the whole record.
