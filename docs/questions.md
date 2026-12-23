@@ -299,6 +299,15 @@ you typed in its terminal"), with no `[question-text]` note to the brain,
 and not said. docs/quiet-tower.md, "Answered in the session's own
 terminal", has the whole of it.
 
+A question nobody has answered is open again after a restart of the tower: the
+same card, with its own answers, and not said a second time. That its session
+is at work by then says nothing, since the tower that knew on whose prompt has
+ended; it stays open while that turn runs, and from the next turn on it goes as
+always. It is over only when an answer had gone in or waits there, when a turn
+began while the answer was being typed, or when the session is gone. (An answer
+typed in the session's own terminal while no tower ran is one it doesn't know
+of: the card stays.)
+
 ## A question back
 
 Words typed on a card that ask something ("is it tested?") don't settle it

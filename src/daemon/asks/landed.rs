@@ -2013,7 +2013,7 @@ mod tests {
     }
 
     /// The tower starts again while the session of a card that came back is at work: the card
-    /// stays, however long that turn takes. One nobody answered goes, as ever.
+    /// stays, however long that turn takes. So does one nobody answered.
     #[test]
     fn a_restart_leaves_a_card_that_came_back() {
         for answered in [true, false] {
@@ -2031,10 +2031,10 @@ mod tests {
             nap(300);
             next.a.seen(&session, &json!({ "turn": 6, "created_ms": 1 }), &SessionStatus::Working);
             nap(150);
-            assert_eq!(next.a.get(&q.id).is_some_and(|s| s.state.phase == Phase::Open && s.answered_once), answered);
-            assert_eq!(next.a.list().len(), usize::from(answered));
+            assert!(next.a.get(&q.id).is_some_and(|s| s.state.phase == Phase::Open && s.answered_once == answered));
+            assert_eq!(next.a.list().len(), 1);
             // As the next answer to it keeps it, too, when that is taken back.
-            assert!(next.a.list().iter().all(|c| SavedSet::of(c).into_set().answered_once));
+            assert!(next.a.list().iter().all(|c| SavedSet::of(c).into_set().answered_once == answered));
         }
     }
 
