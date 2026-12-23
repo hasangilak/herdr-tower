@@ -190,10 +190,16 @@ pub fn run() -> Result<()> {
     {
         let watches = watches.clone();
         decisions.on_back(move |d, line| {
-            let address = d.sessions.first().map(|w| w.address.clone()).unwrap_or_default();
+            // (One that is over has none any more: whose question it was.)
+            let address = d.sessions.first().map(|w| &w.address).or(d.asked_by.first()).cloned().unwrap_or_default();
             watches.raise(&address, line);
         });
     }
+    // An answer no session is there for: every tower that raised its card hears so, else its space's.
+    decisions.on_nobody(|d, note| {
+        let told = d.raised_by.iter().filter(|name| brains::note_named(name, note).is_ok()).count();
+        if told > 0 { Ok(()) } else { brains::note(d.space.as_deref(), note, true) }
+    });
     decisions.start();
     // Words that were being read when the daemon stopped: nobody reads them on, so their cards stay open.
     askback::resume(&decisions, |space, text| brains::note(space, text, true));

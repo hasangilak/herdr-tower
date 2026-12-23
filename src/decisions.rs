@@ -1964,6 +1964,11 @@ pub struct Book {
     /// daemon to tell once (`Decisions::change` takes them).
     #[serde(skip)]
     pub came_back: Vec<(String, String)>,
+    /// Words the user typed on a card that closed in this change by itself,
+    /// before they were read (the card, the words): theirs again
+    /// (`Decisions::change` takes them).
+    #[serde(skip)]
+    pub unread: Vec<(String, String)>,
     /// The open PRs whose review is at work, as the PRs last stood (`sync_merges`).
     #[serde(skip)]
     pub at_review: Vec<AtReview>,
@@ -2110,7 +2115,8 @@ impl Book {
     fn left_at(&self, a: &Asked, now: u64) -> Option<usize> {
         let i = self.closed.iter().rposition(|c| a.turn_end && c.turn_end && c.kind == a.kind && c.space == a.space && c.is_of(&a.who.address) && c.keyed(&a.key))?;
         let c = &self.closed[i];
-        let lately = c.closed_ms.is_some_and(|t| now.saturating_sub(t) < AGAIN_UNANSWERED_MS);
+        // (Not one that gave words of theirs back: they answered it, as far as they knew, so it is a new card, and said.)
+        let lately = c.closed_ms.is_some_and(|t| now.saturating_sub(t) < AGAIN_UNANSWERED_MS) && c.being_read().is_none();
         (lately && (c.unanswered() || c.state == State::Stopped) && !self.open.iter().any(|o| o.id == c.id)).then_some(i)
     }
 
@@ -2139,6 +2145,8 @@ impl Book {
             }
             let mut d = self.closed.remove(i);
             (d.closed_ms, d.left) = (None, None);
+            // (Nobody reads those any more, and they were given back: `unread`.)
+            d.asked_back.retain(|a| !a.reading);
             d.sessions = who.to_vec();
             d.told = true;
             self.open.push(d);
@@ -2220,6 +2228,9 @@ impl Book {
         d.closed_ms = Some(now);
         for w in d.sessions.iter_mut() {
             w.waiting = false;
+        }
+        if state != State::Dismissed {
+            self.unread.extend(d.asked_back.iter().filter(|a| a.reading).map(|a| (d.id.clone(), a.words.clone())));
         }
         self.closed.push(d.clone());
         if self.closed.len() > KEEP_CLOSED {
@@ -2517,7 +2528,8 @@ impl Book {
         let mut over = vec![];
         for d in self.open.iter_mut().filter(|d| d.kind.asks()) {
             let mine: Vec<&Asked> = seats.iter().filter(|(_, id)| *id == d.id).map(|(a, _)| *a).collect();
-            let answering = d.state == State::Answering;
+            // (Words that are only being read are no answer that goes in.)
+            let answering = d.state == State::Answering && !d.asked_back.iter().any(|a| a.reading);
             let mut left = d.left;
             d.sessions.retain(|w| {
                 let stays = mine.iter().any(|a| a.who.address == w.address);
@@ -4139,6 +4151,30 @@ mod tests {
         goes_on(&mut b, "", 51 * MIN);
         let late = ask(&mut b, "q7", "t2", "Please confirm the price list for the spring sale.", 51 * MIN + AGAIN_UNANSWERED_MS);
         assert!(late.0 != after.0 && !late.1);
+    }
+
+    /// Words of theirs were being read on it as it went away, so they heard that those didn't go in:
+    /// asked again it is a card of its own, and said. An answer that goes back onto the old one
+    /// finds nothing being read there.
+    #[test]
+    fn a_question_whose_card_gave_words_back_is_said_when_it_is_asked_again() {
+        for (words, how) in [(false, State::Answered), (true, State::Answered), (true, State::Stopped)] {
+            let ask = |id: &str| QuestionSet { id: id.into(), ..waits("t1", "shop api", "Shop", "Please confirm the price list for the spring sale.") };
+            let mut b = Book::default();
+            let id = b.sync_questions(&asked_all(&[ask("q1")]), &|_| how, MIN).fresh[0].clone();
+            b.claim_told(&id);
+            if words {
+                b.read_words(&id, "yes, but why in spring?", MIN).unwrap();
+            }
+            assert_eq!(b.sync_questions(&[], &|_| how, 2 * MIN).closed.len(), 1);
+            assert_eq!((b.unread.len(), b.find(&id).unwrap().answer.as_str()), (usize::from(words), ""));
+            let mut late = b.clone();
+            assert!(late.answer_back(&id, &[Who::new("t1", "shop api")], "it didn't reach the session", 3 * MIN, Reopened::Lost));
+            assert_eq!((late.find(&id).unwrap().state, late.find(&id).unwrap().being_read()), (State::Open, None));
+            let ch = b.sync_questions(&asked_all(&[ask("q2")]), &|_| how, 3 * MIN);
+            let now = &b.open[0];
+            assert_eq!((now.id != id, now.told, ch.fresh.contains(&now.id)), (words, !words, true), "{words} {how:?}");
+        }
     }
 
     /// A session stands still at a prompt: asked again, even straight after

@@ -53,6 +53,8 @@ pub fn card_text(d: &Decision) -> String {
 /// How a decision back from hold is said (`Decisions::on_back`).
 type Say = Box<dyn Fn(&Decision, &str) + Send + Sync>;
 
+pub(super) mod unheard;
+
 #[derive(Clone)]
 pub struct Decisions {
     book: Arc<Mutex<Book>>,
@@ -82,6 +84,8 @@ pub struct Decisions {
     /// Since when each open decision asks just this, with these answers (`asked_since`); none: since before this run.
     /// A hold's end doesn't move it.
     asked: Arc<Mutex<std::collections::HashMap<String, u64>>>,
+    /// What the user said on a card and nobody got (`unheard`).
+    unheard: unheard::Unheard,
 }
 
 /// What a decision asks: its question, and its answers in their order.
@@ -109,6 +113,7 @@ impl Decisions {
             tell_on_card: Arc::default(),
             presses: Arc::default(),
             asked: Arc::default(),
+            unheard: Default::default(),
         }
     }
 
@@ -184,7 +189,7 @@ impl Decisions {
     /// never leave the older queue in the state.
     pub(super) fn change<R>(&self, f: impl FnOnce(&mut Book, u64) -> R) -> R {
         let now = crate::history::now_ms();
-        let (r, back, review_held) = {
+        let (r, back, review_held, unread) = {
             let mut b = lock(&self.book);
             let before = b.clone();
             let r = f(&mut b, now);
@@ -192,6 +197,7 @@ impl Decisions {
             b.wake(now);
             let back = std::mem::take(&mut b.came_back);
             let review_held = std::mem::take(&mut b.review_held);
+            let unread = unheard::unread(&mut b);
             if *b != before {
                 self.save(&b);
                 let mut asked = lock(&self.asked);
@@ -216,8 +222,11 @@ impl Decisions {
             if open(&b) != open(&before) {
                 super::missions::kick();
             }
-            (r, back, review_held)
+            (r, back, review_held, unread)
         };
+        for (d, words) in unread {
+            self.words_back(&d, &words, unheard::OVER);
+        }
         for (id, why) in back {
             self.came_back(&id, &why);
         }
@@ -282,6 +291,7 @@ impl Decisions {
     /// How a decision that comes back from hold is said (the daemon's).
     pub fn on_back(&self, say: impl Fn(&Decision, &str) + Send + Sync + 'static) {
         let _ = self.back.set(Box::new(say));
+        self.say_what_waited();
     }
 
     /// Since when the open decision `id` asks what it asks now, with these
@@ -1207,11 +1217,17 @@ impl Decisions {
                 Ok(json!({ "ok": true, "id": id, "state": state.word(), "answered": answered, "errors": errors, "rule": rule }))
             }
             Act::Send { to, text, label } => {
-                let (mut sent, mut errors) = (vec![], vec![]);
+                let (mut sent, mut errors, mut got, mut missed) = (vec![], vec![], vec![], vec![]);
                 for w in &to {
                     match (with.send)(&w.address, &text) {
-                        Ok(v) => sent.push(v),
-                        Err(e) => errors.push(format!("{}: {e:#}", w.address)),
+                        Ok(v) => {
+                            sent.push(v);
+                            got.push(w.address.clone());
+                        }
+                        Err(e) => {
+                            errors.push(format!("{}: {e:#}", w.address));
+                            missed.push((w.address.clone(), format!("{e:#}")));
+                        }
                     }
                 }
                 if sent.is_empty() && !to.is_empty() {
@@ -1219,6 +1235,11 @@ impl Decisions {
                 }
                 self.change(|b, _| b.note_via(id, sent.iter().filter_map(queued_to).collect()));
                 self.answered(id, &label);
+                if to.is_empty() {
+                    self.reached_nobody(&d, &label);
+                } else if !missed.is_empty() {
+                    self.missed(&d, &label, &got, &missed);
+                }
                 let rule = rule_view(&d, &label);
                 Ok(json!({ "ok": true, "id": id, "state": "answered", "answer": label, "sent": sent, "errors": errors, "rule": rule }))
             }
@@ -1262,15 +1283,21 @@ impl Decisions {
                 Ok(json!({ "ok": true, "id": id, "state": "answered", "answer": label, "plan": done }))
             }
             Act::PrNote { to, prs, text } => {
-                let (mut sent, mut errors, mut reached) = (vec![], vec![], vec![]);
+                let (mut sent, mut errors, mut reached, mut missed) = (vec![], vec![], vec![], vec![]);
                 for (address, words) in &to {
                     match (with.send)(address, words) {
                         Ok(v) => {
                             sent.push(v);
                             reached.push(address.clone());
                         }
-                        Err(e) => errors.push(format!("{address}: {e:#}")),
+                        Err(e) => {
+                            errors.push(format!("{address}: {e:#}"));
+                            missed.push((address.clone(), format!("{e:#}")));
+                        }
                     }
+                }
+                if !reached.is_empty() && !missed.is_empty() {
+                    self.missed(&d, &text, &reached, &missed);
                 }
                 if reached.is_empty() {
                     return Err(Refused::Failed(format!("it couldn't be sent: {}", errors.join("; "))));

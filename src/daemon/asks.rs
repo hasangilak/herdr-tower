@@ -413,6 +413,16 @@ impl std::fmt::Display for FirstThere {
 
 impl std::error::Error for FirstThere {}
 
+/// How what they read of it begins.
+const FIRST: &str = "Not sent: your first answer";
+
+/// Whether the user hears of an answer that was refused with `why` anyway, on
+/// its card or in a note (`landed`): it was typed and not taken, or another
+/// one of theirs is there first.
+pub(super) fn heard(why: &str) -> bool {
+    why.starts_with(FIRST) || why.contains(&NotStarted.to_string())
+}
+
 /// Closed sets remembered, so a late action on one hears how it ended.
 const KEEP_PAST: usize = 100;
 
@@ -2862,13 +2872,16 @@ impl Asks {
         // Its question, still open: these words answer it.
         let open = {
             let mut i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let open = i.sets.iter().any(|s| s.session == address && s.kind == "text");
-            if open {
+            let open: Vec<String> = i.sets.iter().filter(|s| s.session == address && s.kind == "text").map(|s| s.id.clone()).collect();
+            if !open.is_empty() {
                 i.typed_words.insert(address.to_string(), (words.clone(), at_ms));
             }
             open
         };
-        if open {
+        if !open.is_empty() {
+            if let Some(d) = self.decisions.get() {
+                open.iter().for_each(|set| d.typed_there_too(set, &words));
+            }
             self.close_where(address, |s| s.kind == "text", |_| CloseWhy::Unblocked, true);
             return true;
         }

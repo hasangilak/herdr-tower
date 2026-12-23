@@ -4549,7 +4549,7 @@ pub(crate) fn plain_yes(o: &Opt) -> bool {
 }
 
 /// A plain no: "No", "No, keep planning", "No, and tell Codex what to do differently".
-fn plain_no(o: &Opt) -> bool {
+pub(crate) fn plain_no(o: &Opt) -> bool {
     PLAIN_NO.contains(&option_words(o).as_str()) && !widens(o)
 }
 

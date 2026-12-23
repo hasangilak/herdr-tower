@@ -1,0 +1,80 @@
+# How an answer of the user's can end, and who hears of it
+
+The rule: no answer of the user's is thrown away without somebody hearing of
+it. Each way one can end has a row here, with the test that holds it. A change
+to how answers are typed, looked for, kept or shown is held against this list,
+and a new way to end gets a row and a test of its own.
+
+The code: `src/daemon/asks.rs` (typing, waiting), `src/daemon/asks/landed.rs`
+(whether it is in its session), `src/daemon/askback.rs` (words read first),
+`src/daemon/decisions/unheard.rs` (what nobody got). "Record" is a line in the
+history; "note" is said to the user (`tower history` keeps it too).
+
+## A. At the door: nothing was typed
+
+| | How it ends | Who hears | Test |
+|---|---|---|---|
+| A1 | Pressed too soon, the card changed, it is over, answered already, or the words mean nothing on it | Whoever pressed reads why; the card is as it was | `an_answer_says_how_long_its_card_was_in_view`, `the_queue_is_read_answered_and_dismissed` |
+| A2 | Typing fails before the first key | Whoever pressed reads why; the card is as it was | `an_answer_that_was_never_typed_leaves_the_card_as_it_was` |
+| A3 | As A2, and it was given again meanwhile (a phone that sends twice) | The card says so, told once | the same |
+
+## B. In words, typed (at once, or when the turn it waited for ends)
+
+| | How it ends | Who hears | Test |
+|---|---|---|---|
+| B1 | It is there | Nobody needs to; the card is over | `an_answer_that_arrived_never_brings_a_card_back` |
+| B2 | It is there behind other words in the input box | Record. One word that only ends another word or a number doesn't count: then a note, though it may stand there | `an_answer_behind_other_words_is_there`, `what_the_user_typed_there_is_told_from_everything_else` |
+| B3 | Nobody can tell (Codex, another Mac, a `/command`, a picture's path, after `/clear`, or Claude Code was quit and its terminal goes on) | Record, and it counts as in. On purpose: a note at each of these would be noise | questions.md, "nobody can tell" |
+| B4 | It isn't there and its question is open | The card is open again with the words on it, told once | `an_answer_that_isnt_there_brings_its_card_back_with_it`, `a_card_comes_back_with_the_words_on_it` |
+| B5 | It isn't there and its question is over | The words come back in one note. A session that ended is asked by the transcript it left | `a_lost_answer_comes_back_in_words_when_its_question_is_over`, `a_session_that_ended_says_by_its_transcript_whether_the_answer_came`, `a_waited_answer_whose_question_is_over_comes_back_in_words` |
+| B6 | As B5, with another answer given meanwhile | Both in that note | `another_answer_to_a_question_that_is_over_comes_back_too` |
+| B7 | It is there late after all | Record; its card closes again | `an_answer_that_comes_late_closes_its_card_again` |
+| B8 | Herdr reports an error although the text went in | It is looked for once before anybody reads that it isn't in: there, it is B1 | `an_error_after_the_answer_went_in_is_no_lost_answer` |
+| B9 | The user types `/clear` there between the noting of its transcript and the typing, and the session ends before the look | A note that it didn't go in, though the new transcript has it. Known, by reading: nothing is typed twice, and the session is over | |
+
+## C. In words, waiting for the turn's end
+
+| | How it ends | Who hears | Test |
+|---|---|---|---|
+| C1 | Taken back | The card says so | `another_answer_that_waits_can_be_undone` |
+| C2 | Too old, or its session went on without it, ended or is another | The words come back in a note; a tower's own goes back to the tower | `a_reply_that_cant_go_in_comes_back_to_whose_it_was` |
+| C3 | The user typed the same in the terminal, or what a reader says answers it too | Record only, on purpose: the session has an answer of theirs | questions.md |
+| C4 | An answer to the session's next question takes its place | The words come back in a note; a tower's own: that tower | `an_answer_that_loses_its_place_comes_back_in_words`, `a_towers_own_answer_that_loses_its_place_is_its_own_to_hear` |
+| C5 | The tower starts again | It waits on; when its session is gone, the words come back in a note | `a_restart_picks_the_cards_up_where_they_were` |
+| C6 | The tower stops as it takes the answer out to type it | It waits still, and is typed once after the start. Noted as going in by then, it is D | `an_answer_that_waited_is_in_the_file_until_it_is_noted_as_going_in` |
+
+## D. The tower starts again while an answer is looked for
+
+| | How it ends | Who hears | Test |
+|---|---|---|---|
+| D1 | Its session is there | It is looked for once more, then as B | `a_restart_in_between_looks_again` |
+| D2 | Its session is gone, whoever has its address by now | The transcript it left says whether it came: then record; not there, the words come back in one note, with another answer given meanwhile. Told once: not when its card had come back already. No transcript that was surely its own: record, as B3 | `a_session_that_is_over_after_a_restart_says_whether_the_answer_came`, `a_restart_gives_the_other_answer_back_when_its_session_is_gone` |
+
+## E. With keys, on a dialog
+
+| | How it ends | Who hears | Test |
+|---|---|---|---|
+| E1 | It stops half way | Whoever pressed reads why; the card has the error | `the_same_set_read_again_keeps_where_it_stands` |
+| E2 | It has a result, or the dialog is gone and its command runs | Nothing is claimed | `a_dialog_is_judged_by_its_result` |
+| E3 | The dialog still stands there | The card is open again, told once | the same |
+| E4 | Claude Code had refused the command by itself already | A note: it came too late, and what was asked. Not after a plain no, and not when the session has a card by then that says so (one that comes later adds that it stopped there). For a question nobody can tell why it is over (it may have been the user's own Esc): record only | `a_yes_that_came_after_claude_code_refused_is_told` |
+
+## F. Words typed on a card that are read first ("is it a question?")
+
+| | How it ends | Who hears | Test |
+|---|---|---|---|
+| F1 | They settle it | As above. When the user did something else with the card meanwhile, nothing is said: it was them. On hold: told | `what_the_user_does_meanwhile_wins_over_the_reading`, `a_hold_while_the_words_are_read_wins` |
+| F2 | The card is over by itself before they were read | The words come back whole in a note, with a line in the record, which doesn't call the card answered. In a muted space and of a held card too. Asked again, the card is said again. Not when they typed the same in the terminal, or dismissed the card | `words_on_a_card_that_is_over_meanwhile_go_back_to_the_user`, `a_dismissed_card_gives_no_words_back`, `words_come_back_in_a_muted_space_and_of_a_held_card`, `a_merge_that_goes_through_while_words_are_read_gives_them_back`, `the_record_says_what_was_not_sent`, `a_question_whose_card_gave_words_back_is_said_when_it_is_asked_again` |
+| F3 | The card is over between reading and sending | As F2 | `words_that_find_their_card_over_go_back_to_the_user` |
+| F4 | As F2, across a restart | As F2, once there is somebody to say it | `words_that_were_being_read_at_a_stop_go_back_when_their_card_is_over_at_the_start` |
+| F5 | They can't go in and the card is open | The card says why, with their start. Longer ones come back whole in a note beside it. When it was typed and not taken, B4 says it, once | `long_words_that_cant_go_in_are_not_cut_off`, `words_read_first_and_not_taken_are_told_once`, `words_that_the_card_offers_in_a_moment_are_not_told_twice` |
+
+## G. A raised card: its answer goes through the queue
+
+| | How it ends | Who hears | Test |
+|---|---|---|---|
+| G1 | It arrived | Nobody needs to | `the_queue_is_read_answered_and_dismissed` |
+| G2 | Not taken after its tries, its session gone, or parked for a week | It is kept, and a tower is told each time | `what_is_lost_three_times_is_not_typed_again`, `a_parked_instruction_expires_after_a_week_and_is_kept` |
+| G3 | The user had told the session themselves | Record, and the tower | `what_the_user_already_told_a_session_is_not_sent_again` |
+| G4 | It was for several sessions and one can't be sent it | A note names the one that didn't get it, and why. (In a question set, such a session has its own card still) | `an_answer_that_only_some_sessions_got_says_which_did_not`, `words_about_prs_say_which_session_did_not_get_them` |
+| G5 | The card names no session | The tower that raised it hears that the answer is its to act on, and the user nothing. When no tower can take it, the user hears | `an_answer_nobody_is_there_for_goes_to_the_tower_that_raised_it` |

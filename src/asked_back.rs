@@ -110,6 +110,11 @@ pub fn quoted(words: &str) -> String {
     cut_at_word(&one_line(words), 160)
 }
 
+/// Whether `quoted` leaves something of them out.
+pub fn cut(words: &str) -> bool {
+    quoted(words) != one_line(words)
+}
+
 /// The card's line while its question waits. (Mac and phone put the time behind it: "… at 10:29".)
 pub fn waits_line(words: &str) -> String {
     format!("Waiting for the answer to \"{}\", asked", quoted(words))

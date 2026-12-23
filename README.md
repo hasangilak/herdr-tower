@@ -252,5 +252,6 @@ picks up a change). The main settings:
 - [docs/planning-v2.md](docs/planning-v2.md): plans with stages, critic, spikes and revisions.
 - [docs/state-machines.md](docs/state-machines.md): the state machines behind sessions, questions, queued instructions and jobs.
 - [docs/questions.md](docs/questions.md): how session questions are read and answered.
+- [docs/answer-endings.md](docs/answer-endings.md): every way an answer of yours can end, and who hears of it.
 - [docs/quiet-tower.md](docs/quiet-tower.md): the panel's design, every state.
 - [docs/mobile-api.md](docs/mobile-api.md): the phone API.

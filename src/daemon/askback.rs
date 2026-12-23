@@ -18,6 +18,8 @@
 //! - Whatever else is done with the card meanwhile (one of its answers,
 //!   Undo, dismissed, over) wins: the reading is dropped (`words_read`). Put
 //!   on hold meanwhile, an answer isn't carried out; a question is still asked.
+//! - A card that is over by itself before its words were read gives them back
+//!   to the user, whole (`decisions::unheard`), also across a restart.
 //! - A question no tower had when the daemon stopped is asked again (`resume`).
 
 use std::sync::Arc;
@@ -27,9 +29,11 @@ use std::time::Duration;
 use anyhow::Result;
 use serde_json::{Value, json};
 
+use super::asks::heard;
+use super::decisions::unheard::OVER;
 use super::decisions::{Decisions, Refused};
 use crate::asked_back;
-use crate::decisions::{Decision, Kind};
+use crate::decisions::{Decision, Kind, State};
 
 /// Whether words typed on a card settle it: (the card, the words).
 pub type Reads = Arc<dyn Fn(&str, &str) -> Result<bool> + Send + Sync>;
@@ -89,7 +93,11 @@ pub fn first(d: &Decisions, id: &str, body: &Value, submit: bool, reads: Reads, 
             // said, though a card on hold is silent else, and out of the queue.
             let line = asked_back::held_line(&words2);
             if let Some(held) = me.get(&id2).filter(|c| c.again.as_ref().is_some_and(|b| b.why == line && b.at_ms == at)) {
-                me.say(&Decision { hold: None, ..held }, line.trim_end_matches(" Typed"));
+                if asked_back::cut(&words2) {
+                    me.words_back(&held, &words2, "it was put on hold meanwhile");
+                } else {
+                    me.say(&Decision { hold: None, ..held }, line.trim_end_matches(" Typed"));
+                }
             }
             return;
         };
@@ -97,15 +105,23 @@ pub fn first(d: &Decisions, id: &str, body: &Value, submit: bool, reads: Reads, 
             eprintln!("[decisions] {id2}: the user asks something back on it");
             return hand_on(&me, &card, at, &then.ask);
         }
-        let line = card.again.clone();
         match (then.answer)() {
-            Ok(_) | Err(Refused::Closed { .. } | Refused::Unknown(_)) => {}
-            // (What refused it says so on the card itself, with their words as one of its answers: `asks::FirstThere`.)
-            Err(Refused::Changed(_)) if me.get(&id2).is_some_and(|c| c.again != line) => {}
+            Ok(_) => {}
+            // It was over by then: by itself, or they dismissed it in that moment.
+            Err(Refused::Closed { state: State::Dismissed, .. }) => {}
+            Err(Refused::Closed { .. } | Refused::Unknown(_)) => me.words_back(&it, &words2, OVER),
+            // (Its card says so itself, with their words as one of its answers, or a note does.)
+            Err(Refused::Changed(why)) if heard(&why) => {}
+            Err(Refused::Questions(all)) if all.iter().any(|(_, why)| heard(why)) => {}
             // Its sender was told that it is being read: the card says that it didn't go in.
             Err(e) => {
                 let why = format!("Your answer \"{}\" didn't go in ({e}). Tried", crate::gist::cut_at_word(&words2, 160));
                 me.change(|b, now| b.say_on(&id2, &why, now));
+                if me.get(&id2).is_none_or(|c| c.closed_ms.is_some()) {
+                    me.words_back(&it, &words2, OVER);
+                } else if asked_back::cut(&words2) {
+                    me.words_back(&it, &words2, &format!("{} (its card is still open)", e.to_string().trim_end_matches('.')));
+                }
             }
         }
     };
@@ -885,5 +901,222 @@ pub(crate) mod tests {
         let d = after.get(&id).unwrap();
         assert_eq!((d.state, d.asked_back.len(), d.asked_back[0].reading, log(&notes).len()), (State::Open, 1, false, 1));
         std::fs::remove_file(&path).unwrap();
+    }
+
+    /// A question of the session `t` on a card of the user's, and the words they typed on it are being read.
+    fn read_on(t: &str) -> (crate::daemon::asks::Asks, Rig, String) {
+        let (a, d, _) = crate::daemon::asks::tests::deciding(|| Level::Decisions);
+        let (_, id) = crate::daemon::asks::tests::open_question(&a, &d, t);
+        let r = rig_of(d);
+        let then = Then { answer: Box::new(|| panic!("its card is over")), ask: Box::new(|_, _| panic!("nobody is asked")) };
+        first(&r.d, &id, &json!({ "other": WORDS, "by": "mac" }), true, r.reads.clone(), then).unwrap();
+        (a, r, id)
+    }
+
+    const WORDS: &str = "yes, why not, but leave the small boats out of it?";
+
+    /// The card is over by itself while the words on it are read (its session ended, or was
+    /// answered in its terminal): they have them back, whole and once, and the record doesn't
+    /// say that the card was answered with them.
+    #[test]
+    fn words_on_a_card_that_is_over_meanwhile_go_back_to_the_user() {
+        for (settles, typed) in [(true, None), (false, None), (true, Some("Count the oars first.")), (false, Some("Count the oars first.")), (true, Some(WORDS))] {
+            let at = format!("settles {settles}, typed {typed:?}");
+            let t = format!("tw-over-{settles}-{}", typed.map_or(0, str::len));
+            let (a, r, id) = read_on(&t);
+            a.seen(&t, &Value::Null, &if typed.is_some() { crate::hc::SessionStatus::Working } else { crate::hc::SessionStatus::Gone });
+            if let Some(words) = typed {
+                a.typed_there(&t, words, crate::history::now_ms());
+            }
+            assert!(r.d.get(&id).unwrap().closed_ms.is_some(), "{at}");
+            r.says.send(Ok(settles)).unwrap();
+            until(|| Arc::strong_count(&r.reads) == 1);
+            until(|| typed.is_none() || !r.d.get(&id).unwrap().answer.is_empty());
+            let over = r.d.get(&id).unwrap();
+            // (What they typed in its terminal is in its session.)
+            let said = log(&r.said);
+            assert_eq!(said.iter().filter(|l| l.ends_with(&format!("You wrote: \"{WORDS}\""))).count(), usize::from(typed != Some(WORDS)), "{at}: {said:?}");
+            assert!(said.iter().all(|l| l.contains(OVER) && l.contains(&over.title)), "{at}: {said:?}");
+            assert_eq!(over.answer, typed.map(|w| format!("in its terminal: {w}")).unwrap_or_default(), "{at}");
+        }
+    }
+
+    /// They dismissed it themselves: nothing is said of what they typed on it before.
+    #[test]
+    fn a_dismissed_card_gives_no_words_back() {
+        let (_a, r, id) = read_on("tw-over-dismissed");
+        r.d.dismiss(&id).unwrap();
+        r.says.send(Ok(true)).unwrap();
+        until(|| Arc::strong_count(&r.reads) == 1);
+        assert_eq!((log(&r.said), r.state(&id)), (vec![], State::Dismissed));
+    }
+
+    /// Over by itself just as they were to go in, or dismissed in that moment.
+    #[test]
+    fn words_that_find_their_card_over_go_back_to_the_user() {
+        let late = || Refused::Questions(vec![("t5".into(), "already answered: it is over".into())]);
+        for (over, refused, back) in [(State::Stopped, None, 1), (State::Answered, None, 1), (State::Dismissed, None, 0), (State::Answered, Some(late()), 1)] {
+            let r = rig();
+            let id = r.raise();
+            r.said.lock().unwrap().clear();
+            let (d, i) = (r.d.clone(), id.clone());
+            let answer = move || {
+                d.change(|b, now| b.close(&i, over, now));
+                Err(refused.unwrap_or(Refused::Closed { id: i.clone(), state: over }))
+            };
+            first(&r.d, &id, &json!({ "other": WORDS, "by": "mac" }), true, r.reads.clone(), Then { answer: Box::new(answer), ask: Box::new(|_, _| panic!("nobody is asked")) }).unwrap();
+            r.says.send(Ok(true)).unwrap();
+            until(|| Arc::strong_count(&r.reads) == 1);
+            assert_eq!(log(&r.said).iter().filter(|l| l.contains(WORDS)).count(), back, "{over:?}: {:?}", log(&r.said));
+        }
+    }
+
+    /// Another answer of theirs is on its way in: the card has these words in a moment
+    /// (`asks::landed`), so nothing is said here, and nothing written over its line.
+    #[test]
+    fn words_that_the_card_offers_in_a_moment_are_not_told_twice() {
+        let r = rig();
+        let id = r.raise();
+        r.said.lock().unwrap().clear();
+        let answer = || Err(Refused::Changed("Not sent: your first answer is still on its way into shop app: “Yes” Your new one is on the card in a moment, to send if it should go in too.".into()));
+        let long = format!("{WORDS} {}", "Paint the pier, then count the boats. ".repeat(8));
+        first(&r.d, &id, &json!({ "other": long, "by": "mac" }), true, r.reads.clone(), Then { answer: Box::new(answer), ask: Box::new(|_, _| panic!("nobody is asked")) }).unwrap();
+        r.says.send(Ok(true)).unwrap();
+        until(|| Arc::strong_count(&r.reads) == 1);
+        assert_eq!((log(&r.said), r.d.get(&id).unwrap().again), (vec![], None));
+    }
+
+    /// The tower stopped while they were read, and the card is over by the next start (its
+    /// session is gone): that is seen before anybody can be told, so it waits until then.
+    #[test]
+    fn words_that_were_being_read_at_a_stop_go_back_when_their_card_is_over_at_the_start() {
+        let path = std::env::temp_dir().join(format!("tower-over-at-start-{}.json", std::process::id()));
+        let shared = || crate::daemon::state::Shared::new(crate::daemon::state::State::new("ptt", "test", "test"));
+        let (a, d, _) = crate::daemon::asks::tests::deciding(|| Level::Decisions);
+        crate::daemon::asks::tests::open_question(&a, &d, "tw-over-start");
+        let before = Decisions::at(shared(), path.clone());
+        before.sync_questions(&a.list(), &|_| State::Stopped, &|| true);
+        let id = before.for_question(&a.list()[0].id)[0].clone();
+        before.change(|b, now| b.read_words(&id, WORDS, now)).unwrap();
+        let after = Decisions::at(shared(), path.clone());
+        after.sync_questions(&[], &|_| State::Stopped, &|| true);
+        assert_eq!((after.get(&id).unwrap().state, after.get(&id).unwrap().answer.as_str()), (State::Stopped, ""));
+        let said: Log = Arc::default();
+        let s = said.clone();
+        after.on_back(move |_, line| s.lock().unwrap().push(line.to_string()));
+        resume(&after, |_, _| panic!("nobody is asked"));
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(&log(&said)[..], [one] if one.contains(WORDS)), "{:?}", log(&said));
+    }
+
+    /// A card shows the start of what couldn't go in. Longer words come back whole beside it.
+    #[test]
+    fn long_words_that_cant_go_in_are_not_cut_off() {
+        let long = format!("yes, why not? {} and the oars last", "Paint the pier, then count the boats. ".repeat(8));
+        for (words, held, whole) in [(&long[..], false, true), (WORDS, false, false), (&long[..], true, true), (WORDS, true, false)] {
+            let r = rig();
+            let who = Some(Who::new("t-gone", "shop app"));
+            let raise = Raise { detail: String::new(), space: Some("Shop".into()), who, why: "design".into(), text: "Shall I put it online?".into(), options: vec![], by_tower: false };
+            let id = r.d.raise(raise).0.id;
+            r.said.lock().unwrap().clear();
+            r.decide(&id, json!({ "other": words, "by": "mac" })).unwrap();
+            if held {
+                r.d.hold(&id, "", "the user").unwrap();
+            }
+            r.says.send(Ok(true)).unwrap();
+            until(|| Arc::strong_count(&r.reads) == 1);
+            let (said, line) = (log(&r.said), r.d.get(&id).unwrap().again.unwrap().why);
+            assert!(line.contains("didn't go in"), "{line}");
+            assert!(!whole || said[0].contains(if held { "it was put on hold meanwhile" } else { "no such session (its card is still open)" }), "{said:?}");
+            assert_eq!((said.iter().filter(|l| l.ends_with(&format!("You wrote: \"{words}\""))).count(), said.len()), (usize::from(whole), usize::from(whole || held)), "held {held}: {said:?}");
+        }
+    }
+
+    /// An answer for two sessions that one of them didn't get: a note says which, and what it was.
+    #[test]
+    fn an_answer_that_only_some_sessions_got_says_which_did_not() {
+        for (names, note) in [(["t5", "t-gone"], true), (["t5", "t6"], false)] {
+            let r = rig();
+            let raise = Raise { detail: "Both wait.".into(), space: Some("Shop".into()), who: Some(Who::new(names[0], "shop app")), why: "design".into(), text: "Shall both go on?".into(), options: vec![], by_tower: false };
+            let id = r.d.raise_for(raise, vec![Who::new(names[1], "shop api")]).0.id;
+            r.said.lock().unwrap().clear();
+            r.decide(&id, json!({ "other": "Go on.", "by": "mac" })).unwrap();
+            let said = log(&r.said);
+            let wants = "Your answer to \"Shall both go on?\" reached shop app, but not shop api (no such session).\n\nYour answer: \"Go on.\"";
+            assert_eq!(said, if note { vec![wants.to_string()] } else { vec![] });
+            assert_eq!(r.state(&id), State::Answered);
+        }
+    }
+
+    /// The same with words about PRs that two sessions have.
+    #[test]
+    fn words_about_prs_say_which_session_did_not_get_them() {
+        let r = rig();
+        let pr = crate::daemon::decisions::tests::pr;
+        r.d.sync_prs(&[pr(12, "dev", "t5"), pr(13, "dev", "t-gone")]);
+        let id = r.d.listed(None, false)["decisions"][0]["id"].as_str().unwrap().to_string();
+        assert_eq!(r.d.get(&id).unwrap().prs.len(), 2, "one card for both");
+        r.said.lock().unwrap().clear();
+        r.decide(&id, json!({ "other": "rename the button", "by": "mac" })).unwrap();
+        let said = log(&r.said);
+        assert!(said.len() == 1 && said[0].contains("but not") && said[0].contains("no such session") && said[0].ends_with("Your answer: \"rename the button\""), "{said:?}");
+        assert_eq!((r.d.get(&id).unwrap().notes[0].to.clone(), r.state(&id)), (vec!["t5".to_string()], State::Open));
+    }
+
+    /// A PR is merged while words about it are read: they hear that those reached nobody.
+    #[test]
+    fn a_merge_that_goes_through_while_words_are_read_gives_them_back() {
+        let r = rig();
+        r.d.sync_prs(&[crate::daemon::decisions::tests::pr(12, "dev", "t5")]);
+        let id = r.d.listed(None, false)["decisions"][0]["id"].as_str().unwrap().to_string();
+        r.said.lock().unwrap().clear();
+        r.decide(&id, json!({ "other": WORDS, "by": "mac" })).unwrap();
+        r.d.change(|b, now| b.answered(&id, "merged", now));
+        r.says.send(Ok(true)).unwrap();
+        until(|| Arc::strong_count(&r.reads) == 1);
+        assert!(matches!(&log(&r.said)[..], [one] if one.contains(WORDS)) && log(&r.sent).is_empty(), "{:?}", log(&r.said));
+    }
+
+    /// Their own words come back in a muted space too, and of a card on hold.
+    #[test]
+    fn words_come_back_in_a_muted_space_and_of_a_held_card() {
+        for held in [false, true] {
+            let r = rig();
+            let id = r.raise();
+            r.muted.lock().unwrap().push("Shop".into());
+            r.said.lock().unwrap().clear();
+            r.decide(&id, json!({ "other": WORDS, "by": "mac" })).unwrap();
+            if held {
+                r.d.hold(&id, "", "the user").unwrap();
+            }
+            r.d.change(|b, now| b.close(&id, State::Stopped, now));
+            r.says.send(Ok(true)).unwrap();
+            until(|| Arc::strong_count(&r.reads) == 1);
+            assert!(matches!(&log(&r.said)[..], [one] if one.contains(WORDS)), "held {held}: {:?}", log(&r.said));
+        }
+    }
+
+    /// It names no session that is still there: the tower that raised it hears that the answer
+    /// is its to act on, and the user nothing. Only when no tower can take it, they hear.
+    #[test]
+    fn an_answer_nobody_is_there_for_goes_to_the_tower_that_raised_it() {
+        for reached in [true, false] {
+            let r = rig();
+            let id = r.d.raise(Raise { detail: "It ended.".into(), space: Some("Shop".into()), who: None, why: "design".into(), text: "Shall the boats go first?".into(), options: vec![], by_tower: true }).0.id;
+            r.d.note_raiser(&id, "tower-shop", false);
+            let notes = r.notes.clone();
+            r.d.on_nobody(move |d, note| {
+                notes.lock().unwrap().push(format!("{}: {note}", d.raised_by.join(", ")));
+                if reached { Ok(()) } else { anyhow::bail!("brain-absent") }
+            });
+            r.said.lock().unwrap().clear();
+            r.decide(&id, json!({ "other": "Go on.", "by": "mac" })).unwrap();
+            until(|| log(&r.notes).len() == 1 && (reached || !log(&r.said).is_empty()));
+            let note = &log(&r.notes)[0];
+            assert!(note.starts_with("tower-shop: [card] ") && note.contains(&id) && note.contains("\"Go on.\"") && note.contains("yours to act on"), "{note}");
+            thread::sleep(Duration::from_millis(30));
+            let said = log(&r.said);
+            assert!(if reached { said.is_empty() } else { said.len() == 1 && said[0].contains("reached nobody") && said[0].contains("Go on.") }, "{said:?}");
+        }
     }
 }
