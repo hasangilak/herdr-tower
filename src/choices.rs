@@ -45,9 +45,9 @@ pub fn generic() -> Vec<Rec> {
 /// send that the card never showed, it sends its label now. A label that
 /// was cut doesn't say all it decides: the button gets the whole reply, on one
 /// line. Either way it sends what stands on the card, and which answers there
-/// are, their order and their reasons stay. `question`: the card's, where it
-/// may be in a tower's words (`questions::in_its_own_words`): "Yes" alone
-/// would say nothing to a session that never saw it.
+/// are, their order and their reasons stay. `question`: the card's, where a
+/// tower worded it (`questions::in_its_own_words`): "Yes" alone would say
+/// nothing to a session that never saw it.
 pub fn labelled(recs: Vec<Rec>, question: Option<&str>) -> Vec<Rec> {
     if recs == generic() {
         return recs;
