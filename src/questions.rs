@@ -1218,6 +1218,10 @@ pub trait Term {
     fn paste(&mut self, text: &str) -> Result<()>;
     /// Time for the dialog to redraw.
     fn settle(&mut self) {}
+    /// Waits until a key goes in at once (`hc::free`): what was on the screen before is looked at anew.
+    fn free(&mut self) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// The real terminal, through `hc`.
@@ -1256,6 +1260,9 @@ impl Term for Hc {
     }
     fn settle(&mut self) {
         std::thread::sleep(Duration::from_millis(350));
+    }
+    fn free(&mut self) -> Result<()> {
+        crate::hc::free(&self.address)
     }
 }
 
@@ -1463,6 +1470,8 @@ pub fn drive(term: &mut dyn Term, set: &QuestionSet, answers: &[Answer], submit:
         picks.push((a.tab, pick_of(a, tab).map_err(|e| bad(e.to_string()))?));
     }
     picks.sort_by_key(|(t, _)| *t);
+    // Before the first look: the keys are for what shows after it.
+    term.free().map_err(|e| Stopped { step: "the prompt".into(), message: format!("{e:#}; nothing pressed") })?;
     if set.kind != "claude-ask" {
         // A menu: one choice, Enter confirms.
         let Some((_, p)) = picks.first() else { return Err(bad("no answer".into())) };
@@ -7796,6 +7805,39 @@ mod countdown {
         fn paste(&mut self, _: &str) -> Result<()> {
             bail!("nothing to paste")
         }
+    }
+
+    /// A key waited behind a look above the screen: by the time it would go in, that prompt had run out and
+    /// another one stood there. It is looked at only then, and nothing is pressed; nor when it can't be told
+    /// that the terminal is free.
+    #[test]
+    fn a_key_that_had_to_wait_is_for_what_shows_then() {
+        struct Waits(Ticking, Option<&'static str>, bool);
+        impl Term for Waits {
+            fn read(&mut self) -> String {
+                assert!(self.2, "looked before the terminal was free");
+                self.1.map_or_else(|| self.0.read(), |next| screen(119).replace("count.js", next))
+            }
+            fn keys(&mut self, keys: &[&str]) -> Result<()> {
+                self.0.keys(keys)
+            }
+            fn paste(&mut self, _: &str) -> Result<()> {
+                bail!("nothing to paste")
+            }
+            fn free(&mut self) -> Result<()> {
+                self.2 = self.0.secs > 0;
+                if self.2 { Ok(()) } else { bail!("hc keys took longer than 60s") }
+            }
+        }
+        let set = set_at(120);
+        let press = |secs: u32, next: Option<&'static str>| {
+            let mut term = Waits(Ticking { secs, gone: false, keys: vec![] }, next, false);
+            let end = drive(&mut term, &set, &[Answer { tab: 0, choice: json!(0), attachments: vec![] }], true);
+            (end.map_err(|e| e.message), term.0.keys)
+        };
+        assert_eq!(press(119, None), (Ok(()), vec!["1".to_string()]));
+        assert_eq!(press(119, Some("other.js")), (Err("the prompt on screen isn't this one; nothing pressed".into()), vec![]));
+        assert_eq!(press(0, None), (Err("hc keys took longer than 60s; nothing pressed".into()), vec![]));
     }
 
     #[test]

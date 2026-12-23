@@ -3692,6 +3692,10 @@ impl<T: questions::Term> questions::Term for Guarded<'_, T> {
     fn settle(&mut self) {
         self.term.settle()
     }
+    fn free(&mut self) -> Result<()> {
+        self.still()?;
+        self.term.free()
+    }
 }
 
 /// `s` on one line, cut to `n` characters.
@@ -10143,6 +10147,24 @@ pub(super) mod tests {
         let mut term = Guarded { term: Fake { screen: fixture("claude-permission.txt"), keys: vec![] }, open: &open };
         questions::drive(&mut term, &set, &ans0(), true).unwrap();
         assert_eq!(term.term.keys, ["1"], "while it is open, its answer goes in");
+        // Its terminal isn't free (a look above its screen that goes on): the answer waits for that, or says so.
+        struct Never;
+        impl questions::Term for Never {
+            fn read(&mut self) -> String {
+                fixture("claude-permission.txt")
+            }
+            fn keys(&mut self, keys: &[&str]) -> Result<()> {
+                panic!("{keys:?} pressed")
+            }
+            fn paste(&mut self, text: &str) -> Result<()> {
+                panic!("{text} pasted")
+            }
+            fn free(&mut self) -> Result<()> {
+                bail!("not free")
+            }
+        }
+        let stop = questions::drive(&mut Guarded { term: Never, open: &open }, &set, &ans0(), true).unwrap_err();
+        assert_eq!(stop.message, "not free; nothing pressed");
 
         // The next permission prompt (another command) is no redraw of this one: what was
         // decided for the first never goes into it.

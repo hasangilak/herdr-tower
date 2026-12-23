@@ -86,6 +86,22 @@ fn history_in(dir: &Path, address: &str, lines: u32, now: SystemTime, run: &dyn 
     run(&screen, deadline_for(&screen))
 }
 
+/// Waits until a key goes into terminal `address` at once. A look above its
+/// screen that began while it was at rest (`history`, or anybody's `hc read
+/// --lines`) goes on when a prompt comes up there meanwhile, and a key waits
+/// behind it: for the prompt that shows by then, whichever that is, and also
+/// one whose caller gave up. So F12 goes first, which no dialog of Claude
+/// Code's takes for anything. Whoever looks after this and finds the prompt
+/// still there can press: at a prompt hc scrolls nothing, so no such look
+/// comes in between.
+pub fn free(address: &str) -> Result<()> {
+    let out = run(&["keys", address, "f12"])?;
+    if out.code != 0 {
+        bail!("hc keys: {}", out.stderr.trim());
+    }
+    Ok(())
+}
+
 /// Terminal `address` for one look above its screen, until this is dropped.
 /// None: somebody else is at it, in this program or another, or it took too
 /// long there less than an hour ago (the file has a word in it since then).
