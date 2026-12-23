@@ -1599,6 +1599,34 @@ pub(crate) mod tests {
         }
     }
 
+    /// Their first answer turns out lost while a second one is carried out. That one goes in: it has
+    /// the place of what they typed before. Refused, all of that is theirs again.
+    #[test]
+    fn a_first_answer_lost_while_a_second_goes_in_has_the_place_of_nothing() {
+        const SHORT: &str = "yes, or not?";
+        for (goes_in, back) in [(true, 0), (false, 1)] {
+            let r = rig();
+            let id = r.raise();
+            r.said.lock().unwrap().clear();
+            r.d.change(|b, now| {
+                let short = b.read_words(&id, SHORT, &[], now).unwrap();
+                b.words_read(&id, short, true).unwrap();
+                b.not_in(&id, short, "no such session", now);
+                b.read_words(&id, WORDS, &[], now);
+                b.answers_else(&id, now);
+                b.answers_in(&id);
+            });
+            let second = || {
+                r.d.change(|b, now| b.answer_back(&id, &[Who::new("t5", "shop app")], "It isn't in.", now, crate::decisions::Reopened::Lost));
+                assert_eq!((whole_in(&r, SHORT), whole_in(&r, WORDS)), (0, 0), "not while the second goes in");
+                if goes_in { Ok(drop(r.d.answered(&id, "Yes"))) } else { Err(Refused::Failed("no such session".into())) }
+            };
+            assert_eq!(instead(&r.d, &id, &json!({ "choice": 0, "by": "mac" }), true, second).is_ok(), goes_in);
+            r.d.change(|b, now| b.close(&id, State::Stopped, now));
+            assert_eq!((whole_in(&r, SHORT), whole_in(&r, WORDS)), (back, back), "goes in {goes_in}: {:?}", log(&r.said));
+        }
+    }
+
     /// The tower stops while newer words of theirs are read: those are asked as a question, and the
     /// first ones are theirs again. With the card over by the start both are.
     #[test]

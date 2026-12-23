@@ -2291,8 +2291,12 @@ impl Book {
         if how != Reopened::AsItWas {
             d.hold = None;
         }
-        // (That answer isn't in, so it has no place of theirs. One that is being carried out says so itself.)
-        if how != Reopened::Another && d.before.is_none() {
+        // (That answer isn't in, so it has no place of theirs. While another one is carried out, that one has.)
+        if how != Reopened::Another {
+            if let Some(b) = &mut d.before {
+                b.else_ms = None;
+                return true;
+            }
             d.else_ms = None;
             self.unread_back(id, "you gave another answer meanwhile, and that one isn't in either (its card is open again)");
         }
