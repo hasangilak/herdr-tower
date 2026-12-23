@@ -1184,11 +1184,9 @@ pub fn options_of(set: &QuestionSet) -> Vec<Opt> {
             .options
             .iter()
             .enumerate()
-            .map(|(i, o)| Opt {
-                label: o.label.clone(),
-                why: o.description.clone(),
-                answers: json!([{ "tab": 0, "choice": i }]),
-                ..Default::default()
+            .map(|(i, _)| {
+                let (label, why) = crate::questions::own_button(set, tab, i);
+                Opt { label, why, answers: json!([{ "tab": 0, "choice": i }]), ..Default::default() }
             })
             .collect(),
         _ => vec![],
