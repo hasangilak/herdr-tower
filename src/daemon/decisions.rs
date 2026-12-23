@@ -1152,6 +1152,12 @@ impl Decisions {
         {
             return Err(Refused::Changed(format!("Not sent: this card changed since it was shown. Its answer {} is “{}” now. Please look again.", n + 1, d.options[n as usize].label.trim())));
         }
+        // And what goes in with it, from one that says what the card showed there (`Decision::sends_now`).
+        if let (Some(n), Some(shown)) = (body.get("choice").and_then(Value::as_u64), body.get("sends").filter(|s| !s.is_null()))
+            && !d.sends_still(n as usize, shown)
+        {
+            return Err(Refused::Changed(format!("Not sent: this card changed since it was shown. What its answer {} sends is another text now. Please look again.", n + 1)));
+        }
         match act {
             Act::Questions { sets, answers, submit } => {
                 let answers: Vec<crate::questions::Answer> = match serde_json::from_value(answers) {
@@ -1212,9 +1218,7 @@ impl Decisions {
                 Ok(json!({ "ok": true, "id": id, "state": "answered", "answer": label, "sent": sent, "errors": errors, "rule": rule }))
             }
             Act::Requeue { task, text } => {
-                // In the user's words: the queue takes the same instruction again for a retry of its own.
-                let words = if text.is_empty() { "The user says: try it once more.".to_string() } else { format!("The user says: {text}") };
-                let r = (with.agenda)(&crate::agenda::Cmd { action: "requeue".into(), target: task.clone(), text: words, ..Default::default() });
+                let r = (with.agenda)(&crate::agenda::Cmd { action: "requeue".into(), target: task.clone(), text: decisions::again(&text), ..Default::default() });
                 if !r.ok {
                     return Err(Refused::Failed(r.error.unwrap_or_default()));
                 }
@@ -1692,6 +1696,97 @@ pub(super) mod tests {
 
     fn shared() -> Shared {
         Shared::new(super::super::state::State::new("ptt", "test", "test"))
+    }
+
+    /// Every button of the tower's cards, pressed: what goes out, to a session,
+    /// a task or a plan, is what the card said it sends, or its label. A press
+    /// that says what was shown goes in while that is still so, also once another
+    /// session has added to a card for the whole account; one that doesn't say it
+    /// (an older app) always does.
+    #[test]
+    fn what_a_press_sends_is_what_its_card_said() {
+        let asks = |s: &Shared| crate::daemon::asks::Asks::new(s.clone(), Arc::new(crate::daemon::lan::hub::Hub::default()), "normal");
+        let raised = |b: &Decisions, why: &str, text: &str| {
+            let options = decisions::options_from(&json!([{ "label": "Yes", "text": "Yes, and tell the kitchen." }, { "label": "Not yet", "text": "" }])).unwrap();
+            b.raise(Raise { why: why.into(), options, ..raise("Shop", "t1", text) }).0.id
+        };
+        let failed = |b: &Decisions| b.change(|b, now| b.failed(decisions::Failure { task: "a3.2".into(), title: "Print the menu".into(), space: None, who: Some(Who::new("t1", "shop")), why: "no paper".into() }, now)).id;
+        let plan = |b: &Decisions, question: &str| {
+            let options = vec![("Blue".into(), "as in the shop".into(), true), ("Green".into(), String::new(), false)];
+            b.plan_question(decisions::PlanAsk { plan: "p1".into(), question: question.into(), space: None, title: "Which colour?".into(), detail: String::new(), options }).0
+        };
+        type Make<'a> = &'a dyn Fn(&Decisions) -> String;
+        let kinds: [(&str, Make, [Option<&str>; 2]); 5] = [
+            ("raised", &|b| raised(b, "design", "Put the summer menu online?"), [Some("Yes, and tell the kitchen."), None]),
+            ("account", &|b| raised(b, "money", "GitHub Actions billing: the payment failed and no job starts. Go on?"), [Some(""), Some("")]),
+            ("failed", &|b| failed(b), [Some("The user says: try it once more."), None]),
+            ("plan", &|b| plan(b, "q1"), [Some("Blue (as in the shop)"), None]),
+            ("revision", &|b| plan(b, "rev:2"), [None, None]),
+        ];
+        for (kind, make, want) in kinds {
+            for (n, says) in [(0, true), (0, false), (1, true), (1, false)] {
+                let want = want[n];
+                let s = shared();
+                let file = std::env::temp_dir().join(format!("tower-press-{}-{kind}-{n}-{says}.json", std::process::id()));
+                let _ = std::fs::remove_file(&file);
+                let d = Decisions::at(s.clone(), file.clone());
+                let id = make(&d);
+                let card = d.get(&id).unwrap();
+                let label = card.options[n].label.clone();
+                let said = card.view(false)["sends"].as_array().unwrap().iter().find(|e| e["choice"] == n).map(|e| (e["label"].as_str().unwrap().to_string(), e["text"].as_str().unwrap().to_string()));
+                assert!(said.as_ref().is_none_or(|(l, _)| *l == label));
+                let said = said.map(|(_, text)| text);
+                assert_eq!(said.is_some(), want.is_some(), "{kind}, {label}: {said:?}");
+                let hear = if kind == "account" {
+                    let more = d.raise(Raise { why: "money".into(), detail: "The menu's checks never ran.".into(), ..raise("Bakery", "t2", "GitHub Actions won't start: the payment failed. Go on?") });
+                    assert_eq!(more.0.id, id);
+                    2
+                } else {
+                    1
+                };
+                let out: Mutex<Vec<String>> = Mutex::default();
+                let put = |text: &str| out.lock().unwrap().push(text.to_string());
+                let send = |session: &str, text: &str| -> Result<Value> {
+                    put(text);
+                    Ok(json!({ "session": session, "queue_id": "q1", "sent": false }))
+                };
+                let agenda = |c: &crate::agenda::Cmd| {
+                    if c.action == "requeue" {
+                        put(&c.text);
+                    }
+                    crate::protocol::Response { ok: true, error: None, state: None }
+                };
+                let reopen = |_: &crate::reopen::Pick| -> Result<Value> { panic!("no reopen") };
+                let accounts = |_: bool| -> Result<Value> { panic!("no accounts") };
+                let plan = |_: &str, _: &str, answer: &str| -> Result<Value> {
+                    put(answer);
+                    Ok(json!({}))
+                };
+                let asks = asks(&s);
+                let carry = Carry { asks: &asks, send: &send, agenda: &agenda, reopen: &reopen, accounts: &accounts, plan: &plan };
+                // From one that says what was shown: another text by now, or one that came since, and nothing goes out.
+                let shown = said.clone().unwrap_or_default();
+                for other in [json!("Another text."), json!(["Another text."]), json!([shown, "and more"])].into_iter().chain((!shown.is_empty()).then(|| json!(""))) {
+                    let no = d.answer_with(&id, &json!({ "choice": n, "label": label, "sends": other }), true, &carry);
+                    assert!(matches!(no, Err(Refused::Changed(_))) && out.lock().unwrap().is_empty() && d.get(&id).unwrap().closed_ms.is_none(), "{kind}, {label}: {no:?}");
+                }
+                let mut press = json!({ "choice": n, "label": label });
+                if says {
+                    press["sends"] = json!(said);
+                }
+                d.answer_with(&id, &press, true, &carry).unwrap();
+                let _ = std::fs::remove_file(&file);
+                let out = out.into_inner().unwrap();
+                match said {
+                    Some(said) => {
+                        assert_eq!(out, vec![said.clone(); hear], "{kind}, {label}");
+                        assert!(want.is_some_and(|w| w.is_empty() || w == said), "{kind}, {label}: {said}");
+                    }
+                    // (A dropped task gets no words; a revision's answer is only read for which one it is.)
+                    None => assert!(kind == "revision" || out.iter().all(|t| t.trim_end_matches('.').ends_with(&label)), "{kind}, {label}: {out:?}"),
+                }
+            }
+        }
     }
 
     fn raise(space: &str, session: &str, text: &str) -> Raise {

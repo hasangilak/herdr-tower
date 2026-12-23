@@ -310,7 +310,7 @@ fn claim_and_ask(prs: &Prs, was: &Option<Fix>, pr: &Pr, what: &str, tries: u32, 
     let k = pr.key();
     let checks = what == CHECKS;
     // The logs first: it can take a while, and what it is asked about has to be true when it is.
-    let quotes: Vec<(Run, Option<String>)> = pr.failed.iter().filter(|_| checks).flat_map(|f| f.runs.iter().flatten()).filter(|r| r.came == failed::Came::Failed).map(|r| (r.clone(), hands.lines(&pr.repo, r))).collect();
+    let quotes: Vec<(Run, Option<String>)> = failed::to_repair(pr).filter(|_| checks).map(|r| (r.clone(), hands.lines(&pr.repo, r))).collect();
     let claim = Fix::claim(pr, what, tries, now);
     let still = |p: &Pr| p.fix == *was && (!checks || p.head_sha == pr.head_sha && failed::real(p));
     let claimed = prs.swap(&k, still, |p| {
@@ -1416,8 +1416,9 @@ mod tests {
         hands.queue.lock().unwrap().clear();
         tick(&prs, &hands, 5 * 60_000);
         let f = prs.get("eyzhub/eyzflow#841").unwrap().fix.unwrap();
-        assert_eq!((f.queued, f.asked_ms), (None, 5 * 60_000));
-        tick(&prs, &hands, 5 * 60_000 + FIX_MS - 1);
+        // (A look counts what it takes itself, so on a busy Mac that is some milliseconds later.)
+        assert!(f.queued.is_none() && (5 * 60_000..6 * 60_000).contains(&f.asked_ms), "{f:?}");
+        tick(&prs, &hands, f.asked_ms + FIX_MS - 10_000);
         assert_eq!(hands.told.lock().unwrap().len(), 1);
         // Its push still conflicts: asked once for that head, however often it is looked at.
         prs.put(pr("conflicting", "dirty", "a2"), "update");
@@ -1764,6 +1765,41 @@ mod tests {
         }
         let p = s.at("a1", "failing", 7);
         assert!(p.ready_for_user() && back(&p).unwrap().starts_with("the tower stopped before it had asked anybody"));
+    }
+
+    /// A PR's button on its merge card says what it sends: its session gets that, to the letter,
+    /// with the log's lines where they were left out.
+    #[test]
+    fn a_repairs_button_says_what_it_sends() {
+        let said = |p: &Pr| crate::decisions::PrRef::of(p).repair;
+        let prs = store("says-what-it-sends");
+        let p = Pr { session: "t5".into(), ..shop_pr(12, "a1") };
+        prs.put(p.clone(), "found");
+        let hands = Fake { alive: vec!["t5".into()], ..Default::default() };
+        let entry = said(&p).unwrap();
+        assert_eq!((entry.question.as_str(), entry.label.as_str()), (SHOP, "Resolve conflicts"));
+        assert!(entry.note.starts_with("If another session gets this") && !entry.note.contains("log"), "{}", entry.note);
+        // Only while that is what it would send; from one that doesn't say what was shown, as it is.
+        assert!(fixes::still(&p, Some(&entry.text)).is_ok() && fixes::still(&p, None).is_ok());
+        assert!(fixes::still(&Pr { head: "menu-pictures".into(), ..p.clone() }, Some(&entry.text)).is_err());
+        assert!(resolve(&prs, &hands, SHOP, "mac", 1_000).unwrap().1);
+        assert!(fixes::still(&prs.get(SHOP).unwrap(), Some(&entry.text)).is_ok(), "somebody is on it: the press itself says so");
+        assert_eq!(hands.told.lock().unwrap().iter().map(|(_, t)| t.clone()).collect::<Vec<_>>(), [entry.text]);
+        assert_eq!(said(&prs.get(SHOP).unwrap()), None, "its session is on it: no button");
+        // With no session of its own it is worded for another one from the start.
+        let entry = said(&Pr { session: String::new(), ..p }).unwrap();
+        assert!(entry.text.contains("It isn't your PR") && entry.note.is_empty());
+
+        let s = Shop::new("says-what-a-repair-sends", false);
+        s.at("a1", "failing", 0);
+        let p = s.at("a1", "failing", 5);
+        let entry = said(&p).unwrap();
+        assert_eq!(entry.label, "Have it repaired");
+        assert!(entry.note.starts_with("The log is read when you press.") && entry.text.contains("[the lines of its log"), "{entry:?}");
+        assert!(resolve(&s.prs, &s, SHOP, "mac", 60_000).unwrap().1);
+        let told = s.hands.told.lock().unwrap().iter().map(|(_, t)| t.clone()).collect::<Vec<_>>();
+        let (before, after) = entry.text.split_once("[the lines of its log that say what failed]").unwrap();
+        assert!(told.len() == 1 && told[0].starts_with(before) && told[0].ends_with(after) && !told[0].contains("[the lines"), "{told:?}");
     }
 
     /// At a press: its own session, else one that is free, else a new one; never whoever happens to be there.

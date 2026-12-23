@@ -159,6 +159,63 @@ pub fn for_press(pr: &Pr) -> Option<&'static str> {
     trouble(pr).or_else(|| (!pr.draft && crate::failed::real(pr)).then_some(CHECKS))
 }
 
+/// The button a merge card's PR gets for its conflicts: "Resolve conflicts"
+/// (or "Bring up to date", only behind its base; "Have it repaired" for a
+/// check that really failed) while nobody is on them; None when it merges
+/// cleanly or its session is fixing it.
+pub fn button(pr: &Pr) -> Option<&'static str> {
+    let what = for_press(pr)?;
+    // (Or somebody is being asked right now.)
+    if pr.fix.as_ref().is_some_and(|f| f.taken()) {
+        return None;
+    }
+    Some(match what {
+        "conflicts" => "Resolve conflicts",
+        CHECKS => "Have it repaired",
+        _ => "Bring up to date",
+    })
+}
+
+/// What stands for a log's lines on the card: they are read when the button is pressed.
+const LOG: &str = "[the lines of its log that say what failed]";
+
+/// What that button sends (`daemon::fixes::resolve`): to its own session, as
+/// far as that is there.
+pub fn sends(pr: &Pr) -> Option<crate::decisions::Sends> {
+    let label = button(pr)?;
+    let (checks, own) = (for_press(pr) == Some(CHECKS), !pr.session.is_empty());
+    let text = if checks {
+        let quotes: Vec<_> = crate::failed::to_repair(pr).map(|r| (r.clone(), Some(LOG.to_string()))).collect();
+        crate::failed::ask_text(pr, 1, own, &quotes)
+    } else {
+        ask_text(pr, for_press(pr)?, 1, &pr.key(), own)
+    };
+    let log = if checks { "The log is read when you press." } else { "" };
+    let other = if own { "If another session gets this, because its own is gone, it hears that the PR isn't its own." } else { "" };
+    crate::decisions::Sends::more(&pr.key(), label, text, format!("{log} {other}").trim())
+}
+
+/// A press on that button, which would send another text than the card showed.
+#[derive(Debug)]
+pub struct Other;
+
+impl std::fmt::Display for Other {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("Not sent: the PR changed since its card was shown, and so did what this button sends. Please look again.")
+    }
+}
+
+impl std::error::Error for Other {}
+
+/// `shown`: the text the card showed for it, when its sender says so. (With
+/// no button any more, the press itself says why.)
+pub fn still(pr: &Pr, shown: Option<&str>) -> Result<(), Other> {
+    match (shown, sends(pr)) {
+        (Some(shown), Some(now)) if now.text != shown => Err(Other),
+        _ => Ok(()),
+    }
+}
+
 /// Its session's repair of failed checks, asked for or back with the user.
 fn repair(pr: &Pr) -> Option<&Fix> {
     pr.fix.as_ref().filter(|f| f.what == CHECKS)

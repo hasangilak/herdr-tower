@@ -937,7 +937,10 @@ mod tests {
             Ok(())
         }
         // PR o/app#994 conflicts with dev and t9 is asked to resolve it; any other has nothing to resolve.
-        fn resolve_pr(&self, key: &str, by: &str) -> Result<Value> {
+        fn resolve_pr(&self, key: &str, shown: Option<&str>, by: &str) -> Result<Value> {
+            if shown.is_some_and(|s| s != "Resolve them.") {
+                return Err(crate::fixes::Other.into());
+            }
             if key != "o/app#994" {
                 anyhow::bail!("GitHub says {key} has no conflicts with dev (or is still working it out): nothing to resolve");
             }
@@ -1164,6 +1167,11 @@ mod tests {
         let (st, v) = r.post("/v1/prs/o/app/994/resolve", "{}");
         assert_eq!((st, v["asked"].as_bool(), v["line"].as_str()), (200, Some(true), Some("Being fixed by t9: resolving its conflicts with dev.")), "{v}");
         assert_eq!(r.tower.sent.lock().unwrap().last().unwrap().1, format!("resolve o/app#994 for phone:{}", r.device));
+        // From one that says what its card showed the button to send: only that.
+        let asked = r.tower.sent.lock().unwrap().len();
+        let (st, v) = r.post("/v1/prs/o/app/994/resolve", r#"{"sends":"Rebase it."}"#);
+        assert_eq!((st, v["error"]["code"].as_str(), r.tower.sent.lock().unwrap().len()), (409, Some("changed"), asked), "{v}");
+        assert_eq!(r.post("/v1/prs/o/app/994/resolve", r#"{"sends":"Resolve them."}"#).0, 200);
         let (st, v) = r.post("/v1/prs/o/app/12/resolve", "{}");
         assert_eq!((st, v["error"]["code"].as_str()), (409, Some("not_resolvable")), "{v}");
         assert!(v["error"]["message"].as_str().unwrap().contains("nothing to resolve"));

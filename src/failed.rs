@@ -365,6 +365,11 @@ pub fn line(pr: &Pr, f: &Fix) -> Option<String> {
     })
 }
 
+/// Its checks that really failed, as they are read: what a repair is asked about.
+pub fn to_repair(pr: &Pr) -> impl Iterator<Item = &Run> {
+    pr.failed.iter().flat_map(|f| f.runs.iter().flatten()).filter(|r| r.came == Came::Failed)
+}
+
 /// What its session is told. `quotes`: what the log of each failed check says.
 pub fn ask_text(pr: &Pr, tries: u32, own: bool, quotes: &[(Run, Option<String>)]) -> String {
     let on = crate::fixes::On::from(pr);
