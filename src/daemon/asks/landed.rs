@@ -1073,6 +1073,30 @@ mod tests {
         }
     }
 
+    /// It is in the file until the user has their words back: a stop just before looks for it again.
+    #[test]
+    fn a_lost_answer_is_in_the_file_until_they_have_it_back() {
+        let dir = std::env::temp_dir().join(format!("tower-land-file-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("questions.json");
+        let mut s = shed(&says(&[Some(false)]));
+        s.a = s.a.clone().stored_at(path.clone());
+        let (kept, p) = (Arc::new(Mutex::new(vec![])), path.clone());
+        let k = kept.clone();
+        s.a.record = Arc::new(move |e: crate::history::Entry| {
+            if e.text.contains("its question is over") {
+                k.lock().unwrap().push(Saved::load(&p).going.len());
+            }
+        });
+        let answered = s.typed.clone();
+        s.a.finds = Arc::new(move |_: &str| if answered.lock().unwrap().is_empty() { is("idle") } else { hc::Lookup::Gone });
+        let (q, _) = s.asked("tw-land-file");
+        s.answer(&q, YES).unwrap();
+        until(|| !kept.lock().unwrap().is_empty() && Saved::load(&path).going.is_empty());
+        assert_eq!(*kept.lock().unwrap(), [1]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// The user gave another answer while the first went in, and was told that it is on the card in
     /// a moment. The first is lost and its question over, so there is no card: both come back.
     #[test]

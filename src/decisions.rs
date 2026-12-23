@@ -2270,7 +2270,7 @@ impl Book {
             // (What nobody had was given back as it closed, but for what this answer took the place
             // of: it is back with it, as this one isn't in. No tower was asked those meanwhile.)
             d.before = None;
-            let since = d.else_ms.take();
+            let since = d.else_ms;
             let given = |at_ms: u64| since.is_none_or(|t| at_ms > t);
             d.asked_back.retain(|a| !(a.with_nobody() && given(a.at_ms)));
             d.nobodys.retain(|n| !n.going && !given(n.at_ms));
@@ -2290,6 +2290,11 @@ impl Book {
         (d.back, d.again) = ((how == Reopened::Lost).then(|| line.clone()), Some(line));
         if how != Reopened::AsItWas {
             d.hold = None;
+        }
+        // (That answer isn't in, so it has no place of theirs. One that is being carried out says so itself.)
+        if how != Reopened::Another && d.before.is_none() {
+            d.else_ms = None;
+            self.unread_back(id, "you gave another answer meanwhile, and that one isn't in either (its card is open again)");
         }
         true
     }

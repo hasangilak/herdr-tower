@@ -426,6 +426,11 @@ pub(super) fn heard(why: &str) -> bool {
     why.starts_with(FIRST) || why.contains(&NotStarted.to_string()) || why.ends_with(TOLD)
 }
 
+/// Whether `why` refuses an answer because an earlier one of the user's has the question.
+pub(super) fn first_has_it(why: &str) -> bool {
+    why.starts_with(FIRST)
+}
+
 /// Closed sets remembered, so a late action on one hears how it ended.
 const KEEP_PAST: usize = 100;
 
