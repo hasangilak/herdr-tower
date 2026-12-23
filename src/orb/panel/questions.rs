@@ -750,7 +750,15 @@ impl Panel {
             a.away.extend(asked.into_iter().map(|s| (s.id.clone(), s)));
         });
         let target = if crate::decisions::is_id(&d.id) { d.id.clone() } else { d.question_id.clone().unwrap_or_else(|| d.id.clone()) };
-        cx.background_executor().spawn(async move { crate::answers::dismiss_shown(&target, sets) }).detach();
+        let (card, asked) = (d.id.clone(), sets.clone());
+        let sent = cx.background_executor().spawn(async move { crate::answers::dismiss_shown(&target, sets) });
+        // It asks something else by now, and the tower left it open: it shows again.
+        cx.spawn(async move |this, cx| {
+            if matches!(sent.await, Ok(false)) {
+                let _ = this.update(cx, |this, cx| this.act(cx, |a| a.dismissed.retain(|x| *x != card && !asked.contains(x))));
+            }
+        })
+        .detach();
         cx.notify();
     }
 

@@ -159,6 +159,55 @@ fn a_dismissed_question_can_be_asked_again(cx: &mut TestAppContext) {
     }
 }
 
+/// Dismissed, and the card asked something else by then: the tower leaves it open and says so. It shows
+/// again, however often its dialog was read before the window looked, when it is no dialog and nothing says
+/// what it replaces, or when only another session of the card asks something else. One that went stays away.
+#[gpui::test]
+fn a_dismissal_the_tower_leaves_open_shows_again(cx: &mut TestAppContext) {
+    let two = |id: &str, replaces: Option<&str>, second: &str| {
+        let mut s = set("d1", "claude-ask", 2, false);
+        s["recommendations"] = Value::Null;
+        (s["id"], s["replaces"]) = (json!(id), json!(replaces));
+        for (t, q) in ["Which boat?", second].iter().enumerate() {
+            s["tabs"][t]["question"] = json!(q);
+        }
+        s
+    };
+    let card = |q: &str| {
+        let mut d = asked("d1", "choice");
+        (d["question_id"], d["title"]) = (json!(q), json!(format!("Asked by {q}")));
+        d
+    };
+    let shows = |w: &mut Win| w.panel.read_with(w.cx, |p, cx| p.decisions(cx).iter().any(|d| d.id == "d1"));
+    for (look, full) in EVERY {
+        for (now, replaces, state, back) in [
+            ("q-3", Some("q-1"), "open", true),
+            ("q-3", Some("q-2"), "open", true),
+            ("q-3", None, "open", true),
+            ("q-1", None, "open", true),
+            ("q-1", None, "dismissed", false),
+            ("q-3", None, "dismissed", false),
+        ] {
+            let mut w = Win::open(cx, "left-open", look, full, vec![question("d0")], vec![]);
+            w.asks(card("q-1"), two("q-1", None, "Which shed?"));
+            crate::protocol::SENT.set(Some(vec![]));
+            crate::protocol::WITH.set(Some(json!({ "id": "d1", "state": state })));
+            w.panel.update(w.cx, |p, cx| {
+                let d = p.decisions(cx).into_iter().find(|d| d.id == "d1").unwrap();
+                p.dismiss_card(&d, cx);
+            });
+            w.cx.run_until_parked();
+            // (At the tower's answer, not only once it says anything new.)
+            assert_eq!(shows(&mut w), back, "{look:?} {full}: {now} {replaces:?} {state}, at once");
+            for _ in 0..2 {
+                w.asks(card(now), two(now, replaces, "Which colour?"));
+            }
+            assert_eq!(shows(&mut w), back, "{look:?} {full}: {now} {replaces:?} {state}");
+            crate::protocol::SENT.set(None);
+        }
+    }
+}
+
 /// Dismissed, and the session's next dialog has the same tab titles and asks something else, on a card of
 /// its own or still on the same one: it shows, and takes its answer. The tower may know of the dismissal
 /// by then or not. The press says which question it was for.

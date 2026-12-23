@@ -231,7 +231,8 @@ fn what_the_tower_left_out_is_said(cx: &mut TestAppContext) {
         w.now_has(vec![merge(&[58])], prs(&[58]));
         w.draw();
         if look == Choice::Before {
-            let lines: Vec<String> = w.panel.read_with(w.cx, |p, cx| p.tower.read(cx).deck.receipts(crate::history::now_ms()).into_iter().map(|r| r.text.clone()).collect());
+            // (All of them, however long this took: one stands for a good two seconds.)
+            let lines: Vec<String> = w.panel.read_with(w.cx, |p, cx| p.tower.read(cx).deck.receipts(0).into_iter().map(|r| r.text.clone()).collect());
             assert_eq!(lines, [says], "{full}");
         } else {
             assert_eq!(w.panel.read_with(w.cx, |p, cx| p.tower.read(cx).deck.word("m1").map(String::from)).as_deref(), Some(says), "{look:?} {full}");
