@@ -3222,8 +3222,10 @@ which, whatever came between them and in whatever order they came back:
     the README, "When an account hits its usage limit");
   - you took it back: "You took it back." (**Take back** sends
     `{"cmd":"withdraw","at":…}`; the daemon stops the brain with `hc
-    interrupt` if that request is still the latest it was given and it is
-    working);
+    interrupt` if that request is still the latest it was given, its turn
+    isn't over, and the brain is working. While somebody else is at the
+    brain's terminal that waits, and is looked at again then: another
+    request, or a note, is never stopped for it);
   - the main brain isn't running: "No answer: the tower isn't running.";
   - half an hour passed: "No answer came."
 

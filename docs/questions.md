@@ -711,8 +711,12 @@ characters (C0, DEL, C1; line breaks and tabs stay).
 One answer at a time: a set is marked `answering` in the same step that
 checks it isn't already, so the phone, the panel and the tower can't type
 into one dialog together, and keys for a session go in under its typing
-guard (`hc::typing(address)`), held while a dialog is driven or a reply is
-typed.
+guard (`hc::typing_within`), held while a dialog is driven or a reply is
+typed. A look above that screen holds it too, and can take a minute. Whoever
+types one thing waits for that (90 seconds at most); a round that has other
+sessions to look after waits five (`hc::SOON`). A
+terminal that isn't free by then is left alone (`hc::NotFree`): an answer, a
+message or a report waits, and goes in at a later round.
 
 ## By voice
 

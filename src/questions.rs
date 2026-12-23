@@ -1470,8 +1470,10 @@ pub fn drive(term: &mut dyn Term, set: &QuestionSet, answers: &[Answer], submit:
         picks.push((a.tab, pick_of(a, tab).map_err(|e| bad(e.to_string()))?));
     }
     picks.sort_by_key(|(t, _)| *t);
-    // A prompt shows: the keys are for the one that does once they go in at once.
-    if parse_screen(&term.read()).is_some() {
+    // A prompt shows: the keys are for the one that does once they go in at once. (Not at Codex's: `takes_f12`. Its
+    // screen says so, not the set's kind: "Do you want to …?" is one kind for both.)
+    let shown = term.read();
+    if parse_screen(&shown).is_some() && crate::hc::takes_f12(&shown) {
         term.free().map_err(|e| Stopped { step: "the prompt".into(), message: format!("{e:#}; nothing pressed") })?;
     }
     if set.kind != "claude-ask" {
@@ -7853,6 +7855,41 @@ mod countdown {
             let end = drive(&mut term, &set, &[Answer { tab: 0, choice: json!(0), attachments: vec![] }], true).err().map(|e| e.message);
             assert_eq!((end.as_deref(), term.0.keys, term.2), (said, pressed.into_iter().map(String::from).collect(), waited));
         }
+        // At Codex's prompts that key isn't pressed, nobody tried it there: its cursor tells them. They are answered
+        // all the same, also one that is put as Claude Code puts its own.
+        for (cursor, tried) in [("❯", 1), ("›", 0)] {
+            struct Counts(Ticking, u32, &'static str);
+            impl Term for Counts {
+                fn read(&mut self) -> String {
+                    self.0.read().replace('❯', self.2)
+                }
+                fn keys(&mut self, keys: &[&str]) -> Result<()> {
+                    self.0.keys(keys)
+                }
+                fn paste(&mut self, _: &str) -> Result<()> {
+                    bail!("nothing to paste")
+                }
+                fn free(&mut self) -> Result<()> {
+                    self.1 += 1;
+                    Ok(())
+                }
+            }
+            let mut term = Counts(Ticking { secs: 119, gone: false, keys: vec![] }, 0, cursor);
+            let codex = tried == 0;
+            let set = build("t1p9", "app", codex, &parse_screen(&screen(120).replace('❯', cursor)).unwrap(), None, "", "");
+            assert_eq!(set.kind, "claude-permission", "one kind for both");
+            drive(&mut term, &set, &[Answer { tab: 0, choice: json!(0), attachments: vec![] }], true).expect(cursor);
+            assert_eq!((term.1, term.0.keys), (tried, vec!["1".to_string()]), "{cursor}");
+        }
+        // Every prompt on file is told apart so.
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/questions");
+        let mut told = (0, 0);
+        for f in std::fs::read_dir(dir).unwrap().flatten().filter(|f| f.path().extension().is_some_and(|e| e == "txt")) {
+            let (name, text) = (f.file_name().to_string_lossy().into_owned(), std::fs::read_to_string(f.path()).unwrap());
+            assert_eq!(crate::hc::takes_f12(&text), name.starts_with("claude-"), "{name}");
+            if name.starts_with("claude-") { told.0 += 1 } else { told.1 += 1 }
+        }
+        assert!(told.0 > 20 && told.1 > 0, "{told:?}");
     }
 
     #[test]

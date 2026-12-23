@@ -403,6 +403,16 @@ impl Watches {
     }
 }
 
+/// How a session stands with its folder-trust question (`Radar::trust_check`).
+enum Trusted {
+    /// Nothing more to wait for: it reports a status, is gone, or its question was answered or passed on.
+    Over,
+    /// It shows none, and reports no status yet.
+    NotYet,
+    /// It shows one that is the tower's to answer, and somebody else is at its terminal.
+    Later,
+}
+
 #[derive(Clone)]
 struct Radar {
     shared: Shared,
@@ -762,7 +772,7 @@ impl Radar {
             // A watched terminal here that never reported a status may be
             // stuck on a first-run question.
             for w in self.watches.all().into_iter().filter(|w| !w.contains('/')) {
-                self.trust_check(&w);
+                let _ = self.trust_check(&w);
             }
             // A watched remote terminal may sit on a machine that isn't listed (yet), or none is polled.
             for w in self.watches.remote().into_iter().filter(|w| !read.contains(w)) {
@@ -1082,32 +1092,39 @@ impl Radar {
         let me = self.clone();
         let address = address.to_string();
         thread::spawn(move || {
-            for _ in 0..12 {
+            let mut looks = 0;
+            while looks < 12 {
                 thread::sleep(Duration::from_secs(4));
-                if me.trust_check(&address) {
-                    return;
+                match me.trust_check(&address) {
+                    Trusted::Over => return,
+                    Trusted::NotYet => looks += 1,
+                    // (Its question is there, and somebody else at its terminal: that is no look.)
+                    Trusted::Later => {}
                 }
             }
         });
     }
 
-    /// True once there's nothing more to wait for: the terminal reports a
-    /// status, is gone, or its trust question was passed on.
-    fn trust_check(&self, address: &str) -> bool {
-        let Some(t) = hc::get(address) else { return true };
+    /// Whether a session still has to get past its folder-trust question.
+    fn trust_check(&self, address: &str) -> Trusted {
+        let Some(t) = hc::get(address) else { return Trusted::Over };
         if t["state"] != "live" || hc::status_word(&t).is_some() {
-            return true;
+            return Trusted::Over;
         }
         let shown = hc::run(&["read", address, "--lines", "0"]).map(|o| o.stdout).unwrap_or_default();
         let screen = shown.to_lowercase();
         if !screen.contains("trust") {
-            return false;
+            return Trusted::NotYet;
         }
         let name = hc::spoken_name(&t);
         let folder = t["cwd"].as_str().unwrap_or("its folder");
         // A folder the tower made for it: the tower's to say yes to, nobody is asked.
-        if super::asks::trust_prompt(&shown, folder) == Some(super::asks::Trust::Answer) && super::asks::trust_ours(address, &name, &shown, folder) {
-            return true;
+        if super::asks::trust_prompt(&shown, folder) == Some(super::asks::Trust::Answer) {
+            match super::asks::trust_ours(address, &name, &shown, folder) {
+                super::asks::Ours::Answered => return Trusted::Over,
+                super::asks::Ours::Later => return Trusted::Later,
+                super::asks::Ours::Users => {}
+            }
         }
         let report = Pending {
             address: address.to_string(),
@@ -1131,7 +1148,7 @@ impl Radar {
             self.watches.owe(report);
         }
         self.watches.kick();
-        true
+        Trusted::Over
     }
 
     fn gone(&self, address: &str) {
@@ -1238,7 +1255,7 @@ impl Radar {
     /// (said out loud once meanwhile). From a space out of focus, a report
     /// on work the user asked for goes through, marked so; other news is held.
     fn deliver_now(&self) {
-        self.deliver_with(crate::tell::level(), &super::brains::note);
+        self.deliver_with(crate::tell::level(), &super::brains::note_soon);
     }
 
     /// `deliver_now` at `level`, `note` handing each report to a brain (its
@@ -1303,6 +1320,11 @@ impl Radar {
                         status_line(p);
                     }
                     true
+                }
+                // Somebody else is at that brain's terminal for a moment: no reason to say it out loud meanwhile.
+                Err(e) if e.is::<hc::NotFree>() => {
+                    eprintln!("[radar] a report waits: {e:#}");
+                    false
                 }
                 Err(e) => {
                     if !p.spoken {
@@ -1642,6 +1664,32 @@ mod tests {
     use serde_json::json;
 
     /// A radar of a test's own: what the user is shown (its state), and what is said.
+    /// Somebody else is at a tower's terminal as a report is handed over: it waits in the outbox, and isn't said
+    /// out loud meanwhile, as when that tower can't take it. The others get theirs in the same round.
+    #[test]
+    fn a_report_waits_for_whoever_is_at_its_towers_terminal() {
+        let (r, said) = radar();
+        for (a, space) in [("tw-n1", "shop"), ("tw-n2", "site")] {
+            super::lock(&r.watches.book).watches.insert(a.into(), super::Watch::default());
+            assert!(r.fire_watch(a, "menu", Some(space.into()), &crate::hc::SessionStatus::Done, ""));
+        }
+        let given = std::cell::RefCell::new(vec![]);
+        let round = |free: bool| {
+            r.deliver_with(crate::tell::Level::Everything, &|space, _, _| {
+                if space == Some("shop") && !free {
+                    return Err(crate::hc::NotFree::test("tw-tower"));
+                }
+                given.borrow_mut().push(space.unwrap().to_string());
+                Ok(())
+            });
+            super::lock(&r.watches.book).outbox.iter().map(|p| (p.address.clone(), p.spoken)).collect::<Vec<_>>()
+        };
+        assert_eq!(round(false), [("tw-n1".to_string(), false)]);
+        assert_eq!(round(false), [("tw-n1".to_string(), false)]);
+        assert!(said.try_recv().is_err(), "nothing is said for it");
+        assert_eq!((round(true).len(), given.into_inner()), (0, vec!["site".to_string(), "shop".to_string()]));
+    }
+
     fn radar() -> (super::Radar, std::sync::mpsc::Receiver<crate::daemon::tts::Msg>) {
         use std::sync::{Arc, Condvar, Mutex, OnceLock};
         let (asks, decisions, _) = crate::daemon::asks::tests::deciding(|| crate::tell::Level::Decisions);
