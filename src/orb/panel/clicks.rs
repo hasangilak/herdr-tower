@@ -140,10 +140,15 @@ impl Win<'_> {
     /// Number key 1, with nothing in the message field: with words in it a
     /// number is typed, not an answer.
     pub(super) fn key_1(&mut self) {
+        self.number(1);
+    }
+
+    /// Number key `n`, with nothing typed in the field at the bottom.
+    pub(super) fn number(&mut self, n: usize) {
         let text = self.panel.read_with(self.cx, |p, _| p.text.clone());
         self.cx.update(|window, cx| text.update(cx, |t, cx| t.set_value("", window, cx)));
         self.draw();
-        self.cx.simulate_keystrokes("1");
+        self.cx.simulate_keystrokes(&n.to_string());
         self.draw();
     }
 
@@ -151,7 +156,7 @@ impl Win<'_> {
         self.cx.debug_bounds(Box::leak(id.to_string().into_boxed_str()))
     }
 
-    fn place(&mut self, id: &str) -> Point<Pixels> {
+    pub(super) fn place(&mut self, id: &str) -> Point<Pixels> {
         self.at(id).unwrap_or_else(|| panic!("{id} isn't drawn")).center()
     }
 
@@ -184,6 +189,28 @@ impl Win<'_> {
             cx.notify();
         });
         self.draw();
+    }
+
+    /// The PRs that the first button of the open merge card merges (as before: once it is confirmed), by number.
+    pub(super) fn about(&mut self) -> Vec<u64> {
+        use super::prchip::MergeAct::*;
+        let before = self.look == Choice::Before;
+        let keys = self.panel.update(self.cx, |p, cx| {
+            let Some(d) = p.drawn_card(cx).filter(|d| d.kind == crate::orb::model::Kind::Merge) else { return vec![] };
+            let act = if before {
+                p.merge_acts(&d, cx).into_iter().next().map(|a| a.2)
+            } else {
+                p.card_answers(&d, cx).into_iter().next().and_then(|a| if let super::card::Press::Merge(act) = a.press { Some(act) } else { None })
+            };
+            match act {
+                Some(GoAll(keys)) => keys,
+                // (It asks about all of them next.)
+                Some(Start(_)) => p.merge_lines(&d, cx).into_iter().filter(|l| l.clean()).map(|l| l.key).collect(),
+                Some(Ask(k) | Go(k, _)) => vec![k],
+                _ => vec![],
+            }
+        });
+        keys.iter().filter_map(|k| k.rsplit('#').next()?.parse().ok()).collect()
     }
 
     /// A merge was sent off: in the new card on its way (Undo takes it back),
@@ -253,7 +280,25 @@ fn write(dir: &std::path::Path, cards: Vec<Value>, prs: Vec<Value>) {
     write_sets(dir, cards, sets, prs);
 }
 
+/// Merge card `d` as the tower writes it for `prs`: its title, and an answer for each PR with what it says of it.
+fn as_written(mut d: Value, prs: &[Value]) -> Value {
+    if d["kind"] != "merge" || d["title"] != "Merge" {
+        return d;
+    }
+    let of = |r: &Value| match prs.iter().find(|p| p["number"] == r["number"]) {
+        Some(p) => crate::decisions::PrRef { session: r["session"].as_str().unwrap_or("").into(), ..crate::decisions::PrRef::of(&serde_json::from_value(p.clone()).unwrap()) },
+        None => serde_json::from_value(r.clone()).unwrap(),
+    };
+    let mut refs: Vec<_> = d["prs"].as_array().unwrap().iter().map(of).collect();
+    refs.sort_by_key(|r| (crate::prs::is_prod(&r.base), r.number));
+    let (title, options) = crate::decisions::merge_card(&refs);
+    (d["title"], d["title_full"], d["prs"]) = (json!(title), json!(title), json!(refs));
+    d["options"] = options.iter().map(|o| json!({ "label": o.label, "why": o.why, "pick": o.pick })).collect();
+    d
+}
+
 fn write_sets(dir: &std::path::Path, cards: Vec<Value>, sets: Vec<Value>, prs: Vec<Value>) {
+    let cards: Vec<Value> = cards.into_iter().map(|c| as_written(c, &prs)).collect();
     std::fs::write(dir.join("state.json"), json!({ "running": true, "decisions": cards, "questions": sets }).to_string()).unwrap();
     std::fs::write(dir.join("prs.json"), json!({ "prs": prs }).to_string()).unwrap();
 }
@@ -401,28 +446,21 @@ fn a_double_click_merges_nothing_when_the_window_hangs_as_before(cx: &mut TestAp
     hung(cx, Choice::Before, Some(Step::Confirm));
 }
 
-/// "Confirm: merge #57" became "… #57 and #58" as #58's checks passed: a
-/// click right then was meant for #57 alone.
+/// #58's checks pass while "Confirm: merge #57" stands there: the button goes
+/// on saying that, and a click right then is for #57 alone.
 #[gpui::test]
-fn a_question_that_grew_takes_no_yes_at_once_as_before(cx: &mut TestAppContext) {
+fn a_yes_to_one_never_merges_another_as_before(cx: &mut TestAppContext) {
     let mut w = Win::open(cx, "grew", Choice::Before, false, vec![merge(&[57, 58])], vec![pr(57, "dev", "passing"), pr(58, "main", "failing")]);
     wait(READ);
     let b = w.button();
     w.click(b, 1, 0);
     assert_eq!(w.step(57), Step::Confirm);
     wait(READ);
-    let at = Instant::now();
     w.now_has(vec![merge(&[57, 58])], vec![pr(57, "dev", "passing"), pr(58, "main", "passing")]);
     let b = w.button();
     w.click(b, 1, 0);
-    if stalled(at) {
-        return;
-    }
-    assert!(!w.merges(), "it merges #58 too, which nobody had read");
-    wait(READ);
-    let b = w.button();
-    w.click(b, 1, 0);
-    assert!(w.merges(), "its button is dead");
+    assert!(!matches!(w.step(58), Step::Merging | Step::Failed(_)), "it merges #58 too, which nobody had read");
+    assert!(matches!(w.step(57), Step::Merging | Step::Failed(_)), "its button is dead");
 }
 
 /// Every card is as careful as a merge's: a question, a permission, a

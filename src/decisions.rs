@@ -737,7 +737,18 @@ impl Decision {
                 v
             })
             .collect();
-        let options: Vec<Value> = self.options.iter().map(|o| json!({ "label": o.label, "why": o.why, "pick": o.pick })).collect();
+        let options: Vec<Value> = self
+            .options
+            .iter()
+            .map(|o| {
+                let mut v = json!({ "label": o.label, "why": o.why, "pick": o.pick });
+                // (The same label can stand there with other words behind it: the open card tells them apart.)
+                if !o.text.trim().is_empty() {
+                    v["text"] = json!(o.text);
+                }
+                v
+            })
+            .collect();
         // A long title shows its decision, in the short line made of it, else as much of it as
         // reads whole; the rest (all of it, when the headline is other words) leads the detail.
         let (title, rest) = match crate::gist::ask(self) {
@@ -3325,6 +3336,12 @@ fn merge_options(refs: &[PrRef]) -> Vec<Opt> {
             }
         })
         .collect()
+}
+
+/// A merge card's title and answers for `refs`, as `Book::sync_merges` writes them: the window's tests draw those.
+#[cfg(test)]
+pub fn merge_card(refs: &[PrRef]) -> (String, Vec<Opt>) {
+    (merge_title(refs), merge_options(refs))
 }
 
 // ---- answering ----

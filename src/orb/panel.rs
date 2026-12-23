@@ -102,6 +102,10 @@ mod settings;
 mod space;
 mod stay;
 mod still;
+#[cfg(test)]
+mod meant_tests;
+#[cfg(test)]
+mod swap_tests;
 mod talk;
 pub(crate) use talk::words_at;
 mod typed;
@@ -221,6 +225,8 @@ pub struct Panel {
     day: day::DayUi,
     /// The open card as it came up: what comes later waits (`held`).
     held: Option<held::Held>,
+    /// When it left and no other took its place.
+    emptied: Option<Instant>,
     /// What stands in the place of the card before, for a moment (`over`), and for how long.
     over: Option<over::Over>,
     says: std::time::Duration,
@@ -467,6 +473,7 @@ impl Panel {
             shown_face: None,
             taking_back: Default::default(),
             held: None,
+            emptied: None,
             over: None,
             says: over::says(),
             kept: Default::default(),

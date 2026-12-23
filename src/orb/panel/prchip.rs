@@ -108,16 +108,26 @@ pub(super) struct Line {
     pub pr: Pr,
     pub step: Step,
     pub gate: Gate,
+    /// The open card said that its button leaves it out, and it got ready since: in once that was seen (`held`).
+    pub since: bool,
 }
 
 impl Line {
     /// It can be merged now with one confirmation: nothing blocks it and no check fails.
     pub(super) fn clean(&self) -> bool {
+        self.ready() && !self.since
+    }
+
+    /// The same, whatever the open card said of it.
+    pub(super) fn ready(&self) -> bool {
         self.gate.blocked.is_none() && self.gate.needs_override.is_none()
     }
 
     /// Why it stays out of the card's merge ("it's a draft"): what keeps it from being `clean`.
     pub(super) fn held_back(&self) -> Option<String> {
+        if self.since && self.ready() {
+            return Some("it got ready since".into());
+        }
         crate::prs::held_back(self.gate.blocked.as_deref(), self.gate.needs_override.is_some())
     }
 
@@ -325,6 +335,15 @@ fn others_line(this: &Line, lines: &[Line]) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(" "))
 }
 
+/// Of a merge card's PRs those it is about (`Panel::card_lines`).
+pub(super) fn asked_of(mut lines: Vec<Line>) -> Vec<Line> {
+    lines.retain(|l| l.pr.open());
+    if lines.iter().any(|l| l.pr.ready_for_user()) {
+        lines.retain(|l| l.pr.ready_for_user());
+    }
+    lines
+}
+
 impl Panel {
     /// The PRs of a merge decision as `prs.json` has them now (one the tower
     /// doesn't know yet, as the decision describes it).
@@ -336,8 +355,7 @@ impl Panel {
     /// The same for the card's own words: when none is the user's yet (a
     /// review began again a moment ago), what they are is still said.
     pub(super) fn card_lines(&self, d: &Decision, cx: &gpui::App) -> Vec<Line> {
-        let ready = self.merge_lines(d, cx);
-        if ready.is_empty() { self.pr_lines(d, cx).into_iter().filter(|l| l.pr.open()).collect() } else { ready }
+        asked_of(self.pr_lines(d, cx))
     }
 
     /// The open card's as that shows them (`held`).
@@ -361,7 +379,7 @@ impl Panel {
                         (pr, gate)
                     }
                 };
-                Line { step: t.acts.steps.get(&key).cloned().unwrap_or_default(), gate, pr, key }
+                Line { step: t.acts.steps.get(&key).cloned().unwrap_or_default(), gate, pr, key, since: false }
             })
             .collect()
     }
@@ -401,7 +419,11 @@ impl Panel {
                 cx.background_executor().spawn(async move { drop(crate::protocol::send(&req)) }).detach();
             }
             MergeAct::Go(k, anyway) => match self.tower.read(cx).prs.get(&k).cloned() {
-                Some(pr) => self.merge_pr(&k, &pr.repo, pr.number, &pr.head_sha, &pr.base, anyway, cx),
+                // (By its line: at the commit and into the base that the card shows, whatever came since.)
+                Some(pr) => {
+                    let pr = self.card_lines(d, cx).into_iter().find(|l| l.key == k).map_or(pr, |l| l.pr);
+                    self.merge_pr(&k, &pr.repo, pr.number, &pr.head_sha, &pr.base, anyway, cx)
+                }
                 None => self.act(cx, |a| drop(a.steps.insert(k, Step::Failed("the tower hasn't looked at this pull request yet".into())))),
             },
         }
@@ -441,7 +463,13 @@ impl Panel {
             let r = task.await;
             let _ = this.update(cx, |this, cx| {
                 let failed = match r {
-                    Ok(r) if r.ok => None,
+                    Ok(r) if r.ok => {
+                        let says = r.says();
+                        if !says.is_empty() {
+                            this.tower.update(cx, |t, _| t.deck.note(&card, says, crate::history::now_ms()));
+                        }
+                        None
+                    }
                     Ok(r) => Some(r.error.unwrap_or_else(|| "the tower said no".into())),
                     Err(e) => Some(format!("the tower isn't running ({e:#})")),
                 };
@@ -847,7 +875,7 @@ mod tests {
             checks: crate::prs::Checks { state: checks.into(), failing: if checks == "failing" { vec!["lint".into()] } else { vec![] }, ..Default::default() },
             ..Default::default()
         };
-        Line { key: pr.key(), gate: gate(&pr), pr, step }
+        Line { key: pr.key(), gate: gate(&pr), pr, step, since: false }
     }
 
     fn labels(acts: &[(String, bool, MergeAct)]) -> Vec<&str> {
@@ -1151,7 +1179,7 @@ mod tests {
     fn r24_a_failed_check_can_be_repaired_one_that_never_ran_says_so() {
         use crate::failed::{Came, Failed, tests::{pr, run}};
         let with = |came: Came, why: &str| Pr { failed: Some(Failed { sha: "a1".into(), runs: Some(vec![run("CI / test", came, why)]), ..Default::default() }), ..pr("a1", "failing") };
-        let mind = |pr: &Pr| super::super::card::pr_facts(&Line { key: pr.key(), gate: crate::prs::gate(pr), pr: pr.clone(), step: Step::Idle }).1.first().map(|(_, s)| s.clone());
+        let mind = |pr: &Pr| super::super::card::pr_facts(&Line { key: pr.key(), gate: crate::prs::gate(pr), pr: pr.clone(), step: Step::Idle, since: false }).1.first().map(|(_, s)| s.clone());
         let failed = with(Came::Failed, "Run npm test");
         assert_eq!((resolve_label(&failed), mind(&failed).as_deref()), (Some("Have it repaired"), Some("A check fails: CI / test")));
         let never = with(Came::Never, "it was cancelled");

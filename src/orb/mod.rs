@@ -374,8 +374,8 @@ pub(crate) fn leave(tower: &gpui::Entity<Tower>, id: &str, said: String, rule: O
                 match (r, one) {
                     (Err(e), _) => t.deck.failed(&id, format!("{e:#}")),
                     // Merged: off its card at once, before `prs.json` says so.
-                    (Ok(()), Some(key)) => t.acts.merged_one(key),
-                    (Ok(()), None) => {}
+                    (Ok(_), Some(key)) => t.acts.merged_one(key),
+                    (Ok(says), None) => t.deck.told(&id, says),
                 }
                 cx.notify();
             });

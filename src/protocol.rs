@@ -548,6 +548,11 @@ pub struct Response {
 }
 
 impl Response {
+    /// What it says to the user of what it did, if anything (a merge's PRs that it left out).
+    pub fn says(&self) -> String {
+        self.state.as_ref().and_then(|s| s["says"].as_str()).unwrap_or_default().to_string()
+    }
+
     pub fn err(e: impl ToString) -> Self {
         Self { ok: false, error: Some(e.to_string()), state: None }
     }
@@ -561,6 +566,8 @@ pub fn send(req: &Request) -> Result<Response> {
 thread_local! {
     /// What a test's window sends to the tower, when it listens (`Some`): it says yes to all of it.
     pub static SENT: std::cell::RefCell<Option<Vec<serde_json::Value>>> = const { std::cell::RefCell::new(None) };
+    /// ... and this with the next yes.
+    pub static WITH: std::cell::RefCell<Option<serde_json::Value>> = const { std::cell::RefCell::new(None) };
 }
 
 /// How long an answer may take: typing a dialog's answers, a queue that
@@ -596,7 +603,7 @@ pub fn send_within(req: &Request, wait: Duration) -> Result<Response> {
     #[cfg(test)]
     if let Some(sent) = SENT.with_borrow_mut(|s| s.as_mut().map(|s| s.push(serde_json::to_value(req).unwrap_or_default()))) {
         let () = sent;
-        return Ok(Response { ok: true, error: None, state: None });
+        return Ok(Response { ok: true, error: None, state: WITH.take() });
     }
     let path = config::socket_path();
     let mut stream = UnixStream::connect(&path)

@@ -1201,7 +1201,7 @@ of one repo waiting for a merge in one space are one decision.
   "options": [
     {"label": "Tabs", "why": "matches the mock", "pick": true},
     {"label": "A sidebar", "why": "more room for later sections", "pick": false}
-  ],
+  ],                                 // an answer that sends other words than its label has them in "text": the same label with another text is another answer
   "pick": "Tabs",                    // the tower's pick (an option's label), or null
   "prs": [],                         // a merge's PRs, in the order to merge them
   "question_id": null,               // a question's or a permission's question set

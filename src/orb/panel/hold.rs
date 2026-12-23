@@ -141,6 +141,10 @@ impl Panel {
 
     /// The field's Hold (or Enter): on hold, with what it says.
     fn hold_entered(&mut self, id: &str, cx: &mut Context<Self>) {
+        // (Of a card that changed the user sees that first; the words stay.)
+        if self.stale_at(id, cx).is_some() {
+            return self.not_sent(&format!("hold-go-{id}").into(), super::still::No::Changed, cx);
+        }
         let reason = self.hold.field.as_ref().filter(|(i, _)| i == id).map(|(_, f)| f.read(cx).value().to_string()).unwrap_or_default();
         self.hold.field = None;
         self.send_hold(id, reason.trim(), false, cx);
