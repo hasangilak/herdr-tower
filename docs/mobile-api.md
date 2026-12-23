@@ -1310,8 +1310,9 @@ On a `merge` card, offer a text field under its PRs ("Ask for a change to this P
 - `full`: the whole text in markdown (up to 6000 characters), when the card
   shows less of it: a message or a command behind a `summary`, or a command
   whose `detail` is cut. Where an answer sends more than its label, a paragraph for
-  each such answer stands under that text (`The answer "Blue" sends: …`, whatever its
-  length), so `full` is there on such a card even when it shows all the rest. Show it on
+  each such answer stands before that text (`The answer "Blue" sends: …`, whatever its
+  length), so `full` is there on such a card even when it shows all the rest. While a card
+  has no `summary`, its `detail` starts with them too. Show it on
   request, whole, under `title_full` when that is longer than the
   title. It is left out of a list's `closed` ones (`GET /v1/decisions/<id>` has
   it). A tower from before this has neither `summary` nor `full`: show

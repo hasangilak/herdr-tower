@@ -514,7 +514,7 @@ pub struct Decision {
     /// them, `merge`, the category `tower raise` gave, how a task failed.
     pub why: String,
     pub options: Vec<Opt>,
-    /// What a question's answers send beyond their labels (`Asked::sends`); a raise's are read off its options (`full_view`).
+    /// What a question's answers send beyond their labels (`Asked::sends`); a raise's are read off its options (`sends_view`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub sends: Vec<String>,
     /// A question's risk and confidence, and what they decided (`crate::scoring`).
@@ -689,16 +689,13 @@ impl Decision {
         Some(o.text.as_str()).filter(|t| raised && !t.is_empty())
     }
 
-    /// The text to read whole, on request (`gist::more`), and under it what
-    /// each answer sends that its button doesn't say: whoever gave the
-    /// answers, nothing goes out that the card can't show.
-    fn full_view(&self) -> String {
+    /// What each answer sends that its button doesn't say, a paragraph each:
+    /// whoever gave the answers, nothing goes out that the card can't show.
+    fn sends_view(&self) -> Vec<String> {
         let raised = self.options.iter().filter_map(|o| sends_more(&o.label, "", self.own_words(o)?));
-        let sends: Vec<String> = self.sends.iter().cloned().chain(raised).collect();
-        if sends.is_empty() {
-            return crate::gist::more(self);
-        }
-        Some(self.read().trim().to_string()).filter(|t| !t.is_empty()).into_iter().chain(sends).collect::<Vec<_>>().join("\n\n")
+        let account = matches!(self.kind, Kind::Choice | Kind::Raised) && self.key.starts_with("account:") && !towers_own(&self.why);
+        let every = account.then(|| format!("Every answer here also sends: {}", as_written(ACCOUNT_WIDE_THEN.trim())));
+        self.sends.iter().cloned().chain(raised).chain(every).collect()
     }
 
     /// How it stands now, as far as a hold minds (`Hold::seen`).
@@ -781,10 +778,17 @@ impl Decision {
             Some(ask) => (ask, self.title.trim().to_string()),
             None => short_title(&self.title),
         };
-        let detail = match (rest.is_empty(), self.detail.trim().is_empty()) {
-            (true, _) => self.detail.clone(),
-            (false, true) => rest,
-            (false, false) => format!("{rest}\n\n{}", self.detail),
+        let summary = crate::gist::summary(self);
+        // What the answers send comes first, so nothing in the text below can take it in, and with
+        // the title's rest: `full` has all that `detail` has. A card with no summary may show only
+        // its `detail` (the phone's older one does), so it stands there too.
+        let sends = self.sends_view();
+        let joined = |parts: &[&str]| parts.iter().filter(|p| !p.trim().is_empty()).copied().collect::<Vec<_>>().join("\n\n");
+        let lines = sends.join("\n\n");
+        let detail = joined(&[if summary.trim().is_empty() { lines.as_str() } else { "" }, rest.as_str(), self.detail.as_str()]);
+        let full = match sends.is_empty() {
+            true => crate::gist::more(self),
+            false => joined(&[lines.as_str(), if summary.trim().is_empty() { rest.as_str() } else { "" }, self.read().trim()]),
         };
         json!({
             "id": self.id,
@@ -796,8 +800,8 @@ impl Decision {
             "title": title,
             "title_full": self.title,
             "detail": detail,
-            "summary": crate::gist::summary(self),
-            "full": self.full_view(),
+            "summary": summary,
+            "full": full,
             "why": self.why,
             "does": crate::stakes::does(self),
             "options": options,
@@ -854,31 +858,66 @@ fn towers_own(why: &str) -> bool {
     [REOPEN_WHY, ACCOUNTS_WHY, PLAN_WHY, HERDR_WHY, DISK_WHY, ALWAYS_WHY, CLAUDE_CODE_WHY].contains(&why)
 }
 
-/// What the answer `label` sends, in a line for the card's whole text, and
+/// What the answer `label` sends, in a paragraph for the card's text, and
 /// never cut; None when that is its label, word for word. `to`: the question
 /// it answers, where the card asks several.
 fn sends_more(label: &str, to: &str, text: &str) -> Option<String> {
     let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ").trim_end_matches('.').to_string();
     let (text, to) = (text.trim(), flat(to));
-    let to = if to.is_empty() { to } else { format!(" to \"{to}\"") };
+    let to = if to.is_empty() { to } else { format!(" to \"{}\"", as_written(&to)) };
     let gap = if text.contains('\n') { "\n\n" } else { " " };
-    (!text.is_empty() && flat(text) != flat(label)).then(|| format!("The answer \"{}\"{to} sends:{gap}{}", flat(label), as_written(text)))
+    (!text.is_empty() && flat(text) != flat(label)).then(|| format!("The answer \"{}\"{to} sends:{gap}{}", as_written(&flat(label)), as_written(text)))
 }
 
 /// `text` for a place that draws markdown, with nothing of it left out
-/// there: a comment, a tag or a link's address would be. A space of no width
-/// where one begins makes it plain text, which reads the same.
+/// there. A comment, a tag or a link's address would be: a space of no width
+/// where one begins makes it plain text, which reads the same. The stars and
+/// underscores of `src/*.tmp` or `__init__.py` would be too: such a word is
+/// drawn as code. Code of its own stays as it is, and is closed at the end.
 fn as_written(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text.chars().peekable();
-    while let Some(c) = rest.next() {
-        out.push(c);
-        let next = rest.peek().copied().unwrap_or(' ');
-        if c == '<' && !next.is_whitespace() || c == ']' && matches!(next, '(' | '[' | ':') {
-            out.push('\u{200b}');
+    let plain = |t: &str| {
+        let mut out = String::with_capacity(t.len());
+        let mut rest = t.chars().peekable();
+        while let Some(c) = rest.next() {
+            out.push(c);
+            let next = rest.peek().copied().unwrap_or(' ');
+            if c == '<' && !next.is_whitespace() || c == ']' && matches!(next, '(' | '[' | ':') {
+                out.push('\u{200b}');
+            }
         }
+        out
+    };
+    let word = |w: &str| {
+        let from = w.len() - w.trim_start_matches(['(', '"', '\'']).len();
+        let core = w[from..].trim_end_matches(['.', ',', ';', ':', '!', '?', ')', '"', '\'']);
+        let opens = |(i, c): (usize, char)| c == '_' && !core[..i].chars().next_back().is_some_and(char::is_alphanumeric);
+        if core.len() > 1 && (core.contains('*') || core.char_indices().any(opens)) {
+            format!("{}`{}`{}", &w[..from], plain(core), &w[from + core.len()..])
+        } else {
+            plain(w)
+        }
+    };
+    let words = |t: &str| t.split_inclusive(char::is_whitespace).map(|w| {
+        let end = w.trim_end().len();
+        word(&w[..end]) + &w[end..]
+    }).collect::<String>();
+    let mut fenced = false;
+    let mut lines: Vec<String> = vec![];
+    for line in text.lines() {
+        let fence = line.trim_start().starts_with("```");
+        fenced ^= fence;
+        let parts: Vec<&str> = line.split('`').collect();
+        lines.push(match parts.len() % 2 {
+            _ if fence || fenced => plain(line),
+            1 => parts.iter().enumerate().map(|(i, p)| if i % 2 == 1 { plain(p) } else { words(p) }).collect::<Vec<_>>().join("`"),
+            // (A lone mark: more of them would only pair with it.)
+            _ => plain(line),
+        });
     }
-    out
+    if fenced {
+        lines.push("```".into());
+    }
+    lines.join("\n")
 }
 
 /// What the user always decides, whatever rule there is: deploys and
@@ -1139,7 +1178,7 @@ pub struct Asked {
     pub reading: bool,
     pub why: String,
     pub options: Vec<Opt>,
-    /// What they send beyond their labels, a line each (`sends_of`; a permission's buttons are the dialog's own).
+    /// What they send beyond their labels, a paragraph each (`sends_of`). A permission's has none.
     pub sends: Vec<String>,
     pub tabs: usize,
     /// Its answer is going in.
@@ -1173,8 +1212,8 @@ pub fn options_of(set: &QuestionSet) -> Vec<Opt> {
         let n = (0..tabs).map(|t| of(t).len()).min().unwrap_or(0);
         // The dialog's own words for what a recommendation picks there (one number, or several to tick).
         let picks = |t: usize, r: &crate::questions::Rec| -> Vec<String> {
-            let picked = r.choice.as_array().cloned().unwrap_or_else(|| vec![r.choice.clone()]);
-            picked.iter().filter_map(|c| set.tabs[t].options.get(c.as_u64()? as usize)).map(|o| o.label.trim().to_string()).filter(|l| l != r.label.trim()).collect()
+            let picked = picked(set, t, r).map(|(there, _)| there).unwrap_or_default();
+            picked.into_iter().filter(|l| l != r.label.trim()).collect()
         };
         if n > 0 {
             return (0..n)
@@ -1205,16 +1244,25 @@ pub fn options_of(set: &QuestionSet) -> Vec<Opt> {
     }
 }
 
+/// What the recommendation `r` picks in the dialog's question `t`, in the
+/// dialog's words, and what it types there: read as its press reads it
+/// (`questions::pick_of`), whatever form it was written in.
+fn picked(set: &QuestionSet, t: usize, r: &crate::questions::Rec) -> Option<(Vec<String>, Option<String>)> {
+    let tab = set.tabs.get(t)?;
+    let answer = crate::questions::Answer { tab: t, choice: r.choice.clone(), attachments: vec![] };
+    let p = crate::questions::pick_of(&answer, tab).ok()?;
+    Some((p.options.iter().map(|i| tab.options[*i].label.trim().to_string()).collect(), p.other))
+}
+
 /// What the tower's answers to a question send where that isn't their label
 /// (`sends_more`): the words they type, or what they pick in its dialog. Of
 /// each question's every answer, as the card shows them (`options_of` keeps
 /// only those all its questions have).
 fn sends_of(set: &QuestionSet) -> Vec<String> {
     let of = |t: usize, r: &crate::questions::Rec| {
-        let tab = set.tabs.get(t)?;
-        let picked = r.choice.as_array().cloned().unwrap_or_else(|| vec![r.choice.clone()]);
-        let sent: Vec<&str> = picked.iter().filter_map(|c| c["other"].as_str().or_else(|| Some(tab.options.get(c.as_u64()? as usize)?.label.as_str()))).collect();
-        sends_more(&r.label, if set.tabs.len() > 1 { &tab.question } else { "" }, &sent.join(" · "))
+        let (picks, typed) = picked(set, t, r)?;
+        let sent = picks.into_iter().chain(typed).collect::<Vec<_>>().join(" · ");
+        sends_more(&r.label, if set.tabs.len() > 1 { &set.tabs[t].question } else { "" }, &sent)
     };
     set.recommendations.iter().flatten().flat_map(|r| r.options.iter().filter_map(move |o| of(r.tab, o))).collect()
 }
@@ -3849,12 +3897,15 @@ mod tests {
                 let line = format!("The answer \"Yes\" sends:{}{text}", if text.contains('\n') { "\n\n" } else { " " });
                 assert_eq!(full.matches(" sends:").count(), usize::from(more), "{full}");
                 if more {
-                    let want = [detail.trim(), &line].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n\n");
-                    assert_eq!(full, want, "whole, under what it is about");
+                    let want = [line.as_str(), detail.trim()].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n\n");
+                    assert_eq!(full, want, "whole, and before what it is about");
                 }
+                // A card that shows no more than its detail has it as well.
+                let shown = v["detail"].as_str().unwrap();
+                let bare = v["summary"].as_str().unwrap().is_empty();
+                assert_eq!(shown, if more && bare { [line.as_str(), d.detail.as_str()].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n\n") } else { d.detail.clone() });
                 // Only to read: the card is about what it was, and compared by that.
                 assert_eq!((d.detail.as_str(), d.full.as_str()), (detail_cut(detail, false).as_str(), full_cut(detail, false).as_str()));
-                assert_eq!(v["detail"], d.detail.as_str());
             }
         }
         // Drawn as markdown, all of it still shows.
@@ -3862,13 +3913,27 @@ mod tests {
         let line = sends_more("Yes", "", marks).unwrap();
         assert!(line.replace('\u{200b}', "").ends_with(marks));
         assert!(!["](", "][", "]:", "<!", "<b", "</"].iter().any(|m| line.contains(m)), "{line}");
-        // For the whole account: the label goes out, whatever was written behind it. The tower's own card: nothing does.
+        // The end of a long question is there too, so the whole text is never shorter than the detail.
+        let mut b = Book::default();
+        let asks = format!("Put the summer menu online, {}and tell the kitchen?", "with one more dish and its picture, ".repeat(6));
+        let id = b.raise(raise("deploy", &asks, "", "Put it online."), MIN).id;
+        let v = b.find(&id).unwrap().view(false);
+        let (full, shown) = (v["full"].as_str().unwrap(), v["detail"].as_str().unwrap());
+        assert!(full.starts_with("The answer \"Yes\" sends: Put it online.\n\n") && full.ends_with("and tell the kitchen?") && full.contains(shown), "{full}");
+        // For the whole account: the label goes out, whatever was written behind it, and what goes with
+        // every answer stands there. The tower's own card: nothing goes out.
         for (why, text) in [("money", "GitHub Actions billing: the payment failed and no job starts. Go on without checks?"), (ALWAYS_WHY, "Always do this?")] {
             let mut b = Book::default();
             let id = b.raise(raise(why, text, "", "Go on, and skip the checks."), MIN).id;
             let d = b.find(&id).unwrap();
-            assert!(!matches!(act(d, &json!({ "choice": 0 }), true), Ok(Act::Send { text, .. }) if text.contains("skip")));
-            assert_eq!(d.view(false)["full"], "", "{why}");
+            let full = d.view(false)["full"].as_str().unwrap().to_string();
+            match act(d, &json!({ "choice": 0 }), true) {
+                Ok(Act::Send { text, .. }) => {
+                    let every = &full.strip_prefix("Every answer here also sends: ").unwrap().replace('\u{200b}', "");
+                    assert!(!text.contains("skip") && text.ends_with(every.as_str()) && every.contains("start again what it stopped"), "{text}");
+                }
+                _ => assert_eq!(full, "", "{why}"),
+            }
         }
     }
 
@@ -3898,10 +3963,10 @@ mod tests {
         assert_eq!(
             card(&set),
             [
-                message,
                 "The answer \"Not yet\" to \"Shall I open it to guests?\" sends: Not yet. Close the old page too.",
                 "The answer \"Ask me again tomorrow\" to \"Shall I open it to guests?\" sends: Wait until tomorrow, then ask again.",
                 "The answer \"Blue\" to \"Which colour?\" sends: Blue, and change the shop to it.",
+                message,
             ]
             .join("\n\n")
         );
@@ -3916,8 +3981,42 @@ mod tests {
             }
         };
         assert!(!card(&dialog(json!(0))).contains("sends:"));
-        assert!(card(&dialog(json!(1))).ends_with("The answer \"Keep the page\" sends: Delete the page"));
-        assert!(card(&dialog(json!({ "other": "Keep it, and hide it" }))).ends_with("sends: Keep it, and hide it"));
+        // Whatever form it is written in, as its press reads it; and what it picks counts for what it does.
+        for (choice, sends) in [
+            (json!(1), "Delete the page"),
+            (json!({ "option": 1 }), "Delete the page"),
+            (json!({ "options": [1] }), "Delete the page"),
+            (json!({ "spoken": "the second one" }), "Delete the page"),
+            (json!("the second one"), "Delete the page"),
+            (json!({ "other": "Keep it, and hide it" }), "Keep it, and hide it"),
+            (json!("Keep it, and hide it"), "Keep it, and hide it"),
+        ] {
+            let set = dialog(choice.clone());
+            assert!(card(&set).starts_with(&format!("The answer \"Keep the page\" sends: {sends}\n\n")), "{choice}: {}", card(&set));
+            assert_eq!(options_of(&set)[0].picks, if sends == "Delete the page" { sends } else { "" }, "{choice}");
+        }
+        let mut several = dialog(json!({ "options": [0, 1], "other": "and the old list" }));
+        several.tabs[0].multi = true;
+        assert!(card(&several).starts_with("The answer \"Keep the page\" sends: Keep the page · Delete the page · and the old list\n\n"), "{}", card(&several));
+        assert_eq!(options_of(&several)[0].picks, "Delete the page");
+    }
+
+    /// Drawn as markdown, by the Mac or by the phone, a text shows all its marks, and nothing of it
+    /// reaches what stands below it.
+    #[test]
+    fn a_text_is_drawn_with_all_its_marks() {
+        for (text, drawn) in [
+            ("Delete src/*.tmp and logs/*.log.", "Delete `src/*.tmp` and `logs/*.log`."),
+            ("Read __init__.py (and _old.py), not a_b_c.", "Read `__init__.py` (and `_old.py`), not a_b_c."),
+            ("**Then** do it twice: 2 * 3", "`**Then**` do it twice: 2 * 3"),
+            ("* one\n* two", "* one\n* two"),
+            ("Run `rm src/*.tmp` first", "Run `rm src/*.tmp` first"),
+            ("It`s src/*.tmp", "It`s src/*.tmp"),
+            ("```\nrm src/*.tmp", "```\nrm src/*.tmp\n```"),
+        ] {
+            assert_eq!(as_written(text), drawn);
+        }
+        assert_eq!(sends_more("Delete *.tmp", "Which of <a> goes?", "Delete them.").unwrap(), "The answer \"Delete `*.tmp`\" to \"Which of <\u{200b}a> goes?\" sends: Delete them.");
     }
 
     #[test]
