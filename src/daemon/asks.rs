@@ -7722,6 +7722,7 @@ pub(super) mod tests {
         // Its words behind it may change: a blocked session's panel is said for what it is all the same.
         let title = |screen: &str| read_blocked("t5", &json!({ "kind": "", "msg": "" }), screen, || None).1;
         assert_eq!(title(&free), title(&behind));
+        assert!(title(&free).contains("behind the side question open there"), "{}", title(&free));
         assert_eq!(cards("tw-nc3", "A drawing of a boat, and nothing else."), (1, 1));
     }
 

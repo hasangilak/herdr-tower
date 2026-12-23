@@ -3741,6 +3741,12 @@ mod tests {
         assert!(notes[0].starts_with("[queue] t5 (") && notes[0].contains("2 instruction(s)") && notes[0].contains(&InTheWay::Theirs.for_the_brain("t5")), "{}", notes[0]);
         assert_eq!(q.covered_up(), BTreeMap::from([("t5".to_string(), InTheWay::Theirs.to_string())]));
         assert_eq!((h.sent().len(), q.items()[0].tries), (0, 0));
+        // The list says what keeps them out now, not what did at first.
+        let Look::Live(t5) = h.look("t5") else { panic!("it is there") };
+        for why in [InTheWay::Unread, InTheWay::Theirs] {
+            q.in_the_way(&h, &t5, Some(Err(why)), crate::history::now_ms());
+            assert_eq!(q.covered_up()["t5"], why.to_string());
+        }
         // Told before a restart: not again after it.
         let q = {
             let path = q.path.clone();

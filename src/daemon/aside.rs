@@ -622,6 +622,7 @@ pub mod tests {
         assert_eq!(looked("ways", &[none(), writing(), half(), whole()], true, 2_000), (end("The roof is."), 1, false));
         // Still being written, or not there yet: it goes on, and nothing is pressed.
         assert_eq!(looked("ways", &[none(), writing()], true, 2_000), (None, 0, true));
+        assert_eq!(looked("ways", &[none(), none(), none(), writing()], true, 2_000), (None, 0, true), "its panel takes a while to come");
         // For ten minutes: closed without an answer; never there: no Esc, it would stop the turn.
         assert_eq!(looked("ways", &[writing()], true, late), (end(""), 1, false));
         assert_eq!(looked("ways", &[none()], true, late), (end(""), 0, false));
@@ -649,6 +650,16 @@ pub mod tests {
         assert_eq!(looked("fails", &[whole(), whole(), unread()], true, 2_000), (None, 0, true));
         assert_eq!(looked("fails", &[unread()], true, 2_000 + GIVE_UP_MS), (end(""), 0, false));
         assert_eq!(looked("fails", &[unread(), unread(), unread(), writing()], true, 2_000 + GIVE_UP_MS), (end(""), 1, false), "a few of them are no end");
+        // Those of long ago don't count: it was read in between.
+        let book = shelved("blind", asked(Q));
+        let at = |screen: String, now: u64| {
+            let shown = || Some(screen.clone()).filter(|s| !s.is_empty());
+            let esc = || panic!("nothing to close");
+            visit(&book, "t5", 1_000, false, &Hands { screen: &shown, esc: &esc, every: Duration::ZERO }, now)
+        };
+        assert!((0..BLIND).all(|_| at(unread(), 2_000).is_none()));
+        assert!(at(writing(), 2_000).is_none() && at(unread(), 2_000 + GIVE_UP_MS).is_none());
+        assert!(held(&book).asked.contains_key("t5"));
         // What was read before that is its answer.
         let book = shelved("unread", Asked { shown: true, answer: "The roof is.".into(), same: 1, ..asked(Q) });
         let screen = || None;
@@ -721,6 +732,20 @@ pub mod tests {
         let hands = Hands { screen: &screen, esc: &esc, every: Duration::ZERO };
         let told: Vec<_> = (0..3).filter_map(|_| visit(&book, "t5", 1_000, false, &hands, 2_000)).map(|(_, e)| e).collect();
         assert_eq!(told, [End { request: true, stands: true, ..Default::default() }]);
+        std::fs::remove_file(&held(&book).path).unwrap();
+    }
+
+    /// Its answer was told while its panel still stood there: once that goes,
+    /// the question is over, and nothing is told again.
+    #[test]
+    fn an_answer_that_was_told_is_not_told_again() {
+        let told = Asked { shown: true, answer: "The roof is.".into(), same: 2, pressed_ms: Some(1_500), told: true, ..asked(Q) };
+        let book = shelved("told", told);
+        let screen = || Some(none());
+        let esc = || panic!("nothing to close");
+        let hands = Hands { screen: &screen, esc: &esc, every: Duration::ZERO };
+        let ends: Vec<_> = (0..4).filter_map(|_| visit(&book, "t5", 1_000, false, &hands, 2_000)).map(|(_, e)| e.answer).collect();
+        assert_eq!((ends, held(&book).asked.len()), (vec![String::new()], 0));
         std::fs::remove_file(&held(&book).path).unwrap();
     }
 
@@ -819,8 +844,15 @@ pub mod tests {
         // It is blocked, so something waits there, also when the panel doesn't say so in these words.
         assert_eq!(looks(&mut b, &whole(), 18_000_000, 6), [true, true, true, true, false, false]);
         // The tower's own is closed by the tower...
+        let mut b = Book::default();
         b.asked.insert("t5".into(), Asked { shown: true, ..asked(Q) });
         assert!(looks(&mut b, &behind(), 2_000, 8).iter().all(|q| *q) && b.needs_nobody("t5", None, 2_000));
+        // ...but one that never showed says nothing of a screen that can't be read,
+        b.asked.insert("t5".into(), asked(Q));
+        assert!(!b.needs_nobody("t5", None, 2_000));
+        // and one of the user's own is theirs, also while the tower's is still to come.
+        let theirs = drawn(&[], "and the door?", &format!("    It hangs.\n\n{BEHIND}"), SMALL);
+        assert_eq!(looks(&mut b, &theirs, 2_000, 6), [true, true, true, true, false, false]);
         // ...unless its Esc didn't close it, or it is ten minutes old: then it hides nothing for good.
         b.asked.insert("t5".into(), Asked { shown: true, pressed_ms: Some(1_500), ..asked(Q) });
         assert_eq!(looks(&mut b, &behind(), 27_000_000, 6), [true, true, true, true, false, false]);
@@ -876,6 +908,16 @@ pub mod tests {
         assert!(!book().asked.contains_key(address));
         assert_eq!(make_way(address), Ok(()));
         assert_eq!(ESCS.lock().unwrap()[address], 1);
+        // Whoever waits for its answer hears that it is over.
+        SCREENS.lock().unwrap().insert(address.into(), writing());
+        {
+            let mut b = book();
+            b.asked.insert(address.into(), Asked { at_ms, ..asked(Q) });
+            b.waited.insert(address.into(), at_ms);
+        }
+        assert_eq!(make_way(address), Ok(()));
+        let mut b = book();
+        assert_eq!((b.ended.remove(address), b.waited.remove(address)), (Some(End::default()), Some(at_ms)));
         SCREENS.lock().unwrap().remove(address);
     }
 }
