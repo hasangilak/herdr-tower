@@ -8766,6 +8766,8 @@ pub(super) mod tests {
     /// and said once. One the user saw keeps its answers and isn't said again.
     #[test]
     fn a_card_that_had_not_come_at_a_restart_comes_at_once() {
+        // (A run that is over still waits for its reader: were that gone, its card would come, and be said, after all.)
+        let mut readers = vec![];
         for came in [false, true] {
             let dir = tmp("comes");
             let path = dir.0.join("questions.json");
@@ -8785,6 +8787,7 @@ pub(super) mod tests {
                     until("its card", || seen_cards(&d, &a) == [shown.clone()]);
                     until("it is said", || user.lock().unwrap().len() == 1);
                 }
+                readers.push(says);
             }
             for told in [usize::from(!came), 0] {
                 let (a, d, user, says) = run();
