@@ -2431,7 +2431,7 @@ impl Asks {
     /// the answer reads the screen again when its keys are in.
     pub(super) fn upsert(&self, mut set: QuestionSet) -> QuestionSet {
         // The user's from the start, at the end of a turn: its card comes with its answers.
-        let mut before = None;
+        let (mut before, mut left) = (None, None);
         if set.kind == "text" && set.state.decision == Decision::Escalated {
             set.coming.get_or_insert_default().until_ms = self.clock.now() + self.waits.own_ms;
             before = self.answers_before(&set);
@@ -2556,6 +2556,7 @@ impl Asks {
                     i.sets[k] = set.clone();
                     i.noted.retain(|n| *n != old.id);
                     i.remember(over.clone());
+                    left = if redrawn { None } else { i.left_on(&over.id) };
                     closed = Some(over);
                     true
                 }
@@ -2593,6 +2594,9 @@ impl Asks {
         if let Some(c) = &closed {
             eprintln!("[questions] {} closed: {:?}", c.id, c.state.phase);
             self.event("closed", None, &c.id);
+        }
+        if let Some(g) = &left {
+            self.newer_back(g, "it asks something else by now");
         }
         if stands {
             self.escalate_undecided(&set.id, withdrawn::STANDS);
@@ -2767,7 +2771,7 @@ impl Asks {
     /// the user answered in its terminal, which are kept as such (`There`) in
     /// the same step, so a word about them finds them here or there.
     fn take_out(&self, address: &str, which: impl Fn(&QuestionSet) -> bool, why: impl Fn(&QuestionSet) -> CloseWhy, over: bool, since: u64) -> (Vec<String>, Vec<QuestionSet>) {
-        let mut there: Vec<QuestionSet> = vec![];
+        let (mut there, mut left): (Vec<QuestionSet>, Vec<landed::Going>) = (vec![], vec![]);
         let gone: Vec<String> = {
             let mut i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let now = self.clock.now();
@@ -2789,6 +2793,9 @@ impl Asks {
                     i.went_there(&s, now, since);
                     there.push(s.clone());
                 }
+                if s.state.phase == (Phase::Closed { why: CloseWhy::SessionGone }) {
+                    left.extend(i.left_on(&s.id));
+                }
                 i.remember(s);
             }
             if over {
@@ -2805,6 +2812,7 @@ impl Asks {
             }
             ids
         };
+        left.iter().for_each(|g| self.newer_back(g, ENDED));
         (gone, there)
     }
 
@@ -2888,8 +2896,12 @@ impl Asks {
         if let Some(d) = self.decisions.get() {
             d.settled(id, what);
         }
+        let left = self.inner.lock().unwrap_or_else(|e| e.into_inner()).left_on(id);
         let w = what.to_string();
         self.close_where(session, |s| s.id == id, move |_| CloseWhy::Settled { what: w.clone() }, true);
+        if let Some(g) = &left {
+            self.newer_back(g, &format!("its question is over ({what})"));
+        }
         eprintln!("[questions] {id} ({session}): {what}: settled");
     }
 
@@ -4240,9 +4252,11 @@ impl Asks {
             } else if let Some(done) = self.the_one(set, &text, false, wait)? {
                 return Ok(done);
             }
-            // (One waits for a session at a time: an answer to an earlier question of its own that still did goes back.)
-            if let Some(old) = before.filter(|o| o.set != set.id) {
-                self.not_in(&set.session, &old, "an answer to its next question took its place");
+            // (One waits for a session at a time: an answer to an earlier question of its own that still did goes
+            // back. So does another one to this very question, given in the same moment from another place.)
+            if let Some(old) = before.filter(|o| o.set != set.id || !o.own && !landed::same_answer(&o.text, &text)) {
+                let why = if old.set == set.id { "another answer to the same question took its place" } else { "an answer to its next question took its place" };
+                self.not_in(&set.session, &old, why);
             }
         } else if by_user {
             match self.type_in(&set.session, r, text.clone(), t.as_ref(), false)? {
