@@ -29,6 +29,8 @@ use crate::failover::Card;
 
 /// How long a session has to be left alone before it is restarted.
 pub const QUIET_MS: u64 = 5 * 60_000;
+/// How long the one in the shown tab has to: someone may be reading there.
+pub const SHOWN_MS: u64 = 30 * 60_000;
 /// How long the new version may take to come up, before it is looked at again with the other looks.
 pub const BACK_MS: u64 = 60_000;
 /// How long what is left to do waits for the session to be free (someone types there, a dialog is open).
@@ -594,12 +596,18 @@ pub fn flags(started: &[String], was: &Before) -> Vec<String> {
         // (The started one says more than a reply of the same model: `opusplan`, `…[1m]`.)
         was.ran.picked || !flag(started, "--model").is_some_and(|s| same_model(s, m))
     });
+    // Not into more rights than it had last: they are only on offer then, as they were.
+    const BYPASS: &str = "--dangerously-skip-permissions";
+    let mode = was.mode.as_deref().and_then(mode_flag);
+    let less = mode.is_some_and(|m| m != "bypassPermissions");
+    let started: Vec<String> =
+        started.iter().map(|f| if less && f == BYPASS { "--allow-dangerously-skip-permissions".into() } else { f.clone() }).collect();
     let now = [
         ("--model", model.map(|m| model_flag(m))),
         ("--effort", Some(was.effort.clone()).filter(|e| !e.is_empty())),
-        ("--permission-mode", was.mode.as_deref().and_then(mode_flag).map(String::from)),
+        ("--permission-mode", mode.map(String::from)),
     ];
-    now.into_iter().filter_map(|(k, v)| Some((k, v?))).fold(started.to_vec(), |f, (k, v)| with_flag(&f, k, Some(&v)))
+    now.into_iter().filter_map(|(k, v)| Some((k, v?))).fold(started, |f, (k, v)| with_flag(&f, k, Some(&v)))
 }
 
 /// `flags` with `name` given `value` (None: without it).
@@ -667,8 +675,11 @@ pub struct Entry {
     pub typed: bool,
     /// Someone may have been at it since it came back: what is different then is theirs.
     pub touched: bool,
-    /// The new version stood there for a while: a program that ends then was ended by the user.
+    /// The new version asked something, or stood there for a while: a program that ends then was ended by the user.
     pub up: bool,
+    /// The permission mode it came back in: another one since is the user's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub came_in: Option<String>,
     /// How often it was asked for its effort since and gave no answer.
     pub asked: u32,
     /// The folders it was started with besides its own.
@@ -764,6 +775,16 @@ pub fn done_line(e: &Entry, to: &str, note: Option<&str>, ultra: bool) -> String
 }
 
 /// The history's line for one that said no.
+/// It ended after its restart, by the user's hand as far as can be told.
+pub fn closed_line(conversation: &str, e: &Entry) -> String {
+    let cwd = e.reopen.as_ref().map(|k| k.cwd.as_str()).filter(|c| !c.is_empty());
+    let cd = cwd.map(|c| format!("cd {} && ", crate::reopen::quote(c))).unwrap_or_default();
+    format!(
+        "{} was restarted on Claude Code {} (it ran {}) and ended after that. If you didn't end it, `{cd}claude --resume {conversation}` opens its conversation again.",
+        e.called, e.to, e.from
+    )
+}
+
 pub fn refused_line(e: &Entry, said: &str) -> String {
     let then = if e.stage == Stage::Refused { "It stays on that version" } else { "The tower tries again later" };
     format!("{} still runs Claude Code {}: /restart says \"{}\" {then}.", e.called, e.from, said.trim())
@@ -808,6 +829,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) const LINE: &str = "✔ Update installed · /restart to apply";
+    pub(crate) const PLAN: &str = "⏸ plan mode on (shift+tab to cycle)";
     pub(crate) const FOOT: &str = "⏵⏵ auto mode on (shift+tab to cycle) · ← 2 agents";
 
     #[test]
@@ -1024,6 +1046,38 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn it_isnt_resumed_into_more_rights_than_it_had_last() {
+        let started = ["--dangerously-skip-permissions", "--model", "sonnet"].map(String::from);
+        let of = |mode: Option<&str>| flags(&started, &Before { mode: mode.map(String::from), ..Default::default() });
+        for (mode, flag) in [("plan mode", "plan"), ("manual mode", "default"), ("accept edits", "acceptEdits")] {
+            assert_eq!(of(Some(mode)), ["--allow-dangerously-skip-permissions", "--model", "sonnet", "--permission-mode", flag]);
+        }
+        assert_eq!(
+            of(Some("bypass permissions")),
+            ["--dangerously-skip-permissions", "--model", "sonnet", "--permission-mode", "bypassPermissions"]
+        );
+        assert_eq!(of(None), started);
+    }
+
+    #[test]
+    fn the_history_says_how_to_open_one_again_that_ended() {
+        let kept = |cwd: &str| Some(crate::reopen::Kept { cwd: cwd.into(), ..Default::default() });
+        let mut e = Entry {
+            called: "fix-login (Shop)".into(),
+            from: "9.0.1".into(),
+            to: "9.0.2".into(),
+            reopen: kept("/w/my shop"),
+            ..Default::default()
+        };
+        assert_eq!(
+            closed_line("c1", &e),
+            "fix-login (Shop) was restarted on Claude Code 9.0.2 (it ran 9.0.1) and ended after that. If you didn't end it, `cd '/w/my shop' && claude --resume c1` opens its conversation again."
+        );
+        e.reopen = kept("");
+        assert!(closed_line("c1", &e).contains("`claude --resume c1`"));
+    }
+
+    #[test]
     fn a_loop_that_paces_itself_waits_for_its_wake_up() {
         let at = |t: &str, input: Value| {
             json!({ "type": "assistant", "timestamp": t, "message": { "content": [{ "type": "tool_use", "name": "ScheduleWakeup", "input": input }] } }).to_string()
@@ -1192,7 +1246,7 @@ pub(crate) mod tests {
             [
                 "--add-dir",
                 "/w/docs",
-                "--dangerously-skip-permissions",
+                "--allow-dangerously-skip-permissions",
                 "--model",
                 "claude-opus-5-6",
                 "--effort",

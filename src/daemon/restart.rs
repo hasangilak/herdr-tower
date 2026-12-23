@@ -50,6 +50,8 @@ const LATE_MS: u64 = 2 * 3600_000;
 /// How many keys Claude Code's questions about the restart itself are given
 /// (two for each folder besides).
 const KEYS: u32 = 4;
+/// So many looks (one a second) without its input box: something else is there.
+const UP: u32 = 3;
 const BUSY: &str = "the tower couldn't look at it since: something is open or typed there";
 /// How long typing may take: a person's half-typed text makes `hc send` wait
 /// (it would type onto it in the end). Given up before that, nothing is typed.
@@ -165,7 +167,9 @@ trait World: Send + Sync {
     /// Whether a prompt is scheduled in it that may still come (None: can't be said).
     fn planned(&self, t: &Value) -> Option<bool>;
     fn known(&self, address: &str) -> Known;
-    /// Whether a shell, a job or an agent of its own runs (None: can't be said).
+    /// Whether it is in the tab that Herdr's window shows.
+    fn shown(&self, address: &str) -> bool;
+    /// Whether a shell, a job, an agent or a helper of its own runs (None: can't be said).
     fn work(&self, t: &Value) -> Option<bool>;
     /// Types a line and Enter (`idle`: only while Herdr still calls it idle).
     fn send(&self, address: &str, text: &str, idle: bool) -> Sent;
@@ -202,6 +206,7 @@ enum Wait {
     PutAside,
     Background,
     Fresh,
+    Shown,
     Typed,
     Asks,
     Answer,
@@ -223,6 +228,7 @@ impl Wait {
             Wait::PutAside => "a draft is put aside in it",
             Wait::Background => "something of its own runs in the background",
             Wait::Fresh => "its screen changed a moment ago",
+            Wait::Shown => "it is in the tab that is shown, and someone may be reading there",
             Wait::Typed => "the tower typed into it a moment ago",
             Wait::Asks => "a question about it waits for the user",
             Wait::Answer => "an answer of the user's is on its way to it",
@@ -278,10 +284,18 @@ struct Restarts {
     book: Mutex<Book>,
     path: PathBuf,
     world: Arc<dyn World>,
-    /// Each candidate's screen: its words, and since when they are the same.
-    seen: Mutex<BTreeMap<String, (String, u64, u64)>>,
+    /// Each candidate's screen, and since when it is the same.
+    seen: Mutex<BTreeMap<String, Seen>>,
     /// Why each waits, as last logged.
     waits: Mutex<BTreeMap<String, Wait>>,
+}
+
+#[derive(PartialEq)]
+struct Seen {
+    conversation: String,
+    words: u64,
+    mode: Option<String>,
+    since: u64,
 }
 
 /// Looks every `EVERY`. (A test daemon too: it handles only test sessions.)
@@ -442,15 +456,25 @@ impl Restarts {
         if !at_rest(t) || !matches!(file.status.as_str(), "" | "idle") || !t["status_ms"].as_u64().is_some_and(rests) {
             return Err(Wait::Works);
         }
-        let screen = restart::read(&w.screen(&address)).ok_or(Wait::NoBox)?;
-        // Since when its words are the same: from the first look at it on.
+        let screen = restart::read(&w.screen(&address));
+        // Someone is at it: it is quiet from when that is over.
+        if screen.as_ref().is_none_or(|s| !s.typed.is_empty() || s.stashed || s.open) {
+            lock(&self.seen).remove(&address);
+        }
+        let screen = screen.ok_or(Wait::NoBox)?;
+        // Since when it is the same: from the first look at it on.
         let since = {
             let mut seen = lock(&self.seen);
-            let s = seen.entry(address.clone()).or_insert_with(|| (file.conversation.clone(), screen.words, now));
-            if s.0 != file.conversation || s.1 != screen.words {
-                *s = (file.conversation.clone(), screen.words, now);
+            let mut is = Seen { conversation: file.conversation.clone(), words: screen.words, mode: screen.mode.clone(), since: now };
+            if let Some(was) = seen.get(&address) {
+                is.since = was.since;
+                if is != *was {
+                    is.since = now;
+                }
             }
-            s.2
+            let since = is.since;
+            seen.insert(address.clone(), is);
+            since
         };
         if !screen.update {
             return Err(Wait::UpToDate);
@@ -469,6 +493,11 @@ impl Restarts {
         }
         if !rests(since) {
             return Err(Wait::Fresh);
+        }
+        // Someone may be reading there. (Not for good: the last one shown stays so overnight.)
+        let still = since.max(t["status_ms"].as_u64().unwrap_or(now));
+        if now.saturating_sub(still) < restart::SHOWN_MS && w.shown(&address) {
+            return Err(Wait::Shown);
         }
         let k = w.known(&address);
         let no = [
@@ -657,7 +686,7 @@ impl Restarts {
     fn come_back(&self, id: &str, e: &mut Entry) -> Next {
         let w = self.world.as_ref();
         let until = e.at_ms + BACK_MS;
-        let (mut looks, mut ended) = (0, 0);
+        let (mut looks, mut ended, mut up) = (0, 0, 0);
         let not = loop {
             looks += 1;
             match self.came(e) {
@@ -675,11 +704,14 @@ impl Restarts {
                     return Next::Look;
                 }
                 // Three looks running: not the moment in between.
-                Came::Ended if ended == 2 && e.up => return self.closed(e),
+                Came::Ended if ended == 2 && (e.up || e.touched) => return self.closed(id, e),
                 Came::Ended if ended == 2 => return self.mend(id, e, "its program ended".into()),
                 Came::Ended => ended += 1,
                 Came::NotYet(not) => {
                     ended = 0;
+                    // (For a moment there is no box yet; then something else is in its place.)
+                    up = if matches!(not, Not::Up) { up + 1 } else { 0 };
+                    e.up |= up >= UP;
                     if w.now() >= until && (e.touched || looks >= LOOKS) {
                         break not;
                     }
@@ -734,7 +766,11 @@ impl Restarts {
             }
         }
         let screen = w.screen(&e.address);
-        if at_rest(&t) && file.is_some() && restart::read(&screen).is_some() {
+        if at_rest(&t)
+            && file.is_some()
+            && let Some(s) = restart::read(&screen)
+        {
+            e.came_in = Some(s.mode.unwrap_or_default());
             return Came::Back;
         }
         // Asked only because of the restart, with one answer that leaves it as it
@@ -747,7 +783,9 @@ impl Restarts {
             return Came::NotYet(Not::Unsure);
         }
         // (At a question before it is up it may have written nothing down yet.)
-        let up = file.is_some() || t["status"]["state"] == "blocked";
+        let asks = t["status"]["state"] == "blocked";
+        e.up |= asks;
+        let up = file.is_some() || asks;
         Came::NotYet(if up { Not::Up } else { Not::Unsure })
     }
 
@@ -759,7 +797,7 @@ impl Restarts {
             Lookup::Unreachable(_) => return self.overdue(id, e, "Herdr doesn't answer"),
             Lookup::Found(t) if shell(&t) => {
                 if e.touched || hc::turn(&t) != e.turn {
-                    return self.closed(e);
+                    return self.closed(id, e);
                 }
                 // Nobody was there: it was lost, unless it is only the moment in between.
                 for _ in 0..2 {
@@ -771,7 +809,7 @@ impl Restarts {
                 return self.mend(id, e, "its program ended".into());
             }
             Lookup::Found(t) if t["state"] == "live" => t,
-            _ => return self.closed(e),
+            _ => return self.closed(id, e),
         };
         let (Some(file), Some(screen)) = (w.file(&t), restart::read(&w.screen(&e.address))) else { return self.busy(id, e) };
         let here = file.conversation == id;
@@ -779,6 +817,7 @@ impl Restarts {
         let someone = |e: &Entry| {
             let from = if here { e.read_to } else { 0 };
             e.touched
+                || e.came_in.as_ref().is_some_and(|m| *m != screen.mode.clone().unwrap_or_default())
                 || hc::turn(&t) != e.turn
                 || w.now().saturating_sub(e.at_ms) > 2 * BACK_MS
                 || w.rows(&t, Some(from)).is_some_and(|(rows, _)| restart::someone_there(&rows))
@@ -788,7 +827,7 @@ impl Restarts {
             name: file.name,
             model: restart::flag(&argv(&t), "--model").map(String::from),
             effort: None,
-            mode: screen.mode,
+            mode: screen.mode.clone(),
         };
         if !here {
             // (Nothing is typed into a conversation that isn't the one.)
@@ -836,9 +875,11 @@ impl Restarts {
         Next::Look
     }
 
-    /// The user ended it: nothing is left to do.
-    fn closed(&self, e: &mut Entry) -> Next {
+    /// The user ended it, as far as can be told: nothing is left to do, and
+    /// the history says how to open it again, should it have been lost.
+    fn closed(&self, id: &str, e: &mut Entry) -> Next {
         eprintln!("[restart] {} ({}) ended after its restart", e.address, e.called);
+        self.world.record(&e.address, &restart::closed_line(id, e), "ended");
         e.stage = Stage::Done;
         Next::Look
     }
@@ -884,6 +925,7 @@ impl Restarts {
                 at_rest(&t)
                     && hc::turn(&t) == e.turn
                     && w.file(&t).is_some_and(|f| f.conversation == is.conversation)
+                    && w.work(&t) == Some(false)
                     && restart::read(&w.screen(&e.address))
                         .is_some_and(|s| s.typed.is_empty() && !s.stashed && !s.background && !s.open && s.mode == is.mode)
             }
@@ -909,7 +951,7 @@ impl Restarts {
         let Some(k) = e.reopen.clone().filter(|_| !e.mended) else { return self.failed(id, e, &why) };
         eprintln!("[restart] {} ({}) isn't as it was: {why}. Its conversation is resumed", e.address, e.called);
         (e.mended, e.stage, e.at_ms) = (true, Stage::Mending, w.now());
-        (e.touched, e.up, e.asked, e.keys) = (false, false, 0, 0);
+        (e.touched, e.up, e.asked, e.keys, e.came_in) = (false, false, 0, 0, None);
         self.put(id, e);
         let not = |err: anyhow::Error| format!("{why}, and resuming it didn't work ({err:#})");
         let address = match w.resume(&k) {
@@ -1009,6 +1051,21 @@ fn planned_in(own: PathBuf, switched: bool, plans: &mut HashMap<PathBuf, (u64, r
     Some(false)
 }
 
+/// Whether a terminal that was started from this one is live (`hc run --bg`):
+/// it ends with the session's program. None: it can't be told.
+fn helpers_of(address: &str) -> Option<bool> {
+    let live = hc::list_on(None).inspect_err(|e| eprintln!("[restart] {address}: {e:#}")).ok()?;
+    // (The list doesn't say whose they are.)
+    for t in &live {
+        match hc::lookup(t["address"].as_str()?) {
+            Lookup::Found(t) if t["state"] == "live" && hc::parent(&t) == Some(address) => return Some(true),
+            Lookup::Unreachable(_) => return None,
+            _ => {}
+        }
+    }
+    Some(false)
+}
+
 impl World for Real {
     fn on(&self) -> bool {
         crate::config::Config::live().sessions.restart_on_update
@@ -1073,6 +1130,10 @@ impl World for Real {
         }
     }
 
+    fn shown(&self, address: &str) -> bool {
+        crate::spaces::shown().iter().any(|a| a == address)
+    }
+
     fn work(&self, t: &Value) -> Option<bool> {
         let address = t["address"].as_str()?;
         let v = super::running::look_at(address).inspect_err(|e| eprintln!("[restart] {address}: {e:#}")).ok()?;
@@ -1083,6 +1144,7 @@ impl World for Real {
                 || any("jobs")
                 || any("helpers")
                 || !super::running::jobs_of(address).is_empty()
+                || helpers_of(address)?
                 || !crate::calls::helpers(&path, Duration::from_millis(self.quiet_ms())).is_empty(),
         )
     }
@@ -1163,7 +1225,7 @@ impl World for Real {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::restart::tests::{FOOT, LINE, called, folder_question, gave, how_to_resume, scheduled, screen};
+    use crate::restart::tests::{FOOT, LINE, PLAN, called, folder_question, gave, how_to_resume, scheduled, screen};
     use anyhow::bail;
     use serde_json::json;
 
@@ -1232,6 +1294,8 @@ mod tests {
         took: Option<usize>,
         /// Whether a prompt is scheduled in it can't be read.
         unread: bool,
+        /// It is in the shown tab.
+        shown: bool,
         /// The folder it asks about, and where the cursor stands.
         folder: Option<(&'static str, usize)>,
         /// It takes no key; how many it was given.
@@ -1316,6 +1380,7 @@ mod tests {
             how: None,
             took: None,
             unread: false,
+            shown: false,
             folder: None,
             deaf: false,
             pressed: 0,
@@ -1479,6 +1544,9 @@ mod tests {
         fn known(&self, address: &str) -> Known {
             lock(&self.0).sims[address].known.clone()
         }
+        fn shown(&self, address: &str) -> bool {
+            lock(&self.0).sims[address].shown
+        }
         fn work(&self, t: &Value) -> Option<bool> {
             lock(&self.0).sims[t["address"].as_str()?].work
         }
@@ -1586,7 +1654,8 @@ mod tests {
             }
             all.now += ms;
             let now = all.now;
-            let (due, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut all.then).into_iter().partition(|(at, ..)| *at <= now);
+            let (mut due, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut all.then).into_iter().partition(|(at, ..)| *at <= now);
+            due.sort_by_key(|(at, ..)| *at);
             all.then = rest;
             for (_, f, address) in due {
                 if let Some(s) = all.sims.get_mut(&address) {
@@ -2290,6 +2359,128 @@ mod tests {
             b.set(end);
             b.pass(3);
             assert_eq!((b.stage(), b.see(|s| s.resumed.len()), b.cards().len(), holds(&b.a)), (Some(Stage::Done), 0, 0, false));
+        }
+    }
+
+    #[test]
+    fn one_the_user_ends_in_its_first_minute_stays_ended_and_the_history_says_so() {
+        for (i, (secs, shell)) in [(5, false), (20, true), (50, false), (50, true)].into_iter().enumerate() {
+            let end = move |s: &mut Sim| if shell { s.shell = true } else { s.gone = true };
+            let b = into(Bench::new(&format!("rsf{i}")).with(|s| s.does = Does::Asks), secs * 1000, end);
+            b.pass(3);
+            assert_eq!(
+                (b.stage(), b.see(|s| s.resumed.len()), b.cards().len()),
+                (Some(Stage::Done), 0, 0),
+                "after {secs} s, a shell left: {shell}"
+            );
+            let said = b.records();
+            assert_eq!((said.len(), said[0].0.as_str()), (1, "ended"), "{said:?}");
+        }
+        // Something else is in place of its box, and Herdr calls it idle: only once
+        // it stood there for some looks. Before that it was lost as it came up.
+        for (i, (ms, resumed)) in [(12_000, 0), (3_000, 1)].into_iter().enumerate() {
+            let b = Bench::new(&format!("rsf-i{i}")).with(|s| s.does = Does::Asks);
+            b.pass(5);
+            b.at(2_100, |s| s.state = "idle".into());
+            b.at(ms, |s| s.shell = true);
+            b.pass(3);
+            assert_eq!((b.restarts(), b.see(|s| s.resumed.len())), (1, resumed), "after {ms} ms");
+        }
+    }
+
+    #[test]
+    fn one_that_ended_later_stays_ended_where_someone_may_have_been_there() {
+        // A turn began as /restart was typed; the session was ended while that waited.
+        for mins in [2u64, 10, 25] {
+            let b = Bench::new(&format!("rsg-t{mins}")).with(|s| s.does = Does::Nothing);
+            b.pass(5);
+            b.at(600, |s| (s.state, s.turn) = ("working".into(), 5));
+            b.pass(mins);
+            assert_eq!((b.restarts(), b.stage()), (1, Some(Stage::Restarting)));
+            b.set(|s| (s.gone, s.state) = (true, "idle".into()));
+            b.pass(3);
+            assert_eq!((b.stage(), b.see(|s| s.resumed.len()), b.records().len()), (Some(Stage::Done), 0, 1), "{mins} min");
+        }
+        // It ended while no daemon ran.
+        for (i, shell) in [false, true].into_iter().enumerate() {
+            let b = into(Bench::new(&format!("rsg-d{i}")).with(|s| s.does = Does::Asks), 1, |_| {});
+            b.set(move |s| if shell { s.shell = true } else { s.gone = true });
+            lock(&b.world.0).now += 5 * MIN;
+            let next = Bench::at_path(&b.a, b.world.clone(), b.path.clone());
+            next.pass(3);
+            assert_eq!((next.stage(), next.see(|s| s.resumed.len()), next.records().len()), (Some(Stage::Done), 0, 1));
+        }
+    }
+
+    #[test]
+    fn a_mode_picked_while_its_effort_isnt_known_yet_is_the_users() {
+        for (i, wait) in [5_000u64, 30_000, 60_000, 90_000].into_iter().enumerate() {
+            let b = into(Bench::new(&format!("rsm-p{i}")).with(|s| s.does = Does::Mute), 1, |_| {});
+            assert_eq!(b.stage(), Some(Stage::Back));
+            b.set(|s| (s.answers, s.foot) = (true, PLAN.into()));
+            b.world.sleep(wait);
+            b.pass(2);
+            assert_eq!(
+                (b.stage(), b.see(|s| (s.resumed.len(), s.foot == PLAN, s.ultra))),
+                (Some(Stage::Done), (0, true, true)),
+                "{wait} ms"
+            );
+            assert!(b.records()[0].1.contains("Since then it was changed there"), "{:?}", b.records());
+        }
+        // One it came back in is a loss, also when that is seen late.
+        let b = Bench::new("rsm-l").with(|s| s.does = Does::Mute);
+        b.pass(5);
+        b.at(1_550, |s| s.foot = PLAN.into());
+        b.tower.look();
+        b.set(|s| s.answers = true);
+        b.pass(2);
+        assert_eq!(b.see(|s| s.resumed.len()), 1);
+    }
+
+    #[test]
+    fn it_isnt_quiet_while_someone_is_at_it() {
+        type Set = fn(&mut Sim);
+        let cases: Vec<(&str, Set, Set)> = vec![
+            ("typed and cleared", |s| s.typed = "now the ot".into(), |s| s.typed.clear()),
+            ("a panel opened and closed", |s| s.dialog = true, |s| s.dialog = false),
+            ("a key offered for something open", |s| s.foot = "⏵⏵ auto mode on · esc to interrupt".into(), |s| s.foot = FOOT.into()),
+            ("a draft put aside and taken back", |s| s.over = format!("draft stashed · {LINE}"), |s| s.over = LINE.into()),
+            ("another mode", |s| s.foot = PLAN.into(), |s| s.foot = FOOT.into()),
+        ];
+        for (i, (what, on, off)) in cases.into_iter().enumerate() {
+            let b = Bench::new(&format!("rsq{i}"));
+            b.pass(4);
+            b.set(on);
+            b.pass(3);
+            b.set(off);
+            b.pass(4);
+            assert_eq!(b.restarts(), 0, "{what}");
+            b.pass(3);
+            assert_eq!(b.restarts(), 1, "{what}");
+        }
+    }
+
+    #[test]
+    fn one_in_the_shown_tab_waits_longer_but_not_for_good() {
+        let b = Bench::new("rsv1").with(|s| s.shown = true);
+        b.pass(25);
+        assert_eq!((b.restarts(), lock(&b.tower.waits).get("rsv1")), (0, Some(&Wait::Shown)));
+        b.pass(8);
+        assert_eq!(b.restarts(), 1);
+        // Another tab is shown.
+        let b = Bench::new("rsv2").with(|s| s.shown = true);
+        b.pass(10);
+        b.set(|s| s.shown = false);
+        b.pass(2);
+        assert_eq!(b.restarts(), 1);
+    }
+
+    #[test]
+    fn nothing_is_ended_that_has_work_of_its_own() {
+        for (i, work) in [Some(true), None].into_iter().enumerate() {
+            let b = into(Bench::new(&format!("rsw{i}")).with(|s| s.does = Does::LosesEffort), 1_550, move |s| s.work = work);
+            b.pass(5);
+            assert_eq!((b.restarts(), b.see(|s| s.resumed.len())), (1, 0));
         }
     }
 

@@ -1232,8 +1232,10 @@ mode, but turns ultracode off (that is on for one start only). The tower does
 it for you, in every Claude Code session on this Mac:
 
 - **When.** The session has been idle for five minutes, and nothing on its
-  screen, in its hooks or from the tower happened in them; no shell, job or
-  agent of its own runs; its input box is there and empty, with no draft put
+  screen, in its hooks or from the tower happened in them. Text, a panel, a
+  draft put aside or another permission mode start them anew. In the tab that
+  Herdr shows it is thirty minutes, as someone may be reading there. No shell,
+  job, agent or helper (`hc run`) of its own runs; its input box is there and empty, with no draft put
   aside (ctrl+s); no question or card about it waits for you, no answer or
   message is on its way to it, and it isn't moving to another account. Every
   one of these is asked twice, the second time once the session is held.
@@ -1250,10 +1252,14 @@ it for you, in every Claude Code session on this Mac:
   gone). If that doesn't do it: one card. It doesn't try that update there
   again. This ends the session's program, so the tower looks once more right
   before, and does it only for what nobody but the restart can have changed.
+  A session started with `--dangerously-skip-permissions` that was in another
+  mode comes back in that one, with the bypass only on offer.
 - **You were there.** Once you typed, sent, answered or chose something after
   the restart, what is different is yours: it stays, and the record says so.
   Another conversation you opened there is left alone, and a session you ended
-  stays ended. Ultracode waits until your text is sent or cleared, for up to
+  stays ended, also at the new version's first question. Where the tower can't
+  tell whether you ended it, it doesn't open it again; the record says how to.
+  Ultracode waits until your text is sent or cleared, for up to
   half an hour, then for you (a card).
 - **A question the new version comes up with** is yours, as any other;
   ultracode follows once it is answered. Two the tower answers itself, as
@@ -1289,7 +1295,9 @@ no trace, and `/restart` keeps it).
 
 What `/restart` itself doesn't keep, and the tower doesn't put back: an
 `--advisor` given on the command line (the one in Claude Code's settings
-counts from then on).
+counts from then on). Where the tower has to resume a conversation, it also
+lacks `--mcp-config`, `--allowedTools`, `--plugin-dir` and every folder after
+the first of one `--add-dir`.
 
 ### Questions: answered for you, or with a tap
 

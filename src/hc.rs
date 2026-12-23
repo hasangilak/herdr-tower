@@ -165,6 +165,11 @@ pub fn core_since_ms() -> Option<u64> {
     Some(crate::history::now_ms().saturating_sub(up))
 }
 
+/// The terminal it was started from (`parent`: its address, or its facts).
+pub fn parent(t: &Value) -> Option<&str> {
+    t["parent"].as_str().or_else(|| t["parent"]["address"].as_str()).filter(|p| !p.is_empty())
+}
+
 /// How many turns the agent in it has taken (Herdr counts them).
 pub fn turn(t: &Value) -> Option<u64> {
     t["turn"].as_u64()
@@ -430,6 +435,14 @@ pub fn clean(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_terminals_parent_is_its_address_or_its_facts() {
+        use serde_json::json;
+        assert_eq!(parent(&json!({ "parent": "t2" })), Some("t2"));
+        assert_eq!(parent(&json!({ "parent": { "address": "t2" } })), Some("t2"));
+        assert!([json!({}), json!({ "parent": null }), json!({ "parent": "" })].iter().all(|t| parent(t).is_none()));
+    }
 
     #[test]
     fn a_turn_over_with_a_shell_left_running_is_done() {
