@@ -1864,6 +1864,9 @@ pub(super) mod tests {
                 };
                 let agenda = |c: &crate::agenda::Cmd| {
                     if c.action == "requeue" {
+                        // (The queue knows by them whose answer it is, and that it was given since its card asked.)
+                        assert_eq!((c.card.as_str(), c.asked_ms), (id.as_str(), card.asked_ms()));
+                        assert!(c.asked_ms > 0);
                         put(&c.text);
                     }
                     crate::protocol::Response { ok: true, error: None, state: None }
