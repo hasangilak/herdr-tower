@@ -105,7 +105,10 @@ pub fn first(d: &Decisions, id: &str, body: &Value, submit: bool, reads: Reads, 
             Err(Refused::Changed(why)) if heard(why) => b.went_in(&id2, at),
             Err(Refused::Questions(all)) if all.iter().any(|(_, why)| heard(why)) => b.went_in(&id2, at),
             // It was over by then: by itself, or they dismissed it in that moment.
-            Err(Refused::Closed { .. } | Refused::Unknown(_)) => b.give_back(&id2, at, OVER),
+            Err(Refused::Closed { .. } | Refused::Unknown(_)) => {
+                b.answers_not_else(&id2);
+                b.give_back(&id2, at, OVER);
+            }
             // Its sender was told that it is being read: the card says that it didn't go in.
             Err(e) => b.not_in(&id2, at, &e.to_string(), now),
         });
@@ -129,12 +132,10 @@ pub fn instead<T>(d: &Decisions, id: &str, body: &Value, submit: bool, answer: i
     if !on_a_card(body) || !d.get(id).is_some_and(can) {
         return answer();
     }
-    let before = d.change(|b, now| b.answers_else(id, now));
-    answer().inspect_err(|_| {
-        if let Some(before) = before {
-            d.change(|b, _| b.answers_not_else(id, before));
-        }
-    })
+    d.change(|b, now| b.answers_else(id, now));
+    let done = answer();
+    d.change(|b, _| if done.is_ok() { b.answers_in(id) } else { b.answers_not_else(id) });
+    done
 }
 
 /// Asks the tower of the card's space what was typed on `card` at `at`. If it can't be reached, the card says so.
@@ -1477,6 +1478,139 @@ pub(crate) mod tests {
             r.says.send(Ok(false)).unwrap();
             until(|| Arc::strong_count(&r.reads) == 1);
             assert_eq!(whole_in(&r, WORDS), back, "{then}: {:?}", log(&r.said));
+        }
+    }
+
+    /// They type something else while their words are read. That is an answer and goes in: it has
+    /// the place of the first. In any other case the first ones are theirs again, once.
+    #[test]
+    fn words_typed_before_newer_ones_come_back_unless_those_are_the_answer() {
+        const NEWER: &str = "yes, or is Monday better?";
+        for (then, back) in [("a question", 1), ("goes in", 0), ("is refused", 1), ("its card is over", 1), ("is put on hold", 1), ("is taken back", 0), ("is dismissed", 0)] {
+            let r = rig();
+            let id = r.raise();
+            r.said.lock().unwrap().clear();
+            let first_at = r.d.change(|b, now| b.read_words(&id, WORDS, &[], now)).unwrap();
+            let at = r.d.change(|b, now| b.read_words(&id, NEWER, &[], now)).unwrap();
+            assert_eq!(r.d.get(&id).unwrap().being_read(), Some((at, NEWER.to_string())), "{then}");
+            assert!(r.d.change(|b, _| b.words_read(&id, first_at, true)).is_none(), "{then}: the first are read no more");
+            assert_eq!(whole_in(&r, WORDS), 0, "{then}: nothing is said while the newer are read");
+            r.d.change(|b, now| match then {
+                "a question" => drop(b.words_read(&id, at, false)),
+                "is taken back" => drop(b.stop_reading(&id)),
+                "is dismissed" => drop(b.close(&id, State::Dismissed, now)),
+                "is put on hold" => {
+                    b.hold(&id, "later", "the tower", now).unwrap();
+                    assert!(b.words_read(&id, at, true).is_none());
+                }
+                _ => {
+                    b.words_read(&id, at, true).unwrap();
+                    match then {
+                        "goes in" => {
+                            b.answered(&id, NEWER, now);
+                            b.went_in(&id, at);
+                        }
+                        "is refused" => b.not_in(&id, at, "no such session", now),
+                        _ => {
+                            b.close(&id, State::Stopped, now);
+                            b.answers_not_else(&id);
+                            b.give_back(&id, at, crate::decisions::OVER);
+                        }
+                    }
+                }
+            });
+            assert_eq!(whole_in(&r, WORDS), back, "{then}: {:?}", log(&r.said));
+            r.d.change(|b, now| b.close(&id, State::Stopped, now));
+            assert_eq!(whole_in(&r, WORDS), back, "{then}, and the card is over: {:?}", log(&r.said));
+        }
+    }
+
+    /// Words that couldn't go in are on the card; newer ones are tried, and can't either: both are
+    /// theirs again when the card is over by itself.
+    #[test]
+    fn a_refused_answer_takes_the_place_of_nothing() {
+        const NEWER: &str = "yes, on Monday then?";
+        let r = rig();
+        let id = r.raise();
+        r.said.lock().unwrap().clear();
+        for words in ["yes, or not?", NEWER] {
+            let at = r.d.change(|b, now| b.read_words(&id, words, &[], now)).unwrap();
+            r.d.change(|b, now| {
+                b.words_read(&id, at, true).unwrap();
+                b.not_in(&id, at, "no such session", now);
+            });
+        }
+        assert_eq!(log(&r.said).len(), 0, "{:?}", log(&r.said));
+        r.d.change(|b, now| b.close(&id, State::Stopped, now));
+        assert_eq!((whole_in(&r, "yes, or not?"), whole_in(&r, NEWER)), (1, 1), "{:?}", log(&r.said));
+    }
+
+    /// A double click: one of the two is refused while the other goes in. What was typed before is over all the same.
+    #[test]
+    fn a_second_click_that_is_refused_gives_nothing_back() {
+        for in_first in [true, false] {
+            let r = rig();
+            let id = r.raise();
+            r.said.lock().unwrap().clear();
+            r.d.change(|b, now| {
+                b.read_words(&id, WORDS, &[], now);
+                b.answers_else(&id, now);
+                b.answers_else(&id, now);
+                if in_first {
+                    b.answered(&id, "Yes", now);
+                    b.answers_in(&id);
+                    b.answers_not_else(&id);
+                } else {
+                    b.answers_not_else(&id);
+                    b.answered(&id, "Yes", now);
+                    b.answers_in(&id);
+                }
+            });
+            assert_eq!(whole_in(&r, WORDS), 0, "in first {in_first}: {:?}", log(&r.said));
+        }
+    }
+
+    /// The tower stops while another answer of theirs is carried out. Noted as going in, it has the
+    /// place of what they typed before. Else that is theirs again: at once what was still being
+    /// read, and what the card says already when it is over by itself.
+    #[test]
+    fn a_stop_while_another_answer_is_carried_out_gives_back_what_it_took_the_place_of() {
+        const SHORT: &str = "yes, or not?";
+        for (noted, over) in [(false, false), (true, false), (false, true), (true, true)] {
+            let at = format!("noted {noted}, over {over}");
+            let path = std::env::temp_dir().join(format!("tower-stop-else-{}-{noted}-{over}.json", std::process::id()));
+            let (a, d, _) = crate::daemon::asks::tests::deciding(|| Level::Decisions);
+            crate::daemon::asks::tests::open_question(&a, &d, &format!("tw-stop-else-{noted}-{over}"));
+            let (before, _) = next_run(&path);
+            before.sync_questions(&a.list(), &|_| State::Stopped, &|| true);
+            let set = a.list()[0].id.clone();
+            let id = before.for_question(&set)[0].clone();
+            let mut left = String::new();
+            before.change(|b, now| {
+                let short = b.read_words(&id, SHORT, &[], now).unwrap();
+                b.words_read(&id, short, true).unwrap();
+                b.not_in(&id, short, "no such session", now);
+                b.read_words(&id, WORDS, &[], now);
+            });
+            let body = json!({ "choice": 0, "by": "mac" });
+            instead(&before, &id, &body, true, || {
+                left = std::fs::read_to_string(&path).unwrap();
+                Ok(())
+            })
+            .unwrap();
+            std::fs::write(&path, &left).unwrap();
+            let (after, said) = next_run(&path);
+            after.noted_there(&if noted { vec![(set, "Yes".to_string())] } else { vec![] });
+            after.sync_questions(if over { vec![] } else { a.list() }.as_slice(), &|_| State::Stopped, &|| true);
+            hears(&after, &said);
+            for _ in 0..2 {
+                resume(&after, |_, _| panic!("nobody is asked"));
+            }
+            let told = |words: &str| log(&said).iter().filter(|l| l.contains(&format!("You wrote: \"{words}\""))).count();
+            assert_eq!((told(WORDS), told(SHORT)), (usize::from(!noted), usize::from(!noted && over)), "{at}: {:?}", log(&said));
+            after.change(|b, now| b.close(&id, State::Stopped, now));
+            assert_eq!((told(WORDS), told(SHORT)), (usize::from(!noted), usize::from(!noted)), "{at}, over later: {:?}", log(&said));
+            std::fs::remove_file(&path).unwrap();
         }
     }
 

@@ -100,9 +100,13 @@ impl Decisions {
     }
 
     /// An answer to each of these question sets is noted as going in, or waits
-    /// (`Asks::noted`): what the last run left of them is told there.
+    /// (`Asks::noted`): what the last run left of them is told there. What
+    /// else it was carrying out isn't in.
     pub fn noted_there(&self, noted: &[(String, String)]) {
-        self.change(|b, _| noted.iter().for_each(|(set, said)| b.noted_there(set, said)));
+        self.change(|b, _| {
+            noted.iter().for_each(|(set, said)| b.noted_there(set, said));
+            b.nobody_carries_on();
+        });
     }
 
     /// The user typed `words` in the terminal of the question set `set`. The
