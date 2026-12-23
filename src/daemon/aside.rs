@@ -354,6 +354,8 @@ fn look(address: &str, at_ms: u64, now_please: bool) -> Option<(Asked, End)> {
 /// panel. Err: why there is no answer now (said with the fallback). One that
 /// comes later goes to `from`, the session that asks, and into the record.
 pub fn ask(address: &str, question: &str, from: Option<&str>) -> Result<String, String> {
+    // Whatever is at its terminal now is over first: what follows is looked at as it is when this is typed.
+    let typing = hc::typing(address);
     if super::restart::holds(address) {
         return Err("it is being restarted on a Claude Code update".into());
     }
@@ -376,6 +378,8 @@ pub fn ask(address: &str, question: &str, from: Option<&str>) -> Result<String, 
         b.save();
     }
     let typed = hc_plain(&["send", address, &format!("/btw {question}")], Duration::from_secs(30)).map_err(|e| format!("{e:#}"));
+    // (Its panel is closed by whoever looks, under the same lock.)
+    drop(typing);
     if let Some(why) = typed.map_or_else(Some, |o| (o.code != 0).then(|| o.stderr.trim().lines().last().unwrap_or("hc send failed").to_string())) {
         let mut b = book();
         b.waited.remove(address);
@@ -745,6 +749,22 @@ pub mod tests {
             assert_eq!(after, if goes { vec![] } else { vec![true] });
             std::fs::remove_file(path).unwrap();
         }
+    }
+
+    /// Somebody types into the session as it is to be asked: the question waits for that, and is for what shows then.
+    #[test]
+    fn a_side_question_waits_for_whoever_types_there() {
+        let at = "tw-ask-waits";
+        let asked = {
+            let _typing = hc::typing(at);
+            let asked = std::thread::spawn(move || ask(at, Q, None));
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(!asked.is_finished(), "it waits");
+            SCREENS.lock().unwrap().insert(at.into(), behind());
+            asked
+        };
+        assert_eq!(asked.join().unwrap(), Err("a side question is already open on its screen".into()));
+        SCREENS.lock().unwrap().remove(at);
     }
 
     /// A look above the screen that began while the session was at rest keeps a key back. The Esc is only pressed
