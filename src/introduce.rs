@@ -565,7 +565,7 @@ pub fn compose_for(space: &str, to: &Member, members: &[Member], ruled: bool) ->
         it waits until that session is free, whatever its account or agent, and it reaches one on another machine too). \
         If you can't run tower (a sandbox), end your turn with a line To <address>: <complete message> and the tower delivers it. \
         When one asks you something and you don't write back yourself, your final message goes back to it as your answer. \
-        To look at one here: hc read <address> --lines 60. ";
+        To look at one here: hc read <address> --lines 0. ";
     if !ruled {
         out += BUG_RULE;
     }
@@ -954,7 +954,7 @@ mod tests {
         let unnamed = Member { name: String::new(), folder: "/Users/me/Work/eyz/eyz-mediaroom-serverless".into(), ..m("t4", "B2C") };
         assert_eq!((unnamed.label(), Member { name: String::new(), folder: String::new(), ..m("t5", "B2C") }.label()), ("mediaroom serverless".to_string(), "the session at t5".to_string()));
         assert!(!text.contains("(t1),"), "not itself");
-        assert!(text.contains("tower queue <address> \"<complete message>\"") && text.contains("hc read <address> --lines 60"));
+        assert!(text.contains("tower queue <address> \"<complete message>\"") && text.contains("hc read <address> --lines 0"));
         // A bug off its goal goes to the tower, not into its own work.
         assert!(text.contains("If you find a bug that isn't part of your goal, don't fix it or chase it: report it to the tower with tower queue tower"), "{text}");
         assert!(text.contains("the tower adds your name to it"), "{text}");
