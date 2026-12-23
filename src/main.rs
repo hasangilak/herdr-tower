@@ -53,6 +53,7 @@ mod hooks;
 mod impact;
 mod install;
 mod introduce;
+mod kept;
 mod launch;
 mod links;
 mod mcps;
