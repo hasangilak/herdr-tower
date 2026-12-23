@@ -17,6 +17,7 @@ history; "note" is said to the user (`tower history` keeps it too).
 | A1 | Pressed too soon, the card changed, it is over, answered already, or the words mean nothing on it | Whoever pressed reads why; the card is as it was | `an_answer_says_how_long_its_card_was_in_view`, `the_queue_is_read_answered_and_dismissed` |
 | A2 | Typing fails before the first key | Whoever pressed reads why; the card is as it was | `an_answer_that_was_never_typed_leaves_the_card_as_it_was` |
 | A3 | As A2, and it was given again meanwhile (a phone that sends twice) | The card says so, told once | the same |
+| A4 | The Mac's window stops within the four seconds it holds an answer for Undo | Nothing was sent: the card is open, as it was. The words are gone with the window. Known, by reading | |
 
 ## B. In words, typed (at once, or when the turn it waited for ends)
 
@@ -99,6 +100,8 @@ at each moment, and what a stop of the tower right there does:
 | F9 | The tower stops between taking words off a card and saying so | It is said at the next start | `what_is_owed_at_a_stop_is_said_at_the_next_start`, `a_lost_answer_is_in_the_file_until_they_have_it_back` |
 | F10 | They answered it otherwise since, that answer isn't in after all, and its question is over | A note with what they typed before, beside the one about that answer, in every way that one can end so: B5, B6, C2, C4, D2, E4. Once, also when the answer was for several sessions and more than one didn't get it. Known, by reading: lost in one session while it is still being typed into the others (that takes over eight seconds), nothing is said, as it goes in there | `an_answer_lost_with_its_question_gives_back_what_it_took_the_place_of`, `a_restart_gives_back_what_a_lost_answer_took_the_place_of`, `a_yes_that_came_after_claude_code_refused_is_told` |
 | F11 | They type the very same words once more | They are said once: a tower is asked once, and nothing comes back that it has; refused each time, one note when the card is over. Not on a merge card: each is one more thing for its PRs there, and each has its own end | `the_same_words_once_more_are_the_same_words`, `the_same_words_with_less_are_their_own`, `a_stop_while_the_same_words_are_read_again_says_them_once` |
+| F12 | An answer has the place of what they typed, and fifty other cards close before it is known whether that answer is in | Their card is kept until then, a day at most: F10 can still say it | `a_closed_card_with_words_behind_an_answer_outlives_the_others` |
+| F13 | They write more than the answer a card offers ("apply it, but leave the jetty out") on a card of the tower's own | Whoever carries it out reads all of it: a plan's planner, whoever looks into an update, a tower for a card that is only to be taken in. An answer that says neither yes nor no, or both, is A1. Not after a plain no to an update: it is dismissed, and what was written with it is for nobody | `what_is_written_beside_the_yes_to_a_revision_reaches_its_planner`, `what_is_written_beside_a_yes_is_read_by_whoever_looks`, `words_on_a_card_that_is_only_taken_in_go_to_a_tower`, `every_account_out_is_one_card_the_tower_answers_itself` |
 
 ## G. A raised card: its answer goes through the queue
 
@@ -109,3 +112,91 @@ at each moment, and what a stop of the tower right there does:
 | G3 | The user had told the session themselves | Record, and the tower | `what_the_user_already_told_a_session_is_not_sent_again` |
 | G4 | It was for several sessions and one can't be sent it | A note names the one that didn't get it, and why, with a line in the record. (In a question set, such a session has its own card still) | `an_answer_that_only_some_sessions_got_says_which_did_not`, `words_about_prs_say_which_session_did_not_get_them`, `an_answer_that_was_not_sent_keeps_its_row_beside_a_card` |
 | G5 | The card names no session | The tower that raised it last hears that the answer is its to act on; others that raised it hear who has it, as news; the user hears nothing. When no tower can take it, the user hears, with a line in the record | `an_answer_nobody_is_there_for_goes_to_the_tower_that_raised_it`, `only_one_tower_is_to_act_on_an_answer_nobody_got`, `what_a_tower_was_told_at_a_stop_is_told_again_as_such` |
+| G6 | Two cards of one session are answered in the same words within ten minutes ("go on", or "try again" on two tasks that failed) | It gets both. So does a card that asks again after its answer went in and gets the same one. The same words twice on a card that asked once (a double click, a phone that sends twice, or the tower was killed before it could close the card) are one | `the_same_words_on_another_card_are_another_answer` |
+| G7 | A session, or a tower, wants it out of the queue, or sent to another session. (A terminal the tower knows nobody in counts as one: it may not have looked yet) | Refused while it goes in by itself: it is told how the user takes it back. With one that is parked it can do either, as it was told of it (G2) | `no_session_takes_the_users_answer_out_of_the_queue`, `a_terminal_nobody_knows_may_have_a_session_in_it` |
+| G8 | The user undoes a session or a space that the tower opened | What waits for that session goes with it, an answer of theirs too. On purpose: they ended it | |
+
+## The list this table is held against
+
+Every way an answer of the user's comes in, and every place in the code that
+ends one or puts another in its place, with its row. A new one gets a line
+here first, then its row and its test.
+
+### Ways in
+
+`askback::given` is the one way in: it finds the card, has words read that may
+ask something back, carries the answer out, and says what becomes of what they
+typed before.
+
+| Way | Goes through | Differs in |
+|---|---|---|
+| A card on the Mac | `given` | |
+| The Mac's question window that knows no card (it names the question set) | `given` | Its card is found; with none, it is typed as it is (`past_a_card`): nothing else can have been typed on it |
+| The phone, on a card (`/v1/decisions/{id}/answer`) | `given` | |
+| The phone, on the question's own page (`/v1/questions/{id}/answer`) | `given` | As the Mac's window. Its reply has the codes it always had |
+| By voice, on the phone (`/voice`, `/interpret`) | Text only; it is sent by one of the two above | |
+| `tower answer <card, question or session>`: the user's shell, a tower on the user's word, a session | `given` | Not read first, and what they typed before stays theirs: whoever runs it need not know of it. Later: the user's word passed on by a tower |
+| Said to a tower (chat, voice, `/v1/ask`, a question of the tower's own) | That tower's turn, which runs `tower answer` | As above |
+| Words on a merge card | `given`, then the queue, to each PR's session | Each says something of its own: none takes another's place |
+| Merge, "Merge all", the phone's merge | The PR's own two steps | No words. What was typed on the card before is F |
+| A plan's question or revision, on its card | `given`, then the plan | It is kept in the plan first; its planner hears after |
+| `tower plan answer` | The plan, whose card it closes | It is kept in the plan, also when no planner can be told |
+| Typed in the session's terminal, or in its dialog | The transcript (`typed_there`, `said_there`, `answered_with`) | It is in already |
+| A tower passes the user's words on (`tower queue`) | The queue; `relayed` settles the question | The tower's message, not a card's answer |
+| The tower's own yes (`auto`, `recommend`) | `Asks::answer`, `answer_as` | Nobody's words: it takes the place of nothing they typed, and comes back to a tower |
+| At a start | `restore_from`, `resume`, `going_on`, the queue's file | What was on its way: C5, C6, D, F4, F7, F9 |
+
+Before all of them: a card's window holds an answer for four seconds, for
+Undo. The window stopped in that time has sent nothing: A4.
+
+### Places that end one, or put another in its place
+
+| Where | What it does | Row |
+|---|---|---|
+| **The cards** (`src/decisions.rs`) | | |
+| `read_words` | Words are typed: what is still being read is read no longer; the same words are these | F, F11 |
+| `words_read` | They settle it, or ask something | F1, F5, F6 |
+| `answers_else`, `answers_in`, `answers_not_else` | Another answer is carried out, is in, is refused | F1 |
+| `other_not_in` | That other answer isn't in after all | F10 |
+| `went_in`, `not_in`, `give_back` | One is in, can't go in, goes back | B, F5, F2 |
+| `answer_back`, `said_there` | The card is open again; they said it there | B4, B7, C3 |
+| `close`, for `answered`, `dismiss`, `session_gone`, `space_over` and each `sync_…` (and `settled`, `plan_over` in `src/daemon/decisions.rs`) | The card is over | F2, F6; dismissed or answered otherwise: nothing is said |
+| `close`, past fifty closed cards | The oldest are forgotten, not one with words behind an answer that may still come to nothing | F12 |
+| `stop_reading` | Undo while they are read | F, "Taken back by themselves" |
+| `plan_follow` | The plan renumbered its question: the card stays, with its words | F2 when it is over |
+| `cut_off`, `noted_there`, `nobody_carries_on` | A start, after a stop in between | F7, F |
+| **The questions** (`src/daemon/asks.rs`) | | |
+| `reply_to` | It waits for the turn's end; the one before it loses its place | C, C4 |
+| `due_reply` | The turn is over: typed, or it can't be | C2, C3, C6 |
+| `pull`, `take_back` | Undo | C1 |
+| `typed_there` | They typed it themselves | C3, F2 |
+| `close_where`, `take_out`, `settle`, `fold_waits_into_merges`, `settled_by_merge`, `relayed` | The question is over | B5, C2, F2 |
+| `dismiss` | They dismissed it | F2: nothing is said |
+| `restore_from` | A start | C5, D |
+| **Whether it is in** (`src/daemon/asks/landed.rs`) | | |
+| `type_in` | Typing fails, or Herdr says so | A2, B8, E1 |
+| `look_first`, `look_for`, `not_there` | It is there, or not | B1 to B6 |
+| `look_late`, `came_late` | It is there late | B7 |
+| `first_answer_first` | Their first answer is there after all | F, "Refused, it takes the place of nothing" |
+| `words_back`, `card_back`, `over_with` | What becomes of it | B4, B5, B6 |
+| `look_at_dialog`, `refused_first` | The same for keys | E2 to E4 |
+| `going_on` | A start | D |
+| **The queue** (`src/daemon/sendq.rs`) | | |
+| `tick`, `session_round`, `expire_round` | Typed, tried again, parked, a week over | G1, G2 |
+| `user_said` and its check | They told the session themselves | G3 |
+| `add_as` | A user's answer again within ten minutes, in the same words on the same card, is one, unless the card asked again since | G6 |
+| `cancel_by`, `retarget` | Somebody takes it out, or sends it elsewhere | G7 |
+| `cancel`, for `take_back_with` in `src/daemon/decisions.rs` | Undo of a card's answer | The card is open again, with the words |
+| `cancel`, for `forget` in `src/daemon/acts.rs` (Undo of a session or space the tower opened) | All that waits for that session goes with it | G8 |
+| Agendas, merges, fixes | They take out only what they put in | |
+| **What an answer does** (`src/daemon/decisions.rs`, `answer_with`) | | |
+| To a session, to several, to nobody | | G1, G4, G5 |
+| "Try again" on a task that failed | The words go through the queue, as that card's | G6 |
+| A plan's revision | Applied or kept; more than that is the planner's to read | F13 |
+| A Claude Code update, "look into it" | A finding, with their words | F13 |
+| Every account is out, "always do this", what a restart closed | Done at once. Words that say neither, or both, are refused, and the card is as it was | A1 |
+| Herdr doesn't answer, the disk is full: only to be taken in | Nothing for its own answer; what they write goes to a tower | F13 |
+| A dialog the tower can't read, a merge without words | Refused: it is answered in the session, or merged | A1 |
+
+Not looked at here: decisions, questions or a queue whose file can't be read
+begin empty.
