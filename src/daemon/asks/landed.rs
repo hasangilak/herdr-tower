@@ -31,7 +31,8 @@
 //! (`Arrivals::result`), and one that still stands there has no answer.
 //!
 //! Kept in `questions.json` from before the first key, so that a tower that
-//! starts again looks once more.
+//! starts again looks once more. One that waited for the turn's end is kept as
+//! waiting until that moment (`Inner::waiting`).
 
 use std::time::{Duration, Instant};
 
@@ -280,10 +281,21 @@ impl Asks {
         (g.from, g.beside) = ((self.arrivals.places)(address), !waited);
         let this = g.clone();
         let set = card.unwrap_or_else(|| QuestionSet { id: g.reply.set.clone(), ..Default::default() });
-        if self.the_one(&set, &text, waited, move |i| keep(i, this))?.is_some() {
-            return Ok(None);
+        // (One that waited is in one of the two at any moment: what waits, or what goes in.)
+        let noted = move |i: &mut Inner| {
+            if waited {
+                i.taken.remove(&this.session);
+            }
+            keep(i, this);
+        };
+        let one = self.the_one(&set, &text, waited, noted);
+        if waited && !matches!(one, Ok(None)) {
+            self.inner.lock().unwrap_or_else(|e| e.into_inner()).taken.remove(address);
         }
         self.save();
+        if one?.is_some() {
+            return Ok(None);
+        }
         let Err(e) = (self.types)(address, &typed) else { return Ok(Some(g)) };
         let not_taken = e.is::<NotStarted>();
         if not_taken && (self.arrivals.by_hand)(address, &g.typed, &g.from) == Some(Hand::Behind) {
@@ -848,12 +860,23 @@ mod tests {
         a.record = Arc::new(move |e: crate::history::Entry| l.lock().unwrap().push(e));
         a.status_of = Arc::new(|_: &str| SessionStatus::Idle);
         a.waits.card_ms = 60;
-        a.arrivals.there = Arc::new(move |_: &str, _: &str, _: &[Place]| {
+        // (As the real look: without a place noted before the typing, nobody can tell.)
+        a.arrivals.places = Arc::new(|_: &str| vec![nothing_came()]);
+        a.arrivals.there = Arc::new(move |_: &str, _: &str, from: &[Place]| {
+            if from.is_empty() {
+                return Ok(None);
+            }
             let mut s = says.lock().unwrap();
             Ok(if s.len() > 1 { s.remove(0) } else { s[0] })
         });
         a.arrivals.within = Duration::from_millis(200);
         Shed { a, d, user, lines, typed, requests }
+    }
+
+    /// The end of a transcript in which nothing came in since: what a session that is over left.
+    fn nothing_came() -> Place {
+        static PLACE: std::sync::OnceLock<Place> = std::sync::OnceLock::new();
+        PLACE.get_or_init(|| transcript("nothing").1).clone()
     }
 
     fn says(all: &[Option<bool>]) -> There {
@@ -1032,7 +1055,7 @@ mod tests {
     }
 
     /// The tower stopped with one answer on its way and another one to stand on the card, and the
-    /// session is gone at the next start: that other one never went in, and its words come back.
+    /// session is gone at the next start: neither went in, and the words of both come back.
     #[test]
     fn a_restart_gives_the_other_answer_back_when_its_session_is_gone() {
         for other in [false, true] {
@@ -1045,9 +1068,10 @@ mod tests {
             }
             let next = shed(&says(&[Some(false)]));
             restarted(&s, &next, Terminal::Gone);
-            until(|| next.wrote("can't be told any more, its session has ended") == 1);
-            assert_eq!((next.told(), next.looked_for()), (usize::from(other), 0));
-            assert!(!other || next.user.lock().unwrap()[0].ends_with(&format!("Your new answer to boats didn't go in: it has ended.\n\nYou wrote: \"{NO}\"")), "{:?}", next.user.lock().unwrap());
+            until(|| next.wrote("its question is over (the session has ended)") == 1);
+            assert_eq!((next.told(), next.looked_for()), (1, 0));
+            let since = if other { format!("\n\nAnd since then: \"{NO}\"") } else { String::new() };
+            assert!(next.user.lock().unwrap()[0].ends_with(&format!("Your reply to boats didn't go in: it has ended.\n\nYou wrote: \"{YES}\"{since}")), "{:?}", next.user.lock().unwrap());
         }
     }
 
@@ -2200,8 +2224,8 @@ mod tests {
     }
 
     /// The tower stops before it knew: the next one looks again. Lost: a
-    /// card. There, or nobody can tell: none. Its session over, and nothing
-    /// noted of where its transcript ended: only a line.
+    /// card. There, or nobody can tell: none. Its session over, or another in
+    /// its place, and it isn't in what that left: no card, their words back.
     #[test]
     fn a_restart_in_between_looks_again() {
         for (n, (looks, terminal, back)) in [
@@ -2222,12 +2246,14 @@ mod tests {
             s.answer(&q, YES).unwrap();
             let next = shed(&says(&[looks]));
             restarted(&s, &next, terminal.clone());
+            let over = !matches!(terminal, Terminal::Live { created_ms: Some(1), .. });
             // (One whose card came back is kept for the next answer to it.)
-            until(|| (next.looked_for(), next.a.list().len(), next.told()) == (usize::from(back), usize::from(back), usize::from(back)));
+            until(|| (next.looked_for(), next.a.list().len(), next.told()) == (usize::from(back), usize::from(back), usize::from(back || over)));
             nap(80);
             assert_eq!(next.a.get(&q.id).is_some_and(|s| s.state.phase == Phase::Open), back, "{looks:?} {terminal:?}");
             let at = format!("{looks:?} {terminal:?}");
-            assert_eq!((next.a.list().len(), next.told(), next.typed.lock().unwrap().len()), (usize::from(back), usize::from(back), 0), "{at}");
+            assert_eq!((next.a.list().len(), next.told(), next.typed.lock().unwrap().len()), (usize::from(back), usize::from(back || over), 0), "{at}");
+            assert_eq!(next.wrote("its question is over (the session has ended)"), usize::from(over), "{at}");
             assert_eq!(next.requests.lock().unwrap().len(), usize::from(looks != Some(false)), "{at}");
             if back {
                 assert_eq!(next.d.list(None, false)["decisions"].as_array().unwrap().len(), 1, "{at}: one card");
@@ -2323,5 +2349,74 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The tower stops while an answer that waited is taken out to be typed (Herdr may take seconds
+    /// to say where its transcript ends, and the file is written meanwhile for another session): it
+    /// waits still in the file, and is typed once after the start. Stopped with the first key, it
+    /// is noted as going in, and only looked for. A tower's own is in neither: it would go in twice.
+    #[test]
+    fn an_answer_that_waited_is_in_the_file_until_it_is_noted_as_going_in() {
+        for own in [false, true] {
+            let mut s = shed(&says(&[Some(true)]));
+            let session = format!("tw-land172{own}");
+            let file = std::env::temp_dir().join(format!("tower-waited-{}-{own}.json", std::process::id()));
+            s.a.store = Some(Arc::new((file.clone(), Mutex::new(()))));
+            let kept: Arc<Mutex<Vec<String>>> = Arc::default();
+            let stop = |a: &Asks, k: &Arc<Mutex<Vec<String>>>, f: &std::path::Path| {
+                a.save();
+                k.lock().unwrap().push(std::fs::read_to_string(f).unwrap());
+            };
+            let (a, k, f) = (s.a.clone(), kept.clone(), file.clone());
+            s.a.arrivals.places = Arc::new(move |_: &str| {
+                stop(&a, &k, &f);
+                vec![nothing_came()]
+            });
+            let (a, k, f) = (s.a.clone(), kept.clone(), file.clone());
+            s.a.types = Arc::new(move |_: &str, _: &str| {
+                stop(&a, &k, &f);
+                Ok(())
+            });
+            let (mut q, _) = s.asked(&session);
+            if own {
+                q.id = format!("{}-own", q.id);
+                let r = Reply { created_ms: Some(1), turn: Some(4), ..Reply::to(&q, YES, None, &SessionStatus::Working, false, crate::history::now_ms()) };
+                s.a.inner.lock().unwrap().replies.insert(session.clone(), r);
+            } else {
+                s.answer_in(&q, YES, json!({ "terminal_id": "x", "state": "live", "status": { "state": "working" }, "turn": 4, "created_ms": 1 })).unwrap();
+            }
+            let ends = |a: &Asks| a.seen(&session, &json!({ "turn": 5, "created_ms": 1, "status_ms": crate::history::now_ms() }), &SessionStatus::Idle);
+            ends(&s.a);
+            assert!(s.a.inner.lock().unwrap().taken.is_empty() && !std::fs::read_to_string(&file).unwrap().contains(&format!("\"replies\":{{\"{session}")), "it waits no more");
+            let kept: Vec<Saved> = kept.lock().unwrap().iter().map(|k| serde_json::from_str(k).unwrap()).collect();
+            let places: Vec<_> = kept.iter().map(|k| (k.replies.len(), k.going.len())).collect();
+            assert_eq!(places, if own { vec![(0, 0)] } else { vec![(1, 0), (0, 1)] });
+            for (n, kept) in kept.into_iter().enumerate().filter(|_| !own) {
+                let next = shed(&says(&[Some(true)]));
+                next.a.restore_from(kept, &mut |_: &str| live(SessionStatus::Idle), &|_| false, crate::history::now_ms());
+                assert_eq!(next.a.waiting_answers().len(), usize::from(n == 0), "stopped at {n}");
+                ends(&next.a);
+                until(|| next.looked_for() == 0);
+                nap(60);
+                let typed = next.typed.lock().unwrap().clone();
+                assert!(typed.len() == usize::from(n == 0) && typed.iter().all(|t| t.ends_with(YES)), "stopped at {n}: {typed:?}");
+                assert!(next.told() == 0 && next.a.get(&q.id).is_none_or(|s| s.state.phase != Phase::Open), "stopped at {n}: answered");
+            }
+            let _ = std::fs::remove_file(file);
+        }
+    }
+
+    /// One that waited and isn't the one that goes in any more waits no longer either.
+    #[test]
+    fn an_answer_that_waited_and_is_not_typed_waits_no_more() {
+        let s = shed(&says(&[Some(true)]));
+        let (q, _) = s.asked("tw-land173");
+        s.answer_in(&q, YES, json!({ "terminal_id": "x", "state": "live", "status": { "state": "working" }, "turn": 4, "created_ms": 1 })).unwrap();
+        // The same words went in by another way in that moment.
+        let r = s.a.inner.lock().unwrap().replies["tw-land173"].clone();
+        s.a.keep_going(Going::new("tw-land173", r, YES.into(), crate::history::now_ms()));
+        s.a.seen("tw-land173", &json!({ "turn": 5, "created_ms": 1, "status_ms": crate::history::now_ms() }), &SessionStatus::Idle);
+        let i = s.a.inner.lock().unwrap();
+        assert_eq!((i.taken.len(), i.replies.len(), s.typed.lock().unwrap().len()), (0, 0, 0));
     }
 }

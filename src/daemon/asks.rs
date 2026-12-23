@@ -512,6 +512,9 @@ struct Inner {
     sets: Vec<QuestionSet>,
     /// Replies to text questions waiting for their session to stop working, by session.
     replies: HashMap<String, Reply>,
+    /// The user's of them that are taken out to be typed, by session, until
+    /// each is noted as going in (`going`).
+    taken: HashMap<String, Reply>,
     /// The questions whose replies went in lately, and when.
     went_in: Vec<(String, u64)>,
     /// `normal`, `keep-moving` or `ask-everything`.
@@ -557,6 +560,15 @@ struct Inner {
 }
 
 impl Inner {
+    /// The replies that wait, as the file has them: one of the user's that is
+    /// taken out waits there until it is noted as going in, however often the
+    /// file is written in between. A tower that stops then has it still.
+    fn waiting(&self) -> HashMap<String, Reply> {
+        let mut all = self.taken.clone();
+        all.extend(self.replies.clone());
+        all
+    }
+
     /// The answers the session's card had when it asked this very thing
     /// before: that card may come back (`Book::unanswered_again`), with them.
     fn answers_before(&self, set: &QuestionSet) -> Option<Vec<questions::TabRecs>> {
@@ -1061,7 +1073,7 @@ impl Asks {
             Saved {
                 sets: i.sets.iter().map(SavedSet::of).collect(),
                 dismissed: i.dismissed.clone(),
-                replies: i.replies.clone(),
+                replies: i.waiting(),
                 noted: i.noted.clone(),
                 ready_checked: true,
                 turns: i.turns.clone(),
@@ -1586,7 +1598,13 @@ impl Asks {
             };
             match why {
                 Some(why) => (None, i.replies.remove(address).map(|r| (r, why))),
-                None if status.ready() && !r.unsure(now_ms, since) => (i.replies.remove(address), None),
+                None if status.ready() && !r.unsure(now_ms, since) => {
+                    let r = i.replies.remove(address);
+                    if let Some(r) = r.as_ref().filter(|r| !r.own) {
+                        i.taken.insert(address.to_string(), r.clone());
+                    }
+                    (r, None)
+                }
                 None => return None,
             }
         };
