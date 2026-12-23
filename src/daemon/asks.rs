@@ -602,7 +602,9 @@ struct Inner {
     turns_at_start: HashMap<String, Looked>,
     /// What Claude Code refused by itself (kept: `Saved::withdrawn`).
     withdrawn: Vec<withdrawn::Withdrawn>,
-    /// The user's answers that were typed, until each is known to be in its session (kept: `Saved::going`).
+    /// Replies taken to be typed: the file has them waiting until it has that they go in (`landed`).
+    taken: HashMap<String, Reply>,
+    /// The answers that were typed, until each is known to be in its session (kept: `Saved::going`).
     going: Vec<landed::Going>,
 }
 
@@ -1174,7 +1176,7 @@ impl Asks {
             Saved {
                 sets: i.sets.iter().map(SavedSet::of).collect(),
                 dismissed: i.dismissed.clone(),
-                replies: i.replies.clone(),
+                replies: i.taken.iter().chain(&i.replies).map(|(a, r)| (a.clone(), r.clone())).collect(),
                 noted: i.noted.clone(),
                 ready_checked: true,
                 labels: true,
@@ -1583,6 +1585,10 @@ impl Asks {
                         self.not_in(address, &r, "it could not be typed into its terminal");
                     }
                 }
+                // (Not typed after all, and no note came of it.)
+                if self.inner.lock().unwrap_or_else(|e| e.into_inner()).taken.remove(address).is_some() {
+                    self.save();
+                }
             }
             return;
         }
@@ -1762,14 +1768,15 @@ impl Asks {
             };
             match why {
                 Some(why) => (None, i.replies.remove(address).map(|r| (r, why))),
-                None if status.ready() && !r.unsure(now_ms, since) => (i.replies.remove(address), None),
+                None if status.ready() && !r.unsure(now_ms, since) => {
+                    let r = i.replies.remove(address);
+                    i.taken.extend(r.clone().map(|r| (address.to_string(), r)));
+                    (r, None)
+                }
                 None => return None,
             }
         };
-        // (One that is typed now leaves the file as its note comes: `landed`.)
-        if taken.is_none() {
-            self.save();
-        }
+        self.save();
         // (Before it is typed, too: from here on nobody can take it back.)
         self.refresh_waiting();
         if let Some((r, why)) = dropped {

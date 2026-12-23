@@ -86,6 +86,17 @@ pub fn arrived(address: &str, text: &str, since_ms: u64) -> Option<bool> {
 pub struct Place {
     path: PathBuf,
     len: u64,
+    /// It was surely the one that session wrote then (`may_write`).
+    #[serde(default)]
+    its_own: bool,
+}
+
+#[cfg(test)]
+impl Place {
+    /// Where the transcript at `path` ends now.
+    pub fn of(path: &Path, its_own: bool) -> Place {
+        Place { path: path.into(), len: std::fs::metadata(path).map_or(0, |m| m.len()), its_own }
+    }
 }
 
 /// Where the transcripts of the session at `address` end now: what is typed
@@ -94,17 +105,47 @@ pub fn places(address: &str) -> Vec<Place> {
     let len = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
     // (Without it nobody can tell later: a call that fails on a busy Mac is made again.)
     let paths = insist(|| written_by(address), INSIST).ok().flatten().unwrap_or_default();
-    paths.into_iter().map(|(path, _)| Place { len: len(&path), path }).collect()
+    paths.into_iter().map(|(path, its_own)| Place { len: len(&path), path, its_own }).collect()
 }
 
 /// `arrived`, for a text typed after its transcripts ended at `from`: read
 /// from there on, whatever the times of the lines. None as well when the
 /// session writes another transcript by now (`/clear`, a move to another account).
+/// One that is over is read as it left them (`left_behind`).
 pub fn arrived_behind(address: &str, text: &str, from: &[Place]) -> Result<Option<bool>, NoWord> {
-    if a_command(text) {
+    behind_by(&hc::lookup, address, text, from)
+}
+
+/// `arrived_behind`, by what `look` says of the session.
+pub fn behind_by(look: &dyn Fn(&str) -> hc::Lookup, address: &str, text: &str, from: &[Place]) -> Result<Option<bool>, NoWord> {
+    if a_command(text) || address.contains('/') {
         return Ok(None);
     }
-    Ok(written_by(address)?.and_then(|paths| behind(&paths, text, from)))
+    let said = look(address);
+    if over(&said)? {
+        return Ok(left_behind(text, from));
+    }
+    Ok(writes(address, &said)?.and_then(|paths| behind(&paths, text, from)))
+}
+
+/// `arrived_behind`, of a session that is over, whoever has its address by
+/// now: its transcripts lie where they ended. Not there only when one of them
+/// was surely its own as the text was typed.
+pub fn left_behind(text: &str, from: &[Place]) -> Option<bool> {
+    if a_command(text) {
+        return None;
+    }
+    let left: Vec<(PathBuf, bool)> = from.iter().map(|p| (p.path.clone(), p.its_own)).collect();
+    behind(&left, text, from)
+}
+
+/// Whether a session is over, by what Herdr says of it. (Saying nothing is no word on it.)
+pub fn over(said: &hc::Lookup) -> Result<bool, NoWord> {
+    match said {
+        hc::Lookup::Found(t) => Ok(hc::status_live(t).ended()),
+        hc::Lookup::Gone => Ok(true),
+        hc::Lookup::Unreachable(_) => Err(NoWord),
+    }
 }
 
 /// `/clear`, `!ls`: written down in other words. ("/srv/boats, not the other
@@ -142,16 +183,21 @@ fn written_by(address: &str) -> Result<Option<Vec<(PathBuf, bool)>>, NoWord> {
     if address.contains('/') {
         return Ok(None);
     }
-    let t = match hc::lookup(address) {
+    writes(address, &hc::lookup(address))
+}
+
+/// `written_by`, by what Herdr says of the session.
+fn writes(address: &str, said: &hc::Lookup) -> Result<Option<Vec<(PathBuf, bool)>>, NoWord> {
+    let t = match said {
         hc::Lookup::Found(t) => t,
         hc::Lookup::Gone => return Ok(None),
         hc::Lookup::Unreachable(_) => return Err(NoWord),
     };
-    if hc::agent_app(&t).as_deref() != Some("claude-code") {
+    if hc::agent_app(t).as_deref() != Some("claude-code") {
         return Ok(None);
     }
     let hooks = super::sessions::registry().get(address).map(|h| (PathBuf::from(h.transcript), h.prompt_ms));
-    Ok(Some(may_write(&t, hooks, crate::questions::transcript_path_of)))
+    Ok(Some(may_write(t, hooks, crate::questions::transcript_path_of)))
 }
 
 /// What a session's transcript has in place of the answer that is looked for.
@@ -385,7 +431,7 @@ mod tests {
 
     /// Where the transcript at `p` ends now.
     fn ended(p: &Path) -> Place {
-        Place { path: p.into(), len: std::fs::metadata(p).unwrap().len() }
+        Place::of(p, true)
     }
 
     fn add(p: &Path, lines: &[Value]) {
@@ -463,6 +509,37 @@ mod tests {
         let other = file("own2", &[user(2, "Close the gate.")]);
         assert_eq!(ask(Some((&p, written)), Some(&other)), Some(true));
         assert_eq!(ask(Some((&other, 0)), Some(&p)), Some(true));
+    }
+
+    /// A session that is over is asked by what it left: gone, or finished and still listed. One
+    /// Herdr says nothing of, another program, another machine's: as ever.
+    #[test]
+    fn a_session_that_is_over_is_read_as_it_left_its_transcript() {
+        let gone = |_: &str| hc::Lookup::Gone;
+        let finished = |_: &str| hc::Lookup::Found(json!({ "address": "t0", "state": "finished", "status": null }));
+        let silent = |_: &str| hc::Lookup::Unreachable("no answer".into());
+        let other = |_: &str| hc::Lookup::Found(json!({ "address": "t0", "state": "live", "status": { "state": "idle", "app": "codex" } }));
+        let p = file("over", &[user(1, "Close the gate.")]);
+        let (own, not_sure) = ([Place::of(&p, true)], [Place::of(&p, false)]);
+        let looks: [&dyn Fn(&str) -> hc::Lookup; 2] = [&gone, &finished];
+        for look in looks {
+            let ask = |text: &str, from: &[Place]| behind_by(look, "t0", text, from).unwrap();
+            assert_eq!(ask("Close the gate.", &own), Some(false), "said before it was typed");
+            assert_eq!(ask("Close the gate.", &not_sure), None, "it may have written another one");
+            assert_eq!(ask("Close the gate.", &[]), None);
+            assert_eq!(ask("Hang it up like in /tmp/pier.png", &own), None, "written down in other words");
+            assert_eq!((ask("/clear", &own), left_behind("/clear", &own)), (None, None));
+            assert_eq!(ask("Close the gate.", &[Place { path: p.with_file_name("cleaned-up.jsonl"), len: 0, its_own: true }]), None);
+        }
+        add(&p, &[user(9, "Close the gate.")]);
+        for look in looks {
+            assert_eq!((behind_by(look, "t0", "Close the gate.", &own), behind_by(look, "t0", "Close the gate.", &not_sure)), (Ok(Some(true)), Ok(Some(true))));
+        }
+        assert_eq!(behind_by(&silent, "t0", "Close the gate.", &own), Err(NoWord));
+        assert_eq!(behind_by(&other, "t0", "Close the gate.", &own), Ok(None));
+        assert_eq!(behind_by(&|_| unreachable!(), "boathouse/t0", "Close the gate.", &own), Ok(None));
+        // One noted before it was said whose it is: nobody can tell of it.
+        assert!(!serde_json::from_value::<Place>(json!({ "path": p, "len": 3 })).unwrap().its_own);
     }
 
     /// What a person typed there is told from what the tower typed, another
