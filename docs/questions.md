@@ -287,8 +287,24 @@ gone and has none yet (its command runs) is left alone. While Herdr says
 nothing, neither is known: the next look decides, and after a minute without
 one the card is open again and says just that. All of this is kept in
 `questions.json` from before the first key, and looked at again after a
-restart. An answer the tower gave itself isn't looked for: that one is the
-tower's to notice.
+restart.
+
+A tower that stopped in the middle leaves the answer to the next one, and that
+asks the session's transcript, not what the session does by then. There: the
+question is over. Not there: its card is open again, as above. Nobody can tell
+(another machine, another program, Herdr silent): nobody saw how the typing
+ended either, so its card is open and says "Your answer may have gone in
+already … Look there before you answer again", with the words. Nothing is
+typed again by itself.
+
+An answer the tower gave itself is kept there too, for as long as its typing
+takes, and isn't looked for while that tower runs: it is the tower's to notice.
+Only when the tower stopped meanwhile does the next one look for it. There: the
+question is over. Else it is the user's from then on, its card says what became
+of "The tower's own answer", and no tower answers it any more. While one is
+typed, the user's answer to the same question is refused ("answers are already
+going in"). An answer that waited for its turn stays in the file as waiting
+until it has that it goes in, so a stop in between loses none.
 
 When the user replies in the session's own terminal instead (its
 `UserPromptSubmit` hook brings the words, and the tower didn't type them),
@@ -304,10 +320,9 @@ A question nobody has answered is open again after a restart of the tower: the
 same card, with its own answers, and not said a second time. That its session
 is at work by then says nothing, since the tower that knew on whose prompt has
 ended; it stays open while that turn runs, and from the next turn on it goes as
-always. It is over only when an answer had gone in or waits there, when a turn
-began while the answer was being typed, or when the session is gone. (An answer
-typed in the session's own terminal while no tower ran is one it doesn't know
-of: the card stays.)
+always. It is over only when an answer had gone in or waits there, or when the
+session is gone. (An answer typed in the session's own terminal while no tower
+ran is one it doesn't know of: the card stays.)
 
 ## A question back
 
@@ -361,7 +376,10 @@ works on". No card, no "waits for you", nothing said.
   nobody, for that whole turn. Notes, messages between sessions and the
   session's own prompts change nothing.
 - **It is over** when that tower's next instruction to the session answers it
-  (a model reads both), when the tower answers it with `tower recommend
+  (a model reads both; when the tower stopped before that was read, the next
+  one reads it again, from the queue's file, and nobody else is asked until
+  then; when it can't be read, the card says "It may be answered already, a
+  tower wrote there …"), when the tower answers it with `tower recommend
   --decision auto`, or when it says that nothing is open (`--none`).
 - **It becomes the user's card** when the tower passes it on (`--decision
   escalate`, however sure that tower is of what it would pick: the scores don't

@@ -411,9 +411,11 @@ Where it differs from the design above:
   session's own terminal".
 - **Restart**: a restored set the brain never decided gets its 40 s wait
   again; one decided `auto` but not typed goes to the user (the tower doesn't
-  type after a restart without a fresh look); one being typed comes back
-  `failed`: the user's own answer is on its card, to try again, and one the
-  tower was typing goes to the user after five seconds. Any dropped waiting
+  type after a restart without a fresh look); a dialog being answered comes
+  back `failed`: the user's own answer is on its card, to try again, and one the
+  tower was answering goes to the user after five seconds. An answer in words is
+  noted before it is typed (`asks/landed.rs`), and the session's transcript says
+  whether its question is over or open again. Any dropped waiting
   reply (too old, moved on, gone, other terminal, not typed) is told, not only
   logged: the user's answer to the user, one the tower gave itself to the
   brain (`Asks::not_in`); and when its session still waits, the question is
