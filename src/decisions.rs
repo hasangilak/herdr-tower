@@ -2464,13 +2464,13 @@ impl Book {
         true
     }
 
-    /// The open card `id` has the answers of `set` as it is now, when it is
-    /// the question that stands on it: its first session's (`sync_questions`).
+    /// The open card `id` has the answers of `set` as it is now, with what they send, when
+    /// it is the question that stands on it: its first session's (`sync_questions`).
     pub fn offers(&mut self, id: &str, set: &QuestionSet) {
         if let Some(d) = self.open.iter_mut().find(|d| d.id == id)
             && d.sessions.first().is_some_and(|w| w.question_id.as_deref() == Some(&set.id))
         {
-            d.options = options_of(set);
+            (d.options, d.sends) = (options_of(set), sends_of(set));
         }
     }
 

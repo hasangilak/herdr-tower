@@ -1638,6 +1638,21 @@ mod tests {
             assert_eq!((now.state, now.again.unwrap().why.as_str()), (State::Open, LOST), "another {another}");
             assert_eq!((now.options.len(), now.options.last().is_some_and(|o| o.label == YES)), (before + usize::from(!another), !another), "another {another}");
         }
+        // One too long for its button: the card says the rest of it in that moment too, and a press that shows
+        // nothing of it doesn't send it.
+        let s = shed(&says(&[Some(true)]));
+        let (q, card) = s.asked("tw-land155");
+        let long = format!("{YES} Then the ones with oars, and the ones without a name at the end of the list.");
+        let mut open = q.clone();
+        offer_again(&mut open, &long, "What you had answered.");
+        s.answer(&q, &long).unwrap();
+        until(|| s.over(&q, &card));
+        assert!(s.d.answer_back(&q.id, Some(&open), LOST, None, Reopened::Lost));
+        let now = s.d.get(&card).unwrap();
+        let n = now.options.len() - 1;
+        assert!(now.options[n].label.len() < long.len());
+        assert_eq!(now.sends_now().iter().filter(|e| e.choice == Some(n)).map(|e| e.text.as_str()).collect::<Vec<_>>(), [long.as_str()]);
+        assert!(now.sends_still(n, &json!(long)) && !now.sends_still(n, &json!("")));
     }
 
     /// It went in behind what stood in the input box: it is there. No card,

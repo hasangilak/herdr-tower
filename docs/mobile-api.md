@@ -1266,8 +1266,9 @@ again.
 A card that came back since its answer didn't reach the session
 (`again`), answered once more, and the first answer is there after all: the
 same answer is a plain `200`, state `answered`. Another one is `409 changed`
-with a `message` that begins with "Not sent: your first answer reached": show
-it as it is, and keep the user's words. The card is still `open`, `again` is a
+with a `message` that begins with "Not sent: your first answer reached" (or
+"Not sent: the tower's own answer reached", when the first was one of the
+tower's): show it as it is, and keep the user's words. The card is still `open`, `again` is a
 new line with a new `at_ms`, and the new words are its last choice. Sent
 again two seconds after that or later, the new answer goes in.
 
