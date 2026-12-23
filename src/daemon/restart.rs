@@ -50,6 +50,8 @@ const LATE_MS: u64 = 2 * 3600_000;
 /// How many keys Claude Code's questions about the restart itself are given
 /// (two for each folder besides).
 const KEYS: u32 = 4;
+/// How long a session's terminal may take for a key, before it is left for the next look.
+const KEY_WITHIN: Duration = Duration::from_secs(10);
 /// So many looks (one a second) without its input box: something else is there.
 const UP: u32 = 3;
 const BUSY: &str = "the tower couldn't look at it since: something is open or typed there";
@@ -173,7 +175,8 @@ trait World: Send + Sync {
     fn work(&self, t: &Value) -> Option<bool>;
     /// Types a line and Enter (`idle`: only while Herdr still calls it idle).
     fn send(&self, address: &str, text: &str, idle: bool) -> Sent;
-    fn press(&self, address: &str, key: &str);
+    /// Presses the key that is `due` by what shows there once a key goes in at once. False: none was.
+    fn press(&self, address: &str, due: &dyn Fn(&str) -> Option<&'static str>) -> bool;
     /// Herdr keeps the terminal as a shell if its program dies.
     fn keep(&self, address: &str, on: bool);
     fn account(&self, t: &Value) -> Option<String>;
@@ -821,11 +824,11 @@ impl Restarts {
         }
         // Asked only because of the restart, with one answer that leaves it as it
         // was: the whole conversation, not a summary; the folders it had.
-        if e.keys < KEYS + 2 * e.folders.len() as u32
-            && let Some(key) = restart::resume_key(&screen).or_else(|| restart::folder_key(&screen, &e.folders))
-        {
-            e.keys += 1;
-            w.press(&e.address, key);
+        let due = |screen: &str| restart::resume_key(screen).or_else(|| restart::folder_key(screen, &e.folders));
+        if e.keys < KEYS + 2 * e.folders.len() as u32 && due(&screen).is_some() {
+            // (Looked at again for the key: one that comes late would answer whatever shows by then.)
+            let pressed = w.press(&e.address, &due);
+            e.keys += u32::from(pressed);
             return Came::NotYet(Not::Unsure);
         }
         // (At a question before it is up it may have written nothing down yet.)
@@ -1203,9 +1206,15 @@ impl World for Real {
         sent(hc::output_within(cmd, "hc send", TYPE_WITHIN))
     }
 
-    fn press(&self, address: &str, key: &str) {
+    fn press(&self, address: &str, due: &dyn Fn(&str) -> Option<&'static str>) -> bool {
         let _typing = hc::typing(address);
-        let _ = hc::run(&["keys", address, key]);
+        // (Not for long: the other sessions wait for this one's turn.)
+        if let Err(e) = hc::free_within(address, KEY_WITHIN) {
+            eprintln!("[restart] {address}: its question is answered later: {e:#}");
+            return false;
+        }
+        // One that was cut off may have gone in: it counts.
+        due(&self.screen(address)).is_some_and(|key| hc::run(&["keys", address, key]).map_or(true, |o| o.code <= 0))
     }
 
     fn keep(&self, address: &str, on: bool) {
@@ -1358,6 +1367,9 @@ mod tests {
         /// It takes no key; how many it was given.
         deaf: bool,
         pressed: u32,
+        /// How often its terminal keeps a key back, and what becomes of it while one is waited for.
+        kept_back: u32,
+        meanwhile: Option<fn(&mut Sim)>,
         effort: String,
         ultra: bool,
         /// `/effort` answers.
@@ -1444,6 +1456,8 @@ mod tests {
             folder: None,
             deaf: false,
             pressed: 0,
+            kept_back: 0,
+            meanwhile: None,
             effort: "high".into(),
             ultra: true,
             answers: true,
@@ -1638,7 +1652,19 @@ mod tests {
             }
             sent
         }
-        fn press(&self, address: &str, key: &str) {
+        fn press(&self, address: &str, due: &dyn Fn(&str) -> Option<&'static str>) -> bool {
+            {
+                let mut all = lock(&self.0);
+                let s = all.sims.get_mut(address).unwrap();
+                if s.kept_back > 0 {
+                    s.kept_back -= 1;
+                    return false;
+                }
+                if let Some(f) = s.meanwhile.take() {
+                    f(s);
+                }
+            }
+            let Some(key) = due(&self.screen(address)) else { return false };
             let mut all = lock(&self.0);
             let s = all.sims.get_mut(address).unwrap();
             s.pressed += 1;
@@ -1650,6 +1676,7 @@ mod tests {
                 ("enter", Some(at)) => (s.how, s.took, s.state) = (None, Some(at), "idle".into()),
                 _ => panic!("{key} pressed outside the dialog"),
             }
+            true
         }
         fn keep(&self, address: &str, on: bool) {
             if let Some(s) = lock(&self.0).sims.get_mut(address) {
@@ -2795,6 +2822,27 @@ mod tests {
         let b = Bench::new("rs50").with(|s| (s.does, s.deaf) = (Does::AsksHow, true));
         b.pass(20);
         assert_eq!((b.see(|s| s.pressed), b.stage(), b.see(|s| s.resumed.len())), (KEYS, Some(Stage::Restarting), 0));
+    }
+
+    /// Its terminal keeps keys back for a while (a look above its screen that goes on): none is pressed and none
+    /// counted, and it is answered once one goes in.
+    #[test]
+    fn a_key_that_would_wait_is_not_pressed() {
+        let b = Bench::new("rs-back").with(|s| (s.does, s.kept_back) = (Does::AsksHow, KEYS + 2));
+        b.pass(20);
+        assert_eq!((b.see(|s| (s.kept_back, s.pressed, s.took)), b.stage(), b.cards().len()), ((0, 2, Some(1)), Some(Stage::Done), 0));
+    }
+
+    /// The user answers its question while the key for it is waited for, and something else is asked by then: that
+    /// is theirs.
+    #[test]
+    fn a_key_is_for_the_question_that_shows_when_it_goes_in() {
+        let b = Bench::new("rs-other").with(|s| {
+            s.does = Does::AsksHow;
+            s.meanwhile = Some(|s| (s.how, s.dialog) = (None, true));
+        });
+        b.pass(20);
+        assert_eq!(b.see(|s| (s.meanwhile.is_none(), s.pressed, s.dialog)), (true, 0, true));
     }
 
     /// An answer that is only slow is no sign of the user; a long time in which nobody looked is.
