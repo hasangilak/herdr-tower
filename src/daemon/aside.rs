@@ -466,7 +466,13 @@ fn chat_over(book: &Mutex<Book>, address: &str, mut asked: Asked, c: &Chat, h: &
 /// question. It does nothing anywhere else, a prompt included, so it may be
 /// pressed while the session works. `ctrl+x tab` gives it the typing first.
 /// That moves the cursor of a prompt, from yes to no: only at rest, when none
-/// can come up. Each key is for what shows that very moment.
+/// can come up. And only while nothing is half typed in the session's own box:
+/// whoever writes there would go on in the chat, and their Enter would ask it
+/// half of their message. The chat is in nobody's way until then. Each key is
+/// for what shows that very moment.
+///
+/// (Should the look before `ctrl+x x` say no after that, the typing stays in
+/// the chat: only for somebody who began to type within that half second.)
 fn shut(asked: &Asked, c: &Chat, h: &Hands, now: u64) -> bool {
     if c.typing == Typing::Session && !(h.rest)() || !asked.may_close(c, h, now) {
         return false;
@@ -481,7 +487,8 @@ fn shut(asked: &Asked, c: &Chat, h: &Hands, now: u64) -> bool {
         return false;
     }
     if ready(Typing::Session) {
-        if !(h.rest)() || !(h.keys)(&["ctrl+x", "tab"]) {
+        let writes = || (h.screen)().and_then(|s| crate::restart::read(&s)).is_none_or(|s| !s.typed.is_empty());
+        if writes() || !(h.rest)() || !(h.keys)(&["ctrl+x", "tab"]) {
             return false;
         }
         thread::sleep(h.every);
@@ -956,7 +963,7 @@ pub fn needs_nobody(address: &str, screen: Option<&str>) -> bool {
 
 #[cfg(test)]
 pub mod tests {
-    use super::super::progress::tests::{COMING, IN_CHAT, IN_SESSION, ROOF, beside, drawn, framed};
+    use super::super::progress::tests::{COMING, IN_CHAT, IN_SESSION, ROOF, beside, drawn, framed, half_typed};
     use super::*;
     use std::cell::{Cell, RefCell};
 
@@ -1941,6 +1948,27 @@ pub mod tests {
         // No Esc is asked for where one stops the turn.
         for why in [InTheWay::Chat, InTheWay::Unknown, InTheWay::Own] {
             assert!(!format!("{why} {}", why.for_the_brain("t5")).contains("(Esc)"));
+        }
+    }
+
+    /// Half a message stands in the session's own box, and the typing is there: the chat stays until that is gone, else
+    /// they would go on in the chat, and their Enter would ask it the rest. So it is when the box can't be read.
+    #[test]
+    fn a_side_chat_stays_while_somebody_writes_in_the_session() {
+        for (name, shown) in [("beside", beside(&[], &ROOF, None, IN_SESSION)), ("framed", framed(&[], &ROOF, None, IN_SESSION))] {
+            for told in [false, true] {
+                for (what, now) in [("half typed", half_typed(&shown, "please paint the shed and")), ("not read", shown.replace("\n❯ \n", "\n  \n"))] {
+                    let s = Side::new(&format!("writes-{name}-{told}-{}", &what[..3]), now);
+                    s.rest.set(true);
+                    held(&s.book).asked.get_mut("t5").unwrap().told = told;
+                    (0..4).for_each(|i| drop(s.look(100_000 + i * 2_000)));
+                    assert!(s.keys.borrow().is_empty(), "{name} {what}, told {told}: {:?}", s.keys.borrow());
+                    // They sent it, or took it out.
+                    *s.shown.borrow_mut() = shown.clone();
+                    (0..2).for_each(|i| drop(s.look(107_000 + AGAIN_MS + i * 2_000)));
+                    assert_eq!(*s.keys.borrow(), ["ctrl+x tab", X], "{name} {what}, told {told}");
+                }
+            }
         }
     }
 }

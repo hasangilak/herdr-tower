@@ -21,7 +21,7 @@
 //! text (Enter keeps it), and while the cursor is on typed text, numbers and
 //! arrows go into the text: Up leaves it.
 
-use unicode_width::UnicodeWidthChar;
+use unicode_width::UnicodeWidthStr;
 use std::time::Duration;
 
 use anyhow::{Result, bail};
@@ -521,17 +521,11 @@ pub fn own_side(screen: &str) -> std::borrow::Cow<'_, str> {
     rows.iter().zip(edge).map(|(l, e)| e.map_or(*l, |e| l[..e].trim_end())).collect::<Vec<_>>().join("\n").into()
 }
 
-/// Where borders stand in a row: (the byte, the column).
+/// Where borders stand in a row: (the byte, the column). Counted by whole signs, as a terminal does: a family is one of
+/// two columns, not three of six.
 fn borders(l: &str) -> Vec<(usize, usize)> {
-    let mut at = 0;
-    let mut out = vec![];
-    for (i, c) in l.char_indices() {
-        if matches!(c, '│' | '┃') && at >= PANEL_COL {
-            out.push((i, at));
-        }
-        at += c.width().unwrap_or(0);
-    }
-    out
+    let bars = l.char_indices().filter(|(_, c)| matches!(c, '│' | '┃'));
+    bars.map(|(i, _)| (i, UnicodeWidthStr::width(&l[..i]))).filter(|(_, at)| *at >= PANEL_COL).collect()
 }
 
 /// The one at `col`: something the terminal draws wider than it says may push it over by one or two.

@@ -130,7 +130,7 @@ pub fn chat(screen: &str) -> Option<Chat> {
     let last: Vec<&str> = own.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
     let rows: Vec<&str> = screen.lines().collect();
     let framed = frame(&rows).map(|at| within(&rows, &at));
-    let mut chat = crate::questions::columns(screen).into_iter().chain(framed).find_map(|rows| in_chat(&rows))?;
+    let mut chat = crate::questions::columns(screen).into_iter().chain(framed).find_map(|rows| in_chat(&rows)).or_else(|| its_last_line(&rows))?;
     chat.request = chat.typing != Typing::Session && last.iter().rev().take(6).any(|l| l.starts_with("Waiting for your answer"));
     Some(chat)
 }
@@ -141,6 +141,13 @@ pub fn without_chat(screen: &str) -> String {
     let rows: Vec<&str> = own.lines().collect();
     let away = frame(&rows).filter(|at| in_chat(&within(&rows, at)).is_some()).unwrap_or_default();
     rows.iter().enumerate().filter(|(i, _)| !away.contains(i)).map(|(_, l)| *l).collect::<Vec<_>>().join("\n")
+}
+
+/// A chat's last line behind a border low on the screen, and no chat that can be made out around it (a window too low
+/// for one, another frame under it): there is one, and nobody can tell what takes the typing. Never "no chat".
+fn its_last_line(rows: &[&str]) -> Option<Chat> {
+    let its = |l: &str| l.trim_end().trim_end_matches('│').rsplit_once('│').is_some_and(|(_, l)| of_a_chat(l));
+    rows.iter().rev().filter(|l| !l.trim().is_empty()).take(12).any(|l| its(l)).then(unclear)
 }
 
 /// The rows of the last frame that begins at the screen's left edge, both edges with it. (What a session prints is
@@ -165,6 +172,17 @@ const STOP: &str = "esc to stop";
 const OF_SESSION: [&str; 1] = ["/btw to hide"];
 const OF_CHAT: [&str; 2] = ["ctrl+x c/f/s to copy/fork/send", "ctrl+x x to close"];
 
+/// `l` says something that only a chat's last line says.
+fn of_a_chat(l: &str) -> bool {
+    let its = |p: &str| matches!(p, FOR_SESSION | GO_BACK | STOP) || OF_SESSION.contains(&p) || OF_CHAT.contains(&p);
+    l.split('·').map(str::trim).any(its)
+}
+
+/// A chat of which nobody can tell what is in it, nor what takes the typing.
+fn unclear() -> Chat {
+    Chat { said: vec![], over: 0, under: 0, coming: false, typing: Typing::Unknown, draft: false, request: false }
+}
+
 /// Where the typing goes by a chat's `footer`, and whether an answer is being written.
 fn footed(footer: &str) -> (Typing, bool) {
     let mut parts = footer.split('·').map(str::trim);
@@ -178,11 +196,14 @@ fn footed(footer: &str) -> (Typing, bool) {
     }
 }
 
-/// "↑ 1 more · ↓ 6 more": so many rows over what shows, and under it.
+/// "↑ 1 more · ↓ 6 more": so many rows over what shows, and under it. A number that can't be read ("1.2k") is a lot.
 fn scrolled(l: &str) -> Option<(usize, usize)> {
     let (mut over, mut under) = (0, 0);
     for part in l.split('·').map(str::trim) {
-        let n = |arrow: char| part.strip_prefix(arrow)?.trim().strip_suffix("more")?.trim().parse::<usize>().ok();
+        let n = |arrow: char| {
+            let n = part.strip_prefix(arrow)?.trim().split_once(" more")?.0;
+            n.starts_with(|c: char| c.is_ascii_digit()).then(|| n.replace(',', "").parse::<usize>().unwrap_or(A_LOT))
+        };
         match (n('↑'), n('↓')) {
             (Some(n), _) => over = n,
             (_, Some(n)) => under = n,
@@ -198,11 +219,20 @@ fn in_chat(rows: &[&str]) -> Option<Chat> {
     let rule = |l: &str| l.trim().chars().count() >= 10 && l.trim().chars().all(|c| c == '─');
     let Some(at) = rows[..end].iter().rposition(|l| l.trim_start().starts_with('❯')).filter(|i| *i > 0 && rule(rows[i - 1])) else {
         // (Its last line, and no box that is known over it: nobody can tell what takes the typing. Never "no chat".)
-        let its = |p: &str| matches!(p, FOR_SESSION | GO_BACK | STOP) || OF_SESSION.contains(&p) || OF_CHAT.contains(&p);
-        return rows[end].split('·').map(str::trim).any(its).then(|| Chat { said: vec![], over: 0, under: 0, coming: false, typing: Typing::Unknown, draft: false, request: false });
+        return of_a_chat(rows[end]).then(unclear);
     };
-    let typed = rows[at].trim().trim_start_matches('❯').trim();
-    let (typed, here) = typed.strip_suffix('⏎').map_or((typed, false), |t| (t.trim(), true));
+    // (All rows of its box, down to a rule under it: the first one can be empty with words under it. The mark of the
+    // one that takes the typing stands at the end of any.)
+    let mut here = false;
+    let mut words = vec![];
+    for (i, l) in rows[at..end].iter().take_while(|l| !rule(l)).enumerate() {
+        let l = if i == 0 { l.trim().trim_start_matches('❯') } else { l.trim() };
+        let l = l.strip_suffix('⏎').inspect(|_| here = true).unwrap_or(l).trim();
+        if !l.is_empty() {
+            words.push(l);
+        }
+    }
+    let typed = words.join(" ");
     let (says, mut coming) = footed(rows[end].trim());
     let typing = if (says == Typing::Chat) == here { says } else { Typing::Unknown };
     let (mut said, mut over, mut under): (Vec<(String, String)>, usize, usize) = (vec![], 0, 0);
@@ -270,6 +300,9 @@ fn an_item(l: &str) -> bool {
     let number = l.trim_start_matches(|c: char| c.is_ascii_digit());
     l.starts_with("- ") || l.starts_with("• ") || number.len() < l.len() && number.starts_with(". ")
 }
+
+/// More rows than anybody counts.
+const A_LOT: usize = 100_000;
 
 /// Only the panel at work, no answer yet ("✻ Answering…", "· Thinking…").
 pub fn at_work(answer: &str) -> bool {
@@ -385,6 +418,83 @@ pub mod tests {
         let framed: String = inside.iter().map(|l| format!("│{l}{}│\n", " ".repeat(88 - l.chars().count()))).collect();
         let wide = "─".repeat(90);
         format!("{own}\n╭{}✕─╮\n{framed}╰{}╯\n\n{wide}\n❯ \n{wide}\n  ⏸ manual mode on · ? for shortcuts\n", "─".repeat(86), "─".repeat(88))
+    }
+
+    /// `shown` with `words` half typed in the session's own box.
+    pub fn half_typed(shown: &str, words: &str) -> String {
+        let at = shown.rfind("\n❯ \n").expect("its own box");
+        format!("{}\n❯ {words}\n{}", &shown[..at], &shown[at + "\n❯ \n".len()..])
+    }
+
+    /// Signs that a terminal draws two columns wide, whatever their parts add up to, stand in the session's rows: the
+    /// chat beside them is seen all the same.
+    #[test]
+    fn a_side_chat_is_seen_beside_signs_of_several_parts() {
+        for (sign, n) in [("👨‍👩‍👧", 1), ("👍🏽", 2), ("⚠️", 3), ("1️⃣", 3), ("✅", 3)] {
+            let plain = "x".repeat(2 * n);
+            let shown = beside(&["❯ paint the shed", "", "", "", "", "", "", "", "", "", &plain], &ROOF, None, IN_CHAT).replace(&plain, &sign.repeat(n));
+            let c = chat(&shown).unwrap_or_else(|| panic!("{sign} {n}: no chat"));
+            assert_eq!((c.typing, c.said.len()), (Typing::Chat, 1), "{sign} {n}");
+        }
+    }
+
+    /// A chat that can't be made out is never none: a window too low for one, another frame under it. Words about one
+    /// further up are none.
+    #[test]
+    fn a_side_chat_that_cant_be_made_out_is_there_all_the_same() {
+        let all = beside(&[], &ROOF, None, IN_CHAT);
+        let lines: Vec<&str> = all.lines().collect();
+        let end = lines.iter().position(|l| l.starts_with("────")).unwrap();
+        for rows in [2, 4, 7] {
+            assert_eq!(chat(&lines[end - rows..].join("\n")).map(|c| c.typing), Some(Typing::Unknown), "{rows} rows");
+        }
+        assert_eq!(chat(&lines[end - 9..].join("\n")).map(|c| c.typing), Some(Typing::Chat));
+        for footer in [IN_CHAT, IN_SESSION, "esc to go back · something new"] {
+            let one = framed(&[], &ROOF, None, footer);
+            let wide = "─".repeat(90);
+            let at = one[..one.rfind(&wide).unwrap()].rfind(&wide).unwrap();
+            let under = format!("╭{0}╮\n│ a tip{1}│\n╰{0}╯\n", "─".repeat(88), " ".repeat(82));
+            assert_eq!(chat(&format!("{}{under}{}", &one[..at], &one[at..])).map(|c| c.typing), Some(Typing::Unknown), "{footer}");
+        }
+        let far = format!("│ key │ {IN_CHAT} │\n{}", (0..12).map(|i| format!("row {i}\n")).collect::<String>());
+        assert_eq!(chat(&far), None);
+        assert_eq!(chat(&format!("The line says \"{IN_CHAT}\".\n")), None, "behind no border");
+    }
+
+    /// All rows of the chat's box count, the first one empty or not, and the mark at the end of any.
+    #[test]
+    fn what_is_typed_in_a_side_chat_is_read_in_all_its_rows() {
+        for (rows, typing) in [
+            (" ❯ ⏎\n   and the door", Typing::Chat),
+            (" ❯ \n   and the door ⏎", Typing::Chat),
+            (" ❯ \n\n   and the door ⏎", Typing::Chat),
+            (" ❯ is the door shut and ⏎\n   who has the key", Typing::Chat),
+            (" ❯ is the door shut and\n   who has the key ⏎", Typing::Chat),
+            (" ❯ is the door shut and\n   who has the key", Typing::Unknown),
+        ] {
+            let one = framed(&[], &ROOF, None, IN_CHAT);
+            let row = one.lines().find(|l| l.contains("Ask a side question")).unwrap();
+            let more: String = rows.lines().map(|r| format!("│{r}{}│\n", " ".repeat(88 - r.chars().count()))).collect();
+            let c = chat(&one.replace(&format!("{row}\n"), &more)).unwrap();
+            assert_eq!((c.typing, c.draft, c.said.len()), (typing, true, 1), "{rows}");
+        }
+        let c = chat(&beside(&[], &ROOF, None, IN_CHAT)).unwrap();
+        assert!(!c.draft, "the rule under it isn't typed");
+    }
+
+    #[test]
+    fn rows_out_of_sight_are_counted_or_a_lot() {
+        for (says, is) in [
+            ("↑ 24 more", Some((24, 0))),
+            ("↑ 1,204 more · ↓ 3 more", Some((1204, 3))),
+            ("↑ 1.2k more", Some((A_LOT, 0))),
+            ("↓ 2k more", Some((0, A_LOT))),
+            ("↑ 24 more lines", Some((24, 0))),
+            ("↑ and more", None),
+            ("the tide is ↑ 3 more", None),
+        ] {
+            assert_eq!(scrolled(says), is, "{says}");
+        }
     }
 
     pub const ROOF: [&str; 5] = ["", " ❯ is the roof tight?", "", " ⏺ The roof is tight. The doors hang, and the windows are", "   left."];
