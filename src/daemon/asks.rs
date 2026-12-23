@@ -1029,9 +1029,7 @@ impl Asks {
             // (News of a session, unlike a question, is told as the user chose to hear of them.)
             let level = crate::tell::level();
             let news = text.starts_with("[watch] ");
-            if let Err(e) = super::brains::note_about(&if news { crate::tell::note_at(level, text) } else { text.to_string() }, news && level.quiet()) {
-                eprintln!("[questions] the brain can't take it: {e:#}");
-            }
+            super::brains::note_about_or_later(&if news { crate::tell::note_at(level, text) } else { text.to_string() }, news && level.quiet());
         });
         let plans = shared.clone();
         let tracks = shared.clone();
@@ -1682,7 +1680,8 @@ impl Asks {
                             self.look_first(&g);
                         }
                     }
-                    // A panel came up in between, or closing one let its session go on: it waits on as above.
+                    // A panel came up in between, closing one let its session go on, or somebody else is at its terminal:
+                    // it waits on as above.
                     Ok(Went::Waits) => self.held_up(address, turn, None),
                     Ok(Went::Not) => eprintln!("[questions] {address}: the waiting reply to {} is not typed any more: another answer has its place", r.set),
                     // (The user's own is on its card again when that can be: `landed`.)
@@ -2103,8 +2102,17 @@ impl Asks {
         let screen = screen.unwrap_or_default();
         let name = hc::spoken_name(t);
         let (mut notice, mut title) = read_blocked(&name, &t["status"], screen, || super::reviews::account_of_terminal(t));
-        match trust_prompt(screen, folder_of(t)) {
-            Some(Trust::Answer) if trust_ours(address, &name, screen, folder_of(t)) => return,
+        let asks = trust_prompt(screen, folder_of(t));
+        let ours = if asks == Some(Trust::Answer) { trust_ours(address, &name, screen, folder_of(t)) } else { Ours::Users };
+        match asks {
+            Some(_) if ours == Ours::Answered => return,
+            // Somebody else is at its terminal: the radar's next round looks at it again.
+            Some(_) if ours == Ours::Later => {
+                let mut i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                i.look_again.insert(address.to_string());
+                i.msgs.remove(address);
+                return;
+            }
             Some(_) => {
                 title = trust_line(folder_of(t));
                 notice = said_by(&name, &title);
@@ -3864,15 +3872,14 @@ impl Asks {
             Err(e) => return Err(anyhow::Error::new(e).context(now.id.clone())),
         };
         let since = crate::history::now_ms();
-        let result = {
-            let _typing = hc::typing(&address);
+        let result = hc::typing_within(&address, hc::HISTORY_ENDS).map_err(|e| questions::Stopped { step: "the prompt".into(), message: e.to_string() }).and_then(|_typing| {
             // Once its dialog is gone (the user answered it in the terminal as the keys went
             // in), nothing more goes in: not a key, not a word.
             let id = now.id.clone();
             let open = || !tracked || self.get(&id).is_some();
             let mut term = Guarded { term: questions::Hc { address: address.clone() }, open: &open };
             questions::drive(&mut term, &now, &answers, submit)
-        };
+        });
         match result {
             Ok(()) => {
                 eprintln!("[questions] answered {} on {address}", now.id);
@@ -4166,9 +4173,12 @@ fn no_word(address: &str, why: &str) -> &'static str {
 /// control characters, and never at the same time as other keys for it. The
 /// user's own answer: when the session's screen took it instead of the
 /// session, it is typed a second time (`until_in`).
+///
+/// `hc::NotFree`: somebody else is at its terminal, for longer than this
+/// waits (the radar's round has the other sessions too). It goes in later.
 fn type_into(address: &str, text: &str) -> Result<()> {
     super::aside::make_way(address)?;
-    let _typing = hc::typing(address);
+    let _typing = hc::typing_within(address, hc::SOON)?;
     let from = super::arrived::places(address);
     let typed = questions::clean_text(text);
     until_in(|| type_once(address, text), || super::arrived::arrived_behind(address, &typed, &from).unwrap_or(None))
@@ -4871,19 +4881,36 @@ fn folder_of(t: &Value) -> &str {
     t["foreground"]["cwd"].as_str().or_else(|| t["cwd"].as_str()).unwrap_or("")
 }
 
+/// What became of a folder-trust question that is the tower's to answer (`trust_ours`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Ours {
+    /// It is gone: answered, by the tower or by somebody else.
+    Answered,
+    /// Somebody else is at its terminal, and nothing was pressed: at the next look.
+    Later,
+    /// It couldn't, or the question is still there: the user's to answer then.
+    Users,
+}
+
 /// Says yes to the folder-trust question on `address`'s screen (its folder
-/// is one the tower made for it, `made_for`), and writes it down. False: it
-/// couldn't, or the question is still there: the user's to answer then.
-pub fn trust_ours(address: &str, name: &str, screen: &str, folder: &str) -> bool {
-    let Some(why) = made_for(folder, &crate::reviews::folders_dir()) else { return false };
-    let _typing = hc::typing(address);
+/// is one the tower made for it, `made_for`), and writes it down.
+pub fn trust_ours(address: &str, name: &str, screen: &str, folder: &str) -> Ours {
+    let Some(why) = made_for(folder, &crate::reviews::folders_dir()) else { return Ours::Users };
+    // (Not for long: the radar's round has the other sessions too.)
+    let _typing = match hc::typing_within(address, hc::SOON) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("[questions] {address}: its folder-trust question is answered later: {e}");
+            return Ours::Later;
+        }
+    };
     // (As it is now: `screen` may be from before a wait.)
-    let screen = &match hc::once_free(address, |s| crate::brain::trust_keys(s, true).map(|_| s.to_string())) {
+    let screen = &match hc::once_free(address, hc::SOON, |s| crate::brain::trust_keys(s, true).map(|_| s.to_string())) {
         Ok(Some(asks)) => asks,
-        Ok(None) => return true,
+        Ok(None) => return Ours::Answered,
         Err(e) => {
             eprintln!("[questions] {address}: its folder-trust question isn't answered now ({e:#})");
-            return false;
+            return if e.is::<hc::NotFree>() { Ours::Later } else { Ours::Users };
         }
     };
     let press = |keys: &[&str]| {
@@ -4893,31 +4920,33 @@ pub fn trust_ours(address: &str, name: &str, screen: &str, folder: &str) -> bool
     };
     let look = || {
         std::thread::sleep(std::time::Duration::from_millis(800));
-        hc::run(&["read", address, "--lines", "0"]).map(|o| o.stdout).unwrap_or_default()
+        hc::screen(address).ok().filter(|o| o.code == 0).map(|o| o.stdout)
     };
     if !said_yes(screen, press, look) {
-        eprintln!("[questions] {address}: its folder-trust question is still there: the user's to answer");
-        return false;
+        eprintln!("[questions] {address}: its folder-trust question is still there, or nobody can tell: the user's to answer");
+        return Ours::Users;
     }
     let shown = std::path::Path::new(folder.trim_end_matches('/')).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let line = format!("{name} asked whether to trust its folder {shown}; the tower said yes: {why}");
     eprintln!("[questions] {address}: {line}");
     crate::history::record_session_as("answered", address, &line, None, true);
-    true
+    Ours::Answered
 }
 
 /// Presses yes on the folder-trust question on `screen` until it is gone
-/// (`look`: the screen a moment later), from where its cursor is each time,
-/// up to three times: keys that came before the dialog took any are lost,
-/// and nothing would ask again. False: it is still there.
-fn said_yes(screen: &str, press: impl Fn(&[&str]) -> bool, look: impl Fn() -> String) -> bool {
+/// (`look`: the screen a moment later; None: it couldn't be read, which says
+/// nothing), from where its cursor is each time, up to three times: keys that
+/// came before the dialog took any are lost, and nothing would ask again.
+/// False: it is still there, or nobody can tell.
+fn said_yes(screen: &str, press: impl Fn(&[&str]) -> bool, look: impl Fn() -> Option<String>) -> bool {
     let mut screen = screen.to_string();
     for _ in 0..3 {
         let Some(keys) = crate::brain::trust_keys(&screen, true) else { return true };
         if !press(&keys) {
             return false;
         }
-        screen = look();
+        let Some(now) = (0..3).find_map(|_| look()) else { return false };
+        screen = now;
     }
     crate::brain::trust_keys(&screen, true).is_none()
 }
@@ -4992,7 +5021,7 @@ pub(super) mod tests {
     fn a_yes_that_didnt_go_in_is_pressed_again_and_then_asked() {
         use std::cell::{Cell, RefCell};
         let on_yes = REVIEWER_TRUST.replace(" \u{276f} No, exit\n   Yes", "   No, exit\n \u{276f} Yes");
-        let run = |screens: Vec<String>, works: bool| {
+        let run_seen = |screens: Vec<Option<String>>, works: bool| {
             let (pressed, at) = (RefCell::new(Vec::<String>::new()), Cell::new(0));
             let done = said_yes(
                 REVIEWER_TRUST,
@@ -5007,12 +5036,17 @@ pub(super) mod tests {
             );
             (done, pressed.into_inner())
         };
+        let run = |screens: Vec<String>, works: bool| run_seen(screens.into_iter().map(Some).collect(), works);
         let gone = "\u{276f} \n  \u{23f5}\u{23f5} auto mode on".to_string();
         assert_eq!(run(vec![gone.clone()], true), (true, vec!["down enter".to_string()]));
         // The cursor moved, the enter was lost: only enter the second time.
         assert_eq!(run(vec![on_yes, gone], true), (true, vec!["down enter".to_string(), "enter".to_string()]));
         assert_eq!(run(vec![REVIEWER_TRUST.to_string()], true), (false, vec!["down enter".to_string(); 3]));
         assert_eq!(run(vec![REVIEWER_TRUST.to_string()], false), (false, vec!["down enter".to_string()]));
+        // A screen that can't be read isn't one without the question: looked at again, and nothing pressed for it.
+        let gone = || Some("\u{276f} ".to_string());
+        assert_eq!(run_seen(vec![None, None, gone()], true), (true, vec!["down enter".to_string()]));
+        assert_eq!(run_seen(vec![None], true), (false, vec!["down enter".to_string()]), "nobody can tell: the user's");
     }
 
     fn fixture(name: &str) -> String {
@@ -8800,7 +8834,7 @@ pub(super) mod tests {
     fn an_answer_to_a_free_session_waits_for_its_panel_to_close() {
         use crate::daemon::aside::InTheWay;
         type Why = fn() -> anyhow::Error;
-        let rows: [(&str, Why, bool); 4] = [("theirs", || InTheWay::Theirs.into(), true), ("unread", || InTheWay::Unread.into(), true), ("at work", || AtWork("t5".into()).into(), true), ("ended", || anyhow::anyhow!("t5 isn't there any more"), false)];
+        let rows: [(&str, Why, bool); 5] = [("not free", || hc::NotFree::test("t5"), true), ("theirs", || InTheWay::Theirs.into(), true), ("unread", || InTheWay::Unread.into(), true), ("at work", || AtWork("t5".into()).into(), true), ("ended", || anyhow::anyhow!("t5 isn't there any more"), false)];
         for (n, (what, why, waits)) in rows.into_iter().enumerate() {
             for back in [false, true] {
                 let at = format!("tw-free{n}{back}");
@@ -8856,7 +8890,7 @@ pub(super) mod tests {
     fn an_answer_given_while_another_finds_a_panel_is_the_one() {
         use crate::daemon::aside::InTheWay;
         type Why = fn() -> anyhow::Error;
-        let rows: [(&str, Why); 2] = [("at work", || AtWork("t5".into()).into()), ("a panel", || InTheWay::Theirs.into())];
+        let rows: [(&str, Why); 3] = [("not free", || hc::NotFree::test("t5")), ("at work", || AtWork("t5".into()).into()), ("a panel", || InTheWay::Theirs.into())];
         for (n, (what, why)) in rows.into_iter().enumerate() {
             for meanwhile in ["in its terminal", "dismissed", "on the card"] {
                 let (at, what) = (format!("tw-both{n}{}", meanwhile.len()), format!("{what}, {meanwhile}"));
@@ -9326,6 +9360,44 @@ pub(super) mod tests {
 
     fn cards(d: &super::super::decisions::Decisions) -> Vec<serde_json::Value> {
         d.list(None, false)["decisions"].as_array().unwrap().clone()
+    }
+
+    /// Somebody else is at the session's terminal as the user's answer is to go in (a look above its screen, or
+    /// typing): it waits for that, on its card as well, and goes in once. The user hears of no failure. One that
+    /// waited for its session's turn already waits on just so.
+    #[test]
+    fn an_answer_waits_for_whoever_is_at_its_sessions_terminal() {
+        use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+        for (s, first) in [("tw-nf1", "idle"), ("tw-nf2", "working")] {
+            let (mut a, d, user, typed) = typing();
+            let (busy, tries, took) = (Arc::new(AtomicU32::new(3)), Arc::new(AtomicU32::new(0)), typed.clone());
+            let (b, n) = (busy.clone(), tries.clone());
+            a.types = Arc::new(move |to: &str, text: &str| {
+                n.fetch_add(1, SeqCst);
+                if b.load(SeqCst) > 0 {
+                    b.fetch_sub(1, SeqCst);
+                    return Err(hc::NotFree::test(to));
+                }
+                took.lock().unwrap().push((to.to_string(), text.to_string()));
+                Ok(())
+            });
+            turn_ends_on(&a, s, "The price list has two columns. Shall I sort it by name?");
+            let st = if first == "idle" { json!({ "state": "live", "status": "idle", "turn": 4 }) } else { json!({ "state": "live", "status": "working", "turn": 3 }) };
+            a.finds = Arc::new(move |_: &str| hc::Lookup::Found(st.clone()));
+            let card = cards(&d)[0]["id"].as_str().unwrap().to_string();
+            let told = user.lock().unwrap().len();
+            says_yes(&a, &d, &card);
+            let idle = |turn: u64| json!({ "address": s, "state": "live", "status": { "state": "idle" }, "turn": turn, "status_ms": crate::history::now_ms() });
+            for _ in 0..8 {
+                let (waits, went) = (a.answer_waits(s), typed.lock().unwrap().len());
+                assert_eq!((waits, went), if busy.load(SeqCst) > 0 || went == 0 { (true, 0) } else { (false, 1) }, "{first}");
+                a.seen(s, &idle(4), &SessionStatus::Idle);
+            }
+            assert_eq!((typed.lock().unwrap().len(), tries.load(SeqCst)), (1, 4), "{first}: once, and not tried after that");
+            assert!(typed.lock().unwrap()[0].1.contains("Yes, go ahead"), "{first}");
+            a.seen(s, &json!({ "address": s, "state": "live", "status": { "state": "working" }, "turn": 4 }), &SessionStatus::Working);
+            assert_eq!((cards(&d).len(), user.lock().unwrap().len()), (0, told), "{first}: no card comes back, and nothing is told");
+        }
     }
 
     /// The session took the first one after all, but only once the second was

@@ -287,9 +287,10 @@ pub(super) enum Went {
 }
 
 /// Not a key of an answer went, by the error it came to: a side question's panel is open there (from a phone nobody
-/// can close it), or its session began to work, or to be restarted, just then. (Never of one that was typed once: `until_in`.)
+/// can close it), its session began to work, or to be restarted, just then, or somebody else is at its terminal. (Never of
+/// one that was typed once: `until_in`.)
 fn not_a_key(e: &anyhow::Error) -> bool {
-    e.is::<crate::daemon::aside::InTheWay>() || e.is::<AtWork>()
+    e.is::<crate::daemon::aside::InTheWay>() || e.is::<AtWork>() || e.is::<crate::hc::NotFree>()
 }
 
 impl Inner {

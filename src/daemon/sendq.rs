@@ -2057,7 +2057,7 @@ impl SendQueue {
         let due = self.lock().takes_one(s, now, || h.busy_minutes());
         let way = due.then(|| h.make_way(&s.address));
         self.in_the_way(h, s, way, now);
-        let (item, busy) = {
+        let (item, busy, before) = {
             let mut b = self.lock();
             let Some((pos, busy)) = b.next_for(s, now, || h.busy_minutes()) else { return };
             let item = b.items[pos].clone();
@@ -2143,7 +2143,7 @@ impl SendQueue {
                 eprintln!("[queue] not sending #{}: {e:#}", item.id);
                 return;
             }
-            (b.items[pos].clone(), busy)
+            (b.items[pos].clone(), busy, (item.first_ms, item.turn_before))
         };
         // A keyed note, looked at again as it goes in: what it says may have moved on, or be moot.
         let fresh = self.fresh.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -2186,6 +2186,15 @@ impl SendQueue {
         let mut b = self.lock();
         match result {
             _ if lost => self.lost(h, &mut b, item.id, s),
+            // Somebody else is at that terminal, and not a key of it went: as if it had not been tried, or a turn
+            // the session takes meanwhile would say that it came (`turn_says`). The next round has it again.
+            Err(e) if e.is::<hc::NotFree>() => {
+                if let Some(i) = b.items.iter_mut().find(|i| i.id == item.id) {
+                    let _ = i.apply(ItemEv::Release);
+                    (i.first_ms, i.turn_before, i.busy) = (before.0, before.1, false);
+                }
+                eprintln!("[queue] #{} waits: {e:#}", item.id);
+            }
             Err(e) if !not_started => {
                 if let Some(i) = b.items.iter_mut().find(|i| i.id == item.id) {
                     let _ = i.apply(ItemEv::Failed);
@@ -2566,8 +2575,8 @@ struct Herdr;
 
 impl Sessions for Herdr {
     fn answer_trust(&self, session: &str, yes: bool) -> Result<bool> {
-        let _typing = hc::typing(session);
-        let Some(keys) = hc::once_free(session, |s| crate::brain::trust_keys(s, yes))? else { return Ok(false) };
+        let _typing = hc::typing_within(session, hc::HISTORY_ENDS)?;
+        let Some(keys) = hc::once_free(session, hc::HISTORY_ENDS, |s| crate::brain::trust_keys(s, yes))? else { return Ok(false) };
         let mut args = vec!["keys", session];
         args.extend(keys);
         hc::run(&args)?;
@@ -2590,7 +2599,8 @@ impl Sessions for Herdr {
         // tower's, not the user's (typed in while it works: when that turn ends).
         let id = super::typed::note_as(session, text, by, busy);
         // While it works: only if it still does as hc types (never into a dialog: hc refuses one).
-        let sent = hc::send_started(session, text, busy.then_some("working"));
+        // (Not for long: the queue's next round waits for each of this one.)
+        let sent = hc::send_started(session, text, busy.then_some("working"), hc::SOON);
         super::typed::done(id, sent.is_ok());
         if sent? { Ok(()) } else { Err(NotStarted.into()) }
     }
@@ -2749,6 +2759,8 @@ mod tests {
         about: Mutex<Vec<Option<String>>>,
         watched: Mutex<Vec<String>>,
         send_fails: Mutex<bool>,
+        /// Somebody else is at every terminal.
+        not_free: Mutex<bool>,
         /// What went into the history: (session, text, kind).
         recorded: Mutex<Vec<(String, String, String)>>,
         peers: Mutex<Vec<crate::peers::Message>>,
@@ -2792,6 +2804,7 @@ mod tests {
                 about: Default::default(),
                 watched: Default::default(),
                 send_fails: Default::default(),
+                not_free: Default::default(),
                 recorded: Default::default(),
                 peers: Default::default(),
                 level: Mutex::new(level),
@@ -2888,6 +2901,9 @@ mod tests {
         fn send(&self, session: &str, text: &str, busy: bool) -> Result<()> {
             if *self.send_fails.lock().unwrap() {
                 bail!("herdr is down");
+            }
+            if *self.not_free.lock().unwrap() {
+                return Err(hc::NotFree::test(session));
             }
             self.sent.lock().unwrap().push((session.into(), text.into()));
             if busy {
@@ -3381,6 +3397,37 @@ mod tests {
         q.tick(&f);
         assert_eq!(f.sent(), vec!["first", "second"]);
         assert!(q.items().is_empty());
+    }
+
+    /// Somebody else is at the session's terminal: not a key went in, so it is as if it had not been tried. A turn
+    /// the session takes meanwhile doesn't say that the message came (no transcript can say here).
+    #[test]
+    fn what_waits_for_a_terminal_was_not_typed() {
+        for before in [0, 1] {
+            let (q, _d) = queue();
+            let f = Fake::default();
+            f.set("t5", "idle");
+            // (One of them failed once before, as Herdr was down.)
+            *f.send_fails.lock().unwrap() = before == 1;
+            *f.not_free.lock().unwrap() = true;
+            q.add_with(&f, "t5", "run the tests", &[], None).unwrap();
+            *f.send_fails.lock().unwrap() = false;
+            let had = q.items()[0].clone();
+            for _ in 0..3 {
+                q.tick(&f);
+                let i = q.items()[0].clone();
+                assert_eq!((i.tries, i.sending_ms, i.first_ms, i.turn_before, i.busy), (before, None, had.first_ms, had.turn_before, false));
+            }
+            assert_eq!(had.first_ms.is_some(), before == 1);
+            if before == 0 {
+                f.turn("t5");
+            }
+            q.tick(&f);
+            assert!(f.sent().is_empty() && q.items().len() == 1, "it waits, and isn't taken for delivered");
+            *f.not_free.lock().unwrap() = false;
+            q.tick(&f);
+            assert_eq!((f.sent(), q.items().len()), (vec!["run the tests".to_string()], 0));
+        }
     }
 
     #[test]

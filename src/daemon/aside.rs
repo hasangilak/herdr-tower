@@ -39,7 +39,7 @@ const BEHIND_MS: u64 = 2 * 60_000;
 const BEHIND_GAP_MS: u64 = 90_000;
 
 /// A side question the tower asked. Everybody who looks after it works on
-/// this one entry (`visit`), under `hc::typing`: its Esc is pressed once.
+/// this one entry (`visit`), under `hc::typing_within`: its Esc is pressed once.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct Asked {
@@ -214,7 +214,7 @@ fn held(book: &Mutex<Book>) -> MutexGuard<'_, Book> {
 /// is over already. `now_please`: its panel is in the way of something, and is
 /// closed whatever it says.
 ///
-/// Called under `hc::typing`, by whoever looks: the one who waits for the
+/// Called under `hc::typing_within`, by whoever looks: the one who waits for the
 /// answer, the one who looks after late ones, and the queue. All of them work
 /// on the entry in the book, so what one did the next one knows.
 fn visit(book: &Mutex<Book>, address: &str, at_ms: u64, now_please: bool, h: &Hands, now: u64) -> Option<(Asked, End)> {
@@ -343,11 +343,14 @@ fn esc_in(address: &str) -> bool {
     hc_plain(&["keys", address, "esc"], KEY_WITHIN).map_or(true, |o| o.code <= 0)
 }
 
+/// How long a look at a panel waits for whoever is at its terminal (the other sessions wait for this one).
+const SOON: Duration = if cfg!(test) { Duration::from_millis(600) } else { hc::SOON };
+
 /// `visit`, with `address`'s screen and its Esc, while nothing else is typed there.
-fn look(address: &str, at_ms: u64, now_please: bool) -> Option<(Asked, End)> {
-    let _typing = hc::typing(address);
+fn look(address: &str, at_ms: u64, now_please: bool) -> Result<Option<(Asked, End)>, hc::NotFree> {
+    let _typing = hc::typing_within(address, SOON)?;
     let every = Duration::from_millis(if cfg!(test) { 2 } else { 300 });
-    visit(shelf(), address, at_ms, now_please, &Hands { screen: &|| screen_of(address), free: &|| free_in(address), esc: &|| esc_in(address), every }, crate::history::now_ms())
+    Ok(visit(shelf(), address, at_ms, now_please, &Hands { screen: &|| screen_of(address), free: &|| free_in(address), esc: &|| esc_in(address), every }, crate::history::now_ms()))
 }
 
 /// Asks a working Claude Code session `question` with `/btw`, and closes its
@@ -355,7 +358,7 @@ fn look(address: &str, at_ms: u64, now_please: bool) -> Option<(Asked, End)> {
 /// comes later goes to `from`, the session that asks, and into the record.
 pub fn ask(address: &str, question: &str, from: Option<&str>) -> Result<String, String> {
     // Whatever is at its terminal now is over first: what follows is looked at as it is when this is typed.
-    let typing = hc::typing(address);
+    let typing = hc::typing_within(address, hc::HISTORY_ENDS).map_err(|e| format!("it couldn't be typed: {e}"))?;
     if super::restart::holds(address) {
         return Err("it is being restarted on a Claude Code update".into());
     }
@@ -391,7 +394,7 @@ pub fn ask(address: &str, question: &str, from: Option<&str>) -> Result<String, 
         thread::sleep(Duration::from_secs(1));
         // (Closed by somebody else meanwhile, to let something in, or by this look.)
         let ended = book().ended.remove(address);
-        if let Some(end) = ended.or_else(|| look(address, at_ms, false).map(|(_, end)| end)) {
+        if let Some(end) = ended.or_else(|| look(address, at_ms, false).ok().flatten().map(|(_, end)| end)) {
             book().waited.remove(address);
             return waited_for(address, end);
         }
@@ -455,7 +458,7 @@ fn look_on(round: u64) {
         b.asked.iter().filter(mine).map(|(address, a)| (address.clone(), a.at_ms)).collect()
     };
     for (address, at_ms) in late {
-        if let Some((asked, end)) = look(&address, at_ms, false) {
+        if let Ok(Some((asked, end))) = look(&address, at_ms, false) {
             ended(&address, &asked, end);
         }
     }
@@ -543,8 +546,14 @@ pub fn make_way(address: &str) -> Result<(), InTheWay> {
             let Some(p) = panel(&screen) else { return Ok(()) };
             let Some(at_ms) = book().own(address, &p).map(|a| a.at_ms) else { return Err(InTheWay::Theirs) };
             why = InTheWay::Stands;
-            if let Some((asked, end)) = look(address, at_ms, true) {
-                ended(address, &asked, end);
+            match look(address, at_ms, true) {
+                Ok(Some((asked, end))) => ended(address, &asked, end),
+                Ok(None) => {}
+                // Somebody else is at that terminal, and the panel stands there still: at the next round.
+                Err(e) => {
+                    eprintln!("[progress] {address}: its side question's panel isn't closed yet: {e}");
+                    return Err(why);
+                }
             }
             // (Gone, or pressed and there still: no use in another look.)
             match book().entry(address, at_ms) {
@@ -756,7 +765,7 @@ pub mod tests {
     fn a_side_question_waits_for_whoever_types_there() {
         let at = "tw-ask-waits";
         let asked = {
-            let _typing = hc::typing(at);
+            let _typing = hc::typing_within(at, hc::HISTORY_ENDS).unwrap();
             let asked = std::thread::spawn(move || ask(at, Q, None));
             std::thread::sleep(Duration::from_millis(100));
             assert!(!asked.is_finished(), "it waits");
@@ -872,6 +881,26 @@ pub mod tests {
         assert_eq!(held(&book).asked["t5"].same, 0);
     }
 
+    /// Somebody else is at a terminal (a look above its screen, or typing) as the tower's own panel there is to be
+    /// closed for something: no Esc goes, whoever wants to type hears soon that it stands there still, and it is
+    /// closed at the next round.
+    #[test]
+    fn a_panel_is_closed_once_nobody_else_is_at_its_terminal() {
+        let (at, at_ms) = ("tw-way-busy", crate::history::now_ms());
+        SCREENS.lock().unwrap().insert(at.into(), whole());
+        book().asked.insert(at.into(), Asked { at_ms, ..asked(Q) });
+        {
+            let _typing = hc::typing_within(at, hc::HISTORY_ENDS).unwrap();
+            let from = Instant::now();
+            assert_eq!(thread::scope(|s| s.spawn(|| make_way(at)).join().unwrap()), Err(InTheWay::Stands));
+            assert!(from.elapsed() < SOON * 2, "{:?}", from.elapsed());
+            assert!(!ESCS.lock().unwrap().contains_key(at));
+        }
+        assert_eq!(make_way(at), Ok(()));
+        assert_eq!(ESCS.lock().unwrap()[at], 1);
+        SCREENS.lock().unwrap().remove(at);
+    }
+
     /// Whoever asks waits, the queue wants to type, and the one who looks after
     /// late ones comes by, all at once, and the panel doesn't go: one Esc in all.
     #[test]
@@ -886,7 +915,7 @@ pub mod tests {
         }
         let ends: Vec<End> = thread::scope(|s| {
             let ways: Vec<_> = (0..3).map(|_| s.spawn(|| (0..4).map(|_| make_way(address)).collect::<Vec<_>>())).collect();
-            let looks: Vec<_> = (0..3).map(|_| s.spawn(|| (0..4).filter_map(|_| look(address, at_ms, false)).map(|(_, e)| e).collect::<Vec<_>>())).collect();
+            let looks: Vec<_> = (0..3).map(|_| s.spawn(|| (0..4).filter_map(|_| look(address, at_ms, false).ok().flatten()).map(|(_, e)| e).collect::<Vec<_>>())).collect();
             for w in ways {
                 assert!(w.join().unwrap().iter().all(|w| *w == Err(InTheWay::Stands)));
             }

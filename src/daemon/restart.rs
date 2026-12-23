@@ -668,7 +668,10 @@ impl Restarts {
     /// Types a command into the session's empty input box, while it is at rest.
     fn type_in(&self, address: &str, text: &str) -> Sent {
         let w = self.world.as_ref();
-        let _typing = hc::typing(address);
+        let _typing = match hc::typing_within(address, hc::HISTORY_ENDS) {
+            Ok(t) => t,
+            Err(e) => return Sent::Not(e.to_string()),
+        };
         let idle = match w.get(address) {
             // (hc looks at that once more as it types; it has no such check for a turn that is done.)
             Lookup::Found(t) if at_rest(&t) => t["status"]["state"] == "idle",
@@ -1207,15 +1210,22 @@ impl World for Real {
     }
 
     fn press(&self, address: &str, due: &dyn Fn(&str) -> Option<&'static str>) -> bool {
-        let _typing = hc::typing(address);
+        // (Not for long, here and below: the other sessions wait for this one's turn.)
+        let later = |e: &dyn std::fmt::Display| eprintln!("[restart] {address}: its question is answered later: {e:#}");
+        let _typing = match hc::typing_within(address, hc::SOON) {
+            Ok(t) => t,
+            Err(e) => {
+                later(&e);
+                return false;
+            }
+        };
         let shows = || due(&self.screen(address));
         // (It may have gone while somebody else was at that terminal: F12 is for a question, a shell writes it out.)
         if shows().is_none() {
             return false;
         }
-        // (Not for long: the other sessions wait for this one's turn.)
         if let Err(e) = hc::free_within(address, KEY_WITHIN) {
-            eprintln!("[restart] {address}: its question is answered later: {e:#}");
+            later(&e);
             return false;
         }
         // One that was cut off may have gone in: it counts.
