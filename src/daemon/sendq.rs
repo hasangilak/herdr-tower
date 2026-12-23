@@ -752,8 +752,10 @@ impl Book {
     }
 
     /// What waits for `s` that was typed before, when it may take something now.
+    /// (One that waited for others first still says so: `after` is never emptied.)
     fn tried(&self, s: &Session) -> Vec<Tried> {
-        let takes = |i: &&Item| i.session == s.address && i.state() == ItemState::Waiting && (s.ready() || s.status == SessionStatus::Working && i.from.is_some());
+        let waits = |i: &Item| matches!(i.state(), ItemState::Waiting | ItemState::WaitingFor(_));
+        let takes = |i: &&Item| i.session == s.address && waits(i) && (s.ready() || s.status == SessionStatus::Working && i.from.is_some());
         self.items.iter().filter(takes).filter_map(|i| self.typed_before(i)).collect()
     }
 
@@ -3555,6 +3557,47 @@ mod tests {
         later(&q);
         q.tick(&h);
         assert_eq!((h.sent().len(), q.items().len(), h.recorded("delivered").len()), (2, 0, 1));
+    }
+
+    /// One that waited for another first is looked for like any other: lost,
+    /// it is typed again, whatever turn ended there meanwhile; and one that
+    /// came late is delivered then, and never typed a second time.
+    #[test]
+    fn one_that_waited_for_another_is_looked_for_too() {
+        for waited in [false, true] {
+            let begin = || {
+                let (q, d) = queue();
+                let h = Fake::default();
+                h.set("t5", "working");
+                let first = q.add_with(&h, "t5", "Clean the brushes.", &[], None).unwrap().0;
+                let Added::Queued { id, .. } = first else { panic!("it was typed while the session worked") };
+                let after = if waited { vec![id] } else { vec![] };
+                q.add_with(&h, "t5", "Paint the boat shed.", &after, None).unwrap();
+                // The first one is done; the second is typed next, and doesn't arrive.
+                h.set("t5", "idle");
+                q.tick(&h);
+                h.turn("t5");
+                settle(&q);
+                h.swallow("t5", 1, false);
+                h.reached.lock().unwrap().get_mut("t5").unwrap().push((crate::history::now_ms(), "Clean the brushes.".into()));
+                q.tick(&h);
+                let left = q.items();
+                assert_eq!((h.sent().len(), left.len(), left[0].lost.len(), left[0].after.len()), (2, 1, 1, usize::from(waited)), "waited for another: {waited}");
+                (q, d, h)
+            };
+            // Lost, and a turn of the user's own ended there.
+            let (q, _d, h) = begin();
+            h.turn("t5");
+            later(&q);
+            q.tick(&h);
+            assert_eq!((h.sent().len(), h.arrived("t5", "Paint the boat shed.", 0)), (3, Some(true)), "waited for another: {waited}: it is typed again");
+            // It came late, and no turn is counted yet.
+            let (q, _d, h) = begin();
+            h.reached.lock().unwrap().get_mut("t5").unwrap().push((crate::history::now_ms(), "Paint the boat shed.".into()));
+            later(&q);
+            q.tick(&h);
+            assert_eq!((h.sent().len(), q.items().len(), h.recorded("delivered").len()), (2, 0, 2), "waited for another: {waited}: it is there already");
+        }
     }
 
     /// A short one that came late with the word that rode with it: both went
