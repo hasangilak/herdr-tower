@@ -3692,6 +3692,10 @@ impl<T: questions::Term> questions::Term for Guarded<'_, T> {
     fn settle(&mut self) {
         self.term.settle()
     }
+    fn free(&mut self) -> Result<()> {
+        self.still()?;
+        self.term.free()
+    }
 }
 
 /// `s` on one line, cut to `n` characters.
@@ -4523,10 +4527,14 @@ pub fn trust_ours(address: &str, name: &str, screen: &str, folder: &str) -> bool
     let Some(why) = made_for(folder, &crate::reviews::folders_dir()) else { return false };
     let _typing = hc::typing(address);
     // (As it is now: `screen` may be from before a wait.)
-    let screen = &hc::screen(address).map_or_else(|_| screen.to_string(), |o| o.stdout);
-    if crate::brain::trust_keys(screen, true).is_none() {
-        return true;
-    }
+    let screen = &match hc::once_free(address, |s| crate::brain::trust_keys(s, true).map(|_| s.to_string())) {
+        Ok(Some(asks)) => asks,
+        Ok(None) => return true,
+        Err(e) => {
+            eprintln!("[questions] {address}: its folder-trust question isn't answered now ({e:#})");
+            return false;
+        }
+    };
     let press = |keys: &[&str]| {
         let mut args = vec!["keys", address];
         args.extend(keys);
@@ -10149,6 +10157,24 @@ pub(super) mod tests {
         let mut term = Guarded { term: Fake { screen: fixture("claude-permission.txt"), keys: vec![] }, open: &open };
         questions::drive(&mut term, &set, &ans0(), true).unwrap();
         assert_eq!(term.term.keys, ["1"], "while it is open, its answer goes in");
+        // Its terminal isn't free yet: the answer says so, and not a key goes in.
+        struct Busy;
+        impl questions::Term for Busy {
+            fn read(&mut self) -> String {
+                fixture("claude-permission.txt")
+            }
+            fn keys(&mut self, keys: &[&str]) -> Result<()> {
+                panic!("{keys:?} pressed")
+            }
+            fn paste(&mut self, text: &str) -> Result<()> {
+                panic!("{text} pasted")
+            }
+            fn free(&mut self) -> Result<()> {
+                bail!("not free")
+            }
+        }
+        let stop = questions::drive(&mut Guarded { term: Busy, open: &open }, &set, &ans0(), true).unwrap_err();
+        assert_eq!(stop.message, "not free; nothing pressed");
 
         // The next permission prompt (another command) is no redraw of this one: what was
         // decided for the first never goes into it.

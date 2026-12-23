@@ -1218,6 +1218,10 @@ pub trait Term {
     fn paste(&mut self, text: &str) -> Result<()>;
     /// Time for the dialog to redraw.
     fn settle(&mut self) {}
+    /// Waits until a key goes in at once (`hc::free`): what was on the screen before is looked at anew.
+    fn free(&mut self) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// The real terminal, through `hc`.
@@ -1256,6 +1260,9 @@ impl Term for Hc {
     }
     fn settle(&mut self) {
         std::thread::sleep(Duration::from_millis(350));
+    }
+    fn free(&mut self) -> Result<()> {
+        crate::hc::free(&self.address)
     }
 }
 
@@ -1463,6 +1470,10 @@ pub fn drive(term: &mut dyn Term, set: &QuestionSet, answers: &[Answer], submit:
         picks.push((a.tab, pick_of(a, tab).map_err(|e| bad(e.to_string()))?));
     }
     picks.sort_by_key(|(t, _)| *t);
+    // A prompt shows: the keys are for the one that does once they go in at once.
+    if parse_screen(&term.read()).is_some() {
+        term.free().map_err(|e| Stopped { step: "the prompt".into(), message: format!("{e:#}; nothing pressed") })?;
+    }
     if set.kind != "claude-ask" {
         // A menu: one choice, Enter confirms.
         let Some((_, p)) = picks.first() else { return Err(bad("no answer".into())) };
@@ -7795,6 +7806,52 @@ mod countdown {
         }
         fn paste(&mut self, _: &str) -> Result<()> {
             bail!("nothing to paste")
+        }
+    }
+
+    /// A key had to wait, and by the time it would go in that prompt had run out: what shows then is looked at,
+    /// and nothing goes into another prompt, nor where it can't be told that the terminal is free, nor where none shows.
+    #[test]
+    fn a_key_that_had_to_wait_is_for_what_shows_then() {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Then {
+            Same,
+            Another,
+            NotFree,
+            NoPrompt,
+        }
+        struct Waits(Ticking, Then, bool);
+        impl Term for Waits {
+            fn read(&mut self) -> String {
+                match self.1 {
+                    Then::Another if self.2 => screen(119).replace("count.js", "other.js"),
+                    Then::NoPrompt => "$ ".into(),
+                    _ => self.0.read(),
+                }
+            }
+            fn keys(&mut self, keys: &[&str]) -> Result<()> {
+                assert!(self.2, "{keys:?} before the terminal was free");
+                self.0.keys(keys)
+            }
+            fn paste(&mut self, _: &str) -> Result<()> {
+                bail!("nothing to paste")
+            }
+            fn free(&mut self) -> Result<()> {
+                self.2 = true;
+                if self.1 == Then::NotFree { bail!("hc keys took longer than 60s") } else { Ok(()) }
+            }
+        }
+        let set = set_at(120);
+        let isnt_this = "the prompt on screen isn't this one; nothing pressed";
+        for (then, said, pressed, waited) in [
+            (Then::Same, None, vec!["1"], true),
+            (Then::Another, Some(isnt_this), vec![], true),
+            (Then::NotFree, Some("hc keys took longer than 60s; nothing pressed"), vec![], true),
+            (Then::NoPrompt, Some(isnt_this), vec![], false),
+        ] {
+            let mut term = Waits(Ticking { secs: 119, gone: false, keys: vec![] }, then, false);
+            let end = drive(&mut term, &set, &[Answer { tab: 0, choice: json!(0), attachments: vec![] }], true).err().map(|e| e.message);
+            assert_eq!((end.as_deref(), term.0.keys, term.2), (said, pressed.into_iter().map(String::from).collect(), waited));
         }
     }
 

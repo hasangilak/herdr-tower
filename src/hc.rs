@@ -94,6 +94,35 @@ fn history_in(dir: &Path, address: &str, lines: u32, now: SystemTime, within: Du
     run(&screen, deadline_for(&screen))
 }
 
+/// Waits until a key goes into terminal `address` at once. A look above its
+/// screen that somebody began by hand, while it was at rest, goes on when a
+/// prompt comes up there, and a key comes after it. So F12 goes first, which
+/// no dialog of Claude Code's takes for anything, also when it comes late. At
+/// a prompt hc begins no such look: what shows after this can be answered.
+/// Only where a prompt shows (`once_free`): a shell writes F12 out.
+pub fn free(address: &str) -> Result<()> {
+    let out = run(&["keys", address, "f12"])?;
+    if out.code != 0 {
+        bail!("hc keys: {}", out.stderr.trim());
+    }
+    Ok(())
+}
+
+/// What `shows` finds on `address`'s screen (a prompt it can answer), looked
+/// at again once a key goes in at once (`free`): the keys are for that. None:
+/// it isn't there, or no longer. For whoever holds `typing`.
+pub fn once_free<T>(address: &str, shows: impl Fn(&str) -> Option<T>) -> Result<Option<T>> {
+    once_free_in(|| Ok(screen(address)?.stdout), || free(address), shows)
+}
+
+fn once_free_in<T>(look: impl Fn() -> Result<String>, free: impl FnOnce() -> Result<()>, shows: impl Fn(&str) -> Option<T>) -> Result<Option<T>> {
+    if shows(&look()?).is_none() {
+        return Ok(None);
+    }
+    free()?;
+    Ok(shows(&look()?))
+}
+
 /// Terminal `address` for one look above its screen. None: somebody else is
 /// at it, in this program or another, or types there, or it took too long
 /// less than an hour ago (its file has a word in it since then).
@@ -176,7 +205,7 @@ pub fn output_within(mut cmd: Command, what: &str, limit: Duration) -> Result<Ou
 /// never interleave their keys there. No look above that screen runs
 /// meanwhile (`history`): a key would come after it, and the screen may be
 /// another one by then. So whoever presses a key for what is on the screen
-/// takes this first, and looks then.
+/// takes this first, and looks then (`once_free`).
 pub struct Typing {
     _alone: Option<Held>,
     _guard: std::sync::MutexGuard<'static, ()>,
@@ -750,6 +779,27 @@ mod tests {
         let _started = held.0.try_clone().unwrap();
         drop(held);
         assert!(for_history(&reads_dir(), "t-test-other", SystemTime::now()).is_some());
+    }
+
+    /// The keys are for what shows once they go in at once: not for a prompt that was there before. Nothing goes in
+    /// where none shows (a shell writes it out), nor when it can't be told that the terminal is free.
+    #[test]
+    fn a_prompt_is_looked_at_once_its_terminal_is_free() {
+        let answers = |before: &str, after: &str, free: bool| {
+            let waited = std::cell::Cell::new(false);
+            let look = || Ok(if waited.get() { after } else { before }.to_string());
+            let wait = || {
+                waited.set(true);
+                if free { Ok(()) } else { bail!("hc keys took longer than 60s") }
+            };
+            let said = once_free_in(look, wait, |s| s.strip_prefix("asks ").map(String::from)).map_err(|e| e.to_string());
+            (said, waited.get())
+        };
+        assert_eq!(answers("asks A", "asks A", true), (Ok(Some("A".into())), true));
+        assert_eq!(answers("asks A", "asks B", true), (Ok(Some("B".into())), true));
+        assert_eq!(answers("asks A", "at work", true), (Ok(None), true));
+        assert_eq!(answers("asks A", "asks A", false), (Err("hc keys took longer than 60s".into()), true));
+        assert_eq!(answers("$", "asks A", true), (Ok(None), false));
     }
 
     /// A row of `hc ls` has nine things and no more; the rest is only in the whole record.
