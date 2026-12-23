@@ -211,6 +211,7 @@ impl Tower {
         // The queue as it is now: its count for the orb, and a receipt for
         // what left it since the last look.
         if let Some(state) = &self.state {
+            self.acts.dismissals(state);
             let now = crate::history::now_ms();
             let all = self.unheld(model::decisions(state, &self.prs, &|_| String::new(), now));
             model::settle_marks(&mut self.marks, state, &all, &self.follows, &self.mutes);
@@ -374,8 +375,8 @@ pub(crate) fn leave(tower: &gpui::Entity<Tower>, id: &str, said: String, rule: O
                 match (r, one) {
                     (Err(e), _) => t.deck.failed(&id, format!("{e:#}")),
                     // Merged: off its card at once, before `prs.json` says so.
-                    (Ok(()), Some(key)) => t.acts.merged_one(key),
-                    (Ok(()), None) => {}
+                    (Ok(_), Some(key)) => t.acts.merged_one(key),
+                    (Ok(says), None) => t.deck.told(&id, says),
                 }
                 cx.notify();
             });

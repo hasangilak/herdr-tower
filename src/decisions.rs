@@ -464,6 +464,14 @@ pub struct AskedBack {
     /// A tower has it. (Not yet when the daemon stops: asked again then.)
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub told: bool,
+    /// No tower could be reached with it, and why. (Asked again when the daemon starts.)
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub unreached: String,
+    /// When that was: the time of its line on the card then. (A time that is
+    /// no question's and no answer's: how a phone app that doesn't read
+    /// `unreached` knows that nobody has the question.)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unreached_ms: Option<u64>,
     /// The answer, once it was put on the card (`tower explain`), by whom, and when.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub answer: String,
@@ -471,6 +479,17 @@ pub struct AskedBack {
     pub by: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub answered_ms: Option<u64>,
+}
+
+impl AskedBack {
+    /// As the phone gets it: `unreached` only while nobody has it.
+    fn view(&self) -> Value {
+        let mut v = json!({ "n": self.n, "words": self.words, "at_ms": self.at_ms, "answer": self.answer, "by": self.by, "answered_ms": self.answered_ms });
+        if self.answer.is_empty() && !self.unreached.is_empty() {
+            v["unreached"] = self.unreached.as_str().into();
+        }
+        v
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -579,6 +598,11 @@ pub struct Decision {
     /// (`Book::take_back`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub raised_by: Vec<String>,
+    /// What else waits for its session, a line each: a PR of its own with a
+    /// conflict it is too busy to hear of (`fixes::beside_line`). Made anew
+    /// with each look at the PRs (`Book::sync_merges`).
+    #[serde(skip)]
+    pub too: Vec<String>,
 }
 
 /// A session a decision's answer went to: as the reply to its question set,
@@ -621,6 +645,26 @@ impl Decision {
         self.sessions.iter().any(|w| w.address == address) || self.asked_by.iter().any(|a| a == address)
     }
 
+    /// A turn's question kept from before an update: its answers send what
+    /// their labels say, as its set's do (`choices::labelled`).
+    fn labelled(&mut self) {
+        let one = |o: &Opt| match o.answers.as_array()?.as_slice() {
+            [a] => Some(crate::questions::Rec { label: o.label.clone(), why: o.why.clone(), choice: a["choice"].clone() }),
+            _ => None,
+        };
+        if self.kind != Kind::Question || !self.turn_end {
+            return;
+        }
+        let Some(had) = self.options.iter().map(one).collect::<Option<Vec<_>>>() else { return };
+        let question = Some(self.title.as_str()).filter(|q| !crate::questions::in_its_own_words(if self.full.trim().is_empty() { &self.detail } else { &self.full }, q));
+        for ((o, r), was) in self.options.iter_mut().zip(crate::choices::labelled(had.clone(), question)).zip(had) {
+            if r != was {
+                o.label = r.label;
+                o.answers[0]["choice"] = r.choice;
+            }
+        }
+    }
+
     /// Over as answered, but with no answer known: its session only went on.
     pub fn unanswered(&self) -> bool {
         self.state == State::Answered && self.answer.trim().is_empty()
@@ -632,6 +676,11 @@ impl Decision {
         if let Some((why, at_ms)) = crate::asked_back::line(&self.asked_back) {
             (self.back, self.again) = (None, Some(Back { why, at_ms }));
         }
+    }
+
+    /// The card's line is still the one about what was asked back on it.
+    fn says_asked(&self) -> bool {
+        self.back.is_none() && crate::asked_back::line(&self.asked_back) == self.again.as_ref().map(|b| (b.why.clone(), b.at_ms))
     }
 
     /// The words the user typed on it that are being read now: when (the last
@@ -651,6 +700,12 @@ impl Decision {
     /// On hold: out of the count and never told (see `Hold`).
     pub fn held(&self) -> bool {
         self.hold.is_some()
+    }
+
+    /// On hold by the tower's own doing (it waits for its merge card, or a
+    /// review), not on the user's word, which a tower may pass on.
+    pub fn held_by_itself(&self) -> bool {
+        self.hold.as_ref().is_some_and(|h| h.by == "tower" && [MERGE_RAISE_WAITS, REVIEW_WAITS].contains(&h.reason.as_str()))
     }
 
     /// What it is about, all of it.
@@ -736,7 +791,18 @@ impl Decision {
                 v
             })
             .collect();
-        let options: Vec<Value> = self.options.iter().map(|o| json!({ "label": o.label, "why": o.why, "pick": o.pick })).collect();
+        let options: Vec<Value> = self
+            .options
+            .iter()
+            .map(|o| {
+                let mut v = json!({ "label": o.label, "why": o.why, "pick": o.pick });
+                // (The same label can stand there with other words behind it: the open card tells them apart.)
+                if !o.text.trim().is_empty() {
+                    v["text"] = json!(o.text);
+                }
+                v
+            })
+            .collect();
         // A long title shows its decision, in the short line made of it, else as much of it as
         // reads whole; the rest (all of it, when the headline is other words) leads the detail.
         let (title, rest) = match crate::gist::ask(self) {
@@ -780,8 +846,9 @@ impl Decision {
             "hold": self.hold.as_ref().map(|h| json!({ "reason": h.reason, "by": h.by, "since_ms": h.since_ms, "until_prs": h.until_prs })),
             "back": self.back.as_ref().map(|b| json!({ "why": b.why, "at_ms": b.at_ms })),
             "again": self.again.as_ref().map(|b| json!({ "why": b.why, "at_ms": b.at_ms })),
-            "asked_back": self.asked_back.iter().filter(|a| !a.reading).map(|a| json!({ "n": a.n, "words": a.words, "at_ms": a.at_ms, "answer": a.answer, "by": a.by, "answered_ms": a.answered_ms })).collect::<Vec<_>>(),
+            "asked_back": self.asked_back.iter().filter(|a| !a.reading).map(AskedBack::view).collect::<Vec<_>>(),
             "notes": self.notes,
+            "too": self.too,
         })
     }
 
@@ -1121,11 +1188,9 @@ pub fn options_of(set: &QuestionSet) -> Vec<Opt> {
             .options
             .iter()
             .enumerate()
-            .map(|(i, o)| Opt {
-                label: o.label.clone(),
-                why: o.description.clone(),
-                answers: json!([{ "tab": 0, "choice": i }]),
-                ..Default::default()
+            .map(|(i, _)| {
+                let (label, why) = crate::questions::own_button(set, tab, i);
+                Opt { label, why, answers: json!([{ "tab": 0, "choice": i }]), ..Default::default() }
             })
             .collect(),
         _ => vec![],
@@ -1336,6 +1401,11 @@ fn asked_again(c: &Decision, now: u64) -> String {
 /// what was cut: not the same.
 fn same_words(a: (&str, &str, &str, &[Opt]), b: (&str, &str, &str, &[Opt])) -> bool {
     a.0.trim() == b.0.trim() && a.1 == b.1 && a.2 == b.2 && a.3 == b.3 && a.2.chars().count() < READ
+}
+
+/// What is tapped, and what that sends, is the same on both, in the same places.
+fn same_options(a: &[Opt], b: &[Opt]) -> bool {
+    a.iter().map(|o| (&o.label, &o.answers)).eq(b.iter().map(|o| (&o.label, &o.answers)))
 }
 
 /// The PR a merge raise is about.
@@ -1885,6 +1955,10 @@ pub struct Book {
     pub open: Vec<Decision>,
     /// The last ones that closed, newest last.
     pub closed: Vec<Decision>,
+    /// Only in its file: kept by a tower whose buttons send no more than their
+    /// card shows (an older one's file has none: `Decision::labelled`).
+    #[serde(skip_serializing)]
+    pub labels: bool,
     /// Waiting PRs that make no merge decision again, by their key: the user
     /// dismissed theirs, or their space was closed or archived. Forgotten
     /// once the PR no longer waits.
@@ -1897,6 +1971,9 @@ pub struct Book {
     /// The open PRs whose review is at work, as the PRs last stood (`sync_merges`).
     #[serde(skip)]
     pub at_review: Vec<AtReview>,
+    /// The PRs a running "Merge all" still has to merge (`daemon::merges::Merges::holding`).
+    #[serde(skip)]
+    pub in_chain: Vec<String>,
     /// Waits the tower held in this change because their PR's review is at
     /// work (id, `owner/name#n`), for the daemon to write down (`Decisions::change`).
     #[serde(skip)]
@@ -1906,7 +1983,7 @@ pub struct Book {
 impl Book {
     /// The book in `path`. A file that doesn't parse is kept aside and the book starts empty.
     pub fn load(path: &Path) -> Book {
-        match std::fs::read_to_string(path) {
+        let mut book: Book = match std::fs::read_to_string(path) {
             Ok(text) => serde_json::from_str(&text).unwrap_or_else(|e| {
                 let aside = path.with_extension(format!("bad-{}.json", crate::history::now_ms()));
                 let _ = std::fs::copy(path, &aside);
@@ -1914,7 +1991,11 @@ impl Book {
                 Book::default()
             }),
             Err(_) => Book::default(),
+        };
+        if !std::mem::take(&mut book.labels) {
+            book.open.iter_mut().chain(&mut book.closed).for_each(Decision::labelled);
         }
+        book
     }
 
     /// Written whole: a temporary file, then a rename.
@@ -1923,7 +2004,9 @@ impl Book {
             std::fs::create_dir_all(dir)?;
         }
         let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
+        let mut kept = serde_json::to_value(self)?;
+        kept["labels"] = true.into();
+        std::fs::write(&tmp, serde_json::to_vec_pretty(&kept)?)?;
         std::fs::rename(&tmp, path)?;
         Ok(())
     }
@@ -1959,6 +2042,8 @@ impl Book {
                     && same
                     && !self.open.iter().any(|o| o.id == c.id)
                     && match c.state {
+                        // (What a turn ended on, with other answers: it isn't told again, so it is a new card.)
+                        State::Stopped if d.turn_end && !same_options(&c.options, &d.options) => false,
                         State::Stopped => ago < AGAIN_MS && (c.kind == Kind::Merge || same_who),
                         // (Not a prompt the tower can't read: it may be another one, and is said, so under an id the phone has not seen.)
                         State::Answered => ago < AGAIN_ANSWERED_MS && same_who && c.kind != Kind::Blocked,
@@ -2012,18 +2097,26 @@ impl Book {
         old.id
     }
 
-    /// The card nobody answered that `a`, a turn's end, asks again (`AGAIN_UNANSWERED_MS`).
+    /// The last card of what `a`, a turn's end, asks, when that went away with
+    /// nobody's answer (`AGAIN_UNANSWERED_MS`).
+    fn left_at(&self, a: &Asked, now: u64) -> Option<usize> {
+        let i = self.closed.iter().rposition(|c| a.turn_end && c.turn_end && c.kind == a.kind && c.space == a.space && c.is_of(&a.who.address) && c.keyed(&a.key))?;
+        let c = &self.closed[i];
+        let lately = c.closed_ms.is_some_and(|t| now.saturating_sub(t) < AGAIN_UNANSWERED_MS);
+        (lately && (c.unanswered() || c.state == State::Stopped) && !self.open.iter().any(|o| o.id == c.id)).then_some(i)
+    }
+
+    /// The card nobody answered that `a` asks again. Only with the answers that
+    /// were on it: it isn't told again, and who knows it by its id taps what
+    /// they saw there. With others it is a new card.
     fn unanswered_again(&self, a: &Asked, now: u64) -> Option<usize> {
-        self.closed.iter().rposition(|c| {
-            a.turn_end
-                && c.kind == a.kind
-                && c.unanswered()
-                && c.space == a.space
-                && c.closed_ms.is_some_and(|t| now.saturating_sub(t) < AGAIN_UNANSWERED_MS)
-                && c.is_of(&a.who.address)
-                && c.keyed(&a.key)
-                && !self.open.iter().any(|o| o.id == c.id)
-        })
+        self.left_at(a, now).filter(|i| self.closed[*i].unanswered() && same_options(&self.closed[*i].options, &a.options))
+    }
+
+    /// The card whose answers `a` is to be asked with: what it asks may come
+    /// back as that card.
+    pub fn left_open(&self, a: &Asked, now: u64) -> Option<&Decision> {
+        self.left_at(a, now).map(|i| &self.closed[i])
     }
 
     /// The answer of `id` was taken back before it went in to `who`: it
@@ -2190,8 +2283,32 @@ impl Book {
 
     /// A tower has the question that was typed on `id` at `at`.
     pub fn asked_on(&mut self, id: &str, at: u64) {
-        if let Some(a) = self.open.iter_mut().find(|d| d.id == id).and_then(|d| d.asked_back.iter_mut().find(|a| a.at_ms == at)) {
-            a.told = true;
+        let Some(d) = self.open.iter_mut().find(|d| d.id == id) else { return };
+        let own = d.says_asked();
+        let Some(a) = d.asked_back.iter_mut().find(|a| a.at_ms == at) else { return };
+        a.told = true;
+        let was = std::mem::take(&mut a.unreached);
+        a.unreached_ms = None;
+        // (A newer line, "Back from hold …", stays.)
+        if !was.is_empty() && own {
+            d.say_asked();
+        }
+    }
+
+    /// No tower could be reached (`why`) with the question typed on `id` at
+    /// `at`: its line on the card says so. Not when it is answered by now.
+    pub fn asked_nobody(&mut self, id: &str, at: u64, why: &str, now: u64) {
+        let Some(d) = self.open.iter_mut().find(|d| d.id == id) else { return };
+        let own = d.says_asked();
+        // (No other question's time, nor an answer's.)
+        let taken: Vec<u64> = d.asked_back.iter().flat_map(|a| [Some(a.at_ms), a.answered_ms]).flatten().collect();
+        let Some(a) = d.asked_back.iter_mut().find(|a| a.at_ms == at && a.answer.is_empty()) else { return };
+        // Tried in vain once more, at a start: the user knows it, and a newer line stays.
+        let known = !a.unreached.is_empty();
+        a.unreached = why.trim().to_string();
+        a.unreached_ms = a.unreached_ms.or_else(|| (now..).find(|t| !taken.contains(t)));
+        if own || !known {
+            d.say_asked();
         }
     }
 
@@ -2226,6 +2343,7 @@ impl Book {
         let d = self.open.iter_mut().find(|d| d.id == id)?;
         let a = d.asked_back.iter_mut().find(|a| !a.reading && a.n == n)?;
         (a.answer, a.by, a.answered_ms, a.told) = (answer.trim().to_string(), by.trim().to_string(), Some(now), true);
+        (a.unreached, a.unreached_ms) = (String::new(), None);
         d.say_asked();
         Some(d.clone())
     }
@@ -2242,6 +2360,11 @@ impl Book {
         if let Some(d) = self.open.iter_mut().find(|d| d.id == id) {
             d.by = by.trim().to_string();
         }
+    }
+
+    /// The user was told of a card that stands for the question set `set`, or stood for it.
+    fn told_of(&self, set: &str) -> bool {
+        self.open.iter().chain(&self.closed).any(|d| d.told && d.sessions.iter().any(|w| w.question_id.as_deref() == Some(set)))
     }
 
     /// The user was told of `id` now, unless they were before: true the first time.
@@ -2315,9 +2438,11 @@ impl Book {
                         space: a.space.clone(),
                         sessions: vec![a.who.clone()],
                         turn_end: a.turn_end,
+                        options: a.options.clone(),
                         first_ms: a.at_ms,
-                        // The same dialog under another key, beside others who asked its old words: told with them.
-                        told: a.replaces.is_some() && !parted,
+                        // The same dialog under another key, beside others who asked its old words: told
+                        // with them. Read again before it had a card: the user has heard nothing of it.
+                        told: !parted && a.replaces.as_deref().is_some_and(|old| self.told_of(old)),
                         ..Default::default()
                     };
                     let id = match self.unanswered_again(a, now) {
@@ -2488,7 +2613,9 @@ impl Book {
     pub fn sync_merges(&mut self, prs: &[Pr], now: u64) -> Changes {
         let mut ch = Changes::default();
         // A draft, or one still under review, waits for nobody yet: in when it is ready.
-        let waiting: Vec<&Pr> = prs.iter().filter(|p| p.open() && p.waiting && p.ready_for_user()).collect();
+        // One a running "Merge all" still has to merge stays where the user pressed it, whatever it waits for.
+        let pressed = |p: &Pr| self.in_chain.contains(&p.key()) && self.open.iter().any(|d| d.kind == Kind::Merge && d.prs.iter().any(|r| r.key == p.key()));
+        let waiting: Vec<&Pr> = prs.iter().filter(|p| p.open() && (p.waiting && p.ready_for_user() || pressed(p))).collect();
         self.settled_prs.retain(|k, _| waiting.iter().any(|p| p.key() == *k));
         let mut groups: BTreeMap<String, Vec<&Pr>> = BTreeMap::new();
         for p in waiting.iter().filter(|p| !self.settled_prs.contains_key(&p.key())) {
@@ -2550,7 +2677,21 @@ impl Book {
         self.settle_merge_raises(prs, now, &mut ch);
         // What a decision on hold waits for merged: it comes back.
         self.wake_on_merged(prs, now);
+        // A PR whose session has a card of its own and hasn't read what is asked of it: that card says so.
+        for d in &mut self.open {
+            d.too = prs.iter().filter(|p| p.fix.as_ref().is_some_and(|f| f.beside.as_ref() == Some(&d.id))).filter_map(crate::fixes::beside_line).collect();
+        }
         ch
+    }
+
+    /// The cards the session at `address` has open with the user itself: not on hold, no merge's, and nobody else's too.
+    pub fn cards_of(&self, address: &str) -> Vec<String> {
+        self.open.iter().filter(|d| d.state == State::Open && !d.held() && d.kind != Kind::Merge && d.sessions.len() == 1 && d.sessions[0].address == address).map(|d| d.id.clone()).collect()
+    }
+
+    /// The user dismissed it, or put it on hold.
+    pub fn set_aside(&self, id: &str) -> bool {
+        self.open.iter().any(|d| d.id == id && d.held()) || self.closed.iter().any(|d| d.id == id && d.state == State::Dismissed)
     }
 
     /// Merge raises (`tower raise --why merge`) about a PR the tower
@@ -3310,6 +3451,12 @@ fn merge_options(refs: &[PrRef]) -> Vec<Opt> {
             }
         })
         .collect()
+}
+
+/// A merge card's title and answers for `refs`, as `Book::sync_merges` writes them: the window's tests draw those.
+#[cfg(test)]
+pub fn merge_card(refs: &[PrRef]) -> (String, Vec<Opt>) {
+    (merge_title(refs), merge_options(refs))
 }
 
 // ---- answering ----
@@ -4315,6 +4462,51 @@ mod tests {
         assert_eq!(b, again, "once");
     }
 
+    /// What was on a card counts when the same is asked again by the session it was of, within the
+    /// hour, and when nobody answered or dismissed it.
+    #[test]
+    fn only_a_card_nobody_answered_is_left_open() {
+        let asks = |session: &str| asked(&ends(session, "Shall I sort the list by name?")).unwrap();
+        for (over, left) in [(State::Answered, true), (State::Stopped, true), (State::Dismissed, false)] {
+            let mut b = Book::default();
+            b.sync_questions(&[asks("t1")], &|_| State::Stopped, MIN);
+            assert!(b.left_open(&asks("t1"), MIN).is_none(), "it is up");
+            b.sync_questions(&[], &|_| over, 2 * MIN);
+            assert_eq!(b.left_open(&asks("t1"), 3 * MIN).is_some(), left, "{over:?}");
+            assert!(b.left_open(&asks("t2"), 3 * MIN).is_none(), "another session's");
+            assert!(b.left_open(&asks("t1"), 2 * MIN + AGAIN_UNANSWERED_MS).is_none(), "long ago");
+            b.closed[0].answer = "Yes, by name.".into();
+            assert_eq!(b.left_open(&asks("t1"), 3 * MIN).is_some(), over == State::Stopped, "{over:?}, with an answer");
+        }
+    }
+
+    /// A card that isn't told again has the answers it had: with others, what is asked again is a new card.
+    #[test]
+    fn a_card_comes_back_under_its_id_only_with_the_answers_it_had() {
+        let asks = |label: &str, sends: &str, id: &str| {
+            let rec = crate::questions::Rec { label: label.into(), why: String::new(), choice: json!({ "other": sends }) };
+            let set = QuestionSet { id: id.into(), recommendations: Some(vec![crate::questions::TabRecs { tab: 0, options: vec![rec] }]), ..ends("t1", "Shall I sort the list by name?") };
+            asked(&set).unwrap()
+        };
+        // (Stopped with its session still on it: it went into the PR's merge card.)
+        for (over, on_it) in [(State::Answered, false), (State::Stopped, false), (State::Stopped, true)] {
+            for (label, sends, same) in [("Sort it", "Sort it.", true), ("Keep it", "Keep it.", false), ("Sort it", "Sort it by date.", false)] {
+                let mut b = Book::default();
+                let id = b.sync_questions(&[asks("Sort it", "Sort it.", "q1")], &|_| State::Stopped, MIN).fresh[0].clone();
+                b.claim_told(&id);
+                if on_it {
+                    b.close(&id, over, 2 * MIN);
+                } else {
+                    b.sync_questions(&[], &|_| over, 2 * MIN);
+                }
+                let again = b.sync_questions(&[asks(label, sends, "q2")], &|_| State::Stopped, 3 * MIN).fresh[0].clone();
+                let back = same && (over == State::Answered || on_it);
+                assert_eq!((again == id, b.open[0].told), (back, back), "{over:?}, on it: {on_it}, {label}: {sends}");
+                assert_eq!((b.open.len(), b.open[0].options[0].label.as_str()), (1, label));
+            }
+        }
+    }
+
     /// A question that ends on a name with an @: that is no session's address put behind a key.
     #[test]
     fn a_question_that_ends_on_a_name_keeps_its_card() {
@@ -4622,6 +4814,27 @@ mod tests {
         );
     }
 
+    /// A dialog read again beside others on its card gets one of its own:
+    /// told, when the user was told of the one they shared. One that had no
+    /// card yet is new to them.
+    #[test]
+    fn a_dialog_read_again_is_told_only_when_its_card_was() {
+        let was = |t: &str, id: &str| QuestionSet { id: id.into(), ..waits(t, "web", "Shop", "Please review the plan.") };
+        let now = QuestionSet { id: "qnew".into(), replaces: Some("qold".into()), ..waits("t1", "web", "Shop", "Please review the plan and the migration.") };
+        for told in [true, false] {
+            let mut b = Book::default();
+            b.sync_questions(&asked_all(&[was("t1", "qold")]), &|_| State::Stopped, MIN);
+            b.open[0].sessions.push(Who { question_id: Some("qtwo".into()), ..Who::new("t2", "api") });
+            b.open[0].told = told;
+            let ch = b.sync_questions(&asked_all(&[now.clone(), was("t2", "qtwo")]), &|_| State::Stopped, 2 * MIN);
+            assert_eq!(ch.fresh.len(), 1);
+            assert_eq!(b.find(&ch.fresh[0]).map(|d| d.told), Some(told));
+        }
+        let mut b = Book::default();
+        let ch = b.sync_questions(&asked_all(&[now]), &|_| State::Stopped, MIN);
+        assert_eq!(b.find(&ch.fresh[0]).map(|d| d.told), Some(false), "nobody heard of the first reading");
+    }
+
     #[test]
     fn the_same_line_raised_three_times_is_one_decision() {
         let mut b = Book::default();
@@ -4860,6 +5073,28 @@ mod tests {
         assert_eq!((v["prs"][0]["body"].as_str(), v["prs"][0]["summary"].as_str()), (Some(body), Some("Support staff see open gaps.")));
         assert_eq!(v["prs"][1]["summary"], serde_json::Value::Null, "a summary of an older text isn't passed on");
         assert_eq!((v["prs"][2]["body"].as_str(), v["prs"][2]["asked_body"].as_bool()), (Some(""), Some(true)));
+    }
+
+    /// "Merge all" had its session repair the last PR, and its reviewer reads the repair: the card the user
+    /// pressed stays, is the same one after, and no card comes of it for one that had none.
+    #[test]
+    fn a_pr_a_running_chain_still_has_to_merge_stays_on_its_card() {
+        let at = |head: &str, status: &str, sha: &str| Pr { head_sha: head.into(), review: Some(crate::reviews::Brief { status: status.into(), sha: sha.into(), ..Default::default() }), ..pr(7, "dev", "t1", "Shop", "passing") };
+        for held in [true, false] {
+            let mut b = Book::default();
+            let first = b.sync_merges(&[at("a1", "agreed", "a1")], MIN).fresh[0].clone();
+            b.in_chain = if held { vec!["o/app#7".into()] } else { vec![] };
+            let closed = b.sync_merges(&[at("a2", "reviewing", "a1")], 2 * MIN).closed.len();
+            let fresh = b.sync_merges(&[at("a2", "agreed", "a2")], 22 * MIN).fresh;
+            assert_eq!((closed, fresh.len(), b.open[0].id == first), if held { (0, 0, true) } else { (1, 1, false) });
+        }
+        let mut b = Book { in_chain: vec!["o/app#7".into()], ..Default::default() };
+        assert!(b.sync_merges(&[at("a2", "reviewing", "a1")], MIN).fresh.is_empty());
+        // Merged: over, as ever.
+        b.in_chain = vec![];
+        b.sync_merges(&[at("a1", "agreed", "a1")], 2 * MIN);
+        b.in_chain = vec!["o/app#7".into()];
+        assert_eq!(b.sync_merges(&[Pr { state: "merged".into(), ..at("a1", "agreed", "a1") }], 3 * MIN).closed.len(), 1);
     }
 
     #[test]
@@ -5110,6 +5345,40 @@ mod tests {
         assert!(b.space_over("Shop", true, 6 * MIN).closed.is_empty());
     }
 
+    /// A PR whose session is too busy to hear of its conflict, and has a card with the user: that card says so.
+    #[test]
+    fn a_sessions_own_card_says_what_its_pr_waits_for() {
+        let mut b = Book::default();
+        let raised = |b: &mut Book, at: &str, text: &str| b.raise(Raise { who: who(at), space: Some("Shop".into()), text: text.into(), ..Default::default() }, MIN).id;
+        let (own, other) = (raised(&mut b, "t1", "Tabs or a sidebar?"), raised(&mut b, "t2", "Which port?"));
+        let p = pr(88, "dev", "t1", "Shop", "passing");
+        b.sync_merges(std::slice::from_ref(&p), MIN);
+        assert_eq!((b.cards_of("t1"), b.cards_of("t2"), b.cards_of("t3")), (vec![own.clone()], vec![other.clone()], vec![]), "its merge card is none of its own");
+        let fix = crate::fixes::Fix { what: "conflicts".into(), to: "t1".into(), queued: Some(7), beside: Some(own.clone()), ..Default::default() };
+        let conflicts = Pr { mergeable: "conflicting".into(), fix: Some(fix), ..p.clone() };
+        b.sync_merges(&[conflicts.clone()], 2 * MIN);
+        let too = |b: &Book, id: &str| b.open.iter().find(|d| d.id == id).unwrap().view(false)["too"].clone();
+        assert_eq!((too(&b, &own), too(&b, &other)), (json!(["Its PR #88 has a conflict, too."]), json!([])));
+        assert!(!b.open.iter().any(|d| d.kind == Kind::Merge), "and there is no second card");
+        // What it says besides is nothing new of its own: a hold isn't ended by it.
+        let d = b.open.iter().find(|d| d.id == own).unwrap();
+        assert_eq!(d.update_since(&Decision { too: vec![], ..d.clone() }.seen()), None);
+        // Merged by somebody, or no longer in the way: gone from it.
+        b.sync_merges(&[Pr { state: "merged".into(), ..conflicts }], 3 * MIN);
+        assert_eq!(too(&b, &own), json!([]));
+        // One several sessions wait for is none of its own: "its PR" would say nothing there.
+        let both = b.raise_for(Raise { who: who("t6"), space: Some("Shop".into()), text: "Is the account's limit raised?".into(), ..Default::default() }, vec![Who::new("t7", "s-t7")], 3 * MIN).id;
+        assert!(b.open.iter().any(|d| d.id == both && d.sessions.len() == 2) && b.cards_of("t6").is_empty() && b.cards_of("t7").is_empty());
+        // On hold, or dismissed: set aside. Answered is neither.
+        assert!(!b.set_aside(&own));
+        b.hold(&own, "later", "mac", 4 * MIN).unwrap();
+        assert!(b.set_aside(&own) && b.cards_of("t1").is_empty());
+        b.unhold(&own, "", 5 * MIN).unwrap();
+        b.dismiss(&own, 6 * MIN).unwrap();
+        b.answered(&other, "4040", 6 * MIN);
+        assert_eq!((b.set_aside(&own), b.set_aside(&other), b.cards_of("t2").is_empty()), (true, false, true));
+    }
+
     #[test]
     fn a_dismissed_merge_stays_away_while_its_prs_wait() {
         let mut b = Book::default();
@@ -5121,6 +5390,37 @@ mod tests {
         let more = [prs[0].clone(), pr(90, "dev", "t1", "Shop", "passing")];
         assert_eq!(b.sync_merges(&more, 4 * MIN).fresh.len(), 1);
         assert_eq!(b.open[0].prs.iter().map(|p| p.number).collect::<Vec<_>>(), [90]);
+    }
+
+    /// A card of before an update that is over keeps its answers too, for when its session asks the same
+    /// again: they send their labels then. A dialog's and a raise's stay as they are, and so does all that
+    /// this tower kept itself.
+    #[test]
+    fn answers_kept_with_a_card_that_is_over_send_their_labels() {
+        let opt = |label: &str, choice: Value| Opt { label: label.into(), answers: json!([{ "tab": 0, "choice": choice }]), ..Default::default() };
+        let hidden = || vec![Opt { pick: true, ..opt("Paint the gate", json!({ "other": "Paint the gate, then the fence." })) }, opt("Not yet", json!({ "other": "Not yet." }))];
+        let card = |options: Vec<Opt>| Decision { kind: Kind::Question, turn_end: true, options, ..Default::default() };
+        let raised = Decision { kind: Kind::Choice, turn_end: false, options: vec![Opt { label: "Paint".into(), text: "Paint it blue.".into(), ..Default::default() }], ..Default::default() };
+        let dialog = Decision { turn_end: false, ..card(vec![opt("Yes", json!(0)), opt("Paint the gate", json!({ "other": "Paint both." }))]) };
+        let path = std::env::temp_dir().join(format!("tower-decisions-labels-{}.json", std::process::id()));
+        let kept = vec![raised, dialog];
+        // One in the session's own words, and one whose question a tower worded: the session never saw that.
+        let said = "The wood is dry. Please confirm how I paint the gate.";
+        let asks = |title: &str| Decision { title: title.into(), detail: said.into(), why: crate::questions::WAITS.into(), ..card(hidden()) };
+        let ours = vec![asks("Please confirm how I paint the gate."), asks("Blue for the gate?")];
+        let book = Book { closed: [ours, kept.clone()].concat(), ..Default::default() };
+        book.save(&path).unwrap();
+        assert_eq!(Book::load(&path), book, "its own file");
+        let mut older: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(older.as_object_mut().unwrap().remove("labels"), Some(json!(true)));
+        std::fs::write(&path, older.to_string()).unwrap();
+        let back = Book::load(&path);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(back.closed[2..], kept);
+        let sends = |i: usize| back.closed[i].options.iter().map(|o| (o.label.clone(), o.answers[0]["choice"]["other"].clone(), o.pick)).collect::<Vec<_>>();
+        let (gate, not) = ("Paint the gate".to_string(), "Not yet".to_string());
+        assert_eq!(sends(0), [(gate.clone(), json!("Paint the gate"), true), (not.clone(), json!("Not yet"), false)]);
+        assert_eq!(sends(1), [(gate, json!("Blue for the gate? Paint the gate"), true), (not, json!("Blue for the gate? Not yet"), false)]);
     }
 
     #[test]

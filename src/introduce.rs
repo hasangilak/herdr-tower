@@ -94,30 +94,31 @@ pub fn is_tower(name: &str) -> bool {
 /// in a space, and not the tower's. `listed` is its line in `hc ls` (the
 /// space and app as they are now); `full` its `hc get` (labels, its terminal's
 /// creation time), when known.
-pub fn member_of(listed: &Value, full: Option<&Value>) -> Option<Member> {
-    let t = full.unwrap_or(listed);
-    if listed["state"].as_str().is_some_and(|s| s != "live") {
+pub fn member_of(listed: &crate::hc::Row, full: Option<&Value>) -> Option<Member> {
+    let thin = listed.thin();
+    let t = full.unwrap_or(&thin);
+    if !listed.live {
         return None;
     }
     // Claude Code (on any account) and Codex, here or on another machine.
-    let app = crate::hc::agent_app(listed).or_else(|| listed["agent"].as_str().map(String::from)).or_else(|| crate::hc::agent_app(t))?;
+    let app = Some(listed.agent.clone()).filter(|a| !a.is_empty()).or_else(|| crate::hc::agent_app(t))?;
     if app != "claude-code" && app != "codex" {
         return None;
     }
-    let name = crate::hc::name(t).or_else(|| crate::hc::name(listed)).unwrap_or("").to_string();
+    let name = crate::hc::name(t).or(listed.name.as_deref()).unwrap_or("").to_string();
     // The tower's own, and a space's own brain, are never introduced as sessions.
-    if is_tower(&name) || crate::brain::brain_of(t).is_some() || crate::brain::brain_of(listed).is_some() {
+    if is_tower(&name) || crate::brain::brain_of(t).is_some() || crate::brain::brain_of(&thin).is_some() {
         return None;
     }
-    let place = listed["labels"]["where"].as_str().or_else(|| listed["where"].as_str()).or_else(|| t["labels"]["where"].as_str())?;
+    let place = Some(listed.place.as_str()).filter(|p| !p.is_empty()).or_else(|| t["labels"]["where"].as_str())?;
     let space = place.split(" / ").next().map(str::trim).filter(|s| !s.is_empty())?.to_string();
-    let folder = t["foreground"]["cwd"].as_str().or_else(|| t["cwd"].as_str()).or_else(|| listed["cwd"].as_str()).unwrap_or("").to_string();
+    let folder = t["foreground"]["cwd"].as_str().or_else(|| t["cwd"].as_str()).unwrap_or(&listed.cwd).to_string();
     // The tower's own folder (the brain) is never a member, whatever its name.
     if crate::brains::is_brain_folder(&folder) {
         return None;
     }
-    let address = listed["address"].as_str()?.to_string();
-    let machine = listed["machine"].as_str().map(String::from).or_else(|| address.split_once('/').map(|(m, _)| m.to_string()));
+    let address = listed.address.clone();
+    let machine = listed.machine.clone().or_else(|| address.split_once('/').map(|(m, _)| m.to_string()));
     let account = if app == "claude-code" && machine.is_none() { full.and_then(crate::accounts::of_terminal) } else { None };
     // The task it was started with (its command line's last word) told it the bug rule.
     let heard_rule = crate::daemon::typed::given_task(t).is_some_and(|g| told_rule(&g));
@@ -865,6 +866,7 @@ mod tests {
             }
             v
         };
+        let member_of = |listed: &Value, full: Option<&Value>| member_of(&crate::hc::row(listed.clone()), full);
         let a = member_of(&listed("t5", "claude-code", Some("B2C support / mediaroom"), Some("b2c-mediaroom")), None).unwrap();
         assert_eq!((a.space.as_str(), a.name.as_str(), a.folder.as_str()), ("B2C support", "b2c-mediaroom", "/w/app"));
         assert!(!a.heard_rule);
@@ -873,7 +875,7 @@ mod tests {
         let first = format!("Ship the coupon field.\n\nThat is the goal of the space \"B2C support\". {}When your part is done, say what you did and what is left.", BUG_RULE);
         let mut full = listed("t5", "claude-code", Some("B2C support / mediaroom"), Some("b2c-mediaroom"));
         full["argv"] = json!(["/bin/zsh", "-lic", "\"$@\"; exec \"$0\" -li", "/bin/zsh", "/w/bin/cca", "default", "-n", "b2c-mediaroom", first]);
-        assert!(member_of(&full, Some(&full)).unwrap().heard_rule);
+        assert!(member_of(&listed("t5", "claude-code", Some("Shop / menu"), None), Some(&full)).unwrap().heard_rule);
         // Codex is introduced too, and named so.
         let codex = member_of(&listed("t6", "codex", Some("B2C support / x"), None), None).unwrap();
         assert_eq!((codex.app.as_str(), codex.runs()), ("codex", "Codex".to_string()));

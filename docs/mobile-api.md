@@ -438,7 +438,7 @@ the Mac's mDNSResponder refused it).
 | `GET /v1/hello` | `{"api":1,"tower":"0.1.0","device":{"id","name"},"voice":"af_bella","phone_is_voice":bool,"audio_route":"phone"\|"mac","features":["quiet","acts","pairing","bonjour","reviews"],"bonjour":{…}\|null}` (`bonjour` as `GET /v1/network`). Use it to check a stored token, and to see what this tower has (`features`: see "Versioning"). |
 | `GET /v1/state` | The daemon's state (below). Also pushed on the event stream. |
 | `GET /v1/network` | `{"hosts": [Host], "network": {"range", "name", "lan": {"host", "port"} \| null} \| null, "magic_dns": string \| null, "tailscale": {…}, "bonjour": {"type", "name", "fp"} \| null}`: where the tower can be reached now (every address as the pairing lists them, the network, the MagicDNS name while the tailnet is listened on, Tailscale as in the state, and how Bonjour finds it on this network: see "Finding the Mac by Bonjour"). The same as the `hosts` event. |
-| `GET /v1/agents?all=1` | `tower agents --json`: `{"agents":[…],"unreachable":[…]}`; each agent has `address, account, machine, name, spoken, agent, status, doing, title, folder, where`. `all=1` adds plain shells. Slow-ish (asks Herdr, and other machines). |
+| `GET /v1/agents?all=1` | `tower agents --json`: `{"agents":[…],"unreachable":[…]}`; each agent has `address, account, machine, name, spoken, agent, status, doing, title, folder, where` (of another machine's only its folder is known: `spoken` is that, `doing` and `title` are null, `name` mostly). `all=1` adds plain shells. Slow-ish (asks Herdr, and other machines). |
 | `GET /v1/spaces` | `tower spaces --json`: `{"focus": name or null, "spaces":[{"space","focus","follow","mute","agenda","goal","done_when","standing","state","report","quiet_since_ms","ready_since_ms","closed_ms","archived","unread","unread_asked","unread_needs_you","running_jobs","sessions":[{"address","name","status","account"}],"last_activity_ms"}]}`. `goal` is the same as `agenda`; `state` is the space's as a mission (`open`, `quiet`, `ready`, `closed`: docs/quiet-tower.md, step 5 and 8); a space quiet for a day, or closed, is left out. `unread`: held news not yet read; of it, `unread_asked`: reports on work the user asked for (a watch's or a job's), `unread_needs_you`: someone there blocked on or waiting for the user. Show a space with either above 0 as needing a look (the panel marks it amber). |
 | `GET /v1/jobs?status=open\|finished\|all&session=t3&limit=50` | `{"jobs":[{"job","session","name","space","account","status","asked","summary","started_ms","updated_ms"}]}`, newest first. `status`: `working`, `blocked`, `done`, `failed`, `error`, `exited`. |
 | `GET /v1/history?limit=100&session=t3&kind=summary,answer&space=B2C%20support&before_ms=…` | `{"entries":[…]}`, oldest first, the latest `limit`. Page back with `before_ms` = the first entry's `at`. Summaries are `kind=summary`. `space` keeps one space's entries (its whole name, any case): with it, this is that space's Record. |
@@ -556,7 +556,7 @@ each have their own call and their own event (`GET /v1/decisions`,
 | `PUT /v1/device/audio` | `{"route": "phone"\|"mac"}` | Sets it (kept in the Mac's devices.json, so it survives restarts). `400 bad_route`. Also in `hello` and the state as `audio_route`. |
 | `GET /v1/audio?after=<id>` | | `{"clips": [{"id","kind","text","ms","url","at_ms"}]}`: clips meant for this phone (its own and the voice's) from the last 15 minutes, after clip `after`: what it missed while no stream was open. Empty while the tower is muted. |
 | `POST /v1/hush` | | Stops speaking now, and drops what's queued (the phone gets `hush`). |
-| `GET /v1/queue` | | `{"items": [{"id","session","name","text","at_ms","tries","parked"?,"parked_ms"?,"after"?}]}`: instructions the send queue holds for busy sessions (`tower queue`), oldest first. `parked` says why one won't go on its own (`gone`, `replaced`, `after-cancelled`, `start-failed`), since `parked_ms`; one parked for a week leaves the list (kept aside as expired; `tower queue retarget` still sends it). Each agent in the state also has `folder`, `queued` (how many wait for it) and `waiting`: what waits for it, in order, `[{"id","text","from"?,"note"?,"parked"?,"checking"?}]` (`from`: another session's name; `note`: an introduction; `checking`: held while what the user typed in that session is checked against it). A message the user's own words in that session already cover is not sent (the history has a `queue` entry with status `not-sent`). |
+| `GET /v1/queue` | | `{"items": [{"id","session","name","text","at_ms","tries","parked"?,"parked_ms"?,"after"?}]}`: instructions the send queue holds for busy sessions (`tower queue`), oldest first. `parked` says why one won't go on its own (`gone`, `replaced`, `after-cancelled`, `start-failed`, `not-taken`: typed three times and never reached its session), since `parked_ms`; one parked for a week leaves the list (kept aside as expired; `tower queue retarget` still sends it). Each agent in the state also has `folder`, `queued` (how many wait for it) and `waiting`: what waits for it, in order, `[{"id","text","from"?,"note"?,"parked"?,"checking"?}]` (`from`: another session's name; `note`: an introduction; `checking`: held while what the user typed in that session is checked against it). A message the user's own words in that session already cover is not sent (the history has a `queue` entry with status `not-sent`). |
 | `GET /v1/mute` | | `{"muted": bool}`: the tower-wide mute (`tower mute`). The state has it too (`muted`). |
 | `POST /v1/mute` | `{"muted": true}` | Mutes the tower (or unmutes it with `false`): it stops talking now (the phones get `hush`), the clips waiting to be fetched are dropped, and it says nothing on the Mac or any phone until unmuted. Text, chat and questions go on. Kept across restarts. |
 | `POST /v1/mode` | `{"mode": "ptt"\|"handsfree"\|"off"}` | The Mac microphone's mode. |
@@ -564,8 +564,8 @@ each have their own call and their own event (`GET /v1/decisions`,
 | `DELETE /v1/questions/{id}` | | Dismisses it (a text question that isn't one, or one the user answers in the terminal). |
 | `PUT /v1/questions-policy` | `{"policy": "normal"\|"keep-moving"\|"ask-everything"}` | Saved in the Mac's config. |
 | `POST /v1/prs/{owner}/{repo}/{number}/confirm` | `{}` | Step one of a merge: GitHub is asked again, and the answer says what merging would do: `{"token","expires_ms","pr":{…},"method":"merge"\|"squash"\|"rebase","can":bool,"blocked":null\|"why","needs_override":null\|"what fails","warnings":["…"]}`. Show it to the user; the token is for this phone, this PR and its head commit as shown, for two minutes, once. `404 no_pr`, `503 github`. |
-| `POST /v1/prs/{owner}/{repo}/{number}/merge` | `{"token":"…"}` or `{"token":"…","override":true}` | Step two: merges with the repo's default method, pinned to the commit confirmed, never forced. `override: true` only after the user said a second time that the failing checks are unrelated. `200 {"merged":true,"pr":{…}}`; `403 bad_token` (missing, used, another PR or device, expired: confirm again); `409 {"error":{"code":"blocked"\|"needs_override"\|"changed"\|"merge_failed","message":"…"}}` (`changed`: new commits since the confirmation; `merge_failed`: GitHub refused, e.g. a required review). The token is used up either way. |
-| `POST /v1/prs/{owner}/{repo}/{number}/resolve` | `{}` | "Resolve conflicts" on the merge sheet of a PR that conflicts with its base (or is behind it, when the repo wants branches up to date), or "Have it repaired" for a check that really ran and failed on a branch that isn't `dev` or `main` itself (then the session is told the check and the lines that failed, and `line` reads "Being repaired by <session>: its failed check CI / lint."): its own session (else another of its space in its repo, for a failed check only one that is free and neither a reviewer nor a planner; else one started in the space's worktree of the repo) is asked through the queue to merge the latest base into its branch, resolve the conflicts, re-run its checks and push. It never merges: once GitHub says the PR merges cleanly, it is the user's to merge again, on its merge card as before. A fresh try even after one came back to the user (`fix.back`). `200 {"asked":true\|false,"line":"Being fixed by <session>: resolving its conflicts with dev.","fix":{…},"pr":{…}}` (`asked: false`: a session is on it already, or one is being asked, nothing sent twice); `409 not_resolvable` (no conflicts GitHub knows of, not open, a "Merge all" chain is merging it, or nobody could be asked: `message` says which). Show the button when the PR's `mergeable` is `conflicting` (or `merge_state` is `behind`: "Bring up to date") and no session is on it (`fix` absent, or `fix.back` set); while `fix` is set without `back`, show its `line` instead. While somebody is being asked (starting a session takes up to three minutes) `fix` is there with an empty `to` and `asking`, and the line reads "A session is being asked to resolve its conflicts with dev."; if nobody could be asked, `fix.back` says so and the button is back. Towers with it list `resolve` in `features`. |
+| `POST /v1/prs/{owner}/{repo}/{number}/merge` | `{"token":"…"}` or `{"token":"…","override":true}` | Step two: merges with the repo's default method, pinned to the commit and the base confirmed, never forced. `override: true` only after the user said a second time that the failing checks are unrelated. `200 {"merged":true,"pr":{…}}`; `403 bad_token` (missing, used, another PR or device, expired: confirm again); `409 {"error":{"code":"blocked"\|"needs_override"\|"changed"\|"merge_failed","message":"…"}}` (`changed`: new commits, or another base, since the confirmation; `merge_failed`: GitHub refused, e.g. a required review). The token is used up either way. |
+| `POST /v1/prs/{owner}/{repo}/{number}/resolve` | `{}` | "Resolve conflicts" on the merge sheet of a PR that conflicts with its base (or is behind it, when the repo wants branches up to date), or "Have it repaired" for a check that really ran and failed on a branch that isn't `dev` or `main` itself (then the session is told the check and the lines that failed, and `line` reads "Being repaired by <session>: its failed check CI / lint."): its own session (else another of its space in its repo that is free and neither a reviewer nor a planner; else one started in the space's worktree of the repo) is asked through the queue to merge the latest base into its branch, resolve the conflicts, re-run its checks and push. It never merges: once GitHub says the PR merges cleanly, it is the user's to merge again, on its merge card as before. A fresh try even after one came back to the user (`fix.back`). `200 {"asked":true\|false,"line":"Being fixed by <session>: resolving its conflicts with dev.","fix":{…},"pr":{…}}` (`asked: false`: a session is on it already, or one is being asked, nothing sent twice); `409 not_resolvable` (no conflicts GitHub knows of, not open, a "Merge all" chain is merging it, or nobody could be asked: `message` says which). Show the button when the PR's `mergeable` is `conflicting` (or `merge_state` is `behind`: "Bring up to date") and no session is on it (`fix` absent, or `fix.back` set); while `fix` is set without `back`, show its `line` instead. While somebody is being asked (starting a session takes up to three minutes) `fix` is there with an empty `to` and `asking`, and the line reads "A session is being asked to resolve its conflicts with dev."; if nobody could be asked, `fix.back` says so and the button is back. Its session not there just now: `fix` has an empty `to` and `gone_ms`, and the line says that it is looked for again, for three minutes at most. Its session too busy to read the message for an hour: `fix.back` is "its session is busy and hasn't read it yet" with `fix.queued` still set; a press takes the message back and asks another one (`asked: false`: it is reading it that moment), and `back` goes by itself once it is read. Until then the line reads "<session> is asked to resolve its conflicts with dev once its turn is over."; is `fix.beside` set (a decision's id), that decision says it in its `too`, and the PR is on no merge card. Towers with it list `resolve` in `features`. |
 | `POST /v1/questions/{id}/interpret` | `{"tab":0,"text":"the second one"}` | `{"tab","choice":{"options":[1],"other":null}}`: a spoken answer as a choice, to show before sending. |
 | `POST /v1/questions/{id}/voice?tab=N` | a WAV take | `{"tab","heard","choice"}`: transcribed by the Mac's Whisper, then as `interpret`. |
 | `PATCH /v1/device` (or `PUT`) | `{"name": "Work phone"}` | Renames this phone (as Settings > Phone and `tower phone rename` do). `200 {"device": {"id", "name"}}`; `400 bad_name` (empty). |
@@ -1201,7 +1201,7 @@ of one repo waiting for a merge in one space are one decision.
   "options": [
     {"label": "Tabs", "why": "matches the mock", "pick": true},
     {"label": "A sidebar", "why": "more room for later sections", "pick": false}
-  ],
+  ],                                 // an answer that sends other words than its label has them in "text": the same label with another text is another answer
   "pick": "Tabs",                    // the tower's pick (an option's label), or null
   "prs": [],                         // a merge's PRs, in the order to merge them
   "question_id": null,               // a question's or a permission's question set
@@ -1213,7 +1213,8 @@ of one repo waiting for a merge in one space are one decision.
   "muted": false,
   "hold": null,                      // on hold: {"reason", "by", "since_ms", "until_prs"} (see "On hold")
   "back": null,                      // back from hold: {"why", "at_ms"}
-  "notes": []                        // a merge's: what the user asked to add to its PRs, as sent, oldest first: {"text", "prs", "to", "by", "at_ms"}
+  "notes": [],                       // a merge's: what the user asked to add to its PRs, as sent, oldest first: {"text", "prs", "to", "by", "at_ms"}
+  "too": []                          // what else waits for its session, a line each ("Its PR #12 has a conflict, too."): show them over the card, like `back`; they ring nothing
 }
 ```
 
@@ -1582,6 +1583,7 @@ it so. The card is `open` then, and `again` says who did it and with which words
   "answer": "Yes, on two phones.",  // "" while it waits
   "by": "the tower",                // who answered: "the tower", or a session's name; "" while it waits
   "answered_ms": 1794171290000      // null while it waits
+  // "unreached": "…"               // only while no tower could be reached with it: why, as a sentence
 }]
 ```
 
@@ -1590,7 +1592,10 @@ show as it stands, "Waiting for the answer to …", then "You asked …: …" (w
 more than one question a line each, with its number: keep the line breaks; all
 that still wait are there, and the newest answer). An
 answer comes with a new `again.at_ms`, the same as its `answered_ms`, in the
-same event; a card's answers can come in any order. Better
+same event; a card's answers can come in any order. When no tower could be
+reached, `again` says so with a time that is no question's and no answer's; go
+by `unreached`, not by that time: it goes with the answer, or once a tower has
+the question after all. Better
 is to show `asked_back` as a short exchange above the choices. When `answer`
 appears, notify it once: the user asked for it. The question going out isn't
 news. Don't say "answered" for a reply with `"reading": true`; it isn't known
@@ -1909,7 +1914,8 @@ It ends the sessions the act opened and removes the worktrees it made for
 them (each only when nothing in it would be lost), or closes the space it
 made when nothing else is in it. With `{"force": true}` the sessions are
 ended although work would be lost; a worktree with changes is still kept,
-and named in `kept_worktrees` and in `closing`. The call answers when it is
+and so is one somebody still works in ("web (t9) still works in it"): both
+are named in `kept_worktrees` and in `closing`. The call answers when it is
 done (a few seconds: it waits for the sessions' programs to end). A launch
 the phone started names its act in the action's receipt (`receipt.act`).
 
@@ -2188,6 +2194,26 @@ stream's `hello` event). A tower from before there were features sends no
 | `validation` | A predicted PR's `checks` and `edge_cases` (`plan.prs`), and `validation` on a PR (wherever `score` is), with the missing checks among a merge's `warnings` |
 | `scores` | Review scores: `score` and `auto` on a PR (wherever `review` is), a plan's predicted PRs (`plan.prs`), `auto_merge` in the state, `merged_by: "tower"`, and a PR that needs review among a merge's `warnings` |
 | `quiet` | Everything under "The Quiet Tower": the `/v1/decisions`, `/v1/missions`, `/v1/spaces/{space}/…`, `/v1/thread`, `/v1/setups`, `/v1/launch`, `/v1/actions`, `/v1/tell` and `/v1/model` calls; `space` on `POST /v1/ask`, on chat messages, and as a filter of `/v1/history` and `/v1/chat`; the `decisions`, `missions`, `thread` and `action` events; `decisions_count`, `tell_level`, `brain_model` and `brains` in the state |
+
+**Several PRs at one press.** No tower takes this from a phone yet: an app
+merges one PR after another, each on a sheet of its own. What is agreed for
+when one does, under the feature `merge_chain_shown`:
+
+```json
+POST /v1/decisions/{id}/merge-all
+{"prs": ["acme/shop#57", "acme/shop#58"],
+ "shown": {"acme/shop#57": {"head": "<sha>", "base": "dev"},
+           "acme/shop#58": {"head": "<sha>", "base": "dev"}},
+ "shown_ms": 2100}
+```
+
+`prs` are the ones to merge, in order; `shown` says of every PR that was on
+the card which head commit and base the app showed the user (as on the Mac:
+"Merge all" in quiet-tower.md). A press without it is refused whole. One
+whose `head` or `base` is empty wasn't known to the app: it counts as not
+seen, isn't merged, and stays on the card with those after it. The older
+name `merge_chain` is never in `features`: apps that know it send no
+`shown`, and would show a button that is always refused.
 
 Both ways round:
 

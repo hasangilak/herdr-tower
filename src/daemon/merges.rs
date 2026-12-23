@@ -20,10 +20,15 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
+use super::decisions::Decisions;
+use super::fixes::Hands;
 use super::sendq::SendQueue;
 use super::state::{Shared, lock};
-use crate::merges::{self, Chain, Tick};
-use crate::prs::{Pr, Prs, Refusal};
+use crate::fixes::Fix;
+use crate::impact::{self, FileDiff, Impact};
+use crate::merges::{self, Brings, Chain, Shown, Tick};
+use crate::prs::{Merging, Pr, Prs, Refusal};
+use crate::prscore;
 
 /// Chains that ended stay in the state this long (the card says how it ended).
 const KEEP_OVER_MS: u64 = 10 * 60_000;
@@ -34,6 +39,7 @@ pub struct Merges {
     shared: Shared,
     prs: Prs,
     sendq: SendQueue,
+    decisions: Decisions,
 }
 
 static RUNNING: OnceLock<Merges> = OnceLock::new();
@@ -42,20 +48,30 @@ pub fn get() -> Option<&'static Merges> {
     RUNNING.get()
 }
 
+/// What a "Merge all N" names.
+pub struct Press<'a> {
+    /// The PRs to merge, in order.
+    pub prs: &'a [String],
+    /// What the card showed of each of its PRs, these and any other.
+    pub shown: &'a Shown,
+    /// The PRs on the card by now.
+    pub now: Vec<String>,
+}
+
 impl Merges {
-    pub fn new(shared: Shared, prs: Prs, sendq: SendQueue) -> Merges {
-        Merges { chains: Arc::default(), shared, prs, sendq }
+    pub fn new(shared: Shared, prs: Prs, sendq: SendQueue, decisions: Decisions) -> Merges {
+        Merges { chains: Arc::default(), shared, prs, sendq, decisions }
     }
 
     pub fn start(&self) {
         let _ = RUNNING.set(self.clone());
     }
 
-    /// `start` (the PRs `prs`, in order, of the merge card `card`, as `by`
-    /// confirmed them), `stop` (`id`: nothing more is merged), `list`.
-    pub fn request(&self, action: &str, id: &str, card: &str, prs: &[String], by: &str) -> Result<Value> {
+    /// `start` (what `press` names of the merge card `card`, as `by`
+    /// confirmed it), `stop` (`id`: nothing more is merged), `list`.
+    pub fn request(&self, action: &str, id: &str, card: &str, press: &Press, by: &str) -> Result<Value> {
         match action {
-            "start" => self.begin(card, prs, by),
+            "start" => self.begin(card, press, by),
             "stop" => {
                 let mut l = lock(&self.chains);
                 let Some(c) = l.iter_mut().find(|c| c.id == id || (!card.is_empty() && c.card == card && !c.over())) else { bail!("no merge chain {id}") };
@@ -77,7 +93,17 @@ impl Merges {
         lock(&self.chains).iter().any(|c| !c.over() && c.links.iter().any(|l| l.key == key && !l.step.done()))
     }
 
-    fn begin(&self, card: &str, keys: &[String], by: &str) -> Result<Value> {
+    /// The PRs running chains still have to merge.
+    pub fn holding(&self) -> Vec<String> {
+        lock(&self.chains).iter().filter(|c| !c.over()).flat_map(|c| c.links.iter().filter(|l| !l.step.done()).map(|l| l.key.clone())).collect()
+    }
+
+    fn world(&self) -> Real {
+        Real { prs: self.prs.clone(), sendq: self.sendq.clone(), chains: self.chains.clone(), decisions: self.decisions.clone() }
+    }
+
+    fn begin(&self, card: &str, press: &Press, by: &str) -> Result<Value> {
+        let keys = press.prs;
         if keys.is_empty() {
             bail!("no pull requests to merge");
         }
@@ -87,7 +113,23 @@ impl Merges {
             if !pr.open() {
                 bail!("{k} isn't open");
             }
+            if !press.shown.contains_key(k) {
+                bail!("Not merged: this press doesn't say which commits its card showed. Look at the card again, then press once more.");
+            }
             prs.push(pr);
+        }
+        // Each as GitHub has it at the press, which the store may not know yet.
+        let mut unseen = vec![];
+        for ((k, pr), known) in keys.iter().zip(self.look_at(keys)).zip(&mut prs) {
+            let pr = pr.map_err(|e| {
+                eprintln!("[merges] {card}: not started, {k} couldn't be looked at: {e:#}");
+                anyhow::anyhow!("Not merged: GitHub couldn't be asked about {} just now. Press once more in a moment.", number(k))
+            })?;
+            known.head = pr.head.clone();
+            unseen.push(if pr.open() { merges::unseen(&press.shown[k], &pr).unwrap_or_default() } else { String::new() });
+        }
+        if !unseen[0].is_empty() {
+            bail!("Not merged: {} {}. Look at the card again.", number(&keys[0]), unseen[0]);
         }
         let now = crate::history::now_ms();
         let chain = {
@@ -97,7 +139,13 @@ impl Merges {
             }
             l.retain(|c| !c.over() || now.saturating_sub(c.started_ms) < KEEP_OVER_MS * 6);
             let id = format!("m{:x}", now & 0xffff_ffff);
-            let chain = Chain::new(&id, card, prs[0].space.clone(), by, &prs, now);
+            let mut chain = Chain::new(&id, card, prs[0].space.clone(), by, &prs, now);
+            for (l, u) in chain.links.iter_mut().zip(&unseen) {
+                l.unseen = u.clone();
+                l.base = press.shown[&l.key].base.clone();
+                l.seen = press.shown[&l.key].head.clone();
+                l.agreed = prs.iter().any(|p| p.key() == l.key && p.review.as_ref().is_some_and(|r| r.agreed_at(&l.seen)));
+            }
             l.push(chain.clone());
             chain
         };
@@ -105,13 +153,35 @@ impl Merges {
         self.publish();
         let (me, id) = (self.clone(), chain.id.clone());
         thread::Builder::new().name(format!("merge {id}")).spawn(move || me.run(&id)).context("starting the merge chain")?;
-        Ok(view(&chain))
+        let mut v = view(&chain);
+        v["says"] = says(press, &unseen).into();
+        Ok(v)
+    }
+
+    /// These PRs as GitHub has them now, a few asked at once. All of it ends
+    /// before the window stops waiting for its answer (`protocol::wait_for`):
+    /// a chain never starts after it has said that nothing came of the press.
+    fn look_at(&self, keys: &[String]) -> Vec<Result<Pr>> {
+        let from = std::time::Instant::now();
+        let world = self.world();
+        let ask = |k: &String| merges::World::look(&world, k);
+        keys.chunks(6)
+            .flat_map(|some| {
+                if from.elapsed() > SLOW {
+                    return some.iter().map(|_| Err(anyhow::anyhow!("GitHub answers too slowly"))).collect();
+                }
+                thread::scope(|s| {
+                    let asked: Vec<_> = some.iter().map(|k| s.spawn(move || ask(k))).collect();
+                    asked.into_iter().map(|a| a.join().unwrap_or_else(|_| bail!("the look at it broke off"))).collect::<Vec<_>>()
+                })
+            })
+            .collect()
     }
 
     /// Runs chain `id` to its end. Each look is made on a copy, so the
     /// state stays readable while GitHub is asked.
     fn run(&self, id: &str) {
-        let world = Real { prs: self.prs.clone(), sendq: self.sendq.clone() };
+        let world = self.world();
         loop {
             let Some(mut chain) = lock(&self.chains).iter().find(|c| c.id == id).cloned() else { return };
             let tick = merges::tick(&mut chain, &world, crate::history::now_ms());
@@ -143,6 +213,32 @@ impl Merges {
     }
 }
 
+/// No more PRs are looked at for a press after this long; those under way take
+/// `prs::ASK_LIMIT` at most. Both together stay under `protocol::wait_for`.
+const SLOW: Duration = if cfg!(test) { Duration::from_millis(300) } else { Duration::from_secs(10) };
+
+/// "#57", of `acme/shop#57`.
+fn number(key: &str) -> String {
+    format!("#{}", key.rsplit('#').next().unwrap_or(key))
+}
+
+/// What of a card a chain leaves on it, for the answer to its press: the first
+/// PR the user hadn't seen so with what comes after it, and what came since.
+fn says(press: &Press, unseen: &[String]) -> String {
+    let and = |l: &[String]| l.iter().map(|k| number(k)).collect::<Vec<_>>().join(" and ");
+    let mut out = vec![];
+    if let Some(i) = unseen.iter().position(|u| !u.is_empty()) {
+        let after = &press.prs[i + 1..];
+        let with = if after.is_empty() { String::new() } else { format!(", and {} after it", and(after)) };
+        out.push(format!("{} {}: it stays on the card for you{with}.", number(&press.prs[i]), unseen[i]));
+    }
+    let came: Vec<String> = press.now.iter().filter(|k| !press.shown.contains_key(*k)).cloned().collect();
+    if !came.is_empty() {
+        out.push(format!("{} came to the card since: {} there for you.", and(&came), if came.len() == 1 { "it waits" } else { "they wait" }));
+    }
+    out.join(" ")
+}
+
 fn view(c: &Chain) -> Value {
     let mut v = serde_json::to_value(c).unwrap_or_default();
     v["over"] = c.over().into();
@@ -152,10 +248,50 @@ fn view(c: &Chain) -> Value {
     v
 }
 
+/// What merging `pr` changes `now` that it didn't when it was `seen`: files
+/// of a guarded kind (where they are and where they were) and breaks, in the words of a score. One nobody `asked`
+/// for may not change a guarded file the card showed either. What the
+/// `others` of its stack showed counts as shown too, but only just so.
+fn brings(pr: &Pr, asked: bool, seen: Vec<FileDiff>, others: Vec<FileDiff>, now: &Merging, roots: &[std::path::PathBuf]) -> Brings {
+    let just_so = |f: &FileDiff| seen.iter().chain(&others).any(|s| impact::same(s, f));
+    if now.files.iter().all(just_so) && seen.iter().all(|s| now.files.iter().any(|f| f.path == s.path)) {
+        return Brings::Same;
+    }
+    let known = |f: &FileDiff| just_so(f) || (asked && seen.iter().any(|s| s.path == f.path));
+    // (One that moved: where it was, too, as `Merging::paths`.)
+    let files: Vec<String> = now.files.iter().filter(|f| !known(f)).flat_map(|f| std::iter::once(&f.path).chain(&f.was)).cloned().collect();
+    // (Checked by building what uses it, at this very commit: no break.)
+    let clean = pr.impact.iter().flat_map(|i| &i.reports).any(|r| r.verdict == "clean" && r.sha == now.head);
+    let mut breaks = if clean { Impact::default() } else { impact::of_pr(&pr.repo, now, roots) };
+    if breaks.breaks() {
+        let shown = seen.iter().chain(&others).cloned().collect();
+        let before = impact::of_pr(&pr.repo, &Merging { files: shown, ..Default::default() }, roots);
+        breaks.dependents.retain(|d| !before.dependents.iter().any(|b| (&b.repo, &b.uses) == (&d.repo, &d.uses)));
+    }
+    let new = prscore::union(&prscore::real_score("", &files), &breaks.score());
+    if new.needs_review { Brings::New(new.reason().to_string()) } else { Brings::Changed }
+}
+
 /// GitHub and the tower, for real.
 struct Real {
     prs: Prs,
     sendq: SendQueue,
+    chains: Arc<Mutex<Vec<Chain>>>,
+    decisions: Decisions,
+}
+
+impl Real {
+    /// The queue and the cards, as `daemon::fixes` asks them.
+    fn hands(&self) -> super::fixes::Real {
+        super::fixes::Real { sendq: self.sendq.clone(), gh: self.prs.gh().to_path_buf(), decisions: self.decisions.clone() }
+    }
+
+    /// What `link` changed as the card showed it: from the PR it is stacked on
+    /// there, else from its own base (`base`: the commit that is now, when known).
+    fn showed(&self, chain: &Chain, link: &merges::Link, repo: &str, base: Option<&str>) -> Result<Vec<FileDiff>> {
+        let from = merges::below(chain, &link.base).map(|l| l.seen.as_str()).filter(|s| !s.is_empty()).or(base).unwrap_or(&link.base);
+        crate::prs::fetch_changes(self.prs.gh(), repo, from, link.known())
+    }
 }
 
 impl merges::World for Real {
@@ -166,9 +302,46 @@ impl merges::World for Real {
         Ok(pr)
     }
 
+    fn brings(&self, chain: &Chain, link: &merges::Link, pr: &Pr) -> Result<Brings> {
+        let now = crate::prs::fetch_merging(self.prs.gh(), &pr.repo, pr.number)?;
+        if now.head != pr.head_sha {
+            bail!("a new commit ({}) came meanwhile", now.head);
+        }
+        let seen = self.showed(chain, link, &pr.repo, Some(&now.base))?;
+        // (Tests never search the user's checkouts.)
+        let roots = if cfg!(test) { vec![] } else { impact::roots() };
+        let of = |seen, others| brings(pr, link.fix.is_some(), seen, others, &now, &roots);
+        let rest: Vec<&merges::Link> = merges::stack(chain, link).into_iter().filter(|l| !l.seen.is_empty()).collect();
+        // (What the others showed is asked for only when it could matter.)
+        match of(seen.clone(), vec![]) {
+            Brings::Same => Ok(Brings::Same),
+            Brings::Changed if pr.review.as_ref().is_none_or(|r| r.agreed_at(&pr.head_sha)) => Ok(Brings::Changed),
+            alone if rest.is_empty() => Ok(alone),
+            _ => {
+                let mut others = vec![];
+                for l in rest {
+                    others.extend(self.showed(chain, l, &pr.repo, None)?);
+                }
+                Ok(of(seen, others))
+            }
+        }
+    }
+
+    fn parent(&self, pr: &Pr, sha: &str) -> Result<String> {
+        crate::prs::parent(self.prs.gh(), &pr.repo, sha)
+    }
+
+    fn landed_in(&self, pr: &Pr, under: &merges::Link) -> Result<Option<String>> {
+        crate::prs::landed(self.prs.gh(), &pr.repo, &pr.base, under.number, pr.merged_ms)
+    }
+
+    fn stopped(&self, chain: &Chain) -> bool {
+        lock(&self.chains).iter().any(|c| c.id == chain.id && c.stopped)
+    }
+
     fn merge(&self, pr: &Pr, sha: &str) -> Result<Pr, Refusal> {
         eprintln!("[merges] merging {} at {sha}", pr.key());
-        crate::prs::merge(self.prs.gh(), &pr.repo, pr.number, sha, false)
+        crate::prs::merge(self.prs.gh(), &pr.repo, pr.number, sha, &pr.base, false)
     }
 
     fn update_branch(&self, pr: &Pr) -> Result<()> {
@@ -176,13 +349,57 @@ impl merges::World for Real {
         crate::prs::update_branch(self.prs.gh(), &pr.repo, pr.number)
     }
 
-    fn ask(&self, pr: &Pr, text: &str) -> Result<()> {
+    fn left_over(&self, id: u64) -> bool {
+        super::fixes::left_over(&self.sendq, id)
+    }
+
+    fn waits(&self, id: u64) -> bool {
+        self.hands().waits(id)
+    }
+
+    fn going_in(&self, id: u64) -> bool {
+        self.hands().going_in(id)
+    }
+
+    fn hand_over(&self, link: &merges::Link, pr: &Pr, now: u64) {
+        let f = Fix {
+            what: link.fix.clone().unwrap_or_default(),
+            to: link.to.clone(),
+            to_name: pr.name.clone(),
+            head_asked: link.head_asked.clone(),
+            asked_ms: link.since_ms,
+            tries: 1,
+            queued: link.queued,
+            ..Default::default()
+        };
+        super::fixes::hand_over(&self.prs, &self.hands(), &link.key, f, now);
+    }
+
+    fn withdraw(&self, id: u64) {
+        // (One that was asked before the user pressed: nobody has that fix any more.)
+        for p in self.prs.list().iter().filter(|p| p.fix.as_ref().is_some_and(|f| f.queued == Some(id))) {
+            self.prs.swap_fix(&p.key(), &p.fix, None);
+        }
+        if self.sendq.cancel(id).is_ok() {
+            eprintln!("[merges] #{id} is taken back: nobody had read it");
+        }
+    }
+
+    fn ended(&self, pr: &Pr) -> bool {
+        super::fixes::ended(&pr.session)
+    }
+
+    fn ask(&self, pr: &Pr, text: &str) -> Result<Option<u64>> {
         if pr.session.is_empty() || !crate::hc::is_live(&pr.session) {
             bail!("its session isn't running");
         }
-        self.sendq.add(&pr.session, text, &[])?;
+        // Asked already, before the user pressed, and it hasn't read that yet: once is enough.
+        if let Some(id) = self.prs.get(&pr.key()).and_then(|p| p.fix).filter(|f| f.to == pr.session).and_then(|f| f.queued).filter(|id| self.waits(*id)) {
+            return Ok(Some(id));
+        }
+        let (added, ..) = self.sendq.add(&pr.session, text, &[])?;
         eprintln!("[merges] {}: its session ({}) is asked to fix it", pr.key(), pr.session);
-        Ok(())
+        Ok(super::fixes::waiting(added))
     }
 
     fn landed(&self, pr: &Pr, by: &str) {
@@ -194,12 +411,13 @@ impl merges::World for Real {
 
     fn back(&self, chain: &Chain, pr: &Pr, why: &str) {
         let merged: Vec<String> = chain.links.iter().filter(|l| l.step == merges::Step::Merged).map(|l| format!("#{}", l.number)).collect();
-        let left: Vec<String> = chain.links.iter().filter(|l| !l.step.done()).map(|l| format!("#{}", l.number)).collect();
+        // (One somebody merged is no longer on it.)
+        let left: Vec<String> = chain.links.iter().filter(|l| !l.step.done() && !(l.number == pr.number && pr.state == "merged")).map(|l| format!("#{}", l.number)).collect();
         let text = format!(
-            "Merging in order stopped at #{}: {why}.{} Left on the card for you: {}.",
+            "Merging in order stopped at #{}: {why}.{}{}",
             pr.number,
             if merged.is_empty() { String::new() } else { format!(" Merged before it: {}.", merged.join(", ")) },
-            left.join(", ")
+            if left.is_empty() { String::new() } else { format!(" Left on the card for you: {}.", left.join(", ")) }
         );
         eprintln!("[merges] {}: back to the user: {why}", chain.id);
         if !cfg!(test) {
@@ -214,6 +432,10 @@ mod tests {
     use super::*;
     use crate::merges::{Step, World};
 
+    fn shared() -> Shared {
+        Shared::new(super::super::state::State::new("ptt", "test", "test"))
+    }
+
     /// A `gh` that plays a script: each `pr view` of a PR answers its next
     /// look (the last one stays); `pr merge` makes it merged; `pr
     /// update-branch` moves it on to its looks after the update.
@@ -223,21 +445,49 @@ mod tests {
         std::fs::write(
             &script,
             r#"#!/usr/bin/python3 -I
-import json, os, sys
+import fcntl, json, os, sys, time
 d = os.path.dirname(os.path.abspath(__file__))
 a = sys.argv[1:]
 open(os.path.join(d, "calls.log"), "a").write(" ".join(a) + "\n")
 sc = json.load(open(os.path.join(d, "scenario.json")))
 stp = os.path.join(d, "state.json")
+if os.path.exists(os.path.join(os.path.dirname(stp), "slow")): time.sleep(0.4)
+# (Several are asked at once: one after the other from here, none forgets what another noted.)
+turn = open(stp + ".lock", "w"); fcntl.flock(turn, fcntl.LOCK_EX)
 st = json.load(open(stp)) if os.path.exists(stp) else {}
-def save(): json.dump(st, open(stp, "w"))
+def save():
+    with open(stp, "w") as f: json.dump(st, f)
 if a[:2] == ["repo", "view"]:
     print('{"viewerDefaultMergeMethod":"MERGE"}'); sys.exit(0)
+if a[0] == "api":
+    # What a head commit changes, by its name; the test merge is never there, so heads are compared with their base.
+    branch = [x[7:] for x in a if x.startswith("branch=")]
+    if branch:
+        r = {"defaultBranchRef": {"name": "dev"}, "from": {"nodes": []}, "into": {"totalCount": 0}}
+        r.update(sc.get("branches", {}).get(branch[0], {}))
+        print(json.dumps({"data": {"repository": r}})); sys.exit(0)
+    if "/commits/" in a[1] and a[1].split("/")[-1] in sc.get("parents", {}):
+        print(sc["parents"][a[1].split("/")[-1]]); sys.exit(0)
+    u = a[1].split("?")[0]
+    def say(diff):
+        # (Without a word on how, GitHub gives the names.)
+        print(diff if any("vnd.github.diff" in x for x in a) else json.dumps({"files": [{"filename": l.split(" b/")[-1], "status": "modified"} for l in diff.splitlines() if l.startswith("diff --git ")]}))
+        sys.exit(0)
+    if u.split("/")[-1] in sc.get("changes", {}):
+        say(sc["changes"][u.split("/")[-1]])
+    if a[1] == "graphql":
+        n = [x for x in a if x.startswith("number=")][0][7:]
+        looks = sc[n]["looks"]; v = looks[min(max(st.get("seen-" + n, 1) - 1, 0), len(looks) - 1)]
+        print(json.dumps({"data": {"repository": {"pullRequest": {"state": "OPEN", "mergeable": "MERGEABLE", "headRefOid": v["headRefOid"], "baseRef": {"target": {"oid": "tip"}}}}}})); sys.exit(0)
+    head = u.split("...")[-1]
+    if "/compare/tip..." in u and head in sc["changes"]:
+        say(sc["changes"][head])
+    print("fake gh: HTTP 404", file=sys.stderr); sys.exit(1)
 n = a[2]
 p = sc[n]
 if a[:2] == ["pr", "view"]:
     if st.get("merged-" + n):
-        v = dict(p["looks"][-1]); v["state"] = "MERGED"; print(json.dumps(v)); sys.exit(0)
+        v = dict(p["looks"][-1]); v["state"] = "MERGED"; v["mergeCommit"] = {"oid": "m" + n}; print(json.dumps(v)); sys.exit(0)
     looks = p["after_update"] if st.get("updated-" + n) else p["looks"]
     i = st.get("seen-" + n, 0); st["seen-" + n] = i + 1; save()
     print(json.dumps(looks[min(i, len(looks) - 1)])); sys.exit(0)
@@ -284,7 +534,7 @@ print("fake gh: " + " ".join(a), file=sys.stderr); sys.exit(1)
             .collect();
         std::fs::write(dir.join("prs.json"), json!({ "prs": known }).to_string()).unwrap();
         let prs = Prs::at(dir.join("prs.json"), gh);
-        let world = Real { prs: prs.clone(), sendq: SendQueue::at(dir.join("queue.json")) };
+        let world = Real { prs: prs.clone(), sendq: SendQueue::at(dir.join("queue.json")), chains: Arc::default(), decisions: Decisions::new(shared()) };
         let mut chain = Chain::new("m1", "d1", Some("shop".into()), "mac", &known, 0);
         let mut now = 0;
         for _ in 0..40 {
@@ -310,13 +560,479 @@ print("fake gh: " + " ".join(a), file=sys.stderr); sys.exit(1)
         assert!((1..=3).all(|n| prs.get(&format!("acme/api#{n}")).is_some_and(|p| p.state == "merged")));
         assert_eq!(world.look("acme/api#2").unwrap().merge_state, "clean", "GitHub's merge state is read");
         // What a running chain still has to merge is its own: the tower's auto-merge leaves it alone.
-        let m = Merges::new(Shared::new(super::super::state::State::new("ptt", "test", "test")), prs.clone(), SendQueue::at(dir.join("queue2.json")));
+        let m = Merges::new(shared(), prs.clone(), SendQueue::at(dir.join("queue2.json")), Decisions::new(shared()));
         let mut running = Chain::new("m2", "d2", None, "mac", &known, 0);
         running.links[0].step = Step::Merged;
         lock(&m.chains).push(running);
         assert!(!m.holds("acme/api#1") && m.holds("acme/api#2") && m.holds("acme/api#3"));
         lock(&m.chains)[0].stopped = true;
         assert!(!m.holds("acme/api#2"), "stopped: not its any more");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Three PRs of one card, as it showed them, and GitHub with `now` of them (number, head, base).
+    fn card_of_three(tag: &str, now: [(&str, &str); 3]) -> (std::path::PathBuf, Merges, Vec<String>, Shown) {
+        let dir = std::env::temp_dir().join(format!("tower-merges-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let looks: serde_json::Map<String, Value> = (1..=3u64)
+            .zip(now)
+            .map(|(n, (sha, base))| {
+                let mut v = look(n, "MERGEABLE", "CLEAN", sha);
+                v["baseRefName"] = base.into();
+                (n.to_string(), json!({ "looks": [v] }))
+            })
+            .collect();
+        let gh = fake_gh(&dir, looks.into());
+        let mut known: Vec<Pr> = (1..=3)
+            .map(|n| Pr { repo: "acme/api".into(), number: n, base: "dev".into(), head_sha: format!("seen{n}"), state: "open".into(), mergeable: "mergeable".into(), waiting: true, ..Default::default() })
+            .collect();
+        // (Only the last has a review, agreed at the commit the card shows.)
+        known[2].review = Some(crate::reviews::Brief { status: "agreed".into(), sha: "seen3".into(), ..Default::default() });
+        std::fs::write(dir.join("prs.json"), json!({ "prs": known }).to_string()).unwrap();
+        let shown = known.iter().map(|p| (p.key(), merges::As { head: p.head_sha.clone(), base: p.base.clone() })).collect();
+        let m = Merges::new(shared(), Prs::at(dir.join("prs.json"), gh), SendQueue::at(dir.join("queue.json")), Decisions::new(shared()));
+        (dir, m, known.iter().map(Pr::key).collect(), shown)
+    }
+
+    /// What a chain takes back may have been asked before the user pressed: nobody has that fix any more.
+    #[test]
+    fn a_request_taken_back_is_nobodys_fix() {
+        let (_, m, keys, _) = card_of_three("taken-back", [("a1", "CLEAN"), ("b1", "CLEAN"), ("c1", "CLEAN")]);
+        let of = |id: u64| Some(Fix { what: "conflicts".into(), to: "t5".into(), queued: Some(id), ..Default::default() });
+        assert!(m.prs.swap_fix(&keys[0], &None, of(7)) && m.prs.swap_fix(&keys[1], &None, of(8)));
+        m.world().withdraw(7);
+        assert_eq!([0, 1].map(|n| m.prs.get(&keys[n]).unwrap().fix), [None, of(8)]);
+    }
+
+    /// The numbers merged once the chain is over, in order.
+    fn merged(dir: &std::path::Path, m: &Merges) -> Vec<String> {
+        for _ in 0..400 {
+            if lock(&m.chains).iter().all(Chain::over) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        let calls = std::fs::read_to_string(dir.join("calls.log")).unwrap_or_default();
+        calls.lines().filter_map(|l| l.strip_prefix("pr merge ")).map(|l| l.split(' ').next().unwrap().to_string()).collect()
+    }
+
+    /// The card showed three PRs. One got a commit the user never saw, or goes into another branch
+    /// by now, and the tower may not know it yet: it isn't merged, nor what comes after it, and both
+    /// the answer and the card's row name it.
+    #[test]
+    fn a_pr_that_changed_since_its_card_showed_it_stops_the_chain_there() {
+        for (how, at, now, why) in [
+            ("commit", 1, ("other", "dev"), "has a new commit since the card showed it"),
+            ("base", 1, ("seen2", "main"), "merges into main now, not into dev as the card showed"),
+            ("last", 2, ("other", "dev"), "has a new commit since the card showed it"),
+        ] {
+            let mut all = [("seen1", "dev"), ("seen2", "dev"), ("seen3", "dev")];
+            all[at] = now;
+            let (dir, m, keys, shown) = card_of_three(&format!("changed-{how}"), all);
+            let v = m.request("start", "", "d1", &Press { prs: &keys, shown: &shown, now: keys.clone() }, "mac").unwrap();
+            let before: Vec<String> = (1..=at).map(|n| n.to_string()).collect();
+            assert_eq!(merged(&dir, &m), before, "{how}");
+            let says = v["says"].as_str().unwrap_or("");
+            let after = if at == 1 { ", and #3 after it" } else { "" };
+            assert_eq!(says, format!("#{} {why}: it stays on the card for you{after}.", at + 1), "{how}");
+            let c = lock(&m.chains)[0].clone();
+            assert_eq!(c.links[at].step, Step::Back(format!("it {why}")), "{how}");
+            assert!(c.links[at + 1..].iter().all(|l| l.step == Step::Queued));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Somebody merged it (after one more commit) or closed it before the press: there is nothing left to see, and the rest goes on.
+    #[test]
+    fn a_pr_that_is_merged_or_closed_already_stops_no_chain() {
+        for state in ["MERGED", "CLOSED"] {
+            let (dir, m, keys, shown) = card_of_three(&format!("over-{state}"), [("seen1", "dev"), ("other", "dev"), ("seen3", "dev")]);
+            let f = dir.join("scenario.json");
+            let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+            v["2"]["looks"][0]["state"] = state.into();
+            std::fs::write(&f, v.to_string()).unwrap();
+            let v = m.request("start", "", "d1", &Press { prs: &keys, shown: &shown, now: keys.clone() }, "mac").unwrap();
+            assert_eq!((merged(&dir, &m), v["says"].as_str()), (vec!["1".to_string(), "3".into()], Some("")), "{state}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// GitHub has no answer about one of them, or takes too long for all of them: nothing is merged, and the card says so in words.
+    #[test]
+    fn a_press_github_has_no_answer_to_merges_nothing() {
+        let seen = [("seen1", "dev"), ("seen2", "dev"), ("seen3", "dev")];
+        let (dir, m, keys, shown) = card_of_three("no-answer", seen);
+        let f = dir.join("scenario.json");
+        let whole = std::fs::read_to_string(&f).unwrap();
+        let mut v: Value = serde_json::from_str(&whole).unwrap();
+        v["2"]["looks"] = json!([]);
+        std::fs::write(&f, v.to_string()).unwrap();
+        let start = |keys: &[String], shown: &Shown| m.request("start", "", "d1", &Press { prs: keys, shown, now: keys.to_vec() }, "mac").unwrap_err().to_string();
+        assert_eq!(start(&keys, &shown), "Not merged: GitHub couldn't be asked about #2 just now. Press once more in a moment.");
+        // (The same three over and over: seven are more than are asked at once.)
+        std::fs::write(&f, whole).unwrap();
+        std::fs::write(dir.join("slow"), "").unwrap();
+        let seven: Vec<String> = keys.iter().cycle().take(7).cloned().collect();
+        assert_eq!(start(&seven, &shown), "Not merged: GitHub couldn't be asked about #1 just now. Press once more in a moment.");
+        assert!(merged(&dir, &m).is_empty() && lock(&m.chains).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The card and GitHub agree, and only the tower's own record is old: nothing to ask about.
+    #[test]
+    fn what_the_card_showed_counts_not_what_the_tower_had_noted() {
+        let (dir, m, keys, mut shown) = card_of_three("noted", [("new1", "main"), ("new2", "main"), ("new3", "main")]);
+        for (n, a) in (1..).zip(shown.values_mut()) {
+            *a = merges::As { head: format!("new{n}"), base: "main".into() };
+        }
+        let v = m.request("start", "", "d1", &Press { prs: &keys, shown: &shown, now: keys.clone() }, "mac").unwrap();
+        assert_eq!((merged(&dir, &m), v["says"].as_str()), (vec!["1".to_string(), "2".into(), "3".into()], Some("")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Somebody sends it into another branch after the press, before its turn: not where the user sent it.
+    #[test]
+    fn a_pr_that_goes_elsewhere_after_the_press_is_back_to_the_user() {
+        let (dir, m, keys, shown) = card_of_three("moved", [("seen1", "dev"), ("seen2", "dev"), ("seen3", "dev")]);
+        let f = dir.join("scenario.json");
+        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        let mut main = v["2"]["looks"][0].clone();
+        main["baseRefName"] = "main".into();
+        v["2"]["looks"].as_array_mut().unwrap().push(main);
+        std::fs::write(&f, v.to_string()).unwrap();
+        m.request("start", "", "d1", &Press { prs: &keys, shown: &shown, now: keys.clone() }, "mac").unwrap();
+        assert_eq!(merged(&dir, &m), ["1"]);
+        assert_eq!(lock(&m.chains)[0].links[1].step, Step::Back("it merges into main now, not into dev as the card showed".into()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A diff that adds one line to each of these files.
+    fn adds(files: &[(&str, &str)]) -> String {
+        files.iter().map(|(f, line)| format!("diff --git a/{f} b/{f}\n--- a/{f}\n+++ b/{f}\n@@ -1 +1,2 @@\n one\n+{line}\n")).collect()
+    }
+
+    /// #2 gets another commit while #1 is merged. What that changes is compared with what the commit on
+    /// the card did: the same, or only more code, goes along; a migration, or one GitHub can't compare yet, doesn't.
+    #[test]
+    fn what_a_later_commit_changes_is_compared_with_what_the_card_showed() {
+        const CART: (&str, &str) = ("src/cart.ts", "a");
+        for (how, later, back) in [
+            ("same", vec![CART], None),
+            ("more code", vec![CART, ("src/total.ts", "b")], None),
+            ("migration", vec![CART, ("db/migrations/0042_orders.sql", "drop table orders;")], Some("a commit pushed since the merge was confirmed brings something its card didn't show: a database migration (db/migrations/0042_orders.sql)")),
+        ] {
+            let (dir, m, keys, shown) = card_of_three(&format!("later-{}", how.replace(' ', "-")), [("seen1", "dev"), ("seen2", "dev"), ("seen3", "dev")]);
+            let f = dir.join("scenario.json");
+            let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+            v["2"]["looks"].as_array_mut().unwrap().push(look(2, "MERGEABLE", "CLEAN", "later"));
+            v["changes"] = json!({ "seen2": adds(&[CART]), "later": adds(&later), "seen1": adds(&[("src/one.ts", "a")]), "seen3": adds(&[("src/three.ts", "a")]) });
+            std::fs::write(&f, v.to_string()).unwrap();
+            m.request("start", "", "d1", &Press { prs: &keys, shown: &shown, now: keys.clone() }, "mac").unwrap();
+            let done = merged(&dir, &m);
+            let links = lock(&m.chains)[0].links.clone();
+            assert_eq!(links.iter().map(|l| (l.seen.as_str(), l.agreed)).collect::<Vec<_>>(), [("seen1", false), ("seen2", false), ("seen3", true)]);
+            // A commit that came between the two questions: asked again, not weighed as the other.
+            let e = m.world().brings(&Chain::default(), &links[1], &Pr { repo: "acme/api".into(), number: 2, head_sha: "earlier".into(), ..Default::default() }).unwrap_err();
+            assert_eq!(e.to_string(), "a new commit (later) came meanwhile");
+            let step = links[1].step.clone();
+            match back {
+                None => assert_eq!((done, step), (vec!["1".to_string(), "2".into(), "3".into()], Step::Merged), "{how}"),
+                Some(why) => assert_eq!((done, step), (vec!["1".to_string()], Step::Back(why.into())), "{how}"),
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_later_commit_brings_only_what_the_card_didnt_show() {
+        const AUTH: &str = "src/auth/session.ts";
+        let pr = Pr { repo: "acme/api".into(), number: 1, ..Default::default() };
+        let of = |files: &[(&str, &str)]| impact::parse_diff(&adds(files));
+        let now = |files: &[(&str, &str)]| Merging { files: of(files), head: "a2".into(), ..Default::default() };
+        let seen = [("src/cart.ts", "a"), (AUTH, "a")];
+        // (what it changes now, for a commit nobody asked for, for the chain's own fix)
+        let new = |s: &str| Brings::New(s.into());
+        for (files, unasked, fix) in [
+            (seen.to_vec(), Brings::Same, Brings::Same),
+            (vec![("src/cart.ts", "b"), (AUTH, "a")], Brings::Changed, Brings::Changed),
+            (vec![("src/cart.ts", "a")], Brings::Changed, Brings::Changed),
+            // The guarded file the card showed, changed again.
+            (vec![("src/cart.ts", "a"), (AUTH, "b")], new("auth (src/auth/session.ts)"), Brings::Changed),
+            (vec![("src/cart.ts", "a"), (AUTH, "a"), ("src/auth/clock.ts", "a")], new("auth (src/auth/clock.ts)"), new("auth (src/auth/clock.ts)")),
+        ] {
+            for (asked, want) in [(false, &unasked), (true, &fix)] {
+                assert_eq!(&brings(&pr, asked, of(&seen), vec![], &now(&files), &[]), want, "{files:?}, asked: {asked}");
+            }
+        }
+    }
+
+    /// What another PR on the card showed counts as shown, just as that one showed it. The one it is stacked on
+    /// went in squashed (real git), so against dev its migration would look like this one's own.
+    #[test]
+    fn what_another_pr_on_the_card_showed_counts_just_so() {
+        let d = std::env::temp_dir().join(format!("tower-merges-stack-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("db/migrations")).unwrap();
+        let git = |a: &[&str]| {
+            let o = std::process::Command::new("git").current_dir(&d).args(["-c", "user.name=a", "-c", "user.email=a@example.com", "-c", "commit.gpgsign=false"]).args(a).output().unwrap();
+            assert!(o.status.success(), "{a:?} {}", String::from_utf8_lossy(&o.stderr));
+            String::from_utf8_lossy(&o.stdout).to_string()
+        };
+        let commit = |files: &[(&str, &str)]| {
+            files.iter().for_each(|(f, text)| std::fs::write(d.join(f), text).unwrap());
+            git(&["add", "."]);
+            git(&["commit", "-qm", "x"]);
+        };
+        let cart = |top: &str, end: &str| format!("{top}\n{}{end}", (0..20).map(|n| format!("line {n}\n")).collect::<String>());
+        git(&["init", "-q", "-b", "dev"]);
+        commit(&[("cart.ts", &cart("top", ""))]);
+        git(&["checkout", "-qb", "part-1"]);
+        commit(&[("db/migrations/0042.sql", "alter table orders add day date;\n")]);
+        git(&["checkout", "-qb", "part-2"]);
+        commit(&[("cart.ts", &cart("top", "two\n"))]);
+        let of = |range: &str| impact::parse_diff(&git(&["diff", range]));
+        let (one, two) = (of("dev...part-1"), of("part-1...part-2"));
+        git(&["checkout", "-q", "dev"]);
+        git(&["merge", "-q", "--squash", "part-1"]);
+        commit(&[("cart.ts", &cart("another top", ""))]);
+        git(&["checkout", "-q", "part-2"]);
+        git(&["merge", "-q", "--no-edit", "dev"]);
+        let pr = Pr { repo: "acme/api".into(), number: 2, ..Default::default() };
+        let now = |range: &str| Merging { files: of(range), head: "b2".into(), ..Default::default() };
+        let all = |others: &[FileDiff], n: &Merging| [false, true].map(|asked| brings(&pr, asked, two.clone(), others.to_vec(), n, &[]));
+        // Dev merged in, though it changed the same file: just what #2 did.
+        assert_eq!(all(&one, &now("dev..part-2")), [Brings::Same, Brings::Same]);
+        // With #1's migration in it, as #1 showed it (dev from before #1): shown, if #1 was on the card.
+        let new = || Brings::New("a database migration (db/migrations/0042.sql)".into());
+        let first = git(&["rev-list", "--max-parents=0", "HEAD"]).trim().to_string();
+        let as_shown = Merging { files: of(&format!("{first}...part-2")).into_iter().filter(|f| f.path != "cart.ts").chain(two.clone()).collect(), head: "b2".into(), ..Default::default() };
+        assert_eq!((all(&one, &as_shown), all(&[], &as_shown)), ([Brings::Same, Brings::Same], [new(), new()]));
+        // Changed by #2's fix: new, though #1 showed that file, and whoever asked for the fix.
+        commit(&[("db/migrations/0042.sql", "drop table orders;\n")]);
+        assert_eq!(all(&one, &now("dev..part-2")), [new(), new()]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// #1 goes into main, #2 into #1's branch: #2 goes first and gives #1 a commit, the chain's own. Both edit the same file.
+    #[test]
+    fn a_stack_into_main_lands_whole_against_a_fake_github() {
+        for (how, before, done) in [("its own", "seen1", vec!["2", "1"]), ("somebody else's below it", "other", vec!["2"])] {
+            let (dir, m, keys, mut shown) = card_of_three(&format!("stack-{before}"), [("seen1", "main"), ("seen2", "b1"), ("seen3", "dev")]);
+            for (k, base) in keys.iter().zip(["main", "b1", "dev"]) {
+                shown.get_mut(k).unwrap().base = base.into();
+            }
+            let f = dir.join("scenario.json");
+            let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+            let mut after = v["1"]["looks"][0].clone();
+            after["headRefOid"] = "m2".into();
+            v["1"]["looks"].as_array_mut().unwrap().push(after);
+            v["parents"] = json!({ "m2": before });
+            let sql = ("db/migrations/0042_orders.sql", "alter table orders add day date;");
+            // Compared, it would look like something else: the same file, and #2's migration.
+            v["changes"] = json!({ "seen1": adds(&[("src/cart.ts", "a")]), "seen1...seen2": adds(&[("src/cart.ts", "b"), sql]), "m2": adds(&[("src/cart.ts", "a\n+b"), sql, ("db/migrations/0043_other.sql", "drop table orders;")]) });
+            std::fs::write(&f, v.to_string()).unwrap();
+            let press = [keys[1].clone(), keys[0].clone()];
+            m.request("start", "", "d1", &Press { prs: &press, shown: &shown, now: press.to_vec() }, "mac").unwrap();
+            assert_eq!(merged(&dir, &m), done, "{how}");
+            let link = lock(&m.chains)[0].links[1].clone();
+            match how {
+                "its own" => assert_eq!((link.known(), &link.step), ("m2", &Step::Merged)),
+                // (What #2 showed isn't said to be new.)
+                _ => assert_eq!(link.step, Step::Back("a commit pushed since the merge was confirmed brings something its card didn't show: a database migration (db/migrations/0043_other.sql)".into())),
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// What the user confirmed into dev isn't confirmed into main: #2 goes there, and gets #1's migration after the
+    /// press, just as #1 showed it. Stacked on each other the two go the same way, and it was shown.
+    #[test]
+    fn what_goes_into_dev_was_not_shown_for_main() {
+        let (cart, sql) = (("src/cart.ts", "a"), ("db/migrations/0042_orders.sql", "alter table orders add day date;"));
+        let new = || Step::Back("a commit pushed since the merge was confirmed brings something its card didn't show: a database migration (db/migrations/0042_orders.sql)".into());
+        for (how, bases, order, step) in [("side by side", ["dev", "main"], [0, 1], new()), ("a stack", ["main", "b1"], [1, 0], Step::Merged)] {
+            let (dir, m, keys, mut shown) = card_of_three(&format!("where-{}", bases[0]), [("seen1", bases[0]), ("seen2", bases[1]), ("seen3", "dev")]);
+            for (k, base) in keys.iter().zip(bases) {
+                shown.get_mut(k).unwrap().base = base.into();
+            }
+            let f = dir.join("scenario.json");
+            let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+            let mut later = v["2"]["looks"][0].clone();
+            later["headRefOid"] = "later".into();
+            v["2"]["looks"].as_array_mut().unwrap().push(later);
+            // (Against another base than its own, #1 would show what that one has besides.)
+            let one = if how == "a stack" { "main...seen1" } else { "seen1" };
+            v["changes"] = json!({ one: adds(&[sql]), "seen2": adds(&[cart]), "seen1...seen2": adds(&[cart]), "later": adds(&[cart, sql]) });
+            std::fs::write(&f, v.to_string()).unwrap();
+            let press: Vec<String> = order.iter().map(|i| keys[*i].clone()).collect();
+            m.request("start", "", "d1", &Press { prs: &press, shown: &shown, now: press.clone() }, "mac").unwrap();
+            merged(&dir, &m);
+            assert_eq!(lock(&m.chains)[0].links.iter().find(|l| l.number == 2).unwrap().step, step, "{how}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// #2's merge rewrote its commits, so #3's new head can't be followed back: what it changes is just what the
+    /// two showed, and #3's reviewer, who agreed to its part, isn't waited for.
+    #[test]
+    fn a_stack_whose_commits_were_rewritten_is_compared() {
+        let (dir, m, keys, mut shown) = card_of_three("rewritten", [("seen1", "dev"), ("seen2", "b3"), ("seen3", "main")]);
+        for (k, base) in keys.iter().zip(["dev", "b3", "main"]) {
+            shown.get_mut(k).unwrap().base = base.into();
+        }
+        let f = dir.join("scenario.json");
+        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        let mut after = v["3"]["looks"][0].clone();
+        after["headRefOid"] = "m2".into();
+        v["3"]["looks"].as_array_mut().unwrap().push(after);
+        v["parents"] = json!({ "m2": "rewritten" });
+        let (cart, total) = (("src/cart.ts", "a"), ("src/total.ts", "b"));
+        v["changes"] = json!({ "seen3": adds(&[cart]), "seen3...seen2": adds(&[total]), "m2": adds(&[cart, total]) });
+        std::fs::write(&f, v.to_string()).unwrap();
+        let press = [keys[1].clone(), keys[2].clone()];
+        m.request("start", "", "d1", &Press { prs: &press, shown: &shown, now: press.to_vec() }, "mac").unwrap();
+        assert_eq!(merged(&dir, &m), ["2", "3"], "{:?}", lock(&m.chains)[0].links);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #1 is in, its branch stays, and GitHub never moves #2 on: the chain that merged #1 doesn't merge #2 there,
+    /// also when somebody pushed to that branch since. Unless it is a branch that lives on, under a name of its own;
+    /// and a press on #2 alone goes there as it says, without a question more.
+    #[test]
+    fn nothing_goes_into_the_branch_of_a_pr_that_is_in_against_a_fake_github() {
+        for (how, tip, into) in [("as its PR left it", "seen1", 1), ("pushed to since", "pushed", 1), ("it lives on", "pushed", 10)] {
+            let (dir, m, keys, shown) = card_of_three("landed", [("seen1", "dev"), ("seen2", "b1"), ("seen3", "dev")]);
+            let f = dir.join("scenario.json");
+            let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+            let one = json!({ "number": 1, "state": "MERGED", "baseRefName": "dev", "headRefOid": "seen1", "mergedAt": "2026-12-01T10:00:00Z", "isCrossRepository": false });
+            v["branches"] = json!({ "b1": { "ref": { "target": { "oid": tip } }, "from": { "nodes": [one] }, "into": { "totalCount": into } } });
+            std::fs::write(&f, v.to_string()).unwrap();
+            let calls = || std::fs::read_to_string(dir.join("calls.log")).unwrap_or_default();
+            let mut two = m.prs.get(&keys[1]).unwrap();
+            (two.base, two.head) = ("b1".into(), "b2".into());
+            let one = Pr { head: "b1".into(), ..m.prs.get(&keys[0]).unwrap() };
+            let mut chain = Chain::new("m1", "d1", None, "mac", &[one, two], 0);
+            chain.links[0].step = Step::Merged;
+            chain.links[1].seen = shown[&keys[1]].head.clone();
+            let mut now = 0;
+            while merges::tick(&mut chain, &m.world(), now) != Tick::Over {
+                let step = &chain.links[1].step;
+                assert!(*step == Step::Merged || *step == Step::Waiting("b1 is in: GitHub is moving it to dev".into()), "{how}: {step:?}");
+                now += merges::POLL_MS;
+            }
+            assert!(calls().contains("branch=b1"), "{how}");
+            if how == "it lives on" {
+                assert!(chain.links[1].step == Step::Merged && calls().contains("pr merge 2"), "{how}: {:?}", chain.links[1].step);
+            } else {
+                assert_eq!(chain.links[1].step, Step::Back("b1 is in dev already, and GitHub hasn't moved it there: change its base to dev first".into()), "{how}");
+                assert!(!calls().contains("pr merge"), "{how}");
+                // On its own: nothing of its stack is on the card, and its branch may be one that lives on.
+                std::fs::remove_file(dir.join("calls.log")).unwrap();
+                assert_eq!(crate::prs::merge(m.prs.gh(), "acme/api", 2, "seen2", "b1", false).map(|p| p.state), Ok("merged".into()), "{how}");
+                assert!(!calls().contains("branch=b1"), "{how}");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// A stop is there for the look that is under way too; and what a chain holds is what it still has to merge.
+    #[test]
+    fn a_chain_is_asked_for_its_stop_and_says_what_it_holds() {
+        let (dir, m, keys, _) = card_of_three("stop", [("seen1", "dev"), ("seen2", "dev"), ("seen3", "dev")]);
+        let known: Vec<Pr> = keys.iter().filter_map(|k| m.prs.get(k)).collect();
+        let mut chain = Chain::new("m1", "d1", None, "mac", &known, 0);
+        chain.links[0].step = Step::Merged;
+        lock(&m.chains).push(chain.clone());
+        assert_eq!((m.holding(), m.world().stopped(&chain)), (keys[1..].to_vec(), false));
+        m.request("stop", "m1", "", &Press { prs: &[], shown: &Shown::new(), now: vec![] }, "mac").unwrap();
+        assert_eq!((m.holding(), m.world().stopped(&chain)), (vec![], true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A break is new when what it breaks wasn't broken by the commit the card showed; one checked clean at the new commit is none.
+    /// A guarded file that moves to a plain folder is gone from where it was guarded.
+    #[test]
+    fn a_later_commit_that_moves_a_guarded_file_away_is_said() {
+        let pr = Pr { repo: "acme/api".into(), number: 1, ..Default::default() };
+        let moves = |from: &str, to: &str, lines: &str| {
+            let hunk = if lines.is_empty() { String::new() } else { format!("index 1..2 100644\n--- a/{from}\n+++ b/{to}\n@@ -1,2 +1,1 @@\n{lines}") };
+            impact::parse_diff(&format!("diff --git a/{from} b/{to}\nsimilarity index 90%\nrename from {from}\nrename to {to}\n{hunk}"))
+        };
+        let now = |files: Vec<FileDiff>| Merging { files, head: "a2".into(), ..Default::default() };
+        const GUARD: (&str, &str) = ("src/auth/guard.ts", "src/lib/guard.ts");
+        for lines in ["", "-  if (!user) throw denied();\n export {};\n"] {
+            assert_eq!(brings(&pr, false, vec![], vec![], &now(moves(GUARD.0, GUARD.1, lines)), &[]), Brings::New("auth (src/auth/guard.ts)".into()), "{lines:?}");
+            // As the card showed it, or between two plain folders: nobody is asked.
+            assert_eq!(brings(&pr, false, moves(GUARD.0, GUARD.1, lines), vec![], &now(moves(GUARD.0, GUARD.1, lines)), &[]), Brings::Same, "{lines:?}");
+            assert_eq!(brings(&pr, false, vec![], vec![], &now(moves("src/a/guard.ts", GUARD.1, lines)), &[]), Brings::Changed, "{lines:?}");
+        }
+    }
+
+    #[test]
+    fn a_later_commit_that_breaks_somebody_else_is_said() {
+        let root = std::env::temp_dir().join(format!("tower-merges-breaks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        crate::impact::tests::repo(&root, "shop-web", &[("package.json", "{\"dependencies\": {\"shop-api\": \"1\"}}\n"), ("src/cart.ts", "import { total } from 'shop-api';\nshow(total(cart));\n"), ("src/item.ts", "import { price } from 'shop-api';\nshow(price(item));\n")]);
+        let change = |name: &str| format!("diff --git a/src/{name}.ts b/src/{name}.ts\n--- a/src/{name}.ts\n+++ b/src/{name}.ts\n@@ -1 +1 @@\n-export function {name}(x: X) {{\n+export function {name}(x: X, day: Day) {{\n");
+        let (one, both) = (change("total"), change("total") + &change("price"));
+        let mut pr = Pr { repo: "acme/shop-api".into(), number: 1, ..Default::default() };
+        let now = |text: &str| Merging { files: impact::parse_diff(text), head: "a2".into(), ..Default::default() };
+        let roots = [root.clone()];
+        let more = format!("{one}{}", adds(&[("src/banner.ts", "b")]));
+        assert_eq!(brings(&pr, true, impact::parse_diff(&one), vec![], &now(&more), &roots), Brings::Changed, "it broke that before");
+        let Brings::New(why) = brings(&pr, true, impact::parse_diff(&one), vec![], &now(&both), &roots) else { panic!("a new break isn't said") };
+        assert!(why.starts_with("a breaking change (") && why.contains("price") && !why.contains("total"), "{why}");
+        let report = |sha: &str| impact::Report { verdict: "clean".into(), sha: sha.into(), ..Default::default() };
+        for (at, want) in [("a2", true), ("a1", false)] {
+            pr.impact = Some(Impact { reports: vec![report(at)], ..Default::default() });
+            assert_eq!(brings(&pr, true, impact::parse_diff(&one), vec![], &now(&both), &roots) == Brings::Changed, want, "checked clean at {at}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The first in turn has changed, or a press that doesn't say what its card showed (a window from
+    /// before it did): nothing is merged, and one sentence says what to do.
+    #[test]
+    fn a_press_about_something_the_user_didnt_see_merges_nothing() {
+        let all = [("seen1", "dev"), ("seen2", "dev"), ("seen3", "dev")];
+        let (dir, m, keys, shown) = card_of_three("first", [("other", "dev"), all[1], all[2]]);
+        let start = |m: &Merges, keys: &[String], shown: &Shown| m.request("start", "", "d1", &Press { prs: keys, shown, now: keys.to_vec() }, "mac").map(|_| ()).map_err(|e| e.to_string());
+        let e = start(&m, &keys, &shown).unwrap_err();
+        assert_eq!(e, "Not merged: #1 has a new commit since the card showed it. Look at the card again.");
+        assert!(merged(&dir, &m).is_empty() && lock(&m.chains).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let (dir, m, keys, shown) = card_of_three("unnamed", all);
+        let without = |k: usize, f: fn(&mut merges::As)| {
+            let mut s = shown.clone();
+            f(s.get_mut(&keys[k]).unwrap());
+            s
+        };
+        let mut gone = shown.clone();
+        gone.remove(&keys[2]);
+        for (how, s) in [("nothing", Shown::new()), ("one missing", gone)] {
+            let e = start(&m, &keys, &s).unwrap_err();
+            assert_eq!(e, "Not merged: this press doesn't say which commits its card showed. Look at the card again, then press once more.", "{how}");
+        }
+        // A card that didn't know them yet.
+        for s in [without(0, |a| a.head.clear()), without(0, |a| a.base.clear())] {
+            assert_eq!(start(&m, &keys, &s).unwrap_err(), "Not merged: #1 wasn't read yet when the card showed it. Look at the card again.");
+        }
+        assert!(merged(&dir, &m).is_empty() && lock(&m.chains).is_empty());
+        assert_eq!(start(&m, &keys, &shown), Ok(()));
+        assert_eq!(merged(&dir, &m), ["1", "2", "3"], "as the card showed them: all of it, as before");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Only two of the three were on the card when it was pressed: the third is on it by now, and stays.
+    #[test]
+    fn a_pr_that_came_to_the_card_since_is_not_merged_and_is_named() {
+        let (dir, m, keys, mut shown) = card_of_three("came", [("seen1", "dev"), ("seen2", "dev"), ("seen3", "dev")]);
+        shown.remove(&keys[2]);
+        let v = m.request("start", "", "d1", &Press { prs: &keys[..2], shown: &shown, now: keys.clone() }, "mac").unwrap();
+        assert_eq!(merged(&dir, &m), ["1", "2"]);
+        assert_eq!(v["says"], "#3 came to the card since: it waits there for you.");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

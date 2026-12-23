@@ -369,7 +369,11 @@ impl Decisions {
 
     /// The PRs as they are now: those waiting for a merge are one decision per repo and space.
     pub fn sync_prs(&self, prs: &[Pr]) {
-        let ch = self.round("a merge", |b, now| b.sync_merges(prs, now));
+        let in_chain = super::merges::get().map(|m| m.holding()).unwrap_or_default();
+        let ch = self.round("a merge", |b, now| {
+            b.in_chain = in_chain;
+            b.sync_merges(prs, now)
+        });
         self.tell_new_merges(&ch.fresh);
         // A PR that merged or closed meanwhile is told of no more.
         lock(&self.tell_on_card).retain(|k| prs.iter().any(|p| p.key() == *k && p.open()));
@@ -458,6 +462,16 @@ impl Decisions {
     /// The open merge cards: each one's id, space and PRs (repo, number).
     /// The PRs (`owner/name#n`) whose merge card the user put on hold
     /// (not the tower's own wait of a merge raise for its card).
+    /// `Book::cards_of`, for `daemon::fixes`.
+    pub fn cards_of(&self, address: &str) -> Vec<String> {
+        lock(&self.book).cards_of(address)
+    }
+
+    /// `Book::set_aside`.
+    pub fn set_aside(&self, id: &str) -> bool {
+        lock(&self.book).set_aside(id)
+    }
+
     pub fn held_merge_prs(&self) -> Vec<String> {
         lock(&self.book).held_merge_prs()
     }
@@ -717,6 +731,28 @@ impl Decisions {
         lock(&self.book).open.iter().any(|d| d.told && !d.held() && d.sessions.iter().any(|w| w.address == address))
     }
 
+    /// An open decision asks the user about the prompt the session at
+    /// `address` stands at: its dialog's (`dialogs`: the sets of those it
+    /// shows), the one for what the tower can't read, or one a brain raised
+    /// about the session since `since_ms` (again, too). The merge of its PR, or what it asked at the
+    /// end of a turn, is about something else. One the user put on hold
+    /// counts; one the tower itself holds back (it waits for a merge card)
+    /// doesn't: nobody has seen it.
+    pub fn asks_about_prompt(&self, address: &str, dialogs: &[String], since_ms: u64) -> bool {
+        use crate::decisions::Kind;
+        lock(&self.book).open.iter().filter(|d| !d.held_by_itself()).any(|d| {
+            d.sessions.iter().any(|w| {
+                w.address == address
+                    && match d.kind {
+                        Kind::Permission | Kind::Question => w.question_id.as_ref().is_some_and(|q| dialogs.contains(q)),
+                        Kind::Blocked => true,
+                        Kind::Choice | Kind::Raised => d.raised_by_a_brain() && d.last_ms >= since_ms,
+                        Kind::Merge | Kind::Failed => false,
+                    }
+            })
+        })
+    }
+
     /// The user is asked something about the session at `address`: an open
     /// decision names it. (Not a merge: that waits for nothing in its terminal.)
     pub fn asks_about(&self, address: &str) -> bool {
@@ -731,6 +767,21 @@ impl Decisions {
             .filter(|d| d.sessions.iter().any(|w| w.question_id.as_deref() == Some(set)))
             .map(|d| d.id.clone())
             .collect()
+    }
+
+    /// The answers the user saw on the card of what `set` asks, when it went
+    /// away with nobody's answer (`Book::left_open`). None when each answered
+    /// several questions: what is asked now may be one.
+    pub fn had_answers(&self, set: &QuestionSet) -> Option<Vec<crate::questions::Rec>> {
+        let state = super::card::SetState { phase: super::card::Phase::Open, decision: super::card::Decision::Escalated };
+        let a = crate::decisions::asked(&QuestionSet { state, coming: None, ..set.clone() })?;
+        let b = lock(&self.book);
+        let one = |o: &crate::decisions::Opt| match o.answers.as_array()?.as_slice() {
+            [a] => Some(crate::questions::Rec { label: o.label.clone(), why: o.why.clone(), choice: a["choice"].clone() }),
+            _ => None,
+        };
+        let had: Option<Vec<_>> = b.left_open(&a, crate::history::now_ms())?.options.iter().map(one).collect();
+        had.filter(|h| !h.is_empty())
     }
 
     /// The open merge decisions that list any of these PRs.
@@ -1749,6 +1800,34 @@ pub(super) mod tests {
         assert!(d.blocked(Some("boat".into()), who, "Asks whether to trust its folder site"), "told, the first time");
         assert!(d.told_for("t9"));
         assert!(!d.told_for("t8"), "another session's");
+    }
+
+    /// Which open card asks about the prompt a session stands at: its
+    /// dialog's, not another question of the session; one raised about it
+    /// since, for the first time or again, not one from before.
+    #[test]
+    fn a_card_about_the_prompt_is_told_from_the_sessions_others() {
+        let (a, d, _) = crate::daemon::asks::tests::deciding(|| Level::Decisions);
+        let ask = "Which of the two menus should I print?";
+        let set = a.waiting("tw-c1", "menu", None, ask, ask, "", false).unwrap();
+        let of = |ids: &[&str], since: u64| d.asks_about_prompt("tw-c1", &ids.iter().map(|i| i.to_string()).collect::<Vec<_>>(), since);
+        assert!(of(&[&set.id], 0), "its dialog's card");
+        assert!(!of(&[], 0) && !of(&["another"], 0), "a card for something else it asked");
+        let pause = || std::thread::sleep(std::time::Duration::from_millis(3));
+        let raised = || drop(d.raise(raise("shop", "tw-c1", "May it print both?")));
+        raised();
+        pause();
+        let since = crate::history::now_ms();
+        assert!(of(&[], 0) && !of(&[], since), "raised before it stopped there");
+        pause();
+        raised();
+        assert!(of(&[], since), "raised again since");
+        // On hold: the user put it there, or the tower itself, and then nobody has seen it.
+        for (by, reason, asks) in [("mac", "", true), ("tower", "not before Monday", true), ("tower", crate::decisions::REVIEW_WAITS, false)] {
+            lock(&d.book).open.iter_mut().for_each(|d| d.hold = Some(crate::decisions::Hold { by: by.into(), reason: reason.into(), ..Default::default() }));
+            assert_eq!(of(&[], since), asks, "held by {by}: {reason}");
+        }
+        assert!(!d.asks_about_prompt("tw-c2", &[set.id.clone()], 0), "another session");
     }
 
     /// "In the PR cards in the queue let me write something if I want

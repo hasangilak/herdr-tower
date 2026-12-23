@@ -209,7 +209,9 @@ checks fail takes a third step, from its own row; a draft or a conflict is
 held back). A check that never really ran says so, with the reason; one that
 did fail can be repaired by the PR's session at a press (`tower pr resolve`),
 or, while that session is there, by itself with `[prs] repair_failed_checks = true`. "Merge all 3" is confirmed once for the whole chain, and the
-tower merges the PRs in order by itself: it waits for GitHub between
+tower merges the PRs in order by itself, each as the card showed it (one with
+a new commit since, or that goes into another branch by now, stays on the
+card and says so): it waits for GitHub between
 them, has a PR that fell behind or conflicts fixed by its session, and
 only hands one back to you (once, saying why) when it can't be fixed. What the brain raised shows its choices as buttons, the
 tower's pick in amber with its reason, and Other; a task that failed twice
@@ -603,17 +605,28 @@ card_under_gb = 5    # you get one card (earlier when a PR has waited 30 minutes
   and the sessions' scratchpads, from 1 GB up. Each folder is told to one
   tower, with the sessions that work there. Where none does, it says what is
   known: the space it was made for, or the PR its branch belongs to. The
-  tower asks the sessions to clear their own. What isn't measured in time is
-  named as such. A note no tower can take just then goes out later. `node_modules` isn't counted: most of it is usually shared
-  with a store, so clearing it frees less than it seems to weigh.
+  tower asks the sessions to clear their own. What sessions that have ended
+  left in their scratchpads is counted too, each from 1 GB up and all of them
+  together; clearing it is up to you, and the card has it once the disk is
+  almost full. (Not the whole folder they are in: running sessions have theirs
+  in it too, and both the note and the card say so.) What somebody may still
+  need isn't called left over: the files of a session you can still reopen, of
+  a Claude Code outside the tower, of a conversation whose copy still runs, or
+  a folder another session works in. A folder that takes long is measured
+  again after the others, and what isn't measured in time is named as such;
+  the next time those and the new ones come first, then what has grown. That
+  no folder is big is only said when every one of these was found and
+  measured. A session's builds outside a git checkout aren't looked at. A note
+  no tower can take just then goes out later. `node_modules` isn't counted:
+  most of it is usually shared with a store, so clearing it frees less than it
+  seems to weigh.
 - **What waits.** `tower start`, `launch`, `dispatch` and `plan new`, run by a
   tower or a session, are refused with why, before anything is made. With
   `--force` they open it anyway: only for your own wish to have it now. What
   you press on the Mac or the phone, or type in a shell of your own, opens,
   in a bug space too (its own room and memory count there as before). A
-  reviewer waits under its review, a bug space in its line, a session for a
-  PR's conflicts until there is room (*Resolve conflicts* opens it at once),
-  a planner for new findings with them, and a start that waits for another
+  reviewer waits under its review, a bug space in its line, a planner for
+  new findings with them, and a start that waits for another
   task in the queue: once it could go, its space's tower hears of it one
   time, and `tower queue force <id>` opens it when you want it now. Each
   opens by itself once there is room.
@@ -1148,9 +1161,10 @@ isn't one.
   anew only now and then, and a model's limit ("You've reached your Fable
   limit for this week") isn't among what the tower reads there, so a limit
   reset can go unnoticed. Then say so: `tower failover clear default`
-  brings that account back at once, `tower failover clear` every one. New
-  sessions start on it again, the sessions waiting for it go
-  on at once, and the card goes when nothing waits. What cca recorded as
+  brings that account back at once, `tower failover clear` every one (while
+  the accounts mod doesn't answer, only those the tower itself found out of
+  usage, and it says so). New sessions start on it again, the sessions
+  waiting for it go on at once, and the card goes when nothing waits. What cca recorded as
   spent then, and the window the limit named, read as not known ("–") and
   don't hold it out until they reset or that window hits its limit again
   (`cca ls` itself still shows the old percent). Sessions moved off it stay
@@ -1576,10 +1590,17 @@ for **Herdr Core**, because the voice runs in a Herdr terminal.
   what finished, blocked or ended while it was down, for watched sessions and
   for sessions with an open job. A watch leaves the file in the same write
   that queues its report, so each finish is told once, and a report waits
-  (said out loud once) until the brain is there to take it.
+  (said out loud once) until the brain is there to take it. A prompt the
+  tower reads is reported only when the session still stands at it five
+  seconds later, and once. No prompt uses the watch up: the end of the turn
+  is reported too. A session of
+  this Mac that stops at a prompt is said to be waiting for you only when it
+  still stands there after two and a half minutes and no card asks you (at `[tell]
+  level` `decisions` and `results`).
 - Every agent session's hooks (`tower hook agent claude|codex`, on
   SessionStart, UserPromptSubmit, Notification, PermissionRequest, Stop,
-  StopFailure and SessionEnd) tell the daemon what each one does the moment
+  StopFailure and SessionEnd; a SessionStart after a compaction changes
+  nothing: the session goes on) tell the daemon what each one does the moment
   it does it, tied to its Herdr terminal by `HC_TERMINAL_ID` (and a
   `tower.session` label on the terminal). A watch fires on the Stop hook,
   with what the session said; the send queue sees a session take its
@@ -1595,9 +1616,18 @@ for **Herdr Core**, because the voice runs in a Herdr terminal.
   queued instructions don't follow). A turn counted by Herdr that ended
   since the last look is a finish, even if nobody saw it working.
 - The send queue (`tower queue`) claims an instruction on disk before it
-  types it, and after a restart checks Herdr's turn count: moved means it
-  went in, so nothing is typed twice. A session that ends parks what waits
-  for it (`retarget` or `cancel`); a machine out of reach is waited for,
+  types it, and counts it as delivered once it is in the session's
+  transcript (`src/daemon/arrived.rs`): what a session shows in place of its
+  input box can take the keys. What didn't arrive is typed again when the
+  session is free, after one more look whether it came late, so nothing is
+  typed twice; after three times it is parked and its tower told. Which
+  transcript a session writes now, Claude Code says itself (its
+  `sessions/<pid>.json`), so this holds for the towers too, which have no
+  hooks. Where no transcript can say (Codex, another machine, a `/command`,
+  a text Claude Code writes down in other words, such as a picture's path),
+  Herdr's word and its turn count do. A session that ends parks what waits
+  for it (`retarget` or `cancel`); reopened in another terminal, it gets
+  that after all, what had reached it left out. A machine out of reach is waited for,
   not given up on. What you type in a session's own terminal is checked
   against what waits for it, and a message your words already cover ("merged
   on dev" before "PR #787 was merged") is not sent. A space's conversation

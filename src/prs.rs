@@ -908,7 +908,7 @@ pub fn repo_at(dir: &Path) -> Option<String> {
 
 /// Branch names that are a base, never a PR's own: pushing one opens nothing.
 pub fn is_base_branch(b: &str) -> bool {
-    matches!(b, "main" | "master" | "dev" | "develop" | "development" | "staging" | "stage" | "prod" | "production" | "release" | "gh-pages")
+    is_prod(b) || matches!(b.to_lowercase().as_str(), "dev" | "develop" | "development" | "staging" | "stage" | "gh-pages")
 }
 
 // ---- what GitHub says ----
@@ -1306,13 +1306,91 @@ pub struct Merging {
 }
 
 impl Merging {
-    pub fn paths(&self) -> Vec<String> {
+    /// Its files, each once, by the path it has now.
+    pub fn names(&self) -> Vec<String> {
         self.files.iter().map(|f| f.path.clone()).collect()
+    }
+
+    /// Every path in it: a file that moved is there by its old one too.
+    pub fn paths(&self) -> Vec<String> {
+        self.files.iter().flat_map(|f| std::iter::once(&f.path).chain(&f.was)).cloned().collect()
     }
 }
 
 const MERGING: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){\
-state mergeable headRefOid baseRef{target{oid}} potentialMergeCommit{oid parents(first:3){nodes{oid}}} mergeCommit{oid parents(first:3){nodes{oid}}}}}}";
+state mergeable changedFiles headRefOid baseRef{target{oid}} potentialMergeCommit{oid changedFilesIfAvailable parents(first:3){nodes{oid}}} \
+mergeCommit{oid changedFilesIfAvailable parents(first:3){nodes{oid}}}}}}";
+
+/// GitHub names this many files of two compared commits at most, and doesn't say when there are more.
+const COMPARED_MAX: usize = 300;
+
+/// GitHub's own list of the files a change has, to its last page. `count`:
+/// how many it says there are; None: of two compared commits. Err: the
+/// list isn't whole, or not of the same change.
+fn listed(bin: &Path, path: &str, count: Option<u64>) -> Result<Vec<crate::impact::FileDiff>> {
+    let compared = count.is_none();
+    // (Two compared: the files are all on the first page, the next ones only have more commits.)
+    let out = if compared { gh(bin, &["api", &format!("{path}?per_page=1")])? } else { gh(bin, &["api", &format!("{path}?per_page=100"), "--paginate"])? };
+    let mut all = vec![];
+    for page in serde_json::Deserializer::from_str(&out).into_iter::<Value>() {
+        let page = page.context("reading GitHub's list of its files")?;
+        for f in page.as_array().or(page["files"].as_array()).context("GitHub doesn't name its files")? {
+            all.push(crate::impact::FileDiff {
+                path: f["filename"].as_str().context("GitHub names a file without its path")?.to_string(),
+                was: f["previous_filename"].as_str().map(String::from),
+                gone: f["status"] == "removed",
+                unread: true,
+                ..Default::default()
+            });
+        }
+    }
+    match count {
+        _ if all.is_empty() => bail!("GitHub names no file of it"),
+        Some(n) if n != all.len() as u64 => bail!("GitHub names {} of its {n} files", all.len()),
+        None if all.len() >= COMPARED_MAX => bail!("it changes more files than GitHub names"),
+        _ => Ok(all),
+    }
+}
+
+/// What a change's diff says (`text`) and GitHub's list of its files: those
+/// of the diff, and those only the list has. A file in either one counts.
+fn read_both(text: &str, list: Vec<crate::impact::FileDiff>) -> Result<(Vec<crate::impact::FileDiff>, Vec<crate::impact::FileDiff>)> {
+    let mut files = crate::impact::parse_diff(text);
+    let mut besides = vec![];
+    for l in list {
+        match files.iter_mut().find(|f| unquoted(&f.path) == l.path) {
+            Some(f) if l.was.is_none() || f.was.as_deref().map(unquoted) == l.was => {}
+            Some(f) if f.was.is_none() => f.was = l.was,
+            _ => besides.push(l),
+        }
+    }
+    if files.is_empty() && besides.is_empty() {
+        bail!("GitHub shows no change in it");
+    }
+    Ok((files, besides))
+}
+
+/// A path as it is. (A diff writes one with other letters than ASCII in quotes, their bytes as numbers.)
+fn unquoted(path: &str) -> String {
+    let (bytes, mut out, mut at) = (path.as_bytes(), vec![], 0);
+    while let Some(&b) = bytes.get(at) {
+        at += 1;
+        if b != b'\\' {
+            out.push(b);
+            continue;
+        }
+        let number = bytes.get(at..at + 3).and_then(|d| u8::from_str_radix(std::str::from_utf8(d).ok()?, 8).ok());
+        at += if number.is_some() { 3 } else { 1 };
+        out.extend(number.or_else(|| {
+            Some(match bytes.get(at - 1)? {
+                b't' => b'\t',
+                b'n' => b'\n',
+                c => *c,
+            })
+        }));
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
 
 /// What merging a PR would change in its base's newest commit.
 ///
@@ -1329,6 +1407,9 @@ state mergeable headRefOid baseRef{target{oid}} potentialMergeCommit{oid parents
 /// A merged one: what its merge commit changed; closed, or merged another
 /// way: its diff, as GitHub keeps it. Err: GitHub couldn't say (or
 /// the diff is too large for it), and then nobody knows what it changes.
+///
+/// Its files are those of the diff and those GitHub's own list of the same
+/// commits names (`listed`); without that list, whole, it isn't read.
 pub fn fetch_merging(bin: &Path, repo: &str, number: u64) -> Result<Merging> {
     let (owner, name) = repo.split_once('/').with_context(|| format!("{repo} is no owner/repo"))?;
     let out = gh(
@@ -1339,25 +1420,32 @@ pub fn fetch_merging(bin: &Path, repo: &str, number: u64) -> Result<Merging> {
     let pr = &v["data"]["repository"]["pullRequest"];
     let word = |v: &Value| v.as_str().filter(|s| !s.is_empty()).map(String::from);
     let head = word(&pr["headRefOid"]).context("GitHub gives no head commit for it")?;
-    let read = |text: String| {
-        let files = crate::impact::parse_diff(&text);
-        if files.is_empty() { bail!("GitHub shows no change in it") } else { Ok(files) }
+    let diff = |of: &str, count: Option<u64>| {
+        let text = gh(bin, &["api", &format!("repos/{repo}/{of}"), "-H", "Accept: application/vnd.github.diff"])?;
+        read_both(&text, listed(bin, &format!("repos/{repo}/{of}"), count)?)
     };
-    let diff = |of: &str| gh(bin, &["api", &format!("repos/{repo}/{of}"), "-H", "Accept: application/vnd.github.diff"]).and_then(read);
+    let whole = |(mut files, besides): (Vec<crate::impact::FileDiff>, Vec<_>)| {
+        files.extend(besides);
+        files
+    };
+    let made_of = |c: &Value, m: &str| c["changedFilesIfAvailable"].as_u64().context("GitHub doesn't say how many files it changes").and_then(|n| diff(&format!("commits/{m}"), Some(n))).map(whole);
     let parents = |c: &Value| c["parents"]["nodes"].as_array().into_iter().flatten().filter_map(|p| word(&p["oid"])).collect::<Vec<_>>();
     if pr["state"].as_str().is_some_and(|s| s != "OPEN") {
         let made = &pr["mergeCommit"];
         if let Some(m) = word(&made["oid"]).filter(|_| parents(made).get(1) == Some(&head)) {
-            return Ok(Merging { files: diff(&format!("commits/{m}"))?, head, base: String::new() });
+            return Ok(Merging { files: made_of(made, &m)?, head, base: String::new() });
         }
-        return Ok(Merging { files: read(gh(bin, &["pr", "diff", &number.to_string(), "--repo", repo])?)?, head, base: String::new() });
+        let count = pr["changedFiles"].as_u64().context("GitHub doesn't say how many files it changes")?;
+        let text = gh(bin, &["pr", "diff", &number.to_string(), "--repo", repo])?;
+        let files = whole(read_both(&text, listed(bin, &format!("repos/{repo}/pulls/{number}/files"), Some(count))?)?);
+        return Ok(Merging { files, head, base: String::new() });
     }
     let base = word(&pr["baseRef"]["target"]["oid"]).context("its base branch is gone")?;
     let made = &pr["potentialMergeCommit"];
     if let Some(m) = word(&made["oid"]).filter(|_| parents(made) == [base.clone(), head.clone()]) {
-        return Ok(Merging { files: diff(&format!("commits/{m}"))?, head, base });
+        return Ok(Merging { files: made_of(made, &m)?, head, base });
     }
-    let mut files = diff(&format!("compare/{base}...{head}"))?;
+    let (mut files, besides) = diff(&format!("compare/{base}...{head}"), None)?;
     // (One that can't be read, or is too long to be whole: every file stays.)
     if let (Some(ours), Some(theirs)) = (tree(bin, repo, &base), tree(bin, repo, &head)) {
         // (A path in neither, of a file the diff doesn't delete, was read wrong: it stays.)
@@ -1373,7 +1461,61 @@ pub fn fetch_merging(bin: &Path, repo: &str, number: u64) -> Result<Merging> {
             }
         }
     }
-    Ok(Merging { files, head, base })
+    // (What only the list has isn't sorted out: nobody has read what is in it.)
+    Ok(Merging { files: whole((files, besides)), head, base })
+}
+
+const LANDED: &str = "query($owner:String!,$name:String!,$branch:String!){repository(owner:$owner,name:$name){\
+defaultBranchRef{name} \
+from:pullRequests(headRefName:$branch,last:20){nodes{number state baseRefName mergedAt isCrossRepository}} \
+into:pullRequests(baseRefName:$branch,states:MERGED){totalCount}}}";
+
+/// A branch this many PRs went into is one that lives on, whatever its name.
+const LIVES_ON: u64 = 10;
+
+/// Where `branch` landed with its PR `own`, which the caller saw go in: from
+/// then on nothing takes along what goes into that branch, a push to it
+/// neither. For a PR that is in the branch already, with when that was
+/// (`merged_ms`): whether it came too late. None: it goes on, being the
+/// repo's default, one many PRs went into, or one with another PR of its own
+/// open. Only for a stack: that a branch was merged once says nothing of a
+/// PR on its own (those that live on have all sorts of names).
+pub fn landed(bin: &Path, repo: &str, branch: &str, own: u64, merged_ms: Option<u64>) -> Result<Option<String>> {
+    let (owner, name) = repo.split_once('/').with_context(|| format!("{repo} is no owner/repo"))?;
+    let given = [format!("query={LANDED}"), format!("owner={owner}"), format!("name={name}"), format!("branch={branch}")];
+    let args: Vec<&str> = ["api", "graphql"].into_iter().chain(given.iter().flat_map(|g| ["-f", g.as_str()])).collect();
+    let v: Value = serde_json::from_str(&gh(bin, &args)?).context("reading gh's answer")?;
+    landed_in(&v["data"]["repository"], branch, own, merged_ms)
+}
+
+fn landed_in(repo: &Value, branch: &str, own: u64, merged_ms: Option<u64>) -> Result<Option<String>> {
+    let Some(all) = repo["from"]["nodes"].as_array() else { bail!("GitHub doesn't say what became of {branch}") };
+    let fork = |p: &Value| p["isCrossRepository"] == true;
+    let mine = |p: &Value| p["number"] == own;
+    if repo["defaultBranchRef"]["name"] == branch
+        || repo["into"]["totalCount"].as_u64().unwrap_or(0) >= LIVES_ON
+        // (Right after its merge GitHub's list may still have `own` as open.)
+        || all.iter().any(|p| !fork(p) && !mine(p) && p["state"] == "OPEN")
+        // A fork's branch, which only has the same name.
+        || all.iter().any(|p| fork(p) && mine(p))
+    {
+        return Ok(None);
+    }
+    let at = |p: &Value| p["mergedAt"].as_str().and_then(crate::releases::ms_of_iso);
+    let last = all.iter().filter(|p| !fork(p) && (mine(p) || p["state"] == "MERGED")).max_by_key(|p| at(p));
+    if let Some(ms) = merged_ms {
+        let Some(last) = last.and_then(at) else { bail!("GitHub doesn't say when {branch} landed") };
+        if last >= ms {
+            return Ok(None);
+        }
+    }
+    Ok(Some(last.and_then(|p| p["baseRefName"].as_str()).unwrap_or("its base").to_string()))
+}
+
+/// What `head` changes since it left `base` (two commits), as GitHub compares them.
+pub fn fetch_changes(bin: &Path, repo: &str, base: &str, head: &str) -> Result<Vec<crate::impact::FileDiff>> {
+    let text = gh(bin, &["api", &format!("repos/{repo}/compare/{base}...{head}"), "-H", "Accept: application/vnd.github.diff"])?;
+    Ok(crate::impact::parse_diff(&text))
 }
 
 /// Every file of a commit, with its mode and its content's id.
@@ -1390,6 +1532,12 @@ fn tree(bin: &Path, repo: &str, commit: &str) -> Option<std::collections::HashMa
 pub fn fetch_tip(bin: &Path, repo: &str, branch: &str) -> Result<String> {
     let tip = gh(bin, &["api", &format!("repos/{repo}/git/ref/heads/{branch}"), "--jq", ".object.sha"])?.trim().to_string();
     if tip.is_empty() { bail!("GitHub gives no commit for {branch}") } else { Ok(tip) }
+}
+
+/// The commit before `sha` on the branch it was made on: its first parent.
+pub fn parent(bin: &Path, repo: &str, sha: &str) -> Result<String> {
+    let of = gh(bin, &["api", &format!("repos/{repo}/commits/{sha}"), "--jq", ".parents[0].sha"])?.trim().to_string();
+    if of.is_empty() { bail!("GitHub gives no commit before {sha}") } else { Ok(of) }
 }
 
 /// The repo's default merge method for this user: `--merge`, `--squash` or `--rebase`.
@@ -1436,10 +1584,11 @@ impl Refusal {
 /// Merges `key` as the user confirmed it (`sha`: the head commit they saw;
 /// `override_failing`: they said the failing checks are unrelated). Looks
 /// at the PR again first; the gate holds then as it did. The repo's own
-/// default method, never `--admin`, pinned to `sha`. Returns the PR as
-/// GitHub has it afterwards.
-pub fn merge(bin: &Path, repo: &str, number: u64, sha: &str, override_failing: bool) -> Result<Pr, Refusal> {
-    merge_when(bin, repo, number, sha, override_failing, None)
+/// default method, never `--admin`, pinned to `sha`, and only into `base`,
+/// as they saw it (empty: they weren't shown it). Returns the PR as GitHub
+/// has it afterwards.
+pub fn merge(bin: &Path, repo: &str, number: u64, sha: &str, base: &str, override_failing: bool) -> Result<Pr, Refusal> {
+    merge_when(bin, repo, number, sha, base, override_failing, None)
 }
 
 /// The tower's own merge of `number`, which nobody confirms: only into
@@ -1449,13 +1598,13 @@ pub fn merge(bin: &Path, repo: &str, number: u64, sha: &str, override_failing: b
 /// merge: what the tower was told while GitHub answered (a break) stops it
 /// (Err: why). `Refusal::Changed` else: it is looked at again.
 pub fn merge_own(bin: &Path, repo: &str, number: u64, sha: &str, base: &str, still: Still) -> Result<Pr, Refusal> {
-    merge_when(bin, repo, number, sha, false, Some((base, still)))
+    merge_when(bin, repo, number, sha, base, false, Some(still))
 }
 
 /// Whether the tower still wants to merge it, by all it knows now.
 pub type Still<'a> = &'a dyn Fn() -> Result<(), String>;
 
-fn merge_when(bin: &Path, repo: &str, number: u64, sha: &str, override_failing: bool, own: Option<(&str, Still)>) -> Result<Pr, Refusal> {
+fn merge_when(bin: &Path, repo: &str, number: u64, sha: &str, base: &str, override_failing: bool, own: Option<Still>) -> Result<Pr, Refusal> {
     // Asked first for the tower's own, so nothing stands between its look and its merge.
     let method = own.map(|_| merge_method(bin, repo));
     let mut pr = Pr { repo: repo.into(), number, ..Default::default() };
@@ -1468,7 +1617,10 @@ fn merge_when(bin: &Path, repo: &str, number: u64, sha: &str, override_failing: 
     if !sha.is_empty() && pr.head_sha != sha {
         return Err(Refusal::Changed("It has new commits since you confirmed: look at it again.".into()));
     }
-    if let Some((base, _)) = own {
+    if own.is_none() && !base.is_empty() && pr.base != base {
+        return Err(Refusal::Changed(format!("It merges into {} now, not into {base} as you saw it: look at it again.", pr.base)));
+    }
+    if own.is_some() {
         if sha.is_empty() || base.is_empty() || pr.base != base {
             return Err(Refusal::Changed(format!("it merges into {} now, not {base}", if pr.base.is_empty() { "?" } else { &pr.base })));
         }
@@ -1483,7 +1635,7 @@ fn merge_when(bin: &Path, repo: &str, number: u64, sha: &str, override_failing: 
     }
     let method = method.unwrap_or_else(|| merge_method(bin, repo));
     let n = number.to_string();
-    if let Some((_, still)) = own {
+    if let Some(still) = own {
         still().map_err(Refusal::Changed)?;
     }
     let made = gh_within(bin, &["pr", "merge", &n, "--repo", repo, &method, "--match-head-commit", &pr.head_sha], MERGE_LIMIT);
@@ -1529,7 +1681,7 @@ pub type OnOwner = Box<dyn Fn(&Pr, &str, bool) -> Option<Claimant> + Send + Sync
 /// How long a phone's merge token is good.
 const TOKEN_MS: u64 = 2 * MIN;
 /// A phone's confirmation: the PR's key, the device, the head commit, until when.
-type Token = (String, String, String, u64);
+type Token = (String, String, crate::merges::As, u64);
 
 /// PRs found while their session's turn went on, by session (`Prs::opened_mid_turn`).
 type MidTurn = BTreeMap<String, Vec<(String, u64)>>;
@@ -2034,9 +2186,22 @@ impl Prs {
     }
 
     /// The conversation of the session at `from` goes on at `to` (`name`, in
-    /// `space`): its open PRs are `to`'s. A closed one stays as it was
+    /// `space`): its open PRs are `to`'s, and what it was fixing (another's
+    /// PR too) it goes on fixing there. A closed one stays as it was
     /// (what it was then stays, as in `reown`). Their keys.
     pub fn carry_over(&self, from: &str, to: &str, name: &str, space: Option<&str>) -> Vec<String> {
+        for k in self.list().iter().filter(|p| p.open()).map(Pr::key) {
+            self.change(&k, |pr| match pr.fix.as_mut().filter(|f| f.to == from) {
+                Some(f) => {
+                    f.to = to.into();
+                    if !name.is_empty() {
+                        f.to_name = name.into();
+                    }
+                    Change::Told("update")
+                }
+                None => Change::None,
+            });
+        }
         let mut moved = vec![];
         for pr in self.list().into_iter().filter(|p| p.open() && p.session == from) {
             moved.push(pr.key());
@@ -2421,7 +2586,7 @@ impl Prs {
         let mut t = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
         let now = crate::history::now_ms();
         t.retain(|_, (_, _, _, u)| *u > now);
-        t.insert(token.clone(), (k.into(), device.into(), pr.head_sha.clone(), until));
+        t.insert(token.clone(), (k.into(), device.into(), crate::merges::As { head: pr.head_sha.clone(), base: pr.base.clone() }, until));
         Ok((token, pr, g, method))
     }
 
@@ -2431,11 +2596,11 @@ impl Prs {
         t.get(token).map(|(.., until)| (crate::history::now_ms() + TOKEN_MS).saturating_sub(*until))
     }
 
-    /// Takes a phone's token (once): the head commit it was given for.
-    pub fn take_token(&self, token: &str, k: &str, device: &str) -> Option<String> {
+    /// Takes a phone's token (once): the head commit and the base its sheet showed.
+    pub fn take_token(&self, token: &str, k: &str, device: &str) -> Option<crate::merges::As> {
         let mut t = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
-        let (key, dev, sha, until) = t.remove(token)?;
-        (key == k && dev == device && until > crate::history::now_ms()).then_some(sha)
+        let (key, dev, seen, until) = t.remove(token)?;
+        (key == k && dev == device && until > crate::history::now_ms()).then_some(seen)
     }
 }
 
@@ -2712,6 +2877,134 @@ pub(crate) mod tests {
         assert_eq!(pr.view()["key"], "o/app#12");
     }
 
+    /// The chain saw a branch's PR (#1) land. Nothing takes along what goes into it from then on, unless it is one that lives on.
+    #[test]
+    fn a_branch_has_landed_when_its_own_pr_has() {
+        let own = |n: u64, state: &str, at: Option<&str>| json!({ "number": n, "state": state, "baseRefName": "dev", "mergedAt": at, "isCrossRepository": false });
+        let of = |own: Vec<Value>, into: u64| json!({ "defaultBranchRef": { "name": "trunk" }, "from": { "nodes": own }, "into": { "totalCount": into } });
+        let ten = Some("2026-12-01T10:00:00Z");
+        let one = || own(1, "MERGED", ten);
+        let fork = |mut p: Value| {
+            p["isCrossRepository"] = true.into();
+            p
+        };
+        let ms = |t: &str| crate::releases::ms_of_iso(t);
+        let dev = Some("dev".to_string());
+        for (how, repo, branch, merged, want) in [
+            ("its PR is in", of(vec![one()], 1), "part-1", None, &dev),
+            ("GitHub's list still has it as open", of(vec![own(1, "OPEN", None)], 1), "part-1", None, &dev),
+            ("GitHub's list doesn't have it yet", of(vec![], 1), "part-1", None, &Some("its base".into())),
+            ("another PR of it is open", of(vec![one(), own(3, "OPEN", None)], 0), "part-1", None, &None),
+            ("a fork's branch of that name is open", of(vec![one(), fork(own(3, "OPEN", None))], 0), "part-1", None, &dev),
+            ("it is a fork's branch itself", of(vec![fork(one())], 0), "part-1", None, &None),
+            ("the repo's default", of(vec![one()], 1), "trunk", None, &None),
+            ("many went into it", of(vec![one()], LIVES_ON), "live-shop", None, &None),
+            ("not so many", of(vec![one()], LIVES_ON - 1), "live-shop", None, &dev),
+            // A PR that is in it already: before it landed, it went along; after, it stays there.
+            ("merged into it before", of(vec![one()], 1), "part-1", ms("2026-12-01T09:00:00Z"), &None),
+            ("merged into it after", of(vec![one()], 1), "part-1", ms("2026-12-01T11:00:00Z"), &dev),
+            ("it landed twice", of(vec![one(), own(3, "MERGED", Some("2026-12-01T12:00:00Z"))], 1), "part-1", ms("2026-12-01T11:00:00Z"), &None),
+        ] {
+            assert_eq!(&landed_in(&repo, branch, 1, merged).unwrap(), want, "{how}");
+        }
+        // When it landed isn't there yet, or no answer at all: not known.
+        assert!(landed_in(&of(vec![own(1, "OPEN", None)], 1), "part-1", 1, ms("2026-12-01T11:00:00Z")).is_err());
+        assert!(landed_in(&Value::Null, "part-1", 1, None).is_err());
+        assert!(landed(Path::new("/usr/bin/false"), "acme/shop", "part-1", 1, None).is_err());
+    }
+
+    /// PR 7's test merge as this diff and GitHub's list have it (`names`: `--name-status` as JSON).
+    fn read_as(gh: &Path, diff: &str, names: Value) -> Result<Merging> {
+        serve(gh, 7, "OPEN", passing(), "h1");
+        std::fs::write(gh.with_file_name("diff-7.patch"), diff).unwrap();
+        std::fs::write(gh.with_file_name("names-7.json"), names.to_string()).unwrap();
+        fetch_merging(gh, "acme/shop", 7)
+    }
+
+    fn one_file(path: &str, body: &str) -> String {
+        format!("diff --git a/{path} b/{path}\nindex 1a2b3c4..5d6e7f8 100644\n--- a/{path}\n+++ b/{path}\n@@ -1 +1,2 @@\n{body}")
+    }
+
+    #[test]
+    fn a_file_in_the_diff_or_in_githubs_list_counts() {
+        let gh = fake_gh("both");
+        let sql = "db/migrations/0042_orders.sql";
+        let file = |p: &str| json!({ "filename": p, "status": "modified" });
+        // In both, whatever its lines look like; in the list alone; in the diff alone (and then the list isn't whole).
+        let odd = one_file(sql, " select 1;\n--- the old way\n+++ b/docs/notes.md\n");
+        for (how, diff, names, want) in [
+            ("in both", odd, json!([file(sql)]), vec![sql]),
+            ("only GitHub names it", one_file("docs/notes.md", "+a\n"), json!([file("docs/notes.md"), file(sql)]), vec!["docs/notes.md", sql]),
+            ("only the diff has it", one_file(sql, "+a\n"), json!([file("docs/notes.md")]), vec![sql, "docs/notes.md"]),
+        ] {
+            let m = read_as(&gh, &diff, json!({ "files": names })).unwrap();
+            assert_eq!((m.paths(), m.head.as_str()), (want.iter().map(|p| p.to_string()).collect(), "h1"), "{how}");
+            let s = crate::prscore::real_score("Notes", &m.paths());
+            assert!(s.needs_review && s.flags.contains(&"migration".to_string()), "{how}: {s:?}");
+        }
+        // The same file, its name written another way in the diff, is one.
+        let m = read_as(&gh, "diff --git \"a/gr\\303\\274n \\\"x\\\".ts\" \"b/gr\\303\\274n \\\"x\\\".ts\"\nindex 1a2b3c4..5d6e7f8 100644\n", json!({ "files": [file("grün \"x\".ts")] })).unwrap();
+        assert_eq!(m.files.len(), 1, "{:?}", m.paths());
+        // Both are asked about the same commit, by its id.
+        let asked = calls(&gh);
+        assert!(asked.contains("api repos/acme/shop/commits/made-7 -H") && asked.contains("api repos/acme/shop/commits/made-7?per_page=100 --paginate"), "{asked}");
+    }
+
+    #[test]
+    fn a_file_that_moved_counts_where_it_was_too() {
+        let gh = fake_gh("moved");
+        let (old, new) = ("src/auth/session.ts", "src/lib/session.ts");
+        let moved = json!({ "files": [{ "filename": new, "status": "renamed", "previous_filename": old }] });
+        let head = format!("diff --git a/{old} b/{new}\nsimilarity index 100%\n");
+        for diff in [format!("{head}rename from {old}\nrename to {new}\n"), head.clone()] {
+            let m = read_as(&gh, &diff, moved.clone()).unwrap();
+            assert_eq!((m.files.len(), m.paths()), (1, vec![new.to_string(), old.to_string()]));
+            assert!(crate::prscore::real_score("Tidy up", &m.paths()).flags.contains(&"auth".to_string()));
+        }
+        // One only the list has: nobody has read what it changes, so it is never the same as a file that only moved.
+        let other = one_file("a.ts", "+a\n");
+        let only = read_as(&gh, &other, json!({ "files": [moved["files"][0], { "filename": "a.ts", "status": "modified" }] })).unwrap().files.remove(1);
+        let shown = crate::impact::parse_diff(&format!("{head}rename from {old}\nrename to {new}\n")).remove(0);
+        assert!(only.path == new && crate::impact::same(&shown, &shown.clone()));
+        assert!(!crate::impact::same(&shown, &only) && !crate::impact::same(&only, &shown) && !crate::impact::same(&only, &only.clone()));
+    }
+
+    #[test]
+    fn a_pr_whose_files_github_doesnt_all_name_isnt_read() {
+        let gh = fake_gh("cut-off");
+        let diff = one_file("a.ts", "+a\n");
+        let names = |n: usize| (0..n).map(|i| json!({ "filename": if i == 0 { "a.ts".to_string() } else { format!("b{i}.ts") }, "status": "modified" })).collect::<Vec<_>>();
+        let said = |r: Result<Merging>| r.map(|m| m.files.len()).map_err(|e| format!("{e:#}"));
+        // Two pages, one after the other, as `gh` prints them.
+        let pages = format!("{}\n{}", json!({ "files": names(3) }), json!({ "files": [{ "filename": "c.ts", "status": "added" }] }));
+        let two = |count: &str| {
+            let _ = read_as(&gh, &diff, json!({ "files": names(3) }));
+            std::fs::write(gh.with_file_name("names-7.json"), &pages).unwrap();
+            std::fs::write(gh.with_file_name("count-7"), count).unwrap();
+            said(fetch_merging(&gh, "acme/shop", 7))
+        };
+        assert_eq!(two("4"), Ok(4));
+        // One page is missing, one too many, or GitHub doesn't say how many there are.
+        assert_eq!(two("5"), Err("GitHub names 4 of its 5 files".into()));
+        assert_eq!(two("3"), Err("GitHub names 4 of its 3 files".into()));
+        assert_eq!(two("null"), Err("GitHub doesn't say how many files it changes".into()));
+        std::fs::remove_file(gh.with_file_name("count-7")).unwrap();
+        // No list at all, or one of something else.
+        for bad in ["", "{\"message\":\"Server Error\"}", "{\"files\":[{}]}", "{\"files\":["] {
+            let _ = read_as(&gh, &diff, json!({ "files": names(1) }));
+            std::fs::write(gh.with_file_name("names-7.json"), bad).unwrap();
+            assert!(fetch_merging(&gh, "acme/shop", 7).is_err(), "{bad}");
+        }
+        // Merged another way than with a merge commit: the PR's own list and count.
+        serve(&gh, 7, "MERGED", passing(), "h1");
+        std::fs::write(gh.with_file_name("names-7.json"), json!(names(2)).to_string()).unwrap();
+        std::fs::write(gh.with_file_name("count-7"), "2").unwrap();
+        assert_eq!(said(fetch_merging(&gh, "acme/shop", 7)), Ok(2));
+        assert!(calls(&gh).contains("api repos/acme/shop/pulls/7/files?per_page=100 --paginate"));
+        std::fs::write(gh.with_file_name("count-7"), "3").unwrap();
+        assert_eq!(said(fetch_merging(&gh, "acme/shop", 7)), Err("GitHub names 2 of its 3 files".into()));
+    }
+
     #[test]
     fn polled_gently_while_open_and_once_after_it_closes() {
         let mut pr = Pr { state: "open".into(), found_ms: 0, checked_ms: 10 * MIN, ..Default::default() };
@@ -2748,6 +3041,14 @@ D="$(cd "$(dirname "$0")" && pwd)"
 echo "$*" >> "$D/calls.log"
 [ -f "$D/hold" ] && touch "$D/asked"
 while [ -f "$D/hold" ]; do sleep 0.02; done
+# GitHub's list of the files in what `git diff --name-status` says; `made N`: of what merging PR N changes
+# (its diff's and its own; else as `names-N.json` has it).
+names() { awk -F'\t' 'BEGIN{printf "{\"files\":["} {o=($1 ~ /^R/)?",\"previous_filename\":\"" $2 "\"":""; printf "%s{\"filename\":\"%s\",\"status\":\"%s\"%s}", (NR>1?",":""), $NF, ($1=="D"?"removed":"modified"), o} END{print "]}"}'; }
+made() {
+  [ -f "$D/names-$1.json" ] && { cat "$D/names-$1.json"; return; }
+  { [ -f "$D/diff-$1.patch" ] && awk '/^diff --git /{sub(/.* b\//,""); print "M\t" $0}' "$D/diff-$1.patch"
+    grep -o '"path":"[^"]*"' "$D/pr-$1.json" | cut -d'"' -f4 | awk '{print "M\t" $0}'; } | awk '!had[$0]++' | names; }
+case "$*" in *vnd.github*) list=;; *) list=1 ;; esac
 case "$1 $2" in
   "pr view") f="$D/pr-$3.json"; [ -f "$f" ] && cat "$f" || { echo "no pull requests found" >&2; exit 1; } ;;
   "repo view") echo '{"viewerDefaultMergeMethod":"SQUASH"}' ;;
@@ -2759,15 +3060,20 @@ case "$1 $2" in
     a="$*"; n="${a##*number=}"; f="$D/pr-$n.json"; [ -f "$f" ] || { echo "no pull requests found" >&2; exit 1; }
     [ -f "$D/merging-$n.json" ] && { cat "$D/merging-$n.json"; exit; }
     h="$(sed -n 's/.*"headRefOid":"\([^"]*\)".*/\1/p' "$f")"; s="$(sed -n 's/.*"state":"\([^"]*\)".*/\1/p' "$f")"; t="$(cat "$D/tip" 2>/dev/null || echo base0)"
-    echo '{"data":{"repository":{"pullRequest":{"state":"'"$s"'","headRefOid":"'"$h"'","baseRef":{"target":{"oid":"'"$t"'"}},"potentialMergeCommit":{"oid":"made-'"$n"'","parents":{"nodes":[{"oid":"'"$t"'"},{"oid":"'"$h"'"}]}}}}}}' ;;
+    c="$(cat "$D/count-$n" 2>/dev/null || made "$n" | grep -o '"filename"' | wc -l | tr -d ' ')"
+    echo '{"data":{"repository":{"pullRequest":{"state":"'"$s"'","changedFiles":'"$c"',"headRefOid":"'"$h"'","baseRef":{"target":{"oid":"'"$t"'"}},"potentialMergeCommit":{"oid":"made-'"$n"'","changedFilesIfAvailable":'"$c"',"parents":{"nodes":[{"oid":"'"$t"'"},{"oid":"'"$h"'"}]}}}}}}' ;;
   "api repos/"*/commits/made-*)
     # Its diff, and its files the diff doesn't have.
-    n="${2##*made-}"; f="$D/diff-$n.patch"; [ -f "$f" ] && cat "$f"
+    n="${2##*made-}"; n="${n%%\?*}"; [ -n "$list" ] && { made "$n"; exit; }
+    f="$D/diff-$n.patch"; [ -f "$f" ] && cat "$f"; [ -f "$D/names-$n.json" ] && exit
     grep -o '"path":"[^"]*"' "$D/pr-$n.json" | cut -d'"' -f4 | while read -r p; do grep -qsF " b/$p" "$f" || echo "diff --git a/$p b/$p"; done ;;
+  "api repos/"*/pulls/*/files*) n="${2##*/pulls/}"; made "${n%%/*}" ;;
   "api repos/"*/git/ref/heads/*) cat "$D/tip" 2>/dev/null || echo base0 ;;
   # A real repo's commits, for a test that has one (`repo`).
-  "api repos/"*/commits/*) git -C "$D/repo" diff "${2##*/}^1" "${2##*/}" ;;
-  "api repos/"*/compare/*) git -C "$D/repo" diff "${2##*/compare/}" ;;
+  "api repos/"*/commits/*) c="${2##*/}"; c="${c%%\?*}"; if [ -n "$list" ]; then git -C "$D/repo" diff --name-status "$c^1" "$c" | names; else git -C "$D/repo" diff "$c^1" "$c"; fi ;;
+  "api repos/"*/compare/*)
+    c="${2##*/compare/}"; c="${c%%\?*}"
+    if [ -z "$list" ]; then git -C "$D/repo" diff "$c"; elif [ -f "$D/names.json" ]; then cat "$D/names.json"; else git -C "$D/repo" diff --name-status "$c" | names; fi ;;
   "api repos/"*/git/blobs/*) git -C "$D/repo" cat-file blob "${2##*/}" ;;
   "api repos/"*/git/trees/*)
     c="${2##*/}"; c="${c%%\?*}"
@@ -3163,10 +3469,10 @@ esac
         assert!(script.contains(made));
         std::fs::write(&gh, script.replace(made, "\"$D/pr-$3.json\"; echo 'connection reset' >&2; exit 1 ;;\n  \"pr list\")")).unwrap();
         serve(&gh, 12, "OPEN", passing(), "abc");
-        assert_eq!(merge(&gh, "o/app", 12, "abc", false).unwrap().state, "merged");
+        assert_eq!(merge(&gh, "o/app", 12, "abc", "", false).unwrap().state, "merged");
         std::fs::write(&gh, script.replace("  \"pr merge\") sed", "  \"pr merge\") echo 'connection reset' >&2; exit 1; sed")).unwrap();
         serve(&gh, 13, "OPEN", passing(), "abc");
-        assert_eq!(merge(&gh, "o/app", 13, "abc", false).unwrap_err(), Refusal::Failed("connection reset".into()));
+        assert_eq!(merge(&gh, "o/app", 13, "abc", "", false).unwrap_err(), Refusal::Failed("connection reset".into()));
     }
 
     /// It closes between the look at it and the mark that it waits.
@@ -3231,18 +3537,21 @@ esac
         let gh = fake_gh("merge");
         serve(&gh, 12, "OPEN", json!([{"__typename":"CheckRun","name":"lint","status":"COMPLETED","conclusion":"FAILURE"}]), "abc");
         // Failing checks: not without the second confirmation.
-        assert!(matches!(merge(&gh, "o/app", 12, "abc", false), Err(Refusal::NeedsOverride(_))));
+        assert!(matches!(merge(&gh, "o/app", 12, "abc", "", false), Err(Refusal::NeedsOverride(_))));
         // New commits since it was confirmed: look again.
-        assert!(matches!(merge(&gh, "o/app", 12, "old", true), Err(Refusal::Changed(_))));
+        assert!(matches!(merge(&gh, "o/app", 12, "old", "", true), Err(Refusal::Changed(_))));
+        // The same commit, but it goes somewhere else by now.
+        let e = merge(&gh, "o/app", 12, "abc", "dev", true).unwrap_err();
+        assert_eq!(e, Refusal::Changed("It merges into main now, not into dev as you saw it: look at it again.".into()));
         assert!(!calls(&gh).contains("pr merge"));
         // Confirmed twice (the failure is unrelated): the repo's method, pinned to the commit.
-        let pr = merge(&gh, "o/app", 12, "abc", true).unwrap();
+        let pr = merge(&gh, "o/app", 12, "abc", "main", true).unwrap();
         assert_eq!(pr.state, "merged");
         let log = calls(&gh);
         assert!(log.contains("pr merge 12 --repo o/app --squash --match-head-commit abc"), "{log}");
         assert!(!log.contains("--admin") && !log.contains("--auto"), "{log}");
         // Merged already: blocked.
-        assert!(matches!(merge(&gh, "o/app", 12, "abc", true), Err(Refusal::Blocked(_))));
+        assert!(matches!(merge(&gh, "o/app", 12, "abc", "", true), Err(Refusal::Blocked(_))));
     }
 
     #[test]
@@ -3256,11 +3565,11 @@ esac
         assert_eq!(prs.take_token(&token, "o/app#12", "d_other"), None, "another device can't use it");
         let (token, ..) = prs.confirm("o/app#12", "d_phone").unwrap();
         assert!(prs.token_age(&token).is_some_and(|ms| ms < 60_000) && prs.token_age("another").is_none());
-        assert_eq!(prs.take_token(&token, "o/app#12", "d_phone").as_deref(), Some("abc"));
+        assert_eq!(prs.take_token(&token, "o/app#12", "d_phone").map(|s| s.head).as_deref(), Some("abc"));
         assert_eq!(prs.take_token(&token, "o/app#12", "d_phone"), None, "once");
         // Not merged yet: nothing to report.
         assert_eq!(prs.merged("o/app#12", "mac"), None);
-        merge(&gh, "o/app", 12, "abc", false).unwrap();
+        merge(&gh, "o/app", 12, "abc", "", false).unwrap();
         let m = prs.merged("o/app#12", "mac").unwrap();
         assert_eq!((m.state.as_str(), m.merged_by.as_deref()), ("merged", Some("mac")));
         assert_eq!(prs.merged("o/app#12", "phone:d_phone"), None, "told once");
@@ -3533,7 +3842,7 @@ remote:   https://github.com/acme/shop/pull/new/feat/titles", "2026-12-11T10:55:
         }
         assert!(!calls(&gh).contains("pr merge"), "{}", calls(&gh));
         // The user confirmed PR 3 with its checks running: theirs to say.
-        assert_eq!(merge(&gh, "o/app", 3, "h1", false).unwrap().state, "merged");
+        assert_eq!(merge(&gh, "o/app", 3, "h1", "", false).unwrap().state, "merged");
         // As it was looked at: merged, with nothing asked of GitHub between the look and the merge.
         let f = gh.with_file_name("pr-6.json");
         std::fs::copy(gh.with_file_name("pr-5.json"), &f).unwrap();

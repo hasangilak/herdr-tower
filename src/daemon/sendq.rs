@@ -70,6 +70,7 @@ use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::arrived::{self, NotStarted};
 use crate::hc::SessionStatus;
 use crate::{config, hc};
 
@@ -78,6 +79,12 @@ use crate::{config, hc};
 const TAKE_MS: u64 = 90_000;
 /// No two hand-overs to one session closer than this (the paste settles).
 const GAP_MS: u64 = 3_000;
+/// An instruction typed this often that never reached its session isn't
+/// typed again: it is parked, and its tower told.
+const LOST_TRIES: usize = 3;
+/// How long after it was lost once, or more often, it is typed again: at the
+/// next round first (what took it is gone, mostly), then after a while.
+const LOST_WAIT_MS: [u64; 2] = [GAP_MS, 60_000];
 /// The brain hears about a machine out of reach after this long.
 const UNREACHABLE_TELL_MS: u64 = 10 * 60_000;
 /// The same instruction again within this long is a retry, not a new one.
@@ -114,6 +121,8 @@ pub enum ParkWhy {
     AfterCancelled,
     /// The session it was to start didn't start (three tries).
     StartFailed,
+    /// Typed `LOST_TRIES` times, and never seen to reach its session.
+    NotTaken,
     Other(String),
 }
 
@@ -124,6 +133,7 @@ impl ParkWhy {
             ParkWhy::Replaced => "replaced",
             ParkWhy::AfterCancelled => "after-cancelled",
             ParkWhy::StartFailed => "start-failed",
+            ParkWhy::NotTaken => "not-taken",
             ParkWhy::Other(s) => s,
         }
     }
@@ -136,6 +146,7 @@ impl From<String> for ParkWhy {
             "replaced" => ParkWhy::Replaced,
             "after-cancelled" => ParkWhy::AfterCancelled,
             "start-failed" => ParkWhy::StartFailed,
+            "not-taken" => ParkWhy::NotTaken,
             _ => ParkWhy::Other(s),
         }
     }
@@ -177,11 +188,15 @@ pub enum ItemEv {
     Claim { now_ms: u64, turn: Option<u64>, busy: bool },
     /// The hand-over failed: it waits again, one try more.
     Failed,
+    /// It was typed, and didn't reach the session (`arrived`): it waits again.
+    Lost { now_ms: u64 },
     /// The claim is let go without a try (it couldn't be saved; a restart found it didn't go in).
     Release,
     Park { why: ParkWhy, now_ms: u64 },
     /// `tower queue retarget`: another session, a fresh start.
     Retarget { session: String, name: String, created_ms: Option<u64> },
+    /// The same session, reopened in the terminal at `session`. Parked only because it had ended: it waits again.
+    Reopened { session: String },
 }
 
 /// A move the queue doesn't allow.
@@ -220,7 +235,13 @@ pub struct Item {
     /// When the terminal was made: which terminal at that address it's for.
     #[serde(default)]
     pub created_ms: Option<u64>,
-    /// Why it won't go on its own (`gone`, `replaced`, `after-cancelled`, `start-failed`).
+    /// When it was first tried: from then on its session's transcript is asked for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_ms: Option<u64>,
+    /// When it was typed and didn't reach its session, each time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lost: Vec<u64>,
+    /// Why it won't go on its own (`gone`, `replaced`, `after-cancelled`, `start-failed`, `not-taken`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parked: Option<ParkWhy>,
     /// Since when it is parked (it expires a week later). Parked by an
@@ -310,6 +331,7 @@ impl Item {
             (ItemEv::Claim { .. }, ItemState::Parked(why)) => Err(ItemRefused::Parked(why)),
             (ItemEv::Claim { now_ms, turn, busy }, _) => {
                 self.sending_ms = Some(now_ms);
+                self.first_ms = self.first_ms.or(Some(now_ms));
                 if self.start.is_empty() {
                     // Typed in while it works: the turn under way ends on one more.
                     self.turn_before = if busy { turn.map(|n| n + 1) } else { turn };
@@ -323,11 +345,18 @@ impl Item {
                 self.busy = false;
                 Ok(())
             }
+            (ItemEv::Lost { now_ms }, ItemState::Claimed { .. }) => {
+                self.sending_ms = None;
+                self.tries += 1;
+                self.lost.push(now_ms);
+                self.busy = false;
+                Ok(())
+            }
             (ItemEv::Release, ItemState::Claimed { .. }) => {
                 self.sending_ms = None;
                 Ok(())
             }
-            (ItemEv::Failed | ItemEv::Release, _) => Err(ItemRefused::NotClaimed),
+            (ItemEv::Failed | ItemEv::Lost { .. } | ItemEv::Release, _) => Err(ItemRefused::NotClaimed),
             // Never parked while its keys go in: it is in, or it waits again, first.
             (ItemEv::Park { .. } | ItemEv::Retarget { .. }, ItemState::Claimed { .. }) => Err(ItemRefused::GoingIn),
             (ItemEv::Park { why, now_ms }, _) => {
@@ -338,6 +367,11 @@ impl Item {
                 Ok(())
             }
             (ItemEv::Retarget { session, name, created_ms }, _) => {
+                // Another start: what was tried before says nothing about it. (The same session again:
+                // its transcript is asked first whether it came after all.)
+                if self.session != session {
+                    self.first_ms = None;
+                }
                 self.session = session;
                 self.name = name;
                 self.created_ms = created_ms;
@@ -345,6 +379,22 @@ impl Item {
                 self.parked_ms = None;
                 self.gone_told = false;
                 self.tries = 0;
+                self.turn_before = None;
+                self.lost.clear();
+                Ok(())
+            }
+            // (Being typed as its session ended: `recover` has it, or the one that types it.)
+            (ItemEv::Reopened { session }, _) => {
+                self.session = session;
+                self.created_ms = None;
+                self.gone_told = false;
+                // The other terminal's count. Its conversation is the same: tried before (`first_ms`),
+                // its transcript is still asked first.
+                self.turn_before = None;
+                if self.parked == Some(ParkWhy::Gone) {
+                    self.parked = None;
+                    self.parked_ms = None;
+                }
                 Ok(())
             }
         }
@@ -448,6 +498,39 @@ struct Rider {
 /// session (not a note, not another session's message, not a start).
 fn carries(item: &Item) -> bool {
     !item.quiet && item.from.is_none() && item.start.is_empty()
+}
+
+/// The message `text` makes with the word that rides with it, if one does.
+fn with_rider(text: &str, rider: Option<&str>) -> String {
+    rider.map(|r| format!("{text}\n\n{r}")).unwrap_or_else(|| text.to_string())
+}
+
+/// An instruction typed before: what to look for in its session's transcript.
+struct Tried {
+    id: u64,
+    text: String,
+    /// The word that waits for its session's next instruction: it may have gone in with it.
+    rider: Option<String>,
+    first_ms: u64,
+}
+
+impl Tried {
+    /// Whether it reached `session` after all, and its word with it. None: nobody can tell.
+    fn came(&self, h: &dyn Sessions, session: &str) -> Option<(bool, bool)> {
+        if let Some(r) = &self.rider
+            && h.arrived(session, &with_rider(&self.text, Some(r)), self.first_ms) == Some(true)
+        {
+            return Some((true, true));
+        }
+        Some((h.arrived(session, &self.text, self.first_ms)?, false))
+    }
+}
+
+/// The same by Herdr's turn count, where no transcript can say: `s` took a
+/// turn since `item` was typed (a word that rode with it went in too).
+fn turn_says(item: &Item, s: &Session) -> (bool, bool) {
+    let moved = matches!((item.turn_before, s.turn), (Some(before), Some(turn)) if turn > before);
+    (moved, moved && carries(item))
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -666,6 +749,18 @@ impl Book {
                 since >= GAP_MS && (d.taken || since >= TAKE_MS)
             }
         }
+    }
+
+    /// What waits for `s` that was typed before, when it may take something now.
+    fn tried(&self, s: &Session) -> Vec<Tried> {
+        let takes = |i: &&Item| i.session == s.address && i.state() == ItemState::Waiting && (s.ready() || s.status == SessionStatus::Working && i.from.is_some());
+        self.items.iter().filter(takes).filter_map(|i| self.typed_before(i)).collect()
+    }
+
+    /// `item` as something typed before, if it was.
+    fn typed_before(&self, item: &Item) -> Option<Tried> {
+        let rider = self.riders.get(&item.session).filter(|_| carries(item)).map(|r| r.text.clone());
+        Some(Tried { id: item.id, text: item.text.clone(), rider, first_ms: item.first_ms.or(item.sending_ms)? })
     }
 
     /// Since when `s` has been working, at its turn count now: the queue's
@@ -1484,8 +1579,9 @@ impl SendQueue {
     }
 
     /// The session at `old` goes on at `new` (reopened in a new terminal):
-    /// what waits for it there follows it, and what is sent to `old` later
-    /// goes to `new`. How many waiting followed.
+    /// what waits for it there follows it, also what was parked because it had
+    /// ended, and what is sent to `old` later goes to `new`. How many wait for
+    /// it there now (what stays parked follows too, and isn't counted).
     pub fn follow(&self, old: &str, new: &str) -> usize {
         if old == new || old.is_empty() || new.is_empty() {
             return 0;
@@ -1493,13 +1589,13 @@ impl SendQueue {
         let mut b = self.lock();
         let mut n = 0;
         for i in b.items.iter_mut().filter(|i| i.session == old) {
-            i.session = new.to_string();
-            i.created_ms = None;
-            i.gone_told = false;
-            n += 1;
+            let _ = i.apply(ItemEv::Reopened { session: new.to_string() });
+            n += usize::from(!matches!(i.state(), ItemState::Parked(_)));
         }
         b.moved.insert(old.to_string(), new.to_string());
         let _ = self.save(&b);
+        drop(b);
+        self.kick();
         n
     }
 
@@ -1585,12 +1681,16 @@ impl SendQueue {
                 continue;
             }
             let look = h.look(&item.session);
-            let moved = match (&look, item.turn_before) {
-                (Look::Live(s), Some(before)) => s.turn.is_some_and(|t| t > before),
-                _ => false,
+            let tried = self.lock().typed_before(&item);
+            let (came, rode) = match &look {
+                Look::Live(s) => tried.and_then(|t| t.came(h, &item.session)).unwrap_or_else(|| turn_says(&item, s)),
+                _ => (false, false),
             };
             let mut b = self.lock();
-            if moved {
+            if rode {
+                b.riders.remove(&item.session);
+            }
+            if came {
                 eprintln!("[queue] #{} went in before the restart: not typed again", item.id);
                 if let Look::Live(s) = &look {
                     self.went_in(h, &mut b, &item, s, crate::history::now_ms());
@@ -1773,6 +1873,11 @@ impl SendQueue {
     /// (`Book::busy_pick`).
     fn deliver(&self, h: &dyn Sessions, s: &Session) {
         let now = crate::history::now_ms();
+        // Tried before: its transcript is asked first whether it came after all (it reads a file: not
+        // while the book is held). Herdr's turn count says so only where no transcript can: a turn of
+        // the user's own, or a job's end, moves it too.
+        let tried = self.lock().tried(s);
+        let there: Vec<(u64, (bool, bool))> = tried.iter().filter_map(|t| Some((t.id, t.came(h, &s.address)?))).collect();
         let (item, busy) = {
             let mut b = self.lock();
             let (pos, busy) = if b.may_send(s, now) {
@@ -1821,16 +1926,21 @@ impl SendQueue {
             if let ItemState::Claimed { .. } = item.state() {
                 return;
             }
-            if let (Some(before), Some(turn)) = (item.turn_before, s.turn)
-                && turn > before
-            {
+            // (With the word that rode with it, if one did: never typed twice.)
+            let (came, rode) = there.iter().find(|(id, _)| *id == item.id).map(|(_, came)| *came).unwrap_or_else(|| turn_says(&item, s));
+            if came {
                 eprintln!("[queue] #{} went in on an earlier try", item.id);
-                // (With the word that rode with it, if one did: never typed twice.)
-                if carries(&item) {
+                if rode {
                     b.riders.remove(&s.address);
                 }
                 self.went_in(h, &mut b, &item, s, now);
                 let _ = self.save(&b);
+                return;
+            }
+            // Lost a moment ago: not at once again.
+            if let Some(last) = item.lost.last()
+                && now.saturating_sub(*last) < LOST_WAIT_MS[(item.lost.len() - 1).min(LOST_WAIT_MS.len() - 1)]
+            {
                 return;
             }
             // The user typed in this session themselves lately: it waits until
@@ -1897,14 +2007,26 @@ impl SendQueue {
             let b = self.lock();
             b.riders.get(&s.address).filter(|r| carries(&item) && r.created_ms.zip(s.created_ms).is_none_or(|(a, b)| a == b)).map(|r| r.text.clone())
         };
-        let typed = match &rider {
-            Some(r) => format!("{}\n\n{r}", item.text),
-            None => item.text.clone(),
-        };
+        let typed = with_rider(&item.text, rider.as_deref());
         let result = h.send_as(&s.address, &typed, busy, &item.typed_by());
+        // The keys went in. Whether the session has it, its transcript says; Herdr's word counts where none can.
+        let not_started = result.as_ref().err().is_some_and(|e| e.is::<NotStarted>());
+        let lost = (result.is_ok() || not_started) && {
+            let within = if not_started { arrived::WITHIN_NOT_STARTED } else { arrived::WITHIN };
+            !arrived::wait(|| h.arrived(&s.address, &typed, now), within).unwrap_or(!not_started)
+        };
         let mut b = self.lock();
         match result {
-            Ok(()) => {
+            _ if lost => self.lost(h, &mut b, item.id, s),
+            Err(e) if !not_started => {
+                if let Some(i) = b.items.iter_mut().find(|i| i.id == item.id) {
+                    let _ = i.apply(ItemEv::Failed);
+                    if i.tries == 1 || i.tries.is_multiple_of(20) {
+                        eprintln!("[queue] #{} to {} didn't go in ({e:#}); trying again", item.id, s.address);
+                    }
+                }
+            }
+            _ => {
                 if rider.is_some() {
                     b.riders.remove(&s.address);
                     eprintln!("[queue] #{} took the word that rode with it to {}", item.id, s.address);
@@ -1917,19 +2039,52 @@ impl SendQueue {
                     eprintln!("[queue] delivered #{} to {}", item.id, s.address);
                 }
             }
-            Err(e) => {
-                if let Some(i) = b.items.iter_mut().find(|i| i.id == item.id) {
-                    let _ = i.apply(ItemEv::Failed);
-                    if i.tries == 1 || i.tries.is_multiple_of(20) {
-                        eprintln!("[queue] #{} to {} didn't go in ({e:#}); trying again", item.id, s.address);
-                    }
-                }
-            }
         }
         if let Err(e) = self.save(&b) {
             // It went in; the next start sees the turn count moved and won't type it again.
             eprintln!("[queue] {e:#}");
         }
+    }
+
+    /// Item `id` was typed into `s` and didn't reach it: it waits to be
+    /// typed again. After `LOST_TRIES` it isn't: a message goes back to its
+    /// sender, a note is dropped, an instruction is parked and its tower told.
+    fn lost(&self, h: &dyn Sessions, b: &mut Book, id: u64, s: &Session) {
+        let now = crate::history::now_ms();
+        let Some(i) = b.items.iter_mut().find(|i| i.id == id) else { return };
+        if let Err(e) = i.apply(ItemEv::Lost { now_ms: now }) {
+            eprintln!("[queue] #{id} didn't reach {}, and can't wait again: {e}", s.address);
+            return;
+        }
+        let times = i.lost.len();
+        eprintln!("[queue] #{id} was typed into {} and didn't reach it ({times} of {LOST_TRIES})", s.address);
+        if times < LOST_TRIES {
+            return;
+        }
+        let i = i.clone();
+        if i.from.is_some() {
+            self.bounce(h, b, &|i| i.id == id, &format!("it was typed {times} times and never reached it"));
+            return;
+        }
+        if i.quiet {
+            b.items.retain(|i| i.id != id);
+            h.record(&s.address, &format!("Not told {}, it never reached it: {}", s.name, i.text), "not-sent");
+            return;
+        }
+        if let Some(i) = b.items.iter_mut().find(|i| i.id == id) {
+            let _ = i.apply(ItemEv::Park { why: ParkWhy::NotTaken, now_ms: now });
+            i.gone_told = true;
+        }
+        h.tell(Note {
+            space: None,
+            session: s.address.clone(),
+            name: s.name.clone(),
+            msg: format!(
+                "[queue] #{id} for {} ({}) was typed {times} times and never reached it: it's parked. Look at its screen (hc read {}): something there may take what is typed. `tower queue retarget {id} {}` sends it again, `tower queue cancel {id}` drops it.",
+                s.address, s.name, s.address, s.address
+            ),
+            speech: String::new(),
+        });
     }
 
     /// It went in: out of the queue, remembered, watched, told.
@@ -2015,9 +2170,10 @@ impl SendQueue {
             session: session.into(),
             name: name.into(),
             msg: format!(
-                "[queue] {session} ({name}) {what}, with {} instruction(s) queued for it ({}): they won't go anywhere on their own. `tower queue retarget <id> <session>` sends one to another session; `tower queue cancel <id>` drops it.",
+                "[queue] {session} ({name}) {what}, with {} instruction(s) queued for it ({}): they won't go anywhere on their own{}. `tower queue retarget <id> <session>` sends one to another session; `tower queue cancel <id>` drops it.",
                 ids.len(),
-                ids.join(", ")
+                ids.join(", "),
+                if why == ParkWhy::Gone { ", unless the tower reopens it" } else { "" }
             ),
             speech: format!("{name} {what}; its queued instructions wait for you."),
         });
@@ -2131,6 +2287,11 @@ trait Sessions: Sync {
     fn send_as(&self, session: &str, text: &str, busy: bool, _by: &str) -> Result<()> {
         self.send(session, text, busy)
     }
+    /// Whether `text`, typed into `session` at `since_ms` or later, reached
+    /// it (`arrived`). None: nobody can tell.
+    fn arrived(&self, _session: &str, _text: &str, _since_ms: u64) -> Option<bool> {
+        None
+    }
     /// A note for the brain, through the radar's outbox.
     fn tell(&self, note: Note);
     /// Watch the session: the brain hears when it stops.
@@ -2241,9 +2402,12 @@ impl Sessions for Herdr {
         // tower's, not the user's (typed in while it works: when that turn ends).
         let id = super::typed::note_as(session, text, by, busy);
         // While it works: only if it still does as hc types (never into a dialog: hc refuses one).
-        let sent = hc::send_if(session, text, busy.then_some("working"));
+        let sent = hc::send_started(session, text, busy.then_some("working"));
         super::typed::done(id, sent.is_ok());
-        sent
+        if sent? { Ok(()) } else { Err(NotStarted.into()) }
+    }
+    fn arrived(&self, session: &str, text: &str, since_ms: u64) -> Option<bool> {
+        arrived::arrived(session, text, since_ms)
     }
     fn tell(&self, note: Note) {
         match WIRING.get() {
@@ -2411,6 +2575,10 @@ mod tests {
         trust: Mutex<BTreeMap<String, Option<bool>>>,
         /// When each session's hooks last said its turn stopped (`Session::stopped_ms`).
         stops: Mutex<BTreeMap<String, u64>>,
+        /// What reached each session whose transcript can be read, and when.
+        reached: Mutex<BTreeMap<String, Vec<(u64, String)>>>,
+        /// So many of the next texts are taken by something on the screen; whether Herdr sees that no turn starts.
+        swallows: Mutex<(usize, bool)>,
     }
     /// A tower that tells everything, as it always did: what these tests
     /// were written for. The quiet levels are set by the tests about them.
@@ -2440,7 +2608,14 @@ mod tests {
                 checks: Default::default(),
                 trust: Default::default(),
                 stops: Default::default(),
+                reached: Default::default(),
+                swallows: Default::default(),
             }
+        }
+        /// `s`'s transcript can be read, and the next `n` texts typed anywhere are lost (`seen`: Herdr says that no turn started).
+        fn swallow(&self, s: &str, n: usize, seen: bool) {
+            self.reached.lock().unwrap().entry(s.into()).or_default();
+            *self.swallows.lock().unwrap() = (n, seen);
         }
         /// `s`'s hooks say its turn stopped at `at` (none: a turn of it runs).
         fn stopped(&self, s: &str, at: Option<u64>) {
@@ -2523,7 +2698,18 @@ mod tests {
             if busy {
                 self.busy_sent.lock().unwrap().push(text.into());
             }
+            let mut left = self.swallows.lock().unwrap();
+            if left.0 > 0 {
+                left.0 -= 1;
+                return if left.1 { Err(NotStarted.into()) } else { Ok(()) };
+            }
+            if let Some(r) = self.reached.lock().unwrap().get_mut(session) {
+                r.push((crate::history::now_ms(), text.into()));
+            }
             Ok(())
+        }
+        fn arrived(&self, session: &str, text: &str, since_ms: u64) -> Option<bool> {
+            self.reached.lock().unwrap().get(session).map(|r| r.iter().any(|(at, t)| *at >= since_ms && arrived::same(text, t)))
         }
         fn tell(&self, note: Note) {
             self.notes.lock().unwrap().push(note.msg);
@@ -2620,6 +2806,82 @@ mod tests {
         assert_eq!(q.follow("t9", "t11"), 2);
         assert_eq!(q.moved_to("t5").as_deref(), Some("t11"));
         assert_eq!(q.follow("t11", "t11"), 0, "no move");
+    }
+
+    /// Its session ended, the tower was restarted, and it was reopened in
+    /// another terminal: what waited for it goes in there, once. What had
+    /// reached it after all isn't typed again, however often that terminal
+    /// took a turn, and what was parked for another reason stays parked.
+    #[test]
+    fn what_waited_for_an_ended_session_goes_in_once_it_is_reopened() {
+        for came in [true, false] {
+            let (q, d) = queue();
+            let h = Fake::default();
+            h.set("t5", "idle");
+            h.swallow("t5", 1, true);
+            let add = |text: &str| {
+                let (Added::Queued { id, .. }, ..) = q.add_with(&h, "t5", text, &[], None).unwrap() else { panic!("{text}: it waits") };
+                id
+            };
+            // Typed, and lost; the second waits behind it, the third isn't to go in.
+            let first = add("Paint the boat shed.");
+            h.set("t5", "working");
+            let (second, third) = (add("Count the oars."), add("Sell the pier."));
+            {
+                let mut b = q.lock();
+                let i = b.items.iter_mut().find(|i| i.id == third).unwrap();
+                i.apply(ItemEv::Park { why: ParkWhy::AfterCancelled, now_ms: crate::history::now_ms() }).unwrap();
+                q.save(&b).unwrap();
+            }
+            let conversation = h.reached.lock().unwrap().remove("t5").unwrap();
+            h.sessions.lock().unwrap().remove("t5");
+            q.tick(&h);
+            assert_eq!(q.items().iter().map(|i| i.parked.clone()).collect::<Vec<_>>(), [Some(ParkWhy::Gone), Some(ParkWhy::Gone), Some(ParkWhy::AfterCancelled)]);
+            assert!(h.notes().iter().any(|n| n.contains("is gone") && n.contains("unless the tower reopens it")), "{:?}", h.notes());
+            drop(q);
+
+            let q = SendQueue::at(d.0.join("queue.json"));
+            q.recover(&h);
+            q.tick(&h);
+            assert_eq!(h.sent().len(), 1, "nobody to type it to");
+            // The same conversation, in a terminal that counts its own turns.
+            h.sessions.lock().unwrap().insert("t9".into(), ("idle".into(), Some(200), Some(40)));
+            h.reached.lock().unwrap().insert("t9".into(), conversation);
+            if came {
+                h.reached.lock().unwrap().get_mut("t9").unwrap().push((crate::history::now_ms(), "Paint the boat shed.".into()));
+            }
+            assert_eq!(q.follow("t5", "t9"), 2);
+            for _ in 0..4 {
+                later(&q);
+                q.tick(&h);
+                // It works on what went in, and a while passes.
+                h.turn("t9");
+                q.lock().delivered.iter_mut().for_each(|d| d.at_ms = d.at_ms.saturating_sub(10 * 60_000));
+            }
+            let typed: Vec<(String, String)> = h.sent.lock().unwrap().iter().skip(1).cloned().collect();
+            let to = |t: &str| ("t9".to_string(), t.to_string());
+            assert_eq!(typed, if came { vec![to("Count the oars.")] } else { vec![to("Paint the boat shed."), to("Count the oars.")] });
+            assert_eq!(q.items().iter().map(|i| (i.id, i.session.clone(), i.parked.clone())).collect::<Vec<_>>(), [(third, "t9".to_string(), Some(ParkWhy::AfterCancelled))]);
+            assert!(q.lock().delivered.iter().map(|d| d.id).eq([first, second]), "each once");
+        }
+    }
+
+    /// One was tried before its session ended, and no transcript can say
+    /// whether it went in. The terminal it is reopened in counts its own
+    /// turns: a higher count there doesn't mean that it did.
+    #[test]
+    fn another_terminals_count_says_nothing_of_what_waited() {
+        let (q, _d) = queue();
+        let h = Fake::default();
+        h.set("t5", "working");
+        q.add_with(&h, "t5", "Paint the boat shed.", &[], None).unwrap();
+        q.lock().items[0].turn_before = Some(3);
+        h.sessions.lock().unwrap().remove("t5");
+        q.tick(&h);
+        h.sessions.lock().unwrap().insert("t9".into(), ("idle".into(), Some(200), Some(40)));
+        assert_eq!(q.follow("t5", "t9"), 1);
+        q.tick(&h);
+        assert_eq!(*h.sent.lock().unwrap(), [("t9".to_string(), "Paint the boat shed.".to_string())]);
     }
 
     /// What a tower queued is typed as that tower's, at once or later, also after a restart; the
@@ -3261,6 +3523,257 @@ mod tests {
         q.tick(&f);
         assert!(f.sent().is_empty());
         assert_eq!(q.items()[0].parked, Some(ParkWhy::AfterCancelled));
+    }
+
+    /// Lets the time pass that a lost text waits before it is typed again.
+    fn later(q: &SendQueue) {
+        for i in &mut q.lock().items {
+            i.lost.iter_mut().for_each(|t| *t = t.saturating_sub(10 * 60_000));
+        }
+    }
+
+    /// Something on the session's screen takes what is typed: it wasn't
+    /// delivered, whatever Herdr says, and nobody watches a task the session
+    /// never had. It is typed again when the session is free, and once it is there.
+    #[test]
+    fn what_never_reached_its_session_is_typed_again() {
+        for seen in [true, false] {
+            let (q, d) = queue();
+            let h = Fake::default();
+            h.set("t5", "idle");
+            h.swallow("t5", 1, seen);
+            let (Added::Queued { id, .. }, ..) = q.add_with(&h, "t5", "Paint the boat shed.", &[], None).unwrap() else { panic!("not delivered") };
+            assert!(h.watched.lock().unwrap().is_empty() && h.recorded("delivered").is_empty() && h.notes().is_empty(), "{:?}", h.notes());
+            assert_eq!((q.items()[0].tries, q.items()[0].lost.len()), (1, 1));
+            // Not at once again.
+            q.tick(&h);
+            assert_eq!(h.sent().len(), 1);
+            // A turn of something else ends in between: still not delivered, also after a restart.
+            h.turn("t5");
+            drop(q);
+            let q = SendQueue::at(d.0.join("queue.json"));
+            later(&q);
+            h.set("t5", "working");
+            q.tick(&h);
+            assert_eq!(h.sent().len(), 1, "it works");
+            h.set("t5", "idle");
+            q.tick(&h);
+            assert_eq!((h.sent().len(), q.items().len()), (2, 0), "Herdr sees it: {seen}");
+            assert_eq!((h.recorded("delivered").len(), h.watched.lock().unwrap().clone()), (1, vec!["t5".to_string()]));
+            assert!(q.lock().delivered.iter().any(|d| d.id == id));
+            later(&q);
+            q.tick(&h);
+            assert_eq!(h.sent().len(), 2, "once is enough");
+        }
+    }
+
+    /// It came after all, later than it was looked for: it is delivered then,
+    /// and never typed a second time.
+    #[test]
+    fn what_came_late_is_not_typed_again() {
+        let (q, _d) = queue();
+        let h = Fake::default();
+        h.set("t5", "idle");
+        h.swallow("t5", 1, false);
+        q.add_with(&h, "t5", "Paint the boat shed.", &[], None).unwrap();
+        h.reached.lock().unwrap().get_mut("t5").unwrap().push((crate::history::now_ms(), "Paint the boat shed.".into()));
+        later(&q);
+        q.tick(&h);
+        assert_eq!((h.sent().len(), q.items().len(), h.recorded("delivered").len()), (1, 0, 1));
+
+        // Later still, when it was typed a second time already: the first one counts.
+        let (q, _d) = queue();
+        let h = Fake::default();
+        h.set("t5", "idle");
+        h.swallow("t5", 2, false);
+        q.add_with(&h, "t5", "Paint the boat shed.", &[], None).unwrap();
+        let first = crate::history::now_ms();
+        thread::sleep(Duration::from_millis(5));
+        later(&q);
+        q.tick(&h);
+        assert_eq!((h.sent().len(), q.items()[0].lost.len()), (2, 2));
+        h.reached.lock().unwrap().get_mut("t5").unwrap().push((first, "Paint the boat shed.".into()));
+        later(&q);
+        q.tick(&h);
+        assert_eq!((h.sent().len(), q.items().len(), h.recorded("delivered").len()), (2, 0, 1));
+    }
+
+    /// A short one that came late with the word that rode with it: both went
+    /// in, neither is typed again, also after a restart. A word given only
+    /// after it was typed still waits for the next one.
+    #[test]
+    fn what_came_late_with_its_word_is_not_typed_again() {
+        let word = "(From the tower, once: report bugs off your goal.)";
+        for (restart, rode) in [(false, true), (true, true), (false, false), (true, false)] {
+            let (q, d) = queue();
+            let h = Fake::default();
+            h.set("t5", "idle");
+            h.swallow("t5", 1, false);
+            if rode {
+                q.ride_with(&h, "t5", word).unwrap();
+            }
+            q.add_with(&h, "t5", "publish the page", &[], None).unwrap();
+            if !rode {
+                q.ride_with(&h, "t5", word).unwrap();
+            }
+            let typed = h.sent()[0].clone();
+            assert_eq!(typed.contains(word), rode);
+            h.reached.lock().unwrap().get_mut("t5").unwrap().push((crate::history::now_ms(), typed));
+            later(&q);
+            let q = if restart {
+                let mut b = q.lock();
+                b.items[0].apply(ItemEv::Claim { now_ms: crate::history::now_ms(), turn: Some(0), busy: false }).unwrap();
+                q.save(&b).unwrap();
+                drop(b);
+                drop(q);
+                let q = SendQueue::at(d.0.join("queue.json"));
+                q.recover(&h);
+                q
+            } else {
+                q
+            };
+            q.tick(&h);
+            assert_eq!((h.sent().len(), q.items().len(), h.recorded("delivered").len()), (1, 0, 1), "restart {restart}, rode {rode}");
+            assert_eq!(q.lock().riders.is_empty(), rode, "restart {restart}, rode {rode}");
+        }
+    }
+
+    /// Lost three times, and there after all: sent to the same session again
+    /// by hand, it counts as delivered and isn't typed. In another session the
+    /// same words are somebody else's.
+    #[test]
+    fn one_that_came_after_all_is_not_typed_again_by_hand() {
+        for (to, typed) in [("t5", 3), ("t7", 4)] {
+            let (q, _d) = queue();
+            let h = Fake::default();
+            h.set("t5", "idle");
+            h.set("t7", "idle");
+            h.swallow("t5", 3, false);
+            let (Added::Queued { id, .. }, ..) = q.add_with(&h, "t5", "Paint the boat shed.", &[], None).unwrap() else { panic!() };
+            for _ in 0..5 {
+                later(&q);
+                q.tick(&h);
+            }
+            assert_eq!((h.sent().len(), q.items()[0].parked.clone()), (3, Some(ParkWhy::NotTaken)));
+            h.reached.lock().unwrap().insert(to.into(), vec![(crate::history::now_ms(), "Paint the boat shed.".into())]);
+            q.retarget_with(&h, id, to).unwrap();
+            q.tick(&h);
+            assert_eq!((h.sent().len(), q.items().len(), h.recorded("delivered").len()), (typed, 0, 1), "{to}");
+        }
+    }
+
+    /// Sent to another session by hand: how often the first one took a turn
+    /// says nothing about it there.
+    #[test]
+    fn a_retargeted_one_is_not_taken_for_delivered() {
+        let (q, _d) = queue();
+        let h = Fake::default();
+        h.set("t5", "idle");
+        *h.swallows.lock().unwrap() = (1, true);
+        let (Added::Queued { id, .. }, ..) = q.add_with(&h, "t5", "Paint the boat shed.", &[], None).unwrap() else { panic!() };
+        h.sessions.lock().unwrap().insert("t7".into(), ("idle".into(), Some(100), Some(9)));
+        q.retarget_with(&h, id, "t7").unwrap();
+        q.tick(&h);
+        assert_eq!(h.sent.lock().unwrap().iter().map(|(s, _)| s.clone()).collect::<Vec<_>>(), ["t5", "t7"]);
+    }
+
+    /// A restart in the middle of the typing: the transcript says whether it went in, not the turn count.
+    #[test]
+    fn after_a_restart_the_transcript_says_whether_it_went_in() {
+        for there in [true, false] {
+            let (q, d) = queue();
+            let h = Fake::default();
+            h.set("t5", "working");
+            q.add_with(&h, "t5", "Paint the boat shed.", &[], None).unwrap();
+            let now = crate::history::now_ms();
+            {
+                let mut b = q.lock();
+                b.items[0].apply(ItemEv::Claim { now_ms: now, turn: Some(0), busy: false }).unwrap();
+                q.save(&b).unwrap();
+            }
+            drop(q);
+            h.swallow("t5", 0, false);
+            if there {
+                h.reached.lock().unwrap().get_mut("t5").unwrap().push((now + 5, "Paint the boat shed.".into()));
+            } else {
+                h.turn("t5");
+            }
+            let q = SendQueue::at(d.0.join("queue.json"));
+            q.recover(&h);
+            assert_eq!((q.items().len(), h.recorded("delivered").len()), if there { (0, 1) } else { (1, 0) });
+        }
+    }
+
+    /// Where no transcript can be read, Herdr's word counts: a turn that
+    /// didn't start is typed again, unless the session took a turn since.
+    #[test]
+    fn without_a_transcript_herdrs_word_counts() {
+        for took in [false, true] {
+            let (q, _d) = queue();
+            let h = Fake::default();
+            h.set("t5", "idle");
+            *h.swallows.lock().unwrap() = (1, true);
+            let (Added::Queued { .. }, ..) = q.add_with(&h, "t5", "Paint the boat shed.", &[], None).unwrap() else { panic!("Herdr says it started nothing") };
+            if took {
+                h.turn("t5");
+            }
+            later(&q);
+            q.tick(&h);
+            assert_eq!((h.sent().len(), q.items().len()), (if took { 1 } else { 2 }, 0));
+            // It said nothing against it: delivered, as ever.
+            h.set("t6", "idle");
+            *h.swallows.lock().unwrap() = (1, false);
+            assert!(matches!(q.add_with(&h, "t6", "Count the oars.", &[], None).unwrap().0, Added::Sent { .. }));
+        }
+    }
+
+    /// Three times and never there: not typed a fourth time. An instruction
+    /// is parked and its tower told once, a message goes back to its sender,
+    /// a note is let go. Sent again by hand, it starts anew.
+    #[test]
+    fn what_is_lost_three_times_is_not_typed_again() {
+        let api = crate::peers::Sender { address: "t2".into(), name: "api".into(), space: Some("Shop".into()) };
+        let tries = |q: &SendQueue, h: &Fake| {
+            for _ in 0..5 {
+                later(q);
+                q.tick(h);
+            }
+        };
+        let (q, _d) = queue();
+        let h = Fake::default();
+        h.set("t5", "idle");
+        h.swallow("t5", 3, false);
+        let (Added::Queued { id, .. }, ..) = q.add_with(&h, "t5", "Paint the boat shed.", &[], None).unwrap() else { panic!() };
+        tries(&q, &h);
+        assert_eq!((h.sent().len(), q.items()[0].parked.clone()), (3, Some(ParkWhy::NotTaken)));
+        let notes: Vec<String> = h.notes().into_iter().filter(|n| n.contains(&format!("#{id}"))).collect();
+        assert!(notes.len() == 1 && notes[0].contains("was typed 3 times and never reached it") && notes[0].contains(&format!("tower queue retarget {id} t5")), "{notes:?}");
+        // (Lost once more: it is on its first try again, not over.)
+        h.swallow("t5", 1, false);
+        q.retarget_with(&h, id, "t5").unwrap();
+        q.tick(&h);
+        assert_eq!((h.sent().len(), q.items()[0].parked.clone(), q.items()[0].lost.len()), (4, None, 1));
+        tries(&q, &h);
+        assert_eq!((h.sent().len(), q.items().len()), (5, 0));
+
+        let (q, _d) = queue();
+        let h = Fake::default();
+        h.set("t5", "idle");
+        h.set("t2", "working");
+        h.swallow("t5", 3, true);
+        q.add_with(&h, "t5", "which pier?", &[], Some(&api)).unwrap();
+        tries(&q, &h);
+        assert_eq!(h.sent().len(), 3);
+        assert_eq!(h.peers().iter().map(|m| m.delivered).collect::<Vec<_>>(), [false]);
+        assert!(q.items().iter().all(|i| i.session == "t2" && i.text.contains("never reached it")), "{:?}", q.items());
+
+        let (q, _d) = queue();
+        let h = Fake::default();
+        h.set("t5", "idle");
+        h.swallow("t5", 3, true);
+        q.add_note_with(&h, "t5", "[tower] The pier is closed.", false).unwrap();
+        tries(&q, &h);
+        assert_eq!((h.sent().len(), q.items().len(), h.recorded("not-sent").len()), (3, 0, 1));
     }
 
     #[test]

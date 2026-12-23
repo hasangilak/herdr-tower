@@ -141,6 +141,10 @@ impl Panel {
 
     /// The field's Hold (or Enter): on hold, with what it says.
     fn hold_entered(&mut self, id: &str, cx: &mut Context<Self>) {
+        // (Of a card that changed the user sees that first; the words stay.)
+        if self.stale_at(id, cx).is_some() {
+            return self.not_sent(&format!("hold-go-{id}").into(), super::still::No::Changed, cx);
+        }
         let reason = self.hold.field.as_ref().filter(|(i, _)| i == id).map(|(_, f)| f.read(cx).value().to_string()).unwrap_or_default();
         self.hold.field = None;
         self.send_hold(id, reason.trim(), false, cx);
@@ -213,9 +217,19 @@ impl Panel {
         )
     }
 
+    /// The lines over a card: how it came back (`came_back`), and what else waits for its session.
+    pub(super) fn back_line(d: &Decision, whole: bool) -> Option<AnyElement> {
+        let back = Self::came_back(d, whole);
+        if d.too.is_empty() {
+            return back;
+        }
+        let too = d.too.iter().map(|t| div().text_size(px(12.0)).line_height(px(17.0)).text_color(rgb(AMBER)).child(t.clone()));
+        Some(v_flex().gap(px(2.0)).children(back).children(too).into_any_element())
+    }
+
     /// The line on a card that came back from hold: why. Of an answer that was taken back, which
     /// says it again, three lines, and `whole` with the card's Details.
-    pub(super) fn back_line(d: &Decision, whole: bool) -> Option<AnyElement> {
+    fn came_back(d: &Decision, whole: bool) -> Option<AnyElement> {
         let line = |text: String| {
             let short = !whole && text.contains(TAKEN_BACK);
             div().text_size(px(12.0)).line_height(px(17.0)).text_color(rgb(AMBER)).when(short, look::lines(3)).child(text).into_any_element()

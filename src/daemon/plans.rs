@@ -2455,6 +2455,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A PR is its prediction by the files it has now: two it moved don't count twice against it.
+    /// Its score goes by where they were, too.
+    #[test]
+    fn a_pr_that_moves_files_is_still_its_prediction() {
+        use crate::prs::tests::{fake_gh, serve};
+        let gh = fake_gh("plans-moved");
+        let dir = gh.parent().unwrap().to_path_buf();
+        let plans = Plans::at(dir.join("plans.json"), Shared::new(State::new("off", "test", "test")), SendQueue::open());
+        let draft = json!({ "space": "caption-lanes", "goal": "Captions follow speakers", "sessions": [{ "repo": "/w/acme/web", "why": "the player" }] });
+        plans.change(|b| Ok(b.add(Form::Page, "Captions follow speakers", draft, |id| dir.join(id), 1).0)).unwrap();
+        std::fs::create_dir_all(dir.join("p1")).unwrap();
+        let mut r = ask("prs", "p1");
+        if let Request::Plan { prs, .. } = &mut r {
+            *prs = Some(json!({ "prs": [{ "repo": "web", "title": "Caption lanes per speaker", "files": ["src/player/lanes.ts", "src/player/fade.ts"],
+                "checks": [{ "what": "Each speaker gets a lane", "how": "npm test -- lanes.test.ts", "evidence": "the test output" }],
+                "edge_cases": [{ "case": "One speaker only", "checks": ["c1"] }], "outside": "nothing else draws captions" }] }));
+        }
+        assert!(plans.request(&r).ok);
+        plans.change(|b| {
+            let p = b.plans.iter_mut().find(|p| p.id == "p1").unwrap();
+            p.launched = Some("caption-lanes".into());
+            Ok(p.clone())
+        })
+        .unwrap();
+        serve(&gh, 7, "OPEN", json!([]), "h1");
+        let moved = |old: &str, new: &str| json!({ "filename": new, "previous_filename": old, "status": "renamed" });
+        let files = [moved("src/auth/lanes.ts", "src/player/lanes.ts"), moved("src/old/fade.ts", "src/player/fade.ts"), json!({ "filename": "src/tidy.ts", "status": "modified" })];
+        std::fs::write(dir.join("names-7.json"), json!({ "files": files }).to_string()).unwrap();
+        // (Its title says nothing the plan does: only its files show it.)
+        let pr = crate::prs::Pr { repo: "acme/web".into(), number: 7, base: "dev".into(), title: "Tidy up".into(), space: Some("caption-lanes".into()), state: "open".into(), ..Default::default() };
+        let found = super::super::score_found(&plans, &gh, &pr, &[]);
+        let score = found.score.unwrap();
+        assert_eq!((score.planned.as_deref(), found.validation.map(|v| v.checks.len())), (Some("p1#1"), Some(1)));
+        assert!(score.flags.contains(&"auth".to_string()), "{score:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn structure_of() -> Value {
         json!({
             "stages": [

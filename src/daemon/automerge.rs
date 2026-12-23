@@ -1506,7 +1506,8 @@ mod tests {
                 let m = self.git(&["rev-parse", "HEAD"]);
                 let parents: Vec<Value> = [&self.git(&["rev-parse", "HEAD^1"]), &head].map(|p| json!({ "oid": p })).to_vec();
                 self.git(&["checkout", "-q", "main"]);
-                json!({ "oid": m, "parents": { "nodes": parents } })
+                let files = self.git(&["diff", "--name-only", &format!("{m}^1"), &m]).lines().count();
+                json!({ "oid": m, "changedFilesIfAvailable": files, "parents": { "nodes": parents } })
             });
             let v = json!({ "data": { "repository": { "pullRequest": { "state": "OPEN", "mergeable": mergeable, "headRefOid": head, "baseRef": { "target": { "oid": tip } }, "potentialMergeCommit": made } } } });
             std::fs::write(self.gh.with_file_name("merging-19.json"), v.to_string()).unwrap();
@@ -1527,6 +1528,62 @@ mod tests {
             let root = self.root.clone();
             let m = AutoMerger::new(prs.clone(), || false).with_roots(move || vec![root.clone()]);
             (prs, m)
+        }
+    }
+
+    /// Without a test merge the two commits are compared, and what both have already is left out: not a file
+    /// only GitHub's list has. It names 300 at most: with that many nobody knows the rest.
+    #[test]
+    fn a_compared_file_only_github_names_stays() {
+        let s = Stacked::new("only-listed");
+        s.answers(None, "UNKNOWN");
+        serve_api(&s.gh, 19, &[], &s.git(&["rev-parse", "upper"]));
+        let read = || crate::prs::fetch_merging(&s.gh, "o/shop-api", 19);
+        let own = read().unwrap().paths();
+        // (In both commits, and the same in both.)
+        let file = |p: &str| json!({ "filename": p, "status": "modified" });
+        s.put(&[("db/migrations/0042_orders.sql", "select 1;\n")]);
+        s.git(&["checkout", "-q", "upper"]);
+        s.put(&[("db/migrations/0042_orders.sql", "select 1;\n")]);
+        s.git(&["checkout", "-q", "main"]);
+        s.answers(None, "UNKNOWN");
+        assert_eq!(read().unwrap().paths(), own, "the same in both: left out");
+        let list = |names: Vec<Value>| std::fs::write(s.gh.with_file_name("names.json"), json!({ "files": names }).to_string()).unwrap();
+        let mut names: Vec<Value> = own.iter().map(|p| file(p)).collect();
+        // (One is the same in both commits, too, and not in the diff; the other is in neither.)
+        let same = s.git(&["ls-files"]).lines().find(|p| !own.iter().any(|o| o == p) && !p.contains("0042")).unwrap().to_string();
+        assert_eq!(s.git(&["rev-parse", &format!("main:{same}")]), s.git(&["rev-parse", &format!("upper:{same}")]));
+        let only = [same, "db/migrations/0043_only_listed.sql".to_string()];
+        names.extend(only.iter().map(|p| file(p)));
+        list(names);
+        assert_eq!(read().unwrap().paths(), [own.clone(), only.to_vec()].concat());
+        list((0..299).map(|i| file(&format!("f{i}.ts"))).collect());
+        assert_eq!(read().unwrap().paths().len(), 299 + own.len());
+        list((0..300).map(|i| file(&format!("f{i}.ts"))).collect());
+        assert!(read().unwrap_err().to_string().contains("more files than GitHub names"));
+    }
+
+    /// A migration is the user's, however its lines read, and also when only GitHub's list has it.
+    #[test]
+    fn a_migration_is_never_merged_whatever_its_lines_look_like() {
+        let sql = "db/migrations/0042_orders.sql";
+        let of = |p: &str, body: &str| format!("diff --git a/{p} b/{p}\nindex 1a2b3c4..5d6e7f8 100644\n--- a/{p}\n+++ b/{p}\n@@ -1 +1,2 @@\n{body}");
+        for (how, diff, merged) in [
+            ("a line like a heading", of(sql, " select 1;\n+++ b/src/Cart.tsx\n"), false),
+            ("only in the list", of("src/Cart.tsx", "+a\n"), false),
+            ("none", of("src/Cart.tsx", "+a\n"), true),
+        ] {
+            let gh = fake_gh("odd-migration");
+            serve(&gh, 12, "dev", &["src/Cart.tsx"], "abc");
+            std::fs::write(gh.with_file_name("diff-12.patch"), diff).unwrap();
+            let files: Vec<Value> = [sql, "src/Cart.tsx"].iter().skip(usize::from(merged)).map(|p| json!({ "filename": p, "status": "modified" })).collect();
+            std::fs::write(gh.with_file_name("names-12.json"), json!({ "files": files }).to_string()).unwrap();
+            let prs = found(&gh, 12, &ui(), true);
+            pass_all(&prs, "o/app#12");
+            let m = AutoMerger::new(prs.clone(), || true);
+            m.tick();
+            assert_eq!(calls(&gh).contains("pr merge"), merged, "{how}");
+            assert_eq!(prs.get("o/app#12").unwrap().score.unwrap().flags.contains(&"migration".to_string()), !merged, "{how}");
         }
     }
 
@@ -1662,7 +1719,7 @@ mod tests {
         pass_all(&prs, k);
         let m = AutoMerger::new(prs.clone(), || true);
         // GitHub describes it against base0; by the time of the merge its base is at base1.
-        let old = json!({ "data": { "repository": { "pullRequest": { "state": "OPEN", "mergeable": "MERGEABLE", "headRefOid": "s1", "baseRef": { "target": { "oid": "base0" } }, "potentialMergeCommit": { "oid": "made-73", "parents": { "nodes": [{ "oid": "base0" }, { "oid": "s1" }] } } } } } });
+        let old = json!({ "data": { "repository": { "pullRequest": { "state": "OPEN", "mergeable": "MERGEABLE", "headRefOid": "s1", "baseRef": { "target": { "oid": "base0" } }, "potentialMergeCommit": { "oid": "made-73", "changedFilesIfAvailable": 1, "parents": { "nodes": [{ "oid": "base0" }, { "oid": "s1" }] } } } } } });
         std::fs::write(gh.with_file_name("merging-73.json"), old.to_string()).unwrap();
         std::fs::write(gh.with_file_name("tip"), "base1").unwrap();
         assert!(m.tick().is_empty() && !calls(&gh).contains("pr merge"));

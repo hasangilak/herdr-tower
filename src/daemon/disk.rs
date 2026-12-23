@@ -3,8 +3,11 @@
 //! card for the user when it is almost full. Both once per stretch of little
 //! room, over a restart of the daemon too (`disk.json`).
 
-use crate::disk::{Knows, Limits, Place, Stretch, Working, card, for_card, notes};
-use std::path::{Path, PathBuf};
+use crate::disk::{Knows, Limits, Looked, Others, Stretch, Time, Weighed, Working, card, for_card, notes, weights};
+use crate::hc::{Lookup, Row};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 const CHECK_EVERY: Duration = Duration::from_secs(60);
@@ -12,8 +15,8 @@ const FIRST_CHECK: Duration = Duration::from_secs(40);
 
 /// What a look needs of the rest of the tower.
 trait World {
-    /// The folders, measured (walked only when something is due).
-    fn measured(&self) -> Vec<Place>;
+    /// The folders, measured (walked only when something is due). `weighed`: what they weighed the last time.
+    fn measured(&self, weighed: &BTreeMap<PathBuf, Weighed>) -> Looked;
     /// The space whose own tower takes what is about `space` (None: the main one).
     fn tower(&self, space: &str) -> Option<String>;
     /// The PRs that wait for their reviewer because of the disk, once one has waited `crate::disk::LATE_MS` (else 0).
@@ -25,32 +28,47 @@ trait World {
 struct Real;
 
 impl World for Real {
-    fn measured(&self) -> Vec<Place> {
-        let until = Instant::now() + crate::disk::MEASURE_LIMIT;
+    fn measured(&self, weighed: &BTreeMap<PathBuf, Weighed>) -> Looked {
+        let time = Time::until(Instant::now() + crate::disk::MEASURE_LIMIT);
+        let real = |p: &str| std::fs::canonicalize(p).unwrap_or_else(|_| p.into());
+        // (Before the sessions are asked: one that starts meanwhile has none among these.)
+        let kept: Vec<PathBuf> = crate::disk::scratchpads(&crate::disk::scratch_root()).iter().map(|p| real(&p.to_string_lossy())).collect();
+        let rows = crate::hc::list_on(None).inspect_err(|e| eprintln!("[disk] the sessions couldn't be listed: {e:#}")).ok();
         let hooks = super::sessions::registry().all();
-        let sessions: Vec<Working> = crate::hc::list_on(None)
-            .unwrap_or_default()
-            .iter()
-            .filter(|t| crate::hc::agent_app(t).is_some() && t["state"].as_str().is_none_or(|s| s == "live"))
-            .filter_map(|t| {
-                let address = t["address"].as_str()?.to_string();
-                let transcript = hooks.iter().find(|h| h.terminal == address).map(|h| h.transcript.clone()).filter(|p| !p.is_empty() && Instant::now() < until);
-                Some(Working {
-                    name: crate::hc::spoken_name(t),
-                    space: crate::spaces::space_of(t),
-                    cwd: t["cwd"].as_str().unwrap_or("").to_string(),
-                    scratch: transcript.and_then(|p| crate::calls::own(Path::new(&p), None).scratch),
-                    address,
-                })
-            })
-            .collect();
+        let scratch = |t: &Value| -> Option<Vec<String>> {
+            time.left()?;
+            let hook = hooks.iter().find(|h| t["address"] == h.terminal.as_str() && !h.transcript.is_empty()).map(|h| PathBuf::from(&h.transcript));
+            // (One the hooks haven't told of: its process says.)
+            hook.or_else(|| crate::questions::transcript_path_of(crate::accounts::claude_pid(t)?)).map(|p| crate::calls::scratchpads(&p))
+        };
+        // (Herdr hanging takes no more than the time there is.)
+        let whole = |a: &str| if time.left().is_some() { crate::hc::lookup(a) } else { Lookup::Unreachable("no time is left".into()) };
+        let (sessions, all, known) = working(rows.as_deref(), &whole, &scratch);
+        // Whose scratchpads are in use: every Claude Code that runs on this Mac, in a terminal of the tower or not.
+        let running = crate::accounts::claudes();
+        let mut others = Others { sure: known && all && running.is_some(), ..Default::default() };
+        for pid in running.iter().flatten() {
+            let at = time.left().and_then(|_| crate::questions::transcript_path_of(*pid));
+            let of = at.as_deref().map(crate::calls::scratchpads).unwrap_or_default();
+            others.copied.extend(at.as_deref().map(crate::calls::copied).unwrap_or_default().iter().map(|p| real(p)));
+            others.sure &= !of.is_empty();
+            others.running.extend(of.iter().map(|p| real(p)));
+        }
+        // And those of the sessions a restart lost, that the user can still have back.
+        let book = crate::reopen::load_from(&crate::reopen::path()).unwrap_or_default();
+        for k in book.sessions.iter().filter(|k| !k.transcript.is_empty()) {
+            others.lost.extend(time.left().map(|_| crate::calls::scratchpads(std::path::Path::new(&k.transcript))).unwrap_or_default().iter().map(|p| real(p)));
+        }
         let prs = crate::prs::load_from(&crate::config::ui_dir());
         let pr_of = |repo: &str, branch: &str| prs.values().filter(|p| p.head == branch && p.repo.eq_ignore_ascii_case(repo) && !p.session.is_empty()).max_by_key(|p| p.found_ms).map(|p| p.session.clone());
         let named: Vec<String> = crate::spaces::load().missions.into_keys().chain(sessions.iter().filter_map(|s| s.space.clone())).collect();
         let space_in = |folder: &str| named.iter().find(|s| crate::worktrees::folders(s).iter().any(|f| f == folder)).cloned();
-        let mut places = crate::disk::places(&sessions, &Knows { pr_of: &pr_of, space_in: &space_in }, until);
-        crate::disk::measure(&mut places, until);
-        places
+        let mut places = crate::disk::places(&sessions, &Knows { pr_of: &pr_of, space_in: &space_in }, &time);
+        crate::disk::add_others(&mut places, kept, &sessions, &others);
+        // (Short while they were looked for, not while they were measured: those are named.)
+        let partly = !all || time.was_short();
+        crate::disk::measure(&mut places, &time, weighed);
+        Looked { places, partly }
     }
 
     fn tower(&self, space: &str) -> Option<String> {
@@ -64,6 +82,39 @@ impl World for Real {
     fn tell(&self, space: Option<&str>, text: &str) -> bool {
         super::brains::note(space, text, true).inspect_err(|e| eprintln!("[disk] no tower could take the note{} ({e:#}): again at the next look", space.map(|s| format!(" for {s}")).unwrap_or_default())).is_ok()
     }
+}
+
+/// The sessions that work on this Mac, whether all of them could be told, and
+/// whether each Claude Code's scratchpad is known.
+/// `rows`: `hc ls` (None: it didn't answer). A row says neither which app a
+/// session is nor which space it is in, so each is looked up whole.
+/// `scratch`: its scratchpads (None: not known).
+fn working(rows: Option<&[Row]>, whole: &dyn Fn(&str) -> Lookup, scratch: &dyn Fn(&Value) -> Option<Vec<String>>) -> (Vec<Working>, bool, bool) {
+    let (mut found, mut all, mut known) = (vec![], rows.is_some(), true);
+    for row in rows.unwrap_or_default() {
+        let t = match whole(&row.address) {
+            Lookup::Found(t) => t,
+            Lookup::Gone => continue,
+            Lookup::Unreachable(_) => {
+                all = false;
+                continue;
+            }
+        };
+        let app = crate::hc::agent_app(&t);
+        if app.is_none() || t["state"].as_str().is_some_and(|s| s != "live") {
+            continue;
+        }
+        let scratch = scratch(&t).unwrap_or_default();
+        known &= !scratch.is_empty() || app.as_deref() != Some("claude-code");
+        found.push(Working {
+            address: row.address.clone(),
+            name: crate::hc::spoken_name(&t),
+            space: crate::spaces::space_of(&t),
+            cwd: row.cwd.clone(),
+            scratch,
+        });
+    }
+    (found, all, known)
 }
 
 /// Looks every `CHECK_EVERY` (not in a test daemon).
@@ -119,15 +170,16 @@ impl Watch {
             return self.send(w);
         }
         let before = self.now.clone();
-        let places = w.measured();
+        let looked = w.measured(&self.now.weighed);
+        self.now.weighed = weights(&looked.places, &self.now.weighed);
         if due.note {
-            self.now.unsent = notes(&places, &|s| w.tower(s), left, l);
+            self.now.unsent = notes(&looked, &|s| w.tower(s), left, l);
             eprintln!("[disk] {left:.1} GB left, under {}: a note for {} of the towers", l.note, self.now.unsent.len());
         }
         if due.card
             && let Some(said) = self.now.card.as_mut()
         {
-            said.biggest = for_card(&places);
+            said.biggest = for_card(&looked);
             // (Not if the user took it in meanwhile: that would raise it again.)
             if decisions.disk_card_open() {
                 decisions.offer_disk(Some(card(said)));
@@ -157,6 +209,8 @@ impl Watch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::disk::Place;
+    use serde_json::json;
     use std::cell::RefCell;
 
     #[derive(Default)]
@@ -169,10 +223,10 @@ mod tests {
     }
 
     impl World for Fake {
-        fn measured(&self) -> Vec<Place> {
+        fn measured(&self, _: &BTreeMap<PathBuf, Weighed>) -> Looked {
             *self.walks.borrow_mut() += 1;
             let place = |path: &str, who: &str, space: &str, gb: f64| Place { path: path.into(), whose: vec![who.into()], spaces: [space.to_string()].into(), gb: Some(gb), ..Default::default() };
-            vec![place("/w/shop/target", "t5 checkout", "Shop", 31.0), place("/w/menu/target", "t7 menu", "Menu", 4.0)]
+            Looked { places: vec![place("/w/shop/target", "t5 checkout", "Shop", 31.0), place("/w/menu/target", "t7 menu", "Menu", 4.0)], partly: false }
         }
         fn tower(&self, space: &str) -> Option<String> {
             (space == "Shop").then(|| space.to_string())
@@ -187,6 +241,29 @@ mod tests {
             self.told.borrow_mut().push((space.map(String::from), text.to_string()));
             true
         }
+    }
+
+    /// A row of `hc ls` has no app and no space: the sessions are found all the same.
+    #[test]
+    fn the_sessions_are_found_from_the_rows_herdr_lists() {
+        let row = |a: &str, agent: &str, cwd: &str| crate::hc::row(json!({ "address": a, "agent": agent, "cwd": cwd, "state": "live", "status": "idle", "turn": 3, "where": "Shop / menu" }));
+        let rows = [row("t5", "claude-code", "/w/shop"), row("t6", "zsh", "/w/shop"), row("t7", "codex", "/w/docs"), row("t8", "claude-code", "/w/shop")];
+        let whole = |a: &str| match a {
+            "t5" => Lookup::Found(json!({ "address": a, "cwd": "/w/shop", "state": "live", "status": { "app": "claude-code", "state": "idle" }, "labels": { "where": "Shop / menu", "tower.name": "menu" } })),
+            "t6" => Lookup::Found(json!({ "address": a, "cwd": "/w/shop", "state": "live", "labels": { "where": "Shop / shell" } })),
+            "t7" => Lookup::Found(json!({ "address": a, "cwd": "/w/docs", "state": "live", "status": { "app": "codex", "state": "idle" } })),
+            _ => Lookup::Gone,
+        };
+        let scratch = |t: &Value| (t["address"] == "t5").then(|| vec!["/tmp/s/1/scratchpad".to_string()]);
+        let (found, all, known) = working(Some(&rows), &whole, &scratch);
+        assert!(all && known, "one that ended meanwhile isn't missing, and Codex has no scratchpad");
+        assert!(!working(Some(&rows), &whole, &|_| None).2, "a Claude Code whose scratchpad nobody knows");
+        let of = |w: &Working| (w.address.clone(), w.space.clone(), w.cwd.clone(), w.scratch.len());
+        assert_eq!(found.iter().map(of).collect::<Vec<_>>(), [("t5".into(), Some("Shop".into()), "/w/shop".into(), 1), ("t7".into(), None, "/w/docs".into(), 0)]);
+        assert_eq!(found[0].name, "menu");
+        // Herdr doesn't answer, for all or for one: they aren't all of them.
+        assert_eq!(working(None, &whole, &scratch), (vec![], false, true));
+        assert!(!working(Some(&rows), &|a| if a == "t7" { Lookup::Unreachable("busy".into()) } else { whole(a) }, &scratch).1);
     }
 
     #[test]

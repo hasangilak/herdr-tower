@@ -156,7 +156,7 @@ trait World: Send + Sync {
     /// The newest version installed.
     fn newest(&self) -> Option<Version>;
     /// The live terminals here, as `hc ls` rows (`get` has the whole of one). None: Herdr doesn't say.
-    fn sessions(&self) -> Option<Vec<Value>>;
+    fn sessions(&self) -> Option<Vec<hc::Row>>;
     fn get(&self, address: &str) -> Lookup;
     /// Another tower's (a test one's, or the real one's).
     fn left_alone(&self, t: &Value) -> bool;
@@ -371,10 +371,10 @@ impl Restarts {
         }
         let Some(newest) = w.newest() else { return };
         for row in &sessions {
-            let address = row["address"].as_str().unwrap_or_default();
+            let address = row.address.as_str();
             // The list's rows lack its labels, its command line and since when: a Claude Code session is read whole.
-            let looked = match row["agent"].as_str() {
-                Some("claude-code") => match w.get(address) {
+            let looked = match row.agent.as_str() {
+                "claude-code" => match w.get(address) {
                     Lookup::Found(t) => self.ready(&t, &newest),
                     _ => Err(Wait::Unknown),
                 },
@@ -437,8 +437,8 @@ impl Restarts {
 
     /// The book without what is long over, and no card for a session that is
     /// gone (one whose program was lost keeps it: nothing else tells of it).
-    fn tidy(&self, sessions: &[Value]) {
-        let live = |a: &str| sessions.iter().any(|t| t["address"] == a);
+    fn tidy(&self, sessions: &[hc::Row]) {
+        let live = |a: &str| sessions.iter().any(|t| t.address == a);
         lock(&self.seen).retain(|a, _| live(a));
         lock(&self.waits).retain(|a, _| live(a));
         let mut b = lock(&self.book);
@@ -1097,7 +1097,7 @@ fn helpers_of(address: &str) -> Option<bool> {
     let live = hc::list_on(None).inspect_err(|e| eprintln!("[restart] {address}: {e:#}")).ok()?;
     // (The list doesn't say whose they are.)
     for t in &live {
-        match hc::lookup(t["address"].as_str()?) {
+        match hc::lookup(&t.address) {
             Lookup::Found(t) if t["state"] == "live" && hc::parent(&t) == Some(address) => return Some(true),
             Lookup::Unreachable(_) => return None,
             _ => {}
@@ -1115,7 +1115,7 @@ impl World for Real {
         crate::claude_code::installed(&crate::claude_code::versions_dir(), SETTLE).pop().map(|(v, _)| v)
     }
 
-    fn sessions(&self) -> Option<Vec<Value>> {
+    fn sessions(&self) -> Option<Vec<hc::Row>> {
         hc::list_on(None).ok()
     }
 
@@ -1528,9 +1528,9 @@ mod tests {
         fn newest(&self) -> Option<Version> {
             Version::parse(lock(&self.0).newest.as_deref().unwrap_or(NEW))
         }
-        fn sessions(&self) -> Option<Vec<Value>> {
+        fn sessions(&self) -> Option<Vec<hc::Row>> {
             // As `hc ls` gives them: rows without labels, a command line or since when.
-            let row = |(a, s): (&String, &Sim)| json!({ "address": a, "agent": s.app, "cwd": "/w/shop", "state": "live", "status": s.state, "turn": s.turn, "where": "" });
+            let row = |(a, s): (&String, &Sim)| hc::row(json!({ "address": a, "agent": s.app, "cwd": "/w/shop", "state": "live", "status": s.state, "turn": s.turn, "where": "" }));
             Some(lock(&self.0).sims.iter().filter(|(_, s)| !s.gone).map(row).collect())
         }
         fn get(&self, address: &str) -> Lookup {
