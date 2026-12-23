@@ -604,8 +604,9 @@ a = sys.argv[1:]
 open(os.path.join(d, "calls.log"), "a").write(" ".join(a) + "\n")
 # `hold`: "<the call's first words>|<which one of them>" waits (`asked` says it does) until that file is gone.
 hold = os.path.join(d, "hold")
-if os.path.exists(hold):
-    what, nth = open(hold).read().split("|")
+try: what, nth = open(hold).read().split("|")
+except FileNotFoundError: what = None  # (Also when it goes as this looks: nothing waits any more.)
+if what is not None:
     if " ".join(a).startswith(what) and sum(l.startswith(what) for l in open(os.path.join(d, "calls.log"))) == int(nth):
         open(os.path.join(d, "asked"), "w").close()
         while os.path.exists(hold): time.sleep(0.01)
