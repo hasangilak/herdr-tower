@@ -589,7 +589,8 @@ impl Left {
             (n, true) => format!("{n} sessions that have ended"),
             (n, false) => format!("{n} sessions that don't seem to run any more"),
         };
-        format!("the temporary files of {whose}, in {}", root.display())
+        // (Said wherever the folder is: whoever makes room by this would clear it whole.)
+        format!("the temporary files of {whose}, in {} (not that whole folder: running sessions have theirs in it too)", root.display())
     }
 }
 
@@ -668,7 +669,7 @@ pub fn for_card(looked: &Looked) -> Vec<String> {
     let named = top.iter().filter(|p| p.is_left()).count();
     let mut v: Vec<String> = top.into_iter().map(line_of).collect();
     if let Some(left) = left_in_all(&looked.places).filter(|l| l.n > named) {
-        v.push(format!("{:.1} GB in all in {}{}", left.gb, left.said(), if named > 0 { ", these included" } else { "" }));
+        v.push(format!("{:.1} GB in all{} in {}", left.gb, if named > 0 { ", these included," } else { "" }, left.said()));
     }
     let late = looked.places.iter().filter(|p| p.gb.is_none()).count();
     if late > 0 || looked.partly {
@@ -960,13 +961,17 @@ pub mod tests {
         let looked = Looked { places: left, partly: false };
         let n = notes(&looked, &|_| None, 18.42, &L);
         assert!(n.len() == 1 && n[0].0.is_none() && n[0].1.contains("1.4 GB in all in the temporary files of 2 sessions that have ended, in /private/tmp/claude-"), "{n:?}");
+        // The folder it names holds those of the running ones too: never without that.
+        let not_whole = " (not that whole folder: running sessions have theirs in it too)";
+        assert!(n[0].1.contains(&format!("{}{not_whole}.\n", scratch_root().display())), "{n:?}");
         assert!(n[0].1.contains("only the user can clear: they hear of it on their card"), "{n:?}");
         let card = for_card(&looked);
-        assert!(card.len() == 1 && card[0].starts_with("1.4 GB in all in the temporary files of 2 sessions that have ended, in "), "{card:?}");
+        assert!(card.len() == 1 && card[0].starts_with("1.4 GB in all in the temporary files of 2 sessions that have ended, in ") && card[0].ends_with(not_whole), "{card:?}");
         // One the card names already isn't said twice.
         let mut looked = looked;
         looked.places[0].gb = Some(5.0);
-        assert!(for_card(&looked)[1].ends_with(", these included"), "{:?}", for_card(&looked));
+        let both = &for_card(&looked)[1];
+        assert!(both.starts_with("5.7 GB in all, these included, in the temporary files of 2 sessions") && both.ends_with(not_whole), "{both}");
         looked.places.truncate(1);
         assert_eq!(for_card(&looked).len(), 1);
         let _ = std::fs::remove_dir_all(&base);
