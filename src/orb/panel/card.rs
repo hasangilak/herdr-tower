@@ -356,7 +356,7 @@ pub(super) fn merge_answers(lines: &[Line], acts: Vec<(String, bool, MergeAct)>)
         .collect();
     // Conflicts nobody works on: its session can.
     for l in lines {
-        if let Some(label) = super::prchip::resolve_label(&l.pr) {
+        if let Some(label) = crate::fixes::button(&l.pr) {
             let label = if lines.len() > 1 { format!("{label} in #{}", l.pr.number) } else { label.to_string() };
             out.push(Answer::new(label, Press::Resolve(l.pr.key())));
         }

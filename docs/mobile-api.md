@@ -1196,6 +1196,7 @@ of one repo waiting for a merge in one space are one decision.
   "summary": "",                     // what it is about in a sentence or two: show it whole, under the title
   "full": "",                        // all there is to read, when the card shows less of it: offer it ("Full message")
   "detail": "",                      // more to read before deciding: the command, the plan; "" when none
+  "sends": [],                       // what a button sends beyond what it says: {"question", "label", "text", "note"}
   "why": "design",
   "does": ["unsure"],                // what an answer does that can't be taken back: "merge", "deploy", "delete", "spend", "secrets"; "unsure" when none was found
   "options": [
@@ -1309,11 +1310,7 @@ On a `merge` card, offer a text field under its PRs ("Ask for a change to this P
   from before this has no `does`: open the card.
 - `full`: the whole text in markdown (up to 6000 characters), when the card
   shows less of it: a message or a command behind a `summary`, or a command
-  whose `detail` is cut. Where an answer sends more than its label, a paragraph for
-  each such answer stands before that text (`The answer "Blue" sends: …`, whatever its
-  length), so `full` is there on such a card even when it shows all the rest. While a card
-  has no `summary`, its `detail` starts with them too. Show it on
-  request, whole, under `title_full` when that is longer than the
+  whose `detail` is cut. Show it on request, under `title_full` when that is longer than the
   title. It is left out of a list's `closed` ones (`GET /v1/decisions/<id>` has
   it). A tower from before this has neither `summary` nor `full`: show
   `detail`.
@@ -1327,6 +1324,41 @@ On a `merge` card, offer a text field under its PRs ("Ask for a change to this P
   another decision); `""` for a `merge` (its `prs` say it) and
   whenever there is nothing more. A tower from before this has no `detail`:
   read a missing one as `""`.
+- `sends`: what a button sends, for each one that sends more than it says:
+  a list of `{"question","label","text","note"}`, in the order of the
+  buttons. Offer it on the card (never only in a notification), before the
+  button is pressed.
+  - `text` is what goes in, to the letter and never cut: plain text, with its
+    line breaks. Draw it as it is and not as markdown, which would leave out
+    marks, tags and addresses. It can be long (a repair's request has about
+    1500 characters): let it scroll.
+  - `label` is the button's: an option's `label`, or that of a button the
+    apps draw themselves (`Resolve conflicts`, `Bring up to date`, `Have it
+    repaired`). `Try again` and `Look into it` are options.
+  - `question` says what the button answers where a card has several: one of
+    a question set's questions in its own words, or the PR (`owner/repo#n`)
+    of a `merge` card. `""` on any other card. With several questions, all
+    the answers go in as one text, each `text` on a line behind its number
+    (`1. …`).
+  - `note` says in a sentence or two of the tower's what the button does
+    besides, or what only its press can know: the lines of a failed check's
+    log, for which `text` has a place in brackets, or that a PR's session is
+    gone and another one gets the text, worded for one that doesn't own the
+    PR. `""`: nothing. Show it under the text, as the tower's words and apart
+    from it.
+
+  In a session's own dialog nothing is typed when an option is picked:
+  `text` is what is picked there, in the dialog's words, where the button
+  calls it something else. A button without an entry sends its label, word
+  for word (from a raised card with what it is about in front: `About "…":
+  the user decided: Blue.`), or nothing: "Drop it", and the tower's own cards
+  whose options say what they do. On a card for a whole account (`key` starts
+  with `account:`) every option has one, because a sentence goes in with each.
+  An entry changes only when what its button sends does: another session or a
+  detail added to the card is no change of it. So compare `label` and `text`
+  with what was shown when a button is pressed, not `detail`. `[]` when every
+  button says all it sends, and once the card is over. A tower from before
+  this has no `sends`: show nothing, as before.
 - `why`: the reason a question went to the user (the tower's words), the
   category a raise gave (`merge`, `deploy`, `delete`, `data`, `secrets`,
   `money`, `design`, `failed`, `waiting`, …), `merge`, or `failed`.

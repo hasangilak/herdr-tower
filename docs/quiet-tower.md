@@ -523,15 +523,14 @@ set (one question, no recommendations, the user's) now comes with them
   in front: "Delete the old menu? Yes"), and for an answer pressed on it
   that still waits for its session. A tower's own answers may say more in the reply,
   how the work is done, but decide nothing the label doesn't
-  say (`assets/tower-core.md`). For every answer whose text isn't its
-  label, word for word, from `tower recommend` or `tower raise`, the
-  card's Details say `The answer "Blue" sends: …`, the whole text
-  (`Decision::sends_view`, first in the `full` both apps show there, and in
-  `detail` while a card has no summary). It is made when the card is shown and is
-  no part of what the card is about: raises are compared, and PRs found in
-  them, without it. On a card for the whole account a button sends its
-  label and one sentence that goes with every answer: that stands there
-  too. The tower's own cards send nothing: no such line there;
+  say (`assets/tower-core.md`). For every button that sends more than it says, the
+  card carries the whole text beside it (`sends`, `docs/mobile-api.md`):
+  a recommended answer's reply, a raised option's, what every session on a
+  card for the whole account hears, a plan answer with its reason, and the
+  tower's own "Try again", "Look into it", "Resolve conflicts" and "Have it
+  repaired". It is made by the code that sends it, when the card is shown,
+  and is no part of what the card is about: raises are compared, and PRs
+  found in them, without it;
 - "Go ahead" ("Go ahead with what you proposed.") and "Not yet" ("Not
   yet: hold off and wait for me."), when the call fails, brings fewer than
   two, or takes longer than fifteen seconds (`OWN_MS`). Of those made here

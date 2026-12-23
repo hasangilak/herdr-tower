@@ -1217,6 +1217,9 @@ pub fn own_repo() -> Option<String> {
     built.join("Cargo.toml").is_file().then(|| built.display().to_string())
 }
 
+/// What "Look into it" does with the words it files (`finding_of`), on its card.
+pub const LOOK_DOES: &str = "This is filed as a finding in the tower's own repo. The main tower publishes it as a page, and opens a space whose session works on it.";
+
 /// The finding for a card's changes (`version`, its words `text`): in the
 /// tower's own repo, found by the watch (no session, no space).
 pub fn finding_of(version: &str, text: &str, repo: &str) -> crate::findings::Report {

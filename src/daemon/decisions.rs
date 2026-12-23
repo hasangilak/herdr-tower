@@ -1161,9 +1161,7 @@ impl Decisions {
                 Ok(json!({ "ok": true, "id": id, "state": "answered", "answer": label, "sent": sent, "errors": errors, "rule": rule }))
             }
             Act::Requeue { task, text } => {
-                // In the user's words: the queue takes the same instruction again for a retry of its own.
-                let words = if text.is_empty() { "The user says: try it once more.".to_string() } else { format!("The user says: {text}") };
-                let r = (with.agenda)(&crate::agenda::Cmd { action: "requeue".into(), target: task.clone(), text: words, ..Default::default() });
+                let r = (with.agenda)(&crate::agenda::Cmd { action: "requeue".into(), target: task.clone(), text: decisions::again(&text), ..Default::default() });
                 if !r.ok {
                     return Err(Refused::Failed(r.error.unwrap_or_default()));
                 }
@@ -1641,6 +1639,72 @@ pub(super) mod tests {
 
     fn shared() -> Shared {
         Shared::new(super::super::state::State::new("ptt", "test", "test"))
+    }
+
+    /// Every button of the tower's cards, pressed: what goes out, to a session,
+    /// a task or a plan, is what the card said it sends, or its label.
+    #[test]
+    fn what_a_press_sends_is_what_its_card_said() {
+        let asks = |s: &Shared| crate::daemon::asks::Asks::new(s.clone(), Arc::new(crate::daemon::lan::hub::Hub::default()), "normal");
+        let raised = |b: &Decisions, why: &str, text: &str| {
+            let options = decisions::options_from(&json!([{ "label": "Yes", "text": "Yes, and tell the kitchen." }, { "label": "Not yet", "text": "" }])).unwrap();
+            b.raise(Raise { why: why.into(), options, ..raise("Shop", "t1", text) }).0.id
+        };
+        let failed = |b: &Decisions| b.change(|b, now| b.failed(decisions::Failure { task: "a3.2".into(), title: "Print the menu".into(), space: None, who: Some(Who::new("t1", "shop")), why: "no paper".into() }, now)).id;
+        let plan = |b: &Decisions, question: &str| {
+            let options = vec![("Blue".into(), "as in the shop".into(), true), ("Green".into(), String::new(), false)];
+            b.plan_question(decisions::PlanAsk { plan: "p1".into(), question: question.into(), space: None, title: "Which colour?".into(), detail: String::new(), options }).0
+        };
+        type Make<'a> = &'a dyn Fn(&Decisions) -> String;
+        let kinds: [(&str, Make, [Option<&str>; 2]); 5] = [
+            ("raised", &|b| raised(b, "design", "Put the summer menu online?"), [Some("Yes, and tell the kitchen."), None]),
+            ("account", &|b| raised(b, "money", "GitHub Actions billing: the payment failed and no job starts. Go on?"), [Some(""), Some("")]),
+            ("failed", &|b| failed(b), [Some("The user says: try it once more."), None]),
+            ("plan", &|b| plan(b, "q1"), [Some("Blue (as in the shop)"), None]),
+            ("revision", &|b| plan(b, "rev:2"), [None, None]),
+        ];
+        for (kind, make, want) in kinds {
+            for (n, want) in want.into_iter().enumerate() {
+                let s = shared();
+                let file = std::env::temp_dir().join(format!("tower-press-{}-{kind}-{n}.json", std::process::id()));
+                let _ = std::fs::remove_file(&file);
+                let d = Decisions::at(s.clone(), file.clone());
+                let id = make(&d);
+                let card = d.get(&id).unwrap();
+                let label = card.options[n].label.clone();
+                let said = card.view(false)["sends"].as_array().unwrap().iter().find(|e| e["label"] == label.as_str()).map(|e| e["text"].as_str().unwrap().to_string());
+                assert_eq!(said.is_some(), want.is_some(), "{kind}, {label}: {said:?}");
+                let out: Mutex<Vec<String>> = Mutex::default();
+                let put = |text: &str| out.lock().unwrap().push(text.to_string());
+                let send = |session: &str, text: &str| -> Result<Value> {
+                    put(text);
+                    Ok(json!({ "session": session, "queue_id": "q1", "sent": false }))
+                };
+                let agenda = |c: &crate::agenda::Cmd| {
+                    if c.action == "requeue" {
+                        put(&c.text);
+                    }
+                    crate::protocol::Response { ok: true, error: None, state: None }
+                };
+                let reopen = |_: &crate::reopen::Pick| -> Result<Value> { panic!("no reopen") };
+                let accounts = |_: bool| -> Result<Value> { panic!("no accounts") };
+                let plan = |_: &str, _: &str, answer: &str| -> Result<Value> {
+                    put(answer);
+                    Ok(json!({}))
+                };
+                d.answer_with(&id, &json!({ "choice": n }), true, &Carry { asks: &asks(&s), send: &send, agenda: &agenda, reopen: &reopen, accounts: &accounts, plan: &plan }).unwrap();
+                let _ = std::fs::remove_file(&file);
+                let out = out.into_inner().unwrap();
+                match said {
+                    Some(said) => {
+                        assert_eq!(out, [said.clone()], "{kind}, {label}");
+                        assert!(want.is_some_and(|w| w.is_empty() || w == said), "{kind}, {label}: {said}");
+                    }
+                    // (A dropped task gets no words; a revision's answer is only read for which one it is.)
+                    None => assert!(kind == "revision" || out.iter().all(|t| t.trim_end_matches('.').ends_with(&label)), "{kind}, {label}: {out:?}"),
+                }
+            }
+        }
     }
 
     fn raise(space: &str, session: &str, text: &str) -> Raise {
