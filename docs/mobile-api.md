@@ -1603,6 +1603,9 @@ saying so to a tower in chat (the tower holds it with their words).
   back. It means nothing else. The card is open and not on hold, also when it
   was answered from there. An app that shows both lines shows this one once.
 - It can still be answered, merged or dismissed while held, as any other.
+- One PR the user doesn't want merged yet (said to a tower: `tower pr hold`) is
+  a merge card on hold too, with that PR alone. It may never have been in the
+  queue, and its PR may be a draft or under review (`prs[].merge` says so).
 - A merge on hold is never merged by the tower itself, and one that is back in
   the queue neither: from the hold on only the user's press merges it.
 

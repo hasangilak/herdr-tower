@@ -446,7 +446,9 @@ pub enum Request {
         from: Option<String>,
     },
     /// A decision put on hold (`reason`: the user's words, may be empty),
-    /// or let go from hold (`unhold`; `reason`: what brought it back). `by`:
+    /// or let go from hold (`unhold`; `reason`: what brought it back). `id`
+    /// may be a PR's key too (`tower pr hold`): that PR isn't merged yet, card
+    /// or not; let go, it goes its way again (`reason`: the user's words). `by`:
     /// who (`mac`, `phone:<device>`); none: the caller's terminal (`from`)
     /// says (a brain's name), else `cli`.
     Hold {

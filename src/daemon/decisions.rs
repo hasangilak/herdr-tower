@@ -513,17 +513,35 @@ impl Decisions {
             r => (r, None),
         };
         match r {
-            Ok(d) => {
-                let mut v = d.view(in_muted(&d, &(self.muted)()));
-                if let Some(says) = says.filter(|s| !s.is_empty()) {
-                    v["says"] = says.into();
-                }
-                Ok(v)
-            }
+            Ok(d) => Ok(self.with_says(&d, says)),
             Err(e) => Err(match self.get(id) {
                 Some(d) if d.closed_ms.is_some() => Refused::Closed { id: id.to_string(), state: d.state },
                 _ => Refused::Bad(format!("{e:#}")),
             }),
+        }
+    }
+
+    fn with_says(&self, d: &Decision, says: Option<String>) -> Value {
+        let mut v = d.view(in_muted(d, &(self.muted)()));
+        if let Some(says) = says.filter(|s| !s.is_empty()) {
+            v["says"] = says.into();
+        }
+        v
+    }
+
+    /// `tower pr hold`: `pr`, open, is on hold on a card of its own (`Book::hold_pr`), with `words`, the user's. As `hold_with`.
+    pub fn hold_pr(&self, pr: &Pr, words: &str, by: &str) -> Result<Value, Refused> {
+        let card = Decision { kind: decisions::Kind::Merge, prs: vec![decisions::PrRef::of(pr)], ..Default::default() };
+        let stand = || self.stand(&card).and_then(Result::ok).unwrap_or_default();
+        let d = self.held_by(&stand(), by, |b, now| b.hold_pr(pr, words, by, now)).map_err(|e| Refused::Failed(format!("{e:#}")))?;
+        Ok(self.with_says(&d, Some(says_of_hold(&stand(), false))))
+    }
+
+    /// `tower pr unhold`: no card holds the merge of `k` any more. (The mark on the PR itself goes after this: `Prs::let_go`.)
+    pub fn unhold_pr(&self, k: &str) {
+        for d in self.change(|b, now| b.unhold_pr(k, now)) {
+            eprintln!("[decisions] {} is on hold no longer: they said it may go in: {}", d.id, d.title);
+            record_hold(&d, "you said it may go in");
         }
     }
 

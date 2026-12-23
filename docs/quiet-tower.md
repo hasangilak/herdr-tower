@@ -837,8 +837,10 @@ is asked for, and `state.json` carries them marked `muted: true`.
 - `tower dismiss <id>`: out of the queue, nothing sent (a question's sets
   are dismissed with it; a merge's PRs then wait for the user's press).
 - `tower hold <id> [--reason "<the user's words>"]` and `tower unhold <id>
-  [--why "<what is done now>"]`: see "On hold" below.
-- Whose word it is (`src/daemon/word.rs`): these four are the user's to do.
+  [--why "<what is done now>"]`: see "On hold" below. So for one PR, card or
+  no card: `tower pr hold <pr> --reason "<the user's words>"` and
+  `tower pr unhold <pr>`.
+- Whose word it is (`src/daemon/word.rs`): these are the user's to do.
   A tap on the Mac or the phone and a shell of their own in Herdr go through
   as they are. From a tower or a session `answer` and `dismiss` go through
   only on what the user said to it since the card (or the question) asked what
@@ -851,7 +853,10 @@ is asked for, and `state.json` carries them marked `muted: true`.
   An answer the user took back (`tower take-back`, Undo) uses up what they said
   before: only words from then on answer the card.
   `unhold`: the same since it was put on hold; a tower also when what it
-  waited for is done (`--why`). Anything else is refused in one sentence
+  waited for is done (`--why`). `tower pr hold` goes by the rule of `hold`,
+  since the tower knows the PR. `tower pr unhold` only by what they said since
+  it was held (`--reason "<their words>"` gives it), also for a tower: the PR
+  may be merged by itself then. Anything else is refused in one sentence
   (`ok: false`), and the card stays. The tower's own answers
   (`tower recommend`) have their own rules and don't come through here.
 - `tower take-back <id> --why "<what makes it moot>"`: a tower takes back its
@@ -911,6 +916,25 @@ card, means the card is still the user's but not now. Holding it
     are all the user's to merge, and say why (`Book::holds_lost`,
     `Pr::held_unknown`). That stays so, over a restart too, until `prs.json` has
     it: on a full disk that can be a while.
+- **One PR alone** ("don't merge #12 yet", said in the chat): `tower pr hold
+  <pr> --reason "<their words>"` (`Book::hold_pr`), wherever it stands: with no
+  card (a draft, a review at work, one the tower is on its way to merge), on a
+  card, dismissed.
+  - It is a merge card on hold like any other, with that PR alone, and holds it
+    as one does. It is the card the PR has alone, or a new one, under a key of
+    its own (`merge:<space>:<repo> #12`): what it was on a card with stays there
+    as it is, and a PR that comes later is no part of it. A "Merge all" that has
+    it stops.
+  - `#12` alone is the caller's own PR, else the one in its space, else the only
+    open one with that number. Several: refused, and they are named. One the
+    tower doesn't know: refused, with how it gets to know it.
+  - It ends with the user's press, or with `tower pr unhold <pr>`: they said it
+    may go in. Then nothing holds it any more, neither the mark on the PR
+    (`Prs::let_go`) nor what a session asked (`Book::unhold_pr`): the tower
+    merges it itself, if it would have, and else its card waits for the user.
+    What else is on hold on its card stays so. The answer says which way it goes.
+  - Its card let go as any other ("Back to waiting", an update) waits for the
+    user's press. It is its space's merge card then, or joins the one there is.
 - **So does what a session asks for a merge** ("merge #61, please"), or a
   tower's raise about one, when the user puts that on hold: the PRs it means
   are held as a merge card's own are (`Decision::merges_meant`,

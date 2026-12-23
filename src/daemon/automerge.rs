@@ -1942,6 +1942,66 @@ mod tests {
 
     const HELD: &str = "you put its merge on hold, so it waits for your press";
 
+    /// "Don't merge #61 yet", said in the chat of a PR the tower is on its way to merge, so with no card: it isn't merged,
+    /// whatever is pushed or agreed, over a restart too, and stands under On hold with those words. Their press merges it;
+    /// or they say it may go in, and the tower merges it itself, as if nothing had been.
+    #[test]
+    fn a_pr_with_no_card_is_put_on_hold() {
+        for (n, end) in ["pressed", "let in", "asked for too, and let in"].into_iter().enumerate() {
+            let gh = fake_gh(&format!("auto-pr-held-{n}"));
+            let k = "o/app#61".to_string();
+            serve(&gh, 61, "dev", &["src/Cart.tsx"], "s1");
+            let prs = found(&gh, 61, &ui(), true);
+            pass_all(&prs, &k);
+            let (cards, _, m) = with_cards(&gh, &prs);
+            let held = |cards: &super::super::decisions::Decisions| cards.list(None, false)["on_hold"].as_array().unwrap().iter().map(|d| d["hold"]["reason"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+            let ask = |cards: &super::super::decisions::Decisions, prs: &Prs, words: &str, unhold: bool| super::super::hold_pr(cards, prs, &prs.get(&k).unwrap(), words, unhold, "tower-shop", true).map_err(|e| e.to_string());
+            assert_eq!(cards.list(None, true)["count"], 0, "no card of it");
+            assert_eq!(ask(&cards, &prs, "yes, go", true).unwrap_err(), "Not let go from hold: the merge of PR #61 isn't on hold.");
+            let v = ask(&cards, &prs, "don't merge #61 yet", false).unwrap();
+            assert_eq!((v["hold"]["by"].as_str(), v.get("says")), (Some("tower-shop"), None));
+            let stays = |prs: &Prs, cards: &super::super::decisions::Decisions, m: &AutoMerger, what: &str| {
+                assert_eq!((m.tick(), prscore::auto_path(&prs.get(&k).unwrap(), true)), (vec![], Path::Yours(HELD.into())), "{end}: {what}");
+                assert_eq!((held(cards), cards.list(None, false)["count"].as_u64()), (vec!["don't merge #61 yet".to_string()], Some(0)), "{end}: {what}");
+            };
+            stays(&prs, &cards, &m, "ready");
+            drop((prs, cards, m));
+            let prs = Prs::at(gh.with_file_name("prs-61.json"), gh.clone());
+            let (cards, merges, m) = with_cards(&gh, &prs);
+            stays(&prs, &cards, &m, "started anew");
+            assert!(!calls(&gh).contains("pr merge"), "{end}: {}", calls(&gh));
+            if end.starts_with("asked") {
+                // Its session asks for the merge as well, and that is on hold: their word now is for the PR, wherever it is held.
+                let mut set = crate::questions::wait_set("t7", "web", "The cart is done. Still waiting on you: merging #61 into dev.", "Still waiting on you: merging #61 into dev.", "");
+                set.space = Some("shop".into());
+                crate::daemon::card::sync(&mut set);
+                cards.sync_questions(&[set], &|_| crate::decisions::State::Stopped, &|| true);
+                let id = cards.list(None, false)["decisions"][0]["id"].as_str().unwrap().to_string();
+                assert_eq!(cards.hold_with(&id, "after lunch", false, "mac").unwrap()["hold"]["merges"], json!([k]));
+                std::thread::sleep(std::time::Duration::from_millis(3));
+                assert_eq!(ask(&cards, &prs, "#61 can go in now", true).unwrap()["line"], "The tower is merging it.");
+                assert_eq!((held(&cards), m.tick()), (vec!["after lunch".to_string()], vec![k.clone()]));
+            } else if end == "let in" {
+                assert_eq!(ask(&cards, &prs, "#61 can go in now", true).unwrap(), json!({ "pr": k, "line": "The tower is merging it." }));
+                assert_eq!((held(&cards).len(), cards.list(None, false)["count"].as_u64(), m.tick()), (0, Some(0), vec![k.clone()]));
+            } else {
+                let pr = prs.get(&k).unwrap();
+                let shown = [(k.clone(), crate::merges::As { head: pr.head_sha.clone(), base: pr.base.clone() })].into();
+                merges.request("start", "", &cards.merge_card(), &super::super::merges::Press { prs: std::slice::from_ref(&k), shown: &shown, now: vec![k.clone()] }, "mac").unwrap();
+                assert_eq!((held(&cards).len(), prs.get(&k).unwrap().held_ms), (0, None));
+                let t = std::time::Instant::now();
+                while prs.get(&k).unwrap().open() {
+                    assert!(t.elapsed().as_secs() < 20, "{end}: {}", calls(&gh));
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }
+            for (unhold, no) in [(false, "Not put on hold"), (true, "Not let go from hold")] {
+                let e = ask(&cards, &prs, "don't merge #61 yet", unhold).unwrap_err();
+                assert!(e.starts_with(&format!("{no}: ")) && e.ends_with("merged PR #61 already."), "{e}");
+            }
+        }
+    }
+
     /// They dismissed its merge card, on the phone or in a shell, or as the tower took the PR over: it isn't merged behind
     /// their back, whatever turns green, over a restart too. Once something changed on it, it is theirs again, on a new
     /// card: only their press merges it. (A card that the tower itself takes away says nothing of its PR.)

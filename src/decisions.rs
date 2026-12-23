@@ -3593,11 +3593,7 @@ impl Book {
     /// longer. (Nobody is told: they did it.) The cards. What asked for those merges and is on hold holds them no
     /// longer either.
     pub fn pressed(&mut self, keys: &[String], at_ms: u64) -> Vec<Decision> {
-        for d in self.open.iter_mut().filter(|d| d.asks_on_hold()) {
-            let Some(h) = d.hold.as_mut().filter(|h| h.since_ms <= at_ms) else { continue };
-            h.merges = h.merges.take().map(|m| m.into_iter().filter(|k| !keys.contains(k)).collect::<Vec<_>>()).filter(|m| !m.is_empty());
-            h.pressed.extend(keys.iter().filter(|k| !h.pressed.contains(k)).cloned().collect::<Vec<_>>());
-        }
+        self.asks_let_go(keys, at_ms);
         let theirs = |d: &&mut Decision| d.kind == Kind::Merge && d.hold.as_ref().is_some_and(|h| h.since_ms <= at_ms) && d.prs.iter().any(|p| keys.contains(&p.key));
         self.open
             .iter_mut()
@@ -3609,11 +3605,29 @@ impl Book {
             .collect()
     }
 
+    /// What asks for the merge of `keys` and was on hold by `at_ms` holds them no longer.
+    fn asks_let_go(&mut self, keys: &[String], at_ms: u64) {
+        for d in self.open.iter_mut().filter(|d| d.asks_on_hold()) {
+            let Some(h) = d.hold.as_mut().filter(|h| h.since_ms <= at_ms) else { continue };
+            h.merges = h.merges.take().map(|m| m.into_iter().filter(|k| !keys.contains(k)).collect::<Vec<_>>()).filter(|m| !m.is_empty());
+            h.pressed.extend(keys.iter().filter(|k| !h.pressed.contains(k)).cloned().collect::<Vec<_>>());
+        }
+    }
+
     /// The PRs that wait for a merge, as decisions: one per repo and space,
     /// its PRs in order (into `dev` before into `main`), changed in place. A
     /// decision whose PRs all merged or closed is over.
     pub fn sync_merges(&mut self, prs: &[Pr], now: u64) -> Changes {
         let mut ch = Changes::default();
+        // One let go that was on hold under a key of its own (`hold_pr`) is its space's card now, when that has none.
+        for i in 0..self.open.len() {
+            let d = &self.open[i];
+            let Some(r) = d.prs.first().filter(|_| d.kind == Kind::Merge && !d.held()) else { continue };
+            let key = merge_key(d.space.as_deref(), &r.repo);
+            if !self.open.iter().any(|o| o.key == key) {
+                self.open[i].key = key;
+            }
+        }
         // A draft, or one still under review, waits for nobody yet: in when it is ready.
         // One a running "Merge all" still has to merge stays where the user pressed it, whatever it waits for.
         let pressed = |p: &Pr| self.in_chain.contains(&p.key()) && self.open.iter().any(|d| d.kind == Kind::Merge && d.prs.iter().any(|r| r.key == p.key()));
@@ -4377,6 +4391,70 @@ impl Book {
         let d = self.open.iter_mut().find(|d| d.id == id).expect("open");
         d.again = None;
         Ok(d.clone())
+    }
+
+    /// `tower pr hold`: the user said not to merge `pr` yet, wherever it stands (no card has it, it is a draft, a review
+    /// is at work). It is on hold with their words, on a card of its own: the one it has alone, or a new one, and what
+    /// it was on with it stays as it is. Neither counted nor said, until it comes back as any card on hold does.
+    pub fn hold_pr(&mut self, pr: &Pr, reason: &str, by: &str, now: u64) -> Result<Decision> {
+        let k = pr.key();
+        self.settled_prs.remove(&k);
+        self.dismissed_prs.remove(&k);
+        let alone = |d: &&Decision| d.kind == Kind::Merge && matches!(&d.prs[..], [r] if r.key == k);
+        let key = format!("{} #{}", merge_key(pr.space.as_deref(), &pr.repo), pr.number);
+        let id = match self.open.iter().find(alone).map(|d| d.id.clone()) {
+            Some(id) => id,
+            None => {
+                self.take_off(&k);
+                let refs = vec![PrRef::of(pr)];
+                let d = Decision {
+                    key: key.clone(),
+                    kind: Kind::Merge,
+                    space: pr.space.clone(),
+                    sessions: Some(Who::new(&pr.session, &pr.name)).filter(|w| !w.address.is_empty()).into_iter().collect(),
+                    title: merge_title(&refs),
+                    why: "merge".into(),
+                    options: merge_options(&refs),
+                    prs: refs,
+                    first_ms: pr.found_ms,
+                    ..Default::default()
+                };
+                self.add(d, now)
+            }
+        };
+        let d = self.open.iter_mut().find(|d| d.id == id).expect("open");
+        // (Under its own key: another PR of its space that waits by then is no part of what they said.)
+        (d.key, d.again) = (key, None);
+        self.hold(&id, reason, by, now)
+    }
+
+    /// `tower pr unhold`: the user said that `k` may go in after all, so nothing here holds it any more. Its card waits for
+    /// them again, for as long as it is theirs to press; what else is on hold there stays so. (Nobody is told: they said it.)
+    pub fn unhold_pr(&mut self, k: &str, now: u64) -> Vec<Decision> {
+        self.settled_prs.remove(k);
+        self.dismissed_prs.remove(k);
+        self.asks_let_go(&[k.to_string()], now);
+        let Some(d) = self.open.iter_mut().find(|d| d.kind == Kind::Merge && d.held() && d.prs.iter().any(|r| r.key == k)) else { return vec![] };
+        if d.prs.len() > 1 {
+            self.take_off(k);
+            return vec![];
+        }
+        d.hold = None;
+        vec![d.clone()]
+    }
+
+    /// `k` is on its merge card no more. The others there stay as they are; on hold, under a key of its own: else `k` would
+    /// be back there at the next look.
+    fn take_off(&mut self, k: &str) {
+        let Some(d) = self.open.iter_mut().find(|d| d.kind == Kind::Merge && d.prs.iter().any(|r| r.key == k)) else { return };
+        d.prs.retain(|r| r.key != k);
+        (d.title, d.options) = (merge_title(&d.prs), merge_options(&d.prs));
+        if let Some(h) = &mut d.hold {
+            h.seen.title = d.title.clone();
+            if d.prs.first().is_some_and(|r| d.key == merge_key(d.space.as_deref(), &r.repo)) {
+                d.key = format!("{} {}", d.key, d.id);
+            }
+        }
     }
 
     /// Lets the decision `id` go from hold: it waits for the user again,
@@ -6830,6 +6908,13 @@ mod tests {
             }
         }
         let _ = std::fs::remove_file(&path);
+        // They say in the chat that it may go in after all: as if it had never been dismissed.
+        let mut b = Book::default();
+        let id = b.sync_merges(&[own(88), own(89)], MIN).fresh[0].clone();
+        b.dismiss(&id, 2 * MIN).unwrap();
+        b.unhold_pr("o/app#88", 3 * MIN);
+        b.sync_merges(&[own(88), own(89)], 4 * MIN);
+        assert!(matches!(&b.open[..], [d] if d.prs.iter().map(|p| p.number).eq([88])), "{:?}", b.open);
     }
 
     /// A card of before an update that is over keeps its answers too, for when its session asks the same
@@ -7688,6 +7773,110 @@ mod tests {
             let theirs: Vec<Pr> = now.iter().map(|p| own(p.number)).collect();
             looks(&mut b, &theirs, at + 3 * MIN);
             assert_eq!(cards(&b), if since { vec![(false, false, vec![7, 8, 9])] } else { vec![(true, false, vec![7, 8])] }, "{what}");
+        }
+    }
+
+    /// "Don't merge #7 yet", said in the chat, wherever #7 stands: on hold with those words, on a card of its own, and what
+    /// it was on a card with stays as it is. Neither counted nor said, also with another PR of its space that comes later.
+    /// It comes back as any card on hold does. They say it may go in: nothing holds it here, and the rest is as it was.
+    #[test]
+    fn one_pr_is_put_on_hold_wherever_it_stands() {
+        let own = |n: u64| Pr { waiting: true, head_sha: "s1".into(), ..pr(n, "dev", "t1", "shop", "passing") };
+        let cards = |b: &Book| {
+            let mut l: Vec<_> = b.open.iter().map(|d| (d.prs.iter().map(|p| p.number).collect::<Vec<_>>(), d.hold.as_ref().map(|h| h.reason.clone()))).collect();
+            l.sort();
+            l
+        };
+        let said = |s: &str| Some(s.to_string());
+        for case in ["no card", "a draft", "alone", "with another", "on hold with another", "on hold alone", "dismissed"] {
+            let of = |n: u64| Pr { waiting: n != 7 || case != "no card", draft: n == 7 && case == "a draft", ..own(n) };
+            let mut now = vec![of(7)];
+            if case.contains("another") {
+                now.push(of(8));
+            }
+            let mut b = Book::default();
+            let fresh = b.sync_merges(&now, MIN).fresh;
+            b.open.iter_mut().for_each(|d| d.told = true);
+            match case {
+                "on hold with another" | "on hold alone" => drop(b.hold(&fresh[0], "after lunch", "mac", 2 * MIN).unwrap()),
+                "dismissed" => drop(b.dismiss(&fresh[0], 2 * MIN).unwrap()),
+                _ => (),
+            }
+            let d = b.hold_pr(&now[0], "don't merge  #7 yet", "tower-shop", 3 * MIN).unwrap();
+            let title = if case == "a draft" { "Not ready to merge: PR #7 into dev (o/app)" } else { "Merge PR #7 into dev (o/app)" };
+            assert_eq!((d.hold.as_ref().unwrap().by.as_str(), d.title.as_str(), d.again), ("tower-shop", title, None), "{case}");
+            assert_eq!(fresh.first() == Some(&d.id), case.contains("alone"), "{case}: the card it had alone is that one");
+            let words = said("don't merge #7 yet");
+            let mut want = vec![(vec![7], words.clone())];
+            match case {
+                "with another" => want.push((vec![8], None)),
+                "on hold with another" => want.push((vec![8], said("after lunch"))),
+                _ => (),
+            }
+            assert_eq!(cards(&b), want, "{case}: at once");
+            for at in [4, 5] {
+                assert!(looks(&mut b, &now, at * MIN).is_empty() && b.came_back.is_empty(), "{case}: {:?}", b.came_back);
+                assert_eq!(cards(&b), want, "{case}");
+            }
+            // Said once more, it is the same card, with the newer words.
+            assert_eq!(b.hold_pr(&now[0], "don't merge #7 before Friday", "tower-shop", 6 * MIN).unwrap().id, d.id, "{case}");
+            want[0].1 = said("don't merge #7 before Friday");
+            // Another one waits by now: a card of its own, or on the one that is open.
+            now.push(of(9));
+            looks(&mut b, &now, 7 * MIN);
+            match case {
+                "with another" => want[1].0.push(9),
+                _ => want.push((vec![9], None)),
+            }
+            assert_eq!(cards(&b), want, "{case}: another one came");
+            assert!(b.came_back.is_empty(), "{case}: {:?}", b.came_back);
+            // They say it may go in: only that. (Its PR is theirs to press here.)
+            let gone = b.unhold_pr("o/app#7", 8 * MIN);
+            assert_eq!(gone.iter().map(|g| g.id.as_str()).collect::<Vec<_>>(), [d.id.as_str()], "{case}");
+            assert!(b.came_back.is_empty(), "{case}: they said it");
+            now[0] = own(7);
+            looks(&mut b, &now, 9 * MIN);
+            let want: &[(Vec<u64>, Option<String>)] = match case {
+                "with another" => &[(vec![7, 8, 9], None)],
+                "on hold with another" => &[(vec![7, 9], None), (vec![8], said("after lunch"))],
+                _ => &[(vec![7, 9], None)],
+            };
+            assert_eq!(cards(&b), want, "{case}: let go");
+        }
+    }
+
+    /// One of two on a card on hold may go in: the other stays on hold, with the user's words, and neither look nor a new
+    /// PR changes that. Let go too, it is on its space's card: the one there, or its own, when that has gone in.
+    #[test]
+    fn one_of_two_on_hold_may_go_in() {
+        let own = |n: u64| Pr { waiting: true, head_sha: "s1".into(), ..pr(n, "dev", "t1", "shop", "passing") };
+        let merged = |n: u64| Pr { state: "merged".into(), waiting: false, ..own(n) };
+        for (what, before, after, own_card, left) in [
+            ("the other went in first", merged(7), merged(7), true, vec![8]),
+            ("it goes in as this one is let go", own(7), merged(7), false, vec![8]),
+            ("both wait for the user", own(7), own(7), false, vec![7, 8]),
+        ] {
+            let mut b = Book::default();
+            let id = b.sync_merges(&[own(7), own(8)], MIN).fresh[0].clone();
+            b.hold(&id, "after lunch", "mac", 2 * MIN).unwrap();
+            assert!(b.unhold_pr("o/app#7", 3 * MIN).is_empty() && b.unhold_pr("o/app#9", 3 * MIN).is_empty());
+            let on = |b: &Book, held: bool| b.open.iter().filter(|d| d.held() == held).map(|d| (d.id == id, d.prs.iter().map(|p| p.number).collect::<Vec<_>>())).collect::<Vec<_>>();
+            for at in [4, 5] {
+                looks(&mut b, &[own(7), own(8)], at * MIN);
+                assert_eq!((on(&b, true), on(&b, false)), (vec![(true, vec![8])], vec![(false, vec![7])]));
+            }
+            looks(&mut b, &[before, own(8)], 6 * MIN);
+            assert_eq!(on(&b, true), [(true, vec![8])], "{what}");
+            assert_eq!(b.unhold_pr("o/app#8", 7 * MIN).len(), 1);
+            for at in [8, 9] {
+                let over = looks(&mut b, &[after.clone(), own(8)], at * MIN);
+                assert_eq!((on(&b, false), on(&b, true)), (vec![(own_card, left.clone())], vec![]), "{what}");
+                assert_eq!(b.open[0].key, merge_key(Some("shop"), "o/app"), "{what}");
+                // (Its own card went into that one: closed, as nobody's doing.)
+                let went: Vec<_> = over.iter().filter(|d| d.id == id).map(|d| (d.state, d.held(), d.answer.as_str())).collect();
+                assert_eq!(went, if own_card || at > 8 { vec![] } else { vec![(State::Stopped, false, "")] }, "{what}");
+            }
+            assert!(b.came_back.is_empty(), "{what}: {:?}", b.came_back);
         }
     }
 

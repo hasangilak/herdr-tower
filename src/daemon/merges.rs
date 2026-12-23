@@ -1704,6 +1704,39 @@ print("fake gh: " + " ".join(a), file=sys.stderr); sys.exit(1)
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// "Don't merge #2 yet" while #1 of three goes in: what GitHub does can't be held back, and is no part of what they
+    /// said. #2 is on hold, #3 waits for them on its card. "Don't merge #1" at that moment came too late, and says so.
+    #[test]
+    fn one_of_a_merge_all_is_put_on_hold() {
+        for n in [2usize, 1] {
+            let (dir, m, keys, shown) = of_three(&format!("one-held-{n}"));
+            as_in_the_daemon(&m, |_| ());
+            std::fs::write(dir.join("hold"), "pr merge 1|1").unwrap();
+            m.request("start", "", &m.decisions.merge_card(), &Press { prs: &keys, shown: &shown, now: keys.clone() }, "mac").unwrap();
+            for _ in 0..1000 {
+                if dir.join("asked").exists() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            let v = super::super::hold_pr(&m.decisions, &m.prs, &m.prs.get(&keys[n - 1]).unwrap(), "not yet", false, "tower", true).unwrap();
+            let late = "GitHub is merging PR #1 at this moment: the hold came too late for that. If it doesn't go in, it is on hold.";
+            assert_eq!(v["says"].as_str(), (n == 1).then_some(late));
+            std::fs::remove_file(dir.join("hold")).unwrap();
+            for _ in 0..1000 {
+                if !m.prs.is_out(&keys[0]) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(merged(&dir, &m), ["1"]);
+            let v = m.decisions.list(None, false);
+            let on = |what: &str| v[what].as_array().unwrap().iter().flat_map(|d| d["prs"].as_array().unwrap()).map(|p| p["number"].as_u64().unwrap()).collect::<Vec<_>>();
+            assert_eq!((on("on_hold"), on("decisions")), if n == 2 { (vec![2], vec![3]) } else { (vec![], vec![2, 3]) }, "#{n}: {v}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     /// The merge of a "Merge all" is out until its PR says it is merged; refused by GitHub, it is out no more.
     #[test]
     fn a_merge_of_a_chain_is_out_until_its_pr_says_so() {
