@@ -1208,13 +1208,18 @@ impl World for Real {
 
     fn press(&self, address: &str, due: &dyn Fn(&str) -> Option<&'static str>) -> bool {
         let _typing = hc::typing(address);
+        let shows = || due(&self.screen(address));
+        // (It may have gone while somebody else was at that terminal: F12 is for a question, a shell writes it out.)
+        if shows().is_none() {
+            return false;
+        }
         // (Not for long: the other sessions wait for this one's turn.)
         if let Err(e) = hc::free_within(address, KEY_WITHIN) {
             eprintln!("[restart] {address}: its question is answered later: {e:#}");
             return false;
         }
         // One that was cut off may have gone in: it counts.
-        due(&self.screen(address)).is_some_and(|key| hc::run(&["keys", address, key]).map_or(true, |o| o.code <= 0))
+        shows().is_some_and(|key| hc::run(&["keys", address, key]).map_or(true, |o| o.code <= 0))
     }
 
     fn keep(&self, address: &str, on: bool) {
