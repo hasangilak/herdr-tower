@@ -8032,6 +8032,11 @@ mod tests {
             ("Merge the PR now? #61 is green.", "", "t7", vec![61, 62]),
             ("Merge now? #61 is waiting.", "", "t7", vec![61, 62]),
             ("Merge dev for #61?", "", "t7", vec![61, 62]),
+            ("Merge into #61?", "", "t7", vec![61, 62]),
+            ("#61 is merged: merge now?", "", "t7", vec![61, 62]),
+            ("Merge #61, dev?", "", "t7", vec![61, 62]),
+            ("Merge #61 for now?", "", "t7", vec![61, 62]),
+            ("Merge #61 …", "", "t7", vec![61, 62]),
             ("Merge #61 for the docs?", "", "t7", vec![61, 62]),
             ("#61 is in: merge now?", "", "t7", vec![61, 62]),
             ("Is #61 ready?", "I would merge both now.", "t7", vec![61, 62]),
@@ -8090,6 +8095,10 @@ mod tests {
             ("Yes, and #62 too", "", vec![61, 62]),
             ("Yes, with the docs PR", "", vec![61, 62]),
             ("Yes, and the follow-up too", "", vec![61, 62]),
+            ("Both", "", vec![61, 62]),
+            ("All of them", "", vec![61, 62]),
+            ("The docs PR as well", "", vec![61, 62]),
+            ("With #62", "", vec![61, 62]),
             ("Ja, mit der Doku", "", vec![61, 62]),
             ("OK, with the docs", "", vec![61, 62]),
             ("Land it with the docs", "", vec![61, 62]),
@@ -8109,6 +8118,10 @@ mod tests {
                 ..Default::default()
             };
             assert_eq!(d.merges_meant(&all).iter().map(|p| p.number).collect::<Vec<_>>(), means, "{label} | {sent}");
+            // (The same words, where a question's answers keep what they send.)
+            let sends = vec![Sends { text: sent.into(), ..Default::default() }];
+            let d = Decision { kind: Kind::Question, options: vec![Opt { label: label.into(), ..Default::default() }], sends, ..d };
+            assert_eq!(d.merges_meant(&all).iter().map(|p| p.number).collect::<Vec<_>>(), means, "{label} | sends {sent}");
         }
         assert_eq!(in_numbers(&["acme/shop#61".into(), "acme/shop#62".into()]), "#61 and #62");
         assert_eq!(in_numbers(&["acme/shop#61".into(), "acme/docs#4".into(), "acme/shop#7".into()]), "shop#61, docs#4 and shop#7");
