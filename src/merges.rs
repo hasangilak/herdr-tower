@@ -509,6 +509,11 @@ pub trait World {
     /// Hands its session the request to fix `what` (Err: it has none to ask):
     /// the message's id while it waits for the session.
     fn ask(&self, pr: &Pr, what: &str, text: &str) -> anyhow::Result<Option<u64>>;
+    /// A request of before the press, for something else than `what`, is being typed into its session
+    /// right now: it can't be taken back, so nothing is asked until it shows who has it.
+    fn asked_otherwise_now(&self, _pr: &Pr, _what: &str) -> bool {
+        false
+    }
     /// Whether that message was still waiting when its session ended.
     fn left_over(&self, id: u64) -> bool;
     /// ... If another session is at `address` now, that one is never asked about `pr`: noted.
@@ -694,6 +699,8 @@ pub fn tick(chain: &mut Chain, w: &dyn World, now: u64) -> Tick {
             }
             Tick::Later
         }
+        // (As it is: the next look asks.)
+        Do::Fix(what) if w.asked_otherwise_now(&pr, &what) => Tick::Later,
         Do::Fix(what) => {
             let text = fix_request(&pr, &what, before);
             let asked = match w.ask(&pr, &what, &text) {
@@ -804,6 +811,8 @@ mod tests {
         gone: RefCell<VecDeque<bool>>,
         /// Whose address was looked at for another session, once a request was left over.
         others: RefCell<Vec<String>>,
+        /// Whether an older request is being typed in, look by look.
+        otherwise: RefCell<VecDeque<bool>>,
         /// What a newer head commit brings, and how often that was asked.
         brings: RefCell<BTreeMap<String, Brings>>,
         weighed: std::cell::Cell<u32>,
@@ -897,6 +906,9 @@ mod tests {
             // (Only the first: it is there again for the next.)
             self.unread && id == 7 && !self.did.borrow().iter().any(|d| d == "withdraw 7")
         }
+        fn asked_otherwise_now(&self, _: &Pr, _: &str) -> bool {
+            self.otherwise.borrow_mut().pop_front().unwrap_or(false)
+        }
         fn another_there(&self, pr: &Pr, address: &str, id: u64) {
             self.others.borrow_mut().push(format!("#{} {address} {id}", pr.number));
         }
@@ -981,6 +993,21 @@ mod tests {
         assert!(end >= 4 * POLL_MS, "it waited for GitHub and for the session");
         assert_eq!(chain.links[2].fix.as_deref(), Some("behind"));
         assert!(chain.over());
+    }
+
+    /// While an older request for something else is typed into its session, nothing is asked: a look or two later it is.
+    #[test]
+    fn nothing_is_asked_while_an_older_request_goes_in() {
+        let w = Fake::default();
+        w.otherwise.borrow_mut().extend([true, true]);
+        w.script(1, vec![pr(1, "open", "conflicting", "dirty", "passing", "a1")]);
+        let mut chain = Chain::new("m1", "d1", None, "mac", &[pr(1, "open", "mergeable", "clean", "passing", "x")], 0);
+        for n in 1..=2 {
+            assert_eq!(tick(&mut chain, &w, n * POLL_MS), Tick::Later);
+            assert_eq!((w.did.borrow().len(), chain.links[0].fix.clone(), chain.links[0].gone_ms), (0, None, None), "look {n}");
+        }
+        assert_eq!(tick(&mut chain, &w, 3 * POLL_MS), Tick::Later);
+        assert_eq!((w.did.borrow().len(), chain.links[0].fix.as_deref()), (1, Some("conflicts")));
     }
 
     #[test]

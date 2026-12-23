@@ -301,6 +301,11 @@ struct Real {
     chain: String,
 }
 
+/// Whether the request `f` asks for just this: `what`, for the branch `pr` goes into now.
+fn same_request(f: &Fix, pr: &Pr, what: &str) -> bool {
+    f.what == what && f.base == pr.base
+}
+
 impl Real {
     /// Its own session is there to be asked. (As it is known now: who is at
     /// its address can have been noted in this very look.)
@@ -309,18 +314,46 @@ impl Real {
         !another && !pr.session.is_empty() && live(&pr.session)
     }
 
-    /// Asked about `pr` before the user pressed, and its session hasn't read that yet: once is
-    /// enough, when it asks for `what` and names the branch it goes into now. Else it is no
-    /// longer true: taken back, and the right one is asked.
-    fn asked_already(&self, pr: &Pr, what: &str) -> Option<u64> {
+    /// What its session was asked about `pr` before the user pressed, and hasn't read yet.
+    fn unread(&self, pr: &Pr) -> Option<(Fix, u64)> {
         let f = self.prs.get(&pr.key())?.fix.filter(|f| f.to == pr.session)?;
         let id = f.queued.filter(|id| merges::World::waits(self, *id))?;
-        if f.what == what && f.base == pr.base {
+        Some((f, id))
+    }
+
+    /// Asked before the user pressed, and not read yet: once is enough, when it asks for `what`,
+    /// names the branch the PR goes into now, and still goes in. Else it is taken back, and the right
+    /// one is asked: not where another session is by now, which is noted first.
+    fn asked_already(&self, pr: &Pr, what: &str) -> Option<u64> {
+        let (f, id) = self.unread(pr)?;
+        let parked = super::fixes::parked(&self.sendq, id);
+        if !parked && same_request(&f, pr, what) {
             return Some(id);
         }
-        eprintln!("[merges] {}: #{id} asked for something else ({}, into {}), and nobody had read it", pr.key(), f.what, if f.base.is_empty() { "?" } else { &f.base });
-        merges::World::withdraw(self, id);
+        let why = if parked { "nobody types it any more".to_string() } else { format!("it asked for something else ({}, into {})", f.what, if f.base.is_empty() { "?" } else { &f.base }) };
+        merges::World::another_there(self, pr, &f.to, id);
+        // (It began to go in this very moment: that one is waited for.)
+        if !super::fixes::Hands::withdraw(&self.hands(), id) {
+            return Some(id);
+        }
+        eprintln!("[merges] {}: #{id} is taken back unread: {why}", pr.key());
+        self.prs.swap_fix(&pr.key(), &Some(f), None);
         None
+    }
+
+    /// `ask`, by who is `live`.
+    fn ask_there(&self, pr: &Pr, what: &str, text: &str, live: &dyn Fn(&str) -> bool) -> Result<Option<u64>> {
+        // (First: what waits there says whether another session is at its address.)
+        let asked = self.asked_already(pr, what);
+        if !self.its_own_there(pr, live) {
+            bail!("its session isn't running");
+        }
+        if asked.is_some() {
+            return Ok(asked);
+        }
+        let (added, ..) = self.sendq.add(&pr.session, text, &[])?;
+        eprintln!("[merges] {}: its session ({}) is asked to fix it", pr.key(), pr.session);
+        Ok(super::fixes::waiting(added))
     }
 
     /// The queue and the cards, as `daemon::fixes` asks them.
@@ -444,15 +477,11 @@ impl merges::World for Real {
     }
 
     fn ask(&self, pr: &Pr, what: &str, text: &str) -> Result<Option<u64>> {
-        if !self.its_own_there(pr, &crate::hc::is_live) {
-            bail!("its session isn't running");
-        }
-        if let Some(id) = self.asked_already(pr, what) {
-            return Ok(Some(id));
-        }
-        let (added, ..) = self.sendq.add(&pr.session, text, &[])?;
-        eprintln!("[merges] {}: its session ({}) is asked to fix it", pr.key(), pr.session);
-        Ok(super::fixes::waiting(added))
+        self.ask_there(pr, what, text, &crate::hc::is_live)
+    }
+
+    fn asked_otherwise_now(&self, pr: &Pr, what: &str) -> bool {
+        self.unread(pr).is_some_and(|(f, id)| !same_request(&f, pr, what) && merges::World::going_in(self, id))
     }
 
     fn landed(&self, pr: &Pr, by: &str) {
@@ -686,6 +715,55 @@ print("fake gh: " + " ".join(a), file=sys.stderr); sys.exit(1)
             (link.fix, link.to, link.queued) = (Some("conflicts".into()), "t5".into(), Some(7));
             m.world().hand_over(&link, &pr, 0);
             assert_eq!(m.world().asked_already(&pr, "conflicts"), stands.then_some(7), "{what} {base}: handed over");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// One that is parked goes in no more, so it doesn't stand, also when it asks for just this. Is another
+    /// session at that address, that one isn't asked in its place.
+    #[test]
+    fn a_parked_request_never_stands_and_no_stranger_gets_the_next() {
+        for (parked, what, strange) in [("replaced", "conflicts", true), ("replaced", "checks", true), ("not-taken", "conflicts", false), ("not-taken", "checks", false)] {
+            let (dir, m, keys, _) = card_of_three(&format!("parked-{parked}-{what}"), [("a1", "CLEAN"), ("b1", "CLEAN"), ("c1", "CLEAN")]);
+            let item = json!({ "id": 7, "session": "t5", "name": "shop", "text": "fix it", "at_ms": 1, "parked": parked, "parked_ms": 5 });
+            std::fs::write(dir.join("queue.json"), json!({ "next_id": 9, "items": [item] }).to_string()).unwrap();
+            let m = Merges { sendq: SendQueue::at(dir.join("queue.json")), ..m };
+            let pr = Pr { session: "t5".into(), base: "dev".into(), ..m.prs.get(&keys[0]).unwrap() };
+            assert!(m.prs.swap_fix(&keys[0], &None, Some(Fix { what: what.into(), base: "dev".into(), to: "t5".into(), queued: Some(7), ..Default::default() })));
+            let w = m.world();
+            let live = std::cell::Cell::new(false);
+            let r = w.ask_there(&pr, "conflicts", "resolve it", &|_| {
+                live.set(true);
+                false
+            });
+            assert_eq!(r.unwrap_err().to_string(), "its session isn't running", "{parked} {what}");
+            assert_eq!(live.get(), !strange, "{parked} {what}: only its own session is looked for there");
+            let p = m.prs.get(&keys[0]).unwrap();
+            assert_eq!((w.waits(7), p.fix, p.strangers.len()), (false, None, usize::from(strange)), "{parked} {what}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// A request for something else that is being typed in can't be taken back: nothing is asked beside it.
+    #[test]
+    fn a_request_that_is_being_typed_is_waited_for() {
+        for (what, typed, waits) in [("checks", true, true), ("checks", false, false), ("conflicts", true, false)] {
+            let (dir, m, keys, _) = card_of_three(&format!("typed-{what}-{typed}"), [("a1", "CLEAN"), ("b1", "CLEAN"), ("c1", "CLEAN")]);
+            let mut item = json!({ "id": 7, "session": "t5", "name": "shop", "text": "fix it", "at_ms": 1 });
+            if typed {
+                item["sending_ms"] = json!(crate::history::now_ms());
+            }
+            std::fs::write(dir.join("queue.json"), json!({ "next_id": 9, "items": [item] }).to_string()).unwrap();
+            let m = Merges { sendq: SendQueue::at(dir.join("queue.json")), ..m };
+            let pr = Pr { session: "t5".into(), base: "dev".into(), ..m.prs.get(&keys[0]).unwrap() };
+            let fix = Some(Fix { what: what.into(), base: "dev".into(), to: "t5".into(), queued: Some(7), ..Default::default() });
+            assert!(m.prs.swap_fix(&keys[0], &None, fix.clone()));
+            let w = m.world();
+            assert_eq!(w.asked_otherwise_now(&pr, "conflicts"), waits, "{what} {typed}");
+            // Began just after that look: it is waited for as well, and the PR still knows it.
+            if typed {
+                assert_eq!((w.asked_already(&pr, "conflicts"), m.prs.get(&keys[0]).unwrap().fix), (Some(7), fix), "{what}");
+            }
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
