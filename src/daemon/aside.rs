@@ -248,15 +248,18 @@ fn visit(book: &Mutex<Book>, address: &str, at_ms: u64, now_please: bool, h: &Ha
         if !(a.whole() || a.request || a.late(now) || now_please) {
             return None;
         }
-        a.pressed_ms = Some(now);
-        let asked = a.clone();
-        b.save();
-        asked
+        a.clone()
     };
     // Exactly its panel, this very moment: an Esc without it stops the session's turn, or says no to a request
     // that shows by then. So first the terminal, which may keep a key back, and then the look the Esc is for.
     let stands = || Some(panel(&(h.screen)()?).is_some_and(|p| asked.owns(&p)));
     let free = (h.free)();
+    if free {
+        // (Noted before the key goes, and only now: a tower stopped while it waited has pressed nothing.)
+        let mut b = held(book);
+        b.entry(address, at_ms)?.pressed_ms = Some(now);
+        b.save();
+    }
     let there = !free || stands() == Some(true);
     if !free || !there || !(h.esc)() {
         let mut b = held(book);
@@ -747,7 +750,11 @@ pub mod tests {
             true
         };
         let screen = || Some(shows.borrow().clone());
-        let free = || goes.get();
+        let path = held(&book).path.clone();
+        let free = || {
+            assert_eq!(Book::at(path.clone()).asked.get("t5").and_then(|a| a.pressed_ms), None, "not noted while it waits");
+            goes.get()
+        };
         let hands = Hands { screen: &screen, free: &free, esc: &esc, every: Duration::ZERO };
         let look = |now: u64| visit(&book, "t5", 1_000, false, &hands, now);
         assert!(look(2_000).is_none() && look(3_000).is_none());
@@ -768,8 +775,7 @@ pub mod tests {
         let hands = Hands { screen: &screen, free: &free, esc: &esc, every: Duration::ZERO };
         let end = visit(&book, "t5", 1_000, false, &hands, 5_000);
         assert_eq!((pressed.get(), end.is_some_and(|(_, e)| !e.stands)), (1, true));
-        let path = held(&book).path.clone();
-        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(&path).unwrap();
     }
 
     /// An earlier run pressed it and ended before it saw the panel go: no
