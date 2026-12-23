@@ -204,7 +204,8 @@ sender note): the chosen recommendation's text or the user's own words
 (typed or spoken, with files attached as the panel does), several questions
 numbered `1.`, `2.`, …. If the session is working again by then, the reply
 waits (`status: queued`) and goes in when that turn ends, however long the
-turn takes, a restart of the tower included. A waiting reply is dropped when
+turn takes, a restart of the tower included: it is kept as waiting until it is
+noted as on its way in. A waiting reply is dropped when
 the session is gone, when it finished and started a turn of its own meanwhile
 (herdr-core's turn count; a dialog on the way doesn't count), or when that
 turn ended over 30 minutes ago (the tower wasn't there to type it). The
