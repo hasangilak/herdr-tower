@@ -8177,6 +8177,24 @@ mod countdown {
         assert!(!redrawn(&shorter, &quiet(40)) && !redrawn(&quiet(40), &shorter));
     }
 
+    /// All of a prompt showed as it counted: with a line more over it, it is another command.
+    #[test]
+    fn a_line_more_over_a_whole_prompt_makes_another() {
+        // (With the line that says what it is for, and without one.)
+        for (n, lines, said) in (1..6).flat_map(|n| DRAWN.map(|l| (n, l))).flat_map(|(n, l)| [(n, l, true), (n, l, false)]) {
+            let drawn = |n: usize, line: &dyn Fn(usize) -> String, ends: &str| {
+                let screen = tall(n, line, ends);
+                read(&if said { screen } else { screen.replacen(" Look at the results\n", "", 1) })
+            };
+            let counts = drawn(n, &step, lines);
+            let first = |i: usize| if i == 1 { "rm -rf build".to_string() } else { step(i - 1) };
+            let other = drawn(n + 1, &first, "");
+            assert!(!counts.cut && !other.cut, "{n}: {}", counts.detail);
+            assert!(!redrawn(&counts, &other), "{n} lines, said {said}, {lines}:\n{}\n-- and --\n{}", counts.detail, other.detail);
+            assert!(!answers_still_fit(&counts, &other, &[Answer { tab: 0, choice: json!(0), attachments: vec![] }]), "{n}");
+        }
+    }
+
     #[test]
     fn an_answer_goes_into_a_tall_prompt_too() {
         /// The key before the answer ends its countdown (`by_first`), else the number does; `then`: what shows after the first.
