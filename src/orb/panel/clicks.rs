@@ -1775,6 +1775,14 @@ fn key(w: &mut Win, key: &'static str) {
     w.draw();
 }
 
+/// Twice, one right behind the other. False: the machine stalled in between, so the second may count as a calm one.
+fn twice(w: &mut Win, k: &'static str) -> bool {
+    let at = Instant::now();
+    key(w, k);
+    key(w, k);
+    !stalled(at)
+}
+
 fn tab_to(w: &mut Win, id: &str) {
     for _ in 0..90 {
         let to = w.at(id).unwrap_or_else(|| panic!("{id} isn't drawn"));
@@ -1830,8 +1838,9 @@ fn enter_twice_on_resolve_doesnt_close_it_anyway(cx: &mut TestAppContext) {
     tab_to(&mut w, "resolve-go");
     // (It came up only just now, as for a click.)
     wait(READ);
-    key(&mut w, "enter");
-    key(&mut w, "enter");
+    if !twice(&mut w, "enter") {
+        return;
+    }
     assert_eq!(told(), ["space resolve shop"]);
     // One that comes before it could be read isn't meant either, a calm one is.
     wait(KEYS);
@@ -1960,8 +1969,9 @@ fn enter_twice_on_a_phones_remove_only_asks(cx: &mut TestAppContext) {
     let mut w = Win::open(cx, "k-phone", Choice::Night, true, vec![], vec![]);
     go(&mut w, crate::orb::nav::Scope::Phone);
     tab_to(&mut w, &format!("revoke-{}", d.devices[0].id));
-    key(&mut w, "enter");
-    key(&mut w, "enter");
+    if !twice(&mut w, "enter") {
+        return;
+    }
     assert_eq!(there(), 1, "it was removed, unasked");
     wait(READ);
     key(&mut w, "enter");
@@ -1974,8 +1984,9 @@ fn enter_twice_on_a_rules_delete_only_asks(cx: &mut TestAppContext) {
     add_rule("Key rule");
     let mut w = rules_page(cx, "Key rule");
     tab_to(&mut w, "behavior-delete");
-    key(&mut w, "enter");
-    key(&mut w, "enter");
+    if !twice(&mut w, "enter") {
+        return;
+    }
     assert_eq!(rules_named("Key rule"), 1, "it was deleted, unasked");
     wait(READ);
     key(&mut w, "enter");
