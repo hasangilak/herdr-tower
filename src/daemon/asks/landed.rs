@@ -119,10 +119,10 @@ impl Going {
         self.reply.own && self.reply.set == set
     }
 
-    /// The last run stopped before it knew what became of this answer to
-    /// `set`. (The same asked since then has none.)
+    /// The last run stopped before it knew what became of this answer in
+    /// words to `set`. (The same asked since then has none.)
     pub(super) fn leaves_open(&self, set: &QuestionSet) -> bool {
-        self.reply.set == set.id && self.back_ms.is_none() && self.told_ms.is_none() && set.at_ms <= self.typed_ms
+        self.reply.set == set.id && !self.dialog() && self.back_ms.is_none() && self.told_ms.is_none() && set.at_ms <= self.typed_ms
     }
 
     /// It is being typed to `set` at this moment.

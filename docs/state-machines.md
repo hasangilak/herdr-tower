@@ -419,7 +419,8 @@ Where it differs from the design above:
   reply (too old, moved on, gone, other terminal, not typed) is told, not only
   logged: the user's answer to the user, one the tower gave itself to the
   brain (`Asks::not_in`); and when its session still waits, the question is
-  the user's card again.
+  the user's card again. Only one of the tower's own that steps back because
+  another answer to the same question goes in is just logged.
 - **No word from Herdr** (`hc::Lookup::Unreachable`, `Shown::Unknown`: too
   slow, not running) is neither "gone" nor "answered": no set closes for it.
   The tower's own answer then goes to the user as a card; the user's own says

@@ -437,6 +437,29 @@ fn a_towers_waiting_answer_steps_back_for_the_users() {
     assert!(r.a.waiting_answers().is_empty() && Saved::load(&dir.0.join("questions.json")).replies.is_empty());
 }
 
+/// A dialog nobody had decided on was being answered by the user: its screen
+/// says how it stands, and while it stands there it is somebody's.
+#[test]
+fn a_dialog_answered_at_the_stop_is_not_left_to_nobody() {
+    let (dir, left) = (tmp("stop-dialog"), tmp("stop-dialog2"));
+    let id = {
+        let r = run(&dir.0, |_| ());
+        let q = r.a.upsert(QuestionSet { created_ms: Some(1), ..super::command_tests::prompt(HERE, "node scripts/count.js boats") });
+        r.a.keyed_in(&q, "Yes", crate::history::now_ms());
+        copies(&dir.0, &left.0)();
+        q.id
+    };
+    let saved = Saved::load(&left.0.join("questions.json"));
+    assert_eq!((saved.going.len(), saved.sets.len(), saved.sets[0].set.state.decision), (1, 1, Decision::Deciding));
+    let mut r = run(&left.0, |_| ());
+    r.a.arrivals.look = Arc::new(|_: &Asks, _: &str| ());
+    r.a.arrivals.result = Arc::new(|_: &QuestionSet, _: u64| None);
+    starts(&r, &left.0, &live("blocked", 5));
+    until("nothing is looked for", || r.a.inner.lock().unwrap().going.is_empty());
+    r.a.clock.forward(3_600_000);
+    until("it is the user's", || r.a.get(&id).is_some_and(|s| s.state.decision == Decision::Escalated) && r.cards() == 1);
+}
+
 /// While the tower's own answer is typed, the user's isn't, and the other
 /// way round. One that can't be typed is out of the way of the next.
 #[test]
