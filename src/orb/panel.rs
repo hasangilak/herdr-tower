@@ -135,6 +135,8 @@ pub struct Acts {
     sent: HashSet<String>,
     /// Decisions (and question sets) the user took off the queue.
     dismissed: HashSet<String>,
+    /// What those question sets asked, as far as it was read (`dismissals`).
+    away: HashMap<String, crate::questions::QuestionSet>,
     /// PRs merged from here, until `prs.json` says so too.
     merged: HashSet<String>,
     /// Merge cards whose "merge all" is under way: after each merge the next PR asks.
@@ -211,13 +213,34 @@ impl Acts {
         let sets = super::model::escalated(state);
         let asks = |d: &super::model::Decision| -> Vec<String> { d.question_id.iter().chain(d.sessions.iter().filter_map(|s| s.question_id.as_ref())).cloned().collect() };
         // A dialog that is only read again has another id: it stays away like the one it was, and its card with it.
-        let read_again: Vec<String> = sets.iter().filter(|s| s.replaces.as_ref().is_some_and(|old| self.dismissed.contains(old))).map(|s| s.id.clone()).collect();
-        self.dismissed.extend(cards.iter().filter(|d| asks(d).iter().any(|q| read_again.contains(q))).map(|d| d.id.clone()));
+        // One that asks something else (the titles of its tabs are the same) is new to the user, also on the same card.
+        let (mut read_again, mut another) = (vec![], vec![]);
+        for s in &sets {
+            let Some(old) = s.replaces.as_ref().filter(|old| self.dismissed.contains(*old)) else { continue };
+            let was = self.away.get(old);
+            if was.is_some_and(|was| !crate::questions::same_dialog(was, s)) {
+                another.push(s.id.clone());
+                continue;
+            }
+            // (What this read missed is known from the one before.)
+            let mut now = s.clone();
+            for (t, w) in now.tabs.iter_mut().zip(was.iter().flat_map(|w| &w.tabs)).filter(|(t, _)| t.question.trim().is_empty()) {
+                *t = w.clone();
+            }
+            self.away.insert(s.id.clone(), now);
+            read_again.push(s.id.clone());
+        }
+        let with = |ids: &[String]| -> Vec<String> { cards.iter().filter(|d| asks(d).iter().any(|q| ids.contains(q))).map(|d| d.id.clone()).collect() };
+        for id in with(&another) {
+            self.dismissed.remove(&id);
+        }
+        self.dismissed.extend(with(&read_again));
         self.dismissed.extend(read_again);
         let anew: HashSet<String> = cards.iter().filter(|d| !self.dismissed.contains(&d.id)).flat_map(asks).collect();
         let held = super::model::held(state);
         let open: HashSet<&String> = cards.iter().chain(&held).map(|d| &d.id).chain(sets.iter().map(|s| &s.id)).collect();
         self.dismissed.retain(|id| open.contains(id) && !anew.contains(id));
+        self.away.retain(|id, _| self.dismissed.contains(id));
     }
 }
 

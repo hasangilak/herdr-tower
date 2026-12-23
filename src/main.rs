@@ -53,6 +53,7 @@ mod hooks;
 mod impact;
 mod install;
 mod introduce;
+mod kept;
 mod launch;
 mod links;
 mod mcps;
@@ -100,7 +101,7 @@ mod backfill;
 use std::io::IsTerminal;
 use std::path::PathBuf;
 
-use anyhow::{Result, bail};
+use anyhow::{Context as _, Result, bail};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 
@@ -1840,7 +1841,7 @@ fn review_cmd(action: &str, pr: &str, critical: Option<u32>, text: &str, as_json
         }
         r.state.unwrap_or_default()
     } else {
-        let book = reviews::Book::load_from(&reviews::path());
+        let book: reviews::Book = kept::read(&reviews::path()).map_err(|e| anyhow::anyhow!("the reviews can't be read ({e})"))?;
         match action.as_str() {
             "list" => json!({ "reviews": book.reviews.iter().rev().map(reviews::Review::view).collect::<Vec<_>>() }),
             "show" => json!({ "review": book.find(pr, None)?.view() }),
@@ -2172,7 +2173,6 @@ fn automerge_cmd(action: &str) -> Result<()> {
 /// `tower youtrack …`: `[youtrack]` in config.toml (read by the daemon as it
 /// goes), its token in the Keychain, and the daemon's tickets.
 fn youtrack_cmd(action: &str, args: &[String]) -> Result<()> {
-    use anyhow::Context as _;
     let path = config::config_file();
     let text = std::fs::read_to_string(&path).unwrap_or_default();
     let now = config::Config::from_text(&text)?.youtrack;
@@ -3176,7 +3176,9 @@ fn start(
     if let Some(sp) = space_name.as_deref().filter(|_| on.is_none() && !no_worktree) {
         let rules = config::Config::load().map(|c| c.spaces).unwrap_or_default();
         let folder = cwd.clone().or_else(|| target.as_ref().map(|t| t.folder.clone()).filter(|f| !f.is_empty()));
-        if let Some(folder) = folder.filter(|_| rules.worktrees && missions::is_mission(sp)) {
+        if let Some(folder) = folder.filter(|_| rules.worktrees)
+            && missions::is_mission(sp).with_context(|| format!("not started: whether {sp}'s sessions get a worktree isn't known (--no-worktree starts it in {folder} itself)"))?
+        {
             match worktrees::ensure(std::path::Path::new(&folder), sp) {
                 Ok(Some(m)) => {
                     port = worktrees::pick_port(&rules.port_range, &worktrees::handed_ports());
@@ -3189,8 +3191,10 @@ fn start(
                         port.map(|p| format!(", with port {p} for a dev server")).unwrap_or_default()
                     ));
                     // Remembered with the space before the session opens: closing the space finds it either way.
-                    if worktrees::place(std::path::Path::new(&m.place.repo), sp).path == m.place.path {
-                        missions::opened(sp, Some(&m.place));
+                    if worktrees::place(std::path::Path::new(&m.place.repo), sp).path == m.place.path
+                        && let Err(e) = missions::opened(sp, Some(&m.place))
+                    {
+                        notes.push(format!("{sp} doesn't remember that worktree ({e:#}): its session does"));
                     }
                     cwd = Some(m.cwd.clone());
                     made = Some(m);
@@ -3267,7 +3271,8 @@ fn start(
             let undone = match worktrees::take_back(&m.place, m.branch_made) {
                 worktrees::Removal::Removed | worktrees::Removal::Gone => {
                     if let Some(sp) = space_name.as_deref() {
-                        missions::forget_worktree(sp, &m.place.path);
+                        // (Still remembered: closing the space finds it gone, and forgets it.)
+                        let _ = missions::forget_worktree(sp, &m.place.path);
                     }
                     format!("the worktree made for it ({}) was taken back", m.place.path)
                 }
@@ -3281,7 +3286,9 @@ fn start(
     if space.is_some()
         && let Some(sp) = &placed
     {
-        missions::opened(sp, None);
+        if let Err(e) = missions::opened(sp, None) {
+            notes.push(format!("{sp} isn't marked open ({e:#})"));
+        }
     }
     let on_account = account.as_deref().map(|a| format!(" on the {a} account")).unwrap_or_default();
     let in_space = match &placed {

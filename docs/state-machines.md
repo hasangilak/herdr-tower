@@ -271,16 +271,16 @@ pub enum DeliveryState { Sent, Taken, Finished }   // Delivered{taken, finished}
 | Waiting | Parked(NotTaken) | lost three times (a message goes back to its sender, a note is let go) | `lost` |
 | Waiting / WaitingFor | Parked(Gone) | the session is exited or gone | `session_round` → `park` |
 | Waiting / WaitingFor | Parked(Replaced) | same address, other `created_ms` | `session_round` |
-| Parked | Waiting | `tower queue retarget <id> <session>` | `retarget_with` |
+| Parked | Waiting | `tower queue retarget <id> <session>` | `retarget_by` |
 | Parked(Gone) | Waiting / WaitingFor | its session was reopened in another terminal (tried before: its transcript is asked first) | `follow` |
-| Waiting / Parked | Cancelled | `tower queue cancel` (refused while Claimed) | `cancel` |
+| Waiting / Parked | Cancelled | `tower queue cancel` (refused while Claimed; the user's answer to a card, while it goes in by itself, is only theirs to take back) | `cancel_by` |
 | Sent → Taken → Finished | | turn count moved; then the session was ready again; or the session ended | `follow`, `session_round` |
 
 **Stale and external cases are handled:**
 - Unreachable machines keep waiting; the brain hears after 10 min.
 - A session in `error` keeps its instructions, and the brain hears it once (`stuck`); a Claude Code or Codex session in `error` sits at its prompt and takes them at once (`Session::ready`).
 - A message from another session to a Claude Code session working longer than `[queue] busy_deliver_minutes` is typed in while it works (claimed with the turn count that turn ends on, so a restart never types it twice), one at a time (`Book::busy_pick`).
-- A retry within 10 min is the same item.
+- A retry within 10 min is the same item. The user's answer to a card is one only on that card, and only while the card hasn't asked again since.
 - A session gone or replaced parks its items.
 
 **Gaps:**

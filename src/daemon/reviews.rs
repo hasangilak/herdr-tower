@@ -51,6 +51,11 @@ pub trait Hands: Send + Sync {
     /// The live terminals' names here (None: Herdr couldn't be asked).
     fn names(&self) -> Option<Vec<(String, String)>>;
     fn space(&self, space: &str) -> SpaceNow;
+    /// Whether what `space` says is known (`spaces::last_known`): else each
+    /// would be one like any other, open and reviewed.
+    fn spaces_known(&self) -> bool {
+        true
+    }
     /// `tower start` with these arguments: what it printed.
     fn start(&self, args: &[String]) -> Result<Value>;
     /// Why one more Claude process in `space` waits now (the disk, or a bug
@@ -81,6 +86,9 @@ pub trait Hands: Send + Sync {
     fn roots(&self) -> Vec<PathBuf>;
 }
 
+/// A conversation that goes on elsewhere: from which terminal, to which, and when that was made.
+type Moved = (String, String, Option<u64>);
+
 #[derive(Clone)]
 pub struct Reviews {
     book: Arc<Mutex<Book>>,
@@ -102,6 +110,14 @@ pub struct Reviews {
     owner_grace_ms: u64,
     /// The heavy parts (opening, ending) run on threads of their own; tests run them in place.
     background: bool,
+    /// Why the reviews kept at `path` aren't known; None: they are. Read
+    /// once, at the start, as `Prs`: while they can't be, no review begins,
+    /// moves or ends, and nothing is written.
+    unread: Arc<Mutex<Option<crate::kept::Unread>>>,
+    /// Conversations that went on elsewhere meanwhile (`carry_over`).
+    moved: Arc<Mutex<Vec<Moved>>>,
+    /// The last write failed: it is written again (`save_again`).
+    unsaved: Arc<std::sync::atomic::AtomicBool>,
 }
 
 static RUNNING: OnceLock<Reviews> = OnceLock::new();
@@ -169,8 +185,15 @@ impl Reviews {
     }
 
     pub fn at(path: PathBuf, dir: PathBuf, prs: Prs, shared: Option<Shared>, hands: Arc<dyn Hands>) -> Reviews {
+        let (book, unread) = match crate::kept::read_patiently::<Book>(&path) {
+            Ok(b) => (b, None),
+            Err(e) => {
+                eprintln!("[reviews] {} can't be read ({e}): no review begins, moves or ends until it can", path.display());
+                (Book::default(), Some(e))
+            }
+        };
         Reviews {
-            book: Arc::new(Mutex::new(Book::load_from(&path))),
+            book: Arc::new(Mutex::new(book)),
             path,
             dir,
             prs,
@@ -181,6 +204,86 @@ impl Reviews {
             owner_gone: Arc::default(),
             owner_grace_ms: crate::reopen::GRACE_MS,
             background: false,
+            unread: Arc::new(Mutex::new(unread)),
+            moved: Arc::default(),
+            unsaved: Arc::default(),
+        }
+    }
+
+    /// Why what its file holds isn't known (None: it is).
+    pub fn unread(&self) -> Option<crate::kept::Unread> {
+        lock(&self.unread).clone()
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Why no review can begin, move or end now; None: they do. No new PR
+    /// is taken in meanwhile (`Prs::hold_new`): it would have no reviewer.
+    pub fn waits(&self) -> Option<String> {
+        let own = self.unread().map(|e| format!("the tower's file of its reviews can't be read ({e})"));
+        own.or_else(|| (!self.hands.spaces_known()).then(|| "the tower's file of the spaces can't be read".to_string()))
+    }
+
+    /// Reads the file again, when it couldn't be: true when it reads now.
+    /// The PRs have its reviews' word, and what moved meanwhile has moved.
+    pub fn read_again(&self) -> bool {
+        if self.unread().is_none() {
+            return false;
+        }
+        let known = {
+            let mut b = lock(&self.book);
+            match crate::kept::read::<Book>(&self.path) {
+                Ok(read) => *b = read,
+                Err(e) => {
+                    *lock(&self.unread) = Some(e);
+                    return false;
+                }
+            }
+            *lock(&self.unread) = None;
+            b.reviews.len()
+        };
+        eprintln!("[reviews] {} reads again: {} review(s) known", self.path.display(), known);
+        let moved = std::mem::take(&mut *lock(&self.moved));
+        for (from, to, created_ms) in moved {
+            self.carry_over(&from, &to, created_ms);
+        }
+        self.tell_prs();
+        true
+    }
+
+    /// Each PR's review as the reviews have it, onto the PR and into the state.
+    pub fn tell_prs(&self) {
+        let keys: Vec<String> = lock(&self.book).reviews.iter().map(|r| r.key.clone()).collect();
+        keys.iter().for_each(|k| self.publish(k));
+    }
+
+    /// The user goes on without the file (it can't be read), as `Prs::go_on_without`.
+    pub fn go_on_without(&self) -> std::io::Result<Option<PathBuf>> {
+        if self.unread().is_none() || self.read_again() {
+            return Ok(None);
+        }
+        let to = crate::kept::aside(&self.path, self.path.parent().unwrap_or(Path::new(".")))?;
+        if self.read_again() {
+            self.forgotten();
+        }
+        Ok(Some(to))
+    }
+
+    /// The reviews begin anew (the user went on without the file they were
+    /// kept in): what the open PRs say of a review nobody knows any more is
+    /// taken off them, or they would wait for it for good. They are the user's to merge.
+    fn forgotten(&self) {
+        for pr in self.prs.list().iter().filter(|p| p.open() && p.review.is_some() && self.get(&p.key()).is_none()) {
+            self.prs.set_review(&pr.key(), None);
+        }
+    }
+
+    /// Written again, when the last write failed.
+    pub fn save_again(&self) {
+        if self.unsaved.load(std::sync::atomic::Ordering::SeqCst) {
+            self.save(&lock(&self.book));
         }
     }
 
@@ -188,10 +291,7 @@ impl Reviews {
     /// word, and every 20 seconds each review not over is looked at.
     pub fn start(&self) {
         let _ = RUNNING.set(self.clone());
-        let keys: Vec<String> = lock(&self.book).reviews.iter().map(|r| r.key.clone()).collect();
-        for k in &keys {
-            self.publish(k);
-        }
+        self.tell_prs();
         let me = self.clone();
         thread::Builder::new()
             .name("reviews".into())
@@ -210,8 +310,16 @@ impl Reviews {
     }
 
     fn save(&self, b: &Book) {
-        if let Err(e) = b.save_to(&self.path) {
-            eprintln!("[reviews] saving {}: {e:#}", self.path.display());
+        // (Only what was read is written over.)
+        if self.unread().is_some() {
+            return;
+        }
+        let saved = b.save_to(&self.path);
+        let failed_before = self.unsaved.swap(saved.is_err(), std::sync::atomic::Ordering::SeqCst);
+        if let Err(e) = saved
+            && !failed_before
+        {
+            eprintln!("[reviews] saving {}: {e:#}: tried again", self.path.display());
         }
     }
 
@@ -249,7 +357,11 @@ impl Reviews {
 
     /// A PR changed (`prs::OnChange`): one found now may get its reviewer;
     /// one that closed ends its review.
+    /// (While they aren't known: nothing. The next look, `sweep`, takes up what was pushed, merged or closed then.)
     pub fn pr_changed(&self, op: &str, pr: &Pr) {
+        if self.waits().is_some() {
+            return;
+        }
         match op {
             "open" => {
                 if let Some(r) = self.found(pr) {
@@ -336,7 +448,7 @@ impl Reviews {
     /// at all when the review isn't under way with that reviewer any more,
     /// or its checkout is at that head already (it fetched it itself).
     pub fn fresh_push(&self, key: &str, session: &str) -> Fresh {
-        let Some(pr_key) = key.strip_prefix(reviews::PUSH_KEY) else { return Fresh::Keep };
+        let Some(pr_key) = key.strip_prefix(reviews::PUSH_KEY).filter(|_| self.unread().is_none()) else { return Fresh::Keep };
         let Some(r) = self.get(pr_key) else { return Fresh::Drop(format!("no review of {pr_key} any more")) };
         if r.status != reviews::Status::Reviewing {
             lock(&self.told).remove(pr_key);
@@ -630,6 +742,9 @@ impl Reviews {
     /// Every review not over, looked at: its PR closed, its space closed or
     /// its review off, its reviewer gone (or never opened). The keys ended.
     pub fn sweep(&self) -> Vec<String> {
+        if self.waits().is_some() || self.prs.unread().is_some() {
+            return vec![];
+        }
         // Agreed ones whose PR was pushed to since (a push the tower didn't hear while it was down).
         let agreed: Vec<String> = lock(&self.book).reviews.iter().filter(|r| r.status == reviews::Status::Agreed).map(|r| r.key.clone()).collect();
         for key in agreed {
@@ -710,6 +825,10 @@ impl Reviews {
     /// `from` having gone. Their keys.
     pub fn carry_over(&self, from: &str, to: &str, created_ms: Option<u64>) -> Vec<String> {
         let mut b = lock(&self.book);
+        if self.unread().is_some() {
+            lock(&self.moved).push((from.into(), to.into(), created_ms));
+            return vec![];
+        }
         let moved = b.carry_over(from, to, created_ms, crate::history::now_ms());
         if moved.is_empty() {
             return moved;
@@ -746,6 +865,12 @@ impl Reviews {
     pub fn request(&self, action: &str, pr: &str, critical: Option<u32>, text: &str, from: Option<&str>) -> Result<Value> {
         let now = crate::history::now_ms();
         let by = from.map(str::trim).filter(|f| !f.is_empty()).unwrap_or("");
+        if let Some(e) = self.unread() {
+            bail!("the tower's file of its reviews can't be read ({e}), so nothing is reported, agreed or shown: run this again in a few minutes");
+        }
+        if let Some(e) = self.prs.unread().filter(|_| !matches!(action, "list" | "" | "show")) {
+            bail!("the tower's file of its PRs can't be read ({e}), so nothing is reported or agreed: run this again in a few minutes");
+        }
         let find = |b: &Book| -> Result<String> { Ok(b.find(pr, Some(by).filter(|b| !b.is_empty()))?.key.clone()) };
         match action {
             "" | "list" => {
@@ -928,6 +1053,10 @@ impl Hands for Real {
         Some(list.iter().filter_map(|r| Some((r.address.clone(), name(r)?))).collect())
     }
 
+    fn spaces_known(&self) -> bool {
+        crate::spaces::last_known(&crate::config::ui_dir()).is_some()
+    }
+
     fn space(&self, space: &str) -> SpaceNow {
         let s = crate::spaces::load();
         let m = crate::missions::of(&s, space).map(|(_, m)| m.clone());
@@ -1051,9 +1180,14 @@ mod tests {
         during_install: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         /// Where a PR's repo is looked for when its session works in another.
         roots: Mutex<Vec<PathBuf>>,
+        /// The spaces' file can't be read.
+        no_spaces: std::sync::atomic::AtomicBool,
     }
 
     impl Hands for Fake {
+        fn spaces_known(&self) -> bool {
+            !self.no_spaces.load(std::sync::atomic::Ordering::SeqCst)
+        }
         fn room(&self, _space: &str) -> Option<String> {
             lock(&self.room).clone()
         }
@@ -1919,5 +2053,154 @@ mod tests {
         crate::disk::tests::LEFT.set(Some(7.0));
         assert_eq!(room_now("Shop").as_deref(), Some("the disk has 7.0 GB left, under 10"));
         crate::disk::tests::LEFT.set(None);
+    }
+
+    /// The reviews can't be read as the tower starts: none begins, ends or
+    /// agrees, a new PR isn't taken in without its reviewer, and the file
+    /// stays as it is. Once it reads, each goes on, and the new PR gets its own.
+    #[test]
+    fn reviews_that_cant_be_read_are_never_begun_anew() {
+        use crate::kept::tests::{WAYS, held, mend, spoil};
+        for (n, how) in WAYS.into_iter().enumerate() {
+            let (first, _, prs, base) = setup(&format!("unread-{n}"));
+            found(&prs, &first, "t3", "fix-login");
+            let file = base.join("reviews.json");
+            let good = std::fs::read(&file).unwrap();
+            let bad = spoil(&file, how);
+            // The tower starts anew.
+            let gh = prs.gh().to_path_buf();
+            let sha = prs.get("o/app#12").unwrap().head_sha;
+            serve(&gh, 13, "OPEN", json!([]), &sha);
+            let prs = Prs::at(base.join("prs.json"), gh);
+            let hands = Arc::new(Fake::default());
+            *lock(&hands.owner) = json!({ "address": "t3", "created_ms": 300, "cwd": base.join("shop").to_string_lossy(), "argv": ["cca"] });
+            let reviews = Reviews::at(file.clone(), base.join("own"), prs.clone(), None, hands.clone());
+            bring(&prs, &file);
+            let r2 = reviews.clone();
+            prs.hold_new(Box::new(move || r2.waits()));
+            let r2 = reviews.clone();
+            prs.on_change(Box::new(move |op, pr| r2.pr_changed(op, pr)));
+            assert!(reviews.waits().unwrap().contains("reviews can't be read"), "{how}");
+            assert!(prs.found(&[("o/app".into(), 13)], "t3", "shop", Some("fix-login"), true).is_empty(), "{how}");
+            for (action, critical) in [("agree", None), ("report", Some(1)), ("fixed", None), ("show", None), ("list", None)] {
+                let e = reviews.request(action, "o/app#12", critical, "fine", Some("t9")).unwrap_err().to_string();
+                assert!(e.contains("can't be read"), "{how} {action}: {e}");
+            }
+            // The PR moves on meanwhile, its conversation goes on elsewhere, and its reviewer has gone.
+            prs.report_merged("o/app#77", "mac");
+            prs.put(crate::prs::Pr { checked_ms: 7, ..prs.get("o/app#12").unwrap() }, "update");
+            reviews.save(&Book::default());
+            lock(&hands.gone).insert("t9".into());
+            assert!(reviews.sweep().is_empty() && reviews.carry_over("t3", "t30", None).is_empty() && !reviews.read_again(), "{how}");
+            assert_eq!(reviews.fresh_push(&reviews::push_key("o/app#12"), "t9"), crate::daemon::sendq::Fresh::Keep);
+            reviews.save_again();
+            assert!(held(&file) == bad && lock(&hands.started).is_empty() && lock(&hands.calls).is_empty(), "{how}: {:?}", lock(&hands.calls));
+            assert_eq!(prs.get("o/app#12").unwrap().review.unwrap().status, "reviewing", "{how}: what the PR says of it stays");
+            // It reads again.
+            lock(&hands.gone).clear();
+            mend(&file, &good);
+            assert!(reviews.read_again() && !reviews.read_again() && reviews.waits().is_none(), "{how}");
+            let r = reviews.get("o/app#12").unwrap();
+            assert_eq!((r.status, r.reviewer.as_str(), r.owner.as_str()), (reviews::Status::Reviewing, "t9", "t30"), "{how}: moved with its conversation");
+            assert_eq!(prs.take_missed().iter().map(crate::prs::Pr::key).collect::<Vec<_>>(), ["o/app#13"], "{how}");
+            assert!(reviews.get("o/app#13").is_some(), "{how}: with its review");
+            let _ = std::fs::remove_dir_all(base);
+        }
+    }
+
+    /// The same while nothing is known of the spaces (each would be open and
+    /// reviewed), and no agreement is taken while the PRs aren't known (it
+    /// would be for no commit). One that is over by then stands.
+    #[test]
+    fn a_review_waits_for_the_spaces_and_the_prs() {
+        let (reviews, hands, prs, base) = setup("unknown-spaces");
+        found(&prs, &reviews, "t3", "fix-login");
+        lock(&hands.closed).insert("fix-login".into());
+        hands.no_spaces.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(reviews.waits().unwrap().contains("spaces can't be read"));
+        assert!(reviews.sweep().is_empty() && !reviews.get("o/app#12").unwrap().status.over());
+        // Closed in this moment: the look that knows the spaces again ends its review, not this one.
+        reviews.pr_changed("closed", &crate::prs::Pr { state: "closed".into(), ..prs.get("o/app#12").unwrap() });
+        assert!(!reviews.get("o/app#12").unwrap().status.over());
+        hands.no_spaces.store(false, std::sync::atomic::Ordering::SeqCst);
+        std::fs::write(base.join("prs.json"), "{").unwrap();
+        let blind = Prs::at(base.join("prs.json"), prs.gh().to_path_buf());
+        let r = Reviews::at(base.join("reviews.json"), base.join("own"), blind, None, hands.clone());
+        let e = r.request("agree", "o/app#12", None, "fine", Some("t9")).unwrap_err().to_string();
+        assert!(e.contains("PRs can't be read"), "{e}");
+        assert!(r.request("show", "o/app#12", None, "", None).is_ok());
+        assert!(r.sweep().is_empty() && r.get("o/app#12").unwrap().status == reviews::Status::Reviewing);
+        assert_eq!(reviews.sweep(), ["o/app#12"], "known again: its space is closed");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// Going on without them: an open PR whose review nobody knows any more
+    /// says nothing of one, so it is the user's to merge, not reviewed for good.
+    #[test]
+    fn going_on_without_the_reviews_frees_their_prs() {
+        use crate::kept::tests::spoil;
+        let (first, hands, prs, base) = setup("without");
+        found(&prs, &first, "t3", "fix-login");
+        let file = base.join("reviews.json");
+        let bad = spoil(&file, "cut off");
+        // (One that is merged is over: what its review said stays.)
+        prs.put(crate::prs::Pr { number: 13, state: "merged".into(), ..prs.get("o/app#12").unwrap() }, "new");
+        let reviews = Reviews::at(file.clone(), base.join("own"), prs.clone(), None, hands);
+        let to = reviews.go_on_without().unwrap().unwrap();
+        assert_eq!((std::fs::read(&to).unwrap(), reviews.waits(), reviews.go_on_without().unwrap()), (bad, None, None));
+        assert!(prs.get("o/app#12").unwrap().review.is_none() && prs.get("o/app#13").unwrap().review.is_some());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// What a PR says of its review is the reviews' to say: once either file reads again, it has their word.
+    #[test]
+    fn the_prs_have_their_reviews_word_once_both_read() {
+        use crate::daemon::unread::{Files, Watch};
+        use crate::kept::tests::{mend, spoil};
+        for blind in ["prs.json", "reviews.json"] {
+            let (first, hands, prs, base) = setup(&format!("word-{}", blind.len()));
+            found(&prs, &first, "t3", "fix-login");
+            first.request("agree", "o/app#12", None, "fine", Some("t9")).unwrap();
+            // (The PRs' file is from before that.)
+            let mut old: Value = serde_json::from_slice(&std::fs::read(base.join("prs.json")).unwrap()).unwrap();
+            old["prs"][0].as_object_mut().unwrap().remove("review").unwrap();
+            std::fs::write(base.join("prs.json"), old.to_string()).unwrap();
+            let good = std::fs::read(base.join(blind)).unwrap();
+            spoil(&base.join(blind), "cut off");
+            let prs = Prs::at(base.join("prs.json"), prs.gh().to_path_buf());
+            let reviews = Reviews::at(base.join("reviews.json"), base.join("own"), prs.clone(), None, hands);
+            let decisions = crate::daemon::decisions::Decisions::new(crate::daemon::state::Shared::new(crate::daemon::state::State::new("off", "test", "test")));
+            let files = Files { ui: base.join("ui"), prs: prs.clone(), reviews, decisions, known: Arc::new(|| ()) };
+            let mut watches: [Watch; 3] = Default::default();
+            files.look(&mut watches, 0);
+            assert!(prs.get("o/app#12").is_none_or(|p| p.review.is_none()), "{blind}");
+            mend(&base.join(blind), &good);
+            files.look(&mut watches, 5_000);
+            assert_eq!(prs.get("o/app#12").unwrap().review.map(|r| r.status).as_deref(), Some("agreed"), "{blind}");
+            let _ = std::fs::remove_dir_all(base);
+        }
+    }
+
+    /// A write that failed is made again: an agreement would be gone at the next start.
+    #[test]
+    fn a_reviews_failed_write_is_made_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let (r, hands, prs, base) = setup("unsaved");
+        let folder = base.join("state");
+        std::fs::create_dir_all(&folder).unwrap();
+        let reviews = Reviews::at(folder.join("reviews.json"), base.join("own"), prs.clone(), None, hands);
+        drop(r);
+        found(&prs, &reviews, "t3", "fix-login");
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o500)).unwrap();
+        reviews.request("agree", "o/app#12", None, "fine", Some("t9")).unwrap();
+        reviews.save_again();
+        let kept = || Book::load_from(&folder.join("reviews.json")).get("o/app#12").unwrap().status;
+        assert_eq!(kept(), reviews::Status::Reviewing);
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+        crate::save::tests::with_room(40, || (0..3).for_each(|_| reviews.save_again()));
+        assert_eq!((kept(), std::fs::read_dir(&folder).unwrap().count()), (reviews::Status::Reviewing, 1), "a full disk: nothing of it stays");
+        reviews.save_again();
+        assert_eq!(kept(), reviews::Status::Agreed);
+        let _ = std::fs::remove_dir_all(base);
     }
 }

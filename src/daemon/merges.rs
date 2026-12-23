@@ -13,9 +13,9 @@
 //! - Back to the user: a line in the record and on the card; the merge
 //!   decision stays open with the PRs that are left.
 
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -40,6 +40,8 @@ pub struct Merges {
     prs: Prs,
     sendq: SendQueue,
     decisions: Decisions,
+    /// How long a press may take to be answered (`PRESS`).
+    answers: Duration,
 }
 
 static RUNNING: OnceLock<Merges> = OnceLock::new();
@@ -60,7 +62,7 @@ pub struct Press<'a> {
 
 impl Merges {
     pub fn new(shared: Shared, prs: Prs, sendq: SendQueue, decisions: Decisions) -> Merges {
-        Merges { chains: Arc::default(), shared, prs, sendq, decisions }
+        Merges { chains: Arc::default(), shared, prs, sendq, decisions, answers: PRESS }
     }
 
     pub fn start(&self) {
@@ -73,13 +75,20 @@ impl Merges {
         match action {
             "start" => self.begin(card, press, by),
             "stop" => {
+                let named = |c: &Chain| c.id == id || (!card.is_empty() && c.card == card && !c.over());
+                let Some(left) = lock(&self.chains).iter().find(|c| named(c)).map(|c| c.links.iter().filter(|l| !l.step.done()).map(|l| l.key.clone()).collect::<Vec<_>>()) else {
+                    bail!("no merge chain {id}")
+                };
+                // On the PRs first: once the chain is over the tower's own merges would take them, and
+                // the chain itself asks them last. (Not under the chains' lock: who hears of it asks for them.)
+                self.prs.stop_merging(&left);
                 let mut l = lock(&self.chains);
-                let Some(c) = l.iter_mut().find(|c| c.id == id || (!card.is_empty() && c.card == card && !c.over())) else { bail!("no merge chain {id}") };
+                let Some(c) = l.iter_mut().find(|c| named(c)) else { bail!("no merge chain {id}") };
                 c.stopped = true;
                 let v = view(c);
                 drop(l);
                 self.publish();
-                eprintln!("[merges] {id}: stopped by the user");
+                eprintln!("[merges] {id}: stopped by the user; {} stay theirs until the next press", if left.is_empty() { "none".into() } else { left.join(", ") });
                 Ok(v)
             }
             "list" | "" => Ok(json!({ "merges": lock(&self.chains).iter().map(view).collect::<Vec<_>>() })),
@@ -99,7 +108,7 @@ impl Merges {
     }
 
     fn world(&self) -> Real {
-        Real { prs: self.prs.clone(), sendq: self.sendq.clone(), chains: self.chains.clone(), decisions: self.decisions.clone() }
+        Real { prs: self.prs.clone(), sendq: self.sendq.clone(), chains: self.chains.clone(), decisions: self.decisions.clone(), chain: String::new() }
     }
 
     fn begin(&self, card: &str, press: &Press, by: &str) -> Result<Value> {
@@ -107,9 +116,10 @@ impl Merges {
         if keys.is_empty() {
             bail!("no pull requests to merge");
         }
+        let until = Instant::now() + self.answers;
         let mut prs = vec![];
         for k in keys {
-            let pr = self.prs.get(k).with_context(|| format!("{k} isn't a pull request the tower knows"))?;
+            let pr = self.prs.known(k).map_err(|e| anyhow::anyhow!("Not merged: {e:#}"))?;
             if !pr.open() {
                 bail!("{k} isn't open");
             }
@@ -120,7 +130,7 @@ impl Merges {
         }
         // Each as GitHub has it at the press, which the store may not know yet.
         let mut unseen = vec![];
-        for ((k, pr), known) in keys.iter().zip(self.look_at(keys)).zip(&mut prs) {
+        for ((k, pr), known) in keys.iter().zip(self.look_at(keys, until)).zip(&mut prs) {
             let pr = pr.map_err(|e| {
                 eprintln!("[merges] {card}: not started, {k} couldn't be looked at: {e:#}");
                 anyhow::anyhow!("Not merged: GitHub couldn't be asked about {} just now. Press once more in a moment.", number(k))
@@ -137,6 +147,10 @@ impl Merges {
             if let Some(c) = l.iter().find(|c| !c.over() && (c.card == card || c.links.iter().any(|x| keys.contains(&x.key)))) {
                 bail!("{} is merging them already", c.id);
             }
+            // (Whoever pressed may have been told by now that nothing came of it.)
+            if Instant::now() > until {
+                bail!("Not merged: it took too long until GitHub had said what is there now. Press once more in a moment.");
+            }
             l.retain(|c| !c.over() || now.saturating_sub(c.started_ms) < KEEP_OVER_MS * 6);
             let id = format!("m{:x}", now & 0xffff_ffff);
             let mut chain = Chain::new(&id, card, prs[0].space.clone(), by, &prs, now);
@@ -149,6 +163,8 @@ impl Merges {
             l.push(chain.clone());
             chain
         };
+        // This press is the newer word than a stop before it. (After the chain has them: the tower's own merges leave them to it.)
+        keys.iter().for_each(|k| self.prs.press_again(k));
         eprintln!("[merges] {}: merging {} in order, as {by} confirmed", chain.id, keys.join(", "));
         self.publish();
         let (me, id) = (self.clone(), chain.id.clone());
@@ -158,33 +174,40 @@ impl Merges {
         Ok(v)
     }
 
-    /// These PRs as GitHub has them now, a few asked at once. All of it ends
-    /// before the window stops waiting for its answer (`protocol::wait_for`):
-    /// a chain never starts after it has said that nothing came of the press.
-    fn look_at(&self, keys: &[String]) -> Vec<Result<Pr>> {
-        let from = std::time::Instant::now();
-        let world = self.world();
-        let ask = |k: &String| merges::World::look(&world, k);
-        keys.chunks(6)
-            .flat_map(|some| {
-                if from.elapsed() > SLOW {
-                    return some.iter().map(|_| Err(anyhow::anyhow!("GitHub answers too slowly"))).collect();
-                }
-                thread::scope(|s| {
-                    let asked: Vec<_> = some.iter().map(|k| s.spawn(move || ask(k))).collect();
-                    asked.into_iter().map(|a| a.join().unwrap_or_else(|_| bail!("the look at it broke off"))).collect::<Vec<_>>()
-                })
-            })
-            .collect()
+    /// These PRs as GitHub has them now, a few asked at once, each on a
+    /// thread of its own: one look is several questions to GitHub, and what
+    /// has no answer by `until` isn't waited for.
+    fn look_at(&self, keys: &[String], until: Instant) -> Vec<Result<Pr>> {
+        let mut out = vec![];
+        for some in keys.chunks(6) {
+            let mut got: Vec<Result<Pr>> = some.iter().map(|_| Err(anyhow::anyhow!("GitHub answers too slowly"))).collect();
+            let (tell, told) = mpsc::channel();
+            for (i, k) in some.iter().cloned().enumerate().filter(|_| Instant::now() < until) {
+                let (world, tell) = (self.world(), tell.clone());
+                thread::spawn(move || drop(tell.send((i, merges::World::look(&world, &k)))));
+            }
+            // (Theirs are left: with all of them done, there is nothing more to wait for.)
+            drop(tell);
+            while let Ok((i, pr)) = told.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                got[i] = pr;
+            }
+            out.extend(got);
+        }
+        out
     }
 
     /// Runs chain `id` to its end. Each look is made on a copy, so the
     /// state stays readable while GitHub is asked.
     fn run(&self, id: &str) {
-        let world = self.world();
+        let world = Real { chain: id.to_string(), ..self.world() };
         loop {
             let Some(mut chain) = lock(&self.chains).iter().find(|c| c.id == id).cloned() else { return };
             let tick = merges::tick(&mut chain, &world, crate::history::now_ms());
+            // On the PRs first: once the chain is over the tower's own merges would take what came after.
+            if let Some((back, after)) = chain.behind().filter(|(_, after)| !after.is_empty()) {
+                self.prs.stop_behind(&after, &format!("#{}", back.number));
+                eprintln!("[merges] {id}: {} came back; {} after it stay the user's until the next press", back.key, after.join(", "));
+            }
             {
                 let mut l = lock(&self.chains);
                 if let Some(c) = l.iter_mut().find(|c| c.id == id) {
@@ -213,9 +236,10 @@ impl Merges {
     }
 }
 
-/// No more PRs are looked at for a press after this long; those under way take
-/// `prs::ASK_LIMIT` at most. Both together stay under `protocol::wait_for`.
-const SLOW: Duration = if cfg!(test) { Duration::from_millis(300) } else { Duration::from_secs(10) };
+/// A press has its answer after this long, whatever GitHub does, and no chain
+/// starts later: well before the window stops waiting for it
+/// (`protocol::wait_for`), or it would say that nothing came of the press.
+const PRESS: Duration = Duration::from_secs(60);
 
 /// "#57", of `acme/shop#57`.
 fn number(key: &str) -> String {
@@ -278,9 +302,65 @@ struct Real {
     sendq: SendQueue,
     chains: Arc<Mutex<Vec<Chain>>>,
     decisions: Decisions,
+    /// The chain it runs (""): none, a look alone.
+    chain: String,
+}
+
+/// Whether the request `f` asks for just this: `what`, for the branch `pr` goes into now.
+fn same_request(f: &Fix, pr: &Pr, what: &str) -> bool {
+    f.what == what && f.base == pr.base
 }
 
 impl Real {
+    /// Its own session is there to be asked. (As it is known now: who is at
+    /// its address can have been noted in this very look.)
+    fn its_own_there(&self, pr: &Pr, live: &dyn Fn(&str) -> bool) -> bool {
+        let another = self.prs.get(&pr.key()).is_some_and(|p| p.strangers.contains(&pr.session));
+        !another && !pr.session.is_empty() && live(&pr.session)
+    }
+
+    /// What its session was asked about `pr` before the user pressed, and hasn't read yet.
+    fn unread(&self, pr: &Pr) -> Option<(Fix, u64)> {
+        let f = self.prs.get(&pr.key())?.fix.filter(|f| f.to == pr.session)?;
+        let id = f.queued.filter(|id| merges::World::waits(self, *id))?;
+        Some((f, id))
+    }
+
+    /// Asked before the user pressed, and not read yet: once is enough, when it asks for `what`,
+    /// names the branch the PR goes into now, and still goes in. Else it is taken back, and the right
+    /// one is asked: not where another session is by now, which is noted first.
+    fn asked_already(&self, pr: &Pr, what: &str) -> Option<u64> {
+        let (f, id) = self.unread(pr)?;
+        let parked = super::fixes::parked(&self.sendq, id);
+        if !parked && same_request(&f, pr, what) {
+            return Some(id);
+        }
+        let why = if parked { "nobody types it any more".to_string() } else { format!("it asked for something else ({}, into {})", f.what, if f.base.is_empty() { "?" } else { &f.base }) };
+        merges::World::another_there(self, pr, &f.to, id);
+        // (It began to go in this very moment: that one is waited for.)
+        if !super::fixes::Hands::withdraw(&self.hands(), id) {
+            return Some(id);
+        }
+        eprintln!("[merges] {}: #{id} is taken back unread: {why}", pr.key());
+        self.prs.swap_fix(&pr.key(), &Some(f), None);
+        None
+    }
+
+    /// `ask`, by who is `live`.
+    fn ask_there(&self, pr: &Pr, what: &str, text: &str, live: &dyn Fn(&str) -> bool) -> Result<Option<u64>> {
+        // (First: what waits there says whether another session is at its address.)
+        let asked = self.asked_already(pr, what);
+        if !self.its_own_there(pr, live) {
+            bail!("its session isn't running");
+        }
+        if asked.is_some() {
+            return Ok(asked);
+        }
+        let (added, ..) = self.sendq.add(&pr.session, text, &[])?;
+        eprintln!("[merges] {}: its session ({}) is asked to fix it", pr.key(), pr.session);
+        Ok(super::fixes::waiting(added))
+    }
+
     /// The queue and the cards, as `daemon::fixes` asks them.
     fn hands(&self) -> super::fixes::Real {
         super::fixes::Real { sendq: self.sendq.clone(), gh: self.prs.gh().to_path_buf(), decisions: self.decisions.clone() }
@@ -341,7 +421,12 @@ impl merges::World for Real {
 
     fn merge(&self, pr: &Pr, sha: &str) -> Result<Pr, Refusal> {
         eprintln!("[merges] merging {} at {sha}", pr.key());
-        crate::prs::merge(self.prs.gh(), &pr.repo, pr.number, sha, &pr.base, false)
+        // (Its chain's own stop too: the user may have pressed again since, and then it is the new chain's.)
+        let last = || match lock(&self.chains).iter().any(|c| c.id == self.chain && c.stopped) {
+            true => Err("you stopped the merging".into()),
+            false => self.prs.stopped(&pr.key()),
+        };
+        crate::prs::merge_unless_stopped(self.prs.gh(), &pr.repo, pr.number, sha, &pr.base, &last)
     }
 
     fn update_branch(&self, pr: &Pr) -> Result<()> {
@@ -351,6 +436,12 @@ impl merges::World for Real {
 
     fn left_over(&self, id: u64) -> bool {
         super::fixes::left_over(&self.sendq, id)
+    }
+
+    fn another_there(&self, pr: &Pr, address: &str, id: u64) {
+        if super::fixes::another_there(&self.sendq, id) {
+            super::fixes::asked_there(&self.prs, &pr.key(), address);
+        }
     }
 
     fn waits(&self, id: u64) -> bool {
@@ -367,6 +458,7 @@ impl merges::World for Real {
             to: link.to.clone(),
             to_name: pr.name.clone(),
             head_asked: link.head_asked.clone(),
+            base: pr.base.clone(),
             asked_ms: link.since_ms,
             tries: 1,
             queued: link.queued,
@@ -389,17 +481,12 @@ impl merges::World for Real {
         super::fixes::ended(&pr.session)
     }
 
-    fn ask(&self, pr: &Pr, text: &str) -> Result<Option<u64>> {
-        if pr.session.is_empty() || !crate::hc::is_live(&pr.session) {
-            bail!("its session isn't running");
-        }
-        // Asked already, before the user pressed, and it hasn't read that yet: once is enough.
-        if let Some(id) = self.prs.get(&pr.key()).and_then(|p| p.fix).filter(|f| f.to == pr.session).and_then(|f| f.queued).filter(|id| self.waits(*id)) {
-            return Ok(Some(id));
-        }
-        let (added, ..) = self.sendq.add(&pr.session, text, &[])?;
-        eprintln!("[merges] {}: its session ({}) is asked to fix it", pr.key(), pr.session);
-        Ok(super::fixes::waiting(added))
+    fn ask(&self, pr: &Pr, what: &str, text: &str) -> Result<Option<u64>> {
+        self.ask_there(pr, what, text, &crate::hc::is_live)
+    }
+
+    fn asked_otherwise_now(&self, pr: &Pr, what: &str) -> bool {
+        self.unread(pr).is_some_and(|(f, id)| !same_request(&f, pr, what) && merges::World::going_in(self, id))
     }
 
     fn landed(&self, pr: &Pr, by: &str) {
@@ -449,6 +536,13 @@ import fcntl, json, os, sys, time
 d = os.path.dirname(os.path.abspath(__file__))
 a = sys.argv[1:]
 open(os.path.join(d, "calls.log"), "a").write(" ".join(a) + "\n")
+# `hold`: "<the call's first words>|<which one of them>" waits (`asked` says it does) until that file is gone.
+hold = os.path.join(d, "hold")
+if os.path.exists(hold):
+    what, nth = open(hold).read().split("|")
+    if " ".join(a).startswith(what) and sum(l.startswith(what) for l in open(os.path.join(d, "calls.log"))) == int(nth):
+        open(os.path.join(d, "asked"), "w").close()
+        while os.path.exists(hold): time.sleep(0.01)
 sc = json.load(open(os.path.join(d, "scenario.json")))
 stp = os.path.join(d, "state.json")
 if os.path.exists(os.path.join(os.path.dirname(stp), "slow")): time.sleep(0.4)
@@ -534,7 +628,7 @@ print("fake gh: " + " ".join(a), file=sys.stderr); sys.exit(1)
             .collect();
         std::fs::write(dir.join("prs.json"), json!({ "prs": known }).to_string()).unwrap();
         let prs = Prs::at(dir.join("prs.json"), gh);
-        let world = Real { prs: prs.clone(), sendq: SendQueue::at(dir.join("queue.json")), chains: Arc::default(), decisions: Decisions::new(shared()) };
+        let world = Real { prs: prs.clone(), sendq: SendQueue::at(dir.join("queue.json")), chains: Arc::default(), decisions: Decisions::new(shared()), chain: String::new() };
         let mut chain = Chain::new("m1", "d1", Some("shop".into()), "mac", &known, 0);
         let mut now = 0;
         for _ in 0..40 {
@@ -605,6 +699,109 @@ print("fake gh: " + " ".join(a), file=sys.stderr); sys.exit(1)
         assert_eq!([0, 1].map(|n| m.prs.get(&keys[n]).unwrap().fix), [None, of(8)]);
     }
 
+    /// Asked before the press and not read yet: that stands when it asks for just this. Is it another repair,
+    /// or does the PR go into another branch by now, it is taken back first: nobody has two that differ.
+    #[test]
+    fn an_unread_request_stands_only_for_the_same_repair_into_the_same_branch() {
+        for (what, base, stands) in [("conflicts", "dev", true), ("checks", "dev", false), ("conflicts", "main", false), ("conflicts", "", false)] {
+            let (dir, m, keys, _) = card_of_three(&format!("stands-{what}-{base}"), [("a1", "CLEAN"), ("b1", "CLEAN"), ("c1", "CLEAN")]);
+            std::fs::write(dir.join("queue.json"), json!({ "next_id": 9, "items": [{ "id": 7, "session": "t5", "name": "shop", "text": "fix it", "at_ms": 1 }] }).to_string()).unwrap();
+            let m = Merges { sendq: SendQueue::at(dir.join("queue.json")), ..m };
+            let fix = Some(Fix { what: what.into(), base: base.into(), to: "t5".into(), queued: Some(7), ..Default::default() });
+            assert!(m.prs.swap_fix(&keys[0], &None, fix.clone()));
+            let pr = Pr { session: "t5".into(), base: "dev".into(), ..m.prs.get(&keys[0]).unwrap() };
+            assert_eq!(m.world().asked_already(&pr, "conflicts"), stands.then_some(7), "{what} {base}");
+            let left = (m.world().waits(7), m.prs.get(&keys[0]).unwrap().fix);
+            assert_eq!(left, if stands { (true, fix) } else { (false, None) }, "{what} {base}");
+            // Another session's isn't looked at.
+            assert_eq!(m.world().asked_already(&Pr { session: "t6".into(), ..pr.clone() }, "conflicts"), None);
+            // One that a chain asked and left with its session stands as well.
+            let mut link = Chain::new("m1", "d1", None, "mac", std::slice::from_ref(&pr), 0).links.remove(0);
+            (link.fix, link.to, link.queued) = (Some("conflicts".into()), "t5".into(), Some(7));
+            m.world().hand_over(&link, &pr, 0);
+            assert_eq!(m.world().asked_already(&pr, "conflicts"), stands.then_some(7), "{what} {base}: handed over");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// One that is parked goes in no more, so it doesn't stand, also when it asks for just this. Is another
+    /// session at that address, that one isn't asked in its place.
+    #[test]
+    fn a_parked_request_never_stands_and_no_stranger_gets_the_next() {
+        for (parked, what, strange) in [("replaced", "conflicts", true), ("replaced", "checks", true), ("not-taken", "conflicts", false), ("not-taken", "checks", false)] {
+            let (dir, m, keys, _) = card_of_three(&format!("parked-{parked}-{what}"), [("a1", "CLEAN"), ("b1", "CLEAN"), ("c1", "CLEAN")]);
+            let item = json!({ "id": 7, "session": "t5", "name": "shop", "text": "fix it", "at_ms": 1, "parked": parked, "parked_ms": 5 });
+            std::fs::write(dir.join("queue.json"), json!({ "next_id": 9, "items": [item] }).to_string()).unwrap();
+            let m = Merges { sendq: SendQueue::at(dir.join("queue.json")), ..m };
+            let pr = Pr { session: "t5".into(), base: "dev".into(), ..m.prs.get(&keys[0]).unwrap() };
+            assert!(m.prs.swap_fix(&keys[0], &None, Some(Fix { what: what.into(), base: "dev".into(), to: "t5".into(), queued: Some(7), ..Default::default() })));
+            let w = m.world();
+            let live = std::cell::Cell::new(false);
+            let r = w.ask_there(&pr, "conflicts", "resolve it", &|_| {
+                live.set(true);
+                false
+            });
+            assert_eq!(r.unwrap_err().to_string(), "its session isn't running", "{parked} {what}");
+            assert_eq!(live.get(), !strange, "{parked} {what}: only its own session is looked for there");
+            let p = m.prs.get(&keys[0]).unwrap();
+            assert_eq!((w.waits(7), p.fix, p.strangers.len()), (false, None, usize::from(strange)), "{parked} {what}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// A request for something else that is being typed in can't be taken back: nothing is asked beside it.
+    #[test]
+    fn a_request_that_is_being_typed_is_waited_for() {
+        for (what, typed, waits) in [("checks", true, true), ("checks", false, false), ("conflicts", true, false)] {
+            let (dir, m, keys, _) = card_of_three(&format!("typed-{what}-{typed}"), [("a1", "CLEAN"), ("b1", "CLEAN"), ("c1", "CLEAN")]);
+            let mut item = json!({ "id": 7, "session": "t5", "name": "shop", "text": "fix it", "at_ms": 1 });
+            if typed {
+                item["sending_ms"] = json!(crate::history::now_ms());
+            }
+            std::fs::write(dir.join("queue.json"), json!({ "next_id": 9, "items": [item] }).to_string()).unwrap();
+            let m = Merges { sendq: SendQueue::at(dir.join("queue.json")), ..m };
+            let pr = Pr { session: "t5".into(), base: "dev".into(), ..m.prs.get(&keys[0]).unwrap() };
+            let fix = Some(Fix { what: what.into(), base: "dev".into(), to: "t5".into(), queued: Some(7), ..Default::default() });
+            assert!(m.prs.swap_fix(&keys[0], &None, fix.clone()));
+            let w = m.world();
+            assert_eq!(w.asked_otherwise_now(&pr, "conflicts"), waits, "{what} {typed}");
+            // Began just after that look: it is waited for as well, and the PR still knows it.
+            if typed {
+                assert_eq!((w.asked_already(&pr, "conflicts"), m.prs.get(&keys[0]).unwrap().fix), (Some(7), fix), "{what}");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// A chain's request is left in the queue, and another session is at its address: the PR knows it, once.
+    #[test]
+    fn a_chain_notes_that_another_session_is_there() {
+        let (dir, m, keys, _) = card_of_three("another-there", [("a1", "CLEAN"), ("b1", "CLEAN"), ("c1", "CLEAN")]);
+        let item = |id: u64, why: &str| json!({ "id": id, "session": "t5", "name": "shop", "text": "fix it", "at_ms": 1, "parked": why, "parked_ms": 5 });
+        std::fs::write(dir.join("queue.json"), json!({ "next_id": 9, "items": [item(7, "replaced"), item(8, "gone")] }).to_string()).unwrap();
+        let m = Merges { sendq: SendQueue::at(dir.join("queue.json")), ..m };
+        let of = |n: usize| m.prs.get(&keys[n]).unwrap().strangers;
+        for (n, id) in [(0, 7), (0, 7), (1, 8)] {
+            m.world().another_there(&m.prs.get(&keys[n]).unwrap(), "t5", id);
+        }
+        assert_eq!((of(0), of(1)), (vec!["t5".to_string()], vec![]));
+        // (The look the chain goes by is older than that.)
+        let there = |n: usize, session: &str| m.world().its_own_there(&Pr { session: session.into(), strangers: vec![], ..m.prs.get(&keys[n]).unwrap() }, &|_| true);
+        assert_eq!([there(0, "t5"), there(0, "t6"), there(1, "t5"), there(1, "")], [false, true, true, false]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every chain's thread has ended.
+    fn ended(m: &Merges) {
+        for _ in 0..1_000 {
+            if Arc::strong_count(&m.chains) == 1 {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("a chain's thread goes on");
+    }
+
     /// The numbers merged once the chain is over, in order.
     fn merged(dir: &std::path::Path, m: &Merges) -> Vec<String> {
         for _ in 0..400 {
@@ -662,21 +859,78 @@ print("fake gh: " + " ".join(a), file=sys.stderr); sys.exit(1)
     #[test]
     fn a_press_github_has_no_answer_to_merges_nothing() {
         let seen = [("seen1", "dev"), ("seen2", "dev"), ("seen3", "dev")];
-        let (dir, m, keys, shown) = card_of_three("no-answer", seen);
+        let (dir, mut m, keys, shown) = card_of_three("no-answer", seen);
         let f = dir.join("scenario.json");
         let whole = std::fs::read_to_string(&f).unwrap();
         let mut v: Value = serde_json::from_str(&whole).unwrap();
         v["2"]["looks"] = json!([]);
         std::fs::write(&f, v.to_string()).unwrap();
-        let start = |keys: &[String], shown: &Shown| m.request("start", "", "d1", &Press { prs: keys, shown, now: keys.to_vec() }, "mac").unwrap_err().to_string();
-        assert_eq!(start(&keys, &shown), "Not merged: GitHub couldn't be asked about #2 just now. Press once more in a moment.");
+        let start = |m: &Merges, keys: &[String]| m.request("start", "", "d1", &Press { prs: keys, shown: &shown, now: keys.to_vec() }, "mac").unwrap_err().to_string();
+        assert_eq!(start(&m, &keys), "Not merged: GitHub couldn't be asked about #2 just now. Press once more in a moment.");
         // (The same three over and over: seven are more than are asked at once.)
         std::fs::write(&f, whole).unwrap();
         std::fs::write(dir.join("slow"), "").unwrap();
         let seven: Vec<String> = keys.iter().cycle().take(7).cloned().collect();
-        assert_eq!(start(&seven, &shown), "Not merged: GitHub couldn't be asked about #1 just now. Press once more in a moment.");
+        m.answers = Duration::from_millis(300);
+        let asked = || std::fs::read_to_string(dir.join("calls.log")).unwrap().lines().filter(|l| l.starts_with("pr view")).count();
+        let before = asked();
+        assert_eq!(start(&m, &seven), "Not merged: GitHub couldn't be asked about #1 just now. Press once more in a moment.");
+        // (The seventh had its turn after that: GitHub isn't asked about it any more.)
+        ended(&m);
+        assert_eq!(asked() - before, 6);
         assert!(merged(&dir, &m).is_empty() && lock(&m.chains).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// GitHub hangs in the middle of a look: the press has its answer in time all the same, and nothing
+    /// begins once GitHub goes on. What the user had stopped before stays stopped: this press did nothing.
+    #[test]
+    fn a_press_github_is_slow_about_is_answered_in_time_and_begins_nothing_later() {
+        let (dir, mut m, keys, shown) = card_of_three("slow-look", [("seen1", "dev"), ("seen2", "dev"), ("seen3", "dev")]);
+        let press = |m: &Merges| m.request("start", "", "d1", &Press { prs: &keys, shown: &shown, now: keys.clone() }, "mac");
+        m.prs.stop_merging(&keys[1..2]);
+        std::fs::write(dir.join("hold"), "pr view 2|1").unwrap();
+        m.answers = Duration::from_millis(1_500);
+        let from = Instant::now();
+        let said = press(&m).unwrap_err().to_string();
+        let took = from.elapsed();
+        assert!(took >= m.answers && took < Duration::from_secs(20) && said.starts_with("Not merged: GitHub couldn't be asked about #"), "{took:?}: {said}");
+        // GitHub goes on: the look comes to its end, and nobody waits for it.
+        for _ in 0..1_000 {
+            if dir.join("asked").exists() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(dir.join("asked").exists(), "this test shows nothing");
+        std::fs::remove_file(dir.join("hold")).unwrap();
+        ended(&m);
+        assert!(merged(&dir, &m).is_empty() && lock(&m.chains).is_empty());
+        assert!(m.prs.stopped(&keys[1]).is_err(), "what was stopped is free");
+        // GitHub answered in time, and the tower was too slow itself.
+        let begun = {
+            let chains = lock(&m.chains);
+            let (m2, keys2, shown2) = (m.clone(), keys.clone(), shown.clone());
+            let t = thread::spawn(move || m2.request("start", "", "d1", &Press { prs: &keys2, shown: &shown2, now: keys2.clone() }, "mac").is_ok());
+            thread::sleep(m.answers + Duration::from_millis(200));
+            drop(chains);
+            t.join().unwrap()
+        };
+        ended(&m);
+        assert!(!begun && merged(&dir, &m).is_empty() && lock(&m.chains).is_empty());
+        // Pressed once more: all three.
+        m.answers = PRESS;
+        press(&m).unwrap();
+        ended(&m);
+        assert_eq!(merged(&dir, &m), ["1", "2", "3"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The window waits longer for its answer than the tower takes for it.
+    #[test]
+    fn a_press_is_answered_before_the_window_gives_up() {
+        let press = crate::protocol::Request::MergeChain { action: "start".into(), id: String::new(), card: String::new(), prs: vec![], shown: Default::default(), by: String::new() };
+        assert!(PRESS + Duration::from_secs(10) <= crate::protocol::wait_for(&press));
     }
 
     /// The card and GitHub agree, and only the tower's own record is old: nothing to ask about.
@@ -1033,6 +1287,143 @@ print("fake gh: " + " ".join(a), file=sys.stderr); sys.exit(1)
         let v = m.request("start", "", "d1", &Press { prs: &keys[..2], shown: &shown, now: keys.clone() }, "mac").unwrap();
         assert_eq!(merged(&dir, &m), ["1", "2"]);
         assert_eq!(v["says"], "#3 came to the card since: it waits there for you.");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// "Stop merging" pressed while GitHub answers one of the calls right
+    /// before the merge: that PR isn't merged, nor what comes after it, and
+    /// each stays the user's in the store. The next press merges them.
+    #[test]
+    fn a_stop_pressed_while_github_answers_still_counts() {
+        // (The press itself asks each `pr view` first. Then the chain's look does, the merge again, and that for the repo's method.)
+        let moments = ["pr view 1|2", "pr view 1|3", "repo view|1"];
+        for (n, (hold, at_once)) in moments.into_iter().flat_map(|m| [(m, false), (m, true)]).enumerate() {
+            let (dir, m, keys, shown) = card_of_three(&format!("stop-{n}"), [("seen1", "dev"), ("seen2", "dev"), ("seen3", "dev")]);
+            std::fs::write(dir.join("hold"), hold).unwrap();
+            let press = Press { prs: &keys, shown: &shown, now: keys.clone() };
+            m.request("start", "", "d1", &press, "mac").unwrap();
+            for _ in 0..1000 {
+                if dir.join("asked").exists() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(dir.join("asked").exists(), "{hold}: never asked");
+            let id = lock(&m.chains)[0].id.clone();
+            m.request("stop", &id, "", &Press { prs: &[], shown: &Shown::new(), now: vec![] }, "mac").unwrap();
+            if at_once {
+                // Pressed again before GitHub answered: the new chain merges each, once; the stopped one none.
+                m.request("start", "", "d1", &press, "mac").unwrap();
+                std::fs::remove_file(dir.join("hold")).unwrap();
+                ended(&m);
+                assert_eq!(merged(&dir, &m), ["1", "2", "3"], "{hold}");
+                let first = lock(&m.chains)[0].clone();
+                assert!(first.stopped && first.links.iter().all(|l| l.step != Step::Merged), "{hold}: {:?}", first.links);
+                let _ = std::fs::remove_dir_all(&dir);
+                continue;
+            }
+            std::fs::remove_file(dir.join("hold")).unwrap();
+            // (A stopped chain is over at once; what counts is what its thread did till its end.)
+            ended(&m);
+            assert_eq!(merged(&dir, &m), Vec::<String>::new(), "{hold}");
+            let calls = std::fs::read_to_string(dir.join("calls.log")).unwrap();
+            // (The press asked for #2 once; its turn never came.)
+            assert!(!calls.contains("pr merge") && calls.matches("pr view 2").count() == 1, "{hold}: {calls}");
+            let c = lock(&m.chains)[0].clone();
+            assert!(c.stopped && c.links.iter().all(|l| !matches!(l.step, Step::Merging | Step::Merged)), "{hold}: {:?}", c.links);
+            // Theirs, over a restart too.
+            let again = Prs::at(dir.join("prs.json"), m.prs.gh().to_path_buf());
+            assert!(keys.iter().all(|k| again.get(k).unwrap().stopped_ms.is_some()), "{hold}");
+            // A press that is refused lifts nothing; the next one merges them, and the stop is over.
+            assert!(m.request("start", "", "d1", &Press { prs: &["acme/api#9".into()], shown: &shown, now: vec![] }, "mac").is_err());
+            assert!(m.prs.get(&keys[0]).unwrap().stopped_ms.is_some());
+            m.request("start", "", "d1", &press, "mac").unwrap();
+            assert!(keys.iter().all(|k| m.prs.get(k).unwrap().stopped_ms.is_none()), "{hold}");
+            assert_eq!(merged(&dir, &m), ["1", "2", "3"], "{hold}: {:?}", lock(&m.chains)[1].links);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// The second of a "Merge all" comes back to the user. The order was theirs: what comes after it isn't merged
+    /// past it by itself, over a restart too, and its card says why. The one that came back is as any other PR.
+    /// The next press merges both.
+    #[test]
+    fn what_comes_after_a_pr_that_came_back_stays_the_users() {
+        let (dir, m, keys, shown) = card_of_three("behind", [("seen1", "dev"), ("seen2", "dev"), ("seen3", "dev")]);
+        let f = dir.join("scenario.json");
+        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        let back = v["2"]["looks"][0].clone();
+        let mut main = back.clone();
+        main["baseRefName"] = "main".into();
+        v["2"]["looks"].as_array_mut().unwrap().extend([main, back]);
+        std::fs::write(&f, v.to_string()).unwrap();
+        // (On the PR before the chain is over: from then on the tower's own merges look at it.)
+        let (m2, at): (_, Arc<Mutex<Vec<bool>>>) = (m.clone(), Arc::default());
+        let seen = at.clone();
+        m.prs.on_change(Box::new(move |_, pr| {
+            if pr.stopped_ms.is_some() {
+                lock(&seen).push(m2.holds(&pr.key()));
+            }
+        }));
+        let press = Press { prs: &keys, shown: &shown, now: keys.clone() };
+        m.request("start", "", "d1", &press, "mac").unwrap();
+        assert_eq!(merged(&dir, &m), ["1"]);
+        assert!(matches!(lock(&m.chains)[0].links[1].step, Step::Back(_)));
+        assert_eq!(*lock(&at), [true], "once, while the chain still had it");
+        let again = Prs::at(dir.join("prs.json"), m.prs.gh().to_path_buf());
+        let of = |prs: &Prs, n: usize| prs.get(&keys[n]).map(|p| (p.stopped_ms.is_some(), p.stopped_behind)).unwrap();
+        assert_eq!([0, 1, 2].map(|n| of(&again, n)), [(false, String::new()), (false, String::new()), (true, "#2".into())]);
+        assert_eq!(crate::prscore::auto_path(&again.get(&keys[2]).unwrap(), true), crate::prscore::Path::Yours("it was to go in after #2, which came back to you".into()));
+        assert_eq!(again.stopped(&keys[2]), Err("it was to go in after #2, which came back to you".into()));
+        // Their own stop is the newer word, and no chain's end is newer than that.
+        again.stop_merging(&keys[2..]);
+        again.stop_behind(&keys[2..], "#2");
+        assert_eq!(of(&again, 2), (true, String::new()));
+        m.request("start", "", "d1", &Press { prs: &keys[1..], ..press }, "mac").unwrap();
+        assert_eq!(of(&m.prs, 2), (false, String::new()));
+        assert_eq!(merged(&dir, &m), ["1", "2", "3"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// "Stop merging" is on the PRs a moment before it is on their chain: that is enough.
+    #[test]
+    fn a_stop_on_the_pr_alone_holds_its_merge() {
+        let (dir, m, keys, _) = card_of_three("stop-pr", [("seen1", "dev"), ("seen2", "dev"), ("seen3", "dev")]);
+        let known: Vec<Pr> = keys.iter().filter_map(|k| m.prs.get(k)).collect();
+        lock(&m.chains).push(Chain::new("m1", "d1", None, "mac", &known, 0));
+        m.prs.stop_merging(&keys[..1]);
+        let world = Real { chain: "m1".into(), ..m.world() };
+        assert_eq!(world.merge(&known[0], "seen1"), Err(crate::prs::Refusal::Changed("you stopped the merging".into())));
+        assert!(!std::fs::read_to_string(dir.join("calls.log")).unwrap().contains("pr merge"));
+        assert_eq!(world.merge(&known[1], "seen2").map(|p| p.state), Ok("merged".into()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A press while the PRs can't be read says so, and starts nothing.
+    #[test]
+    fn a_press_while_the_prs_cant_be_read_says_so() {
+        let (dir, m, keys, shown) = card_of_three("blind", [("seen1", "dev"), ("seen2", "dev"), ("seen3", "dev")]);
+        std::fs::write(dir.join("prs.json"), "{").unwrap();
+        let blind = Merges::new(shared(), Prs::at(dir.join("prs.json"), m.prs.gh().to_path_buf()), SendQueue::at(dir.join("queue.json")), Decisions::new(shared()));
+        let e = blind.request("start", "", "d1", &Press { prs: &keys, shown: &shown, now: keys.clone() }, "mac").unwrap_err().to_string();
+        assert!(e.starts_with("Not merged: ") && e.contains("file of its PRs can't be read"), "{e}");
+        assert!(lock(&blind.chains).is_empty() && !dir.join("calls.log").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What a chain has merged already isn't stopped any more; a chain nobody knows stops nothing.
+    #[test]
+    fn a_stop_holds_what_is_left_of_its_chain() {
+        let (dir, m, keys, _) = card_of_three("stop-left", [("seen1", "dev"), ("seen2", "dev"), ("seen3", "dev")]);
+        let known: Vec<Pr> = keys[..2].iter().filter_map(|k| m.prs.get(k)).collect();
+        let mut chain = Chain::new("m1", "d1", None, "mac", &known, 0);
+        chain.links[0].step = Step::Merged;
+        lock(&m.chains).push(chain);
+        let stop = |id: &str, card: &str| m.request("stop", id, card, &Press { prs: &[], shown: &Shown::new(), now: vec![] }, "mac");
+        assert!(stop("m9", "").is_err() && stop("", "d9").is_err());
+        assert!(keys.iter().all(|k| m.prs.get(k).unwrap().stopped_ms.is_none()));
+        stop("", "d1").unwrap();
+        assert_eq!(keys.iter().map(|k| m.prs.get(k).unwrap().stopped_ms.is_some()).collect::<Vec<_>>(), [false, true, false]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -415,6 +415,28 @@ impl std::fmt::Display for FirstThere {
 
 impl std::error::Error for FirstThere {}
 
+/// How what they read of it begins.
+const FIRST: &str = "Not sent: your first answer";
+
+/// The same when a tower's own answer is there first (one that a stop cut off, its card the user's since).
+const OWN_FIRST: &str = "Not sent: the tower's own answer";
+
+/// How the refusal of an answer ends when the user hears of it anyway.
+const TOLD: &str = "(its card or a note says so)";
+
+/// Whether the user hears of an answer that was refused with `why` anyway, on
+/// its card or in a note (`landed`): it was typed and not taken, or another
+/// one, of theirs or a tower's own, is there first.
+pub(super) fn heard(why: &str) -> bool {
+    why.starts_with(FIRST) || why.starts_with(OWN_FIRST) || why.contains(&NotStarted.to_string()) || why.ends_with(TOLD)
+}
+
+/// Whether `why` refuses an answer because an earlier one of the user's has the question.
+/// (A tower's own never has the place of what they typed before.)
+pub(super) fn first_has_it(why: &str) -> bool {
+    why.starts_with(FIRST)
+}
+
 /// Closed sets remembered, so a late action on one hears how it ended.
 const KEEP_PAST: usize = 100;
 
@@ -560,8 +582,8 @@ struct Inner {
     sets: Vec<QuestionSet>,
     /// Replies to text questions waiting for their session to stop working, by session.
     replies: HashMap<String, Reply>,
-    /// Those of them that are taken out to be typed, by session, until each is
-    /// noted as going in (`going`).
+    /// Those of them that are taken out, by session, until each is noted as
+    /// going in (`going`), or whoever gave it heard that it can't.
     taken: HashMap<String, Reply>,
     /// The questions whose replies went in lately, and when.
     went_in: Vec<(String, u64)>,
@@ -1201,6 +1223,16 @@ impl Asks {
         }
     }
 
+    /// The user's answers that the last run noted as going in, or as waiting
+    /// for their session: each question set, and what is to be said there.
+    /// (Not a tower's own: it has the place of nothing they typed.)
+    pub fn noted(&self) -> Vec<(String, String)> {
+        let Some(store) = &self.store else { return vec![] };
+        let saved = Saved::load(&store.0);
+        let waits = saved.replies.values().filter(|r| !r.own).map(|r| (r.set.clone(), r.text.clone()));
+        waits.chain(saved.going.iter().flat_map(landed::Going::said_on)).collect()
+    }
+
     /// At start, before the radar's first look: the cards the last run left,
     /// settled against Herdr. A set whose session still shows it on the same
     /// terminal comes back as it was (decision, recommendations, dismissal),
@@ -1390,7 +1422,16 @@ impl Asks {
             let why = why.replace("your answer", "it");
             return (self.brain)(&format!("[queue] {address} ({who}) didn't get your own answer{asked}: {why}. {now} It said: \"{words}\"."));
         }
+        self.other_not_in(&r.set, &format!("that one didn't reach {who} either"));
         self.tell(address, &format!("Your reply to {who} didn't go in: {why}.\n\nYou wrote: \"{words}\""));
+    }
+
+    /// The user's answer to `set` isn't in, and its question is over: what they
+    /// typed on its card before that is theirs again (`how`: see `Book::other_not_in`).
+    fn other_not_in(&self, set: &str, how: &str) {
+        if let Some(d) = self.decisions.get() {
+            d.other_not_in(set, how);
+        }
     }
 
     /// The tower's own answer `r` didn't go in, for `why`, and its question is
@@ -1773,16 +1814,15 @@ impl Asks {
             } else {
                 r.stale(now_ms, turn, status, since)
             };
+            if why.is_none() && (!status.ready() || r.unsure(now_ms, since)) {
+                return None;
+            }
+            let r = i.replies.remove(address)?;
+            // (The tower's own too: its note keeps it from being typed twice, `landed`.)
+            i.taken.insert(address.to_string(), r.clone());
             match why {
-                Some(why) => (None, i.replies.remove(address).map(|r| (r, why))),
-                None if status.ready() && !r.unsure(now_ms, since) => {
-                    let r = i.replies.remove(address);
-                    if let Some(r) = &r {
-                        i.taken.insert(address.to_string(), r.clone());
-                    }
-                    (r, None)
-                }
-                None => return None,
+                Some(why) => (None, Some((r, why))),
+                None => (Some(r), None),
             }
         };
         self.save();
@@ -1790,6 +1830,10 @@ impl Asks {
         self.refresh_waiting();
         if let Some((r, why)) = dropped {
             self.not_in(address, &r, why);
+            // (Until now it was in the file: a tower that stops before it is heard of, by the user or by the
+            // tower whose own it was, says it at its start.)
+            self.inner.lock().unwrap_or_else(|e| e.into_inner()).taken.remove(address);
+            self.save();
         }
         taken
     }
@@ -2958,13 +3002,16 @@ impl Asks {
         // Its question, still open: these words answer it.
         let open = {
             let mut i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let open = i.sets.iter().any(|s| s.session == address && s.kind == "text");
-            if open {
+            let open: Vec<String> = i.sets.iter().filter(|s| s.session == address && s.kind == "text").map(|s| s.id.clone()).collect();
+            if !open.is_empty() {
                 i.typed_words.insert(address.to_string(), (words.clone(), at_ms));
             }
             open
         };
-        if open {
+        if !open.is_empty() {
+            if let Some(d) = self.decisions.get() {
+                open.iter().for_each(|set| d.typed_there_too(set, &words));
+            }
             self.close_where(address, |s| s.kind == "text", |_| CloseWhy::Unblocked, true);
             return true;
         }
@@ -3000,6 +3047,18 @@ impl Asks {
         for x in i.there.iter_mut().filter(|x| x.set.session == address && x.set.kind == "text" && !x.recorded && x.words.is_none() && now.saturating_sub(x.closed_ms) < THERE_KEEP_MS) {
             x.not_users = true;
         }
+    }
+
+    /// The open set `id` asks something else than the sets `shown` did (as
+    /// far as they are known still; none: nobody says what was shown).
+    pub fn another_than(&self, shown: &[String], id: &str) -> bool {
+        if shown.is_empty() || shown.iter().any(|s| s == id) {
+            return false;
+        }
+        let Some(now) = self.get(id) else { return false };
+        let of_its = shown.iter().filter_map(|s| self.get(s).or_else(|| self.past(s))).filter(|s| s.session == now.session);
+        let mut fit = of_its.map(|s| questions::same_dialog(&s, &now)).peekable();
+        fit.peek().is_some() && !fit.any(|same| same)
     }
 
     /// The user dismissed a question set (a text question that isn't one, or one they'll answer in the terminal).
@@ -6234,7 +6293,7 @@ pub(super) mod tests {
 
     /// t41's two-tab dialog: read from the screen only (tab 1 has no question
     /// yet), and read whole once the transcript has it.
-    fn gutter_sets() -> (QuestionSet, QuestionSet) {
+    pub fn gutter_sets() -> (QuestionSet, QuestionSet) {
         let screen = questions::parse_screen(&fixture("claude-ask-gutter-wrapped.txt")).unwrap();
         let opt = |l: &str, i: usize| questions::Opt { label: l.into(), description: String::new(), key: (i + 1).to_string() };
         let tabs = vec![
@@ -6316,6 +6375,42 @@ pub(super) mod tests {
         assert_eq!((card.len(), said()), (1, 1));
         let shown = a.upsert(last.clone());
         assert_eq!((shown.replaces.as_deref(), d.for_question(&last.id), said()), (Some(then.id.as_str()), card, 1));
+    }
+
+    /// The x is for what its card showed. The session's next dialog has the same tab titles and comes
+    /// onto the same card: when it asks something else, it stays the user's. The same dialog only read
+    /// again (whole this time) goes with it.
+    #[test]
+    fn a_dismissal_is_for_the_dialog_its_card_showed() {
+        let (half, whole) = gutter_sets();
+        let mut other = whole.clone();
+        (other.id, other.tabs[0].question) = ("qother".into(), "Which of the two boats goes into the shed first?".into());
+        for (what, first, next, goes) in [("another", &whole, &other, false), ("read again", &half, &whole, true), ("another, half read before", &half, &other, false)] {
+            for named in [true, false] {
+                let (a, d, _) = deciding(|| crate::tell::Level::Decisions);
+                a.upsert(first.clone());
+                let _ = a.recommend(&first.id, &json!([]), Some("escalate"), "the user decides", false);
+                let [card] = &d.for_question(&first.id)[..] else { panic!("{what}: no card") };
+                assert_eq!(a.upsert(next.clone()).replaces.as_deref(), Some(first.id.as_str()), "{what}: this test shows nothing");
+                assert_eq!(d.for_question(&next.id), [card.clone()], "{what}: this test shows nothing");
+                let shown = if named { vec![first.id.clone()] } else { vec![] };
+                let said = d.dismiss_shown(card, &shown, &a).unwrap();
+                let gone = goes || !named;
+                assert_eq!((said["state"].as_str(), a.get(&next.id).is_none()), (Some(if gone { "dismissed" } else { "open" }), gone), "{what}, named {named}");
+                if !gone {
+                    assert!(d.get(card).unwrap().closed_ms.is_none(), "{what}");
+                    assert_eq!(d.dismiss_shown(card, &[next.id.clone()], &a).unwrap()["state"], "dismissed", "{what}");
+                }
+            }
+        }
+        // What was shown of another session's dialog says nothing of this one's.
+        let a = deciding(|| crate::tell::Level::Decisions).0;
+        other.session = "t-elsewhere".into();
+        a.upsert(whole.clone());
+        a.upsert(other.clone());
+        assert!(!a.another_than(&[whole.id.clone()], &other.id));
+        a.upsert(QuestionSet { id: "qthird".into(), session: whole.session.clone(), ..other });
+        assert!(a.another_than(&[whole.id.clone()], "qthird"), "this shows nothing");
     }
 
     #[test]

@@ -53,6 +53,8 @@ pub fn card_text(d: &Decision) -> String {
 /// How a decision back from hold is said (`Decisions::on_back`).
 type Say = Box<dyn Fn(&Decision, &str) + Send + Sync>;
 
+pub(super) mod unheard;
+
 #[derive(Clone)]
 pub struct Decisions {
     book: Arc<Mutex<Book>>,
@@ -82,6 +84,8 @@ pub struct Decisions {
     /// Since when each open decision asks just this, with these answers (`asked_since`); none: since before this run.
     /// A hold's end doesn't move it.
     asked: Arc<Mutex<std::collections::HashMap<String, u64>>>,
+    /// What the user said on a card and nobody got (`unheard`).
+    unheard: unheard::Unheard,
 }
 
 /// What a decision asks: its question, and its answers in their order.
@@ -109,6 +113,7 @@ impl Decisions {
             tell_on_card: Arc::default(),
             presses: Arc::default(),
             asked: Arc::default(),
+            unheard: Default::default(),
         }
     }
 
@@ -184,7 +189,7 @@ impl Decisions {
     /// never leave the older queue in the state.
     pub(super) fn change<R>(&self, f: impl FnOnce(&mut Book, u64) -> R) -> R {
         let now = crate::history::now_ms();
-        let (r, back, review_held) = {
+        let (r, back, review_held, owed) = {
             let mut b = lock(&self.book);
             let before = b.clone();
             let r = f(&mut b, now);
@@ -192,6 +197,7 @@ impl Decisions {
             b.wake(now);
             let back = std::mem::take(&mut b.came_back);
             let review_held = std::mem::take(&mut b.review_held);
+            let owed = self.to_say(&mut b);
             if *b != before {
                 self.save(&b);
                 let mut asked = lock(&self.asked);
@@ -216,8 +222,11 @@ impl Decisions {
             if open(&b) != open(&before) {
                 super::missions::kick();
             }
-            (r, back, review_held)
+            (r, back, review_held, owed)
         };
+        for (d, o) in owed {
+            self.say_owed(d, o);
+        }
         for (id, why) in back {
             self.came_back(&id, &why);
         }
@@ -282,14 +291,16 @@ impl Decisions {
     /// How a decision that comes back from hold is said (the daemon's).
     pub fn on_back(&self, say: impl Fn(&Decision, &str) + Send + Sync + 'static) {
         let _ = self.back.set(Box::new(say));
+        // (What is owed since the last run, or since this one's start.)
+        self.change(|_, _| ());
     }
 
     /// Since when the open decision `id` asks what it asks now, with these
     /// answers, and since when it is on hold (else the same). None: it isn't open.
     pub fn asked_since(&self, id: &str) -> Option<(u64, u64)> {
         let d = self.get(id).filter(|d| d.closed_ms.is_none())?;
-        let before_this_run = d.first_ms.max(d.again.as_ref().map_or(0, |a| a.at_ms));
-        let since = lock(&self.asked).get(id).copied().unwrap_or(before_this_run);
+        // (One from before this run: as the card has it.)
+        let since = lock(&self.asked).get(id).copied().unwrap_or(d.asked_ms());
         Some((since, d.hold.as_ref().map_or(since, |h| h.since_ms)))
     }
 
@@ -1036,6 +1047,11 @@ fn rule_view(d: &Decision, answer: &str) -> Value {
 }
 
 /// Where an answer went that the queue took (`Carry::send`'s word).
+/// What whoever looks into an update reads: its card, and what the user wrote on it, which may say more than yes.
+fn to_look_into(d: &Decision, body: &Value, label: &str) -> String {
+    if body["choice"].is_u64() { d.read().to_string() } else { format!("{}\n\nThe user, on its card: {label}", d.read()) }
+}
+
 fn queued_to(sent: &Value) -> Option<decisions::Via> {
     let s = |k: &str| sent[k].as_str().unwrap_or("").to_string();
     Some(decisions::Via { session: s("session"), name: s("name"), question: None, queue: Some(sent["queue_id"].as_u64().filter(|n| *n > 0)?) })
@@ -1207,25 +1223,38 @@ impl Decisions {
                 Ok(json!({ "ok": true, "id": id, "state": state.word(), "answered": answered, "errors": errors, "rule": rule }))
             }
             Act::Send { to, text, label } => {
-                let (mut sent, mut errors) = (vec![], vec![]);
+                let (mut sent, mut errors, mut got, mut missed) = (vec![], vec![], vec![], vec![]);
                 for w in &to {
                     match (with.send)(&w.address, &text) {
-                        Ok(v) => sent.push(v),
-                        Err(e) => errors.push(format!("{}: {e:#}", w.address)),
+                        Ok(v) => {
+                            sent.push(v);
+                            got.push(w.address.clone());
+                        }
+                        Err(e) => {
+                            errors.push(format!("{}: {e:#}", w.address));
+                            missed.push((w.address.clone(), format!("{e:#}")));
+                        }
                     }
                 }
                 if sent.is_empty() && !to.is_empty() {
                     return Err(Refused::Failed(format!("its answer couldn't be sent: {}", errors.join("; "))));
                 }
                 self.change(|b, _| b.note_via(id, sent.iter().filter_map(queued_to).collect()));
+                // (Before the card closes: at no moment has nobody the answer.)
+                if to.is_empty() {
+                    self.change(|b, now| b.reached_nobody(id, &label, now));
+                }
                 self.answered(id, &label);
+                if !missed.is_empty() {
+                    self.missed(&d, &label, &got, &missed);
+                }
                 let rule = rule_view(&d, &label);
                 Ok(json!({ "ok": true, "id": id, "state": "answered", "answer": label, "sent": sent, "errors": errors, "rule": rule }))
             }
             Act::Requeue { task, text } => {
                 // In the user's words: the queue takes the same instruction again for a retry of its own.
                 let words = if text.is_empty() { "The user says: try it once more.".to_string() } else { format!("The user says: {text}") };
-                let r = (with.agenda)(&crate::agenda::Cmd { action: "requeue".into(), target: task.clone(), text: words, ..Default::default() });
+                let r = (with.agenda)(&crate::agenda::Cmd { action: "requeue".into(), target: task.clone(), text: words, card: id.into(), asked_ms: d.asked_ms(), ..Default::default() });
                 if !r.ok {
                     return Err(Refused::Failed(r.error.unwrap_or_default()));
                 }
@@ -1262,15 +1291,21 @@ impl Decisions {
                 Ok(json!({ "ok": true, "id": id, "state": "answered", "answer": label, "plan": done }))
             }
             Act::PrNote { to, prs, text } => {
-                let (mut sent, mut errors, mut reached) = (vec![], vec![], vec![]);
+                let (mut sent, mut errors, mut reached, mut missed) = (vec![], vec![], vec![], vec![]);
                 for (address, words) in &to {
                     match (with.send)(address, words) {
                         Ok(v) => {
                             sent.push(v);
                             reached.push(address.clone());
                         }
-                        Err(e) => errors.push(format!("{address}: {e:#}")),
+                        Err(e) => {
+                            errors.push(format!("{address}: {e:#}"));
+                            missed.push((address.clone(), format!("{e:#}")));
+                        }
                     }
+                }
+                if !reached.is_empty() && !missed.is_empty() {
+                    self.missed(&d, &text, &reached, &missed);
                 }
                 if reached.is_empty() {
                     return Err(Refused::Failed(format!("it couldn't be sent: {}", errors.join("; "))));
@@ -1291,7 +1326,20 @@ impl Decisions {
                 self.answered(id, &label);
                 Ok(json!({ "ok": true, "id": id, "state": "answered", "answer": label, "behavior": rule }))
             }
-            Act::Noted { label } => {
+            // (Not put aside: the card stays, with why.)
+            Act::Unread { file, without: true, label } => {
+                let done = match super::unread::go_on_without(&file) {
+                    Ok(v) => v,
+                    Err(e) => return Err(Refused::Failed(format!("{e:#}"))),
+                };
+                self.answered(id, &label);
+                Ok(json!({ "ok": true, "id": id, "state": "answered", "answer": label, "file": done }))
+            }
+            Act::Unread { label, .. } | Act::Noted { label } => {
+                // (Nothing is done for its own answer. What they write is for a tower to act on.)
+                if !body["choice"].is_u64() {
+                    self.change(|b, now| b.reached_nobody(id, &label, now));
+                }
                 self.answered(id, &label);
                 Ok(json!({ "ok": true, "id": id, "state": "answered", "answer": label }))
             }
@@ -1304,7 +1352,8 @@ impl Decisions {
                 let note = |text: &str| super::brains::note(None, text, true);
                 let book = crate::findings::path();
                 let s = crate::spaces::load();
-                let filed = match crate::claude_code::look_into_at(&book, &version, d.read(), crate::claude_code::own_repo(), |space| crate::findings::space_open(&s, space), &note, crate::history::now_ms()) {
+                let read = to_look_into(&d, body, &label);
+                let filed = match crate::claude_code::look_into_at(&book, &version, &read, crate::claude_code::own_repo(), |space| crate::findings::space_open(&s, space), &note, crate::history::now_ms()) {
                     Ok(v) => v,
                     Err(e) => return Err(Refused::Failed(format!("{e:#}"))),
                 };
@@ -1426,6 +1475,18 @@ impl Decisions {
         lock(&self.book).open.iter().any(|d| d.key == decisions::DISK_KEY)
     }
 
+    /// The card saying the tower's file `file` can't be read (`super::unread`),
+    /// as it should stand now (None: an open one stops). Its id, and whether
+    /// the user is told now (the first time).
+    pub fn offer_unread(&self, file: &str, card: Option<crate::failover::Card>) -> Option<(String, bool)> {
+        self.offer_own(&format!("{}{file}", decisions::UNREAD_KEY), card, "unread", "a file of the tower's can't be read", |b, c, now| b.unread(file, c, now))
+    }
+
+    /// Whether that card is open (on hold too).
+    pub fn unread_card_open(&self, file: &str) -> bool {
+        lock(&self.book).open.iter().any(|d| d.key.strip_prefix(decisions::UNREAD_KEY) == Some(file))
+    }
+
     /// "Always do this?" (`crate::standing`) for a kind of question: its
     /// card's id. Shown in the queue; nothing is said about it.
     pub fn offer_always(&self, kind: &str, card: crate::failover::Card) -> Option<String> {
@@ -1468,6 +1529,16 @@ impl Decisions {
         }
         let told = raised.fresh && self.tells(std::slice::from_ref(&raised.id), true);
         Some((raised.id, told))
+    }
+
+    /// The user's answer to the question set `set` isn't in after all, and no
+    /// card comes back for it (`Book::other_not_in`).
+    pub fn other_not_in(&self, set: &str, how: &str) {
+        self.change(|b, _| {
+            if let Some(id) = b.of_question(set).map(|d| d.id.clone()) {
+                b.other_not_in(&id, how);
+            }
+        });
     }
 
     /// The answer to the question set `set` was taken back: the decision it
@@ -1576,11 +1647,23 @@ impl Decisions {
     /// question's sets are dismissed with it. One that is over already
     /// says how it ended.
     pub fn dismiss_with(&self, id: &str, asks: &Asks) -> Result<Value, Refused> {
+        self.dismiss_shown(id, &[], asks)
+    }
+
+    /// `dismiss_with`, pressed on a card that showed the question sets
+    /// `shown` (empty: it doesn't say). It keeps its id while its session's
+    /// dialog changes under it: one the user hasn't seen stays open.
+    pub fn dismiss_shown(&self, id: &str, shown: &[String], asks: &Asks) -> Result<Value, Refused> {
         let Some(d) = self.get(id) else { return Err(Refused::Unknown(id.to_string())) };
         if d.closed_ms.is_some() {
             return Ok(json!({ "id": id, "state": d.state.word() }));
         }
         if d.kind.asks() {
+            let unseen = d.sessions.iter().filter_map(|w| w.question_id.as_deref()).any(|q| asks.another_than(shown, q));
+            if unseen {
+                eprintln!("[decisions] {id} asks something else than its card showed: not dismissed");
+                return Ok(json!({ "id": id, "state": d.state.word() }));
+            }
             let errors: Vec<String> = d
                 .sessions
                 .iter()
@@ -1708,6 +1791,15 @@ pub(super) mod tests {
         let accounts = |_: bool| -> Result<Value> { panic!("no accounts") };
         let plan = |_: &str, _: &str, _: &str| -> Result<Value> { panic!("no plan") };
         d.answer_with(id, body, true, &Carry { asks, send, agenda: &agenda, reopen: &reopen, accounts: &accounts, plan: &plan }).unwrap()
+    }
+
+    /// "Look into it, but …": whoever looks into the update reads the rest as well.
+    #[test]
+    fn what_is_written_beside_a_yes_is_read_by_whoever_looks() {
+        let d = Decision { detail: "Two new switches.".into(), ..Default::default() };
+        assert_eq!(to_look_into(&d, &json!({ "choice": 0 }), "Look into it"), "Two new switches.");
+        let all = to_look_into(&d, &json!({ "other": "look into it, the second one first" }), "look into it, the second one first");
+        assert!(all.starts_with("Two new switches.") && all.ends_with("look into it, the second one first"), "{all}");
     }
 
     fn shared() -> Shared {
@@ -2419,5 +2511,37 @@ mod live {
         d.sync_prs(&[pr("agreed")]);
         assert!(!d.tells_merge(&[pr("agreed")], true), "the card was said already");
         assert_eq!(heard.lock().unwrap().len(), 1);
+    }
+
+    /// The card saying a file can't be read: raised once, closed by itself
+    /// when it reads. "Go on without it" that can't be done leaves it open,
+    /// with why; "wait" only takes it off the queue.
+    #[test]
+    fn a_file_that_cant_be_read_is_one_card_with_the_users_word() {
+        use crate::daemon::unread::{Kept, card};
+        let shared = Shared::new(crate::daemon::state::State::new("off", "test", "test"));
+        let d = Decisions::new(shared.clone());
+        let c = |why: &str| Some(card(Kept::Prs, std::path::Path::new("/s/ui/prs.json"), "08:10", why));
+        let (id, _) = d.offer_unread("prs", c("permission denied")).unwrap();
+        assert_eq!(d.offer_unread("prs", c("permission denied")).unwrap(), (id.clone(), false));
+        assert!(d.unread_card_open("prs") && !d.unread_card_open("reviews"));
+        let of = d.get(&id).unwrap();
+        assert!(of.title == "The tower can't read its file of its pull requests" && of.detail.contains("/s/ui/prs.json can't be read since 08:10: permission denied"), "{} {}", of.title, of.detail);
+        assert!(of.options.iter().all(|o| !o.pick), "neither is suggested");
+        // (No watch runs in a test, so nothing can be put aside.)
+        let agenda = |_: &crate::agenda::Cmd| -> crate::protocol::Response { panic!("no agenda") };
+        let (send, reopen) = (|_: &str, _: &str| -> Result<Value> { panic!("nobody is sent this") }, |_: &crate::reopen::Pick| -> Result<Value> { panic!("no reopen") });
+        let (accounts, plan) = (|_: bool| -> Result<Value> { panic!("no accounts") }, |_: &str, _: &str, _: &str| -> Result<Value> { panic!("no plan") });
+        let asks = Asks::new(shared, Arc::new(crate::daemon::lan::hub::Hub::default()), "normal");
+        let carry = Carry { asks: &asks, send: &send, agenda: &agenda, reopen: &reopen, accounts: &accounts, plan: &plan };
+        assert!(matches!(d.answer_with(&id, &json!({ "choice": 1 }), true, &carry), Err(Refused::Failed(_))));
+        assert!(matches!(d.answer_with(&id, &json!({ "other": "what is in it?" }), true, &carry), Err(Refused::Bad(_))));
+        assert!(d.unread_card_open("prs"));
+        assert_eq!(d.answer_with(&id, &json!({ "choice": 0 }), true, &carry).unwrap()["answer"], "Wait for it");
+        assert!(!d.unread_card_open("prs") && d.offer_unread("prs", None).is_none());
+        // It reads: an open one stops.
+        let (id, _) = d.offer_unread("reviews", c("it is empty")).unwrap();
+        d.offer_unread("reviews", None);
+        assert!(!d.unread_card_open("reviews") && d.get(&id).is_none_or(|d| d.closed_ms.is_some()));
     }
 }

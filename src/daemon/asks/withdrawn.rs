@@ -98,10 +98,13 @@ fn stopped_line(call: &Call) -> String {
     format!("Claude Code refused a command that may delete files, as nobody answered in time, and it stopped there: {}", in_words(call))
 }
 
+/// How such a card says that a removal was refused.
+pub(super) const BEFORE: &str = "a removal was refused just before";
+
 /// What its session was at, on the card of what it asks or waits for right after a refusal.
 fn beside(context: &str, call: &Call) -> String {
     let what = if call.what.is_empty() { in_words(call) } else { call.what.clone() };
-    let refused = format!("a removal was refused just before: {}", clip(what.trim_end_matches('.'), 80));
+    let refused = format!("{BEFORE}: {}", clip(what.trim_end_matches('.'), 80));
     if context.is_empty() { refused } else { format!("{context}; {refused}") }
 }
 

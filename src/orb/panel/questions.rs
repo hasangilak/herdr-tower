@@ -387,11 +387,6 @@ impl Panel {
             if let Some((oid, _, _)) = self.asks.other.as_mut().filter(|(oid, _, _)| oid == old) {
                 *oid = set.id.clone();
             }
-            // (Without a notice: this runs as the tower's state is observed.)
-            if self.acts(cx).dismissed.contains(old) {
-                let id = set.id.clone();
-                self.tower.update(cx, |t, _| t.acts.dismissed.insert(id));
-            }
         }
         // Each card follows its dialog (answered tab by tab in the terminal, it moves on).
         for set in &sets {
@@ -748,12 +743,22 @@ impl Panel {
     /// with it; an older daemon's is the set itself.
     pub(super) fn dismiss_card(&mut self, d: &Decision, cx: &mut Context<Self>) {
         let sets: Vec<String> = d.question_id.iter().cloned().chain(d.sessions.iter().filter_map(|s| s.question_id.clone())).collect();
+        let asked: Vec<QuestionSet> = self.open_sets(cx).into_iter().filter(|s| sets.contains(&s.id)).collect();
         self.act(cx, |a| {
             a.dismissed.insert(d.id.clone());
             a.dismissed.extend(sets.iter().cloned());
+            a.away.extend(asked.into_iter().map(|s| (s.id.clone(), s)));
         });
         let target = if crate::decisions::is_id(&d.id) { d.id.clone() } else { d.question_id.clone().unwrap_or_else(|| d.id.clone()) };
-        cx.background_executor().spawn(async move { crate::answers::dismiss(&target) }).detach();
+        let (card, asked) = (d.id.clone(), sets.clone());
+        let sent = cx.background_executor().spawn(async move { crate::answers::dismiss_shown(&target, sets) });
+        // It asks something else by now, and the tower left it open: it shows again.
+        cx.spawn(async move |this, cx| {
+            if matches!(sent.await, Ok(false)) {
+                let _ = this.update(cx, |this, cx| this.act(cx, |a| a.dismissed.retain(|x| *x != card && !asked.contains(x))));
+            }
+        })
+        .detach();
         cx.notify();
     }
 

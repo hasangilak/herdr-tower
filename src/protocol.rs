@@ -406,6 +406,9 @@ pub enum Request {
         from: Option<String>,
         #[serde(default, skip_serializing_if = "String::is_empty")]
         said: String,
+        /// The question sets its card showed (empty: whatever it has now).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        shown: Vec<String>,
     },
     /// An answer that is still on its way (to a question set, or a decision
     /// `d…`) taken back: it never goes in, and its card is open again.
@@ -568,11 +571,13 @@ thread_local! {
     pub static SENT: std::cell::RefCell<Option<Vec<serde_json::Value>>> = const { std::cell::RefCell::new(None) };
     /// ... and this with the next yes.
     pub static WITH: std::cell::RefCell<Option<serde_json::Value>> = const { std::cell::RefCell::new(None) };
+    /// ... or it takes it, and says nothing to it in time.
+    pub static SILENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// How long an answer may take: typing a dialog's answers, a queue that
 /// reaches another machine, and a dispatch take longer than the rest.
-fn wait_for(req: &Request) -> Duration {
+pub(crate) fn wait_for(req: &Request) -> Duration {
     match req {
         Request::Answer { .. } => Duration::from_secs(180),
         // Typed in, answered aside, read off its screen.
@@ -603,6 +608,9 @@ pub fn send_within(req: &Request, wait: Duration) -> Result<Response> {
     #[cfg(test)]
     if let Some(sent) = SENT.with_borrow_mut(|s| s.as_mut().map(|s| s.push(serde_json::to_value(req).unwrap_or_default()))) {
         let () = sent;
+        if SILENT.get() {
+            return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock).into());
+        }
         return Ok(Response { ok: true, error: None, state: WITH.take() });
     }
     let path = config::socket_path();
@@ -617,10 +625,19 @@ pub fn send_within(req: &Request, wait: Duration) -> Result<Response> {
     let mut answer = String::new();
     reader.read_line(&mut answer)?;
     if answer.trim().is_empty() {
-        bail!("the daemon closed the connection without answering");
+        bail!(CLOSED);
     }
     Ok(serde_json::from_str(&answer)?)
 }
+
+/// `send` reached the tower, and it said nothing in time or ended before it
+/// did: whether it does what it was asked isn't known.
+pub fn unanswered(e: &anyhow::Error) -> bool {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionReset, TimedOut, WouldBlock};
+    e.downcast_ref::<std::io::Error>().is_some_and(|e| matches!(e.kind(), TimedOut | WouldBlock | ConnectionReset | BrokenPipe)) || e.to_string() == CLOSED
+}
+
+const CLOSED: &str = "the daemon closed the connection without answering";
 
 pub fn is_running() -> bool {
     UnixStream::connect(config::socket_path()).is_ok()

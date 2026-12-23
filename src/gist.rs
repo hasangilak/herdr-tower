@@ -46,7 +46,7 @@ pub struct Gist {
 
 /// Its text is prose the session or the tower wrote for the user to read.
 /// The tower's own cards (what a restart closed, the accounts, Herdr, the
-/// disk, a plan's questions, a Claude Code update's changes) are written short
+/// disk, a file it can't read, a plan's questions, a Claude Code update's changes) are written short
 /// and shown as they are: no model call is made for them.
 pub fn prose(d: &Decision) -> bool {
     use crate::decisions::{ACCOUNTS_KEY, DISK_KEY, HERDR_KEY, PLAN_KEY, REOPEN_KEY};
@@ -54,6 +54,7 @@ pub fn prose(d: &Decision) -> bool {
         && ![ACCOUNTS_KEY, HERDR_KEY, DISK_KEY, REOPEN_KEY].contains(&d.key.as_str())
         && !d.key.starts_with(PLAN_KEY)
         && !d.key.starts_with(crate::decisions::CLAUDE_CODE_KEY)
+        && !d.key.starts_with(crate::decisions::UNREAD_KEY)
 }
 
 /// The fingerprint of what a card asks and says (FNV-1a). Not of Claude

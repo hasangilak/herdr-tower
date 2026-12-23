@@ -42,12 +42,14 @@ pub mod stt;
 pub mod timing;
 pub mod tts;
 pub mod typed;
+pub mod unread;
 pub mod watch;
 mod word;
 pub mod youtrack;
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::Arc;
 use std::sync::mpsc::channel;
 use std::thread;
 use std::time::Duration;
@@ -109,6 +111,8 @@ pub fn run() -> Result<()> {
     // What only the user can decide, one decision each, as the last run left them.
     let decisions = decisions::Decisions::open(shared.clone());
     let asks = asks::Asks::new(shared.clone(), hub.clone(), &cfg.question_policy).stored_at(asks::Asks::path()).with_decisions(decisions.clone());
+    // (Before any card closes: an answer that is noted there as going in isn't its card's to give back.)
+    decisions.noted_there(&asks.noted());
     if !voiceless {
         eprintln!("[tower] loading Kokoro ({}) ...", cfg.voice);
     }
@@ -153,6 +157,8 @@ pub fn run() -> Result<()> {
     // The PRs sessions open: every change goes to the phones (`pr` event),
     // and those that wait for a merge are one decision per repo and space.
     let prs = crate::prs::Prs::open_daemon();
+    // One found while the reviews can't be read (or before they are) is taken in later: it would get no reviewer.
+    prs.hold_new(Box::new(|| reviews::running().map_or(Some("the reviews aren't read yet".into()), |r| r.waits())));
     // Before anyone hears of them: a review's word kept by an older tower lacks what this one reads of it.
     reviews::bring(&prs, &crate::reviews::path());
     {
@@ -190,10 +196,13 @@ pub fn run() -> Result<()> {
     {
         let watches = watches.clone();
         decisions.on_back(move |d, line| {
-            let address = d.sessions.first().map(|w| w.address.clone()).unwrap_or_default();
+            // (One that is over has none any more: whose question it was.)
+            let address = d.sessions.first().map(|w| &w.address).or(d.asked_by.first()).cloned().unwrap_or_default();
             watches.raise(&address, line);
         });
     }
+    // An answer no session is there for: the tower that raised its card hears so, else its space's.
+    decisions.on_nobody(|name, d, note| name.map_or_else(|| brains::note(d.space.as_deref(), note, true), |name| brains::note_named(name, note)));
     decisions.start();
     // Words that were being read when the daemon stopped: nobody reads them on, so their cards stay open.
     askback::resume(&decisions, |space, text| brains::note(space, text, true));
@@ -334,6 +343,14 @@ pub fn run() -> Result<()> {
         std::sync::Arc::new(reviews::Real { sendq: sendq.clone(), decisions: decisions.clone(), watches: watches.clone() }),
     );
     reviews.start();
+    // The files the user's word is kept in: tried again while one can't be read, and told on a card.
+    {
+        let (d, all) = (decisions.clone(), prs.clone());
+        let known = std::sync::Arc::new(move || {
+            sync_merges(&d, &all);
+        });
+        unread::start(unread::Files { ui: crate::config::ui_dir(), prs: prs.clone(), reviews: reviews.clone(), decisions: decisions.clone(), known });
+    }
     // A push note to a reviewer says the PR's head as GitHub has it when it goes in (or nothing).
     {
         let r = reviews.clone();
@@ -813,6 +830,9 @@ fn impact_report(prs: &crate::prs::Prs, pr: &str, verdict: &str, text: &str, fro
 /// own), as its key; one the tower doesn't know yet is looked up on GitHub
 /// now as the caller's, as its turn's end would.
 fn pr_key(prs: &crate::prs::Prs, pr: &str, from: Option<&str>) -> anyhow::Result<String> {
+    if let Some(e) = prs.unread() {
+        anyhow::bail!("the tower's file of its PRs can't be read ({e}): say it again once it can");
+    }
     let Some((repo, n)) = crate::reviews::pr_of(pr) else { anyhow::bail!("give the PR: its key (owner/repo#12), its link, or #12") };
     let key = match repo {
         Some(r) => crate::prs::key(&r, n),
@@ -825,6 +845,9 @@ fn pr_key(prs: &crate::prs::Prs, pr: &str, from: Option<&str>) -> anyhow::Result
             .ok_or_else(|| anyhow::anyhow!("no open PR #{n} the tower knows: give its key (owner/repo#{n}) or its link"))?,
     };
     if prs.get(&key).is_none() {
+        if let Some(why) = prs.shut() {
+            anyhow::bail!("the tower takes in no new PR now, {key} neither: {why}. Say it again once it does");
+        }
         let caller = from.ok_or_else(|| anyhow::anyhow!("the tower doesn't know {key} yet: run this from the session that opened it"))?;
         let t = crate::hc::get(caller).unwrap_or_default();
         let (name, space) = (crate::hc::spoken_name(&t), crate::spaces::space_of(&t));
@@ -906,6 +929,10 @@ fn auto_merge_on() -> bool {
 /// The PRs that wait for the user's merge, as decisions: those the tower
 /// is on its way to merging itself (auto-merge on) wait for nobody.
 fn sync_merges(decisions: &decisions::Decisions, prs: &crate::prs::Prs) {
+    // (While the PRs aren't known, their cards stay as they are: none known isn't none open.)
+    if prs.unread().is_some() {
+        return;
+    }
     decisions.sync_prs(&crate::prscore::for_the_user(&prs.list(), auto_merge_on()));
 }
 
@@ -1393,9 +1420,9 @@ impl Daemon {
                 self.decisions.refresh();
                 return Response { ok: true, error: None, state: Some(self.decisions.list(space.as_deref(), all)) };
             }
-            // A decision's id: its question sets, its sessions or its task get the answer.
-            Request::Answer { target, answers, submit, .. } if crate::decisions::is_id(&target) => return self.answer_decision(&target, &answers, submit),
-            Request::Dismiss { id, .. } if crate::decisions::is_id(&id) => return self.dismiss_decision(&id),
+            // A decision's id (its question sets, its sessions or its task get the answer), a question set's, or a session's address.
+            Request::Answer { target, answers, submit, from, .. } => return self.answer_decision(&target, &askback::signed(answers, from.as_deref()), submit),
+            Request::Dismiss { id, shown, .. } if crate::decisions::is_id(&id) => return self.dismiss_decision(&id, &shown),
             // With a reason: a tower's own raise that is moot. Else an answer that is still on its way.
             Request::TakeBack { id, why, from, .. } if !why.trim().is_empty() => return self.take_back_raise(&id, &why, from.as_deref()),
             Request::TakeBack { id, said, by, from, .. } => return self.take_back_said(&id, &said, &by, from.as_deref()),
@@ -1403,16 +1430,6 @@ impl Daemon {
                 return askback::explain(&self.decisions, &id, question, &text, &self.who_is(from.as_deref())).map_or_else(Response::err, |v| Response { ok: true, error: None, state: Some(v) });
             }
             Request::Hold { id, reason, unhold, by, from } => return self.hold(&id, &reason, unhold, &by, from.as_deref()),
-            Request::Answer { target, answers, submit, .. } => {
-                let answers: Vec<crate::questions::Answer> = match serde_json::from_value(answers) {
-                    Ok(a) => a,
-                    Err(e) => return Response::err(format!("answers: {e}")),
-                };
-                return match self.asks.answer(&target, &answers, submit) {
-                    Ok(set) => Response { ok: true, error: None, state: Some(serde_json::to_value(set).unwrap_or_default()) },
-                    Err(e) => Response::err(format!("{e:#}")),
-                };
-            }
             Request::BehaviorsChanged { by, change, from } => self.behaviors_changed(&by, &change, from.as_deref()),
             Request::PrMerged { pr, by } => {
                 // GitHub says whether it is merged; only then is anyone told.
@@ -1574,7 +1591,7 @@ impl Daemon {
     fn queue(&self, action: &str, session: &str, text: &str, id: Option<u64>, after: &[u64], tag: Option<crate::agenda::Tag>, from: Option<&str>) -> Response {
         let ok = |v: serde_json::Value| Response { ok: true, error: None, state: Some(v) };
         match action {
-            "retarget" => match id.map(|id| self.sendq.retarget(id, session)) {
+            "retarget" => match id.map(|id| self.sendq.retarget(id, session, by_a_session(from))) {
                 Some(Ok(item)) => ok(serde_json::json!({ "retargeted": item })),
                 Some(Err(e)) => Response::err(format!("{e:#}")),
                 None => Response::err("retarget needs an id and a session"),
@@ -1670,7 +1687,7 @@ impl Daemon {
                 }
             }
             "list" => ok(serde_json::json!({ "items": self.sendq.items() })),
-            "cancel" => match id.map(|id| self.sendq.cancel(id)) {
+            "cancel" => match id.map(|id| self.sendq.cancel_by(id, by_a_session(from))) {
                 Some(Ok(item)) => ok(serde_json::json!({ "cancelled": item })),
                 Some(Err(e)) => Response::err(format!("{e:#}")),
                 None => Response::err("cancel needs an id"),
@@ -1678,6 +1695,13 @@ impl Daemon {
             _ => Response::err("queue is add, list, cancel, retarget or force"),
         }
     }
+}
+
+/// Whether a session (a tower too) asks, as far as anybody can tell: in a
+/// terminal of Herdr's one may run that the tower doesn't know (yet). A
+/// window's button and a plain shell are the user's.
+fn by_a_session(from: Option<&str>) -> bool {
+    from.is_some() && !crate::peers::by_button(from)
 }
 
 impl Daemon {
@@ -1929,22 +1953,22 @@ impl Daemon {
     /// Mac's cards and the phone come through here alike.
     /// Words typed on a card that may ask something back are read first
     /// (`askback`): a question leaves it open and goes to its space's tower.
-    fn decide(&self, id: &str, body: &serde_json::Value, submit: bool) -> Result<serde_json::Value, decisions::Refused> {
-        let (me, i, b) = (self.clone(), id.to_string(), body.clone());
-        let then = askback::Then {
-            answer: Box::new(move || me.decide_now(&i, &b, submit)),
+    /// An answer to a question set (`target`) is its card's (`askback::given`).
+    fn decide(&self, target: &str, body: &serde_json::Value, submit: bool) -> Result<serde_json::Value, decisions::Refused> {
+        let me = self.clone();
+        let hands = askback::Hands {
+            reads: askback::model(),
             ask: Box::new(|space, text| brains::note(space, text, true)),
+            carry: Arc::new(move |id, body| me.decide_now(id, body, submit)),
         };
-        match askback::first(&self.decisions, id, body, submit, askback::model(), then) {
-            Some(v) => Ok(v),
-            None => self.decide_now(id, body, submit),
-        }
+        askback::given(&self.decisions, &self.asks, target, body, submit, hands)
     }
 
     /// Carries an answer out, as it stands.
     fn decide_now(&self, id: &str, body: &serde_json::Value, submit: bool) -> Result<serde_json::Value, decisions::Refused> {
+        let asked_ms = self.decisions.get(id).map_or(0, |d| d.asked_ms());
         let send = |session: &str, text: &str| -> Result<serde_json::Value> {
-            let (added, address, name) = self.sendq.add(session, text, &[])?;
+            let (added, address, name) = self.sendq.add_for_card(session, text, id, asked_ms)?;
             let (queue_id, now) = match added {
                 sendq::Added::Sent { id } => (id, true),
                 sendq::Added::Queued { id, .. } => (id, false),
@@ -2057,8 +2081,8 @@ impl Daemon {
         }
     }
 
-    fn dismiss_decision(&self, id: &str) -> Response {
-        match self.decisions.dismiss_with(id, &self.asks) {
+    fn dismiss_decision(&self, id: &str, shown: &[String]) -> Response {
+        match self.decisions.dismiss_shown(id, shown, &self.asks) {
             Ok(v) => Response { ok: true, error: None, state: Some(v) },
             Err(e) => Response::err(e),
         }
@@ -2168,6 +2192,62 @@ fn named(rows: &[crate::hc::Row], whole: &dyn Fn(&crate::hc::Row) -> Option<serd
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_terminal_nobody_knows_may_have_a_session_in_it() {
+        for (from, session) in [(None, false), (Some(crate::peers::PRESSED), false), (Some("t9"), true), (Some("tower-sandbox"), true)] {
+            assert_eq!(by_a_session(from), session, "{from:?}");
+        }
+    }
+
+    /// No PR known isn't no PR open: while the store can't be read, a merge card stays as it is.
+    #[test]
+    fn a_merge_card_stays_while_the_prs_cant_be_read() {
+        let dir = std::env::temp_dir().join(format!("tower-merge-card-stays-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("prs.json");
+        let pr = crate::prs::Pr { repo: "acme/web".into(), number: 7, title: "Total on the cart".into(), state: "open".into(), base: "main".into(), space: Some("Shop".into()), waiting: true, ..Default::default() };
+        let decisions = decisions::Decisions::new(state::Shared::new(state::State::new("off", "test", "test")));
+        let cards = || decisions.open_merges().len();
+        let whole = serde_json::json!({ "prs": [pr] }).to_string();
+        std::fs::write(&file, &whole).unwrap();
+        sync_merges(&decisions, &crate::prs::Prs::at(file.clone(), "/usr/bin/false".into()));
+        assert_eq!(cards(), 1);
+        std::fs::write(&file, &whole[..whole.len() / 2]).unwrap();
+        let blind = crate::prs::Prs::at(file.clone(), "/usr/bin/false".into());
+        sync_merges(&decisions, &blind);
+        assert_eq!(cards(), 1, "still there");
+        // It reads again, and the PR is gone from it: so is its card.
+        std::fs::write(&file, "{}").unwrap();
+        assert!(blind.read_again());
+        sync_merges(&decisions, &blind);
+        assert_eq!(cards(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A PR a session names while none is known, or none is taken in: it hears which file it is, and
+    /// to say it again; not that GitHub knows no such PR. One that is known goes on.
+    #[test]
+    fn a_pr_named_while_none_is_taken_in_says_why() {
+        let dir = std::env::temp_dir().join(format!("tower-pr-named-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("prs.json");
+        std::fs::write(&file, "{").unwrap();
+        let blind = crate::prs::Prs::at(file.clone(), "/usr/bin/false".into());
+        for named in ["acme/web#7", "#7"] {
+            let e = pr_key(&blind, named, Some("tw-named")).unwrap_err().to_string();
+            assert!(e.contains("file of its PRs can't be read") && e.contains("say it again"), "{named}: {e}");
+        }
+        std::fs::write(&file, serde_json::json!({ "prs": [crate::prs::Pr { repo: "acme/web".into(), number: 7, state: "open".into(), ..Default::default() }] }).to_string()).unwrap();
+        assert!(blind.read_again());
+        blind.hold_new(Box::new(|| Some("the tower's file of its reviews can't be read".into())));
+        assert_eq!(pr_key(&blind, "#7", None).unwrap(), "acme/web#7");
+        let e = pr_key(&blind, "acme/web#8", None).unwrap_err().to_string();
+        assert!(e.contains("takes in no new PR now, acme/web#8 neither: the tower's file of its reviews can't be read"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// `To menu: …` from a session of a space reaches the one called so
     /// there: its name is a label, which no row of `hc ls` has.

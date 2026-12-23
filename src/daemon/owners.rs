@@ -157,7 +157,11 @@ impl Sweep {
     }
 
     /// One look over `sessions`; `repo_of`: a checkout's GitHub repo.
+    /// (While no new PR is taken in, none: looked at now, one would count as looked at.)
     pub fn find(&mut self, sessions: &[Claimant], prs: &Prs, now: u64, repo_of: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
+        if prs.shut().is_some() {
+            return vec![];
+        }
         let all = prs.list();
         let known: HashSet<String> = all.iter().map(Pr::key).collect();
         let recent = |at: u64| at > 0 && now.saturating_sub(at) <= WITHIN_MS;
@@ -425,5 +429,23 @@ mod tests {
             let p = prs.get(&k).unwrap();
             println!("moved {k} ({}) to {} ({})", p.state, p.session, p.name);
         }
+    }
+
+    /// While no new PR is taken in, the sweep leaves them for its next look: none counts as looked at.
+    #[test]
+    fn the_sweep_waits_while_no_pr_is_taken_in() {
+        let gh = fake_gh("sweep-shut");
+        serve(&gh, 41, "feat/titles", "OPEN");
+        let now = 10_000 * MIN;
+        let c = Claimant { address: "t3".into(), name: "api".into(), space: Some("ctx".into()), created: Some(vec![("o/app".into(), 41)]), created_ms: [("o/app#41".to_string(), now - MIN)].into(), ..Default::default() };
+        let file = gh.with_file_name("prs.json");
+        std::fs::write(&file, "{\"prs\": [").unwrap();
+        let prs = Prs::at(file.clone(), gh.clone());
+        let mut sweep = Sweep::default();
+        assert!(sweep.find(std::slice::from_ref(&c), &prs, now, &|_| None).is_empty());
+        assert!(calls(&gh).is_empty() && sweep.looked.is_empty());
+        std::fs::write(&file, "{}").unwrap();
+        assert!(prs.read_again());
+        assert_eq!(sweep.find(&[c], &prs, now + MIN, &|_| None), ["o/app#41"]);
     }
 }

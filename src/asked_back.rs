@@ -34,6 +34,13 @@ pub fn words(body: &Value) -> Option<String> {
     (!all.is_empty()).then(|| all.join("\n"))
 }
 
+/// The files that come with an answer to a card (`body`).
+pub fn files(body: &Value) -> Vec<String> {
+    let answers = body.as_array().or_else(|| body["answers"].as_array());
+    let of = |a: &Value| a["attachments"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect::<Vec<_>>();
+    answers.into_iter().flatten().flat_map(of).collect()
+}
+
 /// Whether `words` could ask something: worth a reading. Only what clearly
 /// asks nothing is let by, and is an answer at once: people type questions
 /// without a question mark, and behind a yes ("sure but is it backed up").
@@ -110,6 +117,11 @@ pub fn quoted(words: &str) -> String {
     cut_at_word(&one_line(words), 160)
 }
 
+/// Whether `quoted` leaves something of them out.
+pub fn cut(words: &str) -> bool {
+    quoted(words) != one_line(words)
+}
+
 /// The card's line while its question waits. (Mac and phone put the time behind it: "… at 10:29".)
 pub fn waits_line(words: &str) -> String {
     format!("Waiting for the answer to \"{}\", asked", quoted(words))
@@ -166,6 +178,16 @@ pub fn line(asked: &[AskedBack]) -> Option<(String, u64)> {
 /// being read. (By whom isn't said: a tower can do it too.)
 pub fn held_line(words: &str) -> String {
     format!("Your answer \"{}\" didn't go in: this was put on hold meanwhile. Typed", quoted(words))
+}
+
+/// The card's line when an answer typed on it couldn't go in (`why`).
+pub fn not_in_line(words: &str, why: &str) -> String {
+    format!("Your answer \"{}\" didn't go in ({why}). Tried", quoted(words))
+}
+
+/// The card's line when the tower stopped as an answer typed on it went in.
+pub fn cut_off_line(words: &str) -> String {
+    format!("Your answer \"{}\" may not have gone in: the tower stopped just then. Look there before you answer again. Typed", quoted(words))
 }
 
 /// `s` with a full stop, if it ends without any.

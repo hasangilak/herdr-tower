@@ -1987,7 +1987,9 @@ each chain on a thread of its own with a look every 15 s:
   names it, as it does one that came to the card since. Is it the first in
   turn, nothing is merged. A press that doesn't say what its card showed (a
   window from before it did) is refused whole, and so is one GitHub has no
-  answer to.
+  answer to: that is said within a minute, and no chain starts later. A
+  window that hears nothing at all (the tower stopped just then) says that
+  it doesn't know what came of the press, not that nothing did.
 - **What comes after the press.** The merge is seen through, but not past
   something nobody has looked at. A head commit the card didn't show is
   weighed before it is merged, and before a fix is asked for on it
@@ -2048,7 +2050,10 @@ each chain on a thread of its own with a look every 15 s:
   of the chain is never put back to the user for it. A session that ended
   isn't waited for: is it not there again within three minutes, in another
   terminal, the PR is back. Did it never read the request, that is taken back
-  at once, and asked anew when it is there. The same when it pushed its fix,
+  at once, and asked anew when it is there. One it was asked before your
+  press and hasn't read stands, and nothing more is sent, when it is for the
+  same repair and the same branch; else it is taken back, and the right one
+  is asked. The same when it pushed its fix,
   and its reviewer wants changes to it. A request unread for an hour, as the
   session is busy: the PR is back too, and the request waits on in its queue
   (see "A PR that conflicts"). It is taken back when nobody needs it any
@@ -2060,7 +2065,10 @@ each chain on a thread of its own with a look every 15 s:
   times, or a wait that ran out. The chain stops there; the PRs after it
   stay on the card, which says why ("Merging in order stopped: #1376 back
   to you: …"), and a line goes into the record (kind `merge`, status
-  `back`).
+  `back`). The order was yours, so the tower merges none of them past it by
+  itself, over a restart too, until you press again (`stopped_ms` and
+  `stopped_behind` in `prs.json`; the PR says "Yours to merge: it was to go in
+  after #1376, which came back to you").
 - Each merge is the repo's own method, pinned to the head commit looked
   at, never `--admin`; one that lands is reported as a merge from the Mac
   (`Prs::report_merged`): its chip moves, its session and the brain are told.
@@ -2069,12 +2077,47 @@ each chain on a thread of its own with a look every 15 s:
   branch up to date with dev", "merged"), and the card's one button is
   **Stop merging** (`"action":"stop"`: nothing more is merged, nor anything
   asked of a session; a look under way asks for it once more right before it
-  acts). The state
+  acts, and a merge once more after GitHub's last answer, right before `gh pr
+  merge` goes out). The PRs it still had to merge stay the user's
+  (`stopped_ms` in `prs.json`): the tower merges none of them by itself,
+  over a restart too, whatever is pushed or agreed meanwhile, until the user
+  presses to merge them again. The state
   carries every chain as `merges` (`{id, card, space, by, links: [{key,
   number, base, step: {step, why}, line}], over, stopped}`), the ones that
   ended for an hour.
 - A daemon restart ends a running chain (what merged stays merged); the
   card's button starts it again with what is left.
+
+## A file of the tower's that can't be read
+
+What the user said is kept in files: goals, closed and muted spaces
+(`spaces.json`), PRs with their stops (`prs.json`), reviews
+(`reviews.json`). No file is "nothing yet". One that is there and can't be
+read (closed to the tower, cut off, written by a later one) is **not
+known** (`src/kept.rs`), and that is never taken for empty:
+
+- It is never written over, and no new one is begun in its place.
+- What depends on it waits. Spaces: none moves, closes or opens a brain,
+  and a command that would change one says why it doesn't (spaces read
+  earlier in this run are shown as they were). PRs: none is taken in or
+  merged by the tower, the merge cards stay as they are, and no space
+  counts as finished. Reviews: none begins, moves or ends, and no new PR is
+  taken in, as it would have no reviewer. A PR found meanwhile is taken in
+  afterwards.
+- That is about a file the tower doesn't know. What it read once in this
+  run it knows better than the file (nobody else writes them): PRs and
+  reviews spoiled meanwhile are written anew from that, without a card.
+- It is tried every five seconds (`src/daemon/unread.rs`). After a minute
+  one card per file says which one, since when and why, and what waits. It
+  closes by itself once the file reads.
+- **Go on without it** on that card is the user's own choice, never
+  suggested: the file is put aside whole as `<name>.bad-<time>.json` beside
+  the folder, never deleted, and a new one begins. Without the reviews the
+  open PRs lose theirs and are the user's to merge; without the PRs those
+  of the last day are found again.
+
+A write that fails (a full disk) is tried again until it is kept, and
+nothing of a failed try stays on the disk.
 
 ## PR review: every PR gets a reviewer, and the two agree
 
@@ -2543,7 +2586,14 @@ no merge card for as long as that session has it.
   again for three minutes, as it may go on in another terminal, and asked if
   it is there. The same when it ended before it read the message, which is
   taken back at once, or with nothing pushed. A PR the tower knows no session
-  of has its card at once. The card says which, and has the button.
+  of has its card at once. The card says which, and has the button. Is
+  another session at that address by now, that one is never asked, neither by
+  itself nor at your press, nor by a "Merge all".
+- **Not handed to you yet**, a PR is its session's own work, conflict or not:
+  nobody is asked, and there is no card. Did that session end with it in
+  conflict, nobody has it: it is looked for for the same three minutes, and
+  then the card comes, with the same words. Is it there again before that, it
+  has the PR as before, and nothing is sent to it.
 - **A session that is busy** for an hour, or waits for you itself, and hasn't
   read the message: the card comes and says "its session is busy and hasn't
   read it yet". The message stays in its queue, and whichever comes first has

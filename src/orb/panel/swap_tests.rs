@@ -161,6 +161,54 @@ fn once_it_was_looked_at_the_button_is_about_all(cx: &mut TestAppContext) {
     }
 }
 
+/// The tower takes a "Merge all" and never says what came of it: neither that it doesn't run nor
+/// that nothing was merged. The merging shows up after all: then the card shows that, and nothing else.
+#[gpui::test]
+fn a_press_the_tower_gives_no_answer_to_isnt_called_undone(cx: &mut TestAppContext) {
+    use crate::orb::model::UNANSWERED;
+    use crate::orb::panel::prchip::Step;
+    for (look, full) in EVERY {
+        let what = format!("{look:?} {full}");
+        crate::protocol::SENT.set(Some(vec![]));
+        crate::protocol::SILENT.set(true);
+        let mut w = Win::open(cx, "silent", look, full, vec![merge(&[57, 58])], prs(&[57, 58]));
+        w.here();
+        for _ in 0..if look == Choice::Before { 2 } else { 1 } {
+            wait(READ);
+            let at = w.button();
+            press(&mut w, 0, at, false);
+        }
+        w.cx.executor().advance_clock(std::time::Duration::from_millis(crate::orb::model::TAKE_BACK_MS + 100));
+        w.cx.run_until_parked();
+        w.draw();
+        let trouble = |w: &mut Win| w.panel.read_with(w.cx, |p, cx| p.tower.read(cx).deck.trouble("m1").map(String::from));
+        if look == Choice::Before {
+            assert!(matches!(w.step(57), Step::Failed(e) if e == UNANSWERED), "{what}");
+        } else {
+            assert_eq!((trouble(&mut w).as_deref(), w.at("trouble-m1").is_some()), (Some(UNANSWERED), true), "{what}");
+        }
+        let merges = |over: bool| {
+            json!([{ "id": "mc1", "card": "m1", "over": over, "links": [
+                { "key": "acme/shop#57", "number": 57, "line": "waiting for its checks", "step": { "step": "checks" } },
+                { "key": "acme/shop#58", "number": 58, "line": "is next", "step": { "step": "next" } } ] }])
+        };
+        let state = |merges: serde_json::Value| json!({ "running": true, "decisions": [merge(&[57, 58])], "questions": [], "merges": merges });
+        // (One that ended before the press says nothing of it.)
+        w.has(state(merges(true)), &prs(&[57, 58]));
+        assert_eq!(trouble(&mut w).is_some(), look != Choice::Before, "{what}");
+        w.has(state(merges(false)), &prs(&[57, 58]));
+        w.draw();
+        assert_eq!((trouble(&mut w), w.at("trouble-m1").is_some()), (None, false), "{what}");
+        let says = w.panel.update(w.cx, |p, cx| {
+            let d = p.decisions(cx).remove(0);
+            p.merge_acts(&d, cx)[0].0.clone()
+        });
+        assert_eq!(says, "Stop merging", "{what}");
+        crate::protocol::SILENT.set(false);
+        crate::protocol::SENT.set(None);
+    }
+}
+
 /// What the tower says to a merge (a PR it left out) is on the card that is left: over its answers, or as before in the line a merge has.
 #[gpui::test]
 fn what_the_tower_left_out_is_said(cx: &mut TestAppContext) {
@@ -183,7 +231,8 @@ fn what_the_tower_left_out_is_said(cx: &mut TestAppContext) {
         w.now_has(vec![merge(&[58])], prs(&[58]));
         w.draw();
         if look == Choice::Before {
-            let lines: Vec<String> = w.panel.read_with(w.cx, |p, cx| p.tower.read(cx).deck.receipts(crate::history::now_ms()).into_iter().map(|r| r.text.clone()).collect());
+            // (All of them, however long this took: one stands for a good two seconds.)
+            let lines: Vec<String> = w.panel.read_with(w.cx, |p, cx| p.tower.read(cx).deck.receipts(0).into_iter().map(|r| r.text.clone()).collect());
             assert_eq!(lines, [says], "{full}");
         } else {
             assert_eq!(w.panel.read_with(w.cx, |p, cx| p.tower.read(cx).deck.word("m1").map(String::from)).as_deref(), Some(says), "{look:?} {full}");

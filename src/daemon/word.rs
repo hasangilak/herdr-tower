@@ -428,7 +428,7 @@ mod tests {
     }
 
     fn dismiss(id: &str, said: &str) -> Request {
-        Request::Dismiss { id: id.into(), from: Some("t1".into()), said: said.into() }
+        Request::Dismiss { id: id.into(), from: Some("t1".into()), said: said.into(), shown: vec![] }
     }
 
     fn hold(id: &str, reason: &str, unhold: bool) -> Request {

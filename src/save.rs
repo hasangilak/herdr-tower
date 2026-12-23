@@ -51,6 +51,17 @@ fn with_mode(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<()> {
     done
 }
 
+/// `whole`, written at `side` first: for a file in a folder that is watched
+/// (written beside that folder, its watcher wakes once). A write that fails
+/// is made again, so nothing of it stays at `side` either.
+pub fn by(side: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
+    let done = std::fs::File::create(side).and_then(|mut f| put(&mut f, bytes)).and_then(|()| std::fs::rename(side, path));
+    if done.is_err() {
+        let _ = std::fs::remove_file(side);
+    }
+    done
+}
+
 /// A name beside `path` that no other writer has, in this program or another.
 fn beside(path: &Path) -> Result<PathBuf> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -170,6 +181,22 @@ pub mod tests {
             assert_eq!(std::fs::read_to_string(d.join("dotfiles").join(name)).unwrap(), "b = 1\n");
         }
         assert_eq!(names(&d), ["config.toml", "dotfiles", "far.toml", "near.toml"]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_write_that_fails_leaves_nothing_at_its_side_name() {
+        let d = folder("by");
+        let (p, side) = (d.join("kept.json"), d.join(".kept.json.1"));
+        by(&side, &p, b"{}").unwrap();
+        for room in [0, 3] {
+            let e = with_room(room, || by(&side, &p, b"{\"a\": 1}")).unwrap_err();
+            assert_eq!(e.raw_os_error(), Some(libc::ENOSPC));
+            assert_eq!((names(&d), std::fs::read_to_string(&p).unwrap()), (vec!["kept.json".to_string()], "{}".into()));
+        }
+        // (Moving it in may fail as well.)
+        assert!(by(&side, &d.join("no-folder/kept.json"), b"{}").is_err());
+        assert_eq!(names(&d), ["kept.json"]);
         let _ = std::fs::remove_dir_all(&d);
     }
 

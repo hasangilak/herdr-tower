@@ -356,7 +356,9 @@ answer, Undo, dismiss, other words) wins, and the reading is dropped: never
 both. Put on hold meanwhile, an answer isn't carried out: the card says so, and it is
 said aloud;
 a question is still asked. Words that were being read when the tower stopped
-count as a question.
+count as a question. When the card is over by itself before they were read, the
+user has them back in a note ([answer-endings.md](answer-endings.md) has every way
+an answer can end, and who hears of it).
 On a card with several questions the whole card stays open, and its other
 answers are given again.
 
@@ -752,7 +754,10 @@ before.
 ## Answering
 
 `POST /v1/questions/{id}/answer` (phone), the panel through the daemon
-(`Request::Answer`), or `tower answer <id> --json '[…]'`:
+(`Request::Answer`), or `tower answer <id> --json '[…]'`. All of them, and an
+answer to the question's card, come in by one door (`askback::given`): it finds
+the card, has words read first that may ask something back, and says what
+becomes of what was typed there before (docs/answer-endings.md):
 
 ```json
 {"answers": [
