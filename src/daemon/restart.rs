@@ -418,16 +418,18 @@ impl Restarts {
     }
 
     /// Told to stay on the old version, one runs another by now (the tower's
-    /// next try, or the user's own `/restart`): its card goes.
+    /// next try, or the user's own `/restart`), or the switch is off and
+    /// nothing is tried any more: its card goes.
     fn moved_on(&self) {
         let w = self.world.as_ref();
         let told: Vec<(String, Entry)> =
             lock(&self.book).sessions.iter().filter(|(_, e)| e.stays && !e.open()).map(|(id, e)| (id.clone(), e.clone())).collect();
         for (id, mut e) in told {
-            let Lookup::Found(t) = w.get(&e.address) else { continue };
-            if w.file(&t).is_some_and(|f| f.conversation != id || f.version != e.from) {
+            let moved = || matches!(w.get(&e.address), Lookup::Found(t) if w.file(&t).is_some_and(|f| f.conversation != id || f.version != e.from));
+            if !w.on() || moved() {
                 w.card(&id, None);
-                e.stays = false;
+                // (Turned on again, it is counted anew.)
+                (e.stays, e.missed) = (false, 0);
                 self.put(&id, &e);
             }
         }
@@ -2075,6 +2077,50 @@ mod tests {
             b.pass(2);
             assert_eq!((last(&b), b.cards().len()), (Some(false), 1), "{a}");
         }
+    }
+
+    /// Its card as the user has it: put away with "Noted", it doesn't come
+    /// back while the tower goes on missing, not from a new daemon either.
+    #[test]
+    fn a_noted_card_does_not_come_back() {
+        use crate::daemon::state::{Shared, State};
+        let dir = std::env::temp_dir().join(format!("tower-restart-noted-{}-{}", std::process::id(), crate::history::now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let d = crate::daemon::decisions::Decisions::at(Shared::new(State::new("ptt", "test", "test")), dir.join("decisions.json"));
+        let open = || d.list(None, false)["count"].clone();
+        let b = Bench::new("rs68").with(|s| s.stuck = "/");
+        let shows = || std::mem::take(&mut lock(&b.world.0).cards).into_iter().filter_map(|(c, card)| d.offer_restart(&c, card)).map(|(id, _)| id).collect::<Vec<_>>();
+        b.pass(30);
+        let ids = shows();
+        assert_eq!((ids.len(), open()), (1, json!(1)));
+        assert!(d.answered(&ids[0], "Noted").is_some());
+        assert_eq!(open(), 0);
+        let hung = b.see(|s| s.hung);
+        b.pass(24 * 60);
+        let next = Restarts::open(b.path.clone(), b.world.clone());
+        for _ in 0..(48 * 60) {
+            next.look();
+            b.world.sleep(MIN);
+        }
+        assert!(b.see(|s| s.hung) > hung + 3, "it went on trying");
+        shows();
+        assert_eq!(open(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_switch_off_takes_the_card_away_and_on_again_counts_anew() {
+        let b = Bench::new("rs69").with(|s| s.stuck = "/");
+        b.pass(30);
+        lock(&b.world.0).off = true;
+        b.pass(60);
+        let hung = b.see(|s| s.hung);
+        assert!(matches!(lock(&b.world.0).cards[..], [(_, Some(_)), (_, None)]), "raised, then withdrawn");
+        lock(&b.world.0).off = false;
+        b.pass(6);
+        assert_eq!((b.see(|s| s.hung), b.cards().len()), (hung + 2, 1), "twice is no word to the user yet");
+        b.pass(6);
+        assert_eq!((b.see(|s| s.hung), b.cards().len()), (hung + 3, 2));
     }
 
     #[test]
